@@ -14,6 +14,13 @@ import { createService } from "#src/lib/service.js";
 import type { GitHub } from "#src/lib/status.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 const LIST_FIELDS = new Set(["proposalId", "from", "summary", "receivedAt", "lastActivityAt", "groupKey", "lane", "state", "classification",
   "snapshotAttention", "archivedAt", "snoozedUntil", "awaitingCoreRefresh", "optionCount", "recommendation"]);
 
@@ -21,7 +28,7 @@ const LIST_FIELDS = new Set(["proposalId", "from", "summary", "receivedAt", "las
 function row(i: number, lane: string) {
   return {
     proposalId: `verify-human:W1-T${i}`, from: { kind: "fleet", name: "verifier" }, summary: `W1-T${i} waits for a person`,
-    receivedAt: "2026-11-16T00:00:00.000Z", lastActivityAt: "2026-11-16T01:00:00.000Z", groupKey: "verify-human", lane, classification: "ASK",
+    receivedAt: clockAt(0), lastActivityAt: clockAt(1 * HOUR_MS), groupKey: "verify-human", lane, classification: "ASK",
     snapshotAttention: { state: "needs_input" }, reasons: Array.from({ length: 12 }, (_, k) => `reason ${k}: ${"why ".repeat(40)}`),
     plain: { headline: "h", whatHappened: "w ".repeat(200), options: [{ label: "a" }, { label: "b" }, { label: "c" }] },
     recommendation: { action: "reframe", group: "grep proofs", text: "t ".repeat(150), why: "y ".repeat(150), evidence: ["e1", "e2"] },
