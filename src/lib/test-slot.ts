@@ -620,7 +620,7 @@ function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence:
   const keptPath = quiescentScanPath(slotPath);
   const nowMs = clock.now();
   const identity = testSlotReservationIdentity(held);
-  const cadence = held.heartbeatIntervalMs;
+  const cadence = held.heartbeatIntervalMs ?? withdrawnScanSpacing(held, nowMs);
   if (evidence.state !== "unknown" || evidence.quiescentScan === undefined || held.cgroupScope?.dedicated === true ||
       identity === undefined || cadence === undefined || !Number.isSafeInteger(cadence) || cadence < 1) {
     clearQuiescentScan(keptPath);
@@ -644,6 +644,19 @@ function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence:
     return { ...evidence, reason: `${evidence.reason}; the first quiescent scan could not be kept beside the slot record, so none can release it` };
   }
   return pending(firstScanAt);
+}
+
+/** W1-T15110: the scan spacing for a lease whose cadence the owner WITHDREW ({@link startTestSlotHeartbeat}'s
+ *  `stop(true)`, which declares the covered work ended), once its last beat is stale: no beat for
+ *  {@link TEST_SLOT_SILENT_BEATS} spacings. Such a lease records no cadence, so before this it could never take the
+ *  `proc-scan-quiescent` class, and an owner that died between the withdrawal and its own unlink held the slot until
+ *  the next boot while every waiter sat out its bound. The owner pid, boot, namespace and uid checks stay with the
+ *  callers; a live owner never reaches here. Undefined (no class) for a lease that never withdrew or is not stale. */
+export const TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS = TEST_SLOT_POLL_MS;
+function withdrawnScanSpacing(held: TestSlotHolder, nowMs: number): number | undefined {
+  if (held.heartbeatIntervalMs !== undefined || held.workIdentity !== "reservation-marker-v1") return undefined;
+  const silentMs = nowMs - Date.parse(held.heartbeatAt);
+  return silentMs > TEST_SLOT_SILENT_BEATS * TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS ? TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS : undefined;
 }
 
 /** Seams for {@link probeReservedTree}; every field defaults to this host. */
