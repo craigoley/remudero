@@ -228,6 +228,7 @@ export const readProcStat: ProcStatRead = (pid) => {
   try {
     return readFileSync(`/proc/${pid}/stat`, "utf8");
   } catch (err) {
+    // Reason: no entry (ENOENT) means the process is gone; any other read error leaves its state unknown.
     return (err as NodeJS.ErrnoException)?.code === "ENOENT" ? null : undefined;
   }
 };
