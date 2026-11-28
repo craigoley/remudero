@@ -3166,6 +3166,7 @@ import { openPlannerGitCredential, plannerHostGitCredential, plannerPrWriteToken
 import { hasThreadEvent, inboxThreadId, readThread, verifiedInboxInput, type InboxCausalScope, type InboxInputReference } from "./lib/inbox-thread.js";
 import { gatherActorEvidence } from "./lib/actor-evidence.js";
 import { readGithubWebhookSecret, resolveGithubWebhookSecretFilePath } from "./lib/github-event-wake.js";
+import { readOperatorGithubLogins } from "./lib/operator-github-logins.js";
 import { startInstallationTokenRefresh } from "./lib/github-app.js";
 import { armCliTokenRenewal } from "./lib/cli-token-renewal.js";
 import { withManagedGardenTokenRefresh } from "./lib/managed-garden-token.js";
@@ -31405,7 +31406,8 @@ export async function serveCommand(
       dedupCapacity: githubEventWakePolicy?.values.githubEventWake.dedupCapacity,
       semanticCheckMode: githubEventWakePolicy?.values.githubEventWake.semanticCheckMode,
       aggregateCheckNames: githubEventWakePolicy?.values.githubEventWake.aggregateCheckNames,
-      operatorGithubLogins: config.operatorGithubLogins,
+      // W1-T15280: production serve mounts the daemon's state, not its config, so the daemon's published list stands in.
+      operatorGithubLogins: config.operatorGithubLogins ?? readOperatorGithubLogins(config.root),
     },
   });
 

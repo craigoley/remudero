@@ -26,6 +26,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Server } from "node:http";
 import { createOrReadPublished, HEX_SECRET_RE, InvalidSecretFileError } from "./fs-race-safe.js";
+import { readOperatorGithubLogins } from "./operator-github-logins.js";
 import { captureInstanceRegistryRuntimeProjection, InstanceRegistryRuntimeError,
   readSelectedInstanceRegistry, type RegistrySelectionInput, type RegistryFileIO } from "./instance-registry-selection.js";
 import { createSelectedRegistryObserver, observeSelectedRegistry, type SelectedRegistryConsumerOptions, type SelectedRegistryObserver, type RegistryConsumerTarget } from "./selected-registry-consumers.js";
@@ -370,6 +371,8 @@ export function githubWakeMarkerPaths(
 export function githubHookConfigOf(deps: Pick<ServeDeps, "githubEventWake" | "fleetControlRoot" | "questionsRoot" | "instances">): GithubHookConfig | undefined {
   const wake = deps.githubEventWake;
   if (!wake) return undefined;
+  // W1-T15280: serve's own config has no list in production; the daemon's published one is re-read on every push.
+  const operatorGithubLogins = wake.operatorGithubLogins ?? readOperatorGithubLogins(deps.fleetControlRoot);
   return {
     repository: wake.repository,
     markerPaths: githubWakeMarkerPaths(wake.repository, deps.fleetControlRoot, { registryPath: daemonInstanceRegistryPath(deps.questionsRoot), ...deps.instances }),
@@ -377,7 +380,7 @@ export function githubHookConfigOf(deps: Pick<ServeDeps, "githubEventWake" | "fl
     dedupCapacity: wake.dedupCapacity ?? DEFAULT_GITHUB_EVENT_WAKE_DEDUP_CAPACITY,
     semanticCheckMode: wake.semanticCheckMode ?? DEFAULT_GITHUB_EVENT_WAKE_SEMANTIC_MODE,
     aggregateCheckNames: [...(wake.aggregateCheckNames ?? DEFAULT_GITHUB_EVENT_WAKE_AGGREGATE_CHECK_NAMES)],
-    ...(wake.operatorGithubLogins ? { operatorGithubLogins: [...wake.operatorGithubLogins] } : {}),
+    ...(operatorGithubLogins ? { operatorGithubLogins: [...operatorGithubLogins] } : {}),
   };
 }
 

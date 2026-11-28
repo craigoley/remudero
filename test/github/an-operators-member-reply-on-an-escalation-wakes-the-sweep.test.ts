@@ -5,10 +5,12 @@
  * polling reader (escalation-answers.ts) did accept it through config.operatorGithubLogins, so only the wake was lost.
  * The wake now uses the reader's rule: a configured login list wins, matched case-insensitively; without one, OWNER.
  * Both webhook surfaces carry the list: serve's own route and the supervisor's hook listener (W1-T14986).
+ * Production serve's config has no list (deploy/serve-container.sh mounts none), so the daemon publishes its own to
+ * <root>/state/OPERATOR_GITHUB_LOGINS at boot and serve falls back to it (criterion 4).
  */
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,6 +26,11 @@ import {
   sweepWakeMarkerPath,
 } from "#src/lib/github-event-wake.js";
 import { createGithubHookServer } from "#src/lib/github-hook-listener.js";
+import {
+  operatorGithubLoginsPath,
+  publishOperatorGithubLogins,
+  readOperatorGithubLogins,
+} from "#src/lib/operator-github-logins.js";
 import { githubHookConfigOf } from "#src/lib/serve.js";
 import { createService } from "#src/lib/service.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -123,6 +130,15 @@ test("W1-T15280 criterion 1: a MEMBER reply by a configured operator login on a 
     githubEventWake: { repository: REPOSITORY, operatorGithubLogins: OPERATORS },
   });
   assert.deepEqual(pushedByServe?.operatorGithubLogins, [...OPERATORS], "serve pushes config.json's list to the listener");
+
+  // Production serve's own config has no list: the daemon's published one is what it pushes.
+  const sharedRoot = scratch(t);
+  assert.equal(publishOperatorGithubLogins(sharedRoot, OPERATORS), true, "the daemon publishes its list at boot");
+  const pushedFromProjection = githubHookConfigOf({
+    fleetControlRoot: sharedRoot, questionsRoot: sharedRoot, instances: { registryPath: join(sharedRoot, "absent.yaml") },
+    githubEventWake: { repository: REPOSITORY },
+  });
+  assert.deepEqual(pushedFromProjection?.operatorGithubLogins, [...OPERATORS], "serve with no list of its own pushes the daemon's");
 });
 
 test("W1-T15280 criterion 2: no other comment wakes, and without a configured list only OWNER does", async (t) => {
@@ -179,4 +195,82 @@ test("W1-T15280 criterion 3: a configured list wins over OWNER, as in the escala
   assert.equal(await wakes(hook.url, hookRoot, reply(), "hook-listed"), true, "positive control: the listed operator wakes");
   hook.configure(hook.config);
   assert.equal(await wakes(hook.url, hookRoot, reply(), "hook-list-dropped"), false, "a push that drops the list falls back to OWNER only");
+});
+
+/** Serve's githubHookConfigOf with serve's own config naming no operator list, as production serve's never does. */
+function serveHookConfig(root: string): GithubHookConfig | undefined {
+  return githubHookConfigOf({
+    fleetControlRoot: root, questionsRoot: root, instances: { registryPath: join(root, "absent.yaml") },
+    githubEventWake: { repository: REPOSITORY },
+  });
+}
+
+test("W1-T15280 criterion 4: serve with no list of its own uses the daemon's published one, and only that", async (t) => {
+  // The daemon's boot projection, in the state directory both processes share.
+  const root = scratch(t);
+  assert.equal(publishOperatorGithubLogins(root, OPERATORS), true);
+  assert.deepEqual(JSON.parse(readFileSync(operatorGithubLoginsPath(root), "utf8")), { operatorGithubLogins: ["cao825"] });
+  assert.deepEqual(readOperatorGithubLogins(root), ["cao825"]);
+
+  // The listener: serve's 60 s push carries the projection, and cao825's MEMBER reply wakes.
+  const pushed = serveHookConfig(root);
+  assert.ok(pushed, "serve takes webhooks");
+  assert.deepEqual(pushed.operatorGithubLogins, ["cao825"], "githubHookConfigOf falls back to the daemon's list");
+  assert.equal(isGithubHookConfig(pushed), true);
+  const hook = await hookListener(t, root);
+  hook.configure({ ...hook.config, operatorGithubLogins: pushed.operatorGithubLogins });
+  assert.equal(await wakes(hook.url, root, reply(), "projection-hook-member"), true, "the listener wakes on the operator's MEMBER reply");
+  assert.equal(await wakes(hook.url, root, reply({ login: "someone-else" }), "projection-hook-other"), false, "and on no other MEMBER");
+
+  // Serve's own route, given what serveCommand resolves: its config's list, else the projection.
+  const serveConfigList: readonly string[] | undefined = undefined;
+  const route = await serveRoute(t, root, serveConfigList ?? readOperatorGithubLogins(root));
+  assert.equal(await wakes(route, root, reply(), "projection-route-member"), true, "serve's route wakes on the operator's MEMBER reply");
+
+  // Serve's own list, when it has one, wins over the projection.
+  const own = githubHookConfigOf({
+    fleetControlRoot: root, questionsRoot: root, instances: { registryPath: join(root, "absent.yaml") },
+    githubEventWake: { repository: REPOSITORY, operatorGithubLogins: ["serve-operator"] },
+  });
+  assert.deepEqual(own?.operatorGithubLogins, ["serve-operator"]);
+
+  // A daemon with no list publishes null; a missing, unreadable or malformed projection is no list: OWNER only.
+  const unset = scratch(t);
+  assert.equal(publishOperatorGithubLogins(unset, undefined), true);
+  assert.deepEqual(JSON.parse(readFileSync(operatorGithubLoginsPath(unset), "utf8")), { operatorGithubLogins: null });
+  const missing = scratch(t);
+  const unreadable = scratch(t);
+  mkdirSync(operatorGithubLoginsPath(unreadable));
+  const malformed: Array<[string, string]> = [
+    ["not JSON", "{"], ["a bare list", "[\"cao825\"]"], ["an empty list", '{"operatorGithubLogins":[]}'],
+    ["a non-string login", '{"operatorGithubLogins":["cao825",7]}'], ["an empty login", '{"operatorGithubLogins":[""]}'],
+    ["JSON null", "null"],
+  ];
+  const noList: Array<[string, string]> = [["a null list", unset], ["a missing file", missing], ["an unreadable file", unreadable]];
+  for (const [why, content] of malformed) {
+    const r = scratch(t);
+    writeFileSync(operatorGithubLoginsPath(r), content);
+    noList.push([why, r]);
+  }
+  for (const [why, r] of noList) {
+    assert.equal(readOperatorGithubLogins(r), undefined, `${why} reads as no list`);
+    const config = serveHookConfig(r);
+    assert.equal(config !== undefined && "operatorGithubLogins" in config, false, `${why}: serve pushes no list`);
+  }
+  const ownerOnly = await hookListener(t, unset);
+  ownerOnly.configure(serveHookConfig(unset)!);
+  assert.equal(await wakes(ownerOnly.url, unset, reply(), "null-member"), false, "null: the operator's MEMBER reply does not wake");
+  assert.equal(await wakes(ownerOnly.url, unset, reply({ association: "OWNER" }), "null-owner"), true, "null: OWNER wakes");
+  const missingRoute = await serveRoute(t, missing, readOperatorGithubLogins(missing));
+  assert.equal(await wakes(missingRoute, missing, reply(), "missing-member"), false, "missing: serve's route keeps OWNER only");
+  assert.equal(await wakes(missingRoute, missing, reply({ association: "OWNER" }), "missing-owner"), true, "missing: OWNER wakes");
+
+  // A failed publish is logged and reported, never thrown: the daemon's boot goes on.
+  const blocked = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}eventwake-`));
+  t.after(() => rmSync(blocked, { recursive: true, force: true }));
+  writeFileSync(join(blocked, "state"), "a file where the state directory belongs\n");
+  const logged: string[] = [];
+  assert.equal(publishOperatorGithubLogins(blocked, OPERATORS, (step) => logged.push(step)), false);
+  assert.deepEqual(logged, ["daemon.operator_github_logins_publish_failed"]);
+  assert.equal(publishOperatorGithubLogins(blocked, OPERATORS), false, "the default log is silent");
 });
