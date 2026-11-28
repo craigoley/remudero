@@ -9561,6 +9561,10 @@ export async function runDaemon(
     }
     tickTiming.write();
     logTickPhases();
+    // W1-T15291: precedence demand is the selector's eligible set less what has started, never the idle estimate (it
+    // counts open-PR skips). A selection with no unstarted task is no demand, so the stamped wait clears.
+    const unstartedBuildDemand = (): number =>
+      dispatchSet.some((task) => !hasChildTask(task.id)) ? tickEligible.filter((task) => !hasChildTask(task.id)).length : 0;
 
     // The auto-triage rung runs BEFORE the idle branch (operator ruling, reversing W1-T469). The starved
     // state is the idle state, and the gate W1-T469 served was circular: a deferral needs two eligible tasks
@@ -9614,7 +9618,7 @@ export async function runDaemon(
           const reason = selectionRefusalReason(refused, "no disjoint runnable task within the lane budget");
           if (reason !== undefined) idleLaneTickHold = { reason };
         }
-        sampleIdleLane(0, true, dispatchableNow);
+        sampleIdleLane(0, true, dispatchableNow, true, unstartedBuildDemand());
       }
       // Cadence: on change, not every tick. The idle row still fires every poll and is byte-compatible with
       // before. The reasons ride a separate step, emitted only when the picture actually changes — logging
@@ -9764,7 +9768,7 @@ export async function runDaemon(
       await stopInterphaseReviewClock();
       ticks++;
       [idleLaneTickCause, idleLaneTickHold] = [workerHold.control === "HEAP" ? "memory" : "governor", { reason: workerHold.reason }];
-      sampleIdleLane(0, false, dispatchSet.length);
+      sampleIdleLane(0, false, dispatchSet.length, true, unstartedBuildDemand());
       await sleepUntilSweepWake(pollIntervalMs);
       continue;
     }
@@ -9865,7 +9869,7 @@ export async function runDaemon(
       await flushLifetimePressure();
       ticks++;
       logDispatchGovernorDefer(deferredVerdict!, ticks);
-      sampleIdleLane(0, true, dispatchSet.length);
+      sampleIdleLane(0, true, dispatchSet.length, true, unstartedBuildDemand());
       if (await stopInterphaseReviewClock()) continue;
       await sleepUntilSweepWake(pollIntervalMs);
       continue;
@@ -10525,7 +10529,7 @@ export async function runDaemon(
       markSettle("interphase_stop");
       if (heldClockStopped) continue;
       ticks++;
-      sampleIdleLane(0, true, dispatchSet.length);
+      sampleIdleLane(0, true, dispatchSet.length, true, unstartedBuildDemand());
       await sleepUntilSweepWake(pollIntervalMs);
       markSettle("new_build_hold");
       continue;

@@ -91,7 +91,7 @@ function memoryGovernor(on: () => boolean, tier: "container-short" | "host-short
 
 function daemonFixture(t: TestContext, ids: string[], opts: {
   clock: { ms: number }; ticks: number; laneCount?: number; governed?: () => QueueGovernorResult | undefined;
-  onSleep?: (sleeps: number) => void; runOne?: DaemonDeps["runOne"];
+  onSleep?: (sleeps: number) => void; runOne?: DaemonDeps["runOne"]; isOpenPr?: DaemonDeps["isOpenPr"];
 }) {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15291-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -116,6 +116,7 @@ function daemonFixture(t: TestContext, ids: string[], opts: {
     checkStop: () => sleeps >= opts.ticks ? "fixture done" : undefined,
     workerAdmissionHold: () => undefined,
     ...(opts.governed ? { checkQueueGovernor: opts.governed } : {}),
+    ...(opts.isOpenPr ? { isOpenPr: opts.isOpenPr } : {}),
     log: (step, fields = {}) => rows.push({ step, fields }),
   };
   return {
@@ -318,6 +319,45 @@ test("W1-T15291 criterion 4: the daemon records when build demand began, clears 
   await e.run();
   assert.deepEqual(e.started, []);
   assert.deepEqual(seen, [false, true], "held demand outranks the round; once nothing is dispatchable it does not");
+});
+
+/**
+ * A queue whose only task has an open pull request (#21100, its own): the selector skips it and starts nothing, though
+ * the idle tick's queued-minus-filtered estimate still counts it. The precedence must not, so a fix round decided on
+ * every tick, newer than the daemon itself, is the controller's own answer. A start stamped before the daemon clears.
+ */
+async function openPrOnlyQueue(t: TestContext, laneCount: number): Promise<void> {
+  reset();
+  recordBuildDemandSince(BUILD_SINCE);
+  const clock = { ms: NOW };
+  const rounds: Array<ReturnType<typeof fixRound>> = [];
+  const d = daemonFixture(t, ["W1-T15193"], {
+    clock, ticks: 3, laneCount,
+    isOpenPr: (id) => id === "W1-T15193" ? 21100 : undefined,
+    onSleep: () => {
+      clock.ms += 60 * MINUTE;
+      for (const answer of [{ admitted: true as const }, { admitted: false as const, reason: "live host capacity exhausted" }]) {
+        rounds.push(fixRound(21100, clock.ms - MINUTE, clock.ms, PRECEDENCE_WIDTH_REASON, answer));
+      }
+    },
+  });
+  await d.run();
+  assert.deepEqual(d.started, [], "nothing starts");
+  assert.ok(d.rows.some((row) => row.step === "dispatch.skipped" && row.fields.reason === "open-pr"),
+    "the selector skipped the task for its open pull request");
+  assert.equal(rounds.length, 6);
+  for (const round of rounds) {
+    assert.equal(round.consulted, 1, "the claim is consulted, as on origin/main");
+    assert.equal(round.grant, round.answer, "the fix admission is the controller's own answer");
+  }
+}
+
+test("W1-T15291 criterion 4: a queue whose only task has an open pull request records no build demand and clears a stale one", async (t) => {
+  await openPrOnlyQueue(t, 1);
+});
+
+test("W1-T15291 criterion 5: invariant:order-by-wait-only — an open-PR-only queue at three lanes leaves fix admission origin/main's", async (t) => {
+  await openPrOnlyQueue(t, 3);
 });
 
 test("W1-T15291 criterion 4: a started task is not stale dispatchable demand when another lane is idle", async (t) => {
