@@ -9449,6 +9449,7 @@ export async function runDaemon(
     });
     let dispatchSet: Task[];
     let tickEligible: Task[] = [];
+    let enforcedOpenPrScope: ObservedOpenPrScope | undefined;
     let tickContext: DispatchValueContext | undefined = dispatchOpts.dispatchValueContext;
     // Hoisted here because the partition is scoped to the else branch below while the rung now runs
     // outside the idle branch. Zero means nothing was deferred this tick; the forced path leaves it zero,
@@ -9556,15 +9557,30 @@ export async function runDaemon(
           log(OVERLAP_SHADOW_STEP, overlapShadowPayload(shadow, openPrScope, mode));
         }
         lastOverlapShadowSignature = signature;
-        if (mode === "enforce") dispatchSet = shadow.dispatch.filter((task) => !hasChildTask(task.id));
+        if (mode === "enforce") {
+          dispatchSet = shadow.dispatch.filter((task) => !hasChildTask(task.id));
+          enforcedOpenPrScope = openPrScope;
+        }
       }
     }
     tickTiming.write();
     logTickPhases();
-    // W1-T15291: precedence demand is the selector's eligible set less what has started, never the idle estimate (it
-    // counts open-PR skips). A selection with no unstarted task is no demand, so the stamped wait clears.
+    // W1-T15291: precedence demand is the selector's eligible set less what has started and less what a running task's
+    // files (or an enforced open PR's) hold back — never the idle estimate, which counts open-PR skips.
+    const buildDemandBeside = (running: readonly Task[]): number => {
+      const runningIds = new Set(running.map((task) => task.id));
+      const observed = deps.observedByTask ?? NO_OBSERVED_SCOPE;
+      return tickEligible.filter((task) => {
+        if (runningIds.has(task.id) || hasChildTask(task.id)) return false;
+        if (tickPassedOver.has(task.id) || tickDeferredForPriority.has(task.id)) return false; // the selector's overlap refusals
+        if (running.some((held) => partitionByFileOverlap([held, task], observed).serialized.length > 0)) return false;
+        const base = { dispatch: [task], serialized: [], overruns: [] };
+        return enforcedOpenPrScope === undefined || observedOverlapShadow([task], running, enforcedOpenPrScope, base).holds.length === 0;
+      }).length;
+    };
+    // A tick that starts nothing: a selection with no unstarted task is no demand, so the stamped wait clears.
     const unstartedBuildDemand = (): number =>
-      dispatchSet.some((task) => !hasChildTask(task.id)) ? tickEligible.filter((task) => !hasChildTask(task.id)).length : 0;
+      dispatchSet.some((task) => !hasChildTask(task.id)) ? buildDemandBeside(occupiedTasks) : 0;
 
     // The auto-triage rung runs BEFORE the idle branch (operator ruling, reversing W1-T469). The starved
     // state is the idle state, and the gate W1-T469 served was circular: a deferral needs two eligible tasks
@@ -10479,10 +10495,10 @@ export async function runDaemon(
           log("dispatch.concurrent_set", { tasks: admitted.map((t) => t.id), lane_count: laneCount });
         }
         phase = "dispatch.sample_idle_lane";
-        // Keep the original lane-accounting population intact. Precedence uses all queued, unmerged work that
-        // has not started, including candidates beyond this tick's lane-capped batch.
-        const unstartedDispatchable = tickEligible.filter((task) => !inFlightTasks.has(task) && !hasChildTask(task.id)).length;
-        sampleIdleLane(lanes.inFlight, true, dispatchSet.length, true, unstartedDispatchable);
+        // Keep the original lane-accounting population intact. Precedence uses eligible work that has not started and
+        // that no running lane's files hold back, including candidates beyond this tick's lane-capped batch.
+        const running = [...admitted, ...[...inFlightTasks].filter((task) => !admitted.includes(task))];
+        sampleIdleLane(lanes.inFlight, true, dispatchSet.length, true, buildDemandBeside(running));
         phase = "dispatch.repository_maintenance";
         scheduleRepositoryMaintenance(true, () => lanes.inFlight);
       } catch (reason) {

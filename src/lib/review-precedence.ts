@@ -138,7 +138,6 @@ export function yieldingFixClaim<P extends { prNumber: number }>(surface: string
     widthReason: lastWidthReasonFromLedger(lines),
   };
   latestReading = reading;
-  const buildSinceMs = buildDemandSinceMs;
   let prior: ReturnType<typeof priorBlockersFromLedger> | undefined;
   return (pr) => {
     const precedence = decideReviewPrecedence("fix", surface, reading, nowMs, DEFAULT_POLL_INTERVAL_MS, log, pr.prNumber);
@@ -146,6 +145,8 @@ export function yieldingFixClaim<P extends { prNumber: number }>(surface: string
       return { admitted: false, reason: `review precedence: ${waitingText(precedence.waiting)} — repair remains queued and will be re-derived next pass` };
     }
     // W1-T15291: the fix-side mirror. Under the same width reason, build demand older than this round's wait goes first.
+    // Read when the round is decided, not when the claim was built: a pass awaits between, and demand may have ended.
+    const buildSinceMs = buildDemandSinceMs;
     if (buildSinceMs !== undefined && reading.widthReason === PRECEDENCE_WIDTH_REASON) {
       prior ??= priorBlockersFromLedger(lines);
       const since = prior.get(pr.prNumber)?.since;

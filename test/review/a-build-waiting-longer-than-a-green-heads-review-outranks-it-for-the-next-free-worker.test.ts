@@ -360,6 +360,84 @@ test("W1-T15291 criterion 5: invariant:order-by-wait-only — an open-PR-only qu
   await openPrOnlyQueue(t, 3);
 });
 
+/**
+ * Two lanes; W1-T15193 runs and the only queued task, W1-T15194, shares its file, so the partition serializes it behind
+ * the running lane (`dispatch.serialized`). It is eligible but cannot start, so it is no build demand: a start stamped
+ * before the daemon clears, and an hour into the lane a newer fix round is the controller's own answer.
+ */
+async function fileOverlapBehindRunning(t: TestContext): Promise<void> {
+  reset();
+  recordBuildDemandSince(BUILD_SINCE);
+  const ids = ["W1-T15193", "W1-T15194"];
+  const clock = { ms: NOW };
+  const releases = new Map<string, () => void>();
+  const started: string[] = [];
+  const rows: Logged[] = [];
+  let cleaningUp = false;
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15291-overlap-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "tasks.yaml");
+  writeFileSync(path, ids.map((id) =>
+    `- id: ${id}\n  title: ${id}\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n  files: [src/shared.ts]\n`).join(""));
+  const d = runDaemon(loadPlan(path), {
+    ...hostIndependentDaemonDeps(),
+    refreshMerged: () => () => cleaningUp,
+    runOne: async (id) => {
+      started.push(id);
+      const result = { verdict: "merged" as const, taskId: id, runId: `${id}-run`, merged: true as const, costUsd: 0 };
+      if (cleaningUp) return result;
+      return new Promise((resolve) => releases.set(id, () => resolve(result)));
+    },
+    sleep: async () => { await flush(); },
+    now: () => new Date(clock.ms),
+    checkStop: () => cleaningUp ? "fixture done" : undefined,
+    workerAdmissionHold: () => undefined,
+    log: (step, fields = {}) => rows.push({ step, fields }),
+  }, { pollIntervalMs: CADENCE, max: 1, laneCount: 2 });
+  try {
+    for (let i = 0; i < 30 && started.length < 1; i++) await flush();
+    for (let i = 0; i < 10; i++) await flush();
+    assert.deepEqual(started, ["W1-T15193"], "only the first task starts");
+    const serialized = rows.find((row) => row.step === "dispatch.serialized")?.fields;
+    assert.equal(serialized?.task, "W1-T15194", "the queued task is serialized behind the running lane");
+    assert.equal(serialized?.blocked_by, "W1-T15193");
+    clock.ms += 60 * MINUTE;
+    for (const answer of [{ admitted: true as const }, { admitted: false as const, reason: "live host capacity exhausted" }]) {
+      const round = fixRound(21100, NOW + MINUTE, clock.ms, PRECEDENCE_WIDTH_REASON, answer);
+      assert.equal(round.consulted, 1, "the claim is consulted, as on origin/main");
+      assert.equal(round.grant, round.answer, "the overlap-blocked task is not demand the round yields to");
+    }
+  } finally {
+    cleaningUp = true;
+    for (const release of releases.values()) release();
+    await d;
+  }
+}
+
+test("W1-T15291 criterion 4: a queued task the running lane's files hold back is no build demand", async (t) => {
+  await fileOverlapBehindRunning(t);
+});
+
+test("W1-T15291 criterion 4: the fix-side mirror reads the recorded start when it decides, not when its claim was built", () => {
+  reset();
+  recordBuildDemandSince(BUILD_SINCE);
+  let consulted = 0;
+  const claim = yieldingFixClaim("light", () => { consulted++; return { admitted: true as const }; },
+    [...widthRows(PRECEDENCE_WIDTH_REASON), waitingRow(21100, at("15:10:00"), "own-red")], NOW, undefined, []);
+  recordBuildDemandSince(undefined); // the demand ends while the pass awaits between building and calling the claim
+  assert.deepEqual(claim({ prNumber: 21100 }), { admitted: true });
+  assert.equal(consulted, 1);
+  recordBuildDemandSince(BUILD_SINCE); // and demand that begins in between is read too
+  const refused = claim({ prNumber: 21100 });
+  assert.equal(refused.admitted, false);
+  assert.match((refused as { reason: string }).reason, /since 2026-11-28T14:35:53\.000Z/);
+  assert.equal(consulted, 1);
+});
+
+test("W1-T15291 criterion 5: invariant:order-by-wait-only — a task serialized behind a running lane leaves fix admission origin/main's", async (t) => {
+  await fileOverlapBehindRunning(t);
+});
+
 test("W1-T15291 criterion 4: a started task is not stale dispatchable demand when another lane is idle", async (t) => {
   reset();
   recordReading(NOW, NOW + MINUTE);
