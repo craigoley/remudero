@@ -6293,12 +6293,17 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         // New held tasks follow the task destination, which can differ from the parent task's catalog.
         const destination = resolvePlanDestination("task", join(config.root, "state"), publicTaskRepository);
         const mainTargets = [target ?? publicTaskRepository,
-          ...(destination.outcome === "named" ? [{ owner: destination.owner, repo: destination.repo, checkoutDir: destination.checkoutDir }] : [])];
+          ...(destination.outcome === "destination" ? [{ owner: destination.owner, repo: destination.repo, checkoutDir: destination.checkoutDir }] : [])];
         const main = [] as HeldRebuild[];
         const seenCheckouts = new Set<string>();
         for (const candidate of mainTargets) {
           if (seenCheckouts.has(candidate.checkoutDir)) continue;
           seenCheckouts.add(candidate.checkoutDir);
+          // A checkout not cloned yet has no origin/main to read; the queue and the plan still name a filed rebuild.
+          if (!existsSync(join(candidate.checkoutDir, ".git"))) {
+            log("parked_pr.held_rebuilds_main_skipped", { checkout: candidate.checkoutDir, reason: "no git checkout" });
+            continue;
+          }
           main.push(...await readMainHeldRebuilds(candidate.checkoutDir));
         }
         return [...queued, ...main, ...(reloadPlanForFix() ?? plan).tasks.flatMap(task => heldRebuildOf(task) ?? [])];
