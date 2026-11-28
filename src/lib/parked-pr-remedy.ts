@@ -532,6 +532,10 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
       ? (await host.readHeldRebuilds()).filter(h => h.prUrl === pr.prUrl && h.headSha === pr.headSha).map(h => h.id).sort(byTaskNumber)[0]
       : undefined;
     if (filed !== undefined) {
+      // A prior landing may have succeeded before closing the PR failed (or the pass may have died between them).
+      // Reusing the queued task is not a completed close-and-rebuild until this PR is actually closed.
+      await host.closePr(pr.prUrl, `Closed by the sweep: the held rebuild task ${filed} already carries this pull request's ` +
+        `findings and head. Answer it in the inbox and the rebuild runs.`);
       ctx.append({ ...row, outcome: "taken", reason: decision.reason, held_task_id: filed, reused: true });
       return { remedy: decision.remedy, heldTaskId: filed, reason: `held rebuild ${filed} for this pull request and head is on ` +
         "the plan or in the task-files landing queue; this pass reuses it (W1-T15108)" };

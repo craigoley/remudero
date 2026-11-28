@@ -219,7 +219,36 @@ test("W1-T15108 criterion 4: one rebuild per closed pull request head", async ()
   const found = await takeParkedPrRemedy(pr, decision, thirdRows, third.h, ctx("needs-design", thirdRows));
   assert.equal(third.landed.length, 0, "no second rebuild for the same head, whatever the ledger view holds");
   assert.equal(found.heldTaskId, filed.heldTaskId);
+  assert.deepEqual(third.closed, [PR_URL], "reusing a queued rebuild also closes its pull request");
   assert.equal(thirdRows.at(-1)?.reused, true);
+
+  // A close failure leaves the queued task available, but does not record a taken row that could suppress the retry.
+  const closeRetry = parkedHost(() => held);
+  const closeRetryRows: Row[] = [];
+  const closePr = closeRetry.h.closePr;
+  let closeAttempts = 0;
+  closeRetry.h.closePr = async (url, comment) => {
+    closeAttempts++;
+    if (closeAttempts === 1) throw new Error("temporary close failure");
+    await closePr(url, comment);
+  };
+  const refusedClose = await takeParkedPrRemedy(pr, decision, closeRetryRows, closeRetry.h, ctx("needs-design", closeRetryRows));
+  assert.match(String(refusedClose.error), /temporary close failure/);
+  assert.equal(closeRetryRows.at(-1)?.outcome, "refused", "a close failure stays retryable");
+  const retriedClose = await takeParkedPrRemedy(pr, decision, closeRetryRows, closeRetry.h, ctx("needs-design", closeRetryRows));
+  assert.equal(retriedClose.heldTaskId, filed.heldTaskId);
+  assert.deepEqual(closeRetry.closed, [PR_URL], "the next pass retries closing the PR for the same held rebuild");
+
+  // If landing errored after the held rebuild appeared in the queue, the next pass reuses it and closes the PR.
+  const landingRetry = parkedHost();
+  const landingRetryRows: Row[] = [];
+  landingRetry.h.landTaskFiles = async () => ({ error: "temporary landing failure" });
+  const landingError = await takeParkedPrRemedy(pr, decision, landingRetryRows, landingRetry.h, ctx("needs-design", landingRetryRows));
+  assert.match(String(landingError.error), /temporary landing failure/);
+  landingRetry.h.readHeldRebuilds = () => held;
+  const recovered = await takeParkedPrRemedy(pr, decision, landingRetryRows, landingRetry.h, ctx("needs-design", landingRetryRows));
+  assert.equal(recovered.heldTaskId, filed.heldTaskId);
+  assert.deepEqual(landingRetry.closed, [PR_URL], "a queued rebuild after a landing error still closes the PR on retry");
 
   // A rebuild for another head files a new one.
   const other = parkedHost(() => held);
