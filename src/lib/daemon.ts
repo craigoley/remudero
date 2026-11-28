@@ -10468,7 +10468,11 @@ export async function runDaemon(
           log("dispatch.concurrent_set", { tasks: admitted.map((t) => t.id), lane_count: laneCount });
         }
         phase = "dispatch.sample_idle_lane";
-        sampleIdleLane(lanes.inFlight, true, dispatchSet.length);
+        // Selection still contains tasks that have just started. They no longer wait for a build lane;
+        // counting them here would immediately recreate demand cleared by noteTaskStart, especially when
+        // an idle lane remains in a multi-lane pool.
+        const unstartedDispatchable = dispatchSet.filter((task) => !inFlightTasks.has(task)).length;
+        sampleIdleLane(lanes.inFlight, true, unstartedDispatchable);
         phase = "dispatch.repository_maintenance";
         scheduleRepositoryMaintenance(true, () => lanes.inFlight);
       } catch (reason) {

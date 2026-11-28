@@ -90,7 +90,7 @@ function memoryGovernor(on: () => boolean, tier: "container-short" | "host-short
 }
 
 function daemonFixture(t: TestContext, ids: string[], opts: {
-  clock: { ms: number }; ticks: number; governed?: () => QueueGovernorResult | undefined;
+  clock: { ms: number }; ticks: number; laneCount?: number; governed?: () => QueueGovernorResult | undefined;
   onSleep?: (sleeps: number) => void; runOne?: DaemonDeps["runOne"];
 }) {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15291-`));
@@ -119,7 +119,9 @@ function daemonFixture(t: TestContext, ids: string[], opts: {
     log: (step, fields = {}) => rows.push({ step, fields }),
   };
   return {
-    run: (max = 1) => runDaemon(loadPlan(path), deps, { pollIntervalMs: CADENCE, max }),
+    run: (max = 1) => runDaemon(loadPlan(path), deps, {
+      pollIntervalMs: CADENCE, max, ...(opts.laneCount === undefined ? {} : { laneCount: opts.laneCount }),
+    }),
     started, finished, rows,
     yields: () => rows.filter((row) => row.step === "sweep.budget_yield"),
   };
@@ -316,6 +318,26 @@ test("W1-T15291 criterion 4: the daemon records when build demand began, clears 
   await e.run();
   assert.deepEqual(e.started, []);
   assert.deepEqual(seen, [false, true], "held demand outranks the round; once nothing is dispatchable it does not");
+});
+
+test("W1-T15291 criterion 4: a started task is not stale dispatchable demand when another lane is idle", async (t) => {
+  reset();
+  recordReading(NOW, NOW + MINUTE);
+  let fixAdmission: ReturnType<typeof fixRound> | undefined;
+  const d = daemonFixture(t, ["W1-T15193"], {
+    clock: { ms: NOW }, ticks: 2, laneCount: 2,
+    runOne: async (id) => {
+      d.started.push(id);
+      await flush(); // onStarted clears demand; the post-admission sample has run before this resumes
+      fixAdmission = fixRound(21100, NOW + MINUTE, NOW + MINUTE);
+      d.finished.push(id);
+      return { verdict: "merged", taskId: id, runId: `${id}-run`, merged: true, costUsd: 0 };
+    },
+  });
+  await d.run();
+  assert.equal(d.started.length, 1);
+  assert.equal(fixAdmission?.consulted, 1, "no unstarted build remains to outrank a newer fix round");
+  assert.equal(fixAdmission?.grant.admitted, true);
 });
 
 test("W1-T15291 criterion 5: invariant:order-by-wait-only — only who starts next changes", async (t) => {
