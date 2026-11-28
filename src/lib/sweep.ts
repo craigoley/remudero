@@ -442,7 +442,7 @@ import {
 } from "./refusal-amendment.js";
 import { landTaskFilesAsync, landingIdentity, stagedTaskFiles, type LandTaskFilesOpts } from "./feedback-landing.js";
 import { readOpsCheckoutAtMain } from "./ops-checkout-at-main.js";
-import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type ParkedPrHost } from "./parked-pr-remedy.js";
+import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type ParkedPrHost, type ParkedPrTarget } from "./parked-pr-remedy.js";
 
 /** W1-T6434: the bounded, already-scrubbed view of a preserved fix-owner patch. */
 export interface PriorPartialWork {
@@ -6285,13 +6285,24 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       },
       // W1-T15108: the held rebuilds in the landing queue and on the daemon's plan, so a second pass over a closed pull
       // request's head files no second rebuild.
-      readHeldRebuilds: () => [
-        ...stagedTaskFiles(config.root).flatMap(({ relPath }) => {
+      readHeldRebuilds: async (target?: ParkedPrTarget) => {
+        const queued = stagedTaskFiles(config.root).flatMap(({ relPath }) => {
           const abs = join(config.root, "state", "task-files-landing-pending", relPath);
           return existsSync(abs) ? heldRebuildsOfTaskText(readFileSync(abs, "utf8")) : [];
-        }),
-        ...(reloadPlanForFix() ?? plan).tasks.flatMap(task => heldRebuildOf(task) ?? []),
-      ],
+        });
+        // New held tasks follow the task destination, which can differ from the parent task's catalog.
+        const destination = resolvePlanDestination("task", join(config.root, "state"), publicTaskRepository);
+        const mainTargets = [target ?? publicTaskRepository,
+          ...(destination.outcome === "named" ? [{ owner: destination.owner, repo: destination.repo, checkoutDir: destination.checkoutDir }] : [])];
+        const main = [] as HeldRebuild[];
+        const seenCheckouts = new Set<string>();
+        for (const candidate of mainTargets) {
+          if (seenCheckouts.has(candidate.checkoutDir)) continue;
+          seenCheckouts.add(candidate.checkoutDir);
+          main.push(...await readMainHeldRebuilds(candidate.checkoutDir));
+        }
+        return [...queued, ...main, ...(reloadPlanForFix() ?? plan).tasks.flatMap(task => heldRebuildOf(task) ?? [])];
+      },
       closePr: async (prUrl, comment) => {
         assertLiveWriteAllowed("gh-transport", `parked pull request close of ${prUrl}`);
         await ghTextAsync(["pr", "close", prUrl, "--comment", comment]);
@@ -13313,6 +13324,23 @@ async function readMainHeldFollowUps(checkoutDir: string): Promise<HeldFollowUp[
   });
   heldFollowUpParses = seen;
   return held;
+}
+
+/** W1-T15108: held rebuilds on the target repository's current origin/main, including after landing leaves the queue. */
+export async function readMainHeldRebuilds(checkoutDir: string): Promise<HeldRebuild[]> {
+  const runGit = defaultGitRunnerAsync(checkoutDir);
+  const tracking = "refs/remotes/origin/main";
+  await runGit(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", `+refs/heads/main:${tracking}`]);
+  const ref = (await runGit(["rev-parse", tracking])).trim();
+  const rel = (path: string) => relative(checkoutDir, path).split(sep).join("/");
+  const overrideRel = rel(join(resolveRepoLayout(checkoutDir, () => undefined).stateDir, "layout.json"));
+  const overrideEntry = await runGit(["ls-tree", "--name-only", ref, "--", overrideRel]);
+  const layoutAtRef = overrideEntry.length === 0 ? undefined : await runGit(["show", `${ref}:${overrideRel}`]);
+  const layout = resolveRepoLayout(checkoutDir, (path) => layoutAtRef ?? (existsSync(path) ? readFileSync(path, "utf8") : undefined));
+  const monolith = rel(layout.planMonolith);
+  const listing = await runGit(["ls-tree", "-r", "--name-only", ref, "--", monolith, `${rel(join(layout.planDir, "tasks.d"))}/`]);
+  const paths = listing.split("\n").map(l => l.trim()).filter(l => l === monolith || /\.ya?ml$/.test(l));
+  return (await readBlobsAtRefAsync(runGit, ref, paths)).flatMap(heldRebuildsOfTaskText);
 }
 
 /** W1-T13944: the held follow-ups of each task file read at the last {@link readMainHeldFollowUps}, by the file's hash. */

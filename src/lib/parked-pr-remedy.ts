@@ -154,7 +154,7 @@ export interface ParkedPrHost {
    * W1-T15108: the held rebuilds in the task-files landing queue and on the plan, so a pass whose ledger view lacks the
    * first rebuild's row files no second rebuild for the same pull request and head.
    */
-  readHeldRebuilds?(): readonly HeldRebuild[] | Promise<readonly HeldRebuild[]>;
+  readHeldRebuilds?(target?: ParkedPrTarget): readonly HeldRebuild[] | Promise<readonly HeldRebuild[]>;
 }
 
 /** W1-T13944: a held follow-up task, as the remedy matches it to a task and criterion. */
@@ -526,10 +526,12 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
   let refusalChecks: string[] | undefined;
   try {
     const closed = decision.remedy === "close-and-rebuild";
+    const read = pr.taskId === undefined ? undefined : await host.readTaskShard(pr.taskId);
+    const target = read?.target ?? host.planFilingTarget;
     // W1-T15108, one rebuild per pull request head: a held rebuild already in the landing queue or on the plan for this
     // pull request and head is reused, whatever this pass's ledger view holds.
     const filed = closed && host.readHeldRebuilds !== undefined
-      ? (await host.readHeldRebuilds()).filter(h => h.prUrl === pr.prUrl && h.headSha === pr.headSha).map(h => h.id).sort(byTaskNumber)[0]
+      ? (await host.readHeldRebuilds(target)).filter(h => h.prUrl === pr.prUrl && h.headSha === pr.headSha).map(h => h.id).sort(byTaskNumber)[0]
       : undefined;
     if (filed !== undefined) {
       // A prior landing may have succeeded before closing the PR failed (or the pass may have died between them).
@@ -540,7 +542,6 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
       return { remedy: decision.remedy, heldTaskId: filed, reason: `held rebuild ${filed} for this pull request and head is on ` +
         "the plan or in the task-files landing queue; this pass reuses it (W1-T15108)" };
     }
-    const read = pr.taskId === undefined ? undefined : await host.readTaskShard(pr.taskId);
     // W1-T13047: a plan filing with no readable task file is rebuilt from the pull request's own plan files.
     const fromPr = read?.outcome !== "read" && closed && pr.isPlanFiling === true;
     if (read?.outcome === "refused" && (!fromPr || (read.target === undefined && read.reason !== "task-absent"))) {
@@ -548,7 +549,6 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
     }
     if (!fromPr && read === undefined) throw new Error("the task file of the pull request cannot be read");
     if (fromPr && (pr.planFiles ?? []).length === 0) throw new Error("the plan files the pull request adds or changes cannot be read");
-    const target = read?.target ?? host.planFilingTarget;
     if (target === undefined) throw new Error("the repository for the held plan rebuild cannot be resolved");
     // W1-T14344: the held task is a NEW file, so it is filed where the switch sends a new task; the parent's edit stays in `target`.
     const filingTarget = newTaskFileTarget(host, target);

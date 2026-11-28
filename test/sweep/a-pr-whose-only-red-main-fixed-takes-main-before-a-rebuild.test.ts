@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { test } from "node:test";
 import { parse } from "yaml";
 
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { originWithClone } from "#test/helpers/git-repo.js";
 import {
   HELD_REBUILD_RATIONALE_RE, heldRebuildOf, heldRebuildsOfTaskText, PARKED_PR_REMEDY_STEP, takeParkedPrRemedy,
   type HeldRebuild, type ParkedPrHost,
 } from "#src/lib/parked-pr-remedy.js";
 import {
   DESIGN_HOLD_MAIN_ADOPTION_FIELD, designHoldMainAdoptionDeferred, HELD_ESCALATION_SLO_MS, runSweep, type OpenPrView, type SweepDeps,
-  type UpdateBranchOutcome,
+  readMainHeldRebuilds, type UpdateBranchOutcome,
 } from "#src/lib/sweep.js";
 
 // W1-T15108: core #21068 (W1-T14905) was green but for one red step main had already fixed. Its fix round stood down on
@@ -192,7 +195,7 @@ test("W1-T15108 criterion 3: a head at main or with an attempted adoption keeps 
   }
 });
 
-test("W1-T15108 criterion 4: one rebuild per closed pull request head", async () => {
+test("W1-T15108 criterion 4: one rebuild per closed pull request head", async t => {
   const pr = { prNumber: PR, prUrl: PR_URL, headSha: HEAD, taskId: TASK, unmetCriteria: [] };
   const decision = { remedy: "close-and-rebuild" as const, reason: "the design hold covers every red check", inputCriteria: [] };
   const ctx = (cause: string, rows: Row[]) => ({ runId: "W1-T15108-test", ledgerTaskId: TASK, nowIso: new Date(NOW).toISOString(),
@@ -213,14 +216,21 @@ test("W1-T15108 criterion 4: one rebuild per closed pull request head", async ()
   assert.equal(second.landed.length, 0, "no second rebuild under another cause");
   assert.equal(reused.heldTaskId, filed.heldTaskId);
 
-  // A second pass whose ledger view lacks the first row reads the held rebuild from the queue or the plan.
-  const third = parkedHost(() => held);
+  // A merged landing is absent from the queue, so the production reader finds the held task on target origin/main.
+  const fixture = ownedFixtureDir(t, "w1-t15108-main");
+  const main = originWithClone(join(fixture.dir, "checkout"), { scope: t,
+    seed: { [first.landed[0]![0]!.relPath]: first.landed[0]![0]!.content } });
+  const third = parkedHost();
+  third.h.readTaskShard = async () => ({ outcome: "read", shard: { relPath: SHARD_REL, text: shard },
+    target: { owner: "o", repo: "remudero", checkoutDir: main.clone.dir } });
+  third.h.readHeldRebuilds = async target => readMainHeldRebuilds(target!.checkoutDir);
   const thirdRows: Row[] = [];
   const found = await takeParkedPrRemedy(pr, decision, thirdRows, third.h, ctx("needs-design", thirdRows));
-  assert.equal(third.landed.length, 0, "no second rebuild for the same head, whatever the ledger view holds");
+  assert.equal(third.landed.length, 0, "no second rebuild for the same head after its queue file merges");
   assert.equal(found.heldTaskId, filed.heldTaskId);
-  assert.deepEqual(third.closed, [PR_URL], "reusing a queued rebuild also closes its pull request");
+  assert.deepEqual(third.closed, [PR_URL], "reusing a main-held rebuild also closes its pull request");
   assert.equal(thirdRows.at(-1)?.reused, true);
+  assert.deepEqual(await readMainHeldRebuilds(main.clone.dir), held, "the actual origin/main reader finds the held rebuild");
 
   // A close failure leaves the queued task available, but does not record a taken row that could suppress the retry.
   const closeRetry = parkedHost(() => held);
