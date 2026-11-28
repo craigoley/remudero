@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 import { buildFieldTrialsCaseFiles, CaseFileTokenRefused, type CaseFilePacing, type ListPrsPage,
   type ViewPr } from "#src/lib/field-trials-case-files.js";
+import { main as runCaseFileScript } from "#scripts/private-field-trials-case-files.mjs";
 import type { FlowRow } from "#src/lib/field-trials-flow.js";
 import type { TaskCaseFile } from "#src/lib/task-case-file.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -80,6 +81,19 @@ test("W1-T14906 criterion 3 a rate-limit refusal still retries", async () => {
   assert.deepEqual(limited.built, [1]);
 });
 
+test("W1-T14906 repeated listing 401 is rethrown to stop the pass", async () => {
+  let reads = 0;
+  let remints = 0;
+  const pacing: CaseFilePacing = { nowIso: () => now, sleep: async () => {}, remint: async () => { remints += 1; } };
+  await assert.rejects(buildFieldTrialsCaseFiles(source, async () => {
+    reads += 1;
+    throw unauthorized();
+  }, async () => merged, pacing, async () => [] as TaskCaseFile[], 1_000), (error: unknown) =>
+    error instanceof CaseFileTokenRefused && /HTTP 401/.test(error.message));
+  assert.equal(reads, 2, "the listing retries once after the re-mint");
+  assert.equal(remints, 1, "the pass does not re-mint repeatedly");
+});
+
 test("W1-T14906: the nightly script stops on a 401 it cannot re-mint and keeps the last good snapshot", async (t) => {
   // The production entry path with no GitHub App configured: there is no token to renew, so the first 401 ends the
   // pass, the script exits non-zero (the wrapper's flock is released) and the previous snapshot is left in place.
@@ -105,6 +119,49 @@ test("W1-T14906: the nightly script stops on a 401 it cannot re-mint and keeps t
     RMD_FIELD_TRIALS_CORE_LEDGER: ledger.dir, RMD_FIELD_TRIALS_CASE_OUT: out,
     GH_APP_ID: "", GH_APP_INSTALLATION_ID: "", GH_APP_PRIVATE_KEY_PATH: "" };
   const script = join(REPO_ROOT, "scripts", "private-field-trials-case-files.mjs");
+
+  // Exercise the CLI's initial-token await in this process so coverage observes the result, while
+  // keeping the child-process check below for the real non-zero exit and wrapper-facing behavior.
+  const directShim = ghShim([]);
+  const envKeys = ["PATH", "RMD_FIELD_TRIALS_REPO_ROOT", "RMD_FIELD_TRIALS_CORE_LEDGER", "RMD_FIELD_TRIALS_CASE_OUT",
+    "GH_APP_ID", "GH_APP_INSTALLATION_ID", "GH_APP_PRIVATE_KEY_PATH"] as const;
+  const savedEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  Object.assign(process.env, { PATH: `${directShim.dir}:${process.env.PATH}`, RMD_FIELD_TRIALS_REPO_ROOT: repo,
+    RMD_FIELD_TRIALS_CORE_LEDGER: ledger.dir, RMD_FIELD_TRIALS_CASE_OUT: out,
+    GH_APP_ID: "", GH_APP_INSTALLATION_ID: "", GH_APP_PRIVATE_KEY_PATH: "" });
+  const errors: string[] = [];
+  const logs: string[] = [];
+  let callbackRan = false;
+  let stopped = 0;
+  try {
+    const code = await runCaseFileScript([], { startTokenRefresh: () => ({ armed: true,
+      firstResult: Promise.resolve({ ok: false, reason: "synthetic refresh result" }), stop: () => { stopped += 1; } }),
+      buildCaseFiles: async (...args: unknown[]) => {
+        const build = args[4] as (plan: { selected: string[]; prNumbers: Map<string, number>;
+          prReads: Map<number, unknown>; oldestCallTs: null }) => Promise<unknown>;
+        await build({ selected: [], prNumbers: new Map(), prReads: new Map(), oldestCallTs: null });
+        return { carry: {}, files: [], summary: {}, readFailures: [] };
+      },
+      runCaseFileCommand: async (_args: string[], options: { out: (line: string) => void }) => {
+        callbackRan = true;
+        options.out("[]");
+        return 0;
+      },
+      error: (line: string) => errors.push(line), log: (line: string) => logs.push(line) });
+    assert.equal(code, 0);
+    assert.equal(stopped, 1, "the token refresh loop stops when the pass ends");
+    assert.match(errors[0] ?? "", /token unavailable \(synthetic refresh result\)/,
+      "the initial token result is observed and reported");
+    assert.equal(callbackRan, true, "the case-file callback parses the command output");
+    assert.match(logs[0] ?? "", /field_trials\.case_files/, "the completed pass reports its snapshot");
+    writeFileSync(out, "[\"last good\"]");
+  } finally {
+    for (const key of envKeys) {
+      const value = savedEnv[key];
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+
   const failure = await promisify(execFile)(process.execPath, ["--import", "tsx", script], { cwd: REPO_ROOT, env, timeout: 120_000 })
     .then(() => undefined, (error: { code?: number; stderr?: string }) => error);
   assert.ok(failure, "the script exits non-zero");
