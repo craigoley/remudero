@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { builderTag, pruneChildEntryStore, type ProcStatRead } from "#src/lib/child-entry-store.js";
+import { builderTag, pruneChildEntryStore, readProcStat, type ProcStatRead } from "#src/lib/child-entry-store.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const DEAD_PID = 999_991;
@@ -48,6 +48,8 @@ test("W1-T14399 criterion 1: a .build- directory whose builder process has exite
     assert.deepEqual(removed.sort(), [dead, reused].sort(), "both abandoned builds go though each is seconds old");
     assert.deepEqual(readdirSync(root), []);
     assert.equal(bytes.removed, 4096 + 2048, "the removed bytes are counted");
+    // The real reader: a pid with no /proc entry reads as gone (null), never as an unknown state.
+    assert.equal(readProcStat(DEAD_PID), null);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
