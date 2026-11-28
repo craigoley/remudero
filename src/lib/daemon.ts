@@ -5081,6 +5081,9 @@ export async function runDaemon(
   let idleLaneTickCause: IdleLaneCause | undefined;
   let idleLaneTickHold: IdleLaneHold | undefined;
   let idleLaneDispatchable = 0;
+  // Precedence demand is separate from idle-lane accounting: that population includes tasks already selected or
+  // running, while build demand must include only work that has not started yet.
+  let buildDemandDispatchable = 0;
   // W1-T15291: when dispatchable build demand began waiting for a lane; review precedence ranks it by that wait.
   let buildDemandSinceMs: number | undefined;
   const noteBuildDemandSince = (sinceMs: number | undefined): void => {
@@ -5173,10 +5176,13 @@ export async function runDaemon(
   // `closeWindow: false` (a lane-change sample, taken inside the pool's refill decision) accounts and reports the change
   // but leaves the hourly summary to the tick-level sample: a refusing sink there is contained as a phase fault, whereas
   // inside a lane decision it would be a pool fault, and a failed emit (the account is rolled after it) would repeat.
-  const sampleIdleLane = (busyLanes: number, selectionRan: boolean, dispatchable?: number, closeWindow = true): void => {
+  const sampleIdleLane = (busyLanes: number, selectionRan: boolean, dispatchable?: number, closeWindow = true,
+    precedenceDispatchable?: number): void => {
     if (dispatchable !== undefined) idleLaneDispatchable = dispatchable;
+    if (precedenceDispatchable !== undefined) buildDemandDispatchable = precedenceDispatchable;
+    else if (dispatchable !== undefined) buildDemandDispatchable = dispatchable;
     const atMs = idleLaneClock.now();
-    if (idleLaneDispatchable === 0) noteBuildDemandSince(undefined);
+    if (buildDemandDispatchable === 0) noteBuildDemandSince(undefined);
     else if (buildDemandSinceMs === undefined && busyLanes < idleLaneCapacity) noteBuildDemandSince(atMs);
     const before = idleLaneAccount.state;
     idleLaneAccount = accountIdleLaneMinutes(idleLaneAccount, {
@@ -7137,6 +7143,7 @@ export async function runDaemon(
   };
   // W1-T14608: every task start ends the episode; a paged episode is cleared without holding the start up.
   const noteTaskStart = (taskId: string): void => {
+    buildDemandDispatchable = Math.max(0, buildDemandDispatchable - 1);
     noteBuildDemandSince(undefined);
     if (noStart === undefined) return;
     const nowMs = daemonClock.now();
@@ -10468,11 +10475,10 @@ export async function runDaemon(
           log("dispatch.concurrent_set", { tasks: admitted.map((t) => t.id), lane_count: laneCount });
         }
         phase = "dispatch.sample_idle_lane";
-        // Selection still contains tasks that have just started. They no longer wait for a build lane;
-        // counting them here would immediately recreate demand cleared by noteTaskStart, especially when
-        // an idle lane remains in a multi-lane pool.
-        const unstartedDispatchable = dispatchSet.filter((task) => !inFlightTasks.has(task)).length;
-        sampleIdleLane(lanes.inFlight, true, unstartedDispatchable);
+        // Keep the original lane-accounting population intact. Precedence uses all queued, unmerged work that
+        // has not started, including candidates beyond this tick's lane-capped batch.
+        const unstartedDispatchable = tickEligible.filter((task) => !inFlightTasks.has(task) && !hasChildTask(task.id)).length;
+        sampleIdleLane(lanes.inFlight, true, dispatchSet.length, true, unstartedDispatchable);
         phase = "dispatch.repository_maintenance";
         scheduleRepositoryMaintenance(true, () => lanes.inFlight);
       } catch (reason) {

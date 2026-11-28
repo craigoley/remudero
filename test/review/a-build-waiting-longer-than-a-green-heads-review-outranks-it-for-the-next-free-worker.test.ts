@@ -340,6 +340,54 @@ test("W1-T15291 criterion 4: a started task is not stale dispatchable demand whe
   assert.equal(fixAdmission?.grant.admitted, true);
 });
 
+test("W1-T15291 criterion 4: queued work beyond the lane-capped batch starts a fresh wait when a lane idles", async (t) => {
+  reset();
+  const ids = ["W1-T15193", "W1-T15194", "W1-T15195"];
+  const clock = { ms: NOW };
+  const releases = new Map<string, (result: { verdict: "merged"; taskId: string; runId: string; merged: true; costUsd: number }) => void>();
+  const started: string[] = [];
+  const rows: Logged[] = [];
+  let cleaningUp = false;
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15291-batch-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "tasks.yaml");
+  writeFileSync(path, ids.map((id) =>
+    `- id: ${id}\n  title: ${id}\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n  files: [src/${id}.ts]\n`).join(""));
+  const d = runDaemon(loadPlan(path), {
+    ...hostIndependentDaemonDeps(),
+    refreshMerged: () => (id) => id === ids[0] && cleaningUp,
+    runOne: async (id) => {
+      started.push(id);
+      if (cleaningUp) return { verdict: "merged", taskId: id, runId: `${id}-run`, merged: true, costUsd: 0 };
+      return new Promise((resolve) => releases.set(id, resolve));
+    },
+    sleep: async () => { await flush(); },
+    now: () => new Date(clock.ms),
+    checkStop: () => cleaningUp ? "fixture done" : undefined,
+    workerAdmissionHold: () => undefined,
+    log: (step, fields = {}) => rows.push({ step, fields }),
+  }, { pollIntervalMs: CADENCE, max: 1, laneCount: 2 });
+  const finish = (id: string) => releases.get(id)?.({ verdict: "merged", taskId: id, runId: `${id}-run`, merged: true, costUsd: 0 });
+  try {
+    for (let i = 0; i < 20 && started.length < 2; i++) await flush();
+    assert.deepEqual(started, ids.slice(0, 2), "the first lane-capped batch starts while the third task stays queued");
+    clock.ms += 60 * MINUTE;
+    finish(ids[0]!);
+    for (let i = 0; i < 30 && !rows.some((row) => row.step === "dispatch.lane_refill_held"); i++) await flush();
+    assert.equal(rows.find((row) => row.step === "dispatch.lane_refill_held")?.fields.reason, "phase bound");
+    assert.deepEqual(started, ids.slice(0, 2), "the third queued task is held beside the now-idle lane");
+
+    const olderFix = fixRound(21100, NOW + 30 * MINUTE, clock.ms);
+    assert.equal(olderFix.grant.admitted, true, "the remaining queued task's wait began only when the lane idled");
+    const youngerFix = fixRound(21101, clock.ms + 1, clock.ms);
+    assert.equal(youngerFix.grant.admitted, false, "the queued third task is real demand, not the two started tasks");
+  } finally {
+    cleaningUp = true;
+    for (const id of ids) finish(id);
+    await d;
+  }
+});
+
 test("W1-T15291 criterion 5: invariant:order-by-wait-only — only who starts next changes", async (t) => {
   // No dispatchable build demand: every hold and fix admission is origin/main's.
   reset();
