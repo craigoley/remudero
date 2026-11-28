@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fixedClock } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
-import { operatorNotifyLogins, type IssueGateway } from "#src/lib/escalate.js";
+import { ESCALATION_REPOSITORY_ENV, operatorNotifyLogins, type IssueGateway } from "#src/lib/escalate.js";
 import { checkInstanceLiveness } from "#src/lib/instance-gateway.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import type { Plan } from "#src/lib/plan.js";
@@ -22,7 +22,9 @@ import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const NOW = Date.parse("2026-11-28T12:00:00.000Z");
 const OWNER = "craigoley";
-const ISSUE = "https://github.com/craigoley/remudero/issues/21300";
+/** The issue `gh issue create --repo <repository>` answers with: one in the repository it was opened in. */
+const issueIn = (repository: string) => `https://github.com/${repository}/issues/21300`;
+const ISSUE = issueIn(`${OWNER}/remudero`);
 
 interface Run {
   /** Every `gh` argv the path ran, in order. */
@@ -41,9 +43,26 @@ function recordingGh(calls: string[][]): (args: string[]) => string {
   return (args) => {
     calls.push([...args]);
     if (args[0] === "api") return "[]";
-    if (args[0] === "issue" && args[1] === "create") return `${ISSUE}\n`;
+    if (args[0] === "issue" && args[1] === "create") {
+      const at = args.indexOf("--repo");
+      assert.ok(at >= 0 && args[at + 1], "every issue create names its repository");
+      return `${issueIn(args[at + 1]!)}\n`;
+    }
     return "";
   };
+}
+
+/** The SRE lane and the liveness alarm build their gateway on the HOST's escalation route (`RMD_ESCALATION_REPOSITORY`,
+ *  else the host's plan destination, else none: the engine repository then files nothing). Unpinned, the route is
+ *  whatever the process inherits, and in a process of its own (flake-screen, PR #21234) the SRE escalation filed
+ *  nothing. Pin the route to the path's own repository for this test, and restore it after. */
+function pinEscalationRoute(t: TestContext, repository: string): void {
+  const prior = process.env[ESCALATION_REPOSITORY_ENV];
+  process.env[ESCALATION_REPOSITORY_ENV] = repository;
+  t.after(() => {
+    if (prior === undefined) delete process.env[ESCALATION_REPOSITORY_ENV];
+    else process.env[ESCALATION_REPOSITORY_ENV] = prior;
+  });
 }
 
 /** sre-runbooks.ts `sreOperatorEscalation`: the runbook catalog's needs-human issue. */
@@ -123,8 +142,9 @@ const created = (run: Run) => run.calls.find((args) => args[0] === "issue" && ar
 
 for (const path of PATHS) {
   test(`W1-T15282 criterion 1: ${path.name} assigns exactly the configured operator logins, never the repository owner`, async (t) => {
+    pinEscalationRoute(t, path.repo);
     const run = await path.run(t, ["cao825"]);
-    assert.deepEqual(assignments(run), [["issue", "edit", ISSUE, "--repo", path.repo, "--add-assignee", "cao825"]],
+    assert.deepEqual(assignments(run), [["issue", "edit", issueIn(path.repo), "--repo", path.repo, "--add-assignee", "cao825"]],
       "one edit assigns the configured operator");
     for (const args of assignments(run)) assert.equal(args.at(-1)?.split(",").includes(OWNER), false, "the organization is never an assignee");
     const two = await path.run(t, ["cao825", "relief-operator"]);
@@ -133,6 +153,7 @@ for (const path of PATHS) {
   });
 
   test(`W1-T15282 criterion 2: with no operator list ${path.name} assigns nobody and files the same issue`, async (t) => {
+    pinEscalationRoute(t, path.repo);
     const bare = await path.run(t, undefined);
     assert.deepEqual(assignments(bare), [], "no assignment is attempted, so no gh write is spent on the organization");
     assert.equal(bare.steps.includes(path.assignFailed), false, "and no assign_failed row is logged");
