@@ -2904,12 +2904,18 @@ type SweepTaskReaders = Required<Pick<BuildSweepEffectsDeps, "reloadPlanForFixIm
 type ReviewExpedited = (pr: OpenPrView) => boolean;
 const sweepTaskReaders = new AsyncLocalStorage<SweepTaskReaders & { reviewExpedite?: (taskId: string) => string | undefined }>();
 
+// Match drain's expediteReason for daemon-shaped readers without introducing a dependency cycle.
+function taskReviewExpediteReason(task: Task): string | undefined {
+  const declared = typeof task.expedite === "string" ? task.expedite.trim() : "";
+  if (declared !== "") return declared;
+  return typeof task.origin === "string" && task.origin.startsWith("operator-ruling#") ? "operator ruling" : undefined;
+}
+
 /** Bind the daemon's readers through the full and light hooks, which build effects after awaiting their PR reads. */
 export function withSweepTaskReaders<Args extends unknown[], Result>(
   readers: SweepTaskReaders, sweep: (...args: Args) => Result,
 ): (...args: Args) => Result {
-  const { expediteReason } = readers;
-  if (expediteReason === undefined) return (...args) => sweepTaskReaders.run(readers, sweep, ...args);
+  const { expediteReason = taskReviewExpediteReason } = readers;
   return (...args) => {
     let publicPlan: { plan: Plan | undefined } | undefined;
     let ops: { snapshot: OpsCatalogShadowInput | undefined } | undefined;

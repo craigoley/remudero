@@ -28,19 +28,20 @@ const expediteLast = pr(151954, 8);
 const isExpedited = (candidate: OpenPrView): boolean => [expedited, expediteNext, expediteLast].includes(candidate);
 const numbers = (prs: readonly OpenPrView[]): number[] => prs.map((candidate) => candidate.prNumber);
 
-function planFor(prs: readonly OpenPrView[], expedite: string) {
+function planFor(prs: readonly OpenPrView[], expedite: string | undefined, origin?: string) {
   return mergePlanBlobs([{ label: "fixture.yaml", text: JSON.stringify(prs.map((candidate) => ({
     id: candidate.taskId, title: "fixture", repo: "fixture", status: "queued", type: "implement", depends_on: [],
-    attempts: 0, files: ["src/fixture.ts"], expedite,
+    attempts: 0, files: ["src/fixture.ts"], expedite, origin,
   }))) }]);
 }
 
 function catalog(publicPrs: readonly OpenPrView[], opsPrs: readonly OpenPrView[] = []) {
-  const publicPlan = planFor(publicPrs, " operator ask ");
-  const opsPlan = planFor(opsPrs, "ops ask");
+  return taskReaders(planFor(publicPrs, " operator ask "), planFor(opsPrs, "ops ask"));
+}
+
+function taskReaders(publicPlan: ReturnType<typeof planFor>, opsPlan: ReturnType<typeof planFor>) {
   const reads = { public: 0, ops: 0 };
   const readers = {
-    expediteReason,
     reloadPlanForFixImpl: () => { reads.public++; return publicPlan; },
     opsCatalogForContract: { repository: "fixture/ops", current: () => {
       reads.ops++;
@@ -90,9 +91,18 @@ function admissions(prs: OpenPrView[], width: number, needsPerson?: (candidate: 
     undefined, false, [], expedite).spawning;
 }
 
-test("W1-T15195 criterion 1: a width of one admits the expedited task queued fifty minutes later", () => {
+test("W1-T15195 criterion 1: a width of one admits the expedited task queued fifty minutes later", async () => {
   assert.deepEqual(admissions([ordinary, expedited], 1), [expedited]);
   assert.deepEqual(admissions([ordinary, expedited], 1, undefined, () => false), [ordinary]);
+
+  const live = fixture(1);
+  try {
+    await catalog([expedited]).run(() => runSweepLightPass([ordinary, expedited], live.deps));
+    await eventuallyStarted(live.started, 1);
+    assert.deepEqual(live.started, [expedited.prNumber]);
+  } finally {
+    await live.finish();
+  }
 });
 
 test("a run-unfiled head keeps its ordinary position even with a catalog task ID", () => {
@@ -109,6 +119,17 @@ test("W1-T15195 criterion 2: width three leaves an ordinary slot and counts expe
   const queue = [expediteLast, ordinary, expediteNext, expedited];
   assert.deepEqual(admissions(queue, 3), [expedited, expediteNext, ordinary]);
   assert.deepEqual(admissions([expedited, expediteNext, expediteLast], 3), [expedited, expediteNext]);
+
+  const fresh = fixture(3);
+  const newerOrdinary = { ...ordinary, createdAt: new Date(NOW - 60_000).toISOString() };
+  try {
+    await catalog([expedited, expediteNext], [expediteLast]).run(() =>
+      runSweepLightPass([expediteLast, newerOrdinary, expediteNext, expedited], fresh.deps));
+    await eventuallyStarted(fresh.started, 3);
+    assert.deepEqual([...fresh.started].sort(), numbers([ordinary, expedited, expediteNext]));
+  } finally {
+    await fresh.finish();
+  }
 
   const live = fixture(3);
   const firstPassTasks = catalog([expedited]);
@@ -187,7 +208,7 @@ test("W1-T15195 criterion 4: passes agree on the first pull request and preserve
 
 test("W1-T15195 criterion 5: a light pass audits each expedited head it admits", async () => {
   const live = fixture(1);
-  const tasks = catalog([expedited], [expediteNext]);
+  const tasks = catalog([expedited], [expedited, expediteNext]);
   try {
     await tasks.run(() => runSweepLightPass([ordinary, expediteNext, expedited], live.deps));
     await eventuallyStarted(live.started, 1);
@@ -206,6 +227,27 @@ test("W1-T15195 criterion 5: a light pass audits each expedited head it admits",
         reason: "ops ask", share: 1, expedited_in_flight: 0 },
     ]);
     assert.deepEqual(tasks.reads, { public: 1, ops: 1 });
+  } finally {
+    await live.finish();
+  }
+});
+
+test("daemon-shaped review readers use drain's reason for an operator ruling and ignore blank declarations", async () => {
+  const publicPlan = planFor([expedited], " \t ", "operator-ruling#42");
+  const opsPlan = planFor([ordinary], " \t ");
+  const live = fixture(1);
+  try {
+    await taskReaders(publicPlan, opsPlan).run(() => runSweepLightPass([ordinary, expedited], live.deps));
+    await eventuallyStarted(live.started, 1);
+    assert.deepEqual(live.started, [expedited.prNumber]);
+    const task = publicPlan.byId.get(expedited.taskId!);
+    assert.ok(task);
+    const reason = expediteReason(task);
+    assert.equal(reason, "operator ruling");
+    live.release(expedited);
+    await eventuallyStarted(live.started, 2);
+    assert.equal(live.started.at(-1), ordinary.prNumber);
+    assert.deepEqual(live.rows.filter((row) => row.step === "sweep.review_expedited").map((row) => row.reason), [reason]);
   } finally {
     await live.finish();
   }
