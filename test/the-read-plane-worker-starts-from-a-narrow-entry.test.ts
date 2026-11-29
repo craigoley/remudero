@@ -21,8 +21,8 @@ import {
 } from "../src/lib/tick-read-worker.js";
 import { ghShim, type GhShimRoute } from "./helpers/gh-shim.js";
 import { gitRepo } from "./helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const ENTRY = "src/lib/tick-read-worker.ts";
 
 /** Every module the file at `path` loads at runtime: static `import`/`export … from` and bare imports, never `import type`. */
@@ -193,7 +193,7 @@ test("W1-T9722: the narrow worker returns the same tick read as the inline produ
 });
 
 test("W1-T9722: a bundled read-plane worker runs under plain node and returns the same tick read", async (t) => {
-  const build = createRequire(import.meta.url)("../scripts/build-child-entries.mjs") as {
+  const build = createRequire(join(REPO_ROOT, "package.json"))(join(REPO_ROOT, "scripts", "build-child-entries.mjs")) as {
     WORKER_ENTRIES: readonly string[]; workerBundleName(module: string): string;
     buildChildEntries(opts: { root: string; entries: never[]; workers: string[]; outDir: string }): Promise<unknown>;
   };
