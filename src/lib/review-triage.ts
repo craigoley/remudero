@@ -136,6 +136,8 @@ export function reviewTriageChanges(diff: string): PullRequestChanges {
 /** The step a review writes when its verdict needs a person (cli/commands/review.ts). */
 const ESCALATED_STEP = /escalat/;
 const REVIEW_POSTED_STEP = "review.posted";
+const REVIEW_POST_REFUSED_STEP = "review.post_refused";
+const REVIEW_VERDICT_CONFLICT_STEP = "review.verdict_conflict";
 const TERMINAL_REVIEW_STATES = new Set(["success", "failure"]);
 
 const isDoc = (path: string): boolean => !path.startsWith("plan/") && !isTest(path)
@@ -196,7 +198,11 @@ function reviewOutcomes(lines: readonly Record<string, unknown>[]): Map<string, 
   for (const line of lines) {
     const head = typeof line.head_sha === "string" ? line.head_sha : undefined;
     if (head === undefined || typeof line.step !== "string") continue;
-    if (ESCALATED_STEP.test(line.step)) outcomes.set(head, "true");
+    // Explicit requests for human adjudication take precedence over a posted terminal row for
+    // the same head (a disputed pass can leave a standing failure in the ledger).
+    if (ESCALATED_STEP.test(line.step)
+      || line.step === REVIEW_POST_REFUSED_STEP && line.outcome === "disputed_pass_held"
+      || line.step === REVIEW_VERDICT_CONFLICT_STEP) outcomes.set(head, "true");
     else if (line.step === REVIEW_POSTED_STEP && TERMINAL_REVIEW_STATES.has(String(line.state)) && !outcomes.has(head))
       outcomes.set(head, "false");
   }
@@ -293,10 +299,13 @@ export async function readReviewTriageLines(stateDir: string): Promise<Record<st
   // Keep the history-wide score, but let the union reader skip every unrelated ledger step.
   // These are the only records consumed below: triage answers and review outcomes for a head.
   for await (const line of openLedgerUnion(stateDir, {
-    step: [DECISION_ANSWERED_STEP, REVIEW_POSTED_STEP, "review.cannot_evaluate_escalated"], dedupe: false,
+    step: [DECISION_ANSWERED_STEP, REVIEW_POSTED_STEP, REVIEW_POST_REFUSED_STEP, REVIEW_VERDICT_CONFLICT_STEP,
+      "review.cannot_evaluate_escalated"], dedupe: false,
   })) {
     if (line.step === DECISION_ANSWERED_STEP ? line.role === REVIEW_TRIAGE_ROLE
-      : typeof line.head_sha === "string" && (line.step === REVIEW_POSTED_STEP || ESCALATED_STEP.test(String(line.step))))
+      : typeof line.head_sha === "string" && (line.step === REVIEW_POSTED_STEP
+        || line.step === REVIEW_POST_REFUSED_STEP || line.step === REVIEW_VERDICT_CONFLICT_STEP
+        || ESCALATED_STEP.test(String(line.step))))
       lines.push(line);
   }
   return lines;

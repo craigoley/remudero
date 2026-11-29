@@ -106,6 +106,31 @@ test("W1-T14842 criterion 2: needs_human is scored against the review outcome", 
   assert.equal(needsHuman.unreadable, 0);
 });
 
+test("W1-T14842 criterion 2: needs_human is scored against the review outcome for explicit adjudications", async (t) => {
+  const { dir } = ownedFixtureDir(t, "review-triage-human-outcomes");
+  const disputed = "1".repeat(40);
+  const conflict = "2".repeat(40);
+  const ordinaryRefusal = "3".repeat(40);
+  const rows = [
+    triageRow(disputed, [yesNo("needs_human", 0.95)]),
+    triageRow(conflict, [yesNo("needs_human", 0.95)]),
+    triageRow(ordinaryRefusal, [yesNo("needs_human", 0.95)]),
+    // A disputed pass holds the review pending even though the standing failure remains recorded.
+    { step: "review.posted", head_sha: disputed, state: "failure" },
+    { step: "review.post_refused", head_sha: disputed, outcome: "disputed_pass_held" },
+    // A conflicting verdict explicitly requires operator adjudication.
+    { step: "review.posted", head_sha: conflict, state: "success" },
+    { step: "review.verdict_conflict", head_sha: conflict, prior_state: "success", attempted_state: "failure" },
+    // Other refusals do not necessarily ask a person, so without a terminal outcome truth is unknown.
+    { step: "review.post_refused", head_sha: ordinaryRefusal, attempted_state: "success", reason: "publisher unavailable" },
+  ];
+  writeLedger(rows, { dir: join(dir, "state") });
+
+  const lines = await printedReviewTriageScores(join(dir, "state"));
+  assert.equal(lines.length, 1);
+  assert.match(lines[0]!, /^fixture-triage needs_human right=2 wrong=0 abstained=0 rejected=0 unreadable=1 /);
+});
+
 test("W1-T14842 criterion 3: an unreadable truth is counted apart", () => {
   const rows = [
     // An old row: no head and no recorded changes.
