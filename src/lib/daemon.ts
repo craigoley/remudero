@@ -10259,6 +10259,9 @@ export async function runDaemon(
             .then(conclude, (e) => { readFailed(e); return conclude(); });
         const conclude = (): Task | undefined | Promise<Task | undefined> => {
           const review = reviewAfterSelection ? holdReviewPrecedence("lane-refill") : undefined;
+          // A review hold may take precedence over an empty expedite refill, but that selection still
+          // represents the WIP-held path and must not erase ordinary build demand.
+          if (expediteSelecting && !next) offered = undefined;
           if (!review && boardUnreadable && inFlightTasks.size > 0) {
             timing.write();
             return grow ? holdGrow(lane, reason!) : parkLane(lane, finished!, reason!, phaseAgeMs);

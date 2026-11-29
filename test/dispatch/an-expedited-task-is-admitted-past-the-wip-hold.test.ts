@@ -565,7 +565,7 @@ test("W1-T15171 criterion 3: an expedite-only tick cannot page for held ordinary
   }
 });
 
-test("W1-T15171 criterion 3: an empty expedite-only tick preserves ordinary build demand", async (t) => {
+test("W1-T15171 criterion 3: an empty expedite-only tick preserves ordinary build demand through review precedence", async (t) => {
   t.after(() => recordBuildDemandSince(undefined));
   const ledger = expediteHistory(t);
   const { plan } = fixture(t, [
@@ -587,15 +587,15 @@ test("W1-T15171 criterion 3: an empty expedite-only tick preserves ordinary buil
     refreshMerged: () => (id) => id === "MERGED",
     checkQueueGovernor: () => {
       if (sleeps === 0) return ++initialGovernorReads === 1 ? undefined : pressure;
-      return sleeps === 1 ? growing : undefined;
+      return sleeps === 1 || sleeps === 2 ? growing : undefined;
     },
     openPrCount: () => 3,
     readExpeditePastWipHistory: expeditePastWipHistoryReader(ledger.ledgerPath),
-    isIndependentFailureBlocked: () => sleeps === 2,
+    isIndependentFailureBlocked: () => sleeps === 3,
     now: () => new Date(epoch + sleeps * 300_000),
     log: ledger.log,
     runOne: async (id) => { started.push(id); return result(id); },
-    checkStop: () => sleeps >= 3 ? "test done" : undefined,
+    checkStop: () => sleeps >= 4 ? "test done" : undefined,
     sleep: async () => {
       sleeps++;
       const claim = yieldingFixClaim("light", () => ({ admitted: true }), [
@@ -607,10 +607,10 @@ test("W1-T15171 criterion 3: an empty expedite-only tick preserves ordinary buil
   }, { laneCount: 1, wipLimit: 10, pollIntervalMs: 1000 });
   assert.deepEqual(started, []);
   const rows = readLedgerLines(ledger.ledgerPath);
-  assert.deepEqual(rows.filter((row) => row.step === "daemon.queue_governor").map((row) => row.held_by), ["memory", "wip"]);
-  assert.equal(rows.filter((row) => row.step === "dispatch.selection_timing").length, 3);
-  assert.deepEqual(fixAdmissions, [false, false, true],
-    "memory stamps demand, the expedite-only selection preserves it, and an ordinary empty selection clears it");
+  assert.deepEqual(rows.filter((row) => row.step === "daemon.queue_governor").map((row) => row.held_by), ["memory", "wip", "wip"]);
+  assert.equal(rows.filter((row) => row.step === "dispatch.selection_timing").length, 4);
+  assert.deepEqual(fixAdmissions, [false, false, false, true],
+    "memory stamps demand, review-held expedite selections preserve it, and a later ordinary empty selection clears it");
 });
 
 // ── W1-T15171 review at 13:09Z on d92219dbd3: the core daemon wrote only the admission, so a run refused before
