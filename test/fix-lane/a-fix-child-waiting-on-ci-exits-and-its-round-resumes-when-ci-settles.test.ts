@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import * as sweep from "#src/lib/sweep.js";
 import type { OpenPrView, SweepDeps } from "#src/lib/sweep.js";
 import { buildFixRungDispatchArgs, runFixRung } from "#test/helpers/run-task-test.js";
-import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 const taskId = "W1-T15286";
 const prNumber = 15286;
@@ -16,18 +14,13 @@ const branch = `run-${taskId}-1795967766352`;
 const conflict = { files: [{ path: "src/example.ts", oursDeleted: 0, theirsDeleted: 0 }], oursLog: "ours", theirsLog: "theirs" };
 
 function fixture(t: TestContext) {
-  const { dir } = ownedFixtureDir(t, "fix-ci-handoff");
-  const checkout = join(dir, "checkout");
-  mkdirSync(checkout);
-  const git = (args: string[]) => execFileSync("git", args, { cwd: checkout, encoding: "utf8" }).trim();
-  git(["init", "-q"]);
-  const commit = (message: string) => git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
-    "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-qm", message]);
-  commit("initial");
-  const initialHead = git(["rev-parse", "HEAD"]);
-  commit("fixed");
-  const pushedHead = git(["rev-parse", "HEAD"]);
-  git(["checkout", "-q", "--detach", initialHead]);
+  const repo = gitRepo({ scope: t, kind: "fix-ci-handoff" });
+  const dir = repo.dir;
+  const checkout = dir;
+  const initialHead = repo.git("rev-parse", "HEAD");
+  repo.git("-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-qm", "fixed");
+  const pushedHead = repo.git("rev-parse", "HEAD");
+  repo.git("checkout", "-q", "--detach", initialHead);
   const rows: Record<string, unknown>[] = [];
   const ledgerPath = join(dir, "ledger.ndjson");
   const log = (step: string, fields?: Record<string, unknown>) =>
@@ -49,7 +42,7 @@ function fixture(t: TestContext) {
     fixProgressJudge: async () => ({ verdict: "continue", reason: "permit the fixture round" }),
     spawn: async () => {
       spawns++;
-      git(["checkout", "-q", "--detach", pushedHead]);
+      repo.git("checkout", "-q", "--detach", pushedHead);
       return {
         sessionId: "session", costUsd: 0, numTurns: 1, text: "REPORT\nfixed\nFIX_OUTCOME: FIXED\nPR_URL: (unchanged)",
         blocks: [], stderr: "", subtype: "success", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],

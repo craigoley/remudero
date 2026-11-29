@@ -904,6 +904,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "fix.done",
   "fix.learnings_shadow",
   "fix.learnings_outcome",
+  "fix.ci_wait_handoff", // A settled check resumes this round across a daemon restart or ledger rotation.
   "fix.live_round_resumed", // The sweep uses this row to end the round's CI wait.
   "fix.self_check", // W1-T14136: what a fix round's pre-push review left uncleared, kept for the after-deploy measure.
   "fix.progress_judged", // the sweep labels each judged PR from its newest judgement; rotated away, the label reverts to the stale strike ratio.

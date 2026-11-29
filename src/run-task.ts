@@ -9109,16 +9109,17 @@ export function formerBoundStandIn(reached: () => boolean,
 
 export async function runFixRung(opts: FixRungOptions): ReturnType<RunTaskCommandHost["runFixRung"]> {
   const options = asyncFixRungOptions(opts, hostWorktreeGitAsync);
-  return runFixRungFromModule({ ...options, readCiWaitTranscript: opts.readCiWaitTranscript ?? (async ({ runId, rung }) => {
+  options.readCiWaitTranscript ??= async ({ runId, rung }) => {
     if (!/^[\w-]+$/.test(runId) || !/^fix-\d+-\d+$/.test(rung)) throw new Error("invalid archived fix transcript identity");
     const saved = await readFileAsync(transcriptPathFor(opts.config.root, opts.taskId, runId, rung), "utf8");
     const headerEnd = saved.indexOf("\n---\n");
     if (!saved.startsWith("---\n") || headerEnd === -1) throw new Error("invalid archived fix transcript header");
     return saved.slice(headerEnd + "\n---\n".length).trimStart();
-  }) }, fixCommandHost());
+  };
+  return runFixRungFromModule(options, fixCommandHost());
 }
 
-function asyncFixRungOptions(opts: Parameters<RunTaskCommandHost["runFixRung"]>[0], git: typeof hostWorktreeGitAsync) {
+function asyncFixRungOptions(opts: FixRungOptions, git: typeof hostWorktreeGitAsync) {
   // Upgrade the extracted run verb's production readers while preserving injected readers.
   const daemonReaders = opts.deps.readLiveState === ghLiveState;
   const deps: typeof opts.deps = {

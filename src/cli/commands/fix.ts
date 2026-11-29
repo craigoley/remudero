@@ -3081,10 +3081,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     noteCiWait(ci);
     if (handoff.workerRound) {
       const { runId, attempt, round } = handoff.workerRound;
-      const history = deps.ledgerLines?.() ?? readLedgerLines(deps.ledgerPath);
+      const history = state === "green"
+        ? deps.ledgerLines?.() ?? fixRoundArchiveRows(await readSweepRepairHistory(deps.ledgerPath))
+        : undefined;
       deps.log("fix.learnings_outcome", { run_id: runId, task_id: opts.taskId, pr_number: prNumber, pr_url: opts.prUrl,
         round_id: handoff.roundId, attempt, round, head_sha: null, outcome: state, pushed_head_sha: handoff.headSha,
-        ...(state === "green" ? { rounds_to_green: fixLearningsRoundsToGreen(history, opts.taskId) } : {}) });
+        ...(history === undefined ? {} : { rounds_to_green: fixLearningsRoundsToGreen(history, opts.taskId) }) });
     }
     const outcome = await completeCi(ci, { ...handoff, fixMode: handoff.mode, pushedHeadSha: handoff.headSha, transcript,
       priorUnmetClaims: new Set(handoff.priorUnmetClaims) });

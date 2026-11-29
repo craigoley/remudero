@@ -22780,6 +22780,7 @@ async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefi
   }
   hostedFixGrants.add(grantKey);
   let grant: PrFixAdmission | undefined;
+  let chargeHeld = true;
   try {
     try {
       grant = timedFixStage(deps.log, deps.stageClock, envelope.pr, "child-admission", () =>
@@ -22802,6 +22803,13 @@ async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefi
     const outcome = await effects.dispatchFix(
       envelope.pr, { ...envelope.evidence, ...(effects.fixProgressJudge === undefined ? {} : { progressJudge: effects.fixProgressJudge }) },
       (phase) => {
+        // An owned push exits through the handoff. A fallback wait can release projected growth
+        // while host memory admission still accounts for the live child's RSS and swap.
+        if (phase === "ci-wait" && grant?.admitted && grant.lock !== undefined && chargeHeld) {
+          chargeHeld = false;
+          grant.releaseCharge?.();
+          markFixAdmissionChargeReleased(grant.lock);
+        }
         deps.onPhase?.(phase);
         deps.log("sweep.fix.child_phase", { pr_number: envelope.pr.prNumber, head_sha: envelope.pr.headSha, phase });
       },
@@ -22811,7 +22819,8 @@ async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefi
     if (declined !== undefined) throw new Error(`fix dispatch refused: ${declined}`);
   } finally {
     try {
-      if (grant?.admitted) grant.release?.();
+      if (grant?.admitted && (chargeHeld || grant.lock === undefined)) grant.release?.();
+      else if (grant?.admitted && grant.lock !== undefined && !grant.adopted) releaseOwnedFixClaim(grant.lock.path, grant.lock.owner);
     } finally {
       hostedFixGrants.delete(grantKey);
     }
