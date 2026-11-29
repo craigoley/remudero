@@ -53,13 +53,28 @@ test("W1-T14846 criterion 1: a decision request is admitted inside its share", (
 test("W1-T14846 criterion 2: other traffic cannot spend the unused share", (t) => {
   const wantUsd = openWeightReservationUsd(DEPLOYMENT, 1_000);
   assert.ok(wantUsd > 0 && wantUsd < 9);
-  // Fits the plain $10 cap by one cent, but only by spending the $0.05 share no decision request has used.
-  const { config } = fixture(t, { reservations: spent(10 - wantUsd - 0.01, false) });
+  // A squeeze day: fits the $50 squeeze-day cap by one cent, but only by spending the $0.05 share no
+  // decision request has used.
+  const { config } = fixture(t, { reservations: spent(50 - wantUsd - 0.01, true) });
   assert.equal(refusalLimit(() => reserveOpenWeightBudget(config, { requestId: "large", deployment: DEPLOYMENT,
-    requestBodyBytes: 1_000, atIso: ISO })), "decision-share");
+    requestBodyBytes: 1_000, atIso: ISO, squeezed: true })), "decision-share");
   // The observation reports the share and its unused part.
   const share = readOpenWeightAllowance(config, { deployments: [DEPLOYMENT], atIso: ISO }).decisionShare;
   assert.deepEqual({ shareUsd: share.shareUsd, unusedUsd: share.unusedUsd }, { shareUsd: 0.05, unusedUsd: 0.05 });
+});
+
+test("W1-T14846 guard: on a normal day an ordinary request is admitted exactly as before", (t) => {
+  // The same one-cent margin as criterion 2, but under the normal cap with no squeeze in force: nothing
+  // is held back, so the request is admitted and the observed headroom is the plain cap less committed.
+  const wantUsd = openWeightReservationUsd(DEPLOYMENT, 1_000);
+  const committedUsd = 10 - wantUsd - 0.01;
+  const { config } = fixture(t, { reservations: spent(committedUsd, false) });
+  const before = readOpenWeightAllowance(config, { deployments: [DEPLOYMENT], atIso: ISO }).deployments[0]!;
+  assert.equal(before.limit, "fleet");
+  assert.ok(Math.abs(before.remainingUsd - (10 - committedUsd)) < 1e-12);
+  const admitted = reserveOpenWeightBudget(config, { requestId: "large", deployment: DEPLOYMENT, requestBodyBytes: 1_000, atIso: ISO });
+  assert.equal(admitted.capUsd, 10);
+  assert.equal(admitted.reservedUsd, wantUsd);
 });
 
 test("W1-T14846 criterion 3: the share is measured from settled decision spend", (t) => {

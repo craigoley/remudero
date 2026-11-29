@@ -5148,9 +5148,11 @@ export async function sendCashRequest(config: Config, input: CashTransportOption
         const requestId = `${prefix}-${++attempts}`;
         const identity: CashRequestIdentity = { requestId, attemptId: prefix, provider: "cash", deployment: input.deployment, endpoint: cashEndpointIdentity(endpoint) };
         const atIso = clock.iso();
-        // Normal posture (no `squeezed`), with the real cap pair so a decision request's share can use
-        // the squeeze-day cap when today's other traffic is in force under it (W1-T14846).
-        const reservation = reserveOpenWeightBudget(config, { requestId, identity, deployment: input.deployment,
+        // Normal posture. Only a decision request gets the real cap pair, so its share can use the
+        // squeeze-day cap when that cap is in force today (W1-T14846); every other caller is held to the
+        // normal figure alone and never reads the squeezed one (W1-T12413 criterion 3).
+        const reserveConfig = input.source === DECISION_MODEL_CASH_SOURCE ? config : { ...config, dailyCapUsd: normalCapUsd };
+        const reservation = reserveOpenWeightBudget(reserveConfig, { requestId, identity, deployment: input.deployment,
           requestBodyBytes, atIso, outputTokenCeiling: input.outputTokenCeiling, source: input.source, ...(input.price ? { price: input.price } : {}) });
         reservedUsd += reservation.reservedUsd;
         pending = { requestId, identity, atIso, reservation };
@@ -5476,9 +5478,10 @@ function cashAllowanceLimits(state: OpenWeightAllowanceState, caps: CashCaps, de
   const fleetCapUsd = state.fleetCapUsd ?? Infinity;
   const committedUsd = openWeightCommittedUsd(state);
   const share = decisionShareReading(state, caps.normalUsd);
+  // The squeeze-day cap is in force today when any reservation today was made in squeezed posture.
+  const squeezeToday = Object.values(state.reservations).some(row => row.squeezed === true);
   if (source === DECISION_MODEL_CASH_SOURCE) {
-    // The largest cap in force today: a squeezed reservation today means the squeeze-day cap is in force.
-    const squeezeToday = Object.values(state.reservations).some(row => row.squeezed === true);
+    // The largest cap in force today.
     const dayCapUsd = Math.min(Math.max(caps.postureUsd, squeezeToday ? caps.squeezedUsd() : caps.normalUsd), fleetCapUsd);
     return [
       { committedUsd: share.committedUsd, capUsd: share.shareUsd, limit: "decision-share" },
@@ -5486,10 +5489,10 @@ function cashAllowanceLimits(state: OpenWeightAllowanceState, caps: CashCaps, de
     ];
   }
   const postureCapUsd = Math.min(caps.postureUsd, fleetCapUsd);
-  const limits: CashAllowanceLimit[] = [
-    { committedUsd, capUsd: postureCapUsd, limit: "fleet" },
-    { committedUsd, capUsd: postureCapUsd - share.unusedUsd, limit: "decision-share" },
-  ];
+  const limits: CashAllowanceLimit[] = [{ committedUsd, capUsd: postureCapUsd, limit: "fleet" }];
+  // Operator decision 2026-11-29: the unused share is held back from other traffic ONLY while the
+  // squeeze-day cap is in force. On a normal day other requests see exactly the headroom they had.
+  if (squeezeToday) limits.push({ committedUsd, capUsd: postureCapUsd - share.unusedUsd, limit: "decision-share" });
   if (isFoundryClaudeDeployment(deployment)) {
     const reservations = Object.fromEntries(Object.entries(state.reservations)
       .filter(([, row]) => row.deployment !== undefined && isFoundryClaudeDeployment(row.deployment)));
