@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { checkCommitMessage } from "#src/lib/commit-message.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import {
   fitDependabotTitle,
   overallSemverLevel,
@@ -79,7 +80,7 @@ test("W1-T14814 a persistent subject-case prefix is refused without retitling", 
     reason: "the fitted title still violates subject-case",
   });
 
-  const directory = mkdtempSync(join(tmpdir(), "dep-review-title-"));
+  const directory = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}dep-review-title-`));
   try {
     let retitles = 0;
     const outcome = await reconcileDependabotTitle({
