@@ -413,7 +413,7 @@ import { loadTestManifestProbe, refreshTestManifestProposalAsync, testGardenSpec
 import { exportGardenSpec } from "./lib/export-gardener.js";
 import { CI_FRICTION_HALF_LIFE_MS, ciFrictionCauseKey, ciFrictionRoundMatchesCause, ciFrictionRoundsFromLedger, ciFailureLedgerEntry, ciFrictionGardenSpec, readCiFrictionHandFixes, readCiFrictionLedgerRecords, readGateFireRateReport, gitCiFrictionOwnerSearch, readCiFrictionPlanState, readCiFrictionPlanTimeline, renderCiFrictionReplay, replayCiFriction, type CiFrictionGardenSources, type CiFrictionGit } from "./lib/ci-friction-gardener.js";
 import { flowGardenSpec } from "./lib/flow-remedy-gardener.js";
-import { fixLaneGardenSpec } from "./lib/fix-lane-gardener.js";
+import { FIX_LANE_WINDOW_MS, fixLaneGardenSpec, readOperatorInterventions, type FixLaneSources, type InterventionRead } from "./lib/fix-lane-gardener.js";
 import { conflictedFilePaths, hotFileGardenSpec, readMainHistory, type HotFileGardenSources } from "./lib/hot-file-gardener.js";
 import {
   gardenFamilyRecord, ledgerCorpusSpan, machineJudgeFoundWork, machineJudgeInputsAsync, machineJudgePlanSource, mechanicalDecisions, operatorRulingTimes, readOperatorReleaseRecords,
@@ -1107,6 +1107,7 @@ import {
   createProposalShardReader,
   proposalShardDir,
   pruneOrphanedDraftsAsync,
+  ProposalRegistryBusyError,
   parseProposalRegistry,
   parseSupersedesExpr,
   deriveTaskReferent,
@@ -1128,6 +1129,7 @@ import {
   captureInboxDraftSnapshot,
   inboxDraftGeneration,
   commitInboxDraftOutcomes,
+  commitInboxDraftOutcomesAsync,
   readDraftCashResumes,
   parseDraftedCandidate,
   lintDraftedFragmentWithRepair,
@@ -1385,7 +1387,7 @@ import { cashInvoiceAccounts, costExportDigest, newestCostExportAsync, readCashI
   recordCashInvoiceVerdicts, type CashInvoiceReconciliation, type CostExportSource } from "./lib/cash-invoice-reconcile.js";
 import { askDecisionModel, decisionsCommand } from "./lib/decision-model.js";
 import { judgeReplayCommand, parseJudgeReplayLane, replayJudgeCorpus } from "./lib/judge-replay-batch.js";
-import { reviewTriageCandidates, triagePullRequest } from "./lib/review-triage.js";
+import { printedReviewTriageScores, reviewTriageCandidates, triagePullRequest } from "./lib/review-triage.js";
 import {
   PROGRESS_WATCHDOG_READ_STEPS,
   captureDiagnosticsBundle,
@@ -29389,6 +29391,62 @@ const TASK_FILES_ONLY_GARDENS: ReadonlySet<GardenName> = new Set(["ci-friction",
 /** One pass of one garden; it logs its own failure under the garden's own step name and never throws. */
 export type RegisteredGardenPass = (() => void | Promise<void>) & { due?: () => boolean | Promise<boolean> };
 
+type FixLanePrOpenings = { ok: true; times: ReadonlyMap<number, number> } | { ok: false; reason: string };
+
+export async function readFixLanePrOpenings(
+  { owner, repo }: Pick<FixLaneSources, "owner" | "repo">,
+  sinceMs: number,
+  fetch: (args: string[]) => Promise<unknown> = ghJsonAsync,
+): Promise<FixLanePrOpenings> {
+  const times = new Map<number, number>();
+  let cursor: string | null = null;
+  try {
+    for (;;) {
+      const query = `query { repository(owner:${JSON.stringify(owner)}, name:${JSON.stringify(repo)}) {
+        pullRequests(first:100, after:${JSON.stringify(cursor)}, orderBy:{field:CREATED_AT, direction:DESC}) {
+          nodes { number createdAt }
+          pageInfo { hasNextPage endCursor }
+        }
+      } }`;
+      const response = await fetch(["api", "graphql", "-f", `query=${query}`]) as {
+        data?: { repository?: { pullRequests?: {
+          nodes?: Array<{ number?: number; createdAt?: unknown } | null>;
+          pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+        } } }; errors?: unknown[];
+      } | null;
+      if (response?.errors?.length) return { ok: false, reason: "fix-lane PR opening times returned GraphQL errors" };
+      const page = response?.data?.repository?.pullRequests;
+      if (page === undefined) return { ok: false, reason: "fix-lane PR opening times missing from GraphQL response" };
+      if (!Array.isArray(page.nodes)) return { ok: false, reason: "fix-lane PR opening times returned no node list" };
+      for (const row of page.nodes) {
+        const createdAt = row?.createdAt;
+        const ms = typeof createdAt === "string" ? Date.parse(createdAt) : NaN;
+        if (typeof row?.number !== "number" || !Number.isFinite(ms)) return { ok: false, reason: "fix-lane PR opening time unreadable" };
+        if (ms < sinceMs) return { ok: true, times };
+        times.set(row.number, ms);
+      }
+      if (page.pageInfo?.hasNextPage === false) return { ok: true, times };
+      const next = page.pageInfo?.endCursor;
+      if (page.pageInfo?.hasNextPage !== true || !next || next === cursor) return { ok: false, reason: "fix-lane PR opening times pagination incomplete" };
+      cursor = next;
+    }
+  } catch (error) {
+    return { ok: false, reason: `fix-lane PR opening times unreadable: ${String(error)}` };
+  }
+}
+
+// The opening-time scan covers the entire intervention window. Any older PR was already open
+// when a candidate in that window was committed, so it does not need a date lookup.
+export function filterFixLaneInterventions(result: InterventionRead, openings: FixLanePrOpenings): InterventionRead {
+  if (!result.ok) return result;
+  if (!openings.ok) return openings;
+  return { ok: true, interventions: result.interventions.filter(i => {
+    if (i.kind !== "push" && i.kind !== "update-branch") return true;
+    const openedAt = openings.times.get(i.pr);
+    return openedAt === undefined || Date.parse(i.at) >= openedAt;
+  }) };
+}
+
 /** W1-T8864: the issue-revalidation garden's ports that live here: the plan, the reconciler's referent
  *  derivation over the garden's own issue list, and the judge on the escalation judge's mount. Each loads
  *  on first use, never at build time. `seams` stand in for the plan, the reconciler's GitHub reads and the
@@ -29694,10 +29752,27 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     // are clustered and priced once a UTC day; the top class is drafted as ONE remedy through the flow ladder.
     case "fix-lane": {
       const d = deps("fix-lane", raiseDuplicate);
-      return gardenPass(fixLaneGardenSpec(d, {
+      const sources: FixLaneSources = {
         owner, repo, mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
         escalate: sreOperatorEscalation({ owner, repo, ledgerPath: join(stateDir, LEDGER_FILENAME), log, operatorLogins: config.operatorGithubLogins }),
-      }), d);
+      };
+      const due = gardenPass(fixLaneGardenSpec(d, sources), d).due!;
+      return withDue(async () => {
+        let openings: FixLanePrOpenings | undefined;
+        const spec = fixLaneGardenSpec(d, {
+          ...sources,
+          interventions: (prs, sinceMs, records) => {
+            const read = readOperatorInterventions(sources, prs, sinceMs, records);
+            return openings === undefined ? read : filterFixLaneInterventions(read, openings);
+          },
+        });
+        const inventoryAsync = spec.inventoryAsync!;
+        spec.inventoryAsync = async () => {
+          openings = await readFixLanePrOpenings(sources, (d.clock ?? systemClock).now() - FIX_LANE_WINDOW_MS);
+          return inventoryAsync();
+        };
+        await gardenPass(spec, d)();
+      }, due);
     }
     // W1-T4439: aggregate complete coverage-shard shadow records before W1-T4406
     // may narrow CI. A real miss opens a parked task naming the observed edge.
@@ -38407,6 +38482,12 @@ function createInboxBakeoffReplay(
   };
 }
 
+/** How long the draft rung's post-batch commit waits for the proposal registry lock. Each outcome it carries cost a
+ *  draft spawn, so it outwaits ordinary registry writers; the bound still keeps a stuck holder from pinning the rung. */
+export const INBOX_DRAFT_COMMIT_WAIT_MS = 30_000;
+/** How long the rung's opening flush of earlier receipts waits for that lock before it leaves them to the next pass. */
+export const INBOX_DRAFT_FLUSH_WAIT_MS = 2_000;
+
 /**
  * The daemon's per-poll DRAFT rung (W1-T192, ratifies P25's autonomous half). Reachable from
  * the daemon's OWN `deps.sweep()` seam (daemon.ts:274) — wired into {@link buildSweepHook}
@@ -38464,13 +38545,29 @@ export function buildInboxDraftHook(
     try {
       const registryPath = join(inboxRoot, "state", "inbox-proposals.json");
       const causalScope = { repository: `${owner}/${repo}` };
-      commitInboxDraftOutcomes({ stateDir: join(inboxRoot, "state"), scope: causalScope, snapshots: [], outcomes: [], log });
+      // 2026-11-29: flushing an earlier pass's receipts is recovery, and they stay on disk in the outbox, so a busy
+      // registry lock leaves the flush to the next pass instead of ending this one before it drafts.
+      try {
+        await commitInboxDraftOutcomesAsync({ stateDir: join(inboxRoot, "state"), scope: causalScope, snapshots: [], outcomes: [], log,
+          maxWaitMs: INBOX_DRAFT_FLUSH_WAIT_MS });
+      } catch (e) {
+        if (!(e instanceof ProposalRegistryBusyError)) throw e;
+        log("inbox.draft_outbox_flush_deferred", { outcome: e.outcome, error: e.message });
+      }
       const proposals: Proposal[] = parseProposalRegistry(readFileIfExists(registryPath));
       if (proposals.length === 0) return; // no active proposals — no spend
       const ledgerPath = planningStore?.ledgerPath ?? ledgerPathFor(config);
 
       const draftsPath = join(inboxRoot, "state", "inbox-drafts.json");
-      const pruned = await pruneOrphanedDraftsAsync(draftsPath, registryPath, shardReader);
+      // 2026-11-28: the prune is housekeeping, so a busy registry lock defers it to the next pass instead of
+      // ending the rung. At 16:17Z a 2 s lock deadline here threw to the outer catch and the pass drafted nothing.
+      let pruned: Awaited<ReturnType<typeof pruneOrphanedDraftsAsync>>;
+      try {
+        pruned = await pruneOrphanedDraftsAsync(draftsPath, registryPath, shardReader);
+      } catch (e) {
+        if (!(e instanceof ProposalRegistryBusyError)) throw e;
+        log("inbox.drafts_prune_deferred", { outcome: e.outcome, error: e.message });
+      }
       if (pruned && pruned.count > 0) log("inbox.drafts_pruned", { count: pruned.count, bytes_before: pruned.bytesBefore, bytes_after: pruned.bytesAfter });
       // ── W1-T2569: THE RE-ENTRANCY GUARD ───────────────────────────────────────────────────
       // THE BOUND STOPS AWAITING; IT DOES NOT CANCEL. `DEFAULT_SWEEP_WALL_CLOCK_BOUND_MS`
@@ -38726,7 +38823,10 @@ export function buildInboxDraftHook(
       // Re-read under the shared registry lock, adopt only this batch's unchanged generations,
       // and persist completion before publication. Never spread an old whole-cache snapshot
       // over unrelated writes or mark newer direction attempted when an older worker finishes.
-      commitInboxDraftOutcomes({ stateDir: join(inboxRoot, "state"), scope: causalScope, snapshots, outcomes, lane: draftLane, log });
+      // 2026-11-29: this batch's outcomes exist only in memory until this commit lands, so it waits off the event loop
+      // for the registry lock rather than dropping a paid batch after the synchronous 2 s deadline.
+      await commitInboxDraftOutcomesAsync({ stateDir: join(inboxRoot, "state"), scope: causalScope, snapshots, outcomes, lane: draftLane, log,
+        maxWaitMs: INBOX_DRAFT_COMMIT_WAIT_MS });
       draftBatchNumber++;
       for (const outcome of outcomes) {
         if (!outcome.ok && outcome.cashDeferred && outcome.snapshot) {
@@ -44895,7 +44995,7 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "decisions",
-    syntax: "rmd decisions probe --candidate <name> --input-file <file> --questions-file <file> [--role <role>]",
+    syntax: "rmd decisions probe --candidate <name> --input-file <file> --questions-file <file> [--role <role>] | rmd decisions triage-scores",
     summary: "Ask one decision model one question set about one input, and print the row it wrote.",
     detail: "W1-T12416: sends ONE paid cash request to a candidate named in the decision_models section of .remudero/mounts.yaml. The questions file is a JSON array of yes-no, choice (2 to 255 typed options) and score (2 to 10 ordered levels) questions, each with a name and instructions; a bad set is refused before any reservation. The request reserves on its input size plus a 64-token output margin against the normal daily cash cap, settles from the reply's usage at the candidate's own price row, and writes one decision.answered row: role, input digest, candidate, deployment, served model, latency, reserved and settled dollars, usage, and each question's distribution, abstention or rejection. A candidate whose cashDeploymentEndpoints entry or key is missing is unavailable and sends nothing. Shadow only: no gate, route or judge reads the row. Exit 0 answered, 1 refused, unavailable or failed, 2 bad usage.",
   },
@@ -46109,7 +46209,8 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     (dir, sinceMs, login) => ghBrokerLoginStatus(dir, sinceMs, { login }),
   )],
   ["routing-ab", async (rest) => await routingAbCommand(rest, { classifyAttempt: attributeAttemptOutcome })],
-  ["decisions", async (rest) => await decisionsCommand(rest, (config, request) => askDecisionModel(config, request), { repoRoot })],
+  ["decisions", async (rest) => await decisionsCommand(rest, (config, request) => askDecisionModel(config, request),
+    { repoRoot, reviewTriageScores: printedReviewTriageScores })],
   ["cash-reconcile", async (rest) => await cashReconcileCommand(rest)],
   ["judge-replay", async (rest) => await judgeReplayCommand(rest, (config, request) => replayJudgeCorpus(config, request), { repoRoot, lane: parseJudgeReplayLane(rest) })],
   ["progress-watchdog", (rest) => progressWatchdogCommand(rest)],
