@@ -8,6 +8,7 @@ import { operatorReleaseContractChanged, qualifyReleaseEvidence, releaseContract
 // Why: the stop-on-block rule and the argument behind it (W1-T46) — docs/forensics/drain.md.
 
 import type { RunResult } from "./run-result.js";
+import { systemClock } from "./clock.js";
 import { headroomExhausted, UNREADABLE_DEGRADED_LIMIT } from "./headroom.js";
 import type { UsageSnapshot } from "./headroom.js";
 import type { CostGovernorResult, MemoryGovernorResult, QueueGovernorResult } from "./sweep.js";
@@ -387,6 +388,9 @@ export interface NextRunnableOpts extends TaskPreconditionOptions {
   expediteLanes?: number;
   /** W1-T14654: observation only, once per returned task the expedite lane admitted. */
   onExpedited?: (task: Task, start: ExpeditedStart) => void;
+  previousStartExpedited?: boolean;
+  readySinceById?: ReadonlyMap<string, number>;
+  onExpediteYielded?: (row: ExpediteYield) => void;
   /** W1-T8514: measured run lengths for the priority reservation's backfill release. Absent, a reservation
    *  holds without release. */
   priorityBackfill?: PriorityBackfillEstimates;
@@ -493,6 +497,7 @@ function applyMachineShare(ordered: Task[], opts: NextRunnableOpts): Task[] {
 
 /** W1-T14654 (operator ruling 2026-11-24, "Expedite lane"): the row an expedited start writes. */
 export const EXPEDITED_STEP = "dispatch.expedited";
+export const EXPEDITE_YIELDED_STEP = "dispatch.expedite_yielded";
 const OPERATOR_RULING_ORIGIN = "operator-ruling#";
 
 /** Why a task goes ahead of the stride order: its trimmed `expedite` text, else "operator ruling" for an
@@ -506,9 +511,21 @@ export function expediteReason(task: Task): string | undefined {
 /** One expedited pick: `share` = max(1, lanes - 1) expedited tasks may be in flight, `expedited_in_flight` already are. */
 export interface ExpeditedStart { reason: string; lanes: number; share: number; expedited_in_flight: number }
 
+interface ExpediteYield {
+  expedited: string;
+  ordinary: string;
+  expedited_wait_ms: number | null;
+  ordinary_wait_ms: number | null;
+  lanes: number;
+}
+
+function readyWait(nowMs: number, readySince: number | undefined): number | null {
+  return readySince !== undefined && Number.isFinite(readySince) ? nowMs - readySince : null;
+}
+
 /** INVARIANT holds-still-hold: `ordered` is already the eligible set. Expedited tasks move to the front in their own
  *  order, after any resumable lead, up to the lanes the share leaves; the ones past it sit this pass out, so the
- *  ordinary queue always keeps a lane. With no expedited task the order is returned untouched. */
+ *  ordinary queue keeps a lane when the target allows it. At one lane an expedited start can yield the next turn. */
 function applyExpediteLane(ordered: Task[], limit: number, inFlight: readonly Task[], opts: NextRunnableOpts):
   { ordered: Task[]; lane?: Omit<ExpeditedStart, "reason"> } {
   const inFlightIds = new Set(inFlight.map((t) => t.id));
@@ -525,7 +542,23 @@ function applyExpediteLane(ordered: Task[], limit: number, inFlight: readonly Ta
     ...kept.filter((t) => admitted.has(t) && !resumable.has(t.id)),
     ...kept.filter((t) => !admitted.has(t) && !resumable.has(t.id)),
   ];
-  return { ordered: next, lane: { lanes, share, expedited_in_flight: running } };
+  const lane = { lanes, share, expedited_in_flight: running };
+  if (share >= lanes && opts.previousStartExpedited && admitted.size > 0) {
+    const ordinary = kept.find(t => !inFlightIds.has(t.id) && !admitted.has(t));
+    if (ordinary !== undefined) {
+      const head = expedited[0]!;
+      const nowMs = (opts.clock ?? systemClock).now();
+      const expeditedWait = readyWait(nowMs, opts.readySinceById?.get(head.id));
+      const ordinaryWait = readyWait(nowMs, opts.readySinceById?.get(ordinary.id));
+      if (expeditedWait === null || ordinaryWait === null || ordinaryWait > expeditedWait) {
+        opts.onExpediteYielded?.({
+          expedited: head.id, ordinary: ordinary.id, expedited_wait_ms: expeditedWait, ordinary_wait_ms: ordinaryWait, lanes,
+        });
+        return { ordered: [ordinary, ...next.filter(t => t !== ordinary)], lane };
+      }
+    }
+  }
+  return { ordered: next, lane };
 }
 
 /** Total order. With a ready cost-of-delay context (W1-T9323): stride pass, priority as the first tiebreak,
