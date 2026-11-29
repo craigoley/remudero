@@ -11,6 +11,7 @@ import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 const policy = { ...DEFAULT_SWEEP_POLICY, wipLimit: 3 };
 const growing = checkQueueGovernor(3, policy);
@@ -212,6 +213,8 @@ async function coreDaemon(t: TestContext, ledgerPath: string, log: (name: string
   const dispatched: string[] = [];
   let sleeps = 0;
   const deps: DaemonDeps = {
+    // W1-T12163: the loop reads no memory, heap, clock or boot-checkout figure from the host running the test.
+    ...hostIndependentDaemonDeps(),
     refreshMerged: () => () => false,
     checkQueueGovernor: () => governor,
     openPrCount: () => 3,
