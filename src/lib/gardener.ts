@@ -720,24 +720,28 @@ function refusedActionBlob(repoRoot: string, action: GardenAction<string>, path:
   return h.digest("hex");
 }
 
-/**
- * W1-T14640: the actions a pass drafts. An action a refused landing was attributed to is left out while its record
- * matches — except a lone action with no shard of its own, whose redraft the byte guard judges as before. While the
- * actions of a refused landing are suspects, the draft is the first half of those still proposed (log2(n) drafts).
- */
-function gardenDraft<C extends string, A extends GardenAction<C>>(plan: GardenPlan<C, A>, state: GardenState<C>, repoRoot: string): { plan: GardenPlan<C, A>; dropped: string[]; bisecting: boolean } {
+/** W1-T14640: of one class's actions, those on offer to a draft. An action a refused landing was attributed to is
+ *  left out while its record matches — except a lone action with no shard of its own, whose redraft the byte guard
+ *  judges as before. */
+function gardenOffered<C extends string, A extends GardenAction<C>>(actions: A[], state: GardenState<C>, repoRoot: string): { offered: A[]; dropped: string[] } {
   const records = state.refusedActions ?? {};
   const refused = (a: A): boolean => {
     const r = records[gardenActionKey(a)];
     return r !== undefined && r.blob === refusedActionBlob(repoRoot, a, r.path);
   };
-  const open = plan.actions.filter((a) => !refused(a));
-  const lone = open.length === 0 && plan.actions.length === 1 && records[gardenActionKey(plan.actions[0]!)]!.path === undefined;
-  const offered = lone ? plan.actions : open;
+  const open = actions.filter((a) => !refused(a));
+  const lone = open.length === 0 && actions.length === 1 && records[gardenActionKey(actions[0]!)]!.path === undefined;
+  return lone ? { offered: actions, dropped: [] } : { offered: open, dropped: actions.filter(refused).map(gardenActionKey) };
+}
+
+/** W1-T14640: the actions a pass drafts: those on offer, or while a refused landing's actions are suspects, the first
+ *  half of the suspects still on offer (log2(n) drafts). */
+function gardenDraft<C extends string, A extends GardenAction<C>>(plan: GardenPlan<C, A>, state: GardenState<C>, repoRoot: string): { plan: GardenPlan<C, A>; dropped: string[]; bisecting: boolean } {
+  const { offered, dropped } = gardenOffered(plan.actions, state, repoRoot);
   const suspects = new Set(state.refusedSuspects?.keys ?? []);
   const suspected = offered.filter((a) => suspects.has(gardenActionKey(a)));
   const actions = suspected.length > 0 ? suspected.slice(0, Math.ceil(suspected.length / 2)) : offered;
-  return { plan: { ...plan, actions }, dropped: lone ? [] : plan.actions.filter(refused).map(gardenActionKey), bisecting: suspected.length > 0 };
+  return { plan: { ...plan, actions }, dropped, bisecting: suspected.length > 0 };
 }
 
 /**
@@ -1152,14 +1156,16 @@ export function planGarden<C extends string, A extends GardenAction<C>>(opts: {
   candidates: () => A[];
   switchedOff?: (c: C) => boolean;
   preempt?: (action: A) => boolean;
+  /** Of one class's candidates, those on offer to the pass's draft; absent, all of them. */
+  offered?: (classActions: A[]) => A[];
 }): GardenPlan<C, A> {
   const draws = opts.classes.map((c) => ({ c, draw: opts.switchedOff?.(c) ? -1 : sampleBeta({ ...opts.state.classes[c], mean: 0 }, opts.rng) }));
   const eligible = draws.filter((d) => d.draw >= 0.5).sort((a, b) => b.draw - a.draw).map((d) => d.c);
   const all = opts.candidates();
-  // A refused urgent action does not preempt: its class would act on nothing and starve the rest.
-  const refused = opts.state.refusedActions ?? {};
+  // An urgent action preempts only while its draft would offer it, else its class takes the pass without it.
+  const onOffer = (a: A): boolean => opts.offered?.(all.filter((b) => b.class === a.class)).includes(a) ?? true;
   const urgent = opts.preempt
-    ? all.find((a) => opts.preempt!(a) && !opts.switchedOff?.(a.class) && refused[gardenActionKey(a)] === undefined)
+    ? all.find((a) => opts.preempt!(a) && !opts.switchedOff?.(a.class) && onOffer(a))
     : undefined;
   const chosen = urgent ? urgent.class : eligible.find((c) => all.some((a) => a.class === c));
   return { actions: chosen ? all.filter((a) => a.class === chosen) : [], acting: chosen ? [chosen] : [] };
@@ -1617,6 +1623,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
         candidates: () => (seen = spec.candidates(inventory, rng, state.declinedTargets ?? [])),
         switchedOff: (c) => existsSync(join(deps.stateDir, `${spec.name.toUpperCase()}_OFF-${c}`)),
         preempt: spec.preempt,
+        offered: (actions) => gardenOffered(actions, state, deps.repoRoot).offered,
       });
   // W1-T12834: a refused finding no candidate names any longer has left the inventory, and its id goes back.
   const findingIds = state.refusedFindingIds ?? {};
