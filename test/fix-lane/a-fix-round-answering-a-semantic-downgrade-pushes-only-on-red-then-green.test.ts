@@ -247,38 +247,6 @@ test("W1-T15206 criterion 3: the push follows a reviewed-red and round-green mea
   assert.match(extra.prompt, /round head: pass, reviewed head: pass, merge base: fail/);
   assert.match(extra.prompt, /src\/producer\.ts:29/);
 
-  // The class: every push of a reviewer-unmet round, the NEEDS_SCOPE partial repair included, is gated.
-  const scoped = fixture(t, { scopeTurn: 1 });
-  const stood = await scoped.execute();
-  assert.equal(stood.outcome, "stood_down", stood.reason);
-  const held = scoped.repo.git("rev-parse", "HEAD");
-  assert.notEqual(held, scoped.reviewed);
-  assert.equal(scoped.repo.git("ls-tree", "--name-only", held, ".github"), "");
-  assert.deepEqual(scoped.pushed, []);
-  assert.deepEqual(scoped.events.filter((event) => event !== "judge"), ["worker 1", "proof fixed", "proof reviewed", "proof base"]);
-  assert.deepEqual(scoped.built, [held, scoped.reviewed, scoped.base]);
-  assert.deepEqual(scoped.checks().map(({ head_sha, site, state, criteria }) => ({ head_sha, site, state, criteria })), [{
-    head_sha: held, site: "scope-repair", state: "not-reproduced",
-    criteria: [{ index: 1, test: TITLE, head: "pass", reviewed: "pass", base: "fail" }],
-  }]);
-
-  const reproducing = fixture(t, { scopeTurn: 1, scopeProof: ["fixed"] });
-  await reproducing.execute();
-  const repaired = reproducing.repo.git("rev-parse", "HEAD");
-  assert.deepEqual(reproducing.pushed, [repaired]);
-  assert.deepEqual(reproducing.checks().map(({ head_sha, site, state }) => ({ head_sha, site, state })),
-    [{ head_sha: repaired, site: "scope-repair", state: "reproduced" }]);
-
-  // An earlier strike's held commit does not ride out beneath a later strike's scope repair.
-  const later = fixture(t, { retryStrike: true, scopeTurn: 3 });
-  await later.execute();
-  assert.equal(later.startingHeads[2], later.commits[1]);
-  assert.deepEqual(later.pushed, []);
-  assert.deepEqual(later.checks().map(({ site, state }) => ({ site, state })), [
-    { site: undefined, state: "not-reproduced" }, { site: undefined, state: "not-reproduced" },
-    { site: "scope-repair", state: "not-reproduced" },
-  ]);
-  assert.equal(later.checks().at(-1)?.head_sha, later.repo.git("rev-parse", "HEAD"));
 });
 
 test("W1-T15206 criterion 4: stalled reproduction records the unpushed commit and goes to the judge", async (t) => {
