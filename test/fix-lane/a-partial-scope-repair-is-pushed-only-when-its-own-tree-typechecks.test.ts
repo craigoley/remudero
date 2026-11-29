@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -18,8 +18,27 @@ const branch = "run-W1-T14818-1795370113977";
 const declared = "src/declared.ts";
 const refused = "src/refused.ts";
 const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
+/** How the refused edit leaves the publishable tree: the scope check strips it from a candidate that
+ *  holds it (refused.ts in task.files), or the harness commit leaves it out (refused.ts undeclared). */
+const removals = [["stripped", [declared, refused]], ["left-out", [declared]]] as const;
+type Problem = "changed-type" | "missing-file" | "none" | "candidate-fails";
 
-async function runRepair(t: TestContext, problem: "changed-type" | "missing-file" | "none") {
+/** A judge of the two fixture files as the compiler would read them: each tree it is handed is judged on its own
+ *  contents, so the stripped tree and the worker's whole edit can get different verdicts. */
+function fixtureTypecheck(dir: string): { status: number; output: string; timedOut: false } {
+  const errors: string[] = [];
+  const source = readFileSync(join(dir, declared), "utf8");
+  if (source.includes('"#src/refused.js"')) {
+    if (!existsSync(join(dir, refused))) errors.push("src/declared.ts(1,24): error TS2307: Cannot find module '#src/refused.js'.");
+    else if (/answer = "/.test(readFileSync(join(dir, refused), "utf8"))) {
+      errors.push("src/declared.ts(2,14): error TS2322: Type 'string' is not assignable to type 'number'.");
+    }
+  }
+  if (source.includes('broken: number = "')) errors.push("src/declared.ts(3,14): error TS2322: Type 'string' is not assignable to type 'number'.");
+  return { status: errors.length === 0 ? 0 : 2, output: errors.join("\n"), timedOut: false };
+}
+
+async function runRepair(t: TestContext, problem: Problem, files: readonly string[]) {
   const repo = gitRepo({ scope: t });
   const remote = gitRepo({ bare: true, scope: t });
   repo.git("config", "user.name", "Fixture");
@@ -43,6 +62,7 @@ async function runRepair(t: TestContext, problem: "changed-type" | "missing-file
   repo.git("push", "-q", "origin", branch);
   const start = repo.git("rev-parse", "HEAD");
   const rows: Array<{ step: string } & Record<string, unknown>> = [];
+  const checked: Array<{ refused?: string; verdict: number }> = [];
   let pushes = 0;
   const shouldNotWrite = () => assert.fail("this fixture refuses the scope amendment before it writes");
   const review = {
@@ -51,13 +71,13 @@ async function runRepair(t: TestContext, problem: "changed-type" | "missing-file
     capped: false, floorDegraded: false, keywordOnly: false, planOnly: false, testTheater: false,
   } satisfies Run["initialReview"];
   const options: RunWithTypecheckPort = {
-    taskId, runId: "partial-typecheck-fixture", task: { id: taskId, title: "fix declared surface", files: [declared, refused] },
+    taskId, runId: "partial-typecheck-fixture", task: { id: taskId, title: "fix declared surface", files: [...files] },
     prUrl: "https://github.com/acme/remudero/pull/7", branch, worktreePath: repo.dir, initialSessionId: "initial", mount,
-    partialRepairTypecheck: { typecheck: async () => problem === "none"
-      ? { status: 0, output: "", timedOut: false }
-      : { status: 1, output: problem === "changed-type"
-        ? "src/declared.ts(2,7): error TS2322: Type 'string' is not assignable to type 'number'."
-        : "src/declared.ts(1,24): error TS2307: Cannot find module '#src/refused.js'.", timedOut: false } },
+    partialRepairTypecheck: { typecheck: async (dir) => {
+      const run = fixtureTypecheck(dir);
+      checked.push({ refused: existsSync(join(dir, refused)) ? readFileSync(join(dir, refused), "utf8") : undefined, verdict: run.status });
+      return run;
+    } },
     settingsFile: join(repo.dir, "settings.json"), config: { root: repo.dir, workerProviders: { harnessCommitsFix: true } } as Config,
     budgetUsd: 10, strikeCap: 1, initialReview: review, guardRoundHead: true,
     reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: mount },
@@ -65,7 +85,8 @@ async function runRepair(t: TestContext, problem: "changed-type" | "missing-file
     deps: {
       spawn: async () => {
         write(declared, problem === "none" ? "export const result = 42;\n" :
-          'import { answer } from "#src/refused.js";\nexport const result: number = answer;\n');
+          'import { answer } from "#src/refused.js";\nexport const result: number = answer;\n' +
+          (problem === "candidate-fails" ? 'export const broken: number = "x";\n' : ""));
         write(refused, "export const answer = 42;\n");
         return {
           provider: "codex", sessionId: "fix", costUsd: 0, numTurns: 1, text: "FIX_OUTCOME: NEEDS_SCOPE src/refused.ts",
@@ -97,34 +118,62 @@ async function runRepair(t: TestContext, problem: "changed-type" | "missing-file
     },
   };
   await runFixRung(options);
-  return { pushes, rows, start, head: remote.git("rev-parse", "refs/heads/" + branch) };
+  const head = remote.git("rev-parse", "refs/heads/" + branch);
+  const summary = JSON.stringify({ checked, rows: rows.filter(row =>
+    row.step === "fix.scope_amendment" || row.step === "fix.partial_repair_refused" || row.step === "fix.commit_refused")
+    .map(({ step, outcome, reason, paths }) => ({ step, outcome, reason, paths })) });
+  return { pushes, rows, start, head, checked, summary, remoteFile: (path: string) => remote.git("show", `${head}:${path}`) };
 }
 
 test("W1-T14818 criterion 1: a stripped tree that fails to typecheck is not pushed", async (t) => {
-  const result = await runRepair(t, "changed-type");
-  assert.equal(result.pushes, 0, JSON.stringify(result.rows.filter(row =>
-    row.step === "fix.scope_amendment" || row.step === "fix.partial_repair_refused" || row.step === "fix.commit_refused")
-    .map(({ step, outcome, reason, paths }) => ({ step, outcome, reason, paths }))));
-  assert.equal(result.head, result.start);
-  const receipt = result.rows.find(row => row.step === "fix.partial_repair_refused");
-  assert.deepEqual(receipt?.blocked_paths, [refused]);
-  assert.match(String(receipt?.typecheck_output), /TS2322/);
-  const progress = buildFixProgressInput({ ledger: result.rows, taskId, prNumber: 7, headSha: result.start, currentRed: ["fixture"] });
-  assert.match(String(progress.rounds.at(-1)?.partialRepairRefusal), /TS2322/);
+  for (const [removal, files] of removals) {
+    const result = await runRepair(t, "changed-type", files);
+    assert.equal(result.pushes, 0, `${removal}: ${result.summary}`);
+    assert.equal(result.head, result.start, removal);
+    // The publishable tree kept the old string answer; the worker's whole edit, with its number answer, passed.
+    assert.deepEqual(result.checked, [{ refused: 'export const answer = "old";\n', verdict: 2 },
+      { refused: "export const answer = 42;\n", verdict: 0 }], removal);
+    const receipt = result.rows.find(row => row.step === "fix.partial_repair_refused");
+    assert.deepEqual(receipt?.blocked_paths, [refused], removal);
+    assert.equal(receipt?.head_sha, result.start, removal);
+    assert.match(String(receipt?.typecheck_output), /TS2322/, removal);
+    const progress = buildFixProgressInput({ ledger: result.rows, taskId, prNumber: 7, headSha: result.start, currentRed: ["fixture"] });
+    assert.match(String(progress.rounds.at(-1)?.partialRepairRefusal), /TS2322/, removal);
+  }
 });
 
 test("W1-T14818 criterion 2: an in-scope import of a refused new file holds the push", async (t) => {
-  const result = await runRepair(t, "missing-file");
-  assert.equal(result.pushes, 0, JSON.stringify(result.rows.filter(row =>
-    row.step === "fix.scope_amendment" || row.step === "fix.partial_repair_refused" || row.step === "fix.commit_refused")
-    .map(({ step, outcome, reason, paths }) => ({ step, outcome, reason, paths }))));
-  assert.equal(result.head, result.start);
-  assert.match(String(result.rows.find(row => row.step === "fix.partial_repair_refused")?.typecheck_output), /Cannot find module/);
+  for (const [removal, files] of removals) {
+    const result = await runRepair(t, "missing-file", files);
+    assert.equal(result.pushes, 0, `${removal}: ${result.summary}`);
+    assert.equal(result.head, result.start, removal);
+    assert.deepEqual(result.checked, [{ refused: undefined, verdict: 2 }, { refused: "export const answer = 42;\n", verdict: 0 }], removal);
+    const receipt = result.rows.find(row => row.step === "fix.partial_repair_refused");
+    assert.deepEqual(receipt?.blocked_paths, [refused], removal);
+    assert.match(String(receipt?.typecheck_output), /Cannot find module '#src\/refused\.js'/, removal);
+  }
 });
 
 test("W1-T14818 criterion 3: a stripped tree that typechecks is still pushed", async (t) => {
-  const result = await runRepair(t, "none");
-  assert.equal(result.pushes, 1);
-  assert.notEqual(result.head, result.start);
-  assert.equal(result.rows.some(row => row.step === "fix.partial_repair_refused"), false);
+  for (const [removal, files] of removals) {
+    const result = await runRepair(t, "none", files);
+    assert.equal(result.pushes, 1, `${removal}: ${result.summary}`);
+    assert.notEqual(result.head, result.start, removal);
+    assert.equal(result.remoteFile(declared), "export const result = 42;", removal);
+    assert.equal(result.remoteFile(refused), 'export const answer = "old";', removal);
+    assert.deepEqual(result.checked.map(check => check.verdict), [0], removal);
+    assert.equal(result.rows.some(row => row.step === "fix.partial_repair_refused"), false, removal);
+  }
+});
+
+test("W1-T14818: a stripped tree whose error the candidate shares is pushed as before, its row naming why", async (t) => {
+  for (const [removal, files] of removals) {
+    const result = await runRepair(t, "candidate-fails", files);
+    assert.equal(result.pushes, 1, `${removal}: ${result.summary}`);
+    assert.notEqual(result.head, result.start, removal);
+    assert.deepEqual(result.checked.map(check => check.verdict), [2, 2], removal);
+    assert.equal(result.rows.some(row => row.step === "fix.partial_repair_refused"), false, removal);
+    const skipped = result.rows.find(row => row.step === "fix.scope_amendment" && row.outcome === "partial-repair-typecheck-skipped");
+    assert.match(String(skipped?.reason), /candidate fails to typecheck too/, removal);
+  }
 });

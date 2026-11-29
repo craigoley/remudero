@@ -1840,6 +1840,21 @@ function fixRoundLandingFields(landing: FixRoundLanding | undefined, workerSubty
 
 const isWorkflowPath = (path: string): boolean => path.startsWith(".github/workflows/");
 
+/** The candidate tree with `scopePaths`, and every tracked file the worktree changed past the candidate, as the
+ *  worktree holds them — written through a private index, so the round's own index is untouched. */
+async function workerEditTree(worktree: string, scratch: string, candidateTree: string, scopePaths: readonly string[]): Promise<string> {
+  const git = (args: string[]) => hostWorktreeGitAsync(worktree, args, { maxBuffer: 1 << 26,
+    env: { GIT_OPTIONAL_LOCKS: "0", GIT_LITERAL_PATHSPECS: "1", GIT_INDEX_FILE: join(scratch, "worker-index") } });
+  await git(["read-tree", candidateTree]);
+  const leftOut = (await git(["diff", "--name-only", "--no-renames", "-z", candidateTree])).split("\0").filter(Boolean);
+  const paths = [...new Set([...scopePaths, ...leftOut])];
+  const present = paths.filter((path) => existsSync(join(worktree, path)));
+  const absent = paths.filter((path) => !present.includes(path));
+  if (present.length > 0) await git(["add", "-A", "--", ...present]);
+  if (absent.length > 0) await git(["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", ...absent]);
+  return (await git(["write-tree"])).trim();
+}
+
 async function commitPartialScopeRepair(
   worktree: string, base: string, expectedBranch: string | undefined, scopePaths: readonly string[],
   commit: (branch: string) => string | undefined,
@@ -1883,9 +1898,17 @@ async function commitPartialScopeRepair(
         tree = (await git(["write-tree"])).trim();
         if (tree === (await git(["rev-parse", `${base}^{tree}`])).trim()) return { blocked };
       }
-      // The harness can already have left the refused files out of its candidate. Only a tree
-      // changed by stripping needs a second check; candidate creation already ran the harness gates.
-      const typecheck = tree === candidateTree ? undefined : await typecheckPartialRepair(worktree, tree, typecheckPorts);
+      // W1-T14818: the stripping here, or the harness commit leaving undeclared files out, can drop
+      // the worker's refused edits. When the tree to publish lacks any of them, it is typechecked, and
+      // it is withheld only when it fails while the worker's whole edit (candidate plus those
+      // edits as the worktree holds them) passes.
+      let typecheck: PartialRepairTypecheck | undefined;
+      try {
+        const workerTree = await workerEditTree(worktree, scratch, candidateTree, scopePaths);
+        if (workerTree !== tree) typecheck = await typecheckPartialRepair(worktree, tree, typecheckPorts, workerTree);
+      } catch (error) {
+        typecheck = { outcome: "skipped", reason: `the worker's whole edit could not be written as a tree: ${String(error)}` };
+      }
       if (typecheck?.outcome === "fails") return { blocked: [...new Set([...blocked, ...scopePaths])].sort(), typecheck };
       let head = candidate;
       if (blocked.length > 0) {
