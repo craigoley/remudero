@@ -966,7 +966,8 @@ test("W1-T15030 criterion 1: a passing verdict renews an inherited App token aft
   const root = mkdtempSync(join(tmpdir(), "rmd-w1-t15030-history-401-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const keyPath = join(root, "app.pem");
-  const app = fakeApp(t, () => Date.now() + 60 * 60_000, () => "fresh-history-token");
+  let acceptAfterMint = () => {};
+  const app = fakeApp(t, () => Date.now() + 60 * 60_000, () => { acceptAfterMint(); return "fresh-history-token"; });
   writeFileSync(keyPath, app.pem);
   const previous = { GH_TOKEN: process.env.GH_TOKEN, GH_APP_ID: process.env.GH_APP_ID,
     GH_APP_INSTALLATION_ID: process.env.GH_APP_INSTALLATION_ID, GH_APP_PRIVATE_KEY_PATH: process.env.GH_APP_PRIVATE_KEY_PATH,
@@ -981,33 +982,39 @@ test("W1-T15030 criterion 1: a passing verdict renews an inherited App token aft
   Object.assign(process.env, { GH_TOKEN: "inherited-app-token", GH_APP_ID: "42", GH_APP_INSTALLATION_ID: "7",
     GH_APP_PRIVATE_KEY_PATH: keyPath });
   globalThis.fetch = app.fetchImpl;
-  let historyReads = 0;
   let publishedWith: string | undefined;
   const ledgerPath = join(root, "ledger.ndjson");
-  const result = await postReviewStatusGuarded({ ...GUARDED, state: "success", verdict: PASS, description: "pass",
-    evidence: "executed", ledgerPath,
-    readReviewStatusHistory: async () => {
-      historyReads++;
-      if (historyReads === 1) UNAUTHORIZED();
-      assert.equal(process.env.GH_TOKEN, "fresh-history-token", "history retry runs after renewal");
-      return { kind: "readable" as const, failures: [] };
-    },
-    post: async () => { publishedWith = process.env.GH_TOKEN; } });
+  const run = await withGhShim([{ when: "/statuses?", stderr: "gh: Bad credentials (HTTP 401)", exit: 1 }, ...READS], async (shim) => {
+    acceptAfterMint = () => shim.addRoute({ when: "/statuses?", stdout: "[]" });
+    // Use the production reader: it returns an unreadable result on gh failures instead of throwing.
+    const result = await postReviewStatusGuarded({ ...GUARDED, readReviewStatusHistory: undefined, state: "success", verdict: PASS, description: "pass",
+      evidence: "executed", ledgerPath,
+      post: async () => { publishedWith = process.env.GH_TOKEN; } });
+    return { result, historyReads: shim.calls().filter((call) => call.includes("/statuses?")).length };
+  });
+  const { result, historyReads } = run;
   assert.equal(result.posted, true, "the passing status is published after history is readable");
-  assert.equal(historyReads, 2, "one failed read and one retry");
+  assert.equal(historyReads, 2, "the default history reader makes one failed read and one retry");
   assert.equal(publishedWith, "fresh-history-token");
   assert.equal(app.exchanges.length, 1, "the default held-token guard minted once");
   assert.equal(readLedgerLines(ledgerPath).some((row) => row.step === "review.post_refused"), false);
 
   const refusedLedgerPath = join(root, "refused-ledger.ndjson");
-  const refused = await postReviewStatusGuarded({ ...GUARDED, runId: "review-history-refused", state: "success", verdict: PASS,
-    description: "pass", evidence: "executed", ledgerPath: refusedLedgerPath,
-    readReviewStatusHistory: async () => { UNAUTHORIZED(); }, post: async () => assert.fail("must not publish after two 401s") });
-  assert.equal(refused.posted, false);
-  assert.equal(refused.reason, "token_unrenewable");
+  const refused = await withGhShim([{ when: "/statuses?", stderr: "gh: Bad credentials (HTTP 401)", exit: 1 }, ...READS], async (shim) => {
+    let renewals = 0;
+    const result = await postReviewStatusGuarded({ ...GUARDED, readReviewStatusHistory: undefined, runId: "review-history-refused", state: "success", verdict: PASS,
+      description: "pass", evidence: "executed", ledgerPath: refusedLedgerPath,
+      renewToken: async () => { renewals++; return "renewed"; },
+      post: async () => assert.fail("must not publish after two 401s") });
+    return { result, renewals, historyReads: shim.calls().filter((call) => call.includes("/statuses?")).length };
+  });
+  assert.equal(refused.result.posted, false);
+  assert.equal(refused.result.reason, "token_unrenewable");
+  assert.equal(refused.historyReads, 2, "the production reader retries its second 401 once");
+  assert.equal(refused.renewals, 1);
   assert.equal(readLedgerLines(refusedLedgerPath).filter((row) => row.step === "review.post_refused" &&
     row.reason === "token_unrenewable").length, 1, "a second history 401 leaves a named refusal");
-  assert.equal(app.exchanges.length, 2, "the refused case still renews only once");
+  assert.equal(app.exchanges.length, 1, "the default path minted only once for the successful retry");
 });
 
 test("W1-T15030 criterion 2: census — every status post, disarm and escalation renews once on 401, then is a named refusal", async (t) => {

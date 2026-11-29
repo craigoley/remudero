@@ -7477,7 +7477,7 @@ export interface PriorReproducedReviewFailure {
 
 export type ReviewStatusHistory =
   | { kind: "readable"; failures: PriorReproducedReviewFailure[]; revision?: string }
-  | { kind: "unreadable"; reason: string };
+  | { kind: "unreadable"; reason: string; unauthorized?: boolean };
 
 export type ReviewStatusHistoryReader = (owner: string, repo: string, prUrl: string, headSha: string) => Promise<ReviewStatusHistory>;
 
@@ -7558,7 +7558,8 @@ export async function readReviewStatusHistory(
       : String(terminal?.state ?? "none").toLowerCase();
     return { kind: "readable", failures, ...(failures.length ? { revision } : {}) };
   } catch (error) {
-    return { kind: "unreadable", reason: `GitHub remudero-review status history unreadable: ${String((error as Error)?.message ?? error)}` };
+    return { kind: "unreadable", reason: `GitHub remudero-review status history unreadable: ${String((error as Error)?.message ?? error)}`,
+      ...(ghUnauthorizedError(error) ? { unauthorized: true } : {}) };
   }
 }
 
@@ -13879,34 +13880,31 @@ export async function postReviewStatusGuarded(
     let effectiveVerdict = opts.verdict;
     let historyApplied = false;
     if (opts.state === "success") {
-      let history: ReviewStatusHistory;
-      try {
-        history = await (opts.readReviewStatusHistory ?? readReviewStatusHistory)(opts.owner, opts.repo, opts.prUrl ?? "", opts.sha);
-      } catch (error) {
-        // W1-T15030: an App-configured child can inherit GH_TOKEN without holding the refresh-loop token. Its
-        // pre-publication freshness check cannot renew that token, so a success-history read may be the first GitHub
-        // call to discover expiry. Renew once and repeat that read before deciding the history is unavailable.
-        if (ghUnauthorizedError(error)) {
-          const renewed = await (opts.renewToken ?? (() => renewReviewPublisherToken({ force: true })))();
-          if (renewed === "not_held" || renewed === "token_unrenewable") {
-            const reason = "token_unrenewable";
-            appendLedger(opts.ledgerPath, { run_id: opts.runId, task_id: opts.taskId, step: "review.post_refused",
-              head_sha: opts.sha, pr_url: opts.prUrl, attempted_state: opts.state, reason, phase: "status_history" });
-            return { posted: false, reason };
-          }
-          try {
-            history = await (opts.readReviewStatusHistory ?? readReviewStatusHistory)(opts.owner, opts.repo, opts.prUrl ?? "", opts.sha);
-          } catch (retryError) {
-            if (ghUnauthorizedError(retryError)) {
-              const reason = "token_unrenewable";
-              appendLedger(opts.ledgerPath, { run_id: opts.runId, task_id: opts.taskId, step: "review.post_refused",
-                head_sha: opts.sha, pr_url: opts.prUrl, attempted_state: opts.state, reason, phase: "status_history" });
-              return { posted: false, reason };
-            }
-            history = { kind: "unreadable", reason: `GitHub remudero-review status history unreadable: ${String(retryError)}` };
-          }
-        } else {
-          history = { kind: "unreadable", reason: `GitHub remudero-review status history unreadable: ${String(error)}` };
+      const readHistory = opts.readReviewStatusHistory ?? readReviewStatusHistory;
+      const readHistoryOnce = async (): Promise<ReviewStatusHistory> => {
+        try { return await readHistory(opts.owner, opts.repo, opts.prUrl ?? "", opts.sha); }
+        catch (error) {
+          return { kind: "unreadable", reason: `GitHub remudero-review status history unreadable: ${String(error)}`,
+            ...(ghUnauthorizedError(error) ? { unauthorized: true } : {}) };
+        }
+      };
+      let history = await readHistoryOnce();
+      // The default history reader converts GitHub errors into `unreadable`; inspect that result as well as injected
+      // readers that throw, so a 401 cannot bypass the one renewal and retry.
+      if (history.kind === "unreadable" && history.unauthorized) {
+        const renewed = await (opts.renewToken ?? (() => renewReviewPublisherToken({ force: true })))();
+        if (renewed === "not_held" || renewed === "token_unrenewable") {
+          const reason = "token_unrenewable";
+          appendLedger(opts.ledgerPath, { run_id: opts.runId, task_id: opts.taskId, step: "review.post_refused",
+            head_sha: opts.sha, pr_url: opts.prUrl, attempted_state: opts.state, reason, phase: "status_history" });
+          return { posted: false, reason };
+        }
+        history = await readHistoryOnce();
+        if (history.kind === "unreadable" && history.unauthorized) {
+          const reason = "token_unrenewable";
+          appendLedger(opts.ledgerPath, { run_id: opts.runId, task_id: opts.taskId, step: "review.post_refused",
+            head_sha: opts.sha, pr_url: opts.prUrl, attempted_state: opts.state, reason, phase: "status_history" });
+          return { posted: false, reason };
         }
       }
       const computed: ReviewVerdict = { ...opts.verdict, state: "success", criteria: opts.verdict?.criteria ?? [],
