@@ -11,6 +11,7 @@ import type { DispatchScoreInputs, DispatchValueContext } from "#src/lib/dispatc
 import { runnableCandidates, type NextRunnableOpts } from "#src/lib/drain.js";
 import type { Plan, Task } from "#src/lib/plan.js";
 import { assertLintClean } from "#src/lib/task-linter.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 const HOUR = 3_600_000;
@@ -100,7 +101,7 @@ test("W1-T15196 criterion 5: the daemon uses dependency-ready waits and keeps th
   const dependency = task("W1-T9004");
   const previous = task("W1-T9005", { expedite: EXPEDITE });
   const ledger: Record<string, unknown>[] = [];
-  const stateDir = mkdtempSync(join(tmpdir(), "expedite-turn-"));
+  const stateDir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}expedite-turn-`));
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   const merged = new Set([dependency.id]);
   const started: string[] = [];
