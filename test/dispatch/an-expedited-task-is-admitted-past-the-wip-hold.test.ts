@@ -363,8 +363,9 @@ test("W1-T15171 criterion 2: a restarted daemon settles the admitted build it ad
 // a growing WIP hold while a sibling built parked on "governor: queue" until the whole pool drained. Three lanes start
 // A, B and C with the queue open; the hold then grows, and A's merge makes FIRST and SECOND (both expedited) ready. ────
 
-/** A three-lane core daemon whose queue governor reads `hold` once every first-wave lane has started. */
-async function refillUnderHold(t: TestContext, hold: QueueGovernorResult) {
+/** A three-lane core daemon whose queue governor reads `hold` once every first-wave lane has started. `simultaneous`:
+ *  A and B both merge at once, so two freed lanes decide together while C still builds. */
+async function refillUnderHold(t: TestContext, hold: QueueGovernorResult, simultaneous = false) {
   const dir = makeTempDir("expedite-refill");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "tasks.yaml");
@@ -385,6 +386,16 @@ async function refillUnderHold(t: TestContext, hold: QueueGovernorResult) {
   let stopped = false;
   let siblingsBusyAtFirst: boolean | undefined;
   let sleeps = 0;
+  // Ends the test: every gated lane is released and the loop stops. One freed lane's hold ends it; with two freed
+  // together, it ends once FIRST started and the other lane was held, SECOND started, or both lanes were held.
+  const settle = () => {
+    const heldLanes = new Set(laneHolds.map((row) => row.finished_task));
+    const done = !simultaneous ? heldLanes.size > 0 : dispatched.includes("SECOND") ||
+      (dispatched.includes("FIRST") && heldLanes.size > 0) || heldLanes.size === 2;
+    if (!done || stopped) return;
+    stopped = true;
+    for (const id of gates.keys()) release(id);
+  };
   const deps: DaemonDeps = {
     ...hostIndependentDaemonDeps(),
     refreshMerged: () => (id) => merged.has(id),
@@ -393,20 +404,19 @@ async function refillUnderHold(t: TestContext, hold: QueueGovernorResult) {
     readExpeditePastWipHistory: expeditePastWipHistoryReader(ledger.ledgerPath),
     log: (name, fields = {}) => {
       ledger.log(name, fields);
-      // The first hold of A's or B's freed lane ends the test: every gated lane is released and the loop stops.
-      if ((name === "dispatch.lane_parked" || name === "dispatch.lane_refill_held") &&
+      if (!stopped && (name === "dispatch.lane_parked" || name === "dispatch.lane_refill_held") &&
         (fields.finished_task === "A" || fields.finished_task === "B")) {
         laneHolds.push({ step: name, ...fields });
-        stopped = true;
-        for (const id of gates.keys()) release(id);
+        settle();
       }
     },
     runOne: async (id, opts) => {
       dispatched.push(id);
       opts?.onRunCreated?.(`${id}-run`);
       if (["A", "B", "C"].every((sibling) => dispatched.includes(sibling))) holding = true;
-      if (id === "A") { merged.add("A"); return result(id); }
-      if (id === "FIRST") {
+      if (id === "A" || (simultaneous && id === "B")) { merged.add(id); return result(id); }
+      settle();
+      if (id === "FIRST" && !simultaneous) {
         siblingsBusyAtFirst = !settled.has("B") && !settled.has("C");
         // B's lane frees while the admitted FIRST still builds: the in-flight guard must hold it.
         release("B");

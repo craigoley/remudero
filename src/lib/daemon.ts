@@ -5875,11 +5875,16 @@ export async function runDaemon(
   let childMode = deps.adoptRunChildren !== undefined;
   // W1-T15171: the expedite admission settles when its run ends, fulfilled or rejected; an open PR stays tracked by the
   // history reader until it is terminal. A watch never consumes or reorders the run's own outcome.
-  const settleExpeditePastWip = (taskId: string, settled: Promise<RunResult>, runId: () => string | undefined): void => {
+  // The admissions THIS process wrote whose run has not settled: a decision whose ledger read raced an admission row
+  // still sees it here. `counted` marks one this process admitted, released only once its settlement row is written.
+  let expeditesLive = 0;
+  const settleExpeditePastWip = (taskId: string, settled: Promise<RunResult>, runId: () => string | undefined,
+    counted = false): void => {
     void settled.then(
       (result) => logExpeditePastWipSettled(expediteDeps.log, taskId, result, runId()),
       () => logExpeditePastWipSettled(expediteDeps.log, taskId, undefined, runId()),
-    ).catch((e: unknown) => { console.error(`daemon: expedite settlement for ${taskId} not recorded: ${String(e)}`); });
+    ).catch((e: unknown) => { console.error(`daemon: expedite settlement for ${taskId} not recorded: ${String(e)}`); })
+      .finally(() => { if (counted) expeditesLive--; });
   };
   // W1-T15171: a child adopted at boot may be the admitted build a previous daemon started; its end settles it here.
   if (deps.readExpeditePastWipHistory && adoptedChildren.length > 0) {
@@ -9047,7 +9052,8 @@ export async function runDaemon(
     // W1-T15171: a WIP-only queue hold, with no admitted expedite still in flight, opens this tick to ONE expedited
     // task and nothing else, by drain.ts's own rule. Every other governor still holds it, and so does a pressure hold.
     let tickExpedite: Extract<DispatchGovernorVerdict, { kind: "queue" }> | undefined;
-    if (tickGovernor?.kind === "queue" && await canExpeditePastWip(tickGovernor.result, planForBatch, expediteDeps)) {
+    if (tickGovernor?.kind === "queue" && expeditesLive === 0 &&
+      await canExpeditePastWip(tickGovernor.result, planForBatch, expediteDeps) && expeditesLive === 0) {
       tickExpedite = tickGovernor;
       tickGovernor = checkDispatchGovernors({ ...deps, checkQueueGovernor: () => undefined }, dailyCostCeilingUsd);
     }
@@ -9611,6 +9617,8 @@ export async function runDaemon(
     if (!selectionOfferedBuildCandidate) noteBuildDemandSince(undefined);
     // W1-T15171: an expedite tick with no expedited task to start defers exactly as the WIP hold it passed.
     if (tickExpedite && dispatchSet.length === 0) {
+      // A governor hold, as the ordinary hold path reads it: the no-start watchdog never judges this tick.
+      if (noStart) noStart.tick = undefined;
       ticks++;
       logDispatchGovernorDefer(tickExpedite, ticks);
       if (await stopInterphaseReviewClock()) continue;
@@ -9927,6 +9935,8 @@ export async function runDaemon(
       deferredVerdict.result.pressure)) stampBuildDemand();
     if (admitted.length === 0) {
       noteBootFirstDispatch({ heldReason: `governor:${deferredVerdict!.kind}` });
+      // W1-T15171: an expedite tick refused at its start was a governor hold from its first reading, never a no-start.
+      if (tickExpedite && noStart) noStart.tick = undefined;
       await flushLifetimePressure();
       ticks++;
       logDispatchGovernorDefer(deferredVerdict!, ticks);
@@ -9976,14 +9986,17 @@ export async function runDaemon(
     type LaneGrow = { target: number; inFlight: number };
     const refillAdmissions = new WeakMap<Task, {
       snapshot: { plan: Plan; isMerged: MergedSet }; finishedTaskId: string | null;
-      eligible: Task[]; context: DispatchValueContext | undefined; grow?: LaneGrow; expedite?: QueueGovernorResult;
+      eligible: Task[]; context: DispatchValueContext | undefined; grow?: LaneGrow;
+      expedite?: { governor: QueueGovernorResult; claim: object };
     }>();
     // A promised handoff owns only its proposal, never an attempt or active-worker slot.
     // Other freed lanes must not choose its ID/scope before the pool accepts it.
     const refillProposals = new Set<Task>();
-    // W1-T15171: the one refill proposed past a WIP-only hold and not yet started. Until it starts and writes its
-    // admission row (which the ledger then counts as in flight), no other lane may propose a second one.
-    let expediteProposal: Task | undefined;
+    // W1-T15171: the ONE expedite slot past a WIP-only hold. A decision takes it synchronously once its ledger read
+    // comes back clear, so two lanes freed together cannot both pass on reads taken before either admitted; it is
+    // released when that decision proposes nothing, or at the start, after which `expeditesLive` holds the slot.
+    let expediteClaim: object | undefined;
+    const expediteSlotFree = (): boolean => expediteClaim === undefined && expeditesLive === 0;
     // A fresh queue reading at the refill's own decision and start: a WIP-only hold yields, any other hold refuses.
     const pastWipQueue = (onPassed: (held: QueueGovernorResult) => void) => (): QueueGovernorResult | undefined => {
       const queued = deps.checkQueueGovernor?.();
@@ -10117,17 +10130,22 @@ export async function runDaemon(
       const apiWindow = daemonClock.now() < apiWindowHeldUntilMs ? "blocked_transient" : undefined;
       // W1-T15171: with the ledger clear, the queue's WIP-only hold yields to one expedite; every other governor holds.
       const passed: { hold?: QueueGovernorResult } = {};
-      const governorDeps = pastWip === true && expediteProposal === undefined
+      // The slot is re-read here, after the ledger await: a sibling that claimed or started meanwhile holds this lane.
+      const governorDeps = pastWip === true && expediteSlotFree()
         ? { ...deps, checkQueueGovernor: pastWipQueue((held) => { passed.hold = held; }) } : deps;
       const governed = refillClosed || phaseBound || apiWindow ? undefined :
         timing.probe("checkDispatchGovernors", () => checkDispatchGovernors(governorDeps, dailyCostCeilingUsd));
       // A WIP-only hold with an expedite declared asks the ledger, then decides again on a fresh reading.
-      if (pastWip === undefined && governed?.kind === "queue" && expediteProposal === undefined &&
+      if (pastWip === undefined && governed?.kind === "queue" && expediteSlotFree() &&
         mayExpeditePastWip(governed.result, plan, expediteDeps)) {
         return canExpeditePastWip(governed.result, plan, expediteDeps).then((clear) => decideRefill(lane, finished, grow, clear));
       }
-      // The WIP-only hold this refill passed, when nothing else holds it: its selection is expedites only.
-      const expedite = governed === undefined ? passed.hold : undefined;
+      // The WIP-only hold this refill passed, when nothing else holds it: its selection is expedites only, and it takes
+      // the slot now, synchronously, before any read below can yield to a sibling's decision.
+      const passedHold = governed === undefined ? passed.hold : undefined;
+      const expedite = passedHold ? { governor: passedHold, claim: {} } : undefined;
+      if (expedite) expediteClaim = expedite.claim;
+      const releaseClaim = (): void => { if (expedite && expediteClaim === expedite.claim) expediteClaim = undefined; };
       const memoryPressure = governed?.kind === "queue" && governed.result.measuredBound === 0
         ? governed.result.pressure : undefined;
       const governorReason = memoryPressure
@@ -10162,6 +10180,7 @@ export async function runDaemon(
       // 2026-10-12 09:00: one container-short WIP reading held lane 2 for good while two siblings ran on past the hour.
       // A governor reading is re-taken each tick and an API-window hold lapses, so a lane held by either one parks.
       if (reason !== undefined && (reason === apiWindow || reason === governorReason || reason === "lane target") && inFlightTasks.size > 0) {
+        releaseClaim();
         timing.write();
         return grow ? holdGrow(lane, reason) : parkLane(lane, finished!, reason, phaseAgeMs);
       }
@@ -10248,6 +10267,7 @@ export async function runDaemon(
         const conclude = (): Task | undefined | Promise<Task | undefined> => {
           const review = reviewAfterSelection ? holdReviewPrecedence("lane-refill") : undefined;
           if (!review && boardUnreadable && inFlightTasks.size > 0) {
+            releaseClaim();
             timing.write();
             return grow ? holdGrow(lane, reason!) : parkLane(lane, finished!, reason!, phaseAgeMs);
           }
@@ -10267,6 +10287,8 @@ export async function runDaemon(
             [reason, next] = [review.reason, undefined];
           }
           if (offered === false) noteBuildDemandSince(undefined);
+          // W1-T15171: a decision that proposes nothing gives the slot back; a proposal carries it to the start.
+          if (!next) releaseClaim();
           timing.write();
           // W1-T15171: no expedite to admit past the hold: the lane is held by the WIP governor it would have passed.
           if (!next && expedite && reason === undefined && !heldForRestart) {
@@ -10296,7 +10318,6 @@ export async function runDaemon(
           refillAdmissions.set(candidate, { snapshot: nextSnapshot!, finishedTaskId: finished?.id ?? null,
             eligible: refillEligible, context: refillContext, ...(grow ? { grow } : {}), ...(expedite ? { expedite } : {}) });
           refillProposals.add(candidate);
-          if (expedite) expediteProposal = candidate;
           return candidate;
         };
         const decideFromPlan = (): Task | undefined | Promise<Task | undefined> => {
@@ -10412,7 +10433,10 @@ export async function runDaemon(
       const refill = isRefill ? refillAdmissions.get(task) : undefined;
       if (isRefill) {
         refillProposals.delete(task);
-        if (expediteProposal === task) expediteProposal = undefined;
+        // W1-T15171: the start owns the slot only if its decision still holds the claim and no admitted expedite is
+        // live; it gives the claim back either way, so a held start never strands the slot.
+        const ownsExpediteSlot = refill?.expedite !== undefined && expediteClaim === refill.expedite.claim && expeditesLive === 0;
+        if (refill?.expedite && expediteClaim === refill.expedite.claim) expediteClaim = undefined;
         // Concurrent proposals cannot spend the same task, overlap, max or WIP slot at handoff.
         // A throwing reader/logger is a pool fault, not a success-shaped refusal.
         const budget = laneDispatchBudget({
@@ -10421,6 +10445,7 @@ export async function runDaemon(
         // W1-T15171: an expedite passed the WIP budget, never the governors: a fresh reading at start still refuses it
         // on a pressure hold or any other governor, and yields only to a hold that is still WIP-only.
         const expediteHeld = (): string | undefined => {
+          if (!ownsExpediteSlot) return "expedite past the WIP hold already in flight";
           const verdict = checkDispatchGovernors({ ...deps, checkQueueGovernor: pastWipQueue(() => {}) }, dailyCostCeilingUsd);
           return verdict ? `governor: ${verdict.kind}` : undefined;
         };
@@ -10560,14 +10585,16 @@ export async function runDaemon(
       // A refill admitted past the hold carries the governor row it passed on its own admission record.
       const refillExpedite = refillAdmissions.get(task)?.expedite;
       const expedited = expeditePastWip?.task.id === id ? expeditePastWip
-        : refillExpedite ? { task, governor: refillExpedite } : undefined;
+        : refillExpedite ? { task, governor: refillExpedite.governor } : undefined;
       if (expedited) {
         logExpeditePastWip(expediteDeps.log, task, expedited.governor);
+        // Live from its admission row to its settlement row, so no decision between them admits a second.
+        expeditesLive++;
         if (expedited === expeditePastWip) expeditePastWip = undefined;
       }
       // Launched synchronously, as the pool launches it; a synchronous throw is this lane's rejection, settled too.
       const lane = new Promise<RunResult>((done) => done(launchLane()));
-      if (expedited) settleExpeditePastWip(id, lane, () => boundRunId);
+      if (expedited) settleExpeditePastWip(id, lane, () => boundRunId, true);
       return lane;
       // Preserve the current worker-boundary handoff; a reservation never preempts it.
       function launchLane(): Promise<RunResult> { return deps.runOne(id, { onRunCreated: bindRun, onChild: (child) => {
