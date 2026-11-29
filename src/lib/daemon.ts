@@ -121,6 +121,7 @@ import type { GhRateLimitBuckets } from "./daemon-health.js";
 import type { CostGovernorResult, LightPassScopeName, MemoryGovernorResult, QueueGovernorResult, SweepConflictGarden } from "./sweep.js";
 // Value imports are cycle-free: sweep.ts imports nothing from here (W1-T3691, W1-T2744).
 import {
+  drainInboxDraftBatches,
   detectStaleBody,
   trackStaleReviewerSkipRecurrence,
   renderHeldReviewQueueBlocker,
@@ -5844,19 +5845,23 @@ export async function runDaemon(
     if (stopReason === "stopped") {
       if (backgroundSweep) await backgroundSweep;
       // The pump is stopped above, so no new handoff starts; the active one finishes within the review bound.
+      // A full pass leaves its inbox draft batch running past the pass, so a stop waits for it too, within the same bound.
       const [abandonedPass, abandonedReviews] = await Promise.all([
         drainImprovementActionHandoff(improvementActionPumpRef, sweepWallClockBoundMs),
         drainInFlightReviews({ boundMs: sweepWallClockBoundMs }),
+        drainInboxDraftBatches(sweepWallClockBoundMs, () => {}),
       ]);
+      const abandonedDraftBatches = inboxDraftBatchesInFlight();
       if (abandonedPass) {
         // Never a clean settle: the exit row and the summary both name what the bound left running.
         report("improvement.action_handoff_abandoned", { ...abandonedPass, bound_ms: sweepWallClockBoundMs });
         const what = abandonedPass.operation_id === null ? "saved-action queue read" : `handoff ${abandonedPass.operation_id}`;
         stopDetail = [stopDetail, `improvement ${what} still running at the ${sweepWallClockBoundMs} ms stop bound`].filter(Boolean).join("; ");
       }
-      if (abandonedReviews > 0 || abandonedPass) report("daemon.stop_drain.completed", {
+      if (abandonedReviews > 0 || abandonedPass || abandonedDraftBatches > 0) report("daemon.stop_drain.completed", {
         abandoned_in_flight_reviews: abandonedReviews, bound_ms: sweepWallClockBoundMs,
         ...(abandonedPass ? { abandoned_improvement_pass: abandonedPass } : {}),
+        ...(abandonedDraftBatches > 0 ? { abandoned_inbox_draft_batches: abandonedDraftBatches } : {}),
       });
     }
     flushIdleLaneWindow(report);
@@ -6681,7 +6686,7 @@ export async function runDaemon(
     for (const item of restartDrainInventory()) observation.watch(item);
     if (freshnessDecidedAtMs !== undefined) freshnessPhases.decision_to_latch = Math.max(0, latchAtMs - freshnessDecidedAtMs);
     latchDrain = { latchAtMs, reviews, detached, observation, deadline, windowDeadlineMs,
-      started: reviews.size > 0 || detached > 0 || directMergeOperationsInFlight().length > 0 };
+      started: reviews.size > 0 || detached > 0 || directMergeOperationsInFlight().length > 0 || inboxDraftBatchesInFlight() > 0 };
     if (latchDrain.started) log("daemon.freshness_drain.started", { started_at: "latch", latched_at: fixedClock(latchAtMs).iso(),
       detached_sweep_actions: detached, in_flight_reviews: reviews.size, waited_on: observation.snapshot(),
       ...drainDeadlineFields(deadline, true) });
@@ -6775,7 +6780,8 @@ export async function runDaemon(
     const reviewsAtFreshness = reviewsAtExit.length;
     const latchStarted = fromLatch?.started === true ? fromLatch : undefined;
     const latchDeadline = stepPrefix === "daemon.freshness_drain" ? (fromLatch ?? latchDrain)?.deadline : undefined;
-    if (detachedAtFreshness > 0 || reviewsAtFreshness > 0 || directMergesAtFreshness > 0 || latchStarted || hasChildrenLeft || pass?.overlapped) {
+    if (detachedAtFreshness > 0 || reviewsAtFreshness > 0 || directMergesAtFreshness > 0 ||
+        inboxDraftBatchesInFlight() > 0 || latchStarted || hasChildrenLeft || pass?.overlapped) {
       const drainStartedAtMs = latchStarted ? latchStarted.latchAtMs : exitAtMs;
       const latchFields = fromLatch ? { started_at: fromLatch.started ? "latch" : "exit", latched_at: fixedClock(fromLatch.latchAtMs).iso() }
         : stepPrefix === "daemon.freshness_drain" ? { started_at: "exit" } : {};
@@ -6830,6 +6836,12 @@ export async function runDaemon(
           });
         },
       });
+      // An overlapping sweep can start the rung at its tail. Check after that pass, using the same deadline.
+      const passDrain = pass?.overlapped ? passWithinLimit(pass) : Promise.resolve();
+      const draftDeadlineMs = Math.min(
+        exitDeadlineAtMs ?? fromLatch?.windowDeadlineMs ?? exitAtMs + sweepWallClockBoundMs,
+        pass?.limitAtMs ?? exitAtMs + freshnessMaxDrainWaitMs,
+      );
       try {
         [abandoned, abandonedReviews, unresolvedMerges] = await Promise.all([
           drainDetached(detachedBoundMs),
@@ -6841,7 +6853,7 @@ export async function runDaemon(
             }),
             closeRefills: pass?.overlapped !== true && placements.review?.placement !== "child" }),
           drainDirectMergeOperations({ boundMs: detachedBoundMs, onWait: (operation) => observation.watch(directMergeRestartItem(operation)) }),
-          pass?.overlapped ? passWithinLimit(pass) : undefined,
+          passDrain.then(() => drainInboxDraftBatches(draftDeadlineMs - daemonClock.now(), observation.watch)),
         ]);
       } finally {
         const stopped = drainReviewClock ? await drainReviewClock.stop() : undefined;
