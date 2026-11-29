@@ -2,10 +2,13 @@ name: Security merge policy
 
 # Trusted metadata producer: no PR source, dependency install, artifact download or model call.
 # Staged producer only. Requiring its context is a separate, verified activation boundary.
+# No pull_request_target trigger: GitHub blocks it by default in public repositories from
+# 2026-12-02 (github.blog/changelog/2026-11-02-pull_request_target-blocked-by-default-december-2).
+# semgrep-runtime-compatibility.yml listens to the same PR events into main that pull_request_target
+# did (no path filter), so every PR into main that starts ci.yml reaches this producer through
+# workflow_run. A conflicted head, a [skip ci] head or a PR retargeted to main (an edited event)
+# is not heard until a later push, as the retarget was not by pull_request_target either.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
-    branches: [main]
   workflow_run:
     workflows: [CodeQL, Semgrep runtime compatibility]
     types: [requested, in_progress, completed]

@@ -91,11 +91,30 @@ test('merge-group security evidence is explicitly UNKNOWN until separately quali
 });
 test('security producer workflow always checks out trusted main with no credentials or dependencies',()=>{
  const text=readFileSync(new URL('../.github/workflows/security-merge-policy.yml',import.meta.url),'utf8');
- const flow=parse(text);assert.ok(flow.on.pull_request_target);assert.ok(flow.on.workflow_run);assert.ok(flow.on.merge_group);
+ const flow=parse(text);assert.ok(flow.on.workflow_run);assert.ok(flow.on.merge_group);
  assert.equal(flow.jobs.metadata.steps[0].with.ref,'main');assert.equal(flow.jobs.metadata.steps[0].with['persist-credentials'],false);
  assert.equal(flow.jobs.metadata.permissions['statuses'],'write');
  assert.equal(text.includes('npm ci'),false);assert.equal(text.includes('pull_request.head.sha'),false);
  assert.equal(text.includes('schedule:'),false);
+});
+test('security producer workflow has no pull_request_target trigger and hears every pull request into main that starts ci through workflow_run',()=>{
+ const read=(name:string)=>parse(readFileSync(new URL(`../.github/workflows/${name}`,import.meta.url),'utf8'));
+ const flow=read('security-merge-policy.yml');
+ assert.equal('pull_request_target' in flow.on,false);
+ assert.ok(flow.on.workflow_run.workflows.includes('Semgrep runtime compatibility'));
+ assert.ok(flow.on.workflow_run.types.includes('requested'));
+ // The runtime check listens to exactly the PR events into main that the removed pull_request_target trigger did.
+ const runtime=read('semgrep-runtime-compatibility.yml').on.pull_request;
+ assert.deepEqual(runtime.branches,['main']);
+ assert.deepEqual(runtime.types,['opened','synchronize','reopened','ready_for_review']);
+ assert.equal(runtime.paths,undefined);assert.equal(runtime['paths-ignore'],undefined);
+ // ci.yml carries the required ci-gate job. Every event type that starts it on a PR into main must start the runtime check.
+ const ci=read('ci.yml').on.pull_request??{};
+ assert.equal(ci.paths,undefined);assert.equal(ci['paths-ignore'],undefined);
+ for(const type of ci.types??['opened','synchronize','reopened']) assert.ok(runtime.types.includes(type),`ci.yml PR type ${type} also starts the runtime check`);
+ // A retarget to main is an edited event: it reaches only ci-gate.yml, never the runtime check, as it never reached pull_request_target.
+ assert.deepEqual(read('ci-gate.yml').on.pull_request.types,['edited']);
+ assert.equal(runtime.types.includes('edited'),false);
 });
 test('security producer real CLI transport shells out, publishes exact-head metadata and preserves API failure as UNKNOWN',t=>{
  const dir=mkdtempSync(join(tmpdir(),'rmd-security-transport-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));

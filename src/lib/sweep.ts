@@ -300,6 +300,7 @@ import {
   type CapacityDecision,
   type ReviewDemandOptions,
 } from "./host-memory-priority.js";
+import { FLOW_SNAPSHOT_STEP, publishFlowSnapshot, type FlowSnapshotOptions } from "./flow-snapshot.js";
 import { clearRepairMemoryDemand, noteRepairMemoryRefusal, repairMemoryDemandMark, repairYieldLedgerFields, settleRepairMemoryPass, type RepairYieldDecision } from "./repair-memory-demand.js";
 import { benchmarkNonDispatchSpawn } from "./benchmark-run.js";
 import {
@@ -445,7 +446,7 @@ import {
 } from "./refusal-amendment.js";
 import { landTaskFilesAsync, landingIdentity, stagedTaskFiles, type LandTaskFilesOpts } from "./feedback-landing.js";
 import { readOpsCheckoutAtMain } from "./ops-checkout-at-main.js";
-import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type ParkedPrHost } from "./parked-pr-remedy.js";
+import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type ParkedPrHost, type ParkedPrTarget } from "./parked-pr-remedy.js";
 
 /** W1-T6434: the bounded, already-scrubbed view of a preserved fix-owner patch. */
 export interface PriorPartialWork {
@@ -2897,15 +2898,52 @@ const fleetStateCommitStores = new Map<string, FleetStateCommitStore>();
 /** W1-T13669: the fix rung's plan re-read keeps its parses for the process; a changed file is parsed again. */
 export const FIX_PLAN_BLOB_CACHE = new PlanBlobCache();
 
-type SweepTaskReaders = Required<Pick<BuildSweepEffectsDeps, "reloadPlanForFixImpl" | "opsCatalogForContract">>;
-const sweepTaskReaders = new AsyncLocalStorage<SweepTaskReaders>();
+type SweepTaskReaders = Required<Pick<BuildSweepEffectsDeps, "reloadPlanForFixImpl" | "opsCatalogForContract">> & {
+  expediteReason?: (task: Task) => string | undefined;
+};
+type ReviewExpedited = (pr: OpenPrView) => boolean;
+const sweepTaskReaders = new AsyncLocalStorage<SweepTaskReaders & { reviewExpedite?: (taskId: string) => string | undefined }>();
+
+// Match drain's expediteReason for daemon-shaped readers without introducing a dependency cycle.
+function taskReviewExpediteReason(task: Task): string | undefined {
+  const declared = typeof task.expedite === "string" ? task.expedite.trim() : "";
+  if (declared !== "") return declared;
+  return typeof task.origin === "string" && task.origin.startsWith("operator-ruling#") ? "operator ruling" : undefined;
+}
 
 /** Bind the daemon's readers through the full and light hooks, which build effects after awaiting their PR reads. */
 export function withSweepTaskReaders<Args extends unknown[], Result>(
   readers: SweepTaskReaders, sweep: (...args: Args) => Result,
 ): (...args: Args) => Result {
-  return (...args) => sweepTaskReaders.run(readers, sweep, ...args);
+  const { expediteReason = taskReviewExpediteReason } = readers;
+  return (...args) => {
+    let publicPlan: { plan: Plan | undefined } | undefined;
+    let ops: { snapshot: OpsCatalogShadowInput | undefined } | undefined;
+    const reasons = new Map<string, string | undefined>();
+    const reviewExpedite = (taskId: string): string | undefined => {
+      if (reasons.has(taskId)) return reasons.get(taskId);
+      publicPlan ??= { plan: readers.reloadPlanForFixImpl() };
+      const task = publicPlan.plan?.byId.get(taskId);
+      let reason = task && expediteReason(task);
+      if (reason === undefined) {
+        ops ??= { snapshot: readers.opsCatalogForContract.current() };
+        const opsTask = ops.snapshot?.outcome === "ok" ? ops.snapshot.plan?.byId.get(taskId) : undefined;
+        reason = opsTask && expediteReason(opsTask);
+      }
+      reasons.set(taskId, reason);
+      return reason;
+    };
+    return sweepTaskReaders.run({ ...readers, reviewExpedite }, sweep, ...args);
+  };
 }
+
+function reviewExpediteReason(pr: OpenPrView): string | undefined {
+  if (pr.taskId === undefined || pr.taskId === UNFILED_RUN_SENTINEL ||
+    taskIdFromRunBranch(pr.headRefName) === UNFILED_RUN_SENTINEL) return undefined;
+  return sweepTaskReaders.getStore()?.reviewExpedite?.(pr.taskId);
+}
+
+const reviewIsExpedited: ReviewExpedited = (pr) => reviewExpediteReason(pr) !== undefined && !reviewsInPlanLane(pr);
 
 /** W1-T13865: the checks a PR's base branch requires, each pinned to an App id or null; `complete` is false when one of
  *  its requirement sources could not be read. */
@@ -6320,6 +6358,33 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         }
         const daemon = (reloadPlanForFix() ?? plan).tasks.flatMap(task => heldFollowUpOf(task) ?? []);
         return withLaggingHeldFollowUps([...main, ...queue], daemon);
+      },
+      // W1-T15108: the held rebuilds in the landing queue and on the daemon's plan, so a second pass over a closed pull
+      // request's head files no second rebuild.
+      readHeldRebuilds: async (target?: ParkedPrTarget) => {
+        const queued = stagedTaskFiles(config.root).flatMap(({ relPath }) => {
+          const abs = join(config.root, "state", "task-files-landing-pending", relPath);
+          return existsSync(abs) ? heldRebuildsOfTaskText(readFileSync(abs, "utf8")) : [];
+        });
+        // New held tasks follow the task destination, which can differ from the parent task's catalog, and an operator
+        // edit of the switch moves only later filings. So every catalog this host knows is read: the parent's, the
+        // public one and the repository the switch names whatever kinds it lists now (the W1-T12200 rule: files that
+        // already went there stay there), the catalogs findTaskInCatalogs reads.
+        const named = planDestinationRepository(join(config.root, "state"));
+        const mainTargets = [target ?? publicTaskRepository, publicTaskRepository,
+          ...(named.outcome === "named" ? [{ owner: named.owner, repo: named.repo, checkoutDir: named.checkoutDir }] : [])];
+        const main = [] as HeldRebuild[];
+        const seenCheckouts = new Set<string>();
+        for (const candidate of mainTargets) {
+          if (seenCheckouts.has(candidate.checkoutDir)) continue;
+          seenCheckouts.add(candidate.checkoutDir);
+          // A checkout not cloned yet has no origin/main to read; the queue and the plan still name a filed rebuild.
+          if (!existsSync(join(candidate.checkoutDir, ".git"))) {
+            continue;
+          }
+          main.push(...await readMainHeldRebuilds(candidate.checkoutDir));
+        }
+        return [...queued, ...main, ...(reloadPlanForFix() ?? plan).tasks.flatMap(task => heldRebuildOf(task) ?? [])];
       },
       closePr: async (prUrl, comment) => {
         assertLiveWriteAllowed("gh-transport", `parked pull request close of ${prUrl}`);
@@ -13344,6 +13409,23 @@ async function readMainHeldFollowUps(checkoutDir: string): Promise<HeldFollowUp[
   return held;
 }
 
+/** W1-T15108: held rebuilds on the target repository's current origin/main, including after landing leaves the queue. */
+export async function readMainHeldRebuilds(checkoutDir: string): Promise<HeldRebuild[]> {
+  const runGit = defaultGitRunnerAsync(checkoutDir);
+  const tracking = "refs/remotes/origin/main";
+  await runGit(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", `+refs/heads/main:${tracking}`]);
+  const ref = (await runGit(["rev-parse", tracking])).trim();
+  const rel = (path: string) => relative(checkoutDir, path).split(sep).join("/");
+  const overrideRel = rel(join(resolveRepoLayout(checkoutDir, () => undefined).stateDir, "layout.json"));
+  const overrideEntry = await runGit(["ls-tree", "--name-only", ref, "--", overrideRel]);
+  const layoutAtRef = overrideEntry.length === 0 ? undefined : await runGit(["show", `${ref}:${overrideRel}`]);
+  const layout = resolveRepoLayout(checkoutDir, (path) => layoutAtRef ?? (existsSync(path) ? readFileSync(path, "utf8") : undefined));
+  const monolith = rel(layout.planMonolith);
+  const listing = await runGit(["ls-tree", "-r", "--name-only", ref, "--", monolith, `${rel(join(layout.planDir, "tasks.d"))}/`]);
+  const paths = listing.split("\n").map(l => l.trim()).filter(l => l === monolith || /\.ya?ml$/.test(l));
+  return (await readBlobsAtRefAsync(runGit, ref, paths)).flatMap(heldRebuildsOfTaskText);
+}
+
 /** W1-T13944: the held follow-ups of each task file read at the last {@link readMainHeldFollowUps}, by the file's hash. */
 let heldFollowUpParses = new Map<string, HeldFollowUp[]>();
 
@@ -17880,6 +17962,7 @@ export interface OwnEscalationAtHead {
   reason: string | undefined;
   /** The issue it opened, when its row names one (another lane's question, read off its own row). */
   issueUrl?: string;
+  cause?: string;
 }
 
 /** PR 14326 (issue 14390): an `escalated` stage is a PR some lane ALREADY escalated — a filed blocked-ambiguous
@@ -17888,9 +17971,11 @@ export interface OwnEscalationAtHead {
  *  escalated; its later rows only repeat "already escalated". Only rows at this exact head count, since a new
  *  head re-earns its own escalation. Another lane's escalation counts too (issue 15818): the transport's birth
  *  row names its PR and head (a headless one counts when its run observed this head), and the fix lane's
- *  scope-amendment row names the issue it opened. Undefined when no such row is in `rows`. */
+ *  scope-amendment row names the issue it opened. Review ordering also reads the birth cause and skips CI births
+ *  when the same head reads green. Undefined when no such row is in `rows`. */
 export function ownEscalationAtHead(
   rows: ReadonlyArray<Record<string, unknown>>, pr: Pick<OpenPrView, "prNumber" | "headSha">,
+  reviewChecksState?: OpenPrView["checksState"],
 ): OwnEscalationAtHead | undefined {
   const latched = new Set<string>();
   const runsAtHead = new Set<unknown>();
@@ -17908,7 +17993,10 @@ export function ownEscalationAtHead(
     if (ESCALATION_TRIAGE_BIRTH_STEPS.includes(String(row.step)) && subject !== undefined && subject.cause !== "stage-stall" &&
         firstPrRefInText(`${String(subject.summary ?? "")}\n${String(subject.detail ?? "")}`) === String(pr.prNumber) &&
         (subject.headSha === undefined ? runsAtHead.has(row.run_id) : subject.headSha === pr.headSha)) {
-      found = { ts: at(row), reason: text(subject.summary), ...(text(row.issue_url) ? { issueUrl: String(row.issue_url) } : {}) };
+      const cause = text(subject.cause);
+      if (reviewChecksState === "green" && cause === "ci") continue;
+      found = { ts: at(row), reason: text(subject.summary), ...(text(row.issue_url) ? { issueUrl: String(row.issue_url) } : {}),
+        ...(reviewChecksState !== undefined && cause !== undefined ? { cause } : {}) };
       continue;
     }
     // The fix lane's own record of a scope it could not grant names the issue its question opened.
@@ -18490,6 +18578,8 @@ export interface SweepDeps {
   escalateMemoryCapacity?: (decision: CapacityDecision) => string | null;
   /** W1-T7095 — seams for the review-demand row (location, instance, clock). Production omits it. */
   reviewDemand?: ReviewDemandOptions;
+  /** W1-T15009 — seams for the flow snapshot (location, instance, clock, history path). Production omits it. */
+  flowSnapshot?: FlowSnapshotOptions;
   /** W1-T1275 — an OPTIONAL fresh read of ONE PR's live rollup, consulted immediately before a
    *  blocked-fixable disposition acts, never the snapshot this pass started from:
    *  {@link staleCiGateTransition} must compare against a sibling's CURRENT latest attempt. NOT a
@@ -20509,6 +20599,44 @@ function designHoldMainAdoptionDecision(
   if (behindMainBy <= 0) return "not-behind";
   return lines.some(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber &&
     typeof row[DESIGN_HOLD_MAIN_ADOPTION_FIELD] === "string") ? "already-attempted" : "due";
+}
+
+/**
+ * W1-T15108 — AN UNSPENT MAIN ADOPTION THIS PASS CANNOT TAKE WAITS FOR A PASS THAT TAKES IT. Core #21068 was closed for a
+ * rebuild in the same pass whose decision was "updater-unavailable", while main already held the fix its red needed.
+ * True for a transient decision on a head not known to be at main and with no adoption attempted; a head at main, an
+ * attempted adoption or an amended contract keeps today's remedy (invariant:a-head-at-main-is-decided-as-before). PURE.
+ */
+export function designHoldMainAdoptionDeferred(
+  decision: string, pr: Pick<OpenPrView, "prNumber">, lines: ReadonlyArray<Record<string, unknown>>,
+  behindMainBy: number | undefined,
+): boolean {
+  if (!["updater-unavailable", "main-tip-unavailable", "distance-unavailable", "pass-budget-spent"].includes(decision)) return false;
+  if (behindMainBy !== undefined && behindMainBy <= 0) return false;
+  return !lines.some(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber &&
+    typeof row[DESIGN_HOLD_MAIN_ADOPTION_FIELD] === "string");
+}
+
+/**
+ * W1-T15108 — A DESIGN HOLD'S PLACE AGAINST MAIN IS READ AGAINST THE ONE MAIN TIP THE PASS DECIDES ON. The distance map
+ * is GitHub's compare with the symbolic `main`, read before this pass's main tip, so a zero can predate a merge the tip
+ * holds; and the light pass reads no distance for a red pull request at all. A positive distance stands (a head behind an
+ * earlier main is behind every later one). Otherwise the head is compared with `mainTipSha` itself: holding it is zero
+ * behind, lacking it is behind; an unreadable compare leaves the distance unknown, as no read at all does.
+ */
+async function designHoldBehindMainTip(
+  pr: Pick<OpenPrView, "prNumber" | "headSha">, snapshot: number | undefined, mainTipSha: string | undefined,
+  reads: Pick<MainInheritanceReads, "contains"> | undefined,
+): Promise<{ behindBy: number | undefined; lacksMainTip: boolean; unread?: string }> {
+  if (snapshot !== undefined && snapshot > 0 || mainTipSha === undefined || reads === undefined) {
+    return { behindBy: snapshot, lacksMainTip: false };
+  }
+  try {
+    return await reads.contains(pr.headSha, mainTipSha) ? { behindBy: 0, lacksMainTip: false } : { behindBy: 1, lacksMainTip: true };
+  } catch (error) {
+    // The wait this leaves names the failed read in its reason.
+    return { behindBy: undefined, lacksMainTip: false, unread: String((error as Error)?.message ?? error) };
+  }
 }
 
 /** Preserve the existing boolean API; the sweep retains the decision that produced it. */
@@ -23604,6 +23732,7 @@ export function orderPendingReviewsNeedsPersonLast<T extends { pr: Pick<OpenPrVi
   jobs: readonly T[],
   needsPerson?: (pr: T["pr"]) => boolean,
   queuedAt?: (pr: T["pr"]) => string | undefined,
+  expedited?: (pr: T["pr"]) => boolean,
 ): T[] {
   // W1-T14073: the same eligibility key the light pass ranks on, so both passes pick the same first PR.
   const createdMs = (job: T): number | undefined => {
@@ -23612,7 +23741,7 @@ export function orderPendingReviewsNeedsPersonLast<T extends { pr: Pick<OpenPrVi
     const parsed = Date.parse(raw);
     return Number.isNaN(parsed) ? undefined : parsed;
   };
-  const group = (job: T): number => (needsPerson?.(job.pr) === true ? 1 : 0);
+  const group = (job: T): number => reviewOrderGroup(job.pr, needsPerson, expedited);
   return [...jobs].sort((a, b) => {
     const ga = group(a);
     const gb = group(b);
@@ -23622,6 +23751,18 @@ export function orderPendingReviewsNeedsPersonLast<T extends { pr: Pick<OpenPrVi
     if (ta !== undefined && tb !== undefined && ta !== tb) return ta - tb;
     return a.pr.prNumber - b.pr.prNumber;
   });
+}
+
+function reviewOrderGroup<T>(pr: T, needsPerson?: (pr: T) => boolean, expedited?: (pr: T) => boolean): number {
+  return (needsPerson?.(pr) ? 2 : 0) + (expedited?.(pr) ? 0 : 1);
+}
+
+function reviewExpediteShare(width: number): number {
+  return Math.max(1, width - 1);
+}
+
+function withinReviewExpediteShare(expedited: ReviewExpedited | undefined, available: number): (pr: OpenPrView) => boolean {
+  return (pr) => !expedited?.(pr) || available-- > 0;
 }
 
 /** W1-T11153 — why a review-eligible PR cannot merge without a person, or undefined when it can: a standing human
@@ -23638,7 +23779,7 @@ export function needsPersonToMerge(
     return `a CHANGES_REQUESTED review from ${blocker.holds.map((hold) => hold.login).join(", ")} stands at this head`;
   }
   if (pr.pendingAnswer !== undefined && pr.pendingAnswer.spent !== true) return undefined;
-  const escalation = ownEscalationAtHead(ledgerLines, pr);
+  const escalation = ownEscalationAtHead(ledgerLines, pr, pr.checksState);
   if (escalation === undefined) return undefined;
   return `a needs-human escalation is open at head ${pr.headSha.slice(0, 7)}` +
     (escalation.issueUrl === undefined ? "" : ` (${escalation.issueUrl})`);
@@ -23813,13 +23954,13 @@ export function needsPersonNote(pr: OpenPrView, ledgerLines: ReadonlyArray<Recor
   return why === undefined ? "" : `; queued behind reviews that need no person: ${why}`;
 }
 
-/** The predicate {@link orderPendingReviews} and {@link selectReviewAdmissions} take, memoized per PR head. */
+/** The predicate {@link orderPendingReviews} and {@link selectReviewAdmissions} take, memoized per PR head and CI state. */
 export function needsPersonPredicate(
   ledgerLines: ReadonlyArray<Record<string, unknown>>,
 ): (pr: OpenPrView) => boolean {
   const memo = new Map<string, boolean>();
   return (pr) => {
-    const key = `${pr.prNumber}@${pr.headSha}`;
+    const key = `${pr.prNumber}@${pr.headSha}:${pr.checksState}`;
     let value = memo.get(key);
     if (value === undefined) memo.set(key, value = needsPersonToMerge(pr, ledgerLines) !== undefined);
     return value;
@@ -25318,8 +25459,11 @@ async function runSweepPinned(
   };
   const fullNeedsPerson = needsPersonPredicate(ledgerLines);
   const fullQueuedAt = reviewInputQueuedAt(ledgerLines, now);
+  const fullExpediteFits = withinReviewExpediteShare(reviewIsExpedited,
+    reviewExpediteShare(fullReviewLanes ?? 0) - expeditedReviewsInFlight());
   const fullReviewQueue = orderPendingReviewsNeedsPersonLast((fullReviewCandidates ?? []).map((candidate) => ({ pr: candidate })), fullNeedsPerson,
-    fullQueuedAt)
+    fullQueuedAt, reviewIsExpedited)
+    .filter(({ pr }) => fullExpediteFits(pr))
     .slice(0, fullReviews.planned).map(({ pr }) => ({ prNumber: pr.prNumber, sinceMs: waitSinceMs(pr, true) }));
   const fullRepairAdmission =
     fullRepairActiveWorkers === undefined || fullReviewQueueDepth === undefined || fullReviewLanes === undefined
@@ -27803,6 +27947,8 @@ async function runSweepPinned(
         `proof-repair rounds refused twice at this head (${pr.repeatedFixRefusal}) — no strike spent — ` +
         `the plan-shard flag is the next rung`;
     }
+    // W1-T15108: the hold's one main adoption is unspent and this pass cannot take it; no close-and-rebuild runs on it.
+    let designAdoptionDeferred = false;
     let terminalDesignHold: { amended: boolean; mainAdoption?: true; mainAdoptionDecision: DesignHoldMainAdoptionDecision; revision?: string; observedRevision?: string; semantic?: { standingOn: string; observed: string }; roundId: string; producer: Record<string, unknown> } | undefined;
     // W1-T10339: a PR with no task trailer is judged on its BODY, so the body is an input a stand-down read.
     const standDownBodySha = carriesTaskTrailer(pr) ? undefined : prBodyDigest(pr.body);
@@ -27865,7 +28011,10 @@ async function runSweepPinned(
             reason = `fix needs design at ${holdHead.slice(0, 7)} (round ${handoff.roundId}), but the merge conflict is not that ` +
               `question — the conflict round runs, and the design hold still applies at the head it pushes: ${handoff.reason}`;
           } else {
-            const behindBy = deps.behindMainByPr?.get(pr.prNumber);
+            // W1-T15108: the hold's place against main is read against the one main tip this pass decides on.
+            const { behindBy, lacksMainTip, unread: mainTipUnread } = amended
+              ? { behindBy: deps.behindMainByPr?.get(pr.prNumber), lacksMainTip: false, unread: undefined }
+              : await designHoldBehindMainTip(pr, deps.behindMainByPr?.get(pr.prNumber), mainTipSha, deps.mainInheritance);
             const mainAdoptionDecision = amended ? "contract-amended" : designMainAdoptionSpent ? "pass-budget-spent" :
               designHoldMainAdoptionDecision(pr, ledgerLines, behindBy, mainTipSha, deps.updateBranch !== undefined);
             const mainAdoption = mainAdoptionDecision === "due";
@@ -27876,18 +28025,38 @@ async function runSweepPinned(
             const producedAt = typeof held.ts === "string" ? held.ts : undefined;
             const amendmentUnanswered = awaitsAmendment && !amended && !mainAdoption && producedAt !== undefined &&
               now - Date.parse(producedAt) >= HELD_ESCALATION_SLO_MS;
-            disposition = amended || mainAdoption ? "blocked-fixable" : awaitsAmendment && !amendmentUnanswered ? "wait" : "refused-escalate";
-            reason = amended ? "task contract amended under this terminal design handoff — adopting main before any fix admission"
+            // W1-T15108: an unspent main adoption this pass cannot take is not closed for a rebuild while the hold is
+            // younger than the held-escalation SLO; past the SLO, today's ladder acts. Any transient decision waits
+            // for a pass that can decide it, without running a parked-PR remedy in the meantime. The deferral holds back
+            // only the parked-PR remedy's close-and-rebuild: a pass that runs no parked-PR remedy (no host, or a dry run)
+            // has no rebuild to defer, so it keeps today's escalation of the design question.
+            const holdAt = producedAt ?? (typeof handoff.producer.ts === "string" ? handoff.producer.ts : undefined);
+            // A hold that also waits on an amendment waits as before, and its reason names the transient decision too.
+            designAdoptionDeferred = deps.parkedPr !== undefined && !deps.dryRun &&
+              !amended && !mainAdoption && holdAt !== undefined &&
+              now - Date.parse(holdAt) < HELD_ESCALATION_SLO_MS &&
+              designHoldMainAdoptionDeferred(mainAdoptionDecision, pr, ledgerLines, behindBy);
+            const adoptionDeferred = designAdoptionDeferred;
+            const unspentAdoption = `its one main adoption is unspent but this pass cannot take it (${mainAdoptionDecision}` +
+              `${mainTipUnread === undefined ? "" : `; the head's compare with main's tip could not be read: ${mainTipUnread}`}) — ` +
+              "waiting for a pass that takes main before a close and rebuild (W1-T15108)";
+            disposition = amended || mainAdoption ? "blocked-fixable"
+              : adoptionDeferred || awaitsAmendment && !amendmentUnanswered ? "wait" : "refused-escalate";
+            reason = adoptionDeferred && !awaitsAmendment
+              ? `fix needs design at this exact head (round ${handoff.roundId}), and ${unspentAdoption}: ${handoff.reason}`
+              : amended ? "task contract amended under this terminal design handoff — adopting main before any fix admission"
               : amendmentUnanswered ? `fix needs a task contract amendment at this exact head (round ${handoff.roundId}) — ` +
                 `unanswered past the held-escalation SLO, so the ladder's rebuild acts: ${handoff.reason}`
               : awaitsAmendment ? `fix needs a task contract amendment at this exact head (round ${handoff.roundId}) — the fix ` +
-                `lane proposed it from the worker's ${String(held.needs_design_kind)} report; a changed contract releases this head: ${handoff.reason}`
-              : mainAdoption ? `fix needs design at this exact head (round ${handoff.roundId}), which is ${behindBy} commit(s) ` +
-                `behind main — taking main into the branch once before a person is asked: ${handoff.reason}`
+                `lane proposed it from the worker's ${String(held.needs_design_kind)} report; a changed contract releases this head` +
+                `${adoptionDeferred ? `; ${unspentAdoption}` : ""}: ${handoff.reason}`
+              : mainAdoption ? `fix needs design at this exact head (round ${handoff.roundId}), which is ` +
+                `${lacksMainTip ? `behind main's tip ${String(mainTipSha).slice(0, 7)}` : `${behindBy} commit(s) behind main`} — ` +
+                `taking main into the branch once before a person is asked: ${handoff.reason}`
               : `fix needs design at this exact head (round ${handoff.roundId}) — ${handoff.reason}`;
             if (mainAdoption) designMainAdoptionSpent = true;
             if (amendmentUnanswered) heldEscalationAt = producedAt;
-            if (!amended && !mainAdoption && !awaitsAmendment) {
+            if (!amended && !mainAdoption && !awaitsAmendment && !adoptionDeferred) {
               ruleBlockerByIndex.set(prIndex, "escalated");
               heldEscalationAt = typeof handoff.producer.ts === "string" ? handoff.producer.ts : undefined;
             }
@@ -27975,7 +28144,8 @@ async function runSweepPinned(
     // disposition, its escalated blocker and its dedup, so the held-escalation ladder still reads it, and the action arm
     // writes its remedy row (standDownHoldRemedy) in place of the needs-human issue.
     const ownStandDownHold = standDownHold !== undefined && !standDownHold.reason.includes("ALREADY OPEN");
-    if (deps.parkedPr && !deps.dryRun && !strikeLadderDue && !sloLadderDue && !ownStandDownHold && (disposition === "refused-escalate" ||
+    if (deps.parkedPr && !deps.dryRun && !strikeLadderDue && !sloLadderDue && !ownStandDownHold && !designAdoptionDeferred &&
+        (disposition === "refused-escalate" ||
         disposition === "blocked-ambiguous" && ruleBlockerByIndex.get(prIndex) === "escalated")) {
       const designQuestion = terminalDesignHold !== undefined && disposition === "refused-escalate" ? reason : undefined;
       // W1-T13046: refused-escalate means the hold's one main adoption is not due (invariant main-first), so the hold's
@@ -28026,7 +28196,10 @@ async function runSweepPinned(
       if (!deps.parkedPr || deps.dryRun) return undefined;
       const facts = await parkedPrFacts(pr, { redChecks: redCheckNames(pr).filter(r => !r.startsWith("review:")),
         fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER }, ledgerLines, deps.parkedPr);
-      const parked = await actOnParkedPr(pr, parkedPrRemedy(facts), facts, ledgerLines, deps.parkedPr, { runId: deps.runId,
+      // W1-T15108: while the hold's one main adoption is deferred, this rung takes no close-and-rebuild either.
+      const decision = designAdoptionDeferred ? parkedPrRemedy(facts, ["close-and-rebuild"]) : parkedPrRemedy(facts);
+      if (decision === undefined) return undefined;
+      const parked = await actOnParkedPr(pr, decision, facts, ledgerLines, deps.parkedPr, { runId: deps.runId,
         ledgerTaskId: escalationTaskIdFor(pr), nowIso: clockFromMillisFn(() => now).iso(), cause, text: reason,
         append: (row) => appendLine(deps.ledgerPath, row) });
       parkedBlockerByPr.set(pr.prNumber, parked.blocker);
@@ -30890,7 +31063,7 @@ async function runSweepPinned(
   const overtakenReviews = fullRepairAdmission?.overtaken() ?? new Set<number>(); // W1-T9582
   const overtakenJobs = pendingReviews.filter((job) => overtakenReviews.has(job.pr.prNumber));
   const orderedReviews = orderPendingReviewsNeedsPersonLast(pendingReviews.filter((job) => !overtakenReviews.has(job.pr.prNumber)), fullNeedsPerson,
-    fullQueuedAt);
+    fullQueuedAt, reviewIsExpedited);
   type ReviewLane = { jobs: typeof orderedReviews; next: number; stop?: string; cls: ReviewLaneClass };
   // W1-T14903: while the pass's pinned snapshot has no room for a build and this review, a re-review of an
   // already-judged head waits, so the build lane is admitted before it; first reviews are never held here.
@@ -30929,7 +31102,7 @@ async function runSweepPinned(
     return verdict.admit ? undefined : verdict.reason;
   };
 
-  const takeNextReview = (lane: ReviewLane): (typeof orderedReviews)[number] | undefined => {
+  const takeNextReview = (lane: ReviewLane, index = lane.next): (typeof orderedReviews)[number] | undefined => {
     if (admissionStopReason !== undefined || lane.stop !== undefined) return undefined;
     const workerHold = workerAdmissionHoldReason(deps, "review");
     if (workerHold) {
@@ -30953,7 +31126,7 @@ async function runSweepPinned(
         return undefined;
       }
     }
-    const job = lane.jobs[lane.next];
+    const job = lane.jobs[index];
     if (job === undefined) return undefined;
     if (job.mode.kind === "full-review") {
       const held = reviewMemoryHighHold();
@@ -30961,6 +31134,10 @@ async function runSweepPinned(
         closeAdmissions(held);
         return undefined;
       }
+    }
+    if (index !== lane.next) {
+      lane.jobs.splice(index, 1);
+      lane.jobs.splice(lane.next, 0, job);
     }
     lane.next += 1;
     return job;
@@ -31167,6 +31344,7 @@ async function runSweepPinned(
   // W1-T5931: a full pass claims each slot under `reviewAdmissionBound`, live at the pull; a worker
   // waits for a release while its own pass holds one, and otherwise stands the tail down.
   const fullSurface = deps.repairAdmissionSurface === "full";
+  const expediteShare = reviewExpediteShare(reviewLanes);
   let passReviewsInFlight = 0;
   let widthStopReason: string | undefined;
   const workerCount = Math.min(reviewLanes, codeLane.jobs.length);
@@ -31210,8 +31388,22 @@ async function runSweepPinned(
             continue;
           }
         }
-        const job = takeNextReview(codeLane);
+        const first = codeLane.jobs[codeLane.next];
+        if (first === undefined) return;
+        const expeditedInFlight = fullSurface ? expeditedReviewsInFlight() : 0;
+        let index = codeLane.next;
+        if (fullSurface && expeditedInFlight >= expediteShare && reviewIsExpedited(first.pr)) {
+          index = codeLane.jobs.findIndex(({ pr }, i) => i > codeLane.next && !reviewIsExpedited(pr));
+          if (index === -1) {
+            widthStopReason = `expedited review share ${expediteShare} is held by ${expeditedInFlight} in-flight reviews`;
+            return;
+          }
+        }
+        const job = takeNextReview(codeLane, index);
         if (job === undefined) return;
+        const reason = fullSurface ? reviewExpediteReason(job.pr) : undefined;
+        if (reason !== undefined) recordExpeditedReview(deps, job.pr, reason, expediteShare, expeditedInFlight);
+        const releaseExpedite = reason === undefined ? undefined : reserveExpeditedReview(job.pr);
         if (fullSurface) {
           fullPassReviewsInFlight++;
           passReviewsInFlight++;
@@ -31221,6 +31413,7 @@ async function runSweepPinned(
         const release = (): void => {
           if (!fullSurface || released) return;
           released = true;
+          releaseExpedite?.();
           fullPassReviewsInFlight--;
           passReviewsInFlight--;
           fullReviews.settled++;
@@ -32123,6 +32316,34 @@ export async function runLightPassRefreshAdmission(
 // selection time, before either pass can reach an asynchronous reviewer.
 let lightPassSpawningReservations = 0;
 const lightPassReservedHeads = new Set<string>();
+const expeditedReviewReservations = new Map<symbol, string>();
+
+function reserveExpeditedReview(pr: OpenPrView): () => void {
+  const token = Symbol();
+  expeditedReviewReservations.set(token, lightPassHeadKey(pr));
+  return () => { expeditedReviewReservations.delete(token); };
+}
+
+function expeditedReviewsInFlight(): number {
+  const heads = new Set(expeditedReviewReservations.values());
+  for (const work of childWork.values()) {
+    if (work.kind !== "review" || work.planLane === true || work.releasedAtPost !== undefined ||
+      sweepTaskReaders.getStore()?.reviewExpedite?.(work.taskId) === undefined) continue;
+    heads.add(work.prNumber !== undefined && work.headSha !== undefined
+      ? `${work.prNumber}@${work.headSha}` : work.runId);
+  }
+  return heads.size;
+}
+
+function recordExpeditedReview(
+  deps: SweepDeps, pr: OpenPrView, reason: string, share: number, inFlight: number,
+): void {
+  if (deps.dryRun) return;
+  (deps.appendLine ?? appendLedger)(deps.ledgerPath, { step: "sweep.review_expedited", run_id: deps.runId,
+    pr_number: pr.prNumber, task_id: reviewLedgerKeyFor(pr.taskId, pr.prNumber), head_sha: pr.headSha,
+    reason, share, expedited_in_flight: inFlight });
+}
+
 // W1-T5901: at most one plan PR direct-merges across overlapping light passes. The claim is the
 // owning pass's token, released when ITS candidate's sweep settles, not when that whole pass ends:
 // a pass also awaits every other PR it disposes, and on 2026-10-13 one ran ~20 min, deferring every
@@ -32595,6 +32816,8 @@ async function runSweepLightPassCore(
   }
   if (openPrs.length === 0) {
     noteIdleReviewDemand(0, 0, deps.now ? deps.now() : systemClock.now());
+    // ledger-read-intent: live — the snapshot folds the live rows into its own history; it never reads rotations.
+    publishPassFlowSnapshot(deps.snapshotOpenPrs ?? [], (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath), deps, passId);
     return [await runSweep([], { ...deps, sharedMemoryPass: memoryPass }, policy)];
   }
   // A light pass fans out into one runSweep per PR; their issue snapshot belongs to this pass.
@@ -32659,6 +32882,8 @@ async function runSweepLightPassCore(
   const activeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
   const policySemanticBound = effectiveReviewWidth(deps, policy, queueDepth, now, selectionLedgerLines, activeWorkers, memoryPass);
   const { bound: semanticBound, inFlight: reviewsInFlight } = reviewAdmissionBound(policySemanticBound);
+  const expediteShare = reviewExpediteShare(policySemanticBound);
+  let expeditedInFlight = expeditedReviewsInFlight();
   const unreserved = openPrs.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)));
   // W1-T14903: every admission in this pass yields re-reviews by the pass's ONE pinned snapshot.
   const yieldReReviews = reviewYieldsReReviews(now, policy.reviewCapacity.workerMemoryReserveMib, memoryPass);
@@ -32671,7 +32896,7 @@ async function runSweepLightPassCore(
     undefined, queuedAt, yieldReReviews, selectionLedgerLines).planFilings.length, "light");
   const needsPerson = needsPersonPredicate(selectionLedgerLines);
   const selected = selectReviewAdmissions(unreserved, policy, now, outcomes, semanticBound, planBound.available, needsPerson,
-    queuedAt, yieldReReviews, selectionLedgerLines);
+    queuedAt, yieldReReviews, selectionLedgerLines, reviewIsExpedited, expediteShare - expeditedInFlight);
   recordReviewOrderShadow(deps, selectionLedgerLines, reviewAdmissionCandidates(unreserved, policy, now, outcomes),
     selected.spawning, now, semanticBound);
   const latchHeld = new Set<number>();
@@ -32680,17 +32905,19 @@ async function runSweepLightPassCore(
   const spawning = selected.spawning.filter(admitAfterLatch);
   const planFilings = selected.planFilings.filter(admitAfterLatch);
   publishLightPassReviewDemand(demandCandidates, spawning, policy, now, outcomes, deps);
+  publishPassFlowSnapshot(queuePrs, selectionLedgerLines, deps, passId);
   // W1-T7734: what this pass leaves waiting is what an idle daemon should keep a light pass running for.
   noteIdleReviewDemand(Math.max(0, ownQueueDepth - spawning.length), openPrs.length, now);
   lightPassSpawningReservations += spawning.length;
   planLaneReviewsInFlight += planFilings.length;
   for (const pr of [...spawning, ...planFilings]) lightPassReservedHeads.add(lightPassHeadKey(pr));
   const spawningHeads = new Map(spawning.map((pr) => [pr.prNumber, lightPassHeadKey(pr)]));
-  // The eligible spawning-lane PRs this pass could not admit, oldest first. A lane this pass frees
+  // The eligible spawning-lane PRs this pass could not admit, in review order. A lane this pass frees
   // admits the next of them at once (`refillFreedLanes` below) instead of idling until another pass.
   const refillTail = selectReviewAdmissions(
     openPrs.filter((pr) => !spawningHeads.has(pr.prNumber) && !lightPassReservedHeads.has(lightPassHeadKey(pr))),
     policy, now, outcomes, openPrs.length, undefined, needsPerson, queuedAt, yieldReReviews, selectionLedgerLines,
+    reviewIsExpedited, Infinity,
   ).spawning;
   let refillArmed = false;
   // W1-T2584 parity: provider capacity is account-wide, so a pass whose review met the gh budget
@@ -32797,9 +33024,11 @@ async function runSweepLightPassCore(
   for (const pr of [...spawning, ...planFilings]) {
     let released = false;
     const headKey = lightPassHeadKey(pr);
+    const releaseExpedite = spawningHeads.has(pr.prNumber) && reviewIsExpedited(pr) ? reserveExpeditedReview(pr) : undefined;
     const release = (): void => {
       if (released) return;
       released = true;
+      releaseExpedite?.();
       if (lightPassHeadReleases.get(headKey) === release) lightPassHeadReleases.delete(headKey);
       if (spawningHeads.has(pr.prNumber)) {
         lightPassSpawningReservations--;
@@ -32814,6 +33043,10 @@ async function runSweepLightPassCore(
     lightPassHeadReleases.set(headKey, release);
   }
   try {
+  for (const pr of spawning) {
+    const reason = reviewExpediteReason(pr);
+    if (reason !== undefined) recordExpeditedReview(deps, pr, reason, expediteShare, expeditedInFlight++);
+  }
   // W1-T2931 — one host budget, with review/merge work served before new repair work. The light
   // pass still reconciles every PR concurrently; only the expensive fix-dispatch spending point
   // claims from this shared pool. `activeWorkerCount` is the same process-wide counter the adaptive
@@ -33069,7 +33302,7 @@ async function runSweepLightPassCore(
     }
     refillTail.splice(0, refillTail.length, ...selectReviewAdmissions(
       refillCandidates, policy, refillViewReadAtMs, outcomes, freshViews.length, undefined, needsPerson, queuedAt,
-      refillYields, selectionLedgerLines,
+      refillYields, selectionLedgerLines, reviewIsExpedited, Infinity,
     ).spawning);
   };
   let recycleRefillHeld = false;
@@ -33099,6 +33332,12 @@ async function runSweepLightPassCore(
     boundZeroWaiting = false;
     if (refillTail.length > 0 && !lightPassRefillsClosed && boundZeroEpoch === lightPassRefillEpoch) void refillFreedLanes();
   };
+  const waitForAnyLane = (): void => {
+    if (boundZeroWaiting) return;
+    boundZeroWaiting = true;
+    boundZeroEpoch = lightPassRefillEpoch;
+    reviewSlotWaiters.add(retryOnAnyLane);
+  };
   const holdAtBoundZero = (width: number, inFlight: number, activeWorkers: number): false => {
     if (refillTail.length === 0 || lightPassRefillsClosed) return false;
     if (!boundZeroHeld && !deps.dryRun) {
@@ -33106,11 +33345,7 @@ async function runSweepLightPassCore(
         bound: 0, width, in_flight: inFlight, active_workers: activeWorkers, tail_length: refillTail.length });
     }
     boundZeroHeld = true;
-    if (!boundZeroWaiting) {
-      boundZeroWaiting = true;
-      boundZeroEpoch = lightPassRefillEpoch;
-      reviewSlotWaiters.add(retryOnAnyLane);
-    }
+    waitForAnyLane();
     return false;
   };
   const admitOneRefill = async (): Promise<boolean> => {
@@ -33133,18 +33368,28 @@ async function runSweepLightPassCore(
     const width = effectiveReviewWidth(deps, policy, refillTail.length, nowMs, selectionLedgerLines, activeWorkers, memoryPass);
     const { bound, inFlight } = reviewAdmissionBound(width);
     if (bound === 0) return holdAtBoundZero(width, inFlight, activeWorkers);
-    const next = refillTail.shift();
-    if (next === undefined) return false;
+    const share = reviewExpediteShare(width);
+    const expeditedInFlight = expeditedReviewsInFlight();
+    const index = refillTail.findIndex(withinReviewExpediteShare(reviewIsExpedited, share - expeditedInFlight));
+    if (index === -1) {
+      waitForAnyLane();
+      return false;
+    }
+    const next = refillTail.splice(index, 1)[0]!;
     const key = lightPassHeadKey(next);
     if (lightPassReservedHeads.has(key)) return true;
     refilledHeads.add(key);
     // Reserve before the first await, exactly as selection does, so no overlapping pass can race it.
     lightPassSpawningReservations++;
     lightPassReservedHeads.add(key);
+    const reason = reviewExpediteReason(next);
+    const releaseExpedite = reason === undefined ? undefined : reserveExpeditedReview(next);
     let released = false;
     const unreserve = (): boolean => {
       if (released) return false;
       released = true;
+      releaseExpedite?.();
+      if (lightPassHeadReleases.get(key) === release) lightPassHeadReleases.delete(key);
       lightPassSpawningReservations--;
       lightPassReservedHeads.delete(key);
       releaseReviewSlot();
@@ -33153,6 +33398,7 @@ async function runSweepLightPassCore(
     const release = (): void => {
       if (unreserve()) onOwnLaneFreed();
     };
+    lightPassHeadReleases.set(key, release);
     const row = { run_id: deps.runId, task_id: next.taskId ?? "SWEEP", pr_number: next.prNumber,
       pr_url: next.prUrl, head_sha: next.headSha, width, in_flight: inFlight, snapshot_age_ms: nowMs - now,
       view_age_ms: nowMs - refillViewReadAtMs };
@@ -33168,18 +33414,20 @@ async function runSweepLightPassCore(
       skip = `live head unreadable (${String((error as Error)?.message ?? error)}) — left to the next pass`;
     }
     if (skip !== undefined) {
-      append(deps.ledgerPath, { ...row, step: "sweep.review_refill.skipped", reason: skip });
       unreserve();
+      append(deps.ledgerPath, { ...row, step: "sweep.review_refill.skipped", reason: skip });
       return true;
     }
     try {
+      if (released) return true;
       if (refillsClosed() || refillHeldForRecycle(true)) {
         unreserve();
         refilledHeads.delete(key);
-        refillTail.unshift(next);
+        refillTail.splice(index, 0, next);
         return false;
       }
       append(deps.ledgerPath, { ...row, step: "sweep.review_refilled" });
+      if (reason !== undefined) recordExpeditedReview(deps, next, reason, share, expeditedInFlight);
       boundZeroHeld = false;
     } catch (error) {
       unreserve();
@@ -33194,7 +33442,8 @@ async function runSweepLightPassCore(
     );
     return true;
   };
-  refillFreedLanes = async () => {
+  // A lane released by another pass wakes this refill with this pass's catalog snapshots.
+  refillFreedLanes = AsyncLocalStorage.bind(async () => {
     if (refillRunning) {
       refillAgain = true;
       return;
@@ -33214,7 +33463,7 @@ async function runSweepLightPassCore(
       // W1-T14903: a refill chain that ran past the pin's stale bound re-pinned; that late segment writes its own row.
       flushLateSharedHostMemoryPass(memoryPass);
     }
-  };
+  });
   // Let completed effects release their capacity before a caller starts the next pass.
   if (detachedNumbers.size > 0) await new Promise<void>((resolve) => setImmediate(resolve));
   refillArmed = true;
@@ -33369,6 +33618,35 @@ export function publishLightPassReviewDemand(
       deps.log?.("memory_budget.capacity_decision_failed", { scenario: decision.scenario, error: String((error as Error)?.message ?? error) });
     }
   }
+}
+
+/** W1-T15009 — PUBLISH THIS INSTANCE'S FLOW SNAPSHOT from the open board this pass holds (its own heads and the
+ *  tick's whole snapshot), every owner counted, and write one `flow.snapshot` row with the same numbers. Once per tick:
+ *  a tick's batches share one board, so the first batch publishes it. OBSERVATION ONLY: nothing here reads the
+ *  snapshot, and `publishFlowSnapshot` never throws. A dry run writes nothing. */
+let lastFlowSnapshotPass: string | undefined;
+function publishPassFlowSnapshot(
+  board: readonly OpenPrView[],
+  lines: ReadonlyArray<Readonly<Record<string, unknown>>>,
+  deps: SweepDeps,
+  passId: string,
+): void {
+  const passKey = deps.lightTickId ?? passId;
+  if (deps.dryRun || lastFlowSnapshotPass === passKey) return;
+  lastFlowSnapshotPass = passKey;
+  const snapshot = publishFlowSnapshot(board.map((pr) => ({
+    prUrl: pr.prUrl, checksState: pr.checksState, reviewState: pr.reviewState,
+    owner: isFleetOwnedRunBranch(pr.headRefName) ? "fleet" as const : "operator" as const,
+    ...(pr.createdAt === undefined ? {} : { createdAt: pr.createdAt }),
+  })), lines, deps.ledgerPath, {
+    root: dirname(dirname(deps.ledgerPath)),
+    log: (event) => deps.log?.(String(event.event ?? "flow.snapshot_error"), event),
+    ...deps.flowSnapshot,
+  });
+  if (!snapshot) return;
+  const { schema, ...numbers } = snapshot;
+  void schema; // The file's format version, not one of the numbers the row carries.
+  (deps.appendLine ?? appendLedger)(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", step: FLOW_SNAPSHOT_STEP, ...numbers });
 }
 
 /** W1-T14748: the operator escalation for a task-files landing held because the destination gate's findings cannot be read. */
@@ -33554,6 +33832,8 @@ export function selectReviewAdmissions(
   yieldReReviews: boolean = reviewYieldsReReviews(now, policy.reviewCapacity.workerMemoryReserveMib),
   /** W1-T14903: the ledger a W1-T11729 status restore is read from ({@link reReviewYieldsForBuild}); none: no restore. */
   ledgerLines: ReadonlyArray<Record<string, unknown>> = [],
+  expedited?: ReviewExpedited,
+  expeditedSlots: number = reviewExpediteShare(reviewWidth),
 ): { spawning: OpenPrView[]; planFilings: OpenPrView[] } {
   // W1-T2583: selection and execution must agree on outcome-keyed eligibility, so the caller folds
   // both sets once from the same reader `runSweep` uses and filters here before either lane ranks.
@@ -33567,10 +33847,6 @@ export function selectReviewAdmissions(
   const rest = eligible.filter((pr) => !reviewsInPlanLane(pr) && !(yieldReReviews && reReviewYieldsForBuild(pr, ledgerLines)));
 
   const oldestFirst = (a: OpenPrView, b: OpenPrView): number => {
-    // W1-T11153: a PR that needs a person to merge is admitted only after every one that does not.
-    const ga = needsPerson?.(a) === true ? 1 : 0;
-    const gb = needsPerson?.(b) === true ? 1 : 0;
-    if (ga !== gb) return ga - gb;
     const ka = Date.parse(queuedAt?.(a) ?? reviewAdmissionKey(a));
     const kb = Date.parse(queuedAt?.(b) ?? reviewAdmissionKey(b));
     const aa = Number.isNaN(ka) ? -Infinity : now - ka;
@@ -33578,11 +33854,11 @@ export function selectReviewAdmissions(
     return ab !== aa ? ab - aa : a.prNumber - b.prNumber;
   };
 
-  // The cheap lane, oldest-first on the SAME immutable key. Sorting by the key rather than
-  // repeatedly calling `oldestByKey` keeps one ordering definition.
-  const planFilings = [...filings].sort(oldestFirst).slice(0, Math.max(0, planLaneWidth));
-
-  const spawning = [...rest].sort(oldestFirst).slice(0, Math.max(0, reviewWidth));
+  const order = (laneExpedited?: ReviewExpedited) => (a: OpenPrView, b: OpenPrView): number =>
+    reviewOrderGroup(a, needsPerson, laneExpedited) - reviewOrderGroup(b, needsPerson, laneExpedited) || oldestFirst(a, b);
+  const planFilings = filings.sort(order()).slice(0, Math.max(0, planLaneWidth));
+  const spawning = rest.sort(order(expedited)).filter(withinReviewExpediteShare(expedited, expeditedSlots))
+    .slice(0, Math.max(0, reviewWidth));
   return { spawning, planFilings };
 }
 
@@ -33596,8 +33872,8 @@ export function lightPassReviewQueuedAt(deps: Pick<SweepDeps, "ledgerPath" | "re
   return reviewInputQueuedAt((deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath), now);
 }
 
-/** W1-T14243 — the early candidates that start before the refresh: each one queued ahead of the first delayed review
- *  candidate in admission's order. With no delayed candidate every early candidate starts and no ledger is read. */
+/** W1-T14243 — the early candidates that start before refresh rank ahead of the first delayed candidate.
+ *  A batch with only ordinary early candidates and no delayed candidate keeps its input order without a ledger read. */
 export function lightPassEarlyReviewBatch(
   reviewCandidates: readonly OpenPrView[],
   earlyCandidates: readonly OpenPrView[],
@@ -33605,12 +33881,18 @@ export function lightPassEarlyReviewBatch(
 ): OpenPrView[] {
   const early = new Set(earlyCandidates.map((pr) => pr.prNumber));
   const delayed = reviewCandidates.filter((pr) => !early.has(pr.prNumber));
-  if (delayed.length === 0) return [...earlyCandidates];
-  const queuedAt = lightPassReviewQueuedAt(deps);
+  const hasExpedite = reviewCandidates.some(reviewIsExpedited);
+  if (delayed.length === 0 && !hasExpedite) return [...earlyCandidates];
+  const now = deps.now?.() ?? systemClock.now();
+  const lines = (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath);
+  const queuedAt = reviewInputQueuedAt(lines, now);
+  const needsPerson = hasExpedite ? needsPersonPredicate(lines) : undefined;
   const inQueueOrder = (prs: readonly OpenPrView[]): OpenPrView[] =>
-    orderPendingReviewsNeedsPersonLast(prs.map((pr) => ({ pr })), undefined, queuedAt).map(({ pr }) => pr);
+    orderPendingReviewsNeedsPersonLast(prs.map((pr) => ({ pr })), needsPerson, queuedAt, reviewIsExpedited).map(({ pr }) => pr);
+  if (delayed.length === 0) return inQueueOrder(earlyCandidates);
   const oldestDelayed = inQueueOrder(delayed)[0]!;
-  return earlyCandidates.filter((pr) => inQueueOrder([pr, oldestDelayed])[0] === pr);
+  return (hasExpedite ? inQueueOrder(earlyCandidates) : earlyCandidates)
+    .filter((pr) => inQueueOrder([pr, oldestDelayed])[0] === pr);
 }
 
 /** W1-T15162 — the bounded backoff between post-update head reads while GitHub applies the update (7.75s in all). */

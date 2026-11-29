@@ -13,6 +13,7 @@ import { execFileSync, spawn as spawnChild, type ChildProcessWithoutNullStreams 
 import { execFileRouted } from "./spawn-helper.js";
 import { constants as fsConstants, accessSync, appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { codexPromptOnlyCwd } from "./codex-prompt-only-cwd.js";
 import { homedir } from "node:os";
 import { prepareWorkerNativeCache } from "./worker-native-cache.js";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -4269,6 +4270,8 @@ export async function spawnCodexWorker(
     selection = selection && { ...selection };
     assertInstanceRegistryWorkerEnvironment(args.env);
   }
+  // W1-T15315: a prompt-only judge whose cwd Codex may not read (the managed state deny) starts in its worker home.
+  args = codexPromptOnlyCwd(args);
   return withTempDir("codex-worker", async (privateTmpDir) => {
     // The native-cache namespace and its `--add-dir` write grant exist only for a writer whose cwd the
     // hardened Git adapter POSITIVELY verifies as a worktree. Anything else gets neither the setting,

@@ -1617,12 +1617,22 @@ async function fixLearnedArmsFor(
   strike: { strike: number; round: string },
 ): Promise<FixLearnedArms | undefined> {
   const nowMs = systemClock.now();
-  let rows: Array<Record<string, unknown>>;
+  const started = performance.now();
+  const stats = { rotations_from_digest: 0, rotations_parsed: 0 };
+  const stateDir = dirname(ledger.ledgerPath);
+  let rows: Array<Record<string, unknown>> | undefined;
+  let readError: string | undefined;
   try {
-    rows = await (ledger.readFixRoutingRows ?? readFixRoutingRows)(dirname(ledger.ledgerPath), nowMs);
+    rows = await (ledger.readFixRoutingRows
+      ? ledger.readFixRoutingRows(stateDir, nowMs)
+      : readFixRoutingRows(stateDir, nowMs, undefined, stats));
   } catch (error) {
-    ledger.log("fix.routing_learner_unavailable", { ...strike, reason: "ledger-read-failed", error: String(error) });
+    readError = String(error);
+    ledger.log("fix.routing_learner_unavailable", { ...strike, reason: "ledger-read-failed", error: readError });
     return undefined;
+  } finally {
+    ledger.log("fix.routing_evidence_read", { ...strike, ...stats, elapsed_ms: performance.now() - started,
+      rows: rows?.length ?? 0, ...(readError === undefined ? {} : { error: readError }) });
   }
   const evidence = fixArmEvidence(rows, nowMs);
   return {
