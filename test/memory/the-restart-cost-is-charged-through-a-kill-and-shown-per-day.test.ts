@@ -26,23 +26,24 @@ test("W1-T11139 criterion 1: a killed daemon's open checkpoint is charged throug
   assert.equal(summary.minutes_by_cause.restart, 25, "the boot-to-first-sample interval remains restart time");
   assert.equal(summary.slot_minutes_by_cause.restart, 50);
 
-  // A boot that dies before sampling has no durable account row. The old checkpoint must
-  // survive it; once a boot writes its own checkpoint, later boots resume from that boundary.
+  // A boot that dies before sampling has no durable account row. Its in-memory restart charge
+  // must not advance the checkpoint, or the next boot loses the interval from the prior sample.
   const tenMinuteCheckpoint = { ...checkpoint, at_ms: NOW - 10 * MINUTE };
   const killedBoot = { step: "daemon.boot", ts: at(10) };
-  const nextBootAt = NOW;
-  const afterKilledBoot = lastIdleLaneRecord([tenMinuteCheckpoint, killedBoot].map((row) => JSON.stringify(row)), nextBootAt);
+  const nextKilledBoot = { step: "daemon.boot", ts: at(0) };
+  const afterKilledBoot = lastIdleLaneRecord(
+    [tenMinuteCheckpoint, killedBoot, nextKilledBoot].map((row) => JSON.stringify(row)), NOW);
   assert.equal(afterKilledBoot?.atMs, NOW - 10 * MINUTE);
+  const nextBootAt = NOW + 10 * MINUTE;
   const afterBoot = chargeRestartGap(newIdleLaneAccount(nextBootAt), afterKilledBoot, nextBootAt);
-  assert.equal(afterBoot.idleMsByCause.restart, 10 * MINUTE);
+  assert.equal(afterBoot.idleMsByCause.restart, 20 * MINUTE,
+    "the second boot charges from the last durable checkpoint, including the killed boot's unflushed gap");
   assert.equal(afterBoot.holding, "restart");
-  const durableBootCheckpoint = JSON.stringify({ step: "lane.idle_checkpoint", at_ms: NOW,
-    checkpoint: true, cause: "restart", idle_slots: 2, capacity: 4, dispatchable: 1 });
-  const followingBoot = lastIdleLaneRecord([tenMinuteCheckpoint, killedBoot, durableBootCheckpoint].map((row) =>
-    typeof row === "string" ? row : JSON.stringify(row)), NOW + 10 * MINUTE);
-  assert.equal(followingBoot?.atMs, NOW, "the boot checkpoint supersedes the older open interval");
-  const secondRestart = chargeRestartGap(newIdleLaneAccount(NOW + 10 * MINUTE), followingBoot, NOW + 10 * MINUTE);
-  assert.equal(secondRestart.idleMsByCause.restart, 10 * MINUTE);
+  const afterFirstSample = accountIdleLaneMinutes(afterBoot, { ...threeSlots, atMs: NOW + 80 * MINUTE });
+  const loopSummary = summarizeIdleLaneAccount(afterFirstSample, NOW + 80 * MINUTE);
+  assert.equal(loopSummary.minutes_by_cause.restart, 90,
+    "a crash before first sampling preserves the full checkpoint-to-sample interval across boots");
+  assert.equal(loopSummary.slot_minutes_by_cause.restart, 180);
 });
 
 test("W1-T11139 criterion 1: an 850-minute freshness drain charges every idle slot even when the queue is unread", () => {

@@ -5514,20 +5514,9 @@ export async function runDaemon(
   const lastIdleCheckpoint = lastIdleLaneRecord(bootLedgerLines, restartBoots.at(-1));
   const idleGapEndsAtBoot = lastIdleCheckpoint && restartStartedAtMs >= lastIdleCheckpoint.atMs ? restartStartedAtMs : undefined;
   idleLaneAccount = chargeRestartGap(idleLaneAccount, lastIdleCheckpoint, idleGapEndsAtBoot);
-  // Make this boot's restart boundary durable before it can itself be killed. The previous
-  // gap is now in the account; retaining restart as the open cause charges boot-to-first-sample
-  // too. If this process dies before sampling, the next boot resumes from this checkpoint.
-  if (lastIdleCheckpoint && lastIdleCheckpoint.idleSlots > 0 &&
-      (lastIdleCheckpoint.dispatchable > 0 || lastIdleCheckpoint.freshnessDrain)) {
-    log("lane.idle_checkpoint", {
-      at_ms: restartStartedAtMs,
-      checkpoint: true,
-      cause: "restart",
-      idle_slots: lastIdleCheckpoint.idleSlots,
-      capacity: lastIdleCheckpoint.capacity,
-      dispatchable: lastIdleCheckpoint.dispatchable,
-    });
-  }
+  // Do not advance the durable idle boundary here: the restart charge above exists only in
+  // memory until a lane sample/summary records it. If this process is killed before then, the
+  // next boot must recover from the preceding durable lane checkpoint rather than lose that gap.
   let restartHistoryLines: readonly string[] = bootLedgerLines;
   let sweepSeedSource: "ledger_union" | "live_ledger" = deps.readRestartHistory ? "ledger_union" : "live_ledger";
   try { restartHistoryLines = deps.readRestartHistory?.() ?? bootLedgerLines; }
