@@ -61,7 +61,8 @@ function liveRows(): Array<Record<string, unknown>> {
     row("review.posted", NOW - HOUR, { state: "success", pr_url: "https://github.com/o/r/pull/91" }),
     row("review.posted", NOW - HOUR + 1, { state: "failure", pr_url: "https://github.com/o/r/pull/92" }),
     row("review.posted", NOW - HOUR + 2, { state: "pending", pr_url: "https://github.com/o/r/pull/93" }),
-    row("fix.done", NOW - HOUR, { pr_number: 92 }),
+    row("worker.assignment", NOW - 2 * HOUR, { worker_rung: "fix", repair_round_id: "FIX-92:1:1" }),
+    row("fix.done", NOW - HOUR, { pr_number: 92, round_id: "FIX-92:1:1" }),
     row("pr.terminal", NOW - HOUR, { state: "merged", pr_url: "https://github.com/o/r/pull/90", merged_at: iso(NOW - HOUR) }),
     row("pr.terminal", NOW - HOUR, { state: "merged", pr_url: "https://github.com/o/r/pull/70", merged_at: iso(NOW - HOUR) }),
     row("lane.idle_changed", NOW - 10 * 60_000, { dispatchable: 4 }),
@@ -76,11 +77,11 @@ interface Fixture {
   historyPath: string;
 }
 
-function fixture(): Fixture {
+function fixture(rows: Array<Record<string, unknown>> = liveRows()): Fixture {
   const root = mkdtempSync(join(tmpdir(), "rmd-t15009-"));
   const host = join(root, "host-memory");
   const state = join(root, "core", "state");
-  const ledgerPath = writeLedger(liveRows(), { dir: state }).path;
+  const ledgerPath = writeLedger(rows, { dir: state }).path;
   // The fold's history began two days ago, so both windows are fully covered.
   const historyPath = join(state, "flow-snapshot-history.json");
   writeFileSync(historyPath, JSON.stringify({ schema: 1, sinceMs: NOW - 48 * HOUR, events: { build: [], review: [], fix: [] }, merges: [], opened: {} }));
@@ -168,6 +169,45 @@ test("W1-T15009 criterion 1: an instance with no open pull requests still publis
     await runSweepLightPass([], deps(f, emptyDecisions(), {}), DEFAULT_SWEEP_POLICY);
     const snap = JSON.parse(readFileSync(join(f.host, "flow-snapshot", "core.json"), "utf8"));
     assert.deepEqual([snap.open.total, snap.runnableTasks, snap.merges.count], [0, 6, 2]);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+/** A fix worker's start, as the fix rung's spawn writes it (run-task.ts fixWorkerReceipt): its round and its fix run. */
+const fixStart = (ms: number, round: string, run: string, rung = "fix") =>
+  row("worker.assignment", ms, { run_id: run, worker_rung: rung, repair_round_id: round });
+const fixDone = (ms: number, round: string | undefined, run: string, subtype: string, extra: Record<string, unknown> = {}) =>
+  row("fix.done", ms, { run_id: run, ...(round === undefined ? {} : { round_id: round }), subtype, ...extra });
+
+test("W1-T15009 criterion 1: fix completions count only the rounds whose worker started and ran to its end", async () => {
+  const at = (minutes: number) => NOW - 3 * HOUR + minutes * 60_000;
+  const f = fixture([
+    // Counted: a round whose worker started and finished, one a signal ended after it started, and the landing site's
+    // refusal row that names its fix run but no round (fix.ts landRoundPush).
+    fixStart(at(0), "FIX-A:1:1", "FIX-A"), fixDone(at(10), "FIX-A:1:1", "FIX-A", "success"),
+    fixStart(at(1), "FIX-F:1:1", "FIX-F"), fixDone(at(11), "FIX-F:1:1", "FIX-F", "signal_terminated", { worker_exit: "signal" }),
+    fixDone(at(12), undefined, "FIX-A", "commit_refused", { site: "rung.strike" }),
+    // Not counted: no worker was ever spawned for these rounds (fix.ts admission_abandoned, a merge of main that did not
+    // start), a round a pending recycle ended before or after its worker started (round_yielded), and a build worker's
+    // start naming the same round id, which is not a fix worker's.
+    fixDone(at(20), "FIX-B:1:1", "FIX-B", "admission_abandoned", { worker_exit: "not_spawned", cost_usd: 0, num_turns: 0 }),
+    fixDone(at(21), "FIX-C:merge-refused:1:1", "FIX-C", "commit_refused", { strike: 1, mode: "fresh" }),
+    fixDone(at(22), "FIX-E:1:1", "FIX-E", "round_yielded", { trigger: "recycle" }),
+    fixStart(at(2), "FIX-D:1:1", "FIX-D"), fixDone(at(23), "FIX-D:1:1", "FIX-D", "round_yielded", { trigger: "recycle" }),
+    fixStart(at(3), "FIX-G:1:1", "RUN-G", "build"), fixDone(at(24), "FIX-G:1:1", "FIX-G", "success"),
+    // A round whose worker starts in this read and ends only after the live ledger rotated.
+    fixStart(at(30), "FIX-H:1:1", "FIX-H"),
+  ]);
+  try {
+    await runSweepLightPass(board(), deps(f, emptyDecisions(), {}), DEFAULT_SWEEP_POLICY);
+    const snap = JSON.parse(readFileSync(join(f.host, "flow-snapshot", "core.json"), "utf8"));
+    assert.equal(snap.completions.fix, 3, "only the three rounds whose fix worker started and ran to its end");
+
+    writeFileSync(f.ledgerPath, `${JSON.stringify(fixDone(NOW - 60_000, "FIX-H:1:1", "FIX-H", "success"))}\n`);
+    await runSweepLightPass(board(), deps(f, emptyDecisions(), {}), DEFAULT_SWEEP_POLICY);
+    const after = JSON.parse(readFileSync(join(f.host, "flow-snapshot", "core.json"), "utf8"));
+    assert.equal(after.completions.fix, 4, "a round's end counts after its start rotated out of the live ledger");
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }

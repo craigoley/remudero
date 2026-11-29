@@ -9,8 +9,8 @@
  * (1) STAGES count EVERY owner. W1-T4465 keeps operator pull requests out of the build gate, but they still occupy the
  *     review and fix lanes, so the flow counts fleet and operator heads alike, each in its own column.
  * (2) THROUGHPUT is measured, never configured: completions per lane kind over the trailing day (a build pull request
- *     opened, a terminal review posted, a fix round finished) and merges per hour with the p50 open-to-merge lead time
- *     over the trailing week. The live ledger rotates within the hour, so each pass folds what it sees into a small
+ *     opened, a terminal review posted, a fix round whose worker started and ran to its end) and merges per hour with the
+ *     p50 open-to-merge lead time over the trailing week. The live ledger rotates within the hour, so each pass folds what it sees into a small
  *     instance-local history file, and every window is reported with the hours it actually covers.
  * (3) RUNNABLE work is the daemon's own last `lane.idle_changed` count of dispatchable tasks, with the time it was seen.
  *
@@ -22,6 +22,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { fixedClock, systemClock, type Clock } from "./clock.js";
+import { FIX_WORKER_START_STEP } from "./adaptive-wip.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { defaultInstance, type LedgerInstance } from "./host-memory-ledger.js";
 import { isMergedLedgerRow, prUrlKey } from "./ledger-carry.js";
@@ -71,6 +72,9 @@ interface FlowHistory {
   events: Record<FlowLane, Array<[string, number]>>;
   merges: Array<[string, number]>;
   opened: Record<string, number>;
+  /** The fix rounds (`round:<id>`) and fix runs (`run:<id>`) whose worker started, kept so a round's end still counts
+   *  after the live ledger rotated its start away. Absent from a history written before it, read as none. */
+  fixStarted: Array<[string, number]>;
 }
 
 export interface FlowSnapshotOptions {
@@ -99,21 +103,47 @@ function prKeyOf(row: Readonly<Record<string, unknown>>): string | undefined {
   return prUrlKey(row.pr_url) ?? (typeof row.pr_number === "number" ? `#${row.pr_number}` : undefined);
 }
 
-/** The lane a ledger row completes, if any: a build's pull request, a terminal review, a finished fix round. */
-function completedLane(row: Readonly<Record<string, unknown>>): FlowLane | undefined {
+/** A `fix.done` that ends a round without its worker finishing: a pending recycle stopped it and kept its work for a later
+ *  round (fix.ts `round_yielded`), so the round did not complete. */
+const UNFINISHED_FIX_ROUND_SUBTYPES: ReadonlySet<unknown> = new Set(["round_yielded"]);
+
+/** The units a fix worker's start names: its round (`repair_round_id`) and its fix run. */
+function fixStartUnits(row: Readonly<Record<string, unknown>>): string[] {
+  if (row.step !== FIX_WORKER_START_STEP || row.worker_rung !== "fix") return [];
+  return [
+    ...(typeof row.repair_round_id === "string" ? [`round:${row.repair_round_id}`] : []),
+    ...(typeof row.run_id === "string" ? [`run:${row.run_id}`] : []),
+  ];
+}
+
+/** The unit a `fix.done` belongs to: its round, else (a row that names no round) its fix run. */
+function fixDoneUnit(row: Readonly<Record<string, unknown>>): string | undefined {
+  if (typeof row.round_id === "string") return `round:${row.round_id}`;
+  return typeof row.run_id === "string" ? `run:${row.run_id}` : undefined;
+}
+
+/**
+ * The lane a ledger row completes, if any: a build's pull request, a terminal review, a finished fix round. fix.ts writes
+ * `fix.done` for rounds that never started a worker too (an abandoned admission, a merge of main that did not start), so a
+ * fix round counts only once its worker started, by the one row a fix spawn writes (adaptive-wip.ts
+ * {@link FIX_WORKER_START_STEP}), and only when it ran to its end rather than yielding.
+ */
+function completedLane(row: Readonly<Record<string, unknown>>, fixStarted: ReadonlyMap<string, number>): FlowLane | undefined {
   if (row.step === "pr.opened") return row.lane === "run-task" ? "build" : undefined;
   if (row.step === "review.posted") return row.state === "success" || row.state === "failure" ? "review" : undefined;
-  return row.step === "fix.done" ? "fix" : undefined;
+  if (row.step !== "fix.done" || UNFINISHED_FIX_ROUND_SUBTYPES.has(row.subtype)) return undefined;
+  const unit = fixDoneUnit(row);
+  return unit !== undefined && fixStarted.has(unit) ? "fix" : undefined;
 }
 
 function emptyHistory(now: number): FlowHistory {
-  return { schema: 1, sinceMs: now, events: { build: [], review: [], fix: [] }, merges: [], opened: {} };
+  return { schema: 1, sinceMs: now, events: { build: [], review: [], fix: [] }, merges: [], opened: {}, fixStarted: [] };
 }
 
 function parsedHistory(text: string, now: number): FlowHistory {
   const raw = JSON.parse(text) as Partial<FlowHistory>;
   if (raw?.schema !== 1 || !Number.isFinite(raw.sinceMs) || !raw.events || !Array.isArray(raw.merges) || !raw.opened) return emptyHistory(now);
-  return raw as FlowHistory;
+  return { ...raw, fixStarted: Array.isArray(raw.fixStarted) ? raw.fixStarted : [] } as FlowHistory;
 }
 
 /** PURE: fold the live rows and the board into the history, pruned to the design's windows. */
@@ -123,6 +153,12 @@ export function foldFlowHistory(
   const events = { build: new Map(history.events.build), review: new Map(history.events.review), fix: new Map(history.events.fix) };
   const merges = new Map(history.merges);
   const opened = new Map(Object.entries(history.opened));
+  // Every start first: a round's start and its end may arrive in either order within one read.
+  const fixStarted = new Map(history.fixStarted);
+  for (const row of lines) {
+    const at = tsMs(row);
+    if (Number.isFinite(at)) for (const unit of fixStartUnits(row)) fixStarted.set(unit, Math.max(fixStarted.get(unit) ?? at, at));
+  }
   for (const pr of board) {
     const key = prUrlKey(pr.prUrl) ?? pr.prUrl;
     const created = pr.createdAt === undefined ? Number.NaN : Date.parse(pr.createdAt);
@@ -131,7 +167,7 @@ export function foldFlowHistory(
   for (const row of lines) {
     const at = tsMs(row);
     if (!Number.isFinite(at)) continue;
-    const lane = completedLane(row);
+    const lane = completedLane(row, fixStarted);
     if (lane) events[lane].set(`${row.step}|${row.ts}|${row.run_id ?? ""}|${row.pr_url ?? row.pr_number ?? ""}`, at);
     const key = prKeyOf(row);
     if (key === undefined) continue;
@@ -153,6 +189,7 @@ export function foldFlowHistory(
     },
     merges: [...merges].filter(within(FLOW_MERGE_WINDOW_MS)),
     opened: Object.fromEntries([...opened].filter(([key, at]) => onBoard.has(key) || merges.has(key) || now - at <= FLOW_MERGE_WINDOW_MS)),
+    fixStarted: [...fixStarted].filter(within(FLOW_COMPLETION_WINDOW_MS)),
   };
 }
 
