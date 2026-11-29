@@ -10,7 +10,9 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 import { buildFieldTrialsCaseFiles, CaseFileTokenRefused, type CaseFilePacing, type ListPrsPage,
   type ViewPr } from "#src/lib/field-trials-case-files.js";
-import { main as runCaseFileScript } from "#scripts/private-field-trials-case-files.mjs";
+// @ts-expect-error The CLI is an untyped .mjs file; its runtime import is covered below.
+import { main as runCaseFileScriptUntyped } from "#scripts/private-field-trials-case-files.mjs";
+const runCaseFileScript = runCaseFileScriptUntyped as (args: string[], deps: unknown) => Promise<number>;
 import type { FlowRow } from "#src/lib/field-trials-flow.js";
 import type { TaskCaseFile } from "#src/lib/task-case-file.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
