@@ -32,6 +32,10 @@ const OTHER = "c".repeat(40);
 const TASK = "W1-T15005X";
 const BRANCH = `run-${TASK}-1795700000000`;
 const PR_URL = "https://github.com/o/fixture/pull/15005";
+class FixtureCheckoutRefusedError extends Error {
+  readonly localSha = OTHER;
+  readonly originSha = HEAD;
+}
 const RED: RollupCheckEntry[] = [{ name: "ci", status: "COMPLETED", conclusion: "FAILURE" }];
 const EVIDENCE: FixDispatchEvidence = { unmetCriteria: [], ciFailures: [{ name: "ci", logTail: "red at the head" }] };
 
@@ -52,7 +56,8 @@ function liveReview(view: Pick<OpenPrView, "prNumber" | "taskId" | "reviewInputD
 /** The sweep's real fix dispatch over a ledger holding `ledger`, with every effect past the deferral point faked. By
  *  default a review of the head is running (`live`); `live: false` is a review that ended by an exit writing no row. */
 function dispatcher(t: TestContext, ledger: Row[] | "unreadable", view: Partial<OpenPrView> = {}, live: boolean | string = true,
-  beforeBranchClaim?: (ledgerPath: string) => void, sinks: { logToLedger?: boolean; onRound?: (ledgerPath: string) => void | Promise<void> } = {}) {
+  beforeBranchClaim?: (ledgerPath: string) => void, sinks: { logToLedger?: boolean; checkoutRefused?: boolean;
+    onRound?: (ledgerPath: string) => void | Promise<void> } = {}) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15005-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const head = view.headSha ?? HEAD;
@@ -83,7 +88,9 @@ function dispatcher(t: TestContext, ledger: Row[] | "unreadable", view: Partial<
     boundedWorktreeOwnerPathImpl: (path: string) => path,
     dispatchFixPreflightStandDownImpl: async () => undefined,
     fixBranchClaimKeyImpl: () => { seen.claimKeys++; return "t15005-claim"; },
-    createFixRungWorktreeImpl: () => undefined, captureWorktreeSnapshotImpl: () => ({ headSha: head }),
+    createFixRungWorktreeImpl: () => { if (sinks.checkoutRefused) throw new FixtureCheckoutRefusedError(); },
+    fixRungCheckoutRefusedErrorImpl: FixtureCheckoutRefusedError,
+    captureWorktreeSnapshotImpl: () => ({ headSha: head }),
     buildFixRungDispatchArgsImpl: () => { seen.dispatched++; return {}; },
     openTaskIdsFromPlanImpl: () => new Set([task.id]), readPackageScriptsImpl: () => ({}), worktreeRemoveImpl: () => {},
     ghJsonImpl: (args: string[]) => args[0] === "pr" ? { headRefName: BRANCH, headRefOid: head, body: "", files: [] }
@@ -1459,12 +1466,14 @@ test("W1-T15005 criterion 3: an ordinary round that stands down after an overlap
 });
 
 test("W1-T15005 criterion 3: a CodeQL child confirmed after an overlapping review keeps its dispatch key", async (t) => {
-  for (const ending of ["declined", "stood-down"] as const) {
+  for (const ending of ["declined", "stood-down", "checkout-refused", "legacy-checkout-refused"] as const) {
     await t.test(ending, async (t) => {
+      const checkoutRefused = ending.endsWith("checkout-refused");
       const countRounds = async (reviewDuringAdmission: boolean) => {
         const d = dispatcher(t, [], { checksState: "green", reviewState: "success", mergeable: true,
           mergeableState: "blocked", autoMergeArmed: true }, false, undefined, {
           logToLedger: true,
+          checkoutRefused,
           onRound: (path) => appendFileSync(path, `${JSON.stringify({
             step: "fix.stood_down", site: "rung.strike", task_id: TASK, pr_number: d.pr.prNumber,
             run_id: DAEMON_RUN, ts: new Date().toISOString(), reason: "stand-down unrelated to review",
@@ -1495,12 +1504,23 @@ test("W1-T15005 criterion 3: a CodeQL child confirmed after an overlapping revie
         if (ending === "declined") {
           assert.ok(d.rows.some((row) => row.step === "sweep.fix.checkout_claim_declined" && row.reason === "inflight_lock_owner"));
         }
+        if (checkoutRefused) {
+          assert.ok(d.rows.some((row) => row.step === "sweep.fix.checkout_refused" && row.origin_sha === HEAD),
+            JSON.stringify(d.rows.filter((row) => row.step.startsWith("sweep.fix."))));
+        }
+        if (ending === "legacy-checkout-refused") {
+          const rows = readLedgerLines(d.ledgerPath);
+          for (const row of rows) {
+            if (row.step === "sweep.fix.checkout_refused") delete row.head_sha;
+          }
+          writeFileSync(d.ledgerPath, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+        }
         for (let n = 2; n <= 5; n++) await pass();
         const rows = readLedgerLines(d.ledgerPath);
         assert.equal(rows.some((row) => row.step === sweep.FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP), false);
         assert.ok(rows.some((row) => row.step === "sweep.fix.prepare_timing" && row.stage === "head-lookup"),
           "the CodeQL child ran after admission");
-        return d.seen.dispatched;
+        return checkoutRefused ? d.seen.claimKeys : d.seen.dispatched;
       };
 
       const control = await countRounds(false);

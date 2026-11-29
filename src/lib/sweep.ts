@@ -5660,6 +5660,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             // the local ref (and that commit) is left exactly as `checkoutFixHeadRef` found it.
             log("sweep.fix.checkout_refused", {
               pr_number: pr.prNumber,
+              head_sha: pr.headSha,
               task_id: task.id,
               branch: realBranch,
               local_sha: e.localSha,
@@ -18024,6 +18025,10 @@ function codeqlBlockerDispatched(lines: ReadonlyArray<Record<string, unknown>>, 
 function fixRoundProgressed(line: Record<string, unknown>, pr: Pick<OpenPrView, "prNumber" | "headSha">, fixTask: string): boolean {
   if (line.step === "sweep.fix.prepare_timing") return line.pr_number === pr.prNumber && line.stage === "head-lookup";
   if (line.step === "sweep.fix.checkout_claim_declined") return line.pr_number === pr.prNumber && line.head_sha === pr.headSha;
+  // Older checkout refusals named the checked-out origin head as origin_sha.
+  if (line.step === "sweep.fix.checkout_refused") {
+    return line.pr_number === pr.prNumber && (line.head_sha ?? line.origin_sha) === pr.headSha;
+  }
   const head = line.head_sha ?? line.sha ?? line.read_head_sha;
   return (line.step === "fix.stood_down" || line.step === "fix.done") && line.task_id === fixTask &&
     (head === undefined || head === pr.headSha);
