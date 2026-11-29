@@ -142,6 +142,7 @@ export interface NoPrVerdictRow {
 /** A nominated row whose excerpt carried at least one categorized refusal. */
 export interface RefusalCandidate extends NoPrVerdictRow {
   readonly refusals: readonly WorkerRefusal[];
+  readonly scopeRefusal?: NewPathScopeRefusal;
 }
 
 /** W1-T5531: the preflight checks that read the plan TREE, so the same red on the amendment's base
@@ -238,6 +239,7 @@ export function refusalHoldVerdict(refusals: readonly WorkerRefusal[]): string {
  */
 export function holdTaskForRefusal(
   stateRoot: string, task: Task, refusals: readonly WorkerRefusal[], sourceRunId?: string, sourceContractRevision?: string,
+  scopeRefusal?: NewPathScopeRefusal,
 ): void {
   const prior = readPriorRefusal(stateRoot, task.id);
   if (sourceRunId !== undefined) {
@@ -245,7 +247,7 @@ export function holdTaskForRefusal(
     if (recorded?.sourceRunId === sourceRunId) return;
   }
   writePriorRefusal(stateRoot, task.id, {
-    verdict: refusalHoldVerdict(refusals),
+    verdict: scopeRefusal ? scopeRefusalEvidence(scopeRefusal) : refusalHoldVerdict(refusals),
     attempts: (prior?.attempts ?? 0) + 1,
     escalated: true,
     preDispatchContractRevision: sourceContractRevision ?? preDispatchContractRevision(task),
@@ -425,7 +427,7 @@ export async function draftRefusalAmendment(
   candidate: RefusalCandidate,
   io: RefusalAmendmentIo,
 ): Promise<RefusalAmendmentResult> {
-  const { taskId, runId, refusals } = candidate;
+  const { taskId, runId, refusals, scopeRefusal } = candidate;
   const base = { taskId, sourceRunId: runId, classes: refusals.map((r) => r.refusalClass) };
   try {
     const shard = io.readShard(taskId);
@@ -437,10 +439,10 @@ export async function draftRefusalAmendment(
     const amendedText = insertRefusalAmendment(
       shard.text,
       taskId,
-      refusalAmendmentComment(taskId, runId, refusals, io.nowIso()),
+      scopeRefusal ? scopeRefusalComment(scopeRefusal, runId, io.nowIso()) : refusalAmendmentComment(taskId, runId, refusals, io.nowIso()),
     );
     if (amendedText === undefined) return { ...base, outcome: "text_drift" };
-    const summary = refusals.map((r) => `criterion ${r.criterion} [${r.refusalClass}]: ${r.detail}`).join("\n");
+    const summary = scopeRefusal ? scopeRefusalEvidence(scopeRefusal) : refusals.map((r) => `criterion ${r.criterion} [${r.refusalClass}]: ${r.detail}`).join("\n");
     const created = await io.openAmendmentPr({
       branch,
       shardRelPath: shard.relPath,
@@ -450,7 +452,7 @@ export async function draftRefusalAmendment(
         `The worker for ${taskId} refused instead of building, and the harness would otherwise have ` +
         `re-dispatched it as a failed attempt until its breaker tripped. This filing records the ` +
         `refusal beside the task and holds the task from dispatch until its record changes.`,
-      prIntro:
+      prIntro: scopeRefusal ? scopeRefusalIntro(summary) :
         `AUTOMATED PLAN AMENDMENT (W1-T4838): the worker for ${taskId} stated a categorized refusal ` +
         `(run ${runId}) rather than failing:\n\n${summary}\n\nThis plan-only PR adds a comment beside ` +
         `the task proposing the change each category implies; it edits no claim, proof or files field. ` +
@@ -511,4 +513,84 @@ export async function readTaskShardAtMain(
 ): Promise<{ relPath: string; text: string } | undefined> {
   const [first] = (await readOpsCheckoutAtMain(repoDir, taskShardQuery(repoDir, taskId), runGit)).files;
   return first === undefined ? undefined : { relPath: first[0], text: first[1].text };
+}
+
+export interface NewPathScopeRefusal {
+  taskId: string;
+  prNumber: number;
+  head: string;
+  paths: readonly string[];
+  revision: string;
+}
+
+const validScopePath = (path: string) =>
+  /^[\w@.-]+(?:\/[\w@.-]+)*$/.test(path) && path.split("/").every((part) => part !== "." && part !== "..");
+
+/** Only the machine admission check's single, exact missing-path refusal qualifies. */
+export function newPathScopeRefusalPaths(
+  taskId: string, refusal: { reason: string; detail: string }, requested: readonly string[],
+): string[] {
+  const prefix = `machine-filing-admission: task ${taskId} declares file path(s) that exist in neither the checkout nor the base tree: `;
+  if (refusal.reason !== "amended-shard-lint" || !refusal.detail.startsWith(prefix)) return [];
+  const paths = refusal.detail.slice(prefix.length).split(", ");
+  return paths.every((path) => validScopePath(path) && requested.includes(path)) ? [...new Set(paths)] : [];
+}
+
+function readNewPathScopeRefusal(row: Record<string, unknown>): NewPathScopeRefusal | undefined {
+  const { task_id: taskId, pr_number: prNumber, head_sha: head, paths, contract_revision: revision } = row;
+  if (row.step !== "fix.scope_amendment" || row.outcome !== "new-path-amendment-needed" ||
+      typeof taskId !== "string" || !/^W1-T[0-9]+$/.test(taskId) ||
+      typeof prNumber !== "number" || !Number.isSafeInteger(prNumber) || prNumber <= 0 ||
+      typeof head !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head) ||
+      typeof revision !== "string" || !/^[a-f0-9]{64}$/.test(revision) ||
+      !Array.isArray(paths) || paths.length === 0 || !paths.every((path) => typeof path === "string" && validScopePath(path))) return undefined;
+  return { taskId, prNumber, head, paths, revision };
+}
+
+/** A new PR head cannot release a hold on the same task contract. */
+export function activeNewPathScopeRefusal(
+  rows: ReadonlyArray<Record<string, unknown>>, taskId: string, prNumber: number, revision: string | undefined,
+): NewPathScopeRefusal | undefined {
+  const request = rows.findLast((row) => row.task_id === taskId && row.pr_number === prNumber &&
+    row.step === "fix.scope_amendment" && row.outcome === "new-path-amendment-needed");
+  const refusal = request && readNewPathScopeRefusal(request);
+  return refusal && (revision === undefined || revision === refusal.revision) ? refusal : undefined;
+}
+
+export function newPathScopeRefusalCandidates(
+  rows: ReadonlyArray<Record<string, unknown>>, currentRevision: (taskId: string) => string | undefined,
+): RefusalCandidate[] {
+  const completed = new Set(rows.filter((row) => row.step === REFUSAL_AMENDMENT_STEP && typeof row.pr_url === "string")
+    .map((row) => row.source_run_id));
+  const latest = new Map<string, NewPathScopeRefusal>();
+  for (const row of rows) {
+    const request = readNewPathScopeRefusal(row);
+    if (request) latest.set(request.taskId, request);
+  }
+  const candidates: RefusalCandidate[] = [];
+  for (const scopeRefusal of latest.values()) {
+    if (currentRevision(scopeRefusal.taskId) !== scopeRefusal.revision) continue;
+    const runId = `new-path-${scopeRefusal.prNumber}-${scopeRefusal.head}-${scopeRefusal.revision.slice(-12)}`;
+    if (completed.has(runId)) continue;
+    candidates.push({ taskId: scopeRefusal.taskId, runId, reportExcerpt: scopeRefusalEvidence(scopeRefusal), refusals: [], scopeRefusal });
+  }
+  return candidates;
+}
+
+function scopeRefusalEvidence(scope: NewPathScopeRefusal): string {
+  return `PR #${scope.prNumber} at ${scope.head} needs new paths ${scope.paths.join(", ")}. ` +
+    "Save that head as a recovery ref and file a successor that declares those paths.";
+}
+
+function scopeRefusalComment(scope: NewPathScopeRefusal, runId: string, at: string): string[] {
+  return [
+    `${REFUSAL_AMENDMENT_MARKER}${scope.taskId}, run ${runId}, ${at}): new-path scope refusal`,
+    scopeRefusalEvidence(scope),
+    "this task is held from dispatch until its record changes",
+  ];
+}
+
+function scopeRefusalIntro(evidence: string): string {
+  return `The fix round could not add new paths under the current task record.\n\n${evidence}\n\n` +
+    "This amendment adds a comment beside the task.";
 }

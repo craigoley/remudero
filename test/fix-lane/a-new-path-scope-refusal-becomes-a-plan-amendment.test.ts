@@ -1,0 +1,202 @@
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { stringify } from "yaml";
+import type { Config } from "#src/lib/config.js";
+import { taskRulingPin } from "#src/lib/task-linter.js";
+import type { WorkerResult } from "#src/lib/worker.js";
+import { preDispatchContractRevision, readPriorRefusal } from "#src/lib/dispatch-repair.js";
+import { taskContractRevision } from "#src/lib/escalate.js";
+import { loadPlanFromYaml, parseTasksFromYaml } from "#src/lib/plan.js";
+import {
+  draftRefusalAmendment, holdTaskForRefusal, newPathScopeRefusalCandidates, newPathScopeRefusalPaths,
+} from "#src/lib/refusal-amendment.js";
+import { runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+import { runFixRung } from "#test/helpers/run-task-test.js";
+
+const taskId = "W1-T14819";
+const path = "src/lib/new-branch-proof.ts";
+const oldHead = "a".repeat(40);
+const nextHead = "b".repeat(40);
+const prNumber = 42;
+const prUrl = `https://github.com/acme/remudero/pull/${prNumber}`;
+const amendmentUrl = "https://github.com/acme/private-ops/pull/7";
+const now = Date.parse("2026-11-29T16:00:00.000Z");
+const shardPath = `plan/tasks.d/${taskId}-fixture.yaml`;
+const shard = `- id: ${taskId}
+  title: "Records a verified result"
+  repo: remudero
+  depends_on: []
+  type: implement
+  verify: auto
+  risk: medium
+  status: queued
+  files: [src/lib/verified.ts]
+  acceptance:
+    - claim: "The result records its proof"
+      proof: "grep: verified in src/lib/verified.ts"
+`;
+const task = parseTasksFromYaml(shard, shardPath)[0]!;
+const revision = taskContractRevision(task);
+const missing = {
+  reason: "amended-shard-lint",
+  detail: `machine-filing-admission: task ${taskId} declares file path(s) that exist in neither the checkout nor the base tree: ${path}`,
+};
+const request = { step: "fix.scope_amendment", outcome: "new-path-amendment-needed",
+  task_id: taskId, pr_number: prNumber, head_sha: oldHead, paths: [path], contract_revision: revision };
+
+test("W1-T14819 criterion 1: a new-path scope refusal drafts a pointer amendment and holds the task", async (t) => {
+  const actual = await scopeRound(t, "new-path");
+  assert.equal(actual.result.outcome, "stood_down");
+  assert.equal(actual.pushes, 0);
+  assert.deepEqual(actual.issues, []);
+  assert.deepEqual(actual.rows.find((r) => r.outcome === "new-path-amendment-needed")?.paths, [path]);
+  assert.deepEqual(newPathScopeRefusalPaths(taskId, missing, [path]), [path]);
+  const candidates = newPathScopeRefusalCandidates([request, request], () => revision);
+  assert.equal(candidates.length, 1);
+  const candidate = candidates[0]!;
+  const state = ownedFixtureDir(t, "new-path-hold").dir;
+  holdTaskForRefusal(state, task, candidate.refusals, candidate.runId, undefined, candidate.scopeRefusal);
+  assert.equal(readPriorRefusal(state, taskId)?.escalated, true);
+  assert.equal(readPriorRefusal(state, taskId)?.preDispatchContractRevision, preDispatchContractRevision(task));
+  let text = "";
+  const result = await draftRefusalAmendment(candidate, {
+    readShard: () => ({ relPath: shardPath, text: shard }),
+    probeExisting: () => undefined,
+    nowIso: () => new Date(now).toISOString(),
+    openAmendmentPr: (input) => {
+      assert.equal(readPriorRefusal(state, taskId)?.escalated, true);
+      text = input.amendedText;
+      return { prUrl: amendmentUrl };
+    },
+  });
+  assert.equal(result.prUrl, amendmentUrl);
+  assert.deepEqual(parseTasksFromYaml(text, shardPath)[0], task);
+  assert.ok(text.includes(path) && text.includes(oldHead) && text.includes("PR #42"));
+  assert.match(text, /Save that head as a recovery ref and file a successor/);
+});
+
+test("W1-T14819 criterion 2: no further fix round or escalation follows a new-path refusal", async () => {
+  const rows: Record<string, unknown>[] = [request];
+  let dispatched = 0, escalated = 0, drafted = 0;
+  const amended = taskContractRevision({ ...task, files: [...(task.files ?? []), path] });
+  let current = revision;
+  const pr: OpenPrView = { prNumber, prUrl, taskId, headSha: nextHead, checksState: "red", reviewState: "pending",
+    unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false, lastActivityAt: new Date(now).toISOString(),
+    body: `Remudero-Task: ${taskId}`,
+    ciFailures: [{ name: "test-shard (1/8)", logTail: "not ok 1 - current repair" }] };
+  const deps: SweepDeps = {
+    ledgerPath: "/unused/new-path-scope-ledger", runId: "SWEEP-14819", now: () => now, readLedger: () => rows,
+    appendLine: (_file, row) => { rows.push(row); },
+    fixProgressJudge: async () => ({ verdict: "continue", reason: "fixture failure is repairable" }),
+    arm: () => {}, close: () => {}, escalate: () => { escalated++; },
+    dispatchFix: () => { dispatched++; }, claimFixAdmission: () => ({ admitted: true }),
+    readTaskContractRevision: () => current,
+    draftRefusalAmendments: async (candidates) => candidates.map((candidate) => {
+      drafted++;
+      return { taskId, sourceRunId: candidate.runId, classes: [], outcome: "drafted", prUrl: amendmentUrl };
+    }),
+  };
+  for (const headSha of [nextHead, "c".repeat(40)]) await runSweep([{ ...pr, headSha }], deps);
+  assert.deepEqual([drafted, dispatched, escalated], [1, 0, 0]);
+  const receipts = rows.filter((row) => row.step === "fix.scope_amendment" && row.outcome === "new-path-amendment-drafted");
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0]?.amendment_url, amendmentUrl);
+  assert.equal(receipts[0]?.head_sha, oldHead);
+  current = amended;
+  await runSweep([pr], deps);
+  assert.equal(dispatched, 1);
+});
+
+test("W1-T14819 criterion 3: other scope refusals still escalate", async (t) => {
+  const other = await scopeRound(t, "missing-shard");
+  assert.equal(other.pushes, 1);
+  assert.equal(other.issues.length, 1);
+  assert.match(other.issues[0] ?? "", /shard-not-found/);
+  assert.equal(other.rows.some((r) => r.outcome === "new-path-amendment-needed"), false);
+  for (const refusal of [
+    { reason: "path-not-changed", detail: missing.detail },
+    { reason: "shard-not-found", detail: "" },
+    { reason: "amended-shard-lint", detail: missing.detail + "; sizing: another blocker" },
+  ]) {
+    assert.deepEqual(newPathScopeRefusalPaths(taskId, refusal, [path]), []);
+  }
+  assert.deepEqual(newPathScopeRefusalPaths(taskId, missing, ["src/unrelated.ts"]), []);
+});
+
+async function scopeRound(t: TestContext, mode: "new-path" | "missing-shard") {
+  const repo = gitRepo({ scope: t });
+  const remote = gitRepo({ scope: t, bare: true });
+  const declared = "src/lib/verified.ts";
+  const branch = `run-${taskId}-1795967717000`;
+  const write = (file: string, text: string) => {
+    mkdirSync(dirname(join(repo.dir, file)), { recursive: true });
+    writeFileSync(join(repo.dir, file), text);
+  };
+  write(declared, "export const verified = 1;\n");
+  repo.git("add", declared);
+  repo.git("commit", "-qm", "seed a declared file");
+  repo.addRemote("origin", remote.dir);
+  repo.git("push", "-q", "origin", "main");
+  repo.git("switch", "-qc", branch);
+  write(declared, "export const verified = 2;\n");
+  repo.git("commit", "-qam", "initial repair");
+  repo.git("push", "-q", "origin", branch);
+  const head = repo.git("rev-parse", "HEAD");
+  const body = { id: taskId, title: task.title, repo: "remudero", type: "implement", verify: "auto",
+    author_class: "machine", origin: "console-followup:fixture", risk: "medium", depends_on: [],
+    status: "queued", attempts: 0, priority: 3, files: [declared], acceptance: task.acceptance };
+  const pinned = parseTasksFromYaml(stringify([body]), shardPath)[0]!;
+  const machine = stringify([{ ...body, risk_ruling: { verdict: "low", action: "proceed", confidence: 0.9,
+    reasons: ["bounded fixture"], judged_at: "2026-11-01T00:00:00.000Z", pin: taskRulingPin(pinned) } }]);
+  const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
+  const rows: Record<string, unknown>[] = [];
+  const issues: string[] = [];
+  let pushes = 0;
+  const noPlanWrite = () => assert.fail("the rejected scope amendment must write no plan file");
+  const result = await runFixRung({
+    taskId, task: { id: taskId, title: task.title, files: [declared], acceptance: task.acceptance },
+    runId: "scope-fixture", prUrl, branch, worktreePath: repo.dir, initialSessionId: "initial", mount,
+    settingsFile: join(repo.dir, "settings.json"), config: { root: repo.dir, workerProviders: { harnessCommitsFix: true } } as Config,
+    budgetUsd: 10, strikeCap: 1, guardRoundHead: true,
+    initialReview: { state: "failure", criteria: [{ claim: "repair", proof: "unit test: repair", met: false,
+      reason: "red", proof_exec: "not_executable" }], summary: "red", headSha: head, reviewerOutcome: "failure",
+      capped: false, floorDegraded: false, keywordOnly: false, planOnly: false, testTheater: false },
+    reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: mount },
+    escalationJudge: async () => ({ decision: "deliver", reason: "fixture delivers" }),
+    deps: {
+      spawn: async () => {
+        write(declared, "export const verified = 3;\n");
+        write(path, "export const proof = 1;\n");
+        return { provider: "codex", sessionId: "fix", costUsd: 0, numTurns: 1, text: `FIX_OUTCOME: NEEDS_SCOPE ${path}`,
+          blocks: [], stderr: "", subtype: "success", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],
+          model: "sonnet", effort: "medium", tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 },
+          modelUsage: {}, compactionEvents: [], qualitySuspect: false } satisfies WorkerResult;
+      },
+      fetchPrBody: async () => `Remudero-Task: ${taskId}`,
+      fetchPrDiffFiles: async () => [declared],
+      scopeAmendmentWritePorts: {
+        repoDir: repo.dir, findShard: () => mode === "missing-shard" ? undefined : { path: shardPath, text: machine },
+        lookupIdentity: () => undefined, probeExisting: () => undefined,
+        worktreePathFor: () => "/unused/plan", worktreeAdd: () => {}, worktreeRemove: () => {},
+        machineFilingAdmission: () => ({ plan: loadPlanFromYaml(machine, shardPath), releasedIds: new Set([taskId]),
+          pathExists: (file) => file !== path }),
+        writeFile: noPlanWrite, gitAdd: noPlanWrite, gitCommit: noPlanWrite, gitPush: noPlanWrite, createPr: noPlanWrite,
+        recordIdentity: noPlanWrite, updateBranch: noPlanWrite,
+      },
+      push: (_worktree, ref, sha) => { pushes++; repo.git("push", "-q", "origin", `${sha}:refs/heads/${ref}`); },
+      readRemoteBranchHead: async () => remote.git("rev-parse", `refs/heads/${branch}`),
+      waitForCiGreen: async () => assert.fail("scope is still missing"),
+      runReview: async () => assert.fail("scope is still missing"),
+      issues: { create: (_title, issue) => { issues.push(issue); return "https://github.com/acme/remudero/issues/1"; },
+        listOpen: () => [], comment: () => {} },
+      ledgerPath: join(repo.dir, "ledger.ndjson"), ledgerLines: () => rows,
+      log: (step, fields) => { rows.push({ step, task_id: taskId, pr_number: prNumber, ...fields }); },
+      say: () => {}, account: (worker) => worker,
+    },
+  });
+  return { result, pushes, issues, rows };
+}

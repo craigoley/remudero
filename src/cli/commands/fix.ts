@@ -74,6 +74,7 @@ import { FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "../../lib/fi
 import { assertLiveWriteAllowed } from "../../lib/live-write-guard.js";
 import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
 import { extractRefusal, refusalExcerptForNeedsDesign, refusalExcerptFromFixReport } from "../../lib/refusal-amendment.js";
+import { activeNewPathScopeRefusal, newPathScopeRefusalPaths } from "../../lib/refusal-amendment.js";
 import type { CriterionRefusalClass } from "../../lib/review.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { reviewTaskIdFromBody } from "../../lib/report-commands.js";
@@ -2800,6 +2801,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   // does not parse, in which case the pre-strike merge-conflict check below is skipped every
   // round (never a guessed number).
   const prNumber = host.prNumberFromRef(opts.prUrl);
+  if (prNumber !== undefined && activeNewPathScopeRefusal(
+    (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(), opts.taskId, prNumber, currentContractRevision,
+  )) {
+    const reason = "new paths need a successor task record";
+    deps.log("fix.stood_down", { site: "rung.scope_refusal", pr_number: prNumber, head_sha: review.headSha, reason });
+    return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
+  }
   // W1-T5866/W1-T8043: a run-unfiled PR's scope is its own diff, widened only by exactly the paths its owner granted
   // for this PR by answering its scope question (unfiledScopeGrant, #14217). Read per round: an answer can land mid-rung.
   const branchTaskId = taskIdFromRunBranch(opts.branch);
@@ -5926,6 +5934,17 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (amendment.kind !== "refused") {
         logFixDone(undefined, "scope_amendment_pending");
         return finish({ outcome: "stood_down", review, strikes, retriggers, reason: "awaiting scope amendment merge" });
+      }
+      const newPaths = newPathScopeRefusalPaths(opts.taskId, amendment, fixAction.paths);
+      if (prNumber !== undefined && newPaths.length > 0) {
+        const previouslyPresent = host.hostWorktreeGitResult(opts.worktreePath, ["ls-tree", "-z", priorHeadSha, "--", ...newPaths]);
+        if (previouslyPresent.status === 0 && previouslyPresent.stdout.length === 0) {
+          const reason = "new paths need a successor task record";
+          deps.log("fix.scope_amendment", { outcome: "new-path-amendment-needed", task_id: opts.taskId,
+            paths: newPaths, head_sha: priorHeadSha, pr_number: prNumber, contract_revision: currentContractRevision });
+          finishScopeRound();
+          return finish({ outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason });
+        }
       }
       const repairedHead = await pushScopeRepair();
       const refusal = `${amendment.reason}: ${amendment.detail}`;

@@ -436,6 +436,8 @@ import {
   draftRefusalAmendment,
   extractRefusal,
   holdTaskForRefusal,
+  activeNewPathScopeRefusal,
+  newPathScopeRefusalCandidates,
   noPrVerdictRowsFromLedger,
   readTaskShard,
   readTaskShardAtMain,
@@ -6425,10 +6427,16 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           }
         }
         const shardOf = (taskId: string) => isPublic ? readTaskShard(target.checkoutDir, taskId) : atMain;
+        if (c.scopeRefusal && taskContractRevision(task) !== c.scopeRefusal.revision) continue;
         try {
-          holdTaskForRefusal(join(config.root, "state"), task, c.refusals, c.runId, c.contractRevision);
+          holdTaskForRefusal(join(config.root, "state"), task, c.refusals, c.runId,
+            c.scopeRefusal ? undefined : c.contractRevision, c.scopeRefusal);
         } catch (e) {
           log("sweep.refusal_amendment.hold_failed", { task_id: c.taskId, error: String((e as Error)?.message ?? e) });
+          if (c.scopeRefusal) {
+            results.push({ ...base, outcome: "error", error: "the new-path scope hold could not be recorded" });
+            continue;
+          }
         }
         results.push(
           await draftRefusalAmendment(c, {
@@ -6442,6 +6450,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
                 : undefined;
               const waiting = relPath === undefined || (scoped && !scoped.includes(relPath)) ? undefined
                 : stagedTaskFiles(config.root).find((f) => f.relPath === relPath);
+              if (c.scopeRefusal && waiting && relPath !== undefined) {
+                stagedFor.set(c.taskId, { relPath, repository: target.owner + "/" + target.repo });
+              }
               return waiting ? { ...(waiting.prUrl ? { prUrl: waiting.prUrl } : {}) } : probeExistingPlanPr(ghJsonForBuild, target.owner, target.repo, branch);
             },
             nowIso: () => clockFromMillisFn(nowMsImpl).iso(),
@@ -6483,7 +6494,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         if (landed.error) log("sweep.task_files_landing.error", { error: landed.error, waiting: landed.waiting });
       }
       return results.map((r) => {
-        const staged = r.outcome === "waiting" ? stagedFor.get(r.taskId) : undefined;
+        const staged = r.outcome === "waiting" || (r.outcome === "deduped" && r.prUrl === undefined)
+          ? stagedFor.get(r.taskId) : undefined;
         const landed = staged && landings.get(staged.repository);
         return staged !== undefined && landed?.prUrl !== undefined && landed.landed.includes(staged.relPath)
           ? { ...r, outcome: "drafted" as const, prUrl: landed.prUrl }
@@ -26107,7 +26119,8 @@ async function runSweepPinned(
   // W1-T12199: the effect runs with no candidate too, so a task file that waits is landed on this pass.
   if (deps.draftRefusalAmendments && deps.repairAdmissionSurface !== "light") {
     try {
-      const candidates: RefusalCandidate[] = [];
+      const newPathCandidates = newPathScopeRefusalCandidates(ledgerLines, readWitnessContractRevision);
+      const candidates: RefusalCandidate[] = [...newPathCandidates];
       for (const row of noPrVerdictRowsFromLedger(ledgerLines, now, REFUSAL_AMENDMENT_MAX_AGE_MS, mainTipSha)) {
         const refusals = extractRefusal(row.reportExcerpt);
         if (refusals.length > 0) candidates.push({ ...row, refusals });
@@ -26129,6 +26142,12 @@ async function runSweepPinned(
             ...(r.prUrl !== undefined ? { pr_url: r.prUrl } : {}),
           });
           log(REFUSAL_AMENDMENT_STEP, { task_id: r.taskId, outcome: r.outcome, pr_url: r.prUrl });
+          const scope = newPathCandidates.find((c) => c.runId === r.sourceRunId)?.scopeRefusal;
+          if (scope && r.prUrl) appendLine(deps.ledgerPath, {
+            step: "fix.scope_amendment", run_id: deps.runId, task_id: scope.taskId,
+            outcome: "new-path-amendment-drafted", pr_number: scope.prNumber, head_sha: scope.head,
+            paths: [...scope.paths], amendment_url: r.prUrl, contract_revision: scope.revision,
+          });
         }
       }
     } catch (e) {
@@ -28622,6 +28641,14 @@ async function runSweepPinned(
     }
 
     let acted = !alreadyDone && !deps.dryRun;
+    const newPathHold = pr.taskId !== undefined && activeNewPathScopeRefusal(ledgerLines, pr.taskId, pr.prNumber, undefined);
+    if (acted && newPathHold) {
+      const revision = readWitnessContractRevision(newPathHold.taskId);
+      if (revision === undefined || revision === newPathHold.revision) {
+        acted = false;
+        dedupStandDownReason = "new paths need a successor task record";
+      }
+    }
     deps.observeRepairTurn?.({ prNumber: pr.prNumber, headSha: pr.headSha, disposition, due: acted });
     // The dep-review lane's decision for THIS pass (dep-review disposition only)
     // — ledgered so priorActionsFromLedger can tell terminal from hold.
