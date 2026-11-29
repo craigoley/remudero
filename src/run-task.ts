@@ -144,7 +144,7 @@ export { IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_WAIT_TARGET_CONTRACT, RUN_
 export type { WorkerStateSensor, SyncedPlan, BoundaryCheckpointRestore, AddedTestsAtHead, PrHeadGateway, OwnershipVerdict, RemotePresenceProbeFailure, FallbackPushCause, PollDeps, PrOpenHandoffDeclineReason, ExternalWaitFreshness, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, ReadFixRoundCommits, WorkerErrorVerdict, NoPrVerdict, AlreadySatisfiedClaim, AlreadySatisfiedRefusal, AlreadySatisfiedResolution, AlreadySatisfiedVerdict, ReconArtifact, ProbeKeyInputs, ProbeProof, ProbeVerdictCache, RunTaskContext, ManagedCheckoutRefresh, SourceSizeGatePostureResult, RunErrorCause, CensusPushRefusal, CensusChildResult, CensusChildRunner, FixRoundPushReceipt, CoveragePrecheck, CoverageRunResult, CoveragePrecheckPorts, CensusPushRungOutcome, MaterializationErrorClass, MaterializationFailure, WorkerEditCommit, RequiredCompanion, PublishAbandonedFixOwnerAheadDeps };
 import { newPublicTaskRecords, readCatalogNewTasksRow } from "./cli/commands/lint-plan.js";
 import { daemonCommand as daemonCommandFromModule, daemonTargetCheckoutRoot, readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync, type DaemonCommandHost, type GardenBuildContext } from "./cli/commands/daemon.js";
-import { daemonBoot, GH_CHECK_IDENTITY_UNREADABLE } from "./lib/daemon.js";
+import { daemonBoot, GH_CHECK_IDENTITY_UNREADABLE, learnedSweepBound, SWEEP_BOUND_WINDOW } from "./lib/daemon.js";
 import { describeProcessCwdProbe, pathIsAtOrBelow, readBoundedProcessCwdCensus as readProcessCwdCensus, type ProcessCwdCensus, type ProcessCwdCensusDeps, type UnreadableCwdDetail } from "./lib/process-cwd-census.js";
 export type { ProcessCwdCensus, ProcessCwdCensusDeps } from "./lib/process-cwd-census.js";
 import { settleRunChildBacklog } from "./lib/run-child.js";
@@ -1471,7 +1471,7 @@ import {
 } from "./lib/coverage-improvement.js";
 import { mineVerdictRows, verdictCalibrationReport, VERDICT_OUTCOME_STEP, type UnmeasurableCause } from "./lib/verdict-calibration.js";
 import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./lib/autonomy.js";
-import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type PlanReconcileShardRecord, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
+import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type PlanReconcileShardRecord, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
 import {
   routedModelIdsFromCheckout,
   watchSuccessorModels,
@@ -1746,6 +1746,7 @@ import {
   resolveWipeTestFactor,
   resolveWipeTestTarget,
   runWipeTestPair,
+  type WipeTestRunTask,
   WIPE_TEST_SANDBOX_DEFAULT,
   type WipeTestMergedState,
   type WipeTestPairSubject,
@@ -23949,7 +23950,7 @@ export function buildBoardReviewDaemonHooks(deps: {
  *  `renderGeneratedSubjectTask`); W1-T4092's scheduler refuses anything else. */
 const WIPE_TEST_SANDBOX_SUBJECT_RISK = "low" as const;
 
-export function buildWipeTestCadenceDaemonHooks(deps: {
+interface WipeTestCadenceHookOptions {
   check?: () => WipeTestCadenceDecision;
   run?: (decision: Extract<WipeTestCadenceDecision, { fire: true }>) => Promise<WipeTestCadenceRunResult>;
   config?: Config;
@@ -23959,17 +23960,23 @@ export function buildWipeTestCadenceDaemonHooks(deps: {
   /** The evidence read; production builds one {@link createWipeTestEvidenceReader} per hooks build, so its
    *  incremental union lives as long as the daemon. */
   readEvidence?: ReturnType<typeof createWipeTestEvidenceReader>;
-  runTaskFn?: typeof runTask;
-  execFileSyncFn?: typeof execFileSync;
+  runTaskFn?: WipeTestRunTask;
+  childRunId?: string;
+  recovering?: boolean;
   targetArgs?: string[];
   resolveMergedState?: (taskId: string, planPath: string, config: Config) => WipeTestMergedState;
   draw?: () => number;
-} = {}): {
-  checkWipeTestCadence: () => WipeTestCadenceDecision;
-  runWipeTestCadence: (decision: Extract<WipeTestCadenceDecision, { fire: true }>) => Promise<WipeTestCadenceRunResult>;
-} {
+}
+
+function wipeTestCadencePolicy(deps: Pick<WipeTestCadenceHookOptions, "policy">): WipeTestCadencePolicy {
+  const policy = deps.policy ?? loadPolicy(policyPath(repoRoot));
+  return policy.values.wipeTestCadence;
+}
+
+export function buildWipeTestCadenceCheck(
+  deps: Pick<WipeTestCadenceHookOptions, "check" | "config" | "now" | "policy" | "learningsIndex" | "readEvidence" | "draw"> = {},
+): () => WipeTestCadenceDecision {
   const configFor = () => deps.config ?? loadConfig();
-  const policyFor = () => deps.policy ?? loadPolicy(policyPath(repoRoot));
   const readEvidence = deps.readEvidence ?? createWipeTestEvidenceReader();
   const learningsIndexFor =
     deps.learningsIndex ?? (() => loadLearningsIndex(join(projectLearningsHome(repoRoot), "index.json")));
@@ -23977,11 +23984,10 @@ export function buildWipeTestCadenceDaemonHooks(deps: {
   // per slot, so re-deriving it (index load, subject generation, the marker re-read) on every pulse of an
   // unablated slot reaches the same skip. A slot that fires is never reused; it records its fire instead.
   let slotSkip: { key: string; reason: string } | undefined;
-  const check =
-    deps.check ??
+  return deps.check ??
     (() => {
       const config = configFor();
-      const policy: WipeTestCadencePolicy = policyFor().values.wipeTestCadence;
+      const policy = wipeTestCadencePolicy(deps);
       const now = clockFromDateFn(deps.now).date();
       const paced = wipeTestCadenceCheck({ root: config.root, policy, now });
       if (!paced.fire) return paced;
@@ -24031,13 +24037,28 @@ export function buildWipeTestCadenceDaemonHooks(deps: {
         evidence,
       };
     });
+}
+
+export function buildWipeTestCadenceDaemonHooks(deps: WipeTestCadenceHookOptions = {}): {
+  checkWipeTestCadence: () => WipeTestCadenceDecision;
+  runWipeTestCadence: (decision: Extract<WipeTestCadenceDecision, { fire: true }>) => Promise<WipeTestCadenceRunResult>;
+} {
+  const configFor = () => deps.config ?? loadConfig();
   const run =
     deps.run ??
     (async (decision) => {
       const config = configFor();
       const now = deps.now?.() ?? new Date();
-      recordWipeTestCadenceFire(config.root, now);
-      const self = resolveOwnerRepo();
+      const marker = deps.recovering ? readMeasurementCadenceMarker(wipeTestCadenceMarkerPath(config.root)) : undefined;
+      if (marker?.kind !== "ok" || !marker.marker.fires.includes(now.toISOString())) {
+        recordWipeTestCadenceFire(config.root, now);
+      }
+      const self = await resolveOwnerRepoAtAsync(repoRoot);
+      const ledgerPath = ledgerPathFor(config);
+      const bound = learnedSweepBound({
+        fallbackMs: wipeTestCadencePolicy(deps).minIntervalMinutes * 60_000,
+        settledMs: wipeTestSandboxFetchDurations(dirname(ledgerPath)),
+      });
       const result = await runWipeTestPair(decision.subject, decision.factor, {
         config,
         repoRoot,
@@ -24045,8 +24066,8 @@ export function buildWipeTestCadenceDaemonHooks(deps: {
         selfRepo: self.repo,
         targetArgs: deps.targetArgs ?? [],
         runTaskFn: deps.runTaskFn ?? runTask,
-        execFileSyncFn: deps.execFileSyncFn ?? execFileSync,
-        ledgerPath: ledgerPathFor(config),
+        sandboxGitBound: { ...bound, childRunId: deps.childRunId ?? `WIPETEST-${now.getTime()}` },
+        ledgerPath,
         pairIndex: decision.seq - 1,
         resolveMergedState:
           deps.resolveMergedState ?? ((taskId, planPath, cfg) => defaultWipeTestMergedState(taskId, planPath, cfg, self.owner)),
@@ -24060,7 +24081,19 @@ export function buildWipeTestCadenceDaemonHooks(deps: {
         factor: decision.factor,
       };
     });
-  return { checkWipeTestCadence: check, runWipeTestCadence: run };
+  return { checkWipeTestCadence: buildWipeTestCadenceCheck(deps), runWipeTestCadence: run };
+}
+
+function wipeTestSandboxFetchDurations(stateDir: string): number[] {
+  let samples = 0;
+  const { rows } = readLedgerUnionRecordsSync(stateDir, {
+    step: "wipetest.child", liveFirst: true, order: "newest-first",
+    where: (row) => typeof row.fetch_elapsed_ms === "number" && Number.isFinite(row.fetch_elapsed_ms) && row.fetch_elapsed_ms > 0,
+    onRecord: () => { samples++; },
+    satisfied: () => samples >= SWEEP_BOUND_WINDOW,
+  });
+  return rows.sort((a, b) => String(a.ts).localeCompare(String(b.ts)))
+    .slice(-SWEEP_BOUND_WINDOW).map((row) => row.fetch_elapsed_ms as number);
 }
 
 /**
@@ -30255,7 +30288,7 @@ function daemonCommandHost(): DaemonCommandHost {
     buildRetroDaemonHooks,
     buildSweepHook,
     buildSweepLightHook,
-    buildWipeTestCadenceDaemonHooks,
+    buildWipeTestCadenceCheck,
     costGovernorGateFor,
     createDaemonGatewayFactory,
     createOpenPrCountObservation,
