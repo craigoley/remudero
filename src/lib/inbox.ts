@@ -2490,15 +2490,12 @@ export function commitInboxDraftOutcomes(opts: DraftOutcomeCommitOpts): void {
   if (commit) updateProposalRegistry(join(opts.stateDir, "inbox-proposals.json"), commit);
 }
 
-/** 2026-11-29: the daemon draft rung's post-batch commit. The batch's outcomes live only in memory until this lands,
- *  so a busy registry lock must not drop them after a 2 s synchronous wait: this waits off the event loop for the
- *  caller's budget, and still throws {@link ProposalRegistryBusyError} when the budget runs out. */
+/** The draft rung's post-batch commit: waits off the event loop for `maxWaitMs`, else throws ProposalRegistryBusyError. */
 export async function commitInboxDraftOutcomesAsync(opts: DraftOutcomeCommitOpts & { maxWaitMs: number }): Promise<void> {
   const commit = draftOutcomeCommit(opts);
   if (commit) await updateProposalRegistryAsync(join(opts.stateDir, "inbox-proposals.json"), commit, { maxWaitMs: opts.maxWaitMs });
 }
 
-/** The locked half of a draft outcome commit, or `undefined` when there is nothing to commit and no receipt to flush. */
 function draftOutcomeCommit(opts: DraftOutcomeCommitOpts): ((current: Proposal[]) => null) | undefined {
   const draftsPath = join(opts.stateDir, "inbox-drafts.json"),
     attemptsPath = join(opts.stateDir, "inbox-draft-attempts.json"), outboxPath = join(opts.stateDir, "inbox-draft-completions.json");
