@@ -141,7 +141,7 @@ const pinned = (suite: (typeof DRIFTING)[number]) => [...suite.tests, ...(BASH_H
 const exactName = (name: string) => `^${name.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&")}$`;
 
 /**
- * The longest whole-suite runs, split by test title into children that run side by side. One child runs a file's
+ * The longest whole-suite runs, split by test title into children. One child runs a file's
  * tests one after another, so a group proof could take no less than its slowest file: product-plan-operation alone
  * took ~112 s on a 4-core runner (45 s on the Mac, the same unshifted), and the reviewer's 120 s per-test bound timed
  * out groups 1, 2 and 3 on a loaded host (#20913's review at 60d78e5). Child i runs the tests whose title matches
@@ -150,7 +150,8 @@ const exactName = (name: string) => `^${name.replace(/[\\^$.*+?()[\]{}|/]/g, "\\
  * titles only, and no two patterns match one title: node drops a subtest that matches a pattern under a parent that
  * does not. Per-shard test seconds at +400 days on the Mac, in pattern order and then the rest: product-plan-operation
  * 7, 10, 10, 7 and 9; the no-scope light pass 16 (each fixture's settle waits 2 s of quiet), 11 and 15; the triage
- * landing 11, 9 and 5; product-routes 13 and 11.
+ * landing 11, 9 and 5; product-routes 13 and 11. In product-plan-operation the real launcher and bounded-read
+ * shards run after sibling shards, because their short process/read bounds are sensitive to scheduler contention.
  */
 const WHOLE_SPLITS: Readonly<Record<string, readonly string[]>> = {
   "test/dispatch/product-plan-operation.test.ts":
@@ -163,10 +164,12 @@ const WHOLE_SPLITS: Readonly<Record<string, readonly string[]>> = {
 };
 assert.deepEqual(Object.keys(WHOLE_SPLITS).filter((file) => !FIFTEEN.includes(file)), [], "every split names one of the fifteen");
 /** One child's share of a whole-suite run: the titles it runs, or every title the other children do not. */
-type Shard = { only?: string; skip?: readonly string[] };
+type Shard = { only?: string; skip?: readonly string[]; isolated?: boolean };
 const shardsOf = (suite: Suite, whole: boolean): readonly Shard[] => {
   const split = whole ? WHOLE_SPLITS[suite.file] : undefined;
-  return split === undefined ? [{}] : [...split.map((only) => ({ only })), { skip: split }];
+  if (split === undefined) return [{}];
+  return [...split.map((only) => ({ only, isolated: suite.file === "test/dispatch/product-plan-operation.test.ts" &&
+    (only === "^W1-T10823: (?!an? )" || only === "^W1-T13875: a ") })), { skip: split }];
 };
 const shardArgs = (shard: Shard) => [...(shard.only === undefined ? [] : [`--test-name-pattern=${shard.only}`]),
   ...(shard.skip ?? []).map((pattern) => `--test-skip-pattern=${pattern}`)];
@@ -184,12 +187,13 @@ function withoutTestContext(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  */
 /**
  * One HOST-WIDE pool of shifted children, shared by every copy of this file running at once. The flake screen runs
- * 2 × availableParallelism() copies, and each copy's own pool of four held 32 children on a 4-core, 15 GB runner: the
- * runner was shut down mid-screen twice (#20913 at 4369178, exit 143). A slot is a file created exclusively under the
- * shared tmpdir(), naming its holder's pid; a slot whose holder is dead is reclaimed. One copy alone never waits.
+ * 2 × availableParallelism() copies. A slot is a file created exclusively under the shared tmpdir(), naming its
+ * holder's pid; a slot whose holder is dead is reclaimed. The combined children stay within one slot per core.
  */
 const HOST_SLOT_DIR = join(tmpdir(), "rmd-w1-t14786-host-slots");
-const HOST_SLOTS = 2 * availableParallelism();
+// The flake screen can run multiple copies of this suite at once. Cap their combined children at one per
+// available core so a clock proof does not create its own timing failures under host load.
+const HOST_SLOTS = availableParallelism();
 function holderAlive(path: string): boolean {
   try {
     process.kill(Number(readFileSync(path, "utf8")), 0);
@@ -294,7 +298,11 @@ function runShift(days: number, whole: boolean, title: (suite: Suite) => string)
   let busy = 0;
   const pump = () => {
     while (busy < workers && queue.length > 0) {
-      const { suite, shard, index } = queue.shift()!;
+      // The bounded-read tests share a pattern shard. Run it after sibling shards have drained so scheduler
+      // contention cannot turn the fixture's short read bounds into a false red.
+      const runnableIndex = queue.findIndex((item) => !item.shard.isolated);
+      if (runnableIndex < 0 && busy > 0) break;
+      const { suite, shard, index } = queue.splice(runnableIndex < 0 ? 0 : runnableIndex, 1)[0]!;
       busy++;
       // A run that could not start (its slot or temp dir) reads as a failed run naming the cause, never a hang.
       void runShifted(suite, days, whole, shard)
