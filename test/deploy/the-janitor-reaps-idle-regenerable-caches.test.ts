@@ -6,12 +6,12 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { hostname } from "node:os";
 import { join } from "node:path";
 
-import { age, fixture, type Fixture } from "#test/helpers/host-cleanup-fixture.js";
+import { age, fixture, git, repos, type Fixture } from "#test/helpers/host-cleanup-fixture.js";
 
 interface Rig { fx: Fixture; tmp: string; coverage: string; locks: string; seeds: string; gens: string }
 
@@ -54,6 +54,7 @@ function dockerMounts(r: Rig, ...paths: string[]): void {
   writeFileSync(docker, `#!/usr/bin/env bash
 if [ "$1" = ps ]; then echo janitor-fixture; exit 0; fi
 case "$*" in
+  *Destination*) cat "\${RMD_FAKE_DOCKER_PAIRS:-$RMD_FAKE_DOCKER_MOUNTS}" ;;
   *Mounts*) cat "$RMD_FAKE_DOCKER_MOUNTS" ;;
   *Name*) echo /janitor-fixture ;;
 esac
@@ -62,15 +63,40 @@ esac
   r.fx.env.RMD_FAKE_DOCKER_MOUNTS = list;
 }
 
+/** The running container's mount table as source and destination pairs, as `docker inspect` prints it. */
+function dockerPairs(r: Rig, pairs: [source: string, destination: string][]): void {
+  const list = join(r.fx.root, "docker-pairs.txt");
+  writeFileSync(list, pairs.map(([s, d]) => `${s}\t${d}`).join("\n") + "\n");
+  r.fx.env.RMD_FAKE_DOCKER_PAIRS = list;
+}
+
 const mountNamespace = (): string => (existsSync("/proc/self/ns/mnt") ? readlinkSync("/proc/self/ns/mnt") : "host");
+const GENERATION = "a".repeat(64);
 
 /** A seed store at `dir` with one generation whose consumer record names `checkout`. */
 function seedStore(dir: string, checkout: string): string {
   folder(dir, ".rmd-dependency-seed-root.json");
-  const consumers = join(dir, "a".repeat(64), "consumers");
+  const consumers = join(dir, GENERATION, "consumers");
   mkdirSync(consumers, { recursive: true });
   writeFileSync(join(consumers, `${"c".repeat(64)}.json`), JSON.stringify({ checkout, mountNamespace: mountNamespace() }));
   return dir;
+}
+
+/** Writes a node_modules seed marker naming `seed` into the folder at `path`, as the owner's registerConsumer writes it. */
+function withSeedMarker(path: string, seed: string): string {
+  mkdirSync(join(path, "node_modules"), { recursive: true });
+  writeFileSync(join(path, "node_modules", ".rmd-dependency-seed.json"), JSON.stringify({ version: 1, key: GENERATION, seed, checkout: path, method: "copy" }));
+  return path;
+}
+
+/** Seal a store read-only, files then folders, the way the owner seals a published generation. */
+function sealReadOnly(dir: string): void {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) sealReadOnly(path);
+    else chmodSync(path, 0o444);
+  }
+  chmodSync(dir, 0o555);
 }
 
 test("W1-T14972 criterion 1: an idle tmp review folder and an idle coverage cache with no lock held are removed", () => {
@@ -100,16 +126,56 @@ test("W1-T14972 criterion 1: idle review children of the container-mounted tmp r
 
 test("W1-T14972 criterion 2: a seed variant that is not current and no checkout links to is removed", () => {
   const r = rig();
-  seedStore(join(r.seeds, "dependencies"), join(r.fx.root, "gone-checkout"));
+  const current = seedStore(join(r.seeds, "dependencies"), join(r.fx.root, "gone-checkout"));
   const variant = seedStore(join(r.seeds, "dependencies-w1-t9001"), join(r.fx.root, "gone-checkout"));
-  const liveCheckout = folder(join(r.fx.root, "live-checkout"));
+  const liveCheckout = withSeedMarker(join(r.fx.root, "live-checkout"), join(r.seeds, "dependencies-w1-t9002", GENERATION));
   const used = seedStore(join(r.seeds, "dependencies-w1-t9002"), liveCheckout);
   for (const p of [variant, used]) age(p);
+  // A published generation is read-only; the janitor restores owner write only once the variant is proven unused.
+  sealReadOnly(variant);
   const out = pass(r);
   assert.equal(existsSync(variant), false, out);
   assert.match(out, new RegExp(`REMOVE ${variant}: seed variant that is not the current store and that nothing uses`));
   assert.equal(existsSync(used), true, out);
-  assert.match(out, new RegExp(`KEEP ${used}: seed variant; consumer checkout ${liveCheckout} exists`));
+  assert.match(out, new RegExp(`KEEP ${used}: seed variant; consumer checkout ${liveCheckout} links to this store`));
+  assert.equal(existsSync(current), true, out);
+});
+
+test("W1-T14972 criterion 2: a variant whose recorded checkouts still exist but link elsewhere, or not at all, is removed", () => {
+  const r = rig();
+  const current = seedStore(join(r.seeds, "dependencies"), join(r.fx.root, "gone-checkout"));
+  // The checkout registered with this variant was later re-pointed at the current store, as a re-prime leaves it.
+  const repointed = withSeedMarker(join(r.fx.root, "repointed-checkout"), join(current, GENERATION));
+  const stale = seedStore(join(r.seeds, "dependencies-w1-t9005"), repointed);
+  // A recorded checkout that exists with no node_modules seed marker at all does not link to anything either.
+  const unlinked = folder(join(r.fx.root, "unlinked-checkout"));
+  const orphan = seedStore(join(r.seeds, "dependencies-w1-t9006"), unlinked);
+  for (const p of [stale, orphan]) age(p);
+  const out = pass(r);
+  for (const removed of [stale, orphan]) {
+    assert.equal(existsSync(removed), false, `${removed}:\n${out}`);
+    assert.match(out, new RegExp(`REMOVE ${removed}: seed variant that is not the current store and that nothing uses`));
+  }
+  for (const checkout of [repointed, unlinked]) assert.equal(existsSync(checkout), true, "the checkouts themselves are never touched");
+  assert.equal(existsSync(join(repointed, "node_modules", ".rmd-dependency-seed.json")), true, out);
+});
+
+test("W1-T14972 criterion 2: a variant is kept when a recorded checkout's seed marker cannot be read or its namespace is foreign", () => {
+  const r = rig();
+  seedStore(join(r.seeds, "dependencies"), join(r.fx.root, "gone-checkout"));
+  const garbled = folder(join(r.fx.root, "garbled-checkout"));
+  mkdirSync(join(garbled, "node_modules"), { recursive: true });
+  writeFileSync(join(garbled, "node_modules", ".rmd-dependency-seed.json"), "{ not json");
+  const unreadable = seedStore(join(r.seeds, "dependencies-w1-t9007"), garbled);
+  const foreign = folder(join(r.seeds, "dependencies-w1-t9008"), ".rmd-dependency-seed-root.json");
+  mkdirSync(join(foreign, GENERATION, "consumers"), { recursive: true });
+  writeFileSync(join(foreign, GENERATION, "consumers", `${"d".repeat(64)}.json`), JSON.stringify({ checkout: join(r.fx.root, "gone-checkout"), mountNamespace: "mnt:[1]" }));
+  for (const p of [unreadable, foreign]) age(p);
+  const out = pass(r);
+  assert.equal(existsSync(unreadable), true, out);
+  assert.match(out, new RegExp(`KEEP ${unreadable}: seed variant; consumer checkout ${garbled} has an unreadable seed marker`));
+  assert.equal(existsSync(foreign), true, out);
+  assert.match(out, new RegExp(`KEEP ${foreign}: seed variant; consumer .* in mount namespace mnt:\\[1\\]`));
 });
 
 test("W1-T14972 criterion 3: a serve generation neither serve pointer names is removed", () => {
@@ -132,6 +198,47 @@ test("W1-T14972 criterion 3: a serve child of the container-mounted generations 
   const out = pass(r);
   assert.equal(existsSync(stray), false, out);
   assert.match(out, new RegExp(`REMOVE ${stray}: serve generations folder entry neither slot names`));
+});
+
+test("W1-T14972 criterion 3: git-worktree serve generations under the container-mounted root are removed once published, container-path gitdir included", () => {
+  const r = rig();
+  const { main } = repos(r.fx);
+  const slotA = folder(join(r.gens, "a"));
+  const slotB = folder(join(r.gens, "b"));
+  const worktree = (name: string): string => {
+    const dir = join(r.gens, name);
+    git(main, "worktree", "add", "--quiet", "--detach", dir, "HEAD");
+    return dir;
+  };
+  // An operator's worktree generation the host's Git reads directly.
+  const published = worktree("operator-cockpit");
+  // The same, holding a commit no remote has: the publication checks still keep it.
+  const unpublished = worktree("operator-draft");
+  git(unpublished, "commit", "--allow-empty", "-q", "-m", "operator work");
+  // A generation made inside the serve container (serve-slots.ts): both Git pointers name container paths.
+  const containerMade = worktree("container-made");
+  const record = join(main, ".git", "worktrees", "container-made");
+  writeFileSync(join(containerMade, ".git"), "gitdir: /home/node/remudero/.git/worktrees/container-made\n");
+  writeFileSync(join(record, "gitdir"), "/home/node/rmd-serve-gens/container-made/.git\n");
+  // A container-path pointer no running container's mounts map: its Git state is unreadable, so it stays.
+  const unmapped = folder(join(r.gens, "unmapped"), "README");
+  writeFileSync(join(unmapped, ".git"), "gitdir: /elsewhere/.git/worktrees/unmapped\n");
+  age(r.gens);
+  age(join(main, ".git", "worktrees"));
+  dockerMounts(r, r.gens, main);
+  dockerPairs(r, [[r.gens, "/home/node/rmd-serve-gens"], [main, "/home/node/remudero"]]);
+  const out = pass(r);
+  assert.equal(existsSync(published), false, out);
+  assert.match(out, new RegExp(`REMOVE ${published}`));
+  assert.equal(existsSync(containerMade), false, out);
+  assert.match(out, new RegExp(`REMOVE ${containerMade}`));
+  assert.equal(existsSync(record), false, `the container-made generation's worktree record goes with it:\n${out}`);
+  assert.equal(existsSync(unpublished), true, out);
+  assert.match(out, new RegExp(`KEEP ${unpublished}: not-proven-published`));
+  assert.equal(existsSync(unmapped), true, out);
+  assert.match(out, new RegExp(`KEEP ${unmapped}: serve generation; its Git metadata is not readable from the host`));
+  for (const slot of [slotA, slotB]) assert.equal(existsSync(slot), true, out);
+  assert.doesNotMatch(out, new RegExp(`KEEP ${r.gens}/[^:]*: running container mount`), "the generations root's mount holds none of its children");
 });
 
 test("W1-T14972 criterion 4: invariant:the-live-member-is-kept — the current seed, serve's current and previous generations and a locked cache are kept", () => {

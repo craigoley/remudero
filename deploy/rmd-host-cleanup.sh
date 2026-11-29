@@ -1307,9 +1307,11 @@ sweep_home_clone_worktrees() {
 #   review folders   governed-app-review-* under an instance tmp folder, judged as a scratch unit (repositories in
 #                    it must be clean and published, and nothing may hold or borrow it);
 #   coverage caches  each REGEN_COVERAGE_PATHS entry, while no live coverage lock names it;
-#   seed variants    a dependencies-* store beside the account's current one, when no consumer record names a
-#                    checkout that still exists (or one in another mount namespace) and no link points into it;
-#   serve folders    an entry of a serve generations folder other than its two slots, a and b.
+#   seed variants    a dependencies-* store beside the account's current one, when no recorded checkout's seed
+#                    marker names it (nor is a record unverifiable) and no link points into it;
+#   serve folders    an entry of a serve generations folder other than its two slots, a and b. A Git worktree
+#                    entry is judged as a scratch unit (clean and published), read through the running container's
+#                    mounts when its gitdir pointer names a container path.
 # INVARIANT the-live-member-is-kept: the current seed store, serve's slots a and b (its current and previous
 # generations) and a cache under a held lock are never removed.
 expand_roots() {   # expand_roots <colon list>: each entry, globs expanded to the folders that exist
@@ -1322,20 +1324,35 @@ expand_roots() {   # expand_roots <colon list>: each entry, globs expanded to th
     esac
   done < <(printf '%s\n' "$1" | tr ':' '\n') | awk 'NF && !seen[$0]++'
 }
-# seed_variant_unreferenced <store>: fails with SCRATCH_REASON when a consumer record names a checkout that exists,
-# one from another mount namespace, or the registry cannot be read.
+# seed_variant_unreferenced <store>: judged as the owner's consumerReferencesSeed (src/lib/dependency-seeds.ts) does.
+# A consumer record references the store only while its checkout's node_modules seed marker names a generation of
+# this store; a recorded checkout that still exists but now points at another store does not. Fails with
+# SCRATCH_REASON when a marker names this store, or a record, its mount namespace or a marker cannot be verified.
 seed_variant_unreferenced() {
-  local store="$1" rec checkout ns here recs
+  local store="${1%/}" rec checkout ns here recs marker named real_store real_named
   here="$(readlink /proc/self/ns/mnt 2>/dev/null)" || here="host"
+  real_store="$(cd -P -- "$store" 2>/dev/null && pwd -P)" || real_store="$store"
   recs="$(find "$store" -mindepth 3 -maxdepth 3 -path '*/consumers/*.json' -type f 2>/dev/null)" ||
     { SCRATCH_REASON="consumer registry scan failed (unknown)"; return 1; }
   while IFS= read -r rec; do
     [ -n "$rec" ] || continue
     checkout="$(sed -n 's/.*"checkout":"\([^"]*\)".*/\1/p' -- "$rec" 2>/dev/null)"
     ns="$(sed -n 's/.*"mountNamespace":"\([^"]*\)".*/\1/p' -- "$rec" 2>/dev/null)"
-    [ -n "$checkout" ] || { SCRATCH_REASON="consumer record $rec unreadable"; return 1; }
-    if [ -n "$ns" ] && [ "$ns" != "$here" ] && [ "$ns" != host ]; then SCRATCH_REASON="consumer $checkout in mount namespace $ns"; return 1; fi
-    if [ -e "$checkout" ]; then SCRATCH_REASON="consumer checkout $checkout exists"; return 1; fi
+    case "$checkout" in /*) ;; *) SCRATCH_REASON="consumer record $rec unreadable"; return 1 ;; esac
+    # A record from before namespaces were recorded is read from the host only for a macOS host path (legacyHostNamespace).
+    [ -n "$ns" ] || case "$here:$checkout" in host:/Users/*|host:/private/*|host:/var/folders/*|host:/tmp/*) ns=host ;; esac
+    if [ "$ns" != "$here" ]; then SCRATCH_REASON="consumer $checkout in mount namespace ${ns:-unrecorded}"; return 1; fi
+    marker="$checkout/node_modules/.rmd-dependency-seed.json"
+    if [ -e "$marker" ] || [ -L "$marker" ]; then
+      named="$(tr -d '\n' < "$marker" 2>/dev/null | sed -n 's/.*"seed"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+      [ -n "$named" ] || { SCRATCH_REASON="consumer checkout $checkout has an unreadable seed marker"; return 1; }
+      real_named="$(cd -P -- "$named" 2>/dev/null && pwd -P)" || real_named="$named"
+      case "$named" in "$store"|"$store"/*) SCRATCH_REASON="consumer checkout $checkout links to this store ($named)"; return 1 ;; esac
+      case "$real_named" in "$real_store"|"$real_store"/*) SCRATCH_REASON="consumer checkout $checkout links to this store ($named)"; return 1 ;; esac
+    elif { [ -e "$checkout" ] && [ ! -d "$checkout" ]; } || { [ -e "$checkout/node_modules" ] && [ ! -d "$checkout/node_modules" ]; }; then
+      # The owner reads only a missing marker as "no reference"; any other read failure is unverified.
+      SCRATCH_REASON="consumer checkout $checkout has no readable node_modules (unverified)"; return 1
+    fi
   done <<< "$recs"
   return 0
 }
@@ -1429,10 +1446,41 @@ sweep_regenerable_caches() {
       [ -d "$p" ] && [ ! -L "$p" ] || continue
       name="${p##*/}"
       case "$name" in a|b) continue ;; esac   # serve's two slots: its current and previous generations
-      if [ -e "$p/.git" ] || [ -L "$p/.git" ]; then sweep_scratch_unit "$p"; continue; fi
+      if [ -e "$p/.git" ] || [ -L "$p/.git" ]; then sweep_serve_git_entry "$p"; continue; fi
       regen_remove "$p" serve-folder "serve generations folder entry neither slot names"
     done
   done < <(expand_roots "$SERVE_GENS_ROOTS")
+}
+# sweep_serve_git_entry <entry>: a serve generations entry that is a Git worktree. The serve container's mount of the
+# generations root does not hold its children (regenerable-entry); every publication check still applies. A
+# generation made inside the container (serve-slots.ts) records container paths in both Git pointers: they are read
+# through the running container's mount table, never rewritten, and the entry is kept when they cannot be mapped.
+REGEN_CONTAINER_GITDIR=""
+sweep_serve_git_entry() {
+  local p="$1" raw translated admin entries
+  if rgit "$p" rev-parse --absolute-git-dir >/dev/null 2>&1; then sweep_scratch_unit "$p" regenerable-entry; return; fi
+  raw="$(sed -n '1s/^gitdir: //p' -- "$p/.git" 2>/dev/null)"
+  if [ "$DOCKER_OK" != 1 ] || ! translated="$(DRY_RUN=1 translate_shadowed_worktree_gitdir "$p")"; then
+    log "KEEP $p: serve generation; its Git metadata is not readable from the host (${raw:-no gitdir pointer})"; return
+  fi
+  admin="$(printf '%s\n' "$translated" | sed -n '3p')"
+  case "$admin" in */worktrees/?*) ;; *) log "KEEP $p: serve generation; mapped Git metadata $admin is not a worktree record"; return ;; esac
+  # The mapping covers this one worktree, so the unit may hold no other repository.
+  if ! entries="$(find "$p" -name node_modules -prune -o -name .git -prune -print 2>/dev/null)" || [ "$entries" != "$p/.git" ]; then
+    log "KEEP $p: serve generation; holds another repository, or its scan failed"; return
+  fi
+  if ! bare_repository_scan "$p"; then log "KEEP $p: serve generation; holds a bare repository, or its scan failed"; return; fi
+  REGEN_CONTAINER_GITDIR="$admin"
+  export GIT_DIR="$admin" GIT_WORK_TREE="$p"
+  sweep_scratch_unit "$p" regenerable-entry
+  unset GIT_DIR GIT_WORK_TREE
+  REGEN_CONTAINER_GITDIR=""
+  # git worktree remove deletes the tree and its record; host Git cannot find a container-form worktree by its host
+  # path, so the record the mapping proved names this tree goes once the tree itself is gone.
+  if [ ! -e "$p" ] && [ ! -L "$p" ] && [ -f "$admin/gitdir" ]; then
+    log "REMOVE $admin: worktree record of removed serve generation $p"
+    act rm -rf -- "$admin"
+  fi
 }
 sweep_live_checkout() {
   local checkout="${1%/}" wt child status top
@@ -2139,6 +2187,8 @@ sweep_scratch_unit() {
   for repo in ${SCRATCH_LIVE_REPOS[@]+"${SCRATCH_LIVE_REPOS[@]}"}; do
     if [ -f "$repo/.git" ]; then
       log "REMOVE $repo (linked worktree)"
+      # A container-form serve generation: its caller removes the record after the tree (sweep_serve_git_entry).
+      if [ -n "${REGEN_CONTAINER_GITDIR:-}" ] && [ "$repo" = "${p%/}" ]; then continue; fi
       if ! act rgit "$repo" worktree remove -- "$repo"; then
         log "KEEP $p: git worktree remove failed; no recursive filesystem fallback"; return
       fi
