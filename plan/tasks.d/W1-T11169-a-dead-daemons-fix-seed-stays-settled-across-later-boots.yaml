@@ -81,17 +81,17 @@
     under the operator ruling of 2026-11-02 that rmd must resolve merge conflicts automatically. Do not build it in parallel with
     W1-T11168, which edits the neighbouring hold code in src/lib/sweep.ts. PR #15532 is being hand-fixed in the operator's
     thread. A build must not push to it.
-    build-order check W1-T11168, observed at origin/main 3b1b758e9 on 2026-11-12: W1-T11168 is still
-    queued (attempts 0), with no PR and no merge sha. Its only origin/main commits are fee3e5ef2c (#16368,
-    filing) and e9df4405ca (#17755, status reconcile). No branch run-W1-T11168-* exists on origin. The
-    "do not build in parallel" caution above is now moot for W1-T11169, which is already merged; it only
-    matters for whoever builds W1-T11168, who must start from main with W1-T11169's edit in
-    src/lib/sweep.ts. Found by git log and git ls-remote only.
-    PRs naming W1-T11169, found by git log origin/main --grep and git ls-remote --heads, not by the
-    GitHub PR listing (the deny-floor 180 s cadence refused it): merged #16369 (filing), #17367
-    (implementation, merge sha 11e00baba2), #17355, #17425, #17426 (ratifications), #17755 (status
-    reconcile). Remote heads run-W1-T11169-1794089750259 and run-W1-T11169-1794120655199 remain. Whether
-    any PR is still open was not checked, because the open-PR list was unavailable.
+    build-order check W1-T11168 at origin/main 7620ba9a37 on 2026-11-29. GitHub reports that #18281
+    merged into main on 2026-11-13 at 15:38:55 UTC as 8c6797e67da1f6a9e3c3020ee6e951fe9dc14db4.
+    Its head ref and Remudero-Task trailer both identify W1-T11168, and the merge SHA is an ancestor
+    of origin/main. W1-T11169 had already merged on 2026-11-08 as #17367
+    (11e00baba2eed3e7bb9692603514df801aee4746). Both edits to src/lib/sweep.ts are on main.
+    PRs naming W1-T11169 as of 2026-11-29. GitHub's title and body search and a paginated scan of
+    merged PR records created since before the task was filed on 2026-11-03 found the same 14 matches
+    across titles, bodies (including Remudero-Task trailers), and head refs. The merged PRs are
+    #16368, #16369, #17355, #17367 (implementation), #17373, #17425, #17426, #17446, #17476,
+    #17755, #18093, #18108, #18148, and #18177. The full listing of 18 open PRs had no match in
+    any of those fields. #16369 (filing) and #17367 (implementation) served as positive controls.
     checkpoint verification: run at exact head 860fd523fd40830575fe787d8b6aa6af39c7e333 (branch
     run-W1-T11169-1794120655199, detached checkout, 2026-11-12). Seed test a-dead-daemons-fix-seed-stays-settled-across-later-boots:
     PASS (4 tests, 0 fail). Seed test a-started-fix-seed-is-reconciled-after-a-clean-boot: PASS (11 tests, 0 fail).
@@ -105,5 +105,3 @@
     this branch. The W1-T11712 shard is on origin/main already (#18093, same file name).
     Remaining after 2f59eaea3: no review fixes are owed and no build step remains. The branch's content landed
     as #17355 (ratification :1, merged, found by git log origin/main --grep); W1-T11169 is status merged.
-    Whether a PR is still open for the run-APPROVE branch was not checked, because the GitHub listing was
-    unavailable; its content is on main, so an open one would be redundant and can be closed.
