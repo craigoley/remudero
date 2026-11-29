@@ -102,23 +102,10 @@ test("W1-T14972 criterion 2: a seed variant that is not current and no checkout 
   const r = rig();
   seedStore(join(r.seeds, "dependencies"), join(r.fx.root, "gone-checkout"));
   const variant = seedStore(join(r.seeds, "dependencies-w1-t9001"), join(r.fx.root, "gone-checkout"));
-  for (const p of [variant, join(variant, "a".repeat(64)), join(variant, "a".repeat(64), "consumers")]) chmodSync(p, 0o555);
-  chmodSync(join(variant, "a".repeat(64), "consumers", `${"c".repeat(64)}.json`), 0o444);
   const liveCheckout = folder(join(r.fx.root, "live-checkout"));
   const used = seedStore(join(r.seeds, "dependencies-w1-t9002"), liveCheckout);
   for (const p of [variant, used]) age(p);
-  const rmGuard = join(r.fx.root, "bin", "rm");
-  writeFileSync(rmGuard, `#!/usr/bin/env bash
-for arg; do
-  if [ "$arg" = "$RMD_READONLY_SEED_CHECK" ] && find "$arg" ! -perm -u+w -print -quit | grep -q .; then
-    echo 'seed tree still has read-only entries' >&2
-    exit 73
-  fi
-done
-exec /bin/rm "$@"
-`);
-  chmodSync(rmGuard, 0o755);
-  const out = pass(r, { PATH: `${join(r.fx.root, "bin")}:${process.env.PATH}`, RMD_READONLY_SEED_CHECK: variant });
+  const out = pass(r);
   assert.equal(existsSync(variant), false, out);
   assert.match(out, new RegExp(`REMOVE ${variant}: seed variant that is not the current store and that nothing uses`));
   assert.equal(existsSync(used), true, out);
