@@ -160,3 +160,19 @@ test("W1-T14842 criterion 4: rmd decisions triage-scores prints each candidate's
   assert.equal(out.length, 1);
   assert.match(out[0]!, /^fixture-triage docs_only right=1 wrong=0 abstained=0 rejected=0 unreadable=0 brier=\d\.\d{4} logloss=\d\.\d{4}$/);
 });
+
+test("triage-scores reports invalid flags and an unwired scorer", async () => {
+  const errors: string[] = [];
+  const ask = async () => { throw new Error("nothing is asked"); };
+  const invalidFlag = await decisionsCommand(["triage-scores", "--unexpected"], ask,
+    { repoRoot: REPO_ROOT, out: () => {}, err: (line) => errors.push(line) });
+  assert.equal(invalidFlag, 2);
+  assert.match(errors[0]!, /unexpected argument.*--unexpected/);
+  assert.match(errors[0]!, /usage: rmd decisions triage-scores/);
+
+  errors.length = 0;
+  const unwired = await decisionsCommand(["triage-scores"], ask,
+    { repoRoot: REPO_ROOT, out: () => {}, err: (line) => errors.push(line) });
+  assert.equal(unwired, 2);
+  assert.deepEqual(errors, ["rmd decisions triage-scores: this build has no triage scorer wired"]);
+});
