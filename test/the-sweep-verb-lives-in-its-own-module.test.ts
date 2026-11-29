@@ -18,7 +18,7 @@ import type { SweepCommandHost } from "#src/cli/commands/sweep.js";
 // Avoid the argv module's checkout discovery: these fixtures do not need a git executable.
 const savedArgv = [...process.argv];
 process.argv.push("--repo-root", REPO_ROOT);
-const { buildSweepEffects, buildSweepHook, sweepCommand, INBOX_DRAFT_BATCH_MIN_GAP_MS } =
+const { buildSweepEffects, buildSweepHook, sweepCommand, INBOX_DRAFT_BATCH_MIN_GAP_MS, INBOX_DRAFT_BATCH_START_FILE } =
   await import("#src/cli/commands/sweep.js");
 const { buildSweepLightHook: buildSweepLightHookFromEntrypoint,
   buildSweepEffects: buildSweepEffectsFromEntrypoint } = await import("#src/run-task.js");
@@ -380,4 +380,27 @@ test("2026-11-29: a full pass settles while its draft batch runs, and starts the
   await hook();
   assert.equal(batches.length, 2, "once the batch has ended and the gap has passed, the next pass starts one");
   batches[1]!.settle();
+});
+
+test("2026-11-29: a restarted daemon keeps the gap since the last draft batch start", async (t) => {
+  const f = sweepFixture(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-29T17:00:00.000Z") });
+  let batches = 0;
+  (f.host as unknown as { buildInboxDraftHook: unknown }).buildInboxDraftHook = () => async () => { batches++; };
+  const boot = () => buildSweepHook(f.host, "acme", "fixture", f.config, f.ledgerPath, "DETACH", f.plan,
+    f.log, undefined, {} as GitHub, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    async () => ({ openPrError: "snapshot unavailable" }) as never);
+  await boot()();
+  await new Promise((done) => setImmediate(done));
+  assert.equal(batches, 1, "positive control: the first boot's first pass starts a batch");
+  t.mock.timers.tick(10 * 60_000);
+  await boot()();
+  assert.equal(batches, 1, "a daemon restarted 10 minutes later starts none, so a restart does not reset the pace");
+  t.mock.timers.tick(INBOX_DRAFT_BATCH_MIN_GAP_MS - 10 * 60_000);
+  await boot()();
+  assert.equal(batches, 2, "once the gap has passed, a restarted daemon's pass starts one");
+  writeFileSync(join(f.config.root, "state", INBOX_DRAFT_BATCH_START_FILE), "{ torn");
+  await boot()();
+  assert.equal(batches, 3, "an unreadable start reads as a first boot");
 });

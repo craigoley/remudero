@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { writeAtomic } from "../../lib/fs-race-safe.js";
 import { loadConfig, type Config } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { settleReaderAgreement } from "../../lib/sweep.js";
@@ -935,6 +937,20 @@ export function sweepCreditCandidates(
  *  24 to 29 batches a day, one per slow pass; 50 minutes, at most 28.8 a day, keeps that rate once passes are short. */
 export const INBOX_DRAFT_BATCH_MIN_GAP_MS = 50 * 60_000;
 
+/** The last draft batch start, kept in the state directory so the gap holds across a restart: daemons lived a median
+ *  50.5 minutes (run-task.ts's measured lifetime), so an in-memory start would let nearly every boot start a batch. */
+export const INBOX_DRAFT_BATCH_START_FILE = "inbox-draft-batch-start.json";
+
+/** The stored start, or none when the file is absent, unreadable or names a time after `nowMs`. */
+export function readInboxDraftBatchStartMs(path: string, nowMs: number): number | undefined {
+  try {
+    const startedAtMs = (JSON.parse(readFileSync(path, "utf8")) as { startedAtMs?: unknown }).startedAtMs;
+    return typeof startedAtMs === "number" && Number.isFinite(startedAtMs) && startedAtMs <= nowMs ? startedAtMs : undefined;
+  } catch {
+    return undefined; // deliberate: no readable start is a first boot, so the first full pass may start a batch
+  }
+}
+
 /**
  * The daemon's per-iteration sweep hook (acceptance 4: the SAME runSweep the CLI
  * uses). Best-effort by the DaemonDeps.sweep contract — swallows its own errors so
@@ -1062,7 +1078,8 @@ export function buildSweepHook(
   // backlog of 29-51 due proposals made every pass draft 3 by model call before it settled, about 10 of its 14 minutes.
   // Batch starts stay paced as the slow passes paced them, so settling sooner does not raise model spend.
   let draftRunning: Promise<void> | undefined;
-  let draftStartedAtMs: number | undefined;
+  const draftStartPath = join(config.root, "state", INBOX_DRAFT_BATCH_START_FILE);
+  let draftStartedAtMs = readInboxDraftBatchStartMs(draftStartPath, systemClock.now());
   const planFilingFileCache = createPlanFilingFileCache();
   const reportPlanFilingClassification = createPlanFilingClassificationTelemetry(log);
   // W1-T4476 design (i): loaded ONCE, at daemon-start construction time — the same lifetime as
@@ -1315,6 +1332,11 @@ export function buildSweepHook(
       const passEndMs = systemClock.now();
       if (!draftRunning && (draftStartedAtMs === undefined || passEndMs - draftStartedAtMs >= INBOX_DRAFT_BATCH_MIN_GAP_MS)) {
         draftStartedAtMs = passEndMs;
+        try {
+          writeAtomic(draftStartPath, JSON.stringify({ startedAtMs: passEndMs }) + "\n");
+        } catch {
+          // deliberate: a lost write costs one early batch after the next restart, never a skipped one
+        }
         draftRunning = (async () => draftHook(tickRead))()
           .catch((e: unknown) => log("inbox.draft_rung.error", { error: String((e as Error)?.message ?? e) }))
           .finally(() => { draftRunning = undefined; });
