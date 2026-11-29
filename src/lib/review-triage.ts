@@ -290,7 +290,11 @@ export async function printedReviewTriageScores(stateDir: string): Promise<strin
 /** Every ledger row the scorer reads: triage answers and the review rows that settle needs_human. */
 export async function readReviewTriageLines(stateDir: string): Promise<Record<string, unknown>[]> {
   const lines: Record<string, unknown>[] = [];
-  for await (const line of openLedgerUnion(stateDir, { dedupe: false })) {
+  // Keep the history-wide score, but let the union reader skip every unrelated ledger step.
+  // These are the only records consumed below: triage answers and review outcomes for a head.
+  for await (const line of openLedgerUnion(stateDir, {
+    step: [DECISION_ANSWERED_STEP, REVIEW_POSTED_STEP, "review.cannot_evaluate_escalated"], dedupe: false,
+  })) {
     if (line.step === DECISION_ANSWERED_STEP ? line.role === REVIEW_TRIAGE_ROLE
       : typeof line.head_sha === "string" && (line.step === REVIEW_POSTED_STEP || ESCALATED_STEP.test(String(line.step))))
       lines.push(line);
