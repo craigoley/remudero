@@ -5074,6 +5074,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           if (reviewRun === undefined) return false;
           log(FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, { pr_number: pr.prNumber, head: pr.headSha, head_sha: pr.headSha,
             review_run: reviewRun, ...(evidence.codeqlDedupeKey === undefined ? {} : { dedupe_key: evidence.codeqlDedupeKey }) });
+          control?.onReviewDeferred?.();
           return true;
         };
         // Keep active reviews clear of registered worktree recovery as well as the fix round.
@@ -21928,7 +21929,12 @@ export type DetachedActionKind = "fix-dispatch" | "retro" | "auto-triage" | "ci-
   | "light-pass-action" | "plan-task-move";
 export type DetachedFixPhase = "admission" | "worker" | "ci-wait";
 export type DetachedFixPhaseObserver = (phase: DetachedFixPhase, wait?: { sinceMs: number; attempts: number }) => void;
-export interface DetachedFixControl { signal: AbortSignal; admissionSinceMs?: number; onBranchClaim?: () => void }
+export interface DetachedFixControl {
+  signal: AbortSignal;
+  admissionSinceMs?: number;
+  onBranchClaim?: () => void;
+  onReviewDeferred?: () => void;
+}
 interface DetachedFixClaim {
   fixKey: string; release: () => void; abandon: AbortController; control: DetachedFixControl;
   run: <T>(fn: () => T | Promise<T>) => Promise<T>;
@@ -30455,12 +30461,14 @@ async function runSweepPinned(
                 standDownReason = conflictedFixClaim.reason;
                 break;
               }
-              // W1-T11170: an owned head's worker round is recorded before it starts, and comments after it lands.
+              // W1-T11170: an owned head's worker round is recorded for the progress judge and comments after it lands.
               const ownedDispatch = (onPhase?: DetachedFixPhaseObserver, control?: DetachedFixControl, carried?: FixDispatchEvidence) => async () => {
                 const decided = decideReviewInFlight(pr, carried ?? conflictedEvidence, deps.ledgerPath);
                 if (!ownedRound) return deps.dispatchFix(pr, decided, onPhase, control);
-                // Record the attempt at the branch claim so a review that arrives during preparation spends no round.
+                // A review can defer preparation before the branch claim. Other preparation failures still count
+                // as attempts the progress judge needs to see, including a dispatch that rejects before the claim.
                 let recorded = false;
+                let deferredForReview = false;
                 const recordRound = () => {
                   recorded = true;
                   appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: OWNED_CONFLICT_ROUND_STEP,
@@ -30469,9 +30477,16 @@ async function runSweepPinned(
                     paths: (pr.mergeConflict?.files ?? []).map((f) => f.path),
                     ...(ownedRound.ownership ? { ownership: ownedRound.ownership } : {}) });
                 };
-                const outcome = await deps.dispatchFix(pr, decided, onPhase,
-                  { ...(control ?? conflictedFixClaim.control), onBranchClaim: recordRound });
-                if (!recorded && dispatchFixSpent(outcome)) recordRound();
+                let outcome: FixDispatchOutcome;
+                try {
+                  outcome = await deps.dispatchFix(pr, decided, onPhase, {
+                    ...(control ?? conflictedFixClaim.control),
+                    onBranchClaim: recordRound,
+                    onReviewDeferred: () => { deferredForReview = true; },
+                  });
+                } finally {
+                  if (!recorded && !deferredForReview) recordRound();
+                }
                 // A session branch is commented on only once the round's merge commit landed (the push's own row).
                 const landed = ownedRound.kind === "session"
                   ? readLedger(deps.ledgerPath).findLast((row) => row.step === OWNED_SESSION_PUSH_STEP &&
