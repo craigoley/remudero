@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { dirname } from "node:path";
 
 import type { Clock } from "./clock.js";
 import { loadConfig, type Config } from "./config.js";
@@ -87,6 +88,16 @@ export interface DecisionAnsweredRow {
   /** W1-T12417: the judged head and pull request of a judge's shadow request, so W1-T12425's outcome rows join it. */
   head_sha?: string;
   pr_url?: string;
+  /** W1-T14842: a review triage's pull request changes at {@link DecisionAnsweredRow.head_sha}, so its answers are scored. */
+  pr_changes?: PullRequestChanges;
+}
+
+/** W1-T14842: the changed paths (path, added, deleted; the first ones when there are many) and the totals of one head. */
+export interface PullRequestChanges {
+  files: Array<[string, number, number]>;
+  file_count: number;
+  added_lines: number;
+  deleted_lines: number;
 }
 
 type Checked<T> = { ok: true; value: T } | { ok: false; reason: string };
@@ -342,6 +353,8 @@ export async function askDecisionModel(config: Config, request: {
   fetchImpl?: typeof fetch; clock?: Pick<Clock, "now" | "iso">; requestTimeoutMs?: number; signal?: AbortSignal;
   /** W1-T12417: a judge's shadow passes the head it judged and, where there is one, the pull request. */
   headSha?: string; prUrl?: string;
+  /** W1-T14842: a review triage's pull request changes, recorded with the head. */
+  prChanges?: PullRequestChanges;
 }): Promise<DecisionAnsweredRow> {
   const { candidate } = request;
   const input = typeof request.input === "string" ? request.input : "";
@@ -352,6 +365,7 @@ export async function askDecisionModel(config: Config, request: {
     question_count: Array.isArray(request.questions) ? request.questions.length : 0, answers: [],
     ...(nonEmpty(request.headSha) ? { head_sha: request.headSha } : {}),
     ...(nonEmpty(request.headSha) && nonEmpty(request.prUrl) ? { pr_url: request.prUrl } : {}),
+    ...(nonEmpty(request.headSha) && request.prChanges ? { pr_changes: request.prChanges } : {}),
   };
   const finish = (patch: Partial<DecisionAnsweredRow>): DecisionAnsweredRow => {
     Object.assign(row, patch);
@@ -382,6 +396,7 @@ export async function askDecisionModel(config: Config, request: {
 }
 
 const PROBE_USAGE = "usage: rmd decisions probe --candidate <name> --input-file <file> --questions-file <file> [--role <role>]";
+const TRIAGE_SCORES_USAGE = "usage: rmd decisions triage-scores";
 
 /**
  * Criterion 8: `rmd decisions probe` sends one question set about one input to one named candidate
@@ -390,11 +405,27 @@ const PROBE_USAGE = "usage: rmd decisions probe --candidate <name> --input-file 
 export async function decisionsCommand(
   rest: string[],
   ask: (config: Config, request: Parameters<typeof askDecisionModel>[1]) => Promise<DecisionAnsweredRow>,
-  host: { repoRoot: string; config?: () => Config; out?: (line: string) => void; err?: (line: string) => void },
+  host: { repoRoot: string; config?: () => Config; out?: (line: string) => void; err?: (line: string) => void;
+    /** W1-T14842: the printed triage scores of the ledger in a state dir. Passed in, because review-triage.ts
+     *  imports this module and a static import back would make an import ring. */
+    reviewTriageScores?: (stateDir: string) => Promise<string[]> },
 ): Promise<number> {
   const out = host.out ?? ((line: string) => process.stdout.write(`${line}\n`));
   const log = host.err ?? ((line: string) => process.stderr.write(`${line}\n`));
   const flags = rest.slice(1);
+  if (rest[0] === "triage-scores") {
+    const badFlag = unknownArgError("decisions triage-scores", flags, []);
+    if (badFlag) {
+      log(`${badFlag}\n${TRIAGE_SCORES_USAGE}`);
+      return 2;
+    }
+    if (!host.reviewTriageScores) {
+      log("rmd decisions triage-scores: this build has no triage scorer wired");
+      return 2;
+    }
+    for (const line of await host.reviewTriageScores(dirname(ledgerPathFor((host.config ?? loadConfig)())))) out(line);
+    return 0;
+  }
   const bad = rest[0] === "probe" ? unknownArgError("decisions probe", flags, ["--candidate", "--input-file", "--questions-file", "--role"]) : `rmd decisions: unknown subcommand ${JSON.stringify(rest[0] ?? "")}`;
   const flag = (name: string): string | undefined => {
     const at = flags.indexOf(name);
