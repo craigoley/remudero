@@ -1,0 +1,181 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import type { Config } from "#src/lib/config.js";
+import * as sweep from "#src/lib/sweep.js";
+import type { OpenPrView, SweepDeps } from "#src/lib/sweep.js";
+import { buildFixRungDispatchArgs, runFixRung } from "#test/helpers/run-task-test.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+
+const taskId = "W1-T15286";
+const prNumber = 15286;
+const prUrl = `https://github.com/o/r/pull/${prNumber}`;
+const branch = `run-${taskId}-1795967766352`;
+const conflict = { files: [{ path: "src/example.ts", oursDeleted: 0, theirsDeleted: 0 }], oursLog: "ours", theirsLog: "theirs" };
+
+function fixture(t: TestContext) {
+  const { dir } = ownedFixtureDir(t, "fix-ci-handoff");
+  const checkout = join(dir, "checkout");
+  mkdirSync(checkout);
+  const git = (args: string[]) => execFileSync("git", args, { cwd: checkout, encoding: "utf8" }).trim();
+  git(["init", "-q"]);
+  const commit = (message: string) => git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+    "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-qm", message]);
+  commit("initial");
+  const initialHead = git(["rev-parse", "HEAD"]);
+  commit("fixed");
+  const pushedHead = git(["rev-parse", "HEAD"]);
+  git(["checkout", "-q", "--detach", initialHead]);
+  const rows: Record<string, unknown>[] = [];
+  const ledgerPath = join(dir, "ledger.ndjson");
+  const log = (step: string, fields?: Record<string, unknown>) =>
+    void rows.push({ step, task_id: taskId, run_id: "fix-child", ts: new Date().toISOString(), ...fields });
+  const view = (headSha: string, checksState: OpenPrView["checksState"]): OpenPrView => ({
+    prNumber, prUrl, taskId, headSha, headRefName: branch, checksState, reviewState: "none",
+    unmetCriteria: [], priorStrikes: 0, mergeState: "clean", autoMergeArmed: false, lastActivityAt: new Date().toISOString(),
+  });
+  const mounts = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 };
+  const args = (head: string, worktreePath: string) => buildFixRungDispatchArgs({
+    task: { id: taskId, title: "fix child CI handoff" }, runId: "fix-child", prUrl, branch, worktreePath, mount: mounts,
+    config: { root: dir } as Config, budgetUsd: 5, strikeCap: 3, settingsFile: join(dir, "settings.json"),
+    evidence: { unmetCriteria: [], ...(head === initialHead ? { mergeConflict: conflict } : {}) },
+    pr: { headSha: head }, reviewBase: { owner: "o", repo: "r", headCheckoutDir: worktreePath, reviewerMount: mounts },
+  });
+  let spawns = 0, pushes = 0, polls = 0, reviews = 0;
+  const minedHeads: Array<string | undefined> = [];
+  const rungDeps: Parameters<typeof runFixRung>[0]["deps"] = {
+    fixProgressJudge: async () => ({ verdict: "continue", reason: "permit the fixture round" }),
+    spawn: async () => {
+      spawns++;
+      git(["checkout", "-q", "--detach", pushedHead]);
+      return {
+        sessionId: "session", costUsd: 0, numTurns: 1, text: "REPORT\nfixed\nFIX_OUTCOME: FIXED\nPR_URL: (unchanged)",
+        blocks: [], stderr: "", subtype: "success", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],
+        model: "default", effort: "default", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
+        modelUsage: {}, compactionEvents: [], qualitySuspect: false,
+      };
+    },
+    push: () => { pushes++; return { fixRoundPushedHead: pushedHead }; },
+    readRemoteBranchHead: async () => pushedHead,
+    readHeadShaForProvenance: () => pushedHead,
+    waitForCiGreen: async () => { polls++; assert.fail("a child with a landed head should hand off without polling"); },
+    fetchPrBody: async () => "Current PR body",
+    runReview: async (input) => {
+      reviews++;
+      assert.equal(input.prUrl, prUrl);
+      assert.equal(input.task.id, taskId);
+      assert.equal(input.report, "Current PR body");
+      assert.match(input.implementationReport ?? "", /FIX_OUTCOME: FIXED/);
+      return { ...args(pushedHead, checkout).initialReview, state: "success", headSha: pushedHead };
+    },
+    issues: { listOpen: () => [], create: () => assert.fail("unexpected escalation"), comment: () => {}, closeWithComment: () => {} },
+    ledgerPath, ledgerLines: () => rows, log, say: () => {}, account: (result) => result,
+    readLiveState: async () => ({ ok: true, state: "OPEN" }),
+  };
+  const handOff = async () => {
+    const pr = view(initialHead, "red");
+    await sweep.runFixDispatchChild({ envelope: sweep.buildFixDispatchEnvelope(pr, { unmetCriteria: [], mergeConflict: conflict }, {
+      decidedAtMs: Date.now(), fixKey: `${taskId}@${initialHead}`,
+    }) }, {
+      readLivePr: async () => ({ state: "OPEN", headSha: initialHead }),
+      readTask: () => ({ found: true, retired: false, merged: false }), hold: () => undefined,
+      claimFixAdmission: () => ({ admitted: true }), log,
+      dispatcher: () => ({
+        dispatchFix: async (_pr, _evidence, _onPhase, control) => {
+          const outcome = await runFixRung({ ...args(initialHead, checkout),
+            handOffCiWait: control?.handOffCiWait, deps: rungDeps });
+          assert.equal(outcome.outcome, "handed_off");
+          return true;
+        },
+      }),
+    });
+  };
+  const pass = async (pr: OpenPrView, runId: string) => {
+    const deps: SweepDeps = {
+      runId, ledgerPath, readLedger: () => [...rows], appendLine: (_path, row) => log(row.step, row),
+      arm: () => {}, close: () => {}, escalate: () => {},
+      dispatchFix: async (candidate, evidence) => {
+        assert.ok(evidence.resumeCi);
+        assert.equal(sweep.consumeFixCiHandoff(candidate, evidence.resumeCi, rows, log), true);
+        const red = candidate.checksState === "red";
+        const outcome = await runFixRung({ ...args(candidate.headSha, checkout), resumeCi: evidence.resumeCi, deps: red ? {
+          ...rungDeps,
+          fetchCiFailures: async (_prUrl, sha) => {
+            minedHeads.push(sha);
+            return [{ name: "ci-gate", logTail: "required check failed" }];
+          },
+          readLiveState: async () => ({ ok: true, state: "CLOSED" }),
+        } : rungDeps });
+        assert.equal(outcome.outcome, red ? "stood_down" : "fixed");
+        return true;
+      },
+    };
+    return sweep.runSweep([pr], deps);
+  };
+  return { handOff, pass, view, rows, log, initialHead, pushedHead, minedHeads, counts: () => ({ spawns, pushes, polls, reviews }) };
+}
+
+test("test/fix-lane/a-fix-child-waiting-on-ci-exits-and-its-round-resumes-when-ci-settles.test.ts: the pushed child hands off without polling", async (t) => {
+  const f = fixture(t);
+  await f.handOff();
+  assert.deepEqual(f.counts(), { spawns: 1, pushes: 1, polls: 0, reviews: 0 });
+  const rows = f.rows.filter(row => row.step === "fix.ci_wait_handoff");
+  assert.equal(rows.length, 1);
+  assert.deepEqual([rows[0]!.task_id, rows[0]!.pr_number, rows[0]!.pr_url, rows[0]!.head_sha],
+    [taskId, prNumber, prUrl, f.pushedHead]);
+});
+
+test("W1-T15286 criterion 2: the sweep continues the recorded round when that head settles", async (t) => {
+  const f = fixture(t);
+  await f.handOff();
+  await f.pass(f.view(f.pushedHead, "pending"), "pending");
+  await f.pass({ ...f.view(f.pushedHead, "red"), pendingRequiredChecks: ["ci-gate"] }, "early-red");
+  assert.equal(f.rows.filter(row => row.step === "fix.live_round_resumed").length, 0);
+  await f.pass(f.view(f.pushedHead, "green"), "settled");
+  const handed = f.rows.find(row => row.step === "fix.ci_wait_handoff");
+  const resumed = f.rows.find(row => row.step === "fix.live_round_resumed");
+  assert.ok(handed && resumed);
+  for (const field of ["round_id", "task_id", "pr_number", "pr_url", "head_sha"]) {
+    assert.equal(resumed[field], handed[field], field);
+  }
+  assert.deepEqual(f.counts(), { spawns: 1, pushes: 1, polls: 0, reviews: 1 });
+  const moved = fixture(t);
+  await moved.handOff();
+  await moved.pass(moved.view("b2".repeat(20), "green"), "moved");
+  assert.equal(moved.rows.some(row => row.step === "fix.live_round_resumed"), false);
+  assert.equal(moved.counts().reviews, 0);
+
+  const red = fixture(t);
+  await red.handOff();
+  await red.pass(red.view(red.pushedHead, "red"), "settled-red");
+  assert.deepEqual(red.minedHeads, [red.pushedHead]);
+  assert.equal(red.rows.find(row => row.step === "fix.live_round_resumed")?.ci, "red");
+  assert.deepEqual(red.counts(), { spawns: 1, pushes: 1, polls: 0, reviews: 0 });
+});
+
+test("W1-T15286 invariant one-round-per-head: a live sibling holds the task and two later passes resume only once", async (t) => {
+  const f = fixture(t);
+  await f.handOff();
+  let settle!: () => void;
+  const settled = new Promise<void>(resolve => { settle = resolve; });
+  const registration = sweep.adoptChildWork({
+    runId: "live-fix-sibling", taskId, settled,
+    work: { kind: "fix-dispatch", prNumber: prNumber + 1, headSha: f.initialHead, fixKey: `${taskId}@${f.initialHead}` },
+  }, f.log);
+  try {
+    await f.pass(f.view(f.pushedHead, "green"), "live-sibling");
+    assert.equal(f.counts().reviews, 0);
+  } finally {
+    settle();
+    await registration;
+  }
+  await Promise.all([
+    f.pass(f.view(f.pushedHead, "green"), "concurrent-pass-one"),
+    f.pass(f.view(f.pushedHead, "green"), "concurrent-pass-two"),
+  ]);
+  await f.pass(f.view(f.pushedHead, "green"), "later-pass");
+  assert.equal(f.rows.filter(row => row.step === "fix.live_round_resumed").length, 1);
+  assert.deepEqual(f.counts(), { spawns: 1, pushes: 1, polls: 0, reviews: 1 });
+});

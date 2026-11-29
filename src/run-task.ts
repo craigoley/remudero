@@ -15,6 +15,7 @@ import {
   fixCommand as fixCommandFromModule,
   fixCommandHelpers,
   type FixCommandHost,
+  type FixRungOptions,
   type ReachableRemedyFileInput,
   DEFAULT_FIX_RETRIGGER_CAP,
   type FixRoundLanding,
@@ -9106,13 +9107,15 @@ export function formerBoundStandIn(reached: () => boolean,
   return fixCommandHelpers(fixCommandHost()).formerBoundStandIn(reached, log, say);
 }
 
-export async function runFixRung(opts: Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
-  pendingAnswer?: OpenPrView["pendingAnswer"];
-  /** W1-T10339: digest of the PR body a TASKLESS PR was dispatched on — an input every stand-down records. */
-  prBodySha256?: string;
-}): ReturnType<RunTaskCommandHost["runFixRung"]> {
+export async function runFixRung(opts: FixRungOptions): ReturnType<RunTaskCommandHost["runFixRung"]> {
   const options = asyncFixRungOptions(opts, hostWorktreeGitAsync);
-  return runFixRungFromModule(options, fixCommandHost());
+  return runFixRungFromModule({ ...options, readCiWaitTranscript: opts.readCiWaitTranscript ?? (async ({ runId, rung }) => {
+    if (!/^[\w-]+$/.test(runId) || !/^fix-\d+-\d+$/.test(rung)) throw new Error("invalid archived fix transcript identity");
+    const saved = await readFileAsync(transcriptPathFor(opts.config.root, opts.taskId, runId, rung), "utf8");
+    const headerEnd = saved.indexOf("\n---\n");
+    if (!saved.startsWith("---\n") || headerEnd === -1) throw new Error("invalid archived fix transcript header");
+    return saved.slice(headerEnd + "\n---\n".length).trimStart();
+  }) }, fixCommandHost());
 }
 
 function asyncFixRungOptions(opts: Parameters<RunTaskCommandHost["runFixRung"]>[0], git: typeof hostWorktreeGitAsync) {
