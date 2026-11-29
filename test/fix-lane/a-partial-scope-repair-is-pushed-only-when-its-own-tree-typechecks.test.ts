@@ -6,11 +6,13 @@ import { test, type TestContext } from "node:test";
 
 import type { Config } from "#src/lib/config.js";
 import { buildFixProgressInput } from "#src/lib/fix-progress-judge.js";
+import type { MergedTypecheckPorts } from "#src/lib/merge-probe.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { runFixRung } from "#test/helpers/run-task-test.js";
 
 type Run = Parameters<typeof runFixRung>[0];
+type RunWithTypecheckPort = Run & { partialRepairTypecheck: MergedTypecheckPorts };
 const taskId = "W1-T14818";
 const branch = "run-W1-T14818-1795370113977";
 const declared = "src/declared.ts";
@@ -20,6 +22,8 @@ const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 
 async function runRepair(t: TestContext, problem: "changed-type" | "missing-file" | "none") {
   const repo = gitRepo({ scope: t });
   const remote = gitRepo({ bare: true, scope: t });
+  repo.git("config", "user.name", "Fixture");
+  repo.git("config", "user.email", "fixture@example.invalid");
   mkdirSync(join(repo.dir, "src"));
   const write = (path: string, text: string) => writeFileSync(join(repo.dir, path), text);
   write(".gitignore", "node_modules\n");
@@ -46,9 +50,14 @@ async function runRepair(t: TestContext, problem: "changed-type" | "missing-file
       reason: "red", proof_exec: "not_executable" }], summary: "red", headSha: start, reviewerOutcome: "failure",
     capped: false, floorDegraded: false, keywordOnly: false, planOnly: false, testTheater: false,
   } satisfies Run["initialReview"];
-  await runFixRung({
-    taskId, runId: "partial-typecheck-fixture", task: { id: taskId, title: "fix declared surface", files: [declared] },
+  const options: RunWithTypecheckPort = {
+    taskId, runId: "partial-typecheck-fixture", task: { id: taskId, title: "fix declared surface", files: [declared, refused] },
     prUrl: "https://github.com/acme/remudero/pull/7", branch, worktreePath: repo.dir, initialSessionId: "initial", mount,
+    partialRepairTypecheck: { typecheck: async () => problem === "none"
+      ? { status: 0, output: "", timedOut: false }
+      : { status: 1, output: problem === "changed-type"
+        ? "src/declared.ts(2,7): error TS2322: Type 'string' is not assignable to type 'number'."
+        : "src/declared.ts(1,24): error TS2307: Cannot find module '#src/refused.js'.", timedOut: false } },
     settingsFile: join(repo.dir, "settings.json"), config: { root: repo.dir, workerProviders: { harnessCommitsFix: true } } as Config,
     budgetUsd: 10, strikeCap: 1, initialReview: review, guardRoundHead: true,
     reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: mount },
@@ -86,7 +95,8 @@ async function runRepair(t: TestContext, problem: "changed-type" | "missing-file
       log: (step, fields) => { rows.push({ step, task_id: taskId, pr_number: 7, ...fields }); },
       say: () => {}, account: (worker) => worker,
     },
-  });
+  };
+  await runFixRung(options);
   return { pushes, rows, start, head: remote.git("rev-parse", "refs/heads/" + branch) };
 }
 

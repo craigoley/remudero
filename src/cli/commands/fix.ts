@@ -12,7 +12,7 @@ import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFi
 import { assessRefreshClearance, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
 import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead } from "../../lib/fix-round-base.js";
-import { typecheckPartialRepair, type PartialRepairTypecheck } from "../../lib/merge-probe.js";
+import { typecheckPartialRepair, type PartialRepairTypecheck, type MergedTypecheckPorts } from "../../lib/merge-probe.js";
 import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
 import { readFixScopeHistory } from "../../lib/fix-scope-history.js";
 import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFields, fixRungInputsUnchanged, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, requeuedCheckKeysFromLedger, type JobRequeueOutcome } from "../../lib/sweep.js";
@@ -1843,6 +1843,7 @@ const isWorkflowPath = (path: string): boolean => path.startsWith(".github/workf
 async function commitPartialScopeRepair(
   worktree: string, base: string, expectedBranch: string | undefined, scopePaths: readonly string[],
   commit: (branch: string) => string | undefined,
+  typecheckPorts: MergedTypecheckPorts = {},
 ): Promise<{ head?: string; blocked: string[]; typecheck?: PartialRepairTypecheck } | undefined> {
   const git = (args: string[]) => hostWorktreeGitAsync(worktree, args, {
     maxBuffer: 1 << 26, env: { GIT_OPTIONAL_LOCKS: "0", GIT_LITERAL_PATHSPECS: "1" },
@@ -1875,15 +1876,17 @@ async function commitPartialScopeRepair(
         const added = commandVerbsAddedByDiff(await git(["show", `${base}:${registry}`]), await git(["show", `${candidate}:${registry}`]));
         if (added?.length !== 0) blocked.push(registry);
       }
-      let tree = (await git(["rev-parse", `${candidate}^{tree}`])).trim();
+      const candidateTree = (await git(["rev-parse", `${candidate}^{tree}`])).trim();
+      let tree = candidateTree;
       if (blocked.length > 0) {
         await git(["restore", "--source", base, "--staged", "--", ...blocked]);
         tree = (await git(["write-tree"])).trim();
         if (tree === (await git(["rev-parse", `${base}^{tree}`])).trim()) return { blocked };
       }
-      // The harness can already have left the refused files out of its candidate.
-      const typecheck = await typecheckPartialRepair(worktree, tree);
-      if (typecheck.outcome === "fails") return { blocked: [...new Set([...blocked, ...scopePaths])].sort(), typecheck };
+      // The harness can already have left the refused files out of its candidate. Only a tree
+      // changed by stripping needs a second check; candidate creation already ran the harness gates.
+      const typecheck = tree === candidateTree ? undefined : await typecheckPartialRepair(worktree, tree, typecheckPorts);
+      if (typecheck?.outcome === "fails") return { blocked: [...new Set([...blocked, ...scopePaths])].sort(), typecheck };
       let head = candidate;
       if (blocked.length > 0) {
         const message = (await git(["show", "-s", "--format=%B", candidate])).trimEnd();
@@ -2433,6 +2436,8 @@ export function withoutOpsCatalogSource<T extends object>(task: T): T {
 }
 
 type FixRungOptions = Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
+  /** Test seam for the stripped-tree typecheck; production uses the shared harness implementation. */
+  partialRepairTypecheck?: MergedTypecheckPorts;
   workerProofIo?: Parameters<typeof runWorkerAcceptanceProofs>[1];
   hostedProofReader?: HostedFixProofReader;
   requiredContexts?: Iterable<string>;
@@ -5806,7 +5811,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           const repair = await commitPartialScopeRepair(opts.worktreePath, base, opts.guardRoundHead ? opts.branch : undefined, paths, (branch) => {
             harnessCommit(fixReport, { ...firstOptions, derivedCommit: derivedFirst ?? derivedFixCommit(opts.task.title, opts.prUrl) }, { branch, base });
             return harnessCommittedSha;
-          });
+          }, opts.partialRepairTypecheck);
           if (repair) heldPaths = repair.blocked.filter((path) => !paths.includes(path)).sort();
           if (repair?.typecheck?.outcome === "fails") {
             deps.log("fix.partial_repair_refused", { round_id: roundId, head_sha: priorHeadSha, pr_number: prNumber,
