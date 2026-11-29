@@ -367,19 +367,24 @@ test("2026-11-29: a full pass settles while its draft batch runs, and starts the
   clearTimeout(timer);
   assert.equal(settled, true, "the pass settles without waiting for its draft batch");
   assert.equal(batches.length, 1, "the pass started a batch");
+  t.mock.timers.tick(INBOX_DRAFT_BATCH_MIN_GAP_MS);
   await hook();
-  assert.equal(batches.length, 1, "a pass that ends while the batch runs starts none");
+  assert.equal(batches.length, 1, "a pass that ends while the batch runs starts none, though the gap has passed");
   batches[0]!.fail(new Error("architect lost"));
   await new Promise((done) => setImmediate(done));
   assert.equal(f.logs.find((row) => row.step === "inbox.draft_rung.error")?.error, "architect lost",
     "a batch that throws is logged, never an unhandled rejection");
-  t.mock.timers.tick(INBOX_DRAFT_BATCH_MIN_GAP_MS - 1);
-  await hook();
-  assert.equal(batches.length, 1, "a pass inside the gap since the last start starts none, so spend keeps its pace");
-  t.mock.timers.tick(1);
   await hook();
   assert.equal(batches.length, 2, "once the batch has ended and the gap has passed, the next pass starts one");
   batches[1]!.settle();
+  await new Promise((done) => setImmediate(done));
+  t.mock.timers.tick(INBOX_DRAFT_BATCH_MIN_GAP_MS - 1);
+  await hook();
+  assert.equal(batches.length, 2, "a pass inside the gap since the last start starts none, so spend keeps its pace");
+  t.mock.timers.tick(1);
+  await hook();
+  assert.equal(batches.length, 3, "and the first pass after the gap starts one");
+  batches[2]!.settle();
 });
 
 test("2026-11-29: a restarted daemon keeps the gap since the last draft batch start", async (t) => {

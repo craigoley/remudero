@@ -5845,19 +5845,23 @@ export async function runDaemon(
     if (stopReason === "stopped") {
       if (backgroundSweep) await backgroundSweep;
       // The pump is stopped above, so no new handoff starts; the active one finishes within the review bound.
+      // A full pass leaves its inbox draft batch running past the pass, so a stop waits for it too, within the same bound.
       const [abandonedPass, abandonedReviews] = await Promise.all([
         drainImprovementActionHandoff(improvementActionPumpRef, sweepWallClockBoundMs),
         drainInFlightReviews({ boundMs: sweepWallClockBoundMs }),
+        drainInboxDraftBatches(sweepWallClockBoundMs, () => {}),
       ]);
+      const abandonedDraftBatches = inboxDraftBatchesInFlight();
       if (abandonedPass) {
         // Never a clean settle: the exit row and the summary both name what the bound left running.
         report("improvement.action_handoff_abandoned", { ...abandonedPass, bound_ms: sweepWallClockBoundMs });
         const what = abandonedPass.operation_id === null ? "saved-action queue read" : `handoff ${abandonedPass.operation_id}`;
         stopDetail = [stopDetail, `improvement ${what} still running at the ${sweepWallClockBoundMs} ms stop bound`].filter(Boolean).join("; ");
       }
-      if (abandonedReviews > 0 || abandonedPass) report("daemon.stop_drain.completed", {
+      if (abandonedReviews > 0 || abandonedPass || abandonedDraftBatches > 0) report("daemon.stop_drain.completed", {
         abandoned_in_flight_reviews: abandonedReviews, bound_ms: sweepWallClockBoundMs,
         ...(abandonedPass ? { abandoned_improvement_pass: abandonedPass } : {}),
+        ...(abandonedDraftBatches > 0 ? { abandoned_inbox_draft_batches: abandonedDraftBatches } : {}),
       });
     }
     flushIdleLaneWindow(report);

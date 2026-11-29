@@ -97,6 +97,52 @@ test("a requested restart waits for a detached inbox draft batch to settle", asy
   assert.equal((await daemon).stopReason, "stale");
 });
 
+test("2026-11-29: an operator stop waits for a running inbox draft batch, within its bound", async () => {
+  let finish!: () => void;
+  const batch = trackInboxDraftBatch(() => new Promise<void>((resolve) => { finish = resolve; }));
+  let exited = false;
+  let stopRead!: () => void;
+  const stopSeen = new Promise<void>((resolve) => { stopRead = resolve; });
+  const daemon = runDaemon(planOf(), {
+    ...hostIndependentDaemonDeps(),
+    refreshMerged: () => () => true,
+    runOne: async (id) => okResult(id),
+    sleep: async () => {},
+    checkStop: () => { stopRead(); return "operator stop"; },
+  }, { sweepWallClockBoundMs: 5_000 }).then((summary) => { exited = true; return summary; });
+  try {
+    await within(stopSeen, 5_000);
+    for (let i = 0; i < 20; i++) await flush();
+    assert.equal(exited, false, "the stop is held while the batch drafts");
+  } finally {
+    finish();
+    await batch;
+  }
+  assert.equal((await within(daemon, 5_000) as { stopReason: string }).stopReason, "stopped", "and the daemon stops once it ends");
+  assert.equal(inboxDraftBatchesInFlight(), 0);
+});
+
+test("2026-11-29: a stop whose bound passes names the draft batch it left running", async () => {
+  let finish!: () => void;
+  const batch = trackInboxDraftBatch(() => new Promise<void>((resolve) => { finish = resolve; }));
+  const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
+  try {
+    const summary = await within(runDaemon(planOf(), {
+      ...hostIndependentDaemonDeps(),
+      refreshMerged: () => () => true,
+      runOne: async (id: string) => okResult(id),
+      sleep: async () => {},
+      checkStop: () => "operator stop",
+      log: (step: string, extra: Record<string, unknown> = {}) => lines.push({ step, extra }),
+    } as unknown as DaemonDeps, { sweepWallClockBoundMs: 20 }), 5_000);
+    assert.notEqual(summary, "timed-out", "the bound releases the stop");
+    assert.equal(lines.find((l) => l.step === "daemon.stop_drain.completed")?.extra.abandoned_inbox_draft_batches, 1);
+  } finally {
+    finish();
+    await batch;
+  }
+});
+
 test("a draft batch that throws still releases the busy count", async () => {
   await assert.rejects(trackInboxDraftBatch(async () => { throw new Error("spawn failed"); }), /spawn failed/);
   assert.equal(inboxDraftBatchesInFlight(), 0);
