@@ -2631,20 +2631,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     opts.failedApproaches?.length ? `Approaches that did not work (earlier rounds on this criterion):\n${opts.failedApproaches.map(a => `- ${a}`).join("\n")}` : undefined,
     needsDesignNote,
   ].filter(Boolean).join("\n\n") || undefined;
-  // Resolve the revision against main as well as the dispatch snapshot: the worker may have been
-  // sent a task contract from an older PR base, while sweep's refusal hold is keyed to main.
-  const contractRevisionAtMain = async (): Promise<string | undefined> => {
-    const mainRef = host.hostWorktreeGitResult(opts.worktreePath,
-      ["rev-parse", "--verify", "refs/remotes/origin/main"]);
-    if (mainRef.status !== 0) return undefined;
-    const contract = await resolvePlanCriteriaAtHeadAsync(`Remudero-Task: ${opts.taskId}`,
-      opts.worktreePath, "plan/tasks.yaml", mainRef.stdout.trim(),
-      (args, input) => hostWorktreeGitAsync(opts.worktreePath, args, { input, maxBuffer: 1 << 26 }));
-    return !contract.divergence && contract.taskDeclaredFiles !== undefined
-      ? taskContractRevision({ ...opts.task, files: contract.taskDeclaredFiles, acceptance: contract.criteria }) : undefined;
-  };
-  // Threaded into both the pre-strike probe's key and false-block producer so they agree on current.
-  let currentContractRevision = await contractRevisionAtMain() ?? taskContractRevision(opts.task);
+  // W1-T3579: computed ONCE, from the live task this rung was dispatched against — never
+  // recomputed per round (a task's own contract cannot change mid-rung; only a FRESH `runFixRung`
+  // built by the next sweep, after a plan amendment, would ever see a different one). Threaded
+  // into both the pre-strike probe's key and the false-block producer below, so the two can never
+  // disagree about "current".
+  let currentContractRevision = taskContractRevision(opts.task);
   const currentSemanticRevision = taskSemanticRevision(opts.task);
   let progressReviewInputDigest = opts.progressReviewInputDigest;
   const admitFixTests = !(opts.task.files?.length && opts.task.files.every(isInPlanScope));
@@ -5948,11 +5940,6 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const previouslyPresent = host.hostWorktreeGitResult(opts.worktreePath, ["ls-tree", "-z", priorHeadSha, "--", ...newPaths]);
         if (previouslyPresent.status === 0 && previouslyPresent.stdout.length === 0) {
           const reason = "new paths need a successor task record";
-          // The worker can be dispatched with a contract read from the PR's older base. The
-          // sweep's hold and candidate checks use the contract currently on main, so record that
-          // revision when it is readable; otherwise the new-path row would be stale as soon as
-          // main had changed before this refusal.
-          currentContractRevision = await contractRevisionAtMain() ?? currentContractRevision;
           deps.log("fix.scope_amendment", { outcome: "new-path-amendment-needed", task_id: opts.taskId,
             paths: newPaths, head_sha: priorHeadSha, pr_number: prNumber, contract_revision: currentContractRevision });
           finishScopeRound();
