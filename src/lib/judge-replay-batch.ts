@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { parse as parseYaml } from "yaml";
 
 import { cashEndpointIdentity, type CashRequestIdentity } from "./cash-accounting.js";
@@ -18,6 +18,9 @@ import {
   resolveDecisionTarget,
   type DecisionQuestion,
 } from "./decision-model.js";
+import {
+  SETTLED_OUTCOME_SOURCES, readSettledJudgeCorpus, sampleSettledJudgeCorpus, type SettledJudgeCase,
+} from "./judge-replay-settled-corpus.js";
 import { appendProducerLedger } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { loadMounts, mountsPath, MountsMissingError, type DecisionCandidate, type DecisionModelShape } from "./mounts.js";
@@ -115,13 +118,13 @@ export function batchPriceFor(model: string): OpenWeightPrice | undefined {
       outputUsdPerMillion: row.longContext.outputUsdPerMillion * BATCH_PRICE_FACTOR } } : {}) };
 }
 
-export const JUDGE_REPLAY_CORPORA = ["machine-judge-probes", "risk-judge-dispositions", "all"] as const;
+export const JUDGE_REPLAY_CORPORA = ["machine-judge-probes", "risk-judge-dispositions", "all", "settled", "all+settled"] as const;
 export type JudgeReplayCorpus = (typeof JUDGE_REPLAY_CORPORA)[number];
 
 /** One corpus case: one request of the batch, with its expected answer beside it. */
 export interface JudgeReplayCase {
   customId: string;
-  corpus: Exclude<JudgeReplayCorpus, "all">;
+  corpus: Exclude<JudgeReplayCorpus, "all" | "all+settled">;
   caseId: string;
   role: string;
   question: string;
@@ -193,9 +196,22 @@ function dispositionCases(repoRoot: string): JudgeReplayCase[] {
  * Criterion 1: the cases of a corpus. A case whose prompt the risk-judge scrub flags is refused, because
  * a batch prompt is kept for 29 days. `undefined` for an unknown corpus name.
  */
-export function loadJudgeReplayCorpus(repoRoot: string, corpus: string): { cases: JudgeReplayCase[]; refused: Array<{ caseId: string; reason: string }> } | undefined {
+export function loadJudgeReplayCorpus(
+  repoRoot: string, corpus: string, stateDir?: string,
+): { cases: JudgeReplayCase[]; refused: Array<{ caseId: string; reason: string }>; unavailable?: true } | undefined {
   if (!(JUDGE_REPLAY_CORPORA as readonly string[]).includes(corpus)) return undefined;
-  const all = [...(corpus === "risk-judge-dispositions" ? [] : probeCases(repoRoot)), ...(corpus === "machine-judge-probes" ? [] : dispositionCases(repoRoot))];
+  const all = corpus === "settled" ? [] : [
+    ...(corpus === "risk-judge-dispositions" ? [] : probeCases(repoRoot)),
+    ...(corpus === "machine-judge-probes" ? [] : dispositionCases(repoRoot)),
+  ];
+  if (includesSettledCorpus(corpus)) {
+    if (stateDir === undefined) return { cases: [], refused: [], unavailable: true };
+    try { all.push(...readSettledJudgeCorpus({ repoRoot, stateDir }).map(settledReplayCase)); }
+    catch (error) {
+      // No state directory yet means that the private corpus has not been populated.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { cases: [], refused: [], unavailable: true };
+    }
+  }
   const cases: JudgeReplayCase[] = [];
   const refused: Array<{ caseId: string; reason: string }> = [];
   for (const item of all) {
@@ -204,6 +220,39 @@ export function loadJudgeReplayCorpus(repoRoot: string, corpus: string): { cases
     else cases.push(item);
   }
   return { cases, refused };
+}
+
+function includesSettledCorpus(corpus: string): boolean {
+  return corpus === "settled" || corpus === "all+settled";
+}
+
+function settledReplayCase(item: SettledJudgeCase): JudgeReplayCase {
+  const { caseId, role, question, expected } = item;
+  const options = [...new Set(Object.values(SETTLED_OUTCOME_SOURCES[role].options))].sort();
+  const task = "Use the recorded evidence to decide whether the proposed change has low or high risk.";
+  return { caseId, customId: customIdOf("settled", caseId), corpus: "settled", role, question, options, expected,
+    task, input: item.prompt, prompt: judgePrompt(task, options, item.prompt) };
+}
+
+function budgetSettledReplay<T>(
+  rows: readonly T[], itemOf: (row: T) => JudgeReplayCase, digest: string, canReserve: (rows: readonly T[]) => boolean,
+): T[] {
+  const fixtures: T[] = [];
+  const settled = rows.flatMap(row => {
+    const item = itemOf(row);
+    if (item.corpus !== "settled") { fixtures.push(row); return []; }
+    return [{ row, caseId: item.caseId, role: item.role as SettledJudgeCase["role"], expected: item.expected }];
+  });
+  const sampled = sampleSettledJudgeCorpus(settled, digest, sample =>
+    canReserve([...fixtures, ...sample.map(item => item.row)]));
+  return [...fixtures, ...sampled.map(item => item.row)];
+}
+
+function privateAnswer(item: JudgeReplayCase, typed: TypedAnswerRow): TypedAnswerRow {
+  if (item.corpus !== "settled") return typed;
+  // A response can echo its input. Preserve the rejection count without storing the echo.
+  const answer = typed.answer.kind === "rejected" ? { kind: "rejected" as const, reason: "outside the declared options" } : typed.answer;
+  return { ...typed, answer, outcome: item.expected };
 }
 
 /** The Message Batch body: one request per case, keyed by its custom id. */
@@ -322,9 +371,9 @@ async function replayJudgeCorpusBatch(config: Config, request: JudgeReplayReques
   const clock = request.clock ?? systemClock;
   const ledgerPath = ledgerPathFor(config);
   const runId = `judge-replay-${clock.now()}-${randomUUID()}`;
-  const loaded = loadJudgeReplayCorpus(request.repoRoot, request.corpus);
+  const loaded = loadJudgeReplayCorpus(request.repoRoot, request.corpus, dirname(ledgerPath));
   // W1-T13366: one digest per replay, stamped on its batch row and on every answered row.
-  const corpusDigest = loaded ? judgeReplayCorpusDigest(loaded.cases) : null;
+  const corpusDigest = loaded ? judgeReplayCorpusDigest(loaded.cases, request.corpus) : null;
   const row: JudgeReplayBatchRow = { corpus: request.corpus, corpus_digest: corpusDigest, model: request.model, outcome: "refused", batch_id: null,
     case_count: loaded?.cases.length ?? 0, refused_cases: loaded?.refused ?? [], result_counts: {}, reserved_usd: 0, settled_usd: 0,
     held_usd: 0, usage: null, retention: JUDGE_REPLAY_RETENTION };
@@ -333,10 +382,12 @@ async function replayJudgeCorpusBatch(config: Config, request: JudgeReplayReques
   };
   const finish = (patch: Partial<JudgeReplayBatchRow>): JudgeReplayBatchRow => {
     Object.assign(row, patch);
+    if (includesSettledCorpus(request.corpus) && row.outcome === "failed") delete row.detail;
     write(JUDGE_REPLAY_BATCH_STEP, { ...row });
     return row;
   };
   if (!loaded) return finish({ reason: "unknown-corpus", detail: `the corpus is one of ${JUDGE_REPLAY_CORPORA.join(", ")}` });
+  if (loaded.unavailable) return finish({ reason: "settled-corpus-unavailable", detail: "the private corpus could not be read safely" });
   if (loaded.cases.length === 0) return finish({ reason: "empty-corpus", detail: "no case passed the scrub" });
   const price = batchPriceFor(request.model);
   if (!price) return finish({ reason: "no-price", detail: `no batch price row for ${request.model}` });
@@ -345,14 +396,24 @@ async function replayJudgeCorpusBatch(config: Config, request: JudgeReplayReques
   if (!env[ANTHROPIC_API_KEY_ENV]) return finish({ reason: "no-key", detail: `${ANTHROPIC_API_KEY_ENV} is not set in the daemon env` });
 
   // Criterion 3: the whole batch is reserved at the batch price before anything is sent.
-  const body = judgeReplayBatchBody(request.model, loaded.cases);
+  const estimate = (cases: readonly JudgeReplayCase[]): number =>
+    openWeightReservationUsd(request.model, Buffer.byteLength(judgeReplayBatchBody(request.model, cases), "utf8"),
+      0, JUDGE_REPLAY_MAX_TOKENS * cases.length, price);
+  const cases = includesSettledCorpus(request.corpus)
+    ? budgetSettledReplay(loaded.cases, item => item, corpusDigest!, sample => estimate(sample) <= JUDGE_REPLAY_CEILING_USD)
+    : loaded.cases;
+  row.case_count = cases.length;
+  if (cases.length === 0) return finish({ reason: "no-balanced-sample", detail: "no balanced settled sample fits the replay ceiling" });
+  if (includesSettledCorpus(request.corpus) && estimate(cases) > JUDGE_REPLAY_CEILING_USD)
+    return finish({ reason: "over-ceiling", detail: "the fixture cases exceed the replay ceiling" });
+  const body = judgeReplayBatchBody(request.model, cases);
   const upstreamBaseUrl = request.upstreamBaseUrl ?? ANTHROPIC_API_BASE_URL;
   const atIso = clock.iso();
   const identity: CashRequestIdentity = { requestId: runId, attemptId: runId, provider: "cash", deployment: request.model,
     endpoint: cashEndpointIdentity(new URL(BATCHES_PATH, upstreamBaseUrl).toString()) };
   try {
     const reservation = reserveOpenWeightBudget(config, { requestId: runId, identity, deployment: request.model,
-      requestBodyBytes: Buffer.byteLength(body, "utf8"), atIso, outputTokenCeiling: JUDGE_REPLAY_MAX_TOKENS * loaded.cases.length, price });
+      requestBodyBytes: Buffer.byteLength(body, "utf8"), atIso, outputTokenCeiling: JUDGE_REPLAY_MAX_TOKENS * cases.length, price });
     row.reserved_usd = reservation.reservedUsd;
   } catch (error) {
     return finish({ reason: "budget-refused", detail: error instanceof OpenWeightAllowanceExhaustedError ? error.message : `the reservation failed: ${errorText(error)}` });
@@ -410,7 +471,7 @@ async function replayJudgeCorpusBatch(config: Config, request: JudgeReplayReques
       settle(undefined, "the batch results could not be read");
       return finish({ outcome: "unsettled", reason: "no-results", detail: results ? `status ${results.status}` : "the batch has no results_url" });
     }
-    const byId = new Map(loaded.cases.map((item) => [item.customId, item]));
+    const byId = new Map(cases.map((item) => [item.customId, item]));
     let actualUsd: number | undefined = 0;
     const usage = { input_tokens: 0, output_tokens: 0 };
     for (const line of (await results.text()).split("\n")) {
@@ -437,7 +498,7 @@ async function replayJudgeCorpusBatch(config: Config, request: JudgeReplayReques
         usage.output_tokens += resultUsage.output_tokens;
       } else actualUsd = undefined;
       write(JUDGE_REPLAY_ANSWERED_STEP, { ...base, usage: resultUsage ?? null,
-        typed_answers: [judgeReplayTypedAnswer(request.model, item, judgeReplayAnswer(item, result.message))] });
+        typed_answers: [privateAnswer(item, judgeReplayTypedAnswer(request.model, item, judgeReplayAnswer(item, result.message)))] });
     }
     settle(actualUsd, actualUsd === undefined ? "a result had no usage" : "settled from each result's usage");
     return finish({ outcome: "ended", usage });
@@ -587,8 +648,10 @@ export function judgeReplayCashAnswer(item: JudgeReplayCase, envelope: unknown):
 const caseDigest = (item: JudgeReplayCase): string => createHash("sha256").update(item.prompt).digest("hex").slice(0, 16);
 
 /** The digest of a corpus as sent: every case's id, prompt and expected answer, in order. */
-export function judgeReplayCorpusDigest(cases: readonly JudgeReplayCase[]): string {
-  return createHash("sha256").update(JSON.stringify(cases.map((item) => [item.customId, item.prompt, item.expected]))).digest("hex").slice(0, 16);
+export function judgeReplayCorpusDigest(cases: readonly JudgeReplayCase[], corpus?: string): string {
+  const hash = createHash("sha256");
+  if (corpus !== undefined && includesSettledCorpus(corpus)) hash.update(corpus).update("\0");
+  return hash.update(JSON.stringify(cases.map((item) => [item.customId, item.prompt, item.expected]))).digest("hex").slice(0, 16);
 }
 
 /** One case's request, sized before anything is sent. */
@@ -628,10 +691,10 @@ async function replayJudgeCorpusDirect(config: Config, request: JudgeReplayReque
   const sleep = request.sleep ?? realSleep;
   const ledgerPath = ledgerPathFor(config);
   const runId = `judge-replay-${clock.now()}-${randomUUID()}`;
-  const loaded = loadJudgeReplayCorpus(request.repoRoot, request.corpus);
+  const loaded = loadJudgeReplayCorpus(request.repoRoot, request.corpus, dirname(ledgerPath));
   const roles = [...new Set((loaded?.cases ?? []).map((item) => item.role))].sort();
   const row: JudgeReplayFinishedRow = { lane: "direct", candidate: request.model, deployment: null, model_surface: null,
-    role: roles.length > 0 ? roles.join(",") : null, corpus: request.corpus, corpus_digest: loaded ? judgeReplayCorpusDigest(loaded.cases) : null,
+    role: roles.length > 0 ? roles.join(",") : null, corpus: request.corpus, corpus_digest: loaded ? judgeReplayCorpusDigest(loaded.cases, request.corpus) : null,
     outcome: "refused", case_count: loaded?.cases.length ?? 0, refused_cases: loaded?.refused ?? [], estimated_usd: 0,
     ceiling_usd: JUDGE_REPLAY_CEILING_USD, sent: 0, answered: 0, abstained: 0, rejected: 0, too_large: 0, too_large_cases: [], failed: 0,
     reserved_usd: 0, settled_usd: 0, held_usd: 0, median_latency_ms: null, median_case_settled_usd: null };
@@ -642,10 +705,12 @@ async function replayJudgeCorpusDirect(config: Config, request: JudgeReplayReque
   const caseCosts: number[] = [];
   const finish = (patch: Partial<JudgeReplayFinishedRow>): JudgeReplayFinishedRow => {
     Object.assign(row, patch, { median_latency_ms: median(latencies), median_case_settled_usd: median(caseCosts) });
+    if (includesSettledCorpus(request.corpus) && row.outcome === "stopped") delete row.detail;
     write(JUDGE_REPLAY_FINISHED_STEP, { ...row });
     return row;
   };
   if (!loaded) return finish({ reason: "unknown-corpus", detail: `the corpus is one of ${JUDGE_REPLAY_CORPORA.join(", ")}` });
+  if (loaded.unavailable) return finish({ reason: "settled-corpus-unavailable", detail: "the private corpus could not be read safely" });
   if (loaded.cases.length === 0) return finish({ reason: "empty-corpus", detail: "no case passed the scrub" });
   if (isWorkerBoundaryEnv(env)) return finish({ reason: "worker-env", detail: "a worker env holds only a sentinel; the daemon sends the replay" });
   const resolved = resolveDirectCandidate(config, request.model, request.repoRoot, env);
@@ -655,7 +720,7 @@ async function replayJudgeCorpusDirect(config: Config, request: JudgeReplayReque
 
   // Criterion 5: a case above the candidate's input limit is counted as too large and never sent.
   // Criterion 3: the estimate is the reservation each sent case will make, summed, before any request.
-  const plans: DirectPlan[] = [];
+  const sized: DirectPlan[] = [];
   for (const item of loaded.cases) {
     const cash = candidate.kind === "cash" ? judgeReplayCashRequest(candidate.deployment, item.prompt) : undefined;
     const body = candidate.kind === "cash" ? cash!.body
@@ -666,11 +731,19 @@ async function replayJudgeCorpusDirect(config: Config, request: JudgeReplayReque
       row.too_large_cases.push({ caseId: item.caseId, tokens: inputTokens, limitTokens: candidate.inputLimitTokens });
       continue;
     }
-    plans.push({ item, bytes, inputTokens, estimatedUsd: openWeightReservationUsd(candidate.deployment, bytes, 0, candidate.outputCeiling, candidate.price),
+    sized.push({ item, bytes, inputTokens, estimatedUsd: openWeightReservationUsd(candidate.deployment, bytes, 0, candidate.outputCeiling, candidate.price),
       ...(cash ? { cash } : {}) });
   }
   row.too_large = row.too_large_cases.length;
-  row.estimated_usd = plans.reduce((total, plan) => total + plan.estimatedUsd, 0);
+  const estimate = (plans: readonly DirectPlan[]): number => plans.reduce((total, plan) => total + plan.estimatedUsd, 0);
+  const plans = includesSettledCorpus(request.corpus)
+    ? budgetSettledReplay(sized, plan => plan.item, row.corpus_digest!, sample => estimate(sample) <= JUDGE_REPLAY_CEILING_USD)
+    : sized;
+  if (includesSettledCorpus(request.corpus)) {
+    row.case_count = plans.length;
+    if (plans.length === 0) return finish({ reason: "no-balanced-sample", detail: "no balanced settled sample fits the replay ceiling" });
+  }
+  row.estimated_usd = estimate(plans);
   if (row.estimated_usd > JUDGE_REPLAY_CEILING_USD)
     return finish({ reason: "over-ceiling", detail: `the corpus is estimated at $${row.estimated_usd.toFixed(4)}, above the $${JUDGE_REPLAY_CEILING_USD.toFixed(2)} replay ceiling` });
 
@@ -764,15 +837,15 @@ async function replayJudgeCorpusDirect(config: Config, request: JudgeReplayReque
       deployment: candidate.deployment, model_surface: candidate.surface, role: item.role, question: item.question, expected: item.expected,
       result: result.ok ? "succeeded" : "failed", ...(result.reason === undefined ? {} : { reason: result.reason }),
       ...(result.status === undefined ? {} : { status: result.status }), latency_ms: result.latencyMs, settled_usd: result.settledUsd,
-      typed_answers: result.typed ? [result.typed] : [] });
+      typed_answers: result.typed ? [privateAnswer(item, result.typed)] : [] });
     const stop = result.ok ? undefined : stopReasonOf(result);
     if (stop) return finish({ outcome: "stopped", reason: stop, detail: `case ${item.caseId}: ${result.detail ?? result.reason ?? "failed"}` });
   }
   return finish({ outcome: "finished" });
 }
 
-const REPLAY_USAGE = "usage: rmd judge-replay [--lane batch] --model <id> --corpus <machine-judge-probes|risk-judge-dispositions|all>\n" +
-  "       rmd judge-replay --lane direct --candidate <decision model or cash deployment> --corpus <machine-judge-probes|risk-judge-dispositions|all>";
+const REPLAY_USAGE = "usage: rmd judge-replay [--lane batch] --model <id> --corpus <machine-judge-probes|risk-judge-dispositions|all|settled|all+settled>\n" +
+  "       rmd judge-replay --lane direct --candidate <decision model or cash deployment> --corpus <machine-judge-probes|risk-judge-dispositions|all|settled|all+settled>";
 
 /** The `--lane` flag of `rmd judge-replay`: `batch` when absent, `direct`, or an error for any other value. */
 export function parseJudgeReplayLane(rest: readonly string[]): { lane: JudgeReplayLane } | { error: string } {

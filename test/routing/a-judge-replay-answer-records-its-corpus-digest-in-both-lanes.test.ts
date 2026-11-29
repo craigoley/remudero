@@ -6,6 +6,7 @@
  * endpoints: no network and no paid call runs.
  */
 import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { CASH_RESPONSES_DEPLOYMENTS } from "#src/lib/cash-responses.js";
@@ -16,7 +17,10 @@ import { periodOf, projectFlowRow } from "#src/lib/field-trials-flow.js";
 import { JUDGE_CORPUS_DIGEST_UNRECORDED, judgeTrialCells, judgeTrialRows, type JudgeTrialCell } from "#src/lib/field-trials-judges.js";
 import { ANTHROPIC_API_KEY_ENV, JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_BATCH_STEP, JUDGE_REPLAY_FINISHED_STEP, JUDGE_REPLAY_MAX_TOKENS, batchPriceFor,
   batchResultUsd, judgeReplayBatchBody, judgeReplayCorpusDigest, loadJudgeReplayCorpus, replayJudgeCorpus, type JudgeReplayCase } from "#src/lib/judge-replay-batch.js";
+import { updateSettledJudgeCorpus } from "#src/lib/judge-replay-settled-corpus.js";
+import { judgeShadowReplayCorpus } from "#src/lib/judge-shadow.js";
 import { readLedgerLines } from "#src/lib/status.js";
+import type { TypedAnswerRow } from "#src/lib/typed-answer-scores.js";
 import { OPENWEIGHT_CONTEXT_WINDOWS, OPENWEIGHT_PRICES, clearOpenWeightAbsence, isFoundryClaudeDeployment, openWeightReservationUsd,
   resetLearnedCashCapacity } from "#src/lib/worker-provider.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -48,9 +52,9 @@ function world(t: TestContext): { dir: string; config: Config; rows: () => Row[]
 }
 
 /** A fake Anthropic API: it creates the batch, ends it, and serves one result per request; `errored` names requests that error. */
-function fakeAnthropic(bodies: string[], errored: ReadonlySet<string> = new Set()): typeof fetch {
+function fakeAnthropic(bodies: string[], errored: ReadonlySet<string> = new Set(), cases = ALL): typeof fetch {
   let requests: Array<{ custom_id: string }> = [];
-  const expected = new Map(ALL.map((item) => [item.customId, item.expected]));
+  const expected = new Map(cases.map((item) => [item.customId, item.expected]));
   const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200, headers: { "content-type": "application/json" } });
   return async (target, init) => {
     const url = new URL(String(target));
@@ -69,26 +73,26 @@ function fakeAnthropic(bodies: string[], errored: ReadonlySet<string> = new Set(
   };
 }
 
-async function batchReplay(w: ReturnType<typeof world>, corpus: string, opts: { bodies?: string[]; errored?: ReadonlySet<string> } = {}) {
+async function batchReplay(w: ReturnType<typeof world>, corpus: string, opts: { bodies?: string[]; errored?: ReadonlySet<string>; cases?: JudgeReplayCase[] } = {}) {
   return await replayJudgeCorpus(w.config, { model: MODEL, corpus, repoRoot: REPO_ROOT, env: { [ANTHROPIC_API_KEY_ENV]: "fixture-key-never-printed" },
-    sleep: async () => {}, upstreamFetch: fakeAnthropic(opts.bodies ?? [], opts.errored) });
+    sleep: async () => {}, upstreamFetch: fakeAnthropic(opts.bodies ?? [], opts.errored, opts.cases) });
 }
 
 /** A fake Chat Completions endpoint: each case answers its expected option; `failing` names a case that gets a 500. */
-function fakeChat(failing?: JudgeReplayCase): typeof fetch {
+function fakeChat(failing?: JudgeReplayCase, cases = ALL): typeof fetch {
   return async (_target, init) => {
     const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
-    const item = ALL.find((candidate) => body.messages.some((message) => message.content === candidate.prompt))!;
+    const item = cases.find((candidate) => body.messages.some((message) => message.content === candidate.prompt))!;
     if (item === failing) return new Response(JSON.stringify({ error: { message: "upstream failed" } }), { status: 500, headers: { "content-type": "application/json" } });
     return new Response(JSON.stringify({ model: CASH, choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: `${item.expected}\n` } }],
       usage: { prompt_tokens: 120, completion_tokens: 2 } }), { status: 200, headers: { "content-type": "application/json" } });
   };
 }
 
-async function directReplay(w: ReturnType<typeof world>, corpus: string, failing?: JudgeReplayCase) {
+async function directReplay(w: ReturnType<typeof world>, corpus: string, failing?: JudgeReplayCase, cases = ALL) {
   let now = 1_794_830_400_000;
   return await replayJudgeCorpus(w.config, { model: CASH, corpus, repoRoot: REPO_ROOT, env: { [DEFAULT_CASH_KEY_ENV]: "fixture-cash-key-never-printed" },
-    upstreamFetch: fakeChat(failing), clock: clockFromMillisFn(() => (now += 10)), sleep: async (ms) => { now += ms; }, lane: "direct" });
+    upstreamFetch: fakeChat(failing, cases), clock: clockFromMillisFn(() => (now += 10)), sleep: async (ms) => { now += ms; }, lane: "direct" });
 }
 
 const answered = (rows: Row[]): Row[] => rows.filter((row) => row.step === JUDGE_REPLAY_ANSWERED_STEP);
@@ -189,4 +193,53 @@ test("W1-T13366 criterion 4: the judge_replay.batch row carries the digest, and 
   const refused = await batchReplay(unknown, "no-such-corpus");
   assert.deepEqual([refused.outcome, refused.reason, refused.corpus_digest], ["refused", "unknown-corpus", null]);
   assert.deepEqual(unknown.rows().filter((line) => line.step === JUDGE_REPLAY_BATCH_STEP).map((line) => line.corpus_digest), [null]);
+});
+
+test("W1-T14854 criterion 4: both replay lanes distinguish settled and combined corpora from fixtures", async (t) => {
+  const fixtureDigest = judgeReplayCorpusDigest(ALL);
+  const head = "a".repeat(40);
+  const other = "b".repeat(40);
+  const privateText = "synthetic private replay evidence";
+  for (const lane of ["batch", "direct"] as const) {
+    const w = world(t);
+    const stateDir = join(w.dir, "state");
+    mkdirSync(stateDir, { recursive: true });
+    const beforeGrowth = loadJudgeReplayCorpus(REPO_ROOT, "all+settled", stateDir)!.cases;
+    assert.deepEqual(beforeGrowth, ALL, "the combined corpus retains its fixture cases");
+    assert.notEqual(judgeReplayCorpusDigest(beforeGrowth, "all+settled"), fixtureDigest);
+    const answers: TypedAnswerRow[] = [head, other].map((head, i) => ({
+      role: "risk", question: "risk", model: "fixture-judge", source: "generative", modelSurface: "text",
+      questionType: "choice", options: ["low", "high"], inputDigest: String(i).repeat(64), head,
+      answer: { kind: "single", option: "low" }, incumbent: "low", outcome: null,
+    }));
+    const updated = updateSettledJudgeCorpus({ stateDir, repoRoot: REPO_ROOT }, {
+      typedAnswers: answers, outcomes: new Map([[head, ["clean"]], [other, ["reverted"]]]),
+    }, () => privateText);
+    assert.equal(updated.added, 2);
+
+    for (const corpus of ["settled", "all+settled"] as const) {
+      const cases = loadJudgeReplayCorpus(REPO_ROOT, corpus, stateDir)!.cases;
+      const digest = judgeReplayCorpusDigest(cases, corpus);
+      assert.notEqual(digest, fixtureDigest);
+      const row = lane === "batch" ? await batchReplay(w, corpus, { cases }) : await directReplay(w, corpus, undefined, cases);
+      assert.equal(row.outcome, lane === "batch" ? "ended" : "finished", JSON.stringify(row));
+      assert.equal(row.case_count, corpus === "settled" ? 2 : 2 + ALL.length);
+      assert.equal(row.corpus_digest, digest);
+      assert.ok(row.reserved_usd <= 1, "the same ceiling binds both lanes");
+      const privateRows = answered(w.rows()).filter(line => line.replay_corpus === corpus && line.corpus === "settled");
+      assert.equal(privateRows.length, 2);
+      assert.deepEqual(privateRows.map(line => line.corpus_digest), [digest, digest]);
+      assert.deepEqual(privateRows.map(line => line.expected).sort(), ["high", "low"]);
+      const cells = cellsOf(w.rows());
+      assert.ok(digestsOf(cells).includes(digest));
+      assert.doesNotMatch(JSON.stringify(cells), new RegExp(privateText + "|" + head + "|" + other));
+    }
+    assert.equal(judgeReplayCorpusDigest(loadJudgeReplayCorpus(REPO_ROOT, "all", stateDir)!.cases), fixtureDigest);
+  }
+});
+
+test("W1-T14854 criterion 5: the shadow pool bar still names fixture corpora", () => {
+  assert.equal(judgeShadowReplayCorpus("risk-judge"), "risk-judge-dispositions");
+  assert.equal(judgeShadowReplayCorpus("ci-judge"), "all");
+  assert.equal(judgeShadowReplayCorpus("decision-summary"), "all");
 });

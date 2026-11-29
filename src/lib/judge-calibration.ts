@@ -29,6 +29,7 @@ import { join } from "node:path";
 import { systemClock, type Clock } from "./clock.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { JUDGE_REPLAY_DECISION_ROLE_PREFIX } from "./judge-replay-batch.js";
+import { TYPED_ANSWER_OUTCOME_MAP } from "./judge-replay-settled-corpus.js";
 import { JUDGE_SHADOW_COMPARED_KEY } from "./risk-judge.js";
 import { appendPanelLedger, bearerTokenId, isRecord, jsonAction, sendJson } from "./panel-actions.js";
 import type { Route } from "./service.js";
@@ -95,9 +96,7 @@ const answerText = (value: unknown): string => (typeof value === "string" ? valu
  * single option. A role with no entry keeps a null outcome. Moving the map is a reviewed diff, as
  * `ATTRIBUTION_POLICY` (lib/verdict-calibration.ts) is.
  */
-export const TYPED_ANSWER_OUTCOME_MAP: Readonly<Record<string, Readonly<Record<VerdictOutcomeKind, string>>>> = {
-  risk: { reverted: "high", followup_fixed: "high", clean: "low" },
-};
+export { TYPED_ANSWER_OUTCOME_MAP };
 
 /** A judged head in a decision key: 7 to 64 hex characters. */
 export const HEAD_SHA_RE = /^[0-9a-f]{7,64}$/i;
