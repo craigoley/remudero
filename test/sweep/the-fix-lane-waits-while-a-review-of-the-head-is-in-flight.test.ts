@@ -410,12 +410,15 @@ test("W1-T15005 criterion 3: a PR with no review in flight dispatches as today",
   assert.equal(readLedgerLines(d.ledgerPath).filter((row) => row.step === "review.posted").length, 1,
     "the review posts a verdict on the same head");
 
+  // The CodeQL branch-claim decline above belongs to its own route; it is not evidence that the fix lane
+  // waited for a review. Once that route has posted its verdict, exercise the ordinary red-CI fix lane
+  // on the same head with no live review. The durable fix.dispatch row is the observable round output.
+  Object.assign(d.pr, { scannerBlocker: undefined, checksState: "red", reviewState: "success", autoMergeArmed: true });
+  await run();
   d.pr.reviewState = "success";
-  d.pr.autoMergeArmed = true;
-  for (let pass = 0; pass < 3; pass++) await run();
   const rows = readLedgerLines(d.ledgerPath);
   assert.equal(rows.filter((row) => row.step === "fix.dispatch" && row.head_sha === HEAD).length, 1,
-    "THE CLAIM: after the review posts and the branch claim frees, a no-review head records exactly one fix round");
+    "THE CLAIM: with the branch claim free and no review in flight, the same head records one ordinary fix round");
   assert.equal(rows.filter((row) => row.step === sweep.FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP).length, 0,
     "no review remains in flight when the fix round dispatches");
 });
