@@ -27842,9 +27842,12 @@ async function runSweepPinned(
               now - Date.parse(producedAt) >= HELD_ESCALATION_SLO_MS;
             // W1-T15108: an unspent main adoption this pass cannot take is not closed for a rebuild while the hold is
             // younger than the held-escalation SLO; past the SLO, today's ladder acts. Any transient decision waits
-            // for a pass that can decide it, without running a parked-PR remedy in the meantime.
+            // for a pass that can decide it, without running a parked-PR remedy in the meantime. The deferral holds back
+            // only the parked-PR remedy's close-and-rebuild: a pass that runs no parked-PR remedy (no host, or a dry run)
+            // has no rebuild to defer, so it keeps today's escalation of the design question.
             const holdAt = producedAt ?? (typeof handoff.producer.ts === "string" ? handoff.producer.ts : undefined);
-            designAdoptionDeferred = !amended && !mainAdoption && !awaitsAmendment && holdAt !== undefined &&
+            designAdoptionDeferred = deps.parkedPr !== undefined && !deps.dryRun &&
+              !amended && !mainAdoption && !awaitsAmendment && holdAt !== undefined &&
               now - Date.parse(holdAt) < HELD_ESCALATION_SLO_MS &&
               designHoldMainAdoptionDeferred(mainAdoptionDecision, pr, ledgerLines, behindBy);
             const adoptionDeferred = designAdoptionDeferred;

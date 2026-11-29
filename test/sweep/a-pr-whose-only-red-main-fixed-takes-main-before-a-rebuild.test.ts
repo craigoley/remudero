@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import { join } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { parse } from "yaml";
 
+import type { Config } from "#src/lib/config.js";
+import type { Plan } from "#src/lib/plan.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { originWithClone } from "#test/helpers/git-repo.js";
 import {
@@ -10,7 +13,7 @@ import {
   type HeldRebuild, type ParkedPrHost,
 } from "#src/lib/parked-pr-remedy.js";
 import {
-  DESIGN_HOLD_MAIN_ADOPTION_FIELD, designHoldMainAdoptionDeferred, HELD_ESCALATION_SLO_MS, runSweep, type OpenPrView, type SweepDeps,
+  buildSweepEffects, DESIGN_HOLD_MAIN_ADOPTION_FIELD, designHoldMainAdoptionDeferred, HELD_ESCALATION_SLO_MS, runSweep, type OpenPrView, type SweepDeps,
   readMainHeldRebuilds, type UpdateBranchOutcome,
 } from "#src/lib/sweep.js";
 
@@ -275,4 +278,28 @@ test("W1-T15108 criterion 4: one rebuild per closed pull request head", async t 
   assert.equal(heldRebuildOf({ id: "W1-T2", title: "Task (held rebuild)", rationale: "not a rebuild rationale" }), undefined,
     "a held rebuild task with a malformed rationale is refused");
   assert.equal(heldRebuildOf({ ...(parse(first.landed[0]![0]!.content) as Row[])[0], title: "A fixture task" }), undefined);
+});
+
+test("W1-T15108 criterion 4: the sweep's own host reads a held rebuild still waiting in the landing queue", async t => {
+  // The first pass's rebuild waits in the task-files landing queue and its ledger row is outside this pass's view.
+  const first = parkedHost();
+  const decision = { remedy: "close-and-rebuild" as const, reason: "the design hold covers every red check", inputCriteria: [] };
+  const filed = await takeParkedPrRemedy({ prNumber: PR, prUrl: PR_URL, headSha: HEAD, taskId: TASK, unmetCriteria: [] }, decision, [],
+    first.h, { runId: "W1-T15108-test", ledgerTaskId: TASK, nowIso: new Date(NOW).toISOString(), cause: "needs-design",
+      text: "fix needs design at this exact head", append: () => {} });
+  const { relPath, content } = first.landed[0]![0]!;
+  const root = ownedFixtureDir(t, "w1-t15108-queue").dir;
+  const staged = join(root, "state", "task-files-landing-pending", relPath);
+  mkdirSync(dirname(staged), { recursive: true });
+  writeFileSync(staged, content);
+  writeFileSync(`${staged}.meta.json`, JSON.stringify({ baseBlob: null }));
+  const plan = { tasks: [], byId: new Map() } as unknown as Plan;
+  const effects = buildSweepEffects({
+    owner: "o", repo: "remudero", repoRoot: join(root, "not-cloned"), config: { root, claudeBin: "/bin/true" } as Config,
+    plan, reloadPlanForFixImpl: () => plan, ledgerPath: join(root, "state", "ledger.ndjson"), runId: "W1-T15108-test", log: () => {},
+    readJsonImpl: async args => { throw new Error(`the queue read makes no API call: ${args.join(" ")}`); },
+  });
+  // No checkout is cloned, so only the queue can name the rebuild.
+  const read = await effects.parkedPr!.readHeldRebuilds!({ owner: "o", repo: "remudero", checkoutDir: join(root, "not-cloned") });
+  assert.deepEqual(read, [{ id: filed.heldTaskId, prUrl: PR_URL, headSha: HEAD }]);
 });

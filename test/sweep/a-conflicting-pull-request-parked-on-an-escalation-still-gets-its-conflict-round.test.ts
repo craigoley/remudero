@@ -101,8 +101,6 @@ function fixture(t: TestContext, rows: Row[], issues: OpenIssue[] = []) {
     dispatchFix: (_pr, facts) => { effects.evidence.push(facts); }, escalate: (_pr, why) => { effects.escalations.push(why); },
     claimFixAdmission: () => { effects.admissions++; return { admitted: true }; },
     readOpenEscalations: async () => issues,
-    // These conflict-hold cases exercise conflict routing, with no main adoption owed for the held head.
-    behindMainByPr: new Map([[18033, 0], [18034, 0]]),
     readActiveWorkerCount: () => 0, readFixPressure: () => ({ availableMib: 8192, floorMib: 1024 }),
   };
   const disposed = () => readFileSync(path, "utf8").trim().split("\n").map(line => JSON.parse(line) as Row)

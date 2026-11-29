@@ -142,8 +142,7 @@ test("a terminal design handoff nobody answered is rebuilt past its SLO, and hel
   assert.match(notes[0]!.note, /Unanswered escalation it was held on: fix needs design at this exact head/);
   const fresh = fixture(t, HELD_ESCALATION_SLO_MS - 10 * MIN, { now: NOW }, true);
   await fresh.sweep();
-  assert.deepEqual(fresh.calls, [], "an unanswered young hold waits while main-adoption eligibility is unavailable");
-  assert.equal(fresh.rows.findLast(r => r.step === "sweep.disposed" && r.pr_number === PR)?.disposition, "wait");
+  assert.deepEqual(fresh.calls, ["escalate"]);
 });
 
 test("a ladder that holds past the SLO escalates once, records why, and never escalates twice", async (t) => {
