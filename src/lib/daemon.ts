@@ -95,6 +95,7 @@ import {
   type MachineShareInput,
   type MachineShareStart,
   EXPEDITED_STEP,
+  EXPEDITE_YIELDED_STEP,
   type ExpeditedStart,
 } from "./drain.js";
 import { queueJudgeAvailability } from "./queue-judge-gardener.js";
@@ -499,7 +500,7 @@ export const RESTART_HISTORY_WINDOW_MS = 7 * 24 * 60 * 60_000;
  *  it carries the settled full passes too, so the sweep-bound seed survives a restart (W1-T9632). */
 /** The steps {@link readRestartHistoryLines} reads; a standby's rotation cache keys its warm read by the same list (W1-T14635). */
 export const RESTART_HISTORY_STEPS: readonly string[] = ["run.start", "verdict", "pr.opened", "run.phase", "recon.done", "implement.done",
-  "implement.unfinished", "fallback_push.cause", SWEEP_SETTLED_STEP,
+  "implement.unfinished", "fallback_push.cause", SWEEP_SETTLED_STEP, EXPEDITED_STEP,
   // W1-T15181: an adopted run child's spawn time and a shed signalled before the boot.
   "run_child.spawned", "run_child.abort"];
 export function readRestartHistoryLines(stateDir: string, nowMs = systemClock.now(),
@@ -2467,6 +2468,23 @@ export function captureDispatchFrontier(plan: Plan, opts: NextRunnableOpts) {
     } },
   };
   return selection;
+}
+
+function previousDispatchWasExpedited(rows: readonly Readonly<Record<string, unknown>>[]): boolean {
+  let newest: Readonly<Record<string, unknown>> | undefined;
+  let newestAt = -Infinity;
+  for (const row of rows) {
+    if (row.step !== "run.start" || typeof row.task_id !== "string" || typeof row.ts !== "string") continue;
+    const at = Date.parse(row.ts);
+    if (Number.isFinite(at) && at >= newestAt) {
+      newest = row;
+      newestAt = at;
+    }
+  }
+  if (newest === undefined) return false;
+  return rows.some(row => row.step === EXPEDITED_STEP && row.task === newest.task_id &&
+    (typeof row.native_run_id === "string" ? row.native_run_id === newest.run_id :
+      typeof row.ts === "string" && Date.parse(row.ts) === newestAt));
 }
 
 function dispatchSelectionTiming(
@@ -5419,19 +5437,36 @@ export async function runDaemon(
   // survives the very process replacement it caused (design v); updated once per tick below from
   // that tick's own `sweepCycleOutcome.reviewerCodeStale` reading.
   const bootLedgerLines = deps.readLedgerLines?.() ?? [];
+  const restartLedger = restartCycleLedgerRows(bootLedgerLines);
+  let previousStartExpedited: boolean;
   // W1-T14490: a ready task ranked below the lanes it would fill is named once per UTC day, after the pick is final.
   const starvationLedger = indexStarvationLedger(bootLedgerLines);
+  const readySinceFor = (eligible: readonly Task[], context: DispatchValueContext | undefined, nowMs: number) =>
+    dispatchReadySince(eligible, context, nowMs, starvationLedger.mergedAtById);
+  const captureExpediteFrontier = (plan: Plan, opts: NextRunnableOpts, limit: number) => {
+    const lanes = opts.expediteLanes ?? (opts.inFlight?.length ?? 0) + limit;
+    if (!previousStartExpedited || lanes > 1 || limit <= 0) return captureDispatchFrontier(plan, opts);
+    const clock = fixedClock(daemonClock.now());
+    const readySinceById = new Map<string, number>();
+    return captureDispatchFrontier(plan, {
+      ...opts, clock, previousStartExpedited, readySinceById,
+      onEligibleOrdered: (eligible, context) => {
+        for (const [id, readySince] of readySinceFor(eligible, context, clock.now())) readySinceById.set(id, readySince);
+        opts.onEligibleOrdered?.(eligible, context);
+      },
+      onExpediteYielded: row => log(EXPEDITE_YIELDED_STEP, { ...row }),
+    });
+  };
   const logDispatchStarvation = (eligible: readonly Task[], picked: readonly Task[], context: DispatchValueContext | undefined) => {
     const nowMs = daemonClock.now();
     for (const row of observeDispatchStarvation({ eligible, picked, nowMs, lastRowDayById: starvationLedger.lastRowDayById,
-      readySinceById: dispatchReadySince(eligible, context, nowMs, starvationLedger.mergedAtById) })) {
+      readySinceById: readySinceFor(eligible, context, nowMs) })) {
       starvationLedger.lastRowDayById.set(row.task, utcDayOf(nowMs));
       log(DISPATCH_STARVED_STEP, { ...row });
     }
   };
   // W1-T13248: a page left open by an earlier process (a marker row in the boot read) keeps its close armed.
   claimStallCloseArmed = bootLedgerLines.some((raw) => raw.includes("dispatch.claim_stall.escalated"));
-  const restartLedger =restartCycleLedgerRows(bootLedgerLines);
   const restartBoots = restartLedger.rows.filter(row => row.step === "daemon.boot" && typeof row.ts === "string")
     .map(row => Date.parse(String(row.ts))).filter(Number.isFinite).sort((a, b) => a - b);
   const restartStartedAtMs = restartBoots.at(-1) ?? clockFromDateFn(deps.now).now();
@@ -5507,6 +5542,9 @@ export async function runDaemon(
     sweepSeedSource = "live_ledger";
     log("daemon.restart_history_unreadable", { error: String((error as Error)?.message ?? error) });
   }
+  const archivedStarts = restartHistoryLines === bootLedgerLines ? [] :
+    restartCycleLedgerRows(restartHistoryLines.filter(raw => raw.includes("run.start") || raw.includes(EXPEDITED_STEP))).rows;
+  previousStartExpedited = previousDispatchWasExpedited([...archivedStarts, ...restartLedger.rows]);
   // W1-T15181: derive abort's SIGKILL allowance from the restart-history read already made at boot. A shed must signal
   // immediately; it cannot synchronously reread the seven-day ledger union on the throttled tick. A new boot, new rung.
   containerShedBoots.set(deps, { teardownMs: restartWorkHistory(restartHistoryLines, clockFromDateFn(deps.now).now()).yieldCost.ms });
@@ -9484,7 +9522,7 @@ export async function runDaemon(
         ...dispatchOpts, excludeIds: new Set([...(dispatchOpts.excludeIds ?? []), ...childTaskIds()]), inFlight: occupiedTasks,
       };
       const pass = tickTiming.selectionInputs(planForBatch, tickMerged, budget, frontierOpts);
-      const selection = captureDispatchFrontier(planForBatch, pass.opts);
+      const selection = captureExpediteFrontier(planForBatch, pass.opts, budget);
       const { isMerged } = pass;
       const candidates = runnableCandidates(planForBatch, isMerged, budget, selection.opts);
       pass.finish();
@@ -10119,7 +10157,7 @@ export async function runDaemon(
             onPassedOver: observePassedOver("lane-refill"),
             onDeferredForPriority: (d) => { refillDeferrals.push(d); logPriorityDeferral(d); },
           });
-          const selection = captureDispatchFrontier(snapshot.plan, pass.opts);
+          const selection = captureExpediteFrontier(snapshot.plan, pass.opts, limit);
           const pool = runnableCandidates(snapshot.plan, pass.isMerged, limit, selection.opts);
           pass.finish();
           forgetPassedOver(snapshot.plan, pool);
@@ -10393,15 +10431,11 @@ export async function runDaemon(
       laneStartedAtMs.set(task.id, startedAtMs);
       laneCpuTransition(() => laneCpuBuilds.add(task.id), task.id);
       if (poolControl.occupied?.has(task)) return;
+      previousStartExpedited = expeditedPicks.delete(task.id);
       phaseStarts.push({ taskId: task.id, authorClass: task.author_class, atMs: startedAtMs });
       attempted.push(task.id);
       noteTaskStart(task.id);
       noteBootFirstDispatch({ startedAtMs: daemonClock.now(), admitted: admitted.length });
-      const expedited = expeditedPicks.get(task.id);
-      if (expedited !== undefined) {
-        expeditedPicks.delete(task.id);
-        log(EXPEDITED_STEP, { task: task.id, ...expedited });
-      }
       if (forcedKick?.taskId === task.id) {
         const kick = forcedKick;
         deps.clearKick?.(task.id, kick.repo);
@@ -10446,11 +10480,20 @@ export async function runDaemon(
     const admittedWork = runLanePool(admitted, (id, task) => {
       const startedAtMs = preparedStartTimes.get(id)!;
       const kick = forcedKick?.taskId === id ? forcedKick : undefined;
+      const expedited = expeditedPicks.get(id);
+      let expeditedRecorded = false;
+      const recordExpedited = (runId?: string) => {
+        if (expedited === undefined || expeditedRecorded) return;
+        expeditedRecorded = true;
+        // The worker can write run.start on a different clock tick. Join its native id at boot.
+        log(EXPEDITED_STEP, { task: id, ...expedited, ...(runId === undefined ? {} : { native_run_id: runId }) });
+      };
       const bindRun = (runId: string) => {
+        recordExpedited(runId);
         if (kick) log("console.kick_dispatched", { task: id, origin: kick.origin, ...kickRepoField(kick), native_run_id: runId });
       };
       // Preserve the current worker-boundary handoff; a reservation never preempts it.
-      return deps.runOne(id, { onRunCreated: bindRun, onChild: (child) => {
+      const result = deps.runOne(id, { onRunCreated: bindRun, onChild: (child) => {
         bindRun(child.runId);
         childMode = true;
         children.set(child.runId, { ...child, taskId: id });
@@ -10468,6 +10511,7 @@ export async function runDaemon(
         if (length > 0) { runLengths.totalMs += length; runLengths.samples++; measuredRuns.push({ taskId: id, ms: length }); }
         return outcome;
       });
+      return expedited === undefined ? result : result.finally(() => recordExpedited());
     }, refillLane, lanes, admitAtStart, onStarted, poolControl);
     let poolOutcome: LanePoolOutcome<Task, RunResult>;
     // W1-T14684: from the pool's settle to a decided restart's exit, each step's time is named in the exit's phases_ms.
