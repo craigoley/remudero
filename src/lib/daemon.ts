@@ -372,6 +372,27 @@ export function learnedSweepBound(learner: SweepBoundLearner): LearnedSweepBound
   return { boundMs: Math.round(p * SWEEP_BOUND_HEADROOM), basis: "observed_passes", samples };
 }
 
+export function starvationWaitBound(waits: readonly number[]): LearnedSweepBound | undefined {
+  return waits.length === 0 ? undefined : learnedSweepBound({ fallbackMs: 0, settledMs: [...waits] });
+}
+
+const DISPATCH_PICK_SCORED_STEP = "dispatch.pick_scored";
+
+/** Boot seed in ledger timestamp order, including zero waits from tasks picked as soon as they were ready. */
+export function dispatchPickWaits(lines: readonly string[], window: number): number[] {
+  const waits: Array<{ at: number; ms: number }> = [];
+  for (const raw of lines) {
+    if (!raw.includes(DISPATCH_PICK_SCORED_STEP) || !raw.includes('"ready_wait_ms"')) continue;
+    let row: Record<string, unknown>;
+    try { row = JSON.parse(raw); } catch (error) { /* a torn row supplies no wait */ continue; }
+    if (row?.step !== DISPATCH_PICK_SCORED_STEP || typeof row.ts !== "string") continue;
+    const at = Date.parse(row.ts);
+    const ms = row.ready_wait_ms;
+    if (Number.isFinite(at) && typeof ms === "number" && Number.isFinite(ms) && ms >= 0) waits.push({ at, ms });
+  }
+  return waits.sort((a, b) => a.at - b.at).slice(-window).map(({ ms }) => ms);
+}
+
 /** Appends one settled duration, keeping the newest {@link SWEEP_BOUND_WINDOW}; a non-positive one measures nothing. */
 export function recordSettledSweep(learner: SweepBoundLearner, elapsedMs: number): void {
   if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) return;
@@ -2746,7 +2767,7 @@ function opsCatalogShadowRow(
 
 export function dispatchPickPayload(
   task: Task, site: "tick" | "lane-refill", eligible: readonly Task[], context: DispatchValueContext | undefined,
-  started: readonly Task[], occupied: readonly Task[], observed: ObservedScopeByTask,
+  started: readonly Task[], occupied: readonly Task[], observed: ObservedScopeByTask, readyWaitMs?: number,
 ): Record<string, unknown> {
   const startedIds = new Set(started.map(t => t.id));
   const runner = eligible.find(t => !startedIds.has(t.id));
@@ -2754,6 +2775,7 @@ export function dispatchPickPayload(
   return {
     task: task.id, site, rank: Math.max(1, eligible.findIndex(t => t.id === task.id) + 1),
     ...explainDispatchScore(task, context),
+    ...(readyWaitMs === undefined ? {} : { ready_wait_ms: readyWaitMs }),
     runner_up: runner ? { task: runner.id, ...explainDispatchScore(runner, context), reason: serialized ? "serialized" : "order" } : null,
   };
 }
@@ -5454,6 +5476,7 @@ export async function runDaemon(
   let previousStartExpedited: boolean;
   // W1-T14490: a ready task ranked below the lanes it would fill is named once per UTC day, after the pick is final.
   const starvationLedger = indexStarvationLedger(bootLedgerLines);
+  const pickWaits = dispatchPickWaits(bootLedgerLines, SWEEP_BOUND_WINDOW);
   const readySinceFor = (eligible: readonly Task[], context: DispatchValueContext | undefined, nowMs: number) =>
     dispatchReadySince(eligible, context, nowMs, starvationLedger.mergedAtById);
   const captureExpediteFrontier = (plan: Plan, opts: NextRunnableOpts, limit: number) => {
@@ -5470,10 +5493,22 @@ export async function runDaemon(
       onExpediteYielded: row => log(EXPEDITE_YIELDED_STEP, { ...row }),
     });
   };
-  const logDispatchStarvation = (eligible: readonly Task[], picked: readonly Task[], context: DispatchValueContext | undefined) => {
+  const logDispatchPicks = (site: "tick" | "lane-refill", eligible: readonly Task[], picked: readonly Task[],
+    occupied: readonly Task[], context: DispatchValueContext | undefined) => {
     const nowMs = daemonClock.now();
-    for (const row of observeDispatchStarvation({ eligible, picked, nowMs, lastRowDayById: starvationLedger.lastRowDayById,
-      readySinceById: readySinceFor(eligible, context, nowMs) })) {
+    const bound = starvationWaitBound(pickWaits);
+    const readySinceById = readySinceFor([...eligible, ...picked], context, nowMs);
+    for (const task of picked) {
+      const readySince = readySinceById.get(task.id);
+      const wait = readySince === undefined ? NaN : nowMs - readySince;
+      const readyWaitMs = Number.isFinite(wait) && wait >= 0 ? wait : undefined;
+      log(DISPATCH_PICK_SCORED_STEP, dispatchPickPayload(task, site, eligible, context, picked, occupied,
+        deps.observedByTask ?? NO_OBSERVED_SCOPE, readyWaitMs));
+      if (readyWaitMs !== undefined) pickWaits.push(readyWaitMs);
+    }
+    if (pickWaits.length > SWEEP_BOUND_WINDOW) pickWaits.splice(0, pickWaits.length - SWEEP_BOUND_WINDOW);
+    for (const row of observeDispatchStarvation({ eligible, picked, nowMs, bound, readySinceById,
+      lastRowDayById: starvationLedger.lastRowDayById })) {
       starvationLedger.lastRowDayById.set(row.task, utcDayOf(nowMs));
       log(DISPATCH_STARVED_STEP, { ...row });
     }
@@ -10464,9 +10499,7 @@ export async function runDaemon(
         log("dispatch.lane_grow", { lane, target: refill.grow.target, in_flight: refill.grow.inFlight, task: task.id });
       } else if (isRefill) log("dispatch.lane_refilled", { lane, finished_task: refill!.finishedTaskId, next_task: task.id,
         ...(restartDecided ? { restart_decided: true } : {}) });
-      if (isRefill) log("dispatch.pick_scored", dispatchPickPayload(task, "lane-refill", refill!.eligible, refill!.context,
-        [task], [...inFlightTasks].filter(t => t !== task), deps.observedByTask ?? NO_OBSERVED_SCOPE));
-      if (isRefill) logDispatchStarvation(refill!.eligible, [task], refill!.context);
+      if (isRefill) logDispatchPicks("lane-refill", refill!.eligible, [task], [...inFlightTasks].filter(t => t !== task), refill!.context);
       log("daemon.iteration", { task: task.id, attempted: attempted.length, max: opts.max ?? null, expedited: previousStartExpedited,
         ...(resumableHandoffs.has(task.id) ? { resumes_handoff: resumableHandoffs.get(task.id)!.branch } : {}) });
       // The first wave is sampled once, by the tick (below): a refill is the lane change.
@@ -10535,9 +10568,7 @@ export async function runDaemon(
       let phase = "dispatch.concurrent_set";
       try {
         const tickStarted = admitted.filter(t => !occupiedChildren.has(t));
-        for (const task of tickStarted) log("dispatch.pick_scored", dispatchPickPayload(task, "tick", tickEligible,
-          tickContext, tickStarted, occupiedTasks, deps.observedByTask ?? NO_OBSERVED_SCOPE));
-        logDispatchStarvation(tickEligible, tickStarted, tickContext);
+        logDispatchPicks("tick", tickEligible, tickStarted, occupiedTasks, tickContext);
         if (dispatchSet.length > 1 && admitted.length > 0) {
           log("dispatch.concurrent_set", { tasks: admitted.map((t) => t.id), lane_count: laneCount });
         }
