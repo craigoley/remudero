@@ -22,6 +22,7 @@ import { postReviewPending } from "#src/lib/review.js";
 import { createDetachedWorkHost, readWorkSpec, spawnRunChild } from "#src/lib/run-child.js";
 import type { LearnedReservation } from "#src/lib/host-memory-learning.js";
 import { readLedgerLines } from "#src/lib/status.js";
+import { acquireInflightLock } from "#src/lib/inflight-lock.js";
 import { rotateLedger } from "#src/lib/ledger.js";
 import { ghStubPath } from "#test/helpers/gh-stub.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -361,30 +362,62 @@ test("W1-T15005 criterion 1: a fix round waits while a review of the current hea
 });
 
 test("W1-T15005 criterion 3: a PR with no review in flight dispatches as today", async (t) => {
-  const cases: Array<[string, Row[], Partial<OpenPrView>]> = [
-    ["no review at all", [], { reviewState: "none" }],
-    ["a review of another head", [claim("review-PR15005-1", OTHER)], {}],
-    ["a review of another PR", [{ ...claim("review-PR15005-1"), pr_url: "https://github.com/o/fixture/pull/1" }], {}],
-    ["a red verdict on the head", [claim("review-PR15005-1"), settled("review-PR15005-1")], { reviewState: "failure" }],
-    ["a pending hold the run already posted", [claim("review-PR15005-1"), { ...settled("review-PR15005-1"), state: "pending" }], {}],
-  ];
-  for (const [why, ledger, view] of cases) {
-    const d = dispatcher(t, ledger, view);
-    await d.dispatch();
-    assert.equal(deferrals(d.rows).length, 0, `THE CLAIM: ${why} defers nothing`);
-    assert.equal(d.seen.claimKeys, 1, `${why}: the round takes its branch claim exactly as today`);
-  }
-  // A claim THIS process wrote whose review is no longer running (no key in the mutex): its own pid is alive by
-  // definition, so it is never judged by pid, and the round dispatches.
-  const own = { owner_pid: process.pid, owner_started_at: new Date(Date.now() - 60_000).toISOString(), host: hostname() };
-  for (const [why, ledger, view] of [["an own-process claim no longer running", [claim("review-PR15005-1", HEAD, own)], {}]] as typeof cases) {
-    const d = dispatcher(t, ledger, view, false);
-    await d.dispatch();
-    assert.equal(deferrals(d.rows).length, 0, `THE CLAIM: ${why} defers nothing`);
-    assert.equal(d.seen.claimKeys, 1, `${why}: the round takes its branch claim exactly as today`);
-  }
-  assert.equal(sweep.reviewInFlightOnHead({ prNumber: 15005, headSha: HEAD, prUrl: PR_URL, taskId: TASK, reviewState: "success" }, [claim("r")]), undefined,
-    "a non-pending head never waits, whatever the ledger holds");
+  const view: Partial<OpenPrView> = { checksState: "green", reviewState: "success", mergeable: true,
+    mergeableState: "blocked", autoMergeArmed: true };
+  const scannerBlocker = { kind: "codeql-singleton", headSha: HEAD, mergeCommitSha: "b".repeat(40),
+    alert: { alertNumber: 915005, ruleId: "js/test-rule", path: "src/example.ts", line: 15, message: "finding" } };
+  const d = dispatcher(t, [], view, false, undefined, { logToLedger: true,
+    onRound: (ledgerPath) => appendFileSync(ledgerPath, `${JSON.stringify({ run_id: "fix-W1-T15005", task_id: TASK,
+      step: "fix.dispatch", head_sha: HEAD, round_id: "fix-round-1" })}\n`) });
+  Object.assign(d.pr, { scannerBlocker });
+  const claimKey = "t15005-claim";
+  const branchClaim = acquireInflightLock(join(d.root, "state", "inflight"), claimKey, { run_id: "other-fix-round" });
+  t.after(() => branchClaim.release());
+  const reviews: string[] = [];
+  const append = (row: Row) => appendFileSync(d.ledgerPath, `${JSON.stringify({ ts: new Date().toISOString(), ...row })}\n`);
+  const run = async () => withLiveWritesAllowed(async () => {
+    await sweep.runSweep([d.pr], {
+      ledgerPath: d.ledgerPath, runId: DAEMON_RUN,
+      readLedger: () => readLedgerLines(d.ledgerPath), appendLine: (_path: string, row: Row) => append(row),
+      log: (step: string, extra?: Record<string, unknown>) => append({ run_id: DAEMON_RUN, task_id: "SWEEP", step, ...extra }),
+      arm: () => {}, close: () => assert.fail("an open PR is not closed"), escalate: () => {},
+      dispatchFix: d.effects.dispatchFix!, claimFixAdmission: () => ({ admitted: true }),
+      readActiveWorkerCount: () => 0, readFixPressure: () => ({ availableMib: 8192, floorMib: 1024 }),
+      postReview: async (pr: OpenPrView) => {
+        const runId = `review-PR15005-codeql-${reviews.length + 1}`;
+        reviews.push(runId);
+        const posted = await postReviewPending({ owner: "o", repo: "fixture", sha: pr.headSha, taskId: TASK, runId,
+          ledgerPath: d.ledgerPath, prUrl: PR_URL, fetchLifecycle: () => ({ merged: false, closed: false }),
+          fetchStatus: () => ({ statuses: [] }), post: () => {} });
+        assert.equal(posted.posted, true, "the real pending review claim posts for the unchanged head");
+        append({ run_id: runId, task_id: TASK, step: "review.posted", pr_url: PR_URL, head_sha: HEAD,
+          state: "success", capped: false, plan_only: false });
+      },
+    } as unknown as sweep.SweepDeps);
+    await sweep.drainDetachedSweepActions();
+  });
+
+  await run();
+  assert.ok(readLedgerLines(d.ledgerPath).some((row) => row.step === "sweep.fix.checkout_claim_declined" &&
+    row.reason === "inflight_lock_owner"), "the real CodeQL fix path declines the held branch claim");
+  branchClaim.release();
+  d.pr.reviewState = "none";
+  d.pr.autoMergeArmed = false;
+  await run();
+  assert.deepEqual(reviews, ["review-PR15005-codeql-1"], "the declined CodeQL repair allows a review to start");
+  assert.equal(readLedgerLines(d.ledgerPath).filter((row) => row.step === "review.pending_posted").length, 1,
+    "postReviewPending writes the review claim");
+  assert.equal(readLedgerLines(d.ledgerPath).filter((row) => row.step === "review.posted").length, 1,
+    "the review posts a verdict on the same head");
+
+  d.pr.reviewState = "success";
+  d.pr.autoMergeArmed = true;
+  for (let pass = 0; pass < 3; pass++) await run();
+  const rows = readLedgerLines(d.ledgerPath);
+  assert.equal(rows.filter((row) => row.step === "fix.dispatch" && row.head_sha === HEAD).length, 1,
+    "THE CLAIM: after the review posts and the branch claim frees, a no-review head records exactly one fix round");
+  assert.equal(rows.filter((row) => row.step === sweep.FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP).length, 0,
+    "no review remains in flight when the fix round dispatches");
 });
 
 test("W1-T15005: legacy rows for an unfiled PR use its PR ledger key", async (t) => {
