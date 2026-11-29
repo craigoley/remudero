@@ -5296,6 +5296,7 @@ export const DECISION_MODEL_CASH_SOURCE = "decision-model";
 export const DECISION_SHARE_DEFAULT_USD = 0.05;
 export const DECISION_SHARE_MULTIPLE = 3;
 export const DECISION_SHARE_WINDOW_DAYS = 14;
+/** PRIMARY CONTROL: caps the measured decision share at one tenth of the normal cash allowance. */
 export const DECISION_SHARE_MAX_FRACTION_OF_NORMAL_CAP = 0.1;
 
 /** The UTC day `days` before `day`. */
