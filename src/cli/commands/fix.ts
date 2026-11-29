@@ -1616,12 +1616,22 @@ async function fixLearnedArmsFor(
   strike: { strike: number; round: string },
 ): Promise<FixLearnedArms | undefined> {
   const nowMs = systemClock.now();
-  let rows: Array<Record<string, unknown>>;
+  const started = performance.now();
+  const stats = { rotations_from_digest: 0, rotations_parsed: 0 };
+  const stateDir = dirname(ledger.ledgerPath);
+  let rows: Array<Record<string, unknown>> | undefined;
+  let readError: string | undefined;
   try {
-    rows = await (ledger.readFixRoutingRows ?? readFixRoutingRows)(dirname(ledger.ledgerPath), nowMs);
+    rows = await (ledger.readFixRoutingRows
+      ? ledger.readFixRoutingRows(stateDir, nowMs)
+      : readFixRoutingRows(stateDir, nowMs, undefined, stats));
   } catch (error) {
-    ledger.log("fix.routing_learner_unavailable", { ...strike, reason: "ledger-read-failed", error: String(error) });
+    readError = String(error);
+    ledger.log("fix.routing_learner_unavailable", { ...strike, reason: "ledger-read-failed", error: readError });
     return undefined;
+  } finally {
+    ledger.log("fix.routing_evidence_read", { ...strike, ...stats, elapsed_ms: performance.now() - started,
+      rows: rows?.length ?? 0, ...(readError === undefined ? {} : { error: readError }) });
   }
   const evidence = fixArmEvidence(rows, nowMs);
   return {
@@ -4178,6 +4188,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         }, (args) => host.spawnFixWorkerBounded({ ...deps, spawn: prerequisiteReceipt.spawn }, args, {
           runId: opts.runId, taskId: opts.taskId,
         }), deps.log);
+        // W1-T14916: a prerequisite worker that never started opened no PR and was refused nothing: no escalation,
+        // no exhausted rung and no "completed-no-pr" outcome, so a later round dispatches it again.
+        if (spawnOutcome.kind === "spawned" && spawnOutcome.result.notStarted !== undefined) {
+          deps.branchClaim?.release();
+          return finish({ outcome: "stood_down", review, strikes, retriggers, reason: "admission-abandoned",
+            standDownReason: "prerequisite admission abandoned before a worker started" });
+        }
         const prerequisiteWorker = spawnOutcome.kind === "spawned" ? deps.account(spawnOutcome.result) : undefined;
         if (prerequisiteWorker) host.archiveWorkerTranscript({
           root: opts.config.root, taskId: opts.taskId, runId: prerequisiteWorkerId,
