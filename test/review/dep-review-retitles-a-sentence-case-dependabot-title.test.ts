@@ -35,8 +35,12 @@ test("W1-T14814 a sentence-case over-long title is lower-cased and fitted", () =
   });
 });
 
-test("W1-T14814 a lower-case title within the limit still fits", () => {
-  assert.deepEqual(fitDependabotTitle("build(deps): bump package from 3.1.1 to 3.1.2", ""), { kind: "fits" });
+test("W1-T14814 a sentence-case bump only lower-cases the verb", () => {
+  const original = "build(deps): Bump Package from 3.1.1 to 3.1.2";
+  assert.deepEqual(fitDependabotTitle(original, ""), {
+    kind: "fitted",
+    title: "build(deps): bump Package from 3.1.1 to 3.1.2",
+  });
 });
 
 test("W1-T14814 an unrelated sentence-case title cannot be fitted", () => {
