@@ -47,6 +47,8 @@ export interface IdleLaneSample {
   dispatchable: number;
   /** The named cause the daemon observed this tick, when it observed one. */
   cause?: IdleLaneCause;
+  /** An open freshness drain holds every unused slot, even before the queue has been read. */
+  freshnessDrain?: boolean;
   /** True when candidate selection ran this tick and returned nothing — the `selection_empty` cause. */
   selectionRan?: boolean;
   /**
@@ -141,6 +143,7 @@ export function idleSlotsOf(sample: IdleLaneSample): number {
  */
 export function idleLaneCauseOf(sample: IdleLaneSample): IdleLaneCause | null {
   if (idleSlotsOf(sample) <= 0) return null;
+  if (sample.freshnessDrain) return "freshness_drain";
   if (sample.dispatchable <= 0) return null;
   if (sample.cause !== undefined) return sample.cause;
   return sample.selectionRan === true ? "selection_empty" : "unknown";
@@ -199,6 +202,8 @@ export interface IdleLaneLastRecord {
   idleSlots: number;
   capacity: number | null;
   dispatchable: number;
+  checkpoint?: true;
+  freshnessDrain?: true;
 }
 
 /** One ledger line as a row, or the reason it is not one — the reason is carried, never dropped. */
@@ -209,17 +214,23 @@ function parseLedgerLine(line: string): { row: Record<string, unknown> } | { err
 
 /**
  * The newest `lane.idle_changed` state, anchored at the later of its timestamp and the last summary's end.
- * A change's `at_ms` falls back to its `ts`; a summary needs a finite `window_end_ms`. Unplaced rows are skipped.
+ * A change's `at_ms` falls back to its `ts`. If the current boot is already in the read, pass its timestamp
+ * so only preceding boots bound which checkpoint can be recovered.
  */
-export function lastIdleLaneRecord(lines: readonly string[]): IdleLaneLastRecord | undefined {
+export function lastIdleLaneRecord(lines: readonly string[], currentBootAtMs?: number): IdleLaneLastRecord | undefined {
   let last: IdleLaneLastRecord | undefined;
   let summaryEndMs = -Infinity;
+  let newestBootMs = -Infinity;
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i]!;
-    if (!line.includes("lane.idle_changed") && !line.includes("lane.idle_summary")) continue;
+    if (!line.includes("lane.idle_changed") && !line.includes("lane.idle_summary") && !line.includes("daemon.boot")) continue;
     const parsed = parseLedgerLine(line);
     if ("error" in parsed) continue; // a torn line is not a record
     const row = parsed.row;
+    if (row.step === "daemon.boot" && typeof row.ts === "string") {
+      const bootMs = Date.parse(row.ts);
+      if (Number.isFinite(bootMs) && bootMs !== currentBootAtMs) newestBootMs = Math.max(newestBootMs, bootMs);
+    }
     if (row.step === "lane.idle_summary") {
       if (typeof row.window_end_ms === "number" && Number.isFinite(row.window_end_ms)) {
         summaryEndMs = Math.max(summaryEndMs, row.window_end_ms);
@@ -234,18 +245,26 @@ export function lastIdleLaneRecord(lines: readonly string[]): IdleLaneLastRecord
       idleSlots: row.idle_slots,
       capacity: typeof row.capacity === "number" ? row.capacity : null,
       dispatchable: typeof row.dispatchable === "number" ? row.dispatchable : 0,
+      ...(row.checkpoint === true ? { checkpoint: true } : {}),
+      ...(row.checkpoint === true && row.cause === "freshness_drain" ? { freshnessDrain: true } : {}),
     };
   }
+  if (last?.checkpoint && last.atMs < newestBootMs) return undefined;
   return last === undefined ? undefined : { ...last, atMs: Math.max(last.atMs, summaryEndMs) };
 }
 
 /**
- * W1-T8235: charge the gap across a daemon restart. The previous process's last idle record holds until this
- * process's first sample, and that interval is `restart` at the slots the record left empty. A record that left
- * no slot idle charges nothing. Call it on a fresh account before its first sample.
+ * Charge a checkpoint through the new boot. Older records retain their first-sample boundary.
+ * Call this on a fresh account before its first sample.
  */
-export function chargeRestartGap(account: IdleLaneAccount, last: IdleLaneLastRecord | undefined): IdleLaneAccount {
-  if (last === undefined || last.idleSlots <= 0 || last.dispatchable <= 0) return account;
+export function chargeRestartGap(account: IdleLaneAccount, last: IdleLaneLastRecord | undefined, bootMs = account.windowStartMs): IdleLaneAccount {
+  if (last === undefined || last.idleSlots <= 0 || (last.dispatchable <= 0 && !last.freshnessDrain)) return account;
+  if (last.checkpoint) {
+    const gapMs = Math.max(0, bootMs - last.atMs);
+    return { ...account, windowStartMs: bootMs - gapMs, lastAtMs: bootMs, capacity: last.capacity,
+      idleMsByCause: { ...account.idleMsByCause, restart: gapMs },
+      slotMsByCause: { ...account.slotMsByCause, restart: gapMs * last.idleSlots } };
+  }
   return { ...account, lastAtMs: last.atMs, holding: "restart", holdingSlots: last.idleSlots };
 }
 

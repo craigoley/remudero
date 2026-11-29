@@ -5082,6 +5082,8 @@ export async function runDaemon(
   let idleLaneTickCause: IdleLaneCause | undefined;
   let idleLaneTickHold: IdleLaneHold | undefined;
   let idleLaneDispatchable = 0;
+  let idleLaneBusyLanes = 0;
+  let idleLaneFreshnessDrain = false;
   // W1-T8235: the lanes this daemon fills — the figure the refill path sizes its pool by.
   const idleLaneCapacity = Math.max(1, opts.laneCount ?? 1);
   let livenessPulse: ReturnType<typeof startLivenessPulse> | undefined;
@@ -5134,6 +5136,8 @@ export async function runDaemon(
   const log: StallLog = (step, fields, recoveredAtMs) => {
     noteLog(step, fields);
     emitLog(step, fields);
+    if (step === "daemon.freshness_drain.started") setIdleLaneFreshnessDrain(true);
+    if (step === "daemon.freshness_exit") setIdleLaneFreshnessDrain(false);
     if (step !== DAEMON_LOOP_STALL_STEPS.profile) return;
     const lagMs = fields?.lag_ms;
     if (typeof lagMs !== "number" || !Number.isFinite(lagMs) || lagMs <= 0) return;
@@ -5169,6 +5173,7 @@ export async function runDaemon(
   // but leaves the hourly summary to the tick-level sample: a refusing sink there is contained as a phase fault, whereas
   // inside a lane decision it would be a pool fault, and a failed emit (the account is rolled after it) would repeat.
   const sampleIdleLane = (busyLanes: number, selectionRan: boolean, dispatchable?: number, closeWindow = true): void => {
+    idleLaneBusyLanes = busyLanes;
     if (dispatchable !== undefined) idleLaneDispatchable = dispatchable;
     const atMs = idleLaneClock.now();
     const before = idleLaneAccount.state;
@@ -5177,6 +5182,7 @@ export async function runDaemon(
       busyLanes,
       dispatchable: idleLaneDispatchable,
       cause: idleLaneTickCause,
+      freshnessDrain: idleLaneFreshnessDrain,
       selectionRan,
       capacity: idleLaneCapacity,
       ...(idleLaneTickHold ? { hold: idleLaneTickHold } : {}),
@@ -5186,6 +5192,7 @@ export async function runDaemon(
     if (idleLaneStateChanged(before, after)) {
       emitLog("lane.idle_changed", {
         at_ms: atMs,
+        checkpoint: true,
         cause: after.cause,
         idle_slots: after.idleSlots,
         capacity: idleLaneCapacity,
@@ -5197,6 +5204,11 @@ export async function runDaemon(
       emitLog("lane.idle_summary", { ...summarizeIdleLaneAccount(idleLaneAccount, atMs) });
       idleLaneAccount = rollIdleLaneWindow(idleLaneAccount, atMs);
     }
+  };
+  const setIdleLaneFreshnessDrain = (active: boolean): void => {
+    if (idleLaneFreshnessDrain === active) return;
+    idleLaneFreshnessDrain = active;
+    sampleIdleLane(idleLaneBusyLanes, false, undefined, false);
   };
   // W1-T4939: every exit (operator stop, freshness restart, error, max) passes through `summary`, and the
   // daemon restarts on merges long before most hourly windows close, so the open window is written out as a
@@ -5211,6 +5223,7 @@ export async function runDaemon(
       capacity: idleLaneCapacity,
       dispatchable: state.dispatchable,
       cause: state.cause ?? undefined,
+      freshnessDrain: idleLaneFreshnessDrain,
       hold: state.hold ?? undefined,
     });
     const row = summarizeIdleLaneAccount(idleLaneAccount, atMs);
@@ -5498,7 +5511,9 @@ export async function runDaemon(
   };
   // W1-T8235: the gap since the previous process's last idle record is charged to `restart` (this process's first
   // sample ends it), at the idle slots that record left.
-  idleLaneAccount = chargeRestartGap(idleLaneAccount, lastIdleLaneRecord(bootLedgerLines));
+  const lastIdleCheckpoint = lastIdleLaneRecord(bootLedgerLines, restartBoots.at(-1));
+  const idleGapEndsAtBoot = lastIdleCheckpoint && restartStartedAtMs >= lastIdleCheckpoint.atMs ? restartStartedAtMs : undefined;
+  idleLaneAccount = chargeRestartGap(idleLaneAccount, lastIdleCheckpoint, idleGapEndsAtBoot);
   let restartHistoryLines: readonly string[] = bootLedgerLines;
   let sweepSeedSource: "ledger_union" | "live_ledger" = deps.readRestartHistory ? "ledger_union" : "live_ledger";
   try { restartHistoryLines = deps.readRestartHistory?.() ?? bootLedgerLines; }
@@ -10757,6 +10772,7 @@ export async function runDaemon(
       freshnessPhases.settle = { ...settleParts, process_by_task: { ...settleProcess } };
       return stopForFreshness(restartDecided, restartWait.decidedAtMs);
     }
+    setIdleLaneFreshnessDrain(false);
     restartWindow = undefined;
     openDirectMergeAdmissions();
 
