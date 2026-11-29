@@ -17989,7 +17989,7 @@ function isDetachedFixDispatchFailure(line: Record<string, unknown>): boolean {
 /** W1-T5951 — a CodeQL repair is dispatched unless its latest key row is followed by a dispatch failure for that key.
  *  W1-T15005: or by a review's wait on that key (sweep.fix_deferred_review_in_flight, retained through rotation), or by a
  *  claim of a review of this head that came while the key's handoff was still pending: after the latest key row, before
- *  any row of the round's own (see {@link codeqlRoundProgressed}) and with no real round (fix.dispatch/fix.retrigger)
+ *  any row of the round's own (see {@link fixRoundProgressed}) and with no real round (fix.dispatch/fix.retrigger)
  *  since. The key row is written before child admission, so only such a claim shows a handoff that never ran. ORDER
  *  decides, never presence: a claim older than the key row, as an ended review leaves on a reviewed head, or one after a
  *  round that declined, stood down or otherwise got going, releases nothing, and the dedup reads as with no review rows. */
@@ -18010,28 +18010,28 @@ function codeqlBlockerDispatched(lines: ReadonlyArray<Record<string, unknown>>, 
     if (!dispatched) continue;
     const atHead = line.head_sha === pr.headSha;
     if ((line.step === "fix.dispatch" || line.step === "fix.retrigger") && atHead && line.task_id === fixTask) ranSince = true;
-    else if (codeqlRoundProgressed(line, pr, fixTask)) progressedSince = true;
+    else if (fixRoundProgressed(line, pr, fixTask)) progressedSince = true;
     else if (line.step === "review.pending_posted" && atHead && !ranSince && !progressedSince &&
       reviewRowNamesPr(line, reviewKey, pr.prUrl)) claimedSince = true;
   }
   return dispatched && !(claimedSince && !ranSince);
 }
 
-/** W1-T15005: a row the CodeQL repair's own round writes once it runs past its handoff, each retained through rotation:
- *  dispatchFix's head read (its `head-lookup` sweep.fix.prepare_timing row), a decline of its branch claim, or its rung's
- *  stand-down or end. The sweep's own `dispatch-call` timing row is written by the dispatching pass, not by the round. */
-function codeqlRoundProgressed(line: Record<string, unknown>, pr: Pick<OpenPrView, "prNumber" | "headSha">, fixTask: string): boolean {
+/** Rows written by a fix round after handoff. The `dispatch-call` timing row comes from the sweep. */
+function fixRoundProgressed(line: Record<string, unknown>, pr: Pick<OpenPrView, "prNumber" | "headSha">, fixTask: string): boolean {
   if (line.step === "sweep.fix.prepare_timing") return line.pr_number === pr.prNumber && line.stage === "head-lookup";
   if (line.step === "sweep.fix.checkout_claim_declined") return line.pr_number === pr.prNumber && line.head_sha === pr.headSha;
+  const head = line.head_sha ?? line.sha ?? line.read_head_sha;
   return (line.step === "fix.stood_down" || line.step === "fix.done") && line.task_id === fixTask &&
-    (line.head_sha === undefined || line.head_sha === pr.headSha);
+    (head === undefined || head === pr.headSha);
 }
 
 /** W1-T15005: did the LATEST fix attempt on `pr`'s current head yield to a review of that head without running a round?
  *  Then its acted fix disposition must not dedup the head. ORDER decides, never presence, so no-review-no-wait holds:
  *  - A yield is a `sweep.fix_deferred_review_in_flight` row for this PR and head, or a claim of a review of this head
- *    (review.pending_posted) that came after an acted fix disposition with no real round (fix.dispatch/fix.retrigger)
- *    since: a detached handoff the review exposed. An older fix.dispatch does not cancel a yield; only a newer one does.
+ *    (review.pending_posted) after an unconfirmed detached handoff. A disposition may follow its worker's rows, so it
+ *    cannot turn a round that already started, declined or stood down into an unconfirmed handoff. An explicit wait
+ *    can release a later attempt even when there was prior fix activity at this head.
  *  - A later acted fix disposition is the retry that yield allowed, and re-seeds the dedup once the review it waited on
  *    has ended (its settled, aborted or held row, or a reclaim of the head) before it. A disposition the same pass wrote
  *    next to its own wait (a detached round's acted row can land on either side of it) is the first after the yield; a
@@ -18042,20 +18042,23 @@ function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, unknown>>
   const fixTask = fixLedgerTaskIdFor(pr);
   const reviewKey = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
   let attempted = false;
-  let ran = false;
+  let confirmed = false;
   let yieldRun: string | undefined;
   let ended = false;
   let retries = 0;
   const yieldTo = (run: string) => { [yieldRun, ended, retries] = [run, false, 0]; };
   for (const line of lines) {
-    if (line.head_sha !== pr.headSha || typeof line.step !== "string") continue;
     const step = line.step;
+    // A rung can stand down before reading its head. It still names this PR and task.
+    if (step !== "sweep.fix.prepare_timing" && (line.head_sha === pr.headSha || line.pr_number === pr.prNumber) &&
+        fixRoundProgressed(line, pr, fixTask)) confirmed = true;
+    if (line.head_sha !== pr.headSha || typeof step !== "string") continue;
     if ((step === "fix.dispatch" || step === "fix.retrigger") && line.task_id === fixTask) {
-      [ran, yieldRun] = [true, undefined];
+      [confirmed, yieldRun] = [true, undefined];
     } else if (step === "sweep.disposed") {
       if (line.acted !== true || line.pr_number !== pr.prNumber || typeof line.progress_escalated_key === "string" ||
           (line.disposition !== "blocked-fixable" && line.disposition !== "conflicted")) continue;
-      [attempted, ran] = [true, false];
+      attempted = true;
       if (yieldRun !== undefined && (ended || ++retries >= 2)) yieldRun = undefined;
     } else if (step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP) {
       if (line.pr_number === pr.prNumber && typeof line.review_run === "string") yieldTo(line.review_run);
@@ -18064,7 +18067,7 @@ function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, unknown>>
     } else if (typeof line.run_id === "string" && reviewRowNamesPr(line, reviewKey, pr.prUrl)) {
       if (step === "review.pending_posted") {
         // A takeover hands the wait to the new owner; a fresh claim after an unconfirmed handoff starts one.
-        if (yieldRun !== undefined ? line.took_over_run_id === yieldRun : attempted && !ran) yieldTo(line.run_id);
+        if (yieldRun !== undefined ? line.took_over_run_id === yieldRun : attempted && !confirmed) yieldTo(line.run_id);
       } else if (line.run_id === yieldRun && (REVIEW_RUN_SETTLED_STEPS.has(step) || step === REVIEW_LANE_ABORTED_STEP ||
           REVIEW_HELD_PASS_STEPS.has(step))) {
         ended = true;

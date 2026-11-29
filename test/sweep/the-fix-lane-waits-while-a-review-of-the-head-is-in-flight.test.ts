@@ -1358,6 +1358,55 @@ test("W1-T15005 criterion 3: an owned conflicted head whose dispatch defers on a
   }
 });
 
+test("W1-T15005 criterion 3: a PR with no review in flight dispatches as today after an ordinary fix stops", async (t) => {
+  for (const ending of ["stood-down", "declined"] as const) {
+    await t.test(ending, async (t) => {
+      const countRounds = async (claimAfterRound: boolean) => {
+        const prior = { task_id: TASK, head_sha: HEAD, pr_number: 15005, run_id: DAEMON_RUN };
+        const history = ending === "declined"
+          ? [{ ...prior, step: "fix.dispatch", mode: "ci-log" }, { ...prior, step: "fix.resolved" }]
+          : [];
+        const d = dispatcher(t, history, { reviewState: "none" }, false, undefined, {
+          logToLedger: true,
+          onRound: (path) => appendFileSync(path, `${JSON.stringify({
+            step: "fix.stood_down", site: "rung.strike", task_id: TASK, pr_number: d.pr.prNumber,
+            run_id: DAEMON_RUN, read_head_sha: HEAD, ts: new Date().toISOString(), reason: "stand-down before dispatch",
+          })}\n`),
+        });
+        const pass = daemonPasses(t, d, false);
+        if (ending === "declined") {
+          const { owner } = await otherProcessOwner(t);
+          const held = acquireInflightLock(join(d.root, "state/inflight"), "t15005-claim",
+            { run_id: "fix-round-elsewhere-15005", info: { pid: owner.owner_pid, startedAt: owner.owner_started_at } });
+          try { await pass(); } finally { held.release(); }
+          assert.ok(d.rows.some((row) => row.step === "sweep.fix.checkout_claim_declined" && row.reason === "inflight_lock_owner"));
+        } else {
+          await pass();
+          assert.equal(d.seen.dispatched, 1);
+        }
+
+        if (claimAfterRound) {
+          const runId = `review-PR15005-after-ordinary-${ending}`;
+          const posted = await withLiveWritesAllowed(() => postReviewPending({
+            owner: "o", repo: "fixture", sha: HEAD, taskId: TASK, runId,
+            ledgerPath: d.ledgerPath, prUrl: PR_URL, fetchLifecycle: () => ({ merged: false, closed: false }),
+            fetchStatus: () => ({ statuses: [] }), post: () => {},
+          }));
+          assert.equal(posted.posted, true, posted.posted ? undefined : posted.reason);
+          appendFileSync(d.ledgerPath, `${JSON.stringify({ ...settled(runId), ts: new Date().toISOString() })}\n`);
+        }
+        for (let n = 2; n <= 5; n++) await pass();
+        assert.equal(readLedgerLines(d.ledgerPath).some((row) => row.step === sweep.FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP), false);
+        return d.seen.dispatched;
+      };
+
+      const control = await countRounds(false);
+      assert.equal(control, ending === "declined" ? 0 : 1);
+      assert.equal(await countRounds(true), control, "a later review must leave the ordinary fix dedup in place");
+    });
+  }
+});
+
 test("W1-T15005 criterion 3: a CodeQL repair whose round ended before any review claimed the head dispatches exactly as with no review rows", async (t) => {
   // OBSERVED 2026-11-29 (review of a34c294d1a): with no review in flight, a CodeQL repair declined on a held branch claim
   // (the inflight_lock_owner decline, no fix.dispatch). The claim freed, then reviews claimed the head and posted. The
