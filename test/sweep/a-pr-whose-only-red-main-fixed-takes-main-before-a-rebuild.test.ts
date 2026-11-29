@@ -105,7 +105,7 @@ test("W1-T15108 criterion 1: an unspent main adoption on a light pass files no c
   const disposed = lastDisposed(rows);
   assert.equal(disposed.disposition, "wait");
   assert.equal(disposed.design_hold_main_adoption_decision, "updater-unavailable");
-  assert.match(String(disposed.reason), /cannot take it \(updater-unavailable\) — waiting for a pass that takes main/);
+  assert.match(String(disposed.reason), /is unspent but this pass cannot take it \(updater-unavailable\) — waiting for a pass that takes main/);
 
   // The next pass that has an updater takes main, the adoption that was unspent.
   const full = sweepWorld(rows, parked.h);
@@ -128,7 +128,8 @@ test("W1-T15108 criterion 1: an unspent main adoption on a light pass files no c
       // A light pass has no updater, so it names that decision first whatever else is unavailable.
       assert.equal(lastDisposed(r).design_hold_main_adoption_decision, light ? "updater-unavailable" : decision);
       assert.equal(lastDisposed(r).disposition, "wait", `${decision} (${light ? "light" : "full"} pass) waits`);
-      assert.match(String(lastDisposed(r).reason), new RegExp(decision), "the wait names its transient decision");
+      assert.match(String(lastDisposed(r).reason), new RegExp(light ? "updater-unavailable" : decision),
+        "the wait names its transient decision");
       assert.deepEqual(w.remedies(), [], `${decision} (${light ? "light" : "full"} pass) takes no parked-PR remedy`);
       assert.deepEqual(p.closed, [], `${decision} (${light ? "light" : "full"} pass) closes nothing`);
     }
