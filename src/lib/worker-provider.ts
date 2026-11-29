@@ -5148,8 +5148,10 @@ export async function sendCashRequest(config: Config, input: CashTransportOption
         const requestId = `${prefix}-${++attempts}`;
         const identity: CashRequestIdentity = { requestId, attemptId: prefix, provider: "cash", deployment: input.deployment, endpoint: cashEndpointIdentity(endpoint) };
         const atIso = clock.iso();
-        const reservation = reserveOpenWeightBudget({ ...config, dailyCapUsd: normalCapUsd }, { requestId, identity, deployment: input.deployment,
-          requestBodyBytes, atIso, outputTokenCeiling: input.outputTokenCeiling, ...(input.price ? { price: input.price } : {}) });
+        // Normal posture (no `squeezed`), with the real cap pair so a decision request's share can use
+        // the squeeze-day cap when today's other traffic is in force under it (W1-T14846).
+        const reservation = reserveOpenWeightBudget(config, { requestId, identity, deployment: input.deployment,
+          requestBodyBytes, atIso, outputTokenCeiling: input.outputTokenCeiling, source: input.source, ...(input.price ? { price: input.price } : {}) });
         reservedUsd += reservation.reservedUsd;
         pending = { requestId, identity, atIso, reservation };
         return pending;
@@ -5276,7 +5278,49 @@ export function openWeightUtcDay(atIso: string): string {
 export interface OpenWeightAllowanceState {
   utcDay: string;
   fleetCapUsd?: number;
-  reservations: Record<string, CashReservation>;
+  reservations: Record<string, AllowanceReservation>;
+  /** W1-T14846: settled decision-model dollars per UTC day, the trailing days the share is measured from. */
+  decisionDailyUsd?: Record<string, number>;
+}
+
+/** W1-T14846: a reservation also records who asked and under which posture, so the day's decision
+ *  spend and whether a squeeze-day cap was in force can be read back from the file alone. */
+export type AllowanceReservation = CashReservation & { source?: string; squeezed?: boolean };
+
+/** The `source` that marks a fixed-option decision request (lib/decision-model.ts). */
+export const DECISION_MODEL_CASH_SOURCE = "decision-model";
+/** W1-T14846: the decision share with no settled history, the multiple of the highest trailing day,
+ *  the window, and the ceiling as a fraction of the normal cap. */
+export const DECISION_SHARE_DEFAULT_USD = 0.05;
+export const DECISION_SHARE_MULTIPLE = 3;
+export const DECISION_SHARE_WINDOW_DAYS = 14;
+export const DECISION_SHARE_MAX_FRACTION_OF_NORMAL_CAP = 0.1;
+
+/** The UTC day `days` before `day`. */
+function utcDayBefore(day: string, days: number): string {
+  return openWeightUtcDay(fixedClock(Date.parse(`${day}T00:00:00.000Z`) - days * 24 * 60 * 60 * 1000).iso());
+}
+
+/** W1-T14846: the decision share for `state.utcDay` — 3 x the highest settled decision-model dollars on
+ *  any of the trailing 14 UTC days before it, $0.05 with none, never above 10% of the normal cap. */
+export function decisionShareUsd(state: OpenWeightAllowanceState, normalCapUsd: number): number {
+  const oldest = utcDayBefore(state.utcDay, DECISION_SHARE_WINDOW_DAYS);
+  const days = Object.entries(state.decisionDailyUsd ?? {}).filter(([day]) => day >= oldest && day < state.utcDay);
+  const measured = days.length === 0 ? DECISION_SHARE_DEFAULT_USD
+    : DECISION_SHARE_MULTIPLE * Math.max(...days.map(([, usd]) => usd));
+  return Math.min(measured, DECISION_SHARE_MAX_FRACTION_OF_NORMAL_CAP * normalCapUsd);
+}
+
+function decisionReservations(state: OpenWeightAllowanceState): OpenWeightAllowanceState {
+  return { utcDay: state.utcDay, reservations: Object.fromEntries(Object.entries(state.reservations)
+    .filter(([, row]) => row.source === DECISION_MODEL_CASH_SOURCE)) };
+}
+
+/** Today's decision share, what decision requests have committed against it, and the part still unused. */
+export function decisionShareReading(state: OpenWeightAllowanceState, normalCapUsd: number): { shareUsd: number; committedUsd: number; unusedUsd: number } {
+  const shareUsd = decisionShareUsd(state, normalCapUsd);
+  const committedUsd = openWeightCommittedUsd(decisionReservations(state));
+  return { shareUsd, committedUsd, unusedUsd: Math.max(0, shareUsd - committedUsd) };
 }
 
 /** Committed spend = the settled figure where one was read back, the conservative reservation
@@ -5322,7 +5366,9 @@ export class OpenWeightAllowanceExhaustedError extends RmdError {
     const posture = detail.squeezed === true ? "squeezed" : "normal";
     const bound = limit === "foundry-claude"
       ? `foundry-claude cap (FOUNDRY_CLAUDE_DAILY_CAP_USD.${posture}, ${posture} posture)`
-      : `dailyCapUsd (fleet limit, ${posture} posture)`;
+      : limit === "decision-share"
+        ? `decision-share limit (dailyCapUsd less the decision requests' unused share, ${posture} posture)`
+        : `dailyCapUsd (fleet limit, ${posture} posture)`;
     // Kind "usage", the same discriminant `GhReadCadenceRefusal` carries: both are a LIMIT refusing
     // a call that was otherwise well-formed, not a malformed request. Adopting the shared envelope
     // rather than extending `Error` directly is what `test/error-subclass-census.test.ts` asks a new
@@ -5344,8 +5390,9 @@ export class OpenWeightAllowanceExhaustedError extends RmdError {
   }
 }
 
-/** The two limits a cash reservation is checked against. */
-export type CashAllowanceLimitName = "fleet" | "foundry-claude";
+/** The limits a cash reservation is checked against. W1-T14846 added `decision-share`: the slice of
+ *  the cap kept for fixed-option decision requests, which other traffic may not spend. */
+export type CashAllowanceLimitName = "fleet" | "foundry-claude" | "decision-share";
 
 function openWeightAllowanceReset(day: string): string {
   return fixedClock(Date.parse(`${day}T00:00:00.000Z`) + 24 * 60 * 60 * 1000).iso();
@@ -5378,8 +5425,22 @@ function parseOpenWeightAllowance(snapshot: string | undefined, path: string, ut
   }
   if (requireFleetCap && parsed.utcDay > utcDay && !preserveDay)
     throw new Error(`shared cash allowance is already on ${parsed.utcDay}; refusing an older ${utcDay} request`);
-  return { utcDay: preserveDay ? parsed.utcDay : utcDay, fleetCapUsd: parsed.fleetCapUsd,
-    reservations: preserveDay || parsed.utcDay === utcDay ? parsed.reservations : {} };
+  const day = preserveDay ? parsed.utcDay : utcDay;
+  const decisionDailyUsd = keptDecisionDays(parsed.decisionDailyUsd, day);
+  return { utcDay: day, fleetCapUsd: parsed.fleetCapUsd,
+    reservations: preserveDay || parsed.utcDay === utcDay ? parsed.reservations : {},
+    ...(decisionDailyUsd === undefined ? {} : { decisionDailyUsd }) };
+}
+
+/** W1-T14846: the per-day decision summary carried across a day rollover, pruned to the share's window.
+ *  An entry that is not a finite non-negative number is dropped, which can only lower the share toward
+ *  its no-history default; it never refuses spend the way an unreadable reservation does. */
+function keptDecisionDays(summary: unknown, utcDay: string): Record<string, number> | undefined {
+  if (summary === undefined || summary === null || typeof summary !== "object" || Array.isArray(summary)) return undefined;
+  const oldest = utcDayBefore(utcDay, DECISION_SHARE_WINDOW_DAYS);
+  const kept = Object.fromEntries(Object.entries(summary as Record<string, unknown>).filter(([day, usd]) =>
+    /^\d{4}-\d{2}-\d{2}$/.test(day) && day >= oldest && day <= utcDay && typeof usd === "number" && Number.isFinite(usd) && usd >= 0)) as Record<string, number>;
+  return Object.keys(kept).length === 0 ? undefined : kept;
 }
 
 function configuredCashCap(config: Config, squeezed?: boolean): number {
@@ -5388,9 +5449,47 @@ function configuredCashCap(config: Config, squeezed?: boolean): number {
   return cap;
 }
 
-function cashAllowanceLimits(state: OpenWeightAllowanceState, cap: number, deployment: string, squeezed?: boolean) {
-  const limits: { committedUsd: number; capUsd: number; limit: CashAllowanceLimitName }[] =
-    [{ committedUsd: openWeightCommittedUsd(state), capUsd: Math.min(cap, state.fleetCapUsd ?? Infinity), limit: "fleet" }];
+/** W1-T14846: the normal and squeeze-day caps beside the posture's own, so the decision share can be
+ *  sized from the normal cap and a decision request can use the largest cap in force today. */
+interface CashCaps { postureUsd: number; normalUsd: number; squeezedUsd: () => number }
+
+function configuredCashCaps(config: Config, squeezed?: boolean): CashCaps {
+  const postureUsd = configuredCashCap(config, squeezed);
+  // Only the posture's own cap must be usable; the other is read as given, so a squeeze-only setup
+  // (normal 0) keeps a zero share rather than refusing the squeeze-day request it already allowed.
+  const readCap = (posture: boolean): number => {
+    const cap = effectiveCashCapUsd(config.dailyCapUsd, { squeezed: posture });
+    return cap !== undefined && Number.isFinite(cap) && cap > 0 ? cap : 0;
+  };
+  // The squeeze-day figure is read only when a decision request needs it (W1-T12413 criterion 3:
+  // a normal-cap refusal never reads it).
+  return { postureUsd, normalUsd: squeezed === true ? readCap(false) : postureUsd,
+    squeezedUsd: () => squeezed === true ? postureUsd : Math.max(readCap(true), postureUsd) };
+}
+
+type CashAllowanceLimit = { committedUsd: number; capUsd: number; limit: CashAllowanceLimitName };
+
+/** The limits one request must fit. `source` is the asker; a decision-model request first tries its
+ *  share (W1-T14846) and, when that does not fit, is checked like any other request. */
+function cashAllowanceLimits(state: OpenWeightAllowanceState, caps: CashCaps, deployment: string, squeezed?: boolean,
+  source?: string): CashAllowanceLimit[] {
+  const fleetCapUsd = state.fleetCapUsd ?? Infinity;
+  const committedUsd = openWeightCommittedUsd(state);
+  const share = decisionShareReading(state, caps.normalUsd);
+  if (source === DECISION_MODEL_CASH_SOURCE) {
+    // The largest cap in force today: a squeezed reservation today means the squeeze-day cap is in force.
+    const squeezeToday = Object.values(state.reservations).some(row => row.squeezed === true);
+    const dayCapUsd = Math.min(Math.max(caps.postureUsd, squeezeToday ? caps.squeezedUsd() : caps.normalUsd), fleetCapUsd);
+    return [
+      { committedUsd: share.committedUsd, capUsd: share.shareUsd, limit: "decision-share" },
+      { committedUsd, capUsd: dayCapUsd, limit: "fleet" },
+    ];
+  }
+  const postureCapUsd = Math.min(caps.postureUsd, fleetCapUsd);
+  const limits: CashAllowanceLimit[] = [
+    { committedUsd, capUsd: postureCapUsd, limit: "fleet" },
+    { committedUsd, capUsd: postureCapUsd - share.unusedUsd, limit: "decision-share" },
+  ];
   if (isFoundryClaudeDeployment(deployment)) {
     const reservations = Object.fromEntries(Object.entries(state.reservations)
       .filter(([, row]) => row.deployment !== undefined && isFoundryClaudeDeployment(row.deployment)));
@@ -5408,6 +5507,8 @@ export interface CashAllowanceObservation {
   attemptsToday: number;
   /** Per deployment, today's attempts with a settled request and the dollars they settled, every paid turn counted. */
   settledToday: Record<string, { attempts: number; settledUsd: number }>;
+  /** W1-T14846: today's decision share, what decision requests committed against it, and its unused part. */
+  decisionShare: { shareUsd: number; committedUsd: number; unusedUsd: number };
 }
 
 /** Observe without locking, reserving or writing; the adapter's later reservation remains binding. */
@@ -5415,7 +5516,7 @@ export function readOpenWeightAllowance(config: Config,
   input: { deployments: readonly string[]; atIso: string; squeezed?: boolean }): CashAllowanceObservation {
   const utcDay = openWeightUtcDay(input.atIso), path = openWeightAllowancePath(config);
   const state = parseOpenWeightAllowance(readFileIfExists(path), path, utcDay, sharedCashAllowancePath(config) !== undefined);
-  const cap = configuredCashCap(config, input.squeezed);
+  const caps = configuredCashCaps(config, input.squeezed);
   // A refused request is never written, so an attempt the allowance stopped mid-loop keeps only its paid turns here.
   const attempts = new Set<string>();
   const settledAttempts = new Map<string, Set<string>>();
@@ -5430,8 +5531,9 @@ export function readOpenWeightAllowance(config: Config,
     into.attempts = seen.size;
     into.settledUsd += row.settledUsd;
   }
-  return { resetAt: openWeightAllowanceReset(utcDay), attemptsToday: attempts.size, settledToday, deployments: input.deployments.map(deployment => {
-    const limits = cashAllowanceLimits(state, cap, deployment, input.squeezed);
+  return { resetAt: openWeightAllowanceReset(utcDay), attemptsToday: attempts.size, settledToday,
+    decisionShare: decisionShareReading(state, caps.normalUsd), deployments: input.deployments.map(deployment => {
+    const limits = cashAllowanceLimits(state, caps, deployment, input.squeezed);
     const tightest = limits.reduce((a, b) => a.capUsd - a.committedUsd <= b.capUsd - b.committedUsd ? a : b);
     return { deployment, ...tightest, remainingUsd: tightest.capUsd - tightest.committedUsd };
   }) };
@@ -5560,6 +5662,24 @@ export function effectiveCashCapUsd(
   return opts.squeezed === true ? squeezed : normal;
 }
 
+/** W1-T14846: admit one reservation or throw the limit that refuses it. A decision-model request fits
+ *  its share and the day's largest cap in force; when its share is spent it is checked like any other
+ *  request, without the share subtracted (the share is its own). Returns the fleet limit it was held to. */
+function admitCashReservation(state: OpenWeightAllowanceState, caps: CashCaps, deployment: string, squeezed: boolean | undefined,
+  source: string | undefined, wantUsd: number, utcDay: string): CashAllowanceLimit {
+  const refusal = (limits: CashAllowanceLimit[]) => limits.find(limit => limit.committedUsd + wantUsd > limit.capUsd);
+  const fleet = (limits: CashAllowanceLimit[]) => limits.find(limit => limit.limit === "fleet")!;
+  if (source === DECISION_MODEL_CASH_SOURCE) {
+    const inShare = cashAllowanceLimits(state, caps, deployment, squeezed, source);
+    if (refusal(inShare) === undefined) return fleet(inShare);
+  }
+  const ordinary = cashAllowanceLimits(state, caps, deployment, squeezed)
+    .filter(limit => source !== DECISION_MODEL_CASH_SOURCE || limit.limit !== "decision-share");
+  const refused = refusal(ordinary);
+  if (refused !== undefined) throw new OpenWeightAllowanceExhaustedError({ ...refused, wantUsd, utcDay, squeezed: squeezed === true });
+  return fleet(ordinary);
+}
+
 export function reserveOpenWeightBudget(
   config: Config,
   input: {
@@ -5580,6 +5700,8 @@ export function reserveOpenWeightBudget(
     outputTokenCeiling?: number;
     /** The caller's own price row; omitted means the deployment's row in the price table. */
     price?: OpenWeightPrice;
+    /** W1-T14846: who asks. `decision-model` requests are admitted inside their measured share. */
+    source?: string;
   },
 ): { reservedUsd: number; committedUsd: number; capUsd: number } {
   if (input.identity && (!validCashIdentity(input.identity) || input.identity.requestId !== input.requestId || input.identity.deployment !== input.deployment)) {
@@ -5590,29 +5712,36 @@ export function reserveOpenWeightBudget(
     requestId: input.requestId, deployment: input.deployment, squeezed: input.squeezed === true });
   // One nonce is shared by this helper's bounded CAS retries; a later helper invocation can never reuse it.
   const invocationNonce = randomUUID();
-  const configuredCapUsd = configuredCashCap(config, input.squeezed);
+  const caps = configuredCashCaps(config, input.squeezed);
   const utcDay = openWeightUtcDay(input.atIso);
   const wantUsd = openWeightReservationUsd(input.deployment, input.requestBodyBytes, input.extraInputTokens ?? 0,
     input.outputTokenCeiling ?? OPENWEIGHT_MAX_COMPLETION_TOKENS, input.price ?? openWeightPriceFor(input.deployment));
   return mutateOpenWeightAllowance(openWeightAllowancePath(config), utcDay, (state) => {
-    const limits = cashAllowanceLimits(state, configuredCapUsd, input.deployment, input.squeezed);
-    const { capUsd, committedUsd } = limits[0]!;
     if (Object.hasOwn(state.reservations, input.requestId)) {
       throw new Error(`cash allowance request identity already reserved: ${input.requestId}`);
     }
-    for (const limit of limits) {
-      if (limit.committedUsd + wantUsd > limit.capUsd)
-        throw new OpenWeightAllowanceExhaustedError({ ...limit, wantUsd, utcDay, squeezed: input.squeezed === true });
-    }
+    const { capUsd, committedUsd } = admitCashReservation(state, caps, input.deployment, input.squeezed, input.source, wantUsd, utcDay);
     reserveCurrentCanaryPilotRequest({ sharedAllowancePath: sharedPath, requestId: input.requestId,
       identity: input.identity, reservedUsd: wantUsd, invocationNonce });
     return {
       next: { ...state, reservations: { ...state.reservations, [input.requestId]: { reservedUsd: wantUsd, settledUsd: null, deployment: input.deployment,
+        ...(input.source === undefined ? {} : { source: input.source }), ...(input.squeezed === true ? { squeezed: true } : {}),
         ...(input.identity ? { identity: input.identity, accountingState: "held-unknown" as const,
           usageEstimateUsd: null, billedUsd: null, heldUsd: wantUsd } : {}) } } },
       result: { reservedUsd: wantUsd, committedUsd: committedUsd + wantUsd, capUsd },
     };
   }, input.beforeCommit, sharedCashAllowancePath(config) !== undefined);
+}
+
+/** W1-T14846: when a decision-model request settles, the day's settled decision dollars are written
+ *  into the per-day summary the share is measured from. Any other settlement leaves it unchanged. */
+function decisionDaySummary(state: OpenWeightAllowanceState, reservations: OpenWeightAllowanceState["reservations"],
+  source: string | undefined): Pick<OpenWeightAllowanceState, "decisionDailyUsd"> {
+  if (source !== DECISION_MODEL_CASH_SOURCE) return {};
+  const settledUsd = Object.values(reservations)
+    .filter(row => row.source === DECISION_MODEL_CASH_SOURCE && row.settledUsd !== null)
+    .reduce((total, row) => total + row.settledUsd!, 0);
+  return { decisionDailyUsd: { ...(state.decisionDailyUsd ?? {}), [state.utcDay]: settledUsd } };
 }
 
 /** A receipt settles once. Without usage, retain the entire reservation and its identity. */
@@ -5627,8 +5756,9 @@ export function settleOpenWeightBudget(
     const row = state.reservations[input.requestId];
     if (state.utcDay !== utcDay || row === undefined || !row.identity || !cashIdentityMatches(row.identity, input.identity))
       return { next: state, result: undefined };
-    const recorded = recordCashAccounting(row, input);
-    return { next: { ...state, reservations: { ...state.reservations, [input.requestId]: recorded } }, result: recorded };
+    const recorded: AllowanceReservation = recordCashAccounting(row, input);
+    const reservations = { ...state.reservations, [input.requestId]: recorded };
+    return { next: { ...state, reservations, ...decisionDaySummary(state, reservations, row.source) }, result: recorded };
   }, undefined, sharedCashAllowancePath(config) !== undefined, false, true);
   settleCurrentCanaryPilotRequest({ sharedAllowancePath: sharedPath, requestId: input.requestId, identity: input.identity,
     originalActualUsd: input.actualUsd, globalSettlement: settled });
@@ -5802,8 +5932,9 @@ export interface OpenWeightWorkerResult {
   budgetSettledUsd: number;
   budgetRefused: boolean;
   cashAllowanceResetAt?: string;
-  /** W1-T10384: the limit that refused, when `budgetRefused`. */
-  cashAllowanceLimit?: CashAllowanceLimitName;
+  /** W1-T10384: the limit that refused, when `budgetRefused`. A decision-share refusal reads as
+   *  `fleet` here: to a worker's caller it is the fleet cap (W1-T14846). */
+  cashAllowanceLimit?: Exclude<CashAllowanceLimitName, "decision-share">;
   externalEffect?: ExternalEffectResult;
 }
 
@@ -6649,7 +6780,9 @@ function openWeightResult(input: {
     budgetReservedUsd: input.budgetReservedUsd ?? 0,
     budgetSettledUsd: input.budgetSettledUsd ?? 0,
     budgetRefused: input.budgetRefused ?? false,
-    ...(input.error instanceof OpenWeightAllowanceExhaustedError ? { cashAllowanceResetAt: input.error.resetAt, cashAllowanceLimit: input.error.limit } : {}),
+    // A decision-share refusal of ordinary traffic is a fleet-cap refusal to the worker's caller (W1-T14846).
+    ...(input.error instanceof OpenWeightAllowanceExhaustedError ? { cashAllowanceResetAt: input.error.resetAt,
+      cashAllowanceLimit: input.error.limit === "foundry-claude" ? "foundry-claude" as const : "fleet" as const } : {}),
     ...(input.deploymentAbsent ? { openWeightDeploymentAbsent: input.deploymentAbsent } : {}),
     ...(input.error instanceof CashCapacityShortfallFailure ? { openWeightCapacityShortfall: {
       reason: "capacity_shortfall" as const, deployment: input.model,
