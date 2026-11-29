@@ -13897,14 +13897,20 @@ export async function postReviewStatusGuarded(
           const reason = "token_unrenewable";
           appendLedger(opts.ledgerPath, { run_id: opts.runId, task_id: opts.taskId, step: "review.post_refused",
             head_sha: opts.sha, pr_url: opts.prUrl, attempted_state: opts.state, reason, phase: "status_history" });
-          return { posted: false, reason };
+          return { posted: false, effectiveState: "pending", effectiveVerdict: { ...(opts.verdict ?? {
+            state: "success", criteria: [], testTheater: false, floorDegraded: false, capped: false, keywordOnly: false,
+            planOnly: false, summary: opts.description ?? "remudero-review: PASS",
+          }), state: "pending" }, reason };
         }
         history = await readHistoryOnce();
         if (history.kind === "unreadable" && history.unauthorized) {
           const reason = "token_unrenewable";
           appendLedger(opts.ledgerPath, { run_id: opts.runId, task_id: opts.taskId, step: "review.post_refused",
             head_sha: opts.sha, pr_url: opts.prUrl, attempted_state: opts.state, reason, phase: "status_history" });
-          return { posted: false, reason };
+          return { posted: false, effectiveState: "pending", effectiveVerdict: { ...(opts.verdict ?? {
+            state: "success", criteria: [], testTheater: false, floorDegraded: false, capped: false, keywordOnly: false,
+            planOnly: false, summary: opts.description ?? "remudero-review: PASS",
+          }), state: "pending" }, reason };
         }
       }
       const computed: ReviewVerdict = { ...opts.verdict, state: "success", criteria: opts.verdict?.criteria ?? [],

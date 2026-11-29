@@ -80,6 +80,8 @@ const UNMET: AcceptanceCriterion[] = [{ claim: "VISIBLE-CLAIM the surface behave
  *  `refuse`: the terminal post answers 401 until the run renews its token (`renewAccepted`), or always. */
 async function reviewFailing(t: TestContext, opts: {
   token: string; refuse?: boolean; renewAccepted?: boolean; runId?: string;
+  passing?: boolean;
+  historyUnauthorized?: boolean;
   /** An ops-catalog task, whose failed verdict lands its private findings through the recorded seam. */
   catalog?: "ops";
   midRun?: (ledgerPath: string) => void;
@@ -96,16 +98,27 @@ async function reviewFailing(t: TestContext, opts: {
   const logged: Array<Record<string, unknown>> = [];
   const renewals: Array<{ force?: boolean }> = [];
   const landings: Array<{ headSha: string; content: string }> = [];
+  let historyReads = 0;
   try {
     return await withGhShim([...(opts.refuse === true ? [REFUSED_POST] : []), ...READS], async (shim) => {
       const verdict = await runReview(hostFor(), {
         owner: "acme", repo: "remudero", prUrl: PR_URL,
-        task: { id: "W1-T15030", acceptance: UNMET, ...(opts.catalog === undefined ? {} : { catalog: opts.catalog }) },
+        task: { id: "W1-T15030", acceptance: opts.passing === true
+          ? [{ claim: "status history refusal is pending", proof: "grep: token_unrenewable in src/lib/review.ts" }]
+          : UNMET,
+          ...(opts.catalog === undefined ? {} : { catalog: opts.catalog }) },
         landReviewFindings: async (_stateDir, input) => {
           landings.push({ headSha: input.headSha, content: input.content });
           return { landed: true, files: [`reviews/pr-${input.prNumber}.md`] };
         },
-        report: "", settingsFile: join(root, "settings.json"), config: { claudeBin: "/bin/true", root } as Config,
+        report: opts.passing === true ? "status history refusal is pending" : "",
+        ...(opts.passing === true ? { headCheckoutDir: REPO_ROOT } : {}),
+        ...(opts.historyUnauthorized === true ? { readReviewStatusHistory: async () => {
+          historyReads++;
+          return historyReads === 1 ? { kind: "readable" as const, failures: [] }
+            : { kind: "unreadable" as const, reason: "history returned HTTP 401", unauthorized: true };
+        } } : {}),
+        settingsFile: join(root, "settings.json"), config: { claudeBin: "/bin/true", root } as Config,
         log: (step, extra = {}) => { logged.push({ ...extra, step }); }, say: () => {},
         account: (r: WorkerResult) => r, spawnReviewer: false, reviewerMount: MOUNT,
         ledgerPath, runId: opts.runId ?? "review-PR1-1",
@@ -1010,11 +1023,35 @@ test("W1-T15030 criterion 1: a passing verdict renews an inherited App token aft
   });
   assert.equal(refused.result.posted, false);
   assert.equal(refused.result.reason, "token_unrenewable");
+  assert.equal(refused.result.effectiveState, "pending", "the second history 401 returns an effective pending state");
+  assert.equal(refused.result.effectiveVerdict?.state, "pending", "the second history 401 carries a pending verdict");
   assert.equal(refused.historyReads, 2, "the production reader retries its second 401 once");
   assert.equal(refused.renewals, 1);
   assert.equal(readLedgerLines(refusedLedgerPath).filter((row) => row.step === "review.post_refused" &&
     row.reason === "token_unrenewable").length, 1, "a second history 401 leaves a named refusal");
   assert.equal(app.exchanges.length, 1, "the default path minted only once for the successful retry");
+
+  const mintRefusedLedgerPath = join(root, "mint-refused-ledger.ndjson");
+  let mintRefusalReads = 0;
+  const mintRefused = await postReviewStatusGuarded({ ...GUARDED, runId: "review-history-mint-refused", state: "success", verdict: PASS,
+    description: "pass", evidence: "executed", ledgerPath: mintRefusedLedgerPath,
+    readReviewStatusHistory: async () => { mintRefusalReads++; return { kind: "unreadable", reason: "history HTTP 401", unauthorized: true }; },
+    renewToken: async () => "token_unrenewable",
+    post: async () => assert.fail("must not publish when renewing a history-read 401 fails") });
+  assert.equal(mintRefused.posted, false);
+  assert.equal(mintRefused.reason, "token_unrenewable");
+  assert.equal(mintRefused.effectiveState, "pending", "an unavailable renewal returns an effective pending state");
+  assert.equal(mintRefused.effectiveVerdict?.state, "pending", "an unavailable renewal carries a pending verdict");
+  assert.equal(mintRefusalReads, 1, "an unavailable renewal is not retried");
+});
+
+test("W1-T15030 criterion 2: runReview withholds a pass when status history stays unreadable after renewal", async (t) => {
+  const run = await reviewFailing(t, { token: "history-token", passing: true, historyUnauthorized: true });
+  assert.equal(run.verdict.state, "pending", `an unpublishable pass is surfaced as pending: ${JSON.stringify(run.verdict)}; ${JSON.stringify(run.rows)}`);
+  assert.equal(run.verdict.verdictWithheld, "token_unrenewable", "the CLI result explains why the pass was withheld");
+  assert.equal(run.terminalPosts, 0, "history 401s prevent any terminal status post");
+  assert.equal(run.rows.some((row) => row.step === "review.post_refused" && row.reason === "token_unrenewable" &&
+    row.phase === "status_history"), true, "the same refusal remains visible in the ledger");
 });
 
 test("W1-T15030 criterion 2: census — every status post, disarm and escalation renews once on 401, then is a named refusal", async (t) => {
