@@ -7723,6 +7723,10 @@ export function decideReviewInFlight(
 /** W1-T15005: the deferral row a fix round writes when a review of its head is in flight. One shape for every site. */
 export const FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP = "sweep.fix_deferred_review_in_flight";
 
+function fixWaitReviewRun(refusal: string | undefined): string | undefined {
+  return refusal?.match(/^fix round waits: review (.+?) of head /)?.[1];
+}
+
 /** W1-T14035/W1-T14177 — the death proof is a snapshot, proven about the run the view's ledger named for the live status the
  *  view's rollup held (INVARIANT one-live-review-owner). THREAT MODEL at the moment the sweep admits a re-run on it:
  *  (1) a live reviewer's claim row reached the ledger after the view was built: this function names it from the fresh ledger.
@@ -26547,8 +26551,18 @@ async function runSweepPinned(
         return admission.reason;
       }
     }
+    // The host may spend time preparing a child after the first check above. Re-read in the
+    // detached action's synchronous start, immediately before invoking dispatchFix, so a review
+    // claim that arrived during preparation can still change this pass's disposition to acted:false.
+    let reviewRunAtDispatch: string | undefined;
     detachPassFix(
-      (onPhase) => work(onPhase, decided).catch((e: unknown) => appendLine(deps.ledgerPath, {
+      (onPhase) => {
+        if (decided !== undefined) {
+          reviewRunAtDispatch = readReviewAtFixDispatch(pr, deps.ledgerPath,
+            decided.reviewInFlight?.inactiveLocalClaims).reviewRun;
+          if (reviewRunAtDispatch !== undefined) return Promise.resolve();
+        }
+        return work(onPhase, decided).catch((e: unknown) => appendLine(deps.ledgerPath, {
         run_id: deps.runId,
         task_id: pr.taskId ?? "SWEEP",
         step: "sweep.fix.dispatch_failed",
@@ -26556,10 +26570,12 @@ async function runSweepPinned(
         head_sha: pr.headSha,
         dedupe_key: dedupeKey,
         error: capStderrExcerpt(String((e as Error)?.message ?? e), STDERR_EXCERPT_CAP),
-      })),
+        }));
+      },
       { actionKind: "fix-dispatch", taskId: escalationTaskIdFor(pr), startedAtMs: deps.now?.(),
         fixKey: claim.fixKey, release: claim.release, abandon: claim.abandon },
     );
+    if (reviewRunAtDispatch !== undefined) return deferFixForReview(pr, claim, reviewRunAtDispatch, dedupeKey);
   }
 
   function releaseFixCapacity(pr: OpenPrView): void {
@@ -28882,6 +28898,8 @@ async function runSweepPinned(
                       ...fixRoute.dispatchRow });
                   }
                   if (refusal) [acted, standDownReason] = [false, refusal];
+                  const waitingReviewRun = fixWaitReviewRun(refusal);
+                  if (waitingReviewRun !== undefined) extraDisposedFields = { ...extraDisposedFields, review_run: waitingReviewRun };
                   break;
                 }
                 const fixOutcome = await fixClaim.run(() => deps.dispatchFix(pr, fixEvidence));
@@ -29386,6 +29404,8 @@ async function runSweepPinned(
                 if (deps.detachFixWait) {
                   const refusal = await detachFixDispatch(pr, (onPhase, decided) => codeqlClaim.run(() => deps.dispatchFix(pr, decided ?? judgedCodeqlEvidence, onPhase, codeqlClaim.control)), codeqlClaim, dedupeKey, judgedCodeqlEvidence);
                   if (refusal) [acted, standDownReason] = [false, refusal];
+                  const waitingReviewRun = fixWaitReviewRun(refusal);
+                  if (waitingReviewRun !== undefined) extraDisposedFields = { ...extraDisposedFields, review_run: waitingReviewRun };
                   break;
                 }
                 const codeqlOutcome = await codeqlClaim.run(() => deps.dispatchFix(pr, judgedCodeqlEvidence));
@@ -30181,6 +30201,8 @@ async function runSweepPinned(
               if (deps.detachFixWait) {
                 const refusal = await detachFixDispatch(pr, (onPhase, decided) => fixClaim.run(() => deps.dispatchFix(pr, decided ?? fixEvidence, onPhase, fixClaim.control)), fixClaim, undefined, fixEvidence);
                 if (refusal) [acted, standDownReason] = [false, refusal];
+                const waitingReviewRun = fixWaitReviewRun(refusal);
+                if (waitingReviewRun !== undefined) extraDisposedFields = { ...extraDisposedFields, review_run: waitingReviewRun };
                 break;
               }
               const dispatchOutcome = await fixClaim.run(() => deps.dispatchFix(pr, fixEvidence));
@@ -30394,6 +30416,8 @@ async function runSweepPinned(
               if (deps.detachFixWait) {
                 const refusal = await detachFixDispatch(pr, (onPhase, decided) => conflictedFixClaim.run(ownedDispatch(onPhase, conflictedFixClaim.control, decided)), conflictedFixClaim, undefined, conflictedEvidence);
                 if (refusal) [acted, standDownReason] = [false, refusal];
+                const waitingReviewRun = fixWaitReviewRun(refusal);
+                if (waitingReviewRun !== undefined) extraDisposedFields = { ...extraDisposedFields, review_run: waitingReviewRun };
                 break;
               }
               const conflictedDispatchOutcome = await conflictedFixClaim.run(ownedDispatch());

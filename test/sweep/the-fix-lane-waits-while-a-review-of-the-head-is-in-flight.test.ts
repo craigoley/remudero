@@ -512,6 +512,44 @@ test("W1-T15005 criterion 1: a round the sweep starts as a run child waits in th
   assert.equal(deferrals([...freed.sweepRows, ...free.rows]).length, 0);
 });
 
+test("W1-T15005 criterion 1: a review claimed during detached preparation prevents dispatch and is disposed unacted", async (t) => {
+  const d = dispatcher(t, [], { reviewState: "none" }, false);
+  const { owner } = await otherProcessOwner(t);
+  const run = "review-PR15005-during-detached-prep";
+  let preparations = 0;
+  let dispatches = 0;
+  sweep.installDetachedWorkHost({
+    hosts: new Set(["review", "fix-dispatch"]), mode: () => "on", spawnReview: async () => undefined,
+    spawnFix: async (input) => {
+      preparations++;
+      appendFileSync(d.ledgerPath, `${JSON.stringify(claim(run, HEAD, owner))}\n`);
+      assert.equal(input.reviewInFlight(), run, "the host's preparation read sees the arriving claim");
+      return undefined; // Fall through to this process's detached path after the simulated preparation delay.
+    },
+  });
+  t.after(() => { sweep.installDetachedWorkHost(undefined); sweep.resetChildWork(); });
+  const rows: Row[] = [];
+  const deps = {
+    ledgerPath: d.ledgerPath, runId: "SWEEP-T15005-late-review", detachFixWait: true,
+    readLedger: () => rows,
+    appendLine: (_path: string, row: Row) => { rows.push(row); appendFileSync(d.ledgerPath, `${JSON.stringify(row)}\n`); },
+    log: (step: string, extra?: Record<string, unknown>) => { rows.push({ step, ...extra }); },
+    arm: () => {}, close: () => assert.fail("a red PR is not closed"), escalate: () => {},
+    dispatchFix: () => { dispatches++; }, claimFixAdmission: () => ({ admitted: true }),
+    readActiveWorkerCount: () => 0, readFixPressure: () => ({ availableMib: 8192, floorMib: 1024 }),
+  } as unknown as sweep.SweepDeps;
+
+  await withLiveWritesAllowed(async () => { await sweep.runSweep([d.pr], deps); await sweep.drainDetachedSweepActions(); });
+
+  assert.equal(preparations, 1, "the real runSweep detached path reached child preparation");
+  assert.equal(dispatches, 0, "THE CLAIM: a live current-head review prevents dispatchFix");
+  assert.deepEqual(deferrals(rows).map((row) => row.review_run), [run]);
+  const disposed = rows.filter((row) => row.step === "sweep.disposed" && row.pr_number === d.pr.prNumber && row.head_sha === HEAD);
+  assert.equal(disposed.some((row) => row.acted === true), false, "no acted:true disposition is written");
+  assert.equal(disposed.at(-1)?.acted, false);
+  assert.equal(disposed.at(-1)?.review_run, run, "the unacted disposition names the review owner");
+});
+
 test("W1-T15005 criterion 1: a CodeQL deduped wait writes one durable row with its review owner", async (t) => {
   const d = dispatcher(t, [claim("review-PR15005-codeql")], {
     checksState: "green", reviewState: "success", mergeable: true, mergeableState: "blocked", autoMergeArmed: true,
