@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 
 import { fixedClock, systemClock } from "./clock.js";
 import { checkoutHeadStamp } from "./checkout-head.js";
@@ -91,23 +92,68 @@ function codeOf(line: string): string {
 }
 
 /** Each hunk's removed and added code lines, with the file its `diff --git` header names. */
-function repairHunks(repairDiff: string): Array<{ file?: string; removed: string[]; added: string[] }> {
+export function repairHunks(repairDiff: string, lineCode = codeOf): Array<{ file?: string; removed: string[]; added: string[] }> {
   const hunks: Array<{ file?: string; removed: string[]; added: string[] }> = [];
   let file: string | undefined, hunk: (typeof hunks)[number] | undefined;
   for (const line of repairDiff.split("\n")) {
     const header = /^diff --git a\/\S+ b\/(\S+)/.exec(line);
-    if (header || line.startsWith("@@")) {
-      if (header) file = header[1];
+    if (line.startsWith("diff --git ") || line.startsWith("@@")) {
+      if (!line.startsWith("@@")) file = header?.[1];
       hunk = undefined;
       continue;
     }
+    const destination = /^\+\+\+ "?b\/(.+?)"?(?:\t.*)?$/.exec(line);
+    if (!hunk && destination) file = destination[1];
     if (line.startsWith("---") || line.startsWith("+++") || !/^[-+]/.test(line)) continue;
-    const code = codeOf(line.slice(1));
+    const code = lineCode(line.slice(1));
     if (!code) continue;
     if (!hunk) hunks.push(hunk = { file, removed: [], added: [] });
     (line.startsWith("-") ? hunk.removed : hunk.added).push(code);
   }
   return hunks;
+}
+
+export function* scanSourceTokens(source: string): Generator<{ kind: SyntaxKind; text: string; start: number }> {
+  const scanner = createScanner(true, undefined, source);
+  const templateBraces: number[] = [];
+  let previous = "=", lastEnd = -1;
+  for (let kind = scanner.scan(); kind !== SyntaxKind.EndOfFile; kind = scanner.scan()) {
+    if ((kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken) &&
+        /^(?:=|=>|\(|\[|\{|,|:|;|\?|return|case|throw|yield|!|&&|\|\||\?\?)$/.test(previous)) {
+      kind = scanner.reScanSlashToken();
+    }
+    if (kind === SyntaxKind.PrivateIdentifier && scanner.getTokenEnd() === scanner.getTokenStart()) {
+      kind = scanner.reScanHashToken();
+    }
+    if (kind === SyntaxKind.TemplateHead) templateBraces.push(0);
+    else if (templateBraces.length > 0 && kind === SyntaxKind.OpenBraceToken) templateBraces[templateBraces.length - 1]++;
+    else if (templateBraces.length > 0 && kind === SyntaxKind.CloseBraceToken) {
+      if (templateBraces[templateBraces.length - 1] === 0) {
+        kind = scanner.reScanTemplateToken(false);
+        if (kind === SyntaxKind.TemplateTail) templateBraces.pop();
+      } else templateBraces[templateBraces.length - 1]--;
+    }
+    if (scanner.getTokenEnd() <= lastEnd) return;
+    lastEnd = scanner.getTokenEnd();
+    previous = scanner.getTokenText();
+    yield { kind, text: previous, start: scanner.getTokenStart() };
+  }
+}
+
+/** One identifier replacement. The gardener also recognizes repeated occurrences of the same replacement. */
+export function pureIdentifierRename(before: string, after: string, allowRepeated = false): { old: string; next: string } | undefined {
+  const tokenize = (line: string) => allowRepeated
+    ? (line.match(SOURCE_TOKEN) ?? []).map((text) => ({ text, identifier: IDENTIFIER.test(text) }))
+    : Array.from(scanSourceTokens(line), ({ kind, text }) => ({ text, identifier: kind === SyntaxKind.Identifier }));
+  const oldTokens = tokenize(before), newTokens = tokenize(after);
+  if (oldTokens.length !== newTokens.length) return undefined;
+  const changed = oldTokens.flatMap((old, i) => old.text === newTokens[i]!.text ? [] : [{ old, next: newTokens[i]! }]);
+  const first = changed[0];
+  if (first && (allowRepeated || changed.length === 1) && first.old.identifier && first.next.identifier &&
+      changed.every(({ old, next }) => old.text === first.old.text && next.text === first.next.text)) {
+    return { old: first.old.text, next: first.next.text };
+  }
+  return undefined;
 }
 
 /** How one added line dodges the gate that matched one removed line, if it does. */
@@ -117,12 +163,8 @@ function lineDodge(before: string, after: string, gateRegex: RegExp): "token-dod
       if (stringValue(literal) === rebuilt.value && before.replace(literal, "<token>") === after.replace(rebuilt.expression, "<token>")) return "token-dodge";
     }
   }
-  const oldTokens = before.match(SOURCE_TOKEN) ?? [], newTokens = after.match(SOURCE_TOKEN) ?? [];
-  if (oldTokens.length !== newTokens.length) return undefined;
-  const changed = oldTokens.flatMap((old, i) => old === newTokens[i] ? [] : [{ old, next: newTokens[i]! }]);
-  const first = changed[0];
-  if (first && changed.every(({ old, next }) => old === first.old && next === first.next && IDENTIFIER.test(old) && IDENTIFIER.test(next)) &&
-      matchesGate(gateRegex, first.old) && !matchesGate(gateRegex, first.next)) return "rename-dodge";
+  const rename = pureIdentifierRename(before, after, true);
+  if (rename && matchesGate(gateRegex, rename.old) && !matchesGate(gateRegex, rename.next)) return "rename-dodge";
   return undefined;
 }
 

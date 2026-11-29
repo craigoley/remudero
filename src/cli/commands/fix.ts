@@ -12,6 +12,7 @@ import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFi
 import { assessRefreshClearance, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
 import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead } from "../../lib/fix-round-base.js";
+import { CENSUS_RENAME_DODGE, readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
 import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
 import { readFixScopeHistory } from "../../lib/fix-scope-history.js";
 import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFields, fixRungInputsUnchanged, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, requeuedCheckKeysFromLedger, type JobRequeueOutcome } from "../../lib/sweep.js";
@@ -2034,6 +2035,11 @@ function lastCommitRefusalPromptLines(
   }
   const paths = Array.isArray(last?.undeclared) ? last.undeclared.map(String) : [];
   if (!last) return [];
+  if (typeof last.reason === "string" && last.reason.startsWith(CENSUS_RENAME_DODGE)) return [
+    "",
+    `LAST ROUND'S CHANGE WAS REFUSED — ${last.reason}`,
+    "never rename, re-spell or relocate code so a census or test regex stops seeing it; rework the change to the gate's convention, or report NEEDS_DESIGN naming the gate if the gate itself is wrong.",
+  ];
   const omitted = typeof last?.undeclared_omitted === "number" ? ` (and ${last.undeclared_omitted} more)` : "";
   return [
     "",
@@ -2579,6 +2585,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     deriveChangesetClaimUpdate,
   } = fixCommandHelpers(host);
   const roundRows: Record<string, unknown>[] = [];
+  let renameDodgeBaseSha: string | undefined;
   const readHostedProofs: HostedFixProofReader = opts.hostedProofReader ?? ((headSha, proofs) =>
     readHostedFixProofResults({ owner: opts.reviewBase.owner, repo: opts.reviewBase.repo, headSha, proofs }));
   let roundModelFields: { requested_model: string | null; served_model: string | null; served_model_reason?: string } | undefined;
@@ -4775,7 +4782,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         : []),
       // W1-T4207: the previous strike's refused commit, named from its own `fix.commit_refused` row.
       ...lastCommitRefusalPromptLines(
-        (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(),
+        [...roundLedger, ...roundRows],
         opts.taskId,
         fixDeclaredPaths,
       ),
@@ -5128,6 +5135,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const censusCheck = await host.checkFixCensusSnapshotAsync(opts.worktreePath, await censusSnapshotForCheck(opts.worktreePath,
       censusSnapshotPath, currentMergeConflict !== undefined, deps.writeFixCensusSnapshot, deps.log), deps.log);
     const workerHeadCreatedLocally = host.workerCreatedCurrentHead(opts.worktreePath, workerHeadReflogBefore);
+    const checkRoundRename = async (head?: "HEAD") => {
+      const base = renameDodgeBaseSha ?? roundStartSha;
+      if (base === undefined) return undefined;
+      const input = await readRenameDodgeRound(opts.worktreePath, base, head);
+      return input && await renameDodgeRefusal(input);
+    };
+    let renameRefusal = await checkRoundRename();
 
     // W1-T3727: THE HARNESS COMMITS FOR A SHELL-LESS ROUND, here — before `readRoundCommits` decides
     // what this round produced and `deps.push` carries. CALLED UNCONDITIONALLY: the helper's own
@@ -5135,15 +5149,16 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // would be a branch no default-config test reaches, which `diff-coverage` refuses by name.
     // W1-T4458 (ii): `commitCount` is the REAL commits-ahead of `roundStartSha`, never a hardcoded 0,
     // so a commit the worker made itself is pushed, not re-read as "the worker changed nothing".
-    let harnessCommitRefusalReason: string | undefined;
+    let harnessCommitRefusalReason = renameRefusal;
     let harnessCommitUndeclared: readonly string[] = [];
     let harnessCommitMarkerFiles: readonly string[] = [];
     let harnessCommittedSha: string | undefined;
     let ownRows: string[] = [];
     const fixLeftEdits = () => (deps.worktreeHasUncommittedChanges ?? host.worktreeHasUncommittedChanges)(opts.worktreePath);
     const harnessCommit = (report: string, options: Pick<Parameters<typeof host.harnessCommitForShellLessWorker>[0], "subjectSource" | "derivedCommit" | "fixOutcome"> = {}, candidate?: { branch: string; base: string }) => {
-      if (censusCheck?.refusal) {
-        harnessCommitRefusalReason = censusCheck.refusal.text;
+      const refusal = renameRefusal ?? censusCheck?.refusal?.text;
+      if (refusal) {
+        harnessCommitRefusalReason = refusal;
         return 0;
       }
       return (deps.harnessCommitForShellLessWorker ?? host.harnessCommitForShellLessWorker)({
@@ -5252,8 +5267,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         outcome: asked.kind,
         ...(answer ? { ...askReceipt.ledgerFields(answer), session_id: answer.sessionId, cost_usd: answer.costUsd, num_turns: answer.numTurns } : {}),
       });
+      renameRefusal = await checkRoundRename();
       if (answer) {
-        harnessCommitRefusalReason = undefined;
+        harnessCommitRefusalReason = renameRefusal;
         harnessCommitUndeclared = [];
         // The last outcome in the resumed report can explicitly authorize a derived subject.
         const answeredReport = `${workerTranscript(fixResult)}\n${workerTranscript(answer)}`;
@@ -5286,7 +5302,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         harnessCommitCount = 0;
       }
     }
-    const harnessCommitRefused = harnessCommitRefusalReason !== undefined && harnessCommitCount === 0;
+    let harnessCommitRefused = harnessCommitRefusalReason !== undefined && harnessCommitCount === 0;
     const mergeCommitRefused = harnessCommitRefused && harnessCommitRefusalReason === host.MERGE_HEAD_ABSENT_REASON;
     if (mergeCommitRefused) consecutiveMergeRefusalReasons.push(host.MERGE_HEAD_ABSENT_REASON);
     else consecutiveMergeRefusalReasons.length = 0;
@@ -5348,7 +5364,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         deps.log("fix.round_commits_read_error", { attempt, error: String((e as Error)?.message ?? e) });
       }
     }
-    const roundIsRetrigger = (fixAction.kind === "legacy" || fixAction.kind === "commit") &&
+    const roundIsRetrigger = !renameRefusal && (fixAction.kind === "legacy" || fixAction.kind === "commit") &&
       roundCommits.length > 0 && roundCommits.every(isRetriggerShapedCommit);
     const roundDiffEvidence = {
       diff_stat: roundCommits.map(c => c.diffStat ?? { changed_files: c.changedFiles }),
@@ -5382,7 +5398,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           `spending strike ${attempt}/${opts.strikeCap}: ${opts.prUrl}`,
       );
     } else {
-      if (fixAction.kind !== "scope-needed" && (!harnessCommitRefused || mergeCommitRefused || markerCommitRefused || censusCheck?.refusal !== undefined)) strikes = attempt;
+      if (renameRefusal || (fixAction.kind !== "scope-needed" && (!harnessCommitRefused || mergeCommitRefused || markerCommitRefused || censusCheck?.refusal !== undefined))) strikes = attempt;
       deps.log("fix.dispatch", {
         round_id: roundId,
         ...fixReceipt.joinFields(),
@@ -5422,7 +5438,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     }
     sessionToResume = fixResult.sessionId;
     previousForResume = fixResult;
-    if (harnessCommitRefused && fixAction.kind !== "scope-needed") {
+    const logCommitRefusal = () => {
       const scopeAmendment = scopeAmendmentFromFixReport(workerTranscript(fixResult));
       deps.log("fix.commit_refused", {
         round_id: roundId,
@@ -5438,7 +5454,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ...undeclaredPathsLedgerFields(harnessCommitUndeclared),
         ...(markerCommitRefused ? { conflict_marker_files: harnessCommitMarkerFiles } : {}),
       });
-    }
+    };
+    if (harnessCommitRefused && !renameRefusal && fixAction.kind !== "scope-needed") logCommitRefusal();
     const fixClaimFields: Record<string, unknown> = {};
     // W1-T6003: a claim released before this round's fix.done (the flake path's CI wait) is still named on it.
     let releasedClaimId: string | undefined;
@@ -5512,6 +5529,15 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
       releaseRoundClaim();
     };
+    const refuseRename = (reason: string): void => {
+      // The next strike must still see a refused worker-owned commit in its diff.
+      renameDodgeBaseSha ??= roundStartSha;
+      harnessCommitRefusalReason = reason;
+      harnessCommitRefused = true;
+      strikes = attempt;
+      logCommitRefusal();
+      logFixDone(undefined, "commit_refused");
+    };
     const logPushedRoundDone = (landing: FixRoundLanding, waitsNext: boolean): void => { // W1-T9618: only a landed round is FIXED; one that did not land spends no strike
       const pushedHeadSha = landing.landed ? landing.remoteHead ?? expectedHeadShaForPush : undefined;
       // W1-T13991: a round about to wait on CI for its own push keeps its claim through this row instead of releasing it,
@@ -5571,6 +5597,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           if (turn.kind !== "spawned") return;
           const turnResult = deps.account(turn.result);
           selfCheckCostUsd += turnResult.costUsd ?? 0;
+          renameRefusal = await checkRoundRename();
+          if (renameRefusal) return;
           if (fixHarnessOwnsGit && fixLeftEdits()) (deps.harnessCommitForShellLessWorker ?? host.harnessCommitForShellLessWorker)({
             harnessOwnsGit: true, commitCount: 0, ...(opts.guardRoundHead ? { priorHeadSha: commitSha, branch: opts.branch } : {}),
             report: workerTranscript(turnResult), worktreePath: opts.worktreePath, declaredPaths: [...fixDeclaredPaths, ...ownRows],
@@ -5622,6 +5650,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     host.harvestFollowupsFromReport(workerTranscript(fixResult), harvestContext);
 
+    if (renameRefusal && fixAction.kind !== "hand-off") {
+      refuseRename(renameRefusal);
+      continue;
+    }
     if (fixAction.kind === "verify-base") {
       const files = baseReproductionFiles(priorCiFailures ?? []);
       let verified = false;
@@ -5794,6 +5826,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           partialHead = repair?.head;
           if (partialHead === undefined) return undefined;
           expectedHeadShaForPush = partialHead;
+          renameRefusal = await checkRoundRename("HEAD");
+          if (renameRefusal) return undefined;
           const lease = opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
           const pushed = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, partialHead, lease, ownedSessionPushGuard),
             partialHead, "rung.strike");
@@ -5867,6 +5901,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (workflowPaths.length > 0 || instrumentPaths.length > 0 || unfiledScope) {
         const scopeKind = workflowPaths.length > 0 ? "workflow" : instrumentPaths.length > 0 ? "instrument" : "unfiled";
         const repairedHead = await pushScopeRepair();
+        if (renameRefusal) {
+          refuseRename(renameRefusal);
+          continue;
+        }
         const { reason, issueUrl } = await escalateScope(scopeKind, repairedHead);
         finishScopeRound();
         return finish({ outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason, issueUrl });
@@ -5918,6 +5956,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         return finish({ outcome: "stood_down", review, strikes, retriggers, reason: "awaiting scope amendment merge" });
       }
       const repairedHead = await pushScopeRepair();
+      if (renameRefusal) {
+        refuseRename(renameRefusal);
+        continue;
+      }
       const refusal = `${amendment.reason}: ${amendment.detail}`;
       deps.log("fix.commit_refused", { round_id: roundId, strike: attempt, round, head_sha: priorHeadSha,
         reason: `non-test paths need scope (${refusal})` + (repairedHead ? `. In-scope repairs pushed in ${repairedHead}. Scope still needed for ${paths.join(", ")}` : ""),
@@ -5994,6 +6036,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       workerProofResults = await runWorkerAcceptanceProofs({ worktreePath: opts.worktreePath,
         headSha: expectedHeadShaForPush, criteria: unmet }, opts.workerProofIo);
     }
+    renameRefusal ??= await checkRoundRename("HEAD");
+    if (renameRefusal) {
+      refuseRename(renameRefusal);
+      continue;
+    }
     let landing: FixRoundLanding = { landed: false, outcome: "failed", reason: "the push did not return" };
     try {
       const priorHeadSha = opts.guardRoundHead && fixHarnessOwnsGit && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
@@ -6008,6 +6055,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     if (roundPush === "refused") continue;
     if (roundPush) return finish({ ...roundPush, strikes: unlandedStrikes() });
     if (!landing.landed) return finish(notLandedOutcome(landing));
+    renameDodgeBaseSha = undefined;
 
     recordHeadProviderAfterPush(
       {
