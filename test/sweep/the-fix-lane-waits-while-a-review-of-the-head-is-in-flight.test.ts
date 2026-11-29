@@ -197,7 +197,7 @@ test("W1-T15005 criterion 2: a fix round dispatches once the review ends or its 
     t.after(() => { sweep.installDetachedWorkHost(undefined); sweep.resetChildWork(); });
     const run = async (runId: string) => withLiveWritesAllowed(async () => sweep.runSweep([d.pr], {
       ledgerPath: d.ledgerPath, runId, detachFixWait: true,
-      readLedger: () => readLedgerLines(d.ledgerPath) as Row[], appendLine: (_path: string, row: Row) => append(row),
+      readLedger: () => readLedgerLines(d.ledgerPath), appendLine: (_path: string, row: Row) => append(row),
       log: (step: string, extra?: Record<string, unknown>) => append({ step, ...extra }),
       arm: () => {}, close: () => assert.fail("a red PR is not closed"), escalate: () => {},
       dispatchFix: d.effects.dispatchFix!, claimFixAdmission: () => ({ admitted: true }),
@@ -578,7 +578,7 @@ test("W1-T15005 criterion 1: a review claimed during detached preparation preven
     spawnFix: async (input) => {
       preparations++;
       appendFileSync(d.ledgerPath, `${JSON.stringify(claim(run, HEAD, owner))}\n`);
-      assert.equal(input.reviewInFlight(), run, "the host's preparation read sees the arriving claim");
+      assert.equal(input.reviewInFlight?.(), run, "the host's preparation read sees the arriving claim");
       return undefined; // Fall through to this process's detached path after the simulated preparation delay.
     },
   });
