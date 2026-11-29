@@ -30,10 +30,7 @@ export const PRECEDENCE_WIDTH_REASON = "host-worker-budget";
 const buildWaitedLonger = (waiterSinceMs: number, buildWaitingSinceMs: number | undefined): boolean =>
   buildWaitingSinceMs !== undefined && Number.isFinite(buildWaitingSinceMs) && buildWaitingSinceMs < waiterSinceMs;
 
-/** The heads that take the next free worker before the build: past one cadence, and waiting no less long than it. */
-const outrankingHeads = (heads: readonly WaitingGreenHead[], nowMs: number, cadenceMs: number,
-  buildWaitingSinceMs: number | undefined): WaitingGreenHead[] =>
-  heads.filter((head) => nowMs - head.sinceMs > cadenceMs && !buildWaitedLonger(head.sinceMs, buildWaitingSinceMs));
+const pastCadence = (head: WaitingGreenHead, nowMs: number, cadenceMs: number): boolean => nowMs - head.sinceMs > cadenceMs;
 
 /** Pure. `yield` when the width decision's reason is host-worker-budget and a green head has waited for review longer
  *  than one cadence and no less long than the build demand (`buildWaitingSinceMs`, absent when nothing is dispatchable);
@@ -43,7 +40,8 @@ export function reviewPrecedence(input: {
   buildWaitingSinceMs?: number;
 }): ReviewPrecedence {
   if (input.widthReason !== PRECEDENCE_WIDTH_REASON || !(input.cadenceMs > 0)) return "proceed";
-  return outrankingHeads(input.waitingGreenHeads, input.nowMs, input.cadenceMs, input.buildWaitingSinceMs).length > 0
+  return input.waitingGreenHeads.some((head) => pastCadence(head, input.nowMs, input.cadenceMs) &&
+    !buildWaitedLonger(head.sinceMs, input.buildWaitingSinceMs))
     ? "yield" : "proceed";
 }
 
@@ -94,7 +92,7 @@ function decideReviewPrecedence(lane: PrecedenceLane, surface: string, reading: 
     heldSpells.delete(lane);
     return { decision, waiting: [] };
   }
-  const waiting = outrankingHeads(heads, nowMs, cadenceMs, buildWaitingSinceMs);
+  const waiting = heads.filter((head) => pastCadence(head, nowMs, cadenceMs));
   if (!heldSpells.has(lane)) {
     heldSpells.add(lane);
     log?.("sweep.budget_yield", {

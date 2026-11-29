@@ -92,12 +92,13 @@ function memoryGovernor(on: () => boolean, tier: "container-short" | "host-short
 function daemonFixture(t: TestContext, ids: string[], opts: {
   clock: { ms: number }; ticks: number; laneCount?: number; governed?: () => QueueGovernorResult | undefined;
   onSleep?: (sleeps: number) => void; runOne?: DaemonDeps["runOne"]; isOpenPr?: DaemonDeps["isOpenPr"];
+  files?: string[];
 }) {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15291-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "tasks.yaml");
-  writeFileSync(path, ids.map((id) =>
-    `- id: ${id}\n  title: ${id}\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n  files: [src/${id}.ts]\n`).join(""));
+  writeFileSync(path, ids.map((id, index) =>
+    `- id: ${id}\n  title: ${id}\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n  files: [src/${opts.files?.[index] ?? id}.ts]\n`).join(""));
   const started: string[] = [];
   const finished: string[] = [];
   const rows: Logged[] = [];
@@ -172,17 +173,22 @@ test("W1-T15291 criterion 1: build demand older than every waiting green head is
 
 test("W1-T15291 criterion 2: a build whose demand began after the oldest waiting head still yields, and a tie goes to the review", async (t) => {
   reset();
-  const heads = HEADS.map((prNumber) => ({ prNumber, sinceMs: HEADS_SINCE }));
+  const heads = [...HEADS, 20914].map((prNumber, i) => ({
+    prNumber, sinceMs: [HEADS_SINCE, at("17:30:00"), NOW - CADENCE][i]!,
+  }));
   const pure = { waitingGreenHeads: heads, cadenceMs: CADENCE, nowMs: NOW, widthReason: PRECEDENCE_WIDTH_REASON };
   assert.equal(reviewPrecedence({ ...pure, buildWaitingSinceMs: at("17:00:00") }), "yield", "the heads waited longer");
   assert.equal(reviewPrecedence({ ...pure, buildWaitingSinceMs: HEADS_SINCE }), "yield", "a tie goes to the review");
   assert.equal(reviewPrecedence({ ...pure, buildWaitingSinceMs: HEADS_SINCE - 1 }), "proceed");
 
   // The hold names the same heads as origin/main's, and one row opens the spell.
-  recordReading(NOW);
+  const readMixedHeads = () => yieldingFixClaim("light", () => ({ admitted: true }), [
+    ...widthRows(PRECEDENCE_WIDTH_REASON), ...heads.map(({ prNumber, sinceMs }) => waitingRow(prNumber, sinceMs)),
+  ], NOW, undefined, heads.map(({ prNumber }) => headView(prNumber)));
+  readMixedHeads();
   const before = reviewPrecedenceHold("dispatch", NOW, CADENCE);
   reset();
-  recordReading(NOW);
+  readMixedHeads();
   const logged: Logged[] = [];
   const log = (step: string, fields: Record<string, unknown> = {}) => logged.push({ step, fields });
   for (const buildSince of [at("17:00:00"), HEADS_SINCE]) {
@@ -484,7 +490,7 @@ test("W1-T15291 criterion 4: queued work beyond the lane-capped batch starts a f
     checkStop: () => cleaningUp ? "fixture done" : undefined,
     workerAdmissionHold: () => undefined,
     log: (step, fields = {}) => rows.push({ step, fields }),
-  }, { pollIntervalMs: CADENCE, max: 1, laneCount: 2 });
+  }, { pollIntervalMs: CADENCE, max: ids.length, laneCount: 2 });
   const finish = (id: string) => releases.get(id)?.({ verdict: "merged", taskId: id, runId: `${id}-run`, merged: true, costUsd: 0 });
   try {
     for (let i = 0; i < 20 && started.length < 2; i++) await flush();
@@ -503,6 +509,101 @@ test("W1-T15291 criterion 4: queued work beyond the lane-capped batch starts a f
     cleaningUp = true;
     for (const id of ids) finish(id);
     await d;
+  }
+});
+
+async function waitForLaneEvent(predicate: () => boolean, message: string): Promise<void> {
+  for (let i = 0; i < 100; i++) {
+    if (predicate()) return;
+    await flush();
+  }
+  assert.fail(message);
+}
+
+function refillFixture(t: TestContext, laneCount: number, files: string[]) {
+  reset();
+  const clock = { ms: NOW };
+  const ids = files.map((_, index) => `W1-T${15193 + index}`);
+  const releases = new Map<string, () => void>();
+  let closing = false;
+  const d = daemonFixture(t, ids, {
+    clock, ticks: 1, laneCount, files,
+    runOne: async (id) => {
+      d.started.push(id);
+      if (!closing) await new Promise<void>((resolve) => releases.set(id, resolve));
+      d.finished.push(id);
+      return { verdict: "merged", taskId: id, runId: `${id}-run`, merged: true, costUsd: 0 };
+    },
+  });
+  const running = d.run(ids.length);
+  const finish = (index: number): void => {
+    const release = releases.get(ids[index]!);
+    assert.ok(release, `lane task ${index} must have started`);
+    releases.delete(ids[index]!);
+    release();
+  };
+  const held = (index: number) => d.rows.find((row) =>
+    row.step === "dispatch.lane_refill_held" && row.fields.finished_task === ids[index]);
+  const close = async () => {
+    closing = true;
+    for (const release of releases.values()) release();
+    await running;
+  };
+  return { ...d, clock, ids, finish, held, close };
+}
+
+test("W1-T15291 criterion 4: a freed lane stamps demand for work that shared the finished task's files", async (t) => {
+  const d = refillFixture(t, 2, ["a", "b", "a"]);
+  try {
+    await waitForLaneEvent(() => d.started.length === 2, "both initial lanes start");
+    assert.deepEqual(d.started, d.ids.slice(0, 2));
+    assert.equal(fixRound(21100, NOW + 1, NOW + MINUTE).consulted, 1, "overlapping work is initially blocked");
+    d.clock.ms += 5 * MINUTE;
+    recordReading(d.clock.ms);
+    d.finish(0);
+    await waitForLaneEvent(() => d.held(0) !== undefined, "the newly dispatchable build yields to the waiting reviews");
+    assert.deepEqual(d.started, d.ids.slice(0, 2));
+    assert.deepEqual(d.finished, [d.ids[0]], "the sibling remains in flight through the REVIEW hold");
+    assert.match(String(d.held(0)?.fields.reason), /review precedence hold: 2 green head\(s\).+\(#21041, #20913\)/);
+    const [spell] = d.yields();
+    assert.equal(d.yields().length, 1);
+    assert.deepEqual(spell?.fields.waiting_heads, HEADS);
+    assert.equal(spell?.fields.build_waiting_since, iso(d.clock.ms), "demand first became dispatchable when A finished");
+    const youngerFix = fixRound(21100, d.clock.ms + MINUTE, d.clock.ms + 30 * MINUTE);
+    assert.equal(youngerFix.consulted, 0, "the fix mirror sees the same start");
+    assert.match(youngerFix.grant.admitted ? "" : youngerFix.grant.reason, /has waited 30 min/);
+  } finally {
+    await d.close();
+  }
+  assert.ok(d.finished.includes(d.ids[1]!), "the sibling settles when its worker finishes");
+});
+
+test("W1-T15291 criterion 5: a refill that occupies the remaining task's files leaves no demand when another lane frees", async (t) => {
+  const d = refillFixture(t, 3, ["a", "b", "c", "d", "d"]);
+  try {
+    await waitForLaneEvent(() => d.started.length === 3, "three initial lanes start");
+    assert.deepEqual(d.started, d.ids.slice(0, 3));
+    d.clock.ms += MINUTE;
+    d.finish(0);
+    await waitForLaneEvent(() => d.started.length === 4, "D refills the lane A freed");
+    assert.deepEqual(d.started, d.ids.slice(0, 4));
+    d.clock.ms += MINUTE;
+    d.finish(1);
+    await waitForLaneEvent(() => d.held(1) !== undefined, "B's lane cannot refill while D owns E's files");
+    assert.equal(d.held(1)?.fields.reason, "no disjoint runnable task within the lane budget");
+    const round = fixRound(21100, d.clock.ms + 1, d.clock.ms + 5 * MINUTE);
+    assert.equal(round.consulted, 1, "an empty refill selection clears demand for the fix mirror");
+    assert.equal(round.grant, round.answer);
+
+    recordReading(d.clock.ms);
+    d.finish(2);
+    await waitForLaneEvent(() => d.held(2) !== undefined, "review precedence still holds C's freed lane");
+    assert.match(String(d.held(2)?.fields.reason), /review precedence hold: 2 green head\(s\).+\(#21041, #20913\)/);
+    assert.deepEqual(d.yields()[0]?.fields.waiting_heads, HEADS);
+    assert.equal(d.yields()[0]?.fields.build_waiting_since, undefined, "the hold sees no build stamp either");
+    assert.deepEqual(d.started, d.ids.slice(0, 4), "E is still blocked by the running D lane");
+  } finally {
+    await d.close();
   }
 });
 
@@ -550,31 +651,52 @@ test("W1-T15291 criterion 5: invariant:order-by-wait-only — only who starts ne
   assert.ok(governor.length >= 3, `the memory hold is named on every tick (${governor.length})`);
   assert.equal(governor.at(-1)!.fields.pressure_tier, "container-short");
 
-  // A running fix round is never stopped or re-dispatched, and a running build lane runs to its own end.
+  // Running reviews and fixes keep their worker while a new fix yields.
   reset();
   const kill = t.mock.method(process, "kill", () => { throw Error("the precedence must not signal anything"); });
   const f = sweepFixture(t);
   const [running, fresh] = [ownRed(21100), ownRed(21101)];
+  const green: OpenPrView = {
+    ...headView(21102), checksState: "green", prUrl: "https://github.com/o/r/pull/21102", taskId: "W1-T21102",
+    reviewState: "none", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false, lastActivityAt: iso(NOW),
+  };
+  let finishReview!: () => void;
+  const reviewRunning = new Promise<void>((resolve) => { finishReview = resolve; });
+  const reviewing: number[] = [];
+  let reviewDone = false;
+  f.deps.postReview = async (pr) => {
+    reviewing.push(pr.prNumber);
+    await reviewRunning;
+    reviewDone = true;
+  };
   let finishFix!: () => void;
   const fixRunning = new Promise<void>((resolve) => { finishFix = resolve; });
   let fixDone = false;
   f.deps.dispatchFix = (pr) => { f.dispatched.push(pr.prNumber); return fixRunning.then(() => { fixDone = true; }); };
   f.append(widthRows(PRECEDENCE_WIDTH_REASON)[0]!);
-  await runSweepLightPass([running], f.deps, ONE_LANE);
-  assert.deepEqual(f.dispatched, [running.prNumber]);
-  const budgetBefore = f.rows().filter((row) => row.step === "sweep.fix_capacity").map((row) => row.host_worker_budget);
-  recordBuildDemandSince(BUILD_SINCE);
-  f.append(waitingRow(fresh.prNumber, at("15:10:00"), "own-red"));
-  f.clock.ms += MINUTE;
-  await runSweepLightPass([running, fresh], f.deps, ONE_LANE);
-  assert.deepEqual(f.dispatched, [running.prNumber], "the new round yields; the running one is not dispatched again");
-  assert.equal(fixDone, false, "the running round is still running");
-  const budgetAfter = f.rows().filter((row) => row.step === "sweep.fix_capacity").map((row) => row.host_worker_budget);
-  assert.ok(budgetBefore.length > 0, "the controller wrote its capacity row");
-  assert.deepEqual(new Set(budgetAfter), new Set(budgetBefore), "the host worker budget value is unchanged");
-  finishFix();
-  await drainInFlightReviews({ boundMs: 1_000 });
-  await drainDetachedSweepActions();
+  try {
+    await runSweepLightPass([running, green], f.deps, ONE_LANE);
+    await waitForLaneEvent(() => reviewing.length === 1, "a review starts");
+    assert.deepEqual(f.dispatched, [running.prNumber]);
+    const budgetBefore = f.rows().filter((row) => row.step === "sweep.fix_capacity").map((row) => row.host_worker_budget);
+    recordBuildDemandSince(BUILD_SINCE);
+    f.append(waitingRow(fresh.prNumber, at("15:10:00"), "own-red"));
+    f.clock.ms += MINUTE;
+    await runSweepLightPass([running, fresh, green], f.deps, ONE_LANE);
+    assert.deepEqual(f.dispatched, [running.prNumber], "the new round yields while the running one keeps its slot");
+    assert.equal(fixDone, false, "the running round is still running");
+    assert.deepEqual(reviewing, [green.prNumber], "the running review keeps its slot");
+    assert.equal(reviewDone, false, "the review is still running");
+    const budgetAfter = f.rows().filter((row) => row.step === "sweep.fix_capacity").map((row) => row.host_worker_budget);
+    assert.ok(budgetBefore.length > 0, "the controller wrote its capacity row");
+    assert.deepEqual(new Set(budgetAfter), new Set(budgetBefore), "the host worker budget value is unchanged");
+  } finally {
+    finishReview();
+    finishFix();
+    await drainInFlightReviews({ boundMs: 1_000 });
+    await drainDetachedSweepActions();
+  }
+  assert.equal(reviewDone, true, "the running review ran to its own end");
   assert.equal(fixDone, true, "the running round ran to its own end");
 
   reset();
