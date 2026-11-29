@@ -127,6 +127,25 @@ test("an expedited start rechecks queue pressure after selecting a task", async 
   assert.ok(!rows.some((row) => row.step === step));
 });
 
+test("W1-T15171 criterion 3: both drains defer an unreadable final expedited queue reading", async (t) => {
+  for (const laneCount of [1, 3]) {
+    await t.test(`lanes ${laneCount}`, async (subtest) => {
+      const ledger = expediteHistory(subtest);
+      const { plan, started, deps } = productionDrain(subtest, ledger.ledgerPath, ledger.log);
+      let reads = 0;
+      const held = await runDrain(plan, { ...deps, checkQueueGovernor: () => {
+        if (++reads === 1) return growing;
+        throw new Error("queue board count is unreadable");
+      } }, { laneCount, max: 1 });
+      assert.equal(reads, 2);
+      assert.equal(held.stopReason, "queue_governor_deferred");
+      assert.match(held.stopDetail ?? "", /queue governor reading unreadable.*failing closed/);
+      assert.deepEqual(started, []);
+      assert.deepEqual(ledger.admissions(), []);
+    });
+  }
+});
+
 test("an unreadable expedited admission history holds the queue", async (t) => {
   const { plan, rows, deps } = fixture(t);
   const held = await runDrain(plan, {
@@ -562,6 +581,25 @@ test("W1-T15171 criterion 3: the core daemon loop admits no expedited task under
   const held = await coreDaemon(t, ledger.ledgerPath, ledger.log, pressured);
   assert.deepEqual(held.dispatched, []);
   assert.equal(ledger.admissions().length, 0);
+});
+
+test("W1-T15171 criterion 3: a core daemon defers on an unreadable final expedite reading and dispatches after it recovers", async (t) => {
+  const ledger = expediteHistory(t);
+  let reads = 0;
+  const run = await coreDaemon(t, ledger.ledgerPath, ledger.log, growing, 3, (id) => result(id), {
+    openPrCount: () => 0,
+    pendingKicks: () => [{ taskId: "ORDINARY", origin: "console" }],
+    checkQueueGovernor: () => {
+      if (++reads === 1) return growing;
+      if (reads === 2) throw "queue board count is unreadable";
+      return undefined;
+    },
+  });
+  assert.deepEqual(run.dispatched, ["ORDINARY"]);
+  assert.equal(run.sleeps, 1);
+  assert.deepEqual(ledger.admissions(), []);
+  const held = readLedgerLines(ledger.ledgerPath).filter((row) => row.step === "daemon.governor_check_failed");
+  assert.deepEqual(held.map(({ source, error }) => [source, error]), [["queue", "queue board count is unreadable"]]);
 });
 
 test("W1-T15171 criterion 3: an expedite tick starts no ordinary work: a kick waits, and no expedited candidate defers as the hold", async (t) => {

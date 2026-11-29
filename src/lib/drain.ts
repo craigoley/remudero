@@ -2416,7 +2416,13 @@ export async function checkExpeditedStart(
   governor?: QueueGovernorResult;
 }> {
   let governor: QueueGovernorResult | undefined;
-  const queued = deps.checkQueueGovernor?.();
+  let queued: QueueGovernorResult | undefined;
+  try {
+    queued = deps.checkQueueGovernor?.();
+  } catch (error) {
+    // This second read follows selection. Keep the ordinary per-dispatch fail-closed verdict.
+    return { verdict: { kind: "unreadable", source: "queue", error: error instanceof Error ? error.message : String(error) } };
+  }
   const canPass = queued ? await canExpeditePastWip(queued, plan, deps) : false;
   const verdict = checkDispatchGovernors({
     ...deps,
