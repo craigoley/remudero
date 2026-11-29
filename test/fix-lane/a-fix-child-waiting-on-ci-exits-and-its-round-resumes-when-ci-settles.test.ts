@@ -85,7 +85,7 @@ function fixture(t: TestContext) {
       }),
     });
   };
-  const pass = async (pr: OpenPrView, runId: string) => {
+  const pass = async (pr: OpenPrView, runId: string, overrides: Partial<SweepDeps> = {}) => {
     const deps: SweepDeps = {
       runId, ledgerPath, readLedger: () => [...rows], appendLine: (_path, row) => log(row.step, row),
       arm: () => {}, close: () => {}, escalate: () => {},
@@ -104,6 +104,7 @@ function fixture(t: TestContext) {
         assert.equal(outcome.outcome, red ? "stood_down" : "fixed");
         return true;
       },
+      ...overrides,
     };
     return sweep.runSweep([pr], deps);
   };
@@ -146,6 +147,28 @@ test("W1-T15286 criterion 2: the sweep continues the recorded round when that he
   assert.deepEqual(red.minedHeads, [red.pushedHead]);
   assert.equal(red.rows.find(row => row.step === "fix.live_round_resumed")?.ci, "red");
   assert.deepEqual(red.counts(), { spawns: 1, pushes: 1, polls: 0, reviews: 0 });
+});
+
+test("a settled handoff waits for host admission before it detaches", async (t) => {
+  const f = fixture(t);
+  await f.handOff();
+  const pr = f.view(f.pushedHead, "green");
+  await f.pass(pr, "capacity-held", {
+    claimFixAdmission: () => ({ admitted: false as const, reason: "fixture host is full" }),
+  });
+  assert.equal(f.counts().reviews, 0);
+  assert.equal(f.rows.some(row => row.step === "fix.live_round_resumed"), false);
+  await f.pass(pr, "dispatch-failed", {
+    dispatchFix: async () => { throw new Error("fixture dispatch failed before consuming the handoff"); },
+  });
+  assert.equal(f.rows.findLast(row => row.step === "sweep.fix.dispatch_failed")?.error,
+    "Error: fixture dispatch failed before consuming the handoff");
+  await f.pass(pr, "capacity-restored", {
+    detachFixWait: true,
+    claimFixAdmission: () => ({ admitted: true as const }),
+  });
+  await sweep.drainDetachedSweepActions();
+  assert.equal(f.counts().reviews, 1);
 });
 
 test("W1-T15286 invariant one-round-per-head: a live sibling holds the task and two later passes resume only once", async (t) => {

@@ -485,6 +485,38 @@ test("runFixRung (criterion 1, integration): a ci-log round entirely generator-f
   assert.equal(pushCalls[0].branch, `run-W1-T2551A-1730000000000`);
 });
 
+test("a hosted generator fix hands off its own published head without polling", async () => {
+  const head = "9".repeat(40);
+  const rows: Array<{ step: string; extra?: Record<string, unknown> }> = [];
+  const outcome = await runFixRung({
+    ...fixRungBaseOpts({ id: "W1-T2551A", title: "regenerate the stale docs index" }),
+    strikeCap: 3,
+    handOffCiWait: true,
+    initialReview: ciLogInitialReview(),
+    ciFailures: [{ name: "docs-index-check", logTail: remedyLog("docs-index") }],
+    deps: {
+      spawn: async () => assert.fail("the generator needs no fix worker"),
+      waitForCiGreen: async () => assert.fail("the hosted child hands CI back to the sweep"),
+      runReview: async () => assert.fail("review waits for the sweep"),
+      push: () => ({ fixRoundPushedHead: head }),
+      readRemoteBranchHead: async () => head,
+      issues: fakeIssueStore(),
+      ledgerPath: tmpLedgerPath(),
+      log: (step, extra) => rows.push({ step, extra }),
+      say: () => {},
+      account: result => result,
+      packageScripts: REAL_SHAPED_SCRIPTS,
+      runGeneratorScript: async () => ({ status: 0, stdout: "", stderr: "" }),
+      commitGeneratorOutput: () => ({ sha: head, changed: true }),
+    },
+  });
+  const handedOff = rows.filter(({ step }) => step === "fix.ci_wait_handoff");
+  assert.equal(outcome.outcome, "handed_off");
+  assert.equal(outcome.strikes, 0);
+  assert.equal(handedOff.length, 1);
+  assert.equal(handedOff[0]?.extra?.head_sha, head);
+});
+
 test("runFixRung (criterion 3, integration): a ci-log round with NO declared generator counterpart dispatches a worker exactly as before this task", async () => {
   const spawnCalls: SpawnWorkerArgs[] = [];
   const runScriptCalls: string[] = [];

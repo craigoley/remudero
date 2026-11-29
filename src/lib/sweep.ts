@@ -5894,18 +5894,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         };
         const resumeCi = evidence.resumeCi;
         if (resumeCi) {
-          let rows = readLiveLedgerRows(ledgerPath);
-          if (!rows.some(row => isFixCiWaitRow(row) && ownsFixCiWaitRow(row, pr))) {
-            const history = await readSweepRepairHistory(ledgerPath);
-            if (!history.ok) return { roundNotRun: true, reason: "CI handoff history could not be read" };
-            rows = [...history.rows, ...readLiveLedgerRows(ledgerPath)];
-          }
           const live = await readJsonImpl(singlePrRestArgs(owner, repo, pr.prNumber), { fresh: true }) as
             { state?: string; head?: { sha?: string }; mergeable?: boolean } | undefined;
           if (live?.state !== "open" || live.head?.sha !== pr.headSha)
             return { roundNotRun: true, reason: "CI handoff head is no longer current" };
           if (live.mergeable === false) return { roundNotRun: true, reason: "CI handoff head is now conflicted" };
-          if (!consumeFixCiHandoff(pr, resumeCi, rows, log)) return { roundNotRun: true, reason: "CI handoff was already consumed or replaced" };
+          const history = await readSweepRepairHistory(ledgerPath);
+          if (!history.ok) return { roundNotRun: true, reason: "CI handoff history could not be read" };
+          if (!consumeFixCiHandoff(pr, resumeCi, history.rows, log)) return { roundNotRun: true, reason: "CI handoff was already consumed or replaced" };
         }
         const rung = await runFixRung({
           guardRoundHead: true,
