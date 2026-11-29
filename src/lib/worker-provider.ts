@@ -4422,21 +4422,7 @@ export function openWeightReplyIsTruncated(finishReason: unknown): boolean {
  * Adapter-owned output constraints for every OpenWeight lane. Each rule is conditional: the
  * adapter must not turn a code-review or prose task into a YAML-only task by accident.
  */
-/**
- * Strip a Markdown fence a model wrapped a structured reply in, and return the payload.
- *
- * ASK AND STRIP, NOT ASK ALONE. OPENWEIGHT_OUTPUT_CONTRACT already tells the model to emit a raw
- * document "without Markdown fences", and that instruction is correct -- but an instruction is not
- * a guarantee, and this adapter has less margin than most: it deliberately cannot lean on
- * `response_format` for every deployment (gpt-oss-120b returns malformed JSON under json_object),
- * so for those the prompt is the ONLY defence there is. synthwatch's production adapter asks AND
- * strips; this closes the gap on the stripping half.
- *
- * DELIBERATELY NARROW. It removes ONE wrapping fence and nothing else: no trimming of prose around
- * an unfenced reply, no outermost-brace slice, no JSON parse. A reply that is already raw comes
- * back byte-identical, because the failure this fixes is a wrapper, not malformed content -- and a
- * cleverer extractor would start silently editing answers rather than unwrapping them.
- */
+/** Remove one outer Markdown fence; leave raw replies and all other content byte-identical. */
 export function openWeightUnfence(text: string): string {
   const match = /^\s*```[A-Za-z0-9_-]*\r?\n([\s\S]*?)\r?\n?```\s*$/.exec(text);
   return match?.[1] ?? text;
@@ -4452,42 +4438,10 @@ export const OPENWEIGHT_OUTPUT_CONTRACT = [
     "or after them instead of describing it in prose.",
 ].join("\n");
 
-/**
- * W1-T3693(d) — THE GROUNDING/CITATION CONTRACT — DELIBERATELY NOT BUILT HERE.
- *
- * The task's own falsifier: "Close (d) without implementing if no lane wants a grounding
- * contract -- it is machinery for a judgement lane, and building it before one exists would be
- * the shipped-unwired shape." CHECKED 2026-09-17: `ruling-judge.ts` and `verify-human-judge.ts`
- * carry no reference to this provider at all, and the one judgement lane that CAN route through
- * `cash` -- `Mounts.escalation_judge` (escalate.ts) -- is ROUTING-ONLY: it parses a single
- * `ESCALATION_JUDGE_DECISION`/`ESCALATION_JUDGE_REASON` pair, not a list of asserted, citable
- * items. No lane asserts observed facts through this adapter today, so there is nothing for a
- * citation validator to guard, and imposing one unconditionally would be the "turn every task
- * into a YAML task" mistake this same file's output contract already warns against.
- *
- * (a) the request deadline ({@link OPENWEIGHT_REQUEST_TIMEOUT_MS}/{@link
- * OpenWeightRequestTimeoutError}), (b) the truncation refusal ({@link openWeightReplyIsTruncated}/
- * {@link OpenWeightTruncatedReplyError}) and (c) the fence-tolerant extractor ({@link
- * openWeightUnfence}) above are the transport fixes the falsifier says "stand regardless": they
- * are correctness on the transport, not a feature gated on a consumer wanting it.
- */
-/**
- * PRICE IS A PROPERTY OF THE DEPLOYMENT, NOT OF THE PROVIDER.
- *
- * `openWeightCandidatesForCapability` already resolves a whole LADDER of deployments out of
- * mounts, and that table's own comment calls model additions "a mounts-data edit". The routing
- * layer has therefore been multi-deployment since W1-T3546 while the pricing layer was a single
- * pair of module constants — every deployment billed at gpt-oss-120b's rate.
- *
- * THE ASYMMETRY IS WHY THIS IS A TABLE AND NOT A TIDY-UP. A CHEAPER deployment priced at these
- * numbers over-reserves: wasteful, but safe. A DEARER one UNDER-reserves, which re-opens exactly
- * the hole {@link reserveOpenWeightBudget} exists to close — the cap would admit requests it
- * cannot afford and the day's true spend would pass `dailyCapUsd`. So a deployment with no row
- * here is refused rather than priced by a neighbour.
- *
- * Each row carries the date its figures were read, because published prices move and a number
- * with no as-of is unauditable.
- */
+/** W1-T3693(d): no current lane supplies citable claims, so a grounding contract would be
+ *  shipped unwired. The timeout, truncation refusal and fence removal above are transport fixes. */
+/** Prices belong to deployments, not providers: a missing row must fail closed rather than use
+ *  a neighbour's rate, which could under-reserve and breach `dailyCapUsd`. Each row is dated. */
 export interface OpenWeightPrice {
   /** Explicit Azure OpenAI billing policy, never inferred for another vendor or deployment. */
   unbilledAzureOpenAi429?: true;
@@ -5285,14 +5239,12 @@ export interface OpenWeightAllowanceState {
   decisionDailyUsd?: Record<string, number>;
 }
 
-/** W1-T14846: a reservation also records who asked and under which posture, so the day's decision
- *  spend and whether a squeeze-day cap was in force can be read back from the file alone. */
+/** Records the requester and posture for daily allowance accounting. */
 export type AllowanceReservation = CashReservation & { source?: string; squeezed?: boolean };
 
 /** The `source` that marks a fixed-option decision request (lib/decision-model.ts). */
 export const DECISION_MODEL_CASH_SOURCE = "decision-model";
-/** W1-T14846: the decision share with no settled history, the multiple of the highest trailing day,
- *  the window, and the ceiling as a fraction of the normal cap. */
+/** Measured decision-share parameters. */
 export const DECISION_SHARE_DEFAULT_USD = 0.05;
 export const DECISION_SHARE_MULTIPLE = 3;
 export const DECISION_SHARE_WINDOW_DAYS = 14;
@@ -5304,8 +5256,7 @@ function utcDayBefore(day: string, days: number): string {
   return openWeightUtcDay(fixedClock(Date.parse(`${day}T00:00:00.000Z`) - days * 24 * 60 * 60 * 1000).iso());
 }
 
-/** W1-T14846: the decision share for `state.utcDay` — 3 x the highest settled decision-model dollars on
- *  any of the trailing 14 UTC days before it, $0.05 with none, never above 10% of the normal cap. */
+/** Today's share is 3 x the trailing 14-day peak, defaulting to $0.05 and capped at 10% of normal. */
 export function decisionShareUsd(state: OpenWeightAllowanceState, normalCapUsd: number): number {
   const oldest = utcDayBefore(state.utcDay, DECISION_SHARE_WINDOW_DAYS);
   const days = Object.entries(state.decisionDailyUsd ?? {}).filter(([day]) => day >= oldest && day < state.utcDay);
@@ -5435,9 +5386,7 @@ function parseOpenWeightAllowance(snapshot: string | undefined, path: string, ut
     ...(decisionDailyUsd === undefined ? {} : { decisionDailyUsd }) };
 }
 
-/** W1-T14846: the per-day decision summary carried across a day rollover, pruned to the share's window.
- *  An entry that is not a finite non-negative number is dropped, which can only lower the share toward
- *  its no-history default; it never refuses spend the way an unreadable reservation does. */
+/** Keep valid daily summaries in the measurement window. */
 function keptDecisionDays(summary: unknown, utcDay: string): Record<string, number> | undefined {
   if (summary === undefined || summary === null || typeof summary !== "object" || Array.isArray(summary)) return undefined;
   const oldest = utcDayBefore(utcDay, DECISION_SHARE_WINDOW_DAYS);
@@ -5452,37 +5401,33 @@ function configuredCashCap(config: Config, squeezed?: boolean): number {
   return cap;
 }
 
-/** W1-T14846: the normal and squeeze-day caps beside the posture's own, so the decision share can be
- *  sized from the normal cap and a decision request can use the largest cap in force today. */
+/** Caps needed to size the share and enforce the largest cap active today. */
 interface CashCaps { postureUsd: number; normalUsd: number; squeezedUsd: () => number }
 
 function configuredCashCaps(config: Config, squeezed?: boolean): CashCaps {
   const postureUsd = configuredCashCap(config, squeezed);
-  // Only the posture's own cap must be usable; the other is read as given, so a squeeze-only setup
-  // (normal 0) keeps a zero share rather than refusing the squeeze-day request it already allowed.
+  // An unusable normal cap yields a zero share in squeeze-only setups.
   const readCap = (posture: boolean): number => {
     const cap = effectiveCashCapUsd(config.dailyCapUsd, { squeezed: posture });
     return cap !== undefined && Number.isFinite(cap) && cap > 0 ? cap : 0;
   };
-  // The squeeze-day figure is read only when a decision request needs it (W1-T12413 criterion 3:
-  // a normal-cap refusal never reads it).
+  // Read the squeeze-day cap lazily for decision requests.
   return { postureUsd, normalUsd: squeezed === true ? readCap(false) : postureUsd,
     squeezedUsd: () => squeezed === true ? postureUsd : Math.max(readCap(true), postureUsd) };
 }
 
 type CashAllowanceLimit = { committedUsd: number; capUsd: number; limit: CashAllowanceLimitName };
 
-/** The limits one request must fit. `source` is the asker; a decision-model request first tries its
- *  share (W1-T14846) and, when that does not fit, is checked like any other request. */
+/** Limits a request must fit, including the decision-model share when applicable. */
 function cashAllowanceLimits(state: OpenWeightAllowanceState, caps: CashCaps, deployment: string, squeezed?: boolean,
   source?: string): CashAllowanceLimit[] {
   const fleetCapUsd = state.fleetCapUsd ?? Infinity;
   const committedUsd = openWeightCommittedUsd(state);
   const share = decisionShareReading(state, caps.normalUsd);
-  // The squeeze-day cap is in force today when any reservation today was made in squeezed posture.
+  // Any squeezed reservation puts the day under its squeeze cap.
   const squeezeToday = Object.values(state.reservations).some(row => row.squeezed === true);
   if (source === DECISION_MODEL_CASH_SOURCE) {
-    // The largest cap in force today.
+    // Decision requests may use the largest cap active today.
     const dayCapUsd = Math.min(Math.max(caps.postureUsd, squeezeToday ? caps.squeezedUsd() : caps.normalUsd), fleetCapUsd);
     return [
       { committedUsd: share.committedUsd, capUsd: share.shareUsd, limit: "decision-share" },
@@ -5491,8 +5436,7 @@ function cashAllowanceLimits(state: OpenWeightAllowanceState, caps: CashCaps, de
   }
   const postureCapUsd = Math.min(caps.postureUsd, fleetCapUsd);
   const limits: CashAllowanceLimit[] = [{ committedUsd, capUsd: postureCapUsd, limit: "fleet" }];
-  // Operator decision 2026-11-29: the unused share is held back from other traffic ONLY while the
-  // squeeze-day cap is in force. On a normal day other requests see exactly the headroom they had.
+  // Hold unused share from other traffic only on squeeze days.
   if (squeezeToday) limits.push({ committedUsd, capUsd: postureCapUsd - share.unusedUsd, limit: "decision-share" });
   if (isFoundryClaudeDeployment(deployment)) {
     const reservations = Object.fromEntries(Object.entries(state.reservations)
@@ -5666,9 +5610,7 @@ export function effectiveCashCapUsd(
   return opts.squeezed === true ? squeezed : normal;
 }
 
-/** W1-T14846: admit one reservation or throw the limit that refuses it. A decision-model request fits
- *  its share and the day's largest cap in force; when its share is spent it is checked like any other
- *  request, without the share subtracted (the share is its own). Returns the fleet limit it was held to. */
+/** Admit a reservation or throw its refusing limit. */
 function admitCashReservation(state: OpenWeightAllowanceState, caps: CashCaps, deployment: string, squeezed: boolean | undefined,
   source: string | undefined, wantUsd: number, utcDay: string): CashAllowanceLimit {
   const refusal = (limits: CashAllowanceLimit[]) => limits.find(limit => limit.committedUsd + wantUsd > limit.capUsd);

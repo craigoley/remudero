@@ -3,12 +3,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import type { Config } from "../src/lib/config.js";
+import type { Config } from "#src/lib/config.js";
 import {
   DECISION_MODEL_CASH_SOURCE, OPENWEIGHT_ALLOWANCE_FILENAME, OpenWeightAllowanceExhaustedError, decisionShareUsd,
   openWeightReservationUsd, readOpenWeightAllowance, reserveOpenWeightBudget, settleOpenWeightBudget,
   type OpenWeightAllowanceState,
-} from "../src/lib/worker-provider.js";
+} from "#src/lib/worker-provider.js";
 
 // W1-T14846: fixed-option decision requests keep a measured share of the daily cash cap.
 const DEPLOYMENT = "gpt-oss-120b";
