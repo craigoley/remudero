@@ -389,14 +389,16 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
       disarmImpl: () => undefined,
       readJsonImpl: async (args: string[]) => {
         if (args[0] === "pr") return ghJsonAsync(args);
+        if (args[1]?.includes("/branches/release/protection/required_status_checks")) return { contexts: ["ci-gate"] };
+        if (args[1]?.includes("/rules/branches/release")) return [[{ type: "required_status_checks",
+          parameters: { required_status_checks: [{ context: "security-merge-policy" }] } }]];
         if (corruptArchive) writeFileSync(archive, "unreadable rotation");
-        return { state: "open", mergeable, head: { sha: liveHead } };
+        return { state: "open", mergeable, head: { sha: liveHead }, base: { ref: "release" } };
       },
       restRollupForImpl: async (_owner: string, _repo: string, sha: string) => {
         assert.equal(sha, headSha);
         return [{ name: "ci-gate", conclusion: "FAILURE" }, { context: "security-merge-policy", state: securityState }];
       },
-      readRequiredContextsImpl: () => ["ci-gate", "security-merge-policy"],
       fetchCiFailuresImpl: async () => knownFailures,
       registeredWorktreeOwnerImpl: () => (++ownerReads === 1 ? join(fx.root, "worktrees", "owner") : undefined),
       registeredOwnerRecovery: {
