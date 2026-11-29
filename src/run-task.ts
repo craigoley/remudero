@@ -196,6 +196,7 @@ import { inspectCapabilityDecision, replayCapabilityDecisions, compareCapability
 import { revisionedRead, type ReadGeneration } from "./lib/read-plane.js";
 import { observeLightPassReviewEligibility } from "./lib/sweep.js";
 import { fixRoundClaimId } from "./lib/sweep.js";
+import { trackInboxDraftBatch } from "./lib/sweep.js";
 import {
   applyStaleFixDispatchRecovery,
   authorizeStaleFixDispatchRecovery,
@@ -31405,6 +31406,9 @@ export async function serveCommand(
       dedupCapacity: githubEventWakePolicy?.values.githubEventWake.dedupCapacity,
       semanticCheckMode: githubEventWakePolicy?.values.githubEventWake.semanticCheckMode,
       aggregateCheckNames: githubEventWakePolicy?.values.githubEventWake.aggregateCheckNames,
+      // W1-T15280: serve's own list only. Without one, the route and the listener push read the daemon's published
+      // <root>/state/OPERATOR_GITHUB_LOGINS when they decide (serve.ts), so a daemon republish needs no serve restart.
+      operatorGithubLogins: config.operatorGithubLogins,
     },
   });
 
@@ -38602,7 +38606,8 @@ export function buildInboxDraftHook(
       try {
         const cashResumes = readDraftCashResumes(join(inboxRoot, "state"));
         const subscriptionRetryIds = new Set(selected.filter(({ batch }) => batch > 0).map(({ proposal }) => proposal.id));
-        outcomes = await draftBatch(due, config, owner, repo, runId, log, undefined, undefined, undefined, cashResumes, subscriptionRetryIds);
+        // A running batch makes the daemon busy, so an idle freshness restart no longer kills its Architects.
+        outcomes = await trackInboxDraftBatch(async () => await draftBatch(due, config, owner, repo, runId, log, undefined, undefined, undefined, cashResumes, subscriptionRetryIds));
       } finally {
         // ⚠ W1-T2569 CORRECTION — THIS CLAIM WAS FALSE AND COST $123.30. It used to read "Only one
         // draft rung runs at a time (this hook is awaited to completion by the daemon's own serial
