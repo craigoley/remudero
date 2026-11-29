@@ -18036,6 +18036,9 @@ function codeqlRoundProgressed(line: Record<string, unknown>, pr: Pick<OpenPrVie
  *    has ended (its settled, aborted or held row, or a reclaim of the head) before it. A disposition the same pass wrote
  *    next to its own wait (a detached round's acted row can land on either side of it) is the first after the yield; a
  *    second always re-seeds, so a yield whose owner died with no row buys one retry, not a retry per pass.
+ *  - A claim proves a handoff that never ran only while no round at this head has got going: a fix rung that stood down
+ *    or ended there (fix.stood_down/fix.done, by the head it read) or a declined branch claim there. Any such row, on
+ *    either side of its pass's disposition, makes a later claim an ordinary review of a head no fix waited on.
  *  - With no yield at all, which is every head no review waited on, the dedup is origin/main's for the same rows. */
 function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, unknown>>,
   pr: Pick<OpenPrView, "prNumber" | "headSha" | "prUrl" | "taskId">): boolean {
@@ -18043,11 +18046,13 @@ function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, unknown>>
   const reviewKey = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
   let attempted = false;
   let ran = false;
+  let progressed = false;
   let yieldRun: string | undefined;
   let ended = false;
   let retries = 0;
-  const yieldTo = (run: string) => { [yieldRun, ended, retries] = [run, false, 0]; };
+  const yieldTo = (run: string) => { [yieldRun, ended, retries, progressed] = [run, false, 0, false]; };
   for (const line of lines) {
+    if (fixRoundProgressedAtHead(line, pr, fixTask)) progressed = true;
     if (line.head_sha !== pr.headSha || typeof line.step !== "string") continue;
     const step = line.step;
     if ((step === "fix.dispatch" || step === "fix.retrigger") && line.task_id === fixTask) {
@@ -18064,7 +18069,7 @@ function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, unknown>>
     } else if (typeof line.run_id === "string" && reviewRowNamesPr(line, reviewKey, pr.prUrl)) {
       if (step === "review.pending_posted") {
         // A takeover hands the wait to the new owner; a fresh claim after an unconfirmed handoff starts one.
-        if (yieldRun !== undefined ? line.took_over_run_id === yieldRun : attempted && !ran) yieldTo(line.run_id);
+        if (yieldRun !== undefined ? line.took_over_run_id === yieldRun : attempted && !ran && !progressed) yieldTo(line.run_id);
       } else if (line.run_id === yieldRun && (REVIEW_RUN_SETTLED_STEPS.has(step) || step === REVIEW_LANE_ABORTED_STEP ||
           REVIEW_HELD_PASS_STEPS.has(step))) {
         ended = true;
@@ -18072,6 +18077,14 @@ function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, unknown>>
     }
   }
   return yieldRun !== undefined;
+}
+
+/** W1-T15005: a row a fix round at `pr`'s head writes once it got going. A rung's stand-down records the head it read
+ *  (read_head_sha) when it names no head_sha of its own. */
+function fixRoundProgressedAtHead(line: Record<string, unknown>, pr: Pick<OpenPrView, "prNumber" | "headSha">, fixTask: string): boolean {
+  if (line.step === "sweep.fix.checkout_claim_declined") return line.pr_number === pr.prNumber && line.head_sha === pr.headSha;
+  return (line.step === "fix.stood_down" || line.step === "fix.done") && line.task_id === fixTask &&
+    (line.head_sha ?? line.read_head_sha) === pr.headSha;
 }
 
 /** W1-T9433 — a stand-down the FLEET placed on itself (a fleet PAUSE/STOP hold, worker-admission or host
