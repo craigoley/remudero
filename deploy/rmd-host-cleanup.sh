@@ -366,8 +366,8 @@ audit_append() {
   printf '%s uid=%s dry_run=%s pid=%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$RUN_UID" "$DRY_RUN" "$$" "$*" \
     >> "$AUDIT_LOG" 2>/dev/null
 }
-SUMMARY_KEYS=(); SUMMARY_FREED=(); SUMMARY_KEPT=(); SUMMARY_REFUSED=(); SUMMARY_UNKNOWN=()
-SUMMARY_PATHS=(); SUMMARY_PATH_KEYS=(); SUMMARY_COUNT=0
+SUMMARY_KEYS=(); SUMMARY_FREED=(); SUMMARY_KEPT=(); SUMMARY_REFUSED=(); SUMMARY_UNKNOWN=(); SUMMARY_PROJECTED=()
+SUMMARY_PATHS=(); SUMMARY_PATH_KEYS=(); SUMMARY_FREED_PATHS=(); SUMMARY_FREED_PATH_KEYS=(); SUMMARY_COUNT=0
 summary_index() {
   for (( SUMMARY_INDEX=0; SUMMARY_INDEX<SUMMARY_COUNT; SUMMARY_INDEX++ )); do
     [ "${SUMMARY_KEYS[$SUMMARY_INDEX]}" != "$1" ] || return 0
@@ -377,6 +377,7 @@ summary_index() {
   SUMMARY_KEPT[SUMMARY_INDEX]=0
   SUMMARY_REFUSED[SUMMARY_INDEX]=0
   SUMMARY_UNKNOWN[SUMMARY_INDEX]=0
+  SUMMARY_PROJECTED[SUMMARY_INDEX]=0
   SUMMARY_COUNT=$(( SUMMARY_COUNT + 1 ))
 }
 summary_decision() {
@@ -384,7 +385,7 @@ summary_decision() {
     "KEEP "*)
       [ "${summary_parent_only:-0}" = 0 ] || return 0
       summary_index "${summary_class:-pass}"
-      if [ -n "${summary_path:-}" ] && [[ "$1" == "KEEP $summary_path:"* ]]; then
+      if [ -n "${summary_path:-}" ] && { [[ "$1" == "KEEP $summary_path:"* ]] || [[ "$1" == "KEEP $summary_path/"* ]]; }; then
         SUMMARY_PATHS+=("$summary_path"); SUMMARY_PATH_KEYS+=("$SUMMARY_INDEX")
       else
         SUMMARY_UNKNOWN[SUMMARY_INDEX]=$(( SUMMARY_UNKNOWN[SUMMARY_INDEX] + 1 ))
@@ -418,6 +419,14 @@ tally() {
   case "$bytes" in ""|*[!0-9]*) bytes=0 ;; esac
   summary_index "${key%% *}"
   SUMMARY_FREED[SUMMARY_INDEX]=$(( SUMMARY_FREED[SUMMARY_INDEX] + bytes ))
+  if [ -n "${summary_path:-}" ]; then
+    SUMMARY_FREED_PATHS+=("$summary_path"); SUMMARY_FREED_PATH_KEYS+=("$SUMMARY_INDEX")
+  fi
+  # A dry-run tsx reclaim is a subset of the still-present cache directory measured as kept.
+  # Track that overlap so the report describes the projected filesystem after the pass.
+  if [ "$DRY_RUN" = 1 ] && [[ "$key" == "tsx "* ]]; then
+    SUMMARY_PROJECTED[SUMMARY_INDEX]=$(( SUMMARY_PROJECTED[SUMMARY_INDEX] + bytes ))
+  fi
   while [ "$i" -lt "$TALLY_N" ]; do
     if [ "${TALLY_KEYS[$i]}" = "$key" ]; then
       TALLY_BYTES[i]=$(( TALLY_BYTES[i] + bytes )); TALLY_COUNT[i]=$(( TALLY_COUNT[i] + 1 )); return
@@ -438,11 +447,18 @@ print_tallies() {
 
 # Bound the extra walk and surface kept sizes that were unreadable or unmeasured.
 print_class_summary() {
-  local i row path bytes kept mode=live deadline=$(( SECONDS + 5 )) j covered
+  local i row path bytes kept mode=live deadline=$(( SECONDS + 5 )) j covered reclaimed
   local -a kept_paths=() kept_path_keys=()
   [ "$DRY_RUN" != 1 ] || mode=dry-run
   while IFS= read -r -d '' row; do
     i="${row%%$'\t'*}"; path="${row#*$'\t'}"
+    reclaimed=0
+    for (( j=0; j<${#SUMMARY_FREED_PATHS[@]}; j++ )); do
+      if [ "${SUMMARY_FREED_PATH_KEYS[$j]}" = "$i" ] && { [ "$path" = "${SUMMARY_FREED_PATHS[$j]}" ] || [[ "$path" == "${SUMMARY_FREED_PATHS[$j]}"/* ]]; }; then
+        reclaimed=1; break
+      fi
+    done
+    [ "$reclaimed" = 0 ] || continue
     covered=0
     for (( j=0; j<${#kept_paths[@]}; j++ )); do
       if [ "${kept_path_keys[$j]}" = "$i" ] && [[ "$path" == "${kept_paths[$j]}"/* ]]; then
@@ -464,6 +480,11 @@ print_class_summary() {
   )
   for (( i=0; i<SUMMARY_COUNT; i++ )); do
     kept="${SUMMARY_KEPT[$i]}"
+    if [ "$DRY_RUN" = 1 ] && [ "$kept" != 0 ] && [ "${SUMMARY_PROJECTED[$i]}" -gt 0 ]; then
+      kept=$(( kept - SUMMARY_PROJECTED[i] ))
+      [ "$kept" -ge 0 ] || kept=0
+      SUMMARY_KEPT[i]="$kept"
+    fi
     [ "${SUMMARY_UNKNOWN[$i]}" = 0 ] || kept=unknown
     log "SUMMARY class=${SUMMARY_KEYS[$i]} bytes_freed=${SUMMARY_FREED[$i]} bytes_kept=$kept refused=${SUMMARY_REFUSED[$i]} kept_bytes_observed=${SUMMARY_KEPT[$i]} kept_size_unknown=${SUMMARY_UNKNOWN[$i]} mode=$mode"
   done
@@ -960,22 +981,22 @@ sweep_worktree() {
   worktree_clean "$wt"; idle_status=$?
   case "$idle_status" in
     0) ;;
-    1) [ "$kind" = "linked worktree" ] && retire_held_worktree "$wt" "uncommitted changes"
-       [ -d "$wt" ] && prune_held_worktree "$wt" "uncommitted changes"; return ;;
+      1) [ "$kind" = "linked worktree" ] && retire_held_worktree "$wt" "uncommitted changes"
+       { [ "$DRY_RUN" != 1 ] || [ ! -d "$wt" ]; } && [ -d "$wt" ] && prune_held_worktree "$wt" "uncommitted changes"; return ;;
     *) log "KEEP $wt: Git status failed (unknown)"; return ;;
   esac
   worktree_ignored_safe "$wt"; idle_status=$?
   case "$idle_status" in
     0) ;;
-    1) [ "$kind" = "linked worktree" ] && retire_held_worktree "$wt" "ignored data includes paths beyond node_modules/coverage"
-       [ -d "$wt" ] && prune_held_worktree "$wt" "ignored data includes paths beyond node_modules/coverage"; return ;;
+      1) [ "$kind" = "linked worktree" ] && retire_held_worktree "$wt" "ignored data includes paths beyond node_modules/coverage"
+       { [ "$DRY_RUN" != 1 ] || [ ! -d "$wt" ]; } && [ -d "$wt" ] && prune_held_worktree "$wt" "ignored data includes paths beyond node_modules/coverage"; return ;;
     *) log "KEEP $wt: ignored-data scan failed (unknown)"; return ;;
   esac
   head="$(rgit "$wt" rev-parse HEAD 2>/dev/null)" || { log "KEEP $wt: HEAD is unreadable"; return; }
   if ! worktree_saved "$wt"; then
     if [ "$kind" = "linked worktree" ]; then
       retire_held_worktree "$wt" "$RMD_PUB_REASON HEAD=$head"
-      [ -d "$wt" ] && prune_held_worktree "$wt" "$RMD_PUB_REASON HEAD=$head"
+      { [ "$DRY_RUN" != 1 ] || [ ! -d "$wt" ]; } && [ -d "$wt" ] && prune_held_worktree "$wt" "$RMD_PUB_REASON HEAD=$head"
     else log "KEEP $wt: $RMD_PUB_REASON HEAD=$head"; fi
     return
   fi
@@ -1348,7 +1369,7 @@ shadowed_root_candidates() {
   done < <(printf '%s\n' "$SHADOWED_WORKTREE_ROOTS" | tr ':' '\n') | awk 'NF && !seen[$0]++'
 }
 sweep_home_clone_worktrees() {
-  local summary_class=home-orphan
+  local summary_class=home-orphan summary_path=""
   local IDLE_MINUTES=$(( HELD_WORKTREE_DAYS * 1440 ))
   local clone list line wt first gitdir d
   while IFS= read -r clone; do
@@ -1361,6 +1382,7 @@ sweep_home_clone_worktrees() {
       wt="${line#worktree }"
       if [ "$first" = 1 ]; then first=0; continue; fi   # the clone's own checkout
       [ -d "$wt" ] && [ ! -L "$wt" ] || continue
+      summary_path="$wt"
       configured_hand_worktree "$wt" && continue        # a sweep root already judged it
       if is_protected_worktree "$wt"; then log "KEEP $wt: protected by janitor configuration"; continue; fi
       if home_tree_open_pr "$wt"; then log "KEEP $wt: linked worktree of $clone has an open pull request, or its state is unreadable"; continue; fi
@@ -1369,6 +1391,7 @@ sweep_home_clone_worktrees() {
     # Linked worktrees whose admin directory is gone are no longer listed; they sit in the clone's worktree folders.
     for d in "$clone"/.claude/worktrees/* "$clone"/.worktrees/*; do
       [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d/.git" ] && [ ! -L "$d/.git" ] || continue
+      summary_path="$d"
       gitdir="$(sed -n '1s/^gitdir: //p' -- "$d/.git" 2>/dev/null)"
       case "$gitdir" in "$clone/.git/worktrees/"*) ;; *) continue ;; esac
       [ -e "$gitdir" ] && continue

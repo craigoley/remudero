@@ -185,6 +185,74 @@ test("W1-T14973: an orphan home worktree reports bytes for the tree being kept",
   assert.match(result.stdout, /^SUMMARY class=preserve-retire bytes_freed=0 bytes_kept=[1-9]\d* refused=0 /m);
 });
 
+test("W1-T14973: a protected listed home worktree is measured by the home-clone class", () => {
+  const { fx, env } = setup();
+  const { main, addWorktree } = repos(fx);
+  const tree = addWorktree("protected-home-tree", "protected-home-tree");
+  writeFileSync(join(tree, "payload"), "kept worktree payload");
+  const result = run(fx, {
+    ...env,
+    RMD_CLEANUP_ONLY_TMP: "0",
+    RMD_CLEANUP_HOME_CLONES: main,
+    RMD_CLEANUP_PROTECTED_WORKTREE_ROOTS: tree,
+    RMD_CLEANUP_PRESERVE_ROOTS: "",
+    RMD_CLEANUP_DUMP_ROOTS: "",
+    RMD_CLEANUP_DUMP_RESUMABLE_ROOTS: "",
+    RMD_CLEANUP_RETAIN_ROOTS: "",
+    RMD_CLEANUP_AGENT_SCRATCH: "",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.includes(`KEEP ${tree}: protected by janitor configuration`), result.stdout);
+  assert.match(result.stdout, /^SUMMARY class=home-orphan bytes_freed=0 bytes_kept=[1-9]\d* refused=0 /m);
+});
+
+test("W1-T14973: dry-run tsx reclaim is excluded from the kept cache size", () => {
+  const { fx } = setup();
+  const cache = join(fx.scratch, "tsx-fixture");
+  mkdirSync(cache);
+  const stale = join(cache, "stale.tsx");
+  writeFileSync(stale, Buffer.alloc(3 * 1024 * 1024, 0x31));
+  age(stale);
+  const expected = Number(execFileSync("du", ["-sk", stale], { encoding: "utf8" }).split("\t")[0]) * 1024;
+  const result = run(fx, { DRY_RUN: "1", RMD_CLEANUP_ONLY_TMP: "1" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(existsSync(stale), true);
+  assert.match(result.stdout, new RegExp(`^SUMMARY class=tsx bytes_freed=${expected} bytes_kept=0 refused=0 .*mode=dry-run$`, "m"));
+});
+
+test("W1-T14973: dry-run held-worktree retirement does not also project cache pruning", () => {
+  const { fx } = setup();
+  const { main, addWorktree } = repos(fx);
+  const tree = addWorktree("held-dry-run", "held-dry-run");
+  mkdirSync(join(tree, "node_modules"));
+  writeFileSync(join(tree, ".gitignore"), "node_modules/\n");
+  writeFileSync(join(tree, "node_modules", "payload"), Buffer.alloc(2 * 1024 * 1024, 0x32));
+  // Dirty worktrees are held and preserved; the dry-run projects removing the entire unit.
+  writeFileSync(join(tree, "uncommitted"), "work in progress\n");
+  age(tree);
+  const expected = Number(execFileSync("du", ["-sk", tree], { encoding: "utf8" }).split("\t")[0]) * 1024;
+  const result = run(fx, {
+    DRY_RUN: "1",
+    RMD_CLEANUP_ONLY_TMP: "0",
+    RMD_CLEANUP_PRESERVE_ROOTS: "",
+    RMD_CLEANUP_DUMP_ROOTS: "",
+    RMD_CLEANUP_DUMP_RESUMABLE_ROOTS: "",
+    RMD_CLEANUP_RETAIN_ROOTS: "",
+    RMD_CLEANUP_AGENT_SCRATCH: "",
+    RMD_CLEANUP_WORKTREE_ROOTS: "",
+    RMD_CLEANUP_LIVE_CHECKOUTS: "",
+    RMD_CLEANUP_HOME_CLONES: main,
+    RMD_CLEANUP_PROTECTED_WORKTREE_ROOTS: "",
+    RMD_CLEANUP_STATE_PARENTS: "",
+    RMD_CLEANUP_STATE_DISK: join(fx.root, "unused-state"),
+    RMD_CLEANUP_HELD_WORKTREE_DAYS: "0",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(existsSync(tree), true);
+  assert.match(result.stdout, new RegExp(`^SUMMARY class=held-worktree bytes_freed=${expected} bytes_kept=0 refused=0 .*mode=dry-run$`, "m"));
+  assert.doesNotMatch(result.stdout, /^SUMMARY class=prune /m);
+});
+
 const stateAllocatedBytes = (path: string) => Number(execFileSync("du", ["-sk", path], { encoding: "utf8" }).split(/\s+/)[0]) * 1024;
 test("W1-T14973: a dry run distinguishes kept state children from reclaimed ones", () => {
   const fx = fixture();
