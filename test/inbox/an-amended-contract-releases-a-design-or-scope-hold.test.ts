@@ -504,7 +504,8 @@ describe("test/inbox/an-amended-contract-releases-a-design-or-scope-hold.test.ts
 test("design-hold fixture preserves approved amendments without spending fix admission", async () => {
   const rows = designRows("contract-A"), f = fixture(rows);
   await runSweep([pr()], f.deps);
-  assert.equal(f.state.escalated, 1); assert.equal(f.state.dispatched, 0); assert.equal(f.state.admissions, 0);
+  assert.equal(f.state.escalated, 0, "an unavailable main tip leaves the young hold waiting");
+  assert.equal(f.state.dispatched, 0); assert.equal(f.state.admissions, 0);
   f.state.revision = "contract-B";
   await runSweep([pr()], f.deps);
   assert.equal(f.state.refreshed, 1); assert.equal(f.state.dispatched, 0); assert.equal(f.state.admissions, 0);

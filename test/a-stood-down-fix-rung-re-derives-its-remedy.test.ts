@@ -93,7 +93,7 @@ function designFixture(t: TestContext, mode: "conflict" | "ci" = "conflict") {
   return { pr, rows, write, deps, effects, reason, now };
 }
 
-test("the sweep escalates an exact-head design handoff before admitting another fix", async t => {
+test("the sweep waits on a young exact-head design handoff before admitting another fix", async t => {
   for (const mode of ["conflict", "ci"] as const) {
     const f = designFixture(t, mode); f.write();
     assert.equal(deriveDisposition(f.pr, DEFAULT_SWEEP_POLICY, f.now).disposition,
@@ -106,12 +106,12 @@ test("the sweep escalates an exact-head design handoff before admitting another 
     }
     for (let pass = 0; pass < 2; pass++) {
       const summary = await runSweep([f.pr], f.deps);
-      assert.equal(summary.actions[0]!.disposition, "refused-escalate");
-      assert.match(summary.actions[0]!.reason, /pending main merge needs a harness correction/);
+      assert.equal(summary.actions[0]!.disposition, mode === "ci" ? "wait" : "conflicted");
+      if (mode === "ci") assert.match(summary.actions[0]!.reason, /updater-unavailable/);
     }
-    assert.equal(f.effects.admissions, 0); assert.equal(f.effects.fixes, 0);
-    assert.equal(f.effects.escalations.length, 1, "the native head-bound escalation dedup remains in charge");
-    assert.ok(f.effects.escalations[0]!.includes(f.reason));
+    assert.equal(f.effects.admissions, mode === "conflict" ? 2 : 0);
+    assert.equal(f.effects.fixes, mode === "conflict" ? 2 : 0);
+    assert.equal(f.effects.escalations.length, 0, "a young transient main-adoption hold does not escalate");
   }
 });
 
@@ -183,12 +183,12 @@ for (const mode of ["conflict", "ci"] as const) {
     // W1-T12544: a conflicted head gets its conflict round under the hold instead of the escalation.
     const conflictRounds = mode === "conflict" ? 1 : 0;
     await runSweep([f.pr], f.deps);
-    assert.equal(f.effects.escalations.length, 1 - conflictRounds); assert.equal(refreshed, 0);
+    assert.equal(f.effects.escalations.length, 0, "the young hold waits for a pass that can assess main"); assert.equal(refreshed, 0);
     revision = "contract-B";
     await runSweep([f.pr], f.deps);
     assert.equal(refreshed, 1, "a protected-main operator amendment must reach the existing ordinary base-adoption path");
     assert.equal(f.effects.admissions, conflictRounds, "base adoption cannot consume a new code-fix admission");
-    assert.equal(f.effects.fixes, conflictRounds); assert.equal(f.effects.escalations.length, 1 - conflictRounds);
+    assert.equal(f.effects.fixes, conflictRounds); assert.equal(f.effects.escalations.length, 0);
     await runSweep([f.pr], f.deps);
     assert.equal(refreshed, 1, "an unchanged head and amendment is taken only once");
   });

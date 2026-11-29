@@ -143,11 +143,12 @@ describe("test/sweep/fix-lane-escalated-none-fix-needs-design-at-this-exact-head
       scenario.configure(f.deps, rows);
       await runSweep([pr()], f.deps);
       assert.equal(lastDisposed(rows).design_hold_main_adoption_decision, scenario.reason);
-      assert.equal(lastDisposed(rows).disposition, "refused-escalate");
+      const transient = ["updater-unavailable", "main-tip-unavailable", "distance-unavailable"].includes(scenario.reason);
+      assert.equal(lastDisposed(rows).disposition, transient ? "wait" : "refused-escalate");
       assert.equal(f.state.refreshed, 0);
       assert.equal(f.state.dispatched, 0);
       assert.equal(f.state.admissions, 0);
-      assert.equal(f.state.escalated, 1);
+      assert.equal(f.state.escalated, transient ? 0 : 1);
     });
   }
 
@@ -179,7 +180,8 @@ describe("test/sweep/fix-lane-escalated-none-fix-needs-design-at-this-exact-head
     assert.equal(lastDisposed(rows, 13416).design_hold_main_adoption_decision, "due");
     assert.equal(lastDisposed(rows, 13417).design_hold_main_adoption_decision, "pass-budget-spent");
     assert.equal(f.state.refreshed, 1);
-    assert.equal(f.state.escalated, 1);
+    assert.equal(lastDisposed(rows, 13417).disposition, "wait");
+    assert.equal(f.state.escalated, 0);
     assert.equal(f.state.dispatched, 0);
   });
 
