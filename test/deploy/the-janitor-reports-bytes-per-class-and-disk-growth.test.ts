@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -254,7 +254,9 @@ test("W1-T14973: dry-run held-worktree retirement does not also project cache pr
   assert.equal(result.status, 0, result.stderr);
   assert.equal(existsSync(tree), true);
   assert.match(result.stdout, new RegExp(`^SUMMARY class=held-worktree bytes_freed=${expected} bytes_kept=0 refused=0 .*mode=dry-run$`, "m"));
-  assert.doesNotMatch(result.stdout, /^SUMMARY class=prune /m);
+  assert.ok(result.stdout.includes("KEEP " + tree + ": uncommitted changes"), result.stdout);
+  assert.ok(result.stdout.includes("PRUNE " + join(tree, "node_modules") + ":"), result.stdout);
+  assert.match(result.stdout, /^SUMMARY class=prune bytes_freed=0 bytes_kept=0 /m);
 
   writeFileSync(join(tree, ".rmd-janitor-keep"), "keep the source tree\n");
   age(tree, 72);
@@ -287,4 +289,68 @@ test("W1-T14973: a dry run distinguishes kept state children from reclaimed ones
   assert.ok(decision.includes(`REMOVE ${idle}`), decision);
   assert.match(summary ?? "", new RegExp(`^SUMMARY class=sweep bytes_freed=${stateAllocatedBytes(idle)} bytes_kept=${stateAllocatedBytes(kept)} refused=0 `));
   assert.equal(existsSync(kept) && existsSync(idle), true);
+});
+
+test("W1-T14973: live and dry reports put expired and held dumps on one line", t => {
+  const { fx, env } = setup();
+  t.after(() => rmSync(fx.root, { recursive: true, force: true }));
+  const root = join(fx.root, "dumps");
+  const unit = join(root, "run");
+  mkdirSync(unit, { recursive: true });
+  const expired = join(unit, "expired.json");
+  const held = join(unit, "held.json");
+  writeFileSync(expired, Buffer.alloc(2 * 1024 * 1024, 0x32));
+  writeFileSync(held, Buffer.alloc(3 * 1024 * 1024, 0x45));
+  age(unit, 72);
+  writeFileSync(fx.lsofList, held + "\n");
+  const expiredBytes = stateAllocatedBytes(expired);
+  const heldBytes = stateAllocatedBytes(held);
+  const config = {
+    ...env,
+    RMD_CLEANUP_DUMP_ROOTS: root,
+    RMD_CLEANUP_DUMP_RESUMABLE_ROOTS: "",
+    RMD_CLEANUP_DUMP_MIN_MB: "1",
+    RMD_CLEANUP_DUMP_RETAIN_DAYS: "1",
+    RMD_CLEANUP_PRESERVE_ROOTS: "",
+    RMD_CLEANUP_RETAIN_ROOTS: "",
+    RMD_CLEANUP_STATE_DISK: join(fx.root, "unused-state"),
+    RMD_CLEANUP_AGENT_SCRATCH: "",
+  };
+  const dry = run(fx, { ...config, DRY_RUN: "1" });
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.ok(dry.stdout.includes("REMOVE " + expired + ": dump unchanged"), dry.stdout);
+  assert.ok(dry.stdout.includes("DRYRUN would: gzip " + expired), dry.stdout);
+  assert.equal(existsSync(expired), true);
+  const live = run(fx, config);
+  assert.equal(live.status, 0, live.stderr);
+  assert.equal(existsSync(expired), false);
+  assert.equal(existsSync(held), true);
+  for (const result of [dry, live]) {
+    const expected = "SUMMARY class=dumps bytes_freed=" + expiredBytes + " bytes_kept=" + heldBytes + " refused=0 ";
+    assert.ok(result.stdout.split("\n").some(line => line.startsWith(expected)), result.stdout);
+    assert.doesNotMatch(result.stdout, /^SUMMARY class=dumps-/m);
+  }
+});
+
+test("W1-T14973: a dry scratch pass and a live pass agree when two scans reach the same payload", t => {
+  const { fx, env } = setup();
+  t.after(() => rmSync(fx.root, { recursive: true, force: true }));
+  const unit = scratchDir(fx, "rmd-overlap", false);
+  const leaf = join(unit, "large.log");
+  writeFileSync(leaf, Buffer.alloc(3 * 1024 * 1024, 0x51));
+  age(unit);
+  const bytes = stateAllocatedBytes(unit);
+  const config = { ...env, RMD_CLEANUP_ONLY_TMP: "1", RMD_CLEANUP_BIG_MB: "1" };
+  const dry = run(fx, { ...config, DRY_RUN: "1" });
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.equal(existsSync(leaf), true);
+  const decisions = dry.stdout.split("\n");
+  for (const path of [unit, leaf]) assert.ok(decisions.includes("REMOVE " + path), dry.stdout);
+  const live = run(fx, config);
+  assert.equal(live.status, 0, live.stderr);
+  assert.equal(existsSync(unit), false);
+  const expected = "SUMMARY class=sweep bytes_freed=" + bytes + " bytes_kept=0 refused=0 ";
+  for (const result of [dry, live]) {
+    assert.ok(result.stdout.split("\n").some(line => line.startsWith(expected)), result.stdout);
+  }
 });

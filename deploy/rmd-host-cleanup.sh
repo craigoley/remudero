@@ -367,13 +367,18 @@ audit_append() {
     >> "$AUDIT_LOG" 2>/dev/null
 }
 SUMMARY_KEYS=(); SUMMARY_FREED=(); SUMMARY_KEPT=(); SUMMARY_REFUSED=(); SUMMARY_UNKNOWN=()
-SUMMARY_PATHS=(); SUMMARY_PATH_KEYS=(); SUMMARY_FREED_PATHS=(); SUMMARY_FREED_PATH_KEYS=(); SUMMARY_COUNT=0
-DRY_PRUNE_PATHS=(); DRY_PRUNE_BYTES=()
+SUMMARY_PATHS=(); SUMMARY_PATH_KEYS=(); SUMMARY_COUNT=0
+RECLAIM_PATHS=(); RECLAIM_CLASSES=(); RECLAIM_BYTES=(); RECLAIM_KINDS=()
 summary_index() {
+  local class="$1"
+  case "$class" in
+    dumps-*) class=dumps ;;
+    coverage-cache|seed-variant|serve-folder) class=regenerable-cache ;;
+  esac
   for (( SUMMARY_INDEX=0; SUMMARY_INDEX<SUMMARY_COUNT; SUMMARY_INDEX++ )); do
-    [ "${SUMMARY_KEYS[$SUMMARY_INDEX]}" != "$1" ] || return 0
+    [ "${SUMMARY_KEYS[$SUMMARY_INDEX]}" != "$class" ] || return 0
   done
-  SUMMARY_KEYS[SUMMARY_INDEX]="$1"
+  SUMMARY_KEYS[SUMMARY_INDEX]="$class"
   SUMMARY_FREED[SUMMARY_INDEX]=0
   SUMMARY_KEPT[SUMMARY_INDEX]=0
   SUMMARY_REFUSED[SUMMARY_INDEX]=0
@@ -414,19 +419,34 @@ fmt_minutes() { if [ $(( $1 % 60 )) = 0 ]; then printf '%s h' "$(( $1 / 60 ))"; 
 
 TALLY_KEYS=(); TALLY_BYTES=(); TALLY_COUNT=(); TALLY_N=0
 du_bytes() { du -sk -- "$1" 2>/dev/null | awk 'NR == 1 { print $1 * 1024 }'; }
-tally() {
-  local key="$1" bytes="${2:-0}" pruned_path="${3:-}" i=0
-  case "$bytes" in ""|*[!0-9]*) bytes=0 ;; esac
-  summary_index "${key%% *}"
-  SUMMARY_FREED[SUMMARY_INDEX]=$(( SUMMARY_FREED[SUMMARY_INDEX] + bytes ))
-  if [ -n "$pruned_path" ]; then
-    # A partial prune remains on disk in a dry run, including within any kept parent.
+# A dry run keeps the filesystem intact, so later decisions can discover a path an earlier decision
+# would already have removed. Keep the original decision logs and count the covered bytes only once.
+summary_reclaim() {
+  local class="$1" bytes="$2" path="$3" kind="$4" i prior
+  local index
+  summary_index "$class"; index="$SUMMARY_INDEX"
+  if [ -n "$path" ]; then
     if [ "$DRY_RUN" = 1 ]; then
-      DRY_PRUNE_PATHS+=("$pruned_path"); DRY_PRUNE_BYTES+=("$bytes")
+      for i in "${!RECLAIM_PATHS[@]}"; do
+        prior="${RECLAIM_PATHS[$i]}"
+        [ -n "$prior" ] || continue
+        if [ "$prior" = "$path" ] && [ "$kind" = "${RECLAIM_KINDS[$i]}" ]; then return; fi
+        if [ "${RECLAIM_KINDS[$i]}" = whole ] && [[ "$path" == "$prior" || "$path" == "$prior/"* ]]; then return; fi
+        if [ "$kind" = whole ] && [[ "$prior" == "$path" || "$prior" == "$path/"* ]]; then
+          SUMMARY_FREED[RECLAIM_CLASSES[i]]=$(( SUMMARY_FREED[RECLAIM_CLASSES[i]] - RECLAIM_BYTES[i] ))
+          RECLAIM_PATHS[i]=""
+        fi
+      done
     fi
-  elif [ -n "${summary_path:-}" ]; then
-    SUMMARY_FREED_PATHS+=("$summary_path"); SUMMARY_FREED_PATH_KEYS+=("$SUMMARY_INDEX")
+    RECLAIM_PATHS+=("$path"); RECLAIM_CLASSES+=("$index")
+    RECLAIM_BYTES+=("$bytes"); RECLAIM_KINDS+=("$kind")
   fi
+  SUMMARY_FREED[index]=$(( SUMMARY_FREED[index] + bytes ))
+}
+tally() {
+  local key="$1" bytes="${2:-0}" i=0
+  case "$bytes" in ""|*[!0-9]*) bytes=0 ;; esac
+  summary_reclaim "${key%% *}" "$bytes" "${3:-${summary_path:-}}" "${4:-whole}"
   while [ "$i" -lt "$TALLY_N" ]; do
     if [ "${TALLY_KEYS[$i]}" = "$key" ]; then
       TALLY_BYTES[i]=$(( TALLY_BYTES[i] + bytes )); TALLY_COUNT[i]=$(( TALLY_COUNT[i] + 1 )); return
@@ -453,8 +473,10 @@ print_class_summary() {
   while IFS= read -r -d '' row; do
     i="${row%%$'\t'*}"; path="${row#*$'\t'}"
     reclaimed=0
-    for (( j=0; j<${#SUMMARY_FREED_PATHS[@]}; j++ )); do
-      if [ "${SUMMARY_FREED_PATH_KEYS[$j]}" = "$i" ] && { [ "$path" = "${SUMMARY_FREED_PATHS[$j]}" ] || [[ "$path" == "${SUMMARY_FREED_PATHS[$j]}"/* ]]; }; then
+    for j in "${!RECLAIM_PATHS[@]}"; do
+      pruned_path="${RECLAIM_PATHS[$j]}"
+      [ -n "$pruned_path" ] && [ "${RECLAIM_KINDS[$j]}" = whole ] || continue
+      if [[ "$path" == "$pruned_path" || "$path" == "$pruned_path/"* ]]; then
         reclaimed=1; break
       fi
     done
@@ -472,12 +494,14 @@ print_class_summary() {
       bytes="$(timeout -k 1s 1s du -skx -- "$path" 2>/dev/null | awk 'NR == 1 && $1 ~ /^[0-9]+$/ { printf "%.0f", $1 * 1024 }')" || bytes=""
     fi
     if [ -n "$bytes" ]; then
-      for j in "${!DRY_PRUNE_PATHS[@]}"; do
-        pruned_path="${DRY_PRUNE_PATHS[$j]}"
-        if [[ "$pruned_path" == "$path" || "$pruned_path" == "$path/"* ]]; then
-          bytes=$(( bytes - DRY_PRUNE_BYTES[j] ))
-        fi
-      done
+      if [ "$DRY_RUN" = 1 ]; then
+        for j in "${!RECLAIM_PATHS[@]}"; do
+          pruned_path="${RECLAIM_PATHS[$j]}"
+          if [[ "$pruned_path" == "$path" || "$pruned_path" == "$path/"* ]]; then
+            bytes=$(( bytes - RECLAIM_BYTES[j] ))
+          fi
+        done
+      fi
       [ "$bytes" -ge 0 ] || bytes=0
       SUMMARY_KEPT[i]=$(( SUMMARY_KEPT[i] + bytes ))
     else SUMMARY_UNKNOWN[i]=$(( SUMMARY_UNKNOWN[i] + 1 )); fi
@@ -904,57 +928,51 @@ keep_declared() {
 # bundle, its untracked files and a MANIFEST written to the state disk's HELD_PRESERVE_ROOT (preserve_repo, the same
 # format as the preserve-then-retire pass), each read back, then leaves through git worktree remove. Its branch stays.
 # INVARIANT nothing-unsaved-is-removed: a failed save or read-back, a locked, open, recent or keep-marked worktree
-# is kept. Returns success when retired or when a dry run would retire it.
+# is kept.
 retire_held_worktree() {
   local summary_class=held-worktree summary_path="$1"
   local wt="$1" reason="$2" gitdir bytes copy
   local IDLE_MINUTES=$(( HELD_WORKTREE_DAYS * 1440 ))
   # Shadows the scratch preserve root and its watched mark for the save, room check and read-back below.
   local PRESERVE_ROOT="$HELD_PRESERVE_ROOT" PRESERVE_MARK_PCT="" PRESERVE_MARK_KB=0
-  if ! configured_hand_worktree "$wt"; then log "KEEP $wt: $reason; outside configured hand worktree roots"; return 1; fi
-  if keep_declared "$wt"; then log "KEEP $wt: $reason; keep marker $KEEP_DECLARED"; return 1; fi
-  if ! retirement_payload_safe "$wt"; then log "KEEP $wt: $reason; nested repository or bundle found, or payload scan failed"; return 1; fi
-  is_worktree_idle "$wt" || return 1
-  git_head_idle "$wt" || return 1
-  if is_open "$wt" || [ "$DOCKER_OK" != 1 ] || is_docker_mount "$wt"; then return 1; fi
-  gitdir="$(rgit "$wt" rev-parse --absolute-git-dir 2>/dev/null)" || return 1
-  [ ! -f "$gitdir/locked" ] || return 1
-  if [ -L "$PRESERVE_ROOT" ]; then log "KEEP $wt: $reason; preserve root $PRESERVE_ROOT is a symbolic link"; return 1; fi
+  if ! configured_hand_worktree "$wt"; then log "KEEP $wt: $reason; outside configured hand worktree roots"; return 0; fi
+  if keep_declared "$wt"; then log "KEEP $wt: $reason; keep marker $KEEP_DECLARED"; return 0; fi
+  if ! retirement_payload_safe "$wt"; then log "KEEP $wt: $reason; nested repository or bundle found, or payload scan failed"; return 0; fi
+  is_worktree_idle "$wt" || return 0
+  git_head_idle "$wt" || return 0
+  if is_open "$wt" || [ "$DOCKER_OK" != 1 ] || is_docker_mount "$wt"; then return 0; fi
+  gitdir="$(rgit "$wt" rev-parse --absolute-git-dir 2>/dev/null)" || return 0
+  [ ! -f "$gitdir/locked" ] || return 0
+  if [ -L "$PRESERVE_ROOT" ]; then log "KEEP $wt: $reason; preserve root $PRESERVE_ROOT is a symbolic link"; return 0; fi
   bytes="$(du_bytes "$wt")"
   if [ "$DRY_RUN" = 1 ]; then
     log "DRYRUN would: preserve then retire $wt ($reason; idle ${HELD_WORKTREE_DAYS} days; ${bytes:-unknown} bytes)"
     tally "held-worktree ${wt%/*}" "$bytes"; return 0
   fi
   if ! mkdir -p -- "$PRESERVE_ROOT" 2>/dev/null || ! chmod 700 "$PRESERVE_ROOT" 2>/dev/null; then
-    log "KEEP $wt: $reason; cannot create $PRESERVE_ROOT"; return 1
+    log "KEEP $wt: $reason; cannot create $PRESERVE_ROOT"; return 0
   fi
   preserve_root_mark
-  if ! preserve_root_has_room; then log "KEEP $wt: $reason; preserve root $PRESERVE_ROOT is past its watched mark"; return 1; fi
-  if ! preserve_repo "$wt" "$wt"; then log "KEEP $wt: $reason; save failed: $PRESERVE_REASON"; return 1; fi
+  if ! preserve_root_has_room; then log "KEEP $wt: $reason; preserve root $PRESERVE_ROOT is past its watched mark"; return 0; fi
+  if ! preserve_repo "$wt" "$wt"; then log "KEEP $wt: $reason; save failed: $PRESERVE_REASON"; return 0; fi
   copy="$PRESERVED_DIR"
   if [ ! -s "$copy/MANIFEST.txt" ] || [ ! -s "$copy/refs.txt" ] ||
      { [ -e "$copy/unpublished.bundle" ] && ! rgit "$wt" bundle verify "$copy/unpublished.bundle" >/dev/null 2>&1 </dev/null; } ||
      { [ -e "$copy/uncommitted.patch" ] && ! rgit "$wt" apply --check --reverse --binary "$copy/uncommitted.patch" >/dev/null 2>&1; } ||
      { [ -e "$copy/untracked.tar.gz" ] && ! tar -tzf "$copy/untracked.tar.gz" >/dev/null 2>&1; }; then
-    log "KEEP $wt: $reason; the saved copy did not read back (copy kept: $copy)"; return 1
+    log "KEEP $wt: $reason; the saved copy did not read back (copy kept: $copy)"; return 0
   fi
   snapshot_open; snapshot_docker
   if ! is_worktree_idle "$wt" || is_open "$wt" || [ "$DOCKER_OK" != 1 ] || is_docker_mount "$wt" || [ -f "$gitdir/locked" ] ||
      [ "$(rgit "$wt" rev-parse --verify HEAD 2>/dev/null)" != "$PRESERVED_HEAD" ]; then
-    log "KEEP $wt: changed or active before retire (copy kept: $copy)"; return 1
+    log "KEEP $wt: changed or active before retire (copy kept: $copy)"; return 0
   fi
   # A marker above the worktree changes nothing inside it, so the idle recheck cannot see it.
-  if keep_declared "$wt"; then log "KEEP $wt: keep marker $KEEP_DECLARED before retire (copy kept: $copy)"; return 1; fi
-  if ! audit_writable; then log "KEEP $wt: audit log unwritable ($AUDIT_LOG; copy kept: $copy)"; return 1; fi
+  if keep_declared "$wt"; then log "KEEP $wt: keep marker $KEEP_DECLARED before retire (copy kept: $copy)"; return 0; fi
+  if ! audit_writable; then log "KEEP $wt: audit log unwritable ($AUDIT_LOG; copy kept: $copy)"; return 0; fi
   log "REMOVE $wt: $reason; idle ${HELD_WORKTREE_DAYS} days, preserved then retired (${bytes:-unknown} bytes; copy: $copy)"
   if rgit "$wt" worktree remove --force -- "$wt" 2>/dev/null; then tally "held-worktree ${wt%/*}" "$bytes"
-  else log "KEEP $wt: git worktree remove failed; no recursive filesystem fallback (copy kept: $copy)"; return 1; fi
-}
-
-retire_or_prune_held_worktree() {
-  local wt="$1" reason="$2" kind="$3"
-  if [ "$kind" = "linked worktree" ] && retire_held_worktree "$wt" "$reason"; then return; fi
-  [ ! -d "$wt" ] || prune_held_worktree "$wt" "$reason"
+  else log "KEEP $wt: git worktree remove failed; no recursive filesystem fallback (copy kept: $copy)"; fi
 }
 sweep_worktree() {
   local summary_class=sweep summary_path="$1"
@@ -996,19 +1014,22 @@ sweep_worktree() {
   worktree_clean "$wt"; idle_status=$?
   case "$idle_status" in
     0) ;;
-    1) retire_or_prune_held_worktree "$wt" "uncommitted changes" "$kind"; return ;;
+    1) [ "$kind" = "linked worktree" ] && retire_held_worktree "$wt" "uncommitted changes"
+       [ -d "$wt" ] && prune_held_worktree "$wt" "uncommitted changes"; return ;;
     *) log "KEEP $wt: Git status failed (unknown)"; return ;;
   esac
   worktree_ignored_safe "$wt"; idle_status=$?
   case "$idle_status" in
     0) ;;
-    1) retire_or_prune_held_worktree "$wt" "ignored data includes paths beyond node_modules/coverage" "$kind"; return ;;
+    1) [ "$kind" = "linked worktree" ] && retire_held_worktree "$wt" "ignored data includes paths beyond node_modules/coverage"
+       [ -d "$wt" ] && prune_held_worktree "$wt" "ignored data includes paths beyond node_modules/coverage"; return ;;
     *) log "KEEP $wt: ignored-data scan failed (unknown)"; return ;;
   esac
   head="$(rgit "$wt" rev-parse HEAD 2>/dev/null)" || { log "KEEP $wt: HEAD is unreadable"; return; }
   if ! worktree_saved "$wt"; then
     if [ "$kind" = "linked worktree" ]; then
-      retire_or_prune_held_worktree "$wt" "$RMD_PUB_REASON HEAD=$head" "$kind"
+      retire_held_worktree "$wt" "$RMD_PUB_REASON HEAD=$head"
+      [ -d "$wt" ] && prune_held_worktree "$wt" "$RMD_PUB_REASON HEAD=$head"
     else log "KEEP $wt: $RMD_PUB_REASON HEAD=$head"; fi
     return
   fi
@@ -1530,7 +1551,7 @@ sweep_regenerable_caches() {
   done < <(expand_roots "$REVIEW_TMP_ROOTS")
   while IFS= read -r p; do
     [ -e "$p" ] && [ ! -L "$p" ] || continue
-    if ! coverage_lock_free "$p"; then log "KEEP $p: coverage cache; $LOCK_REASON"; continue; fi
+    if ! coverage_lock_free "$p"; then summary_path="$p" log "KEEP $p: coverage cache; $LOCK_REASON"; continue; fi
     regen_remove "$p" coverage-cache "coverage cache idle past the window, no lock held"
   done < <(printf '%s\n' "$REGEN_COVERAGE_PATHS" | tr ':' '\n' | awk 'NF && !seen[$0]++')
   if [ -n "$SEED_VARIANT_PARENT" ] && [ -d "$SEED_VARIANT_PARENT" ]; then
@@ -1916,7 +1937,7 @@ prune_tsx_cache() {
     log "PRUNE $dir: ${bytes} bytes, ${count} tsx cache files older than $(fmt_minutes "$TSX_MAX_AGE_MINUTES")"
     if act find "$dir" -xdev -type f -mmin "+$minutes" -delete; then
       TSX_PRUNED_COUNT=$((TSX_PRUNED_COUNT + count)); TSX_PRUNED_BYTES=$((TSX_PRUNED_BYTES + bytes))
-      tally "tsx $dir" "$bytes" "$dir"
+      tally "tsx $dir" "$bytes" "$dir" partial
     fi
   fi
   if [ -n "$(find "$dir" -xdev -mindepth 1 -type d -empty -mmin "+$minutes" -print -quit 2>/dev/null)" ]; then
@@ -2982,7 +3003,7 @@ compress_dump() {   # compress_dump <file> <root> <gz|zst>
   if ! command -v "$tool" >/dev/null 2>&1; then log "KEEP $f: $tool unavailable"; return; fi
   orig="$(wc -c < "$f" | tr -d ' ')"
   if [ "$DRY_RUN" = 1 ]; then
-    log "DRYRUN would: $tool $f (${orig} bytes; idle dump)"; tally "dumps-$tool $root" "$orig"; return
+    log "DRYRUN would: $tool $f (${orig} bytes; idle dump)"; tally "dumps-$tool $root" "$orig" "$f" partial; return
   fi
   before="$(file_sig "$f")" || { log "KEEP $f: stat failed (unknown)"; return; }
   if ! dump_pack "$ext" "$f" > "$tmp" 2>/dev/null </dev/null || ! dump_unpack "$ext" "$tmp" 2>/dev/null </dev/null | cmp -s - "$f"; then
@@ -2998,7 +3019,7 @@ compress_dump() {   # compress_dump <file> <root> <gz|zst>
   log "PRUNE $f: $(( orig - packed )) bytes, compressed beside itself as $f.$ext after a full read-back"
   { mkdir -p -- "$(dirname -- "$DUMP_RECEIPT")" && printf '%s\t%s\n' "$f.$ext" "$packed" >> "$DUMP_RECEIPT"; } 2>/dev/null ||
     log "KEEP $f.$ext: compression receipt unwritable; this copy will not expire"
-  if rm -f -- "$f"; then DUMP_COMPRESSED=$(( DUMP_COMPRESSED + 1 )); tally "dumps-$tool $root" "$(( orig - packed ))"; fi
+  if rm -f -- "$f"; then DUMP_COMPRESSED=$(( DUMP_COMPRESSED + 1 )); tally "dumps-$tool $root" "$(( orig - packed ))" "$f" partial; fi
 }
 # A dump is a file of at least DUMP_MIN_MB, never inside a repository or an installed package/toolchain tree.
 dump_excluded() {   # dump_excluded <file> <root>
@@ -3569,7 +3590,6 @@ reclaim_host_inflight_locks
 if [ "$ONLY_TMP" != 1 ]; then
   for wt in "$CLEAN_HOME"/*/.claude/worktrees/*; do
     [ -d "$wt" ] || continue
-    configured_hand_worktree "$wt" && continue
     if is_protected_worktree "$wt"; then log "KEEP $wt: protected by janitor configuration"
     else sweep_worktree "$wt"; fi
   done
@@ -3604,7 +3624,7 @@ if [ "$ONLY_TMP" != 1 ]; then
         keep_container_path "$old" && continue
         bytes="$(du_bytes "$old")"
         log "REMOVE $old: archive older than ${ARCHIVE_DAYS} days"
-        act rm -f -- "$old" && tally "archive-expire $ARCHIVE_ROOT" "$bytes"
+        act rm -f -- "$old" && tally "archive-expire $ARCHIVE_ROOT" "$bytes" "$old"
       done < <(find "$ARCHIVE_ROOT" -type f -mtime "+$ARCHIVE_DAYS" 2>/dev/null)
       if [ -n "$(find "$ARCHIVE_ROOT" -mindepth 1 -type d -empty -mmin "+$IDLE_MINUTES" -print -quit 2>/dev/null)" ]; then
         log "REMOVE $ARCHIVE_ROOT/*: empty transcript folders idle $(fmt_minutes "$IDLE_MINUTES")"
