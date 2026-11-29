@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 
-import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
+import { resolveFleetControlHold, runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "#src/lib/poll-interval.js";
@@ -132,7 +132,7 @@ function daemonFixture(t: TestContext, ids: string[], opts: {
       pollIntervalMs: CADENCE, max, ...(opts.laneCount === undefined ? {} : { laneCount: opts.laneCount }),
       ...(opts.wip ? { wipLimit: opts.wip.limit } : {}),
     }),
-    started, finished, rows,
+    deps, started, finished, rows,
     yields: () => rows.filter((row) => row.step === "sweep.budget_yield"),
   };
 }
@@ -339,6 +339,74 @@ test("W1-T15291 criterion 4: a tick selection that offers no candidate clears th
   await e.run();
   assert.deepEqual(e.started, []);
   assert.deepEqual(seen, [false, true], "the held candidate outranks the round; once the selection offers none it does not");
+});
+
+for (const control of ["STOP", "PAUSE"] as const) {
+  test(`W1-T15291 criterion 4: an empty selection clears the stamp before auto-triage admission sees ${control}`, async (t) => {
+    reset();
+    const clock = { ms: BUILD_SINCE };
+    const fixWaitingSince = BUILD_SINCE + MINUTE;
+    const detail = `operator ${control} during auto-triage`;
+    let operatorHold: string | undefined;
+    const dispatchCounts: number[] = [];
+    const d = daemonFixture(t, ["W1-T15193"], {
+      clock, ticks: 2, governed: memoryGovernor(() => true),
+      onSleep: (sleeps) => {
+        clock.ms += 5 * MINUTE;
+        if (sleeps === 1) {
+          const round = fixRound(21100, fixWaitingSince, clock.ms);
+          assert.equal(round.consulted, 0, "the first selection's memory-held candidate stamped demand");
+          d.finished.push("W1-T15193");
+        }
+      },
+    });
+    const fixtureStop = d.deps.checkStop!;
+    d.deps.checkStop = () => (control === "STOP" ? operatorHold : undefined) ?? fixtureStop();
+    d.deps.checkPause = () => control === "PAUSE" ? operatorHold : undefined;
+    d.deps.workerAdmissionHold = () => resolveFleetControlHold(d.deps);
+    d.deps.checkAutoTriage = ({ dispatchCount }) => {
+      dispatchCounts.push(dispatchCount);
+      if (dispatchCount > 0) return { fire: false, reason: "build queued" };
+      operatorHold = detail;
+      return { fire: true, feedbackId: "fb-t15291", reason: "idle" };
+    };
+
+    await d.run();
+
+    assert.deepEqual(dispatchCounts, [1, 0], "the operator hold arrives after the only empty selection");
+    assert.ok(d.rows.some((row) => row.step === "auto_triage.held" && row.fields.reason === `fleet ${control} hold: ${detail}`),
+      "the auto-triage admission hold exited the tick");
+    assert.deepEqual(d.started, []);
+    assertOriginMainFixAdmission(fixWaitingSince, clock.ms, "the empty selection cleared demand before the tick exited");
+  });
+}
+
+test("W1-T15291 criterion 4: a tick-wide memory hold leaves build demand as the last selection decided it", async (t) => {
+  reset();
+  const clock = { ms: BUILD_SINCE };
+  const perLaneGovernor = memoryGovernor(() => true);
+  const rounds: Array<ReturnType<typeof fixRound>> = [];
+  let slept = 0;
+  const d = daemonFixture(t, ["W1-T15193"], {
+    clock, ticks: 3,
+    governed: () => slept === 1 ? perLaneGovernor() : memoryHeld(),
+    onSleep: (sleeps) => {
+      slept = sleeps;
+      clock.ms += 5 * MINUTE;
+      const fixWaitingSince = BUILD_SINCE + (sleeps === 1 ? 1 : 6) * MINUTE;
+      rounds.push(fixRound(21100, fixWaitingSince, clock.ms));
+    },
+  });
+  await d.run();
+
+  assert.deepEqual(d.started, []);
+  assert.equal(d.rows.filter((row) => row.step === "daemon.queue_governor" && row.fields.held_by === "memory").length, 3);
+  assert.deepEqual(rounds.map((round) => round.consulted), [1, 0, 0],
+    "only the per-lane hold follows a selection, and the last tick-wide hold preserves its stamp");
+  for (const { grant } of rounds.slice(1)) {
+    assert.ok(!grant.admitted);
+    assert.ok(grant.reason.includes(iso(BUILD_SINCE + 5 * MINUTE)), "the per-lane hold set the waiting start");
+  }
 });
 
 /**

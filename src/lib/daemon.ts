@@ -9555,8 +9555,9 @@ export async function runDaemon(
     tickTiming.write();
     logTickPhases();
     // Keep the selector's output distinct from adopted children, which are re-added to `dispatchSet`
-    // below so their existing lanes can be watched. Only an offered task is evidence of build demand.
-    const selectionOfferedBuildCandidate = dispatchSet.some((task) => !hasChildTask(task.id));
+    // below so their existing lanes can be watched. Clear an empty result before auto-triage can exit the tick.
+    const selectionOfferedBuildCandidate = dispatchSet.length > 0;
+    if (!selectionOfferedBuildCandidate) noteBuildDemandSince(undefined);
 
     // The auto-triage rung runs BEFORE the idle branch (operator ruling, reversing W1-T469). The starved
     // state is the idle state, and the gate W1-T469 served was circular: a deferral needs two eligible tasks
@@ -9575,7 +9576,6 @@ export async function runDaemon(
     // W1-T14600: a tick holding a lane for a target job admitted no new core task (its budget left that lane free). The
     // lane pool would await every in-flight lane before the next tick, so the job would wait for the slowest; the tick
     // paces instead, and the next one admits the job as soon as one in-flight child has settled.
-    if (dispatchSet.length === 0) noteBuildDemandSince(undefined); // W1-T15291: the selection offers no candidate
     if (reservedForTargetJob && dispatchSet.length === 0) {
       await flushLifetimePressure();
       ticks++;
