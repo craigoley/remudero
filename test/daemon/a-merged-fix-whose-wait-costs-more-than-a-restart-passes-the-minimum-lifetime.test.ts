@@ -199,8 +199,8 @@ test("W1-T14360 criterion 2: the trailer is read from each pending commit's body
     assert.deepEqual(judge.coalesceFreshnessRestart({ ...input, expedite: { taskId: "W1-T900", reason: REASON } }), HELD(input));
   }
 
-  // The task field itself: a string is kept; any other value is no expedite.
-  const parsed = catalog([record("W1-T900", `  expedite: "${REASON}"\n`), record("W1-T906", "  expedite: true\n")].join(""));
+  // The task field itself: a string or true is kept; any other value is no expedite.
+  const parsed = catalog([record("W1-T900", `  expedite: "${REASON}"\n`), record("W1-T906", "  expedite: 7\n")].join(""));
   assert.equal(parsed.byId.get("W1-T900")!.expedite, REASON);
   assert.equal("expedite" in parsed.byId.get("W1-T906")!, false);
 });

@@ -144,6 +144,7 @@ import {
   abandonDetachedSweepAction,
   drainInFlightReviews,
   inFlightReviewCount,
+  inboxDraftBatchesInFlight,
   inFlightReviewRunsNow,
   installReviewLaneTransition,
   runningReviewLaneIds,
@@ -222,7 +223,7 @@ import {
   type IdleLaneCause,
   type IdleLaneHold,
 } from "./idle-lane-accounting.js";
-import { reviewPrecedenceHold } from "./review-precedence.js";
+import { recordBuildDemandSince, reviewPrecedenceHold } from "./review-precedence.js";
 
 /** W1-T3978: the implement producer's exact refusal, carried as runtime metadata without widening
  * the shared RunResult union used by every other dispatch lane. */
@@ -6323,6 +6324,7 @@ export async function runDaemon(
     const busyReasons = [
       ...(lanes.length - (adoptableLanes ?? 0) > 0 ? ["lanes"] : []),
       ...(reviews > 0 ? ["reviews"] : []),
+      ...(inboxDraftBatchesInFlight() > 0 ? ["inbox_draft"] : []),
       ...(interruptible > 0 ? ["detached_work"] : []),
       ...(directMergeOperationsInFlight().length > 0 ? ["direct_merge"] : []),
     ];
@@ -7127,8 +7129,14 @@ export async function runDaemon(
       return undefined;
     }
   };
+  // W1-T15291: when build demand began. Only a selection whose offered candidate REVIEW precedence or the memory governor
+  // then held stamps it (an earlier start is kept); a selection offering none, and every task start, clears it.
+  let buildDemandSinceMs: number | undefined;
+  const noteBuildDemandSince = (sinceMs: number | undefined): void => { buildDemandSinceMs = sinceMs; recordBuildDemandSince(sinceMs); };
+  const stampBuildDemand = (): void => noteBuildDemandSince(buildDemandSinceMs ?? daemonClock.now());
   // W1-T14608: every task start ends the episode; a paged episode is cleared without holding the start up.
   const noteTaskStart = (taskId: string): void => {
+    noteBuildDemandSince(undefined);
     if (noStart === undefined) return;
     const nowMs = daemonClock.now();
     const sinceLastStartMs = Math.max(0, nowMs - (noStart.lastStartMs ?? nowMs));
@@ -7357,10 +7365,13 @@ export async function runDaemon(
 
   let activeRetroCrossingKey: string | undefined;
 
-  const holdWorkerAdmission = (surface: string): (WorkerAdmissionHold & { reason: string }) | undefined => {
+  const holdReviewPrecedence = (surface: string) =>
+    reviewPrecedenceHold(surface, () => daemonClock.now(), pollIntervalMs, log, buildDemandSinceMs);
+  // W1-T15291: the lane refill asks REVIEW precedence after its selection (`review: false` here), so a held one can stamp.
+  const holdWorkerAdmission = (surface: string, review = true): (WorkerAdmissionHold & { reason: string }) | undefined => {
     const sample = recordNearLimitHeapSample(deps, `admission:${surface}`);
     const hold = deps.workerAdmissionHold?.();
-    if (!hold) return heapWorkerAdmissionHold(deps, surface, sample, log) ?? reviewPrecedenceHold(surface, () => daemonClock.now(), pollIntervalMs, log);
+    if (!hold) return heapWorkerAdmissionHold(deps, surface, sample, log) ?? (review ? holdReviewPrecedence(surface) : undefined);
     const reason = `fleet ${hold.control} hold: ${hold.detail}`;
     log("daemon.admission_held", { surface, control: hold.control, detail: hold.detail, reason });
     return { ...hold, reason };
@@ -9545,6 +9556,10 @@ export async function runDaemon(
     }
     tickTiming.write();
     logTickPhases();
+    // Keep the selector's output distinct from adopted children, which are re-added to `dispatchSet`
+    // below so their existing lanes can be watched. Clear an empty result before auto-triage can exit the tick.
+    const selectionOfferedBuildCandidate = dispatchSet.length > 0;
+    if (!selectionOfferedBuildCandidate) noteBuildDemandSince(undefined);
 
     // The auto-triage rung runs BEFORE the idle branch (operator ruling, reversing W1-T469). The starved
     // state is the idle state, and the gate W1-T469 served was circular: a deferral needs two eligible tasks
@@ -9745,6 +9760,7 @@ export async function runDaemon(
     }
     // W1-T11383: a heap hold starts no batch and exits nothing; it is not a pause, so it writes no daemon.pause row.
     if (workerHold?.control === "HEAP" || workerHold?.control === "REVIEW") {
+      if (workerHold.control === "REVIEW" && selectionOfferedBuildCandidate) stampBuildDemand();
       await stopInterphaseReviewClock();
       ticks++;
       [idleLaneTickCause, idleLaneTickHold] = [workerHold.control === "HEAP" ? "memory" : "governor", { reason: workerHold.reason }];
@@ -9844,6 +9860,9 @@ export async function runDaemon(
       }
       admitted.push(t);
     }
+    // W1-T15291: a candidate the memory governor held is build demand; the pool's start clears it again.
+    if (deferredVerdict?.kind === "memory" || (deferredVerdict?.kind === "queue" && deferredVerdict.result.measuredBound === 0 &&
+      deferredVerdict.result.pressure)) stampBuildDemand();
     if (admitted.length === 0) {
       noteBootFirstDispatch({ heldReason: `governor:${deferredVerdict!.kind}` });
       await flushLifetimePressure();
@@ -10044,12 +10063,17 @@ export async function runDaemon(
         (grow && restartDecided ? "stale code: a restart was decided" : undefined) ??
         phaseBound ??
         (opts.max !== undefined && attempted.length >= opts.max ? "max reached" : undefined) ??
-        timing.probe("holdWorkerAdmission", () => holdWorkerAdmission("lane-refill"))?.reason ??
+        timing.probe("holdWorkerAdmission", () => holdWorkerAdmission("lane-refill", false))?.reason;
+      // W1-T15291: REVIEW precedence keeps origin/main's place before the holds below; a refill only it would hold asks it
+      // after the selection instead (conclude), where a candidate it holds stamps the build demand.
+      const held = reason ??
         (stopped ? `stop: ${stopped}` : undefined) ??
         (paused ? `pause: ${paused}` : undefined) ??
         apiWindow ??
         governorReason ??
         (enforcedLaneTarget(inFlightTasks.size, timing.probe("readQueueAdmission", () => deps.readQueueAdmission?.())?.wipLimit) <= inFlightTasks.size ? "lane target" : undefined);
+      const reviewAfterSelection = held === undefined;
+      reason ??= held === undefined ? undefined : holdReviewPrecedence("lane-refill")?.reason ?? held;
       // 2026-10-12 09:00: one container-short WIP reading held lane 2 for good while two siblings ran on past the hour.
       // A governor reading is re-taken each tick and an API-window hold lapses, so a lane held by either one parks.
       if (reason !== undefined && (reason === apiWindow || reason === governorReason || reason === "lane target") && inFlightTasks.size > 0) {
@@ -10066,6 +10090,7 @@ export async function runDaemon(
         let refillEligible: Task[] = [];
         let refillContext: DispatchValueContext | undefined;
         let boardUnreadable = false;
+        let offered: boolean | undefined; // W1-T15291: whether this refill's selection offered a candidate
         const decide = (snapshot: { plan: Plan; isMerged: MergedSet }, live: Awaited<ReturnType<typeof prefetchLive>> | undefined,
           closedRows: string | undefined): void => {
           let openPrCount: number | undefined;
@@ -10106,6 +10131,7 @@ export async function runDaemon(
           const poolIds = new Set(pool.map((t) => t.id));
           for (const d of fits.serialized) if (poolIds.has(d.task)) log("dispatch.serialized", serializedLedgerPayload(d));
           const candidates = fits.dispatch.filter((t) => !inFlightTasks.has(t) && !refillProposals.has(t));
+          offered = candidates.length > 0;
           if (restartDecided && !refillClosed) {
             next = timing.probe("runsAsChild", () => candidates.find(runsAsChild));
             heldForRestart = !next && candidates.length > 0;
@@ -10133,7 +10159,8 @@ export async function runDaemon(
           prefetchLive(timing, refillPlan, isMerged).then((live) => decideWithClosed({ plan: refillPlan, isMerged }, live))
             .then(conclude, (e) => { readFailed(e); return conclude(); });
         const conclude = (): Task | undefined | Promise<Task | undefined> => {
-          if (boardUnreadable && inFlightTasks.size > 0) {
+          const review = reviewAfterSelection ? holdReviewPrecedence("lane-refill") : undefined;
+          if (!review && boardUnreadable && inFlightTasks.size > 0) {
             timing.write();
             return grow ? holdGrow(lane, reason!) : parkLane(lane, finished!, reason!, phaseAgeMs);
           }
@@ -10148,6 +10175,11 @@ export async function runDaemon(
               next = undefined;
             }
           }
+          if (review) {
+            if (next) stampBuildDemand();
+            [reason, next] = [review.reason, undefined];
+          }
+          if (offered === false) noteBuildDemandSince(undefined);
           timing.write();
           if (!next) {
             const heldReason = reason ?? (heldForRestart ? "stale code: no candidate runs as a child" : refillDeferrals.length > 0

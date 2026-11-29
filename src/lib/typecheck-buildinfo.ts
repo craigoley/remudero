@@ -94,6 +94,9 @@ export function learnedTypecheckWarmPeakBytes(ledgerPath: string): number {
  */
 export const TYPECHECK_GOMEMLIMIT = "3GiB";
 
+/** Time for a stopped compiler to exit after SIGTERM or SIGINT before the observer sends SIGKILL. */
+const TYPECHECK_STOP_GRACE_MS = 3_000;
+
 /** `env` for a tsc child: {@link TYPECHECK_GOMEMLIMIT} unless a limit is set. `explicit` is the caller's own limit,
  *  `env`'s by default; a caller whose child env is an allowlist (which drops `GOMEMLIMIT`) passes its parent's. */
 export function typecheckEnv<E extends Record<string, string | undefined>>(
@@ -339,6 +342,7 @@ export type TypecheckEntry = "npm" | "preflight" | "merge-probe" | "bwrap";
 export interface TypecheckObservation {
   peak?: number;
   rechecked?: number;
+  killedAfterGraceMs?: number;
 }
 
 export interface TypecheckPeakRow {
@@ -379,25 +383,35 @@ export function recordTypecheckPeak(
   }
 }
 
-// Keep this function self-contained: the same sampler runs in the observer subprocess.
-// TS 7's bin/tsc execs the native compiler, but the fleet's .bin/tsc shim also has a Node parent.
-export function readTypecheckRss(pid: number, read: (path: string, encoding: "utf8") => string): number | undefined {
+// The observer also walks through the fleet's .bin/tsc shim to find the native compiler.
+function findTypecheckProcess<T>(
+  pid: number, read: (path: string, encoding: "utf8") => string, match: (pid: number, status: string) => T | undefined,
+): T | undefined {
   const pending = [pid];
   while (pending.length > 0) {
     const current = pending.pop()!;
     try {
       const status = read(`/proc/${current}/status`, "utf8");
       if (/^Name:\s+tsc\s*$/m.test(status)) {
-        const bytes = Number(/^VmHWM:[ \t]+(\d+) kB$/m.exec(status)?.[1]) * 1024;
-        if (Number.isSafeInteger(bytes) && bytes > 0) return bytes;
+        const result = match(current, status);
+        if (result !== undefined) return result;
       }
       const children = read(`/proc/${current}/task/${current}/children`, "utf8").match(/\d+/g) ?? [];
       for (const child of children) pending.push(Number(child));
     } catch {
-      // The process exited between reads, or procfs is hidden. Keep the previous valid sample.
+      // The process exited between reads, or procfs is hidden.
     }
   }
   return undefined;
+}
+
+function sampleTypecheckRss(_pid: number, status: string): number | undefined {
+  const bytes = Number(/^VmHWM:[ \t]+(\d+) kB$/m.exec(status)?.[1]) * 1024;
+  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : undefined;
+}
+
+export function readTypecheckRss(pid: number, read: (path: string, encoding: "utf8") => string): number | undefined {
+  return findTypecheckProcess(pid, read, sampleTypecheckRss);
 }
 
 export function watchTypecheckRss(pid: number | undefined): () => number | undefined {
@@ -426,7 +440,8 @@ const TYPECHECK_OBSERVER = String.raw`
 const { spawn } = require("node:child_process");
 const { readFileSync, utimesSync, writeSync } = require("node:fs");
 const { constants } = require("node:os");
-const readPeak = (${readTypecheckRss.toString()});
+const findTypecheckProcess = (${findTypecheckProcess.toString()});
+const sampleTypecheckRss = (${sampleTypecheckRss.toString()});
 let argv = process.argv.slice(1);
 const beatPath = argv[0] === ${JSON.stringify(HEARTBEAT_FLAG)} ? argv[1] : undefined;
 if (beatPath !== undefined) argv = argv.slice(2);
@@ -446,29 +461,54 @@ let peak, tail = "";
 child.stdout?.on("data", chunk => { tail = (tail + chunk.toString()).slice(-16384); });
 child.stdout?.pipe(process.stdout);
 const timer = process.platform === "linux" && child.pid !== undefined
-  ? setInterval(() => { peak = readPeak(child.pid, readFileSync) ?? peak; }, 20)
+  ? setInterval(() => { peak = findTypecheckProcess(child.pid, readFileSync, sampleTypecheckRss) ?? peak; }, 20)
   : undefined;
-const forwardTerm = () => child.kill("SIGTERM");
-const forwardInt = () => child.kill("SIGINT");
+const signalCompilerBelowLauncher = signal => {
+  if (process.platform !== "linux" || child.pid === undefined) return false;
+  const pid = findTypecheckProcess(child.pid, readFileSync, (pid, status) =>
+    pid !== child.pid && !/^State:\s+Z\b/m.test(status) ? pid : undefined);
+  if (pid === undefined) return false;
+  try {
+    return process.kill(pid, signal);
+  } catch (error) {
+    // A compiler that exited or belongs to a sandbox falls back to signalling the launcher.
+    if (error.code === "ESRCH" || error.code === "EPERM") return false;
+    throw error;
+  }
+};
+let stopTimer, killedAfterGraceMs;
+const forwardStop = signal => {
+  if (stopTimer !== undefined || child.exitCode !== null || child.signalCode !== null) return;
+  // The synchronous launcher must stay alive to reap the native compiler during the grace period.
+  if (!signalCompilerBelowLauncher(signal)) child.kill(signal);
+  stopTimer = setTimeout(() => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    if (signalCompilerBelowLauncher("SIGKILL") || child.kill("SIGKILL")) killedAfterGraceMs = ${TYPECHECK_STOP_GRACE_MS};
+  }, ${TYPECHECK_STOP_GRACE_MS});
+};
+const forwardTerm = () => forwardStop("SIGTERM");
+const forwardInt = () => forwardStop("SIGINT");
 process.on("SIGTERM", forwardTerm);
 process.on("SIGINT", forwardInt);
 let error;
 child.on("error", err => { error = err.message; });
 child.on("close", (status, signal) => {
+  clearTimeout(stopTimer);
   clearInterval(timer);
   clearInterval(beats);
   const rechecked = Number(${RECHECKED_FILES}.exec(tail)?.[1]);
   try {
     writeSync(mode === "sandbox" ? 2 : 3, ${JSON.stringify(TYPECHECK_PEAK_MARKER)} +
-      JSON.stringify({ peak, rechecked: Number.isSafeInteger(rechecked) ? rechecked : undefined, error }) + "\n");
+      JSON.stringify({ peak, rechecked: Number.isSafeInteger(rechecked) ? rechecked : undefined, error, killedAfterGraceMs }) + "\n");
   } catch {
     // Losing the telemetry channel cannot change tsc's result.
   }
   process.off("SIGTERM", forwardTerm);
   process.off("SIGINT", forwardInt);
-  if (signal) {
-    process.exitCode = 128 + constants.signals[signal];
-    process.kill(process.pid, signal);
+  const exitSignal = killedAfterGraceMs === undefined ? signal : "SIGKILL";
+  if (exitSignal) {
+    process.exitCode = 128 + constants.signals[exitSignal];
+    process.kill(process.pid, exitSignal);
   } else process.exitCode = status ?? 127;
 });
 `;

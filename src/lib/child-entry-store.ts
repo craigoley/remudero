@@ -11,7 +11,7 @@ import {
   constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { systemClock, type Clock } from "./clock.js";
 
@@ -217,6 +217,59 @@ export interface BuildIntoStoreOptions {
   clock?: Clock;
 }
 
+/**
+ * W1-T14399: who is building into a `.build-` directory. A killed builder never runs the finally that removes its
+ * directory, so each one names its builder: pid, the process start time from /proc, and the host (a pid means
+ * nothing in another container's pid namespace). `procStat` reads `/proc/<pid>/stat`: null when no such process
+ * entry exists, undefined when it cannot be read for another reason.
+ */
+export type ProcStatRead = (pid: number) => string | null | undefined;
+export const readProcStat: ProcStatRead = (pid) => {
+  try {
+    return readFileSync(`/proc/${pid}/stat`, "utf8");
+  } catch (err) {
+    // Reason: no entry (ENOENT) means the process is gone; any other read error leaves its state unknown.
+    return (err as NodeJS.ErrnoException)?.code === "ENOENT" ? null : undefined;
+  }
+};
+/** Field 22 of /proc/<pid>/stat (starttime, in clock ticks since boot); the comm field may hold spaces. */
+export function processStart(stat: string | null | undefined): string | undefined {
+  if (!stat) return undefined;
+  const close = stat.lastIndexOf(")");
+  if (close < 0) return undefined;
+  const start = stat.slice(close + 2).split(" ")[19];
+  return start && /^\d+$/.test(start) ? start : undefined;
+}
+const hostTag = (): string => hostname().replace(/[^A-Za-z0-9_.]/g, "_").slice(0, 64) || "unknown";
+/** `p<pid>-s<start>-h<host>` for this process, or undefined when its start time cannot be read. */
+export function builderTag(procStat: ProcStatRead = readProcStat, pid: number = process.pid, host: string = hostTag()): string | undefined {
+  const start = processStart(procStat(pid));
+  return start ? `p${pid}-s${start}-h${host}` : undefined;
+}
+const BUILDER_NAME = /^\.build-[0-9a-f]{12}-p(\d+)-s(\d+)-h([A-Za-z0-9_.]+)-/;
+/** "gone" when the named builder no longer runs (no such pid, or a different start); "running" when it does;
+ *  undefined when the name carries no builder, the builder is on another host, or its state cannot be read. */
+export function builderState(name: string, procStat: ProcStatRead = readProcStat, host: string = hostTag()): "gone" | "running" | undefined {
+  const m = BUILDER_NAME.exec(name);
+  if (!m || m[3] !== host) return undefined;
+  // A missing entry means "gone" only where this process's own entry reads (Linux, /proc mounted).
+  if (processStart(procStat(process.pid)) === undefined) return undefined;
+  const stat = procStat(Number(m[1]));
+  if (stat === null) return "gone";
+  if (stat === undefined) return undefined;
+  const start = processStart(stat);
+  if (start === undefined) return undefined;
+  return start === m[2] ? "running" : "gone";
+}
+
+/** The bytes under `path`; a file removed while counting counts as zero. */
+function treeBytes(path: string): number {
+  const st = statSync(path, { throwIfNoEntry: false });
+  if (!st) return 0;
+  if (!st.isDirectory()) return st.size;
+  return readdirSync(path).reduce((sum, name) => sum + treeBytes(join(path, name)), 0);
+}
+
 const sourceHashFrom = (stdout: string): string | undefined => /^source hash ([0-9a-f]{64})$/m.exec(stdout)?.[1];
 
 function dirBytes(dir: string): number {
@@ -239,7 +292,8 @@ async function buildIntoStoreUnlogged(treeRoot: string, opts: BuildIntoStoreOpti
     return { kind: "present", hash };
   }
   mkdirSync(opts.storeRoot, { recursive: true });
-  const temp = mkdtempSync(join(opts.storeRoot, `.build-${hash.slice(0, 12)}-`));
+  const tag = builderTag();
+  const temp = mkdtempSync(join(opts.storeRoot, `.build-${hash.slice(0, 12)}-${tag ? `${tag}-` : ""}`));
   try {
     const built = sourceHashFrom(await run(script, ["--root", treeRoot, "--out", temp], treeRoot));
     if (built !== hash) return { kind: "failed", reason: `source-moved-during-build (${built ?? "no hash"})`, hash };
@@ -261,8 +315,10 @@ function publishStored(script: BuildScript, temp: string, stored: string, treeRo
 /** Retention after a build; a failure to prune is ledgered and changes nothing else. */
 function prune(opts: BuildIntoStoreOptions, log: StoreLog): void {
   try {
-    const removed = pruneChildEntryStore(opts.storeRoot, { liveTrees: opts.liveTrees?.() ?? [], now: (opts.clock ?? systemClock).now() });
-    if (removed.length) log("child_entry.store_pruned", { removed });
+    const bytes = { removed: 0 };
+    const removed = pruneChildEntryStore(opts.storeRoot, { liveTrees: opts.liveTrees?.() ?? [], now: (opts.clock ?? systemClock).now(), bytes });
+    // The bytes are named when any were counted; a pass that removed only empty leftovers keeps its old shape.
+    if (removed.length) log("child_entry.store_pruned", { removed, ...(bytes.removed > 0 ? { bytes: bytes.removed } : {}) });
   } catch (err) {
     log("child_entry.store_prune_failed", { reason: errorText(err) });
   }
@@ -357,7 +413,13 @@ function liveTreeHash(tree: string): string | undefined {
  */
 export function pruneChildEntryStore(
   storeRoot: string,
-  { liveTrees = [], now = systemClock.now(), idleMs = STORE_IDLE_MS }: { liveTrees?: readonly string[]; now?: number; idleMs?: number } = {},
+  { liveTrees = [], now = systemClock.now(), idleMs = STORE_IDLE_MS, procStat = readProcStat, bytes }: {
+    liveTrees?: readonly string[]; now?: number; idleMs?: number;
+    /** W1-T14399: reads a builder's /proc stat; a test seam. */
+    procStat?: ProcStatRead;
+    /** W1-T14399: receives the bytes removed. */
+    bytes?: { removed: number };
+  } = {},
 ): string[] {
   const keep = new Set(liveTrees.map(liveTreeHash).filter((h): h is string => h !== undefined));
   const removed: string[] = [];
@@ -372,7 +434,12 @@ export function pruneChildEntryStore(
     const ours = SHA256_HEX.test(name) || name.startsWith(".build-");
     if (!ours || keep.has(name)) continue;
     const path = join(storeRoot, name);
-    if (now - statSync(path).mtimeMs <= idleMs) continue;
+    // INVARIANT live-build-kept: a build whose named builder still runs is never removed. One whose builder is gone
+    // goes now; one with no builder in its name, or whose builder cannot be read, keeps the idle window.
+    const builder = name.startsWith(".build-") ? builderState(name, procStat) : undefined;
+    if (builder === "running") continue;
+    if (builder !== "gone" && now - statSync(path).mtimeMs <= idleMs) continue;
+    if (bytes) bytes.removed += treeBytes(path);
     rmSync(path, { recursive: true, force: true });
     removed.push(name);
   }

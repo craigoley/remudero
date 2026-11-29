@@ -80,7 +80,7 @@ function noiseLine(n: number): string {
 // `.step === "..."` (or a new `case "...":` in a `switch (line.step)`) without updating
 // DECISION_RELEVANT_LEDGER_STEPS fails HERE, rather than shipping a breaker/dedup that
 // silently resets on the next rotation. ───────────────────────────────────────────────────
-test("DECISION_RELEVANT_LEDGER_STEPS: derived from consumers, not hardcoded — every step a real deciding reader consults is present", () => {
+test("W1-T15081 criterion 2: every folded repair step is retained — DECISION_RELEVANT_LEDGER_STEPS is derived from consumers", () => {
   // Every file this module's own doc names as reading a ledger `step` to decide something
   // (the dispatch breaker, escalation/credit/ratify/sweep dedup, the fix-strike amnesty
   // regime, and the review verdict-stability / capped-override reads).
@@ -96,6 +96,7 @@ test("DECISION_RELEVANT_LEDGER_STEPS: derived from consumers, not hardcoded — 
     "../src/lib/restart-cycle.ts",
     "../src/lib/headroom-recovery.ts", // W1-T14450: buildHeadroomRecoveryCandidates skips escalations a daemon.headroom_reserve.retired row closed.
     "../src/lib/plan.ts", // W1-T13940: newestLedgerTaskAnswer releases a needs_input task from a panel.question_answered row.
+    "../src/lib/main-health-rung.ts",
   ];
 
   // VERIFIED non-deciding despite living in a deciding-reader file: status.ts's
@@ -114,7 +115,8 @@ test("DECISION_RELEVANT_LEDGER_STEPS: derived from consumers, not hardcoded — 
   const switchOnStep = /switch\s*\(\s*(?:line|l|record)\.step\s*\)\s*\{([\s\S]*?)\n\}/g;
   const caseLiteral = /case\s*["']([^"']+)["']\s*:/g;
 
-  const discovered = new Set<string>();
+  // mainRepairRecordsFromLedger also compares against this named step.
+  const discovered = new Set<string>([sweepModule.MAIN_INHERITED_RED_STEP]);
   for (const rel of consumerFiles) {
     const src = readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
     for (const m of src.matchAll(equalityRead)) {
@@ -131,6 +133,7 @@ test("DECISION_RELEVANT_LEDGER_STEPS: derived from consumers, not hardcoded — 
     }
   }
   assert.ok(discovered.size > 10, "sanity: the scan actually found reads, not an empty/broken pattern");
+  assert.ok(discovered.has("main.repair.revert_opened"), "the scan found the repair fold's revert PR step");
 
   const expectedDecisionRelevant = [...discovered].filter((step) => !verifiedDisplayOnly.has(step));
   const missing = expectedDecisionRelevant.filter((step) => !DECISION_RELEVANT_LEDGER_STEPS.has(step));

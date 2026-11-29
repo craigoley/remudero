@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { systemClock } from "#src/lib/clock.js";
+import { fixLearnedArmsFor } from "#src/run-task.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import {
   FIX_ROUTING_HALF_LIFE_MS,
   FIX_ROUTING_LEARNER,
@@ -94,6 +97,39 @@ function meanShare(rows: Array<Record<string, unknown>>, candidates: FixRoutingC
 }
 
 const EVEN_HEADROOM = [capacity("claude", 50), capacity("codex", 50)];
+
+const EVIDENCE_NOW = Date.parse("2026-11-27T12:00:00.000Z");
+const evidenceTs = new Date(EVIDENCE_NOW).toISOString();
+const evidenceDone = { ts: evidenceTs, step: "fix.done", provider: "codex", selected_model: "gpt-6.2-sol", task_id: "W1-T1" };
+
+test("W1-T15199 criterion 4: each evidence read logs counts, timing, and any read error", async t => {
+  t.mock.method(systemClock, "now", () => EVIDENCE_NOW);
+  const { path } = writeLedger([evidenceDone], { scope: t,
+    rotations: [{ at: evidenceTs, gz: true, rows: [{ ...evidenceDone, task_id: "W1-T2" }] }] });
+  t.after(clearFixRoutingEvidenceCache);
+  const receipts: Array<Record<string, unknown>> = [];
+  const ledger = { ledgerPath: path, log: (step: string, fields?: Record<string, unknown>) => {
+    if (step === "fix.routing_evidence_read" && fields) receipts.push(fields);
+  } };
+  const strike = { strike: 1, round: "ci-log" };
+
+  assert.ok(await fixLearnedArmsFor(ledger, strike));
+  assert.ok(await fixLearnedArmsFor(ledger, strike));
+  clearFixRoutingEvidenceCache();
+  assert.ok(await fixLearnedArmsFor(ledger, strike));
+  const unavailable = await fixLearnedArmsFor({ ...ledger,
+    readFixRoutingRows: async () => { throw new Error("ledger unreadable"); } }, strike);
+  assert.equal(unavailable, undefined, "the auction in this round has only headroom");
+  assert.deepEqual(receipts.map(({ elapsed_ms, ...fields }) => {
+    assert.ok(typeof elapsed_ms === "number" && Number.isFinite(elapsed_ms) && elapsed_ms >= 0);
+    return fields;
+  }), [
+    { ...strike, rotations_from_digest: 0, rotations_parsed: 1, rows: 2 },
+    { ...strike, rotations_from_digest: 0, rotations_parsed: 0, rows: 2 },
+    { ...strike, rotations_from_digest: 1, rotations_parsed: 0, rows: 2 },
+    { ...strike, rotations_from_digest: 0, rotations_parsed: 0, rows: 0, error: "Error: ledger unreadable" },
+  ]);
+});
 
 test("W1-T5535: an arm with more refused fix rounds draws a smaller selection share", () => {
   // 37 rounds with 23 refused against 8 rounds with 1 refused, at equal headroom.
@@ -428,7 +464,7 @@ test("W1-T5535: an unreadable routing ledger is named on its own row and the rou
   const none = await fixLearnedArmsFor(
     { ledgerPath: "/state/ledger.ndjson", log, readFixRoutingRows: async () => { throw new Error("ledger unreadable"); } }, strike);
   assert.equal(none, undefined, "no learned arms: the auction weighs headroom alone");
-  assert.deepEqual(rows.map(([step]) => step), ["fix.routing_learner_unavailable"]);
+  assert.deepEqual(rows.map(([step]) => step), ["fix.routing_learner_unavailable", "fix.routing_evidence_read"]);
   assert.equal(rows[0]![1]?.reason, "ledger-read-failed");
   assert.match(String(rows[0]![1]?.error), /ledger unreadable/);
   const learned = await fixLearnedArmsFor(

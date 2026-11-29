@@ -167,6 +167,13 @@ PROTECTED_WORKTREE_ROOTS="${RMD_CLEANUP_PROTECTED_WORKTREE_ROOTS-$CLEAN_HOME/rmd
 # W1-T14929: home clones whose linked worktrees the janitor lists through `git worktree list` (default: the live
 # checkouts). Only their LINKED worktrees are judged; each clone's own checkout is never retired.
 HOME_CLONES="${RMD_CLEANUP_HOME_CLONES-$LIVE_CHECKOUTS}"
+# W1-T14891: worktree roots on the state disk that a container bind mount shadows (the daemon mounts the scratch-disk
+# copy over its worktrees folder), so no container reaches them. Empty off the host layout.
+if [ -n "${RMD_CLEANUP_SHADOWED_WORKTREE_ROOTS+x}" ]; then SHADOWED_WORKTREE_ROOTS="$RMD_CLEANUP_SHADOWED_WORKTREE_ROOTS"
+# Every instance folder on the state disk (state2, remudero-console-state, ...) may hold a worktrees folder that a
+# container's deeper scratch bind hides; each is a candidate, and container_reaches_root judges each one.
+elif [ "${RMD_CLEANUP_ROOT_FS:-/}" = / ] || [ -n "${RMD_CLEANUP_STATE_DISK+x}" ]; then SHADOWED_WORKTREE_ROOTS="$STATE_DISK/*/worktrees"
+else SHADOWED_WORKTREE_ROOTS=""; fi
 # W1-T9617: with the hot checkouts on scratch (deploy/scratch-mounts.sh), each daemon's own checkout
 # and serve's code dir live at <scratch>/rmd/<key>/remudero and .../serve-repo. They are live
 # checkouts, so each one present is protected exactly like rmd-serve-repo, whatever the list says.
@@ -218,6 +225,16 @@ else
   [ "$ROOT_FS" = / ] && NESTED_COVERAGE_ROOTS="$NESTED_COVERAGE_ROOTS:/mnt/rmd"
 fi
 COVERAGE_LOCK_DIR="${RMD_CLEANUP_COVERAGE_LOCK_DIR:-/tmp}"
+# W1-T14972: regenerable caches no other pass reaches. Each list may hold globs; empty off the host layout.
+if [ "${RMD_CLEANUP_ROOT_FS:-/}" = / ] || [ -n "${RMD_CLEANUP_STATE_DISK+x}" ]; then
+  REVIEW_TMP_ROOTS="${RMD_CLEANUP_REVIEW_TMP_ROOTS-$STATE_DISK/*/tmp:$SCRATCH_DISK/rmd/rmd-state2/tmp:$CLEAN_HOME/rmd-state2/tmp}"
+  REGEN_COVERAGE_PATHS="${RMD_CLEANUP_REGEN_COVERAGE_PATHS-$STATE_DISK/host/coverage}"
+  SEED_VARIANT_PARENT="${RMD_CLEANUP_SEED_VARIANT_PARENT-$CLEAN_HOME/.local/share/remudero}"
+  SERVE_GENS_ROOTS="${RMD_CLEANUP_SERVE_GENS_ROOTS-$SCRATCH_DISK/rmd/rmd-state2/serve-gens*:$CLEAN_HOME/rmd-serve-gens*}"
+else
+  REVIEW_TMP_ROOTS="${RMD_CLEANUP_REVIEW_TMP_ROOTS-}"; REGEN_COVERAGE_PATHS="${RMD_CLEANUP_REGEN_COVERAGE_PATHS-}"
+  SEED_VARIANT_PARENT="${RMD_CLEANUP_SEED_VARIANT_PARENT-}"; SERVE_GENS_ROOTS="${RMD_CLEANUP_SERVE_GENS_ROOTS-}"
+fi
 SCRATCH_IDLE_MINUTES="${RMD_CLEANUP_SCRATCH_IDLE_MINUTES:-}"  # empty: the idle window
 DOCKER_CMD="${RMD_CLEANUP_DOCKER:-docker}"
 
@@ -607,6 +624,10 @@ bare_repository_scan() {
 # THIS repo's physical top (what Git compares against), never '*'. These calls only read the repo
 # (status runs with GIT_OPTIONAL_LOCKS=0) or remove it, so root creates no files inside it.
 rgit() {
+  if [ -n "${SHADOWED_GITDIR:-}" ] && [ "${1:-}" = "${SHADOWED_GITWORKTREE:-}" ]; then
+    GIT_DIR="$SHADOWED_GITDIR" GIT_WORK_TREE="$SHADOWED_GITWORKTREE" rmd_retirement_git "$@"
+    return $?
+  fi
   rmd_retirement_git "$@"
 }
 worktree_clean() {
@@ -1058,6 +1079,200 @@ retire_orphan_home_tree() {
   log "REMOVE $wt: linked worktree of $clone without admin directory; saved then removed (${bytes:-unknown} bytes; copy: $final)"
   act rm -rf -- "$wt" && tally "home-orphan ${wt%/*}" "$bytes"
 }
+# W1-T14891: container_reaches_root <root>: 0 when a running container can reach the root, 1 when none can, 2 when
+# Docker cannot be read. A container reaches it through a mount whose source is the root, holds it, or sits inside it,
+# unless the root's place in that container is covered by a deeper mount (the daemon mounts the scratch copy over its
+# worktrees folder, inside the mount of the state directory). Directory sources are resolved physically; source
+# identity is also compared against the root's ancestors so a bind alias still reaches the same tree. File sources
+# are normalized through their parent directory instead of being passed to `cd`.
+container_reaches_root() {
+  local root="$1" rp ids id lines line i j src dst ps cpath shadowed cursor identity root_identity root_prefix suffix
+  local -a srcs=() dsts=()
+  rp="$(cd -P -- "$root" 2>/dev/null && pwd -P)" || return 2
+  ids="$($DOCKER_CMD ps -q 2>/dev/null)" || return 2
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    lines="$($DOCKER_CMD inspect --format '{{range .Mounts}}{{printf "%s\t%s\n" .Source .Destination}}{{end}}' "$id" 2>/dev/null)" || return 2
+    srcs=(); dsts=()
+    while IFS='	' read -r src dst; do
+      [ -n "$src" ] && [ -n "$dst" ] || continue
+      srcs+=("$src"); dsts+=("${dst%/}")
+    done <<< "$lines"
+    for i in "${!srcs[@]}"; do
+      # Docker may bind-mount a file (for example an account file). Resolve its parent
+      # physically and retain its basename; `cd` on the file itself fails.
+      if [ -d "${srcs[$i]}" ]; then
+        ps="$(cd -P -- "${srcs[$i]}" 2>/dev/null && pwd -P)" || return 2
+      elif [ -e "${srcs[$i]}" ]; then
+        ps="$(cd -P -- "${srcs[$i]%/*}" 2>/dev/null && pwd -P)/${srcs[$i]##*/}" || return 2
+      else
+        return 2
+      fi
+      # A bind mount can expose the same directory through another host path. Compare the
+      # mount source with every existing ancestor of the root by device/inode as well as name.
+      cpath=""; cursor="$rp"
+      identity="$(container_path_identity "$ps")" || return 2
+      while [ -n "$identity" ]; do
+        root_prefix="$cursor"
+        root_identity="$(container_path_identity "$root_prefix")" || return 2
+        if [ "$ps" = "$root_prefix" ] || [ "$identity" = "$root_identity" ]; then
+          if [ "$rp" = "$root_prefix" ]; then suffix=""
+          elif [ "$root_prefix" = / ]; then suffix="/${rp#/}"
+          else suffix="${rp#"$root_prefix"}"; fi
+          cpath="${dsts[$i]}$suffix"
+          break
+        fi
+        [ "$cursor" = / ] && break
+        cursor="${cursor%/*}"; [ -n "$cursor" ] || cursor=/
+      done
+      if [ -n "$cpath" ]; then
+      shadowed=0
+      for j in "${!dsts[@]}"; do
+        [ "$j" = "$i" ] && continue
+        [ "${#dsts[$j]}" -gt "${#dsts[$i]}" ] || continue
+        case "$cpath" in "${dsts[$j]}"|"${dsts[$j]}"/*) shadowed=1; break ;; esac
+      done
+      [ "$shadowed" = 1 ] || return 0
+      fi
+      # A source inside the root reaches it only when the source path itself is below it.
+      case "$ps" in "$rp"/*) return 0 ;; esac
+    done
+  done <<< "$ids"
+  return 1
+}
+
+# Translate a container-form linked worktree's .git pointer through the running container's
+# mount table. Both the pointer and its admin directory's back-pointer must map to this exact
+# host worktree before metadata is changed. The caller restores both files if retirement keeps it.
+translate_shadowed_worktree_gitdir() {
+  local wt="$1" gitfile="$1/.git" raw container_gitdir host_gitdir backfile backraw host_back
+  local ids id mounts source destination candidate best_len=0 suffix
+  [ -f "$gitfile" ] && [ ! -L "$gitfile" ] || return 1
+  raw="$(sed -n '1s/^gitdir: //p' -- "$gitfile" 2>/dev/null)"
+  case "$raw" in /*) ;; *) return 1 ;; esac
+  container_gitdir="$raw"
+  ids="$("$DOCKER_CMD" ps -q 2>/dev/null)" || return 1
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    mounts="$("$DOCKER_CMD" inspect --format '{{range .Mounts}}{{printf "%s\t%s\n" .Source .Destination}}{{end}}' "$id" 2>/dev/null)" || return 1
+    while IFS=$'\t' read -r source destination; do
+      [ -n "$source" ] && [ -n "$destination" ] || continue
+      destination="${destination%/}"
+      case "$container_gitdir" in "$destination"|"$destination"/*) ;; *) continue ;; esac
+      [ "${#destination}" -gt "$best_len" ] || continue
+      suffix="${container_gitdir#"$destination"}"
+      candidate="${source%/}$suffix"
+      [ -e "$candidate" ] || continue
+      host_gitdir="$(cd -P -- "$candidate" 2>/dev/null && pwd -P)" || continue
+      best_len="${#destination}"
+    done <<< "$mounts"
+  done <<< "$ids"
+  [ -n "$host_gitdir" ] && [ -d "$host_gitdir" ] || return 1
+  backfile="$host_gitdir/gitdir"
+  [ -f "$backfile" ] && [ ! -L "$backfile" ] || return 1
+  backraw="$(sed -n '1p' -- "$backfile" 2>/dev/null)"
+  case "$backraw" in /*) ;; *) return 1 ;; esac
+  # Translate the back-pointer by the same destination-prefix rule and require it to name wt/.git.
+  best_len=0; host_back=""
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    mounts="$("$DOCKER_CMD" inspect --format '{{range .Mounts}}{{printf "%s\t%s\n" .Source .Destination}}{{end}}' "$id" 2>/dev/null)" || return 1
+    while IFS=$'\t' read -r source destination; do
+      [ -n "$source" ] && [ -n "$destination" ] || continue
+      destination="${destination%/}"
+      case "$backraw" in "$destination"|"$destination"/*) ;; *) continue ;; esac
+      [ "${#destination}" -gt "$best_len" ] || continue
+      suffix="${backraw#"$destination"}"
+      candidate="${source%/}$suffix"
+      [ -e "$candidate" ] || continue
+      host_back="$(cd -P -- "${candidate%/*}" 2>/dev/null && pwd -P)/${candidate##*/}" || continue
+      best_len="${#destination}"
+    done <<< "$mounts"
+  done <<< "$ids"
+  # The mount source may be a bind-mount alias (~/rmd-state2 for /mnt/rmd/state2), whose spelling differs from the
+  # worktree's: the back-pointer names this tree when it is the same file by device and inode.
+  [ -n "$host_back" ] || return 1
+  local back_id wt_id
+  back_id="$(container_path_identity "$host_back")" || return 1
+  wt_id="$(container_path_identity "$gitfile")" || return 1
+  [ "$back_id" = "$wt_id" ] || return 1
+  host_back="$wt/.git"
+  printf '%s\n%s\n%s\n%s\n' "$raw" "$backraw" "$host_gitdir" "$host_back"
+  # A dry run must not rewrite either side of Git's linked-worktree pointer. The
+  # caller can read through GIT_DIR instead while simulating the retirement.
+  if [ "$DRY_RUN" != 1 ]; then
+    printf 'gitdir: %s\n' "$host_gitdir" > "$gitfile" || return 1
+    printf '%s\n' "$host_back" > "$backfile" || { printf 'gitdir: %s\n' "$raw" > "$gitfile"; return 1; }
+  fi
+  return 0
+}
+# W1-T14891: a worktree under a state-disk root that no running container reaches is preserved (MANIFEST, verified
+# bundle, patch, untracked tar), then retired through retire_held_worktree, idle past the held-worktree window. A root
+# a container reaches, or one Docker cannot prove unreached, is left alone. A tree whose Git metadata the host cannot
+# read (a container path) is kept and reported.
+SHADOWED_UNREACHED=""
+SHADOWED_GITDIR=""
+SHADOWED_GITWORKTREE=""
+sweep_shadowed_worktree_roots() {
+  local root wt status translated original_gitfile original_backfile mapped_gitdir
+  while IFS= read -r root; do
+    root="${root%/}"
+    [ -n "$root" ] && [ -d "$root" ] && [ ! -L "$root" ] || continue
+    container_reaches_root "$root"; status=$?
+    case "$status" in
+      0) log "KEEP $root: a running container reaches this worktree root"; continue ;;
+      1) ;;
+      *) log "KEEP $root: Docker mounts unreadable (unknown)"; continue ;;
+    esac
+    log "rmd-host-cleanup: shadowed worktree root $root (no running container reaches it)"
+    for wt in "$root"/* "$root"/.[!.]* "$root"/..?*; do
+      [ -d "$wt" ] && [ ! -L "$wt" ] || continue
+      { [ -e "$wt/.git" ] || [ -L "$wt/.git" ]; } || continue
+      if is_protected_worktree "$wt"; then log "KEEP $wt: protected by janitor configuration"; continue; fi
+      translated=""
+      if ! rgit "$wt" rev-parse --absolute-git-dir >/dev/null 2>&1; then
+        original_gitfile="$(cat -- "$wt/.git" 2>/dev/null)"
+        translated="$(translate_shadowed_worktree_gitdir "$wt")" || {
+          log "KEEP $wt: Git metadata is not readable from the host ($(sed -n '1s/^gitdir: //p' -- "$wt/.git" 2>/dev/null))"; continue
+        }
+        mapped_gitdir="$(sed -n '1s/^gitdir: //p' -- "$wt/.git" 2>/dev/null)"
+        original_backfile="$(printf '%s\n' "$translated" | sed -n '2p')"
+        mapped_gitdir="$(printf '%s\n' "$translated" | sed -n '3p')"
+        if [ "$DRY_RUN" = 1 ]; then
+          SHADOWED_GITDIR="$mapped_gitdir"; SHADOWED_GITWORKTREE="$wt"
+        fi
+        if ! rgit "$wt" rev-parse --absolute-git-dir >/dev/null 2>&1; then
+          if [ "$DRY_RUN" != 1 ]; then
+            printf '%s\n' "$original_gitfile" > "$wt/.git"
+            printf '%s\n' "$original_backfile" > "$mapped_gitdir/gitdir"
+          fi
+          log "KEEP $wt: translated Git metadata could not be read"; continue
+        fi
+      fi
+      SHADOWED_UNREACHED="$root"; HOME_LINKED_TREE="$wt"
+      retire_held_worktree "$wt" "under shadowed worktree root $root"
+      if [ -n "$translated" ] && [ -d "$wt" ]; then
+        if [ "$DRY_RUN" != 1 ]; then
+          printf '%s\n' "$original_gitfile" > "$wt/.git"
+          printf '%s\n' "$original_backfile" > "$mapped_gitdir/gitdir"
+        fi
+      fi
+      SHADOWED_GITDIR=""; SHADOWED_GITWORKTREE=""
+      HOME_LINKED_TREE=""; SHADOWED_UNREACHED=""
+    done
+  done < <(shadowed_root_candidates)
+}
+# The configured roots, each glob (the default "$STATE_DISK/*/worktrees") expanded to the folders that exist.
+shadowed_root_candidates() {
+  local entry path
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    case "$entry" in
+      *[*?[]*) for path in $entry; do [ -d "$path" ] && printf '%s\n' "$path"; done ;;
+      *) printf '%s\n' "$entry" ;;
+    esac
+  done < <(printf '%s\n' "$SHADOWED_WORKTREE_ROOTS" | tr ':' '\n') | awk 'NF && !seen[$0]++'
+}
 sweep_home_clone_worktrees() {
   local IDLE_MINUTES=$(( HELD_WORKTREE_DAYS * 1440 ))
   local clone list line wt first gitdir d
@@ -1086,6 +1301,186 @@ sweep_home_clone_worktrees() {
       retire_orphan_home_tree "$clone" "$d"
     done
   done < <(printf '%s\n' "$HOME_CLONES" | tr ':' '\n' | awk 'NF && !seen[$0]++')
+}
+# ── W1-T14972: regenerable caches ──
+# Each class is removed only when its owner's own proof says it is unused, and only once idle past the window:
+#   review folders   governed-app-review-* under an instance tmp folder, judged as a scratch unit (repositories in
+#                    it must be clean and published, and nothing may hold or borrow it);
+#   coverage caches  each REGEN_COVERAGE_PATHS entry, while no live coverage lock names it;
+#   seed variants    a dependencies-* store beside the account's current one, when no recorded checkout's seed
+#                    marker names it (nor is a record unverifiable) and no link points into it;
+#   serve folders    an entry of a serve generations folder other than its two slots, a and b. A Git worktree
+#                    entry is judged as a scratch unit (clean and published), read through the running container's
+#                    mounts when its gitdir pointer names a container path.
+# INVARIANT the-live-member-is-kept: the current seed store, serve's slots a and b (its current and previous
+# generations) and a cache under a held lock are never removed.
+expand_roots() {   # expand_roots <colon list>: each entry, globs expanded to the folders that exist
+  local entry path
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    case "$entry" in
+      *[*?[]*) for path in $entry; do [ -d "$path" ] && [ ! -L "$path" ] && printf '%s\n' "$path"; done ;;
+      *) [ -d "$entry" ] && [ ! -L "$entry" ] && printf '%s\n' "$entry" ;;
+    esac
+  done < <(printf '%s\n' "$1" | tr ':' '\n') | awk 'NF && !seen[$0]++'
+}
+# seed_variant_unreferenced <store>: judged as the owner's consumerReferencesSeed (src/lib/dependency-seeds.ts) does.
+# A consumer record references the store only while its checkout's node_modules seed marker names a generation of
+# this store; a recorded checkout that still exists but now points at another store does not. Fails with
+# SCRATCH_REASON when a marker names this store, or a record, its mount namespace or a marker cannot be verified.
+seed_variant_unreferenced() {
+  local store="${1%/}" rec checkout ns here recs marker named real_store real_named
+  here="$(readlink /proc/self/ns/mnt 2>/dev/null)" || here="host"
+  real_store="$(cd -P -- "$store" 2>/dev/null && pwd -P)" || real_store="$store"
+  recs="$(find "$store" -mindepth 3 -maxdepth 3 -path '*/consumers/*.json' -type f 2>/dev/null)" ||
+    { SCRATCH_REASON="consumer registry scan failed (unknown)"; return 1; }
+  while IFS= read -r rec; do
+    [ -n "$rec" ] || continue
+    checkout="$(sed -n 's/.*"checkout":"\([^"]*\)".*/\1/p' -- "$rec" 2>/dev/null)"
+    ns="$(sed -n 's/.*"mountNamespace":"\([^"]*\)".*/\1/p' -- "$rec" 2>/dev/null)"
+    case "$checkout" in /*) ;; *) SCRATCH_REASON="consumer record $rec unreadable"; return 1 ;; esac
+    # A record from before namespaces were recorded is read from the host only for a macOS host path (legacyHostNamespace).
+    [ -n "$ns" ] || case "$here:$checkout" in host:/Users/*|host:/private/*|host:/var/folders/*|host:/tmp/*) ns=host ;; esac
+    if [ "$ns" != "$here" ]; then SCRATCH_REASON="consumer $checkout in mount namespace ${ns:-unrecorded}"; return 1; fi
+    marker="$checkout/node_modules/.rmd-dependency-seed.json"
+    if [ -e "$marker" ] || [ -L "$marker" ]; then
+      named="$(tr -d '\n' < "$marker" 2>/dev/null | sed -n 's/.*"seed"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+      [ -n "$named" ] || { SCRATCH_REASON="consumer checkout $checkout has an unreadable seed marker"; return 1; }
+      real_named="$(cd -P -- "$named" 2>/dev/null && pwd -P)" || real_named="$named"
+      case "$named" in "$store"|"$store"/*) SCRATCH_REASON="consumer checkout $checkout links to this store ($named)"; return 1 ;; esac
+      case "$real_named" in "$real_store"|"$real_store"/*) SCRATCH_REASON="consumer checkout $checkout links to this store ($named)"; return 1 ;; esac
+    elif { [ -e "$checkout" ] && [ ! -d "$checkout" ]; } || { [ -e "$checkout/node_modules" ] && [ ! -d "$checkout/node_modules" ]; }; then
+      # The owner reads only a missing marker as "no reference"; any other read failure is unverified.
+      SCRATCH_REASON="consumer checkout $checkout has no readable node_modules (unverified)"; return 1
+    fi
+  done <<< "$recs"
+  return 0
+}
+regen_remove() {   # regen_remove <path> <class> <why>: the shared idle, open and mount checks, then removal
+  local p="$1" class="$2" why="$3" bytes mount
+  is_idle "$p"; case "$?" in
+    0) ;;
+    1) log "KEEP $p: $class written within $(fmt_minutes "$IDLE_MINUTES")"; return ;;
+    *) log "KEEP $p: $class activity probe failed (unknown)"; return ;;
+  esac
+  if is_open "$p"; then log "KEEP $p: $class held open by a process"; return; fi
+  if [ "$DOCKER_OK" != 1 ]; then log "KEEP $p: $class mounted by a container or mounts unread"; return; fi
+  # These entries live below bind-mounted owner roots (instance tmp and serve-gens). A
+  # mount of that enclosing root does not make every idle child a mount of its own.
+  # Keep the entry itself and any mount nested below it; let its owner-specific idle and
+  # pointer checks judge ordinary descendants.
+  while IFS= read -r mount; do
+    [ -n "$mount" ] || continue
+    case "$mount" in "$p"|"$p"/*) log "KEEP $p: $class mounted by a container"; return ;; esac
+  done <<< "$DOCKER_MOUNTS"
+  if [ "${DOCKER_IDENTITIES:-|}" != "|" ]; then
+    case "$p" in /*) ;; *) log "KEEP $p: $class Docker mount path is not absolute (fail closed)"; return ;; esac
+    local candidate_identity
+    if ! candidate_identity="$(container_path_identity "$p")"; then
+      log "KEEP $p: $class Docker mount identity unreadable ($candidate_identity)"; return
+    fi
+    case "$DOCKER_IDENTITIES" in
+      *"|$candidate_identity|"*) log "KEEP $p: $class running container mount through filesystem identity"; return ;;
+    esac
+  fi
+  bytes="$(du_bytes "$p")"
+  log "REMOVE $p: $why (${bytes:-unknown} bytes)"
+  if [ "$class" = seed-variant ]; then
+    # Seed generations are deliberately read-only. The service user owns its store,
+    # so restore owner write bits only after the variant has passed every unused check.
+    if ! act chmod -R u+w -- "$p" 2>/dev/null; then
+      log "KEEP $p: seed variant permissions could not be made writable"; return
+    fi
+  fi
+  act rm -rf -- "$p" && tally "$class ${p%/*}" "$bytes"
+}
+is_regenerable_entry_mount() {
+  local p="$1" mount identity
+  [ "$DOCKER_OK" = 1 ] || return 0
+  while IFS= read -r mount; do
+    [ -n "$mount" ] || continue
+    case "$mount" in "$p"|"$p"/*) DOCKER_PATH_REASON="running container mount"; return 0 ;; esac
+  done <<< "$DOCKER_MOUNTS"
+  [ "${DOCKER_IDENTITIES:-|}" != "|" ] || return 1
+  if ! identity="$(container_path_identity "$p")"; then
+    DOCKER_PATH_REASON="Docker mount identity unreadable: $identity (fail closed)"; return 0
+  fi
+  case "$DOCKER_IDENTITIES" in *"|$identity|"*) DOCKER_PATH_REASON="running container mount through filesystem identity"; return 0 ;; esac
+  return 1
+}
+sweep_regenerable_caches() {
+  local root unit p current name
+  while IFS= read -r root; do
+    for unit in "$root"/governed-app-review-*; do
+      [ -d "$unit" ] && [ ! -L "$unit" ] || continue
+      sweep_scratch_unit "$unit" regenerable-entry
+    done
+  done < <(expand_roots "$REVIEW_TMP_ROOTS")
+  while IFS= read -r p; do
+    [ -e "$p" ] && [ ! -L "$p" ] || continue
+    if ! coverage_lock_free "$p"; then log "KEEP $p: coverage cache; $LOCK_REASON"; continue; fi
+    regen_remove "$p" coverage-cache "coverage cache idle past the window, no lock held"
+  done < <(printf '%s\n' "$REGEN_COVERAGE_PATHS" | tr ':' '\n' | awk 'NF && !seen[$0]++')
+  if [ -n "$SEED_VARIANT_PARENT" ] && [ -d "$SEED_VARIANT_PARENT" ]; then
+    # The current store: the account's configured root (dependency-seeds.json), the override, or the default name.
+    # A config file that cannot be read leaves every variant in place.
+    local cfg="$CLEAN_HOME/.config/remudero/dependency-seeds.json" configured="" cfg_ok=1 seed_override="${RMD_DEPENDENCY_SEED_ROOT-}"
+    if [ -e "$cfg" ]; then
+      configured="$(tr -d '\n' < "$cfg" 2>/dev/null | sed -n 's/.*"root"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')" || cfg_ok=0
+      [ -r "$cfg" ] || cfg_ok=0
+    fi
+    current=" ${SEED_VARIANT_PARENT%/}/dependencies ${configured%/} ${seed_override%/} "
+    for p in "$SEED_VARIANT_PARENT"/dependencies-*; do
+      [ -d "$p" ] && [ ! -L "$p" ] || continue
+      case "$current" in *" $p "*) log "KEEP $p: the current dependency seed store"; continue ;; esac
+      [ "$cfg_ok" = 1 ] || { log "KEEP $p: seed variant; $cfg is unreadable"; continue; }
+      [ -f "$p/.rmd-dependency-seed-root.json" ] || { log "KEEP $p: not a dependency seed store"; continue; }
+      if ! seed_variant_unreferenced "$p"; then log "KEEP $p: seed variant; $SCRATCH_REASON"; continue; fi
+      [ "$HELD_LINKS_TAKEN" = 1 ] || { held_seed_links; HELD_LINKS_TAKEN=1; }
+      if ! held_unit_unreferenced "$p" seed; then log "KEEP $p: seed variant; $SCRATCH_REASON"; continue; fi
+      regen_remove "$p" seed-variant "seed variant that is not the current store and that nothing uses"
+    done
+  fi
+  while IFS= read -r root; do
+    for p in "$root"/* "$root"/.[!.]* "$root"/..?*; do
+      [ -d "$p" ] && [ ! -L "$p" ] || continue
+      name="${p##*/}"
+      case "$name" in a|b) continue ;; esac   # serve's two slots: its current and previous generations
+      if [ -e "$p/.git" ] || [ -L "$p/.git" ]; then sweep_serve_git_entry "$p"; continue; fi
+      regen_remove "$p" serve-folder "serve generations folder entry neither slot names"
+    done
+  done < <(expand_roots "$SERVE_GENS_ROOTS")
+}
+# sweep_serve_git_entry <entry>: a serve generations entry that is a Git worktree. The serve container's mount of the
+# generations root does not hold its children (regenerable-entry); every publication check still applies. A
+# generation made inside the container (serve-slots.ts) records container paths in both Git pointers: they are read
+# through the running container's mount table, never rewritten, and the entry is kept when they cannot be mapped.
+REGEN_CONTAINER_GITDIR=""
+sweep_serve_git_entry() {
+  local p="$1" raw translated admin entries
+  if rgit "$p" rev-parse --absolute-git-dir >/dev/null 2>&1; then sweep_scratch_unit "$p" regenerable-entry; return; fi
+  raw="$(sed -n '1s/^gitdir: //p' -- "$p/.git" 2>/dev/null)"
+  if [ "$DOCKER_OK" != 1 ] || ! translated="$(DRY_RUN=1 translate_shadowed_worktree_gitdir "$p")"; then
+    log "KEEP $p: serve generation; its Git metadata is not readable from the host (${raw:-no gitdir pointer})"; return
+  fi
+  admin="$(printf '%s\n' "$translated" | sed -n '3p')"
+  case "$admin" in */worktrees/?*) ;; *) log "KEEP $p: serve generation; mapped Git metadata $admin is not a worktree record"; return ;; esac
+  # The mapping covers this one worktree, so the unit may hold no other repository.
+  if ! entries="$(find "$p" -name node_modules -prune -o -name .git -prune -print 2>/dev/null)" || [ "$entries" != "$p/.git" ]; then
+    log "KEEP $p: serve generation; holds another repository, or its scan failed"; return
+  fi
+  if ! bare_repository_scan "$p"; then log "KEEP $p: serve generation; holds a bare repository, or its scan failed"; return; fi
+  REGEN_CONTAINER_GITDIR="$admin"
+  export GIT_DIR="$admin" GIT_WORK_TREE="$p"
+  sweep_scratch_unit "$p" regenerable-entry
+  unset GIT_DIR GIT_WORK_TREE
+  REGEN_CONTAINER_GITDIR=""
+  # git worktree remove deletes the tree and its record; host Git cannot find a container-form worktree by its host
+  # path, so the record the mapping proved names this tree goes once the tree itself is gone.
+  if [ ! -e "$p" ] && [ ! -L "$p" ] && [ -f "$admin/gitdir" ]; then
+    log "REMOVE $admin: worktree record of removed serve generation $p"
+    act rm -rf -- "$admin"
+  fi
 }
 sweep_live_checkout() {
   local checkout="${1%/}" wt child status top
@@ -1186,6 +1581,13 @@ keep_container_path() {
 is_docker_mount() {
   local p="$1" mount cursor identity
   [ "$DOCKER_OK" = 1 ] || return 0
+  # W1-T14891: inside a worktree root just proved unreached (every container mount covering it is shadowed by a
+  # deeper one), an ancestor mount does not reach the path. The proof is taken again from Docker each time.
+  if [ -n "$SHADOWED_UNREACHED" ]; then
+    case "$p" in "$SHADOWED_UNREACHED"|"$SHADOWED_UNREACHED"/*)
+      container_reaches_root "$SHADOWED_UNREACHED"; [ "$?" = 1 ] && return 1 ;;
+    esac
+  fi
   DOCKER_PATH_REASON="running container mount"
   while IFS= read -r mount; do
     [ -n "$mount" ] || continue
@@ -1570,14 +1972,18 @@ held_gitdir_unreferenced() {
 }
 # W1-T14971: consumers can link into any held unit from inside node_modules (per package, Linux readonly links),
 # which snapshot_links prunes. One extra walk of every janitor root, node_modules included, collects those links.
-HELD_SEED_LINKS=""; HELD_SEED_LINKS_OK=1
+HELD_SEED_LINKS=""; HELD_SEED_LINKS_DENIED=""; HELD_SEED_LINKS_OK=1
 held_seed_links() {
   local root link target out
-  HELD_SEED_LINKS=""; HELD_SEED_LINKS_OK=1
+  HELD_SEED_LINKS=""; HELD_SEED_LINKS_DENIED=""; HELD_SEED_LINKS_OK=1
   while IFS= read -r root; do
     root="${root%/}"
     [ -n "$root" ] && [ -d "$root" ] && [ ! -L "$root" ] || continue
-    out="$(find "$root" -xdev -name .git -prune -o -type l -print 2>/dev/null)" || { HELD_SEED_LINKS_OK=0; return; }
+    if ! scan_find "$root" -xdev -name .git -prune -o -type l -print; then
+      HELD_SEED_LINKS_OK=0; return
+    fi
+    out="$SCAN_OUT"
+    HELD_SEED_LINKS_DENIED="$HELD_SEED_LINKS_DENIED$SCAN_DENIED"
     while IFS= read -r link; do
       [ -n "$link" ] || continue
       target="$(readlink -- "$link" 2>/dev/null)" || continue
@@ -1590,9 +1996,12 @@ held_seed_links() {
              for root in "$CLEAN_HOME"/*/.claude/worktrees; do [ -d "$root" ] && printf '%s\n' "$root"; done; } | awk 'NF && !seen[$0]++')
 }
 held_unit_unreferenced() {   # fails with SCRATCH_REASON when a link outside unit $1 points into it, or the walk failed
-  local p="$1" kind="$2" pp link target
+  local p="$1" kind="$2" pp link target file
   [ "$HELD_SEED_LINKS_OK" = 1 ] || { SCRATCH_REASON="linked consumer scan failed (unknown)"; return 1; }
   pp="$(cd -P -- "$p" 2>/dev/null && pwd -P)" || pp="$p"
+  if file="$(denied_inside "$HELD_SEED_LINKS_DENIED" "$p")" || file="$(denied_inside "$HELD_SEED_LINKS_DENIED" "$pp")"; then
+    SCRATCH_REASON="linked consumer scan refused inside seed store at $file (unknown)"; return 1
+  fi
   while IFS='	' read -r link target; do
     [ -n "$link" ] || continue
     case "$link" in "$p"/*|"$pp"/*) continue ;; esac
@@ -1695,7 +2104,7 @@ retire_held_scratch_unit() {
   act rm -rf -- "$p" && tally "hold-expired ${p%/*}" "$bytes"
 }
 sweep_scratch_unit() {
-  local p="$1" status entries entry repo head bundles bytes seed_reason gitdir hosted wt_root
+  local p="$1" mount_policy="${2:-all}" status entries entry repo head bundles bytes seed_reason gitdir hosted wt_root
   local IDLE_MINUTES="$SCRATCH_IDLE_MINUTES" SCRATCH_REASON=""
   # Empty when the unit holds no repository: healthy, and it still passes every check below.
   # ${a[@]+...} because Bash before 4.4 calls an empty array unbound under `set -u` (W1-T6594).
@@ -1716,7 +2125,9 @@ sweep_scratch_unit() {
   case "$seed_reason" in ""|contains*) ;; *) log "KEEP $p: $seed_reason"; return ;; esac
   if is_open "$p"; then log "KEEP $p: held open by a process"; return; fi
   if [ "$DOCKER_OK" != 1 ]; then log "KEEP $p: docker probe failed (unknown)"; return; fi
-  if is_docker_mount "$p"; then log "KEEP $p: $DOCKER_PATH_REASON"; return; fi
+  if [ "$mount_policy" = regenerable-entry ]; then
+    if is_regenerable_entry_mount "$p"; then log "KEEP $p: $DOCKER_PATH_REASON"; return; fi
+  elif is_docker_mount "$p"; then log "KEEP $p: $DOCKER_PATH_REASON"; return; fi
   if [ -n "$seed_reason" ]; then retire_held_scratch_unit "$p" seed "$seed_reason"; return; fi
   if [ -d "$p" ]; then
     bare_repository_scan "$p"; status=$?
@@ -1763,7 +2174,12 @@ sweep_scratch_unit() {
   done <<< "$bundles"
   if [ "$DRY_RUN" != 1 ]; then
     snapshot_open; snapshot_docker
-    if ! is_worktree_idle "$p" || is_open "$p" || [ "$DOCKER_OK" != 1 ] || is_docker_mount "$p" || ! lender_check "$p"; then
+    if [ "$mount_policy" = regenerable-entry ]; then
+      is_regenerable_entry_mount "$p" && { log "KEEP $p: $DOCKER_PATH_REASON"; return; }
+    elif is_docker_mount "$p"; then
+      log "KEEP $p: $DOCKER_PATH_REASON"; return
+    fi
+    if ! is_worktree_idle "$p" || is_open "$p" || [ "$DOCKER_OK" != 1 ] || ! lender_check "$p"; then
       log "KEEP $p: changed or active before remove"; return
     fi
     SCRATCH_LIVE_REPOS=()
@@ -1778,6 +2194,8 @@ sweep_scratch_unit() {
   for repo in ${SCRATCH_LIVE_REPOS[@]+"${SCRATCH_LIVE_REPOS[@]}"}; do
     if [ -f "$repo/.git" ]; then
       log "REMOVE $repo (linked worktree)"
+      # A container-form serve generation: its caller removes the record after the tree (sweep_serve_git_entry).
+      if [ -n "${REGEN_CONTAINER_GITDIR:-}" ] && [ "$repo" = "${p%/}" ]; then continue; fi
       if ! act rgit "$repo" worktree remove -- "$repo"; then
         log "KEEP $p: git worktree remove failed; no recursive filesystem fallback"; return
       fi
@@ -1851,22 +2269,34 @@ sweep_state_parent() {
 }
 # ── W1-T5708: coverage scratch nested at any depth ──
 # `coverageScratchDir` is `<tmpdir>/rmd-c-<12 hex>` and its gate lock is `/tmp/rmd-c-<hash>.lock`
-# (a directory whose holder.json records pid and host). A SIGKILLed run leaves the scratch behind,
+# (a directory whose holder.json records pid, host and scratch). A SIGKILLed run leaves the scratch behind,
 # and one nested in an ad-hoc checkout's tmp is never reclaimed by a later run of the same repo.
 # Returns 0 when nothing holds the scratch; otherwise 1 with LOCK_REASON saying why.
 coverage_lock_free() {
-  local lock="$COVERAGE_LOCK_DIR/${1##*/}.lock" holder pid host
+  local target="${1%/}" lock holder pid host scratch lock_name named
   LOCK_REASON=""
-  [ -e "$lock" ] || [ -L "$lock" ] || return 0
-  holder="$lock/holder.json"
-  if [ -L "$lock" ] || [ ! -f "$holder" ]; then LOCK_REASON="its lock $lock is present with no holder record"; return 1; fi
-  pid="$(sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p' "$holder" 2>/dev/null | head -n 1)"
-  host="$(sed -n 's/.*"host":"\([^"]*\)".*/\1/p' "$holder" 2>/dev/null | head -n 1)"
-  if [ -z "$pid" ] || [ -z "$host" ]; then LOCK_REASON="its lock $lock has an unattributed holder"; return 1; fi
-  if [ "$host" != "$(hostname 2>/dev/null)" ]; then LOCK_REASON="its lock $lock is held from host $host"; return 1; fi
-  if kill -0 "$pid" 2>/dev/null || [ -e "/proc/$pid" ] || ps -p "$pid" >/dev/null 2>&1; then
-    LOCK_REASON="its lock $lock is held by live pid $pid"; return 1
-  fi
+  for lock in "$COVERAGE_LOCK_DIR"/rmd-c-*.lock "$COVERAGE_LOCK_DIR/${target##*/}.lock"; do
+    [ -e "$lock" ] || [ -L "$lock" ] || continue
+    lock_name="${lock##*/}"
+    named=0
+    [ "$lock_name" = "${target##*/}.lock" ] && named=1
+    holder="$lock/holder.json"
+    if [ -L "$lock" ] || [ ! -f "$holder" ]; then
+      if [ "$named" = 1 ]; then LOCK_REASON="its lock $lock is present with no holder record"; return 1; fi
+      continue
+    fi
+    scratch="$(sed -n 's/.*"scratch":"\([^"]*\)".*/\1/p' "$holder" 2>/dev/null | head -n 1)"
+    # The coverage gate hashes the checkout into its lock filename. Its holder record, not
+    # the cache basename, identifies the scratch tree that the lock protects.
+    case "$scratch/" in "$target/"*|"$target"/*) ;; *) [ "$named" = 1 ] || continue ;; esac
+    pid="$(sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p' "$holder" 2>/dev/null | head -n 1)"
+    host="$(sed -n 's/.*"host":"\([^"]*\)".*/\1/p' "$holder" 2>/dev/null | head -n 1)"
+    if [ -z "$pid" ] || [ -z "$host" ]; then LOCK_REASON="its lock $lock has an unattributed holder"; return 1; fi
+    if [ "$host" != "$(hostname 2>/dev/null)" ]; then LOCK_REASON="its lock $lock is held from host $host"; return 1; fi
+    if kill -0 "$pid" 2>/dev/null || [ -e "/proc/$pid" ] || ps -p "$pid" >/dev/null 2>&1; then
+      LOCK_REASON="its lock $lock is held by live pid $pid"; return 1
+    fi
+  done
   return 0
 }
 NESTED_COVERAGE_SEEN=""
@@ -2968,6 +3398,8 @@ if [ "$ONLY_TMP" != 1 ]; then
   done < <(printf '%s\n' "$WORKTREE_ROOTS" | tr ':' '\n')
 
   sweep_home_clone_worktrees
+  sweep_regenerable_caches
+  sweep_shadowed_worktree_roots
   while IFS= read -r checkout; do
     [ -n "$checkout" ] && sweep_live_checkout "$checkout"
   done < <(printf '%s\n' "$LIVE_CHECKOUTS" | tr ':' '\n')

@@ -931,6 +931,13 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "main.repair.located", // W1-T8042 mainRepairRedsFromLedger (sweep.ts): lost, a red shared across PRs opens a second record.
   "main.repair.resolved", // W1-T8042 same fold: lost, a repaired red's record reads open and absorbs a new red.
   "main.repair.inherited", // W1-T8042 same fold and mainRepairRecordsFromLedger: lost, the shared red is handed over again.
+  // mainRepairRecordsFromLedger reconstructs the repair lane's decisions from the live ledger.
+  "main.repair.fix_dispatched", // Lost: the lane forgets an attempt and its dispatching daemon.
+  "main.repair.fix_refused", // Lost: a completed or lost fix run reads as still in flight.
+  "main.repair.progress_judged", // Lost: the lane judges the same ended attempt again.
+  "main.repair.revert_opened", // Lost: the lane can open a second revert for the same offending merge.
+  "main.repair.revert_refused", // Lost: the lane retries a revert that was already refused.
+  "main.repair.revert_withheld", // Lost: the lane retries a revert whose culprit could not be proven.
   "refusal_amendment.drafted", // noPrVerdictRowsFromLedger: lost, a settled no_pr refusal is re-drafted.
   "sre.governor", // governorTiersFromLedger: lost, a stopped runbook re-pauses and re-pages; on change only.
   "sweep.plan_repair", // planRepairHistoryFromLedger: the per-head repair and once-per-PR stale-base key.
