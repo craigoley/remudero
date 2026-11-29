@@ -2428,6 +2428,8 @@ export function withoutOpsCatalogSource<T extends object>(task: T): T {
 export type FixRungOptions = Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
   handOffCiWait?: boolean;
   resumeCi?: FixDispatchEvidence["resumeCi"];
+  /** Verify and consume the handoff under the branch claim, after the rung's preflight. */
+  beginCiWaitResume?: () => Promise<string | undefined>;
   readCiWaitTranscript?: (source: NonNullable<FixCiWaitHandoff["transcript"]>) => Promise<string>;
   workerProofIo?: Parameters<typeof runWorkerAcceptanceProofs>[1];
   hostedProofReader?: HostedFixProofReader;
@@ -3065,10 +3067,6 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
 
   if (opts.resumeCi) {
     const { handoff, state } = opts.resumeCi;
-    strikes = handoff.strikes;
-    retriggers = handoff.retriggers;
-    generatorFixAttempts = handoff.generatorAttempts ?? 0;
-    rungOwnHeadSha = handoff.headSha;
     let transcript = "";
     if (handoff.transcript && opts.readCiWaitTranscript) {
       try {
@@ -3077,6 +3075,14 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         deps.log("fix.ci_wait_transcript_unreadable", { round_id: handoff.roundId, reason: String(error) });
       }
     }
+    const refusal = await opts.beginCiWaitResume?.();
+    if (refusal !== undefined) {
+      return { outcome: "stood_down", review, strikes, retriggers, reason: refusal, standDownReason: refusal };
+    }
+    strikes = handoff.strikes;
+    retriggers = handoff.retriggers;
+    generatorFixAttempts = handoff.generatorAttempts ?? 0;
+    rungOwnHeadSha = handoff.headSha;
     const ci = { state, sha: handoff.headSha };
     noteCiWait(ci);
     if (handoff.workerRound) {

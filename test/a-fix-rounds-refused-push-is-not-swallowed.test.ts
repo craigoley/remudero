@@ -360,6 +360,9 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
     let mergeable = true;
     let corruptArchive = false;
     let securityState = "PENDING";
+    let moveDuringCheckRead = false;
+    let retargetDuringCheckRead = false;
+    let baseRef = "release";
     const rotation = new Date().toISOString().replace(/[:.]/g, "-");
     const archive = join(fx.root, "state", `ledger.${rotation}.ndjson.gz`);
     let resumed = 0;
@@ -394,10 +397,12 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
         if (args[1]?.includes("/rules/branches/release")) return [[{ type: "required_status_checks",
           parameters: { required_status_checks: [{ context: "security-merge-policy" }] } }]];
         if (corruptArchive) writeFileSync(archive, "unreadable rotation");
-        return { state: "open", mergeable, head: { sha: liveHead }, base: { ref: "release" } };
+        return { state: "open", mergeable, head: { sha: liveHead }, base: { ref: baseRef } };
       },
       restRollupForImpl: async (_owner: string, _repo: string, sha: string) => {
         assert.equal(sha, headSha);
+        if (moveDuringCheckRead) liveHead = "another-head";
+        if (retargetDuringCheckRead) baseRef = "another-base";
         return [{ name: "ci-gate", conclusion: "FAILURE" }, { context: "security-merge-policy", state: securityState }];
       },
       fetchCiFailuresImpl: async () => knownFailures,
@@ -428,11 +433,14 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
       captureWorktreeSnapshotImpl: () => ({ headSha: checkoutHead }),
       buildFixRungDispatchArgsImpl: () => ({}),
       openTaskIdsFromPlanImpl: () => new Set(["W1-T2890"]),
-      runFixRungImpl: async (args: { resumeCi?: unknown; deps: {
+      runFixRungImpl: async (args: { resumeCi?: unknown; beginCiWaitResume?: () => Promise<string | undefined>; deps: {
         push: (wt: string, branch: string, sha: string) => Promise<void>;
         fetchCiFailures: (url: string, head: string) => Promise<unknown>;
       } }) => {
         if (args.resumeCi !== undefined) {
+          assert.ok(args.beginCiWaitResume);
+          const reason = await args.beginCiWaitResume();
+          if (reason !== undefined) return { outcome: "stood_down", strikes: 0, retriggers: 0, reason };
           resumed++;
           assert.deepEqual(await args.deps.fetchCiFailures(prUrl, headSha), knownFailures);
           return { outcome: "stood_down", strikes: 1, retriggers: 0, reason: "resumed in fixture" };
@@ -495,6 +503,14 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
     assert.match(JSON.stringify(await resume()), /CI handoff history could not be read/);
     corruptArchive = false;
     writeFileSync(archive, compressedHandoff);
+    moveDuringCheckRead = true;
+    assert.match(JSON.stringify(await resume()), /head is no longer current/);
+    moveDuringCheckRead = false;
+    liveHead = headSha;
+    retargetDuringCheckRead = true;
+    assert.match(JSON.stringify(await resume()), /merge base changed before the round resumed/);
+    retargetDuringCheckRead = false;
+    baseRef = "release";
     await runProductionSweep({ ...view, headSha: "another-head", checksState: "green" });
     assert.equal(resumed, 0);
     const pass = await runProductionSweep(view);

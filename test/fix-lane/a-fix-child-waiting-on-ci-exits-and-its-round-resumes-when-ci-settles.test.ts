@@ -93,10 +93,15 @@ function fixture(t: TestContext, planLane = false) {
       runId, ledgerPath, log, readLedger: () => [...rows], appendLine: (_path, row) => log(row.step, row),
       arm: () => {}, close: () => {}, escalate: () => {},
       dispatchFix: async (candidate, evidence) => {
-        assert.ok(evidence.resumeCi);
-        assert.equal(sweep.consumeFixCiHandoff(candidate, evidence.resumeCi, rows, log), true);
+        const resumeCi = evidence.resumeCi;
+        assert.ok(resumeCi);
         const red = candidate.checksState === "red";
-        const outcome = await runFixRung({ ...args(candidate.headSha, checkout), resumeCi: evidence.resumeCi, deps: red ? {
+        const outcome = await runFixRung({ ...args(candidate.headSha, checkout), resumeCi,
+          beginCiWaitResume: async () => {
+            assert.equal(sweep.consumeFixCiHandoff(candidate, resumeCi, rows, log), true);
+            return undefined;
+          },
+          deps: red ? {
           ...rungDeps,
           fetchCiFailures: async (_prUrl, sha) => {
             minedHeads.push(sha);
@@ -150,6 +155,38 @@ test("W1-T15286 criterion 2: the sweep continues the recorded round when that he
   assert.deepEqual(red.minedHeads, [red.pushedHead]);
   assert.equal(red.rows.find(row => row.step === "fix.live_round_resumed")?.ci, "red");
   assert.deepEqual(red.counts(), { spawns: 1, pushes: 1, polls: 0, reviews: 0 });
+});
+
+test("W1-T15286 criterion 2: a failed rung preflight leaves the handoff for the next sweep", async (t) => {
+  const f = fixture(t);
+  await f.handOff();
+  const pr = f.view(f.pushedHead, "green");
+  const row = f.rows.find(entry => entry.step === "fix.ci_wait_handoff");
+  assert.ok(row);
+  const resumeCi = { handoff: row.handoff as sweep.FixCiWaitHandoff, state: "green" as const };
+  const outcome = await runFixRung({
+    ...f.args(f.pushedHead, f.checkout),
+    resumeCi,
+    beginCiWaitResume: async () => assert.fail("a rung with unreadable diff must preserve the handoff"),
+    deps: {
+      ...f.rungDeps,
+      fetchPrDiffFiles: async () => { throw new Error("diff read unavailable"); },
+    },
+  });
+  assert.equal(outcome.outcome, "stood_down");
+  assert.match(outcome.reason ?? "", /diff read unavailable/);
+  const refused = await runFixRung({
+    ...f.args(f.pushedHead, f.checkout), resumeCi,
+    beginCiWaitResume: async () => "head changed before resuming",
+    deps: f.rungDeps,
+  });
+  assert.equal(refused.outcome, "stood_down");
+  assert.equal(refused.reason, "head changed before resuming");
+  assert.equal(refused.strikes, 0);
+  assert.equal(f.counts().reviews, 0);
+  assert.equal(f.rows.some(entry => entry.step === "fix.live_round_resumed"), false);
+  await f.pass(pr, "retry-after-diff-read");
+  assert.equal(f.counts().reviews, 1);
 });
 
 test("a resumed child reports an unstarted round when its checked-out head does not match", async (t) => {

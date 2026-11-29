@@ -5918,14 +5918,17 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           }
         };
         const resumeCi = evidence.resumeCi;
-        if (resumeCi) {
-          const live = await readJsonImpl(singlePrRestArgs(owner, repo, pr.prNumber), { fresh: true }) as
+        const readResumePr = async () =>
+          await readJsonImpl(singlePrRestArgs(owner, repo, pr.prNumber), { fresh: true }) as
             { state?: string; head?: { sha?: string }; base?: { ref?: string }; mergeable?: boolean } | undefined;
+        let resumeStarted = false;
+        const beginCiWaitResume = resumeCi === undefined ? undefined : async (): Promise<string | undefined> => {
+          const live = await readResumePr();
           if (live?.state !== "open" || live.head?.sha !== pr.headSha)
-            return { roundNotRun: true, reason: "CI handoff head is no longer current" };
-          if (live.mergeable === false) return { roundNotRun: true, reason: "CI handoff head is now conflicted" };
+            return "CI handoff head is no longer current";
+          if (live.mergeable === false) return "CI handoff head is now conflicted";
           if (birthWorktreeSnapshot.headSha !== resumeCi.handoff.headSha)
-            return { roundNotRun: true, reason: "CI handoff checkout does not contain the handed-off head" };
+            return "CI handoff checkout does not contain the handed-off head";
           const [rollup, protection] = await Promise.all([
             readCiGateRollup(pr, args => readJsonImpl(args, { fresh: true })),
             readPrBaseRequiredChecks(pr, live.base),
@@ -5933,15 +5936,23 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           const required = protection?.checks.keys();
           const names = required === undefined ? [...requiredChecks] : [...required];
           if (!checksSettleFixHandoff(rollup, names, resumeCi.state))
-            return { roundNotRun: true, reason: "CI handoff checks changed before the round resumed" };
+            return "CI handoff checks changed before the round resumed";
           const history = await readSweepRepairHistory(ledgerPath);
-          if (!history.ok) return { roundNotRun: true, reason: "CI handoff history could not be read" };
-          if (!consumeFixCiHandoff(pr, resumeCi, history.rows, log)) return { roundNotRun: true, reason: "CI handoff was already consumed or replaced" };
-        }
+          if (!history.ok) return "CI handoff history could not be read";
+          const current = await readResumePr();
+          if (current?.state !== "open" || current.head?.sha !== pr.headSha)
+            return "CI handoff head is no longer current";
+          if (current.mergeable === false || current.base?.ref !== live.base?.ref)
+            return "CI handoff merge base changed before the round resumed";
+          if (!consumeFixCiHandoff(pr, resumeCi, history.rows, log)) return "CI handoff was already consumed or replaced";
+          resumeStarted = true;
+          return undefined;
+        };
         const rung = await runFixRung({
           guardRoundHead: true,
           handOffCiWait: control?.handOffCiWait === true && !evidence.conflictGardenRound,
           resumeCi,
+          beginCiWaitResume,
           ...(ownedConflictPushGuard === undefined ? {} : { ownedConflictPushGuard }),
           ...(priorPartialWork ? { priorPartialWork } : {}),
           ...buildFixRungDispatchArgs({
@@ -6142,6 +6153,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           },
         });
         keepWorktree = rung?.superseded !== undefined || rung?.retainWorktree !== undefined;
+        if (resumeCi && !resumeStarted) return { roundNotRun: true, reason: rung.reason };
         if (rung?.outcome === "handed_off" && !dispatchStarted) return { roundNotRun: true, reason: rung.reason };
       } catch (e) {
         if (evidence.conflictGardenRound && e === gardenerYield)
