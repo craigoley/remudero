@@ -370,6 +370,49 @@ test("W1-T15009 criterion 1: a plan-gate round counts once, though its worker's 
   }
 });
 
+const DAY = 24 * HOUR;
+/** One pass at `at` over `prs`, as the light pass runs it, returning the snapshot file it leaves. */
+async function passAt(f: Fixture, at: number, prs: OpenPrView[]): Promise<{ merges: Record<string, number | null> }> {
+  await runSweepLightPass(prs, { ...deps(f, emptyDecisions(), { clock: fixedClock(at) }), now: () => at }, DEFAULT_SWEEP_POLICY);
+  return JSON.parse(readFileSync(join(f.host, "flow-snapshot", "core.json"), "utf8"));
+}
+
+test("W1-T15009 criterion 1: an operator pull request open more than a week keeps its open time until its merge row arrives", async () => {
+  // The light pass sees the merged pull request gone from the board before the full sweep writes its pr.terminal.
+  const openedAt = NOW - 10 * DAY;
+  const mergedAt = NOW + 30 * 60_000;
+  const f = fixture([]);
+  try {
+    await passAt(f, NOW, [{ ...pr(400, "ready", "cao825/long-lived"), createdAt: iso(openedAt) }]);
+    await passAt(f, NOW + HOUR, []);
+    writeFileSync(f.ledgerPath, `${JSON.stringify(row("pr.terminal", NOW + 90 * 60_000,
+      { state: "merged", pr_url: "https://github.com/o/r/pull/400", merged_at: iso(mergedAt) }))}\n`);
+    const snap = await passAt(f, NOW + 2 * HOUR, []);
+    assert.deepEqual([snap.merges.count, snap.merges.leadTimeSamples, snap.merges.p50LeadTimeMs], [1, 1, mergedAt - openedAt],
+      "the merge row that arrives after the pull request left the board still finds its open time");
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T15009 criterion 1: a pull request closed without a merge keeps its open time for one merge window after it left the board", async () => {
+  const f = fixture([]);
+  const key = "o/r#401"; // prUrlKey of its URL
+  const openedKeys = () => Object.keys(JSON.parse(readFileSync(f.historyPath, "utf8")).opened as Record<string, number>);
+  try {
+    const lastSeen = NOW;
+    await passAt(f, lastSeen, [{ ...pr(401, "failing", "cao825/abandoned"), createdAt: iso(NOW - 10 * DAY) }]);
+    await passAt(f, lastSeen + HOUR, []);
+    assert.ok(openedKeys().includes(key), "kept just after it left the board, though opened ten days ago");
+    await passAt(f, lastSeen + 7 * DAY - 60_000, []);
+    assert.ok(openedKeys().includes(key), "kept until one merge window after it was last seen on the board");
+    await passAt(f, lastSeen + 7 * DAY + 60_000, []);
+    assert.ok(!openedKeys().includes(key), "dropped once that window passed with no merge row: the history does not grow without bound");
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
 function decisionRows(path: string): unknown[] {
   return readLedgerLines(path)
     .filter((r) => r.step === "sweep.disposed" || r.step === "sweep.fix_capacity" || r.step === "sweep.review_admitted")

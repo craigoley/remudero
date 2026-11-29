@@ -83,6 +83,10 @@ interface FlowHistory {
   /** The merges whose time is only the ts of a row that names no `merged_at` (sweep.ts's credit backfill writes
    *  `verdict.merged` long after the merge): a later dated row replaces them. Absent from a history written before it. */
   undatedMerges: string[];
+  /** When each pull request with a known open time was last on the board. A light pass sees a merged pull request gone
+   *  before the full sweep writes its `pr.terminal`, so its open time is kept one merge window past this, not past its open
+   *  age (an operator pull request open over a week would lose its lead time). Absent from a history written before it. */
+  lastOnBoard: Record<string, number>;
 }
 
 export interface FlowSnapshotOptions {
@@ -168,7 +172,7 @@ function completedLane(row: Readonly<Record<string, unknown>>): Exclude<FlowLane
 
 function emptyHistory(now: number): FlowHistory {
   return { schema: 1, sinceMs: now, events: { build: [], review: [], fix: [] }, merges: [], opened: {}, fixStarted: [],
-    planRoundsOpen: [], undatedMerges: [] };
+    planRoundsOpen: [], undatedMerges: [], lastOnBoard: {} };
 }
 
 function parsedHistory(text: string, now: number): FlowHistory {
@@ -176,7 +180,8 @@ function parsedHistory(text: string, now: number): FlowHistory {
   if (raw?.schema !== 1 || !Number.isFinite(raw.sinceMs) || !raw.events || !Array.isArray(raw.merges) || !raw.opened) return emptyHistory(now);
   return { ...raw, fixStarted: Array.isArray(raw.fixStarted) ? raw.fixStarted : [],
     planRoundsOpen: Array.isArray(raw.planRoundsOpen) ? raw.planRoundsOpen : [],
-    undatedMerges: Array.isArray(raw.undatedMerges) ? raw.undatedMerges : [] } as FlowHistory;
+    undatedMerges: Array.isArray(raw.undatedMerges) ? raw.undatedMerges : [],
+    lastOnBoard: raw.lastOnBoard && typeof raw.lastOnBoard === "object" ? raw.lastOnBoard : {} } as FlowHistory;
 }
 
 /** PURE: fold the live rows and the board into the history, pruned to the design's windows. */
@@ -248,6 +253,13 @@ export function foldFlowHistory(
   const onBoard = new Set(board.map((pr) => prUrlKey(pr.prUrl) ?? pr.prUrl));
   const within = (windowMs: number) => (entry: [string, number]) => now - entry[1] <= windowMs;
   const keptMerges = new Map([...merges].filter(within(FLOW_MERGE_WINDOW_MS)));
+  // An open time is kept while its pull request is on the board, merged, opened within the window, or seen on the board
+  // within the window: a merge row that lands after it left still finds it, and one closed unmerged ages out.
+  const lastOnBoard = new Map(Object.entries(history.lastOnBoard));
+  for (const key of onBoard) lastOnBoard.set(key, now);
+  const keptOpened = [...opened].filter(([key, at]) => onBoard.has(key) || merges.has(key) || now - at <= FLOW_MERGE_WINDOW_MS
+    || now - (lastOnBoard.get(key) ?? Number.NEGATIVE_INFINITY) <= FLOW_MERGE_WINDOW_MS);
+  const keptKeys = new Set(keptOpened.map(([key]) => key));
   return {
     schema: 1,
     sinceMs: history.sinceMs,
@@ -257,11 +269,12 @@ export function foldFlowHistory(
       fix: [...events.fix].filter(within(FLOW_COMPLETION_WINDOW_MS)),
     },
     merges: [...keptMerges],
-    opened: Object.fromEntries([...opened].filter(([key, at]) => onBoard.has(key) || merges.has(key) || now - at <= FLOW_MERGE_WINDOW_MS)),
+    opened: Object.fromEntries(keptOpened),
     fixStarted: [...fixStarted].filter(within(FLOW_COMPLETION_WINDOW_MS)),
     planRoundsOpen: [...planOpen].filter(([, [, at]]) => now - at <= FLOW_COMPLETION_WINDOW_MS)
       .map(([key, [round, at]]) => [key, round, at]),
     undatedMerges: [...undated].filter((key) => keptMerges.has(key)),
+    lastOnBoard: Object.fromEntries([...lastOnBoard].filter(([key]) => keptKeys.has(key))),
   };
 }
 
