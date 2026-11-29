@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -11,12 +12,14 @@ import type { LearningsIndex } from "#src/lib/learnings.js";
 import type { Policy } from "#src/lib/policy.js";
 import {
   readWipeTestAblationEvidence,
+  MEASUREMENT_CADENCE_CHILD_CONFIG_ENV,
   recordWipeTestCadenceFire,
   runMeasurementCadenceReport,
   wipeTestCadenceCheck,
   wipeTestCadenceMarkerPath,
   type WipeTestAblationEvidence,
   type WipeTestEvidenceCost,
+  type WipeTestCadenceChildInput,
 } from "#src/lib/measurement-cadence.js";
 // A namespace import, so a test of one export fails alone where that export is missing rather than the file.
 import * as cadence from "#src/lib/measurement-cadence.js";
@@ -24,6 +27,11 @@ import { runDaemon } from "#src/lib/daemon.js";
 import type { DaemonDeps, DaemonSummary } from "#src/lib/daemon.js";
 import { runWipeTestPair, WIPE_TEST_PAIRING_FLOOR } from "#src/lib/wipe-test.js";
 import { buildWipeTestCadenceDaemonHooks, daemonCommand } from "#src/run-task.js";
+import { runWipeTestCadenceChild } from "#src/wipe-test-cadence-child.js";
+import { readLedgerLines } from "#src/lib/status.js";
+import { ledgerPathFor } from "#src/lib/ledger-path.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const NOW = new Date("2026-09-06T12:00:00Z");
@@ -695,4 +703,71 @@ test("runDaemon puts the wipe-test evidence cost on the cadence rows", async () 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("W1-T15200 criterion 4: the child writes the same pair row and cadence marker for the same arms", async (t) => {
+  const input: WipeTestCadenceChildInput = {
+    firedAt: "2026-09-06T12:00:00.000Z",
+    decision: { fire: true, reason: "due", seq: 2, subject: { id: "wt-sbx-2", files: ["src/a.ts"] }, factor: "recon" },
+  };
+  const fixture = () => {
+    const root = tmp("rmd-wipe-cadence-equivalent-");
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const config = { root, claudeBin: "/bin/true" } as Config;
+    mkdirSync(join(root, "state"));
+    return { root, config, statePath: join(root, "state", "wipe-test-cadence-child.json") };
+  };
+  const sandbox = (root: string) => {
+    const origin = gitRepo({ scope: t });
+    const checkout = gitRepo({ scope: t, cloneFrom: origin.dir });
+    const reposDir = join(root, "repos");
+    mkdirSync(reposDir);
+    const path = join(reposDir, "remudero-sandbox");
+    renameSync(checkout.dir, path);
+    mkdirSync(join(path, "plan"));
+    writeFileSync(join(path, "plan", "tasks.yaml"), "[]\n");
+  };
+  const legacy = fixture();
+  const child = fixture();
+  sandbox(legacy.root);
+  sandbox(child.root);
+  const now = () => new Date(input.firedAt);
+  t.mock.timers.enable({ apis: ["Date"], now: now() });
+  const { subject, factor, seq } = input.decision;
+  const armRunner = (): Parameters<typeof runWipeTestPair>[2]["runTaskFn"] => {
+    let arm = 0;
+    return async (taskId, options) => ({
+      taskId, runId: `ARM-${++arm}`, costUsd: options.maskRecon ? 2 : 5, verdict: "merged", merged: true,
+    });
+  };
+
+  recordWipeTestCadenceFire(legacy.root, now());
+  assert.equal((await runWipeTestPair(subject, factor, {
+    config: legacy.config, repoRoot: REPO_ROOT, owner: "test", selfRepo: "remudero", now, pairIndex: seq - 1,
+    resolveMergedState: () => ({ merged: false }), runTaskFn: armRunner(), execFileSyncFn: execFileSync,
+  })).status, "measured");
+
+  const run = (attempt: number) => runWipeTestCadenceChild({
+    statePath: child.statePath, runId: "WIPE-CHILD", input, attempt,
+    env: { [MEASUREMENT_CADENCE_CHILD_CONFIG_ENV]: JSON.stringify(child.config) },
+    build: (deps) => buildWipeTestCadenceDaemonHooks({
+      ...deps, runTaskFn: armRunner(), resolveMergedState: () => ({ merged: false }),
+      policy: { values: { wipeTestCadence: { minIntervalMinutes: 2 } } } as Policy,
+    }),
+  });
+  assert.equal(await run(1), 0);
+  const ledger = (config: Config) => readLedgerLines(ledgerPathFor(config));
+  const pair = (config: Config) => ledger(config).find((row) => row.step === "wipetest.pair");
+  assert.ok(pair(legacy.config));
+  assert.deepEqual(pair(child.config), pair(legacy.config));
+  assert.equal(readFileSync(wipeTestCadenceMarkerPath(child.root), "utf8"), readFileSync(wipeTestCadenceMarkerPath(legacy.root), "utf8"));
+  const fetch = ledger(child.config).find((row) => row.outcome === "fetch_settled");
+  assert.equal(fetch?.run_id, "WIPE-CHILD");
+  assert.equal(fetch?.bound_ms, 120_000);
+  assert.equal(fetch?.bound_basis, "no_history_fallback");
+  assert.equal(fetch?.bound_samples, 0);
+  assert.ok(Number(fetch?.fetch_elapsed_ms) > 0);
+
+  assert.equal(await run(2), 0);
+  assert.equal(readFileSync(wipeTestCadenceMarkerPath(child.root), "utf8"), readFileSync(wipeTestCadenceMarkerPath(legacy.root), "utf8"));
 });

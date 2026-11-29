@@ -3,6 +3,7 @@ import { startInstallationTokenRefresh } from "./lib/github-app.js";
 import { installGhHeldTokenGuard } from "./lib/github-transport.js";
 import { appendLedger } from "./lib/ledger.js";
 import { ledgerPathFor } from "./lib/ledger-path.js";
+import { fixedClock } from "./lib/clock.js";
 import { cadenceChildMain, namedMeasurementCadenceChildConfig, WIPE_TEST_CADENCE_CHILD_FLAG, type WipeTestCadenceChildInput } from "./lib/measurement-cadence.js";
 import { refreshReviewPublisherToken } from "./lib/review.js";
 import { buildWipeTestCadenceDaemonHooks } from "./run-task.js";
@@ -32,8 +33,9 @@ export function runWipeTestCadenceChild(opts: {
         uninstall = installGhHeldTokenGuard({ tokenState: token.tokenState, ensureFresh: token.ensureFresh });
       }
       const { decision, firedAt } = opts.input;
+      const clock = fixedClock(firedAt);
       return await (opts.build ?? buildWipeTestCadenceDaemonHooks)({
-        config, childRunId: opts.runId, recovering: opts.attempt > 1, now: () => new Date(firedAt),
+        config, childRunId: opts.runId, recovering: opts.attempt > 1, now: clock.date,
       }).runWipeTestCadence(decision);
     } finally {
       uninstall?.();
