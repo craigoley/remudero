@@ -37,6 +37,21 @@ test("W1-T15207 criterion 1: one identifier changes and the gardener preserves i
     ["call(/old/);", "call(/next/);"],
     ["call(old);", "call(next, 1);"],
   ] as const) assert.equal(pureIdentifierRename(before, after), undefined, before);
+  // Contextual keywords are legal names: renaming one is a rename, in either direction.
+  for (const name of ["symbol", "type", "module", "from", "of", "get", "object", "set", "async", "string", "any"]) {
+    assert.deepEqual(pureIdentifierRename(`call(${name});`, "call(renamed);"), { old: name, next: "renamed" }, name);
+    assert.deepEqual(pureIdentifierRename("call(renamed);", `call(${name});`), { old: "renamed", next: name }, name);
+  }
+  // A keyword swapped for a keyword is syntax, and a type keyword replaced by a named type is a type change.
+  for (const [before, after] of [
+    ["get size() {}", "set size() {}"],
+    ["const x = y as T;", "const x = y satisfies T;"],
+    ["let v: any;", "let v: Payload;"],
+    ["let v: Map<string, number>;", "let v: Map<Text, number>;"],
+    ["type T = keyof object;", "type T = keyof Shape;"],
+  ] as const) assert.equal(pureIdentifierRename(before, after), undefined, before);
+  assert.deepEqual(pureIdentifierRename("(deps.old ?? old)(a);", "(deps.next ?? next)(a);", { repeated: true }), { old: "old", next: "next" });
+  assert.equal(pureIdentifierRename("(deps.old ?? old)(a);", "(deps.next ?? next)(a);"), undefined);
 
   const pair = { pr: 21071, gate: "census", redSha: "red", greenSha: "green", state: "repaired" as const, repairFiles: [SOURCE] };
   for (const [before, after, expected] of [
@@ -64,6 +79,16 @@ test("W1-T15207 criterion 2: moving the call sites and leaving an alias still st
 ${OLD}(\`;\n`,
   });
   assert.equal(reason, `census-rename-dodge: ${OLD} → ${NEXT} leaves an unchanged reader at ${READER}:2, ${script}:2`);
+
+  // A line that spells the name twice, and a name spelled as a contextual keyword, are each one rename.
+  assert.deepEqual(renamePairs(patch(SOURCE, `export const run = (deps) => (deps.${OLD} ?? ${OLD})(1);`,
+    `export const run = (deps) => (deps.${NEXT} ?? ${NEXT})(1);`)), [{ old: OLD, next: NEXT }]);
+  assert.deepEqual(renamePairs(patch(SOURCE, "const symbol = 1;\nuse(symbol);", "const marker = 1;\nuse(marker);")), [{ old: "symbol", next: "marker" }]);
+  // A short name is read whole, after a regex escape or in a regex source string, and never inside a longer word.
+  const short = [{ old: "at", next: "index" }];
+  assert.equal(await renameDodgeRefusal({ pairs: short, changedPaths: new Set(), listReaders: () => [READER, script],
+    readFile: (path: string) => path === READER ? 'const s = "data";\nconst r = /\\bat\\(/;\n' : 'const r = new RegExp("\\\\bat\\\\b");\n' }),
+  `census-rename-dodge: at → index leaves an unchanged reader at ${READER}:2, ${script}:1`);
 });
 
 test("W1-T15207 criterion 3: a changed reader, a comment or identifier, and no reader each allow the rename", async () => {
@@ -80,11 +105,22 @@ test("W1-T15207 criterion 3: a changed reader, a comment or identifier, and no r
       pairs, changedPaths: new Set(changedPaths), listReaders: () => readers, readFile: () => text,
     }), undefined);
   }
+  // A short old name inside a longer word of a literal is not that name, nor is a plain identifier.
+  const short = renamePairs(patch("src/index.ts", "const at = items.length;", "const index = items.length;"));
+  assert.deepEqual(short, [{ old: "at", next: "index" }]);
+  for (const text of ['const at = 1; const s = "data";\n', "const s = `format ${at}`;\nconst r = /\\bdata\\b|cat_|_at|ate/;\n"]) {
+    assert.equal(await renameDodgeRefusal({ pairs: short, changedPaths: new Set(), listReaders: () => [READER], readFile: () => text }), undefined, text);
+  }
 });
 
 const MOUNT = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
 type Row = Record<string, unknown> & { step: string };
-type RoundKind = "harness" | "worker" | "worker-dirty-reader" | "genuine";
+type RoundKind = "harness" | "worker" | "worker-dirty-reader" | "worker-needs-design-commit" | "worker-needs-design-shell" | "genuine";
+/** NEEDS_DESIGN reports whose remedies continue the rung: a harness commit, and a fresh worker for a dead shell. */
+const NEEDS_DESIGN_REPORTS: Partial<Record<RoundKind, string>> = {
+  "worker-needs-design-commit": "commit message rewrite is prohibited",
+  "worker-needs-design-shell": "the shell failed to start",
+};
 
 function review(headSha: string, met: boolean): ReviewVerdict & { headSha: string; reviewerOutcome: string } {
   return { headSha, reviewerOutcome: met ? "pass" : "failure", state: met ? "success" : "failure",
@@ -120,7 +156,7 @@ async function fixRung(t: TestContext, kind: RoundKind) {
         if (prompts.length === 1) {
           put(SOURCE, AFTER);
           if (kind === "genuine") put(READER, REGEX_READER.replace(OLD, NEXT));
-          if (kind === "worker" || kind === "worker-dirty-reader") {
+          if (kind.startsWith("worker")) {
             repo.git("add", "--", SOURCE);
             repo.git("commit", "-m", "fix(review): move the call sites");
           }
@@ -128,9 +164,10 @@ async function fixRung(t: TestContext, kind: RoundKind) {
         } else if (kind === "worker-dirty-reader") {
           put(READER, REGEX_READER);
         }
+        const needsDesign = prompts.length === 1 ? NEEDS_DESIGN_REPORTS[kind] : undefined;
         return {
           sessionId: "rename-dodge-session", provider: "claude", costUsd: 1, numTurns: 1,
-          text: "REPORT\nFIX_OUTCOME: FIXED\nCOMMIT_MESSAGE: fix(review): repair the census",
+          text: needsDesign ? `REPORT\nFIX_OUTCOME: NEEDS_DESIGN ${needsDesign}` : "REPORT\nFIX_OUTCOME: FIXED\nCOMMIT_MESSAGE: fix(review): repair the census",
           blocks: [], stderr: "", subtype: "success", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],
           model: MOUNT.model, effort: MOUNT.effort, tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 },
           modelUsage: {}, compactionEvents: [], qualitySuspect: false,
@@ -166,19 +203,69 @@ async function fixRung(t: TestContext, kind: RoundKind) {
 }
 
 test("W1-T15207 criterion 4: both commit ownership modes refuse the dodge and tell the next strike how to rework it", async (t) => {
-  for (const kind of ["harness", "worker", "worker-dirty-reader"] as const) {
+  const { renamePairs } = await import(["#src/lib", "fix-round-rename-dodge.js"].join("/"));
+  // A call site that spells the old name twice is still the rename a round makes.
+  assert.deepEqual(renamePairs(patch(SOURCE, `export const call = (deps) => (deps.${OLD} ?? ${OLD})();`,
+    `export const call = (deps) => (deps.${NEXT} ?? ${NEXT})();`)), [{ old: OLD, next: NEXT }]);
+  const expected = `census-rename-dodge: ${OLD} → ${NEXT} leaves an unchanged reader at ${READER}:2`;
+  for (const kind of ["harness", "worker", "worker-dirty-reader", "worker-needs-design-commit", "worker-needs-design-shell"] as const) {
     const run = await fixRung(t, kind);
     assert.deepEqual(run.pushes, [], kind);
     assert.deepEqual(run.harnessCommits, [], kind);
     const refusals = run.rows.filter((row) => row.step === "fix.commit_refused");
-    assert.equal(refusals.length, 2, kind);
-    const reason = refusals[0]!.reason;
-    assert.equal(reason, `census-rename-dodge: ${OLD} → ${NEXT} leaves an unchanged reader at ${READER}:2`);
-    assert.ok(run.prompts[1]?.includes(reason as string), kind);
+    // A NEEDS_DESIGN round whose remedy continues the rung records the refusal too, and the next round still sees
+    // the worker's commit in its diff; a fresh-worker refund may add one more refused round.
+    if (NEEDS_DESIGN_REPORTS[kind]) {
+      assert.ok(refusals.length >= 2, `${kind}: ${refusals.length}`);
+      assert.ok(run.rows.some((row) => row.step === "fix.needs_design_routed"), kind);
+    } else assert.equal(refusals.length, 2, kind);
+    for (const refusal of refusals.slice(0, 2)) assert.equal(refusal.reason, expected, kind);
+    assert.ok(run.prompts[1]?.includes(expected), kind);
     assert.match(run.prompts[1]!, /never rename, re-spell or relocate code so a census or test regex stops seeing it; rework the change to the gate's convention, or report NEEDS_DESIGN naming the gate if the gate itself is wrong\./);
   }
   const genuine = await fixRung(t, "genuine");
   assert.equal(genuine.harnessCommits.length, 1);
   assert.deepEqual(genuine.pushes, genuine.harnessCommits);
   assert.equal(genuine.rows.some((row) => row.step === "fix.commit_refused"), false);
+});
+
+test("W1-T15207 criterion 5: a merge round is judged on its own renames, never on the ones main brought in", async (t) => {
+  const { readRenameDodgeRound, renameDodgeRefusal } = await import(["#src/lib", "fix-round-rename-dodge.js"].join("/"));
+  const repo = gitRepo({ scope: t, kind: "rename-dodge-merge" });
+  const put = (path: string, text: string) => writeFileSync(join(repo.dir, path), text);
+  mkdirSync(join(repo.dir, "src"));
+  mkdirSync(join(repo.dir, "test"));
+  const helper = "export function helper() {}\nhelper();\nexport function lonely() {}\n";
+  put("src/a.ts", "export function result() {}\nresult();\n");
+  put("src/b.ts", helper);
+  put("test/reader.test.ts", 'const call = /\\bresult\\(/;\nconst named = "helper";\n');
+  repo.git("add", "-A");
+  repo.git("commit", "-q", "-m", "seed the readers");
+  repo.git("checkout", "-q", "-b", "run");
+  const base = repo.git("rev-parse", "HEAD");
+  repo.git("checkout", "-q", "main");
+  put("src/a.ts", "export function outcome() {}\noutcome();\n");
+  repo.git("commit", "-q", "-am", "main renames result without its reader");
+  repo.git("checkout", "-q", "run");
+  const judge = async (head?: "HEAD") => {
+    const input = await readRenameDodgeRound(repo.dir, base, head);
+    return input && await renameDodgeRefusal(input);
+  };
+  const ownRename = `census-rename-dodge: helper → assist leaves an unchanged reader at test/reader.test.ts:2`;
+
+  assert.equal(await readRenameDodgeRound(repo.dir, "head-a"), undefined, "a symbolic base names no tree");
+  put("src/b.ts", helper.replace("lonely", "alone"));
+  assert.ok(await readRenameDodgeRound(repo.dir, base), "control: the unread rename is a pair");
+  assert.equal(await judge(), undefined, "a rename no reader spells lands");
+  repo.git("checkout", "-q", "--", "src/b.ts");
+
+  repo.git("merge", "-q", "--no-commit", "--no-ff", "main");
+  assert.equal(await judge(), undefined, "main's rename in a pending merge is not the round's");
+  repo.git("commit", "-q", "-m", "merge main");
+  assert.equal(await judge("HEAD"), undefined, "main's rename in a committed merge is not the round's");
+
+  put("src/b.ts", helper.replaceAll("helper", "assist"));
+  assert.equal(await judge(), ownRename, "the round's own rename beside the merge is refused");
+  repo.git("commit", "-q", "-am", "rename the helper");
+  assert.equal(await judge("HEAD"), ownRename, "and refused once committed");
 });

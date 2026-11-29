@@ -5,15 +5,17 @@ type RenamePair = { old: string; next: string };
 
 const STRING_LITERAL = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g;
 const SOURCE_TOKEN = new RegExp(`${STRING_LITERAL.source}|//[^\\n]*|/\\*[\\s\\S]*?\\*/|[A-Za-z_$][\\w$]*|\\s+|[^\\w\\s]`, "g");
-const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+const WORD = /^[A-Za-z_$][\w$]*$/;
 
+/** A diff line's code: a comment line is empty, and a trailing comment or a whitespace run is not the edit. */
 function codeOf(line: string): string {
   if (/^\s*(?:\/\/|\/\*|\*)/.test(line)) return "";
   return (line.match(SOURCE_TOKEN) ?? []).filter((token) => !token.startsWith("//") && !token.startsWith("/*"))
     .map((token) => /^\s+$/.test(token) ? " " : token).join("").trim();
 }
 
-function repairHunks(repairDiff: string): Array<{ file?: string; removed: string[]; added: string[] }> {
+/** Each hunk's removed and added code lines, with the file its `diff --git` header names. */
+export function repairHunks(repairDiff: string, lineCode = codeOf): Array<{ file?: string; removed: string[]; added: string[] }> {
   const hunks: Array<{ file?: string; removed: string[]; added: string[] }> = [];
   let file: string | undefined, hunk: (typeof hunks)[number] | undefined;
   for (const line of repairDiff.split("\n")) {
@@ -23,10 +25,10 @@ function repairHunks(repairDiff: string): Array<{ file?: string; removed: string
       hunk = undefined;
       continue;
     }
-    const destination = /^\+\+\+ \"?b\/(.+?)\"?(?:\t.*)?$/.exec(line);
+    const destination = /^\+\+\+ "?b\/(.+?)"?(?:\t.*)?$/.exec(line);
     if (!hunk && destination) file = destination[1];
     if (line.startsWith("---") || line.startsWith("+++") || !/^[-+]/.test(line)) continue;
-    const code = codeOf(line.slice(1));
+    const code = lineCode(line.slice(1));
     if (!code) continue;
     if (!hunk) hunks.push(hunk = { file, removed: [], added: [] });
     (line.startsWith("-") ? hunk.removed : hunk.added).push(code);
@@ -59,23 +61,67 @@ function* scanSourceTokens(source: string): Generator<{ kind: SyntaxKind; text: 
   }
 }
 
-/** One identifier replacement, shared with gate-gardener's classifier. */
-export function pureIdentifierRename(before: string, after: string, allowRepeated = false): RenamePair | undefined {
-  const tokenize = (line: string) => allowRepeated
-    ? (line.match(SOURCE_TOKEN) ?? []).map((text) => ({ text, identifier: IDENTIFIER.test(text) }))
-    : Array.from(scanSourceTokens(line), ({ kind, text }) => ({ text, identifier: kind === SyntaxKind.Identifier }));
-  const oldTokens = tokenize(before), newTokens = tokenize(after);
+/** Type keywords: in a type position they name a type, not a binding (`: any` → `: Payload` is no rename). */
+const TYPE_KEYWORDS: ReadonlySet<SyntaxKind> = new Set([
+  SyntaxKind.AnyKeyword, SyntaxKind.BooleanKeyword, SyntaxKind.NeverKeyword, SyntaxKind.NumberKeyword, SyntaxKind.ObjectKeyword,
+  SyntaxKind.StringKeyword, SyntaxKind.SymbolKeyword, SyntaxKind.UndefinedKeyword, SyntaxKind.UnknownKeyword,
+  SyntaxKind.BigIntKeyword, SyntaxKind.IntrinsicKeyword,
+]);
+const TYPE_POSITION = /^(?::|<|\||&|keyof|extends|as|satisfies|is|readonly|unique|infer)$/;
+
+type NameToken = { text: string; name: "identifier" | "keyword" | false; typePosition: boolean };
+
+/**
+ * A line's tokens with whether each spells a name. Contextual keywords (`type`, `symbol`, `from`, `get`, `async`…) are
+ * legal binding names, so they count; reserved words (`return`, `throw`, `this`) never do. `wordTokens` is the gate
+ * gardener's own word split, kept as it classifies repairs.
+ */
+function nameTokens(line: string, wordTokens: boolean): NameToken[] {
+  if (wordTokens) {
+    return (line.match(SOURCE_TOKEN) ?? []).map((text): NameToken => ({ text, name: WORD.test(text) ? "identifier" : false, typePosition: false }));
+  }
+  const tokens: NameToken[] = [];
+  let previous = "";
+  for (const { kind, text } of scanSourceTokens(line)) {
+    const keyword = kind >= SyntaxKind.FirstContextualKeyword && kind <= SyntaxKind.LastContextualKeyword;
+    const name = text.includes("\\") ? false : kind === SyntaxKind.Identifier ? "identifier" : keyword ? "keyword" : false;
+    tokens.push({ text, name, typePosition: TYPE_KEYWORDS.has(kind) && TYPE_POSITION.test(previous) });
+    previous = text;
+  }
+  return tokens;
+}
+
+export interface IdentifierRenameOptions {
+  /** Every changed token may be the same OLD → NEW: a line that spells OLD more than once. */
+  repeated?: boolean;
+  /** Split lines with the gate gardener's word tokenizer rather than the TypeScript scanner. */
+  wordTokens?: boolean;
+}
+
+/**
+ * The single-identifier token rule gate-gardener.ts exports as `pureIdentifierRename`. Its body lives in this leaf
+ * module because fix.ts reaches it: an import of gate-gardener.ts from here joined it to the fix command's import
+ * cycle, which the affected-suite reach ratchet refuses.
+ *
+ * A pair is a rename when the lines tokenize to the same length and every token that differs is one name OLD replaced
+ * by one name NEXT. Swapping one keyword for another (`get` → `set`, `as` → `satisfies`) is syntax, and a type keyword
+ * in a type position replaced by a named type is a type change; neither is a rename.
+ */
+export function identifierRename(before: string, after: string, { repeated = false, wordTokens = false }: IdentifierRenameOptions = {}): RenamePair | undefined {
+  const oldTokens = nameTokens(before, wordTokens), newTokens = nameTokens(after, wordTokens);
   if (oldTokens.length !== newTokens.length) return undefined;
   const changed = oldTokens.flatMap((old, i) => old.text === newTokens[i]!.text ? [] : [{ old, next: newTokens[i]! }]);
   const first = changed[0];
-  if (first && (allowRepeated || changed.length === 1) && first.old.identifier && first.next.identifier &&
-      changed.every(({ old, next }) => old.text === first.old.text && next.text === first.next.text)) {
-    return { old: first.old.text, next: first.next.text };
-  }
-  return undefined;
+  if (!first || (!repeated && changed.length > 1)) return undefined;
+  const renamed = changed.every(({ old, next }) => old.text === first.old.text && next.text === first.next.text &&
+    old.name !== false && next.name !== false && (old.name === "identifier" || next.name === "identifier") &&
+    !old.typePosition && !next.typePosition);
+  return renamed ? { old: first.old.text, next: first.next.text } : undefined;
 }
 
 export const CENSUS_RENAME_DODGE = "census-rename-dodge:";
+
+const pairKey = ({ old, next }: RenamePair): string => `${old}\u0000${next}`;
 
 export function renamePairs(diff: string): RenamePair[] {
   const pairs = new Map<string, RenamePair>();
@@ -90,10 +136,11 @@ export function renamePairs(diff: string): RenamePair[] {
     });
     for (const before of replaced) {
       let pair: RenamePair | undefined;
-      const at = unmatched.findIndex((after) => (pair = pureIdentifierRename(before, after)) !== undefined);
+      // A round's line may spell OLD twice — `(deps.OLD ?? OLD)(x)` — and renaming both is still one rename.
+      const at = unmatched.findIndex((after) => (pair = identifierRename(before, after, { repeated: true })) !== undefined);
       if (!pair) continue;
       unmatched.splice(at, 1);
-      pairs.set(`${pair.old}:${pair.next}`, pair);
+      pairs.set(pairKey(pair), pair);
     }
   }
   return [...pairs.values()];
@@ -110,13 +157,27 @@ const LITERAL_KINDS = new Set([
   SyntaxKind.RegularExpressionLiteral, SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral,
   SyntaxKind.TemplateHead, SyntaxKind.TemplateMiddle, SyntaxKind.TemplateTail,
 ]);
+const NAME_CHAR = /[\p{ID_Continue}$\u200c\u200d]/u;
+
+/**
+ * Whether `old` at `at` in a literal's text is that whole name: no name character on either side, except a backslash
+ * escape such as `\b` before it, which a regex or a regex source string spells ahead of the name.
+ */
+function wholeNameAt(text: string, at: number, old: string): boolean {
+  const before = text[at - 1], after = text[at + old.length];
+  const starts = before === undefined || !NAME_CHAR.test(before) || (text[at - 2] === "\\" && /[A-Za-z]/.test(before));
+  return starts && (after === undefined || !NAME_CHAR.test(after));
+}
 
 function literalLines(source: string, old: string): number[] {
   const lines = new Set<number>();
   for (const { kind, text, start } of scanSourceTokens(source)) {
     if (!LITERAL_KINDS.has(kind)) continue;
-    const offset = text.indexOf(old);
-    if (offset !== -1) lines.add(source.slice(0, start + offset).split(/\r\n|[\n\r\u2028\u2029]/).length);
+    for (let offset = text.indexOf(old); offset !== -1; offset = text.indexOf(old, offset + 1)) {
+      if (!wholeNameAt(text, offset, old)) continue;
+      lines.add(source.slice(0, start + offset).split(/\r\n|[\n\r\u2028\u2029]/).length);
+      break;
+    }
   }
   return [...lines];
 }
@@ -139,22 +200,62 @@ export async function renameDodgeRefusal({ pairs, changedPaths, readFile, listRe
   return refusals.length === 0 ? undefined : `${CENSUS_RENAME_DODGE} ${refusals.join("; ")}`;
 }
 
+/**
+ * The extended regex `git grep` prefilters readers with: `old` as a whole name on a line, or after a backslash escape.
+ * It is never narrower than {@link wholeNameAt}, so a short name reads only the files that may spell it whole.
+ */
+function wholeNamePattern(old: string): string {
+  return `(^|[^A-Za-z0-9_$]|\\\\[A-Za-z])${old.replace(/[\\^$.|?*+()[\]{}]/g, "\\$&")}($|[^A-Za-z0-9_$])`;
+}
+
+type Git = (args: string[], input?: string) => Promise<string>;
+const DIFF = ["diff", "--color=never", "--src-prefix=a/", "--dst-prefix=b/"];
+
+/** The commit `rev` names, or undefined when it names none: `cat-file` reports a missing name and still exits 0. */
+async function commitAt(git: Git, rev: string): Promise<string | undefined> {
+  const answer = /^([0-9a-f]{40}|[0-9a-f]{64}) commit$/m.exec(await git(["cat-file", "--batch-check=%(objectname) %(objecttype)"], `${rev}\n`));
+  return answer?.[1];
+}
+
+/**
+ * The renames a merged-in side made itself. A merge-conflict round starts its merge before the round's own start is
+ * read, and a worker may merge for itself, so a diff from that start also carries every rename main brought in. Each
+ * side is the pending MERGE_HEAD or another parent of a merge commit the round made; its renames are the diff from its
+ * merge base with the round's start.
+ */
+async function mergedInPairs(git: Git, base: string): Promise<Set<string>> {
+  const sides: string[] = [];
+  const pending = await commitAt(git, "MERGE_HEAD");
+  if (pending) sides.push(pending);
+  for (const line of (await git(["rev-list", "--merges", "--parents", `${base}..HEAD`])).split("\n")) {
+    sides.push(...line.trim().split(/\s+/).slice(2));
+  }
+  const keys = new Set<string>();
+  for (const side of new Set(sides.filter(Boolean))) {
+    for (const pair of renamePairs(await git([...DIFF, `${base}...${side}`, "--", "src/", "scripts/"]))) keys.add(pairKey(pair));
+  }
+  return keys;
+}
+
 export async function readRenameDodgeRound(worktree: string, base: string, head?: "HEAD"): Promise<RenameDodgeInput | undefined> {
   // `roundStartSha` is captured from `rev-parse HEAD` in production. Some older rung fixtures
   // supply symbolic labels (for example `head-a`) instead; they cannot name a tree to diff.
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(base)) return undefined;
-  const git = (args: string[]) => hostWorktreeGitAsync(worktree, args, { maxBuffer: 1 << 26 });
+  const git: Git = (args, input) => hostWorktreeGitAsync(worktree, args, { maxBuffer: 1 << 26, ...(input === undefined ? {} : { input }) });
   const revision = head === undefined ? [base] : [base, head];
   let diff: string;
   try {
-    diff = await git(["diff", "--color=never", "--src-prefix=a/", "--dst-prefix=b/", ...revision, "--", "src/", "scripts/"]);
+    diff = await git([...DIFF, ...revision, "--", "src/", "scripts/"]);
   } catch (error) {
     // A worktree that became unreadable during a worker run is handled by the existing scope and
     // push guards. This check has no tree to inspect in that case.
     if (error instanceof WorktreePointerRefusedError) return undefined;
     throw error;
   }
-  const pairs = renamePairs(diff);
+  let pairs = renamePairs(diff);
+  if (pairs.length === 0) return undefined;
+  const merged = await mergedInPairs(git, base);
+  pairs = pairs.filter((pair) => !merged.has(pairKey(pair)));
   if (pairs.length === 0) return undefined;
   const changedPaths = new Set((await git(["diff", "--name-only", "--no-renames", "-z", ...revision, "--", "test/", "scripts/"])).split("\0"));
   return {
@@ -162,7 +263,7 @@ export async function readRenameDodgeRound(worktree: string, base: string, head?
     changedPaths,
     async listReaders(old) {
       try {
-        const matches = await git(["grep", "-F", "-l", "-I", "-z", "-e", old, ...(head ? [head] : []), "--", "test/", "scripts/"]);
+        const matches = await git(["grep", "-E", "-l", "-I", "-z", "-e", wholeNamePattern(old), ...(head ? [head] : []), "--", "test/", "scripts/"]);
         return matches.split("\0").filter(Boolean).map((path) => head ? path.slice(head.length + 1) : path);
       } catch (error) {
         if ((error as { code?: unknown }).code === 1) return [];

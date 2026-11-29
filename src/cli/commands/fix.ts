@@ -5529,13 +5529,16 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
       releaseRoundClaim();
     };
-    const refuseRename = (reason: string): void => {
-      // The next strike must still see a refused worker-owned commit in its diff.
+    // Later rounds diff from this start, so a refused worker-owned commit stays in view after any hand-off remedy.
+    const holdRenameRefusal = (reason: string): void => {
       renameDodgeBaseSha ??= roundStartSha;
       harnessCommitRefusalReason = reason;
       harnessCommitRefused = true;
-      strikes = attempt;
       logCommitRefusal();
+    };
+    const refuseRename = (reason: string): void => {
+      holdRenameRefusal(reason);
+      strikes = attempt;
       logFixDone(undefined, "commit_refused");
     };
     const logPushedRoundDone = (landing: FixRoundLanding, waitsNext: boolean): void => { // W1-T9618: only a landed round is FIXED; one that did not land spends no strike
@@ -5654,6 +5657,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       refuseRename(renameRefusal);
       continue;
     }
+    if (renameRefusal) holdRenameRefusal(renameRefusal);
     if (fixAction.kind === "verify-base") {
       const files = baseReproductionFiles(priorCiFailures ?? []);
       let verified = false;
