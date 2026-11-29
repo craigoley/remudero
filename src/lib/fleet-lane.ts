@@ -350,7 +350,28 @@ export type DecisionStore = Record<string, {
   ts: string;
   handoff?: "pending";
   unrecorded?: { sha?: string; count: number };
+  /** 2026-11-29: a fingerprint of the draft this `file` decision handed over; absent on decisions made before it. */
+  draft?: string;
+  /** 2026-11-29: how many hand-offs in a row the approve step refused, and the draft the last of them handed over.
+   *  Cleared by an approval. */
+  refused?: { count: number; draft?: string };
 }>;
+
+/** 2026-11-29: the outcome rows that mean the approve step looked at the finding and would not file it. Retrying the same
+ *  draft meets the same check: from 11-15 to 11-29, 753 of 932 file decisions ended in one, and from 11-26 repeats took
+ *  nearly every slot, so almost nothing was filed for the first time. */
+const REFUSAL_OUTCOME_STEPS: ReadonlySet<string> = new Set(["ratify.approve_refused", "approve.error"]);
+
+/** 2026-11-29: how long a finding refused `count` times in a row waits before the lane files the same draft again: a day,
+ *  then 2, 4, 8 and at most 16. A changed draft waits only the ordinary day. */
+export function refusedHoldMs(count: number): number {
+  return DAY_MS * 2 ** (Math.min(Math.max(count, 1), 5) - 1);
+}
+
+/** 2026-11-29: the fingerprint a decision records for the draft it handed over, so a later pass can tell a new draft. */
+export function draftFingerprint(draft: unknown): string | undefined {
+  return draft === undefined ? undefined : createHash("sha256").update(JSON.stringify(draft)).digest("hex").slice(0, 16);
+}
 
 /** Every decision the lane has made. An unreadable store THROWS: read as empty, every finding would
  *  be decided again — the defect this store replaces — so the pass fails loudly instead. */
@@ -375,13 +396,16 @@ function readRawStore(stateDir: string): Record<string, unknown> {
   return raw === undefined ? {} : (JSON.parse(raw) as Record<string, unknown>);
 }
 
-function decide(deps: FleetLaneDeps<number | Promise<number>>, store: DecisionStore, proposalId: string, decision: FleetLaneDecision, extra: Record<string, unknown> = {}): void {
+function decide(deps: FleetLaneDeps<number | Promise<number>>, store: DecisionStore, proposalId: string, decision: FleetLaneDecision, extra: Record<string, unknown> = {},
+  draftFingerprintOf?: (proposalId: string) => string | undefined): void {
   const reason = PLAIN_REASON[decision];
   if (machineTokens(reason).length > 0) throw new Error(`fleet-lane: reason for ${decision} is not plain`);
-  const unrecorded = store[proposalId]?.unrecorded;
+  const { unrecorded, refused } = store[proposalId] ?? {};
+  const draft = decision === "file" ? draftFingerprintOf?.(proposalId) : undefined;
   store[proposalId] = {
     decision, ts: (deps.clock ?? systemClock).iso(),
-    ...(decision === "file" ? { handoff: "pending" as const, ...(unrecorded ? { unrecorded } : {}) } : {}),
+    ...(decision === "file" ? { handoff: "pending" as const, ...(unrecorded ? { unrecorded } : {}), ...(draft ? { draft } : {}),
+      ...(refused ? { refused } : {}) } : {}),
   };
   writeAtomic(fleetLaneStorePath(deps.stateDir), JSON.stringify(store) + "\n");
   appendPanelLedger(deps.ledgerPath, "fleet_lane.decided", proposalId, ORIGIN, { decision, reason, ...extra });
@@ -395,6 +419,8 @@ export interface FleetLanePass {
   room: number;
   /** How old the classification this pass acted on was; absent when it carried no time. */
   classificationAgeMs?: number;
+  /** 2026-11-29: findings held back because the approve step refused the same draft; absent when none. */
+  heldRefused?: number;
 }
 
 /** W1-T9065: the rows that settle a hand-off, written by the approve child or its gateway. */
@@ -448,8 +474,12 @@ function* settleHandoffs(deps: FleetLaneDeps<number | Promise<number>>, store: D
   for (const [id, entry] of pending) {
     const mine = rows.filter((r) => r.task_id === id && typeof r.ts === "string" && r.ts >= entry.ts);
     const gateway = (name: string) => mine.filter((r) => r.step === name && r.verb === "approve").at(-1);
-    if (mine.some((r) => HANDOFF_OUTCOME_STEPS.has(String(r.step)))) {
-      store[id] = { decision: entry.decision, ts: entry.ts };
+    const outcome = mine.find((r) => HANDOFF_OUTCOME_STEPS.has(String(r.step)));
+    if (outcome) {
+      const refused = REFUSAL_OUTCOME_STEPS.has(String(outcome.step))
+        ? { refused: { count: (entry.refused?.count ?? 0) + 1, ...(entry.draft ? { draft: entry.draft } : {}) } }
+        : outcome.step === "ratify.approved" || !entry.refused ? {} : { refused: entry.refused };
+      store[id] = { decision: entry.decision, ts: entry.ts, ...(entry.draft ? { draft: entry.draft } : {}), ...refused };
       changed = true;
       continue;
     }
@@ -631,8 +661,19 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
     const at = reoffered.get(id);
     return at !== undefined && Date.parse(ts) < at;
   };
+  // 2026-11-29: a finding the approve step refused waits longer each time, unless its draft has changed since.
+  const fingerprintOf = (id: string) => draftFingerprint(drafts[id]);
+  const heldRefused = (id: string, d: DecisionStore[string]) => d.decision === "file" && d.handoff === undefined &&
+    d.refused !== undefined && d.refused.draft !== undefined && d.refused.draft === fingerprintOf(id) &&
+    now - Date.parse(d.ts) < refusedHoldMs(d.refused.count) && !staleDecision(id, d.ts);
+  const heldForRefusal = new Set<string>();
   const decidedIds = new Set(
-    Object.entries(store).filter(([id, d]) => d.decision === "merge" || (withinDay(d.ts) && !released.has(id) && !staleDecision(id, d.ts))).map(([id]) => id),
+    Object.entries(store).filter(([id, d]) => {
+      if (d.decision === "merge" || (withinDay(d.ts) && !released.has(id) && !staleDecision(id, d.ts))) return true;
+      if (!heldRefused(id, d)) return false;
+      heldForRefusal.add(id);
+      return true;
+    }).map(([id]) => id),
   );
   const open = proposals.filter(
     (p: Proposal) =>
@@ -665,7 +706,8 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
   merged.push(...restated.merged);
   survivors.splice(0, survivors.length, ...restated.survivors);
 
-  // FILE: drafted findings, oldest of the most common kind first, at the fleet's own pace.
+  // FILE: drafted findings, oldest of the most common kind first, at the fleet's own pace. 2026-11-29: a finding the
+  // approve step has never refused goes before one it has, so a retry never takes a slot a first filing could use.
   const filedToday = Object.entries(store).filter(([id, d]) => d.decision === "file" && withinDay(d.ts) && !unrecorded(id)).length;
   const room = Math.max(0, (yield* step(() => deps.mergedLastDay())) - filedToday);
   const kindCount = new Map<string, number>();
@@ -673,15 +715,18 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
   const drafted = survivors
     .map((p, order) => ({ p, order }))
     .filter(({ p }) => states[p.id] === "ready" && drafts[p.id] !== undefined)
-    .sort((a, b) => (kindCount.get(inboxKind(b.p.id)) ?? 0) - (kindCount.get(inboxKind(a.p.id)) ?? 0) || a.order - b.order)
+    .sort((a, b) => (store[a.p.id]?.refused?.count ?? 0) - (store[b.p.id]?.refused?.count ?? 0) ||
+      (kindCount.get(inboxKind(b.p.id)) ?? 0) - (kindCount.get(inboxKind(a.p.id)) ?? 0) || a.order - b.order)
     .map(({ p }) => p);
   const filed: string[] = [];
   for (const p of drafted.slice(0, Math.min(room, 1))) {
-    decide(deps, store, p.id, "file");
+    const refusedBefore = store[p.id]?.refused?.count;
+    decide(deps, store, p.id, "file", refusedBefore ? { refused_before: refusedBefore } : {}, fingerprintOf);
     deps.approve(p.id);
     filed.push(p.id);
   }
-  return { filed, merged, room: room - filed.length, ...age, ...(whyMeObservation ? { whyMeObservation } : {}) };
+  return { filed, merged, room: room - filed.length, ...age, ...(whyMeObservation ? { whyMeObservation } : {}),
+    ...(heldForRefusal.size > 0 ? { heldRefused: heldForRefusal.size } : {}) };
 }
 
 /** The latest fleet-lane decision per finding, for `GET /v1/inbox`'s fleet list: the lane's own store
@@ -709,7 +754,8 @@ export function startFleetLane(
   let running = false;
   const report = (result: FleetLanePass) => {
     if (result.filed.length + result.merged.length > 0) {
-      log("fleet_lane.pass", { filed: result.filed.length, merged: result.merged.length, room: result.room, classificationAgeMs: result.classificationAgeMs });
+      log("fleet_lane.pass", { filed: result.filed.length, merged: result.merged.length, room: result.room, classificationAgeMs: result.classificationAgeMs,
+        ...(result.heldRefused ? { held_refused: result.heldRefused } : {}) });
     }
   };
   const failed = (e: unknown) => log("fleet_lane.failed", { error: String((e as Error)?.message ?? e) });

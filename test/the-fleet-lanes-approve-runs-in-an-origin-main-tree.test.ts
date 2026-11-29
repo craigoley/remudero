@@ -15,10 +15,11 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
+import { fixedClock } from "../src/lib/clock.js";
 import { checkCliFreshness, type SelfSyncResult } from "../src/lib/self-sync.js";
 import { loadPlan } from "../src/lib/plan.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
-import { fleetLaneStorePath, readFleetLaneStore, triageFleetLane, triageFleetLaneAsync, writeClassificationSnapshot, type DecisionStore, type FleetLaneDeps } from "../src/lib/fleet-lane.js";
+import { draftFingerprint, fleetLaneStorePath, readFleetLaneStore, refusedHoldMs, triageFleetLane, triageFleetLaneAsync, writeClassificationSnapshot, type DecisionStore, type FleetLaneDeps } from "../src/lib/fleet-lane.js";
 import { ratifyCliGateway } from "../src/lib/panel-graph.js";
 import { buildFreshTreeReviewRunner, fleetRatifyGateway, freshOriginMainTreeRunner, main, selfSyncRefusalSink, type FreshTreeTools } from "../src/run-task.js";
 import { hostWorktreeGit } from "#src/lib/worktree-git.js";
@@ -255,7 +256,8 @@ test("W1-T9065: a hand-off with an outcome row, or one still running, keeps its 
   }));
   assert.deepEqual(pass.filed, []);
   const store = readFleetLaneStore(lane.stateDir);
-  assert.deepEqual(store["P-out"], { decision: "file", ts }, "an outcome row settles it and clears the failure memory");
+  assert.deepEqual(store["P-out"], { decision: "file", ts, refused: { count: 1 } },
+    "an outcome row settles it, clears the failure memory, and a refusal is remembered");
   for (const id of ["P-running", "P-live-pid"]) assert.equal(store[id]!.handoff, "pending", `${id} is still running`);
   assert.deepEqual(lane.rows().filter((r) => r.step === "fleet_lane.approve_unrecorded").map((r) => r.task_id).sort(), ["P-dead-pid", "P-lost"]);
   assert.deepEqual(store["P-dead-pid"]!.unrecorded, { sha: SHA_A, count: 2 });
@@ -460,4 +462,57 @@ test("a reviewer tree's stable path held by a directory its clone does not regis
   assert.equal(spawnedIn.length, 1);
   assert.notEqual(spawnedIn[0], stable);
   assert.equal(hostWorktreeGit(spawnedIn[0]!, ["rev-parse", "HEAD"]).trim(), sha);
+});
+
+// ── 2026-11-29: a refused finding waits longer before the lane files the same draft again ─────────
+
+test("2026-11-29: a finding the approve step refused waits a day, then two, and a changed draft waits only the day", () => {
+  const MIN = 60_000, DAY = 24 * 60 * MIN;
+  const t0 = Date.now() - 20 * DAY;
+  const lane = laneState([ID]);
+  const at = (ms: number) => lane.deps({ clock: fixedClock(t0 + ms) });
+  const row = (ms: number, step: string, extra: Record<string, unknown> = {}) =>
+    writeFileSync(lane.ledgerPath, JSON.stringify({ ts: new Date(t0 + ms).toISOString(), run_id: "R", task_id: ID, step, ...extra }) + "\n", { flag: "a" });
+  const store = () => readFleetLaneStore(lane.stateDir)[ID]!;
+
+  assert.deepEqual(triageFleetLane(at(0)).filed, [ID], "positive control: a ready draft is filed");
+  const filedDraft = store().draft;
+  assert.ok(filedDraft, "the decision records which draft it handed over");
+  row(MIN, "ratify.approve_refused", { reason: "a duplicate of an existing task" });
+  assert.deepEqual(triageFleetLane(at(2 * MIN)).filed, []);
+  assert.deepEqual(store().refused, { count: 1, draft: filedDraft }, "the refusal is remembered with its draft");
+
+  assert.deepEqual(triageFleetLane(at(DAY + MIN)).filed, [ID], "one refusal waits the ordinary day");
+  assert.equal(lane.rows().filter(r => r.step === "fleet_lane.decided").at(-1)!.refused_before, 1);
+  row(DAY + 2 * MIN, "approve.error", { error: "plan-PR preflight refused the approve push" });
+  assert.deepEqual(triageFleetLane(at(DAY + 3 * MIN)).filed, []);
+  const held = triageFleetLane(at(2 * DAY + 3 * MIN));
+  assert.deepEqual(held.filed, [], "the second refusal of the same draft waits two days, not one");
+  assert.equal(held.heldRefused, 1);
+  assert.deepEqual(store().refused, { count: 2, draft: filedDraft });
+  assert.deepEqual(triageFleetLane(at(3 * DAY + 2 * MIN)).filed, [ID], "and is filed again once they pass");
+
+  row(3 * DAY + 3 * MIN, "ratify.approve_refused", { reason: "a duplicate of an existing task" });
+  assert.deepEqual(triageFleetLane(at(3 * DAY + 4 * MIN)).filed, []);
+  assert.equal(store().refused!.count, 3, "the third refusal would wait four days");
+  writeFileSync(join(lane.stateDir, "inbox-drafts.json"), JSON.stringify({ [ID]: { proposalId: ID, fragmentYaml: "- id: NEW-1", stampLine: "", anchorFingerprint: "" } }));
+  assert.deepEqual(triageFleetLane(at(4 * DAY + 3 * MIN)).filed, [ID], "a changed draft waits only the ordinary day");
+  row(4 * DAY + 4 * MIN, "ratify.approved");
+  triageFleetLane(at(4 * DAY + 5 * MIN));
+  assert.equal(store().refused, undefined, "an approval clears the refusal memory");
+  assert.deepEqual([refusedHoldMs(1), refusedHoldMs(3), refusedHoldMs(9)], [DAY, 4 * DAY, 16 * DAY], "the wait doubles to at most 16 days");
+});
+
+test("2026-11-29: a finding never refused is filed before a refused one whose wait has passed", () => {
+  const refused = "adoption:symbol-no-caller:src/lib/a.ts:x";
+  const fresh = "adoption:symbol-no-caller:src/lib/b.ts:y";
+  const lane = laneState([refused, fresh]);
+  const draft = draftFingerprint(JSON.parse(readFileSync(join(lane.stateDir, "inbox-drafts.json"), "utf8"))[refused]);
+  writeFileSync(fleetLaneStorePath(lane.stateDir), JSON.stringify({
+    [refused]: { decision: "file", ts: new Date(Date.now() - 3 * 24 * 60 * 60_000).toISOString(), draft, refused: { count: 1, draft } },
+  }));
+  assert.deepEqual(triageFleetLane(lane.deps({ mergedLastDay: () => 1 })).filed, [fresh],
+    "the one slot goes to the first filing, though the refused finding comes first in the registry");
+  lane.write("ratify.approved", fresh);
+  assert.deepEqual(triageFleetLane(lane.deps({ mergedLastDay: () => 2 })).filed, [refused], "the retry takes the next slot");
 });
