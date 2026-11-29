@@ -366,7 +366,7 @@ audit_append() {
   printf '%s uid=%s dry_run=%s pid=%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$RUN_UID" "$DRY_RUN" "$$" "$*" \
     >> "$AUDIT_LOG" 2>/dev/null
 }
-SUMMARY_KEYS=(); SUMMARY_FREED=(); SUMMARY_KEPT=(); SUMMARY_REFUSED=(); SUMMARY_UNKNOWN=()
+SUMMARY_KEYS=(); SUMMARY_FREED=(); SUMMARY_KEPT=(); SUMMARY_REFUSED=(); SUMMARY_UNKNOWN=(); SUMMARY_FREED_UNKNOWN=()
 SUMMARY_PATHS=(); SUMMARY_PATH_KEYS=(); SUMMARY_COUNT=0
 RECLAIM_PATHS=(); RECLAIM_CLASSES=(); RECLAIM_BYTES=(); RECLAIM_KINDS=()
 summary_index() {
@@ -383,6 +383,7 @@ summary_index() {
   SUMMARY_KEPT[SUMMARY_INDEX]=0
   SUMMARY_REFUSED[SUMMARY_INDEX]=0
   SUMMARY_UNKNOWN[SUMMARY_INDEX]=0
+  SUMMARY_FREED_UNKNOWN[SUMMARY_INDEX]=0
   SUMMARY_COUNT=$(( SUMMARY_COUNT + 1 ))
 }
 summary_decision() {
@@ -418,30 +419,16 @@ retention_window() {
 fmt_minutes() { if [ $(( $1 % 60 )) = 0 ]; then printf '%s h' "$(( $1 / 60 ))"; else printf '%s min' "$1"; fi; }
 
 TALLY_KEYS=(); TALLY_BYTES=(); TALLY_COUNT=(); TALLY_N=0
-du_bytes() { du -sk -- "$1" 2>/dev/null | awk 'NR == 1 { print $1 * 1024 }'; }
-# A dry run keeps the filesystem intact, so later decisions can discover a path an earlier decision
-# would already have removed. Keep the original decision logs and count the covered bytes only once.
+du_bytes() { du -sk -- "$1" 2>/dev/null | awk 'NR == 1 && $1 ~ /^[0-9]+$/ { printf "%.0f", $1 * 1024 }'; }
 summary_reclaim() {
-  local class="$1" bytes="$2" path="$3" kind="$4" i prior
-  local index
-  summary_index "$class"; index="$SUMMARY_INDEX"
-  if [ -n "$path" ]; then
-    if [ "$DRY_RUN" = 1 ]; then
-      for i in "${!RECLAIM_PATHS[@]}"; do
-        prior="${RECLAIM_PATHS[$i]}"
-        [ -n "$prior" ] || continue
-        if [ "$prior" = "$path" ] && [ "$kind" = "${RECLAIM_KINDS[$i]}" ]; then return; fi
-        if [ "${RECLAIM_KINDS[$i]}" = whole ] && [[ "$path" == "$prior" || "$path" == "$prior/"* ]]; then return; fi
-        if [ "$kind" = whole ] && [[ "$prior" == "$path" || "$prior" == "$path/"* ]]; then
-          SUMMARY_FREED[RECLAIM_CLASSES[i]]=$(( SUMMARY_FREED[RECLAIM_CLASSES[i]] - RECLAIM_BYTES[i] ))
-          RECLAIM_PATHS[i]=""
-        fi
-      done
-    fi
-    RECLAIM_PATHS+=("$path"); RECLAIM_CLASSES+=("$index")
-    RECLAIM_BYTES+=("$bytes"); RECLAIM_KINDS+=("$kind")
+  local class="$1" bytes="$2" path="$3" kind="$4"
+  summary_index "$class"
+  if [ -z "$path" ]; then
+    SUMMARY_FREED[SUMMARY_INDEX]=$(( SUMMARY_FREED[SUMMARY_INDEX] + bytes ))
+    return
   fi
-  SUMMARY_FREED[index]=$(( SUMMARY_FREED[index] + bytes ))
+  RECLAIM_PATHS+=("$path"); RECLAIM_CLASSES+=("$SUMMARY_INDEX")
+  RECLAIM_BYTES+=("$bytes"); RECLAIM_KINDS+=("$kind")
 }
 tally() {
   local key="$1" bytes="${2:-0}" i=0
@@ -465,55 +452,81 @@ print_tallies() {
   done
 }
 
-# Bound the extra walk and surface kept sizes that were unreadable or unmeasured.
+# Terminate the path key with / so each subtree is contiguous, even beside e.g. dir-old.
+# Escape the field separator and its escape character. The index retains the original path.
+summary_sort_row() {
+  local path="${1%/}"
+  path="${path//%/%25}"
+  path="${path//$'\t'/%09}"
+  printf '%s/\t%s\t%012d\0' "$path" "$2" "$3"
+}
+summary_rows() {
+  local i order
+  for i in "${!RECLAIM_PATHS[@]}"; do
+    order=partial
+    [ "${RECLAIM_KINDS[$i]}" != whole ] || order=entire
+    summary_sort_row "${RECLAIM_PATHS[$i]}" "$order" "$i"
+  done
+  for i in "${!SUMMARY_PATHS[@]}"; do
+    summary_sort_row "${SUMMARY_PATHS[$i]}" retained "$i"
+  done
+}
+# Dry runs can see a path again after projecting its removal. Visit parents before descendants
+# and whole removals before partial ones. One sort replaces scans of all earlier decisions.
 print_class_summary() {
-  local i row path bytes kept mode=live deadline=$(( SECONDS + 5 )) j covered reclaimed pruned_path
-  local -a kept_paths=() kept_path_keys=()
+  local i row key kind index bytes kept freed mode=live deadline=$(( SECONDS + 5 ))
+  local whole="" partial="" partial_bytes=0 class deduction
+  local -a kept_roots=() kept_remaining=()
   [ "$DRY_RUN" != 1 ] || mode=dry-run
   while IFS= read -r -d '' row; do
-    i="${row%%$'\t'*}"; path="${row#*$'\t'}"
-    reclaimed=0
-    for j in "${!RECLAIM_PATHS[@]}"; do
-      pruned_path="${RECLAIM_PATHS[$j]}"
-      [ -n "$pruned_path" ] && [ "${RECLAIM_KINDS[$j]}" = whole ] || continue
-      if [[ "$path" == "$pruned_path" || "$path" == "$pruned_path/"* ]]; then
-        reclaimed=1; break
+    key="${row%%$'\t'*}"; row="${row#*$'\t'}"
+    kind="${row%%$'\t'*}"; index=$(( 10#${row#*$'\t'} ))
+    if [ "$kind" = retained ]; then
+      [ -z "$whole" ] || [[ "$key" != "$whole"* ]] || continue
+      i="${SUMMARY_PATH_KEYS[$index]}"
+      if [ -n "${kept_roots[$i]:-}" ] && [[ "$key" == "${kept_roots[$i]}"* ]]; then continue; fi
+      kept_roots[i]="$key"; kept_remaining[i]=0
+      bytes=""
+      if [ "$SECONDS" -lt "$deadline" ]; then
+        bytes="$(timeout -k 1s 1s du -skx -- "${SUMMARY_PATHS[$index]}" 2>/dev/null | awk 'NR == 1 && $1 ~ /^[0-9]+$/ { printf "%.0f", $1 * 1024 }')" || bytes=""
       fi
-    done
-    [ "$reclaimed" = 0 ] || continue
-    covered=0
-    for (( j=0; j<${#kept_paths[@]}; j++ )); do
-      if [ "${kept_path_keys[$j]}" = "$i" ] && [[ "$path" == "${kept_paths[$j]}"/* ]]; then
-        covered=1; break
+      if [ -z "$bytes" ]; then
+        SUMMARY_UNKNOWN[i]=$(( SUMMARY_UNKNOWN[i] + 1 ))
+      else
+        [ "$DRY_RUN" != 1 ] || [ "$key" != "$partial" ] || bytes=$(( bytes - partial_bytes ))
+        kept_remaining[i]=$(( bytes > 0 ? bytes : 0 ))
+        SUMMARY_KEPT[i]=$(( SUMMARY_KEPT[i] + kept_remaining[i] ))
       fi
-    done
-    [ "$covered" = 0 ] || continue
-    kept_paths+=("$path"); kept_path_keys+=("$i")
-    bytes=""
-    if [ "$SECONDS" -lt "$deadline" ]; then
-      bytes="$(timeout -k 1s 1s du -skx -- "$path" 2>/dev/null | awk 'NR == 1 && $1 ~ /^[0-9]+$/ { printf "%.0f", $1 * 1024 }')" || bytes=""
+      continue
     fi
-    if [ -n "$bytes" ]; then
-      if [ "$DRY_RUN" = 1 ]; then
-        for j in "${!RECLAIM_PATHS[@]}"; do
-          pruned_path="${RECLAIM_PATHS[$j]}"
-          if [[ "$pruned_path" == "$path" || "$pruned_path" == "$path/"* ]]; then
-            bytes=$(( bytes - RECLAIM_BYTES[j] ))
-          fi
-        done
-      fi
-      [ "$bytes" -ge 0 ] || bytes=0
-      SUMMARY_KEPT[i]=$(( SUMMARY_KEPT[i] + bytes ))
-    else SUMMARY_UNKNOWN[i]=$(( SUMMARY_UNKNOWN[i] + 1 )); fi
-  done < <(
-    for i in "${!SUMMARY_PATHS[@]}"; do
-      printf '%s\t%s\0' "${SUMMARY_PATH_KEYS[$i]}" "${SUMMARY_PATHS[$i]}"
-    done | sort -zu
-  )
+
+    if [ "$DRY_RUN" = 1 ]; then
+      [ -z "$whole" ] || [[ "$key" != "$whole"* ]] || continue
+      [ "$kind" != partial ] || [ "$key" != "$partial" ] || continue
+    fi
+    if [ "$kind" = entire ] && { [ -z "$whole" ] || [[ "$key" != "$whole"* ]]; }; then whole="$key"; fi
+    i="${RECLAIM_CLASSES[$index]}"; bytes="${RECLAIM_BYTES[$index]}"
+    if [ "$bytes" = unknown ]; then
+      SUMMARY_FREED_UNKNOWN[i]=$(( SUMMARY_FREED_UNKNOWN[i] + 1 ))
+      bytes=0
+    fi
+    SUMMARY_FREED[i]=$(( SUMMARY_FREED[i] + bytes ))
+    if [ "$DRY_RUN" = 1 ]; then
+      if [ "$kind" = partial ]; then partial="$key"; partial_bytes="$bytes"; fi
+      for class in "${!kept_roots[@]}"; do
+        if [[ "$key" == "${kept_roots[$class]}"* ]]; then
+          deduction=$(( bytes < kept_remaining[class] ? bytes : kept_remaining[class] ))
+          SUMMARY_KEPT[class]=$(( SUMMARY_KEPT[class] - deduction ))
+          kept_remaining[class]=$(( kept_remaining[class] - deduction ))
+        fi
+      done
+    fi
+  done < <(summary_rows | LC_ALL=C sort -z)
   for (( i=0; i<SUMMARY_COUNT; i++ )); do
-    kept="${SUMMARY_KEPT[$i]}"
+    kept="${SUMMARY_KEPT[$i]}"; freed="${SUMMARY_FREED[$i]}"
     [ "${SUMMARY_UNKNOWN[$i]}" = 0 ] || kept=unknown
-    log "SUMMARY class=${SUMMARY_KEYS[$i]} bytes_freed=${SUMMARY_FREED[$i]} bytes_kept=$kept refused=${SUMMARY_REFUSED[$i]} kept_bytes_observed=${SUMMARY_KEPT[$i]} kept_size_unknown=${SUMMARY_UNKNOWN[$i]} mode=$mode"
+    [ "${SUMMARY_FREED_UNKNOWN[$i]}" = 0 ] || freed=unknown
+    log "SUMMARY class=${SUMMARY_KEYS[$i]} bytes_freed=$freed bytes_kept=$kept refused=${SUMMARY_REFUSED[$i]} kept_bytes_observed=${SUMMARY_KEPT[$i]} kept_size_unknown=${SUMMARY_UNKNOWN[$i]} freed_bytes_observed=${SUMMARY_FREED[$i]} freed_size_unknown=${SUMMARY_FREED_UNKNOWN[$i]} mode=$mode"
   done
 }
 
@@ -1341,11 +1354,12 @@ SHADOWED_UNREACHED=""
 SHADOWED_GITDIR=""
 SHADOWED_GITWORKTREE=""
 sweep_shadowed_worktree_roots() {
-  local summary_class=sweep
+  local summary_class=sweep summary_path=""
   local root wt status translated original_gitfile original_backfile mapped_gitdir
   while IFS= read -r root; do
     root="${root%/}"
     [ -n "$root" ] && [ -d "$root" ] && [ ! -L "$root" ] || continue
+    summary_path="$root"
     container_reaches_root "$root"; status=$?
     case "$status" in
       0) log "KEEP $root: a running container reaches this worktree root"; continue ;;
@@ -1356,6 +1370,7 @@ sweep_shadowed_worktree_roots() {
     for wt in "$root"/* "$root"/.[!.]* "$root"/..?*; do
       [ -d "$wt" ] && [ ! -L "$wt" ] || continue
       { [ -e "$wt/.git" ] || [ -L "$wt/.git" ]; } || continue
+      summary_path="$wt"
       if is_protected_worktree "$wt"; then log "KEEP $wt: protected by janitor configuration"; continue; fi
       translated=""
       if ! rgit "$wt" rev-parse --absolute-git-dir >/dev/null 2>&1; then
@@ -1901,7 +1916,7 @@ keep_scratch_for_repo() {
       if ! is_idle "$tree" || is_open "$tree" || [ "$DOCKER_OK" != 1 ] || is_docker_mount "$tree"; then
         log "KEEP $tree: recent, active or unverified cache"; continue
       fi
-      bytes="$(du -sk -- "$tree" 2>/dev/null | awk '{print $1 * 1024}')"
+      bytes="$(du_bytes "$tree")"
       log "PRUNE $tree: ${bytes:-unknown} bytes, unit kept for $reason"
       if act rm -rf -- "$tree"; then
         PRUNED_COUNT=$((PRUNED_COUNT + 1)); PRUNED_BYTES=$((PRUNED_BYTES + ${bytes:-0}))
@@ -2312,6 +2327,7 @@ sweep_scratch_unit() {
     [ -n "$entry" ] || continue
     if ! archive_scratch_bundle "$entry"; then keep_scratch_for_repo "$p" "bundle could not be archived safely" "$entries"; return; fi
   done <<< "$bundles"
+  bytes="$(du_bytes "$p")"
   if [ "$DRY_RUN" != 1 ]; then
     snapshot_open; snapshot_docker
     if [ "$mount_policy" = regenerable-entry ]; then
@@ -2341,7 +2357,6 @@ sweep_scratch_unit() {
       fi
     fi
   done
-  bytes="$(du -sk -- "$p" 2>/dev/null | awk '{print $1 * 1024}')"
   log "REMOVE $p"
   [ "$DRY_RUN" = 1 ] && log "DRYRUN would reclaim ${bytes:-unknown} bytes from $p"
   act rm -rf -- "$p" && tally "sweep ${p%/*}" "$bytes"
@@ -2465,7 +2480,7 @@ sweep_nested_coverage() {
     esac
     if ! coverage_lock_free "$p"; then log "KEEP $p: $LOCK_REASON"; continue; fi
     if is_open "$p"; then log "KEEP $p: held open by a process"; continue; fi
-    bytes="$(du -sk -- "$p" 2>/dev/null | awk '{print $1 * 1024}')"
+    bytes="$(du_bytes "$p")"
     log "REMOVE $p: nested coverage scratch with no lock, ${bytes:-unknown} bytes"
     act rm -rf -- "$p" && tally "coverage $root" "$bytes"
   done < <(find "$root" -xdev -maxdepth 6 \( -name .git -o -name node_modules -o -name docker -o -name containerd \) -prune -o \
@@ -2982,7 +2997,7 @@ preserve_then_retire() {
 
 # ── dump housekeeping (the Mac rule, JANITOR.md). A resumable root (Codex sessions) is compressed to
 # `.zst`, which Codex resumes (it cannot resume `.gz`), and is never deleted from.
-DUMP_COMPRESSED=0; DUMP_EXPIRED=0
+DUMP_COMPRESSED=0; DUMP_EXPIRED=0; DUMP_ESTIMATE_DEADLINE=""
 dump_in_repo() {   # true when an ancestor of file $1, up to root $2, is a repository
   local d="${1%/*}" stop="$2"
   while :; do
@@ -2992,7 +3007,10 @@ dump_in_repo() {   # true when an ancestor of file $1, up to root $2, is a repos
   done
 }
 file_sig() { stat -c '%s %Y' -- "$1" 2>/dev/null || stat -f '%z %m' -- "$1" 2>/dev/null; }
-dump_pack() { if [ "$1" = zst ]; then zstd -q -3 -c -- "$2"; else gzip -6 -c -- "$2"; fi; }
+dump_pack() {
+  local ext="$1" path="$2"; shift 2
+  if [ "$ext" = zst ]; then "$@" zstd -q -3 -c -- "$path"; else "$@" gzip -6 -c -- "$path"; fi
+}
 dump_unpack() { if [ "$1" = zst ]; then zstd -q -dc -- "$2"; else gzip -dc -- "$2"; fi; }
 compress_dump() {   # compress_dump <file> <root> <gz|zst>
   local f="$1" root="$2" ext="$3" tmp="$1.$3.incoming" before after mode orig packed tool=gzip
@@ -3003,7 +3021,16 @@ compress_dump() {   # compress_dump <file> <root> <gz|zst>
   if ! command -v "$tool" >/dev/null 2>&1; then log "KEEP $f: $tool unavailable"; return; fi
   orig="$(wc -c < "$f" | tr -d ' ')"
   if [ "$DRY_RUN" = 1 ]; then
-    log "DRYRUN would: $tool $f (${orig} bytes; idle dump)"; tally "dumps-$tool $root" "$orig" "$f" partial; return
+    log "DRYRUN would: $tool $f (${orig} bytes; idle dump)"
+    # Stream an estimate without writing a copy. Bound both the per-file and pass-wide work.
+    if [ -z "$DUMP_ESTIMATE_DEADLINE" ]; then DUMP_ESTIMATE_DEADLINE=$(( SECONDS + 5 )); fi
+    if [ "$SECONDS" -lt "$DUMP_ESTIMATE_DEADLINE" ] &&
+      packed="$(dump_pack "$ext" "$f" timeout -k 1s 1s 2>/dev/null </dev/null | wc -c | tr -d ' ')"; then
+      tally "dumps-$tool $root" "$(( orig > packed ? orig - packed : 0 ))" "$f" partial
+    else
+      summary_reclaim "dumps-$tool" unknown "$f" partial
+    fi
+    return
   fi
   before="$(file_sig "$f")" || { log "KEEP $f: stat failed (unknown)"; return; }
   if ! dump_pack "$ext" "$f" > "$tmp" 2>/dev/null </dev/null || ! dump_unpack "$ext" "$tmp" 2>/dev/null </dev/null | cmp -s - "$f"; then

@@ -114,6 +114,9 @@ test("W1-T14891 a mounted worktree root is left alone", () => {
   assert.equal(existsSync(wt), true, out);
   assert.doesNotMatch(out, new RegExp(`REMOVE ${wt}[: ]`));
   assert.deepEqual(copies(r, wt), []);
+  const keptBytes = Number(execFileSync("du", ["-skx", "--", r.root], { encoding: "utf8" }).split("\t")[0]) * 1024;
+  assert.ok(keptBytes > 0);
+  assert.ok(out.includes("SUMMARY class=sweep bytes_freed=0 bytes_kept=" + keptBytes + " "), out);
 });
 
 test("W1-T14891 a mounted worktree root is left alone when the mount source is a bind alias", () => {

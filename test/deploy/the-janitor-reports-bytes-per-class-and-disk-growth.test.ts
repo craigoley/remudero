@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { age, fixture, repos, run, scratchDir } from "#test/helpers/host-cleanup-fixture.js";
+import { age, fixture, git, repos, run, scratchDir } from "#test/helpers/host-cleanup-fixture.js";
 
 function setup() {
   const fx = fixture();
@@ -81,6 +82,7 @@ test("W1-T14973 criterion 4: a report write refusal preserves the existing remov
 test("W1-T14973: nested kept paths in one class contribute bytes only once", () => {
   const { fx, env } = setup();
   const parent = scratchDir(fx, "rmd-parent", false);
+  const sibling = scratchDir(fx, "rmd-parent-old", false);
   const childRoot = join(parent, "nested-root");
   mkdirSync(childRoot);
   const child = join(childRoot, "rmd-child");
@@ -97,8 +99,9 @@ test("W1-T14973: nested kept paths in one class contribute bytes only once", () 
   const observed = Number(row!.match(/kept_bytes_observed=(\d+)/)?.[1]);
   const parentBytes = Number(execFileSync("du", ["-skx", "--", parent], { encoding: "utf8" }).split("\t")[0]) * 1024;
   const childBytes = Number(execFileSync("du", ["-skx", "--", child], { encoding: "utf8" }).split("\t")[0]) * 1024;
-  assert.equal(observed, parentBytes);
-  assert.ok(observed < parentBytes + childBytes, row);
+  const siblingBytes = stateAllocatedBytes(sibling);
+  assert.equal(observed, parentBytes + siblingBytes);
+  assert.ok(observed < parentBytes + siblingBytes + childBytes, row);
 });
 
 test("W1-T14973: interrupted preservation copies tally measured bytes in dry-run and live passes", () => {
@@ -352,5 +355,70 @@ test("W1-T14973: a dry scratch pass and a live pass agree when two scans reach t
   const expected = "SUMMARY class=sweep bytes_freed=" + bytes + " bytes_kept=0 refused=0 ";
   for (const result of [dry, live]) {
     assert.ok(result.stdout.split("\n").some(line => line.startsWith(expected)), result.stdout);
+  }
+});
+
+test("W1-T14973 criterion 1: measure a published scratch worktree before Git removes it", t => {
+  const { fx, env } = setup();
+  t.after(() => rmSync(fx.root, { recursive: true, force: true }));
+  const { main } = repos(fx);
+  const worktree = join(fx.scratch, "rmd-published");
+  writeFileSync(join(main, "payload"), Buffer.alloc(5 * 1024 * 1024, 0x61));
+  git(main, "add", "payload");
+  git(main, "commit", "-m", "Add published payload");
+  git(main, "push", "origin", "HEAD:main");
+  git(main, "worktree", "add", "--detach", worktree, "main");
+  age(worktree);
+  const expected = stateAllocatedBytes(worktree);
+  assert.ok(expected >= 5 * 1024 * 1024);
+  const result = run(fx, {
+    ...env,
+    RMD_CLEANUP_ONLY_TMP: "1",
+    RMD_CLEANUP_SCRATCH_ROOTS: fx.scratch,
+    RMD_CLEANUP_PUBLISHED_REMOTES: join(fx.root, "origin.git"),
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.includes("REMOVE " + worktree + " (linked worktree)"), result.stdout);
+  assert.equal(existsSync(worktree), false);
+  assert.ok(result.stdout.includes("SUMMARY class=sweep bytes_freed=" + expected + " bytes_kept=0 "), result.stdout);
+});
+
+test("W1-T14973 criterion 3: a dry compression summary uses the net space savings", t => {
+  const { fx, sample, env } = setup();
+  t.after(() => rmSync(fx.root, { recursive: true, force: true }));
+  const root = join(fx.root, "dumps");
+  const unit = join(root, "run");
+  mkdirSync(unit, { recursive: true });
+  const incompressible = join(unit, "random.log");
+  const compressible = join(unit, "repeated.log");
+  writeFileSync(incompressible, randomBytes(2 * 1024 * 1024));
+  writeFileSync(compressible, Buffer.alloc(2 * 1024 * 1024, 0x42));
+  age(unit);
+  const config = {
+    ...env,
+    RMD_CLEANUP_DUMP_ROOTS: root,
+    RMD_CLEANUP_DUMP_RESUMABLE_ROOTS: "",
+    RMD_CLEANUP_DUMP_MIN_MB: "1",
+    RMD_CLEANUP_PRESERVE_ROOTS: "",
+    RMD_CLEANUP_RETAIN_ROOTS: "",
+    RMD_CLEANUP_STATE_DISK: join(fx.root, "unused-state"),
+    RMD_CLEANUP_AGENT_SCRATCH: "",
+  };
+  const dry = run(fx, { ...config, DRY_RUN: "1" });
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.ok(dry.stdout.includes("DRYRUN would: gzip " + incompressible), dry.stdout);
+  assert.ok(dry.stdout.includes("DRYRUN would: gzip " + compressible), dry.stdout);
+  for (const path of [incompressible, compressible]) {
+    assert.equal(existsSync(path), true);
+    assert.equal(existsSync(path + ".gz"), false);
+    assert.equal(existsSync(path + ".gz.incoming"), false);
+  }
+  assert.equal(existsSync(sample), false);
+  const live = run(fx, config);
+  assert.equal(live.status, 0, live.stderr);
+  assert.ok(statSync(incompressible + ".gz").size > 2 * 1024 * 1024);
+  const expected = 2 * 1024 * 1024 - statSync(compressible + ".gz").size;
+  for (const result of [dry, live]) {
+    assert.ok(result.stdout.includes("SUMMARY class=dumps bytes_freed=" + expected + " bytes_kept=0 "), result.stdout);
   }
 });
