@@ -127,20 +127,125 @@
   note: |
     reservation hand-off: plan-file branch reserved via rmd next-task-id --branch from the operator session's ops worktree.
     The 83 listed suites were selected at origin/main 2026-11-05 by: imports createReadModelTicker|createReadModelWorker|openReadModelDb|read-model-db, removes a temp dir in an after-hook, and has no flushReadModelTransactions.
-    census re-derived at origin/main 8fc9704d4 (W1-T11745), selection: git-tracked *.test.ts that
-    import createReadModelTicker|createReadModelWorker|openReadModelDb and contain a rm-like call
-    (rmSync, rm(, rmdir, removeTempDir, cleanup). Count: 29 suites. Every one uses
-    readModelFixtureDir or awaits flushReadModelTransactions, so the census as built passes.
-    The selection does NOT equal the 83 listed suites. Of the 83 listed suites, 18 are in the
-    selection and 65 are not: after migration the helper does the removal, so those suites have
-    no rm-like call of their own and/or no direct opener import, and all 65 use readModelFixtureDir.
-    In the selection but not in files: 11 suites (all already compliant, none needs migrating):
-    a-read-model-lock-stall-names-the-connection-holding-the-lock, a-stalled-read-model-projector-heals-itself,
-    agent-view, analytics-view, every-view-body-matches-its-schema, inbox-thread-view,
-    repositories-from-the-read-model, scout-read-model-materialize-failed, task-view, view-demand,
-    view-etags-are-deterministic (all test/*.test.ts); ten await flushReadModelTransactions
-    directly and a-stalled-read-model-projector-heals-itself uses the helper.
-    In files: but not in the selection: 67 entries, the helper, the census test and 65 migrated
-    suites (see above). Scope amendment: none needed before the census lands, since the 11 are
-    already compliant; the 83-suite list was the pre-migration population (no flush) and is
-    not expected to equal the post-migration selection.
+    census re-derived at origin/main 3a4fdd06ada25c7cdb59571db56ed19ea0531c07 (W1-T11745).
+    Remote main, local origin/main, and the checkout agreed. The scan read all 5,586 tracked
+    test/**/*.test.ts blobs, including all 83 migration suites.
+
+    The named-import selector checks value imports of createReadModelTicker, createReadModelWorker,
+    or openReadModelDb, including aliases. The exported database opener is openReadModel.
+    The historical removal proxy looks for rmSync, rm, rmdir, removeTempDir, or cleanup.
+    An import and call text scan and a syntax-tree scan agreed on 27 candidates, 12 of them
+    listed. Reading the removal sites identified these five whose matched calls remove only
+    files. In the stalled-projector suite, ledgerDir is a file planted to simulate a stall.
+    - test/a-stalled-read-model-projector-heals-itself.test.ts
+    - test/a-view-switched-auto-serves-only-while-ready.test.ts
+    - test/console-api/views/views-keep-their-last-good-body-across-a-restart.test.ts
+    - test/now-view.test.ts
+    - test/repository-flow-cached-wiring.test.ts
+
+    The named-import and local temp-directory-removal selection contains 22 suites.
+    It overlaps 9 of the 83 listed migration suites. Removal through readModelFixtureDir
+    alone is outside this selector. A build using this selection as its migration roster
+    would need a scope amendment before its census could land, adding the 13 selected suites
+    outside the roster and dropping the 74 listed migration suites outside the selection.
+
+    Selected suites outside the listed files (13)
+    - test/a-read-model-lock-stall-names-the-connection-holding-the-lock.test.ts
+    - test/agent-view.test.ts
+    - test/an-inbox-threads-list-view-pages-the-thread-list.test.ts
+    - test/analytics-view.test.ts
+    - test/console-api/views/the-repositories-view-skips-an-unchanged-portfolio.test.ts
+    - test/every-view-body-matches-its-schema.test.ts
+    - test/inbox-thread-view.test.ts
+    - test/repositories-from-the-read-model.test.ts
+    - test/repositories-view-a-stepped-build-refreshes-each-instance-once.test.ts
+    - test/scout-read-model-materialize-failed.test.ts
+    - test/task-view.test.ts
+    - test/view-demand.test.ts
+    - test/view-etags-are-deterministic.test.ts
+
+    Listed migration suites outside the selection (74)
+    - test/a-board-index-extends-its-step-buckets.test.ts
+    - test/a-board-projection-shares-equal-string-values-within-its-rows.test.ts
+    - test/a-cheap-view-never-waits-behind-an-expensive-one.test.ts
+    - test/a-cold-board-ingest-yields-between-chunks.test.ts
+    - test/a-cross-task-row-re-derives-only-the-tasks-it-changes.test.ts
+    - test/a-github-change-re-derives-only-the-tasks-it-touches.test.ts
+    - test/a-now-view-body-is-stamped-as-of-what-its-board-read.test.ts
+    - test/a-paced-body-is-judged-by-the-build-that-made-it.test.ts
+    - test/a-producer-closes-its-own-escalation-on-recovery.test.ts
+    - test/a-promoted-standby-serves-fresh-committed-bodies.test.ts
+    - test/a-pruned-activity-row-explains-a-legacy-diff.test.ts
+    - test/a-read-model-backlog-is-caught-up-in-short-ticks.test.ts
+    - test/a-read-model-recycle-loop-escalates-once.test.ts
+    - test/a-read-of-one-instance-paces-only-that-instance.test.ts
+    - test/a-retention-row-names-its-worker-and-holder.test.ts
+    - test/a-slow-view-build-never-stalls-projection.test.ts
+    - test/a-view-lane-constructs-only-the-views-it-owns.test.ts
+    - test/a-view-lane-move-and-the-state-a-lane-holds-are-logged.test.ts
+    - test/a-view-switched-auto-serves-only-while-ready.test.ts
+    - test/a-view-with-no-switch-is-not-built.test.ts
+    - test/a-view-without-a-switch-is-dark.test.ts
+    - test/actions-view.test.ts
+    - test/an-instance-decision-is-answered-on-its-own-instance.test.ts
+    - test/an-unread-view-backs-off-and-a-read-snaps-it-back.test.ts
+    - test/console-api/read-model/an-oracle-slice-runs-in-a-child-that-exits.test.ts
+    - test/console-api/read-model/daily-progress-projection.test.ts
+    - test/console-api/read-model/hand-fix-src-lib-read-model-worker-ts.test.ts
+    - test/console-api/read-model/the-oracle-child-starts-under-the-heap-growth-policy.test.ts
+    - test/every-view-build-is-counted.test.ts
+    - test/human-gate-change-management.test.ts
+    - test/human-gate-feedback.test.ts
+    - test/human-gate-operator-items.test.ts
+    - test/human-gate-pin-reviewer.test.ts
+    - test/human-gate-surface-counts.test.ts
+    - test/human-gate.test.ts
+    - test/inbox-shadow-reuses-its-paged-snapshot.test.ts
+    - test/incidents-view.test.ts
+    - test/nav-badge-from-the-read-model.test.ts
+    - test/now-decisions-ledger-starts-warm.test.ts
+    - test/now-is-not-due-on-a-ledger-mtime-alone.test.ts
+    - test/now-view-parses-the-board-snapshot-once.test.ts
+    - test/now-view-rederives-only-dirtied-tasks.test.ts
+    - test/now-view.test.ts
+    - test/one-parsed-plan-per-thread.test.ts
+    - test/read-model-cli.test.ts
+    - test/read-model-materialize-budget.test.ts
+    - test/read-model-threads-see-a-refreshed-token.test.ts
+    - test/read-model-view-bodies-share-the-pass-budget.test.ts
+    - test/recent-projection.test.ts
+    - test/repository-flow-cached-wiring.test.ts
+    - test/scout-analytics-source-snapshot-failed.test.ts
+    - test/serve-generation.test.ts
+    - test/serve-memory-sizes-the-threads-the-read-model-worker-spawns.test.ts
+    - test/serves-own-diagnostic-rows-do-not-move-the-read-model-generation.test.ts
+    - test/shadow-comparisons-follow-the-view-owner.test.ts
+    - test/shadow-readiness-accrues-without-console-traffic.test.ts
+    - test/standby-reload-removes-retired-bodies.test.ts
+    - test/the-board-oracle-audits-a-rotating-slice.test.ts
+    - test/the-board-projection-holds-per-key-state-not-history.test.ts
+    - test/the-board-projection-keeps-no-unread-blob.test.ts
+    - test/the-inbox-and-feedback-views-answer-from-memory.test.ts
+    - test/the-inbox-slow-lane-is-not-a-second-github-fetcher.test.ts
+    - test/the-now-and-feedback-views-read-the-landing-queue.test.ts
+    - test/the-now-decisions-read-the-gate-ledger-once.test.ts
+    - test/the-now-view-decisions-stage-reads-feedback-and-dependencies-once-per-change.test.ts
+    - test/the-now-view-keeps-dispatch-telemetry-and-recent-run-evidence.test.ts
+    - test/the-now-view-snapshot-indexes-the-ledger-once-per-generation.test.ts
+    - test/the-read-model-open-runs-no-integrity-check.test.ts
+    - test/the-read-model-worker-is-the-single-github-fetcher.test.ts
+    - test/the-step-cache-audit-rotates-over-the-cached-steps.test.ts
+    - test/view-shadow.test.ts
+    - test/views-from-the-read-model.test.ts
+    - test/workers-inherit-parent-heap-flags.test.ts
+    - test/workstreams-view.test.ts
+
+    Two other files entries are outside the selection and the 83-suite migration roster.
+    - test/helpers/read-model-fixture-dir.ts
+    - test/console-api/read-model/every-read-model-fixture-flushes-before-removing-its-state.test.ts
+
+    The census already landed in #17384. Its opener predicate includes read-model-db.js,
+    and its population counts recursive rmSync or readModelFixtureDir. On the same blobs
+    it selected 151 suites, including all 83 listed migration suites and 68 additional suites.
+    It found 120 helper users and zero unflushed fixtures. The planted violation control
+    passed. The scope amendment above describes a build using the named-import selection.
