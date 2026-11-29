@@ -17990,9 +17990,8 @@ function isDetachedFixDispatchFailure(line: Record<string, unknown>): boolean {
  *  W1-T15005: or by a review's wait on that key (sweep.fix_deferred_review_in_flight, retained through rotation), or by a
  *  claim of a review of this head that came while the key's handoff was still pending: after the latest key row, before
  *  any row of the round's own (see {@link fixRoundProgressed}) and with no real round (fix.dispatch/fix.retrigger)
- *  since. The key row is written before child admission, so only such a claim shows a handoff that never ran. ORDER
- *  decides, never presence: a claim older than the key row, as an ended review leaves on a reviewed head, or one after a
- *  round that declined, stood down or otherwise got going, releases nothing, and the dedup reads as with no review rows. */
+ *  since. The key row is written before child admission. A claim during admission is provisional: a later decline
+ *  or stand-down confirms the round still ran. A claim before the key or after the round leaves the dedup in place. */
 function codeqlBlockerDispatched(lines: ReadonlyArray<Record<string, unknown>>, key: string,
   pr: Pick<OpenPrView, "prNumber" | "headSha" | "prUrl" | "taskId">): boolean {
   const fixTask = fixLedgerTaskIdFor(pr);
@@ -18010,7 +18009,11 @@ function codeqlBlockerDispatched(lines: ReadonlyArray<Record<string, unknown>>, 
     if (!dispatched) continue;
     const atHead = line.head_sha === pr.headSha;
     if ((line.step === "fix.dispatch" || line.step === "fix.retrigger") && atHead && line.task_id === fixTask) ranSince = true;
-    else if (fixRoundProgressed(line, pr, fixTask)) progressedSince = true;
+    else if (fixRoundProgressed(line, pr, fixTask)) {
+      progressedSince = true;
+      // A head lookup can precede a review wait. A later round outcome confirms that the claim did not stop it.
+      if (line.step !== "sweep.fix.prepare_timing") claimedSince = false;
+    }
     else if (line.step === "review.pending_posted" && atHead && !ranSince && !progressedSince &&
       reviewRowNamesPr(line, reviewKey, pr.prUrl)) claimedSince = true;
   }

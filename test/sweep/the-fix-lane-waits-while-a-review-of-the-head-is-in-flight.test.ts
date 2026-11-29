@@ -1023,21 +1023,24 @@ async function sweepReviewLaneHoldsItsHead(t: TestContext): Promise<void> {
  *  rows (`dispatcher(..., true)`), append to the one live ledger the next pass reads. `hosted`: the run-child host is on,
  *  and its fix child runs the real {@link sweep.runFixDispatchChild} on the sweep's envelope, logging to that ledger too.
  *  Every pass runs under one daemon's run id, as the daemon's sweep passes do within one boot. */
-function daemonPasses(t: TestContext, d: ReturnType<typeof dispatcher>, hosted: boolean) {
+function daemonPasses(t: TestContext, d: ReturnType<typeof dispatcher>, hosted: boolean, beforeFixChild?: () => Promise<void>) {
   // Stamped as appendLedger stamps every row, so rotation retains it as it retains production rows.
   const append = (row: Row) => { appendFileSync(d.ledgerPath, `${JSON.stringify({ ts: new Date().toISOString(), ...row })}\n`); };
+  const admittedChildren: Promise<unknown>[] = [];
   let children = 0;
   if (hosted) {
     sweep.installDetachedWorkHost({
       hosts: new Set(["review", "fix-dispatch"]), mode: () => "on", spawnReview: async () => undefined,
       spawnFix: async ({ envelope }) => {
-        const settled = sweep.runFixDispatchChild({ envelope }, {
+        const runChild = () => sweep.runFixDispatchChild({ envelope }, {
           readLivePr: async () => ({ state: "OPEN", headSha: HEAD }),
           readTask: () => ({ found: true, merged: false, retired: false }),
           hold: () => undefined, claimFixAdmission: () => ({ admitted: true }),
           dispatcher: () => ({ dispatchFix: d.effects.dispatchFix! }),
           log: (step, extra) => { append({ run_id: `work-fix-dispatch-${TASK}-${children}`, task_id: TASK, step, ...extra }); },
-        }).catch(() => undefined);
+        });
+        const settled = (beforeFixChild ? beforeFixChild().then(runChild) : runChild()).catch(() => undefined);
+        if (beforeFixChild) admittedChildren.push(settled);
         return { runId: `work-fix-dispatch-${TASK}-${++children}`, settled };
       },
     });
@@ -1056,6 +1059,7 @@ function daemonPasses(t: TestContext, d: ReturnType<typeof dispatcher>, hosted: 
       } as unknown as sweep.SweepDeps);
       await afterDispatch?.();
       await sweep.drainDetachedSweepActions();
+      await Promise.all(admittedChildren.splice(0));
     });
   };
 }
@@ -1452,6 +1456,58 @@ test("W1-T15005 criterion 3: an ordinary round that stands down after an overlap
   const control = await countRounds(false);
   assert.equal(control, 1, "the ordinary stand-down retains its dedup");
   assert.equal(await countRounds(true), control, "a completed overlapping review adds no fix round");
+});
+
+test("W1-T15005 criterion 3: a CodeQL child confirmed after an overlapping review keeps its dispatch key", async (t) => {
+  for (const ending of ["declined", "stood-down"] as const) {
+    await t.test(ending, async (t) => {
+      const countRounds = async (reviewDuringAdmission: boolean) => {
+        const d = dispatcher(t, [], { checksState: "green", reviewState: "success", mergeable: true,
+          mergeableState: "blocked", autoMergeArmed: true }, false, undefined, {
+          logToLedger: true,
+          onRound: (path) => appendFileSync(path, `${JSON.stringify({
+            step: "fix.stood_down", site: "rung.strike", task_id: TASK, pr_number: d.pr.prNumber,
+            run_id: DAEMON_RUN, ts: new Date().toISOString(), reason: "stand-down unrelated to review",
+          })}\n`),
+        });
+        Object.assign(d.pr, { scannerBlocker: { kind: "codeql-singleton", headSha: HEAD, mergeCommitSha: "b".repeat(40),
+          alert: { alertNumber: 915005, ruleId: "js/test-rule", path: "src/example.ts", line: 15, message: "finding" } } });
+        let reviewed = false;
+        const pass = daemonPasses(t, d, true, async () => {
+          if (!reviewDuringAdmission || reviewed) return;
+          const rows = readLedgerLines(d.ledgerPath);
+          assert.ok(rows.some((row) => row.step === sweep.CODEQL_BLOCKER_DISPATCH_STEP));
+          assert.equal(rows.some((row) => row.step === "sweep.fix.prepare_timing" && row.stage === "head-lookup"), false);
+          const runId = `review-PR15005-before-codeql-${ending}`;
+          const posted = await postReviewPending({
+            owner: "o", repo: "fixture", sha: HEAD, taskId: TASK, runId,
+            ledgerPath: d.ledgerPath, prUrl: PR_URL, fetchLifecycle: () => ({ merged: false, closed: false }),
+            fetchStatus: () => ({ statuses: [] }), post: () => {},
+          });
+          assert.equal(posted.posted, true, posted.posted ? undefined : posted.reason);
+          appendFileSync(d.ledgerPath, `${JSON.stringify({ ...settled(runId), state: "success", ts: new Date().toISOString() })}\n`);
+          reviewed = true;
+        });
+        const held = ending === "declined" ? acquireInflightLock(join(d.root, "state/inflight"), "t15005-claim",
+          { run_id: "another-codeql-round" }) : undefined;
+        try { await pass(); } finally { held?.release(); }
+        assert.equal(reviewed, reviewDuringAdmission, "any injected review posted before the real child lookup");
+        if (ending === "declined") {
+          assert.ok(d.rows.some((row) => row.step === "sweep.fix.checkout_claim_declined" && row.reason === "inflight_lock_owner"));
+        }
+        for (let n = 2; n <= 5; n++) await pass();
+        const rows = readLedgerLines(d.ledgerPath);
+        assert.equal(rows.some((row) => row.step === sweep.FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP), false);
+        assert.ok(rows.some((row) => row.step === "sweep.fix.prepare_timing" && row.stage === "head-lookup"),
+          "the CodeQL child ran after admission");
+        return d.seen.dispatched;
+      };
+
+      const control = await countRounds(false);
+      assert.equal(control, ending === "declined" ? 0 : 1);
+      assert.equal(await countRounds(true), control, "a completed review during admission must preserve the repair key");
+    });
+  }
 });
 
 test("W1-T15005 criterion 3: a CodeQL repair whose round ended before any review claimed the head dispatches exactly as with no review rows", async (t) => {
