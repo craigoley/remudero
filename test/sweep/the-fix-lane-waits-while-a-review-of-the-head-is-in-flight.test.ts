@@ -48,7 +48,7 @@ function liveReview(view: Pick<OpenPrView, "prNumber" | "taskId" | "reviewInputD
 /** The sweep's real fix dispatch over a ledger holding `ledger`, with every effect past the deferral point faked. By
  *  default a review of the head is running (`live`); `live: false` is a review that ended by an exit writing no row. */
 function dispatcher(t: TestContext, ledger: Row[] | "unreadable", view: Partial<OpenPrView> = {}, live: boolean | string = true,
-  beforeBranchClaim?: (ledgerPath: string) => void) {
+  beforeBranchClaim?: (ledgerPath: string) => void, persistEffects = false) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15005-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const head = view.headSha ?? HEAD;
@@ -57,13 +57,18 @@ function dispatcher(t: TestContext, ledger: Row[] | "unreadable", view: Partial<
   // A live ledger not yet written: the read fails with ENOENT.
   if (ledger !== "unreadable") appendFileSync(ledgerPath, ledger.map((row) => `${JSON.stringify(row)}\n`).join(""));
   const rows: Row[] = [];
+  const append = (row: Row) => appendFileSync(ledgerPath, `${JSON.stringify(row)}\n`);
   const seen = { claimKeys: 0, dispatched: 0 };
   const task = { id: TASK, title: "repair", files: [], acceptance: [], verify: "auto", status: "queued", risk: "low" };
   const effects = sweep.buildSweepEffects({
-    owner: "o", repo: "fixture", localRepoName: "remudero", repoRoot: process.cwd(), config: { root, claudeBin: "/bin/true" } as Config,
+    owner: "o", repo: "fixture", localRepoName: "remudero", repoRoot: REPO_ROOT, config: { root, claudeBin: "/bin/true" } as Config,
     ledgerPath, runId: "SWEEP-T15005",
     plan: { tasks: [task], byId: new Map([[task.id, task]]) }, policy: sweep.DEFAULT_SWEEP_POLICY,
-    log: (step: string, extra?: Record<string, unknown>) => { rows.push({ step, ...extra }); },
+    log: (step: string, extra?: Record<string, unknown>) => {
+      const row = { step, ...extra };
+      rows.push(row);
+      if (persistEffects) append(row);
+    },
     say: () => {}, reviewRunner: async () => 0, issuesImpl: { create: () => assert.fail("no issue") },
     stallNotice: () => {}, armImpl: () => "armed", armSessionPrsOverride: false, updateBranchImpl: async () => "updated",
     captureRepairFeedbackImpl: () => {}, ghRunImpl: () => {}, disarmImpl: () => undefined,
@@ -81,7 +86,13 @@ function dispatcher(t: TestContext, ledger: Row[] | "unreadable", view: Partial<
     restRollupForImpl: async () => RED,
     readRequiredContextsImpl: () => ["ci"],
     fetchCiFailuresImpl: () => EVIDENCE.ciFailures,
-    runFixRungImpl: async () => ({ outcome: "stood_down", strikes: 0, retriggers: 0 }),
+    runFixRungImpl: async (args: { deps: { log(step: string, fields: object): void } }) => {
+      if (persistEffects && view.scannerBlocker === undefined) {
+        args.deps.log("fix.dispatch", { run_id: "fixture-fix-rung", head_sha: head, mode: "ci" });
+        return { outcome: "done", strikes: 1, retriggers: 0 };
+      }
+      return { outcome: "stood_down", strikes: 0, retriggers: 0 };
+    },
   } as unknown as sweep.BuildSweepEffectsDeps);
   const pr = { prNumber: 15005, taskId: TASK, headSha: HEAD, headRefName: BRANCH, priorStrikes: 0, prUrl: PR_URL,
     checksState: "red", mergeState: "clean", reviewState: "pending", unmetCriteria: [], ...view } as unknown as OpenPrView;
@@ -89,7 +100,7 @@ function dispatcher(t: TestContext, ledger: Row[] | "unreadable", view: Partial<
     const settle = live === false ? undefined : liveReview(pr, typeof live === "string" ? live : head);
     try { return await effects.dispatchFix!(pr, EVIDENCE); } finally { settle?.(); }
   };
-  return { rows, seen, dispatch, effects, ledgerPath, pr, root };
+  return { rows, seen, dispatch, effects, ledgerPath, pr, root, append };
 }
 
 const claim = (run: string, head = HEAD, extra: Record<string, unknown> = {}): Row =>
@@ -99,9 +110,16 @@ const settled = (run: string, step = "review.posted"): Row =>
 const deferrals = (rows: Row[]) => rows.filter((row) => row.step === "sweep.fix_deferred_review_in_flight");
 
 test("W1-T15005 criterion 1: a fix round waits while a review of the current head is in flight", async (t) => {
+  const { owner } = await otherProcessOwner(t);
+  const pending = claim("review-PR15005-live", HEAD, owner);
+  const live = liveSweepFixture(t, [pending]);
+  await live.pass();
+  live.assertWait("review-PR15005-live");
+  assert.equal(live.seen.dispatched, 0);
+
   const d = dispatcher(t, [claim("review-PR15005-1")]);
   const outcome = await d.dispatch();
-  assert.equal(outcome, false, "THE CLAIM: the round is not dispatched");
+  assert.match(sweep.fixRoundNotRunReason(outcome) ?? "", /fix round waits: review review-PR15005-1/);
   assert.equal(sweep.dispatchFixSpent(outcome), false, "and spends no strike");
   assert.deepEqual(deferrals(d.rows).map((row) => [row.pr_number, row.head, row.review_run]), [[15005, HEAD, "review-PR15005-1"]],
     "THE CLAIM: one row names the review run");
@@ -115,10 +133,9 @@ test("W1-T15005 criterion 1: a fix round waits while a review of the current hea
   // OBSERVED 2026-11-27 (review of 198c86322): a live `rmd review` in its own process wrote its claim with owner pid
   // "active", yet the sweep's mutex held no key for it, so a real runSweep on red CI wrote 0 deferrals and took the claim.
   // A review owned by ANOTHER live process on this host holds the head too, with no key in this process's mutex.
-  const { owner } = await otherProcessOwner(t);
   const operatorClaim = [claim("review-PR15005-op", HEAD, owner)];
   const elsewhere = dispatcher(t, operatorClaim, {}, false);
-  assert.equal(await elsewhere.dispatch(), false, "THE CLAIM: another process's live review holds the round");
+  assert.match(sweep.fixRoundNotRunReason(await elsewhere.dispatch()) ?? "", /fix round waits: review/, "THE CLAIM: another process's live review holds the round");
   assert.deepEqual(deferrals(elsewhere.rows).map((row) => [row.pr_number, row.head, row.review_run]), [[15005, HEAD, "review-PR15005-op"]],
     "THE CLAIM: one row names the other process's review run");
   assert.equal(elsewhere.seen.claimKeys, 0, "no branch claim is taken");
@@ -138,6 +155,39 @@ test("W1-T15005 criterion 1: a fix round waits while a review of the current hea
 });
 
 test("W1-T15005 criterion 2: a fix round dispatches once the review ends or its owner dies", async (t) => {
+  // A prior rung handed this head back after writing fix.dispatch. A distinct preparation can
+  // then meet a fresh review claim, whether the sweep awaits the preparation or hosts it.
+  for (const [route, ending] of [
+    ["child", "dead"], ["detached", "posted"], ["inline", "posted"], ["codeql-child", "posted"],
+  ] as const) {
+    const run = `review-PR15005-${route}`;
+    const { owner, kill } = await otherProcessOwner(t);
+    const earlier: Row[] = route === "codeql-child" ? [] : [
+      { step: "fix.dispatch", run_id: "prior-rung", pr_number: 15005, task_id: TASK, head_sha: HEAD, mode: "ci" },
+      { step: "fix.stood_down", run_id: "prior-rung", task_id: TASK, head_sha: HEAD, sha: HEAD,
+        site: "rung.ci_handoff", outcome: "handed_off", owner: "sweep" },
+    ];
+    let arrived = false;
+    const fixture = liveSweepFixture(t, earlier, route, (ledgerPath) => {
+      if (arrived) return;
+      arrived = true;
+      appendFileSync(ledgerPath, `${JSON.stringify(claim(run, HEAD, owner))}\n`);
+    });
+    await fixture.pass();
+    fixture.assertWait(run);
+    assert.equal(fixture.seen.dispatched, 0, `${route}: no worker was prepared during the review`);
+    assert.equal(fixture.rowsOf("fix.dispatch").length, earlier.length === 0 ? 0 : 1);
+    const waitingDisposition = fixture.rowsOf("sweep.disposed").at(-1);
+
+    if (ending === "posted") fixture.append(settled(run));
+    else await kill();
+    await fixture.pass();
+    assert.equal(fixture.seen.dispatched, 1, `${route}: the ended review releases the deferred attempt`);
+    await fixture.pass();
+    assert.equal(fixture.seen.dispatched, 1, `${route}: the resumed round dispatches only once`);
+    assert.equal(waitingDisposition?.acted, route !== "inline", "a child handoff can precede the deferral receipt");
+  }
+
   const ended: Array<[string, Row[], Partial<OpenPrView>]> = [
     ["a posted verdict", [claim("review-PR15005-1"), settled("review-PR15005-1")], {}],
     ["a stood-down review", [claim("review-PR15005-1"), settled("review-PR15005-1", "review.stood_down")], {}],
@@ -166,60 +216,6 @@ test("W1-T15005 criterion 2: a fix round dispatches once the review ends or its 
   await gone.dispatch();
   assert.equal(deferrals(gone.rows).length, 0, "THE CLAIM: an owner process that died ends the wait");
   assert.equal(gone.seen.claimKeys, 1, "the round takes its branch claim as today");
-
-  // An acted:true disposition may be only a detached handoff: the child can stop before it writes
-  // fix.dispatch. A later review claim must release that unconfirmed handoff's dedup so the pass
-  // after review.posted or owner death can dispatch. Exercise the real runSweep fold across passes.
-  const retryAfterHandoff = async (ending: "posted" | "dead") => {
-    const d = dispatcher(t, [], { reviewState: "none" }, false);
-    const rows: Row[] = [];
-    const append = (row: Row) => {
-      rows.push(row);
-      appendFileSync(d.ledgerPath, `${JSON.stringify(row)}\n`);
-    };
-    let pass = 0;
-    let fixDispatches = 0;
-    sweep.installDetachedWorkHost({
-      hosts: new Set(["review", "fix-dispatch"]), mode: () => "on", spawnReview: async () => undefined,
-      spawnFix: async ({ envelope }) => {
-        pass++;
-        if (pass === 1) return { runId: `handoff-${ending}`, settled: Promise.resolve() };
-        const settled = sweep.runFixDispatchChild({ envelope }, {
-          readLivePr: async () => ({ state: "OPEN", headSha: HEAD }),
-          readTask: () => ({ found: true, merged: false, retired: false }),
-          hold: () => undefined, claimFixAdmission: () => ({ admitted: true }),
-          dispatcher: () => ({ dispatchFix: async (...args) => { fixDispatches++; return d.effects.dispatchFix!(...args); } }),
-          log: (step, extra) => { append({ step, ...extra }); },
-        });
-        return { runId: `retry-${ending}`, settled };
-      },
-    });
-    t.after(() => { sweep.installDetachedWorkHost(undefined); sweep.resetChildWork(); });
-    const run = async (runId: string) => withLiveWritesAllowed(async () => sweep.runSweep([d.pr], {
-      ledgerPath: d.ledgerPath, runId, detachFixWait: true,
-      readLedger: () => readLedgerLines(d.ledgerPath), appendLine: (_path: string, row: Row) => append(row),
-      log: (step: string, extra?: Record<string, unknown>) => append({ step, ...extra }),
-      arm: () => {}, close: () => assert.fail("a red PR is not closed"), escalate: () => {},
-      dispatchFix: d.effects.dispatchFix!, claimFixAdmission: () => ({ admitted: true }),
-      readActiveWorkerCount: () => 0, readFixPressure: () => ({ availableMib: 8192, floorMib: 1024 }),
-    } as unknown as sweep.SweepDeps));
-
-    await run(`SWEEP-T15005-${ending}-handoff`);
-    await sweep.drainDetachedSweepActions();
-    assert.equal(rows.findLast((row) => row.step === "sweep.disposed")?.acted, true,
-      `${ending}: the first pass records the real detached handoff`);
-    const { owner, kill: killOwner } = ending === "dead" ? await otherProcessOwner(t) : { owner: {}, kill: async () => {} };
-    append(claim(`review-PR15005-${ending}-after-handoff`, HEAD, owner));
-    if (ending === "posted") append(settled(`review-PR15005-${ending}-after-handoff`));
-    else await killOwner();
-
-    await run(`SWEEP-T15005-${ending}-retry`);
-    await sweep.drainDetachedSweepActions();
-    assert.equal(pass, 2, `${ending}: the ended review releases the unconfirmed handoff dedup`);
-    assert.equal(fixDispatches, 1, `${ending}: the real runSweep detached path dispatches once`);
-  };
-  await retryAfterHandoff("posted");
-  await retryAfterHandoff("dead");
 });
 
 test("W1-T15005 criterion 1: a fix round waits while a review of the current head is in flight after dispatch preparation", async (t) => {
@@ -233,7 +229,7 @@ test("W1-T15005 criterion 1: a fix round waits while a review of the current hea
   const carried = sweep.decideReviewInFlight(d.pr, EVIDENCE, d.ledgerPath);
   assert.deepEqual(carried.reviewInFlight, { headSha: HEAD, checked: true });
 
-  assert.equal(await d.effects.dispatchFix!(d.pr, carried), false);
+  assert.match(sweep.fixRoundNotRunReason(await d.effects.dispatchFix!(d.pr, carried)) ?? "", /fix round waits: review/);
   assert.equal(prepared, true, "the review arrives during dispatch preparation");
   assert.deepEqual(d.seen, { claimKeys: 0, dispatched: 0 });
   assert.deepEqual(deferrals(d.rows).map((row) => [row.pr_number, row.head, row.review_run]), [[15005, HEAD, run]]);
@@ -351,6 +347,33 @@ test("W1-T15005 criterion 1: a fix round waits while a review of the current hea
 });
 
 test("W1-T15005 criterion 3: a PR with no review in flight dispatches as today", async (t) => {
+  for (const [route, review] of [["inline", true], ["codeql-child", true], ["codeql-child", false]] as const) {
+    const { owner } = await otherProcessOwner(t);
+    const run = "review-PR15005-before-repair";
+    const history = review ? [claim(run, HEAD, owner)] : [];
+    const fixture = liveSweepFixture(t, history, route);
+    if (review) {
+      await fixture.pass();
+      fixture.append(settled(run));
+    }
+    await fixture.pass();
+    if (!review) {
+      assert.deepEqual(fixture.rowsOf("review.pending_posted"), []);
+      fixture.append(claim(run, HEAD, owner));
+      fixture.append(settled(run));
+    }
+    for (let pass = 0; pass < 3; pass++) await fixture.pass();
+    assert.deepEqual(fixture.rowsOf("review.pending_posted"), [claim(run, HEAD, owner)]);
+    assert.equal(fixture.seen.dispatched, 1, `${route}, claim present=${review}: the unchanged head dispatches once`);
+    if (route === "codeql-child") {
+      const markers = fixture.rowsOf(sweep.CODEQL_BLOCKER_DISPATCH_STEP);
+      assert.equal(markers.length, review ? 2 : 1, "one intent per attempt, including the deferred one");
+      assert.equal(fixture.rowsOf("fix.dispatch").length, 0, "the CodeQL disposition dedups without a fix.dispatch row");
+    }
+    if (review) fixture.assertWait(run);
+    else assert.equal(fixture.rowsOf("sweep.fix_deferred_review_in_flight").length, 0);
+  }
+
   const cases: Array<[string, Row[], Partial<OpenPrView>]> = [
     ["no review at all", [], { reviewState: "none" }],
     ["a review of another head", [claim("review-PR15005-1", OTHER)], {}],
@@ -639,24 +662,50 @@ test("W1-T15005 criterion 1: a CodeQL deduped wait writes one durable row with i
     dedupeKey: waiting[0]!.dedupe_key },
   { pr: 15005, head: HEAD, reviewRun: "review-PR15005-codeql", dedupeKey: `15005@${HEAD}#915005` });
   assert.deepEqual(spawned, [], "no fix child starts while the review owns this head");
-
-  // The CodeQL lane writes its dedup marker before child admission. A later review claim must
-  // release that unconfirmed marker too, or the lane never reaches the wait/retry path.
-  const ended = dispatcher(t, [
-    { step: sweep.CODEQL_BLOCKER_DISPATCH_STEP, task_id: TASK, pr_number: 15005, head_sha: HEAD,
-      dedupe_key: `15005@${HEAD}#915005` },
-    claim("review-PR15005-codeql-ended"), settled("review-PR15005-codeql-ended"),
-  ], { checksState: "green", reviewState: "success", mergeable: true, mergeableState: "blocked", autoMergeArmed: true }, false);
-  Object.assign(ended.pr, d.pr);
-  const retried = await hostedPass(t, ended, undefined, true, [
-    { step: sweep.CODEQL_BLOCKER_DISPATCH_STEP, task_id: TASK, pr_number: 15005, head_sha: HEAD,
-      dedupe_key: `15005@${HEAD}#915005` },
-    claim("review-PR15005-codeql-ended"), settled("review-PR15005-codeql-ended"),
-  ]);
-  assert.equal(retried.envelopes.length, 1, "THE CLAIM: the completed review releases the CodeQL handoff dedup");
-  assert.equal(ended.seen.claimKeys, 1, "the retry child takes its branch claim");
-  assert.equal(deferrals([...retried.sweepRows, ...ended.rows]).length, 0);
 });
+
+function liveSweepFixture(t: TestContext, history: Row[], route: "inline" | "detached" | "child" | "codeql-child" = "inline",
+  beforeBranchClaim?: (ledgerPath: string) => void) {
+  const codeql = route === "codeql-child";
+  const view: Partial<OpenPrView> = codeql ? {
+    checksState: "green", reviewState: "success", mergeable: true, mergeableState: "blocked", autoMergeArmed: true,
+    scannerBlocker: { kind: "codeql-singleton", headSha: HEAD, mergeCommitSha: "b".repeat(40),
+      alert: { alertNumber: 915005, ruleId: "js/test-rule", path: "src/example.ts", line: 15, message: "finding" } },
+  } : { reviewState: "none" };
+  const d = dispatcher(t, history, view, false, beforeBranchClaim, true);
+  if (route === "child" || route === "codeql-child") {
+    sweep.installDetachedWorkHost({
+      hosts: new Set(["fix-dispatch"]), mode: () => "on", spawnReview: async () => undefined,
+      spawnFix: async ({ envelope }) => ({
+        runId: `fixture-child-${++liveSeq}`,
+        settled: sweep.runFixDispatchChild({ envelope }, {
+          readLivePr: async () => ({ state: "OPEN", headSha: HEAD }),
+          readTask: () => ({ found: true, merged: false, retired: false }),
+          hold: () => undefined, claimFixAdmission: () => ({ admitted: true }),
+          dispatcher: () => ({ dispatchFix: d.effects.dispatchFix! }),
+          log: (step, extra) => { d.append({ step, ...extra }); },
+        }),
+      }),
+    });
+  } else sweep.installDetachedWorkHost(undefined);
+  t.after(() => { sweep.installDetachedWorkHost(undefined); sweep.resetChildWork(); });
+  const rowsOf = (step: string) => readLedgerLines(d.ledgerPath).filter((row) => row.step === step);
+  const pass = async () => withLiveWritesAllowed(async () => {
+    await sweep.runSweep([d.pr], {
+      ledgerPath: d.ledgerPath, runId: "SWEEP-T15005-proof", detachFixWait: route !== "inline",
+      readLedger: () => readLedgerLines(d.ledgerPath), appendLine: (_path: string, row: Row) => d.append(row),
+      log: (step: string, extra?: Record<string, unknown>) => d.append({ step, ...extra }),
+      arm: () => assert.fail("a blocked PR cannot be armed"), close: () => assert.fail("a blocked PR cannot be closed"),
+      escalate: () => {}, dispatchFix: d.effects.dispatchFix!, claimFixAdmission: () => ({ admitted: true }),
+      readActiveWorkerCount: () => 0, readFixPressure: () => ({ availableMib: 8192, floorMib: 1024 }),
+    } as unknown as sweep.SweepDeps);
+    await sweep.drainDetachedSweepActions();
+  });
+  return { ...d, pass, rowsOf, assertWait: (run: string) => {
+    assert.deepEqual(rowsOf("sweep.fix_deferred_review_in_flight").map((row) => [row.pr_number, row.head, row.review_run]),
+      [[15005, HEAD, run]]);
+  } };
+}
 
 /** A review owned by ANOTHER process on this host, as an operator `rmd review` writes its claim: a real live process whose
  *  pid, host and start the claim row records (review.ts postReviewPending). Returns the claim's owner fields and its kill. */
@@ -693,7 +742,7 @@ test("W1-T15005 criterion 1: a daemon review's own live pending claim holds its 
   const sameProcessClaim = claim("review-PR15005-daemon", HEAD, { owner_pid: process.pid,
     owner_started_at: new Date().toISOString(), host: hostname() });
   const exactHead = dispatcher(t, [sameProcessClaim], {}, false);
-  assert.equal(await exactHead.dispatch(), false, "THE CLAIM: the daemon does not dispatch during its review");
+  assert.match(sweep.fixRoundNotRunReason(await exactHead.dispatch()) ?? "", /fix round waits: review/, "THE CLAIM: the daemon does not dispatch during its review");
   assert.deepEqual(deferrals(exactHead.rows).map((row) => [row.pr_number, row.head, row.review_run]),
     [[15005, HEAD, "review-PR15005-daemon"]], "THE CLAIM: one exact-head deferral names the pending owner");
   assert.equal(exactHead.seen.claimKeys, 0);
@@ -722,7 +771,7 @@ test("W1-T15005 criterion 1: a review's own head hold never releases another liv
   nested();
   assert.equal(sweep.reviewOfHeadRunningHere(d.pr), true, "the enclosing review still holds the head");
   command();
-  assert.equal(await d.dispatch(), false, "THE CLAIM: the lane's review still holds the round after its nested reviews return");
+  assert.match(sweep.fixRoundNotRunReason(await d.dispatch()) ?? "", /fix round waits: review/, "THE CLAIM: the lane's review still holds the round after its nested reviews return");
   assert.deepEqual(deferrals(d.rows).map((row) => row.review_run), ["review-PR15005-lane"]);
   assert.equal(d.seen.claimKeys, 0);
   settleLane();
@@ -756,7 +805,7 @@ test("W1-T15005 finding 2: dispatch rechecks a fresh claim after a moved-head sn
   const held = await sweep.decideReviewInFlight(pr, { ...EVIDENCE, reviewInFlight: { headSha: HEAD } }, d.ledgerPath);
   assert.equal(held.reviewInFlight.reviewRun, "review-PR15005-1");
   const deferred = await d.effects.dispatchFix!(pr, held);
-  assert.equal(deferred, false, "the dispatch defers on the carried decision");
+  assert.match(sweep.fixRoundNotRunReason(deferred) ?? "", /fix round waits: review/, "the dispatch defers on the carried decision");
   assert.equal(deferrals(d.rows).length, 1);
 
   // adoptMovedFixHead copies the old snapshot's `reviewState: none`. A claim posted on the
@@ -862,7 +911,7 @@ esac
       config: { root: d.root } as Config, log: () => {}, say: () => {}, account: (result) => result,
       spawnReviewer: false, disarm: () => "not-armed" as const, ledgerPath: d.ledgerPath, runId: "review-PR15005-task",
       readReviewStatusHistory: async () => {
-        during = await d.dispatch();
+        during = sweep.fixRoundNotRunReason(await d.dispatch());
         return { kind: "unreadable", reason: "fixture: the review ends here" };
       },
     });
@@ -870,7 +919,7 @@ esac
   const claims = readLedgerLines(d.ledgerPath).filter((row) => row.step === "review.pending_posted");
   assert.deepEqual(claims.map((row) => [row.run_id, row.owner_pid, row.head_sha, row.pr_url]),
     [["review-PR15005-task", process.pid, HEAD, PR_URL]], "the real pending post wrote the daemon's claim under its own pid");
-  assert.equal(during, false, "THE CLAIM: the daemon's task review holds the round while it runs");
+  assert.match(String(during), /fix round waits: review/, "THE CLAIM: the daemon's task review holds the round while it runs");
   assert.deepEqual(deferrals(d.rows).map((row) => [row.pr_number, row.head, row.review_run]), [[15005, HEAD, "review-PR15005-task"]],
     "THE CLAIM: one deferral row names the daemon's task review");
   assert.equal(d.seen.claimKeys, 0, "no branch claim is taken while it runs");
@@ -901,11 +950,11 @@ async function reviewCommandHoldsItsHead(t: TestContext): Promise<void> {
       postStatus: async () => ({ posted: true }),
       reviewerCodeFreshness: () => ({ status: "fresh", codeSha: head, originMainSha: head, advance: "none" }),
       materialize: async () => {
-        during.materialize = await d.dispatch();
+        during.materialize = sweep.fixRoundNotRunReason(await d.dispatch());
         return { worktreePath: undefined, failure: { errorClass: "other", message: "fixture" } };
       },
       runReview: async () => {
-        during.review = await d.dispatch();
+        during.review = sweep.fixRoundNotRunReason(await d.dispatch());
         return { state: "success", headSha: head, reviewerOutcome: "success", criteria: [], testTheater: false,
           summary: "fixture review complete", floorDegraded: false, capped: false, keywordOnly: false, planOnly: false };
       },
@@ -914,7 +963,8 @@ async function reviewCommandHoldsItsHead(t: TestContext): Promise<void> {
   const claims = readLedgerLines(d.ledgerPath).filter((row) => row.step === "review.pending_posted");
   assert.equal(claims.length, 1, "the real pending post wrote rmd review's claim");
   assert.equal(claims[0]!.owner_pid, process.pid);
-  assert.deepEqual(during, { materialize: false, review: false }, `THE CLAIM: rmd review holds the round (exit ${code})`);
+  assert.match(String(during.materialize), /fix round waits: review/, `materialization holds the head (exit ${code})`);
+  assert.match(String(during.review), /fix round waits: review/, "the review holds the head");
   assert.deepEqual(deferrals(d.rows).map((row) => row.review_run), [claims[0]!.run_id, claims[0]!.run_id]);
   assert.equal(d.seen.claimKeys, 0);
 }
@@ -936,12 +986,12 @@ async function sweepReviewLaneHoldsItsHead(t: TestContext): Promise<void> {
       await postReviewPending({ owner: "o", repo: "fixture", sha: HEAD, taskId: TASK, runId: "review-PR15005-lane",
         ledgerPath: d.ledgerPath, prUrl: PR_URL, fetchLifecycle: () => ({ merged: false, closed: false }),
         fetchStatus: () => ({ statuses: [] }), post: () => {} });
-      during = await d.dispatch();
+      during = sweep.fixRoundNotRunReason(await d.dispatch());
     },
   } as unknown as sweep.SweepDeps;
   await withLiveWritesAllowed(async () => { await sweep.runSweep([reviewable], deps); await sweep.drainDetachedSweepActions(); });
   assert.equal(reviews, 1, "the sweep's review lane ran one review of the head");
-  assert.equal(during, false, "THE CLAIM: a fix round waits while the sweep's own review runs");
+  assert.match(String(during), /fix round waits: review/, "THE CLAIM: a fix round waits while the sweep's own review runs");
   assert.deepEqual(deferrals(d.rows).map((row) => row.review_run), ["review-PR15005-lane"]);
   assert.equal(d.seen.claimKeys, 0);
 }

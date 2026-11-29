@@ -5068,17 +5068,20 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             return { roundNotRun: true, reason: held.reason };
           }
         }
-        const deferForLiveReview = (): boolean => {
+        const deferForLiveReview = (): FixRoundNotRun | undefined => {
           const checked = evidence.reviewInFlight;
           const reviewRun = reviewInFlightAtDispatch(pr, ledgerPath, checked?.headSha === pr.headSha ? checked.inactiveLocalClaims : undefined);
-          if (reviewRun === undefined) return false;
+          if (reviewRun === undefined) return undefined;
           log(FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, { pr_number: pr.prNumber, head: pr.headSha, head_sha: pr.headSha,
-            review_run: reviewRun, ...(evidence.codeqlDedupeKey === undefined ? {} : { dedupe_key: evidence.codeqlDedupeKey }) });
-          return true;
+            review_run: reviewRun, fix_attempt_id: evidence.sweepFixAttemptId,
+            ...(evidence.codeqlDedupeKey === undefined ? {} : { dedupe_key: evidence.codeqlDedupeKey }) });
+          return { roundNotRun: true, reason: fixReviewWaitReason(pr.headSha, reviewRun), reviewRun };
         };
         // Keep active reviews clear of registered worktree recovery as well as the fix round.
-        if ((evidence.reviewInFlight?.headSha !== pr.headSha || evidence.reviewInFlight.reviewRun !== undefined) &&
-            deferForLiveReview()) return false;
+        if (evidence.reviewInFlight?.headSha !== pr.headSha || evidence.reviewInFlight.reviewRun !== undefined) {
+          const deferred = deferForLiveReview();
+          if (deferred) return deferred;
+        }
         const realBranch = headRef.headRefName;
         const changedPaths = (headRef.files ?? []).map((f) => f.path);
         // impl-FY: a PR with no plan task is STILL repairable — see fixRungTaskFor. The rung used to
@@ -5189,7 +5192,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           throw e;
         }
         if (registeredOwner) {
-          if (deferForLiveReview()) return false;
+          const deferred = deferForLiveReview();
+          if (deferred) return deferred;
           let snapshot: RegisteredFixOwnerSnapshot;
           try {
             snapshot = registeredOwnerRecovery.capture({
@@ -5585,7 +5589,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         // DECLINES this poll — ledgered exactly like `sweep.fix.uncreditable_head` above — and
         // the sweep is level-triggered, so the next pass simply retries it.
         // W1-T15005: prep can yield to a review even when the sweep carried a clear decision.
-        if (deferForLiveReview()) return false;
+        const deferred = deferForLiveReview();
+        if (deferred) return deferred;
         const claimKey = fixBranchClaimKey(owner, repo, realBranch);
         roundClaimKey = claimKey;
         try {
@@ -7728,8 +7733,17 @@ export function decideReviewInFlight(
 /** W1-T15005: the deferral row a fix round writes when a review of its head is in flight. One shape for every site. */
 export const FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP = "sweep.fix_deferred_review_in_flight";
 
+function fixReviewWaitReason(head: string, reviewRun: string): string {
+  return `fix round waits: review ${reviewRun} of head ${head} is in flight`;
+}
+
 function fixWaitReviewRun(refusal: string | undefined): string | undefined {
   return refusal?.match(/^fix round waits: review (.+?) of head /)?.[1];
+}
+
+function fixAttemptDeferredForReview(line: Record<string, unknown>, attempt: Record<string, unknown>): boolean {
+  return line.step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP && line.pr_number === attempt.pr_number &&
+    line.head_sha === attempt.head_sha && typeof attempt.fix_attempt_id === "string" && line.fix_attempt_id === attempt.fix_attempt_id;
 }
 
 /** W1-T14035/W1-T14177 — the death proof is a snapshot, proven about the run the view's ledger named for the live status the
@@ -17080,6 +17094,8 @@ export interface FixDispatchEvidence {
   stallRemedy?: { criterion: string; mount: string; approaches: string[] };
   /** W1-T15005: the dispatching sweep's early review decision for this head. */
   reviewInFlight?: ReviewInFlightDecision;
+  /** Joins a late review deferral to this sweep's preparation, including across a child handoff. */
+  sweepFixAttemptId?: string;
   /** A review deferral after dispatch preparation reopens this CodeQL fix key for retry. */
   codeqlDedupeKey?: string;
 }
@@ -17835,9 +17851,8 @@ export function armOutcomeArmed(outcome: ArmOutcomeName | void): boolean {
   return outcome === "armed" || outcome === "direct-merged";
 }
 
-/** W1-T2231 — the SAME "undefined means the pre-existing assumption" idiom {@link armOutcomeArmed}
- *  establishes for `deps.arm`, applied to `deps.dispatchFix`. A `false` return is the ONLY signal
- *  that stands a dispatch's `spent` field down; `undefined` and `true` both read as spent. */
+/** W1-T2231 — like {@link armOutcomeArmed}, preserve the pre-existing assumption on an `undefined` return.
+ *  A `false` return or a typed stand-down records no spend. */
 export function dispatchFixSpent(outcome: FixDispatchOutcome): boolean {
   if (outcome === undefined) return true;
   if (typeof outcome === "object") return false;
@@ -17854,6 +17869,7 @@ export interface FixClaimDeclined {
 export interface FixRoundNotRun {
   roundNotRun: true;
   reason: string;
+  reviewRun?: string;
 }
 
 export type FixDispatchOutcome = boolean | void | FixClaimDeclined | FixRoundNotRun;
@@ -17861,7 +17877,7 @@ export type FixDispatchOutcome = boolean | void | FixClaimDeclined | FixRoundNot
 /** W1-T12701 — the stand-down for a dispatch that ran no round, or undefined. */
 export function fixRoundNotRunReason(outcome: FixDispatchOutcome): string | undefined {
   if (typeof outcome !== "object" || !("roundNotRun" in outcome)) return undefined;
-  return `no fix round ran: ${outcome.reason}`;
+  return outcome.reviewRun === undefined ? `no fix round ran: ${outcome.reason}` : outcome.reason;
 }
 
 export type MovedFixHeadOutcome = { adopted: OpenPrView; evidence: FixDispatchEvidence } | { deferred: string };
@@ -17985,30 +18001,14 @@ function isDetachedFixDispatchFailure(line: Record<string, unknown>): boolean {
   return line.step === "sweep.fix.dispatch_failed" && typeof line.pr_number === "number" && typeof line.head_sha === "string";
 }
 
-/** W1-T5951 — a CodeQL repair is dispatched unless its latest key row is followed by a dispatch failure for that key. */
+/** W1-T5951/W1-T15005 — a failed launch or a recorded review deferral reopens the latest CodeQL marker. */
 function codeqlBlockerDispatched(lines: ReadonlyArray<Record<string, unknown>>, key: string): boolean {
-  let dispatched = false;
-  let taskId: string | undefined;
-  for (const line of lines) {
-    if (line.dedupe_key !== key) continue;
-    if (line.step === CODEQL_BLOCKER_DISPATCH_STEP) {
-      dispatched = true;
-      if (typeof line.task_id === "string") taskId = line.task_id;
-    }
-    else if (isDetachedFixDispatchFailure(line) ||
-      line.step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP) dispatched = false;
-  }
-  // The CodeQL marker is written before child admission. If a review claims the same head before
-  // a real fix.dispatch row exists, that marker records only a handoff attempt and must not keep
-  // the repair deduped after the review settles.
-  const head = key.slice(key.indexOf("@") + 1, key.indexOf("#"));
-  const prNumber = Number(key.slice(0, key.indexOf("@")));
-  const hasReviewAfterUnconfirmedHandoff = lines.some((line) => line.step === "review.pending_posted" &&
-    line.head_sha === head && (line.pr_number === prNumber || (taskId !== undefined && line.task_id === taskId)));
-  const hasRealDispatch = lines.some((line) => (line.step === "fix.dispatch" || line.step === "fix.retrigger") &&
-    line.head_sha === head && (taskId === undefined || line.task_id === taskId));
-  if (dispatched && hasReviewAfterUnconfirmedHandoff && !hasRealDispatch) return false;
-  return dispatched;
+  const at = lines.findLastIndex((line) => line.dedupe_key === key && line.step === CODEQL_BLOCKER_DISPATCH_STEP);
+  if (at < 0) return false;
+  const marker = lines[at];
+  return !lines.slice(at + 1).some((line) => line.dedupe_key === key &&
+    (isDetachedFixDispatchFailure(line) || fixAttemptDeferredForReview(line, marker) ||
+      (marker.fix_attempt_id === undefined && line.step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP)));
 }
 
 /** W1-T9433 — a stand-down the FLEET placed on itself (a fleet PAUSE/STOP hold, worker-admission or host
@@ -19927,7 +19927,7 @@ function codeScanningDispatchRead(
     line.pr_number === prNumber && line.head_sha === headSha);
   if (at < 0) return { kind: "none" };
   const intent = lines[at];
-  if (intent.phase === "deferred_review") {
+  if (intent.phase === "deferred_review" || lines.slice(at + 1).some(line => fixAttemptDeferredForReview(line, intent))) {
     return { kind: "retry", reason: "the exact-head review ended before the code-scanning fix rung started" };
   }
   const taskId = typeof intent.task_id === "string" ? fixLedgerTaskIdFor({ taskId: intent.task_id, prNumber }) : undefined;
@@ -20592,17 +20592,6 @@ function priorActionsFromLedger(
       // `review.posted`/`review.post_refused` branch above.
     }
   }
-  // A review claim that appeared after an acted sweep disposition can expose a detached handoff
-  // that never reached `fix.dispatch`. The disposition still says `acted:true`, but it did not
-  // start a round; release that stale dedup so a later pass can wait for the review and then retry.
-  // A real fix.dispatch/retrigger remains authoritative and keeps the existing same-head dedup.
-  for (const pr of openPrs ?? []) {
-    const taskId = fixLedgerTaskIdFor(pr);
-    const taskHead = `${String(taskId)}@${pr.headSha}`;
-    const hasReviewClaim = lines.some((line) => line.step === "review.pending_posted" && line.head_sha === pr.headSha &&
-      reviewRowNamesPr(line, reviewLedgerKeyFor(pr.taskId, pr.prNumber), pr.prUrl));
-    if (hasReviewClaim && !realFixDispatches.has(taskHead)) fixed.delete(`${pr.prNumber}@${pr.headSha}`);
-  }
   for (const [prHead, taskHead] of voidedFixes) if (!realFixDispatches.has(taskHead)) fixed.delete(prHead);
   for (const prHead of shedFixes.values()) fixed.delete(prHead);
   // W1-T5840 — a delivered FAILURE that a newer GitHub success contradicts is not a standing
@@ -21159,6 +21148,13 @@ export function fixSeedRead(
   if (seedAt < 0 || !taskId) return undefined;
   const row = lines[seedAt];
   const seed: FixSeed = { ...(typeof row.ts === "string" ? { ts: row.ts } : {}), ...(typeof row.run_id === "string" ? { runId: row.run_id } : {}) };
+  // Inline preparation can defer after a previous rung handed back the head. A detached
+  // handoff can also be recorded as acted before its child reaches the review gate.
+  const attempt = lines.findLast((line, at) => at > seedAt && disposed(line) && line.head_sha === pr.headSha &&
+    line.acted === false && typeof line.review_run === "string" && typeof line.fix_attempt_id === "string") ?? row;
+  if (typeof attempt.fix_attempt_id === "string" && lines.some(line => fixAttemptDeferredForReview(line, attempt))) {
+    return { kind: "ended", seed };
+  }
   let from = seedAt;
   while (from > 0 && !disposed(lines[from - 1])) from -= 1;
   const window = lines.slice(from);
@@ -26526,7 +26522,7 @@ async function runSweepPinned(
     }
     if (hosted === undefined) return false;
     if ("abandoned" in hosted) {
-      if (hosted.reason === "review-in-flight") return deferFixForReview(pr, claim, hosted.reviewRun, dedupeKey);
+      if (hosted.reason === "review-in-flight") return deferFixForReview(pr, claim, hosted.reviewRun, dedupeKey, evidence.sweepFixAttemptId);
       claim.release();
       appendLine(deps.ledgerPath, {
         run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: "sweep.fix.dispatch_failed",
@@ -26548,13 +26544,13 @@ async function runSweepPinned(
     return true;
   }
 
-  function deferFixForReview(pr: OpenPrView, claim: DetachedFixClaim, reviewRun: string, dedupeKey?: string): string {
+  function deferFixForReview(pr: OpenPrView, claim: DetachedFixClaim, reviewRun: string, dedupeKey?: string, attemptId?: string): string {
     claim.release();
     releaseFixCapacity(pr);
     appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP,
-      pr_number: pr.prNumber, head: pr.headSha, head_sha: pr.headSha, review_run: reviewRun,
+      pr_number: pr.prNumber, head: pr.headSha, head_sha: pr.headSha, review_run: reviewRun, fix_attempt_id: attemptId,
       ...(dedupeKey === undefined ? {} : { dedupe_key: dedupeKey }) });
-    return `fix round waits: review ${reviewRun} of head ${pr.headSha} is in flight`;
+    return fixReviewWaitReason(pr.headSha, reviewRun);
   }
 
   /** The detached fix dispatch: hosted as a run child when the installed host takes it (`evidence` names the decision to carry),
@@ -26567,7 +26563,7 @@ async function runSweepPinned(
     if (evidence !== undefined) {
       evidence = decideReviewInFlight(pr, evidence, deps.ledgerPath);
       const reviewRun = evidence.reviewInFlight?.reviewRun;
-      if (reviewRun !== undefined) return deferFixForReview(pr, claim, reviewRun, dedupeKey);
+      if (reviewRun !== undefined) return deferFixForReview(pr, claim, reviewRun, dedupeKey, evidence.sweepFixAttemptId);
     }
     const decided = evidence;
     if (decided !== undefined) {
@@ -26605,7 +26601,7 @@ async function runSweepPinned(
       { actionKind: "fix-dispatch", taskId: escalationTaskIdFor(pr), startedAtMs: deps.now?.(),
         fixKey: claim.fixKey, release: claim.release, abandon: claim.abandon },
     );
-    if (reviewRunAtDispatch !== undefined) return deferFixForReview(pr, claim, reviewRunAtDispatch, dedupeKey);
+    if (reviewRunAtDispatch !== undefined) return deferFixForReview(pr, claim, reviewRunAtDispatch, dedupeKey, decided?.sweepFixAttemptId);
   }
 
   function releaseFixCapacity(pr: OpenPrView): void {
@@ -28767,6 +28763,18 @@ async function runSweepPinned(
     // W1-T473: set true ONLY when a real `postReview` dep is wired and eligible, deferring this
     // PR's finalize call to the bounded concurrent batch after the loop rather than running inline.
     let deferredReview = false;
+    const recordFixAttempt = (evidence: FixDispatchEvidence): string => {
+      const id = randomUUID();
+      evidence.sweepFixAttemptId = id;
+      extraDisposedFields = { ...extraDisposedFields, fix_attempt_id: id };
+      return id;
+    };
+    const recordFixStandDown = (refusal: string | undefined): void => {
+      if (refusal === undefined) return;
+      [acted, standDownReason] = [false, refusal];
+      const reviewRun = fixWaitReviewRun(refusal);
+      if (reviewRun !== undefined) extraDisposedFields = { ...extraDisposedFields, review_run: reviewRun };
+    };
 
     // W1-T11171: a light pass that denies "conflicted" still lets in a conflict whose resolution needs no worker
     // (and that has not been attempted at this head and main), and only for that route.
@@ -28915,10 +28923,12 @@ async function runSweepPinned(
                   standDownReason = fixAdmission.reason;
                   break;
                 }
-                if (fixRoute.dispatchRow !== undefined) appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: CODE_SCANNING_FIX_DISPATCH_STEP,
-                  pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, dispatched: false, phase: "preparing", reason: fixRoute.reason, ...fixRoute.dispatchRow });
                 extraDisposedFields = fixRoute.disposed;
                 const fixEvidence = { unmetCriteria: [], ciFailures: fixRoute.ciFailures };
+                const attemptId = recordFixAttempt(fixEvidence);
+                if (fixRoute.dispatchRow !== undefined) appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: CODE_SCANNING_FIX_DISPATCH_STEP,
+                  pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, fix_attempt_id: attemptId,
+                  dispatched: false, phase: "preparing", reason: fixRoute.reason, ...fixRoute.dispatchRow });
                 if (deps.detachFixWait) {
                   const refusal = await detachFixDispatch(pr, (onPhase, decided) => fixClaim.run(() => deps.dispatchFix(pr, decided ?? fixEvidence, onPhase, fixClaim.control)), fixClaim, undefined, fixEvidence);
                   if (refusal?.startsWith("fix round waits: review ") && fixRoute.dispatchRow !== undefined) {
@@ -28927,15 +28937,13 @@ async function runSweepPinned(
                       head_sha: pr.headSha, dispatched: false, phase: "deferred_review", reason: refusal,
                       ...fixRoute.dispatchRow });
                   }
-                  if (refusal) [acted, standDownReason] = [false, refusal];
-                  const waitingReviewRun = fixWaitReviewRun(refusal);
-                  if (waitingReviewRun !== undefined) extraDisposedFields = { ...extraDisposedFields, review_run: waitingReviewRun };
+                  recordFixStandDown(refusal);
                   break;
                 }
                 const fixOutcome = await fixClaim.run(() => deps.dispatchFix(pr, fixEvidence));
                 if (fixOutcome !== undefined) spent = dispatchFixSpent(fixOutcome);
                 const declinedReason = fixClaimDeclinedReason(fixOutcome) ?? fixRoundNotRunReason(fixOutcome);
-                if (declinedReason) [acted, standDownReason] = [false, declinedReason];
+                recordFixStandDown(declinedReason);
                 break;
               }
               // W1-T5403: a handed-off head never met the in-run risk judge — judge it once here.
@@ -29414,6 +29422,11 @@ async function runSweepPinned(
                   break;
                 }
                 const dedupeKey = codeqlBlockerDedupeKey(pr, codeqlAlert);
+                const judgedCodeqlEvidence: FixDispatchEvidence = { unmetCriteria: [], ciFailures: [codeqlBlockerCiFailure(codeqlAlert)],
+                  progressDecision, codeqlDedupeKey: dedupeKey,
+                  progressApproach: progressDecision?.verdict === "change-approach" ? progressDecision.approach : undefined };
+                extraDisposedFields = { codeql_blocker_dedupe_key: dedupeKey };
+                const attemptId = recordFixAttempt(judgedCodeqlEvidence);
                 appendLine(deps.ledgerPath, {
                   run_id: deps.runId,
                   task_id: pr.taskId ?? "SWEEP",
@@ -29421,25 +29434,22 @@ async function runSweepPinned(
                   pr_number: pr.prNumber,
                   pr_url: pr.prUrl,
                   head_sha: pr.headSha,
+                  fix_attempt_id: attemptId,
                   dedupe_key: dedupeKey,
                   alert_number: codeqlAlert.alertNumber,
                   rule_id: codeqlAlert.ruleId,
                   path: codeqlAlert.path,
                   line: codeqlAlert.line,
                 });
-                extraDisposedFields = { codeql_blocker_dedupe_key: dedupeKey };
-                const codeqlEvidence = { unmetCriteria: [], ciFailures: [codeqlBlockerCiFailure(codeqlAlert)] };
-                const judgedCodeqlEvidence: FixDispatchEvidence = { ...codeqlEvidence, progressDecision, codeqlDedupeKey: dedupeKey,
-                  progressApproach: progressDecision?.verdict === "change-approach" ? progressDecision.approach : undefined };
                 if (deps.detachFixWait) {
                   const refusal = await detachFixDispatch(pr, (onPhase, decided) => codeqlClaim.run(() => deps.dispatchFix(pr, decided ?? judgedCodeqlEvidence, onPhase, codeqlClaim.control)), codeqlClaim, dedupeKey, judgedCodeqlEvidence);
-                  if (refusal) [acted, standDownReason] = [false, refusal];
-                  const waitingReviewRun = fixWaitReviewRun(refusal);
-                  if (waitingReviewRun !== undefined) extraDisposedFields = { ...extraDisposedFields, review_run: waitingReviewRun };
+                  recordFixStandDown(refusal);
                   break;
                 }
                 const codeqlOutcome = await codeqlClaim.run(() => deps.dispatchFix(pr, judgedCodeqlEvidence));
                 if (codeqlOutcome !== undefined) spent = dispatchFixSpent(codeqlOutcome);
+                const codeqlStandDown = fixRoundNotRunReason(codeqlOutcome);
+                if (fixWaitReviewRun(codeqlStandDown) !== undefined) recordFixStandDown(codeqlStandDown);
                 break;
               }
               const missingTrailerRepair = await applyMissingTaskTrailerRepair(pr);
@@ -30228,17 +30238,16 @@ async function runSweepPinned(
               if (flakeClaimsForHead(ledgerLines, pr.taskId, pr.headSha, pr.prNumber).length > 0) {
                 standDownReason = `flake claim refuted at ${pr.headSha} — dispatching a real fix round`;
               }
+              recordFixAttempt(fixEvidence);
               if (deps.detachFixWait) {
                 const refusal = await detachFixDispatch(pr, (onPhase, decided) => fixClaim.run(() => deps.dispatchFix(pr, decided ?? fixEvidence, onPhase, fixClaim.control)), fixClaim, undefined, fixEvidence);
-                if (refusal) [acted, standDownReason] = [false, refusal];
-                const waitingReviewRun = fixWaitReviewRun(refusal);
-                if (waitingReviewRun !== undefined) extraDisposedFields = { ...extraDisposedFields, review_run: waitingReviewRun };
+                recordFixStandDown(refusal);
                 break;
               }
               const dispatchOutcome = await fixClaim.run(() => deps.dispatchFix(pr, fixEvidence));
               if (dispatchOutcome !== undefined) spent = dispatchFixSpent(dispatchOutcome);
               const declinedReason = fixClaimDeclinedReason(dispatchOutcome) ?? fixRoundNotRunReason(dispatchOutcome);
-              if (declinedReason) [acted, standDownReason] = [false, declinedReason];
+              recordFixStandDown(declinedReason);
               break;
             }
             case "conflicted": {
@@ -30407,6 +30416,7 @@ async function runSweepPinned(
                 break;
               }
               // W1-T11170: an owned head's worker round is recorded before it starts, and comments after it lands.
+              recordFixAttempt(conflictedEvidence);
               const ownedDispatch = (onPhase?: DetachedFixPhaseObserver, control?: DetachedFixControl, carried?: FixDispatchEvidence) => async () => {
                 const decided = decideReviewInFlight(pr, carried ?? conflictedEvidence, deps.ledgerPath);
                 if (!ownedRound) return deps.dispatchFix(pr, decided, onPhase, control);
@@ -30445,16 +30455,14 @@ async function runSweepPinned(
               // W1-T2379: the conflicted twin of the blocked-fixable arm above, same reasoning.
               if (deps.detachFixWait) {
                 const refusal = await detachFixDispatch(pr, (onPhase, decided) => conflictedFixClaim.run(ownedDispatch(onPhase, conflictedFixClaim.control, decided)), conflictedFixClaim, undefined, conflictedEvidence);
-                if (refusal) [acted, standDownReason] = [false, refusal];
-                const waitingReviewRun = fixWaitReviewRun(refusal);
-                if (waitingReviewRun !== undefined) extraDisposedFields = { ...extraDisposedFields, review_run: waitingReviewRun };
+                recordFixStandDown(refusal);
                 break;
               }
               const conflictedDispatchOutcome = await conflictedFixClaim.run(ownedDispatch());
               if (conflictedDispatchOutcome !== undefined) spent = dispatchFixSpent(conflictedDispatchOutcome);
               const conflictedDeclinedReason = fixClaimDeclinedReason(conflictedDispatchOutcome) ??
                 fixRoundNotRunReason(conflictedDispatchOutcome);
-              if (conflictedDeclinedReason) [acted, standDownReason] = [false, conflictedDeclinedReason];
+              recordFixStandDown(conflictedDeclinedReason);
               break;
             }
             case "stale": {
