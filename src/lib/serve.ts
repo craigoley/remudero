@@ -26,6 +26,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Server } from "node:http";
 import { createOrReadPublished, HEX_SECRET_RE, InvalidSecretFileError } from "./fs-race-safe.js";
+import { readOperatorGithubLogins } from "./operator-github-logins.js";
 import { captureInstanceRegistryRuntimeProjection, InstanceRegistryRuntimeError,
   readSelectedInstanceRegistry, type RegistrySelectionInput, type RegistryFileIO } from "./instance-registry-selection.js";
 import { createSelectedRegistryObserver, observeSelectedRegistry, type SelectedRegistryConsumerOptions, type SelectedRegistryObserver, type RegistryConsumerTarget } from "./selected-registry-consumers.js";
@@ -77,7 +78,7 @@ import {
   DEFAULT_CI_INCIDENT_MAIN_BRANCH,
   type CiIncidentState,
 } from "./ci-incidents.js";
-import { loadEscalationLinkSecret, readEscalationLinkSecret, type EscalationOption, type EscalationOptionRoute } from "./escalate.js";
+import { escalationDestinationAt, escalationIssueRepositories, loadEscalationLinkSecret, readEscalationLinkSecret, type EscalationOption, type EscalationOptionRoute } from "./escalate.js";
 import { projectClassifiedHumanGates } from "./ask-classification.js";
 import { CODE_HEALTH_VIEW_NAME, validateCodeHealthRequest } from "./code-health-view.js";
 import { buildReadModelViewRoutes, oldestAsOf, viewKey, viewMode, type ViewAnswerSource, type ViewBodySource, type ViewProbeReader } from "./views.js";
@@ -367,9 +368,17 @@ export function githubWakeMarkerPaths(
 }
 
 /** W1-T14986: the hook config this serve resolved, for the supervisor's listener; undefined when serve takes no webhooks. */
+/** W1-T15280: whose escalation reply wakes, read when a surface decides: serve's own config list wins; without one
+ *  (production serve's config names none), the list the daemon last published, so a republish needs no restart. */
+function operatorGithubLoginsNow(deps: Pick<ServeDeps, "githubEventWake" | "fleetControlRoot">): readonly string[] | undefined {
+  return deps.githubEventWake?.operatorGithubLogins ?? readOperatorGithubLogins(deps.fleetControlRoot);
+}
+
 export function githubHookConfigOf(deps: Pick<ServeDeps, "githubEventWake" | "fleetControlRoot" | "questionsRoot" | "instances">): GithubHookConfig | undefined {
   const wake = deps.githubEventWake;
   if (!wake) return undefined;
+  // W1-T15280: read on every 60 s push, so the listener follows the daemon's republished list.
+  const operatorGithubLogins = operatorGithubLoginsNow(deps);
   return {
     repository: wake.repository,
     markerPaths: githubWakeMarkerPaths(wake.repository, deps.fleetControlRoot, { registryPath: daemonInstanceRegistryPath(deps.questionsRoot), ...deps.instances }),
@@ -377,6 +386,7 @@ export function githubHookConfigOf(deps: Pick<ServeDeps, "githubEventWake" | "fl
     dedupCapacity: wake.dedupCapacity ?? DEFAULT_GITHUB_EVENT_WAKE_DEDUP_CAPACITY,
     semanticCheckMode: wake.semanticCheckMode ?? DEFAULT_GITHUB_EVENT_WAKE_SEMANTIC_MODE,
     aggregateCheckNames: [...(wake.aggregateCheckNames ?? DEFAULT_GITHUB_EVENT_WAKE_AGGREGATE_CHECK_NAMES)],
+    ...(operatorGithubLogins ? { operatorGithubLogins: [...operatorGithubLogins] } : {}),
   };
 }
 
@@ -584,6 +594,8 @@ export interface ServeDeps {
   /** Shadow history uses the gateway's instance state roots; writes target the fleet registry. */
   onboardingGoLive?: GoLiveWiring;
   instances?: InstanceGatewayOptions;
+  /** W1-T15282: `config.operatorGithubLogins`, the logins the fleet liveness DOWN alarm assigns; absent assigns nobody. */
+  operatorGithubLogins?: readonly string[];
   /**
    * W1-T2269: console-owned `startInstallationTokenRefresh` (github-app.ts), as used by
    * serveCommand in run-task.ts. Exchange directly with GitHub; never couple the console's
@@ -614,6 +626,10 @@ export interface ServeDeps {
     dedupCapacity?: number;
     semanticCheckMode?: GithubEventWakeSemanticMode;
     aggregateCheckNames?: readonly string[];
+    /** Serve's OWN config.json operatorGithubLogins, so the operator's escalation reply wakes the sweep
+     *  (isOwnerEscalationReply). Only that: never a boot-time read of the daemon's published list, which the route and
+     *  the listener push read when they decide (W1-T15280). */
+    operatorGithubLogins?: readonly string[];
     counters?: WakeCounters;
   };
   /** W1-T4391: CI-flake producer seams; each defaults to the real job-log read, "main" and the system clock. */
@@ -3285,7 +3301,12 @@ function assembleServeRoutes(
   });
   // W1-T4088: the thread store is wired in production at last — the SAME file the inbox thread
   // routes and the daemon's responder use — so an escalation reply is accepted, not refused.
+  // W1-T14998: the fleet files escalations where this state directory routes them, so the reader, the index and the
+  // reply route take those issues as this repository's alongside its own legacy ones.
+  const escalationIssueRepositoryList = deps.assistantRepository === undefined ? undefined
+    : escalationIssueRepositories(...(deps.assistantRepository.split("/") as [string, string]), escalationDestinationAt(dirname(deps.ledgerPath)));
   const readEscalationConversation = createEscalationConversationReader({ repository: deps.assistantRepository,
+    ...(escalationIssueRepositoryList ? { issueRepositories: escalationIssueRepositoryList } : {}),
     threadStorePath: inboxThreadStorePath(deps.fleetControlRoot), ledgerPath: deps.ledgerPath,
     knownIssue: (url, identity) => {
       const state = deps.boardSnapshotSource?.current();
@@ -3295,6 +3316,7 @@ function assembleServeRoutes(
   // W1-T11110: the mailbox index reads the same saved thread store and the same board snapshot the
   // detail reader's provenance check uses, and projects correspondence through the same function.
   const readEscalationIndex = createEscalationConversationIndexReader({ repository: deps.assistantRepository,
+    ...(escalationIssueRepositoryList ? { issueRepositories: escalationIssueRepositoryList } : {}),
     threadStorePath: inboxThreadStorePath(deps.fleetControlRoot), readBoard: () => boardFlagsOf(deps.boardSnapshotSource?.current()) });
   const fleetControlDeps: PanelActionDeps = {
     root: deps.fleetControlRoot,
@@ -3302,6 +3324,7 @@ function assembleServeRoutes(
     issues: deps.issues,
     threadStorePath: inboxThreadStorePath(deps.fleetControlRoot),
     readEscalationConversation,
+    ...(deps.assistantRepository ? { escalationFeedbackRepository: deps.assistantRepository } : {}),
   };
   const questionDeps: PanelActionDeps = { root: deps.questionsRoot, ledgerPath: deps.ledgerPath, issues: deps.issues };
   const linkRefusals = createLinkRefusalRollup({ ledgerPath: deps.ledgerPath, clock: systemClock });
@@ -3659,6 +3682,7 @@ function assembleServeRoutes(
       ),
       semanticCheckMode: deps.githubEventWake?.semanticCheckMode,
       aggregateCheckNames: deps.githubEventWake?.aggregateCheckNames,
+      operatorGithubLogins: () => operatorGithubLoginsNow(deps),
       counters: deps.githubEventWake?.counters,
       log: deps.log,
       onCheckRunCompleted,
@@ -4172,8 +4196,8 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
   server.once("listening", liveAnalyticsCache.start);
   server.on("close", liveAnalyticsCache.stop);
   const startLedgerWriters = (): (() => void) => {
-    const stopLiveness = watchInstanceLiveness({ registryPath: daemonInstanceRegistryPath(deps.questionsRoot), ledgerPath: deps.ledgerPath, log: deps.log, ...deps.instances,
-      selectedRegistryObserver: routeAssembly.selectedRegistryObserver });
+    const stopLiveness = watchInstanceLiveness({ registryPath: daemonInstanceRegistryPath(deps.questionsRoot), ledgerPath: deps.ledgerPath, log: deps.log,
+      operatorGithubLogins: deps.operatorGithubLogins, ...deps.instances, selectedRegistryObserver: routeAssembly.selectedRegistryObserver });
     const stopInvariants = startIncidentInvariantsMonitor(deps.ledgerPath, { ...deps.incidentInvariants, log: deps.log });
     // W1-T5175: serve samples its memory from its own loop, beside the invariants it ledgers.
     // W1-T8711: the shared producer observation rides the sample cadence above (no timer of its own), once at start and

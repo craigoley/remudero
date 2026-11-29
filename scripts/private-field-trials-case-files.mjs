@@ -5,13 +5,17 @@ import { readFieldTrialsLedger } from "../src/lib/field-trials-flow.ts";
 import { systemClock } from "../src/lib/clock.ts";
 import { caseFileCommand, parseCasePrSnapshot } from "../src/lib/report-commands.ts";
 import { ghTextAsync } from "../src/lib/github-transport.ts";
-import { refreshInstallationToken } from "../src/lib/github-app.ts";
+import { refreshInstallationToken, startInstallationTokenRefresh } from "../src/lib/github-app.ts";
 import { loadPlan } from "../src/lib/plan.ts";
 import { resolveRepoLayout } from "../src/lib/repo-layout.ts";
 import { readTaskCaseLedgers } from "../src/lib/task-case-file.ts";
-import { buildFieldTrialsCaseFiles, caseLedgerWindowDays, creditsTask, ghPrListingPage, parseCarry, readCaseFileCatalog,
-  readCaseFileOpsCatalog } from "../src/lib/field-trials-case-files.ts";
+import { buildFieldTrialsCaseFiles, CaseFileTokenRefused, caseLedgerWindowDays, creditsTask, ghPrListingPage, parseCarry,
+  readCaseFileCatalog, readCaseFileOpsCatalog } from "../src/lib/field-trials-case-files.ts";
+import { isMainModule } from "./lib/argv.mjs";
 
+export async function main(_argv = process.argv.slice(2), { startTokenRefresh = startInstallationTokenRefresh,
+  buildCaseFiles = buildFieldTrialsCaseFiles, runCaseFileCommand = caseFileCommand,
+  error = console.error, log = console.log } = {}) {
 const repoRoot = process.env.RMD_FIELD_TRIALS_REPO_ROOT ?? "/app";
 const stateDir = process.env.RMD_FIELD_TRIALS_CORE_LEDGER ?? "/home/node/Remudero/state";
 const out = process.env.RMD_FIELD_TRIALS_CASE_OUT ?? join(stateDir, "field-trials", "case-files-latest.json");
@@ -21,23 +25,26 @@ const carryPath = join(dirname(out), "case-files-carry.json");
 const read = await readFieldTrialsLedger(stateDir);
 if (read.state === "unavailable") throw new Error(`field-trials case-file ledger unavailable: ${read.reason}`);
 const plan = loadPlan(resolveRepoLayout(repoRoot).planMonolith);
-if (process.env.GH_APP_ID && process.env.GH_APP_INSTALLATION_ID && process.env.GH_APP_PRIVATE_KEY_PATH) {
-  const token = await refreshInstallationToken({ env: process.env });
-  if (!token.ok) console.error(`field-trials case-files: GitHub App token unavailable (${token.reason}); exact PR reads may be unavailable`);
+// W1-T14906: a pass can outlive one installation token, so the token is renewed before it expires until the pass ends.
+const tokenLoop = startTokenRefresh({ log: undefined, env: process.env });
+if (tokenLoop.armed) {
+  const token = await tokenLoop.firstResult;
+  if (!token.ok) error(`field-trials case-files: GitHub App token unavailable (${token.reason}); exact PR reads may be unavailable`);
 }
+const remint = tokenLoop.armed ? () => refreshInstallationToken({ env: process.env }) : undefined;
 // W1-T14717: new core tasks are filed in the ops catalog, so select from both; a refused read falls back to the
 // daemon's last good snapshot (W1-T14564) and is named in the summary either way.
 const catalog = await readCaseFileCatalog(plan, () => readCaseFileOpsCatalog(stateDir));
 let carry;
 try { carry = parseCarry(JSON.parse(readFileSync(carryPath, "utf8"))); } catch { carry = undefined; }
 
-const result = await buildFieldTrialsCaseFiles(
+const result = await buildCaseFiles(
   { rows: read.rows, planIds: catalog.planIds, carry, opsCatalog: catalog.opsCatalog },
   // W1-T14728: one REST listing of every PR, newest update first, in place of a search per task.
   ghPrListingPage(ghTextAsync, "craigoley/remudero"),
   async (number) => JSON.parse(await ghTextAsync(["pr", "view", String(number), "--repo", "craigoley/remudero",
     "--json", "number,url,state,headRefOid,headRefName,body,mergedAt,statusCheckRollup"])),
-  { nowIso: () => systemClock.iso(), sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) },
+  { nowIso: () => systemClock.iso(), sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)), remint },
   async ({ selected, prNumbers, prReads, oldestCallTs }) => {
     const projection = new Map();
     const parsed = new Map();
@@ -54,7 +61,7 @@ const result = await buildFieldTrialsCaseFiles(
       source, prNumber: number, prUrl: raw?.url });
     }
     let printed = "";
-    const code = await caseFileCommand(["--tasks", selected.join(","), "--json"], {
+    const code = await runCaseFileCommand(["--tasks", selected.join(","), "--json"], {
       repoRoot, stateDir, resolveOwnerRepo: () => ({ owner: "craigoley", repo: "remudero" }), readTask: catalog.readTask,
       // The ledger read reaches back to the oldest selected call, so no called run falls outside its case file.
       readLedgers: (dir, taskIds, asOf) => readTaskCaseLedgers(dir, taskIds, asOf,
@@ -65,7 +72,14 @@ const result = await buildFieldTrialsCaseFiles(
     if (code !== 0) throw new Error(`field-trials case-file command refused (${code})`);
     return JSON.parse(printed);
   },
-);
+).catch((cause) => {
+  if (!(cause instanceof CaseFileTokenRefused)) throw cause;
+  // W1-T14906: the last good snapshot stays, and a non-zero exit lets the wrapper release its lock.
+  error(`field-trials case-files: stopped: ${cause.message}`);
+  return undefined;
+});
+tokenLoop.stop?.();
+if (result === undefined) return 1;
 
 mkdirSync(dirname(out), { recursive: true, mode: 0o700 });
 for (const [path, body] of [[carryPath, result.carry], [out, result.files]]) {
@@ -73,5 +87,12 @@ for (const [path, body] of [[carryPath, result.carry], [out, result.files]]) {
   writeFileSync(temporary, JSON.stringify(body), { mode: 0o600 });
   renameSync(temporary, path);
 }
-console.log(JSON.stringify({ event: "field_trials.case_files", asOf: result.files[0]?.asOf ?? null, ...result.summary,
+log(JSON.stringify({ event: "field_trials.case_files", asOf: result.files[0]?.asOf ?? null, ...result.summary,
   ledger: read.state, path: out, readFailures: result.readFailures }));
+return 0;
+}
+
+// diff-cov: process-boundary — the CLI translates the tested main() return into an exit code.
+if (isMainModule(import.meta.url)) {
+  main().then((code) => { process.exitCode = code; });
+}
