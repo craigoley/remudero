@@ -1909,7 +1909,8 @@ async function commitPartialScopeRepair(
       } catch (error) {
         typecheck = { outcome: "skipped", reason: `the worker's whole edit could not be written as a tree: ${String(error)}` };
       }
-      if (typecheck?.outcome === "fails") return { blocked: [...new Set([...blocked, ...scopePaths])].sort(), typecheck };
+      const blockedPaths = [...new Set([...blocked, ...scopePaths])].sort();
+      if (typecheck?.outcome === "fails") return { blocked: blockedPaths, typecheck };
       let head = candidate;
       if (blocked.length > 0) {
         const message = (await git(["show", "-s", "--format=%B", candidate])).trimEnd();
@@ -1917,7 +1918,7 @@ async function commitPartialScopeRepair(
       }
       await git(["update-ref", branch, head, base]);
       installed = true;
-      return { head, blocked, typecheck };
+      return { head, blocked: blockedPaths, typecheck };
     } finally {
       try {
         if (!installed) await copyFile(savedIndex, index);
