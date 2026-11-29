@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { checkCommitMessage } from "#src/lib/commit-message.js";
 import {
   fitDependabotTitle,
   overallSemverLevel,
@@ -55,12 +56,13 @@ test("W1-T14814 a sentence-case over-long action sha-pin title is lower-cased an
   }
 });
 
-test("W1-T14814 a sentence-case bump only lower-cases the verb", () => {
+test("W1-T14814 the subject-case rule triggers a verb-only fit for a short bump title", () => {
   const original = "build(deps): Bump Package from 3.1.1 to 3.1.2";
-  assert.deepEqual(fitDependabotTitle(original, ""), {
-    kind: "fitted",
-    title: "build(deps): bump Package from 3.1.1 to 3.1.2",
-  });
+  const corrected = "build(deps): bump Package from 3.1.1 to 3.1.2";
+  assert.deepEqual(checkCommitMessage(original).map(({ rule }) => rule), ["subject-case"]);
+  assert.deepEqual(fitDependabotTitle(original, ""), { kind: "fitted", title: corrected });
+  assert.deepEqual(checkCommitMessage(corrected), []);
+  assert.deepEqual(fitDependabotTitle(corrected, ""), { kind: "fits" });
 });
 
 test("W1-T14814 a lower-case title within the limit still fits", () => {
