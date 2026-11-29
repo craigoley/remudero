@@ -225,6 +225,16 @@ else
   [ "$ROOT_FS" = / ] && NESTED_COVERAGE_ROOTS="$NESTED_COVERAGE_ROOTS:/mnt/rmd"
 fi
 COVERAGE_LOCK_DIR="${RMD_CLEANUP_COVERAGE_LOCK_DIR:-/tmp}"
+# W1-T14972: regenerable caches no other pass reaches. Each list may hold globs; empty off the host layout.
+if [ "${RMD_CLEANUP_ROOT_FS:-/}" = / ] || [ -n "${RMD_CLEANUP_STATE_DISK+x}" ]; then
+  REVIEW_TMP_ROOTS="${RMD_CLEANUP_REVIEW_TMP_ROOTS-$STATE_DISK/*/tmp:$SCRATCH_DISK/rmd/rmd-state2/tmp:$CLEAN_HOME/rmd-state2/tmp}"
+  REGEN_COVERAGE_PATHS="${RMD_CLEANUP_REGEN_COVERAGE_PATHS-$STATE_DISK/host/coverage}"
+  SEED_VARIANT_PARENT="${RMD_CLEANUP_SEED_VARIANT_PARENT-$CLEAN_HOME/.local/share/remudero}"
+  SERVE_GENS_ROOTS="${RMD_CLEANUP_SERVE_GENS_ROOTS-$SCRATCH_DISK/rmd/rmd-state2/serve-gens*:$CLEAN_HOME/rmd-serve-gens*}"
+else
+  REVIEW_TMP_ROOTS="${RMD_CLEANUP_REVIEW_TMP_ROOTS-}"; REGEN_COVERAGE_PATHS="${RMD_CLEANUP_REGEN_COVERAGE_PATHS-}"
+  SEED_VARIANT_PARENT="${RMD_CLEANUP_SEED_VARIANT_PARENT-}"; SERVE_GENS_ROOTS="${RMD_CLEANUP_SERVE_GENS_ROOTS-}"
+fi
 SCRATCH_IDLE_MINUTES="${RMD_CLEANUP_SCRATCH_IDLE_MINUTES:-}"  # empty: the idle window
 DOCKER_CMD="${RMD_CLEANUP_DOCKER:-docker}"
 
@@ -1291,6 +1301,99 @@ sweep_home_clone_worktrees() {
       retire_orphan_home_tree "$clone" "$d"
     done
   done < <(printf '%s\n' "$HOME_CLONES" | tr ':' '\n' | awk 'NF && !seen[$0]++')
+}
+# ── W1-T14972: regenerable caches ──
+# Each class is removed only when its owner's own proof says it is unused, and only once idle past the window:
+#   review folders   governed-app-review-* under an instance tmp folder, judged as a scratch unit (repositories in
+#                    it must be clean and published, and nothing may hold or borrow it);
+#   coverage caches  each REGEN_COVERAGE_PATHS entry, while no live coverage lock names it;
+#   seed variants    a dependencies-* store beside the account's current one, when no consumer record names a
+#                    checkout that still exists (or one in another mount namespace) and no link points into it;
+#   serve folders    an entry of a serve generations folder other than its two slots, a and b.
+# INVARIANT the-live-member-is-kept: the current seed store, serve's slots a and b (its current and previous
+# generations) and a cache under a held lock are never removed.
+expand_roots() {   # expand_roots <colon list>: each entry, globs expanded to the folders that exist
+  local entry path
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    case "$entry" in
+      *[*?[]*) for path in $entry; do [ -d "$path" ] && [ ! -L "$path" ] && printf '%s\n' "$path"; done ;;
+      *) [ -d "$entry" ] && [ ! -L "$entry" ] && printf '%s\n' "$entry" ;;
+    esac
+  done < <(printf '%s\n' "$1" | tr ':' '\n') | awk 'NF && !seen[$0]++'
+}
+# seed_variant_unreferenced <store>: fails with SCRATCH_REASON when a consumer record names a checkout that exists,
+# one from another mount namespace, or the registry cannot be read.
+seed_variant_unreferenced() {
+  local store="$1" rec checkout ns here recs
+  here="$(readlink /proc/self/ns/mnt 2>/dev/null)" || here="host"
+  recs="$(find "$store" -mindepth 3 -maxdepth 3 -path '*/consumers/*.json' -type f 2>/dev/null)" ||
+    { SCRATCH_REASON="consumer registry scan failed (unknown)"; return 1; }
+  while IFS= read -r rec; do
+    [ -n "$rec" ] || continue
+    checkout="$(sed -n 's/.*"checkout":"\([^"]*\)".*/\1/p' -- "$rec" 2>/dev/null)"
+    ns="$(sed -n 's/.*"mountNamespace":"\([^"]*\)".*/\1/p' -- "$rec" 2>/dev/null)"
+    [ -n "$checkout" ] || { SCRATCH_REASON="consumer record $rec unreadable"; return 1; }
+    if [ -n "$ns" ] && [ "$ns" != "$here" ] && [ "$ns" != host ]; then SCRATCH_REASON="consumer $checkout in mount namespace $ns"; return 1; fi
+    if [ -e "$checkout" ]; then SCRATCH_REASON="consumer checkout $checkout exists"; return 1; fi
+  done <<< "$recs"
+  return 0
+}
+regen_remove() {   # regen_remove <path> <class> <why>: the shared idle, open and mount checks, then removal
+  local p="$1" class="$2" why="$3" bytes
+  is_idle "$p"; case "$?" in
+    0) ;;
+    1) log "KEEP $p: $class written within $(fmt_minutes "$IDLE_MINUTES")"; return ;;
+    *) log "KEEP $p: $class activity probe failed (unknown)"; return ;;
+  esac
+  if is_open "$p"; then log "KEEP $p: $class held open by a process"; return; fi
+  if [ "$DOCKER_OK" != 1 ] || is_docker_mount "$p"; then log "KEEP $p: $class mounted by a container or mounts unread"; return; fi
+  bytes="$(du_bytes "$p")"
+  log "REMOVE $p: $why (${bytes:-unknown} bytes)"
+  act rm -rf -- "$p" && tally "$class ${p%/*}" "$bytes"
+}
+sweep_regenerable_caches() {
+  local root unit p current name
+  while IFS= read -r root; do
+    for unit in "$root"/governed-app-review-*; do
+      [ -d "$unit" ] && [ ! -L "$unit" ] || continue
+      sweep_scratch_unit "$unit"
+    done
+  done < <(expand_roots "$REVIEW_TMP_ROOTS")
+  while IFS= read -r p; do
+    [ -e "$p" ] && [ ! -L "$p" ] || continue
+    if ! coverage_lock_free "$p"; then log "KEEP $p: coverage cache; $LOCK_REASON"; continue; fi
+    regen_remove "$p" coverage-cache "coverage cache idle past the window, no lock held"
+  done < <(printf '%s\n' "$REGEN_COVERAGE_PATHS" | tr ':' '\n' | awk 'NF && !seen[$0]++')
+  if [ -n "$SEED_VARIANT_PARENT" ] && [ -d "$SEED_VARIANT_PARENT" ]; then
+    # The current store: the account's configured root (dependency-seeds.json), the override, or the default name.
+    # A config file that cannot be read leaves every variant in place.
+    local cfg="$CLEAN_HOME/.config/remudero/dependency-seeds.json" configured="" cfg_ok=1
+    if [ -e "$cfg" ]; then
+      configured="$(tr -d '\n' < "$cfg" 2>/dev/null | sed -n 's/.*"root"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')" || cfg_ok=0
+      [ -r "$cfg" ] || cfg_ok=0
+    fi
+    current=" ${SEED_VARIANT_PARENT%/}/dependencies ${configured%/} ${RMD_DEPENDENCY_SEED_ROOT%/} "
+    for p in "$SEED_VARIANT_PARENT"/dependencies-*; do
+      [ -d "$p" ] && [ ! -L "$p" ] || continue
+      case "$current" in *" $p "*) log "KEEP $p: the current dependency seed store"; continue ;; esac
+      [ "$cfg_ok" = 1 ] || { log "KEEP $p: seed variant; $cfg is unreadable"; continue; }
+      [ -f "$p/.rmd-dependency-seed-root.json" ] || { log "KEEP $p: not a dependency seed store"; continue; }
+      if ! seed_variant_unreferenced "$p"; then log "KEEP $p: seed variant; $SCRATCH_REASON"; continue; fi
+      [ "$HELD_LINKS_TAKEN" = 1 ] || { held_seed_links; HELD_LINKS_TAKEN=1; }
+      if ! held_unit_unreferenced "$p" seed; then log "KEEP $p: seed variant; $SCRATCH_REASON"; continue; fi
+      regen_remove "$p" seed-variant "seed variant that is not the current store and that nothing uses"
+    done
+  fi
+  while IFS= read -r root; do
+    for p in "$root"/* "$root"/.[!.]* "$root"/..?*; do
+      [ -d "$p" ] && [ ! -L "$p" ] || continue
+      name="${p##*/}"
+      case "$name" in a|b) continue ;; esac   # serve's two slots: its current and previous generations
+      if [ -e "$p/.git" ] || [ -L "$p/.git" ]; then sweep_scratch_unit "$p"; continue; fi
+      regen_remove "$p" serve-folder "serve generations folder entry neither slot names"
+    done
+  done < <(expand_roots "$SERVE_GENS_ROOTS")
 }
 sweep_live_checkout() {
   local checkout="${1%/}" wt child status top
@@ -3180,6 +3283,7 @@ if [ "$ONLY_TMP" != 1 ]; then
   done < <(printf '%s\n' "$WORKTREE_ROOTS" | tr ':' '\n')
 
   sweep_home_clone_worktrees
+  sweep_regenerable_caches
   sweep_shadowed_worktree_roots
   while IFS= read -r checkout; do
     [ -n "$checkout" ] && sweep_live_checkout "$checkout"
