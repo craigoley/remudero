@@ -8,7 +8,8 @@ import { taskRulingPin } from "#src/lib/task-linter.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { preDispatchContractRevision, readPriorRefusal } from "#src/lib/dispatch-repair.js";
 import { taskContractRevision } from "#src/lib/escalate.js";
-import { loadPlanFromYaml, parseTasksFromYaml } from "#src/lib/plan.js";
+import { parseTasksFromYaml } from "#src/lib/plan.js";
+import { checkoutAdmission } from "#src/lib/proof-amendment.js";
 import {
   draftRefusalAmendment, holdTaskForRefusal, newPathScopeRefusalCandidates, newPathScopeRefusalPaths,
 } from "#src/lib/refusal-amendment.js";
@@ -55,6 +56,11 @@ test("W1-T14819 criterion 1: a new-path scope refusal drafts a pointer amendment
   assert.equal(actual.rows.filter((r) => r.step === "fix.dispatch").length, 1);
   assert.equal(actual.pushes, 0);
   assert.deepEqual(actual.issues, []);
+  const refusal = actual.rows.find((r) => r.outcome === "refused" && r.reason === "amended-shard-lint");
+  const detail = String(refusal?.detail);
+  assert.match(detail, /verify:human — not auto-runnable by the proto-runner; .*exist in neither/);
+  assert.deepEqual(newPathScopeRefusalPaths(taskId, { ...missing, detail: detail.split("; ")[0]! }, [path]), []);
+  assert.deepEqual(newPathScopeRefusalPaths(taskId, { ...missing, detail: `${detail}; sizing: another blocker` }, [path]), []);
   assert.deepEqual(actual.rows.find((r) => r.outcome === "new-path-amendment-needed")?.paths, [path]);
   assert.deepEqual(newPathScopeRefusalPaths(taskId, missing, [path]), [path]);
   const candidates = newPathScopeRefusalCandidates([request, request], () => revision);
@@ -81,8 +87,11 @@ test("W1-T14819 criterion 1: a new-path scope refusal drafts a pointer amendment
   assert.match(text, /Save that head as a recovery ref and file a successor/);
 });
 
-test("W1-T14819 criterion 2: no further fix round or escalation follows a new-path refusal", async () => {
-  const rows: Record<string, unknown>[] = [request];
+test("W1-T14819 criterion 2: no further fix round or escalation follows a new-path refusal", async (t) => {
+  const actual = await scopeRound(t, "new-path");
+  const actualRequest = actual.rows.find((row) => row.outcome === "new-path-amendment-needed");
+  assert.ok(actualRequest);
+  const rows = [actualRequest];
   let dispatched = 0, escalated = 0, drafted = 0;
   const amended = taskContractRevision({ ...task, files: [...(task.files ?? []), path] });
   let current = revision;
@@ -107,7 +116,7 @@ test("W1-T14819 criterion 2: no further fix round or escalation follows a new-pa
   const receipts = rows.filter((row) => row.step === "fix.scope_amendment" && row.outcome === "new-path-amendment-drafted");
   assert.equal(receipts.length, 1);
   assert.equal(receipts[0]?.amendment_url, amendmentUrl);
-  assert.equal(receipts[0]?.head_sha, oldHead);
+  assert.equal(receipts[0]?.head_sha, actualRequest.head_sha);
   current = amended;
   await runSweep([pr], deps);
   assert.equal(dispatched, 1);
@@ -156,6 +165,12 @@ async function scopeRound(t: TestContext, mode: "new-path" | "missing-shard") {
   const pinned = parseTasksFromYaml(stringify([body]), shardPath)[0]!;
   const machine = stringify([{ ...body, risk_ruling: { verdict: "low", action: "proceed", confidence: 0.9,
     reasons: ["bounded fixture"], judged_at: "2026-11-01T00:00:00.000Z", pin: taskRulingPin(pinned) } }]);
+  const amendmentBase = ownedFixtureDir(t, "scope-amendment-base").dir;
+  mkdirSync(join(amendmentBase, "plan", "tasks.d"), { recursive: true });
+  mkdirSync(join(amendmentBase, dirname(declared)), { recursive: true });
+  writeFileSync(join(amendmentBase, "plan", "tasks.yaml"), "[]\n");
+  writeFileSync(join(amendmentBase, shardPath), machine);
+  writeFileSync(join(amendmentBase, declared), "export const verified = 1;\n");
   const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
   const rows: Record<string, unknown>[] = [];
   const issues: string[] = [];
@@ -185,9 +200,8 @@ async function scopeRound(t: TestContext, mode: "new-path" | "missing-shard") {
       scopeAmendmentWritePorts: {
         repoDir: repo.dir, findShard: () => mode === "missing-shard" ? undefined : { path: shardPath, text: machine },
         lookupIdentity: () => undefined, probeExisting: () => undefined,
-        worktreePathFor: () => "/unused/plan", worktreeAdd: () => {}, worktreeRemove: () => {},
-        machineFilingAdmission: () => ({ plan: loadPlanFromYaml(machine, shardPath), releasedIds: new Set([taskId]),
-          pathExists: (file) => file !== path }),
+        worktreePathFor: () => amendmentBase, worktreeAdd: () => {}, worktreeRemove: () => {},
+        machineFilingAdmission: checkoutAdmission,
         writeFile: noPlanWrite, gitAdd: noPlanWrite, gitCommit: noPlanWrite, gitPush: noPlanWrite, createPr: noPlanWrite,
         recordIdentity: noPlanWrite, updateBranch: noPlanWrite,
       },

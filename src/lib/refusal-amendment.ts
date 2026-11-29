@@ -526,12 +526,19 @@ export interface NewPathScopeRefusal {
 const validScopePath = (path: string) =>
   /^[\w@.-]+(?:\/[\w@.-]+)*$/.test(path) && path.split("/").every((part) => part !== "." && part !== "..");
 
-/** Only the machine admission check's single, exact missing-path refusal qualifies. */
+/** Accept the exact missing-path refusal, with the selectability warning introduced by the amendment's own repark. */
 export function newPathScopeRefusalPaths(
   taskId: string, refusal: { reason: string; detail: string }, requested: readonly string[],
 ): string[] {
-  const prefix = `machine-filing-admission: task ${taskId} declares file path(s) that exist in neither the checkout nor the base tree: `;
-  if (refusal.reason !== "amended-shard-lint" || !refusal.detail.startsWith(prefix)) return [];
+  if (refusal.reason !== "amended-shard-lint") return [];
+  const admission = "machine-filing-admission: ";
+  const repark = `task ${taskId} is not selectable by runnableCandidates under the current releasedIds: ` +
+    `task ${taskId} is verify:human — not auto-runnable by the proto-runner; `;
+  const missing = `task ${taskId} declares file path(s) that exist in neither the checkout nor the base tree: `;
+  const direct = admission + missing;
+  const afterRepark = admission + repark + missing;
+  const prefix = refusal.detail.startsWith(afterRepark) ? afterRepark : direct;
+  if (!refusal.detail.startsWith(prefix)) return [];
   const paths = refusal.detail.slice(prefix.length).split(", ");
   return paths.every((path) => validScopePath(path) && requested.includes(path)) ? [...new Set(paths)] : [];
 }
