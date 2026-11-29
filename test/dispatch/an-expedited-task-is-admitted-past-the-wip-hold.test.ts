@@ -499,6 +499,39 @@ test("W1-T15171 criterion 3: an expedite tick starts no ordinary work: a kick wa
   assert.ok(deferrals.length >= 2 && deferrals.every((row) => row.tier === "growing"), JSON.stringify(deferrals));
 });
 
+test("W1-T15171 criterion 3: an ordinary kick survives the expedite-only hold until its dependency merges", async (t) => {
+  for (const historyWired of [false, true]) {
+    const ledger = expediteHistory(t);
+    const { plan } = fixture(t, [
+      { id: "ORDINARY", priority: 1 },
+      { id: "PREREQUISITE", priority: 2 },
+      { id: "KICKED", priority: 3, depends_on: ["PREREQUISITE"] },
+      { id: "MERGED", priority: 4, expedite: "operator request" },
+    ]);
+    let holdCleared = false;
+    let kickPending = true;
+    const clears: Array<{ id: string; holdCleared: boolean }> = [];
+    const started: string[] = [];
+    await runDaemon(plan, {
+      ...hostIndependentDaemonDeps(),
+      refreshMerged: () => (id) => id === "MERGED" || (holdCleared && id === "PREREQUISITE"),
+      checkQueueGovernor: () => holdCleared ? undefined : growing,
+      readExpeditePastWipHistory: historyWired ? expeditePastWipHistoryReader(ledger.ledgerPath) : undefined,
+      pendingKicks: () => kickPending ? [{ taskId: "KICKED", origin: "console" }] : [],
+      clearKick: (id) => { clears.push({ id, holdCleared }); kickPending = false; },
+      log: ledger.log,
+      runOne: async (id) => { started.push(id); return result(id); },
+      checkStop: () => started.length > 0 ? "test done" : undefined,
+      sleep: async () => { holdCleared = true; },
+    }, { laneCount: 1, wipLimit: 10, max: 1 });
+    const rows = readLedgerLines(ledger.ledgerPath);
+    assert.equal(rows.filter((row) => row.step === "daemon.queue_governor").length, 1);
+    assert.deepEqual(started, ["KICKED"], `history wired: ${historyWired}`);
+    assert.deepEqual(clears, [{ id: "KICKED", holdCleared: true }]);
+    assert.equal(rows.some((row) => row.step === "console.kick_refused"), false);
+  }
+});
+
 test("W1-T15171 criterion 3: an expedite-only tick cannot page for held ordinary work", async (t) => {
   for (const kind of ["expedite-only", "ordinary"] as const) {
     const ledger = expediteHistory(t);

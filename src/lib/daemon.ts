@@ -9194,11 +9194,13 @@ export async function runDaemon(
     let forcedKick: DaemonKick | undefined;
     if (deps.pendingKicks) {
       for (const kick of deps.pendingKicks()) {
+        const task = planForBatch.byId.get(kick.taskId);
+        // An expedite-only tick leaves all other kicks pending, even if their eligibility has changed.
+        if (tickExpedite && (!task || declaredExpediteReason(task) === "")) continue;
         const refuse = (reason: string) => {
           deps.clearKick?.(kick.taskId, kick.repo);
           log("console.kick_refused", { task: kick.taskId, origin: kick.origin, reason, ...kickRepoField(kick) });
         };
-        const task = planForBatch.byId.get(kick.taskId);
         if (!task) { refuse("unknown task id"); continue; }
         if (isMerged(kick.taskId) || pendingMergedCredit.has(kick.taskId)) { refuse("already merged — stale kick"); continue; }
         if (deps.isCreditIndeterminate?.(kick.taskId)) {
@@ -9221,12 +9223,6 @@ export async function runDaemon(
         break;
       }
     }
-    // W1-T15171: an expedite tick starts only an expedited task; any other kick waits, pending, for the hold to clear.
-    if (tickExpedite && forcedNext && declaredExpediteReason(forcedNext) === "") {
-      forcedNext = undefined;
-      forcedKick = undefined;
-    }
-
     // W1-T10799: a managed target with no daemon of its own runs ONE bounded job here, in a lane of this daemon's shared
     // lane and WIP accounting. Core's own kick has priority, and a second request in the same tick defers behind the first:
     // this adds no capacity. W1-T14600: the job is admitted when a lane is free under min(lane target, WIP budget), the
