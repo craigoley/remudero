@@ -49,7 +49,18 @@ test("W1-T15207 criterion 1: one identifier changes and the gardener preserves i
     ["let v: any;", "let v: Payload;"],
     ["let v: Map<string, number>;", "let v: Map<Text, number>;"],
     ["type T = keyof object;", "type T = keyof Shape;"],
+    ["type Id = string;", "type Id = SessionId;"],
+    ["export type Rows = Record<string, any>;", "export type Rows = Record<string, Row>;"],
+    ["const read: () => string = load;", "const read: () => Name = load;"],
+    ["function f(a: string, b: object) {}", "function f(a: string, b: Shape) {}"],
+    ["let t: [string, number];", "let t: [Text, number];"],
   ] as const) assert.equal(pureIdentifierRename(before, after), undefined, before);
+  // The same keywords as values stay names: a binding, an argument after a comma, an assignment's right side.
+  for (const [before, after, old, next] of [
+    ["const string = 1;", "const text = 1;", "string", "text"],
+    ["call(a, object);", "call(a, shape);", "object", "shape"],
+    ["const x: Box = symbol;", "const x: Box = marker;", "symbol", "marker"],
+  ] as const) assert.deepEqual(pureIdentifierRename(before, after), { old, next }, before);
   assert.deepEqual(pureIdentifierRename("(deps.old ?? old)(a);", "(deps.next ?? next)(a);", { repeated: true }), { old: "old", next: "next" });
   assert.equal(pureIdentifierRename("(deps.old ?? old)(a);", "(deps.next ?? next)(a);"), undefined);
 
@@ -115,7 +126,10 @@ test("W1-T15207 criterion 3: a changed reader, a comment or identifier, and no r
 
 const MOUNT = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
 type Row = Record<string, unknown> & { step: string };
-type RoundKind = "harness" | "worker" | "worker-dirty-reader" | "worker-needs-design-commit" | "worker-needs-design-shell" | "genuine";
+type RoundKind = "harness" | "worker" | "worker-dirty-reader" | "worker-needs-design-commit" | "worker-needs-design-shell" |
+  "harness-generator" | "worker-generator" | "genuine";
+/** A ci-log red whose own log names a declared generator: its first `:check` fails, so a worker round runs first. */
+const GENERATOR_RED = { name: "docs-index-check", logTail: "Run 'npm run docs-index' and commit the result." };
 /** NEEDS_DESIGN reports whose remedies continue the rung: a harness commit, and a fresh worker for a dead shell. */
 const NEEDS_DESIGN_REPORTS: Partial<Record<RoundKind, string>> = {
   "worker-needs-design-commit": "commit message rewrite is prohibited",
@@ -143,14 +157,35 @@ async function fixRung(t: TestContext, kind: RoundKind) {
   const prompts: string[] = [];
   const pushes: string[] = [];
   const harnessCommits: string[] = [];
+  const generatorCommits: string[] = [];
+  let checks = 0;
+  const generator = kind.endsWith("-generator") ? {
+    packageScripts: { "docs-index": "node scripts/docs-index.mjs", "docs-index:check": "node scripts/docs-index.mjs --check" },
+    runGeneratorScript: async (script: string) => {
+      if (script.endsWith(":check")) return { status: ++checks === 1 ? 1 : 0, stdout: "", stderr: checks === 1 ? "stale" : "" };
+      mkdirSync(join(repo.dir, "docs"), { recursive: true });
+      put("docs/index.json", `{"run":${checks}}\n`);
+      return { status: 0, stdout: "", stderr: "" };
+    },
+    commitGeneratorOutput: ({ message }: { cwd: string; message: string }) => {
+      const changed = repo.git("status", "--porcelain") !== "";
+      repo.git("add", "-A");
+      if (changed) repo.git("commit", "-q", "-m", message);
+      const sha = repo.git("rev-parse", "HEAD");
+      if (changed) generatorCommits.push(sha);
+      return { sha, changed };
+    },
+  } : {};
   const outcome = await runFixRung({
+    ...(kind.endsWith("-generator") ? { ciFailures: [GENERATOR_RED] } : {}),
     taskId: TASK, runId: "rename-dodge-run", task: { id: TASK, title: "fix the census", files: [SOURCE, READER] },
     prUrl: "https://github.com/craigoley/remudero/pull/21071", branch, worktreePath: repo.dir,
     initialSessionId: "initial", mount: MOUNT, settingsFile: join(repo.dir, "settings.json"),
-    config: { root: repo.dir, workerProviders: { harnessCommitsFix: kind === "harness" || kind === "genuine" } } as Config,
+    config: { root: repo.dir, workerProviders: { harnessCommitsFix: kind.startsWith("harness") || kind === "genuine" } } as Config,
     budgetUsd: 10, strikeCap: 2, initialReview: review(base, false),
     reviewBase: { owner: "craigoley", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: MOUNT },
     deps: {
+      ...generator,
       spawn: async (args: SpawnWorkerArgs) => {
         prompts.push(String(args.prompt));
         if (prompts.length === 1) {
@@ -199,7 +234,7 @@ async function fixRung(t: TestContext, kind: RoundKind) {
       }),
     },
   });
-  return { outcome, rows, prompts, pushes, harnessCommits };
+  return { outcome, rows, prompts, pushes, harnessCommits, generatorCommits };
 }
 
 test("W1-T15207 criterion 4: both commit ownership modes refuse the dodge and tell the next strike how to rework it", async (t) => {
@@ -208,7 +243,8 @@ test("W1-T15207 criterion 4: both commit ownership modes refuse the dodge and te
   assert.deepEqual(renamePairs(patch(SOURCE, `export const call = (deps) => (deps.${OLD} ?? ${OLD})();`,
     `export const call = (deps) => (deps.${NEXT} ?? ${NEXT})();`)), [{ old: OLD, next: NEXT }]);
   const expected = `census-rename-dodge: ${OLD} → ${NEXT} leaves an unchanged reader at ${READER}:2`;
-  for (const kind of ["harness", "worker", "worker-dirty-reader", "worker-needs-design-commit", "worker-needs-design-shell"] as const) {
+  for (const kind of ["harness", "worker", "worker-dirty-reader", "worker-needs-design-commit", "worker-needs-design-shell",
+    "harness-generator", "worker-generator"] as const) {
     const run = await fixRung(t, kind);
     assert.deepEqual(run.pushes, [], kind);
     assert.deepEqual(run.harnessCommits, [], kind);
@@ -218,6 +254,11 @@ test("W1-T15207 criterion 4: both commit ownership modes refuse the dodge and te
     if (NEEDS_DESIGN_REPORTS[kind]) {
       assert.ok(refusals.length >= 2, `${kind}: ${refusals.length}`);
       assert.ok(run.rows.some((row) => row.step === "fix.needs_design_routed"), kind);
+    } else if (kind.endsWith("-generator")) {
+      // The generator's own commit carries the refused change on top (git add -A takes a dirty one): never pushed.
+      assert.equal(run.generatorCommits.length, 1, kind);
+      const held = refusals.filter((row) => row.site === "rung.generator_fix");
+      assert.deepEqual(held.map((row) => [row.head_sha, row.reason]), [[run.generatorCommits[0], expected]], kind);
     } else assert.equal(refusals.length, 2, kind);
     for (const refusal of refusals.slice(0, 2)) assert.equal(refusal.reason, expected, kind);
     assert.ok(run.prompts[1]?.includes(expected), kind);
@@ -245,6 +286,8 @@ test("W1-T15207 criterion 5: a merge round is judged on its own renames, never o
   const base = repo.git("rev-parse", "HEAD");
   repo.git("checkout", "-q", "main");
   put("src/a.ts", "export function outcome() {}\noutcome();\n");
+  // main also edits an unrelated line of the reader: the round leaves it as main has it, so it is still unchanged.
+  put("test/reader.test.ts", 'const call = /\\bresult\\(/;\nconst named = "helper";\nconst unrelated = 1;\n');
   repo.git("commit", "-q", "-am", "main renames result without its reader");
   repo.git("checkout", "-q", "run");
   const judge = async (head?: "HEAD") => {
@@ -268,4 +311,6 @@ test("W1-T15207 criterion 5: a merge round is judged on its own renames, never o
   assert.equal(await judge(), ownRename, "the round's own rename beside the merge is refused");
   repo.git("commit", "-q", "-am", "rename the helper");
   assert.equal(await judge("HEAD"), ownRename, "and refused once committed");
+  put("test/reader.test.ts", 'const call = /\\bresult\\(/;\nconst named = "assist";\nconst unrelated = 1;\n');
+  assert.equal(await judge(), undefined, "a reader the round itself moves to the new name lets the rename land");
 });

@@ -2586,6 +2586,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   } = fixCommandHelpers(host);
   const roundRows: Record<string, unknown>[] = [];
   let renameDodgeBaseSha: string | undefined;
+  const renameDodgeAt = async (base: string, head?: "HEAD") => {
+    const input = await readRenameDodgeRound(opts.worktreePath, base, head);
+    return input && await renameDodgeRefusal(input);
+  };
   const readHostedProofs: HostedFixProofReader = opts.hostedProofReader ?? ((headSha, proofs) =>
     readHostedFixProofResults({ owner: opts.reviewBase.owner, repo: opts.reviewBase.repo, headSha, proofs }));
   let roundModelFields: { requested_model: string | null; served_model: string | null; served_model_reason?: string } | undefined;
@@ -3768,6 +3772,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           runScript: runGeneratorScript,
           commit: (o) => commitGeneratorOutput(o),
           push: async (o) => {
+            const renamed = renameDodgeBaseSha === undefined ? undefined : await renameDodgeAt(renameDodgeBaseSha, "HEAD");
+            if (renamed) {
+              generatorPush = "refused";
+              deps.log("fix.commit_refused", { site: "rung.generator_fix", head_sha: o.expectedHeadSha, reason: renamed });
+              deps.log("fix.done", { site: "rung.generator_fix", head_sha: o.expectedHeadSha, subtype: "commit_refused" });
+              return;
+            }
             generatorPush = await landRoundPush(() => deps.push(o.cwd, o.branch, o.expectedHeadSha, undefined, ownedSessionPushGuard), o.expectedHeadSha, "rung.generator_fix");
             if (generatorPush === undefined) await roundLanding(o.expectedHeadSha); // W1-T14628: a landed generator push edits the comment too
           },
@@ -5137,9 +5148,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const workerHeadCreatedLocally = host.workerCreatedCurrentHead(opts.worktreePath, workerHeadReflogBefore);
     const checkRoundRename = async (head?: "HEAD") => {
       const base = renameDodgeBaseSha ?? roundStartSha;
-      if (base === undefined) return undefined;
-      const input = await readRenameDodgeRound(opts.worktreePath, base, head);
-      return input && await renameDodgeRefusal(input);
+      return base === undefined ? undefined : renameDodgeAt(base, head);
     };
     let renameRefusal = await checkRoundRename();
 

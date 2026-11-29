@@ -1,3 +1,5 @@
+import { readFile as readTextFile } from "node:fs/promises";
+import { join } from "node:path";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 import { hostWorktreeGitAsync, WorktreePointerRefusedError } from "./worktree-git.js";
 
@@ -61,15 +63,40 @@ function* scanSourceTokens(source: string): Generator<{ kind: SyntaxKind; text: 
   }
 }
 
-/** Type keywords: in a type position they name a type, not a binding (`: any` → `: Payload` is no rename). */
+/** Type keywords: in a type they name a type, not a binding (`: any` → `: Payload` is no rename). */
 const TYPE_KEYWORDS: ReadonlySet<SyntaxKind> = new Set([
   SyntaxKind.AnyKeyword, SyntaxKind.BooleanKeyword, SyntaxKind.NeverKeyword, SyntaxKind.NumberKeyword, SyntaxKind.ObjectKeyword,
   SyntaxKind.StringKeyword, SyntaxKind.SymbolKeyword, SyntaxKind.UndefinedKeyword, SyntaxKind.UnknownKeyword,
   SyntaxKind.BigIntKeyword, SyntaxKind.IntrinsicKeyword,
 ]);
-const TYPE_POSITION = /^(?::|<|\||&|keyof|extends|as|satisfies|is|readonly|unique|infer)$/;
+/** Tokens after which an expression or a binding name starts; a type keyword elsewhere is read as a type. */
+const VALUE_POSITION = /^(?:|\(|\[|,|=|\.|\?\.|\.\.\.|!|\?|;|\{|&&|\|\||\?\?|===?|!==?|\+|-|return|throw|await|yield|case|new|delete|void|typeof|in|of|const|let|var)$/;
+const CLOSERS: Readonly<Record<string, string>> = { ")": "(", "]": "[", "}": "{", ">": "<" };
 
 type NameToken = { text: string; name: "identifier" | "keyword" | false; typePosition: boolean };
+
+/**
+ * Whether each token sits in a type: inside `<…>`, inside a bracket opened in a type or after an annotation's `:`, on
+ * the right of `type X =`, or after any token that cannot start an expression (`:`, `|`, `=>`, `keyof`…).
+ */
+function typePositions(tokens: ReadonlyArray<{ kind: SyntaxKind; text: string }>): boolean[] {
+  const open: Array<{ text: string; type: boolean }> = [];
+  let alias: "none" | "named" | "value" = "none", previous = "";
+  return tokens.map(({ kind, text }) => {
+    const inType = (open.at(-1)?.type ?? false) || alias === "value";
+    const typed = inType || !VALUE_POSITION.test(previous);
+    if (kind === SyntaxKind.TypeKeyword && /^(?:|export|declare)$/.test(previous)) alias = "named";
+    else if (text === "=" && alias === "named" && open.length === 0) alias = "value";
+    else if (text === ";" && open.length === 0) alias = "none";
+    if (text === "<") open.push({ text, type: true });
+    else if (text === "(" || text === "[" || text === "{") open.push({ text, type: inType || previous === ":" });
+    else if (CLOSERS[text] !== undefined && open.some((bracket) => bracket.text === CLOSERS[text])) {
+      while (open.pop()?.text !== CLOSERS[text]) { /* a stray `<` (a comparison) closes with its enclosing bracket */ }
+    }
+    previous = text;
+    return typed;
+  });
+}
 
 /**
  * A line's tokens with whether each spells a name. Contextual keywords (`type`, `symbol`, `from`, `get`, `async`…) are
@@ -80,15 +107,13 @@ function nameTokens(line: string, wordTokens: boolean): NameToken[] {
   if (wordTokens) {
     return (line.match(SOURCE_TOKEN) ?? []).map((text): NameToken => ({ text, name: WORD.test(text) ? "identifier" : false, typePosition: false }));
   }
-  const tokens: NameToken[] = [];
-  let previous = "";
-  for (const { kind, text } of scanSourceTokens(line)) {
+  const scanned = Array.from(scanSourceTokens(line));
+  const typed = typePositions(scanned);
+  return scanned.map(({ kind, text }, i): NameToken => {
     const keyword = kind >= SyntaxKind.FirstContextualKeyword && kind <= SyntaxKind.LastContextualKeyword;
     const name = text.includes("\\") ? false : kind === SyntaxKind.Identifier ? "identifier" : keyword ? "keyword" : false;
-    tokens.push({ text, name, typePosition: TYPE_KEYWORDS.has(kind) && TYPE_POSITION.test(previous) });
-    previous = text;
-  }
-  return tokens;
+    return { text, name, typePosition: TYPE_KEYWORDS.has(kind) && typed[i]! };
+  });
 }
 
 export interface IdentifierRenameOptions {
@@ -218,24 +243,22 @@ async function commitAt(git: Git, rev: string): Promise<string | undefined> {
 }
 
 /**
- * The renames a merged-in side made itself. A merge-conflict round starts its merge before the round's own start is
- * read, and a worker may merge for itself, so a diff from that start also carries every rename main brought in. Each
- * side is the pending MERGE_HEAD or another parent of a merge commit the round made; its renames are the diff from its
- * merge base with the round's start.
+ * The sides a round merged in. A merge-conflict round starts its merge before the round's own start is read, and a
+ * worker may merge for itself, so a diff from that start also carries everything main brought in. Each side is the
+ * pending MERGE_HEAD or another parent of a merge commit the round made; what it brought is the diff from its merge
+ * base with the round's start.
  */
-async function mergedInPairs(git: Git, base: string): Promise<Set<string>> {
+async function mergedInSides(git: Git, base: string): Promise<string[]> {
   const sides: string[] = [];
   const pending = await commitAt(git, "MERGE_HEAD");
   if (pending) sides.push(pending);
   for (const line of (await git(["rev-list", "--merges", "--parents", `${base}..HEAD`])).split("\n")) {
     sides.push(...line.trim().split(/\s+/).slice(2));
   }
-  const keys = new Set<string>();
-  for (const side of new Set(sides.filter(Boolean))) {
-    for (const pair of renamePairs(await git([...DIFF, `${base}...${side}`, "--", "src/", "scripts/"]))) keys.add(pairKey(pair));
-  }
-  return keys;
+  return [...new Set(sides.filter(Boolean))];
 }
+
+const paths = (out: string): string[] => out.split("\0").filter(Boolean);
 
 export async function readRenameDodgeRound(worktree: string, base: string, head?: "HEAD"): Promise<RenameDodgeInput | undefined> {
   // `roundStartSha` is captured from `rev-parse HEAD` in production. Some older rung fixtures
@@ -254,10 +277,23 @@ export async function readRenameDodgeRound(worktree: string, base: string, head?
   }
   let pairs = renamePairs(diff);
   if (pairs.length === 0) return undefined;
-  const merged = await mergedInPairs(git, base);
+  const sides = await mergedInSides(git, base);
+  const merged = new Set<string>();
+  for (const side of sides) {
+    for (const pair of renamePairs(await git([...DIFF, `${base}...${side}`, "--", "src/", "scripts/"]))) merged.add(pairKey(pair));
+  }
   pairs = pairs.filter((pair) => !merged.has(pairKey(pair)));
   if (pairs.length === 0) return undefined;
-  const changedPaths = new Set((await git(["diff", "--name-only", "--no-renames", "-z", ...revision, "--", "test/", "scripts/"])).split("\0"));
+  const tree = head === undefined ? [] : [head];
+  const changedPaths = new Set(paths(await git(["diff", "--name-only", "--no-renames", "-z", ...revision, "--", "test/", "scripts/"])));
+  // A reader a merged side edited and the round left as that side has it is main's change, not the round's.
+  for (const side of sides) {
+    const brought = paths(await git(["diff", "--name-only", "--no-renames", "-z", `${base}...${side}`, "--", "test/", "scripts/"]))
+      .filter((path) => changedPaths.has(path));
+    if (brought.length === 0) continue;
+    const edited = new Set(paths(await git(["diff", "--name-only", "--no-renames", "-z", side, ...tree, "--", ...brought])));
+    for (const path of brought) if (!edited.has(path)) changedPaths.delete(path);
+  }
   return {
     pairs,
     changedPaths,
@@ -270,6 +306,7 @@ export async function readRenameDodgeRound(worktree: string, base: string, head?
         throw error;
       }
     },
-    readFile: (path) => git(["show", `${base}:${path}`]),
+    // The reader as the round's tree holds it: the committed head, or the worktree file.
+    readFile: (path) => head ? git(["show", `${head}:${path}`]) : readTextFile(join(worktree, path), "utf8"),
   };
 }
