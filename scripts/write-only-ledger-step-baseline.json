@@ -524,7 +524,6 @@
     "inbox.classification_written",
     "inbox.classified",
     "inbox.draft_attempts_reopened",
-    "inbox.draft_batch",
     "inbox.draft_batch.deferred",
     "inbox.draft_batch.skipped",
     "inbox.draft_cash_skipped",
@@ -1410,6 +1409,7 @@
     "worktree_retire.would_retire"
   ],
   "recordOnly": {
+    "inbox.draft_outbox_flush_deferred": "2026-11-29: the draft rung met a busy registry lock while flushing an earlier pass's receipts; they stay in the outbox for the next pass, so nothing re-reads the row.",
     "flow.snapshot": "W1-T15009: an observation row carrying the numbers of this instance's flow snapshot file, once per pass; the flow allocation (W1-T15010) reads the snapshot files, so nothing re-reads the row yet.",
     "sweep.resequence_close_dropped": "W1-T15185: the receipt for a kept resequence close the reversal dropped because its task has a newer open pull request; the kept file is removed with it, so nothing re-reads the row.",
     "worker.flight_signal.tripped": "W1-T4049: an observe-only mid-run trip of the repetition or error-loop predicate, once per run per predicate; nothing halts or decides on it until its trip precision is measured.",
@@ -1438,7 +1438,6 @@
     "dispatch.selection_timing": "Observability for W1-T13286: per-probe selection timing that an operator reads to pick the next speed fix; no decision reads it (invariant measuring-changes-no-decision).",
     "github_app.token_refresh_late": "W1-T14537: a diagnostic that a scheduled App token refresh ran after the token it replaced had expired, with how late; it changes no refresh or credential decision.",
     "inbox.draft_autofixed": "PR-unfiled draft autofix: an audit row that one repair pass changed a drafted fragment before its lint decided on a redraft; the cached draft and inbox.drafted carry the outcome, and nothing decides on the row.",
-    "inbox.draft_shortlist_recall": "PR-21136 depends_on shortlist: operator evidence of what share of each lint-clean draft's open depends_on the shortlist at inboxDraftTopK holds, read by hand (rmd ledger-grep) before flipping inboxDraftIndex to topk; nothing decides on the row.",
     "object_reaper.gc_log_cleared": "An operator-facing record that the reaper removed a stale gc.log after a clean full pass, with its age and first line; the following repository_maintenance.complete row carries the gc.log verdict every reader uses, so nothing re-reads it.",
     "reviewer.health_save_superseded": "A diagnostic that an evaluation skipped its save because a newer health file was already on disk; the newer file is the state every reader uses, so nothing re-reads the row.",
     "reviewer.model_divergence": "An operator-facing record of each evaluation's per-model judgement; the incident state in reviewer-health.json carries the decision, so nothing re-reads the row.",

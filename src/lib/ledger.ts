@@ -877,6 +877,10 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "ops.feedback_reconciled",
   "inbox.drafted",
   "inbox.draft_cache_missing",
+  // 2026-11-29: scripts/fleet-heartbeat.sh reads the live file only, for the newest batch's age (a drafting stall
+  // read) and for the recall rows each beat adds to its running sum; archived rows would read as no batch, or go uncounted.
+  "inbox.draft_batch",
+  "inbox.draft_shortlist_recall",
   "ratify.approved",
   "approve.id_materialized", // The saved improvement filing receipt recovers the actual task identities from this row.
   "ratify.reframed",
