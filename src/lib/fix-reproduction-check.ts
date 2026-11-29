@@ -1,0 +1,209 @@
+import { visibleCriteria, type AcceptanceCriterion } from "./plan.js";
+import {
+  execWhitelistedProofAsync, nameFilteredOutcome, narrowNameFilteredArgs, parseWhitelistedProof,
+  preexistingProofHits, PROOF_DIALECT, type AsyncProofSpawner, type CriterionVerdict, type NameFilterResolution, type ProofExecutor,
+  type WhitelistedProof,
+} from "./review.js";
+import type { BaseProofDir, buildBaseProofDirAsync } from "./check-proof.js";
+
+const SEMANTIC_DOWNGRADE_NOTE = "reviewer judged the proof non-responsive (semantic downgrade)";
+
+type UnmetCriterion = Pick<CriterionVerdict, "proof" | "proof_exec" | "reason" | "holdout"> & {
+  criterionIndex?: number;
+  met?: boolean;
+};
+
+export interface ReproductionTest {
+  proof: string;
+  title: string;
+  files: readonly string[];
+  scopedFile?: string;
+}
+
+interface ReproductionCriterion {
+  index: number;
+  test: ReproductionTest;
+  reviewerReason: string;
+  needsReviewed: boolean;
+  needsBase: boolean;
+}
+
+export async function reproductionCriteria(
+  unmet: readonly UnmetCriterion[],
+  acceptance: readonly (AcceptanceCriterion & { kind?: string })[],
+  resolveTitle: (title: string) => NameFilterResolution | Promise<NameFilterResolution>,
+) {
+  const indexed = unmet.flatMap((criterion, offset) => {
+    const index = criterion.criterionIndex ?? offset + 1;
+    return criterion.met ? [] : [{ ...criterion, index, holdout: acceptance[index - 1]?.holdout ?? criterion.holdout }];
+  });
+  const visible = visibleCriteria(indexed);
+  const selected: ReproductionCriterion[] = [];
+  const noRunnableProof: number[] = [];
+  for (const criterion of visible) {
+    if (criterion.proof_exec !== "executed_pass" && criterion.proof_exec !== "executed_stale") continue;
+    const test = await reproductionTest(criterion.proof, resolveTitle);
+    if (!test) {
+      noRunnableProof.push(criterion.index);
+      continue;
+    }
+    selected.push({
+      index: criterion.index, test, reviewerReason: criterion.reason,
+      needsReviewed: criterion.reason.includes(SEMANTIC_DOWNGRADE_NOTE),
+      needsBase: acceptance[criterion.index - 1]?.kind !== "guard",
+    });
+  }
+  return { selected, noRunnableProof, holdouts: indexed.filter((criterion) => criterion.holdout).map(({ index }) => index) };
+}
+
+async function reproductionTest(
+  proof: string,
+  resolveTitle: Parameters<typeof reproductionCriteria>[2],
+): Promise<ReproductionTest | undefined> {
+  const parsed = parseWhitelistedProof(proof);
+  if (parsed?.kind === "test" && PROOF_DIALECT.unitTest.prefixRe.test(proof.trim().replace(/^`+\s*/, ""))) {
+    if (!parsed.nameFiltered || parsed.runner === "vitest") {
+      return { proof, title: parsed.label, files: [parsed.args.at(-1)!] };
+    }
+    const resolution = await resolveTitle(parsed.label);
+    return { proof, title: parsed.label, files: resolution.status === "resolved" ? resolution.files : [] };
+  }
+  if (parsed?.kind !== "grep" || parsed.authorSelectedArgv) return undefined;
+  const [, , title, file] = parsed.args;
+  if (!title || !file?.startsWith("test/")) return undefined;
+  const scoped = parseWhitelistedProof(`unit test: ${file}`);
+  const named = parseWhitelistedProof(`unit test: ${title}`);
+  if (scoped?.kind !== "test" || scoped.nameFiltered || scoped.runner || !named?.nameFiltered) return undefined;
+  const resolution = await resolveTitle(title);
+  if (resolution.status !== "resolved" || !resolution.files.includes(file)) return undefined;
+  return { proof: `unit test: ${title}`, title, files: [file], scopedFile: file };
+}
+
+export type ReproductionLeg = "pass" | "fail" | "unknown" | "not-applicable";
+interface ReproductionLegs {
+  index: number;
+  test: ReproductionTest;
+  reviewerReason: string;
+  head: Exclude<ReproductionLeg, "not-applicable">;
+  reviewed: ReproductionLeg;
+  base: ReproductionLeg;
+}
+
+/** Use the review's base verdict for completed runs while retaining errors as unknown. */
+export async function reproductionLeg(
+  proof: WhitelistedProof, cwd: string, run: () => Promise<ReturnType<ProofExecutor>>,
+): Promise<Exclude<ReproductionLeg, "not-applicable">> {
+  try {
+    const outcome = await run();
+    return preexistingProofHits(proof, () => outcome, cwd, undefined, true) ? "pass" : "fail";
+  } catch {
+    return "unknown"; // A runner without a verdict supplies no reproduction evidence.
+  }
+}
+
+async function runReproductionTest(test: ReproductionTest, cwd: string, spawn: AsyncProofSpawner) {
+  const named = parseWhitelistedProof(test.proof)!;
+  return reproductionLeg(named, cwd, async () => {
+    if (!test.scopedFile) return execWhitelistedProofAsync(named, cwd, undefined, spawn);
+    // Use the single-file setup and tally with the parsed title's literal name filter.
+    const scoped = { ...parseWhitelistedProof(`unit test: ${test.scopedFile}`)!, args: narrowNameFilteredArgs(named.args, [test.scopedFile]) };
+    let output = "";
+    const result = await execWhitelistedProofAsync(scoped, cwd, undefined, async (...args) => {
+      output = await spawn(...args);
+      return output;
+    });
+    if (result !== "pass") return result;
+    const verdict = nameFilteredOutcome(output);
+    if (verdict === "cannot-load") throw new Error("the scoped proof did not load");
+    return verdict;
+  });
+}
+
+export interface FixReproductionIo {
+  git: (cwd: string, args: string[]) => Promise<string>;
+  readTree: (cwd: string) => Promise<{ head: string; dirty: boolean }>;
+  buildTree: typeof buildBaseProofDirAsync;
+  releaseTree: (cwd: string, tree: BaseProofDir | undefined) => void;
+  spawn: AsyncProofSpawner;
+}
+
+export async function measureFixReproduction(
+  criteria: readonly ReproductionCriterion[],
+  cwd: string, head: string, reviewed: string,
+  io: FixReproductionIo,
+): Promise<{ baseSha?: string; legs: ReproductionLegs[] }> {
+  let baseSha: string | undefined;
+  let baseTree: BaseProofDir | undefined;
+  let reviewedTree: BaseProofDir | undefined;
+  const checkTree = async () => {
+    const tree = await io.readTree(cwd);
+    if (tree.head !== head || tree.dirty) throw new Error("reproduction requires the clean round head");
+  };
+  const buildTree = async (revision: string) => {
+    try {
+      const overlay = (await io.git(cwd, ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=AM",
+        revision, head, "--", "test/"])).split("\0").filter(Boolean);
+      return await io.buildTree([], cwd, { revision, overlay });
+    } catch {
+      return undefined; // The edited test cannot be measured against this revision.
+    }
+  };
+  const run = (test: ReproductionTest, tree: BaseProofDir | undefined) =>
+    tree?.baseIsCheckout && tree.baseCheckoutDir ? runReproductionTest(test, tree.baseCheckoutDir, io.spawn) : "unknown";
+  const legs: ReproductionLegs[] = criteria.map(({ index, test, reviewerReason, needsReviewed, needsBase }) => ({
+    index, test, reviewerReason, head: "unknown", reviewed: needsReviewed ? "unknown" : "not-applicable",
+    base: needsBase ? "unknown" : "not-applicable",
+  }));
+  if (legs.length === 0) return { legs };
+  if (criteria.some((criterion) => criterion.needsBase)) {
+    try {
+      baseSha = (await io.git(cwd, ["merge-base", "origin/main", head])).trim() || undefined;
+    } catch {
+      // A missing merge base leaves that leg unknown.
+    }
+  }
+  try {
+    await checkTree();
+    if (criteria.some((criterion) => criterion.needsReviewed)) reviewedTree = await buildTree(reviewed);
+    if (baseSha) baseTree = baseSha === reviewed && reviewedTree ? reviewedTree : await buildTree(baseSha);
+    for (const leg of legs) {
+      await checkTree();
+      leg.head = await runReproductionTest(leg.test, cwd, io.spawn);
+      await checkTree();
+      if (leg.reviewed !== "not-applicable") leg.reviewed = await run(leg.test, reviewedTree);
+      if (leg.base !== "not-applicable") {
+        leg.base = baseTree && baseTree === reviewedTree && leg.reviewed !== "not-applicable"
+          ? leg.reviewed : await run(leg.test, baseTree);
+      }
+    }
+    await checkTree();
+  } catch {
+    // A tree that changed during measurement invalidates the observations.
+    for (const leg of legs) {
+      leg.head = "unknown";
+      if (leg.reviewed !== "not-applicable") leg.reviewed = "unknown";
+      if (leg.base !== "not-applicable") leg.base = "unknown";
+    }
+  } finally {
+    io.releaseTree(cwd, reviewedTree);
+    if (baseTree !== reviewedTree) io.releaseTree(cwd, baseTree);
+  }
+  return { baseSha, legs };
+}
+
+export function decideFixReproduction(legs: readonly ReproductionLegs[]) {
+  const criteria = legs.map((criterion) => {
+    const { head, reviewed, base } = criterion;
+    const state = head === "fail" || reviewed === "pass" || base === "pass" ? "not-reproduced"
+      : head === "unknown" || reviewed === "unknown" || base === "unknown" ? "unavailable"
+      : "reproduced";
+    return { ...criterion, state };
+  });
+  const state = criteria.length === 0 ? "not-applicable"
+    : criteria.some((criterion) => criterion.state === "not-reproduced") ? "not-reproduced"
+    : criteria.some((criterion) => criterion.state === "unavailable") ? "unavailable"
+    : "reproduced";
+  return { state, criteria };
+}
+
+export type FixReproductionDecision = ReturnType<typeof decideFixReproduction>;

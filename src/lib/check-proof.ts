@@ -1,4 +1,4 @@
-import { existsSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, globSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -373,21 +373,25 @@ async function overAwaitedReads<R>(
 export async function buildBaseProofDirAsync(
   criteria: ReadonlyArray<{ proof?: string }>,
   headCheckoutDir: string,
-  deps: Pick<NonNullable<Parameters<typeof buildBaseProofDir>[2]>, "makeDir" | "copyFile"> = {},
+  deps: Pick<NonNullable<Parameters<typeof buildBaseProofDir>[2]>, "makeDir" | "copyFile"> & {
+    revision?: string;
+    overlay?: readonly string[];
+  } = {},
 ): Promise<BaseProofDir> {
   // The one git leaf this builder runs, awaited: the tests drive it through a PATH-fronted git, so it takes no seam.
   const git = hostWorktreeGitAsync;
   const makeDir = deps.makeDir ?? (() => mkdtempSync(join(tmpdir(), "rmd-proof-base-")));
-  if (!wantsBaseProof(criteria)) return noBaseProof();
+  const explicitTree = deps.revision !== undefined || deps.overlay !== undefined;
+  if (!explicitTree && !wantsBaseProof(criteria)) return noBaseProof();
   let base: string;
   try {
-    base = (await git(headCheckoutDir, MERGE_BASE_ARGS, BASE_PROOF_HERMETIC)).trim();
+    base = deps.revision ?? (await git(headCheckoutDir, MERGE_BASE_ARGS, BASE_PROOF_HERMETIC)).trim();
   } catch {
     return noBaseProof(); // unresolvable base ⇒ no staleness signal, never a false positive, exactly as the sync builder reads it
   }
   if (!base) return noBaseProof();
   const at = headCheckoutDir;
-  const baseCriteria = await overAwaitedReads((read) => baseProofCriteria(criteria, at, base, {
+  const baseCriteria = explicitTree ? [] : await overAwaitedReads((read) => baseProofCriteria(criteria, at, base, {
     treeSha: (root, rev) => read(`tree ${root} ${rev}`, "throw", async () =>
       (await git(root, ["rev-parse", "--verify", "--quiet", `${rev}^{tree}`])).trim()),
     listTestTree: (root, sha) => read(`tests ${root} ${sha}`, "throw", async () =>
@@ -396,7 +400,7 @@ export async function buildBaseProofDirAsync(
   const addedTests = async (): Promise<string[]> => nameLines(await git(at, addedTestArgs(base), BASE_PROOF_HERMETIC));
 
   const dir = makeDir();
-  const grepTargets = grepOnlyBaseTargets(baseCriteria);
+  const grepTargets = explicitTree ? undefined : grepOnlyBaseTargets(baseCriteria);
   if (grepTargets !== undefined) {
     const scratch = mkdtempSync(join(tmpdir(), "rmd-proof-base-pass-"));
     let tree: ReturnType<typeof materialiseBaseGrepTree>;
@@ -429,9 +433,18 @@ export async function buildBaseProofDirAsync(
     mkdirSync(dir, { recursive: true });
   }
   let worktreeFailure: string;
+  let checkedOut = false;
   try {
     // The checkout is the sync builder's own `detachedAsync` shape (the run lane's, run-task.ts), run through the awaited leaf.
     await buildBaseProofDir([], at, { detachedAsync: { path: dir, revision: base, run: async (args) => { await git(at, args); } } }).pendingCheckout;
+    checkedOut = true;
+    if (deps.overlay !== undefined) {
+      for (const path of deps.overlay) {
+        assertProofOverlayPath(at, dir, path);
+        (deps.copyFile ?? copyBaseFile)(join(at, path), join(dir, path));
+      }
+      return checkedOutBaseProof(dir, new Set(deps.overlay));
+    }
     let added: string[] = [];
     try {
       added = await addedTests();
@@ -443,6 +456,11 @@ export async function buildBaseProofDirAsync(
     // Not erased: the reason rides out on `baseWorktreeFailure`, as the sync builder's does (R-11).
     worktreeFailure = String((e as Error)?.message ?? e);
   }
+  if (explicitTree) {
+    if (checkedOut) removeBaseProofWorktree(at, dir);
+    else rmSync(dir, { recursive: true, force: true });
+    return { ...noBaseProof(), baseWorktreeFailure: worktreeFailure };
+  }
   return await overAwaitedReads((read, final) => {
     const show = (rev: string, rel: string): string => read(`show ${rev} ${rel}`, "throw", async () =>
       await git(at, ["show", `${rev}:${rel}`], { maxBuffer: 1 << 26, ...BASE_PROOF_HERMETIC }));
@@ -450,6 +468,20 @@ export async function buildBaseProofDirAsync(
     materialiseBaseProofBlobs(baseCriteria, base, show, () => {});
     return noBaseProof();
   });
+}
+
+function assertProofOverlayPath(head: string, detached: string, path: string): void {
+  const parts = path.split("/");
+  if (parts[0] !== "test" || parts.length < 2 || parts.some((part) => !part || part === "." || part === ".." || part.includes("\\"))) {
+    throw new Error(`invalid proof overlay path: ${path}`);
+  }
+  let prefix = "";
+  for (const part of parts) {
+    prefix = join(prefix, part);
+    if ([head, detached].some((root) => lstatSync(join(root, prefix), { throwIfNoEntry: false })?.isSymbolicLink())) {
+      throw new Error(`proof overlay crosses a symbolic link: ${prefix}`);
+    }
+  }
 }
 
 /** A leading `<task-id>: ` describe prefix: Vitest's full name joins describe and it, so no file holds it verbatim. */
