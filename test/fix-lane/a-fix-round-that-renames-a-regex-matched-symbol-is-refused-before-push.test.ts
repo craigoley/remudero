@@ -74,6 +74,23 @@ test("W1-T15207 criterion 1: one identifier changes and the gardener preserves i
   ] as const) assert.equal(classifyGateRepair(pair, patch(SOURCE, before, after), [], new RegExp(OLD)), expected);
 });
 
+test("W1-T15207 criterion 1: contextual names still count inside value expressions", async (t) => {
+  const { pureIdentifierRename } = await import("#src/lib/gate-gardener.js");
+  const { renamePairs } = await import(["#src/lib", "fix-round-rename-dodge.js"].join("/"));
+  for (const [before, after, old, next] of [
+    ['const path = `pulls/${symbol}/reviews`;', 'const path = `pulls/${marker}/reviews`;', "symbol", "marker"],
+    ["{ pr_number: number }", "{ pr_number: prNumber }", "number", "prNumber"],
+    ["const large = count > number;", "const large = count > prNumber;", "number", "prNumber"],
+    ["const small = count < number;", "const small = count < prNumber;", "number", "prNumber"],
+    ["total += number;", "total += prNumber;", "number", "prNumber"],
+    ["() => symbol", "() => marker", "symbol", "marker"],
+  ] as const) {
+    await t.test(before, () => assert.deepEqual(pureIdentifierRename(before, after), { old, next }));
+  }
+  assert.deepEqual(renamePairs(patch("src/lib/review.ts", 'route(`pulls/${number}/reviews`),', 'route(`pulls/${prNumber}/reviews`),')),
+    [{ old: "number", next: "prNumber" }], "a changed expression can be a single line in a larger call");
+});
+
 test("W1-T15207 criterion 2: moving the call sites and leaving an alias still starves both readers", async () => {
   const { renamePairs, renameDodgeRefusal } = await import(["#src/lib", "fix-round-rename-dodge.js"].join("/"));
   const script = "scripts/status-census.mjs";
@@ -125,7 +142,7 @@ test("W1-T15207 criterion 3: a changed reader, a comment or identifier, and no r
   }
 });
 
-test("W1-T15207 criterion 3: tracked shell and YAML comments and identifiers beside regex assignments allow a rename", async (t) => {
+test("W1-T15207 criterion 3: tracked comments, regex assignments and assertion division recognize only literal readers", async (t) => {
   const { readRenameDodgeRound, renameDodgeRefusal } = await import(["#src/lib", "fix-round-rename-dodge.js"].join("/"));
   for (const [path, old, reader, literal] of [
     ["scripts/fleet-heartbeat.sh", "deriveLastPoll", readFileSync(join(REPO_ROOT, "scripts/fleet-heartbeat.sh"), "utf8"),
@@ -136,11 +153,15 @@ test("W1-T15207 criterion 3: tracked shell and YAML comments and identifiers bes
       "pattern: 'lines(' # \"lines\""],
     ["scripts/embedded-census.yml", "lines", "run: |\n  # 'lines'\n  echo neutral\n",
       "pattern: grep \"# lines\" path"],
+    ["test/an-old-start-stops-spending-a-stride.test.ts", "stridePassByTaskId",
+      readFileSync(join(REPO_ROOT, "test/an-old-start-stops-spending-a-stride.test.ts"), "utf8"),
+      "const missing = !/stridePassByTaskId/.test(source);"],
   ] as const) {
     await t.test(path, async (sub) => {
       const repo = gitRepo({ scope: sub, kind: "rename-dodge-reader-language" });
       mkdirSync(join(repo.dir, "src"));
       mkdirSync(join(repo.dir, "scripts"));
+      mkdirSync(join(repo.dir, "test"));
       const source = (name: string) => `export function ${name}() {}\n${name}();\n`;
       writeFileSync(join(repo.dir, SOURCE), source(old));
       writeFileSync(join(repo.dir, path), reader);

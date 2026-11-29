@@ -1,4 +1,5 @@
 import { readFile as readTextFile } from "node:fs/promises";
+import { stripTypeScriptTypes } from "node:module";
 import { join } from "node:path";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 import { CST, Parser } from "yaml";
@@ -39,12 +40,26 @@ export function repairHunks(repairDiff: string, lineCode = codeOf): Array<{ file
   return hunks;
 }
 
-function* scanSourceTokens(source: string): Generator<{ kind: SyntaxKind; text: string; start: number }> {
+/** Type erasure preserves offsets. A diff fragment or unsupported syntax falls back to the scanner. */
+function valueSyntax(source: string): string | undefined {
+  try {
+    const stripped = stripTypeScriptTypes(source, { mode: "strip" });
+    return stripped.length === source.length ? stripped : undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ERR_INVALID_TYPESCRIPT_SYNTAX" && code !== "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") throw error;
+    return undefined;
+  }
+}
+
+function* scanSourceTokens(source: string, values?: string): Generator<{ kind: SyntaxKind; text: string; start: number }> {
   const scanner = createScanner(true, undefined, source);
   const templateBraces: number[] = [];
-  let previous = "=", lastEnd = -1;
+  let previous = "=", lastStart = -1, lastEnd = -1;
   for (let kind = scanner.scan(); kind !== SyntaxKind.EndOfFile; kind = scanner.scan()) {
-    if ((kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken) &&
+    // Type erasure distinguishes a non-null assertion from a prefix negation without dropping any reader text.
+    const afterAssertion = previous === "!" && values?.[lastStart] === " ";
+    if (!afterAssertion && (kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken) &&
         /^(?:(?:[+*/%&|^-]|&&|\|\||\?\?|\*\*|<<|>>>?)?=|=>|\(|\[|\{|,|:|;|\?|return|case|throw|yield|!|&&|\|\||\?\?)$/.test(previous)) {
       kind = scanner.reScanSlashToken();
     }
@@ -58,9 +73,10 @@ function* scanSourceTokens(source: string): Generator<{ kind: SyntaxKind; text: 
       } else templateBraces[templateBraces.length - 1]--;
     }
     if (scanner.getTokenEnd() <= lastEnd) return;
+    lastStart = scanner.getTokenStart();
     lastEnd = scanner.getTokenEnd();
     previous = scanner.getTokenText();
-    yield { kind, text: previous, start: scanner.getTokenStart() };
+    yield { kind, text: previous, start: lastStart };
   }
 }
 
@@ -109,11 +125,16 @@ function nameTokens(line: string, wordTokens: boolean): NameToken[] {
     return (line.match(SOURCE_TOKEN) ?? []).map((text): NameToken => ({ text, name: WORD.test(text) ? "identifier" : false, typePosition: false }));
   }
   const scanned = Array.from(scanSourceTokens(line));
-  const typed = typePositions(scanned);
-  return scanned.map(({ kind, text }, i): NameToken => {
+  // A line in an argument or object list may end with a comma; try it as an array element if it is not a program.
+  const values = scanned.some(({ kind }) => TYPE_KEYWORDS.has(kind))
+    ? valueSyntax(line) ?? valueSyntax(`[${line}]`)?.slice(1, -1) : undefined;
+  const inferred = values === undefined ? typePositions(scanned) : undefined;
+  return scanned.map(({ kind, text, start }, i): NameToken => {
     const keyword = kind >= SyntaxKind.FirstContextualKeyword && kind <= SyntaxKind.LastContextualKeyword;
     const name = text.includes("\\") ? false : kind === SyntaxKind.Identifier ? "identifier" : keyword ? "keyword" : false;
-    return { text, name, typePosition: TYPE_KEYWORDS.has(kind) && typed[i]! };
+    const typePosition = TYPE_KEYWORDS.has(kind) &&
+      (values === undefined ? inferred![i]! : values.slice(start, start + text.length).trim() === "");
+    return { text, name, typePosition };
   });
 }
 
@@ -234,7 +255,8 @@ function* readerLiterals(path: string, source: string): Generator<ReaderLiteral>
     yield* shellReaderLiterals(source);
     return;
   }
-  for (const token of scanSourceTokens(source)) {
+  const values = /\.[cm]?tsx?$/i.test(path) && /!\s*\//.test(source) ? valueSyntax(source) : undefined;
+  for (const token of scanSourceTokens(source, values)) {
     if (LITERAL_KINDS.has(token.kind)) yield token;
   }
 }
