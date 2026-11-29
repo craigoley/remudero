@@ -41,6 +41,13 @@ test("the beat sums recall over measurable rows only, and says it is still colle
   assert.equal(field(beat.published, "draft_recall_pct"), "83.3");
   assert.equal(field(beat.published, "draft_recall_since"), "2026-11-28T12:16:47.000Z");
   assert.equal(field(beat.published, "draft_recall_verdict"), "collecting — 2 of 100 measurable rows");
+  // 100 measurable rows, each citing one task, plus one that measures nothing: 95 found is ready, 94 is BELOW.
+  const hundred = (found: number) => [RECALL("2026-11-27T00:00:00.000Z", 0, 0), ...Array.from({ length: 100 }, (_, i) =>
+    RECALL(new Date(Date.parse("2026-11-28T00:00:00.000Z") + i * 60_000).toISOString(), 1, i < found ? 1 : 0))];
+  const ready = runBeat({ ledger: hundred(95) }).published;
+  assert.equal(field(ready, "draft_recall_measurable"), "100", "the row citing nothing is not measurable");
+  assert.equal(field(ready, "draft_recall_verdict"), "ready — 95.0% over 100 measurable rows");
+  assert.equal(field(runBeat({ ledger: hundred(94) }).published, "draft_recall_verdict"), "BELOW — 94.0% over 100 measurable rows, under 95%");
 });
 
 test("the beat adds only rows newer than the ones an earlier beat counted, so rotation cannot cap the count", () => {
