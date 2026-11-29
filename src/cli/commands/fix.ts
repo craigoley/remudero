@@ -2801,13 +2801,6 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   // does not parse, in which case the pre-strike merge-conflict check below is skipped every
   // round (never a guessed number).
   const prNumber = host.prNumberFromRef(opts.prUrl);
-  if (prNumber !== undefined && activeNewPathScopeRefusal(
-    (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(), opts.taskId, prNumber, currentContractRevision,
-  )) {
-    const reason = "new paths need a successor task record";
-    deps.log("fix.stood_down", { site: "rung.scope_refusal", pr_number: prNumber, head_sha: review.headSha, reason });
-    return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
-  }
   // W1-T5866/W1-T8043: a run-unfiled PR's scope is its own diff, widened only by exactly the paths its owner granted
   // for this PR by answering its scope question (unfiledScopeGrant, #14217). Read per round: an answer can land mid-rung.
   const branchTaskId = taskIdFromRunBranch(opts.branch);
@@ -3053,6 +3046,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         for (const { name } of added) everRedCiCheckNames.add(name);
       }
     }
+    const holdLedgerRows = [...(deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(), ...roundRows];
+    if (prNumber !== undefined && activeNewPathScopeRefusal(holdLedgerRows, opts.taskId, prNumber, currentContractRevision)) {
+      const reason = "new paths need a successor task record";
+      deps.log("fix.stood_down", { site: "rung.scope_refusal", pr_number: prNumber, head_sha: currentPrHeadSha, reason });
+      return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
+    }
     // A wired judge rules every round itself (below); only the stand-in stops at the former bounds here.
     if (judgeIsStandIn && (strikes - needsDesignRefunds >= opts.strikeCap || retriggers >= retriggerCap || consecutiveMergeRefusalReasons.length >= 2)) {
       const bound = consecutiveMergeRefusalReasons.length >= 2
@@ -3113,7 +3112,6 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         : undefined;
     // W1-T12544: red CI can leave review at A after our conflict push to B. Trace the hold from
     // the current PR head, and compare the carried head to that same head when selecting its cause.
-    const holdLedgerRows = [...(deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(), ...roundRows];
     let holdRows: ReadonlyArray<Record<string, unknown>> = holdLedgerRows;
     // W1-T13712: the rotations come from the sweep's async reader, kept across rounds, never from a synchronous union read.
     const repairHistory = prNumber === undefined ? undefined : await readSweepRepairHistory(deps.ledgerPath);
@@ -5953,7 +5951,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         scope_amendment_detail: `NEEDS_SCOPE ${fixAction.paths.join(",")}`,
         scope_amendment_refusal: amendment.reason, scope_amendment_refusal_detail: amendment.detail, scope_amendment_asks: scopeAsks,
         fix_outcome: fixOutcome?.kind });
-      if (scopeMainOwned.length === 0) {
+      if (repairedHead !== undefined && scopeMainOwned.length === 0) {
         const { issueUrl } = await escalateScope("refused", repairedHead, refusal);
         finishScopeRound();
         return finish({ outcome: "stood_down", review, strikes, retriggers, reason: "non-test paths need scope", issueUrl });

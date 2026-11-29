@@ -51,6 +51,8 @@ const request = { step: "fix.scope_amendment", outcome: "new-path-amendment-need
 test("W1-T14819 criterion 1: a new-path scope refusal drafts a pointer amendment and holds the task", async (t) => {
   const actual = await scopeRound(t, "new-path");
   assert.equal(actual.result.outcome, "stood_down");
+  assert.equal(actual.heldResult?.standDownReason, "new paths need a successor task record");
+  assert.equal(actual.rows.filter((r) => r.step === "fix.dispatch").length, 1);
   assert.equal(actual.pushes, 0);
   assert.deepEqual(actual.issues, []);
   assert.deepEqual(actual.rows.find((r) => r.outcome === "new-path-amendment-needed")?.paths, [path]);
@@ -159,7 +161,7 @@ async function scopeRound(t: TestContext, mode: "new-path" | "missing-shard") {
   const issues: string[] = [];
   let pushes = 0;
   const noPlanWrite = () => assert.fail("the rejected scope amendment must write no plan file");
-  const result = await runFixRung({
+  const options: Parameters<typeof runFixRung>[0] = {
     taskId, task: { id: taskId, title: task.title, files: [declared], acceptance: task.acceptance },
     runId: "scope-fixture", prUrl, branch, worktreePath: repo.dir, initialSessionId: "initial", mount,
     settingsFile: join(repo.dir, "settings.json"), config: { root: repo.dir, workerProviders: { harnessCommitsFix: true } } as Config,
@@ -199,6 +201,10 @@ async function scopeRound(t: TestContext, mode: "new-path" | "missing-shard") {
       log: (step, fields) => { rows.push({ step, task_id: taskId, pr_number: prNumber, ...fields }); },
       say: () => {}, account: (worker) => worker,
     },
-  });
-  return { result, pushes, issues, rows };
+  };
+  const result = await runFixRung(options);
+  const heldResult = mode === "new-path" ? await runFixRung({
+    ...options, initialReview: { ...options.initialReview, headSha: nextHead },
+  }) : undefined;
+  return { result, heldResult, pushes, issues, rows };
 }

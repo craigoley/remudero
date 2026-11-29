@@ -11,12 +11,14 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import type { Config } from "#src/lib/config.js";
+import { readPriorRefusal } from "#src/lib/dispatch-repair.js";
+import { taskContractRevision } from "#src/lib/escalate.js";
 import { isLandingRef, landTaskFilesAsync, landingIdentity, stagedTaskFiles } from "#src/lib/feedback-landing.js";
-import { appendLedger } from "#src/lib/ledger.js";
+import { appendLedger, type LedgerLine } from "#src/lib/ledger.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import type { PlanPrPreflightResult } from "#src/lib/plan-pr-emitter.js";
 import type { Plan, Task } from "#src/lib/plan.js";
-import { REFUSAL_AMENDMENT_STEP, planAmendmentReceipt } from "#src/lib/refusal-amendment.js";
+import { REFUSAL_AMENDMENT_STEP, newPathScopeRefusalCandidates, planAmendmentReceipt } from "#src/lib/refusal-amendment.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 import { buildSweepEffects, runSweep, type SweepDeps } from "#test/helpers/sweep-test.js";
 
@@ -44,6 +46,8 @@ interface Fixture {
   /** The plan preflight: the ids whose file is red, and whether main itself is red. */
   preflight: { red: Set<string>; mainRed: boolean; calls: number };
   refuse: (taskId: string, runId: string) => void;
+  scopeRefusal: (taskId: string) => LedgerLine;
+  draftRefusalAmendments: NonNullable<SweepDeps["draftRefusalAmendments"]>;
   sweep: () => Promise<void>;
   rows: (step?: string) => Row[];
   branch: () => string | undefined;
@@ -66,6 +70,7 @@ function fixture(): Fixture {
   const checkout = gitRepo({ cloneFrom: origin.dir, kind: "w1-t12199-checkout" });
   const ledger = join(root, "state", "ledger.ndjson");
   const tasks = [A, B, C].map((id) => ({ id, repo: "remudero", status: "queued", attempts: 0, title: "fixture" }) as unknown as Task);
+  const byId = new Map(tasks.map((task) => [task.id, task]));
   const gh: Fixture["gh"] = { open: [], listingBroken: false, creates: [], states: new Map() };
   const preflight: Fixture["preflight"] = { red: new Set(), mainRed: false, calls: 0 };
   const log = (step: string, extra?: Row): void => void appendLedger(ledger, { run_id: "SWEEP-W1-T12199", task_id: "SWEEP", step, ...extra });
@@ -96,7 +101,7 @@ function fixture(): Fixture {
     config: { root, claudeBin: "/bin/true" } as Config,
     ledgerPath: ledger,
     runId: "SWEEP-W1-T12199",
-    plan: { tasks, byId: new Map(tasks.map((t) => [t.id, t])) } as unknown as Plan,
+    plan: { tasks, byId } as unknown as Plan,
     log,
     nowMsImpl: () => NOW,
     ghJsonImpl,
@@ -113,12 +118,16 @@ function fixture(): Fixture {
     now: () => NOW,
     readMainTip: () => origin.git("rev-parse", "refs/heads/main"),
     draftRefusalAmendments: effects.draftRefusalAmendments,
+    readTaskContractRevision: (id) => taskContractRevision(byId.get(id)!),
   };
   const branch = (): string | undefined =>
     origin.git("for-each-ref", "--format=%(refname:short)", "refs/heads").split("\n").find((ref) => ref.startsWith("task-files-landing"));
   const pending = join(root, "state", "task-files-landing-pending", "plan", "tasks.d");
   return {
     root, origin, checkout, ledger, gh, preflight, branch,
+    scopeRefusal: (id) => ({ step: "fix.scope_amendment", outcome: "new-path-amendment-needed", task_id: id,
+      run_id: "fix-scope-fixture", pr_number: 42, head_sha: "a".repeat(40), paths: ["src/new.ts"], contract_revision: taskContractRevision(byId.get(id)!) }),
+    draftRefusalAmendments: (...args) => withLiveWritesAllowed(() => effects.draftRefusalAmendments!(...args)),
     refuse: (taskId, runId) => appendLedger(ledger, { run_id: runId, task_id: taskId, step: "verdict", verdict: "no_pr", report_excerpt: REFUSAL, ts: VERDICT_TS }),
     sweep: async () => void (await withLiveWritesAllowed(() => runSweep([], sweepDeps))),
     rows: (step) => (existsSync(ledger) ? readFileSync(ledger, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Row) : [])
@@ -152,6 +161,38 @@ function fixture(): Fixture {
     }),
   };
 }
+
+test("a new-path scope amendment records the landing after a sealed PR releases it", async () => {
+  const f = fixture();
+  f.refuse(A, "RUN-A");
+  await f.sweep();
+  appendLedger(f.ledger, f.scopeRefusal(B));
+  await f.sweep();
+  assert.equal(readPriorRefusal(join(f.root, "state"), B)?.escalated, true);
+  assert.equal(f.gh.creates.length, 1);
+  f.mergeLanding();
+  await f.sweep();
+  assert.equal(f.gh.creates.length, 2);
+  const drafted = f.rows("fix.scope_amendment").find((row) => row.outcome === "new-path-amendment-drafted");
+  assert.equal(drafted?.amendment_url, f.gh.creates[1]?.url);
+});
+
+test("a new-path amendment requires a current task revision and a writable hold", async () => {
+  const f = fixture();
+  const row = f.scopeRefusal(B);
+  const stale = { ...row, contract_revision: "b".repeat(64) };
+  const candidates = (request: Row) => newPathScopeRefusalCandidates([request], () => String(request.contract_revision));
+  assert.deepEqual(await f.draftRefusalAmendments(candidates(stale)), []);
+  assert.equal(readPriorRefusal(join(f.root, "state"), B), undefined);
+  const state = join(f.root, "state");
+  mkdirSync(state, { recursive: true });
+  writeFileSync(join(state, "dispatch-repair"), "block the task hold directory");
+  const [failure] = await f.draftRefusalAmendments(candidates(row));
+  assert.equal(failure?.outcome, "error");
+  assert.match(failure?.error ?? "", /hold could not be recorded/);
+  assert.deepEqual(f.staged(), []);
+  assert.equal(f.gh.creates.length, 0);
+});
 
 const outcomes = (f: Fixture): Array<[unknown, unknown, unknown]> => f.rows(REFUSAL_AMENDMENT_STEP).map((r) => [r.task_id, r.source_run_id, r.outcome]);
 const criteria = (body: string): string[] => body.slice(body.indexOf("## Acceptance")).split("\n").filter((l) => l.startsWith("- "));
