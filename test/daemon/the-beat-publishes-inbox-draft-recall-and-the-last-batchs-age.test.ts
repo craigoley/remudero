@@ -5,11 +5,12 @@
  * Each case runs the real beat through the shared harness.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { rotateLedger } from "#src/lib/ledger.js";
 import { runBeat } from "#test/helpers/fleet-heartbeat-harness.js";
 
 const BATCH = (ts: string): string => JSON.stringify({ ts, run_id: "DAEMON-1", step: "inbox.draft_batch", eligible: 77, drafting: 3 });
@@ -72,4 +73,22 @@ test("two beats over one root count each recall row once, after the live file ha
   assert.equal(field(second, "draft_recall_in_shortlist"), "4");
   assert.equal(field(second, "draft_recall_since"), "2026-11-28T12:00:00.000Z");
   assert.equal(field(runBeat({ env: { RMD_ROOT: root } }).published, "draft_recall_cited"), "5", "a beat with nothing new adds nothing");
+});
+
+test("a real ledger rotation keeps the newest batch and the uncounted recall rows live for the beat", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-beat-rotation-"));
+  try {
+    const ledgerPath = join(dir, "ledger.ndjson");
+    const noise = Array.from({ length: 250 }, (_, n) =>
+      JSON.stringify({ ts: "2026-11-29T10:00:00.000Z", run_id: "DAEMON-1", step: "sweep.noise", n, pad: "x".repeat(40) }));
+    writeFileSync(ledgerPath, [BATCH("2026-11-29T09:00:00.000Z"), RECALL("2026-11-29T09:00:01.000Z", 4, 3), ...noise].join("\n") + "\n");
+    assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 2000, smoothingWindowMs: 0 }).rotated, true, "setup: the live file rotated");
+    const live = readFileSync(ledgerPath, "utf8").split("\n").filter((line) => line !== "");
+    const beat = runBeat({ ledger: live });
+    assert.equal(field(beat.published, "draft_last_batch_ts"), "2026-11-29T09:00:00.000Z", "the batch row survives rotation");
+    assert.equal(field(beat.published, "draft_recall_rows"), "1", "a recall row no beat has counted yet survives rotation");
+    assert.equal(field(beat.published, "draft_recall_in_shortlist"), "3");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
