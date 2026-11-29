@@ -22130,7 +22130,7 @@ export function currentReviewSignal(): AbortSignal | undefined {
 /** W1-T10057: a read-only view of the existing wait registries, not another owner of work.
  * `settled` is an internal identity/settlement handle; ledger writers must omit it. */
 export interface RestartDrainInventoryEntry {
-  what: "review" | "detached" | "direct-merge";
+  what: "review" | "detached" | "direct-merge" | "inbox-draft";
   kind: string;
   task_id?: string;
   pr?: number;
@@ -22170,7 +22170,7 @@ export function restartDrainInventory(opts: { children?: boolean } = {}): Restar
   const owned = [...inFlightReviewRuns].map(([work, review]) => reviewRestartItem(work, review)).concat(
     [...detachedSweepActions].filter(([, action]) => isRestartInterruptible(action))
       .map(([work, action]) => detachedRestartItem(work, action)),
-    directMergeOperationsInFlight().map(directMergeRestartItem));
+    directMergeOperationsInFlight().map(directMergeRestartItem), inboxDraftRestartItems());
   if (opts.children !== true) return owned;
   return owned.concat([...childWork.values()].flatMap((work) => work.settled === undefined ? [] : [childRestartItem(work, work.settled)]));
 }
@@ -22197,15 +22197,35 @@ export function inFlightReviewCount(): number {
   return inFlightReviewRuns.size;
 }
 
-/** Inbox draft batches running in this process. The rung runs inside a background sweep pass, so a freshness restart
- *  read the daemon as idle and killed a batch's Architects mid-draft (2026-11-28 14:48Z, three proposals). */
-let inboxDraftBatches = 0;
+/** The draft rung outlives its sweep pass. Keep it in the restart inventory until its writes and cleanup settle. */
+const inboxDraftBatches = new Map<Promise<void>, number>();
 export function inboxDraftBatchesInFlight(): number {
-  return inboxDraftBatches;
+  return inboxDraftBatches.size;
 }
-export async function trackInboxDraftBatch<T>(work: () => Promise<T>): Promise<T> {
-  inboxDraftBatches++;
-  try { return await work(); } finally { inboxDraftBatches--; }
+export function trackInboxDraftBatch<T>(work: () => Promise<T>): Promise<T> {
+  const result = Promise.resolve().then(work).finally(() => { inboxDraftBatches.delete(settled); });
+  const settled = result.then(() => undefined, () => undefined);
+  inboxDraftBatches.set(settled, systemClock.now());
+  return result;
+}
+
+function inboxDraftRestartItems(): RestartDrainInventoryEntry[] {
+  return [...inboxDraftBatches].map(([settled, admitted_at_ms]) => ({
+    what: "inbox-draft", kind: "inbox-draft", phase: "draft", admitted_at_ms, settled,
+  }));
+}
+
+export async function drainInboxDraftBatches(boundMs: number, onWait: (item: RestartDrainInventoryEntry) => void): Promise<void> {
+  const running = inboxDraftRestartItems();
+  if (running.length === 0) return;
+  for (const batch of running) onWait(batch);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const bound = new Promise<void>((resolve) => { timer = setTimeout(resolve, Math.max(0, boundMs)); });
+  try {
+    await Promise.race([Promise.all(running.map((batch) => batch.settled)), bound]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** W1-T15116: this process's admitted full reviews still running, from every pass and surface (a light pass's
