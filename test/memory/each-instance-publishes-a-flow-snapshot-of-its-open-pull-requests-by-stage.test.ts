@@ -176,6 +176,70 @@ test("W1-T15009 criterion 1: an instance with no open pull requests still publis
   }
 });
 
+test("W1-T15009 criterion 1: a fresh fold excludes completions carried from before history", async () => {
+  const oldRows: Array<Record<string, unknown>> = [];
+  // These old rows are in the rotated live file when a new instance-local fold has no history.
+  oldRows.push(
+    row("pr.opened", NOW - 30 * 60_000, { lane: "run-task", pr_url: "https://github.com/o/r/pull/2000" }),
+    row("review.posted", NOW - 20 * 60_000, { state: "success", pr_url: "https://github.com/o/r/pull/2000" }),
+    fixStart(NOW - 15 * 60_000, "OLD-FIX:1:1", "OLD-FIX"),
+    fixDone(NOW - 10 * 60_000, "OLD-FIX:1:1", "OLD-FIX", "success"),
+  );
+  const f = fixture(oldRows);
+  try {
+    rmSync(f.historyPath, { force: true });
+    await runSweepLightPass([], deps(f, emptyDecisions(), {}), DEFAULT_SWEEP_POLICY);
+    const first = JSON.parse(readFileSync(join(f.host, "flow-snapshot", "core.json"), "utf8"));
+    assert.equal(first.historySince, iso(NOW));
+    assert.deepEqual(first.completions, { windowHours: 0, build: 0, review: 0, fix: 0 },
+      "rows carried from before a fresh history do not count as observed completions");
+    assert.deepEqual(first.merges, { windowHours: 0, count: 0, perHour: null, p50LeadTimeMs: null, leadTimeSamples: 0 },
+      "a fresh history cannot claim unobserved merges");
+
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T15009 criterion 1: a fresh merge window excludes old rows retained by ledger rotation", async () => {
+  const oldAt = NOW - 6 * 24 * HOUR;
+  const oldRows: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < 144; i += 1) {
+    const url = `https://github.com/o/r/pull/${1000 + i}`;
+    oldRows.push(row("pr.opened", oldAt - HOUR, { lane: "run-task", pr_url: url }));
+    oldRows.push(row("pr.terminal", oldAt, { state: "merged", pr_url: url, merged_at: iso(oldAt) }));
+  }
+  const f = fixture(oldRows);
+  try {
+    rmSync(f.historyPath, { force: true });
+    await runSweepLightPass([], deps(f, emptyDecisions(), {}), DEFAULT_SWEEP_POLICY);
+    const snap = JSON.parse(readFileSync(join(f.host, "flow-snapshot", "core.json"), "utf8"));
+    assert.deepEqual(snap.merges, { windowHours: 0, count: 0, perHour: null, p50LeadTimeMs: null, leadTimeSamples: 0 },
+      "a rotated ledger cannot turn a zero-hour history window into 144 counted merges");
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T15009 criterion 1: a dated terminal merge replaces an earlier undated backfill row", async () => {
+  const url = "https://github.com/o/r/pull/2001";
+  const openedAt = NOW - 31 * HOUR;
+  const f = fixture([
+    row("pr.opened", openedAt, { lane: "run-task", pr_url: url }),
+    // Credit backfill is older than the GitHub merge and has no merged_at of its own.
+    row("verdict.merged", NOW - 30 * HOUR, { pr_url: url }),
+    row("pr.terminal", NOW - HOUR, { state: "merged", pr_url: url, merged_at: iso(NOW - HOUR) }),
+  ]);
+  try {
+    await runSweepLightPass([], deps(f, emptyDecisions(), {}), DEFAULT_SWEEP_POLICY);
+    const snap = JSON.parse(readFileSync(join(f.host, "flow-snapshot", "core.json"), "utf8"));
+    assert.deepEqual(snap.merges, { windowHours: 48, count: 1, perHour: 1 / 48, p50LeadTimeMs: 30 * HOUR, leadTimeSamples: 1 },
+      "the terminal row's merged_at sets both merge-window membership and open-to-merge lead time");
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
 /** A fix worker's start, as the fix rung's spawn writes it (run-task.ts fixWorkerReceipt): its round and its fix run. */
 const fixStart = (ms: number, round: string, run: string, rung = "fix") =>
   row("worker.assignment", ms, { run_id: run, worker_rung: rung, repair_round_id: round });
