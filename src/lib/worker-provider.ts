@@ -3774,6 +3774,8 @@ function hasGitMarkerAtOrAbove(cwd: string): boolean {
         lstatSync(join(at, ".git"));
         return true;
       } catch (error) {
+        // No .git here (ENOENT/ENOTDIR): keep walking up. Any other error (EACCES etc.) means we cannot
+        // prove there is no marker, so answer true and keep Codex's default walk, the pre-W1-T15260 behaviour.
         if ((error as NodeJS.ErrnoException).code !== "ENOENT" && (error as NodeJS.ErrnoException).code !== "ENOTDIR") return true;
       }
       if (dirname(at) === at) break;
