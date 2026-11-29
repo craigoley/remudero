@@ -76,7 +76,9 @@ function assertNestedAdmission(t: Parameters<typeof owner>[0], parentEnvironment
 }
 
 test("W1-T13916 criterion 1: author static admission: real child and grandchild borrow one live owner without releasing it", (t) => {
-  assertNestedAdmission(t, process.env);
+  // The parent here is one WITHOUT the cache flag. A coverage run sets NODE_DISABLE_COMPILE_CACHE=1 in process.env
+  // (scripts/test-with-retry.mjs), so take it out explicitly; the flag-set parent is the W1-T13049 case below.
+  assertNestedAdmission(t, { ...process.env, NODE_DISABLE_COMPILE_CACHE: undefined });
 });
 
 test("W1-T13049 pins the cause of the intermittent failure", (t) => {

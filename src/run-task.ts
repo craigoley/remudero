@@ -31406,6 +31406,9 @@ export async function serveCommand(
       dedupCapacity: githubEventWakePolicy?.values.githubEventWake.dedupCapacity,
       semanticCheckMode: githubEventWakePolicy?.values.githubEventWake.semanticCheckMode,
       aggregateCheckNames: githubEventWakePolicy?.values.githubEventWake.aggregateCheckNames,
+      // W1-T15280: serve's own list only. Without one, the route and the listener push read the daemon's published
+      // <root>/state/OPERATOR_GITHUB_LOGINS when they decide (serve.ts), so a daemon republish needs no serve restart.
+      operatorGithubLogins: config.operatorGithubLogins,
     },
   });
 
