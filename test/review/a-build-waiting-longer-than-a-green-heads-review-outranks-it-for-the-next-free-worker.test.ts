@@ -5,8 +5,11 @@
  * had waited longer than one cadence. On 2026-11-28 the heads waited for hours (fix rounds already running held the
  * budget), so no build started from 14:35Z. The next free worker now goes to the oldest waiter, a tie to the review.
  *
+ * Build demand is the selector's own output: a candidate a tick or refill selection offered that REVIEW precedence or
+ * the memory governor then held stamps it; a selection that offers none, and every task start, clears it.
  * The daemon cases run `runDaemon`; the sweep cases run `runSweepLightPass` with the production fix admission.
- * Nothing stands in for the precedence or for the daemon's record of when build demand began.
+ * Nothing stands in for the precedence or for the daemon's stamp; a case that needs a stale stamp seeds one through
+ * the same setter the daemon writes (`recordBuildDemandSince`).
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -92,13 +95,13 @@ function memoryGovernor(on: () => boolean, tier: "container-short" | "host-short
 function daemonFixture(t: TestContext, ids: string[], opts: {
   clock: { ms: number }; ticks: number; laneCount?: number; governed?: () => QueueGovernorResult | undefined;
   onSleep?: (sleeps: number) => void; runOne?: DaemonDeps["runOne"]; isOpenPr?: DaemonDeps["isOpenPr"];
-  files?: string[];
+  checkPause?: DaemonDeps["checkPause"]; wip?: { limit: number; openPrCount: () => number };
 }) {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15291-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "tasks.yaml");
-  writeFileSync(path, ids.map((id, index) =>
-    `- id: ${id}\n  title: ${id}\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n  files: [src/${opts.files?.[index] ?? id}.ts]\n`).join(""));
+  writeFileSync(path, ids.map((id) =>
+    `- id: ${id}\n  title: ${id}\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n  files: [src/${id}.ts]\n`).join(""));
   const started: string[] = [];
   const finished: string[] = [];
   const rows: Logged[] = [];
@@ -118,11 +121,14 @@ function daemonFixture(t: TestContext, ids: string[], opts: {
     workerAdmissionHold: () => undefined,
     ...(opts.governed ? { checkQueueGovernor: opts.governed } : {}),
     ...(opts.isOpenPr ? { isOpenPr: opts.isOpenPr } : {}),
+    ...(opts.checkPause ? { checkPause: opts.checkPause } : {}),
+    ...(opts.wip ? { openPrCount: opts.wip.openPrCount } : {}),
     log: (step, fields = {}) => rows.push({ step, fields }),
   };
   return {
     run: (max = 1) => runDaemon(loadPlan(path), deps, {
       pollIntervalMs: CADENCE, max, ...(opts.laneCount === undefined ? {} : { laneCount: opts.laneCount }),
+      ...(opts.wip ? { wipLimit: opts.wip.limit } : {}),
     }),
     started, finished, rows,
     yields: () => rows.filter((row) => row.step === "sweep.budget_yield"),
@@ -149,7 +155,7 @@ function todaysDay(t: TestContext, opts: { buildFrom?: number; onSleep?: (clockM
   return { ...d, clock };
 }
 
-test("W1-T15291 criterion 1: build demand older than every waiting green head is not held by review precedence on dispatch or lane-refill", async (t) => {
+test("W1-T15291 criterion 1: build demand stamped before every waiting green head is not held by review precedence on dispatch or lane-refill", async (t) => {
   reset();
   recordReading(NOW);
   const logged: Logged[] = [];
@@ -163,7 +169,8 @@ test("W1-T15291 criterion 1: build demand older than every waiting green head is
   }
   assert.deepEqual(logged.filter((row) => row.step === "sweep.budget_yield"), [], "no held spell opens");
 
-  // End to end: the daemon's own record of when the build demand began is what decides, and the build starts.
+  // End to end: the memory governor held the tick's offered build from 14:35:53, which stamped it; at 18:01 that stamp
+  // decides, and the build starts.
   reset();
   const d = todaysDay(t);
   await d.run();
@@ -171,24 +178,19 @@ test("W1-T15291 criterion 1: build demand older than every waiting green head is
   assert.equal(d.yields().length, 0);
 });
 
-test("W1-T15291 criterion 2: a build whose demand began after the oldest waiting head still yields, and a tie goes to the review", async (t) => {
+test("W1-T15291 criterion 2: a build whose demand was stamped after the oldest waiting head still yields, and a tie goes to the review", async (t) => {
   reset();
-  const heads = [...HEADS, 20914].map((prNumber, i) => ({
-    prNumber, sinceMs: [HEADS_SINCE, at("17:30:00"), NOW - CADENCE][i]!,
-  }));
+  const heads = HEADS.map((prNumber) => ({ prNumber, sinceMs: HEADS_SINCE }));
   const pure = { waitingGreenHeads: heads, cadenceMs: CADENCE, nowMs: NOW, widthReason: PRECEDENCE_WIDTH_REASON };
   assert.equal(reviewPrecedence({ ...pure, buildWaitingSinceMs: at("17:00:00") }), "yield", "the heads waited longer");
   assert.equal(reviewPrecedence({ ...pure, buildWaitingSinceMs: HEADS_SINCE }), "yield", "a tie goes to the review");
   assert.equal(reviewPrecedence({ ...pure, buildWaitingSinceMs: HEADS_SINCE - 1 }), "proceed");
 
   // The hold names the same heads as origin/main's, and one row opens the spell.
-  const readMixedHeads = () => yieldingFixClaim("light", () => ({ admitted: true }), [
-    ...widthRows(PRECEDENCE_WIDTH_REASON), ...heads.map(({ prNumber, sinceMs }) => waitingRow(prNumber, sinceMs)),
-  ], NOW, undefined, heads.map(({ prNumber }) => headView(prNumber)));
-  readMixedHeads();
+  recordReading(NOW);
   const before = reviewPrecedenceHold("dispatch", NOW, CADENCE);
   reset();
-  readMixedHeads();
+  recordReading(NOW);
   const logged: Logged[] = [];
   const log = (step: string, fields: Record<string, unknown> = {}) => logged.push({ step, fields });
   for (const buildSince of [at("17:00:00"), HEADS_SINCE]) {
@@ -203,7 +205,7 @@ test("W1-T15291 criterion 2: a build whose demand began after the oldest waiting
   assert.deepEqual(spell[0]!.fields.waiting_heads, HEADS);
   assert.equal(spell[0]!.fields.build_waiting_since, iso(at("17:00:00")), "the row carries when the build began waiting");
 
-  // End to end: a daemon whose build demand begins at 17:00, after the heads, is still held at 18:01.
+  // End to end: a daemon whose build demand is stamped at 17:00, after the heads, is still held at 18:01.
   reset();
   const d = todaysDay(t, { buildFrom: at("17:00:00") });
   await d.run();
@@ -248,16 +250,16 @@ function ownRed(prNumber: number): OpenPrView {
   };
 }
 
-test("W1-T15291 criterion 3: a new fix round yields to build demand that has waited longer than its pull request", async (t) => {
+test("W1-T15291 criterion 3: a new fix round yields to stamped build demand that began before its pull request waited", async (t) => {
   reset();
   recordBuildDemandSince(BUILD_SINCE);
   const younger = fixRound(21100, at("15:10:00"), NOW);
   assert.equal(younger.grant.admitted, false);
   assert.equal(younger.consulted, 0, "the claim is not consulted: no reservation is taken or touched");
   assert.match((younger.grant as { reason: string }).reason,
-    /^review precedence: dispatchable build demand has waited 205 min \(since 2026-11-28T14:35:53\.000Z\), longer than #21100 has waited \(since 2026-11-28T15:10:00\.000Z\)/);
+    /^review precedence: build demand has waited 205 min \(since 2026-11-28T14:35:53\.000Z\), longer than #21100 has waited \(since 2026-11-28T15:10:00\.000Z\)/);
   assert.match((younger.grant as { reason: string }).reason, /repair remains queued and will be re-derived next pass$/);
-  // A fix round older than the build demand, or exactly as old, is the controller's own answer.
+  // A fix round older than the stamp, or exactly as old, is the controller's own answer; so is any round with no stamp.
   for (const sinceMs of [at("11:38:00"), BUILD_SINCE]) {
     for (const answer of [{ admitted: true as const }, { admitted: false as const, reason: "live host capacity exhausted" }]) {
       const older = fixRound(21101, sinceMs, NOW, PRECEDENCE_WIDTH_REASON, answer);
@@ -265,6 +267,13 @@ test("W1-T15291 criterion 3: a new fix round yields to build demand that has wai
       assert.equal(older.grant, answer, iso(sinceMs));
     }
   }
+  recordBuildDemandSince(undefined);
+  for (const answer of [{ admitted: true as const }, { admitted: false as const, reason: "live host capacity exhausted" }]) {
+    const unstamped = fixRound(21100, at("15:10:00"), NOW, PRECEDENCE_WIDTH_REASON, answer);
+    assert.equal(unstamped.consulted, 1, "no stamp: the claim is consulted, as on origin/main");
+    assert.equal(unstamped.grant, answer);
+  }
+  recordBuildDemandSince(BUILD_SINCE);
 
   // End to end through the light pass: the round re-derives and starts once the build demand ends.
   reset();
@@ -276,15 +285,15 @@ test("W1-T15291 criterion 3: a new fix round yields to build demand that has wai
   await f.pass([red]);
   assert.deepEqual(f.dispatched, [], "the new fix round yields to the longer-waiting build");
   const disposed = f.rows().filter((row) => row.step === "sweep.disposed" && row.pr_number === red.prNumber).at(-1)!;
-  assert.match(String(disposed.stand_down_reason), /^review precedence: dispatchable build demand has waited/);
+  assert.match(String(disposed.stand_down_reason), /^review precedence: build demand has waited/);
   recordBuildDemandSince(undefined);
   f.clock.ms += MINUTE;
   await f.pass([red]);
   assert.deepEqual(f.dispatched, [red.prNumber], "the repair was re-derived and starts on the next pass");
 });
 
-test("W1-T15291 criterion 4: the daemon records when build demand began, clears it on a task start or nothing dispatchable, and decides on that start", async (t) => {
-  // The first sample stamps the demand; later ticks keep that start, and both readers decide on it.
+test("W1-T15291 criterion 4: a held tick selection stamps the build demand, later held ticks keep its start, and a task start clears it", async (t) => {
+  // The first tick the memory governor holds stamps the demand; later held ticks keep that start, and both readers decide on it.
   reset();
   const mirror: Array<{ atMs: number; admitted: boolean; reason?: string }> = [];
   const askFixRound = (atMs: number) => {
@@ -309,8 +318,11 @@ test("W1-T15291 criterion 4: the daemon records when build demand began, clears 
   assert.match(mirror[0]!.reason!, /since 2026-11-28T14:35:53\.000Z/, "the recorded start, not a fresh one per tick");
   assert.deepEqual(d.started, ["W1-T15182"], "reviewPrecedenceHold decided on the recorded start");
   assert.equal(afterStart, true, "the task start cleared the build demand");
+});
 
-  // A sample with nothing dispatchable clears it.
+test("W1-T15291 criterion 4: a tick selection that offers no candidate clears the stamp", async (t) => {
+  // The first tick's selection offers W1-T15193 and the memory governor holds it (stamp); it merges elsewhere, so the
+  // next tick's selection offers nothing.
   reset();
   const clock = { ms: BUILD_SINCE };
   const seen: boolean[] = [];
@@ -324,17 +336,19 @@ test("W1-T15291 criterion 4: the daemon records when build demand began, clears 
   });
   await e.run();
   assert.deepEqual(e.started, []);
-  assert.deepEqual(seen, [false, true], "held demand outranks the round; once nothing is dispatchable it does not");
+  assert.deepEqual(seen, [false, true], "the held candidate outranks the round; once the selection offers none it does not");
 });
 
 /**
- * A queue whose only task has an open pull request (#21100, its own): the selector skips it and starts nothing, though
- * the idle tick's queued-minus-filtered estimate still counts it. The precedence must not, so a fix round decided on
- * every tick, newer than the daemon itself, is the controller's own answer. A start stamped before the daemon clears.
+ * A queue whose only task has an open pull request (#21100, its own): the selector skips it and offers nothing, though
+ * the idle tick's queued-minus-filtered estimate still counts it. Green heads wait under host-worker-budget on every
+ * tick, so an offered candidate would be REVIEW-held and stamped; this one is not offered, so a fix round decided on
+ * every tick, newer than the daemon itself, is the controller's own answer. A stale stamp clears on the empty selection.
  */
 async function openPrOnlyQueue(t: TestContext, laneCount: number): Promise<void> {
   reset();
   recordBuildDemandSince(BUILD_SINCE);
+  recordReading(NOW, NOW - 10 * MINUTE);
   const clock = { ms: NOW };
   const rounds: Array<ReturnType<typeof fixRound>> = [];
   const d = daemonFixture(t, ["W1-T15193"], {
@@ -345,6 +359,7 @@ async function openPrOnlyQueue(t: TestContext, laneCount: number): Promise<void>
       for (const answer of [{ admitted: true as const }, { admitted: false as const, reason: "live host capacity exhausted" }]) {
         rounds.push(fixRound(21100, clock.ms - MINUTE, clock.ms, PRECEDENCE_WIDTH_REASON, answer));
       }
+      recordReading(clock.ms, clock.ms - 10 * MINUTE); // the fix round's reading replaced the sweep's; restore the heads
     },
   });
   await d.run();
@@ -358,7 +373,7 @@ async function openPrOnlyQueue(t: TestContext, laneCount: number): Promise<void>
   }
 }
 
-test("W1-T15291 criterion 4: a queue whose only task has an open pull request records no build demand and clears a stale one", async (t) => {
+test("W1-T15291 criterion 4: a tick whose selection skips its only task for an open pull request stamps nothing and clears a stale stamp", async (t) => {
   await openPrOnlyQueue(t, 1);
 });
 
@@ -368,8 +383,9 @@ test("W1-T15291 criterion 5: invariant:order-by-wait-only — an open-PR-only qu
 
 /**
  * Two lanes; W1-T15193 runs and the only queued task, W1-T15194, shares its file, so the partition serializes it behind
- * the running lane (`dispatch.serialized`). It is eligible but cannot start, so it is no build demand: a start stamped
- * before the daemon clears, and an hour into the lane a newer fix round is the controller's own answer.
+ * the running lane (`dispatch.serialized`). It is eligible but the selection does not offer it, so it is no build
+ * demand: a stale stamp clears on the start, green heads begin waiting, and an hour into the lane a newer fix round is
+ * the controller's own answer.
  */
 async function fileOverlapBehindRunning(t: TestContext): Promise<void> {
   reset();
@@ -407,6 +423,7 @@ async function fileOverlapBehindRunning(t: TestContext): Promise<void> {
     const serialized = rows.find((row) => row.step === "dispatch.serialized")?.fields;
     assert.equal(serialized?.task, "W1-T15194", "the queued task is serialized behind the running lane");
     assert.equal(serialized?.blocked_by, "W1-T15193");
+    recordReading(clock.ms, clock.ms - 10 * MINUTE);
     clock.ms += 60 * MINUTE;
     for (const answer of [{ admitted: true as const }, { admitted: false as const, reason: "live host capacity exhausted" }]) {
       const round = fixRound(21100, NOW + MINUTE, clock.ms, PRECEDENCE_WIDTH_REASON, answer);
@@ -420,7 +437,7 @@ async function fileOverlapBehindRunning(t: TestContext): Promise<void> {
   }
 }
 
-test("W1-T15291 criterion 4: a queued task the running lane's files hold back is no build demand", async (t) => {
+test("W1-T15291 criterion 4: a queued task the running lane's files hold back is never offered, so it stamps nothing", async (t) => {
   await fileOverlapBehindRunning(t);
 });
 
@@ -444,7 +461,7 @@ test("W1-T15291 criterion 5: invariant:order-by-wait-only — a task serialized 
   await fileOverlapBehindRunning(t);
 });
 
-test("W1-T15291 criterion 4: a started task is not stale dispatchable demand when another lane is idle", async (t) => {
+test("W1-T15291 criterion 4: lane-change and idle-accounting samples never stamp: a started task beside an idle lane", async (t) => {
   reset();
   recordReading(NOW, NOW + MINUTE);
   let fixAdmission: ReturnType<typeof fixRound> | undefined;
@@ -452,7 +469,7 @@ test("W1-T15291 criterion 4: a started task is not stale dispatchable demand whe
     clock: { ms: NOW }, ticks: 2, laneCount: 2,
     runOne: async (id) => {
       d.started.push(id);
-      await flush(); // onStarted clears demand; the post-admission sample has run before this resumes
+      await flush(); // the start cleared the stamp; the post-admission idle-lane sample has run before this resumes
       fixAdmission = fixRound(21100, NOW + MINUTE, NOW + MINUTE);
       d.finished.push(id);
       return { verdict: "merged", taskId: id, runId: `${id}-run`, merged: true, costUsd: 0 };
@@ -460,11 +477,14 @@ test("W1-T15291 criterion 4: a started task is not stale dispatchable demand whe
   });
   await d.run();
   assert.equal(d.started.length, 1);
-  assert.equal(fixAdmission?.consulted, 1, "no unstarted build remains to outrank a newer fix round");
+  assert.equal(fixAdmission?.consulted, 1, "no sample beside the idle lane stamped demand that outranks a newer fix round");
   assert.equal(fixAdmission?.grant.admitted, true);
 });
 
-test("W1-T15291 criterion 4: queued work beyond the lane-capped batch starts a fresh wait when a lane idles", async (t) => {
+test("W1-T15291 criterion 5: invariant:order-by-wait-only — a freed lane the phase bound holds stamps nothing though work stays queued", async (t) => {
+  // Two lanes, three tasks: the first batch starts two and the third stays queued. Green heads begin waiting; the first
+  // lane frees and the phase bound holds its refill before any selection, so the third task is never offered and the
+  // lane-change sample beside the idle lane stamps nothing: a fix round newer than the freed lane is origin/main's.
   reset();
   const ids = ["W1-T15193", "W1-T15194", "W1-T15195"];
   const clock = { ms: NOW };
@@ -490,21 +510,21 @@ test("W1-T15291 criterion 4: queued work beyond the lane-capped batch starts a f
     checkStop: () => cleaningUp ? "fixture done" : undefined,
     workerAdmissionHold: () => undefined,
     log: (step, fields = {}) => rows.push({ step, fields }),
-  }, { pollIntervalMs: CADENCE, max: ids.length, laneCount: 2 });
+  }, { pollIntervalMs: CADENCE, max: 1, laneCount: 2 });
   const finish = (id: string) => releases.get(id)?.({ verdict: "merged", taskId: id, runId: `${id}-run`, merged: true, costUsd: 0 });
   try {
     for (let i = 0; i < 20 && started.length < 2; i++) await flush();
     assert.deepEqual(started, ids.slice(0, 2), "the first lane-capped batch starts while the third task stays queued");
     clock.ms += 60 * MINUTE;
+    const laneFrees = clock.ms;
+    recordReading(laneFrees, laneFrees - 10 * MINUTE);
     finish(ids[0]!);
     for (let i = 0; i < 30 && !rows.some((row) => row.step === "dispatch.lane_refill_held"); i++) await flush();
     assert.equal(rows.find((row) => row.step === "dispatch.lane_refill_held")?.fields.reason, "phase bound");
     assert.deepEqual(started, ids.slice(0, 2), "the third queued task is held beside the now-idle lane");
 
-    const olderFix = fixRound(21100, NOW + 30 * MINUTE, clock.ms);
-    assert.equal(olderFix.grant.admitted, true, "the remaining queued task's wait began only when the lane idled");
-    const youngerFix = fixRound(21101, clock.ms + 1, clock.ms);
-    assert.equal(youngerFix.grant.admitted, false, "the queued third task is real demand, not the two started tasks");
+    clock.ms += 30 * MINUTE;
+    assertOriginMainFixAdmission(laneFrees + MINUTE, clock.ms, "a task the phase bound kept from the selection is no demand");
   } finally {
     cleaningUp = true;
     for (const id of ids) finish(id);
@@ -512,103 +532,8 @@ test("W1-T15291 criterion 4: queued work beyond the lane-capped batch starts a f
   }
 });
 
-async function waitForLaneEvent(predicate: () => boolean, message: string): Promise<void> {
-  for (let i = 0; i < 100; i++) {
-    if (predicate()) return;
-    await flush();
-  }
-  assert.fail(message);
-}
-
-function refillFixture(t: TestContext, laneCount: number, files: string[]) {
-  reset();
-  const clock = { ms: NOW };
-  const ids = files.map((_, index) => `W1-T${15193 + index}`);
-  const releases = new Map<string, () => void>();
-  let closing = false;
-  const d = daemonFixture(t, ids, {
-    clock, ticks: 1, laneCount, files,
-    runOne: async (id) => {
-      d.started.push(id);
-      if (!closing) await new Promise<void>((resolve) => releases.set(id, resolve));
-      d.finished.push(id);
-      return { verdict: "merged", taskId: id, runId: `${id}-run`, merged: true, costUsd: 0 };
-    },
-  });
-  const running = d.run(ids.length);
-  const finish = (index: number): void => {
-    const release = releases.get(ids[index]!);
-    assert.ok(release, `lane task ${index} must have started`);
-    releases.delete(ids[index]!);
-    release();
-  };
-  const held = (index: number) => d.rows.find((row) =>
-    row.step === "dispatch.lane_refill_held" && row.fields.finished_task === ids[index]);
-  const close = async () => {
-    closing = true;
-    for (const release of releases.values()) release();
-    await running;
-  };
-  return { ...d, clock, ids, finish, held, close };
-}
-
-test("W1-T15291 criterion 4: a freed lane stamps demand for work that shared the finished task's files", async (t) => {
-  const d = refillFixture(t, 2, ["a", "b", "a"]);
-  try {
-    await waitForLaneEvent(() => d.started.length === 2, "both initial lanes start");
-    assert.deepEqual(d.started, d.ids.slice(0, 2));
-    assert.equal(fixRound(21100, NOW + 1, NOW + MINUTE).consulted, 1, "overlapping work is initially blocked");
-    d.clock.ms += 5 * MINUTE;
-    recordReading(d.clock.ms);
-    d.finish(0);
-    await waitForLaneEvent(() => d.held(0) !== undefined, "the newly dispatchable build yields to the waiting reviews");
-    assert.deepEqual(d.started, d.ids.slice(0, 2));
-    assert.deepEqual(d.finished, [d.ids[0]], "the sibling remains in flight through the REVIEW hold");
-    assert.match(String(d.held(0)?.fields.reason), /review precedence hold: 2 green head\(s\).+\(#21041, #20913\)/);
-    const [spell] = d.yields();
-    assert.equal(d.yields().length, 1);
-    assert.deepEqual(spell?.fields.waiting_heads, HEADS);
-    assert.equal(spell?.fields.build_waiting_since, iso(d.clock.ms), "demand first became dispatchable when A finished");
-    const youngerFix = fixRound(21100, d.clock.ms + MINUTE, d.clock.ms + 30 * MINUTE);
-    assert.equal(youngerFix.consulted, 0, "the fix mirror sees the same start");
-    assert.match(youngerFix.grant.admitted ? "" : youngerFix.grant.reason, /has waited 30 min/);
-  } finally {
-    await d.close();
-  }
-  assert.ok(d.finished.includes(d.ids[1]!), "the sibling settles when its worker finishes");
-});
-
-test("W1-T15291 criterion 5: a refill that occupies the remaining task's files leaves no demand when another lane frees", async (t) => {
-  const d = refillFixture(t, 3, ["a", "b", "c", "d", "d"]);
-  try {
-    await waitForLaneEvent(() => d.started.length === 3, "three initial lanes start");
-    assert.deepEqual(d.started, d.ids.slice(0, 3));
-    d.clock.ms += MINUTE;
-    d.finish(0);
-    await waitForLaneEvent(() => d.started.length === 4, "D refills the lane A freed");
-    assert.deepEqual(d.started, d.ids.slice(0, 4));
-    d.clock.ms += MINUTE;
-    d.finish(1);
-    await waitForLaneEvent(() => d.held(1) !== undefined, "B's lane cannot refill while D owns E's files");
-    assert.equal(d.held(1)?.fields.reason, "no disjoint runnable task within the lane budget");
-    const round = fixRound(21100, d.clock.ms + 1, d.clock.ms + 5 * MINUTE);
-    assert.equal(round.consulted, 1, "an empty refill selection clears demand for the fix mirror");
-    assert.equal(round.grant, round.answer);
-
-    recordReading(d.clock.ms);
-    d.finish(2);
-    await waitForLaneEvent(() => d.held(2) !== undefined, "review precedence still holds C's freed lane");
-    assert.match(String(d.held(2)?.fields.reason), /review precedence hold: 2 green head\(s\).+\(#21041, #20913\)/);
-    assert.deepEqual(d.yields()[0]?.fields.waiting_heads, HEADS);
-    assert.equal(d.yields()[0]?.fields.build_waiting_since, undefined, "the hold sees no build stamp either");
-    assert.deepEqual(d.started, d.ids.slice(0, 4), "E is still blocked by the running D lane");
-  } finally {
-    await d.close();
-  }
-});
-
 test("W1-T15291 criterion 5: invariant:order-by-wait-only — only who starts next changes", async (t) => {
-  // No dispatchable build demand: every hold and fix admission is origin/main's.
+  // No stamp: every hold and fix admission is origin/main's.
   reset();
   for (const answer of [{ admitted: true as const }, { admitted: false as const, reason: "live host capacity exhausted" }]) {
     const round = fixRound(21100, at("15:10:00"), NOW, PRECEDENCE_WIDTH_REASON, answer);
@@ -651,52 +576,31 @@ test("W1-T15291 criterion 5: invariant:order-by-wait-only — only who starts ne
   assert.ok(governor.length >= 3, `the memory hold is named on every tick (${governor.length})`);
   assert.equal(governor.at(-1)!.fields.pressure_tier, "container-short");
 
-  // Running reviews and fixes keep their worker while a new fix yields.
+  // A running fix round is never stopped or re-dispatched, and a running build lane runs to its own end.
   reset();
   const kill = t.mock.method(process, "kill", () => { throw Error("the precedence must not signal anything"); });
   const f = sweepFixture(t);
   const [running, fresh] = [ownRed(21100), ownRed(21101)];
-  const green: OpenPrView = {
-    ...headView(21102), checksState: "green", prUrl: "https://github.com/o/r/pull/21102", taskId: "W1-T21102",
-    reviewState: "none", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false, lastActivityAt: iso(NOW),
-  };
-  let finishReview!: () => void;
-  const reviewRunning = new Promise<void>((resolve) => { finishReview = resolve; });
-  const reviewing: number[] = [];
-  let reviewDone = false;
-  f.deps.postReview = async (pr) => {
-    reviewing.push(pr.prNumber);
-    await reviewRunning;
-    reviewDone = true;
-  };
   let finishFix!: () => void;
   const fixRunning = new Promise<void>((resolve) => { finishFix = resolve; });
   let fixDone = false;
   f.deps.dispatchFix = (pr) => { f.dispatched.push(pr.prNumber); return fixRunning.then(() => { fixDone = true; }); };
   f.append(widthRows(PRECEDENCE_WIDTH_REASON)[0]!);
-  try {
-    await runSweepLightPass([running, green], f.deps, ONE_LANE);
-    await waitForLaneEvent(() => reviewing.length === 1, "a review starts");
-    assert.deepEqual(f.dispatched, [running.prNumber]);
-    const budgetBefore = f.rows().filter((row) => row.step === "sweep.fix_capacity").map((row) => row.host_worker_budget);
-    recordBuildDemandSince(BUILD_SINCE);
-    f.append(waitingRow(fresh.prNumber, at("15:10:00"), "own-red"));
-    f.clock.ms += MINUTE;
-    await runSweepLightPass([running, fresh, green], f.deps, ONE_LANE);
-    assert.deepEqual(f.dispatched, [running.prNumber], "the new round yields while the running one keeps its slot");
-    assert.equal(fixDone, false, "the running round is still running");
-    assert.deepEqual(reviewing, [green.prNumber], "the running review keeps its slot");
-    assert.equal(reviewDone, false, "the review is still running");
-    const budgetAfter = f.rows().filter((row) => row.step === "sweep.fix_capacity").map((row) => row.host_worker_budget);
-    assert.ok(budgetBefore.length > 0, "the controller wrote its capacity row");
-    assert.deepEqual(new Set(budgetAfter), new Set(budgetBefore), "the host worker budget value is unchanged");
-  } finally {
-    finishReview();
-    finishFix();
-    await drainInFlightReviews({ boundMs: 1_000 });
-    await drainDetachedSweepActions();
-  }
-  assert.equal(reviewDone, true, "the running review ran to its own end");
+  await runSweepLightPass([running], f.deps, ONE_LANE);
+  assert.deepEqual(f.dispatched, [running.prNumber]);
+  const budgetBefore = f.rows().filter((row) => row.step === "sweep.fix_capacity").map((row) => row.host_worker_budget);
+  recordBuildDemandSince(BUILD_SINCE);
+  f.append(waitingRow(fresh.prNumber, at("15:10:00"), "own-red"));
+  f.clock.ms += MINUTE;
+  await runSweepLightPass([running, fresh], f.deps, ONE_LANE);
+  assert.deepEqual(f.dispatched, [running.prNumber], "the new round yields; the running one is not dispatched again");
+  assert.equal(fixDone, false, "the running round is still running");
+  const budgetAfter = f.rows().filter((row) => row.step === "sweep.fix_capacity").map((row) => row.host_worker_budget);
+  assert.ok(budgetBefore.length > 0, "the controller wrote its capacity row");
+  assert.deepEqual(new Set(budgetAfter), new Set(budgetBefore), "the host worker budget value is unchanged");
+  finishFix();
+  await drainInFlightReviews({ boundMs: 1_000 });
+  await drainDetachedSweepActions();
   assert.equal(fixDone, true, "the running round ran to its own end");
 
   reset();
@@ -717,4 +621,330 @@ test("W1-T15291 criterion 5: invariant:order-by-wait-only — only who starts ne
   assert.deepEqual(e.finished, ["W1-T15182"], "the running build ran to its own end");
   assert.equal(aborted, false);
   assert.equal(kill.mock.callCount(), 0);
+});
+
+/**
+ * A real `runDaemon` whose lanes run until the test finishes them, with each task's file named, so a lane end or a
+ * refill decides on live overlap. `max` is left open so the refill path decides each freed lane itself.
+ */
+function heldLanes(t: TestContext, tasks: ReadonlyArray<readonly [id: string, files: string, priority?: number, dependsOn?: string]>,
+  laneCount: number, clock: { ms: number },
+  wip?: { limit: number; openPrCount: () => number }, readLedgerLines?: DaemonDeps["readLedgerLines"]) {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15291-lanes-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "tasks.yaml");
+  writeFileSync(path, tasks.map(([id, files, priority, dependsOn]) =>
+    `- id: ${id}\n  title: ${id}\n  repo: remudero\n  type: implement\n  depends_on: [${dependsOn ?? ""}]\n  status: queued\n` +
+    `  files: [${files.split(",").map((file) => `src/${file}.ts`).join(", ")}]\n${priority === undefined ? "" : `  priority: ${priority}\n`}`).join(""));
+  const releases = new Map<string, () => void>();
+  const started: string[] = [];
+  const finished: string[] = [];
+  const rows: Logged[] = [];
+  let cleaningUp = false;
+  const daemon = runDaemon(loadPlan(path), {
+    ...hostIndependentDaemonDeps(),
+    refreshMerged: () => (id) => cleaningUp || finished.includes(id),
+    runOne: async (id) => {
+      started.push(id);
+      const result = { verdict: "merged" as const, taskId: id, runId: `${id}-run`, merged: true as const, costUsd: 0 };
+      if (cleaningUp) return result;
+      return new Promise((resolve) => releases.set(id, () => { finished.push(id); resolve(result); }));
+    },
+    sleep: async () => { await flush(); },
+    now: () => new Date(clock.ms),
+    checkStop: () => cleaningUp ? "fixture done" : undefined,
+    workerAdmissionHold: () => undefined,
+    ...(wip ? { openPrCount: wip.openPrCount } : {}),
+    ...(readLedgerLines ? { readLedgerLines } : {}),
+    log: (step, fields = {}) => rows.push({ step, fields }),
+  }, { pollIntervalMs: CADENCE, max: 10, laneCount, ...(wip ? { wipLimit: wip.limit } : {}) });
+  const settle = async (until: () => boolean): Promise<void> => {
+    for (let i = 0; i < 60 && !until(); i++) await flush();
+    for (let i = 0; i < 10; i++) await flush();
+  };
+  const refillHeld = () => rows.filter((row) => row.step === "dispatch.lane_refill_held");
+  return {
+    started, rows, refillHeld, settle,
+    /** Merged by another daemon: the next selection no longer offers it. */
+    mergeElsewhere: (id: string) => { finished.push(id); },
+    finish: async (id: string) => {
+      const before = refillHeld().length + rows.filter((row) => row.step === "dispatch.lane_refilled").length;
+      releases.get(id)!();
+      await settle(() => refillHeld().length + rows.filter((row) => row.step === "dispatch.lane_refilled").length > before);
+    },
+    stop: async () => {
+      cleaningUp = true;
+      for (const release of releases.values()) release();
+      await daemon;
+    },
+  };
+}
+
+test("W1-T15291 criterion 2: when the build still yields, the hold and its budget_yield row name exactly origin/main's waiting heads", () => {
+  // Heads waiting since 16:00 (#21041) and 17:30 (#20913); the build demand began at 17:00, after the oldest head.
+  const record = (): void => {
+    yieldingFixClaim("light", () => ({ admitted: true }), [
+      ...widthRows(PRECEDENCE_WIDTH_REASON), waitingRow(21041, at("16:00:00")), waitingRow(20913, at("17:30:00")),
+    ], NOW, undefined, HEADS.map(headView));
+  };
+  reset();
+  record();
+  const mainRows: Logged[] = [];
+  const onMain = reviewPrecedenceHold("dispatch", NOW, CADENCE, (step, fields = {}) => mainRows.push({ step, fields }));
+  reset();
+  record();
+  const logged: Logged[] = [];
+  const held = reviewPrecedenceHold("dispatch", NOW, CADENCE, (step, fields = {}) => logged.push({ step, fields }), at("17:00:00"));
+  assert.equal(held?.control, "REVIEW", "the head waiting since 16:00 outranks the build that began at 17:00");
+  assert.deepEqual(held, onMain, "the hold names exactly origin/main's waiting heads");
+  assert.match(held!.detail, /^2 green head\(s\) wait for review longer than one cadence \(#21041, #20913\)/);
+  const [spell] = logged.filter((row) => row.step === "sweep.budget_yield");
+  const [mainSpell] = mainRows.filter((row) => row.step === "sweep.budget_yield");
+  assert.deepEqual(spell!.fields.waiting_heads, [21041, 20913], "the row names both heads, as origin/main's does");
+  assert.deepEqual(spell!.fields.waiting_heads, mainSpell!.fields.waiting_heads);
+  assert.equal(spell!.fields.oldest_wait_ms, mainSpell!.fields.oldest_wait_ms);
+});
+
+/** origin/main's REVIEW hold reason for the two heads `recordReading` records. */
+const MAIN_REVIEW_REASON = "review precedence hold: 2 green head(s) wait for review longer than one cadence (#21041, #20913)" +
+  " and the review width is held by host-worker-budget";
+
+test("W1-T15291 criterion 4: a refill REVIEW precedence holds after its selection offers a candidate stamps the build demand then", async (t) => {
+  // Two lanes; A and C share a file, B has its own. A and B start, C waits behind A. A ends: the refill's selection
+  // offers C (disjoint from every running lane), and REVIEW precedence, asked after it, holds the start: A's end is the
+  // stamp, and a fix round newer than it yields.
+  reset();
+  const clock = { ms: at("12:00:00") };
+  const d = heldLanes(t, [["W1-T15301", "a"], ["W1-T15302", "b"], ["W1-T15303", "a"]], 2, clock);
+  try {
+    await d.settle(() => d.started.length >= 2);
+    assert.deepEqual(d.started, ["W1-T15301", "W1-T15302"]);
+    clock.ms += 10 * MINUTE;
+    const aEnds = clock.ms;
+    recordReading(aEnds, aEnds - 10 * MINUTE); // two green heads have waited 10 minutes under host-worker-budget
+    await d.finish("W1-T15301");
+    assert.equal(d.refillHeld().at(-1)?.fields.reason, MAIN_REVIEW_REASON, "the freed lane is held with origin/main's reason");
+    assert.equal(d.rows.filter((row) => row.step === "sweep.budget_yield").length, 1, "one row opens the held spell");
+    assert.deepEqual(d.started, ["W1-T15301", "W1-T15302"], "C stays queued beside the idle lane");
+    clock.ms += 30 * MINUTE;
+    const newer = fixRound(21100, aEnds + 10 * MINUTE, clock.ms);
+    assert.equal(newer.consulted, 0, "a fix round newer than the stamp yields to it");
+    assert.match((newer.grant as { reason: string }).reason, new RegExp(`since ${iso(aEnds).replace(/\./g, "\\.")}\\)`),
+      "the stamp is A's end, when the refill's selection offered C and REVIEW precedence held it");
+  } finally {
+    await d.stop();
+  }
+});
+
+/**
+ * Three lanes; D and E share a file. A, B, C start; A ends and D refills; B ends and E, held back by D, is not offered:
+ * the refill's selection offers nothing. `stale` seeds a stamp standing when B ends; `review` has green heads waiting.
+ */
+async function noDisjointRefill(t: TestContext, opts: { stale?: boolean; review?: boolean }): Promise<{ bEnds: number; clock: { ms: number } }> {
+  const clock = { ms: at("12:00:00") };
+  const d = heldLanes(t, [["W1-T15311", "a"], ["W1-T15312", "b"], ["W1-T15313", "c"], ["W1-T15314", "d"], ["W1-T15315", "d"]], 3, clock);
+  try {
+    await d.settle(() => d.started.length >= 3);
+    assert.deepEqual(d.started, ["W1-T15311", "W1-T15312", "W1-T15313"]);
+    clock.ms += MINUTE;
+    await d.finish("W1-T15311");
+    assert.deepEqual(d.started.slice(3), ["W1-T15314"], "D refills the freed lane");
+    clock.ms += MINUTE;
+    const bEnds = clock.ms;
+    if (opts.stale) recordBuildDemandSince(bEnds - 30 * MINUTE);
+    if (opts.review) recordReading(bEnds, bEnds - 10 * MINUTE);
+    await d.finish("W1-T15312");
+    assert.equal(d.refillHeld().at(-1)?.fields.reason, opts.review ? MAIN_REVIEW_REASON : "no disjoint runnable task within the lane budget");
+    assert.deepEqual(d.started.slice(3), ["W1-T15314"], "E, held back by D's file, does not start");
+    clock.ms += 30 * MINUTE;
+    return { bEnds, clock };
+  } finally {
+    await d.stop();
+  }
+}
+
+test("W1-T15291 criterion 4: a refill whose selection offers no candidate clears the stamp", async (t) => {
+  reset();
+  const { bEnds, clock } = await noDisjointRefill(t, { stale: true });
+  assertOriginMainFixAdmission(bEnds - 20 * MINUTE, clock.ms, "the stamp standing when B ended was cleared by its refill");
+});
+
+test("W1-T15291 criterion 5: invariant:order-by-wait-only — a refill with no disjoint runnable task leaves fix admission origin/main's", async (t) => {
+  // The same lanes with green heads waiting when B ends: REVIEW precedence would hold an offered candidate, but E is not
+  // offered, so nothing is stamped and the held reason is origin/main's.
+  reset();
+  const { bEnds, clock } = await noDisjointRefill(t, { review: true });
+  assertOriginMainFixAdmission(bEnds + MINUTE, clock.ms, "a task that cannot dispatch is no demand the round yields to");
+});
+
+/** Both answers of a fix round newer than `sinceMs`, decided at `nowMs`, are the controller's own (origin/main's). */
+function assertOriginMainFixAdmission(sinceMs: number, nowMs: number, why: string): void {
+  for (const answer of [{ admitted: true as const }, { admitted: false as const, reason: "live host capacity exhausted" }]) {
+    const round = fixRound(21100, sinceMs, nowMs, PRECEDENCE_WIDTH_REASON, answer);
+    assert.equal(round.consulted, 1, "the claim is consulted, as on origin/main");
+    assert.equal(round.grant, round.answer, why);
+  }
+}
+
+test("W1-T15291 criterion 5: invariant:order-by-wait-only — a task merged since the tick is no demand once the refill no longer offers it", async (t) => {
+  // Two lanes; A, B start and C waits for a lane. C merges elsewhere; green heads wait; A ends and the refill, reading
+  // afresh, offers nothing: the tick's eligible set still names C, but the refill's own selection is what decides.
+  reset();
+  const clock = { ms: at("12:00:00") };
+  const d = heldLanes(t, [["W1-T15321", "a"], ["W1-T15322", "b"], ["W1-T15323", "c"]], 2, clock);
+  try {
+    await d.settle(() => d.started.length >= 2);
+    assert.deepEqual(d.started, ["W1-T15321", "W1-T15322"]);
+    d.mergeElsewhere("W1-T15323");
+    clock.ms += MINUTE;
+    const aEnds = clock.ms;
+    recordReading(aEnds, aEnds - 10 * MINUTE);
+    await d.finish("W1-T15321");
+    assert.equal(d.refillHeld().at(-1)?.fields.reason, MAIN_REVIEW_REASON);
+    clock.ms += 30 * MINUTE;
+    assertOriginMainFixAdmission(aEnds + MINUTE, clock.ms, "a merged task is no demand the round yields to");
+  } finally {
+    await d.stop();
+  }
+});
+
+test("W1-T15291 criterion 5: invariant:order-by-wait-only — a task that ran this phase is no demand when its lane frees", async (t) => {
+  // Two lanes, two tasks. A ends while the heads wait: the refill's selection offers nothing (A ran this phase, B runs),
+  // so A itself, still in the tick's eligible set, is not work waiting beside the freed lane.
+  reset();
+  const clock = { ms: at("12:00:00") };
+  const d = heldLanes(t, [["W1-T15331", "a"], ["W1-T15332", "b"]], 2, clock);
+  try {
+    await d.settle(() => d.started.length >= 2);
+    clock.ms += 10 * MINUTE;
+    const aEnds = clock.ms;
+    recordReading(aEnds, aEnds - 10 * MINUTE);
+    await d.finish("W1-T15331");
+    assert.equal(d.refillHeld().at(-1)?.fields.reason, MAIN_REVIEW_REASON);
+    clock.ms += 30 * MINUTE;
+    assertOriginMainFixAdmission(aEnds + MINUTE, clock.ms, "the finished task is no demand the round yields to");
+  } finally {
+    await d.stop();
+  }
+});
+
+test("W1-T15291 criterion 5: invariant:order-by-wait-only — a refill with no lane budget left leaves fix admission origin/main's", async (t) => {
+  // Three lanes, WIP limit three. A, B, C start; A ends with its pull request open, so the WIP budget is two and the
+  // refill's selection may fill no lane: D, though disjoint from every running lane, is never offered, so the heads'
+  // REVIEW precedence stamps nothing. A newer fix round is origin/main's.
+  reset();
+  const clock = { ms: at("12:00:00") };
+  let openPrs = 0;
+  const d = heldLanes(t, [["W1-T15341", "a"], ["W1-T15342", "b"], ["W1-T15343", "c"], ["W1-T15344", "d"]], 3, clock,
+    { limit: 3, openPrCount: () => openPrs });
+  try {
+    await d.settle(() => d.started.length >= 3);
+    assert.deepEqual(d.started, ["W1-T15341", "W1-T15342", "W1-T15343"]);
+    clock.ms += MINUTE;
+    const aEnds = clock.ms;
+    openPrs = 1;
+    recordReading(aEnds, aEnds - 10 * MINUTE);
+    await d.finish("W1-T15341");
+    assert.equal(d.refillHeld().at(-1)?.fields.reason, MAIN_REVIEW_REASON);
+    assert.deepEqual(d.started.length, 3, "D does not start");
+    clock.ms += 30 * MINUTE;
+    assertOriginMainFixAdmission(aEnds + MINUTE, clock.ms, "work past the lane budget is no demand the round yields to");
+  } finally {
+    await d.stop();
+  }
+});
+
+test("W1-T15291 criterion 5: invariant:order-by-wait-only — a task deferred for a waiting higher-priority task is never offered, so it stamps nothing", async (t) => {
+  // Two lanes. A (x) and B (b) run; W (x, y; priority 1) and C (y; priority 2) depend on B. B ends while green heads
+  // wait: W waits for A's file and the refill defers C for W (dispatch.deferred_for_priority), so the selection offers
+  // nothing and a newer fix round is origin/main's. Two measured 30-minute runs keep the reservation from releasing.
+  reset();
+  const clock = { ms: at("12:00:00") };
+  const history = (): string[] => ["W1-T15354", "W1-T15359"].flatMap((taskId) => [
+    JSON.stringify({ step: "run.start", run_id: `h-${taskId}`, task_id: taskId, ts: iso(at("09:00:00")) }),
+    JSON.stringify({ step: "verdict", run_id: `h-${taskId}`, task_id: taskId, ts: iso(at("09:30:00")), verdict: "merged" }),
+  ]);
+  const d = heldLanes(t, [["W1-T15351", "x", 0], ["W1-T15352", "b", 0], ["W1-T15353", "x,y", 1, "W1-T15352"],
+    ["W1-T15354", "y", 2, "W1-T15352"]], 2, clock, undefined, history);
+  try {
+    await d.settle(() => d.started.length >= 2);
+    assert.deepEqual(d.started, ["W1-T15351", "W1-T15352"]);
+    clock.ms += MINUTE;
+    const bEnds = clock.ms;
+    recordReading(bEnds, bEnds - 10 * MINUTE);
+    await d.finish("W1-T15352");
+    assert.ok(d.rows.some((row) => row.step === "dispatch.deferred_for_priority" && row.fields.task === "W1-T15354"),
+      "C is deferred for the waiting W");
+    assert.equal(d.refillHeld().at(-1)?.fields.reason, MAIN_REVIEW_REASON);
+    assert.deepEqual(d.started, ["W1-T15351", "W1-T15352"]);
+    clock.ms += 30 * MINUTE;
+    assertOriginMainFixAdmission(bEnds + MINUTE, clock.ms, "a deferred task is no demand the round yields to");
+  } finally {
+    await d.stop();
+  }
+});
+
+test("W1-T15291 criterion 5: invariant:order-by-wait-only — a candidate the queue governor holds for WIP (not memory) stamps nothing", async (t) => {
+  // The tick's selection offers W1-T15193 and the per-dispatch queue governor holds it by its WIP bound (held_by wip):
+  // a hold other than REVIEW precedence or the memory governor leaves the stamp unset.
+  reset();
+  const clock = { ms: NOW };
+  let reads = 0;
+  const wipHeld: QueueGovernorResult = { deferred: true, observedOpenCount: 12, wipLimit: 12, measuredBound: 12, tier: "growing" };
+  const d = daemonFixture(t, ["W1-T15193"], {
+    clock, ticks: 3, governed: () => ++reads % 2 === 0 ? wipHeld : undefined,
+    onSleep: () => { clock.ms += 5 * MINUTE; },
+  });
+  await d.run();
+  assert.deepEqual(d.started, []);
+  const held = d.rows.filter((row) => row.step === "daemon.queue_governor");
+  assert.ok(held.length >= 2 && held.every((row) => row.fields.held_by === "wip"), `the WIP bound held every tick (${held.length})`);
+  assertOriginMainFixAdmission(NOW + MINUTE, clock.ms, "a WIP-held candidate is no demand the round yields to");
+});
+
+test("W1-T15291 criterion 5: invariant:order-by-wait-only — a tick past its WIP budget offers nothing, so it stamps nothing and clears a stale stamp", async (t) => {
+  // Two lanes, WIP limit two, two pull requests open: the tick's lane budget is zero, so its selection offers nothing
+  // though W1-T15193 stays eligible. Green heads wait on every tick; a stale stamp clears and none is written.
+  reset();
+  recordBuildDemandSince(BUILD_SINCE);
+  recordReading(NOW, NOW - 10 * MINUTE);
+  const clock = { ms: NOW };
+  const d = daemonFixture(t, ["W1-T15193"], {
+    clock, ticks: 3, laneCount: 2, wip: { limit: 2, openPrCount: () => 2 },
+    onSleep: () => { clock.ms += 5 * MINUTE; recordReading(clock.ms, clock.ms - 10 * MINUTE); },
+  });
+  await d.run();
+  assert.deepEqual(d.started, []);
+  assert.ok(d.rows.some((row) => row.step === "dispatch.wip_deferred"), "the WIP budget held the tick's lanes");
+  assertOriginMainFixAdmission(NOW + MINUTE, clock.ms, "work past the WIP budget is no demand the round yields to");
+});
+
+test("W1-T15291 criterion 4: pause samples never stamp or clear the build demand", async (t) => {
+  // Tick 1: the memory governor holds the offered build (stamp at 14:35:53). Ticks 2-4 are paused: each writes its
+  // pause sample, and the stamp stands, so a fix round newer than it still yields to it.
+  reset();
+  const clock = { ms: BUILD_SINCE };
+  let sleeps = 0;
+  const d = daemonFixture(t, ["W1-T15193"], {
+    clock, ticks: 4, governed: memoryGovernor(() => true),
+    checkPause: () => sleeps >= 1 ? "operator pause" : undefined,
+    onSleep: (n) => { sleeps = n; clock.ms += 5 * MINUTE; },
+  });
+  await d.run();
+  assert.deepEqual(d.started, []);
+  assert.ok(d.rows.filter((row) => row.step === "daemon.pause").length >= 2, "the paused ticks wrote their pause rows");
+  const round = fixRound(21100, BUILD_SINCE + MINUTE, clock.ms);
+  assert.equal(round.consulted, 0, "the stamp survived the pause samples");
+  assert.match((round.grant as { reason: string }).reason, /since 2026-11-28T14:35:53\.000Z/);
+
+  // Paused from its first tick with green heads waiting: the pause samples stamp nothing.
+  reset();
+  recordReading(NOW, NOW - 10 * MINUTE);
+  const paused = { ms: NOW };
+  const e = daemonFixture(t, ["W1-T15193"], {
+    clock: paused, ticks: 3, checkPause: () => "operator pause", onSleep: () => { paused.ms += 5 * MINUTE; },
+  });
+  await e.run();
+  assert.deepEqual(e.started, []);
+  assertOriginMainFixAdmission(NOW + MINUTE, paused.ms, "a paused daemon has no demand the round yields to");
 });

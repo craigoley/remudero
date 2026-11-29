@@ -30,18 +30,20 @@ export const PRECEDENCE_WIDTH_REASON = "host-worker-budget";
 const buildWaitedLonger = (waiterSinceMs: number, buildWaitingSinceMs: number | undefined): boolean =>
   buildWaitingSinceMs !== undefined && Number.isFinite(buildWaitingSinceMs) && buildWaitingSinceMs < waiterSinceMs;
 
-const pastCadence = (head: WaitingGreenHead, nowMs: number, cadenceMs: number): boolean => nowMs - head.sinceMs > cadenceMs;
+/** The heads that take the next free worker before the build: past one cadence, and waiting no less long than it. */
+const outrankingHeads = (heads: readonly WaitingGreenHead[], nowMs: number, cadenceMs: number,
+  buildWaitingSinceMs: number | undefined): WaitingGreenHead[] =>
+  heads.filter((head) => nowMs - head.sinceMs > cadenceMs && !buildWaitedLonger(head.sinceMs, buildWaitingSinceMs));
 
 /** Pure. `yield` when the width decision's reason is host-worker-budget and a green head has waited for review longer
- *  than one cadence and no less long than the build demand (`buildWaitingSinceMs`, absent when nothing is dispatchable);
+ *  than one cadence and no less long than the build demand (`buildWaitingSinceMs`, absent when nothing is stamped);
  *  `proceed` otherwise (and for a cadence that is not positive). */
 export function reviewPrecedence(input: {
   waitingGreenHeads: readonly WaitingGreenHead[]; cadenceMs: number; nowMs: number; widthReason: string | undefined;
   buildWaitingSinceMs?: number;
 }): ReviewPrecedence {
   if (input.widthReason !== PRECEDENCE_WIDTH_REASON || !(input.cadenceMs > 0)) return "proceed";
-  return input.waitingGreenHeads.some((head) => pastCadence(head, input.nowMs, input.cadenceMs) &&
-    !buildWaitedLonger(head.sinceMs, input.buildWaitingSinceMs))
+  return outrankingHeads(input.waitingGreenHeads, input.nowMs, input.cadenceMs, input.buildWaitingSinceMs).length > 0
     ? "yield" : "proceed";
 }
 
@@ -78,7 +80,7 @@ const heldSpells = new Set<PrecedenceLane>();
 // W1-T15291: when the daemon's build demand began; the fix-side mirror reads it in the same process.
 let buildDemandSinceMs: number | undefined;
 
-/** W1-T15291: the daemon records when dispatchable build demand began, or `undefined` when there is none. */
+/** W1-T15291: the daemon records when its build demand was stamped, or `undefined` when none is. */
 export function recordBuildDemandSince(sinceMs: number | undefined): void {
   buildDemandSinceMs = sinceMs;
 }
@@ -92,7 +94,9 @@ function decideReviewPrecedence(lane: PrecedenceLane, surface: string, reading: 
     heldSpells.delete(lane);
     return { decision, waiting: [] };
   }
-  const waiting = heads.filter((head) => pastCadence(head, nowMs, cadenceMs));
+  // The build's wait decides WHETHER to yield; once it yields, the hold names every head past one cadence, as on
+  // origin/main (W1-T12712), not only the heads that outrank the build.
+  const waiting = heads.filter((head) => nowMs - head.sinceMs > cadenceMs);
   if (!heldSpells.has(lane)) {
     heldSpells.add(lane);
     log?.("sweep.budget_yield", {
@@ -110,7 +114,7 @@ const waitingText = (waiting: readonly WaitingGreenHead[]): string =>
   ` and the review width is held by ${PRECEDENCE_WIDTH_REASON}`;
 
 const buildWaitText = (sinceMs: number, nowMs: number): string =>
-  `dispatchable build demand has waited ${Math.max(0, Math.floor((nowMs - sinceMs) / 60_000))} min (since ${fixedClock(sinceMs).iso()})`;
+  `build demand has waited ${Math.max(0, Math.floor((nowMs - sinceMs) / 60_000))} min (since ${fixedClock(sinceMs).iso()})`;
 
 type FixClaim<P> = (pr: P) => { admitted: true; release?: () => void } | { admitted: false; reason: string };
 
