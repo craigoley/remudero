@@ -9,6 +9,7 @@ import { checkQueueGovernor, DEFAULT_SWEEP_POLICY, expeditePastWipHistoryReader,
 import { makeTempDir } from "#src/lib/tmp.js";
 import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
 import { readLedgerLines } from "#src/lib/status.js";
+import { PRECEDENCE_WIDTH_REASON, recordBuildDemandSince, yieldingFixClaim } from "#src/lib/review-precedence.js";
 import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
@@ -496,6 +497,87 @@ test("W1-T15171 criterion 3: an expedite tick starts no ordinary work: a kick wa
   assert.equal(empty.admissions().length, 0);
   const deferrals = readLedgerLines(empty.ledgerPath).filter((row) => row.step === "daemon.queue_governor");
   assert.ok(deferrals.length >= 2 && deferrals.every((row) => row.tier === "growing"), JSON.stringify(deferrals));
+});
+
+test("W1-T15171 criterion 3: an expedite-only tick cannot page for held ordinary work", async (t) => {
+  for (const kind of ["expedite-only", "ordinary"] as const) {
+    const ledger = expediteHistory(t);
+    const { plan } = fixture(t, [
+      { id: "ORDINARY", priority: 1 },
+      { id: "MERGED", priority: 2, expedite: "operator request" },
+    ]);
+    let sleeps = 0;
+    let pages = 0;
+    const epoch = Date.UTC(2026, 0, 1);
+    await runDaemon(plan, {
+      ...hostIndependentDaemonDeps(),
+      refreshMerged: () => (id) => id === "MERGED",
+      checkQueueGovernor: () => kind === "expedite-only" ? growing : undefined,
+      openPrCount: () => 3,
+      readExpeditePastWipHistory: expeditePastWipHistoryReader(ledger.ledgerPath),
+      // Keep the ordinary candidate stalled during the unheld control ticks so the detector can page.
+      isIndependentFailureBlocked: () => kind === "ordinary",
+      now: () => new Date(epoch + sleeps * 3_600_000),
+      log: ledger.log,
+      runOne: async (id) => assert.fail(`unexpected start: ${id}`),
+      onNoTaskStarted: () => { pages++; },
+      checkStop: () => sleeps >= 4 ? "test done" : undefined,
+      sleep: async () => { sleeps++; },
+    }, { laneCount: 3, wipLimit: 10, pollIntervalMs: 1000 });
+    assert.equal(sleeps, 4, kind);
+    const rows = readLedgerLines(ledger.ledgerPath);
+    assert.equal(rows.filter((row) => row.step === "daemon.queue_governor").length, kind === "expedite-only" ? 4 : 0, kind);
+    assert.equal(rows.filter((row) => row.step === "dispatch.selection_timing").length, 4, kind);
+    assert.equal(pages, kind === "expedite-only" ? 0 : 1, kind);
+  }
+});
+
+test("W1-T15171 criterion 3: an empty expedite-only tick preserves ordinary build demand", async (t) => {
+  t.after(() => recordBuildDemandSince(undefined));
+  const ledger = expediteHistory(t);
+  const { plan } = fixture(t, [
+    { id: "ORDINARY", priority: 1 },
+    { id: "MERGED", priority: 2, expedite: "operator request" },
+  ]);
+  const pressure = checkQueueGovernor(3, policy, {
+    pressure: { availableMib: policy.memoryFloorMib, floorMib: policy.memoryFloorMib },
+    adaptiveBound: policy.wipLimit,
+  });
+  const epoch = Date.UTC(2026, 0, 1);
+  const fixWaitingSince = new Date(epoch + 60_000).toISOString();
+  const fixAdmissions: boolean[] = [];
+  const started: string[] = [];
+  let sleeps = 0;
+  let initialGovernorReads = 0;
+  await runDaemon(plan, {
+    ...hostIndependentDaemonDeps(),
+    refreshMerged: () => (id) => id === "MERGED",
+    checkQueueGovernor: () => {
+      if (sleeps === 0) return ++initialGovernorReads === 1 ? undefined : pressure;
+      return sleeps === 1 ? growing : undefined;
+    },
+    openPrCount: () => 3,
+    readExpeditePastWipHistory: expeditePastWipHistoryReader(ledger.ledgerPath),
+    isIndependentFailureBlocked: () => sleeps === 2,
+    now: () => new Date(epoch + sleeps * 300_000),
+    log: ledger.log,
+    runOne: async (id) => { started.push(id); return result(id); },
+    checkStop: () => sleeps >= 3 ? "test done" : undefined,
+    sleep: async () => {
+      sleeps++;
+      const claim = yieldingFixClaim("light", () => ({ admitted: true }), [
+        { step: "review.capacity", reason: PRECEDENCE_WIDTH_REASON },
+        { step: "sweep.disposed", pr_number: 12, blocker: "own-red", blocker_since: fixWaitingSince },
+      ], epoch + sleeps * 300_000, undefined, []);
+      fixAdmissions.push(claim({ prNumber: 12 }).admitted);
+    },
+  }, { laneCount: 1, wipLimit: 10, pollIntervalMs: 1000 });
+  assert.deepEqual(started, []);
+  const rows = readLedgerLines(ledger.ledgerPath);
+  assert.deepEqual(rows.filter((row) => row.step === "daemon.queue_governor").map((row) => row.held_by), ["memory", "wip"]);
+  assert.equal(rows.filter((row) => row.step === "dispatch.selection_timing").length, 3);
+  assert.deepEqual(fixAdmissions, [false, false, true],
+    "memory stamps demand, the expedite-only selection preserves it, and an ordinary empty selection clears it");
 });
 
 // ── W1-T15171 review at 13:09Z on d92219dbd3: the core daemon wrote only the admission, so a run refused before

@@ -9082,7 +9082,8 @@ export async function runDaemon(
     // W1-T15171: an expedite tick passed the WIP hold for one build only; every rung that spends stays held by it.
     spendGatesOpen = tickExpedite === undefined;
     const spendThisTick = cadencesThisTick && tickExpedite === undefined;
-    if (noStart !== undefined && cadencesThisTick) {
+    // The no-start detector counts ordinary candidates, which cannot run past this WIP hold.
+    if (noStart !== undefined && spendThisTick) {
       noStart.tick = { started: false, inFlight: children.size, admission: tickQueueAdmission, plan: planForBatch, isMerged };
     }
     cycleStage("intake");
@@ -9622,10 +9623,9 @@ export async function runDaemon(
     tickTiming.write();
     logTickPhases();
     // Keep the selector's output distinct from adopted children, which are re-added to `dispatchSet`
-    // below so their existing lanes can be watched. Clear an empty result before auto-triage can exit the tick.
+    // below so their existing lanes can be watched.
     const selectionOfferedBuildCandidate = dispatchSet.length > 0;
-    if (!selectionOfferedBuildCandidate) noteBuildDemandSince(undefined);
-    // W1-T15171: an expedite tick with no expedited task to start defers exactly as the WIP hold it passed.
+    // W1-T15171: an empty expedite-only selection defers on the WIP hold and preserves ordinary build demand.
     if (tickExpedite && dispatchSet.length === 0) {
       ticks++;
       logDispatchGovernorDefer(tickExpedite, ticks);
@@ -9633,6 +9633,9 @@ export async function runDaemon(
       await sleepUntilSweepWake(pollIntervalMs);
       continue;
     }
+
+    // Clear an empty ordinary selection before auto-triage can exit the tick.
+    if (!selectionOfferedBuildCandidate) noteBuildDemandSince(undefined);
 
     // The auto-triage rung runs BEFORE the idle branch (operator ruling, reversing W1-T469). The starved
     // state is the idle state, and the gate W1-T469 served was circular: a deferral needs two eligible tasks
