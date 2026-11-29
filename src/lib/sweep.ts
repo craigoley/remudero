@@ -19976,6 +19976,17 @@ function codeScanningDispatchRead(
   if (intent.phase === "deferred_review") {
     return { kind: "retry", reason: "the exact-head review ended before the code-scanning fix rung started" };
   }
+  // W1-T15005: a round that yielded to an exact-head review INSIDE dispatchFix (a claim that arrived during preparation, in
+  // this process or a fix child) writes only its sweep.fix_deferred_review_in_flight row. That row, newer than this
+  // preparation and not followed by a real round, retires the preparation exactly as the deferred_review phase does.
+  const roundTask = fixLedgerTaskIdFor({ ...(typeof intent.task_id === "string" ? { taskId: intent.task_id } : {}), prNumber });
+  const deferredAt = lines.findLastIndex((line, index) => index > at && line.step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP &&
+    line.pr_number === prNumber && line.head_sha === headSha);
+  if (deferredAt >= 0 && !lines.slice(deferredAt + 1).some((line) => (line.step === "fix.dispatch" || line.step === "fix.retrigger") &&
+      line.head_sha === headSha && line.task_id === roundTask)) {
+    return { kind: "retry",
+      reason: "the code-scanning fix yielded to an exact-head review before its rung started; this round re-checks that review" };
+  }
   const taskId = typeof intent.task_id === "string" ? fixLedgerTaskIdFor({ taskId: intent.task_id, prNumber }) : undefined;
   const ownerRunId = typeof intent.run_id === "string" && intent.run_id !== "" ? intent.run_id : undefined;
   if (intent.escalated === true || !taskId || !ownerRunId ||

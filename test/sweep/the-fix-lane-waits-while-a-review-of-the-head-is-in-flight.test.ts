@@ -1079,3 +1079,52 @@ test("W1-T15005 criterion 3: a PR whose head carries an ended review's claim dis
     assert.equal(reviewed, control, `${why}: THE CLAIM: an ended review's rows change nothing: ${reviewed} vs ${control} dispatches`);
   }
 });
+
+test("W1-T15005 criterion 2: a code-scanning fix deferred by an `rmd review` claimed during preparation dispatches once that review posts", async (t) => {
+  // OBSERVED 2026-11-29 (review of 84681493ec): a code-scanning fix writes its `code_scanning.fix_dispatch` preparing row,
+  // then detaches. An `rmd review` that claimed the head during dispatchFix preparation deferred the round inside
+  // dispatchFix, which writes sweep.fix_deferred_review_in_flight but no deferred_review phase row, so the preparing row
+  // stayed the latest intent and codeScanningDispatchRead held the head ("a code-scanning fix was already dispatched")
+  // after review.posted: three passes ran 0 rounds, while a no-claim control dispatched.
+  const alert = { alertNumber: 515005, ruleId: "js/incomplete-sanitization", severity: "high", path: "src/example.ts", line: 15,
+    message: "This replaces only the first occurrence" };
+  const view: Partial<OpenPrView> = { checksState: "green", reviewState: "success", autoMergeArmed: false,
+    codeqlHeadAlerts: { headSha: HEAD, alerts: [alert] } } as Partial<OpenPrView>;
+  // The head's standing verdict, which the sweep reads before it takes the arm and code-scanning route.
+  // review.posted carries the fields src/lib/review.ts writes on a delivered verdict.
+  const verdict = (run: string, ts: string): Row => ({ ...settled(run), state: "success", capped: false, plan_only: false, ts });
+  const reviewed: Row[] = [claim("review-PR15005-verdict"), verdict("review-PR15005-verdict", "2026-11-26T16:30:00.000Z")];
+  const scannerRows = (ledgerPath: string) => readLedgerLines(ledgerPath).filter((row) => row.step === sweep.CODE_SCANNING_FIX_DISPATCH_STEP);
+  for (const hosted of [false, true]) {
+    const where = hosted ? "in a fix child" : "in the sweep's process";
+    const control = dispatcher(t, reviewed, view, false, undefined, { logToLedger: true });
+    const controlPass = daemonPasses(t, control, hosted);
+    for (let pass = 0; pass < 4; pass++) await controlPass();
+    assert.equal(control.seen.claimKeys, 1, `${where}: control: with no review in flight the scanner fix dispatches one round`);
+    assert.ok(scannerRows(control.ledgerPath).length >= 1, `${where}: control: the route is the code-scanning fix`);
+    sweep.installDetachedWorkHost(undefined);
+    sweep.resetChildWork();
+
+    const { owner } = await otherProcessOwner(t);
+    const run = `review-PR15005-scanner-${hosted ? "child" : "sweep"}`;
+    let claimed = false;
+    const d = dispatcher(t, reviewed, view, false, (ledgerPath) => {
+      if (claimed) return;
+      claimed = true;
+      appendFileSync(ledgerPath, `${JSON.stringify(claim(run, HEAD, owner))}\n`);
+    }, { logToLedger: true });
+    const pass = daemonPasses(t, d, hosted);
+    await pass();
+    assert.equal(claimed, true, `${where}: the review claims the head during dispatch preparation`);
+    assert.equal(d.seen.claimKeys, 0, `${where}: criterion 1 holds: the scanner fix waits for the live review`);
+    const waits = readLedgerLines(d.ledgerPath).filter((row) => row.step === sweep.FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP);
+    assert.deepEqual(waits.map((row) => row.review_run), [run], `${where}: the wait is ledgered`);
+
+    appendFileSync(d.ledgerPath, `${JSON.stringify(verdict(run, "2026-11-29T10:40:00.000Z"))}\n`);
+    for (let after = 0; after < 3; after++) await pass();
+    assert.equal(d.seen.claimKeys, 1,
+      `${where}: THE CLAIM: once the review posts, the scanner fix dispatches as today: one round, as the control dispatched`);
+    sweep.installDetachedWorkHost(undefined);
+    sweep.resetChildWork();
+  }
+});
