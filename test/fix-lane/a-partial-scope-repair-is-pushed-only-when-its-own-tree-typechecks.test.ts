@@ -120,7 +120,8 @@ async function runRepair(t: TestContext, problem: Problem, files: readonly strin
   await runFixRung(options);
   const head = remote.git("rev-parse", "refs/heads/" + branch);
   const summary = JSON.stringify({ checked, rows: rows.filter(row =>
-    row.step === "fix.scope_amendment" || row.step === "fix.partial_repair_refused" || row.step === "fix.commit_refused")
+    row.step === "fix.scope_amendment" || row.step === "fix.partial_repair_refused" || row.step === "fix.commit_refused" ||
+    row.step === "fix.partial_repair_typecheck")
     .map(({ step, outcome, reason, paths }) => ({ step, outcome, reason, paths })) });
   return { pushes, rows, start, head, checked, summary, remoteFile: (path: string) => remote.git("show", `${head}:${path}`) };
 }
@@ -173,7 +174,10 @@ test("W1-T14818: a stripped tree whose error the candidate shares is pushed as b
     assert.notEqual(result.head, result.start, removal);
     assert.deepEqual(result.checked.map(check => check.verdict), [2, 2], removal);
     assert.equal(result.rows.some(row => row.step === "fix.partial_repair_refused"), false, removal);
-    const skipped = result.rows.find(row => row.step === "fix.scope_amendment" && row.outcome === "partial-repair-typecheck-skipped");
+    const skipped = result.rows.find(row => row.step === "fix.partial_repair_typecheck" && row.outcome === "skipped");
     assert.match(String(skipped?.reason), /candidate fails to typecheck too/, removal);
+    assert.deepEqual(skipped?.blocked_paths, [refused], removal);
+    // The skip is not a scope-amendment outcome: readers of the latest fix.scope_amendment row never see it.
+    assert.equal(result.rows.some(row => row.step === "fix.scope_amendment" && String(row.outcome).includes("typecheck")), false, removal);
   }
 });

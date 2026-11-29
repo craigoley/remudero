@@ -5840,8 +5840,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             deps.log("fix.partial_repair_refused", { round_id: roundId, head_sha: priorHeadSha, pr_number: prNumber,
               blocked_paths: repair.blocked, typecheck_output: repair.typecheck.text });
           } else if (repair?.typecheck?.outcome === "skipped") {
-            deps.log("fix.scope_amendment", { outcome: "partial-repair-typecheck-skipped", round_id: roundId,
-              head_sha: priorHeadSha, pr_number: prNumber, paths: repair.blocked, reason: repair.typecheck.reason });
+            // Its own step: readers of the latest fix.scope_amendment row (the main-owned retry) must not see a skip.
+            deps.log("fix.partial_repair_typecheck", { outcome: "skipped", round_id: roundId,
+              head_sha: priorHeadSha, pr_number: prNumber, blocked_paths: repair.blocked, reason: repair.typecheck.reason });
           }
           partialHead = repair?.head;
           if (partialHead === undefined) return undefined;
