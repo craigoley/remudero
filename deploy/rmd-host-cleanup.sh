@@ -1388,7 +1388,7 @@ regen_remove() {   # regen_remove <path> <class> <why>: the shared idle, open an
   if [ "$class" = seed-variant ]; then
     # Seed generations are deliberately read-only. The service user owns its store,
     # so restore owner write bits only after the variant has passed every unused check.
-    if ! chmod -R u+w -- "$p" 2>/dev/null; then
+    if ! act chmod -R u+w -- "$p" 2>/dev/null; then
       log "KEEP $p: seed variant permissions could not be made writable"; return
     fi
   fi
@@ -1972,14 +1972,18 @@ held_gitdir_unreferenced() {
 }
 # W1-T14971: consumers can link into any held unit from inside node_modules (per package, Linux readonly links),
 # which snapshot_links prunes. One extra walk of every janitor root, node_modules included, collects those links.
-HELD_SEED_LINKS=""; HELD_SEED_LINKS_OK=1
+HELD_SEED_LINKS=""; HELD_SEED_LINKS_DENIED=""; HELD_SEED_LINKS_OK=1
 held_seed_links() {
   local root link target out
-  HELD_SEED_LINKS=""; HELD_SEED_LINKS_OK=1
+  HELD_SEED_LINKS=""; HELD_SEED_LINKS_DENIED=""; HELD_SEED_LINKS_OK=1
   while IFS= read -r root; do
     root="${root%/}"
     [ -n "$root" ] && [ -d "$root" ] && [ ! -L "$root" ] || continue
-    out="$(find "$root" -xdev -name .git -prune -o -type l -print 2>/dev/null)" || { HELD_SEED_LINKS_OK=0; return; }
+    if ! scan_find "$root" -xdev -name .git -prune -o -type l -print; then
+      HELD_SEED_LINKS_OK=0; return
+    fi
+    out="$SCAN_OUT"
+    HELD_SEED_LINKS_DENIED="$HELD_SEED_LINKS_DENIED$SCAN_DENIED"
     while IFS= read -r link; do
       [ -n "$link" ] || continue
       target="$(readlink -- "$link" 2>/dev/null)" || continue
@@ -1992,9 +1996,12 @@ held_seed_links() {
              for root in "$CLEAN_HOME"/*/.claude/worktrees; do [ -d "$root" ] && printf '%s\n' "$root"; done; } | awk 'NF && !seen[$0]++')
 }
 held_unit_unreferenced() {   # fails with SCRATCH_REASON when a link outside unit $1 points into it, or the walk failed
-  local p="$1" kind="$2" pp link target
+  local p="$1" kind="$2" pp link target file
   [ "$HELD_SEED_LINKS_OK" = 1 ] || { SCRATCH_REASON="linked consumer scan failed (unknown)"; return 1; }
   pp="$(cd -P -- "$p" 2>/dev/null && pwd -P)" || pp="$p"
+  if file="$(denied_inside "$HELD_SEED_LINKS_DENIED" "$p")" || file="$(denied_inside "$HELD_SEED_LINKS_DENIED" "$pp")"; then
+    SCRATCH_REASON="linked consumer scan refused inside seed store at $file (unknown)"; return 1
+  fi
   while IFS='	' read -r link target; do
     [ -n "$link" ] || continue
     case "$link" in "$p"/*|"$pp"/*) continue ;; esac

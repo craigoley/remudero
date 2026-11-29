@@ -6,7 +6,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readlinkSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -89,6 +89,23 @@ function withSeedMarker(path: string, seed: string): string {
   return path;
 }
 
+/** The link census must tolerate a refused sibling outside the seed store being judged. */
+function refuseSymlinkWalkInside(r: Rig, denied: string): void {
+  const wrapper = join(r.fx.root, "bin", "find-refused-symlink-walk");
+  writeFileSync(wrapper, [
+    "#!/usr/bin/env bash",
+    'case " $* " in',
+    '  *" -type l -print "*)',
+    `    find "$@" 2>&1 | awk -v d='${denied}' 'index($0, d "/") != 1 { print }'`,
+    `    echo "find: '${denied}': Permission denied" >&2`,
+    "    exit 1 ;;",
+    `  *) exec '${r.fx.env.RMD_CLEANUP_FIND}' "$@" ;;`,
+    "esac",
+    "",
+  ].join("\n"), { mode: 0o755 });
+  r.fx.env.RMD_CLEANUP_FIND = wrapper;
+}
+
 /** Seal a store read-only, files then folders, the way the owner seals a published generation. */
 function sealReadOnly(dir: string): void {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -133,6 +150,10 @@ test("W1-T14972 criterion 2: a seed variant that is not current and no checkout 
   for (const p of [variant, used]) age(p);
   // A published generation is read-only; the janitor restores owner write only once the variant is proven unused.
   sealReadOnly(variant);
+  const dry = pass(r, { DRY_RUN: "1" });
+  assert.equal(existsSync(variant), true, dry);
+  assert.equal(statSync(variant).mode & 0o777, 0o555, `dry run preserves the sealed store mode:\n${dry}`);
+  assert.equal(statSync(join(variant, GENERATION, "consumers", `${"c".repeat(64)}.json`)).mode & 0o777, 0o444, dry);
   const out = pass(r);
   assert.equal(existsSync(variant), false, out);
   assert.match(out, new RegExp(`REMOVE ${variant}: seed variant that is not the current store and that nothing uses`));
@@ -158,6 +179,21 @@ test("W1-T14972 criterion 2: a variant whose recorded checkouts still exist but 
   }
   for (const checkout of [repointed, unlinked]) assert.equal(existsSync(checkout), true, "the checkouts themselves are never touched");
   assert.equal(existsSync(join(repointed, "node_modules", ".rmd-dependency-seed.json")), true, out);
+});
+
+test("W1-T14972 criterion 2: a refused symlink-scan folder outside the candidate does not keep an unused seed variant", () => {
+  const r = rig();
+  const current = seedStore(join(r.seeds, "dependencies"), join(r.fx.root, "gone-checkout"));
+  const variant = seedStore(join(r.seeds, "dependencies-w1-t9010"), join(r.fx.root, "gone-checkout"));
+  const denied = join(r.fx.home, "account", ".claude", "worktrees", "root-only-tmp-entry");
+  folder(denied);
+  age(variant);
+  refuseSymlinkWalkInside(r, denied);
+
+  const out = pass(r);
+  assert.equal(existsSync(variant), false, out);
+  assert.match(out, new RegExp(`REMOVE ${variant}: seed variant that is not the current store and that nothing uses`));
+  assert.equal(existsSync(current), true, out);
 });
 
 test("W1-T14972 criterion 2: a variant is kept when a recorded checkout's seed marker cannot be read or its namespace is foreign", () => {
