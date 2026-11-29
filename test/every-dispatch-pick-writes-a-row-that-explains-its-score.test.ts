@@ -107,6 +107,7 @@ test("W1-T9325: a tick start logs dispatch.pick_scored with its components and t
     });
     assert.deepEqual(h.picks(), [3.5, 2].map((score, i) => ({
       task: tasks[i].id, site: "tick", rank: i + 1, ...components(score),
+      ready_wait_ms: 0,
       runner_up: { task: "Z", ...components(1.1), reason: "order" },
     })));
     assert.deepEqual(h.rows.find(r => r.step === "dispatch.concurrent_set")?.extra, { tasks: ["X", "Y"], lane_count: 2 });
@@ -135,7 +136,7 @@ test("W1-T9325: a lane refill logs dispatch.pick_scored for the task it starts",
       task: "Z", site: "lane-refill", rank: 1,
       basis: "cost-of-delay", priority: 1, priority_head_start: 1, filing_age_ms: 0,
       median_wait_ms: 2 * HOUR, urgency: 1, score: 0.9, stride_pass: 1 / 0.9,
-      starts: 0, open_dependents: 0, dependent_value: 0, imputed: false,
+      starts: 0, open_dependents: 0, dependent_value: 0, imputed: false, ready_wait_ms: 0,
       runner_up: {
         task: "NEXT", basis: "cost-of-delay", priority: 1, priority_head_start: 1,
         filing_age_ms: 0, median_wait_ms: 2 * HOUR, urgency: 1, score: 0.8,
@@ -156,6 +157,7 @@ test("W1-T9325: a fallback pick logs dispatch.pick_scored with basis priority-fi
       assert.deepEqual(h.started, ["Y", "Z"]);
       assert.deepEqual(h.picks(), ["Y", "Z"].map((id, i) => ({
         task: id, site: "tick", rank: i + 1, basis: "priority-first", priority: i + 1,
+        ...(context === undefined ? {} : { ready_wait_ms: 0 }),
         runner_up: { task: "X", basis: "priority-first", priority: 3, reason: "order" },
       })));
     } finally { await h.finish(); }
