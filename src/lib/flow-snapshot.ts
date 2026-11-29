@@ -12,7 +12,8 @@
  *     opened, a terminal review posted, a fix round whose worker started and ran to its end, each round once by its round
  *     id: A FINISHED FIX ROUND below) and merges per hour with the p50 open-to-merge lead time over the trailing week.
  *     The live ledger rotates within the hour, so each pass folds what it sees into a small instance-local history file,
- *     and every window is reported with the hours it actually covers.
+ *     and every window is reported with the hours it actually covers. A completion or merge counts only at or after the
+ *     history's start: the rotated live file keeps old rows (up to 200 merges) that a window of zero hours never covered.
  * (3) RUNNABLE work is the daemon's own last `lane.idle_changed` count of dispatchable tasks, with the time it was seen.
  *
  * OBSERVATION ONLY: nothing reads the snapshot to decide anything yet. {@link publishFlowSnapshot} never throws.
@@ -79,6 +80,9 @@ interface FlowHistory {
   /** The plan rounds dispatched and not yet ended, by the run and task their worker's start names: `[run\0task, round id,
    *  dispatched at]`, kept so a start read after the dispatch rotated away still finds its round. */
   planRoundsOpen: Array<[string, string, number]>;
+  /** The merges whose time is only the ts of a row that names no `merged_at` (sweep.ts's credit backfill writes
+   *  `verdict.merged` long after the merge): a later dated row replaces them. Absent from a history written before it. */
+  undatedMerges: string[];
 }
 
 export interface FlowSnapshotOptions {
@@ -164,14 +168,15 @@ function completedLane(row: Readonly<Record<string, unknown>>): Exclude<FlowLane
 
 function emptyHistory(now: number): FlowHistory {
   return { schema: 1, sinceMs: now, events: { build: [], review: [], fix: [] }, merges: [], opened: {}, fixStarted: [],
-    planRoundsOpen: [] };
+    planRoundsOpen: [], undatedMerges: [] };
 }
 
 function parsedHistory(text: string, now: number): FlowHistory {
   const raw = JSON.parse(text) as Partial<FlowHistory>;
   if (raw?.schema !== 1 || !Number.isFinite(raw.sinceMs) || !raw.events || !Array.isArray(raw.merges) || !raw.opened) return emptyHistory(now);
   return { ...raw, fixStarted: Array.isArray(raw.fixStarted) ? raw.fixStarted : [],
-    planRoundsOpen: Array.isArray(raw.planRoundsOpen) ? raw.planRoundsOpen : [] } as FlowHistory;
+    planRoundsOpen: Array.isArray(raw.planRoundsOpen) ? raw.planRoundsOpen : [],
+    undatedMerges: Array.isArray(raw.undatedMerges) ? raw.undatedMerges : [] } as FlowHistory;
 }
 
 /** PURE: fold the live rows and the board into the history, pruned to the design's windows. */
@@ -180,6 +185,26 @@ export function foldFlowHistory(
 ): FlowHistory {
   const events = { build: new Map(history.events.build), review: new Map(history.events.review), fix: new Map(history.events.fix) };
   const merges = new Map(history.merges);
+  const undated = new Set(history.undatedMerges);
+  // Observed: at or after the history's start. A row before it is one the window never covered, and the rounds and pull
+  // requests it finished are finished before the history, so a later row of the same one does not count it either.
+  const observed = (at: number) => at >= history.sinceMs;
+  const finishedBefore = new Set<string>();
+  // A dated row sets the merge's time, replacing a time an undated row only bounded; an undated row fills only a gap.
+  const foldMerge = (key: string, mergedAt: number, at: number): void => {
+    const dated = Number.isFinite(mergedAt);
+    if (!dated && (merges.has(key) || finishedBefore.has(`merge:${key}`))) return;
+    if (dated && merges.has(key) && !undated.has(key)) return;
+    const time = dated ? mergedAt : at;
+    merges.delete(key);
+    undated.delete(key);
+    if (!observed(time)) {
+      finishedBefore.add(`merge:${key}`);
+      return;
+    }
+    merges.set(key, time);
+    if (!dated) undated.add(key);
+  };
   const opened = new Map(Object.entries(history.opened));
   // Every start first, in ledger order: a plan round's start is known only by the dispatch before it, and a round's start
   // and its end may otherwise be read in either order.
@@ -207,22 +232,22 @@ export function foldFlowHistory(
     const at = tsMs(row);
     if (!Number.isFinite(at)) continue;
     const lane = completedLane(row);
-    if (lane) events[lane].set(`${row.step}|${row.ts}|${row.run_id ?? ""}|${row.pr_url ?? row.pr_number ?? ""}`, at);
+    if (lane && observed(at)) events[lane].set(`${row.step}|${row.ts}|${row.run_id ?? ""}|${row.pr_url ?? row.pr_number ?? ""}`, at);
     // One key per round: its first finishing row counts it, and every later row of it (or a re-read) is the same round.
     const finished = finishedRound(row);
-    if (finished !== undefined && fixStarted.has(`round:${finished}`) && !events.fix.has(`round:${finished}`)) {
+    if (finished !== undefined && !observed(at)) finishedBefore.add(`round:${finished}`);
+    else if (finished !== undefined && fixStarted.has(`round:${finished}`) && !events.fix.has(`round:${finished}`)
+      && !finishedBefore.has(`round:${finished}`)) {
       events.fix.set(`round:${finished}`, at);
     }
     const key = prKeyOf(row);
     if (key === undefined) continue;
     if (row.step === "pr.opened" && !opened.has(key)) opened.set(key, at);
-    if (isMergedLedgerRow(row) && !merges.has(key)) {
-      const mergedAt = typeof row.merged_at === "string" ? Date.parse(row.merged_at) : Number.NaN;
-      merges.set(key, Number.isFinite(mergedAt) ? mergedAt : at);
-    }
+    if (isMergedLedgerRow(row)) foldMerge(key, typeof row.merged_at === "string" ? Date.parse(row.merged_at) : Number.NaN, at);
   }
   const onBoard = new Set(board.map((pr) => prUrlKey(pr.prUrl) ?? pr.prUrl));
   const within = (windowMs: number) => (entry: [string, number]) => now - entry[1] <= windowMs;
+  const keptMerges = new Map([...merges].filter(within(FLOW_MERGE_WINDOW_MS)));
   return {
     schema: 1,
     sinceMs: history.sinceMs,
@@ -231,11 +256,12 @@ export function foldFlowHistory(
       review: [...events.review].filter(within(FLOW_COMPLETION_WINDOW_MS)),
       fix: [...events.fix].filter(within(FLOW_COMPLETION_WINDOW_MS)),
     },
-    merges: [...merges].filter(within(FLOW_MERGE_WINDOW_MS)),
+    merges: [...keptMerges],
     opened: Object.fromEntries([...opened].filter(([key, at]) => onBoard.has(key) || merges.has(key) || now - at <= FLOW_MERGE_WINDOW_MS)),
     fixStarted: [...fixStarted].filter(within(FLOW_COMPLETION_WINDOW_MS)),
     planRoundsOpen: [...planOpen].filter(([, [, at]]) => now - at <= FLOW_COMPLETION_WINDOW_MS)
       .map(([key, [round, at]]) => [key, round, at]),
+    undatedMerges: [...undated].filter((key) => keptMerges.has(key)),
   };
 }
 
