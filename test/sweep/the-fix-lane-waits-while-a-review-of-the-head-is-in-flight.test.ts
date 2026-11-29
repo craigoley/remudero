@@ -52,7 +52,7 @@ function liveReview(view: Pick<OpenPrView, "prNumber" | "taskId" | "reviewInputD
 /** The sweep's real fix dispatch over a ledger holding `ledger`, with every effect past the deferral point faked. By
  *  default a review of the head is running (`live`); `live: false` is a review that ended by an exit writing no row. */
 function dispatcher(t: TestContext, ledger: Row[] | "unreadable", view: Partial<OpenPrView> = {}, live: boolean | string = true,
-  beforeBranchClaim?: (ledgerPath: string) => void, sinks: { logToLedger?: boolean; onRound?: (ledgerPath: string) => void } = {}) {
+  beforeBranchClaim?: (ledgerPath: string) => void, sinks: { logToLedger?: boolean; onRound?: (ledgerPath: string) => void | Promise<void> } = {}) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15005-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const head = view.headSha ?? HEAD;
@@ -92,7 +92,7 @@ function dispatcher(t: TestContext, ledger: Row[] | "unreadable", view: Partial<
     readRequiredContextsImpl: () => ["ci"],
     fetchCiFailuresImpl: () => EVIDENCE.ciFailures,
     // `sinks.onRound`: the rows a started round writes (src/cli/commands/fix.ts), for a fixture whose rounds must leave them.
-    runFixRungImpl: async () => { sinks.onRound?.(ledgerPath); return { outcome: "stood_down", strikes: 0, retriggers: 0 }; },
+    runFixRungImpl: async () => { await sinks.onRound?.(ledgerPath); return { outcome: "stood_down", strikes: 0, retriggers: 0 }; },
   } as unknown as sweep.BuildSweepEffectsDeps);
   const pr = { prNumber: 15005, taskId: TASK, headSha: HEAD, headRefName: BRANCH, priorStrikes: 0, prUrl: PR_URL,
     checksState: "red", mergeState: "clean", reviewState: "pending", unmetCriteria: [], ...view } as unknown as OpenPrView;
@@ -1043,7 +1043,7 @@ function daemonPasses(t: TestContext, d: ReturnType<typeof dispatcher>, hosted: 
     });
     t.after(() => { sweep.installDetachedWorkHost(undefined); sweep.resetChildWork(); });
   }
-  return async () => {
+  return async (afterDispatch?: () => Promise<void>) => {
     const runId = DAEMON_RUN;
     await withLiveWritesAllowed(async () => {
       await sweep.runSweep([d.pr], {
@@ -1054,6 +1054,7 @@ function daemonPasses(t: TestContext, d: ReturnType<typeof dispatcher>, hosted: 
         dispatchFix: d.effects.dispatchFix!, claimFixAdmission: () => ({ admitted: true }),
         readActiveWorkerCount: () => 0, readFixPressure: () => ({ availableMib: 8192, floorMib: 1024 }),
       } as unknown as sweep.SweepDeps);
+      await afterDispatch?.();
       await sweep.drainDetachedSweepActions();
     });
   };
@@ -1405,6 +1406,52 @@ test("W1-T15005 criterion 3: a PR with no review in flight dispatches as today a
       assert.equal(await countRounds(true), control, "a later review must leave the ordinary fix dedup in place");
     });
   }
+});
+
+test("W1-T15005 criterion 3: an ordinary round that stands down after an overlapping review keeps its dedup", { timeout: 10_000 }, async (t) => {
+  const countRounds = async (overlappingReview: boolean) => {
+    let signalStarted!: () => void;
+    let releaseRound!: () => void;
+    const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+    const released = new Promise<void>((resolve) => { releaseRound = resolve; });
+    const d = dispatcher(t, [], { reviewState: "none" }, false, undefined, {
+      logToLedger: true,
+      onRound: async (path) => {
+        signalStarted();
+        await released;
+        appendFileSync(path, `${JSON.stringify({ step: "fix.stood_down", site: "rung.strike", strike: 1,
+          task_id: TASK, pr_number: d.pr.prNumber, read_head_sha: HEAD, run_id: DAEMON_RUN, ts: new Date().toISOString(),
+          reason: "stand-down unrelated to review" })}\n`);
+      },
+    });
+    const pass = daemonPasses(t, d, false);
+    await pass(async () => {
+      try {
+        await started;
+        assert.ok(readLedgerLines(d.ledgerPath).some((row) => row.step === "sweep.disposed" && row.acted === true),
+          "the sweep recorded the in-flight repair");
+        if (overlappingReview) {
+          const runId = "review-PR15005-overlaps-ordinary-fix";
+          const posted = await postReviewPending({
+            owner: "o", repo: "fixture", sha: HEAD, taskId: TASK, runId,
+            ledgerPath: d.ledgerPath, prUrl: PR_URL, fetchLifecycle: () => ({ merged: false, closed: false }),
+            fetchStatus: () => ({ statuses: [] }), post: () => {},
+          });
+          assert.equal(posted.posted, true, posted.posted ? undefined : posted.reason);
+          appendFileSync(d.ledgerPath, `${JSON.stringify({ ...settled(runId), ts: new Date().toISOString() })}\n`);
+        }
+      } finally {
+        releaseRound();
+      }
+    });
+    await pass();
+    assert.equal(readLedgerLines(d.ledgerPath).some((row) => row.step === sweep.FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP), false);
+    return d.seen.dispatched;
+  };
+
+  const control = await countRounds(false);
+  assert.equal(control, 1, "the ordinary stand-down retains its dedup");
+  assert.equal(await countRounds(true), control, "a completed overlapping review adds no fix round");
 });
 
 test("W1-T15005 criterion 3: a CodeQL repair whose round ended before any review claimed the head dispatches exactly as with no review rows", async (t) => {

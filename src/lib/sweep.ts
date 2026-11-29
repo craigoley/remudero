@@ -18029,9 +18029,9 @@ function fixRoundProgressed(line: Record<string, unknown>, pr: Pick<OpenPrView, 
 /** W1-T15005: did the LATEST fix attempt on `pr`'s current head yield to a review of that head without running a round?
  *  Then its acted fix disposition must not dedup the head. ORDER decides, never presence, so no-review-no-wait holds:
  *  - A yield is a `sweep.fix_deferred_review_in_flight` row for this PR and head, or a claim of a review of this head
- *    (review.pending_posted) after an unconfirmed detached handoff. A disposition may follow its worker's rows, so it
- *    cannot turn a round that already started, declined or stood down into an unconfirmed handoff. An explicit wait
- *    can release a later attempt even when there was prior fix activity at this head.
+ *    (review.pending_posted) after an unconfirmed detached handoff. A disposition may follow its worker's rows, and
+ *    a round may record its end after an overlapping review. Both orders leave the dedup in place unless an explicit
+ *    wait records that the fix yielded.
  *  - A later acted fix disposition is the retry that yield allowed, and re-seeds the dedup once the review it waited on
  *    has ended (its settled, aborted or held row, or a reclaim of the head) before it. A disposition the same pass wrote
  *    next to its own wait (a detached round's acted row can land on either side of it) is the first after the yield; a
@@ -18044,14 +18044,18 @@ function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, unknown>>
   let attempted = false;
   let confirmed = false;
   let yieldRun: string | undefined;
+  let explicitWait = false;
   let ended = false;
   let retries = 0;
-  const yieldTo = (run: string) => { [yieldRun, ended, retries] = [run, false, 0]; };
+  const yieldTo = (run: string, explicit: boolean) => { [yieldRun, explicitWait, ended, retries] = [run, explicit, false, 0]; };
   for (const line of lines) {
     const step = line.step;
     // A rung can stand down before reading its head. It still names this PR and task.
     if (step !== "sweep.fix.prepare_timing" && (line.head_sha === pr.headSha || line.pr_number === pr.prNumber) &&
-        fixRoundProgressed(line, pr, fixTask)) confirmed = true;
+        fixRoundProgressed(line, pr, fixTask)) {
+      confirmed = true;
+      if (!explicitWait) yieldRun = undefined;
+    }
     if (line.head_sha !== pr.headSha || typeof step !== "string") continue;
     if ((step === "fix.dispatch" || step === "fix.retrigger") && line.task_id === fixTask) {
       [confirmed, yieldRun] = [true, undefined];
@@ -18061,13 +18065,15 @@ function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, unknown>>
       attempted = true;
       if (yieldRun !== undefined && (ended || ++retries >= 2)) yieldRun = undefined;
     } else if (step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP) {
-      if (line.pr_number === pr.prNumber && typeof line.review_run === "string") yieldTo(line.review_run);
+      if (line.pr_number === pr.prNumber && typeof line.review_run === "string") yieldTo(line.review_run, true);
     } else if (step === REVIEW_IN_PROCESS_RECLAIMED_STEP) {
       if (line.pr_number === pr.prNumber) ended = true;
     } else if (typeof line.run_id === "string" && reviewRowNamesPr(line, reviewKey, pr.prUrl)) {
       if (step === "review.pending_posted") {
         // A takeover hands the wait to the new owner; a fresh claim after an unconfirmed handoff starts one.
-        if (yieldRun !== undefined ? line.took_over_run_id === yieldRun : attempted && !confirmed) yieldTo(line.run_id);
+        if (yieldRun !== undefined ? line.took_over_run_id === yieldRun : attempted && !confirmed) {
+          yieldTo(line.run_id, yieldRun !== undefined && explicitWait);
+        }
       } else if (line.run_id === yieldRun && (REVIEW_RUN_SETTLED_STEPS.has(step) || step === REVIEW_LANE_ABORTED_STEP ||
           REVIEW_HELD_PASS_STEPS.has(step))) {
         ended = true;
