@@ -501,6 +501,8 @@ export const RESTART_HISTORY_WINDOW_MS = 7 * 24 * 60 * 60_000;
 /** The steps {@link readRestartHistoryLines} reads; a standby's rotation cache keys its warm read by the same list (W1-T14635). */
 export const RESTART_HISTORY_STEPS: readonly string[] = ["run.start", "verdict", "pr.opened", "run.phase", "recon.done", "implement.done",
   "implement.unfinished", "fallback_push.cause", SWEEP_SETTLED_STEP, EXPEDITED_STEP,
+  // W1-T15196: daemon admissions preserve the turn; archived merges preserve the dependency-ready wait.
+  "daemon.iteration", "verdict.merged",
   // W1-T15181: an adopted run child's spawn time and a shed signalled before the boot.
   "run_child.spawned", "run_child.abort"];
 export function readRestartHistoryLines(stateDir: string, nowMs = systemClock.now(),
@@ -2471,9 +2473,18 @@ export function captureDispatchFrontier(plan: Plan, opts: NextRunnableOpts) {
 }
 
 function previousDispatchWasExpedited(rows: readonly Readonly<Record<string, unknown>>[]): boolean {
+  let previousAdmission: boolean | undefined;
+  let previousAdmissionAt = -Infinity;
   let newest: Readonly<Record<string, unknown>> | undefined;
   let newestAt = -Infinity;
   for (const row of rows) {
+    if (row.step === "daemon.iteration" && typeof row.expedited === "boolean" && typeof row.ts === "string") {
+      const at = Date.parse(row.ts);
+      if (Number.isFinite(at) && at >= previousAdmissionAt) {
+        previousAdmission = row.expedited;
+        previousAdmissionAt = at;
+      }
+    }
     if (row.step !== "run.start" || typeof row.task_id !== "string" || typeof row.ts !== "string") continue;
     const at = Date.parse(row.ts);
     if (Number.isFinite(at) && at >= newestAt) {
@@ -2481,6 +2492,8 @@ function previousDispatchWasExpedited(rows: readonly Readonly<Record<string, unk
       newestAt = at;
     }
   }
+  // The daemon's admission order survives workers starting asynchronously and unrelated manual runs.
+  if (previousAdmission !== undefined) return previousAdmission;
   if (newest === undefined) return false;
   return rows.some(row => row.step === EXPEDITED_STEP && row.task === newest.task_id &&
     (typeof row.native_run_id === "string" ? row.native_run_id === newest.run_id :
@@ -5543,8 +5556,10 @@ export async function runDaemon(
     log("daemon.restart_history_unreadable", { error: String((error as Error)?.message ?? error) });
   }
   const archivedStarts = restartHistoryLines === bootLedgerLines ? [] :
-    restartCycleLedgerRows(restartHistoryLines.filter(raw => raw.includes("run.start") || raw.includes(EXPEDITED_STEP))).rows;
+    restartCycleLedgerRows(restartHistoryLines.filter(raw =>
+      raw.includes("daemon.iteration") || raw.includes("run.start") || raw.includes(EXPEDITED_STEP))).rows;
   previousStartExpedited = previousDispatchWasExpedited([...archivedStarts, ...restartLedger.rows]);
+  if (restartHistoryLines !== bootLedgerLines) indexStarvationLedger(restartHistoryLines, starvationLedger);
   // W1-T15181: derive abort's SIGKILL allowance from the restart-history read already made at boot. A shed must signal
   // immediately; it cannot synchronously reread the seven-day ledger union on the throttled tick. A new boot, new rung.
   containerShedBoots.set(deps, { teardownMs: restartWorkHistory(restartHistoryLines, clockFromDateFn(deps.now).now()).yieldCost.ms });
@@ -10431,11 +10446,13 @@ export async function runDaemon(
       laneStartedAtMs.set(task.id, startedAtMs);
       laneCpuTransition(() => laneCpuBuilds.add(task.id), task.id);
       if (poolControl.occupied?.has(task)) return;
+      const expedited = expeditedPicks.get(task.id);
       previousStartExpedited = expeditedPicks.delete(task.id);
       phaseStarts.push({ taskId: task.id, authorClass: task.author_class, atMs: startedAtMs });
       attempted.push(task.id);
       noteTaskStart(task.id);
       noteBootFirstDispatch({ startedAtMs: daemonClock.now(), admitted: admitted.length });
+      if (expedited !== undefined) log(EXPEDITED_STEP, { task: task.id, ...expedited });
       if (forcedKick?.taskId === task.id) {
         const kick = forcedKick;
         deps.clearKick?.(task.id, kick.repo);
@@ -10450,7 +10467,7 @@ export async function runDaemon(
       if (isRefill) log("dispatch.pick_scored", dispatchPickPayload(task, "lane-refill", refill!.eligible, refill!.context,
         [task], [...inFlightTasks].filter(t => t !== task), deps.observedByTask ?? NO_OBSERVED_SCOPE));
       if (isRefill) logDispatchStarvation(refill!.eligible, [task], refill!.context);
-      log("daemon.iteration", { task: task.id, attempted: attempted.length, max: opts.max ?? null,
+      log("daemon.iteration", { task: task.id, attempted: attempted.length, max: opts.max ?? null, expedited: previousStartExpedited,
         ...(resumableHandoffs.has(task.id) ? { resumes_handoff: resumableHandoffs.get(task.id)!.branch } : {}) });
       // The first wave is sampled once, by the tick (below): a refill is the lane change.
       if (isRefill) sampleLaneChange();
@@ -10480,20 +10497,11 @@ export async function runDaemon(
     const admittedWork = runLanePool(admitted, (id, task) => {
       const startedAtMs = preparedStartTimes.get(id)!;
       const kick = forcedKick?.taskId === id ? forcedKick : undefined;
-      const expedited = expeditedPicks.get(id);
-      let expeditedRecorded = false;
-      const recordExpedited = (runId?: string) => {
-        if (expedited === undefined || expeditedRecorded) return;
-        expeditedRecorded = true;
-        // The worker can write run.start on a different clock tick. Join its native id at boot.
-        log(EXPEDITED_STEP, { task: id, ...expedited, ...(runId === undefined ? {} : { native_run_id: runId }) });
-      };
       const bindRun = (runId: string) => {
-        recordExpedited(runId);
         if (kick) log("console.kick_dispatched", { task: id, origin: kick.origin, ...kickRepoField(kick), native_run_id: runId });
       };
       // Preserve the current worker-boundary handoff; a reservation never preempts it.
-      const result = deps.runOne(id, { onRunCreated: bindRun, onChild: (child) => {
+      return deps.runOne(id, { onRunCreated: bindRun, onChild: (child) => {
         bindRun(child.runId);
         childMode = true;
         children.set(child.runId, { ...child, taskId: id });
@@ -10511,7 +10519,6 @@ export async function runDaemon(
         if (length > 0) { runLengths.totalMs += length; runLengths.samples++; measuredRuns.push({ taskId: id, ms: length }); }
         return outcome;
       });
-      return expedited === undefined ? result : result.finally(() => recordExpedited());
     }, refillLane, lanes, admitAtStart, onStarted, poolControl);
     let poolOutcome: LanePoolOutcome<Task, RunResult>;
     // W1-T14684: from the pool's settle to a decided restart's exit, each step's time is named in the exit's phases_ms.

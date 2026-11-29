@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { gzipSync } from "node:zlib";
 
 import { fixedClock } from "#src/lib/clock.js";
-import { runDaemon } from "#src/lib/daemon.js";
+import { readRestartHistoryLines, runDaemon } from "#src/lib/daemon.js";
 import type { DispatchScoreInputs, DispatchValueContext } from "#src/lib/dispatch-value.js";
 import { runnableCandidates, type NextRunnableOpts } from "#src/lib/drain.js";
 import type { Plan, Task } from "#src/lib/plan.js";
@@ -92,11 +96,12 @@ function dispatchContext(ages: ReadonlyMap<string, number>): DispatchValueContex
   };
 }
 
-test("W1-T15196 criterion 5: the daemon uses dependency-ready waits and keeps the previous start across a restart", async () => {
+test("W1-T15196 criterion 5: the daemon uses dependency-ready waits and keeps the previous start across a restart", async t => {
   const dependency = task("W1-T9004");
   const previous = task("W1-T9005", { expedite: EXPEDITE });
   const ledger: Record<string, unknown>[] = [];
-  const archived: Record<string, unknown>[] = [];
+  const stateDir = mkdtempSync(join(tmpdir(), "expedite-turn-"));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   const merged = new Set([dependency.id]);
   const started: string[] = [];
   let now = NOW;
@@ -106,15 +111,14 @@ test("W1-T15196 criterion 5: the daemon uses dependency-ready waits and keeps th
     now: () => new Date(now),
     refreshMerged: () => id => merged.has(id),
     readLedgerLines: () => ledger.map(row => JSON.stringify(row)),
-    readRestartHistory: () => archived.map(row => JSON.stringify(row)),
+    readRestartHistory: () => readRestartHistoryLines(stateDir, now),
     buildDispatchValueContext: () => dispatchContext(new Map([[expedited.id, 60 * HOUR], [ordinary.id, 30 * HOUR]])),
     log: (step, fields) => { record(step, fields ?? {}); },
     sleep: async () => { assert.fail("fixture must dispatch without idling"); },
-    runOne: async (id, callbacks) => {
+    runOne: async id => {
       started.push(id);
       const runId = `run-${id}`;
       await Promise.resolve();
-      callbacks?.onRunCreated?.(runId);
       record("run.start", { task_id: id, run_id: runId, ts: fixedClock(now + 37).iso() });
       merged.add(id);
       return { taskId: id, runId, merged: true, verdict: "merged", costUsd: 0 };
@@ -122,20 +126,25 @@ test("W1-T15196 criterion 5: the daemon uses dependency-ready waits and keeps th
   }, { laneCount: 1, max });
 
   await drive([previous], 1);
-  const marker = ledger.findIndex(row => row.step === "dispatch.expedited");
-  assert.ok(marker >= 0);
-  archived.push(...ledger.splice(marker, 1));
   now += HOUR;
   record("verdict.merged", { task_id: dependency.id, ts: fixedClock(now - 2 * HOUR).iso() });
-  await drive([{ ...expedited, depends_on: [dependency.id] }, ordinary, dependency], 2);
-  assert.deepEqual(started, [previous.id, ordinary.id, expedited.id]);
+  const rotationStamp = fixedClock(now - 1).iso().replace(/[:.]/g, "-");
+  const rotation = join(stateDir, `ledger.${rotationStamp}.ndjson.gz`);
+  writeFileSync(rotation, gzipSync(ledger.splice(0).map(row => JSON.stringify(row)).join("\n") + "\n"));
+  record("run.start", { task_id: "W1-T9006", run_id: "manual-run" });
+  await drive([{ ...expedited, depends_on: [dependency.id] }, ordinary, dependency], 1);
+  assert.deepEqual(started, [previous.id, ordinary.id]);
   assert.deepEqual(ledger.filter(row => row.step === "dispatch.expedite_yielded").map(({ ts, step, ...row }) => row), [yielded]);
-  assert.deepEqual([...archived, ...ledger].filter(row => row.step === "dispatch.expedited").map(row => row.native_run_id),
-    [`run-${previous.id}`, `run-${expedited.id}`]);
+  assert.deepEqual(ledger.filter(row => row.step === "daemon.iteration").map(row => row.expedited), [false]);
+
+  // The newer ordinary admission supersedes the archived expedited turn at the next boot.
+  now += HOUR;
+  await drive([{ ...expedited, depends_on: [dependency.id] }, nextOrdinary, dependency], 1);
+  assert.deepEqual(started, [previous.id, ordinary.id, expedited.id]);
 
   started.length = 0;
   ledger.length = 0;
-  archived.length = 0;
+  rmSync(rotation);
   merged.delete(expedited.id);
   merged.delete(ordinary.id);
   record("dispatch.expedited", { task: previous.id });
