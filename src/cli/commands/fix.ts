@@ -46,7 +46,7 @@ import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
 import { observeAdmissionDisposition } from "../../lib/action-executor.js";
 import { fixLaneBenchmarkWork } from "../../lib/benchmark-run.js";
 import { captureCiRemedyComponent, recordCiRemedyExecution, upsertCiRemedyRoundComment, type CiRemedyExecution } from "../../lib/ci-remedy-execution.js";
-import { loadPlan, visibleCriteria, type AcceptanceCriterion, type Plan } from "../../lib/plan.js";
+import { loadPlan, loadPlanAtRefAsync, visibleCriteria, type AcceptanceCriterion, type Plan } from "../../lib/plan.js";
 import { loadMounts, mountsPath, type Mount } from "../../lib/mounts.js";
 import { codexCapabilityBelow, codexCapabilityForRequestedModel } from "../../lib/worker-provider.js";
 import { fixArmEvidence, fixRoutingWeights, readFixRoutingRows, type FixLearnedArms } from "../../lib/fix-routing-learner.js";
@@ -2637,6 +2637,18 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   // into both the pre-strike probe's key and the false-block producer below, so the two can never
   // disagree about "current".
   let currentContractRevision = taskContractRevision(opts.task);
+  const readNewPathContractRevision = async (): Promise<string | undefined> => {
+    const git = (args: string[], input?: string) =>
+      hostWorktreeGitAsync(opts.worktreePath, args, { input, maxBuffer: 1 << 26 });
+    try {
+      const main = (await git(["rev-parse", "--verify", "refs/remotes/origin/main"])).trim();
+      const task = (await loadPlanAtRefAsync(opts.worktreePath, "plan/tasks.yaml", main, git)).byId.get(opts.taskId);
+      return task && taskContractRevision(task);
+    } catch (error) {
+      deps.log("fix.gate_read_error", { site: "rung.scope_refusal", read: "main_contract", error: String(error) });
+      return undefined;
+    }
+  };
   const currentSemanticRevision = taskSemanticRevision(opts.task);
   let progressReviewInputDigest = opts.progressReviewInputDigest;
   const admitFixTests = !(opts.task.files?.length && opts.task.files.every(isInPlanScope));
@@ -3047,10 +3059,15 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
     }
     const holdLedgerRows = [...(deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(), ...roundRows];
-    if (prNumber !== undefined && activeNewPathScopeRefusal(holdLedgerRows, opts.taskId, prNumber, currentContractRevision)) {
-      const reason = "new paths need a successor task record";
-      deps.log("fix.stood_down", { site: "rung.scope_refusal", pr_number: prNumber, head_sha: currentPrHeadSha, reason });
-      return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
+    const newPathHold = prNumber === undefined
+      ? undefined : activeNewPathScopeRefusal(holdLedgerRows, opts.taskId, prNumber, undefined);
+    if (newPathHold) {
+      const revision = await readNewPathContractRevision();
+      if (revision === undefined || revision === newPathHold.revision) {
+        const reason = "new paths need a successor task record";
+        deps.log("fix.stood_down", { site: "rung.scope_refusal", pr_number: prNumber, head_sha: currentPrHeadSha, reason });
+        return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
+      }
     }
     // A wired judge rules every round itself (below); only the stand-in stops at the former bounds here.
     if (judgeIsStandIn && (strikes - needsDesignRefunds >= opts.strikeCap || retriggers >= retriggerCap || consecutiveMergeRefusalReasons.length >= 2)) {
@@ -5940,8 +5957,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const previouslyPresent = host.hostWorktreeGitResult(opts.worktreePath, ["ls-tree", "-z", priorHeadSha, "--", ...newPaths]);
         if (previouslyPresent.status === 0 && previouslyPresent.stdout.length === 0) {
           const reason = "new paths need a successor task record";
+          const revision = await readNewPathContractRevision() ?? currentContractRevision;
           deps.log("fix.scope_amendment", { outcome: "new-path-amendment-needed", task_id: opts.taskId,
-            paths: newPaths, head_sha: priorHeadSha, pr_number: prNumber, contract_revision: currentContractRevision });
+            paths: newPaths, head_sha: priorHeadSha, pr_number: prNumber, contract_revision: revision });
           finishScopeRound();
           return finish({ outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason });
         }

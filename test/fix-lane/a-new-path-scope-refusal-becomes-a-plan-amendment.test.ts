@@ -139,19 +139,21 @@ test("W1-T14819 criterion 3: other scope refusals still escalate", async (t) => 
   assert.deepEqual(newPathScopeRefusalPaths(taskId, missing, ["src/unrelated.ts"]), []);
 });
 
-test("a new-path hold follows the contract adopted from a merged scope amendment", async (t) => {
-  const actual = await scopeRound(t, "new-path", true);
-  assert.ok(actual.rows.some((row) => row.outcome === "amendment_merged"));
-  const refusal = actual.rows.find((row) => row.outcome === "new-path-amendment-needed");
-  assert.ok(refusal);
-  assert.equal(refusal.contract_revision, actual.admittedRevision);
-  assert.equal(newPathScopeRefusalCandidates(actual.rows, () => actual.admittedRevision).length, 1);
-  assert.equal(actual.heldResult?.standDownReason, "new paths need a successor task record");
-  assert.equal(actual.rows.filter((row) => row.step === "fix.dispatch").length, 1);
-  assert.equal(actual.issues.length, 0);
-});
+for (const mainScope of ["behind", "resumed"] as const) {
+  test(`a new-path hold uses the current contract when the round is ${mainScope}`, async (t) => {
+    const actual = await scopeRound(t, "new-path", mainScope);
+    assert.equal(actual.rows.some((row) => row.outcome === "amendment_merged"), mainScope === "resumed");
+    const refusal = actual.rows.find((row) => row.outcome === "new-path-amendment-needed");
+    assert.ok(refusal);
+    assert.equal(refusal.contract_revision, actual.admittedRevision);
+    assert.equal(newPathScopeRefusalCandidates(actual.rows, () => actual.admittedRevision).length, 1);
+    assert.equal(actual.heldResult?.standDownReason, "new paths need a successor task record");
+    assert.equal(actual.rows.filter((row) => row.step === "fix.dispatch").length, 1);
+    assert.equal(actual.issues.length, 0);
+  });
+}
 
-async function scopeRound(t: TestContext, mode: "new-path" | "missing-shard", resumeMergedScope = false) {
+async function scopeRound(t: TestContext, mode: "new-path" | "missing-shard", mainScope: "same" | "behind" | "resumed" = "same") {
   const repo = gitRepo({ scope: t });
   const remote = gitRepo({ scope: t, bare: true });
   repo.git("config", "user.name", "Scope fixture");
@@ -176,7 +178,7 @@ async function scopeRound(t: TestContext, mode: "new-path" | "missing-shard", re
     author_class: "machine", origin: "console-followup:fixture", risk: "medium", depends_on: [],
     status: "queued", attempts: 0, priority: 3, files: [declared], acceptance: task.acceptance };
   const earlierPath = "src/lib/already-admitted.ts";
-  const files = resumeMergedScope ? [declared, earlierPath] : [declared];
+  const files = mainScope !== "same" ? [declared, earlierPath] : [declared];
   const admitted = { ...body, files };
   const pinned = parseTasksFromYaml(stringify([admitted]), shardPath)[0]!;
   const machine = stringify([{ ...admitted, risk_ruling: { verdict: "low", action: "proceed", confidence: 0.9,
@@ -189,7 +191,7 @@ async function scopeRound(t: TestContext, mode: "new-path" | "missing-shard", re
   writeFileSync(join(amendmentBase, declared), "export const verified = 1;\n");
   const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
   const rows: Record<string, unknown>[] = [];
-  if (resumeMergedScope) {
+  if (mainScope !== "same") {
     repo.git("switch", "-q", "main");
     write(earlierPath, "export const admitted = 1;\n");
     write("plan/tasks.yaml", "[]\n");
@@ -199,8 +201,10 @@ async function scopeRound(t: TestContext, mode: "new-path" | "missing-shard", re
     repo.git("commit", "-qm", "merge the earlier scope amendment");
     repo.git("push", "-q", "origin", "main");
     repo.git("switch", "-q", branch);
-    rows.push({ step: "fix.scope_amendment", outcome: "created", task_id: taskId,
-      pr_number: prNumber, head_sha: head, paths: [earlierPath] });
+    if (mainScope === "resumed") {
+      rows.push({ step: "fix.scope_amendment", outcome: "created", task_id: taskId,
+        pr_number: prNumber, head_sha: head, paths: [earlierPath] });
+    }
   }
   const earlierKey = `scope:${taskId}:${prNumber}:${createHash("sha256").update(earlierPath).digest("hex").slice(0, 20)}`;
   const issues: string[] = [];
@@ -229,7 +233,7 @@ async function scopeRound(t: TestContext, mode: "new-path" | "missing-shard", re
       fetchPrDiffFiles: async () => [declared],
       scopeAmendmentWritePorts: {
         repoDir: repo.dir, findShard: () => mode === "missing-shard" ? undefined : { path: shardPath, text: machine },
-        lookupIdentity: (key) => resumeMergedScope && key === earlierKey
+        lookupIdentity: (key) => mainScope === "resumed" && key === earlierKey
           ? { amendmentUrl, amendmentNumber: 7, merged: true } : undefined,
         probeExisting: () => undefined,
         worktreePathFor: () => amendmentBase, worktreeAdd: () => {}, worktreeRemove: () => {},
