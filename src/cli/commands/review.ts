@@ -380,8 +380,11 @@ export function renewingIssueGateway(gateway: AsyncIssueGateway | ReviewIssueGat
   log: (step: string, extra?: Record<string, unknown>) => void; prUrl?: string; headSha?: string;
   renewToken?: () => Promise<unknown>;
 }): AsyncIssueGateway {
-  const wrapped: Record<string, unknown> = {};
-  for (const [name, member] of Object.entries(gateway)) {
+  // Every own key, symbols included: escalate.ts marks a gateway's route (and why it files nowhere) on symbol
+  // properties, and a wrapper that drops them turns an unfiled escalation's ledger row into a thrown create.
+  const wrapped: Record<PropertyKey, unknown> = {};
+  for (const name of Reflect.ownKeys(gateway)) {
+    const member: unknown = (gateway as Record<PropertyKey, unknown>)[name];
     if (typeof member !== "function") { wrapped[name] = member; continue; }
     const call = (args: unknown[]) => (member as (...a: unknown[]) => unknown).apply(gateway, args);
     wrapped[name] = async (...args: unknown[]) => {
@@ -396,7 +399,7 @@ export function renewingIssueGateway(gateway: AsyncIssueGateway | ReviewIssueGat
       } catch (second) {
         if (ghUnauthorizedError(second)) {
           ctx.log("review.post_refused", { pr_url: ctx.prUrl, head_sha: ctx.headSha, reason: "token_unrenewable", phase: "escalation",
-            gateway_call: name });
+            gateway_call: String(name) });
         }
         throw second;
       }

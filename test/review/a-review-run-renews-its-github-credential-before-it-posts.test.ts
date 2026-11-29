@@ -19,7 +19,7 @@ import type { AcceptanceCriterion } from "#src/lib/plan.js";
 import type { StagedInstallFailure } from "#src/lib/staged-install.js";
 import { holdReviewRunLive, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, refreshReviewPublisherToken,
   renewReviewPublisherToken, reviewDecisionDigest, reviewInputDigest, reviewOwnerOrphaned } from "#src/lib/review.js";
-import { tryEscalateAsync } from "#src/lib/escalate.js";
+import { ghIssueGatewayAsync, issueGatewayRepository, tryEscalateAsync } from "#src/lib/escalate.js";
 import { buildOpenPrViewsAsync } from "#src/lib/tick-read-worker.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { DEFAULT_SWEEP_POLICY, orphanedOwnerRetryView, pendingProofRetryCause, reviewerUnavailableProvidersForReadmission, runSweep,
@@ -1136,4 +1136,31 @@ test("W1-T15030 criterion 2: a pending post refused twice is re-reviewed on the 
   assert.deepEqual(retried.escalated, [], "no escalation");
   const blocked = await pass(true);
   assert.equal(blocked.reviewed, 0, "control: a durable refusal of the same input still blocks");
+});
+
+test("W1-T15030 criterion 2: the renewing wrapper keeps the gateway's unfiled mark, so a refused route stays a ledger row", async (t) => {
+  // OBSERVED (reviews of b0521b454a): renewingIssueGateway copied only Object.entries, dropping escalate.ts's symbol marks.
+  // The producer is the one every review-path escalation calls, ghIssueGatewayAsync(owner, repo), on a host whose private
+  // escalation destination is unreadable: raw, tryEscalateAsync writes escalation.not_filed; wrapped, it wrote
+  // escalation.triaged then escalation.failed.
+  const saved = process.env.RMD_ESCALATION_REPOSITORY;
+  t.after(() => { if (saved === undefined) delete process.env.RMD_ESCALATION_REPOSITORY; else process.env.RMD_ESCALATION_REPOSITORY = saved; });
+  process.env.RMD_ESCALATION_REPOSITORY = "not an owner-name pair";
+  const escalateThrough = async (name: string, issues: Parameters<typeof tryEscalateAsync>[1]["issues"]) => {
+    const ledgerPath = join(ownedFixtureDir(t, `w1-t15030-unfiled-${name}`).dir, "ledger.ndjson");
+    const url = await tryEscalateAsync({ class: "MANUAL", taskId: "W1-T15030", runId: "review-unfiled", headSha: HEAD, cause: "review",
+      summary: "s", detail: "d", options: [{ label: "a", detail: "b" }], recommendation: "a", consequence: "c" },
+      { issues, ledgerPath, runId: "review-unfiled" });
+    return { url, rows: readLedgerLines(ledgerPath).map(({ ts: _ts, ...row }) => row) };
+  };
+  const refusedRenewal = async () => { assert.fail("an unfiled gateway makes no GitHub call, so it never renews"); };
+  const raw = await escalateThrough("raw", ghIssueGatewayAsync("acme", "remudero"));
+  assert.deepEqual(raw.rows.map((row) => row.step), ["escalation.not_filed"], "control: the raw producer writes the ledger row only");
+  const wrapped = await escalateThrough("wrapped", renewingIssueGateway(ghIssueGatewayAsync("acme", "remudero"),
+    { log: () => {}, renewToken: refusedRenewal }));
+  assert.deepEqual(wrapped, raw, "THE CLAIM: through the wrapper, exactly the raw gateway's rows: escalation.not_filed, no triaged/failed");
+  // The routed mark rides the same symbol properties: the wrapper still lists from the named pool.
+  const routed = ghIssueGatewayAsync("acme", "remudero", { destination: () => ({ outcome: "named", repository: "acme/ops" }) });
+  assert.equal(issueGatewayRepository(routed), "acme/ops", "control: the raw routed gateway names its pool");
+  assert.equal(issueGatewayRepository(renewingIssueGateway(routed, { log: () => {} })), "acme/ops", "the wrapper names the same pool");
 });
