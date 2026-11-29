@@ -1368,12 +1368,12 @@ sweep_regenerable_caches() {
   if [ -n "$SEED_VARIANT_PARENT" ] && [ -d "$SEED_VARIANT_PARENT" ]; then
     # The current store: the account's configured root (dependency-seeds.json), the override, or the default name.
     # A config file that cannot be read leaves every variant in place.
-    local cfg="$CLEAN_HOME/.config/remudero/dependency-seeds.json" configured="" cfg_ok=1
+    local cfg="$CLEAN_HOME/.config/remudero/dependency-seeds.json" configured="" cfg_ok=1 seed_override="${RMD_DEPENDENCY_SEED_ROOT-}"
     if [ -e "$cfg" ]; then
       configured="$(tr -d '\n' < "$cfg" 2>/dev/null | sed -n 's/.*"root"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')" || cfg_ok=0
       [ -r "$cfg" ] || cfg_ok=0
     fi
-    current=" ${SEED_VARIANT_PARENT%/}/dependencies ${configured%/} ${RMD_DEPENDENCY_SEED_ROOT%/} "
+    current=" ${SEED_VARIANT_PARENT%/}/dependencies ${configured%/} ${seed_override%/} "
     for p in "$SEED_VARIANT_PARENT"/dependencies-*; do
       [ -d "$p" ] && [ ! -L "$p" ] || continue
       case "$current" in *" $p "*) log "KEEP $p: the current dependency seed store"; continue ;; esac
@@ -2166,22 +2166,31 @@ sweep_state_parent() {
 }
 # ── W1-T5708: coverage scratch nested at any depth ──
 # `coverageScratchDir` is `<tmpdir>/rmd-c-<12 hex>` and its gate lock is `/tmp/rmd-c-<hash>.lock`
-# (a directory whose holder.json records pid and host). A SIGKILLed run leaves the scratch behind,
+# (a directory whose holder.json records pid, host and scratch). A SIGKILLed run leaves the scratch behind,
 # and one nested in an ad-hoc checkout's tmp is never reclaimed by a later run of the same repo.
 # Returns 0 when nothing holds the scratch; otherwise 1 with LOCK_REASON saying why.
 coverage_lock_free() {
-  local lock="$COVERAGE_LOCK_DIR/${1##*/}.lock" holder pid host
+  local target="${1%/}" lock holder pid host scratch
   LOCK_REASON=""
-  [ -e "$lock" ] || [ -L "$lock" ] || return 0
-  holder="$lock/holder.json"
-  if [ -L "$lock" ] || [ ! -f "$holder" ]; then LOCK_REASON="its lock $lock is present with no holder record"; return 1; fi
-  pid="$(sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p' "$holder" 2>/dev/null | head -n 1)"
-  host="$(sed -n 's/.*"host":"\([^"]*\)".*/\1/p' "$holder" 2>/dev/null | head -n 1)"
-  if [ -z "$pid" ] || [ -z "$host" ]; then LOCK_REASON="its lock $lock has an unattributed holder"; return 1; fi
-  if [ "$host" != "$(hostname 2>/dev/null)" ]; then LOCK_REASON="its lock $lock is held from host $host"; return 1; fi
-  if kill -0 "$pid" 2>/dev/null || [ -e "/proc/$pid" ] || ps -p "$pid" >/dev/null 2>&1; then
-    LOCK_REASON="its lock $lock is held by live pid $pid"; return 1
-  fi
+  for lock in "$COVERAGE_LOCK_DIR"/rmd-c-*.lock "$COVERAGE_LOCK_DIR/${target##*/}.lock"; do
+    [ -e "$lock" ] || [ -L "$lock" ] || continue
+    holder="$lock/holder.json"
+    if [ -L "$lock" ] || [ ! -f "$holder" ]; then
+      case "${lock##*/}" in "${target##*/}.lock") LOCK_REASON="its lock $lock is present with no holder record"; return 1 ;; esac
+      continue
+    fi
+    scratch="$(sed -n 's/.*"scratch":"\([^"]*\)".*/\1/p' "$holder" 2>/dev/null | head -n 1)"
+    # The coverage gate hashes the checkout into its lock filename. Its holder record, not
+    # the cache basename, identifies the scratch tree that the lock protects.
+    case "$scratch/" in "$target/"*|"$target"/*) ;; *) continue ;; esac
+    pid="$(sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p' "$holder" 2>/dev/null | head -n 1)"
+    host="$(sed -n 's/.*"host":"\([^"]*\)".*/\1/p' "$holder" 2>/dev/null | head -n 1)"
+    if [ -z "$pid" ] || [ -z "$host" ]; then LOCK_REASON="its lock $lock has an unattributed holder"; return 1; fi
+    if [ "$host" != "$(hostname 2>/dev/null)" ]; then LOCK_REASON="its lock $lock is held from host $host"; return 1; fi
+    if kill -0 "$pid" 2>/dev/null || [ -e "/proc/$pid" ] || ps -p "$pid" >/dev/null 2>&1; then
+      LOCK_REASON="its lock $lock is held by live pid $pid"; return 1
+    fi
+  done
   return 0
 }
 NESTED_COVERAGE_SEEN=""

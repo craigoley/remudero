@@ -7,10 +7,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { hostname } from "node:os";
 import { join } from "node:path";
 
-import { age, fixture, run, type Fixture } from "#test/helpers/host-cleanup-fixture.js";
+import { age, fixture, type Fixture } from "#test/helpers/host-cleanup-fixture.js";
 
 interface Rig { fx: Fixture; tmp: string; coverage: string; locks: string; seeds: string; gens: string }
 
@@ -27,11 +28,15 @@ function rig(): Rig {
 }
 
 function pass(r: Rig, extra: Record<string, string> = {}) {
-  const out = run(r.fx, {
+  const inherited = { ...process.env };
+  delete inherited.RMD_DEPENDENCY_SEED_ROOT;
+  const env: Record<string, string | undefined> = {
+    ...inherited, ...r.fx.env,
     RMD_CLEANUP_REVIEW_TMP_ROOTS: join(r.fx.root, "*", "tmp"), RMD_CLEANUP_REGEN_COVERAGE_PATHS: r.coverage,
     RMD_CLEANUP_COVERAGE_LOCK_DIR: r.locks, RMD_CLEANUP_SEED_VARIANT_PARENT: r.seeds, RMD_CLEANUP_SERVE_GENS_ROOTS: join(r.fx.root, "serve-gens*"),
     RMD_CLEANUP_TMP_ROOTS: "", RMD_CLEANUP_PRESERVE_ROOTS: "", RMD_CLEANUP_DUMP_ROOTS: "", ...extra,
-  });
+  };
+  const out = spawnSync("bash", ["deploy/rmd-host-cleanup.sh"], { encoding: "utf8", env });
   assert.equal(out.status, 0, out.stderr + out.stdout);
   return out.stdout;
 }
@@ -96,9 +101,9 @@ test("W1-T14972 criterion 4: invariant:the-live-member-is-kept — the current s
   const current = seedStore(join(r.seeds, "dependencies-w1-t9003"), join(r.fx.root, "gone-checkout"));
   const slotA = folder(join(r.gens, "a"));
   const slotB = folder(join(r.gens, "b"));
-  const lock = join(r.locks, "coverage.lock");
+  const lock = join(r.locks, "rmd-c-0123456789ab.lock");
   mkdirSync(lock, { recursive: true });
-  writeFileSync(join(lock, "holder.json"), JSON.stringify({ pid: process.pid, host: hostname() }));
+  writeFileSync(join(lock, "holder.json"), JSON.stringify({ pid: process.pid, host: hostname(), scratch: r.coverage }));
   for (const p of [current, r.gens, r.coverage]) age(p);
   const out = pass(r, { RMD_DEPENDENCY_SEED_ROOT: current });
   for (const kept of [current, slotA, slotB, r.coverage]) assert.equal(existsSync(kept), true, `${kept} stays:\n${out}`);
