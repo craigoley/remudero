@@ -937,7 +937,7 @@ test("W1-T13875: a nonzero child exit preserves an opened proposal across resume
   mkdirSync(join(f.root, "bin"));
   writeFileSync(join(f.root, "bin", "rmd"), `#!${process.execPath}\n` + String.raw`
     const { appendFileSync } = require("node:fs");
-    const common = { ts: systemClock.iso(), run_id: "PLAN-clarify-fixture", task_id: "PLAN-clarify", lane: "plan" };
+    const common = { ts: new Date().toISOString(), run_id: "PLAN-clarify-fixture", task_id: "PLAN-clarify", lane: "plan" };
     const rows = [
       { ...common, step: "plan.start", mode: "clarify", brief: process.argv[4] },
       { ...common, step: "pr.opened", pr_url: ${JSON.stringify(PR_URL)} },
