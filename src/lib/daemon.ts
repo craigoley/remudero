@@ -4761,6 +4761,9 @@ export type LanePoolControl<R = unknown, T = unknown> = {
   /** W1-T13695: set by the pool. Offers one of those lanes a promised task, counted as a refill while `decide` resolves;
    *  the task starts through `admit` as a refill does. False, and `decide` is never called, for any other lane. */
   offer?: (lane: number, decide: () => Promise<T | undefined>, after?: (started: boolean) => void) => boolean;
+  /** W1-T15171: set by the caller. A refill `admit` refused may hand its lane a promised re-decision, counted as a
+   *  refill while it resolves; undefined retires the lane as before. */
+  readmit?: (task: T, lane: number) => Promise<T | undefined> | undefined;
 };
 
 export function runLanePool<T extends { id: string }, R>(
@@ -4875,10 +4878,24 @@ export function runLanePool<T extends { id: string }, R>(
         });
         if (fault || externalFault) finishIfIdle();
       };
+      const readmit = (lane: number, task: T, isRefill: boolean): void => {
+        const again = isRefill ? control?.readmit?.(task, lane) : undefined;
+        if (again === undefined) return finishIfIdle();
+        refilling++;
+        void again.then(
+          (value): PromiseSettledResult<T | undefined> => ({ status: "fulfilled", value }),
+          (reason: unknown): PromiseSettledResult<T | undefined> => ({ status: "rejected", reason }),
+        ).then((proposal) => {
+          if (detaching || fault || externalFault) return; // as a promised refill: no late start once starts closed
+          refilling--;
+          if (proposal.status === "rejected") return fail(task, lane, "refill", proposal.reason);
+          take(lane, proposal.value, true);
+        });
+      };
       const take = (lane: number, task: T | undefined, isRefill: boolean): void => {
         if (detaching || fault || externalFault || task === undefined) return finishIfIdle();
         const occupied = (control?.occupied?.get(task) ?? control?.occupied?.get(task.id));
-        try { if (!occupied && admit && !admit(task, lane, isRefill)) return finishIfIdle(); }
+        try { if (!occupied && admit && !admit(task, lane, isRefill)) return readmit(lane, task, isRefill); }
         catch (reason) { /* Retain the admission failure in the pool's first-fault envelope. */ return fail(task, lane, "admit", reason); }
         if (fault || externalFault) return finishIfIdle();
         const i = tasks.push(task) - 1;
@@ -9977,10 +9994,13 @@ export async function runDaemon(
     const refillAdmissions = new WeakMap<Task, {
       snapshot: { plan: Plan; isMerged: MergedSet }; finishedTaskId: string | null;
       eligible: Task[]; context: DispatchValueContext | undefined; grow?: LaneGrow; expediteLaunchCount?: number;
+      finished?: Task;
     }>();
     // A promised handoff owns only its proposal, never an attempt or active-worker slot.
     // Other freed lanes must not choose its ID/scope before the pool accepts it.
     const refillProposals = new Set<Task>();
+    // W1-T15171: an expedite proposal the start recheck refused, kept for the pool's readmit to park its lane.
+    const refusedExpedites = new WeakMap<Task, { finished: Task; reason: string }>();
     let newBuildHeld = false;
     let refillClosed: string | undefined;
     let phaseApiWindow = apiWindowHoldState;
@@ -10241,6 +10261,16 @@ export async function runDaemon(
             timing.write();
             return grow ? holdGrow(lane, reason!) : parkLane(lane, finished!, reason!, phaseAgeMs);
           }
+          // W1-T15171: an expedite refill that found no expedited task is still held by the WIP hold it asked past, so
+          // it holds as that hold does: parked (a grow held) while a sibling builds, and decided again on the next tick.
+          if (!review && expediteRefill && !next && reason === undefined && !heldForRestart) {
+            reason = "governor: queue";
+            offered = undefined;
+            if (inFlightTasks.size > 0) {
+              timing.write();
+              return grow ? holdGrow(lane, reason) : parkLane(lane, finished!, reason, phaseAgeMs);
+            }
+          }
           laneParkedFor.delete(lane);
           // W1-T6274: the reads above are awaited; a restart, stop or pause decided meanwhile still holds the lane.
           if (next) {
@@ -10275,7 +10305,7 @@ export async function runDaemon(
           // attempt/snapshot/overlap slot is committed here. Give concurrent decisions distinct keys.
           const candidate = { ...next };
           refillAdmissions.set(candidate, { snapshot: nextSnapshot!, finishedTaskId: finished?.id ?? null,
-            eligible: refillEligible, context: refillContext, ...(grow ? { grow } : {}),
+            eligible: refillEligible, context: refillContext, ...(grow ? { grow } : {}), ...(finished ? { finished } : {}),
             ...(expediteRefill ? { expediteLaunchCount: expediteRefill.launchCount } : {}) });
           refillProposals.add(candidate);
           return candidate;
@@ -10424,6 +10454,12 @@ export async function runDaemon(
           (!partitionByFileOverlap([...inFlightTasks, task], deps.observedByTask ?? NO_OBSERVED_SCOPE).dispatch.includes(task)
             ? "file overlap at start" : undefined);
         if (reason !== undefined) {
+          // W1-T15171: a governor reading refused this expedite, and the next tick re-takes it: the lane parks through
+          // the pool's readmit, as decideRefill parks a governed refill, never retired while a sibling builds.
+          if (reason === expeditedHold && refill?.finished && !refill.grow && inFlightTasks.size > 0) {
+            refusedExpedites.set(task, { finished: refill.finished, reason });
+            return false;
+          }
           log("dispatch.lane_refill_held", { lane, finished_task: refill?.finishedTaskId, reason });
           sampleLaneChange();
           return false;
@@ -10515,6 +10551,12 @@ export async function runDaemon(
     };
     const batchChildren = new Map(occupiedChildren);
     const poolControl: LanePoolControl<RunResult, Task> = { occupied: new Map([...occupiedChildren].map(([task, child]) => [task, child.settled])) };
+    poolControl.readmit = (task, lane) => {
+      const refused = refusedExpedites.get(task);
+      if (!refused) return undefined;
+      refusedExpedites.delete(task);
+      return parkLane(lane, refused.finished, refused.reason, daemonClock.now() - dispatchPhaseStartedAtMs);
+    };
     let childDrain: Promise<void> | undefined;
     let childDrainDone = false;
     releaseChildren = () => {

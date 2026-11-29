@@ -318,7 +318,110 @@ test("W1-T15171 criterion 3: a pressure hold arriving after refill selection sti
   assert.equal(refill.pressureRaised, true, "the expedited refill reached selection before pressure rose");
   assert.equal(refill.starts.includes("EXPEDITED"), false);
   assert.deepEqual(refill.admitted, []);
-  assert.ok(readLedgerLines(refill.ledgerPath).some((row) => row.step === "dispatch.lane_refill_held" && row.reason === "governor: queue"));
+  // The refused lane parks on the governor reading that refused it, as a governed refill does, never retired.
+  const rows = readLedgerLines(refill.ledgerPath);
+  assert.ok(rows.some((row) => row.step === "dispatch.lane_parked" && row.reason === "governor: queue"));
+  assert.equal(rows.some((row) => row.step === "dispatch.lane_refill_held" && row.reason === "governor: queue"), false);
+});
+
+// ── W1-T15171 review on the refill path: an expedite refill that selected nothing (or whose start the recheck refused)
+// retired its lane, so a later-ready expedite, or ordinary work once the hold cleared, never started while a sibling
+// built. Each scenario frees lane 0 under a WIP-only hold while SIBLING builds; the lane must park on "governor: queue"
+// and a later dispatch tick must start the scenario's task in it while SIBLING is still building. ────────────────────
+
+type ParkedScenario = "dependency-merges" | "hold-clears" | "pressure-passes";
+
+async function runParkedRefill(t: TestContext, scenario: ParkedScenario) {
+  const ledger = expediteHistory(t);
+  const { plan } = fixture(t, [
+    { id: "FINISHED", priority: 1 },
+    { id: "SIBLING", priority: 2 },
+    { id: "URGENT", priority: 3, expedite: "fleet repair",
+      depends_on: [scenario === "dependency-merges" ? "UPSTREAM" : "FINISHED"] },
+    { id: "AFTER", priority: 4 },
+    // Never ready here, so it is no first-wave pick; dependency-merges merges it (another daemon's build) mid-pass.
+    { id: "UPSTREAM", priority: 50, depends_on: ["SIBLING"] },
+  ]);
+  // hold-clears: the plan's only expedite has already merged, so an expedite refill selects nothing.
+  const merged = new Set<string>(scenario === "hold-clears" ? ["URGENT"] : []);
+  let finishSibling!: () => void;
+  const sibling = new Promise<RunResult>((resolve) => { finishSibling = () => resolve(result("SIBLING")); });
+  let siblingReleased = false;
+  const releaseWorkers = () => { siblingReleased = true; finishSibling(); };
+  let holdCleared = false;
+  let pressureRaised = false;
+  let pressureSeen = false;
+  let sleeps = 0;
+  const starts: string[] = [];
+  const startsDuringSibling: string[] = [];
+  const pressured = checkQueueGovernor(3, policy, { pressure: { availableMib: 0, floorMib: policy.memoryFloorMib } });
+  const holding = () => merged.has("FINISHED") && !holdCleared;
+  const deps: DaemonDeps = {
+    ...hostIndependentDaemonDeps(),
+    refreshMerged: () => (id) => merged.has(id),
+    checkQueueGovernor: () => pressureRaised ? pressured : holding() ? growing : undefined,
+    openPrCount: () => holding() ? growing.observedOpenCount : 0,
+    readExpeditePastWipHistory: expeditePastWipHistoryReader(ledger.ledgerPath),
+    // A reader makes the in-flight dispatch tick run, and that tick re-decides a parked lane.
+    checkFreshness: () => ({ stale: false }),
+    log: (name, fields) => {
+      ledger.log(name, fields);
+      if (scenario === "pressure-passes" && !pressureSeen && name === "dispatch.selection_timing" &&
+          fields?.site === "lane-refill" && Number(fields.candidates_examined) > 0) pressureRaised = pressureSeen = true;
+      if (name === "dispatch.lane_parked" && fields?.reason === "governor: queue") {
+        if (scenario === "dependency-merges") merged.add("UPSTREAM");
+        if (scenario === "hold-clears") holdCleared = true;
+        if (scenario === "pressure-passes" && pressureSeen) pressureRaised = false;
+      }
+      // A retired lane can never start anything: end the pass so the assertions below read why.
+      if (name === "dispatch.lane_refill_held") releaseWorkers();
+    },
+    runOne: async (id, opts) => {
+      starts.push(id);
+      opts?.onRunCreated?.(`${id}-run`);
+      if (id === "SIBLING") return sibling;
+      if (id === "FINISHED") merged.add(id);
+      else {
+        if (!siblingReleased) startsDuringSibling.push(id);
+        releaseWorkers();
+      }
+      return result(id);
+    },
+    checkStop: () => siblingReleased ? "test done" : undefined,
+    sleep: async () => { if (++sleeps > 2000) releaseWorkers(); },
+  };
+  await runDaemon(plan, deps, { laneCount: 2, wipLimit: growing.wipLimit });
+  const rows = readLedgerLines(ledger.ledgerPath);
+  const admitted = rows.filter((row) => row.step === step)
+    .map((row) => [row.task_id, (row.governor as Record<string, unknown>).tier]);
+  const parked = rows.filter((row) => row.step === "dispatch.lane_parked").map((row) => row.reason);
+  const retired = rows.filter((row) => row.step === "dispatch.lane_refill_held" && row.finished_task === "FINISHED");
+  return { starts, startsDuringSibling, admitted, parked, retired, pressureSeen };
+}
+
+test("W1-T15171 criterion 1: an expedite refill that selects nothing parks, then admits the expedite once ready", { timeout: 15_000 }, async (t) => {
+  const refill = await runParkedRefill(t, "dependency-merges");
+  assert.ok(refill.parked.includes("governor: queue"), JSON.stringify(refill.parked));
+  assert.deepEqual(refill.retired, [], "the freed lane is never retired while SIBLING builds");
+  assert.deepEqual(refill.startsDuringSibling, ["URGENT"], `starts: ${refill.starts.join(", ")}`);
+  assert.deepEqual(refill.admitted, [["URGENT", "growing"]]);
+});
+
+test("W1-T15171 criterion 3: an expedite refill that selects nothing parks, so ordinary work refills once the hold clears", { timeout: 15_000 }, async (t) => {
+  const refill = await runParkedRefill(t, "hold-clears");
+  assert.ok(refill.parked.includes("governor: queue"), JSON.stringify(refill.parked));
+  assert.deepEqual(refill.retired, []);
+  assert.deepEqual(refill.startsDuringSibling, ["AFTER"], `starts: ${refill.starts.join(", ")}`);
+  assert.deepEqual(refill.admitted, [], "ordinary work is admitted with no expedite row");
+});
+
+test("W1-T15171 criterion 1: an expedite the start recheck refused parks its lane and is admitted once pressure passes", { timeout: 15_000 }, async (t) => {
+  const refill = await runParkedRefill(t, "pressure-passes");
+  assert.equal(refill.pressureSeen, true, "the expedite reached selection before pressure rose");
+  assert.ok(refill.parked.includes("governor: queue"), JSON.stringify(refill.parked));
+  assert.deepEqual(refill.retired, []);
+  assert.deepEqual(refill.startsDuringSibling, ["URGENT"], `starts: ${refill.starts.join(", ")}`);
+  assert.deepEqual(refill.admitted, [["URGENT", "growing"]]);
 });
 
 test("W1-T15171 criterion 2: a restarted core daemon holds while the admitted build's PR is open", async (t) => {
