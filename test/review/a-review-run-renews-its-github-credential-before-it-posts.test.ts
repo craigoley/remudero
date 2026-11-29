@@ -267,6 +267,46 @@ test("W1-T15030 criterion 2: the guarded default poster leaves the single 401 re
     "the guarded default poster makes no independent App refresh or retry");
 });
 
+test("W1-T15030 criterion 2: an unarmed App process with an inherited token mints on a 401 through the default renewal", async (t) => {
+  // OBSERVED (review of 5f29463a): with GH_APP_* set, GH_TOKEN inherited and no refresh loop armed, the default forced
+  // renewal returned not_held and never minted, so the retry presented the refused token again.
+  const root = mkdtempSync(join(tmpdir(), "rmd-w1-t15030-inherited-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const keyPath = join(root, "app.pem");
+  let acceptAfterMint = () => {};
+  const app = fakeApp(t, () => Date.now() + 60 * 60_000, () => { acceptAfterMint(); return "minted-token"; });
+  writeFileSync(keyPath, app.pem);
+  const previous = { GH_TOKEN: process.env.GH_TOKEN, GH_APP_ID: process.env.GH_APP_ID,
+    GH_APP_INSTALLATION_ID: process.env.GH_APP_INSTALLATION_ID, GH_APP_PRIVATE_KEY_PATH: process.env.GH_APP_PRIVATE_KEY_PATH,
+    fetch: globalThis.fetch };
+  t.after(() => {
+    for (const key of ["GH_TOKEN", "GH_APP_ID", "GH_APP_INSTALLATION_ID", "GH_APP_PRIVATE_KEY_PATH"] as const) {
+      const value = previous[key];
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    globalThis.fetch = previous.fetch;
+  });
+  Object.assign(process.env, { GH_TOKEN: "inherited-token", GH_APP_ID: "42", GH_APP_INSTALLATION_ID: "7",
+    GH_APP_PRIVATE_KEY_PATH: keyPath });
+  globalThis.fetch = app.fetchImpl;
+
+  const ledgerPath = join(root, "ledger.ndjson");
+  const run = await withGhShim([REFUSED_POST, ...READS], async (shim) => {
+    acceptAfterMint = () => shim.addRoute({ when: "state=failure", stdout: "{}" });
+    // No renewToken: the guarded poster's default renewal is the one under test.
+    const result = await postReviewStatusGuarded({ owner: "acme", repo: "remudero", sha: HEAD, state: "failure",
+      taskId: "W1-T15030", runId: "review-inherited-token", prUrl: PR_URL, evidence: "executed", ledgerPath,
+      fetchLifecycle: () => ({ merged: false, closed: false }) });
+    return { result, calls: shim.calls().filter((call) => call.includes("-X POST") && call.includes("state=failure")).length };
+  });
+  assert.equal(run.result.posted, true, "the default renewal minted, and the one retry published");
+  assert.deepEqual([run.calls, app.exchanges.length, process.env.GH_TOKEN], [2, 1, "minted-token"]);
+  // Unforced, an inherited token is still not this process's to renew.
+  process.env.GH_TOKEN = "inherited-token";
+  assert.equal(await renewReviewPublisherToken({ ensureHeld: async () => "not_armed" }), "not_held");
+  assert.equal(app.exchanges.length, 1);
+});
+
 test("W1-T15030 criterion 2: runReview's poster cannot renew and retry inside the guarded retry", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "rmd-w1-t15030-run-poster-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

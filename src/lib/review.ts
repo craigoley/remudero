@@ -8201,6 +8201,12 @@ export async function refreshReviewPublisherToken(opts: RefreshOptions = {}): Re
   return result;
 }
 
+/** W1-T15030: this process can mint its own App token: an App is configured and no reviewer token overrides GH_TOKEN. */
+function reviewAppConfigured(env: NodeJS.ProcessEnv): boolean {
+  const appId = Number(env.GH_APP_ID);
+  return Number.isSafeInteger(appId) && appId > 0 && !env[REVIEWER_TOKEN_ENV];
+}
+
 /** W1-T15030: what a review run's token renewal before it publishes found. `not_held`: no App token this process minted
  *  is the one it presents (an operator token, say), so nothing is renewed. */
 export type ReviewTokenRenewal = "fresh" | "renewed" | "not_held" | "token_unrenewable";
@@ -8227,7 +8233,13 @@ export async function renewReviewPublisherToken(opts: RenewReviewTokenOpts = {})
   const armed = await (opts.ensureHeld ?? ensureHeldTokenFresh)(HELD_TOKEN_READ_MARGIN_MS, opts.force === true ? { force: true } : undefined);
   if (armed !== "not_armed") return armed === "token_expired" ? "token_unrenewable" : armed;
   const held = nativeReviewPublisher;
-  if (held === undefined || !env.GH_TOKEN || held.tokenDigest !== publisherTokenDigest(env.GH_TOKEN)) return "not_held";
+  if (held === undefined || !env.GH_TOKEN || held.tokenDigest !== publisherTokenDigest(env.GH_TOKEN)) {
+    // W1-T15030: an App-configured process with no armed loop that inherited its token (a re-exec or console-spawned
+    // child) mints its own on a forced renewal. GitHub refused the inherited token, and nothing else would replace it.
+    if (opts.force !== true || !reviewAppConfigured(env)) return "not_held";
+    const minted = await (opts.refresh ?? refreshReviewPublisherToken)({ env, ...(opts.log ? { log: opts.log } : {}) });
+    return minted.ok ? "renewed" : "token_unrenewable";
+  }
   if (opts.force !== true && held.expiresAtMs - now > HELD_TOKEN_READ_MARGIN_MS) return "fresh";
   const result = await (opts.refresh ?? refreshReviewPublisherToken)({ env, ...(opts.log ? { log: opts.log } : {}) });
   if (result.ok) return "renewed";
