@@ -12,6 +12,7 @@ import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFi
 import { assessRefreshClearance, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
 import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead } from "../../lib/fix-round-base.js";
+import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
 import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
 import { readFixScopeHistory } from "../../lib/fix-scope-history.js";
 import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFields, fixRungInputsUnchanged, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, requeuedCheckKeysFromLedger, type JobRequeueOutcome } from "../../lib/sweep.js";
@@ -5137,9 +5138,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const checkRoundRename = async (head?: "HEAD") => {
       const base = renameDodgeBaseSha ?? roundStartSha;
       if (base === undefined) return undefined;
-      const renameDodge = await import("../../lib/" + "fix-round-rename-dodge.js");
-      const input = await renameDodge.readRenameDodgeRound(opts.worktreePath, base, head);
-      return input && await renameDodge.renameDodgeRefusal(input);
+      const input = await readRenameDodgeRound(opts.worktreePath, base, head);
+      return input && await renameDodgeRefusal(input);
     };
     let renameRefusal = await checkRoundRename();
 

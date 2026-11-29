@@ -5,6 +5,9 @@ import { createRequire } from "node:module";
 import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { pureIdentifierRename } from "./fix-round-rename-dodge.js";
+
+export { pureIdentifierRename };
 
 import { fixedClock, systemClock } from "./clock.js";
 import { checkoutHeadStamp } from "./checkout-head.js";
@@ -138,22 +141,6 @@ export function* scanSourceTokens(source: string): Generator<{ kind: SyntaxKind;
     previous = scanner.getTokenText();
     yield { kind, text: previous, start: scanner.getTokenStart() };
   }
-}
-
-/** One identifier replacement. The gardener also recognizes repeated occurrences of the same replacement. */
-export function pureIdentifierRename(before: string, after: string, allowRepeated = false): { old: string; next: string } | undefined {
-  const tokenize = (line: string) => allowRepeated
-    ? (line.match(SOURCE_TOKEN) ?? []).map((text) => ({ text, identifier: IDENTIFIER.test(text) }))
-    : Array.from(scanSourceTokens(line), ({ kind, text }) => ({ text, identifier: kind === SyntaxKind.Identifier }));
-  const oldTokens = tokenize(before), newTokens = tokenize(after);
-  if (oldTokens.length !== newTokens.length) return undefined;
-  const changed = oldTokens.flatMap((old, i) => old.text === newTokens[i]!.text ? [] : [{ old, next: newTokens[i]! }]);
-  const first = changed[0];
-  if (first && (allowRepeated || changed.length === 1) && first.old.identifier && first.next.identifier &&
-      changed.every(({ old, next }) => old.text === first.old.text && next.text === first.next.text)) {
-    return { old: first.old.text, next: first.next.text };
-  }
-  return undefined;
 }
 
 /** How one added line dodges the gate that matched one removed line, if it does. */
