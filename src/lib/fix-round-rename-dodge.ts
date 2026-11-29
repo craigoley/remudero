@@ -1,6 +1,7 @@
 import { readFile as readTextFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
 import { join } from "node:path";
+import { tokenizer, tokTypes } from "acorn";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 import { CST, Parser } from "yaml";
 import { hostWorktreeGitAsync, WorktreePointerRefusedError } from "./worktree-git.js";
@@ -10,13 +11,11 @@ type RenamePair = { old: string; next: string };
 const STRING_LITERAL = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g;
 const SOURCE_TOKEN = new RegExp(`${STRING_LITERAL.source}|//[^\\n]*|/\\*[\\s\\S]*?\\*/|[A-Za-z_$][\\w$]*|\\s+|[^\\w\\s]`, "g");
 const WORD = /^[A-Za-z_$][\w$]*$/;
-// The fix runner rescans code as TypeScript. Keep numerals so operators retain their grammatical context.
-const DIFF_SOURCE_TOKEN = new RegExp(`${SOURCE_TOKEN.source}|[0-9]+`, "g");
 
-/** A diff line's code: a comment line is empty, and a trailing comment or a whitespace run is not the edit. */
-function codeOf(line: string, tokens = SOURCE_TOKEN): string {
+/** The gardener's word-based normalization for its existing repair classes. */
+function codeOf(line: string): string {
   if (/^\s*(?:\/\/|\/\*|\*)/.test(line)) return "";
-  return (line.match(tokens) ?? []).filter((token) => !token.startsWith("//") && !token.startsWith("/*"))
+  return (line.match(SOURCE_TOKEN) ?? []).filter((token) => !token.startsWith("//") && !token.startsWith("/*"))
     .map((token) => /^\s+$/.test(token) ? " " : token).join("").trim();
 }
 
@@ -61,16 +60,33 @@ function lineValueSyntax(line: string): string | undefined {
     valueSyntax(`${prefix}${line}\n}`)?.slice(prefix.length, -2);
 }
 
+function regexOffsets(source: string): Set<number> | undefined {
+  const offsets = new Set<number>();
+  try {
+    for (const token of tokenizer(source, { ecmaVersion: "latest", sourceType: "module" })) {
+      if (token.type === tokTypes.regexp) offsets.add(token.start);
+    }
+    return offsets;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return undefined; // An incomplete fragment can still be read by the TypeScript scanner below.
+  }
+}
+
 function* scanSourceTokens(source: string, values?: string): Generator<{ kind: SyntaxKind; text: string; start: number }> {
   const scanner = createScanner(true, undefined, source);
+  const regexes = source.includes("/") ? regexOffsets(values ?? source) : undefined;
   const templateBraces: number[] = [];
   let previous = "=", lastStart = -1, lastEnd = -1;
+  let inTemplateExpression = false;
   for (let kind = scanner.scan(); kind !== SyntaxKind.EndOfFile; kind = scanner.scan()) {
     // Type erasure distinguishes a non-null assertion from a prefix negation without dropping any reader text.
     const afterAssertion = previous === "!" && values?.[lastStart] === " ";
-    if (!afterAssertion && (kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken) &&
-        /^(?:(?:[+*/%&|^-]|&&|\|\||\?\?|\*\*|<<|>>>?)?=|=>|\(|\[|\{|,|:|;|\?|return|case|throw|yield|!|&&|\|\||\?\?)$/.test(previous)) {
-      kind = scanner.reScanSlashToken();
+    if (kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken) {
+      const regex = regexes?.has(scanner.getTokenStart()) ?? (inTemplateExpression ||
+        (!afterAssertion &&
+          /^(?:(?:[+*/%&|^-]|&&|\|\||\?\?|\*\*|<<|>>>?)?=|===?|!==?|=>|\(|\[|\{|,|:|;|\?|return|case|throw|yield|!|&&|\|\||\?\?)$/.test(previous)));
+      if (regex) kind = scanner.reScanSlashToken();
     }
     if (kind === SyntaxKind.PrivateIdentifier && scanner.getTokenEnd() === scanner.getTokenStart()) kind = scanner.reScanHashToken();
     if (kind === SyntaxKind.TemplateHead) templateBraces.push(0);
@@ -85,6 +101,7 @@ function* scanSourceTokens(source: string, values?: string): Generator<{ kind: S
     lastStart = scanner.getTokenStart();
     lastEnd = scanner.getTokenEnd();
     previous = scanner.getTokenText();
+    inTemplateExpression = kind === SyntaxKind.TemplateHead || kind === SyntaxKind.TemplateMiddle;
     yield { kind, text: previous, start: lastStart };
   }
 }
@@ -133,6 +150,11 @@ function nameTokens(line: string, wordTokens: boolean): NameToken[] {
   if (wordTokens) {
     return (line.match(SOURCE_TOKEN) ?? []).map((text): NameToken => ({ text, name: WORD.test(text) ? "identifier" : false, typePosition: false }));
   }
+  // An isolated closing backtick has no opener. A complete line can keep its original interpretation.
+  if (/^[^`]*`(?=[ \t]*[)\].,;}])/.test(line) && lineValueSyntax(line) === undefined) {
+    const closesCall = /^[^`]*`\s*[)\]}]+\s*(?:\.|\?\.)[\w$]/.test(line);
+    if (closesCall || lineValueSyntax(line + "`") === undefined) line = "`" + line;
+  }
   // Resolve an assertion before scanning: otherwise the next slash may hide names inside a regex token.
   const needsAssertionContext = /!\s*\//.test(line);
   let values = needsAssertionContext ? lineValueSyntax(line) : undefined;
@@ -165,7 +187,10 @@ export interface IdentifierRenameOptions {
  * in a type position replaced by a named type is a type change; neither is a rename.
  */
 export function identifierRename(before: string, after: string, { repeated = false, wordTokens = false }: IdentifierRenameOptions = {}): RenamePair | undefined {
-  const oldTokens = nameTokens(before, wordTokens), newTokens = nameTokens(after, wordTokens);
+  return renameTokenChange(nameTokens(before, wordTokens), nameTokens(after, wordTokens), repeated);
+}
+
+function renameTokenChange(oldTokens: readonly NameToken[], newTokens: readonly NameToken[], repeated: boolean): RenamePair | undefined {
   if (oldTokens.length !== newTokens.length) return undefined;
   const changed = oldTokens.flatMap((old, i) => old.text === newTokens[i]!.text ? [] : [{ old, next: newTokens[i]! }]);
   const first = changed[0];
@@ -182,11 +207,16 @@ const pairKey = ({ old, next }: RenamePair): string => `${old}\u0000${next}`;
 
 export function renamePairs(diff: string): RenamePair[] {
   const pairs = new Map<string, RenamePair>();
-  for (const { file, removed, added } of repairHunks(diff, (line) => codeOf(line, DIFF_SOURCE_TOKEN))) {
+  // The fix runner compares lexed code, so a comment marker inside a literal cannot truncate the line.
+  const codeNames = (lines: readonly string[]) => lines.map((line) => {
+    const tokens = nameTokens(line, false);
+    return { tokens, key: JSON.stringify(tokens.map(({ text }) => text)) };
+  }).filter(({ tokens }) => tokens.length > 0);
+  for (const { file, removed, added } of repairHunks(diff, (line) => /^\s*\*/.test(line) ? "" : line)) {
     if (!file || !/^(src|scripts)\//.test(file) || removed.length === 0 || added.length === 0) continue;
-    const unmatched = [...added];
-    const replaced = removed.filter((before) => {
-      const kept = unmatched.indexOf(before);
+    const unmatched = codeNames(added);
+    const replaced = codeNames(removed).filter((before) => {
+      const kept = unmatched.findIndex((after) => after.key === before.key);
       if (kept === -1) return true;
       unmatched.splice(kept, 1);
       return false;
@@ -194,7 +224,7 @@ export function renamePairs(diff: string): RenamePair[] {
     for (const before of replaced) {
       let pair: RenamePair | undefined;
       // A round's line may spell OLD twice — `(deps.OLD ?? OLD)(x)` — and renaming both is still one rename.
-      const at = unmatched.findIndex((after) => (pair = identifierRename(before, after, { repeated: true })) !== undefined);
+      const at = unmatched.findIndex((after) => (pair = renameTokenChange(before.tokens, after.tokens, true)) !== undefined);
       if (!pair) continue;
       unmatched.splice(at, 1);
       pairs.set(pairKey(pair), pair);
@@ -236,6 +266,14 @@ function* shellReaderLiterals(source: string): Generator<ReaderLiteral> {
   }
 }
 
+function* pythonReaderLiterals(source: string): Generator<ReaderLiteral> {
+  // Hash comments and quoted strings start at their own lexical boundary. Triple quotes may span lines.
+  const tokens = /#[^\r\n]*|(?<literal>"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*')/g;
+  for (const match of source.matchAll(tokens)) {
+    if (match.groups?.literal !== undefined) yield { text: match[0], start: match.index };
+  }
+}
+
 /** Reader locations use the source language's comment and string boundaries. */
 function* readerLiterals(path: string, source: string): Generator<ReaderLiteral> {
   if (/\.ya?ml$/i.test(path)) {
@@ -263,6 +301,10 @@ function* readerLiterals(path: string, source: string): Generator<ReaderLiteral>
   }
   if (/\.(?:ba|z|k)?sh$/i.test(path)) {
     yield* shellReaderLiterals(source);
+    return;
+  }
+  if (/\.pyw?$/i.test(path)) {
+    yield* pythonReaderLiterals(source);
     return;
   }
   const values = /\.[cm]?tsx?$/i.test(path) && /!\s*\//.test(source) ? valueSyntax(source) : undefined;

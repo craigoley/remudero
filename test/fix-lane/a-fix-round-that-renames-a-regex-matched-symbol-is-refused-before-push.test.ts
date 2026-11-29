@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import { classifyGateRepair } from "#src/lib/gate-gardener.js";
@@ -48,6 +48,11 @@ test("W1-T15207 criterion 1: one identifier changes and the gardener preserves i
       "tierKey", "priorityKey"],
   ] as const) assert.deepEqual(pureIdentifierRename(before, after), { old, next }, before);
   assert.equal(pureIdentifierRename("const skip = ! /old/.test(text);", "const skip = ! /next/.test(text);"), undefined);
+  const templateTail = '        expires_ms = excluded.expires_ms`).run(lease.name, lease.holder, process.pid, hostname(), now, now + lease.ttlMs);';
+  assert.deepEqual(pureIdentifierRename(templateTail, templateTail.replace(".run(", ".exec(")), { old: "run", next: "exec" });
+  assert.deepEqual(pureIdentifierRename(templateTail, templateTail.replace("ttlMs", "durationMs")), { old: "ttlMs", next: "durationMs" });
+  assert.equal(pureIdentifierRename('const url = `./old', 'const url = `./next'), undefined);
+  assert.equal(pureIdentifierRename('const text = tag`).run(old)`;', 'const text = tag`).run(next)`;'), undefined);
   // Contextual keywords are legal names: renaming one is a rename, in either direction.
   for (const name of ["symbol", "type", "module", "from", "of", "get", "object", "set", "async", "string", "any"]) {
     assert.deepEqual(pureIdentifierRename(`call(${name});`, "call(renamed);"), { old: name, next: "renamed" }, name);
@@ -166,6 +171,14 @@ test("W1-T15207 criterion 3: tracked comments, regex assignments and assertion d
     ["test/an-old-start-stops-spending-a-stride.test.ts", "stridePassByTaskId",
       readFileSync(join(REPO_ROOT, "test/an-old-start-stops-spending-a-stride.test.ts"), "utf8"),
       "const missing = !/stridePassByTaskId/.test(source);"],
+    ["scripts/lib/evidence-fd-exchange.py", "flags", readFileSync(join(REPO_ROOT, "scripts/lib/evidence-fd-exchange.py"), "utf8"),
+      "pattern = r'\\bflags\\('"],
+    ["test/regex-after-comparison.test.ts", "observeName", "// observeName only appears in this comment\n",
+      "const same = sample === /observeName/;"],
+    ["test/regex-in-template-expression.test.ts", "observeName", "// observeName only appears in this comment\n",
+      'const text = `pattern: ${/observeName/.source}`;'],
+    ["test/regex-after-typescript-decorator.test.ts", "observeName", "// observeName only appears in this comment\n",
+      "@registered class Sample {} const same = sample === /observeName/;"],
   ] as const) {
     await t.test(path, async (sub) => {
       const repo = gitRepo({ scope: sub, kind: "rename-dodge-reader-language" });
@@ -174,7 +187,9 @@ test("W1-T15207 criterion 3: tracked comments, regex assignments and assertion d
       mkdirSync(join(repo.dir, "test"));
       const source = (name: string) => `export function ${name}() {}\n${name}();\n`;
       writeFileSync(join(repo.dir, SOURCE), source(old));
-      writeFileSync(join(repo.dir, path), reader);
+      const readerPath = join(repo.dir, path);
+      mkdirSync(dirname(readerPath), { recursive: true });
+      writeFileSync(readerPath, reader);
       repo.git("add", "--", SOURCE, path);
       repo.git("commit", "-qm", "seed the unchanged reader and source");
       const base = repo.git("rev-parse", "HEAD");
@@ -184,7 +199,7 @@ test("W1-T15207 criterion 3: tracked comments, regex assignments and assertion d
       assert.deepEqual(await input.listReaders(old), [path], "git grep finds the tracked reader");
       assert.equal(await renameDodgeRefusal(input), undefined);
 
-      writeFileSync(join(repo.dir, path), reader + "\n" + literal + "\n");
+      writeFileSync(readerPath, reader + "\n" + literal + "\n");
       repo.git("add", "--", path);
       repo.git("commit", "-qm", "seed a corresponding literal reader");
       const withLiteral = await readRenameDodgeRound(repo.dir, repo.git("rev-parse", "HEAD"));
@@ -286,6 +301,7 @@ async function fixRung(t: TestContext, kind: RoundKind, source = { before: BEFOR
       runReview: async () => review(repo.git("rev-parse", "HEAD"), true),
       push: (_cwd: string, _branch: string, sha: string) => { pushes.push(String(sha)); },
       readRemoteBranchHead: async () => pushes.at(-1) ?? base,
+      readHeadShaForProvenance: () => pushes.at(-1) ?? base,
       upsertFixRoundComment: async () => ({ action: "created", commentId: 1 }),
       issues: { create: () => "https://github.com/craigoley/remudero/issues/1", listOpen: () => [], comment: () => {} },
       ledgerPath: join(repo.dir, "ledger.ndjson"),
@@ -362,6 +378,26 @@ test("W1-T15207 criterion 4: a rename after numeric division is refused by both 
   assert.deepEqual(renamePairs(patch(SOURCE, before, source(NEXT, "3"))), [], "a numeric change is a different edit");
   assert.deepEqual(renamePairs(patch(SOURCE, reviewRatio, reviewRatio.replace("totals", "stats"))),
     [{ old: "totals", next: "stats" }]);
+});
+
+test("W1-T15207 criterion 4: regex and template text cannot hide a changed call site", async (t) => {
+  const shapes = [
+    ["regex", (name: string) => `if (/^refs\\\\//.test(path)) return ${name}(id);\n`],
+    ["template", (name: string) => 'const url = `https://example.test/${' + name + '(id)}`;\n'],
+    ["multiline template", (name: string) => 'db.prepare(`SELECT\n  rows FROM table\n  `).' + name + '(id);\n'],
+  ] as const;
+  const expected = `census-rename-dodge: ${OLD} → ${NEXT} leaves an unchanged reader at ${READER}:2`;
+  for (const [label, text] of shapes) {
+    for (const kind of ["harness", "worker"] as const) {
+      await t.test(`${label} ${kind}`, async (sub) => {
+        const run = await fixRung(sub, kind, { before: text(OLD), after: text(NEXT) });
+        assert.deepEqual(run.pushes, []);
+        assert.deepEqual(run.harnessCommits, []);
+        assert.equal(run.rows.find((row) => row.step === "fix.commit_refused")?.reason, expected);
+        assert.ok(run.prompts[1]?.includes(expected));
+      });
+    }
+  }
 });
 
 test("W1-T15207 criterion 5: a merge round is judged on its own renames, never on the ones main brought in", async (t) => {
