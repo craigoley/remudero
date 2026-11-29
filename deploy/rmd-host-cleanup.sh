@@ -1340,24 +1340,63 @@ seed_variant_unreferenced() {
   return 0
 }
 regen_remove() {   # regen_remove <path> <class> <why>: the shared idle, open and mount checks, then removal
-  local p="$1" class="$2" why="$3" bytes
+  local p="$1" class="$2" why="$3" bytes mount
   is_idle "$p"; case "$?" in
     0) ;;
     1) log "KEEP $p: $class written within $(fmt_minutes "$IDLE_MINUTES")"; return ;;
     *) log "KEEP $p: $class activity probe failed (unknown)"; return ;;
   esac
   if is_open "$p"; then log "KEEP $p: $class held open by a process"; return; fi
-  if [ "$DOCKER_OK" != 1 ] || is_docker_mount "$p"; then log "KEEP $p: $class mounted by a container or mounts unread"; return; fi
+  if [ "$DOCKER_OK" != 1 ]; then log "KEEP $p: $class mounted by a container or mounts unread"; return; fi
+  # These entries live below bind-mounted owner roots (instance tmp and serve-gens). A
+  # mount of that enclosing root does not make every idle child a mount of its own.
+  # Keep the entry itself and any mount nested below it; let its owner-specific idle and
+  # pointer checks judge ordinary descendants.
+  while IFS= read -r mount; do
+    [ -n "$mount" ] || continue
+    case "$mount" in "$p"|"$p"/*) log "KEEP $p: $class mounted by a container"; return ;; esac
+  done <<< "$DOCKER_MOUNTS"
+  if [ "${DOCKER_IDENTITIES:-|}" != "|" ]; then
+    case "$p" in /*) ;; *) log "KEEP $p: $class Docker mount path is not absolute (fail closed)"; return ;; esac
+    local candidate_identity
+    if ! candidate_identity="$(container_path_identity "$p")"; then
+      log "KEEP $p: $class Docker mount identity unreadable ($candidate_identity)"; return
+    fi
+    case "$DOCKER_IDENTITIES" in
+      *"|$candidate_identity|"*) log "KEEP $p: $class running container mount through filesystem identity"; return ;;
+    esac
+  fi
   bytes="$(du_bytes "$p")"
   log "REMOVE $p: $why (${bytes:-unknown} bytes)"
+  if [ "$class" = seed-variant ]; then
+    # Seed generations are deliberately read-only. The service user owns its store,
+    # so restore owner write bits only after the variant has passed every unused check.
+    if ! chmod -R u+w -- "$p" 2>/dev/null; then
+      log "KEEP $p: seed variant permissions could not be made writable"; return
+    fi
+  fi
   act rm -rf -- "$p" && tally "$class ${p%/*}" "$bytes"
+}
+is_regenerable_entry_mount() {
+  local p="$1" mount identity
+  [ "$DOCKER_OK" = 1 ] || return 0
+  while IFS= read -r mount; do
+    [ -n "$mount" ] || continue
+    case "$mount" in "$p"|"$p"/*) DOCKER_PATH_REASON="running container mount"; return 0 ;; esac
+  done <<< "$DOCKER_MOUNTS"
+  [ "${DOCKER_IDENTITIES:-|}" != "|" ] || return 1
+  if ! identity="$(container_path_identity "$p")"; then
+    DOCKER_PATH_REASON="Docker mount identity unreadable: $identity (fail closed)"; return 0
+  fi
+  case "$DOCKER_IDENTITIES" in *"|$identity|"*) DOCKER_PATH_REASON="running container mount through filesystem identity"; return 0 ;; esac
+  return 1
 }
 sweep_regenerable_caches() {
   local root unit p current name
   while IFS= read -r root; do
     for unit in "$root"/governed-app-review-*; do
       [ -d "$unit" ] && [ ! -L "$unit" ] || continue
-      sweep_scratch_unit "$unit"
+      sweep_scratch_unit "$unit" regenerable-entry
     done
   done < <(expand_roots "$REVIEW_TMP_ROOTS")
   while IFS= read -r p; do
@@ -2010,7 +2049,7 @@ retire_held_scratch_unit() {
   act rm -rf -- "$p" && tally "hold-expired ${p%/*}" "$bytes"
 }
 sweep_scratch_unit() {
-  local p="$1" status entries entry repo head bundles bytes seed_reason gitdir hosted wt_root
+  local p="$1" mount_policy="${2:-all}" status entries entry repo head bundles bytes seed_reason gitdir hosted wt_root
   local IDLE_MINUTES="$SCRATCH_IDLE_MINUTES" SCRATCH_REASON=""
   # Empty when the unit holds no repository: healthy, and it still passes every check below.
   # ${a[@]+...} because Bash before 4.4 calls an empty array unbound under `set -u` (W1-T6594).
@@ -2031,7 +2070,9 @@ sweep_scratch_unit() {
   case "$seed_reason" in ""|contains*) ;; *) log "KEEP $p: $seed_reason"; return ;; esac
   if is_open "$p"; then log "KEEP $p: held open by a process"; return; fi
   if [ "$DOCKER_OK" != 1 ]; then log "KEEP $p: docker probe failed (unknown)"; return; fi
-  if is_docker_mount "$p"; then log "KEEP $p: $DOCKER_PATH_REASON"; return; fi
+  if [ "$mount_policy" = regenerable-entry ]; then
+    if is_regenerable_entry_mount "$p"; then log "KEEP $p: $DOCKER_PATH_REASON"; return; fi
+  elif is_docker_mount "$p"; then log "KEEP $p: $DOCKER_PATH_REASON"; return; fi
   if [ -n "$seed_reason" ]; then retire_held_scratch_unit "$p" seed "$seed_reason"; return; fi
   if [ -d "$p" ]; then
     bare_repository_scan "$p"; status=$?
@@ -2078,7 +2119,12 @@ sweep_scratch_unit() {
   done <<< "$bundles"
   if [ "$DRY_RUN" != 1 ]; then
     snapshot_open; snapshot_docker
-    if ! is_worktree_idle "$p" || is_open "$p" || [ "$DOCKER_OK" != 1 ] || is_docker_mount "$p" || ! lender_check "$p"; then
+    if [ "$mount_policy" = regenerable-entry ]; then
+      is_regenerable_entry_mount "$p" && { log "KEEP $p: $DOCKER_PATH_REASON"; return; }
+    elif is_docker_mount "$p"; then
+      log "KEEP $p: $DOCKER_PATH_REASON"; return
+    fi
+    if ! is_worktree_idle "$p" || is_open "$p" || [ "$DOCKER_OK" != 1 ] || ! lender_check "$p"; then
       log "KEEP $p: changed or active before remove"; return
     fi
     SCRATCH_LIVE_REPOS=()
@@ -2170,19 +2216,22 @@ sweep_state_parent() {
 # and one nested in an ad-hoc checkout's tmp is never reclaimed by a later run of the same repo.
 # Returns 0 when nothing holds the scratch; otherwise 1 with LOCK_REASON saying why.
 coverage_lock_free() {
-  local target="${1%/}" lock holder pid host scratch
+  local target="${1%/}" lock holder pid host scratch lock_name named
   LOCK_REASON=""
   for lock in "$COVERAGE_LOCK_DIR"/rmd-c-*.lock "$COVERAGE_LOCK_DIR/${target##*/}.lock"; do
     [ -e "$lock" ] || [ -L "$lock" ] || continue
+    lock_name="${lock##*/}"
+    named=0
+    [ "$lock_name" = "${target##*/}.lock" ] && named=1
     holder="$lock/holder.json"
     if [ -L "$lock" ] || [ ! -f "$holder" ]; then
-      case "${lock##*/}" in "${target##*/}.lock") LOCK_REASON="its lock $lock is present with no holder record"; return 1 ;; esac
+      if [ "$named" = 1 ]; then LOCK_REASON="its lock $lock is present with no holder record"; return 1; fi
       continue
     fi
     scratch="$(sed -n 's/.*"scratch":"\([^"]*\)".*/\1/p' "$holder" 2>/dev/null | head -n 1)"
     # The coverage gate hashes the checkout into its lock filename. Its holder record, not
     # the cache basename, identifies the scratch tree that the lock protects.
-    case "$scratch/" in "$target/"*|"$target"/*) ;; *) continue ;; esac
+    case "$scratch/" in "$target/"*|"$target"/*) ;; *) [ "$named" = 1 ] || continue ;; esac
     pid="$(sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p' "$holder" 2>/dev/null | head -n 1)"
     host="$(sed -n 's/.*"host":"\([^"]*\)".*/\1/p' "$holder" 2>/dev/null | head -n 1)"
     if [ -z "$pid" ] || [ -z "$host" ]; then LOCK_REASON="its lock $lock has an unattributed holder"; return 1; fi
