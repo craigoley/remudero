@@ -5055,6 +5055,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           });
           if ("deferred" in moved) {
             log("sweep.fix.head_moved_deferred", { ...heads, reason: moved.deferred });
+            control?.onHeadMovedDeferred?.();
             return false;
           }
           log("sweep.fix.head_adopted", heads);
@@ -21928,7 +21929,11 @@ export type DetachedActionKind = "fix-dispatch" | "retro" | "auto-triage" | "ci-
   | "light-pass-action" | "plan-task-move";
 export type DetachedFixPhase = "admission" | "worker" | "ci-wait";
 export type DetachedFixPhaseObserver = (phase: DetachedFixPhase, wait?: { sinceMs: number; attempts: number }) => void;
-export interface DetachedFixControl { signal: AbortSignal; admissionSinceMs?: number; onBranchClaim?: () => void }
+export interface DetachedFixControl {
+  signal: AbortSignal; admissionSinceMs?: number; onBranchClaim?: () => void;
+  /** W1-T15005: told when the dispatch defers on a moved head, the one other `false` answer beside a review yield. */
+  onHeadMovedDeferred?: () => void;
+}
 interface DetachedFixClaim {
   fixKey: string; release: () => void; abandon: AbortController; control: DetachedFixControl;
   run: <T>(fn: () => T | Promise<T>) => Promise<T>;
@@ -30469,18 +30474,20 @@ async function runSweepPinned(
                     paths: (pr.mergeConflict?.files ?? []).map((f) => f.path),
                     ...(ownedRound.ownership ? { ownership: ownedRound.ownership } : {}) });
                 };
+                let headMoved = false;
                 let outcome: Awaited<ReturnType<typeof deps.dispatchFix>>;
                 try {
-                  outcome = await deps.dispatchFix(pr, decided, onPhase,
-                    { ...(control ?? conflictedFixClaim.control), onBranchClaim: recordRound });
+                  outcome = await deps.dispatchFix(pr, decided, onPhase, { ...(control ?? conflictedFixClaim.control),
+                    onBranchClaim: recordRound, onHeadMovedDeferred: () => { headMoved = true; } });
                 } catch (error) {
                   if (!recorded) recordRound();
                   throw error;
                 }
-                // W1-T15005: a round dispatchFix answers `false` for never started: it yielded to a live review before its
-                // branch claim (or deferred on a moved head), and records nothing. Every other outcome, a decline or a throw
-                // before the claim included, is the round origin/main recorded before dispatching, so the judge still sees it.
-                if (!recorded && outcome !== false) recordRound();
+                // W1-T15005: only a round that yielded to a live review before its branch claim records nothing; dispatchFix
+                // answers `false` for it. Every other outcome, a decline or throw before the claim included, is the round
+                // origin/main recorded before dispatching, so the judge still sees it. The moved-head deferral answers `false`
+                // too, and says so through onHeadMovedDeferred as it writes its sweep.fix.head_moved_deferred row.
+                if (!recorded && (outcome !== false || headMoved)) recordRound();
                 // A session branch is commented on only once the round's merge commit landed (the push's own row).
                 const landed = ownedRound.kind === "session"
                   ? readLedger(deps.ledgerPath).findLast((row) => row.step === OWNED_SESSION_PUSH_STEP &&

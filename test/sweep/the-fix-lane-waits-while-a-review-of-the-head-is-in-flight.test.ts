@@ -1244,3 +1244,53 @@ test("W1-T15005 criterion 2: a CodeQL fix deferred by a live review dispatches o
       `${where}: THE CLAIM: once the review posts, the CodeQL repair dispatches as today: one round`);
   }
 });
+
+test("W1-T15005 criterion 3: an owned conflicted head whose dispatch defers on a moved head, with no review, records its round as today", async (t) => {
+  // OBSERVED 2026-11-29 (coordinator review of b91fecb2fb): dispatchFix answers `false` both for a round that yielded to
+  // a live review and for the moved-head deferral (sweep.fix.head_moved_deferred). Skipping the round record on every
+  // `false` dropped the moved-head round, which origin/main records before it dispatches, with no review in flight.
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15005-owned-moved-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const prUrl = "https://github.com/example/fixture/pull/15008";
+  const pr = { prNumber: 15008, prUrl, headRefName: "review-replay-garden-1795700000002", headSha: HEAD, mergeState: "dirty",
+    mergeableState: "dirty", checksState: "none", reviewState: "none", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
+    lastActivityAt: new Date().toISOString(), createdAt: new Date().toISOString(),
+    mergeConflict: { files: [{ path: "test/fixtures/review-replay/sample.ndjson", oursDeleted: 1, theirsDeleted: 1 }], oursLog: "h", theirsLog: "m" },
+  } as unknown as OpenPrView;
+  for (const detached of [false, true]) {
+    const where = detached ? "detached" : "in process";
+    const ledgerPath = join(root, `moved-${detached}.ndjson`);
+    writeFileSync(ledgerPath, "");
+    const append = (row: Record<string, unknown>) => {
+      appendFileSync(ledgerPath, `${JSON.stringify({ ts: new Date().toISOString(), ...row })}\n`);
+    };
+    let dispatched = 0;
+    const deps = {
+      ledgerPath, runId: "owned-conflict-moved-t15005", detachFixWait: detached,
+      readLedger: () => readLedgerLines(ledgerPath), appendLine: (_p: string, row: Record<string, unknown>) => append(row),
+      log: (step: string, extra?: Record<string, unknown>) => append({ run_id: "owned-conflict-moved-t15005", step, ...extra }),
+      arm: () => assert.fail("a dirty PR cannot arm"), close: () => assert.fail("a dirty PR is not closed"), escalate: () => {},
+      readMainTip: () => "b".repeat(40),
+      // buildSweepEffects' moved-head deferral: its row (the CLI sink appends it to the live ledger), the control's
+      // onHeadMovedDeferred it calls with that row, then `false`.
+      dispatchFix: (_pr: OpenPrView, _evidence: FixDispatchEvidence, _phase: sweep.DetachedFixPhaseObserver,
+        control?: sweep.DetachedFixControl) => {
+        dispatched++;
+        append({ run_id: "owned-conflict-moved-t15005", task_id: "SWEEP", step: "sweep.fix.head_moved_deferred", lane: "sweep",
+          pr_number: 15008, from_head: HEAD, to_head: OTHER, reason: "the moved head's checks are still pending" });
+        control?.onHeadMovedDeferred?.();
+        return false;
+      },
+      fixProgressJudge: async () => ({ verdict: "continue", reason: "another round may resolve it" }),
+      claimFixAdmission: () => ({ admitted: true }), readActiveWorkerCount: () => 0,
+      readFixPressure: () => ({ availableMib: 8192, floorMib: 1024 }),
+      readPlanRepairFacts: () => ({ authorLogin: "remudero-fleet[bot]", headRepoFork: false }),
+      regenerateConflict: async () => ({ outcome: "fell-through", paths: [], reason: "no deterministic tier in this fixture" }),
+      postConflictComment: () => {},
+    } as unknown as sweep.SweepDeps;
+    await withLiveWritesAllowed(async () => { await sweep.runSweep([{ ...pr }], deps); await sweep.drainDetachedSweepActions(); });
+    const rounds = readLedgerLines(ledgerPath).filter((row) => row.step === sweep.OWNED_CONFLICT_ROUND_STEP && row.round === "worker");
+    assert.equal(dispatched, 1, `${where}: positive control: the owned conflicted head is dispatched`);
+    assert.equal(rounds.length, 1, `${where}: THE CLAIM: the moved-head deferral with no review in flight records its round, as today`);
+  }
+});
