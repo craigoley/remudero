@@ -149,6 +149,29 @@ test("W1-T15286 criterion 2: the sweep continues the recorded round when that he
   assert.deepEqual(red.counts(), { spawns: 1, pushes: 1, polls: 0, reviews: 0 });
 });
 
+test("a resumed child reports an unstarted round when its checked-out head does not match", async (t) => {
+  const f = fixture(t);
+  await f.handOff();
+  const row = f.rows.find(entry => entry.step === "fix.ci_wait_handoff");
+  assert.ok(row);
+  const handoff = row.handoff as sweep.FixCiWaitHandoff;
+  const pr = f.view(f.pushedHead, "green");
+  const envelope = sweep.buildFixDispatchEnvelope(pr, {
+    unmetCriteria: [], resumeCi: { handoff, state: "green" },
+  }, { fixKey: `${taskId}@${f.pushedHead}`, decidedAtMs: Date.now() });
+  await assert.rejects(sweep.runFixDispatchChild({ envelope }, {
+    readLivePr: async () => ({ state: "OPEN", headSha: f.pushedHead }),
+    readTask: () => ({ found: true, retired: false, merged: false }), hold: () => undefined,
+    log: f.log, claimFixAdmission: () => ({ admitted: true }),
+    dispatcher: () => ({
+      dispatchFix: async () => ({ roundNotRun: true, reason: "CI handoff checkout does not contain the handed-off head" }),
+    }),
+  }), /fix dispatch refused: no fix round ran: CI handoff checkout does not contain the handed-off head/);
+  assert.equal(f.rows.some(entry => entry.step === "fix.live_round_resumed"), false);
+  await f.pass(pr, "retry");
+  assert.equal(f.counts().reviews, 1);
+});
+
 test("a settled handoff waits for host admission before it detaches", async (t) => {
   const f = fixture(t);
   await f.handOff();

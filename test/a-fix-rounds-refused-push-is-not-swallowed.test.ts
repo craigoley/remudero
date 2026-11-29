@@ -21,7 +21,7 @@ import type { ProbeExecResult as IsolationProbeExecResult } from "#src/lib/isola
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import type { Plan } from "#src/lib/plan.js";
 import type { GitHub } from "#src/lib/status.js";
-import { DEFAULT_SWEEP_POLICY } from "#src/lib/sweep.js";
+import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { SpawnWorkerArgs, WorkerResult, spawnWorker } from "#src/lib/worker.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -356,6 +356,7 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
     const ledgerPath = join(fx.root, "state", "ledger.ndjson");
     const handedOff = { headSha, priorHeadSha: "previous123", roundId: "hosted-round", strikes: 1, retriggers: 0, mode: "ci-log" };
     let liveHead = headSha;
+    let checkoutHead = "birth123";
     let mergeable = true;
     let corruptArchive = false;
     let securityState = "PENDING";
@@ -424,7 +425,7 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
       resolveTaskContractAtHeadImpl: () => ({ criteria: [] }),
       fixBranchClaimKeyImpl: () => "claim-key",
       createFixRungWorktreeImpl: () => undefined,
-      captureWorktreeSnapshotImpl: () => ({ headSha: "birth123" }),
+      captureWorktreeSnapshotImpl: () => ({ headSha: checkoutHead }),
       buildFixRungDispatchArgsImpl: () => ({}),
       openTaskIdsFromPlanImpl: () => new Set(["W1-T2890"]),
       runFixRungImpl: async (args: { resumeCi?: unknown; deps: {
@@ -464,10 +465,17 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
     assert.deepEqual(surfaced.refusal?.censuses, ["clock-signature"]);
     assert.deepEqual(fx.hookLog().map((l) => l.split(" ")[0]), ["refused"], "through the hook, never around it");
 
-    const resume = () => withLiveWritesAllowed(() => effects.dispatchFix!({
-      prNumber: 2890, prUrl, headSha, taskId: task.id, priorStrikes: 1, mergeState: "clean",
-      checksState: "red", unmetCriteria: [],
-    } as never, { unmetCriteria: [], resumeCi: { handoff: handedOff, state: "red" } }));
+    const view: OpenPrView = {
+      prNumber: 2890, prUrl, headSha, headRefName: "run-W1-T2890-1789022939729", taskId: task.id,
+      priorStrikes: 1, mergeState: "clean", checksState: "red", unmetCriteria: [], reviewState: "none",
+      lastActivityAt: new Date().toISOString(), autoMergeArmed: false,
+    };
+    const resume = () => withLiveWritesAllowed(() =>
+      effects.dispatchFix!(view, { unmetCriteria: [], resumeCi: { handoff: handedOff, state: "red" } }));
+    const runProductionSweep = (pr: OpenPrView) => withLiveWritesAllowed(() => runSweep([pr], {
+      runId: "sweep-resume-test", ledgerPath, dispatchFix: effects.dispatchFix,
+      arm: () => {}, close: () => {}, escalate: () => {}, appendLine: appendLedger,
+    }));
     const handoffRow = { step: "fix.ci_wait_handoff", run_id: "fixture-child", task_id: task.id,
       pr_number: 2890, pr_url: prUrl, head_sha: headSha, handoff: handedOff, ts: new Date().toISOString() };
     const compressedHandoff = gzipSync(JSON.stringify(handoffRow) + "\n");
@@ -478,6 +486,8 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
     mergeable = false;
     assert.match(JSON.stringify(await resume()), /head is now conflicted/);
     mergeable = true;
+    assert.match(JSON.stringify(await resume()), /checkout does not contain the handed-off head/);
+    checkoutHead = headSha;
     assert.match(JSON.stringify(await resume()), /handoff checks changed/);
     assert.equal(resumed, 0);
     securityState = "SUCCESS";
@@ -485,7 +495,10 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
     assert.match(JSON.stringify(await resume()), /CI handoff history could not be read/);
     corruptArchive = false;
     writeFileSync(archive, compressedHandoff);
-    await resume();
+    await runProductionSweep({ ...view, headSha: "another-head", checksState: "green" });
+    assert.equal(resumed, 0);
+    const pass = await runProductionSweep(view);
+    assert.equal(pass.actions.find(action => action.prNumber === view.prNumber)?.acted, true);
     assert.equal(resumed, 1);
     assert.match(JSON.stringify(await resume()), /already consumed or replaced/);
     assert.equal(resumed, 1);

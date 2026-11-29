@@ -5919,6 +5919,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           if (live?.state !== "open" || live.head?.sha !== pr.headSha)
             return { roundNotRun: true, reason: "CI handoff head is no longer current" };
           if (live.mergeable === false) return { roundNotRun: true, reason: "CI handoff head is now conflicted" };
+          if (birthWorktreeSnapshot.headSha !== resumeCi.handoff.headSha)
+            return { roundNotRun: true, reason: "CI handoff checkout does not contain the handed-off head" };
           const [rollup, protection] = await Promise.all([
             readCiGateRollup(pr, args => readJsonImpl(args, { fresh: true })),
             readPrBaseRequiredChecks(pr, live.base),
@@ -23147,7 +23149,8 @@ async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefi
       },
       { signal: new AbortController().signal, admissionSinceMs: envelope.admissionSinceMs, handOffCiWait: true },
     );
-    const declined = fixClaimDeclinedReason(outcome);
+    const declined = fixClaimDeclinedReason(outcome) ??
+      (envelope.evidence.resumeCi === undefined ? undefined : fixRoundNotRunReason(outcome));
     if (declined !== undefined) throw new Error(`fix dispatch refused: ${declined}`);
   } finally {
     try {
