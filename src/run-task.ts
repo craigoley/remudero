@@ -413,7 +413,7 @@ import { loadTestManifestProbe, refreshTestManifestProposalAsync, testGardenSpec
 import { exportGardenSpec } from "./lib/export-gardener.js";
 import { CI_FRICTION_HALF_LIFE_MS, ciFrictionCauseKey, ciFrictionRoundMatchesCause, ciFrictionRoundsFromLedger, ciFailureLedgerEntry, ciFrictionGardenSpec, readCiFrictionHandFixes, readCiFrictionLedgerRecords, readGateFireRateReport, gitCiFrictionOwnerSearch, readCiFrictionPlanState, readCiFrictionPlanTimeline, renderCiFrictionReplay, replayCiFriction, type CiFrictionGardenSources, type CiFrictionGit } from "./lib/ci-friction-gardener.js";
 import { flowGardenSpec } from "./lib/flow-remedy-gardener.js";
-import { fixLaneGardenSpec } from "./lib/fix-lane-gardener.js";
+import { FIX_LANE_WINDOW_MS, fixLaneGardenSpec, readOperatorInterventions, type FixLaneSources, type InterventionRead } from "./lib/fix-lane-gardener.js";
 import { conflictedFilePaths, hotFileGardenSpec, readMainHistory, type HotFileGardenSources } from "./lib/hot-file-gardener.js";
 import {
   gardenFamilyRecord, ledgerCorpusSpan, machineJudgeFoundWork, machineJudgeInputsAsync, machineJudgePlanSource, mechanicalDecisions, operatorRulingTimes, readOperatorReleaseRecords,
@@ -29390,6 +29390,62 @@ const TASK_FILES_ONLY_GARDENS: ReadonlySet<GardenName> = new Set(["ci-friction",
 /** One pass of one garden; it logs its own failure under the garden's own step name and never throws. */
 export type RegisteredGardenPass = (() => void | Promise<void>) & { due?: () => boolean | Promise<boolean> };
 
+type FixLanePrOpenings = { ok: true; times: ReadonlyMap<number, number> } | { ok: false; reason: string };
+
+export async function readFixLanePrOpenings(
+  { owner, repo }: Pick<FixLaneSources, "owner" | "repo">,
+  sinceMs: number,
+  fetch: (args: string[]) => Promise<unknown> = ghJsonAsync,
+): Promise<FixLanePrOpenings> {
+  const times = new Map<number, number>();
+  let cursor: string | null = null;
+  try {
+    for (;;) {
+      const query = `query { repository(owner:${JSON.stringify(owner)}, name:${JSON.stringify(repo)}) {
+        pullRequests(first:100, after:${JSON.stringify(cursor)}, orderBy:{field:CREATED_AT, direction:DESC}) {
+          nodes { number createdAt }
+          pageInfo { hasNextPage endCursor }
+        }
+      } }`;
+      const response = await fetch(["api", "graphql", "-f", `query=${query}`]) as {
+        data?: { repository?: { pullRequests?: {
+          nodes?: Array<{ number?: number; createdAt?: unknown } | null>;
+          pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+        } } }; errors?: unknown[];
+      } | null;
+      if (response?.errors?.length) return { ok: false, reason: "fix-lane PR opening times returned GraphQL errors" };
+      const page = response?.data?.repository?.pullRequests;
+      if (page === undefined) return { ok: false, reason: "fix-lane PR opening times missing from GraphQL response" };
+      if (!Array.isArray(page.nodes)) return { ok: false, reason: "fix-lane PR opening times returned no node list" };
+      for (const row of page.nodes) {
+        const createdAt = row?.createdAt;
+        const ms = typeof createdAt === "string" ? Date.parse(createdAt) : NaN;
+        if (typeof row?.number !== "number" || !Number.isFinite(ms)) return { ok: false, reason: "fix-lane PR opening time unreadable" };
+        if (ms < sinceMs) return { ok: true, times };
+        times.set(row.number, ms);
+      }
+      if (page.pageInfo?.hasNextPage === false) return { ok: true, times };
+      const next = page.pageInfo?.endCursor;
+      if (page.pageInfo?.hasNextPage !== true || !next || next === cursor) return { ok: false, reason: "fix-lane PR opening times pagination incomplete" };
+      cursor = next;
+    }
+  } catch (error) {
+    return { ok: false, reason: `fix-lane PR opening times unreadable: ${String(error)}` };
+  }
+}
+
+// The opening-time scan covers the entire intervention window. Any older PR was already open
+// when a candidate in that window was committed, so it does not need a date lookup.
+export function filterFixLaneInterventions(result: InterventionRead, openings: FixLanePrOpenings): InterventionRead {
+  if (!result.ok) return result;
+  if (!openings.ok) return openings;
+  return { ok: true, interventions: result.interventions.filter(i => {
+    if (i.kind !== "push" && i.kind !== "update-branch") return true;
+    const openedAt = openings.times.get(i.pr);
+    return openedAt === undefined || Date.parse(i.at) >= openedAt;
+  }) };
+}
+
 /** W1-T8864: the issue-revalidation garden's ports that live here: the plan, the reconciler's referent
  *  derivation over the garden's own issue list, and the judge on the escalation judge's mount. Each loads
  *  on first use, never at build time. `seams` stand in for the plan, the reconciler's GitHub reads and the
@@ -29695,10 +29751,27 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     // are clustered and priced once a UTC day; the top class is drafted as ONE remedy through the flow ladder.
     case "fix-lane": {
       const d = deps("fix-lane", raiseDuplicate);
-      return gardenPass(fixLaneGardenSpec(d, {
+      const sources: FixLaneSources = {
         owner, repo, mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
         escalate: sreOperatorEscalation({ owner, repo, ledgerPath: join(stateDir, LEDGER_FILENAME), log, operatorLogins: config.operatorGithubLogins }),
-      }), d);
+      };
+      const due = gardenPass(fixLaneGardenSpec(d, sources), d).due!;
+      return withDue(async () => {
+        let openings: FixLanePrOpenings | undefined;
+        const spec = fixLaneGardenSpec(d, {
+          ...sources,
+          interventions: (prs, sinceMs, records) => {
+            const read = readOperatorInterventions(sources, prs, sinceMs, records);
+            return openings === undefined ? read : filterFixLaneInterventions(read, openings);
+          },
+        });
+        const inventoryAsync = spec.inventoryAsync!;
+        spec.inventoryAsync = async () => {
+          openings = await readFixLanePrOpenings(sources, (d.clock ?? systemClock).now() - FIX_LANE_WINDOW_MS);
+          return inventoryAsync();
+        };
+        await gardenPass(spec, d)();
+      }, due);
     }
     // W1-T4439: aggregate complete coverage-shard shadow records before W1-T4406
     // may narrow CI. A real miss opens a parked task naming the observed edge.
