@@ -95,6 +95,9 @@ test("W1-T14167 criterion 2: the FIX_OUTCOME lines and the REFUSED grammar are u
     "FIX_OUTCOME: FLAKE — rerun the failing jobs once on this head; only green CI refunds the strike.",
     "FIX_OUTCOME: NEEDS_SCOPE <path>[,<path>...] — name repo-relative paths with no ..; non-test paths go to scope escalation. " +
       "NEEDS_SCOPE is for a red this PR's diff causes: a red in a file the diff does not touch or reach, which passes at main, is FLAKE, and the harness reruns it as one either way. " +
+      // W1-T15206 deliberately adds the out-of-scope producer case to the shared NEEDS_SCOPE line.
+      "If a review finding names a production producer outside the declared scope, report NEEDS_SCOPE with that producer's path. " +
+      "Reproduce through inputs the production caller can supply. " +
       "Leave those out-of-scope edits saved (uncommitted) in the worktree when you report — never revert them: the scope amendment admits only paths this round actually changed.",
     "FIX_OUTCOME: NEEDS_DESIGN <reason> — name the design blocker in at most 500 characters; no second round runs on this head.",
     "If the blocker is that an acceptance criterion cannot be met as written, put this block above the FIX_OUTCOME line, one line per criterion:",
