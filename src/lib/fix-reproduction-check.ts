@@ -32,16 +32,17 @@ interface ReproductionCriterion {
 export type ReadTestFile = (file: string) => string | undefined | Promise<string | undefined>;
 
 // A node:test declaration with a literal title: test("…"), it('…'), describe(`…`), t.test("…").
-const TEST_DECLARATION_RE = /\b(?:test|it|describe|suite)(?:\.(?:only|skip|todo))?\s*\(\s*(?:(["'])((?:\\.|(?!\1)[^\\\n])*)\1|`((?:\\.|[^`\\])*)`)/g;
+// Not global, so the export carries no lastIndex state; declaredTestTitles scans with a global copy.
+export const TEST_DECLARATION_RE = /\b(?:test|it|describe|suite)(?:\.(?:only|skip|todo))?\s*\(\s*(?:(["'])((?:\\.|(?!\1)[^\\\n])*)\1|`((?:\\.|[^`\\])*)`)/;
 // A grep pattern written as the head of a declaration: `test("T"`, `it('T`, or a bare quoted `"T"`.
-const DECLARATION_PATTERN_RE = /^(?:(?:test|it|describe|suite)(?:\.(?:only|skip|todo))?\s*\(\s*)?(["'`])(.*?)\1?$/s;
+export const DECLARATION_PATTERN_RE = /^(?:(?:test|it|describe|suite)(?:\.(?:only|skip|todo))?\s*\(\s*)?(["'`])(.*?)\1?$/s;
 
 /** The titles a test file declares, as node --test reports them. A template title yields its static chunks,
  *  since only those appear verbatim in the rendered name. Comment lines declare nothing. */
 export function declaredTestTitles(text: string): string[] {
   const code = text.split("\n").filter((line) => !/^\s*(\/\/|\/\*|\*)/.test(line)).join("\n");
   const titles: string[] = [];
-  for (const match of code.matchAll(TEST_DECLARATION_RE)) {
+  for (const match of code.matchAll(new RegExp(TEST_DECLARATION_RE.source, "g"))) {
     if (match[2] !== undefined) titles.push(match[2].replace(/\\(.)/g, "$1"));
     else titles.push(...match[3]!.split(/\$\{[^}]*\}/).map((chunk) => chunk.replace(/\\(.)/g, "$1")));
   }

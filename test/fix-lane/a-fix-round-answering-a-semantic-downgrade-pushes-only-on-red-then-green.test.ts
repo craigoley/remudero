@@ -6,7 +6,10 @@ import { test, type TestContext } from "node:test";
 import { runFixRung, workerAcceptanceProofSpawner } from "#src/cli/commands/fix.js";
 import { buildBaseProofDirAsync, releaseBaseProofDir, type BaseProofDir } from "#src/lib/check-proof.js";
 import type { Config } from "#src/lib/config.js";
-import { decideFixReproduction, reproductionCriteria, reproductionLeg } from "#src/lib/fix-reproduction-check.js";
+import {
+  DECLARATION_PATTERN_RE, decideFixReproduction, declaredTestTitles, grepPatternTitle, reproductionCriteria,
+  reproductionLeg, TEST_DECLARATION_RE,
+} from "#src/lib/fix-reproduction-check.js";
 import { parseWhitelistedProof, resolveNameFilteredCandidates, type CriterionVerdict } from "#src/lib/review.js";
 import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -65,6 +68,19 @@ test("W1-T15206 criterion 1: selects runnable visible proofs and emits only a ho
   const unreadable = await reproductionCriteria([CRITERION], [CRITERION],
     (title) => resolveNameFilteredCandidates(repo.dir, title), () => undefined);
   assert.deepEqual([unreadable.selected, unreadable.noRunnableProof], [[], [1]]);
+  // Both validators directly: a non-literal title or a bare call declares nothing; a literal title is read.
+  assert.equal(TEST_DECLARATION_RE.exec("test(name, () => {});"), null);
+  assert.equal(TEST_DECLARATION_RE.test('const rows = readFileSync("a.txt");'), false);
+  assert.equal(TEST_DECLARATION_RE.exec(`test("${TITLE}", () => {});`)?.[2], TITLE);
+  assert.equal(TEST_DECLARATION_RE.test("it.only(`a templated case`, () => {});"), true);
+  assert.equal(DECLARATION_PATTERN_RE.exec("readFileSync"), null);
+  assert.equal(DECLARATION_PATTERN_RE.test("test(name"), false);
+  assert.equal(DECLARATION_PATTERN_RE.exec(`test("${TITLE}"`)?.[2], TITLE);
+  assert.equal(DECLARATION_PATTERN_RE.exec("it('a nested case")?.[2], "a nested case");
+  assert.deepEqual(declaredTestTitles([
+    "test(name, () => {});", `test("${TITLE}", () => {});`, `test("${TITLE}", () => {});`,
+  ].join("\n")), [TITLE, TITLE]);
+  assert.equal(grepPatternTitle("readFileSync"), "readFileSync");
 });
 
 test("W1-T15206 criterion 2: a reviewed pass blocks a push and a throw stays unknown", async () => {
