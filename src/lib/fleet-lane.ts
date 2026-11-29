@@ -477,7 +477,9 @@ function* settleHandoffs(deps: FleetLaneDeps<number | Promise<number>>, store: D
     const outcome = mine.find((r) => HANDOFF_OUTCOME_STEPS.has(String(r.step)));
     if (outcome) {
       const refused = REFUSAL_OUTCOME_STEPS.has(String(outcome.step))
-        ? { refused: { count: (entry.refused?.count ?? 0) + 1, ...(entry.draft ? { draft: entry.draft } : {}) } }
+        // A refusal of another draft than the last one refused starts the count again.
+        ? { refused: { count: (entry.refused !== undefined && entry.refused.draft === entry.draft ? entry.refused.count : 0) + 1,
+          ...(entry.draft ? { draft: entry.draft } : {}) } }
         : outcome.step === "ratify.approved" || !entry.refused ? {} : { refused: entry.refused };
       store[id] = { decision: entry.decision, ts: entry.ts, ...(entry.draft ? { draft: entry.draft } : {}), ...refused };
       changed = true;
@@ -496,7 +498,9 @@ function* settleHandoffs(deps: FleetLaneDeps<number | Promise<number>>, store: D
     const fate = exited ?? started ?? {};
     const sha = typeof fate.sha === "string" ? fate.sha : undefined;
     const count = sha !== undefined && entry.unrecorded?.sha === sha ? entry.unrecorded.count + 1 : 1;
-    store[id] = { decision: entry.decision, ts: entry.ts, unrecorded: { ...(sha ? { sha } : {}), count } };
+    // The approve never decided, so a refusal it would have answered stays remembered with its draft.
+    store[id] = { decision: entry.decision, ts: entry.ts, ...(entry.draft ? { draft: entry.draft } : {}),
+      ...(entry.refused ? { refused: entry.refused } : {}), unrecorded: { ...(sha ? { sha } : {}), count } };
     appendPanelLedger(deps.ledgerPath, "fleet_lane.approve_unrecorded", id, ORIGIN, {
       code: exited ? exited.code ?? null : null, signal: exited?.signal ?? null, log: fate.log ?? null, sha: sha ?? null, count,
     });
@@ -670,7 +674,7 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
   const decidedIds = new Set(
     Object.entries(store).filter(([id, d]) => {
       if (d.decision === "merge" || (withinDay(d.ts) && !released.has(id) && !staleDecision(id, d.ts))) return true;
-      if (!heldRefused(id, d)) return false;
+      if (released.has(id) || !heldRefused(id, d)) return false; // a hand-off that left no outcome retries at once
       heldForRefusal.add(id);
       return true;
     }).map(([id]) => id),

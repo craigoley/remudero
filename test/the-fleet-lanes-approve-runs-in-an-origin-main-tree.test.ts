@@ -503,6 +503,36 @@ test("2026-11-29: a finding the approve step refused waits a day, then two, and 
   assert.deepEqual([refusedHoldMs(1), refusedHoldMs(3), refusedHoldMs(9)], [DAY, 4 * DAY, 16 * DAY], "the wait doubles to at most 16 days");
 });
 
+test("2026-11-29: a retry that leaves no outcome keeps the refusal, and a changed draft's refusals count from one", () => {
+  const MIN = 60_000, DAY = 24 * 60 * MIN;
+  const t0 = Date.now() - 20 * DAY;
+  const lane = laneState([ID]);
+  const at = (ms: number) => lane.deps({ clock: fixedClock(t0 + ms) });
+  const row = (ms: number, step: string, extra: Record<string, unknown> = {}) =>
+    writeFileSync(lane.ledgerPath, JSON.stringify({ ts: new Date(t0 + ms).toISOString(), run_id: "R", task_id: ID, step, ...extra }) + "\n", { flag: "a" });
+  const store = () => readFleetLaneStore(lane.stateDir)[ID]!;
+
+  assert.deepEqual(triageFleetLane(at(0)).filed, [ID]);
+  const filedDraft = store().draft;
+  row(MIN, "ratify.approve_refused", { reason: "a duplicate of an existing task" });
+  triageFleetLane(at(2 * MIN));
+  assert.deepEqual(triageFleetLane(at(DAY + MIN)).filed, [ID], "the retry after the day");
+  row(DAY + 2 * MIN, "ratify.cli_exited", { verb: "approve", code: 1, signal: null, sha: SHA_A, log: "approve-x.log" });
+  assert.deepEqual(triageFleetLane(at(DAY + 3 * MIN)).filed, [ID], "a retry that left no outcome is offered again at once");
+  assert.deepEqual(store().refused, { count: 1, draft: filedDraft }, "and keeps the refusal it has not yet answered");
+  row(DAY + 4 * MIN, "ratify.approve_refused", { reason: "a duplicate of an existing task" });
+  triageFleetLane(at(DAY + 5 * MIN));
+  assert.deepEqual(store().refused, { count: 2, draft: filedDraft }, "so the next refusal of that draft is its second");
+  assert.deepEqual(triageFleetLane(at(2 * DAY + 4 * MIN)).filed, [], "and waits two days");
+
+  writeFileSync(join(lane.stateDir, "inbox-drafts.json"), JSON.stringify({ [ID]: { proposalId: ID, fragmentYaml: "- id: NEW-1", stampLine: "", anchorFingerprint: "" } }));
+  assert.deepEqual(triageFleetLane(at(2 * DAY + 5 * MIN)).filed, [ID], "a changed draft waits only the ordinary day");
+  row(2 * DAY + 6 * MIN, "ratify.approve_refused", { reason: "a duplicate of an existing task" });
+  triageFleetLane(at(2 * DAY + 7 * MIN));
+  assert.equal(store().refused!.count, 1, "the changed draft's first refusal is counted as its first");
+  assert.notEqual(store().refused!.draft, filedDraft);
+});
+
 test("2026-11-29: a finding never refused is filed before a refused one whose wait has passed", () => {
   const refused = "adoption:symbol-no-caller:src/lib/a.ts:x";
   const fresh = "adoption:symbol-no-caller:src/lib/b.ts:y";
