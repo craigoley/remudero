@@ -362,6 +362,33 @@ test("W1-T15005 criterion 1: a fix round waits while a review of the current hea
 });
 
 test("W1-T15005 criterion 3: a PR with no review in flight dispatches as today", async (t) => {
+  const cases: Array<[string, Row[], Partial<OpenPrView>]> = [
+    ["no review at all", [], { reviewState: "none" }],
+    ["a review of another head", [claim("review-PR15005-1", OTHER)], {}],
+    ["a review of another PR", [{ ...claim("review-PR15005-1"), pr_url: "https://github.com/o/fixture/pull/1" }], {}],
+    ["a red verdict on the head", [claim("review-PR15005-1"), settled("review-PR15005-1")], { reviewState: "failure" }],
+    ["a pending hold the run already posted", [claim("review-PR15005-1"), { ...settled("review-PR15005-1"), state: "pending" }], {}],
+  ];
+  for (const [why, ledger, view] of cases) {
+    const d = dispatcher(t, ledger, view);
+    await d.dispatch();
+    assert.equal(deferrals(d.rows).length, 0, `THE CLAIM: ${why} defers nothing`);
+    assert.equal(d.seen.claimKeys, 1, `${why}: the round takes its branch claim exactly as today`);
+  }
+  // A claim THIS process wrote whose review is no longer running (no key in the mutex): its own pid is alive by
+  // definition, so it is never judged by pid, and the round dispatches.
+  const own = { owner_pid: process.pid, owner_started_at: new Date(Date.now() - 60_000).toISOString(), host: hostname() };
+  for (const [why, ledger, view] of [["an own-process claim no longer running", [claim("review-PR15005-1", HEAD, own)], {}]] as typeof cases) {
+    const d = dispatcher(t, ledger, view, false);
+    await d.dispatch();
+    assert.equal(deferrals(d.rows).length, 0, `THE CLAIM: ${why} defers nothing`);
+    assert.equal(d.seen.claimKeys, 1, `${why}: the round takes its branch claim exactly as today`);
+  }
+  assert.equal(sweep.reviewInFlightOnHead({ prNumber: 15005, headSha: HEAD, prUrl: PR_URL, taskId: TASK, reviewState: "success" }, [claim("r")]), undefined,
+    "a non-pending head never waits, whatever the ledger holds");
+});
+
+test("W1-T15005 criterion 3: a CodeQL repair declined on a held branch claim, then a review of the head, leaves the ordinary fix lane as today", async (t) => {
   const view: Partial<OpenPrView> = { checksState: "green", reviewState: "success", mergeable: true,
     mergeableState: "blocked", autoMergeArmed: true };
   const scannerBlocker = { kind: "codeql-singleton", headSha: HEAD, mergeCommitSha: "b".repeat(40),
