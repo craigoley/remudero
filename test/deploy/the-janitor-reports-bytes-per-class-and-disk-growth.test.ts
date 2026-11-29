@@ -1,0 +1,78 @@
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+
+import { fixture, run, scratchDir } from "#test/helpers/host-cleanup-fixture.js";
+
+function setup() {
+  const fx = fixture();
+  const sample = join(fx.root, "disk-usage.tsv");
+  const df = fx.env.RMD_CLEANUP_DF!;
+  writeFileSync(df, [
+    "#!/bin/bash",
+    "printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on'",
+    "printf '/dev/fake 1000000 %s %s 50%% /\\n' \"\$FAKE_USED\" \"\$((1000000 - FAKE_USED))\"",
+  ].join("\n"));
+  chmodSync(df, 0o755);
+  return { fx, sample, env: { RMD_CLEANUP_GROWTH_FILE: sample, FAKE_USED: "500000" } };
+}
+
+test("W1-T14973 criterion 1: a pass totals freed and kept bytes and refusals by class", () => {
+  const { fx, env } = setup();
+  const idle = scratchDir(fx, "rmd-idle", true);
+  const active = scratchDir(fx, "rmd-active", false);
+  const result = run(fx, { ...env, RMD_CLEANUP_ONLY_TMP: "1" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(existsSync(idle), false);
+  assert.equal(existsSync(active), true);
+  const rows = result.stdout.split("\n").filter(line => line.startsWith("SUMMARY class=sweep "));
+  assert.equal(rows.length, 1, result.stdout);
+  assert.match(rows[0]!, /bytes_freed=[1-9]\d* bytes_kept=[1-9]\d* refused=0/);
+
+  const refused = run(fx, { ...env, FAKE_LSOF_FAIL: "1", DRY_RUN: "1", RMD_CLEANUP_ONLY_TMP: "1" });
+  assert.equal(refused.status, 0, refused.stderr);
+  assert.match(refused.stdout, /^SUMMARY class=pass .* refused=[1-9]\d* /m);
+});
+
+test("W1-T14973 criterion 2: falling free space inside the horizon triggers a disk growth alert", () => {
+  const { fx, sample, env } = setup();
+  const first = run(fx, { ...env, RMD_CLEANUP_ONLY_TMP: "1" });
+  assert.equal(first.status, 0, first.stderr);
+  assert.doesNotMatch(first.stdout, /^DISK-GROWTH /m);
+  const saved = readFileSync(sample, "utf8");
+  assert.match(saved, /^\/dev\/fake\t\d+\t500000$/m);
+  const previousHour = Math.floor(Date.now() / 1000) - 3600;
+  writeFileSync(sample, saved.replace(/\t\d+\t500000/, "\t" + previousHour + "\t500000"));
+  const second = run(fx, { ...env, FAKE_USED: "600000", RMD_CLEANUP_ONLY_TMP: "1" });
+  assert.equal(second.status, 0, second.stderr);
+  assert.match(second.stdout, /^DISK-GROWTH .*device=\/dev\/fake .*fills_within_hours=4\.0 /m);
+  assert.match(readFileSync(sample, "utf8"), /^\/dev\/fake\t\d+\t600000$/m);
+});
+
+test("W1-T14973 criterion 3: dry-run reports reclaimable bytes without writing state", () => {
+  const { fx, sample, env } = setup();
+  const idle = scratchDir(fx, "rmd-idle", true);
+  const result = run(fx, { ...env, DRY_RUN: "1", RMD_CLEANUP_ONLY_TMP: "1" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^SUMMARY class=sweep bytes_freed=[1-9]\d* bytes_kept=0 refused=0 .*mode=dry-run$/m);
+  assert.equal(existsSync(idle), true);
+  assert.equal(existsSync(sample), false);
+});
+
+test("W1-T14973 criterion 4: a report write refusal preserves the existing removal and keep decisions", () => {
+  const { fx, env } = setup();
+  const idle = scratchDir(fx, "rmd-idle", true);
+  const active = scratchDir(fx, "rmd-active", false);
+  const dry = run(fx, { ...env, DRY_RUN: "1", RMD_CLEANUP_ONLY_TMP: "1" });
+  const live = run(fx, { ...env, RMD_CLEANUP_GROWTH_FILE: fx.root, RMD_CLEANUP_ONLY_TMP: "1" });
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.equal(live.status, 0, live.stderr);
+  const decisions = (output: string) => output.split("\n").filter(line => /^(KEEP|REMOVE) /.test(line));
+  assert.deepEqual(decisions(live.stdout), decisions(dry.stdout));
+  assert.ok(decisions(live.stdout).includes("REMOVE " + idle));
+  assert.ok(decisions(live.stdout).some(line => line.startsWith("KEEP " + active + ":")));
+  assert.match(live.stdout, /^WARN .*disk growth sample/m);
+  assert.equal(existsSync(idle), false);
+  assert.equal(existsSync(active), true);
+});
