@@ -29495,11 +29495,11 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     }
     // W1-T9925: the queue judge re-ranks queued tasks by measured cost of delay through its own reviewed plan PR.
     case "redesign": {
-      const d = deps("redesign", raiseDuplicate);
+      const redesignDeps = deps("redesign", raiseDuplicate);
       const judge = issueRevalidationRunTaskPorts({ owner, repo, repoRoot, stateDir, log });
       // W1-T14882: the plan case's ops source; its sealed landing records each redesign record's own outcome.
       const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log, landTaskFiles: redesignOpsLandTaskFiles(log, undefined, { codeRoot: repoRoot }) });
-      const pass = gardenPass(redesignGardenSpec(d, { judgeText: (prompt) => judge.judgeText(prompt, 0) }, ops), d);
+      const pass = gardenPass(redesignGardenSpec(redesignDeps, { judgeText: (prompt) => judge.judgeText(prompt, 0) }, ops), redesignDeps);
       return withDue(async () => { await pass(); await ops.settled(); }, pass.due!);
     }
     case "queue-judge": {
