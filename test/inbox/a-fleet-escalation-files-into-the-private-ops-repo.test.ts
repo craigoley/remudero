@@ -180,7 +180,7 @@ test("W1-T14998 criterion 1: a fleet escalation opens its issue in the private o
   assert.equal(withEnv(OPS, () => issueGatewayRepository(ghIssueGatewayAsync(CODE.owner, CODE.repo, { exec: async () => "" }))), OPS);
   // The SRE lane's own producer, over its real exec-injecting gateway, files in ops and assigns there.
   const sre = fakeGh();
-  const sreUrl = withEnv(OPS, () => withLiveWritesAllowed(() => sreOperatorEscalation({ ...CODE, ledgerPath: path, log: () => {},
+  const sreUrl = withEnv(OPS, () => withLiveWritesAllowed(() => sreOperatorEscalation({ ...CODE, ledgerPath: path, log: () => {}, operatorLogins: ["cao825"],
     gh: (args) => (args[0] === "issue" && args[1] === "edit" ? (sre.calls.push(args), "") : sre.exec(args)) })(escalation({ taskId: "W1-T14999" }))));
   assert.match(sreUrl ?? "", /^https:\/\/github\.com\/craigoley\/remudero-ops\/issues\/1$/);
   assert.deepEqual(sre.issues.map((issue) => issue.repo), [OPS]);
