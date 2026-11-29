@@ -4723,7 +4723,14 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const priorReproduction = pendingReproduction?.reviewedHead === priorHeadSha ? pendingReproduction : undefined;
     const reproduction = fixMode === "reviewer-unmet" ? priorReproduction?.criteria ??
       await reproductionCriteria(rawUnmet, opts.task.acceptance ?? [],
-        (title) => resolveNameFilteredCandidatesAsync(opts.worktreePath, title)) : undefined;
+        (title) => resolveNameFilteredCandidatesAsync(opts.worktreePath, title), async (file) => {
+          try {
+            return await hostWorktreeGitAsync(opts.worktreePath, ["show", `${priorHeadSha}:${file}`], { maxBuffer: 1 << 26 });
+          } catch {
+            // A test file absent at the reviewed head declares no title, so its proof is entered as no-runnable-proof.
+            return undefined;
+          }
+        }) : undefined;
     if (evidence.review && reproduction) {
       evidence.review.reproductionCriteria = reproduction.selected;
     }
@@ -5799,6 +5806,26 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       logFixDone();
       return finish({ outcome: "needs_design", review, strikes, retriggers, reason: fixAction.reason });
     }
+    // W1-T15206: one measured row per checked head, for the strike push and the scope-repair push alike.
+    const reproductionIo = { ...(opts.workerProofIo ?? workerProofIo), git: hostWorktreeGitAsync,
+      buildTree: opts.buildReproductionTree ?? buildBaseProofDirAsync, releaseTree: releaseBaseProofDir };
+    const checkReproduction = async (selected: NonNullable<typeof reproduction>, head: string, turn: number,
+      site?: "scope-repair"): Promise<FixReproductionDecision> => {
+      const started = systemClock.now();
+      const { baseSha, legs } = await measureFixReproduction(selected.selected, opts.worktreePath, head, priorHeadSha,
+        reproductionIo, { headCheckout: site === "scope-repair" });
+      const decision = decideFixReproduction(legs);
+      deps.log("fix.reproduction_check", {
+        round_id: roundId, strike: attempt, head_sha: head, reviewed_head_sha: priorHeadSha,
+        base_sha: baseSha, turn, state: decision.state, duration_ms: systemClock.now() - started, ...(site ? { site } : {}),
+        criteria: [
+          ...decision.criteria.map(({ index, test, head, reviewed, base }) => ({ index, test: test.title, head, reviewed, base })),
+          ...selected.noRunnableProof.map((index) => ({ index, state: "no-runnable-proof" })),
+          ...selected.holdouts.map((index) => ({ index })),
+        ],
+      });
+      return decision;
+    };
     if (fixAction.kind === "scope-needed") {
       const scopeAction = fixAction;
       deps.log("fix.scope_needed", { paths: fixAction.paths, head_sha: priorHeadSha,
@@ -5821,6 +5848,14 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           partialHead = repair?.head;
           if (partialHead === undefined) return undefined;
           expectedHeadShaForPush = partialHead;
+          // W1-T15206: this push is gated as the strike push is, so a commit that did not reproduce (this strike's,
+          // or one an earlier strike held back beneath it) stays local instead of reaching the PR.
+          const candidate: string = partialHead;
+          if (reproduction && evidence.review && candidate !== priorHeadSha &&
+              (await checkReproduction(reproduction, candidate, 0, "scope-repair")).state === "not-reproduced") {
+            deps.say(`fix rung: scope repair ${candidate.slice(0, 12)} not pushed: its proof-named tests did not reproduce the review`);
+            return undefined;
+          }
           const lease = opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
           const pushed = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, partialHead, lease, ownedSessionPushGuard),
             partialHead, "rung.strike");
@@ -6019,27 +6054,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     await selfCheckBeforePush();
     if (reproduction && evidence.review && expectedHeadShaForPush !== undefined && expectedHeadShaForPush !== priorHeadSha &&
         (expectedHeadShaForPush !== roundStartSha || priorReproduction)) {
-      const proofIo = opts.workerProofIo ?? workerProofIo;
-      const io = { ...proofIo, git: hostWorktreeGitAsync, buildTree: opts.buildReproductionTree ?? buildBaseProofDirAsync,
-        releaseTree: releaseBaseProofDir };
       let previousReproduced: ReadonlySet<number> | undefined;
       let previousTurn = fixResult;
       let turn = 0;
       let decision: FixReproductionDecision;
       for (;;) {
         const head: string = expectedHeadShaForPush;
-        const started = systemClock.now();
-        const { baseSha, legs } = await measureFixReproduction(reproduction.selected, opts.worktreePath, head, priorHeadSha, io);
-        decision = decideFixReproduction(legs);
-        deps.log("fix.reproduction_check", {
-          round_id: roundId, strike: attempt, head_sha: head, reviewed_head_sha: priorHeadSha,
-          base_sha: baseSha, turn, state: decision.state, duration_ms: systemClock.now() - started,
-          criteria: [
-            ...decision.criteria.map(({ index, test, head, reviewed, base }) => ({ index, test: test.title, head, reviewed, base })),
-            ...reproduction.noRunnableProof.map((index) => ({ index, state: "no-runnable-proof" })),
-            ...reproduction.holdouts.map((index) => ({ index })),
-          ],
-        });
+        decision = await checkReproduction(reproduction, head, turn);
         if (decision.state !== "not-reproduced") break;
         const reproduced = new Set(decision.criteria.flatMap((criterion, position) => criterion.state === "reproduced" ? [position] : []));
         if (previousReproduced && (reproduced.size <= previousReproduced.size ||
@@ -6070,7 +6091,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
               derivedCommit: derivedFixCommit(unmet[0]?.claim ?? opts.task.title, opts.prUrl), log: deps.log, say: deps.say,
             });
           }
-          const nextTree = await io.readTree(opts.worktreePath);
+          const nextTree = await reproductionIo.readTree(opts.worktreePath);
           expectedHeadShaForPush = nextTree.head;
           if (nextTree.head === head || nextTree.dirty || !accepted) break;
           turn += 1;

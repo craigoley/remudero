@@ -28,10 +28,42 @@ interface ReproductionCriterion {
   needsBase: boolean;
 }
 
+/** A test file's text, or undefined when it cannot be read (it then declares no title). */
+export type ReadTestFile = (file: string) => string | undefined | Promise<string | undefined>;
+
+// A node:test declaration with a literal title: test("…"), it('…'), describe(`…`), t.test("…").
+const TEST_DECLARATION_RE = /\b(?:test|it|describe|suite)(?:\.(?:only|skip|todo))?\s*\(\s*(?:(["'])((?:\\.|(?!\1)[^\\\n])*)\1|`((?:\\.|[^`\\])*)`)/g;
+// A grep pattern written as the head of a declaration: `test("T"`, `it('T`, or a bare quoted `"T"`.
+const DECLARATION_PATTERN_RE = /^(?:(?:test|it|describe|suite)(?:\.(?:only|skip|todo))?\s*\(\s*)?(["'`])(.*?)\1?$/s;
+
+/** The titles a test file declares, as node --test reports them. A template title yields its static chunks,
+ *  since only those appear verbatim in the rendered name. Comment lines declare nothing. */
+export function declaredTestTitles(text: string): string[] {
+  const code = text.split("\n").filter((line) => !/^\s*(\/\/|\/\*|\*)/.test(line)).join("\n");
+  const titles: string[] = [];
+  for (const match of code.matchAll(TEST_DECLARATION_RE)) {
+    if (match[2] !== undefined) titles.push(match[2].replace(/\\(.)/g, "$1"));
+    else titles.push(...match[3]!.split(/\$\{[^}]*\}/).map((chunk) => chunk.replace(/\\(.)/g, "$1")));
+  }
+  return titles.filter((title) => title.trim().length > 0);
+}
+
+/** The test title a `grep:` pattern names, with a declaration head and its quotes removed. */
+export function grepPatternTitle(pattern: string): string {
+  const wrapped = DECLARATION_PATTERN_RE.exec(pattern.trim());
+  return (wrapped ? wrapped[2]! : pattern).trim();
+}
+
+async function declaresTitle(readTestFile: ReadTestFile, file: string, title: string): Promise<boolean> {
+  const text = await readTestFile(file);
+  return text !== undefined && declaredTestTitles(text).some((declared) => declared.includes(title));
+}
+
 export async function reproductionCriteria(
   unmet: readonly UnmetCriterion[],
   acceptance: readonly (AcceptanceCriterion & { kind?: string })[],
   resolveTitle: (title: string) => NameFilterResolution | Promise<NameFilterResolution>,
+  readTestFile: ReadTestFile,
 ) {
   const indexed = unmet.flatMap((criterion, offset) => {
     const index = criterion.criterionIndex ?? offset + 1;
@@ -42,7 +74,7 @@ export async function reproductionCriteria(
   const noRunnableProof: number[] = [];
   for (const criterion of visible) {
     if (criterion.proof_exec !== "executed_pass" && criterion.proof_exec !== "executed_stale") continue;
-    const test = await reproductionTest(criterion.proof, resolveTitle);
+    const test = await reproductionTest(criterion.proof, resolveTitle, readTestFile);
     if (!test) {
       noRunnableProof.push(criterion.index);
       continue;
@@ -56,9 +88,12 @@ export async function reproductionCriteria(
   return { selected, noRunnableProof, holdouts: indexed.filter((criterion) => criterion.holdout).map(({ index }) => index) };
 }
 
+/** The proof's runnable test, or undefined (no-runnable-proof) when it names no test title a file declares:
+ *  a name filter matching nothing would read every leg as fail and hold back a valid fix. */
 async function reproductionTest(
   proof: string,
   resolveTitle: Parameters<typeof reproductionCriteria>[2],
+  readTestFile: ReadTestFile,
 ): Promise<ReproductionTest | undefined> {
   const parsed = parseWhitelistedProof(proof);
   if (parsed?.kind === "test" && PROOF_DIALECT.unitTest.prefixRe.test(proof.trim().replace(/^`+\s*/, ""))) {
@@ -66,17 +101,22 @@ async function reproductionTest(
       return { proof, title: parsed.label, files: [parsed.args.at(-1)!] };
     }
     const resolution = await resolveTitle(parsed.label);
-    return { proof, title: parsed.label, files: resolution.status === "resolved" ? resolution.files : [] };
+    if (resolution.status !== "resolved") return { proof, title: parsed.label, files: [] };
+    const files: string[] = [];
+    for (const file of resolution.files) if (await declaresTitle(readTestFile, file, parsed.label)) files.push(file);
+    return files.length > 0 ? { proof, title: parsed.label, files } : undefined;
   }
   if (parsed?.kind !== "grep" || parsed.authorSelectedArgv) return undefined;
-  const [, , title, file] = parsed.args;
-  if (!title || file === undefined || !file.startsWith("test/")) return undefined;
+  const [, , pattern, file] = parsed.args;
+  if (!pattern || file === undefined || !file.startsWith("test/")) return undefined;
+  const title = grepPatternTitle(pattern);
   const scoped = parseWhitelistedProof(`unit test: ${file}`);
-  const named = parseWhitelistedProof(`unit test: ${title}`);
+  const named = title ? parseWhitelistedProof(`unit test: ${title}`) : null;
   if (scoped?.kind !== "test" || scoped.nameFiltered || scoped.runner
     || named === null || named === undefined || named.nameFiltered !== true) return undefined;
   const resolution = await resolveTitle(title);
   if (resolution.status !== "resolved" || !resolution.files.includes(file)) return undefined;
+  if (!(await declaresTitle(readTestFile, file, title))) return undefined;
   return { proof: `unit test: ${title}`, title, files: [file], scopedFile: file };
 }
 
@@ -128,17 +168,21 @@ export interface FixReproductionIo {
   spawn: AsyncProofSpawner;
 }
 
+/** `headCheckout` runs the head leg in a detached checkout of `head` rather than the round worktree: the
+ *  scope-repair push leaves its held edits uncommitted in the worktree, so only the commit can be measured. */
 export async function measureFixReproduction(
   criteria: readonly ReproductionCriterion[],
   cwd: string, head: string, reviewed: string,
   io: FixReproductionIo,
+  options: { headCheckout?: boolean } = {},
 ): Promise<{ baseSha?: string; legs: ReproductionLegs[] }> {
   let baseSha: string | undefined;
   let baseTree: BaseProofDir | undefined;
   let reviewedTree: BaseProofDir | undefined;
+  let headTree: BaseProofDir | undefined;
   const checkTree = async () => {
     const tree = await io.readTree(cwd);
-    if (tree.head !== head || tree.dirty) throw new Error("reproduction requires the clean round head");
+    if (tree.head !== head || (tree.dirty && !options.headCheckout)) throw new Error("reproduction requires the clean round head");
   };
   const buildTree = async (revision: string) => {
     try {
@@ -165,11 +209,12 @@ export async function measureFixReproduction(
   }
   try {
     await checkTree();
+    if (options.headCheckout) headTree = await buildTree(head);
     if (criteria.some((criterion) => criterion.needsReviewed)) reviewedTree = await buildTree(reviewed);
     if (baseSha) baseTree = baseSha === reviewed && reviewedTree ? reviewedTree : await buildTree(baseSha);
     for (const leg of legs) {
       await checkTree();
-      leg.head = await runReproductionTest(leg.test, cwd, io.spawn);
+      leg.head = options.headCheckout ? await run(leg.test, headTree) : await runReproductionTest(leg.test, cwd, io.spawn);
       await checkTree();
       if (leg.reviewed !== "not-applicable") leg.reviewed = await run(leg.test, reviewedTree);
       if (leg.base !== "not-applicable") {
@@ -186,6 +231,7 @@ export async function measureFixReproduction(
       if (leg.base !== "not-applicable") leg.base = "unknown";
     }
   } finally {
+    io.releaseTree(cwd, headTree);
     io.releaseTree(cwd, reviewedTree);
     if (baseTree !== reviewedTree) io.releaseTree(cwd, baseTree);
   }

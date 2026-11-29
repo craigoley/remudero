@@ -27,7 +27,14 @@ const CRITERION: CriterionVerdict = { claim: TITLE, proof: `grep: ${TITLE} in ${
 test("W1-T15206 criterion 1: selects runnable visible proofs and emits only a holdout index", async (t) => {
   const repo = gitRepo({ scope: t });
   mkdirSync(join(repo.dir, "test"));
-  writeFileSync(join(repo.dir, FILE), `test("${TITLE}", () => {});\n`);
+  writeFileSync(join(repo.dir, FILE), [
+    'import { readFileSync } from "node:fs";',
+    `test("${TITLE}", () => readFileSync("${SOURCE}"));`,
+    '// test("commented title", () => {});',
+    "describe(\"parser\", () => { it('a nested case', () => {}); });",
+    "",
+  ].join("\n"));
+  const read = (file: string) => readFileSync(join(repo.dir, file), "utf8");
   const result = await reproductionCriteria([
     CRITERION,
     { ...CRITERION, proof: "`UNIT TEST: test/parser.test.ts`", proof_exec: "executed_stale" },
@@ -36,14 +43,28 @@ test("W1-T15206 criterion 1: selects runnable visible proofs and emits only a ho
     { ...CRITERION, proof: "unit test: private test title" },
     { ...CRITERION, proof: `grep: absent title in ${FILE}` },
     { ...CRITERION, met: true },
+    // The class: a grep pattern selected because the file text contains it, not because a test carries it as a title.
+    { ...CRITERION, proof: `grep: test("${TITLE}" in ${FILE}` },
+    { ...CRITERION, proof: `grep: test("${TITLE} in ${FILE}` },
+    { ...CRITERION, proof: `grep: readFileSync in ${FILE}` },
+    { ...CRITERION, proof: `grep: commented title in ${FILE}` },
+    { ...CRITERION, proof: "unit test: commented title" },
+    { ...CRITERION, proof: `grep: it('a nested case' in ${FILE}` },
+    { ...CRITERION, proof: `grep: torn row in ${FILE}` },
+    { ...CRITERION, proof: `grep: test("absent title" in ${FILE}` },
   ], [CRITERION, CRITERION, CRITERION, CRITERION, { ...CRITERION, holdout: true }],
-  (title) => resolveNameFilteredCandidates(repo.dir, title));
-  assert.deepEqual(result.selected.map(({ index, test }) => [index, test.title, test.files]), [
-    [1, TITLE, [FILE]], [2, FILE, [FILE]],
+  (title) => resolveNameFilteredCandidates(repo.dir, title), read);
+  assert.deepEqual(result.selected.map(({ index, test }) => [index, test.title, test.files, test.scopedFile]), [
+    [1, TITLE, [FILE], FILE], [2, FILE, [FILE], undefined], [8, TITLE, [FILE], FILE], [9, TITLE, [FILE], FILE],
+    [13, "a nested case", [FILE], FILE], [14, "torn row", [FILE], FILE],
   ]);
-  assert.deepEqual(result.noRunnableProof, [3, 6]);
+  assert.deepEqual(result.selected.find(({ index }) => index === 8)?.test.proof, `unit test: ${TITLE}`);
+  assert.deepEqual(result.noRunnableProof, [3, 6, 10, 11, 12, 15]);
   assert.deepEqual(result.holdouts, [5]);
   assert.doesNotMatch(JSON.stringify(result), /private test title/);
+  const unreadable = await reproductionCriteria([CRITERION], [CRITERION],
+    (title) => resolveNameFilteredCandidates(repo.dir, title), () => undefined);
+  assert.deepEqual([unreadable.selected, unreadable.noRunnableProof], [[], [1]]);
 });
 
 test("W1-T15206 criterion 2: a reviewed pass blocks a push and a throw stays unknown", async () => {
@@ -77,6 +98,9 @@ function fixture(t: TestContext, options: {
   unavailable?: "tree" | "proof";
   ci?: boolean;
   retryStrike?: boolean;
+  /** This worker turn answers NEEDS_SCOPE for a workflow edit, leaving its edits uncommitted for the scope repair. */
+  scopeTurn?: number;
+  scopeProof?: readonly string[];
 } = {}) {
   const repo = gitRepo({ scope: t, branch: `run-${TASK}-1` });
   const put = (file: string, content: string) => {
@@ -117,6 +141,13 @@ function fixture(t: TestContext, options: {
     headSha: state === "success" ? (pushed[0] ?? reviewed) : reviewed,
     testTheater: false, floorDegraded: false, capped: false, keywordOnly: false, planOnly: false, reviewerOutcome: "success",
   });
+  const workerResult = {
+    sessionId: "same-session", subtype: "success", costUsd: 0, numTurns: 1,
+    text: "REPORT\nFIX_OUTCOME: FIXED\nCOMMIT_MESSAGE: fix(parser): reject torn rows",
+    blocks: [], stderr: "", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],
+    model: "sonnet", effort: "medium", tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 },
+    modelUsage: {}, compactionEvents: [], qualitySuspect: false, provider: "claude",
+  } satisfies WorkerResult;
   const acceptance = [{ ...CRITERION, ...(options.guard ? { kind: "guard" } : {}) }];
   const run: Run = {
     taskId: TASK, task: { id: TASK, title: TITLE, files: [SOURCE, FILE], acceptance },
@@ -147,20 +178,33 @@ function fixture(t: TestContext, options: {
       spawn: async (args) => {
         startingHeads.push(repo.git("rev-parse", "HEAD"));
         prompts.push(args);
+        if (prompts.length === options.scopeTurn) {
+          put(SOURCE, "fixed");
+          if (options.scopeProof) put(FILE, proofFile(options.scopeProof));
+          put(".github/workflows/ci.yml", "on: push\n");
+          put("round.txt", String(prompts.length));
+          events.push(`worker ${prompts.length}`);
+          return { ...workerResult, text: "REPORT\nFIX_OUTCOME: NEEDS_SCOPE .github/workflows/ci.yml" };
+        }
         if (prompts.length === 1) put(SOURCE, "fixed");
         else put(FILE, proofFile(options.retryStrike && prompts.length === 3 ? ["fixed"] : options.next ?? ["reviewed", "fixed"]));
         put("round.txt", String(prompts.length));
         const head = commit(`fix: repair turn ${prompts.length}`);
         commits.push(head);
         events.push(`worker ${prompts.length}`);
-        return {
-          sessionId: "same-session", subtype: "success", costUsd: 0, numTurns: 1,
-          text: "REPORT\nFIX_OUTCOME: FIXED\nCOMMIT_MESSAGE: fix(parser): reject torn rows",
-          blocks: [], stderr: "", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],
-          model: "sonnet", effort: "medium", tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 },
-          modelUsage: {}, compactionEvents: [], qualitySuspect: false, provider: "claude",
-        } satisfies WorkerResult;
+        return workerResult;
       },
+      ...(options.scopeTurn === undefined ? {} : {
+        // The harness's candidate commit for the scope repair: every saved edit, on the candidate branch.
+        harnessCommitForShellLessWorker: (input: Parameters<NonNullable<Run["deps"]["harnessCommitForShellLessWorker"]>>[0]) => {
+          if (input.branch === undefined || input.priorHeadSha === undefined) return input.commitCount;
+          repo.git("add", "-A");
+          const sha = repo.git("commit-tree", repo.git("write-tree"), "-p", input.priorHeadSha, "-m", "fix(parser): in-scope repair");
+          repo.git("update-ref", `refs/heads/${input.branch}`, sha);
+          input.onCommit?.(sha);
+          return 1;
+        },
+      }),
       push: (_cwd, _branch, sha) => { pushed.push(sha!); events.push("push"); },
       fixProgressJudge: async (input) => {
         if (input.rounds.length === 0) return { verdict: "continue", reason: "try the review" };
@@ -202,6 +246,39 @@ test("W1-T15206 criterion 3: the push follows a reviewed-red and round-green mea
   assert.ok(extra.prompt.includes(TITLE) && extra.prompt.includes(FILE) && extra.prompt.includes(REASON));
   assert.match(extra.prompt, /round head: pass, reviewed head: pass, merge base: fail/);
   assert.match(extra.prompt, /src\/producer\.ts:29/);
+
+  // The class: every push of a reviewer-unmet round, the NEEDS_SCOPE partial repair included, is gated.
+  const scoped = fixture(t, { scopeTurn: 1 });
+  const stood = await scoped.execute();
+  assert.equal(stood.outcome, "stood_down", stood.reason);
+  const held = scoped.repo.git("rev-parse", "HEAD");
+  assert.notEqual(held, scoped.reviewed);
+  assert.equal(scoped.repo.git("ls-tree", "--name-only", held, ".github"), "");
+  assert.deepEqual(scoped.pushed, []);
+  assert.deepEqual(scoped.events.filter((event) => event !== "judge"), ["worker 1", "proof fixed", "proof reviewed", "proof base"]);
+  assert.deepEqual(scoped.built, [held, scoped.reviewed, scoped.base]);
+  assert.deepEqual(scoped.checks().map(({ head_sha, site, state, criteria }) => ({ head_sha, site, state, criteria })), [{
+    head_sha: held, site: "scope-repair", state: "not-reproduced",
+    criteria: [{ index: 1, test: TITLE, head: "pass", reviewed: "pass", base: "fail" }],
+  }]);
+
+  const reproducing = fixture(t, { scopeTurn: 1, scopeProof: ["fixed"] });
+  await reproducing.execute();
+  const repaired = reproducing.repo.git("rev-parse", "HEAD");
+  assert.deepEqual(reproducing.pushed, [repaired]);
+  assert.deepEqual(reproducing.checks().map(({ head_sha, site, state }) => ({ head_sha, site, state })),
+    [{ head_sha: repaired, site: "scope-repair", state: "reproduced" }]);
+
+  // An earlier strike's held commit does not ride out beneath a later strike's scope repair.
+  const later = fixture(t, { retryStrike: true, scopeTurn: 3 });
+  await later.execute();
+  assert.equal(later.startingHeads[2], later.commits[1]);
+  assert.deepEqual(later.pushed, []);
+  assert.deepEqual(later.checks().map(({ site, state }) => ({ site, state })), [
+    { site: undefined, state: "not-reproduced" }, { site: undefined, state: "not-reproduced" },
+    { site: "scope-repair", state: "not-reproduced" },
+  ]);
+  assert.equal(later.checks().at(-1)?.head_sha, later.repo.git("rev-parse", "HEAD"));
 });
 
 test("W1-T15206 criterion 4: stalled reproduction records the unpushed commit and goes to the judge", async (t) => {
