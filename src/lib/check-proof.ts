@@ -156,9 +156,9 @@ function wantsBaseProof(criteria: ReadonlyArray<{ proof?: string }>): boolean {
 
 /** W1-T9860: the BASE tree resolves each cited test path in its own index, so a test that sat elsewhere at the base
  *  is materialised where the base really had it. An exact hit or an unresolved path leaves the proof as cited. */
-function baseProofCriteria(
-  criteria: ReadonlyArray<{ proof?: string }>, headCheckoutDir: string, base: string, git?: TestPathResolverGit,
-): Array<{ proof?: string }> {
+function baseProofCriteria<T extends { proof?: string }>(
+  criteria: readonly T[], headCheckoutDir: string, base: string, git?: TestPathResolverGit,
+): T[] {
   return criteria.map((c) =>
     typeof c.proof === "string" ? { ...c, proof: resolveProofTestPath(c.proof, headCheckoutDir, { tree: base, ...(git ? { git } : {}) }).proof } : c);
 }
@@ -363,6 +363,19 @@ async function overAwaitedReads<R>(
   }
 }
 
+/** Resolve cited test paths against a committed tree without blocking the caller on git. */
+export function resolveProofPathsAtTree<T extends { proof?: string }>(
+  criteria: readonly T[], cwd: string, revision: string,
+): Promise<T[]> {
+  return overAwaitedReads((read) => baseProofCriteria(criteria, cwd, revision, {
+    treeSha: (root, rev) => read(`tree ${root} ${rev}`, "throw", async () =>
+      (await hostWorktreeGitAsync(root, ["rev-parse", "--verify", "--quiet", `${rev}^{tree}`])).trim()),
+    listTestTree: (root, sha) => read(`tests ${root} ${sha}`, "throw", async () =>
+      (await hostWorktreeGitAsync(root, ["ls-tree", "-r", "--name-only", "-z", sha, "--", "test/"], { maxBuffer: 1 << 26 }))
+        .split("\0").filter(Boolean)),
+  }));
+}
+
 /**
  * W1-T11341: {@link buildBaseProofDir} with every git awaited, so an in-process review (W1-T11162's plan filings, or any
  * review while run children are off) never holds the daemon loop on the base build: one call held it 976 s on 11-04. The
@@ -391,12 +404,7 @@ export async function buildBaseProofDirAsync(
   }
   if (!base) return noBaseProof();
   const at = headCheckoutDir;
-  const baseCriteria = explicitTree ? [] : await overAwaitedReads((read) => baseProofCriteria(criteria, at, base, {
-    treeSha: (root, rev) => read(`tree ${root} ${rev}`, "throw", async () =>
-      (await git(root, ["rev-parse", "--verify", "--quiet", `${rev}^{tree}`])).trim()),
-    listTestTree: (root, sha) => read(`tests ${root} ${sha}`, "throw", async () =>
-      (await git(root, ["ls-tree", "-r", "--name-only", "-z", sha, "--", "test/"], { maxBuffer: 1 << 26 })).split("\0").filter(Boolean)),
-  }));
+  const baseCriteria = explicitTree ? [] : await resolveProofPathsAtTree(criteria, at, base);
   const addedTests = async (): Promise<string[]> => nameLines(await git(at, addedTestArgs(base), BASE_PROOF_HERMETIC));
 
   const dir = makeDir();

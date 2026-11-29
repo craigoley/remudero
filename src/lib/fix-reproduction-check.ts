@@ -99,7 +99,9 @@ async function reproductionTest(
   const parsed = parseWhitelistedProof(proof);
   if (parsed?.kind === "test" && PROOF_DIALECT.unitTest.prefixRe.test(proof.trim().replace(/^`+\s*/, ""))) {
     if (!parsed.nameFiltered || parsed.runner === "vitest") {
-      return { proof, title: parsed.label, files: [parsed.args.at(-1)!] };
+      const file = parsed.args.at(-1)!;
+      if (await readTestFile(file) === undefined) return undefined;
+      return { proof, title: parsed.label, files: [file] };
     }
     const resolution = await resolveTitle(parsed.label);
     if (resolution.status !== "resolved") return { proof, title: parsed.label, files: [] };

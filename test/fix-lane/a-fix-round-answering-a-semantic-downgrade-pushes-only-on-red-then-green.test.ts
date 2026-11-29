@@ -37,7 +37,10 @@ test("W1-T15206 criterion 1: selects runnable visible proofs and emits only a ho
     "describe(\"parser\", () => { it('a nested case', () => {}); });",
     "",
   ].join("\n"));
-  const read = (file: string) => readFileSync(join(repo.dir, file), "utf8");
+  const read = (file: string) => {
+    const path = join(repo.dir, file);
+    return existsSync(path) ? readFileSync(path, "utf8") : undefined;
+  };
   const result = await reproductionCriteria([
     CRITERION,
     { ...CRITERION, proof: "`UNIT TEST: test/parser.test.ts`", proof_exec: "executed_stale" },
@@ -55,6 +58,7 @@ test("W1-T15206 criterion 1: selects runnable visible proofs and emits only a ho
     { ...CRITERION, proof: `grep: it('a nested case' in ${FILE}` },
     { ...CRITERION, proof: `grep: torn row in ${FILE}` },
     { ...CRITERION, proof: `grep: test("absent title" in ${FILE}` },
+    { ...CRITERION, proof: "unit test: test/missing.test.ts" },
   ], [CRITERION, CRITERION, CRITERION, CRITERION, { ...CRITERION, holdout: true }],
   (title) => resolveNameFilteredCandidates(repo.dir, title), read);
   assert.deepEqual(result.selected.map(({ index, test }) => [index, test.title, test.files, test.scopedFile]), [
@@ -62,7 +66,7 @@ test("W1-T15206 criterion 1: selects runnable visible proofs and emits only a ho
     [13, "a nested case", [FILE], FILE], [14, "torn row", [FILE], FILE],
   ]);
   assert.deepEqual(result.selected.find(({ index }) => index === 8)?.test.proof, `unit test: ${TITLE}`);
-  assert.deepEqual(result.noRunnableProof, [3, 6, 10, 11, 12, 15]);
+  assert.deepEqual(result.noRunnableProof, [3, 6, 10, 11, 12, 15, 16]);
   assert.deepEqual(result.holdouts, [5]);
   assert.doesNotMatch(JSON.stringify(result), /private test title/);
   const unreadable = await reproductionCriteria([CRITERION], [CRITERION],
@@ -110,6 +114,8 @@ function proofFile(values: readonly string[]) {
 
 function fixture(t: TestContext, options: {
   next?: readonly string[];
+  movedProof?: boolean;
+  dirtyFollowup?: boolean;
   guard?: boolean;
   unavailable?: "tree" | "proof";
   ci?: boolean;
@@ -119,6 +125,8 @@ function fixture(t: TestContext, options: {
   scopeProof?: readonly string[];
 } = {}) {
   const repo = gitRepo({ scope: t, branch: `run-${TASK}-1` });
+  const file = options.movedProof ? "test/sub/parser.test.ts" : FILE;
+  const criterion = options.movedProof ? { ...CRITERION, proof: `unit test: ${FILE}` } : CRITERION;
   const put = (file: string, content: string) => {
     mkdirSync(dirname(join(repo.dir, file)), { recursive: true });
     writeFileSync(join(repo.dir, file), content);
@@ -131,7 +139,7 @@ function fixture(t: TestContext, options: {
   put(".gitignore", "node_modules\nstate/\n");
   put("test/setup/tmp-hygiene.ts", "");
   put(SOURCE, "base");
-  put(FILE, proofFile(["reviewed", "fixed"]));
+  put(file, proofFile(["reviewed", "fixed"]));
   put("test/duplicate.test.ts", `import { test } from "node:test"; test("${TITLE}", () => { throw new Error("wrong file"); });\n`);
   const base = commit("test: base");
   repo.git("update-ref", "refs/remotes/origin/main", base);
@@ -153,7 +161,7 @@ function fixture(t: TestContext, options: {
       evidenceDigest: "b".repeat(64), changedProducer: { path: "src/producer.ts", line: 29 } },
   }];
   const review = (state: "success" | "failure"): Run["initialReview"] => ({
-    state, criteria: [{ ...CRITERION, met: state === "success" }], summary: state,
+    state, criteria: [{ ...criterion, met: state === "success" }], summary: state,
     headSha: state === "success" ? (pushed[0] ?? reviewed) : reviewed,
     testTheater: false, floorDegraded: false, capped: false, keywordOnly: false, planOnly: false, reviewerOutcome: "success",
   });
@@ -164,9 +172,9 @@ function fixture(t: TestContext, options: {
     model: "sonnet", effort: "medium", tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 },
     modelUsage: {}, compactionEvents: [], qualitySuspect: false, provider: "claude",
   } satisfies WorkerResult;
-  const acceptance = [{ ...CRITERION, ...(options.guard ? { kind: "guard" } : {}) }];
+  const acceptance = [{ ...criterion, ...(options.guard ? { kind: "guard" } : {}) }];
   const run: Run = {
-    taskId: TASK, task: { id: TASK, title: TITLE, files: [SOURCE, FILE], acceptance },
+    taskId: TASK, task: { id: TASK, title: TITLE, files: [SOURCE, file], acceptance },
     runId: "repro-fixture", prUrl: PR, branch: `run-${TASK}-1`, worktreePath: repo.dir,
     initialSessionId: "initial-session", mount: MOUNT, settingsFile: join(repo.dir, "settings.json"),
     config: { root: repo.dir } as Config, budgetUsd: 4, strikeCap: 2, initialReview: review("failure"),
@@ -185,7 +193,7 @@ function fixture(t: TestContext, options: {
       spawn: async (command, args, cwd, timeout) => {
         const revision = readFileSync(join(cwd, SOURCE), "utf8");
         events.push(`proof ${revision}`);
-        assert.deepEqual(args.filter((arg) => arg.endsWith(".test.ts")), [FILE]);
+        if (!options.movedProof) assert.deepEqual(args.filter((arg) => arg.endsWith(".test.ts")), [file]);
         if (options.unavailable === "proof" && revision === "reviewed") throw new Error("runner unavailable");
         return workerAcceptanceProofSpawner(command, args, cwd, timeout);
       },
@@ -196,16 +204,21 @@ function fixture(t: TestContext, options: {
         prompts.push(args);
         if (prompts.length === options.scopeTurn) {
           put(SOURCE, "fixed");
-          if (options.scopeProof) put(FILE, proofFile(options.scopeProof));
+          if (options.scopeProof) put(file, proofFile(options.scopeProof));
           put(".github/workflows/ci.yml", "on: push\n");
           put("round.txt", String(prompts.length));
           events.push(`worker ${prompts.length}`);
           return { ...workerResult, text: "REPORT\nFIX_OUTCOME: NEEDS_SCOPE .github/workflows/ci.yml" };
         }
-        if (prompts.length === 1) put(SOURCE, "fixed");
-        else put(FILE, proofFile(options.retryStrike && prompts.length === 3 ? ["fixed"] : options.next ?? ["reviewed", "fixed"]));
+        if (prompts.length === 1) {
+          put(SOURCE, "fixed");
+          if (options.movedProof) put(file, proofFile(["fixed"]));
+        } else {
+          put(file, proofFile(options.retryStrike && prompts.length === 3 ? ["fixed"] : options.next ?? ["reviewed", "fixed"]));
+        }
         put("round.txt", String(prompts.length));
         const head = commit(`fix: repair turn ${prompts.length}`);
+        if (options.dirtyFollowup && prompts.length === 2) put("scratch.txt", "left by the worker");
         commits.push(head);
         events.push(`worker ${prompts.length}`);
         return workerResult;
@@ -231,7 +244,7 @@ function fixture(t: TestContext, options: {
       waitForCiGreen: async () => "green",
       runReview: async () => review("success"),
       fetchPrBody: async () => "REPORT",
-      fetchPrDiffFiles: async () => [SOURCE, FILE],
+      fetchPrDiffFiles: async () => [SOURCE, file],
       readLiveState: async () => ({ ok: true, state: "OPEN" }),
       readHeadShaForProvenance: () => pushed[0],
       ...(options.retryStrike ? { readRemoteBranchHead: async () => pushed[0] ?? reviewed } : {}),
@@ -245,6 +258,17 @@ function fixture(t: TestContext, options: {
     checks: () => rows.filter((row) => row.step === "fix.reproduction_check"),
     execute: () => runFixRung(run, fixCommandHost()) };
 }
+
+test("W1-T15206 criterion 1: the fix runner resolves a moved path before measuring the named proof", async (t) => {
+  const f = fixture(t, { movedProof: true });
+  await f.execute();
+  assert.deepEqual(f.checks().map(({ state, criteria }) => ({ state, criteria })), [{
+    state: "reproduced",
+    criteria: [{ index: 1, test: "test/sub/parser.test.ts", head: "pass", reviewed: "fail", base: "fail" }],
+  }]);
+  assert.deepEqual(f.pushed, [f.commits[0]]);
+  assert.equal(f.prompts.length, 1);
+});
 
 test("W1-T15206 criterion 3: the push follows a reviewed-red and round-green measurement", async (t) => {
   const f = fixture(t, { next: ["fixed"] });
@@ -396,6 +420,21 @@ test("W1-T15206 criterion 7: unavailable legs stay unknown and non-reviewer mode
     assert.deepEqual(f.built, [], mode);
     assert.deepEqual(f.pushed, [f.commits[0]], mode);
   }
+});
+
+test("W1-T15206 criterion 7: a changed follow-up head with a dirty worktree is measured as unavailable", async (t) => {
+  const f = fixture(t, { next: ["fixed"], dirtyFollowup: true });
+  await f.execute();
+  assert.equal(f.commits.length, 2);
+  assert.deepEqual(f.checks().map(({ state, head_sha, turn, criteria }) => ({ state, head_sha, turn, criteria })), [
+    { state: "not-reproduced", head_sha: f.commits[0], turn: 0,
+      criteria: [{ index: 1, test: TITLE, head: "pass", reviewed: "pass", base: "fail" }] },
+    { state: "unavailable", head_sha: f.commits[1], turn: 1,
+      criteria: [{ index: 1, test: TITLE, head: "unknown", reviewed: "unknown", base: "unknown" }] },
+  ]);
+  assert.deepEqual(f.pushed, [f.commits[1]]);
+  assert.equal(f.prompts.length, 2);
+  assert.equal(f.repo.git("status", "--porcelain"), "?? scratch.txt");
 });
 
 test("W1-T15206 criterion 8: renderFixPrompt carries the verified producer and out-of-scope remedy", async (t) => {

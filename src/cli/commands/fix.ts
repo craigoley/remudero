@@ -2,7 +2,7 @@
 import { findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult, type CatalogTaskContract } from "../../lib/task-lookup.js";
 import { planDestinationRepository } from "../../lib/plan-destination.js";
 import type { RunTaskCommandHost, GitRunner, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, CensusPushRefusal, FixRoundPushReceipt } from "./run-task-verb.js";
-import { buildBaseProofDir, buildBaseProofDirAsync, releaseBaseProofDir, type BaseProofDir } from "../../lib/check-proof.js";
+import { buildBaseProofDir, buildBaseProofDirAsync, releaseBaseProofDir, resolveProofPathsAtTree, type BaseProofDir } from "../../lib/check-proof.js";
 import { decideFixReproduction, measureFixReproduction, reproductionCriteria, type FixReproductionDecision } from "../../lib/fix-reproduction-check.js";
 import { conflictRoundProgressVerdict, fixRoundCapabilityFor, judgeFixProgress, resolveFixProgress, rowPrNumber, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict, type FixProgressWorkerProofResult, reviewerProofFailures, unfiledScopeGrant, UNFILED_SCOPE_GRANT_ANSWER } from "../../lib/fix-progress-judge.js";
 import { openEscalationRelease, PARKED_PR_REMEDY_STEP } from "../../lib/parked-pr-remedy.js";
@@ -4722,7 +4722,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const fixMode = deriveFixMode(evidence, PROOF_REPAIR_FIX_MODE_RULES);
     const priorReproduction = pendingReproduction?.reviewedHead === priorHeadSha ? pendingReproduction : undefined;
     const reproduction = fixMode === "reviewer-unmet" ? priorReproduction?.criteria ??
-      await reproductionCriteria(rawUnmet, opts.task.acceptance ?? [],
+      await reproductionCriteria(await resolveProofPathsAtTree(rawUnmet, opts.worktreePath, priorHeadSha), opts.task.acceptance ?? [],
         (title) => resolveNameFilteredCandidatesAsync(opts.worktreePath, title), async (file) => {
           try {
             return await hostWorktreeGitAsync(opts.worktreePath, ["show", `${priorHeadSha}:${file}`], { maxBuffer: 1 << 26 });
@@ -6093,7 +6093,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           }
           const nextTree = await reproductionIo.readTree(opts.worktreePath);
           expectedHeadShaForPush = nextTree.head;
-          if (nextTree.head === head || nextTree.dirty || !accepted) break;
+          // The check records an unavailable verdict for a new commit whose checkout still has local edits.
+          if (nextTree.head === head || !accepted) break;
           turn += 1;
         } catch (error) {
           deps.say(`fix rung: reproduction worker turn failed: ${String(error).slice(0, 500)}`);
