@@ -428,7 +428,7 @@ test("W1-T5535: an unreadable routing ledger is named on its own row and the rou
   const none = await fixLearnedArmsFor(
     { ledgerPath: "/state/ledger.ndjson", log, readFixRoutingRows: async () => { throw new Error("ledger unreadable"); } }, strike);
   assert.equal(none, undefined, "no learned arms: the auction weighs headroom alone");
-  assert.deepEqual(rows.map(([step]) => step), ["fix.routing_learner_unavailable"]);
+  assert.deepEqual(rows.map(([step]) => step), ["fix.routing_learner_unavailable", "fix.routing_evidence_read"]);
   assert.equal(rows[0]![1]?.reason, "ledger-read-failed");
   assert.match(String(rows[0]![1]?.error), /ledger unreadable/);
   const learned = await fixLearnedArmsFor(
