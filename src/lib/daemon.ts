@@ -9554,6 +9554,9 @@ export async function runDaemon(
     }
     tickTiming.write();
     logTickPhases();
+    // Keep the selector's output distinct from adopted children, which are re-added to `dispatchSet`
+    // below so their existing lanes can be watched. Only an offered task is evidence of build demand.
+    const selectionOfferedBuildCandidate = dispatchSet.some((task) => !hasChildTask(task.id));
 
     // The auto-triage rung runs BEFORE the idle branch (operator ruling, reversing W1-T469). The starved
     // state is the idle state, and the gate W1-T469 served was circular: a deferral needs two eligible tasks
@@ -9755,7 +9758,7 @@ export async function runDaemon(
     }
     // W1-T11383: a heap hold starts no batch and exits nothing; it is not a pause, so it writes no daemon.pause row.
     if (workerHold?.control === "HEAP" || workerHold?.control === "REVIEW") {
-      if (workerHold.control === "REVIEW") stampBuildDemand();
+      if (workerHold.control === "REVIEW" && selectionOfferedBuildCandidate) stampBuildDemand();
       await stopInterphaseReviewClock();
       ticks++;
       [idleLaneTickCause, idleLaneTickHold] = [workerHold.control === "HEAP" ? "memory" : "governor", { reason: workerHold.reason }];

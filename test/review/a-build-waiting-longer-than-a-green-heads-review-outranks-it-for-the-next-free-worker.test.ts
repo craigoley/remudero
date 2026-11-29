@@ -96,6 +96,7 @@ function daemonFixture(t: TestContext, ids: string[], opts: {
   clock: { ms: number }; ticks: number; laneCount?: number; governed?: () => QueueGovernorResult | undefined;
   onSleep?: (sleeps: number) => void; runOne?: DaemonDeps["runOne"]; isOpenPr?: DaemonDeps["isOpenPr"];
   checkPause?: DaemonDeps["checkPause"]; wip?: { limit: number; openPrCount: () => number };
+  adoptRunChildren?: DaemonDeps["adoptRunChildren"];
 }) {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15291-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -119,6 +120,7 @@ function daemonFixture(t: TestContext, ids: string[], opts: {
     now: () => new Date(opts.clock.ms),
     checkStop: () => sleeps >= opts.ticks ? "fixture done" : undefined,
     workerAdmissionHold: () => undefined,
+    ...(opts.adoptRunChildren ? { adoptRunChildren: opts.adoptRunChildren } : {}),
     ...(opts.governed ? { checkQueueGovernor: opts.governed } : {}),
     ...(opts.isOpenPr ? { isOpenPr: opts.isOpenPr } : {}),
     ...(opts.checkPause ? { checkPause: opts.checkPause } : {}),
@@ -375,6 +377,42 @@ async function openPrOnlyQueue(t: TestContext, laneCount: number): Promise<void>
 
 test("W1-T15291 criterion 4: a tick whose selection skips its only task for an open pull request stamps nothing and clears a stale stamp", async (t) => {
   await openPrOnlyQueue(t, 1);
+});
+
+/** An adopted child occupies the only lane; queued work beyond that lane budget was never offered. */
+async function adoptedChildWithNoOfferedBuild(t: TestContext) {
+  reset();
+  recordReading(NOW);
+  const clock = { ms: NOW };
+  let finishAdopted!: (result: never) => void;
+  const adoptedResult = new Promise<never>((resolve) => { finishAdopted = resolve; });
+  const d = daemonFixture(t, ["W1-T15401"], {
+    clock, ticks: 1, laneCount: 1,
+    adoptRunChildren: () => [{
+      started: true, runId: "adopted-W1-T15402", dir: "/not-read", pid: 1,
+      taskId: "W1-T15402", settled: adoptedResult,
+    }] as never,
+    onSleep: () => finishAdopted({
+      verdict: "merged", taskId: "W1-T15402", runId: "adopted-W1-T15402", merged: true, costUsd: 0,
+    } as never),
+  });
+  await d.run();
+  assert.deepEqual(d.started, [], "the adopted lane and the held child remain running without a new start");
+  assert.equal(d.yields().length, 1, "the REVIEW hold still runs for the occupied dispatch set");
+  return d;
+}
+
+test("W1-T15291 criterion 4: an adopted child plus work beyond lane budget leaves the selector's empty result unstamped", async (t) => {
+  await adoptedChildWithNoOfferedBuild(t);
+  assertOriginMainFixAdmission(NOW + MINUTE, NOW + 2 * MINUTE,
+    "an adopted child is not a candidate the selector offered");
+});
+
+test("W1-T15291 criterion 5: invariant:order-by-wait-only — adopted children cannot turn an empty selection into fix precedence", async (t) => {
+  await adoptedChildWithNoOfferedBuild(t);
+  const round = fixRound(21100, NOW + MINUTE, NOW + 2 * MINUTE);
+  assert.equal(round.consulted, 1, "fix admission consults the normal claim when selection offered no build");
+  assert.equal(round.grant, round.answer, "the occupied child does not alter origin/main's admission");
 });
 
 test("W1-T15291 criterion 5: invariant:order-by-wait-only — an open-PR-only queue at three lanes leaves fix admission origin/main's", async (t) => {
