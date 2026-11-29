@@ -1330,3 +1330,48 @@ test("W1-T15005 criterion 3: an owned conflicted head whose dispatch defers on a
     assert.equal(rounds.length, 1, `${where}: THE CLAIM: the moved-head deferral with no review in flight records its round, as today`);
   }
 });
+
+test("W1-T15005 criterion 3: a CodeQL repair whose round ended before any review claimed the head dispatches exactly as with no review rows", async (t) => {
+  // OBSERVED 2026-11-29 (review of a34c294d1a): with no review in flight, a CodeQL repair declined on a held branch claim
+  // (the inflight_lock_owner decline, no fix.dispatch). The claim freed, then reviews claimed the head and posted. The
+  // CodeQL key was released for every claim after it, so 5 real passes ran 3 rounds where origin/main and a no-review
+  // control run 0. A rung that stood down without fix.dispatch ran 4 rounds against 1.
+  const scannerBlocker = { kind: "codeql-singleton", headSha: HEAD, mergeCommitSha: "b".repeat(40),
+    alert: { alertNumber: 915005, ruleId: "js/test-rule", path: "src/example.ts", line: 15, message: "finding" } };
+  const view: Partial<OpenPrView> = { checksState: "green", reviewState: "success", mergeable: true, mergeableState: "blocked",
+    autoMergeArmed: true };
+  const rounds = async (ending: "declined" | "stood-down", reviews: boolean): Promise<number> => {
+    const d = dispatcher(t, [], view, false, undefined, { logToLedger: true });
+    Object.assign(d.pr, { scannerBlocker });
+    const pass = daemonPasses(t, d, false);
+    let held: { release(): void } | undefined;
+    if (ending === "declined") {
+      // Another live round holds this branch's claim, so the first round declines before it takes the branch.
+      const { owner } = await otherProcessOwner(t);
+      held = acquireInflightLock(join(d.root, "state/inflight"), "t15005-claim",
+        { run_id: "fix-round-elsewhere-15005", info: { pid: owner.owner_pid, startedAt: owner.owner_started_at } });
+      t.after(() => held?.release());
+    }
+    await pass();
+    held?.release();
+    for (let n = 2; n <= 5; n++) {
+      if (reviews) {
+        // A review of the head claims it and posts, as postReviewPending and the verdict write them, before this pass.
+        const run = `review-PR15005-after-${ending}-${n}`;
+        appendFileSync(d.ledgerPath, [claim(run, HEAD, { ts: new Date().toISOString() }),
+          { ...settled(run), state: "success", ts: new Date().toISOString() }].map((row) => `${JSON.stringify(row)}\n`).join(""));
+      }
+      await pass();
+    }
+    sweep.installDetachedWorkHost(undefined);
+    sweep.resetChildWork();
+    return d.seen.dispatched;
+  };
+  for (const ending of ["declined", "stood-down"] as const) {
+    const control = await rounds(ending, false);
+    const reviewed = await rounds(ending, true);
+    assert.equal(control, ending === "declined" ? 0 : 1,
+      `${ending}: control: with no review rows the repair runs ${ending === "declined" ? "no round" : "one round"}, then dedups`);
+    assert.equal(reviewed, control, `${ending}: THE CLAIM: reviews that claim the head after the round ended add no round: ${reviewed} vs ${control}`);
+  }
+});

@@ -17987,10 +17987,12 @@ function isDetachedFixDispatchFailure(line: Record<string, unknown>): boolean {
 }
 
 /** W1-T5951 — a CodeQL repair is dispatched unless its latest key row is followed by a dispatch failure for that key.
- *  W1-T15005: or by a review's wait on that key, or by a claim of a review of this head that came AFTER the latest key row
- *  with no real round (fix.dispatch/fix.retrigger) since: the key row is written before child admission, so such a claim
- *  shows a handoff that never ran. ORDER decides, never presence: a claim older than the latest key row, as an ended
- *  review leaves on a reviewed head, releases nothing, and the dedup reads exactly as with no review rows at all. */
+ *  W1-T15005: or by a review's wait on that key (sweep.fix_deferred_review_in_flight, retained through rotation), or by a
+ *  claim of a review of this head that came while the key's handoff was still pending: after the latest key row, before
+ *  any row of the round's own (see {@link codeqlRoundProgressed}) and with no real round (fix.dispatch/fix.retrigger)
+ *  since. The key row is written before child admission, so only such a claim shows a handoff that never ran. ORDER
+ *  decides, never presence: a claim older than the key row, as an ended review leaves on a reviewed head, or one after a
+ *  round that declined, stood down or otherwise got going, releases nothing, and the dedup reads as with no review rows. */
 function codeqlBlockerDispatched(lines: ReadonlyArray<Record<string, unknown>>, key: string,
   pr: Pick<OpenPrView, "prNumber" | "headSha" | "prUrl" | "taskId">): boolean {
   const fixTask = fixLedgerTaskIdFor(pr);
@@ -17998,17 +18000,31 @@ function codeqlBlockerDispatched(lines: ReadonlyArray<Record<string, unknown>>, 
   let dispatched = false;
   let claimedSince = false;
   let ranSince = false;
+  let progressedSince = false;
   for (const line of lines) {
     if (line.dedupe_key === key) {
-      if (line.step === CODEQL_BLOCKER_DISPATCH_STEP) [dispatched, claimedSince, ranSince] = [true, false, false];
+      if (line.step === CODEQL_BLOCKER_DISPATCH_STEP) [dispatched, claimedSince, ranSince, progressedSince] = [true, false, false, false];
       else if (isDetachedFixDispatchFailure(line) || line.step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP) dispatched = false;
       continue;
     }
-    if (!dispatched || line.head_sha !== pr.headSha) continue;
-    if ((line.step === "fix.dispatch" || line.step === "fix.retrigger") && line.task_id === fixTask) ranSince = true;
-    else if (line.step === "review.pending_posted" && !ranSince && reviewRowNamesPr(line, reviewKey, pr.prUrl)) claimedSince = true;
+    if (!dispatched) continue;
+    const atHead = line.head_sha === pr.headSha;
+    if ((line.step === "fix.dispatch" || line.step === "fix.retrigger") && atHead && line.task_id === fixTask) ranSince = true;
+    else if (codeqlRoundProgressed(line, pr, fixTask)) progressedSince = true;
+    else if (line.step === "review.pending_posted" && atHead && !ranSince && !progressedSince &&
+      reviewRowNamesPr(line, reviewKey, pr.prUrl)) claimedSince = true;
   }
   return dispatched && !(claimedSince && !ranSince);
+}
+
+/** W1-T15005: a row the CodeQL repair's own round writes once it runs past its handoff, each retained through rotation:
+ *  dispatchFix's head read (its `head-lookup` sweep.fix.prepare_timing row), a decline of its branch claim, or its rung's
+ *  stand-down or end. The sweep's own `dispatch-call` timing row is written by the dispatching pass, not by the round. */
+function codeqlRoundProgressed(line: Record<string, unknown>, pr: Pick<OpenPrView, "prNumber" | "headSha">, fixTask: string): boolean {
+  if (line.step === "sweep.fix.prepare_timing") return line.pr_number === pr.prNumber && line.stage === "head-lookup";
+  if (line.step === "sweep.fix.checkout_claim_declined") return line.pr_number === pr.prNumber && line.head_sha === pr.headSha;
+  return (line.step === "fix.stood_down" || line.step === "fix.done") && line.task_id === fixTask &&
+    (line.head_sha === undefined || line.head_sha === pr.headSha);
 }
 
 /** W1-T15005: did the LATEST fix attempt on `pr`'s current head yield to a review of that head without running a round?
