@@ -1054,6 +1054,9 @@ export function buildSweepHook(
   // W1-T9406: the triage evidence's own slice, held for this daemon's life the same way.
   const escalationTriageEvidence = createEscalationTriageHistoryReader({ slice: ESCALATION_TRIAGE_EVIDENCE_SLICE });
   const draftHook = buildInboxDraftHook(owner, repo, config, runId, log);
+  // 2026-11-29: the draft rung's batch, started at the end of a full pass and not awaited. From 2026-11-24 15:16Z a
+  // backlog of 29-51 due proposals made every pass draft 3 by model call before it settled, about 10 of its 14 minutes.
+  let draftRunning: Promise<void> | undefined;
   const planFilingFileCache = createPlanFilingFileCache();
   const reportPlanFilingClassification = createPlanFilingClassificationTelemetry(log);
   // W1-T4476 design (i): loaded ONCE, at daemon-start construction time — the same lifetime as
@@ -1296,8 +1299,12 @@ export function buildSweepHook(
     prelude.write(false);
     // W1-T192: the draft rung (fail-soft internally, its own try/catch) — a fired trigger
     // or an invalidated draft gets redrafted here, on the daemon's cadence, with no CLI
-    // invocation required.
-    await draftHook(tickRead);
+    // invocation required. One batch at a time: a pass that ends while one runs starts none.
+    if (!draftRunning) {
+      draftRunning = (async () => draftHook(tickRead))()
+        .catch((e: unknown) => log("inbox.draft_rung.error", { error: String((e as Error)?.message ?? e) }))
+        .finally(() => { draftRunning = undefined; });
+    }
     return reviewerCodeStale || thisPassPlanOnlyRunBranchReceipts.length > 0 || thisPassReviewInputViews.length > 0
       ? {
           ...(reviewerCodeStale ? { reviewerCodeStale } : {}),

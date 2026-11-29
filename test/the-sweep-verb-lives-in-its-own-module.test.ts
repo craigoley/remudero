@@ -350,3 +350,29 @@ test("W1-T9338: command composes a dry-run summary and contains enumeration fail
   assert.equal(await sweepCommand({ ...host, commandViews: () => { throw new Error("enumeration unavailable"); } }, ["--repo", "other"]), 1);
   assert.match(errors.join("\n"), /could not list open PRs for acme\/other: enumeration unavailable/);
 });
+
+test("2026-11-29: a full pass settles while its draft batch runs, and starts no second batch until that one ends", async (t) => {
+  const f = sweepFixture(t);
+  const batches: Array<{ settle: () => void; fail: (e: Error) => void }> = [];
+  (f.host as unknown as { buildInboxDraftHook: unknown }).buildInboxDraftHook = () => () =>
+    new Promise<void>((settle, fail) => { batches.push({ settle, fail }); });
+  const hook = buildSweepHook(f.host, "acme", "fixture", f.config, f.ledgerPath, "DETACH", f.plan,
+    f.log, undefined, {} as GitHub, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    async () => ({ openPrError: "snapshot unavailable" }) as never);
+  let timer: NodeJS.Timeout | undefined;
+  const settled = await Promise.race([hook().then(() => true),
+    new Promise<boolean>((done) => { timer = setTimeout(() => done(false), 2_000); })]);
+  clearTimeout(timer);
+  assert.equal(settled, true, "the pass settles without waiting for its draft batch");
+  assert.equal(batches.length, 1, "the pass started a batch");
+  await hook();
+  assert.equal(batches.length, 1, "a pass that ends while the batch runs starts none");
+  batches[0]!.fail(new Error("architect lost"));
+  await new Promise((done) => setImmediate(done));
+  assert.equal(f.logs.find((row) => row.step === "inbox.draft_rung.error")?.error, "architect lost",
+    "a batch that throws is logged, never an unhandled rejection");
+  await hook();
+  assert.equal(batches.length, 2, "once the batch ends, the next pass starts one");
+  batches[1]!.settle();
+});
