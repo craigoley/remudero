@@ -87,7 +87,7 @@ function fixture(t: TestContext) {
   };
   const pass = async (pr: OpenPrView, runId: string, overrides: Partial<SweepDeps> = {}) => {
     const deps: SweepDeps = {
-      runId, ledgerPath, readLedger: () => [...rows], appendLine: (_path, row) => log(row.step, row),
+      runId, ledgerPath, log, readLedger: () => [...rows], appendLine: (_path, row) => log(row.step, row),
       arm: () => {}, close: () => {}, escalate: () => {},
       dispatchFix: async (candidate, evidence) => {
         assert.ok(evidence.resumeCi);
@@ -108,7 +108,7 @@ function fixture(t: TestContext) {
     };
     return sweep.runSweep([pr], deps);
   };
-  return { handOff, pass, view, rows, log, initialHead, pushedHead, minedHeads, counts: () => ({ spawns, pushes, polls, reviews }) };
+  return { handOff, pass, view, rows, log, args, rungDeps, checkout, initialHead, pushedHead, minedHeads, counts: () => ({ spawns, pushes, polls, reviews }) };
 }
 
 test("test/fix-lane/a-fix-child-waiting-on-ci-exits-and-its-round-resumes-when-ci-settles.test.ts: the pushed child hands off without polling", async (t) => {
@@ -169,6 +169,78 @@ test("a settled handoff waits for host admission before it detaches", async (t) 
   });
   await sweep.drainDetachedSweepActions();
   assert.equal(f.counts().reviews, 1);
+});
+
+test("a concurrent sweep defers while a resume holds the in-process task claim", async (t) => {
+  const f = fixture(t);
+  await f.handOff();
+  const pr = f.view(f.pushedHead, "green");
+  const began = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const working = f.pass(pr, "resumed-in-process", {
+    dispatchFix: async () => { began.resolve(); await release.promise; return true; },
+  });
+  await began.promise;
+  try {
+    const contender = await f.pass(pr, "concurrent-contender");
+    assert.equal(contender.actions.find(action => action.prNumber === prNumber)?.acted, false);
+    assert.equal(f.rows.findLast(row => row.step === "sweep.disposed")?.stand_down_reason, "a fix round for this task is still live");
+    assert.equal(f.counts().reviews, 0);
+  } finally {
+    release.resolve();
+    await working;
+  }
+});
+
+test("a resumed green proof round uses its archived report for repair", async (t) => {
+  const f = fixture(t);
+  await f.handOff();
+  for (const bodyRepair of [true, false]) {
+    const proofs = [{ claim: "a discriminating proof is required", proof: "grep: x in src/example.ts",
+      proofExec: "executed_stale" as const }];
+    const outcome = await runFixRung({
+      ...f.args(f.pushedHead, f.checkout),
+      resumeCi: { state: "green", handoff: {
+        headSha: f.pushedHead, priorHeadSha: f.initialHead, roundId: "proof-round", strikes: 1, retriggers: 0,
+        mode: "proof-discrimination", proofDiscrimination: { bodyRepair, proofs },
+        transcript: { runId: "fix-child", rung: "fix-1-10" },
+      } },
+      readCiWaitTranscript: async () => "FIX_OUTCOME: FIXED without proposing a proof",
+      deps: f.rungDeps,
+    });
+    if (bodyRepair) {
+      assert.equal(outcome.outcome, "stood_down");
+      assert.match(outcome.reason ?? "", /capped proof not repaired in the PR body/);
+    } else {
+      assert.equal(outcome.outcome, "fixed");
+    }
+  }
+});
+
+test("an unchanged failed review on a resumed head records a false block", async (t) => {
+  const f = fixture(t);
+  await f.handOff();
+  const claim = "the same unmet criterion";
+  let reviewed = false;
+  const args = f.args(f.pushedHead, f.checkout);
+  const outcome = await runFixRung({
+    ...args,
+    resumeCi: { state: "green", handoff: {
+      headSha: f.pushedHead, priorHeadSha: f.pushedHead, roundId: "false-block", strikes: 1, retriggers: 0,
+      mode: "reviewer-unmet", priorUnmetClaims: [claim],
+    } },
+    deps: {
+      ...f.rungDeps,
+      runReview: async () => {
+        reviewed = true;
+        return { ...args.initialReview, state: "failure", headSha: f.pushedHead,
+          criteria: [{ claim, proof: "grep: x in src/example.ts", met: false, reason: "still absent" }] };
+      },
+      readLiveState: async () => ({ ok: true, state: reviewed ? "CLOSED" : "OPEN" }),
+    },
+  });
+  assert.equal(outcome.outcome, "stood_down");
+  assert.equal(f.rows.some(row => row.step === "fix.false_block"), true);
 });
 
 test("W1-T15286 invariant one-round-per-head: a live sibling holds the task and two later passes resume only once", async (t) => {
