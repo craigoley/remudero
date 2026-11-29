@@ -10,6 +10,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { gzipSync } from "node:zlib";
 import { buildSweepEffects, FixRoundPushError, pushFixRound, runTask } from "#test/helpers/run-task-test.js";
 import type { Config } from "#src/lib/config.js";
 import { appendLedger } from "#src/lib/ledger.js";
@@ -357,6 +358,7 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
     let liveHead = headSha;
     let mergeable = true;
     let corruptArchive = false;
+    let securityState = "PENDING";
     const rotation = new Date().toISOString().replace(/[:.]/g, "-");
     const archive = join(fx.root, "state", `ledger.${rotation}.ndjson.gz`);
     let resumed = 0;
@@ -392,8 +394,9 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
       },
       restRollupForImpl: async (_owner: string, _repo: string, sha: string) => {
         assert.equal(sha, headSha);
-        return [];
+        return [{ name: "ci-gate", conclusion: "FAILURE" }, { context: "security-merge-policy", state: securityState }];
       },
+      readRequiredContextsImpl: () => ["ci-gate", "security-merge-policy"],
       fetchCiFailuresImpl: async () => knownFailures,
       registeredWorktreeOwnerImpl: () => (++ownerReads === 1 ? join(fx.root, "worktrees", "owner") : undefined),
       registeredOwnerRecovery: {
@@ -463,18 +466,23 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
       prNumber: 2890, prUrl, headSha, taskId: task.id, priorStrikes: 1, mergeState: "clean",
       checksState: "red", unmetCriteria: [],
     } as never, { unmetCriteria: [], resumeCi: { handoff: handedOff, state: "red" } }));
-    appendLedger(ledgerPath, { step: "fix.ci_wait_handoff", run_id: "fixture-child", task_id: task.id,
-      pr_number: 2890, pr_url: prUrl, head_sha: headSha, handoff: handedOff });
+    const handoffRow = { step: "fix.ci_wait_handoff", run_id: "fixture-child", task_id: task.id,
+      pr_number: 2890, pr_url: prUrl, head_sha: headSha, handoff: handedOff, ts: new Date().toISOString() };
+    const compressedHandoff = gzipSync(JSON.stringify(handoffRow) + "\n");
+    writeFileSync(archive, compressedHandoff);
     liveHead = "another-head";
     assert.match(JSON.stringify(await resume()), /head is no longer current/);
     liveHead = headSha;
     mergeable = false;
     assert.match(JSON.stringify(await resume()), /head is now conflicted/);
     mergeable = true;
+    assert.match(JSON.stringify(await resume()), /handoff checks changed/);
+    assert.equal(resumed, 0);
+    securityState = "SUCCESS";
     corruptArchive = true;
     assert.match(JSON.stringify(await resume()), /CI handoff history could not be read/);
     corruptArchive = false;
-    rmSync(archive);
+    writeFileSync(archive, compressedHandoff);
     await resume();
     assert.equal(resumed, 1);
     assert.match(JSON.stringify(await resume()), /already consumed or replaced/);

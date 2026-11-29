@@ -3272,15 +3272,15 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
   /** The protection of the PR's own base branch, read fresh from the PR: undefined when the PR or its protection is
    *  unreadable, so only ci-gate's own required list can release a hold. */
-  const readPrBaseRequiredChecks = async (pr: OpenPrView): Promise<BaseRequiredChecks | undefined> => {
+  const readPrBaseRequiredChecks = async (pr: OpenPrView, liveBase?: { ref?: unknown }): Promise<BaseRequiredChecks | undefined> => {
     if (deps.readRequiredContextsImpl) {
       return { checks: new Map((deps.readRequiredContextsImpl(owner, repo) ?? []).map(name => [name, null])), complete: true };
     }
     let base: string | undefined;
     try {
-      const view = await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`], { fresh: true }) as
-        { base?: { ref?: unknown } } | undefined;
-      base = typeof view?.base?.ref === "string" && view.base.ref.length > 0 ? view.base.ref : undefined;
+      const branch = liveBase ?? (await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`], { fresh: true }) as
+        { base?: { ref?: unknown } } | undefined)?.base;
+      base = typeof branch?.ref === "string" && branch.ref.length > 0 ? branch.ref : undefined;
     } catch (error) {
       log("sweep.prior_round_hold.base_unreadable", { pr_number: pr.prNumber, head_sha: pr.headSha, error: String(error) });
       return undefined;
@@ -5915,10 +5915,18 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const resumeCi = evidence.resumeCi;
         if (resumeCi) {
           const live = await readJsonImpl(singlePrRestArgs(owner, repo, pr.prNumber), { fresh: true }) as
-            { state?: string; head?: { sha?: string }; mergeable?: boolean } | undefined;
+            { state?: string; head?: { sha?: string }; base?: { ref?: string }; mergeable?: boolean } | undefined;
           if (live?.state !== "open" || live.head?.sha !== pr.headSha)
             return { roundNotRun: true, reason: "CI handoff head is no longer current" };
           if (live.mergeable === false) return { roundNotRun: true, reason: "CI handoff head is now conflicted" };
+          const [rollup, protection] = await Promise.all([
+            readCiGateRollup(pr, args => readJsonImpl(args, { fresh: true })),
+            readPrBaseRequiredChecks(pr, live.base),
+          ]);
+          const required = protection?.checks.keys();
+          const names = required === undefined ? [...requiredChecks] : [...required];
+          if (!checksSettleFixHandoff(rollup, names, resumeCi.state))
+            return { roundNotRun: true, reason: "CI handoff checks changed before the round resumed" };
           const history = await readSweepRepairHistory(ledgerPath);
           if (!history.ok) return { roundNotRun: true, reason: "CI handoff history could not be read" };
           if (!consumeFixCiHandoff(pr, resumeCi, history.rows, log)) return { roundNotRun: true, reason: "CI handoff was already consumed or replaced" };
@@ -10176,6 +10184,13 @@ export function pendingQualityGateNames(rollup: RollupCheckEntry[] | undefined, 
   const running = gate.filter((c) => !REQUIRED_CHECK_FAIL.has(rollupState(c)) && !REQUIRED_CHECK_OK.has(rollupState(c)));
   const unregistered = [...new Set(requiredCheckNames ?? [])].filter((name) => name !== REVIEW_CONTEXT && !seen.has(name));
   return [...new Set([...running.map((c) => c.name ?? c.context ?? "unknown"), ...unregistered])].sort();
+}
+
+/** The fresh exact-head gate must still agree with the sweep's settled snapshot. */
+function checksSettleFixHandoff(rollup: RollupCheckEntry[] | undefined, required: string[], state: "green" | "red"): boolean {
+  if (checksStateFromRollup(rollup, required) !== state) return false;
+  const { gate, missingRequired } = requiredCheckGate(rollup, required);
+  return !missingRequired && gate.every(entry => REQUIRED_CHECK_OK.has(rollupState(entry)) || REQUIRED_CHECK_FAIL.has(rollupState(entry)));
 }
 
 /** Job-level statuses {@link stalledRunReason} treats as that job having reached a final state. */
@@ -23624,7 +23639,7 @@ export function productionFixAdmissionResidents(
   });
   const own = reading.entries.find((entry) => entry.id === ownReservationId && entry.status === "owned" &&
     !entry.occupancyReleased && entry.workerClass === "fix");
-  const [ownResident] = own === undefined ? [] : residentsOf(readFile, [own.path]);
+  const [ownResident] = own === undefined ? [] : residentsOf(readFile, [own.path], undefined, { includeRss: true });
   const ownFix = ownResident === undefined ? undefined : "unread" in ownResident ? {} :
     { residentMib: ownResident.mib, rssMib: ownResident.rssMib };
   Object.defineProperties(out, {
@@ -23862,14 +23877,16 @@ export function createSweepFixAdmissionController(input: {
       : liveHostedChildChargeMib(liveChildren.filter((child) => child.workerClass === "fix"), estimates);
     // W1-T15115: a run child claims for its own running tree, whose resident the headroom already holds, so its claim
     // is charged only the rest of the estimate: the parent's admission is not charged a second time in the child.
-    const ownResidentMib = Math.min(reading?.ownFix?.rssMib ?? reading?.ownFix?.residentMib ?? 0, fix.estimateMib);
-    unclaimedOwnMib = reservations === 0 ? ownResidentMib : 0;
+    const ownResidentMib = reading?.ownFix?.residentMib ?? 0;
+    const ownSwapMib = fixSwapMib(ownResidentMib, reading?.ownFix?.rssMib);
+    const ownCreditMib = Math.min(ownResidentMib, fix.estimateMib) - ownSwapMib;
+    unclaimedOwnMib = reservations === 0 ? ownCreditMib : 0;
     charge = {
       headroomMib: Math.max(0, pressure.availableMib - pressure.floorMib),
       reviewChargeMib: fixAdmissionChargeMib(charged(), review.estimateMib, residents?.review),
       // W1-T15115: with the live entries read, a reservation whose child is visible is charged through that entry.
       fixChargeMib: liveChildren === undefined ? fixAdmissionChargeMib(reservations, fix.estimateMib, residents?.fix)
-        : Math.max(0, fix.estimateMib * held.filter((r) => r.matched === undefined).length - ownResidentMib),
+        : Math.max(0, fix.estimateMib * held.filter((r) => r.matched === undefined).length - (reservations > 0 ? ownCreditMib : 0)),
       fixEstimateMib: fix.estimateMib,
       fixEstimateSource: fix.samples > 0 ? "measured" : "default-unmeasured",
       ...(fix.basis ? { fixEstimateBasis: fix.basis } : {}),
@@ -23887,6 +23904,8 @@ export function createSweepFixAdmissionController(input: {
       charge.admissionRung = "fits";
       return;
     }
+    // A softer estimate cannot free RAM a live child needs to bring its own pages back from swap.
+    if (reservations === 0 && ownSwapMib > Math.max(0, left - charge.liveChildChargeMib)) return;
     // Nothing to wait for: one is admitted, never wedged, while nothing else is outstanding (pressureWorkers' rule).
     if (pressure.tier === "nothing-to-wait-for" && charged() + reservations === 0) {
       available = 1;
@@ -27017,7 +27036,7 @@ async function runSweepPinned(
       }
       const evidence: FixDispatchEvidence = { unmetCriteria: pr.unmetCriteria, resumeCi: { handoff, state },
         ...(state === "red" ? { ciFailures: pr.ciFailures ?? [] } : { proofDiscrimination: handoff.proofDiscrimination }) };
-      const run = (onPhase?: DetachedFixPhaseObserver) => claim.run(() => deps.dispatchFix(pr, evidence, onPhase, claim.control));
+      const run = (onPhase?: DetachedFixPhaseObserver, decided = evidence) => claim.run(() => deps.dispatchFix(pr, decided, onPhase, claim.control));
       if (deps.detachFixWait) return await detachFixDispatch(pr, run, claim, undefined, evidence);
       const outcome = await run();
       return fixClaimDeclinedReason(outcome) ?? fixRoundNotRunReason(outcome);
