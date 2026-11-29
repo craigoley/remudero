@@ -1306,8 +1306,9 @@ export function buildSweepHook(
     // W1-T192: the draft rung (fail-soft internally, its own try/catch) — a fired trigger
     // or an invalidated draft gets redrafted here, on the daemon's cadence, with no CLI
     // invocation required. One batch at a time: a pass that ends while one runs starts none.
-    if (!draftRunning && (draftStartedAtMs === undefined || Date.now() - draftStartedAtMs >= INBOX_DRAFT_BATCH_MIN_GAP_MS)) {
-      draftStartedAtMs = Date.now();
+    const passEndMs = systemClock.now();
+    if (!draftRunning && (draftStartedAtMs === undefined || passEndMs - draftStartedAtMs >= INBOX_DRAFT_BATCH_MIN_GAP_MS)) {
+      draftStartedAtMs = passEndMs;
       draftRunning = (async () => draftHook(tickRead))()
         .catch((e: unknown) => log("inbox.draft_rung.error", { error: String((e as Error)?.message ?? e) }))
         .finally(() => { draftRunning = undefined; });
