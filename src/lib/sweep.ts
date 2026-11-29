@@ -7588,7 +7588,11 @@ function reviewDemandLooping(pr: OpenPrView, policy: SweepPolicy, _ageDays: numb
  *  {@link OpenPrView} and never set by a producer: {@link promiseHarvestRetryView} sets it when a hold cause replaced the
  *  producer's `owner-pid-dead`, so the alongside-CI row still sees the producer's proof of death. The green-check rows
  *  never read it. */
-type SweepPrView = OpenPrView & { reviewPendingOwnerPidProven?: true; reviewWithheld?: ReviewWithheldLadder };
+type SweepPrView = OpenPrView & {
+  reviewPendingOwnerPidProven?: true;
+  reviewWithheld?: ReviewWithheldLadder;
+  pendingProofWaitReason?: string;
+};
 
 /** W1-T13945 — the withheld-verdict ladder the sweep derived for this view. Sweep-local like `reviewPendingOwnerPidProven`:
  *  it is derived from the ledger inside the sweep, never assigned by an `OpenPrView` producer, so it is not an `OpenPrView`
@@ -15357,6 +15361,10 @@ export function deriveDisposition(
     // The safe fallback is the LEAST permissive disposition — escalate, never arm.
     return { disposition: "blocked-ambiguous", blocker: "other", reason: "default (no rule matched) — escalating" };
   }
+  const proofWait = (pr as SweepPrView).pendingProofWaitReason;
+  if (proofWait !== undefined && (rule.disposition === "wait" || isReviewLaneDisposition(rule.disposition))) {
+    return { disposition: "wait", blocker: "awaiting-review", reason: proofWait };
+  }
   const reason = rule.reason(pr, policy, ageDays, now);
   // W1-T1201: the clamp can only ever SUPPRESS the bare stale row, the only row reading the
   // computed scalar. When the raw activity age would have crossed that threshold and the clamped
@@ -19184,6 +19192,7 @@ interface PriorActions {
    *  other sets: that proves only the LANE WAS INVOKED, and keying on the attempt suppressed the
    *  same input forever after one no-op invocation. W1-T1213 split off {@link reviewRefused}. */
   reviewDelivered: Set<string>;
+  reviewProofWait: Map<string, string>;
   /** Exact-input keys with an explicit refusal that still suppresses this input — every refusal
    *  EXCEPT the class {@link isReopenedClosedLifecycleRefusal} names as provably stale. A refusal
    *  leaves GitHub's status untouched, so without a key the lane would re-invoke the same input every
@@ -19382,48 +19391,81 @@ export function reviewWithheldLadder(
   };
 }
 
-/** W1-T11132 criterion 2. True when the head's latest review is pending for NO cause but `inconclusive_load` proofs and
- *  this pass's own host load sample is strictly below the load the proof failed under (read from the recorded load,
- *  no fixed threshold). An unreadable sample or recording compares as "not lower": no retry on a guess. */
+/** Whether a pending proof can retry this pass. Inconclusive load needs a strictly lower load sample and any
+ *  backoff to have elapsed. A proof whose sandbox failed to start can retry immediately. */
 export function inconclusiveLoadLowered(
   pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>, sample: () => HostLoadSample,
+  now: number = systemClock.now(),
 ): boolean {
-  return pendingProofRetryCause(pr, lines, sample) !== undefined;
+  return pendingProofRetryCause(pr, lines, sample, now) !== undefined;
 }
 
-/** W1-T15100 — why {@link inconclusiveLoadLowered} re-reviews: `inconclusive-load` when any held proof concluded nothing
- *  under load (and the load is now lower), `sandbox-start-failed` when every held proof's sandbox failed its start
- *  check, which learned nothing about load. `undefined` when it does not re-review. */
+type PendingProofRetryCause = "inconclusive-load" | "sandbox-start-failed";
+type PendingProofRetryDecision = { cause: PendingProofRetryCause; waitReason?: never } | { waitReason: string; cause?: never };
+
 export function pendingProofRetryCause(
   pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>, sample: () => HostLoadSample,
-): "inconclusive-load" | "sandbox-start-failed" | undefined {
-  const lowered = inconclusiveLoadLoweredRow(pr, lines, sample);
-  return lowered === false ? undefined : lowered;
+  now: number = systemClock.now(),
+): PendingProofRetryCause | undefined {
+  return pendingProofRetryDecision(pr, lines, sample, now)?.cause;
 }
 
-function inconclusiveLoadLoweredRow(
-  pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>, sample: () => HostLoadSample,
-): false | "inconclusive-load" | "sandbox-start-failed" {
-  if (pr.reviewState !== "pending") return false;
+function heldProofVerdict(row: Record<string, unknown> | undefined): ReviewVerdict | undefined {
+  if (row?.step !== "review.posted" || row.state !== "pending") return undefined;
+  const verdict = row.decision_verdict as ReviewVerdict | undefined;
+  if (verdict?.cannotEvaluate === true || verdict?.promisedFollowUpObservation?.state === "unknown" ||
+      verdict?.testTheater || verdict?.criteriaTampered ||
+      verdict?.criteria?.some(c => !c.met && !proofConcludedNothing(c.proof_exec))) return undefined;
+  return verdict;
+}
+
+const INCONCLUSIVE_LOAD_FIRST_BACKOFF_MS = 5 * 60_000;
+
+function pendingProofRetryDecision(
+  pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>, sample: () => HostLoadSample, now: number,
+): PendingProofRetryDecision | undefined {
+  if (pr.reviewState !== "pending") return undefined;
   const taskId = reviewOutcomeTaskIdFor(pr);
   const rows = lines.filter(row => row.task_id === taskId && row.pr_url === pr.prUrl && row.head_sha === pr.headSha &&
     isReviewOutcomeLedgerRow(row));
   const row = rows.at(-1);
-  if (row?.step !== "review.posted" || row.state !== "pending") return false;
-  if (row.review_input_digest !== undefined && pr.reviewInputDigest !== undefined && row.review_input_digest !== pr.reviewInputDigest) return false;
-  if (pr.reviewPendingSince && typeof row.ts === "string" && Date.parse(pr.reviewPendingSince) > Date.parse(row.ts)) return false;
-  const verdict = row.decision_verdict as ReviewVerdict | undefined;
-  const inconclusive = verdict?.criteria?.filter(criterion => criterion.proof_exec === "inconclusive_load") ?? [];
-  // W1-T15100: a proof whose sandbox never started learned nothing about load, so it is re-reviewed on the next pass.
-  const startFailed = verdict?.criteria?.filter(criterion => criterion.proof_exec === "sandbox_start_failed") ?? [];
-  if (inconclusive.length + startFailed.length === 0 || verdict?.cannotEvaluate === true ||
-    verdict?.promisedFollowUpObservation?.state === "unknown") return false;
-  if (verdict?.criteria.some(c => !c.met && !proofConcludedNothing(c.proof_exec)) || verdict?.testTheater || verdict?.criteriaTampered) return false;
-  if (inconclusive.length === 0) return "sandbox-start-failed";
+  const verdict = heldProofVerdict(row);
+  if (row === undefined || verdict?.criteria === undefined) return undefined;
+  if (row.review_input_digest !== undefined && pr.reviewInputDigest !== undefined && row.review_input_digest !== pr.reviewInputDigest) return undefined;
+  const postedAt = typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
+  if (pr.reviewPendingSince && Date.parse(pr.reviewPendingSince) > postedAt) return undefined;
+  const inconclusive = verdict.criteria.filter(criterion => criterion.proof_exec === "inconclusive_load");
+  if (inconclusive.length === 0) {
+    return verdict.criteria.some(criterion => criterion.proof_exec === "sandbox_start_failed") ? { cause: "sandbox-start-failed" } : undefined;
+  }
+
+  // Legacy rows without a digest can release their pending hold, but cannot establish a repeated exact-input hold.
+  let streak = 1;
+  if (pr.reviewInputDigest !== undefined && row.review_input_digest === pr.reviewInputDigest) {
+    for (let i = rows.length - 2; i >= 0; i--) {
+      const previous = rows[i];
+      if (previous.step !== "review.posted") continue;
+      if (previous.review_input_digest !== pr.reviewInputDigest) break;
+      const previousCriteria = heldProofVerdict(previous)?.criteria;
+      if (previousCriteria === undefined || !previousCriteria.some(criterion => criterion.proof_exec === "inconclusive_load")) break;
+      streak++;
+    }
+  }
+  const repeated = streak > 1 && Number.isFinite(postedAt);
+  if (repeated) {
+    const remainingMs = INCONCLUSIVE_LOAD_FIRST_BACKOFF_MS * 2 ** (streak - 2) - (now - postedAt);
+    if (remainingMs > 0) {
+      return { waitReason: `proof inconclusive under host load ${streak} times — backoff has ${Math.ceil(remainingMs / 60_000)}m remaining` };
+    }
+  }
+
   const recorded = inconclusive.map(criterion => recordedLoad1(criterion.load)).filter((n): n is number => n !== undefined);
-  if (recorded.length !== inconclusive.length) return false;
-  const now = sample().load1;
-  return now !== undefined && now < Math.min(...recorded) ? "inconclusive-load" : false;
+  if (recorded.length !== inconclusive.length) return undefined;
+  const currentLoad = sample().load1;
+  const recordedLoad = Math.min(...recorded);
+  if (currentLoad !== undefined && currentLoad < recordedLoad) return { cause: "inconclusive-load" };
+  return repeated ? { waitReason: `proof inconclusive under host load ${streak} times — backoff elapsed, waiting for load1 below ${recordedLoad}` }
+    : undefined;
 }
 
 /** W1-T13380: the reviewer outcome a review run records when its reviewer could not start (a spawn error). */
@@ -19526,17 +19568,19 @@ function promiseHarvestRetryView(
 ): SweepPrView {
   // W1-T13380: the sweep runs each review in process, so this process's code sha is the next review's (as W1-T13193's producer).
   const started = reviewStartFailures(view, lines, runningReviewerCodeSha());
-  const pr: SweepPrView = started.held === undefined || view.reviewSetupRefused !== undefined ? view
+  let pr: SweepPrView = started.held === undefined || view.reviewSetupRefused !== undefined ? view
     : { ...view, reviewSetupRefused: started.held };
   // A completed harvest hold proves no review owns this pending status; reuse the unattended-review route.
   // W1-T14035: a hold cause keeps its precedence over the producer's `owner-pid-dead`, as before; the producer's proof rides
   // along as a sweep-local flag that only the alongside-CI row and reviewDemandLooping read.
   const proven = producerProvedOwnerDead(pr) ? { reviewPendingOwnerPidProven: true as const } : {};
-  const retryCause = incompletePromiseHarvestFromLedger(pr, lines) ? undefined : pendingProofRetryCause(pr, lines, sample);
-  const result: SweepPrView = incompletePromiseHarvestFromLedger(pr, lines)
+  const incompleteHarvest = incompletePromiseHarvestFromLedger(pr, lines);
+  const proofRetry = incompleteHarvest ? undefined : pendingProofRetryDecision(pr, lines, sample, now);
+  if (pr.pendingProofWaitReason !== proofRetry?.waitReason) pr = { ...pr, pendingProofWaitReason: proofRetry?.waitReason };
+  const result: SweepPrView = incompleteHarvest
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "promise-harvest-incomplete" }
-    : retryCause !== undefined
-    ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: retryCause }
+    : proofRetry?.cause !== undefined
+    ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: proofRetry.cause }
     : pr.reviewState === "pending" && started.standing !== undefined &&
       (pr.reviewPendingOwnerGone === undefined || pr.reviewPendingOwnerGone === "owner-pid-dead") &&
       (pr.reviewPendingStatusRunId === undefined || pr.reviewPendingStatusRunId === pr.reviewPendingOwnerRunId)
@@ -19685,6 +19729,7 @@ export function postReviewFailureHistoryDisposition(
   policy: SweepPolicy,
   now: number,
 ): DispositionResult | undefined {
+  if ((pr as SweepPrView).pendingProofWaitReason !== undefined) return undefined;
   const eligible =
     pr.checksState === "green" &&
     pr.requiredContextsUnreadable !== true &&
@@ -20641,6 +20686,7 @@ function priorActionsFromLedger(
   lines: ReadonlyArray<Record<string, unknown>>,
   openPrs?: ReadonlyArray<OpenPrView>,
   sample: () => HostLoadSample = sampleHostLoad,
+  now: number = systemClock.now(),
 ): PriorActions {
   const armed = new Set<string>();
   const fixed = new Set<string>();
@@ -20649,6 +20695,7 @@ function priorActionsFromLedger(
   const depReviewed = new Set<string>();
   const depReviewHoldDigests = new Map<string, string>();
   const reviewDelivered = new Set<string>();
+  const reviewProofWait = new Map<string, string>();
   // W1-T5840 — exact-input keys whose NEWEST delivered verdict is a failure, with its post time.
   const reviewDeliveredFailureAt = new Map<string, number>();
   const reviewRefused = new Set<string>();
@@ -20908,8 +20955,13 @@ function priorActionsFromLedger(
     const key = reviewOutcomeKeyForPr(pr);
     // W1-T12994: a pending cannot-evaluate hold whose owner is proven dead is no standing verdict either. Released HERE, in the
     // set the walk, the claim and review admission all read, so none of them can dedup what another decided to run.
-    if (reviewDeliveredFailureOvertaken(pr, reviewDeliveredFailureAt.get(key)) || incompletePromiseHarvestFromLedger(pr, lines) ||
-        inconclusiveLoadLowered(pr, lines, sample) || pendingHoldOwnerProvenDead(pr, lines)) reviewDelivered.delete(key);
+    if (reviewDeliveredFailureOvertaken(pr, reviewDeliveredFailureAt.get(key)) || incompletePromiseHarvestFromLedger(pr, lines)) {
+      reviewDelivered.delete(key);
+      continue;
+    }
+    const proofRetry = pendingProofRetryDecision(pr, lines, sample, now);
+    if (proofRetry?.waitReason !== undefined) reviewProofWait.set(key, proofRetry.waitReason);
+    else if (proofRetry?.cause !== undefined || pendingHoldOwnerProvenDead(pr, lines)) reviewDelivered.delete(key);
   }
   return {
     armed,
@@ -20919,6 +20971,7 @@ function priorActionsFromLedger(
     depReviewed,
     depReviewHoldDigests,
     reviewDelivered,
+    reviewProofWait,
     reviewRefused,
     reviewRetryableThrows,
     reviewFreshnessRefusals,
@@ -25722,7 +25775,7 @@ async function runSweepPinned(
       ...(load ? { loaded_rotations: load.rotations, digest_hits: load.digestHits, digest_misses: load.digestMisses } : {}),
       ...(armVerdictHistory.error !== undefined ? { error: armVerdictHistory.error } : {}) });
   };
-  const prior = priorActionsFromLedger(ledgerLines, openPrs, deps.sampleLoad);
+  const prior = priorActionsFromLedger(ledgerLines, openPrs, deps.sampleLoad, now);
   const freshnessBackoff = async (
     refusals: ReadonlyMap<string, ReviewerCodeFreshnessRefusal>, pr: OpenPrView,
   ): Promise<string | undefined> => {
@@ -26741,7 +26794,12 @@ async function runSweepPinned(
     claimedReviewKeys.add(reviewKey);
     try {
       const freshLines = readLedger(deps.ledgerPath);
-      const fresh = priorActionsFromLedger(freshLines, openPrs, deps.sampleLoad);
+      const fresh = priorActionsFromLedger(freshLines, [pr], deps.sampleLoad, now);
+      const proofWait = fresh.reviewProofWait.get(reviewKey);
+      if (proofWait !== undefined) {
+        claimedReviewKeys.delete(reviewKey);
+        return { ok: false, deduped: false, wait: true, reason: proofWait };
+      }
       const delivered = fresh.reviewDelivered.has(reviewKey) && !incompletePromiseHarvestFromLedger(pr, freshLines);
       // W1-T12994: the walk's own rule, read again under the claim on the fresh ledger.
       const deliveredRule = deliveredKeyReviewDecision(pr, delivered, freshLines, reviewKey);
@@ -33043,8 +33101,8 @@ export function observeLightPassReviewEligibility(
   if (openPrs.length === 0 || deps.dryRun) return [];
   const now = deps.now ? deps.now() : systemClock.now();
   const lines = (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath);
-  const retryViews = openPrs.map(pr => promiseHarvestRetryView(pr, lines, deps.sampleLoad));
-  const prior = priorActionsFromLedger(lines, retryViews, deps.sampleLoad);
+  const retryViews = openPrs.map(pr => promiseHarvestRetryView(pr, lines, deps.sampleLoad, now));
+  const prior = priorActionsFromLedger(lines, retryViews, deps.sampleLoad, now);
   const views = retryViews.map(pr => completedRefusalRetryView(pr, prior));
   const freshnessBackoffs = new Set<string>();
   for (const pr of views) {
@@ -33277,8 +33335,8 @@ async function runSweepLightPassCore(
   const ownNumbers = new Set(openPrs.map((pr) => pr.prNumber));
   let queuePrs = deps.snapshotOpenPrs === undefined ? openPrs
     : [...openPrs, ...deps.snapshotOpenPrs.filter((pr) => !ownNumbers.has(pr.prNumber))];
-  queuePrs = queuePrs.map(pr => promiseHarvestRetryView(pr, selectionLedgerLines, deps.sampleLoad));
-  const selectionPrior = priorActionsFromLedger(selectionLedgerLines, queuePrs, deps.sampleLoad);
+  queuePrs = queuePrs.map(pr => promiseHarvestRetryView(pr, selectionLedgerLines, deps.sampleLoad, now));
+  const selectionPrior = priorActionsFromLedger(selectionLedgerLines, queuePrs, deps.sampleLoad, now);
   queuePrs = queuePrs.map(pr => completedRefusalRetryView(pr, selectionPrior));
   openPrs = queuePrs.filter((pr) => ownNumbers.has(pr.prNumber));
   const freshnessBackoffs = new Set<string>();
@@ -33722,7 +33780,8 @@ async function runSweepLightPassCore(
       return;
     }
     refillViewReadAtMs = deps.now ? deps.now() : systemClock.now();
-    const freshViews = fresh.map(pr => completedRefusalRetryView(promiseHarvestRetryView(pr, selectionLedgerLines, deps.sampleLoad), selectionPrior));
+    const freshViews = fresh.map(pr => completedRefusalRetryView(
+      promiseHarvestRetryView(pr, selectionLedgerLines, deps.sampleLoad, refillViewReadAtMs), selectionPrior));
     const refillCandidates = freshViews.filter((pr) => {
       const key = lightPassHeadKey(pr);
       if (refilledHeads.has(key) || lightPassReservedHeads.has(key)) return false;
