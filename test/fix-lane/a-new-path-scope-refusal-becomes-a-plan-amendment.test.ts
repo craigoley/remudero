@@ -130,6 +130,8 @@ test("W1-T14819 criterion 3: other scope refusals still escalate", async (t) => 
 async function scopeRound(t: TestContext, mode: "new-path" | "missing-shard") {
   const repo = gitRepo({ scope: t });
   const remote = gitRepo({ scope: t, bare: true });
+  repo.git("config", "user.name", "Scope fixture");
+  repo.git("config", "user.email", "scope-fixture@example.invalid");
   const declared = "src/lib/verified.ts";
   const branch = `run-${taskId}-1795967717000`;
   const write = (file: string, text: string) => {
