@@ -931,6 +931,10 @@ export function sweepCreditCandidates(
     { creditOverridePath: planCreditOverridePath(checkoutRoot) });
 }
 
+/** 2026-11-29: the least time between two inbox draft batch starts in the daemon's full passes. 11-27 to 11-29 ran
+ *  24 to 29 batches a day, one per slow pass; 50 minutes, at most 28.8 a day, keeps that rate once passes are short. */
+export const INBOX_DRAFT_BATCH_MIN_GAP_MS = 50 * 60_000;
+
 /**
  * The daemon's per-iteration sweep hook (acceptance 4: the SAME runSweep the CLI
  * uses). Best-effort by the DaemonDeps.sweep contract — swallows its own errors so
@@ -1056,7 +1060,9 @@ export function buildSweepHook(
   const draftHook = buildInboxDraftHook(owner, repo, config, runId, log);
   // 2026-11-29: the draft rung's batch, started at the end of a full pass and not awaited. From 2026-11-24 15:16Z a
   // backlog of 29-51 due proposals made every pass draft 3 by model call before it settled, about 10 of its 14 minutes.
+  // Batch starts stay paced as the slow passes paced them, so settling sooner does not raise model spend.
   let draftRunning: Promise<void> | undefined;
+  let draftStartedAtMs: number | undefined;
   const planFilingFileCache = createPlanFilingFileCache();
   const reportPlanFilingClassification = createPlanFilingClassificationTelemetry(log);
   // W1-T4476 design (i): loaded ONCE, at daemon-start construction time — the same lifetime as
@@ -1300,7 +1306,8 @@ export function buildSweepHook(
     // W1-T192: the draft rung (fail-soft internally, its own try/catch) — a fired trigger
     // or an invalidated draft gets redrafted here, on the daemon's cadence, with no CLI
     // invocation required. One batch at a time: a pass that ends while one runs starts none.
-    if (!draftRunning) {
+    if (!draftRunning && (draftStartedAtMs === undefined || Date.now() - draftStartedAtMs >= INBOX_DRAFT_BATCH_MIN_GAP_MS)) {
+      draftStartedAtMs = Date.now();
       draftRunning = (async () => draftHook(tickRead))()
         .catch((e: unknown) => log("inbox.draft_rung.error", { error: String((e as Error)?.message ?? e) }))
         .finally(() => { draftRunning = undefined; });
