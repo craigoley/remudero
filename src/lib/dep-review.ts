@@ -228,9 +228,23 @@ function titleClauses(tail: string): string[] | undefined {
 }
 
 export function fitDependabotTitle(title: string, body: string): DependabotTitleFit {
-  if (!overHeaderLimit(title)) return { kind: "fits" };
+  const violations = checkCommitMessage(title);
+  const needsShortening = violations.some((violation) => violation.rule === "header-max-length");
+  const needsLowerCase = violations.some((violation) => violation.rule === "subject-case");
+  if (!needsShortening && !needsLowerCase) return { kind: "fits" };
+
   const prefix = CONVENTIONAL_TITLE_PREFIX_RE.exec(title)?.[0] ?? "";
-  const pin = actionShaPinSummary(title);
+  let normalizedTitle = title;
+  if (needsLowerCase) {
+    const subject = title.slice(prefix.length).trimStart();
+    if (!SINGLE_BUMP_RE.test(subject) && !GROUP_BUMP_RE.test(subject)) {
+      return { kind: "unfittable", reason: "the sentence-case subject is not Dependabot's bump grammar" };
+    }
+    const verbAt = title.length - subject.length;
+    normalizedTitle = title.slice(0, verbAt) + "bump" + title.slice(verbAt + "bump".length);
+    if (!needsShortening) return { kind: "fitted", title: normalizedTitle };
+  }
+  const pin = actionShaPinSummary(normalizedTitle);
   if (pin) {
     // The body retains both full pins. A display abbreviation must never replace the
     // only exact identity evidence consumed by isActionShaPinOnlyProposal.
@@ -244,7 +258,7 @@ export function fitDependabotTitle(title: string, body: string): DependabotTitle
     if (overHeaderLimit(fitted)) return { kind: "unfittable", reason: "the action identity alone exceeds the title limit" };
     return { kind: "fitted", title: fitted };
   }
-  const rest = title.slice(prefix.length).replace(/\s+/g, " ").trim();
+  const rest = normalizedTitle.slice(prefix.length).replace(/\s+/g, " ").trim();
   const single = SINGLE_BUMP_RE.exec(rest), group = single ? null : GROUP_BUMP_RE.exec(rest);
   const clauses = single ?? group ? titleClauses(rest.slice((single ?? group)![0].length)) : undefined;
   if (clauses === undefined) return { kind: "unfittable", reason: "the title is not Dependabot's bump grammar" };
