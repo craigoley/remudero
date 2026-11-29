@@ -378,9 +378,11 @@ export function starvationWaitBound(waits: readonly number[]): LearnedSweepBound
 
 const DISPATCH_PICK_SCORED_STEP = "dispatch.pick_scored";
 
-/** Boot seed in ledger timestamp order, including zero waits from tasks picked as soon as they were ready. */
+/** Boot seed in ledger timestamp order, including zero waits from tasks picked as soon as they were ready. One pick
+ *  (ts, task, site, wait) counts once, so the live file and the rotation union may both be passed. */
 export function dispatchPickWaits(lines: readonly string[], window: number): number[] {
   const waits: Array<{ at: number; ms: number }> = [];
+  const seen = new Set<string>();
   for (const raw of lines) {
     if (!raw.includes(DISPATCH_PICK_SCORED_STEP) || !raw.includes('"ready_wait_ms"')) continue;
     let row: Record<string, unknown>;
@@ -388,7 +390,11 @@ export function dispatchPickWaits(lines: readonly string[], window: number): num
     if (row?.step !== DISPATCH_PICK_SCORED_STEP || typeof row.ts !== "string") continue;
     const at = Date.parse(row.ts);
     const ms = row.ready_wait_ms;
-    if (Number.isFinite(at) && typeof ms === "number" && Number.isFinite(ms) && ms >= 0) waits.push({ at, ms });
+    if (!Number.isFinite(at) || typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) continue;
+    const key = JSON.stringify([row.ts, row.task, row.site, ms]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    waits.push({ at, ms });
   }
   return waits.sort((a, b) => a.at - b.at).slice(-window).map(({ ms }) => ms);
 }
@@ -525,7 +531,9 @@ export const RESTART_HISTORY_STEPS: readonly string[] = ["run.start", "verdict",
   // W1-T15196: daemon admissions preserve the turn; archived merges preserve the dependency-ready wait.
   "daemon.iteration", "verdict.merged",
   // W1-T15181: an adopted run child's spawn time and a shed signalled before the boot.
-  "run_child.spawned", "run_child.abort"];
+  "run_child.spawned", "run_child.abort",
+  // W1-T15198: rotation archives the picks' waits, so the starvation bound's boot seed reads them here.
+  DISPATCH_PICK_SCORED_STEP];
 export function readRestartHistoryLines(stateDir: string, nowMs = systemClock.now(),
   rotationRecords?: LedgerRotationHook): readonly string[] {
   const read = readLedgerUnionRecordsSync(stateDir, {
@@ -5602,6 +5610,8 @@ export async function runDaemon(
   // W1-T9632: the union holds the live file too, so ONE source seeds the learner and no live row counts twice.
   for (const ms of settledSweepDurations(sweepSeedSource === "ledger_union" ? restartHistoryLines : bootLedgerLines)) recordSettledSweep(sweepBound, ms);
   sweepBound.seededFrom = sweepSeedSource;
+  // W1-T15198: the union adds the rotated picks; dispatchPickWaits drops a row both reads hold.
+  if (restartHistoryLines !== bootLedgerLines) pickWaits.splice(0, pickWaits.length, ...dispatchPickWaits([...bootLedgerLines, ...restartHistoryLines], SWEEP_BOUND_WINDOW));
   const endedRunEvidence = endedRunBranchEvidence(bootLedgerLines);
   const restartSpan = endedRunBranchEvidence(restartHistoryLines).longestSettledRunMs;
   if (restartSpan !== undefined && (endedRunEvidence.longestSettledRunMs === undefined ||

@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import "#src/lib/live-analytics-snapshot-cache.js";
 import * as daemon from "#src/lib/daemon.js";
 import * as starvation from "#src/lib/dispatch-starvation.js";
 import type { DispatchValueContext } from "#src/lib/dispatch-value.js";
 import { runnableCandidates } from "#src/lib/drain.js";
+import { rotateLedger } from "#src/lib/ledger.js";
 import type { Plan, Task } from "#src/lib/plan.js";
 import { assertLintClean } from "#src/lib/task-linter.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 const HOUR = 60 * 60_000;
@@ -73,7 +78,8 @@ function pickFixture() {
   return { plan, context };
 }
 
-async function runPick(plan: Plan, context: DispatchValueContext, bootLines: readonly string[] = []) {
+async function runPick(plan: Plan, context: DispatchValueContext, bootLines: readonly string[] = [],
+  readRestartHistory?: () => readonly string[]) {
   const started: string[] = [];
   const rows: Array<Record<string, unknown>> = [];
   await daemon.runDaemon(plan, {
@@ -81,6 +87,7 @@ async function runPick(plan: Plan, context: DispatchValueContext, bootLines: rea
     now: () => new Date(NOW),
     buildDispatchValueContext: () => context,
     readLedgerLines: () => bootLines,
+    ...(readRestartHistory ? { readRestartHistory } : {}),
     refreshMerged: () => () => false,
     runOne: async id => {
       started.push(id);
@@ -108,6 +115,39 @@ test("W1-T15198 criterion 4: a boot restores the bound from the waits the pick a
   assert.deepEqual(restarted.starved.map(row => [row.task, row.bound_ms, row.basis, row.samples]), [
     ["W1-T8003", 12 * HOUR, "settled_max_fallback", 1],
   ]);
+});
+
+const restartedStarved = (run: Awaited<ReturnType<typeof runPick>>) =>
+  run.starved.map(row => [row.task, row.bound_ms, row.basis, row.samples]);
+
+test("W1-T15198 criterion 4: a boot after a ledger rotation keeps the bound from the archived picks", async t => {
+  const { plan, context } = pickFixture();
+  const cold = await runPick(plan, context);
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}starved-wait-rotation-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const live = join(dir, "ledger.ndjson");
+  const noise = Array.from({ length: 300 }, (_, i) =>
+    JSON.stringify({ ts: new Date(NOW - 2 * HOUR).toISOString(), step: "ci.polling", detail: `noise-${i}-${"x".repeat(70)}` }));
+  writeFileSync(live, [...noise, ...cold.picks.map(row => JSON.stringify(row))].join("\n") + "\n");
+  assert.equal(rotateLedger(live, { ceilingBytes: 8000, smoothingWindowMs: 0, now: () => new Date(NOW + 1000) }).rotated, true);
+  const liveLines = readFileSync(live, "utf8").split("\n").filter(Boolean);
+  assert.deepEqual(daemon.dispatchPickWaits(liveLines, daemon.SWEEP_BOUND_WINDOW), [], "the rotation archived every pick row");
+
+  const liveOnly = await runPick(plan, context, liveLines);
+  assert.deepEqual(liveOnly.starved, [], "the live file alone has no wait to learn from");
+  const rotated = await runPick(plan, context, liveLines, () => daemon.readRestartHistoryLines(dir, NOW + 2000));
+  assert.deepEqual(restartedStarved(rotated), [["W1-T8003", 12 * HOUR, "settled_max_fallback", 1]]);
+});
+
+test("W1-T15198 criterion 4: a pick both boot reads hold counts once, and an unreadable union keeps the live seed", async () => {
+  const { plan, context } = pickFixture();
+  const cold = await runPick(plan, context);
+  const bootLines = cold.picks.map(row => JSON.stringify(row));
+  const reserialised = () => cold.picks.map(row => JSON.stringify(Object.fromEntries(Object.entries(row).reverse())));
+  const both = await runPick(plan, context, bootLines, reserialised);
+  assert.deepEqual(restartedStarved(both), [["W1-T8003", 12 * HOUR, "settled_max_fallback", 1]]);
+  const unreadable = await runPick(plan, context, bootLines, () => { throw new Error("archive unreadable"); });
+  assert.deepEqual(restartedStarved(unreadable), [["W1-T8003", 12 * HOUR, "settled_max_fallback", 1]]);
 });
 
 test("W1-T15198 criterion 4: the boot seed keeps the newest valid waits in ledger timestamp order", () => {
