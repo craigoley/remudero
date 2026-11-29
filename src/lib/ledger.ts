@@ -844,6 +844,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "sweep.capped_host_gap_rereview", // W1-T7837: releases the delivered-review key; demand alone never spends an admitted attempt.
   "sweep.review_host_gap_rereview", // W1-T7850: same demand release for a refused POST, not completed review work.
   "sweep.fix.checkout_claim_declined",
+  "sweep.fix.checkout_refused", // A checkout refusal confirms the handed-off repair reached its own checkout.
   "sweep.fix.dispatch_failed",
   "sweep.fix.prepare_timing", // The scanner fold reads the latest preparation owner across rotation.
   "fix.strike_refunded", // W1-T5528: `fixLedgerRowsForHead` drops each refunded strike by this row
@@ -877,6 +878,10 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "ops.feedback_reconciled",
   "inbox.drafted",
   "inbox.draft_cache_missing",
+  // 2026-11-29: scripts/fleet-heartbeat.sh reads the live file only, for the newest batch's age (a drafting stall
+  // read) and for the recall rows each beat adds to its running sum; archived rows would read as no batch, or go uncounted.
+  "inbox.draft_batch",
+  "inbox.draft_shortlist_recall",
   "ratify.approved",
   "approve.id_materialized", // The saved improvement filing receipt recovers the actual task identities from this row.
   "ratify.reframed",
@@ -945,6 +950,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "plan_repair.dispatch", // priorPlanRepairStrikesFromLedger: lost, the plan-repair strike budget resets.
   "sweep.missing_task_trailer_repaired", // priorActionsFromLedger: one body edit per PR, head and task.
   "sweep.codeql_blocker.dispatch", // codeqlBlockerDispatched: one CodeQL repair per PR, head and alert.
+  "sweep.fix_deferred_review_in_flight", // W1-T15005 codeqlBlockerDispatched, fixAttemptYieldedToReview: lost, a deferred fix stays deduped.
   // W1-T1095: `fixRebaseAlreadySpent` (run-task.ts) reads this to enforce "at most one rebase per
   // blocked PR"; no timer backs it, so losing it restores an unbounded rebase-and-retry.
   "fix.rebased",
