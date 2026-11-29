@@ -5,7 +5,8 @@ import { test, type TestContext } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import { classifyGateRepair } from "#src/lib/gate-gardener.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
-import type { WorkerResult } from "#src/lib/worker.js";
+import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
+import type { RunTaskCommandHost } from "#src/cli/commands/run-task-verb.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 const { runFixRung, harnessCommitForShellLessWorker } = await import(["#src", "run-task.js"].join("/"));
 
@@ -59,7 +60,7 @@ test("W1-T15207 criterion 2: moving the call sites and leaving an alias still st
     pairs,
     changedPaths: new Set(),
     listReaders: () => [READER, script],
-    readFile: (path) => path === READER ? REGEX_READER : `const needle = \`
+    readFile: (path: string) => path === READER ? REGEX_READER : `const needle = \`
 ${OLD}(\`;\n`,
   });
   assert.equal(reason, `census-rename-dodge: ${OLD} → ${NEXT} leaves an unchanged reader at ${READER}:2, ${script}:2`);
@@ -114,7 +115,7 @@ async function fixRung(t: TestContext, kind: RoundKind) {
     budgetUsd: 10, strikeCap: 2, initialReview: review(base, false),
     reviewBase: { owner: "craigoley", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: MOUNT },
     deps: {
-      spawn: async (args) => {
+      spawn: async (args: SpawnWorkerArgs) => {
         prompts.push(String(args.prompt));
         if (prompts.length === 1) {
           put(SOURCE, AFTER);
@@ -139,15 +140,17 @@ async function fixRung(t: TestContext, kind: RoundKind) {
       readLiveState: async () => ({ ok: true, state: "OPEN" }),
       waitForCiGreen: async () => "green",
       runReview: async () => review(repo.git("rev-parse", "HEAD"), true),
-      push: (_cwd, _branch, sha) => { pushes.push(String(sha)); },
+      push: (_cwd: string, _branch: string, sha: string) => { pushes.push(String(sha)); },
       readRemoteBranchHead: async () => pushes.at(-1) ?? base,
       upsertFixRoundComment: async () => ({ action: "created", commentId: 1 }),
       issues: { create: () => "https://github.com/craigoley/remudero/issues/1", listOpen: () => [], comment: () => {} },
       ledgerPath: join(repo.dir, "ledger.ndjson"),
       ledgerLines: () => [],
-      log: (step, extra) => rows.push({ step, task_id: TASK, run_id: "rename-dodge-run", ts: new Date().toISOString(), ...extra }),
-      say: () => {}, account: (result) => result,
-      harnessCommitForShellLessWorker: (input) => harnessCommitForShellLessWorker(input, {
+      log: (step: string, extra?: Record<string, unknown>) => rows.push({ step, task_id: TASK, run_id: "rename-dodge-run", ts: new Date().toISOString(), ...extra }),
+      say: () => {}, account: (result: WorkerResult) => result,
+      harnessCommitForShellLessWorker: (
+        input: Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[0],
+      ) => harnessCommitForShellLessWorker(input, {
         commit: () => {
           repo.git("add", "--", SOURCE, READER);
           repo.git("commit", "-m", "fix(review): repair the census");
