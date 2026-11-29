@@ -175,19 +175,21 @@ test("a concurrent sweep defers while a resume holds the in-process task claim",
   const f = fixture(t);
   await f.handOff();
   const pr = f.view(f.pushedHead, "green");
-  const began = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
+  let signalBegan!: () => void;
+  let signalRelease!: () => void;
+  const began = new Promise<void>(resolve => { signalBegan = resolve; });
+  const release = new Promise<void>(resolve => { signalRelease = resolve; });
   const working = f.pass(pr, "resumed-in-process", {
-    dispatchFix: async () => { began.resolve(); await release.promise; return true; },
+    dispatchFix: async () => { signalBegan(); await release; return true; },
   });
-  await began.promise;
+  await began;
   try {
     const contender = await f.pass(pr, "concurrent-contender");
     assert.equal(contender.actions.find(action => action.prNumber === prNumber)?.acted, false);
     assert.equal(f.rows.findLast(row => row.step === "sweep.disposed")?.stand_down_reason, "a fix round for this task is still live");
     assert.equal(f.counts().reviews, 0);
   } finally {
-    release.resolve();
+    signalRelease();
     await working;
   }
 });
@@ -202,7 +204,7 @@ test("a resumed green proof round uses its archived report for repair", async (t
       ...f.args(f.pushedHead, f.checkout),
       resumeCi: { state: "green", handoff: {
         headSha: f.pushedHead, priorHeadSha: f.initialHead, roundId: "proof-round", strikes: 1, retriggers: 0,
-        mode: "proof-discrimination", proofDiscrimination: { bodyRepair, proofs },
+        mode: "proof-discrimination", proofDiscrimination: { ...(bodyRepair ? { bodyRepair: true } : {}), proofs },
         transcript: { runId: "fix-child", rung: "fix-1-10" },
       } },
       readCiWaitTranscript: async () => "FIX_OUTCOME: FIXED without proposing a proof",
@@ -234,13 +236,34 @@ test("an unchanged failed review on a resumed head records a false block", async
       runReview: async () => {
         reviewed = true;
         return { ...args.initialReview, state: "failure", headSha: f.pushedHead,
-          criteria: [{ claim, proof: "grep: x in src/example.ts", met: false, reason: "still absent" }] };
+          criteria: [{ claim, proof: "grep: x in src/example.ts", met: false, reason: "still absent", proof_exec: "executed_fail" }] };
       },
       readLiveState: async () => ({ ok: true, state: reviewed ? "CLOSED" : "OPEN" }),
     },
   });
   assert.equal(outcome.outcome, "stood_down");
   assert.equal(f.rows.some(row => row.step === "fix.false_block"), true);
+});
+
+test("a live resumed child holds ordinary repair on another head for that task", async (t) => {
+  const f = fixture(t);
+  let finish!: () => void;
+  const settled = new Promise<void>(resolve => { finish = resolve; });
+  const registration = sweep.adoptChildWork({
+    runId: "live-resumed-fix", taskId, settled,
+    work: { kind: "fix-dispatch", prNumber, headSha: f.initialHead, fixKey: `${taskId}@${f.initialHead}`,
+      inputs: { resumesFixCi: true } },
+  }, f.log);
+  try {
+    let dispatched = false;
+    const newer = { ...f.view(f.pushedHead, "red"), ciFailures: [{ name: "ci-gate", logTail: "required check failed" }] };
+    await f.pass(newer, "ordinary-repair", { dispatchFix: async () => { dispatched = true; return true; } });
+    assert.equal(dispatched, false);
+    assert.equal(f.rows.findLast(row => row.step === "sweep.disposed")?.stand_down_reason, "a fix child for this task is still live");
+  } finally {
+    finish();
+    await registration;
+  }
 });
 
 test("W1-T15286 invariant one-round-per-head: a live sibling holds the task and two later passes resume only once", async (t) => {
