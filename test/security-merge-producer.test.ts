@@ -97,22 +97,24 @@ test('security producer workflow always checks out trusted main with no credenti
  assert.equal(text.includes('npm ci'),false);assert.equal(text.includes('pull_request.head.sha'),false);
  assert.equal(text.includes('schedule:'),false);
 });
-test('security producer workflow has no pull_request_target trigger and hears every pull request head that starts ci through workflow_run',()=>{
+test('security producer workflow has no pull_request_target trigger and hears every pull request into main that starts ci through workflow_run',()=>{
  const read=(name:string)=>parse(readFileSync(new URL(`../.github/workflows/${name}`,import.meta.url),'utf8'));
  const flow=read('security-merge-policy.yml');
  assert.equal('pull_request_target' in flow.on,false);
  assert.ok(flow.on.workflow_run.workflows.includes('Semgrep runtime compatibility'));
  assert.ok(flow.on.workflow_run.types.includes('requested'));
+ // The runtime check listens to exactly the PR events into main that the removed pull_request_target trigger did.
  const runtime=read('semgrep-runtime-compatibility.yml').on.pull_request;
  assert.deepEqual(runtime.branches,['main']);
+ assert.deepEqual(runtime.types,['opened','synchronize','reopened','ready_for_review']);
  assert.equal(runtime.paths,undefined);assert.equal(runtime['paths-ignore'],undefined);
- // ci.yml carries the required ci-gate job. Every pull_request event that starts it must start the runtime check too.
+ // ci.yml carries the required ci-gate job. Every event type that starts it on a PR into main must start the runtime check.
  const ci=read('ci.yml').on.pull_request??{};
  assert.equal(ci.paths,undefined);assert.equal(ci['paths-ignore'],undefined);
- assert.ok(ci.branches===undefined||ci.branches.every((b:string)=>b==='main'),'ci.yml PR branches stay within main');
  for(const type of ci.types??['opened','synchronize','reopened']) assert.ok(runtime.types.includes(type),`ci.yml PR type ${type} also starts the runtime check`);
- // ci-gate.yml's only PR event aggregates ci.yml runs that already exist at the head, so it adds no uncovered head.
+ // A retarget to main is an edited event: it reaches only ci-gate.yml, never the runtime check, as it never reached pull_request_target.
  assert.deepEqual(read('ci-gate.yml').on.pull_request.types,['edited']);
+ assert.equal(runtime.types.includes('edited'),false);
 });
 test('security producer real CLI transport shells out, publishes exact-head metadata and preserves API failure as UNKNOWN',t=>{
  const dir=mkdtempSync(join(tmpdir(),'rmd-security-transport-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));

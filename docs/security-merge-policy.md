@@ -35,13 +35,15 @@ Only positively verified ignored paths can skip CodeQL. Unknown API/format/corpu
 results publish an actionable `error`, not success or indefinite pending. CodeQL
 events retry without a recurring PR monitor or a runner polling loop.
 
-A pull request reaches the producer through `workflow_run` when CodeQL or Semgrep runtime
+A pull request event reaches the producer through `workflow_run` when CodeQL or Semgrep runtime
 compatibility is requested, runs or finishes, never through pull_request_target, which GitHub
-blocks by default in public repositories from 2026-12-02. Semgrep runtime compatibility fires on
-every `pull_request` event to main that starts `ci`, with no path filter, so every head that can earn
-the required `ci-gate` is covered. A conflicted head or a `[skip ci]` head starts no `pull_request`
-run, so the producer does not hear it until a later push, which also starts `ci`. Sweep dispatches
-the producer only after a CodeQL configuration warning clears; it is not a general backfill.
+blocks by default in public repositories from 2026-12-02. An operator or the sweep can also start it
+with `workflow_dispatch`. Semgrep runtime compatibility listens to the same pull request events into
+main that pull_request_target did, with no path filter, so every pull request into main that starts
+`ci` is covered. Three heads are not heard until a later push: a conflicted head and a `[skip ci]`
+head, which start no `pull_request` run, and a pull request retargeted to main, whose `edited` event
+starts neither this producer nor, before, pull_request_target. Sweep dispatches the producer only
+after a CodeQL configuration warning clears; it is not a general backfill.
 
 Merge groups currently publish explicit UNKNOWN: native code-scanning rulesets do
 not cover them. Do not require this context on a queue branch until group evidence
