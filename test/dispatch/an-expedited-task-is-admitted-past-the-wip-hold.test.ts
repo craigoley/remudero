@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setImmediate as flush } from "node:timers/promises";
 import { runDrain, type DrainDeps } from "#src/lib/drain.js";
 import { loadPlan } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
@@ -437,6 +438,92 @@ test("W1-T15171 criterion 3: an expedite refill whose read fails parks, so ordin
   assert.deepEqual(refill.retired, [], "a failed expedite read never retires the lane while SIBLING builds");
   assert.deepEqual(refill.startsDuringSibling, ["AFTER"], `starts: ${refill.starts.join(", ")}`);
   assert.deepEqual(refill.admitted, []);
+});
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+test("W1-T15171 criterion 3: an empty expedited refill preserves ordinary build demand under review precedence", { timeout: 15_000 }, async (t) => {
+  for (const historyWired of [false, true]) {
+    const ledger = expediteHistory(t);
+    const workers = ["FIRST", "SECOND", "SIBLING"];
+    const { plan } = fixture(t, [
+      ...workers.map((id, index) => ({ id, priority: index + 1 })),
+      { id: "ORDINARY", priority: 4 },
+      { id: "MERGED", priority: 5, expedite: "operator request" },
+    ]);
+    const merged = new Set(["MERGED"]);
+    const released = new Map(workers.map((id) => [id, deferred<RunResult>()]));
+    const initial = deferred<void>();
+    const firstHeld = deferred<unknown>();
+    const secondHeld = deferred<unknown>();
+    const starts: string[] = [];
+    const epoch = Date.UTC(2026, 0, 1);
+    let now = epoch;
+    let wipHeld = false;
+    let stopped = false;
+    let historyReads = 0;
+    const readHistory = expeditePastWipHistoryReader(ledger.ledgerPath);
+    const recordWait = (prNumber: number, since: number) => {
+      const headSha = `head-${prNumber}`;
+      yieldingFixClaim("light", () => ({ admitted: true }), [
+        { step: "review.capacity", reason: PRECEDENCE_WIDTH_REASON },
+        { step: "sweep.disposed", pr_number: prNumber, head_sha: headSha, blocker: "awaiting-review", blocker_since: new Date(since).toISOString() },
+      ], now, undefined, [{ prNumber, headSha, checksState: "green" }]);
+    };
+    const finish = (id: string) => { merged.add(id); released.get(id)!.resolve(result(id)); };
+    const daemon = runDaemon(plan, {
+      ...hostIndependentDaemonDeps(),
+      refreshMerged: () => (id) => merged.has(id),
+      checkQueueGovernor: () => wipHeld ? growing : undefined,
+      openPrCount: () => wipHeld ? 3 : 0,
+      ...(historyWired ? { readExpeditePastWipHistory: () => { historyReads++; return readHistory(); } } : {}),
+      now: () => new Date(now),
+      log: (step, fields) => {
+        ledger.log(step, fields);
+        if (step !== "dispatch.lane_refill_held") return;
+        if (fields?.finished_task === "FIRST") firstHeld.resolve(fields.reason);
+        if (fields?.finished_task === "SECOND") secondHeld.resolve(fields.reason);
+      },
+      runOne: async (id) => {
+        starts.push(id);
+        if (starts.length === workers.length) initial.resolve(undefined);
+        return released.get(id)?.promise ?? result(id);
+      },
+      checkStop: () => stopped ? "test done" : undefined,
+      sleep: async () => { await flush(); if (merged.has("SIBLING")) stopped = true; },
+    }, { laneCount: 3, wipLimit: 10, pollIntervalMs: 1000, max: 4 });
+    try {
+      await initial.promise;
+      now = epoch + 10_000;
+      recordWait(12, epoch);
+      finish("FIRST");
+      assert.match(String(await firstHeld.promise), /^review precedence hold:/);
+      // The first refill offered ORDINARY and stamped its wait. The next lane frees while WIP and that review still hold.
+      now = epoch + 12_000;
+      recordWait(12, epoch);
+      wipHeld = true;
+      finish("SECOND");
+      assert.match(String(await secondHeld.promise), /^review precedence hold:/);
+      assert.equal(historyReads > 0, historyWired);
+      // Once WIP clears, ORDINARY outranks a review that started waiting after that build did.
+      now = epoch + 16_000;
+      wipHeld = false;
+      recordWait(13, epoch + 13_000);
+      finish("SIBLING");
+      await daemon;
+      assert.deepEqual(starts, [...workers, "ORDINARY"], `history wired: ${historyWired}`);
+    } finally {
+      stopped = true;
+      for (const id of workers) finish(id);
+      await daemon;
+      recordBuildDemandSince(undefined);
+      yieldingFixClaim("light", () => ({ admitted: true }), [], now, undefined, []);
+    }
+  }
 });
 
 test("W1-T15171 criterion 1: an expedite the start recheck refused parks its lane and is admitted once pressure passes", { timeout: 15_000 }, async (t) => {
