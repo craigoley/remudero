@@ -6312,7 +6312,6 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           seenCheckouts.add(candidate.checkoutDir);
           // A checkout not cloned yet has no origin/main to read; the queue and the plan still name a filed rebuild.
           if (!existsSync(join(candidate.checkoutDir, ".git"))) {
-            log("parked_pr.held_rebuilds_main_skipped", { checkout: candidate.checkoutDir, reason: "no git checkout" });
             continue;
           }
           main.push(...await readMainHeldRebuilds(candidate.checkoutDir));
@@ -27842,13 +27841,13 @@ async function runSweepPinned(
             const amendmentUnanswered = awaitsAmendment && !amended && !mainAdoption && producedAt !== undefined &&
               now - Date.parse(producedAt) >= HELD_ESCALATION_SLO_MS;
             // W1-T15108: an unspent main adoption this pass cannot take is not closed for a rebuild while the hold is
-            // younger than the held-escalation SLO; past the SLO, today's ladder acts. A light pass, which never takes
-            // main, waits for a full pass; a full pass decides as before but takes no close-and-rebuild.
+            // younger than the held-escalation SLO; past the SLO, today's ladder acts. Any transient decision waits
+            // for a pass that can decide it, without running a parked-PR remedy in the meantime.
             const holdAt = producedAt ?? (typeof handoff.producer.ts === "string" ? handoff.producer.ts : undefined);
             designAdoptionDeferred = !amended && !mainAdoption && !awaitsAmendment && holdAt !== undefined &&
               now - Date.parse(holdAt) < HELD_ESCALATION_SLO_MS &&
               designHoldMainAdoptionDeferred(mainAdoptionDecision, pr, ledgerLines, behindBy);
-            const adoptionDeferred = designAdoptionDeferred && deps.repairAdmissionSurface === "light";
+            const adoptionDeferred = designAdoptionDeferred;
             disposition = amended || mainAdoption ? "blocked-fixable"
               : adoptionDeferred || awaitsAmendment && !amendmentUnanswered ? "wait" : "refused-escalate";
             reason = adoptionDeferred ? `fix needs design at this exact head (round ${handoff.roundId}), and its one main adoption ` +

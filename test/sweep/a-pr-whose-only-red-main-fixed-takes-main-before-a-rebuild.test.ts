@@ -127,11 +127,9 @@ test("W1-T15108 criterion 1: an unspent main adoption on a light pass files no c
       await runSweep([view()], w.deps);
       // A light pass has no updater, so it names that decision first whatever else is unavailable.
       assert.equal(lastDisposed(r).design_hold_main_adoption_decision, light ? "updater-unavailable" : decision);
-      if (light) assert.equal(lastDisposed(r).disposition, "wait", `${decision} on a light pass waits`);
-      // A full pass escalates as before, and its escalation rung may still take fix-on-pr, never a close-and-rebuild.
-      assert.deepEqual(w.remedies().filter(row => row.remedy === "close-and-rebuild"), [],
-        `${decision} (${light ? "light" : "full"} pass) takes no close-and-rebuild`);
-      if (light) assert.deepEqual(w.remedies(), [], `${decision} on a light pass takes no parked-PR remedy`);
+      assert.equal(lastDisposed(r).disposition, "wait", `${decision} (${light ? "light" : "full"} pass) waits`);
+      assert.match(String(lastDisposed(r).reason), new RegExp(decision), "the wait names its transient decision");
+      assert.deepEqual(w.remedies(), [], `${decision} (${light ? "light" : "full"} pass) takes no parked-PR remedy`);
       assert.deepEqual(p.closed, [], `${decision} (${light ? "light" : "full"} pass) closes nothing`);
     }
   }
@@ -147,6 +145,7 @@ test("W1-T15108 criterion 1: an unspent main adoption on a light pass files no c
   assert.equal(w.state.refreshed, 1, "one adoption per pass");
   assert.equal(r.findLast(row => row.step === "sweep.disposed" && row.pr_number === PR + 1)?.design_hold_main_adoption_decision,
     "pass-budget-spent");
+  assert.equal(r.findLast(row => row.step === "sweep.disposed" && row.pr_number === PR + 1)?.disposition, "wait");
   assert.deepEqual(p.closed, [], "the pull request whose adoption the budget held back is not closed");
 });
 
