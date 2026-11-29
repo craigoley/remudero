@@ -50,7 +50,7 @@ const request = { step: "fix.scope_amendment", outcome: "new-path-amendment-need
   task_id: taskId, pr_number: prNumber, head_sha: oldHead, paths: [path], contract_revision: revision };
 
 test("W1-T14819 criterion 1: a new-path scope refusal drafts a pointer amendment and holds the task", async (t) => {
-  const actual = await scopeRound(t, "new-path");
+  const actual = await scopeRound(t, "new-path", true);
   assert.equal(actual.result.outcome, "stood_down");
   assert.equal(actual.heldResult?.standDownReason, "new paths need a successor task record");
   assert.equal(actual.rows.filter((r) => r.step === "fix.dispatch").length, 1);
@@ -63,13 +63,18 @@ test("W1-T14819 criterion 1: a new-path scope refusal drafts a pointer amendment
   assert.deepEqual(newPathScopeRefusalPaths(taskId, { ...missing, detail: `${detail}; sizing: another blocker` }, [path]), []);
   assert.deepEqual(actual.rows.find((r) => r.outcome === "new-path-amendment-needed")?.paths, [path]);
   assert.deepEqual(newPathScopeRefusalPaths(taskId, missing, [path]), [path]);
-  const candidates = newPathScopeRefusalCandidates([request, request], () => revision);
+  const amendedTask = { ...task, files: [...(task.files ?? []), path] };
+  const amendedRevision = taskContractRevision(amendedTask);
+  const recorded = actual.rows.find((r) => r.outcome === "new-path-amendment-needed");
+  assert.equal(recorded?.contract_revision, amendedRevision,
+    "a refusal records the current main contract even when the PR branch has the older contract");
+  const candidates = newPathScopeRefusalCandidates([recorded!, recorded!], () => amendedRevision);
   assert.equal(candidates.length, 1);
   const candidate = candidates[0]!;
   const state = ownedFixtureDir(t, "new-path-hold").dir;
-  holdTaskForRefusal(state, task, candidate.refusals, candidate.runId, undefined, candidate.scopeRefusal);
+  holdTaskForRefusal(state, amendedTask, candidate.refusals, candidate.runId, undefined, candidate.scopeRefusal);
   assert.equal(readPriorRefusal(state, taskId)?.escalated, true);
-  assert.equal(readPriorRefusal(state, taskId)?.preDispatchContractRevision, preDispatchContractRevision(task));
+  assert.equal(readPriorRefusal(state, taskId)?.preDispatchContractRevision, preDispatchContractRevision(amendedTask));
   let text = "";
   const result = await draftRefusalAmendment(candidate, {
     readShard: () => ({ relPath: shardPath, text: shard }),
@@ -83,22 +88,22 @@ test("W1-T14819 criterion 1: a new-path scope refusal drafts a pointer amendment
   });
   assert.equal(result.prUrl, amendmentUrl);
   assert.deepEqual(parseTasksFromYaml(text, shardPath)[0], task);
-  assert.ok(text.includes(path) && text.includes(oldHead) && text.includes("PR #42"));
+  assert.ok(text.includes(path) && text.includes(String(recorded?.head_sha)) && text.includes("PR #42"));
   assert.match(text, /Save that head as a recovery ref and file a successor/);
 });
 
 test("W1-T14819 criterion 2: no further fix round or escalation follows a new-path refusal", async (t) => {
-  const actual = await scopeRound(t, "new-path");
+  const actual = await scopeRound(t, "new-path", true);
   const actualRequest = actual.rows.find((row) => row.outcome === "new-path-amendment-needed");
   assert.ok(actualRequest);
-  const rows = [actualRequest];
+  const rows = [actualRequest!];
   let dispatched = 0, escalated = 0, drafted = 0;
   const amended = taskContractRevision({ ...task, files: [...(task.files ?? []), path] });
-  assert.equal(newPathScopeRefusalCandidates([{ ...actualRequest, contract_revision: revision }], () => amended).length, 0,
-    "a refusal recorded against the pre-merge contract is stale once the amendment merges");
-  assert.equal(newPathScopeRefusalCandidates([{ ...actualRequest, contract_revision: amended }], () => amended).length, 1,
-    "a resumed refusal records the validated contract revision that the sweep now holds");
-  let current = revision;
+  assert.equal(actualRequest?.contract_revision, amended,
+    "the refusal row uses main's widened task revision rather than the PR-head revision");
+  assert.equal(newPathScopeRefusalCandidates([actualRequest!], () => amended).length, 1,
+    "the sweep can draft and hold a refusal recorded while the PR branch is behind main");
+  let current = amended;
   const pr: OpenPrView = { prNumber, prUrl, taskId, headSha: nextHead, checksState: "red", reviewState: "pending",
     unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false, lastActivityAt: new Date(now).toISOString(),
     body: `Remudero-Task: ${taskId}`,
@@ -121,7 +126,7 @@ test("W1-T14819 criterion 2: no further fix round or escalation follows a new-pa
   assert.equal(receipts.length, 1);
   assert.equal(receipts[0]?.amendment_url, amendmentUrl);
   assert.equal(receipts[0]?.head_sha, actualRequest.head_sha);
-  current = amended;
+  current = taskContractRevision({ ...task, files: [...(task.files ?? []), path, "src/lib/next-task-change.ts"] });
   await runSweep([pr], deps);
   assert.equal(dispatched, 1);
 });
@@ -142,7 +147,7 @@ test("W1-T14819 criterion 3: other scope refusals still escalate", async (t) => 
   assert.deepEqual(newPathScopeRefusalPaths(taskId, missing, ["src/unrelated.ts"]), []);
 });
 
-async function scopeRound(t: TestContext, mode: "new-path" | "missing-shard") {
+async function scopeRound(t: TestContext, mode: "new-path" | "missing-shard", mainWidened = false) {
   const repo = gitRepo({ scope: t });
   const remote = gitRepo({ scope: t, bare: true });
   repo.git("config", "user.name", "Scope fixture");
@@ -153,8 +158,11 @@ async function scopeRound(t: TestContext, mode: "new-path" | "missing-shard") {
     mkdirSync(dirname(join(repo.dir, file)), { recursive: true });
     writeFileSync(join(repo.dir, file), text);
   };
+  write("plan/tasks.yaml", "[]\n");
+  write(shardPath, shard);
   write(declared, "export const verified = 1;\n");
   repo.git("add", declared);
+  repo.git("add", "plan/tasks.yaml", shardPath);
   repo.git("commit", "-qm", "seed a declared file");
   repo.addRemote("origin", remote.dir);
   repo.git("push", "-q", "origin", "main");
@@ -162,6 +170,15 @@ async function scopeRound(t: TestContext, mode: "new-path" | "missing-shard") {
   write(declared, "export const verified = 2;\n");
   repo.git("commit", "-qam", "initial repair");
   repo.git("push", "-q", "origin", branch);
+  if (mainWidened) {
+    repo.git("switch", "main");
+    write(shardPath, shard.replace("files: [src/lib/verified.ts]", `files: [src/lib/verified.ts, ${path}]`));
+    repo.git("add", shardPath);
+    repo.git("commit", "-qm", "widen task contract on main");
+    repo.git("push", "-q", "origin", "main");
+    repo.git("switch", branch);
+    repo.git("fetch", "-q", "origin", "main");
+  }
   const head = repo.git("rev-parse", "HEAD");
   const body = { id: taskId, title: task.title, repo: "remudero", type: "implement", verify: "auto",
     author_class: "machine", origin: "console-followup:fixture", risk: "medium", depends_on: [],
