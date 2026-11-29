@@ -5,8 +5,12 @@ import { test, type TestContext } from "node:test";
 import { runDrain, type DrainDeps } from "#src/lib/drain.js";
 import { loadPlan } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
-import { checkQueueGovernor, DEFAULT_SWEEP_POLICY, logQueueGovernorDeferral } from "#src/lib/sweep.js";
+import { checkQueueGovernor, DEFAULT_SWEEP_POLICY, expeditePastWipHistoryReader, logQueueGovernorDeferral } from "#src/lib/sweep.js";
 import { makeTempDir } from "#src/lib/tmp.js";
+import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
+import { readLedgerLines } from "#src/lib/status.js";
+import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 const policy = { ...DEFAULT_SWEEP_POLICY, wipLimit: 3 };
 const growing = checkQueueGovernor(3, policy);
@@ -128,4 +132,157 @@ test("an unreadable expedited admission history holds the queue", async (t) => {
   assert.deepEqual(held.attempted, []);
   assert.equal(held.stopReason, "queue_governor_deferred");
   assert.ok(rows.some((row) => row.step === "drain.queue_governor.unreadable" && row.error === "Error: ledger read failed"));
+});
+
+// ── W1-T15171 review at 68a97a865c: no production caller supplied the history, so the path never ran. These drive
+// the reader drainCommand and daemonCommand construct, over a real ledger file, never an injected history. ──────────
+
+/** The shared ledger fixture, the production reader's input, written as drainCommand's `log` writes it. */
+function expediteHistory(t: TestContext) {
+  const ledgerPath = writeLedger([], { scope: t }).path;
+  const log = (name: string, fields: Record<string, unknown> = {}) =>
+    appendLedger(ledgerPath, { run_id: "DRAIN-test", task_id: "DRAIN", step: name, ...fields });
+  const admissions = () => readLedgerLines(ledgerPath).filter((row) => row.step === step);
+  return { ledgerPath, log, admissions };
+}
+
+/** A drain whose expedite history is a FRESH production reader, as a restarted process builds it. */
+function productionDrain(t: TestContext, ledgerPath: string, log: (name: string, fields?: Record<string, unknown>) => void) {
+  const { plan, started, deps } = fixture(t);
+  const drainDeps: DrainDeps = { ...deps, log, readExpeditePastWipHistory: expeditePastWipHistoryReader(ledgerPath) };
+  return { plan, started, deps: drainDeps };
+}
+
+test("W1-T15171 criterion 1: the production ledger reader admits one expedited build past a WIP-only hold", async (t) => {
+  for (const laneCount of [1, 3]) {
+    const ledger = expediteHistory(t);
+    const { plan, started, deps } = productionDrain(t, ledger.ledgerPath, ledger.log);
+    const run = await runDrain(plan, deps, { laneCount, wipLimit: 3, max: 1 });
+    assert.equal(run.stopReason === "queue_governor_deferred", false, `lanes ${laneCount}: the hold was passed`);
+    assert.deepEqual(started, ["FIRST"]);
+    const rows = ledger.admissions();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.task_id, "FIRST");
+    assert.equal((rows[0]!.governor as Record<string, unknown>).wip_limit, 3);
+  }
+});
+
+test("W1-T15171 criterion 2: a fresh production reader over the same ledger sees the admitted build in flight", async (t) => {
+  const ledger = expediteHistory(t);
+  const first = productionDrain(t, ledger.ledgerPath, ledger.log);
+  await runDrain(first.plan, { ...first.deps, runOne: async (id) => result(id, prUrl) }, { laneCount: 3, max: 1 });
+  assert.equal(ledger.admissions().length, 1);
+  // A restart: every read is a new process's, over the same file.
+  const restarted = productionDrain(t, ledger.ledgerPath, ledger.log);
+  const held = await runDrain(restarted.plan, restarted.deps, { laneCount: 3, max: 1 });
+  assert.equal(held.stopReason, "queue_governor_deferred");
+  assert.deepEqual(restarted.started, []);
+  // Rotation archives the admission; the reader still finds it there.
+  assert.equal(rotateLedger(ledger.ledgerPath, { ceilingBytes: 1, smoothingWindowMs: 0 }).rotated, true);
+  assert.equal(readLedgerLines(ledger.ledgerPath).some((row) => row.step === step), false, "the admission left the live file");
+  const rotated = productionDrain(t, ledger.ledgerPath, ledger.log);
+  assert.equal((await runDrain(rotated.plan, rotated.deps, { laneCount: 1, max: 1 })).stopReason, "queue_governor_deferred");
+  ledger.log("pr.terminal", { state: "closed", pr_url: prUrl });
+  const cleared = productionDrain(t, ledger.ledgerPath, ledger.log);
+  assert.deepEqual((await runDrain(cleared.plan, cleared.deps, { laneCount: 1, max: 1 })).attempted, ["FIRST"]);
+});
+
+test("W1-T15171 criterion 2: an admitted build whose drain died before settling is followed by its own run rows", async (t) => {
+  const ledger = expediteHistory(t);
+  const first = productionDrain(t, ledger.ledgerPath, ledger.log);
+  let launched!: () => void;
+  const started = new Promise<void>((resolve) => { launched = resolve; });
+  // The process dies mid-build: no settlement row is ever written.
+  void runDrain(first.plan, { ...first.deps, runOne: () => { launched(); return new Promise<RunResult>(() => {}); } }, { max: 1 });
+  await started;
+  const run = { run_id: "FIRST-run", task_id: "FIRST" };
+  appendLedger(ledger.ledgerPath, { ...run, step: "run.start" });
+  appendLedger(ledger.ledgerPath, { ...run, step: "pr.opened", pr_url: prUrl });
+  const restarted = productionDrain(t, ledger.ledgerPath, ledger.log);
+  assert.equal((await runDrain(restarted.plan, restarted.deps, { max: 1 })).stopReason, "queue_governor_deferred");
+  appendLedger(ledger.ledgerPath, { run_id: "REVIEW", task_id: "FIRST", step: "verdict.merged", pr_url: prUrl });
+  const merged = productionDrain(t, ledger.ledgerPath, ledger.log);
+  assert.deepEqual((await runDrain(merged.plan, merged.deps, { max: 1 })).attempted, ["FIRST"]);
+});
+
+/** The core daemon loop over the production reader: it stops once a task starts, or after `ticks` held ticks. */
+async function coreDaemon(t: TestContext, ledgerPath: string, log: (name: string, fields?: Record<string, unknown>) => void,
+  governor = growing, ticks = 3, onStart: (id: string) => RunResult = (id) => result(id), extra: Partial<DaemonDeps> = {}) {
+  const { plan } = fixture(t);
+  const dispatched: string[] = [];
+  let sleeps = 0;
+  const deps: DaemonDeps = {
+    refreshMerged: () => () => false,
+    checkQueueGovernor: () => governor,
+    openPrCount: () => 3,
+    readExpeditePastWipHistory: expeditePastWipHistoryReader(ledgerPath),
+    log,
+    runOne: async (id) => { dispatched.push(id); return onStart(id); },
+    checkStop: () => (dispatched.length > 0 || sleeps >= ticks ? "test done" : undefined),
+    sleep: async () => { sleeps++; },
+    ...extra,
+  };
+  const summary = await runDaemon(plan, deps, { laneCount: 3, wipLimit: 3 });
+  return { summary, dispatched, sleeps };
+}
+
+test("W1-T15171 criterion 1: the core daemon loop admits one expedited task past a WIP-only hold", async (t) => {
+  const ledger = expediteHistory(t);
+  const { dispatched } = await coreDaemon(t, ledger.ledgerPath, ledger.log);
+  assert.deepEqual(dispatched, ["FIRST"]);
+  const rows = ledger.admissions();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.task_id, "FIRST");
+  assert.equal((rows[0]!.governor as Record<string, unknown>).tier, "growing");
+});
+
+test("W1-T15171 criterion 2: a restarted core daemon holds while the admitted build's PR is open", async (t) => {
+  const ledger = expediteHistory(t);
+  // The child writes its own run rows; the daemon writes only the admission.
+  await coreDaemon(t, ledger.ledgerPath, ledger.log, growing, 3, (id) => {
+    appendLedger(ledger.ledgerPath, { run_id: `${id}-run`, task_id: id, step: "run.start" });
+    appendLedger(ledger.ledgerPath, { run_id: `${id}-run`, task_id: id, step: "pr.opened", pr_url: prUrl });
+    return result(id, prUrl);
+  });
+  assert.equal(ledger.admissions().length, 1);
+  const restarted = await coreDaemon(t, ledger.ledgerPath, ledger.log);
+  assert.deepEqual(restarted.dispatched, [], "a second expedite waits for the first PR");
+  assert.equal(restarted.sleeps, 3);
+  ledger.log("pr.terminal", { state: "merged", pr_url: prUrl });
+  assert.deepEqual((await coreDaemon(t, ledger.ledgerPath, ledger.log)).dispatched, ["FIRST"]);
+  assert.equal(ledger.admissions().length, 2);
+});
+
+test("W1-T15171 criterion 3: the core daemon loop admits no expedited task under a pressure hold", async (t) => {
+  const ledger = expediteHistory(t);
+  const pressured = checkQueueGovernor(3, policy, {
+    pressure: { availableMib: policy.memoryFloorMib, floorMib: policy.memoryFloorMib },
+    adaptiveBound: policy.wipLimit,
+  });
+  assert.equal(pressured.pressureHeld, true);
+  const held = await coreDaemon(t, ledger.ledgerPath, ledger.log, pressured);
+  assert.deepEqual(held.dispatched, []);
+  assert.equal(ledger.admissions().length, 0);
+});
+
+test("W1-T15171 criterion 3: an expedite tick starts no ordinary work: a kick waits, and no expedited candidate defers as the hold", async (t) => {
+  const ledger = expediteHistory(t);
+  const cleared: string[] = [];
+  const kicked = await coreDaemon(t, ledger.ledgerPath, ledger.log, growing, 3, (id) => result(id), {
+    pendingKicks: () => [{ taskId: "ORDINARY", origin: "console" }],
+    clearKick: (taskId) => { cleared.push(taskId); },
+  });
+  assert.deepEqual(kicked.dispatched, ["FIRST"], "the ordinary kick is not started past the hold");
+  assert.deepEqual(cleared, [], "the kick stays pending for the hold to clear");
+  // Every ready expedite merged: the expedite tick selects nothing and defers on the WIP hold it passed.
+  const empty = expediteHistory(t);
+  const merged = new Set(["FIRST", "LATER"]);
+  const held = await coreDaemon(t, empty.ledgerPath, empty.log, growing, 2, (id) => result(id), {
+    refreshMerged: () => (id) => merged.has(id),
+  });
+  assert.deepEqual(held.dispatched, []);
+  assert.equal(held.sleeps, 2);
+  assert.equal(empty.admissions().length, 0);
+  const deferrals = readLedgerLines(empty.ledgerPath).filter((row) => row.step === "daemon.queue_governor");
+  assert.ok(deferrals.length >= 2 && deferrals.every((row) => row.tier === "growing"), JSON.stringify(deferrals));
 });

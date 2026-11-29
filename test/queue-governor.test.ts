@@ -874,3 +874,100 @@ test("the wired drain gate ledgers admission above the base limit when its owned
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// ── W1-T15171: the expedite past a WIP-only hold reads its history from the ledger drainCommand and daemonCommand
+// wire, not from a test's injected reader (review at 68a97a865c: no production caller supplied it). ───────────────
+
+const EXPEDITE_GROWING = checkQueueGovernor(3, { ...DEFAULT_SWEEP_POLICY, wipLimit: 3 });
+
+function expeditedPlan(): Plan {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-queue-governor-expedite-"));
+  const f = join(dir, "tasks.yaml");
+  writeFileSync(f, [
+    "- id: ORDINARY\n  title: o\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n  priority: 1\n",
+    "- id: FIRST\n  title: f\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n  priority: 10\n  expedite: \"fleet repair\"\n",
+  ].join(""));
+  return loadPlan(f);
+}
+
+/** The captured command's own history reader and ledger log, over a hold the expedite can pass. */
+async function drainWithCommandHistory(deps: Pick<DrainDeps, "readExpeditePastWipHistory" | "log">, prUrl?: string) {
+  const started: string[] = [];
+  const summary = await runDrain(expeditedPlan(), {
+    refreshMerged: () => NONE_MERGED,
+    checkQueueGovernor: () => EXPEDITE_GROWING,
+    readExpeditePastWipHistory: deps.readExpeditePastWipHistory,
+    log: deps.log,
+    runOne: async (id) => {
+      started.push(id);
+      return { taskId: id, runId: `${id}-run`, prUrl, merged: prUrl === undefined, costUsd: 0, verdict: prUrl ? "awaiting_merge" : "merged" };
+    },
+  }, { laneCount: 3, wipLimit: 3, max: 1 });
+  return { summary, started };
+}
+
+test("W1-T15171 criterion 1: drainCommand's own deps admit one expedited build past a WIP-only hold", async () => {
+  const config = queueGovernorFixtureConfig();
+  try {
+    const deps = await captureDrainDeps(config, emptyPlanPath());
+    assert.equal(typeof deps.readExpeditePastWipHistory, "function", "drainCommand must wire the expedite history");
+    const { started } = await drainWithCommandHistory(deps);
+    assert.deepEqual(started, ["FIRST"]);
+    const rows = readLedgerLines(join(config.root, "state", "ledger.ndjson")).filter((row) => row.step === "dispatch.expedite_past_wip");
+    assert.deepEqual(rows.map((row) => row.task_id), ["FIRST"]);
+  } finally {
+    rmSync(config.root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T15171 criterion 2: a restarted drainCommand reads the admitted build in flight from its ledger", async () => {
+  const config = queueGovernorFixtureConfig();
+  try {
+    const prUrl = "https://github.com/o/r/pull/77";
+    assert.deepEqual((await drainWithCommandHistory(await captureDrainDeps(config, emptyPlanPath()), prUrl)).started, ["FIRST"]);
+    const restarted = await drainWithCommandHistory(await captureDrainDeps(config, emptyPlanPath()));
+    assert.equal(restarted.summary.stopReason, "queue_governor_deferred");
+    assert.deepEqual(restarted.started, []);
+    appendLedger(join(config.root, "state", "ledger.ndjson"), { run_id: "SWEEP", task_id: "FIRST", step: "pr.terminal", state: "closed", pr_url: prUrl });
+    assert.deepEqual((await drainWithCommandHistory(await captureDrainDeps(config, emptyPlanPath()))).started, ["FIRST"]);
+  } finally {
+    rmSync(config.root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T15171 criterion 1: daemonCommand's own deps let the core loop admit one expedited task past a WIP-only hold", async () => {
+  const { home, root, planPath } = daemonFixtureHome();
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const captured = await captureDaemonDeps(planPath);
+    assert.equal(typeof captured.readExpeditePastWipHistory, "function", "daemonCommand must wire the expedite history");
+    const core = async () => {
+      const dispatched: string[] = [];
+      let sleeps = 0;
+      await runDaemon(expeditedPlan(), {
+        refreshMerged: () => NONE_MERGED,
+        checkQueueGovernor: () => EXPEDITE_GROWING,
+        readExpeditePastWipHistory: captured.readExpeditePastWipHistory,
+        log: captured.log,
+        runOne: async (id) => {
+          dispatched.push(id);
+          appendLedger(join(root, "state", "ledger.ndjson"), { run_id: `${id}-run`, task_id: id, step: "run.start" });
+          return { taskId: id, runId: `${id}-run`, merged: false, costUsd: 0, verdict: "no_pr" };
+        },
+        checkStop: () => (dispatched.length > 0 || sleeps >= 2 ? "test done" : undefined),
+        sleep: async () => { sleeps++; },
+      }, { laneCount: 3, wipLimit: 3 });
+      return dispatched;
+    };
+    assert.deepEqual(await core(), ["FIRST"]);
+    // The build is still running (run.start, no verdict): the next tick's history holds a second one.
+    assert.deepEqual(await core(), []);
+    const rows = readLedgerLines(join(root, "state", "ledger.ndjson")).filter((row) => row.step === "dispatch.expedite_past_wip");
+    assert.deepEqual(rows.map((row) => row.task_id), ["FIRST"]);
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+    rmSync(home, { recursive: true, force: true });
+  }
+});

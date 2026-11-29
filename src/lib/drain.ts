@@ -496,7 +496,8 @@ function applyMachineShare(ordered: Task[], opts: NextRunnableOpts): Task[] {
 export const EXPEDITED_STEP = "dispatch.expedited";
 const OPERATOR_RULING_ORIGIN = "operator-ruling#";
 
-function declaredExpediteReason(task: Task): string {
+/** W1-T15171: only a declared `expedite` string passes a WIP hold; an operator-ruling origin alone does not. */
+export function declaredExpediteReason(task: Task): string {
   return typeof task.expedite === "string" ? task.expedite.trim() : "";
 }
 
@@ -2235,7 +2236,7 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
     attempted.push(next.id);
     let result: RunResult;
     try {
-      result = await (start?.governor ? runExpeditedPastWip(deps, next, start.governor) : deps.runOne(next.id));
+      result = await (start?.governor ? runExpeditedPastWip(deps.log!, next, start.governor, () => deps.runOne(next.id)) : deps.runOne(next.id));
     } catch (e) {
       await flushLifetimePressure();
       // W1-T11136: the same classifier as the parallel settle, so one task's delivery failure ends its lane here too.
@@ -2356,7 +2357,11 @@ function wipOnlyHold(result: QueueGovernorResult | undefined): result is QueueGo
     result.pressureHeld === false && result.measuredBound !== 0;
 }
 
-async function canExpeditePastWip(result: QueueGovernorResult | undefined, plan: Plan, deps: DrainDeps): Promise<boolean> {
+/** W1-T15171: a WIP-only hold (never a pressure hold), a declared expedite in the plan, and no admitted build still in
+ *  flight. Shared by the drain and the core daemon loop, so the two admit by one rule. */
+export async function canExpeditePastWip(
+  result: QueueGovernorResult | undefined, plan: Plan, deps: Pick<DrainDeps, "readExpeditePastWipHistory" | "log">,
+): Promise<boolean> {
   if (!wipOnlyHold(result) || !deps.readExpeditePastWipHistory || !deps.log ||
     !plan.tasks.some((task) => declaredExpediteReason(task) !== "")) return false;
   try {
@@ -2367,12 +2372,20 @@ async function canExpeditePastWip(result: QueueGovernorResult | undefined, plan:
   }
 }
 
-async function runExpeditedPastWip(deps: DrainDeps, task: Task, governor: QueueGovernorResult): Promise<RunResult> {
-  const log = deps.log!;
+/** W1-T15171: the admission row, written before the build starts so its run's own rows follow it. The core daemon
+ *  writes only this: its child's run.start, pr.opened and verdict rows settle it, across a restart too. */
+export function logExpeditePastWip(log: NonNullable<DrainDeps["log"]>, task: Task, governor: QueueGovernorResult): void {
   log(EXPEDITE_PAST_WIP, { task_id: task.id, governor: queueGovernorDeferralFields(governor) });
+}
+
+/** W1-T15171: the drain's in-process build, admitted and then settled with its run id and PR. */
+async function runExpeditedPastWip(
+  log: NonNullable<DrainDeps["log"]>, task: Task, governor: QueueGovernorResult, run: () => Promise<RunResult>,
+): Promise<RunResult> {
+  logExpeditePastWip(log, task, governor);
   let result: RunResult | undefined;
   try {
-    result = await deps.runOne(task.id);
+    result = await run();
     return result;
   } finally {
     log(EXPEDITE_PAST_WIP_SETTLED, {
@@ -2386,7 +2399,11 @@ function queueHeldStop(result: QueueGovernorResult, log: NonNullable<DrainDeps["
   return `${result.observedOpenCount} open PRs at/over the ${result.wipLimit} WIP limit — new dispatch deferred`;
 }
 
-async function checkExpeditedStart(plan: Plan, deps: DrainDeps): Promise<{
+/** W1-T15171: one start's governor reading. The queue's WIP-only hold yields to the expedite; every other governor,
+ *  and a queue hold the expedite cannot pass, still refuses. */
+export async function checkExpeditedStart(
+  plan: Plan, deps: DispatchGovernorDeps & Pick<DrainDeps, "readExpeditePastWipHistory" | "log">, dailyCostCeilingUsd?: number,
+): Promise<{
   verdict?: DispatchGovernorVerdict;
   governor?: QueueGovernorResult;
 }> {
@@ -2400,7 +2417,7 @@ async function checkExpeditedStart(plan: Plan, deps: DrainDeps): Promise<{
       governor = queued;
       return undefined;
     },
-  }, undefined);
+  }, dailyCostCeilingUsd);
   return { verdict, governor };
 }
 
@@ -2843,7 +2860,7 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
         phase = "start";
         const runOne = deps.runOne;
         let run: Promise<RunResult>;
-        try { run = expediteGovernor ? runExpeditedPastWip(deps, t, expediteGovernor) : runOne.call(deps, t.id); }
+        try { run = expediteGovernor ? runExpeditedPastWip(deps.log!, t, expediteGovernor, () => runOne.call(deps, t.id)) : runOne.call(deps, t.id); }
         catch (reason) { /* A synchronous worker throw is a rejected actual settlement, never success. */ run = Promise.reject(reason); }
         const index = work.length;
         // Attach BOTH handlers immediately after the real invocation, before any bookkeeping or

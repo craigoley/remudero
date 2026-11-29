@@ -162,6 +162,7 @@ import {
   type IncrementalUnionPass, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerRotationMemo, type LedgerRotationRecords, type LedgerUnionRecordRead,
 } from "./ledger-union.js";
 import { isMergedLedgerRow, PR_TERMINAL_STEP, prUrlKey } from "./ledger-carry.js";
+import { ledgerRowPrNumbers } from "./ledger-key-manifest.js";
 import { checkReaderAgreement, type ReaderAgreementOptions } from "./reader-agreement.js";
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
 import {
@@ -34200,6 +34201,46 @@ export function expeditePastWipInFlight(lines: readonly string[]): boolean {
     }
   }
   return active !== undefined;
+}
+
+/**
+ * W1-T15171: the production history behind {@link expeditePastWipInFlight}, read from the ledger union so a restart
+ * and a rotation keep the count. Keyed reads only: the admission steps everywhere, then the newest admission's own
+ * task and PR rows from its time on. Each opens only the archives whose key manifest holds them, and streams the live
+ * file through the same filters, so no read holds the ledger. An unread archive throws; the caller holds the queue.
+ */
+export function expeditePastWipHistoryReader(ledgerPath: string): () => Promise<readonly string[]> {
+  const stateDir = dirname(ledgerPath);
+  const read = async (query: Parameters<typeof ledgerRowsFor>[1]): Promise<Array<Record<string, unknown>>> => {
+    const result = await ledgerRowsFor(stateDir, query, { refuseIncomplete: true });
+    if (!result.ok) throw new Error(`expedite history unreadable: ${result.unread.join(", ")}`);
+    return result.rows;
+  };
+  return async () => {
+    const receipts = await read({ steps: [EXPEDITE_PAST_WIP, EXPEDITE_PAST_WIP_SETTLED] });
+    const admission = receipts.findLast((row) => row.step === EXPEDITE_PAST_WIP && typeof row.task_id === "string");
+    if (admission === undefined) return [];
+    const since = typeof admission.ts === "string" ? admission.ts : undefined;
+    const runRows = await read({ steps: ["run.start", "pr.opened", "verdict"], taskIds: [admission.task_id as string], since });
+    const prs = new Set<number>();
+    for (const row of [...receipts, ...runRows]) for (const n of ledgerRowPrNumbers(row)) prs.add(n);
+    const prRows = prs.size === 0 ? [] : await read({ steps: [PR_TERMINAL_STEP, "verdict.merged", "verdict"], prNumbers: [...prs], since });
+    const ms = (row: Record<string, unknown>): number => {
+      const parsed = typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
+      return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+    };
+    const at = ms(admission);
+    // Time order across the three reads; on a tie, read order, so the admission precedes the build it admitted.
+    const seen = new Set<string>();
+    const timed: Array<{ line: string; ms: number; index: number }> = [];
+    for (const row of [...receipts, ...runRows, ...prRows]) {
+      const line = JSON.stringify(row);
+      if (ms(row) < at || seen.has(line)) continue;
+      seen.add(line);
+      timed.push({ line, ms: ms(row), index: timed.length });
+    }
+    return timed.sort((a, b) => (a.ms === b.ms ? a.index - b.index : a.ms < b.ms ? -1 : 1)).map((entry) => entry.line);
+  };
 }
 
 // ── W1-T148 — THE COST GOVERNOR (the $206/60-run spin-loop incident) ─────────────────────────

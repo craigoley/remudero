@@ -96,6 +96,10 @@ import {
   type MachineShareStart,
   EXPEDITED_STEP,
   type ExpeditedStart,
+  canExpeditePastWip,
+  checkExpeditedStart,
+  declaredExpediteReason,
+  logExpeditePastWip,
 } from "./drain.js";
 import { queueJudgeAvailability } from "./queue-judge-gardener.js";
 import { preDispatchContractRevision } from "./dispatch-repair.js";
@@ -1730,6 +1734,9 @@ export interface DaemonDeps {
    *  sweep hooks (W1-T321, the W1-T121 23-open-PR incident). Wrapped by the same governor seam,
    *  consulted again before dispatch, failing closed on a throw (W1-T342). Forensics: docs/forensics/daemon.md. */
   checkQueueGovernor?: () => QueueGovernorResult | undefined;
+  /** W1-T15171: the ledger history of builds admitted past a WIP-only hold, so the tick admits one expedited task at
+   *  a time and a restart keeps the count. Absent, a WIP hold defers the tick for every task, as before. */
+  readExpeditePastWipHistory?: () => Promise<readonly string[]>;
   /** W1-T5347 (wiring W1-T1038's `memoryGovernorGateFor`): THE HOST MEMORY FLOOR, a fresh
    *  `/proc/meminfo` reading per call. Consulted only through `checkDispatchGovernors`, so it holds
    *  NEW dispatch per lane and a throw fails OPEN there. Never consulted from the sweep. Optional. */
@@ -5217,6 +5224,8 @@ export async function runDaemon(
     idleLaneAccount = rollIdleLaneWindow(idleLaneAccount, atMs);
     if (row.idle_minutes > 0) report("lane.idle_summary", { ...row, partial: true });
   };
+  // W1-T15171: the expedite past a WIP hold reads the ledger history the daemon was handed and logs through `log`.
+  const expediteDeps = { readExpeditePastWipHistory: deps.readExpeditePastWipHistory, log: (step: string, fields?: Record<string, unknown>) => log(step, fields) };
   // Shared by both governor call sites below, so the two cannot silently drift into different field
   // names for the same verdict (W1-T342).
   const logDispatchGovernorDefer = (verdict: DispatchGovernorVerdict, tick: number): void => {
@@ -9012,7 +9021,14 @@ export async function runDaemon(
     // spawns a real run. A deferral is an in-process idle heartbeat (W1-T317, W1-T321). This is the
     // tick-wide gate, not the per-dispatch gate a multi-lane batch needs — see the second consultation
     // immediately before the dispatch below (W1-T342). Forensics: docs/forensics/daemon.md.
-    const tickGovernor = checkDispatchGovernors(deps, dailyCostCeilingUsd);
+    let tickGovernor = checkDispatchGovernors(deps, dailyCostCeilingUsd);
+    // W1-T15171: a WIP-only queue hold, with no admitted expedite still in flight, opens this tick to ONE expedited
+    // task and nothing else, by drain.ts's own rule. Every other governor still holds it, and so does a pressure hold.
+    let tickExpedite: Extract<DispatchGovernorVerdict, { kind: "queue" }> | undefined;
+    if (tickGovernor?.kind === "queue" && await canExpeditePastWip(tickGovernor.result, planForBatch, expediteDeps)) {
+      tickExpedite = tickGovernor;
+      tickGovernor = checkDispatchGovernors({ ...deps, checkQueueGovernor: () => undefined }, dailyCostCeilingUsd);
+    }
     // The reading behind that admission sizes this tick's lanes, so the budget cannot refuse what the
     // governor's adaptive bound just admitted (2026-10-10: admitted at 14, sized to 0 against 10).
     const tickQueueAdmission = deps.readQueueAdmission?.();
@@ -9025,13 +9041,15 @@ export async function runDaemon(
       continue;
     }
 
-    spendGatesOpen = true;
+    // W1-T15171: an expedite tick passed the WIP hold for one build only; every rung that spends stays held by it.
+    spendGatesOpen = tickExpedite === undefined;
+    const spendThisTick = cadencesThisTick && tickExpedite === undefined;
     if (noStart !== undefined && cadencesThisTick) {
       noStart.tick = { started: false, inFlight: children.size, admission: tickQueueAdmission, plan: planForBatch, isMerged };
     }
     cycleStage("intake");
     let intakeHeld = false;
-    if (cadencesThisTick) {
+    if (spendThisTick) {
       const running = intakeRungs.joined();
       if (running) intakeHeld = await running;
       else {
@@ -9061,13 +9079,13 @@ export async function runDaemon(
     // only delayed reaching dispatch by a full poll interval (W1-T2265). Forensics: docs/forensics/daemon.md.
     // W1-T9321: one slot, `retroCadence`, so the due timer can pay a gated tick's owed run; a hold still ends the tick.
     cycleStage("retro");
-    if (cadencesThisTick && deps.checkRetroTrigger) {
+    if (spendThisTick && deps.checkRetroTrigger) {
       if (await retroCadence.run()) continue;
-    } else if (deps.checkRetroTrigger) retroCadence.owe();
+    } else if (deps.checkRetroTrigger && tickExpedite === undefined) retroCadence.owe();
 
     cycleStage("wipe_test");
     let wipeTestHeld = false;
-    if (cadencesThisTick) {
+    if (spendThisTick) {
       const running = wipeTestRung.joined();
       if (running) wipeTestHeld = await running;
       else {
@@ -9164,6 +9182,11 @@ export async function runDaemon(
         break;
       }
     }
+    // W1-T15171: an expedite tick starts only an expedited task; any other kick waits, pending, for the hold to clear.
+    if (tickExpedite && forcedNext && declaredExpediteReason(forcedNext) === "") {
+      forcedNext = undefined;
+      forcedKick = undefined;
+    }
 
     // W1-T10799: a managed target with no daemon of its own runs ONE bounded job here, in a lane of this daemon's shared
     // lane and WIP accounting. Core's own kick has priority, and a second request in the same tick defers behind the first:
@@ -9171,7 +9194,7 @@ export async function runDaemon(
     // expression core budgets itself by; only a job that dispatched ends the tick, so a deferred, held or resumed job lets
     // core selection run. A job waiting only for a free lane has one reserved for it this tick, and one deferred past the
     // stall bound pages the operator once.
-    if (!forcedNext && deps.pendingTargetJobs && deps.runTargetJob) {
+    if (!forcedNext && !tickExpedite && deps.pendingTargetJobs && deps.runTargetJob) {
       let pending: Array<DaemonKick & { repo: string; requestedAt?: string }> = [];
       let pendingRead = true;
       try { pending = deps.pendingTargetJobs(); }
@@ -9465,7 +9488,10 @@ export async function runDaemon(
           openPrCount: tickTiming.probe("openPrCount", () => deps.openPrCount?.()), queueAdmission: tickQueueAdmission });
       const tickLaneTarget = enforcedLaneTarget(occupiedTasks.length, tickQueueAdmission?.wipLimit);
       // W1-T14600: a lane held for a capacity-deferred target job is one core does not fill this tick.
-      const budget = Math.max(0, Math.min(wipBudget, tickLaneTarget) - occupiedTasks.length - targetJobReserve());
+      // W1-T15171: an expedite tick passed the WIP hold for one free lane, whatever the WIP budget reads.
+      const budget = tickExpedite
+        ? Math.min(1, Math.max(0, Math.min(laneCount, tickLaneTarget) - occupiedTasks.length - targetJobReserve()))
+        : Math.max(0, Math.min(wipBudget, tickLaneTarget) - occupiedTasks.length - targetJobReserve());
       if (laneCount >= 2 && budget <= 0) {
         // Mirrors `runDrainLanes`' own WIP-deferred row: runnable work may exist, held back by the governor
         // rather than absent, which is distinct from an ordinary idle tick. Never reached at one lane.
@@ -9482,6 +9508,7 @@ export async function runDaemon(
       }
       const frontierOpts = {
         ...dispatchOpts, excludeIds: new Set([...(dispatchOpts.excludeIds ?? []), ...childTaskIds()]), inFlight: occupiedTasks,
+        ...(tickExpedite ? { expeditesOnly: true } : {}),
       };
       const pass = tickTiming.selectionInputs(planForBatch, tickMerged, budget, frontierOpts);
       const selection = captureDispatchFrontier(planForBatch, pass.opts);
@@ -9560,6 +9587,14 @@ export async function runDaemon(
     // below so their existing lanes can be watched. Clear an empty result before auto-triage can exit the tick.
     const selectionOfferedBuildCandidate = dispatchSet.length > 0;
     if (!selectionOfferedBuildCandidate) noteBuildDemandSince(undefined);
+    // W1-T15171: an expedite tick with no expedited task to start defers exactly as the WIP hold it passed.
+    if (tickExpedite && dispatchSet.length === 0) {
+      ticks++;
+      logDispatchGovernorDefer(tickExpedite, ticks);
+      if (await stopInterphaseReviewClock()) continue;
+      await sleepUntilSweepWake(pollIntervalMs);
+      continue;
+    }
 
     // The auto-triage rung runs BEFORE the idle branch (operator ruling, reversing W1-T469). The starved
     // state is the idle state, and the gate W1-T469 served was circular: a deferral needs two eligible tasks
@@ -9568,9 +9603,9 @@ export async function runDaemon(
     // per held tick, each naming which bound held. Forensics: docs/forensics/daemon.md.
     // W1-T9321: one slot, `autoTriageCadence`; a gated tick owes it this tick's census for the due timer to pay.
     const autoTriageSignals = { deferralPending: deferredPairings > 0, dispatchCount: dispatchSet.length, laneBudget };
-    if (cadencesThisTick && deps.checkAutoTriage) {
+    if (spendThisTick && deps.checkAutoTriage) {
       if (await runAutoTriage(autoTriageSignals)) continue;
-    } else if (deps.checkAutoTriage) {
+    } else if (deps.checkAutoTriage && tickExpedite === undefined) {
       lastAutoTriageSignals = [autoTriageSignals];
       autoTriageCadence.owe(autoTriageSignals);
     }
@@ -9840,9 +9875,13 @@ export async function runDaemon(
     // never revokes a lane already admitted. At one candidate this runs exactly once (W1-T342, W1-T343).
     const admitted: Task[] = [];
     let deferredVerdict: DispatchGovernorVerdict | undefined;
+    // W1-T15171: the one expedited start this tick admitted past the WIP hold, and the hold it passed.
+    let expeditePastWip: { task: Task; governor: QueueGovernorResult } | undefined;
     for (const t of dispatchSet) {
       if (hasChildTask(t.id)) { admitted.push(t); continue; }
-      const verdict = checkDispatchGovernors(deps, dailyCostCeilingUsd);
+      // W1-T15171: a fresh reading, as drain.ts takes it, so a pressure hold arriving since the tick gate still refuses.
+      const start = tickExpedite ? await checkExpeditedStart(planForBatch, { ...deps, ...expediteDeps }, dailyCostCeilingUsd) : undefined;
+      const verdict = start ? start.verdict : checkDispatchGovernors(deps, dailyCostCeilingUsd);
       if (verdict) {
         deferredVerdict = verdict;
         if (dispatchSet.length > 1) {
@@ -9858,6 +9897,7 @@ export async function runDaemon(
         }
         break;
       }
+      if (start?.governor) expeditePastWip = { task: t, governor: start.governor };
       admitted.push(t);
     }
     // W1-T15291: a candidate the memory governor held is build demand; the pool's start clears it again.
@@ -10449,6 +10489,11 @@ export async function runDaemon(
       const bindRun = (runId: string) => {
         if (kick) log("console.kick_dispatched", { task: id, origin: kick.origin, ...kickRepoField(kick), native_run_id: runId });
       };
+      // W1-T15171: the admission row precedes the build, so its run.start, pr.opened and verdict rows settle it.
+      if (expeditePastWip?.task.id === id) {
+        logExpeditePastWip(expediteDeps.log, task, expeditePastWip.governor);
+        expeditePastWip = undefined;
+      }
       // Preserve the current worker-boundary handoff; a reservation never preempts it.
       return deps.runOne(id, { onRunCreated: bindRun, onChild: (child) => {
         bindRun(child.runId);
