@@ -134,7 +134,10 @@ async function runRepair(t: TestContext, problem: Problem, files: readonly strin
 
 test("W1-T14818 criterion 1: a stripped tree that fails to typecheck is not pushed", async (t) => {
   for (const [removal, files] of removals) {
-    const result = await runRepair(t, "changed-type", files);
+    // This is the reviewed class: an unrelated tracked worker edit is broken, while the
+    // harness candidate and refused-scope-only tree pass. It must not turn the comparison
+    // into a skipped typecheck and allow the failing stripped tree to be pushed.
+    const result = await runRepair(t, "changed-type", files, true);
     assert.equal(result.pushes, 0, `${removal}: ${result.summary}`);
     assert.equal(result.head, result.start, removal);
     // The publishable tree kept the old string answer; the worker's whole edit, with its number answer, passed.
@@ -151,7 +154,9 @@ test("W1-T14818 criterion 1: a stripped tree that fails to typecheck is not push
 
 test("W1-T14818 criterion 2: an in-scope import of a refused new file holds the push", async (t) => {
   for (const [removal, files] of removals) {
-    const result = await runRepair(t, "missing-file", files);
+    // Exercise the reported producer path: the unrelated tracked edit also fails, but it is
+    // not part of either comparison tree and cannot make this missing import look skipped.
+    const result = await runRepair(t, "missing-file", files, true);
     assert.equal(result.pushes, 0, `${removal}: ${result.summary}`);
     assert.equal(result.head, result.start, removal);
     assert.deepEqual(result.checked, [{ refused: undefined, verdict: 2 }, { refused: "export const answer = 42;\n", verdict: 0 }], removal);
