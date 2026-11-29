@@ -74,7 +74,7 @@ import { DEPENDABOT_REPAIR_SNAPSHOT_MAX_AGE_MS } from "../../lib/dep-review.js";
 import { withEscalationSpoolDrain } from "../../lib/host-escalation-spool.js";
 import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
 import { instanceRegistryRuntimePresent, ledgerSelectedRegistryReadTimeouts, selectedInstanceRegistryEnvPath, withInstanceRegistryRuntime } from "../../lib/instance-registry-selection.js";
-import { escalate, escalateWithJudge, realEscalationJudge, ghIssueGateway, ghIssueGatewayAsync, type Escalation, type EscalationJudgeVerdict } from "../../lib/escalate.js";
+import { escalate, escalateWithJudge, escalationIssueRepositories, realEscalationJudge, ghIssueGateway, ghIssueGatewayAsync, type Escalation, type EscalationJudgeVerdict } from "../../lib/escalate.js";
 import { boardPrsRestArgs, createGhCallPacer, prStateFromRest, singlePrRestArgs } from "../../lib/open-prs-rest.js";
 import { buildMainHealthRung } from "../../lib/main-health-rung.js";
 import { ghEscalationAnswerGateway } from "../../lib/escalation-answers.js";
@@ -133,6 +133,7 @@ import { asyncGit, testRunnerOnItsOwnCheckout } from "../../lib/self-sync.js";
 import { withLiveEditLadders } from "../../lib/live-edit-ladder.js";
 import { checkSharedPause, disposeSharedPauseRefresh, prepareSharedPause, clearKick, consumeDrainNow, consumeRestartInPlace, clearPrAction, consumeStop, isQuietHours, kickFilePath, pauseDetail, pendingKicks, pendingPrActions, stopDetail } from "../../lib/fleet-control.js";
 import { lastClosedWakePath, readSweepWakeMarker, sweepWakeMarkerPath, wireSweepWakeToDaemon } from "../../lib/github-event-wake.js";
+import { publishOperatorGithubLogins } from "../../lib/operator-github-logins.js";
 import { createRefillReader, decideRefillRead } from "../../lib/refill-snapshot-reuse.js";
 import { startInstallationTokenRefresh } from "../../lib/github-app.js";
 import { LEDGER_REQUEST_STEP, realScopedMint, startDaemonGitCredentialSocket, type ScopedTokenMint } from "../../lib/secret-boundary.js";
@@ -2207,6 +2208,8 @@ export async function daemonCommand(
     onCheckBurstSettled: () => void mainHealthRung(),
   });
   cleanup.push({ resource: "github_event_wake", close: () => githubEventWake.close() });
+  // W1-T15280: serve mounts this state but not this config, so it reads the operator list from here (operator-github-logins.ts).
+  publishOperatorGithubLogins(config.root, config.operatorGithubLogins, log);
   const processKill = deps.processKill ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal));
   const onSignal = (sig: NodeJS.Signals) => {
     // W1-T11421: a signalled stop is a deliberate end, so the next boot's crash sentinel reads it as clean.
@@ -3210,6 +3213,7 @@ export async function daemonCommand(
                         self.owner,
                         self.repo,
                         log,
+                        config.operatorGithubLogins,
                       ),
                     }),
                     () => mergedInLastDayAsync(repoRoot),
@@ -3313,8 +3317,14 @@ export async function daemonCommand(
           targetCheckoutRoot,
           () => activePlanRef.current,
           // W1-T4471: the one real wiring of the owner-reply reader.
-          ghEscalationAnswerGateway(target.owner, target.repo, undefined, config.operatorGithubLogins,
-            config.contributorAdmission === undefined ? undefined : { settings: config.contributorAdmission }),
+          // W1-T14998: replies are read where escalations are filed; with none named, the code repository's legacy issues.
+          (function () {
+            const repositories = escalationIssueRepositories(target.owner, target.repo);
+            const [answerOwner, answerRepo] = repositories[0]!.split("/");
+            return ghEscalationAnswerGateway(answerOwner!, answerRepo!, undefined, config.operatorGithubLogins,
+              config.contributorAdmission === undefined ? undefined : { settings: config.contributorAdmission },
+              `${target.owner}/${target.repo}`, repositories.slice(1));
+          })(),
           gitCredentialSocket?.socketPath,
           keepLastServe(onePassPerGeneration(() => tickReadGeneration, readTick,
             () => ({ plan: activePlanRef.current, previousProjection: lastProj ? [...lastProj] : undefined }), { log }),

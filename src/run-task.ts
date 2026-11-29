@@ -196,6 +196,7 @@ import { inspectCapabilityDecision, replayCapabilityDecisions, compareCapability
 import { revisionedRead, type ReadGeneration } from "./lib/read-plane.js";
 import { observeLightPassReviewEligibility } from "./lib/sweep.js";
 import { fixRoundClaimId } from "./lib/sweep.js";
+import { trackInboxDraftBatch } from "./lib/sweep.js";
 import {
   applyStaleFixDispatchRecovery,
   authorizeStaleFixDispatchRecovery,
@@ -748,7 +749,7 @@ import {
   type AsyncIssueGateway,
   type IssueGateway,
   type OpenIssue,
-  type PresenceMode, prReferentFromIssueText, loadEscalationLinkSecret,} from "./lib/escalate.js";
+  type PresenceMode, prReferentFromIssueText, loadEscalationLinkSecret, operatorNotifyLogins, issueUrlRepository, escalationIssueRepositories,} from "./lib/escalate.js";
 import {
   boardPrsRestArgs,
   checkRunsRestArgs,
@@ -2454,15 +2455,18 @@ export function buildReviewerCodeFreshnessGate(
   return reviewerCodeStartGate(readFreshness, log, next, (deps) => [...reviewOptionFlags(deps), JUDGE_AT_OWN_START_FLAG], reviewFromFreshTree);
 }
 
-/** W1-T10269 — the escalation's issue gateway, assigning each issue it files to the repo owner
- *  (escalation by assignment: Remudero Issues are the alert channel). */
+/** W1-T10269 — the escalation's issue gateway, assigning each issue it files to the configured operator
+ *  logins (escalation by assignment: Remudero Issues are the alert channel). W1-T15282: never the repo
+ *  owner, an organization here; with no list nobody is assigned. */
 export function assigningIssueGateway(owner: string, repo: string, log: (step: string, extra?: Record<string, unknown>) => void,
-  gateway: AsyncIssueGateway = ghIssueGatewayAsync(owner, repo)): AsyncIssueGateway {
+  operatorLogins: readonly string[] | undefined, gateway: AsyncIssueGateway = ghIssueGatewayAsync(owner, repo)): AsyncIssueGateway {
+  const assignees = operatorNotifyLogins(operatorLogins);
+  if (assignees.length === 0) return gateway;
   return {
     ...gateway,
     create: async (title, body, labels) => {
       const url = await gateway.create(title, body, labels);
-      await ghTextAsync(["issue", "edit", url, "--repo", `${owner}/${repo}`, "--add-assignee", owner]).catch((error: unknown) =>
+      await ghTextAsync(["issue", "edit", url, "--repo", `${owner}/${repo}`, "--add-assignee", assignees.join(",")]).catch((error: unknown) =>
         log("reviewer.regression_assign_failed", { issue_url: url, error: String((error as Error)?.message ?? error) }));
       return url;
     },
@@ -2508,7 +2512,7 @@ export function buildReviewerHealthRoute(
   const git = gitIn(repoDir);
   const runId = `reviewer-health-${systemClock.now()}`;
   const self = (): { owner: string; repo: string } => resolveOwnerRepo();
-  const escalation = { issues: issues ?? assigningIssueGateway(self().owner, self().repo, log), ledgerPath, runId };
+  const escalation = { issues: issues ?? assigningIssueGateway(self().owner, self().repo, log, config.operatorGithubLogins), ledgerPath, runId };
   const repairLane = lane ?? reviewerRevertLane(self().owner, self().repo, config, ledgerPath, runId);
   const statePath = reviewerHealthStatePath(dirname(ledgerPath));
   const readRows = (cursor: Parameters<typeof readReviewerHealthRows>[1]) => readReviewerHealthRows(dirname(ledgerPath), cursor);
@@ -29610,7 +29614,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       const spec = flowGardenSpec(d, {
         owner, repo, mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
         admission: { owner, repo, settings: config.contributorAdmission },
-        escalate: sreOperatorEscalation({ owner, repo, ledgerPath: join(stateDir, LEDGER_FILENAME), log }),
+        escalate: sreOperatorEscalation({ owner, repo, ledgerPath: join(stateDir, LEDGER_FILENAME), log, operatorLogins: config.operatorGithubLogins }),
       });
       const pass = gardenPass(spec, d);
       return lowYieldGardenPass(stateDir, "flow-remedy", pass, {
@@ -29623,7 +29627,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       const d = deps("fix-lane", raiseDuplicate);
       return gardenPass(fixLaneGardenSpec(d, {
         owner, repo, mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
-        escalate: sreOperatorEscalation({ owner, repo, ledgerPath: join(stateDir, LEDGER_FILENAME), log }),
+        escalate: sreOperatorEscalation({ owner, repo, ledgerPath: join(stateDir, LEDGER_FILENAME), log, operatorLogins: config.operatorGithubLogins }),
       }), d);
     }
     // W1-T4439: aggregate complete coverage-shard shadow records before W1-T4406
@@ -31346,6 +31350,7 @@ export async function serveCommand(
     board: boardDeps,
     boardSnapshotSource: boardProjection,
     modelApprovals: config.modelApprovals,
+    operatorGithubLogins: config.operatorGithubLogins,
     // panel-graph.ts reloads plan/tasks.yaml fresh on every GET /v1/trace (its own header) --
     // planPath alone is enough, no snapshot needed here the way board.ts's does.
     // `statusGithub` backs GET /v1/drain/preview's (W1-T140) merged-set derivation --
@@ -31405,6 +31410,9 @@ export async function serveCommand(
       dedupCapacity: githubEventWakePolicy?.values.githubEventWake.dedupCapacity,
       semanticCheckMode: githubEventWakePolicy?.values.githubEventWake.semanticCheckMode,
       aggregateCheckNames: githubEventWakePolicy?.values.githubEventWake.aggregateCheckNames,
+      // W1-T15280: serve's own list only. Without one, the route and the listener push read the daemon's published
+      // <root>/state/OPERATOR_GITHUB_LOGINS when they decide (serve.ts), so a daemon republish needs no serve restart.
+      operatorGithubLogins: config.operatorGithubLogins,
     },
   });
 
@@ -34000,7 +34008,8 @@ export async function sweepEscalationTriage(
     // Async transport: this sweep runs on the daemon loop, so the relabel must not block the event loop.
     const relabel = io.relabel ?? (async (url: string, label: string): Promise<void> => {
       assertLiveWriteAllowed("gh-transport", "routing an escalation after triage");
-      await ghTextAsync(["issue", "edit", url, "--repo", `${owner}/${repo}`, "--add-label", label,
+      // W1-T14998: the issue lives where it was filed (the escalation repository), named by its own URL.
+      await ghTextAsync(["issue", "edit", url, "--repo", issueUrlRepository(url) ?? `${owner}/${repo}`, "--add-label", label,
         "--remove-label", label === "needs-human" ? "fleet-notice" : "needs-human"], {}, io.execAsync);
     });
     const candidates: StaleEscalationRejudgeCandidate[] = [];
@@ -36461,7 +36470,8 @@ async function landTriageStatusOutcome(i: {
         ? i.grillIssueUrl ? { action: "grill" as const, publicationPr: prUrl, detail: decision.detail, questionIssueUrl: i.grillIssueUrl }
           : { action: "error" as const, reason: "The intake question has no verified publication." }
         : { action: decision.action, publicationPr: prUrl, detail: decision.detail };
-    const response = recordEscalationIntakeOutcome(i.entry, outcome, { threadStorePath: i.threadStorePath, repository: i.repository });
+    const response = recordEscalationIntakeOutcome(i.entry, outcome, { threadStorePath: i.threadStorePath, repository: i.repository,
+      issueRepositories: escalationIssueRepositories(...(i.repository.split("/") as [string, string])) });
     log("triage.escalation_response", { feedback_id: feedbackId, ...response, work: "pending" });
   } catch (error) {
     log("triage.escalation_response", { feedback_id: feedbackId, state: "unknown", reason: String((error as Error)?.message ?? error) });
@@ -37097,7 +37107,7 @@ async function triageCommandLocked(
     // Acknowledging intake ends the ask; it does not claim CI, merge or work completion.
     try {
       const response = recordEscalationIntakeOutcome(entry, { action: decision.action, publicationPr: prUrl, detail: decision.detail },
-        { threadStorePath: inboxThreadStorePath(config.root), repository: `${owner}/${repo}` });
+        { threadStorePath: inboxThreadStorePath(config.root), repository: `${owner}/${repo}`, issueRepositories: escalationIssueRepositories(owner, repo) });
       log("triage.escalation_response", { feedback_id: feedbackId, ...response, work: "pending" });
     } catch (error) {
       log("triage.escalation_response", { feedback_id: feedbackId, state: "unknown", reason: String((error as Error)?.message ?? error) });
@@ -38600,7 +38610,8 @@ export function buildInboxDraftHook(
       try {
         const cashResumes = readDraftCashResumes(join(inboxRoot, "state"));
         const subscriptionRetryIds = new Set(selected.filter(({ batch }) => batch > 0).map(({ proposal }) => proposal.id));
-        outcomes = await draftBatch(due, config, owner, repo, runId, log, undefined, undefined, undefined, cashResumes, subscriptionRetryIds);
+        // A running batch makes the daemon busy, so an idle freshness restart no longer kills its Architects.
+        outcomes = await trackInboxDraftBatch(async () => await draftBatch(due, config, owner, repo, runId, log, undefined, undefined, undefined, cashResumes, subscriptionRetryIds));
       } finally {
         // ⚠ W1-T2569 CORRECTION — THIS CLAIM WAS FALSE AND COST $123.30. It used to read "Only one
         // draft rung runs at a time (this hook is awaited to completion by the daemon's own serial
