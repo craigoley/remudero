@@ -17,6 +17,7 @@ const taskId = "W1-T14818";
 const branch = "run-W1-T14818-1795370113977";
 const declared = "src/declared.ts";
 const refused = "src/refused.ts";
+const unrelated = "src/other.ts";
 const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
 /** How the refused edit leaves the publishable tree: the scope check strips it from a candidate that
  *  holds it (refused.ts in task.files), or the harness commit leaves it out (refused.ts undeclared). */
@@ -35,10 +36,13 @@ function fixtureTypecheck(dir: string): { status: number; output: string; timedO
     }
   }
   if (source.includes('broken: number = "')) errors.push("src/declared.ts(3,14): error TS2322: Type 'string' is not assignable to type 'number'.");
+  if (existsSync(join(dir, unrelated)) && /broken: number = "/.test(readFileSync(join(dir, unrelated), "utf8"))) {
+    errors.push("src/other.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.");
+  }
   return { status: errors.length === 0 ? 0 : 2, output: errors.join("\n"), timedOut: false };
 }
 
-async function runRepair(t: TestContext, problem: Problem, files: readonly string[]) {
+async function runRepair(t: TestContext, problem: Problem, files: readonly string[], unrelatedBroken = false) {
   const repo = gitRepo({ scope: t });
   const remote = gitRepo({ bare: true, scope: t });
   repo.git("config", "user.name", "Fixture");
@@ -48,6 +52,7 @@ async function runRepair(t: TestContext, problem: Problem, files: readonly strin
   write(".gitignore", "node_modules\n");
   write("tsconfig.json", JSON.stringify({ compilerOptions: { types: [], noEmit: true, strict: true, paths: { "#src/*": ["./src/*"] } }, include: ["src"] }));
   write(declared, "export const version = 1;\n");
+  write(unrelated, "export const stable: number = 1;\n");
   if (problem !== "missing-file") write(refused, 'export const answer = "old";\n');
   repo.git("add", "--", ".gitignore", "src", "tsconfig.json");
   repo.git("commit", "-qm", "main");
@@ -88,6 +93,7 @@ async function runRepair(t: TestContext, problem: Problem, files: readonly strin
           'import { answer } from "#src/refused.js";\nexport const result: number = answer;\n' +
           (problem === "candidate-fails" ? 'export const broken: number = "x";\n' : ""));
         write(refused, "export const answer = 42;\n");
+        if (unrelatedBroken) write(unrelated, 'export const unrelated: number = "broken";\n');
         return {
           provider: "codex", sessionId: "fix", costUsd: 0, numTurns: 1, text: "FIX_OUTCOME: NEEDS_SCOPE src/refused.ts",
           blocks: [], stderr: "", subtype: "success", isError: false, apiError: false, permissionDenials: [],
@@ -152,6 +158,19 @@ test("W1-T14818 criterion 2: an in-scope import of a refused new file holds the 
     const receipt = result.rows.find(row => row.step === "fix.partial_repair_refused");
     assert.deepEqual(receipt?.blocked_paths, [refused], removal);
     assert.match(String(receipt?.typecheck_output), /Cannot find module '#src\/refused\.js'/, removal);
+  }
+});
+
+test("W1-T14818: unrelated broken worker edits do not mask either refused-scope failure class", async (t) => {
+  for (const problem of ["changed-type", "missing-file"] as const) {
+    const result = await runRepair(t, problem, [declared, refused], true);
+    assert.equal(result.pushes, 0, problem);
+    assert.equal(result.head, result.start, problem);
+    const receipt = result.rows.find(row => row.step === "fix.partial_repair_refused");
+    assert.ok(receipt, problem);
+    assert.match(String(receipt.typecheck_output), problem === "changed-type" ? /TS2322/ : /Cannot find module '#src\/refused\.js'/, problem);
+    assert.equal(result.checked[0]?.verdict, 2, `${problem}: stripped tree fails`);
+    assert.equal(result.checked[1]?.verdict, 0, `${problem}: harness candidate passes despite unrelated worker edit`);
   }
 });
 

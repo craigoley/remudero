@@ -408,10 +408,11 @@ export type PartialRepairTypecheck =
   | { outcome: "fails"; text: string }
   | { outcome: "skipped"; reason: string };
 
-/** Typecheck the exact stripped tree before it becomes a publishable commit. A failure is reported only when
- *  `candidateTree` (the worker's whole edit) passes; otherwise stripping did not cause it, and the row says skipped. */
+/** Typecheck the exact stripped tree before it becomes a publishable commit. A failure is reported when either
+ *  the harness candidate or the candidate plus refused scope edits passes; otherwise the row says skipped. */
 export async function typecheckPartialRepair(
   wt: string, tree: string, ports: MergedTypecheckPorts = {}, candidateTree?: string,
+  scopedWorkerTree?: string,
 ): Promise<PartialRepairTypecheck> {
   let scratch: string | undefined;
   try {
@@ -427,15 +428,33 @@ export async function typecheckPartialRepair(
     if (result.timedOut) return { outcome: "skipped", reason: "typecheck timed out" };
     if (result.status === null) return { outcome: "skipped", reason: `typecheck could not run: ${result.output.slice(-200)}` };
     if (result.status === 0) return { outcome: "passes" };
-    if (candidateTree === tree) return { outcome: "skipped", reason: "the candidate fails to typecheck too" };
-    if (candidateTree !== undefined) {
-      const candidateDir = await materialise(candidateTree, "candidate");
-      if (candidateDir === undefined) return { outcome: "skipped", reason: "git archive of the candidate tree failed" };
-      const candidate = await typecheck(candidateDir, join(candidateDir, "node_modules"));
-      if (candidate.timedOut) return { outcome: "skipped", reason: "candidate typecheck timed out" };
-      if (candidate.status === null) return { outcome: "skipped", reason: `candidate typecheck could not run: ${candidate.output.slice(-200)}` };
-      if (candidate.status !== 0) return { outcome: "skipped", reason: "the candidate fails to typecheck too" };
+    const comparisonTrees = [...new Set([candidateTree, scopedWorkerTree].filter((value): value is string => value !== undefined))];
+    const comparisonReasons: string[] = [];
+    for (const [index, comparisonTree] of comparisonTrees.entries()) {
+      if (comparisonTree === tree) {
+        comparisonReasons.push("the candidate fails to typecheck too");
+        continue;
+      }
+      const comparisonDir = await materialise(comparisonTree, `candidate-${index}`);
+      if (comparisonDir === undefined) {
+        comparisonReasons.push("git archive of the candidate tree failed");
+        continue;
+      }
+      const candidate = await typecheck(comparisonDir, join(comparisonDir, "node_modules"));
+      if (candidate.timedOut) {
+        comparisonReasons.push("candidate typecheck timed out");
+        continue;
+      }
+      if (candidate.status === null) {
+        comparisonReasons.push(`candidate typecheck could not run: ${candidate.output.slice(-200)}`);
+        continue;
+      }
+      if (candidate.status === 0) {
+        return { outcome: "fails", text: result.output.split("\n").slice(0, 20).join("\n").slice(0, MERGED_TYPECHECK_TEXT_CAP) };
+      }
     }
+    if (comparisonReasons.length > 0) return { outcome: "skipped", reason: comparisonReasons.find(reason => reason !== "the candidate fails to typecheck too") ?? comparisonReasons[0] };
+    if (comparisonTrees.length > 0) return { outcome: "skipped", reason: "the candidate fails to typecheck too" };
     return { outcome: "fails", text: result.output.split("\n").slice(0, 20).join("\n").slice(0, MERGED_TYPECHECK_TEXT_CAP) };
   } catch (error) {
     // An unreadable tree or compiler input does not prove a TypeScript failure.
