@@ -1,6 +1,7 @@
 import { readFile as readTextFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { CST, Parser } from "yaml";
 import { hostWorktreeGitAsync, WorktreePointerRefusedError } from "./worktree-git.js";
 
 type RenamePair = { old: string; next: string };
@@ -44,7 +45,7 @@ function* scanSourceTokens(source: string): Generator<{ kind: SyntaxKind; text: 
   let previous = "=", lastEnd = -1;
   for (let kind = scanner.scan(); kind !== SyntaxKind.EndOfFile; kind = scanner.scan()) {
     if ((kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken) &&
-        /^(?:=|=>|\(|\[|\{|,|:|;|\?|return|case|throw|yield|!|&&|\|\||\?\?)$/.test(previous)) {
+        /^(?:(?:[+*/%&|^-]|&&|\|\||\?\?|\*\*|<<|>>>?)?=|=>|\(|\[|\{|,|:|;|\?|return|case|throw|yield|!|&&|\|\||\?\?)$/.test(previous)) {
       kind = scanner.reScanSlashToken();
     }
     if (kind === SyntaxKind.PrivateIdentifier && scanner.getTokenEnd() === scanner.getTokenStart()) kind = scanner.reScanHashToken();
@@ -194,10 +195,53 @@ function wholeNameAt(text: string, at: number, old: string): boolean {
   return starts && (after === undefined || !NAME_CHAR.test(after));
 }
 
-function literalLines(source: string, old: string): number[] {
+type ReaderLiteral = { text: string; start: number };
+
+function* shellReaderLiterals(source: string): Generator<ReaderLiteral> {
+  // In shell, a hash starts a comment at a word boundary. Quoted hashes and escaped spaces are part of the word.
+  const tokens = /\\[\s\S]|(?:^|[\s;|&()<>])#[^\r\n]*|(?<literal>"(?:\\[\s\S]|[^"\\])*"|'[^']*')/g;
+  for (const match of source.matchAll(tokens)) {
+    if (match.groups?.literal !== undefined) yield { text: match[0], start: match.index };
+  }
+}
+
+/** Reader locations use the source language's comment and string boundaries. */
+function* readerLiterals(path: string, source: string): Generator<ReaderLiteral> {
+  if (/\.ya?ml$/i.test(path)) {
+    for (const document of new Parser().parse(source)) {
+      if (document.type !== "document") continue;
+      const literals: ReaderLiteral[] = [];
+      CST.visit(document, ({ key, value }) => {
+        for (const token of [key, value]) {
+          if (token?.type === "single-quoted-scalar" || token?.type === "double-quoted-scalar") {
+            literals.push({ text: token.source, start: token.offset });
+          } else if (token?.type === "scalar" || token?.type === "block-scalar") {
+            // A shell pattern can be embedded in a plain or block YAML value, for example a run step.
+            const header = "props" in token ? token.props : [];
+            const start = token.offset + header.reduce((size, prop) =>
+              size + ("source" in prop ? prop.source.length : 0), 0);
+            for (const literal of shellReaderLiterals(token.source)) {
+              literals.push({ text: literal.text, start: start + literal.start });
+            }
+          }
+        }
+      });
+      yield* literals;
+    }
+    return;
+  }
+  if (/\.(?:ba|z|k)?sh$/i.test(path)) {
+    yield* shellReaderLiterals(source);
+    return;
+  }
+  for (const token of scanSourceTokens(source)) {
+    if (LITERAL_KINDS.has(token.kind)) yield token;
+  }
+}
+
+function literalLines(path: string, source: string, old: string): number[] {
   const lines = new Set<number>();
-  for (const { kind, text, start } of scanSourceTokens(source)) {
-    if (!LITERAL_KINDS.has(kind)) continue;
+  for (const { text, start } of readerLiterals(path, source)) {
     for (let offset = text.indexOf(old); offset !== -1; offset = text.indexOf(old, offset + 1)) {
       if (!wholeNameAt(text, offset, old)) continue;
       lines.add(source.slice(0, start + offset).split(/\r\n|[\n\r\u2028\u2029]/).length);
@@ -216,7 +260,7 @@ export async function renameDodgeRefusal({ pairs, changedPaths, readFile, listRe
       readers = [];
       for (const path of await listReaders(old)) {
         if (changedPaths.has(path) || !/^(test|scripts)\//.test(path)) continue;
-        for (const line of literalLines(await readFile(path), old)) readers.push(`${path}:${line}`);
+        for (const line of literalLines(path, await readFile(path), old)) readers.push(`${path}:${line}`);
       }
       locations.set(old, readers);
     }

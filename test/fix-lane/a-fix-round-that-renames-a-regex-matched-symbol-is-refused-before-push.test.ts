@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Config } from "#src/lib/config.js";
@@ -8,6 +8,7 @@ import type { ReviewVerdict } from "#src/lib/review.js";
 import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
 import type { RunTaskCommandHost } from "#src/cli/commands/run-task-verb.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 const { runFixRung, harnessCommitForShellLessWorker } = await import(["#src", "run-task.js"].join("/"));
 
 const OLD = "publishReviewStatusLocked";
@@ -121,6 +122,46 @@ test("W1-T15207 criterion 3: a changed reader, a comment or identifier, and no r
   assert.deepEqual(short, [{ old: "at", next: "index" }]);
   for (const text of ['const at = 1; const s = "data";\n', "const s = `format ${at}`;\nconst r = /\\bdata\\b|cat_|_at|ate/;\n"]) {
     assert.equal(await renameDodgeRefusal({ pairs: short, changedPaths: new Set(), listReaders: () => [READER], readFile: () => text }), undefined, text);
+  }
+});
+
+test("W1-T15207 criterion 3: tracked shell and YAML comments and identifiers beside regex assignments allow a rename", async (t) => {
+  const { readRenameDodgeRound, renameDodgeRefusal } = await import(["#src/lib", "fix-round-rename-dodge.js"].join("/"));
+  for (const [path, old, reader, literal] of [
+    ["scripts/fleet-heartbeat.sh", "deriveLastPoll", readFileSync(join(REPO_ROOT, "scripts/fleet-heartbeat.sh"), "utf8"),
+      "grep -E 'deriveLastPoll(' path # 'irrelevant comment'"],
+    ["scripts/census-precheck.mjs", "lines", readFileSync(join(REPO_ROOT, "scripts/census-precheck.mjs"), "utf8"),
+      "let pattern; pattern ||= /lines/;"],
+    ["scripts/census-fixture.yaml", "lines", "# 'lines'\nsetting: neutral # \"lines\"\n",
+      "pattern: 'lines(' # \"lines\""],
+    ["scripts/embedded-census.yml", "lines", "run: |\n  # 'lines'\n  echo neutral\n",
+      "pattern: grep \"# lines\" path"],
+  ] as const) {
+    await t.test(path, async (sub) => {
+      const repo = gitRepo({ scope: sub, kind: "rename-dodge-reader-language" });
+      mkdirSync(join(repo.dir, "src"));
+      mkdirSync(join(repo.dir, "scripts"));
+      const source = (name: string) => `export function ${name}() {}\n${name}();\n`;
+      writeFileSync(join(repo.dir, SOURCE), source(old));
+      writeFileSync(join(repo.dir, path), reader);
+      repo.git("add", "--", SOURCE, path);
+      repo.git("commit", "-qm", "seed the unchanged reader and source");
+      const base = repo.git("rev-parse", "HEAD");
+      writeFileSync(join(repo.dir, SOURCE), source("replacement"));
+      const input = await readRenameDodgeRound(repo.dir, base);
+      assert.ok(input, "the production diff detects the rename");
+      assert.deepEqual(await input.listReaders(old), [path], "git grep finds the tracked reader");
+      assert.equal(await renameDodgeRefusal(input), undefined);
+
+      writeFileSync(join(repo.dir, path), reader + "\n" + literal + "\n");
+      repo.git("add", "--", path);
+      repo.git("commit", "-qm", "seed a corresponding literal reader");
+      const withLiteral = await readRenameDodgeRound(repo.dir, repo.git("rev-parse", "HEAD"));
+      assert.ok(withLiteral);
+      const line = (reader + "\n").split("\n").length;
+      assert.equal(await renameDodgeRefusal(withLiteral),
+        `census-rename-dodge: ${old} → replacement leaves an unchanged reader at ${path}:${line}`);
+    });
   }
 });
 
