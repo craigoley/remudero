@@ -7,14 +7,16 @@
  * pass writes no such file, so criterion 1 reads nothing there and fails on its assertion.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 
 import { fixedClock } from "#src/lib/clock.js";
+import type { Config } from "#src/lib/config.js";
 import { readReviewDemand } from "#src/lib/host-memory-priority.js";
 import { readLedgerLines } from "#src/lib/status.js";
+import type { SpawnWorkerArgs, WorkerResult, WorkerSelectionAssignment } from "#src/lib/worker.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { DEFAULT_SWEEP_POLICY, runSweepLightPass, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
 
@@ -183,8 +185,8 @@ const fixDone = (ms: number, round: string | undefined, run: string, subtype: st
 test("W1-T15009 criterion 1: fix completions count only the rounds whose worker started and ran to its end", async () => {
   const at = (minutes: number) => NOW - 3 * HOUR + minutes * 60_000;
   const f = fixture([
-    // Counted: a round whose worker started and finished, one a signal ended after it started, and the landing site's
-    // refusal row that names its fix run but no round (fix.ts landRoundPush).
+    // Counted: a round whose worker started and finished, and one a signal ended after it started. The landing site's
+    // refusal row (fix.ts landRoundPush) names its fix run but no round: it belongs to round A, so it adds nothing.
     fixStart(at(0), "FIX-A:1:1", "FIX-A"), fixDone(at(10), "FIX-A:1:1", "FIX-A", "success"),
     fixStart(at(1), "FIX-F:1:1", "FIX-F"), fixDone(at(11), "FIX-F:1:1", "FIX-F", "signal_terminated", { worker_exit: "signal" }),
     fixDone(at(12), undefined, "FIX-A", "commit_refused", { site: "rung.strike" }),
@@ -202,12 +204,103 @@ test("W1-T15009 criterion 1: fix completions count only the rounds whose worker 
   try {
     await runSweepLightPass(board(), deps(f, emptyDecisions(), {}), DEFAULT_SWEEP_POLICY);
     const snap = JSON.parse(readFileSync(join(f.host, "flow-snapshot", "core.json"), "utf8"));
-    assert.equal(snap.completions.fix, 3, "only the three rounds whose fix worker started and ran to its end");
+    assert.equal(snap.completions.fix, 2, "only the two rounds whose fix worker started and ran to its end");
 
     writeFileSync(f.ledgerPath, `${JSON.stringify(fixDone(NOW - 60_000, "FIX-H:1:1", "FIX-H", "success"))}\n`);
     await runSweepLightPass(board(), deps(f, emptyDecisions(), {}), DEFAULT_SWEEP_POLICY);
     const after = JSON.parse(readFileSync(join(f.host, "flow-snapshot", "core.json"), "utf8"));
-    assert.equal(after.completions.fix, 4, "a round's end counts after its start rotated out of the live ledger");
+    assert.equal(after.completions.fix, 3, "a round's end counts after its start rotated out of the live ledger");
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T15009 criterion 1: a fix round that wrote a landing refusal row and its own round row counts once", async () => {
+  const at = (minutes: number) => NOW - 3 * HOUR + minutes * 60_000;
+  const f = fixture([
+    // fix.ts rung.strike: landRoundPush refuses the push (a fix.done naming only the fix run), then the round's own row.
+    fixStart(at(0), "FIX-A:1:1", "FIX-A"),
+    fixDone(at(9), undefined, "FIX-A", "commit_refused", { site: "rung.strike" }),
+    fixDone(at(10), "FIX-A:1:1", "FIX-A", "commit_refused", { strike: 1 }),
+    // The same fix run's next round, started and finished: a second round, not a second row of the first.
+    fixStart(at(20), "FIX-A:2:2", "FIX-A"),
+    fixDone(at(30), "FIX-A:2:2", "FIX-A", "success"),
+    // A generator push the landing refused, in a run whose worker never started: no round of its own.
+    fixDone(at(40), undefined, "FIX-Q", "commit_refused", { site: "rung.generator_fix" }),
+  ]);
+  try {
+    await runSweepLightPass(board(), deps(f, emptyDecisions(), {}), DEFAULT_SWEEP_POLICY);
+    const snap = JSON.parse(readFileSync(join(f.host, "flow-snapshot", "core.json"), "utf8"));
+    assert.equal(snap.completions.fix, 2, "two started rounds, each counted once however many fix.done rows it wrote");
+    // A later pass reads the same live rows again: each round is still counted once.
+    await runSweepLightPass(board(), deps(f, emptyDecisions(), {}), DEFAULT_SWEEP_POLICY);
+    const again = JSON.parse(readFileSync(join(f.host, "flow-snapshot", "core.json"), "utf8"));
+    assert.equal(again.completions.fix, 2, "rows seen on many passes are one round each");
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A plan round as its producers write it: run-task.ts runPlanScopedFixRound (or its conflict mode) logs `fix.dispatch` and
+ * `fix.done` with the round id through the sweep's log, so under the sweep's run id and the round's task id, and between them
+ * spawns its one worker through sweep.ts's plan-gate spawn. That spawn is driven here through the REAL wrapper it uses
+ * (benchmarkNonDispatchSpawn: lane `plan-gate`, or `sweep-fix` behind the git-credential socket), so the start row is the
+ * producer's own: it names no worker rung and no round. `lane: undefined` is a round whose spawn failed before its worker
+ * started (the round's catch refuses it); `dispatched` is a round whose `fix.dispatch` an earlier read already held.
+ */
+async function planRound(f: Fixture, o: { run: string; task: string; round: string; mode: "plan-gate" | "plan-conflict";
+  lane: "plan-gate" | "sweep-fix" | undefined; done: string | undefined; at: number; dispatched?: boolean }): Promise<void> {
+  const { benchmarkNonDispatchSpawn } = await import("#src/lib/benchmark-run.js");
+  const fields = { run_id: o.run, task_id: o.task, pr_number: 300, head_sha: "sha300", round_id: o.round, strike: 1, mode: o.mode };
+  const append = (r: Record<string, unknown>) => appendFileSync(f.ledgerPath, `${JSON.stringify(r)}\n`);
+  if (!o.dispatched) append({ ts: iso(o.at), step: "fix.dispatch", lane: "sweep", ...fields, verdict_regime: "executed" });
+  if (o.lane !== undefined) {
+    const assignment = { version: 1, id: `assign-${o.round}`, phase: "pre-execution",
+      requested: { model: "m", effort: "medium", maxTurns: 2 }, selected: { provider: "cash", model: "m", effort: "medium" },
+      routing: { mode: "mount-affinity", policy: { preference: "automatic", reservePercent: 5, provenance: "default" } },
+      candidates: [] } as unknown as WorkerSelectionAssignment;
+    const raw = (async (input: SpawnWorkerArgs) => {
+      input.onSelectionAssignment?.(assignment);
+      return { sessionId: "s", costUsd: 0, numTurns: 1, text: "", blocks: [], stderr: "", subtype: "success", isError: false,
+        apiError: false, permissionDenials: [], childEnvKeys: [], model: "m", routedModel: "m", servedModel: "m", effort: "medium",
+        provider: "cash", tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [],
+        qualitySuspect: false, selectionAssignmentId: assignment.id, workerDurationMs: 1 } as unknown as WorkerResult;
+    }) as unknown as Parameters<typeof benchmarkNonDispatchSpawn>[1];
+    await benchmarkNonDispatchSpawn(o.lane, raw)({ cwd: f.root, permissionMode: "bypassPermissions", settingsFile: "s.json",
+      prompt: "plan round", config: { root: dirname(dirname(f.ledgerPath)) } as Config, runId: o.run, taskId: o.task });
+  }
+  if (o.done !== undefined) append({ ts: iso(o.at + 60_000), step: "fix.done", lane: "sweep", ...fields, subtype: o.done });
+}
+
+test("W1-T15009 criterion 1: a plan-gate round counts once, though its worker's start names no round", async () => {
+  const at = (minutes: number) => NOW - 3 * HOUR + minutes * 60_000;
+  const f = fixture([]);
+  try {
+    const run = "SWEEP-PLAN";
+    // Counted: a plan-gate round and a later strike of it whose push was refused after its worker ran (each its own round),
+    // and a conflict round spawned behind the git-credential socket.
+    await planRound(f, { run, task: "W1-T300", round: `${run}:1:1`, mode: "plan-gate", lane: "plan-gate", done: "success", at: at(0) });
+    await planRound(f, { run, task: "W1-T300", round: `${run}:2:2`, mode: "plan-gate", lane: "plan-gate", done: "commit_refused", at: at(10) });
+    await planRound(f, { run, task: "PR-301", round: `${run}:1:3`, mode: "plan-conflict", lane: "sweep-fix", done: "success", at: at(20) });
+    // Not counted: a plan round whose spawn failed before its worker started.
+    await planRound(f, { run, task: "W1-T300", round: `${run}:3:4`, mode: "plan-gate", lane: undefined, done: "commit_refused", at: at(30) });
+    // A plan round dispatched before the live ledger rotated, whose worker starts and ends only after it.
+    await planRound(f, { run, task: "PR-302", round: `${run}:1:5`, mode: "plan-gate", lane: undefined, done: undefined, at: at(40) });
+    const starts = readLedgerLines(f.ledgerPath).filter((r) => r.step === "worker.assignment");
+    assert.deepEqual(starts.map((r) => [r.run_id, r.task_id, r.lane, r.worker_rung, r.repair_round_id]),
+      [[run, "W1-T300", "plan-gate", undefined, undefined], [run, "W1-T300", "plan-gate", undefined, undefined],
+        [run, "PR-301", "sweep-fix", undefined, undefined]], "the producer's start names no fix rung and no round");
+    await runSweepLightPass(board(), deps(f, emptyDecisions(), {}), DEFAULT_SWEEP_POLICY);
+    const snap = JSON.parse(readFileSync(join(f.host, "flow-snapshot", "core.json"), "utf8"));
+    assert.equal(snap.completions.fix, 3, "each plan round whose worker started and ended, once");
+
+    writeFileSync(f.ledgerPath, "");
+    await planRound(f, { run, task: "PR-302", round: `${run}:1:5`, mode: "plan-gate", lane: "plan-gate", done: "success", at: at(41),
+      dispatched: true });
+    await runSweepLightPass(board(), deps(f, emptyDecisions(), {}), DEFAULT_SWEEP_POLICY);
+    const after = JSON.parse(readFileSync(join(f.host, "flow-snapshot", "core.json"), "utf8"));
+    assert.equal(after.completions.fix, 4, "a plan round whose dispatch rotated away still counts once its worker starts and ends");
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }

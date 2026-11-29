@@ -9,9 +9,10 @@
  * (1) STAGES count EVERY owner. W1-T4465 keeps operator pull requests out of the build gate, but they still occupy the
  *     review and fix lanes, so the flow counts fleet and operator heads alike, each in its own column.
  * (2) THROUGHPUT is measured, never configured: completions per lane kind over the trailing day (a build pull request
- *     opened, a terminal review posted, a fix round whose worker started and ran to its end) and merges per hour with the
- *     p50 open-to-merge lead time over the trailing week. The live ledger rotates within the hour, so each pass folds what it sees into a small
- *     instance-local history file, and every window is reported with the hours it actually covers.
+ *     opened, a terminal review posted, a fix round whose worker started and ran to its end, each round once by its round
+ *     id: A FINISHED FIX ROUND below) and merges per hour with the p50 open-to-merge lead time over the trailing week.
+ *     The live ledger rotates within the hour, so each pass folds what it sees into a small instance-local history file,
+ *     and every window is reported with the hours it actually covers.
  * (3) RUNNABLE work is the daemon's own last `lane.idle_changed` count of dispatchable tasks, with the time it was seen.
  *
  * OBSERVATION ONLY: nothing reads the snapshot to decide anything yet. {@link publishFlowSnapshot} never throws.
@@ -72,9 +73,12 @@ interface FlowHistory {
   events: Record<FlowLane, Array<[string, number]>>;
   merges: Array<[string, number]>;
   opened: Record<string, number>;
-  /** The fix rounds (`round:<id>`) and fix runs (`run:<id>`) whose worker started, kept so a round's end still counts
-   *  after the live ledger rotated its start away. Absent from a history written before it, read as none. */
+  /** The fix rounds (`round:<id>`) whose worker started, kept so a round's end still counts after the live ledger rotated
+   *  its start away. Absent from a history written before it, read as none. */
   fixStarted: Array<[string, number]>;
+  /** The plan rounds dispatched and not yet ended, by the run and task their worker's start names: `[run\0task, round id,
+   *  dispatched at]`, kept so a start read after the dispatch rotated away still finds its round. */
+  planRoundsOpen: Array<[string, string, number]>;
 }
 
 export interface FlowSnapshotOptions {
@@ -103,47 +107,71 @@ function prKeyOf(row: Readonly<Record<string, unknown>>): string | undefined {
   return prUrlKey(row.pr_url) ?? (typeof row.pr_number === "number" ? `#${row.pr_number}` : undefined);
 }
 
-/** A `fix.done` that ends a round without its worker finishing: a pending recycle stopped it and kept its work for a later
- *  round (fix.ts `round_yielded`), so the round did not complete. */
-const UNFINISHED_FIX_ROUND_SUBTYPES: ReadonlySet<unknown> = new Set(["round_yielded"]);
-
-/** The units a fix worker's start names: its round (`repair_round_id`) and its fix run. */
-function fixStartUnits(row: Readonly<Record<string, unknown>>): string[] {
-  if (row.step !== FIX_WORKER_START_STEP || row.worker_rung !== "fix") return [];
-  return [
-    ...(typeof row.repair_round_id === "string" ? [`round:${row.repair_round_id}`] : []),
-    ...(typeof row.run_id === "string" ? [`run:${row.run_id}`] : []),
-  ];
-}
-
-/** The unit a `fix.done` belongs to: its round, else (a row that names no round) its fix run. */
-function fixDoneUnit(row: Readonly<Record<string, unknown>>): string | undefined {
-  if (typeof row.round_id === "string") return `round:${row.round_id}`;
-  return typeof row.run_id === "string" ? `run:${row.run_id}` : undefined;
-}
-
 /**
- * The lane a ledger row completes, if any: a build's pull request, a terminal review, a finished fix round. fix.ts writes
- * `fix.done` for rounds that never started a worker too (an abandoned admission, a merge of main that did not start), so a
- * fix round counts only once its worker started, by the one row a fix spawn writes (adaptive-wip.ts
- * {@link FIX_WORKER_START_STEP}), and only when it ran to its end rather than yielding.
+ * A FINISHED FIX ROUND, the one definition. A round has ONE identity key, its round id (`round:<id>`), and counts once when a
+ * fix worker started for it and a terminal `fix.done` names it, however many `fix.done` rows that round wrote. Every
+ * producer, by the key it writes:
+ *
+ *  - The fix rung's rounds (fix.ts runFixRung). The round id is minted per round (`<run>:<n>:<ms>`, a merge that did not
+ *    start marked `:merge-refused:`). START: `worker.assignment` with `worker_rung: "fix"` and the round id as
+ *    `repair_round_id` (run-task.ts fixWorkerReceipt, around every fix-rung spawn of the round: its worker, its ask, its
+ *    self-check). END: `fix.done` with the round id as `round_id`, at every way a round ends. The landing refusal
+ *    (fix.ts landRoundPush) also writes a `fix.done` naming only the fix run, never a round: it is a row of a round whose own
+ *    row follows it (or of a generator push, which spawns no worker), so a row without a round id is never a round.
+ *  - The plan rounds (run-task.ts runPlanScopedFixRound and its conflict mode, spawned by sweep.ts's plan-gate spawn). The
+ *    round id is the same shape, on the `fix.dispatch` (`mode` plan-gate or plan-conflict) logged just before the round's one
+ *    spawn and on its `fix.done`, both under the sweep's run id and the round's task id. START: that spawn's
+ *    `worker.assignment` (benchmark-run.ts benchmarkNonDispatchSpawn, lane plan-gate, or sweep-fix behind the git-credential
+ *    socket) names no rung and no round, only the same run and task, so it starts the plan round that run dispatched for that
+ *    task and has not ended. A run's rounds on one task are serial: the round holds the branch claim of its pull request.
+ *  - Not a round: a start no `fix.done` names (a census repair, a prerequisite worker under its own id).
+ *
+ * Not finished though its worker started: a round a pending recycle stopped (`round_yielded`, its work kept for a later
+ * round). A round no worker started for (`admission_abandoned`, a merge that did not start, a failed spawn) has no start.
  */
-function completedLane(row: Readonly<Record<string, unknown>>, fixStarted: ReadonlyMap<string, number>): FlowLane | undefined {
+const UNFINISHED_FIX_ROUND_SUBTYPES: ReadonlySet<unknown> = new Set(["round_yielded"]);
+const PLAN_ROUND_MODES: ReadonlySet<unknown> = new Set(["plan-gate", "plan-conflict"]);
+const PLAN_ROUND_SPAWN_LANES: ReadonlySet<unknown> = new Set(["plan-gate", "sweep-fix"]);
+
+const nonEmpty = (value: unknown): string | undefined => (typeof value === "string" && value.length > 0 ? value : undefined);
+const runTaskKey = (row: Readonly<Record<string, unknown>>): string | undefined => {
+  const run = nonEmpty(row.run_id);
+  const task = nonEmpty(row.task_id);
+  return run === undefined || task === undefined ? undefined : `${run}\0${task}`;
+};
+
+/** The round a fix worker's start names, if it is one: its own `repair_round_id`, else the open plan round of its run and task. */
+function startedRound(row: Readonly<Record<string, unknown>>, planOpen: ReadonlyMap<string, [string, number]>): string | undefined {
+  if (row.step !== FIX_WORKER_START_STEP) return undefined;
+  if (row.worker_rung === "fix") return nonEmpty(row.repair_round_id);
+  if (row.worker_rung !== undefined || !PLAN_ROUND_SPAWN_LANES.has(row.lane)) return undefined;
+  const key = runTaskKey(row);
+  return key === undefined ? undefined : planOpen.get(key)?.[0];
+}
+
+/** The round a terminal `fix.done` finishes: the round it names, unless that round did not finish. */
+function finishedRound(row: Readonly<Record<string, unknown>>): string | undefined {
+  if (row.step !== "fix.done" || UNFINISHED_FIX_ROUND_SUBTYPES.has(row.subtype)) return undefined;
+  return nonEmpty(row.round_id);
+}
+
+/** The lane a ledger row completes, if any, other than a fix round: a build's pull request, a terminal review. */
+function completedLane(row: Readonly<Record<string, unknown>>): Exclude<FlowLane, "fix"> | undefined {
   if (row.step === "pr.opened") return row.lane === "run-task" ? "build" : undefined;
   if (row.step === "review.posted") return row.state === "success" || row.state === "failure" ? "review" : undefined;
-  if (row.step !== "fix.done" || UNFINISHED_FIX_ROUND_SUBTYPES.has(row.subtype)) return undefined;
-  const unit = fixDoneUnit(row);
-  return unit !== undefined && fixStarted.has(unit) ? "fix" : undefined;
+  return undefined;
 }
 
 function emptyHistory(now: number): FlowHistory {
-  return { schema: 1, sinceMs: now, events: { build: [], review: [], fix: [] }, merges: [], opened: {}, fixStarted: [] };
+  return { schema: 1, sinceMs: now, events: { build: [], review: [], fix: [] }, merges: [], opened: {}, fixStarted: [],
+    planRoundsOpen: [] };
 }
 
 function parsedHistory(text: string, now: number): FlowHistory {
   const raw = JSON.parse(text) as Partial<FlowHistory>;
   if (raw?.schema !== 1 || !Number.isFinite(raw.sinceMs) || !raw.events || !Array.isArray(raw.merges) || !raw.opened) return emptyHistory(now);
-  return { ...raw, fixStarted: Array.isArray(raw.fixStarted) ? raw.fixStarted : [] } as FlowHistory;
+  return { ...raw, fixStarted: Array.isArray(raw.fixStarted) ? raw.fixStarted : [],
+    planRoundsOpen: Array.isArray(raw.planRoundsOpen) ? raw.planRoundsOpen : [] } as FlowHistory;
 }
 
 /** PURE: fold the live rows and the board into the history, pruned to the design's windows. */
@@ -153,11 +181,22 @@ export function foldFlowHistory(
   const events = { build: new Map(history.events.build), review: new Map(history.events.review), fix: new Map(history.events.fix) };
   const merges = new Map(history.merges);
   const opened = new Map(Object.entries(history.opened));
-  // Every start first: a round's start and its end may arrive in either order within one read.
+  // Every start first, in ledger order: a plan round's start is known only by the dispatch before it, and a round's start
+  // and its end may otherwise be read in either order.
   const fixStarted = new Map(history.fixStarted);
+  const planOpen = new Map(history.planRoundsOpen.map(([key, round, at]) => [key, [round, at] as [string, number]]));
   for (const row of lines) {
     const at = tsMs(row);
-    if (Number.isFinite(at)) for (const unit of fixStartUnits(row)) fixStarted.set(unit, Math.max(fixStarted.get(unit) ?? at, at));
+    if (!Number.isFinite(at)) continue;
+    const key = runTaskKey(row);
+    const round = nonEmpty(row.round_id);
+    if (row.step === "fix.dispatch" && PLAN_ROUND_MODES.has(row.mode) && key !== undefined && round !== undefined) {
+      planOpen.set(key, [round, at]);
+      continue;
+    }
+    if (row.step === "fix.done" && key !== undefined && round !== undefined && planOpen.get(key)?.[0] === round) planOpen.delete(key);
+    const started = startedRound(row, planOpen);
+    if (started !== undefined) fixStarted.set(`round:${started}`, Math.max(fixStarted.get(`round:${started}`) ?? at, at));
   }
   for (const pr of board) {
     const key = prUrlKey(pr.prUrl) ?? pr.prUrl;
@@ -167,8 +206,13 @@ export function foldFlowHistory(
   for (const row of lines) {
     const at = tsMs(row);
     if (!Number.isFinite(at)) continue;
-    const lane = completedLane(row, fixStarted);
+    const lane = completedLane(row);
     if (lane) events[lane].set(`${row.step}|${row.ts}|${row.run_id ?? ""}|${row.pr_url ?? row.pr_number ?? ""}`, at);
+    // One key per round: its first finishing row counts it, and every later row of it (or a re-read) is the same round.
+    const finished = finishedRound(row);
+    if (finished !== undefined && fixStarted.has(`round:${finished}`) && !events.fix.has(`round:${finished}`)) {
+      events.fix.set(`round:${finished}`, at);
+    }
     const key = prKeyOf(row);
     if (key === undefined) continue;
     if (row.step === "pr.opened" && !opened.has(key)) opened.set(key, at);
@@ -190,6 +234,8 @@ export function foldFlowHistory(
     merges: [...merges].filter(within(FLOW_MERGE_WINDOW_MS)),
     opened: Object.fromEntries([...opened].filter(([key, at]) => onBoard.has(key) || merges.has(key) || now - at <= FLOW_MERGE_WINDOW_MS)),
     fixStarted: [...fixStarted].filter(within(FLOW_COMPLETION_WINDOW_MS)),
+    planRoundsOpen: [...planOpen].filter(([, [, at]]) => now - at <= FLOW_COMPLETION_WINDOW_MS)
+      .map(([key, [round, at]]) => [key, round, at]),
   };
 }
 
