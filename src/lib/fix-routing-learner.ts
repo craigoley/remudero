@@ -1,5 +1,5 @@
 import { fixedClock } from "./clock.js";
-import { readLedgerUnionRecords } from "./ledger-union.js";
+import { createLedgerRotationMemo, fingerprintLedgerLine, openLedgerUnion, readLedgerUnionRecordsMemoized } from "./ledger-union.js";
 import { betaDraw, DISPATCH_VALUE_PRIOR_WEIGHT } from "./dispatch-value.js";
 
 /**
@@ -334,6 +334,66 @@ export interface FixLearnedArms {
 
 const EVIDENCE_TTL_MS = 5 * 60_000;
 const evidenceCache = new Map<string, { at: number; rows: Promise<Row[]> }>();
+const EVIDENCE_STEPS = ["fix.done", "fix.ci_not_green", "worker.attempt"];
+const EVIDENCE_PATTERN = /"fix\.done"|"fix\.ci_not_green"|"worker\.attempt"/;
+const EVIDENCE_FIELDS = [
+  "step", "ts", "task_id", "sha", "provider", "selected_model", "subtype", "worker_exit",
+  "worker_subtype", "worker_failure", "selection_assignment_id", "pushed_head_sha",
+] as const;
+
+interface FixRoutingReadStats {
+  rotations_from_digest: number;
+  rotations_parsed: number;
+}
+
+function projectEvidence(row: Row): Row {
+  const projected: Row = {};
+  for (const field of EVIDENCE_FIELDS) {
+    if (Object.hasOwn(row, field)) projected[field] = row[field];
+  }
+  return projected;
+}
+
+function projectEvidenceLine(row: Row, line: string): Row {
+  return { ...projectEvidence(row), fingerprint: fingerprintLedgerLine(line) };
+}
+
+async function readEvidence(stateDir: string, since: string, stats?: FixRoutingReadStats): Promise<Row[]> {
+  const memo = createLedgerRotationMemo(
+    (rows) => rows.filter((row) => typeof row.step === "string" && EVIDENCE_STEPS.includes(row.step)),
+    { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "1" },
+      pattern: EVIDENCE_PATTERN, projectLine: projectEvidenceLine },
+  );
+  const live: Row[] = [];
+  // Stream the live file once. The memoized union can make several passes while loading digests.
+  for await (const row of openLedgerUnion(stateDir, {
+    since, step: EVIDENCE_STEPS, selectRotation: () => false, dedupe: false,
+    onAcceptedRecord: (row, line) => { live.push(projectEvidenceLine(row, line)); },
+  })) {
+    void row;
+  }
+  try {
+    const { rows } = await readLedgerUnionRecordsMemoized(stateDir, memo, {
+      since, step: EVIDENCE_STEPS, pattern: EVIDENCE_PATTERN, dedupe: false,
+      projectRotationLine: projectEvidenceLine, readLiveRecords: () => live,
+    });
+    // A byte replay counts once. Distinct ledger lines can project to the same learner fields.
+    const seen = new Set<unknown>();
+    const evidence: Row[] = [];
+    for (const { fingerprint, ...row } of rows) {
+      if (seen.has(fingerprint)) continue;
+      seen.add(fingerprint);
+      evidence.push(row);
+    }
+    return evidence;
+  } finally {
+    if (stats) {
+      const { digestHits = 0, digestMisses = 0 } = memo.retention();
+      stats.rotations_from_digest = digestHits;
+      stats.rotations_parsed = digestMisses;
+    }
+  }
+}
 
 /** Drop the process cache (tests). */
 export function clearFixRoutingEvidenceCache(): void {
@@ -341,18 +401,19 @@ export function clearFixRoutingEvidenceCache(): void {
 }
 
 /**
- * The fix rows the learner folds, read ASYNC from the ledger union and cached per state dir for a short
- * TTL, so a rung's strikes never re-walk the ledger. A failed read is not cached.
+ * Read compact evidence from durable rotation digests and the live ledger. Strikes in the same rung
+ * reuse the projected rows for a short TTL. A failed read is retried by the next caller.
  */
 export async function readFixRoutingRows(
   stateDir: string,
   nowMs: number,
-  read: (stateDir: string, since: string) => Promise<Row[]> = (dir, since) =>
-    readLedgerUnionRecords(dir, { since, step: ["fix.done", "fix.ci_not_green", "worker.attempt"] }),
+  read?: (stateDir: string, since: string) => Promise<Row[]>,
+  stats?: FixRoutingReadStats,
 ): Promise<Row[]> {
   const cached = evidenceCache.get(stateDir);
   if (cached && nowMs - cached.at < EVIDENCE_TTL_MS) return cached.rows;
-  const rows = read(stateDir, fixedClock(nowMs - FIX_ROUTING_READ_WINDOW_MS).iso());
+  const since = fixedClock(nowMs - FIX_ROUTING_READ_WINDOW_MS).iso();
+  const rows = read ? read(stateDir, since).then((rows) => rows.map(projectEvidence)) : readEvidence(stateDir, since, stats);
   evidenceCache.set(stateDir, { at: nowMs, rows });
   try {
     return await rows;

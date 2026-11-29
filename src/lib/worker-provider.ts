@@ -13,6 +13,7 @@ import { execFileSync, spawn as spawnChild, type ChildProcessWithoutNullStreams 
 import { execFileRouted } from "./spawn-helper.js";
 import { constants as fsConstants, accessSync, appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { codexPromptOnlyCwd } from "./codex-prompt-only-cwd.js";
 import { homedir } from "node:os";
 import { prepareWorkerNativeCache } from "./worker-native-cache.js";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -3765,6 +3766,25 @@ function isGitWorktree(cwd: string): boolean {
   }
 }
 
+/** W1-T15260: true when cwd or any folder above it holds a `.git` entry of any kind, i.e. Codex's
+ *  default marker walk would find a project root. Checks the lexical and the physical chain. */
+function hasGitMarkerAtOrAbove(cwd: string): boolean {
+  for (const start of new Set([resolve(cwd), physicalPath(cwd)])) {
+    for (let at = start; ; at = dirname(at)) {
+      try {
+        lstatSync(join(at, ".git"));
+        return true;
+      } catch (error) {
+        // No .git here (ENOENT/ENOTDIR): keep walking up. Any other error (EACCES etc.) means we cannot
+        // prove there is no marker, so answer true and keep Codex's default walk, the pre-W1-T15260 behaviour.
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT" && (error as NodeJS.ErrnoException).code !== "ENOTDIR") return true;
+      }
+      if (dirname(at) === at) break;
+    }
+  }
+  return false;
+}
+
 /**
  * The `project_doc_max_bytes` the Codex spawn pins (W1-T3135). KIND: BACKSTOP (W1-T1266) — the
  * PRIMARY CONTROL on this lane's doctrine size is the CLAUDE.md budget ratchet
@@ -3979,7 +3999,8 @@ function codexExecArgs(args: CodexSpawnArgs, config: Config, selection?: Pick<Pr
   const effort = selection?.effort === "default" ? undefined : selection?.effort;
   const disposableReview = args.sandboxIntent === "disposable-review";
   const readOnly = codexReadOnly(args);
-  const skipGitRepoCheck = readOnly && !isGitWorktree(args.cwd);
+  const insideGitWorktree = isGitWorktree(args.cwd);
+  const skipGitRepoCheck = readOnly && !insideGitWorktree;
   const disposableReadRoots = disposableReview
     ? [...new Set((args.sandboxReadRoots ?? []).filter(isAbsolute).map(physicalPath))]
     : [];
@@ -4004,16 +4025,8 @@ function codexExecArgs(args: CodexSpawnArgs, config: Config, selection?: Pick<Pr
     ...disposableReviewProfile,
     ...(privateProfile === undefined ? [] : ["--profile", privateProfile.name, "--strict-config", ...privateProfile.overrides,
       ...(disposableReview || !readOnly ? ["--enable", "network_proxy"] : [])]),
-    // W1-T2754: Codex refuses to start when its `-C` cwd is neither a git repository nor a
-    // configured trusted directory — "Not inside a trusted directory and --skip-git-repo-check
-    // was not specified." — and it does so by EXITING 0 WITH NO OUTPUT, so the caller sees an
-    // empty transcript rather than an error. That is how it reached production as a parse
-    // failure: `probeIsolation`'s `defaultExecutor` (src/lib/isolation.ts) creates its probe cwd
-    // with a bare `mkdirSync` under `config.root/tmp`, which is NOT a repo, so every Codex-routed
-    // isolation probe returned nothing, parsed to NaN counts and failed closed as
-    // `blocked_isolation — the probe's alias/function counts could not be parsed`, at $0 cost.
-    // Task workers never hit it because their cwd IS a git worktree, which is exactly why the
-    // failure looked provider-correlated and intermittent rather than structural.
+    // W1-T2754: Codex exits 0 without output for an untrusted non-repo cwd; isolation probes then
+    // looked like parse failures. Task workers avoid this because their cwd is a git worktree.
     //
     "-c", 'shell_environment_policy.inherit="core"',
     "-c", 'shell_environment_policy.exclude=["CODEX_HOME","OPENAI_API_KEY","ANTHROPIC_API_KEY"]',
@@ -4026,6 +4039,9 @@ function codexExecArgs(args: CodexSpawnArgs, config: Config, selection?: Pick<Pr
     // test/a-dispatched-codex-worker-loads-the-whole-file.test.ts.
     "-c", 'project_doc_fallback_filenames=["AGENTS.md","CLAUDE.md"]',
     "-c", `project_doc_max_bytes=${CODEX_PROJECT_DOC_MAX_BYTES}`,
+    // W1-T15260: with no .git at or above cwd, disable the walk; Codex still reads cwd's instructions.
+    // A checkout subfolder (no .git in cwd itself) keeps the walk, exactly as before.
+    ...(hasGitMarkerAtOrAbove(args.cwd) ? [] : ["-c", "project_root_markers=[]"]),
   ];
   // W1-T2748 narrows W1-T2754's trust bypass to the two call-site properties that make it safe:
   // read-only tools and positive evidence that the cwd is not a Git worktree. The flag remains in
@@ -4206,6 +4222,34 @@ async function withPrivateRegistryCodexProfile<T>(
 
 type CodexSpawnSelection = Pick<ProviderCapacity, "model" | "effort" | "modelDecision">;
 
+/** Daemon-owned worker spawn retirement scope. */
+export interface WorkerSpawnScope { retiredBy?: string }
+
+const workerSpawnScope = new AsyncLocalStorage<WorkerSpawnScope>();
+
+export function runInWorkerSpawnScope<T>(scope: WorkerSpawnScope, run: () => T): T {
+  return workerSpawnScope.run(scope, run);
+}
+
+export function currentWorkerSpawnScope(): WorkerSpawnScope | undefined {
+  return workerSpawnScope.getStore();
+}
+export function workerSpawnRetiredBy(): string | undefined {
+  return workerSpawnScope.getStore()?.retiredBy;
+}
+
+export class WorkerSpawnRetiredError extends RmdError {
+  constructor(readonly reason: string) {
+    super("child_process", 1, `worker launch withheld: retired: ${reason}`, { reason });
+    this.name = "WorkerSpawnRetiredError";
+  }
+}
+
+function refuseRetiredLaunch(): void {
+  const reason = workerSpawnRetiredBy();
+  if (reason !== undefined) throw new WorkerSpawnRetiredError(reason);
+}
+
 export async function spawnCodexWorker(
   args: CodexSpawnArgs,
   config: Config,
@@ -4226,6 +4270,8 @@ export async function spawnCodexWorker(
     selection = selection && { ...selection };
     assertInstanceRegistryWorkerEnvironment(args.env);
   }
+  // W1-T15315: a prompt-only judge whose cwd Codex may not read (the managed state deny) starts in its worker home.
+  args = codexPromptOnlyCwd(args);
   return withTempDir("codex-worker", async (privateTmpDir) => {
     // The native-cache namespace and its `--add-dir` write grant exist only for a writer whose cwd the
     // hardened Git adapter POSITIVELY verifies as a worktree. Anything else gets neither the setting,
@@ -4233,11 +4279,15 @@ export async function spawnCodexWorker(
     const nativeCacheRoot = process.platform !== "win32" && !codexReadOnly(args) && args.sandboxIntent !== "disposable-review" &&
       await verifiedGitWorktree(args.cwd)
       ? prepareWorkerNativeCache() : undefined;
+    // Refuse retired launches after the final wait.
+    refuseRetiredLaunch();
     const spawn = (route: CodexSpawnSelection | undefined, profile?: PrivateRegistryCodexProfile) =>
       spawnCodexWorkerInPrivateTemp(args, config, privateTmpDir, route, profile, nativeCacheRoot);
     if (selected === undefined) return spawnCodexBalancedSelection(args, config, selection, route => spawn(route));
-    return withPrivateRegistryCodexProfile(args, config, selected, profile =>
-      spawnCodexBalancedSelection(args, config, selection, route => spawn(route, profile)), nativeCacheRoot);
+    return withPrivateRegistryCodexProfile(args, config, selected, profile => {
+      refuseRetiredLaunch();
+      return spawnCodexBalancedSelection(args, config, selection, route => spawn(route, profile));
+    }, nativeCacheRoot);
   });
 }
 
@@ -4869,6 +4919,8 @@ async function cashRequestJson<T>(input: {
   args: CashTransportOptions; deployment: string; source: string; endpoint: string; outputTokenCeiling?: number;
   body: string; headers: Record<string, string>; next: (checkActive: () => void) => T;
   canContinue: () => boolean; chargeFailure: (error: Error) => void;
+  /** Check retirement after waits, before reservation. */
+  refuseLaunch?: () => void;
   /** Usage belongs to this paid attempt even when fetch or body completion misses the deadline. */
   onEnvelope?: (envelope: unknown, attempt: T) => void;
   /** W1-T10856: sees every response's headers (success or failure) before its status is handled. */
@@ -4895,6 +4947,8 @@ async function cashRequestJson<T>(input: {
     for (;;) {
       checkActive();
       if (runtimeInstanceRegistryPrivateFile() !== undefined) await assertInstanceRegistryRuntimeCurrent();
+      const refuseLaunch = current === undefined ? input.refuseLaunch : undefined;
+      refuseLaunch?.();
       const attempt = input.next(checkActive);
       current = attempt;
       dispatched = false;
@@ -4902,6 +4956,7 @@ async function cashRequestJson<T>(input: {
       try {
         const response = await cashAbortable(controller.signal, () => {
           checkActive();
+          refuseLaunch?.();
           dispatched = true;
           return (args.fetchImpl ?? fetch)(input.endpoint, {
             method: "POST", headers: input.headers, body: input.body, signal: controller.signal,
@@ -6491,10 +6546,7 @@ export function assertOpenWeightToolBoundary(
  * W1-T10855: Azure Retail Prices API rows read 2026-10-27. Reservations retain full input rates
  * pending W1-T10858's invoice reconciliation; readiness alone never adds a cash ladder entry. */
 function openWeightEndpoint(config: Config, model: string): string {
-  // W1-T10837: resolves THIS deployment's own endpoint when `workerProviders.cashDeploymentEndpoints`
-  // names it, else W1-T3607's canonical `cashEndpoint` falling back to the deprecated
-  // `openweightEndpoint` spelling -- so an already-deployed host's config.json with no map need not
-  // be hand-edited the moment this ships.
+  // Resolve this deployment's endpoint, falling back to the legacy config field.
   const raw = cashDeploymentEndpoint(config, model);
   if (typeof raw !== "string" || raw.trim() === "") throw new Error("cash provider requires workerProviders.cashEndpoint");
   const endpoint = new URL(raw.endsWith("/") ? raw : `${raw}/`);
@@ -6505,22 +6557,19 @@ function openWeightEndpoint(config: Config, model: string): string {
 
 /** W1-T4650: the named reasons a cash attempt reports no served model. */
 export const CASH_SERVED_MODEL_REASONS = {
-  // Also used for a body that lands after the deadline aborted the attempt, too late for the row.
+  // A body after the deadline aborted the attempt is too late for its row.
   noResponse: "no cash response was received, so none named the model that served it",
   unnamed: "a cash response named no model id",
   mixed: "cash responses in this attempt named different models", // No longer produced; kept so that older rows still read.
 } as const;
 
-/** The model id ONE cash response names in its `model` field, or `undefined`. Both endpoint
- *  shapes (Azure chat completions, Foundry Anthropic messages) carry it there. A non-id — blank,
- *  over-long, or a placeholder such as `<synthetic>` — is not a claim about what served the call. */
+/** A cash response's named model id, or undefined for invalid or placeholder ids. */
 export function cashResponseModel(model: unknown): string | undefined {
   return typeof model === "string" && SAFE_OPENWEIGHT_MODEL_ID.test(model) ? model : undefined;
 }
 
-/** W1-T4650: the served model of a cash attempt, from what each response named, in order.
- *  The latest response that named a model wins. The unnamed reason applies only when none named one,
- *  and the noResponse reason when no response came. Never the requested deployment (W1-T2572). */
+/** The latest response that named a model wins. The unnamed reason applies only when none named one;
+ *  the noResponse reason when no response came. Never the requested deployment. */
 export function cashServedModel(named: readonly (string | undefined)[]): { servedModel: string | null; servedModelReason?: string } {
   if (named.length === 0) return { servedModel: null, servedModelReason: CASH_SERVED_MODEL_REASONS.noResponse };
   const latest = named.findLast((model) => model !== undefined);
@@ -6711,6 +6760,7 @@ export async function spawnFoundryClaudeWorker(
   const requestEfforts: CashRequestEffortCount[] = [];
   let pending: CashBudgetAttempt | undefined;
   const requestPrefix = `${args.runId ?? args.taskId ?? "foundry-claude"}-${startedAt}-${randomUUID()}`;
+  let launched = false;
   try {
     if (!isFoundryClaudeDeployment(selection.model) || (selection.model !== "claude-haiku-5-5" && args.cashSqueezed !== true)) {
       throw new Error(`cash ${label} requires an actual blocked-subscription squeeze`);
@@ -6747,7 +6797,7 @@ export async function spawnFoundryClaudeWorker(
         ...(maxTurns > 1 ? { cache_control: { type: "ephemeral" } } : {}),
       });
       const { envelope, attempt: { requestId, reservation } } = await cashRequestJson<CashBudgetAttempt>({
-        args, deployment: selection.model, source: `cash ${label}`, endpoint, body,
+        args, deployment: selection.model, source: `cash ${label}`, endpoint, body, refuseLaunch: launched ? undefined : () => { refuseRetiredLaunch(); launched = true; },
         headers: { "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01" },
         onEnvelope: (envelope, attempt) => {
           // W1-T13868: a received envelope names its model even when the deadline then rejects the attempt.
@@ -6859,6 +6909,11 @@ export async function spawnFoundryClaudeWorker(
       messages.push({ role: "user", content: results });
     }
   } catch (error) {
+    if (error instanceof WorkerSpawnRetiredError) {
+      if (pending && !pending.receipt) settleOpenWeightBudget(config, { requestId: pending.requestId, identity: pending.identity,
+        actualUsd: 0, unbilled: true, atIso: pending.atIso, reason: error.message });
+      throw error;
+    }
     // An unknown transport outcome remains charged. Only a definite 404 is known to cost zero.
     if (pending) {
       const unbilled = error instanceof OpenWeightDeploymentNotFoundError;
@@ -6940,6 +6995,7 @@ export async function spawnOpenWeightWorker(
   // Identity for this run's reservations. The run id is not sufficient on its own: the tool loop
   // sends one paid request PER TURN, and each needs its own settleable row.
   const runRequestPrefix = `${args.runId ?? args.taskId ?? "openweight"}-${startedAt}-${randomUUID()}`;
+  let launched = false;
   try {
     // W1-T3880: verified FIRST, before `env`/the API key below are even read — a refused grant
     // must never reach the point where a real credential is used on its behalf. `capabilityGrant`
@@ -7006,7 +7062,7 @@ export async function spawnOpenWeightWorker(
       });
       const requestBodyBytes = Buffer.byteLength(body, "utf8");
       const { envelope, attempt: { requestId, reservation } } = await cashRequestJson<CashBudgetAttempt>({
-        args, deployment: selection.model, source: "openweight", endpoint, body,
+        args, deployment: selection.model, source: "openweight", endpoint, body, refuseLaunch: launched ? undefined : () => { refuseRetiredLaunch(); launched = true; },
         headers: { "content-type": "application/json", "api-key": key },
         onEnvelope: (envelope, attempt) => {
           // W1-T13868: a received envelope names its model even when the deadline then rejects the attempt.
@@ -7170,6 +7226,11 @@ export async function spawnOpenWeightWorker(
       }
     }
   } catch (error) {
+    if (error instanceof WorkerSpawnRetiredError) {
+      if (pendingReservation && !pendingReservation.receipt) settleOpenWeightBudget(config, { requestId: pendingReservation.requestId,
+        identity: pendingReservation.identity, actualUsd: 0, unbilled: true, atIso: pendingReservation.atIso, reason: error.message });
+      throw error;
+    }
     if (error instanceof CashCapacityShortfallFailure) recordCashCapacityShortfall(config, {
       reason: "capacity_shortfall", deployment: selection.model,
       estimatedTokens: error.estimatedTokens, limitTokens: error.limitTokens!,

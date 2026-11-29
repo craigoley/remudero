@@ -300,6 +300,7 @@ import {
   type CapacityDecision,
   type ReviewDemandOptions,
 } from "./host-memory-priority.js";
+import { FLOW_SNAPSHOT_STEP, publishFlowSnapshot, type FlowSnapshotOptions } from "./flow-snapshot.js";
 import { clearRepairMemoryDemand, noteRepairMemoryRefusal, repairMemoryDemandMark, repairYieldLedgerFields, settleRepairMemoryPass, type RepairYieldDecision } from "./repair-memory-demand.js";
 import { benchmarkNonDispatchSpawn } from "./benchmark-run.js";
 import {
@@ -322,6 +323,8 @@ import {
   worktreesDir,
   writeRunLock,
   runLockRecord,
+  WorkerNotStartedError,
+  workerSpawnRetiredBy,
   type QuestionEntry,
   type SpawnWorkerArgs,
   type WorkerResult,
@@ -371,6 +374,7 @@ import {
   type AsyncIssueGateway,
   type IssueGateway,
   type OpenIssue,
+  operatorNotifyLogins,
 } from "./escalate.js";
 import { triageEscalation, type EscalationTriageMode, type TriageEvidence, type TriageAction } from "./escalation-triage.js";
 import {
@@ -442,7 +446,7 @@ import {
 } from "./refusal-amendment.js";
 import { landTaskFilesAsync, landingIdentity, stagedTaskFiles, type LandTaskFilesOpts } from "./feedback-landing.js";
 import { readOpsCheckoutAtMain } from "./ops-checkout-at-main.js";
-import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type ParkedPrHost } from "./parked-pr-remedy.js";
+import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type ParkedPrHost, type ParkedPrTarget } from "./parked-pr-remedy.js";
 
 /** W1-T6434: the bounded, already-scrubbed view of a preserved fix-owner patch. */
 export interface PriorPartialWork {
@@ -2754,10 +2758,15 @@ async function askFixProgressJudgeOnce(spawn: (args: SpawnWorkerArgs) => Promise
     assigned = { provider: assignment.selected.provider, model: assignment.selected.model };
     args.onSelectionAssignment?.(assignment);
   } };
-  try { first = await spawn(firstArgs); } catch {
+  try { first = await spawn(firstArgs); } catch (error) {
+    // Retirement withheld the launch; it is not a provider failure and cannot be retried elsewhere.
+    if (error instanceof WorkerNotStartedError) throw error;
     firstThrew = true;
     first = undefined; // a throw before a result is an attempt that ended without one: it is re-asked below
   }
+  // A withheld launch answered nothing because this daemon is retired. Keep it visible to the caller
+  // instead of turning it into an absent verdict or spending a second spawn on another provider.
+  if (first?.notStarted !== undefined) throw new WorkerNotStartedError(first.notStarted);
   if (first !== undefined && (first.subtype === undefined || first.subtype === "success")) return { result: first };
   const provider = first?.provider ?? assigned?.provider;
   // `model` is the caller's requested label on routed workers (for example Codex
@@ -2773,9 +2782,12 @@ async function askFixProgressJudgeOnce(spawn: (args: SpawnWorkerArgs) => Promise
   try { result = await spawn({ ...args, ...(exclude === undefined || exclude.length === 0 ? {} : { excludeProviders: exclude }),
     ...(reaskMount === undefined ? {} : { mountProvider: reaskMount }) }); }
   catch (error) {
+    if (error instanceof WorkerNotStartedError) throw error;
     if (firstThrew) throw error;
     return undefined; // a returned failure followed by a throw preserves the caller's unparseable/re-ask path
   }
+  // Retirement may begin during the retry gap too; that refusal is still not a provider result.
+  if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
   return { result, reaskedFrom };
 }
 
@@ -2825,6 +2837,9 @@ export function productionDispatchBreakJudge(opts: {
       scrubRiskJudgeText(JSON.stringify(input)).text,
     ].join("\n");
     const result = await (opts.spawn ?? benchmarkNonDispatchSpawn("risk-judge"))({ ...args, prompt });
+    // W1-T14916: a retired daemon withheld this judge; it produced no ruling, so preserve that
+    // distinction for the caller instead of treating the empty transcript as an unavailable answer.
+    if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
     if (result.subtype !== undefined && result.subtype !== "success") return undefined;
     return parseFixProgressVerdict(result.text);
   };
@@ -4093,6 +4108,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         if (value === "posted" && postedAtMs === undefined) postedAtMs = systemClock.now();
         onPhase?.(value);
       };
+      // W1-T14916: a retired daemon (drain lock released) starts no review here, in a child or in-process, and writes no
+      // attempt for one: the successor owns this head.
+      if (workerSpawnRetiredBy() !== undefined) return;
       await observePr(pr, "review");
       log("sweep.post_review.attempt", {
         pr_number: pr.prNumber,
@@ -4119,6 +4137,11 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             ...(hosted.acknowledge === undefined ? {} : { acknowledge: hosted.acknowledge }),
           }, log);
           log("sweep.post_review.child", { pr_number: pr.prNumber, head_sha: pr.headSha, review_key: reviewKey, child_run_id: hosted.runId });
+          return;
+        }
+        // A child withheld because the release landed during its admission wait never falls back to an in-process review.
+        if (workerSpawnRetiredBy() !== undefined) {
+          log("sweep.post_review.done", { pr_number: pr.prNumber, head_sha: pr.headSha, exit: "retired", review_mode: mode.kind });
           return;
         }
         // W1-T11729: a restore never falls back to a full review; without its runner it does nothing.
@@ -4586,12 +4609,16 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           if (issues.ensureLabel && !issues.ensureLabel(label)) return { outcome: "hold", reason: `strike ladder hold: label ${label} unavailable` };
         }
         const url = issues.create(`Strike exhaustion: ${causeKey}`, `**Cause-Key:** ${causeKey}\n\n${entry}`, labels);
-        try {
-          ghRunImpl("gh", ["issue", "edit", url, "--repo", `${owner}/${repo}`, "--add-assignee", owner]);
-        } catch (error) {
-          log("sweep.strike_ladder.assign_failed", { issue_url: url, assignee: owner, reason: String(error) });
+        // W1-T15282: the configured operators, never the repo owner (an organization here); no list assigns nobody.
+        const assignee = operatorNotifyLogins(config.operatorGithubLogins).join(",");
+        if (assignee) {
+          try {
+            ghRunImpl("gh", ["issue", "edit", url, "--repo", `${owner}/${repo}`, "--add-assignee", assignee]);
+          } catch (error) {
+            log("sweep.strike_ladder.assign_failed", { issue_url: url, assignee, reason: String(error) });
+          }
         }
-        return { outcome: "opened", reason: "strike ladder digest: opened one cause issue", issueUrl: url, assignee: owner };
+        return { outcome: "opened", reason: "strike ladder digest: opened one cause issue", issueUrl: url, ...(assignee ? { assignee } : {}) };
       },
     },
     // W1-T7998: the claim path's own capture and decision, local only; the head is the one this pass listed.
@@ -4894,6 +4921,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
               tools: ["Read", "Write", "Edit", "Grep", "Glob"], cashTools: ["Read", "Write", "Edit", "Grep", "Glob", "RunCheck"],
               runId, taskId: task.id,
             });
+            if (result.notStarted) throw new WorkerNotStartedError(result.notStarted);
             log("sweep.plan_round.worker", { pr_number: pr.prNumber, head_sha: pr.headSha, cost_usd: result.costUsd,
               num_turns: result.numTurns, subtype: result.subtype });
             return workerTranscript(result);
@@ -6293,6 +6321,33 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         }
         const daemon = (reloadPlanForFix() ?? plan).tasks.flatMap(task => heldFollowUpOf(task) ?? []);
         return withLaggingHeldFollowUps([...main, ...queue], daemon);
+      },
+      // W1-T15108: the held rebuilds in the landing queue and on the daemon's plan, so a second pass over a closed pull
+      // request's head files no second rebuild.
+      readHeldRebuilds: async (target?: ParkedPrTarget) => {
+        const queued = stagedTaskFiles(config.root).flatMap(({ relPath }) => {
+          const abs = join(config.root, "state", "task-files-landing-pending", relPath);
+          return existsSync(abs) ? heldRebuildsOfTaskText(readFileSync(abs, "utf8")) : [];
+        });
+        // New held tasks follow the task destination, which can differ from the parent task's catalog, and an operator
+        // edit of the switch moves only later filings. So every catalog this host knows is read: the parent's, the
+        // public one and the repository the switch names whatever kinds it lists now (the W1-T12200 rule: files that
+        // already went there stay there), the catalogs findTaskInCatalogs reads.
+        const named = planDestinationRepository(join(config.root, "state"));
+        const mainTargets = [target ?? publicTaskRepository, publicTaskRepository,
+          ...(named.outcome === "named" ? [{ owner: named.owner, repo: named.repo, checkoutDir: named.checkoutDir }] : [])];
+        const main = [] as HeldRebuild[];
+        const seenCheckouts = new Set<string>();
+        for (const candidate of mainTargets) {
+          if (seenCheckouts.has(candidate.checkoutDir)) continue;
+          seenCheckouts.add(candidate.checkoutDir);
+          // A checkout not cloned yet has no origin/main to read; the queue and the plan still name a filed rebuild.
+          if (!existsSync(join(candidate.checkoutDir, ".git"))) {
+            continue;
+          }
+          main.push(...await readMainHeldRebuilds(candidate.checkoutDir));
+        }
+        return [...queued, ...main, ...(reloadPlanForFix() ?? plan).tasks.flatMap(task => heldRebuildOf(task) ?? [])];
       },
       closePr: async (prUrl, comment) => {
         assertLiveWriteAllowed("gh-transport", `parked pull request close of ${prUrl}`);
@@ -13317,6 +13372,23 @@ async function readMainHeldFollowUps(checkoutDir: string): Promise<HeldFollowUp[
   return held;
 }
 
+/** W1-T15108: held rebuilds on the target repository's current origin/main, including after landing leaves the queue. */
+export async function readMainHeldRebuilds(checkoutDir: string): Promise<HeldRebuild[]> {
+  const runGit = defaultGitRunnerAsync(checkoutDir);
+  const tracking = "refs/remotes/origin/main";
+  await runGit(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", `+refs/heads/main:${tracking}`]);
+  const ref = (await runGit(["rev-parse", tracking])).trim();
+  const rel = (path: string) => relative(checkoutDir, path).split(sep).join("/");
+  const overrideRel = rel(join(resolveRepoLayout(checkoutDir, () => undefined).stateDir, "layout.json"));
+  const overrideEntry = await runGit(["ls-tree", "--name-only", ref, "--", overrideRel]);
+  const layoutAtRef = overrideEntry.length === 0 ? undefined : await runGit(["show", `${ref}:${overrideRel}`]);
+  const layout = resolveRepoLayout(checkoutDir, (path) => layoutAtRef ?? (existsSync(path) ? readFileSync(path, "utf8") : undefined));
+  const monolith = rel(layout.planMonolith);
+  const listing = await runGit(["ls-tree", "-r", "--name-only", ref, "--", monolith, `${rel(join(layout.planDir, "tasks.d"))}/`]);
+  const paths = listing.split("\n").map(l => l.trim()).filter(l => l === monolith || /\.ya?ml$/.test(l));
+  return (await readBlobsAtRefAsync(runGit, ref, paths)).flatMap(heldRebuildsOfTaskText);
+}
+
 /** W1-T13944: the held follow-ups of each task file read at the last {@link readMainHeldFollowUps}, by the file's hash. */
 let heldFollowUpParses = new Map<string, HeldFollowUp[]>();
 
@@ -17942,6 +18014,22 @@ export function fixDispatchHoldAtHeadAsync(
     { ...options, judge: options.judge ?? (async () => undefined) }));
 }
 
+/**
+ * W1-T14916: a fix progress judge that remembers whether a retired daemon withheld its start. judgeFixProgress
+ * (fix-progress-judge.ts) catches every judge throw, WorkerNotStartedError included, and returns `unavailable`; this
+ * wrapper keeps "never started" visible to a caller that persists the verdict, so it writes no receipt for it.
+ */
+function watchWithheldFixProgressJudge(judge: FixProgressJudge | undefined):
+  { judge: FixProgressJudge | undefined; withheld: () => WorkerNotStartedError | undefined } {
+  let withheld: WorkerNotStartedError | undefined;
+  return { withheld: () => withheld, judge: judge && (async (input) => {
+    try { return await judge(input); } catch (error) {
+      if (error instanceof WorkerNotStartedError) withheld ??= error;
+      throw error;
+    }
+  }) };
+}
+
 const FLEET_PAUSE_REFUSAL = /PAUSE held on |cannot reach origin|origin.*unreadable/;
 
 function dispatchFailureCause(row: Record<string, unknown>): string {
@@ -18055,10 +18143,13 @@ function* fixDispatchHoldAtHeadSteps(
       currentRed: [cause], redClass: cause, strikesSpent: 0, rounds: [], remedyHistory: history,
       parkedReason: `fix dispatch cause: ${cause}`, signals: { noOpRounds: consecutive, identicalRedSets: consecutive,
         identicalDiffs: 0, oscillating: false, refusedRounds: consecutive, incompleteRounds: 0, reviewerOnlyFailurePersists: 0 } };
-    const judged = yield* step(() => resolveFixProgress(input, lines, { judge: options.judge }));
+    const watched = watchWithheldFixProgressJudge(options.judge);
+    const judged = yield* step(() => resolveFixProgress(input, lines, { judge: watched.judge }));
     progress = judged.decision;
-    options.record?.({ ...judged.receipt, ...progress, site: "fix-dispatch-cause", pr_number: pr.prNumber,
-      head_sha: pr.headSha, cause, failure_key: failureKey });
+    // W1-T14916: a judge a retired daemon withheld ruled nothing. Its receipt would stand in for a judgment at this
+    // failure key, so the successor would never ask; with none written, the successor's next pass judges it.
+    if (watched.withheld() === undefined) options.record?.({ ...judged.receipt, ...progress, site: "fix-dispatch-cause",
+      pr_number: pr.prNumber, head_sha: pr.headSha, cause, failure_key: failureKey });
   }
   options.onProgress?.(progress);
   let probe = "unprobed";
@@ -18352,7 +18443,7 @@ export interface SweepDeps {
    *  (closed, the judge's pending state cleared), never sent to a plan-scoped round machine-author-verify must refuse. */
   withdrawStaleJudgePr?: (pr: OpenPrView) => Promise<{ withdrawn: boolean; reason?: string }>;
   dispatchPlanGateRound?: (pr: OpenPrView) => Promise<{
-    outcome: "pushed" | "refused" | "metadata-repaired";
+    outcome: "pushed" | "refused" | "metadata-repaired" | "not-started";
     headSha?: string;
     reason?: string;
     preflight?: PlanPrPreflightResult;
@@ -18444,6 +18535,8 @@ export interface SweepDeps {
   escalateMemoryCapacity?: (decision: CapacityDecision) => string | null;
   /** W1-T7095 — seams for the review-demand row (location, instance, clock). Production omits it. */
   reviewDemand?: ReviewDemandOptions;
+  /** W1-T15009 — seams for the flow snapshot (location, instance, clock, history path). Production omits it. */
+  flowSnapshot?: FlowSnapshotOptions;
   /** W1-T1275 — an OPTIONAL fresh read of ONE PR's live rollup, consulted immediately before a
    *  blocked-fixable disposition acts, never the snapshot this pass started from:
    *  {@link staleCiGateTransition} must compare against a sibling's CURRENT latest attempt. NOT a
@@ -19403,17 +19496,33 @@ export function riskJudgeHandedOffHead(
   planFor: (pr: OpenPrView, signal?: AbortSignal) => HandedOffHeadJudgmentPlan,
 ): NonNullable<SweepDeps["judgeHandedOffHead"]> {
   return async (pr, signal) => {
-    const { input, orchestrator, config } = planFor(pr, signal);
+    // W1-T14916: a judge spawn a retired daemon withheld (either tier) cancels the judgment, so runRiskJudge writes no
+    // decision row and files no escalation; the rethrow below leaves the head due, and the successor judges it afresh.
+    const cancel = new AbortController();
+    if (signal?.aborted) cancel.abort();
+    else signal?.addEventListener("abort", () => cancel.abort(), { once: true });
+    const { input, orchestrator, config } = planFor(pr, cancel.signal);
     const log = orchestrator.log ?? (() => {});
+    let withheld: WorkerNotStartedError | undefined;
+    const judge: typeof orchestrator.judge = async (judgeInput) => {
+      try {
+        return await orchestrator.judge(judgeInput);
+      } catch (error) {
+        if (error instanceof WorkerNotStartedError) { withheld ??= error; cancel.abort(); }
+        throw error;
+      }
+    };
     const result = await runRiskJudge(
       { ...input, prNumber: pr.prNumber, headSha: pr.headSha },
       {
         ...orchestrator,
-        signal, // W1-T5659: the pool's bound cancels the judgment — no late decision row, no late escalation
+        judge,
+        signal: cancel.signal, // W1-T5659: the pool's bound cancels the judgment — no late decision row, no late escalation
         log: (step, extra) => log(step, { ...extra, pr_number: pr.prNumber, head_sha: pr.headSha }),
       },
       { ...config, judgeUnavailableAction: "proceed" },
     );
+    if (withheld !== undefined) throw withheld;
     if (result.verdict.availability === "unavailable") {
       return { action: "unavailable", reason: result.verdict.reasons.join("; ") || result.action.reason };
     }
@@ -19563,7 +19672,7 @@ function startHandedOffHeadJudgment(
   };
   pool.flights.set(key, flight);
   let cancelBound = () => {};
-  const settle = (judgment: HandedOffHeadJudgment): void => {
+  const settle = (judgment: HandedOffHeadJudgment, unattempted = false): void => {
     if (flight.settled !== undefined) return;
     flight.settled = judgment;
     pool.flights.delete(key);
@@ -19572,11 +19681,13 @@ function startHandedOffHeadJudgment(
       pool.settled.set(key, judgment);
     }
     finished();
-    if (judgment.action !== "unavailable") return;
+    if (judgment.action !== "unavailable" || unattempted) return;
     logRiskJudgeUnavailable(pr, handoff, judgment.reason, log);
   };
+  // W1-T14916: a withheld judge never ran, so no unavailable row: spawnWorker already ledgered worker.spawn_withheld.
   const threw = (error: unknown): void =>
-    settle({ action: "unavailable", reason: `risk judge threw: ${String((error as Error)?.message ?? error)}` });
+    settle({ action: "unavailable", reason: `risk judge threw: ${String((error as Error)?.message ?? error)}` },
+      error instanceof WorkerNotStartedError);
   flight.expire = () => {
     if (flight.settled !== undefined) return;
     controller.abort(); // before settle: the aborted call's rejection then reaches `threw`, a no-op once settled
@@ -19666,11 +19777,23 @@ export function riskJudgeCodeScanning(
   return async (pr, alerts) => {
     const { input, orchestrator, config } = await planFor(pr, alerts);
     const log = orchestrator.log ?? (() => {});
+    // W1-T14916: a judge a retired daemon withheld answered nothing. runRiskJudge reads its throw as an
+    // unavailable judge, so remember it and rethrow after: the gate then writes no ruling and the head stays due.
+    let withheld: WorkerNotStartedError | undefined;
+    const judge: typeof orchestrator.judge = async (judgeInput) => {
+      try {
+        return await orchestrator.judge(judgeInput);
+      } catch (error) {
+        if (error instanceof WorkerNotStartedError) withheld = error;
+        throw error;
+      }
+    };
     const result = await runRiskJudge(
       input,
-      { ...orchestrator, log: (step, extra) => log(step, { ...extra, code_scanning_pr: pr.prNumber, code_scanning_head: pr.headSha }) },
+      { ...orchestrator, judge, log: (step, extra) => log(step, { ...extra, code_scanning_pr: pr.prNumber, code_scanning_head: pr.headSha }) },
       { ...config, judgeUnavailableAction: "proceed" },
     );
+    if (withheld !== undefined) throw withheld;
     if (result.verdict.availability === "unavailable") {
       return { ruling: "unavailable", reason: result.verdict.reasons.join("; ") || result.action.reason };
     }
@@ -20072,11 +20195,12 @@ async function codeScanningGateForHead(
     return settleFix("pool-cap", `${pool.flights.size} judgments in flight at the cap of ${pool.limit}`);
   }
   let settled: CodeScanningJudgment | undefined;
+  let withheld = false;
   const flight: HandedOffHeadJudgmentFlight = {};
   pool.flights.set(key, flight);
   let cancelBound = () => {};
   const settle = (judgment: CodeScanningJudgment): void => {
-    if (settled !== undefined) return;
+    if (settled !== undefined || withheld) return;
     settled = judgment;
     pool.flights.delete(key);
     cancelBound();
@@ -20090,8 +20214,18 @@ async function codeScanningGateForHead(
     void Promise.resolve().then(() => deps.postCodeScanningRuling?.(pr, body)).catch((error) =>
       log("code_scanning.comment_failed", { pr_number: pr.prNumber, head_sha: pr.headSha, error: String((error as Error)?.message ?? error) }));
   };
-  const threw = (error: unknown): void =>
+  const threw = (error: unknown): void => {
+    if (error instanceof WorkerNotStartedError) {
+      // W1-T14916: a retired daemon withheld the judge. It ruled nothing, so no ruling row is written and the
+      // head stays due for the successor, which judges it afresh.
+      if (settled !== undefined || withheld) return;
+      withheld = true;
+      pool.flights.delete(key);
+      cancelBound();
+      return;
+    }
     settle({ ruling: "unavailable", reason: `code-scanning judge threw: ${String((error as Error)?.message ?? error)}` });
+  };
   cancelBound = pool.schedule(pool.timeoutMs, () =>
     settle({ ruling: "unavailable", reason: `code-scanning judgment outlived its ${pool.timeoutMs}ms bound` }));
   try {
@@ -20100,6 +20234,9 @@ async function codeScanningGateForHead(
     threw(error); // ruled unavailable and ledgered, exactly as a rejection is
   }
   await new Promise<void>((resolve) => setImmediate(resolve));
+  if (withheld) {
+    return { kind: "hold", reason: `code-scanning judge withheld by a retiring daemon for head ${head} — no ruling; the successor judges it` };
+  }
   if (settled === undefined) {
     return { kind: "hold", reason: `code-scanning judgment in flight for head ${head} — holding the arm; the next pass reads its ruling` };
   }
@@ -20419,6 +20556,44 @@ function designHoldMainAdoptionDecision(
   if (behindMainBy <= 0) return "not-behind";
   return lines.some(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber &&
     typeof row[DESIGN_HOLD_MAIN_ADOPTION_FIELD] === "string") ? "already-attempted" : "due";
+}
+
+/**
+ * W1-T15108 — AN UNSPENT MAIN ADOPTION THIS PASS CANNOT TAKE WAITS FOR A PASS THAT TAKES IT. Core #21068 was closed for a
+ * rebuild in the same pass whose decision was "updater-unavailable", while main already held the fix its red needed.
+ * True for a transient decision on a head not known to be at main and with no adoption attempted; a head at main, an
+ * attempted adoption or an amended contract keeps today's remedy (invariant:a-head-at-main-is-decided-as-before). PURE.
+ */
+export function designHoldMainAdoptionDeferred(
+  decision: string, pr: Pick<OpenPrView, "prNumber">, lines: ReadonlyArray<Record<string, unknown>>,
+  behindMainBy: number | undefined,
+): boolean {
+  if (!["updater-unavailable", "main-tip-unavailable", "distance-unavailable", "pass-budget-spent"].includes(decision)) return false;
+  if (behindMainBy !== undefined && behindMainBy <= 0) return false;
+  return !lines.some(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber &&
+    typeof row[DESIGN_HOLD_MAIN_ADOPTION_FIELD] === "string");
+}
+
+/**
+ * W1-T15108 — A DESIGN HOLD'S PLACE AGAINST MAIN IS READ AGAINST THE ONE MAIN TIP THE PASS DECIDES ON. The distance map
+ * is GitHub's compare with the symbolic `main`, read before this pass's main tip, so a zero can predate a merge the tip
+ * holds; and the light pass reads no distance for a red pull request at all. A positive distance stands (a head behind an
+ * earlier main is behind every later one). Otherwise the head is compared with `mainTipSha` itself: holding it is zero
+ * behind, lacking it is behind; an unreadable compare leaves the distance unknown, as no read at all does.
+ */
+async function designHoldBehindMainTip(
+  pr: Pick<OpenPrView, "prNumber" | "headSha">, snapshot: number | undefined, mainTipSha: string | undefined,
+  reads: Pick<MainInheritanceReads, "contains"> | undefined,
+): Promise<{ behindBy: number | undefined; lacksMainTip: boolean; unread?: string }> {
+  if (snapshot !== undefined && snapshot > 0 || mainTipSha === undefined || reads === undefined) {
+    return { behindBy: snapshot, lacksMainTip: false };
+  }
+  try {
+    return await reads.contains(pr.headSha, mainTipSha) ? { behindBy: 0, lacksMainTip: false } : { behindBy: 1, lacksMainTip: true };
+  } catch (error) {
+    // The wait this leaves names the failed read in its reason.
+    return { behindBy: undefined, lacksMainTip: false, unread: String((error as Error)?.message ?? error) };
+  }
 }
 
 /** Preserve the existing boolean API; the sweep retains the decision that produced it. */
@@ -27562,6 +27737,11 @@ async function runSweepPinned(
               } catch (error) {
                 result = { outcome: "refused", reason: String((error as Error)?.message ?? error) };
               }
+              // W1-T14916: no worker ran, so the round is no refusal and no push; the next pass re-derives it.
+              if (result.outcome === "not-started") {
+                repair.reason = `plan-scoped round not started: ${result.reason ?? "worker not started"}`;
+                return;
+              }
               appendLine(deps.ledgerPath, { ...row, step: result.outcome === "refused" ? "sweep.plan_round.refused" : "sweep.plan_round.pushed", ...result });
               repair.reason = `plan-scoped round ${result.outcome}${result.reason ? `: ${result.reason}` : ""}`;
             });
@@ -27708,6 +27888,8 @@ async function runSweepPinned(
         `proof-repair rounds refused twice at this head (${pr.repeatedFixRefusal}) — no strike spent — ` +
         `the plan-shard flag is the next rung`;
     }
+    // W1-T15108: the hold's one main adoption is unspent and this pass cannot take it; no close-and-rebuild runs on it.
+    let designAdoptionDeferred = false;
     let terminalDesignHold: { amended: boolean; mainAdoption?: true; mainAdoptionDecision: DesignHoldMainAdoptionDecision; revision?: string; observedRevision?: string; semantic?: { standingOn: string; observed: string }; roundId: string; producer: Record<string, unknown> } | undefined;
     // W1-T10339: a PR with no task trailer is judged on its BODY, so the body is an input a stand-down read.
     const standDownBodySha = carriesTaskTrailer(pr) ? undefined : prBodyDigest(pr.body);
@@ -27770,7 +27952,10 @@ async function runSweepPinned(
             reason = `fix needs design at ${holdHead.slice(0, 7)} (round ${handoff.roundId}), but the merge conflict is not that ` +
               `question — the conflict round runs, and the design hold still applies at the head it pushes: ${handoff.reason}`;
           } else {
-            const behindBy = deps.behindMainByPr?.get(pr.prNumber);
+            // W1-T15108: the hold's place against main is read against the one main tip this pass decides on.
+            const { behindBy, lacksMainTip, unread: mainTipUnread } = amended
+              ? { behindBy: deps.behindMainByPr?.get(pr.prNumber), lacksMainTip: false, unread: undefined }
+              : await designHoldBehindMainTip(pr, deps.behindMainByPr?.get(pr.prNumber), mainTipSha, deps.mainInheritance);
             const mainAdoptionDecision = amended ? "contract-amended" : designMainAdoptionSpent ? "pass-budget-spent" :
               designHoldMainAdoptionDecision(pr, ledgerLines, behindBy, mainTipSha, deps.updateBranch !== undefined);
             const mainAdoption = mainAdoptionDecision === "due";
@@ -27781,18 +27966,38 @@ async function runSweepPinned(
             const producedAt = typeof held.ts === "string" ? held.ts : undefined;
             const amendmentUnanswered = awaitsAmendment && !amended && !mainAdoption && producedAt !== undefined &&
               now - Date.parse(producedAt) >= HELD_ESCALATION_SLO_MS;
-            disposition = amended || mainAdoption ? "blocked-fixable" : awaitsAmendment && !amendmentUnanswered ? "wait" : "refused-escalate";
-            reason = amended ? "task contract amended under this terminal design handoff — adopting main before any fix admission"
+            // W1-T15108: an unspent main adoption this pass cannot take is not closed for a rebuild while the hold is
+            // younger than the held-escalation SLO; past the SLO, today's ladder acts. Any transient decision waits
+            // for a pass that can decide it, without running a parked-PR remedy in the meantime. The deferral holds back
+            // only the parked-PR remedy's close-and-rebuild: a pass that runs no parked-PR remedy (no host, or a dry run)
+            // has no rebuild to defer, so it keeps today's escalation of the design question.
+            const holdAt = producedAt ?? (typeof handoff.producer.ts === "string" ? handoff.producer.ts : undefined);
+            // A hold that also waits on an amendment waits as before, and its reason names the transient decision too.
+            designAdoptionDeferred = deps.parkedPr !== undefined && !deps.dryRun &&
+              !amended && !mainAdoption && holdAt !== undefined &&
+              now - Date.parse(holdAt) < HELD_ESCALATION_SLO_MS &&
+              designHoldMainAdoptionDeferred(mainAdoptionDecision, pr, ledgerLines, behindBy);
+            const adoptionDeferred = designAdoptionDeferred;
+            const unspentAdoption = `its one main adoption is unspent but this pass cannot take it (${mainAdoptionDecision}` +
+              `${mainTipUnread === undefined ? "" : `; the head's compare with main's tip could not be read: ${mainTipUnread}`}) — ` +
+              "waiting for a pass that takes main before a close and rebuild (W1-T15108)";
+            disposition = amended || mainAdoption ? "blocked-fixable"
+              : adoptionDeferred || awaitsAmendment && !amendmentUnanswered ? "wait" : "refused-escalate";
+            reason = adoptionDeferred && !awaitsAmendment
+              ? `fix needs design at this exact head (round ${handoff.roundId}), and ${unspentAdoption}: ${handoff.reason}`
+              : amended ? "task contract amended under this terminal design handoff — adopting main before any fix admission"
               : amendmentUnanswered ? `fix needs a task contract amendment at this exact head (round ${handoff.roundId}) — ` +
                 `unanswered past the held-escalation SLO, so the ladder's rebuild acts: ${handoff.reason}`
               : awaitsAmendment ? `fix needs a task contract amendment at this exact head (round ${handoff.roundId}) — the fix ` +
-                `lane proposed it from the worker's ${String(held.needs_design_kind)} report; a changed contract releases this head: ${handoff.reason}`
-              : mainAdoption ? `fix needs design at this exact head (round ${handoff.roundId}), which is ${behindBy} commit(s) ` +
-                `behind main — taking main into the branch once before a person is asked: ${handoff.reason}`
+                `lane proposed it from the worker's ${String(held.needs_design_kind)} report; a changed contract releases this head` +
+                `${adoptionDeferred ? `; ${unspentAdoption}` : ""}: ${handoff.reason}`
+              : mainAdoption ? `fix needs design at this exact head (round ${handoff.roundId}), which is ` +
+                `${lacksMainTip ? `behind main's tip ${String(mainTipSha).slice(0, 7)}` : `${behindBy} commit(s) behind main`} — ` +
+                `taking main into the branch once before a person is asked: ${handoff.reason}`
               : `fix needs design at this exact head (round ${handoff.roundId}) — ${handoff.reason}`;
             if (mainAdoption) designMainAdoptionSpent = true;
             if (amendmentUnanswered) heldEscalationAt = producedAt;
-            if (!amended && !mainAdoption && !awaitsAmendment) {
+            if (!amended && !mainAdoption && !awaitsAmendment && !adoptionDeferred) {
               ruleBlockerByIndex.set(prIndex, "escalated");
               heldEscalationAt = typeof handoff.producer.ts === "string" ? handoff.producer.ts : undefined;
             }
@@ -27880,7 +28085,8 @@ async function runSweepPinned(
     // disposition, its escalated blocker and its dedup, so the held-escalation ladder still reads it, and the action arm
     // writes its remedy row (standDownHoldRemedy) in place of the needs-human issue.
     const ownStandDownHold = standDownHold !== undefined && !standDownHold.reason.includes("ALREADY OPEN");
-    if (deps.parkedPr && !deps.dryRun && !strikeLadderDue && !sloLadderDue && !ownStandDownHold && (disposition === "refused-escalate" ||
+    if (deps.parkedPr && !deps.dryRun && !strikeLadderDue && !sloLadderDue && !ownStandDownHold && !designAdoptionDeferred &&
+        (disposition === "refused-escalate" ||
         disposition === "blocked-ambiguous" && ruleBlockerByIndex.get(prIndex) === "escalated")) {
       const designQuestion = terminalDesignHold !== undefined && disposition === "refused-escalate" ? reason : undefined;
       // W1-T13046: refused-escalate means the hold's one main adoption is not due (invariant main-first), so the hold's
@@ -27931,7 +28137,10 @@ async function runSweepPinned(
       if (!deps.parkedPr || deps.dryRun) return undefined;
       const facts = await parkedPrFacts(pr, { redChecks: redCheckNames(pr).filter(r => !r.startsWith("review:")),
         fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER }, ledgerLines, deps.parkedPr);
-      const parked = await actOnParkedPr(pr, parkedPrRemedy(facts), facts, ledgerLines, deps.parkedPr, { runId: deps.runId,
+      // W1-T15108: while the hold's one main adoption is deferred, this rung takes no close-and-rebuild either.
+      const decision = designAdoptionDeferred ? parkedPrRemedy(facts, ["close-and-rebuild"]) : parkedPrRemedy(facts);
+      if (decision === undefined) return undefined;
+      const parked = await actOnParkedPr(pr, decision, facts, ledgerLines, deps.parkedPr, { runId: deps.runId,
         ledgerTaskId: escalationTaskIdFor(pr), nowIso: clockFromMillisFn(() => now).iso(), cause, text: reason,
         append: (row) => appendLine(deps.ledgerPath, row) });
       parkedBlockerByPr.set(pr.prNumber, parked.blocker);
@@ -32500,6 +32709,8 @@ async function runSweepLightPassCore(
   }
   if (openPrs.length === 0) {
     noteIdleReviewDemand(0, 0, deps.now ? deps.now() : systemClock.now());
+    // ledger-read-intent: live — the snapshot folds the live rows into its own history; it never reads rotations.
+    publishPassFlowSnapshot(deps.snapshotOpenPrs ?? [], (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath), deps, passId);
     return [await runSweep([], { ...deps, sharedMemoryPass: memoryPass }, policy)];
   }
   // A light pass fans out into one runSweep per PR; their issue snapshot belongs to this pass.
@@ -32585,6 +32796,7 @@ async function runSweepLightPassCore(
   const spawning = selected.spawning.filter(admitAfterLatch);
   const planFilings = selected.planFilings.filter(admitAfterLatch);
   publishLightPassReviewDemand(demandCandidates, spawning, policy, now, outcomes, deps);
+  publishPassFlowSnapshot(queuePrs, selectionLedgerLines, deps, passId);
   // W1-T7734: what this pass leaves waiting is what an idle daemon should keep a light pass running for.
   noteIdleReviewDemand(Math.max(0, ownQueueDepth - spawning.length), openPrs.length, now);
   lightPassSpawningReservations += spawning.length;
@@ -33274,6 +33486,35 @@ export function publishLightPassReviewDemand(
       deps.log?.("memory_budget.capacity_decision_failed", { scenario: decision.scenario, error: String((error as Error)?.message ?? error) });
     }
   }
+}
+
+/** W1-T15009 — PUBLISH THIS INSTANCE'S FLOW SNAPSHOT from the open board this pass holds (its own heads and the
+ *  tick's whole snapshot), every owner counted, and write one `flow.snapshot` row with the same numbers. Once per tick:
+ *  a tick's batches share one board, so the first batch publishes it. OBSERVATION ONLY: nothing here reads the
+ *  snapshot, and `publishFlowSnapshot` never throws. A dry run writes nothing. */
+let lastFlowSnapshotPass: string | undefined;
+function publishPassFlowSnapshot(
+  board: readonly OpenPrView[],
+  lines: ReadonlyArray<Readonly<Record<string, unknown>>>,
+  deps: SweepDeps,
+  passId: string,
+): void {
+  const passKey = deps.lightTickId ?? passId;
+  if (deps.dryRun || lastFlowSnapshotPass === passKey) return;
+  lastFlowSnapshotPass = passKey;
+  const snapshot = publishFlowSnapshot(board.map((pr) => ({
+    prUrl: pr.prUrl, checksState: pr.checksState, reviewState: pr.reviewState,
+    owner: isFleetOwnedRunBranch(pr.headRefName) ? "fleet" as const : "operator" as const,
+    ...(pr.createdAt === undefined ? {} : { createdAt: pr.createdAt }),
+  })), lines, deps.ledgerPath, {
+    root: dirname(dirname(deps.ledgerPath)),
+    log: (event) => deps.log?.(String(event.event ?? "flow.snapshot_error"), event),
+    ...deps.flowSnapshot,
+  });
+  if (!snapshot) return;
+  const { schema, ...numbers } = snapshot;
+  void schema; // The file's format version, not one of the numbers the row carries.
+  (deps.appendLine ?? appendLedger)(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", step: FLOW_SNAPSHOT_STEP, ...numbers });
 }
 
 /** W1-T14748: the operator escalation for a task-files landing held because the destination gate's findings cannot be read. */
@@ -35192,7 +35433,7 @@ export interface StaleEscalationRejudgeOptions {
   log?: (step: string, extra?: Record<string, unknown>) => void;
   /** dryRun leaves no trace (no demote call, no ledger line) — mirrors runEscalationReconcile. */
   dryRun?: boolean;
-  /** Bound on judge spawns this cycle; defaults to {@link MAX_ESCALATION_REJUDGES_PER_CYCLE}. */
+  /** Bound on candidates taken up for judgment this cycle; defaults to {@link MAX_ESCALATION_REJUDGES_PER_CYCLE}. */
   maxRejudges?: number;
   /** Dwell before an item is eligible; defaults to {@link STALE_ESCALATION_REJUDGE_DWELL_MS}. */
   dwellMs?: number;
@@ -35213,7 +35454,7 @@ export interface StaleEscalationRejudgeResult {
   issueUrl: string;
   taskId: string;
   stateKey: string;
-  outcome: "too-fresh" | "unchanged-state" | "deferred-cap" | "demoted" | "left-needs-human" | "demote-failed";
+  outcome: "too-fresh" | "unchanged-state" | "deferred-cap" | "not-started" | "demoted" | "left-needs-human" | "demote-failed";
   decision?: EscalationJudgeDecision;
   reason?: string;
 }
@@ -35221,8 +35462,7 @@ export interface StaleEscalationRejudgeResult {
 /** The whole re-judge pass's outcome. */
 export interface StaleEscalationRejudgeSummary {
   total: number;
-  /** How many candidates actually spawned a judge this pass (excludes too-fresh, unchanged-state
-   *  and deferred-cap — the three ways a candidate is skipped WITHOUT a spawn). */
+  /** How many candidates received a verdict this pass, including deterministic verdicts. */
   rejudged: number;
   demoted: number;
   results: StaleEscalationRejudgeResult[];
@@ -35278,7 +35518,7 @@ export async function runStaleEscalationRejudge(
 
   const results: StaleEscalationRejudgeResult[] = [];
   const judgedStateKeys: string[] = [];
-  let rejudged = 0;
+  let considered = 0;
   let demoted = 0;
 
   for (const c of candidates) {
@@ -35296,11 +35536,11 @@ export async function runStaleEscalationRejudge(
     }
     // BOUNDED PER CYCLE (design iv): the rest drain on the next sweep, never spend an unbounded
     // number of spawns in one pass.
-    if (rejudged >= maxRejudges) {
+    if (considered >= maxRejudges) {
       results.push({ issueUrl: c.issueUrl, taskId: c.escalation.taskId, stateKey: c.stateKey, outcome: "deferred-cap" });
       continue;
     }
-    rejudged++;
+    considered++;
 
     // EXEMPT AT BIRTH, EXEMPT ON RE-JUDGE: MANUAL/GRILL stay operator-owned by rule, mirroring
     // {@link judgeEscalation}'s own exemption check — never spend a spawn asking a question the
@@ -35327,6 +35567,11 @@ export async function runStaleEscalationRejudge(
         verdict = proposed && (proposed.decision === "deliver" || proposed.decision === "demote") && typeof proposed.reason === "string"
           ? proposed : { decision: "deliver", reason: "unreadable rejudge verdict" };
       } catch (err) {
+        if (err instanceof WorkerNotStartedError) {
+          results.push({ issueUrl: c.issueUrl, taskId: c.escalation.taskId, stateKey: c.stateKey,
+            outcome: "not-started", reason: err.message });
+          continue;
+        }
         // FAIL-OPEN (acceptance criterion 5): a spawn throw, a timeout or an unparseable verdict
         // all leave the item on needs-human, unchanged — the SAME polarity as the birth judge,
         // never risking a silently-hidden escalation because a spawn misbehaved.
@@ -35338,7 +35583,6 @@ export async function runStaleEscalationRejudge(
         };
       }
     }
-
     // Preserve the original producer receipt before shadow/act triage replaces the verdict.
     const judgeReceipt = escalationJudgeReceiptFields(verdict);
     const triaged = evidenceError !== undefined
@@ -35437,7 +35681,7 @@ export async function runStaleEscalationRejudge(
     }
   }
 
-  const summary: StaleEscalationRejudgeSummary = { total: candidates.length, rejudged, demoted, results, judgedStateKeys };
+  const summary: StaleEscalationRejudgeSummary = { total: candidates.length, rejudged: judgedStateKeys.length, demoted, results, judgedStateKeys };
   log("sweep.escalation_rejudge.summary", { total: summary.total, rejudged: summary.rejudged, demoted: summary.demoted });
   return summary;
 }
@@ -36134,6 +36378,11 @@ export function trackRepairLadder<A extends SpawnWorkerArgs, R>(
         }
       }
       throw error;
+    }
+    // W1-T14916: a spawn a retired daemon withheld proves nothing about provider capacity, so it
+    // neither clears the stall nor reports a recovery.
+    if (typeof result === "object" && result !== null && (result as { notStarted?: unknown }).notStarted !== undefined) {
+      return result;
     }
     try {
       const cleared = clearRepairLadderStall(root);
