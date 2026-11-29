@@ -14,7 +14,7 @@ import {
 } from "#src/lib/parked-pr-remedy.js";
 import {
   buildSweepEffects, DESIGN_HOLD_MAIN_ADOPTION_FIELD, designHoldMainAdoptionDeferred, HELD_ESCALATION_SLO_MS, runSweep, type OpenPrView, type SweepDeps,
-  readMainHeldRebuilds, type UpdateBranchOutcome,
+  readMainHeldRebuilds, restMainInheritanceReads, type UpdateBranchOutcome,
 } from "#src/lib/sweep.js";
 
 // W1-T15108: core #21068 (W1-T14905) was green but for one red step main had already fixed. Its fix round stood down on
@@ -92,6 +92,18 @@ function sweepWorld(rows: Row[], parked: ParkedPrHost, opts: { behind?: number; 
   // The production light pass: no updater, and the light repair surface (src/cli/commands/sweep.ts).
   if (opts.light === true) { delete deps.updateBranch; deps.repairAdmissionSurface = "light"; }
   return { deps, state, remedies: () => rows.filter(r => r.step === PARKED_PR_REMEDY_STEP) };
+}
+
+/**
+ * The production main reads (buildSweepEffects wires restMainInheritanceReads on every pass) over a GitHub that answers the
+ * head-to-main-tip compare with `status`; every other read is unanswered, as a read that fails.
+ */
+function mainReads(status: "ahead" | "identical" | "behind" | "diverged" | "unreadable", calls: string[] = []) {
+  return restMainInheritanceReads("o", "remudero", async args => {
+    calls.push(args.join(" "));
+    if (status !== "unreadable" && args[1] === `repos/o/remudero/compare/${MAIN}...${HEAD}`) return { status };
+    throw new Error(`no fixture answer for ${args.join(" ")}`);
+  });
 }
 
 const lastDisposed = (rows: Row[]) => rows.findLast(r => r.step === "sweep.disposed" && r.pr_number === PR)!;
@@ -302,4 +314,144 @@ test("W1-T15108 criterion 4: the sweep's own host reads a held rebuild still wai
   // No checkout is cloned, so only the queue can name the rebuild.
   const read = await effects.parkedPr!.readHeldRebuilds!({ owner: "o", repo: "remudero", checkoutDir: join(root, "not-cloned") });
   assert.deepEqual(read, [{ id: filed.heldTaskId, prUrl: PR_URL, headSha: HEAD }]);
+});
+
+test("W1-T15108 criterion 1: an unspent main adoption on a light pass files no close-and-rebuild, read as production reads it", async () => {
+  // The production light pass reads no distance for a red pull request (src/cli/commands/sweep.ts), so the hold's place
+  // against main is the one compare of the head with the main tip this pass read.
+  const parked = parkedHost();
+  const rows = designRows();
+  const light = sweepWorld(rows, parked.h, { light: true });
+  light.deps.behindMainByPr = new Map();
+  light.deps.mainInheritance = mainReads("diverged");
+  await runSweep([view()], light.deps);
+  assert.equal(lastDisposed(rows).design_hold_main_adoption_decision, "updater-unavailable");
+  assert.equal(lastDisposed(rows).disposition, "wait", "a head that lacks the main tip waits for a pass that takes main");
+  assert.deepEqual(parked.closed, []);
+  assert.equal(parked.landed.length, 0);
+
+  // A compare that cannot be read leaves the distance unknown: the claim's transient decision waits, it is never closed.
+  const unread = parkedHost();
+  const unreadRows = designRows();
+  const u = sweepWorld(unreadRows, unread.h, { light: true });
+  u.deps.behindMainByPr = new Map();
+  u.deps.mainInheritance = mainReads("unreadable");
+  await runSweep([view()], u.deps);
+  assert.equal(lastDisposed(unreadRows).disposition, "wait");
+  assert.match(String(lastDisposed(unreadRows).reason),
+    /cannot take it \(updater-unavailable; the head's compare with main's tip could not be read: no fixture answer/);
+  assert.deepEqual(unread.closed, []);
+});
+
+test("W1-T15108 criterion 1: an unspent main adoption on a light pass files no close-and-rebuild, and an amendment hold names it", async () => {
+  // The fix lane routes a contract report to an amendment (src/cli/commands/fix.ts, needs_design_remedy "amendment-proposed").
+  const parked = parkedHost();
+  const rows = designRows().map(row => row.step === "fix.needs_design"
+    ? { ...row, needs_design_kind: "contract", needs_design_remedy: "amendment-proposed" } : row);
+  const light = sweepWorld(rows, parked.h, { light: true });
+  light.deps.behindMainByPr = new Map();
+  light.deps.mainInheritance = mainReads("diverged");
+  await runSweep([view()], light.deps);
+  const disposed = lastDisposed(rows);
+  assert.equal(disposed.design_hold_main_adoption_decision, "updater-unavailable");
+  assert.equal(disposed.disposition, "wait");
+  assert.match(String(disposed.reason), /^fix needs a task contract amendment at this exact head .*a changed contract releases this head/,
+    "the amendment hold keeps its own reason");
+  assert.match(String(disposed.reason), /is unspent but this pass cannot take it \(updater-unavailable\)/,
+    "the wait names the transient decision as well");
+  assert.deepEqual(light.remedies(), []);
+  assert.deepEqual(parked.closed, []);
+});
+
+test("W1-T15108 criterion 2: close-and-rebuild waits for the main adoption, bounded by the held-escalation SLO — on one main reading", async () => {
+  // GitHub's symbolic compare (src/lib/tick-read-worker.ts) answered zero before a merge that this pass's main tip holds.
+  const full = parkedHost();
+  const rows = designRows();
+  const calls: string[] = [];
+  const w = sweepWorld(rows, full.h, { behind: 0 });
+  w.deps.mainInheritance = mainReads("diverged", calls);
+  await runSweep([view()], w.deps);
+  assert.deepEqual(full.closed, [], "no close before the adoption");
+  assert.equal(full.landed.length, 0, "no rebuild before the adoption");
+  assert.equal(lastDisposed(rows).design_hold_main_adoption_decision, "due", "a head behind the newer main takes it");
+  assert.equal(w.state.refreshed, 1);
+  assert.ok(calls.includes(`api repos/o/remudero/compare/${MAIN}...${HEAD}`), "the head is compared with the main tip this pass read");
+
+  const light = parkedHost();
+  const lightRows = designRows();
+  const l = sweepWorld(lightRows, light.h, { behind: 0, light: true });
+  l.deps.mainInheritance = mainReads("diverged");
+  await runSweep([view()], l.deps);
+  assert.equal(lastDisposed(lightRows).disposition, "wait");
+  assert.deepEqual(light.closed, [], "a light pass waits for the adoption too");
+  assert.equal(light.landed.length, 0);
+});
+
+test("W1-T15108 criterion 3: a head at main or with an attempted adoption keeps today's remedy, with the light pass's own inputs", async () => {
+  // The light pass supplies no distance for this red pull request; its head holds the main tip, so it is decided as on the base.
+  const atMain = parkedHost();
+  const rows = designRows();
+  const m = sweepWorld(rows, atMain.h, { light: true });
+  m.deps.behindMainByPr = new Map();
+  m.deps.mainInheritance = mainReads("ahead");
+  await runSweep([view()], m.deps);
+  assert.equal(lastDisposed(rows).design_hold_main_adoption_decision, "updater-unavailable");
+  assert.deepEqual(m.remedies().map(r => r.remedy), ["close-and-rebuild"], "a head at the main tip has nothing to take");
+  assert.deepEqual(atMain.closed, [PR_URL]);
+
+  const identical = parkedHost();
+  const identicalRows = designRows();
+  const i = sweepWorld(identicalRows, identical.h, { light: true });
+  i.deps.behindMainByPr = new Map();
+  i.deps.mainInheritance = mainReads("identical");
+  await runSweep([view()], i.deps);
+  assert.deepEqual(identical.closed, [PR_URL], "a head that is the main tip is decided as before");
+
+  // A zero distance that the main tip agrees with is decided as before, too.
+  const zero = parkedHost();
+  const zeroRows = designRows();
+  const z = sweepWorld(zeroRows, zero.h, { behind: 0 });
+  z.deps.mainInheritance = mainReads("ahead");
+  await runSweep([view()], z.deps);
+  assert.equal(lastDisposed(zeroRows).design_hold_main_adoption_decision, "not-behind");
+  assert.deepEqual(zero.closed, [PR_URL]);
+});
+
+test("W1-T15108 criterion 4: one rebuild per closed pull request head, across a task destination switch", async t => {
+  // The first rebuild was filed in the ops catalog the switch named, merged and left the queue; an operator then took
+  // "task" off the switch, so new tasks go public again while the first rebuild stays where it was filed.
+  const first = parkedHost();
+  const decision = { remedy: "close-and-rebuild" as const, reason: "the design hold covers every red check", inputCriteria: [] };
+  const pr = { prNumber: PR, prUrl: PR_URL, headSha: HEAD, taskId: TASK, unmetCriteria: [] };
+  const ctx = (rows: Row[]) => ({ runId: "W1-T15108-test", ledgerTaskId: TASK, nowIso: new Date(NOW).toISOString(),
+    cause: "needs-design", text: "fix needs design at this exact head", append: (row: Row) => { rows.push(row); } });
+  const filed = await takeParkedPrRemedy(pr, decision, [], first.h, ctx([]));
+  const { relPath, content } = first.landed[0]![0]!;
+  const root = ownedFixtureDir(t, "w1-t15108-destination").dir;
+  mkdirSync(join(root, "state"), { recursive: true });
+  originWithClone(join(root, "repos", "remudero-ops"), { scope: t, seed: { [relPath]: content } });
+  const switchFile = join(root, "state", "plan-destination.json");
+  writeFileSync(switchFile, JSON.stringify({ repository: "o/remudero-ops", kinds: ["task"] }));
+  const plan = { tasks: [], byId: new Map() } as unknown as Plan;
+  const effects = buildSweepEffects({
+    owner: "o", repo: "remudero", repoRoot: join(root, "not-cloned"), config: { root, claudeBin: "/bin/true" } as Config,
+    plan, reloadPlanForFixImpl: () => plan, ledgerPath: join(root, "state", "ledger.ndjson"), runId: "W1-T15108-test", log: () => {},
+    readJsonImpl: async args => { throw new Error(`the held-rebuild read makes no API call: ${args.join(" ")}`); },
+  });
+  const publicTarget = { owner: "o", repo: "remudero", checkoutDir: join(root, "not-cloned") };
+  const expected = [{ id: filed.heldTaskId, prUrl: PR_URL, headSha: HEAD }];
+  assert.deepEqual(await effects.parkedPr!.readHeldRebuilds!(publicTarget), expected, "found while the switch sends tasks to ops");
+
+  for (const edited of [{ repository: "o/remudero-ops", kinds: ["decision"] }, { repository: "o/remudero-ops", kinds: [] }]) {
+    writeFileSync(switchFile, JSON.stringify(edited));
+    assert.deepEqual(await effects.parkedPr!.readHeldRebuilds!(publicTarget), expected,
+      `found after the switch is edited to ${JSON.stringify(edited.kinds)}`);
+    // The second pass, whose ledger view lacks the first row, reuses the first rebuild.
+    const second = parkedHost();
+    second.h.readHeldRebuilds = target => effects.parkedPr!.readHeldRebuilds!(target);
+    const rows: Row[] = [];
+    const reused = await takeParkedPrRemedy(pr, decision, rows, second.h, ctx(rows));
+    assert.equal(second.landed.length, 0, "no second rebuild for the same head after the switch");
+    assert.equal(reused.heldTaskId, filed.heldTaskId);
+  }
 });

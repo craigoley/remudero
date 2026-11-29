@@ -6301,10 +6301,13 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           const abs = join(config.root, "state", "task-files-landing-pending", relPath);
           return existsSync(abs) ? heldRebuildsOfTaskText(readFileSync(abs, "utf8")) : [];
         });
-        // New held tasks follow the task destination, which can differ from the parent task's catalog.
-        const destination = resolvePlanDestination("task", join(config.root, "state"), publicTaskRepository);
-        const mainTargets = [target ?? publicTaskRepository,
-          ...(destination.outcome === "destination" ? [{ owner: destination.owner, repo: destination.repo, checkoutDir: destination.checkoutDir }] : [])];
+        // New held tasks follow the task destination, which can differ from the parent task's catalog, and an operator
+        // edit of the switch moves only later filings. So every catalog this host knows is read: the parent's, the
+        // public one and the repository the switch names whatever kinds it lists now (the W1-T12200 rule: files that
+        // already went there stay there), the catalogs findTaskInCatalogs reads.
+        const named = planDestinationRepository(join(config.root, "state"));
+        const mainTargets = [target ?? publicTaskRepository, publicTaskRepository,
+          ...(named.outcome === "named" ? [{ owner: named.owner, repo: named.repo, checkoutDir: named.checkoutDir }] : [])];
         const main = [] as HeldRebuild[];
         const seenCheckouts = new Set<string>();
         for (const candidate of mainTargets) {
@@ -20478,6 +20481,28 @@ export function designHoldMainAdoptionDeferred(
     typeof row[DESIGN_HOLD_MAIN_ADOPTION_FIELD] === "string");
 }
 
+/**
+ * W1-T15108 — A DESIGN HOLD'S PLACE AGAINST MAIN IS READ AGAINST THE ONE MAIN TIP THE PASS DECIDES ON. The distance map
+ * is GitHub's compare with the symbolic `main`, read before this pass's main tip, so a zero can predate a merge the tip
+ * holds; and the light pass reads no distance for a red pull request at all. A positive distance stands (a head behind an
+ * earlier main is behind every later one). Otherwise the head is compared with `mainTipSha` itself: holding it is zero
+ * behind, lacking it is behind; an unreadable compare leaves the distance unknown, as no read at all does.
+ */
+async function designHoldBehindMainTip(
+  pr: Pick<OpenPrView, "prNumber" | "headSha">, snapshot: number | undefined, mainTipSha: string | undefined,
+  reads: Pick<MainInheritanceReads, "contains"> | undefined,
+): Promise<{ behindBy: number | undefined; lacksMainTip: boolean; unread?: string }> {
+  if (snapshot !== undefined && snapshot > 0 || mainTipSha === undefined || reads === undefined) {
+    return { behindBy: snapshot, lacksMainTip: false };
+  }
+  try {
+    return await reads.contains(pr.headSha, mainTipSha) ? { behindBy: 0, lacksMainTip: false } : { behindBy: 1, lacksMainTip: true };
+  } catch (error) {
+    // The wait this leaves names the failed read in its reason.
+    return { behindBy: undefined, lacksMainTip: false, unread: String((error as Error)?.message ?? error) };
+  }
+}
+
 /** Preserve the existing boolean API; the sweep retains the decision that produced it. */
 export function designHoldMainAdoptionDue(
   pr: Pick<OpenPrView, "prNumber">, lines: ReadonlyArray<Record<string, unknown>>,
@@ -27829,7 +27854,10 @@ async function runSweepPinned(
             reason = `fix needs design at ${holdHead.slice(0, 7)} (round ${handoff.roundId}), but the merge conflict is not that ` +
               `question — the conflict round runs, and the design hold still applies at the head it pushes: ${handoff.reason}`;
           } else {
-            const behindBy = deps.behindMainByPr?.get(pr.prNumber);
+            // W1-T15108: the hold's place against main is read against the one main tip this pass decides on.
+            const { behindBy, lacksMainTip, unread: mainTipUnread } = amended
+              ? { behindBy: deps.behindMainByPr?.get(pr.prNumber), lacksMainTip: false, unread: undefined }
+              : await designHoldBehindMainTip(pr, deps.behindMainByPr?.get(pr.prNumber), mainTipSha, deps.mainInheritance);
             const mainAdoptionDecision = amended ? "contract-amended" : designMainAdoptionSpent ? "pass-budget-spent" :
               designHoldMainAdoptionDecision(pr, ledgerLines, behindBy, mainTipSha, deps.updateBranch !== undefined);
             const mainAdoption = mainAdoptionDecision === "due";
@@ -27846,23 +27874,28 @@ async function runSweepPinned(
             // only the parked-PR remedy's close-and-rebuild: a pass that runs no parked-PR remedy (no host, or a dry run)
             // has no rebuild to defer, so it keeps today's escalation of the design question.
             const holdAt = producedAt ?? (typeof handoff.producer.ts === "string" ? handoff.producer.ts : undefined);
+            // A hold that also waits on an amendment waits as before, and its reason names the transient decision too.
             designAdoptionDeferred = deps.parkedPr !== undefined && !deps.dryRun &&
-              !amended && !mainAdoption && !awaitsAmendment && holdAt !== undefined &&
+              !amended && !mainAdoption && holdAt !== undefined &&
               now - Date.parse(holdAt) < HELD_ESCALATION_SLO_MS &&
               designHoldMainAdoptionDeferred(mainAdoptionDecision, pr, ledgerLines, behindBy);
             const adoptionDeferred = designAdoptionDeferred;
+            const unspentAdoption = `its one main adoption is unspent but this pass cannot take it (${mainAdoptionDecision}` +
+              `${mainTipUnread === undefined ? "" : `; the head's compare with main's tip could not be read: ${mainTipUnread}`}) — ` +
+              "waiting for a pass that takes main before a close and rebuild (W1-T15108)";
             disposition = amended || mainAdoption ? "blocked-fixable"
               : adoptionDeferred || awaitsAmendment && !amendmentUnanswered ? "wait" : "refused-escalate";
-            reason = adoptionDeferred ? `fix needs design at this exact head (round ${handoff.roundId}), and its one main adoption ` +
-                `is unspent but this pass cannot take it (${mainAdoptionDecision}) — waiting for a pass that takes main before a ` +
-                `close and rebuild (W1-T15108): ${handoff.reason}`
+            reason = adoptionDeferred && !awaitsAmendment
+              ? `fix needs design at this exact head (round ${handoff.roundId}), and ${unspentAdoption}: ${handoff.reason}`
               : amended ? "task contract amended under this terminal design handoff — adopting main before any fix admission"
               : amendmentUnanswered ? `fix needs a task contract amendment at this exact head (round ${handoff.roundId}) — ` +
                 `unanswered past the held-escalation SLO, so the ladder's rebuild acts: ${handoff.reason}`
               : awaitsAmendment ? `fix needs a task contract amendment at this exact head (round ${handoff.roundId}) — the fix ` +
-                `lane proposed it from the worker's ${String(held.needs_design_kind)} report; a changed contract releases this head: ${handoff.reason}`
-              : mainAdoption ? `fix needs design at this exact head (round ${handoff.roundId}), which is ${behindBy} commit(s) ` +
-                `behind main — taking main into the branch once before a person is asked: ${handoff.reason}`
+                `lane proposed it from the worker's ${String(held.needs_design_kind)} report; a changed contract releases this head` +
+                `${adoptionDeferred ? `; ${unspentAdoption}` : ""}: ${handoff.reason}`
+              : mainAdoption ? `fix needs design at this exact head (round ${handoff.roundId}), which is ` +
+                `${lacksMainTip ? `behind main's tip ${String(mainTipSha).slice(0, 7)}` : `${behindBy} commit(s) behind main`} — ` +
+                `taking main into the branch once before a person is asked: ${handoff.reason}`
               : `fix needs design at this exact head (round ${handoff.roundId}) — ${handoff.reason}`;
             if (mainAdoption) designMainAdoptionSpent = true;
             if (amendmentUnanswered) heldEscalationAt = producedAt;
