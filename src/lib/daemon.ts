@@ -95,6 +95,7 @@ import {
   type MachineShareInput,
   type MachineShareStart,
   EXPEDITED_STEP,
+  EXPEDITE_YIELDED_STEP,
   type ExpeditedStart,
 } from "./drain.js";
 import { queueJudgeAvailability } from "./queue-judge-gardener.js";
@@ -120,6 +121,7 @@ import type { GhRateLimitBuckets } from "./daemon-health.js";
 import type { CostGovernorResult, LightPassScopeName, MemoryGovernorResult, QueueGovernorResult, SweepConflictGarden } from "./sweep.js";
 // Value imports are cycle-free: sweep.ts imports nothing from here (W1-T3691, W1-T2744).
 import {
+  drainInboxDraftBatches,
   detectStaleBody,
   trackStaleReviewerSkipRecurrence,
   renderHeldReviewQueueBlocker,
@@ -499,7 +501,9 @@ export const RESTART_HISTORY_WINDOW_MS = 7 * 24 * 60 * 60_000;
  *  it carries the settled full passes too, so the sweep-bound seed survives a restart (W1-T9632). */
 /** The steps {@link readRestartHistoryLines} reads; a standby's rotation cache keys its warm read by the same list (W1-T14635). */
 export const RESTART_HISTORY_STEPS: readonly string[] = ["run.start", "verdict", "pr.opened", "run.phase", "recon.done", "implement.done",
-  "implement.unfinished", "fallback_push.cause", SWEEP_SETTLED_STEP,
+  "implement.unfinished", "fallback_push.cause", SWEEP_SETTLED_STEP, EXPEDITED_STEP,
+  // W1-T15196: daemon admissions preserve the turn; archived merges preserve the dependency-ready wait.
+  "daemon.iteration", "verdict.merged",
   // W1-T15181: an adopted run child's spawn time and a shed signalled before the boot.
   "run_child.spawned", "run_child.abort"];
 export function readRestartHistoryLines(stateDir: string, nowMs = systemClock.now(),
@@ -2467,6 +2471,34 @@ export function captureDispatchFrontier(plan: Plan, opts: NextRunnableOpts) {
     } },
   };
   return selection;
+}
+
+function previousDispatchWasExpedited(rows: readonly Readonly<Record<string, unknown>>[]): boolean {
+  let previousAdmission: boolean | undefined;
+  let previousAdmissionAt = -Infinity;
+  let newest: Readonly<Record<string, unknown>> | undefined;
+  let newestAt = -Infinity;
+  for (const row of rows) {
+    if (row.step === "daemon.iteration" && typeof row.expedited === "boolean" && typeof row.ts === "string") {
+      const at = Date.parse(row.ts);
+      if (Number.isFinite(at) && at >= previousAdmissionAt) {
+        previousAdmission = row.expedited;
+        previousAdmissionAt = at;
+      }
+    }
+    if (row.step !== "run.start" || typeof row.task_id !== "string" || typeof row.ts !== "string") continue;
+    const at = Date.parse(row.ts);
+    if (Number.isFinite(at) && at >= newestAt) {
+      newest = row;
+      newestAt = at;
+    }
+  }
+  // The daemon's admission order survives workers starting asynchronously and unrelated manual runs.
+  if (previousAdmission !== undefined) return previousAdmission;
+  if (newest === undefined) return false;
+  return rows.some(row => row.step === EXPEDITED_STEP && row.task === newest.task_id &&
+    (typeof row.native_run_id === "string" ? row.native_run_id === newest.run_id :
+      typeof row.ts === "string" && Date.parse(row.ts) === newestAt));
 }
 
 function dispatchSelectionTiming(
@@ -5432,19 +5464,36 @@ export async function runDaemon(
   // survives the very process replacement it caused (design v); updated once per tick below from
   // that tick's own `sweepCycleOutcome.reviewerCodeStale` reading.
   const bootLedgerLines = deps.readLedgerLines?.() ?? [];
+  const restartLedger = restartCycleLedgerRows(bootLedgerLines);
+  let previousStartExpedited: boolean;
   // W1-T14490: a ready task ranked below the lanes it would fill is named once per UTC day, after the pick is final.
   const starvationLedger = indexStarvationLedger(bootLedgerLines);
+  const readySinceFor = (eligible: readonly Task[], context: DispatchValueContext | undefined, nowMs: number) =>
+    dispatchReadySince(eligible, context, nowMs, starvationLedger.mergedAtById);
+  const captureExpediteFrontier = (plan: Plan, opts: NextRunnableOpts, limit: number) => {
+    const lanes = opts.expediteLanes ?? (opts.inFlight?.length ?? 0) + limit;
+    if (!previousStartExpedited || lanes > 1 || limit <= 0) return captureDispatchFrontier(plan, opts);
+    const clock = fixedClock(daemonClock.now());
+    const readySinceById = new Map<string, number>();
+    return captureDispatchFrontier(plan, {
+      ...opts, clock, previousStartExpedited, readySinceById,
+      onEligibleOrdered: (eligible, context) => {
+        for (const [id, readySince] of readySinceFor(eligible, context, clock.now())) readySinceById.set(id, readySince);
+        opts.onEligibleOrdered?.(eligible, context);
+      },
+      onExpediteYielded: row => log(EXPEDITE_YIELDED_STEP, { ...row }),
+    });
+  };
   const logDispatchStarvation = (eligible: readonly Task[], picked: readonly Task[], context: DispatchValueContext | undefined) => {
     const nowMs = daemonClock.now();
     for (const row of observeDispatchStarvation({ eligible, picked, nowMs, lastRowDayById: starvationLedger.lastRowDayById,
-      readySinceById: dispatchReadySince(eligible, context, nowMs, starvationLedger.mergedAtById) })) {
+      readySinceById: readySinceFor(eligible, context, nowMs) })) {
       starvationLedger.lastRowDayById.set(row.task, utcDayOf(nowMs));
       log(DISPATCH_STARVED_STEP, { ...row });
     }
   };
   // W1-T13248: a page left open by an earlier process (a marker row in the boot read) keeps its close armed.
   claimStallCloseArmed = bootLedgerLines.some((raw) => raw.includes("dispatch.claim_stall.escalated"));
-  const restartLedger =restartCycleLedgerRows(bootLedgerLines);
   const restartBoots = restartLedger.rows.filter(row => row.step === "daemon.boot" && typeof row.ts === "string")
     .map(row => Date.parse(String(row.ts))).filter(Number.isFinite).sort((a, b) => a - b);
   const restartStartedAtMs = restartBoots.at(-1) ?? clockFromDateFn(deps.now).now();
@@ -5525,6 +5574,11 @@ export async function runDaemon(
     sweepSeedSource = "live_ledger";
     log("daemon.restart_history_unreadable", { error: String((error as Error)?.message ?? error) });
   }
+  const archivedStarts = restartHistoryLines === bootLedgerLines ? [] :
+    restartCycleLedgerRows(restartHistoryLines.filter(raw =>
+      raw.includes("daemon.iteration") || raw.includes("run.start") || raw.includes(EXPEDITED_STEP))).rows;
+  previousStartExpedited = previousDispatchWasExpedited([...archivedStarts, ...restartLedger.rows]);
+  if (restartHistoryLines !== bootLedgerLines) indexStarvationLedger(restartHistoryLines, starvationLedger);
   // W1-T15181: derive abort's SIGKILL allowance from the restart-history read already made at boot. A shed must signal
   // immediately; it cannot synchronously reread the seven-day ledger union on the throttled tick. A new boot, new rung.
   containerShedBoots.set(deps, { teardownMs: restartWorkHistory(restartHistoryLines, clockFromDateFn(deps.now).now()).yieldCost.ms });
@@ -5809,19 +5863,23 @@ export async function runDaemon(
     if (stopReason === "stopped") {
       if (backgroundSweep) await backgroundSweep;
       // The pump is stopped above, so no new handoff starts; the active one finishes within the review bound.
+      // A full pass leaves its inbox draft batch running past the pass, so a stop waits for it too, within the same bound.
       const [abandonedPass, abandonedReviews] = await Promise.all([
         drainImprovementActionHandoff(improvementActionPumpRef, sweepWallClockBoundMs),
         drainInFlightReviews({ boundMs: sweepWallClockBoundMs }),
+        drainInboxDraftBatches(sweepWallClockBoundMs, () => {}),
       ]);
+      const abandonedDraftBatches = inboxDraftBatchesInFlight();
       if (abandonedPass) {
         // Never a clean settle: the exit row and the summary both name what the bound left running.
         report("improvement.action_handoff_abandoned", { ...abandonedPass, bound_ms: sweepWallClockBoundMs });
         const what = abandonedPass.operation_id === null ? "saved-action queue read" : `handoff ${abandonedPass.operation_id}`;
         stopDetail = [stopDetail, `improvement ${what} still running at the ${sweepWallClockBoundMs} ms stop bound`].filter(Boolean).join("; ");
       }
-      if (abandonedReviews > 0 || abandonedPass) report("daemon.stop_drain.completed", {
+      if (abandonedReviews > 0 || abandonedPass || abandonedDraftBatches > 0) report("daemon.stop_drain.completed", {
         abandoned_in_flight_reviews: abandonedReviews, bound_ms: sweepWallClockBoundMs,
         ...(abandonedPass ? { abandoned_improvement_pass: abandonedPass } : {}),
+        ...(abandonedDraftBatches > 0 ? { abandoned_inbox_draft_batches: abandonedDraftBatches } : {}),
       });
     }
     flushIdleLaneWindow(report);
@@ -6646,7 +6704,7 @@ export async function runDaemon(
     for (const item of restartDrainInventory()) observation.watch(item);
     if (freshnessDecidedAtMs !== undefined) freshnessPhases.decision_to_latch = Math.max(0, latchAtMs - freshnessDecidedAtMs);
     latchDrain = { latchAtMs, reviews, detached, observation, deadline, windowDeadlineMs,
-      started: reviews.size > 0 || detached > 0 || directMergeOperationsInFlight().length > 0 };
+      started: reviews.size > 0 || detached > 0 || directMergeOperationsInFlight().length > 0 || inboxDraftBatchesInFlight() > 0 };
     if (latchDrain.started) log("daemon.freshness_drain.started", { started_at: "latch", latched_at: fixedClock(latchAtMs).iso(),
       detached_sweep_actions: detached, in_flight_reviews: reviews.size, waited_on: observation.snapshot(),
       ...drainDeadlineFields(deadline, true) });
@@ -6740,7 +6798,8 @@ export async function runDaemon(
     const reviewsAtFreshness = reviewsAtExit.length;
     const latchStarted = fromLatch?.started === true ? fromLatch : undefined;
     const latchDeadline = stepPrefix === "daemon.freshness_drain" ? (fromLatch ?? latchDrain)?.deadline : undefined;
-    if (detachedAtFreshness > 0 || reviewsAtFreshness > 0 || directMergesAtFreshness > 0 || latchStarted || hasChildrenLeft || pass?.overlapped) {
+    if (detachedAtFreshness > 0 || reviewsAtFreshness > 0 || directMergesAtFreshness > 0 ||
+        inboxDraftBatchesInFlight() > 0 || latchStarted || hasChildrenLeft || pass?.overlapped) {
       const drainStartedAtMs = latchStarted ? latchStarted.latchAtMs : exitAtMs;
       const latchFields = fromLatch ? { started_at: fromLatch.started ? "latch" : "exit", latched_at: fixedClock(fromLatch.latchAtMs).iso() }
         : stepPrefix === "daemon.freshness_drain" ? { started_at: "exit" } : {};
@@ -6795,6 +6854,12 @@ export async function runDaemon(
           });
         },
       });
+      // An overlapping sweep can start the rung at its tail. Check after that pass, using the same deadline.
+      const passDrain = pass?.overlapped ? passWithinLimit(pass) : Promise.resolve();
+      const draftDeadlineMs = Math.min(
+        exitDeadlineAtMs ?? fromLatch?.windowDeadlineMs ?? exitAtMs + sweepWallClockBoundMs,
+        pass?.limitAtMs ?? exitAtMs + freshnessMaxDrainWaitMs,
+      );
       try {
         [abandoned, abandonedReviews, unresolvedMerges] = await Promise.all([
           drainDetached(detachedBoundMs),
@@ -6806,7 +6871,7 @@ export async function runDaemon(
             }),
             closeRefills: pass?.overlapped !== true && placements.review?.placement !== "child" }),
           drainDirectMergeOperations({ boundMs: detachedBoundMs, onWait: (operation) => observation.watch(directMergeRestartItem(operation)) }),
-          pass?.overlapped ? passWithinLimit(pass) : undefined,
+          passDrain.then(() => drainInboxDraftBatches(draftDeadlineMs - daemonClock.now(), observation.watch)),
         ]);
       } finally {
         const stopped = drainReviewClock ? await drainReviewClock.stop() : undefined;
@@ -9502,7 +9567,7 @@ export async function runDaemon(
         ...dispatchOpts, excludeIds: new Set([...(dispatchOpts.excludeIds ?? []), ...childTaskIds()]), inFlight: occupiedTasks,
       };
       const pass = tickTiming.selectionInputs(planForBatch, tickMerged, budget, frontierOpts);
-      const selection = captureDispatchFrontier(planForBatch, pass.opts);
+      const selection = captureExpediteFrontier(planForBatch, pass.opts, budget);
       const { isMerged } = pass;
       const candidates = runnableCandidates(planForBatch, isMerged, budget, selection.opts);
       pass.finish();
@@ -10137,7 +10202,7 @@ export async function runDaemon(
             onPassedOver: observePassedOver("lane-refill"),
             onDeferredForPriority: (d) => { refillDeferrals.push(d); logPriorityDeferral(d); },
           });
-          const selection = captureDispatchFrontier(snapshot.plan, pass.opts);
+          const selection = captureExpediteFrontier(snapshot.plan, pass.opts, limit);
           const pool = runnableCandidates(snapshot.plan, pass.isMerged, limit, selection.opts);
           pass.finish();
           forgetPassedOver(snapshot.plan, pool);
@@ -10411,15 +10476,13 @@ export async function runDaemon(
       laneStartedAtMs.set(task.id, startedAtMs);
       laneCpuTransition(() => laneCpuBuilds.add(task.id), task.id);
       if (poolControl.occupied?.has(task)) return;
+      const expedited = expeditedPicks.get(task.id);
+      previousStartExpedited = expeditedPicks.delete(task.id);
       phaseStarts.push({ taskId: task.id, authorClass: task.author_class, atMs: startedAtMs });
       attempted.push(task.id);
       noteTaskStart(task.id);
       noteBootFirstDispatch({ startedAtMs: daemonClock.now(), admitted: admitted.length });
-      const expedited = expeditedPicks.get(task.id);
-      if (expedited !== undefined) {
-        expeditedPicks.delete(task.id);
-        log(EXPEDITED_STEP, { task: task.id, ...expedited });
-      }
+      if (expedited !== undefined) log(EXPEDITED_STEP, { task: task.id, ...expedited });
       if (forcedKick?.taskId === task.id) {
         const kick = forcedKick;
         deps.clearKick?.(task.id, kick.repo);
@@ -10434,7 +10497,7 @@ export async function runDaemon(
       if (isRefill) log("dispatch.pick_scored", dispatchPickPayload(task, "lane-refill", refill!.eligible, refill!.context,
         [task], [...inFlightTasks].filter(t => t !== task), deps.observedByTask ?? NO_OBSERVED_SCOPE));
       if (isRefill) logDispatchStarvation(refill!.eligible, [task], refill!.context);
-      log("daemon.iteration", { task: task.id, attempted: attempted.length, max: opts.max ?? null,
+      log("daemon.iteration", { task: task.id, attempted: attempted.length, max: opts.max ?? null, expedited: previousStartExpedited,
         ...(resumableHandoffs.has(task.id) ? { resumes_handoff: resumableHandoffs.get(task.id)!.branch } : {}) });
       // The first wave is sampled once, by the tick (below): a refill is the lane change.
       if (isRefill) sampleLaneChange();
