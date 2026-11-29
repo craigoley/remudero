@@ -35,6 +35,26 @@ test("W1-T14814 a sentence-case over-long title is lower-cased and fitted", () =
   });
 });
 
+test("W1-T14814 a sentence-case over-long action sha-pin title is lower-cased and fitted", () => {
+  // The class: every bump grammar the header-max-length fitter accepts — including the
+  // github-actions SHA-pin lane — must survive a sentence-case verb, not only SINGLE/GROUP bumps.
+  const fromSha = "a".repeat(40), toSha = "0123456789abcdef".repeat(3).slice(0, 40);
+  const body = `Bumps [actions/checkout](https://github.com/actions/checkout) from ${fromSha} to ${toSha}.`;
+  for (const verb of ["Bump", "Bumps"]) {
+    const subject = `chore(deps): ${verb} actions/checkout from ${fromSha} to ${toSha}`;
+    assert.equal(overHeaderLimit(subject), true);
+    assert.deepEqual(fitDependabotTitle(subject, body), {
+      kind: "fitted",
+      title: `chore(deps): bump actions/checkout to ${toSha.slice(0, 12)}`,
+    }, subject);
+    // Without the full pins in the body it is refused for the pin reason, not the grammar reason.
+    assert.deepEqual(fitDependabotTitle(subject, ""), {
+      kind: "unfittable",
+      reason: "the body does not retain the action and both full SHA pins",
+    }, subject);
+  }
+});
+
 test("W1-T14814 a sentence-case bump only lower-cases the verb", () => {
   const original = "build(deps): Bump Package from 3.1.1 to 3.1.2";
   assert.deepEqual(fitDependabotTitle(original, ""), {

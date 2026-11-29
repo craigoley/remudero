@@ -234,15 +234,25 @@ export function fitDependabotTitle(title: string, body: string): DependabotTitle
   if (!needsShortening && !needsLowerCase) return { kind: "fits" };
 
   const prefix = CONVENTIONAL_TITLE_PREFIX_RE.exec(title)?.[0] ?? "";
+  const facts = (t: string) => JSON.stringify(parseDependabotBumpFacts(t, body));
+  const keepsFacts = (t: string) => facts(t) === facts(title) && overallSemverLevel(t, body) === overallSemverLevel(title, body);
   let normalizedTitle = title;
   if (needsLowerCase) {
+    // Every bump grammar this fitter accepts below — a single bump, a group bump, or an action
+    // SHA-pin bump — is lower-case-fittable; anything else keeps its own unfittable reason.
     const subject = title.slice(prefix.length).trimStart();
-    if (!SINGLE_BUMP_RE.test(subject) && !GROUP_BUMP_RE.test(subject)) {
+    if (!SINGLE_BUMP_RE.test(subject) && !GROUP_BUMP_RE.test(subject) && !actionShaPinSummary(subject)) {
       return { kind: "unfittable", reason: "the sentence-case subject is not Dependabot's bump grammar" };
     }
     const verbAt = title.length - subject.length;
-    normalizedTitle = title.slice(0, verbAt) + "bump" + title.slice(verbAt + "bump".length);
-    if (!needsShortening) return { kind: "fitted", title: normalizedTitle };
+    const verb = /^[A-Za-z]+/.exec(subject)![0];
+    normalizedTitle = title.slice(0, verbAt) + verb.toLowerCase() + title.slice(verbAt + verb.length);
+    if (!needsShortening) {
+      if (!keepsFacts(normalizedTitle)) {
+        return { kind: "unfittable", reason: "a fitted title would change the bump facts the lane reads" };
+      }
+      return { kind: "fitted", title: normalizedTitle };
+    }
   }
   const pin = actionShaPinSummary(normalizedTitle);
   if (pin) {
@@ -279,8 +289,7 @@ export function fitDependabotTitle(title: string, body: string): DependabotTitle
   if (overHeaderLimit(fitted)) {
     return { kind: "unfittable", reason: `the dependency and versions alone exceed ${CONVENTIONAL_LIMITS.headerMaxLength} characters` };
   }
-  const facts = (t: string) => JSON.stringify(parseDependabotBumpFacts(t, body));
-  if (facts(fitted) !== facts(title) || overallSemverLevel(fitted, body) !== overallSemverLevel(title, body)) {
+  if (!keepsFacts(fitted)) {
     return { kind: "unfittable", reason: "a fitted title would change the bump facts the lane reads" };
   }
   return { kind: "fitted", title: fitted };
