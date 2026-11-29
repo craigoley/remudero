@@ -184,3 +184,25 @@ test("W1-T14973: an orphan home worktree reports bytes for the tree being kept",
   assert.match(result.stdout, /^SUMMARY class=home-orphan bytes_freed=0 bytes_kept=[1-9]\d* refused=0 /m);
   assert.match(result.stdout, /^SUMMARY class=preserve-retire bytes_freed=0 bytes_kept=[1-9]\d* refused=0 /m);
 });
+
+const stateAllocatedBytes = (path: string) => Number(execFileSync("du", ["-sk", path], { encoding: "utf8" }).split(/\s+/)[0]) * 1024;
+test("W1-T14973: a dry run distinguishes kept state children from reclaimed ones", () => {
+  const fx = fixture();
+  const state = join(fx.root, "state-device");
+  const kept = join(state, "agent-claude");
+  const idle = join(state, "old-cache");
+  mkdirSync(kept, { recursive: true });
+  mkdirSync(idle);
+  writeFileSync(join(kept, "data"), Buffer.alloc(2 * 1024 * 1024, 0x34));
+  writeFileSync(join(idle, "data"), Buffer.alloc(4 * 1024 * 1024, 0x38));
+  age(idle);
+  const result = run(fx, { DRY_RUN: "1", RMD_CLEANUP_ONLY_TMP: "1", RMD_CLEANUP_STATE_DISK: state, RMD_CLEANUP_STATE_PARENTS: state });
+  assert.equal(result.status, 0, result.stderr);
+  const lines = result.stdout.split("\n");
+  const summary = lines.find(line => line.startsWith("SUMMARY class=sweep "));
+  const decision = lines.filter(line => line.startsWith("KEEP ") || line.startsWith("REMOVE ")).join("\n");
+  assert.ok(decision.includes(`KEEP ${kept}: state-disk deny-list`), decision);
+  assert.ok(decision.includes(`REMOVE ${idle}`), decision);
+  assert.match(summary ?? "", new RegExp(`^SUMMARY class=sweep bytes_freed=${stateAllocatedBytes(idle)} bytes_kept=${stateAllocatedBytes(kept)} refused=0 `));
+  assert.equal(existsSync(kept) && existsSync(idle), true);
+});

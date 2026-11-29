@@ -382,6 +382,7 @@ summary_index() {
 summary_decision() {
   case "$1" in
     "KEEP "*)
+      [ "${summary_parent_only:-0}" = 0 ] || return 0
       summary_index "${summary_class:-pass}"
       if [ -n "${summary_path:-}" ] && [[ "$1" == "KEEP $summary_path:"* ]]; then
         SUMMARY_PATHS+=("$summary_path"); SUMMARY_PATH_KEYS+=("$SUMMARY_INDEX")
@@ -1698,7 +1699,8 @@ PARENTS_LOGGED=":"
 keep_parent() {
   case "$PARENTS_LOGGED" in *":$1:"*) return ;; esac
   PARENTS_LOGGED="$PARENTS_LOGGED$1:"
-  log "KEEP $1: workspace parent root"
+  # The parent stays in place while its children supply their own keep or remove totals.
+  summary_parent_only=1 log "KEEP $1: workspace parent root"
 }
 # A keep marker whose first line is `keep-until: YYYY-MM-DD` (or JSON "until") lapses after that UTC date.
 MARKERS_SEEN="|"; TODAY_UTC="$(date -u +%Y-%m-%d)"
@@ -2348,6 +2350,7 @@ sweep_state_parent() {
   if ! state_parent_ok "$parent"; then log "KEEP $parent: $STATE_REASON"; return; fi
   for unit in "$parent"/* "$parent"/.[!.]* "$parent"/..?*; do
     [ -e "$unit" ] || [ -L "$unit" ] || continue
+    summary_path="$unit"
     if state_child_guard "$unit" "$parent"; then sweep_scratch_unit "$unit"; else log "KEEP $unit: $STATE_REASON"; fi
   done
 }
