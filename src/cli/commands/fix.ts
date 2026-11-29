@@ -2632,11 +2632,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     needsDesignNote,
   ].filter(Boolean).join("\n\n") || undefined;
   // W1-T3579: computed ONCE, from the live task this rung was dispatched against — never
-  // recomputed per round (a task's own contract cannot change mid-rung; only a FRESH `runFixRung`
-  // built by the next sweep, after a plan amendment, would ever see a different one). Threaded
-  // into both the pre-strike probe's key and the false-block producer below, so the two can never
-  // disagree about "current".
-  const currentContractRevision = taskContractRevision(opts.task);
+  // recomputed per round and refreshed after a resumed scope amendment proves a newer contract.
+  // Threaded into both the pre-strike probe's key and the false-block producer below, so the two
+  // can never disagree about "current".
+  let currentContractRevision = taskContractRevision(opts.task);
   const currentSemanticRevision = taskSemanticRevision(opts.task);
   let progressReviewInputDigest = opts.progressReviewInputDigest;
   const admitFixTests = !(opts.task.files?.length && opts.task.files.every(isInPlanScope));
@@ -4584,6 +4583,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           throw new Error(`the locally merged task contract does not admit the amendment paths: ${contract.divergence?.reason ?? JSON.stringify(contract.taskDeclaredFiles)}`);
         }
         opts.task = { ...opts.task, files: contract.taskDeclaredFiles, acceptance: contract.criteria };
+        currentContractRevision = taskContractRevision(opts.task);
       } catch (error) {
         let reason = `${String(error)}\n${String((error as { stdout?: unknown }).stdout ?? "")}\n${String((error as { stderr?: unknown }).stderr ?? "")}`;
         // W1-T10787: the conflict is read while the merge is still pending; an unreadable one is a named gap, never evidence.
@@ -4633,6 +4633,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             throw new Error(`the amended task contract on main does not admit the amendment paths: ${contract.divergence?.reason ?? JSON.stringify(declaredFiles)}`);
           }
           opts.task = { ...opts.task, files: declaredFiles, acceptance: contract.criteria };
+          currentContractRevision = taskContractRevision(opts.task);
           admitted = mainSha;
         } catch (proofError) {
           deps.log("fix.scope_amendment", { outcome: "conflict_repair_refused", reason: String(proofError), paths,

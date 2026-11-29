@@ -94,6 +94,10 @@ test("W1-T14819 criterion 2: no further fix round or escalation follows a new-pa
   const rows = [actualRequest];
   let dispatched = 0, escalated = 0, drafted = 0;
   const amended = taskContractRevision({ ...task, files: [...(task.files ?? []), path] });
+  assert.equal(newPathScopeRefusalCandidates([{ ...actualRequest, contract_revision: revision }], () => amended).length, 0,
+    "a refusal recorded against the pre-merge contract is stale once the amendment merges");
+  assert.equal(newPathScopeRefusalCandidates([{ ...actualRequest, contract_revision: amended }], () => amended).length, 1,
+    "a resumed refusal records the validated contract revision that the sweep now holds");
   let current = revision;
   const pr: OpenPrView = { prNumber, prUrl, taskId, headSha: nextHead, checksState: "red", reviewState: "pending",
     unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false, lastActivityAt: new Date(now).toISOString(),
