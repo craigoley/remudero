@@ -2476,15 +2476,31 @@ function validDraftSnapshot(snapshot: InboxDraftSnapshot, scope: InboxCausalScop
 /** Only pending publication lives here. Clean receipts also enter the durable selection index. */
 interface DraftCompletionOutboxEntry { completion: InboxDraftCompletion; adopted: boolean }
 
-export function commitInboxDraftOutcomes(opts: {
+type DraftOutcomeCommitOpts = {
   stateDir: string;
   scope: InboxCausalScope;
   snapshots: InboxDraftSnapshot[];
   outcomes: DraftRungOutcome[];
   lane?: DraftLaneIdentity;
   log: (step: string, extra?: Record<string, unknown>) => void;
-}): void {
-  const registryPath = join(opts.stateDir, "inbox-proposals.json"), draftsPath = join(opts.stateDir, "inbox-drafts.json"),
+};
+
+export function commitInboxDraftOutcomes(opts: DraftOutcomeCommitOpts): void {
+  const commit = draftOutcomeCommit(opts);
+  if (commit) updateProposalRegistry(join(opts.stateDir, "inbox-proposals.json"), commit);
+}
+
+/** 2026-11-29: the daemon draft rung's post-batch commit. The batch's outcomes live only in memory until this lands,
+ *  so a busy registry lock must not drop them after a 2 s synchronous wait: this waits off the event loop for the
+ *  caller's budget, and still throws {@link ProposalRegistryBusyError} when the budget runs out. */
+export async function commitInboxDraftOutcomesAsync(opts: DraftOutcomeCommitOpts & { maxWaitMs: number }): Promise<void> {
+  const commit = draftOutcomeCommit(opts);
+  if (commit) await updateProposalRegistryAsync(join(opts.stateDir, "inbox-proposals.json"), commit, { maxWaitMs: opts.maxWaitMs });
+}
+
+/** The locked half of a draft outcome commit, or `undefined` when there is nothing to commit and no receipt to flush. */
+function draftOutcomeCommit(opts: DraftOutcomeCommitOpts): ((current: Proposal[]) => null) | undefined {
+  const draftsPath = join(opts.stateDir, "inbox-drafts.json"),
     attemptsPath = join(opts.stateDir, "inbox-draft-attempts.json"), outboxPath = join(opts.stateDir, "inbox-draft-completions.json");
   // Strictly parse existing files. A corrupt store is not an empty successful observation.
   const readObject = (path: string): Record<string, unknown> => {
@@ -2495,8 +2511,8 @@ export function commitInboxDraftOutcomes(opts: {
     return value as Record<string, unknown>;
   };
   // Idle recovery must not synchronously scan every shard. Pending receipts are re-read under lock.
-  if (opts.outcomes.length === 0 && Object.keys(readObject(outboxPath)).length === 0) return;
-  updateProposalRegistry(registryPath, current => {
+  if (opts.outcomes.length === 0 && Object.keys(readObject(outboxPath)).length === 0) return undefined;
+  return current => {
     const drafts = readObject(draftsPath) as DraftCache, attempts = opts.lane ? parseDraftAttemptCache(readFileIfExists(attemptsPath)) : {},
       outbox = readObject(outboxPath) as Record<string, DraftCompletionOutboxEntry>;
     const cashResumes = opts.lane ? readDraftCashResumes(opts.stateDir) : undefined;
@@ -2560,7 +2576,7 @@ export function commitInboxDraftOutcomes(opts: {
     }
     flush();
     return null; // The registry is a fresh locked observation, not a stale whole-registry rewrite.
-  });
+  };
 }
 
 /** cc71f2: the draft rung's own bounded self-lint — the first attempt is the ordinary draft, and
