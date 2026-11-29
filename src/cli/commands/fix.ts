@@ -6107,7 +6107,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
 
     let roundPush: FixRungOutcome | "refused" | undefined;
     await selfCheckBeforePush();
-    if (reproduction && evidence.review && expectedHeadShaForPush !== undefined && expectedHeadShaForPush !== priorHeadSha &&
+    if (!renameRefusal && reproduction && evidence.review && expectedHeadShaForPush !== undefined && expectedHeadShaForPush !== priorHeadSha &&
         (expectedHeadShaForPush !== roundStartSha || priorReproduction)) {
       let previousReproduced: ReadonlySet<number> | undefined;
       let previousTurn = fixResult;
@@ -6138,6 +6138,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           const report = workerTranscript(result);
           fixOutcome = anchoredFixOutcome(report) ?? fixOutcome;
           const accepted = fixOutcome === undefined || fixOutcome.kind === "FIXED";
+          renameRefusal = await checkRoundRename(fixHarnessOwnsGit ? undefined : "HEAD");
+          if (renameRefusal) break;
           if (accepted && fixHarnessOwnsGit && fixLeftEdits()) {
             (deps.harnessCommitForShellLessWorker ?? host.harnessCommitForShellLessWorker)({
               harnessOwnsGit: true, commitCount: 0, ...(opts.guardRoundHead ? { priorHeadSha: head, branch: opts.branch } : {}),
@@ -6156,7 +6158,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           break;
         }
       }
-      if (decision.state === "not-reproduced") {
+      if (!renameRefusal && decision.state === "not-reproduced") {
         pendingReproduction = { reviewedHead: priorHeadSha, decision, criteria: reproduction };
         progressRoundReason = "The proof-named tests did not reproduce the review failure and the round made no further reproduction progress.";
         logFixDoneRow(undefined, undefined, undefined, { fix_outcome: "NEEDS_REPRODUCTION",
@@ -6165,12 +6167,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         releaseRoundClaim();
         continue;
       }
-      if (priorReproduction) {
+      if (!renameRefusal && priorReproduction) {
         pendingReproduction = undefined;
         progressRoundReason = undefined;
       }
     }
-    if (expectedHeadShaForPush && fixOutcome?.kind === "FIXED") {
+    if (!renameRefusal && expectedHeadShaForPush && fixOutcome?.kind === "FIXED") {
       workerProofResults = await runWorkerAcceptanceProofs({ worktreePath: opts.worktreePath,
         headSha: expectedHeadShaForPush, criteria: unmet }, opts.workerProofIo);
     }

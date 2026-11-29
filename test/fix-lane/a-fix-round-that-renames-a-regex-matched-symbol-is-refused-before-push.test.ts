@@ -232,7 +232,8 @@ function review(headSha: string, met: boolean): ReviewVerdict & { headSha: strin
     criteria: [{ claim: "the call sites still count", proof: "grep: fixture", met, reason: "census", proof_exec: "not_executable" }] };
 }
 
-async function fixRung(t: TestContext, kind: RoundKind, source = { before: BEFORE, after: AFTER }) {
+async function fixRung(t: TestContext, kind: RoundKind,
+  source: { before: string; after: string; reproduction?: boolean } = { before: BEFORE, after: AFTER }) {
   const branch = `run-${TASK}-1`;
   const repo = gitRepo({ scope: t, branch, kind: "rename-dodge" });
   const put = (path: string, text: string) => writeFileSync(join(repo.dir, path), text);
@@ -241,8 +242,22 @@ async function fixRung(t: TestContext, kind: RoundKind, source = { before: BEFOR
   put(SOURCE, source.before);
   put(READER, REGEX_READER);
   repo.git("add", "--", SOURCE, READER);
+  const reproductionPath = "test/reproduction.test.ts";
+  if (source.reproduction) {
+    put(reproductionPath, "import { test } from 'node:test'; test('the census caller runs', () => {});\n");
+    repo.git("add", "--", reproductionPath);
+  }
   repo.git("commit", "-m", "seed the reader and its call sites");
   const base = repo.git("rev-parse", "HEAD");
+  const initialReview = review(base, false);
+  if (source.reproduction) {
+    repo.git("update-ref", "refs/remotes/origin/main", base);
+    initialReview.criteria = [{
+      claim: "the census caller runs", proof: `unit test: ${reproductionPath}`, met: false,
+      reason: "proof executed and passed; reviewer judged it non-responsive (semantic downgrade)",
+      proof_exec: "executed_pass",
+    }];
+  }
   const rows: Row[] = [];
   const prompts: string[] = [];
   const pushes: string[] = [];
@@ -272,14 +287,18 @@ async function fixRung(t: TestContext, kind: RoundKind, source = { before: BEFOR
     prUrl: "https://github.com/craigoley/remudero/pull/21071", branch, worktreePath: repo.dir,
     initialSessionId: "initial", mount: MOUNT, settingsFile: join(repo.dir, "settings.json"),
     config: { root: repo.dir, workerProviders: { harnessCommitsFix: kind.startsWith("harness") || kind === "genuine" } } as Config,
-    budgetUsd: 10, strikeCap: 2, initialReview: review(base, false),
+    budgetUsd: 10, strikeCap: 2, initialReview,
     reviewBase: { owner: "craigoley", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: MOUNT },
+    ...(source.reproduction ? { workerProofIo: {
+      readTree: async () => ({ head: repo.git("rev-parse", "HEAD"), dirty: !!repo.git("status", "--porcelain", "--untracked-files=no") }),
+      spawn: async () => "proof passed on the reviewed version",
+    } } : {}),
     deps: {
       ...generator,
       spawn: async (args: SpawnWorkerArgs) => {
         prompts.push(String(args.prompt));
         if (prompts.length === 1) {
-          put(SOURCE, source.after);
+          put(SOURCE, source.reproduction ? source.before.replace("() {}", "() { return 1; }") : source.after);
           if (kind === "genuine") put(READER, REGEX_READER.replace(OLD, NEXT));
           if (kind.startsWith("worker")) {
             repo.git("add", "--", SOURCE);
@@ -288,6 +307,12 @@ async function fixRung(t: TestContext, kind: RoundKind, source = { before: BEFOR
           if (kind === "worker-dirty-reader") put(READER, REGEX_READER.replace(OLD, NEXT));
         } else if (kind === "worker-dirty-reader") {
           put(READER, REGEX_READER);
+        } else if (source.reproduction && prompts.length === 2) {
+          put(SOURCE, source.after);
+          if (kind === "worker") {
+            repo.git("add", "--", SOURCE);
+            repo.git("commit", "-m", "fix(review): rename the census caller");
+          }
         }
         const needsDesign = prompts.length === 1 ? NEEDS_DESIGN_REPORTS[kind] : undefined;
         return {
@@ -316,6 +341,7 @@ async function fixRung(t: TestContext, kind: RoundKind, source = { before: BEFOR
       ) => harnessCommitForShellLessWorker(input, {
         commit: () => {
           repo.git("add", "--", SOURCE, READER);
+          if (!repo.git("diff", "--cached", "--name-only", "--", SOURCE, READER)) return { committed: false, undeclared: [] };
           repo.git("commit", "-m", "fix(review): repair the census");
           const sha = repo.git("rev-parse", "HEAD");
           harnessCommits.push(sha);
@@ -359,6 +385,21 @@ test("W1-T15207 criterion 4: both commit ownership modes refuse the dodge and te
   assert.equal(genuine.harnessCommits.length, 1);
   assert.deepEqual(genuine.pushes, genuine.harnessCommits);
   assert.equal(genuine.rows.some((row) => row.step === "fix.commit_refused"), false);
+});
+
+test("W1-T15207 criterion 4: a reproduction follow-up cannot commit or push a census rename", async (t) => {
+  const expected = `census-rename-dodge: ${OLD} → ${NEXT} leaves an unchanged reader at ${READER}:2`;
+  for (const kind of ["harness", "worker"] as const) {
+    await t.test(kind, async (subtest) => {
+      const run = await fixRung(subtest, kind, { before: BEFORE, after: AFTER, reproduction: true });
+      assert.equal(run.rows.find(({ step }) => step === "fix.reproduction_check")?.state, "not-reproduced");
+      assert.match(run.prompts[1]!, /reproduce/i);
+      assert.deepEqual(run.pushes, []);
+      assert.equal(run.harnessCommits.length, kind === "harness" ? 1 : 0);
+      assert.equal(run.rows.find(({ step }) => step === "fix.commit_refused")?.reason, expected);
+      assert.ok(run.prompts[2]?.includes(expected));
+    });
+  }
 });
 
 test("W1-T15207 criterion 4: a rename after numeric division is refused by both commit paths", async (t) => {
