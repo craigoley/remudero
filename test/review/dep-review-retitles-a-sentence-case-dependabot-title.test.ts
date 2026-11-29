@@ -43,6 +43,29 @@ test("W1-T14814 a sentence-case bump only lower-cases the verb", () => {
   });
 });
 
+test("W1-T14814 a lower-case title within the limit still fits", () => {
+  // The class: every title that already passes both subject-case and header-max-length is left
+  // alone — single bumps, group bumps, mixed case past the verb, a header exactly at the limit,
+  // and a title that is not Dependabot's grammar at all.
+  const atLimit = "chore(deps): bump lodash from 4.17.20 to 4.17.21 in /".padEnd(100, "a");
+  assert.equal(atLimit.length, 100);
+  assert.equal(overHeaderLimit(atLimit), false);
+  for (const title of [
+    "chore(deps): bump lodash from 4.17.20 to 4.17.21",
+    "chore(deps): bump the npm-minor-and-patch group with 3 updates",
+    "build(deps): bump @scope/KeepCase from 1.2.3 to 1.2.4",
+    atLimit,
+    "chore(deps): update the lockfile",
+  ]) {
+    assert.deepEqual(fitDependabotTitle(title, ""), { kind: "fits" }, title);
+  }
+  // Discrimination: the same group title with its verb sentence-cased does NOT fit unchanged.
+  assert.notDeepEqual(
+    fitDependabotTitle("chore(deps): Bump the npm-minor-and-patch group with 3 updates", ""),
+    { kind: "fits" },
+  );
+});
+
 test("W1-T14814 an unrelated sentence-case title cannot be fitted", () => {
   assert.deepEqual(fitDependabotTitle("chore(deps): Update the lockfile", ""), {
     kind: "unfittable",
