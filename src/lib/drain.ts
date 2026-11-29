@@ -2352,7 +2352,7 @@ function readPassGovernor<T>(
   }
 }
 
-function wipOnlyHold(result: QueueGovernorResult | undefined): result is QueueGovernorResult {
+export function wipOnlyHold(result: QueueGovernorResult | undefined): result is QueueGovernorResult {
   return result?.deferred === true && result.tier === "growing" &&
     result.pressureHeld === false && result.measuredBound !== 0;
 }

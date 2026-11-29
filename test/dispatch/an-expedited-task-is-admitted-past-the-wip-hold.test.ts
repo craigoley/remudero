@@ -18,16 +18,16 @@ const growing = checkQueueGovernor(3, policy);
 const prUrl = "https://github.com/o/r/pull/10";
 const step = "dispatch.expedite_past_wip";
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, tasks: readonly { id: string; priority: number; expedite?: string; depends_on?: string[] }[] = [
+  { id: "ORDINARY", priority: 1 },
+  { id: "NOT_READY", priority: 2, expedite: "waiting for ordinary work", depends_on: ["ORDINARY"] },
+  { id: "LATER", priority: 20, expedite: "operator request" },
+  { id: "FIRST", priority: 10, expedite: "fleet repair" },
+]) {
   const dir = makeTempDir("expedite-wip");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "tasks.yaml");
-  writeFileSync(file, JSON.stringify([
-    { id: "ORDINARY", priority: 1 },
-    { id: "NOT_READY", priority: 2, expedite: "waiting for ordinary work", depends_on: ["ORDINARY"] },
-    { id: "LATER", priority: 20, expedite: "operator request" },
-    { id: "FIRST", priority: 10, expedite: "fleet repair" },
-  ].map((task) => ({
+  writeFileSync(file, JSON.stringify(tasks.map((task) => ({
     title: task.id, repo: "remudero", type: "implement", files: [`src/${task.id}.ts`], status: "queued", ...task,
   }))));
   const plan = loadPlan(file);
@@ -238,6 +238,87 @@ test("W1-T15171 criterion 1: the core daemon loop admits one expedited task past
   assert.equal(rows.length, 1);
   assert.equal(rows[0]!.task_id, "FIRST");
   assert.equal((rows[0]!.governor as Record<string, unknown>).tier, "growing");
+});
+
+async function runCoreRefill(t: TestContext, scenario: "one-lane" | "two-lanes" | "pressure-after-selection") {
+  const ledger = expediteHistory(t);
+  const twoLanes = scenario === "two-lanes";
+  const { plan } = fixture(t, [
+    { id: "FINISHED", priority: 1 },
+    { id: "SIBLING", priority: 2 },
+    { id: "EXPEDITED", priority: 3, expedite: "operator request", depends_on: ["FINISHED"] },
+    ...(twoLanes ? [
+      { id: "ALSO_FINISHED", priority: 4 },
+      { id: "LATER", priority: 5, expedite: "operator request", depends_on: ["FINISHED"] },
+    ] : []),
+  ]);
+  let finishSibling!: () => void;
+  const sibling = new Promise<RunResult>((resolve) => { finishSibling = () => resolve(result("SIBLING")); });
+  let finishExpedited!: () => void;
+  const expedited = new Promise<RunResult>((resolve) => { finishExpedited = () => resolve(result("EXPEDITED", prUrl)); });
+  const starts: string[] = [];
+  const merged = new Set<string>();
+  let siblingReleased = false;
+  let pressureRaised = false;
+  const startsDuringSibling: string[] = [];
+  const pressured = checkQueueGovernor(3, policy, { pressure: { availableMib: 0, floorMib: policy.memoryFloorMib } });
+  const releaseWorkers = () => {
+    siblingReleased = true;
+    finishSibling();
+    finishExpedited();
+  };
+  const deps: DaemonDeps = {
+    ...hostIndependentDaemonDeps(),
+    refreshMerged: () => (id) => merged.has(id),
+    checkQueueGovernor: () => pressureRaised ? pressured : merged.has("FINISHED") ? growing : undefined,
+    openPrCount: () => merged.has("FINISHED") ? growing.observedOpenCount : 0,
+    readExpeditePastWipHistory: expeditePastWipHistoryReader(ledger.ledgerPath),
+    log: (name, fields) => {
+      ledger.log(name, fields);
+      if (scenario === "pressure-after-selection" && name === "dispatch.selection_timing" &&
+          fields?.site === "lane-refill" && Number(fields.candidates_examined) > 0) pressureRaised = true;
+      if (merged.has("FINISHED") && (name === "dispatch.lane_parked" || name === "dispatch.lane_refill_held")) releaseWorkers();
+    },
+    runOne: async (id, opts) => {
+      starts.push(id);
+      opts?.onRunCreated?.(`${id}-run`);
+      if (id === "SIBLING") return sibling;
+      if (id === "FINISHED" || id === "ALSO_FINISHED") merged.add(id);
+      if (id === "EXPEDITED" || id === "LATER") {
+        if (starts.includes("SIBLING") && !siblingReleased) startsDuringSibling.push(id);
+        if (id === "EXPEDITED" && twoLanes) return expedited;
+        releaseWorkers();
+      }
+      return result(id);
+    },
+    checkStop: () => siblingReleased ? "test done" : undefined,
+    sleep: async () => {},
+  };
+  await runDaemon(plan, deps, { laneCount: twoLanes ? 3 : 2, wipLimit: growing.wipLimit });
+  const admitted = ledger.admissions().map((row) => [row.task_id, (row.governor as Record<string, unknown>).tier]);
+  return { starts, startsDuringSibling, admitted, pressureRaised, ledgerPath: ledger.ledgerPath };
+}
+
+test("W1-T15171 criterion 1: a core-daemon refill admits an expedite while its sibling still builds", { timeout: 15_000 }, async (t) => {
+  const refill = await runCoreRefill(t, "one-lane");
+  assert.deepEqual(refill.startsDuringSibling, ["EXPEDITED"], `starts: ${refill.starts.join(", ")}`);
+  assert.deepEqual(refill.admitted, [["EXPEDITED", "growing"]]);
+});
+
+test("W1-T15171 criterion 2: concurrent core-daemon refills admit only one expedited build", { timeout: 15_000 }, async (t) => {
+  const refill = await runCoreRefill(t, "two-lanes");
+  assert.ok(refill.starts.includes("ALSO_FINISHED"), "two lanes freed while a third remained active");
+  assert.deepEqual(refill.startsDuringSibling, ["EXPEDITED"]);
+  assert.deepEqual(refill.admitted, [["EXPEDITED", "growing"]]);
+  assert.equal(refill.starts.includes("LATER"), false);
+});
+
+test("W1-T15171 criterion 3: a pressure hold arriving after refill selection still refuses the expedite", { timeout: 15_000 }, async (t) => {
+  const refill = await runCoreRefill(t, "pressure-after-selection");
+  assert.equal(refill.pressureRaised, true, "the expedited refill reached selection before pressure rose");
+  assert.equal(refill.starts.includes("EXPEDITED"), false);
+  assert.deepEqual(refill.admitted, []);
+  assert.ok(readLedgerLines(refill.ledgerPath).some((row) => row.step === "dispatch.lane_refill_held" && row.reason === "governor: queue"));
 });
 
 test("W1-T15171 criterion 2: a restarted core daemon holds while the admitted build's PR is open", async (t) => {

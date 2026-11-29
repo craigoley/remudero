@@ -101,6 +101,7 @@ import {
   declaredExpediteReason,
   logExpeditePastWip,
   logExpeditePastWipSettled,
+  wipOnlyHold,
 } from "./drain.js";
 import { queueJudgeAvailability } from "./queue-judge-gardener.js";
 import { preDispatchContractRevision } from "./dispatch-repair.js";
@@ -9897,6 +9898,7 @@ export async function runDaemon(
     let deferredVerdict: DispatchGovernorVerdict | undefined;
     // W1-T15171: the one expedited start this tick admitted past the WIP hold, and the hold it passed.
     let expeditePastWip: { task: Task; governor: QueueGovernorResult } | undefined;
+    let expediteLaunchCount = 0;
     for (const t of dispatchSet) {
       if (hasChildTask(t.id)) { admitted.push(t); continue; }
       // W1-T15171: a fresh reading, as drain.ts takes it, so a pressure hold arriving since the tick gate still refuses.
@@ -9974,7 +9976,7 @@ export async function runDaemon(
     type LaneGrow = { target: number; inFlight: number };
     const refillAdmissions = new WeakMap<Task, {
       snapshot: { plan: Plan; isMerged: MergedSet }; finishedTaskId: string | null;
-      eligible: Task[]; context: DispatchValueContext | undefined; grow?: LaneGrow;
+      eligible: Task[]; context: DispatchValueContext | undefined; grow?: LaneGrow; expediteLaunchCount?: number;
     }>();
     // A promised handoff owns only its proposal, never an attempt or active-worker slot.
     // Other freed lanes must not choose its ID/scope before the pool accepts it.
@@ -10086,8 +10088,10 @@ export async function runDaemon(
       growHeldFor.set(lane, reason);
       return undefined;
     };
-    const decideRefill = (lane: number, finished: Task | undefined, grow?: LaneGrow): Task | undefined | Promise<Task | undefined> => {
-      const timing = dispatchSelectionTiming("lane-refill", selectionTimingClock, timingSink);
+    type RefillExpediteCheck = { allowed: boolean; launchCount: number; timing: ReturnType<typeof dispatchSelectionTiming> };
+    const decideRefill = (lane: number, finished: Task | undefined, grow?: LaneGrow,
+      expediteCheck?: RefillExpediteCheck): Task | undefined | Promise<Task | undefined> => {
+      const timing = expediteCheck?.timing ?? dispatchSelectionTiming("lane-refill", selectionTimingClock, timingSink);
       const phaseAgeMs = daemonClock.now() - dispatchPhaseStartedAtMs;
       const phaseBound = !refillClosed && phaseBoundHolds() ? "phase bound" : undefined;
       // With no history no sibling can ever read slow, so parking could only end as a hold: hold now (W1-T5761).
@@ -10101,8 +10105,20 @@ export async function runDaemon(
         return new Promise<Task | undefined>((wake) => parkedLanes.push({ lane, finished: finished!, wake }));
       }
       const apiWindow = daemonClock.now() < apiWindowHeldUntilMs ? "blocked_transient" : undefined;
-      const governed = refillClosed || phaseBound || apiWindow ? undefined :
+      let governed = refillClosed || phaseBound || apiWindow ? undefined :
         timing.probe("checkDispatchGovernors", () => checkDispatchGovernors(deps, dailyCostCeilingUsd));
+      const wip = governed?.kind === "queue" && wipOnlyHold(governed.result) ? governed.result : undefined;
+      if (wip && expediteCheck === undefined && deps.readExpeditePastWipHistory) {
+        const launchCount = expediteLaunchCount;
+        return timing.probe("canExpeditePastWip", () => canExpeditePastWip(wip, plan, expediteDeps))
+          .then((allowed) => decideRefill(lane, finished, grow, { allowed, launchCount, timing }));
+      }
+      const expediteRefill = wip !== undefined && expediteCheck?.allowed === true &&
+        expediteCheck.launchCount === expediteLaunchCount ? expediteCheck : undefined;
+      if (expediteRefill) {
+        governed = timing.probe("checkDispatchGovernors", () =>
+          checkDispatchGovernors({ ...deps, checkQueueGovernor: () => undefined }, dailyCostCeilingUsd));
+      }
       const memoryPressure = governed?.kind === "queue" && governed.result.measuredBound === 0
         ? governed.result.pressure : undefined;
       const governorReason = memoryPressure
@@ -10156,7 +10172,7 @@ export async function runDaemon(
           let openPrCount: number | undefined;
           try { openPrCount = timing.probe("openPrCount", () => deps.openPrCount?.()); } catch (e) { boardUnreadable = true; throw e; }
           const queueAdmission = timing.probe("readQueueAdmission", () => deps.readQueueAdmission?.());
-          const budget = laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount, queueAdmission });
+          const budget = expediteRefill ? laneCount : laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount, queueAdmission });
           const runBranchState = runBranchStateFrom(
             runBranchListing, timing.probe("readRunBranchEvidence", readRunBranchEvidence), resumableHandoffs,
             lazyClosedUnmerged(closedRows === undefined ? undefined : () => closedRows),
@@ -10164,6 +10180,7 @@ export async function runDaemon(
           const limit = budget > inFlightTasks.size ? laneCount : 0;
           const pass = timing.selectionInputs(snapshot.plan, snapshot.isMerged, limit, {
             ...dispatchOpts,
+            ...(expediteRefill ? { expeditesOnly: true } : {}),
             ...runBranchDispatchOpts(runBranchState, planOnlyReceiptsThisTick, log, reportedRunBranchReleases),
             readLiveState: liveStateLogged(live),
             dispatchValueContext: timing.probe("buildDispatchValueContext", () => deps.buildDispatchValueContext?.(snapshot.plan, snapshot.isMerged)),
@@ -10258,7 +10275,8 @@ export async function runDaemon(
           // attempt/snapshot/overlap slot is committed here. Give concurrent decisions distinct keys.
           const candidate = { ...next };
           refillAdmissions.set(candidate, { snapshot: nextSnapshot!, finishedTaskId: finished?.id ?? null,
-            eligible: refillEligible, context: refillContext, ...(grow ? { grow } : {}) });
+            eligible: refillEligible, context: refillContext, ...(grow ? { grow } : {}),
+            ...(expediteRefill ? { expediteLaunchCount: expediteRefill.launchCount } : {}) });
           refillProposals.add(candidate);
           return candidate;
         };
@@ -10373,11 +10391,23 @@ export async function runDaemon(
     const stopTicker = startInFlightTicker(deps, pollIntervalMs, log, "dispatch", diskHeadroomLatch, sweepRetrigger, headroomSampler).stop;
     const admitAtStart = (task: Task, lane: number, isRefill: boolean): boolean => {
       const refill = isRefill ? refillAdmissions.get(task) : undefined;
+      let refillGovernor: QueueGovernorResult | undefined;
       if (isRefill) {
         refillProposals.delete(task);
+        // Re-read the governor after asynchronous selection. The launch count rejects any
+        // proposal whose ledger read preceded another expedited launch in this pool.
+        let expeditedHold: string | undefined;
+        if (refill?.expediteLaunchCount !== undefined) {
+          let governor = checkDispatchGovernors(deps, dailyCostCeilingUsd);
+          if (governor?.kind === "queue" && wipOnlyHold(governor.result) && refill.expediteLaunchCount === expediteLaunchCount) {
+            refillGovernor = governor.result;
+            governor = checkDispatchGovernors({ ...deps, checkQueueGovernor: () => undefined }, dailyCostCeilingUsd);
+          }
+          if (governor) expeditedHold = `governor: ${governor.kind}`;
+        }
         // Concurrent proposals cannot spend the same task, overlap, max or WIP slot at handoff.
         // A throwing reader/logger is a pool fault, not a success-shaped refusal.
-        const budget = laneDispatchBudget({
+        const budget = refillGovernor ? laneCount : laneDispatchBudget({
           laneCount, wipLimit: opts.wipLimit, openPrCount: deps.openPrCount?.(), queueAdmission: deps.readQueueAdmission?.(),
         });
         const reason = refillClosed ??
@@ -10386,6 +10416,7 @@ export async function runDaemon(
           (!refill ? "missing refill snapshot" : undefined) ??
           (passIds.has(task.id) ? "already dispatched this phase" : undefined) ??
           (opts.max !== undefined && attempted.length >= opts.max ? "max reached" : undefined) ??
+          expeditedHold ??
           (budget <= inFlightTasks.size ? "lane budget" : undefined) ??
           (enforcedLaneTarget(inFlightTasks.size, deps.readQueueAdmission?.()?.wipLimit) <= inFlightTasks.size ? "lane target" : undefined) ??
           // W1-T13695: a grow never starts past the target read at its tick.
@@ -10439,6 +10470,7 @@ export async function runDaemon(
         return false;
       }
       preparedStartTimes.set(task.id, startedAtMs);
+      if (refillGovernor) expeditePastWip = { task, governor: refillGovernor };
       return true;
     };
     const onStarted = (task: Task, lane: number, isRefill: boolean): void => {
@@ -10515,6 +10547,7 @@ export async function runDaemon(
       // rejected, so a run refused before run.start or lost after it releases the admission; an open PR stays tracked.
       const expedited = expeditePastWip?.task.id === id ? expeditePastWip : undefined;
       if (expedited) {
+        expediteLaunchCount++;
         logExpeditePastWip(expediteDeps.log, task, expedited.governor);
         expeditePastWip = undefined;
       }
