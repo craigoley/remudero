@@ -12,6 +12,7 @@ import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFi
 import { assessRefreshClearance, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
 import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead } from "../../lib/fix-round-base.js";
+import { typecheckPartialRepair, type PartialRepairTypecheck } from "../../lib/merge-probe.js";
 import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
 import { readFixScopeHistory } from "../../lib/fix-scope-history.js";
 import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFields, fixRungInputsUnchanged, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, requeuedCheckKeysFromLedger, type JobRequeueOutcome } from "../../lib/sweep.js";
@@ -1842,7 +1843,7 @@ const isWorkflowPath = (path: string): boolean => path.startsWith(".github/workf
 async function commitPartialScopeRepair(
   worktree: string, base: string, expectedBranch: string | undefined, scopePaths: readonly string[],
   commit: (branch: string) => string | undefined,
-): Promise<{ head?: string; blocked: string[] } | undefined> {
+): Promise<{ head?: string; blocked: string[]; typecheck?: PartialRepairTypecheck } | undefined> {
   const git = (args: string[]) => hostWorktreeGitAsync(worktree, args, {
     maxBuffer: 1 << 26, env: { GIT_OPTIONAL_LOCKS: "0", GIT_LITERAL_PATHSPECS: "1" },
   });
@@ -1874,17 +1875,23 @@ async function commitPartialScopeRepair(
         const added = commandVerbsAddedByDiff(await git(["show", `${base}:${registry}`]), await git(["show", `${candidate}:${registry}`]));
         if (added?.length !== 0) blocked.push(registry);
       }
-      let head = candidate;
+      let tree = (await git(["rev-parse", `${candidate}^{tree}`])).trim();
       if (blocked.length > 0) {
         await git(["restore", "--source", base, "--staged", "--", ...blocked]);
-        const tree = (await git(["write-tree"])).trim();
+        tree = (await git(["write-tree"])).trim();
         if (tree === (await git(["rev-parse", `${base}^{tree}`])).trim()) return { blocked };
+      }
+      // The harness can already have left the refused files out of its candidate.
+      const typecheck = await typecheckPartialRepair(worktree, tree);
+      if (typecheck.outcome === "fails") return { blocked: [...new Set([...blocked, ...scopePaths])].sort(), typecheck };
+      let head = candidate;
+      if (blocked.length > 0) {
         const message = (await git(["show", "-s", "--format=%B", candidate])).trimEnd();
         head = (await git(["commit-tree", tree, "-p", base, "-m", message])).trim();
       }
       await git(["update-ref", branch, head, base]);
       installed = true;
-      return { head, blocked };
+      return { head, blocked, typecheck };
     } finally {
       try {
         if (!installed) await copyFile(savedIndex, index);
@@ -5801,6 +5808,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             return harnessCommittedSha;
           });
           if (repair) heldPaths = repair.blocked.filter((path) => !paths.includes(path)).sort();
+          if (repair?.typecheck?.outcome === "fails") {
+            deps.log("fix.partial_repair_refused", { round_id: roundId, head_sha: priorHeadSha, pr_number: prNumber,
+              blocked_paths: repair.blocked, typecheck_output: repair.typecheck.text });
+          } else if (repair?.typecheck?.outcome === "skipped") {
+            deps.log("fix.scope_amendment", { outcome: "partial-repair-typecheck-skipped", round_id: roundId,
+              head_sha: priorHeadSha, pr_number: prNumber, paths: repair.blocked, reason: repair.typecheck.reason });
+          }
           partialHead = repair?.head;
           if (partialHead === undefined) return undefined;
           expectedHeadShaForPush = partialHead;
