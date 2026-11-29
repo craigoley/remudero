@@ -2352,9 +2352,17 @@ function readPassGovernor<T>(
   }
 }
 
-function wipOnlyHold(result: QueueGovernorResult | undefined): result is QueueGovernorResult {
+export function wipOnlyHold(result: QueueGovernorResult | undefined): result is QueueGovernorResult {
   return result?.deferred === true && result.tier === "growing" &&
     result.pressureHeld === false && result.measuredBound !== 0;
+}
+
+/** W1-T15171: the synchronous half of {@link canExpeditePastWip}: whether the ledger is worth reading at all. */
+export function mayExpeditePastWip(
+  result: QueueGovernorResult | undefined, plan: Plan, deps: Pick<DrainDeps, "readExpeditePastWipHistory" | "log">,
+): boolean {
+  return wipOnlyHold(result) && deps.readExpeditePastWipHistory !== undefined && deps.log !== undefined &&
+    plan.tasks.some((task) => declaredExpediteReason(task) !== "");
 }
 
 /** W1-T15171: a WIP-only hold (never a pressure hold), a declared expedite in the plan, and no admitted build still in
@@ -2362,10 +2370,9 @@ function wipOnlyHold(result: QueueGovernorResult | undefined): result is QueueGo
 export async function canExpeditePastWip(
   result: QueueGovernorResult | undefined, plan: Plan, deps: Pick<DrainDeps, "readExpeditePastWipHistory" | "log">,
 ): Promise<boolean> {
-  if (!wipOnlyHold(result) || !deps.readExpeditePastWipHistory || !deps.log ||
-    !plan.tasks.some((task) => declaredExpediteReason(task) !== "")) return false;
+  if (!mayExpeditePastWip(result, plan, deps)) return false;
   try {
-    return !expeditePastWipInFlight(await deps.readExpeditePastWipHistory());
+    return !expeditePastWipInFlight(await deps.readExpeditePastWipHistory!());
   } catch (e) {
     deps.log("drain.queue_governor.unreadable", { source: "expedite history", error: String(e) });
     return false;

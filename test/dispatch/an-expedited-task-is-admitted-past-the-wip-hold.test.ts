@@ -5,7 +5,8 @@ import { test, type TestContext } from "node:test";
 import { runDrain, type DrainDeps } from "#src/lib/drain.js";
 import { loadPlan } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
-import { checkQueueGovernor, DEFAULT_SWEEP_POLICY, expeditePastWipHistoryReader, logQueueGovernorDeferral } from "#src/lib/sweep.js";
+import { checkQueueGovernor, DEFAULT_SWEEP_POLICY, expeditePastWipHistoryReader, logQueueGovernorDeferral,
+  queueGovernorDeferralFields, type QueueGovernorResult } from "#src/lib/sweep.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
 import { readLedgerLines } from "#src/lib/status.js";
@@ -356,4 +357,98 @@ test("W1-T15171 criterion 2: a restarted daemon settles the admitted build it ad
   const later = adopted.dispatched.includes("LATER") ? adopted.dispatched
     : (await coreDaemon(t, ledger.ledgerPath, ledger.log, growing, 3, (id) => result(id), firstHeld)).dispatched;
   assert.ok(later.includes("LATER"), JSON.stringify(later));
+});
+
+// ── W1-T15171 review at src/lib/daemon.ts:10105: the lane refill read the ordinary governor check, so a lane freed under
+// a growing WIP hold while a sibling built parked on "governor: queue" until the whole pool drained. Three lanes start
+// A, B and C with the queue open; the hold then grows, and A's merge makes FIRST and SECOND (both expedited) ready. ────
+
+/** A three-lane core daemon whose queue governor reads `hold` once every first-wave lane has started. */
+async function refillUnderHold(t: TestContext, hold: QueueGovernorResult) {
+  const dir = makeTempDir("expedite-refill");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "tasks.yaml");
+  writeFileSync(file, JSON.stringify([
+    { id: "A", priority: 1 }, { id: "B", priority: 2 }, { id: "C", priority: 3 },
+    { id: "FIRST", priority: 10, expedite: "fleet repair", depends_on: ["A"] },
+    { id: "SECOND", priority: 20, expedite: "operator request", depends_on: ["A"] },
+  ].map((task) => ({ title: task.id, repo: "remudero", type: "implement", files: [`src/${task.id}.ts`], status: "queued", ...task }))));
+  const ledger = expediteHistory(t);
+  const merged = new Set<string>();
+  const settled = new Set<string>();
+  const dispatched: string[] = [];
+  const laneHolds: Record<string, unknown>[] = [];
+  const gates = new Map<string, () => void>();
+  const waits = new Map(["B", "C", "FIRST", "SECOND"].map((id) => [id, new Promise<void>((open) => gates.set(id, open))]));
+  const release = (id: string) => gates.get(id)!();
+  let holding = false;
+  let stopped = false;
+  let siblingsBusyAtFirst: boolean | undefined;
+  let sleeps = 0;
+  const deps: DaemonDeps = {
+    ...hostIndependentDaemonDeps(),
+    refreshMerged: () => (id) => merged.has(id),
+    checkQueueGovernor: () => (holding ? hold : undefined),
+    openPrCount: () => (holding ? 3 : 0),
+    readExpeditePastWipHistory: expeditePastWipHistoryReader(ledger.ledgerPath),
+    log: (name, fields = {}) => {
+      ledger.log(name, fields);
+      // The first hold of A's or B's freed lane ends the test: every gated lane is released and the loop stops.
+      if ((name === "dispatch.lane_parked" || name === "dispatch.lane_refill_held") &&
+        (fields.finished_task === "A" || fields.finished_task === "B")) {
+        laneHolds.push({ step: name, ...fields });
+        stopped = true;
+        for (const id of gates.keys()) release(id);
+      }
+    },
+    runOne: async (id, opts) => {
+      dispatched.push(id);
+      opts?.onRunCreated?.(`${id}-run`);
+      if (["A", "B", "C"].every((sibling) => dispatched.includes(sibling))) holding = true;
+      if (id === "A") { merged.add("A"); return result(id); }
+      if (id === "FIRST") {
+        siblingsBusyAtFirst = !settled.has("B") && !settled.has("C");
+        // B's lane frees while the admitted FIRST still builds: the in-flight guard must hold it.
+        release("B");
+      }
+      await waits.get(id);
+      settled.add(id);
+      return result(id);
+    },
+    checkStop: () => (stopped || sleeps >= 3 ? "test done" : undefined),
+    sleep: async () => { sleeps++; },
+  };
+  await runDaemon(loadPlan(file), deps, { laneCount: 3, wipLimit: 3 });
+  return { ledger, dispatched, laneHolds, siblingsBusyAtFirst };
+}
+
+test("W1-T15171 criterion 1: a lane freed under a growing WIP hold admits one expedite while its siblings still build", async (t) => {
+  assert.equal(growing.tier, "growing");
+  assert.equal(growing.pressureHeld, false);
+  const { ledger, dispatched, laneHolds, siblingsBusyAtFirst } = await refillUnderHold(t, growing);
+  assert.deepEqual(dispatched.slice(0, 4), ["A", "B", "C", "FIRST"], JSON.stringify(dispatched));
+  assert.equal(siblingsBusyAtFirst, true, "FIRST was admitted by the refill, not after the pool drained");
+  const rows = readLedgerLines(ledger.ledgerPath);
+  assert.ok(rows.some((row) => row.step === "dispatch.lane_refilled" && row.finished_task === "A" && row.next_task === "FIRST"),
+    "A's own lane took FIRST");
+  const admissions = ledger.admissions();
+  assert.equal(admissions.length, 1);
+  assert.equal(admissions[0]!.task_id, "FIRST");
+  assert.deepEqual(admissions[0]!.governor, JSON.parse(JSON.stringify(queueGovernorDeferralFields(growing))));
+  // The in-flight guard: B's lane freed while FIRST built, so SECOND waits and B's lane is held by the WIP governor.
+  assert.equal(dispatched.includes("SECOND"), false);
+  assert.deepEqual([laneHolds[0]?.finished_task, laneHolds[0]?.reason], ["B", "governor: queue"], JSON.stringify(laneHolds));
+});
+
+test("W1-T15171 criterion 3: a lane freed under a pressure-held queue admits no expedite", async (t) => {
+  const pressured = checkQueueGovernor(3, policy, {
+    pressure: { availableMib: policy.memoryFloorMib, floorMib: policy.memoryFloorMib },
+    adaptiveBound: policy.wipLimit,
+  });
+  assert.equal(pressured.pressureHeld, true);
+  const { ledger, dispatched, laneHolds } = await refillUnderHold(t, pressured);
+  assert.deepEqual(dispatched, ["A", "B", "C"]);
+  assert.equal(ledger.admissions().length, 0);
+  assert.equal(laneHolds[0]?.finished_task, "A", JSON.stringify(laneHolds));
+  assert.match(String(laneHolds[0]!.reason), /^governor: /);
 });
