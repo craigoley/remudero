@@ -10281,7 +10281,6 @@ export async function runDaemon(
           // sibling builds, and decided again on the next tick; with none in flight, held on the governor.
           if (!review && expediteSelecting && !next) {
             reason = "governor: queue";
-            offered = undefined;
             heldForRestart = false;
             if (inFlightTasks.size > 0) {
               timing.write();
@@ -10293,7 +10292,8 @@ export async function runDaemon(
             if (next) stampBuildDemand();
             [reason, next] = [review.reason, undefined];
           }
-          if (offered === false) noteBuildDemandSince(undefined);
+          // Preserve ordinary build demand after an empty expedite-only selection, including during a review hold.
+          if (offered === false && !expediteSelecting) noteBuildDemandSince(undefined);
           timing.write();
           if (!next) {
             const heldReason = reason ?? (heldForRestart ? "stale code: no candidate runs as a child" : refillDeferrals.length > 0
