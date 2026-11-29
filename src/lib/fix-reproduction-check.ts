@@ -74,7 +74,7 @@ async function reproductionTest(
   const scoped = parseWhitelistedProof(`unit test: ${file}`);
   const named = parseWhitelistedProof(`unit test: ${title}`);
   if (scoped?.kind !== "test" || scoped.nameFiltered || scoped.runner
-    || named === undefined || named.nameFiltered !== true) return undefined;
+    || named === null || named === undefined || named.nameFiltered !== true) return undefined;
   const resolution = await resolveTitle(title);
   if (resolution.status !== "resolved" || !resolution.files.includes(file)) return undefined;
   return { proof: `unit test: ${title}`, title, files: [file], scopedFile: file };
