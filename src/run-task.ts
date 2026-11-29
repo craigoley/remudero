@@ -1107,6 +1107,7 @@ import {
   createProposalShardReader,
   proposalShardDir,
   pruneOrphanedDraftsAsync,
+  ProposalRegistryBusyError,
   parseProposalRegistry,
   parseSupersedesExpr,
   deriveTaskReferent,
@@ -38470,7 +38471,15 @@ export function buildInboxDraftHook(
       const ledgerPath = planningStore?.ledgerPath ?? ledgerPathFor(config);
 
       const draftsPath = join(inboxRoot, "state", "inbox-drafts.json");
-      const pruned = await pruneOrphanedDraftsAsync(draftsPath, registryPath, shardReader);
+      // 2026-11-28: the prune is housekeeping, so a busy registry lock defers it to the next pass instead of
+      // ending the rung. At 16:17Z a 2 s lock deadline here threw to the outer catch and the pass drafted nothing.
+      let pruned: Awaited<ReturnType<typeof pruneOrphanedDraftsAsync>>;
+      try {
+        pruned = await pruneOrphanedDraftsAsync(draftsPath, registryPath, shardReader);
+      } catch (e) {
+        if (!(e instanceof ProposalRegistryBusyError)) throw e;
+        log("inbox.drafts_prune_deferred", { outcome: e.outcome, error: e.message });
+      }
       if (pruned && pruned.count > 0) log("inbox.drafts_pruned", { count: pruned.count, bytes_before: pruned.bytesBefore, bytes_after: pruned.bytesAfter });
       // ── W1-T2569: THE RE-ENTRANCY GUARD ───────────────────────────────────────────────────
       // THE BOUND STOPS AWAITING; IT DOES NOT CANCEL. `DEFAULT_SWEEP_WALL_CLOCK_BOUND_MS`
