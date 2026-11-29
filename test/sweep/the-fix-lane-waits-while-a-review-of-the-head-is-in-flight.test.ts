@@ -22,6 +22,7 @@ import { postReviewPending } from "#src/lib/review.js";
 import { createDetachedWorkHost, readWorkSpec, spawnRunChild } from "#src/lib/run-child.js";
 import type { LearnedReservation } from "#src/lib/host-memory-learning.js";
 import { readLedgerLines } from "#src/lib/status.js";
+import { rotateLedger } from "#src/lib/ledger.js";
 import { ghStubPath } from "#test/helpers/gh-stub.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -68,7 +69,8 @@ function dispatcher(t: TestContext, ledger: Row[] | "unreadable", view: Partial<
     // `sinks.logToLedger`: production's CLI sink, which appends every effects row to the live ledger under the sweep's run id.
     log: (step: string, extra?: Record<string, unknown>) => {
       rows.push({ step, ...extra });
-      const row = { run_id: DAEMON_RUN, task_id: "SWEEP", step, lane: "sweep", ...extra };
+      // Stamped as appendLedger stamps every row, so rotation retains it as it retains production rows.
+      const row = { ts: new Date().toISOString(), run_id: DAEMON_RUN, task_id: "SWEEP", step, lane: "sweep", ...extra };
       if (sinks.logToLedger) appendFileSync(ledgerPath, `${JSON.stringify(row)}\n`);
     },
     say: () => {}, reviewRunner: async () => 0, issuesImpl: { create: () => assert.fail("no issue") },
@@ -959,7 +961,8 @@ async function sweepReviewLaneHoldsItsHead(t: TestContext): Promise<void> {
  *  and its fix child runs the real {@link sweep.runFixDispatchChild} on the sweep's envelope, logging to that ledger too.
  *  Every pass runs under one daemon's run id, as the daemon's sweep passes do within one boot. */
 function daemonPasses(t: TestContext, d: ReturnType<typeof dispatcher>, hosted: boolean) {
-  const append = (row: Row) => { appendFileSync(d.ledgerPath, `${JSON.stringify(row)}\n`); };
+  // Stamped as appendLedger stamps every row, so rotation retains it as it retains production rows.
+  const append = (row: Row) => { appendFileSync(d.ledgerPath, `${JSON.stringify({ ts: new Date().toISOString(), ...row })}\n`); };
   let children = 0;
   if (hosted) {
     sweep.installDetachedWorkHost({
@@ -1126,5 +1129,118 @@ test("W1-T15005 criterion 2: a code-scanning fix deferred by an `rmd review` cla
       `${where}: THE CLAIM: once the review posts, the scanner fix dispatches as today: one round, as the control dispatched`);
     sweep.installDetachedWorkHost(undefined);
     sweep.resetChildWork();
+  }
+});
+
+test("W1-T15005 criterion 3: an owned conflicted head whose dispatch declines or throws before its branch claim, with no review, records its round and asks the judge", async (t) => {
+  // OBSERVED 2026-11-29 (review of 8d45b247ac): with no review in flight, an owned conflicted head whose dispatchFix
+  // declined before its branch claim (the head_identity decline in buildSweepEffects) wrote no sweep.owned_conflict.round
+  // row: over 2 passes, 2 dispatches, 0 round rows and 0 judge calls, where origin/main records the round before it
+  // dispatches and asks the fix progress judge on the next pass. A throw before the claim is the same.
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15005-owned-decline-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const prUrl = "https://github.com/example/fixture/pull/15007";
+  const pr = { prNumber: 15007, prUrl, headRefName: "review-replay-garden-1795700000001", headSha: HEAD, mergeState: "dirty",
+    mergeableState: "dirty", checksState: "none", reviewState: "none", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
+    lastActivityAt: new Date().toISOString(), createdAt: new Date().toISOString(),
+    mergeConflict: { files: [{ path: "test/fixtures/review-replay/sample.ndjson", oursDeleted: 1, theirsDeleted: 1 }], oursLog: "h", theirsLog: "m" },
+  } as unknown as OpenPrView;
+  const preClaim: Array<[string, (log: (step: string, extra: Record<string, unknown>) => void) => unknown]> = [
+    // The production head_identity decline (buildSweepEffects declineClaim): its row, then its answer, and no branch claim.
+    ["a decline before the branch claim", (log) => {
+      log("sweep.fix.checkout_claim_declined", { pr_number: 15007, reason: "head_identity",
+        owner_recovery_reason: "head_identity_unreadable", head_sha: HEAD });
+      return { claimDeclined: true, ownerRecoveryReason: "head_identity_unreadable" };
+    }],
+    ["a throw before the branch claim", () => { throw new Error("head read failed before the branch claim"); }],
+  ];
+  for (const [why, dispatchBeforeClaim] of preClaim) {
+    for (const detached of [false, true]) {
+      const where = `${why}${detached ? ", detached" : ""}`;
+      const ledgerPath = join(root, `${why.replace(/\W+/g, "-")}-${detached}.ndjson`);
+      writeFileSync(ledgerPath, "");
+      const append = (row: Record<string, unknown>) => { appendFileSync(ledgerPath, `${JSON.stringify(row)}\n`); };
+      let dispatched = 0;
+      const judged: unknown[] = [];
+      const deps = {
+        ledgerPath, runId: "owned-conflict-decline-t15005", detachFixWait: detached,
+        readLedger: () => readLedgerLines(ledgerPath), appendLine: (_p: string, row: Record<string, unknown>) => append(row),
+        log: (step: string, extra?: Record<string, unknown>) => append({ run_id: "owned-conflict-decline-t15005", step, ...extra }),
+        arm: () => assert.fail("a dirty PR cannot arm"), close: () => assert.fail("a dirty PR is not closed"), escalate: () => {},
+        readMainTip: () => "b".repeat(40),
+        dispatchFix: () => {
+          dispatched++;
+          return dispatchBeforeClaim((step, extra) => append({ run_id: "owned-conflict-decline-t15005", step, ...extra }));
+        },
+        fixProgressJudge: async (input: unknown) => { judged.push(input); return { verdict: "continue", reason: "another round may resolve it" }; },
+        claimFixAdmission: () => ({ admitted: true }), readActiveWorkerCount: () => 0,
+        readFixPressure: () => ({ availableMib: 8192, floorMib: 1024 }),
+        readPlanRepairFacts: () => ({ authorLogin: "remudero-fleet[bot]", headRepoFork: false }),
+        regenerateConflict: async () => ({ outcome: "fell-through", paths: [], reason: "no deterministic tier in this fixture" }),
+        postConflictComment: () => {},
+      } as unknown as sweep.SweepDeps;
+      for (let pass = 0; pass < 2; pass++) {
+        await withLiveWritesAllowed(async () => {
+          await sweep.runSweep([{ ...pr }], deps).catch((error: unknown) => {
+            if (!String((error as Error)?.message).includes("before the branch claim")) throw error;
+          });
+          await sweep.drainDetachedSweepActions();
+        });
+      }
+      const ledger = readLedgerLines(ledgerPath);
+      const rounds = ledger.filter((row) => row.step === sweep.OWNED_CONFLICT_ROUND_STEP && row.round === "worker");
+      // In process, nothing dedups the head, so the second pass dispatches again. Detached, the first pass's acted row
+      // dedups it ("fix already dispatched"), as on origin/main, so only one round runs and no judge is asked.
+      assert.equal(dispatched, detached ? 1 : 2, `${where}: positive control: the owned conflicted head is dispatched as today`);
+      assert.equal(rounds.length, dispatched, `${where}: THE CLAIM: each dispatch with no review in flight records its round, as today`);
+      if (!detached) {
+        assert.equal(judged.length, 1, `${where}: THE CLAIM: the second pass asks the fix progress judge about the recorded round`);
+      }
+    }
+  }
+});
+
+test("W1-T15005 criterion 2: a CodeQL fix deferred by a live review dispatches once that review posts, across a ledger rotation", async (t) => {
+  // OBSERVED 2026-11-29 (review of 8d45b247ac): rotation kept the CodeQL dispatch key and the sweep.disposed rows but not
+  // the sweep.fix_deferred_review_in_flight row that voids the key, so after rotateLedger an unchanged head stayed
+  // "already dispatched": 0 dispatches in 3 passes, where the same ledger without rotation dispatched. The review is live
+  // when the pass starts (the key row is written after its claim, so only the deferral voids it) or claims the head
+  // during dispatch preparation (after the key row).
+  const scannerBlocker = { kind: "codeql-singleton", headSha: HEAD, mergeCommitSha: "b".repeat(40),
+    alert: { alertNumber: 915005, ruleId: "js/test-rule", path: "src/example.ts", line: 15, message: "finding" } };
+  const view: Partial<OpenPrView> = { checksState: "green", reviewState: "success", mergeable: true, mergeableState: "blocked",
+    autoMergeArmed: true };
+  for (const [arrival, rotate] of [["before", false], ["before", true], ["during", false], ["during", true]] as const) {
+    const where = `a review claimed ${arrival === "before" ? "before the pass" : "during preparation"}, ` +
+      (rotate ? "with a rotation after the verdict" : "control: with no rotation");
+    const { owner } = await otherProcessOwner(t);
+    const run = `review-PR15005-codeql-rotation-${arrival}-${rotate}`;
+    let claimed = arrival === "before";
+    const d = dispatcher(t, arrival === "before" ? [claim(run, HEAD, owner)] : [], view, false, (ledgerPath) => {
+      if (claimed) return;
+      claimed = true;
+      appendFileSync(ledgerPath, `${JSON.stringify(claim(run, HEAD, owner))}\n`);
+    }, { logToLedger: true });
+    Object.assign(d.pr, { scannerBlocker });
+    const pass = daemonPasses(t, d, false);
+    await pass();
+    assert.equal(claimed, true, `${where}: the review claims the head`);
+    assert.equal(d.seen.claimKeys, 0, `${where}: criterion 1 holds: the CodeQL repair waits for the live review`);
+    const waits = readLedgerLines(d.ledgerPath).filter((row) => row.step === sweep.FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP);
+    assert.deepEqual(waits.map((row) => row.dedupe_key), [`15005@${HEAD}#915005`], `${where}: the wait names the CodeQL key`);
+
+    appendFileSync(d.ledgerPath, `${JSON.stringify({ ...settled(run), state: "success", ts: "2026-11-29T11:10:00.000Z" })}\n`);
+    if (rotate) {
+      // Rotation fires on size: pad the live ledger with rows no reader keeps, well past a ceiling the kept rows fit under.
+      appendFileSync(d.ledgerPath, Array.from({ length: 400 }, (_, n) => `${JSON.stringify({ ts: new Date().toISOString(),
+        run_id: DAEMON_RUN, step: "t15005.rotation_padding", n, pad: "x".repeat(80) })}\n`).join(""));
+      const rotated = withLiveWritesAllowed(() => rotateLedger(d.ledgerPath, { ceilingBytes: 16_384, smoothingWindowMs: 0 }));
+      assert.equal(rotated.rotated, true, "positive control: the live ledger rotated");
+      assert.ok(readLedgerLines(d.ledgerPath).some((row) => row.step === sweep.CODEQL_BLOCKER_DISPATCH_STEP),
+        "the CodeQL dispatch key survives rotation, as it always has");
+    }
+    for (let after = 0; after < 3; after++) await pass();
+    assert.equal(d.seen.claimKeys, 1,
+      `${where}: THE CLAIM: once the review posts, the CodeQL repair dispatches as today: one round`);
   }
 });

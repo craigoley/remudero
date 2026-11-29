@@ -30469,9 +30469,18 @@ async function runSweepPinned(
                     paths: (pr.mergeConflict?.files ?? []).map((f) => f.path),
                     ...(ownedRound.ownership ? { ownership: ownedRound.ownership } : {}) });
                 };
-                const outcome = await deps.dispatchFix(pr, decided, onPhase,
-                  { ...(control ?? conflictedFixClaim.control), onBranchClaim: recordRound });
-                if (!recorded && dispatchFixSpent(outcome)) recordRound();
+                let outcome: Awaited<ReturnType<typeof deps.dispatchFix>>;
+                try {
+                  outcome = await deps.dispatchFix(pr, decided, onPhase,
+                    { ...(control ?? conflictedFixClaim.control), onBranchClaim: recordRound });
+                } catch (error) {
+                  if (!recorded) recordRound();
+                  throw error;
+                }
+                // W1-T15005: a round dispatchFix answers `false` for never started: it yielded to a live review before its
+                // branch claim (or deferred on a moved head), and records nothing. Every other outcome, a decline or a throw
+                // before the claim included, is the round origin/main recorded before dispatching, so the judge still sees it.
+                if (!recorded && outcome !== false) recordRound();
                 // A session branch is commented on only once the round's merge commit landed (the push's own row).
                 const landed = ownedRound.kind === "session"
                   ? readLedger(deps.ledgerPath).findLast((row) => row.step === OWNED_SESSION_PUSH_STEP &&

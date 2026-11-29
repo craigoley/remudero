@@ -937,6 +937,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "plan_repair.dispatch", // priorPlanRepairStrikesFromLedger: lost, the plan-repair strike budget resets.
   "sweep.missing_task_trailer_repaired", // priorActionsFromLedger: one body edit per PR, head and task.
   "sweep.codeql_blocker.dispatch", // codeqlBlockerDispatched: one CodeQL repair per PR, head and alert.
+  "sweep.fix_deferred_review_in_flight", // W1-T15005 codeqlBlockerDispatched, fixAttemptYieldedToReview: lost, a deferred fix stays deduped.
   // W1-T1095: `fixRebaseAlreadySpent` (run-task.ts) reads this to enforce "at most one rebase per
   // blocked PR"; no timer backs it, so losing it restores an unbounded rebase-and-retry.
   "fix.rebased",
