@@ -17925,6 +17925,7 @@ export interface OwnEscalationAtHead {
   reason: string | undefined;
   /** The issue it opened, when its row names one (another lane's question, read off its own row). */
   issueUrl?: string;
+  cause?: string;
 }
 
 /** PR 14326 (issue 14390): an `escalated` stage is a PR some lane ALREADY escalated — a filed blocked-ambiguous
@@ -17933,9 +17934,11 @@ export interface OwnEscalationAtHead {
  *  escalated; its later rows only repeat "already escalated". Only rows at this exact head count, since a new
  *  head re-earns its own escalation. Another lane's escalation counts too (issue 15818): the transport's birth
  *  row names its PR and head (a headless one counts when its run observed this head), and the fix lane's
- *  scope-amendment row names the issue it opened. Undefined when no such row is in `rows`. */
+ *  scope-amendment row names the issue it opened. Review ordering also reads the birth cause and skips CI births
+ *  when the same head reads green. Undefined when no such row is in `rows`. */
 export function ownEscalationAtHead(
   rows: ReadonlyArray<Record<string, unknown>>, pr: Pick<OpenPrView, "prNumber" | "headSha">,
+  reviewChecksState?: OpenPrView["checksState"],
 ): OwnEscalationAtHead | undefined {
   const latched = new Set<string>();
   const runsAtHead = new Set<unknown>();
@@ -17953,7 +17956,10 @@ export function ownEscalationAtHead(
     if (ESCALATION_TRIAGE_BIRTH_STEPS.includes(String(row.step)) && subject !== undefined && subject.cause !== "stage-stall" &&
         firstPrRefInText(`${String(subject.summary ?? "")}\n${String(subject.detail ?? "")}`) === String(pr.prNumber) &&
         (subject.headSha === undefined ? runsAtHead.has(row.run_id) : subject.headSha === pr.headSha)) {
-      found = { ts: at(row), reason: text(subject.summary), ...(text(row.issue_url) ? { issueUrl: String(row.issue_url) } : {}) };
+      const cause = text(subject.cause);
+      if (reviewChecksState === "green" && cause === "ci") continue;
+      found = { ts: at(row), reason: text(subject.summary), ...(text(row.issue_url) ? { issueUrl: String(row.issue_url) } : {}),
+        ...(reviewChecksState !== undefined && cause !== undefined ? { cause } : {}) };
       continue;
     }
     // The fix lane's own record of a scope it could not grant names the issue its question opened.
@@ -23723,7 +23729,7 @@ export function needsPersonToMerge(
     return `a CHANGES_REQUESTED review from ${blocker.holds.map((hold) => hold.login).join(", ")} stands at this head`;
   }
   if (pr.pendingAnswer !== undefined && pr.pendingAnswer.spent !== true) return undefined;
-  const escalation = ownEscalationAtHead(ledgerLines, pr);
+  const escalation = ownEscalationAtHead(ledgerLines, pr, pr.checksState);
   if (escalation === undefined) return undefined;
   return `a needs-human escalation is open at head ${pr.headSha.slice(0, 7)}` +
     (escalation.issueUrl === undefined ? "" : ` (${escalation.issueUrl})`);
@@ -23898,13 +23904,13 @@ export function needsPersonNote(pr: OpenPrView, ledgerLines: ReadonlyArray<Recor
   return why === undefined ? "" : `; queued behind reviews that need no person: ${why}`;
 }
 
-/** The predicate {@link orderPendingReviews} and {@link selectReviewAdmissions} take, memoized per PR head. */
+/** The predicate {@link orderPendingReviews} and {@link selectReviewAdmissions} take, memoized per PR head and CI state. */
 export function needsPersonPredicate(
   ledgerLines: ReadonlyArray<Record<string, unknown>>,
 ): (pr: OpenPrView) => boolean {
   const memo = new Map<string, boolean>();
   return (pr) => {
-    const key = `${pr.prNumber}@${pr.headSha}`;
+    const key = `${pr.prNumber}@${pr.headSha}:${pr.checksState}`;
     let value = memo.get(key);
     if (value === undefined) memo.set(key, value = needsPersonToMerge(pr, ledgerLines) !== undefined);
     return value;
