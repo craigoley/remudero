@@ -934,7 +934,8 @@ export function parseTasksFromYaml(
       risk,
       band_meaning: bandMeaning,
       priority: typeof e.priority === "number" ? e.priority : undefined,
-      expedite: expediteFields.expedite,
+      // Absent stays absent: the key exists only when a string or `true` declares an expedite.
+      ...(expediteFields.expedite !== undefined ? { expedite: expediteFields.expedite } : {}),
       status,
       dispatch_hold: e.dispatch_hold as boolean | undefined,
       new_path_approval_ref: e.new_path_approval_ref as string | undefined,

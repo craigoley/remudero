@@ -99,6 +99,10 @@ test("W1-T15193 criterion 4: string reasons stay verbatim and false, blank, and 
   for (const task of [disabled!, blank!, absent!]) {
     assert.equal(expediteReason(task), undefined, task.id);
   }
+  // False and absent leave no key at all; a blank string is kept verbatim, as on origin/main, and declares nothing above.
+  for (const task of [disabled!, absent!]) {
+    assert.equal("expedite" in task, false, `${task.id}: no own expedite key`);
+  }
 });
 
 test("W1-T15193 criterion 5: lint blocks invalid expedite values and names their YAML types", () => {
