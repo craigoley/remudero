@@ -962,6 +962,54 @@ const GUARDED = { owner: "o", repo: "r", sha: HEAD, taskId: "W1-T15030", runId: 
 const PASS = { state: "success" as const, criteria: [], testTheater: false, summary: "pass", floorDegraded: false, capped: false,
   keywordOnly: false, planOnly: false };
 
+test("W1-T15030 criterion 1: a passing verdict renews an inherited App token after history returns 401", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-w1-t15030-history-401-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const keyPath = join(root, "app.pem");
+  const app = fakeApp(t, () => Date.now() + 60 * 60_000, () => "fresh-history-token");
+  writeFileSync(keyPath, app.pem);
+  const previous = { GH_TOKEN: process.env.GH_TOKEN, GH_APP_ID: process.env.GH_APP_ID,
+    GH_APP_INSTALLATION_ID: process.env.GH_APP_INSTALLATION_ID, GH_APP_PRIVATE_KEY_PATH: process.env.GH_APP_PRIVATE_KEY_PATH,
+    fetch: globalThis.fetch };
+  t.after(() => {
+    for (const key of ["GH_TOKEN", "GH_APP_ID", "GH_APP_INSTALLATION_ID", "GH_APP_PRIVATE_KEY_PATH"] as const) {
+      const value = previous[key];
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    globalThis.fetch = previous.fetch;
+  });
+  Object.assign(process.env, { GH_TOKEN: "inherited-app-token", GH_APP_ID: "42", GH_APP_INSTALLATION_ID: "7",
+    GH_APP_PRIVATE_KEY_PATH: keyPath });
+  globalThis.fetch = app.fetchImpl;
+  let historyReads = 0;
+  let publishedWith: string | undefined;
+  const ledgerPath = join(root, "ledger.ndjson");
+  const result = await postReviewStatusGuarded({ ...GUARDED, state: "success", verdict: PASS, description: "pass",
+    evidence: "executed", ledgerPath,
+    readReviewStatusHistory: async () => {
+      historyReads++;
+      if (historyReads === 1) UNAUTHORIZED();
+      assert.equal(process.env.GH_TOKEN, "fresh-history-token", "history retry runs after renewal");
+      return { kind: "readable" as const, failures: [] };
+    },
+    post: async () => { publishedWith = process.env.GH_TOKEN; } });
+  assert.equal(result.posted, true, "the passing status is published after history is readable");
+  assert.equal(historyReads, 2, "one failed read and one retry");
+  assert.equal(publishedWith, "fresh-history-token");
+  assert.equal(app.exchanges.length, 1, "the default held-token guard minted once");
+  assert.equal(readLedgerLines(ledgerPath).some((row) => row.step === "review.post_refused"), false);
+
+  const refusedLedgerPath = join(root, "refused-ledger.ndjson");
+  const refused = await postReviewStatusGuarded({ ...GUARDED, runId: "review-history-refused", state: "success", verdict: PASS,
+    description: "pass", evidence: "executed", ledgerPath: refusedLedgerPath,
+    readReviewStatusHistory: async () => { UNAUTHORIZED(); }, post: async () => assert.fail("must not publish after two 401s") });
+  assert.equal(refused.posted, false);
+  assert.equal(refused.reason, "token_unrenewable");
+  assert.equal(readLedgerLines(refusedLedgerPath).filter((row) => row.step === "review.post_refused" &&
+    row.reason === "token_unrenewable").length, 1, "a second history 401 leaves a named refusal");
+  assert.equal(app.exchanges.length, 2, "the refused case still renews only once");
+});
+
 test("W1-T15030 criterion 2: census — every status post, disarm and escalation renews once on 401, then is a named refusal", async (t) => {
   const sites: Record<string, Drive> = {
     "publishReviewStatusLocked decision post": statusSite(t, "decision", (o) => postReviewStatusGuarded({ ...GUARDED, ...o,

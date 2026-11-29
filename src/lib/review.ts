@@ -13883,7 +13883,31 @@ export async function postReviewStatusGuarded(
       try {
         history = await (opts.readReviewStatusHistory ?? readReviewStatusHistory)(opts.owner, opts.repo, opts.prUrl ?? "", opts.sha);
       } catch (error) {
-        history = { kind: "unreadable", reason: `GitHub remudero-review status history unreadable: ${String(error)}` };
+        // W1-T15030: an App-configured child can inherit GH_TOKEN without holding the refresh-loop token. Its
+        // pre-publication freshness check cannot renew that token, so a success-history read may be the first GitHub
+        // call to discover expiry. Renew once and repeat that read before deciding the history is unavailable.
+        if (ghUnauthorizedError(error)) {
+          const renewed = await (opts.renewToken ?? (() => renewReviewPublisherToken({ force: true })))();
+          if (renewed === "not_held" || renewed === "token_unrenewable") {
+            const reason = "token_unrenewable";
+            appendLedger(opts.ledgerPath, { run_id: opts.runId, task_id: opts.taskId, step: "review.post_refused",
+              head_sha: opts.sha, pr_url: opts.prUrl, attempted_state: opts.state, reason, phase: "status_history" });
+            return { posted: false, reason };
+          }
+          try {
+            history = await (opts.readReviewStatusHistory ?? readReviewStatusHistory)(opts.owner, opts.repo, opts.prUrl ?? "", opts.sha);
+          } catch (retryError) {
+            if (ghUnauthorizedError(retryError)) {
+              const reason = "token_unrenewable";
+              appendLedger(opts.ledgerPath, { run_id: opts.runId, task_id: opts.taskId, step: "review.post_refused",
+                head_sha: opts.sha, pr_url: opts.prUrl, attempted_state: opts.state, reason, phase: "status_history" });
+              return { posted: false, reason };
+            }
+            history = { kind: "unreadable", reason: `GitHub remudero-review status history unreadable: ${String(retryError)}` };
+          }
+        } else {
+          history = { kind: "unreadable", reason: `GitHub remudero-review status history unreadable: ${String(error)}` };
+        }
       }
       const computed: ReviewVerdict = { ...opts.verdict, state: "success", criteria: opts.verdict?.criteria ?? [],
         testTheater: opts.verdict?.testTheater ?? false, floorDegraded: opts.verdict?.floorDegraded ?? false,
