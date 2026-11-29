@@ -70,10 +70,11 @@ async function reproductionTest(
   }
   if (parsed?.kind !== "grep" || parsed.authorSelectedArgv) return undefined;
   const [, , title, file] = parsed.args;
-  if (!title || !file?.startsWith("test/")) return undefined;
+  if (!title || file === undefined || !file.startsWith("test/")) return undefined;
   const scoped = parseWhitelistedProof(`unit test: ${file}`);
   const named = parseWhitelistedProof(`unit test: ${title}`);
-  if (scoped?.kind !== "test" || scoped.nameFiltered || scoped.runner || !named?.nameFiltered) return undefined;
+  if (scoped?.kind !== "test" || scoped.nameFiltered || scoped.runner
+    || named === undefined || named.nameFiltered !== true) return undefined;
   const resolution = await resolveTitle(title);
   if (resolution.status !== "resolved" || !resolution.files.includes(file)) return undefined;
   return { proof: `unit test: ${title}`, title, files: [file], scopedFile: file };

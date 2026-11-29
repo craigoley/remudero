@@ -337,7 +337,7 @@ test("W1-T15206 criterion 7: unavailable legs stay unknown and non-reviewer mode
   }
 });
 
-test("W1-T15206 criterion 8: the verified producer and the out-of-scope remedy reach the worker", async (t) => {
+test("W1-T15206 criterion 8: renderFixPrompt carries the verified producer and out-of-scope remedy", async (t) => {
   const f = fixture(t, { unavailable: "tree" });
   f.run.workerProofIo = undefined;
   await f.execute();
