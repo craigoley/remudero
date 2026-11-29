@@ -17983,12 +17983,26 @@ function isDetachedFixDispatchFailure(line: Record<string, unknown>): boolean {
 /** W1-T5951 — a CodeQL repair is dispatched unless its latest key row is followed by a dispatch failure for that key. */
 function codeqlBlockerDispatched(lines: ReadonlyArray<Record<string, unknown>>, key: string): boolean {
   let dispatched = false;
+  let taskId: string | undefined;
   for (const line of lines) {
     if (line.dedupe_key !== key) continue;
-    if (line.step === CODEQL_BLOCKER_DISPATCH_STEP) dispatched = true;
+    if (line.step === CODEQL_BLOCKER_DISPATCH_STEP) {
+      dispatched = true;
+      if (typeof line.task_id === "string") taskId = line.task_id;
+    }
     else if (isDetachedFixDispatchFailure(line) ||
       line.step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP) dispatched = false;
   }
+  // The CodeQL marker is written before child admission. If a review claims the same head before
+  // a real fix.dispatch row exists, that marker records only a handoff attempt and must not keep
+  // the repair deduped after the review settles.
+  const head = key.slice(key.indexOf("@") + 1, key.indexOf("#"));
+  const prNumber = Number(key.slice(0, key.indexOf("@")));
+  const hasReviewAfterUnconfirmedHandoff = lines.some((line) => line.step === "review.pending_posted" &&
+    line.head_sha === head && (line.pr_number === prNumber || (taskId !== undefined && line.task_id === taskId)));
+  const hasRealDispatch = lines.some((line) => (line.step === "fix.dispatch" || line.step === "fix.retrigger") &&
+    line.head_sha === head && (taskId === undefined || line.task_id === taskId));
+  if (dispatched && hasReviewAfterUnconfirmedHandoff && !hasRealDispatch) return false;
   return dispatched;
 }
 
@@ -20572,6 +20586,17 @@ function priorActionsFromLedger(
       // "post-review" deliberately absent here (W1-T254): see the
       // `review.posted`/`review.post_refused` branch above.
     }
+  }
+  // A review claim that appeared after an acted sweep disposition can expose a detached handoff
+  // that never reached `fix.dispatch`. The disposition still says `acted:true`, but it did not
+  // start a round; release that stale dedup so a later pass can wait for the review and then retry.
+  // A real fix.dispatch/retrigger remains authoritative and keeps the existing same-head dedup.
+  for (const pr of openPrs ?? []) {
+    const taskId = fixLedgerTaskIdFor(pr);
+    const taskHead = `${String(taskId)}@${pr.headSha}`;
+    const hasReviewClaim = lines.some((line) => line.step === "review.pending_posted" && line.head_sha === pr.headSha &&
+      reviewRowNamesPr(line, reviewLedgerKeyFor(pr.taskId, pr.prNumber), pr.prUrl));
+    if (hasReviewClaim && !realFixDispatches.has(taskHead)) fixed.delete(`${pr.prNumber}@${pr.headSha}`);
   }
   for (const [prHead, taskHead] of voidedFixes) if (!realFixDispatches.has(taskHead)) fixed.delete(prHead);
   for (const prHead of shedFixes.values()) fixed.delete(prHead);

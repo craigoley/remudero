@@ -166,6 +166,60 @@ test("W1-T15005 criterion 2: a fix round dispatches once the review ends or its 
   await gone.dispatch();
   assert.equal(deferrals(gone.rows).length, 0, "THE CLAIM: an owner process that died ends the wait");
   assert.equal(gone.seen.claimKeys, 1, "the round takes its branch claim as today");
+
+  // An acted:true disposition may be only a detached handoff: the child can stop before it writes
+  // fix.dispatch. A later review claim must release that unconfirmed handoff's dedup so the pass
+  // after review.posted or owner death can dispatch. Exercise the real runSweep fold across passes.
+  const retryAfterHandoff = async (ending: "posted" | "dead") => {
+    const d = dispatcher(t, [], { reviewState: "none" }, false);
+    const rows: Row[] = [];
+    const append = (row: Row) => {
+      rows.push(row);
+      appendFileSync(d.ledgerPath, `${JSON.stringify(row)}\n`);
+    };
+    let pass = 0;
+    let fixDispatches = 0;
+    sweep.installDetachedWorkHost({
+      hosts: new Set(["review", "fix-dispatch"]), mode: () => "on", spawnReview: async () => undefined,
+      spawnFix: async ({ envelope }) => {
+        pass++;
+        if (pass === 1) return { runId: `handoff-${ending}`, settled: Promise.resolve() };
+        const settled = sweep.runFixDispatchChild({ envelope }, {
+          readLivePr: async () => ({ state: "OPEN", headSha: HEAD }),
+          readTask: () => ({ found: true, merged: false, retired: false }),
+          hold: () => undefined, claimFixAdmission: () => ({ admitted: true }),
+          dispatcher: () => ({ dispatchFix: async (...args) => { fixDispatches++; return d.effects.dispatchFix!(...args); } }),
+          log: (step, extra) => { append({ step, ...extra }); },
+        });
+        return { runId: `retry-${ending}`, settled };
+      },
+    });
+    t.after(() => { sweep.installDetachedWorkHost(undefined); sweep.resetChildWork(); });
+    const run = async (runId: string) => withLiveWritesAllowed(async () => sweep.runSweep([d.pr], {
+      ledgerPath: d.ledgerPath, runId, detachFixWait: true,
+      readLedger: () => readLedgerLines(d.ledgerPath) as Row[], appendLine: (_path: string, row: Row) => append(row),
+      log: (step: string, extra?: Record<string, unknown>) => append({ step, ...extra }),
+      arm: () => {}, close: () => assert.fail("a red PR is not closed"), escalate: () => {},
+      dispatchFix: d.effects.dispatchFix!, claimFixAdmission: () => ({ admitted: true }),
+      readActiveWorkerCount: () => 0, readFixPressure: () => ({ availableMib: 8192, floorMib: 1024 }),
+    } as unknown as sweep.SweepDeps));
+
+    await run(`SWEEP-T15005-${ending}-handoff`);
+    await sweep.drainDetachedSweepActions();
+    assert.equal(rows.findLast((row) => row.step === "sweep.disposed")?.acted, true,
+      `${ending}: the first pass records the real detached handoff`);
+    const { owner, kill: killOwner } = ending === "dead" ? await otherProcessOwner(t) : { owner: {}, kill: async () => {} };
+    append(claim(`review-PR15005-${ending}-after-handoff`, HEAD, owner));
+    if (ending === "posted") append(settled(`review-PR15005-${ending}-after-handoff`));
+    else await killOwner();
+
+    await run(`SWEEP-T15005-${ending}-retry`);
+    await sweep.drainDetachedSweepActions();
+    assert.equal(pass, 2, `${ending}: the ended review releases the unconfirmed handoff dedup`);
+    assert.equal(fixDispatches, 1, `${ending}: the real runSweep detached path dispatches once`);
+  };
+  await retryAfterHandoff("posted");
+  await retryAfterHandoff("dead");
 });
 
 test("W1-T15005 criterion 1: a fix round waits while a review of the current head is in flight after dispatch preparation", async (t) => {
@@ -458,8 +512,9 @@ test("W1-T15005 criterion 3: an untasked PR's held pass, written under PR-<n> wi
 /** One real sweep pass over `d`'s PR with the run-child host on, as `sweep.runChild.mode: auto` resolves it in production.
  *  The host's fix child runs the real {@link sweep.runFixDispatchChild} on the envelope the sweep built, in a process of its
  *  own: before it starts, the review that is live in the sweep's process is not live in the child's (`settle`). */
-async function hostedPass(t: TestContext, d: ReturnType<typeof dispatcher>, settle: (() => void) | undefined, host = true) {
-  const sweepRows: Row[] = [];
+async function hostedPass(t: TestContext, d: ReturnType<typeof dispatcher>, settle: (() => void) | undefined, host = true,
+  priorRows: Row[] = []) {
+  const sweepRows: Row[] = [...priorRows];
   const envelopes: FixDispatchEnvelope[] = [];
   if (host) sweep.installDetachedWorkHost({
     hosts: new Set(["review", "fix-dispatch"]), mode: () => "on", spawnReview: async () => undefined,
@@ -584,6 +639,23 @@ test("W1-T15005 criterion 1: a CodeQL deduped wait writes one durable row with i
     dedupeKey: waiting[0]!.dedupe_key },
   { pr: 15005, head: HEAD, reviewRun: "review-PR15005-codeql", dedupeKey: `15005@${HEAD}#915005` });
   assert.deepEqual(spawned, [], "no fix child starts while the review owns this head");
+
+  // The CodeQL lane writes its dedup marker before child admission. A later review claim must
+  // release that unconfirmed marker too, or the lane never reaches the wait/retry path.
+  const ended = dispatcher(t, [
+    { step: sweep.CODEQL_BLOCKER_DISPATCH_STEP, task_id: TASK, pr_number: 15005, head_sha: HEAD,
+      dedupe_key: `15005@${HEAD}#915005` },
+    claim("review-PR15005-codeql-ended"), settled("review-PR15005-codeql-ended"),
+  ], { checksState: "green", reviewState: "success", mergeable: true, mergeableState: "blocked", autoMergeArmed: true }, false);
+  Object.assign(ended.pr, d.pr);
+  const retried = await hostedPass(t, ended, undefined, true, [
+    { step: sweep.CODEQL_BLOCKER_DISPATCH_STEP, task_id: TASK, pr_number: 15005, head_sha: HEAD,
+      dedupe_key: `15005@${HEAD}#915005` },
+    claim("review-PR15005-codeql-ended"), settled("review-PR15005-codeql-ended"),
+  ]);
+  assert.equal(retried.envelopes.length, 1, "THE CLAIM: the completed review releases the CodeQL handoff dedup");
+  assert.equal(ended.seen.claimKeys, 1, "the retry child takes its branch claim");
+  assert.equal(deferrals([...retried.sweepRows, ...ended.rows]).length, 0);
 });
 
 /** A review owned by ANOTHER process on this host, as an operator `rmd review` writes its claim: a real live process whose
