@@ -4206,7 +4206,7 @@ async function withPrivateRegistryCodexProfile<T>(
 
 type CodexSpawnSelection = Pick<ProviderCapacity, "model" | "effort" | "modelDecision">;
 
-/** W1-T14916: a daemon's worker spawn scope (documented in worker.ts). */
+/** Daemon-owned worker spawn retirement scope. */
 export interface WorkerSpawnScope { retiredBy?: string }
 
 const workerSpawnScope = new AsyncLocalStorage<WorkerSpawnScope>();
@@ -4261,7 +4261,7 @@ export async function spawnCodexWorker(
     const nativeCacheRoot = process.platform !== "win32" && !codexReadOnly(args) && args.sandboxIntent !== "disposable-review" &&
       await verifiedGitWorktree(args.cwd)
       ? prepareWorkerNativeCache() : undefined;
-    // W1-T14916: after the last wait, before the trial receipt.
+    // Refuse retired launches after the final wait.
     refuseRetiredLaunch();
     const spawn = (route: CodexSpawnSelection | undefined, profile?: PrivateRegistryCodexProfile) =>
       spawnCodexWorkerInPrivateTemp(args, config, privateTmpDir, route, profile, nativeCacheRoot);
@@ -4901,7 +4901,7 @@ async function cashRequestJson<T>(input: {
   args: CashTransportOptions; deployment: string; source: string; endpoint: string; outputTokenCeiling?: number;
   body: string; headers: Record<string, string>; next: (checkActive: () => void) => T;
   canContinue: () => boolean; chargeFailure: (error: Error) => void;
-  /** W1-T14916: a worker's first request refuses here, after the last wait and before any reservation. */
+  /** Check retirement after waits, before reservation. */
   refuseLaunch?: () => void;
   /** Usage belongs to this paid attempt even when fetch or body completion misses the deadline. */
   onEnvelope?: (envelope: unknown, attempt: T) => void;
@@ -6528,10 +6528,7 @@ export function assertOpenWeightToolBoundary(
  * W1-T10855: Azure Retail Prices API rows read 2026-10-27. Reservations retain full input rates
  * pending W1-T10858's invoice reconciliation; readiness alone never adds a cash ladder entry. */
 function openWeightEndpoint(config: Config, model: string): string {
-  // W1-T10837: resolves THIS deployment's own endpoint when `workerProviders.cashDeploymentEndpoints`
-  // names it, else W1-T3607's canonical `cashEndpoint` falling back to the deprecated
-  // `openweightEndpoint` spelling -- so an already-deployed host's config.json with no map need not
-  // be hand-edited the moment this ships.
+  // Resolve this deployment's endpoint, falling back to the legacy config field.
   const raw = cashDeploymentEndpoint(config, model);
   if (typeof raw !== "string" || raw.trim() === "") throw new Error("cash provider requires workerProviders.cashEndpoint");
   const endpoint = new URL(raw.endsWith("/") ? raw : `${raw}/`);
@@ -6542,22 +6539,19 @@ function openWeightEndpoint(config: Config, model: string): string {
 
 /** W1-T4650: the named reasons a cash attempt reports no served model. */
 export const CASH_SERVED_MODEL_REASONS = {
-  // Also used for a body that lands after the deadline aborted the attempt, too late for the row.
+  // A body after the deadline aborted the attempt is too late for its row.
   noResponse: "no cash response was received, so none named the model that served it",
   unnamed: "a cash response named no model id",
   mixed: "cash responses in this attempt named different models", // No longer produced; kept so that older rows still read.
 } as const;
 
-/** The model id ONE cash response names in its `model` field, or `undefined`. Both endpoint
- *  shapes (Azure chat completions, Foundry Anthropic messages) carry it there. A non-id — blank,
- *  over-long, or a placeholder such as `<synthetic>` — is not a claim about what served the call. */
+/** A cash response's named model id, or undefined for invalid or placeholder ids. */
 export function cashResponseModel(model: unknown): string | undefined {
   return typeof model === "string" && SAFE_OPENWEIGHT_MODEL_ID.test(model) ? model : undefined;
 }
 
-/** W1-T4650: the served model of a cash attempt, from what each response named, in order.
- *  The latest response that named a model wins. The unnamed reason applies only when none named one,
- *  and the noResponse reason when no response came. Never the requested deployment (W1-T2572). */
+/** The latest response that named a model wins. The unnamed reason applies only when none named one;
+ *  the noResponse reason when no response came. Never the requested deployment. */
 export function cashServedModel(named: readonly (string | undefined)[]): { servedModel: string | null; servedModelReason?: string } {
   if (named.length === 0) return { servedModel: null, servedModelReason: CASH_SERVED_MODEL_REASONS.noResponse };
   const latest = named.findLast((model) => model !== undefined);
