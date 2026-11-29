@@ -13,7 +13,7 @@ const prUrl = `https://github.com/o/r/pull/${prNumber}`;
 const branch = `run-${taskId}-1795967766352`;
 const conflict = { files: [{ path: "src/example.ts", oursDeleted: 0, theirsDeleted: 0 }], oursLog: "ours", theirsLog: "theirs" };
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, planLane = false) {
   const repo = gitRepo({ scope: t, kind: "fix-ci-handoff" });
   const dir = repo.dir;
   const checkout = dir;
@@ -25,13 +25,16 @@ function fixture(t: TestContext) {
   const ledgerPath = join(dir, "ledger.ndjson");
   const log = (step: string, fields?: Record<string, unknown>) =>
     void rows.push({ step, task_id: taskId, run_id: "fix-child", ts: new Date().toISOString(), ...fields });
+  const headRefName = planLane ? "run-PLAN-fix-1795967766352" : branch;
+  const identity = { prNumber, taskId: planLane ? undefined : taskId };
+  const fixTask = sweep.fixRungTaskFor({ tasks: [], byId: new Map() }, identity, undefined, headRefName).task;
   const view = (headSha: string, checksState: OpenPrView["checksState"]): OpenPrView => ({
-    prNumber, prUrl, taskId, headSha, headRefName: branch, checksState, reviewState: "none",
+    ...identity, prUrl, headSha, headRefName, checksState, reviewState: "none",
     unmetCriteria: [], priorStrikes: 0, mergeState: "clean", autoMergeArmed: false, lastActivityAt: new Date().toISOString(),
   });
   const mounts = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 };
   const args = (head: string, worktreePath: string) => buildFixRungDispatchArgs({
-    task: { id: taskId, title: "fix child CI handoff" }, runId: "fix-child", prUrl, branch, worktreePath, mount: mounts,
+    task: fixTask, runId: "fix-child", prUrl, branch: headRefName, worktreePath, mount: mounts,
     config: { root: dir } as Config, budgetUsd: 5, strikeCap: 3, settingsFile: join(dir, "settings.json"),
     evidence: { unmetCriteria: [], ...(head === initialHead ? { mergeConflict: conflict } : {}) },
     pr: { headSha: head }, reviewBase: { owner: "o", repo: "r", headCheckoutDir: worktreePath, reviewerMount: mounts },
@@ -58,7 +61,7 @@ function fixture(t: TestContext) {
     runReview: async (input) => {
       reviews++;
       assert.equal(input.prUrl, prUrl);
-      assert.equal(input.task.id, taskId);
+      assert.equal(input.task.id, fixTask.id);
       assert.equal(input.report, "Current PR body");
       assert.match(input.implementationReport ?? "", /FIX_OUTCOME: FIXED/);
       return { ...args(pushedHead, checkout).initialReview, state: "success", headSha: pushedHead };
@@ -168,6 +171,25 @@ test("a settled handoff waits for host admission before it detaches", async (t) 
     claimFixAdmission: () => ({ admitted: true as const }),
   });
   await sweep.drainDetachedSweepActions();
+  assert.equal(f.counts().reviews, 1);
+});
+
+test("W1-T15286 criterion 2: a taskless plan PR resumes its lane's handoff once", async (t) => {
+  const f = fixture(t, true);
+  await f.handOff();
+  const handed = f.rows.find(row => row.step === "fix.ci_wait_handoff");
+  assert.equal(handed?.task_id, "PLAN-fix");
+  const pr = f.view(f.pushedHead, "green");
+  assert.equal(pr.taskId, undefined);
+  await f.pass({ ...pr, prNumber: prNumber + 1, prUrl: `${prUrl}0` }, "another-plan-pr");
+  assert.equal(f.counts().reviews, 0);
+  await f.pass(pr, "plan-settled");
+  await f.pass(pr, "plan-already-resumed");
+  const resumes = f.rows.filter(row => row.step === "fix.live_round_resumed");
+  assert.equal(resumes.length, 1);
+  for (const field of ["round_id", "task_id", "pr_number", "pr_url", "head_sha"]) {
+    assert.equal(resumes[0]?.[field], handed?.[field], field);
+  }
   assert.equal(f.counts().reviews, 1);
 });
 

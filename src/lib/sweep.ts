@@ -775,6 +775,15 @@ export function fixLedgerTaskIdFor(pr: { taskId?: string; prNumber: number }): s
   return reviewLedgerKeyFor(pr.taskId, pr.prNumber);
 }
 
+/** The fix rung uses orchestrator lane IDs for taskless lane branches it owns. */
+function fixRungTaskId(pr: { taskId?: string; prNumber: number }, headRefName?: string): string {
+  const branchTaskId = taskIdFromRunBranch(headRefName);
+  const syntheticLaneId = branchTaskId && /^(?:RETRO|TRIAGE-.+|PLAN-.+|APPROVE-.+)$/.test(branchTaskId)
+    ? branchTaskId
+    : undefined;
+  return (pr.taskId === UNFILED_RUN_SENTINEL ? undefined : pr.taskId) ?? syntheticLaneId ?? fixLedgerTaskIdFor(pr);
+}
+
 /** W1-T5866 — the id the fix lane's branch-OWNERSHIP check uses: a run-unfiled PR's own `run-unfiled-<epochMs>` head is
  *  still owned by the `unfiled` shape even though its rows are keyed `PR-<n>`. Any other PR keeps the task's own id. */
 export function fixOwnershipIdFor(prTaskId: string | undefined, taskId: string): string {
@@ -839,17 +848,13 @@ export function fixRungTaskFor(
 ): { task: { id: string; title: string; risk: TaskRisk; acceptance: AcceptanceCriterion[]; budget_usd?: number; files: string[] }; synthetic: boolean } {
   const found = pr.taskId ? plan.tasks.find((t) => t.id === pr.taskId) : undefined;
   if (found) return { task: found as never, synthetic: false };
-  const branchTaskId = taskIdFromRunBranch(headRefName);
-  const syntheticLaneId = branchTaskId && /^(?:RETRO|TRIAGE-.+|PLAN-.+|APPROVE-.+)$/.test(branchTaskId)
-    ? branchTaskId
-    : undefined;
   return {
     task: {
       // A plan-only lane PR deliberately has no credited task, even when its body carries a lane
       // trailer. The fix rung still needs the lane identity to recognize that
       // `run-RETRO-*`/TRIAGE/PLAN/APPROVE is its own head. Restrict this fallback to the four
       // orchestrator lane namespaces; a synthetic PR on `run-W1-T*` remains foreign and refused.
-      id: (pr.taskId === UNFILED_RUN_SENTINEL ? undefined : pr.taskId) ?? syntheticLaneId ?? escalationTaskIdFor(pr),
+      id: fixRungTaskId(pr, headRefName),
       title: `PR #${pr.prNumber}`,
       risk: DEFAULT_RISK,
       acceptance: body ? parseAcceptanceBlock(body) : [],
@@ -22234,13 +22239,10 @@ export interface FixCiWaitHandoff {
 const isFixCiWaitRow = (row: Record<string, unknown>) => row.step === FIX_CI_WAIT_HANDOFF_STEP ||
   (row.step === "fix.live_round_resumed" && row.ci_wait_handoff === true);
 
-function ownsFixCiWaitRow(row: Record<string, unknown>, pr: OpenPrView): boolean {
-  return row.task_id === fixLedgerTaskIdFor(pr) && row.pr_number === pr.prNumber &&
-    row.pr_url === pr.prUrl && row.head_sha === pr.headSha;
-}
-
 function pendingFixCiHandoff(lines: readonly Record<string, unknown>[], pr: OpenPrView): FixCiWaitHandoff | undefined {
-  const own = (entry: Record<string, unknown>) => ownsFixCiWaitRow(entry, pr);
+  const taskId = fixRungTaskId(pr, pr.headRefName);
+  const own = (entry: Record<string, unknown>) => entry.task_id === taskId && entry.pr_number === pr.prNumber &&
+    entry.pr_url === pr.prUrl && entry.head_sha === pr.headSha;
   if (lines.some((entry) => own(entry) && entry.step === "fix.live_round_resumed" && entry.ci_wait_handoff === true)) return undefined;
   const row = lines.findLast((entry) => own(entry) && entry.step === FIX_CI_WAIT_HANDOFF_STEP);
   const handoff = row?.handoff as Partial<FixCiWaitHandoff> | undefined;
@@ -22256,7 +22258,7 @@ export function consumeFixCiHandoff(
 ): boolean {
   const latest = pendingFixCiHandoff(rows, pr);
   if (latest?.roundId !== resume.handoff.roundId) return false;
-  log("fix.live_round_resumed", { task_id: fixLedgerTaskIdFor(pr), pr_number: pr.prNumber, pr_url: pr.prUrl,
+  log("fix.live_round_resumed", { task_id: fixRungTaskId(pr, pr.headRefName), pr_number: pr.prNumber, pr_url: pr.prUrl,
     head_sha: pr.headSha, round_id: latest.roundId, ci_wait_handoff: true, ci: resume.state });
   return true;
 }
