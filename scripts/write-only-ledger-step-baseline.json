@@ -1417,7 +1417,8 @@
     "review.withheld_exhausted": "W1-T13945: the hold record for an input whose every eligible evaluator withheld its verdict, naming each attempt for the operator; only its writer reads it, to escalate once per head and input.",
     "queue_judge.escalation_closed": "W1-T14651: an audit row for the operator that the judge closed one of its own floor escalations the corrected rule admits; the closed issue carries the state, so nothing re-reads the row.",
     "queue_judge.escalation_close_failed": "W1-T14651: a diagnostic for a failed close of a floor escalation; it records the error and the next pass retries the close, so nothing re-reads the row.",
-    "dispatch.expedited": "W1-T14654: an audit row for the operator, one per expedited start with its reason and lane share; nothing decides on it",
+    "dispatch.expedited": "W1-T14654: the expedited start and its lane share; the start marker also supports reading legacy turn history.",
+    "dispatch.expedite_yielded": "W1-T15196: the one-lane turn decision and both queue heads' measured waits, recorded for the operator.",
     "sweep.review_expedited": "W1-T15195: an audit row for each expedited review admission, recording its reason and share of the live review width.",
     "memory.shed": "W1-T15181: an audit row for the operator, one per child the container-shed rung ended, with its outcome; the rung decides from its in-memory episode, so nothing re-reads the row.",
     "memory.shed_held": "W1-T15181: an audit row for the operator, at most one per shed episode, naming the condition missing; nothing decides on it.",
@@ -1479,6 +1480,7 @@
     "ci_judge.reused": "PR-unfiled ci-judge reuse: an audit row that a prior verdict was reposted for an unchanged patch id; the verdicts file carries the state, and nothing decides on the row.",
     "ci_judge.verdicts_unreadable": "PR-unfiled ci-judge reuse: a diagnostic that the verdicts file could not be read, so the pass judged afresh; it is rewritten on the same pass, and nothing re-reads the row.",
     "typecheck.waited_for_worktree": "W1-T15169: a stderr line that one npm run typecheck waited for another of the same worktree, naming the holder pid and the wait; the lock itself decides, and nothing reads the line.",
-    "typecheck.worktree_beat_failed": "W1-T15169: a stderr diagnostic that a worktree typecheck lock could not be beaten because it was already released or taken over; the holder runs on, and nothing reads the line."
+    "typecheck.worktree_beat_failed": "W1-T15169: a stderr diagnostic that a worktree typecheck lock could not be beaten because it was already released or taken over; the holder runs on, and nothing reads the line.",
+    "inbox.drafts_prune_deferred": "2026-11-28: the receipt that the draft rung's orphan prune met a busy proposal registry lock and left the prune to the next pass; the rung goes on drafting, so nothing decides on the row."
   }
 }

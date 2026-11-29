@@ -1108,6 +1108,7 @@ import {
   createProposalShardReader,
   proposalShardDir,
   pruneOrphanedDraftsAsync,
+  ProposalRegistryBusyError,
   parseProposalRegistry,
   parseSupersedesExpr,
   deriveTaskReferent,
@@ -1386,7 +1387,7 @@ import { cashInvoiceAccounts, costExportDigest, newestCostExportAsync, readCashI
   recordCashInvoiceVerdicts, type CashInvoiceReconciliation, type CostExportSource } from "./lib/cash-invoice-reconcile.js";
 import { askDecisionModel, decisionsCommand } from "./lib/decision-model.js";
 import { judgeReplayCommand, parseJudgeReplayLane, replayJudgeCorpus } from "./lib/judge-replay-batch.js";
-import { reviewTriageCandidates, triagePullRequest } from "./lib/review-triage.js";
+import { printedReviewTriageScores, reviewTriageCandidates, triagePullRequest } from "./lib/review-triage.js";
 import {
   PROGRESS_WATCHDOG_READ_STEPS,
   captureDiagnosticsBundle,
@@ -38547,7 +38548,15 @@ export function buildInboxDraftHook(
       const ledgerPath = planningStore?.ledgerPath ?? ledgerPathFor(config);
 
       const draftsPath = join(inboxRoot, "state", "inbox-drafts.json");
-      const pruned = await pruneOrphanedDraftsAsync(draftsPath, registryPath, shardReader);
+      // 2026-11-28: the prune is housekeeping, so a busy registry lock defers it to the next pass instead of
+      // ending the rung. At 16:17Z a 2 s lock deadline here threw to the outer catch and the pass drafted nothing.
+      let pruned: Awaited<ReturnType<typeof pruneOrphanedDraftsAsync>>;
+      try {
+        pruned = await pruneOrphanedDraftsAsync(draftsPath, registryPath, shardReader);
+      } catch (e) {
+        if (!(e instanceof ProposalRegistryBusyError)) throw e;
+        log("inbox.drafts_prune_deferred", { outcome: e.outcome, error: e.message });
+      }
       if (pruned && pruned.count > 0) log("inbox.drafts_pruned", { count: pruned.count, bytes_before: pruned.bytesBefore, bytes_after: pruned.bytesAfter });
       // ── W1-T2569: THE RE-ENTRANCY GUARD ───────────────────────────────────────────────────
       // THE BOUND STOPS AWAITING; IT DOES NOT CANCEL. `DEFAULT_SWEEP_WALL_CLOCK_BOUND_MS`
@@ -44972,7 +44981,7 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "decisions",
-    syntax: "rmd decisions probe --candidate <name> --input-file <file> --questions-file <file> [--role <role>]",
+    syntax: "rmd decisions probe --candidate <name> --input-file <file> --questions-file <file> [--role <role>] | rmd decisions triage-scores",
     summary: "Ask one decision model one question set about one input, and print the row it wrote.",
     detail: "W1-T12416: sends ONE paid cash request to a candidate named in the decision_models section of .remudero/mounts.yaml. The questions file is a JSON array of yes-no, choice (2 to 255 typed options) and score (2 to 10 ordered levels) questions, each with a name and instructions; a bad set is refused before any reservation. The request reserves on its input size plus a 64-token output margin against the normal daily cash cap, settles from the reply's usage at the candidate's own price row, and writes one decision.answered row: role, input digest, candidate, deployment, served model, latency, reserved and settled dollars, usage, and each question's distribution, abstention or rejection. A candidate whose cashDeploymentEndpoints entry or key is missing is unavailable and sends nothing. Shadow only: no gate, route or judge reads the row. Exit 0 answered, 1 refused, unavailable or failed, 2 bad usage.",
   },
@@ -46186,7 +46195,8 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     (dir, sinceMs, login) => ghBrokerLoginStatus(dir, sinceMs, { login }),
   )],
   ["routing-ab", async (rest) => await routingAbCommand(rest, { classifyAttempt: attributeAttemptOutcome })],
-  ["decisions", async (rest) => await decisionsCommand(rest, (config, request) => askDecisionModel(config, request), { repoRoot })],
+  ["decisions", async (rest) => await decisionsCommand(rest, (config, request) => askDecisionModel(config, request),
+    { repoRoot, reviewTriageScores: printedReviewTriageScores })],
   ["cash-reconcile", async (rest) => await cashReconcileCommand(rest)],
   ["judge-replay", async (rest) => await judgeReplayCommand(rest, (config, request) => replayJudgeCorpus(config, request), { repoRoot, lane: parseJudgeReplayLane(rest) })],
   ["progress-watchdog", (rest) => progressWatchdogCommand(rest)],
