@@ -405,7 +405,7 @@ import { classifyGardenerStep, productionGardenerOverseerPorts, runGardenerOvers
 import { assertOpsCheckoutAtPin, opsPlanLandingPreflight, planGardenSpec, productionPlanGardenOps } from "./lib/plan-gardener.js";
 import { backlogGardenSpec } from "./lib/backlog-gardener.js";
 import { queueJudgeGardenSpec, queueJudgeRouteWindow, type QueueJudgeSources } from "./lib/queue-judge-gardener.js";
-import { redesignGardenSpec } from "./lib/redesign-gardener.js";
+import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
 import { SCOUT_WINDOW_MS, scoutGardenSpec } from "./lib/scout-gardener.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
 import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, runConfigGarden } from "./lib/config-gardener.js";
@@ -749,7 +749,7 @@ import {
   type AsyncIssueGateway,
   type IssueGateway,
   type OpenIssue,
-  type PresenceMode, prReferentFromIssueText, loadEscalationLinkSecret, issueUrlRepository, escalationIssueRepositories,} from "./lib/escalate.js";
+  type PresenceMode, prReferentFromIssueText, loadEscalationLinkSecret, operatorNotifyLogins, issueUrlRepository, escalationIssueRepositories,} from "./lib/escalate.js";
 import {
   boardPrsRestArgs,
   checkRunsRestArgs,
@@ -2364,6 +2364,9 @@ export function spawnRmdReviewForFreshTree(
   onExit?: (exit: FreshTreeExit) => void,
 ): Promise<number> {
   return new Promise<number>((resolve, reject) => {
+    // W1-T14916: a review whose freshness read outlasted the drain lock release starts no child; the runner skips it.
+    const retiredBy = workerSpawnRetiredBy();
+    if (retiredBy !== undefined) { reject(new WorkerSpawnRetiredError(retiredBy)); return; }
     const prepared = materializeMainEntryFromStore(worktree, store.storeRoot);
     // W1-T12227: a commit the store has no build for gets one, not awaited; this child still runs tsx, a later one the bundle.
     if (store.fill !== undefined && prepared.lookup.outcome === "miss" && FILLABLE_STORE_MISSES.has(prepared.lookup.reason)) {
@@ -2455,15 +2458,18 @@ export function buildReviewerCodeFreshnessGate(
   return reviewerCodeStartGate(readFreshness, log, next, (deps) => [...reviewOptionFlags(deps), JUDGE_AT_OWN_START_FLAG], reviewFromFreshTree);
 }
 
-/** W1-T10269 — the escalation's issue gateway, assigning each issue it files to the repo owner
- *  (escalation by assignment: Remudero Issues are the alert channel). */
+/** W1-T10269 — the escalation's issue gateway, assigning each issue it files to the configured operator
+ *  logins (escalation by assignment: Remudero Issues are the alert channel). W1-T15282: never the repo
+ *  owner, an organization here; with no list nobody is assigned. */
 export function assigningIssueGateway(owner: string, repo: string, log: (step: string, extra?: Record<string, unknown>) => void,
-  gateway: AsyncIssueGateway = ghIssueGatewayAsync(owner, repo)): AsyncIssueGateway {
+  operatorLogins: readonly string[] | undefined, gateway: AsyncIssueGateway = ghIssueGatewayAsync(owner, repo)): AsyncIssueGateway {
+  const assignees = operatorNotifyLogins(operatorLogins);
+  if (assignees.length === 0) return gateway;
   return {
     ...gateway,
     create: async (title, body, labels) => {
       const url = await gateway.create(title, body, labels);
-      await ghTextAsync(["issue", "edit", url, "--repo", `${owner}/${repo}`, "--add-assignee", owner]).catch((error: unknown) =>
+      await ghTextAsync(["issue", "edit", url, "--repo", `${owner}/${repo}`, "--add-assignee", assignees.join(",")]).catch((error: unknown) =>
         log("reviewer.regression_assign_failed", { issue_url: url, error: String((error as Error)?.message ?? error) }));
       return url;
     },
@@ -2509,7 +2515,7 @@ export function buildReviewerHealthRoute(
   const git = gitIn(repoDir);
   const runId = `reviewer-health-${systemClock.now()}`;
   const self = (): { owner: string; repo: string } => resolveOwnerRepo();
-  const escalation = { issues: issues ?? assigningIssueGateway(self().owner, self().repo, log), ledgerPath, runId };
+  const escalation = { issues: issues ?? assigningIssueGateway(self().owner, self().repo, log, config.operatorGithubLogins), ledgerPath, runId };
   const repairLane = lane ?? reviewerRevertLane(self().owner, self().repo, config, ledgerPath, runId);
   const statePath = reviewerHealthStatePath(dirname(ledgerPath));
   const readRows = (cursor: Parameters<typeof readReviewerHealthRows>[1]) => readReviewerHealthRows(dirname(ledgerPath), cursor);
@@ -2972,7 +2978,14 @@ export function codeScanningJudgeDeps(
               outPath: join(config.root, "tmp", `risk-judge-settings-${runId}.json`),
             });
             const mount = resolveRiskJudgeRoleMount(loadMounts(mountsPath(repoRoot)));
-            return realRiskJudge({ mount, cwd: config.root, settingsFile, spawn, spend, shadowLog: log })(input);
+            // W1-T14916: a spawn a retired daemon withheld is not an empty answer; throw so the gate writes no ruling.
+            const raw = spawn ?? benchmarkNonDispatchSpawn("risk-judge");
+            const guarded: typeof spawnWorker = async (args) => {
+              const result = await raw(args);
+              if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
+              return result;
+            };
+            return realRiskJudge({ mount, cwd: config.root, settingsFile, spawn: guarded, spend, shadowLog: log })(input);
           },
           escalate: () => "",
         },
@@ -3037,7 +3050,14 @@ export function handedOffHeadRiskJudge(
           });
           const mount = resolveRiskJudgeRoleMount(loadMounts(mountsPath(repoRoot)));
           const judged = { ...input, change: { ...input.change, changeView: withoutRiskJudgePatches(await readViewOnce()) } };
-          return realRiskJudge({ mount, cwd: config.root, settingsFile, spawn, spend, signal, shadowLog: log })(judged);
+          // W1-T14916: a withheld spawn (either tier) throws rather than parsing its empty text as unparseable.
+          const raw = spawn ?? benchmarkNonDispatchSpawn("risk-judge");
+          const guarded: typeof spawnWorker = async (args) => {
+            const result = await raw(args);
+            if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
+            return result;
+          };
+          return realRiskJudge({ mount, cwd: config.root, settingsFile, spawn: guarded, spend, signal, shadowLog: log })(judged);
         },
         escalate: (verdict, action) =>
           escalateImpl(
@@ -3066,7 +3086,7 @@ import { dropDerivativeAggregateCiFailure } from "./lib/derivative-ci-failure.js
 import { applyCorrection } from "./lib/correct.js";
 import { projectHeldTaskQuestionGates, renderHeldTaskQuestions } from "./lib/human-gate.js";
 import { DEFAULT_PRUNE_GRACE_MS, appendQuestion, ghJson, ghRateLimitRefusalUnknown, type GhRateLimitRefusal, parseDecisionRequest, parseFollowups, parseLearningsUsed, parseSkillsUsed, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, runWorktreeReapRung, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, cacheTokenLedgerFields, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, noPrReportExcerpt, foreignTreeStandDownReason, listRegisteredWorktrees, readRunLock, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, resolveCommitAssignment, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, writeRunLock, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, openUsageProbeSession, type UsageProbeQueryFn, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
-import { healedReviewerTreeTools, workerHeadroomTiming } from "./lib/worker.js";
+import { healedReviewerTreeTools, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
 import {
   QuietRoundEndedError, createQuietBoundHistory, guardSpawnWithQuietWatchdog, productionQuietWorkerJudge, quietHistoryOptions,
   runQuietWorkerWatchdog, type QuietBoundHistory, type QuietWorkerJudge,
@@ -3232,6 +3252,7 @@ export function buildEscalationTriageRuntime(
     windowMs?: () => number;
     client?: () => Pick<DaemonClient, "submitFeedback" | "listFeedback">;
     judge?: (e: Escalation) => Promise<EscalationJudgeVerdict>;
+    spawnJudge?: typeof spawnWorker;
     amend?: (e: Escalation, deps: EscalateDeps<AsyncIssueGateway>) => Promise<string>;
     kick?: (e: Escalation) => void;
   } = {},
@@ -3318,8 +3339,17 @@ export function buildEscalationTriageRuntime(
             !!previousCause && !!e.cause && previousCause !== e.cause },
         };
       },
-      judge: io.judge ?? (async (e) => realEscalationJudge({ mounts: loadMounts(mountsPath(root)),
-        cwd: root, settingsFile: join(resolveInstallRoot(config), "settings", "worker.json") })(e)),
+      judge: io.judge ?? (async (e) => {
+        const spawn = io.spawnJudge ?? benchmarkNonDispatchSpawn("escalation-summary");
+        return realEscalationJudge({ mounts: loadMounts(mountsPath(root)),
+          cwd: root, settingsFile: join(resolveInstallRoot(config), "settings", "worker.json"),
+          spawn: async (args) => {
+            const result = await spawn(args);
+            if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
+            return result;
+          },
+        })(e);
+      }),
       execute: {
         feedback_reply: async (e) => {
           const id = feedbackId(e);
@@ -6427,7 +6457,15 @@ function gitStatusResult(git: (args: string[]) => string, args: string[]): { sta
  * re-applies the branch's change only where it still applies to the merged task and edits ONLY the conflicted plan
  * paths. The pushed merge commit must preflight clean, so a head that fails `planPrPreflight` is never pushed.
  */
-async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promise<{ outcome: "pushed" | "refused" | "metadata-repaired"; headSha?: string; reason?: string; preflight?: PlanPrPreflightResult }> {
+/** W1-T14916: a plan round whose worker never started is no refusal; its `fix.done` matches the fix rung's, spending no
+ *  strike, so a retired daemon's withheld round cannot count toward the refused-twice exhaustion. */
+function planRoundNotStarted(error: WorkerNotStartedError, round: Record<string, unknown> | undefined,
+  log: (step: string, fields: Record<string, unknown>) => void): { outcome: "not-started"; reason: string } {
+  if (round) log("fix.done", { ...round, subtype: "admission_abandoned", worker_exit: "not_spawned", cost_usd: 0, num_turns: 0 });
+  return { outcome: "not-started", reason: error.message };
+}
+
+async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promise<{ outcome: "pushed" | "refused" | "metadata-repaired" | "not-started"; headSha?: string; reason?: string; preflight?: PlanPrPreflightResult }> {
   const { pr, deps, worktreePath } = input;
   const git = deps.runGit ?? ((args: string[]) => hostWorktreeGit(worktreePath, args));
   const preflight = (tree: string, sha: string, meta: { title: string; body: string }) => deps.preflight
@@ -6502,6 +6540,7 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
     if (roundId) deps.log("fix.done", { ...roundFields(), subtype: "success", pushed_head_sha: sha });
     return { outcome: "pushed", headSha: sha, preflight: verdict };
   } catch (error) {
+    if (error instanceof WorkerNotStartedError) return planRoundNotStarted(error, roundId ? roundFields() : undefined, deps.log);
     const reason = String((error as Error)?.message ?? error);
     deps.log("sweep.plan_round.error", { pr_number: pr.prNumber, head_sha: pr.headSha, reason });
     return refuse(reason);
@@ -6514,7 +6553,7 @@ function fixRoundCommitMessage(report: string, subject: string): string {
   return [subject, ...trailers].join("\n\n");
 }
 
-export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Promise<{ outcome: "pushed" | "refused" | "metadata-repaired"; headSha?: string; reason?: string; preflight?: PlanPrPreflightResult }> {
+export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Promise<{ outcome: "pushed" | "refused" | "metadata-repaired" | "not-started"; headSha?: string; reason?: string; preflight?: PlanPrPreflightResult }> {
   if (input.conflict === true) return runPlanScopedConflictRound(input);
   const { pr, deps, worktreePath } = input;
   const git = deps.runGit ?? ((args: string[]) => hostWorktreeGit(worktreePath, args));
@@ -6616,6 +6655,7 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
     deps.log("fix.done", { ...roundFields(), subtype: "success", pushed_head_sha: sha });
     return { outcome: "pushed", headSha: sha, preflight: verdict };
   } catch (error) {
+    if (error instanceof WorkerNotStartedError) return planRoundNotStarted(error, roundId ? roundFields() : undefined, deps.log);
     const reason = String((error as Error)?.message ?? error);
     deps.log("sweep.plan_round.error", { pr_number: pr.prNumber, head_sha: pr.headSha, reason });
     return refuse(reason);
@@ -24945,6 +24985,15 @@ async function retroCommand(
       config,
       prompt,
     });
+    // W1-T14916: a retro whose worker never started has synthesized nothing. Stand down before the
+    // harness regenerates its own artifacts, which would otherwise publish an orientation-only PR
+    // and advance the marker past runs no Architect read.
+    if (worker.notStarted) {
+      log("retro.no_op", { reason: "admission abandoned before a worker started", subtype: worker.subtype });
+      say(`retro no-op — worker not started (${worker.notStarted}); nothing to PR`);
+      worktreeRemove(repoDir, worktreePath);
+      return 1;
+    }
     // W1-T3746: the cash worker cannot commit MASTER-PLAN.md. Run the shared bridge before the
     // harness regenerates its derived artifacts, so the existing no-op guard and publication path
     // observe the worker's substantive edit. A shell-capable retro has a non-zero commit count
@@ -26285,8 +26334,25 @@ export function onCircuitBreakWithVerifier(
     const page = () => escalateCircuitBreak(task, { owner: ctx.owner, repo: ctx.repo, ledgerPath: ctx.ledgerPath, runId: ctx.runId, issues: ctx.issues });
     if (!ctx.judge) return page();
     // Settles off the selection pass; a throw anywhere still pages (the judge route never throws on its own).
-    return judgeDispatchBreak(task, detail, stall.verdict, { repo: ctx.repo, ledgerPath: ctx.ledgerPath, runId: ctx.runId, judge: ctx.judge, mainEvidence: ctx.mainEvidence })
-      .then((decision) => { if (decision === "escalate") page(); }, page);
+    let judgeWithheld = false;
+    const judge = async (input: Parameters<DispatchBreakJudge>[0]) => {
+      try {
+        return await ctx.judge!(input);
+      } catch (error) {
+        if (error instanceof WorkerNotStartedError) {
+          // The daemon retired before this judge could run. Keep this breaker due for its successor.
+          judgeWithheld = true;
+          return undefined;
+        }
+        throw error;
+      }
+    };
+    return judgeDispatchBreak(task, detail, stall.verdict, { repo: ctx.repo, ledgerPath: ctx.ledgerPath, runId: ctx.runId, judge, mainEvidence: ctx.mainEvidence })
+      .then((decision) => { if (!judgeWithheld && decision === "escalate") page(); }, (error: unknown) => {
+        // A retired daemon never got a ruling. Leave the breaker due for its successor, while real
+        // judge failures retain the established page-as-backstop behavior.
+        if (!judgeWithheld && !(error instanceof WorkerNotStartedError)) page();
+      });
   };
 }
 
@@ -28580,10 +28646,13 @@ export function fleetLaneSamenessJudge(
           ...buildInboxDraftSpawnArgs({ cwd: config.root, settingsFile, mount, config, prompt, disallowedTools: INBOX_DRAFT_DISALLOWED_TOOLS }),
           onSelectionAssignment: undefined,
         });
+        // W1-T14916: a judge a retired daemon withheld answered nothing; the pass stops rather than file both findings.
+        if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
         const answer = /\{[^{}]*\}/.exec(result.text)?.[0];
         const parsed = answer === undefined ? undefined : (JSON.parse(answer) as { answer?: unknown }).answer;
         return parsed === "same" || parsed === "distinct" ? parsed : "unavailable";
       } catch (e) {
+        if (e instanceof WorkerNotStartedError) throw e;
         log("fleet_lane.sameness_judge_failed", { error: String((e as Error)?.message ?? e) });
         return "unavailable";
       }
@@ -29495,9 +29564,12 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     }
     // W1-T9925: the queue judge re-ranks queued tasks by measured cost of delay through its own reviewed plan PR.
     case "redesign": {
-      const d = deps("redesign", raiseDuplicate);
+      const redesignDeps = deps("redesign", raiseDuplicate);
       const judge = issueRevalidationRunTaskPorts({ owner, repo, repoRoot, stateDir, log });
-      return gardenPass(redesignGardenSpec(d, { judgeText: (prompt) => judge.judgeText(prompt, 0) }), d);
+      // W1-T14882: the plan case's ops source; its sealed landing records each redesign record's own outcome.
+      const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log, landTaskFiles: redesignOpsLandTaskFiles(log, undefined, { codeRoot: repoRoot }) });
+      const pass = gardenPass(redesignGardenSpec(redesignDeps, { judgeText: (prompt) => judge.judgeText(prompt, 0) }, ops), redesignDeps);
+      return withDue(async () => { await pass(); await ops.settled(); }, pass.due!);
     }
     case "queue-judge": {
       const d = deps("queue-judge", raiseDuplicate);
@@ -29611,7 +29683,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       const spec = flowGardenSpec(d, {
         owner, repo, mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
         admission: { owner, repo, settings: config.contributorAdmission },
-        escalate: sreOperatorEscalation({ owner, repo, ledgerPath: join(stateDir, LEDGER_FILENAME), log }),
+        escalate: sreOperatorEscalation({ owner, repo, ledgerPath: join(stateDir, LEDGER_FILENAME), log, operatorLogins: config.operatorGithubLogins }),
       });
       const pass = gardenPass(spec, d);
       return lowYieldGardenPass(stateDir, "flow-remedy", pass, {
@@ -29624,7 +29696,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       const d = deps("fix-lane", raiseDuplicate);
       return gardenPass(fixLaneGardenSpec(d, {
         owner, repo, mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
-        escalate: sreOperatorEscalation({ owner, repo, ledgerPath: join(stateDir, LEDGER_FILENAME), log }),
+        escalate: sreOperatorEscalation({ owner, repo, ledgerPath: join(stateDir, LEDGER_FILENAME), log, operatorLogins: config.operatorGithubLogins }),
       }), d);
     }
     // W1-T4439: aggregate complete coverage-shard shadow records before W1-T4406
@@ -31347,6 +31419,7 @@ export async function serveCommand(
     board: boardDeps,
     boardSnapshotSource: boardProjection,
     modelApprovals: config.modelApprovals,
+    operatorGithubLogins: config.operatorGithubLogins,
     // panel-graph.ts reloads plan/tasks.yaml fresh on every GET /v1/trace (its own header) --
     // planPath alone is enough, no snapshot needed here the way board.ts's does.
     // `statusGithub` backs GET /v1/drain/preview's (W1-T140) merged-set derivation --
@@ -39415,7 +39488,14 @@ export async function routeVerifyHumanBacklog(
     }
   }
   for (const shard of toJudge) {
-    const verdict = await judgeVerifyHumanShard(shard, { judge: deps.judge });
+    let verdict: VerifyHumanVerdict;
+    try {
+      verdict = await judgeVerifyHumanShard(shard, { judge: deps.judge });
+    } catch (error) {
+      // W1-T14916: a judge that never started writes no verdict row, so the shard stays due.
+      if (error instanceof WorkerNotStartedError) break;
+      throw error;
+    }
     // UNCONDITIONAL, and BEFORE either arm: a crash between the verdict and its effect leaves
     // the verdict readable rather than leaving a silent gap.
     deps.appendRow(verifyHumanVerdictRow(shard, verdict, deps.runId) as LedgerLine);
@@ -42128,6 +42208,8 @@ export async function dispatchAlertFixRun(
       subtype: worker.subtype,
       ...workerLedgerFields(worker),
     });
+    // W1-T14916: a fix that never started is not a dispatched alert: the lane writes no alert-lane.dispatched row.
+    if (worker.notStarted) throw new WorkerNotStartedError(worker.notStarted);
 
     const workerReport = parseReport(workerTranscript(worker));
     const owned = (workerReport?.prUrl ?? "") === "" && repairHarnessOwnsGit({ provider: worker.provider, tools: toolBound, harnessCommit: workerHarnessCommit(worker) });
@@ -42148,6 +42230,7 @@ export async function dispatchAlertFixRun(
       log("alert-fix.no_pr", { subtype: worker.subtype });
     }
   } catch (e) {
+    if (e instanceof WorkerNotStartedError) throw e;
     log("alert-fix.error", { error: String((e as Error)?.message ?? e) });
   } finally {
     rmSync(bodyFile, { force: true });
@@ -42348,6 +42431,8 @@ export async function dispatchMainRepairFixRun(
       promptFor: ({ harnessOwnsGit }) => mainRepairFixPrompt(request, bodyFile, harnessOwnsGit),
     });
     log("main-repair.dispatched_worker", { session_id: worker.sessionId, subtype: worker.subtype, ...workerLedgerFields(worker) });
+    // W1-T14916: a worker that never started is not a fix run that opened no PR; the lane decides what it means.
+    if (worker.notStarted) throw new WorkerNotStartedError(worker.notStarted);
     let prUrl = parseReport(workerTranscript(worker))?.prUrl;
     const owned = !prUrl && repairHarnessOwnsGit({ provider: worker.provider, tools: toolBound, harnessCommit: workerHarnessCommit(worker) });
     if (owned) {
@@ -42809,9 +42894,16 @@ export function mainRepairLaneFor(
         ...(outcomes.reason === undefined ? {} : { reason: outcomes.reason }) });
       return outcomes;
     },
-    openFixPr: (request) => {
+    openFixPr: async (request) => {
       testFilesBySha.set(request.offendingSha, request.testFiles);
-      return dispatchFix(owner, repo, config, request, ledgerPath, runId);
+      try {
+        return await dispatchFix(owner, repo, config, request, ledgerPath, runId);
+      } catch (error) {
+        // W1-T14916: a fix run a retired daemon withheld never ran, so it is neither a refusal nor a PR. This process
+        // reports nothing; its successor finds the attempt unreported and dispatches it again (W1-T13134's lost run).
+        if (error instanceof WorkerNotStartedError && workerSpawnRetiredBy() !== undefined) return new Promise<never>(() => {});
+        throw error;
+      }
     },
     openRevertPr: (request) =>
       openRevert(owner, repo, config, request, ledgerPath, runId, undefined, testFilesBySha.get(request.offendingSha) ?? []),
