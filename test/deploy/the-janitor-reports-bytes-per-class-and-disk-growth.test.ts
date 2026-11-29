@@ -188,7 +188,7 @@ test("W1-T14973: an orphan home worktree reports bytes for the tree being kept",
 test("W1-T14973: a protected listed home worktree is measured by the home-clone class", () => {
   const { fx, env } = setup();
   const { main, addWorktree } = repos(fx);
-  const tree = addWorktree("protected-home-tree");
+  const tree = addWorktree("protected-home-tree", "protected-home-tree-branch");
   writeFileSync(join(tree, "payload"), "kept worktree payload");
   const result = run(fx, {
     ...env,
@@ -226,7 +226,7 @@ test("W1-T14973: dry-run tsx reclaim is excluded from the kept cache size", () =
 test("W1-T14973: dry-run held-worktree retirement does not also project cache pruning", () => {
   const { fx } = setup();
   const { main, addWorktree } = repos(fx);
-  const tree = addWorktree("held-dry-run");
+  const tree = addWorktree("held-dry-run", "held-dry-run-branch");
   mkdirSync(join(tree, "node_modules"));
   writeFileSync(join(tree, ".gitignore"), "node_modules/\n");
   writeFileSync(join(tree, "node_modules", "payload"), Buffer.alloc(2 * 1024 * 1024, 0x32));
