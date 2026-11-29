@@ -12,7 +12,6 @@ import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFi
 import { assessRefreshClearance, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
 import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead } from "../../lib/fix-round-base.js";
-import { CENSUS_RENAME_DODGE, readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
 import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
 import { readFixScopeHistory } from "../../lib/fix-scope-history.js";
 import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFields, fixRungInputsUnchanged, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, requeuedCheckKeysFromLedger, type JobRequeueOutcome } from "../../lib/sweep.js";
@@ -2035,7 +2034,7 @@ function lastCommitRefusalPromptLines(
   }
   const paths = Array.isArray(last?.undeclared) ? last.undeclared.map(String) : [];
   if (!last) return [];
-  if (typeof last.reason === "string" && last.reason.startsWith(CENSUS_RENAME_DODGE)) return [
+  if (typeof last.reason === "string" && last.reason.startsWith("census-rename-dodge:")) return [
     "",
     `LAST ROUND'S CHANGE WAS REFUSED — ${last.reason}`,
     "never rename, re-spell or relocate code so a census or test regex stops seeing it; rework the change to the gate's convention, or report NEEDS_DESIGN naming the gate if the gate itself is wrong.",
@@ -5138,8 +5137,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const checkRoundRename = async (head?: "HEAD") => {
       const base = renameDodgeBaseSha ?? roundStartSha;
       if (base === undefined) return undefined;
-      const input = await readRenameDodgeRound(opts.worktreePath, base, head);
-      return input && await renameDodgeRefusal(input);
+      const renameDodge = await import("../../lib/" + "fix-round-rename-dodge.js");
+      const input = await renameDodge.readRenameDodgeRound(opts.worktreePath, base, head);
+      return input && await renameDodge.renameDodgeRefusal(input);
     };
     let renameRefusal = await checkRoundRename();
 

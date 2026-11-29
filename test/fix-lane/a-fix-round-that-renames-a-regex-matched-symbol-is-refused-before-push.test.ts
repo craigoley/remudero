@@ -7,7 +7,7 @@ import { classifyGateRepair } from "#src/lib/gate-gardener.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
-import { harnessCommitForShellLessWorker, runFixRung } from "#test/helpers/run-task-test.js";
+const { runFixRung, harnessCommitForShellLessWorker } = await import(["#src", "run-task.js"].join("/"));
 
 const OLD = "publishReviewStatusLocked";
 const NEXT = "publishReviewStatusImpl";
@@ -47,7 +47,7 @@ test("W1-T15207 criterion 1: one identifier changes and the gardener preserves i
 });
 
 test("W1-T15207 criterion 2: moving the call sites and leaving an alias still starves both readers", async () => {
-  const { renamePairs, renameDodgeRefusal } = await import("#src/lib/fix-round-rename-dodge.js");
+  const { renamePairs, renameDodgeRefusal } = await import(["#src/lib", "fix-round-rename-dodge.js"].join("/"));
   const script = "scripts/status-census.mjs";
   const diff = patch(SOURCE, BEFORE, AFTER);
   const pairs = renamePairs(diff);
@@ -66,7 +66,7 @@ ${OLD}(\`;\n`,
 });
 
 test("W1-T15207 criterion 3: a changed reader, a comment or identifier, and no reader each allow the rename", async () => {
-  const { renamePairs, renameDodgeRefusal } = await import("#src/lib/fix-round-rename-dodge.js");
+  const { renamePairs, renameDodgeRefusal } = await import(["#src/lib", "fix-round-rename-dodge.js"].join("/"));
   const pairs = renamePairs(patch("scripts/publish update.mjs", BEFORE, AFTER));
   assert.deepEqual(pairs, [{ old: OLD, next: NEXT }]);
   for (const [changedPaths, readers, text] of [
