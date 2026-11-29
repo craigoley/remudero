@@ -80,6 +80,7 @@ test("W1-T15199 criterion 3: cold and durable reads preserve arm evidence from t
 test("W1-T15199 criterion 4: each evidence read logs counts, timing, and any read error", () => {
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
+  env.NODE_V8_COVERAGE = "";
   const output = execFileSync(process.execPath, ["--test", "--import", "tsx", "--import",
     "./test/setup/tmp-hygiene.ts", "--test-name-pattern", "W1-T15199 criterion 4",
     "test/fix-lane-routing-learns-from-commit-acceptance.test.ts"], { cwd: REPO_ROOT, encoding: "utf8", env });
