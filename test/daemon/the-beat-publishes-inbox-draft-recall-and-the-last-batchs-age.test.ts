@@ -1,0 +1,75 @@
+/**
+ * 2026-11-29: scripts/fleet-heartbeat.sh publishes when the inbox draft rung last ran a batch, and the
+ * depends_on shortlist's recall summed across beats, so an off-host weekly check can see a drafting stall
+ * and know when the shortlist is ready to switch on (at least 100 measurable rows, recall at least 95%).
+ * Each case runs the real beat through the shared harness.
+ */
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+
+import { runBeat } from "#test/helpers/fleet-heartbeat-harness.js";
+
+const BATCH = (ts: string): string => JSON.stringify({ ts, run_id: "DAEMON-1", step: "inbox.draft_batch", eligible: 77, drafting: 3 });
+const RECALL = (ts: string, cited: number, inShortlist: number): string =>
+  JSON.stringify({ ts, run_id: "DAEMON-1", step: "inbox.draft_shortlist_recall", proposal_id: `p-${ts}`, mode: "full", k: 200, cited, in_shortlist: inShortlist, missed: [] });
+
+function field(published: string, key: string): string | undefined {
+  for (const line of published.split("\n")) if (line.startsWith(`${key}=`)) return line.slice(key.length + 1);
+  return undefined;
+}
+
+test("the beat publishes the newest draft batch's time and age, and no age when there is none", () => {
+  const beat = runBeat({ ledger: [BATCH("2026-11-28T14:44:04.000Z"), BATCH("2026-11-28T17:02:37.000Z")] });
+  assert.equal(field(beat.published, "draft_last_batch_ts"), "2026-11-28T17:02:37.000Z");
+  const age = Number(field(beat.published, "draft_last_batch_age_s"));
+  assert.ok(Number.isInteger(age) && age > 0, `the age is a whole number of seconds: ${age}`);
+  const none = runBeat({ ledger: [] });
+  assert.equal(field(none.published, "draft_last_batch_ts"), "none");
+  assert.equal(field(none.published, "draft_last_batch_age_s"), undefined, "no batch row means no age, never 0");
+});
+
+test("the beat sums recall over measurable rows only, and says it is still collecting below 100 of them", () => {
+  const beat = runBeat({ ledger: [RECALL("2026-11-28T12:16:47.000Z", 2, 2), RECALL("2026-11-28T13:00:00.000Z", 0, 0), RECALL("2026-11-29T05:39:53.000Z", 4, 3)] });
+  assert.equal(field(beat.published, "draft_recall_rows"), "3");
+  assert.equal(field(beat.published, "draft_recall_measurable"), "2", "a row that cites no open task measures nothing");
+  assert.equal(field(beat.published, "draft_recall_cited"), "6");
+  assert.equal(field(beat.published, "draft_recall_in_shortlist"), "5");
+  assert.equal(field(beat.published, "draft_recall_pct"), "83.3");
+  assert.equal(field(beat.published, "draft_recall_since"), "2026-11-28T12:16:47.000Z");
+  assert.equal(field(beat.published, "draft_recall_verdict"), "collecting — 2 of 100 measurable rows");
+});
+
+test("the beat adds only rows newer than the ones an earlier beat counted, so rotation cannot cap the count", () => {
+  const earlier = "since=2026-11-01T00:00:00.000Z\nlast_ts=2026-11-28T12:00:00.000Z\nrows=150\nmeasurable=99\ncited=200\nin_shortlist=192\n";
+  const beat = runBeat({
+    stateFiles: { "heartbeat-draft-recall.txt": earlier },
+    ledger: [RECALL("2026-11-28T11:00:00.000Z", 9, 0), RECALL("2026-11-28T12:00:00.000Z", 9, 0), RECALL("2026-11-28T12:30:00.000Z", 2, 2)],
+  });
+  assert.equal(field(beat.published, "draft_recall_rows"), "151", "the two rows at or before the last counted one are not counted again");
+  assert.equal(field(beat.published, "draft_recall_measurable"), "100");
+  assert.equal(field(beat.published, "draft_recall_cited"), "202");
+  assert.equal(field(beat.published, "draft_recall_in_shortlist"), "194");
+  assert.equal(field(beat.published, "draft_recall_since"), "2026-11-01T00:00:00.000Z", "the count keeps its original start");
+  assert.equal(field(beat.published, "draft_recall_verdict"), "ready — 96.0% over 100 measurable rows");
+  const below = runBeat({ stateFiles: { "heartbeat-draft-recall.txt": earlier.replace("in_shortlist=192", "in_shortlist=150") }, ledger: [RECALL("2026-11-28T12:30:00.000Z", 2, 2)] });
+  assert.equal(field(below.published, "draft_recall_verdict"), "BELOW — 75.2% over 100 measurable rows, under 95%");
+});
+
+test("two beats over one root count each recall row once, after the live file has rotated", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-beat-recall-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "state"), { recursive: true });
+  const live = (lines: string[]) => writeFileSync(join(root, "state", "ledger.ndjson"), lines.join("\n") + "\n");
+  live([RECALL("2026-11-28T12:00:00.000Z", 3, 3)]);
+  assert.equal(field(runBeat({ env: { RMD_ROOT: root } }).published, "draft_recall_cited"), "3");
+  // The first row has rotated out of the live file; the second beat must keep it and add only the new one.
+  live([RECALL("2026-11-28T13:00:00.000Z", 2, 1)]);
+  const second = runBeat({ env: { RMD_ROOT: root } }).published;
+  assert.equal(field(second, "draft_recall_cited"), "5");
+  assert.equal(field(second, "draft_recall_in_shortlist"), "4");
+  assert.equal(field(second, "draft_recall_since"), "2026-11-28T12:00:00.000Z");
+  assert.equal(field(runBeat({ env: { RMD_ROOT: root } }).published, "draft_recall_cited"), "5", "a beat with nothing new adds nothing");
+});
