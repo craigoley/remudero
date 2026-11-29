@@ -17985,30 +17985,76 @@ function isDetachedFixDispatchFailure(line: Record<string, unknown>): boolean {
   return line.step === "sweep.fix.dispatch_failed" && typeof line.pr_number === "number" && typeof line.head_sha === "string";
 }
 
-/** W1-T5951 — a CodeQL repair is dispatched unless its latest key row is followed by a dispatch failure for that key. */
-function codeqlBlockerDispatched(lines: ReadonlyArray<Record<string, unknown>>, key: string): boolean {
+/** W1-T5951 — a CodeQL repair is dispatched unless its latest key row is followed by a dispatch failure for that key.
+ *  W1-T15005: or by a review's wait on that key, or by a claim of a review of this head that came AFTER the latest key row
+ *  with no real round (fix.dispatch/fix.retrigger) since: the key row is written before child admission, so such a claim
+ *  shows a handoff that never ran. ORDER decides, never presence: a claim older than the latest key row, as an ended
+ *  review leaves on a reviewed head, releases nothing, and the dedup reads exactly as with no review rows at all. */
+function codeqlBlockerDispatched(lines: ReadonlyArray<Record<string, unknown>>, key: string,
+  pr: Pick<OpenPrView, "prNumber" | "headSha" | "prUrl" | "taskId">): boolean {
+  const fixTask = fixLedgerTaskIdFor(pr);
+  const reviewKey = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
   let dispatched = false;
-  let taskId: string | undefined;
+  let claimedSince = false;
+  let ranSince = false;
   for (const line of lines) {
-    if (line.dedupe_key !== key) continue;
-    if (line.step === CODEQL_BLOCKER_DISPATCH_STEP) {
-      dispatched = true;
-      if (typeof line.task_id === "string") taskId = line.task_id;
+    if (line.dedupe_key === key) {
+      if (line.step === CODEQL_BLOCKER_DISPATCH_STEP) [dispatched, claimedSince, ranSince] = [true, false, false];
+      else if (isDetachedFixDispatchFailure(line) || line.step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP) dispatched = false;
+      continue;
     }
-    else if (isDetachedFixDispatchFailure(line) ||
-      line.step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP) dispatched = false;
+    if (!dispatched || line.head_sha !== pr.headSha) continue;
+    if ((line.step === "fix.dispatch" || line.step === "fix.retrigger") && line.task_id === fixTask) ranSince = true;
+    else if (line.step === "review.pending_posted" && !ranSince && reviewRowNamesPr(line, reviewKey, pr.prUrl)) claimedSince = true;
   }
-  // The CodeQL marker is written before child admission. If a review claims the same head before
-  // a real fix.dispatch row exists, that marker records only a handoff attempt and must not keep
-  // the repair deduped after the review settles.
-  const head = key.slice(key.indexOf("@") + 1, key.indexOf("#"));
-  const prNumber = Number(key.slice(0, key.indexOf("@")));
-  const hasReviewAfterUnconfirmedHandoff = lines.some((line) => line.step === "review.pending_posted" &&
-    line.head_sha === head && (line.pr_number === prNumber || (taskId !== undefined && line.task_id === taskId)));
-  const hasRealDispatch = lines.some((line) => (line.step === "fix.dispatch" || line.step === "fix.retrigger") &&
-    line.head_sha === head && (taskId === undefined || line.task_id === taskId));
-  if (dispatched && hasReviewAfterUnconfirmedHandoff && !hasRealDispatch) return false;
-  return dispatched;
+  return dispatched && !(claimedSince && !ranSince);
+}
+
+/** W1-T15005: did the LATEST fix attempt on `pr`'s current head yield to a review of that head without running a round?
+ *  Then its acted fix disposition must not dedup the head. ORDER decides, never presence, so no-review-no-wait holds:
+ *  - A yield is a `sweep.fix_deferred_review_in_flight` row for this PR and head, or a claim of a review of this head
+ *    (review.pending_posted) that came after an acted fix disposition with no real round (fix.dispatch/fix.retrigger)
+ *    since: a detached handoff the review exposed. An older fix.dispatch does not cancel a yield; only a newer one does.
+ *  - A later acted fix disposition is the retry that yield allowed, and re-seeds the dedup once the review it waited on
+ *    has ended (its settled, aborted or held row, or a reclaim of the head) before it. A disposition the same pass wrote
+ *    next to its own wait (a detached round's acted row can land on either side of it) is the first after the yield; a
+ *    second always re-seeds, so a yield whose owner died with no row buys one retry, not a retry per pass.
+ *  - With no yield at all, which is every head no review waited on, the dedup is origin/main's for the same rows. */
+function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, unknown>>,
+  pr: Pick<OpenPrView, "prNumber" | "headSha" | "prUrl" | "taskId">): boolean {
+  const fixTask = fixLedgerTaskIdFor(pr);
+  const reviewKey = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
+  let attempted = false;
+  let ran = false;
+  let yieldRun: string | undefined;
+  let ended = false;
+  let retries = 0;
+  const yieldTo = (run: string) => { [yieldRun, ended, retries] = [run, false, 0]; };
+  for (const line of lines) {
+    if (line.head_sha !== pr.headSha || typeof line.step !== "string") continue;
+    const step = line.step;
+    if ((step === "fix.dispatch" || step === "fix.retrigger") && line.task_id === fixTask) {
+      [ran, yieldRun] = [true, undefined];
+    } else if (step === "sweep.disposed") {
+      if (line.acted !== true || line.pr_number !== pr.prNumber || typeof line.progress_escalated_key === "string" ||
+          (line.disposition !== "blocked-fixable" && line.disposition !== "conflicted")) continue;
+      [attempted, ran] = [true, false];
+      if (yieldRun !== undefined && (ended || ++retries >= 2)) yieldRun = undefined;
+    } else if (step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP) {
+      if (line.pr_number === pr.prNumber && typeof line.review_run === "string") yieldTo(line.review_run);
+    } else if (step === REVIEW_IN_PROCESS_RECLAIMED_STEP) {
+      if (line.pr_number === pr.prNumber) ended = true;
+    } else if (typeof line.run_id === "string" && reviewRowNamesPr(line, reviewKey, pr.prUrl)) {
+      if (step === "review.pending_posted") {
+        // A takeover hands the wait to the new owner; a fresh claim after an unconfirmed handoff starts one.
+        if (yieldRun !== undefined ? line.took_over_run_id === yieldRun : attempted && !ran) yieldTo(line.run_id);
+      } else if (line.run_id === yieldRun && (REVIEW_RUN_SETTLED_STEPS.has(step) || step === REVIEW_LANE_ABORTED_STEP ||
+          REVIEW_HELD_PASS_STEPS.has(step))) {
+        ended = true;
+      }
+    }
+  }
+  return yieldRun !== undefined;
 }
 
 /** W1-T9433 — a stand-down the FLEET placed on itself (a fleet PAUSE/STOP hold, worker-admission or host
@@ -20592,17 +20638,9 @@ function priorActionsFromLedger(
       // `review.posted`/`review.post_refused` branch above.
     }
   }
-  // A review claim that appeared after an acted sweep disposition can expose a detached handoff
-  // that never reached `fix.dispatch`. The disposition still says `acted:true`, but it did not
-  // start a round; release that stale dedup so a later pass can wait for the review and then retry.
-  // A real fix.dispatch/retrigger remains authoritative and keeps the existing same-head dedup.
-  for (const pr of openPrs ?? []) {
-    const taskId = fixLedgerTaskIdFor(pr);
-    const taskHead = `${String(taskId)}@${pr.headSha}`;
-    const hasReviewClaim = lines.some((line) => line.step === "review.pending_posted" && line.head_sha === pr.headSha &&
-      reviewRowNamesPr(line, reviewLedgerKeyFor(pr.taskId, pr.prNumber), pr.prUrl));
-    if (hasReviewClaim && !realFixDispatches.has(taskHead)) fixed.delete(`${pr.prNumber}@${pr.headSha}`);
-  }
+  // W1-T15005: an acted fix disposition whose attempt yielded to a review of the head ran no round: in order, see
+  // fixAttemptYieldedToReview. A head no review waited on keeps exactly the dedup above.
+  for (const pr of openPrs ?? []) if (fixAttemptYieldedToReview(lines, pr)) fixed.delete(`${pr.prNumber}@${pr.headSha}`);
   for (const [prHead, taskHead] of voidedFixes) if (!realFixDispatches.has(taskHead)) fixed.delete(prHead);
   for (const prHead of shedFixes.values()) fixed.delete(prHead);
   // W1-T5840 — a delivered FAILURE that a newer GitHub success contradicts is not a standing
@@ -28449,7 +28487,7 @@ async function runSweepPinned(
         const codeqlDedupAlert = disposition === "blocked-fixable" ? repairableCodeqlBlocker(pr) : undefined;
         if (codeqlDedupAlert) {
           const key = codeqlBlockerDedupeKey(pr, codeqlDedupAlert);
-          alreadyDone = codeqlBlockerDispatched(ledgerLines, key);
+          alreadyDone = codeqlBlockerDispatched(ledgerLines, key, pr);
           if (alreadyDone) {
             dedupStandDownReason = `CodeQL blocker repair already dispatched for ${key} — an unchanged PR, head and alert start no second worker`;
           }
