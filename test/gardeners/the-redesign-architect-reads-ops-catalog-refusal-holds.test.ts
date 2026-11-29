@@ -390,3 +390,23 @@ test("W1-T14882 criterion 2: a record an earlier landing held is released when a
   assert.deepEqual([later?.outcome, later?.content_sha], ["released", undefined], "the later set-aside names only the path");
   assert.deepEqual(redesignOpsHeld(rows, clock.now()), [], "the set-aside record is free for another attempt");
 });
+
+test("W1-T14882 criterion 2: a record whose landing PR the operator closed stays held when a later landing sets it aside", async () => {
+  const input = { relPath: OPS_SHARD, content: record(OPS_ID), claim: "the record is amended", proof: `grep: amendment in ${OPS_SHARD}` };
+  const { content_sha } = redesignOpsRecordOutcome(landingResult({}), input);
+  const rows: Array<Record<string, unknown>> = [
+    { step: REDESIGN_OPS_LANDING_STEP, ts: clock.iso(), records: [{ path: OPS_SHARD, content_sha, signatures: ["sig"] }] },
+  ];
+  const log = (step: string, extra: Record<string, unknown> = {}) => void rows.push({ ...extra, step, ts: clock.iso() });
+  await redesignOpsLandTaskFiles(log, async () => landingResult({ landed: [OPS_SHARD], prUrl: "https://github.com/o/r/pull/9" }))(
+    "/ops", [input], { stateRoot: "/state" } as Parameters<typeof landTaskFilesAsync>[2]);
+  assert.deepEqual(redesignOpsHeld(rows, clock.now()), ["sig"], "carried by its landing PR: held");
+  // The operator closes that PR; the next call lands another record and sets the declined one aside.
+  const other = { relPath: OTHER_SHARD, content: record("W1-T102"), claim: "the other record is amended", proof: `grep: amendment in ${OTHER_SHARD}` };
+  await redesignOpsLandTaskFiles(log, async () => landingResult({ landed: [OTHER_SHARD], setAside: [{ path: OPS_SHARD,
+    reason: `its landing pull request https://github.com/o/r/pull/9 was closed without a merge` }] }))(
+    "/ops", [other], { stateRoot: "/state" } as Parameters<typeof landTaskFilesAsync>[2]);
+  const later = (rows.at(-1)!.records as Array<Record<string, unknown>>).find((r) => r.path === OPS_SHARD);
+  assert.equal(later, undefined, "a closed-PR decline is a judgement: no path-only release is written");
+  assert.deepEqual(redesignOpsHeld(rows, clock.now()), ["sig"], "the declined record stays held and is not asked again");
+});

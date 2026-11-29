@@ -149,14 +149,15 @@ export interface RedesignOpsRecordOutcome { path: string; content_sha: string; o
  * another attempt: the preflight timed out, main was red or its probe could not run, another edit or main moved under
  * it, or nothing was staged for it at all.
  */
+function unjudgedRefusal(refusal: TaskFilesLandingResult["refused"][number]): boolean {
+  return refusal.timedOut === true || refusal.mainRed === true || refusal.mainRedProbeError !== undefined ||
+    UNJUDGED_REFUSAL.test(refusal.reason);
+}
+
 export function redesignOpsRecordOutcome(result: TaskFilesLandingResult, input: Pick<TaskFileInput, "relPath" | "content">): RedesignOpsRecordOutcome {
   const key = opsRecordKey(input.relPath, input.content);
   const refusal = [...result.refused, ...result.setAside].find((r) => r.path === input.relPath);
-  if (refusal !== undefined) {
-    const unjudged = refusal.timedOut === true || refusal.mainRed === true || refusal.mainRedProbeError !== undefined ||
-      UNJUDGED_REFUSAL.test(refusal.reason);
-    return { ...key, outcome: unjudged ? "released" : "held", reason: refusal.reason };
-  }
+  if (refusal !== undefined) return { ...key, outcome: unjudgedRefusal(refusal) ? "released" : "held", reason: refusal.reason };
   if (result.landed.includes(input.relPath)) return { ...key, outcome: "held", reason: `carried by ${result.prUrl ?? "the landing pull request"}` };
   if (result.waiting.includes(input.relPath)) return { ...key, outcome: "held", reason: result.error ?? "staged behind the landing" };
   return { ...key, outcome: "released", reason: result.error ?? "the landing staged nothing for it" };
@@ -179,10 +180,11 @@ export function redesignOpsLandTaskFiles(
       log(REDESIGN_OPS_LANDING_RESULT_STEP, { records: inputs.map((i) => ({ ...opsRecordKey(i.relPath, i.content), outcome: "released", reason })) });
       throw error;
     }
-    // A record an earlier call left waiting or carried can be set aside by this call (origin/main changed it): its path,
-    // with no bytes, releases it, so it never stays held on a result that is no longer true.
+    // A record an earlier call left waiting or carried can be set aside by this call. Only an unjudged set-aside
+    // (origin/main moved under it, a preflight timeout or red main) releases it by path; a closed-PR decline or a
+    // refusal of its own bytes is a judgement that keeps it held, so a declined record is never asked again.
     const own = new Set(inputs.map((i) => i.relPath));
-    const later = [...result.refused, ...result.setAside].filter((r) => !own.has(r.path))
+    const later = [...result.refused, ...result.setAside].filter((r) => !own.has(r.path) && unjudgedRefusal(r))
       .map((r) => ({ path: r.path, outcome: "released" as const, reason: r.reason }));
     log(REDESIGN_OPS_LANDING_RESULT_STEP, { pr_url: result.prUrl ?? null, records: [...inputs.map((input) => redesignOpsRecordOutcome(result, input)), ...later] });
     return result;
