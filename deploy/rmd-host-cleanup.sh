@@ -386,6 +386,7 @@ summary_index() {
   SUMMARY_COUNT=$(( SUMMARY_COUNT + 1 ))
 }
 summary_decision() {
+  local subject
   case "$1" in
     "KEEP "*)
       [ "${summary_parent_only:-0}" = 0 ] || return 0
@@ -393,7 +394,13 @@ summary_decision() {
       if [ -n "${summary_path:-}" ] && { [[ "$1" == "KEEP $summary_path:"* ]] || [[ "$1" == "KEEP $summary_path/"* ]]; }; then
         SUMMARY_PATHS+=("$summary_path"); SUMMARY_PATH_KEYS+=("$SUMMARY_INDEX")
       else
-        SUMMARY_UNKNOWN[SUMMARY_INDEX]=$(( SUMMARY_UNKNOWN[SUMMARY_INDEX] + 1 ))
+        # A KEEP names its subject before ": "; an existing subject is measured, any other is unknown.
+        subject="${1#KEEP }"; subject="${subject%%: *}"
+        if [[ "$subject" == /* ]] && { [ -e "$subject" ] || [ -L "$subject" ]; }; then
+          SUMMARY_PATHS+=("$subject"); SUMMARY_PATH_KEYS+=("$SUMMARY_INDEX")
+        else
+          SUMMARY_UNKNOWN[SUMMARY_INDEX]=$(( SUMMARY_UNKNOWN[SUMMARY_INDEX] + 1 ))
+        fi
       fi
       ;;
     "REFUSE "*)
@@ -1341,11 +1348,13 @@ SHADOWED_UNREACHED=""
 SHADOWED_GITDIR=""
 SHADOWED_GITWORKTREE=""
 sweep_shadowed_worktree_roots() {
-  local summary_class=sweep
+  local summary_class=sweep summary_path=""
   local root wt status translated original_gitfile original_backfile mapped_gitdir
   while IFS= read -r root; do
     root="${root%/}"
     [ -n "$root" ] && [ -d "$root" ] && [ ! -L "$root" ] || continue
+    # A root kept whole is measured as one tree; its worktrees are measured one by one below.
+    summary_path="$root"
     container_reaches_root "$root"; status=$?
     case "$status" in
       0) log "KEEP $root: a running container reaches this worktree root"; continue ;;
@@ -1356,6 +1365,7 @@ sweep_shadowed_worktree_roots() {
     for wt in "$root"/* "$root"/.[!.]* "$root"/..?*; do
       [ -d "$wt" ] && [ ! -L "$wt" ] || continue
       { [ -e "$wt/.git" ] || [ -L "$wt/.git" ]; } || continue
+      summary_path="$wt"
       if is_protected_worktree "$wt"; then log "KEEP $wt: protected by janitor configuration"; continue; fi
       translated=""
       if ! rgit "$wt" rev-parse --absolute-git-dir >/dev/null 2>&1; then
@@ -1632,7 +1642,7 @@ sweep_live_checkout() {
     rgit "$checkout" ls-files --error-unmatch -- "$child" >/dev/null 2>&1; status=$?
     # Only Git's explicit no-match is a candidate; errors and tracked paths stay untouched.
     [ "$status" = 1 ] || continue
-    if is_protected_worktree "$wt"; then log "KEEP $wt: protected by janitor configuration"
+    if is_protected_worktree "$wt"; then summary_path="$wt" log "KEEP $wt: protected by janitor configuration"
     else sweep_worktree "$wt"; fi
   done
 }
@@ -2331,6 +2341,8 @@ sweep_scratch_unit() {
       fi
     done <<< "$entries"
   fi
+  # Measured before any linked worktree goes, so a live pass tallies what a dry pass reports.
+  bytes="$(du -sk -- "$p" 2>/dev/null | awk '{print $1 * 1024}')"
   for repo in ${SCRATCH_LIVE_REPOS[@]+"${SCRATCH_LIVE_REPOS[@]}"}; do
     if [ -f "$repo/.git" ]; then
       log "REMOVE $repo (linked worktree)"
@@ -2341,7 +2353,6 @@ sweep_scratch_unit() {
       fi
     fi
   done
-  bytes="$(du -sk -- "$p" 2>/dev/null | awk '{print $1 * 1024}')"
   log "REMOVE $p"
   [ "$DRY_RUN" = 1 ] && log "DRYRUN would reclaim ${bytes:-unknown} bytes from $p"
   act rm -rf -- "$p" && tally "sweep ${p%/*}" "$bytes"
@@ -3003,7 +3014,11 @@ compress_dump() {   # compress_dump <file> <root> <gz|zst>
   if ! command -v "$tool" >/dev/null 2>&1; then log "KEEP $f: $tool unavailable"; return; fi
   orig="$(wc -c < "$f" | tr -d ' ')"
   if [ "$DRY_RUN" = 1 ]; then
-    log "DRYRUN would: $tool $f (${orig} bytes; idle dump)"; tally "dumps-$tool $root" "$orig" "$f" partial; return
+    # Tally what a live pass frees (original less packed, never below zero) by packing into a byte count, writing
+    # nothing; a failed estimate tallies the original size as an upper bound.
+    packed="$(dump_pack "$ext" "$f" 2>/dev/null </dev/null | wc -c | tr -d ' ')" || packed=0
+    case "$packed" in ""|*[!0-9]*) packed=0 ;; esac
+    log "DRYRUN would: $tool $f (${orig} bytes; idle dump)"; tally "dumps-$tool $root" "$(( orig - packed ))" "$f" partial; return
   fi
   before="$(file_sig "$f")" || { log "KEEP $f: stat failed (unknown)"; return; }
   if ! dump_pack "$ext" "$f" > "$tmp" 2>/dev/null </dev/null || ! dump_unpack "$ext" "$tmp" 2>/dev/null </dev/null | cmp -s - "$f"; then
@@ -3588,9 +3603,10 @@ done < <(printf '%s\n' "$COVERAGE_PATHS" | tr ':' '\n')
 reclaim_host_inflight_locks
 
 if [ "$ONLY_TMP" != 1 ]; then
+  # A protected checkout is kept by the worktree sweep, so its bytes join that class (W1-T14973).
   for wt in "$CLEAN_HOME"/*/.claude/worktrees/*; do
     [ -d "$wt" ] || continue
-    if is_protected_worktree "$wt"; then log "KEEP $wt: protected by janitor configuration"
+    if is_protected_worktree "$wt"; then summary_class=sweep summary_path="$wt" log "KEEP $wt: protected by janitor configuration"
     else sweep_worktree "$wt"; fi
   done
 
@@ -3598,7 +3614,7 @@ if [ "$ONLY_TMP" != 1 ]; then
     [ -n "$root" ] && [ -d "$root" ] || continue
     for wt in "$root"/*; do
       [ -d "$wt" ] || continue
-      if is_protected_worktree "$wt"; then log "KEEP $wt: protected by janitor configuration"
+      if is_protected_worktree "$wt"; then summary_class=sweep summary_path="$wt" log "KEEP $wt: protected by janitor configuration"
       else sweep_worktree "$wt"; fi
     done
   done < <(printf '%s\n' "$WORKTREE_ROOTS" | tr ':' '\n')

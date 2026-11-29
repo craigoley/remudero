@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { age, fixture, repos, run, scratchDir } from "#test/helpers/host-cleanup-fixture.js";
+import { age, fixture, git, repos, run, scratchDir } from "#test/helpers/host-cleanup-fixture.js";
+
+/** Bytes the janitor's own kept-size probe (`du -skx`) reports for a path. */
+const keptBytes = (path: string) => Number(execFileSync("du", ["-skx", "--", path], { encoding: "utf8" }).split(/\s+/)[0]) * 1024;
+const summaryRow = (stdout: string, cls: string) => stdout.split("\n").find(line => line.startsWith(`SUMMARY class=${cls} `));
 
 function setup() {
   const fx = fixture();
@@ -34,6 +39,121 @@ test("W1-T14973 criterion 1: a pass totals freed and kept bytes and refusals by 
   const refused = run(fx, { ...env, FAKE_LSOF_FAIL: "1", DRY_RUN: "1", RMD_CLEANUP_ONLY_TMP: "1" });
   assert.equal(refused.status, 0, refused.stderr);
   assert.match(refused.stdout, /^SUMMARY class=pass .* refused=[1-9]\d* /m);
+});
+
+// The production wt-reserve layout: one checkout is a live checkout and a child of a swept hand root, so the
+// worktree-root loop keeps it as protected. Its readable tree is measured, not reported as unknown.
+test("W1-T14973 criterion 1: a protected checkout under a hand root reports measured kept bytes and refusals", t => {
+  const { fx, env } = setup();
+  t.after(() => rmSync(fx.root, { recursive: true, force: true }));
+  const handRoot = join(fx.root, "hand-worktrees");
+  const reserve = join(handRoot, "wt-reserve");
+  mkdirSync(reserve, { recursive: true });
+  git(reserve, "init", "-q", "-b", "main");
+  writeFileSync(join(reserve, "payload"), Buffer.alloc(512 * 1024, 0x41));
+  const config = {
+    ...env,
+    RMD_CLEANUP_ONLY_TMP: "0",
+    RMD_CLEANUP_WORKTREE_ROOTS: handRoot,
+    RMD_CLEANUP_LIVE_CHECKOUTS: reserve,
+    RMD_CLEANUP_PROTECTED_WORKTREE_ROOTS: "",
+    RMD_CLEANUP_PRESERVE_ROOTS: "",
+    RMD_CLEANUP_DUMP_ROOTS: "",
+    RMD_CLEANUP_DUMP_RESUMABLE_ROOTS: "",
+    RMD_CLEANUP_RETAIN_ROOTS: "",
+    RMD_CLEANUP_AGENT_SCRATCH: "",
+  };
+  const live = run(fx, config);
+  assert.equal(live.status, 0, live.stderr);
+  assert.ok(live.stdout.includes(`KEEP ${reserve}: protected by janitor configuration`), live.stdout);
+  assert.equal(existsSync(join(reserve, "payload")), true);
+  const bytes = keptBytes(reserve);
+  assert.ok(bytes >= 512 * 1024, String(bytes));
+  assert.equal(summaryRow(live.stdout, "sweep")?.startsWith(`SUMMARY class=sweep bytes_freed=0 bytes_kept=${bytes} refused=0 `), true, live.stdout);
+  assert.doesNotMatch(live.stdout, /^SUMMARY class=(sweep|pass) .*bytes_kept=unknown/m);
+
+  // A pass whose open-file probe fails refuses its sweeps once, in its own class; the kept checkout is still measured.
+  const refused = run(fx, { ...config, FAKE_LSOF_FAIL: "1", DRY_RUN: "1" });
+  assert.equal(refused.status, 0, refused.stderr);
+  assert.match(refused.stdout, /^REFUSE sweeps: /m);
+  assert.equal(summaryRow(refused.stdout, "pass")?.includes(" refused=1 "), true, refused.stdout);
+  assert.equal(summaryRow(refused.stdout, "sweep")?.startsWith(`SUMMARY class=sweep bytes_freed=0 bytes_kept=${bytes} refused=0 `), true, refused.stdout);
+});
+
+// A state-disk worktree root that a running container reaches is kept whole; that readable root is measured.
+test("W1-T14973 criterion 1: a container-reached shadowed root reports measured kept bytes", t => {
+  const fx = fixture();
+  t.after(() => rmSync(fx.root, { recursive: true, force: true }));
+  const state = join(fx.root, "mnt-rmd");
+  const root = join(state, "state2", "worktrees");
+  const tree = join(root, "run-W1-T9100-1");
+  mkdirSync(tree, { recursive: true });
+  git(tree, "init", "-q", "-b", "main");
+  writeFileSync(join(tree, "payload"), Buffer.alloc(256 * 1024, 0x42));
+  age(tree, 240);
+  const docker = join(fx.root, "docker-mounts");
+  writeFileSync(docker, `#!/usr/bin/env bash
+case "$1" in
+  ps) printf 'fixture-container\\n' ;;
+  inspect) case "$*" in *.Name*) printf '/fixture-container\\n' ;; *Destination*) printf '${root}\\t/home/node/Remudero/worktrees\\n' ;; *) printf '${root}\\n' ;; esac ;;
+  *) exit 64 ;;
+esac
+`, { mode: 0o755 });
+  const result = run(fx, {
+    RMD_CLEANUP_DOCKER: docker,
+    RMD_CLEANUP_STATE_DISK: state, RMD_CLEANUP_WORKTREE_ROOTS: "", RMD_CLEANUP_LIVE_CHECKOUTS: "", RMD_CLEANUP_HOME_CLONES: "",
+    RMD_CLEANUP_PRESERVE_ROOTS: "", RMD_CLEANUP_DUMP_ROOTS: "", RMD_CLEANUP_DUMP_RESUMABLE_ROOTS: "", RMD_CLEANUP_RETAIN_ROOTS: "",
+    RMD_CLEANUP_AGENT_SCRATCH: "", RMD_CLEANUP_TMP_ROOTS: "", RMD_CLEANUP_STATE_PARENTS: "", RMD_CLEANUP_RULING_NAMESPACES: "",
+    RMD_CLEANUP_REVIEW_TMP_ROOTS: "", RMD_CLEANUP_REGEN_COVERAGE_PATHS: "", RMD_CLEANUP_SEED_VARIANT_PARENT: "",
+    RMD_CLEANUP_SERVE_GENS_ROOTS: "", RMD_CLEANUP_PUBLISHED_REMOTES: join(fx.root, "origin.git"),
+  });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.ok(result.stdout.includes(`KEEP ${root}: a running container reaches this worktree root`), result.stdout);
+  assert.equal(existsSync(join(tree, "payload")), true);
+  const bytes = keptBytes(root);
+  assert.ok(bytes >= 256 * 1024, String(bytes));
+  assert.equal(summaryRow(result.stdout, "sweep")?.startsWith(`SUMMARY class=sweep bytes_freed=0 bytes_kept=${bytes} refused=0 `), true, result.stdout);
+  assert.match(result.stdout, new RegExp(`^SUMMARY class=sweep .*kept_bytes_observed=${bytes} kept_size_unknown=0 `, "m"));
+});
+
+// Dumps a pass would compress: an incompressible one (its packed copy is larger, so it frees nothing) and a base64
+// one. The dry run tallies the same freed bytes the live pass does, and the dry run changes nothing.
+test("W1-T14973 criterion 3: a dry run tallies the bytes compression actually frees", t => {
+  const { fx, env } = setup();
+  t.after(() => rmSync(fx.root, { recursive: true, force: true }));
+  const root = join(fx.root, "dumps");
+  const unit = join(root, "run");
+  mkdirSync(unit, { recursive: true });
+  const noise = join(unit, "noise.log");
+  const text = join(unit, "base64.log");
+  writeFileSync(noise, randomBytes(3 * 1024 * 1024));
+  writeFileSync(text, randomBytes(3 * 1024 * 1024).toString("base64"));
+  age(unit);
+  assert.equal(statSync(text).size, 4 * 1024 * 1024);
+  const packed = (path: string) => Number(execFileSync("sh", ["-c", 'gzip -6 -c -- "$1" | wc -c', "sh", path], { encoding: "utf8" }).trim());
+  const expected = [noise, text].reduce((sum, path) => sum + Math.max(0, statSync(path).size - packed(path)), 0);
+  assert.ok(expected > 0 && expected < 4 * 1024 * 1024, String(expected));
+  const config = {
+    ...env,
+    RMD_CLEANUP_DUMP_ROOTS: root,
+    RMD_CLEANUP_DUMP_RESUMABLE_ROOTS: "",
+    RMD_CLEANUP_DUMP_MIN_MB: "1",
+    RMD_CLEANUP_PRESERVE_ROOTS: "",
+    RMD_CLEANUP_RETAIN_ROOTS: "",
+    RMD_CLEANUP_STATE_DISK: join(fx.root, "unused-state"),
+    RMD_CLEANUP_AGENT_SCRATCH: "",
+  };
+  const freed = (stdout: string) => Number(summaryRow(stdout, "dumps")?.match(/ bytes_freed=(\d+) /)?.[1]);
+  const dry = run(fx, { ...config, DRY_RUN: "1" });
+  assert.equal(dry.status, 0, dry.stderr);
+  for (const path of [noise, text]) assert.ok(dry.stdout.includes("DRYRUN would: gzip " + path), dry.stdout);
+  assert.equal(existsSync(noise) && existsSync(text), true);
+  assert.equal(existsSync(noise + ".gz") || existsSync(text + ".gz"), false);
+  const live = run(fx, config);
+  assert.equal(live.status, 0, live.stderr);
+  assert.equal(existsSync(noise + ".gz") && existsSync(text + ".gz"), true, live.stdout);
+  assert.equal(freed(live.stdout), expected, live.stdout);
+  assert.equal(freed(dry.stdout), freed(live.stdout), dry.stdout);
 });
 
 test("W1-T14973 criterion 2: falling free space inside the horizon triggers a disk growth alert", () => {
