@@ -25260,6 +25260,7 @@ async function runSweepPinned(
     if (lightPassActionScope.getStore() !== undefined) return judgeAndRecord();
     let onMemoryWait!: () => void;
     const memoryWait = new Promise<"memory-wait">((resolve) => { onMemoryWait = () => resolve("memory-wait"); });
+    const startedAtMs = systemClock.now(); // the action's own start, not its detach: see the light pass below
     const settled = lightPassActionScope.run({ onMemoryWait }, judgeAndRecord);
     const first = await Promise.race([settled, memoryWait]);
     if (first !== "memory-wait") return first;
@@ -25268,7 +25269,7 @@ async function runSweepPinned(
     lightPassMemoryWaits.set(key, hold);
     detachSweepAction(settled.finally(() => {
       if (lightPassMemoryWaits.get(key) === hold) lightPassMemoryWaits.delete(key);
-    }), { actionKind: "light-pass-action", taskId: escalationTaskIdFor(pr) });
+    }), { actionKind: "light-pass-action", taskId: escalationTaskIdFor(pr), startedAtMs });
     return waiting;
   };
   {
@@ -33203,6 +33204,9 @@ async function runSweepLightPassCore(
       };
       let onMemoryWait!: () => void;
       const memoryWait = new Promise<"memory-wait">((resolve) => { onMemoryWait = () => resolve("memory-wait"); });
+      // 2026-11-28: the action's own start, not its detach. Stamped at the detach, an action that began before a
+      // restart latch read as admitted after it, so the drain waited the full 559 s sweep bound for it (14:51 to 15:00Z).
+      const startedAtMs = systemClock.now();
       const settled = lightPassActionScope.run({ onMemoryWait: () => onMemoryWait() }, sweepOne).then(async (summary) => {
         if (heldAtSelection !== undefined && !deps.dryRun) {
           const disposed = readLedger(deps.ledgerPath).findLast((l) => l.step === "sweep.disposed" &&
@@ -33226,7 +33230,7 @@ async function runSweepLightPassCore(
         memoryDetachedNumbers.add(pr.prNumber);
         detachSweepAction(settled.finally(() => {
           if (lightPassMemoryWaits.get(key) === hold) lightPassMemoryWaits.delete(key);
-        }), { actionKind: "light-pass-action", taskId: pr.taskId ?? `PR-${pr.prNumber}` });
+        }), { actionKind: "light-pass-action", taskId: pr.taskId ?? `PR-${pr.prNumber}`, startedAtMs });
         deps.log?.("sweep.light_pass.memory_wait_detached", { pr_number: pr.prNumber, head_sha: pr.headSha });
         return lightPassMemoryWaitSummary(pr, deps);
       });
