@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 
@@ -7,7 +7,7 @@ import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { CI_FRICTION_LEDGER_STEPS } from "./ci-friction-gardener.js";
 import { slug } from "./feedback-docket.js";
 import { loadPlanFromYaml, newTestPath, type Task } from "./plan.js";
-import { prepareGardenTaskIds, gardenLedgerBucket, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type Outcome } from "./gardener.js";
+import { prepareGardenTaskIds, gardenLedgerBucket, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenPlan, type GardenSpec, type Outcome } from "./gardener.js";
 import { readMainHistory } from "./hot-file-gardener.js";
 import { ghTextAsync } from "./github-transport.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
@@ -552,7 +552,38 @@ export function scoutGardenSpec(
     fileExists: (path) => existsSync(join(deps.repoRoot, path)),
     ...sources,
   };
-  let preparedRuns: ReadonlySet<string> | undefined;
+  // New task files can land in a different repository. Remember the rewrites' turn even if
+  // those filings still appear uncovered in the scout's next inventory of the local plan.
+  const deferredDrafts = join(deps.stateDir, "scout-drafts-deferred");
+  const preparedBatches = new WeakMap<GardenCheckout, ReturnType<typeof prepareBatch>>();
+  function prepareBatch(ws: GardenCheckout, plan: GardenPlan<ScoutClass, ScoutAction>, active?: ReadonlySet<string>) {
+    const drafts = plan.actions.flatMap((a) => a.draft ? [{ ...a.draft, step: a.symptom.step, origin: a.origin }] : []);
+    const running = drafts.length === 0 ? new Set<string>() : active ?? requireScoutRuns(full);
+    const rewrites: Array<{ rel: string; step: string; origin: string; text: string }> = [];
+    for (const draft of drafts) {
+      if (running.has(draft.id)) continue;
+      const path = join(ws.root, draft.path);
+      if (!existsSync(path)) {
+        deps.log("scout.record_refused", {
+          refused_task_id: draft.id, path: draft.path, symptom_step: draft.step, reason: "task file is absent from the garden checkout",
+        });
+        continue;
+      }
+      const rewrite = scoutDraftRewrite(readFileSync(path, "utf8"), draft, {
+        pathExists: path => existsSync(join(ws.root, path)),
+        pathExistsAtBase: path => existsSync(join(deps.repoRoot, path)),
+      });
+      if ("skipped" in rewrite) continue;
+      if ("refused" in rewrite) {
+        deps.log("scout.record_refused", { symptom_step: draft.step, refused_task_id: draft.id, reason: rewrite.refused });
+        continue;
+      }
+      rewrites.push({ rel: draft.path, step: draft.step, origin: draft.origin, text: rewrite.text + "\n" });
+    }
+    const preferRewrites = existsSync(deferredDrafts);
+    const fresh = preferRewrites && rewrites.length > 0 ? [] : plan.actions.filter((a) => !a.draft);
+    return { fresh, rewrites, preferRewrites };
+  }
   return {
     name: "scout",
     landingRefusal: machineShardLandingGuard(deps),
@@ -565,7 +596,7 @@ export function scoutGardenSpec(
         ? full.openRunTasks ? full.openRunTasks() : await openScoutRuns(full.repoRoot) : new Set<string>();
       return scoutInventory({ ...full, plan: () => plan, openRunTasks: () => active });
     },
-    fingerprint: (i) => `${i.selected.map((s) => `${s.step}:${s.total}`).join("|")}:${JSON.stringify(i.rederive)}:${i.budget}:${i.blocked}`,
+    fingerprint: (i) => `${i.selected.map((s) => `${s.step}:${s.total}`).join("|")}:${JSON.stringify(i.rederive)}:${i.budget}:${i.blocked}:${existsSync(deferredDrafts)}`,
     unfinished: (i) => i.selected.length > 0 || i.rederive.length > 0,
     metric: (i) => i.survival,
     candidates: (i) => [...i.rederive, ...i.selected.map((symptom) => ({
@@ -580,45 +611,25 @@ export function scoutGardenSpec(
       ...(i.testOnlyDrafts.total > 0 ? { test_only_fix_drafts: i.testOnlyDrafts } : {}),
     }),
     prepare: (ws, plan, async) => {
-      const count = plan.actions.filter((a) => !a.draft).length;
-      preparedRuns = undefined;
-      if (plan.actions.some((a) => a.draft) && !full.openRunTasks) {
-        if (!async) requireScoutRuns(full);
-        return (async () => {
-          preparedRuns = await openScoutRuns(full.repoRoot);
-          return prepareGardenTaskIds(ws, count, full.mintTaskId, true);
-        })();
-      }
-      return prepareGardenTaskIds(ws, count, full.mintTaskId, async);
+      const reserve = (active?: ReadonlySet<string>) => {
+        const batch = prepareBatch(ws, plan, active);
+        preparedBatches.set(ws, batch);
+        return prepareGardenTaskIds(ws, batch.fresh.length, full.mintTaskId, async);
+      };
+      return async && !full.openRunTasks && plan.actions.some((a) => a.draft)
+        ? openScoutRuns(full.repoRoot).then(reserve)
+        : reserve();
     },
     apply: (ws, plan, _scorecard, heldIds) => {
       if (plan.actions.length === 0) return undefined;
       if (!ws.branch) throw new Error("scout gardener: filing workspace has no branch for task-id reservation");
-      const fresh = plan.actions.filter((a) => !a.draft);
+      const { fresh, rewrites, preferRewrites } = preparedBatches.get(ws) ?? prepareBatch(ws, plan);
+      preparedBatches.delete(ws);
       const ids = heldIds ?? prepareGardenTaskIds(ws, fresh.length, full.mintTaskId) as string[];
       let index = 0;
       const filings = scoutFilings(fresh.map((a) => a.symptom), () => ids[index++]!, ws.root);
       const shardDir = join(resolveRepoLayout(ws.root).planDir, "tasks.d");
       const written: Array<{ rel: string; step: string; origin: string }> = [];
-      const drafts = plan.actions.flatMap((a) => a.draft ? [{ ...a.draft, step: a.symptom.step, origin: a.origin }] : []);
-      const active = drafts.length === 0 ? new Set<string>() : preparedRuns ?? requireScoutRuns(full);
-      preparedRuns = undefined;
-      for (const draft of drafts) {
-        if (active.has(draft.id)) continue;
-        const path = join(ws.root, draft.path);
-        const rewrite = scoutDraftRewrite(readFileSync(path, "utf8"), draft, {
-          pathExists: path => existsSync(join(ws.root, path)),
-          pathExistsAtBase: path => existsSync(join(deps.repoRoot, path)),
-        });
-        if ("skipped" in rewrite) continue;
-        if ("refused" in rewrite) {
-          deps.log("scout.record_refused", { symptom_step: draft.step, refused_task_id: draft.id, reason: rewrite.refused });
-          continue;
-        }
-        const text = rewrite.text;
-        writeFileSync(path, text + "\n");
-        written.push({ rel: draft.path, step: draft.step, origin: draft.origin });
-      }
       for (const f of filings) {
         if (f.refused !== undefined) {
           deps.log("scout.record_refused", { symptom_step: f.symptom.step, refused_task_id: f.taskId, reason: f.refused });
@@ -629,6 +640,13 @@ export function scoutGardenSpec(
         writeFileSync(path, f.text);
         written.push({ rel: relative(ws.root, path), step: f.symptom.step, origin: scoutOrigin(f.symptom.step) });
       }
+      if (written.length === 0) {
+        for (const rewrite of rewrites) writeFileSync(join(ws.root, rewrite.rel), rewrite.text);
+        written.push(...rewrites);
+      } else if (rewrites.length > 0) {
+        writeFileSync(deferredDrafts, "");
+      }
+      if (preferRewrites) rmSync(deferredDrafts, { force: true });
       if (written.length === 0) return undefined;
       return {
         paths: written.map((w) => w.rel),
