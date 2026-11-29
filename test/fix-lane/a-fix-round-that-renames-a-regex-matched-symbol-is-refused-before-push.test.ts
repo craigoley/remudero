@@ -113,6 +113,9 @@ test("W1-T15207 criterion 2: moving the call sites and leaving an alias still st
   const pairs = renamePairs(diff);
   assert.deepEqual(pairs, [{ old: OLD, next: NEXT }]);
   assert.deepEqual(renamePairs(patch("test/ignored.ts", BEFORE, AFTER)), []);
+  assert.deepEqual(renamePairs(patch("src/parser.txt", "reviewed", "fixed")), []);
+  assert.deepEqual(renamePairs(patch("scripts/values.tsv", "reviewed", "fixed")), []);
+  assert.deepEqual(renamePairs(patch("scripts/parser.py", "def reviewed():", "def fixed():")), [{ old: "reviewed", next: "fixed" }]);
   assert.deepEqual(renamePairs(patch(SOURCE, `// ${OLD}`, `// ${NEXT}`)), []);
   assert.deepEqual(renamePairs(`diff --git a/${SOURCE} b/${SOURCE}\n@@ -1 +1 @@\n-${OLD}();\n@@ -3 +3 @@\n+${NEXT}();`), []);
   const reason = await renameDodgeRefusal({

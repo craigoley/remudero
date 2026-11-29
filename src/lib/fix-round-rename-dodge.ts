@@ -213,7 +213,9 @@ export function renamePairs(diff: string): RenamePair[] {
     return { tokens, key: JSON.stringify(tokens.map(({ text }) => text)) };
   }).filter(({ tokens }) => tokens.length > 0);
   for (const { file, removed, added } of repairHunks(diff, (line) => /^\s*\*/.test(line) ? "" : line)) {
-    if (!file || !/^(src|scripts)\//.test(file) || removed.length === 0 || added.length === 0) continue;
+    // Use the identifier scanner on source code. Bare data values under src/ and scripts/ can look like names.
+    if (!file || !/^(?:src|scripts)\/.*\.(?:[cm]?[jt]sx?|pyw?|(?:ba|z|k)?sh)$/i.test(file)) continue;
+    if (removed.length === 0 || added.length === 0) continue;
     const unmatched = codeNames(added);
     const replaced = codeNames(removed).filter((before) => {
       const kept = unmatched.findIndex((after) => after.key === before.key);
