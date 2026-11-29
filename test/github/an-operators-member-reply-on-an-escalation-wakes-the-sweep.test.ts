@@ -31,9 +31,11 @@ import {
   publishOperatorGithubLogins,
   readOperatorGithubLogins,
 } from "#src/lib/operator-github-logins.js";
-import { githubHookConfigOf } from "#src/lib/serve.js";
+import type { Plan } from "#src/lib/plan.js";
+import { buildServeServer, githubHookConfigOf, resolveConsoleSha, type ServeDeps } from "#src/lib/serve.js";
 import { createService } from "#src/lib/service.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { fakeGitHub } from "#test/helpers/fake-github.js";
 
 const SECRET = "w1-teventwake-secret";
 const REPOSITORY = "craigoley/remudero";
@@ -222,10 +224,9 @@ test("W1-T15280 criterion 4: serve with no list of its own uses the daemon's pub
   assert.equal(await wakes(hook.url, root, reply(), "projection-hook-member"), true, "the listener wakes on the operator's MEMBER reply");
   assert.equal(await wakes(hook.url, root, reply({ login: "someone-else" }), "projection-hook-other"), false, "and on no other MEMBER");
 
-  // Serve's own route, given what serveCommand resolves: its config's list, else the projection.
-  const serveConfigList: readonly string[] | undefined = undefined;
-  const route = await serveRoute(t, root, serveConfigList ?? readOperatorGithubLogins(root));
-  assert.equal(await wakes(route, root, reply(), "projection-route-member"), true, "serve's route wakes on the operator's MEMBER reply");
+  // Serve's own route, built from what serveCommand passes: no list of its own, so the projection is read per delivery.
+  const served = await servedGateway(t, root);
+  assert.equal(await wakes(served.url, root, reply(), "projection-route-member"), true, "serve's route wakes on the operator's MEMBER reply");
 
   // Serve's own list, when it has one, wins over the projection.
   const own = githubHookConfigOf({
@@ -261,9 +262,9 @@ test("W1-T15280 criterion 4: serve with no list of its own uses the daemon's pub
   ownerOnly.configure(serveHookConfig(unset)!);
   assert.equal(await wakes(ownerOnly.url, unset, reply(), "null-member"), false, "null: the operator's MEMBER reply does not wake");
   assert.equal(await wakes(ownerOnly.url, unset, reply({ association: "OWNER" }), "null-owner"), true, "null: OWNER wakes");
-  const missingRoute = await serveRoute(t, missing, readOperatorGithubLogins(missing));
-  assert.equal(await wakes(missingRoute, missing, reply(), "missing-member"), false, "missing: serve's route keeps OWNER only");
-  assert.equal(await wakes(missingRoute, missing, reply({ association: "OWNER" }), "missing-owner"), true, "missing: OWNER wakes");
+  const missingRoute = await servedGateway(t, missing);
+  assert.equal(await wakes(missingRoute.url, missing, reply(), "missing-member"), false, "missing: serve's route keeps OWNER only");
+  assert.equal(await wakes(missingRoute.url, missing, reply({ association: "OWNER" }), "missing-owner"), true, "missing: OWNER wakes");
 
   // A failed publish is logged and reported, never thrown: the daemon's boot goes on.
   const blocked = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}eventwake-`));
@@ -273,4 +274,85 @@ test("W1-T15280 criterion 4: serve with no list of its own uses the daemon's pub
   assert.equal(publishOperatorGithubLogins(blocked, OPERATORS, (step) => logged.push(step)), false);
   assert.deepEqual(logged, ["daemon.operator_github_logins_publish_failed"]);
   assert.equal(publishOperatorGithubLogins(blocked, OPERATORS), false, "the default log is silent");
+});
+
+/**
+ * Serve's real gateway (buildServeServer) over the deps serveCommand builds: `githubEventWake` carries serve's OWN
+ * config list and nothing else (undefined in production, where serve's config names none). The route and the
+ * listener's config push must read the daemon's published list when they decide, not at boot.
+ */
+async function servedGateway(t: TestContext, root: string, ownList?: readonly string[]) {
+  const ledgerPath = join(root, "state", "ledger.ndjson");
+  writeFileSync(ledgerPath, "");
+  const plan: Plan = { tasks: [], byId: new Map() };
+  const deps: ServeDeps = {
+    board: { plan, ledgerPath, github: fakeGitHub() },
+    panelGraph: { root, planPath: join(root, "plan", "tasks.yaml"), ledgerPath, github: { prView: () => null }, statusGithub: fakeGitHub(), ratify: { approve: () => {}, reframe: () => {} } },
+    ledgerPath,
+    issues: { close: () => {} },
+    fleetControlRoot: root,
+    questionsRoot: root,
+    tokens: { read: "wake-read", write: "wake-write" },
+    consoleSha: resolveConsoleSha(),
+    daemonHealth: { exec: () => "{}", statfs: () => ({ bavail: 1, bsize: 1 }) },
+    staleExitSeams: { scheduleRecheck: () => () => {}, exit: () => {} },
+    incidentInvariants: { setInterval: ((() => 0) as unknown) as typeof setInterval, clearInterval: () => {} },
+    githubEventWake: { secret: SECRET, repository: REPOSITORY, ...(ownList ? { operatorGithubLogins: ownList } : {}) },
+  };
+  const server = buildServeServer(deps);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/hooks/github`, push: () => githubHookConfigOf(deps) };
+}
+
+test("W1-T15280 criterion 2: a daemon republish that drops the operator stops that MEMBER's wake with no serve restart", async (t) => {
+  const root = scratch(t);
+  assert.equal(publishOperatorGithubLogins(root, OPERATORS), true, "the daemon's first boot publishes cao825");
+  const served = await servedGateway(t, root);
+  const hook = await hookListener(t, root);
+  hook.configure(served.push()!);
+  assert.equal(await wakes(served.url, root, reply(), "drop-route-before"), true, "positive control: serve's route wakes on cao825");
+  assert.equal(await wakes(hook.url, root, reply(), "drop-hook-before"), true, "positive control: the listener wakes on cao825");
+
+  // The operator unsets the list and restarts the daemon, which republishes null; serve keeps running.
+  assert.equal(publishOperatorGithubLogins(root, undefined), true);
+  hook.configure(served.push()!);
+  assert.equal(await wakes(served.url, root, reply(), "drop-route-null"), false, "serve's route: the dropped MEMBER no longer wakes");
+  assert.equal(await wakes(hook.url, root, reply(), "drop-hook-null"), false, "the listener after the next 60 s push: no longer wakes");
+  assert.equal(await wakes(served.url, root, reply({ association: "OWNER" }), "drop-route-owner"), true, "null: OWNER wakes, as on origin/main");
+  assert.equal(await wakes(hook.url, root, reply({ association: "OWNER" }), "drop-hook-owner"), true, "null on the listener: OWNER wakes");
+
+  // A republish that names someone else removes cao825 the same way.
+  assert.equal(publishOperatorGithubLogins(root, ["someone-else"]), true);
+  hook.configure(served.push()!);
+  assert.equal(await wakes(served.url, root, reply(), "drop-route-other"), false, "serve's route: a removed login does not wake");
+  assert.equal(await wakes(hook.url, root, reply(), "drop-hook-other"), false, "the listener: a removed login does not wake");
+  assert.equal(await wakes(served.url, root, reply({ login: "someone-else" }), "drop-route-new"), true, "the login the daemon now names does");
+});
+
+test("W1-T15280 criterion 4: a daemon republish of a new list starts waking with no serve restart; serve's own list still wins", async (t) => {
+  const root = scratch(t);
+  const served = await servedGateway(t, root);
+  const hook = await hookListener(t, root);
+  hook.configure(served.push()!);
+  assert.equal(await wakes(served.url, root, reply(), "new-route-before"), false, "nothing published yet: serve's route keeps OWNER only");
+  assert.equal(await wakes(hook.url, root, reply(), "new-hook-before"), false, "and so does the listener");
+
+  // The daemon boots after serve and publishes cao825: the very next delivery and the next push see it.
+  assert.equal(publishOperatorGithubLogins(root, OPERATORS), true);
+  hook.configure(served.push()!);
+  assert.equal(await wakes(served.url, root, reply(), "new-route-after"), true, "serve's route wakes on the newly published login");
+  assert.equal(await wakes(hook.url, root, reply(), "new-hook-after"), true, "the listener wakes after the next push");
+
+  // Serve's own configured list overrides whatever the daemon publishes, on both surfaces.
+  const ownRoot = scratch(t);
+  assert.equal(publishOperatorGithubLogins(ownRoot, OPERATORS), true);
+  const own = await servedGateway(t, ownRoot, ["serve-operator"]);
+  const ownHook = await hookListener(t, ownRoot);
+  ownHook.configure(own.push()!);
+  assert.deepEqual(own.push()?.operatorGithubLogins, ["serve-operator"]);
+  assert.equal(await wakes(own.url, ownRoot, reply(), "own-route-published"), false, "serve's own list wins over the published cao825");
+  assert.equal(await wakes(ownHook.url, ownRoot, reply(), "own-hook-published"), false, "on the listener too");
+  assert.equal(await wakes(own.url, ownRoot, reply({ login: "serve-operator" }), "own-route-own"), true, "serve's own operator wakes");
+  assert.equal(await wakes(ownHook.url, ownRoot, reply({ login: "serve-operator" }), "own-hook-own"), true, "on the listener too");
 });

@@ -693,8 +693,9 @@ export interface GithubEventWakeOptions {
   repository: string;
   semanticCheckMode?: GithubEventWakeSemanticMode;
   aggregateCheckNames?: readonly string[];
-  /** config.json's operatorGithubLogins: whose escalation reply wakes ({@link isOwnerEscalationReply}). */
-  operatorGithubLogins?: readonly string[];
+  /** config.json's operatorGithubLogins: whose escalation reply wakes ({@link isOwnerEscalationReply}). A function is
+   *  read per escalation-reply delivery, so a list the daemon republishes needs no serve restart (W1-T15280). */
+  operatorGithubLogins?: OperatorLoginsSource;
   /** Where {@link writeSweepWakeMarkerAtomic} persists the coalesced wake; see {@link sweepWakeMarkerPath}. */
   markerPath: string;
   /**
@@ -765,6 +766,10 @@ export function createGitHubEventWakeHandler(opts: GithubEventWakeOptions): Rout
   };
 }
 
+/** The operator logins a surface wakes for: a fixed list (the hook listener's pushed config), or a read made at
+ *  decision time (serve's route, whose fallback is the daemon's published list; W1-T15280). */
+export type OperatorLoginsSource = readonly string[] | (() => readonly string[] | undefined);
+
 /**
  * W1-T14986: the checks {@link acceptGithubDelivery} runs, with one surface's semantic counts held inside, so the
  * route and the hook listener run the same allowlist, HMAC and classification.
@@ -772,8 +777,9 @@ export function createGitHubEventWakeHandler(opts: GithubEventWakeOptions): Rout
 export function githubDeliveryChecks(
   aggregateCheckNamesOption?: readonly string[],
   semanticCheckModeOption?: GithubEventWakeSemanticMode,
-  operatorLogins?: readonly string[],
+  operatorLogins?: OperatorLoginsSource,
 ): GithubDeliveryChecks {
+  const operatorLoginsNow = typeof operatorLogins === "function" ? operatorLogins : () => operatorLogins;
   const semanticCheckMode = semanticCheckModeOption ?? DEFAULT_GITHUB_EVENT_WAKE_SEMANTIC_MODE;
   const aggregateCheckNames = aggregateCheckNamesOption ?? DEFAULT_GITHUB_EVENT_WAKE_AGGREGATE_CHECK_NAMES;
   let semanticCounts = createGithubEventWakeSemanticCounts(aggregateCheckNames);
@@ -817,7 +823,9 @@ export function githubDeliveryChecks(
     verifySignature: verifyGithubSignature,
     repositoryOf: extractRepositoryFullName,
     actionOf: extractAction,
-    wakes: (event, action, body) => isAllowlistedGithubEvent(event, action) || isOwnerEscalationReply(event, action, body, operatorLogins),
+    // Only a created issue_comment can be an escalation reply, so no other delivery pays for the logins read.
+    wakes: (event, action, body) => isAllowlistedGithubEvent(event, action)
+      || (event === "issue_comment" && action === "created" && isOwnerEscalationReply(event, action, body, operatorLoginsNow())),
     classify: (event, action, body) => {
       const classification = classifyGithubEventWake(event, action, body, aggregateCheckNames);
       recordClassification(classification, body);

@@ -368,11 +368,17 @@ export function githubWakeMarkerPaths(
 }
 
 /** W1-T14986: the hook config this serve resolved, for the supervisor's listener; undefined when serve takes no webhooks. */
+/** W1-T15280: whose escalation reply wakes, read when a surface decides: serve's own config list wins; without one
+ *  (production serve's config names none), the list the daemon last published, so a republish needs no restart. */
+function operatorGithubLoginsNow(deps: Pick<ServeDeps, "githubEventWake" | "fleetControlRoot">): readonly string[] | undefined {
+  return deps.githubEventWake?.operatorGithubLogins ?? readOperatorGithubLogins(deps.fleetControlRoot);
+}
+
 export function githubHookConfigOf(deps: Pick<ServeDeps, "githubEventWake" | "fleetControlRoot" | "questionsRoot" | "instances">): GithubHookConfig | undefined {
   const wake = deps.githubEventWake;
   if (!wake) return undefined;
-  // W1-T15280: serve's own config has no list in production; the daemon's published one is re-read on every push.
-  const operatorGithubLogins = wake.operatorGithubLogins ?? readOperatorGithubLogins(deps.fleetControlRoot);
+  // W1-T15280: read on every 60 s push, so the listener follows the daemon's republished list.
+  const operatorGithubLogins = operatorGithubLoginsNow(deps);
   return {
     repository: wake.repository,
     markerPaths: githubWakeMarkerPaths(wake.repository, deps.fleetControlRoot, { registryPath: daemonInstanceRegistryPath(deps.questionsRoot), ...deps.instances }),
@@ -618,7 +624,9 @@ export interface ServeDeps {
     dedupCapacity?: number;
     semanticCheckMode?: GithubEventWakeSemanticMode;
     aggregateCheckNames?: readonly string[];
-    /** config.json's operatorGithubLogins, so the operator's escalation reply wakes the sweep (isOwnerEscalationReply). */
+    /** Serve's OWN config.json operatorGithubLogins, so the operator's escalation reply wakes the sweep
+     *  (isOwnerEscalationReply). Only that: never a boot-time read of the daemon's published list, which the route and
+     *  the listener push read when they decide (W1-T15280). */
     operatorGithubLogins?: readonly string[];
     counters?: WakeCounters;
   };
@@ -3665,7 +3673,7 @@ function assembleServeRoutes(
       ),
       semanticCheckMode: deps.githubEventWake?.semanticCheckMode,
       aggregateCheckNames: deps.githubEventWake?.aggregateCheckNames,
-      operatorGithubLogins: deps.githubEventWake?.operatorGithubLogins,
+      operatorGithubLogins: () => operatorGithubLoginsNow(deps),
       counters: deps.githubEventWake?.counters,
       log: deps.log,
       onCheckRunCompleted,
