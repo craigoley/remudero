@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import { checkCommitMessage } from "#src/lib/commit-message.js";
@@ -7,6 +10,7 @@ import {
   overallSemverLevel,
   overHeaderLimit,
   parseDependabotBumpFacts,
+  reconcileDependabotTitle,
 } from "#src/lib/dep-review.js";
 
 test("W1-T14814 a sentence-case group bump title is fitted lower-case", () => {
@@ -59,10 +63,39 @@ test("W1-T14814 a sentence-case over-long action sha-pin title is lower-cased an
 test("W1-T14814 the subject-case rule triggers a verb-only fit for a short bump title", () => {
   const original = "build(deps): Bump Package from 3.1.1 to 3.1.2";
   const corrected = "build(deps): bump Package from 3.1.1 to 3.1.2";
-  assert.deepEqual(checkCommitMessage(original).map(({ rule }) => rule), ["subject-case"]);
+  assert.equal(checkCommitMessage(original).some(({ rule }) => rule === "subject-case"), true);
   assert.deepEqual(fitDependabotTitle(original, ""), { kind: "fitted", title: corrected });
   assert.deepEqual(checkCommitMessage(corrected), []);
   assert.deepEqual(fitDependabotTitle(corrected, ""), { kind: "fits" });
+});
+
+test("W1-T14814 a persistent subject-case prefix is refused without retitling", async () => {
+  // The class: fitting only the bump verb cannot repair a title whose prefix itself
+  // remains subject-case; the next pass must not issue the same PATCH again.
+  const original = "Build(deps): Bump x from 1.0.0 to 1.0.1";
+  assert.equal(checkCommitMessage(original).some(({ rule }) => rule === "subject-case"), true);
+  assert.deepEqual(fitDependabotTitle(original, ""), {
+    kind: "unfittable",
+    reason: "the fitted title still violates subject-case",
+  });
+
+  const directory = mkdtempSync(join(tmpdir(), "dep-review-title-"));
+  try {
+    let retitles = 0;
+    const outcome = await reconcileDependabotTitle({
+      statePath: join(directory, "state.json"),
+      prNumber: 14814,
+      headSha: "head",
+      title: original,
+      body: "",
+      retitle: async () => { retitles += 1; },
+      log: () => {},
+    });
+    assert.equal(outcome, "refused");
+    assert.equal(retitles, 0);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("W1-T14814 a lower-case title within the limit still fits", () => {

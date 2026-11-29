@@ -236,6 +236,12 @@ export function fitDependabotTitle(title: string, body: string): DependabotTitle
   const prefix = CONVENTIONAL_TITLE_PREFIX_RE.exec(title)?.[0] ?? "";
   const facts = (t: string) => JSON.stringify(parseDependabotBumpFacts(t, body));
   const keepsFacts = (t: string) => facts(t) === facts(title) && overallSemverLevel(t, body) === overallSemverLevel(title, body);
+  const acceptFittedTitle = (candidate: string): DependabotTitleFit => {
+    if (checkCommitMessage(candidate).some((violation) => violation.rule === "subject-case")) {
+      return { kind: "unfittable", reason: "the fitted title still violates subject-case" };
+    }
+    return { kind: "fitted", title: candidate };
+  };
   let normalizedTitle = title;
   if (needsLowerCase) {
     // Every bump grammar this fitter accepts below — a single bump, a group bump, or an action
@@ -251,7 +257,7 @@ export function fitDependabotTitle(title: string, body: string): DependabotTitle
       if (!keepsFacts(normalizedTitle)) {
         return { kind: "unfittable", reason: "a fitted title would change the bump facts the lane reads" };
       }
-      return { kind: "fitted", title: normalizedTitle };
+      return acceptFittedTitle(normalizedTitle);
     }
   }
   const pin = actionShaPinSummary(normalizedTitle);
@@ -266,7 +272,7 @@ export function fitDependabotTitle(title: string, body: string): DependabotTitle
     if (!retained) return { kind: "unfittable", reason: "the body does not retain the action and both full SHA pins" };
     const fitted = `${prefix}bump ${pin.action} to ${pin.toSha.slice(0, 12)}`;
     if (overHeaderLimit(fitted)) return { kind: "unfittable", reason: "the action identity alone exceeds the title limit" };
-    return { kind: "fitted", title: fitted };
+    return acceptFittedTitle(fitted);
   }
   const rest = normalizedTitle.slice(prefix.length).replace(/\s+/g, " ").trim();
   const single = SINGLE_BUMP_RE.exec(rest), group = single ? null : GROUP_BUMP_RE.exec(rest);
@@ -292,7 +298,7 @@ export function fitDependabotTitle(title: string, body: string): DependabotTitle
   if (!keepsFacts(fitted)) {
     return { kind: "unfittable", reason: "a fitted title would change the bump facts the lane reads" };
   }
-  return { kind: "fitted", title: fitted };
+  return acceptFittedTitle(fitted);
 }
 
 export type DependabotRetitleOutcome = "fits" | "retitled" | "failed" | "refused";
