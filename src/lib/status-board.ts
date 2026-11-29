@@ -23,6 +23,7 @@ import {
   type CrashLoopVerdict,
   type CrashLoopWindow,
   type DaemonBootTimestamp,
+  type DaemonStopReason,
 } from "./daemon.js";
 import { COST_ANOMALY_STEP } from "./cost-anomaly.js";
 import { IMAGE_DRIFT_STEP } from "./image-drift.js";
@@ -2022,6 +2023,15 @@ const EXIT_STEP_CAUSE = {
   "daemon.signal_exit": "signal",
   "daemon.stop": "stop",
 } as const;
+const EXIT_SUMMARY_CAUSE = {
+  stopped: "stop",
+  blocked: "blocked",
+  max_reached: "stop",
+  error: "error",
+  stale: "freshness",
+  heap_pressure: "heap",
+  idle_starved: "idle_starved",
+} as const satisfies Record<DaemonStopReason, string>;
 const RESTART_STEPS = ["daemon.boot", "daemon.boot_first_dispatch", "daemon.summary", ...Object.keys(EXIT_STEP_CAUSE)];
 const RESTART_HISTORY_NEEDLES = [...RESTART_STEPS, SPEND_PER_MERGED_DAILY_STEP].map((step) => JSON.stringify(step));
 interface RestartCostSection {
@@ -2032,11 +2042,9 @@ interface RestartCostSection {
 
 function restartExitCause(row: Record<string, unknown>): string | undefined {
   if (row.step === "daemon.summary") {
-    if (row.stopReason === "stale") return "freshness";
-    if (row.stopReason === "error") return "error";
-    if (row.stopReason === "heap_pressure") return "heap";
-    if (row.stopReason === "stopped" || row.stopReason === "max_reached") return "stop";
-    return undefined;
+    const reason = row.stopReason;
+    return typeof reason === "string" && Object.hasOwn(EXIT_SUMMARY_CAUSE, reason)
+      ? EXIT_SUMMARY_CAUSE[reason as DaemonStopReason] : undefined;
   }
   return typeof row.step === "string" && Object.hasOwn(EXIT_STEP_CAUSE, row.step)
     ? EXIT_STEP_CAUSE[row.step as keyof typeof EXIT_STEP_CAUSE] : undefined;

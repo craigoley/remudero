@@ -57,7 +57,7 @@ test("W1-T11139 criterion 1: an 850-minute freshness drain charges every idle sl
   assert.equal(summary.minutes_by_cause.wip_limit, 0);
 });
 
-test("W1-T11139 criterion 2: status shows boots per day and first dispatch p50 for the instance's ledger", (t) => {
+test("W1-T11139 criterion 2: status shows boots per day and first dispatch p50 for the instance's ledger", async (t) => {
   const row = (step: string, age: number, run_id: string, extra: Record<string, unknown> = {}) =>
     ({ step, ts: at(age), run_id, ...extra });
   const root = ownedFixtureDir(t, "restart-cost-board").dir;
@@ -85,4 +85,28 @@ test("W1-T11139 criterion 2: status shows boots per day and first dispatch p50 f
   assert.equal(model.restartCost?.firstDispatchP50Ms, 180_000);
   assert.match(renderStatusBoardText(model), /boots\/day \(7d\): 0\.43 \[freshness 1, memory 1, unknown 1\] · boot to first dispatch p50: 3m0s/);
   assert.match(renderStatusBoardText(board(join(root, "unreadable", "ledger.ndjson"))), /boots\/day \(7d\): unknown · boot to first dispatch p50: unknown/);
+
+  const cases = [
+    { stopReason: "stopped", cause: "stop" },
+    { stopReason: "max_reached", cause: "stop" },
+    { stopReason: "stale", cause: "freshness" },
+    { stopReason: "heap_pressure", cause: "heap" },
+    { stopReason: "error", cause: "error" },
+    { stopReason: "blocked", cause: "blocked" },
+    { stopReason: "idle_starved", cause: "idle_starved" },
+    { stopReason: "constructor", cause: "unknown" },
+    { stopReason: undefined, cause: "unknown" },
+  ];
+  for (const { stopReason, cause } of cases) {
+    await t.test(`attributes the next boot after summary stopReason ${String(stopReason)}`, (caseTest) => {
+      const ledger = writeLedger([
+        row("daemon.boot", 11_521, "prior"),
+        row("daemon.summary", 2, "prior", { stopReason }),
+        row("daemon.boot", 1, "next"),
+      ], { scope: caseTest });
+      const model = board(ledger.path);
+      assert.deepEqual(model.restartCost?.byCause, { [cause]: 1 });
+      assert.ok(renderStatusBoardText(model).includes(`boots/day (7d): 0.14 [${cause} 1]`));
+    });
+  }
 });
