@@ -100,6 +100,7 @@ import {
   checkExpeditedStart,
   declaredExpediteReason,
   logExpeditePastWip,
+  logExpeditePastWipSettled,
 } from "./drain.js";
 import { queueJudgeAvailability } from "./queue-judge-gardener.js";
 import { preDispatchContractRevision } from "./dispatch-repair.js";
@@ -128,6 +129,7 @@ import {
   trackStaleReviewerSkipRecurrence,
   renderHeldReviewQueueBlocker,
   createEscalationTriageHistoryReader,
+  expeditePastWipActive,
   type StaleBodyFinding,
   type StaleBodyPrView,
   type StaleReviewerRecurrenceAction,
@@ -5869,6 +5871,24 @@ export async function runDaemon(
     admittedAtMs: childAdmissionAt.get(child.runId) ?? Number.NaN, memoryShed: shedBeforeBoot.has(child.runId), work: child.work,
     ...(child.work.kind === "retro" ? { settled: retroWatch.watch(child.settled, { pid: child.pid, runId: child.runId, basis: "adopted" }) } : {}) }, log);
   let childMode = deps.adoptRunChildren !== undefined;
+  // W1-T15171: the expedite admission settles when its run ends, fulfilled or rejected; an open PR stays tracked by the
+  // history reader until it is terminal. A watch never consumes or reorders the run's own outcome.
+  const settleExpeditePastWip = (taskId: string, settled: Promise<RunResult>, runId: () => string | undefined): void => {
+    void settled.then(
+      (result) => logExpeditePastWipSettled(expediteDeps.log, taskId, result, runId()),
+      () => logExpeditePastWipSettled(expediteDeps.log, taskId, undefined, runId()),
+    ).catch((e: unknown) => { console.error(`daemon: expedite settlement for ${taskId} not recorded: ${String(e)}`); });
+  };
+  // W1-T15171: a child adopted at boot may be the admitted build a previous daemon started; its end settles it here.
+  if (deps.readExpeditePastWipHistory && adoptedChildren.length > 0) {
+    void deps.readExpeditePastWipHistory().then((lines) => {
+      const active = expeditePastWipActive(lines);
+      for (const child of adoptedChildren) {
+        if (!active || active.taskId !== child.taskId || (active.runId !== undefined && active.runId !== child.runId)) continue;
+        settleExpeditePastWip(child.taskId, Promise.resolve(child.settled), () => child.runId);
+      }
+    }, (e: unknown) => log("drain.queue_governor.unreadable", { source: "expedite history", error: String(e) }));
+  }
   const childTaskIds = (): string[] => [...children.values()].map((child) => child.taskId);
   const hasChildTask = (id: string): boolean => childTaskIds().includes(id);
   // W1-T10000: a run waiting for its child's admission is out-of-process work too; the restart abandons it.
@@ -10486,16 +10506,24 @@ export async function runDaemon(
     const admittedWork = runLanePool(admitted, (id, task) => {
       const startedAtMs = preparedStartTimes.get(id)!;
       const kick = forcedKick?.taskId === id ? forcedKick : undefined;
+      let boundRunId: string | undefined;
       const bindRun = (runId: string) => {
+        boundRunId = runId;
         if (kick) log("console.kick_dispatched", { task: id, origin: kick.origin, ...kickRepoField(kick), native_run_id: runId });
       };
-      // W1-T15171: the admission row precedes the build, so its run.start, pr.opened and verdict rows settle it.
-      if (expeditePastWip?.task.id === id) {
-        logExpeditePastWip(expediteDeps.log, task, expeditePastWip.governor);
+      // W1-T15171: the admission row precedes the build, and its settlement row follows the lane's end, fulfilled or
+      // rejected, so a run refused before run.start or lost after it releases the admission; an open PR stays tracked.
+      const expedited = expeditePastWip?.task.id === id ? expeditePastWip : undefined;
+      if (expedited) {
+        logExpeditePastWip(expediteDeps.log, task, expedited.governor);
         expeditePastWip = undefined;
       }
+      // Launched synchronously, as the pool launches it; a synchronous throw is this lane's rejection, settled too.
+      const lane = new Promise<RunResult>((done) => done(launchLane()));
+      if (expedited) settleExpeditePastWip(id, lane, () => boundRunId);
+      return lane;
       // Preserve the current worker-boundary handoff; a reservation never preempts it.
-      return deps.runOne(id, { onRunCreated: bindRun, onChild: (child) => {
+      function launchLane(): Promise<RunResult> { return deps.runOne(id, { onRunCreated: bindRun, onChild: (child) => {
         bindRun(child.runId);
         childMode = true;
         children.set(child.runId, { ...child, taskId: id });
@@ -10512,7 +10540,7 @@ export async function runDaemon(
         const length = daemonClock.now() - startedAtMs;
         if (length > 0) { runLengths.totalMs += length; runLengths.samples++; measuredRuns.push({ taskId: id, ms: length }); }
         return outcome;
-      });
+      }); }
     }, refillLane, lanes, admitAtStart, onStarted, poolControl);
     let poolOutcome: LanePoolOutcome<Task, RunResult>;
     // W1-T14684: from the pool's settle to a decided restart's exit, each step's time is named in the exit's phases_ms.

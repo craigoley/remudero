@@ -2378,6 +2378,16 @@ export function logExpeditePastWip(log: NonNullable<DrainDeps["log"]>, task: Tas
   log(EXPEDITE_PAST_WIP, { task_id: task.id, governor: queueGovernorDeferralFields(governor) });
 }
 
+/** W1-T15171: the settlement row: the run that ended, and its PR, so an open PR stays tracked until it is terminal.
+ *  Written on a rejection too (no result), so a run refused or lost before any PR releases the admission. */
+export function logExpeditePastWipSettled(
+  log: NonNullable<DrainDeps["log"]>, taskId: string, result: RunResult | undefined, runId?: string,
+): void {
+  log(EXPEDITE_PAST_WIP_SETTLED, {
+    task_id: taskId, build_run_id: result?.runId ?? runId, pr_url: result?.prUrl, merged: result?.merged,
+  });
+}
+
 /** W1-T15171: the drain's in-process build, admitted and then settled with its run id and PR. */
 async function runExpeditedPastWip(
   log: NonNullable<DrainDeps["log"]>, task: Task, governor: QueueGovernorResult, run: () => Promise<RunResult>,
@@ -2388,9 +2398,7 @@ async function runExpeditedPastWip(
     result = await run();
     return result;
   } finally {
-    log(EXPEDITE_PAST_WIP_SETTLED, {
-      task_id: task.id, build_run_id: result?.runId, pr_url: result?.prUrl, merged: result?.merged,
-    });
+    logExpeditePastWipSettled(log, task.id, result);
   }
 }
 

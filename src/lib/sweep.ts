@@ -34177,6 +34177,11 @@ export const EXPEDITE_PAST_WIP_SETTLED = "dispatch.expedite_past_wip_settled";
 
 /** Admission precedes the build's start row. Follow its run id, then its PR's terminal row. */
 export function expeditePastWipInFlight(lines: readonly string[]): boolean {
+  return expeditePastWipActive(lines) !== undefined;
+}
+
+/** W1-T15171: the admitted build still in flight, if any: its task, the run followed, and its PR once one opened. */
+export function expeditePastWipActive(lines: readonly string[]): { taskId: string; runId?: string; pr?: string } | undefined {
   let active: { taskId: string; runId?: string; pr?: string } | undefined;
   for (const raw of lines) {
     if (!raw.includes(EXPEDITE_PAST_WIP) && (!active ||
@@ -34193,14 +34198,16 @@ export function expeditePastWipInFlight(lines: readonly string[]): boolean {
         (isMergedLedgerRow(row) || (row.step === PR_TERMINAL_STEP && row.state === "closed"))) {
         active = undefined;
       } else if (row.task_id === active.taskId && typeof row.run_id === "string") {
-        if (row.step === "run.start") active.runId ??= row.run_id;
+        // A later start of the same task, with no PR to track yet, means the followed run ended unrecorded (lost with
+        // its daemon): follow the new run, whose verdict or PR then settles the admission.
+        if (row.step === "run.start" && (active.runId === undefined || active.pr === undefined)) active.runId = row.run_id;
         if (row.run_id !== active.runId) continue;
         if (row.step === "pr.opened" || row.step === "verdict") active.pr = prUrlKey(row.pr_url) ?? active.pr;
         if (row.step === "verdict" && (row.verdict === "merged" || active.pr === undefined)) active = undefined;
       }
     }
   }
-  return active !== undefined;
+  return active;
 }
 
 /**

@@ -220,7 +220,8 @@ async function coreDaemon(t: TestContext, ledgerPath: string, log: (name: string
     openPrCount: () => 3,
     readExpeditePastWipHistory: expeditePastWipHistoryReader(ledgerPath),
     log,
-    runOne: async (id) => { dispatched.push(id); return onStart(id); },
+    // As the production run reports its id once created, so a settlement can name the run that ended.
+    runOne: async (id, opts) => { dispatched.push(id); opts?.onRunCreated?.(`${id}-run`); return onStart(id); },
     checkStop: () => (dispatched.length > 0 || sleeps >= ticks ? "test done" : undefined),
     sleep: async () => { sleeps++; },
     ...extra,
@@ -288,4 +289,71 @@ test("W1-T15171 criterion 3: an expedite tick starts no ordinary work: a kick wa
   assert.equal(empty.admissions().length, 0);
   const deferrals = readLedgerLines(empty.ledgerPath).filter((row) => row.step === "daemon.queue_governor");
   assert.ok(deferrals.length >= 2 && deferrals.every((row) => row.tier === "growing"), JSON.stringify(deferrals));
+});
+
+// ── W1-T15171 review at 13:09Z on d92219dbd3: the core daemon wrote only the admission, so a run refused before
+// run.start, or lost after it, was never settled and held every later expedite. Each case below ends the admitted
+// FIRST run, then a daemon with FIRST held elsewhere (nothing running, LATER ready) must admit LATER. ──────────────
+
+const firstHeld: Partial<DaemonDeps> = { isIndependentFailureBlocked: (id) => id === "FIRST" };
+
+test("W1-T15171 criterion 1: a core-daemon expedite refused before run.start releases the hold for the next one", async (t) => {
+  const ledger = expediteHistory(t);
+  const refused = await coreDaemon(t, ledger.ledgerPath, ledger.log, growing, 3,
+    (id) => ({ taskId: id, runId: `${id}-run`, merged: false, costUsd: 0, verdict: "blocked_illformed" }));
+  assert.deepEqual(refused.dispatched, ["FIRST"]);
+  const next = await coreDaemon(t, ledger.ledgerPath, ledger.log, growing, 3, (id) => result(id), firstHeld);
+  assert.deepEqual(next.dispatched, ["LATER"]);
+  assert.deepEqual(ledger.admissions().map((row) => row.task_id), ["FIRST", "LATER"]);
+});
+
+test("W1-T15171 criterion 2: a core-daemon expedite lost after run.start releases the hold for the next one", async (t) => {
+  const ledger = expediteHistory(t);
+  const lost = await coreDaemon(t, ledger.ledgerPath, ledger.log, growing, 3, (id) => {
+    appendLedger(ledger.ledgerPath, { run_id: `${id}-run`, task_id: id, step: "run.start" });
+    throw new Error(`run child ${id}-run lost: the child exited without a status`);
+  });
+  assert.deepEqual(lost.dispatched, ["FIRST"]);
+  const settled = readLedgerLines(ledger.ledgerPath).filter((row) => row.step === "dispatch.expedite_past_wip_settled");
+  assert.deepEqual(settled.map((row) => [row.task_id, row.build_run_id, row.pr_url]), [["FIRST", "FIRST-run", undefined]]);
+  assert.deepEqual((await coreDaemon(t, ledger.ledgerPath, ledger.log, growing, 3, (id) => result(id), firstHeld)).dispatched, ["LATER"]);
+});
+
+test("W1-T15171 criterion 2: a core-daemon expedite that ends with its PR open stays in flight until the PR is terminal", async (t) => {
+  const ledger = expediteHistory(t);
+  await coreDaemon(t, ledger.ledgerPath, ledger.log, growing, 3, (id) => result(id, prUrl));
+  const held = await coreDaemon(t, ledger.ledgerPath, ledger.log, growing, 3, (id) => result(id), firstHeld);
+  assert.deepEqual(held.dispatched, [], "the settled run's open PR still counts as in flight");
+  ledger.log("pr.terminal", { state: "closed", pr_url: prUrl });
+  assert.deepEqual((await coreDaemon(t, ledger.ledgerPath, ledger.log, growing, 3, (id) => result(id), firstHeld)).dispatched, ["LATER"]);
+});
+
+test("W1-T15171 criterion 2: a lost run whose daemon died too is settled by the same task's rerun and merge", async (t) => {
+  const ledger = expediteHistory(t);
+  ledger.log(step, { task_id: "FIRST", governor: {} });
+  appendLedger(ledger.ledgerPath, { run_id: "FIRST-run-1", task_id: "FIRST", step: "run.start" });
+  const held = await coreDaemon(t, ledger.ledgerPath, ledger.log, growing, 2, (id) => result(id), firstHeld);
+  assert.deepEqual(held.dispatched, [], "the lost run still counts until something ends it");
+  appendLedger(ledger.ledgerPath, { run_id: "FIRST-run-2", task_id: "FIRST", step: "run.start" });
+  appendLedger(ledger.ledgerPath, { run_id: "FIRST-run-2", task_id: "FIRST", step: "verdict", verdict: "merged" });
+  assert.deepEqual((await coreDaemon(t, ledger.ledgerPath, ledger.log, growing, 3, (id) => result(id), firstHeld)).dispatched, ["LATER"]);
+});
+
+test("W1-T15171 criterion 2: a restarted daemon settles the admitted build it adopts once that child ends", async (t) => {
+  const ledger = expediteHistory(t);
+  ledger.log(step, { task_id: "FIRST", governor: {} });
+  appendLedger(ledger.ledgerPath, { run_id: "FIRST-run", task_id: "FIRST", step: "run.start" });
+  // The child the previous daemon spawned is lost while this daemon watches it.
+  const settled = Promise.reject<RunResult>(new Error("run child FIRST-run lost"));
+  settled.catch((reason: unknown) => void reason);
+  const child = { started: true, runId: "FIRST-run", dir: "/nowhere", pid: 1, taskId: "FIRST", settled,
+    abort: async () => ({}) };
+  const adopted = await coreDaemon(t, ledger.ledgerPath, ledger.log, growing, 3, (id) => result(id), {
+    adoptRunChildren: () => [child] as never,
+  });
+  const rows = readLedgerLines(ledger.ledgerPath).filter((row) => row.step === "dispatch.expedite_past_wip_settled");
+  assert.deepEqual(rows.map((row) => [row.task_id, row.build_run_id]), [["FIRST", "FIRST-run"]]);
+  const later = adopted.dispatched.includes("LATER") ? adopted.dispatched
+    : (await coreDaemon(t, ledger.ledgerPath, ledger.log, growing, 3, (id) => result(id), firstHeld)).dispatched;
+  assert.ok(later.includes("LATER"), JSON.stringify(later));
 });

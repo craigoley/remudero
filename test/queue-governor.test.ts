@@ -952,8 +952,10 @@ test("W1-T15171 criterion 1: daemonCommand's own deps let the core loop admit on
         log: captured.log,
         runOne: async (id) => {
           dispatched.push(id);
+          const pr = "https://github.com/o/r/pull/88";
           appendLedger(join(root, "state", "ledger.ndjson"), { run_id: `${id}-run`, task_id: id, step: "run.start" });
-          return { taskId: id, runId: `${id}-run`, merged: false, costUsd: 0, verdict: "no_pr" };
+          appendLedger(join(root, "state", "ledger.ndjson"), { run_id: `${id}-run`, task_id: id, step: "pr.opened", pr_url: pr });
+          return { taskId: id, runId: `${id}-run`, prUrl: pr, merged: false, costUsd: 0, verdict: "awaiting_merge" };
         },
         checkStop: () => (dispatched.length > 0 || sleeps >= 2 ? "test done" : undefined),
         sleep: async () => { sleeps++; },
@@ -961,7 +963,7 @@ test("W1-T15171 criterion 1: daemonCommand's own deps let the core loop admit on
       return dispatched;
     };
     assert.deepEqual(await core(), ["FIRST"]);
-    // The build is still running (run.start, no verdict): the next tick's history holds a second one.
+    // The build ended with its PR open: the next tick's history still holds a second one until the PR is terminal.
     assert.deepEqual(await core(), []);
     const rows = readLedgerLines(join(root, "state", "ledger.ndjson")).filter((row) => row.step === "dispatch.expedite_past_wip");
     assert.deepEqual(rows.map((row) => row.task_id), ["FIRST"]);
