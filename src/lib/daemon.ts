@@ -10187,6 +10187,9 @@ export async function runDaemon(
         let refillContext: DispatchValueContext | undefined;
         let boardUnreadable = false;
         let offered: boolean | undefined; // W1-T15291: whether this refill's selection offered a candidate
+        // W1-T15171: an expedite refill held before its reads holds as origin/main does; one held after it began reading
+        // (a failed read, a latched stop, no expedited task) was a WIP-held refill on origin/main, which never read.
+        const expediteSelecting = expediteRefill !== undefined && reason === undefined;
         const decide = (snapshot: { plan: Plan; isMerged: MergedSet }, live: Awaited<ReturnType<typeof prefetchLive>> | undefined,
           closedRows: string | undefined): void => {
           let openPrCount: number | undefined;
@@ -10261,17 +10264,6 @@ export async function runDaemon(
             timing.write();
             return grow ? holdGrow(lane, reason!) : parkLane(lane, finished!, reason!, phaseAgeMs);
           }
-          // W1-T15171: an expedite refill that found no expedited task is still held by the WIP hold it asked past, so
-          // it holds as that hold does: parked (a grow held) while a sibling builds, and decided again on the next tick.
-          if (!review && expediteRefill && !next && reason === undefined && !heldForRestart) {
-            reason = "governor: queue";
-            offered = undefined;
-            if (inFlightTasks.size > 0) {
-              timing.write();
-              return grow ? holdGrow(lane, reason) : parkLane(lane, finished!, reason, phaseAgeMs);
-            }
-          }
-          laneParkedFor.delete(lane);
           // W1-T6274: the reads above are awaited; a restart, stop or pause decided meanwhile still holds the lane.
           if (next) {
             const latched = refillClosed ?? (restartDecided && (grow || !runsAsChild(next)) ? "stale code" : undefined) ??
@@ -10282,6 +10274,19 @@ export async function runDaemon(
               next = undefined;
             }
           }
+          // W1-T15171: every expedite selection that ends with no task (none ready, a failed read, a latched hold) is
+          // still held by the WIP hold it asked past, so it holds as that hold does: parked (a grow held) while a
+          // sibling builds, and decided again on the next tick; with none in flight, held on the governor.
+          if (!review && expediteSelecting && !next) {
+            reason = "governor: queue";
+            offered = undefined;
+            heldForRestart = false;
+            if (inFlightTasks.size > 0) {
+              timing.write();
+              return grow ? holdGrow(lane, reason) : parkLane(lane, finished!, reason, phaseAgeMs);
+            }
+          }
+          laneParkedFor.delete(lane);
           if (review) {
             if (next) stampBuildDemand();
             [reason, next] = [review.reason, undefined];

@@ -329,7 +329,7 @@ test("W1-T15171 criterion 3: a pressure hold arriving after refill selection sti
 // built. Each scenario frees lane 0 under a WIP-only hold while SIBLING builds; the lane must park on "governor: queue"
 // and a later dispatch tick must start the scenario's task in it while SIBLING is still building. ────────────────────
 
-type ParkedScenario = "dependency-merges" | "hold-clears" | "pressure-passes";
+type ParkedScenario = "dependency-merges" | "hold-clears" | "read-fails" | "pressure-passes";
 
 async function runParkedRefill(t: TestContext, scenario: ParkedScenario) {
   const ledger = expediteHistory(t);
@@ -342,8 +342,9 @@ async function runParkedRefill(t: TestContext, scenario: ParkedScenario) {
     // Never ready here, so it is no first-wave pick; dependency-merges merges it (another daemon's build) mid-pass.
     { id: "UPSTREAM", priority: 50, depends_on: ["SIBLING"] },
   ]);
-  // hold-clears: the plan's only expedite has already merged, so an expedite refill selects nothing.
-  const merged = new Set<string>(scenario === "hold-clears" ? ["URGENT"] : []);
+  // hold-clears / read-fails: the plan's only expedite has already merged, so an expedite refill selects nothing.
+  const clears = scenario === "hold-clears" || scenario === "read-fails";
+  const merged = new Set<string>(clears ? ["URGENT"] : []);
   let finishSibling!: () => void;
   const sibling = new Promise<RunResult>((resolve) => { finishSibling = () => resolve(result("SIBLING")); });
   let siblingReleased = false;
@@ -358,7 +359,11 @@ async function runParkedRefill(t: TestContext, scenario: ParkedScenario) {
   const holding = () => merged.has("FINISHED") && !holdCleared;
   const deps: DaemonDeps = {
     ...hostIndependentDaemonDeps(),
-    refreshMerged: () => (id) => merged.has(id),
+    refreshMerged: () => {
+      // read-fails: every merged-set read during the hold fails, so the expedite refill's own read fails.
+      if (scenario === "read-fails" && holding()) throw new Error("projection unreadable");
+      return (id) => merged.has(id);
+    },
     checkQueueGovernor: () => pressureRaised ? pressured : holding() ? growing : undefined,
     openPrCount: () => holding() ? growing.observedOpenCount : 0,
     readExpeditePastWipHistory: expeditePastWipHistoryReader(ledger.ledgerPath),
@@ -370,7 +375,7 @@ async function runParkedRefill(t: TestContext, scenario: ParkedScenario) {
           fields?.site === "lane-refill" && Number(fields.candidates_examined) > 0) pressureRaised = pressureSeen = true;
       if (name === "dispatch.lane_parked" && fields?.reason === "governor: queue") {
         if (scenario === "dependency-merges") merged.add("UPSTREAM");
-        if (scenario === "hold-clears") holdCleared = true;
+        if (clears) holdCleared = true;
         if (scenario === "pressure-passes" && pressureSeen) pressureRaised = false;
       }
       // A retired lane can never start anything: end the pass so the assertions below read why.
@@ -413,6 +418,14 @@ test("W1-T15171 criterion 3: an expedite refill that selects nothing parks, so o
   assert.deepEqual(refill.retired, []);
   assert.deepEqual(refill.startsDuringSibling, ["AFTER"], `starts: ${refill.starts.join(", ")}`);
   assert.deepEqual(refill.admitted, [], "ordinary work is admitted with no expedite row");
+});
+
+test("W1-T15171 criterion 3: an expedite refill whose read fails parks, so ordinary work refills once the hold clears", { timeout: 15_000 }, async (t) => {
+  const refill = await runParkedRefill(t, "read-fails");
+  assert.ok(refill.parked.includes("governor: queue"), JSON.stringify(refill.parked));
+  assert.deepEqual(refill.retired, [], "a failed expedite read never retires the lane while SIBLING builds");
+  assert.deepEqual(refill.startsDuringSibling, ["AFTER"], `starts: ${refill.starts.join(", ")}`);
+  assert.deepEqual(refill.admitted, []);
 });
 
 test("W1-T15171 criterion 1: an expedite the start recheck refused parks its lane and is admitted once pressure passes", { timeout: 15_000 }, async (t) => {
