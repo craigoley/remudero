@@ -437,10 +437,19 @@ print_tallies() {
 
 # Bound the extra walk and surface kept sizes that were unreadable or unmeasured.
 print_class_summary() {
-  local i row path bytes kept mode=live deadline=$(( SECONDS + 5 ))
+  local i row path bytes kept mode=live deadline=$(( SECONDS + 5 )) j covered
+  local -a kept_paths=() kept_path_keys=()
   [ "$DRY_RUN" != 1 ] || mode=dry-run
   while IFS= read -r -d '' row; do
     i="${row%%$'\t'*}"; path="${row#*$'\t'}"
+    covered=0
+    for (( j=0; j<${#kept_paths[@]}; j++ )); do
+      if [ "${kept_path_keys[$j]}" = "$i" ] && [[ "$path" == "${kept_paths[$j]}"/* ]]; then
+        covered=1; break
+      fi
+    done
+    [ "$covered" = 0 ] || continue
+    kept_paths+=("$path"); kept_path_keys+=("$i")
     bytes=""
     if [ "$SECONDS" -lt "$deadline" ]; then
       bytes="$(timeout -k 1s 1s du -skx -- "$path" 2>/dev/null | awk 'NR == 1 && $1 ~ /^[0-9]+$/ { printf "%.0f", $1 * 1024 }')" || bytes=""
@@ -1090,7 +1099,7 @@ home_tree_open_pr() {
 # retire_orphan_home_tree <clone> <tree>: a linked worktree whose admin directory under the clone is gone. Git no
 # longer resolves it, so it is saved as a tarball (node_modules left out) with a MANIFEST, then removed.
 retire_orphan_home_tree() {
-  local summary_class=home-orphan summary_path="$1"
+  local summary_class=home-orphan summary_path="$2"
   local clone="$1" wt="$2" uid bytes name final work found
   local IDLE_MINUTES=$(( HELD_WORKTREE_DAYS * 1440 ))
   local PRESERVE_ROOT="$HELD_PRESERVE_ROOT" PRESERVE_MARK_PCT="" PRESERVE_MARK_KB=0
@@ -1475,7 +1484,7 @@ is_regenerable_entry_mount() {
   return 1
 }
 sweep_regenerable_caches() {
-  local summary_class=regenerable-cache
+  local summary_class=regenerable-cache summary_path=""
   local root unit p current name
   while IFS= read -r root; do
     for unit in "$root"/governed-app-review-*; do
@@ -1498,6 +1507,7 @@ sweep_regenerable_caches() {
     fi
     current=" ${SEED_VARIANT_PARENT%/}/dependencies ${configured%/} ${seed_override%/} "
     for p in "$SEED_VARIANT_PARENT"/dependencies-*; do
+      summary_path="$p"
       [ -d "$p" ] && [ ! -L "$p" ] || continue
       case "$current" in *" $p "*) log "KEEP $p: the current dependency seed store"; continue ;; esac
       [ "$cfg_ok" = 1 ] || { log "KEEP $p: seed variant; $cfg is unreadable"; continue; }
@@ -2659,7 +2669,7 @@ preserve_bundles() {
 # A repository is judged whole; a folder held only by something inside it is descended, each child
 # judged on its own, and stays while any child does (operator 2026-10-23).
 preserve_unit() {
-  local p="$1" entries bundles status uid found seed_reason entry repo gitdir reg target i bytes copies="" pp
+  local p="$1" summary_path="$1" entries bundles status uid found seed_reason entry repo gitdir reg target i bytes copies="" pp
   local is_repo=0 descend="" protected denied wt_root
   local IDLE_MINUTES="$SCRATCH_IDLE_MINUTES" SCRATCH_REASON=""
   local -a repos=() heads=() ref_hashes=()
@@ -2875,7 +2885,7 @@ ruling_retire() {
   done < <(printf '%s\n' "$RULING_NAMESPACES" | tr ':' '\n' | awk 'NF && !seen[$0]++')
 }
 preserve_then_retire() {
-  local summary_class=preserve-retire
+  local summary_class=preserve-retire summary_path=""
   local root unit retired_before lender
   [ -n "$PRESERVE_ROOTS" ] || return 0
   if [ -L "$PRESERVE_ROOT" ]; then log "REFUSE preserve-then-retire: $PRESERVE_ROOT is a symbolic link"; return; fi
@@ -2894,6 +2904,7 @@ preserve_then_retire() {
     [ -n "$root" ] && [ -d "$root" ] && [ ! -L "$root" ] || continue
     for unit in "$root"/* "$root"/.[!.]* "$root"/..?*; do
       { [ -e "$unit" ] || [ -L "$unit" ]; } || continue
+      summary_path="$unit"
       preserve_unit "$unit"
     done
   done < <(printf '%s\n' "$PRESERVE_ROOTS" | tr ':' '\n' | awk 'NF && !seen[$0]++')
@@ -2903,6 +2914,7 @@ preserve_then_retire() {
     set -- "${LINK_LENDERS[@]}"; LINK_LENDERS=()
     for lender in "$@"; do
       if ruling_namespace "$lender"; then RULING_CHILD="$lender"; fi
+      summary_path="$lender"
       preserve_unit "$lender"; RULING_CHILD=""
     done
   done
@@ -2965,7 +2977,7 @@ dump_excluded() {   # dump_excluded <file> <root>
 DUMP_RECEIPT="${RMD_CLEANUP_DUMP_RECEIPT:-$CLEAN_HOME/.local/state/remudero/janitor-compressed.tsv}"
 dump_receipted() { [ -f "$DUMP_RECEIPT" ] && grep -qxF -- "$1$(printf '\t')$(wc -c < "$1" | tr -d ' ')" "$DUMP_RECEIPT" 2>/dev/null; }
 dump_walk() {   # dump_walk <root> <unit> <resumable 0|1>
-  local root="$1" unit="$2" only="$3" f bytes idle_m="$IDLE_MINUTES" keep_m=$(( DUMP_RETAIN_DAYS * 1440 ))
+  local root="$1" unit="$2" only="$3" f summary_path="" bytes idle_m="$IDLE_MINUTES" keep_m=$(( DUMP_RETAIN_DAYS * 1440 ))
   local min_c=$(( DUMP_MIN_MB * 1048576 - 1 ))
   local -a plain=(-name "*.json") packed=(-name "*.json.gz" -o -name "*.json.zst")
   local -a prune=(\( -name docker -o -name containerd -o -name node_modules -o -name .git -o -name site-packages -o -name dist-packages -o -name .venv -o -name venv
@@ -2982,6 +2994,7 @@ dump_walk() {   # dump_walk <root> <unit> <resumable 0|1>
       dump_excluded "$f" "$root" && continue
       [ "$(owner_uid "$f")" = "$RUN_UID" ] || continue
       case "$f" in *.gz|*.zst) dump_receipted "$f" || continue ;; esac
+      summary_path="$f"
       if is_open "$f"; then log "KEEP $f: held open by a process"; continue; fi
       bytes="$(du_bytes "$f")"
       log "REMOVE $f: dump unchanged ${DUMP_RETAIN_DAYS} days"
@@ -2991,6 +3004,7 @@ dump_walk() {   # dump_walk <root> <unit> <resumable 0|1>
   fi
   while IFS= read -r f; do
     [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] || continue
+    summary_path="$f"
     keep_container_path "$f" && continue
     dump_excluded "$f" "$root" && continue
     [ "$(owner_uid "$f")" = "$RUN_UID" ] || continue
@@ -3082,7 +3096,7 @@ expire_dated_root() {
   done
 }
 expire_preserved_copies() {
-  local e root
+  local summary_class=retention summary_path="" e root bytes
   local -a roots=("$PRESERVE_ROOT")
   [ "$HELD_PRESERVE_ROOT" = "$PRESERVE_ROOT" ] || roots+=("$HELD_PRESERVE_ROOT")
   for root in "${roots[@]}"; do
@@ -3091,11 +3105,16 @@ expire_preserved_copies() {
              "$root"/*@[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z.held \
              "$root"/*@[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z.orphan "$root"/.incoming-*; do
       [ -d "$e" ] && [ ! -L "$e" ] || continue
+      summary_path="$e"
       keep_container_path "$e" && continue
       [ "$(owner_uid "$e")" = "$RUN_UID" ] || continue   # only copies this identity made
       case "${e##*/}" in
         .incoming-*)   # an interrupted copy never counted as one; it goes once idle
-          if is_idle "$e" && ! is_open "$e"; then log "REMOVE $e: interrupted preservation"; act rm -rf -- "$e"; fi ;;
+          if is_idle "$e" && ! is_open "$e"; then
+            bytes="$(du_bytes "$e")"
+            log "REMOVE $e: interrupted preservation"
+            act rm -rf -- "$e" && tally "retention $root" "$bytes"
+          fi ;;
         *) expire_entry "$e" "$RETAIN_DAYS" "retention $root" "preserved copy older than ${RETAIN_DAYS} days (operator ruling 2026-10-23)" ;;
       esac
     done
