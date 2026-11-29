@@ -378,6 +378,10 @@ test("W1-T10339: a hold is released by a new head and a changed contract, and le
   assert.equal(read([standDown(), { ...dispatchRow, ts: "2026-10-21T05:00:00.000Z" }])?.kind, "live", "a later dispatch is a live rung");
   assert.equal(fixSeedRead([seedRow, dispatchRow, standDown()], pr, RUN)?.kind, "ended", "no current inputs: today's reading");
   assert.equal(read([standDown(), { step: "proof_amendment.requested", task_id: TASKLESS, outcome: "refused", reason: "shard-not-found" }])?.kind, "held");
+  const child = `work-fix-dispatch-${TASKLESS}-1792554540000-abcd`;
+  const earlyHold = [seedRow, standDown({ run_id: child }),
+    { step: "run_child.settled", task_id: TASKLESS, run_id: child, outcome: "fulfilled", verdict: "no_pr" }];
+  assert.equal(fixSeedRead(earlyHold, pr, RUN, current)?.kind, "held", "a settled child still holds the inputs it actually read");
 });
 
 

@@ -22,6 +22,24 @@ test('a taskless fix seed reads only its own explicitly dispatched synthetic run
  assert.equal(fixSeedRead([seed,{...dispatch,head_sha:'b'.repeat(40)},done],pr,RUN),undefined,'an older head supplies no dispatch evidence');
 });
 
+test("a taskless stand-down before dispatch requires the same head and child", () => {
+  const child = `work-fix-dispatch-${TASK}-1792689890000-12ab`;
+  const standDown = { step: "fix.stood_down", task_id: TASK, pr_number: PR, read_head_sha: HEAD,
+    run_id: child, site: "rung.pr_diff_unreadable", reason: "PR diff unreadable: timeout" };
+  const settled = { step: "run_child.settled", task_id: TASK, run_id: child, outcome: "fulfilled", verdict: "no_pr" };
+  assert.equal(fixSeedRead([seed, standDown], pr, RUN)?.kind, "live");
+  assert.equal(fixSeedRead([seed, standDown, settled], pr, RUN)?.kind, "ended");
+  assert.equal(fixSeedRead([seed, standDown, { ...settled, task_id: "PR-13618" }], pr, RUN)?.kind, "live");
+  for (const foreign of [
+    { ...standDown, read_head_sha: "b".repeat(40) },
+    { ...standDown, pr_number: PR + 1 },
+    { ...standDown, run_id: "work-fix-dispatch-PR-13618-1792689890000-12ab" },
+    { ...standDown, outcome: "handed_off" },
+  ]) {
+    assert.equal(fixSeedRead([seed, foreign, { ...settled, run_id: foreign.run_id }], pr, RUN), undefined);
+  }
+});
+
 test('a taskless deferred FLAKE reaches the normal one-shot requeue after its parent settles',async t=>{
  for(const parentRunning of [true,false]){
   const fixture=writeLedger([seed,dispatch,{...deferred,step:CHECK_REQUEUE_STEP},deferred,done],{scope:t});
