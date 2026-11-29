@@ -23,9 +23,26 @@ test("W1-T11139 criterion 1: a killed daemon's open checkpoint is charged throug
   const recovered = chargeRestartGap(newIdleLaneAccount(NOW + 3 * MINUTE), last, NOW);
   const firstSample = accountIdleLaneMinutes(recovered, { ...threeSlots, atMs: NOW + 5 * MINUTE });
   const summary = summarizeIdleLaneAccount(firstSample, NOW + 5 * MINUTE);
-  assert.equal(summary.minutes_by_cause.restart, 20);
-  assert.equal(summary.slot_minutes_by_cause.restart, 40);
-  assert.equal(lastIdleLaneRecord(history, NOW + 10 * MINUTE), undefined, "a later boot cannot reuse the same checkpoint");
+  assert.equal(summary.minutes_by_cause.restart, 25, "the boot-to-first-sample interval remains restart time");
+  assert.equal(summary.slot_minutes_by_cause.restart, 50);
+
+  // A boot that dies before sampling has no durable account row. The old checkpoint must
+  // survive it; once a boot writes its own checkpoint, later boots resume from that boundary.
+  const tenMinuteCheckpoint = { ...checkpoint, at_ms: NOW - 10 * MINUTE };
+  const killedBoot = { step: "daemon.boot", ts: at(10) };
+  const nextBootAt = NOW;
+  const afterKilledBoot = lastIdleLaneRecord([tenMinuteCheckpoint, killedBoot].map((row) => JSON.stringify(row)), nextBootAt);
+  assert.equal(afterKilledBoot?.atMs, NOW - 10 * MINUTE);
+  const afterBoot = chargeRestartGap(newIdleLaneAccount(nextBootAt), afterKilledBoot, nextBootAt);
+  assert.equal(afterBoot.idleMsByCause.restart, 10 * MINUTE);
+  assert.equal(afterBoot.holding, "restart");
+  const durableBootCheckpoint = JSON.stringify({ step: "lane.idle_checkpoint", at_ms: NOW,
+    checkpoint: true, cause: "restart", idle_slots: 2, capacity: 4, dispatchable: 1 });
+  const followingBoot = lastIdleLaneRecord([tenMinuteCheckpoint, killedBoot, durableBootCheckpoint].map((row) =>
+    typeof row === "string" ? row : JSON.stringify(row)), NOW + 10 * MINUTE);
+  assert.equal(followingBoot?.atMs, NOW, "the boot checkpoint supersedes the older open interval");
+  const secondRestart = chargeRestartGap(newIdleLaneAccount(NOW + 10 * MINUTE), followingBoot, NOW + 10 * MINUTE);
+  assert.equal(secondRestart.idleMsByCause.restart, 10 * MINUTE);
 });
 
 test("W1-T11139 criterion 1: an 850-minute freshness drain charges every idle slot even when the queue is unread", () => {
@@ -57,14 +74,14 @@ test("W1-T11139 criterion 2: status shows boots per day and first dispatch p50 f
     row("daemon.summary", 119, "alpha", { stopReason: "stopped" }),
     row("daemon.boot", 118, "beta"),
     row("daemon.boot_first_dispatch", 117, "beta", { first_run_start_ms: null }),
-    row("daemon.boot", 59, "gamma", { prior_exit_reason: "oom" }),
+    row("daemon.boot", 59, "gamma"),
     row("daemon.boot_first_dispatch", 54, "gamma", { first_run_start_ms: 800_000 }),
     row("daemon.boot", -1, "future"),
   ] }] });
   const model = board(ledger.path);
-  assert.deepEqual(model.restartCost?.byCause, { freshness: 1, memory: 1, oom: 1 });
+  assert.deepEqual(model.restartCost?.byCause, { freshness: 1, memory: 1, unknown: 1 });
   assert.equal(model.restartCost?.bootsPerDay, 3 / 7);
   assert.equal(model.restartCost?.firstDispatchP50Ms, 180_000);
-  assert.match(renderStatusBoardText(model), /boots\/day \(7d\): 0\.43 \[freshness 1, memory 1, oom 1\] · boot to first dispatch p50: 3m/);
+  assert.match(renderStatusBoardText(model), /boots\/day \(7d\): 0\.43 \[freshness 1, memory 1, unknown 1\] · boot to first dispatch p50: 3m0s/);
   assert.match(renderStatusBoardText(board(join(root, "unreadable", "ledger.ndjson"))), /boots\/day \(7d\): unknown · boot to first dispatch p50: unknown/);
 });

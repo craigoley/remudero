@@ -217,27 +217,23 @@ function parseLedgerLine(line: string): { row: Record<string, unknown> } | { err
  * A change's `at_ms` falls back to its `ts`. If the current boot is already in the read, pass its timestamp
  * so only preceding boots bound which checkpoint can be recovered.
  */
-export function lastIdleLaneRecord(lines: readonly string[], currentBootAtMs?: number): IdleLaneLastRecord | undefined {
+export function lastIdleLaneRecord(lines: readonly string[], _currentBootAtMs?: number): IdleLaneLastRecord | undefined {
   let last: IdleLaneLastRecord | undefined;
   let summaryEndMs = -Infinity;
-  let newestBootMs = -Infinity;
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i]!;
-    if (!line.includes("lane.idle_changed") && !line.includes("lane.idle_summary") && !line.includes("daemon.boot")) continue;
+    if (!line.includes("lane.idle_changed") && !line.includes("lane.idle_checkpoint") &&
+        !line.includes("lane.idle_summary") && !line.includes("daemon.boot")) continue;
     const parsed = parseLedgerLine(line);
     if ("error" in parsed) continue; // a torn line is not a record
     const row = parsed.row;
-    if (row.step === "daemon.boot" && typeof row.ts === "string") {
-      const bootMs = Date.parse(row.ts);
-      if (Number.isFinite(bootMs) && bootMs !== currentBootAtMs) newestBootMs = Math.max(newestBootMs, bootMs);
-    }
     if (row.step === "lane.idle_summary") {
       if (typeof row.window_end_ms === "number" && Number.isFinite(row.window_end_ms)) {
         summaryEndMs = Math.max(summaryEndMs, row.window_end_ms);
       }
       continue;
     }
-    if (row.step !== "lane.idle_changed" || last !== undefined) continue;
+    if ((row.step !== "lane.idle_changed" && row.step !== "lane.idle_checkpoint") || last !== undefined) continue;
     const atMs = typeof row.at_ms === "number" ? row.at_ms : typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
     if (!Number.isFinite(atMs) || typeof row.idle_slots !== "number") continue;
     last = {
@@ -249,7 +245,10 @@ export function lastIdleLaneRecord(lines: readonly string[], currentBootAtMs?: n
       ...(row.checkpoint === true && row.cause === "freshness_drain" ? { freshnessDrain: true } : {}),
     };
   }
-  if (last?.checkpoint && last.atMs < newestBootMs) return undefined;
+  // A boot may have died before its first lane sample. Its in-memory restart charge was
+  // never durable, so the preceding checkpoint remains the only evidence of the open gap.
+  // Successful boots write a lane.idle_checkpoint at boot, which becomes the next durable
+  // boundary and prevents that already-accounted gap from being charged twice.
   return last === undefined ? undefined : { ...last, atMs: Math.max(last.atMs, summaryEndMs) };
 }
 
@@ -262,6 +261,9 @@ export function chargeRestartGap(account: IdleLaneAccount, last: IdleLaneLastRec
   if (last.checkpoint) {
     const gapMs = Math.max(0, bootMs - last.atMs);
     return { ...account, windowStartMs: bootMs - gapMs, lastAtMs: bootMs, capacity: last.capacity,
+      holding: "restart", holdingSlots: last.idleSlots,
+      state: { cause: "restart", idleSlots: last.idleSlots, capacity: last.capacity,
+        dispatchable: last.dispatchable, hold: null },
       idleMsByCause: { ...account.idleMsByCause, restart: gapMs },
       slotMsByCause: { ...account.slotMsByCause, restart: gapMs * last.idleSlots } };
   }

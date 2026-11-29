@@ -2024,7 +2024,6 @@ const EXIT_STEP_CAUSE = {
 } as const;
 const RESTART_STEPS = ["daemon.boot", "daemon.boot_first_dispatch", "daemon.summary", ...Object.keys(EXIT_STEP_CAUSE)];
 const RESTART_HISTORY_NEEDLES = [...RESTART_STEPS, SPEND_PER_MERGED_DAILY_STEP].map((step) => JSON.stringify(step));
-const BOOT_CAUSES = new Set(["freshness", "heap", "memory", "signal", "stop", "oom", "sigkill", "error", "unknown"]);
 interface RestartCostSection {
   bootsPerDay: number | null;
   byCause: Record<string, number>;
@@ -2061,8 +2060,9 @@ function deriveRestartCost(lines: ReadonlyArray<Record<string, unknown>>, nowMs:
   for (const { row, ms } of records) {
     if (row.step === "daemon.boot") {
       if (ms >= sinceMs) {
-        const declared = row.prior_exit_reason;
-        const cause = typeof declared === "string" && BOOT_CAUSES.has(declared) ? declared : exit ?? "unknown";
+        // Attribute the boot to the preceding process's durable exit row. Unflushed kills
+        // have no such row and remain unknown; never accept a fixture-only boot field.
+        const cause = exit ?? "unknown";
         byCause[cause] = (byCause[cause] ?? 0) + 1;
         boots++;
         if (typeof row.run_id === "string") bootRuns.add(row.run_id);
