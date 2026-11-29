@@ -17,7 +17,7 @@ import { createClaudeExecutableCache, runInWorkerSpawnScope, spawnWorker, worker
 import { spawnCodexWorker, spawnOpenWeightWorker } from "#src/lib/worker-provider.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
-import { installDetachedWorkHost, type DetachedWorkHost, type OpenPrView } from "#src/lib/sweep.js";
+import { fixDispatchHoldAtHeadAsync, installDetachedWorkHost, type DetachedWorkHost, type OpenPrView } from "#src/lib/sweep.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { ESCALATION_TRIAGED_STEP, FLEET_NOTICE_LABEL, NEEDS_HUMAN_LABEL, type AsyncIssueGateway, type Escalation } from "#src/lib/escalate.js";
@@ -837,6 +837,45 @@ test("W1-T14916 criterion 1: after the drain lock is released the retired daemon
   assert.equal(decision.verdict, "unavailable", JSON.stringify(decision));
   assert.equal("judge_skipped" in decision, false, "no unparseable-twice continue is fabricated");
   assert.equal(asks, 2, "one ask per call: a withheld judge is not asked again");
+});
+
+test("W1-T14916 criterion 1: after the drain lock is released the retired daemon starts no sweep pass and spawns no worker, " +
+  "and a dispatch-cause judge it withheld leaves no receipt, so the successor asks it", async () => {
+  // Review of #20970 (03:36Z, 04:04Z): a pass in flight at the release, with two same-cause fix claim declines at one
+  // head. The real judge's spawnWorker is refused, judgeFixProgress reads the throw as unavailable, and the caller saved
+  // an `unavailable` fix-dispatch-cause receipt the successor then read in place of asking.
+  const pr = { prNumber: 4916, prUrl: "https://github.com/acme/remudero/pull/4916", taskId: "W1-T14916CAUSE", headSha: "e".repeat(40),
+    headRefName: "run-W1-T14916CAUSE-1", reviewState: "success", checksState: "red", unmetCriteria: [], priorStrikes: 0,
+    lastActivityAt: "2026-11-28T03:00:00Z", autoMergeArmed: false } as unknown as OpenPrView;
+  const decline = (ts: string): Row => ({ step: "sweep.fix.checkout_claim_declined", pr_number: pr.prNumber, head_sha: pr.headSha,
+    reason: "registered_worktree_owner", owner_recovery_reason: "process_cwd_owner", owner_recovery_decision: "keep",
+    worktree_path: "/worktrees/sweep-W1-T14916CAUSE-1", ts });
+  const lines: Row[] = [decline("2026-11-28T03:00:00.000Z"), decline("2026-11-28T03:05:00.000Z")];
+  const nowMs = Date.parse("2026-11-28T03:10:00.000Z");
+  const withheld: Array<Record<string, unknown>> = [];
+  let retiredAsks = 0;
+  const judge = productionFixProgressJudge({ cwd: REPO_ROOT, settingsFile: "/unused",
+    mount: { model: "test-model", effort: "low", maxTurns: 1, contextBudget: 10000 },
+    spawn: (args) => { retiredAsks++; return spawnWorker({ ...args, logWorkerSpawnWithheld: (row) => withheld.push(row) }); } });
+  const receipts: Row[] = [];
+  const held = await runInWorkerSpawnScope({ retiredBy: "drain lock released; the successor owns this work" }, () =>
+    fixDispatchHoldAtHeadAsync(pr, lines, () => true, () => false, { nowMs, sweepPassMs: 60_000, judge, record: (row) => receipts.push(row) }));
+  assert.equal(retiredAsks, 1, "the retired pass reaches the real judge once");
+  assert.deepEqual(withheld.map((row) => row.hold), ["retired: drain lock released; the successor owns this work"],
+    "spawnWorker withheld the judge: it never started");
+  assert.ok(held, "the owner-held PR stays held in the retired pass");
+  assert.deepEqual(receipts.filter((row) => row.site === "fix-dispatch-cause"), [],
+    "a judge that never started writes no fix-dispatch-cause receipt");
+
+  // The successor's next pass reads the same ledger and asks its own judge.
+  let successorAsks = 0;
+  const successor = await fixDispatchHoldAtHeadAsync(pr, [...lines, ...receipts], () => true, () => false,
+    { nowMs, sweepPassMs: 60_000, record: (row) => receipts.push(row),
+      judge: async () => { successorAsks++; return { verdict: "escalate", loop: "owner-held", reason: "the owner never releases the head" }; } });
+  assert.equal(successorAsks, 1, "the successor asks the judge the retired daemon withheld");
+  assert.equal(successor?.fields.judge_verdict, "escalate", "and its verdict reaches the hold");
+  assert.deepEqual(receipts.map((row) => [row.site, row.verdict]), [["fix-dispatch-cause", "escalate"]],
+    "only the successor's real verdict is saved");
 });
 
 const CS_N = 49160;

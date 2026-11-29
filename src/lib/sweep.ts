@@ -17964,6 +17964,22 @@ export function fixDispatchHoldAtHeadAsync(
     { ...options, judge: options.judge ?? (async () => undefined) }));
 }
 
+/**
+ * W1-T14916: a fix progress judge that remembers whether a retired daemon withheld its start. judgeFixProgress
+ * (fix-progress-judge.ts) catches every judge throw, WorkerNotStartedError included, and returns `unavailable`; this
+ * wrapper keeps "never started" visible to a caller that persists the verdict, so it writes no receipt for it.
+ */
+function watchWithheldFixProgressJudge(judge: FixProgressJudge | undefined):
+  { judge: FixProgressJudge | undefined; withheld: () => WorkerNotStartedError | undefined } {
+  let withheld: WorkerNotStartedError | undefined;
+  return { withheld: () => withheld, judge: judge && (async (input) => {
+    try { return await judge(input); } catch (error) {
+      if (error instanceof WorkerNotStartedError) withheld ??= error;
+      throw error;
+    }
+  }) };
+}
+
 const FLEET_PAUSE_REFUSAL = /PAUSE held on |cannot reach origin|origin.*unreadable/;
 
 function dispatchFailureCause(row: Record<string, unknown>): string {
@@ -18077,10 +18093,13 @@ function* fixDispatchHoldAtHeadSteps(
       currentRed: [cause], redClass: cause, strikesSpent: 0, rounds: [], remedyHistory: history,
       parkedReason: `fix dispatch cause: ${cause}`, signals: { noOpRounds: consecutive, identicalRedSets: consecutive,
         identicalDiffs: 0, oscillating: false, refusedRounds: consecutive, incompleteRounds: 0, reviewerOnlyFailurePersists: 0 } };
-    const judged = yield* step(() => resolveFixProgress(input, lines, { judge: options.judge }));
+    const watched = watchWithheldFixProgressJudge(options.judge);
+    const judged = yield* step(() => resolveFixProgress(input, lines, { judge: watched.judge }));
     progress = judged.decision;
-    options.record?.({ ...judged.receipt, ...progress, site: "fix-dispatch-cause", pr_number: pr.prNumber,
-      head_sha: pr.headSha, cause, failure_key: failureKey });
+    // W1-T14916: a judge a retired daemon withheld ruled nothing. Its receipt would stand in for a judgment at this
+    // failure key, so the successor would never ask; with none written, the successor's next pass judges it.
+    if (watched.withheld() === undefined) options.record?.({ ...judged.receipt, ...progress, site: "fix-dispatch-cause",
+      pr_number: pr.prNumber, head_sha: pr.headSha, cause, failure_key: failureKey });
   }
   options.onProgress?.(progress);
   let probe = "unprobed";
