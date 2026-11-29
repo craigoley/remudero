@@ -193,6 +193,20 @@ const DECLARED: readonly Declared[] = [
       "is that the sweep removes the tree, which holds for every uid; no assertion expects an OS permission denial.",
   },
   {
+    kind: "chmod", file: "deploy/the-janitor-reaps-idle-regenerable-caches.test.ts", key: "0o444", count: 1,
+    reason:
+      "W1-T14972: seals a fixture seed variant's consumer record read-only the way a sealed seed generation is. The " +
+      "asserted condition is that the janitor removes the variant after restoring owner write bits (an rm shim checks " +
+      "the stat bits), which holds for every uid; no assertion expects an OS permission denial.",
+  },
+  {
+    kind: "chmod", file: "deploy/the-janitor-reaps-idle-regenerable-caches.test.ts", key: "0o555", count: 1,
+    reason:
+      "W1-T14972: seals a fixture seed variant's directories read-only the way a sealed seed generation is. The " +
+      "asserted condition is that the janitor removes the variant after restoring owner write bits (an rm shim checks " +
+      "the stat bits), which holds for every uid; no assertion expects an OS permission denial.",
+  },
+  {
     kind: "chmod", file: "dependency-seeds.test.ts", key: "0o444", count: 4,
     reason:
       "These sites restore sealed payload and manifest modes and seal an external symlink target. " +
