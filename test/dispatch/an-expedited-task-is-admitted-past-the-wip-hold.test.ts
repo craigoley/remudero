@@ -352,9 +352,13 @@ async function runParkedRefill(t: TestContext, scenario: ParkedScenario) {
   let holdCleared = false;
   let pressureRaised = false;
   let pressureSeen = false;
-  let sleeps = 0;
+  let wakePoll!: () => void;
+  const poll = () => new Promise<void>((resolve) => { wakePoll = resolve; });
+  let nextPoll = poll();
   const starts: string[] = [];
   const startsDuringSibling: string[] = [];
+  const retired: Record<string, unknown>[] = [];
+  t.after(() => { releaseWorkers(); wakePoll(); });
   const pressured = checkQueueGovernor(3, policy, { pressure: { availableMib: 0, floorMib: policy.memoryFloorMib } });
   const holding = () => merged.has("FINISHED") && !holdCleared;
   const deps: DaemonDeps = {
@@ -377,9 +381,13 @@ async function runParkedRefill(t: TestContext, scenario: ParkedScenario) {
         if (scenario === "dependency-merges") merged.add("UPSTREAM");
         if (clears) holdCleared = true;
         if (scenario === "pressure-passes" && pressureSeen) pressureRaised = false;
+        wakePoll();
       }
-      // A retired lane can never start anything: end the pass so the assertions below read why.
-      if (name === "dispatch.lane_refill_held") releaseWorkers();
+      // Observe retirement before the sibling is released. Cleanup may legitimately hold a lane on stop.
+      if (name === "dispatch.lane_refill_held" && fields?.finished_task === "FINISHED" && !siblingReleased) {
+        retired.push(fields);
+        releaseWorkers();
+      }
     },
     runOne: async (id, opts) => {
       starts.push(id);
@@ -393,14 +401,16 @@ async function runParkedRefill(t: TestContext, scenario: ParkedScenario) {
       return result(id);
     },
     checkStop: () => siblingReleased ? "test done" : undefined,
-    sleep: async () => { if (++sleeps > 2000) releaseWorkers(); },
+    sleep: async () => {
+      await nextPoll;
+      nextPoll = poll();
+    },
   };
   await runDaemon(plan, deps, { laneCount: 2, wipLimit: growing.wipLimit });
   const rows = readLedgerLines(ledger.ledgerPath);
   const admitted = rows.filter((row) => row.step === step)
     .map((row) => [row.task_id, (row.governor as Record<string, unknown>).tier]);
   const parked = rows.filter((row) => row.step === "dispatch.lane_parked").map((row) => row.reason);
-  const retired = rows.filter((row) => row.step === "dispatch.lane_refill_held" && row.finished_task === "FINISHED");
   return { starts, startsDuringSibling, admitted, parked, retired, pressureSeen };
 }
 

@@ -4751,7 +4751,7 @@ export type LanePoolOutcome<T, R> = {
   externalFault?: { phase: string; reason: unknown };
 };
 
-export type LanePoolControl<R = unknown, T = unknown> = {
+export type LanePoolControl<R = unknown, T = { id: string }> = {
   close?: (reason: unknown, phase?: string) => void;
   occupied?: ReadonlyMap<string | object, Promise<R>>;
   detach?: (isChild: (id: string) => boolean) => void;
