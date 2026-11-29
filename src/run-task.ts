@@ -1129,6 +1129,7 @@ import {
   captureInboxDraftSnapshot,
   inboxDraftGeneration,
   commitInboxDraftOutcomes,
+  commitInboxDraftOutcomesAsync,
   readDraftCashResumes,
   parseDraftedCandidate,
   lintDraftedFragmentWithRepair,
@@ -38481,6 +38482,12 @@ function createInboxBakeoffReplay(
   };
 }
 
+/** How long the draft rung's post-batch commit waits for the proposal registry lock. Each outcome it carries cost a
+ *  draft spawn, so it outwaits ordinary registry writers; the bound still keeps a stuck holder from pinning the rung. */
+export const INBOX_DRAFT_COMMIT_WAIT_MS = 30_000;
+/** How long the rung's opening flush of earlier receipts waits for that lock before it leaves them to the next pass. */
+export const INBOX_DRAFT_FLUSH_WAIT_MS = 2_000;
+
 /**
  * The daemon's per-poll DRAFT rung (W1-T192, ratifies P25's autonomous half). Reachable from
  * the daemon's OWN `deps.sweep()` seam (daemon.ts:274) — wired into {@link buildSweepHook}
@@ -38538,7 +38545,15 @@ export function buildInboxDraftHook(
     try {
       const registryPath = join(inboxRoot, "state", "inbox-proposals.json");
       const causalScope = { repository: `${owner}/${repo}` };
-      commitInboxDraftOutcomes({ stateDir: join(inboxRoot, "state"), scope: causalScope, snapshots: [], outcomes: [], log });
+      // 2026-11-29: flushing an earlier pass's receipts is recovery, and they stay on disk in the outbox, so a busy
+      // registry lock leaves the flush to the next pass instead of ending this one before it drafts.
+      try {
+        await commitInboxDraftOutcomesAsync({ stateDir: join(inboxRoot, "state"), scope: causalScope, snapshots: [], outcomes: [], log,
+          maxWaitMs: INBOX_DRAFT_FLUSH_WAIT_MS });
+      } catch (e) {
+        if (!(e instanceof ProposalRegistryBusyError)) throw e;
+        log("inbox.draft_outbox_flush_deferred", { outcome: e.outcome, error: e.message });
+      }
       const proposals: Proposal[] = parseProposalRegistry(readFileIfExists(registryPath));
       if (proposals.length === 0) return; // no active proposals — no spend
       const ledgerPath = planningStore?.ledgerPath ?? ledgerPathFor(config);
@@ -38808,7 +38823,10 @@ export function buildInboxDraftHook(
       // Re-read under the shared registry lock, adopt only this batch's unchanged generations,
       // and persist completion before publication. Never spread an old whole-cache snapshot
       // over unrelated writes or mark newer direction attempted when an older worker finishes.
-      commitInboxDraftOutcomes({ stateDir: join(inboxRoot, "state"), scope: causalScope, snapshots, outcomes, lane: draftLane, log });
+      // 2026-11-29: this batch's outcomes exist only in memory until this commit lands, so it waits off the event loop
+      // for the registry lock rather than dropping a paid batch after the synchronous 2 s deadline.
+      await commitInboxDraftOutcomesAsync({ stateDir: join(inboxRoot, "state"), scope: causalScope, snapshots, outcomes, lane: draftLane, log,
+        maxWaitMs: INBOX_DRAFT_COMMIT_WAIT_MS });
       draftBatchNumber++;
       for (const outcome of outcomes) {
         if (!outcome.ok && outcome.cashDeferred && outcome.snapshot) {
