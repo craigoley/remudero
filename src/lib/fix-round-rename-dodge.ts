@@ -10,11 +10,13 @@ type RenamePair = { old: string; next: string };
 const STRING_LITERAL = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g;
 const SOURCE_TOKEN = new RegExp(`${STRING_LITERAL.source}|//[^\\n]*|/\\*[\\s\\S]*?\\*/|[A-Za-z_$][\\w$]*|\\s+|[^\\w\\s]`, "g");
 const WORD = /^[A-Za-z_$][\w$]*$/;
+// The fix runner rescans code as TypeScript. Keep numerals so operators retain their grammatical context.
+const DIFF_SOURCE_TOKEN = new RegExp(`${SOURCE_TOKEN.source}|[0-9]+`, "g");
 
 /** A diff line's code: a comment line is empty, and a trailing comment or a whitespace run is not the edit. */
-function codeOf(line: string): string {
+function codeOf(line: string, tokens = SOURCE_TOKEN): string {
   if (/^\s*(?:\/\/|\/\*|\*)/.test(line)) return "";
-  return (line.match(SOURCE_TOKEN) ?? []).filter((token) => !token.startsWith("//") && !token.startsWith("/*"))
+  return (line.match(tokens) ?? []).filter((token) => !token.startsWith("//") && !token.startsWith("/*"))
     .map((token) => /^\s+$/.test(token) ? " " : token).join("").trim();
 }
 
@@ -50,6 +52,13 @@ function valueSyntax(source: string): string | undefined {
     if (code !== "ERR_INVALID_TYPESCRIPT_SYNTAX" && code !== "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") throw error;
     return undefined;
   }
+}
+
+/** Try a complete line, an array element, or a statement inside a function, preserving the original offsets. */
+function lineValueSyntax(line: string): string | undefined {
+  const prefix = "function probe() {\n";
+  return valueSyntax(line) ?? valueSyntax(`[${line}]`)?.slice(1, -1) ??
+    valueSyntax(`${prefix}${line}\n}`)?.slice(prefix.length, -2);
 }
 
 function* scanSourceTokens(source: string, values?: string): Generator<{ kind: SyntaxKind; text: string; start: number }> {
@@ -124,10 +133,11 @@ function nameTokens(line: string, wordTokens: boolean): NameToken[] {
   if (wordTokens) {
     return (line.match(SOURCE_TOKEN) ?? []).map((text): NameToken => ({ text, name: WORD.test(text) ? "identifier" : false, typePosition: false }));
   }
-  const scanned = Array.from(scanSourceTokens(line));
-  // A line in an argument or object list may end with a comma; try it as an array element if it is not a program.
-  const values = scanned.some(({ kind }) => TYPE_KEYWORDS.has(kind))
-    ? valueSyntax(line) ?? valueSyntax(`[${line}]`)?.slice(1, -1) : undefined;
+  // Resolve an assertion before scanning: otherwise the next slash may hide names inside a regex token.
+  const needsAssertionContext = /!\s*\//.test(line);
+  let values = needsAssertionContext ? lineValueSyntax(line) : undefined;
+  const scanned = Array.from(scanSourceTokens(line, values));
+  if (!needsAssertionContext && scanned.some(({ kind }) => TYPE_KEYWORDS.has(kind))) values = lineValueSyntax(line);
   const inferred = values === undefined ? typePositions(scanned) : undefined;
   return scanned.map(({ kind, text, start }, i): NameToken => {
     const keyword = kind >= SyntaxKind.FirstContextualKeyword && kind <= SyntaxKind.LastContextualKeyword;
@@ -172,7 +182,7 @@ const pairKey = ({ old, next }: RenamePair): string => `${old}\u0000${next}`;
 
 export function renamePairs(diff: string): RenamePair[] {
   const pairs = new Map<string, RenamePair>();
-  for (const { file, removed, added } of repairHunks(diff)) {
+  for (const { file, removed, added } of repairHunks(diff, (line) => codeOf(line, DIFF_SOURCE_TOKEN))) {
     if (!file || !/^(src|scripts)\//.test(file) || removed.length === 0 || added.length === 0) continue;
     const unmatched = [...added];
     const replaced = removed.filter((before) => {

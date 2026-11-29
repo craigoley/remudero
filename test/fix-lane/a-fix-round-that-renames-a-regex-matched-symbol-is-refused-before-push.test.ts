@@ -38,6 +38,16 @@ test("W1-T15207 criterion 1: one identifier changes and the gardener preserves i
     ["call(/old/);", "call(/next/);"],
     ["call(old);", "call(next, 1);"],
   ] as const) assert.equal(pureIdentifierRename(before, after), undefined, before);
+  for (const [before, after, old, next] of [
+    ["const r = total! / old;", "const r = total! / next;", "old", "next"],
+    ["return total! / old;", "return total! / next;", "old", "next"],
+    ["total! / old,", "total! / next,", "old", "next"],
+    ["sum += LANCZOS[i]! / (z + i);", "sum += LANCZOS[i]! / (offset + i);", "z", "offset"],
+    ["const waits = new Map(open.map(task => [task.id, ageById.get(task.id)! / unitByTier.get(tierKey(task))!]));",
+      "const waits = new Map(open.map(task => [task.id, ageById.get(task.id)! / unitByTier.get(priorityKey(task))!]));",
+      "tierKey", "priorityKey"],
+  ] as const) assert.deepEqual(pureIdentifierRename(before, after), { old, next }, before);
+  assert.equal(pureIdentifierRename("const skip = ! /old/.test(text);", "const skip = ! /next/.test(text);"), undefined);
   // Contextual keywords are legal names: renaming one is a rename, in either direction.
   for (const name of ["symbol", "type", "module", "from", "of", "get", "object", "set", "async", "string", "any"]) {
     assert.deepEqual(pureIdentifierRename(`call(${name});`, "call(renamed);"), { old: name, next: "renamed" }, name);
@@ -204,13 +214,13 @@ function review(headSha: string, met: boolean): ReviewVerdict & { headSha: strin
     criteria: [{ claim: "the call sites still count", proof: "grep: fixture", met, reason: "census", proof_exec: "not_executable" }] };
 }
 
-async function fixRung(t: TestContext, kind: RoundKind) {
+async function fixRung(t: TestContext, kind: RoundKind, source = { before: BEFORE, after: AFTER }) {
   const branch = `run-${TASK}-1`;
   const repo = gitRepo({ scope: t, branch, kind: "rename-dodge" });
   const put = (path: string, text: string) => writeFileSync(join(repo.dir, path), text);
   mkdirSync(join(repo.dir, "src"));
   mkdirSync(join(repo.dir, "test"));
-  put(SOURCE, BEFORE);
+  put(SOURCE, source.before);
   put(READER, REGEX_READER);
   repo.git("add", "--", SOURCE, READER);
   repo.git("commit", "-m", "seed the reader and its call sites");
@@ -251,7 +261,7 @@ async function fixRung(t: TestContext, kind: RoundKind) {
       spawn: async (args: SpawnWorkerArgs) => {
         prompts.push(String(args.prompt));
         if (prompts.length === 1) {
-          put(SOURCE, AFTER);
+          put(SOURCE, source.after);
           if (kind === "genuine") put(READER, REGEX_READER.replace(OLD, NEXT));
           if (kind.startsWith("worker")) {
             repo.git("add", "--", SOURCE);
@@ -330,6 +340,28 @@ test("W1-T15207 criterion 4: both commit ownership modes refuse the dodge and te
   assert.equal(genuine.harnessCommits.length, 1);
   assert.deepEqual(genuine.pushes, genuine.harnessCommits);
   assert.equal(genuine.rows.some((row) => row.step === "fix.commit_refused"), false);
+});
+
+test("W1-T15207 criterion 4: a rename after numeric division is refused by both commit paths", async (t) => {
+  const { renamePairs } = await import(["#src/lib", "fix-round-rename-dodge.js"].join("/"));
+  const source = (name: string, numerator = "2") =>
+    `export function ratio(n: number) { return ${numerator} / (${name}(n) + 2); }\n`;
+  const before = source(OLD);
+  const after = source(NEXT);
+  const reviewRatio = "return { generation, share: 2 / (agreements + 2), meanMs: totals.mean_ms };";
+  for (const kind of ["harness", "worker"] as const) {
+    await t.test(kind, async (sub) => {
+      const run = await fixRung(sub, kind, { before, after });
+      assert.deepEqual(run.pushes, []);
+      assert.deepEqual(run.harnessCommits, []);
+      const expected = `census-rename-dodge: ${OLD} → ${NEXT} leaves an unchanged reader at ${READER}:2`;
+      assert.equal(run.rows.find((row) => row.step === "fix.commit_refused")?.reason, expected);
+      assert.ok(run.prompts[1]?.includes(expected));
+    });
+  }
+  assert.deepEqual(renamePairs(patch(SOURCE, before, source(NEXT, "3"))), [], "a numeric change is a different edit");
+  assert.deepEqual(renamePairs(patch(SOURCE, reviewRatio, reviewRatio.replace("totals", "stats"))),
+    [{ old: "totals", next: "stats" }]);
 });
 
 test("W1-T15207 criterion 5: a merge round is judged on its own renames, never on the ones main brought in", async (t) => {
