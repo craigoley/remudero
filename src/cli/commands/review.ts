@@ -19,7 +19,7 @@ import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmD
 import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/composition-root.js";
 import { writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
 import { SPECIALIST_TOOLS } from "../../lib/specialist-panel.js";
-import { REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, SHADOW_NO_PUBLICATION, reviewDecisionRecord, writeReviewDecisionRecord, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
+import { REVIEW_POST_RECORD_FLAG, REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, SHADOW_NO_PUBLICATION, readReviewDecisionRecord, recordedDecisionRefusal, recordedReviewerCodeRefusal, reviewDecisionRecord, writeReviewDecisionRecord, type ReviewDecisionRecord, type ReviewDecisionRequest, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
 import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, loadedReviewerCodeSha, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
 import { isCalibrationCaseOf, reviewerModelPin } from "../../lib/reviewer-calibration.js";
 import { withTempDir } from "../../lib/tmp.js";
@@ -65,7 +65,7 @@ import { releaseReviewWorktree } from "../../lib/review-worktree-reclaim.js";
 import { step } from "../../lib/git-push.js";
 import { acquireDrainLock, type DrainLockHandle } from "../../lib/drain-lock.js";
 import { taskTargetsRepo } from "../../lib/drain.js";
-import { checkReviewerCodeFreshnessAsync, type ReviewerCodeFreshness } from "../../lib/self-sync.js";
+import { asyncGit, checkReviewerCodeFreshnessAsync, type ReviewerCodeFreshness } from "../../lib/self-sync.js";
 import { acquireInflightLock, sweepStaleInflightLocks } from "../../lib/inflight-lock.js";
 import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
 import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
@@ -199,7 +199,7 @@ export const REVIEW_EXIT_CAUSES = [
   "task-metadata-unavailable", "semantic-setup-unavailable", "own-task-record-missing",
   "shadow-verdict-withheld", "replayed-verdict-withheld", "verdict-not-posted",
   "verdict-failure", "verdict-pending", "verdict-not-success", "review-claim-held", "reviewer-stale-at-start",
-  "record-withheld", "record-unwritten",
+  "record-withheld", "record-unwritten", "record-unreadable",
   ...REVIEW_EXIT_STEPS.map((step) => `threw-in-${step}` as const),
 ] as const;
 export type ReviewExitCause = (typeof REVIEW_EXIT_CAUSES)[number];
@@ -1657,6 +1657,11 @@ export async function runReview(host: ReviewCommandHost, args: {
   reviewerCodeFreshness?: () => ReviewerCodeFreshness | Promise<ReviewerCodeFreshness>;
   /** W1-T12227: the path that admitted this review, named on `review.refused_after_finished_review`. */
   admission?: ReviewAdmission;
+  /** W1-T15439: a decision another host judged (`--record-only`). This run posts it in place of its own proofs and
+   *  reviewer, after the same claims, stability and history guards, and only for the recorded head and reviewer code. */
+  recordedDecision?: ReviewDecisionRecord;
+  /** W1-T15439 test seam: the paths changed between the recording host's reviewer code and this host's. Default: git. */
+  recordedCodeChangedPaths?: (from: string, to: string) => Promise<readonly string[] | undefined>;
 }): Promise<ReviewRunResult> {
   // W1-T15030: the run is held live in this process for its whole claimed span, whichever caller runs it (reviewCommand,
   // runTask, the fix lane), so the orphan judge never reads a running review's silence as a dead owner.
@@ -1676,6 +1681,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   const laneSignal = currentReviewSignal();
   const signal = args.signal && laneSignal ? AbortSignal.any([args.signal, laneSignal]) : args.signal ?? laneSignal;
   const headSha = readHeadShaRest(prUrl);
+  const recorded = args.recordedDecision;
   let replayInput: ReviewReplayInput = args.reviewReplaySetupInput ?? {
     stage: "setup", plan_only: false, required_semantic: args.requireSemanticReview === true,
     criteria_count: task.acceptance?.length ?? 0, risk_present: task.risk !== undefined,
@@ -1741,6 +1747,19 @@ export async function runReview(host: ReviewCommandHost, args: {
   };
   const retiredBeforeClaim = workerSpawnRetiredBy();
   if (retiredBeforeClaim !== undefined) return retiredStandDown(retiredBeforeClaim);
+  // W1-T15439: a recorded decision judged another head; this run claims nothing and posts nothing for it.
+  const recordRefusal = recorded === undefined ? undefined : recordedDecisionRefusal(recorded, { owner, repo, prUrl, headSha });
+  if (recordRefusal !== undefined) {
+    log("review.post_refused", { pr_url: prUrl, head_sha: headSha, reason: recordRefusal, recorded_head_sha: recorded!.head_sha,
+      recorded_host: recorded!.recorded_host });
+    say(`remudero-review: verdict WITHHELD for ${headSha.slice(0, 7)} — ${recordRefusal}`);
+    reportPhase("posted");
+    return {
+      state: "pending", criteria: [], testTheater: false, summary: recordRefusal,
+      floorDegraded: false, capped: false, keywordOnly: false, planOnly: false,
+      headSha, reviewerOutcome: recorded!.reviewer_outcome, verdictWithheld: recordRefusal,
+    };
+  }
   if (!args.shadow) try {
     const pending = await postReviewPending({
       owner,
@@ -2031,7 +2050,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   };
   // W1-T13868: review.finding rows name why a reviewer's served model is null; the provenance type stays unchanged.
   let reviewerServedModelReason: string | undefined;
-  const attemptReviewer = args.spawnReviewer !== false && reviewerSpawnMount !== undefined && criteria.length > 0 && !planOnlySkip;
+  const attemptReviewer = recorded === undefined && args.spawnReviewer !== false && reviewerSpawnMount !== undefined &&
+    criteria.length > 0 && !planOnlySkip;
   const hostedCiFilePassed = await reviewHostedCiFileEvidence({ owner, repo, headSha, criteria,
     headCheckoutDir: args.headCheckoutDir, log });
   const proofEvidence: Parameters<typeof preparedDecision.judge>[0] = {
@@ -2064,7 +2084,9 @@ export async function runReview(host: ReviewCommandHost, args: {
   let reviewerSubtype: string | undefined;
   let reviewerExit: WorkerResult["exit"];
   let reviewerSpawnFailed = false;
-  let reviewerFindingText: string | undefined;
+  // W1-T15439: a recorded decision carries its reviewer's text, so findings and follow-ups are kept on this host.
+  let reviewerFindingText: string | undefined = recorded?.reviewer_finding_text ?? undefined;
+  if (recorded?.evaluator_provenance) evaluatorProvenance = recorded.evaluator_provenance;
   if (planOnlySkip) {
     // The ledger must say WHICH PATH RAN. Without this row a skipped review and a completed one
     // differ only by the ABSENCE of `review.reviewer`, which is not something a query can count.
@@ -2294,7 +2316,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   // run. A deterministic or advisory run keeps the bare `not_attempted` (W1-T14156 criterion 3).
   const noCriteriaFinal = args.requireSemanticReview === true && criteria.length === 0 && !planOnlySkip && !attemptReviewer &&
     args.moverRemoval?.verified !== true;
-  const outcome = noCriteriaFinal ? NO_CRITERIA_REVIEWER_OUTCOME : reviewerOutcome({
+  const outcome = recorded !== undefined ? recorded.reviewer_outcome : noCriteriaFinal ? NO_CRITERIA_REVIEWER_OUTCOME : reviewerOutcome({
     attempted: attemptReviewer,
     subtype: reviewerSubtype,
     exit: reviewerExit,
@@ -2354,7 +2376,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   // returned "lint-plan aborted". Judging that would post a binding FAILURE nothing judged (#18803, 2026-11-16).
   const abortedAtLint = laneAbortedResult("plan-lint", planLint);
   if (abortedAtLint !== undefined) return abortedAtLint;
-  const computed = await preparedDecision.judge({
+  // W1-T15439: a recorded decision's verdict is the binding one; its proofs ran where it was judged.
+  const computed = recorded !== undefined ? structuredClone(recorded.verdict) : await preparedDecision.judge({
     ...proofEvidence, planLint, semantic, semanticClauses, reviewerUnable,
     diff, report,
     target: { owner, repo },
@@ -2364,7 +2387,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     openTaskIds: args.openTaskIds,
   });
   phases.judge = systemClock.now();
-  if (comparison !== undefined) {
+  if (comparison !== undefined && recorded === undefined) {
     log(PROOF_REUSE_SHADOW_STEP, { ...proofReuseLogRow(comparison, { ...proofReuseInput!, hostCriteria: computed.criteria,
       hostProofMs: preliminaryProofMs + phases.judge - phases.lint }, hostedProofs?.activity()),
       ...(proofAuditUnavailable ? { audit_unavailable: proofAuditUnavailable } : {}) });
@@ -2458,7 +2481,8 @@ export async function runReview(host: ReviewCommandHost, args: {
     log(REVIEWER_SHADOW_VERDICT_STEP, { state: verdict.state, head_sha: headSha, pr_url: prUrl, reviewer_outcome: outcome,
       review_decision_digest: decisionDigest });
     return { ...verdict, headSha, reviewerOutcome: outcome, verdictWithheld: "reviewer-health shadow: no publication",
-      reviewDecisionDigest: decisionDigest, decisionDisposition, evaluatorProvenance };
+      reviewDecisionDigest: decisionDigest, decisionDisposition, evaluatorProvenance,
+      ...(reviewerFindingText !== undefined ? { reviewerFindingText } : {}) };
   }
 
 
@@ -2558,6 +2582,18 @@ export async function runReview(host: ReviewCommandHost, args: {
   // Publication already assessed this loaded reviewer; bundled code need not have a checkout HEAD.
   if (reviewerCodeFreshness !== undefined && reviewerCodeFreshness.status !== "unreadable") {
     replayReviewerCodeSha = reviewerCodeFreshness.codeSha;
+  }
+  // W1-T15439: a recorded decision is posted only when it was judged by the code this host would judge with now.
+  const recordedCodeRefusal = recorded === undefined ? undefined : await recordedReviewerCodeRefusal(recorded, reviewerCodeFreshness,
+    args.recordedCodeChangedPaths ?? (async (from, to) => (await asyncGit(repoRoot)(["diff", "--name-only", `${from}..${to}`]))
+      .split("\n").map((line) => line.trim()).filter(Boolean)));
+  if (recordedCodeRefusal !== undefined) {
+    log("review.post_refused", { pr_url: prUrl, head_sha: headSha, attempted_state: verdict.state, reason: recordedCodeRefusal,
+      recorded_host: recorded!.recorded_host });
+    reportPhase("posted");
+    say(`remudero-review: verdict WITHHELD for ${headSha.slice(0, 7)} — ${recordedCodeRefusal}`);
+    return { ...verdict, headSha, reviewerOutcome: outcome, verdictWithheld: recordedCodeRefusal, reviewDecisionDigest: decisionDigest,
+      decisionDisposition, evaluatorProvenance };
   }
   // W1-T13151: the drain can abort the lane while the verdict is judged; an aborted lane posts nothing binding.
   const abortedAtPost = laneAbortedResult("posting", planLint);
@@ -2836,6 +2872,8 @@ export async function runReview(host: ReviewCommandHost, args: {
     // open fence, silently starving the count above — named rather than left to read as a mundane
     // zero.
     changeset_fence_unbalanced_at_eof: verdict.changesetFenceUnbalancedAtEof ?? null,
+    ...(recorded !== undefined ? { recorded_decision: { host: recorded.recorded_host, recorded_at: recorded.recorded_at,
+      review_decision_digest: recorded.review_decision_digest } } : {}),
   };
   log("review.posted", reviewPostedRow);
   if (inputDigest !== undefined) settleReviewOutboxEntry(args.ledgerPath, prUrl, inputDigest);
@@ -3209,6 +3247,8 @@ export interface ReviewCommandDeps {
   /** W1-T11341: awaited by default, so an in-process review's base git never holds the daemon loop; a sync fake still fits. */
   buildBaseProof?: (criteria: Parameters<typeof buildBaseProofDirAsync>[0], headCheckoutDir: string) => BaseProofDir | Promise<BaseProofDir>;
   runReview?: (args: Parameters<typeof runReview>[1]) => ReturnType<typeof runReview>;
+  /** W1-T15439 test seam: reads `--post-record`'s file. Default {@link readReviewDecisionRecord}. */
+  readDecisionRecord?: (path: string, request: ReviewDecisionRequest) => ReturnType<typeof readReviewDecisionRecord>;
   postStatus?: typeof postReviewStatusGuarded;
   /** W1-T14902: posts pending naming an unread task hold when the task catalog is unreadable. Under the test runner the
    *  default posts nothing, so a fixture that reaches this exit never shells out to the real `gh`; inject to observe it. */
@@ -3711,6 +3751,22 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   const loadedAtStart = recordOnlyPath !== undefined ? (deps.loadedCodeSha ?? codeShaAtLoad)() : null;
   const startPhasesStep = reviewerShadowStep("review.start_phases", shadow);
   const inputDigest = reviewInputDigest(view.headRefOid, body);
+  // W1-T15439: a decision judged elsewhere, posted here after this host's own claims and guards. Never with a shadow.
+  // The record is read for THIS request (the live head and the input digest computed here), so a record that answers
+  // another head, body or PR is refused before any review runs.
+  const postRecordPath = flagValue(rest, REVIEW_POST_RECORD_FLAG);
+  let recordedDecision: ReviewDecisionRecord | undefined;
+  if (postRecordPath !== undefined) {
+    const request = { owner, repo, prNumber: view.number, headSha: view.headRefOid, inputDigest };
+    const read = shadow ? { ok: false as const, reason: `${REVIEW_POST_RECORD_FLAG} cannot run with a shadow or ${REVIEW_RECORD_ONLY_FLAG}` }
+      : (deps.readDecisionRecord ?? readReviewDecisionRecord)(postRecordPath, request);
+    if (!read.ok) {
+      console.error(`rmd review: ${REVIEW_POST_RECORD_FLAG} ${postRecordPath} refused: ${read.reason}`);
+      exit.as("record-unreadable");
+      return 1;
+    }
+    recordedDecision = read.record;
+  }
   const fallbackStartPhasesLedgerPath = deps.startPhasesLedgerPath ?? ledgerPathFor({ root: join(homedir(), "Remudero") });
   let startPhasesRowWritten = false;
   const writeStartPhases = (path: string, taskId: string): void => {
@@ -4326,6 +4382,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
               baseSha: prBaseSha(raw), headSha: view.headRefOid,
               repoRoot, ...(deps.pinnedDiffExec === undefined ? {} : { exec: deps.pinnedDiffExec }) }) }),
             ...(calibrationCase ? { calibrationCase: true } : {}),
+            ...(recordedDecision !== undefined ? { recordedDecision } : {}),
           }), join(config.root, "state", "inflight")),
         ),
       baseProof?.baseIsGrepTree ? (_repo, tree) => rmSync(tree, { recursive: true, force: true }) : undefined,

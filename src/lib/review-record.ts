@@ -7,10 +7,13 @@
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { writeAtomic } from "./fs-race-safe.js";
+import { advanceIsMaterial } from "./self-sync.js";
 import type { ProofExecOutcome, ReviewEvaluatorProvenance, ReviewState, ReviewVerdict } from "./review.js";
 
 export const REVIEW_DECISION_RECORD_VERSION = 1;
 export const REVIEW_RECORD_ONLY_FLAG = "--record-only";
+/** W1-T15439: `rmd review <pr> --post-record <path>` posts a record judged elsewhere, after this host's own guards. */
+export const REVIEW_POST_RECORD_FLAG = "--post-record";
 export const REVIEW_RECORDED_STEP = "review.recorded";
 
 /** The withhold text the shadow puts on every verdict it returns: not a reason, only "this run publishes nothing". */
@@ -55,6 +58,8 @@ export interface ReviewDecisionRecord {
   /** A real withhold reason (the judge never reached a postable verdict), or null when the verdict is postable. */
   withheld: string | null;
   verdict: ReviewVerdict;
+  /** W1-T15439: the reviewer's own text, so the posting host keeps its findings and follow-ups. Absent in older records. */
+  reviewer_finding_text?: string | null;
   recorded_at: string;
   recorded_host: string;
 }
@@ -66,6 +71,7 @@ export type ShadowReviewResult = ReviewVerdict & {
   verdictWithheld?: string;
   reviewDecisionDigest?: string;
   evaluatorProvenance?: ReviewEvaluatorProvenance;
+  reviewerFindingText?: string;
 };
 
 export function reviewDecisionRecord(input: {
@@ -77,7 +83,7 @@ export function reviewDecisionRecord(input: {
   now: Date;
   host?: string;
 }): ReviewDecisionRecord {
-  const { headSha, reviewerOutcome, verdictWithheld, reviewDecisionDigest, evaluatorProvenance, ...rest } = input.result;
+  const { headSha, reviewerOutcome, verdictWithheld, reviewDecisionDigest, evaluatorProvenance, reviewerFindingText, ...rest } = input.result;
   const verdict = { ...rest } as ReviewVerdict & { decisionDisposition?: unknown };
   delete verdict.decisionDisposition;
   return {
@@ -96,6 +102,7 @@ export function reviewDecisionRecord(input: {
     evaluator_provenance: evaluatorProvenance ?? null,
     withheld: verdictWithheld === undefined || verdictWithheld === SHADOW_NO_PUBLICATION ? null : verdictWithheld,
     verdict,
+    reviewer_finding_text: reviewerFindingText ?? null,
     recorded_at: input.now.toISOString(),
     recorded_host: input.host ?? hostname(),
   };
@@ -179,6 +186,7 @@ const RECORD: Schema = {
   reviewer_code: REVIEWER_CODE, reviewer_outcome: "string",
   evaluator_provenance: { nullable: { object: PROVENANCE, closed: true }, what: "an object" },
   withheld: { nullable: "string", what: "a reason" }, verdict: { object: VERDICT },
+  reviewer_finding_text: { optional: { nullable: "text", what: "text" } },
   recorded_at: "timestamp", recorded_host: "string",
 };
 
@@ -286,4 +294,46 @@ export function readReviewDecisionRecord(path: string, request: ReviewDecisionRe
   let text: string;
   try { text = read(path); } catch (error) { return { ok: false, reason: `unreadable: ${String((error as Error)?.message ?? error)}` }; }
   return parseReviewDecisionRecord(text, request);
+}
+
+/**
+ * W1-T15439: why a record cannot be posted for this PR head, before any claim: another repository or PR, another head
+ * (the PR moved after it was judged), or a decision its judge withheld. Undefined when it may go on to the guards.
+ */
+export function recordedDecisionRefusal(record: ReviewDecisionRecord, at: { owner: string; repo: string; prUrl: string; headSha: string }):
+  string | undefined {
+  if (record.owner !== at.owner || record.repo !== at.repo || record.pr_url !== at.prUrl) {
+    return `recorded decision is for ${record.pr_url}, not ${at.prUrl}`;
+  }
+  for (const judged of [record.head_sha, record.request_head_sha]) {
+    if (judged !== at.headSha) return `recorded decision judged ${judged.slice(0, 12)}; the PR head is now ${at.headSha.slice(0, 12)}`;
+  }
+  if (record.withheld !== null) return `recorded decision was withheld where it was judged: ${record.withheld}`;
+  return undefined;
+}
+
+/**
+ * W1-T15439: a record is posted only when the code that judged it judges as this host's would now: both fresh, and
+ * either the same sha or two shas whose difference touches no reviewer path (`advanceIsMaterial`, the same test the
+ * freshness gate applies to a main advance). Stale or unreadable on either side, or an unreadable diff, refuses.
+ */
+export async function recordedReviewerCodeRefusal(
+  record: ReviewDecisionRecord,
+  here: { status: string; codeSha?: string } | undefined,
+  changedPaths: (from: string, to: string) => Promise<readonly string[] | undefined>,
+): Promise<string | undefined> {
+  if (record.reviewer_code.status !== "fresh") return `recorded decision was judged by ${record.reviewer_code.status} reviewer code`;
+  if (here === undefined || here.status !== "fresh" || here.codeSha === undefined) {
+    return `this host's reviewer code is ${here?.status ?? "unread"}, so a recorded decision cannot be matched to it`;
+  }
+  const recordedSha = record.reviewer_code.codeSha;
+  if (here.codeSha === recordedSha) return undefined;
+  let paths: readonly string[] | undefined;
+  try { paths = await changedPaths(recordedSha, here.codeSha); } catch { paths = undefined; }
+  if (paths === undefined) return `the reviewer code diff ${recordedSha.slice(0, 12)}..${here.codeSha.slice(0, 12)} is unreadable`;
+  if (advanceIsMaterial(paths)) {
+    return `recorded decision was judged by reviewer code ${recordedSha.slice(0, 12)}; this host runs ${here.codeSha.slice(0, 12)}, ` +
+      `and the change between them touches reviewer code`;
+  }
+  return undefined;
 }
