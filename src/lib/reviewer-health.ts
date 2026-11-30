@@ -1393,7 +1393,20 @@ export async function findOffendingMerge(
       const spans = (source: string): ReviewSourceSpan[] => {
         const direct = emitters.has(path) ? directReviewEmitterSpans(path, source, signature) : [];
         const roots = dependencies.get(path);
-        return roots === undefined ? direct : [...direct, ...reviewDeclarationUnits(source, roots)];
+        if (roots === undefined) return direct;
+        // A templated required-semantic refusal only reaches the reviewer outcome that produced
+        // its suffix. Counting the whole reviewerOutcome declaration also counts adjacent early
+        // returns such as `not_attempted`, which can change without changing a `spawn_error`
+        // signature at all.
+        const outcomeReasons = path === REVIEW_HELPERS && roots.has("reviewerOutcome")
+          ? signature.flatMap((reason) => {
+            const match = /^required-semantic-(.+)$/.exec(reason);
+            return match ? [match[1]!] : [];
+          }) : [];
+        const outcomeSpans = outcomeReasons.flatMap((reason) => reviewSignatureSpans(source, [reason]));
+        const otherRoots = new Set(roots);
+        if (outcomeSpans.length > 0) otherRoots.delete("reviewerOutcome");
+        return [...direct, ...outcomeSpans, ...reviewDeclarationUnits(source, otherRoots)];
       };
       if (changedReviewSpans(diff, spans(before ?? ""), spans(after ?? ""))) {
         material.push(path);

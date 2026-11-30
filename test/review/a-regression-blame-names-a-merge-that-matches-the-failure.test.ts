@@ -207,6 +207,33 @@ test("W1-T15039 criterion 1 class: a classifier-table setup refusal emitted by r
   assert.deepEqual(reverts, [reached]);
 });
 
+test("W1-T15039 criterion 1 class: the first review-path input change stays blamed when a later classifier emits the signature", async (t) => {
+  const repo = gitRepo({ scope: t });
+  const runTask = (defaultSetup: string) => [
+    fixtureImport("classifyReviewOutcome", "lib/review-outcome-class.js"),
+    "export async function runReview() {",
+    `  return classifyReviewOutcome({ setup_unavailable: ${defaultSetup} });`,
+    "}",
+    "export async function reviewCommand(input) { return runReview(input); }",
+    "export function buildFreshTreeReviewRunner() { return 1; }",
+    "export function spawnRmdReviewForFreshTree() { return 2; }",
+  ].join("\n");
+  const healthy = commit(repo, "healthy review path inputs (#154)", {
+    [classifier]: 'export function classifyReviewOutcome(input) { return { reason: "review-gates-complete" }; }',
+    "src/run-task.ts": runTask("false"),
+  });
+  const firstReaching = commit(repo, "change review metadata defaults (#155)", {
+    "src/run-task.ts": runTask("true"),
+  });
+  const regressed = commit(repo, "emit the semantic refusal signature (#156)", {
+    [classifier]: `export function classifyReviewOutcome(input) { if (input.setup_unavailable) return { reason: "semantic-setup-unavailable" }; return { reason: "review-gates-complete" }; }`,
+  });
+  const { incident, reverts } = await regress(repo, healthy, regressed, "semantic-setup-unavailable");
+  assert.equal(incident.offending?.sha, firstReaching);
+  assert.equal(incident.offending?.pr, 155);
+  assert.deepEqual(reverts, [firstReaching]);
+});
+
 test("W1-T15039 criterion 2: a registry-only range escalates with blame unavailable and requests no revert", async (t) => {
   const { repo, healthy, registry } = history(t);
   const { incident, issues, reverts, decision } = await regress(repo, healthy, registry);
@@ -306,6 +333,45 @@ test("W1-T15039 criterion 2 class: a legacy parser's adjacent presentation edit 
     ].join("\n"),
   });
   const { incident, issues, reverts } = await regress(repo, legacyClassifier, presentationOnly, reason);
+  assert.equal(incident.offending, null);
+  assert.equal(incident.offendingUnavailable, `no merge in range reaches ${reason}`);
+  assert.ok(issues[0]?.includes(incident.offendingUnavailable));
+  assert.deepEqual(reverts, []);
+});
+
+test("W1-T15039 criterion 2 class: a no-review outcome branch does not reach a spawn-error signature", async (t) => {
+  const reason = "required-semantic-spawn_error";
+  const repo = gitRepo({ scope: t });
+  const healthy = commit(repo, "healthy required semantic outcome path (#157)", {
+    [classifier]: [
+      fixtureImport("requiredSemanticRefusal", "required-semantic-review.js"),
+      "export function classify(input) { return { reason: requiredSemanticRefusal(input) }; }",
+    ].join("\n"),
+    "src/lib/required-semantic-review.ts": [
+      "export function requiredSemanticRefusal(input) {",
+      "  if (!input.required || input.planOnly) return undefined;",
+      '  if (input.outcome !== "success") return `required-semantic-${input.outcome}`;',
+      "  return undefined;",
+      "}",
+    ].join("\n"),
+    [review]: [
+      "export function reviewerOutcome(opts) {",
+      '  if (opts.spawnError) return "spawn_error";',
+      '  if (!opts.attempted) return "not_attempted";',
+      '  return opts.subtype ?? "unknown";',
+      "}",
+    ].join("\n"),
+  });
+  const unrelated = commit(repo, "change the no-review outcome (#158)", {
+    [review]: [
+      "export function reviewerOutcome(opts) {",
+      '  if (opts.spawnError) return "spawn_error";',
+      '  if (!opts.attempted) return "not_attempted_no_criteria";',
+      '  return opts.subtype ?? "unknown";',
+      "}",
+    ].join("\n"),
+  });
+  const { incident, issues, reverts } = await regress(repo, healthy, unrelated, reason);
   assert.equal(incident.offending, null);
   assert.equal(incident.offendingUnavailable, `no merge in range reaches ${reason}`);
   assert.ok(issues[0]?.includes(incident.offendingUnavailable));
