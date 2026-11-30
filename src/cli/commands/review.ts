@@ -32,6 +32,7 @@ import { appendLedger, REVIEW_LANE_ABORTED_STEP } from "../../lib/ledger.js";
 import { NO_CRITERIA_FAIL_SUMMARY, NO_CRITERIA_REVIEWER_OUTCOME, requiredSemanticDecisionDigest } from "../../lib/required-semantic-review.js";
 import { deriveTaskClass } from "../../lib/task-class.js";
 import { withReceiptWork } from "../../lib/benchmark-run.js";
+import { REVIEW_VERDICT_SETTLED_STEP, sampleFails, samplesAgree, semanticSample, settleSemanticSamples } from "../../lib/review-verdict-settle.js";
 import { classifyReviewOutcome, DOWNGRADE_UNCLASSIFIED, recordedReviewVerdictLines, reviewReplayLedgerFields, unclassifiedDowngrades, type ReviewReplayInput, type ReviewOutcomeDecision } from "../../lib/review-outcome-class.js";
 import { type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
@@ -2061,6 +2062,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   let reviewerExit: WorkerResult["exit"];
   let reviewerSpawnFailed = false;
   let reviewerFindingText: string | undefined;
+  // W1-T15413: the settled verdict's own lines, when a failing first sample was sampled again.
+  let settledVerdictLines: string[] | undefined;
   if (planOnlySkip) {
     // The ledger must say WHICH PATH RAN. Without this row a skipped review and a completed one
     // differ only by the ABSENCE of `review.reviewer`, which is not something a query can count.
@@ -2135,7 +2138,9 @@ export async function runReview(host: ReviewCommandHost, args: {
         const recordedProofCommands = proofExecutions()
           .filter((execution) => execution.cwd === args.headCheckoutDir)
           .map(({ command, args: argv, cwd }) => ({ command, args: [...argv], cwd }));
-        try {
+        // W1-T15413: one semantic sample of this exact input, run again (fresh) by the flip settle below.
+        const askReviewer = async (): Promise<WorkerResult> => {
+          let reviewer: WorkerResult;
           let priorSignal: string | undefined;
           for (;;) {
             reviewerAssignment = undefined as WorkerSelectionAssignment | undefined;
@@ -2191,11 +2196,15 @@ export async function runReview(host: ReviewCommandHost, args: {
             priorSignal = (reviewer.exit as { kind: "signal"; signal: string }).signal;
             log("review.reviewer.rerun", { first_signal: priorSignal, session_id: reviewer.sessionId });
           }
+          const retiredReviewer = reviewer.notStarted ? workerSpawnRetiredBy() : undefined;
+          if (retiredReviewer !== undefined) throw new WorkerSpawnRetiredError(retiredReviewer);
+          return reviewer;
+        };
+        try {
+          reviewer = await askReviewer();
         } finally {
           stopTelemetry?.();
         }
-        const retiredReviewer = reviewer.notStarted ? workerSpawnRetiredBy() : undefined;
-        if (retiredReviewer !== undefined) throw new WorkerSpawnRetiredError(retiredReviewer);
         const candidateSemantic = reviewerSemanticVerdicts(reviewer, criteria.length);
         semantic = candidateSemantic;
         reviewerFindingText = workerTranscript(reviewer);
@@ -2262,6 +2271,48 @@ export async function runReview(host: ReviewCommandHost, args: {
             };
           },
         });
+        // W1-T15413 (owner ruling 2026-11-30, "Third review on a flip, majority wins"): a failing semantic judgment is
+        // asked again on this same snapshot, prompt and proofs before anything posts; a disagreement takes a third
+        // sample and each criterion's majority stands. Two samples on a fail and three on a flip ARE the ruling, not
+        // a tunable bound. Only the semantic judgment is sampled: the proofs already ran and stand.
+        const usable = (result: WorkerResult) => result.subtype === "success" && !result.apiError && !result.isError;
+        const first = semanticSample(reviewerFindingText, criteria.length, usable(reviewer));
+        if (usable(reviewer) && sampleFails(first)) {
+          const samples = [first];
+          const sessions: (string | null)[] = [reviewer.sessionId ?? null];
+          const errors: (string | null)[] = [null];
+          const takeSample = async () => {
+            const stopSampleTelemetry = args.workerTelemetry?.startPolling();
+            try {
+              const extra = await askReviewer();
+              samples.push(semanticSample(workerTranscript(extra), criteria.length, usable(extra)));
+              sessions.push(extra.sessionId ?? null);
+              errors.push(usable(extra) ? null : String(extra.subtype));
+            } catch (error) {
+              if (error instanceof WorkerSpawnRetiredError) throw error;
+              // An extra sample that could not run casts no vote; the first sample's evidence still stands.
+              samples.push(semanticSample("", criteria.length, false));
+              sessions.push(null);
+              errors.push(String((error as Error)?.message ?? error).slice(0, 300));
+            } finally {
+              stopSampleTelemetry?.();
+            }
+          };
+          await takeSample();
+          if (!samplesAgree(samples[0]!, samples[1]!)) await takeSample();
+          const settled = settleSemanticSamples(samples);
+          // One row per settle: `votes[i]` is criterion i+1's vote in each sample, `settled[i]` the one that stands.
+          log(REVIEW_VERDICT_SETTLED_STEP, {
+            pr_url: prUrl, head_sha: headSha, review_decision_digest: decisionDigest,
+            ...(inputDigest !== undefined ? { review_input_digest: inputDigest } : {}),
+            samples: samples.length, flip: settled.flip, votes: settled.votes, settled: settled.settledVotes,
+            session_ids: sessions, sample_errors: errors,
+          });
+          semantic = settled.semantic;
+          semanticClauses = settled.clauses;
+          reviewerUnable = settled.unable;
+          settledVerdictLines = settled.lines.flat();
+        }
         // The reviewer is fresh (no resume) — reap its SDK scratchpad now, before
         // withTempDir removes reviewCwd. Best-effort, guarded (lib/worker-scratch).
         reapWorkerScratch(snapshot.cwd);
@@ -2307,7 +2358,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   });
   replayInput = { ...replayInput, stage: "semantic", plan_only: planOnlySkip,
     criteria_count: criteria.length, reviewer_outcome: outcome,
-    verdict_lines: recordedReviewVerdictLines(reviewerFindingText ?? "", criteria.length) };
+    verdict_lines: settledVerdictLines ?? recordedReviewVerdictLines(reviewerFindingText ?? "", criteria.length) };
   const completionDecision = classifyReviewOutcome(replayInput);
   const withholdSemanticVerdict = (decision: ReviewOutcomeDecision): ReviewRunResult => {
     const semanticRefusal = decision.reason;

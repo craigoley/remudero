@@ -1,0 +1,151 @@
+// W1-T15413 — a failing semantic judgment is sampled again on the same input before remudero-review posts, and a
+// flip is settled by a third sample's per-criterion majority (owner ruling 2026-11-30). Pinned to core #21047 at head
+// 4bc2555ca87f: one review input digest, one reviewer code sha, every proof executed_pass, and two samples that
+// read C1 met / C2 unmet / C3 met, then C1 unmet / C2 met / C3 met.
+import assert from "node:assert/strict";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { appendLedger } from "#src/lib/ledger.js";
+import { reviewDecisionDigest } from "#src/lib/review.js";
+import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
+import { REVIEW_VERDICT_SETTLED_STEP } from "#src/lib/review-verdict-settle.js";
+import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
+import { WorkerSpawnRetiredError, type WorkerResult } from "#src/lib/worker.js";
+import { runReview } from "#test/helpers/run-task-test.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+
+const why = "the change does not do what the claim says";
+const fail = (n: number) => `REVIEW_VERDICT ${n}: FAIL (c) — ${why} (${n})`;
+const pass = (n: number) => `REVIEW_VERDICT ${n}: PASS`;
+/** One reviewer sample: criterion numbers it fails; the rest pass. */
+const sample = (...failing: number[]) => [1, 2, 3].map((n) => failing.includes(n) ? fail(n) : pass(n)).join("\n");
+// #21047's two same-input samples.
+const PR21047_FIRST = sample(2);
+const PR21047_SECOND = sample(1);
+
+type Sample = string | Error | { subtype: string };
+
+async function review(t: TestContext, samples: Sample[]) {
+  const repo = gitRepo({ scope: t, kind: "review-flip" });
+  mkdirSync(join(repo.dir, "src"));
+  writeFileSync(join(repo.dir, "src/marker.ts"), "export const ONE = 1;\nexport const TWO = 2;\nexport const THREE = 3;\n");
+  repo.git("add", "src/marker.ts"); repo.git("commit", "-qm", "fixture source");
+  const headSha = repo.git("rev-parse", "HEAD");
+  const prUrl = "https://github.com/acme/remudero/pull/21047";
+  const acceptance = [
+    { claim: "one is present", proof: "grep: ONE in src/marker.ts" },
+    { claim: "two is present", proof: "grep: TWO in src/marker.ts" },
+    { claim: "three is present", proof: "grep: THREE in src/marker.ts" },
+  ];
+  const task = { id: "W1-T1", files: ["src/marker.ts"], acceptance, risk: "low" as const, budget_usd: 0.5 };
+  const diff = "diff --git a/src/marker.ts b/src/marker.ts\n--- /dev/null\n+++ b/src/marker.ts\n@@ -0,0 +1,3 @@\n" +
+    "+export const ONE = 1;\n+export const TWO = 2;\n+export const THREE = 3;\n";
+  let report = "";
+  for (let n = 0; n < 1000; n++) {
+    const candidate = `the markers are present (${n})`;
+    const digest = reviewDecisionDigest({ headSha, diff, report: candidate, body: candidate, acceptance, declaredFiles: task.files });
+    if (!shadowJudgeSampled(`review:${prUrl}:${headSha}:${requiredSemanticDecisionDigest(digest, true)}`)) { report = candidate; break; }
+  }
+  assert.ok(report, "a real sampled-key control excludes the independent shadow call");
+  const ledgerPath = join(repo.dir, ".git", "ledger.ndjson");
+  const shim = ghShim([{ when: "pulls/21047", stdout: JSON.stringify({ number: 21047, state: "open", body: report,
+    head: { ref: "fixture", sha: headSha }, html_url: prUrl }) }, { when: "pr diff", stdout: diff },
+  { when: "/statuses?", stdout: "[[]]" }, { when: "api", stdout: "{}" }]);
+  const previousPath = process.env.PATH;
+  const rows: { step: string; fields: Record<string, unknown> }[] = [];
+  const spawns: { prompt: string; cwd: string; resume: unknown }[] = [];
+  let next = 0;
+  try {
+    process.env.PATH = `${shim.dir}:${previousPath ?? ""}`;
+    const verdict = await runReview({ owner: "acme", repo: "remudero", prUrl, task, report,
+      settingsFile: join(repo.dir, "settings.json"), config: { root: repo.dir, claudeBin: "/unused" } as never,
+      requireSemanticReview: true, headCheckoutDir: repo.dir, ledgerPath, runId: "review-flip",
+      log: (step, fields = {}) => { rows.push({ step, fields }); appendLedger(ledgerPath, { run_id: "review-flip", task_id: task.id, step, ...fields }); },
+      say: () => {}, account: result => result,
+      reviewerMount: { model: "sonnet", effort: "high", maxTurns: 10, contextBudget: 120000 }, budgetUsd: 0.5,
+      reviewerSpawnWorker: async (spawnArgs) => {
+        spawns.push({ prompt: spawnArgs.prompt, cwd: spawnArgs.cwd, resume: (spawnArgs as { resumeSessionId?: unknown }).resumeSessionId });
+        const answer = samples[next++];
+        assert.ok(answer !== undefined, `sample ${next} was not scripted`);
+        if (answer instanceof Error) throw answer;
+        const subtype = typeof answer === "string" ? "success" : answer.subtype;
+        return { sessionId: `flip-${next}`, text: typeof answer === "string" ? answer : "", blocks: [], stderr: "", subtype,
+          exit: { kind: "exit", code: 0 }, isError: false, apiError: false, costUsd: 0, numTurns: 1,
+          permissionDenials: [], childEnvKeys: [], model: "sonnet", effort: "high", provider: "claude",
+          tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [], qualitySuspect: false } as WorkerResult;
+      },
+      readReviewReuseFacts: () => undefined, disarm: () => "not-armed", arm: () => "ledger-refused",
+    });
+    const settled = rows.filter((row) => row.step === REVIEW_VERDICT_SETTLED_STEP).map((row) => row.fields);
+    const posted = rows.filter((row) => row.step === "review.posted").map((row) => row.fields);
+    return { verdict, rows, spawns, settled, posted };
+  } finally { process.env.PATH = previousPath; rmSync(shim.dir, { recursive: true, force: true }); }
+}
+
+const unmet = (verdict: { criteria: { met: boolean }[] }) => verdict.criteria.flatMap((c, i) => c.met ? [] : [i + 1]);
+
+test("W1-T15413 criterion 1: a failing review is sampled again on the same input before it posts", async (t) => {
+  const r = await review(t, [PR21047_FIRST, PR21047_FIRST]);
+  assert.equal(r.spawns.length, 2, "a failing first sample is asked once more");
+  assert.equal(r.spawns[1]!.prompt, r.spawns[0]!.prompt, "the same input");
+  assert.equal(r.spawns[1]!.cwd, r.spawns[0]!.cwd, "the same reviewer snapshot");
+  assert.equal(r.spawns[1]!.resume, undefined, "a fresh sample, never a resumed session");
+  assert.equal(r.settled.length, 1);
+  assert.equal(r.settled[0]!.samples, 2);
+  assert.equal(r.settled[0]!.flip, false);
+  assert.deepEqual(r.settled[0]!.votes, [["pass", "pass"], ["fail", "fail"], ["pass", "pass"]]);
+  assert.deepEqual(r.settled[0]!.session_ids, ["flip-1", "flip-2"]);
+  assert.equal(r.verdict.state, "failure", "two samples that agree post as today");
+  assert.deepEqual(unmet(r.verdict), [2]);
+  assert.ok(r.verdict.criteria.every((c) => (c as { proof_exec?: string }).proof_exec === "executed_pass"));
+  assert.equal(r.posted[0]?.state, "failure");
+  const settledAt = r.rows.findIndex((row) => row.step === REVIEW_VERDICT_SETTLED_STEP);
+  assert.ok(settledAt < r.rows.findIndex((row) => row.step === "review.posted"), "settled before it posts");
+});
+
+test("W1-T15413 criterion 2: a flipped criterion takes a third sample and the majority stands", async (t) => {
+  const cleared = await review(t, [PR21047_FIRST, PR21047_SECOND, sample()]);
+  assert.equal(cleared.spawns.length, 3, "a flip takes exactly one more sample");
+  assert.equal(cleared.settled[0]!.samples, 3);
+  assert.equal(cleared.settled[0]!.flip, true);
+  assert.deepEqual(cleared.settled[0]!.votes, [["pass", "fail", "pass"], ["fail", "pass", "pass"], ["pass", "pass", "pass"]]);
+  assert.deepEqual(cleared.settled[0]!.settled, ["pass", "pass", "pass"]);
+  assert.equal(cleared.verdict.state, "success", "#21047's flip settles to the majority: every criterion met");
+  assert.equal(cleared.posted[0]?.state, "success");
+
+  const held = await review(t, [PR21047_FIRST, PR21047_SECOND, PR21047_FIRST]);
+  assert.deepEqual(held.settled[0]!.settled, ["pass", "fail", "pass"]);
+  assert.equal(held.verdict.state, "failure");
+  assert.deepEqual(unmet(held.verdict), [2], "only the criterion a majority failed is unmet");
+  assert.match(held.verdict.criteria[1]!.reason, /does not do what the claim says \(2\)/, "the majority sample's reason");
+});
+
+test("W1-T15413 criterion 3: a passing first sample posts with no extra sample", async (t) => {
+  const r = await review(t, [sample()]);
+  assert.equal(r.spawns.length, 1);
+  assert.equal(r.settled.length, 0);
+  assert.equal(r.verdict.state, "success");
+  assert.equal(r.posted[0]?.state, "success");
+});
+
+test("W1-T15413: an extra sample that cannot run casts no vote and the other two settle the criterion", async (t) => {
+  const thrown = await review(t, [PR21047_FIRST, new Error("provider unavailable"), PR21047_FIRST]);
+  assert.equal(thrown.spawns.length, 3, "a sample with no vote disagrees, so a third is taken");
+  assert.deepEqual((thrown.settled[0]!.votes as string[][])[1], ["fail", "none", "fail"]);
+  assert.deepEqual(thrown.settled[0]!.sample_errors, [null, "provider unavailable", null]);
+  assert.equal(thrown.verdict.state, "failure");
+  assert.deepEqual(unmet(thrown.verdict), [2]);
+
+  const errored = await review(t, [PR21047_FIRST, { subtype: "error_max_turns" }, sample()]);
+  assert.deepEqual(errored.settled[0]!.sample_errors, [null, "error_max_turns", null]);
+  assert.deepEqual(errored.settled[0]!.settled, ["pass", "none", "pass"], "fail, none, pass has no majority");
+  assert.equal(errored.posted.length, 0, "a criterion no majority failed never posts a failure");
+  assert.equal(errored.verdict.verdictWithheld, "required-semantic-incomplete-verdicts");
+  assert.ok(errored.rows.some((row) => row.step === "review.semantic_incomplete"), "the required-semantic gate withholds it");
+
+  const retired = await review(t, [PR21047_FIRST, new WorkerSpawnRetiredError("drain")]);
+  assert.equal(retired.verdict.state, "pending", "a retiring daemon still stands the review down");
+  assert.equal(retired.settled.length, 0);
+});

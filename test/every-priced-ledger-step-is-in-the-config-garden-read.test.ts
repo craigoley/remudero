@@ -183,6 +183,7 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "review.posted_reappended": AFTER_PR_OPENED,
   "review.skipped_closed_lifecycle": AFTER_PR_OPENED,
   "review.verdict_conflict": AFTER_PR_OPENED,
+  "review.verdict_settled": AFTER_PR_OPENED, // W1-T15413: a failing semantic sample re-asked inside a review
   "run.handoff_declined": AFTER_PR_OPENED,
   "shadow.verdict": AFTER_PR_OPENED,
   // Another run's PR.

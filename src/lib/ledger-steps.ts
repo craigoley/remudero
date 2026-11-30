@@ -869,6 +869,18 @@ const SEED_ROWS: readonly SeedRow[] = [
     writer: ["createServeSupervisor"],
     outcomes: ["waived"],
   },
+  {
+    // W1-T15413: a failing semantic judgment sampled again on the same input before remudero-review posts.
+    step: "review.verdict_settled",
+    meaning:
+      "A review whose first semantic sample failed a criterion asked the reviewer again on the same head, review " +
+      "input and reviewer code before posting (owner ruling 2026-11-30, \"Third review on a flip, majority wins\"). " +
+      "Fields: `samples` (2 when both agreed, 3 on a flip), `flip`, `votes` (per criterion, each sample's pass, fail, " +
+      "unable or none), `settled` (the majority vote that judged the criterion), `session_ids` and `sample_errors`. " +
+      "A row with `flip: true` is one same-input flip that never reached the fix lane. Nothing decides on the row.",
+    writer: ["runReview"],
+    outcomes: ["agreed", "flip"],
+  },
 ];
 
 /** THE REGISTRY — every step this task has decoded so far, `family` derived from `step` (never
