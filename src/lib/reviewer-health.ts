@@ -1158,6 +1158,7 @@ function emitsReviewSignature(source: string, signature: readonly string[], kind
 }
 
 type ReviewSourceSpan = { start: number; end: number };
+type SemanticClassifierScope = "outcome" | "verdicts";
 
 /** Find the reason and its immediate guard. The review command is large enough that even
  * another change in the same function can belong to a completely different review stage. */
@@ -1288,6 +1289,7 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
   const paths = new Set<string>();
   const emitters = new Set<string>();
   const dependencies = new Map<string, Set<string>>();
+  let classifierScope: SemanticClassifierScope | undefined;
   const pending: ReviewDependency[] = [];
   const addDependency = ({ path, symbol }: ReviewDependency) => {
     const roots = dependencies.get(path) ?? new Set<string>();
@@ -1296,7 +1298,7 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
     dependencies.set(path, roots);
     pending.push({ path, symbol });
   };
-  if (policy === undefined) return { paths, emitters, dependencies };
+  if (policy === undefined) return { paths, emitters, dependencies, classifierScope };
   const sources = [[REVIEW_OUTCOME_CLASSIFIER, policy] as const, ...await Promise.all(
     relativeReviewModules(REVIEW_OUTCOME_CLASSIFIER, policy).map(async (path) => [path, await reviewerSourceAt(git, sha, path)] as const),
   )];
@@ -1310,6 +1312,9 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
     for (const imported of imports) addDependency(imported);
     if (path === REVIEW_OUTCOME_CLASSIFIER) continue;
     importedEmitter = true;
+    if (path === REQUIRED_SEMANTIC_POLICY && historical !== undefined) {
+      classifierScope = emitsReviewSignature(source, signature, "literal") ? "verdicts" : "outcome";
+    }
     // The interpolated outcome reason is selected before the policy examines the verdicts.
     if (emitsReviewSignature(source, signature, "literal")) {
       addDependency({ path: REVIEW_HELPERS, symbol: "parseReviewerVerdicts" });
@@ -1318,7 +1323,8 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
     // Templated refusals use the worker outcome before the policy looks at verdicts.
     if (emitsReviewSignature(source, signature, "template")) addDependency({ path: REVIEW_HELPERS, symbol: "reviewerOutcome" });
   }
-  if (importedEmitter) paths.add(REVIEW_OUTCOME_CLASSIFIER);
+  if (classifierScope !== undefined) emitters.add(REVIEW_OUTCOME_CLASSIFIER);
+  else if (importedEmitter) paths.add(REVIEW_OUTCOME_CLASSIFIER);
   if (signature.includes(DOWNGRADE_UNCLASSIFIED)) addDependency({ path: REVIEW_HELPERS, symbol: "classifyDowngrade" });
   if (paths.has(REVIEW_OUTCOME_CLASSIFIER) || emitters.has(REVIEW_OUTCOME_CLASSIFIER)) {
     // The classifier imports a large review library, but a registry edit there cannot change
@@ -1346,7 +1352,7 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
     const used = new Set(reached.filter((unit) => !unit.imports).flatMap((unit) => [...unit.refs]));
     for (const imported of reviewImportedBindings(path, source, used)) addDependency(imported);
   }
-  return { paths, emitters, dependencies };
+  return { paths, emitters, dependencies, classifierScope };
 }
 
 function reviewDeclarationUnits(source: string, roots: ReadonlySet<string>) {
@@ -1362,6 +1368,41 @@ function reviewDeclarationUnits(source: string, roots: ReadonlySet<string>) {
     }
   }
   return [...selected];
+}
+
+/** The classifier has a dedicated policy call between setup refusal and publication. A
+ *  worker failure is decided before the policy uses the verdict-parser arguments. */
+function classifierPolicySpans(source: string, scope: SemanticClassifierScope): ReviewSourceSpan[] {
+  const lines = stripComments(source, { keepLines: true }).split("\n");
+  const units = topLevelUnits(source) ?? [];
+  const imports = units.filter((unit) => unit.imports && unit.names?.some((name) => name === "requiredSemanticRefusal" ||
+    (scope === "verdicts" && (name === "parseReviewerVerdicts" || name === "parseReviewerUnable"))));
+  const classifier = units.find((unit) => !unit.imports && unit.names?.includes("classifyReviewOutcome"));
+  if (classifier === undefined) return imports;
+  const body = lines.slice(classifier.start - 1, classifier.end);
+  const call = body.findIndex((line) => /\brequiredSemanticRefusal\s*\(\s*\{/.test(line));
+  if (call < 0) return [...imports, classifier];
+  const guard = body.slice(0, call).findLastIndex((line) => /^\s*if\s*\(/.test(line));
+  const output = body.findIndex((line, index) => index > call && /\breturn\s*\{[^}]*\breason\b/.test(line));
+  if (output < 0) return [...imports, classifier];
+  const first = guard < 0 ? call : guard;
+  return [...imports, ...body.slice(first, output + 1).flatMap((line, offset) => {
+    if (scope === "outcome" && /^\s*(?:verdicts|unable):/.test(line)) return [];
+    const at = classifier.start + first + offset;
+    return [{ start: at, end: at }];
+  })];
+}
+
+/** A fixed return for another outcome still controls reachability. Its predicate matters,
+ *  as do computed returns, but changing one unrelated return literal to another does not. */
+function reviewerOutcomeEvidence(source: string, signature: readonly string[]): string | undefined {
+  const unit = (topLevelUnits(source) ?? []).find((candidate) => !candidate.imports && candidate.names?.includes("reviewerOutcome"));
+  if (unit === undefined) return undefined;
+  const outcomes = signature.map((reason) => reason === "required-semantic-incomplete-verdicts" ? "success"
+    : reason.replace(/^required-semantic-/, ""));
+  const body = stripComments(source, { keepLines: true }).split("\n").slice(unit.start - 1, unit.end);
+  return body.map((line) => line.trim().replace(/\breturn\s+["']([\w-]+)["'];?\s*$/, (statement, value: string) =>
+    outcomes.includes(value) ? statement : "return")).filter(Boolean).join("\n");
 }
 
 function semanticPolicyEmitterSpans(source: string, signature: readonly string[]): ReviewSourceSpan[] {
@@ -1398,6 +1439,7 @@ function semanticPolicyEmitterSpans(source: string, signature: readonly string[]
     }
     for (const [offset, line] of body.slice(0, end).entries()) {
       if (line.trim() === "") continue;
+      if (literals.length === 0 && /^\s*(?:verdicts|unable)\??:/.test(line)) continue;
       const bypass = /^\s*if\s*\(\s*([\w.]+)\s*===\s*(?:(\w+)|["']([\w-]+)["'])(?:\s*&&[^|;]*)?\)\s*return\s+undefined;\s*$/.exec(line);
       if (outcomes.size > 0 && bypass !== null && bypass[1] === template?.[2]) {
         const constant = constants.get(bypass[2]);
@@ -1457,7 +1499,7 @@ export async function findOffendingMerge(
 ): Promise<OffendingMerge | undefined> {
   const commits = (await git(["rev-list", "--first-parent", "--reverse", `${healthySha}..${regressedSha}`])).split("\n").map((s) => s.trim()).filter(Boolean);
   if (commits.length === 0 || signature.length === 0) return undefined;
-  const { paths: reached, emitters, dependencies } = await reviewSignaturePaths(git, regressedSha, signature);
+  const { paths: reached, emitters, dependencies, classifierScope } = await reviewSignaturePaths(git, regressedSha, signature);
   for (const sha of commits) {
     const parent = `${sha}^1`;
     const paths = (await git(["diff", "--name-only", parent, sha])).split("\n").map((s) => s.trim()).filter(Boolean);
@@ -1469,23 +1511,18 @@ export async function findOffendingMerge(
         reviewerSourceAt(git, parent, path),
         reviewerSourceAt(git, sha, path),
       ]);
+      const roots = new Set(dependencies.get(path));
+      if (path === REVIEW_HELPERS && roots.delete("reviewerOutcome") &&
+          reviewerOutcomeEvidence(before ?? "", signature) !== reviewerOutcomeEvidence(after ?? "", signature)) {
+        material.push(path);
+        continue;
+      }
       const spans = (source: string): ReviewSourceSpan[] => {
         const direct = emitters.has(path) ? directReviewEmitterSpans(path, source, signature) : [];
-        const roots = dependencies.get(path);
-        if (roots === undefined) return direct;
-        // A templated required-semantic refusal only reaches the reviewer outcome that produced
-        // its suffix. Counting the whole reviewerOutcome declaration also counts adjacent early
-        // returns such as `not_attempted`, which can change without changing a `spawn_error`
-        // signature at all.
-        const outcomeReasons = path === REVIEW_HELPERS && roots.has("reviewerOutcome")
-          ? signature.flatMap((reason) => {
-            const match = /^required-semantic-(.+)$/.exec(reason);
-            return match ? [match[1]!] : [];
-          }) : [];
-        const outcomeSpans = outcomeReasons.flatMap((reason) => reviewSignatureSpans(source, [reason]));
-        const otherRoots = new Set(roots);
-        if (outcomeSpans.length > 0) otherRoots.delete("reviewerOutcome");
-        return [...direct, ...outcomeSpans, ...reviewDeclarationUnits(source, otherRoots)];
+        if (path === REVIEW_OUTCOME_CLASSIFIER && classifierScope !== undefined) {
+          direct.push(...classifierPolicySpans(source, classifierScope));
+        }
+        return roots.size === 0 ? direct : [...direct, ...reviewDeclarationUnits(source, roots)];
       };
       if (changedReviewSpans(diff, spans(before ?? ""), spans(after ?? ""))) {
         material.push(path);

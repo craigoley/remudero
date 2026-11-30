@@ -289,6 +289,67 @@ test("W1-T15039 criterion 1 class: a templated spawn refusal follows the reviewe
   assert.equal(offending?.sha, regressed);
 });
 
+test("W1-T15039 criterion 1 class: a computed worker fallback can report a spawn error", async (t) => {
+  const reason = "required-semantic-spawn_error";
+  const repo = gitRepo({ scope: t });
+  const reviewSource = [
+    "export function reviewerOutcome(opts) {",
+    '  if (opts.spawnError) return "spawn_error";',
+    '  return opts.subtype ?? "unknown";',
+    "}",
+  ].join("\n");
+  const healthy = commit(repo, "preserve the worker subtype (#160)", {
+    [classifier]: fixtureImport("requiredSemanticRefusal", "required-semantic-review.js"),
+    [emitter]: 'export function requiredSemanticRefusal(input) { return `required-semantic-${input.outcome}`; }',
+    [review]: reviewSource,
+  });
+  const regressed = commit(repo, "report a completed worker as a spawn error (#161)", {
+    [review]: reviewSource.replace('return opts.subtype ?? "unknown";',
+      'return opts.subtype === "success" ? "spawn_error" : opts.subtype ?? "unknown";'),
+  });
+  assert.equal((await findOffendingMerge(async (args) => repo.git(...args), healthy, regressed, [reason]))?.sha, regressed);
+});
+
+test("W1-T15039 criterion 2 class: verdict-parser wiring is irrelevant to worker refusals", async (t) => {
+  const reason = "required-semantic-spawn_error";
+  const repo = gitRepo({ scope: t });
+  const wiring = (parsers: string, outcome: string, verdicts: string) => [
+    fixtureImport(parsers, "review.js"),
+    fixtureImport("requiredSemanticRefusal", "required-semantic-review.js"),
+    "export function classifyReviewOutcome(input) {",
+    "  if (input.semantic) {",
+    "    const reason = requiredSemanticRefusal({ required: true,",
+    `      outcome: ${outcome},`,
+    `      verdicts: ${verdicts} });`,
+    '    if (reason !== undefined) return { class: "withheld", reason };',
+    "  }",
+    '  return { class: "posted", reason: "review-gates-complete" };',
+    "}",
+  ].join("\n");
+  const healthy = commit(repo, "use the worker outcome before parsing (#162)", {
+    [classifier]: wiring("parseReviewerVerdicts", "input.outcome", "parseReviewerVerdicts(input.lines)"),
+    [emitter]: [
+      "export function requiredSemanticRefusal(input: {",
+      "  outcome: string;",
+      "  verdicts: readonly boolean[];",
+      "}) {",
+      '  if (input.outcome !== "success") return `required-semantic-${input.outcome}`;',
+      `  if (input.verdicts.length === 0) return "${signature}";`,
+      "}",
+    ].join("\n"),
+  });
+  const parser = commit(repo, "wire another verdict parser (#163)", {
+    [classifier]: wiring("parseReviewerVerdicts, parseReviewerUnable", "input.outcome", "parseReviewerUnable(input.lines)"),
+  });
+  const git = async (args: string[]) => repo.git(...args);
+  assert.equal(await findOffendingMerge(git, healthy, parser, [reason]), undefined);
+  assert.equal((await findOffendingMerge(git, healthy, parser, [signature]))?.sha, parser);
+  const outcome = commit(repo, "miswire the worker outcome (#164)", {
+    [classifier]: wiring("parseReviewerVerdicts, parseReviewerUnable", '"spawn_error"', "parseReviewerUnable(input.lines)"),
+  });
+  assert.equal((await findOffendingMerge(git, healthy, outcome, [reason]))?.sha, outcome);
+});
+
 test("W1-T15039 criterion 2 class: a zero-criteria bypass only reaches its own outcome", async (t) => {
   const reason = "required-semantic-spawn_error";
   const repo = gitRepo({ scope: t });
