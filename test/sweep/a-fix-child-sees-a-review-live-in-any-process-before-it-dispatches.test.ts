@@ -81,11 +81,13 @@ function decidedEvidence(decidedHead = HEAD): FixDispatchEvidence {
 }
 
 /** The real hosted fix child, run in this process on the envelope the sweep built for `pr` and `evidence`. */
-async function hostedChild(d: ReturnType<typeof dispatcher>, evidence: FixDispatchEvidence, liveHead = d.pr.headSha) {
+async function hostedChild(d: ReturnType<typeof dispatcher>, evidence: FixDispatchEvidence, liveHead = d.pr.headSha,
+  mergeFacts?: { mergeable?: string; headSha?: string }) {
   const envelope = sweep.buildFixDispatchEnvelope(d.pr, evidence, { fixKey: `${TASK}@${d.pr.headSha}`, decidedAtMs: 1 });
   const childRows: Row[] = [];
   await withLiveWritesAllowed(() => sweep.runFixDispatchChild({ envelope: JSON.parse(JSON.stringify(envelope)) }, {
     readLivePr: async () => ({ state: "OPEN", merged: false, headSha: liveHead }),
+    ...(mergeFacts === undefined ? {} : { readMergeFacts: async () => mergeFacts }),
     readTask: () => ({ found: true, merged: false, retired: false }),
     hold: () => undefined, claimFixAdmission: () => ({ admitted: true }),
     dispatcher: () => ({ dispatchFix: d.effects.dispatchFix! }),
@@ -220,7 +222,8 @@ test("W1-T15111 criterion 2: liveness comes from the holder with no time bound",
   // (c) No age decides: a live holder whose record is two days old is live; the same record with its holder gone is not.
   const dir = reviewHeadHoldDir(killed.ledgerPath);
   const recordStart = Date.parse("2026-11-28T00:00:00.000Z");
-  const record = { pid: 424242, host: hostname(), startedAt: new Date(recordStart).toISOString(), pr_url: PR_URL, head_sha: HEAD };
+  const record = { pid: 424242, host: hostname(), startedAt: new Date(recordStart).toISOString(),
+    process_start_ms: recordStart - 1_000, pr_url: PR_URL, head_sha: HEAD };
   const read = { readDir: () => ["old.json"], readFile: () => JSON.stringify(record) };
   const clock = (alive: boolean) => ({ ...read, isPidAlive: () => alive,
     getProcessStartTime: (pid: number) => pid === 1 ? recordStart - 86_400_000 : recordStart - 1_000 });
@@ -228,8 +231,8 @@ test("W1-T15111 criterion 2: liveness comes from the holder with no time bound",
     "THE CLAIM: a two-day-old record of a live holder is live");
   assert.equal(liveReviewHeadHolders(join(dir, "..", "..", "ledger.ndjson"), HEAD, clock(false)).length, 0);
   assert.equal(liveReviewHeadHolders(join(dir, "..", "..", "ledger.ndjson"), HEAD, { ...read, isPidAlive: () => true,
-    getProcessStartTime: (pid: number) => pid === 1 ? recordStart - 86_400_000 : recordStart + 60_000 }).length, 0,
-  "a reused pid (its process started after the record) is not the holder");
+    getProcessStartTime: (pid: number) => pid === 1 ? recordStart - 86_400_000 : recordStart - 1_000 + 1_000 }).length, 0,
+  "a reused pid that starts only one second after the recorded holder is not the holder");
   assert.equal(liveReviewHeadHolders(join(dir, "..", "..", "ledger.ndjson"), HEAD, { ...read, isPidAlive: () => true,
     isPidZombie: () => true, getProcessStartTime: (pid: number) => pid === 1 ? recordStart - 86_400_000 : recordStart - 1_000 }).length, 0,
   "a zombie process is exited even while kill(pid, 0) would succeed");
@@ -253,7 +256,8 @@ test("W1-T15111 criterion 3: the hosted conflicted path records its owned-confli
   const ledgerPath = join(root, "ledger.ndjson");
   writeFileSync(ledgerPath, "");
   const prUrl = "https://github.com/example/fixture/pull/15112";
-    const pass = async (childDispatch: (control: sweep.DetachedFixControl) => unknown) => {
+  const pass = async (childDispatch: (control: sweep.DetachedFixControl) => unknown, liveHead = HEAD,
+    mergeFacts?: { mergeable?: string; headSha?: string }) => {
     const ledger: Row[] = [];
     const childRows: Row[] = [];
     let inProcess = 0;
@@ -264,7 +268,8 @@ test("W1-T15111 criterion 3: the hosted conflicted path records its owned-confli
       spawnFix: async ({ envelope }) => {
         envelopes++;
         const settled = sweep.runFixDispatchChild({ envelope }, {
-          readLivePr: async () => ({ state: "OPEN", headSha: HEAD }),
+          readLivePr: async () => ({ state: "OPEN", headSha: liveHead }),
+          ...(mergeFacts === undefined ? {} : { readMergeFacts: async () => mergeFacts }),
           readTask: () => ({ found: false }), hold: () => undefined, claimFixAdmission: () => ({ admitted: true }),
           dispatcher: () => ({ dispatchFix: async (_pr, _evidence, _phase, control) => childDispatch(control!) as never }),
           log: (step, extra) => { childRows.push({ step, ...extra }); },
@@ -317,4 +322,9 @@ test("W1-T15111 criterion 3: the hosted conflicted path records its owned-confli
 
   const moved = await pass((control) => { control.onHeadMovedDeferred?.(); return false; });
   assert.equal(moved.childRounds.length, 1, "a moved-head deferral is recorded, as in process");
+
+  const adoptedThenDeclined = await pass(() => ({ claimDeclined: true }), MOVED,
+    { mergeable: "CONFLICTING", headSha: MOVED });
+  assert.deepEqual(adoptedThenDeclined.childRounds.map((row) => row.head_sha), [MOVED],
+    "the hosted child adopts the conflicting SHA and records it even when branch claim declines");
 });

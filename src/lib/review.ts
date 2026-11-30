@@ -24,7 +24,7 @@ export { publicTaskHoldDescription, taskHoldReading, taskHoldRefusal, type TaskH
 import { classifyFailure } from "./classify.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { sameHost } from "./host-identity.js";
-import { isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic, type IsHolderStaleOpts } from "./fs-race-safe.js";
+import { defaultGetProcessStartTime, isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { observeProofFileInside, type ProofFileObservation } from "./proof-file-read.js";
 import { appendLedger } from "./ledger.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
@@ -13346,7 +13346,7 @@ export function reviewHeadHoldDir(ledgerPath: string): string {
 }
 
 /** W1-T15111: one hold record as written. `pid`/`host`/`startedAt` are the holder identity {@link isHolderStale} judges. */
-export interface ReviewHeadHoldRecord { pid: number; host: string; startedAt: string; pr_url: string; head_sha: string; run_id?: string }
+export interface ReviewHeadHoldRecord { pid: number; host: string; startedAt: string; process_start_ms: number; pr_url: string; head_sha: string; run_id?: string }
 
 const reviewHeadHoldKey = (prUrl: string, headSha: string): string => `${prUrl}\u0000${headSha}`;
 const reviewHeadHoldFile = (prUrl: string, headSha: string, pid: number): string =>
@@ -13398,10 +13398,14 @@ export function anchorReviewHeadHold(prUrl: string, headSha: string, ledgerPath:
   identity: Pick<ReviewHeadHoldRecord, "pid" | "startedAt"> = { pid: process.pid, startedAt: systemClock.iso() }, runId?: string): boolean {
   const held = reviewHeadHolds.get(reviewHeadHoldKey(prUrl, headSha));
   if (held === undefined || held.count === 0) return false;
+  const processStart = defaultGetProcessStartTime(identity.pid);
+  // A wall-clock timestamp rounded to milliseconds cannot distinguish a rapidly reused pid. Without the
+  // holder's OS process-start identity, this record cannot prove positive liveness.
+  if (processStart === null) return false;
   const dir = reviewHeadHoldDir(ledgerPath);
   const path = join(dir, reviewHeadHoldFile(prUrl, headSha, identity.pid));
   if (held.anchored.has(path) && existsSync(path)) return true;
-  const record: ReviewHeadHoldRecord = { pid: identity.pid, host: hostname(), startedAt: identity.startedAt, pr_url: prUrl, head_sha: headSha,
+  const record: ReviewHeadHoldRecord = { pid: identity.pid, host: hostname(), startedAt: identity.startedAt, process_start_ms: processStart, pr_url: prUrl, head_sha: headSha,
     ...(runId === undefined ? {} : { run_id: runId }) };
   mkdirSync(dir, { recursive: true });
   writeAtomic(path, JSON.stringify(record));
@@ -13415,6 +13419,8 @@ export interface LiveReviewHeadHoldersOpts extends Partial<IsHolderStaleOpts> {
   /** Injected directory listing (tests); defaults to the real one. */
   readDir?: (dir: string) => string[];
   readFile?: (path: string) => string;
+  /** Exact process identity probe; unlike the general stale-lock adapter, no time tolerance is allowed here. */
+  getProcessStartTime?: IsHolderStaleOpts["getProcessStartTime"];
   /** Process-state probe; Linux zombies have exited even while their parent has not reaped them. */
   isPidZombie?: (pid: number) => boolean;
 }
@@ -13455,7 +13461,10 @@ export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts:
     }
     if (record.head_sha !== headSha || typeof record.pr_url !== "string" || (opts.prUrl !== undefined && record.pr_url !== opts.prUrl)) continue;
     if (typeof record.pid !== "number" || typeof record.host !== "string" || typeof record.startedAt !== "string") continue;
+    if (typeof record.process_start_ms !== "number" || !Number.isFinite(record.process_start_ms)) continue;
     if (!sameHost(record.host, myHost)) continue;
+    const processStart = (opts.getProcessStartTime ?? defaultGetProcessStartTime)(record.pid);
+    if (processStart === null || processStart !== record.process_start_ms) continue;
     const holder = { pid: record.pid, host: record.host, startedAt: record.startedAt };
     if ((opts.isPidZombie ?? defaultIsPidZombie)(record.pid) || isHolderStale(holder, { ...opts, isPidAlive: opts.isPidAlive ?? defaultIsPidAlive })) continue;
     out.push(record as ReviewHeadHoldRecord);

@@ -5138,6 +5138,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             return false;
           }
           log("sweep.fix.head_adopted", heads);
+          control?.onHeadAdopted?.(moved.adopted.headSha);
           return await dispatchFix(moved.adopted, moved.evidence, onPhase, control);
         }
         if (adoptedMovedFixHeads.has(pr) || childAdoptedFixHeads.has(pr)) {
@@ -12975,19 +12976,21 @@ export const OWNED_CONFLICT_ROUND_STEP = "sweep.owned_conflict.round";
  *  deferral answers `false` too, and says so through onHeadMovedDeferred as it writes its sweep.fix.head_moved_deferred
  *  row. Shared by the in-process round and the hosted fix child, so the two cannot drift. */
 export async function dispatchRecordingOwnedRound<T>(
-  dispatch: (recording: Pick<DetachedFixControl, "onBranchClaim" | "onHeadMovedDeferred">) => T | Promise<T>,
+  dispatch: (recording: Pick<DetachedFixControl, "onBranchClaim" | "onHeadMovedDeferred" | "onHeadAdopted">) => T | Promise<T>,
   recordRound: (claimedHeadSha?: string) => void,
 ): Promise<T> {
   let recorded = false;
+  let adoptedHeadSha: string | undefined;
   const record = (claimedHeadSha?: string): void => {
     if (recorded) return;
     recorded = true;
-    recordRound(claimedHeadSha);
+    recordRound(claimedHeadSha ?? adoptedHeadSha);
   };
   let headMoved = false;
   let outcome: T;
   try {
-    outcome = await dispatch({ onBranchClaim: record, onHeadMovedDeferred: () => { headMoved = true; } });
+    outcome = await dispatch({ onBranchClaim: record, onHeadAdopted: (headSha) => { adoptedHeadSha = headSha; },
+      onHeadMovedDeferred: () => { headMoved = true; } });
   } catch (error) {
     record();
     throw error;
@@ -22447,6 +22450,8 @@ export type DetachedFixPhase = "admission" | "worker" | "ci-wait";
 export type DetachedFixPhaseObserver = (phase: DetachedFixPhase, wait?: { sinceMs: number; attempts: number }) => void;
 export interface DetachedFixControl {
   signal: AbortSignal; admissionSinceMs?: number; handOffCiWait?: true; onBranchClaim?: (headSha?: string) => void;
+  /** The live PR head was adopted before branch claim; owned rounds retain it if claim declines. */
+  onHeadAdopted?: (headSha: string) => void;
   /** W1-T15005: told when the dispatch defers on a moved head, the one other `false` answer beside a review yield. */
   onHeadMovedDeferred?: () => void;
 }
@@ -23385,7 +23390,9 @@ async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefi
     refuseOnHold("before the fix dispatch");
     // W1-T15111: an owned-conflict round hosted here records its worker round as the in-process round does.
     const ownedRound = envelope.evidence.ownedConflictRound;
-    const dispatch = (recording: Pick<DetachedFixControl, "onBranchClaim" | "onHeadMovedDeferred"> = {}) => effects.dispatchFix(
+    const dispatch = (recording: Pick<DetachedFixControl, "onBranchClaim" | "onHeadMovedDeferred" | "onHeadAdopted"> = {}) => {
+      if (rechecked.adopted !== undefined) recording.onHeadAdopted?.(envelope.pr.headSha);
+      return effects.dispatchFix(
       envelope.pr, { ...envelope.evidence, ...(envelope.dedupeKey === undefined ? {} : { codeqlDedupeKey: envelope.dedupeKey }),
         ...(effects.fixProgressJudge === undefined ? {} : { progressJudge: effects.fixProgressJudge }) },
       (phase) => {
@@ -23401,6 +23408,7 @@ async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefi
       },
       { signal: new AbortController().signal, admissionSinceMs: envelope.admissionSinceMs, handOffCiWait: true, ...recording },
     );
+    };
     const outcome = ownedRound === undefined ? await dispatch()
       : await dispatchRecordingOwnedRound(dispatch, (claimedHeadSha) => deps.log(OWNED_CONFLICT_ROUND_STEP,
         { ...ownedRound, ...(claimedHeadSha === undefined ? {} : { head_sha: claimedHeadSha }) }));
