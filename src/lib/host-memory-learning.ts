@@ -1105,11 +1105,16 @@ export function adoptLearnedReservation(
 export function withSyncChildReservation<T>(
   workerClass: WorkerClass,
   run: () => T,
-  deps: LearnedReservationOptions & { enabled?: () => boolean; root?: string; bindSelf?: boolean } = {},
+  deps: LearnedReservationOptions & { enabled?: () => boolean; root?: string; bindSelf?: boolean;
+    /** W1-T15396: told of the reservation once it is open (and bound); a throw here is swallowed, never the run's. */
+    onOpened?: (reservation: LearnedReservation) => void } = {},
 ): T {
   const enabled = (deps.enabled ?? daemonOwnedProcess)();
   const reservation = enabled ? openLearnedReservation({ workerClass, ...(deps.root ? { root: deps.root } : {}) }, deps) : undefined;
   if (deps.bindSelf) reservation?.bindRoot(process.pid);
+  if (reservation && deps.onOpened) {
+    try { deps.onOpened(reservation); } catch { /* An observer of the reservation never stops the work it reserves for. */ }
+  }
   try {
     return run();
   } finally {
