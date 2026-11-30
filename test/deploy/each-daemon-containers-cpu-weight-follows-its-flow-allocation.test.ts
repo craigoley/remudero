@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
+import { fixedClock } from "#src/lib/clock.js";
+import { computeFlowAllocation } from "#src/lib/flow-allocation.js";
+import { publishFlowSnapshot } from "#src/lib/flow-snapshot.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -19,7 +22,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd") {
   const bin = join(dir, "bin");
   const cg = join(dir, "cg");
   const refuseIncrease = join(dir, "refuse-cpu-increase");
-  const roots = { [CORE]: join(dir, "core"), [CONSOLE]: join(dir, "console") };
+  const roots = { [CORE]: join(dir, "rmd-state2"), [CONSOLE]: join(dir, "remudero-console-state") };
   const ledger = join(roots[CORE], "state", "ledger.ndjson");
   mkdirSync(bin);
   for (const root of Object.values(roots)) mkdirSync(join(root, "state"), { recursive: true });
@@ -51,18 +54,33 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd") {
     "instances:", "  core:", "    primary: true", `    container_name: ${CORE}`, `    state_dir: ${roots[CORE]}`,
     "  console:", `    container_name: ${CONSOLE}`, `    state_dir: ${roots[CONSOLE]}`, "",
   ].join("\n"));
-  const at = Date.now() - 5_000;
-  function allocation(mode: "enforce" | "shadow", consoleLanes = 1, ageMs = 0) {
+  async function allocation(mode: "enforce" | "shadow", consoleLanes = 1, ageMs = 0, cycleMs = 0) {
+    const now = Date.now();
+    const snapshots = [[CORE, 6], [CONSOLE, consoleLanes]].map(([container, count]) => {
+      const stateRoot = roots[container as keyof typeof roots];
+      const instance = basename(stateRoot);
+      const board = Array.from({ length: count as number }, (_, index) => ({
+        prUrl: `https://github.com/example/${container}/pull/${index + 1}`,
+        checksState: "green" as const, reviewState: "pending" as const, owner: "fleet" as const,
+      }));
+      const snapshot = publishFlowSnapshot(board, [], join(stateRoot, "state", "ledger.ndjson"), {
+        instance: () => ({ name: instance, hostUnique: true }), clock: fixedClock(now),
+        location: () => ({ dir: join(dir, "published-snapshots"), scope: "local" }),
+      });
+      assert.ok(snapshot, `production publisher wrote ${instance}'s flow snapshot`);
+      return { snapshot, passIntervalMs: 60_000, inFlight: null };
+    });
+    const computed = computeFlowAllocation({ snapshots, now, hostWorkerBudget: 7, wipLimit: 10, mode });
+    const allocated = Object.fromEntries(computed.instances.map(row => [row.instance,
+      Object.values(row.shares).reduce((sum, lanes) => sum + lanes, 0)]));
+    assert.deepEqual(allocated, { "remudero-console-state": consoleLanes, "rmd-state2": consoleLanes === 0 ? 7 : 6 },
+      "the production allocator names instances by the state mount basename");
     const run = { run_id: "DAEMON-fixture", task_id: "DAEMON", lane: "daemon" };
-    const row = {
-      ...run, ts: new Date(at - ageMs).toISOString(), step: "flow.allocation", mode, host_worker_budget: 8,
-      instances: [
-        { instance: "core", shares: { build: 3, review: 2, fix: 1 } },
-        { instance: "console", shares: { build: 0, review: consoleLanes, fix: 0 } },
-      ],
-    };
-    const tick = { ...run, ts: new Date(at - ageMs - 10).toISOString(), step: "daemon.tick", poll_interval_ms: 60_000 };
-    appendFileSync(ledger, [tick, row].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    const ts = new Date(now - ageMs).toISOString();
+    const row = { ...run, ...computed, ts, step: "flow.allocation" };
+    const tick = { ...run, ts, step: "daemon.tick", poll_interval_ms: 60_000 };
+    const cycle = cycleMs > 0 ? { ...run, ts: new Date(now).toISOString(), step: "daemon.cycle_phases", total_ms: cycleMs } : undefined;
+    appendFileSync(ledger, [tick, row, ...(cycle ? [cycle] : [])].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
   }
   function weights() {
     return Object.fromEntries(fleet.map(({ name }) => [name, Number(readFileSync(join(scopes[name]!, "cpu.weight"), "utf8"))]));
@@ -94,10 +112,10 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd") {
   return { allocation, ledger, refuseIncrease, seedUnequalWeights, tick, weights };
 }
 
-test("W1-T15013 criterion 1: six lanes get six times the weight of one, rounded within the daemon budget", (t) => {
+test("W1-T15013 criterion 1: six lanes get six times the weight of one, rounded within the daemon budget", async (t) => {
   for (const driver of ["systemd", "cgroupfs"] as const) {
     const h = host(t, driver);
-    h.allocation("enforce");
+    await h.allocation("enforce");
     appendFileSync(h.ledger, JSON.stringify({ step: "unrelated", detail: "x".repeat(70_000) }) + "\n");
     const record = h.tick(CONSOLE);
     const actual = h.weights();
@@ -106,12 +124,14 @@ test("W1-T15013 criterion 1: six lanes get six times the weight of one, rounded 
     assert.deepEqual(record.weights, actual);
     assert.deepEqual(record.applied_weights, { [CORE]: 101, [CONSOLE]: 17 });
 
-    h.allocation("enforce", 0);
-    assert.deepEqual(h.tick().weights, PROPORTIONAL, "an idle daemon keeps a lane's share");
+    await h.allocation("enforce", 0);
+    const idle = h.tick().weights;
+    assert.equal(idle[CORE]! + idle[CONSOLE]!, EQUAL[CORE] + EQUAL[CONSOLE]);
+    assert.ok(idle[CORE]! > idle[CONSOLE]! && idle[CONSOLE]! > 0, "the lane floor keeps an idle daemon from starvation");
   }
 });
 
-test("W1-T15013 criterion 2: absent, stale or shadow allocations heal both daemons to the launch weights", (t) => {
+test("W1-T15013 criterion 2: absent, stale or shadow allocations heal both daemons to the launch weights", async (t) => {
   const h = host(t);
   const assertEqual = () => {
     const record = h.tick();
@@ -119,28 +139,35 @@ test("W1-T15013 criterion 2: absent, stale or shadow allocations heal both daemo
     assert.deepEqual(record.weights, EQUAL);
     assert.deepEqual(record.applied_weights, { [CORE]: 59, [CONSOLE]: 59 });
   };
-  const enforce = () => {
-    h.allocation("enforce");
+  const enforce = async () => {
+    await h.allocation("enforce");
     h.tick();
     assert.deepEqual(h.weights(), PROPORTIONAL);
   };
   h.seedUnequalWeights();
   assertEqual();
-  enforce();
-  h.allocation("shadow");
+  await enforce();
+  await h.allocation("shadow");
   assertEqual();
-  enforce();
-  h.allocation("enforce", 1, 121_000);
+  await enforce();
+  await h.allocation("enforce", 1, 121_000);
   assertEqual();
-  enforce();
+  await enforce();
   rmSync(h.ledger);
   assertEqual();
 });
 
-test("a failed CPU weight readback restores the weight already given back and leaves the record alone", (t) => {
+test("the allocation writer's measured daemon cycle extends freshness beyond its poll interval", async (t) => {
+  const h = host(t);
+  await h.allocation("enforce", 1, 5 * 60_000, 3 * 60_000);
+  assert.deepEqual(h.tick().weights, PROPORTIONAL,
+    "a five-minute-old allocation remains fresh when the writer's measured cycle is three minutes");
+});
+
+test("a failed CPU weight readback restores the weight already given back and leaves the record alone", async (t) => {
   const h = host(t);
   const previous = h.tick();
-  h.allocation("enforce");
+  await h.allocation("enforce");
   writeFileSync(h.refuseIncrease, "");
   assert.deepEqual(h.tick(), previous);
   assert.deepEqual(h.weights(), EQUAL);

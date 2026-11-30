@@ -282,7 +282,11 @@ mht_json_escape() { printf '%s' "$1" | tr -d '"\\' | tr '\n\t' '  '; }
 mht_cpu_instance() {
   local name="$1" registry="$2" dir instance=""
   if dir="$(RMD_MEMORY_HIGH_TUNED_DIR="" resource_policy_instance_state_dir "${name}")"; then
-    instance="$(rmd_launch_instance_name --registry "${registry}" --container "${name}" --state-dir "${dir%/state}")"
+    # flow snapshots use defaultInstance(), whose host-side mount root basename is the
+    # allocation key. The registry key (for example, "core") is not that instance name.
+    dir="${dir%/state}"
+    dir="${dir%/}"
+    instance="${dir##*/}"
   fi
   case "${instance}:${name}" in
     :remudero-daemon) instance=core ;;
@@ -316,9 +320,10 @@ def newest_lines(source):
 
 def enforced_lanes():
     allocation = None
+    cycle_ms = 0
     with open(ledger, "rb") as source:
         for line in newest_lines(source):
-            if b'"flow.allocation"' not in line and b'"daemon.tick"' not in line:
+            if b'"flow.allocation"' not in line and b'"daemon.tick"' not in line and b'"daemon.cycle_phases"' not in line:
                 continue
             row = json.loads(line)
             if not isinstance(row, dict):
@@ -327,11 +332,16 @@ def enforced_lanes():
                 if row.get("mode") != "enforce" or not row.get("run_id"):
                     return {}
                 allocation = row
+            elif allocation is None and row.get("step") == "daemon.cycle_phases":
+                observed = row.get("total_ms")
+                if type(observed) is int and observed > 0:
+                    cycle_ms = observed
             elif allocation and row.get("step") == "daemon.tick" and row.get("run_id") == allocation["run_id"]:
                 at = datetime.fromisoformat(allocation["ts"].replace("Z", "+00:00"))
                 interval = row.get("poll_interval_ms")
                 age_ms = (time.time() - at.timestamp()) * 1000
-                if type(interval) is not int or interval <= 0 or not 0 <= age_ms <= 2 * interval:
+                freshness_ms = max(2 * interval, 2 * cycle_ms) if type(interval) is int and interval > 0 else 0
+                if freshness_ms <= 0 or not 0 <= age_ms <= freshness_ms:
                     return {}
                 lanes = {}
                 for entry in allocation["instances"]:
