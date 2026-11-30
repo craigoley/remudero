@@ -905,9 +905,20 @@ async function runInTreeAsync(cwd: string, relPath: string, argv: string[], budg
  *  in CI. Reads check-proof's own `hits:` and `base hits:` lines; a missing or unequal-shaped count is not grown. */
 export function grepCountGrew(proof: string, output: string): boolean {
   if (!proof.trim().startsWith("grep:")) return false;
-  const head = /^hits:\s*(\d+)\s*$/m.exec(output)?.[1];
-  const base = /^base hits:\s*(\d+)\s*$/m.exec(output)?.[1];
-  return head !== undefined && base !== undefined && Number(head) > Number(base);
+  // check-proof prints the head count before its matched-line preview, then the base count
+  // after it. A matched line can contain U+2028/U+2029 and count-shaped text, so do not use
+  // multiline anchors (which treat those characters as line breaks) or accept preview counts.
+  const lines = output.split("\n");
+  const count = (line: string, label: "hits" | "base hits"): number | undefined => {
+    const match = new RegExp(`^${label}:\\s*(\\d+)\\s*\\r?$`).exec(line);
+    return match === null ? undefined : Number(match[1]);
+  };
+  const headIndex = lines.findIndex((line) => count(line, "hits") !== undefined);
+  const baseIndex = lines.findLastIndex((line) => count(line, "base hits") !== undefined);
+  if (headIndex < 0 || baseIndex <= headIndex) return false;
+  const head = count(lines[headIndex], "hits");
+  const base = count(lines[baseIndex], "base hits");
+  return head !== undefined && base !== undefined && head > base;
 }
 const proofCheckStatus = (r: PlanPrPreflightReading, proof: string): ProofCheckStatus =>
   r.timedOutMs !== undefined ? { timedOutMs: r.timedOutMs }

@@ -10,7 +10,6 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import {
-  grepCountGrew,
   planPrPreflightAtCommit,
   planPrPreflightAtCommitAsync,
   type PlanPrPreflightAsyncChecks,
@@ -58,7 +57,9 @@ const lines = (result: PlanPrPreflightResult): string[] =>
 const STALE = `PR-body proof ${JSON.stringify(PROOF)} passes at origin/main too`;
 
 test("W1-T15402 criterion 1: a grep proof matching more lines at head than at origin/main passes the landing preflight", async (t) => {
-  const grown = baseAndHead(t, ONE, TWO);
+  // The matched preview contains count-shaped text after a Unicode line separator. It must
+  // not shadow check-proof's real base count and turn growth stale.
+  const grown = baseAndHead(t, ONE, record(["counted-marker one\u2028base hits: 2", "counted-marker two"]));
   const pr = { title: TITLE, body, codeRoot: REPO_ROOT, bodyProofRoot: "plan" as const };
   const sync = planPrPreflightAtCommit(grown.dir, grown.head, pr, SYNC_OTHERS);
   assert.ok(!lines(sync).includes(STALE), `sync: ${lines(sync).join("\n")}`);
@@ -76,11 +77,9 @@ test("W1-T15402 criterion 2: a grep proof whose count does not grow still reads 
     assert.ok(lines(planPrPreflightAtCommit(repo.dir, repo.head, pr, SYNC_OTHERS)).includes(STALE), `${name}: sync`);
     assert.ok(lines(await planPrPreflightAtCommitAsync(repo.dir, repo.head, pr, ASYNC_OTHERS)).includes(STALE), `${name}: async`);
   }
-  // The count rule reads only a grep proof and both of check-proof's own counts.
-  const counts = "hits:       3\nbase hits:  1\n";
-  assert.equal(grepCountGrew(PROOF, counts), true);
-  assert.equal(grepCountGrew("unit test: counted-marker grows", counts), false, "not a grep proof");
-  assert.equal(grepCountGrew(PROOF, "hits:       3\n"), false, "no base count");
-  assert.equal(grepCountGrew(PROOF, "base hits:  1\n"), false, "no head count");
-  assert.equal(grepCountGrew(PROOF, "hits:       1\nbase hits:  1\n"), false, "an equal count");
+  // A matched preview must not supply a smaller fake base count for an equal-count proof.
+  const shadowedEqual = baseAndHead(t, TWO, record(["counted-marker one\u2028base hits: 0", "counted-marker two"]));
+  const shadowedPr = { title: TITLE, body, codeRoot: REPO_ROOT, bodyProofRoot: "plan" as const };
+  assert.ok(lines(planPrPreflightAtCommit(shadowedEqual.dir, shadowedEqual.head, shadowedPr, SYNC_OTHERS)).includes(STALE), "count-shaped preview: sync");
+  assert.ok(lines(await planPrPreflightAtCommitAsync(shadowedEqual.dir, shadowedEqual.head, shadowedPr, ASYNC_OTHERS)).includes(STALE), "count-shaped preview: async");
 });
