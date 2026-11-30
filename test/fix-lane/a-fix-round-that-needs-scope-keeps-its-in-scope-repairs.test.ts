@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import { buildFixProgressInput } from "#src/lib/fix-progress-judge.js";
+import type { MergedTypecheckPorts } from "#src/lib/merge-probe.js";
 import { isUngrantableInstrumentPath } from "#src/lib/proof-amendment.js";
 import { COMMAND_REGISTRY, REGENERABLE_ARTIFACT_GENERATORS } from "#src/lib/sweep.js";
 import type { WorkerResult } from "#src/lib/worker.js";
@@ -57,8 +58,10 @@ async function fixScope(requested: string, edits: Record<string, string>, fault?
   } satisfies Run["initialReview"];
   const task = { id: taskId, title: "repair declared surface", files: [declared, registry], catalog: "ops" as const };
   const writeAmendment = () => assert.fail("the scope amendment should be refused before a write");
-  const result = await runFixRung({
+  const options: Run & { partialRepairTypecheck: MergedTypecheckPorts } = {
     taskId, runId: "partial-scope-fixture", task,
+    // W1-T14818: these fixtures are about scope, so the partial tree's typecheck passes.
+    partialRepairTypecheck: { typecheck: async () => ({ status: 0, output: "", timedOut: false }) },
     prUrl: "https://github.com/acme/remudero/pull/7", branch, worktreePath: repo.dir, initialSessionId: "initial",
     mount, settingsFile: join(repo.dir, "settings.json"), config: { root: repo.dir, workerProviders: { harnessCommitsFix: true } } as Config,
     budgetUsd: 10, strikeCap: 2, initialReview: review, guardRoundHead: true,
@@ -100,7 +103,8 @@ async function fixScope(requested: string, edits: Record<string, string>, fault?
       log: (step, fields) => { rows.push({ step, task_id: taskId, pr_number: 7, ...fields }); },
       say: () => {}, account: (worker) => worker,
     },
-  });
+  };
+  const result = await runFixRung(options);
   return { repo, remote, start, head: remoteHead(), pushes, rows, issues, result };
 }
 
