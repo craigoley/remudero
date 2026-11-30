@@ -18,7 +18,7 @@
 // (2) is what still holds when (1) is wrong, which is why it is not folded into it.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -26,6 +26,7 @@ import { acquireDrainLock } from "../src/lib/drain-lock.js";
 import { mergeDraftCaches, type DraftAttemptCache, type DraftCache, type DraftedCandidate } from "../src/lib/inbox.js";
 import { buildInboxDraftHook } from "../src/run-task.js";
 import type { Config } from "../src/lib/config.js";
+import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 
 const cand = (id: string): DraftedCandidate => ({
   proposalId: id,
@@ -153,4 +154,90 @@ test("the batch's write MERGES onto disk end to end, so a concurrent commit surv
   const drafts = JSON.parse(readFileSync(draftsPath, "utf8"));
   assert.ok(drafts.OTHER, "the concurrent writer's entry must survive — losing it is the $123.30 defect");
   assert.ok(drafts.P1, "and this batch's own result must land");
+});
+
+// 2026-11-28: the draft rung's orphan prune met a busy proposal registry lock at 16:17:35Z and threw
+// "proposal registry deadline: timed out after 2000ms" to the rung's outer catch, so the whole pass drafted
+// nothing. The prune is housekeeping: a busy lock now leaves it to the next pass, and the batch still runs.
+// It lives here, not in a file of its own, so the suite adds no new importer of src/run-task.ts.
+test("a busy registry lock defers the orphan prune and the draft batch still runs", async () => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}prune-busy-`));
+  const state = join(root, "state");
+  mkdirSync(state, { recursive: true });
+  const registryPath = join(state, "inbox-proposals.json");
+  const draftsPath = join(state, "inbox-drafts.json");
+  writeFileSync(registryPath, JSON.stringify({ proposals: [{ id: "LIVE", summary: "needs a draft", evidenceAnchors: [] }] }));
+  writeFileSync(draftsPath, JSON.stringify({ GONE: cand("GONE") }, null, 2));
+  // A live holder: this very process, started before the lock was taken, so the lock is never reclaimed as stale.
+  const lockPath = `${registryPath}.lock`;
+  writeFileSync(lockPath, JSON.stringify({ pid: process.pid, host: hostname(), startedAt: new Date().toISOString() }));
+  try {
+    const logs: Array<{ step: string; extra: Record<string, unknown> }> = [];
+    const batches: string[][] = [];
+    const hook = buildInboxDraftHook("o", "r", { root } as Config, "RUN-1", (step, extra = {}) => void logs.push({ step, extra }),
+      async (due) => { batches.push(due.map((p) => p.id)); return []; });
+    await hook();
+    assert.equal(logs.find((l) => l.step === "inbox.draft_rung.error"), undefined, "a busy prune lock does not end the rung");
+    const deferred = logs.find((l) => l.step === "inbox.drafts_prune_deferred");
+    assert.equal(deferred?.extra.outcome, "deadline", "the deferral is ledgered with the lock's outcome");
+    assert.deepEqual(batches, [["LIVE"]], "the due proposal is still drafted on the same pass");
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(draftsPath, "utf8"))), ["GONE"], "the orphan waits for the next pass");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ── (3) a busy registry lock around the batch ────────────────────────────────────────────────
+// 2026-11-29: both outcome commits waited 2 s synchronously for the proposal registry lock, so a busy lock either
+// ended the rung before it drafted (the outbox flush) or dropped a paid batch's outcomes after it ran (the commit).
+
+/** A registry lock held by this live process, so it is never reclaimed as stale. */
+function holdRegistryLock(root: string): string {
+  const lockPath = join(root, "state", "inbox-proposals.json.lock");
+  writeFileSync(lockPath, JSON.stringify({ pid: process.pid, host: hostname(), startedAt: new Date().toISOString() }));
+  return lockPath;
+}
+
+test("a busy registry lock defers the outbox flush and the batch still drafts", async () => {
+  const root = seedRoot(["P1"]);
+  const outboxPath = join(root, "state", "inbox-draft-completions.json");
+  writeFileSync(outboxPath, JSON.stringify({ PENDING: { adopted: false } }));
+  const lockPath = holdRegistryLock(root);
+  try {
+    const logs: Array<{ step: string; extra: Record<string, unknown> }> = [];
+    const batches: string[][] = [];
+    const hook = buildInboxDraftHook("o", "r", { root } as Config, "RUN-1", (step, extra = {}) => void logs.push({ step, extra }),
+      async (due) => {
+        batches.push(due.map((p) => p.id));
+        rmSync(lockPath, { force: true });
+        writeFileSync(outboxPath, "{}"); // the next pass's flush, already done, so the commit has nothing pending
+        return [];
+      });
+    await hook();
+    assert.equal(logs.find((l) => l.step === "inbox.draft_rung.error"), undefined, `a busy flush lock does not end the rung: ${JSON.stringify(logs.find((l) => l.step === "inbox.draft_rung.error"))}`);
+    assert.equal(logs.find((l) => l.step === "inbox.draft_outbox_flush_deferred")?.extra.outcome, "deadline",
+      "the deferral is ledgered with the lock's outcome");
+    assert.deepEqual(batches, [["P1"]], "the due proposal is still drafted on the same pass");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the post-batch commit outwaits a registry lock held past 2 s, so the batch's drafts land", async () => {
+  const root = seedRoot(["P1"]);
+  const draftsPath = join(root, "state", "inbox-drafts.json");
+  try {
+    const logs: Array<{ step: string; extra: Record<string, unknown> }> = [];
+    const hook = buildInboxDraftHook("o", "r", { root } as Config, "RUN-1", (step, extra = {}) => void logs.push({ step, extra }),
+      async (due) => {
+        const lockPath = holdRegistryLock(root);
+        setTimeout(() => rmSync(lockPath, { force: true }), 2_500); // released only while the commit waits
+        return due.map((p) => ({ proposalId: p.id, ok: true as const, candidate: cand(p.id) }));
+      });
+    await hook();
+    assert.equal(logs.find((l) => l.step === "inbox.draft_rung.error"), undefined, "the commit does not give up at 2 s");
+    assert.ok(existsSync(draftsPath) && JSON.parse(readFileSync(draftsPath, "utf8")).P1, "the paid draft is committed");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

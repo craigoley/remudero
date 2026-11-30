@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { writeAtomic } from "../../lib/fs-race-safe.js";
 import { loadConfig, type Config } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { settleReaderAgreement } from "../../lib/sweep.js";
@@ -36,7 +38,7 @@ import { readEscalationAnswers } from "../../lib/escalation-answers.js";
 import type { FullPassServe } from "../../lib/read-plane.js";
 import { createLightPassOpenPrList, headReadOrStandDown, LIGHT_PASS_VIEWS_DEADLINE_MS, LIGHT_PASS_VIEWS_FALLBACK_MAX_AGE_MS, mergeAtListHead } from "../../lib/light-pass-open-pr-list.js";
 import { buildBehindMainByPr, buildBehindMainByPrAsync, createDistanceProbeSequence, buildCreditCandidates, buildOpenPrViewsAsync, buildStaleGateWorkflowsByPr, createOpenPrStageReuse, fetchCiFailuresAsync, type TickReadFacts } from "../../lib/tick-read-worker.js";
-import { DEFAULT_SWEEP_POLICY, REVIEW_STATUS_RESTORED_STEP, restorableDeliveredVerdict, buildSweepEffects as buildSweepEffectsFromLib, dispatchFixCatchOutcome, fixRungTaskFor, discriminateReviewReuseAsync, projectMergedTaskCandidates, runSweep, runSweepLightPass, runCreditBackfill, renderSweepSummary, planOnlyRunBranchReceipts, withFullSweepRepairAdmission, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, createFullPreludeTimer, LightPassPreReviewTiming, observeLightPassReviewEligibility, runLightPassReadyRefresh, selectLightPassReadyOverlap, refreshAdmissionWaiters, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, isReviewLaneDisposition, deriveDisposition, lightPassEarlyReviewBatch, type BuildSweepEffectsDeps, type ReviewerCodeAdvance, type SweepDeps, type OpenPrView, type ReviewDispatchMode, type ReviewReuseInputs, type BaseChangedFiles, type Disposition } from "../../lib/sweep.js";
+import { DEFAULT_SWEEP_POLICY, REVIEW_STATUS_RESTORED_STEP, restorableDeliveredVerdict, buildSweepEffects as buildSweepEffectsFromLib, dispatchFixCatchOutcome, fixRungTaskFor, discriminateReviewReuseAsync, projectMergedTaskCandidates, runSweep, runSweepLightPass, runCreditBackfill, renderSweepSummary, planOnlyRunBranchReceipts, withFullSweepRepairAdmission, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, createFullPreludeTimer, type FullPreludeTimer, LightPassPreReviewTiming, observeLightPassReviewEligibility, runLightPassReadyRefresh, selectLightPassReadyOverlap, refreshAdmissionWaiters, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, isReviewLaneDisposition, deriveDisposition, lightPassEarlyReviewBatch, type BuildSweepEffectsDeps, type ReviewerCodeAdvance, type SweepDeps, type OpenPrView, type ReviewDispatchMode, type ReviewReuseInputs, type BaseChangedFiles, type Disposition } from "../../lib/sweep.js";
 import { missingReviewReuseFact, priorPostedReviewRow, reviewLedgerKeyFor, semanticJudgementRefusal, REVIEW_ENGINE_REVISION, REVIEW_CONTEXT, reviewEvidenceStrength, type ProofExecutor, type ReviewVerdict } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
 import { failureRecordingPoster, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
@@ -931,6 +933,24 @@ export function sweepCreditCandidates(
     { creditOverridePath: planCreditOverridePath(checkoutRoot) });
 }
 
+/** 2026-11-29: the least time between two inbox draft batch starts in the daemon's full passes. 11-27 to 11-29 ran
+ *  24 to 29 batches a day, one per slow pass; 50 minutes, at most 28.8 a day, keeps that rate once passes are short. */
+export const INBOX_DRAFT_BATCH_MIN_GAP_MS = 50 * 60_000;
+
+/** The last draft batch start, kept in the state directory so the gap holds across a restart: daemons lived a median
+ *  50.5 minutes (run-task.ts's measured lifetime), so an in-memory start would let nearly every boot start a batch. */
+export const INBOX_DRAFT_BATCH_START_FILE = "inbox-draft-batch-start.json";
+
+/** The stored start, or none when the file is absent, unreadable or names a time after `nowMs`. */
+export function readInboxDraftBatchStartMs(path: string, nowMs: number): number | undefined {
+  try {
+    const startedAtMs = (JSON.parse(readFileSync(path, "utf8")) as { startedAtMs?: unknown }).startedAtMs;
+    return typeof startedAtMs === "number" && Number.isFinite(startedAtMs) && startedAtMs <= nowMs ? startedAtMs : undefined;
+  } catch {
+    return undefined; // deliberate: no readable start is a first boot, so the first full pass may start a batch
+  }
+}
+
 /**
  * The daemon's per-iteration sweep hook (acceptance 4: the SAME runSweep the CLI
  * uses). Best-effort by the DaemonDeps.sweep contract — swallows its own errors so
@@ -1054,6 +1074,12 @@ export function buildSweepHook(
   // W1-T9406: the triage evidence's own slice, held for this daemon's life the same way.
   const escalationTriageEvidence = createEscalationTriageHistoryReader({ slice: ESCALATION_TRIAGE_EVIDENCE_SLICE });
   const draftHook = buildInboxDraftHook(owner, repo, config, runId, log);
+  // 2026-11-29: the draft rung's batch, started at the end of a full pass and not awaited. From 2026-11-24 15:16Z a
+  // backlog of 29-51 due proposals made every pass draft 3 by model call before it settled, about 10 of its 14 minutes.
+  // Batch starts stay paced as the slow passes paced them, so settling sooner does not raise model spend.
+  let draftRunning: Promise<void> | undefined;
+  const draftStartPath = join(config.root, "state", INBOX_DRAFT_BATCH_START_FILE);
+  let draftStartedAtMs = readInboxDraftBatchStartMs(draftStartPath, systemClock.now());
   const planFilingFileCache = createPlanFilingFileCache();
   const reportPlanFilingClassification = createPlanFilingClassificationTelemetry(log);
   // W1-T4476 design (i): loaded ONCE, at daemon-start construction time — the same lifetime as
@@ -1068,6 +1094,8 @@ export function buildSweepHook(
     history: createEscalationTriageHistoryReader({ slice: SWEEP_STAGE_STREAK_SLICE }) });
   return async (continueReviewAdmissions = () => true) => {
     const prelude = createFullPreludeTimer((fields) => log("sweep.full_prelude", fields));
+    // 2026-11-29: the pass's end, from runSweep to the draft rung, timed per rung in one sweep.full_tail row.
+    let tail: FullPreludeTimer | undefined;
     // W1-T13255: a contained stage logs its throw and the pass carries on, exactly as before; what the pass saw of
     // it (threw, completed, or `false` for not run or not fully read) is kept for the watch below.
     const stageOutcomes = new Map<string, SweepStageOutcome>();
@@ -1202,7 +1230,9 @@ export function buildSweepHook(
       // array below is passed to the projection AND to `runCreditBackfill`, never rebuilt.
       const creditCandidates = await prelude.time("credit_candidates", () =>
         tickRead?.creditCandidates ?? sweepCreditCandidates(targetCheckoutRoot ?? repoRoot, owner, repo, plan, ledgerPath, log, boardGithub));
-      await runSweep(
+      tail = createFullPreludeTimer(({ walk_reached, ...fields }) => log("sweep.full_tail", { ...fields, completed: walk_reached }));
+      const timed = tail.time;
+      await timed("run_sweep", () => runSweep(
         projectMergedTaskCandidates(prsForFixRung, creditCandidates),
         withFullSweepRepairAdmission({
           ...effects,
@@ -1235,35 +1265,35 @@ export function buildSweepHook(
           workerAdmissionHold: continueReviewAdmissions.workerAdmissionHold,
         }),
         DEFAULT_SWEEP_POLICY,
-      );
+      ));
       reviewerCodeStale = effects.reviewerCodeStaleThisPass();
       // fb-1784756088300-6a481e: the escalation-lifecycle reconciler rung — closes stale
       // needs-human issues whose referenced task has since resolved, on the daemon's own
       // cadence. The missing third leg of the escalation lifecycle (creation W1-T8, dedup
       // W1-T195, closure here); same level-triggered doctrine as the credit rung below. Its
       // own read failures degrade to [] internally, so it never strands the credit rung.
-      await sweepEscalationReconcile(owner, repo, plan, ledgerPath, runId, log, { github: boardGithub, tickRead });
-      if (!github) await sweepEscalationTriage({ root: targetCheckoutRoot ?? repoRoot, config, owner, repo, ledgerPath, runId },
-        openPrs, log, { runtime: triageRuntime, history: escalationTriageHistory });
+      await timed("escalation_reconcile", () => sweepEscalationReconcile(owner, repo, plan, ledgerPath, runId, log, { github: boardGithub, tickRead }));
+      if (!github) await timed("escalation_triage", () => sweepEscalationTriage({ root: targetCheckoutRoot ?? repoRoot, config, owner, repo, ledgerPath, runId },
+        openPrs, log, { runtime: triageRuntime, history: escalationTriageHistory }));
       // W1-T150: the SAME credit-backfill rung `rmd sweep` runs, on the
       // daemon's own poll cadence — never a second, separately-scheduled loop.
-      await runCreditBackfill(creditCandidates, { ledgerPath, runId, log });
-      sweepPrTerminalRung(boardGithub, ledgerPath, runId, tickRead); // W1-T5318: every closed PR, task or not
+      await timed("credit_backfill", () => runCreditBackfill(creditCandidates, { ledgerPath, runId, log }));
+      await timed("pr_terminal", async () => sweepPrTerminalRung(boardGithub, ledgerPath, runId, tickRead)); // W1-T5318: every closed PR, task or not
       // W1-T175 — the worktree reaper rung, on the daemon's own poll cadence: the hole
       // this closes is specifically an IDLE fleet (no run dispatched, so pruneStaleRuns'
       // run-start trigger never fires) leaving crashed-run debris to grow unbounded. Own
       // try/catch, folded into runWorktreeReapRung (distinct from the shared "sweep.error"
       // below) so a reap hiccup never masks — or is masked by — the rungs above it.
-      runWorktreeReapRung(config, log, { configLockRepoDir: join(config.root, "repos", repo) });
+      await timed("worktree_reap", async () => runWorktreeReapRung(config, log, { configLockRepoDir: join(config.root, "repos", repo) }));
       // W1-T448 successor: remote branch cleanup is a FULL-sweep rung. The cheap branch-set
       // fingerprint runs each tick; the REST classifier/pruner is bounded by its cadence decision.
       // Existing direct/test callers predate the resolved target-checkout seam and must remain
       // offline. The real daemon always supplies it from targetCheckoutRoot above.
       if (targetCheckoutRoot) {
-        await runAutomaticBranchReapRung(owner, repo, config, ledgerPath, runId, log, branchReapState, {
+        await timed("branch_reap", () => runAutomaticBranchReapRung(owner, repo, config, ledgerPath, runId, log, branchReapState, {
           root: targetCheckoutRoot,
           plan: () => plan, // W1-T6590: this tick's parse of the target checkout's plan
-        });
+        }));
         // W1-T4476 design (i)/(iii): persist the cadence fields AND the merged-head cache
         // `runAutomaticBranchReapRung` just mutated in place, so the NEXT daemon boot loads
         // exactly what this one left off with instead of starting every restart cold.
@@ -1272,32 +1302,49 @@ export function buildSweepHook(
       // W1-T320 — the tmp-dir backstop's PER-POLL rung (design clause ii): rides this SAME
       // composite so it re-fires on a long-running healthy daemon, not only at boot. Own
       // try/catch (folded into runTmpSweepRung), same discipline as the reap rung above.
-      runTmpSweepRung(log, tmpMaxAgeMs !== undefined ? { maxAgeMs: tmpMaxAgeMs } : {});
+      await timed("tmp_sweep", async () => runTmpSweepRung(log, tmpMaxAgeMs !== undefined ? { maxAgeMs: tmpMaxAgeMs } : {}));
       // W1-T942 — the worker-tail retention rung: ages out `state/runs/*.tail` files past
       // WORKER_TAIL_RETENTION_MS. Rides this SAME per-poll cadence, own try/catch inside.
-      runWorkerTailSweepRung(config, log);
+      await timed("worker_tail_sweep", async () => runWorkerTailSweepRung(config, log));
       // The in-flight lock sweep's PER-POLL rung — same argument as the tmp rung immediately
       // above (boot-only never re-fires on a healthy long-lived daemon), and now load-bearing
       // for `deriveStatus`'s lock-based liveness disjunct. Own try/catch inside the rung.
-      runInflightLockSweepRung(config, log);
+      await timed("inflight_lock_sweep", async () => runInflightLockSweepRung(config, log));
       // W1-T943 — the worker-stall detector's PER-POLL rung: judges every LIVE in-flight run's
       // newest `worker.state` row against the policy `workerStall` threshold and escalates a
       // quiet one through §4 (never kills/signals it — see runWorkerStallDetectorRung's own
       // doc). Own try/catch inside the rung.
-      runWorkerStallDetectorRung(owner, repo, config, ledgerPath, runId, workerStallMs ?? DEFAULT_WORKER_STALL_MS, log);
+      await timed("worker_stall_detector", async () => runWorkerStallDetectorRung(owner, repo, config, ledgerPath, runId, workerStallMs ?? DEFAULT_WORKER_STALL_MS, log));
       // W1-T2575 — the mount-headroom sweep's missing recommendation leg: turns
       // scripts/mount-headroom-sweep.mjs's measured (type, risk, class) cells into ratifiable
       // inbox proposals (or, far more often, a named refusal) via `recommendMounts`. Own
       // try/catch inside the rung; never mutates `.remudero/mounts.yaml` itself.
-      await runMountRecommenderRung(config, runId, log);
+      await timed("mount_recommender", () => runMountRecommenderRung(config, runId, log));
     } catch (e) {
       log("sweep.error", { error: String((e as Error)?.message ?? e) });
     }
     prelude.write(false);
     // W1-T192: the draft rung (fail-soft internally, its own try/catch) — a fired trigger
     // or an invalidated draft gets redrafted here, on the daemon's cadence, with no CLI
-    // invocation required.
-    await draftHook(tickRead);
+    // invocation required. One batch at a time: a pass that ends while one runs starts none. The inbox_draft stage
+    // times only the start, since the batch runs on past the pass; its own inbox.draft_batch row reports the batch.
+    const startDraftBatch = async () => {
+      const passEndMs = systemClock.now();
+      if (!draftRunning && (draftStartedAtMs === undefined || passEndMs - draftStartedAtMs >= INBOX_DRAFT_BATCH_MIN_GAP_MS)) {
+        draftStartedAtMs = passEndMs;
+        try {
+          writeAtomic(draftStartPath, JSON.stringify({ startedAtMs: passEndMs }) + "\n");
+        } catch {
+          // deliberate: a lost write costs one early batch after the next restart, never a skipped one
+        }
+        draftRunning = (async () => draftHook(tickRead))()
+          .catch((e: unknown) => log("inbox.draft_rung.error", { error: String((e as Error)?.message ?? e) }))
+          .finally(() => { draftRunning = undefined; });
+      }
+    };
+    if (tail) await tail.time("inbox_draft", startDraftBatch);
+    else await startDraftBatch();
+    tail?.write(true);
     return reviewerCodeStale || thisPassPlanOnlyRunBranchReceipts.length > 0 || thisPassReviewInputViews.length > 0
       ? {
           ...(reviewerCodeStale ? { reviewerCodeStale } : {}),

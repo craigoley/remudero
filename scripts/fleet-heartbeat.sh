@@ -1994,6 +1994,71 @@ elif [ -n "$reaper_summary" ]; then
   REAPER_VERDICT="ok — ${reaper_summary#rmd-session-reaper: }"
 fi
 
+# ── inbox drafting: the last batch's age, and the depends_on shortlist's recall ─────────────────
+# 2026-11-29: an off-host weekly check needs two answers about the inbox draft rung. Did drafting
+# run lately (a 74-minute sweep and a registry lock timeout left none from 14:48Z to 17:02Z on
+# 2026-11-28)? And would the inboxDraftIndex "topk" shortlist have kept every open task a
+# lint-clean draft cited, which is what switching to it waits on? Both come from the LIVE ledger
+# only, as STALE_LINE does: rotateLedger keeps the newest 200 rows of each step live, so the newest
+# inbox.draft_batch row is always there. A COUNT is not, so the recall totals accumulate in
+# DRAFT_RECALL_STATE_FILE, each beat adding only the rows newer than the newest one it counted.
+# At one beat every 5 minutes, 200 recall rows cannot rotate out between beats. A lost state file
+# restarts the count from the live rows, and draft_recall_since says where the count starts. A row
+# with cited=0 named no open task, so it measures nothing: it counts in draft_recall_rows only.
+# grep -a: GNU grep stops printing matches at the first byte it reads as binary (seen 2026-11-29 on
+# the ledger union), and a silent undercount here would read as recall.
+# Ready to switch: at least 100 measurable rows, and in_shortlist at least 95% of cited.
+DRAFT_LAST_LINE="$(grep -aF '"step":"inbox.draft_batch"' "$LEDGER" 2>/dev/null | tail -n 1)"
+DRAFT_LAST_TS="$(printf '%s' "$DRAFT_LAST_LINE" | grep -o '"ts":"[^"]*"' | head -n 1 | cut -d'"' -f4)"
+DRAFT_LAST_EPOCH="$(epoch_of "$DRAFT_LAST_TS")"
+DRAFT_LAST_AGE_S=""
+if [ -n "$DRAFT_LAST_EPOCH" ]; then DRAFT_LAST_AGE_S="$((NOW_EPOCH - DRAFT_LAST_EPOCH))"; fi
+DRAFT_RECALL_STATE_FILE="${RMD_ROOT}/state/heartbeat-draft-recall.txt"
+draft_recall_prev() { awk -F= -v k="$1" '$1==k {print $2; exit}' "$DRAFT_RECALL_STATE_FILE" 2>/dev/null; }
+DRAFT_RECALL_STATE="$(grep -aF '"step":"inbox.draft_shortlist_recall"' "$LEDGER" 2>/dev/null | LC_ALL=C awk \
+  -v last="$(draft_recall_prev last_ts)" -v since="$(draft_recall_prev since)" -v rows="$(draft_recall_prev rows)" \
+  -v measurable="$(draft_recall_prev measurable)" -v cited="$(draft_recall_prev cited)" \
+  -v in_sl="$(draft_recall_prev in_shortlist)" '
+  function num(key,   m) {
+    if (!match($0, "\"" key "\":[0-9]+")) return -1
+    m = substr($0, RSTART, RLENGTH); sub(/.*:/, "", m); return m + 0
+  }
+  BEGIN { newest = last; first = since }
+  {
+    if (!match($0, /"ts":"[^"]*"/)) next
+    ts = substr($0, RSTART + 6, RLENGTH - 7)
+    if (last != "" && ts <= last) next
+    c = num("cited"); s = num("in_shortlist")
+    if (c < 0 || s < 0) next
+    rows++
+    if (since == "" && (first == "" || ts < first)) first = ts
+    if (ts > newest) newest = ts
+    if (c > 0) { measurable++; cited += c; in_sl += s }
+  }
+  END { printf "since=%s\nlast_ts=%s\nrows=%d\nmeasurable=%d\ncited=%d\nin_shortlist=%d\n", first, newest, rows, measurable, cited, in_sl }')"
+draft_recall_now() { printf '%s\n' "$DRAFT_RECALL_STATE" | awk -F= -v k="$1" '$1==k {print $2; exit}'; }
+DRAFT_RECALL_ROWS="$(draft_recall_now rows)"
+DRAFT_RECALL_MEASURABLE="$(draft_recall_now measurable)"
+DRAFT_RECALL_CITED="$(draft_recall_now cited)"
+DRAFT_RECALL_IN="$(draft_recall_now in_shortlist)"
+DRAFT_RECALL_SINCE_TS="$(draft_recall_now since)"
+DRAFT_RECALL_PCT="none"
+if [ "${DRAFT_RECALL_CITED:-0}" -gt 0 ]; then
+  DRAFT_RECALL_PCT="$(awk -v s="$DRAFT_RECALL_IN" -v c="$DRAFT_RECALL_CITED" 'BEGIN { printf "%.1f", 100 * s / c }')"
+fi
+if [ "${DRAFT_RECALL_MEASURABLE:-0}" -lt 100 ]; then
+  DRAFT_RECALL_VERDICT="collecting — ${DRAFT_RECALL_MEASURABLE:-0} of 100 measurable rows"
+elif [ "$((DRAFT_RECALL_IN * 100))" -ge "$((DRAFT_RECALL_CITED * 95))" ]; then
+  DRAFT_RECALL_VERDICT="ready — ${DRAFT_RECALL_PCT}% over ${DRAFT_RECALL_MEASURABLE} measurable rows"
+else
+  DRAFT_RECALL_VERDICT="BELOW — ${DRAFT_RECALL_PCT}% over ${DRAFT_RECALL_MEASURABLE} measurable rows, under 95%"
+fi
+if [ "${RMD_HEARTBEAT_DRY_RUN:-}" != "1" ]; then
+  mkdir -p "$(dirname "$DRAFT_RECALL_STATE_FILE")" 2>/dev/null &&
+    printf '%s\n' "$DRAFT_RECALL_STATE" > "${DRAFT_RECALL_STATE_FILE}.tmp.$$" 2>/dev/null &&
+    mv -f "${DRAFT_RECALL_STATE_FILE}.tmp.$$" "$DRAFT_RECALL_STATE_FILE" 2>/dev/null
+fi
+
 # ── the payload ───────────────────────────────────────────────────────────────────────────────
 # `key=value`, one per line: greppable, phone-readable, and parseable by the watcher with no jq.
 PAYLOAD="$(cat <<EOF
@@ -2078,6 +2143,21 @@ PAYLOAD="${PAYLOAD}
 escalation_spool_verdict=${SPOOL_VERDICT}
 escalation_spool_pending=${SPOOL_PENDING}
 escalation_spool_drain_ts=${SPOOL_DRAIN_TS:-none}${SPOOL_LINES}"
+
+PAYLOAD="${PAYLOAD}
+draft_last_batch_ts=${DRAFT_LAST_TS:-none}
+draft_recall_verdict=${DRAFT_RECALL_VERDICT}
+draft_recall_since=${DRAFT_RECALL_SINCE_TS:-none}
+draft_recall_rows=${DRAFT_RECALL_ROWS:-0}
+draft_recall_measurable=${DRAFT_RECALL_MEASURABLE:-0}
+draft_recall_cited=${DRAFT_RECALL_CITED:-0}
+draft_recall_in_shortlist=${DRAFT_RECALL_IN:-0}
+draft_recall_pct=${DRAFT_RECALL_PCT}"
+# Absent, never zero, as supervisor_last_age_s below: no inbox.draft_batch row means no age.
+if [ -n "$DRAFT_LAST_AGE_S" ]; then
+  PAYLOAD="${PAYLOAD}
+draft_last_batch_age_s=${DRAFT_LAST_AGE_S}"
+fi
 
 PAYLOAD="${PAYLOAD}
 crash_loop_verdict=${CRASH_LOOP_VERDICT}

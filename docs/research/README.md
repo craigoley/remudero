@@ -75,3 +75,8 @@ the recovery:
   take over at a freshness restart: measured costs, the lock handoff, the adoption order, the two
   checkouts, a recommendation, and the decisions that belong to the operator. Design only; nothing
   under `src/` or `deploy/` changed.
+
+## Core daemon boot attribution
+
+The October replay compares same-container restarts with container replacements and
+records the evidence for a possible shared drain. [Core container recycles](core-container-recycles.md)
