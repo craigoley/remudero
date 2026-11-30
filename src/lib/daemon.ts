@@ -507,7 +507,9 @@ export const RESTART_HISTORY_STEPS: readonly string[] = ["run.start", "verdict",
   // W1-T15196: daemon admissions preserve the turn; archived merges preserve the dependency-ready wait.
   "daemon.iteration", "verdict.merged",
   // W1-T15181: an adopted run child's spawn time and a shed signalled before the boot.
-  "run_child.spawned", "run_child.abort"];
+  "run_child.spawned", "run_child.abort",
+  // W1-T11139: rotation archives the idle checkpoints, so the boot recovers a killed process's charge from the union.
+  "lane.idle_changed", "lane.idle_checkpoint", "lane.idle_summary"];
 export function readRestartHistoryLines(stateDir: string, nowMs = systemClock.now(),
   rotationRecords?: LedgerRotationHook): readonly string[] {
   const read = readLedgerUnionRecordsSync(stateDir, {
@@ -5562,16 +5564,6 @@ export async function runDaemon(
     for (const task of collected) passedOverStates.delete(task.id);
     for (const id of passedOverStates.keys()) if (!current.byId.has(id)) passedOverStates.delete(id);
   };
-  // W1-T8235: the gap since the previous process's last idle record is charged to `restart` (this process's first
-  // sample ends it), at the idle slots that record left.
-  const lastIdleCheckpoint = lastIdleLaneRecord(bootLedgerLines, restartBoots.at(-1));
-  const idleGapEndsAtBoot = lastIdleCheckpoint && restartStartedAtMs >= lastIdleCheckpoint.atMs ? restartStartedAtMs : undefined;
-  const idleAccountBeforeBoot = idleLaneAccount;
-  idleLaneAccount = chargeRestartGap(idleLaneAccount, lastIdleCheckpoint, idleGapEndsAtBoot);
-  // W1-T11139: the recovered charge is written before any sample can move the anchor, so a second kill keeps it.
-  if (lastIdleCheckpoint?.checkpoint && idleLaneAccount !== idleAccountBeforeBoot) {
-    emitLog("lane.idle_checkpoint", idleLaneCheckpointRow(idleLaneAccount, idleLaneAccount.lastAtMs ?? idleLaneClock.now()));
-  }
   let restartHistoryLines: readonly string[] = bootLedgerLines;
   let sweepSeedSource: "ledger_union" | "live_ledger" = deps.readRestartHistory ? "ledger_union" : "live_ledger";
   try { restartHistoryLines = deps.readRestartHistory?.() ?? bootLedgerLines; }
@@ -5589,6 +5581,18 @@ export async function runDaemon(
   // immediately; it cannot synchronously reread the seven-day ledger union on the throttled tick. A new boot, new rung.
   containerShedBoots.set(deps, { teardownMs: restartWorkHistory(restartHistoryLines, clockFromDateFn(deps.now).now()).yieldCost.ms });
   deps.bootPhases?.mark("restart_history");
+  // W1-T8235: the gap since the previous process's last idle record is charged to `restart` (this process's first
+  // sample ends it), at the idle slots that record left. W1-T11139: the record may sit in a rotated archive, so the
+  // union is read beside the live file; the newest record by its own time wins, wherever it sits.
+  const lastIdleCheckpoint = lastIdleLaneRecord(restartHistoryLines === bootLedgerLines ? bootLedgerLines
+    : [...restartHistoryLines, ...bootLedgerLines]);
+  const idleGapEndsAtBoot = lastIdleCheckpoint && restartStartedAtMs >= lastIdleCheckpoint.atMs ? restartStartedAtMs : undefined;
+  const idleAccountBeforeBoot = idleLaneAccount;
+  idleLaneAccount = chargeRestartGap(idleLaneAccount, lastIdleCheckpoint, idleGapEndsAtBoot);
+  // W1-T11139: the recovered charge is written before any sample can move the anchor, so a second kill keeps it.
+  if (lastIdleCheckpoint?.checkpoint && idleLaneAccount !== idleAccountBeforeBoot) {
+    emitLog("lane.idle_checkpoint", idleLaneCheckpointRow(idleLaneAccount, idleLaneAccount.lastAtMs ?? idleLaneClock.now()));
+  }
   // W1-T9632: the union holds the live file too, so ONE source seeds the learner and no live row counts twice.
   for (const ms of settledSweepDurations(sweepSeedSource === "ledger_union" ? restartHistoryLines : bootLedgerLines)) recordSettledSweep(sweepBound, ms);
   sweepBound.seededFrom = sweepSeedSource;

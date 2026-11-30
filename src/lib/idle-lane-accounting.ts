@@ -271,15 +271,15 @@ function parseLedgerLine(line: string): { row: Record<string, unknown> } | { err
 /**
  * The newest `lane.idle_changed` or `lane.idle_checkpoint` (the daemon's boot write of a recovered charge) state,
  * anchored at the later of its timestamp and the last summary's end. A change's `at_ms` falls back to its `ts`.
- * A checkpoint's `open_window` is kept only when no summary ends at or after it.
+ * A checkpoint's `open_window` is kept only when no summary ends at or after it. The newest record is chosen by
+ * its own time, not its position, so a read that joins rotated archives to the live file in any order agrees.
  */
-export function lastIdleLaneRecord(lines: readonly string[], _currentBootAtMs?: number): IdleLaneLastRecord | undefined {
+export function lastIdleLaneRecord(lines: readonly string[]): IdleLaneLastRecord | undefined {
   let last: IdleLaneLastRecord | undefined;
   let summaryEndMs = -Infinity;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]!;
+  for (const line of lines) {
     if (!line.includes("lane.idle_changed") && !line.includes("lane.idle_checkpoint") &&
-        !line.includes("lane.idle_summary") && !line.includes("daemon.boot")) continue;
+        !line.includes("lane.idle_summary")) continue;
     const parsed = parseLedgerLine(line);
     if ("error" in parsed) continue; // a torn line is not a record
     const row = parsed.row;
@@ -289,9 +289,10 @@ export function lastIdleLaneRecord(lines: readonly string[], _currentBootAtMs?: 
       }
       continue;
     }
-    if ((row.step !== "lane.idle_changed" && row.step !== "lane.idle_checkpoint") || last !== undefined) continue;
+    if (row.step !== "lane.idle_changed" && row.step !== "lane.idle_checkpoint") continue;
     const atMs = typeof row.at_ms === "number" ? row.at_ms : typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
-    if (!Number.isFinite(atMs) || typeof row.idle_slots !== "number") continue;
+    // A later line at the same instant is the later state; an older record never displaces a newer one.
+    if (!Number.isFinite(atMs) || typeof row.idle_slots !== "number" || (last !== undefined && atMs < last.atMs)) continue;
     const checkpoint = row.checkpoint === true;
     const openWindow = checkpoint ? openWindowOf(row.open_window, atMs) : undefined;
     last = {

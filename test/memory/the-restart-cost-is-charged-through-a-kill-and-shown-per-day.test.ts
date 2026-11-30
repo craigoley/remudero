@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { runDaemon } from "#src/lib/daemon.js";
+import { readRestartHistoryLines, runDaemon } from "#src/lib/daemon.js";
+import { rotateLedger } from "#src/lib/ledger.js";
 import type { Plan, Task } from "#src/lib/plan.js";
 import {
   accountIdleLaneMinutes, chargeRestartGap, lastIdleLaneRecord, newIdleLaneAccount, summarizeIdleLaneAccount,
@@ -21,7 +23,7 @@ test("W1-T11139 criterion 1: a killed daemon's open checkpoint is charged throug
   const previous = { step: "daemon.boot", ts: at(50) };
   const current = { step: "daemon.boot", ts: at(0) };
   const history = [previous, checkpoint, current].map((row) => JSON.stringify(row));
-  const last = lastIdleLaneRecord(history, NOW);
+  const last = lastIdleLaneRecord(history);
   const recovered = chargeRestartGap(newIdleLaneAccount(NOW + 3 * MINUTE), last, NOW);
   const firstSample = accountIdleLaneMinutes(recovered, { ...threeSlots, atMs: NOW + 5 * MINUTE });
   const summary = summarizeIdleLaneAccount(firstSample, NOW + 5 * MINUTE);
@@ -34,7 +36,7 @@ test("W1-T11139 criterion 1: a killed daemon's open checkpoint is charged throug
   const killedBoot = { step: "daemon.boot", ts: at(10) };
   const nextKilledBoot = { step: "daemon.boot", ts: at(0) };
   const afterKilledBoot = lastIdleLaneRecord(
-    [tenMinuteCheckpoint, killedBoot, nextKilledBoot].map((row) => JSON.stringify(row)), NOW);
+    [tenMinuteCheckpoint, killedBoot, nextKilledBoot].map((row) => JSON.stringify(row)));
   assert.equal(afterKilledBoot?.atMs, NOW - 10 * MINUTE);
   const nextBootAt = NOW + 10 * MINUTE;
   const afterBoot = chargeRestartGap(newIdleLaneAccount(nextBootAt), afterKilledBoot, nextBootAt);
@@ -104,6 +106,53 @@ test("W1-T11139 criterion 1: two kills inside one summary window lose no charged
   assert.equal(summary.minutes_by_cause.restart, 70, "first sample to final exit, across both kills");
   assert.equal(summary.idle_minutes, 70, "every minute of the 70-minute span is charged exactly once");
   assert.equal(summary.slot_minutes_by_cause.restart, 210);
+});
+
+test("W1-T11139 criterion 1: a drain checkpoint a real rotation archived is still charged at the next boot", async (t) => {
+  const dir = ownedFixtureDir(t, "restart-cost-rotation").dir;
+  const ledgerPath = join(dir, "ledger.ndjson");
+  const bootMs = Date.now();
+  const checkpointAt = bootMs - 850 * MINUTE;
+  // The killed process's last checkpoint: a freshness drain holding all three slots with the queue unread.
+  writeFileSync(ledgerPath, JSON.stringify({ ts: new Date(checkpointAt).toISOString(), run_id: "killed", step: "lane.idle_changed",
+    at_ms: checkpointAt, checkpoint: true, cause: "freshness_drain", idle_slots: 3, capacity: 3, dispatchable: 0, hold: null,
+    open_window: { window_start_ms: checkpointAt - 30 * MINUTE, idle_ms_by_cause: { freshness_drain: 30 * MINUTE },
+      slot_ms_by_cause: { freshness_drain: 90 * MINUTE }, holds: {}, capacity: 3 } }) + "\n");
+  const ceiling = readFileSync(ledgerPath).length * 4;
+  const noise = JSON.stringify({ step: "ci.polling", run_id: "noise", detail: "x".repeat(64) }) + "\n";
+  for (let n = 0; n < Math.ceil(ceiling / noise.length) + 50; n++) writeFileSync(ledgerPath, noise, { flag: "a" });
+  assert.equal(rotateLedger(ledgerPath, { ceilingBytes: ceiling }).rotated, true, "fixture: the ledger really rotated");
+  assert.ok(!readFileSync(ledgerPath, "utf8").includes("lane.idle_changed"), "fixture: rotation took the checkpoint out of the live file");
+
+  const rows: Array<{ step: string; fields: Record<string, unknown> }> = [];
+  const result = await runDaemon(onePlan(), {
+    refreshMerged: () => () => false,
+    runOne: async (id) => { throw new Error(`unexpected dispatch: ${id}`); },
+    // The production pair: the live file, and the boot's archive union.
+    readLedgerLines: () => readFileSync(ledgerPath, "utf8").split("\n").filter(Boolean),
+    readRestartHistory: () => readRestartHistoryLines(dir, bootMs),
+    now: () => new Date(bootMs),
+    sleep: async () => {},
+    checkStop: () => "operator stop",
+    log: (step, fields) => rows.push({ step, fields: fields ?? {} }),
+  }, { laneCount: 3 });
+  assert.equal(result.stopReason, "stopped");
+  assert.ok(!rows.some((r) => r.step === "daemon.restart_history_unreadable"), "fixture: the archive union was readable");
+  assert.equal(rows.find((r) => r.step === "lane.idle_checkpoint")?.fields.cause, "restart");
+  const summaries = rows.filter((r) => r.step === "lane.idle_summary");
+  assert.equal(summaries.length, 1);
+  const summary = summaries[0]!.fields as unknown as ReturnType<typeof summarizeIdleLaneAccount>;
+  assert.equal(summary.minutes_by_cause.restart, 850, "the archived checkpoint to the boot");
+  assert.equal(summary.minutes_by_cause.freshness_drain, 30, "the drain minutes the checkpoint carried survive the rotation");
+  assert.equal(summary.idle_minutes, 880);
+  assert.equal(summary.slot_minutes_by_cause.restart, 2_550);
+  assert.equal(summary.window_start_ms, checkpointAt - 30 * MINUTE);
+
+  // Order-free: the archive union may come before or after the live rows; the newest record by its own time wins.
+  const older = JSON.stringify({ step: "lane.idle_changed", at_ms: checkpointAt - MINUTE, idle_slots: 1, dispatchable: 1 });
+  const newer = JSON.stringify({ step: "lane.idle_changed", at_ms: checkpointAt, idle_slots: 2, dispatchable: 1 });
+  assert.equal(lastIdleLaneRecord([newer, older])?.idleSlots, 2);
+  assert.equal(lastIdleLaneRecord([older, newer])?.idleSlots, 2);
 });
 
 test("W1-T11139 criterion 1: a carried window is read whole, kept through a busy checkpoint and never re-charged", () => {
