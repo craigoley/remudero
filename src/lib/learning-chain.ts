@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { ciLearningGateOf } from "./ci-lesson-recurrence.js";
+import { UNFILED_RUN_SENTINEL } from "./untasked-review.js";
 
 /**
  * W1-T15383 — EACH LESSON MEASURED END TO END: finding class -> filed task -> that task's merge -> recurrence after it.
@@ -30,9 +31,8 @@ export interface LearningChainRow {
   findingClassKey?: string | null;
   /** fix.dispatch: the check names its `ci_failures` carried. */
   ciFailureChecks?: readonly string[];
-  /** A class-relevant observation from a COMPLETE ledger read: a fix.dispatch that read CI failures for CI, a
-   *  review.posted/finding for review. Absent for a partial, failed or unprovided read: it can show no exposure. */
-  observedOutcome?: "ci" | "review";
+  /** CI corpus observations name each gate. Review exposure requires a complete finding capture. */
+  observedClasses?: readonly string[];
 }
 
 /** A filed task record: only an origin naming a finding class makes it a lesson. */
@@ -136,20 +136,22 @@ export function deriveLearningChain(input: LearningChainInput): LearningChainRep
   const pulls = [...new Map(input.pulls.map((pull) => [prRef(pull.repo, pull.number), pull])).values()];
   // Where each class was raised, and which named tasks can be attributed to each review PR.
   const raisedOn = new Map<string, Set<string>>();
+  const observedOn = new Map<string, Set<string>>();
   const tasksByPr = new Map<string, Set<string>>();
   const reviewKeys = new Set<string>();
-  const raise = (cls: string, ref: string) => {
-    const refs = raisedOn.get(cls);
-    if (refs) refs.add(ref); else raisedOn.set(cls, new Set([ref]));
+  const recordOn = (index: Map<string, Set<string>>, cls: string, ref: string) => {
+    const refs = index.get(cls);
+    if (refs) refs.add(ref); else index.set(cls, new Set([ref]));
   };
   for (const row of input.rows) {
     if (row.prNumber === null) continue;
     const ref = prRef(row.repo, row.prNumber);
-    if (row.step === "fix.dispatch") for (const check of row.ciFailureChecks ?? []) raise(`ci:${check}`, ref);
+    for (const cls of row.observedClasses ?? []) recordOn(observedOn, cls, ref);
+    for (const check of row.ciFailureChecks ?? []) recordOn(raisedOn, `ci:${check}`, ref);
     if (row.step !== "review.finding" || !row.findingClassKey) continue;
-    raise(`review:${row.findingClassKey}`, ref);
+    recordOn(raisedOn, `review:${row.findingClassKey}`, ref);
     reviewKeys.add(row.findingClassKey);
-    if (row.taskId !== null) {
+    if (row.taskId !== null && row.taskId !== UNFILED_RUN_SENTINEL && !/^PR-\d+$/.test(row.taskId)) {
       const tasks = tasksByPr.get(ref);
       if (tasks) tasks.add(row.taskId); else tasksByPr.set(ref, new Set([row.taskId]));
     }
@@ -172,11 +174,10 @@ export function deriveLearningChain(input: LearningChainInput): LearningChainRep
     }
     // Exposure is an OBSERVATION, never a PR's mere existence: a complete ledger read a class-relevant outcome on it,
     // or the class itself was raised there (a recurrence is evidence even from a partial read).
-    const observed = new Set(input.rows.filter((row) => row.observedOutcome === lesson.kind && row.prNumber !== null)
-      .map((row) => prRef(row.repo, row.prNumber!)));
+    const observed = observedOn.get(lesson.kind === "ci" ? lesson.class : "review");
     const raised = raisedOn.get(lesson.class) ?? new Set<string>();
     const exposed = pulls.filter((pull) => opensAfterMerge(pull, merge, task.id)
-      && (observed.has(prRef(pull.repo, pull.number)) || raised.has(prRef(pull.repo, pull.number))));
+      && (observed?.has(prRef(pull.repo, pull.number)) || raised.has(prRef(pull.repo, pull.number))));
     const recurredPrs = exposed.filter((pull) => raised.has(prRef(pull.repo, pull.number)))
       .sort((a, b) => a.number - b.number).map((pull) => `${pull.repo}#${pull.number}`);
     const verdict: LearningChainVerdict = recurredPrs.length > 0 ? "recurred" : exposed.length > 0 ? "held" : "unmeasurable";

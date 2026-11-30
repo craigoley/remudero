@@ -28358,6 +28358,7 @@ export function buildCiLearningCadenceRunner(deps: {
       stateDir,
       (step, extra) => appendLedger(join(stateDir, LEDGER_FILENAME), { run_id: `GATE-FIRE-RATES-${at.getTime()}`, task_id: "DAEMON", step, ...extra }),
       at.toISOString(),
+      corpus,
     );
     const completed: CiLearningCadenceRunnerResult = {
       gateFireRates: { status: gateFireRates.status, gates: gateFireRates.gates.length, neverFired: gateFireRates.neverFired, alwaysFired: gateFireRates.alwaysFired },

@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 
 import { writeAtomic } from "./fs-race-safe.js";
-import { collectCiFailureCorpus, type CiFailureCorpusInput, type CorpusPr } from "./ci-failure-corpus.js";
+import { collectCiFailureCorpus, type CiFailureCorpus, type CiFailureCorpusInput, type CorpusPr } from "./ci-failure-corpus.js";
 import { REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, dedupeRollupByLatestAttempt } from "./sweep.js";
 
 /**
@@ -131,6 +131,7 @@ export function recordGateFireRates(
   stateDir: string,
   write: (step: string, extra: Record<string, unknown>) => void,
   atIso: string,
+  corpus?: Pick<CiFailureCorpus, "pairs" | "fullyObservedGatePrs">,
 ): void {
   if (report.status === "measured") {
     for (const g of report.gates) {
@@ -151,6 +152,14 @@ export function recordGateFireRates(
   // act on yesterday's apparently current "never fired" gate after today's corpus was truncated.
   mkdirSync(stateDir, { recursive: true });
   writeAtomic(gateFireRatesPath(stateDir), JSON.stringify({ measuredAt: atIso, ...report }, null, 2) + "\n");
+  const lessons = new Map<string, { failed: Set<number>; observed: Set<number> }>();
+  for (const [kind, rows] of [["failed", corpus?.pairs], ["observed", corpus?.fullyObservedGatePrs]] as const) {
+    for (const { gate, pr } of rows ?? []) {
+      let entry = lessons.get(gate);
+      if (!entry) lessons.set(gate, entry = { failed: new Set(), observed: new Set() });
+      entry[kind].add(pr);
+    }
+  }
   write("gate.fire_rates", {
     measured_at: atIso,
     status: report.status,
@@ -158,6 +167,8 @@ export function recordGateFireRates(
     gates: report.gates.length,
     never_fired: report.neverFired,
     always_fired: report.alwaysFired,
+    ...(corpus === undefined ? {} : { lesson_checks: [...lessons].map(([gate, { failed, observed }]) =>
+      ({ gate, failed_prs: [...failed], observed_prs: [...observed] })) }),
   });
 }
 

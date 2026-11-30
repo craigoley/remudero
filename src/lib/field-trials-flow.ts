@@ -82,6 +82,7 @@ export const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const DAY_MS = 86_400_000;
 const FLOW_STEPS = new Set(["run.start", "worker.assignment", "worker.attempt", "verdict", "pr.opened", "review.posted", "review.reviewer", "review.finding",
   "fix.dispatch", "fix.remedy_path_execution", "escalation.issue_opened", "daemon.boot", "evidence_coverage.filed"]);
+const LEARNING_CHECKS_STEP = "gate.fire_rates";
 /** W1-T10877: rows read only by the guardrails family; they stay out of every per-task family. */
 const GUARDRAIL_STEPS = new Set(["inbox.drafted", "fix.done", "fix.exhausted", "fix.commit_refused", "fix.stood_down"]);
 /** W1-T12423: rows read only by the judge family (lib/field-trials-judges.ts); they stay out of every other family and figure. */
@@ -167,14 +168,27 @@ export interface FlowRow {
   findingUnverifiedCount: number | null;
   /** W1-T15383: a review.finding's task-free class digest (category, path, normalized mechanism); its prose never leaves. */
   findingClassKey?: string | null;
+  findingDecisionDigest?: string | null;
   /** W1-T15383: the check names a fix.dispatch row's `ci_failures` carried. */
   ciFailureChecks?: string[];
+  lessonChecks?: { gate: string; failedPrs: number[]; observedPrs: number[] }[];
 }
 
 function flowRelevant(row: Record<string, unknown>): boolean {
   const step = String(row.step);
   return FLOW_STEPS.has(step) || GUARDRAIL_STEPS.has(step) || JUDGE_STEPS.has(step) || step.endsWith(".scorecard") || step.endsWith(".gardener_judged")
+    || (step === LEARNING_CHECKS_STEP && Array.isArray(row.lesson_checks))
     || (row.actor === "operator" && typeof row.task_id === "string");
+}
+
+function projectLessonChecks(value: unknown[]): NonNullable<FlowRow["lessonChecks"]> {
+  const prNumbers = (raw: unknown) => Array.isArray(raw)
+    ? raw.filter((pr): pr is number => Number.isSafeInteger(pr) && pr > 0) : [];
+  return value.flatMap((raw) => {
+    const entry = record(raw);
+    const gate = text(entry?.gate);
+    return entry && gate ? [{ gate, failedPrs: prNumbers(entry.failed_prs), observedPrs: prNumbers(entry.observed_prs) }] : [];
+  });
 }
 
 /** Bounded attribution fields and output-retention states; prompts, bodies and file reasons stay out. */
@@ -280,8 +294,11 @@ export function projectFlowRow(row: Record<string, unknown>, fingerprint: string
     findingVerifiedCount: nonnegativeInteger(row.finding_verified_count), findingUnverifiedCount: nonnegativeInteger(row.finding_unverified_count),
     ...(row.step === "review.finding"
       ? { findingClassKey: reviewFindingClassKey({ category: row.category, path: record(row.anchor)?.path, mechanism: row.mechanism }) } : {}),
+    ...(row.step === "review.finding" || row.step === "review.posted" ? { findingDecisionDigest: text(row.review_decision_digest) } : {}),
     ...(row.step === "fix.dispatch" && Array.isArray(row.ci_failures)
       ? { ciFailureChecks: row.ci_failures.flatMap((failure) => text(record(failure)?.check) ?? []) } : {}),
+    ...(row.step === LEARNING_CHECKS_STEP && Array.isArray(row.lesson_checks)
+      ? { lessonChecks: projectLessonChecks(row.lesson_checks) } : {}),
   };
 }
 
@@ -1003,7 +1020,7 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
     const { rows: readRows, ...ledger } = source.ledger;
     // W1-T12423: judge rows enter only the judge family. Every other family and figure reads the rows without them.
     const judgeRows = readRows.filter((row) => JUDGE_STEPS.has(row.step));
-    const ledgerRows = judgeRows.length === 0 ? readRows : readRows.filter((row) => !JUDGE_STEPS.has(row.step));
+    const ledgerRows = readRows.filter((row) => !JUDGE_STEPS.has(row.step) && row.step !== LEARNING_CHECKS_STEP);
     const judged = judgeTrialRows(source.label, judgeRows);
     for (const key of judged.privateKeys) privateKeys.add(key);
     for (const row of judgeRows) for (const key of [row.taskId, row.host, row.headSha]) if (key !== null) privateKeys.add(key);
@@ -1021,17 +1038,32 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
         deploymentsKnown: Object.keys(store?.deployments ?? {}).length } });
     privateKeys.add(source.repo);
     const pulls = Object.values(store?.pulls ?? {});
-    // W1-T15383: only a complete ledger read can stand behind a `held`; a partial, failed or unprovided read still
-    // contributes the recurrences it saw, never an exposure. A CI outcome is observed only when the round read CI's
-    // failures (a review-unmet fix.dispatch carries none); a review outcome when a review posted or found on that PR.
+    // A partial read can still prove a recurrence. Only observed outcomes on this gate or a complete
+    // review finding capture can establish exposure without a recurrence.
     const ledgerComplete = ledger.state === "observed";
+    for (const row of readRows) for (const check of row.lessonChecks ?? []) {
+      for (const prNumber of check.failedPrs) chainRows.push({ repo: source.repo, step: row.step,
+        taskId: null, prNumber, ciFailureChecks: [check.gate] });
+      if (ledgerComplete) for (const prNumber of check.observedPrs) chainRows.push({ repo: source.repo, step: row.step,
+        taskId: null, prNumber, observedClasses: [`ci:${check.gate}`] });
+    }
+    const reviewCaptureKey = (row: FlowRow) => JSON.stringify([row.prRepo ?? source.repo, row.prNumber, row.headSha, row.findingDecisionDigest]);
+    const captures = new Map<string, Set<string>>();
+    for (const row of ledgerRows) {
+      if (row.step !== "review.finding" || !row.findingDecisionDigest || !row.findingId || !row.findingClassKey) continue;
+      const key = reviewCaptureKey(row);
+      let ids = captures.get(key);
+      if (!ids) captures.set(key, ids = new Set());
+      ids.add(row.findingId);
+    }
     for (const row of ledgerRows) {
       if (row.step !== "review.finding" && row.step !== "review.posted" && row.step !== "fix.dispatch") continue;
-      const checks = row.ciFailureChecks ?? [];
-      const outcome = !ledgerComplete ? undefined : row.step === "fix.dispatch" ? (checks.length > 0 ? "ci" as const : undefined)
-        : "review" as const;
+      const declaredFindings = (row.findingVerifiedCount ?? 0) + (row.findingUnverifiedCount ?? 0);
+      const completeReview = ledgerComplete && row.step === "review.posted"
+        && (row.findingCaptureState === "zero" || (row.findingCaptureState === "captured" && declaredFindings > 0
+          && !!row.findingDecisionDigest && captures.get(reviewCaptureKey(row))?.size === declaredFindings));
       chainRows.push({ repo: row.prRepo ?? source.repo, step: row.step, taskId: row.taskId, prNumber: row.prNumber,
-        findingClassKey: row.findingClassKey ?? null, ciFailureChecks: checks, ...(outcome ? { observedOutcome: outcome } : {}) });
+        findingClassKey: row.findingClassKey, ciFailureChecks: row.ciFailureChecks, ...(completeReview ? { observedClasses: ["review"] } : {}) });
     }
     for (const pull of pulls) chainPulls.push({ repo: source.repo, number: pull.number, createdAt: pull.createdAt,
       mergedAt: pull.mergedAt, trailerTaskIds: pull.trailerTaskIds });

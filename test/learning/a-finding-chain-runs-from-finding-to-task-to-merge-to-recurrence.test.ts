@@ -18,8 +18,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { collectCiFailureCorpus, type CorpusPr } from "#src/lib/ci-failure-corpus.js";
 import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand, readFieldTrialsLedger } from "#src/lib/field-trials-flow.js";
 import { emptyRepoStore, type GithubPull, type GithubRepoStore } from "#src/lib/field-trials-github.js";
+import { measureGateFireRates, recordGateFireRates } from "#src/lib/gate-fire-rate.js";
 import { deriveLearningChain, reviewFindingClassKey, type LearningChainPull, type LearningChainReport } from "#src/lib/learning-chain.js";
 import { opsCatalogBlobCacheDir, opsCatalogLastGoodFile } from "#src/lib/ops-catalog-source.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -55,6 +57,11 @@ const gateRed = (pr: number, ts: string, check = "unit-tests", repo = REPO) => (
 /** A review-unmet fix round: fix.dispatch with no CI failures read. It observes no CI outcome. */
 const reviewRound = (pr: number, ts: string) => ({ ...gateRed(pr, ts), ci_failures: [], unmet_count: 1 });
 
+function checked(number: number, checks: Record<string, string>): CorpusPr {
+  return { number, commits: [{ sha: `sha-${number}`, rollup: Object.entries(checks).map(([name, conclusion]) =>
+    ({ name, status: "COMPLETED", conclusion })) }] };
+}
+
 /** review-findings.ts's review.finding as the real writer emits it. */
 const finding = (pr: number, ts: string, taskId: string | null, mechanism: string, criterion = 0) => ({
   ts, step: "review.finding", ...(taskId ? { task_id: taskId } : {}), pr_url: `https://github.com/${REPO}/pull/${pr}`,
@@ -79,10 +86,11 @@ interface Run {
   rows: Record<string, Record<string, unknown>[] | null>;
   /** A source label whose ledger read throws: the command's ledger-read-failed arm. */
   readFails?: string;
+  ciPrs?: CorpusPr[];
 }
 
 /** Run `rmd field-trials --offline` over shards on disk and a GitHub store file; return the snapshot it wrote. */
-async function runFieldTrials({ shards = { "W1-LESSON.yaml": LESSON_SHARD, "W1-PLAIN.yaml": PLAIN_SHARD }, pulls, rows, readFails }: Run) {
+async function runFieldTrials({ shards = { "W1-LESSON.yaml": LESSON_SHARD, "W1-PLAIN.yaml": PLAIN_SHARD }, pulls, rows, readFails, ciPrs }: Run) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}learning-chain-command-`));
   try {
     if (shards !== null) {
@@ -99,7 +107,13 @@ async function runFieldTrials({ shards = { "W1-LESSON.yaml": LESSON_SHARD, "W1-P
       args.push("--source", `${label}=${label === "core" ? REPO : SIDE}`);
       if (list === null) continue;
       const dir = join(root, `state-${label}`);
-      writeLedger(list, { dir });
+      const receipts: Record<string, unknown>[] = [];
+      if (label === "core" && ciPrs) {
+        const window = { prs: ciPrs };
+        recordGateFireRates(measureGateFireRates(window), dir, (step, row) => receipts.push({ ts: T(15), step, ...row }),
+          T(15), collectCiFailureCorpus(window));
+      }
+      writeLedger([...list, ...receipts], { dir });
       args.push("--ledger", `${label}=${dir}`);
     }
     await fieldTrialsCommand(args, buildFieldTrialsFlowSnapshot, { repoRoot: root, nowIso: T(30), resolveConfig: () => ({ root }),
@@ -120,9 +134,10 @@ const core = (list: Record<string, unknown>[]) => ({ core: list });
 test("W1-T15383 criterion 1: a chain's recurrence window opens at the lesson task's merge", async () => {
   // PR 105 opened (and went red on the lesson's gate) BEFORE the lesson's implementation merged: it sits above the
   // evidence watermark (101) but could not have been taught by the lesson. PR 110 opened after the merge; its only CI
-  // red was another gate, so CI was observed on it and the lesson's gate stayed green.
+  // red was another gate, and the corpus observed the lesson's own gate green.
   const pulls = { [REPO]: [pull(105, T(2)), pull(107, T(3), { mergedAt: T(5), trailerTaskIds: ["W1-LESSON"] }), pull(110, T(6))] };
-  const held = (await runFieldTrials({ pulls, rows: core([gateRed(105, T(4)), gateRed(110, T(7), "lint")]) })).chain;
+  const observedGreen = [checked(110, { "unit-tests": "SUCCESS", lint: "FAILURE" })];
+  const held = (await runFieldTrials({ pulls, rows: core([gateRed(105, T(4)), gateRed(110, T(7), "lint")]), ciPrs: observedGreen })).chain;
   assert.equal(held.lessonsSupplied, true, "the command read the filed lesson shards");
   assert.equal(held.chains.length, 1, "one chain row per finding-class origin; the operator-origin shard is none");
   const [chain] = held.chains;
@@ -141,10 +156,18 @@ test("W1-T15383 criterion 1: a chain's recurrence window opens at the lesson tas
   assert.equal(recurred.chains[0]!.verdict, "recurred");
   assert.deepEqual(recurred.chains[0]!.evidence.recurredPrs, [`${REPO}#110`]);
 
+  // The repair lane keeps only lint. The same unfiltered corpus the CI-learning rung uses saw
+  // ci-gate fail too, so this lesson recurred even though no repair dispatch names its gate.
+  const downstream = (await runFieldTrials({ pulls, rows: core([gateRed(110, T(7), "lint")]),
+    shards: { "W1-LESSON.yaml": taskShard("W1-LESSON", "ci-learning:101:ci-gate", [101]) },
+    ciPrs: [checked(110, { "ci-gate": "FAILURE", lint: "FAILURE" })] })).chain.chains[0]!;
+  assert.equal(downstream.verdict, "recurred");
+  assert.deepEqual(downstream.evidence.recurredPrs, [`${REPO}#110`]);
+
   // Two filed lesson origins are two chain rows, each with its own task and merge.
   const two = (await runFieldTrials({ pulls: { [REPO]: [...pulls[REPO]!, pull(108, T(3), { mergedAt: T(6, 12), trailerTaskIds: ["W1-LINT"] })] },
     shards: { "W1-LESSON.yaml": LESSON_SHARD, "W1-LINT.yaml": taskShard("W1-LINT", "ci-learning:102#r1:lint", [102]) },
-    rows: core([gateRed(110, T(7), "lint")]) })).chain;
+    rows: core([gateRed(110, T(7), "lint")]), ciPrs: observedGreen })).chain;
   assert.deepEqual(two.chains.map((row) => [row.class, row.taskId, row.mergedPr, row.verdict]),
     [["ci:lint", "W1-LINT", `${REPO}#108`, "unmeasurable"], ["ci:unit-tests", "W1-LESSON", `${REPO}#107`, "held"]],
     "PR 110 opened before W1-LINT merged, so it cannot judge that lesson");
@@ -174,6 +197,10 @@ test("W1-T15383 criterion 2: a review finding class recurring on another task's 
     rows: core([finding(201, T(2), "W1-A", first), finding(201, T(3), "W1-A", second, 1)]) })).chain;
   assert.equal(oneTask.reviewClassesSeen, 1);
   assert.equal(oneTask.unlessonedRecurringReviewClasses, 0);
+  const untasked = await runFieldTrials({ pulls, shards: plainOnly,
+    rows: core([finding(201, T(2), "PR-201", first), finding(202, T(3), "PR-202", second, 1)]) });
+  assert.equal(untasked.chain.reviewClassesSeen, 1);
+  assert.equal(untasked.chain.unlessonedRecurringReviewClasses, 0);
   for (const secondFinding of [finding(201, T(3), "W1-B", second, 1), finding(202, T(3), null, second, 1)]) {
     const ambiguous = await runFieldTrials({ pulls, shards: plainOnly, rows: core([finding(201, T(2), "W1-A", first), secondFinding]) });
     assert.equal(ambiguous.chain.unlessonedRecurringReviewClasses, 0);
@@ -217,7 +244,7 @@ test("W1-T15383 criterion 3: an unmerged lesson task is unmeasurable not held", 
 
   // A later PR's mere existence is no exposure: no ledger observation on it, or only a review-unmet round that read no CI.
   const later = { [REPO]: [merged, pull(110, T(6))] };
-  for (const rows of [[], [reviewRound(110, T(7))]]) {
+  for (const rows of [[], [reviewRound(110, T(7))], [gateRed(110, T(7), "lint")]]) {
     const chain = (await runFieldTrials({ pulls: later, rows: core(rows) })).chain;
     assert.equal(chain.chains[0]!.verdict, "unmeasurable");
     assert.equal(chain.chains[0]!.evidence.reason, "no-observed-class-exposure");
@@ -238,13 +265,30 @@ test("W1-T15383 criterion 3: an unmerged lesson task is unmeasurable not held", 
   assert.equal(unprovided.chain.verdicts.held, 0);
 
   // A partial ledger read cannot stand behind held either — but a recurrence it did see is still a recurrence.
-  const partialGreen = await runFieldTrials({ pulls: later, rows: core(partial([gateRed(110, T(7), "lint")])) });
+  const ciPrs = [checked(110, { "unit-tests": "SUCCESS" })];
+  const partialGreen = await runFieldTrials({ pulls: later, rows: core(partial([])), ciPrs });
   assert.ok(partialGreen.reasons.includes("core:ledger:ledger-source-invalid-timestamp"), partialGreen.reasons.join(","));
   assert.equal(partialGreen.chain.chains[0]!.verdict, "unmeasurable");
   const partialRed = (await runFieldTrials({ pulls: later, rows: core(partial([gateRed(110, T(7))])) })).chain;
   assert.equal(partialRed.chains[0]!.verdict, "recurred");
-  // The same lint red from a complete read IS an observed exposure: the discriminating control for the two above.
-  assert.equal((await runFieldTrials({ pulls: later, rows: core([gateRed(110, T(7), "lint")]) })).chain.chains[0]!.verdict, "held");
+  assert.equal((await runFieldTrials({ pulls: later, rows: core([]), ciPrs })).chain.chains[0]!.verdict, "held");
+
+  const findingKey = reviewFindingClassKey({ category: "correctness", path: "src/lib/ledger.ts", mechanism: "write races read" });
+  const shards = { "W1-LESSON.yaml": taskShard("W1-LESSON", `review-finding:${findingKey}`) };
+  const posted = { ts: T(7), step: "review.posted", task_id: "W1-A", pr_url: `https://github.com/${REPO}/pull/110` };
+  for (const finding_capture_state of ["unavailable", "partial"]) {
+    const unobserved = await runFieldTrials({ pulls: later, shards, rows: core([{ ...posted, finding_capture_state }]) });
+    assert.equal(unobserved.chain.chains[0]!.evidence.reason, "no-observed-class-exposure");
+  }
+  const reviewed = await runFieldTrials({ pulls: later, shards, rows: core([{ ...posted, finding_capture_state: "zero" }]) });
+  assert.equal(reviewed.chain.chains[0]!.verdict, "held");
+  const captured = { ...posted, finding_capture_state: "captured", finding_verified_count: 1,
+    head_sha: "sha-110-0", review_decision_digest: "decision-110" };
+  const otherFinding = { ...finding(110, T(7), "W1-A", "unrelated mechanism"), review_decision_digest: "decision-110" };
+  const missing = await runFieldTrials({ pulls: later, shards, rows: core([captured]) });
+  assert.equal(missing.chain.chains[0]!.verdict, "unmeasurable");
+  const seen = await runFieldTrials({ pulls: later, shards, rows: core([captured, otherFinding, otherFinding]) });
+  assert.equal(seen.chain.chains[0]!.verdict, "held");
 });
 
 test("W1-T15383: an origin that names no finding class is no lesson, and an unsupplied shard set is said so", () => {
