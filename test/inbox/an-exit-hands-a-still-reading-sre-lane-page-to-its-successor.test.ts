@@ -7,7 +7,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { closeDaemonCleanup, restartExitHasSuccessor, sreLanePageHandoff } from "#src/cli/commands/daemon.js";
+import { closeDaemonCleanup, SUCCESSOR_PROOF_STEP, sreLanePageHandoff, successorProvenBy } from "#src/cli/commands/daemon.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import type { IssueGateway } from "#src/lib/escalate.js";
 import {
   escalateSreLaneUnresolved,
@@ -22,7 +23,9 @@ type Row = { step: string } & Record<string, unknown>;
 function exitWithPage(beforeExit?: (page: ReturnType<typeof sreLanePageHandoff>) => void, successor = true) {
   const rows: Row[] = [];
   const page = sreLanePageHandoff();
-  if (successor) page.successorFollows();
+  // The daemon's handoff logger marks a successor exactly as daemonCommand wires it (src/cli/commands/daemon.ts).
+  const handoffLog = (step: string) => { if (successorProvenBy(step)) page.successorFollows(); };
+  handoffLog(successor ? SUCCESSOR_PROOF_STEP : "daemon.freshness_exit");
   let settle: () => void = () => {};
   const paged = new Promise<void>((resolve) => { settle = resolve; });
   beforeExit?.(page);
@@ -54,6 +57,17 @@ test("W1-T15431 an exit no successor follows still waits for a still-reading SRE
   await run.exit;
   const after = run.rows.filter((row) => row.step === "daemon.exit_after_release");
   assert.deepEqual(after, [{ step: "daemon.exit_after_release", sre_lane_page_ms: 0, total_ms: 0 }]);
+  // A heap-pressure or stale restart exits 75: under launchd no flag marks it, and under the container supervisor the
+  // flag stays set after its retry cap and docker's restart budget are spent. Neither proves a successor starts.
+  for (const step of ["daemon.freshness_exit", "daemon.heap_pressure_exit", "daemon.restart_in_place", "daemon.summary", "daemon.handoff_refused"]) {
+    assert.equal(successorProvenBy(step), false, step);
+  }
+  assert.equal(successorProvenBy(SUCCESSOR_PROOF_STEP), true);
+  // daemonCommand marks a successor at exactly one site, the handoff logger, behind that proof.
+  const source = readFileSync(join(REPO_ROOT, "src/cli/commands/daemon.ts"), "utf8");
+  const marks = source.split("\n").filter((line) => /srePage\.successorFollows\(\)/.test(line));
+  assert.equal(marks.length, 1, `positive control: the census sees the marking site (${marks.length})`);
+  assert.match(marks[0]!, /if \(successorProvenBy\(step\)\) srePage\.successorFollows\(\)/);
 });
 
 test("W1-T15431 an exit still waits for an SRE lane page that is already writing", async () => {
@@ -121,18 +135,4 @@ test("W1-T15431 a handed-off SRE lane clear closes no issue and writes no row", 
   await escalateSreLaneUnresolvedCleared({ stateRoot: info.stateRoot, instance: "core" }, f.ctx, sreLanePageHandoff().mayWrite);
   assert.equal(f.closed.length, 1, "the successor's clear closes the issue");
   assert.deepEqual(f.steps(), [SRE_LANE_UNRESOLVED_ESCALATED_STEP, SRE_LANE_UNRESOLVED_CLEARED_STEP]);
-});
-
-test("W1-T15431 a restart exit counts as followed only under the supervisor that restarts it", () => {
-  const supervised = { RMD_IDLE_STARVED_SUPERVISED: "1" };
-  assert.equal(restartExitHasSuccessor("stale", supervised), true);
-  assert.equal(restartExitHasSuccessor("heap_pressure", supervised), true);
-  // A foreground `rmd daemon` that exits 75 has no supervisor to start a successor: its page is waited on.
-  assert.equal(restartExitHasSuccessor("heap_pressure", {}), false);
-  assert.equal(restartExitHasSuccessor("stale", {}), false);
-  assert.equal(restartExitHasSuccessor("heap_pressure", { RMD_IDLE_STARVED_SUPERVISED: "0" }), false);
-  // A plain stop is never a restart, supervised or not.
-  for (const reason of ["stopped", "max_reached", "blocked", "error", "idle_starved", undefined]) {
-    assert.equal(restartExitHasSuccessor(reason, supervised), false, String(reason));
-  }
 });

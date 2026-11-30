@@ -3178,7 +3178,7 @@ export async function daemonCommand(
         handoff: deps.handoff ?? createDaemonHandoff({ stateDir: join(config.root, "state"),
           activeDir: effectiveRepoRoot, activeSha: daemonLoadedCodeSha, daemonArgs: rest,
           // W1-T15431: a yield to a ready standby means a successor is running, and its boot pages the SRE lane.
-          log: (step, extra) => { if (step === "daemon.handoff_yielded") srePage.successorFollows(); log(step, extra); },
+          log: (step, extra) => { if (successorProvenBy(step)) srePage.successorFollows(); log(step, extra); },
           prepareSlot: createSlotPreparer({ repoDir: effectiveRepoRoot, gensDir: daemonSlotsDir(join(config.root, "state")),
             log: (step, extra) => log(step.replace(/^serve\./, "daemon."), extra) }) }),
         consumeRestartRequest: () => {
@@ -3547,8 +3547,6 @@ export async function daemonCommand(
       },
       opts,
     );
-    // W1-T15431: a restart exit is followed by a successor whose own boot runs the SRE lane page, but only under a supervisor.
-    if (restartExitHasSuccessor(summary.stopReason)) srePage.successorFollows();
     writeSyncLine(1, "\n" + renderDaemonSummary(summary));
     // The pure stop-reason -> exit-code mapping lives in lib/daemon.ts
     // (`daemonExitCode`), unit-tested there with no process spawn (Rule 18):
@@ -3638,13 +3636,14 @@ export async function closeDaemonCleanup(
 }
 
 /**
- * W1-T15431: whether a restart exit (stale code or heap pressure, exit 75) is followed by a successor. Only the container
- * supervisor (deploy/entrypoint-supervise.sh) restarts one, in-container or through docker's restart policy; it marks a
- * `./bin/rmd daemon` it runs with RMD_IDLE_STARVED_SUPERVISED=1. A foreground `rmd daemon` exits 75 with nothing to
- * follow it, so its page is waited on. Read from process.env: a spawn writes a child's environment.
+ * W1-T15431: the one positive proof that a successor runs: a yield to a standby that is already up and ready
+ * (`daemon.handoff_yielded`), whose own boot pages the SRE lane. A restart exit (stale code or heap pressure, exit 75)
+ * proves nothing: launchd's unit carries no supervisor flag, and the container supervisor's flag stays set after its
+ * retry cap and docker's restart budget are spent, when no successor starts. So a restart waits for its page.
  */
-export function restartExitHasSuccessor(stopReason: string | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
-  return (stopReason === "stale" || stopReason === "heap_pressure") && env.RMD_IDLE_STARVED_SUPERVISED === "1";
+export const SUCCESSOR_PROOF_STEP = "daemon.handoff_yielded" as const;
+export function successorProvenBy(step: string): boolean {
+  return step === SUCCESSOR_PROOF_STEP;
 }
 
 /** W1-T14873 / W1-T15431: work an exit finishes after the drain lock is released. */
