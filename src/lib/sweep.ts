@@ -20887,13 +20887,13 @@ function priorActionsFromLedger(
           typeof line.review_input_digest === "string" ? line.review_input_digest : undefined,
         );
         if (line.step === "review.posted") {
-          reviewDelivered.add(key);
           const postedAt = typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN;
           if (!Number.isNaN(postedAt) && postedAt > (reviewPostedAt.get(key) ?? Number.NEGATIVE_INFINITY)) reviewPostedAt.set(key, postedAt);
-          if (line.state === "failure") {
-            reviewDeliveredFailureAt.set(key, typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN);
-          } else {
-            reviewDeliveredFailureAt.delete(key);
+          // A pending status records a claim. Only a completed verdict settles the key.
+          if (line.state === "success" || line.state === "failure") {
+            reviewDelivered.add(key);
+            if (line.state === "failure") reviewDeliveredFailureAt.set(key, postedAt);
+            else reviewDeliveredFailureAt.delete(key);
           }
         } else if (isPostReviewDiffCeilingRefusal(line.reason)) {
           reviewDiffCeilingRefused.add(key);
