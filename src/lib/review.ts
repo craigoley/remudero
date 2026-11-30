@@ -13346,7 +13346,7 @@ export function reviewHeadHoldDir(ledgerPath: string): string {
 }
 
 /** W1-T15111: one hold record as written. `pid`/`host`/`startedAt` are the holder identity {@link isHolderStale} judges. */
-export interface ReviewHeadHoldRecord { pid: number; host: string; startedAt: string; pr_url: string; head_sha: string }
+export interface ReviewHeadHoldRecord { pid: number; host: string; startedAt: string; pr_url: string; head_sha: string; run_id?: string }
 
 const reviewHeadHoldKey = (prUrl: string, headSha: string): string => `${prUrl}\u0000${headSha}`;
 const reviewHeadHoldFile = (prUrl: string, headSha: string, pid: number): string =>
@@ -13359,13 +13359,13 @@ const reviewHeadHolds = new Map<string, { count: number; anchored: Set<string> }
  *  pending claim and releases it on every exit (runReview and reviewCommand, through src/lib/sweep.ts holdReviewOfHead).
  *  Counted, so nested holds of one head release independently; the returned release is idempotent. The last release of a
  *  key removes every record {@link anchorReviewHeadHold} wrote for it, so the record lives exactly as long as the hold. */
-export function holdReviewHead(pr: { prUrl: string; headSha: string }): () => void {
+export function holdReviewHead(pr: { prUrl: string; headSha: string }, ledgerPath?: string, runId?: string): () => void {
   const key = reviewHeadHoldKey(pr.prUrl, pr.headSha);
   const held = reviewHeadHolds.get(key) ?? { count: 0, anchored: new Set<string>() };
   held.count++;
   reviewHeadHolds.set(key, held);
   let released = false;
-  return () => {
+  const release = (): void => {
     if (released) return;
     released = true;
     held.count--;
@@ -13375,6 +13375,14 @@ export function holdReviewHead(pr: { prUrl: string; headSha: string }): () => vo
       try { unlinkSync(path); } catch { /* already gone: a release is idempotent */ }
     }
   };
+  try {
+    if (ledgerPath !== undefined) anchorReviewHeadHold(pr.prUrl, pr.headSha, ledgerPath,
+      { pid: process.pid, startedAt: systemClock.iso() }, runId);
+  } catch (error) {
+    release();
+    throw error;
+  }
+  return release;
 }
 
 /** W1-T15111: whether a review running in this process holds this PR head. */
@@ -13387,13 +13395,14 @@ export function reviewHeadHeldHere(prUrl: string, headSha: string): boolean {
  *  record is never written for a review that is not running. Called before the claim row is appended, so no reader sees a
  *  marked claim before its record. Idempotent per directory. */
 export function anchorReviewHeadHold(prUrl: string, headSha: string, ledgerPath: string,
-  identity: Pick<ReviewHeadHoldRecord, "pid" | "startedAt"> = { pid: process.pid, startedAt: systemClock.iso() }): boolean {
+  identity: Pick<ReviewHeadHoldRecord, "pid" | "startedAt"> = { pid: process.pid, startedAt: systemClock.iso() }, runId?: string): boolean {
   const held = reviewHeadHolds.get(reviewHeadHoldKey(prUrl, headSha));
   if (held === undefined || held.count === 0) return false;
   const dir = reviewHeadHoldDir(ledgerPath);
   const path = join(dir, reviewHeadHoldFile(prUrl, headSha, identity.pid));
   if (held.anchored.has(path) && existsSync(path)) return true;
-  const record: ReviewHeadHoldRecord = { pid: identity.pid, host: hostname(), startedAt: identity.startedAt, pr_url: prUrl, head_sha: headSha };
+  const record: ReviewHeadHoldRecord = { pid: identity.pid, host: hostname(), startedAt: identity.startedAt, pr_url: prUrl, head_sha: headSha,
+    ...(runId === undefined ? {} : { run_id: runId }) };
   mkdirSync(dir, { recursive: true });
   writeAtomic(path, JSON.stringify(record));
   held.anchored.add(path);
@@ -13406,6 +13415,16 @@ export interface LiveReviewHeadHoldersOpts extends Partial<IsHolderStaleOpts> {
   /** Injected directory listing (tests); defaults to the real one. */
   readDir?: (dir: string) => string[];
   readFile?: (path: string) => string;
+  /** Process-state probe; Linux zombies have exited even while their parent has not reaped them. */
+  isPidZombie?: (pid: number) => boolean;
+}
+
+function defaultIsPidZombie(pid: number): boolean {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const close = stat.lastIndexOf(")");
+    return close >= 0 && stat.slice(close + 2).split(" ")[0] === "Z";
+  } catch { return false; }
 }
 
 /** W1-T15111: the holders whose record beside `ledgerPath` names `headSha` (and `prUrl`, when given) and whose holder is
@@ -13438,7 +13457,7 @@ export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts:
     if (typeof record.pid !== "number" || typeof record.host !== "string" || typeof record.startedAt !== "string") continue;
     if (!sameHost(record.host, myHost)) continue;
     const holder = { pid: record.pid, host: record.host, startedAt: record.startedAt };
-    if (isHolderStale(holder, { ...opts, isPidAlive: opts.isPidAlive ?? defaultIsPidAlive })) continue;
+    if ((opts.isPidZombie ?? defaultIsPidZombie)(record.pid) || isHolderStale(holder, { ...opts, isPidAlive: opts.isPidAlive ?? defaultIsPidAlive })) continue;
     out.push(record as ReviewHeadHoldRecord);
   }
   return out;
@@ -14990,6 +15009,15 @@ export interface PostReviewPendingResult {
  * readable age at/past TTL reclaims, naming the replaced run. Posted `run_id` supplies sweep.ts's
  * `OpenPrView.reviewPendingSince` staleness clock. */
 export async function postReviewPending(opts: PostReviewPendingOpts): Promise<PostReviewPendingResult> {
+  // A caller's head hold begins before this method. Publish it synchronously, before the first lifecycle/GitHub await,
+  // so a fix child can see the active review even while the pending status is delayed or fails.
+  const ownerIdentity = opts.ownerIdentity ?? { pid: process.pid, startedAt: new Date().toISOString() };
+  let headHoldAnchored = false;
+  if (opts.prUrl !== undefined) try {
+    headHoldAnchored = anchorReviewHeadHold(opts.prUrl, opts.sha, opts.ledgerPath, ownerIdentity, opts.runId);
+  } catch (error) {
+    console.warn(`review: the head hold record for ${opts.prUrl} at ${opts.sha.slice(0, 12)} could not be written: ${String((error as Error)?.message ?? error)}`);
+  }
   const lifecycle = await readReviewLifecycle(opts.fetchLifecycle);
   if (lifecycle.merged || lifecycle.closed) {
     const closed = lifecycle.merged ? "merged" : "closed";
@@ -15141,7 +15169,6 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
         `${opts.reviewEngineRevision?.slice(0, 7) ?? "unknown"} (prior run ${finishedPriorRunId})`
       : `remudero-review: review in progress (owned by run ${opts.runId})`
   ).slice(0, 140);
-  const ownerIdentity = opts.ownerIdentity ?? { pid: process.pid, startedAt: new Date().toISOString() };
   const result = await postReviewStatusGuarded({
     owner: opts.owner,
     repo: opts.repo,
@@ -15163,9 +15190,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
   });
   if (result.posted) {
     // An unwritable record leaves the claim unmarked, so it falls back to the owner-pid rule rather than reading as ended.
-    let headHoldAnchored = false;
     try {
-      headHoldAnchored = opts.prUrl !== undefined && anchorReviewHeadHold(opts.prUrl, opts.sha, opts.ledgerPath, ownerIdentity);
+      headHoldAnchored ||= opts.prUrl !== undefined && anchorReviewHeadHold(opts.prUrl, opts.sha, opts.ledgerPath, ownerIdentity, opts.runId);
     } catch (error) {
       console.warn(`review: the head hold record for ${opts.prUrl} at ${opts.sha.slice(0, 12)} could not be written: ${String((error as Error)?.message ?? error)}`);
     }
