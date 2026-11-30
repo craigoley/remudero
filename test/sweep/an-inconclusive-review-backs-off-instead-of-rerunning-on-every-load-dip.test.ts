@@ -118,6 +118,19 @@ test("W1-T15007 criterion 1 preserves non-review waits while pacing review rerun
   assert.match(result.reason, /escalates after .* passes on this head/);
 });
 
+test("W1-T15007 criterion 1 names the backoff while a live review owner is in flight", () => {
+  const liveOwner = {
+    ...pr,
+    pendingProofWaitReason: "proof inconclusive under host load 2 times — backoff has 5m remaining",
+  };
+  const result = deriveDisposition(liveOwner, DEFAULT_SWEEP_POLICY, began);
+
+  assert.equal(result.disposition, "wait");
+  assert.equal(result.blocker, "awaiting-review");
+  assert.match(result.reason, /a review is already in flight, waiting/);
+  assert.match(result.reason, /backoff has 5m remaining/);
+});
+
 test("the claim rechecks the cooldown when another review finishes after sweep selection", async t => {
   const dir = mkdtempSync(join(tmpdir(), "rmd-load-backoff-claim-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

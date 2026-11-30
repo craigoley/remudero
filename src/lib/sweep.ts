@@ -15366,6 +15366,11 @@ export function deriveDisposition(
     return { disposition: "wait", blocker: "awaiting-review", reason: proofWait };
   }
   const reason = rule.reason(pr, policy, ageDays, now);
+  // A live in-process reviewer already selects the awaiting-review wait row. Preserve that row's
+  // disposition and diagnosis while still exposing the proof cooldown on every sweep.
+  if (proofWait !== undefined && rule.disposition === "wait" && rule.blocker === "awaiting-review") {
+    return { disposition: rule.disposition, blocker: rule.blocker, reason: `${reason} — ${proofWait}` };
+  }
   // W1-T1201: the clamp can only ever SUPPRESS the bare stale row, the only row reading the
   // computed scalar. When the raw activity age would have crossed that threshold and the clamped
   // age does not, that suppression is a BROKEN-CLOCK SIGNAL, so it is folded into whichever other
