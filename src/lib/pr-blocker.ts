@@ -272,6 +272,8 @@ export interface SloRungInput {
   blockerAgeMs: number;
   /** W1-T15382 — {@link blockerDeadlineMs} for this blocker. Undefined is unmeasured: no rung is taken by age. */
   deadlineMs?: number;
+  /** The strike ladder already selected a remedy, or the operator response window has elapsed. */
+  ageQualified?: true;
   /** Every rung row for the task/PR, across heads; the rebuild caps read all of it. */
   rungHistory: readonly SloRungTaken[];
   nowMs: number;
@@ -285,8 +287,12 @@ export interface SloRungDecision {
   deadlineMs: number | undefined;
 }
 
+export function isPastBlockerDeadline(ageMs: number, deadlineMs: number | undefined): boolean {
+  return deadlineMs !== undefined && Number.isFinite(ageMs) && ageMs > deadlineMs;
+}
+
 const pastDeadline = (input: SloRungInput): boolean =>
-  input.deadlineMs !== undefined && Number.isFinite(input.blockerAgeMs) && input.blockerAgeMs >= input.deadlineMs;
+  input.ageQualified === true || isPastBlockerDeadline(input.blockerAgeMs, input.deadlineMs);
 
 export const utcDayOf = (ms: number): number => Math.floor(ms / MS_PER_UTC_DAY);
 

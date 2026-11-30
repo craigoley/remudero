@@ -57,7 +57,8 @@ test("W1-T15382 criterion 1: each blocker class's deadline is the p95 of its own
   assert.equal(slow.deadlineMs, conflict);
   assert.equal(fast.rung, "refresh", "the same two hours is far past awaiting-ci's measured dwell");
   assert.equal(fast.deadlineMs, ci);
-  assert.equal(blockers.decideSloRung(sloInput("conflict", conflict!, conflict)).rung, "refresh", "the rung is due at the deadline");
+  assert.equal(blockers.decideSloRung(sloInput("conflict", conflict!, conflict)).rung, "none", "the rung waits at the deadline");
+  assert.equal(blockers.decideSloRung(sloInput("conflict", conflict! + 1, conflict)).rung, "refresh", "the rung is due past the deadline");
   assert.equal(blockers.decideSloRung(sloInput("conflict", conflict! - 1, conflict)).rung, "none");
 
   // A PR that ends (its pr.terminal row) closes the episode it was in; a new head's restarted clock starts a new one.
@@ -112,16 +113,19 @@ test("W1-T15382 criterion 3: adaptive WIP and the sweep rung read one dwell dead
     assert.equal(blockers.decideSloRung(sloInput(blocker, ageNow, deadline)).rung, "none", `${blocker} under its deadline`);
     assert.equal(wip.deriveStuckOwnedCount(lines, [900], NOW), 0, `${blocker}: WIP agrees it is not stuck yet`);
     assert.equal(wip.deriveMovableStuckOwnedCount(lines, [900], NOW), 0);
-    assert.notEqual(blockers.decideSloRung(sloInput(blocker, ageNow + MIN, deadline)).rung, "none", `${blocker} at its deadline`);
-    assert.equal(wip.deriveStuckOwnedCount(lines, [900], NOW + MIN), 1, `${blocker}: WIP turns stuck at the same instant`);
-    assert.equal(wip.deriveMovableStuckOwnedCount(lines, [900], NOW + MIN), 1);
+    assert.equal(blockers.decideSloRung(sloInput(blocker, ageNow + MIN, deadline)).rung, "none", `${blocker} at its deadline`);
+    assert.equal(wip.deriveStuckOwnedCount(lines, [900], NOW + MIN), 0);
+    assert.equal(wip.deriveMovableStuckOwnedCount(lines, [900], NOW + MIN), 0);
+    assert.equal(blockers.decideSloRung(sloInput(blocker, ageNow + MIN + 1, deadline)).rung, "refresh");
+    assert.equal(wip.deriveStuckOwnedCount(lines, [900], NOW + MIN + 1), 1, `${blocker}: WIP turns stuck at the same instant`);
+    assert.equal(wip.deriveMovableStuckOwnedCount(lines, [900], NOW + MIN + 1), 1);
   }
   const flow = wip.assembleAdaptiveQueueFlow({
     lines: [...history, disposed(900, "other", NOW, NOW - HOUR)], ownedPrNumbers: [900], nowMs: NOW, baseLimit: 4,
     trailingMergedCount: 0, readHeadroom: () => 0.5,
   });
   assert.deepEqual([flow.stuckOwnedCount, flow.movableStuckOwnedCount], [1, 1],
-    "an hour is past other's measured dwell of 57 minutes, though it was inside the old fixed clock");
+    "an hour is past other's measured dwell of 57 minutes");
 });
 
 test("W1-T15382 criterion 4: no SLO path carries a fixed time constant", async () => {

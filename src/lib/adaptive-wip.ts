@@ -20,7 +20,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { clockFromMillisFn, type Clock } from "./clock.js";
 import { LEDGER_ROTATION_LOCK_SUFFIX } from "./ledger-path.js";
 import { ledgerLivePath, readLedgerUnionRecords } from "./ledger-union.js";
-import { blockerDeadlines, blockerDwellFromLedger, type PrBlocker } from "./pr-blocker.js";
+import { blockerDeadlines, blockerDwellFromLedger, isPastBlockerDeadline, type PrBlocker } from "./pr-blocker.js";
 
 /** BACKSTOP ONLY: the adaptive bound never exceeds this multiple of the base limit. */
 export const WIP_BOUND_BACKSTOP_MULTIPLE = 3;
@@ -78,8 +78,7 @@ function* stuckOwnedClasses(
     const ts = typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
     const ageAtRow = typeof row.blocker_age_ms === "number" ? row.blocker_age_ms : NaN;
     if (!Number.isFinite(ts) || !Number.isFinite(ageAtRow)) continue;
-    const deadlineMs = deadlineOf(blocker as PrBlocker);
-    if (deadlineMs !== undefined && ageAtRow + Math.max(0, nowMs - ts) >= deadlineMs) yield cls;
+    if (isPastBlockerDeadline(ageAtRow + Math.max(0, nowMs - ts), deadlineOf(blocker as PrBlocker))) yield cls;
   }
 }
 

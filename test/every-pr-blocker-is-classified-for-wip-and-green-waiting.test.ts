@@ -52,7 +52,7 @@ test("W1-T9673: a security hold past its slo counts as a stuck owned pr", () => 
   ];
   assert.equal(wip.deriveStuckOwnedCount(lines, [1, 2, 3, 4], NOW), 2,
     "both security holds past the SLO are stuck; one under it and awaiting-arm are not");
-  assert.equal(wip.deriveStuckOwnedCount(lines, [3], NOW + deadline), 1, "a young hold turns stuck as it ages");
+  assert.equal(wip.deriveStuckOwnedCount(lines, [3], NOW + deadline + 1), 1, "a young hold turns stuck after its deadline");
 });
 
 test("W1-T9673: green work waiting counts a security-held pr and names its blocker", () => {

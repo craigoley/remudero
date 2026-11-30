@@ -130,7 +130,7 @@ test("a replay of #8954's hold rows yields a rung action within 45 minutes", () 
   assert.ok(firstActionAt.at !== undefined, "the replay yields no rung action at all");
   assert.equal(firstActionAt.rung, "rebuild");
   assert.ok(firstActionAt.at - start <= DEADLINE + 2 * MIN, `first action ${(firstActionAt.at - start) / MIN} min in`);
-  assert.ok(firstActionAt.at - start >= DEADLINE, "never before the SLO");
+  assert.ok(firstActionAt.at - start > DEADLINE, "only past the SLO");
   assert.ok(actions > 400, "once over the SLO every pass has a rung to take until one is recorded");
 });
 
@@ -225,6 +225,10 @@ test("W1-T15382 criterion 1: each blocker class's deadline is the p95 of its own
   await fast.sweep([basePr({ repeatedFixRefusal: "the worker changed nothing" })]);
   assert.deepEqual(fast.calls, ["close"], "past its own class's p95, the hold rebuilds");
   assert.equal(fast.logs.find(l => l.step === "sweep.slo_rung")?.extra.rung, "rebuild");
+  const atDeadline = fixture(t, DEADLINE / MIN, [], [...DWELL, ...clearedDwell("conflict", 120, 8000)]);
+  await atDeadline.sweep([basePr({ repeatedFixRefusal: "the worker changed nothing" })]);
+  assert.deepEqual(atDeadline.calls, ["refresh"], "at p95 the ordinary ladder still acts");
+  assert.equal(atDeadline.logs.some(l => l.step === "sweep.slo_rung"), false, "at p95 no SLO rung is taken");
   const patient = fixture(t, 50, [], slow);
   await patient.sweep([basePr({ repeatedFixRefusal: "the worker changed nothing" })]);
   assert.deepEqual(patient.calls, ["refresh"], "inside its own class's p95, the ordinary ladder acts");

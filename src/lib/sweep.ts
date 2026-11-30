@@ -26850,6 +26850,7 @@ async function runSweepPinned(
         if (!effects || pr.taskId === undefined || input.requeueable !== true || (!deps.fixProgressJudge && rebuilds >= 2)) unavailable.push("rebuild");
         const sloDecision = decideSloRung({
           blocker: slo.blocker, owner: slo.owner, blockerAgeMs: slo.ageMs, deadlineMs: slo.deadlineMs, nowMs: now,
+          ageQualified: slo.held === undefined ? undefined : true,
           rungHistory: deps.fixProgressJudge ? rungHistory.filter(row => row.rung === "refresh") : rungHistory, unavailable,
           reasonClass: slo.noOp ? "no-op-hold" : decision.rung === "hold" ? "ladder-hold" : "other",
         });
@@ -26894,12 +26895,10 @@ async function runSweepPinned(
         while (history.filter(row => row.rung === "rebuild").length < rebuilds) {
           history.push({ rung: "rebuild", atMs: now, atThisHead: false });
         }
-        // The ladder (or the SLO rung above) already chose this rebuild, so the judge is asked whatever the age: the
-        // deadline is the age itself, never a fixed clock (W1-T15382).
-        const ageMs = slo?.ageMs ?? 0;
+        // Remedy selection already ran. The judge decides whether the proposed repair can make progress.
         const progress = await judgeSloRebuild({
           blocker: slo?.blocker ?? "strikes-exhausted", owner: slo?.owner ?? "strike-ladder",
-          blockerAgeMs: ageMs, deadlineMs: ageMs, reasonClass: "no-op-hold",
+          blockerAgeMs: slo?.ageMs ?? 0, deadlineMs: slo?.deadlineMs, ageQualified: true, reasonClass: "no-op-hold",
           nowMs: now, rungHistory: history, unavailable: ["refresh"],
         }, await buildFixProgressInputWithHostedProofs({ redClassNames: prRedClassNames(pr), pendingChecks: pr.pendingRequiredChecks, ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
           currentRed: redCheckNames(pr), ledger: strikeLadderRows, operatorAnswer: pr.pendingAnswer?.constraint }, deps.readHostedProofResults),
