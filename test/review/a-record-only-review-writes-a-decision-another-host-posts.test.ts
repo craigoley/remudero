@@ -108,6 +108,8 @@ test("W1-T15438 a decision record with a missing or malformed field is refused, 
   assert.match(refused((r) => { r.head_sha = "abc"; }), /head_sha/);
   assert.match(refused((r) => { delete r.pr_url; }), /pr_url/);
   assert.match(refused((r) => { r.reviewer_code = { status: "fresh" }; }), /fresh reviewer_code/);
+  assert.match(refused((r) => { delete r.reviewer_code; }), /missing reviewer_code/);
+  assert.match(refused((r) => { r.reviewer_code = { status: "warm" }; }), /missing reviewer_code/);
   assert.match(refused((r) => { delete r.verdict; }), /verdict/);
   assert.match(refused((r) => { r.pr_number = 0; }), /pr_number/);
   assert.equal(parseReviewDecisionRecord("{").ok, false);
