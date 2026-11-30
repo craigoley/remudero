@@ -2,6 +2,7 @@ import { settledSpansByClass } from "./cost-anomaly.js";
 import { restartCycleLedgerRows, restartCycleRow } from "./restart-cycle.js";
 import { createHash } from "node:crypto";
 import { GH_CHECK_IDENTITY_UNREADABLE } from "./poll-read-retry.js";
+import { computeFlowAllocation, createFlowAllocationReader, readFlowAllocationMode, type FlowAllocationReading } from "./flow-allocation.js";
 import type { DaemonHandoff, HandoffAttempt } from "./daemon-handoff.js";
 import { join } from "node:path";
 import type { LedgerRecord } from "./retro.js";
@@ -127,6 +128,7 @@ import type { GhRateLimitBuckets } from "./daemon-health.js";
 import type { CostGovernorResult, LightPassScopeName, MemoryGovernorResult, QueueGovernorResult, SweepConflictGarden } from "./sweep.js";
 // Value imports are cycle-free: sweep.ts imports nothing from here (W1-T3691, W1-T2744).
 import {
+  DEFAULT_SWEEP_POLICY,
   drainInboxDraftBatches,
   detectStaleBody,
   trackStaleReviewerSkipRecurrence,
@@ -2058,6 +2060,8 @@ export interface DaemonDeps {
   now?: () => Date;
   /** One ledger line per tick/task/terminal reason (reuses run-task's ledger). */
   log?: (step: string, extra?: Record<string, unknown>) => void;
+  /** Host-wide observation port. The live daemon reads the snapshot and reservation stores. */
+  readFlowAllocation?: (now: number) => FlowAllocationReading;
   /** The level-triggered PR-pipeline reconciler: the same entry point `rmd sweep` invokes, wired here so
    *  it runs once per poll iteration, re-deriving every open PR to a disposition and taking its gated
    *  action. Best-effort, and called alongside dispatch, never instead of it (W1-T77, ratifies P22).
@@ -5752,6 +5756,8 @@ export async function runDaemon(
   // The Clock port (W1-T2897): `deps.now` keeps its legacy `() => Date` shape (many tests inject
   // it directly), adapted here once for every reading this loop needs.
   const daemonClock: Clock = clockFromDateFn(deps.now);
+  const readFlowAllocation = deps.readFlowAllocation ?? (deps.fleetLane ? createFlowAllocationReader() : undefined);
+  const { mode: flowAllocationMode, policy_error: flowPolicyError } = readFlowAllocation ? readFlowAllocationMode() : {};
   // W1-T8883: the heap-ceiling shadow learns from live heap samples kept across boots (7 days) and ledgers the ceiling
   // it would propose, at start and hourly. REPORT ONLY: the ceiling in force is unchanged. Needs the state directory.
   const heapShadowStateDir = deps.fleetLane?.stateDir ?? deps.plainBackfill?.stateDir;
@@ -8389,6 +8395,24 @@ export async function runDaemon(
     // no row has within one poll interval; a throwing sampler rides it as mem_telemetry, never escapes it.
     log("daemon.tick", { poll_interval_ms: pollIntervalMs, ...tickMemorySample(deps, daemonClock.now(), pollIntervalMs, tickMemory),
       ...(conflictReceipts ? { conflict_garden_stopped: [...conflictGovernorState.stopped], conflict_garden_error: conflictGovernorState.error } : {}) });
+    if (readFlowAllocation) {
+      const now = daemonClock.now();
+      let observation: FlowAllocationReading;
+      try { observation = readFlowAllocation(now); }
+      catch (error) {
+        // An unavailable observation still gets a tick row, with the read failure attached.
+        observation = { snapshots: [], unreadable_snapshots: 0, snapshot_read_error: reportingFaultDetail(error) };
+      }
+      const { snapshots, ...reading } = observation;
+      const allocation = computeFlowAllocation({ snapshots, now, mode: flowAllocationMode,
+        hostWorkerBudget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget,
+        wipLimit: opts.wipLimit ?? DEFAULT_SWEEP_POLICY.wipLimit });
+      try {
+        deps.log?.("flow.allocation", { ...allocation, ...reading, ...(flowPolicyError ? { policy_error: flowPolicyError } : {}) });
+      } catch (error) {
+        void error; // A failed observation write cannot stop admissions or change idle and no-start accounting.
+      }
+    }
     const noStartPage = judgeNoStart();
     if (noStartPage) await noStartPage;
     deps.bootPhases?.firstTick(log);
