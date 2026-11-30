@@ -127,3 +127,11 @@ test("a saved generated repair cannot carry a protected instrument edit past sco
   assert.deepEqual(pushes, []);
   assert.equal(repo.git("rev-parse", "HEAD"), headSha);
 });
+
+test("a registered instrument baseline still requires operator scope approval", async t => {
+  const { result, repo, headSha, rows, pushes } = await runRound(t, [instrument], [instrument]);
+  assert.equal(result.reason, "instrument scope escalation undelivered");
+  assert.equal(rows.some(row => row.outcome === "regenerable-admitted"), false);
+  assert.deepEqual(pushes, []);
+  assert.equal(repo.git("rev-parse", "HEAD"), headSha);
+});
