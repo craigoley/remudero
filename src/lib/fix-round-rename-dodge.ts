@@ -106,6 +106,18 @@ function* scanSourceTokens(source: string, values?: string): Generator<{ kind: S
   }
 }
 
+/** A backtick inside an Acorn string or regexp token cannot be a template tail for the fragment repair below. */
+function backtickIsInsideStringOrRegExp(line: string, at: number): boolean {
+  try {
+    for (const token of tokenizer(line, { ecmaVersion: "latest", sourceType: "module" })) {
+      if ((token.type === tokTypes.regexp || token.type.label === "string") && token.start <= at && at < token.end) return true;
+    }
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  return false;
+}
+
 /** Type keywords: in a type they name a type, not a binding (`: any` → `: Payload` is no rename). */
 const TYPE_KEYWORDS: ReadonlySet<SyntaxKind> = new Set([
   SyntaxKind.AnyKeyword, SyntaxKind.BooleanKeyword, SyntaxKind.NeverKeyword, SyntaxKind.NumberKeyword, SyntaxKind.ObjectKeyword,
@@ -151,7 +163,8 @@ function nameTokens(line: string, wordTokens: boolean): NameToken[] {
     return (line.match(SOURCE_TOKEN) ?? []).map((text): NameToken => ({ text, name: WORD.test(text) ? "identifier" : false, typePosition: false }));
   }
   // An isolated closing backtick has no opener. A complete line can keep its original interpretation.
-  if (/^[^`]*`(?=[ \t]*[)\].,;}])/.test(line) && lineValueSyntax(line) === undefined) {
+  const possibleTail = /^[^`]*`(?=[ \t]*[)\].,;}])/.exec(line);
+  if (possibleTail && !backtickIsInsideStringOrRegExp(line, possibleTail[0].length - 1) && lineValueSyntax(line) === undefined) {
     const closesCall = /^[^`]*`\s*[)\]}]+\s*(?:\.|\?\.)[\w$]/.test(line);
     if (closesCall || lineValueSyntax(line + "`") === undefined) line = "`" + line;
   }
