@@ -18,13 +18,14 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import {
-  acquireTestSlot, beatTestSlot, probeReservedTree, TEST_SLOT_RUN_ENV, TEST_SLOT_SILENT_BEATS,
+  acquireTestSlot, beatTestSlot, probeReservedTree, TEST_SLOT_HEARTBEAT_MS, TEST_SLOT_RUN_ENV, TEST_SLOT_SILENT_BEATS,
   TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS, testSlotProcessFacts, type TestSlotHolder, type TestSlotOptions,
 } from "#src/lib/test-slot.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const SPACING = TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS;
-const STALE_MS = (TEST_SLOT_SILENT_BEATS + 1) * SPACING;
+const SILENCE_MS = TEST_SLOT_SILENT_BEATS * TEST_SLOT_HEARTBEAT_MS;
+const STALE_MS = SILENCE_MS + 1;
 const IDLE = () => ({ cores: 8, load1: 0 });
 const failure = (code: string) => Object.assign(new Error(code), { code });
 
@@ -109,7 +110,7 @@ test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed w
   const subsequentPid = owner.pid === 600 ? 601 : 600;
   const quietTable = { [subsequentPid]: { start: Number(processStart.slice("proc:".length)) + 1 } };
   const recorded = withdrawn(time.clock.now(), {
-    pid: owner.pid!, processStart, startedAt: time.clock.iso(), heartbeatIntervalMs: SPACING * 2,
+    pid: owner.pid!, processStart, startedAt: time.clock.iso(), heartbeatIntervalMs: TEST_SLOT_HEARTBEAT_MS,
   });
   writeHolder(path, recorded);
   assert.equal(beatTestSlot({
@@ -119,6 +120,7 @@ test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed w
   }, { withdraw: true, clock: time.clock }), "withdrawn");
   const held = JSON.parse(readFileSync(path, "utf8")) as TestSlotHolder;
   assert.equal(held.heartbeatIntervalMs, undefined);
+  assert.equal(held.withdrawnHeartbeatIntervalMs, TEST_SLOT_HEARTBEAT_MS);
   assert.equal(held.heartbeatAt, time.clock.iso());
   owner.stdin.end();
   assert.deepEqual(await exited, [0, null]);
@@ -131,7 +133,7 @@ test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed w
   const scanPath = `${path}.quiescent-scan.json`;
   assert.equal(attempt(dir, time, quietTable).lease.outcome, "wait_bound_exceeded", "a fresh withdrawal is kept");
   assert.equal(existsSync(scanPath), false);
-  time.advance(TEST_SLOT_SILENT_BEATS * SPACING);
+  time.advance(SILENCE_MS);
   assert.equal(attempt(dir, time, quietTable).lease.outcome, "wait_bound_exceeded");
   assert.equal(existsSync(scanPath), false, "at the silence threshold the beat is still fresh");
   time.advance(1);
@@ -175,6 +177,26 @@ test("W1-T15110 criterion 1: a withdrawn lease is still kept while its beat is f
   assert.equal(JSON.parse(readFileSync(path, "utf8")).ownerNonce, "nonce-w");
 });
 
+test("W1-T15110: withdrawal uses the previous cadence or the production cadence for older records", t => {
+  for (const previousCadence of [TEST_SLOT_HEARTBEAT_MS * 2, undefined]) {
+    const dir = slotDir(t), path = join(dir, "slot-1.json");
+    const time = fakeTime(Date.now());
+    const beat = time.clock.iso();
+    writeHolder(path, withdrawn(time.clock.now(), {
+      startedAt: beat, heartbeatAt: beat, withdrawnHeartbeatIntervalMs: previousCadence,
+    }));
+    time.advance(TEST_SLOT_SILENT_BEATS * (previousCadence ?? TEST_SLOT_HEARTBEAT_MS));
+    assert.equal(attempt(dir, time, QUIET).lease.outcome, "wait_bound_exceeded");
+    assert.equal(existsSync(`${path}.quiescent-scan.json`), false);
+    time.advance(1);
+    assert.equal(attempt(dir, time, QUIET).lease.outcome, "wait_bound_exceeded");
+    time.advance(SPACING);
+    const terminal = attempt(dir, time, QUIET);
+    assert.equal(terminal.lease.outcome, "acquired", terminal.lease.note);
+    terminal.lease.release?.();
+  }
+});
+
 test("W1-T15110 criterion 2: a live holder is never reclaimed", t => {
   const dir = slotDir(t), path = join(dir, "slot-1.json");
   // Withdrawn, stale and quiescent, every condition of criterion 1, but the holder is a REAL live process with its
@@ -192,6 +214,21 @@ test("W1-T15110 criterion 2: a live holder is never reclaimed", t => {
     assert.equal(run.reclaimed.length, 0);
     assert.equal(run.probes, 0, "a live owner is kept before any tree probe");
     time.advance(SPACING * 10);
+  }
+  // A reused PID also answers the real liveness probe. The general stale-holder predicate sees its later
+  // process start, so this case exercises the extra liveness guard on the withdrawn-cadence fallback.
+  const reused = withdrawn(time.clock.now(), {
+    pid: live.pid!, startedAt: new Date(Date.now() - 15_000).toISOString(),
+  });
+  writeHolder(path, reused);
+  const reusedStart = start.startsWith("proc:") ? Number(start.slice("proc:".length)) : 800;
+  const reuseTable = { ...QUIET, [live.pid!]: { start: reusedStart } };
+  for (let i = 0; i < 2; i += 1) {
+    const run = attempt(dir, time, reuseTable);
+    assert.equal(run.probes, 1, "the general stale-holder check admitted the reused PID to tree observation");
+    assert.equal(run.lease.outcome, "wait_bound_exceeded");
+    assert.equal(existsSync(`${path}.quiescent-scan.json`), false, "a live PID cannot establish a first scan");
+    time.advance(SPACING);
   }
   assert.equal(JSON.parse(readFileSync(path, "utf8")).ownerNonce, "nonce-w");
 });

@@ -500,6 +500,8 @@ export interface TestSlotHolder {
   releaseRequestedAt?: string;
   /** Present only while a live event loop beats this record at this cadence; absent keeps the pid judgment. */
   heartbeatIntervalMs?: number;
+  /** Cadence at withdrawal, retained only for judging the final beat's age. */
+  withdrawnHeartbeatIntervalMs?: number;
   /** The OS owner of this reservation; missing ownership never authorizes tree-based recovery. */
   ownerUid?: number;
   /** Sticky once work uses a marker: withdrawing a cadence must not restore parent-pid-only recovery. */
@@ -616,11 +618,12 @@ function clearQuiescentScan(path: string): void {
  * exact reservation identity, and any scan that is not quiescent voids it. The owner pid, boot, namespace and uid
  * checks stay with the callers. INVARIANT scope-evidence-unchanged: a recorded dedicated scope never takes this class.
  */
-function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence: ReservedTreeEvidence, clock: Clock): ReservedTreeEvidence {
+function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence: ReservedTreeEvidence, clock: Clock,
+  isPidAlive: (pid: number) => boolean): ReservedTreeEvidence {
   const keptPath = quiescentScanPath(slotPath);
   const nowMs = clock.now();
   const identity = testSlotReservationIdentity(held);
-  const cadence = held.heartbeatIntervalMs ?? withdrawnScanSpacing(held, nowMs);
+  const cadence = held.heartbeatIntervalMs ?? withdrawnScanSpacing(held, nowMs, isPidAlive);
   if (evidence.state !== "unknown" || evidence.quiescentScan === undefined || held.cgroupScope?.dedicated === true ||
       identity === undefined || cadence === undefined || !Number.isSafeInteger(cadence) || cadence < 1) {
     clearQuiescentScan(keptPath);
@@ -647,17 +650,15 @@ function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence:
   return pending(firstScanAt);
 }
 
-/** W1-T15110: the scan spacing for a lease whose cadence the owner WITHDREW ({@link startTestSlotHeartbeat}'s
- *  `stop(true)`, which declares the covered work ended), once its last beat is stale: no beat for
- *  {@link TEST_SLOT_SILENT_BEATS} spacings. Such a lease records no cadence, so before this it could never take the
- *  `proc-scan-quiescent` class, and an owner that died between the withdrawal and its own unlink held the slot until
- *  the next boot while every waiter sat out its bound. The owner pid, boot, namespace and uid checks stay with the
- *  callers; a live owner never reaches here. Undefined (no class) for a lease that never withdrew or is not stale. */
+/** W1-T15110: the default poll interval separates quiet scans after a withdrawn beat goes stale. */
 export const TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS = TEST_SLOT_POLL_MS;
-function withdrawnScanSpacing(held: TestSlotHolder, nowMs: number): number | undefined {
-  if (held.heartbeatIntervalMs !== undefined || held.workIdentity !== "reservation-marker-v1") return undefined;
-  const silentMs = nowMs - Date.parse(held.heartbeatAt);
-  return silentMs > TEST_SLOT_SILENT_BEATS * TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS ? TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS : undefined;
+function withdrawnScanSpacing(held: TestSlotHolder, nowMs: number, isPidAlive: (pid: number) => boolean): number | undefined {
+  if (held.workIdentity !== "reservation-marker-v1") return undefined;
+  const heartbeat = held.withdrawnHeartbeatIntervalMs ?? TEST_SLOT_HEARTBEAT_MS;
+  if (!Number.isSafeInteger(heartbeat) || heartbeat < 1 ||
+      !(nowMs - Date.parse(held.heartbeatAt) > TEST_SLOT_SILENT_BEATS * heartbeat)) return undefined;
+  // PID reuse can satisfy the general stale-holder predicate. This fallback still requires a dead recorded PID.
+  return isPidAlive(held.pid) ? undefined : TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS;
 }
 
 /** Seams for {@link probeReservedTree}; every field defaults to this host. */
@@ -1032,7 +1033,9 @@ export function beatTestSlot(handle: TestSlotHeartbeatHandle, opts: { withdraw?:
       const when = (opts.clock ?? systemClock).date();
       const next: TestSlotHolder = { ...held, heartbeatAt: when.toISOString(), workIdentity: "reservation-marker-v1" };
       delete next.heartbeatIntervalMs;
-      if (!opts.withdraw) next.heartbeatIntervalMs = handle.intervalMs;
+      delete next.withdrawnHeartbeatIntervalMs;
+      if (opts.withdraw) next.withdrawnHeartbeatIntervalMs = handle.intervalMs;
+      else next.heartbeatIntervalMs = handle.intervalMs;
       const body = Buffer.from(JSON.stringify(next));
       let offset = 0;
       while (offset < body.length) {
@@ -1353,7 +1356,7 @@ export function releaseTestSlotForOwner(path: string, request: OwnerReleaseReque
     if (facts?.start === held.processStart || (facts === undefined && (opts.isPidAlive ?? defaultIsPidAlive)(held.pid))) {
       return { outcome: "refused", reason: `owner pid ${held.pid} is alive` };
     }
-    const evidence = quiescentScanEvidence(path, held, observeReservedTree(held, opts.treeProbe ?? probeReservedTree), opts.clock ?? systemClock);
+    const evidence = quiescentScanEvidence(path, held, observeReservedTree(held, opts.treeProbe ?? probeReservedTree), opts.clock ?? systemClock, opts.isPidAlive ?? defaultIsPidAlive);
     // W1-T14253: a kept first quiescent scan is not a refusal; the same request one recorded heartbeat later releases.
     if (evidence.firstScanAt !== undefined) return { outcome: "deferred", reason: evidence.reason };
     if (!verifiedTerminalEvidence(held, evidence)) return { outcome: "refused", reason: `covered work is not proven ended: ${evidence.reason}` };
@@ -2415,7 +2418,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
                 (held.ownerUid === currentStat?.uid && held.ownerUid === process.getuid?.() &&
                 held.bootId === bootId() && held.pidNs === myNs && testSlotReservationIdentity(held) !== undefined
                 ? observeReservedTree(held, treeProbe)
-                : { state: "unknown" as const, coverage: "none", reason: "owner identity unknown or host/boot/namespace/uid differs" }), clock);
+                : { state: "unknown" as const, coverage: "none", reason: "owner identity unknown or host/boot/namespace/uid differs" }), clock, isPidAlive);
               if (evidence.state === "ended") { quiescent = { held, evidence }; return true; }
               observeOnce(`withheld:${i}:${held.ownerNonce}:${evidence.state}:${evidence.reason}`, { step: "test_slot.reclaim_withheld", label, slot: i,
                 pid: held.pid, holder: held.label, ownerNonce: held.ownerNonce, processStart: held.processStart,
