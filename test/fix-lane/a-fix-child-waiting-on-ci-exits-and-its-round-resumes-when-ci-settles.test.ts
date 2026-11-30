@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
+import { writeFile } from "node:fs/promises";
 import { test, type TestContext } from "node:test";
+import { runFixRung as runFixRungFromModule } from "#src/cli/commands/fix.js";
 import type { Config } from "#src/lib/config.js";
+import { parseProofAmendmentProposal } from "#src/lib/proof-amendment.js";
 import * as sweep from "#src/lib/sweep.js";
 import type { OpenPrView, SweepDeps } from "#src/lib/sweep.js";
-import { buildFixRungDispatchArgs, runFixRung } from "#test/helpers/run-task-test.js";
+import { archiveWorkerTranscript, buildFixRungDispatchArgs, fixCommandHost, runFixRung } from "#test/helpers/run-task-test.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 const taskId = "W1-T15286";
@@ -96,7 +99,7 @@ function fixture(t: TestContext, planLane = false) {
         const resumeCi = evidence.resumeCi;
         assert.ok(resumeCi);
         const red = candidate.checksState === "red";
-        const outcome = await runFixRung({ ...args(candidate.headSha, checkout), resumeCi,
+        const outcome = await runFixRungFromModule({ ...args(candidate.headSha, checkout), resumeCi,
           beginCiWaitResume: async () => {
             assert.equal(sweep.consumeFixCiHandoff(candidate, resumeCi, rows, log), true);
             return undefined;
@@ -108,7 +111,7 @@ function fixture(t: TestContext, planLane = false) {
             return [{ name: "ci-gate", logTail: "required check failed" }];
           },
           readLiveState: async () => ({ ok: true, state: "CLOSED" }),
-        } : rungDeps });
+        } : rungDeps }, fixCommandHost());
         assert.equal(outcome.outcome, red ? "stood_down" : "fixed");
         return true;
       },
@@ -426,19 +429,21 @@ test("a concurrent sweep defers while a resume holds the in-process task claim",
 test("a resumed green proof round uses its archived report for repair", async (t) => {
   const f = fixture(t);
   await f.handOff();
+  const archive = { runId: "fix-child", rung: "fix-1-10" };
+  const text = "FIX_OUTCOME: FIXED without proposing a proof";
+  assert.ok(archiveWorkerTranscript({ ...archive, root: f.checkout, taskId, text }, f.log));
   for (const bodyRepair of [true, false]) {
     const proofs = [{ claim: "a discriminating proof is required", proof: "grep: x in src/example.ts",
       proofExec: "executed_stale" as const }];
-    const outcome = await runFixRung({
+    const outcome = await runFixRungFromModule({
       ...f.args(f.pushedHead, f.checkout),
       resumeCi: { state: "green", handoff: {
         headSha: f.pushedHead, priorHeadSha: f.initialHead, roundId: "proof-round", strikes: 1, retriggers: 0,
         mode: "proof-discrimination", proofDiscrimination: { ...(bodyRepair ? { bodyRepair: true } : {}), proofs },
-        transcript: { runId: "fix-child", rung: "fix-1-10" },
+        transcript: archive,
       } },
-      readCiWaitTranscript: async () => "FIX_OUTCOME: FIXED without proposing a proof",
       deps: f.rungDeps,
-    });
+    }, fixCommandHost());
     if (bodyRepair) {
       assert.equal(outcome.outcome, "stood_down");
       assert.match(outcome.reason ?? "", /capped proof not repaired in the PR body/);
@@ -446,6 +451,59 @@ test("a resumed green proof round uses its archived report for repair", async (t
       assert.equal(outcome.outcome, "fixed");
     }
   }
+});
+
+test("W1-T15286 criterion 2: the detached rung hands the archived proposal to taskless proof repair", async (t) => {
+  const f = fixture(t, true);
+  await f.handOff();
+  const claim = "a discriminating proof is required";
+  const oldProof = "grep: old in src/example.ts";
+  const newProof = "grep: fixed in src/example.ts";
+  const proposal = [
+    "FIX_OUTCOME: FIXED", "PROOF_AMENDMENT:", `1. claim: ${claim}`,
+    `   old_proof: ${oldProof}`, `   new_proof: ${newProof}`,
+  ].join("\n");
+  const archive = { runId: "fix-child", rung: "fix-1-10" };
+  const saved = archiveWorkerTranscript({ ...archive, root: f.checkout, taskId: "PLAN-fix", text: proposal }, f.log);
+  assert.ok(saved);
+  const options: Parameters<typeof runFixRungFromModule>[0] = {
+    ...f.args(f.pushedHead, f.checkout),
+    resumeCi: { state: "green", handoff: {
+      headSha: f.pushedHead, priorHeadSha: f.initialHead, roundId: "proof-round", strikes: 1, retriggers: 0,
+      mode: "proof-discrimination", proofDiscrimination: {
+        bodyRepair: true, proofs: [{ claim, proof: oldProof, proofExec: "executed_stale" }],
+      },
+      transcript: archive,
+    } },
+    deps: f.rungDeps,
+  };
+  let repairs = 0;
+  const host = {
+    ...fixCommandHost(),
+    dispatchBodyProofRepair: async (input: { transcriptText: string }) => {
+      if (input.transcriptText === "") return { kind: "refused", reason: "no proposal" };
+      assert.equal(input.transcriptText.trimEnd(), proposal);
+      assert.equal(parseProofAmendmentProposal(input.transcriptText)[0]?.newProof, newProof);
+      repairs++;
+      return { kind: "written" };
+    },
+  };
+  const success = await runFixRungFromModule(options, host);
+  assert.equal(success.outcome, "fixed");
+  assert.equal(repairs, 1);
+  assert.equal(f.counts().reviews, 1);
+
+  await writeFile(saved.path, "missing archive front matter");
+  const corrupt = await runFixRungFromModule(options, host);
+  assert.equal(corrupt.outcome, "stood_down");
+  assert.match(String(f.rows.findLast(row => row.step === "fix.ci_wait_transcript_unreadable")?.reason), /invalid archived fix transcript header/);
+
+  const resumeCi = options.resumeCi!;
+  const invalid = { ...resumeCi, handoff: { ...resumeCi.handoff, transcript: { ...archive, runId: "../invalid" } } };
+  const refused = await runFixRungFromModule({ ...options, resumeCi: invalid }, host);
+  assert.equal(refused.outcome, "stood_down");
+  assert.match(String(f.rows.findLast(row => row.step === "fix.ci_wait_transcript_unreadable")?.reason), /invalid archived fix transcript identity/);
+  assert.equal(repairs, 1);
 });
 
 test("an unchanged failed review on a resumed head records a false block", async (t) => {

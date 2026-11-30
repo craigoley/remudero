@@ -101,6 +101,9 @@ export interface FixCommandHost {
   readonly addedTestCriterion: HostFn;
   readonly addedTestFilesAtHead: HostFn;
   readonly archiveWorkerTranscript: RunTaskCommandHost["archiveWorkerTranscript"];
+  readonly readArchivedFixTranscript: (
+    root: string, taskId: string, source: NonNullable<FixCiWaitHandoff["transcript"]>,
+  ) => Promise<string>;
   readonly buildBaseReproductionProbe: RunTaskCommandHost["buildBaseReproductionProbe"];
   readonly buildImportClosureRead: HostFn;
   readonly buildProofAmendmentGitOps: RunTaskCommandHost["buildProofAmendmentGitOps"];
@@ -2470,7 +2473,6 @@ export type FixRungOptions = Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
   resumeCi?: FixDispatchEvidence["resumeCi"];
   /** Verify and consume the handoff under the branch claim, after the rung's preflight. */
   beginCiWaitResume?: () => Promise<string | undefined>;
-  readCiWaitTranscript?: (source: NonNullable<FixCiWaitHandoff["transcript"]>) => Promise<string>;
   /** Test seam for the stripped-tree typecheck; production uses the shared harness implementation. */
   partialRepairTypecheck?: MergedTypecheckPorts;
   workerProofIo?: Parameters<typeof runWorkerAcceptanceProofs>[1];
@@ -3113,9 +3115,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   if (opts.resumeCi) {
     const { handoff, state } = opts.resumeCi;
     let transcript = "";
-    if (handoff.transcript && opts.readCiWaitTranscript) {
+    if (handoff.transcript) {
       try {
-        transcript = await opts.readCiWaitTranscript(handoff.transcript);
+        transcript = await host.readArchivedFixTranscript(opts.config.root, opts.taskId, handoff.transcript);
       } catch (error) {
         deps.log("fix.ci_wait_transcript_unreadable", { round_id: handoff.roundId, reason: String(error) });
       }
