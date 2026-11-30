@@ -8,16 +8,17 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { type BaseProofGrade, mainRepairRevertCriteria, revertProofGroups, selectRevertProofs, withoutStaleRepairProofs } from "#src/lib/main-repair-acceptance.js";
+import { type BaseProofGrade, mainRepairAcceptanceFor, mainRepairRevertCriteria, revertProofGroups, selectRevertProofs, withoutStaleRepairProofs } from "#src/lib/main-repair-acceptance.js";
 import { CHECK_PROOF_EXIT } from "#src/lib/check-proof.js";
 import { checkProofBaseGrader, gradeFromCheckProofExit, runCheckProofChild } from "#src/lib/repair-proof-grader.js";
 import { execWhitelistedProofAsync, judgeCriterion, memoizeAsyncProofExecutor, parseAcceptanceBlock, parseWhitelistedProof } from "#src/lib/review.js";
 import { fileLineCount, fileStateProofText, readRevertProofText, readRevertTreeChecks } from "#src/lib/file-state-proof.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { makeRuntimeFixture } from "#test/helpers/native-runtime-fixture.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const SUITE = "test/proof-spawner-env-isolation.test.ts";
@@ -162,7 +163,8 @@ test("W1-T13351: an anchor already among the kept proofs is not added twice", as
 test("W1-T13351 criterion 5: only check-proof's executed_stale exit grades stale, and only a clean pass discriminates", () => {
   assert.equal(gradeFromCheckProofExit(CHECK_PROOF_EXIT.executedStale), "stale");
   assert.equal(gradeFromCheckProofExit(CHECK_PROOF_EXIT.pass), "discriminates");
-  for (const code of [CHECK_PROOF_EXIT.fail, CHECK_PROOF_EXIT.refused, CHECK_PROOF_EXIT.noMatch, CHECK_PROOF_EXIT.execError, null]) {
+  assert.equal(gradeFromCheckProofExit(CHECK_PROOF_EXIT.fail), "head-failed");
+  for (const code of [CHECK_PROOF_EXIT.refused, CHECK_PROOF_EXIT.noMatch, CHECK_PROOF_EXIT.execError, null]) {
     assert.equal(gradeFromCheckProofExit(code), "unknown", String(code));
   }
 });
@@ -244,6 +246,44 @@ test("W1-T15040 criterion 1: reverting a blank line yields a count that fails at
   assert.equal(await execWhitelistedProofAsync(proof, repo.dir), "pass");
   assert.equal(fileLineCount("", ""), 0);
   assert.equal(fileLineCount("\n", ""), 1);
+});
+
+test("W1-T15040 criterion 1: a failing inferred suite cannot displace a working line-removal proof", async (t) => {
+  const repo = makeRuntimeFixture(true);
+  t.after(() => repo.cleanup());
+  const suite = "test/b.test.ts";
+  const script = "build.sh";
+  repo.git("add", "-f", "node_modules");
+  writeFileSync(join(repo.dir, script), "exit 0\n");
+  repo.git("add", script);
+  repo.git("commit", "-qm", "baseline shell step and intentionally failing fixture");
+  writeFileSync(join(repo.dir, script), "syntax error )\nexit 0\n");
+  writeFileSync(join(repo.dir, suite), `${readFileSync(join(repo.dir, suite), "utf8")}// incidental comment\n`);
+  repo.git("commit", "-qam", "break the shell step and add a comment to the failing fixture");
+  const base = repo.git("rev-parse", "HEAD");
+  repo.git("revert", "--no-edit", base);
+  const revertDiff = repo.git("diff", "-U0", base, "HEAD");
+  const text = await readRevertProofText(repo.dir, script);
+  const grade = checkProofBaseGrader(REPO_ROOT, base, (argv, options) => runCheckProofChild(argv, { ...options, cwd: repo.dir }));
+  const observed = new Map<string, BaseProofGrade>();
+  const verdict = await selectRevertProofs(revertProofGroups({ offendingSha: base }, { revertDiff, readFile: (path) => path === script ? text : undefined }), async (proof) => {
+    const result = await grade(proof);
+    observed.set(proof, result);
+    return result;
+  });
+  assert.equal(observed.get(`unit test: ${suite}`), "head-failed");
+  assert.equal(verdict.criteria.length, 1);
+  const [criterion] = verdict.criteria;
+  assert.match(criterion!.proof, /^file state: line-count 0 b[A-Za-z0-9_-]+ in build\.sh$/);
+  assert.equal(observed.get(criterion!.proof), "discriminates");
+});
+
+test("W1-T15040 criterion 2: a non-revert claim beginning with file state keeps its proof continuation", () => {
+  const claim = "file state: startup config is valid again";
+  const proof = "grep: startup is valid in config.txt";
+  const body = `Acceptance:\n- ${claim}\n  proof: ${proof}\n`;
+  assert.deepEqual(parseAcceptanceBlock(body), [{ claim, proof }]);
+  assert.deepEqual(mainRepairAcceptanceFor({ body, diffText: undefined }), { body });
 });
 
 test("W1-T15040 criterion 2: stale proof candidates with no fallback anchor leave a revert without a proof", async () => {

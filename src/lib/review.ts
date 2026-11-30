@@ -1390,10 +1390,10 @@ function isMalformedDialectProof(proof: string): boolean {
   return matchesDialectPrefix(dialectSource);
 }
 
-/** The executable proof a claim-less `unit test:`/`grep:` bullet already is (code span unwrapped), or `""`. */
+/** Claim-less legacy `unit test:` and `grep:` bullets (code span unwrapped). File-state checks need an explicit proof field. */
 function bareDialectProof(item: string): string {
   const dialectSource = matchesDialectPrefix(item) ? item : stripCodeSpan(item);
-  return matchesDialectPrefix(dialectSource) && !DIALECT_DEMO_RE.test(dialectSource) ? dialectSource : "";
+  return DIALECT_GREP_RE.test(dialectSource) || DIALECT_TEST_RE.test(dialectSource) ? dialectSource : "";
 }
 
 /** Sentence-level punctuation a bare test-name title would not carry: comma, colon, semicolon, parenthetical aside,

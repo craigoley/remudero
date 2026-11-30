@@ -174,9 +174,8 @@ function withAcceptanceCriteria(body: string, criteria: AcceptanceCriterion[]): 
     : [...lines.slice(0, region.headerLine), block, ...lines.slice(region.endLine)].join("\n");
 }
 
-/** How the proof-discrimination gate's own executor grades one proof at the merge base: `stale` when it also passes
- *  there (`rmd check-proof --base` exit 5), `discriminates` when head and base disagree, `unknown` for anything else. */
-export type BaseProofGrade = "discriminates" | "stale" | "unknown";
+/** The proof executor distinguishes a passing head, a failing head, and an incomplete comparison. */
+export type BaseProofGrade = "discriminates" | "stale" | "head-failed" | "unknown";
 export type BaseProofGrader = (proof: string) => Promise<BaseProofGrade>;
 
 /** The grep dialect requires a match. For a removal-only revert, a changed suite present on both sides can prove it. */
@@ -295,7 +294,9 @@ export async function selectRevertProofs(
       if (parsed === null) continue;
       const result = grade ? await grade(proof) : "unknown";
       if (result === "stale") stale.push(proof);
-      else if (result === "discriminates" || !grade || parsed.fileState === undefined) criteria.push(criterion);
+      else if (result === "discriminates" || !grade) criteria.push(criterion);
+      // A suite inferred from a diff has no prior failure report to support it. Require a completed comparison.
+      else if (result === "unknown" && parsed.fileState === undefined && group.kind !== "diff-suites") criteria.push(criterion);
     }
     if (criteria.length === 0) continue;
     if (group.kind === "reported-suites" && stale.length > 0) {
