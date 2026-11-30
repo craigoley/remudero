@@ -1,4 +1,5 @@
 import { fixedClock } from "./clock.js";
+import { prUrlKey } from "./ledger-carry.js";
 import { createLedgerRotationMemo, fingerprintLedgerLine, openLedgerUnion, readLedgerUnionRecordsMemoized } from "./ledger-union.js";
 import { betaDraw, DISPATCH_VALUE_PRIOR_WEIGHT } from "./dispatch-value.js";
 
@@ -67,10 +68,10 @@ const text = (value: unknown): string | undefined => (typeof value === "string" 
  */
 export type FixRedKind = "ci" | "codeql" | "review-proof" | "review-semantic" | "conflict" | "other";
 
-/** W1-T15387: what one fix round is routed for. `taskId` keys the PR-local level; `roundBucket` (1, 2, or 3 for 3+) is
- *  counted from the task's earlier dispatches against the same kind of red. */
+/** A round's red and PR identity. The bucket (1, 2, or 3 for 3+) counts earlier dispatches against the same red kind. */
 export interface FixRoutingContext {
   taskId?: string;
+  prUrl?: string;
   kind: FixRedKind;
   /** For `ci`, the failing check names with shard indexes folded, lower-cased and sorted; otherwise "". */
   family: string;
@@ -105,15 +106,26 @@ function checkNames(value: unknown): string[] {
 export function fixRedKindOf(fields: { mode?: unknown; ci_failures?: unknown; unmet_claims?: unknown;
   reviewer_proof_failures?: unknown; conflicted_files?: unknown }): { kind: FixRedKind; family: string } {
   if (fields.mode === "merge-conflict") return { kind: "conflict", family: "" };
-  const checks = [...new Set(checkNames(fields.ci_failures))].sort();
-  if (checks.includes(CODEQL)) return { kind: "codeql", family: "" };
-  if (checks.length > 0) return { kind: "ci", family: checks.join("+") };
+  // Check details can survive from an earlier CI round after the rung moves on to review.
+  if (fields.mode === "ci-log" || fields.mode === undefined) {
+    const checks = [...new Set(checkNames(fields.ci_failures))].sort();
+    if (checks.includes(CODEQL)) return { kind: "codeql", family: "" };
+    if (fields.mode === "ci-log" || checks.length > 0) return { kind: "ci", family: checks.join("+") };
+  }
   if (Array.isArray(fields.reviewer_proof_failures) && fields.reviewer_proof_failures.length > 0) return { kind: "review-proof", family: "" };
   if (Array.isArray(fields.unmet_claims) && fields.unmet_claims.length > 0) return { kind: "review-semantic", family: "" };
   return { kind: "other", family: "" };
 }
 
 const bucketOf = (index: number): 1 | 2 | 3 => (index <= 1 ? 1 : index === 2 ? 2 : 3);
+
+// The repair URL is the ledger's PR identity. Older filed rows can fall back to their task;
+// unfiled is shared by several PRs and cannot identify a PR on its own.
+function routingSubject(taskId: string | undefined, prUrl: unknown): string | undefined {
+  const pr = prUrlKey(prUrl)?.toLowerCase();
+  if (pr !== undefined) return pr;
+  return taskId === "unfiled" ? undefined : taskId;
+}
 
 /**
  * W1-T6028: A SIGNAL-ENDED ROUND THAT PUSHED NOTHING TEACHES THE LEARNER NOTHING. A process ended from outside
@@ -146,11 +158,13 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
   }
   const byArm = new Map<string, FixArmStats>();
   // W1-T15387: each round's red kind, family and round index, from the fix.dispatch row its fix.done shares a round_id with.
-  const dispatched = new Map<string, { kind: FixRedKind; family: string; bucket: 1 | 2 | 3 }>();
+  const dispatched = new Map<string, { kind: FixRedKind; family: string; bucket: 1 | 2 | 3; subject?: string }>();
   const levels = new Map<string, FixContextEvidence>();
   let routed: FixRoutingContext | undefined;
+  const target = routingSubject(round?.taskId, round?.prUrl);
+  const legacyTask = routingSubject(round?.taskId, undefined);
   if (round) {
-    const seenPerTaskKind = new Map<string, number>();
+    const seenPerSubjectKind = new Map<string, number>();
     const dispatches = rows.filter(row => row.step === "fix.dispatch" && text(row.round_id) !== undefined)
       .map(row => ({ row, ts: typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN }))
       .filter(d => !Number.isNaN(d.ts)).sort((a, b) => a.ts - b.ts);
@@ -159,16 +173,18 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
       if (dispatched.has(id)) continue;
       const { kind, family } = typeof row.red_kind === "string"
         ? { kind: row.red_kind as FixRedKind, family: text(row.red_family) ?? "" } : fixRedKindOf(row);
-      const counter = `${text(row.task_id) ?? ""}\u0000${kind}`;
-      const index = (seenPerTaskKind.get(counter) ?? 0) + 1;
-      seenPerTaskKind.set(counter, index);
-      dispatched.set(id, { kind, family, bucket: bucketOf(index) });
+      const subject = routingSubject(text(row.task_id), row.repair_pr_url ?? row.pr_url);
+      const counter = `${subject ?? ""}\u0000${kind}`;
+      const index = subject === undefined ? 1 : (seenPerSubjectKind.get(counter) ?? 0) + 1;
+      if (subject !== undefined) seenPerSubjectKind.set(counter, index);
+      dispatched.set(id, { kind, family, bucket: bucketOf(index), ...(subject === undefined ? {} : { subject }) });
     }
-    // The round being routed comes after every dispatch this task already made against this kind of red.
-    const before = round.taskId === undefined ? 0 : seenPerTaskKind.get(`${round.taskId}\u0000${round.kind}`) ?? 0;
+    // A filed task can also have historical dispatches written before the repair URL was recorded.
+    const earlier = (subject: string | undefined) => seenPerSubjectKind.get(`${subject ?? ""}\u0000${round.kind}`) ?? 0;
+    const before = earlier(target) + (target === legacyTask ? 0 : earlier(legacyTask));
     routed = { ...round, roundBucket: bucketOf(before + 1) };
   }
-  const foldContext = (key: string, row: Row, task: string | undefined, weight: number, reward: number) => {
+  const foldContext = (key: string, row: Row, weight: number, reward: number) => {
     const round = dispatched.get(text(row.round_id) ?? "");
     if (!routed || !round || round.kind !== routed.kind) return;
     const entry = levels.get(key) ?? {};
@@ -184,7 +200,7 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
     // rounds at the same family and round bucket, else the rest of the kind. `lifted` is the decayed weight each
     // takes out of the arm's base, so the base is the arm's record on everything else.
     // This PR's own rounds weigh in full, undecayed: an arm that keeps failing HERE loses its share HERE.
-    if (routed.taskId !== undefined && task === routed.taskId) add("local", 1);
+    if (round.subject !== undefined && (round.subject === target || round.subject === legacyTask)) add("local", 1);
     else if (round.family === routed.family && round.bucket === routed.roundBucket) add("family", weight);
     else add("kind", weight);
     add("lifted", weight);
@@ -225,7 +241,7 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
         : FIX_ROUND_REWARD.accepted;
     const weight = 0.5 ** (Math.max(0, nowMs - ts) / FIX_ROUTING_HALF_LIFE_MS);
     const key = `${provider}\u0000${model}`;
-    if (routed) foldContext(key, row, task, weight, reward);
+    if (routed) foldContext(key, row, weight, reward);
     const arm = byArm.get(key) ?? { provider, model, rounds: 0, acceptedWeight: 0, refusedWeight: 0, nEff: 0 };
     arm.rounds += 1;
     arm.acceptedWeight += weight * reward;
@@ -452,7 +468,8 @@ export function fixRoutingDecisionFields(input: {
       };
     }),
     ...(weights.context ? { context: { kind: weights.context.kind, family: weights.context.family,
-      round_bucket: weights.context.roundBucket, ...(weights.context.taskId ? { task_id: weights.context.taskId } : {}) } } : {}),
+      round_bucket: weights.context.roundBucket, ...(weights.context.taskId ? { task_id: weights.context.taskId } : {}),
+      ...(weights.context.prUrl ? { pr_url: weights.context.prUrl } : {}) } } : {}),
     selected_provider: selected.provider,
     ...(selected.model ? { selected_model: selected.model } : {}),
   };
@@ -487,6 +504,8 @@ function projectEvidence(row: Row): Row {
   }
   // W1-T15387: a dispatch row keeps only its derived red kind and family, never its CI excerpts or claim text.
   if (row.step === "fix.dispatch") {
+    const prUrl = text(row.repair_pr_url) ?? text(row.pr_url);
+    if (prUrl !== undefined) projected.repair_pr_url = prUrl;
     const { kind, family } = typeof row.red_kind === "string" ? { kind: row.red_kind, family: text(row.red_family) ?? "" } : fixRedKindOf(row);
     projected.red_kind = kind;
     projected.red_family = family;
@@ -501,7 +520,7 @@ function projectEvidenceLine(row: Row, line: string): Row {
 async function readEvidence(stateDir: string, since: string, stats?: FixRoutingReadStats): Promise<Row[]> {
   const memo = createLedgerRotationMemo(
     (rows) => rows.filter((row) => typeof row.step === "string" && EVIDENCE_STEPS.includes(row.step)),
-    { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "2" },
+    { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "3" },
       pattern: EVIDENCE_PATTERN, projectLine: projectEvidenceLine },
   );
   const live: Row[] = [];
@@ -533,6 +552,11 @@ async function readEvidence(stateDir: string, since: string, stats?: FixRoutingR
       stats.rotations_parsed = digestMisses;
     }
   }
+}
+
+/** Invalidate the snapshot after the rung writes new evidence. */
+export function invalidateFixRoutingEvidence(stateDir: string): void {
+  evidenceCache.delete(stateDir);
 }
 
 /** Drop the process cache (tests). */

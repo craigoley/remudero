@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import {
   contextualPosterior,
   fixArmEvidence,
@@ -45,19 +46,31 @@ test("W1-T15387 criterion 1: a context with no rounds in the ledger routes exact
   assert.deepEqual(contextualPosterior(3, 2, { kind: { acceptedWeight: 0, refusedWeight: 0, nEff: 0, rounds: 0 } }, 2), { alpha: 3, beta: 2 });
 });
 
-test("W1-T15387 criterion 2: an arm strong on CI reds but weak on review reds ranks below its rival for a review round", () => {
-  const rows = [
+test("W1-T15387 criterion 2: an arm strong on CI reds but weak on review reds ranks below its rival for a review round", async t => {
+  const { dir } = writeLedger([
     ...times(10, () => round(CODEX, "W1-T1", CI, "success")),
-    ...times(4, () => round(CODEX, "W1-T2", REVIEW, "commit_refused")),
+    ...times(4, () => round(CODEX, "W1-T2", { ...REVIEW, ci_failures: CI.ci_failures }, "commit_refused")),
     ...times(4, () => round(CLAUDE, "W1-T3", REVIEW, "success")),
     ...times(4, () => round(CLAUDE, "W1-T4", CI, "commit_refused")),
-  ];
+  ], { scope: t });
+  const rows = await readFixRoutingRows(dir, NOW);
   const plain = fixRoutingWeights(fixArmEvidence(rows, NOW), CANDIDATES, "s");
   assert.ok(mean(armOf(plain, CODEX)) > mean(armOf(plain, CLAUDE)), "context-free, codex leads on its overall record");
   const review = fixRoutingWeights(fixArmEvidence(rows, NOW, { taskId: "W1-T9", kind: "review-semantic", family: "" }), CANDIDATES, "s");
   assert.ok(mean(armOf(review, CLAUDE)) > mean(armOf(review, CODEX)), "for a review red, claude leads");
   const ci = fixRoutingWeights(fixArmEvidence(rows, NOW, { taskId: "W1-T9", kind: "ci", family: "ci-shard" }), CANDIDATES, "s");
   assert.ok(mean(armOf(ci, CODEX)) > mean(armOf(ci, CLAUDE)), "for a CI red, codex still leads");
+  for (const winner of [CLAUDE, CODEX]) {
+    const loser = winner === CLAUDE ? CODEX : CLAUDE;
+    const evidence = fixArmEvidence(rows, NOW, winner === CLAUDE
+      ? { kind: "review-semantic", family: "" } : { kind: "ci", family: "ci-shard" });
+    let wins = 0;
+    for (let seed = 0; seed < 128; seed += 1) {
+      const { multipliers } = fixRoutingWeights(evidence, CANDIDATES, String(seed));
+      if (multipliers[winner.provider]! > multipliers[loser.provider]!) wins += 1;
+    }
+    assert.ok(wins > 64, `${winner.provider} wins most draws in its stronger context`);
+  }
 });
 
 test("W1-T15387 criterion 3: an arm that keeps failing this PR's red loses its share on this PR only", () => {
@@ -69,6 +82,28 @@ test("W1-T15387 criterion 3: an arm that keeps failing this PR's red loses its s
   assert.ok(armOf(here, CODEX).levels?.local?.rounds === 2);
   assert.equal(armOf(elsewhere, CODEX).levels?.local, undefined);
   assert.ok(mean(armOf(here, CODEX)) < mean(armOf(elsewhere, CODEX)) - 0.1, "the PR's own failures weigh more on that PR than on another");
+});
+
+test("W1-T15387 criterion 3: a second PR sharing the unfiled task identity inherits no PR-local refusals", async t => {
+  const prUrl = "https://github.com/o/r/pull/42";
+  const elsewhereUrl = "https://github.com/o/r/pull/43";
+  const failingRed = { ...REVIEW, repair_pr_url: prUrl };
+  const unrelatedRed = { ...REVIEW, repair_pr_url: elsewhereUrl };
+  const { dir } = writeLedger([
+    ...times(4, () => round(CODEX, "W1-T1", REVIEW, "success")),
+    ...times(2, () => round(CODEX, "unfiled", failingRed, "commit_refused")),
+    ...round(CODEX, "unfiled", unrelatedRed, "success"),
+  ], { scope: t });
+  const rows = await readFixRoutingRows(dir, NOW);
+  const here = { taskId: "unfiled", prUrl, kind: "review-semantic", family: "" } as const;
+  const elsewhere = { ...here, prUrl: elsewhereUrl };
+  const local = fixRoutingWeights(fixArmEvidence(rows, NOW, here), CANDIDATES, "s");
+  const remote = fixRoutingWeights(fixArmEvidence(rows, NOW, elsewhere), CANDIDATES, "s");
+  assert.equal(armOf(local, CODEX).levels?.local?.rounds, 2);
+  assert.equal(armOf(remote, CODEX).levels?.local?.rounds, 1);
+  assert.ok(mean(armOf(local, CODEX)) < mean(armOf(remote, CODEX)));
+  assert.equal(local.context?.roundBucket, 3);
+  assert.equal(remote.context?.roundBucket, 2);
 });
 
 test("W1-T15387 criterion 4: the round bucket counts this task's earlier dispatches against the same kind of red", () => {
@@ -91,6 +126,7 @@ test("W1-T15387 criterion 5: invariant:red-text-never-routes — a dispatch row 
   assert.deepEqual(fixRedKindOf({ ci_failures: ["CodeQL"] }), { kind: "codeql", family: "" });
   assert.deepEqual(fixRedKindOf({ mode: "merge-conflict", conflicted_files: ["a.ts"] }), { kind: "conflict", family: "" });
   assert.deepEqual(fixRedKindOf({ unmet_claims: ["c"], reviewer_proof_failures: [{ claim: "c", digest: "d" }] }), { kind: "review-proof", family: "" });
+  assert.deepEqual(fixRedKindOf({ mode: "ci-log", unmet_claims: ["c"] }), { kind: "ci", family: "" });
   assert.deepEqual(fixRedKindOf({}), { kind: "other", family: "" });
   // Ten thousand distinct check names stay out of every level but their own fine one.
   const many = Array.from({ length: 10_000 }, (_, i) => round(CODEX, "W1-T1", { mode: "ci-log", ci_failures: [`check-${i}`] }, "success")).flat();

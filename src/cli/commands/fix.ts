@@ -52,7 +52,7 @@ import { captureCiRemedyComponent, recordCiRemedyExecution, upsertCiRemedyRoundC
 import { loadPlan, loadPlanAtRefAsync, visibleCriteria, type AcceptanceCriterion, type Plan } from "../../lib/plan.js";
 import { loadMounts, mountsPath, type Mount } from "../../lib/mounts.js";
 import { codexCapabilityBelow, codexCapabilityForRequestedModel } from "../../lib/worker-provider.js";
-import { fixArmEvidence, fixRedKindOf, fixRoutingWeights, readFixRoutingRows, type FixLearnedArms, type FixRoutingContext } from "../../lib/fix-routing-learner.js";
+import { fixArmEvidence, fixRedKindOf, fixRoutingWeights, invalidateFixRoutingEvidence, readFixRoutingRows, type FixLearnedArms, type FixRoutingContext } from "../../lib/fix-routing-learner.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FIX_TASK_TYPE, SKILL_WITHHOLDING_SHARE, skillWithheldUnderRetirement, stagedSkillRetirements } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
@@ -2673,6 +2673,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ? { ...(step === "fix.dispatch" ? { requested_model: roundModelFields.requested_model } : roundModelFields), ...completed } : completed;
     roundRows.push({ ...attributed, task_id: opts.taskId, step });
     opts.deps.log(step, attributed);
+    if (step === "fix.dispatch" || step === "fix.done" || step === "fix.ci_not_green") {
+      invalidateFixRoutingEvidence(dirname(opts.deps.ledgerPath));
+    }
   } };
   // W1-T7096: production call sites opt into the LLM judge. A caller that wires none (a test
   // fixture) keeps the former bounds as an explicit, judge-shaped stand-in — never a silent LLM spawn.
@@ -5015,8 +5018,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // W1-T5535: a mount that names its provider bypasses the auction, so there is nothing to learn for.
     // W1-T15387: the learner weighs each arm on this kind of red, at this round, on this PR, over its lane-wide record.
     const learnedArms = strikeMount.provider === undefined ? await fixLearnedArmsFor(deps, { strike: attempt, round }, {
-      ...(opts.taskId === undefined ? {} : { taskId: opts.taskId }),
-      ...fixRedKindOf({ mode: fixMode, ci_failures: currentCiFailures?.map(f => f.name),
+      taskId: opts.taskId, prUrl: opts.prUrl,
+      ...fixRedKindOf({ mode: fixMode, ci_failures: priorCiFailures?.map(f => f.name),
         unmet_claims: unmet.map(criterion => criterion.claim), reviewer_proof_failures: reviewerProofFailures(unmet) }),
     }) : undefined;
     const fixArgs: SpawnWorkerArgs = {
