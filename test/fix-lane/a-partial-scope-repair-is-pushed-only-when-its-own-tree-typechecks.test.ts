@@ -191,6 +191,20 @@ test("W1-T14818 criterion 3: a stripped tree that typechecks is still pushed", a
   }
 });
 
+test("W1-T14818: an unrelated broken worker edit never holds a stripped tree that typechecks", async (t) => {
+  for (const [removal, files] of removals) {
+    // The worker's broken undeclared src/other.ts is in no tree the harness publishes or compares,
+    // so the clean partial repair is pushed exactly as without it, and other.ts stays as main has it.
+    const result = await runRepair(t, "none", files, true);
+    assert.equal(result.pushes, 1, `${removal}: ${result.summary}`);
+    assert.notEqual(result.head, result.start, removal);
+    assert.equal(result.remoteFile(declared), "export const result = 42;", removal);
+    assert.equal(result.remoteFile(unrelated), "export const stable: number = 1;", removal);
+    assert.deepEqual(result.checked.map(check => check.verdict), [0], removal);
+    assert.equal(result.rows.some(row => row.step === "fix.partial_repair_refused"), false, removal);
+  }
+});
+
 test("W1-T14818: a stripped tree whose error the candidate shares is pushed as before, its row naming why", async (t) => {
   for (const [removal, files] of removals) {
     const result = await runRepair(t, "candidate-fails", files);
