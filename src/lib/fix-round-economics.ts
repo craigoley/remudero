@@ -19,7 +19,7 @@
  * SHADOW ONLY in W1-T15388: the caller records the row and acts on nothing.
  */
 import { redSet, rowPrNumber } from "./fix-progress-judge.js";
-import { PR_TERMINAL_STEP } from "./ledger-carry.js";
+import { isMergedLedgerRow, PR_TERMINAL_STEP } from "./ledger-carry.js";
 
 type Row = Record<string, unknown>;
 
@@ -125,7 +125,8 @@ export function fixRoundHazard(rows: readonly Row[]): HazardCell[] {
 export function hazardAt(cells: readonly HazardCell[], stall: number): { p: number; cell: HazardCell; lane: number } {
   const merged = cells.reduce((sum, c) => sum + c.merged, 0);
   const total = cells.reduce((sum, c) => sum + c.merged + c.failed, 0);
-  const lane = total > 0 ? merged / total : 0.5;
+  // The neutral two-observation prior gives a finite estimate in a window with zero successes.
+  const lane = merged > 0 ? merged / total : 1 / (total + ECONOMICS_PRIOR_WEIGHT);
   // Past the deepest observed stall, the deepest cell stands in: its PRs are the nearest evidence.
   const own = cells.find(c => c.stall === stall)
     ?? (cells.length > 0 && stall > cells.at(-1)!.stall ? { ...cells.at(-1)!, stall } : { stall, merged: 0, failed: 0 });
@@ -141,21 +142,31 @@ export function roundsPerMergedPr(rows: readonly Row[]): number | undefined {
 
 /** The medians of worker time per fix round, per review, and per build run, and the share of build runs that merged. */
 export function laneCosts(rows: readonly Row[]): { roundMs?: number; reviewMs?: number; buildMs?: number; buildMergeRate?: number } {
-  const fix: number[] = [], review: number[] = [], build: number[] = [];
-  const runs = new Map<string, string | undefined>();
+  const fix: number[] = [], review: number[] = [];
+  const builds = new Map<string, string>();
+  const verdictDurations = new Map<string, number>();
   const merged = new Set<string>();
   for (const row of rows) {
     const ms = num(row.worker_duration_ms);
+    const runId = text(row.run_id);
+    const taskId = text(row.task_id);
     if (row.step === "fix.done" && ms !== undefined) fix.push(ms);
     else if (row.step === "review.reviewer" && ms !== undefined) review.push(ms);
-    else if (row.step === "run.start" && text(row.run_id)) runs.set(text(row.run_id)!, text(row.task_id));
-    else if (row.step === "verdict.merged" && text(row.task_id)) merged.add(text(row.task_id)!);
-    if (row.step === "verdict" && ms !== undefined && text(row.run_id) && runs.has(text(row.run_id)!)) build.push(ms);
+    // Older build starts predate the lane field but still carry their run and task IDs.
+    else if (row.step === "run.start" && runId && taskId && (row.lane === "run-task" || row.lane === undefined)) builds.set(runId, taskId);
+    if (row.step === "verdict" && runId && ms !== undefined) verdictDurations.set(runId, ms);
+    if (taskId && isMergedLedgerRow(row)) merged.add(taskId);
   }
-  const attempts = [...runs.values()].filter(task => task !== undefined);
+  const build: number[] = [];
+  let mergedAttempts = 0;
+  for (const [runId, taskId] of builds) {
+    const duration = verdictDurations.get(runId);
+    if (duration !== undefined) build.push(duration);
+    if (merged.has(taskId)) mergedAttempts += 1;
+  }
   return {
     roundMs: median(fix), reviewMs: median(review), buildMs: median(build),
-    buildMergeRate: attempts.length > 0 ? attempts.filter(task => merged.has(task!)).length / attempts.length : undefined,
+    buildMergeRate: builds.size > 0 ? mergedAttempts / builds.size : undefined,
   };
 }
 

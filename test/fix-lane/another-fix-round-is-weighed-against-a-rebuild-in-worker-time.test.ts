@@ -53,8 +53,22 @@ test("W1-T15388 criterion 2: a stall depth's hazard shrinks its own cell toward 
 });
 
 test("W1-T15388 criterion 3: worker time is the cost unit — medians of fix.done, review.reviewer and build verdict durations, the build merge share, and fix rounds per merged PR", () => {
-  const costs = laneCosts([...pr(1, same(3), "merged", 4 * MIN), ...builds(4, 3)]);
-  assert.deepEqual(costs, { roundMs: 4 * MIN, reviewMs: 10 * MIN, buildMs: 40 * MIN, buildMergeRate: 0.75 });
+  const costs = laneCosts([
+    ...pr(1, ["a"], "merged", 20 * MIN), ...pr(2, ["b"], "closed", 2 * MIN), ...pr(3, ["c"], "open", 4 * MIN),
+    { step: "review.reviewer", worker_duration_ms: 6 * MIN },
+    { step: "review.reviewer", worker_duration_ms: 20 * MIN },
+    { step: "review.reviewer", worker_duration_ms: 10 * MIN },
+    { step: "run.start", lane: "run-task", run_id: "direct", task_id: "W1-T1" },
+    { step: "verdict", lane: "run-task", run_id: "direct", task_id: "W1-T1", verdict: "merged", worker_duration_ms: 20 * MIN },
+    { step: "run.start", lane: "run-task", run_id: "credited", task_id: "W1-T2" },
+    { step: "verdict", lane: "run-task", run_id: "credited", task_id: "W1-T2", verdict: "awaiting_merge", worker_duration_ms: 40 * MIN },
+    { step: "verdict.merged", run_id: "sweep", task_id: "W1-T2" },
+    { step: "run.start", lane: "run-task", run_id: "failed", task_id: "W1-T3" },
+    { step: "verdict", lane: "run-task", run_id: "failed", task_id: "W1-T3", verdict: "failed", worker_duration_ms: 100 * MIN },
+    { step: "run.start", lane: "retro", run_id: "retro", task_id: "RETRO" },
+    { step: "verdict", lane: "retro", run_id: "retro", task_id: "RETRO", worker_duration_ms: 200 * MIN },
+  ]);
+  assert.deepEqual(costs, { roundMs: 4 * MIN, reviewMs: 10 * MIN, buildMs: 40 * MIN, buildMergeRate: 2 / 3 });
   const merged0 = { ts: ts(), step: "pr.terminal", pr_number: 9, state: "merged" };
   assert.equal(roundsPerMergedPr([...pr(1, same(3), "merged"), ...pr(2, same(4), "closed"), merged0]), 1.5, "a merged PR with no round counts 0");
   assert.equal(roundsPerMergedPr(pr(2, same(4), "closed")), undefined);
@@ -87,6 +101,12 @@ test("W1-T15388 criterion 5: invariant:no-measure-no-row — with no fix round, 
   assert.equal(fixRoundEconomics([...pr(1, same(2), "merged"), ...builds(2, 0)], at), undefined, "a zero merge rate prices a rebuild at nothing measurable");
   const unmerged = fixRoundEconomics([...pr(1, same(2), "closed"), ...builds(2, 1)], at)!;
   assert.ok(unmerged.substitutions.includes("rounds-per-merged-pr-unmeasured:1/lane-hazard"), "no merged PR prices fresh rounds at the lane hazard and says so");
+  assert.equal(unmerged.laneHazard, 1 / 4, "one virtual success and one virtual failure regularize two observed failures");
+  assert.equal(unmerged.roundsPerMergedPr, 4);
+  assert.equal(unmerged.freshFixMs, 4 * (6 * MIN + 10 * MIN));
+  const fields = roundEconomicsFields(unmerged, "continue");
+  assert.ok(Number.isFinite(fields.expected_fix_ms));
+  assert.ok(Number.isFinite(fields.expected_restructure_ms));
 });
 
 test("W1-T15388 criterion 6: the shadow row names both expectations, the stall depth, the decision, the judge's verdict and whether it would override", () => {
