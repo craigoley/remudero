@@ -18,13 +18,20 @@ import { resolveTestPath, type TestPathResolverGit } from "./test-path-resolver.
 import {
   explainGrepProofRefusal, explainUnitTestProofRefusal, materialiseBaseProofBlobs,
   commentOnlyGrepProofRefusal, parseWhitelistedProof, resolveNameFilteredCandidates, narrowNameFilteredArgs, resolveProofTestPath, wrappedGrepPattern,
-  execWhitelistedProof, defaultProofSpawner, proofFailureTail, registerReviewerCheckout, type ProofSpawner,
+  execWhitelistedProof, defaultProofSpawner, proofFailureTail, registerReviewerCheckout, type ProofSpawner, type WhitelistedProof,
 } from "./review.js";
 
 const CHECK_PROOF_USAGE = "usage: rmd check-proof <proof> [--allow-full-suite] [--base <ref>] [--repo <owner/name>]";
 export const CHECK_PROOF_CHILD_ENTRY = "src/check-proof-main.ts";
 export const COMMENT_ONLY_DISCRIMINATION_LINE = "discrimination: executed_stale — every matching line is a comment";
 export const MISSING_EXPORT_OBSERVATION_FLAG = "--observe-missing-exports";
+
+function executeCliProof(proof: WhitelistedProof, cwd: string, spawn: ProofSpawner): ReturnType<typeof execWhitelistedProof> {
+  const timeout = checkProofTimeoutMs();
+  if (proof.fileState === undefined) return execWhitelistedProof(proof, cwd, timeout, spawn);
+  if (proof.requiredGrep && execWhitelistedProof(proof.requiredGrep, cwd, timeout, spawn) !== "pass") return "fail";
+  return executeFileStateCheckCli(proof.fileState, cwd);
+}
 
 /** A missing materialised file alone proves nothing: independently read the literal Git tree. */
 export function verifyBaseGrepAbsence(
@@ -882,9 +889,7 @@ export function checkProofCommand(
 
   let outcome: "pass" | "fail" | "no-match";
   try {
-    outcome = w.fileState
-      ? executeFileStateCheckCli(w.fileState, process.cwd())
-      : execWhitelistedProof(w, process.cwd(), checkProofTimeoutMs(), capturingSpawn);
+    outcome = executeCliProof(w, process.cwd(), capturingSpawn);
   } catch (e) {
     // exec_error: a timeout, a spawn failure, or (grep only) exit 2 — "could not even look",
     // never treated as evidence of a failing proof (W1-T219). Same class of run the reviewer
@@ -1086,9 +1091,7 @@ export function checkProofCommand(
     };
     let baseOutcome: "pass" | "fail" | "no-match";
     try {
-      baseOutcome = baseW.fileState
-        ? executeFileStateCheckCli(baseW.fileState, baseCheckoutDir)
-        : execWhitelistedProof(baseW, baseCheckoutDir, checkProofTimeoutMs(), baseCapturingSpawn);
+      baseOutcome = executeCliProof(baseW, baseCheckoutDir, baseCapturingSpawn);
     } catch (e) {
       const loadOutput = (e as { loadOutput?: unknown }).loadOutput;
       printFailureOutput("base", baseDiag, baseDiag === undefined && typeof loadOutput === "string" ? proofFailureTail(loadOutput) : undefined);

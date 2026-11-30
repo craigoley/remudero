@@ -10,7 +10,7 @@
  * {@link diffAnchor} never anchors on a line the reviewer's own comment classifier reads as a comment.
  */
 import { breMetacharsIn } from "./bre-metachars.js";
-import { fileLineCount, fileStateProofText } from "./file-state-proof.js";
+import { fileLineCount, fileStateProofText, type FileStateCheck } from "./file-state-proof.js";
 import type { AcceptanceCriterion } from "./plan.js";
 import { renderAcceptanceBlock } from "./plan-pr-emitter.js";
 import { inertAcceptanceProofs } from "./proof-grammar.js";
@@ -195,12 +195,12 @@ export interface MainRepairRevertEvidence {
   testFiles?: readonly string[];
   revertDiff?: string;
   readFile?: DiffAnchorFileReader;
+  treeChecks?: readonly FileStateCheck[];
 }
 
 interface RevertProofGroup {
   kind: "reported-suites" | "diff-anchor" | "diff-suites" | "diff-removal";
   criteria: AcceptanceCriterion[];
-  anchor?: string;
 }
 
 function lineCountCriterion(path: string, line: string, text: string | undefined): AcceptanceCriterion | undefined {
@@ -252,14 +252,20 @@ export function* revertProofGroups(
     };
   }
   for (const anchor of diffAnchorCandidates(evidence.revertDiff, readFile)) {
-    yield { kind: "diff-anchor", criteria: [{ claim: `reverting ${sha} restores its parent's ${anchor.path}`, proof: anchor.proof }] };
+    const claim = `reverting ${sha} restores its parent's ${anchor.path}`;
+    yield { kind: "diff-anchor", criteria: [{ claim, proof: anchor.proof }] };
     const criterion = lineCountCriterion(anchor.path, anchor.literal, readFile(anchor.path));
-    if (criterion) yield { kind: "diff-anchor", criteria: [criterion], anchor: anchor.proof };
+    // A restored duplicate can leave the grep true on both trees. Keep executing it and require the restored count too.
+    if (criterion) yield { kind: "diff-anchor", criteria: [{ claim, proof: `${criterion.proof} and ${anchor.proof}` }] };
   }
   const suites = revertDiffTestCriteria(evidence.revertDiff);
   if (suites.length > 0) yield { kind: "diff-suites", criteria: suites };
   for (const criterion of removedDiffCriteria(evidence.revertDiff, readFile)) {
     yield { kind: "diff-removal", criteria: [criterion] };
+  }
+  for (const check of evidence.treeChecks ?? []) {
+    const proof = fileStateProofText(check);
+    if (proof) yield { kind: "diff-removal", criteria: [{ claim: `reverting ${sha} changes the tracked state of ${check.path}`, proof }] };
   }
 }
 
@@ -274,7 +280,7 @@ export function mainRepairRevertCriteria(
 export async function selectRevertProofs(
   groups: Iterable<RevertProofGroup>,
   grade?: BaseProofGrader,
-): Promise<{ criteria: AcceptanceCriterion[]; stale: string[]; supportingAnchor?: string }> {
+): Promise<{ criteria: AcceptanceCriterion[]; stale: string[] }> {
   const seen = new Set<string>();
   const stale: string[] = [];
   let reportedSurvivors: AcceptanceCriterion[] = [];
@@ -296,9 +302,7 @@ export async function selectRevertProofs(
       reportedSurvivors = criteria;
       continue;
     }
-    // An anchor that matches both trees still describes the restored line. The exact count proves the change.
-    const supportingAnchor = group.anchor !== undefined && stale.includes(group.anchor) ? group.anchor : undefined;
-    return { criteria: [...reportedSurvivors, ...criteria], stale, ...(supportingAnchor === undefined ? {} : { supportingAnchor }) };
+    return { criteria: [...reportedSurvivors, ...criteria], stale };
   }
   return { criteria: reportedSurvivors, stale };
 }

@@ -16,7 +16,7 @@ import { type BaseProofGrade, mainRepairRevertCriteria, revertProofGroups, selec
 import { CHECK_PROOF_EXIT } from "#src/lib/check-proof.js";
 import { checkProofBaseGrader, gradeFromCheckProofExit, runCheckProofChild } from "#src/lib/repair-proof-grader.js";
 import { execWhitelistedProofAsync, judgeCriterion, memoizeAsyncProofExecutor, parseAcceptanceBlock, parseWhitelistedProof } from "#src/lib/review.js";
-import { fileLineCount, fileStateProofText, readRevertProofText } from "#src/lib/file-state-proof.js";
+import { fileLineCount, fileStateProofText, readRevertProofText, readRevertTreeChecks } from "#src/lib/file-state-proof.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -86,6 +86,7 @@ test("tracked-file proofs compare exact committed lines and literal paths", asyn
     "file state: line-count -1 bYQ in code.txt",
     "file state: line-count 0 bCg in code.txt",
     "file state: line-count 0 bYR in code.txt",
+    "file state: line-count 0 b in code.txt and grep: marker in other.txt",
   ]) {
     assert.equal(parseWhitelistedProof(invalid), null, invalid);
   }
@@ -96,6 +97,16 @@ test("tracked-file proofs compare exact committed lines and literal paths", asyn
   const execute = memoizeAsyncProofExecutor(execWhitelistedProofAsync);
   assert.equal(await execute(countProof(1), repo.dir), "pass");
   assert.equal(await execute(countProof(2), repo.dir), "fail");
+  const countCheck = fileStateProofText({ kind: "line-count", path: "code.txt", expected: 1, line });
+  const liveGrep = parseWhitelistedProof(`${countCheck} and grep: uncommitted in code.txt`)!;
+  const missingGrep = parseWhitelistedProof(`${countCheck} and grep: missing marker in code.txt`)!;
+  assert.equal(await execute(liveGrep, repo.dir), "pass");
+  assert.equal(await execute(missingGrep, repo.dir), "fail");
+  const longCheck = fileStateProofText({ kind: "line-count", path: "code.txt", expected: 0, line: "x".repeat(4097) })!;
+  const parsedLong = parseWhitelistedProof(longCheck);
+  assert.ok(parsedLong?.fileState);
+  assert.equal(fileStateProofText(parsedLong.fileState), longCheck);
+  assert.deepEqual(await readRevertTreeChecks(repo.dir), [], "a checkout with no origin/main has no tree comparison");
 });
 
 test("W1-T13351 criterion 1: #19011's stale unit test proofs are replaced by a grep of the line the repair adds", async () => {

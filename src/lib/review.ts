@@ -1186,6 +1186,7 @@ export function detectTestTheater(diff: string): boolean {
 export interface WhitelistedProof {
   kind: "test" | "grep";
   fileState?: FileStateCheck;
+  requiredGrep?: WhitelistedProof;
   /** argv[0] — passed to execFile, never a shell. */
   command: string;
   /** argv[1..] — proof text is never concatenated into a shell string. */
@@ -2073,10 +2074,15 @@ export function parseWhitelistedProof(proof: string, target?: SuiteRegistryTarge
   const dialectFileState = dialectSource.match(FILE_STATE_DIALECT);
   if (dialectFileState) {
     const body = dialectFileState[1];
-    const match = /^(.*?)\s+in\s+(\S+)$/.exec(body);
+    const match = /^(.*?)\s+in\s+(\S+)(?: and grep: (.+))?$/.exec(body);
     if (!match) return null;
     const check = parseFileStateCheck(match[1], match[2]);
-    return check ? { kind: "grep", command: "file state", args: [...match[1].split(" "), "in", check.path], label: body, fileState: check } : null;
+    if (!check) return null;
+    const proof: WhitelistedProof = { kind: "grep", command: "file state", args: [body], label: body, fileState: check };
+    if (match[3] === undefined) return proof;
+    const requiredGrep = parseDialectGrep(match[3]);
+    if (!requiredGrep || dialectGrepTargetPath(requiredGrep) !== check.path) return null;
+    return { ...proof, requiredGrep };
   }
   // `demonstration:` is never executable by construction (W1-T277) — it names an operator action, not an artifact this
   // process can observe. Refuse rather than falling through to a legacy shape; task-linter.ts decides whether that null
@@ -4239,7 +4245,10 @@ export async function execWhitelistedProofAsync(
   spawn: AsyncProofSpawner = defaultAsyncProofSpawner,
   deps: ProofExecutionDeps = {},
 ): Promise<ReturnType<ProofExecutor>> {
-  if (whitelisted.fileState) return executeFileStateCheckAsync(whitelisted.fileState, cwd);
+  if (whitelisted.fileState) {
+    if (whitelisted.requiredGrep && await execWhitelistedProofAsync(whitelisted.requiredGrep, cwd, timeoutMs, spawn, deps) !== "pass") return "fail";
+    return executeFileStateCheckAsync(whitelisted.fileState, cwd);
+  }
   const vitestNameFiltered = whitelisted.nameFiltered === true && whitelisted.runner === "vitest";
   let args = whitelisted.args as readonly string[];
   let preflightFiles: readonly string[] | undefined =

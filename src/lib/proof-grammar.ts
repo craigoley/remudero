@@ -12,6 +12,8 @@ const GREP_PROOF_DIALECT_RULES: readonly string[] = [
   "  path-like token, so a pattern carrying those words mis-splits into a different pattern and path.",
   "  Tracked-file checks use `file state: absent in <path>` or `file state: line-count <N> b<base64url UTF-8 line> in <path>`.",
   "  The latter counts exact physical lines in a tracked text file. Use `b` for a blank line and count zero to prove absence.",
+  "  A long line can use `h<SHA-256 of the UTF-8 line>` instead of its literal encoding. `file state: blob <Git object ID> in <path>` checks a tracked blob without reading its contents.",
+  "  Append ` and grep: <pattern> in <same-path>` to a tracked-file check to require both checks in one criterion.",
 ];
 
 /**
