@@ -54,7 +54,8 @@ function branchBehindMain() {
   return { repo, mainSha };
 }
 
-function harness(repo: ReturnType<typeof gitRepo>, update: () => { ok: boolean; error?: string } = () => ({ ok: true })) {
+function harness(repo: ReturnType<typeof gitRepo>, update: () => { ok: boolean; error?: string } = () => ({ ok: true }),
+  declaredEdit?: string) {
   const rows: Array<{ step: string } & Record<string, unknown>> = [];
   const amendment = amendmentPorts();
   const updates: number[] = [];
@@ -78,6 +79,7 @@ function harness(repo: ReturnType<typeof gitRepo>, update: () => { ok: boolean; 
         spawn: async () => {
           spawns++;
           writeFileSync(join(repo.dir, "src/shared.ts"), "export const shared = 9;\n");
+          if (declaredEdit !== undefined) writeFileSync(join(repo.dir, "src/declared.ts"), declaredEdit);
           return {
             sessionId: "fix-session", costUsd: 0, numTurns: 1, text: "FIX_OUTCOME: NEEDS_SCOPE src/shared.ts", blocks: [],
             stderr: "", subtype: "success", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],
@@ -147,6 +149,23 @@ test("W1-T9807: a main-owned refusal is retried once its main is merged", async 
   assert.equal(retried?.outcome, "created");
   assert.deepEqual(retried?.paths, ["src/shared.ts"]);
   assert.equal(retried?.head_sha, repo.git("rev-parse", "HEAD"));
+});
+
+// W1-T14818: an in-scope edit beside the refused one makes the round try a partial repair, whose typecheck is skipped
+// here (no tsconfig). That skip is its own ledger step, so the latest fix.scope_amendment row is still main-owned.
+test("W1-T9807: a main-owned refusal is retried after a partial repair whose typecheck was skipped", async () => {
+  const { repo, mainSha } = branchBehindMain();
+  const h = harness(repo, undefined, "export const declared = 3;\n");
+  const log = "src/shared.ts(1,14): error TS2339: Property 'readPaced' does not exist";
+  await h.round(log);
+  assert.equal(h.rows.find((row) => row.step === "fix.partial_repair_typecheck")?.outcome, "skipped");
+  assert.equal(scopeRows(h.rows).at(-1)?.reason, "main-owned");
+  repo.git("checkout", "-q", "--", ".");
+  repo.git("merge", "-q", "--no-edit", mainSha);
+  await h.round(log);
+  assert.equal(h.spawns(), 1, "the retry needs no new worker");
+  assert.deepEqual(h.amendment.prs, [`scope-amendment/${taskId}-${prNumber}`]);
+  assert.equal(scopeRows(h.rows).at(-1)?.outcome, "created");
 });
 
 test("W1-T9807: a refresh GitHub refuses is ledgered as failed, never as refreshed", async () => {

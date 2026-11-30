@@ -162,6 +162,7 @@ import {
   type IncrementalUnionPass, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerRotationMemo, type LedgerRotationRecords, type LedgerUnionRecordRead,
 } from "./ledger-union.js";
 import { isMergedLedgerRow, PR_TERMINAL_STEP, prUrlKey } from "./ledger-carry.js";
+import { ledgerRowPrNumbers } from "./ledger-key-manifest.js";
 import { checkReaderAgreement, type ReaderAgreementOptions } from "./reader-agreement.js";
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
 import {
@@ -22490,7 +22491,7 @@ export function currentReviewSignal(): AbortSignal | undefined {
 /** W1-T10057: a read-only view of the existing wait registries, not another owner of work.
  * `settled` is an internal identity/settlement handle; ledger writers must omit it. */
 export interface RestartDrainInventoryEntry {
-  what: "review" | "detached" | "direct-merge";
+  what: "review" | "detached" | "direct-merge" | "inbox-draft";
   kind: string;
   task_id?: string;
   pr?: number;
@@ -22530,7 +22531,7 @@ export function restartDrainInventory(opts: { children?: boolean } = {}): Restar
   const owned = [...inFlightReviewRuns].map(([work, review]) => reviewRestartItem(work, review)).concat(
     [...detachedSweepActions].filter(([, action]) => isRestartInterruptible(action))
       .map(([work, action]) => detachedRestartItem(work, action)),
-    directMergeOperationsInFlight().map(directMergeRestartItem));
+    directMergeOperationsInFlight().map(directMergeRestartItem), inboxDraftRestartItems());
   if (opts.children !== true) return owned;
   return owned.concat([...childWork.values()].flatMap((work) => work.settled === undefined ? [] : [childRestartItem(work, work.settled)]));
 }
@@ -22557,15 +22558,35 @@ export function inFlightReviewCount(): number {
   return inFlightReviewRuns.size;
 }
 
-/** Inbox draft batches running in this process. The rung runs inside a background sweep pass, so a freshness restart
- *  read the daemon as idle and killed a batch's Architects mid-draft (2026-11-28 14:48Z, three proposals). */
-let inboxDraftBatches = 0;
+/** The draft rung outlives its sweep pass. Keep it in the restart inventory until its writes and cleanup settle. */
+const inboxDraftBatches = new Map<Promise<void>, number>();
 export function inboxDraftBatchesInFlight(): number {
-  return inboxDraftBatches;
+  return inboxDraftBatches.size;
 }
-export async function trackInboxDraftBatch<T>(work: () => Promise<T>): Promise<T> {
-  inboxDraftBatches++;
-  try { return await work(); } finally { inboxDraftBatches--; }
+export function trackInboxDraftBatch<T>(work: () => Promise<T>): Promise<T> {
+  const result = Promise.resolve().then(work).finally(() => { inboxDraftBatches.delete(settled); });
+  const settled = result.then(() => undefined, () => undefined);
+  inboxDraftBatches.set(settled, systemClock.now());
+  return result;
+}
+
+function inboxDraftRestartItems(): RestartDrainInventoryEntry[] {
+  return [...inboxDraftBatches].map(([settled, admitted_at_ms]) => ({
+    what: "inbox-draft", kind: "inbox-draft", phase: "draft", admitted_at_ms, settled,
+  }));
+}
+
+export async function drainInboxDraftBatches(boundMs: number, onWait: (item: RestartDrainInventoryEntry) => void): Promise<void> {
+  const running = inboxDraftRestartItems();
+  if (running.length === 0) return;
+  for (const batch of running) onWait(batch);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const bound = new Promise<void>((resolve) => { timer = setTimeout(resolve, Math.max(0, boundMs)); });
+  try {
+    await Promise.race([Promise.all(running.map((batch) => batch.settled)), bound]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** W1-T15116: this process's admitted full reviews still running, from every pass and surface (a light pass's
@@ -34630,7 +34651,9 @@ export interface QueueGovernorFlow {
 export interface QueueGovernorResult {
   measuredBound?: number;
   pressure?: FixHostPressure;
-  /** true ⇒ the dispatch path MUST defer — do not open a new PR this pass. */
+  /** Whether the host can accommodate a new implement worker. */
+  pressureHeld?: boolean;
+  /** true ⇒ ordinary dispatch defers. */
   deferred: boolean;
   /** The FLEET-OWNED open-PR count the decision was made against (design (i)) — an open PR the
    *  fleet did not author never inflates this field. */
@@ -34696,7 +34719,7 @@ export function checkQueueGovernor(
   const movable = flow.movableStuckOwnedCount;
   const common = {
     observedOpenCount: openPrCount, wipLimit: limit, observedForeignCount, trailingMergedCount, trailingOpenedCount,
-    baseWipLimit: policy.wipLimit, stuckOwnedCount, headroomFraction: flow.headroomFraction, measuredBound, pressure,
+    baseWipLimit: policy.wipLimit, stuckOwnedCount, headroomFraction: flow.headroomFraction, measuredBound, pressure, pressureHeld,
     ...(movable === undefined ? {} : { movableStuckOwnedCount: Math.min(stuckOwnedCount, Math.max(0, movable)) }),
   };
   if (!pressureHeld && openPrCount - stuckOwnedCount < limit) return { deferred: false, tier: "under_limit", ...common };
@@ -34752,6 +34775,12 @@ export function logQueueGovernorDeferral(
     run_id: runId,
     task_id: "GOVERNOR",
     step: "dispatch_deferred_wip",
+    ...queueGovernorDeferralFields(result),
+  });
+}
+
+export function queueGovernorDeferralFields(result: QueueGovernorResult): Record<string, unknown> {
+  return {
     observed_open_count: result.observedOpenCount,
     wip_limit: result.wipLimit,
     observed_foreign_count: result.observedForeignCount ?? 0,
@@ -34763,6 +34792,7 @@ export function logQueueGovernorDeferral(
     ...(result.movableStuckOwnedCount === undefined ? {} : { movable_stuck_owned_count: result.movableStuckOwnedCount }),
     headroom_fraction: result.headroomFraction ?? null,
     measured_bound: result.measuredBound,
+    pressure_held: result.pressureHeld,
     pressure_available_mib: result.pressure?.availableMib,
     pressure_floor_mib: result.pressure?.floorMib,
     pressure_reason: result.pressure?.reason,
@@ -34770,7 +34800,85 @@ export function logQueueGovernorDeferral(
     pressure_tier: result.pressure?.tier,
     pressure_host_available_mib: result.pressure?.hostAvailableMib,
     ...reclaimLedgerFields(result.pressure?.reclaim),
-  });
+  };
+}
+
+export const EXPEDITE_PAST_WIP = "dispatch.expedite_past_wip";
+export const EXPEDITE_PAST_WIP_SETTLED = "dispatch.expedite_past_wip_settled";
+
+/** Admission precedes the build's start row. Follow its run id, then its PR's terminal row. */
+export function expeditePastWipInFlight(lines: readonly string[]): boolean {
+  return expeditePastWipActive(lines) !== undefined;
+}
+
+/** W1-T15171: the admitted build still in flight, if any: its task, the run followed, and its PR once one opened. */
+export function expeditePastWipActive(lines: readonly string[]): { taskId: string; runId?: string; pr?: string } | undefined {
+  let active: { taskId: string; runId?: string; pr?: string } | undefined;
+  for (const raw of lines) {
+    if (!raw.includes(EXPEDITE_PAST_WIP) && (!active ||
+      !/run\.start|pr\.opened|pr\.terminal|verdict/.test(raw))) continue;
+    const row = JSON.parse(raw) as Record<string, unknown>;
+    if (row.step === EXPEDITE_PAST_WIP && typeof row.task_id === "string") {
+      active = { taskId: row.task_id };
+    } else if (active) {
+      if (row.step === EXPEDITE_PAST_WIP_SETTLED && row.task_id === active.taskId) {
+        if (typeof row.build_run_id === "string") active.runId = row.build_run_id;
+        active.pr = prUrlKey(row.pr_url) ?? active.pr;
+        if (row.merged === true || active.pr === undefined) active = undefined;
+      } else if (active.pr !== undefined && prUrlKey(row.pr_url) === active.pr &&
+        (isMergedLedgerRow(row) || (row.step === PR_TERMINAL_STEP && row.state === "closed"))) {
+        active = undefined;
+      } else if (row.task_id === active.taskId && typeof row.run_id === "string") {
+        // A later start of the same task, with no PR to track yet, means the followed run ended unrecorded (lost with
+        // its daemon): follow the new run, whose verdict or PR then settles the admission.
+        if (row.step === "run.start" && (active.runId === undefined || active.pr === undefined)) active.runId = row.run_id;
+        if (row.run_id !== active.runId) continue;
+        if (row.step === "pr.opened" || row.step === "verdict") active.pr = prUrlKey(row.pr_url) ?? active.pr;
+        if (row.step === "verdict" && (row.verdict === "merged" || active.pr === undefined)) active = undefined;
+      }
+    }
+  }
+  return active;
+}
+
+/**
+ * W1-T15171: the production history behind {@link expeditePastWipInFlight}, read from the ledger union so a restart
+ * and a rotation keep the count. Keyed reads only: the admission steps everywhere, then the newest admission's own
+ * task and PR rows from its time on. Each opens only the archives whose key manifest holds them, and streams the live
+ * file through the same filters, so no read holds the ledger. An unread archive throws; the caller holds the queue.
+ */
+export function expeditePastWipHistoryReader(ledgerPath: string): () => Promise<readonly string[]> {
+  const stateDir = dirname(ledgerPath);
+  const read = async (query: Parameters<typeof ledgerRowsFor>[1]): Promise<Array<Record<string, unknown>>> => {
+    const result = await ledgerRowsFor(stateDir, query, { refuseIncomplete: true });
+    if (!result.ok) throw new Error(`expedite history unreadable: ${result.unread.join(", ")}`);
+    return result.rows;
+  };
+  return async () => {
+    const receipts = await read({ steps: [EXPEDITE_PAST_WIP, EXPEDITE_PAST_WIP_SETTLED] });
+    const admission = receipts.findLast((row) => row.step === EXPEDITE_PAST_WIP && typeof row.task_id === "string");
+    if (admission === undefined) return [];
+    const since = typeof admission.ts === "string" ? admission.ts : undefined;
+    const runRows = await read({ steps: ["run.start", "pr.opened", "verdict"], taskIds: [admission.task_id as string], since });
+    const prs = new Set<number>();
+    for (const row of [...receipts, ...runRows]) for (const n of ledgerRowPrNumbers(row)) prs.add(n);
+    const prRows = prs.size === 0 ? [] : await read({ steps: [PR_TERMINAL_STEP, "verdict.merged", "verdict"], prNumbers: [...prs], since });
+    const ms = (row: Record<string, unknown>): number => {
+      const parsed = typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
+      return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+    };
+    const at = ms(admission);
+    // Time order across the three reads; on a tie, read order, so the admission precedes the build it admitted.
+    const seen = new Set<string>();
+    const timed: Array<{ line: string; ms: number; index: number }> = [];
+    for (const row of [...receipts, ...runRows, ...prRows]) {
+      const line = JSON.stringify(row);
+      if (ms(row) < at || seen.has(line)) continue;
+      seen.add(line);
+      timed.push({ line, ms: ms(row), index: timed.length });
+    }
+    return timed.sort((a, b) => (a.ms === b.ms ? a.index - b.index : a.ms < b.ms ? -1 : 1)).map((entry) => entry.line);
+  };
 }
 
 // ── W1-T148 — THE COST GOVERNOR (the $206/60-run spin-loop incident) ─────────────────────────
