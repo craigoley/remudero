@@ -212,6 +212,26 @@ test("a measured shortfall waits with back-off while reserved work runs, and is 
   assert.deepEqual(waitingStarts(), [], "the start leaves the queue once admitted");
 });
 
+test("live fix swap keeps a start waiting after the kernel has accounted for RSS", async () => {
+  resetShadowMemoryStateForTests();
+  resetMemoryAdmissionStateForTests();
+  const w = world();
+  w.state.availableMib = POLICY.hostReserveMib + 1_100;
+  w.running.entries = [{ id: "live-fix", workerClass: "fix", path: "/ledger/live-fix.json" }];
+  let swapMib = 500;
+  const hostRead = host(w.state);
+  const readFile = (path: string): string => {
+    if (path === "/ledger/live-fix.json") return JSON.stringify({ roots: [{ pid: 778, start: "proc:77800" }], tree: [] });
+    if (path === "/proc/778/stat") return `778 (fix) S 1 ${Array(17).fill("0").join(" ")} 77800 0`;
+    if (path === "/proc/778/status") return `VmRSS: 1048576 kB\nVmSwap: ${swapMib * 1024} kB\n`;
+    return hostRead(path);
+  };
+  w.onSleep = () => { swapMib = 0; };
+  const outcome = await awaitMemoryAdmission(request, ports(w, { readFile }));
+  assert.deepEqual(w.sleeps, [5_000]);
+  assert.deepEqual(decision(outcome), { kind: "admitted", tier: "fits", waitedMs: 5_000, attempts: 1 });
+});
+
 test("a shortfall with no reserved work left to wait for is admitted at once and named", async () => {
   resetShadowMemoryStateForTests();
   const w = world();

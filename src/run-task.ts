@@ -15,6 +15,7 @@ import {
   fixCommand as fixCommandFromModule,
   fixCommandHelpers,
   type FixCommandHost,
+  type FixRungOptions,
   type ReachableRemedyFileInput,
   DEFAULT_FIX_RETRIGGER_CAP,
   type FixRoundLanding,
@@ -9108,16 +9109,11 @@ export function formerBoundStandIn(reached: () => boolean,
   return fixCommandHelpers(fixCommandHost()).formerBoundStandIn(reached, log, say);
 }
 
-export async function runFixRung(opts: Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
-  pendingAnswer?: OpenPrView["pendingAnswer"];
-  /** W1-T10339: digest of the PR body a TASKLESS PR was dispatched on — an input every stand-down records. */
-  prBodySha256?: string;
-}): ReturnType<RunTaskCommandHost["runFixRung"]> {
-  const options = asyncFixRungOptions(opts, hostWorktreeGitAsync);
-  return runFixRungFromModule(options, fixCommandHost());
+export async function runFixRung(opts: FixRungOptions): ReturnType<RunTaskCommandHost["runFixRung"]> {
+  return runFixRungFromModule(asyncFixRungOptions(opts, hostWorktreeGitAsync), fixCommandHost());
 }
 
-function asyncFixRungOptions(opts: Parameters<RunTaskCommandHost["runFixRung"]>[0], git: typeof hostWorktreeGitAsync) {
+function asyncFixRungOptions(opts: FixRungOptions, git: typeof hostWorktreeGitAsync) {
   // Upgrade the extracted run verb's production readers while preserving injected readers.
   const daemonReaders = opts.deps.readLiveState === ghLiveState;
   const deps: typeof opts.deps = {
@@ -10716,6 +10712,14 @@ export function transcriptsDirFor(root: string, taskId: string): string {
 
 export function transcriptPathFor(root: string, taskId: string, runId: string, rung: string): string {
   return join(transcriptsDirFor(root, taskId), `${runId}.${rung}.md`);
+}
+
+async function readArchivedFixTranscript(root: string, taskId: string, { runId, rung }: { runId: string; rung: string }): Promise<string> {
+  if (!/^[\w-]+$/.test(runId) || !/^fix-\d+-\d+$/.test(rung)) throw new Error("invalid archived fix transcript identity");
+  const saved = await readFileAsync(transcriptPathFor(root, taskId, runId, rung), "utf8");
+  const headerEnd = saved.indexOf("\n---\n");
+  if (!saved.startsWith("---\n") || headerEnd === -1) throw new Error("invalid archived fix transcript header");
+  return saved.slice(headerEnd + "\n---\n".length).trimStart();
 }
 
 /** One archived transcript's identity, read back off disk — never re-derived from a filename
@@ -47108,6 +47112,7 @@ export function fixCommandHost(): FixCommandHost {
     get addedTestCriterion() { return addedTestCriterion; },
     get addedTestFilesAtHead() { return addedTestFilesAtHead; },
     get archiveWorkerTranscript() { return archiveWorkerTranscript; },
+    get readArchivedFixTranscript() { return readArchivedFixTranscript; },
     get buildBaseReproductionProbe() { return buildBaseReproductionProbe; },
     get buildImportClosureRead() { return buildImportClosureRead; },
     get buildProofAmendmentGitOps() { return buildProofAmendmentGitOps; },
