@@ -105,7 +105,9 @@ function checkNames(value: unknown): string[] {
 export function fixRedKindOf(fields: { mode?: unknown; ci_failures?: unknown; unmet_claims?: unknown;
   reviewer_proof_failures?: unknown; conflicted_files?: unknown }): { kind: FixRedKind; family: string } {
   if (fields.mode === "merge-conflict") return { kind: "conflict", family: "" };
-  const checks = [...new Set(checkNames(fields.ci_failures))].sort();
+  // CI failures can remain in the rung's state after CI clears and a reviewer verdict
+  // becomes authoritative. The explicit review mode wins over that stale snapshot.
+  const checks = fields.mode === "reviewer-unmet" ? [] : [...new Set(checkNames(fields.ci_failures))].sort();
   if (checks.includes(CODEQL)) return { kind: "codeql", family: "" };
   if (checks.length > 0) return { kind: "ci", family: checks.join("+") };
   if (Array.isArray(fields.reviewer_proof_failures) && fields.reviewer_proof_failures.length > 0) return { kind: "review-proof", family: "" };

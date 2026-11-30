@@ -52,7 +52,7 @@ import { captureCiRemedyComponent, recordCiRemedyExecution, upsertCiRemedyRoundC
 import { loadPlan, loadPlanAtRefAsync, visibleCriteria, type AcceptanceCriterion, type Plan } from "../../lib/plan.js";
 import { loadMounts, mountsPath, type Mount } from "../../lib/mounts.js";
 import { codexCapabilityBelow, codexCapabilityForRequestedModel } from "../../lib/worker-provider.js";
-import { fixArmEvidence, fixRedKindOf, fixRoutingWeights, readFixRoutingRows, type FixLearnedArms, type FixRoutingContext } from "../../lib/fix-routing-learner.js";
+import { clearFixRoutingEvidenceCache, fixArmEvidence, fixRedKindOf, fixRoutingWeights, readFixRoutingRows, type FixLearnedArms, type FixRoutingContext } from "../../lib/fix-routing-learner.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FIX_TASK_TYPE, SKILL_WITHHOLDING_SHARE, skillWithheldUnderRetirement, stagedSkillRetirements } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
@@ -3789,6 +3789,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             verdict_regime: verdictRegime,
             head_sha: review.headSha,
           });
+          clearFixRoutingEvidenceCache();
           deps.say(
             `fix rung: strike ${strikes}/${opts.strikeCap} — repaired an author-time acceptance-gate ` +
               `defect (${repair.defect}) with a body-only write; head sha unmoved: ${opts.prUrl}`,
@@ -5016,7 +5017,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // W1-T15387: the learner weighs each arm on this kind of red, at this round, on this PR, over its lane-wide record.
     const learnedArms = strikeMount.provider === undefined ? await fixLearnedArmsFor(deps, { strike: attempt, round }, {
       ...(opts.taskId === undefined ? {} : { taskId: opts.taskId }),
-      ...fixRedKindOf({ mode: fixMode, ci_failures: currentCiFailures?.map(f => f.name),
+      ...fixRedKindOf({ mode: fixMode, ci_failures: noReviewYet ? currentCiFailures?.map(f => f.name) : undefined,
         unmet_claims: unmet.map(criterion => criterion.claim), reviewer_proof_failures: reviewerProofFailures(unmet) }),
     }) : undefined;
     const fixArgs: SpawnWorkerArgs = {
@@ -5114,6 +5115,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           verdict_regime: verdictRegime, head_sha: priorHeadSha, reason: refusal,
           conflicted_files: conflictedFilePaths(currentMergeConflict), ...conflictBaseField(),
         });
+        clearFixRoutingEvidenceCache();
         deps.log("fix.commit_refused", { round_id: roundId, head_sha: priorHeadSha,
           strike: attempt, mode: fixMode, merge_start_failed: true, reason: refusal });
         deps.log("fix.done", { round_id: roundId, head_sha: priorHeadSha,
@@ -5605,10 +5607,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         // The ci-friction gardener prices a ci-log round against each check and failing test.
         // W1-T9057: plus the failing titles, a bounded excerpt and where the tail came from, so the filing
         // the gardener drafts can show the rounds it priced instead of "(none recorded)".
-        ci_failures: (currentCiFailures ?? []).map(ciFailureLedgerEntry),
+        ci_failures: (noReviewYet ? currentCiFailures ?? [] : []).map(ciFailureLedgerEntry),
         // W1-T4803: which files conflicted, so the hot-file gardener can rank them by PR minutes.
         conflicted_files: conflictedFilePaths(currentMergeConflict), ...conflictBaseField(),
       });
+      clearFixRoutingEvidenceCache();
       if (!harnessCommitRefused) deps.say(
         currentMergeConflict !== undefined
           ? `fix rung: strike ${strikes}/${opts.strikeCap} (${round}) — dispatching ONE merge-conflict fix worker for ` +

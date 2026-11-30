@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { appendFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   contextualPosterior,
@@ -10,6 +11,10 @@ import {
   clearFixRoutingEvidenceCache,
   type FixRoutingCandidate,
 } from "#src/lib/fix-routing-learner.js";
+import type { Config } from "#src/lib/config.js";
+import { buildFixRungDispatchArgs, runFixRung } from "#test/helpers/run-task-test.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import type { TestContext } from "node:test";
 
 // W1-T15387 (WP7b): the fix lane's learner weighs each arm on the kind of red a round is sent against, the round number and
 // the PR's own earlier rounds, pooled over its lane-wide record.
@@ -46,6 +51,8 @@ test("W1-T15387 criterion 1: a context with no rounds in the ledger routes exact
 });
 
 test("W1-T15387 criterion 2: an arm strong on CI reds but weak on review reds ranks below its rival for a review round", () => {
+  assert.deepEqual(fixRedKindOf({ mode: "reviewer-unmet", ci_failures: ["lint"], unmet_claims: ["claim"] }),
+    { kind: "review-semantic", family: "" }, "an authoritative review mode ignores the rung's stale CI snapshot");
   const rows = [
     ...times(10, () => round(CODEX, "W1-T1", CI, "success")),
     ...times(4, () => round(CODEX, "W1-T2", REVIEW, "commit_refused")),
@@ -77,6 +84,74 @@ test("W1-T15387 criterion 4: the round bucket counts this task's earlier dispatc
   assert.equal(fixArmEvidence(rows, NOW, { taskId: "W1-T7", kind: "review-semantic", family: "" }).context?.routed.roundBucket, 3);
   assert.equal(fixArmEvidence(rows, NOW, { taskId: "W1-T7", kind: "ci", family: "ci-shard" }).context?.routed.roundBucket, 2);
   assert.equal(fixArmEvidence(rows, NOW, { taskId: "W1-T6", kind: "ci", family: "ci-shard" }).context?.routed.roundBucket, 1);
+});
+
+test("W1-T15387 criterion 4: clearing the evidence cache exposes dispatches written since its prior read", async () => {
+  clearFixRoutingEvidenceCache();
+  const rows: Record<string, unknown>[] = [];
+  const read = async () => rows;
+  assert.deepEqual(await readFixRoutingRows("/wp7-cache-invalidation", NOW, read), []);
+  rows.push({ ts: new Date(NOW - 1000).toISOString(), step: "fix.dispatch", task_id: "W1-T7", round_id: "r1",
+    mode: "reviewer-unmet", unmet_claims: ["claim"] });
+  assert.deepEqual(await readFixRoutingRows("/wp7-cache-invalidation", NOW, read), [], "the TTL cache retains its snapshot");
+  clearFixRoutingEvidenceCache();
+  const fresh = await readFixRoutingRows("/wp7-cache-invalidation", NOW, read);
+  assert.equal(fresh.length, 1);
+  assert.deepEqual({ kind: fresh[0]!.red_kind, family: fresh[0]!.red_family }, { kind: "review-semantic", family: "" });
+});
+
+test("W1-T15387 criterion 2: runFixRung routes a post-CI reviewer round from review evidence", async (t: TestContext) => {
+  const root = ownedFixtureDir(t, "wp7-run-fix-rung").dir;
+  const taskId = "W1-T15387-fixture";
+  const prUrl = "https://github.com/o/r/pull/15387";
+  const headSha = "a1".repeat(20);
+  const mount = { model: "sonnet", effort: "medium", maxTurns: 10, contextBudget: 100_000 };
+  const config = { root, workerProviders: { enabled: ["claude", "codex"] } } as Config;
+  const args = buildFixRungDispatchArgs({
+    task: { id: taskId, title: "route reviewer reds", acceptance: [{ claim: "claim", proof: "unit test: claim" }] },
+    runId: "wp7-run-fix-rung", prUrl, branch: `run-${taskId}-1796051093907`, worktreePath: root,
+    mount, settingsFile: "settings/worker.json", config, budgetUsd: 1, strikeCap: 3,
+    evidence: { unmetCriteria: [], ciFailures: [{ name: "lint", logTail: "failure" }] },
+    pr: { headSha }, reviewBase: { owner: "o", repo: "r", headCheckoutDir: root, reviewerMount: mount },
+  });
+  const rows: Record<string, unknown>[] = [];
+  const ledgerPath = `${root}/ledger.ndjson`;
+  appendFileSync(ledgerPath, "");
+  const spawns: Array<{ providerRouting?: { learnedArms?: { evidence: ReturnType<typeof fixArmEvidence> } } }> = [];
+  let reviews = 0;
+  await runFixRung({ ...args, deps: {
+    ledgerPath: `${root}/ledger.ndjson`, ledgerLines: () => rows,
+    fixProgressJudge: async () => ({ verdict: "continue", reason: "fixture permits the next round" }),
+    spawn: async (workerArgs: typeof spawns[number]) => {
+      spawns.push(workerArgs);
+      return { provider: "claude", model: "sonnet", subtype: "success", isError: false, sessionId: "fixture",
+        costUsd: 0, numTurns: 1, text: "done", blocks: [], stderr: "", apiError: false,
+        permissionDenials: [], childEnvKeys: [], tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
+        modelUsage: {}, compactionEvents: [], qualitySuspect: false } as never;
+    },
+    push: () => {}, waitForCiGreen: async () => "green", fetchCiFailures: async () => [],
+    runReview: async () => {
+      reviews++;
+      return { ...args.initialReview, headSha, state: reviews < 3 ? "failure" : "success",
+        criteria: [{ claim: "claim", proof: "unit test: claim", met: reviews >= 3, reason: "fixture" }] } as never;
+    },
+    fetchPrBody: async () => "", fetchPrDiffFiles: async () => [],
+    log: (step: string, fields?: Record<string, unknown>) => {
+      const row = { ts: new Date().toISOString(), task_id: taskId, step, ...fields };
+      rows.push(row);
+      appendFileSync(ledgerPath, `${JSON.stringify(row)}\n`);
+    },
+    say: () => {}, account: (worker: never) => worker,
+    issues: { create: () => "https://github.com/o/r/issues/1" },
+    readLiveState: async () => ({ ok: true, state: "OPEN" }),
+  } } as never);
+  const dispatches = rows.filter(row => row.step === "fix.dispatch");
+  assert.equal(dispatches.length, 3, "CI clears, then two review strikes are routed on the same PR");
+  assert.deepEqual(fixRedKindOf(dispatches[1]!), { kind: "review-semantic", family: "" });
+  assert.deepEqual(spawns[1]?.providerRouting?.learnedArms?.evidence.context?.routed,
+    { taskId, kind: "review-semantic", family: "", roundBucket: 1 });
+  assert.deepEqual(spawns[2]?.providerRouting?.learnedArms?.evidence.context?.routed,
+    { taskId, kind: "review-semantic", family: "", roundBucket: 2 }, "the next read sees the prior review dispatch");
 });
 
 test("W1-T15387 criterion 5: invariant:red-text-never-routes — a dispatch row keeps only its kind and folded family", async () => {
