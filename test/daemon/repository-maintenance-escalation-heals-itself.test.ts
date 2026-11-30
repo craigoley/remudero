@@ -43,7 +43,9 @@ function writeState(path: string, state: Record<string, unknown>): void {
 }
 
 test("W1-T10750: an escalated store with a gone-owner lock is reclaimed, maintained and cleared", async () => {
-  const store = gitRepo({ kind: "maintenance-escalated" });
+  // A seed commit can start detached Git maintenance, which may remove the same lock
+  // this test plants. An initialized object store is enough for the injected run.
+  const store = gitRepo({ kind: "maintenance-escalated", seedCommit: false });
   const gitDir = join(store.dir, ".git");
   const statePath = join(store.dir, "maintenance.json");
   writeState(statePath, { failures: 3, escalated: true, lastOutcome: "fail", lastReason: "lock file exists, skipping maintenance" });
