@@ -22,6 +22,7 @@ import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand, readFieldTrialsLedger
 import { emptyRepoStore, type GithubPull, type GithubRepoStore } from "#src/lib/field-trials-github.js";
 import { deriveLearningChain, reviewFindingClassKey, type LearningChainPull, type LearningChainReport } from "#src/lib/learning-chain.js";
 import { opsCatalogBlobCacheDir, opsCatalogLastGoodFile } from "#src/lib/ops-catalog-source.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 const REPO = "acme/core";
@@ -82,7 +83,7 @@ interface Run {
 
 /** Run `rmd field-trials --offline` over shards on disk and a GitHub store file; return the snapshot it wrote. */
 async function runFieldTrials({ shards = { "W1-LESSON.yaml": LESSON_SHARD, "W1-PLAIN.yaml": PLAIN_SHARD }, pulls, rows, readFails }: Run) {
-  const root = mkdtempSync(join(tmpdir(), "learning-chain-command-"));
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}learning-chain-command-`));
   try {
     if (shards !== null) {
       mkdirSync(join(root, "plan", "tasks.d"), { recursive: true });
@@ -258,7 +259,7 @@ test("W1-T15383: an origin that names no finding class is no lesson, and an unsu
 });
 
 test("field-trials reads filed lessons from the public plan and the saved ops catalog", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "rmd-learning-chain-"));
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}learning-chain-catalog-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const stateDir = join(root, "state");
   const out = join(root, "out");
