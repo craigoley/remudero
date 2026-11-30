@@ -15,10 +15,20 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { gzipSync } from "node:zlib";
 import { test } from "node:test";
+import { systemClock } from "#src/lib/clock.js";
+import { judgeReplayCorpusDigest, loadJudgeReplayCorpus } from "#src/lib/judge-replay-batch.js";
+import { ledgerPathFor } from "#src/lib/ledger-path.js";
+import { judgeShadowReplayCorpus } from "#src/lib/judge-shadow.js";
+import type { Mounts } from "#src/lib/mounts.js";
+import { emptyJudgeVerdictFold, foldJudgeVerdictRow, type JudgeVerdictFold } from "#src/lib/judge-calibration.js";
+import { growCapturedRiskCorpus, growSettledJudgeCorpus, hasCapturedRiskInputs, recordRiskReplayPair, readSettledJudgeCorpus,
+  sampleSettledJudgeCorpus, updateSettledJudgeCorpus, type SettledInputKey } from "#src/lib/judge-replay-settled-corpus.js";
+import { runShadowJudge, shadowJudgeSampled } from "#src/lib/shadow-judge.js";
+import { VERDICT_OUTCOME_STEP } from "#src/lib/verdict-calibration.js";
 
 import {
   ATTRIBUTION_POLICY,
@@ -28,8 +38,153 @@ import {
   verdictCalibrationReport,
   type VerdictRow,
 } from "#src/lib/verdict-calibration.js";
-import { defaultVerdictCalibrationGitLog, verdictCalibrationCommand } from "#src/run-task.js";
+import { createJudgeShadowReplay, defaultVerdictCalibrationGitLog, growPrivateRiskReplayAtMeasurement, verdictCalibrationCommand } from "#src/run-task.js";
 import { configPath, type Config } from "#src/lib/config.js";
+import type { TypedAnswerRow } from "#src/lib/typed-answer-scores.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+const settledHead = "a".repeat(40);
+const missingHead = "b".repeat(40);
+const recordedDigest = "1".repeat(64);
+const recordedPrompt = "A worker updates product wording and leaves the rules for approval intact.";
+const readPrompt = (key: SettledInputKey) => key.inputDigest === recordedDigest ? recordedPrompt : undefined;
+
+function settledAnswer(fields: Partial<TypedAnswerRow> = {}): TypedAnswerRow {
+  return { role: "risk", question: "risk", model: "test-judge", source: "generative", modelSurface: "text",
+    questionType: "choice", options: ["low", "high"], inputDigest: recordedDigest, head: settledHead,
+    answer: { kind: "single", option: "low" }, incumbent: "low", outcome: "low", ...fields };
+}
+
+function settledEvidence(typedAnswers: TypedAnswerRow[], outcomes: JudgeVerdictFold["outcomes"] = new Map([[settledHead, ["followup_fixed"]]])) {
+  return { typedAnswers, outcomes };
+}
+
+test("W1-T14854: settled outcomes add one private case, deduplicate inputs and correct changed outcomes", () => {
+  const grown = growSettledJudgeCorpus([], settledEvidence([
+    settledAnswer(), settledAnswer({ role: "fix-progress" }), settledAnswer({ head: missingHead }),
+    settledAnswer({ inputDigest: "2".repeat(64) }),
+  ]), readPrompt);
+  assert.equal(grown.added, 1);
+  assert.equal(grown.cases[0]!.expected, "high");
+  assert.deepEqual(grown.skipped, { "outcome-source-unavailable": 1, "outcome-unavailable": 1, "input-unavailable": 1 });
+  const first = growSettledJudgeCorpus([], settledEvidence([settledAnswer(), settledAnswer({ model: "second" })],
+    new Map([[settledHead, ["clean"]]])), readPrompt);
+  assert.equal(first.cases.length, 1);
+  assert.equal(first.cases[0]!.expected, "low");
+  assert.equal(first.skipped["input-already-settled"], 1);
+  const corrected = growSettledJudgeCorpus(first.cases, settledEvidence([], new Map([[settledHead, ["clean", "reverted"]]])), readPrompt);
+  assert.equal(corrected.replaced, 1);
+  assert.equal(corrected.cases[0]!.expected, "high");
+  assert.equal(growSettledJudgeCorpus(first.cases, settledEvidence([settledAnswer({ question: "another" })]), readPrompt).cases.length, 2);
+  const refused = growSettledJudgeCorpus([], settledEvidence([settledAnswer()]), () => `ghp_${"Z".repeat(36)}`);
+  assert.deepEqual(refused.skipped, { "input-refused": 1 });
+});
+
+test("W1-T14854: settled prompts are owner-private, scrubbed, and captured only for paired risk answers", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-settled-risk-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repoRoot = join(root, "checkout");
+  const stateDir = join(root, "state");
+  mkdirSync(repoRoot);
+  mkdirSync(stateDir);
+  const location = { stateDir, repoRoot };
+  const grown = updateSettledJudgeCorpus(location, settledEvidence([settledAnswer()]), readPrompt);
+  const directory = join(stateDir, "judge-replay");
+  const path = join(directory, "settled-corpus-v1.ndjson");
+  assert.equal(statSync(directory).mode & 0o777, 0o700);
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+  assert.deepEqual(readSettledJudgeCorpus(location), grown.cases);
+  assert.throws(() => updateSettledJudgeCorpus({ stateDir: repoRoot, repoRoot }, settledEvidence([settledAnswer()]), readPrompt), /state must be outside/);
+  const captureLocation = { stateDir: join(root, "capture-state"), repoRoot };
+  mkdirSync(captureLocation.stateDir);
+  const fold = emptyJudgeVerdictFold();
+  const rows: Record<string, unknown>[] = [];
+  const capture = recordRiskReplayPair(captureLocation, () => recordedPrompt, (step, fields) => {
+    const row = { step, ...fields };
+    rows.push(row);
+    foldJudgeVerdictRow(fold, row);
+  });
+  assert.equal(hasCapturedRiskInputs(captureLocation), false);
+  const key = Array.from({ length: 1024 }, (_, i) => `fixture-${i}:${settledHead}`)
+    .find(candidate => shadowJudgeSampled(`risk:${candidate}`));
+  assert.ok(key);
+  const mount = { model: "primary", effort: "low", maxTurns: 1, contextBudget: 1000 } as const;
+  await runShadowJudge({ surface: "risk", key, primaryMount: mount, primaryDecision: "low",
+    mounts: [mount, { ...mount, model: "fixture-shadow" }], log: capture,
+    judge: async () => ({ decision: "low", servedModel: "fixture-shadow" }) });
+  assert.equal(rows[0]!.step, "shadow_judge.paired");
+  assert.doesNotMatch(JSON.stringify(rows), /updates product wording/);
+  assert.equal(growCapturedRiskCorpus(captureLocation, fold).cases.length, 0);
+  foldJudgeVerdictRow(fold, { step: VERDICT_OUTCOME_STEP, head_sha: settledHead, outcome: "followup_fixed" });
+  const captured = growCapturedRiskCorpus(captureLocation, fold);
+  assert.equal(captured.added, 1);
+  assert.equal(captured.cases[0]!.expected, "high");
+  assert.equal(readSettledJudgeCorpus(captureLocation).length, 1);
+  const inputPath = join(captureLocation.stateDir, "judge-replay", "risk-inputs-v1", String(rows[0]!.input_digest));
+  assert.equal(statSync(inputPath).mode & 0o777, 0o600);
+});
+
+test("W1-T14854: replay samples are stratified and both lanes keep fixture digests separate", async (t) => {
+  const pool = growSettledJudgeCorpus([], settledEvidence(Array.from({ length: 12 }, (_, i) => settledAnswer({
+    inputDigest: i.toString(16).padStart(64, "0"), head: i < 9 ? settledHead : missingHead,
+  })), new Map([[settledHead, ["reverted"]], [missingHead, ["clean"]]])), () => recordedPrompt).cases;
+  const sample = sampleSettledJudgeCorpus(pool, "fixed-digest", items => items.length * 0.25 <= 1);
+  assert.equal(sample.length, 4);
+  assert.equal(sample.filter(row => row.expected === "low").length, 2);
+  assert.equal(sample.filter(row => row.expected === "high").length, 2);
+  assert.deepEqual(sampleSettledJudgeCorpus([...pool].reverse(), "fixed-digest", items => items.length * 0.25 <= 1), sample);
+
+  const root = mkdtempSync(join(tmpdir(), "rmd-settled-replay-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stateDir = join(root, "state");
+  mkdirSync(stateDir);
+  const fixtures = loadJudgeReplayCorpus(REPO_ROOT, "all");
+  assert.ok(fixtures);
+  const fixtureDigest = judgeReplayCorpusDigest(fixtures.cases);
+  assert.equal(updateSettledJudgeCorpus({ stateDir, repoRoot: REPO_ROOT }, settledEvidence([settledAnswer()]), readPrompt).added, 1);
+  const settledCases = loadJudgeReplayCorpus(REPO_ROOT, "settled", stateDir);
+  const combined = loadJudgeReplayCorpus(REPO_ROOT, "all+settled", stateDir);
+  assert.ok(settledCases && combined);
+  assert.notEqual(judgeReplayCorpusDigest(settledCases.cases, "settled"), fixtureDigest);
+  assert.notEqual(judgeReplayCorpusDigest(combined.cases, "all+settled"), fixtureDigest);
+  assert.deepEqual(loadJudgeReplayCorpus(REPO_ROOT, "all", stateDir)!.cases, fixtures.cases);
+});
+
+test("W1-T14854: measurement cadence writes aggregates and the shadow pool bar stays on fixtures", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-settled-cadence-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const config = { root } as Config;
+  const stateDir = join(root, "state");
+  const repoRoot = join(root, "checkout");
+  mkdirSync(stateDir);
+  mkdirSync(repoRoot);
+  const location = { stateDir, repoRoot };
+  const archive = join(stateDir, "ledger.2026-11-27T10-26-00-000Z.ndjson.gz");
+  recordRiskReplayPair(location, () => recordedPrompt, (step, fields) => writeFileSync(archive,
+    gzipSync(JSON.stringify({ step, ...fields, ts: "2026-11-27T10:25:59.000Z" }) + "\n")))("shadow_judge.paired", {
+      surface: "risk", decision_key: `fixture:${settledHead}`, shadow_model: "fixture-shadow", shadow_decision: "low",
+    });
+  const ledger = ledgerPathFor(config);
+  writeFileSync(ledger, JSON.stringify({ ts: "2026-11-27T10:26:01.000Z", step: VERDICT_OUTCOME_STEP,
+    head_sha: settledHead, outcome: "clean" }) + "\n");
+  await growPrivateRiskReplayAtMeasurement(config, systemClock);
+  assert.equal(readSettledJudgeCorpus(location)[0]?.expected, "low");
+  const rows = readFileSync(ledger, "utf8").trim().split("\n").map(line => JSON.parse(line) as Record<string, unknown>);
+  const summaries = rows.filter(row => row.step === "judge_replay.corpus_grown");
+  assert.equal(summaries.length, 1);
+  assert.deepEqual([summaries[0]!.added, summaries[0]!.replaced, summaries[0]!.cases], [1, 0, 1]);
+  assert.doesNotMatch(JSON.stringify(summaries), /fixture-shadow|fixture:|input_digest/);
+  assert.equal(judgeShadowReplayCorpus("risk-judge"), "risk-judge-dispositions");
+  assert.equal(judgeShadowReplayCorpus("ci-judge"), "all");
+  const mounts = { risk_judge: { shadow: { provider: "auto" } } } as unknown as Mounts;
+  const stop = new Error("stop before replay");
+  const replay = createJudgeShadowReplay(config, REPO_ROOT, mounts, async (_config, request) => {
+    assert.equal(request.corpus, "risk-judge-dispositions");
+    throw stop;
+  });
+  assert.ok(replay);
+  await assert.rejects(replay({ model: "fixture", billing: "cash", efforts: ["low"], readinessDigest: "fixture" }), error => error === stop);
+});
 
 function tmpStateDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
