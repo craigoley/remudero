@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { classifyDowngrade, parseReviewerUnable, parseReviewerVerdicts, withoutReviewerFollowUpRecords, type CriterionVerdict } from "./review.js";
+import { classifyDowngrade, parseReviewerUnable, parseReviewerVerdicts, VERDICT_FLIP_TIEBREAK, withoutReviewerFollowUpRecords, type CriterionVerdict } from "./review.js";
 import { requiredSemanticRefusal } from "./required-semantic-review.js";
 
 export type ReviewOutcomeClass = "posted" | "withheld" | "refused";
@@ -21,6 +21,8 @@ export interface ReviewReplayInput {
   downgrade_unclassified?: readonly number[];
   /** W1-T13849: an earlier attempt at this head and input already withheld for that reason. */
   downgrade_unclassified_withheld?: boolean;
+  /** W1-T15409: this verdict disagrees with an earlier one on the same head and input, and a criterion is tied. */
+  verdict_flip_tiebreak?: boolean;
 }
 export const DOWNGRADE_UNCLASSIFIED = "downgrade-unclassified";
 
@@ -54,6 +56,7 @@ export function classifyReviewOutcome(input: ReviewReplayInput): ReviewOutcomeDe
     if (!input.plan_only && (input.downgrade_unclassified?.length ?? 0) > 0 && input.downgrade_unclassified_withheld !== true) {
       return { class: "withheld", reason: DOWNGRADE_UNCLASSIFIED };
     }
+    if (!input.plan_only && input.verdict_flip_tiebreak === true) return { class: "withheld", reason: VERDICT_FLIP_TIEBREAK };
   }
   if (input.publication_refusal) return { class: "withheld", reason: input.publication_refusal };
   return { class: "posted", reason: input.verdict_lines === "unrecorded" ? "setup-gate-only" : "review-gates-complete" };
@@ -84,6 +87,7 @@ export function reviewReplayInputDigest(input: ReviewReplayInput): string {
     input.reviewer_outcome, input.verdict_lines, input.setup_unavailable === true,
     input.publication_refusal ?? null,
     ...(input.downgrade_unclassified === undefined ? [] : [input.downgrade_unclassified, input.downgrade_unclassified_withheld === true]),
+    ...(input.verdict_flip_tiebreak === undefined ? [] : [VERDICT_FLIP_TIEBREAK, input.verdict_flip_tiebreak]),
   ])).digest("hex");
 }
 

@@ -48,7 +48,7 @@ import type { ReviewTriagePullRequest } from "../../lib/review-triage.js";
 import { ghUnauthorizedError, holdReviewRunLive, renewReviewPublisherToken, reviewClaimTakenOverBy, type ReviewIssueGateway,
   type ReviewTokenRenewal } from "../../lib/review.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
-import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewScopeContext, reviewPlacementAdmitted, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type PriorReproducedReviewFailure, type ReviewAdmission } from "../../lib/review.js";
+import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewScopeContext, reviewPlacementAdmitted, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, decideVerdictFlip, verdictFlipSamples, applyVerdictMajority, VERDICT_FLIP_TIEBREAK, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type PriorReproducedReviewFailure, type ReviewAdmission } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
 import { readLedgerLines, readRequiredStatusCheckContextsAsync } from "../../lib/status.js";
@@ -1864,6 +1864,18 @@ export async function runReview(host: ReviewCommandHost, args: {
       decisionDigest, hostedProofReceipt: hostedProofs.receipt,
     })).digest("hex");
   }
+  // W1-T15409: each verdict-flip tie-break withheld at this head and input asks for a FRESH sample, so the next review
+  // never replays an earlier sample's terminal decision in place of the third verdict the majority needs.
+  if (inputDigest !== undefined) {
+    const tiebreaks = (await readLedgerUnionRawLinesAsync(dirname(args.ledgerPath), {
+      maxRotations: 0, step: reviewerShadowStep("review.semantic_incomplete", args.shadow === true),
+      keep: (line) => line.includes(headSha) && line.includes(VERDICT_FLIP_TIEBREAK) })).rawLines.filter((line) => {
+      // The union's exact step filter already verified each line as a JSON object.
+      const row = JSON.parse(line) as Record<string, unknown>;
+      return row.reason === VERDICT_FLIP_TIEBREAK && row.head_sha === headSha && row.review_input_digest === inputDigest;
+    }).length;
+    if (tiebreaks > 0) decisionDigest = `v2:${createHash("sha256").update(`${decisionDigest}\0verdict-flip-tiebreak:${tiebreaks}`, "utf8").digest("hex")}`;
+  }
   let planLintRetry: Parameters<typeof claimReviewDecision>[0]["planLintRetry"];
   let retryReuseFacts: ReviewReuseFacts | undefined;
   if (args.planLintRetryHead !== undefined && !args.shadow) {
@@ -2309,6 +2321,8 @@ export async function runReview(host: ReviewCommandHost, args: {
     criteria_count: criteria.length, reviewer_outcome: outcome,
     verdict_lines: recordedReviewVerdictLines(reviewerFindingText ?? "", criteria.length) };
   const completionDecision = classifyReviewOutcome(replayInput);
+  // W1-T15409: the verdict a flip tie-break withholds, kept on its row so the next review counts it as a sample.
+  let verdictFlip: { met: boolean[]; contractDigest: string } | undefined;
   const withholdSemanticVerdict = (decision: ReviewOutcomeDecision): ReviewRunResult => {
     const semanticRefusal = decision.reason;
     recordReplay(decision);
@@ -2318,7 +2332,9 @@ export async function runReview(host: ReviewCommandHost, args: {
       ...(evaluatorProvenance.provider !== null ? { provider: evaluatorProvenance.provider } : {}),
       ...(evaluatorProvenance.routedModel ? { routed_model: evaluatorProvenance.routedModel } : {}),
       ...(inputDigest !== undefined ? { review_input_digest: inputDigest } : {}),
-      ...(semanticRefusal === DOWNGRADE_UNCLASSIFIED ? { downgrade_unclassified: replayInput.downgrade_unclassified } : {}) });
+      ...(semanticRefusal === DOWNGRADE_UNCLASSIFIED ? { downgrade_unclassified: replayInput.downgrade_unclassified } : {}),
+      ...(semanticRefusal === VERDICT_FLIP_TIEBREAK && verdictFlip !== undefined
+        ? { flip_met: verdictFlip.met, review_contract_digest: verdictFlip.contractDigest } : {}) });
     say(`remudero-review: verdict WITHHELD — ${semanticRefusal}; no verdict publication or merge effect`);
     return { state: "failure", criteria: [], cannotEvaluate: true, testTheater: false,
       summary: semanticRefusal, floorDegraded: true, capped: true, keywordOnly: false, planOnly: false,
@@ -2426,6 +2442,17 @@ export async function runReview(host: ReviewCommandHost, args: {
   if (downgradeUnclassified.length > 0) {
     replayInput = { ...replayInput, downgrade_unclassified: downgradeUnclassified,
       downgrade_unclassified_withheld: await unclassifiedHoldRecorded(args.ledgerPath, headSha, inputDigest, decisionDigest, args.shadow) };
+  }
+  // W1-T15409: a verdict that disagrees with an earlier one on this head and input is settled by majority (operator
+  // card, 2026-11-30 14:51Z); while a criterion is tied, this sample is withheld so one more review runs.
+  if (!suppressed && !args.shadow && args.ledgerPath && inputDigest !== undefined) {
+    const mets = verdict.criteria.map((c) => c.met);
+    const flip = decideVerdictFlip(mets, verdictFlipSamples(priorReviewRows(), { prUrl, headSha, inputDigest, contractDigest, count: mets.length }));
+    if (flip.kind === "majority") verdict = applyVerdictMajority(verdict, flip.met, flip.samples);
+    else if (flip.kind === "tiebreak") {
+      verdictFlip = { met: mets, contractDigest };
+      replayInput = { ...replayInput, verdict_flip_tiebreak: true };
+    }
   }
   const replayDecision = classifyReviewOutcome(replayInput);
   if (replayDecision.class !== "posted") return withholdSemanticVerdict(replayDecision);

@@ -7558,6 +7558,86 @@ export function priorReviewVerdictFromLedger(
   return prior;
 }
 
+/**
+ * W1-T15409 — A VERDICT THAT FLIPS ON THE SAME INPUT IS SETTLED BY MAJORITY, NOT BY WHICHEVER SAMPLE RAN LAST.
+ * MEASURED 2026-11-30 over the whole ledger union (2026-09-15..11-30): 560 (PR, head, review_input_digest) groups held
+ * more than one posted verdict; 99 disagreed on some criterion's `met`, 31 of them under the SAME reviewer code. So the
+ * semantic judgment is a sample, and a fix round spent answering a flipped criterion chased noise. The operator chose
+ * (card, 2026-11-30 14:51Z): when a re-review disagrees with an earlier verdict on the same head and input, one more
+ * review runs and the per-criterion majority stands. A sample is a posted verdict, or a verdict WITHHELD for this
+ * tie-break, on the same PR, head, input digest and contract digest with one boolean `met` per criterion.
+ */
+export const VERDICT_FLIP_TIEBREAK = "verdict-flip-tiebreak";
+export type VerdictFlipDecision =
+  | { kind: "agree" }
+  | { kind: "tiebreak"; samples: number }
+  | { kind: "majority"; samples: number; met: boolean[] };
+
+const metsOf = (verdict: unknown, count: number): boolean[] | undefined => {
+  const criteria = (verdict as { criteria?: unknown } | undefined)?.criteria;
+  if (!Array.isArray(criteria) || criteria.length !== count) return undefined;
+  const met = criteria.map((c) => (c as { met?: unknown } | undefined)?.met);
+  return met.every((m) => typeof m === "boolean") ? (met as boolean[]) : undefined;
+};
+
+/** The earlier samples of this verdict, oldest first, read from ledger rows (the same snapshot W1-T178 reads). */
+export function verdictFlipSamples(rows: readonly Record<string, unknown>[],
+  key: { prUrl: string; headSha: string; inputDigest: string; contractDigest: string; count: number }): boolean[][] {
+  const samples: boolean[][] = [];
+  for (const row of rows) {
+    if (row.pr_url !== key.prUrl || row.head_sha !== key.headSha || row.review_input_digest !== key.inputDigest) continue;
+    let met: boolean[] | undefined;
+    if (row.step === "review.posted" && (row.state === "success" || row.state === "failure")) {
+      const verdict = row.decision_verdict as { reviewContractDigest?: unknown } | undefined;
+      if (verdict?.reviewContractDigest !== key.contractDigest) continue;
+      met = metsOf(verdict, key.count);
+    } else if (row.step === "review.semantic_incomplete" && row.reason === VERDICT_FLIP_TIEBREAK) {
+      if (row.review_contract_digest !== key.contractDigest || !Array.isArray(row.flip_met) || row.flip_met.length !== key.count) continue;
+      met = row.flip_met.every((m) => typeof m === "boolean") ? (row.flip_met as boolean[]) : undefined;
+    }
+    if (met !== undefined) samples.push(met);
+  }
+  return samples;
+}
+
+/** Agree when every earlier sample matches this one; otherwise a per-criterion majority over all samples, or one
+ *  more review while any criterion is tied. Pure. */
+export function decideVerdictFlip(computed: readonly boolean[], earlier: readonly (readonly boolean[])[]): VerdictFlipDecision {
+  const same = earlier.filter((sample) => sample.length === computed.length); // another criteria count is not a sample
+  if (same.every((sample) => sample.every((m, i) => m === computed[i]))) return { kind: "agree" };
+  const all = [...same, computed];
+  const met: boolean[] = [];
+  for (let i = 0; i < computed.length; i++) {
+    const yes = all.filter((sample) => sample[i] === true).length;
+    if (yes * 2 === all.length) return { kind: "tiebreak", samples: all.length };
+    met.push(yes * 2 > all.length);
+  }
+  return { kind: "majority", samples: all.length, met };
+}
+
+/** Rewrite a verdict's criteria to the majority. A criterion whose own proof failed stays unmet (the floor is not a
+ *  sample). The posted state follows the majority only where the semantic judgment decided it: a FAILURE becomes a
+ *  success only when the deterministic floor passed, as W1-T178 requires; any other failure cause keeps its summary. */
+export function applyVerdictMajority(computed: ReviewVerdict, majority: readonly boolean[], samples: number): ReviewVerdict {
+  const criteria = computed.criteria.map((c, i) => {
+    const met = majority[i] === true && c.floorMet !== false;
+    return met === c.met ? c : { ...c, met,
+      reason: `${c.reason} — majority of ${samples} verdicts on unchanged input reads ${met ? "met" : "unmet"} (W1-T15409)` };
+  });
+  const floorState = computed.floorState ?? computed.state;
+  const unmet = criteria.filter((c) => !c.met);
+  if (unmet.length === 0 && floorState === "success" && computed.state === "failure") {
+    return { ...computed, state: "success", criteria, summary: passSummary(criteria.length, computed.keywordOnly,
+      computed.partiallyExecuted ? { executed: computed.executedProofCount ?? 0, executable: computed.executableProofCount ?? 0 } : undefined) };
+  }
+  if (unmet.length > 0 && computed.state === "success") {
+    const visible = visibleCriteria(unmet);
+    return { ...computed, state: "failure", criteria,
+      summary: failSummary(visible.map((c) => c.claim), false, false, false, unmet.length - visible.length) };
+  }
+  return { ...computed, criteria };
+}
+
 /** Apply the W1-T178 verdict-stability rule (see the block comment above) to a freshly computed verdict. Pure — the
  * falsifier this exists to prove is a unit fixture, like `judgeReview` itself. */
 export function applyVerdictStability(
