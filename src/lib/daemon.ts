@@ -7341,6 +7341,9 @@ export async function runDaemon(
   let buildDemandSinceMs: number | undefined;
   const noteBuildDemandSince = (sinceMs: number | undefined): void => { buildDemandSinceMs = sinceMs; recordBuildDemandSince(sinceMs); };
   const stampBuildDemand = (): void => noteBuildDemandSince(buildDemandSinceMs ?? daemonClock.now());
+  const memoryHeldDispatch = (verdict: DispatchGovernorVerdict | undefined): boolean =>
+    verdict?.kind === "memory" ||
+    (verdict?.kind === "queue" && verdict.result.measuredBound === 0 && Boolean(verdict.result.pressure));
   // W1-T14608: every task start ends the episode; a paged episode is cleared without holding the start up.
   const noteTaskStart = (taskId: string): void => {
     noteBuildDemandSince(undefined);
@@ -9835,7 +9838,11 @@ export async function runDaemon(
     if (dispatchSet.length === 0) {
       if (opsWaitWithheldBuild) {
         idleLaneTickHold = { reason: "source_pending" };
-        if (selectionOfferedBuildCandidate && holdWorkerAdmission("dispatch")?.control === "REVIEW") stampBuildDemand();
+        const workerHold = holdWorkerAdmission("dispatch");
+        if (workerHold?.control === "REVIEW" ||
+            (workerHold === undefined && memoryHeldDispatch(checkDispatchGovernors(deps, dailyCostCeilingUsd)))) {
+          stampBuildDemand();
+        }
       }
       noteBootFirstDispatch({ heldReason: opsWaitWithheldBuild ? "source_pending" : "nothing_runnable" });
       scheduleRepositoryMaintenance(false);
@@ -10119,8 +10126,7 @@ export async function runDaemon(
       admitted.push(t);
     }
     // W1-T15291: a candidate the memory governor held is build demand; the pool's start clears it again.
-    if (deferredVerdict?.kind === "memory" || (deferredVerdict?.kind === "queue" && deferredVerdict.result.measuredBound === 0 &&
-      deferredVerdict.result.pressure)) stampBuildDemand();
+    if (memoryHeldDispatch(deferredVerdict)) stampBuildDemand();
     if (admitted.length === 0) {
       noteBootFirstDispatch({ heldReason: `governor:${deferredVerdict!.kind}` });
       await flushLifetimePressure();
@@ -10552,7 +10558,11 @@ export async function runDaemon(
             // W1-T14644: drop phases an earlier read left, so the row names only this probe's own.
             deps.takeRefreshMergedPhases?.();
             deps.takeTickReadStages?.();
-            const refillRead = deps.refreshMergedAsync ? (deps.refreshMergedForRefill ?? deps.refreshMergedAsync) : undefined;
+            // A public projection cannot answer merge eligibility for newly included ops tasks.
+            const needsComposedRead = composedPlan !== undefined ||
+              (opsDispatchContexts.has(refillPlan) && !opsDispatchContexts.has(planForBatch));
+            const refillRead = needsComposedRead ? deps.refreshMergedAsync
+              : deps.refreshMergedAsync && (deps.refreshMergedForRefill ?? deps.refreshMergedAsync);
             if (refillRead) {
               return timing.probe("refreshMerged", () => refillRead(refillPlan)).then(
                 (isMerged) => {

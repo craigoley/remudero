@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { fixedClock } from "#src/lib/clock.js";
 import { runDaemon, type DaemonDeps, type OpsTaskDispatchRead } from "#src/lib/daemon.js";
 import { createSweepWakeSignal } from "#src/lib/github-event-wake.js";
 import type { Plan, Task } from "#src/lib/plan.js";
+import { createRefillReader } from "#src/lib/refill-snapshot-reuse.js";
 import { PRECEDENCE_WIDTH_REASON, recordBuildDemandSince, yieldingFixClaim } from "#src/lib/review-precedence.js";
 import { checkQueueGovernor, DEFAULT_SWEEP_POLICY } from "#src/lib/sweep.js";
 import { assertLintClean } from "#src/lib/task-linter.js";
@@ -460,34 +462,57 @@ test("an ops catalog published during the tick read beats the public candidate",
   assert.ok(mergedReads.includes(true), "the composed catalog received its own merge eligibility read");
 });
 
-test("an ops catalog published during the refill read beats the public candidate", { timeout: 5_000 }, async () => {
+test("a refill projects a newly composed catalog instead of reusing the public merge cache", { timeout: 5_000 }, async () => {
+  const dependencyId = "W1-T9007";
+  const ops = catalog([OPS, 0.2], [dependencyId, 2]);
+  ops.byId.get(OPS)!.depends_on = [dependencyId];
+  const composed: OpsTaskDispatchRead = {
+    ...COMPOSED,
+    source: { ...COMPOSED.source, plan: ops },
+  };
   let elapsedMs = 0;
-  const refillReads: boolean[] = [];
+  const projectedCatalogs: boolean[] = [];
+  const stored = { atMs: BOOT, merged: new Set([RESUME]) };
+  const read = async (currentPlan?: Plan) => {
+    assert.ok(currentPlan);
+    const composedRead = currentPlan.byId.has(dependencyId);
+    projectedCatalogs.push(composedRead);
+    return (id: string) => id === RESUME || (composedRead && id === dependencyId);
+  };
+  const refillReader = createRefillReader<Plan | undefined>({
+    read, published: () => stored, clock: fixedClock(BOOT + 1_600), log: () => {},
+  });
+  refillReader.observeRead(BOOT - 60_000);
+  refillReader.observeRead(BOOT);
   let release!: () => void;
   const sibling = new Promise<void>(resolve => { release = resolve; });
   try {
     const result = await dispatch({
-      ops: () => elapsedMs >= 750 ? COMPOSED : PENDING,
+      ops: () => elapsedMs >= 750 ? composed : PENDING,
       resume: [RESUME, OTHER_RESUME], laneCount: 2, max: 3,
       onStart: async id => {
         if (id === OTHER_RESUME) await sibling;
-        if (id === PUBLIC || id === OPS) release();
+        if (id !== OTHER_RESUME && id !== RESUME) release();
       },
       deps: {
         now: () => new Date(BOOT + elapsedMs),
-        refreshMergedAsync: async () => () => false,
+        refreshMergedAsync: async currentPlan => {
+          if (elapsedMs === 0) {
+            assert.ok(currentPlan);
+            projectedCatalogs.push(currentPlan.byId.has(dependencyId));
+            return () => false;
+          }
+          return read(currentPlan);
+        },
         refreshMergedForRefill: async currentPlan => {
-          assert.ok(currentPlan);
-          refillReads.push(currentPlan.byId.has(OPS));
           await nextTurn();
           elapsedMs = 1_600;
-          return id => id === RESUME;
+          return refillReader.refill(currentPlan);
         },
       },
     });
     assert.deepEqual(result.starts.map(row => row.id), [RESUME, OTHER_RESUME, OPS]);
-    assert.equal(refillReads[0], false);
-    assert.ok(refillReads.includes(true), "the composed catalog received its own refill eligibility read");
+    assert.deepEqual(projectedCatalogs.slice(0, 2), [false, true]);
   } finally {
     release();
   }
@@ -614,6 +639,45 @@ test("a refill held by review still defers a newer fix while the catalog is pend
       } finally {
         release();
       }
+    }
+  } finally {
+    recordBuildDemandSince(undefined);
+    yieldingFixClaim("light", available, [], BOOT, undefined, []);
+  }
+});
+
+test("a late memory hold still defers a newer fix while the catalog is pending", async () => {
+  const policy = { ...DEFAULT_SWEEP_POLICY, wipLimit: 3 };
+  const pressure = checkQueueGovernor(0, policy, { pressure: { availableMib: 0, floorMib: policy.memoryFloorMib } });
+  const width = { step: "review.capacity", reason: PRECEDENCE_WIDTH_REASON };
+  const available = () => ({ admitted: true as const });
+  try {
+    for (const [name, ops] of [["off", () => OFF], ["pending", () => PENDING]] as const) {
+      recordBuildDemandSince(undefined);
+      yieldingFixClaim("light", available, [], BOOT, undefined, []);
+      let readingFinished = false;
+      const fixAdmissions: boolean[] = [];
+      const result = await dispatch({
+        ops, idleTicks: 1,
+        deps: {
+          checkQueueGovernor: () => readingFinished ? pressure : undefined,
+          readPushedRunBranches: async () => {
+            await nextTurn();
+            readingFinished = true;
+            return "";
+          },
+        },
+        onSleep: elapsed => {
+          const claim = yieldingFixClaim("light", available, [
+            width,
+            { step: "sweep.disposed", pr_number: 2, blocker: "own-red",
+              blocker_since: new Date(BOOT + 1).toISOString() },
+          ], BOOT + elapsed, undefined, []);
+          fixAdmissions.push(claim({ prNumber: 2 }).admitted);
+        },
+      });
+      assert.deepEqual(result.starts, []);
+      assert.deepEqual(fixAdmissions, [false], name);
     }
   } finally {
     recordBuildDemandSince(undefined);
