@@ -7116,7 +7116,7 @@ const PROOF_DURATION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 async function proofDurationP90s(ledger: string, repository: string, proofs: ReadonlySet<string>): Promise<Map<string, number>> {
   const samples = new Map<string, number[]>();
-  const since = new Date(systemClock.now() - PROOF_DURATION_MAX_AGE_MS).toISOString();
+  const since = fixedClock(systemClock.now() - PROOF_DURATION_MAX_AGE_MS).iso();
   for await (const row of openLedgerUnion(dirname(ledger), {
     step: PROOF_EXECUTION_STEP, since,
     where: row => row.repository === repository && row.kind === "test" &&
