@@ -147,9 +147,11 @@ test("restart restores the separately persisted lane for each detached review", 
     settled,
   }, () => {});
   const plan = child(902335, true);
-  const code = child(902336, false);
+  let code: Promise<void> | undefined;
   try {
-    assert.equal(inFlightFullReviewCount(), count + 1);
+    assert.equal(inFlightFullReviewCount(), count, "explicit plan lane must win over the older filing flag");
+    code = child(902336, false);
+    assert.equal(inFlightFullReviewCount(), count + 1, "explicit code lane must win over the older filing flag");
   } finally {
     finish();
     await Promise.all([plan, code]);
