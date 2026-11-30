@@ -84,10 +84,18 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     'printf "%s\\n" "$weight" > "$1"',
   ].join("\n"));
   const registry = join(dir, "instances.yaml");
-  writeFileSync(registry, [
-    "instances:", "  core:", "    primary: true", `    container_name: ${CORE}`, `    state_dir: ${roots[CORE]}`,
-    "  console:", `    container_name: ${CONSOLE}`, `    state_dir: ${roots[CONSOLE]}`, "",
-  ].join("\n"));
+  function writeRegistry(core: string, console: string) {
+    writeFileSync(registry, [
+      "instances:", "  core:", "    primary: true", `    container_name: ${CORE}`, `    state_dir: ${core}`,
+      "  console:", `    container_name: ${CONSOLE}`, `    state_dir: ${console}`, "",
+    ].join("\n"));
+  }
+  writeRegistry(roots[CORE], roots[CONSOLE]);
+  function staleRegistry() {
+    const oldRoots = [join(dir, "old-core"), join(dir, "old-console")] as const;
+    for (const root of oldRoots) mkdirSync(join(root, "state"), { recursive: true });
+    writeRegistry(...oldRoots);
+  }
   async function allocation(mode: "enforce" | "shadow", consoleLanes = 1, ageMs = 0, cycleMs = 0) {
     const now = Date.now();
     const snapshots = [[CORE, 6], [CONSOLE, consoleLanes]].map(([container, count]) => {
@@ -145,7 +153,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
       applied_weights: Record<string, number>;
     };
   }
-  return { allocation, ledger, refuseIncrease, recycleConsole, setOperatorWeight, tick, weights };
+  return { allocation, ledger, refuseIncrease, recycleConsole, setOperatorWeight, staleRegistry, tick, weights };
 }
 
 test("W1-T15013 criterion 1: six lanes get six times the weight of one, rounded within the daemon budget", async (t) => {
@@ -268,6 +276,14 @@ test("legacy watchdogs read live bind-mount instance names and the primary ledge
   assert.deepEqual(h.tick(CONSOLE, false).weights, EQUAL);
   await h.allocation("enforce");
   assert.deepEqual(h.tick(CONSOLE, false).weights, PROPORTIONAL);
+});
+
+test("live Docker mounts take precedence over registry state roots that still exist", async (t) => {
+  const h = host(t);
+  h.staleRegistry();
+  await h.allocation("enforce");
+  assert.deepEqual(h.tick(CONSOLE).weights, PROPORTIONAL);
+  assert.deepEqual(h.weights(), PROPORTIONAL);
 });
 
 test("shadow preserves an operator CPUWeight write that matches the tuner's live weight", async (t) => {

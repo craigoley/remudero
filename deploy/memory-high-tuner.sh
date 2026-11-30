@@ -276,7 +276,7 @@ mht_peer_order() {
 
 mht_json_escape() { printf '%s' "$1" | tr -d '"\\' | tr '\n\t' '  '; }
 
-# Legacy launches without a registry still publish the source basename of this bind mount.
+# Flow snapshots name the running container’s state bind mount, including after a launch override.
 mht_cpu_bind_state() {
   local root
   root="$(docker inspect --format '{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/home/node/Remudero")}}{{.Source}}{{end}}{{end}}' "$1" 2>/dev/null)" || return 1
@@ -285,9 +285,8 @@ mht_cpu_bind_state() {
 }
 
 mht_cpu_instance() {
-  local name="$1" id="$2" dir
-  dir="$(RMD_MEMORY_HIGH_TUNED_DIR="" resource_policy_instance_state_dir "${name}")" ||
-    dir="$(mht_cpu_bind_state "${id}")" || return 1
+  local dir
+  dir="$(mht_cpu_bind_state "$1")" || return 1
   dir="${dir%/state}"
   dir="${dir%/}"
   printf '%s' "${dir##*/}"
@@ -509,17 +508,12 @@ mht_apply_cpu_weight() {
 # one then ages out (previous_updated_at_s is the write interval the reader judges staleness by).
 # applied_weights lists the daemon targets confirmed live by this tick.
 mht_record_cpu_weights() {
-  local container="$1" id="$2" state="$3" primary serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}"
+  local container="$1" id="$2" state="$3" cg="$4" primary serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}"
   case "${container}" in "${serve}") return 0 ;; remudero-*daemon) : ;; *) return 0 ;; esac
   mht_fleet_list || return 1
+  [ -r "${cg}/cpu.weight" ] || return 1
   # Every watchdog uses the primary allocation and serializes the fleet update with its peers.
-  if ! primary="$(RMD_MEMORY_HIGH_TUNED_DIR="" resource_policy_instance_state_dir "${serve}")"; then
-    if [ "${container}" = remudero-daemon ]; then
-      primary="${state}"
-    else
-      primary="$(mht_cpu_bind_state remudero-daemon)" || primary=""
-    fi
-  fi
+  primary="$(mht_cpu_bind_state remudero-daemon)" || primary=""
   if [ -z "${primary}" ] || ! command -v python3 >/dev/null || ! command -v flock >/dev/null; then
     mht_cpu_snapshot "${container}" "${id}" "${state}" ""
   else
@@ -548,7 +542,7 @@ mht_cpu_snapshot() {
     stamp=""
     if [ -n "${primary}" ] && [ "${name}" != "${serve}" ]; then
       stamp="$(mht_cpu_setting_stamp "${ocg}")" || return 1
-      instance="$(mht_cpu_instance "${name}" "${oid}")" || instance=""
+      instance="$(mht_cpu_instance "${oid}")" || instance=""
       daemons+=("${#names[@]}")
       fleet+=("${instance}" "${oid}" "${w}" "${stamp}")
     fi
@@ -667,7 +661,7 @@ memory_high_tune() {
   cg="$(mht_cgroup_dir "${id}")" || { echo "memory-high-tuner: ${container} — hold: cgroup of ${id:0:12} unreadable"; return 0; }
   mht_tune_memory "${container}" "${state}" "${id}" "${cg}" || rc=$?
   # A systemd memory update can reapply unit CPU settings. Reconcile CPU at the end of this tick.
-  mht_record_cpu_weights "${container}" "${id}" "${state}" ||
+  mht_record_cpu_weights "${container}" "${id}" "${state}" "${cg}" ||
     echo "memory-high-tuner: ${container} — could not confirm the fleet's cpu.weight; cpu-weights.json not refreshed"
   return "${rc}"
 }
