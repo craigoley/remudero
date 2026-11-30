@@ -16,8 +16,10 @@ const CONSOLE = "remudero-console-daemon";
 const SERVE = "remudero-serve";
 const EQUAL = { [CORE]: 59, [CONSOLE]: 59, [SERVE]: 303 };
 const PROPORTIONAL = { [CORE]: 101, [CONSOLE]: 17, [SERVE]: 303 };
+const RECYCLED_EQUAL = { [CORE]: 303, [CONSOLE]: 303, [SERVE]: 303 };
+const RECYCLED_PROPORTIONAL = { [CORE]: 519, [CONSOLE]: 87, [SERVE]: 303 };
 
-function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd") {
+function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemonWeight = 59) {
   const { dir } = ownedFixtureDir(t, "flow-cpu-weights");
   const bin = join(dir, "bin");
   const cg = join(dir, "cg");
@@ -27,8 +29,8 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd") {
   mkdirSync(bin);
   for (const root of Object.values(roots)) mkdirSync(join(root, "state"), { recursive: true });
   const fleet = [
-    { name: CORE, id: "a".repeat(64), weight: EQUAL[CORE] },
-    { name: CONSOLE, id: "b".repeat(64), weight: EQUAL[CONSOLE] },
+    { name: CORE, id: "a".repeat(64), weight: daemonWeight },
+    { name: CONSOLE, id: "b".repeat(64), weight: daemonWeight },
     { name: SERVE, id: "c".repeat(64), weight: EQUAL[SERVE] },
   ];
   const scopes = Object.fromEntries(fleet.map(({ name, id }) => [name,
@@ -162,6 +164,26 @@ test("the allocation writer's measured daemon cycle extends freshness beyond its
   await h.allocation("enforce", 1, 5 * 60_000, 3 * 60_000);
   assert.deepEqual(h.tick().weights, PROPORTIONAL,
     "a five-minute-old allocation remains fresh when the writer's measured cycle is three minutes");
+});
+
+test("a recycle's live daemon weight budget is preserved for allocation and equal healing", async (t) => {
+  const h = host(t, "systemd", 303);
+  const assertRecycledEqual = () => {
+    const record = h.tick();
+    assert.deepEqual(h.weights(), RECYCLED_EQUAL);
+    assert.deepEqual(record.weights, RECYCLED_EQUAL);
+    assert.deepEqual(record.applied_weights, { [CORE]: 303, [CONSOLE]: 303 });
+  };
+
+  assertRecycledEqual();
+  await h.allocation("enforce");
+  const proportional = h.tick();
+  assert.deepEqual(h.weights(), RECYCLED_PROPORTIONAL);
+  assert.equal(RECYCLED_PROPORTIONAL[CORE] + RECYCLED_PROPORTIONAL[CONSOLE], 606);
+  assert.deepEqual(proportional.weights, RECYCLED_PROPORTIONAL);
+
+  await h.allocation("shadow");
+  assertRecycledEqual();
 });
 
 test("a failed CPU weight readback restores the weight already given back and leaves the record alone", async (t) => {
