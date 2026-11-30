@@ -90,8 +90,14 @@ export type FixContextLevel = (typeof FIX_CONTEXT_LEVELS)[number];
 /** One arm's context evidence: each level's rounds, and `lifted`, their decayed weight taken out of the arm's base. */
 export type FixContextEvidence = Partial<Record<FixContextLevel | "lifted", FixLevelStats>>;
 
-const SHARD_INDEX = /\s*\(?\b\d+\s*(?:\/|of)\s*\d+\)?/g;
-const CODEQL_CHECK = /^codeql(?: alert #\d+ \(.+\))?$/;
+// Only complete, trailing matrix shard markers identify a shared check family.
+const SHARD_INDEX = /\s+\(\s*\d+\s*(?:\/|of)\s*\d+\s*\)\s*$/i;
+const CODEQL_CHECK = /^(?:codeql(?: alert #\d+(?: \(.+\))?)?|security-merge-policy)$/;
+const SYNTHETIC_TASK_ID = /^(?:unfiled|pr-\d+)$/i;
+
+function filedRoutingTask(taskId: string | undefined): string | undefined {
+  return taskId && !SYNTHETIC_TASK_ID.test(taskId) ? taskId : undefined;
+}
 
 function checkNames(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
@@ -113,7 +119,7 @@ export function fixRedKindOf(fields: { mode?: unknown; ci_failures?: unknown; un
   if (fields.mode === "ci-log" || fields.mode === undefined) {
     const checks = [...new Set(checkNames(fields.ci_failures))].sort();
     if (checks.some(name => CODEQL_CHECK.test(name))) return { kind: "codeql", family: "" };
-    if (fields.mode === "ci-log" || checks.length > 0) return { kind: "ci", family: checks.map(name => name.replaceAll("%", "%25").replaceAll("+", "%2b")).join("+") };
+    if (fields.mode === "ci-log" || checks.length > 0) return { kind: "ci", family: checks.length > 0 ? JSON.stringify(checks) : "" };
   }
   if (Array.isArray(fields.reviewer_proof_failures) && fields.reviewer_proof_failures.length > 0) return { kind: "review-proof", family: "" };
   if (Array.isArray(fields.unmet_claims) && fields.unmet_claims.length > 0) return { kind: "review-semantic", family: "" };
@@ -127,7 +133,7 @@ const bucketOf = (index: number): 1 | 2 | 3 => (index <= 1 ? 1 : index === 2 ? 2
 function routingSubject(taskId: string | undefined, prUrl: unknown): string | undefined {
   const pr = prUrlKey(prUrl)?.toLowerCase();
   if (pr !== undefined) return pr;
-  return taskId === "unfiled" ? undefined : taskId;
+  return filedRoutingTask(taskId);
 }
 
 /**
@@ -170,7 +176,7 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
     // Filed tasks carry their round count across PRs. An unfiled round uses its PR
     // because the shared task ID does not identify a task's history.
     const bucketKey = (taskId: string | undefined, subject: string | undefined, kind: FixRedKind) => {
-      const scope = taskId === undefined || taskId === "unfiled" ? subject : taskId;
+      const scope = filedRoutingTask(taskId) ?? subject;
       return scope === undefined ? undefined : `${scope}\u0000${kind}`;
     };
     const counts = new Map<string, number>();
@@ -457,6 +463,17 @@ export function fixRoutingContextFields(context: FixRoutingContext | undefined):
     ...(context.taskId ? { task_id: context.taskId } : {}), ...(context.prUrl ? { pr_url: context.prUrl } : {}) } };
 }
 
+/** Evidence for workers that report a routing decision before an auction runs. */
+export function fixRoutingDecisionContextFields(evidence: FixArmEvidence): Record<string, unknown> {
+  const context = evidence.context;
+  if (!context) return {};
+  return {
+    ...fixRoutingContextFields(context.routed),
+    arms: evidence.arms.map(arm => ({ provider: arm.provider, model: arm.model,
+      context_levels: context.levels.get(`${arm.provider}\u0000${arm.model}`) ?? {} })),
+  };
+}
+
 /** The `fix.routing_decision` ledger fields. `applied: false` names why the learner stood aside. */
 export function fixRoutingDecisionFields(input: {
   weights: FixRoutingWeights;
@@ -543,7 +560,7 @@ function projectEvidenceLine(row: Row, line: string): Row {
 async function readEvidence(stateDir: string, since: string, stats?: FixRoutingReadStats): Promise<Row[]> {
   const memo = createLedgerRotationMemo(
     (rows) => rows.filter((row) => typeof row.step === "string" && EVIDENCE_STEPS.includes(row.step)),
-    { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "5" },
+    { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "6" },
       pattern: EVIDENCE_PATTERN, projectLine: projectEvidenceLine },
   );
   const live: Row[] = [];
