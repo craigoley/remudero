@@ -83,17 +83,28 @@ test("W1-T14814 a persistent subject-case prefix is refused without retitling", 
   const directory = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}dep-review-title-`));
   try {
     let retitles = 0;
-    const outcome = await reconcileDependabotTitle({
+    const events: { step: string; extra: Record<string, unknown> }[] = [];
+    const request: Parameters<typeof reconcileDependabotTitle>[0] = {
       statePath: join(directory, "state.json"),
       prNumber: 14814,
       headSha: "head",
       title: original,
       body: "",
       retitle: async () => { retitles += 1; },
-      log: () => {},
-    });
-    assert.equal(outcome, "refused");
+      log: (step, extra) => { events.push({ step, extra }); },
+    };
+    assert.equal(await reconcileDependabotTitle(request), "refused");
+    assert.equal(await reconcileDependabotTitle(request), "refused");
     assert.equal(retitles, 0);
+    assert.deepEqual(events, [{
+      step: "dep-review.retitle_refused",
+      extra: {
+        pr_number: request.prNumber,
+        head_sha: request.headSha,
+        old_title: original,
+        reason: "the fitted title still violates subject-case",
+      },
+    }]);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
