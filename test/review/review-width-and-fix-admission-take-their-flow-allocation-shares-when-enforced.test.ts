@@ -30,8 +30,8 @@ function fixture(t: TestContext) {
   const policyPath = join(dir, "policy.yaml");
   const snapshotDir = join(dir, FLOW_SNAPSHOT_SUBDIR);
   mkdirSync(snapshotDir);
-  function publish(at: number, only?: "peer" | "core", peerReviews = 0) {
-    for (const [instance, build, review, fix] of [["core", 2, 18, 1], ["peer", 6, peerReviews, 0]] as const) {
+  function publish(at: number, only?: "peer" | "core", peerReviews = 0, core = { build: 2, review: 18, fix: 1 }) {
+    for (const [instance, build, review, fix] of [["core", core.build, core.review, core.fix], ["peer", 6, peerReviews, 0]] as const) {
       if (only !== undefined && instance !== only) continue;
       const snapshot: FlowSnapshot = {
         schema: 1, instance, instanceHostUnique: true, publishedAt: iso(at), historySince: iso(at - 24 * 60 * MINUTE),
@@ -54,7 +54,7 @@ function fixture(t: TestContext) {
   let pass = 0;
   let dispositions: Array<Record<string, unknown>> = [];
   async function sweep(at: number, name = "core", surface: "light" | "full" = "light", suppliedBoard?: OpenPrView[],
-    opts: { dryRun?: boolean; timeAfterPlan?: number } = {}) {
+    opts: { dryRun?: boolean; timeAfterPlan?: number; postReview?: SweepDeps["postReview"] } = {}) {
     const root = join(dir, String(++pass));
     const rows: Array<Record<string, unknown>> = [];
     const started: number[] = [];
@@ -75,7 +75,7 @@ function fixture(t: TestContext) {
         if (step === "sweep.fix_capacity") clock = opts.timeAfterPlan ?? clock;
       },
       arm: () => {}, close: () => {}, escalate: () => {}, dispatchFix: () => {},
-      postReview: head => { started.push(head.prNumber); },
+      postReview: opts.postReview ?? (head => { started.push(head.prNumber); }),
       readActiveWorkerCount: () => 1, readFixPressure: pressure,
       selectAdaptiveReviewWidth: input => selectRuntimeReviewWidth({
         ...input, activeWorkers: input.activeWorkers ?? 1, root, policy: policy.reviewCapacity,
@@ -211,6 +211,69 @@ test("W1-T15012 criterion 2: the host budget holds across instances, including z
   assert.deepEqual(await sweep(NOW + MINUTE), legacy, "shadow uses the same admissions as a missing allocation");
   mode("enforce");
   assert.deepEqual(await sweep(NOW + 3 * MINUTE + 1), legacy, "an expired allocation uses the legacy admissions");
+});
+
+test("W1-T15012 criterion 2: overlapping sweeps cannot take the same last review slot", { timeout: 15_000 }, async t => {
+  const { dir, policyPath, mode, publish, sweep } = fixture(t);
+  mode("enforce");
+  const core = { build: 0, review: 30, fix: 0 };
+  publish(NOW, "core", 0, core);
+  await sweep(NOW, "core", "light", [pr(100)]);
+  const now = NOW + MINUTE;
+  publish(now, "core", 0, core);
+  writeFileSync(join(dir, ".ledger-id"), "flow-fixture\n");
+  for (let i = 0; i < 7; i++) {
+    const id = `already-running-${i}`;
+    writeFileSync(join(dir, `${id}.json`), JSON.stringify({ schema: 1, id, instance: "core", workerClass: "review" }));
+  }
+
+  const args = JSON.stringify({ dir, policyPath, now, view: pr(2), policy });
+  const source = `
+    import { join } from "node:path";
+    import { runSweep, runSweepLightPass, withFullSweepRepairAdmission } from "#src/lib/sweep.js";
+    const { dir, policyPath, now, view, policy } = JSON.parse(process.argv[1]);
+    const attempts = [];
+    for (const surface of ["light", "full"]) {
+      const deps = {
+        ledgerPath: join(dir, surface, "state", "ledger.ndjson"), runId: "FLOW-SWEEP-PEER", now: () => now,
+        flowAllocationPolicyPath: policyPath,
+        flowSnapshot: { location: () => ({ dir, scope: "local" }), instance: () => ({ name: "core", hostUnique: true }), write: () => {} },
+        readLedger: () => [], appendLine: () => {}, arm: () => {}, close: () => {}, escalate: () => {}, dispatchFix: () => {},
+        postReview: () => { attempts.push(surface); }, readActiveWorkerCount: () => 1,
+        readFixPressure: () => ({ availableMib: 100_000, floorMib: 0 }),
+      };
+      if (surface === "light") await runSweepLightPass([view], deps, policy);
+      else await runSweep([view], withFullSweepRepairAdmission(deps), policy);
+    }
+    process.stdout.write(JSON.stringify(attempts));
+  `;
+  const oneShot = () => JSON.parse(execFileSync(process.execPath,
+    ["--import", "tsx", "--input-type=module", "--eval", source, args], { encoding: "utf8" }));
+  let markStarted!: () => void;
+  let markSettled!: () => void;
+  let releaseReview!: () => void;
+  const started = new Promise<void>(resolve => { markStarted = resolve; });
+  const settled = new Promise<void>(resolve => { markSettled = resolve; });
+  const held = new Promise<void>(resolve => { releaseReview = resolve; });
+  const parent = sweep(now, "core", "light", [pr(1)], {
+    postReview: async (_head, _reviewMode, _attempt, phase) => {
+      markStarted();
+      await held;
+      phase?.("posted");
+      markSettled();
+    },
+  });
+  try {
+    await Promise.race([started, parent.then(() => {
+      throw new Error("the daemon pass did not start its one eligible review");
+    })]);
+    assert.deepEqual(oneShot(), [], "both one-shot surfaces must count the daemon review before it registers");
+  } finally {
+    releaseReview();
+    await parent;
+  }
+  await settled;
+  assert.deepEqual(oneShot(), ["light", "full"], "a posted review frees the slot for another process");
 });
 
 test("separate sweep processes cannot take the same last fix slot", t => {

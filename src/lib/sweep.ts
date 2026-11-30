@@ -24036,21 +24036,24 @@ export function sweepFlowPeerOverage(snapshots: readonly ObservedFlowSnapshot[],
   return overage;
 }
 
-function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number) {
+function sweepFlowIdentity(deps: SweepDeps) {
+  const snapshot = deps.flowSnapshot;
+  const location = (snapshot?.location ?? defaultMemoryLedgerLocation)();
+  const root = snapshot?.root ?? dirname(dirname(deps.ledgerPath));
+  return { location, instance: (snapshot?.instance ?? defaultInstance)(root).name };
+}
+
+function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number, readOnly = deps.dryRun) {
   const mode = deps.flowAllocationPolicyPath === undefined ? (sweepFlowMode ??= readFlowAllocationMode().mode)
     : readFlowAllocationMode(deps.flowAllocationPolicyPath).mode;
   if (mode !== "enforce") return undefined;
   const now = at ?? deps.now?.() ?? systemClock.now();
-  const snapshot = deps.flowSnapshot;
-  const location = (snapshot?.location ?? defaultMemoryLedgerLocation)();
-  const { dir } = location;
-  const root = snapshot?.root ?? dirname(dirname(deps.ledgerPath));
-  const instance = (snapshot?.instance ?? defaultInstance)(root).name;
-  const { snapshots, unreadable_snapshots } = createFlowAllocationReader({ dir })(now);
+  const { location, instance } = sweepFlowIdentity(deps);
+  const { snapshots, unreadable_snapshots } = createFlowAllocationReader({ dir: location.dir })(now);
   let plan: SweepFlowPlan | undefined;
   try {
     plan = readSweepFlowPlan({ location, now, snapshots, hostWorkerBudget: policy.reviewCapacity.hostWorkerBudget,
-      wipLimit: policy.wipLimit, readOnly: deps.dryRun });
+      wipLimit: policy.wipLimit, readOnly });
   } catch (error) {
     const hostWorkerBudget = policy.reviewCapacity.hostWorkerBudget;
     if (deps.log) deps.log("flow.allocation", {
@@ -24075,6 +24078,48 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number) 
     review: Math.max(0, shares.review - peerOverage - buildOverage - Math.max(0, (running?.fix ?? 0) - shares.fix)),
     fix: Math.max(0, shares.fix - peerOverage - buildOverage - Math.max(0, (running?.review ?? 0) - shares.review)),
   };
+}
+
+/** Bridge the interval before a hosted review registers, and count in-process reviews across sweep processes.
+ *  After a hosted launch returns, the host reservation already accounts for the child. */
+function claimSweepFlowReview(deps: SweepDeps, policy: SweepPolicy, passExpiry?: number):
+  { release?: () => void; reason?: string } {
+  const clock = clockFromMillisFn(deps.now);
+  if (flowAllocationExpired(passExpiry, clock)) return { reason: FLOW_ALLOCATION_EXPIRED };
+  if (deps.dryRun) return {};
+  if (passExpiry === undefined && readSweepFlowShares(deps, policy, clock.now(), true) === undefined) return {};
+  const { location, instance } = sweepFlowIdentity(deps);
+  const dir = join(location.dir, ".sweep-flow-reviews", createHash("sha256").update(instance).digest("hex"));
+  try {
+    return withMemoryAdmissionLock(() => {
+      const current = readSweepFlowShares(deps, policy, clock.now(), true);
+      if (current === undefined) return { reason: FLOW_ALLOCATION_EXPIRED };
+      mkdirSync(dir, { recursive: true });
+      let pending = 0;
+      for (const file of readdirSync(dir, { withFileTypes: true })) {
+        if (!file.isFile() || !/^[a-f0-9-]{36}\.lock$/.test(file.name)) continue;
+        const claim = reclaimStaleLock(join(dir, file.name), {
+          parseHolder: parseInflightLockInfo,
+          isStale: (holder) => isHolderStale(holder, { isPidAlive: defaultIsPidAlive }),
+        });
+        if (claim.outcome === "live") pending++;
+      }
+      if (pending + current.runningReviews >= current.review) {
+        return { reason: `flow allocation review share ${current.review} exhausted — review remains queued` };
+      }
+      const owner = { run_id: randomUUID(), pid: process.pid, host: hostname(), startedAt: systemClock.iso() };
+      const path = inflightLockPath(dir, owner.run_id);
+      if (!publishFixRoundFile(path, JSON.stringify(owner))) return { reason: "flow allocation review slot publication lost" };
+      let released = false;
+      return { release: () => {
+        if (released) return;
+        releaseOwnedFixClaim(path, owner);
+        released = true;
+      } };
+    }, location);
+  } catch (error) {
+    return { reason: `flow allocation review admission failed closed (${String(error)}) — review remains queued` };
+  }
 }
 
 // A detached or hosted fix keeps its slot across overlapping passes until the claim releases. The
@@ -32239,58 +32284,68 @@ async function runSweepPinned(
         return;
       }
     }
-    const reviewAttemptId = `review-PR${job.pr.prNumber}-${randomUUID()}`;
-    const hostGapSkips = hostGapReviews.get(job.reviewKey);
-    // W1-T11729: a restore is no admitted review, so it never counts toward the per-input admission backstop.
-    if (reviewMode.kind !== "restore") appendLine(deps.ledgerPath, {
-      run_id: deps.runId,
-      task_id: job.pr.taskId ?? "SWEEP",
-      step: "sweep.review_admitted",
-      pr_number: job.pr.prNumber,
-      pr_url: job.pr.prUrl,
-      head_sha: job.pr.headSha,
-      review_key: job.reviewKey,
-      review_input_digest: job.pr.reviewInputDigest,
-      review_mode: reviewMode.kind,
-      review_attempt_id: reviewAttemptId,
-      host_gap_rereview: hostGapSkips !== undefined,
-      ...(hostGapSkips === undefined ? {} : { skips: [...hostGapSkips] }),
-      ...(incompletePromiseHarvestFromLedger(job.pr, ledgerLines) ? { prior_cause: "promise-harvest-incomplete" } : {}),
-      ...(job.pr.reviewPendingOwnerGone === "inconclusive-load" || job.pr.reviewPendingOwnerGone === "sandbox-start-failed"
-        ? { prior_cause: job.pr.reviewPendingOwnerGone } : {}),
-      surface: deps.repairAdmissionSurface ?? "full",
-      observation_version: 1,
-    });
-    if (deps.detachReviewWait) {
+    const flowSlot = reviewMode.kind === "restore" ? {} :
+      claimSweepFlowReview(deps, policy, flowShares?.expiresAt ?? deps.flowAllocationExpiresAt);
+    if (flowSlot.reason !== undefined) {
+      claim.release();
       await finalizeDisposition(job.index, job.pr, jobDisposition, job.reason, job.question,
-        true, false, undefined, undefined, undefined, undefined, undefined);
+        false, false, undefined, flowSlot.reason, undefined, undefined, undefined);
+      return;
     }
-    const repairCapacity = repairAdmissionTelemetry?.();
-    if (deps.repairAdmissionSurface && repairCapacity) {
-      log("sweep.review_started", {
-        surface: deps.repairAdmissionSurface,
-        queue_depth: repairCapacity.queueDepth,
-        host_worker_budget: repairCapacity.hostWorkerBudget,
-        active_workers: repairCapacity.activeWorkers,
-        review_reservations: repairCapacity.reviewReservations,
-        fixes_admitted: repairCapacity.fixesAdmitted,
-        fixes_refused: repairCapacity.fixesRefused,
-        review_began_while_repair_pending: detachedActionInFlight("fix-dispatch"),
+    let acted = true;
+    let actionError: string | undefined;
+    // A budget floor stand-down is separate from a failed review.
+    let standDownReason: string | undefined;
+    try {
+      const reviewAttemptId = `review-PR${job.pr.prNumber}-${randomUUID()}`;
+      const hostGapSkips = hostGapReviews.get(job.reviewKey);
+      // W1-T11729: a restore is no admitted review, so it never counts toward the per-input admission backstop.
+      if (reviewMode.kind !== "restore") appendLine(deps.ledgerPath, {
+        run_id: deps.runId,
+        task_id: job.pr.taskId ?? "SWEEP",
+        step: "sweep.review_admitted",
         pr_number: job.pr.prNumber,
+        pr_url: job.pr.prUrl,
         head_sha: job.pr.headSha,
+        review_key: job.reviewKey,
+        review_input_digest: job.pr.reviewInputDigest,
+        review_mode: reviewMode.kind,
+        review_attempt_id: reviewAttemptId,
+        host_gap_rereview: hostGapSkips !== undefined,
+        ...(hostGapSkips === undefined ? {} : { skips: [...hostGapSkips] }),
+        ...(incompletePromiseHarvestFromLedger(job.pr, ledgerLines) ? { prior_cause: "promise-harvest-incomplete" } : {}),
+        ...(job.pr.reviewPendingOwnerGone === "inconclusive-load" || job.pr.reviewPendingOwnerGone === "sandbox-start-failed"
+          ? { prior_cause: job.pr.reviewPendingOwnerGone } : {}),
+        surface: deps.repairAdmissionSurface ?? "full",
+        observation_version: 1,
       });
-    }
-      let acted = true;
-      let actionError: string | undefined;
-      // W1-T529 (iv): set INSTEAD of `actionError` when the throw is a budget floor stand-down —
-      // carried onto this PR's own `sweep.disposed` line as `stand_down_reason`.
-      let standDownReason: string | undefined;
-      try {
+      if (deps.detachReviewWait) {
+        await finalizeDisposition(job.index, job.pr, jobDisposition, job.reason, job.question,
+          true, false, undefined, undefined, undefined, undefined, undefined);
+      }
+      const repairCapacity = repairAdmissionTelemetry?.();
+      if (deps.repairAdmissionSurface && repairCapacity) {
+        log("sweep.review_started", {
+          surface: deps.repairAdmissionSurface,
+          queue_depth: repairCapacity.queueDepth,
+          host_worker_budget: repairCapacity.hostWorkerBudget,
+          active_workers: repairCapacity.activeWorkers,
+          review_reservations: repairCapacity.reviewReservations,
+          fixes_admitted: repairCapacity.fixesAdmitted,
+          fixes_refused: repairCapacity.fixesRefused,
+          review_began_while_repair_pending: detachedActionInFlight("fix-dispatch"),
+          pr_number: job.pr.prNumber,
+          head_sha: job.pr.headSha,
+        });
+      }
         if (postReview) {
           try {
           const reviewStartedAtMs = performance.now();
           await postReviewPastPacerGaps((phase) => postReview(job.pr, reviewMode, reviewAttemptId, phase), {
-            ...(onPhase === undefined ? {} : { onPhase }),
+            onPhase: (phase) => {
+              if (phase === "posted") flowSlot.release?.();
+              onPhase?.(phase);
+            },
             onGap: (gap) => log("sweep.post_review.pacer_gap_waited", {
               pr_number: job.pr.prNumber, head_sha: job.pr.headSha, review_attempt_id: reviewAttemptId,
               wait_ms: gap.waitMs, attempt: gap.attempt, ...(gap.site === undefined ? {} : { site: gap.site }),
@@ -32363,7 +32418,8 @@ async function runSweepPinned(
         // success `postReview` has already durably written the reviewed state a later pass sees; on
         // failure the row just above establishes a bounded retry clock.
         // W1-T9114: a review child holds this key until it settles; releasing it here would re-admit the PR under a running review.
-        if (!childWorkHoldsReviewKey(job.reviewKey)) claim.release();
+        try { flowSlot.release?.(); }
+        finally { if (!childWorkHoldsReviewKey(job.reviewKey)) claim.release(); }
       }
       if (!deps.detachReviewWait) await finalizeDisposition(
         job.index,
