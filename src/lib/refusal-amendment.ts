@@ -546,7 +546,9 @@ export function newPathScopeRefusalPaths(
 function readNewPathScopeRefusal(row: Record<string, unknown>): NewPathScopeRefusal | undefined {
   const { task_id: taskId, pr_number: prNumber, head_sha: head, paths, contract_revision: revision } = row;
   if (row.step !== "fix.scope_amendment" || row.outcome !== "new-path-amendment-needed" ||
-      typeof taskId !== "string" || !/^W1-T[0-9]+$/.test(taskId) ||
+      // Keep in sync with plan.ts TASK_ID_SHAPE: valid plan ids span task families and may
+      // include alphanumeric suffixes (for example W1-T9a and PORTAL-T4).
+      typeof taskId !== "string" || !/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+$/.test(taskId) ||
       typeof prNumber !== "number" || !Number.isSafeInteger(prNumber) || prNumber <= 0 ||
       typeof head !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head) ||
       typeof revision !== "string" || !/^[a-f0-9]{64}$/.test(revision) ||
