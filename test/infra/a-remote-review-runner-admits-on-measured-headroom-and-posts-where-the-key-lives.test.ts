@@ -1,12 +1,16 @@
 // W1-T15440: the remote review runner (the Mac agent account) judges with --record-only, ships the record, and posts it
 // with --post-record inside the container that holds the App key. Admission follows measured headroom, never a count.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import {
   AZURE_POST_TARGET, admitRemoteReview, initialRemoteReviewRunnerState, learnedReviewCost, listReviewCandidates, parseMacCapacity,
-  parseTimeUsage, readMacCapacity, refreshReviewerCode, remoteReviewTick, reviewCandidates, reviewOnce, runCommand,
-  type CommandResult, type ReviewCandidate, type RunCommand,
+  parseTimeUsage, readMacCapacity, checkoutGit, refreshReviewerCode, remoteReviewTick, reviewCandidates, reviewOnce, runCommand,
+  type CheckoutGit, type CommandResult, type ReviewCandidate, type RunCommand,
 } from "#src/lib/remote-review-runner.js";
 
 const SHA = (c: string) => c.repeat(40);
@@ -142,9 +146,12 @@ function fakeHost(opts: { prs: number[]; load1?: number; gate?: Promise<void>; m
   return { run, calls };
 }
 
+/** The fakes answer git through `run`, so a test's git goes there too. */
+const viaRun = (run: RunCommand): CheckoutGit => (checkout, args) => run("git", args, { cwd: checkout });
+
 function runnerConfig(run: RunCommand, rows: Array<{ step: string } & Record<string, unknown>>) {
   return { repos: [{ owner: "craigoley", repo: "remudero" }], checkout: "/co", rmd: ["./bin/rmd"], localSpoolDir: "/spool",
-    target: AZURE_POST_TARGET, env: {}, run, log: (step: string, extra: Record<string, unknown> = {}) => { rows.push({ step, ...extra }); }, nowMs: () => 0 };
+    target: AZURE_POST_TARGET, env: {}, run, git: viaRun(run), log: (step: string, extra: Record<string, unknown> = {}) => { rows.push({ step, ...extra }); }, nowMs: () => 0 };
 }
 
 test("W1-T15440 a tick starts reviews while measured headroom admits, holds naming why, and learns each finished review's cost", async () => {
@@ -202,11 +209,12 @@ test("W1-T15440 the reviewer code refresh says when the checkout could not move"
   const rows: Array<Record<string, unknown>> = [];
   const run: RunCommand = async (file, args) => file === "git" && args[0] === "rev-parse" ? ok(args[1] === "HEAD" ? SHA("h") : SHA("m"))
     : file === "git" && args[0] === "checkout" ? { code: 1, stdout: "", stderr: "dirty tree" } : file === "git" && args[0] === "diff" ? { code: 1, stdout: "", stderr: "" } : ok();
-  await refreshReviewerCode({ checkout: "/co", run, log: (step, extra = {}) => { rows.push({ step, ...extra }); } });
+  await refreshReviewerCode({ checkout: "/co", run, git: viaRun(run), log: (step, extra = {}) => { rows.push({ step, ...extra }); } });
   assert.deepEqual(rows.slice(), [{ step: "remote_review.reviewer_code_unmoved", from: SHA("h"), to: SHA("m"), error: "dirty tree" }]);
   rows.length = 0;
   const calls: string[] = [];
-  await refreshReviewerCode({ checkout: "/co", run: async (file, args) => { calls.push(file); return file === "git" && args[0] === "rev-parse" ? ok(args[1] === "HEAD" ? SHA("h") : SHA("m")) : file === "git" && args[0] === "diff" ? { code: 1, stdout: "", stderr: "" } : ok(); },
+  const counting: RunCommand = async (file, args) => { calls.push(file); return file === "git" && args[0] === "rev-parse" ? ok(args[1] === "HEAD" ? SHA("h") : SHA("m")) : file === "git" && args[0] === "diff" ? { code: 1, stdout: "", stderr: "" } : ok(); };
+  await refreshReviewerCode({ checkout: "/co", run: counting, git: viaRun(counting),
     log: (step, extra = {}) => { rows.push({ step, ...extra }); } });
   assert.deepEqual(rows.slice(), [{ step: "remote_review.reviewer_code", from: SHA("h"), to: SHA("m"), npm_ci: "ok" }]);
   assert.ok(calls.includes("npm"), "a moved lockfile reinstalls");
@@ -236,4 +244,44 @@ test("W1-T15440 the real command seam shells out, and a failure is an exit code,
   const missing = await runCommand("/nonexistent/rmd-no-such-binary", []);
   assert.equal(missing.code, 127);
   assert.match(missing.stderr, /ENOENT/);
+});
+
+test("W1-T15440 the real checkout git moves a clone to origin/main through the hardened leaf, and folds every failure to a result", async () => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-remote-review-git-"));
+  try {
+    // CI has no git identity: the fixture sets its own.
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
+    const sh = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", ...args], { cwd, env, encoding: "utf8" }).trim();
+    const origin = join(root, "origin");
+    execFileSync("git", ["init", "-q", "-b", "main", origin], { env });
+    writeFileSync(join(origin, "package-lock.json"), "{}\n");
+    sh(origin, "add", "-A");
+    sh(origin, "commit", "-q", "-m", "one");
+    const clone = join(root, "clone");
+    execFileSync("git", ["clone", "-q", origin, clone], { env });
+    writeFileSync(join(origin, "a.txt"), "two\n");
+    sh(origin, "add", "-A");
+    sh(origin, "commit", "-q", "-m", "two");
+    const before = sh(clone, "rev-parse", "HEAD");
+    const after = sh(origin, "rev-parse", "HEAD");
+    const rows: Array<Record<string, unknown>> = [];
+    const spawned: string[] = [];
+    const run: RunCommand = async (file) => { spawned.push(file); return ok(); };
+    const log = (step: string, extra: Record<string, unknown> = {}) => { rows.push({ step, ...extra }); };
+    await refreshReviewerCode({ checkout: clone, run, log });
+    assert.deepEqual(rows.slice(), [{ step: "remote_review.reviewer_code", from: before, to: after, npm_ci: "skipped" }]);
+    assert.equal(sh(clone, "rev-parse", "HEAD"), after);
+    assert.deepEqual(spawned, [], "git never goes through the command port, and an unmoved lockfile skips npm ci");
+    rows.length = 0;
+    await refreshReviewerCode({ checkout: clone, run, log });
+    assert.deepEqual(rows.slice(), [], "a checkout already at origin/main does nothing");
+    // A git that runs and fails keeps its exit status; a tree the leaf refuses to pin is exit 1. Neither throws.
+    const failed = await checkoutGit(clone, ["rev-parse", "--verify", "-q", "no-such-ref"]);
+    assert.ok(failed.code !== 0 && failed.stdout === "");
+    const refused = await checkoutGit(join(root, "not-a-repo"), ["rev-parse", "HEAD"]);
+    assert.equal(refused.code, 1);
+    assert.match(refused.stderr, /no \.git entry/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

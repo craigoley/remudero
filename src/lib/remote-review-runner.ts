@@ -11,6 +11,7 @@
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { hostWorktreeGit } from "./worktree-git.js";
 
 export interface HostCapacityReading {
   cpus?: number;
@@ -123,6 +124,18 @@ export const candidateKey = (owner: string, repo: string, number: number, headSh
 
 export interface CommandResult { code: number; stdout: string; stderr: string }
 export type RunCommand = (file: string, args: readonly string[], options?: { cwd?: string; env?: NodeJS.ProcessEnv }) => Promise<CommandResult>;
+/** A git call into the runner's own checkout. */
+export type CheckoutGit = (checkout: string, args: readonly string[]) => Promise<CommandResult>;
+
+/** The real checkout git: the hardened host leaf (W1-T6123), folded to a result so it never throws, like {@link runCommand}. */
+export const checkoutGit: CheckoutGit = async (checkout, args) => {
+  try {
+    return { code: 0, stdout: hostWorktreeGit(checkout, args), stderr: "" };
+  } catch (error) {
+    const e = error as { status?: number | null; stderr?: unknown; message?: string };
+    return { code: typeof e.status === "number" ? e.status : 1, stdout: "", stderr: String(e.stderr ?? e.message ?? error) };
+  }
+};
 
 /** The real seam: never throws, and a spawn failure is exit 127 with its message on stderr. */
 export const runCommand: RunCommand = (file, args, options = {}) => new Promise((resolve) => {
@@ -248,14 +261,17 @@ export interface RemoteReviewRunnerConfig {
   claudeTokenFile?: string;
   /** The one port to the outside world: every reading, read, review, copy and post is a command. */
   run: RunCommand;
+  /** Git into `checkout`; the hardened leaf ({@link checkoutGit}) when not given. */
+  git?: CheckoutGit;
   log: (step: string, extra?: Record<string, unknown>) => void;
   nowMs: () => number;
 }
 
 /** Brings the checkout to origin/main, with `npm ci` when the lockfile moved. Called only when nothing is in flight, so a
  *  running review never has its code changed under it. */
-export async function refreshReviewerCode(config: Pick<RemoteReviewRunnerConfig, "checkout" | "run" | "log">): Promise<void> {
-  const git = (args: readonly string[]) => config.run("git", args, { cwd: config.checkout });
+export async function refreshReviewerCode(config: Pick<RemoteReviewRunnerConfig, "checkout" | "run" | "git" | "log">): Promise<void> {
+  const viaLeaf = config.git ?? checkoutGit;
+  const git = (args: readonly string[]) => viaLeaf(config.checkout, args);
   const before = (await git(["rev-parse", "HEAD"])).stdout.trim();
   await git(["fetch", "-q", "origin", "main"]);
   const main = (await git(["rev-parse", "origin/main"])).stdout.trim();
