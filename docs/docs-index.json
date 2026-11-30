@@ -1004,6 +1004,12 @@
       "grepHint": "CLAUDE.md headlines sorted by the stage that needs them"
     },
     {
+      "path": "docs/research/core-container-recycles.md",
+      "title": "What recycled the core container in October 2026",
+      "summary": "The core daemon booted 107 times in the October window and changed containers 35 times.",
+      "grepHint": "What recycled the core container in October 2026"
+    },
+    {
       "path": "docs/research/model-evidence-program.md",
       "title": "Model evidence program: from fleet work to field trials",
       "summary": "Status: design, 2026-09-25. No trial result, public data transfer, new routing policy, paid call, or merge gate is authorized by this document. The site's `/fi…",

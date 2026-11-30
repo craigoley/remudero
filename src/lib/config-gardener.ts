@@ -400,7 +400,7 @@ export const CONFIG_GARDEN_LEDGER_STEPS: readonly string[] = [
   ...GATHER_RUNS_LEDGER_STEPS,
   // capDerivation: the knowledge-budget pressure, and the cache-hit mix's call rows.
   "learnings.injected", "review.reviewer", "inbox.draft_synthesized", "triage.synthesized", "retro.synthesized",
-  "retro.preflight_repair", "fix.done", "fix.contract_hold", "fix.commit_line_answered", "census_push.strike", "plan.synthesized", "diagnose.worker_done",
+  "retro.preflight_repair", "fix.done", "fix.learnings_outcome", "fix.live_round_resumed", "fix.contract_hold", "fix.commit_line_answered", "census_push.strike", "plan.synthesized", "diagnose.worker_done",
   // W1-T5668: the rest that can be a worker run's first pr_url row (0 live rows on 2026-10-04, listed so a first one is read).
   "acceptance.repair.unrepresentable", "changeset_claim.repaired", "retro.pr.recovered", "pr.body_normalize.error",
   "pr.body_normalize.raced",
@@ -410,6 +410,8 @@ export const CONFIG_GARDEN_LEDGER_STEPS: readonly string[] = [
   "review.semantic_pass_refused",
   // W1-T12227: a stale-code refusal after a completed review records the PR it withheld.
   "review.refused_after_finished_review",
+  // W1-T15171: the expedited WIP admission's settlement carries its PR receipt.
+  "dispatch.expedite_past_wip_settled",
   // Proof reuse audits are priced and retained with the review lane's ledger history.
   "proof_reuse.disagreement",
   // Automatic follow-up filing records the originating PR on this worker-priced receipt.

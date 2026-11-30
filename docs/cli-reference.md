@@ -55,7 +55,7 @@ usage:
   rmd ledger-compact [--older-than <days> | --older-than-hours <hours>] [--max-sources <n>] [--dry-run]   # Compact one bounded window of old ledger rotations without losing a distinct row.
   rmd read-model rebuild [--instance <id>] [--ledger-dir <dir>] [--window-days <n>] | status [--json] | switch <projector|<view>> <mode>   # Rebuild, inspect or switch the serve read model projected from the ledger.
   rmd hand-runs   # Print which verb sequence the operator keeps hand-running, on demand.
-  rmd decisions probe --candidate <name> --input-file <file> --questions-file <file> [--role <role>]   # Ask one decision model one question set about one input, and print the row it wrote.
+  rmd decisions probe --candidate <name> --input-file <file> --questions-file <file> [--role <role>] | rmd decisions triage-scores   # Ask one decision model one question set about one input, and print the row it wrote.
   rmd cash-reconcile --day <YYYY-MM-DD> --export <csv>   # Reconcile one UTC day of metered cash cost against an Azure actual-cost export.
   rmd judge-replay [--lane batch] --model <id> --corpus <machine-judge-probes|risk-judge-dispositions|all> | rmd judge-replay --lane direct --candidate <name> --corpus <machine-judge-probes|risk-judge-dispositions|all>   # Replay the judge corpora through one named model, in one Message Batch or one request per case.
   rmd field-trials [--source <label>=<owner/repo>]... [--ledger <label>=<state-dir>]... [--out-dir <dir>] [--consent <file>] [--case-files <file>] [--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--json] [--refresh-step <name>=<exit-code|skipped>]... [--refresh-script-blob <sha1>] [--refresh-record-only]   # Join the ledger union and GitHub history into observational field-trials aggregates.
@@ -562,7 +562,7 @@ W1-T2697: the ledger records every rmd verb but never who ran it — a worker su
 Ask one decision model one question set about one input, and print the row it wrote.
 
 ```
-rmd decisions probe --candidate <name> --input-file <file> --questions-file <file> [--role <role>]
+rmd decisions probe --candidate <name> --input-file <file> --questions-file <file> [--role <role>] | rmd decisions triage-scores
 ```
 
 W1-T12416: sends ONE paid cash request to a candidate named in the decision_models section of .remudero/mounts.yaml. The questions file is a JSON array of yes-no, choice (2 to 255 typed options) and score (2 to 10 ordered levels) questions, each with a name and instructions; a bad set is refused before any reservation. The request reserves on its input size plus a 64-token output margin against the normal daily cash cap, settles from the reply's usage at the candidate's own price row, and writes one decision.answered row: role, input digest, candidate, deployment, served model, latency, reserved and settled dollars, usage, and each question's distribution, abstention or rejection. A candidate whose cashDeploymentEndpoints entry or key is missing is unavailable and sends nothing. Shadow only: no gate, route or judge reads the row. Exit 0 answered, 1 refused, unavailable or failed, 2 bad usage.

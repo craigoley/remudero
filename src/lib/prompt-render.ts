@@ -12,6 +12,7 @@ import { GENERATED_LEDGER_CLASSES, isCompanionPath } from "./companion-paths.js"
 import type { RemedyFileForGate } from "./ci-parity.js";
 import { diffCoverageTargets, renderDiffCoverageTargets } from "./diff-coverage-targets.js";
 import { CI_LOG_FENCE_CLOSE, CI_LOG_FENCE_OPEN, neutralizeFenceMarkers } from "./fix-fence.js";
+import type { FixReproductionDecision } from "./fix-reproduction-check.js";
 import { renderDoctrinePreamble } from "./learnings.js";
 import { isInPlanScope, outOfPlanScopeFiles } from "./plan-architect.js";
 import { visibleCriteria, type AcceptanceCriterion, type Task } from "./plan.js";
@@ -134,7 +135,8 @@ export type FixMode = "reviewer-unmet" | "body-coverage" | "ci-log" | "merge-con
  * criteria are empty; dropping it at dispatch produced empty reviewer-unmet prompts (63%).
  * Producers populate it only for empty unmetCriteria; it does not widen that criterion set.
  */
-export type FixReviewFinding = { criterionIndex: number; path: string; line: number; mechanism: string; remedy: string | null };
+export type FixReviewFinding = { criterionIndex: number; path: string; line: number; mechanism: string; remedy: string | null;
+  changedProducer?: { path: string; line: number } };
 
 export interface FixEvidence {
   planGateFindings?: readonly { check: string; firstLine: string }[];
@@ -142,6 +144,7 @@ export interface FixEvidence {
     unmetCriteria: (CriterionVerdict & { criterionIndex?: number })[]; summary: string; findings?: FixReviewFinding[];
     /** W1-T14136: the visible criteria the last review passed; the reviewer-unmet prompt lists them under KEEP MET. */
     metCriteria?: readonly { criterionIndex: number; claim: string; proof: string }[];
+    reproductionCriteria?: readonly { index: number; needsReviewed: boolean; needsBase: boolean }[];
   };
   ciFailures?: CiFailure[];
   /** W1-T106: the merge-conflict mode's ONLY input — conflicting files + both sides' log since merge-base. */
@@ -241,15 +244,45 @@ function renderUnmetCriteria(review: NonNullable<FixEvidence["review"]>): string
   return review.unmetCriteria
     .map((c, i) => {
       const findings = (review.findings ?? []).filter((f) => f.criterionIndex === c.criterionIndex);
+      const reproduction = review.reproductionCriteria?.find(({ index }) => index === (c.criterionIndex ?? i + 1));
+      const trees = reproduction && [reproduction.needsReviewed && "the reviewed head", "the round head",
+        reproduction.needsBase && "the merge base"].filter(Boolean).join(", ");
       return [
         `${c.criterionIndex || i + 1}. claim: ${c.claim}\n   proof required: ${c.proof}\n   reviewer verdict: UNMET — ${c.reason}`,
+        ...(trees ? [`   Before any push, the harness checks this criterion's proof-named test against ${trees}.`] : []),
         ...reviewerProofOutputLines(c),
-        ...findings.map((f) => envelope(neutralizeFenceMarkers(
-          `Verified review finding (advisory evidence): ${f.path}:${f.line}\nMechanism: ${f.mechanism}\nRemedy: ${f.remedy ?? "(none supplied)"}`,
-        ), "github-pr-comment")),
+        ...findings.map(renderFixReviewFinding),
       ].join("\n");
     })
     .join("\n");
+}
+
+function renderFixReviewFinding(finding: FixReviewFinding): string {
+  const { path, line, mechanism, remedy, changedProducer } = finding;
+  return envelope(neutralizeFenceMarkers([
+    `Verified review finding (advisory evidence): ${path}:${line}`,
+    `Mechanism: ${mechanism}`,
+    ...(changedProducer ? [`Changed producer: ${changedProducer.path}:${changedProducer.line}`] : []),
+    `Remedy: ${remedy ?? "(none supplied)"}`,
+  ].join("\n")), "github-pr-comment");
+}
+
+export function renderFixReproductionRequired(
+  decision: FixReproductionDecision, review: NonNullable<FixEvidence["review"]>,
+): string {
+  return [
+    "REPRODUCTION REQUIRED",
+    ...decision.criteria.filter((criterion) => criterion.state === "not-reproduced")
+      .flatMap(({ index, test, reviewerReason, head, reviewed, base }) => [
+        `${index > 0 ? `Criterion ${index}. ` : ""}Proof test: ${test.title} (file: ${test.files.join(", ") || "resolved by title at run time"})`,
+        `Observed outcomes — round head: ${head}, reviewed head: ${reviewed}, merge base: ${base}`,
+        `Reviewer reason: ${reviewerReason}`,
+        ...(review.findings ?? []).filter((finding) => finding.criterionIndex === index).map(renderFixReviewFinding),
+      ]),
+    "Put the reproduction under this title in this file. Where the reviewed leg applies, it must fail on the reviewed head's code through the producer the review named.",
+    "It must pass at your head and fail on the merge base where that leg applies. The review runs the named test only.",
+    "If the criterion cannot be met as written, use the REFUSED block.",
+  ].join("\n");
 }
 
 function keepMetLines(met: NonNullable<NonNullable<FixEvidence["review"]>["metCriteria"]>): string[] {
@@ -554,6 +587,7 @@ export function renderFixPrompt(opts: {
     "FIX_OUTCOME: FLAKE — rerun the failing jobs once on this head; only green CI refunds the strike.",
     "FIX_OUTCOME: NEEDS_SCOPE <path>[,<path>...] — name repo-relative paths with no ..; non-test paths go to scope escalation. " +
       "NEEDS_SCOPE is for a red this PR's diff causes: a red in a file the diff does not touch or reach, which passes at main, is FLAKE, and the harness reruns it as one either way. " +
+      "If a review finding names a production producer outside the declared scope, report NEEDS_SCOPE with that producer's path. Reproduce through inputs the production caller can supply. " +
       "Leave those out-of-scope edits saved (uncommitted) in the worktree when you report — never revert them: the scope amendment admits only paths this round actually changed.",
     "FIX_OUTCOME: NEEDS_DESIGN <reason> — name the design blocker in at most 500 characters; no second round runs on this head.",
     // W1-T9792: the implement contract's grammar, so the sweep's refusal drafter can read it.

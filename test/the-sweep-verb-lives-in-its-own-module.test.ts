@@ -18,7 +18,7 @@ import type { SweepCommandHost } from "#src/cli/commands/sweep.js";
 // Avoid the argv module's checkout discovery: these fixtures do not need a git executable.
 const savedArgv = [...process.argv];
 process.argv.push("--repo-root", REPO_ROOT);
-const { buildSweepEffects, buildSweepHook, sweepCommand } =
+const { buildSweepEffects, buildSweepHook, sweepCommand, INBOX_DRAFT_BATCH_MIN_GAP_MS, INBOX_DRAFT_BATCH_START_FILE } =
   await import("#src/cli/commands/sweep.js");
 const { buildSweepLightHook: buildSweepLightHookFromEntrypoint,
   buildSweepEffects: buildSweepEffectsFromEntrypoint } = await import("#src/run-task.js");
@@ -349,4 +349,63 @@ test("W1-T9338: command composes a dry-run summary and contains enumeration fail
   assert.equal(f.calls.find((c) => c.name === "branchReap")!.args[7].prune, false);
   assert.equal(await sweepCommand({ ...host, commandViews: () => { throw new Error("enumeration unavailable"); } }, ["--repo", "other"]), 1);
   assert.match(errors.join("\n"), /could not list open PRs for acme\/other: enumeration unavailable/);
+});
+
+test("2026-11-29: a full pass settles while its draft batch runs, and starts the next batch only after it ends and the gap passes", async (t) => {
+  const f = sweepFixture(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-29T17:00:00.000Z") });
+  const batches: Array<{ settle: () => void; fail: (e: Error) => void }> = [];
+  (f.host as unknown as { buildInboxDraftHook: unknown }).buildInboxDraftHook = () => () =>
+    new Promise<void>((settle, fail) => { batches.push({ settle, fail }); });
+  const hook = buildSweepHook(f.host, "acme", "fixture", f.config, f.ledgerPath, "DETACH", f.plan,
+    f.log, undefined, {} as GitHub, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    async () => ({ openPrError: "snapshot unavailable" }) as never);
+  let timer: NodeJS.Timeout | undefined;
+  const settled = await Promise.race([hook().then(() => true),
+    new Promise<boolean>((done) => { timer = setTimeout(() => done(false), 2_000); })]);
+  clearTimeout(timer);
+  assert.equal(settled, true, "the pass settles without waiting for its draft batch");
+  assert.equal(batches.length, 1, "the pass started a batch");
+  t.mock.timers.tick(INBOX_DRAFT_BATCH_MIN_GAP_MS);
+  await hook();
+  assert.equal(batches.length, 1, "a pass that ends while the batch runs starts none, though the gap has passed");
+  batches[0]!.fail(new Error("architect lost"));
+  await new Promise((done) => setImmediate(done));
+  assert.equal(f.logs.find((row) => row.step === "inbox.draft_rung.error")?.error, "architect lost",
+    "a batch that throws is logged, never an unhandled rejection");
+  await hook();
+  assert.equal(batches.length, 2, "once the batch has ended and the gap has passed, the next pass starts one");
+  batches[1]!.settle();
+  await new Promise((done) => setImmediate(done));
+  t.mock.timers.tick(INBOX_DRAFT_BATCH_MIN_GAP_MS - 1);
+  await hook();
+  assert.equal(batches.length, 2, "a pass inside the gap since the last start starts none, so spend keeps its pace");
+  t.mock.timers.tick(1);
+  await hook();
+  assert.equal(batches.length, 3, "and the first pass after the gap starts one");
+  batches[2]!.settle();
+});
+
+test("2026-11-29: a restarted daemon keeps the gap since the last draft batch start", async (t) => {
+  const f = sweepFixture(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-29T17:00:00.000Z") });
+  let batches = 0;
+  (f.host as unknown as { buildInboxDraftHook: unknown }).buildInboxDraftHook = () => async () => { batches++; };
+  const boot = () => buildSweepHook(f.host, "acme", "fixture", f.config, f.ledgerPath, "DETACH", f.plan,
+    f.log, undefined, {} as GitHub, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    async () => ({ openPrError: "snapshot unavailable" }) as never);
+  await boot()();
+  await new Promise((done) => setImmediate(done));
+  assert.equal(batches, 1, "positive control: the first boot's first pass starts a batch");
+  t.mock.timers.tick(10 * 60_000);
+  await boot()();
+  assert.equal(batches, 1, "a daemon restarted 10 minutes later starts none, so a restart does not reset the pace");
+  t.mock.timers.tick(INBOX_DRAFT_BATCH_MIN_GAP_MS - 10 * 60_000);
+  await boot()();
+  assert.equal(batches, 2, "once the gap has passed, a restarted daemon's pass starts one");
+  writeFileSync(join(f.config.root, "state", INBOX_DRAFT_BATCH_START_FILE), "{ torn");
+  await boot()();
+  assert.equal(batches, 3, "an unreadable start reads as a first boot");
 });

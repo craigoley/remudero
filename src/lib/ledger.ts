@@ -844,6 +844,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "sweep.capped_host_gap_rereview", // W1-T7837: releases the delivered-review key; demand alone never spends an admitted attempt.
   "sweep.review_host_gap_rereview", // W1-T7850: same demand release for a refused POST, not completed review work.
   "sweep.fix.checkout_claim_declined",
+  "sweep.fix.checkout_refused", // A checkout refusal confirms the handed-off repair reached its own checkout.
   "sweep.fix.dispatch_failed",
   "sweep.fix.prepare_timing", // The scanner fold reads the latest preparation owner across rotation.
   "fix.strike_refunded", // W1-T5528: `fixLedgerRowsForHead` drops each refunded strike by this row
@@ -877,6 +878,10 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "ops.feedback_reconciled",
   "inbox.drafted",
   "inbox.draft_cache_missing",
+  // 2026-11-29: scripts/fleet-heartbeat.sh reads the live file only, for the newest batch's age (a drafting stall
+  // read) and for the recall rows each beat adds to its running sum; archived rows would read as no batch, or go uncounted.
+  "inbox.draft_batch",
+  "inbox.draft_shortlist_recall",
   "ratify.approved",
   "approve.id_materialized", // The saved improvement filing receipt recovers the actual task identities from this row.
   "ratify.reframed",
@@ -904,6 +909,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "fix.done",
   "fix.learnings_shadow",
   "fix.learnings_outcome",
+  "fix.ci_wait_handoff", // A settled check resumes this round across a daemon restart or ledger rotation.
   "fix.live_round_resumed", // The sweep uses this row to end the round's CI wait.
   "fix.self_check", // W1-T14136: what a fix round's pre-push review left uncleared, kept for the after-deploy measure.
   "fix.progress_judged", // the sweep labels each judged PR from its newest judgement; rotated away, the label reverts to the stale strike ratio.
@@ -911,6 +917,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "fix.progress_reused", // fixSeedRead distinguishes reused judgment metadata from an owning worker rung.
   "fix.progress_rerun", // W1-T12711: the once-per-head rerun and its red mark a harness claim refuted at that head.
   "fix.needs_design", // W1-T5532: preserve the explicit hand-off for the next fix-lane decision.
+  "run_child.settled", // fixSeedRead ends unreadable-PR stand-downs only after their child settles.
   "fix.contract_hold", // The sweep compares the actual refused head contract with the approved amendment.
   "fix.scope_amendment", // W1-T5534: runFixRung and lookupIdentity resume pending amendments after rotation.
   "fix.resolved",
@@ -931,12 +938,20 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "main.repair.located", // W1-T8042 mainRepairRedsFromLedger (sweep.ts): lost, a red shared across PRs opens a second record.
   "main.repair.resolved", // W1-T8042 same fold: lost, a repaired red's record reads open and absorbs a new red.
   "main.repair.inherited", // W1-T8042 same fold and mainRepairRecordsFromLedger: lost, the shared red is handed over again.
+  // mainRepairRecordsFromLedger reconstructs the repair lane's decisions from the live ledger.
+  "main.repair.fix_dispatched", // Lost: the lane forgets an attempt and its dispatching daemon.
+  "main.repair.fix_refused", // Lost: a completed or lost fix run reads as still in flight.
+  "main.repair.progress_judged", // Lost: the lane judges the same ended attempt again.
+  "main.repair.revert_opened", // Lost: the lane can open a second revert for the same offending merge.
+  "main.repair.revert_refused", // Lost: the lane retries a revert that was already refused.
+  "main.repair.revert_withheld", // Lost: the lane retries a revert whose culprit could not be proven.
   "refusal_amendment.drafted", // noPrVerdictRowsFromLedger: lost, a settled no_pr refusal is re-drafted.
   "sre.governor", // governorTiersFromLedger: lost, a stopped runbook re-pauses and re-pages; on change only.
   "sweep.plan_repair", // planRepairHistoryFromLedger: the per-head repair and once-per-PR stale-base key.
   "plan_repair.dispatch", // priorPlanRepairStrikesFromLedger: lost, the plan-repair strike budget resets.
   "sweep.missing_task_trailer_repaired", // priorActionsFromLedger: one body edit per PR, head and task.
   "sweep.codeql_blocker.dispatch", // codeqlBlockerDispatched: one CodeQL repair per PR, head and alert.
+  "sweep.fix_deferred_review_in_flight", // W1-T15005 codeqlBlockerDispatched, fixAttemptYieldedToReview: lost, a deferred fix stays deduped.
   // W1-T1095: `fixRebaseAlreadySpent` (run-task.ts) reads this to enforce "at most one rebase per
   // blocked PR"; no timer backs it, so losing it restores an unbounded rebase-and-retry.
   "fix.rebased",

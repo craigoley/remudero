@@ -86,6 +86,22 @@ export const MEMORY_ADMISSION_HELD_GAP_MS = 20 * 60_000;
 /** Per class, since when its starts have been held, beside the ledger: the starvation clock's restart seed. */
 export const MEMORY_ADMISSION_HELD_FILE = "memory-admission-held.json";
 
+/** Kernel RAM headroom already includes live RSS. Swapped-out pages still need room to return. */
+export function fixSwapMib(residentMib: number, rssMib: number | undefined): number {
+  return rssMib === undefined ? 0 : Math.max(0, residentMib - rssMib);
+}
+
+function chargeLiveFixSwap(inputs: ShadowInputs): ShadowInputs {
+  if (!("mib" in inputs.memAvailable)) return inputs;
+  let swapMib = 0;
+  for (const entry of inputs.entries) {
+    if (entry.workerClass === "fix" && !entry.occupancyReleased && "mib" in entry.resident) {
+      swapMib += fixSwapMib(entry.resident.mib, entry.resident.rssMib);
+    }
+  }
+  return swapMib === 0 ? inputs : { ...inputs, memAvailable: { mib: inputs.memAvailable.mib - swapMib } };
+}
+
 /** W1-T15116: charge each live review only for the part of its learned peak not already present in memory.current.
  * Residents are keyed by the review process pid, so unrelated review-class trees cannot reduce this charge. A review
  * without its own readable tree keeps its full learned peak charged. `measured` counts the reviews whose own RSS was
@@ -725,7 +741,7 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
             const strict = validation ? validationSnapshot(request, root, ports, validation, policy) : undefined;
             const validationBasis = strict?.basis;
             let validationFailure: ValidationFailure | undefined;
-            const inputs = strict?.inputs ?? gatherShadowInputs({ ...request, root }, ports, policy);
+            const inputs = chargeLiveFixSwap(strict?.inputs ?? gatherShadowInputs({ ...request, root }, ports, policy));
             const verdict = evaluateShadowMemory(inputs, policy);
             const tier = admissionTier(verdict);
             if (strict) {

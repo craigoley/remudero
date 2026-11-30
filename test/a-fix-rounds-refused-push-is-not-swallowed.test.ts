@@ -10,8 +10,10 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { gzipSync } from "node:zlib";
 import { buildSweepEffects, FixRoundPushError, pushFixRound, runTask } from "#test/helpers/run-task-test.js";
 import type { Config } from "#src/lib/config.js";
+import { appendLedger } from "#src/lib/ledger.js";
 import { ghJsonAsync } from "#src/lib/github-transport.js";
 import type { ProbeExecResult } from "#src/lib/containment.js";
 import { LanePushForeignHeadError } from "#src/lib/git-push.js";
@@ -19,7 +21,7 @@ import type { ProbeExecResult as IsolationProbeExecResult } from "#src/lib/isola
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import type { Plan } from "#src/lib/plan.js";
 import type { GitHub } from "#src/lib/status.js";
-import { DEFAULT_SWEEP_POLICY } from "#src/lib/sweep.js";
+import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { SpawnWorkerArgs, WorkerResult, spawnWorker } from "#src/lib/worker.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -349,6 +351,22 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
     const task = { id: "W1-T2890", title: "sweep push", risk: "low", acceptance: [], verify: "auto", files: [], status: "queued" };
     let surfaced: unknown;
     let ownerReads = 0;
+    const headSha = "remote123456789";
+    const prUrl = "https://github.com/craigoley/remudero/pull/2890";
+    const ledgerPath = join(fx.root, "state", "ledger.ndjson");
+    const handedOff = { headSha, priorHeadSha: "previous123", roundId: "hosted-round", strikes: 1, retriggers: 0, mode: "ci-log" };
+    let liveHead = headSha;
+    let checkoutHead = "birth123";
+    let mergeable = true;
+    let corruptArchive = false;
+    let securityState = "PENDING";
+    let moveDuringCheckRead = false;
+    let retargetDuringCheckRead = false;
+    let baseRef = "release";
+    const rotation = new Date().toISOString().replace(/[:.]/g, "-");
+    const archive = join(fx.root, "state", `ledger.${rotation}.ndjson.gz`);
+    let resumed = 0;
+    const knownFailures = [{ name: "ci-gate", logTail: "still red" }];
     // The PRODUCTION adapter, with no push injected: what reaches runFixRung is the entrypoint's own wiring.
     const effects = buildSweepEffects({
       owner: "craigoley",
@@ -356,10 +374,12 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
       repoRoot: process.cwd(),
       localRepoName: "remudero",
       config: { root: fx.root, claudeBin: "/bin/true" } as Config,
-      ledgerPath: join(fx.root, "state", "ledger.ndjson"),
+      ledgerPath,
       runId: "SWEEP-W1-T4693",
       plan: { tasks: [task], byId: new Map([[task.id, task]]) } as unknown as Plan,
-      log: () => {},
+      log: (step: string, fields?: Record<string, unknown>) => {
+        if (step === "fix.live_round_resumed") appendLedger(ledgerPath, { step, run_id: "fixture-sweep", task_id: task.id, ...fields });
+      },
       policy: DEFAULT_SWEEP_POLICY,
       reviewRunner: async () => 0,
       issuesImpl: { create: () => "https://github.com/craigoley/remudero/issues/2890" },
@@ -371,7 +391,21 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
       spawnWallClockBoundMsOverride: 1,
       reclaimWorkerImpl: () => {},
       disarmImpl: () => undefined,
-      readJsonImpl: async (args: string[]) => args[0] === "pr" ? ghJsonAsync(args) : {},
+      readJsonImpl: async (args: string[]) => {
+        if (args[0] === "pr") return ghJsonAsync(args);
+        if (args[1]?.includes("/branches/release/protection/required_status_checks")) return { contexts: ["ci-gate"] };
+        if (args[1]?.includes("/rules/branches/release")) return [[{ type: "required_status_checks",
+          parameters: { required_status_checks: [{ context: "security-merge-policy" }] } }]];
+        if (corruptArchive) writeFileSync(archive, "unreadable rotation");
+        return { state: "open", mergeable, head: { sha: liveHead }, base: { ref: baseRef } };
+      },
+      restRollupForImpl: async (_owner: string, _repo: string, sha: string) => {
+        assert.equal(sha, headSha);
+        if (moveDuringCheckRead) liveHead = "another-head";
+        if (retargetDuringCheckRead) baseRef = "another-base";
+        return [{ name: "ci-gate", conclusion: "FAILURE" }, { context: "security-merge-policy", state: securityState }];
+      },
+      fetchCiFailuresImpl: async () => knownFailures,
       registeredWorktreeOwnerImpl: () => (++ownerReads === 1 ? join(fx.root, "worktrees", "owner") : undefined),
       registeredOwnerRecovery: {
         capture: () => ({
@@ -396,10 +430,21 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
       resolveTaskContractAtHeadImpl: () => ({ criteria: [] }),
       fixBranchClaimKeyImpl: () => "claim-key",
       createFixRungWorktreeImpl: () => undefined,
-      captureWorktreeSnapshotImpl: () => ({ headSha: "birth123" }),
+      captureWorktreeSnapshotImpl: () => ({ headSha: checkoutHead }),
       buildFixRungDispatchArgsImpl: () => ({}),
       openTaskIdsFromPlanImpl: () => new Set(["W1-T2890"]),
-      runFixRungImpl: async (args: { deps: { push: (wt: string, branch: string, sha: string) => Promise<void> } }) => {
+      runFixRungImpl: async (args: { resumeCi?: unknown; beginCiWaitResume?: () => Promise<string | undefined>; deps: {
+        push: (wt: string, branch: string, sha: string) => Promise<void>;
+        fetchCiFailures: (url: string, head: string) => Promise<unknown>;
+      } }) => {
+        if (args.resumeCi !== undefined) {
+          assert.ok(args.beginCiWaitResume);
+          const reason = await args.beginCiWaitResume();
+          if (reason !== undefined) return { outcome: "stood_down", strikes: 0, retriggers: 0, reason };
+          resumed++;
+          assert.deepEqual(await args.deps.fetchCiFailures(prUrl, headSha), knownFailures);
+          return { outcome: "stood_down", strikes: 1, retriggers: 0, reason: "resumed in fixture" };
+        }
         try {
           await args.deps.push(lane.dir, lane.branch, lane.head);
         } catch (e) {
@@ -427,6 +472,52 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
     assert.ok(surfaced instanceof FixRoundPushError, `the sweep's push surfaces the refusal; got ${String(surfaced)}`);
     assert.deepEqual(surfaced.refusal?.censuses, ["clock-signature"]);
     assert.deepEqual(fx.hookLog().map((l) => l.split(" ")[0]), ["refused"], "through the hook, never around it");
+
+    const view: OpenPrView = {
+      prNumber: 2890, prUrl, headSha, headRefName: "run-W1-T2890-1789022939729", taskId: task.id,
+      priorStrikes: 1, mergeState: "clean", checksState: "red", unmetCriteria: [], reviewState: "none",
+      lastActivityAt: new Date().toISOString(), autoMergeArmed: false,
+    };
+    const resume = () => withLiveWritesAllowed(() =>
+      effects.dispatchFix!(view, { unmetCriteria: [], resumeCi: { handoff: handedOff, state: "red" } }));
+    const runProductionSweep = (pr: OpenPrView) => withLiveWritesAllowed(() => runSweep([pr], {
+      runId: "sweep-resume-test", ledgerPath, dispatchFix: effects.dispatchFix,
+      arm: () => {}, close: () => {}, escalate: () => {}, appendLine: appendLedger,
+    }));
+    const handoffRow = { step: "fix.ci_wait_handoff", run_id: "fixture-child", task_id: task.id,
+      pr_number: 2890, pr_url: prUrl, head_sha: headSha, handoff: handedOff, ts: new Date().toISOString() };
+    const compressedHandoff = gzipSync(JSON.stringify(handoffRow) + "\n");
+    writeFileSync(archive, compressedHandoff);
+    liveHead = "another-head";
+    assert.match(JSON.stringify(await resume()), /head is no longer current/);
+    liveHead = headSha;
+    mergeable = false;
+    assert.match(JSON.stringify(await resume()), /head is now conflicted/);
+    mergeable = true;
+    assert.match(JSON.stringify(await resume()), /checkout does not contain the handed-off head/);
+    checkoutHead = headSha;
+    assert.match(JSON.stringify(await resume()), /handoff checks changed/);
+    assert.equal(resumed, 0);
+    securityState = "SUCCESS";
+    corruptArchive = true;
+    assert.match(JSON.stringify(await resume()), /CI handoff history could not be read/);
+    corruptArchive = false;
+    writeFileSync(archive, compressedHandoff);
+    moveDuringCheckRead = true;
+    assert.match(JSON.stringify(await resume()), /head is no longer current/);
+    moveDuringCheckRead = false;
+    liveHead = headSha;
+    retargetDuringCheckRead = true;
+    assert.match(JSON.stringify(await resume()), /merge base changed before the round resumed/);
+    retargetDuringCheckRead = false;
+    baseRef = "release";
+    await runProductionSweep({ ...view, headSha: "another-head", checksState: "green" });
+    assert.equal(resumed, 0);
+    const pass = await runProductionSweep(view);
+    assert.equal(pass.actions.find(action => action.prNumber === view.prNumber)?.acted, true);
+    assert.equal(resumed, 1);
+    assert.match(JSON.stringify(await resume()), /already consumed or replaced/);
+    assert.equal(resumed, 1);
   } finally {
     process.env.PATH = oldPath;
     rmSync(shim.dir, { recursive: true, force: true });

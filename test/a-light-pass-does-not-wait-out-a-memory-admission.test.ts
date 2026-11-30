@@ -105,7 +105,7 @@ function reviewPr(): OpenPrView {
 }
 
 /** The production progress judge, its worker spawn replaced by the admission spawnWorker makes first. */
-function fixture(t: TestContext) {
+function fixture(t: TestContext, opts: { workBeforeWaitMs?: number } = {}) {
   resetShadowMemoryStateForTests();
   resetMemoryAdmissionStateForTests();
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t9780-`));
@@ -117,6 +117,7 @@ function fixture(t: TestContext) {
     judgeSpawns.push(args);
     // spawnWorker's own call: the caller's `memoryShadow` ports override the defaults.
     const signal = args.memoryShadow?.sleep;
+    if (opts.workBeforeWaitMs) await delay(opts.workBeforeWaitMs);
     await awaitMemoryAdmission({ workerClass: "advisory", root: dir }, {
       ...admissionPorts(host), ...args.memoryShadow,
       sleep: async () => { await signal?.(0); await delay(5); },
@@ -209,4 +210,21 @@ test("W1-T9780: outside a light pass the memory-wait port only sleeps", async ()
   // A namespace read, so the base this file proves against still loads and fails here, not at import.
   await sweep.lightPassMemoryWaitPorts().sleep(5);
   assert.ok(Date.now() - started >= 4, "the port still waits out the admission's back-off");
+});
+
+test("a light-pass action that waits for memory keeps its own start time once detached", async (t) => {
+  // 2026-11-28 14:51Z: two actions that began before a restart latch detached after it, and the detach stamped their
+  // start. The drain read them as admitted after the latch and waited the full 559 s sweep bound for them.
+  const f = fixture(t, { workBeforeWaitMs: 300 });
+  const pass = runSweepLightPass([ownRed()], f.deps);
+  try {
+    assert.equal(await returnsWhileHeld(pass), true);
+    const [action] = await drainDetachedSweepActions({ boundMs: 0 });
+    assert.ok(action, "the waiting fix rung is a detached sweep action");
+    assert.ok(action.ageMs >= 250, `its age counts from the action's start, before the memory wait (${action.ageMs} ms)`);
+  } finally {
+    f.host.availableMib = 9000;
+    await pass;
+    await drainDetachedSweepActions();
+  }
 });
