@@ -19,24 +19,49 @@ function codeOf(line: string): string {
     .map((token) => /^\s+$/.test(token) ? " " : token).join("").trim();
 }
 
-/** Each hunk's removed and added code lines, with the file its `diff --git` header names. */
-export function repairHunks(repairDiff: string, lineCode = codeOf): Array<{ file?: string; removed: string[]; added: string[] }> {
-  const hunks: Array<{ file?: string; removed: string[]; added: string[] }> = [];
-  let file: string | undefined, hunk: (typeof hunks)[number] | undefined;
+type RepairHunk = {
+  file?: string;
+  previousFile?: string;
+  removed: string[];
+  added: string[];
+  removedLines: number[];
+  addedLines: number[];
+};
+
+/** Each hunk's removed and added code lines, with their paths and one-based source line numbers. */
+export function repairHunks(repairDiff: string, lineCode = codeOf): RepairHunk[] {
+  const hunks: RepairHunk[] = [];
+  let file: string | undefined, previousFile: string | undefined, hunk: RepairHunk | undefined;
+  let oldLine = 0, newLine = 0;
   for (const line of repairDiff.split("\n")) {
-    const header = /^diff --git a\/\S+ b\/(\S+)/.exec(line);
-    if (line.startsWith("diff --git ") || line.startsWith("@@")) {
-      if (!line.startsWith("@@")) file = header?.[1];
+    if (line.startsWith("diff --git ")) {
+      const header = /^diff --git a\/(\S+) b\/(\S+)/.exec(line);
+      previousFile = header?.[1];
+      file = header?.[2];
       hunk = undefined;
       continue;
     }
+    if (line.startsWith("@@")) {
+      const range = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      oldLine = Number(range?.[1] ?? 0);
+      newLine = Number(range?.[2] ?? 0);
+      hunk = undefined;
+      continue;
+    }
+    const source = /^--- "?a\/(.+?)"?(?:\t.*)?$/.exec(line);
     const destination = /^\+\+\+ "?b\/(.+?)"?(?:\t.*)?$/.exec(line);
+    if (!hunk && source) previousFile = source[1];
     if (!hunk && destination) file = destination[1];
-    if (line.startsWith("---") || line.startsWith("+++") || !/^[-+]/.test(line)) continue;
+    if (line.startsWith(" ")) { oldLine++; newLine++; continue; }
+    if (!/^[-+]/.test(line)) continue;
+    const removed = line.startsWith("-");
+    const lineNumber = removed ? oldLine++ : newLine++;
+    if (line.startsWith("---") || line.startsWith("+++")) continue;
     const code = lineCode(line.slice(1));
     if (!code) continue;
-    if (!hunk) hunks.push(hunk = { file, removed: [], added: [] });
-    (line.startsWith("-") ? hunk.removed : hunk.added).push(code);
+    if (!hunk) hunks.push(hunk = { file, previousFile, removed: [], added: [], removedLines: [], addedLines: [] });
+    (removed ? hunk.removed : hunk.added).push(code);
+    (removed ? hunk.removedLines : hunk.addedLines).push(lineNumber);
   }
   return hunks;
 }
@@ -73,7 +98,9 @@ function regexOffsets(source: string): Set<number> | undefined {
   }
 }
 
-function* scanSourceTokens(source: string, values?: string): Generator<{ kind: SyntaxKind; text: string; start: number }> {
+function* scanSourceTokens(source: string, values?: string): Generator<{
+  kind: SyntaxKind; text: string; start: number; unterminatedTemplate: boolean;
+}> {
   const scanner = createScanner(true, undefined, source);
   const regexes = source.includes("/") ? regexOffsets(values ?? source) : undefined;
   const templateBraces: number[] = [];
@@ -102,7 +129,8 @@ function* scanSourceTokens(source: string, values?: string): Generator<{ kind: S
     lastEnd = scanner.getTokenEnd();
     previous = scanner.getTokenText();
     inTemplateExpression = kind === SyntaxKind.TemplateHead || kind === SyntaxKind.TemplateMiddle;
-    yield { kind, text: previous, start: lastStart };
+    yield { kind, text: previous, start: lastStart,
+      unterminatedTemplate: kind === SyntaxKind.NoSubstitutionTemplateLiteral && scanner.isUnterminated() };
   }
 }
 
@@ -146,14 +174,18 @@ function typePositions(tokens: ReadonlyArray<{ kind: SyntaxKind; text: string }>
  * legal binding names, so they count; reserved words (`return`, `throw`, `this`) never do. `wordTokens` is the gate
  * gardener's own word split, kept as it classifies repairs.
  */
-function nameTokens(line: string, wordTokens: boolean): NameToken[] {
+function nameTokens(line: string, wordTokens: boolean, interpolation?: boolean): NameToken[] {
   if (wordTokens) {
     return (line.match(SOURCE_TOKEN) ?? []).map((text): NameToken => ({ text, name: WORD.test(text) ? "identifier" : false, typePosition: false }));
   }
-  // An isolated closing backtick has no opener. A complete line can keep its original interpretation.
-  if (/^[^`]*`(?=[ \t]*[)\].,;}])/.test(line) && lineValueSyntax(line) === undefined) {
+  // A diff line can begin inside a template. Check the token before supplying a missing opener, since a regex
+  // or string may contain a backtick followed by the same punctuation as a template tail.
+  const backtick = line.indexOf("`");
+  if (backtick !== -1 && /^[ \t]*[)\].,;}]/.test(line.slice(backtick + 1)) && lineValueSyntax(line) === undefined &&
+      Array.from(scanSourceTokens(line)).some(({ start, unterminatedTemplate }) => start === backtick && unterminatedTemplate)) {
     const closesCall = /^[^`]*`\s*[)\]}]+\s*(?:\.|\?\.)[\w$]/.test(line);
-    if (closesCall || lineValueSyntax(line + "`") === undefined) line = "`" + line;
+    if (line[backtick - 1] === "}" && interpolation !== false) line = "`${" + line;
+    else if (closesCall || lineValueSyntax(line + "`") === undefined) line = "`" + line;
   }
   // Resolve an assertion before scanning: otherwise the next slash may hide names inside a regex token.
   const needsAssertionContext = /!\s*\//.test(line);
@@ -205,19 +237,32 @@ export const CENSUS_RENAME_DODGE = "census-rename-dodge:";
 
 const pairKey = ({ old, next }: RenamePair): string => `${old}\u0000${next}`;
 
+type SourceHunk = RepairHunk & { file: string };
+type TemplateContext = ReadonlyMap<string, ReadonlySet<number>>;
+type ReadSource = (path: string) => Promise<string>;
+
+function sourceHunks(diff: string): SourceHunk[] {
+  // Use the identifier scanner on source code. Bare data values under src/ and scripts/ can look like names.
+  return repairHunks(diff, (line) => /^\s*\*/.test(line) ? "" : line).filter((hunk): hunk is SourceHunk =>
+    hunk.file !== undefined && /^(?:src|scripts)\/.*\.(?:[cm]?[jt]sx?|pyw?|(?:ba|z|k)?sh)$/i.test(hunk.file) &&
+    hunk.removed.length > 0 && hunk.added.length > 0);
+}
+
 export function renamePairs(diff: string): RenamePair[] {
+  return pairsInHunks(sourceHunks(diff));
+}
+
+function pairsInHunks(hunks: readonly SourceHunk[], before?: TemplateContext, after?: TemplateContext): RenamePair[] {
   const pairs = new Map<string, RenamePair>();
   // The fix runner compares lexed code, so a comment marker inside a literal cannot truncate the line.
-  const codeNames = (lines: readonly string[]) => lines.map((line) => {
-    const tokens = nameTokens(line, false);
-    return { tokens, key: JSON.stringify(tokens.map(({ text }) => text)) };
-  }).filter(({ tokens }) => tokens.length > 0);
-  for (const { file, removed, added } of repairHunks(diff, (line) => /^\s*\*/.test(line) ? "" : line)) {
-    // Use the identifier scanner on source code. Bare data values under src/ and scripts/ can look like names.
-    if (!file || !/^(?:src|scripts)\/.*\.(?:[cm]?[jt]sx?|pyw?|(?:ba|z|k)?sh)$/i.test(file)) continue;
-    if (removed.length === 0 || added.length === 0) continue;
-    const unmatched = codeNames(added);
-    const replaced = codeNames(removed).filter((before) => {
+  const codeNames = (lines: readonly string[], numbers: readonly number[], interpolations?: ReadonlySet<number>) =>
+    lines.map((line, i) => {
+      const tokens = nameTokens(line, false, interpolations?.has(numbers[i]!));
+      return { tokens, key: JSON.stringify(tokens.map(({ text }) => text)) };
+    }).filter(({ tokens }) => tokens.length > 0);
+  for (const hunk of hunks) {
+    const unmatched = codeNames(hunk.added, hunk.addedLines, after?.get(hunk.file));
+    const replaced = codeNames(hunk.removed, hunk.removedLines, before?.get(hunk.previousFile ?? hunk.file)).filter((before) => {
       const kept = unmatched.findIndex((after) => after.key === before.key);
       if (kept === -1) return true;
       unmatched.splice(kept, 1);
@@ -233,6 +278,36 @@ export function renamePairs(diff: string): RenamePair[] {
     }
   }
   return [...pairs.values()];
+}
+
+/** Resolve the ambiguous interpolations from full source. The unified diff counts lines by newline bytes. */
+function interpolationTailLines(source: string): Set<number> {
+  const tails = new Set<number>();
+  let line = 1, newline = source.indexOf("\n");
+  const values = /!\s*\//.test(source) ? valueSyntax(source) : undefined;
+  for (const token of scanSourceTokens(source, values)) {
+    if (token.kind !== SyntaxKind.TemplateTail || !token.text.startsWith("}`")) continue;
+    while (newline !== -1 && newline < token.start) {
+      line++;
+      newline = source.indexOf("\n", newline + 1);
+    }
+    tails.add(line);
+  }
+  return tails;
+}
+
+async function renamePairsInTrees(diff: string, readBefore: ReadSource, readAfter: ReadSource): Promise<RenamePair[]> {
+  const hunks = sourceHunks(diff);
+  const before = new Map<string, Set<number>>(), after = new Map<string, Set<number>>();
+  // A literal's raw text can end with the exact same brace and backtick as a template interpolation.
+  // Only an ambiguous changed line needs another Git/file read. Other diff lines use the line lexer alone.
+  const needsContext = (lines: readonly string[]) => lines.some((line) => line[line.indexOf("`") - 1] === "}");
+  for (const hunk of hunks) {
+    const oldFile = hunk.previousFile ?? hunk.file;
+    if (!before.has(oldFile) && needsContext(hunk.removed)) before.set(oldFile, interpolationTailLines(await readBefore(oldFile)));
+    if (!after.has(hunk.file) && needsContext(hunk.added)) after.set(hunk.file, interpolationTailLines(await readAfter(hunk.file)));
+  }
+  return pairsInHunks(hunks, before, after);
 }
 
 interface RenameDodgeInput {
@@ -386,21 +461,29 @@ export async function readRenameDodgeRound(worktree: string, base: string, head?
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(base)) return undefined;
   const git: Git = (args, input) => hostWorktreeGitAsync(worktree, args, { maxBuffer: 1 << 26, ...(input === undefined ? {} : { input }) });
   const revision = head === undefined ? [base] : [base, head];
-  let diff: string;
+  const readTree = (ref: string, path: string) => git(["show", `${ref}:${path}`]);
+  const readAfter = (path: string) => head ? readTree(head, path) : readTextFile(join(worktree, path), "utf8");
+  let pairs: RenamePair[];
   try {
-    diff = await git([...DIFF, ...revision, "--", "src/", "scripts/"]);
+    const diff = await git([...DIFF, ...revision, "--", "src/", "scripts/"]);
+    pairs = await renamePairsInTrees(diff, (path) => readTree(base, path), readAfter);
   } catch (error) {
     // A worktree that became unreadable during a worker run is handled by the existing scope and
     // push guards. This check has no tree to inspect in that case.
     if (error instanceof WorktreePointerRefusedError) return undefined;
     throw error;
   }
-  let pairs = renamePairs(diff);
   if (pairs.length === 0) return undefined;
   const sides = await mergedInSides(git, base);
   const merged = new Set<string>();
   for (const side of sides) {
-    for (const pair of renamePairs(await git([...DIFF, `${base}...${side}`, "--", "src/", "scripts/"]))) merged.add(pairKey(pair));
+    const diff = await git([...DIFF, `${base}...${side}`, "--", "src/", "scripts/"]);
+    let mergeBase: string | undefined;
+    const inherited = await renamePairsInTrees(diff, async (path) => {
+      mergeBase ??= (await git(["merge-base", base, side])).trim();
+      return readTree(mergeBase, path);
+    }, (path) => readTree(side, path));
+    for (const pair of inherited) merged.add(pairKey(pair));
   }
   pairs = pairs.filter((pair) => !merged.has(pairKey(pair)));
   if (pairs.length === 0) return undefined;
@@ -427,6 +510,6 @@ export async function readRenameDodgeRound(worktree: string, base: string, head?
       }
     },
     // The reader as the round's tree holds it: the committed head, or the worktree file.
-    readFile: (path) => head ? git(["show", `${head}:${path}`]) : readTextFile(join(worktree, path), "utf8"),
+    readFile: readAfter,
   };
 }

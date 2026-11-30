@@ -19,6 +19,8 @@ const REGEX_READER = `// This census reads the call sites.\nconst publishCall = 
 const BEFORE = `function ${OLD}() {}\nexport function call() { ${OLD}(); }\n`;
 const AFTER = `function ${NEXT}() {}\nconst ${OLD} = ${NEXT};\nexport function call() { ${NEXT}(); }\n`;
 const TASK = "W1-T15207";
+// A fragment of the pattern scan in knowledge-gardener.ts.
+const NAME_PATTERN_LOOP = "for (const m of readFile(path).matchAll(/([\"'`])([\\w.-]+)\\1/g)) {";
 
 function patch(path: string, before: string, after: string): string {
   return [`diff --git a/${path} b/${path}`, `--- a/${path}`, `+++ b/${path}`, "@@ -1 +1 @@",
@@ -104,6 +106,25 @@ test("W1-T15207 criterion 1: contextual names still count inside value expressio
   }
   assert.deepEqual(renamePairs(patch("src/lib/review.ts", 'route(`pulls/${number}/reviews`),', 'route(`pulls/${prNumber}/reviews`),')),
     [{ old: "number", next: "prNumber" }], "a changed expression can be a single line in a larger call");
+});
+
+test("W1-T15207 criterion 1: backticks in literals do not hide code in incomplete lines", async (t) => {
+  const { pureIdentifierRename } = await import("#src/lib/gate-gardener.js");
+  const cases = [
+    [NAME_PATTERN_LOOP, "readFile", "readText"],
+    ["for (const m of content.matchAll(/\\bjoin\\(\\s*[^,()]+,\\s*((?:[\"'`][^\"'`]+[\"'`]\\s*,?\\s*)+)/g)) {", "content", "source"],
+    ["if (text.includes(\"`\")) { const result = readFile(path);", "readFile", "readText"],
+  ] as const;
+  for (const [line, old, next] of cases) {
+    await t.test(old + " in " + line, () => assert.deepEqual(pureIdentifierRename(line, line.replace(old, next)), { old, next }));
+  }
+  for (const [line, old, next] of [
+    ["typeof file.patch === \"string\" ? file.patch : recoveredGateRepairPatch(file, raw, pair)}`).join(\"\\n\");", "recoveredGateRepairPatch", "readRepairPatch"],
+    ["...platformEvidence(measured), assurance: \"fresh-timing-only-no-cached-verdict\" })}`);", "platformEvidence", "readPlatformEvidence"],
+  ] as const) {
+    await t.test("multiline interpolation " + old, () =>
+      assert.deepEqual(pureIdentifierRename(line, line.replace(old, next)), { old, next }));
+  }
 });
 
 test("W1-T15207 criterion 2: moving the call sites and leaving an alias still starves both readers", async () => {
@@ -427,8 +448,10 @@ test("W1-T15207 criterion 4: a rename after numeric division is refused by both 
 test("W1-T15207 criterion 4: regex and template text cannot hide a changed call site", async (t) => {
   const shapes = [
     ["regex", (name: string) => `if (/^refs\\\\//.test(path)) return ${name}(id);\n`],
+    ["regex with a backtick", (name: string) => NAME_PATTERN_LOOP.replace("readFile", name) + "\n}\n"],
     ["template", (name: string) => 'const url = `https://example.test/${' + name + '(id)}`;\n'],
     ["multiline template", (name: string) => 'db.prepare(`SELECT\n  rows FROM table\n  `).' + name + '(id);\n'],
+    ["multiline interpolation", (name: string) => 'const payload = `value ${\n  ' + name + '(id)}`;\n'],
   ] as const;
   const expected = `census-rename-dodge: ${OLD} → ${NEXT} leaves an unchanged reader at ${READER}:2`;
   for (const [label, text] of shapes) {
@@ -444,6 +467,14 @@ test("W1-T15207 criterion 4: regex and template text cannot hide a changed call 
   }
 });
 
+test("W1-T15207 criterion 3: code-like text at the end of a multiline template is not a rename", async (t) => {
+  const literal = (name: string) => 'const detail = `Example code:\n  ' + name + '(id)}`;\n';
+  const run = await fixRung(t, "harness", { before: literal(OLD), after: literal(NEXT) });
+  assert.equal(run.harnessCommits.length, 1);
+  assert.deepEqual(run.pushes, run.harnessCommits);
+  assert.equal(run.rows.some(({ step }) => step === "fix.commit_refused"), false);
+});
+
 test("W1-T15207 criterion 5: a merge round is judged on its own renames, never on the ones main brought in", async (t) => {
   const { readRenameDodgeRound, renameDodgeRefusal } = await import(["#src/lib", "fix-round-rename-dodge.js"].join("/"));
   const repo = gitRepo({ scope: t, kind: "rename-dodge-merge" });
@@ -451,7 +482,8 @@ test("W1-T15207 criterion 5: a merge round is judged on its own renames, never o
   mkdirSync(join(repo.dir, "src"));
   mkdirSync(join(repo.dir, "test"));
   const helper = "export function helper() {}\nhelper();\nexport function lonely() {}\n";
-  put("src/a.ts", "export function result() {}\nresult();\n");
+  const inherited = (name: string) => `export function ${name}() {}\nconst label = \`name \${\n  ${name}()}\`;\n`;
+  put("src/a.ts", inherited("result"));
   put("src/b.ts", helper);
   put("test/reader.test.ts", 'const call = /\\bresult\\(/;\nconst named = "helper";\n');
   repo.git("add", "-A");
@@ -459,7 +491,7 @@ test("W1-T15207 criterion 5: a merge round is judged on its own renames, never o
   repo.git("checkout", "-q", "-b", "run");
   const base = repo.git("rev-parse", "HEAD");
   repo.git("checkout", "-q", "main");
-  put("src/a.ts", "export function outcome() {}\noutcome();\n");
+  put("src/a.ts", inherited("outcome"));
   // main also edits an unrelated line of the reader: the round leaves it as main has it, so it is still unchanged.
   put("test/reader.test.ts", 'const call = /\\bresult\\(/;\nconst named = "helper";\nconst unrelated = 1;\n');
   repo.git("commit", "-q", "-am", "main renames result without its reader");
