@@ -21,6 +21,7 @@ import { gunzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import {
   DECISION_RELEVANT_LEDGER_STEPS,
+  DISPATCH_PICK_SCORED_STEP,
   LedgerLine,
   MAX_RETAINED_LINES_PER_STEP,
   appendLedger,
@@ -365,7 +366,8 @@ test("rotateLedger: every decision-relevant step survives into the live view, de
     // set is not missing anything a real consumer needs.
     let i = 0;
     for (const step of DECISION_RELEVANT_LEDGER_STEPS) {
-      appendLedger(ledgerPath, { run_id: `r${i}`, task_id: taskId, step, marker: i } as LedgerLine, {
+      const fields = step === DISPATCH_PICK_SCORED_STEP ? { ready_wait_ms: 0 } : {};
+      appendLedger(ledgerPath, { run_id: `r${i}`, task_id: taskId, step, marker: i, ...fields } as LedgerLine, {
         ceilingBytes: Number.MAX_SAFE_INTEGER, // don't let appendLedger's own opportunistic rotation fire mid-setup
       });
       i++;
