@@ -26,7 +26,7 @@ function deferred<T>() {
 const result = (id: string): RunResult => ({ taskId: id, runId: id, merged: false, verdict: "no_pr", costUsd: 0 });
 
 /** A daemon whose pressured tasks' judgings each wait on their own deferred; `pressured` names who is signaled. */
-function harness(opts: { pressured: Set<string>; judge?: (ids: string[]) => Promise<void> }) {
+function harness(opts: { pressured: Set<string>; judge?: (ids: string[]) => Promise<void>; extra?: () => Partial<DaemonDeps> }) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15435-`));
   scratch.push(root);
   const planPath = join(root, "tasks.yaml");
@@ -52,6 +52,7 @@ function harness(opts: { pressured: Set<string>; judge?: (ids: string[]) => Prom
     sleep: async () => { state.now += 60_000; await delay(1); },
     runOne: async (id) => result(id),
     log: (step, extra) => { rows.push({ step, ...extra }); },
+    ...opts.extra?.(),
   };
   const run = runDaemon(loadPlan(planPath), deps, { laneCount: 2, pollIntervalMs: 5 });
   const ticks = () => rows.filter((row) => row.step === "daemon.tick").length;
@@ -76,6 +77,36 @@ test("W1-T15435 a tick does not wait for a running lifetime-pressure judge", asy
   } finally {
     await h.finish();
   }
+});
+
+/** The judging starts at the flush the scenario reaches; the loop must keep ticking while it runs. */
+async function keepsTicking(h: ReturnType<typeof harness>, progress: () => number, why: string): Promise<void> {
+  try {
+    await waitFor(() => h.judgings.length > 0);
+    assert.deepEqual(h.judgings[0]!.ids, ["A", "B"], `${why}: the flush hands both pressured tasks to the judging`);
+    const at = progress();
+    await waitFor(() => progress() >= at + 3);
+    assert.ok(progress() >= at + 3, `${why}: the loop keeps passing this flush while the judging runs (${at} -> ${progress()})`);
+    assert.equal(h.judgings.length, 1, `${why}: the running judging is not started again`);
+  } finally {
+    await h.finish();
+  }
+}
+
+test("W1-T15435 a judging started at the idle selection flush never holds the next tick", async () => {
+  // Every task has an open PR: nothing is dispatched, so the nothing-runnable flush starts the judging.
+  const h = harness({ pressured: new Set(["A", "B"]), extra: () => ({ isOpenPr: () => 7, runOne: async () => { throw new Error("nothing is dispatched"); } }) });
+  await keepsTicking(h, () => h.rows.filter((row) => row.step === "dispatch.skipped" && row.reason === "open-pr").length, "idle flush");
+});
+
+test("W1-T15435 a judging started at the governor-deferred selection flush never holds the next tick", async () => {
+  // The tick's gate reading admits, and the fresh per-candidate reading defers: no candidate is admitted.
+  let reads = 0;
+  const h = harness({ pressured: new Set(["A", "B"]), extra: () => ({
+    checkQueueGovernor: () => (++reads % 2 === 0 ? { deferred: true, observedOpenCount: 23, wipLimit: 20 } : undefined),
+    runOne: async () => { throw new Error("nothing is admitted"); },
+  }) });
+  await keepsTicking(h, () => reads, "governor-deferred flush");
 });
 
 const task = (id: string) => ({ id, title: id, repo: "remudero", type: "implement", verify: "auto", depends_on: [], status: "queued" }) as unknown as Task;
@@ -128,11 +159,16 @@ test("W1-T15435 a detached lifetime-pressure judge that throws still writes its 
   const h = harness({ pressured: new Set(["A", "B"]), judge: async () => { await delay(5); throw new Error("judge refused"); } });
   try {
     await waitFor(() => h.rows.some((row) => row.step === "dispatch.lifetime_pressure.failed"));
-    const failed = h.rows.filter((row) => row.step === "dispatch.lifetime_pressure.failed");
-    assert.ok(failed.length >= 1);
-    assert.deepEqual([...(failed[0]!.tasks as string[])].sort(), ["A", "B"]);
-    assert.equal(failed[0]!.error, "judge refused");
   } finally {
     await h.finish();
+  }
+  // Every judge run threw: once the loop has stopped and the runs settled, each wrote exactly one failed row naming its tasks.
+  await waitFor(() => h.rows.filter((row) => row.step === "dispatch.lifetime_pressure.failed").length === h.judgings.length);
+  const failed = h.rows.filter((row) => row.step === "dispatch.lifetime_pressure.failed");
+  assert.ok(h.judgings.length >= 1, "positive control: the judge ran");
+  assert.equal(failed.length, h.judgings.length, `one failed row per failed judge run (${failed.length} rows, ${h.judgings.length} runs)`);
+  for (const row of failed) {
+    assert.deepEqual([...(row.tasks as string[])].sort(), ["A", "B"]);
+    assert.equal(row.error, "judge refused");
   }
 });

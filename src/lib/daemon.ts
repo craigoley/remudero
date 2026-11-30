@@ -5531,8 +5531,6 @@ export async function runDaemon(
   const leaveLifetimePressureToSuccessor = (): void => {
     if (deps.onLifetimePressure === undefined) return;
     for (const id of lifetimePressureTasks.keys()) lifetimePressureLeftToSuccessor.add(id);
-    // A judging still running when the process exits is cut short, so the successor judges its tasks too.
-    for (const id of lifetimePressure.judging) lifetimePressureLeftToSuccessor.add(id);
     lifetimePressureTasks.clear();
   };
   const flushLifetimePressure = async (): Promise<void> => { lifetimePressure.flush(lifetimePressureTasks); };
