@@ -5002,11 +5002,12 @@ export function judgeCriterion(
       // TASK IS UNAFFECTED ... this only reaches the case where the target path is
       // declared-but-unwritten in the same diff."
       const filingScopeHead = execCtx.planOnlyDiff === true;
+      const declaredProofTarget = execCtx.forwardReferenceFiles?.has(whitelisted.label) === true;
       const forwardReference =
         filingScopeHead &&
         whitelisted.kind === "test" &&
         !whitelisted.nameFiltered &&
-        (execCtx.filingBuildCriteria === true || execCtx.forwardReferenceFiles?.has(whitelisted.label) === true) &&
+        (execCtx.filingBuildCriteria === true || declaredProofTarget) &&
         !existsSync(join(execCtx.cwd, whitelisted.label));
       // The same forward-reference judgement for the dialect `callSiteViolations` mandates (W1-T2737). Computed here
       // beside its `unit test:` sibling so the two read together, but CONSUMED only in the post-execution failure
@@ -5019,7 +5020,11 @@ export function judgeCriterion(
       if (forwardReference) {
         proofExec = "not_yet_built";
         proofSkip = "forward-reference";
-        reason = filingForwardReason(reason, whitelisted, whitelisted.label);
+        reason = declaredProofTarget
+          ? `${reason} — NOTE: proof names ${whitelisted.label}, absent on the PR head but declared in ` +
+            `this diff's own plan shard \`files:\` — a forward reference to work not yet built, not a ` +
+            `failure; not executed, keyword floor applied`
+          : filingForwardReason(reason, whitelisted, whitelisted.label);
       } else {
         const rawExec = execCtx.exec ?? execWhitelistedProof;
         const exec = execCtx.executionLoadsRecorded ? rawExec : memoizeProofExecutor(rawExec, execCtx.sampleLoad).exec;
