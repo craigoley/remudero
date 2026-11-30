@@ -300,11 +300,12 @@ mht_cpu_instance() {
 mht_cpu_targets() {
   python3 -I - "$@" <<'PY'
 import json
+import math
 import sys
 import time
 from datetime import datetime
 
-ledger, total_weight, *instances = sys.argv[1:]
+ledger, total_weight, build_shares, *instances = sys.argv[1:]
 
 def newest_lines(source):
     cursor = source.seek(0, 2)
@@ -356,6 +357,22 @@ try:
     lanes = enforced_lanes()
 except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
     lanes = {}  # A missing ledger or a malformed decision restores equal weight.
+
+if not lanes:
+    # Reproduce the launch policy even if the live total changed during a recycle or write.
+    # runc's cgroup v2 conversion maps the default 512 shares to weight 59.
+    shares = int(build_shares)
+    if shares == 0:
+        baseline = 100
+    elif shares <= 2:
+        baseline = 1
+    elif shares >= 262144:
+        baseline = 10000
+    else:
+        log = math.log2(shares)
+        baseline = math.ceil(10 ** ((log * log + 125 * log) / 612 - 7 / 34))
+    print(*([baseline] * len(instances)))
+    sys.exit(0)
 
 remaining = int(total_weight)
 units = [max(1, lanes.get(name, 0)) for name in instances]
@@ -452,7 +469,7 @@ mht_cpu_snapshot() {
     for i in "${daemons[@]}"; do
       daemon_weight_total=$((daemon_weight_total + live[i]))
     done
-    targets="$(mht_cpu_targets "${primary}/ledger.ndjson" "${daemon_weight_total}" "${instances[@]}")" || return 1
+    targets="$(mht_cpu_targets "${primary}/ledger.ndjson" "${daemon_weight_total}" "${RMD_BUILD_CPU_SHARES}" "${instances[@]}")" || return 1
     read -ra target <<< "${targets}"
     [ "${#target[@]}" -eq "${#daemons[@]}" ] || return 1
     for j in "${!daemons[@]}"; do

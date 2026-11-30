@@ -19,7 +19,7 @@ const PROPORTIONAL = { [CORE]: 101, [CONSOLE]: 17, [SERVE]: 303 };
 const RECYCLED_EQUAL = { [CORE]: 303, [CONSOLE]: 303, [SERVE]: 303 };
 const RECYCLED_PROPORTIONAL = { [CORE]: 519, [CONSOLE]: 87, [SERVE]: 303 };
 
-function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemonWeight = 59) {
+function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemonWeight = 59, buildShares = 512) {
   const { dir } = ownedFixtureDir(t, "flow-cpu-weights");
   const bin = join(dir, "bin");
   const cg = join(dir, "cg");
@@ -99,6 +99,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
       env: {
         PATH: `${bin}:${process.env.PATH}`,
         RMD_CGROUP_ROOT: cg,
+        RMD_BUILD_CPU_SHARES: String(buildShares),
         RMD_RESOURCE_POLICY_REGISTRY: registry,
         RMD_MEMORY_HIGH_SUDO: "env",
         RMD_MEMINFO_PATH: join(dir, "absent-meminfo"),
@@ -166,24 +167,21 @@ test("the allocation writer's measured daemon cycle extends freshness beyond its
     "a five-minute-old allocation remains fresh when the writer's measured cycle is three minutes");
 });
 
-test("a recycle's live daemon weight budget is preserved for allocation and equal healing", async (t) => {
+test("fresh allocations preserve the live budget and fallback restores the configured launch weight", async (t) => {
   const h = host(t, "systemd", 303);
-  const assertRecycledEqual = () => {
-    const record = h.tick();
-    assert.deepEqual(h.weights(), RECYCLED_EQUAL);
-    assert.deepEqual(record.weights, RECYCLED_EQUAL);
-    assert.deepEqual(record.applied_weights, { [CORE]: 303, [CONSOLE]: 303 });
-  };
-
-  assertRecycledEqual();
   await h.allocation("enforce");
   const proportional = h.tick();
   assert.deepEqual(h.weights(), RECYCLED_PROPORTIONAL);
-  assert.equal(RECYCLED_PROPORTIONAL[CORE] + RECYCLED_PROPORTIONAL[CONSOLE], 606);
+  assert.equal(proportional.weights[CORE]! + proportional.weights[CONSOLE]!, 606);
   assert.deepEqual(proportional.weights, RECYCLED_PROPORTIONAL);
 
   await h.allocation("shadow");
-  assertRecycledEqual();
+  assert.deepEqual(h.tick().weights, EQUAL);
+  assert.deepEqual(h.weights(), EQUAL);
+
+  const customized = host(t, "systemd", 59, 4096);
+  assert.deepEqual(customized.tick().weights, RECYCLED_EQUAL);
+  assert.deepEqual(customized.weights(), RECYCLED_EQUAL);
 });
 
 test("a failed CPU weight readback restores the weight already given back and leaves the record alone", async (t) => {
