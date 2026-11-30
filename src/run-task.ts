@@ -388,7 +388,7 @@ export {
 };
 export type { ArmDeps, ArmOutcome, ArmAttemptResult, DirectMergePreflightEvidence, DisarmOutcome, ArmLane };
 import { resolveProviderRoutingPolicy } from "./lib/provider-routing-policy.js";
-import { readDaemonCgroupMemory, selectRuntimeReviewWidth } from "./lib/review-capacity.js";
+import { readDaemonCgroupMemory } from "./lib/review-capacity.js";
 import { createBoardSnapshotCache, readOpenBoardSnapshot, type BoardSnapshotCache } from "./lib/board-snapshot-cache.js";
 import { createChangedFilesCache, type ChangedFilesCache } from "./lib/changed-files-cache.js";
 import { isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic } from "./lib/fs-race-safe.js";
