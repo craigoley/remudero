@@ -43,7 +43,7 @@ import { formatTail } from "./proofExecutor.js";
 import { playwrightCacheRoot } from "./worker-home.js";
 import { makeTempDir } from "./tmp.js";
 import { createProofCache, ProofCacheUnavailableError, type ProofCache, type ProofCacheRelease } from "./proof-cache.js";
-import { acquireProofCpuAdmission, defaultTestSlots, lowPriorityCommand, PROOF_CPU_ADMISSION_WAIT_STEP, readHostLoad, testRunArgv, testRunConcurrency, type BinaryProbe, type HostLoad, type ProofCpuAdmission } from "./test-slot.js";
+import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPriorityCommand, PROOF_CPU_ADMISSION_WAIT_STEP, readHostLoad, testRunArgv, testRunConcurrency, testSlotExecutionAllowed, type BinaryProbe, type HostLoad, type ProofCpuAdmission, type TestSlotLease } from "./test-slot.js";
 import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
 import { dependencySeedRootChoice, primeRefusalReceipt, SEED_LOCK_RECLAIMED, type DependencyGenerationRefusalReceipt } from "./dependency-seeds.js";
 import { configPath } from "./config.js";
@@ -2667,9 +2667,9 @@ interface PreparedProofChild {
 }
 
 /** One proof child's argv and env, with its throwaway HOME made (`rmd-proof-home-*`) and the cleanup that removes it. */
-function prepareProofChild(command: string, args: readonly string[], cwd: string): PreparedProofChild {
+function prepareProofChild(command: string, args: readonly string[], cwd: string, vitestSlot?: TestSlotLease): PreparedProofChild {
   if (!existsSync(cwd)) throw new ProofCwdMissingError(cwd);
-  const child = proofChildCommand(command, args);
+  const child = proofChildCommand(command, args, undefined, undefined, vitestSlot);
   const home = makeTempDir("proof-home");
   const cleanup = () => rmSync(home, { recursive: true, force: true });
   const env = proofChildEnv(home);
@@ -2727,20 +2727,27 @@ async function startCheckAsync(child: PreparedProofChild, cwd: string): Promise<
   }
 }
 
-/** Production {@link ProofSpawner}: no shell, stdout captured, hard timeout, and a DECLARED env ({@link buildProofEnv})
- *  rather than an implicit inherit of `process.env` (W1-T499), which once let a proof inherit the orchestrator's whole
- *  environment. Exported (W1-T387) so `checkProofCommand` can wrap it for diagnostics, never for the verdict. TRAP:
- *  `NODE_V8_COVERAGE: undefined` closes a side channel the allowlist cannot, Node force-injecting that var regardless. */
-/** A `node --test` proof's child, re-spelled to start niced with an explicit `--test-concurrency` (test-slot.ts); every
- *  other proof (grep, vitest) runs as given. NO HOST-WIDE SLOT, deliberately: a proof is one file (or a narrowed
- *  name-filtered set), the review it gates is what the slot exists to protect, and a proof waiting behind a 40-minute
- *  coverage run would be the starvation, not its cure. Bounded to one slot's share, so it never outruns a slotted run. */
+const VITEST_PROOF_SLOT_LABEL = "review-vitest-proof";
+
+function isVitestProofCommand(command: string, args: readonly string[]): boolean {
+  return (command === "node" || command === process.execPath) && args[1] === "run" &&
+    args[0]?.endsWith(pinnedVitestCli(pathSep)) === true;
+}
+
+/** Node proofs start niced at a load-derived width. The async reviewer supplies its Vitest slot grant. */
 export function proofChildCommand(
   command: string,
   args: readonly string[],
   load: HostLoad = readHostLoad(),
   exists?: BinaryProbe,
+  vitestSlot?: TestSlotLease,
 ): { file: string; args: string[] } {
+  if (vitestSlot !== undefined) {
+    if (!testSlotExecutionAllowed(vitestSlot)) {
+      throw new Error(`Vitest proof test slot refused: ${vitestSlot.note}`);
+    }
+    return { file: command, args: [...args, `--maxWorkers=${vitestSlot.concurrency}`] };
+  }
   if (!args.includes("--test")) return { file: command, args: [...args] };
   const concurrency = testRunConcurrency(load, defaultTestSlots(load.cores));
   return lowPriorityCommand(command, testRunArgv(args, concurrency), exists);
@@ -2751,6 +2758,8 @@ export function proofExecutionSlots(load: HostLoad = readHostLoad()): number {
   return Math.max(1, Math.min(defaultTestSlots(load.cores), testRunConcurrency(load)));
 }
 
+/** Production {@link ProofSpawner}: no shell, stdout captured, hard timeout and a declared env.
+ *  Exported so `checkProofCommand` can wrap it for diagnostics (W1-T387). */
 export const defaultProofSpawner: ProofSpawner = (command, args, cwd, timeoutMs) => {
   const child = prepareProofChild(command, args, cwd);
   try {
@@ -2830,17 +2839,26 @@ export function recordProofCpuWait(step: string, fields: Record<string, unknown>
 /** The async spawner every review proof runs through; `admit` is the host-wide CPU admission (W1-T15002). */
 export function asyncProofSpawnerWith(admit: () => Promise<ProofCpuAdmission>): AsyncProofSpawner {
   return async (command, args, cwd, timeoutMs) => {
-    const admission = await admit();
+    const vitest = isVitestProofCommand(command, args);
+    if (vitest && !existsSync(cwd)) throw new ProofCwdMissingError(cwd);
+    // Wait before taking CPU admission or starting the child's timeout. Test-slot reports queue waits on stderr.
+    const slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL) : undefined;
     try {
-      return await spawnPreparedProofAsync(command, args, cwd, timeoutMs);
+      const admission = await admit();
+      try {
+        return await spawnPreparedProofAsync(command, args, cwd, timeoutMs, slot);
+      } finally {
+        admission.release();
+      }
     } finally {
-      admission.release();
+      slot?.release();
     }
   };
 }
 
-async function spawnPreparedProofAsync(command: string, args: readonly string[], cwd: string, timeoutMs: number): Promise<string> {
-  const child = prepareProofChild(command, args, cwd);
+async function spawnPreparedProofAsync(command: string, args: readonly string[], cwd: string, timeoutMs: number,
+  vitestSlot?: TestSlotLease): Promise<string> {
+  const child = prepareProofChild(command, args, cwd, vitestSlot);
   try {
     if (child.startCheck) await startCheckAsync(child, cwd);
     return await execFileAsync(child.file, child.args, {

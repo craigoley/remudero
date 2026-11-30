@@ -47,6 +47,8 @@ export interface IdleLaneSample {
   dispatchable: number;
   /** The named cause the daemon observed this tick, when it observed one. */
   cause?: IdleLaneCause;
+  /** An open freshness drain holds every unused slot, even before the queue has been read. */
+  freshnessDrain?: boolean;
   /** True when candidate selection ran this tick and returned nothing — the `selection_empty` cause. */
   selectionRan?: boolean;
   /**
@@ -141,6 +143,7 @@ export function idleSlotsOf(sample: IdleLaneSample): number {
  */
 export function idleLaneCauseOf(sample: IdleLaneSample): IdleLaneCause | null {
   if (idleSlotsOf(sample) <= 0) return null;
+  if (sample.freshnessDrain) return "freshness_drain";
   if (sample.dispatchable <= 0) return null;
   if (sample.cause !== undefined) return sample.cause;
   return sample.selectionRan === true ? "selection_empty" : "unknown";
@@ -199,6 +202,64 @@ export interface IdleLaneLastRecord {
   idleSlots: number;
   capacity: number | null;
   dispatchable: number;
+  checkpoint?: true;
+  /** A checkpoint whose cause was an idle verdict (a freshness drain with an unread queue included). */
+  held?: true;
+  /** The window the checkpoint's process had charged but no summary has written yet. */
+  openWindow?: IdleLaneOpenWindow;
+}
+
+/** W1-T11139: the charged, unsummarized window a checkpoint carries, so a kill cannot lose it. */
+export interface IdleLaneOpenWindow {
+  windowStartMs: number;
+  idleMsByCause: Record<IdleLaneCause, number>;
+  slotMsByCause: Record<IdleLaneCause, number>;
+  holds: Partial<Record<IdleLaneCause, IdleLaneHold>>;
+  capacity: number | null;
+}
+
+const nonZero = (ms: Record<IdleLaneCause, number>) => Object.fromEntries(IDLE_LANE_CAUSES.filter((c) => ms[c] > 0).map((c) => [c, ms[c]]));
+
+/** The `open_window` field of a checkpoint row: the account's window so far, non-zero causes only. */
+export function idleLaneOpenWindowRow(account: IdleLaneAccount): Record<string, unknown> {
+  return { window_start_ms: account.windowStartMs, idle_ms_by_cause: nonZero(account.idleMsByCause),
+    slot_ms_by_cause: nonZero(account.slotMsByCause), holds: account.holds, capacity: account.capacity };
+}
+
+/** The fields of a checkpoint row written outside a state change (the boot that recovered a charge). */
+export function idleLaneCheckpointRow(account: IdleLaneAccount, atMs: number): Record<string, unknown> {
+  const { cause, idleSlots, capacity, dispatchable, hold } = account.state;
+  return { at_ms: atMs, checkpoint: true, cause, idle_slots: idleSlots, capacity: capacity ?? account.capacity,
+    dispatchable, hold, open_window: idleLaneOpenWindowRow(account) };
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const isCause = (k: string): k is IdleLaneCause => (IDLE_LANE_CAUSES as readonly string[]).includes(k);
+
+/** A whole-shape read of `open_window`: one unknown cause, negative or non-finite figure voids it all. */
+function msByCauseOf(raw: unknown): Record<IdleLaneCause, number> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const ms = zeroed();
+  for (const [k, v] of Object.entries(raw)) {
+    if (!isCause(k) || typeof v !== "number" || !Number.isFinite(v) || v < 0) return undefined;
+    ms[k] = v;
+  }
+  return ms;
+}
+
+function openWindowOf(raw: unknown, atMs: number): IdleLaneOpenWindow | undefined {
+  if (!isRecord(raw)) return undefined;
+  const start = raw.window_start_ms;
+  const idle = msByCauseOf(raw.idle_ms_by_cause);
+  const slot = msByCauseOf(raw.slot_ms_by_cause);
+  const holds = raw.holds ?? {};
+  const capacity = typeof raw.capacity === "number" && Number.isFinite(raw.capacity) ? raw.capacity
+    : raw.capacity === null || raw.capacity === undefined ? null : undefined;
+  if (typeof start !== "number" || !Number.isFinite(start) || start > atMs || !idle || !slot) return undefined;
+  if (!isRecord(holds) || Object.entries(holds).some(([k, v]) => !isCause(k) || !isRecord(v))) return undefined;
+  if (capacity === undefined) return undefined;
+  return { windowStartMs: start, idleMsByCause: idle, slotMsByCause: slot,
+    holds: holds as Partial<Record<IdleLaneCause, IdleLaneHold>>, capacity };
 }
 
 /** One ledger line as a row, or the reason it is not one — the reason is carried, never dropped. */
@@ -208,15 +269,17 @@ function parseLedgerLine(line: string): { row: Record<string, unknown> } | { err
 }
 
 /**
- * The newest `lane.idle_changed` state, anchored at the later of its timestamp and the last summary's end.
- * A change's `at_ms` falls back to its `ts`; a summary needs a finite `window_end_ms`. Unplaced rows are skipped.
+ * The newest `lane.idle_changed` or `lane.idle_checkpoint` (the daemon's boot write of a recovered charge) state,
+ * anchored at the later of its timestamp and the last summary's end. A change's `at_ms` falls back to its `ts`.
+ * A checkpoint's `open_window` is kept only when no summary ends at or after it. The newest record is chosen by
+ * its own time, not its position, so a read that joins rotated archives to the live file in any order agrees.
  */
 export function lastIdleLaneRecord(lines: readonly string[]): IdleLaneLastRecord | undefined {
   let last: IdleLaneLastRecord | undefined;
   let summaryEndMs = -Infinity;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]!;
-    if (!line.includes("lane.idle_changed") && !line.includes("lane.idle_summary")) continue;
+  for (const line of lines) {
+    if (!line.includes("lane.idle_changed") && !line.includes("lane.idle_checkpoint") &&
+        !line.includes("lane.idle_summary")) continue;
     const parsed = parseLedgerLine(line);
     if ("error" in parsed) continue; // a torn line is not a record
     const row = parsed.row;
@@ -226,27 +289,49 @@ export function lastIdleLaneRecord(lines: readonly string[]): IdleLaneLastRecord
       }
       continue;
     }
-    if (row.step !== "lane.idle_changed" || last !== undefined) continue;
+    if (row.step !== "lane.idle_changed" && row.step !== "lane.idle_checkpoint") continue;
     const atMs = typeof row.at_ms === "number" ? row.at_ms : typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
-    if (!Number.isFinite(atMs) || typeof row.idle_slots !== "number") continue;
+    // A later line at the same instant is the later state; an older record never displaces a newer one.
+    if (!Number.isFinite(atMs) || typeof row.idle_slots !== "number" || (last !== undefined && atMs < last.atMs)) continue;
+    const checkpoint = row.checkpoint === true;
+    const openWindow = checkpoint ? openWindowOf(row.open_window, atMs) : undefined;
     last = {
       atMs,
       idleSlots: row.idle_slots,
       capacity: typeof row.capacity === "number" ? row.capacity : null,
       dispatchable: typeof row.dispatchable === "number" ? row.dispatchable : 0,
+      ...(checkpoint ? { checkpoint: true } : {}),
+      ...(checkpoint && typeof row.cause === "string" && isCause(row.cause) ? { held: true } : {}),
+      ...(openWindow ? { openWindow } : {}),
     };
   }
-  return last === undefined ? undefined : { ...last, atMs: Math.max(last.atMs, summaryEndMs) };
+  if (last === undefined) return undefined;
+  // A summary ending at or after the checkpoint already wrote its window; carrying it again would double-charge.
+  const { openWindow, ...rest } = last;
+  return { ...rest, atMs: Math.max(last.atMs, summaryEndMs), ...(openWindow && summaryEndMs < last.atMs ? { openWindow } : {}) };
 }
 
 /**
- * W1-T8235: charge the gap across a daemon restart. The previous process's last idle record holds until this
- * process's first sample, and that interval is `restart` at the slots the record left empty. A record that left
- * no slot idle charges nothing. Call it on a fresh account before its first sample.
+ * Charge a checkpoint through the new boot, on top of the window it carried. Older records retain their
+ * first-sample boundary. Call this on a fresh account before its first sample.
  */
-export function chargeRestartGap(account: IdleLaneAccount, last: IdleLaneLastRecord | undefined): IdleLaneAccount {
-  if (last === undefined || last.idleSlots <= 0 || last.dispatchable <= 0) return account;
-  return { ...account, lastAtMs: last.atMs, holding: "restart", holdingSlots: last.idleSlots };
+export function chargeRestartGap(account: IdleLaneAccount, last: IdleLaneLastRecord | undefined, bootMs = account.windowStartMs): IdleLaneAccount {
+  if (last === undefined) return account;
+  const carried = last.openWindow;
+  const base = carried === undefined ? account : { ...account, windowStartMs: Math.min(carried.windowStartMs, account.windowStartMs),
+    idleMsByCause: { ...carried.idleMsByCause }, slotMsByCause: { ...carried.slotMsByCause }, holds: { ...carried.holds },
+    capacity: carried.capacity ?? account.capacity };
+  if (last.idleSlots <= 0 || (last.dispatchable <= 0 && !last.held)) return base;
+  if (last.checkpoint) {
+    const gapMs = Math.max(0, bootMs - last.atMs);
+    return { ...base, windowStartMs: carried?.windowStartMs ?? bootMs - gapMs, lastAtMs: bootMs,
+      capacity: last.capacity ?? base.capacity, holding: "restart", holdingSlots: last.idleSlots,
+      state: { cause: "restart", idleSlots: last.idleSlots, capacity: last.capacity,
+        dispatchable: last.dispatchable, hold: null },
+      idleMsByCause: { ...base.idleMsByCause, restart: base.idleMsByCause.restart + gapMs },
+      slotMsByCause: { ...base.slotMsByCause, restart: base.slotMsByCause.restart + gapMs * last.idleSlots } };
+  }
+  return { ...base, lastAtMs: last.atMs, holding: "restart", holdingSlots: last.idleSlots };
 }
 
 /** The row the daemon writes as `lane.idle_summary`: whole-window minutes per cause, largest cause named. */
