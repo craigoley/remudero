@@ -539,8 +539,9 @@ export interface ReservedTreeEvidence {
   complete?: boolean;
   reservation?: TestSlotReservationIdentity;
   /** W1-T14253: this ONE scan was complete and quiescent: no process started since the owner carried its marker and
-   *  none was unreadable. A fact about one scan, never an end on its own ({@link quiescentScanEvidence}). */
-  quiescentScan?: { scanned: number };
+   *  none was unreadable. emptyScope identifies a pinned dedicated scope whose recursive task count was zero.
+   *  This describes one scan only ({@link quiescentScanEvidence}). */
+  quiescentScan?: { scanned: number; emptyScope?: string };
   /** W1-T14253: the kept first quiescent scan a `proc-scan-quiescent` release still waits on. */
   firstScanAt?: string;
   /** W1-T14253: how many complete scans, and how far apart, a `proc-scan-quiescent` release rests on. */
@@ -571,7 +572,12 @@ export function quiescentScanPath(slotPath: string): string {
   return `${slotPath}.quiescent-scan.json`;
 }
 
-interface QuiescentScanRecord { reservation: TestSlotReservationIdentity; firstScanAt: string; scanned: number }
+interface QuiescentScanRecord {
+  reservation: TestSlotReservationIdentity;
+  firstScanAt: string;
+  scanned: number;
+  emptyScope?: string;
+}
 
 /** The kept first scan, read only from a regular file this uid owns, never through a link. Anything else, or a body that
  *  does not parse, is no kept scan: the poll then keeps a new first scan, so a bad record only delays a release. */
@@ -616,7 +622,8 @@ function clearQuiescentScan(path: string): void {
  * interval, or by the default poll interval after a withdrawn heartbeat becomes stale. The first scan is kept
  * beside the slot record ({@link quiescentScanPath}), keyed by the
  * exact reservation identity, and any scan that is not quiescent voids it. The owner pid, boot, namespace and uid
- * checks stay with the callers. INVARIANT scope-evidence-unchanged: a recorded dedicated scope never takes this class.
+ * checks stay with the callers. A recorded dedicated scope still requires scope evidence: after withdrawal,
+ * both scans must also establish that the exact scope and its descendants contain no tasks.
  */
 function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence: ReservedTreeEvidence, clock: Clock,
   isPidAlive: (pid: number) => boolean): ReservedTreeEvidence {
@@ -624,7 +631,10 @@ function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence:
   const nowMs = clock.now();
   const identity = testSlotReservationIdentity(held);
   const cadence = held.heartbeatIntervalMs ?? withdrawnScanSpacing(held, nowMs, isPidAlive);
-  if (evidence.state !== "unknown" || evidence.quiescentScan === undefined || held.cgroupScope?.dedicated === true ||
+  const scan = evidence.quiescentScan;
+  const scoped = held.cgroupScope?.dedicated === true;
+  if (evidence.state !== "unknown" || scan === undefined ||
+      (scoped && (held.heartbeatIntervalMs !== undefined || scan.emptyScope === undefined)) ||
       identity === undefined || cadence === undefined || !Number.isSafeInteger(cadence) || cadence < 1) {
     clearQuiescentScan(keptPath);
     return evidence;
@@ -636,29 +646,30 @@ function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence:
   const interval = held.heartbeatIntervalMs === undefined ? "poll interval" : "recorded heartbeat";
   const pending = (firstScanAt: string): ReservedTreeEvidence => ({ ...evidence, firstScanAt,
     reason: `first quiescent scan at ${firstScanAt}; a second complete scan one ${interval} (${cadence}ms) later releases` });
-  if (sameReservation && firstAt >= Date.parse(held.heartbeatAt) && firstAt <= nowMs) {
+  if (sameReservation && kept.emptyScope === scan.emptyScope && firstAt >= Date.parse(held.heartbeatAt) && firstAt <= nowMs) {
     const spacingMs = nowMs - firstAt;
     if (spacingMs < cadence) return pending(kept.firstScanAt);
-    return { state: "ended", complete: true, coverage: "proc-scan-quiescent", reservation: identity, scans: 2, spacingMs,
+    return { state: "ended", complete: true, coverage: scoped ? "proc-scan-quiescent-scope" : "proc-scan-quiescent",
+      reservation: identity, scans: 2, spacingMs,
       reason: `two complete scans ${spacingMs}ms apart, at least one ${interval} (${cadence}ms), found no process ` +
-        `carrying the reservation marker and none unreadable (${kept.scanned} then ${evidence.quiescentScan.scanned} scanned)` };
+        `carrying the reservation marker and none unreadable (${kept.scanned} then ${scan.scanned} scanned)` +
+        (scoped ? "; the pinned scope and its descendants had no tasks on either scan" : "") };
   }
   const firstScanAt = clock.iso();
-  if (!keepQuiescentScan(keptPath, { reservation: identity, firstScanAt, scanned: evidence.quiescentScan.scanned })) {
+  if (!keepQuiescentScan(keptPath, { reservation: identity, firstScanAt, scanned: scan.scanned, emptyScope: scan.emptyScope })) {
     return { ...evidence, reason: `${evidence.reason}; the first quiescent scan could not be kept beside the slot record, so none can release it` };
   }
   return pending(firstScanAt);
 }
 
 /** W1-T15110: the default poll interval separates quiet scans after a withdrawn beat goes stale. */
-export const TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS = TEST_SLOT_POLL_MS;
 function withdrawnScanSpacing(held: TestSlotHolder, nowMs: number, isPidAlive: (pid: number) => boolean): number | undefined {
   if (held.workIdentity !== "reservation-marker-v1") return undefined;
   const heartbeat = held.withdrawnHeartbeatIntervalMs ?? TEST_SLOT_HEARTBEAT_MS;
   if (!Number.isSafeInteger(heartbeat) || heartbeat < 1 ||
       !(nowMs - Date.parse(held.heartbeatAt) > TEST_SLOT_SILENT_BEATS * heartbeat)) return undefined;
   // PID reuse can satisfy the general stale-holder predicate. This fallback still requires a dead recorded PID.
-  return isPidAlive(held.pid) ? undefined : TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS;
+  return isPidAlive(held.pid) ? undefined : TEST_SLOT_POLL_MS;
 }
 
 /** Seams for {@link probeReservedTree}; every field defaults to this host. */
@@ -915,6 +926,27 @@ function probeCgroupScope(held: TestSlotHolder, ownerStart: number, read: (path:
   return { state: "ended", complete: true, coverage: "cgroup-scope", reason, reservation: testSlotReservationIdentity(held) };
 }
 
+/** If cgroup.events is unavailable, pids.current can still count the full pinned scope, including descendant cgroups. */
+function scanWithdrawnScope(held: TestSlotHolder, host: ReservedTreeProbeHost,
+  readCgroup: (path: string) => string): { state: "live" } | { state: "empty"; identity: string } | undefined {
+  const scope = held.cgroupScope;
+  if (!scope?.dedicated || held.heartbeatIntervalMs !== undefined || held.workIdentity !== "reservation-marker-v1" ||
+      !dedicatedScopePath(scope.path) || loginSessionScopePath(scope.path) ||
+      !Number.isSafeInteger(scope.dev) || !Number.isSafeInteger(scope.ino) ||
+      !scope.cgroupNs || scope.cgroupNs !== (host.cgroupNamespace ?? readCgroupNamespace())) return undefined;
+  try {
+    return withCgroupDirectory(scope.path, host, (pinnedPath, identity) => {
+      if (identity.dev !== scope.dev || identity.ino !== scope.ino) return undefined;
+      const count = readCgroup(pinnedPath + "/pids.current").trim();
+      if (count === "0") return { state: "empty", identity: JSON.stringify([scope.path, scope.cgroupNs, scope.dev, scope.ino]) };
+      if (/^[1-9][0-9]*$/.test(count)) return { state: "live" };
+      return undefined;
+    });
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Exact-tree evidence for one reservation (W1-T9928). The tree is the recorded owner (pid + kernel start)
  * plus every process carrying this reservation's parent claim, which reparented and detached descendants
@@ -937,7 +969,8 @@ export function probeReservedTree(held: TestSlotHolder, host: ReservedTreeProbeH
   const ownerStart = Number(held.processStart!.slice("proc:".length));
   if (!Number.isSafeInteger(ownerStart) || ownerStart < 1) return unknown("invalid kernel process start");
   const read = host.read ?? ((path: string) => readFileSync(path, "utf8"));
-  const scopeEvidence = probeCgroupScope(held, ownerStart, read, host.readCgroup ?? read);
+  const readCgroup = host.readCgroup ?? read;
+  const scopeEvidence = probeCgroupScope(held, ownerStart, read, readCgroup);
   if (scopeEvidence && scopeEvidence.state !== "unknown") return scopeEvidence;
   let pids: string[];
   try { pids = (host.list ?? (() => readdirSync("/proc")))().filter(name => /^[0-9]+$/.test(name)); }
@@ -986,8 +1019,10 @@ export function probeReservedTree(held: TestSlotHolder, host: ReservedTreeProbeH
     scanned += 1;
   }
   if (unreadable.length > 0) return unknown(`incomplete: ${unreadable.length} process(es) started since the owner could not be read (pid ${unreadable.slice(0, 5).join(",")})`, "proc-environ (incomplete)");
-  return { ...unknown(`none of ${scanned} process(es) carries the marker; marker absence does not prove complete process-tree quiescence`, "proc-environ (incomplete)"),
-    quiescentScan: { scanned } };
+  const fallbackScope = scopeEvidence ? scanWithdrawnScope(held, host, readCgroup) : undefined;
+  if (fallbackScope?.state === "live") return { state: "live", coverage: "cgroup-identity", reason: "pinned scope pids.current reports tasks" };
+  const quiet = unknown(`none of ${scanned} process(es) carries the marker; marker absence does not prove complete process-tree quiescence`, "proc-environ (incomplete)");
+  return { ...quiet, quiescentScan: fallbackScope?.state === "empty" ? { scanned, emptyScope: fallbackScope.identity } : { scanned } };
 }
 
 /** What a beating process needs to rewrite exactly one reservation; the lease's own identity, never a new one. */
