@@ -20918,7 +20918,8 @@ function priorActionsFromLedger(
             reviewPendingProofHolds.delete(key);
             if (line.state === "failure") reviewDeliveredFailureAt.set(key, postedAt);
             else reviewDeliveredFailureAt.delete(key);
-          } else if (line.state === "pending" && (line.decision_verdict as ReviewVerdict | undefined)?.cannotEvaluate === true) {
+          } else if (line.state === "pending" && !reviewDelivered.has(key) &&
+              (line.decision_verdict as ReviewVerdict | undefined)?.cannotEvaluate === true) {
             reviewPendingProofHolds.add(key);
           }
         } else if (isPostReviewDiffCeilingRefusal(line.reason)) {
