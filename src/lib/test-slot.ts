@@ -928,9 +928,10 @@ function probeCgroupScope(held: TestSlotHolder, ownerStart: number, read: (path:
 
 /** If cgroup.events is unavailable, pids.current can still count the full pinned scope, including descendant cgroups. */
 function scanWithdrawnScope(held: TestSlotHolder, host: ReservedTreeProbeHost,
-  readCgroup: (path: string) => string): { state: "live" } | { state: "empty"; identity: string } | undefined {
+  readCgroup: (path: string) => string): { state: "live" } | { state: "empty"; identity: string } |
+  { state: "unreadable"; reason: string } | undefined {
   const scope = held.cgroupScope;
-  if (!scope?.dedicated || held.heartbeatIntervalMs !== undefined || held.workIdentity !== "reservation-marker-v1" ||
+  if (scope?.dedicated !== true || held.heartbeatIntervalMs !== undefined || held.workIdentity !== "reservation-marker-v1" ||
       !dedicatedScopePath(scope.path) || loginSessionScopePath(scope.path) ||
       !Number.isSafeInteger(scope.dev) || !Number.isSafeInteger(scope.ino) ||
       !scope.cgroupNs || scope.cgroupNs !== (host.cgroupNamespace ?? readCgroupNamespace())) return undefined;
@@ -942,8 +943,8 @@ function scanWithdrawnScope(held: TestSlotHolder, host: ReservedTreeProbeHost,
       if (/^[1-9][0-9]*$/.test(count)) return { state: "live" };
       return undefined;
     });
-  } catch {
-    return undefined;
+  } catch (error) {
+    return { state: "unreadable", reason: `pinned scope task count unreadable: ${String(error)}` };
   }
 }
 
@@ -1021,7 +1022,8 @@ export function probeReservedTree(held: TestSlotHolder, host: ReservedTreeProbeH
   if (unreadable.length > 0) return unknown(`incomplete: ${unreadable.length} process(es) started since the owner could not be read (pid ${unreadable.slice(0, 5).join(",")})`, "proc-environ (incomplete)");
   const fallbackScope = scopeEvidence ? scanWithdrawnScope(held, host, readCgroup) : undefined;
   if (fallbackScope?.state === "live") return { state: "live", coverage: "cgroup-identity", reason: "pinned scope pids.current reports tasks" };
-  const quiet = unknown(`none of ${scanned} process(es) carries the marker; marker absence does not prove complete process-tree quiescence`, "proc-environ (incomplete)");
+  const markerReason = `none of ${scanned} process(es) carries the marker; marker absence does not prove complete process-tree quiescence`;
+  const quiet = unknown(fallbackScope?.state === "unreadable" ? `${markerReason}; ${fallbackScope.reason}` : markerReason, "proc-environ (incomplete)");
   return { ...quiet, quiescentScan: fallbackScope?.state === "empty" ? { scanned, emptyScope: fallbackScope.identity } : { scanned } };
 }
 
