@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -8,7 +8,9 @@ import * as daemon from "#src/lib/daemon.js";
 import * as starvation from "#src/lib/dispatch-starvation.js";
 import type { DispatchValueContext } from "#src/lib/dispatch-value.js";
 import { runnableCandidates } from "#src/lib/drain.js";
-import { rotateLedger } from "#src/lib/ledger.js";
+import { fixedClock } from "#src/lib/clock.js";
+import { appendLedger, MAX_RETAINED_LINES_PER_STEP, rotateLedger } from "#src/lib/ledger.js";
+import { readReleaseLedgerLines } from "#src/lib/operator-release.js";
 import type { Plan, Task } from "#src/lib/plan.js";
 import { assertLintClean } from "#src/lib/task-linter.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -79,12 +81,12 @@ function pickFixture() {
 }
 
 async function runPick(plan: Plan, context: DispatchValueContext, bootLines: readonly string[] = [],
-  readRestartHistory?: () => readonly string[]) {
+  readRestartHistory?: () => readonly string[], pickLedger?: string, nowMs = NOW) {
   const started: string[] = [];
   const rows: Array<Record<string, unknown>> = [];
   await daemon.runDaemon(plan, {
     ...hostIndependentDaemonDeps(),
-    now: () => new Date(NOW),
+    now: () => new Date(nowMs),
     buildDispatchValueContext: () => context,
     readLedgerLines: () => bootLines,
     ...(readRestartHistory ? { readRestartHistory } : {}),
@@ -94,7 +96,13 @@ async function runPick(plan: Plan, context: DispatchValueContext, bootLines: rea
       return { taskId: id, runId: id, merged: true, verdict: "merged", costUsd: 0 };
     },
     sleep: async () => {},
-    log: (step, payload) => rows.push({ ts: new Date(NOW).toISOString(), step, ...payload }),
+    log: (step, payload) => {
+      rows.push({ ts: new Date(nowMs).toISOString(), step, ...payload });
+      if (pickLedger && step === "dispatch.pick_scored") {
+        appendLedger(pickLedger, { run_id: "first-daemon", task_id: "DAEMON", step, lane: "daemon", ...payload },
+          { clock: fixedClock(nowMs) });
+      }
+    },
   }, { laneCount: 2, max: 2 });
   return {
     started,
@@ -120,23 +128,28 @@ test("W1-T15198 criterion 4: a boot restores the bound from the waits the pick a
 const restartedStarved = (run: Awaited<ReturnType<typeof runPick>>) =>
   run.starved.map(row => [row.task, row.bound_ms, row.basis, row.samples]);
 
-test("W1-T15198 criterion 4: a boot after a ledger rotation keeps the bound from the archived picks", async t => {
+test("W1-T15198 criterion 4: a restart after rotation and a quiet week restores the last measured pick", async t => {
   const { plan, context } = pickFixture();
-  const cold = await runPick(plan, context);
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}starved-wait-rotation-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const live = join(dir, "ledger.ndjson");
   const noise = Array.from({ length: 300 }, (_, i) =>
     JSON.stringify({ ts: new Date(NOW - 2 * HOUR).toISOString(), step: "ci.polling", detail: `noise-${i}-${"x".repeat(70)}` }));
-  writeFileSync(live, [...noise, ...cold.picks.map(row => JSON.stringify(row))].join("\n") + "\n");
-  assert.equal(rotateLedger(live, { ceilingBytes: 8000, smoothingWindowMs: 0, now: () => new Date(NOW + 1000) }).rotated, true);
-  const liveLines = readFileSync(live, "utf8").split("\n").filter(Boolean);
-  assert.deepEqual(daemon.dispatchPickWaits(liveLines, daemon.SWEEP_BOUND_WINDOW), [], "the rotation archived every pick row");
+  writeFileSync(live, noise.join("\n") + "\n");
 
-  const liveOnly = await runPick(plan, context, liveLines);
-  assert.deepEqual(liveOnly.starved, [], "the live file alone has no wait to learn from");
-  const rotated = await runPick(plan, context, liveLines, () => daemon.readRestartHistoryLines(dir, NOW + 2000));
-  assert.deepEqual(restartedStarved(rotated), [["W1-T8003", 12 * HOUR, "settled_max_fallback", 1]]);
+  const cold = await runPick(plan, context, [], undefined, live);
+  assert.deepEqual(cold.picks.map(row => row.ready_wait_ms), [4 * HOUR, undefined]);
+  assert.deepEqual(cold.starved, []);
+  const undatedPicks = Array.from({ length: MAX_RETAINED_LINES_PER_STEP }, (_, i) =>
+    JSON.stringify({ ts: new Date(NOW + i + 1).toISOString(), step: "dispatch.pick_scored", task: `undated-${i}` }));
+  appendFileSync(live, undatedPicks.join("\n") + "\n");
+  assert.equal(rotateLedger(live, { ceilingBytes: 8000, smoothingWindowMs: 0, now: () => new Date(NOW + 1000) }).rotated, true);
+
+  const restartAt = NOW + daemon.RESTART_HISTORY_WINDOW_MS + HOUR;
+  const history = daemon.readRestartHistoryLines(dir, restartAt);
+  assert.deepEqual(daemon.dispatchPickWaits(history, daemon.SWEEP_BOUND_WINDOW), []);
+  const restarted = await runPick(plan, context, readReleaseLedgerLines(live), () => history, undefined, restartAt);
+  assert.deepEqual(restartedStarved(restarted), [["W1-T8003", 12 * HOUR, "settled_max_fallback", 1]]);
 });
 
 test("W1-T15198 criterion 4: a pick both boot reads hold counts once, and an unreadable union keeps the live seed", async () => {

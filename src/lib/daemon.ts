@@ -198,7 +198,7 @@ import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUni
 import { CONFLICT_GARDEN_ACT, CONFLICT_GARDEN_TIERS, CONFLICT_GARDEN_VERIFIED,
   conflictGardenGovernorVerdict, type ConflictGardenTier } from "./conflict-gardener-governor.js";
 import { conflictGardenPass } from "./garden-registry.js";
-import { queueDispatchRunStarts } from "./ledger.js";
+import { DISPATCH_PICK_SCORED_STEP, isDispatchPickWait, queueDispatchRunStarts } from "./ledger.js";
 import { reportRetirableWorktrees, type WorktreeRetireOptions } from "./worktree-retire.js";
 import { createGateObservationState, observeGate } from "./gate-observations.js";
 import { getHeapStatistics } from "node:v8";
@@ -377,8 +377,6 @@ export function starvationWaitBound(waits: readonly number[]): LearnedSweepBound
   return waits.length === 0 ? undefined : learnedSweepBound({ fallbackMs: 0, settledMs: [...waits] });
 }
 
-const DISPATCH_PICK_SCORED_STEP = "dispatch.pick_scored";
-
 /** Boot seed in ledger timestamp order, including zero waits from tasks picked as soon as they were ready. One pick
  *  (ts, task, site, wait) counts once, so the live file and the rotation union may both be passed. */
 export function dispatchPickWaits(lines: readonly string[], window: number): number[] {
@@ -391,7 +389,7 @@ export function dispatchPickWaits(lines: readonly string[], window: number): num
     if (row?.step !== DISPATCH_PICK_SCORED_STEP || typeof row.ts !== "string") continue;
     const at = Date.parse(row.ts);
     const ms = row.ready_wait_ms;
-    if (!Number.isFinite(at) || typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) continue;
+    if (!Number.isFinite(at) || !isDispatchPickWait(ms)) continue;
     const key = JSON.stringify([row.ts, row.task, row.site, ms]);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -5510,7 +5508,7 @@ export async function runDaemon(
     for (const task of picked) {
       const readySince = readySinceById.get(task.id);
       const wait = readySince === undefined ? NaN : nowMs - readySince;
-      const readyWaitMs = Number.isFinite(wait) && wait >= 0 ? wait : undefined;
+      const readyWaitMs = isDispatchPickWait(wait) ? wait : undefined;
       log(DISPATCH_PICK_SCORED_STEP, dispatchPickPayload(task, site, eligible, context, picked, occupied,
         deps.observedByTask ?? NO_OBSERVED_SCOPE, readyWaitMs));
       if (readyWaitMs !== undefined) pickWaits.push(readyWaitMs);
