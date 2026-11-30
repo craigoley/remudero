@@ -60,6 +60,7 @@ import type { MainRepairLane, MainRepairRevertOutcome, MainRepairRevertRequest }
 import { upperNormalQuantile, wilsonInterval } from "./model-drift.js";
 import { parseOwnerRepoFromRemoteUrl } from "./onboard/inventory.js";
 import { openPrsRestArgs, type RestPullRow } from "./open-prs-rest.js";
+import { NO_CRITERIA_REVIEWER_OUTCOME } from "./required-semantic-review.js";
 import { REVIEWER_IDENTITY_ENV } from "./review.js";
 import { DOWNGRADE_UNCLASSIFIED } from "./review-outcome-class.js";
 import { reviewPathSpans, topLevelUnits } from "./self-sync.js";
@@ -1363,17 +1364,61 @@ function reviewDeclarationUnits(source: string, roots: ReadonlySet<string>) {
   return [...selected];
 }
 
+function semanticPolicyEmitterSpans(source: string, signature: readonly string[]): ReviewSourceSpan[] {
+  const lines = stripComments(source, { keepLines: true }).split("\n");
+  const constants = new Map(lines.flatMap((line, index) => {
+    const constant = /^(?:export\s+)?const\s+(\w+)\s*=\s*["']([\w-]+)["'];/.exec(line);
+    return constant === null ? [] : [[constant[1], { value: constant[2], start: index + 1, end: index + 1 }] as const];
+  }));
+  const spans: ReviewSourceSpan[] = [];
+  for (const unit of topLevelUnits(source) ?? []) {
+    if (unit.imports) continue;
+    const body = lines.slice(unit.start - 1, unit.end);
+    const code = body.join("\n");
+    const refusal = reviewSignatureSpans(code, signature);
+    if (refusal.length === 0) continue;
+    const end = refusal.at(-1)!.end;
+    // Include earlier input preparation and gates. A branch that returns only for a
+    // different outcome cannot affect the requested interpolated refusal.
+    const template = code.match(/\breturn\s+`([\w-]+)\$\{([\w.]+)\}`/);
+    const literals = signature.filter((reason) => emitsReviewSignature(code, [reason], "literal"));
+    const outcomes = new Set(template === null ? [] : signature.filter((reason) => reason.startsWith(template[1]) &&
+      reason.length > template[1].length && !literals.includes(reason)).map((reason) => reason.slice(template[1].length)));
+    // Zero-criteria reviews were split out of the unattempted outcome at the calling site.
+    if (outcomes.has("not_attempted")) outcomes.add(NO_CRITERIA_REVIEWER_OUTCOME);
+    if (template !== null && literals.length > 0) {
+      // The outcome filter before the literal rule leaves one outcome that can reach it.
+      // If the guard is absent or its shape has changed, keep the earlier branches as evidence.
+      const literal = body.findIndex((line) => emitsReviewSignature(line, literals, "literal"));
+      const prior = body.slice(0, literal).join("\n");
+      const gate = [...prior.matchAll(/^  if \(([\w.]+) !== ["']([\w-]+)["']\) return `([\w-]+)\$\{([\w.]+)\}`;$/gm)]
+        .find((match) => match[1] === template[2] && match[4] === template[2]);
+      if (gate === undefined) outcomes.clear();
+      else outcomes.add(gate[2]);
+    }
+    for (const [offset, line] of body.slice(0, end).entries()) {
+      if (line.trim() === "") continue;
+      const bypass = /^\s*if\s*\(\s*([\w.]+)\s*===\s*(?:(\w+)|["']([\w-]+)["'])(?:\s*&&[^|;]*)?\)\s*return\s+undefined;\s*$/.exec(line);
+      if (outcomes.size > 0 && bypass !== null && bypass[1] === template?.[2]) {
+        const constant = constants.get(bypass[2]);
+        const value = bypass[3] ?? constant?.value;
+        if (value !== undefined && !outcomes.has(value)) continue;
+        if (constant !== undefined) spans.push(constant);
+      }
+      const at = unit.start + offset;
+      spans.push({ start: at, end: at });
+    }
+  }
+  return spans;
+}
+
 function directReviewEmitterSpans(path: string, source: string, signature: readonly string[]): ReviewSourceSpan[] {
   if (path === REVIEW_RUN_TASK) return [
     ...runTaskClassifierSpans(source),
     ...runTaskLiteralEmitterSpans(source, signature),
   ];
-  if (path !== REQUIRED_SEMANTIC_POLICY) return reviewSignatureSpans(source, signature, path !== REVIEW_HELPERS);
-  // The dedicated policy routine can prepare inputs or return early before the refusal guard.
-  // Keep the whole emitting declaration and leave other declarations in the module out.
-  const lines = stripComments(source, { keepLines: true }).split("\n");
-  return (topLevelUnits(source) ?? []).filter((unit) => !unit.imports &&
-    emitsReviewSignature(lines.slice(unit.start - 1, unit.end).join("\n"), signature));
+  if (path === REQUIRED_SEMANTIC_POLICY) return semanticPolicyEmitterSpans(source, signature);
+  return reviewSignatureSpans(source, signature, path !== REVIEW_HELPERS);
 }
 
 /** A legacy run-task refusal can be emitted directly from a guard over metadata defaults. Include

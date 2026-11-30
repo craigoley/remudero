@@ -289,6 +289,43 @@ test("W1-T15039 criterion 1 class: a templated spawn refusal follows the reviewe
   assert.equal(offending?.sha, regressed);
 });
 
+test("W1-T15039 criterion 2 class: a zero-criteria bypass only reaches its own outcome", async (t) => {
+  const reason = "required-semantic-spawn_error";
+  const repo = gitRepo({ scope: t });
+  const policy = (bypass: string) => [
+    'export const BYPASS_OUTCOME = "not_attempted_no_criteria";',
+    "export function refusal(input) {",
+    "  if (!input.required) return undefined;",
+    bypass,
+    '  if (input.outcome !== "success") return `required-semantic-${input.outcome}`;',
+    `  if (input.verdicts === undefined) return "${signature}";`,
+    "  return undefined;",
+    "}",
+  ].join("\n");
+  const healthy = commit(repo, "require a semantic outcome (#154)", {
+    [classifier]: [
+      fixtureImport("refusal", "required-semantic-review.js"),
+      "export function classifyReviewOutcome(input) { return { reason: refusal(input) }; }",
+    ].join("\n"),
+    [emitter]: policy(""),
+  });
+  const zeroCriteriaPolicy = policy([
+    "  // The floor handles a PR with nothing to review.",
+    "  if (input.outcome === BYPASS_OUTCOME && input.criteriaCount === 0) return undefined;",
+  ].join("\n"));
+  const zeroCriteria = commit(repo, "bypass only unattempted reviews with no criteria (#155)", {
+    [emitter]: zeroCriteriaPolicy,
+  });
+  const git = async (args: string[]) => repo.git(...args);
+  assert.equal(await findOffendingMerge(git, healthy, zeroCriteria, [reason]), undefined);
+  assert.equal(await findOffendingMerge(git, healthy, zeroCriteria, [signature]), undefined);
+  assert.equal((await findOffendingMerge(git, healthy, zeroCriteria, ["required-semantic-not_attempted"]))?.sha, zeroCriteria);
+  const spawnErrors = commit(repo, "extend the bypass to spawn errors (#156)", {
+    [emitter]: zeroCriteriaPolicy.replace("not_attempted_no_criteria", "spawn_error"),
+  });
+  assert.equal((await findOffendingMerge(git, healthy, spawnErrors, [reason]))?.sha, spawnErrors);
+});
+
 test("W1-T15039 criterion 2 class: referencing the classifier's input type does not make run-task an emitter", async (t) => {
   const reason = "head-task-metadata-unavailable";
   const repo = gitRepo({ scope: t });
