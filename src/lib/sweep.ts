@@ -13,7 +13,7 @@ import { instanceRegistryRuntimePresent, runtimeInstanceRegistryText, runtimeIns
 import { parseInstanceRegistry } from "./instance-registry.js";
 import { selectedInstanceRegistryEnvPath } from "./instance-registry-selection.js";
 import { buildFixProgressInput as buildBaseFixProgressInput, fixRedClass, resolveFixProgress, parseFixProgressVerdict, scopeEscalationStandDown, priorRoundHold, PRIOR_ROUND_HOLD_FIELD,
-  scopeAmendmentsWithoutMergeTime, priorRoundRuling, unfiledScopeGrantAfterRound, type PriorRoundFacts,
+  scopeAmendmentsWithoutMergeTime, priorRoundRuling, unfiledScopeGrantAfterRound, newFindingsRedesignReason, type PriorRoundFacts,
   type FixProgressWitness, type FixProgressHostedProofResult,
   type FixProgressInput, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict,
   sameCriterionStall, nextStallRemedy, stallRemedyRows, failedApproaches, rowPrNumber, type StallRemedy,
@@ -2702,6 +2702,10 @@ export function productionFixProgressJudge(opts: {
       "Consider no-op/refused rounds, repeated diffs and red sets, oscillation, operator answers and parked reasons.",
       "reviewerOnlyFailurePersists > 0 means a worker reported FIXED and the reviewer then failed the same proof with the " +
         "same output: prefer change-approach naming a fresh-sandbox re-review, or escalate quoting persistentReviewerFailures.",
+      "newFindingRounds > 0 means a round's review raised a finding (a review.finding lineage key) that no earlier review of " +
+        "this PR raised, even when its claim and red set look identical; repeatedFindingRounds counts rounds that re-raised " +
+        "only keys already seen. New findings each round mean the design is unsound, not that the fix is close: " +
+        "change-approach should say redesign, which sends the task to the Architect instead of another fix round.",
       "scopeAmendmentsMerged > 0 means a round stopped for a scope amendment that has since MERGED: the paths it lacked " +
         "are now in scope, so that round is progress and the next round can act — prefer continue.",
       "scopeAmendmentsPending > 0 means an amendment PR is still open: that is a wait on it, not a failed round — never escalate for it.",
@@ -25863,6 +25867,8 @@ async function runSweepPinned(
   // W1-T7096: judge every PR whose rounds reached the former ceiling BEFORE dispositions derive, so an
   // escalate verdict takes main's strikes-exhausted route and a continue verdict takes one more round.
   const judgedContinue = new Map<number, FixProgressVerdict>();
+  /** W1-T15384: a cached change-approach whose input had new findings each round: the design hold it routes to. */
+  const judgedRedesign = new Map<number, string>();
   const judgedUnavailable = new Map<number, string>();
   const preflightEscalations = new Map<number, { loop: string; reason: string; inputKey: string; alreadyDelivered: boolean }>();
   // An unwired caller (a fixture) keeps the former bound as an announced stand-in: escalate once the
@@ -25958,6 +25964,8 @@ async function runSweepPinned(
       }
       if (result.verdict === "continue" || result.verdict === "change-approach") {
         judgedContinue.set(pr.prNumber, result);
+        const redesign = newFindingsRedesignReason(result, input.signals);
+        if (redesign !== undefined) judgedRedesign.set(pr.prNumber, redesign);
         next.push({ ...pr, progressContinue: { reason: result.reason } });
       } else {
         judgedUnavailable.set(pr.prNumber, result.reason);
@@ -29933,8 +29941,24 @@ async function runSweepPinned(
               // head carries the amendment, and a new head releases every head-keyed hold with it.
               // PR-13039: the NEEDS_SCOPE and NEEDS_DESIGN holds below await a plan amendment too, so they
               // release the same way; they pass no input key.
+              // W1-T15384: a change-approach on new findings each round is a design hold the redesign gardener reads
+              // (its "fix needs design at this exact head" matcher), never a constraint on another fix round here.
+              const holdForRedesign = (why: string): false => {
+                disposition = "refused-escalate";
+                reason = why;
+                acted = false;
+                spent = false;
+                standDownReason = why;
+                ruleBlockerByIndex.set(prIndex, "escalated");
+                return false;
+              };
               const askProgress = async (): Promise<boolean> => {
-                progressDecision ??= progressParkedReason ? undefined : judgedContinue.get(pr.prNumber);
+                const cached = progressParkedReason ? undefined : judgedContinue.get(pr.prNumber);
+                if (!progressDecision && cached) {
+                  const redesign = judgedRedesign.get(pr.prNumber);
+                  if (redesign !== undefined) return holdForRedesign(redesign);
+                }
+                progressDecision ??= cached;
                 if (progressDecision) return true;
                 const unavailable = judgedUnavailable.get(pr.prNumber);
                 if (unavailable !== undefined) {
@@ -29995,6 +30019,8 @@ async function runSweepPinned(
                   standDownReason = reason;
                   return false;
                 }
+                const redesign = newFindingsRedesignReason(result, input.signals);
+                if (redesign !== undefined) return holdForRedesign(redesign);
                 progressDecision = result;
                 pr.progressContinue = { reason: result.reason };
                 return true;

@@ -325,6 +325,23 @@ export function redesignCandidates(sources: RedesignSources): RedesignCandidate[
   return out.sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
 }
 
+/** W1-T15384: the marker the sweep's design hold carries when every review round found a new issue (fix-progress-judge.ts
+ *  NEW_FINDINGS_REDESIGN_REASON, which this module does not import: that module reaches sweep.ts's dependents). */
+const NEW_FINDINGS_MARKER = "(new findings each round)";
+
+/** W1-T15384: what a hold on new findings each round asks the Architect for: the threat model the rounds never had. */
+const THREAT_MODEL_ASK = [
+  "",
+  "THREAT MODEL REQUIRED: this PR's fix rounds each found a NEW review finding (new findings each round), so the design",
+  "is unsound, not nearly done; another amendment of the same shape buys another round. The amendment must state an",
+  "explicit threat model the next builder builds against, naming each of:",
+  "- the identity key every write of the contested state is keyed on;",
+  "- the single writer allowed to change that state;",
+  "- the lease on the last-read tip, and what a writer does when the tip moved under it;",
+  "- the locked re-read of the state under that lease before any write.",
+  "If the claims cannot hold under such a model, answer GRILL.",
+];
+
 export function redesignPrompt(candidate: RedesignCandidate): string {
   return [
     "You are the plan Architect (MASTER-PLAN §5B). A fix worker could not build this task and stood down, so its PR waits on",
@@ -355,6 +372,7 @@ export function redesignPrompt(candidate: RedesignCandidate): string {
     "",
     "WHY IT IS HELD:",
     ...candidate.evidence.map((e) => `- ${e}`),
+    ...(candidate.evidence.some((e) => e.includes(NEW_FINDINGS_MARKER)) ? THREAT_MODEL_ASK : []),
   ].join("\n");
 }
 

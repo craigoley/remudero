@@ -167,13 +167,37 @@ export interface FixProgressInput {
      *  no-op round; a count that keeps growing is a push path that is broken, not a worker that needs another try. */
     pushFailedRounds?: number;
     /** W1-T10067: how many required checks on the head have not reported. Present only when non-zero. */
-    pendingChecks?: number };
+    pendingChecks?: number;
+    /** W1-T15384: rounds whose pushed head's review raised a `review.finding` lineage key absent from every earlier
+     *  review of the PR. A semantic finding reaches the red set only as `review:<claim>`, so a new race under the same
+     *  claim reads as an identical red set; this is where the two are told apart. Present only when non-zero. */
+    newFindingRounds?: number;
+    /** W1-T15384: rounds whose pushed head's review re-raised only lineage keys an earlier review already raised.
+     *  Present only when non-zero. */
+    repeatedFindingRounds?: number };
   /** The excerpts behind {@link signals.reviewerOnlyFailurePersists}, for the escalation to carry. */
   persistentReviewerFailures?: ReviewerProofFailure[];
   /** W1-T12711: a rerun of this head's failed checks reproduced the same red, so a harness claim is refuted here. */
   harnessRefuted?: true;
   /** W1-T12711: why the judge's previous answer in this pass was refused. Present only on the second ask. */
   reaskReason?: string;
+}
+
+/** W1-T15384: the design-hold reason a change-approach on new findings each round records; the redesign gardener's
+ *  hold matcher reads its "fix needs design at this exact head" opening, and its prompt reads the parenthesis. */
+export const NEW_FINDINGS_REDESIGN_REASON = "fix needs design at this exact head (new findings each round)";
+
+/**
+ * W1-T15384: the design hold a verdict routes to, or undefined. A change-approach on a PR whose review rounds keep
+ * raising lineage keys no earlier round raised says the design is unsound, so another fix round under a constraint is
+ * not the remedy: the redesign Architect is. Any other verdict, or a history whose findings only repeat, returns
+ * undefined and the fix lane dispatches as before. No round count decides it; the judge's verdict does. PURE.
+ */
+export function newFindingsRedesignReason(verdict: { verdict: string; approach?: string; reason?: string },
+  signals: Pick<FixProgressInput["signals"], "newFindingRounds">): string | undefined {
+  if (verdict.verdict !== "change-approach" || !(signals.newFindingRounds && signals.newFindingRounds > 0)) return undefined;
+  return `${NEW_FINDINGS_REDESIGN_REASON} — ${signals.newFindingRounds} round(s) each raised a review finding no earlier ` +
+    `round had; the judge's approach: ${verdict.approach ?? ""} (${verdict.reason ?? ""})`;
 }
 
 export type FixProgressVerdict =
@@ -433,6 +457,8 @@ export function buildFixProgressInput(facts: {
     if (row.step === PR_TERMINAL_STEP && typeof row.state === "string") terminal.set(Number(row.pr_number), row.state);
   }
   let capacity: Record<string, unknown> | undefined;
+  // W1-T15384: each reviewed head's finding lineage keys, and the order heads were first reviewed in.
+  const findingKeys = new Map<string, Set<string>>();
   for (const [index, row] of facts.ledger.entries()) {
     if (row.step === "review.capacity") capacity = row;
     const rowPr = rowPrNumber(row);
@@ -458,6 +484,12 @@ export function buildFixProgressInput(facts: {
       if (refused) round.scopeAmendment = { number, state: "refused" };
       else if (number !== undefined && ["created", "resumed", "branch_update_requested", "scope_amendment"].includes(String(row.outcome ?? row.kind)))
         round.scopeAmendment = { number, state: "pending" };
+    } else if (row.step === "review.finding") {
+      const head = stringValue(row.head_sha), key = stringValue(row.lineage_key);
+      if (head === undefined || key === undefined) continue;
+      const keys = findingKeys.get(head) ?? new Set<string>();
+      keys.add(key);
+      findingKeys.set(head, keys);
     } else if (row.step === "review.posted") {
       const failures = failuresOfReview(row, reviewLoadFromCapacity(capacity, row.ts));
       for (const round of rounds) if (round.completed && round.reviewAfter === undefined) round.reviewAfter = failures;
@@ -525,6 +557,18 @@ export function buildFixProgressInput(facts: {
     signals.reviewerOnlyFailurePersists += 1;
     persistentReviewerFailures.push(...repeated);
   }
+  // W1-T15384: a round's review is the one at the head it pushed; its keys are compared with every head reviewed before.
+  const reviewedHeads = [...findingKeys.keys()];
+  let newFindingRounds = 0, repeatedFindingRounds = 0;
+  for (const round of rounds) {
+    const at = round.pushedHead === undefined || round.pushedHead === round.dispatchedHead ? -1 : reviewedHeads.indexOf(round.pushedHead);
+    if (at < 0) continue;
+    const earlier = new Set(reviewedHeads.slice(0, at).flatMap(head => [...findingKeys.get(head)!]));
+    if ([...findingKeys.get(round.pushedHead!)!].some(key => !earlier.has(key))) newFindingRounds += 1;
+    else repeatedFindingRounds += 1;
+  }
+  if (newFindingRounds > 0) signals.newFindingRounds = newFindingRounds;
+  if (repeatedFindingRounds > 0) signals.repeatedFindingRounds = repeatedFindingRounds;
   // Rounds carry their class at check granularity, so they are compared with the current red at that granularity.
   const checkClass = fixRedClass(currentRed);
   const otherClassRounds = rounds.filter(r => r.redClass !== undefined && r.redClass !== checkClass).length;
