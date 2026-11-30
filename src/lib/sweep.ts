@@ -29277,11 +29277,13 @@ async function runSweepPinned(
       !ledgerLines.some((row) => row.step === "sweep.conflict_regenerated" && row.pr_number === pr.prNumber &&
         row.head_sha === pr.headSha && row.main_sha === mainTipSha));
     const ciHandoff = deps.dryRun ? undefined : pendingFixCiHandoff(await readCiWaitRows(), pr);
-    if (ciHandoff && pr.mergeState !== "dirty" && !stackParentWithdrawal && !pr.planResequenceIneligible &&
+    const settled = (pr.checksState === "green" || pr.checksState === "red") &&
+      (pr.pendingRequiredChecks?.length ?? 0) === 0;
+    // Unsettled heads classified as blocked-ambiguous still need the existing CI recovery or escalation.
+    if (ciHandoff && (settled || disposition !== "blocked-ambiguous") &&
+        pr.mergeState !== "dirty" && !stackParentWithdrawal && !pr.planResequenceIneligible &&
         !pr.taskRetirement && queueMembership !== "queued") {
       acted = false;
-      const settled = (pr.checksState === "green" || pr.checksState === "red") &&
-        (pr.pendingRequiredChecks?.length ?? 0) === 0;
       standDownReason = !settled ? "waiting for CI on the handed-off fix head" : workerAdmissionHoldReason(deps);
       if (settled && standDownReason === undefined && deps.actionable?.("blocked-fixable") === false) {
         standDownReason = deps.standDownReasonFor?.("blocked-fixable") ?? "CI handoff deferred by this pass";

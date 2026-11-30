@@ -189,6 +189,73 @@ test("W1-T15286 criterion 2: a failed rung preflight leaves the handoff for the 
   assert.equal(f.counts().reviews, 1);
 });
 
+test("W1-T15286 criterion 2: a handed-off head can requeue a job pinned by a concluded run", async (t) => {
+  const f = fixture(t);
+  await f.handOff();
+  const pending = f.view(f.pushedHead, "pending");
+  const requeued: unknown[] = [];
+  await f.pass({
+    ...pending,
+    workflowRuns: [{ conclusion: "success", jobs: [{ status: "queued", name: "ci-gate", id: "12345" }] }],
+  }, "stalled", {
+    requeueCheck: (pr, job) => {
+      assert.equal(pr.headSha, f.pushedHead);
+      requeued.push(job);
+      return true;
+    },
+    escalate: () => assert.fail("the first observation should requeue the pinned job"),
+  });
+  assert.deepEqual(requeued, [{ name: "ci-gate", jobId: "12345" }]);
+  assert.equal(f.rows.some(row => row.step === "fix.live_round_resumed"), false);
+  await f.pass({ ...pending, checksState: "green" }, "requeued-and-settled");
+  await f.pass({ ...pending, checksState: "green" }, "requeue-already-resumed");
+  assert.equal(f.rows.filter(row => row.step === "fix.live_round_resumed").length, 1);
+  assert.equal(f.counts().reviews, 1);
+});
+
+test("W1-T15286 criterion 2: missing CI can re-push a handed-off head without resuming the old round", async (t) => {
+  const f = fixture(t);
+  await f.handOff();
+  const now = Date.now();
+  const movedHead = "ab".repeat(20);
+  const repushed: string[] = [];
+  await f.pass({
+    ...f.view(f.pushedHead, "none"),
+    lastActivityAt: new Date(now - 60 * 60_000).toISOString(),
+  }, "absent", {
+    now: () => now,
+    repushAbsent: async (pr) => {
+      repushed.push(pr.headSha);
+      return movedHead;
+    },
+    escalate: () => assert.fail("absent checks should first take the bounded re-push"),
+  });
+  assert.deepEqual(repushed, [f.pushedHead]);
+  await f.pass(f.view(movedHead, "green"), "repushed-head-settled");
+  assert.equal(f.rows.some(row => row.step === "fix.live_round_resumed"), false);
+  assert.equal(f.counts().reviews, 0);
+});
+
+test("W1-T15286 criterion 2: overdue CI can escalate and keep the handoff available", async (t) => {
+  const f = fixture(t);
+  await f.handOff();
+  const now = Date.now();
+  const pending = f.view(f.pushedHead, "pending");
+  const escalated: string[] = [];
+  await f.pass({
+    ...pending,
+    checksPendingSince: new Date(now - 24 * 60 * 60_000).toISOString(),
+  }, "overdue", {
+    now: () => now,
+    escalate: (_pr, reason) => { escalated.push(reason); },
+  });
+  assert.equal(escalated.length, 1);
+  assert.match(escalated[0]!, /stale-pending/);
+  assert.equal(f.rows.some(row => row.step === "fix.live_round_resumed"), false);
+  await f.pass({ ...pending, checksState: "green" }, "overdue-and-settled");
+  assert.equal(f.counts().reviews, 1);
+});
+
 test("a resumed child reports an unstarted round when its checked-out head does not match", async (t) => {
   const f = fixture(t);
   await f.handOff();
