@@ -30,6 +30,9 @@ export interface LearningChainRow {
   findingClassKey?: string | null;
   /** fix.dispatch: the check names its `ci_failures` carried. */
   ciFailureChecks?: readonly string[];
+  /** A class-relevant observation from a COMPLETE ledger read: a fix.dispatch that read CI failures for CI, a
+   *  review.posted/finding for review. Absent for a partial, failed or unprovided read: it can show no exposure. */
+  observedOutcome?: "ci" | "review";
 }
 
 /** A filed task record: only an origin naming a finding class makes it a lesson. */
@@ -68,8 +71,9 @@ export interface LearningChainEntry {
   verdict: LearningChainVerdict;
   evidence: {
     /** Why the verdict is `unmeasurable`, when it is. */
-    reason?: "task-not-merged" | "no-pr-opened-after-merge";
-    /** PRs in the merging repository opened after the merge, excluding the lesson task's own. */
+    reason?: "task-not-merged" | "no-pr-opened-after-merge" | "no-observed-class-exposure";
+    /** PRs in the merging repository opened after the merge, excluding the lesson task's own, that carry an observed
+     *  class-relevant outcome from a complete ledger read (or raised the class). A PR's mere existence is not exposure. */
     exposedPrs: number;
     /** Those of them on which the class recurred, as `owner/repo#n`, ascending. */
     recurredPrs: string[];
@@ -84,8 +88,9 @@ export interface LearningChainReport {
   chains: LearningChainEntry[];
   /** Positive control for the count below: distinct review finding classes the fold saw at all. */
   reviewClassesSeen: number;
-  /** Review finding classes raised on two or more distinct tasks' PRs with no filed lesson of that class. */
-  unlessonedRecurringReviewClasses: number;
+  /** Review finding classes raised on two or more distinct tasks' PRs with no filed lesson of that class; null when no
+   *  shard set was supplied, because "no filed lesson" cannot then be evaluated. */
+  unlessonedRecurringReviewClasses: number | null;
   verdicts: Record<LearningChainVerdict, number>;
 }
 
@@ -117,6 +122,13 @@ export function lessonClassOf(origin: string | undefined): { class: string; kind
 }
 
 const prRef = (repo: string, number: number) => `${repo.toLowerCase()}#${number}`;
+
+/** Whether `pull` opened after `merge` merged, in the merging PR's repository, and is not the lesson task's own PR. */
+function opensAfterMerge(pull: LearningChainPull, merge: LearningChainPull, taskId: string): boolean {
+  if (pull.repo.toLowerCase() !== merge.repo.toLowerCase() || pull.createdAt === null) return false;
+  const opened = Date.parse(pull.createdAt);
+  return Number.isFinite(opened) && opened > Date.parse(merge.mergedAt!) && !pull.trailerTaskIds.includes(taskId);
+}
 
 export function deriveLearningChain(input: LearningChainInput): LearningChainReport {
   // Two sources over one repository hand in its pulls twice; one PR is one exposure.
@@ -158,15 +170,20 @@ export function deriveLearningChain(input: LearningChainInput): LearningChainRep
       chains.push({ ...base, verdict: "unmeasurable", evidence: { reason: "task-not-merged", exposedPrs: 0, recurredPrs: [], ...evidencePrs } });
       continue;
     }
-    const mergedMs = Date.parse(merge.mergedAt!);
-    const exposed = pulls.filter((pull) => pull.repo.toLowerCase() === merge.repo.toLowerCase()
-      && pull.createdAt !== null && Date.parse(pull.createdAt) > mergedMs && !pull.trailerTaskIds.includes(task.id));
+    // Exposure is an OBSERVATION, never a PR's mere existence: a complete ledger read a class-relevant outcome on it,
+    // or the class itself was raised there (a recurrence is evidence even from a partial read).
+    const observed = new Set(input.rows.filter((row) => row.observedOutcome === lesson.kind && row.prNumber !== null)
+      .map((row) => prRef(row.repo, row.prNumber!)));
     const raised = raisedOn.get(lesson.class) ?? new Set<string>();
+    const exposed = pulls.filter((pull) => opensAfterMerge(pull, merge, task.id)
+      && (observed.has(prRef(pull.repo, pull.number)) || raised.has(prRef(pull.repo, pull.number))));
     const recurredPrs = exposed.filter((pull) => raised.has(prRef(pull.repo, pull.number)))
       .sort((a, b) => a.number - b.number).map((pull) => `${pull.repo}#${pull.number}`);
     const verdict: LearningChainVerdict = recurredPrs.length > 0 ? "recurred" : exposed.length > 0 ? "held" : "unmeasurable";
+    const anyLaterPr = pulls.some((pull) => opensAfterMerge(pull, merge, task.id));
     chains.push({ ...base, mergedAt: merge.mergedAt!, mergedPr: `${merge.repo}#${merge.number}`, verdict,
-      evidence: { ...(verdict === "unmeasurable" ? { reason: "no-pr-opened-after-merge" as const } : {}),
+      evidence: { ...(verdict === "unmeasurable" ? { reason: anyLaterPr ? "no-observed-class-exposure" as const
+        : "no-pr-opened-after-merge" as const } : {}),
         exposedPrs: exposed.length, recurredPrs, ...evidencePrs } });
   }
   chains.sort((a, b) => a.class.localeCompare(b.class) || a.taskId.localeCompare(b.taskId));
@@ -178,5 +195,5 @@ export function deriveLearningChain(input: LearningChainInput): LearningChainRep
   const verdicts: Record<LearningChainVerdict, number> = { held: 0, recurred: 0, unmeasurable: 0 };
   for (const chain of chains) verdicts[chain.verdict] += 1;
   return { basis: "task-merge-window", lessonsSupplied: input.tasks !== undefined, chains,
-    reviewClassesSeen: reviewKeys.size, unlessonedRecurringReviewClasses: unlessoned, verdicts };
+    reviewClassesSeen: reviewKeys.size, unlessonedRecurringReviewClasses: input.tasks === undefined ? null : unlessoned, verdicts };
 }

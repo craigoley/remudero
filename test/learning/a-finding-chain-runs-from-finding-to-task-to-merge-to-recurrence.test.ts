@@ -4,21 +4,32 @@
  * ci-lesson-recurrence.ts judges a lesson on any PR numbered above its highest evidence PR and counts it landed when
  * its shard is on main; review-finding-outcomes.ts follows a finding only across heads of one PR. The learning chain
  * opens each lesson's window at its task's own merge (a merged PR's `Remudero-Task` trailer), keys review findings by
- * a task-free class, and reads `unmeasurable` until a merged task has a later PR to judge against.
+ * a task-free class, and reads `unmeasurable` until a merged task has an observed later PR to judge against.
+ *
+ * Every criterion below runs through the PRODUCTION path: `fieldTrialsCommand` reads the filed lesson shards from the
+ * plan directory on disk, the GitHub store file (merged PRs and their trailers) and each source's ledger directory
+ * (written with the shared test/helpers/ledger-fixture.ts and read by the command's own default reader), projects raw
+ * rows shaped by their real writers (fix.ts's fix.dispatch with `repair_pr_url`, review-findings.ts's review.finding),
+ * and the assertions read the snapshot file the command wrote.
  */
 import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { buildFieldTrialsFlowSnapshot, projectFlowRow, type FieldTrialsLedgerRead } from "#src/lib/field-trials-flow.js";
+import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand, readFieldTrialsLedger } from "#src/lib/field-trials-flow.js";
 import { emptyRepoStore, type GithubPull, type GithubRepoStore } from "#src/lib/field-trials-github.js";
-import { deriveLearningChain, reviewFindingClassKey, type LearningChainPull } from "#src/lib/learning-chain.js";
+import { deriveLearningChain, reviewFindingClassKey, type LearningChainPull, type LearningChainReport } from "#src/lib/learning-chain.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 const REPO = "acme/core";
-const T = (day: number, hour = 0) => new Date(Date.UTC(2026, 10, day, hour)).toISOString();
+const SIDE = "acme/side";
+// A year behind the host clock, so the real reader's future-dated guard never drops a fixture row.
+const T = (day: number, hour = 0) => new Date(Date.UTC(2025, 10, day, hour)).toISOString();
 
-function observedRead(rows: Record<string, unknown>[]): FieldTrialsLedgerRead {
-  return { state: "observed", reason: null, forms: { gzip: 0, plain: 0, live: 1 }, malformedRows: 0, duplicateRows: 0, futureRows: 0,
-    invalidTimestampRows: 0, unreadSources: 0, newestTs: null, rows: rows.map((row, i) => projectFlowRow(row, `fp-${i}`)) };
-}
+/** A row with an unparseable timestamp: the real reader skips it and marks the whole read `observed-partial`. */
+const UNDATED = { ts: "not-a-time", step: "noop" };
+const partial = (rows: Record<string, unknown>[]) => [...rows, UNDATED];
 
 function pull(number: number, createdAt: string, fields: Partial<GithubPull> = {}): GithubPull {
   return { nodeId: `node-${number}`, number, state: fields.mergedAt ? "closed" : "open", createdAt, updatedAt: createdAt,
@@ -33,48 +44,105 @@ function storeOf(pulls: GithubPull[]): GithubRepoStore {
   return store;
 }
 
-const gateRed = (pr: number, ts: string, check = "unit-tests") =>
-  ({ ts, step: "fix.dispatch", task_id: `task-${pr}`, pr_number: pr, head_sha: `sha-${pr}`, ci_failures: [{ check }] });
+/** fix.ts's fix.dispatch as the real writer emits it: the PR only in `repair_pr_url` (fixReceipt.joinFields()). */
+const gateRed = (pr: number, ts: string, check = "unit-tests", repo = REPO) => ({ ts, step: "fix.dispatch", task_id: `task-${pr}`,
+  round_id: `round-${pr}`, repair_pr_url: `https://github.com/${repo}/pull/${pr}`, repair_round_id: `round-${pr}`, strike: 1,
+  head_sha: `sha-${pr}`, ci_failures: [{ check, signature: null, tests: [], excerpt: null, tail_source: null }] });
 
+/** A review-unmet fix round: fix.dispatch with no CI failures read. It observes no CI outcome. */
+const reviewRound = (pr: number, ts: string) => ({ ...gateRed(pr, ts), ci_failures: [], unmet_count: 1 });
+
+/** review-findings.ts's review.finding as the real writer emits it. */
 const finding = (pr: number, ts: string, taskId: string | null, mechanism: string, criterion = 0) => ({
   ts, step: "review.finding", ...(taskId ? { task_id: taskId } : {}), pr_url: `https://github.com/${REPO}/pull/${pr}`,
   head_sha: `sha-${pr}-${criterion}`, finding_id: `finding-${pr}-${criterion}`, lineage_key: `lineage-${pr}-${criterion}`,
-  criterion_index: criterion, category: "correctness", severity: "high", mechanism,
+  criterion_index: criterion, category: "correctness", severity: "high", mechanism, remedy: "await it",
   anchor: { kind: "changed", path: "src/lib/ledger.ts", line: 40 + criterion, status: "verified" }, capture_state: "verified" });
 
-/** The lesson for gate `unit-tests`, derived from PRs 100 and 101, implemented by W1-LESSON. */
-const LESSON = { id: "W1-LESSON", origin: "ci-learning:101:unit-tests", ci_learning_prs: [100, 101] };
+/** The lesson for gate `unit-tests`, derived from PRs 100 and 101, implemented by W1-LESSON — as the ci-learning rung files it. */
+const LESSON_SHARD = `- id: W1-LESSON\n  title: "carry the unit-tests lesson"\n  origin: "ci-learning:101:unit-tests"\n  ci_learning_prs: [100, 101]\n`;
+/** A filed task whose origin names no finding class: never a chain row. */
+const PLAIN_SHARD = `- id: W1-PLAIN\n  title: "an operator task"\n  origin: operator-session#plan\n`;
 
-function snapshot(rows: Record<string, unknown>[], pulls: GithubPull[], lessonTasks: { id: string; origin?: string; ci_learning_prs?: number[] }[] = [LESSON]) {
-  return buildFieldTrialsFlowSnapshot({ asOf: T(30), sources: [{ label: "core", repo: REPO, ledger: observedRead(rows) }],
-    github: { version: "field-trials-github-v1", repos: { [REPO]: storeOf(pulls) } }, lessonTasks });
+interface Run {
+  shards?: Record<string, string> | null;
+  pulls: Record<string, GithubPull[]>;
+  /** Raw rows per source label (`core` is acme/core, any other acme/side), written to that source's state directory
+   *  with writeLedger; `null` passes the source with no --ledger at all. */
+  rows: Record<string, Record<string, unknown>[] | null>;
+  /** A source label whose ledger read throws: the command's ledger-read-failed arm. */
+  readFails?: string;
 }
 
-test("W1-T15383 criterion 1: a chain's recurrence window opens at the lesson task's merge", () => {
+/** Run `rmd field-trials --offline` over shards on disk and a GitHub store file; return the snapshot it wrote. */
+async function runFieldTrials({ shards = { "W1-LESSON.yaml": LESSON_SHARD, "W1-PLAIN.yaml": PLAIN_SHARD }, pulls, rows, readFails }: Run) {
+  const root = mkdtempSync(join(tmpdir(), "learning-chain-command-"));
+  try {
+    if (shards !== null) {
+      mkdirSync(join(root, "plan", "tasks.d"), { recursive: true });
+      for (const [name, text] of Object.entries(shards)) writeFileSync(join(root, "plan", "tasks.d", name), text);
+    }
+    const out = join(root, "out");
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, "field-trials-github-v1.json"), JSON.stringify({ version: "field-trials-github-v1",
+      repos: Object.fromEntries(Object.entries(pulls).map(([repo, list]) => [repo, storeOf(list)])) }));
+    const args = ["--offline", "--out-dir", out];
+    for (const [label, list] of Object.entries(rows)) {
+      args.push("--source", `${label}=${label === "core" ? REPO : SIDE}`);
+      if (list === null) continue;
+      const dir = join(root, `state-${label}`);
+      writeLedger(list, { dir });
+      args.push("--ledger", `${label}=${dir}`);
+    }
+    await fieldTrialsCommand(args, buildFieldTrialsFlowSnapshot, { nowIso: T(30), resolveConfig: () => ({ root }),
+      ...(readFails === undefined ? {} : { readLedger: async (dir: string) => {
+        if (dir.endsWith(`state-${readFails}`)) throw new Error("EIO");
+        return readFieldTrialsLedger(dir);
+      } }),
+      print: () => undefined, printError: () => undefined });
+    const saved = JSON.parse(readFileSync(join(out, "field-trials-flow-v1.json"), "utf8"));
+    return { chain: saved.families.learningChain as LearningChainReport, reasons: saved.reasons as string[] };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const core = (list: Record<string, unknown>[]) => ({ core: list });
+
+test("W1-T15383 criterion 1: a chain's recurrence window opens at the lesson task's merge", async () => {
   // PR 105 opened (and went red on the lesson's gate) BEFORE the lesson's implementation merged: it sits above the
-  // evidence watermark but could not have been taught by the lesson. PR 110 opened after the merge and stayed green.
-  const pulls = [pull(105, T(2)), pull(107, T(3), { mergedAt: T(5), trailerTaskIds: ["W1-LESSON"] }), pull(110, T(6))];
-  const held = snapshot([gateRed(105, T(4))], pulls).families.learningChain;
-  assert.equal(held.chains.length, 1);
+  // evidence watermark (101) but could not have been taught by the lesson. PR 110 opened after the merge; its only CI
+  // red was another gate, so CI was observed on it and the lesson's gate stayed green.
+  const pulls = { [REPO]: [pull(105, T(2)), pull(107, T(3), { mergedAt: T(5), trailerTaskIds: ["W1-LESSON"] }), pull(110, T(6))] };
+  const held = (await runFieldTrials({ pulls, rows: core([gateRed(105, T(4)), gateRed(110, T(7), "lint")]) })).chain;
+  assert.equal(held.lessonsSupplied, true, "the command read the filed lesson shards");
+  assert.equal(held.chains.length, 1, "one chain row per finding-class origin; the operator-origin shard is none");
   const [chain] = held.chains;
-  assert.equal(chain!.class, "ci:unit-tests");
-  assert.equal(chain!.taskId, "W1-LESSON");
-  assert.equal(chain!.mergedAt, T(5));
+  assert.equal(chain!.class, "ci:unit-tests", "the finding class, from the ci-learning origin");
+  assert.equal(chain!.taskId, "W1-LESSON", "the filed task");
+  assert.equal(chain!.mergedAt, T(5), "that task's merge, from the merged PR's Remudero-Task trailer");
   assert.equal(chain!.mergedPr, `${REPO}#107`);
   assert.deepEqual(chain!.evidence.evidencePrs, [100, 101]);
   assert.equal(chain!.evidence.exposedPrs, 1, "only PR 110 opened after the merge");
   assert.deepEqual(chain!.evidence.recurredPrs, [], "PR 105 predates the merge and is not a recurrence");
   assert.equal(chain!.verdict, "held");
 
-  // The same gate red on a PR opened after the merge is a recurrence, wherever its number sits.
-  const recurred = snapshot([gateRed(105, T(4)), gateRed(110, T(7))], pulls).families.learningChain;
+  // The same gate red on a PR opened after the merge — named only by the real writer's repair_pr_url — is a recurrence,
+  // wherever its number sits.
+  const recurred = (await runFieldTrials({ pulls, rows: core([gateRed(105, T(4)), gateRed(110, T(7))]) })).chain;
   assert.equal(recurred.chains[0]!.verdict, "recurred");
   assert.deepEqual(recurred.chains[0]!.evidence.recurredPrs, [`${REPO}#110`]);
-  // A red on another gate is another class.
-  assert.equal(snapshot([gateRed(110, T(7), "lint")], pulls).families.learningChain.chains[0]!.verdict, "held");
+
+  // Two filed lesson origins are two chain rows, each with its own task and merge.
+  const two = (await runFieldTrials({ pulls: { [REPO]: [...pulls[REPO]!, pull(108, T(3), { mergedAt: T(6, 12), trailerTaskIds: ["W1-LINT"] })] },
+    shards: { "W1-LESSON.yaml": LESSON_SHARD, "W1-LINT.yaml": `- id: W1-LINT\n  origin: "ci-learning:102#r1:lint"\n  ci_learning_prs: [102]\n` },
+    rows: core([gateRed(110, T(7), "lint")]) })).chain;
+  assert.deepEqual(two.chains.map((row) => [row.class, row.taskId, row.mergedPr, row.verdict]),
+    [["ci:lint", "W1-LINT", `${REPO}#108`, "unmeasurable"], ["ci:unit-tests", "W1-LESSON", `${REPO}#107`, "held"]],
+    "PR 110 opened before W1-LINT merged, so it cannot judge that lesson");
 });
 
-test("W1-T15383 criterion 2: a review finding class recurring on another task's PR is counted", () => {
+test("W1-T15383 criterion 2: a review finding class recurring on another task's PR is counted", async () => {
   // One defect raised on two tasks' PRs in different words: case, punctuation and line numbers differ, and so does
   // every PR-scoped lineage key and criterion. The task-free class key is the same.
   const first = "The ledger write at line 41 is not awaited, so the reader races it.";
@@ -84,43 +152,87 @@ test("W1-T15383 criterion 2: a review finding class recurring on another task's 
   assert.notEqual(at("src/lib/ledger.ts", first), at("src/lib/other.ts", first));
   assert.equal(at("src/lib/ledger.ts", 42), null);
 
-  const pulls = [pull(201, T(2)), pull(202, T(3)), pull(203, T(4))];
-  const twoTasks = snapshot([finding(201, T(2), "W1-A", first), finding(202, T(3), "W1-B", second, 1)], pulls, []).families.learningChain;
+  const pulls = { [REPO]: [pull(201, T(2)), pull(202, T(3)), pull(203, T(4))] };
+  const plainOnly = { "W1-PLAIN.yaml": PLAIN_SHARD };
+  // The "no filed lesson" condition is evaluated in production: the command read a shard set holding no lesson of it.
+  const twoTasks = (await runFieldTrials({ pulls, shards: plainOnly,
+    rows: core([finding(201, T(2), "W1-A", first), finding(202, T(3), "W1-B", second, 1)]) })).chain;
+  assert.equal(twoTasks.lessonsSupplied, true);
   assert.equal(twoTasks.reviewClassesSeen, 1, "positive control: the fold saw the review class");
   assert.equal(twoTasks.unlessonedRecurringReviewClasses, 1);
 
   // Two heads of ONE task's PR are not a recurrence across tasks.
-  const oneTask = snapshot([finding(201, T(2), "W1-A", first), finding(201, T(3), "W1-A", second, 1)], pulls, []).families.learningChain;
+  const oneTask = (await runFieldTrials({ pulls, shards: plainOnly,
+    rows: core([finding(201, T(2), "W1-A", first), finding(201, T(3), "W1-A", second, 1)]) })).chain;
   assert.equal(oneTask.reviewClassesSeen, 1);
   assert.equal(oneTask.unlessonedRecurringReviewClasses, 0);
 
-  // A filed lesson of that class removes it from the unlessoned count and becomes a chain of its own, whose window
-  // opens at its merge: PR 203 opened after it and raised the class again.
+  // A lesson of that class FILED AS A PLAN SHARD removes it from the unlessoned count and becomes a chain of its own,
+  // whose window opens at its merge: PR 203 opened after it and raised the class again.
   const key = at("src/lib/ledger.ts", first)!;
-  const lessoned = snapshot([finding(201, T(2), "W1-A", first), finding(202, T(3), "W1-B", second, 1), finding(203, T(5), "W1-C", first)],
-    [...pulls, pull(204, T(1), { mergedAt: T(3, 12), trailerTaskIds: ["W1-REVIEW-LESSON"] })],
-    [{ id: "W1-REVIEW-LESSON", origin: `review-finding:${key}` }]).families.learningChain;
+  const lessoned = (await runFieldTrials({ pulls: { [REPO]: [...pulls[REPO]!, pull(204, T(1), { mergedAt: T(3, 12), trailerTaskIds: ["W1-REVIEW-LESSON"] })] },
+    shards: { ...plainOnly, "W1-REVIEW-LESSON.yaml": `- id: W1-REVIEW-LESSON\n  origin: "review-finding:${key}"\n` },
+    rows: core([finding(201, T(2), "W1-A", first), finding(202, T(3), "W1-B", second, 1), finding(203, T(5), "W1-C", first)]) })).chain;
   assert.equal(lessoned.unlessonedRecurringReviewClasses, 0);
+  assert.equal(lessoned.chains.length, 1);
   assert.equal(lessoned.chains[0]!.class, `review:${key}`);
   assert.equal(lessoned.chains[0]!.evidence.exposedPrs, 1, "only PR 203 opened after the review lesson merged");
   assert.deepEqual(lessoned.chains[0]!.evidence.recurredPrs, [`${REPO}#203`]);
   assert.equal(lessoned.chains[0]!.verdict, "recurred");
+
+  // No readable shard set: "no filed lesson" cannot be evaluated, so no count is claimed and the snapshot says why.
+  const unread = await runFieldTrials({ pulls, shards: null,
+    rows: core([finding(201, T(2), "W1-A", first), finding(202, T(3), "W1-B", second, 1)]) });
+  assert.equal(unread.chain.lessonsSupplied, false);
+  assert.equal(unread.chain.unlessonedRecurringReviewClasses, null);
+  assert.ok(unread.reasons.includes("learning-chain:lesson-shards-unreadable:ENOENT"), unread.reasons.join(","));
 });
 
-test("W1-T15383 criterion 3: an unmerged lesson task is unmeasurable not held", () => {
+test("W1-T15383 criterion 3: an unmerged lesson task is unmeasurable not held", async () => {
   // Later PRs exist and none went red on the gate: a shard-on-main reading would call this held.
-  const unmerged = [pull(105, T(2)), pull(107, T(3), { trailerTaskIds: ["W1-LESSON"] }), pull(110, T(6))];
-  const chain = snapshot([], unmerged).families.learningChain.chains[0]!;
-  assert.equal(chain.verdict, "unmeasurable");
-  assert.equal(chain.evidence.reason, "task-not-merged");
-  assert.equal(chain.mergedAt, undefined);
+  const unmerged = (await runFieldTrials({ pulls: { [REPO]: [pull(105, T(2)), pull(107, T(3), { trailerTaskIds: ["W1-LESSON"] }), pull(110, T(6))] },
+    rows: core([gateRed(110, T(7), "lint")]) })).chain.chains[0]!;
+  assert.equal(unmerged.verdict, "unmeasurable");
+  assert.equal(unmerged.evidence.reason, "task-not-merged");
+  assert.equal(unmerged.mergedAt, undefined);
 
   // Merged, but no PR has opened since: nothing has been exposed, so nothing has held.
-  const unexposed = [pull(105, T(2)), pull(107, T(3), { mergedAt: T(5), trailerTaskIds: ["W1-LESSON"] })];
-  const pending = snapshot([], unexposed).families.learningChain;
+  const merged = pull(107, T(3), { mergedAt: T(5), trailerTaskIds: ["W1-LESSON"] });
+  const pending = (await runFieldTrials({ pulls: { [REPO]: [pull(105, T(2)), merged] }, rows: core([gateRed(105, T(4))]) })).chain;
   assert.equal(pending.chains[0]!.verdict, "unmeasurable");
   assert.equal(pending.chains[0]!.evidence.reason, "no-pr-opened-after-merge");
   assert.deepEqual(pending.verdicts, { held: 0, recurred: 0, unmeasurable: 1 });
+
+  // A later PR's mere existence is no exposure: no ledger observation on it, or only a review-unmet round that read no CI.
+  const later = { [REPO]: [merged, pull(110, T(6))] };
+  for (const rows of [[], [reviewRound(110, T(7))]]) {
+    const chain = (await runFieldTrials({ pulls: later, rows: core(rows) })).chain;
+    assert.equal(chain.chains[0]!.verdict, "unmeasurable");
+    assert.equal(chain.chains[0]!.evidence.reason, "no-observed-class-exposure");
+  }
+
+  // A ledger-read-failed source never folds into held: the lesson merged in acme/core and PR 110 opened after it, but
+  // core's ledger could not be read (a second, readable source keeps the snapshot written).
+  const failed = await runFieldTrials({ pulls: { ...later, [SIDE]: [] },
+    rows: { core: [gateRed(110, T(7), "lint")], side: [] }, readFails: "core" });
+  assert.ok(failed.reasons.includes("core:ledger:ledger-read-failed"), failed.reasons.join(","));
+  assert.equal(failed.chain.chains[0]!.verdict, "unmeasurable");
+  assert.equal(failed.chain.verdicts.held, 0);
+
+  // A source this host holds no ledger for is no exposure either.
+  const unprovided = await runFieldTrials({ pulls: { ...later, [SIDE]: [] }, rows: { core: null, side: [] } });
+  assert.ok(unprovided.reasons.includes("core:ledger:ledger-not-provided-on-this-host"), unprovided.reasons.join(","));
+  assert.equal(unprovided.chain.chains[0]!.verdict, "unmeasurable");
+  assert.equal(unprovided.chain.verdicts.held, 0);
+
+  // A partial ledger read cannot stand behind held either — but a recurrence it did see is still a recurrence.
+  const partialGreen = await runFieldTrials({ pulls: later, rows: core(partial([gateRed(110, T(7), "lint")])) });
+  assert.ok(partialGreen.reasons.includes("core:ledger:ledger-source-invalid-timestamp"), partialGreen.reasons.join(","));
+  assert.equal(partialGreen.chain.chains[0]!.verdict, "unmeasurable");
+  const partialRed = (await runFieldTrials({ pulls: later, rows: core(partial([gateRed(110, T(7))])) })).chain;
+  assert.equal(partialRed.chains[0]!.verdict, "recurred");
+  // The same lint red from a complete read IS an observed exposure: the discriminating control for the two above.
+  assert.equal((await runFieldTrials({ pulls: later, rows: core([gateRed(110, T(7), "lint")]) })).chain.chains[0]!.verdict, "held");
 });
 
 test("W1-T15383: an origin that names no finding class is no lesson, and an unsupplied shard set is said so", () => {
@@ -128,9 +240,8 @@ test("W1-T15383: an origin that names no finding class is no lesson, and an unsu
   const report = deriveLearningChain({ rows: [], pulls, tasks: [{ id: "W1-X", origin: "operator-session#plan" }, { id: "W1-Y" }] });
   assert.deepEqual(report.chains, []);
   assert.equal(report.lessonsSupplied, true);
-  assert.equal(deriveLearningChain({ rows: [], pulls }).lessonsSupplied, false);
-  // The snapshot without lesson tasks still carries the family, marked unsupplied.
-  const bare = buildFieldTrialsFlowSnapshot({ asOf: T(30), sources: [{ label: "core", repo: REPO, ledger: observedRead([]) }],
-    github: { version: "field-trials-github-v1", repos: { [REPO]: storeOf([]) } } });
-  assert.equal(bare.families.learningChain.lessonsSupplied, false);
+  assert.equal(report.unlessonedRecurringReviewClasses, 0);
+  const unsupplied = deriveLearningChain({ rows: [], pulls });
+  assert.equal(unsupplied.lessonsSupplied, false);
+  assert.equal(unsupplied.unlessonedRecurringReviewClasses, null);
 });

@@ -55,6 +55,8 @@ import { attributeAttemptOutcome } from "./attempt-outcome-attribution.js";
 import { publicCategoryOfLane, publicGuardrailClassOf, type GuardrailSignal, type PublicCategory,
   type PublicGuardrailClass } from "./public-model-vocabulary.js";
 import { OpenWeightTruncatedReplyError } from "./worker-provider.js";
+import { parse as parseYaml } from "yaml";
+import { resolveRepoLayout } from "./repo-layout.js";
 
 export const FIELD_TRIALS_FLOW_VERSION = "field-trials-flow-v1" as const;
 export const FIELD_TRIALS_RELEASE_VERSION = "field-trials-release-v1" as const;
@@ -231,7 +233,7 @@ export function projectFlowRow(row: Record<string, unknown>, fingerprint: string
   const evaluator = record(row.evaluator_provenance);
   const nonnegativeInteger = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0 ? value as number : null;
   const pinned = (field: string) => record(stack?.[field])?.state === "observed";
-  const url = PR_URL_RE.exec(String(row.pr_url ?? ""));
+  const url = PR_URL_RE.exec(String(row.pr_url ?? "")) ?? PR_URL_RE.exec(String(row.repair_pr_url ?? ""));
   const judge = JUDGE_STEPS.has(String(row.step)) ? projectJudgeTrialRow(row) : undefined;
   return {
     ...(judge ? { judge } : {}),
@@ -1016,9 +1018,18 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
         deploymentsKnown: Object.keys(store?.deployments ?? {}).length } });
     privateKeys.add(source.repo);
     const pulls = Object.values(store?.pulls ?? {});
-    for (const row of ledgerRows) if (row.step === "review.finding" || row.step === "fix.dispatch")
+    // W1-T15383: only a complete ledger read can stand behind a `held`; a partial, failed or unprovided read still
+    // contributes the recurrences it saw, never an exposure. A CI outcome is observed only when the round read CI's
+    // failures (a review-unmet fix.dispatch carries none); a review outcome when a review posted or found on that PR.
+    const ledgerComplete = ledger.state === "observed";
+    for (const row of ledgerRows) {
+      if (row.step !== "review.finding" && row.step !== "review.posted" && row.step !== "fix.dispatch") continue;
+      const checks = row.ciFailureChecks ?? [];
+      const outcome = !ledgerComplete ? undefined : row.step === "fix.dispatch" ? (checks.length > 0 ? "ci" as const : undefined)
+        : "review" as const;
       chainRows.push({ repo: row.prRepo ?? source.repo, step: row.step, taskId: row.taskId, prNumber: row.prNumber,
-        findingClassKey: row.findingClassKey ?? null, ciFailureChecks: row.ciFailureChecks ?? [] });
+        findingClassKey: row.findingClassKey ?? null, ciFailureChecks: checks, ...(outcome ? { observedOutcome: outcome } : {}) });
+    }
     for (const pull of pulls) chainPulls.push({ repo: source.repo, number: pull.number, createdAt: pull.createdAt,
       mergedAt: pull.mergedAt, trailerTaskIds: pull.trailerTaskIds });
     preventionSources.push({ source: source.label, repo: source.repo, evidence: preventionAdoption(ledgerRows, input.asOf) });
@@ -1612,6 +1623,42 @@ const USAGE = "usage: rmd field-trials [--source <label>=<owner/repo>]... [--led
   + "[--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--json] "
   + "[--refresh-step <name>=<exit-code|skipped>]... [--refresh-script-blob <sha1>] [--refresh-record-only]";
 
+/** A shard whose own `origin:` names a finding class: a ci-learning gate lesson or a review-finding lesson. */
+const LESSON_ORIGIN_LINE = /^[ \t]*-?[ \t]*origin:[ \t]*["']?(?:ci-learning:\d|review-finding:)/m;
+
+/**
+ * W1-T15383: the filed lesson ledger — every plan shard (at the repository's own layout) whose origin names a finding
+ * class — read as one unit. Each task's merge is NOT read here: the chain resolves it from merged PRs' `Remudero-Task`
+ * trailers. An unreadable directory or a malformed lesson shard makes the set unknown (`undefined`), never empty.
+ */
+function readLearningTasks(root: string): { tasks: LearningChainTask[] } | { unreadable: string } {
+  try {
+    const dir = join(resolveRepoLayout(root).planDir, "tasks.d");
+    const names = readdirSync(dir).filter((name) => name.endsWith(".yaml") || name.endsWith(".yml")).sort();
+    const tasks: LearningChainTask[] = [];
+    for (const name of names) {
+      const contents = readFileSync(join(dir, name), "utf8");
+      if (!LESSON_ORIGIN_LINE.test(contents)) continue;
+      const parsed: unknown = parseYaml(contents);
+      if (!Array.isArray(parsed)) return { unreadable: `lesson-shard-not-a-list:${name}` };
+      for (const value of parsed) {
+        const task = record(value);
+        if (!task || typeof task.id !== "string") return { unreadable: `lesson-shard-task-without-id:${name}` };
+        const ciLearningPrs = task.ci_learning_prs;
+        if (ciLearningPrs !== undefined && (!Array.isArray(ciLearningPrs)
+          || ciLearningPrs.some((pr) => !Number.isSafeInteger(pr) || Number(pr) < 1))) return { unreadable: `lesson-shard-evidence-prs-invalid:${name}` };
+        tasks.push({ id: task.id, ...(typeof task.origin === "string" ? { origin: task.origin } : {}),
+          ...(Array.isArray(ciLearningPrs) ? { ci_learning_prs: ciLearningPrs as number[] } : {}) });
+      }
+    }
+    return { tasks };
+  } catch (error) {
+    // The errno code or error class only: a message can carry a host path into the snapshot.
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    return { unreadable: `lesson-shards-unreadable:${typeof code === "string" ? code : error instanceof Error ? error.name : "unknown"}` };
+  }
+}
+
 /**
  * W1-T10831: read the latest private snapshot (no refresh), and write a candidate-unreviewed site field
  * note plus the private record of the window it covered. W1-T10832: with `released` (the site's history
@@ -1833,8 +1880,13 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
   }
   const findingEvidence = readReviewFindingEvidence(values["finding-evidence"] as string | undefined,
     values["finding-evidence-keys"] as string | undefined);
+  const lessonTasks = readLearningTasks(config.root);
+  // W1-T15383: an unreadable lesson ledger is passed as NO shard set (lessonsSupplied false, unlessoned count null),
+  // never as an empty one, and the snapshot names why.
   const snapshot = build({ asOf: nowIso, sources, github, githubPass, findingEvidence,
+    ...("tasks" in lessonTasks ? { lessonTasks: lessonTasks.tasks } : {}),
     ...(prior ? { prior } : {}), ...(caseFiles ? { caseFiles } : {}) });
+  if ("unreadable" in lessonTasks) snapshot.reasons.push(`learning-chain:${lessonTasks.unreadable}`);
   if (refreshSteps) {
     snapshot.refresh = refreshSection(refreshSteps, scriptBlob as string, snapshot.state === "unavailable" ? null : snapshot.asOf,
       prior?.refresh ? prior.refresh.lastGoodSnapshotAsOf : prior?.asOf ?? null);
