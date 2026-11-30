@@ -4,7 +4,7 @@ import { planDestinationRepository } from "../../lib/plan-destination.js";
 import type { RunTaskCommandHost, GitRunner, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, CensusPushRefusal, FixRoundPushReceipt } from "./run-task-verb.js";
 import { buildBaseProofDir, buildBaseProofDirAsync, releaseBaseProofDir, resolveProofPathsAtTree, type BaseProofDir } from "../../lib/check-proof.js";
 import { decideFixReproduction, measureFixReproduction, reproductionCriteria, type FixReproductionDecision } from "../../lib/fix-reproduction-check.js";
-import { conflictRoundProgressVerdict, fixRoundCapabilityFor, judgeFixProgress, resolveFixProgress, rowPrNumber, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict, type FixProgressWorkerProofResult, reviewerProofFailures, unfiledScopeGrant, UNFILED_SCOPE_GRANT_ANSWER } from "../../lib/fix-progress-judge.js";
+import { FIX_PROGRESS_REDESIGN_SITE, newFindingsRedesignReason, NEW_FINDINGS_REDESIGN_REASON, conflictRoundProgressVerdict, fixRoundCapabilityFor, judgeFixProgress, resolveFixProgress, rowPrNumber, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict, type FixProgressWorkerProofResult, reviewerProofFailures, unfiledScopeGrant, UNFILED_SCOPE_GRANT_ANSWER } from "../../lib/fix-progress-judge.js";
 import { openEscalationRelease, PARKED_PR_REMEDY_STEP } from "../../lib/parked-pr-remedy.js";
 import { buildFixProgressInputWithHostedProofs, conflictRoundHeldHead, fixRoundArchiveRows, readHostedFixProofResults, readSweepRepairHistory, reservePlanRepairTaskId, type HostedFixProofReader } from "../../lib/sweep.js";
 import { parseWhitelistedProof, execWhitelistedProofAsync, proofChildCommand, buildProofEnv, resolveNameFilteredCandidatesAsync, type AsyncProofSpawner } from "../../lib/review.js";
@@ -420,6 +420,7 @@ export type FixOutcome = "fixed" | "escalated" | "refused";
 
 /** The two gated effects `routeFix` may fire — the SAME shape `SweepDeps` wires. */
 export interface FixDeps {
+  readFixProgressHistory?: () => ReturnType<typeof readSweepRepairHistory>;
   dispatchFix: SweepDeps["dispatchFix"];
   escalate: SweepDeps["escalate"];
   /** W1-T7096: decides whether a PR that already spent rounds gets another; unwired ⇒ the announced stand-in. */
@@ -2190,6 +2191,12 @@ async function routeFix(
     reason = "CodeQL failed with open high-severity alerts at this exact head";
   }
   let progressDecision: FixProgressVerdict | undefined;
+  const persisted = disposition === "blocked-fixable" ? deps.ledgerLines?.() ?? [] : [];
+  const hold = persisted.findLast(row => row.pr_url === pr.prUrl && row.head_sha === pr.headSha &&
+    (row.step === "fix.stood_down" && row.site === FIX_PROGRESS_REDESIGN_SITE ||
+      row.step === "sweep.disposed" && row.disposition === "refused-escalate") &&
+    typeof row.reason === "string" && row.reason.startsWith(NEW_FINDINGS_REDESIGN_REASON));
+  if (typeof hold?.reason === "string") return { outcome: "refused", reason: hold.reason };
   if (disposition === "blocked-fixable" && (pr.priorStrikes ?? 0) > 0) {
     // W1-T7096 (ruling 2026-10-09): a PR that already spent rounds gets another only when the progress
     // judge says so — never a fixed strike cap. Escalation still renders the operator question.
@@ -2201,11 +2208,18 @@ async function routeFix(
       strikesSpent: pr.priorStrikes,
       currentRed: isBlockedCi(pr) || securityFix ? ciFailures.map((f) => f.name)
         : pr.unmetCriteria.filter((c) => !c.met).map((c) => `review:${c.claim}`),
-      ledger: [...(deps.ledgerLines?.() ?? [])], formerCeiling: policy.strikeCap,
-      parkedReason: "fix-strike: another operator-requested repair after prior rounds" }, deps.readHostedProofResults);
+      ledger: persisted, formerCeiling: policy.strikeCap,
+      parkedReason: "fix-strike: another operator-requested repair after prior rounds" }, deps.readHostedProofResults,
+      deps.readFixProgressHistory);
     const decision = await judgeFixProgress(input, judge);
     log("fix.progress_judged", { pr_number: pr.prNumber, head_sha: pr.headSha, prior_strikes: pr.priorStrikes,
       site: "fix-strike", parked_reason: input.parkedReason, former_ceiling: input.formerCeiling, ...decision });
+    const redesign = newFindingsRedesignReason(decision, input.signals);
+    if (redesign !== undefined) {
+      log("fix.stood_down", { site: FIX_PROGRESS_REDESIGN_SITE, task_id: pr.taskId,
+        pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, reason: redesign });
+      return { outcome: "refused", reason: redesign };
+    }
     if (decision.verdict === "unavailable") {
       return { outcome: "refused", reason: `fix progress judge unavailable: ${decision.reason}` };
     }
@@ -3077,6 +3091,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     return decision;
   };
   const conflictBaseField = () => currentMergeConflict !== undefined && opts.baseSha !== undefined ? { base_sha: opts.baseSha } : {};
+  const standDownForRedesign = (reason: string): FixRungOutcome => {
+    deps.log("fix.stood_down", { site: FIX_PROGRESS_REDESIGN_SITE, pr_number: prNumber,
+      pr_url: opts.prUrl, head_sha: currentPrHeadSha, reason });
+    return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
+  };
+  const readProgressHistory = () => readSweepRepairHistory(deps.ledgerPath);
   const consultAtSite = async (parkedReason: string, forJudge = true): Promise<FixProgressResult> => {
     const persisted = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
     if (currentMergeConflict !== undefined && !judgeIsStandIn) return conflictRoundDecision(persisted, "rung.parked");
@@ -3180,6 +3200,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
     }
     const holdLedgerRows = [...(deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(), ...roundRows];
+    const redesignHold = holdLedgerRows.findLast(row => row.step === "fix.stood_down" && row.site === FIX_PROGRESS_REDESIGN_SITE &&
+      row.task_id === opts.taskId && row.pr_url === opts.prUrl && row.head_sha === currentPrHeadSha &&
+      typeof row.reason === "string" && row.reason.startsWith(NEW_FINDINGS_REDESIGN_REASON));
+    if (typeof redesignHold?.reason === "string") {
+      return { outcome: "stood_down", review, strikes, retriggers, reason: redesignHold.reason, standDownReason: redesignHold.reason };
+    }
     const newPathHold = prNumber === undefined
       ? undefined : activeNewPathScopeRefusal(holdLedgerRows, opts.taskId, prNumber, undefined);
     if (newPathHold) {
@@ -3616,7 +3642,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       } else {
         const input = await buildFixProgressInputWithHostedProofs({ taskId: opts.taskId, prNumber,
         ciFailures: currentCiFailures, reviewFailures: currentMergeConflict === undefined && !noReviewYet ? review.criteria : undefined,
-          headSha: review.headSha,
+          headSha: currentPrHeadSha,
           strikesSpent: Math.max(strikes, priorStrikesFor([...persisted, ...roundRows], opts.taskId,
             strikeRegimeForDispatch(review.criteria), review.headSha)),
           currentRed: currentMergeConflict !== undefined
@@ -3627,15 +3653,17 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             row.round_id === local.round_id && row.head_sha === local.head_sha && row.strike === local.strike)), ...roundRows],
           operatorAnswer: opts.constraint, formerCeiling: retriggers >= retriggerCap ? retriggerCap : opts.strikeCap,
           parkedReason: consecutiveMergeRefusalReasons.length > 0
-            ? `Consecutive merge refusals:\n${consecutiveMergeRefusalReasons.join("\n")}` : progressRoundReason }, readHostedProofs);
+            ? `Consecutive merge refusals:\n${consecutiveMergeRefusalReasons.join("\n")}` : progressRoundReason }, readHostedProofs, readProgressHistory);
         const judged = await resolveFixProgress(input, persisted,
           { judge: progressJudge, firstRound: true, reviewInputDigest: progressReviewInputDigest,
             contractRevision: currentContractRevision });
         decision = judged.decision;
-        deps.log(judged.receipt.step, { pr_number: prNumber, head_sha: review.headSha,
+        deps.log(judged.receipt.step, { pr_number: prNumber, head_sha: currentPrHeadSha,
           site: retriggers >= retriggerCap ? "fix-retrigger" : "fix-strike",
           parked_reason: input.parkedReason, former_ceiling: input.formerCeiling, red_class: input.redClass,
           round_count: input.rounds.length, signals: input.signals, ...decision, ...judged.receipt });
+        const redesign = newFindingsRedesignReason(decision, input.signals);
+        if (redesign !== undefined) return standDownForRedesign(redesign);
       }
       if (decision.verdict === "unavailable") return { outcome: "handed_off", review, strikes, retriggers, reason: decision.reason };
       if (decision.verdict === "escalate") {
@@ -7300,7 +7328,8 @@ export async function fixCommand(
   const { outcome, reason } = await (deps.route ?? routeFix)(
     raw.state,
     operatorRequested ? requestedFixView(pr) : pr,
-    { ...effects, ledgerLines: () => readLedgerLines(ledgerPath), log },
+    { ...effects, ledgerLines: () => readLedgerLines(ledgerPath),
+      readFixProgressHistory: () => readSweepRepairHistory(ledgerPath), log },
     DEFAULT_SWEEP_POLICY,
   );
 

@@ -13,7 +13,7 @@ import { instanceRegistryRuntimePresent, runtimeInstanceRegistryText, runtimeIns
 import { parseInstanceRegistry } from "./instance-registry.js";
 import { selectedInstanceRegistryEnvPath } from "./instance-registry-selection.js";
 import { buildFixProgressInput as buildBaseFixProgressInput, fixRedClass, resolveFixProgress, parseFixProgressVerdict, scopeEscalationStandDown, priorRoundHold, PRIOR_ROUND_HOLD_FIELD,
-  scopeAmendmentsWithoutMergeTime, priorRoundRuling, unfiledScopeGrantAfterRound, newFindingsRedesignReason, NEW_FINDINGS_REDESIGN_REASON, type PriorRoundFacts,
+  scopeAmendmentsWithoutMergeTime, priorRoundRuling, unfiledScopeGrantAfterRound, newFindingsRedesignReason, NEW_FINDINGS_REDESIGN_REASON, FIX_PROGRESS_REDESIGN_SITE, type PriorRoundFacts,
   type FixProgressWitness, type FixProgressHostedProofResult,
   type FixProgressInput, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict,
   sameCriterionStall, nextStallRemedy, stallRemedyRows, failedApproaches, rowPrNumber, type StallRemedy,
@@ -21247,7 +21247,8 @@ export const FIX_CI_WAIT_HANDOFF_STEP = "fix.ci_wait_handoff";
 const SWEEP_REFRESH_STEPS = ["fix.base_refreshed", BASE_RED_REFRESH_STEP, BASE_FIXED_REFRESH_STEP, REFRESH_CLEARANCE_STEP];
 const SWEEP_REPAIR_HISTORY_SLICE: EscalationTriageSlice = { holder: "sweep.repair-history",
   steps: [...SWEEP_REFRESH_STEPS, ...FIX_ROUND_ARCHIVE_STEPS, "fix.scope_amendment", PR_TERMINAL_STEP,
-    "fix.progress_judged", "fix.progress_reused", "panel.question_answered", FIX_CI_WAIT_HANDOFF_STEP, "fix.live_round_resumed"] };
+    "fix.progress_judged", "fix.progress_reused", "panel.question_answered", FIX_CI_WAIT_HANDOFF_STEP, "fix.live_round_resumed",
+    "review.finding"] };
 const sweepRepairHistoryReaders = new Map<string, EscalationTriageHistoryReader>();
 
 /** W1-T12954: the repair rows across rotations and the live file, as a strict union read gives them (`ok` false
@@ -21850,7 +21851,13 @@ export type HostedFixProofReader = (headSha: string, proofs: readonly string[]) 
 /** Avoid log reads until a completed FIXED round and a repeated reviewer failure warrant corroboration. */
 export async function buildFixProgressInputWithHostedProofs(
   facts: Parameters<typeof buildFixProgressInput>[0], read?: HostedFixProofReader,
+  readHistory?: () => Promise<LedgerUnionRecordRead>,
 ): Promise<ReturnType<typeof buildFixProgressInput>> {
+  if (readHistory) {
+    const history = await readHistory();
+    facts = history.ok ? { ...facts, ledger: mergePriorRoundHistory(history.rows, facts.ledger) }
+      : { ...facts, findingHistoryIncomplete: true };
+  }
   const input = buildFixProgressInput(facts);
   const round = input.rounds.at(-1);
   const proofs = (facts.reviewFailures ?? []).filter(c => !c.met && c.proof_exec === "executed_fail" &&
@@ -25864,13 +25871,22 @@ async function runSweepPinned(
     const judged = lastProgressJudgementFor(ledgerLines, pr.prNumber, prRedClass(pr));
     return judged === undefined ? pr : { ...pr, lastProgressJudgement: judged };
   });
+  let repairHistory: Promise<LedgerUnionRecordRead> | undefined;
+  const readRepairHistory = () => repairHistory ??= readSweepRepairHistory(deps.ledgerPath);
+  const buildSweepProgressInput = (facts: Parameters<typeof buildFixProgressInput>[0]) =>
+    buildFixProgressInputWithHostedProofs(facts, deps.readHostedProofResults,
+      deps.readLedger === undefined ? readRepairHistory : undefined);
   // W1-T7096: judge every PR whose rounds reached the former ceiling BEFORE dispositions derive, so an
   // escalate verdict takes main's strikes-exhausted route and a continue verdict takes one more round.
   const judgedContinue = new Map<number, FixProgressVerdict>();
   // A review-only sweep still reports an existing hold. Any intervening non-hold or new head ends it.
   const latestDisposition = new Map<number, Record<string, unknown>>();
+  const rungRedesignHolds = new Map<string, Record<string, unknown>>();
   for (const row of ledgerLines) {
     if (row.step === "sweep.disposed" && typeof row.pr_number === "number") latestDisposition.set(row.pr_number, row);
+    if (row.step === "fix.stood_down" && row.site === FIX_PROGRESS_REDESIGN_SITE) {
+      rungRedesignHolds.set(`${row.pr_url}@${row.head_sha}`, row);
+    }
   }
   const judgedRedesign = new Map<string, string>();
   const judgedUnavailable = new Map<number, string>();
@@ -25917,10 +25933,14 @@ async function runSweepPinned(
         next.push({ ...pr, progressContinue: { reason: scopeHold, unavailable: true } });
         continue;
       }
-      const previous = latestDisposition.get(pr.prNumber);
-      if (pr.reviewState === "failure" && previous?.head_sha === pr.headSha && previous.pr_url === pr.prUrl &&
-          previous.disposition === "refused-escalate" && typeof previous.reason === "string" &&
-          previous.reason.startsWith(NEW_FINDINGS_REDESIGN_REASON)) {
+      const disposed = latestDisposition.get(pr.prNumber);
+      const rungHold = rungRedesignHolds.get(`${pr.prUrl}@${pr.headSha}`);
+      const previous = disposed?.head_sha === pr.headSha && disposed.disposition === "refused-escalate" &&
+        typeof disposed.reason === "string" &&
+        disposed.reason.startsWith(NEW_FINDINGS_REDESIGN_REASON) ? disposed : rungHold;
+      if (previous?.head_sha === pr.headSha && previous.pr_url === pr.prUrl &&
+          typeof previous.reason === "string" && previous.reason.startsWith(NEW_FINDINGS_REDESIGN_REASON) &&
+          (isFixCandidate(pr) || cappedProofDiscriminationFromLedger(pr, ledgerLines) !== undefined)) {
         judgedRedesign.set(lightPassHeadKey(pr), previous.reason);
         next.push({ ...pr, progressContinue: { reason: previous.reason } });
         continue;
@@ -25954,11 +25974,11 @@ async function runSweepPinned(
       const parkedReason = pr.repeatedFixRefusal ? `refused-twice: ${pr.repeatedFixRefusal}` :
         (!isFixStrikeExhausted(pr, policy) && pr.reviewState === "failure" && fixRungRepeatsIdenticalFailure(pr)
           ? "fix strike repeated the identical unmet criteria" : undefined);
-      const input = await buildFixProgressInputWithHostedProofs({ redClassNames: prRedClassNames(pr), pendingChecks: pr.pendingRequiredChecks, ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: fixLedgerTaskIdFor(pr), prNumber: pr.prNumber, headSha: pr.headSha,
+      const input = await buildSweepProgressInput({ redClassNames: prRedClassNames(pr), pendingChecks: pr.pendingRequiredChecks, ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: fixLedgerTaskIdFor(pr), prNumber: pr.prNumber, headSha: pr.headSha,
         strikesSpent: pr.priorStrikes,
         currentRed: [...redCheckNames(pr).filter(r => !r.startsWith("review:")), ...pr.unmetCriteria.map(c => `review:${c.claim}`)],
         ledger: ledgerLines, operatorAnswer: pr.pendingAnswer?.constraint,
-        formerCeiling: pr.repeatedFixRefusal !== undefined ? 2 : fixCeilingInForce(pr, policy.strikeCap, policy.clarify), parkedReason }, deps.readHostedProofResults);
+        formerCeiling: pr.repeatedFixRefusal !== undefined ? 2 : fixCeilingInForce(pr, policy.strikeCap, policy.clarify), parkedReason });
       const judgeAndRecord = async (): Promise<FixProgressReaskResult> => {
         const { decision: result, receipt } = await resolveFixProgress(input, ledgerLines,
           { ...progressWitness(pr), judge: progressJudge, firstRound: true, reask: true });
@@ -26323,8 +26343,6 @@ async function runSweepPinned(
   const refusedClearances = refusedRefreshClearancesFromLedger(ledgerLines);
   const refreshSteps = [...SWEEP_REFRESH_STEPS];
   // Hold ancestry and refresh clearance share one archive snapshot for this pass.
-  let repairHistory: Promise<LedgerUnionRecordRead> | undefined;
-  const readRepairHistory = () => repairHistory ??= readSweepRepairHistory(deps.ledgerPath);
   const readRepairArchive = async () => {
     const union = await readRepairHistory();
     return union.ok ? union.rows : undefined;
@@ -27977,11 +27995,14 @@ async function runSweepPinned(
     ruleBlockerByIndex.set(prIndex, derived.blocker);
     let { disposition, reason } = derived;
     const redesignHold = judgedRedesign.get(lightPassHeadKey(pr));
-    if (redesignHold !== undefined && (disposition === "blocked-fixable" || disposition === "conflicted")) {
+    const recordRedesignHold = async (hold: string) => {
       ruleBlockerByIndex.set(prIndex, "escalated");
       byDisposition["refused-escalate"]++;
-      await finalizeDisposition(prIndex, pr, "refused-escalate", redesignHold, undefined, false, false, undefined,
-        redesignHold, undefined, undefined, false);
+      await finalizeDisposition(prIndex, pr, "refused-escalate", hold, undefined, false, false, undefined,
+        hold, undefined, undefined, false);
+    };
+    if (redesignHold !== undefined && (disposition === "blocked-fixable" || disposition === "conflicted")) {
+      await recordRedesignHold(redesignHold);
       continue;
     }
     // W1-T13193: the review-setup refusal hold, named so the dedup and action arms escalate it once per head and input.
@@ -28590,6 +28611,10 @@ async function runSweepPinned(
     let planShardRepairDue = false;
     if (proofDiscrimination !== undefined) await loadArmVerdictHistory(pr, ledgerLines);
     if (proofDiscrimination !== undefined && !decideSweepArm(pr, ledgerLines, undefined, readArmLedgerUnion).arm) {
+      if (redesignHold !== undefined) {
+        await recordRedesignHold(redesignHold);
+        continue;
+      }
       // W1-T10339: a PR with no task trailer has no plan shard to repair; its body is the Acceptance.
       const bodyRepairOnly = !carriesTaskTrailer(pr);
       if (bodyRepairOnly) { bodyProofRepairPrs.add(pr.prNumber); proofDiscrimination.bodyRepair = true; }
@@ -28636,18 +28661,26 @@ async function runSweepPinned(
         const ceiling = fixCeilingInForce(pr, policy.strikeCap, policy.clarify);
         const planRepairCapable = typeof deps.dispatchPlanOnlyRepair === "function" && !bodyRepairOnly;
         const planRepairStrikes = priorPlanRepairStrikesFromLedger(pr, ledgerLines);
-        const action = deps.fixProgressJudge
+        const cappedInput = deps.fixProgressJudge ? await buildSweepProgressInput({
+          redClassNames: prRedClassNames(pr), pendingChecks: pr.pendingRequiredChecks, ciFailures: pr.ciFailures,
+          reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: fixLedgerTaskIdFor(pr),
+          prNumber: pr.prNumber, headSha: pr.headSha, currentRed: proofDiscrimination.proofs.map(proof => `proof:${proof.proof}`),
+          ledger: ledgerLines, operatorAnswer: pr.pendingAnswer?.constraint,
+        }) : undefined;
+        const action = deps.fixProgressJudge && cappedInput
           ? await judgeCappedRepair({ bodyStrikes: pr.priorStrikes, planRepairStrikes }, ceiling, {
               planRepairCapable, judge: deps.fixProgressJudge,
-              input: { ...await buildFixProgressInputWithHostedProofs({ redClassNames: prRedClassNames(pr), pendingChecks: pr.pendingRequiredChecks, ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
-                currentRed: proofDiscrimination.proofs.map(proof => `proof:${proof.proof}`), ledger: ledgerLines,
-                operatorAnswer: pr.pendingAnswer?.constraint }, deps.readHostedProofResults),
-                remedyHistory: ledgerLines.filter(row => row.step === PLAN_REPAIR_DISPATCH_STEP && row.task_id === pr.taskId) },
+              input: { ...cappedInput, remedyHistory: ledgerLines.filter(row => row.step === PLAN_REPAIR_DISPATCH_STEP && row.task_id === pr.taskId) },
               log: (step, fields) => appendLine(deps.ledgerPath, { run_id: deps.runId,
                 task_id: pr.taskId ?? `PR-${pr.prNumber}`, step, ...fields }),
             })
           : planCappedRepair({ bodyStrikes: pr.priorStrikes, planRepairStrikes }, ceiling, { planRepairCapable });
         if ("progress" in action && action.progress) {
+          const redesign = cappedInput && newFindingsRedesignReason(action.progress, cappedInput.signals);
+          if (redesign !== undefined) {
+            await recordRedesignHold(redesign);
+            continue;
+          }
           if (action.progress.verdict === "continue" || action.progress.verdict === "change-approach") {
             judgedContinue.set(pr.prNumber, action.progress);
             pr.progressContinue = { reason: action.progress.reason };
@@ -29995,9 +30028,7 @@ async function runSweepPinned(
                     : progressParkedReason?.startsWith("rerun-still-red") || progressParkedReason?.startsWith("amendment-closed") ? 1
                     : fixCeilingInForce(pr, policy.strikeCap, policy.clarify), parkedReason: progressParkedReason };
                 // Preserve admission ordering when hosted evidence cannot be read.
-                const input = deps.readHostedProofResults
-                  ? await buildFixProgressInputWithHostedProofs(facts, deps.readHostedProofResults)
-                  : buildFixProgressInput(facts);
+                const input = await buildSweepProgressInput(facts);
                 const inputKey = createHash("sha256").update(JSON.stringify(input)).digest("hex");
                 const latched = ledgerLines.filter(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber &&
                   row.head_sha === pr.headSha && row.progress_escalated_key === inputKey);

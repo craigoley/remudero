@@ -186,6 +186,7 @@ export interface FixProgressInput {
 /** W1-T15384: the design-hold reason a change-approach on new findings each round records; the redesign gardener's
  *  hold matcher reads its "fix needs design at this exact head" opening, and its prompt reads the parenthesis. */
 export const NEW_FINDINGS_REDESIGN_REASON = "fix needs design at this exact head (new findings each round)";
+export const FIX_PROGRESS_REDESIGN_SITE = "rung.progress_redesign";
 
 /**
  * W1-T15384: the design hold a verdict routes to, or undefined. A change-approach on a PR whose review rounds keep
@@ -439,7 +440,7 @@ export function scopeEscalationStandDown(ledger: readonly Record<string, unknown
 
 export function buildFixProgressInput(facts: {
   taskId?: string; prNumber?: number; headSha: string; strikesSpent?: number; currentRed: string[];
-  ledger: readonly Record<string, unknown>[]; operatorAnswer?: string; formerCeiling?: number; parkedReason?: string;
+  ledger: readonly Record<string, unknown>[]; findingHistoryIncomplete?: true; operatorAnswer?: string; formerCeiling?: number; parkedReason?: string;
   /** W1-T7762: the red's names at gate granularity, when the caller can name the failing sub-gate. */
   redClassNames?: readonly string[];
   /** W1-T10067: the head's required checks that have not concluded, at gate granularity. */
@@ -484,7 +485,7 @@ export function buildFixProgressInput(facts: {
       if (refused) round.scopeAmendment = { number, state: "refused" };
       else if (number !== undefined && ["created", "resumed", "branch_update_requested", "scope_amendment"].includes(String(row.outcome ?? row.kind)))
         round.scopeAmendment = { number, state: "pending" };
-    } else if (row.step === "review.finding") {
+    } else if (row.step === "review.finding" && !facts.findingHistoryIncomplete) {
       const head = stringValue(row.head_sha), key = stringValue(row.lineage_key);
       if (head === undefined || key === undefined) continue;
       const keys = findingKeys.get(head) ?? new Set<string>();
@@ -558,13 +559,19 @@ export function buildFixProgressInput(facts: {
     persistentReviewerFailures.push(...repeated);
   }
   // W1-T15384: a round's review is the one at the head it pushed; its keys are compared with every head reviewed before.
-  const reviewedHeads = [...findingKeys.keys()];
+  const seenFindingKeys = new Set<string>();
+  const newFindingHeads = new Set<string>();
+  for (const [head, keys] of findingKeys) {
+    for (const key of keys) {
+      if (!seenFindingKeys.has(key)) newFindingHeads.add(head);
+      seenFindingKeys.add(key);
+    }
+  }
   let newFindingRounds = 0, repeatedFindingRounds = 0;
   for (const round of rounds) {
-    const at = round.pushedHead === undefined || round.pushedHead === round.dispatchedHead ? -1 : reviewedHeads.indexOf(round.pushedHead);
-    if (at < 0) continue;
-    const earlier = new Set(reviewedHeads.slice(0, at).flatMap(head => [...findingKeys.get(head)!]));
-    if ([...findingKeys.get(round.pushedHead!)!].some(key => !earlier.has(key))) newFindingRounds += 1;
+    const head = round.pushedHead;
+    if (head === undefined || head === round.dispatchedHead || !findingKeys.has(head) || notLanded(round)) continue;
+    if (newFindingHeads.has(head)) newFindingRounds += 1;
     else repeatedFindingRounds += 1;
   }
   if (newFindingRounds > 0) signals.newFindingRounds = newFindingRounds;
