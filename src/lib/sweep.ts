@@ -16863,12 +16863,13 @@ function markFixAdmissionChargeReleased(lock: FixAdmissionLock): void {
 
 /** Serialize the memory charge on the PR itself, across heads and sweep processes. `inherited` is the dispatching sweep's
  *  holder, which a hosted child adopts in place: the lock is never free between the sweep's charge and the child's. */
-function claimFixAdmissionForPr(
+export function claimFixAdmissionForPr(
   dir: string | undefined,
   pr: OpenPrView,
   charge: NonNullable<SweepDeps["claimFixAdmission"]>,
   inherited?: InflightLockInfo,
   roundHoldsBranch?: () => boolean,
+  flow?: { limit: number; location: ReturnType<typeof defaultMemoryLedgerLocation> },
 ): PrFixAdmission {
   if (dir === undefined) return charge(pr);
   const path = fixAdmissionLockPath(dir, pr);
@@ -16883,13 +16884,29 @@ function claimFixAdmissionForPr(
     adopted = writeAtomic(path, JSON.stringify(owner), { beforeRename: () => sameFixClaim(readFixAdmissionHolder(path), inherited!) });
     if (!adopted) return { admitted: false, reason: "a fix round already holds admission for this pull request" };
   } else {
-    const stale = reclaimStaleLock(path, {
-      parseHolder: (raw) => parseInflightLockInfo(raw) as FixAdmissionHolder | null,
-      isStale: (holder) => fixAdmissionHolderStale(holder) || fixAdmissionSuperseded(holder, pr, roundHoldsBranch),
-    });
-    if (stale.outcome === "live" || !publishFixRoundFile(path, JSON.stringify(owner))) {
-      return { admitted: false, reason: "a fix round already holds admission for this pull request" };
-    }
+    const publish = (): string | undefined => {
+      const duplicate = "a fix round already holds admission for this pull request";
+      const stale = reclaimStaleLock(path, {
+        parseHolder: (raw) => parseInflightLockInfo(raw) as FixAdmissionHolder | null,
+        isStale: (holder) => fixAdmissionHolderStale(holder) || fixAdmissionSuperseded(holder, pr, roundHoldsBranch),
+      });
+      if (stale.outcome === "live") return duplicate;
+      if (flow !== undefined) {
+        mkdirSync(dir, { recursive: true });
+        let active = 0;
+        for (const file of readdirSync(dir, { withFileTypes: true })) {
+          if (!file.isFile() || !/^[a-f0-9]{64}\.lock$/.test(file.name)) continue;
+          const holder = readFixAdmissionHolder(join(dir, file.name));
+          if (holder && !fixAdmissionHolderStale(holder)) active++;
+        }
+        if (active >= flow.limit) return `flow allocation fix share ${flow.limit} exhausted — repair remains queued`;
+      }
+      return publishFixRoundFile(path, JSON.stringify(owner)) ? undefined : duplicate;
+    };
+    // A per-PR lock stays published through hand-off. Check the instance's existing locks and publish
+    // this PR's lock in one host transaction so distinct sweeps cannot claim the same remaining slot.
+    const refusal = flow === undefined ? publish() : withMemoryAdmissionLock(publish, flow.location);
+    if (refusal !== undefined) return { admitted: false, reason: refusal };
   }
   const release = () => releaseOwnedFixClaim(path, owner);
   let grant: ReturnType<NonNullable<SweepDeps["claimFixAdmission"]>> | undefined;
@@ -18979,6 +18996,8 @@ export interface SweepDeps {
   flowAllocationPolicyPath?: string;
   /** The light pass's plan expiry, passed to its per-PR review dispatch. */
   flowAllocationExpiresAt?: number;
+  /** The light pass's fix share, passed to its per-PR admission lock. */
+  flowFixShare?: number;
   /** W1-T1275 — an OPTIONAL fresh read of ONE PR's live rollup, consulted immediately before a
    *  blocked-fixable disposition acts, never the snapshot this pass started from:
    *  {@link staleCiGateTransition} must compare against a sibling's CURRENT latest attempt. NOT a
@@ -23934,7 +23953,7 @@ interface SweepFlowSample {
 
 interface SweepFlowPlan {
   expiresAt: number;
-  instances: Pick<ReturnType<typeof computeFlowAllocation>["instances"][number], "instance" | "shares">[];
+  instances: ReturnType<typeof computeFlowAllocation>["instances"];
 }
 
 interface SweepFlowState {
@@ -23964,8 +23983,16 @@ function readSweepFlowState(path: string): SweepFlowState {
 /** All sweep processes use one host plan through its freshness window, even when publishers advance
  * their snapshots at different times. Cadence belongs to the host store so a one-shot reader can
  * use the same plan as the daemon. Occupancy is read live and does not change the published shares. */
-function sweepFlowPlan(path: string, location: ReturnType<typeof defaultMemoryLedgerLocation>, policy: SweepPolicy,
-  now: number, snapshots: readonly ObservedFlowSnapshot[], readOnly: boolean): SweepFlowPlan | undefined {
+export function readSweepFlowPlan(input: {
+  now: number;
+  snapshots: readonly ObservedFlowSnapshot[];
+  hostWorkerBudget: number;
+  wipLimit: number;
+  location?: ReturnType<typeof defaultMemoryLedgerLocation>;
+  readOnly?: boolean;
+}): SweepFlowPlan | undefined {
+  const { now, snapshots, hostWorkerBudget, wipLimit, readOnly, location = defaultMemoryLedgerLocation() } = input;
+  const path = join(location.dir, ".sweep-flow-allocation");
   const pinned = readSweepFlowState(path).plan;
   if (pinned !== undefined && now <= pinned.expiresAt) return pinned;
   if (readOnly) return undefined;
@@ -23986,17 +24013,27 @@ function sweepFlowPlan(path: string, location: ReturnType<typeof defaultMemoryLe
       sample.passIntervalMs = passIntervalMs;
       next.push({ instance, publishedAt, passIntervalMs });
     }
-    const { instances } = computeFlowAllocation({ snapshots: observed, now, mode: "enforce",
-      hostWorkerBudget: policy.reviewCapacity.hostWorkerBudget, wipLimit: policy.wipLimit });
+    const { instances } = computeFlowAllocation({ snapshots: observed, now, mode: "enforce", hostWorkerBudget, wipLimit });
     const current = new Set(instances.map(({ instance }) => instance));
     const expiresAt = Math.min(...next.filter(sample => current.has(sample.instance))
       .map(sample => sample.publishedAt + 2 * (sample.passIntervalMs ?? 0)));
-    const allocation = instances.length === 0 ? undefined : {
-      expiresAt, instances: instances.map(({ instance, shares }) => ({ instance, shares })),
-    };
+    const allocation = instances.length === 0 ? undefined : { expiresAt, instances };
     writeAtomic(path, `${JSON.stringify({ schema: 1, samples: next, plan: allocation })}\n`);
     return allocation;
   }, location);
+}
+
+export function sweepFlowPeerOverage(snapshots: readonly ObservedFlowSnapshot[],
+  instances: SweepFlowPlan["instances"], instance: string): number {
+  const byInstance = new Map(instances.map(row => [row.instance, row.shares]));
+  let overage = 0;
+  for (const { snapshot: peer, inFlight } of snapshots) {
+    if (peer.instance === instance || inFlight === null) continue;
+    const allocated = byInstance.get(peer.instance);
+    const peerBudget = allocated === undefined ? 0 : allocated.build + allocated.review + allocated.fix;
+    overage += Math.max(0, inFlight.build + inFlight.review + inFlight.fix - peerBudget);
+  }
+  return overage;
 }
 
 function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number) {
@@ -24013,7 +24050,8 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number) 
   if (snapshots.length === 0) return undefined;
   let plan: SweepFlowPlan | undefined;
   try {
-    plan = sweepFlowPlan(join(dir, ".sweep-flow-allocation"), location, policy, now, snapshots, deps.dryRun === true);
+    plan = readSweepFlowPlan({ location, now, snapshots, hostWorkerBudget: policy.reviewCapacity.hostWorkerBudget,
+      wipLimit: policy.wipLimit, readOnly: deps.dryRun });
   } catch (error) {
     const hostWorkerBudget = policy.reviewCapacity.hostWorkerBudget;
     if (deps.log) deps.log("flow.allocation", {
@@ -24023,19 +24061,12 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number) 
     return undefined;
   }
   if (plan === undefined) return undefined;
-  const byInstance = new Map(plan.instances.map(row => [row.instance, row.shares]));
-  const shares = byInstance.get(instance);
+  const shares = plan.instances.find(row => row.instance === instance)?.shares;
   const local = snapshots.find(row => row.snapshot.instance === instance);
   // A publisher that appeared between reads has no slots in this host plan.
   const runningReviews = local?.inFlight?.review ?? 0;
   if (shares === undefined) return local === undefined ? undefined : { expiresAt: plan.expiresAt, review: 0, fix: 0, runningReviews };
-  let peerOverage = 0;
-  for (const { snapshot: peer, inFlight } of snapshots) {
-    if (peer.instance === instance || inFlight === null) continue;
-    const allocated = byInstance.get(peer.instance);
-    const peerBudget = allocated === undefined ? 0 : allocated.build + allocated.review + allocated.fix;
-    peerOverage += Math.max(0, inFlight.build + inFlight.review + inFlight.fix - peerBudget);
-  }
+  const peerOverage = sweepFlowPeerOverage(snapshots, plan.instances, instance);
   const running = local?.inFlight;
   // Existing workers can outlive a smaller allocation. Leave room for them before admitting more.
   const buildOverage = Math.max(0, (running?.build ?? 0) - shares.build);
@@ -26333,7 +26364,11 @@ async function runSweepPinned(
       // W1-T13991: a head moved under a round that no longer holds the branch replaces that round's spent charge.
       const roundHoldsBranch = deps.fixRoundHoldsBranch === undefined ? undefined
         : () => deps.fixRoundHoldsBranch!(pr, readLedger(deps.ledgerPath));
-      const claim = claimFixAdmissionForPr(deps.fixAdmissionLockDir, pr, capacityClaim, undefined, roundHoldsBranch);
+      const limit = flowShares?.fix ?? deps.flowFixShare;
+      const flow = limit === undefined ? undefined : {
+        limit, location: (deps.flowSnapshot?.location ?? defaultMemoryLedgerLocation)(),
+      };
+      const claim = claimFixAdmissionForPr(deps.fixAdmissionLockDir, pr, capacityClaim, undefined, roundHoldsBranch, flow);
       if (claim.admitted && claim.release) fixCapacityReleases.set(fixCapacityKey(pr), claim.release);
       if (claim.admitted && claim.lock) {
         fixAdmissionLocks.set(fixCapacityKey(pr), { lock: claim.lock, releaseCharge: claim.releaseCharge, handOffCharge: claim.handOffCharge });
@@ -34134,6 +34169,7 @@ async function runSweepLightPassCore(
               repairAdmissionSurface: "light",
               repairAdmissionTelemetry: repairAdmission.snapshot,
               selectAdaptiveReviewWidth: undefined,
+              flowFixShare: flowShares?.fix,
               claimFixAdmission,
             }
           : {
@@ -34144,6 +34180,7 @@ async function runSweepLightPassCore(
               repairAdmissionSurface: "light",
               repairAdmissionTelemetry: repairAdmission.snapshot,
               selectAdaptiveReviewWidth: undefined,
+              flowFixShare: flowShares?.fix,
               claimFixAdmission,
               actionable: (d) => (isReviewLaneDisposition(d) ? false : baseActionable ? baseActionable(d) : true),
               // W1-T2426: name the mechanism, not just the fact. A `post-review` refused HERE was

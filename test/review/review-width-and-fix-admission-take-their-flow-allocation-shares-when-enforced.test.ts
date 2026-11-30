@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { FLOW_SNAPSHOT_SUBDIR, type FlowSnapshot } from "#src/lib/flow-snapshot.js";
 import { initialReviewCapacityState, selectAdaptiveReviewWidth, selectRuntimeReviewWidth } from "#src/lib/review-capacity.js";
 import { writeProviderRoutingStatus } from "#src/lib/provider-routing-status.js";
-import { buildSweepEffects, createSweepFixAdmissionController, DEFAULT_SWEEP_POLICY, fleetWithheldStageMs,
+import { buildSweepEffects, claimFixAdmissionForPr, createSweepFixAdmissionController, DEFAULT_SWEEP_POLICY, fleetWithheldStageMs,
   resetReviewProviderBound, reviewProviderBound, runSweep, runSweepLightPass, withFullSweepRepairAdmission,
   type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -210,6 +210,36 @@ test("W1-T15012 criterion 2: the host budget holds across instances, including z
   assert.deepEqual(await sweep(NOW + MINUTE), legacy, "shadow uses the same admissions as a missing allocation");
   mode("enforce");
   assert.deepEqual(await sweep(NOW + 3 * MINUTE + 1), legacy, "an expired allocation uses the legacy admissions");
+});
+
+test("separate sweep processes cannot take the same last fix slot", t => {
+  const { dir } = ownedFixtureDir(t, "durable-flow-fix-slot");
+  const lockDir = join(dir, "fix-admission");
+  const flow = { limit: 1, location: { dir, scope: "local" as const } };
+  const inputs = { hostWorkerBudget: 8, activeWorkers: 0, queueDepth: 2, reviewReservations: 0, fixShare: 1 };
+  const controller = createSweepFixAdmissionController({ ...inputs, surface: "light" });
+  const owner = claimFixAdmissionForPr(lockDir, pr(1), controller.claim, undefined, undefined, flow);
+  assert.ok(owner.admitted);
+  t.after(() => owner.release?.());
+
+  function oneShot() {
+    const args = JSON.stringify({ lockDir, flow, inputs, pr: pr(2) });
+    const source = `
+      import { claimFixAdmissionForPr, createSweepFixAdmissionController } from "#src/lib/sweep.js";
+      const { lockDir, flow, inputs, pr } = JSON.parse(process.argv[1]);
+      const controller = createSweepFixAdmissionController({ ...inputs, surface: "full" });
+      const grant = claimFixAdmissionForPr(lockDir, pr, controller.claim, undefined, undefined, flow);
+      if (grant.admitted) grant.release();
+      process.stdout.write(JSON.stringify(grant.admitted ? { admitted: true } : grant));
+    `;
+    return JSON.parse(execFileSync(process.execPath,
+      ["--import", "tsx", "--input-type=module", "--eval", source, args], { encoding: "utf8" }));
+  }
+
+  owner.handOffCharge?.();
+  assert.deepEqual(oneShot(), { admitted: false, reason: "flow allocation fix share 1 exhausted — repair remains queued" });
+  owner.release?.();
+  assert.deepEqual(oneShot(), { admitted: true });
 });
 
 test("one-shot sweeps share a host allocation across staggered publications", async t => {

@@ -132,6 +132,8 @@ import type { CostGovernorResult, LightPassScopeName, MemoryGovernorResult, Queu
 // Value imports are cycle-free: sweep.ts imports nothing from here (W1-T3691, W1-T2744).
 import {
   DEFAULT_SWEEP_POLICY,
+  readSweepFlowPlan,
+  sweepFlowPeerOverage,
   drainInboxDraftBatches,
   detectStaleBody,
   trackStaleReviewerSkipRecurrence,
@@ -2067,6 +2069,7 @@ export interface DaemonDeps {
   readFlowAllocation?: (now: number) => FlowAllocationReading;
   flowAllocationInstance?: string;
   flowAllocationPolicyPath?: string;
+  flowAllocationLocation?: Parameters<typeof readSweepFlowPlan>[0]["location"];
   /** The level-triggered PR-pipeline reconciler: the same entry point `rmd sweep` invokes, wired here so
    *  it runs once per poll iteration, re-deriving every open PR to a disposition and taking its gated
    *  action. Best-effort, and called alongside dispatch, never instead of it (W1-T77, ratifies P22).
@@ -5768,27 +5771,51 @@ export async function runDaemon(
   // Match the snapshot publisher's instance identity, derived from the same ledger root.
   const flowInstance = deps.flowAllocationInstance ?? (flowAllocationMode === "enforce" && deps.fleetLane
     ? defaultInstance(dirname(dirname(deps.fleetLane.ledgerPath))).name : undefined);
+  const useSharedFlowPlan = flowAllocationMode === "enforce" &&
+    (deps.readFlowAllocation === undefined || deps.flowAllocationLocation !== undefined);
   const observeFlow = (read: NonNullable<DaemonDeps["readFlowAllocation"]>) => {
     const now = daemonClock.now();
+    const hostWorkerBudget = DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget;
+    const wipLimit = opts.wipLimit ?? DEFAULT_SWEEP_POLICY.wipLimit;
     let observation: FlowAllocationReading;
-    try { observation = read(now); }
-    catch (error) {
+    let plan: ReturnType<typeof readSweepFlowPlan>;
+    try {
+      observation = read(now);
+      if (useSharedFlowPlan && observation.snapshots.length > 0) {
+        plan = readSweepFlowPlan({ now, snapshots: observation.snapshots, hostWorkerBudget, wipLimit,
+          location: deps.flowAllocationLocation });
+      }
+    } catch (error) {
       // An unreadable allocation leaves the legacy lane budget in force. The tick row records the read failure.
       observation = { snapshots: [], unreadable_snapshots: 0, snapshot_read_error: reportingFaultDetail(error) };
     }
     const { snapshots, ...reading } = observation;
-    const allocation = computeFlowAllocation({ snapshots, now, mode: flowAllocationMode,
-      hostWorkerBudget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget,
-      wipLimit: opts.wipLimit ?? DEFAULT_SWEEP_POLICY.wipLimit });
+    const allocation = computeFlowAllocation({ snapshots: useSharedFlowPlan ? [] : snapshots, now,
+      mode: flowAllocationMode, hostWorkerBudget, wipLimit });
+    if (plan !== undefined) {
+      allocation.instances = plan.instances.map(row => ({
+        ...row, in_flight: snapshots.find(sample => sample.snapshot.instance === row.instance)?.inFlight ?? null,
+      }));
+      allocation.unallocated = hostWorkerBudget - plan.instances.reduce((sum, row) =>
+        sum + row.shares.build + row.shares.review + row.shares.fix, 0);
+    }
     return { allocation, snapshots, reading };
   };
   const enforceBuildShare = (room: number, buildsInFlight: number, observed?: ReturnType<typeof observeFlow>) => {
     if (room <= 0 || flowAllocationMode !== "enforce" || flowInstance === undefined || !readFlowAllocation) return { budget: room };
-    const { allocation, snapshots } = observed ?? observeFlow(readFlowAllocation);
-    const instance = allocation.instances.find(row => row.instance === flowInstance);
-    const stages = snapshots.find(row => row.snapshot.instance === flowInstance)?.snapshot.stages;
+    const { allocation, snapshots } = (useSharedFlowPlan ? undefined : observed) ?? observeFlow(readFlowAllocation);
+    const planned = allocation.instances.find(row => row.instance === flowInstance);
+    const local = snapshots.find(row => row.snapshot.instance === flowInstance);
+    const running = local?.inFlight;
+    const peerOverage = useSharedFlowPlan ? sweepFlowPeerOverage(snapshots, allocation.instances, flowInstance) : 0;
+    const overage = planned === undefined ? 0 : peerOverage + Math.max(0,
+      (running?.review ?? 0) + (running?.fix ?? 0) - planned.shares.review - planned.shares.fix);
+    const instance = planned === undefined ? undefined : {
+      ...planned, shares: { ...planned.shares, build: Math.max(0, planned.shares.build - overage) },
+    };
+    const stages = local?.snapshot.stages;
     return laneDispatchDecision({ laneCount: room, flowAllocation: {
-      mode: allocation.mode, instance, buildsInFlight,
+      mode: allocation.mode, instance, buildsInFlight: Math.max(buildsInFlight, running?.build ?? 0),
       reviewBacklog: stages ? stages.fleet.awaiting_review + stages.operator.awaiting_review : 0,
     } });
   };
