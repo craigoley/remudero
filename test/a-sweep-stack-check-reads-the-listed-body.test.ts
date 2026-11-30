@@ -40,6 +40,20 @@ test("a listed stacked body still reads each declared parent live", () => {
   assert.deepEqual(rest.paths, ["repos/craigoley/remudero/pulls/5002"], "only the parent is read, never the child");
 });
 
+test("a listed body stacked on another repository reads that parent from its own repository", () => {
+  const paths: string[] = [];
+  const fetch = (args: string[]): unknown => {
+    paths.push(args[1] ?? "");
+    if (args[1] !== "repos/craigoley/remudero-ops/pulls/5002") throw new Error(`unexpected read ${args[1]}`);
+    return { state: "open", merged_at: null };
+  };
+  const check = stackPrerequisiteFromRest(`${URL}/5003`, fetch, "Stacked on craigoley/remudero-ops#5002");
+  assert.equal(check.state, "blocked");
+  assert.deepEqual(check.openParentNumbers, [5002]);
+  assert.equal(check.detail, "declared parent(s) craigoley/remudero-ops#5002 are not merged");
+  assert.deepEqual(paths, ["repos/craigoley/remudero-ops/pulls/5002"], "never the child's own repository");
+});
+
 test("the sweep adapter passes the view body so an unstacked pull request costs no read", () => {
   const restPaths: string[] = [];
   const effects = buildSweepEffects({
