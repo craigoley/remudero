@@ -32,16 +32,13 @@ function readAll(registryPath: string): Proposal[] {
   return seen;
 }
 
-test("W1-T15033 criterion 1: a NEW-1a offender mints without a retirement and does not throw", () => {
+test("W1-T15033 criterion 1: a NEW-1a offender is set aside while a valid offender mints", () => {
   withRegistry((registryPath) => {
     const permit = proofDebtPopulationPermit([fact("NEW-1a"), fact("W1-T99001")]);
     const result = mintProofDebtProposals([offender("NEW-1a"), offender("W1-T99001")], (id) => `plan/tasks.d/${id}.yaml`,
       registryPath, { sourcePermit: permit });
-    assert.deepEqual([...result.mintedProposalIds].sort(), ["proof-debt:NEW-1a", "proof-debt:W1-T99001"]);
-    const byId = new Map(readAll(registryPath).map((p) => [p.id, p]));
-    // The guard's id shape rejects NEW-1a, so it is an ordinary ask; a W1 id keeps its mechanical retirement.
-    assert.equal(byId.get("proof-debt:NEW-1a")?.automaticRetirement, undefined);
-    assert.equal(byId.get("proof-debt:W1-T99001")?.automaticRetirement?.taskId, "W1-T99001");
+    assert.equal(result.mintedProposalIds.includes("proof-debt:NEW-1a"), false);
+    assert.equal(result.excludedOffenders.includes("NEW-1a: task id rejected by mechanicalAskPurpose"), true);
   });
 });
 

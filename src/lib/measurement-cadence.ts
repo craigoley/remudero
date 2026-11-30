@@ -1437,55 +1437,63 @@ export function mintProofDebtProposals(
 
   let mintedProposalIds: string[] = [];
   let excludedOffenders: string[] = [];
+  // Reject purpose-invalid task ids before opening the proposal registry update. Besides avoiding
+  // an unstampable proposal, this keeps malformed placeholders out of the registry transaction.
+  const byTask = new Map<string, { shardPath: string; rows: ProofQueueAuditOffender[] }>();
+  for (const { o, shardPath } of ordered) {
+    const seen = byTask.get(o.taskId);
+    if (seen) seen.rows.push(o);
+    else byTask.set(o.taskId, { shardPath, rows: [o] });
+  }
+  const mintable: { taskId: string; proposal: Proposal }[] = [];
+  for (const [taskId, { shardPath, rows }] of byTask) {
+    const id = proofDebtProposalId({ taskId });
+    // ONE ANCHOR PER CRITERION: `classifyProposal` re-greps each, so fixing any criterion
+    // drifts the evidence and redrafts the remaining ask instead of retaining a stale proof.
+    const anchors: EvidenceAnchor[] = rows.map((o) => ({
+      description: `${o.taskId} criterion ${o.criterionIndex} (${o.cause}) still cannot resolve its own proof`,
+      pattern: o.proof,
+      path: shardPath,
+    }));
+    const detail = rows
+      .map((o) => `criterion ${o.criterionIndex} (${o.cause}) — "${o.claim}"`)
+      .join("; ");
+    const proposal: Proposal = {
+      id,
+      summary:
+        `proof-debt: ${taskId} has ${rows.length} criterion(s) whose proof cannot resolve against the ` +
+        `checkout (rmd proof-queue-audit): ${detail}.`,
+      evidenceAnchors: anchors,
+    };
+    const criteriaDigest = inboxSemanticDigest(anchors);
+    // The shape check only needs a well-formed task digest. The stamp gets its real digest from the permit.
+    if (!mechanicalAskPurpose({
+      ...proposal,
+      automaticRetirement: {
+        producer: "proof-queue-audit-v1",
+        kind: "mechanical-task",
+        taskId,
+        criteriaDigest,
+        proposalDigest: inboxMechanicalProposalDigest(proposal),
+        taskDigest: criteriaDigest,
+      },
+    })) {
+      excludedOffenders.push(`${taskId}: task id rejected by mechanicalAskPurpose`);
+      continue;
+    }
+    mintable.push({ taskId, proposal });
+  }
+  if (mintable.length === 0) {
+    return { status: "backlog", mintedProposalIds, excludedOffenders };
+  }
   updateProposalRegistry(
     registryPath,
     (current) => {
       const existingIds = new Set(current.map((p) => p.id));
       const additions: Proposal[] = [];
       mintedProposalIds = [];
-      excludedOffenders = [];
-      // W1-T3385b: one ordered ask per task, retaining every criterion's evidence anchor.
-      const byTask = new Map<string, { shardPath: string; rows: ProofQueueAuditOffender[] }>();
-      for (const { o, shardPath } of ordered) {
-        const seen = byTask.get(o.taskId);
-        if (seen) seen.rows.push(o);
-        else byTask.set(o.taskId, { shardPath, rows: [o] });
-      }
-      for (const [taskId, { shardPath, rows }] of byTask) {
+      for (const { taskId, proposal } of mintable) {
         const id = proofDebtProposalId({ taskId });
-        // ONE ANCHOR PER CRITERION: `classifyProposal` re-greps each, so fixing any criterion
-        // drifts the evidence and redrafts the remaining ask instead of retaining a stale proof.
-        const anchors: EvidenceAnchor[] = rows.map((o) => ({
-          description: `${o.taskId} criterion ${o.criterionIndex} (${o.cause}) still cannot resolve its own proof`,
-          pattern: o.proof,
-          path: shardPath,
-        }));
-        const detail = rows
-          .map((o) => `criterion ${o.criterionIndex} (${o.cause}) — "${o.claim}"`)
-          .join("; ");
-        const proposal: Proposal = {
-          id,
-          summary:
-            `proof-debt: ${taskId} has ${rows.length} criterion(s) whose proof cannot resolve against the ` +
-            `checkout (rmd proof-queue-audit): ${detail}.`,
-          evidenceAnchors: anchors,
-        };
-        const criteriaDigest = inboxSemanticDigest(anchors);
-        // The shape check only needs a well-formed task digest. The stamp gets its real digest from the permit.
-        if (!mechanicalAskPurpose({
-          ...proposal,
-          automaticRetirement: {
-            producer: "proof-queue-audit-v1",
-            kind: "mechanical-task",
-            taskId,
-            criteriaDigest,
-            proposalDigest: inboxMechanicalProposalDigest(proposal),
-            taskDigest: criteriaDigest,
-          },
-        })) {
-          excludedOffenders.push(`${taskId}: task id rejected by mechanicalAskPurpose`);
-          continue;
-        }
         if (existingIds.has(id)) continue; // already open — idempotent, never re-drafted
         if (additions.length >= ADOPTION_MINT_CEILING) {
           excludedOffenders.push(taskId); // named, never dropped
