@@ -1869,9 +1869,9 @@ import { prBodyDigest } from "./lib/sweep.js";
 import { diagnoseBodyDefects, rewriteCriterionProofs } from "./lib/body-repair.js";
 import { criterionFieldTampered, filingSelfCreditCheck, missingReviewReuseFact, priorPostedReviewRow, proofChildEnv, proofSandboxArgv, proofSandboxStatus, ProofSandboxUnavailableError } from "./lib/review.js";
 import { inertAcceptanceProofs, PR_BODY_ACCEPTANCE_GRAMMAR } from "./lib/proof-grammar.js";
-import { type BaseProofGrader, diffAnchor, mainRepairAcceptanceFor, mainRepairRevertCriteria, type MainRepairRevertEvidence, revertProofGroups, selectRevertProofs, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
+import { type BaseProofGrader, diffAnchor, mainRepairAcceptanceFor, mainRepairRevertCriteria as collectRevertCriteria, type MainRepairRevertEvidence, revertProofGroups, selectRevertProofs, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
 import { checkProofBaseGrader } from "./lib/repair-proof-grader.js";
-export { diffAnchor, mainRepairRevertCriteria };
+export { diffAnchor };
 export type { DiffAnchor, DiffAnchorUnavailableReason } from "./lib/main-repair-acceptance.js";
 import { alertFixBodyDeps, judgeOpenedAlertFixBody, type AlertFixAcceptanceCheck, type AlertFixBodyRead } from "./lib/alert-fix-body.js";
 import { baseLacksPrAddedExports } from "./lib/proof-missing-export.js";
@@ -42698,6 +42698,8 @@ async function openCheckedRepairPr(
     return undefined;
   }
 }
+
+export const mainRepairRevertCriteria = collectRevertCriteria;
 
 /** The revert PR body: the failing check, the fix PR, and why that fix was not enough. */
 export function mainRepairRevertBody(request: MainRepairRevertRequest, evidence: MainRepairRevertEvidence = {}): string {
