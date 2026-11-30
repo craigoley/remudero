@@ -54,6 +54,10 @@ test("W1-T15200: a processGroup call returns git's stdout, fails as execFile doe
   assert.match(String(failed.message), /^Command failed: git -C .* rev-parse --verify/);
 
   await assert.rejects(
+    hostWorktreeGitAsync(repo.dir, ["rev-parse", "HEAD"], { processGroup: true, maxBuffer: 1 }),
+    { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", stdout: head[0] },
+  );
+  await assert.rejects(
     hostWorktreeGitAsync(repo.dir, ["hash-object", "--stdin"], { processGroup: true, input: "blob" }),
     /a processGroup call takes no input/,
   );
@@ -69,12 +73,12 @@ test("W1-T15200: a processGroup call stopped at its bound stops the helper git f
     for (const pid of pids()) if (running(pid)) process.kill(pid, "SIGKILL");
     rmSync(bin, { recursive: true, force: true });
   });
-  // The stand-in git forks a helper that inherits its stdout and stderr, as git-remote-https does, and waits on it.
+  // The helper keeps both pipes open after the group leader exits. The integrated cadence test covers a live leader.
   writeFileSync(join(bin, "git"), [
     "#!/bin/sh",
     '"$RMD_GROUP_GIT_NODE" -e \'setInterval(() => {}, 1_000)\' &',
     'echo "$$ $!" > "$RMD_GROUP_GIT_PIDS"',
-    "wait",
+    "exit 0",
   ].join("\n") + "\n", { mode: 0o755 });
 
   const started = performance.now();

@@ -286,4 +286,3 @@ test("W1-T15200 criterion 4: the child writes the same pair row and cadence mark
   assert.equal(await run(2), 0);
   assert.equal(readFileSync(wipeTestCadenceMarkerPath(child.root), "utf8"), readFileSync(wipeTestCadenceMarkerPath(legacy.root), "utf8"));
 });
-
