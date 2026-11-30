@@ -31,7 +31,7 @@ const claim: Row = {
   owner_pid: process.pid, owner_started_at: "2026-11-29T08:00:00Z",
 };
 
-function post(state: "pending" | "success" | "failure", ts = CLAIMED_AT): Row {
+function post(state: "pending" | "success" | "failure" | undefined, ts = CLAIMED_AT): Row {
   return { ...identity, ts, run_id: OWNER_RUN, step: "review.posted", state };
 }
 
@@ -83,9 +83,9 @@ test("W1-T15330 criterion 1: a pending claim post followed by a start failure is
 });
 
 test("W1-T15330 criterion 2: only a success or failure post marks a review key delivered", async (t) => {
-  for (const state of ["pending", "success", "failure"] as const) {
+  for (const state of [undefined, "pending", "success", "failure"] as const) {
     const result = await observe(t, [claim, post(state), startFailure()]);
-    assert.deepEqual(result.reviewed, state === "pending" ? [HEAD] : [], "posted state " + state);
+    assert.deepEqual(result.reviewed, state === undefined || state === "pending" ? [HEAD] : [], "posted state " + state);
   }
 });
 
