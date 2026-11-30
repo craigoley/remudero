@@ -175,11 +175,12 @@ test("W1-T9502: the real fix rung reuses its ledger answer and names the reused 
       say: () => {}, account: <T>(result: T) => result,
     } };
     assert.equal((await runFixRung(options)).outcome, "handed_off");
-    assert.equal(calls, 1);
+    // W1-T15386: the refused first answer is re-asked once in the same pass before the rung hands off.
+    assert.equal(calls, 2);
     const judged = rows.findLast(row => row.step === "fix.progress_judged")!;
     Object.assign(judged, { verdict: "continue", reason: "fixture's recorded answer permits this exact repair" });
     assert.equal((await runFixRung(options)).outcome, "fixed");
-    assert.equal(calls, 1, "the second rung does not ask the model again");
+    assert.equal(calls, 2, "the second rung does not ask the model again");
     assert.equal(workers, 1);
     assert.equal(rows.findLast(row => row.step === "fix.progress_reused")?.judged_at, judged.ts);
   } finally { rmSync(root, { recursive: true, force: true }); }
