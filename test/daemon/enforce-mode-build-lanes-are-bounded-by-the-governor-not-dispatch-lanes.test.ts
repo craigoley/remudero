@@ -13,6 +13,7 @@ import { setImmediate as drainMicrotasks } from "node:timers/promises";
 import { test } from "node:test";
 
 import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { laneTarget, type LaneGovernorPorts, type LaneMemoryReading, type LaneTargetPrevious } from "#src/lib/lane-governor.js";
 import { loadPlan } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
@@ -78,6 +79,7 @@ async function harness(o: { mode: "shadow" | "enforce"; fits: number; cpus?: num
   const run = runDaemon(
     loadPlan(planFile),
     {
+      ...hostIndependentDaemonDeps(),
       refreshMerged: () => (id: string) => merged.has(id),
       refreshMergedAsync: async () => (id: string) => merged.has(id),
       log,
