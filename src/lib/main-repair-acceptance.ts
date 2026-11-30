@@ -22,7 +22,8 @@ import {
 } from "./review.js";
 
 export type DiffAnchorUnavailableReason = "no-diff" | "unparseable" | "no-safe-candidate";
-export type DiffAnchor = { kind: "anchored"; path: string; line: string; proof: string } | { kind: "unavailable"; reason: DiffAnchorUnavailableReason };
+type AnchoredDiffLine = { kind: "anchored"; path: string; line: string; proof: string };
+export type DiffAnchor = AnchoredDiffLine | { kind: "unavailable"; reason: DiffAnchorUnavailableReason };
 const DIFF_ANCHOR_MIN_LENGTH = 8;
 
 function escapeGrepLiteral(line: string): string {
@@ -49,11 +50,18 @@ function addedLineIsComment(path: string, line: string, lineNumber: number | und
   return matchedLinesAreAllComments([`0:${line}`], { pattern: line, fileText: "", path });
 }
 
-/** The first ADDED line of a unified diff (`git diff` or `gh pr diff`) that yields a grep proof the reviewer can run
- *  and that cannot already match at the merge base. A line the same diff also REMOVES is a move, so it is skipped,
- *  and so is a line the reviewer would read as a comment (W1-T11291: such a grep grades `executed_stale`). */
+/** The first added line eligible to anchor a grep proof. */
 export function diffAnchor(diffText: string | undefined, readFile?: DiffAnchorFileReader): DiffAnchor {
-  if (diffText === undefined || diffText.trim() === "") return { kind: "unavailable", reason: "no-diff" };
+  const first = diffAnchorCandidates(diffText, readFile).next();
+  return first.done ? { kind: "unavailable", reason: first.value } : first.value;
+}
+
+/** Added lines eligible for grep, skipping moves and comment-only matches. A candidate may still match at base. */
+export function* diffAnchorCandidates(
+  diffText: string | undefined,
+  readFile?: DiffAnchorFileReader,
+): Generator<AnchoredDiffLine, DiffAnchorUnavailableReason> {
+  if (diffText === undefined || diffText.trim() === "") return "no-diff";
   const added: Array<{ path: string; line: string; lineNumber: number | undefined }> = [];
   const removed = new Set<string>();
   let file: string | undefined;
@@ -84,7 +92,7 @@ export function diffAnchor(diffText: string | undefined, readFile?: DiffAnchorFi
       if (newLine !== undefined) newLine += 1;
     } else if (raw.startsWith(" ") && newLine !== undefined) newLine += 1;
   }
-  if (!sawHeader) return { kind: "unavailable", reason: "unparseable" };
+  if (!sawHeader) return "unparseable";
   const texts = new Map<string, string | undefined>();
   const textAt = (path: string): string | undefined => {
     if (!texts.has(path)) texts.set(path, readFile?.(path));
@@ -101,9 +109,9 @@ export function diffAnchor(diffText: string | undefined, readFile?: DiffAnchorFi
     // The proof must survive the block it is written into, verbatim.
     const roundTrip = parseAcceptanceBlock(renderAcceptanceBlock([{ claim: "anchor", proof }]));
     if (roundTrip.length !== 1 || roundTrip[0].proof !== proof) continue;
-    return { kind: "anchored", path, line, proof };
+    yield { kind: "anchored", path, line, proof };
   }
-  return { kind: "unavailable", reason: "no-safe-candidate" };
+  return "no-safe-candidate";
 }
 
 export type MainRepairAcceptanceVerdict =
@@ -166,6 +174,40 @@ function withAcceptanceCriteria(body: string, criteria: AcceptanceCriterion[]): 
  *  there (`rmd check-proof --base` exit 5), `discriminates` when head and base disagree, `unknown` for anything else. */
 export type BaseProofGrade = "discriminates" | "stale" | "unknown";
 export type BaseProofGrader = (proof: string) => Promise<BaseProofGrade>;
+
+/** The grep dialect requires a match. For a removal-only revert, a changed suite present on both sides can prove it. */
+export function revertDiffTestCriteria(diffText: string | undefined): AcceptanceCriterion[] {
+  const paths = new Set<string>();
+  for (const [, path] of (diffText ?? "").matchAll(/^--- a\/[^\r\n]+\r?\n\+\+\+ b\/(\S+)\r?$/gm)) {
+    paths.add(path!);
+  }
+  return redSuiteCriteria([...paths], new Set()).filter(({ proof }) => {
+    const parsed = parseWhitelistedProof(proof);
+    return parsed?.kind === "test" && !parsed.nameFiltered;
+  });
+}
+
+/** Prefer the first group with a proof that passes at head and misses at base. Grade each distinct proof once. */
+export async function selectRevertProofs(
+  groups: Iterable<AcceptanceCriterion[]>,
+  grade: BaseProofGrader,
+): Promise<{ criteria: AcceptanceCriterion[]; stale: string[] }> {
+  const seen = new Set<string>();
+  const stale: string[] = [];
+  for (const group of groups) {
+    const criteria: AcceptanceCriterion[] = [];
+    for (const criterion of group) {
+      const { proof } = criterion;
+      if (seen.has(proof)) continue;
+      seen.add(proof);
+      const result = await grade(proof);
+      if (result === "discriminates") criteria.push(criterion);
+      if (result === "stale") stale.push(proof);
+    }
+    if (criteria.length > 0) return { criteria, stale };
+  }
+  return { criteria: [], stale };
+}
 
 export type StaleRepairProofVerdict =
   | { body: string; stale: []; resolution: "kept" }

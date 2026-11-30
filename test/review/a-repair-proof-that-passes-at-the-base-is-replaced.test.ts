@@ -8,12 +8,20 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 
+import type { Config } from "#src/lib/config.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { type BaseProofGrade, withoutStaleRepairProofs } from "#src/lib/main-repair-acceptance.js";
 import { CHECK_PROOF_EXIT } from "#src/lib/check-proof.js";
 import { checkProofBaseGrader, gradeFromCheckProofExit, runCheckProofChild } from "#src/lib/repair-proof-grader.js";
-import { parseAcceptanceBlock } from "#src/lib/review.js";
+import { parseAcceptanceBlock, parseWhitelistedProof } from "#src/lib/review.js";
+import { readLedgerLines } from "#src/lib/status.js";
+import { mainRepairRevertCriteria, openMainRepairRevertPr, repairProofGraderFor } from "#src/run-task.js";
+import { gitRepo, GIT_REPO_FIXTURE_IDENTITY } from "#test/helpers/git-repo.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const SUITE = "test/proof-spawner-env-isolation.test.ts";
@@ -120,4 +128,76 @@ test("W1-T13351: a check-proof child killed at its loop-time budget grades unkno
   assert.equal(await runCheckProofChild(["-e", "setTimeout(() => {}, 30000)"], { cwd: process.cwd(), timeoutMs: 300 }), null);
   assert.equal(await runCheckProofChild(["-e", "process.exit(5)"], { cwd: process.cwd(), timeoutMs: 10_000 }), 5);
   assert.equal(await runCheckProofChild(["-e", "0"], { cwd: process.cwd(), timeoutMs: 10_000 }), 0);
+});
+
+const revertRequest = (sha: string) => ({
+  branch: "main", headSha: sha, offendingSha: sha, failingChecks: ["ci"], whyFixInsufficient: "the fix stalled",
+});
+
+test("the revert grader reads the real executor's stale exit", async (t) => {
+  const repo = gitRepo({ scope: t });
+  writeFileSync(join(repo.dir, "marker.txt"), "stable marker\n");
+  repo.git("add", "marker.txt");
+  repo.git("commit", "-qm", "add the marker");
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  const grade = repairProofGraderFor(repo.dir, REPO_ROOT);
+  assert.ok(grade);
+  assert.equal(await grade("grep: stable marker in marker.txt"), "stale");
+});
+
+test("W1-T15040 criterion 1: an add-only merge yields a surviving test proof that fails at base and passes after revert", (t) => {
+  const repo = gitRepo({ scope: t });
+  const path = "test/fixture.test.mjs";
+  const pass = 'import { test } from "node:test";\ntest("passing test", () => {});\n';
+  mkdirSync(join(repo.dir, "test"));
+  writeFileSync(join(repo.dir, path), pass);
+  repo.git("add", path);
+  repo.git("commit", "-qm", "green");
+  writeFileSync(join(repo.dir, path), pass + 'test("regression", () => { throw new Error("regression"); });\n');
+  repo.git("commit", "-qam", "add a regression");
+  const base = repo.git("rev-parse", "HEAD");
+  const atBase = repo.addWorktree(join(repo.dir, "proof-base"), "proof-base", base);
+  repo.git("revert", "--no-edit", base);
+  const revertDiff = repo.git("diff", "-U0", base, "HEAD");
+  const [criterion] = mainRepairRevertCriteria(revertRequest(base), { revertDiff });
+  assert.equal(criterion?.proof, `unit test: ${path}`);
+  const parsed = parseWhitelistedProof(criterion.proof!);
+  assert.equal(parsed?.kind, "test");
+  const run = (cwd: string) => execFileSync(process.execPath, ["--test", "--test-reporter=tap", parsed.args.at(-1)!], {
+    cwd, encoding: "utf8", stdio: "pipe", env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+  });
+  assert.throws(() => run(atBase.dir), { status: 1, stdout: /not ok \d+ - regression/ });
+  assert.match(run(repo.dir), /ok \d+ - passing test/);
+});
+
+test("W1-T15040 criterion 2: a revert with only stale proof candidates is refused before push or PR creation", async (t) => {
+  const root = ownedFixtureDir(t, "t15040-revert").dir;
+  const origin = gitRepo({ bare: true, scope: t });
+  const seed = gitRepo({ scope: t });
+  seed.addRemote("origin", origin.dir);
+  writeFileSync(join(seed.dir, "README.md"), "an add-only merge\n");
+  seed.git("add", "README.md");
+  seed.git("commit", "-qm", "add a readme line");
+  const base = seed.git("rev-parse", "HEAD");
+  seed.git("push", "--quiet", "origin", "main");
+  const checkout = join(root, "repos", "fixture-repo");
+  mkdirSync(join(root, "repos"));
+  execFileSync("git", ["clone", "--quiet", origin.dir, checkout]);
+  execFileSync("git", ["-C", checkout, "config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name]);
+  execFileSync("git", ["-C", checkout, "config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email]);
+  const ledgerPath = join(root, "ledger.ndjson");
+  const graded: string[] = [];
+  let opened = 0;
+  const outcome = await withLiveWritesAllowed(() => openMainRepairRevertPr(
+    "fixture-owner", "fixture-repo", { root } as Config, revertRequest(base), ledgerPath, "T15040",
+    async () => { opened += 1; return { html_url: "https://github.com/fixture-owner/fixture-repo/pull/1" }; },
+    [SUITE],
+    () => async (proof) => { graded.push(proof); return "stale"; },
+  ));
+  assert.deepEqual(graded, [`unit test: ${SUITE}`]);
+  assert.deepEqual(outcome, { refused: "no-discriminating-proof" });
+  assert.equal(opened, 0);
+  assert.equal(origin.git("for-each-ref", "--format=%(refname:short)", "refs/heads/"), "main");
+  const rows = readLedgerLines(ledgerPath).filter((row) => row.step === "main-repair.revert_refused"); // ledger-read-intent: live
+  assert.deepEqual(rows.map((row) => row.reason), ["no-discriminating-proof"]);
 });

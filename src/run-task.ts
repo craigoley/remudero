@@ -1869,7 +1869,10 @@ import { prBodyDigest } from "./lib/sweep.js";
 import { diagnoseBodyDefects, rewriteCriterionProofs } from "./lib/body-repair.js";
 import { criterionFieldTampered, filingSelfCreditCheck, missingReviewReuseFact, priorPostedReviewRow, proofChildEnv, proofSandboxArgv, proofSandboxStatus, ProofSandboxUnavailableError } from "./lib/review.js";
 import { inertAcceptanceProofs, PR_BODY_ACCEPTANCE_GRAMMAR } from "./lib/proof-grammar.js";
-import { type BaseProofGrader, diffAnchor, mainRepairAcceptanceFor, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
+import {
+  type BaseProofGrader, diffAnchor, diffAnchorCandidates, mainRepairAcceptanceFor, revertDiffTestCriteria,
+  selectRevertProofs, withoutStaleRepairProofs,
+} from "./lib/main-repair-acceptance.js";
 import { checkProofBaseGrader } from "./lib/repair-proof-grader.js";
 export { diffAnchor };
 export type { DiffAnchor, DiffAnchorUnavailableReason } from "./lib/main-repair-acceptance.js";
@@ -42195,10 +42198,25 @@ export interface AlertFixDispatchDeps {
 
 /** W1-T13351 — the real repair-proof grader: check-proof from the repair worktree against its merge base with
  *  origin/main, `undefined` when git cannot name that merge base. */
-export function repairProofGraderFor(worktreePath: string): BaseProofGrader | undefined {
+export function repairProofGraderFor(worktreePath: string, revertExecutorRoot?: string): BaseProofGrader | undefined {
   try {
     const mergeBase = hostWorktreeGitAtTopLevel(worktreePath, ["merge-base", "origin/main", "HEAD"]).trim();
-    return mergeBase === "" ? undefined : checkProofBaseGrader(worktreePath, mergeBase);
+    if (mergeBase === "") return undefined;
+    if (revertExecutorRoot === undefined) return checkProofBaseGrader(worktreePath, mergeBase);
+    return checkProofBaseGrader(revertExecutorRoot, mergeBase, async (argv, { timeoutMs }) => {
+      try {
+        const { stdout } = await execFileRouted(process.execPath, argv, {
+          cwd: worktreePath, encoding: "utf8", timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024,
+          env: { ...process.env, RMD_SELF_SYNC_DONE: "1" },
+        });
+        // check-proof also exits zero when head passes and the base comparison is inconclusive.
+        return stdout.trimEnd().split("\n").at(-1)?.startsWith("discrimination: discriminates — ") ? CHECK_PROOF_EXIT.pass : null;
+      } catch (error) {
+        // Preserve check-proof's exit code. A spawn failure or killed child leaves the comparison unknown.
+        const code = (error as { code?: unknown }).code;
+        return typeof code === "number" ? code : null;
+      }
+    });
   } catch (error) {
     void error; // the caller ledgers an ungraded body as `proofs_ungraded`
     return undefined;
@@ -42684,28 +42702,44 @@ async function openCheckedRepairPr(
   }
 }
 
-/** W1-T8572 — the revert PR's criteria, executable only: `unit test:` per failing test file the fix request had; with
- *  none, a `grep:` of a line the revert's own diff restores ({@link diffAnchor}); with neither, the dialected
- *  PR-open-time fallback. Never `ci:`, which no reviewer executes. */
-export function mainRepairRevertCriteria(
+interface MainRepairRevertEvidence {
+  testFiles?: readonly string[];
+  revertDiff?: string;
+}
+
+/** Prefer reported failing suites, then a restored line, then surviving suites the diff changes. */
+function* revertProofGroups(
   request: MainRepairRevertRequest,
-  evidence: { testFiles?: readonly string[]; revertDiff?: string } = {},
-): AcceptanceCriterion[] {
+  evidence: MainRepairRevertEvidence,
+): Generator<AcceptanceCriterion[]> {
   const sha = request.offendingSha.slice(0, 12);
   const testFiles = evidence.testFiles ?? [];
-  if (testFiles.length > 0) return testFiles.map((path) => ({ claim: `${path} passes again with ${sha} reverted`, proof: `unit test: ${path}` }));
-  const anchor = diffAnchor(evidence.revertDiff);
-  if (anchor.kind === "anchored") return [{ claim: `reverting ${sha} restores its parent's ${anchor.path}`, proof: anchor.proof }];
-  return PR_OPEN_TIME_ACCEPTANCE_FALLBACK;
+  if (testFiles.length > 0) yield testFiles.map((path) => ({ claim: `${path} passes again with ${sha} reverted`, proof: `unit test: ${path}` }));
+  for (const anchor of diffAnchorCandidates(evidence.revertDiff)) {
+    yield [{ claim: `reverting ${sha} restores its parent's ${anchor.path}`, proof: anchor.proof }];
+  }
+  yield revertDiffTestCriteria(evidence.revertDiff);
+}
+
+export function mainRepairRevertCriteria(
+  request: MainRepairRevertRequest,
+  evidence: MainRepairRevertEvidence = {},
+): AcceptanceCriterion[] {
+  return revertProofGroups(request, evidence).next().value ?? [];
 }
 
 /** The revert PR body: the failing check, the fix PR, and why that fix was not enough. */
-export function mainRepairRevertBody(request: MainRepairRevertRequest, evidence: { testFiles?: readonly string[]; revertDiff?: string } = {}): string {
+export function mainRepairRevertBody(request: MainRepairRevertRequest, evidence: MainRepairRevertEvidence = {}): string {
+  return renderMainRepairRevertBody(request, mainRepairRevertCriteria(request, evidence));
+}
+
+function renderMainRepairRevertBody(request: MainRepairRevertRequest, criteria: AcceptanceCriterion[]): string {
   const taskId = mainRepairRevertTaskId(request.offendingSha);
   const pr = request.offendingPr !== undefined ? `#${request.offendingPr}` : "an unnamed PR";
+  const acceptance = criteria.length === 0 ? [] : [renderAcceptanceBlock(criteria), ""];
   // W1-T10269: a reviewer regression names its outcome-mix evidence, not failing checks.
   const regression = reviewerRegressionRevertText(request);
-  if (regression) return [...regression.lead, "", renderAcceptanceBlock(mainRepairRevertCriteria(request, evidence)), "", `Remudero-Task: ${taskId}`].join("\n");
+  if (regression) return [...regression.lead, "", ...acceptance, `Remudero-Task: ${taskId}`].join("\n");
   return [
     `Reverts \`${request.offendingSha}\` (${pr}), the first red merge on \`${request.branch}\`.`,
     "",
@@ -42715,8 +42749,7 @@ export function mainRepairRevertBody(request: MainRepairRevertRequest, evidence:
     "Opened by the red-main repair lane (W1-T6403) as an ordinary PR: review, CI and branch protection",
     "judge it like any other. It is closed automatically if main turns green on its own head first.",
     "",
-    renderAcceptanceBlock(mainRepairRevertCriteria(request, evidence)),
-    "",
+    ...acceptance,
     `Remudero-Task: ${taskId}`,
   ].join("\n");
 }
@@ -42724,8 +42757,7 @@ export function mainRepairRevertBody(request: MainRepairRevertRequest, evidence:
  * W1-T6403 — ONE revert PR of the offending merge: `git revert --no-edit <sha>` on a fresh branch off
  * origin/main, the branch pushed (never forced, never to main) and the PR opened over REST through
  * `fetch`. A revert that does not apply cleanly is aborted and refused with its conflicting paths.
- * W1-T8572: its body proves the revert with `unit test:` per failing test file the fix request had (`testFiles`)
- * or a `grep:` of a line the revert restores, read from its own diff before the push ({@link mainRepairRevertCriteria}).
+ * The body's acceptance proofs must distinguish the revert from its merge base before the branch is pushed.
  */
 export async function openMainRepairRevertPr(
   owner: string,
@@ -42736,12 +42768,13 @@ export async function openMainRepairRevertPr(
   runId: string,
   fetch: GhApiFetcher = (args) => ghJsonAsync(args),
   testFiles: readonly string[] = [],
-  repairProofGrader: (worktreePath: string) => BaseProofGrader | undefined = repairProofGraderFor,
+  repairProofGrader?: (worktreePath: string) => BaseProofGrader | undefined,
 ): Promise<MainRepairRevertOutcome> {
   const taskId = mainRepairTaskId(request.offendingSha);
   const log = (step: string, extra: Record<string, unknown> = {}) =>
     appendLedger(ledgerPath, { run_id: runId, task_id: taskId, step, lane: "main-repair", ...extra });
-  const repoDir = repo === resolveOwnerRepo().repo ? repoRoot : join(config.root, "repos", repo);
+  const isSelf = repo === resolveOwnerRepo().repo;
+  const repoDir = isSelf ? repoRoot : join(config.root, "repos", repo);
   const branch = `run-${mainRepairRevertTaskId(request.offendingSha)}-${systemClock.now()}`;
   const worktreePath = join(worktreesDir(config), branch);
   try {
@@ -42762,13 +42795,23 @@ export async function openMainRepairRevertPr(
         conflictPaths,
       };
     }
-    const revertDiff = testFiles.length > 0 ? undefined : diffSinceMergeBase(worktreePath);
+    const grade = repairProofGrader
+      ? repairProofGrader(worktreePath)
+      : repairProofGraderFor(worktreePath, isSelf ? worktreePath : repoRoot);
+    const revertDiff = diffSinceMergeBase(worktreePath);
     const evidence = { testFiles, ...(revertDiff === undefined ? {} : { revertDiff }) };
-    const anchor = testFiles.length > 0 ? undefined : diffAnchor(revertDiff);
-    if (anchor?.kind === "unavailable") log("main-repair.revert_anchor_unavailable", { offending_sha: request.offendingSha, reason: anchor.reason });
-    // W1-T13351: a failing suite can pass at the base under the proof executor; grade before the body is opened.
-    const body = await withGradedRepairProofs("main-repair.revert", mainRepairRevertBody(request, evidence), worktreePath,
-      revertDiff ?? diffSinceMergeBase(worktreePath), undefined, repairProofGrader, log);
+    const { criteria, stale } = grade
+      ? await selectRevertProofs(revertProofGroups(request, evidence), grade)
+      : { criteria: [], stale: [] };
+    if (stale.length > 0) log("main-repair.revert.stale_proofs", {
+      stale_proofs: stale, resolution: criteria.length > 0 ? "rewritten" : "refused",
+    });
+    if (criteria.length === 0) {
+      const reason = "no-discriminating-proof";
+      log("main-repair.revert_refused", { branch, offending_sha: request.offendingSha, reason });
+      return { refused: reason };
+    }
+    const body = renderMainRepairRevertBody(request, criteria);
     await gitPushRunBranchAsync(worktreePath, { stdio: "ignore" });
     const subject = request.offendingPr !== undefined ? `revert #${request.offendingPr}` : `revert ${request.offendingSha.slice(0, 12)}`;
     const created = (await fetch(
