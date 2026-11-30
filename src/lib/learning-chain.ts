@@ -1,0 +1,182 @@
+import { createHash } from "node:crypto";
+import { ciLearningGateOf } from "./ci-lesson-recurrence.js";
+
+/**
+ * W1-T15383 — EACH LESSON MEASURED END TO END: finding class -> filed task -> that task's merge -> recurrence after it.
+ *
+ * ci-lesson-recurrence.ts judges a lesson against every PR numbered above its highest evidence PR and calls a lesson
+ * landed when its shard is on main. Neither is the lesson's effect: a PR opened before the lesson's implementation
+ * merged could not have been taught by it. review-finding-outcomes.ts follows a finding only across later heads of
+ * ONE PR, because its lineage key carries the PR URL. This fold joins the links nothing joined:
+ *
+ *   - a lesson's class is its origin's: `ci-learning:<pr>[#rN]:<gate>` -> `ci:<gate>`, `review-finding:<key>` -> `review:<key>`;
+ *   - its task's merge is the earliest merged PR carrying the `Remudero-Task: <id>` trailer, never the shard landing;
+ *   - its recurrence window opens AT THAT MERGE, in the merging PR's repository, over PRs opened after it;
+ *   - a review finding's class is task-free: category, path and normalized mechanism, never the PR-scoped lineage key.
+ *
+ * INVARIANT unmerged-is-unmeasurable: a lesson whose task never merged, or that no later PR has exposed, reads
+ * `unmeasurable`. `held` is a claim over a non-empty exposed set or it is not made.
+ *
+ * PURE: ledger rows, filed shards and merged-PR facts are handed in. No clock, no network, no fixed window or count.
+ */
+
+/** The ledger fields this fold reads. `repo` is the row's PR repository, or its source's when the row names none. */
+export interface LearningChainRow {
+  repo: string;
+  step: string;
+  taskId: string | null;
+  prNumber: number | null;
+  /** review.finding: the task-free class key ({@link reviewFindingClassKey}); null when the receipt lacks a field. */
+  findingClassKey?: string | null;
+  /** fix.dispatch: the check names its `ci_failures` carried. */
+  ciFailureChecks?: readonly string[];
+}
+
+/** A filed task record: only an origin naming a finding class makes it a lesson. */
+export interface LearningChainTask {
+  id: string;
+  origin?: string;
+  ci_learning_prs?: readonly number[];
+}
+
+/** One pull request as GitHub reported it: when it opened, when it merged, and the task trailers it carries. */
+export interface LearningChainPull {
+  repo: string;
+  number: number;
+  createdAt: string | null;
+  mergedAt: string | null;
+  trailerTaskIds: readonly string[];
+}
+
+export interface LearningChainInput {
+  rows: readonly LearningChainRow[];
+  /** `undefined` means no shard set was supplied: the unlessoned count is then not a claim that none was filed. */
+  tasks?: readonly LearningChainTask[];
+  pulls: readonly LearningChainPull[];
+}
+
+export type LearningChainVerdict = "held" | "recurred" | "unmeasurable";
+
+export interface LearningChainEntry {
+  class: string;
+  kind: "ci" | "review";
+  taskId: string;
+  origin: string;
+  /** The earliest merge of a PR carrying this task's trailer; absent when none merged. */
+  mergedAt?: string;
+  mergedPr?: string;
+  verdict: LearningChainVerdict;
+  evidence: {
+    /** Why the verdict is `unmeasurable`, when it is. */
+    reason?: "task-not-merged" | "no-pr-opened-after-merge";
+    /** PRs in the merging repository opened after the merge, excluding the lesson task's own. */
+    exposedPrs: number;
+    /** Those of them on which the class recurred, as `owner/repo#n`, ascending. */
+    recurredPrs: string[];
+    /** CI lessons only: the evidence PRs the shard names, kept to show the window does NOT open at them. */
+    evidencePrs?: number[];
+  };
+}
+
+export interface LearningChainReport {
+  basis: "task-merge-window";
+  lessonsSupplied: boolean;
+  chains: LearningChainEntry[];
+  /** Positive control for the count below: distinct review finding classes the fold saw at all. */
+  reviewClassesSeen: number;
+  /** Review finding classes raised on two or more distinct tasks' PRs with no filed lesson of that class. */
+  unlessonedRecurringReviewClasses: number;
+  verdicts: Record<LearningChainVerdict, number>;
+}
+
+const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+
+/** Mechanism text is a reviewer's prose: case, punctuation, quoting and line numbers vary between two raisings of one
+ *  defect, so only the word sequence is kept. */
+export function normalizeFindingMechanism(mechanism: string): string {
+  return mechanism.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim().split(" ")
+    .filter((word) => word.length > 0 && !/^\d+$/.test(word)).join(" ");
+}
+
+/** The task-free class key of a review finding: category, anchor path and normalized mechanism. No PR, head,
+ *  criterion or line, so the same defect raised on another task's PR carries the same key. */
+export function reviewFindingClassKey(finding: { category: unknown; path: unknown; mechanism: unknown }): string | null {
+  const { category, path, mechanism } = finding;
+  if (typeof category !== "string" || !category || typeof path !== "string" || !path || typeof mechanism !== "string") return null;
+  const normalized = normalizeFindingMechanism(mechanism);
+  return normalized ? sha256(JSON.stringify([category, path, normalized])) : null;
+}
+
+/** A lesson's finding class, from its origin; `undefined` for an origin that names none. */
+export function lessonClassOf(origin: string | undefined): { class: string; kind: "ci" | "review"; key: string } | undefined {
+  if (typeof origin !== "string") return undefined;
+  const gate = ciLearningGateOf(origin);
+  if (gate !== undefined) return { class: `ci:${gate}`, kind: "ci", key: gate };
+  const review = /^review-finding:([0-9a-f]{64})$/.exec(origin);
+  return review ? { class: `review:${review[1]}`, kind: "review", key: review[1]! } : undefined;
+}
+
+const prRef = (repo: string, number: number) => `${repo.toLowerCase()}#${number}`;
+
+export function deriveLearningChain(input: LearningChainInput): LearningChainReport {
+  // Two sources over one repository hand in its pulls twice; one PR is one exposure.
+  const pulls = [...new Map(input.pulls.map((pull) => [prRef(pull.repo, pull.number), pull])).values()];
+  // Where each class was raised: the PR refs per class, and the distinct tasks per repo-scoped review class.
+  const raisedOn = new Map<string, Set<string>>();
+  const reviewTasks = new Map<string, Set<string>>();
+  const reviewKeys = new Set<string>();
+  const raise = (cls: string, ref: string) => {
+    const refs = raisedOn.get(cls);
+    if (refs) refs.add(ref); else raisedOn.set(cls, new Set([ref]));
+  };
+  for (const row of input.rows) {
+    if (row.prNumber === null) continue;
+    const ref = prRef(row.repo, row.prNumber);
+    if (row.step === "fix.dispatch") for (const check of row.ciFailureChecks ?? []) raise(`ci:${check}`, ref);
+    if (row.step !== "review.finding" || !row.findingClassKey) continue;
+    raise(`review:${row.findingClassKey}`, ref);
+    reviewKeys.add(row.findingClassKey);
+    // A row with no task id is attributed to its PR, so one PR never counts as two tasks and two PRs never as one.
+    const task = row.taskId ?? `pr:${ref}`;
+    const scoped = `${row.repo.toLowerCase()}\n${row.findingClassKey}`;
+    const tasks = reviewTasks.get(scoped);
+    if (tasks) tasks.add(task); else reviewTasks.set(scoped, new Set([task]));
+  }
+
+  const chains: LearningChainEntry[] = [];
+  const lessonedReviewKeys = new Set<string>();
+  for (const task of input.tasks ?? []) {
+    const lesson = lessonClassOf(task.origin);
+    if (!lesson) continue;
+    if (lesson.kind === "review") lessonedReviewKeys.add(lesson.key);
+    const evidencePrs = lesson.kind === "ci" && task.ci_learning_prs ? { evidencePrs: [...task.ci_learning_prs] } : {};
+    const merge = pulls
+      .filter((pull) => pull.mergedAt !== null && Number.isFinite(Date.parse(pull.mergedAt)) && pull.trailerTaskIds.includes(task.id))
+      .sort((a, b) => Date.parse(a.mergedAt!) - Date.parse(b.mergedAt!))[0];
+    const base = { class: lesson.class, kind: lesson.kind, taskId: task.id, origin: task.origin! };
+    if (merge === undefined) {
+      chains.push({ ...base, verdict: "unmeasurable", evidence: { reason: "task-not-merged", exposedPrs: 0, recurredPrs: [], ...evidencePrs } });
+      continue;
+    }
+    const mergedMs = Date.parse(merge.mergedAt!);
+    const exposed = pulls.filter((pull) => pull.repo.toLowerCase() === merge.repo.toLowerCase()
+      && pull.createdAt !== null && Date.parse(pull.createdAt) > mergedMs && !pull.trailerTaskIds.includes(task.id));
+    const raised = raisedOn.get(lesson.class) ?? new Set<string>();
+    const recurredPrs = exposed.filter((pull) => raised.has(prRef(pull.repo, pull.number)))
+      .sort((a, b) => a.number - b.number).map((pull) => `${pull.repo}#${pull.number}`);
+    const verdict: LearningChainVerdict = recurredPrs.length > 0 ? "recurred" : exposed.length > 0 ? "held" : "unmeasurable";
+    chains.push({ ...base, mergedAt: merge.mergedAt!, mergedPr: `${merge.repo}#${merge.number}`, verdict,
+      evidence: { ...(verdict === "unmeasurable" ? { reason: "no-pr-opened-after-merge" as const } : {}),
+        exposedPrs: exposed.length, recurredPrs, ...evidencePrs } });
+  }
+  chains.sort((a, b) => a.class.localeCompare(b.class) || a.taskId.localeCompare(b.taskId));
+
+  let unlessoned = 0;
+  for (const [scoped, tasks] of reviewTasks) {
+    if (tasks.size >= 2 && !lessonedReviewKeys.has(scoped.slice(scoped.indexOf("\n") + 1))) unlessoned += 1;
+  }
+  const verdicts: Record<LearningChainVerdict, number> = { held: 0, recurred: 0, unmeasurable: 0 };
+  for (const chain of chains) verdicts[chain.verdict] += 1;
+  return { basis: "task-merge-window", lessonsSupplied: input.tasks !== undefined, chains,
+    reviewClassesSeen: reviewKeys.size, unlessonedRecurringReviewClasses: unlessoned, verdicts };
+}

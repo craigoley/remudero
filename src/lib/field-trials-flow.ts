@@ -46,6 +46,8 @@ import { ingestFieldTrialsGithub, pacedGhApiFetch, observedCurrentHeadGreen, par
   type FieldTrialsGithubPass, type FieldTrialsGithubStore, type GithubCursor, type GithubPageFetch,
   type GithubPull, type GithubRepoStore } from "./field-trials-github.js";
 import { fingerprintLedgerLine, ledgerLivePath, ledgerRotationEntries, openLedgerUnion, readLedgerUnionRecords } from "./ledger-union.js";
+import { deriveLearningChain, reviewFindingClassKey, type LearningChainPull, type LearningChainReport, type LearningChainRow,
+  type LearningChainTask } from "./learning-chain.js";
 import { deriveReviewFindingOutcomes, type FindingOutcomeReport, type VerifiedFindingEvidence } from "./review-finding-outcomes.js";
 import { deriveVerifiedReviewFindingEvidence, readReviewFindingEvidence, type FindingEvidenceInput, type FindingEvidenceReport } from "./review-finding-evidence.js";
 import type { TaskCaseFile } from "./task-case-file.js";
@@ -159,6 +161,10 @@ export interface FlowRow {
   findingDroppedCount: number | null;
   findingVerifiedCount: number | null;
   findingUnverifiedCount: number | null;
+  /** W1-T15383: a review.finding's task-free class digest (category, path, normalized mechanism); its prose never leaves. */
+  findingClassKey?: string | null;
+  /** W1-T15383: the check names a fix.dispatch row's `ci_failures` carried. */
+  ciFailureChecks?: string[];
 }
 
 function flowRelevant(row: Record<string, unknown>): boolean {
@@ -268,6 +274,10 @@ export function projectFlowRow(row: Record<string, unknown>, fingerprint: string
       ? row.finding_capture_state as FlowRow["findingCaptureState"] : null,
     findingInvalidCount: nonnegativeInteger(row.finding_invalid_count), findingDroppedCount: nonnegativeInteger(row.finding_dropped_count),
     findingVerifiedCount: nonnegativeInteger(row.finding_verified_count), findingUnverifiedCount: nonnegativeInteger(row.finding_unverified_count),
+    ...(row.step === "review.finding"
+      ? { findingClassKey: reviewFindingClassKey({ category: row.category, path: record(row.anchor)?.path, mechanism: row.mechanism }) } : {}),
+    ...(row.step === "fix.dispatch" && Array.isArray(row.ci_failures)
+      ? { ciFailureChecks: row.ci_failures.flatMap((failure) => text(record(failure)?.check) ?? []) } : {}),
   };
 }
 
@@ -603,6 +613,8 @@ export interface FieldTrialsFlowSnapshot {
     guardrails: Record<string, Partition<ReturnType<typeof guardrailCells>>>;
     /** W1-T12423: private judge figures per source|week|basis|role|model|model surface|corpus digest. Never released. */
     judges: Record<string, Partition<JudgeTrialCell>>;
+    /** W1-T15383: each lesson's finding class, filed task, that task's merge and recurrence after it. Private; never released. */
+    learningChain: LearningChainReport;
   };
   /** W1-T14853: each decision-model candidate's newest replay per role and whether it is stale. Private; a record only. */
   judgeReplayAges: JudgeReplayAge[];
@@ -621,6 +633,8 @@ export interface FieldTrialsFlowInput {
   /** Only an independently authenticated caller may supply this; the default ledger/GitHub path supplies none. */
   verifiedFindingEvidence?: readonly VerifiedFindingEvidence[];
   findingEvidence?: FindingEvidenceInput;
+  /** W1-T15383: filed task records; a lesson is one whose origin names a finding class. Absent, the chain says so. */
+  lessonTasks?: readonly LearningChainTask[];
 }
 
 function stratum(value: string | null): string {
@@ -972,6 +986,8 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
   const privateKeys = new Set<string>();
   const assignmentTelemetry = new Map<string, FieldTrialsFlowSnapshot["assignmentTelemetry"][number]>();
   const findingRows: FlowRow[] = [];
+  const chainRows: LearningChainRow[] = [];
+  const chainPulls: LearningChainPull[] = [];
   const links: FieldTrialsFlowSnapshot["links"] = { prs: 0, matched: 0, ambiguous: 0, unmatched: 0,
     byPath: { trailer: 0, branch: 0, ledger: 0, multiplePaths: 0 }, ledgerPrNotInGithub: 0, githubOnlyTasks: 0,
     unmatchedPrs: [], ambiguousPrs: [] };
@@ -1000,6 +1016,11 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
         deploymentsKnown: Object.keys(store?.deployments ?? {}).length } });
     privateKeys.add(source.repo);
     const pulls = Object.values(store?.pulls ?? {});
+    for (const row of ledgerRows) if (row.step === "review.finding" || row.step === "fix.dispatch")
+      chainRows.push({ repo: row.prRepo ?? source.repo, step: row.step, taskId: row.taskId, prNumber: row.prNumber,
+        findingClassKey: row.findingClassKey ?? null, ciFailureChecks: row.ciFailureChecks ?? [] });
+    for (const pull of pulls) chainPulls.push({ repo: source.repo, number: pull.number, createdAt: pull.createdAt,
+      mergedAt: pull.mergedAt, trailerTaskIds: pull.trailerTaskIds });
     preventionSources.push({ source: source.label, repo: source.repo, evidence: preventionAdoption(ledgerRows, input.asOf) });
     preventionExecutions.push({ source: source.label, repo: source.repo, evidence: ciRemedyExecutionReport(ledgerRows, input.asOf) });
     trialCohorts.push({ source: source.label, repo: source.repo, evidence: servedTrialCohorts(ledgerRows, input.asOf, periodOf) });
@@ -1127,6 +1148,8 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
     // One partition is one cell, so a late row rebuilds only the cell of its own week.
     judges: rebuildFamily("judges", units.judges, prior?.judges, (members) => judgeTrialCells(members.map((unit) => unit.row), periodOf)[0]!,
       rebuilt, reused),
+    learningChain: deriveLearningChain({ rows: chainRows, pulls: chainPulls,
+      ...(input.lessonTasks ? { tasks: input.lessonTasks } : {}) }),
   };
   const githubFresh = (input.githubPass?.pagesRead ?? 0) > 0;
   const anyObserved = githubFresh || provenance.some((source) => source.ledger.state !== "unavailable");
