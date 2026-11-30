@@ -14,6 +14,7 @@ import { assessRefreshClearance, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, r
 import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
+import { typecheckPartialRepair, type PartialRepairTypecheck, type MergedTypecheckPorts } from "../../lib/merge-probe.js";
 import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
 import { readFixScopeHistory } from "../../lib/fix-scope-history.js";
 import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFields, fixRungInputsUnchanged, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, requeuedCheckKeysFromLedger, type JobRequeueOutcome } from "../../lib/sweep.js";
@@ -1843,10 +1844,25 @@ function fixRoundLandingFields(landing: FixRoundLanding | undefined, workerSubty
 
 const isWorkflowPath = (path: string): boolean => path.startsWith(".github/workflows/");
 
+/** The candidate tree with only refused scope paths as the worktree holds them — written through a private index,
+ *  so unrelated worker edits cannot mask a stripped-tree typecheck failure. */
+async function workerEditTree(worktree: string, scratch: string, candidateTree: string, scopePaths: readonly string[]): Promise<string> {
+  const git = (args: string[]) => hostWorktreeGitAsync(worktree, args, { maxBuffer: 1 << 26,
+    env: { GIT_OPTIONAL_LOCKS: "0", GIT_LITERAL_PATHSPECS: "1", GIT_INDEX_FILE: join(scratch, "worker-index") } });
+  await git(["read-tree", candidateTree]);
+  const paths = [...new Set(scopePaths)];
+  const present = paths.filter((path) => existsSync(join(worktree, path)));
+  const absent = paths.filter((path) => !present.includes(path));
+  if (present.length > 0) await git(["add", "-A", "--", ...present]);
+  if (absent.length > 0) await git(["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", ...absent]);
+  return (await git(["write-tree"])).trim();
+}
+
 async function commitPartialScopeRepair(
   worktree: string, base: string, expectedBranch: string | undefined, scopePaths: readonly string[],
   commit: (branch: string) => string | undefined,
-): Promise<{ head?: string; blocked: string[] } | undefined> {
+  typecheckPorts: MergedTypecheckPorts = {},
+): Promise<{ head?: string; blocked: string[]; typecheck?: PartialRepairTypecheck } | undefined> {
   const git = (args: string[]) => hostWorktreeGitAsync(worktree, args, {
     maxBuffer: 1 << 26, env: { GIT_OPTIONAL_LOCKS: "0", GIT_LITERAL_PATHSPECS: "1" },
   });
@@ -1878,17 +1894,37 @@ async function commitPartialScopeRepair(
         const added = commandVerbsAddedByDiff(await git(["show", `${base}:${registry}`]), await git(["show", `${candidate}:${registry}`]));
         if (added?.length !== 0) blocked.push(registry);
       }
-      let head = candidate;
+      const candidateTree = (await git(["rev-parse", `${candidate}^{tree}`])).trim();
+      let tree = candidateTree;
       if (blocked.length > 0) {
         await git(["restore", "--source", base, "--staged", "--", ...blocked]);
-        const tree = (await git(["write-tree"])).trim();
+        tree = (await git(["write-tree"])).trim();
         if (tree === (await git(["rev-parse", `${base}^{tree}`])).trim()) return { blocked };
+      }
+      // W1-T14818: check the exact publishable tree against both the harness candidate and a candidate
+      // augmented only with refused scope edits. The latter preserves left-out scope repairs, while
+      // excluding unrelated worker edits that could otherwise make a passing candidate look broken.
+      let typecheck: PartialRepairTypecheck | undefined;
+      // An unwritable scope-only tree loses one comparison, never the check against the harness candidate.
+      let scopedWorkerTree: string | undefined;
+      try {
+        scopedWorkerTree = await workerEditTree(worktree, scratch, candidateTree, scopePaths);
+      } catch (error) {
+        typecheck = { outcome: "skipped", reason: `the refused scope edits could not be written as a tree: ${String(error)}` };
+      }
+      if (candidateTree !== tree || (scopedWorkerTree !== undefined && scopedWorkerTree !== tree)) {
+        typecheck = await typecheckPartialRepair(worktree, tree, typecheckPorts, candidateTree, scopedWorkerTree);
+      }
+      const blockedPaths = [...new Set([...blocked, ...scopePaths])].sort();
+      if (typecheck?.outcome === "fails") return { blocked: blockedPaths, typecheck };
+      let head = candidate;
+      if (blocked.length > 0) {
         const message = (await git(["show", "-s", "--format=%B", candidate])).trimEnd();
         head = (await git(["commit-tree", tree, "-p", base, "-m", message])).trim();
       }
       await git(["update-ref", branch, head, base]);
       installed = true;
-      return { head, blocked };
+      return { head, blocked: blockedPaths, typecheck };
     } finally {
       try {
         if (!installed) await copyFile(savedIndex, index);
@@ -2436,6 +2472,8 @@ export function withoutOpsCatalogSource<T extends object>(task: T): T {
 }
 
 type FixRungOptions = Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
+  /** Test seam for the stripped-tree typecheck; production uses the shared harness implementation. */
+  partialRepairTypecheck?: MergedTypecheckPorts;
   workerProofIo?: Parameters<typeof runWorkerAcceptanceProofs>[1];
   buildReproductionTree?: typeof buildBaseProofDirAsync;
   hostedProofReader?: HostedFixProofReader;
@@ -5888,8 +5926,16 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           const repair = await commitPartialScopeRepair(opts.worktreePath, base, opts.guardRoundHead ? opts.branch : undefined, paths, (branch) => {
             harnessCommit(fixReport, { ...firstOptions, derivedCommit: derivedFirst ?? derivedFixCommit(opts.task.title, opts.prUrl) }, { branch, base });
             return harnessCommittedSha;
-          });
+          }, opts.partialRepairTypecheck);
           if (repair) heldPaths = repair.blocked.filter((path) => !paths.includes(path)).sort();
+          if (repair?.typecheck?.outcome === "fails") {
+            deps.log("fix.partial_repair_refused", { round_id: roundId, head_sha: priorHeadSha, pr_number: prNumber,
+              blocked_paths: repair.blocked, typecheck_output: repair.typecheck.text });
+          } else if (repair?.typecheck?.outcome === "skipped") {
+            // Its own step: readers of the latest fix.scope_amendment row (the main-owned retry) must not see a skip.
+            deps.log("fix.partial_repair_typecheck", { outcome: "skipped", round_id: roundId,
+              head_sha: priorHeadSha, pr_number: prNumber, blocked_paths: repair.blocked, reason: repair.typecheck.reason });
+          }
           partialHead = repair?.head;
           if (partialHead === undefined) return undefined;
           expectedHeadShaForPush = partialHead;

@@ -11,7 +11,7 @@ import { loadPlan } from "#src/lib/plan.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import {
   currentReviewSignal, trackInFlightReview, drainInFlightReviews, inFlightReviewCount,
-  detachSweepAction, drainDetachedSweepActions,
+  detachSweepAction, drainDetachedSweepActions, trackInboxDraftBatch,
 } from "#src/lib/sweep.js";
 
 function deferred<T>() {
@@ -164,3 +164,29 @@ test("W1-T13888 invariant: a pass that settles inside the limit is waited for an
   assert.equal(h.row("daemon.freshness_pre_exit_pass_abandoned"), undefined);
   assert.equal(h.row("daemon.freshness_drain.completed")?.pass_overlap_ms, 15);
 });
+
+for (const { title, overlap, admittedAtMs, untilLastMs } of [
+  { title: "a draft started at the end of an overlapping pass gets only the remaining restart drain time",
+    overlap: true, admittedAtMs: 55, untilLastMs: 4 },
+  { title: "a draft started after the latch is drained even if its pass has already settled",
+    overlap: false, admittedAtMs: 35, untilLastMs: 19 },
+]) {
+  test(title, async (t) => {
+    const h = await fixture(t, true);
+    const finish = deferred<void>();
+    t.after(() => finish.resolve());
+    await h.latch();
+    if (overlap) await h.exit();
+    h.at(admittedAtMs);
+    await h.admit(() => { void trackInboxDraftBatch(() => finish.promise); });
+    await h.settlePass();
+    if (!overlap) await h.exit();
+    h.at(59); t.mock.timers.tick(untilLastMs); await pump();
+    assert.equal(h.finished(), false, "the batch gets the rest of the original window");
+    h.at(60); t.mock.timers.tick(1); await pump();
+    assert.equal(h.finished(), true, "the batch gets no new deadline when the pass settles");
+    assert.equal((await h.daemon).stopReason, "stale");
+    const waitedOn = h.row("daemon.freshness_drain.completed")?.waited_on as Array<{ what: string; abandoned?: boolean }>;
+    assert.equal(waitedOn.find((item) => item.what === "inbox-draft")?.abandoned, true);
+  });
+}
