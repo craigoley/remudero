@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { writeAtomic } from "../../lib/fs-race-safe.js";
 import { loadConfig, type Config } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { settleReaderAgreement } from "../../lib/sweep.js";
@@ -931,6 +933,24 @@ export function sweepCreditCandidates(
     { creditOverridePath: planCreditOverridePath(checkoutRoot) });
 }
 
+/** 2026-11-29: the least time between two inbox draft batch starts in the daemon's full passes. 11-27 to 11-29 ran
+ *  24 to 29 batches a day, one per slow pass; 50 minutes, at most 28.8 a day, keeps that rate once passes are short. */
+export const INBOX_DRAFT_BATCH_MIN_GAP_MS = 50 * 60_000;
+
+/** The last draft batch start, kept in the state directory so the gap holds across a restart: daemons lived a median
+ *  50.5 minutes (run-task.ts's measured lifetime), so an in-memory start would let nearly every boot start a batch. */
+export const INBOX_DRAFT_BATCH_START_FILE = "inbox-draft-batch-start.json";
+
+/** The stored start, or none when the file is absent, unreadable or names a time after `nowMs`. */
+export function readInboxDraftBatchStartMs(path: string, nowMs: number): number | undefined {
+  try {
+    const startedAtMs = (JSON.parse(readFileSync(path, "utf8")) as { startedAtMs?: unknown }).startedAtMs;
+    return typeof startedAtMs === "number" && Number.isFinite(startedAtMs) && startedAtMs <= nowMs ? startedAtMs : undefined;
+  } catch {
+    return undefined; // deliberate: no readable start is a first boot, so the first full pass may start a batch
+  }
+}
+
 /**
  * The daemon's per-iteration sweep hook (acceptance 4: the SAME runSweep the CLI
  * uses). Best-effort by the DaemonDeps.sweep contract — swallows its own errors so
@@ -1054,6 +1074,12 @@ export function buildSweepHook(
   // W1-T9406: the triage evidence's own slice, held for this daemon's life the same way.
   const escalationTriageEvidence = createEscalationTriageHistoryReader({ slice: ESCALATION_TRIAGE_EVIDENCE_SLICE });
   const draftHook = buildInboxDraftHook(owner, repo, config, runId, log);
+  // 2026-11-29: the draft rung's batch, started at the end of a full pass and not awaited. From 2026-11-24 15:16Z a
+  // backlog of 29-51 due proposals made every pass draft 3 by model call before it settled, about 10 of its 14 minutes.
+  // Batch starts stay paced as the slow passes paced them, so settling sooner does not raise model spend.
+  let draftRunning: Promise<void> | undefined;
+  const draftStartPath = join(config.root, "state", INBOX_DRAFT_BATCH_START_FILE);
+  let draftStartedAtMs = readInboxDraftBatchStartMs(draftStartPath, systemClock.now());
   const planFilingFileCache = createPlanFilingFileCache();
   const reportPlanFilingClassification = createPlanFilingClassificationTelemetry(log);
   // W1-T4476 design (i): loaded ONCE, at daemon-start construction time — the same lifetime as
@@ -1300,9 +1326,24 @@ export function buildSweepHook(
     prelude.write(false);
     // W1-T192: the draft rung (fail-soft internally, its own try/catch) — a fired trigger
     // or an invalidated draft gets redrafted here, on the daemon's cadence, with no CLI
-    // invocation required.
-    if (tail) await tail.time("inbox_draft", () => draftHook(tickRead));
-    else await draftHook(tickRead);
+    // invocation required. One batch at a time: a pass that ends while one runs starts none. The inbox_draft stage
+    // times only the start, since the batch runs on past the pass; its own inbox.draft_batch row reports the batch.
+    const startDraftBatch = async () => {
+      const passEndMs = systemClock.now();
+      if (!draftRunning && (draftStartedAtMs === undefined || passEndMs - draftStartedAtMs >= INBOX_DRAFT_BATCH_MIN_GAP_MS)) {
+        draftStartedAtMs = passEndMs;
+        try {
+          writeAtomic(draftStartPath, JSON.stringify({ startedAtMs: passEndMs }) + "\n");
+        } catch {
+          // deliberate: a lost write costs one early batch after the next restart, never a skipped one
+        }
+        draftRunning = (async () => draftHook(tickRead))()
+          .catch((e: unknown) => log("inbox.draft_rung.error", { error: String((e as Error)?.message ?? e) }))
+          .finally(() => { draftRunning = undefined; });
+      }
+    };
+    if (tail) await tail.time("inbox_draft", startDraftBatch);
+    else await startDraftBatch();
     tail?.write(true);
     return reviewerCodeStale || thisPassPlanOnlyRunBranchReceipts.length > 0 || thisPassReviewInputViews.length > 0
       ? {

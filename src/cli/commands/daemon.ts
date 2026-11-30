@@ -108,7 +108,7 @@ import { type ProjectPlanPhases, loadCreditStore, saveCreditStore, recordCredit,
 import { DEFAULT_SWEEP_POLICY, productionFixPressure, readIdleLightCadence, readObservedReviewMedianMs, withSweepTaskReaders, type OpenPrView } from "../../lib/sweep.js";
 import { startMainEntryWatch } from "../../lib/main-entry.js";
 import { createLiveSetKeeper, createPlanCopyBook, daemonHolderSource, observedPlanSync, startDaemonMemoryCensus } from "../../lib/daemon-memory-census.js";
-import { createEscalationTriageHistoryReader, terminalUnionScans, type EscalationTriageHistoryReader } from "../../lib/sweep.js";
+import { createEscalationTriageHistoryReader, expeditePastWipHistoryReader, terminalUnionScans, type EscalationTriageHistoryReader } from "../../lib/sweep.js";
 import { createDaemonFootprint, daemonFootprintPath, installDaemonFootprint } from "../../lib/daemon-footprint.js";
 import { readHeapAdmissionHoldMode } from "../../lib/daemon-heap-admission-hold.js";
 import { applyDaemonMemoryPolicy, createDaemonMemoryGovernor, createDaemonSlackReclaimer, installDaemonSlackReclaimer, readDaemonMemoryPolicy } from "../../lib/daemon-memory-policy.js";
@@ -597,6 +597,8 @@ export function daemonTargetJobPort(root: string, self: { repo: string }): {
 const TARGET_JOB_DAEMON_DEPS = [
   "checkStop", "checkPause", "checkCostGovernor", "checkQueueGovernor", "checkMemoryGovernor", "memoryReadTracker", "readMemoryStoreFailure",
   "checkQuietHours", "checkHeavyNewBuild", "readUsage", "readLedgerLines", "readDurableReleases",
+  // W1-T15171: the core ledger's expedite history, so a target job's drain and core count one build in flight.
+  "readExpeditePastWipHistory",
 ] as const satisfies readonly (keyof DrainDeps & keyof DaemonDeps)[];
 
 /** Repository reads for one bounded target; host capacity still belongs to the Core daemon. */
@@ -2920,6 +2922,8 @@ export async function daemonCommand(
         // (W1-T4465 design (i)) — never a second GitHub read path — see queueGovernorGateFor's doc.
         checkQueueGovernor: queueGate,
         readQueueAdmission: queueGate.readAdmission,
+        // W1-T15171: one expedited build past a WIP-only hold, counted from the ledger union so a restart keeps it.
+        readExpeditePastWipHistory: expeditePastWipHistoryReader(ledgerPath),
         // HOST MEMORY FLOOR (W1-T5347 wires W1-T1038's memoryGovernorGateFor): a fresh
         // /proc/meminfo reading per consultation, so the per-lane re-check sees each lane's cost.
         // Holds NEW implement dispatch only — never a running worker or a review.

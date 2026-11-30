@@ -2,16 +2,18 @@
 import { findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult, type CatalogTaskContract } from "../../lib/task-lookup.js";
 import { planDestinationRepository } from "../../lib/plan-destination.js";
 import type { RunTaskCommandHost, GitRunner, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, CensusPushRefusal, FixRoundPushReceipt } from "./run-task-verb.js";
-import { buildBaseProofDir, releaseBaseProofDir, type BaseProofDir } from "../../lib/check-proof.js";
+import { buildBaseProofDir, buildBaseProofDirAsync, releaseBaseProofDir, resolveProofPathsAtTree, type BaseProofDir } from "../../lib/check-proof.js";
+import { decideFixReproduction, measureFixReproduction, reproductionCriteria, type FixReproductionDecision } from "../../lib/fix-reproduction-check.js";
 import { conflictRoundProgressVerdict, fixRoundCapabilityFor, judgeFixProgress, resolveFixProgress, rowPrNumber, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict, type FixProgressWorkerProofResult, reviewerProofFailures, unfiledScopeGrant, UNFILED_SCOPE_GRANT_ANSWER } from "../../lib/fix-progress-judge.js";
 import { openEscalationRelease, PARKED_PR_REMEDY_STEP } from "../../lib/parked-pr-remedy.js";
 import { buildFixProgressInputWithHostedProofs, conflictRoundHeldHead, fixRoundArchiveRows, readHostedFixProofResults, readSweepRepairHistory, reservePlanRepairTaskId, type HostedFixProofReader } from "../../lib/sweep.js";
-import { parseWhitelistedProof, execWhitelistedProofAsync, proofChildCommand, buildProofEnv, type AsyncProofSpawner } from "../../lib/review.js";
+import { parseWhitelistedProof, execWhitelistedProofAsync, proofChildCommand, buildProofEnv, resolveNameFilteredCandidatesAsync, type AsyncProofSpawner } from "../../lib/review.js";
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFiles, decideBaseReproduction, type BaseProbeResult } from "../../lib/base-reproduction.js";
 import { assessRefreshClearance, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
 import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead } from "../../lib/fix-round-base.js";
+import { typecheckPartialRepair, type PartialRepairTypecheck, type MergedTypecheckPorts } from "../../lib/merge-probe.js";
 import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
 import { readFixScopeHistory } from "../../lib/fix-scope-history.js";
 import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFields, fixRungInputsUnchanged, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, requeuedCheckKeysFromLedger, type JobRequeueOutcome } from "../../lib/sweep.js";
@@ -27,7 +29,7 @@ import { isPrMergedNow, mergeTargetFromPrUrl } from "../../lib/arm-auto-merge.js
 import { ciFailureLedgerEntry } from "../../lib/ci-friction-gardener.js";
 import { conflictedFilePaths } from "../../lib/hot-file-gardener.js";
 import { billingMode } from "../../lib/env.js";
-import { FIX_MODE_RULES, bodyCoverageSelfHealCriteria, deriveFixMode, fixScopeRegime, outOfDeclaredScopeFiles, renderFixPrompt, renderPrerequisitePrPrompt, sameHeadReviewUnmet, type FixEvidence, type FixReviewFinding } from "../../lib/prompt-render.js";
+import { FIX_MODE_RULES, bodyCoverageSelfHealCriteria, deriveFixMode, fixScopeRegime, outOfDeclaredScopeFiles, renderFixPrompt, renderFixReproductionRequired, renderPrerequisitePrPrompt, sameHeadReviewUnmet, type FixEvidence, type FixReviewFinding } from "../../lib/prompt-render.js";
 import { bakedClosureCatalogDetails } from "../../lib/baked-closure-catalog.js";
 import { escalateWithJudge, escalationCause, operatorNotifyLogins, realEscalationJudge, escalationHeadSha, openEscalationStandDownReason, fixEscalationDedupKey, findDuplicateEscalations, taskContractRevision, taskSemanticRevision, type Escalation, type EscalationDedupKey, type IssueGateway, type OpenIssue } from "../../lib/escalate.js";
 import { fetchSinglePrRest, codeqlCheckFailed, hydrateCodeqlHeadAlertsSteps, CODEQL_CHECK_NAME, createPlanFilingFileCache, hydratePlanFilingFilesSteps, type GhApiFetcher } from "../../lib/open-prs-rest.js";
@@ -172,13 +174,15 @@ export const workerAcceptanceProofSpawner: AsyncProofSpawner = async (command, a
 };
 
 /** The acceptance run belongs to the worker checkout and the committed head it will push. */
+const workerProofIo = {
+  readTree: async (cwd: string) => ({ head: (await hostWorktreeGitAsync(cwd, ["rev-parse", "HEAD"])).trim(),
+    dirty: (await hostWorktreeGitAsync(cwd, ["status", "--porcelain"])).trim() !== "" }),
+  spawn: workerAcceptanceProofSpawner,
+};
+
 export async function runWorkerAcceptanceProofs(
   input: { worktreePath: string; headSha: string; criteria: readonly { proof: string; met: boolean; proof_exec: string }[] },
-  io = {
-    readTree: async (cwd: string) => ({ head: (await hostWorktreeGitAsync(cwd, ["rev-parse", "HEAD"])).trim(),
-      dirty: (await hostWorktreeGitAsync(cwd, ["status", "--porcelain"])).trim() !== "" }),
-    spawn: workerAcceptanceProofSpawner,
-  },
+  io = workerProofIo,
 ): Promise<FixProgressWorkerProofResult[]> {
   const proofs = [...new Set(input.criteria.filter(c => !c.met && c.proof_exec === "executed_fail" &&
     /^unit test:\s*test\/[\w./-]+\.test\.[mc]?[jt]s\s*$/.test(c.proof)).map(c => c.proof))];
@@ -1839,10 +1843,25 @@ function fixRoundLandingFields(landing: FixRoundLanding | undefined, workerSubty
 
 const isWorkflowPath = (path: string): boolean => path.startsWith(".github/workflows/");
 
+/** The candidate tree with only refused scope paths as the worktree holds them — written through a private index,
+ *  so unrelated worker edits cannot mask a stripped-tree typecheck failure. */
+async function workerEditTree(worktree: string, scratch: string, candidateTree: string, scopePaths: readonly string[]): Promise<string> {
+  const git = (args: string[]) => hostWorktreeGitAsync(worktree, args, { maxBuffer: 1 << 26,
+    env: { GIT_OPTIONAL_LOCKS: "0", GIT_LITERAL_PATHSPECS: "1", GIT_INDEX_FILE: join(scratch, "worker-index") } });
+  await git(["read-tree", candidateTree]);
+  const paths = [...new Set(scopePaths)];
+  const present = paths.filter((path) => existsSync(join(worktree, path)));
+  const absent = paths.filter((path) => !present.includes(path));
+  if (present.length > 0) await git(["add", "-A", "--", ...present]);
+  if (absent.length > 0) await git(["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", ...absent]);
+  return (await git(["write-tree"])).trim();
+}
+
 async function commitPartialScopeRepair(
   worktree: string, base: string, expectedBranch: string | undefined, scopePaths: readonly string[],
   commit: (branch: string) => string | undefined,
-): Promise<{ head?: string; blocked: string[] } | undefined> {
+  typecheckPorts: MergedTypecheckPorts = {},
+): Promise<{ head?: string; blocked: string[]; typecheck?: PartialRepairTypecheck } | undefined> {
   const git = (args: string[]) => hostWorktreeGitAsync(worktree, args, {
     maxBuffer: 1 << 26, env: { GIT_OPTIONAL_LOCKS: "0", GIT_LITERAL_PATHSPECS: "1" },
   });
@@ -1874,17 +1893,37 @@ async function commitPartialScopeRepair(
         const added = commandVerbsAddedByDiff(await git(["show", `${base}:${registry}`]), await git(["show", `${candidate}:${registry}`]));
         if (added?.length !== 0) blocked.push(registry);
       }
-      let head = candidate;
+      const candidateTree = (await git(["rev-parse", `${candidate}^{tree}`])).trim();
+      let tree = candidateTree;
       if (blocked.length > 0) {
         await git(["restore", "--source", base, "--staged", "--", ...blocked]);
-        const tree = (await git(["write-tree"])).trim();
+        tree = (await git(["write-tree"])).trim();
         if (tree === (await git(["rev-parse", `${base}^{tree}`])).trim()) return { blocked };
+      }
+      // W1-T14818: check the exact publishable tree against both the harness candidate and a candidate
+      // augmented only with refused scope edits. The latter preserves left-out scope repairs, while
+      // excluding unrelated worker edits that could otherwise make a passing candidate look broken.
+      let typecheck: PartialRepairTypecheck | undefined;
+      // An unwritable scope-only tree loses one comparison, never the check against the harness candidate.
+      let scopedWorkerTree: string | undefined;
+      try {
+        scopedWorkerTree = await workerEditTree(worktree, scratch, candidateTree, scopePaths);
+      } catch (error) {
+        typecheck = { outcome: "skipped", reason: `the refused scope edits could not be written as a tree: ${String(error)}` };
+      }
+      if (candidateTree !== tree || (scopedWorkerTree !== undefined && scopedWorkerTree !== tree)) {
+        typecheck = await typecheckPartialRepair(worktree, tree, typecheckPorts, candidateTree, scopedWorkerTree);
+      }
+      const blockedPaths = [...new Set([...blocked, ...scopePaths])].sort();
+      if (typecheck?.outcome === "fails") return { blocked: blockedPaths, typecheck };
+      let head = candidate;
+      if (blocked.length > 0) {
         const message = (await git(["show", "-s", "--format=%B", candidate])).trimEnd();
         head = (await git(["commit-tree", tree, "-p", base, "-m", message])).trim();
       }
       await git(["update-ref", branch, head, base]);
       installed = true;
-      return { head, blocked };
+      return { head, blocked: blockedPaths, typecheck };
     } finally {
       try {
         if (!installed) await copyFile(savedIndex, index);
@@ -1940,6 +1979,7 @@ function verifiedReviewFindingsForFix(
         !(row.remedy === null || typeof row.remedy === "string" && row.remedy.length <= 500) || seen.has(row.finding_id)) continue;
     seen.add(row.finding_id);
     findings.push({ criterionIndex: Number(row.criterion_index), path: anchor.path, line: Number(anchor.line),
+      ...(producer && typeof producer.path === "string" ? { changedProducer: { path: producer.path, line: Number(producer.line) } } : {}),
       mechanism: row.mechanism, remedy: row.remedy as string | null });
   }
   return findings;
@@ -2426,7 +2466,10 @@ export function withoutOpsCatalogSource<T extends object>(task: T): T {
 }
 
 type FixRungOptions = Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
+  /** Test seam for the stripped-tree typecheck; production uses the shared harness implementation. */
+  partialRepairTypecheck?: MergedTypecheckPorts;
   workerProofIo?: Parameters<typeof runWorkerAcceptanceProofs>[1];
+  buildReproductionTree?: typeof buildBaseProofDirAsync;
   hostedProofReader?: HostedFixProofReader;
   requiredContexts?: Iterable<string>;
   pendingAnswer?: OpenPrView["pendingAnswer"];
@@ -2626,6 +2669,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   let consultedThisRound = false;
   let progressApproach = opts.progressApproach;
   let progressRoundReason: string | undefined;
+  let pendingReproduction: { reviewedHead: string; decision: FixReproductionDecision;
+    criteria: Awaited<ReturnType<typeof reproductionCriteria>> } | undefined;
   const progressConstraint = () => [opts.constraint, progressApproach && `Progress judge approach: ${progressApproach}`,
     opts.failedApproaches?.length ? `Approaches that did not work (earlier rounds on this criterion):\n${opts.failedApproaches.map(a => `- ${a}`).join("\n")}` : undefined,
     needsDesignNote,
@@ -4713,6 +4758,20 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ? { ...evidenceBase, priorPartialWork: opts.priorPartialWork }
         : evidenceBase;
     const fixMode = deriveFixMode(evidence, PROOF_REPAIR_FIX_MODE_RULES);
+    const priorReproduction = pendingReproduction?.reviewedHead === priorHeadSha ? pendingReproduction : undefined;
+    const reproduction = fixMode === "reviewer-unmet" ? priorReproduction?.criteria ??
+      await reproductionCriteria(await resolveProofPathsAtTree(rawUnmet, opts.worktreePath, priorHeadSha), opts.task.acceptance ?? [],
+        (title) => resolveNameFilteredCandidatesAsync(opts.worktreePath, title), async (file) => {
+          try {
+            return await hostWorktreeGitAsync(opts.worktreePath, ["show", `${priorHeadSha}:${file}`], { maxBuffer: 1 << 26 });
+          } catch {
+            // A test file absent at the reviewed head declares no title, so its proof is entered as no-runnable-proof.
+            return undefined;
+          }
+        }) : undefined;
+    if (evidence.review && reproduction) {
+      evidence.review.reproductionCriteria = reproduction.selected;
+    }
     await observeFeedbackInputs(opts.config.contributorAdmission, opts.feedbackContributions ?? [], "fix-adoption", deps.log);
     // W1-T3727: WHO HOLDS THIS ROUND'S GIT, read once by BOTH the prompt and the tool bound so
     // the contract and the surface cannot disagree. The caller already pushes; only the commit moves.
@@ -4779,6 +4838,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             "still follows its rule."]
         : []),
       ...(scopeRecoveryEvidence ? [scopeRecoveryEvidence] : []),
+      ...(evidence.review && reproduction && priorReproduction
+        ? [renderFixReproductionRequired(priorReproduction.decision, evidence.review)] : []),
       ...(refutedFlake ? [`this red reproduced on a rerun at ${priorHeadSha}; it is not a flake. Make a real fix; another FLAKE outcome will be recorded as a no-op without a rerun.`] : []),
       ...(proofRepairRound && proofDiscriminationNow
         ? proofRepairPromptLines({ proofs: proofDiscriminationNow.proofs, stageable: proofRepairStageable })
@@ -4966,8 +5027,6 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         }
       },
     });
-    // The unpublished local merge is the commit base; the push still leases the PR's original tip.
-    const roundPushBaseSha = scopeMergeStartSha ?? roundBase.baseSha;
     if (roundBase.advanced) deps.log("fix.round_head_advanced", { head_sha: priorHeadSha, round_base_sha: roundBase.baseSha, reason: roundBase.reason });
     let publishedHead: string | undefined;
     if (roundBase.advanced && scopeMergeStartSha === undefined) {
@@ -4996,6 +5055,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
       }
     }
+    // Local reproduction commits and scope merges can advance the commit base before the remote moves.
+    const roundPushBaseSha = scopeMergeStartSha ??
+      (priorReproduction && publishedHead === priorHeadSha ? priorHeadSha : roundBase.baseSha);
     const roundStartHeadSha = roundBase.advanced && publishedHead === priorHeadSha ? priorHeadSha // proven unpublished
       : scopeMergeStartSha ?? roundBase.baseSha; // W1-T14138: may already be on the PR, so re-pushing it is no push
     const pushedByThisRound = (sha: string | undefined): boolean => sha !== undefined && sha !== roundStartHeadSha;
@@ -5459,7 +5521,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.branchClaim?.release();
     };
     let workerProofResults: FixProgressWorkerProofResult[] = [];
-    let selfCheckCostUsd = 0;
+    let additionalFixCostUsd = 0;
     const logFixDoneRow = (pushedHeadSha?: string, subtype?: string, landing?: FixRoundLanding, waitFields?: Record<string, unknown>) => deps.log("fix.done", {
       ...fixReceipt.ledgerFields(fixResult), // W1-T4613: FIRST, so every field this row already carried keeps its value
       round_id: roundId,
@@ -5478,7 +5540,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...(fixWorkerEndedBySignal(fixResult)
         ? { worker_exit: "signal", worker_exit_signal: fixResult.exit.signal } : {}),
       ...fixRoundLandingFields(landing, fixResult.subtype, fixOutcome?.kind ?? "unstated"),
-      cost_usd: selfCheckCostUsd > 0 ? (fixResult.costUsd ?? 0) + selfCheckCostUsd : fixResult.costUsd,
+      cost_usd: additionalFixCostUsd > 0 ? (fixResult.costUsd ?? 0) + additionalFixCostUsd : fixResult.costUsd,
       billing_mode: billingMode(fixResult.childEnvKeys),
       account_label: fixResult.accountLabel,
       num_turns: fixResult.numTurns,
@@ -5558,7 +5620,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             prompt: checkPrompt, timeoutMs: FIX_SELF_CHECK_TIMEOUT_MS, signal: bound.signal, mount: opts.reviewBase.reviewerMount,
             settingsFile: opts.settingsFile, config: opts.config, budgetUsd: opts.budgetUsd, runId: opts.runId, taskId: opts.taskId,
           }), bound, FIX_SELF_CHECK_TIMEOUT_MS);
-          if (result.worker) selfCheckCostUsd += deps.account(result.worker).costUsd ?? 0;
+          if (result.worker) additionalFixCostUsd += deps.account(result.worker).costUsd ?? 0;
           const headAfter = (await hostWorktreeGitAsync(opts.worktreePath, ["rev-parse", "HEAD"])).trim();
           if (headAfter !== commitSha) throw new Error(`the self-check moved the worktree head to ${headAfter}`);
           decision = decideFixSelfCheck(result.transcript, acceptance);
@@ -5580,7 +5642,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } });
           if (turn.kind !== "spawned") return;
           const turnResult = deps.account(turn.result);
-          selfCheckCostUsd += turnResult.costUsd ?? 0;
+          additionalFixCostUsd += turnResult.costUsd ?? 0;
           if (fixHarnessOwnsGit && fixLeftEdits()) (deps.harnessCommitForShellLessWorker ?? host.harnessCommitForShellLessWorker)({
             harnessOwnsGit: true, commitCount: 0, ...(opts.guardRoundHead ? { priorHeadSha: commitSha, branch: opts.branch } : {}),
             report: workerTranscript(turnResult), worktreePath: opts.worktreePath, declaredPaths: [...fixDeclaredPaths, ...ownRows],
@@ -5782,6 +5844,26 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       logFixDone();
       return finish({ outcome: "needs_design", review, strikes, retriggers, reason: fixAction.reason });
     }
+    // W1-T15206: one measured row per checked head, for the strike push and the scope-repair push alike.
+    const reproductionIo = { ...(opts.workerProofIo ?? workerProofIo), git: hostWorktreeGitAsync,
+      buildTree: opts.buildReproductionTree ?? buildBaseProofDirAsync, releaseTree: releaseBaseProofDir };
+    const checkReproduction = async (selected: NonNullable<typeof reproduction>, head: string, turn: number,
+      site?: "scope-repair"): Promise<FixReproductionDecision> => {
+      const started = systemClock.now();
+      const { baseSha, legs } = await measureFixReproduction(selected.selected, opts.worktreePath, head, priorHeadSha,
+        reproductionIo, { headCheckout: site === "scope-repair" });
+      const decision = decideFixReproduction(legs);
+      deps.log("fix.reproduction_check", {
+        round_id: roundId, strike: attempt, head_sha: head, reviewed_head_sha: priorHeadSha,
+        base_sha: baseSha, turn, state: decision.state, duration_ms: systemClock.now() - started, ...(site ? { site } : {}),
+        criteria: [
+          ...decision.criteria.map(({ index, test, head, reviewed, base }) => ({ index, test: test.title, head, reviewed, base })),
+          ...selected.noRunnableProof.map((index) => ({ index, state: "no-runnable-proof" })),
+          ...selected.holdouts.map((index) => ({ index })),
+        ],
+      });
+      return decision;
+    };
     if (fixAction.kind === "scope-needed") {
       const scopeAction = fixAction;
       deps.log("fix.scope_needed", { paths: fixAction.paths, head_sha: priorHeadSha,
@@ -5799,11 +5881,27 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           const repair = await commitPartialScopeRepair(opts.worktreePath, base, opts.guardRoundHead ? opts.branch : undefined, paths, (branch) => {
             harnessCommit(fixReport, { ...firstOptions, derivedCommit: derivedFirst ?? derivedFixCommit(opts.task.title, opts.prUrl) }, { branch, base });
             return harnessCommittedSha;
-          });
+          }, opts.partialRepairTypecheck);
           if (repair) heldPaths = repair.blocked.filter((path) => !paths.includes(path)).sort();
+          if (repair?.typecheck?.outcome === "fails") {
+            deps.log("fix.partial_repair_refused", { round_id: roundId, head_sha: priorHeadSha, pr_number: prNumber,
+              blocked_paths: repair.blocked, typecheck_output: repair.typecheck.text });
+          } else if (repair?.typecheck?.outcome === "skipped") {
+            // Its own step: readers of the latest fix.scope_amendment row (the main-owned retry) must not see a skip.
+            deps.log("fix.partial_repair_typecheck", { outcome: "skipped", round_id: roundId,
+              head_sha: priorHeadSha, pr_number: prNumber, blocked_paths: repair.blocked, reason: repair.typecheck.reason });
+          }
           partialHead = repair?.head;
           if (partialHead === undefined) return undefined;
           expectedHeadShaForPush = partialHead;
+          // W1-T15206: this push is gated as the strike push is, so a commit that did not reproduce (this strike's,
+          // or one an earlier strike held back beneath it) stays local instead of reaching the PR.
+          const candidate: string = partialHead;
+          if (reproduction && evidence.review && candidate !== priorHeadSha &&
+              (await checkReproduction(reproduction, candidate, 0, "scope-repair")).state === "not-reproduced") {
+            deps.say(`fix rung: scope repair ${candidate.slice(0, 12)} not pushed: its proof-named tests did not reproduce the review`);
+            return undefined;
+          }
           const lease = opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
           const pushed = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, partialHead, lease, ownedSessionPushGuard),
             partialHead, "rung.strike");
@@ -6000,6 +6098,69 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
 
     let roundPush: FixRungOutcome | "refused" | undefined;
     await selfCheckBeforePush();
+    if (reproduction && evidence.review && expectedHeadShaForPush !== undefined && expectedHeadShaForPush !== priorHeadSha &&
+        (expectedHeadShaForPush !== roundStartSha || priorReproduction)) {
+      let previousReproduced: ReadonlySet<number> | undefined;
+      let previousTurn = fixResult;
+      let turn = 0;
+      let decision: FixReproductionDecision;
+      for (;;) {
+        const head: string = expectedHeadShaForPush;
+        decision = await checkReproduction(reproduction, head, turn);
+        if (decision.state !== "not-reproduced") break;
+        const reproduced = new Set(decision.criteria.flatMap((criterion, position) => criterion.state === "reproduced" ? [position] : []));
+        if (previousReproduced && (reproduced.size <= previousReproduced.size ||
+            [...previousReproduced].some((index) => !reproduced.has(index)))) break;
+        previousReproduced = reproduced;
+        const followupPrompt = [prompt, renderFixReproductionRequired(decision, evidence.review)].join("\n\n");
+        try {
+          const turnReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}-reproduction`,
+            systemClock.now()), fixLaneBenchmarkWork(opts.task, deps.ledgerPath), { prUrl: opts.prUrl, roundId });
+          const next = await host.spawnFixWorkerBounded({ ...deps, spawn: turnReceipt.spawn }, {
+            ...fixArgs, prompt: followupPrompt, resumeSessionId: previousTurn.sessionId,
+            continuation: workerContinuation(previousTurn, followupPrompt, opts.worktreePath),
+          }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } });
+          if (next.kind !== "spawned") break;
+          const result = deps.account(next.result);
+          additionalFixCostUsd += result.costUsd ?? 0;
+          previousTurn = result;
+          sessionToResume = result.sessionId;
+          previousForResume = result;
+          const report = workerTranscript(result);
+          fixOutcome = anchoredFixOutcome(report) ?? fixOutcome;
+          const accepted = fixOutcome === undefined || fixOutcome.kind === "FIXED";
+          if (accepted && fixHarnessOwnsGit && fixLeftEdits()) {
+            (deps.harnessCommitForShellLessWorker ?? host.harnessCommitForShellLessWorker)({
+              harnessOwnsGit: true, commitCount: 0, ...(opts.guardRoundHead ? { priorHeadSha: head, branch: opts.branch } : {}),
+              report, worktreePath: opts.worktreePath, declaredPaths: [...fixDeclaredPaths, ...ownRows],
+              acceptance: opts.task.acceptance, admitTests: admitFixTests, assignmentId: result.selectionAssignmentId,
+              derivedCommit: derivedFixCommit(unmet[0]?.claim ?? opts.task.title, opts.prUrl), log: deps.log, say: deps.say,
+            });
+          }
+          const nextTree = await reproductionIo.readTree(opts.worktreePath);
+          expectedHeadShaForPush = nextTree.head;
+          // The check records an unavailable verdict for a new commit whose checkout still has local edits.
+          if (nextTree.head === head || !accepted) break;
+          turn += 1;
+        } catch (error) {
+          deps.say(`fix rung: reproduction worker turn failed: ${String(error).slice(0, 500)}`);
+          break;
+        }
+      }
+      if (decision.state === "not-reproduced") {
+        pendingReproduction = { reviewedHead: priorHeadSha, decision, criteria: reproduction };
+        progressRoundReason = "The proof-named tests did not reproduce the review failure and the round made no further reproduction progress.";
+        logFixDoneRow(undefined, undefined, undefined, { fix_outcome: "NEEDS_REPRODUCTION",
+          worker_fix_outcome: fixOutcome?.kind ?? "unstated", unpushed_head_sha: expectedHeadShaForPush, reason: progressRoundReason });
+        recordFixLearningsOutcome("no_push");
+        releaseRoundClaim();
+        continue;
+      }
+      if (priorReproduction) {
+        pendingReproduction = undefined;
+        progressRoundReason = undefined;
+      }
+    }
     if (expectedHeadShaForPush && fixOutcome?.kind === "FIXED") {
       workerProofResults = await runWorkerAcceptanceProofs({ worktreePath: opts.worktreePath,
         headSha: expectedHeadShaForPush, criteria: unmet }, opts.workerProofIo);

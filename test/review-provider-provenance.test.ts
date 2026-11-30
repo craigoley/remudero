@@ -330,7 +330,8 @@ test("W1-T2594: production ordering records only after ownership/push and before
   assert.ok(implementEvidence < ownership && ownership < implementationClaim && implementationClaim < opened);
 
   const fixSnapshot = fixSource.indexOf("const workerHeadReflogBefore = readWorktreeHeadReflog(opts.worktreePath)");
-  const fixPushBase = fixSource.indexOf("const roundPushBaseSha = scopeMergeStartSha ?? roundBase.baseSha;", fixSnapshot);
+  // W1-T15206: the push base also names an unpushed reproduction head, so the anchor is the declaration's start.
+  const fixPushBase = fixSource.indexOf("const roundPushBaseSha = scopeMergeStartSha ??", fixSnapshot);
   // W1-T5682: the fix spawn is wrapped so predecessor transcripts are staged readable first; the wrapper
   // still awaits spawnFixWorkerBounded, so the ordering this test pins is unchanged.
   const fixSpawn = fixSource.indexOf("const spawnOutcome = await withPredecessorTranscriptCopies(fixArgs", fixSnapshot);

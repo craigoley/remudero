@@ -13,6 +13,7 @@ import {
 import { typecheckAdmissionPeak, typecheckPeakWriter } from "./typecheck-run.js";
 import { acquireTestSlotAsync, admitStaticWorkAsync, readMemoryHeadroom, type TestSlotOptions } from "./test-slot.js";
 import { pinWorktreeGit } from "./worktree-git.js";
+import { RMD_TMP_PREFIX } from "./tmp.js";
 import { hasCapturedMergeConflictEvidence, lastKnownMergeStateFromLedger, mergeInheritanceRefused, type OpenPrView } from "./sweep.js";
 import type { MergeConflictEvidence } from "./merge-state.js";
 
@@ -366,6 +367,103 @@ function declarationRoots(wt: string, harnessModules: string): string[] {
   return managed === undefined ? roots : [...roots, managed];
 }
 
+function typecheckInputs(wt: string): { reason: string } | { realModules: string; harness: ReturnType<typeof harnessTypescript> } {
+  const nodeModules = join(wt, "node_modules");
+  if (!existsSync(nodeModules) || !existsSync(join(wt, "tsconfig.json"))) return { reason: "no tsconfig or node_modules to typecheck with" };
+  const harness = harnessTypescript();
+  const realModules = realpathSync(nodeModules);
+  if (!declarationRoots(wt, harness.modules).some((root) => within(realModules, root))) {
+    return { reason: `node_modules resolves outside the worktree, the managed checkout and the harness install: ${realModules}` };
+  }
+  const treeTs = join(realModules, "typescript", "package.json");
+  const treeVersion = existsSync(treeTs) ? (JSON.parse(readFileSync(treeTs, "utf8")) as { version?: unknown }).version : undefined;
+  if (treeVersion !== undefined && treeVersion !== harness.version) {
+    return { reason: `typescript version skew: harness ${harness.version}, tree ${String(treeVersion)}` };
+  }
+  return { realModules, harness };
+}
+
+function materializedTypecheck(
+  wt: string, inputs: { realModules: string; harness: ReturnType<typeof harnessTypescript> },
+  git: MergeProbeGit, root: string, ports: MergedTypecheckPorts, useCanonicalBuildInfo: boolean,
+) {
+  const { realModules, harness } = inputs;
+  const typecheck = ports.typecheck ?? harnessTypecheck(harness.tsc, root, ports.spawn ?? spawn, {
+    canonical: useCanonicalBuildInfo ? canonicalBuildInfo(wt) : undefined, tsVersion: harness.version,
+  }, typecheckPeakWriter(wt), (warm) => typecheckAdmissionPeak(wt, warm), ports.testSlot);
+  const materialise = async (treeish: string, name: string): Promise<string | undefined> => {
+    const tar = join(root, `${name}.tar`);
+    const dir = join(root, name);
+    mkdirSync(dir);
+    if ((await git(["archive", "--format=tar", `--output=${tar}`, treeish])).status !== 0) return undefined;
+    await new Promise<void>((done, fail) => execFile("tar", ["-xf", tar, "-C", dir], (error) => (error ? fail(error) : done())));
+    symlinkSync(realModules, join(dir, "node_modules"));
+    return dir;
+  };
+  return { materialise, typecheck };
+}
+
+export type PartialRepairTypecheck =
+  | { outcome: "passes" }
+  | { outcome: "fails"; text: string }
+  | { outcome: "skipped"; reason: string };
+
+/** Typecheck the exact stripped tree before it becomes a publishable commit. A failure is reported when either
+ *  the harness candidate or the candidate plus refused scope edits passes; otherwise the row says skipped. */
+export async function typecheckPartialRepair(
+  wt: string, tree: string, ports: MergedTypecheckPorts = {}, candidateTree?: string,
+  scopedWorkerTree?: string,
+): Promise<PartialRepairTypecheck> {
+  let scratch: string | undefined;
+  try {
+    const inputs = typecheckInputs(wt);
+    if ("reason" in inputs) return { outcome: "skipped", reason: inputs.reason };
+    scratch = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}partial-typecheck-`));
+    const git = ports.git ?? defaultMergeProbeGit(wt);
+    const { materialise, typecheck } = materializedTypecheck(wt, inputs, git, scratch, ports, false);
+    const dir = await materialise(tree, "partial");
+    if (dir === undefined) return { outcome: "skipped", reason: "git archive of the partial tree failed" };
+    if (!existsSync(join(dir, "tsconfig.json"))) return { outcome: "skipped", reason: "the partial tree has no tsconfig" };
+    const result = await typecheck(dir, join(dir, "node_modules"));
+    if (result.timedOut) return { outcome: "skipped", reason: "typecheck timed out" };
+    if (result.status === null) return { outcome: "skipped", reason: `typecheck could not run: ${result.output.slice(-200)}` };
+    if (result.status === 0) return { outcome: "passes" };
+    const comparisonTrees = [...new Set([candidateTree, scopedWorkerTree].filter((value): value is string => value !== undefined))];
+    const comparisonReasons: string[] = [];
+    for (const [index, comparisonTree] of comparisonTrees.entries()) {
+      if (comparisonTree === tree) {
+        comparisonReasons.push("the candidate fails to typecheck too");
+        continue;
+      }
+      const comparisonDir = await materialise(comparisonTree, `candidate-${index}`);
+      if (comparisonDir === undefined) {
+        comparisonReasons.push("git archive of the candidate tree failed");
+        continue;
+      }
+      const candidate = await typecheck(comparisonDir, join(comparisonDir, "node_modules"));
+      if (candidate.timedOut) {
+        comparisonReasons.push("candidate typecheck timed out");
+        continue;
+      }
+      if (candidate.status === null) {
+        comparisonReasons.push(`candidate typecheck could not run: ${candidate.output.slice(-200)}`);
+        continue;
+      }
+      if (candidate.status === 0) {
+        return { outcome: "fails", text: result.output.split("\n").slice(0, 20).join("\n").slice(0, MERGED_TYPECHECK_TEXT_CAP) };
+      }
+    }
+    if (comparisonReasons.length > 0) return { outcome: "skipped", reason: comparisonReasons.find(reason => reason !== "the candidate fails to typecheck too") ?? comparisonReasons[0] };
+    if (comparisonTrees.length > 0) return { outcome: "skipped", reason: "the candidate fails to typecheck too" };
+    return { outcome: "fails", text: result.output.split("\n").slice(0, 20).join("\n").slice(0, MERGED_TYPECHECK_TEXT_CAP) };
+  } catch (error) {
+    // An unreadable tree or compiler input does not prove a TypeScript failure.
+    return { outcome: "skipped", reason: `partial precheck failed: ${String(error)}` };
+  } finally {
+    if (scratch !== undefined) rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
 /**
  * W1-T5658: would CI's `refs/pull/N/merge` — this head merged with main — still typecheck? Two sides can add
  * the same import at different lines (#9085: TS2300), which git merges with no textual conflict, so a head that
@@ -391,32 +489,11 @@ export async function mergedHeadTypechecks(wt: string, ports: MergedTypecheckPor
     if ((await git(["merge-base", "--is-ancestor", mainSha, headSha])).status === 0) return { outcome: "skipped", reason: "head contains main" };
     const probe = await probeMerge({ headSha, mainSha, git });
     if (probe.verdict !== "clean") return { outcome: "skipped", reason: `merge ${probe.verdict}` };
-    const nodeModules = join(wt, "node_modules");
-    if (!existsSync(nodeModules) || !existsSync(join(wt, "tsconfig.json"))) return { outcome: "skipped", reason: "no tsconfig or node_modules to typecheck with" };
-    const harness = harnessTypescript();
-    const realModules = realpathSync(nodeModules);
-    if (!declarationRoots(wt, harness.modules).some((root) => within(realModules, root))) {
-      return { outcome: "skipped", reason: `node_modules resolves outside the worktree, the managed checkout and the harness install: ${realModules}` };
-    }
-    const treeTs = join(realModules, "typescript", "package.json");
-    const treeVersion = existsSync(treeTs) ? (JSON.parse(readFileSync(treeTs, "utf8")) as { version?: unknown }).version : undefined;
-    if (treeVersion !== undefined && treeVersion !== harness.version) {
-      return { outcome: "skipped", reason: `typescript version skew: harness ${harness.version}, tree ${String(treeVersion)}` };
-    }
+    const inputs = typecheckInputs(wt);
+    if ("reason" in inputs) return { outcome: "skipped", reason: inputs.reason };
     const root = mkdtempSync(join(tmpdir(), "rmd-merged-typecheck-"));
     scratch = root;
-    const typecheck = ports.typecheck ?? harnessTypecheck(harness.tsc, root, ports.spawn ?? spawn, {
-      canonical: canonicalBuildInfo(wt), tsVersion: harness.version,
-    }, typecheckPeakWriter(wt), (warm) => typecheckAdmissionPeak(wt, warm), ports.testSlot);
-    const materialise = async (treeish: string, name: string): Promise<string | undefined> => {
-      const tar = join(root, `${name}.tar`);
-      const dir = join(root, name);
-      mkdirSync(dir);
-      if ((await git(["archive", "--format=tar", `--output=${tar}`, treeish])).status !== 0) return undefined;
-      await new Promise<void>((done, fail) => execFile("tar", ["-xf", tar, "-C", dir], (e) => (e ? fail(e) : done())));
-      symlinkSync(realModules, join(dir, "node_modules"));
-      return dir;
-    };
+    const { materialise, typecheck } = materializedTypecheck(wt, inputs, git, root, ports, true);
     const tree = await materialise(probe.tree, "tree");
     if (tree === undefined) return { outcome: "skipped", reason: "git archive of the merged tree failed" };
     const merged = await typecheck(tree, join(tree, "node_modules"));
