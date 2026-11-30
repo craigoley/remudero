@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import { fixedClock } from "#src/lib/clock.js";
 import { computeFlowAllocation } from "#src/lib/flow-allocation.js";
 import { publishFlowSnapshot } from "#src/lib/flow-snapshot.js";
+import { rotateLedger } from "#src/lib/ledger.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -97,6 +98,11 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   function weights() {
     return Object.fromEntries(fleet.map(({ name }) => [name, Number(readFileSync(join(scopes[name]!, "cpu.weight"), "utf8"))]));
   }
+  function setOperatorWeight(container: string, weight: number) {
+    execFileSync(join(bin, "systemctl"), ["set-property", "--runtime", basename(scopes[container]!), `CPUWeight=${weight}`], {
+      env: { ...process.env, RMD_CGROUP_ROOT: cg },
+    });
+  }
   function tick(container: keyof typeof roots = CORE) {
     const root = roots[container];
     execFileSync("bash", [TUNER, "--container", container, "--state-dir", root], {
@@ -116,7 +122,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
       applied_weights: Record<string, number>;
     };
   }
-  return { allocation, ledger, refuseIncrease, recycleConsole, tick, weights };
+  return { allocation, ledger, refuseIncrease, recycleConsole, setOperatorWeight, tick, weights };
 }
 
 test("W1-T15013 criterion 1: six lanes get six times the weight of one, rounded within the daemon budget", async (t) => {
@@ -198,6 +204,35 @@ test("a replacement cgroup contributes its own launch weight while its peer stay
   rmSync(h.ledger);
   assert.deepEqual(h.tick().weights, { ...EQUAL, [CONSOLE]: 303 });
   assert.deepEqual(h.weights(), { ...EQUAL, [CONSOLE]: 303 });
+});
+
+test("a fresh flow allocation and its tick survive production ledger rotation", async (t) => {
+  const h = host(t);
+  await h.allocation("enforce");
+  appendFileSync(h.ledger, JSON.stringify({ step: "unrelated", detail: "x".repeat(70_000) }) + "\n");
+  const rotation = rotateLedger(h.ledger, { ceilingBytes: 4096, smoothingWindowMs: 0 });
+  assert.ok(rotation.archivePath?.endsWith(".ndjson.gz"), "the real rotator published a gzip archive");
+  assert.doesNotMatch(readFileSync(h.ledger, "utf8"), /"step":"flow\.allocation"/);
+  assert.deepEqual(h.tick().weights, PROPORTIONAL);
+  assert.deepEqual(h.weights(), PROPORTIONAL);
+
+  await h.allocation("shadow");
+  assert.deepEqual(h.tick().weights, EQUAL, "the live shadow decision supersedes archived enforcement");
+});
+
+test("shadow restores tuner weights while preserving a later operator change on the same scope", async (t) => {
+  const h = host(t);
+  await h.allocation("enforce");
+  assert.deepEqual(h.tick().weights, PROPORTIONAL);
+  h.setOperatorWeight(CORE, 200);
+
+  await h.allocation("shadow");
+  const expected = { ...EQUAL, [CORE]: 200 };
+  assert.deepEqual(h.tick().weights, expected);
+  assert.deepEqual(h.weights(), expected);
+
+  h.setOperatorWeight(CORE, 250);
+  assert.deepEqual(h.tick().weights, { ...expected, [CORE]: 250 });
 });
 
 test("a failed CPU weight readback restores the weight already given back and leaves the record alone", async (t) => {

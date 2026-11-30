@@ -294,17 +294,19 @@ mht_cpu_instance() {
 }
 
 # Read the newest flow.allocation and the daemon.tick that supplies its poll interval.
-# Scan backwards from the live ledger tail. An old, shadow, or unreadable decision restores launch weights.
+# Scan the live tail, then rotations in reverse order. An old, shadow, or unreadable decision releases tuner-owned weights.
 mht_cpu_targets() {
   python3 -I - "$@" <<'PY'
+import gzip
 import json
 import os
+import re
 import sys
 import tempfile
 import time
 from datetime import datetime
 
-ledger, baseline_path, *fleet = sys.argv[1:]
+ledger, ownership_path, *fleet = sys.argv[1:]
 instances = fleet[::3]
 container_ids = fleet[1::3]
 live = dict(zip(container_ids, map(int, fleet[2::3])))
@@ -320,103 +322,150 @@ def newest_lines(source):
         yield from reversed(lines)
     yield carry
 
+EVENTS = (b'"flow.allocation"', b'"daemon.tick"', b'"daemon.cycle_phases"')
+ROTATION = re.compile(r"ledger[.]\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z[.]ndjson(?:[.]gz)?")
+
+def relevant(line):
+    return any(event in line for event in EVENTS)
+
+def recent_lines():
+    try:
+        with open(ledger, "rb") as source:
+            yield from filter(relevant, newest_lines(source))
+    except FileNotFoundError:
+        pass
+    # Rotation publishes the archive before replacing the live file. Discover archives after
+    # reading live so a concurrent rotation cannot move a decision past both reads.
+    directory = os.path.dirname(ledger)
+    names = sorted((name for name in os.listdir(directory) if ROTATION.fullmatch(name)), reverse=True)
+    for name in names:
+        path = os.path.join(directory, name)
+        if name.endswith(".gz"):
+            # Gzip rotations cannot seek backwards. Keep only the records the tuner reads.
+            with gzip.open(path, "rb") as source:
+                yield from reversed(list(filter(relevant, source)))
+        else:
+            with open(path, "rb") as source:
+                yield from filter(relevant, newest_lines(source))
+
 def enforced_lanes():
     allocation = None
     cycle_ms = 0
-    with open(ledger, "rb") as source:
-        for line in newest_lines(source):
-            if b'"flow.allocation"' not in line and b'"daemon.tick"' not in line and b'"daemon.cycle_phases"' not in line:
-                continue
-            row = json.loads(line)
-            if not isinstance(row, dict):
-                continue
-            if allocation is None and row.get("step") == "flow.allocation":
-                if row.get("mode") != "enforce" or not row.get("run_id"):
+    for line in recent_lines():
+        row = json.loads(line)
+        if not isinstance(row, dict):
+            continue
+        if allocation is None and row.get("step") == "flow.allocation":
+            if row.get("mode") != "enforce" or not row.get("run_id"):
+                return {}
+            allocation = row
+        elif allocation is None and row.get("step") == "daemon.cycle_phases":
+            observed = row.get("total_ms")
+            if type(observed) is int and observed > 0:
+                cycle_ms = observed
+        elif allocation and row.get("step") == "daemon.tick" and row.get("run_id") == allocation["run_id"]:
+            at = datetime.fromisoformat(allocation["ts"].replace("Z", "+00:00"))
+            interval = row.get("poll_interval_ms")
+            age_ms = (time.time() - at.timestamp()) * 1000
+            freshness_ms = max(2 * interval, 2 * cycle_ms) if type(interval) is int and interval > 0 else 0
+            if freshness_ms <= 0 or not 0 <= age_ms <= freshness_ms:
+                return {}
+            lanes = {}
+            for entry in allocation["instances"]:
+                name = entry["instance"]
+                counts = [entry["shares"][kind] for kind in ("build", "review", "fix")]
+                if not isinstance(name, str) or not name or name in lanes or any(type(n) is not int or n < 0 for n in counts):
                     return {}
-                allocation = row
-            elif allocation is None and row.get("step") == "daemon.cycle_phases":
-                observed = row.get("total_ms")
-                if type(observed) is int and observed > 0:
-                    cycle_ms = observed
-            elif allocation and row.get("step") == "daemon.tick" and row.get("run_id") == allocation["run_id"]:
-                at = datetime.fromisoformat(allocation["ts"].replace("Z", "+00:00"))
-                interval = row.get("poll_interval_ms")
-                age_ms = (time.time() - at.timestamp()) * 1000
-                freshness_ms = max(2 * interval, 2 * cycle_ms) if type(interval) is int and interval > 0 else 0
-                if freshness_ms <= 0 or not 0 <= age_ms <= freshness_ms:
-                    return {}
-                lanes = {}
-                for entry in allocation["instances"]:
-                    name = entry["instance"]
-                    counts = [entry["shares"][kind] for kind in ("build", "review", "fix")]
-                    if not isinstance(name, str) or not name or name in lanes or any(type(n) is not int or n < 0 for n in counts):
-                        return {}
-                    lanes[name] = sum(counts)
-                return lanes
+                lanes[name] = sum(counts)
+            return lanes
     return {}
 
 try:
     lanes = enforced_lanes()
-except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
-    lanes = {}  # A missing ledger or malformed decision restores the launch weights.
+except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+    lanes = {}  # A missing ledger or malformed decision releases tuner-owned weights.
 
-# Capture each container's kernel weight before the first write, under the fleet lock.
-# Container IDs keep a recycled daemon's new launch weight separate from its predecessor's.
-try:
-    with open(baseline_path, encoding="utf-8") as source:
-        saved = json.load(source)
-except FileNotFoundError:
-    saved = {}
+def valid_weight(weight):
+    return type(weight) is int and 1 <= weight <= 10000
 
-if len(live) != len(container_ids) or any(not 1 <= w <= 10000 for w in live.values()):
-    sys.exit("invalid live CPU weights")
-if not isinstance(saved, dict) or any(type(w) is not int or not 1 <= w <= 10000 for w in saved.values()):
-    sys.exit("invalid saved CPU weights")
-
-baseline = {cid: saved.get(cid, weight) for cid, weight in live.items()}
-if baseline != saved and (lanes or saved):
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(baseline_path), delete=False) as tmp:
+def write_state(state):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(ownership_path), delete=False) as tmp:
         try:
-            json.dump(baseline, tmp)
+            json.dump(state, tmp, separators=(",", ":"))
             tmp.flush()
-            os.replace(tmp.name, baseline_path)
+            os.replace(tmp.name, ownership_path)
         finally:
             if os.path.exists(tmp.name):
                 os.unlink(tmp.name)
 
-if not lanes:
-    print(*(baseline[cid] for cid in container_ids))
-    sys.exit(0)
+try:
+    with open(ownership_path, encoding="utf-8") as source:
+        saved = json.load(source)
+except FileNotFoundError:
+    saved = {}
+
+if len(live) != len(container_ids) or not all(map(valid_weight, live.values())):
+    sys.exit("invalid live CPU weights")
+if not isinstance(saved, dict) or not all(
+    isinstance(record, list) and 2 <= len(record) <= 3 and all(map(valid_weight, record))
+    for record in saved.values()
+):
+    sys.exit("invalid saved CPU weights")
+
+# Claim only the values this tuner wrote (or may have written before an interrupted tick).
+# A different live value is an external change, so preserve it as the new baseline.
+baseline = dict(live)
+for cid, record in saved.items():
+    if cid in live and live[cid] in record[1:]:
+        baseline[cid] = record[0]
 
 remaining = sum(baseline.values())
-units = [max(1, lanes.get(name, 0)) for name in instances]
-weights = [0] * len(units)
-pending = list(range(len(units)))
-while pending:
-    total_units = sum(units[i] for i in pending)
-    # Pin out-of-range quotas before distributing the remainder in kernel weight units.
-    caps = [i for i in pending if remaining * units[i] > 10000 * total_units]
-    floors = [i for i in pending if remaining * units[i] < total_units]
-    if caps or floors:
-        pinned, weight = (caps, 10000) if caps else (floors, 1)
-        for i in pinned:
-            weights[i] = weight
-            remaining -= weight
-            pending.remove(i)
-        continue
-    remainders = {}
-    for i in pending:
-        weights[i], remainders[i] = divmod(remaining * units[i], total_units)
-    extra = remaining - sum(weights[i] for i in pending)
-    for i in sorted(pending, key=lambda i: (-remainders[i], instances[i]))[:extra]:
-        weights[i] += 1
-    break
+if not lanes:
+    weights = [baseline[cid] for cid in container_ids]
+else:
+    units = [max(1, lanes.get(name, 0)) for name in instances]
+    weights = [0] * len(units)
+    pending = list(range(len(units)))
+    while pending:
+        total_units = sum(units[i] for i in pending)
+        # Pin out-of-range quotas before distributing the remainder in kernel weight units.
+        caps = [i for i in pending if remaining * units[i] > 10000 * total_units]
+        floors = [i for i in pending if remaining * units[i] < total_units]
+        if caps or floors:
+            pinned, weight = (caps, 10000) if caps else (floors, 1)
+            for i in pinned:
+                weights[i] = weight
+                remaining -= weight
+                pending.remove(i)
+            continue
+        remainders = {}
+        for i in pending:
+            weights[i], remainders[i] = divmod(remaining * units[i], total_units)
+        extra = remaining - sum(weights[i] for i in pending)
+        for i in sorted(pending, key=lambda i: (-remainders[i], instances[i]))[:extra]:
+            weights[i] += 1
+        break
+
+# Save the in-flight ownership before touching any cgroup. If a tick is interrupted,
+# either the prior tuner weight or the planned weight can still be restored safely.
+pending_state = {}
+committed_state = {}
+for cid, target in zip(container_ids, weights):
+    original = baseline[cid]
+    if target != original:
+        committed_state[cid] = [original, target]
+    if target != original or live[cid] != original:
+        pending_state[cid] = [original, *dict.fromkeys((target, live[cid]))]
+if pending_state != saved:
+    write_state(pending_state)
 print(*weights)
+print(json.dumps(committed_state, separators=(",", ":")))
 PY
 }
 
 mht_apply_cpu_weight() {
-  local path="$1" weight="$2"
+  local path="$1" weight="$2" expected="$3"
+  [ "$(cat "${path}/cpu.weight" 2>/dev/null)" = "${expected}" ] || return 1
   # Use the scope property for the systemd driver and the cgroup file for cgroupfs.
   # shellcheck disable=SC2086 # RMD_MEMORY_HIGH_SUDO is a command prefix
   if [[ "${path}" = *.scope ]] && ${RMD_MEMORY_HIGH_SUDO} systemctl set-property --runtime "${path##*/}" "CPUWeight=${weight}" >/dev/null 2>&1; then
@@ -478,8 +527,10 @@ mht_cpu_snapshot() {
   [ "${seen}" -eq 1 ] || return 1
   if [ -n "${primary}" ]; then
     local decreases=() increases=() attempted=()
-    targets="$(mht_cpu_targets "${primary}/ledger.ndjson" "${primary}/cpu-weights-baseline.json" "${fleet[@]}")" || return 1
-    read -ra target <<< "${targets}"
+    local ownership="${primary}/cpu-weight-ownership.json" committed ownership_tmp
+    targets="$(mht_cpu_targets "${primary}/ledger.ndjson" "${ownership}" "${fleet[@]}")" || return 1
+    read -ra target <<< "${targets%%$'\n'*}"
+    committed="${targets#*$'\n'}"
     [ "${#target[@]}" -eq "${#daemons[@]}" ] || return 1
     for j in "${!daemons[@]}"; do
       i="${daemons[j]}" w="${target[j]}"
@@ -492,15 +543,24 @@ mht_cpu_snapshot() {
     # Give back weight first. On failure, try to restore the prior weights in reverse order.
     for j in "${decreases[@]}" "${increases[@]}"; do
       i="${daemons[j]}" w="${target[j]}"
-      attempted+=("${i}")
-      if ! mht_apply_cpu_weight "${paths[i]}" "${w}"; then
+      attempted+=("${j}")
+      if ! mht_apply_cpu_weight "${paths[i]}" "${w}" "${live[i]}"; then
         for ((k = ${#attempted[@]} - 1; k >= 0; k--)); do
-          i="${attempted[k]}"
-          mht_apply_cpu_weight "${paths[i]}" "${live[i]}" || true
+          j="${attempted[k]}"
+          i="${daemons[j]}"
+          mht_apply_cpu_weight "${paths[i]}" "${live[i]}" "${target[j]}" || true
         done
         return 1
       fi
     done
+    if [ "$(cat "${ownership}" 2>/dev/null)" != "${committed}" ] &&
+       { [ "${committed}" != '{}' ] || [ -e "${ownership}" ]; }; then
+      ownership_tmp="$(mktemp "${ownership}.XXXXXX")" || return 1
+      if ! { printf '%s\n' "${committed}" > "${ownership_tmp}" && mv -f "${ownership_tmp}" "${ownership}"; }; then
+        rm "${ownership_tmp}"
+        return 1
+      fi
+    fi
     for j in "${!daemons[@]}"; do
       i="${daemons[j]}"
       live[i]="${target[j]}"
