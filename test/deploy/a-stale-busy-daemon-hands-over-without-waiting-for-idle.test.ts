@@ -13,7 +13,7 @@ import { after, test } from "node:test";
 
 import { daemonHandoff, type HandoffPorts } from "#src/lib/daemon-handoff.js";
 import { runDaemon, type DaemonDeps, type DaemonFreshness } from "#src/lib/daemon.js";
-// A namespace import, so criterion 3 (a guard) still loads and passes on a base that lacks the W1-T15401 exports.
+// A namespace import lets runtime proofs exercise the base daemon even when the base lacks the W1-T15401 exports.
 import * as judge from "#src/lib/deploy-judge.js";
 import { loadPlan } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
@@ -47,6 +47,7 @@ const REVIEW_HISTORY = [1, 2, 3].flatMap((pr) => [
 ]);
 
 type Row = { step: string } & Record<string, unknown>;
+type HandoverObservations = { rows: Row[]; begun: string[] };
 
 /**
  * The real daemon with two adoptable child lanes and one review in flight, under the handoff switch. Once both lanes
@@ -54,6 +55,8 @@ type Row = { step: string } & Record<string, unknown>;
  */
 async function busyDaemon(input: {
   freshness: DaemonFreshness;
+  /** Number of fresh reads to make with both lanes and the review in flight before returning `freshness`. */
+  freshReadsBeforeAdvance?: number;
   switchOn?: boolean;
   history?: readonly string[];
   headroom?: { ok: boolean; detail: string };
@@ -61,7 +64,7 @@ async function busyDaemon(input: {
   lanes?: Record<"A" | "B", "child" | "refused" | "in-process">;
   /** Waits for this before stopping, while the review is still in flight; default the first freshness decision. */
   settle?: (rows: Row[], begun: string[]) => boolean;
-}): Promise<{ rows: Row[]; begun: string[] }> {
+}): Promise<HandoverObservations & { beforeAdvance?: HandoverObservations }> {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15401-`));
   scratch.push(root);
   const path = join(root, "tasks.yaml");
@@ -72,6 +75,8 @@ async function busyDaemon(input: {
   const begun: string[] = [];
   const started: string[] = [];
   let reading = false;
+  let freshReads = 0;
+  let beforeAdvance: HandoverObservations | undefined;
   let stop = false;
   const review = deferred<void>();
   void trackInFlightReview(review.promise, { taskId: "A", prNumber: 15401 });
@@ -79,7 +84,14 @@ async function busyDaemon(input: {
     ...hostIndependentDaemonDeps(),
     refreshMerged: () => () => false,
     checkStop: () => stop ? "cleanup" : undefined,
-    checkFreshness: () => reading ? input.freshness : { stale: false },
+    checkFreshness: () => {
+      if (!reading) return { stale: false };
+      if (input.freshReadsBeforeAdvance !== undefined) {
+        if (freshReads++ < input.freshReadsBeforeAdvance) return { stale: false };
+        beforeAdvance ??= { rows: [...rows], begun: [...begun] };
+      }
+      return input.freshness;
+    },
     sleep: async () => { await delay(1); },
     readLedgerLines: () => input.history ?? [],
     runOne: (id, options) => {
@@ -103,7 +115,7 @@ async function busyDaemon(input: {
     reading = true;
     await until(() => (input.settle ?? ((r) => r.some((row) => row.step === "daemon.freshness_decision")))(rows, begun), "the daemon settled");
     // Copied before the finally below: once the review settles the daemon is idle, and an idle one restarts anyway.
-    return { rows: [...rows], begun: [...begun] };
+    return { rows: [...rows], begun: [...begun], beforeAdvance };
   } finally {
     stop = true;
     review.resolve();
@@ -211,10 +223,16 @@ test("W1-T15401 criterion 2: the handoff's headroom answer is begin's own memory
 });
 
 test("W1-T15401 criterion 3: a fresh daemon never hands over", async () => {
-  let ticks = 0;
-  const { rows, begun } = await busyDaemon({ freshness: { stale: false }, history: REVIEW_HISTORY,
-    settle: () => ++ticks > 50 });
-  assert.equal(rows.some((row) => row.step === "daemon.freshness_decision"), false, "no freshness decision while fresh");
-  assert.equal(rows.some((row) => row.step === "daemon.freshness_exit"), false);
-  assert.deepEqual(begun, [], "no handover was started");
+  const { rows, begun, beforeAdvance } = await busyDaemon({ freshness: STALE, history: REVIEW_HISTORY,
+    freshReadsBeforeAdvance: 3, settle: (rows, begun) =>
+      begun.length > 0 || rows.some((row) => row.step === "daemon.freshness_decision" && row.action === "defer") });
+  assert.ok(beforeAdvance, "the busy daemon made fresh reads before main advanced");
+  assert.equal(beforeAdvance.rows.some((row) => row.step === "daemon.freshness_decision"), false, "no freshness decision while fresh");
+  assert.equal(beforeAdvance.rows.some((row) => row.step === "daemon.freshness_exit"), false);
+  assert.deepEqual(beforeAdvance.begun, [], "no handover was started while fresh");
+
+  const decision = firstDecision(rows);
+  assert.deepEqual(decision.busy_reasons, ["reviews"]);
+  assert.equal(decision.action, "restart", "the same busy daemon can hand over after main advances");
+  assert.deepEqual(begun, [STALE.newSha]);
 });
