@@ -18,26 +18,43 @@ if [[ "$config" != /* ]]; then
   exit 64
 fi
 lock="$config/.rmd-transcript-writers.lock"
-if [ ! -f "$lock" ] || [ -L "$lock" ] || ! exec 8<"$lock" || ! flock -s 8 ||
-   [ ! "$lock" -ef /dev/fd/8 ] || [ -L "$lock" ]; then
+pin="$config/.rmd-transcript-writers.lock-id"
+stable_file() {
+  local attrs
+  [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%a' -- "$1" 2>/dev/null)" = 0:444 ] || return 1
+  attrs="$(lsattr -d -- "$1" 2>/dev/null)" || return 1
+  [[ "${attrs%% *}" == *i* ]]
+}
+if ! stable_file "$pin" || ! exec 7<"$pin" || ! IFS=' ' read -r config_id lock_id extra <&7 ||
+   ! [[ "$config_id" =~ ^[0-9]+:[0-9]+$ && "$lock_id" =~ ^[0-9]+:[0-9]+$ ]] ||
+   [ -n "$extra" ] || IFS= read -r extra <&7 || [ -n "$extra" ] ||
+   [ "$(stat -Lc '%d:%i' -- "$config" 2>/dev/null)" != "$config_id" ] ||
+   ! stable_file "$lock" || ! exec 8<"$lock" ||
+   [ "$(stat -Lc '%d:%i' -- /dev/fd/8 2>/dev/null)" != "$lock_id" ] || ! flock -s 8 ||
+   ! stable_file "$pin" || [ ! "$pin" -ef /dev/fd/7 ] ||
+   ! stable_file "$lock" || [ ! "$lock" -ef /dev/fd/8 ] ||
+   [ "$(stat -Lc '%d:%i' -- "$config" 2>/dev/null)" != "$config_id" ]; then
   echo 'Claude transcript writer refused: cannot hold the shared store lock' >&2
   exit 75
 fi
+exec 7<&-
 # A managed SDK may signal only its direct child. Forward cancellation and
 # keep the lock while the CLI exits. Its process group still belongs to the SDK.
 child=""
-interrupted=0
+interrupted=""
 forward_cancellation() {
-  interrupted=1
-  [ -z "$child" ] || kill -TERM "$child" 2>/dev/null || true
+  interrupted="$1"
+  [ -z "$child" ] || kill "-$1" "$child" 2>/dev/null || true
 }
-trap forward_cancellation TERM INT
-CLAUDE_CONFIG_DIR="$config" "$@" <&0 &
+trap 'forward_cancellation TERM' TERM
+trap 'forward_cancellation INT' INT
+# Bash ignores INT and QUIT for asynchronous commands without job control.
+CLAUDE_CONFIG_DIR="$config" env --default-signal=INT,QUIT -- "$@" <&0 &
 child=$!
-[ "$interrupted" = 0 ] || forward_cancellation
+[ -z "$interrupted" ] || forward_cancellation "$interrupted"
 while true; do
-  interrupted=0
+  interrupted=""
   status=0
   wait "$child" || status=$?
-  [ "$interrupted" = 1 ] || exit "$status"
+  [ -n "$interrupted" ] || exit "$status"
 done
