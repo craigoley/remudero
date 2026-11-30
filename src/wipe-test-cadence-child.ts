@@ -33,7 +33,7 @@ export function runWipeTestCadenceChild(opts: {
         uninstall = installGhHeldTokenGuard({ tokenState: token.tokenState, ensureFresh: token.ensureFresh });
       }
       const { decision, firedAt } = opts.input;
-      const clock = fixedClock(firedAt);
+      const clock = fixedClock(Date.parse(firedAt));
       return await (opts.build ?? buildWipeTestCadenceDaemonHooks)({
         config, childRunId: opts.runId, recovering: opts.attempt > 1, now: clock.date,
       }).runWipeTestCadence(decision);
