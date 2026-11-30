@@ -1,0 +1,161 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { runDaemon, type OpsTaskDispatchRead } from "#src/lib/daemon.js";
+import { runnableCandidates } from "#src/lib/drain.js";
+import type { Plan, Task } from "#src/lib/plan.js";
+import { assertLintClean } from "#src/lib/task-linter.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
+
+const BOOT = Date.UTC(2026, 10, 30);
+const HELD = "dispatch.ops_catalog_held";
+const CLEARED = "dispatch.ops_catalog_hold_cleared";
+const WAIT = "dispatch.ops_pending_wait";
+const PENDING = { outcome: "unavailable", reason: "source_pending" } as const;
+const OFF = { outcome: "off" } as const;
+const PUBLIC = "W1-T9001";
+const RESUME = "W1-T9002";
+const OTHER_RESUME = "W1-T9003";
+const OPS = "W1-T9004";
+
+function catalog(...entries: [id: string, priority: number][]): Plan {
+  const tasks = entries.map(([id, priority]): Task => ({
+    id, priority, title: `fixture task ${id}`, repo: "remudero", type: "implement", verify: "auto", risk: "low",
+    status: "queued", attempts: 0, origin: "architect", depends_on: [], files: [`src/${id}.ts`],
+    acceptance: [{ claim: "the fixture is runnable", proof: "grep: runnableCandidates in src/lib/drain.ts" }],
+  }));
+  for (const task of tasks) assertLintClean(task);
+  return { tasks, byId: new Map(tasks.map(task => [task.id, task])) };
+}
+
+const COMPOSED: OpsTaskDispatchRead = {
+  outcome: "selected", publicCommit: "a".repeat(40),
+  source: { outcome: "ok", plan: catalog([OPS, 0.2]), opsCommit: "b".repeat(40), identityDigest: "c".repeat(64) },
+};
+
+function holdRow(step: string, offset: number, runId: string, outcome = "source_pending"): string {
+  return JSON.stringify({ step, ts: new Date(BOOT + offset).toISOString(), run_id: runId, outcome });
+}
+
+const HISTORY = [100, 200, 300, 400, 500].flatMap((span, i) => [
+  holdRow(HELD, -6_000 + i * 1_000, `boot-${i}`), holdRow(CLEARED, -6_000 + i * 1_000 + span, `boot-${i}`),
+]);
+
+function checkpoint(id: string) {
+  return JSON.stringify({ step: "implement.checkpoint_kept", task_id: id, source_branch: `run-${id}-123`, head_sha: "a".repeat(40) });
+}
+
+interface Scenario {
+  ops?: (elapsedMs: number) => OpsTaskDispatchRead;
+  history?: readonly string[];
+  archived?: readonly string[];
+  resume?: string[];
+  laneCount?: number;
+  max?: number;
+  idleTicks?: number;
+  advanceMs?: number;
+  onStart?: (id: string) => Promise<void>;
+  onLog?: (step: string) => void;
+}
+
+async function dispatch(scenario: Scenario = {}) {
+  const rows: { step: string; fields: Record<string, unknown> }[] = [];
+  const starts: { id: string; elapsedMs: number }[] = [];
+  const merged = new Set<string>();
+  const resume = scenario.resume ?? [];
+  const archived = scenario.archived;
+  let elapsedMs = 0;
+  let sleeps = 0;
+  await runDaemon(catalog([PUBLIC, 3], ...resume.map((id): [string, number] => [id, 4])), {
+    ...hostIndependentDaemonDeps(),
+    now: () => new Date(BOOT + elapsedMs),
+    targetRepo: "remudero",
+    refreshMerged: () => id => merged.has(id),
+    readOpsTaskDispatch: () => scenario.ops?.(elapsedMs) ?? PENDING,
+    readLedgerLines: () => [...(scenario.history ?? HISTORY), ...resume.map(checkpoint)],
+    readRestartHistory: archived && (() => archived),
+    checkStop: () => sleeps >= (scenario.idleTicks ?? 5) ? "fixture stop" : undefined,
+    sleep: async () => { sleeps++; elapsedMs += scenario.advanceMs ?? 500; },
+    log: (step, fields = {}) => { rows.push({ step, fields }); scenario.onLog?.(step); },
+    runOne: async id => {
+      starts.push({ id, elapsedMs });
+      await scenario.onStart?.(id);
+      merged.add(id);
+      return { taskId: id, runId: id, merged: true, costUsd: 0, verdict: "merged" };
+    },
+  }, { laneCount: scenario.laneCount ?? 1, max: scenario.max ?? 1 });
+  return { starts, waits: rows.filter(row => row.step === WAIT).map(row => row.fields), rows };
+}
+
+const waited = { outcome: "wait", bound_ms: 1_500, basis: "observed_passes", samples: 5, elapsed_ms: 0 };
+
+test("W1-T15197 criterion 1: pending holds measure through their next clear in the same daemon run", async () => {
+  const { opsPendingHoldSpans, opsPendingWaitDecision } = await import("#src/lib/ops-pending-wait.js");
+  const rows = [
+    holdRow(HELD, -2_000, "stopped-before-clear"),
+    holdRow(HELD, -900, "refused", "unreadable"), holdRow(CLEARED, -800, "refused", "unreadable"),
+    holdRow(HELD, -700, "first"), holdRow(HELD, -600, "first"), holdRow(CLEARED, -500, "first"),
+    holdRow(CLEARED, -450, "first"), holdRow(HELD, -400, "second"), holdRow(CLEARED, -300, "second"),
+    holdRow(HELD, -200, "still-pending"), `{"step":"${CLEARED}",`,
+    JSON.stringify({ step: CLEARED, ts: "invalid", run_id: "still-pending" }),
+  ];
+  assert.deepEqual(opsPendingHoldSpans(rows.reverse()), [200, 100, 100]);
+  assert.equal(opsPendingWaitDecision(100, 10, 109), "wait");
+  assert.equal(opsPendingWaitDecision(100, 10, 110), "expired");
+  assert.equal(opsPendingWaitDecision(0, 10, 10), "expired");
+});
+
+test("W1-T15197 criterion 2: a pending source holds fresh builds and records the learned wait once", async () => {
+  assert.deepEqual(runnableCandidates(catalog([PUBLIC, 3]), () => false, 1).map(task => task.id), [PUBLIC]);
+  const result = await dispatch({ idleTicks: 2 });
+  assert.deepEqual(result.starts, []);
+  assert.deepEqual(result.waits, [waited]);
+});
+
+test("W1-T15197 criterion 3: a source that clears before the bound gets the next tick's first lane", async () => {
+  const result = await dispatch({ ops: elapsed => elapsed === 0 ? PENDING : COMPOSED });
+  assert.deepEqual(result.starts, [{ id: OPS, elapsedMs: 500 }]);
+  assert.deepEqual(result.waits, [waited]);
+});
+
+test("W1-T15197 criterion 4: a still-pending source releases public builds at the bound and records expiration once", async () => {
+  const result = await dispatch({ history: [], archived: HISTORY, advanceMs: 800, max: 2 });
+  assert.deepEqual(result.starts, [{ id: PUBLIC, elapsedMs: 1_600 }]);
+  assert.deepEqual(result.waits, [waited, { ...waited, outcome: "expired", elapsed_ms: 1_600 }]);
+});
+
+test("W1-T15197 criterion 5: other holds, dispatch off, a resumable handoff and a zero bound preserve their starts", async () => {
+  for (const scenario of [{ ops: () => OFF }, { ops: () => ({ outcome: "unavailable", reason: "unreadable" } as const) },
+    { history: [holdRow(HELD, -200, "still-pending")] }]) {
+    const result = await dispatch(scenario);
+    assert.deepEqual(result.starts, [{ id: PUBLIC, elapsedMs: 0 }]);
+    assert.deepEqual(result.waits, []);
+  }
+  const result = await dispatch({ resume: [RESUME] });
+  assert.deepEqual(result.starts, [{ id: RESUME, elapsedMs: 0 }]);
+  assert.deepEqual(result.waits, [waited]);
+});
+
+test("a lane freed by a completed handoff still waits for the pending ops source", async () => {
+  let release!: () => void;
+  const sibling = new Promise<void>(resolve => { release = resolve; });
+  const result = await dispatch({
+    resume: [RESUME, OTHER_RESUME], laneCount: 2, max: 3, idleTicks: 1,
+    onStart: async id => { if (id === OTHER_RESUME) await sibling; else if (id === PUBLIC) release(); },
+    onLog: step => { if (step === "dispatch.lane_refill_held") release(); },
+  });
+  assert.deepEqual(result.starts, [{ id: RESUME, elapsedMs: 0 }, { id: OTHER_RESUME, elapsedMs: 0 }]);
+  assert.deepEqual(result.waits, [waited]);
+  assert.ok(result.rows.some(row => row.step === "dispatch.lane_refill_held" && row.fields.reason === "source_pending"));
+});
+
+test("a short history uses the settled maximum and a lost ledger write cannot release admission", async () => {
+  const result = await dispatch({
+    history: HISTORY.slice(0, 2),
+    onLog: step => { if (step === WAIT) throw new Error("fixture ledger write failed"); },
+  });
+  assert.deepEqual(result.starts, [{ id: PUBLIC, elapsedMs: 500 }]);
+  assert.deepEqual(result.waits, [
+    { outcome: "wait", bound_ms: 300, basis: "settled_max_fallback", samples: 1, elapsed_ms: 0 },
+    { outcome: "expired", bound_ms: 300, basis: "settled_max_fallback", samples: 1, elapsed_ms: 500 },
+  ]);
+});

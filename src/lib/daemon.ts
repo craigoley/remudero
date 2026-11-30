@@ -235,6 +235,9 @@ import {
   type IdleLaneHold,
 } from "./idle-lane-accounting.js";
 import { recordBuildDemandSince, reviewPrecedenceHold } from "./review-precedence.js";
+import { OPS_CATALOG_HELD_STEP, OPS_CATALOG_HOLD_CLEARED_STEP, opsPendingHoldSpans, opsPendingWaitDecision } from "./ops-pending-wait.js";
+
+export { OPS_CATALOG_HOLD_CLEARED_STEP } from "./ops-pending-wait.js";
 
 /** W1-T3978: the implement producer's exact refusal, carried as runtime metadata without widening
  * the shared RunResult union used by every other dispatch lane. */
@@ -319,8 +322,6 @@ export type DaemonStopReason = "stopped" | "blocked" | "max_reached" | "error" |
  * even the type-only return edge here as a cycle. Keep this export canonical for its other callers
  * rather than re-exporting it (W1-T2895). */
 export const DEFAULT_POLL_INTERVAL_MS = 60_000;
-/** W1-T14532: the row a cycle writes when it clears the ops dispatch hold the previous cycle held. */
-export const OPS_CATALOG_HOLD_CLEARED_STEP = "dispatch.ops_catalog_hold_cleared";
 /** W1-T14532: the row a cycle writes when it skips the move tick because an earlier one has not settled. */
 export const PLAN_TASK_MOVE_IN_FLIGHT_STEP = "plan.move.tick_in_flight";
 /** W1-T14532: at most one in-flight row an hour for the same unsettled tick. */
@@ -542,6 +543,7 @@ export const RESTART_HISTORY_STEPS: readonly string[] = ["run.start", "verdict",
   "run_child.spawned", "run_child.abort",
   // W1-T15198: rotation archives the picks' waits, so the starvation bound's boot seed reads them here.
   DISPATCH_PICK_SCORED_STEP,
+  OPS_CATALOG_HELD_STEP, OPS_CATALOG_HOLD_CLEARED_STEP,
   // W1-T11139: rotation archives the idle checkpoints, so the boot recovers a killed process's charge from the union.
   "lane.idle_changed", "lane.idle_checkpoint", "lane.idle_summary"];
 export function readRestartHistoryLines(stateDir: string, nowMs = systemClock.now(),
@@ -5666,6 +5668,8 @@ export async function runDaemon(
   // W1-T9632: the union holds the live file too, so ONE source seeds the learner and no live row counts twice.
   for (const ms of settledSweepDurations(sweepSeedSource === "ledger_union" ? restartHistoryLines : bootLedgerLines)) recordSettledSweep(sweepBound, ms);
   sweepBound.seededFrom = sweepSeedSource;
+  const opsPendingBound = learnedSweepBound({ fallbackMs: 0, settledMs:
+    opsPendingHoldSpans(sweepSeedSource === "ledger_union" ? restartHistoryLines : bootLedgerLines).slice(-SWEEP_BOUND_WINDOW) });
   // W1-T15198: the union adds the rotated picks; dispatchPickWaits drops a row both reads hold.
   if (restartHistoryLines !== bootLedgerLines) pickWaits.splice(0, pickWaits.length, ...dispatchPickWaits([...bootLedgerLines, ...restartHistoryLines], SWEEP_BOUND_WINDOW));
   const endedRunEvidence = endedRunBranchEvidence(bootLedgerLines);
@@ -6240,6 +6244,7 @@ export async function runDaemon(
   };
   const opsDispatchContexts = new WeakMap<Plan, OpsDispatchContext>();
   let lastOpsDispatchHold: string | undefined;
+  let opsPendingHold: { sinceMs: number; reported?: "wait" | "expired" } | undefined;
   // W1-T14532: when this process last launched a move tick, and when it last said a tick was still in flight.
   let planTaskMoveTickStartedAtMs: number | undefined;
   let planTaskMoveInFlightRowAtMs: number | undefined;
@@ -6252,6 +6257,8 @@ export async function runDaemon(
     ? reason : "selection_unreadable";
   const holdOpsDispatch = (reason: string, observation: OpsTaskDispatchRead, record?: CompositionRecordFailure): void => {
     const safeReason = opsDispatchHoldLabel(reason);
+    if (safeReason === "source_pending") opsPendingHold ??= { sinceMs: daemonClock.now() };
+    else opsPendingHold = undefined;
     const stage = opsCatalogRefusalStage(observation.outcome === "off" ? undefined : observation.source);
     let revision: string | undefined;
     try {
@@ -6265,7 +6272,7 @@ export async function runDaemon(
     const signature = JSON.stringify([safeReason, record?.taskId, record?.field, record?.side, stage, revision]);
     if (signature === lastOpsDispatchHold) return;
     try {
-      log("dispatch.ops_catalog_held", { outcome: safeReason, ...(stage ? { refusal_stage: stage } : {}),
+      log(OPS_CATALOG_HELD_STEP, { outcome: safeReason, ...(stage ? { refusal_stage: stage } : {}),
         ...(record?.taskId === undefined ? {} : { task_id: record.taskId }),
         ...(record === undefined ? {} : { field: record.field, side: record.side }) });
     } catch (error) { void error; /* A diagnostic failure cannot authorize ops work or stop public selection. */ }
@@ -6275,6 +6282,7 @@ export async function runDaemon(
   // a hold that never clears and one that cleared silently no longer read the same in the ledger.
   const clearOpsDispatchHold = (): void => {
     if (lastOpsDispatchHold === undefined) return;
+    opsPendingHold = undefined;
     let cleared = "unknown";
     try { cleared = String((JSON.parse(lastOpsDispatchHold) as unknown[])[0]); }
     catch (error) { void error; /* An unreadable signature still clears; the row names it unknown. */ }
@@ -6285,6 +6293,18 @@ export async function runDaemon(
   /** W1-T13681: why ops dispatch is held this iteration (the hold's own outcome label), or undefined while it is not. */
   const opsDispatchHoldReason = (): string | undefined => deps.readOpsTaskDispatch === undefined ? "ops_dispatch_unwired"
     : lastOpsDispatchHold === undefined ? undefined : String((JSON.parse(lastOpsDispatchHold) as unknown[])[0]);
+  const waitForOpsDispatch = (hold: typeof opsPendingHold): boolean => {
+    const { boundMs, basis, samples } = opsPendingBound;
+    if (!hold || boundMs === 0 || hold.reported === "expired") return false;
+    const nowMs = daemonClock.now();
+    const outcome = opsPendingWaitDecision(boundMs, hold.sinceMs, nowMs);
+    if (outcome !== hold.reported) {
+      hold.reported = outcome;
+      try { log("dispatch.ops_pending_wait", { outcome, bound_ms: boundMs, basis, samples, elapsed_ms: Math.max(0, nowMs - hold.sinceMs) }); }
+      catch (error) { void error; /* A lost diagnostic does not change the wait decision. */ }
+    }
+    return outcome === "wait";
+  };
   // W1-T13749: the per-task holds the last composed ops plan wrote, by id; a row is written when a hold starts or its
   // edge changes, and a cleared row when the id composes again, never one per tick.
   let lastOpsTaskHolds = new Map<string, string>();
@@ -9752,6 +9772,8 @@ export async function runDaemon(
         if (mode === "enforce") dispatchSet = shadow.dispatch.filter((task) => !hasChildTask(task.id));
       }
     }
+    const opsPendingWait = waitForOpsDispatch(opsPendingHold);
+    if (opsPendingWait) dispatchSet = dispatchSet.filter(task => resumableHandoffs.has(task.id));
     tickTiming.write();
     logTickPhases();
     // Keep the selector's output distinct from adopted children, which are re-added to `dispatchSet`
@@ -9795,7 +9817,7 @@ export async function runDaemon(
 
     dispatchSet.unshift(...occupiedTasks);
     if (dispatchSet.length === 0) {
-      noteBootFirstDispatch({ heldReason: "nothing_runnable" });
+      noteBootFirstDispatch({ heldReason: opsPendingWait ? "source_pending" : "nothing_runnable" });
       scheduleRepositoryMaintenance(false);
       // Unlike drain.ts, where nothing runnable is a terminal stop, the daemon is persistent: new work can
       // land later, so it paces itself with the injected clock and keeps polling.
@@ -10320,6 +10342,7 @@ export async function runDaemon(
         let nextSnapshot: { plan: Plan; isMerged: MergedSet } | undefined;
         let refillEligible: Task[] = [];
         let refillContext: DispatchValueContext | undefined;
+        let refillOpsPendingHold: typeof opsPendingHold;
         let boardUnreadable = false;
         let offered: boolean | undefined; // W1-T15291: whether this refill's selection offered a candidate
         // W1-T15171: an expedite refill held before its reads holds as origin/main does; one held after it began reading
@@ -10365,7 +10388,10 @@ export async function runDaemon(
           // The same row the tick path writes, for pool tasks only: an occupied lane's own deferral is not a refill's.
           const poolIds = new Set(pool.map((t) => t.id));
           for (const d of fits.serialized) if (poolIds.has(d.task)) log("dispatch.serialized", serializedLedgerPayload(d));
-          const candidates = fits.dispatch.filter((t) => !inFlightTasks.has(t) && !refillProposals.has(t));
+          const waitingForOps = waitForOpsDispatch(refillOpsPendingHold);
+          const candidates = fits.dispatch.filter((t) => !inFlightTasks.has(t) && !refillProposals.has(t) &&
+            (!waitingForOps || resumableHandoffs.has(t.id)));
+          if (waitingForOps && candidates.length === 0) reason = "source_pending";
           offered = candidates.length > 0;
           if (restartDecided && !refillClosed) {
             next = timing.probe("runsAsChild", () => candidates.find(runsAsChild));
@@ -10456,6 +10482,7 @@ export async function runDaemon(
         const decideFromPlan = (): Task | undefined | Promise<Task | undefined> => {
           try {
             const refillPlan = deps.readOpsTaskDispatch ? timing.probe("captureOpsDispatchPlan", () => captureOpsDispatchPlan(plan).plan) : plan;
+            refillOpsPendingHold = opsPendingHold;
             // W1-T5846: with the async port wired the merged set is read through it, never `refreshMerged`, whose
             // stale-generation fallback (W1-T5762) is a synchronous live read on the event loop. Only a deps
             // object that supplies no async port keeps the synchronous read, and its refill stays synchronous.
