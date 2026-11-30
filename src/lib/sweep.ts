@@ -239,6 +239,9 @@ import {
 import {
   acceptanceBlockDiagnostics,
   assessPendingReviewOwner,
+  holdReviewHead,
+  liveReviewHeadHolders,
+  reviewHeadHeldHere,
   automergeHoldFromLedger,
   describeHoldSetter,
   cappedOverrideFromLedger,
@@ -7711,7 +7714,7 @@ export const REVIEW_HELD_PASS_STEPS: ReadonlySet<string> = new Set(["review.capp
  *  attempt settles, and a review run child from registerChildWork (or its boot adoption) until settleChildWork, so the
  *  key goes the moment the review ends by any exit: a verdict, a hold, an abort or a throw. No age, pid or row decides. */
 export function reviewOfHeadRunningHere(pr: Pick<OpenPrView, "prNumber" | "headSha" | "prUrl" | "taskId" | "reviewInputDigest">): boolean {
-  if (reviewOfHeadHolds.has(reviewOfHeadHoldKey(pr))) return true;
+  if (reviewHeadHeldHere(pr.prUrl, pr.headSha)) return true;
   const legacy = `${reviewOutcomeTaskIdFor(pr)}@${pr.headSha}`;
   for (const key of inFlightReviewKeys) {
     if (key === legacy) return true;
@@ -7722,28 +7725,15 @@ export function reviewOfHeadRunningHere(pr: Pick<OpenPrView, "prNumber" | "headS
   return false;
 }
 
-/** W1-T15005: the heads a review running in this process holds outside the sweep's review lane, counted per PR url and
- *  head. Every review that posts a pending claim in this process takes one before its claim and releases it on its exit:
- *  runReview (the daemon's task review, a fix rung's re-review, and the review inside every `rmd review`) and
- *  reviewCommand (from before its claim through materialization). Counted, so a review nested in another, or two of one
- *  head, release independently. Kept apart from the sweep's review mutex ({@link inFlightReviewKeys}), which dedups the
- *  sweep's own review starts and is released by its own claim. */
-const reviewOfHeadHolds = new Map<string, number>();
-const reviewOfHeadHoldKey = (pr: Pick<OpenPrView, "prUrl" | "headSha">): string => `${pr.prUrl}\u0000${pr.headSha}`;
-
-/** W1-T15005: hold `pr`'s head for a review running in this process; the returned release is idempotent.
- *  The owner pid in its pending row is intentionally not considered: this hold is its positive liveness proof. */
+/** W1-T15005: hold `pr`'s head for a review running in this process; the returned release is idempotent. Every review that
+ *  posts a pending claim in this process takes one before its claim and releases it on its exit: runReview (the daemon's
+ *  task review, a fix rung's re-review, and the review inside every `rmd review`) and reviewCommand (from before its claim
+ *  through materialization). Counted, so a review nested in another, or two of one head, release independently. Kept apart
+ *  from the sweep's review mutex ({@link inFlightReviewKeys}), which dedups the sweep's own review starts.
+ *  W1-T15111: the hold lives in src/lib/review.ts ({@link holdReviewHead}) so the pending claim can record it beside its
+ *  ledger for other processes; releasing it removes that record. The owner pid in its pending row is not considered. */
 export function holdReviewOfHead(pr: Pick<OpenPrView, "headSha" | "prUrl">): () => void {
-  const key = reviewOfHeadHoldKey(pr);
-  reviewOfHeadHolds.set(key, (reviewOfHeadHolds.get(key) ?? 0) + 1);
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    const left = (reviewOfHeadHolds.get(key) ?? 1) - 1;
-    if (left > 0) reviewOfHeadHolds.set(key, left);
-    else reviewOfHeadHolds.delete(key);
-  };
+  return holdReviewHead({ prUrl: pr.prUrl, headSha: pr.headSha });
 }
 
 /** W1-T15005: POSITIVE liveness of a review claimed by ANOTHER process on the same ledger (an operator `rmd review`, a
@@ -7765,6 +7755,17 @@ export function reviewClaimOwnerLiveElsewhere(
     ...(typeof claim.host === "string" && claim.host.length > 0 ? { ownerHost: claim.host } : {}),
     ...(typeof claim.owner_started_at === "string" ? { ownerStartedAt: claim.owner_started_at } : {}),
   }) === "active";
+}
+
+/** W1-T15111: POSITIVE liveness of a MARKED claim (`head_hold: true`, written only by a process that held the head and
+ *  recorded the hold beside this ledger): a live hold record for this head, written by any process on this host
+ *  ({@link liveReviewHeadHolders}). The claim's owner pid is not consulted: a daemon's pid outlives the review it ran, so
+ *  only the record, which the hold's release removes on every exit, proves the review still running. No time bound
+ *  decides. An unreadable record directory throws, as an unreadable ledger does, so the round refuses rather than run. */
+export function reviewHeadHoldLiveAnywhere(pr: Pick<OpenPrView, "headSha">, ledgerPath: string,
+  holders: typeof liveReviewHeadHolders = liveReviewHeadHolders): boolean {
+  // Matched on the head alone: a URL spelled another way must never hide a live review of this exact commit.
+  return holders(ledgerPath, pr.headSha).length > 0;
 }
 
 /** W1-T15005: the run whose review of `pr`'s current head is in flight, or undefined. In flight needs BOTH a claim on
@@ -7853,7 +7854,8 @@ function readReviewAtFixDispatch(
   const claims = outstandingReviewClaimsOnHead(pr, parseLedger(text));
   const runningHere = reviewOfHeadRunningHere(pr);
   const reviewRun = liveReviewClaim(pr, claims, () => runningHere,
-    (claim) => inactiveLocalClaims?.includes(reviewClaimIdentity(claim)) !== true && reviewClaimOwnerLiveElsewhere(claim));
+    (claim) => claim.head_hold === true ? reviewHeadHoldLiveAnywhere(pr, ledgerPath)
+      : inactiveLocalClaims?.includes(reviewClaimIdentity(claim)) !== true && reviewClaimOwnerLiveElsewhere(claim));
   // A fix child sees the daemon's PID as foreign. Carry its mutex's answer for the exact rows
   // checked at admission, so an ended daemon review cannot reappear as a live foreign claim.
   const inactive = captureLocalClaims && !runningHere
@@ -12953,6 +12955,33 @@ export function sessionBranchUnheld(evidence: SessionOwnershipEvidence): Session
 export const OWNED_SESSION_PUSH_STEP = "sweep.owned_conflict.session_push";
 /** W1-T11170: the ledger row a worker conflict round on an owned head writes when it is dispatched. */
 export const OWNED_CONFLICT_ROUND_STEP = "sweep.owned_conflict.round";
+
+/** W1-T15005/W1-T15111: run an owned-conflict worker round's dispatch and record its round once. Only a round that yielded
+ *  to a live review before its branch claim records nothing; dispatchFix answers `false` for it. Every other outcome, a
+ *  decline or throw before the claim included, is recorded, so the fix progress judge still sees it. The moved-head
+ *  deferral answers `false` too, and says so through onHeadMovedDeferred as it writes its sweep.fix.head_moved_deferred
+ *  row. Shared by the in-process round and the hosted fix child, so the two cannot drift. */
+export async function dispatchRecordingOwnedRound<T>(
+  dispatch: (recording: Pick<DetachedFixControl, "onBranchClaim" | "onHeadMovedDeferred">) => T | Promise<T>,
+  recordRound: () => void,
+): Promise<T> {
+  let recorded = false;
+  const record = (): void => {
+    if (recorded) return;
+    recorded = true;
+    recordRound();
+  };
+  let headMoved = false;
+  let outcome: T;
+  try {
+    outcome = await dispatch({ onBranchClaim: record, onHeadMovedDeferred: () => { headMoved = true; } });
+  } catch (error) {
+    record();
+    throw error;
+  }
+  if (outcome !== false || headMoved) record();
+  return outcome;
+}
 /** W1-T11170: the one escalation an ambiguous session-branch ownership read files, per PR and head. */
 export const OWNED_CONFLICT_OWNERSHIP_ESCALATED_STEP = "sweep.owned_conflict.ownership_escalated";
 /** W1-T11170: the one escalation the fix progress judge may end an owned head's repair with, per PR and head. */
@@ -17270,6 +17299,10 @@ export interface FixDispatchEvidence {
   stallRemedy?: { criterion: string; mount: string; approaches: string[] };
   /** W1-T15005: the dispatching sweep's early review decision for this head. */
   reviewInFlight?: ReviewInFlightDecision;
+  /** W1-T15111: the owned-conflict worker-round row (fields after step) a HOSTED round writes in its fix child, under the
+   *  same rule the in-process round follows ({@link dispatchRecordingOwnedRound}). The in-process round writes its own row
+   *  and never reads this field, so a round is recorded once whichever side runs it. */
+  ownedConflictRound?: Record<string, unknown>;
   /** A review deferral after dispatch preparation reopens this CodeQL fix key for retry. */
   codeqlDedupeKey?: string;
 }
@@ -23337,7 +23370,9 @@ async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefi
       throw new Error(`fix dispatch refused: ${reason}`);
     }
     refuseOnHold("before the fix dispatch");
-    const outcome = await effects.dispatchFix(
+    // W1-T15111: an owned-conflict round hosted here records its worker round as the in-process round does.
+    const ownedRound = envelope.evidence.ownedConflictRound;
+    const dispatch = (recording: Pick<DetachedFixControl, "onBranchClaim" | "onHeadMovedDeferred"> = {}) => effects.dispatchFix(
       envelope.pr, { ...envelope.evidence, ...(envelope.dedupeKey === undefined ? {} : { codeqlDedupeKey: envelope.dedupeKey }),
         ...(effects.fixProgressJudge === undefined ? {} : { progressJudge: effects.fixProgressJudge }) },
       (phase) => {
@@ -23351,8 +23386,10 @@ async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefi
         deps.onPhase?.(phase);
         deps.log("sweep.fix.child_phase", { pr_number: envelope.pr.prNumber, head_sha: envelope.pr.headSha, phase });
       },
-      { signal: new AbortController().signal, admissionSinceMs: envelope.admissionSinceMs, handOffCiWait: true },
+      { signal: new AbortController().signal, admissionSinceMs: envelope.admissionSinceMs, handOffCiWait: true, ...recording },
     );
+    const outcome = ownedRound === undefined ? await dispatch()
+      : await dispatchRecordingOwnedRound(dispatch, () => deps.log(OWNED_CONFLICT_ROUND_STEP, ownedRound));
     const declined = fixClaimDeclinedReason(outcome) ??
       (envelope.evidence.resumeCi === undefined ? undefined : fixRoundNotRunReason(outcome));
     if (declined !== undefined) throw new Error(`fix dispatch refused: ${declined}`);
@@ -31156,33 +31193,20 @@ async function runSweepPinned(
                 break;
               }
               // W1-T11170: an owned head's worker round is recorded before it starts, and comments after it lands.
+              // W1-T15111: the same row rides on the evidence, so a round hosted in a fix child records it there.
+              const ownedConflictRoundRow = ownedRound ? { pr_number: pr.prNumber, head_sha: pr.headSha, main_sha: mainTipSha ?? null,
+                round: "worker", head_kind: ownedRound.kind, push: conflictedEvidence.ownedConflictHead!.push,
+                paths: (pr.mergeConflict?.files ?? []).map((f) => f.path),
+                ...(ownedRound.ownership ? { ownership: ownedRound.ownership } : {}) } : undefined;
+              if (ownedConflictRoundRow !== undefined) conflictedEvidence.ownedConflictRound = ownedConflictRoundRow;
               const ownedDispatch = (onPhase?: DetachedFixPhaseObserver, control?: DetachedFixControl, carried?: FixDispatchEvidence) => async () => {
                 const decided = decideReviewInFlight(pr, carried ?? conflictedEvidence, deps.ledgerPath);
                 if (!ownedRound) return deps.dispatchFix(pr, decided, onPhase, control);
                 // Record the attempt at the branch claim so a review that arrives during preparation spends no round.
-                let recorded = false;
-                const recordRound = () => {
-                  recorded = true;
-                  appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: OWNED_CONFLICT_ROUND_STEP,
-                    pr_number: pr.prNumber, head_sha: pr.headSha, main_sha: mainTipSha ?? null, round: "worker",
-                    head_kind: ownedRound.kind, push: conflictedEvidence.ownedConflictHead!.push,
-                    paths: (pr.mergeConflict?.files ?? []).map((f) => f.path),
-                    ...(ownedRound.ownership ? { ownership: ownedRound.ownership } : {}) });
-                };
-                let headMoved = false;
-                let outcome: Awaited<ReturnType<typeof deps.dispatchFix>>;
-                try {
-                  outcome = await deps.dispatchFix(pr, decided, onPhase, { ...(control ?? conflictedFixClaim.control),
-                    onBranchClaim: recordRound, onHeadMovedDeferred: () => { headMoved = true; } });
-                } catch (error) {
-                  if (!recorded) recordRound();
-                  throw error;
-                }
-                // W1-T15005: only a round that yielded to a live review before its branch claim records nothing; dispatchFix
-                // answers `false` for it. Every other outcome, a decline or throw before the claim included, is the round
-                // origin/main recorded before dispatching, so the judge still sees it. The moved-head deferral answers `false`
-                // too, and says so through onHeadMovedDeferred as it writes its sweep.fix.head_moved_deferred row.
-                if (!recorded && (outcome !== false || headMoved)) recordRound();
+                const outcome = await dispatchRecordingOwnedRound(
+                  (recording) => deps.dispatchFix(pr, decided, onPhase, { ...(control ?? conflictedFixClaim.control), ...recording }),
+                  () => appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: OWNED_CONFLICT_ROUND_STEP,
+                    ...ownedConflictRoundRow }));
                 // A session branch is commented on only once the round's merge commit landed (the push's own row).
                 const landed = ownedRound.kind === "session"
                   ? readLedger(deps.ledgerPath).findLast((row) => row.step === OWNED_SESSION_PUSH_STEP &&

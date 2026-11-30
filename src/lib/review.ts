@@ -13337,6 +13337,112 @@ export function assessPendingReviewOwner(
   return record.ownerHost === currentHost ? "active" : "unknown";
 }
 
+/** W1-T15111: the directory, beside a ledger, where a review that holds a PR head records that hold for every process
+ *  reading that ledger. One file per (process, PR url, head); see {@link holdReviewHead}. */
+export const REVIEW_HEAD_HOLD_DIR = "review-heads";
+
+export function reviewHeadHoldDir(ledgerPath: string): string {
+  return join(dirname(ledgerPath), "inflight", REVIEW_HEAD_HOLD_DIR);
+}
+
+/** W1-T15111: one hold record as written. `pid`/`host`/`startedAt` are the holder identity {@link isHolderStale} judges. */
+export interface ReviewHeadHoldRecord { pid: number; host: string; startedAt: string; pr_url: string; head_sha: string }
+
+const reviewHeadHoldKey = (prUrl: string, headSha: string): string => `${prUrl}\u0000${headSha}`;
+const reviewHeadHoldFile = (prUrl: string, headSha: string, pid: number): string =>
+  `${createHash("sha256").update(reviewHeadHoldKey(prUrl, headSha)).digest("hex").slice(0, 32)}.${pid}.json`;
+
+/** Every head a review running in THIS process holds, counted, with the record files anchored for it. */
+const reviewHeadHolds = new Map<string, { count: number; anchored: Set<string> }>();
+
+/** W1-T15111 (and W1-T15005): hold `pr`'s head for a review running in this process. Every review takes this before its
+ *  pending claim and releases it on every exit (runReview and reviewCommand, through src/lib/sweep.ts holdReviewOfHead).
+ *  Counted, so nested holds of one head release independently; the returned release is idempotent. The last release of a
+ *  key removes every record {@link anchorReviewHeadHold} wrote for it, so the record lives exactly as long as the hold. */
+export function holdReviewHead(pr: { prUrl: string; headSha: string }): () => void {
+  const key = reviewHeadHoldKey(pr.prUrl, pr.headSha);
+  const held = reviewHeadHolds.get(key) ?? { count: 0, anchored: new Set<string>() };
+  held.count++;
+  reviewHeadHolds.set(key, held);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    held.count--;
+    if (held.count > 0) return;
+    if (reviewHeadHolds.get(key) === held) reviewHeadHolds.delete(key);
+    for (const path of held.anchored) {
+      try { unlinkSync(path); } catch { /* already gone: a release is idempotent */ }
+    }
+  };
+}
+
+/** W1-T15111: whether a review running in this process holds this PR head. */
+export function reviewHeadHeldHere(prUrl: string, headSha: string): boolean {
+  return (reviewHeadHolds.get(reviewHeadHoldKey(prUrl, headSha))?.count ?? 0) > 0;
+}
+
+/** W1-T15111: write this process's record of its hold on (prUrl, headSha) beside `ledgerPath`, so a reader of that ledger in
+ *  another process can prove the hold live. Returns false, and writes nothing, when this process holds no such head: a
+ *  record is never written for a review that is not running. Called before the claim row is appended, so no reader sees a
+ *  marked claim before its record. Idempotent per directory. */
+export function anchorReviewHeadHold(prUrl: string, headSha: string, ledgerPath: string,
+  identity: Pick<ReviewHeadHoldRecord, "pid" | "startedAt"> = { pid: process.pid, startedAt: systemClock.iso() }): boolean {
+  const held = reviewHeadHolds.get(reviewHeadHoldKey(prUrl, headSha));
+  if (held === undefined || held.count === 0) return false;
+  const dir = reviewHeadHoldDir(ledgerPath);
+  const path = join(dir, reviewHeadHoldFile(prUrl, headSha, identity.pid));
+  if (held.anchored.has(path) && existsSync(path)) return true;
+  const record: ReviewHeadHoldRecord = { pid: identity.pid, host: hostname(), startedAt: identity.startedAt, pr_url: prUrl, head_sha: headSha };
+  mkdirSync(dir, { recursive: true });
+  writeAtomic(path, JSON.stringify(record));
+  held.anchored.add(path);
+  return true;
+}
+
+export interface LiveReviewHeadHoldersOpts extends Partial<IsHolderStaleOpts> {
+  /** Restrict to one PR; absent matches the head on any PR. */
+  prUrl?: string;
+  /** Injected directory listing (tests); defaults to the real one. */
+  readDir?: (dir: string) => string[];
+  readFile?: (path: string) => string;
+}
+
+/** W1-T15111: the holders whose record beside `ledgerPath` names `headSha` (and `prUrl`, when given) and whose holder is
+ *  live by {@link isHolderStale}: same host, pid alive, process not newer than its record, record not older than this
+ *  container's boot. Positive liveness only: no age or time bound decides; a released hold has no record and a dead
+ *  holder's record does not count. A record from another host proves nothing here, so it is not live (W1-T15005's rule
+ *  for a foreign claim). A missing directory holds nothing; any other unreadable listing THROWS, because an unread
+ *  directory is not evidence that no review is running. A garbage or half-written file is skipped. */
+export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts: LiveReviewHeadHoldersOpts = {}): ReviewHeadHoldRecord[] {
+  const dir = reviewHeadHoldDir(ledgerPath);
+  let names: string[];
+  try {
+    names = (opts.readDir ?? ((d: string) => readdirSync(d)))(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  const myHost = (opts.hostname ?? hostname)();
+  const out: ReviewHeadHoldRecord[] = [];
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    let record: Partial<ReviewHeadHoldRecord>;
+    try {
+      record = JSON.parse((opts.readFile ?? ((p: string) => readFileSync(p, "utf8")))(join(dir, name))) as Partial<ReviewHeadHoldRecord>;
+    } catch {
+      continue;
+    }
+    if (record.head_sha !== headSha || typeof record.pr_url !== "string" || (opts.prUrl !== undefined && record.pr_url !== opts.prUrl)) continue;
+    if (typeof record.pid !== "number" || typeof record.host !== "string" || typeof record.startedAt !== "string") continue;
+    if (!sameHost(record.host, myHost)) continue;
+    const holder = { pid: record.pid, host: record.host, startedAt: record.startedAt };
+    if (isHolderStale(holder, { ...opts, isPidAlive: opts.isPidAlive ?? defaultIsPidAlive })) continue;
+    out.push(record as ReviewHeadHoldRecord);
+  }
+  return out;
+}
+
 /** The CURRENT PR lifecycle {@link decideReviewStatusPost}'s LIFECYCLE rule checks against — fetched
  * FRESH by {@link postReviewStatusGuarded}, never a snapshot taken before ci or the reviewer ran. */
 export interface PrLifecycleState {
@@ -15055,6 +15161,13 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     lockOpts: opts.lockOpts,
   });
   if (result.posted) {
+    // An unwritable record leaves the claim unmarked, so it falls back to the owner-pid rule rather than reading as ended.
+    let headHoldAnchored = false;
+    try {
+      headHoldAnchored = opts.prUrl !== undefined && anchorReviewHeadHold(opts.prUrl, opts.sha, opts.ledgerPath, ownerIdentity);
+    } catch (error) {
+      console.warn(`review: the head hold record for ${opts.prUrl} at ${opts.sha.slice(0, 12)} could not be written: ${String((error as Error)?.message ?? error)}`);
+    }
     appendLedger(opts.ledgerPath, {
       run_id: opts.runId,
       task_id: opts.taskId,
@@ -15062,6 +15175,9 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       head_sha: opts.sha,
       owner_pid: ownerIdentity.pid,
       owner_started_at: ownerIdentity.startedAt,
+      // W1-T15111: marked only when this process holds the head and its record now sits beside this ledger. A marked
+      // claim is live exactly while a live record exists; an unmarked one keeps W1-T15005's owner-pid rule.
+      ...(headHoldAnchored ? { head_hold: true } : {}),
       ...(opts.prUrl !== undefined ? { pr_url: opts.prUrl } : {}),
       ...(opts.reviewInputDigest !== undefined ? { review_input_digest: opts.reviewInputDigest } : {}),
       ...(opts.reviewEngineRevision !== undefined ? { review_engine_revision: opts.reviewEngineRevision } : {}),
