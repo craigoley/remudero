@@ -362,6 +362,39 @@ test("W1-T6403: a revert that does not apply is refused with its conflicting pat
   }
 });
 
+test("W1-T15040 criterion 2: a stale revert proof reaches MAIN-HEALTH without pushing a branch or opening a PR", async () => {
+  const git = gitFixture({ addOnly: true });
+  try {
+    const ledgerPath = join(git.root, "ledger.ndjson");
+    const w = world();
+    const lane = fakeLane();
+    const graded: string[] = [];
+    lane.openRevertPr = async (request) => {
+      lane.reverts.push(request);
+      return git.revert({ ...request, offendingSha: git.offending }, lane.fixes[0]!.testFiles, () => async (proof) => {
+        graded.push(proof);
+        return "stale";
+      });
+    };
+    const daemon = rig(w, lane, ledgerPath);
+    await daemon.observe();
+    w.prs.get("10102")!.state = "closed";
+    await daemon.observe();
+
+    assert.deepEqual(graded, ["unit test: test/a-wall-clock-bound-declares-itself.test.ts"]);
+    assert.deepEqual(git.originBranches(), ["main"]);
+    assert.equal(git.prs.length, 0);
+    assert.equal(rowsOf(ledgerPath, "main.repair.revert_refused")[0]?.reason, "no-discriminating-proof");
+    assert.equal(daemon.created.length, 1);
+    assert.match(daemon.created[0]!.body, /no-discriminating-proof/);
+
+    await rig(w, lane, ledgerPath).observe();
+    assert.equal(lane.reverts.length, 1, "the recorded refusal survives a restart");
+  } finally {
+    git.cleanup();
+  }
+});
+
 test("W1-T6403: a red with no first red merge is ledgered unlocated and escalates as before", async () => {
   const root = tmpRoot();
   const ledgerPath = join(root, "ledger.ndjson");
@@ -622,7 +655,7 @@ function revertRequest(offendingSha: string): MainRepairRevertRequest {
 }
 
 /** A real origin + clone: a green commit, the offending merge, and (for a conflict) a later edit. */
-function gitFixture(opts: { conflict?: boolean } = {}) {
+function gitFixture(opts: { conflict?: boolean; addOnly?: boolean } = {}) {
   const root = tmpRoot();
   const originFixture = gitRepo({ bare: true, kind: "t6403-origin" });
   const origin = originFixture.dir;
@@ -643,7 +676,9 @@ function gitFixture(opts: { conflict?: boolean } = {}) {
   writeFileSync(join(repoDir, "census.txt"), "recorded 33/53\n");
   run(repoDir, "add", ".");
   run(repoDir, "commit", "--quiet", "-m", "green");
-  writeFileSync(join(repoDir, "census.txt"), "recorded 32/52 by #10092\n");
+  if (opts.addOnly) writeFileSync(join(repoDir, "added.txt"), "introduced by #10092\n");
+  else writeFileSync(join(repoDir, "census.txt"), "recorded 32/52 by #10092\n");
+  run(repoDir, "add", ".");
   run(repoDir, "commit", "--quiet", "-am", "test(review): witness timer progress (#10092)");
   const offending = run(repoDir, "rev-parse", "HEAD");
   if (opts.conflict) {
@@ -672,12 +707,16 @@ function gitFixture(opts: { conflict?: boolean } = {}) {
     mainBefore,
     prs,
     /** The production opener, with this fixture's identity and live writes allowed for its local origin. */
-    revert: async (request: MainRepairRevertRequest) => {
+    revert: async (
+      request: MainRepairRevertRequest,
+      testFiles?: Parameters<typeof openMainRepairRevertPr>[7],
+      grade?: Parameters<typeof openMainRepairRevertPr>[8],
+    ) => {
       const saved = { ...process.env };
       Object.assign(process.env, identity);
       try {
         return await withLiveWritesAllowed(() =>
-          openMainRepairRevertPr(OWNER, "fixture-repo", { root } as Config, request, join(root, "ledger.ndjson"), "DAEMON-T6403", fetch),
+          openMainRepairRevertPr(OWNER, "fixture-repo", { root } as Config, request, join(root, "ledger.ndjson"), "DAEMON-T6403", fetch, testFiles, grade),
         );
       } finally {
         for (const key of Object.keys(identity)) {
