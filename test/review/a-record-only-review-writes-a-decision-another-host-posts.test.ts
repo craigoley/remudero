@@ -33,16 +33,17 @@ const shadowResult = (over: Partial<ShadowReviewResult> = {}): ShadowReviewResul
   ...over,
 } as ShadowReviewResult);
 
-function recordRun(over: { result?: ShadowReviewResult; freshness?: () => unknown; write?: () => void } = {}) {
+function recordRun(over: { result?: ShadowReviewResult; freshness?: () => unknown; write?: () => void; log?: () => void;
+  hashedHeadSha?: string; loadedCodeSha?: () => string | null } = {}) {
   const dir = makeTempDir("t15438-record");
   const path = join(dir, "records", "pr-7.json");
   const rows: Row[] = [];
   const causes: string[] = [];
   const run = writeRecordOnlyReview({
     path, result: over.result ?? shadowResult(), prUrl: PR, owner: "craigoley", repo: "remudero", prNumber: 7,
-    taskId: "W1-T1", inputDigest: "input-1",
+    taskId: "W1-T1", inputDigest: "input-1", hashedHeadSha: over.hashedHeadSha ?? HEAD, loadedCodeSha: over.loadedCodeSha ?? (() => CODE),
     freshness: (over.freshness ?? (() => ({ status: "fresh", codeSha: CODE, originMainSha: CODE, advance: "none" }))) as never,
-    log: (step, extra = {}) => { rows.push({ step, ...extra }); }, exit: { as: (cause) => { causes.push(cause); } },
+    log: over.log ?? ((step, extra = {}) => { rows.push({ step, ...extra }); }), exit: { as: (cause) => { causes.push(cause); } },
     clock: fixedClock(Date.parse("2026-11-30T18:30:00Z")), ...(over.write ? { write: over.write } : {}),
   });
   return { path, rows, causes, run };
@@ -63,6 +64,14 @@ test("W1-T15438 a record-only review writes the shadow's verdict as a postable r
   assert.equal(record.review_input_digest, "input-1");
   assert.equal(statSync(r.path).mode & 0o777, 0o600, "only its owner can read the record");
   assert.deepEqual(r.rows.map((row) => [row.step, row.written, row.reviewer_code_status]), [[REVIEW_RECORDED_STEP, true, "fresh"]]);
+  // A push between the command's PR read (the hashed head) and the judge's own head read pairs one head's input digest
+  // with another head's verdict: the record withholds it, naming both heads, and exits 2.
+  const moved = recordRun({ hashedHeadSha: "a".repeat(40) });
+  assert.equal(await moved.run, 2);
+  const movedRead = readReviewDecisionRecord(moved.path);
+  assert.ok(movedRead.ok);
+  assert.match(String(movedRead.record.withheld), /judged head cccccccccccc is not the head aaaaaaaaaaaa the review input was hashed over/);
+  assert.deepEqual(moved.causes, ["record-withheld"]);
 });
 
 test("W1-T15438 a record-only review whose judge withheld the verdict exits 2 and records why", async () => {
@@ -99,6 +108,21 @@ test("W1-T15438 a record-only review records stale reviewer code so the posting 
   const replayedRead = readReviewDecisionRecord(replayed.path);
   assert.ok(replayedRead.ok);
   assert.deepEqual(replayedRead.record.reviewer_code, { status: "unreadable", reason: "replayed an earlier decision; this process did not judge it" });
+  // The checkout fast-forwarded during the review: the live HEAD reads fresh, but this process judged with the code it
+  // loaded, which is what the record names, as stale.
+  const OLD = "b".repeat(40);
+  const forwarded = recordRun({ loadedCodeSha: () => OLD });
+  assert.equal(await forwarded.run, 0);
+  const forwardedRead = readReviewDecisionRecord(forwarded.path);
+  assert.ok(forwardedRead.ok);
+  assert.equal(forwardedRead.record.reviewer_code.status, "stale");
+  assert.equal(forwardedRead.record.reviewer_code.codeSha, OLD);
+  assert.match(String(forwardedRead.record.reviewer_code.reason), /judged with bbbbbbbbbbbb; the checkout moved to dddddddddddd/);
+  const unknownLoad = recordRun({ loadedCodeSha: () => null });
+  assert.equal(await unknownLoad.run, 0);
+  const unknownRead = readReviewDecisionRecord(unknownLoad.path);
+  assert.ok(unknownRead.ok);
+  assert.equal(unknownRead.record.reviewer_code.status, "unreadable");
 });
 
 test("W1-T15438 a record-only review that cannot write its record exits 1 and names why", async () => {
@@ -108,6 +132,12 @@ test("W1-T15438 a record-only review that cannot write its record exits 1 and na
   assert.deepEqual(r.causes, ["record-unwritten"]);
   assert.equal(r.rows[0]?.written, false);
   assert.equal(r.rows[0]?.error, "disk full");
+  // ENOSPC refuses the ledger append too (one filesystem): the command still exits 1, leaves no file, and never throws.
+  const both = recordRun({ write: () => { throw new Error("ENOSPC: no space left on device"); },
+    log: () => { throw new Error("ENOSPC: no space left on device, append"); } });
+  assert.equal(await both.run, 1);
+  assert.equal(existsSync(both.path), false);
+  assert.deepEqual(both.causes, ["record-unwritten"]);
 });
 
 test("W1-T15438 a decision record with a missing or malformed field is refused, naming it", () => {
@@ -128,6 +158,13 @@ test("W1-T15438 a decision record with a missing or malformed field is refused, 
   assert.match(refused((r) => { r.reviewer_code = { status: "warm" }; }), /missing reviewer_code/);
   assert.match(refused((r) => { delete r.verdict; }), /verdict/);
   assert.match(refused((r) => { r.pr_number = 0; }), /pr_number/);
+  assert.match(refused((r) => { delete r.review_decision_digest; }), /missing review_decision_digest/);
+  assert.match(refused((r) => { r.review_input_digest = 7; }), /review_input_digest is neither null nor a digest/);
+  assert.match(refused((r) => { delete r.review_input_digest; }), /missing review_input_digest/);
+  assert.match(refused((r) => { delete r.evaluator_provenance; }), /missing evaluator_provenance/);
+  assert.match(refused((r) => { r.evaluator_provenance = "claude"; }), /evaluator_provenance is neither null nor an object/);
+  assert.match(refused((r) => { delete r.withheld; }), /missing withheld/);
+  assert.match(refused((r) => { r.reviewer_code = { status: "stale", codeSha: 5 }; }), /codeSha is not a full sha/);
   assert.equal(parseReviewDecisionRecord("{").ok, false);
 });
 

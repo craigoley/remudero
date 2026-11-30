@@ -106,6 +106,15 @@ export function parseReviewDecisionRecord(text: string): ReviewDecisionRecordRea
   }
   if (!Number.isInteger(r.pr_number) || (r.pr_number as number) <= 0) return { ok: false, reason: "missing pr_number" };
   if (typeof r.head_sha !== "string" || !SHA.test(r.head_sha)) return { ok: false, reason: "head_sha is not a full sha" };
+  // Both digests are always written, as a string or null: a missing key or another type is an edited record.
+  for (const key of ["review_input_digest", "review_decision_digest"] as const) {
+    if (!(key in r)) return { ok: false, reason: `missing ${key}` };
+    if (r[key] !== null && (typeof r[key] !== "string" || r[key] === "")) return { ok: false, reason: `${key} is neither null nor a digest` };
+  }
+  if (!("evaluator_provenance" in r)) return { ok: false, reason: "missing evaluator_provenance" };
+  if (r.evaluator_provenance !== null && (typeof r.evaluator_provenance !== "object" || Array.isArray(r.evaluator_provenance))) {
+    return { ok: false, reason: "evaluator_provenance is neither null nor an object" };
+  }
   const code = r.reviewer_code as Record<string, unknown> | undefined;
   if (typeof code !== "object" || code === null || !["fresh", "stale", "unreadable"].includes(String(code.status))) {
     return { ok: false, reason: "missing reviewer_code" };
@@ -113,11 +122,16 @@ export function parseReviewDecisionRecord(text: string): ReviewDecisionRecordRea
   if (code.status === "fresh" && (typeof code.codeSha !== "string" || !SHA.test(code.codeSha))) {
     return { ok: false, reason: "a fresh reviewer_code names no full sha" };
   }
+  if (code.codeSha !== undefined && (typeof code.codeSha !== "string" || !SHA.test(code.codeSha))) {
+    return { ok: false, reason: "reviewer_code.codeSha is not a full sha" };
+  }
+  if (code.reason !== undefined && typeof code.reason !== "string") return { ok: false, reason: "reviewer_code.reason is not text" };
   const verdict = r.verdict as Record<string, unknown> | undefined;
   if (typeof verdict !== "object" || verdict === null || typeof verdict.state !== "string" || !Array.isArray(verdict.criteria)) {
     return { ok: false, reason: "missing verdict" };
   }
-  if (r.withheld !== null && typeof r.withheld !== "string") return { ok: false, reason: "withheld is neither null nor a reason" };
+  if (!("withheld" in r)) return { ok: false, reason: "missing withheld" };
+  if (r.withheld !== null && (typeof r.withheld !== "string" || r.withheld === "")) return { ok: false, reason: "withheld is neither null nor a reason" };
   return { ok: true, record: value as ReviewDecisionRecord };
 }
 

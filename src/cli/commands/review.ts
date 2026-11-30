@@ -20,7 +20,7 @@ import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/compo
 import { writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
 import { SPECIALIST_TOOLS } from "../../lib/specialist-panel.js";
 import { REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, SHADOW_NO_PUBLICATION, reviewDecisionRecord, writeReviewDecisionRecord, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
-import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
+import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, loadedReviewerCodeSha, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
 import { isCalibrationCaseOf, reviewerModelPin } from "../../lib/reviewer-calibration.js";
 import { withTempDir } from "../../lib/tmp.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
@@ -3386,7 +3386,11 @@ export async function writeRecordOnlyReview(args: {
   prNumber: number;
   taskId: string;
   inputDigest: string | undefined;
+  /** The head the input digest was computed over (the command's PR read). */
+  hashedHeadSha: string;
   freshness: () => ReviewerCodeFreshness | Promise<ReviewerCodeFreshness>;
+  /** The sha of the code this process loaded and judged with; a live HEAD read cannot vouch for it. */
+  loadedCodeSha?: () => string | null;
   log: (step: string, extra?: Record<string, unknown>) => void;
   exit: Pick<ReviewExit, "as">;
   clock?: Pick<Clock, "date">;
@@ -3394,14 +3398,25 @@ export async function writeRecordOnlyReview(args: {
 }): Promise<number> {
   let reviewerCode: ReviewerCodeReading;
   const disposition = (args.result as { decisionDisposition?: unknown }).decisionDisposition;
-  // An identical decision in flight elsewhere judged nothing here: the record withholds, naming why.
-  const result = disposition === "in_flight" && (args.result.verdictWithheld === undefined || args.result.verdictWithheld === SHADOW_NO_PUBLICATION)
-    ? { ...args.result, verdictWithheld: args.result.summary } : args.result;
+  const postable = args.result.verdictWithheld === undefined || args.result.verdictWithheld === SHADOW_NO_PUBLICATION;
+  // An identical decision in flight elsewhere judged nothing here: the record withholds, naming why. A head that moved
+  // between the input digest and the judge's own read pairs one head's digest with another's verdict: withheld too.
+  const result = disposition === "in_flight" && postable ? { ...args.result, verdictWithheld: args.result.summary }
+    : args.result.headSha !== args.hashedHeadSha && postable
+      ? { ...args.result, verdictWithheld: `the judged head ${args.result.headSha.slice(0, 12)} is not the head ` +
+        `${args.hashedHeadSha.slice(0, 12)} the review input was hashed over; the PR moved during the review` }
+      : args.result;
   try {
     // A replayed decision was judged by an earlier run, whose code this process cannot vouch for.
     if (disposition === "replayed") throw new Error("replayed an earlier decision; this process did not judge it");
     const read = await args.freshness();
-    reviewerCode = read.status === "fresh" ? { status: "fresh", codeSha: read.codeSha }
+    const loaded = (args.loadedCodeSha ?? loadedReviewerCodeSha)();
+    // The freshness read sees the checkout's live HEAD; only the code this process loaded judged the verdict.
+    reviewerCode = read.status === "fresh" && loaded === null
+      ? { status: "unreadable", reason: "the sha of the code this process loaded is unreadable" }
+      : read.status === "fresh" && read.codeSha !== loaded
+        ? { status: "stale", codeSha: loaded!, reason: `this process judged with ${loaded!.slice(0, 12)}; the checkout moved to ${read.codeSha.slice(0, 12)}` }
+      : read.status === "fresh" ? { status: "fresh", codeSha: read.codeSha }
       : read.status === "stale" ? { status: "stale", codeSha: read.codeSha, reason: `origin/main is ${read.originMainSha}` }
       : { status: "unreadable", reason: read.reason };
   } catch (error) {
@@ -3414,8 +3429,14 @@ export async function writeRecordOnlyReview(args: {
   try {
     (args.write ?? writeReviewDecisionRecord)(args.path, record);
   } catch (error) {
-    args.log(REVIEW_RECORDED_STEP, { ...fields, written: false, error: String((error as Error)?.message ?? error) });
     args.exit.as("record-unwritten");
+    // ENOSPC can refuse the ledger append too (one filesystem): the command still exits 1, naming both on stderr.
+    try {
+      args.log(REVIEW_RECORDED_STEP, { ...fields, written: false, error: String((error as Error)?.message ?? error) });
+    } catch (logError) {
+      console.error(`rmd review: the record was not written (${String((error as Error)?.message ?? error)}) and its ` +
+        `${REVIEW_RECORDED_STEP} row was refused too (${String((logError as Error)?.message ?? logError)})`);
+    }
     return 1;
   }
   args.log(REVIEW_RECORDED_STEP, { ...fields, written: true });
@@ -4192,7 +4213,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     exit.step = "publish";
     if (recordOnlyPath !== undefined) {
       return await writeRecordOnlyReview({ path: recordOnlyPath, result: verdict, prUrl: view.url, owner, repo,
-        prNumber: view.number, taskId: reviewKey, inputDigest, freshness: publicationFreshness, log, exit });
+        prNumber: view.number, taskId: reviewKey, inputDigest, hashedHeadSha: view.headRefOid, freshness: publicationFreshness, log, exit });
     }
     if (shadow && verdict.verdictWithheld) exit.as("shadow-verdict-withheld");
     if (shadow) return verdict.verdictWithheld ? 2 : 0;
