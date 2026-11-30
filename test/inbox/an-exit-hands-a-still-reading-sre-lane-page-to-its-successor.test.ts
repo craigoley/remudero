@@ -7,8 +7,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { closeDaemonCleanup, SUCCESSOR_PROOF_STEP, sreLanePageHandoff, successorProvenBy } from "#src/cli/commands/daemon.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { closeDaemonCleanup, SUCCESSOR_PROOF_STEP, sreLanePageHandoff, successorMarkingLog, successorProvenBy } from "#src/cli/commands/daemon.js";
 import type { IssueGateway } from "#src/lib/escalate.js";
 import {
   escalateSreLaneUnresolved,
@@ -23,8 +22,8 @@ type Row = { step: string } & Record<string, unknown>;
 function exitWithPage(beforeExit?: (page: ReturnType<typeof sreLanePageHandoff>) => void, successor = true) {
   const rows: Row[] = [];
   const page = sreLanePageHandoff();
-  // The daemon's handoff logger marks a successor exactly as daemonCommand wires it (src/cli/commands/daemon.ts).
-  const handoffLog = (step: string) => { if (successorProvenBy(step)) page.successorFollows(); };
+  // The handoff logger daemonCommand wires marks the successor.
+  const handoffLog = successorMarkingLog(page, () => {});
   handoffLog(successor ? SUCCESSOR_PROOF_STEP : "daemon.freshness_exit");
   let settle: () => void = () => {};
   const paged = new Promise<void>((resolve) => { settle = resolve; });
@@ -63,11 +62,15 @@ test("W1-T15431 an exit no successor follows still waits for a still-reading SRE
     assert.equal(successorProvenBy(step), false, step);
   }
   assert.equal(successorProvenBy(SUCCESSOR_PROOF_STEP), true);
-  // daemonCommand marks a successor at exactly one site, the handoff logger, behind that proof.
-  const source = readFileSync(join(REPO_ROOT, "src/cli/commands/daemon.ts"), "utf8");
-  const marks = source.split("\n").filter((line) => /srePage\.successorFollows\(\)/.test(line));
-  assert.equal(marks.length, 1, `positive control: the census sees the marking site (${marks.length})`);
-  assert.match(marks[0]!, /if \(successorProvenBy\(step\)\) srePage\.successorFollows\(\)/);
+  // The handoff logger daemonCommand wires marks a successor only on that proof, and logs every step it is given.
+  const logged: string[] = [];
+  let marked = 0;
+  const handoffLog = successorMarkingLog({ successorFollows: () => { marked++; } }, (step) => { logged.push(step); });
+  for (const step of ["daemon.freshness_exit", "daemon.heap_pressure_exit", "daemon.restart_in_place"]) handoffLog(step);
+  assert.equal(marked, 0, "a restart step marks no successor");
+  handoffLog(SUCCESSOR_PROOF_STEP);
+  assert.equal(marked, 1, "a yield to a ready standby marks the successor");
+  assert.deepEqual(logged, ["daemon.freshness_exit", "daemon.heap_pressure_exit", "daemon.restart_in_place", SUCCESSOR_PROOF_STEP]);
 });
 
 test("W1-T15431 an exit still waits for an SRE lane page that is already writing", async () => {

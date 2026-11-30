@@ -3178,7 +3178,7 @@ export async function daemonCommand(
         handoff: deps.handoff ?? createDaemonHandoff({ stateDir: join(config.root, "state"),
           activeDir: effectiveRepoRoot, activeSha: daemonLoadedCodeSha, daemonArgs: rest,
           // W1-T15431: a yield to a ready standby means a successor is running, and its boot pages the SRE lane.
-          log: (step, extra) => { if (successorProvenBy(step)) srePage.successorFollows(); log(step, extra); },
+          log: successorMarkingLog(srePage, log),
           prepareSlot: createSlotPreparer({ repoDir: effectiveRepoRoot, gensDir: daemonSlotsDir(join(config.root, "state")),
             log: (step, extra) => log(step.replace(/^serve\./, "daemon."), extra) }) }),
         consumeRestartRequest: () => {
@@ -3644,6 +3644,14 @@ export async function closeDaemonCleanup(
 export const SUCCESSOR_PROOF_STEP = "daemon.handoff_yielded" as const;
 export function successorProvenBy(step: string): boolean {
   return step === SUCCESSOR_PROOF_STEP;
+}
+
+/** W1-T15431: the handoff logger daemonCommand wires: it marks the page's successor only on {@link successorProvenBy}, then logs. */
+export function successorMarkingLog(
+  page: { successorFollows: () => void },
+  log: (step: string, extra?: Record<string, unknown>) => void,
+): (step: string, extra?: Record<string, unknown>) => void {
+  return (step, extra) => { if (successorProvenBy(step)) page.successorFollows(); log(step, extra); };
 }
 
 /** W1-T14873 / W1-T15431: work an exit finishes after the drain lock is released. */
