@@ -19287,6 +19287,7 @@ interface PriorActions {
    *  other sets: that proves only the LANE WAS INVOKED, and keying on the attempt suppressed the
    *  same input forever after one no-op invocation. W1-T1213 split off {@link reviewRefused}. */
   reviewDelivered: Set<string>;
+  reviewPendingProofHolds: Set<string>;
   reviewProofWait: Map<string, string>;
   /** Exact-input keys with an explicit refusal that still suppresses this input — every refusal
    *  EXCEPT the class {@link isReopenedClosedLifecycleRefusal} names as provably stale. A refusal
@@ -20823,6 +20824,7 @@ function priorActionsFromLedger(
   const depReviewed = new Set<string>();
   const depReviewHoldDigests = new Map<string, string>();
   const reviewDelivered = new Set<string>();
+  const reviewPendingProofHolds = new Set<string>();
   const reviewProofWait = new Map<string, string>();
   // W1-T5840 — exact-input keys whose NEWEST delivered verdict is a failure, with its post time.
   const reviewDeliveredFailureAt = new Map<string, number>();
@@ -20880,6 +20882,7 @@ function priorActionsFromLedger(
           typeof line.review_input_digest === "string" ? line.review_input_digest : undefined,
         );
         reviewDelivered.delete(key);
+        reviewPendingProofHolds.delete(key);
         reviewDeliveredFailureAt.delete(key);
         // W1-T7850: the request answers the refusal it names (`refusal_at`), not a later one.
         const refused = reviewHostGapRefusals.get(key);
@@ -20892,6 +20895,7 @@ function priorActionsFromLedger(
     // W1-T9970: a reviewer-image re-review releases the key it names, until the next review.posted re-adds it.
     if (line.step === REVIEW_REQUEUED_STEP && typeof line.review_key === "string") {
       reviewDelivered.delete(line.review_key);
+      reviewPendingProofHolds.delete(line.review_key);
       reviewDeliveredFailureAt.delete(line.review_key);
       continue;
     }
@@ -20911,8 +20915,11 @@ function priorActionsFromLedger(
           // A pending status records a claim. Only a completed verdict settles the key.
           if (line.state === "success" || line.state === "failure") {
             reviewDelivered.add(key);
+            reviewPendingProofHolds.delete(key);
             if (line.state === "failure") reviewDeliveredFailureAt.set(key, postedAt);
             else reviewDeliveredFailureAt.delete(key);
+          } else if (line.state === "pending" && (line.decision_verdict as ReviewVerdict | undefined)?.cannotEvaluate === true) {
+            reviewPendingProofHolds.add(key);
           }
         } else if (isPostReviewDiffCeilingRefusal(line.reason)) {
           reviewDiffCeilingRefused.add(key);
@@ -21085,12 +21092,16 @@ function priorActionsFromLedger(
     // set the walk, the claim and review admission all read, so none of them can dedup what another decided to run.
     if (reviewDeliveredFailureOvertaken(pr, reviewDeliveredFailureAt.get(key)) || incompletePromiseHarvestFromLedger(pr, lines)) {
       reviewDelivered.delete(key);
+      reviewPendingProofHolds.delete(key);
       continue;
     }
     const proofRetry = pendingProofRetryDecision(pr, lines, sample, now);
     if (proofRetry?.waitReason !== undefined) reviewProofWait.set(key, proofRetry.waitReason);
     else if (proofRetry?.cause !== undefined || pendingHoldOwnerProvenDead(pr, lines) ||
-        loadHoldFollowupStartFailed(pr, lines)) reviewDelivered.delete(key);
+        loadHoldFollowupStartFailed(pr, lines)) {
+      reviewDelivered.delete(key);
+      reviewPendingProofHolds.delete(key);
+    }
   }
   return {
     armed,
@@ -21100,6 +21111,7 @@ function priorActionsFromLedger(
     depReviewed,
     depReviewHoldDigests,
     reviewDelivered,
+    reviewPendingProofHolds,
     reviewProofWait,
     reviewRefused,
     reviewRetryableThrows,
@@ -27049,7 +27061,8 @@ async function runSweepPinned(
       const delivered = fresh.reviewDelivered.has(reviewKey) && !incompletePromiseHarvestFromLedger(pr, freshLines);
       // W1-T12994: the walk's own rule, read again under the claim on the fresh ledger.
       const deliveredRule = deliveredKeyReviewDecision(pr, delivered, freshLines, reviewKey);
-      const pendingClaimDedup = pendingReviewClaimDedups(pr, freshLines);
+      const pendingClaimDedup = pendingReviewClaimDedups(pr, freshLines) ||
+        (pr.reviewState === "pending" && fresh.reviewPendingProofHolds.has(reviewKey));
       const durableRefusal = fresh.reviewRefused.has(reviewKey);
       const retryBackoff =
         retryableReviewThrowBackoffReason(fresh.reviewRetryableThrows, reviewKey, policy, now, fresh.reviewRetryableThrowCounts) ??
@@ -29292,7 +29305,8 @@ async function runSweepPinned(
         const reviewKey = reviewOutcomeKeyForPr(pr);
         // W1-T12994: the rule the claim reads again at action time, so the two cannot decide differently for one ledger.
         const reviewDelivered = deliveredKeyReviewDecision(pr, prior.reviewDelivered.has(reviewKey), ledgerLines, reviewKey).dedups;
-        const pendingClaimDedup = pendingReviewClaimDedups(pr, ledgerLines);
+        const pendingClaimDedup = pendingReviewClaimDedups(pr, ledgerLines) ||
+          (pr.reviewState === "pending" && prior.reviewPendingProofHolds.has(reviewKey));
         const reviewDurablyRefused = prior.reviewRefused.has(reviewKey);
         const retryBackoff =
           retryableReviewThrowBackoffReason(prior.reviewRetryableThrows, reviewKey, policy, now, prior.reviewRetryableThrowCounts) ??
