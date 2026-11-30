@@ -14,6 +14,7 @@ import {
   SHADOW_NO_PUBLICATION,
   type ShadowReviewResult,
 } from "#src/lib/review-record.js";
+import { fixedClock } from "#src/lib/clock.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -40,7 +41,7 @@ function recordRun(over: { result?: ShadowReviewResult; freshness?: () => unknow
     taskId: "W1-T1", inputDigest: "input-1",
     freshness: (over.freshness ?? (() => ({ status: "fresh", codeSha: CODE, originMainSha: CODE, advance: "none" }))) as never,
     log: (step, extra = {}) => { rows.push({ step, ...extra }); }, exit: { as: (cause) => { causes.push(cause); } },
-    now: () => new Date("2026-11-30T18:30:00Z"), ...(over.write ? { write: over.write } : {}),
+    clock: fixedClock(Date.parse("2026-11-30T18:30:00Z")), ...(over.write ? { write: over.write } : {}),
   });
   return { path, rows, causes, run };
 }

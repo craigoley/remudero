@@ -23,7 +23,7 @@ import { REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, reviewDecisionRecord, wr
 import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
 import { isCalibrationCaseOf, reviewerModelPin } from "../../lib/reviewer-calibration.js";
 import { withTempDir } from "../../lib/tmp.js";
-import { systemClock } from "../../lib/clock.js";
+import { systemClock, type Clock } from "../../lib/clock.js";
 import { reapWorkerScratch } from "../../lib/worker-scratch.js";
 import { resolveInstallRoot } from "../../lib/install-root.js";
 import { escalate, ghIssueGatewayAsync, tryEscalateAsync, type AsyncIssueGateway } from "../../lib/escalate.js";
@@ -3389,7 +3389,7 @@ export async function writeRecordOnlyReview(args: {
   freshness: () => ReviewerCodeFreshness | Promise<ReviewerCodeFreshness>;
   log: (step: string, extra?: Record<string, unknown>) => void;
   exit: Pick<ReviewExit, "as">;
-  now?: () => Date;
+  clock?: Pick<Clock, "date">;
   write?: typeof writeReviewDecisionRecord;
 }): Promise<number> {
   let reviewerCode: ReviewerCodeReading;
@@ -3402,7 +3402,7 @@ export async function writeRecordOnlyReview(args: {
     reviewerCode = { status: "unreadable", reason: String((error as Error)?.message ?? error) };
   }
   const record = reviewDecisionRecord({ result: args.result, prUrl: args.prUrl, owner: args.owner, repo: args.repo,
-    prNumber: args.prNumber, taskId: args.taskId, inputDigest: args.inputDigest, reviewerCode, now: (args.now ?? (() => new Date()))() });
+    prNumber: args.prNumber, taskId: args.taskId, inputDigest: args.inputDigest, reviewerCode, now: (args.clock ?? systemClock).date() });
   const fields = { pr_url: args.prUrl, head_sha: record.head_sha, state: record.verdict.state, withheld: record.withheld,
     reviewer_code_status: reviewerCode.status, review_decision_digest: record.review_decision_digest, record_path: args.path };
   try {
