@@ -1,7 +1,7 @@
 // W1-T15431: a retiring daemon's exit waited on its boot SRE lane page, a whole-ledger-union read, after the drain lock
 // was released. On 11-30 the retired process lived 320 s, 1357 s and 435 s that way, though its successor's own boot
-// runs the same page. An exit that finds the page still reading now hands it off and returns; a page already writing
-// is still waited on, and a handed-off page never closes or opens an issue.
+// runs the same page. An exit a successor follows that finds the page still reading now hands it off and returns; any
+// other exit, and a page already writing, still waits, and a handed-off page never closes or opens an issue.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,9 +19,10 @@ import {
 type Row = { step: string } & Record<string, unknown>;
 
 /** An exit whose boot page is wired through the handoff; `settle` lets the page finish. */
-function exitWithPage(beforeExit?: (page: ReturnType<typeof sreLanePageHandoff>) => void) {
+function exitWithPage(beforeExit?: (page: ReturnType<typeof sreLanePageHandoff>) => void, successor = true) {
   const rows: Row[] = [];
   const page = sreLanePageHandoff();
+  if (successor) page.successorFollows();
   let settle: () => void = () => {};
   const paged = new Promise<void>((resolve) => { settle = resolve; });
   beforeExit?.(page);
@@ -45,6 +46,16 @@ test("W1-T15431 an exit hands a still-reading SRE lane page to its successor and
   assert.deepEqual(after, [{ step: "daemon.exit_after_release", sre_lane_page_handed_off: true, total_ms: 0 }]);
 });
 
+test("W1-T15431 an exit no successor follows still waits for a still-reading SRE lane page", async () => {
+  const run = exitWithPage(undefined, false);
+  await turns(5);
+  assert.equal(run.exited(), false, "a plain stop keeps the page: no successor's boot would run it");
+  run.settle();
+  await run.exit;
+  const after = run.rows.filter((row) => row.step === "daemon.exit_after_release");
+  assert.deepEqual(after, [{ step: "daemon.exit_after_release", sre_lane_page_ms: 0, total_ms: 0 }]);
+});
+
 test("W1-T15431 an exit still waits for an SRE lane page that is already writing", async () => {
   const run = exitWithPage((page) => { assert.equal(page.mayWrite(), true); });
   await turns(5);
@@ -57,6 +68,7 @@ test("W1-T15431 an exit still waits for an SRE lane page that is already writing
 
 test("W1-T15431 a page that settled before the exit is not reported as handed off", async () => {
   const page = sreLanePageHandoff();
+  page.successorFollows();
   await page.track(Promise.resolve());
   assert.equal(page.handOff(), false);
   assert.equal(page.mayWrite(), true, "a settled page's gate stays open");
@@ -85,6 +97,7 @@ const info = { primary: "core", stateRoot: "/state/core", registry: "/reg.yaml",
 test("W1-T15431 a handed-off SRE lane page opens no issue and writes no row", async (t) => {
   const f = fleet(t);
   const page = sreLanePageHandoff();
+  page.successorFollows();
   const paging = escalateSreLaneUnresolved(info, f.ctx, page.mayWrite);
   assert.equal(page.handOff(), true, "the exit finds the page still reading");
   await paging;
@@ -99,6 +112,7 @@ test("W1-T15431 a handed-off SRE lane clear closes no issue and writes no row", 
   const f = fleet(t);
   await escalateSreLaneUnresolved(info, f.ctx);
   const page = sreLanePageHandoff();
+  page.successorFollows();
   const clearing = escalateSreLaneUnresolvedCleared({ stateRoot: info.stateRoot, instance: "core" }, f.ctx, page.mayWrite);
   assert.equal(page.handOff(), true, "the exit finds the clear still reading");
   await clearing;

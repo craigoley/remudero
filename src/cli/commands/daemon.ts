@@ -3176,7 +3176,9 @@ export async function daemonCommand(
         // W1-T11327: the progress watchdog's restart-in-place request, exited on with this process's own boot sha.
         // W1-T14545: off unless state/daemon-handoff.on exists; read at each restart decision.
         handoff: deps.handoff ?? createDaemonHandoff({ stateDir: join(config.root, "state"),
-          activeDir: effectiveRepoRoot, activeSha: daemonLoadedCodeSha, daemonArgs: rest, log,
+          activeDir: effectiveRepoRoot, activeSha: daemonLoadedCodeSha, daemonArgs: rest,
+          // W1-T15431: a yield to a ready standby means a successor is running, and its boot pages the SRE lane.
+          log: (step, extra) => { if (step === "daemon.handoff_yielded") srePage.successorFollows(); log(step, extra); },
           prepareSlot: createSlotPreparer({ repoDir: effectiveRepoRoot, gensDir: daemonSlotsDir(join(config.root, "state")),
             log: (step, extra) => log(step.replace(/^serve\./, "daemon."), extra) }) }),
         consumeRestartRequest: () => {
@@ -3545,6 +3547,8 @@ export async function daemonCommand(
       },
       opts,
     );
+    // W1-T15431: a restart exit is followed by a successor whose own boot runs the SRE lane page.
+    if (summary.stopReason === "stale" || summary.stopReason === "heap_pressure") srePage.successorFollows();
     writeSyncLine(1, "\n" + renderDaemonSummary(summary));
     // The pure stop-reason -> exit-code mapping lives in lib/daemon.ts
     // (`daemonExitCode`), unit-tested there with no process spawn (Rule 18):
@@ -3644,23 +3648,28 @@ export interface AfterReleaseWork {
 /**
  * W1-T15431: the boot SRE lane page reads the whole ledger union, then writes (closes or opens an issue, then a ledger
  * row). An exit held on that read for 320 s to 1357 s on 11-30, long after the successor owned the lane, and the
- * successor's own boot runs the same page. So an exit that finds the page still reading hands it off: the page
- * then never writes, and the process exits. A page already writing is waited on, so no issue is left half done.
+ * successor's own boot runs the same page. So an exit a successor follows (a yield to a ready standby, or a stale or
+ * heap-pressure restart) that finds the page still reading hands it off: the page then never writes, and the process
+ * exits. Any other exit, and a page already writing, is waited on, so no page is lost and no issue is left half done.
  */
 export function sreLanePageHandoff(): {
   mayWrite: () => boolean;
   handOff: () => boolean;
   track: (paged: Promise<void>) => Promise<void>;
+  successorFollows: () => void;
 } {
   let phase: "reading" | "writing" | "settled" | "handed_off" = "reading";
+  // Only an exit a successor follows (a yield to a standby, or a restart exit) may leave the page to it.
+  let successor = false;
   return {
+    successorFollows: () => { successor = true; },
     mayWrite: () => {
       if (phase === "handed_off") return false;
       phase = "writing";
       return true;
     },
     handOff: () => {
-      if (phase !== "reading") return false;
+      if (!successor || phase !== "reading") return false;
       phase = "handed_off";
       return true;
     },
