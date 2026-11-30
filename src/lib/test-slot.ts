@@ -761,6 +761,11 @@ export function scanReservationMarkers(held: TestSlotHolder, host: ReservedTreeP
         if (start === undefined) return unknown(`incomplete: /proc/${pid}/stat unparseable`);
         if (BigInt(start) < ownerStart) continue;
         environ = read(`/proc/${pid}/environ`);
+        // A PID can exit and be reused after the first stat read. Do not combine the old
+        // process's start with the replacement's environment and call that a complete scan.
+        const afterStart = kernelStartOf(read(`/proc/${pid}/stat`));
+        if (afterStart === undefined) return unknown(`incomplete: /proc/${pid}/stat unparseable after environment read`);
+        if (afterStart !== start) return unknown(`incomplete: /proc/${pid} changed during marker scan`);
       } catch (error) {
         // A listed process may have forked a marker-inheriting child before it vanished; absence is not complete.
         if (goneProcess(error)) return unknown(`incomplete: /proc/${pid} vanished during marker scan`);

@@ -158,6 +158,14 @@ test("W1-T15114 criterion 2: the marker scan is complete only when it read every
   // A listed process that exits mid-scan might have forked an inheriting child after the listing.
   assert.deepEqual(scanReservationMarkers(held, fakeHost({ "/proc/43/environ": failure("ESRCH") })),
     { complete: false, reason: "incomplete: /proc/43 vanished during marker scan" });
+  const reusedPidHost = fakeHost();
+  let pid43StatReads = 0;
+  const changedDuringRead: ReservedTreeProbeHost = { ...reusedPidHost, read: path => {
+    if (path === "/proc/43/stat" && ++pid43StatReads === 2) return stat("155563301");
+    return reusedPidHost.read!(path);
+  } };
+  assert.deepEqual(scanReservationMarkers(held, changedDuringRead),
+    { complete: false, reason: "incomplete: /proc/43 changed during marker scan" });
   const incomplete: Array<[string, ReturnType<typeof fakeHost>, RegExp, TestSlotHolder?]> = [
     ["not linux", fakeHost({}, { platform: "darwin" }), /requires linux/],
     ["no recorded start", fakeHost(), /recorded kernel process start missing or invalid/, holder({ processStart: undefined })],
