@@ -26485,7 +26485,7 @@ export function dailyCostCeilingReloader(deps: { policy?: Policy; env?: NodeJS.P
  * any of its deps (arm/dispatchFix/close/escalate) — see `checkQueueGovernor`'s own asymmetry note
  * for why drainage of already-open PRs must never be gated by WIP.
  */
-function queueGovernorGateFor(
+export function queueGovernorGateFor(
   openPrOwnership: () => { owned: number; foreign: number; ownedPrNumbers?: readonly number[] },
   ledgerPath: string,
   runId: string,
@@ -26509,7 +26509,7 @@ function queueGovernorGateFor(
       lines, ownedPrNumbers, nowMs, baseLimit: policy.wipLimit,
       trailingMergedCount: flow.trailingMergedCount,
       // W1-T15395: the daemon cgroup's memory.high headroom; host MemAvailable only when the cgroup is unbounded or unread.
-      readHeadroom: () => readDaemonHeadroomFraction(() => readDaemonCgroupMemory()),
+      readHeadroom: () => readDaemonHeadroomFraction(readDaemonCgroupMemory),
     });
     const result = checkQueueGovernor(owned, policy, {
       pressure: readQueuePressure(policy.memoryFloorMib, ledgerPath),
