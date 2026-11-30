@@ -8890,20 +8890,23 @@ async function admitSavedRegenerableFix(
   ctx: Parameters<RunTaskCommandHost["spawnFixWorkerBounded"]>[2],
   log: Parameters<RunTaskCommandHost["spawnFixWorkerBounded"]>[0]["log"],
 ): Promise<WorkerResult> {
-  if (result.isError) return result;
+  if (result.isError || /^PR-\d+$/.test(ctx.taskId)) return result;
   const outcome = anchoredFixOutcome(workerTranscript(result));
+  // The conflict generator registry also contains instruments that the scope lane must escalate.
+  const protectedScopePath = (path: string) => path.startsWith(".github/workflows/") || isUngrantableInstrumentPath(path);
   if (outcome?.kind !== "NEEDS_SCOPE" ||
-      !outcome.paths.every(path => Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path))) return result;
+      !outcome.paths.every(path => Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path) && !protectedScopePath(path))) return result;
 
   const status = await hostWorktreeGitAnswerAsync(worktreePath, [
-    "status", "--porcelain", "-z", "--no-renames", GIT_UNTRACKED_FILES_ALL, "--", ...outcome.paths,
+    "status", "--porcelain", "-z", "--no-renames", GIT_UNTRACKED_FILES_ALL,
   ]);
   if (status.status !== 0) return result;
   const changed = workerChangedPaths(status.stdout);
-  if (!outcome.paths.every(path => changed.includes(path))) return result;
+  if (changed.some(protectedScopePath) || !outcome.paths.every(path => changed.includes(path))) return result;
 
   const diff = await hostWorktreeGitAnswerAsync(worktreePath, ["diff", "--name-only", "-z", "origin/main...HEAD"]);
-  if (diff.status !== 0 || fixScopeRegime(undefined, nulPaths(diff.stdout)) === "plan") return result;
+  const baselinePaths = nulPaths(diff.stdout);
+  if (diff.status !== 0 || baselinePaths.length === 0 || fixScopeRegime(undefined, baselinePaths) === "plan") return result;
 
   log("fix.scope_amendment", { outcome: "regenerable-admitted", paths: outcome.paths,
     task_id: ctx.taskId, run_id: ctx.runId, head_sha: ctx.snapshot?.headSha,

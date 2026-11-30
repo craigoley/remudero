@@ -11,6 +11,7 @@ import { runFixRung } from "#test/helpers/run-task-test.js";
 const taskId = "W1-T10598";
 const generatedDir = "docs";
 const baseline = posix.join(generatedDir, "docs-index.json");
+const instrument = "scripts/comment-load-baseline.json";
 const unrelated = posix.join(generatedDir, "unregistered.json");
 const mount = { model: "sonnet", effort: "medium" as const, maxTurns: 20, contextBudget: 120000 };
 
@@ -19,8 +20,10 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
   repo.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
   repo.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
   mkdirSync(join(repo.dir, generatedDir));
+  mkdirSync(join(repo.dir, "scripts"));
   writeFileSync(join(repo.dir, baseline), "{}\n");
-  repo.git("add", "--", baseline);
+  writeFileSync(join(repo.dir, instrument), "{}\n");
+  repo.git("add", "--", baseline, instrument);
   repo.git("commit", "-qm", "seed baseline");
   repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
   writeFileSync(join(repo.dir, declared), "PR change\n");
@@ -91,6 +94,8 @@ test("W1-T10598 criterion 1: a saved registered baseline repair proceeds through
   assert.equal(repo.git("show", `HEAD:${baseline}`), '{"repaired":true}');
   assert.deepEqual(pushes, [repairedHead]);
   assert.equal(rows.some(row => row.step === "fix.scope_needed" || row.step === "fix.commit_refused"), false);
+  assert.equal(rows.find(row => row.step === "fix.scope_amendment")?.outcome, "regenerable-admitted");
+  assert.equal(rows.find(row => row.step === "fix.done")?.fix_outcome, "FIXED");
 });
 
 test("a mixed scope request still requires scope even when its registered baseline is saved", async t => {
@@ -111,6 +116,14 @@ test("a requested registered baseline without a saved change still requires scop
 test("a plan-only fix round keeps the scope boundary for registered documentation", async t => {
   const { result, repo, headSha, pushes } = await runRound(t, [baseline], [baseline], "MASTER-PLAN.md");
   assert.equal(result.reason, "non-test paths need scope");
+  assert.deepEqual(pushes, []);
+  assert.equal(repo.git("rev-parse", "HEAD"), headSha);
+});
+
+test("a saved generated repair cannot carry a protected instrument edit past scope review", async t => {
+  const { result, repo, headSha, rows, pushes } = await runRound(t, [baseline], [baseline, instrument]);
+  assert.equal(result.reason, "non-test paths need scope");
+  assert.equal(rows.some(row => row.outcome === "regenerable-admitted"), false);
   assert.deepEqual(pushes, []);
   assert.equal(repo.git("rev-parse", "HEAD"), headSha);
 });
