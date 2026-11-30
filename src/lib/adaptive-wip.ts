@@ -12,8 +12,9 @@
  *    so a queue that is draining fast admits more work (Little's law: WIP follows throughput).
  *  - HOST HEADROOM tightens it: below a comfortable available-memory fraction the bound scales down
  *    continuously; an unreadable reading leaves the bound unscaled and is ledgered as unread.
- * The base `policy.wipLimit` stays the starting point; {@link WIP_BOUND_BACKSTOP_MULTIPLE} is a
- * SAFETY BACKSTOP only, never the mechanism.
+ * The base `policy.wipLimit` stays the starting point. W1-T15399 — NO COUNT CAP ABOVE IT (operator ruling 2026-11-30,
+ * "Yes, remove the 3x cap"): the 3x backstop is gone. Memory, not a count, is the limit: every build start still passes
+ * the enforced memory admission (host-memory-admission.ts, class implement) and the lane governor's container projection.
  */
 import { existsSync, readFileSync, statSync } from "node:fs";
 
@@ -22,8 +23,6 @@ import { LEDGER_ROTATION_LOCK_SUFFIX } from "./ledger-path.js";
 import { ledgerLivePath, readLedgerUnionRecords } from "./ledger-union.js";
 import { BLOCKER_SLO_MS, type PrBlocker } from "./pr-blocker.js";
 
-/** BACKSTOP ONLY: the adaptive bound never exceeds this multiple of the base limit. */
-export const WIP_BOUND_BACKSTOP_MULTIPLE = 3;
 /** The available-memory fraction at and above which headroom does not scale the bound. */
 export const WIP_HEADROOM_COMFORT_FRACTION = 0.3;
 /** The smallest scale low headroom applies; the dispatch memory guard owns the hard stop. */
@@ -46,7 +45,7 @@ export interface AdaptiveWipInputs {
   headroomFraction?: number;
 }
 
-/** The adaptive bound: base plus trailing merges, scaled by headroom, capped by the backstop. */
+/** The adaptive bound: base plus trailing merges, scaled by headroom. No count caps it (W1-T15399). */
 export function adaptiveWipBound(inputs: AdaptiveWipInputs): number {
   const base = Math.max(1, inputs.baseLimit);
   const flowRoom = base + Math.max(0, inputs.trailingMergedCount ?? 0);
@@ -54,7 +53,7 @@ export function adaptiveWipBound(inputs: AdaptiveWipInputs): number {
   const scale = h === undefined || !Number.isFinite(h)
     ? 1
     : Math.min(1, Math.max(WIP_HEADROOM_MIN_SCALE, h / WIP_HEADROOM_COMFORT_FRACTION));
-  return Math.min(Math.max(1, Math.floor(flowRoom * scale)), base * WIP_BOUND_BACKSTOP_MULTIPLE);
+  return Math.max(1, Math.floor(flowRoom * scale));
 }
 
 /** Each owned PR's latest `sweep.disposed` row, classed `parked`, or `ageing` once past its SLO; a PR with no row,
