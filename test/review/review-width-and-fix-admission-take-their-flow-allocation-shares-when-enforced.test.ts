@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
@@ -168,7 +168,8 @@ test("W1-T15012 criterion 1: an enforced allocation gives reviews five lanes dur
     readResidents: () => ({ fix: [], review: [], live: multipleChildren }) };
   const handingOffMany = createSweepFixAdmissionController({ surface: "light", ...multipleInputs });
   const firstHandoff = handingOffMany.claim(pr(9));
-  const secondHandoff = handingOffMany.claim(pr(10));
+  const otherHandoff = createSweepFixAdmissionController({ surface: "full", ...multipleInputs });
+  const secondHandoff = otherHandoff.claim(pr(10));
   assert.ok(firstHandoff.admitted && secondHandoff.admitted);
   firstHandoff.handOff?.();
   secondHandoff.handOff?.();
@@ -177,7 +178,7 @@ test("W1-T15012 criterion 1: an enforced allocation gives reviews five lanes dur
     { id: "hosted-child-two", workerClass: "fix", chargeReleased: false },
   );
   const laterMany = createSweepFixAdmissionController({ surface: "full", ...multipleInputs });
-  const thirdFix = laterMany.claim(pr(11));
+  const thirdFix = otherHandoff.claim(pr(11));
   assert.ok(thirdFix.admitted, "two live hosted children pair with two handoffs across controllers");
   assert.equal(laterMany.claim(pr(12)).admitted, false, "two children and the third claim fill the share");
   multipleChildren.splice(0, 1);
@@ -219,12 +220,13 @@ test("one-shot sweeps share a host allocation across staggered publications", as
   publish(NOW + MINUTE);
   assert.equal((await sweep(NOW + MINUTE)).review, 5);
 
-  function oneShot(name: "core" | "peer" | "late", at: number) {
+  function oneShot(name: "core" | "peer" | "late", at: number, expectNoReview = false) {
     const board = Array.from({ length: 8 }, (_, i) => pr(i + 1));
     const source = `
       import { join } from "node:path";
       import { runSweep, withFullSweepRepairAdmission } from "#src/lib/sweep.js";
-      const { dir, policyPath, board, name, at } = JSON.parse(process.argv[1]);
+      const { dir, policyPath, board, name, at, expectNoReview } = JSON.parse(process.argv[1]);
+      let reviews = 0;
       const ledgerPath = join(dir, name, "state", "ledger.ndjson");
       await runSweep(board, withFullSweepRepairAdmission({
         ledgerPath,
@@ -242,19 +244,29 @@ test("one-shot sweeps share a host allocation across staggered publications", as
         close: () => {},
         escalate: () => {},
         dispatchFix: () => {},
-        postReview: () => {},
+        postReview: () => { reviews++; },
         readActiveWorkerCount: () => 1,
         readFixPressure: () => ({ availableMib: 100_000, floorMib: 0 }),
         selectAdaptiveReviewWidth: ({ flowReviewShare }) => flowReviewShare ?? 2,
       }));
+      if (expectNoReview && reviews !== 0) throw new Error("one-shot sweep admitted " + reviews + " reviews to a full host share");
     `;
-    const args = JSON.stringify({ dir, policyPath, board, name, at });
+    const args = JSON.stringify({ dir, policyPath, board, name, at, expectNoReview });
     const output = execFileSync(process.execPath,
       ["--import", "tsx", "--input-type=module", "--eval", source, args], { encoding: "utf8" });
     return JSON.parse(output.trim().split("\n")[0]) as [number, number];
   }
 
   assert.deepEqual(oneShot("core", NOW + MINUTE), [5, 1]);
+  writeFileSync(join(dir, ".ledger-id"), "flow-fixture\n");
+  const hostedPaths = Array.from({ length: 8 }, (_, i) => {
+    const id = `daemon-review-${i}`;
+    const path = join(dir, `${id}.json`);
+    writeFileSync(path, JSON.stringify({ schema: 1, id, instance: "core", workerClass: "review" }));
+    return path;
+  });
+  oneShot("core", NOW + MINUTE, true);
+  for (const path of hostedPaths) unlinkSync(path);
   publish(NOW + MINUTE + 10_000, "peer", 140);
   assert.deepEqual(oneShot("peer", NOW + MINUTE + 10_000), [0, 0]);
   assert.deepEqual(oneShot("core", NOW + MINUTE + 10_000), [5, 1]);
