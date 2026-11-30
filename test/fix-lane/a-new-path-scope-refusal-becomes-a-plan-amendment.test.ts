@@ -93,7 +93,7 @@ test("W1-T14819 criterion 2: no further fix round or escalation follows a new-pa
   const actualRequest = actual.rows.find((row) => row.outcome === "new-path-amendment-needed");
   assert.ok(actualRequest);
   const rows = [actualRequest];
-  let dispatched = 0, escalated = 0, drafted = 0;
+  let dispatched = 0, escalated = 0, drafted = 0, postReviewed = 0;
   const amended = taskContractRevision({ ...task, files: [...(task.files ?? []), path] });
   let current = revision;
   const pr: OpenPrView = { prNumber, prUrl, taskId, headSha: nextHead, checksState: "red", reviewState: "pending",
@@ -104,7 +104,7 @@ test("W1-T14819 criterion 2: no further fix round or escalation follows a new-pa
     ledgerPath: "/unused/new-path-scope-ledger", runId: "SWEEP-14819", now: () => now, readLedger: () => rows,
     appendLine: (_file, row) => { rows.push(row); },
     fixProgressJudge: async () => ({ verdict: "continue", reason: "fixture failure is repairable" }),
-    arm: () => {}, close: () => {}, escalate: () => { escalated++; },
+    arm: () => {}, postReview: async () => { postReviewed++; }, close: () => {}, escalate: () => { escalated++; },
     dispatchFix: () => { dispatched++; }, claimFixAdmission: () => ({ admitted: true }),
     readTaskContractRevision: () => current,
     draftRefusalAmendments: async (candidates) => candidates.map((candidate) => {
@@ -114,6 +114,8 @@ test("W1-T14819 criterion 2: no further fix round or escalation follows a new-pa
   };
   for (const headSha of [nextHead, "c".repeat(40)]) await runSweep([{ ...pr, headSha }], deps);
   assert.deepEqual([drafted, dispatched, escalated], [1, 0, 0]);
+  const green = await runSweep([{ ...pr, headSha: "d".repeat(40), checksState: "green", reviewState: "none", ciFailures: undefined }], deps);
+  assert.equal(postReviewed, 1, `the task hold must not suppress an ordinary green-head review: ${JSON.stringify(green.actions)}`);
   const receipts = rows.filter((row) => row.step === "fix.scope_amendment" && row.outcome === "new-path-amendment-drafted");
   assert.equal(receipts.length, 1);
   assert.equal(receipts[0]?.amendment_url, amendmentUrl);

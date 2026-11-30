@@ -28642,13 +28642,6 @@ async function runSweepPinned(
 
     let acted = !alreadyDone && !deps.dryRun;
     const newPathHold = pr.taskId !== undefined && activeNewPathScopeRefusal(ledgerLines, pr.taskId, pr.prNumber, undefined);
-    if (acted && newPathHold) {
-      const revision = readWitnessContractRevision(newPathHold.taskId);
-      if (revision === undefined || revision === newPathHold.revision) {
-        acted = false;
-        dedupStandDownReason = "new paths need a successor task record";
-      }
-    }
     deps.observeRepairTurn?.({ prNumber: pr.prNumber, headSha: pr.headSha, disposition, due: acted });
     // The dep-review lane's decision for THIS pass (dep-review disposition only)
     // — ledgered so priorActionsFromLedger can tell terminal from hold.
@@ -28658,6 +28651,14 @@ async function runSweepPinned(
     // is false without conflating the three. W1-T1110 seeds it from `dedupStandDownReason` so a
     // still-deduped fix dispatch NAMES ITSELF on this same field rather than standing down silently.
     let standDownReason: string | undefined = dedupStandDownReason;
+    const standDownForNewPathRefusal = () => {
+      if (!newPathHold) return false;
+      const revision = readWitnessContractRevision(newPathHold.taskId);
+      if (revision !== undefined && revision !== newPathHold.revision) return false;
+      acted = false;
+      standDownReason = "new paths need a successor task record";
+      return true;
+    };
     // W1-T1061: the FIELD twin of `standDownReason`'s prose, set ONLY when the mergeable case
     // actually calls `deps.arm` and gets a concrete outcome back; every other path leaves this
     // `undefined` so no `arm_outcome` field is written at all.
@@ -28900,6 +28901,7 @@ async function runSweepPinned(
                   standDownReason = reason;
                   break;
                 }
+                if (standDownForNewPathRefusal()) break;
                 if (standDownForPriorRound(await readSweepPriorRoundHold(pr))) break;
                 const retryHold = await holdRepeatedFixClaimDecline(pr, dispatchCauseHolds.get(pr.prNumber), deps.escalate);
                 if (retryHold !== undefined) {
@@ -29389,6 +29391,7 @@ async function runSweepPinned(
               // below applies to a PR whose every required check is green.
               const codeqlAlert = repairableCodeqlBlocker(pr);
               if (codeqlAlert) {
+                if (standDownForNewPathRefusal()) break;
                 if (standDownForPriorRound(await readSweepPriorRoundHold(pr))) break;
                 const hold = workerAdmissionHoldReason(deps);
                 if (hold) {
@@ -30187,6 +30190,7 @@ async function runSweepPinned(
               // W1-T2520 — THE FIX-DISPATCH CLAIM. See {@link claimFixDispatch} for why a claim
               // alone, without the fresh re-read it also performs, would not have stopped the
               // observed race. A refusal spends nothing and stands down like any declined lane.
+              if (standDownForNewPathRefusal()) break;
               const fixClaim = claimFixDispatch(pr, proofRepairRoute !== undefined && !proofRepairActive);
               if (!fixClaim.ok) {
                 acted = false;
@@ -30317,6 +30321,7 @@ async function runSweepPinned(
                 standDownReason = deps.standDownReasonFor?.(disposition) ?? "deferred to full sweep (light pass)";
                 break;
               }
+              if (standDownForNewPathRefusal()) break;
               if (standDownForPriorRound(await readSweepPriorRoundHold(pr))) break;
               // The "conflicted" row already gated this on the admission predicates, so the
               // dispatch carries merge-conflict evidence and never a mix. W1-T2231: the
@@ -31868,6 +31873,8 @@ async function runSweepPinned(
         if (hold) return { outcome: "deferred", reason: hold };
         if (!hasCapturedMergeConflictEvidence(observed.mergeConflict))
           return { outcome: "deferred", reason: "conflicted files are unreadable" };
+        if (standDownForNewPathRefusal())
+          return { outcome: "deferred", reason: "new paths need a successor task record" };
         // The gardener has already judged the previous round. The ordinary claim still owns
         // exact-head exclusion, history revalidation and the fix worker slot.
         const progressing = { ...observed, progressContinue: { reason: "the conflict gardener admitted one round" } };
