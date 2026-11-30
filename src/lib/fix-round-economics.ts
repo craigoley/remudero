@@ -18,8 +18,9 @@
  * `continue` while E[fix] <= E[restructure], else `restructure`. Every number is measured, and none is a round count.
  * SHADOW ONLY in W1-T15388: the caller records the row and acts on nothing.
  */
-import { redSet, rowPrNumber } from "./fix-progress-judge.js";
+import { redSet, rowPrNumber, type FixProgressResult } from "./fix-progress-judge.js";
 import { isMergedLedgerRow, PR_TERMINAL_STEP } from "./ledger-carry.js";
+import { isQueueDispatchRunStart } from "./ledger.js";
 
 type Row = Record<string, unknown>;
 
@@ -59,6 +60,19 @@ const num = (value: unknown): number | undefined => typeof value === "number" &&
 const text = (value: unknown): string | undefined => typeof value === "string" && value.length > 0 ? value : undefined;
 const sameRed = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((v, i) => v === b[i]);
 
+/** Ledger rows can carry evidence from another gate. Compare only the red the round was dispatched to fix. */
+export function economicsRedSet(row: Row): string[] {
+  switch (row.mode) {
+    case "ci-log": return redSet({ ci_failures: row.ci_failures });
+    case "reviewer-unmet":
+    case "body-coverage":
+    case "gate-fix":
+    case "proof-discrimination":
+    case "plan-gate": return redSet({ unmet_claims: row.unmet_claims });
+    default: return redSet(row);
+  }
+}
+
 /** The median of a non-empty list; undefined for an empty one. */
 export function median(values: readonly number[]): number | undefined {
   if (values.length === 0) return undefined;
@@ -82,9 +96,11 @@ export function currentStallDepth(rounds: readonly { redBefore: readonly string[
   return depth;
 }
 
-/** Each PR's fix rounds in dispatch order (their red sets) and its terminal state, from `fix.dispatch` and `pr.terminal`. */
-function prRounds(rows: readonly Row[]): Map<number, { reds: string[][]; state?: string }> {
-  const prs = new Map<number, { reds: string[][]; ids: Set<string>; state?: string }>();
+interface PrRoundHistory { reds: string[][]; ids: Set<string>; state?: "merged" | "closed" }
+
+/** Each PR's fix rounds in dispatch order, and the terminal state of its latest open period. */
+function prRounds(rows: readonly Row[]): Map<number, PrRoundHistory> {
+  const prs = new Map<number, PrRoundHistory>();
   for (const [index, row] of rows.entries()) {
     const pr = rowPrNumber(row);
     if (pr === undefined) continue;
@@ -94,7 +110,9 @@ function prRounds(rows: readonly Row[]): Map<number, { reds: string[][]; state?:
       const id = text(row.round_id) ?? `legacy:${index}`;
       if (entry.ids.has(id)) continue;
       entry.ids.add(id);
-      entry.reds.push(redSet(row));
+      entry.reds.push(economicsRedSet(row));
+      // A genuine dispatch after a close proves the PR reopened even when the reopen was manual.
+      if (entry.state === "closed") delete entry.state;
     } else if (row.step === PR_TERMINAL_STEP && (row.state === "merged" || row.state === "closed")) {
       entry.state = row.state;
     }
@@ -108,9 +126,13 @@ function prRounds(rows: readonly Row[]): Map<number, { reds: string[][]; state?:
  * PR's last round is censored: its outcome is not known yet.
  */
 export function fixRoundHazard(rows: readonly Row[]): HazardCell[] {
+  return hazardCells(prRounds(rows).values());
+}
+
+function hazardCells(prs: Iterable<PrRoundHistory>): HazardCell[] {
   const cells = new Map<number, HazardCell>();
   const cell = (stall: number) => cells.get(stall) ?? cells.set(stall, { stall, merged: 0, failed: 0 }).get(stall)!;
-  for (const { reds, state } of prRounds(rows).values()) {
+  for (const { reds, state } of prs) {
     const depths = stallDepths(reds);
     depths.forEach((stall, i) => {
       if (i < depths.length - 1) cell(stall).failed += 1;
@@ -136,7 +158,11 @@ export function hazardAt(cells: readonly HazardCell[], stall: number): { p: numb
 
 /** Mean fix rounds per merged PR, a merged PR with no fix round counting 0; undefined when no PR merged. */
 export function roundsPerMergedPr(rows: readonly Row[]): number | undefined {
-  const merged = [...prRounds(rows).values()].filter(pr => pr.state === "merged");
+  return meanMergedRounds(prRounds(rows).values());
+}
+
+function meanMergedRounds(prs: Iterable<PrRoundHistory>): number | undefined {
+  const merged = [...prs].filter(pr => pr.state === "merged");
   return merged.length > 0 ? merged.reduce((sum, pr) => sum + pr.reds.length, 0) / merged.length : undefined;
 }
 
@@ -152,8 +178,8 @@ export function laneCosts(rows: readonly Row[]): { roundMs?: number; reviewMs?: 
     const taskId = text(row.task_id);
     if (row.step === "fix.done" && ms !== undefined) fix.push(ms);
     else if (row.step === "review.reviewer" && ms !== undefined) review.push(ms);
-    // Older build starts predate the lane field but still carry their run and task IDs.
-    else if (row.step === "run.start" && runId && taskId && (row.lane === "run-task" || row.lane === undefined)) builds.set(runId, taskId);
+    // The lane also runs review tasks. The queue predicate distinguishes them from builds.
+    else if (runId && taskId && (row.lane === "run-task" || row.lane === undefined) && isQueueDispatchRunStart(row)) builds.set(runId, taskId);
     if (row.step === "verdict" && runId && ms !== undefined) verdictDurations.set(runId, ms);
     if (taskId && isMergedLedgerRow(row)) merged.add(taskId);
   }
@@ -176,15 +202,17 @@ export function laneCosts(rows: readonly Row[]): { roundMs?: number; reviewMs?: 
  * measured and the caller records nothing.
  */
 export function fixRoundEconomics(rows: readonly Row[], pr: { completedRounds: number; stallDepth: number }): RoundEconomics | undefined {
-  const cells = fixRoundHazard(rows);
+  const prs = prRounds(rows);
+  if (![...prs.values()].some(({ reds }) => reds.length > 0)) return undefined;
+  const cells = hazardCells(prs.values());
   const costs = laneCosts(rows);
-  if (cells.length === 0 || costs.roundMs === undefined || costs.buildMs === undefined || !costs.buildMergeRate) return undefined;
+  if (costs.roundMs === undefined || costs.buildMs === undefined || !costs.buildMergeRate) return undefined;
   const substitutions: string[] = [];
   const reviewMs = costs.reviewMs ?? 0;
   if (costs.reviewMs === undefined) substitutions.push("review-duration-unmeasured:0");
   const { p, cell, lane } = hazardAt(cells, pr.stallDepth);
   if (cell.merged + cell.failed === 0) substitutions.push(`stall-${pr.stallDepth}-unobserved:lane-hazard`);
-  const measuredRounds = roundsPerMergedPr(rows);
+  const measuredRounds = meanMergedRounds(prs.values());
   // No merged PR in the window: a fresh PR is priced at the lane hazard's expected rounds.
   const rounds = measuredRounds ?? 1 / lane;
   if (measuredRounds === undefined) substitutions.push("rounds-per-merged-pr-unmeasured:1/lane-hazard");
@@ -200,7 +228,7 @@ export function fixRoundEconomics(rows: readonly Row[], pr: { completedRounds: n
 }
 
 /** The `fix.round_economics` shadow row's fields, beside the verdict the judge actually returned. */
-export function roundEconomicsFields(economics: RoundEconomics, judged: string): Record<string, unknown> {
+export function roundEconomicsFields(economics: RoundEconomics, judged: FixProgressResult["verdict"]): Record<string, unknown> {
   return {
     learner: economics.learner, shadow: true, next_round: economics.nextRound, stall_depth: economics.stallDepth,
     p_next: economics.pNext, hazard_cell: economics.cell, lane_hazard: economics.laneHazard,
@@ -208,8 +236,8 @@ export function roundEconomicsFields(economics: RoundEconomics, judged: string):
     rounds_per_merged_pr: economics.roundsPerMergedPr, fresh_fix_ms: economics.freshFixMs,
     expected_fix_ms: economics.expectedFixMs, expected_restructure_ms: economics.expectedRestructureMs,
     decision: economics.decision, judged_verdict: judged,
-    // The judge stops a round only by escalating; any other verdict runs it.
-    would_override: (economics.decision === "restructure") !== (judged === "escalate"),
+    // A handoff leaves no judgment to compare against the shadow recommendation.
+    would_override: judged === "unavailable" ? null : (economics.decision === "restructure") !== (judged === "escalate"),
     ...(economics.substitutions.length > 0 ? { substitutions: economics.substitutions } : {}),
   };
 }

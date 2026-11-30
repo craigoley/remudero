@@ -4,7 +4,7 @@ import { planDestinationRepository } from "../../lib/plan-destination.js";
 import type { RunTaskCommandHost, GitRunner, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, CensusPushRefusal, FixRoundPushReceipt } from "./run-task-verb.js";
 import { buildBaseProofDir, buildBaseProofDirAsync, releaseBaseProofDir, resolveProofPathsAtTree, type BaseProofDir } from "../../lib/check-proof.js";
 import { decideFixReproduction, measureFixReproduction, reproductionCriteria, type FixReproductionDecision } from "../../lib/fix-reproduction-check.js";
-import { conflictRoundProgressVerdict, fixRoundCapabilityFor, judgeFixProgress, resolveFixProgress, rowPrNumber, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict, type FixProgressWorkerProofResult, reviewerProofFailures, unfiledScopeGrant, UNFILED_SCOPE_GRANT_ANSWER } from "../../lib/fix-progress-judge.js";
+import { buildFixProgressInput as buildShadowFixProgressInput, conflictRoundProgressVerdict, fixRoundCapabilityFor, judgeFixProgress, resolveFixProgress, rowPrNumber, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict, type FixProgressWorkerProofResult, reviewerProofFailures, unfiledScopeGrant, UNFILED_SCOPE_GRANT_ANSWER } from "../../lib/fix-progress-judge.js";
 import { openEscalationRelease, PARKED_PR_REMEDY_STEP } from "../../lib/parked-pr-remedy.js";
 import { buildFixProgressInputWithHostedProofs, conflictRoundHeldHead, fixRoundArchiveRows, readHostedFixProofResults, readSweepRepairHistory, reservePlanRepairTaskId, type HostedFixProofReader } from "../../lib/sweep.js";
 import { parseWhitelistedProof, execWhitelistedProofAsync, proofChildCommand, buildProofEnv, resolveNameFilteredCandidatesAsync, type AsyncProofSpawner } from "../../lib/review.js";
@@ -53,7 +53,7 @@ import { loadPlan, loadPlanAtRefAsync, visibleCriteria, type AcceptanceCriterion
 import { loadMounts, mountsPath, type Mount } from "../../lib/mounts.js";
 import { codexCapabilityBelow, codexCapabilityForRequestedModel } from "../../lib/worker-provider.js";
 import { fixArmEvidence, fixRoutingWeights, readFixRoutingRows, type FixLearnedArms } from "../../lib/fix-routing-learner.js";
-import { currentStallDepth, fixRoundEconomics, roundEconomicsFields } from "../../lib/fix-round-economics.js";
+import { currentStallDepth, economicsRedSet, fixRoundEconomics, roundEconomicsFields } from "../../lib/fix-round-economics.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FIX_TASK_TYPE, SKILL_WITHHOLDING_SHARE, skillWithheldUnderRetirement, stagedSkillRetirements } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
@@ -3611,21 +3611,24 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
 
     if (!consultedThisRound && (roundRows.some(row => row.step === "fix.dispatch" || row.step === "fix.retrigger") || !opts.progressDecision)) {
       const persisted = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
+      const ledger = [...persisted.filter(row => !roundRows.some(local => row.step === local.step &&
+        row.round_id === local.round_id && row.head_sha === local.head_sha && row.strike === local.strike)), ...roundRows];
+      const site = retriggers >= retriggerCap ? "fix-retrigger" : "fix-strike";
+      const conflictConsultation = currentMergeConflict !== undefined && !judgeIsStandIn;
+      const headSha = conflictConsultation ? currentPinnedSha ?? review.headSha : review.headSha;
+      const currentRed = currentMergeConflict !== undefined
+        ? (conflictedFilePaths(currentMergeConflict) ?? []).map(path => `conflict:${path}`)
+        : noReviewYet ? (currentCiFailures ?? []).map(f => f.name)
+        : review.criteria.filter(c => !c.met).map(c => `review:${c.claim}`);
       let decision: FixProgressResult;
-      if (currentMergeConflict !== undefined && !judgeIsStandIn) {
-        decision = conflictRoundDecision(persisted, retriggers >= retriggerCap ? "fix-retrigger" : "fix-strike");
+      if (conflictConsultation) {
+        decision = conflictRoundDecision(persisted, site);
       } else {
         const input = await buildFixProgressInputWithHostedProofs({ taskId: opts.taskId, prNumber,
-        ciFailures: currentCiFailures, reviewFailures: currentMergeConflict === undefined && !noReviewYet ? review.criteria : undefined,
-          headSha: review.headSha,
+          ciFailures: currentCiFailures, reviewFailures: currentMergeConflict === undefined && !noReviewYet ? review.criteria : undefined,
+          headSha, currentRed, ledger,
           strikesSpent: Math.max(strikes, priorStrikesFor([...persisted, ...roundRows], opts.taskId,
             strikeRegimeForDispatch(review.criteria), review.headSha)),
-          currentRed: currentMergeConflict !== undefined
-            ? (conflictedFilePaths(currentMergeConflict) ?? []).map(path => `conflict:${path}`)
-            : noReviewYet ? (currentCiFailures ?? []).map(f => f.name)
-            : review.criteria.filter(c => !c.met).map(c => `review:${c.claim}`),
-          ledger: [...persisted.filter(row => !roundRows.some(local => row.step === local.step &&
-            row.round_id === local.round_id && row.head_sha === local.head_sha && row.strike === local.strike)), ...roundRows],
           operatorAnswer: opts.constraint, formerCeiling: retriggers >= retriggerCap ? retriggerCap : opts.strikeCap,
           parkedReason: consecutiveMergeRefusalReasons.length > 0
             ? `Consecutive merge refusals:\n${consecutiveMergeRefusalReasons.join("\n")}` : progressRoundReason }, readHostedProofs);
@@ -3633,16 +3636,16 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           { judge: progressJudge, firstRound: true, reviewInputDigest: progressReviewInputDigest,
             contractRevision: currentContractRevision });
         decision = judged.decision;
-        deps.log(judged.receipt.step, { pr_number: prNumber, head_sha: review.headSha,
-          site: retriggers >= retriggerCap ? "fix-retrigger" : "fix-strike",
+        deps.log(judged.receipt.step, { pr_number: prNumber, head_sha: headSha, site,
           parked_reason: input.parkedReason, former_ceiling: input.formerCeiling, red_class: input.redClass,
           round_count: input.rounds.length, signals: input.signals, ...decision, ...judged.receipt });
-        // W1-T15388: SHADOW. What the measured economics would decide for this round, beside the judge's verdict.
-        const economics = fixRoundEconomics(persisted, { completedRounds: input.rounds.filter(r => r.completed).length,
-          stallDepth: currentStallDepth(input.rounds, input.currentRed) });
-        if (economics) deps.log("fix.round_economics", { pr_number: prNumber, head_sha: review.headSha,
-          site: retriggers >= retriggerCap ? "fix-retrigger" : "fix-strike", ...roundEconomicsFields(economics, decision.verdict) });
       }
+      // W1-T15388: shadow uses the same head and target red as the consultation above.
+      const { rounds } = buildShadowFixProgressInput({ taskId: opts.taskId, prNumber, headSha, currentRed, ledger }, economicsRedSet);
+      const economics = fixRoundEconomics(persisted, { completedRounds: rounds.filter(r => r.completed).length,
+        stallDepth: currentStallDepth(rounds, currentRed) });
+      if (economics) deps.log("fix.round_economics", { pr_number: prNumber, head_sha: headSha, site,
+        ...roundEconomicsFields(economics, decision.verdict) });
       if (decision.verdict === "unavailable") return { outcome: "handed_off", review, strikes, retriggers, reason: decision.reason };
       if (decision.verdict === "escalate") {
         const loop = `fix progress loop: ${decision.loop} — ${decision.reason}`;

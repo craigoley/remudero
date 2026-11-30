@@ -425,7 +425,7 @@ export function buildFixProgressInput(facts: {
   ciFailures?: readonly FixProgressCiFailure[];
   reviewFailures?: readonly FixProgressReviewFailure[];
   hostedProofResults?: readonly FixProgressHostedProofResult[];
-}): FixProgressInput {
+}, readDispatchRed: typeof redSet = redSet): FixProgressInput {
   const rounds: FixProgressRound[] = [];
   const byId = new Map<string, FixProgressRound>();
   // An amendment PR's `pr.terminal` row carries task "SWEEP" and its own number, so it is read before the task filter.
@@ -445,8 +445,9 @@ export function buildFixProgressInput(facts: {
     const id = stringValue(row.round_id);
     if (row.step === "fix.dispatch" || row.step === "fix.retrigger") {
       if (id && byId.has(id)) continue;
+      const redBefore = readDispatchRed(row);
       const round: FixProgressRound = { id: id ?? `legacy:${index}`, dispatchedHead: stringValue(row.head_sha),
-        redBefore: redSet(row), redClass: fixRedClass(redSet(row)), diffStat: row.diff_stat ?? row.diffstat, diffDigest: stringValue(row.diff_digest), completed: false,
+        redBefore, redClass: fixRedClass(redBefore), diffStat: row.diff_stat ?? row.diffstat, diffDigest: stringValue(row.diff_digest), completed: false,
         reviewerFailures: failuresOfDispatch(row) };
       rounds.push(round);
       if (id) byId.set(id, round);
