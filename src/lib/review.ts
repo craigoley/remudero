@@ -771,6 +771,9 @@ export interface ReviewEvidence {
   priorInconclusiveStartLoads?: ReadonlyMap<string, number>;
   /** Host-load seam for the proof start/end readings; defaults to {@link sampleHostLoad}. */
   sampleLoad?: () => HostLoadSample;
+  /** The review's ledger and monotonic deadline for adaptive proof limits. */
+  proofLedgerPath?: string;
+  proofDeadlineMs?: number;
   /** W1-T3525: reuse caller-resolved owner/repo (e.g. resolveDaemonTarget, W1-T1062), never re-derive.
    * Absent retains the legacy unconditional two local suite roots. */
   target?: SuiteRegistryTarget;
@@ -1215,6 +1218,9 @@ export interface WhitelistedProof {
   failureTail?: string;
   /** Actual executor readings, retained when its result or error is replayed. */
   executionLoad?: ProofLoadRecord;
+  proofText?: string;
+  timing?: { p90Ms: number | undefined; deadlineMs: number; sample: () => HostLoadSample };
+  executionDurationMs?: number;
   /** W1-T14036: milliseconds this run waited on a dependency install; absent when it waited on none. */
   dependencyInstallMs?: number;
 }
@@ -2820,7 +2826,9 @@ function execFileAsync(
   });
 }
 
-export type AsyncProofSpawner = (command: string, args: readonly string[], cwd: string, timeoutMs: number) => Promise<string>;
+type TimedProofChild = (spawn: (timeoutMs: number) => Promise<string>) => Promise<string>;
+export type AsyncProofSpawner = (command: string, args: readonly string[], cwd: string, timeoutMs: number,
+  timedChild?: TimedProofChild) => Promise<string>;
 export type AsyncProofExecutor = (whitelisted: WhitelistedProof, cwd: string) => Promise<ReturnType<ProofExecutor>>;
 
 /** W1-T15002: CPU admission time this process's proof children spent waiting, read off their wait rows. */
@@ -2838,7 +2846,7 @@ export function recordProofCpuWait(step: string, fields: Record<string, unknown>
 
 /** The async spawner every review proof runs through; `admit` is the host-wide CPU admission (W1-T15002). */
 export function asyncProofSpawnerWith(admit: () => Promise<ProofCpuAdmission>): AsyncProofSpawner {
-  return async (command, args, cwd, timeoutMs) => {
+  return async (command, args, cwd, timeoutMs, timedChild) => {
     const vitest = isVitestProofCommand(command, args);
     if (vitest && !existsSync(cwd)) throw new ProofCwdMissingError(cwd);
     // Wait before taking CPU admission or starting the child's timeout. Test-slot reports queue waits on stderr.
@@ -2846,7 +2854,7 @@ export function asyncProofSpawnerWith(admit: () => Promise<ProofCpuAdmission>): 
     try {
       const admission = await admit();
       try {
-        return await spawnPreparedProofAsync(command, args, cwd, timeoutMs, slot);
+        return await spawnPreparedProofAsync(command, args, cwd, timeoutMs, slot, timedChild);
       } finally {
         admission.release();
       }
@@ -2857,16 +2865,17 @@ export function asyncProofSpawnerWith(admit: () => Promise<ProofCpuAdmission>): 
 }
 
 async function spawnPreparedProofAsync(command: string, args: readonly string[], cwd: string, timeoutMs: number,
-  vitestSlot?: TestSlotLease): Promise<string> {
+  vitestSlot?: TestSlotLease, timedChild?: TimedProofChild): Promise<string> {
   const child = prepareProofChild(command, args, cwd, vitestSlot);
   try {
     if (child.startCheck) await startCheckAsync(child, cwd);
-    return await execFileAsync(child.file, child.args, {
+    const spawn = (limit: number) => execFileAsync(child.file, child.args, {
       cwd,
       env: { ...child.env, NODE_V8_COVERAGE: undefined },
-      timeout: timeoutMs,
+      timeout: limit,
       killSignal: "SIGKILL",
     });
+    return await (timedChild ? timedChild(spawn) : spawn(timeoutMs));
   } finally {
     child.cleanup();
   }
@@ -4189,6 +4198,29 @@ export function proofFailureExcerpt(command: string, args: readonly string[], st
   ].join("\n");
 }
 
+function timedProofChild(proof: WhitelistedProof, fixedMs: number): TimedProofChild | undefined {
+  const timing = proof.timing;
+  if (timing === undefined) return undefined;
+  proof.executionDurationMs = undefined;
+  return async spawn => {
+    const start = timing.sample();
+    const startedMs = performance.now();
+    const pressure = start.cpuPsiSomeAvg10Pct;
+    let limit = fixedMs;
+    if (timing.p90Ms !== undefined && pressure !== undefined && pressure > 0 && pressure <= 100) {
+      const scaled = Math.ceil(timing.p90Ms * 100 / (100 - pressure));
+      if (scaled > fixedMs) limit = Math.min(scaled, Math.floor(timing.deadlineMs - startedMs));
+    }
+    try {
+      if (limit <= 0) throw Object.assign(new Error("review proof time budget exhausted"), { code: "ETIMEDOUT" });
+      return await spawn(limit);
+    } finally {
+      if (limit > 0) proof.executionDurationMs = Math.round(performance.now() - startedMs);
+      proof.executionLoad = { start, end: timing.sample() };
+    }
+  };
+}
+
 /** Run the review's external work asynchronously, then use the existing verdict classifier. */
 export async function execWhitelistedProofAsync(
   whitelisted: WhitelistedProof,
@@ -4241,7 +4273,7 @@ export async function execWhitelistedProofAsync(
   let output: string | undefined;
   let failure: unknown;
   try {
-    output = await spawn(whitelisted.command, args, cwd, timeoutMs);
+    output = await spawn(whitelisted.command, args, cwd, timeoutMs, timedProofChild(whitelisted, timeoutMs));
   } catch (error) {
     // Replay the failed child result through the existing proof classifier below.
     failure = error;
@@ -4754,7 +4786,8 @@ function baseProofFor(
   if (headResolution.note === undefined) return headProof;
   const atBase = resolveProofTestPath(proof, baseCwd, { target });
   if (atBase.resolution === undefined || !("path" in atBase.resolution)) return headProof;
-  return parseWhitelistedProof(atBase.proof, target) ?? headProof;
+  const baseProof = parseWhitelistedProof(atBase.proof, target);
+  return baseProof ? { ...baseProof, proofText: proof } : headProof;
 }
 
 /** The note for a cited test path that is absent and whose basename names two files: never guessed, said aloud. */
@@ -4913,6 +4946,7 @@ export function judgeCriterion(
     resolutionNote = headResolution.note ?? ambiguousResolutionNote(headResolution);
     const whitelisted = parseWhitelistedProof(headResolution.proof, execCtx.target);
     if (whitelisted) {
+      whitelisted.proofText = criterion.proof;
       if (whitelisted.nameFiltered && whitelisted.runner === "vitest") {
         whitelisted.diffTestFiles = [...(execCtx.diffFiles ?? [])].filter((file) =>
           /^tests\//.test(file) && /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file));
@@ -6178,6 +6212,7 @@ export async function preparePromisedReviewDecision(args: {
   prCreatedAt?: string; fetchPrCreatedAt?: (prUrl: string) => Promise<string>;
 }): Promise<{ decisionDigest: string; judge: (evidence: ReviewEvidence) => Promise<ReviewVerdict>;
   proofExecutions: () => readonly AsyncProofExecutionObservation[] }> {
+  const proofDeadlineMs = performance.now() + REVIEW_LOCK_TTL_MS;
   const input = structuredClone(args.input);
   const { headCheckoutDir, ledgerPath, prUrl } = args, task = { ...args.task };
   const sources = await observePromisedFollowUps({
@@ -6215,6 +6250,7 @@ export async function preparePromisedReviewDecision(args: {
         ...evidence, diff: input.diff, report: input.report, implementationReport: input.implementationReport,
         headCheckoutDir, promisedFollowUpObservation: observation,
         priorInconclusiveLoads, priorInconclusiveStartLoads,
+        proofLedgerPath: ledgerPath, proofDeadlineMs,
         ...(useDefault ? { asyncExecProof: defaultProofExecutor } : {}),
       });
       if (!useDefault) return verdict;
@@ -6511,7 +6547,8 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
       // No cache identity is not a passing observation; let the executor report the actual failure.
       identity = "";
     }
-    const key = JSON.stringify([cwd, identity, whitelisted.command, [...whitelisted.args]]);
+    const key = JSON.stringify([cwd, identity, whitelisted.command, [...whitelisted.args],
+      whitelisted.timing === undefined ? undefined : whitelisted.proofText]);
     let observation = identity ? observations.get(key) : undefined;
     if (!observation) {
       uniqueRuns++;
@@ -7074,6 +7111,32 @@ function primeBaseCheckoutEarly(
 }
 
 const PROOF_EXECUTION_STEP = "review.proof_execution";
+const PROOF_DURATION_WINDOW = 20;
+const PROOF_DURATION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+async function proofDurationP90s(ledger: string, repository: string, proofs: ReadonlySet<string>): Promise<Map<string, number>> {
+  const samples = new Map<string, number[]>();
+  const since = new Date(systemClock.now() - PROOF_DURATION_MAX_AGE_MS).toISOString();
+  for await (const row of openLedgerUnion(dirname(ledger), {
+    step: PROOF_EXECUTION_STEP, since,
+    where: row => row.repository === repository && row.kind === "test" &&
+      typeof row.proof_text === "string" && proofs.has(row.proof_text),
+  })) {
+    const duration = row.duration_ms;
+    // Interrupted runs are censored at their kill time and would train the limit to grow on hangs.
+    if ((row.outcome !== "pass" && row.outcome !== "fail") || typeof duration !== "number" ||
+      !Number.isFinite(duration) || duration <= 0) continue;
+    const proof = row.proof_text as string;
+    const recent = samples.get(proof) ?? [];
+    recent.push(duration);
+    if (recent.length > PROOF_DURATION_WINDOW) recent.shift();
+    samples.set(proof, recent);
+  }
+  return new Map([...samples].map(([proof, recent]) => {
+    recent.sort((a, b) => a - b);
+    return [proof, recent[Math.ceil(recent.length * 0.9) - 1]!];
+  }));
+}
 
 /** A review.proof_execution row's outcome: a failed sandbox start check is `sandbox_start_failed` and carries bwrap's
  *  stderr, exit code, signal and each bind source's existence (W1-T15100); any other error is `error`. */
@@ -7088,12 +7151,11 @@ const PROOF_PHASE_STEP = "review.proof_phase";
 let proofPhases = 0;
 
 /** W1-T14036: the proof phase's timing rows, written only for a review of a checkout the reviewer cut. */
-function proofPhaseRecorder(evidence: ReviewEvidence): {
+function proofPhaseRecorder(evidence: ReviewEvidence, ledger: string | undefined, repository: string | undefined): {
   executions: (fold: number, slots: number, results: readonly ProofExecutionResult[]) => void;
   phase: (folds: number, converged: boolean) => void;
 } {
   const head = evidence.headCheckoutDir!;
-  const ledger = reviewerOwnedCheckouts.has(resolve(head)) ? join(proofStateDir().dir, LEDGER_FILENAME) : undefined;
   const phase = `${process.pid}-${++proofPhases}`, startedMs = performance.now();
   let executions = 0, maxSlots = 0;
   const append = (row: Record<string, unknown> & { step: string }): void => {
@@ -7111,6 +7173,9 @@ function proofPhaseRecorder(evidence: ReviewEvidence): {
       for (const { whitelisted, cwd, observation, runMs, installMs } of results) append({
         step: PROOF_EXECUTION_STEP, fold, side: cwd === evidence.baseCheckoutDir ? "base" : "head", kind: whitelisted.kind,
         proof: whitelisted.label, checkout: cwd, run_ms: runMs, install_ms: installMs, start_load: observation.load?.start ?? null,
+        ...(whitelisted.executionDurationMs === undefined ? {} : {
+          repository, proof_text: whitelisted.proofText, duration_ms: whitelisted.executionDurationMs,
+        }),
         slots, ...proofExecutionOutcome(observation),
       });
     },
@@ -7127,14 +7192,21 @@ export async function judgeReviewAsync(
   evidence: ReviewEvidence,
 ): Promise<ReviewVerdict> {
   if (!evidence.headCheckoutDir) return judgeReview(criteria, evidence);
+  const deadlineMs = evidence.proofDeadlineMs ?? performance.now() + REVIEW_LOCK_TTL_MS;
+  const repository = evidence.target && `${evidence.target.owner}/${evidence.target.repo}`.toLowerCase();
+  const ledger = reviewerOwnedCheckouts.has(resolve(evidence.headCheckoutDir))
+    ? evidence.proofLedgerPath ?? join(proofStateDir().dir, LEDGER_FILENAME) : undefined;
+  const sample = evidence.sampleLoad ?? sampleHostLoad;
+  let p90s: Map<string, number> | undefined;
   const unsandboxedBefore = proofRecordMark();
   const observed = new Map<string, ProofObservation>();
   const startRetried = new Set<string>();
-  const recorder = proofPhaseRecorder(evidence);
+  const recorder = proofPhaseRecorder(evidence, ledger, repository);
   let basePriming: Promise<void> | undefined;
   const proofFormCorrections = new Map<string, string | undefined>();
   const missingExportNotes = new Map<string, string | undefined>();
-  const keyOf = (w: WhitelistedProof, cwd: string) => JSON.stringify([cwd, w.command, [...w.args]]);
+  const keyOf = (w: WhitelistedProof, cwd: string) => JSON.stringify([cwd, w.command, [...w.args],
+    w.kind === "test" && ledger !== undefined && repository !== undefined ? w.proofText : undefined]);
   const asyncExec = memoizeAsyncProofExecutor(evidence.asyncExecProof ??
     (evidence.execProof ? async (w, cwd) => evidence.execProof!(w, cwd) : execWhitelistedProofAsync), evidence.sampleLoad);
   // The first fold requests head runs. A passing head may request a base run in the next fold.
@@ -7166,6 +7238,15 @@ export async function judgeReviewAsync(
       return { ...verdict, ...proofSandboxRecord(unsandboxedBefore) };
     }
     const slots = pending.size > 1 ? proofExecutionSlots() : 1;
+    if (ledger !== undefined && repository !== undefined) {
+      const tests = [...pending.values()].filter(({ whitelisted }) => whitelisted.kind === "test");
+      if (tests.length > 0) {
+        p90s ??= await proofDurationP90s(ledger, repository, new Set(criteria.map(c => c.proof)));
+        for (const { whitelisted } of tests) {
+          whitelisted.timing = { p90Ms: p90s.get(whitelisted.proofText!), deadlineMs, sample };
+        }
+      }
+    }
     const running = runPendingProofExecutions(pending, asyncExec, slots);
     if (pass === 0) basePriming = primeBaseCheckoutEarly(pending, evidence);
     const results = await running;
