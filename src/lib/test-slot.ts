@@ -760,6 +760,7 @@ export function scanReservationMarkers(held: TestSlotHolder, host: ReservedTreeP
         if (BigInt(start) < ownerStart) continue;
         environ = read(`/proc/${pid}/environ`);
       } catch (error) {
+        // A process gone mid-scan is not a reader; any other read failure leaves the scan incomplete, never complete.
         if (goneProcess(error)) continue;
         return unknown(`incomplete: /proc/${pid} unreadable: ${String(error)}`);
       }
@@ -768,11 +769,12 @@ export function scanReservationMarkers(held: TestSlotHolder, host: ReservedTreeP
       if (marker === undefined) continue;
       let claim: { nonce?: unknown; pid?: unknown; start?: unknown };
       try { claim = JSON.parse(marker.slice(markerPrefix.length)); }
-      catch (error) { return unknown(`incomplete: /proc/${pid} carries a malformed reservation marker (${String(error)})`); }
+      catch (error) { /* an unparseable marker may be this reservation's: incomplete */ return unknown(`incomplete: /proc/${pid} carries a malformed reservation marker (${String(error)})`); }
       if (claim?.nonce === held.ownerNonce && claim.pid === held.pid && claim.start === held.processStart) carriers.push(pid);
     }
     return { complete: true, scanned, carriers };
   } catch (error) {
+    // The waiter's own namespace or the process table could not be read: the scan proves nothing.
     return unknown(`reservation marker scan unreadable: ${String(error)}`);
   }
 }
