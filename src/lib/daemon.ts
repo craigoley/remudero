@@ -222,6 +222,8 @@ import {
   accountIdleLaneMinutes,
   chargeRestartGap,
   idleLaneCauseForStep,
+  idleLaneCheckpointRow,
+  idleLaneOpenWindowRow,
   selectionHoldForStep,
   selectionRefusalReason,
   idleLaneStateChanged,
@@ -512,7 +514,9 @@ export const RESTART_HISTORY_STEPS: readonly string[] = ["run.start", "verdict",
   // W1-T15196: daemon admissions preserve the turn; archived merges preserve the dependency-ready wait.
   "daemon.iteration", "verdict.merged",
   // W1-T15181: an adopted run child's spawn time and a shed signalled before the boot.
-  "run_child.spawned", "run_child.abort"];
+  "run_child.spawned", "run_child.abort",
+  // W1-T11139: rotation archives the idle checkpoints, so the boot recovers a killed process's charge from the union.
+  "lane.idle_changed", "lane.idle_checkpoint", "lane.idle_summary"];
 export function readRestartHistoryLines(stateDir: string, nowMs = systemClock.now(),
   rotationRecords?: LedgerRotationHook): readonly string[] {
   const read = readLedgerUnionRecordsSync(stateDir, {
@@ -5141,6 +5145,8 @@ export async function runDaemon(
   let idleLaneTickCause: IdleLaneCause | undefined;
   let idleLaneTickHold: IdleLaneHold | undefined;
   let idleLaneDispatchable = 0;
+  let idleLaneBusyLanes = 0;
+  let idleLaneFreshnessDrain = false;
   // W1-T8235: the lanes this daemon fills — the figure the refill path sizes its pool by.
   const idleLaneCapacity = Math.max(1, opts.laneCount ?? 1);
   let livenessPulse: ReturnType<typeof startLivenessPulse> | undefined;
@@ -5193,6 +5199,8 @@ export async function runDaemon(
   const log: StallLog = (step, fields, recoveredAtMs) => {
     noteLog(step, fields);
     emitLog(step, fields);
+    if (step === "daemon.freshness_drain.started") setIdleLaneFreshnessDrain(true);
+    if (step === "daemon.freshness_exit") setIdleLaneFreshnessDrain(false);
     if (step !== DAEMON_LOOP_STALL_STEPS.profile) return;
     const lagMs = fields?.lag_ms;
     if (typeof lagMs !== "number" || !Number.isFinite(lagMs) || lagMs <= 0) return;
@@ -5228,6 +5236,7 @@ export async function runDaemon(
   // but leaves the hourly summary to the tick-level sample: a refusing sink there is contained as a phase fault, whereas
   // inside a lane decision it would be a pool fault, and a failed emit (the account is rolled after it) would repeat.
   const sampleIdleLane = (busyLanes: number, selectionRan: boolean, dispatchable?: number, closeWindow = true): void => {
+    idleLaneBusyLanes = busyLanes;
     if (dispatchable !== undefined) idleLaneDispatchable = dispatchable;
     const atMs = idleLaneClock.now();
     const before = idleLaneAccount.state;
@@ -5236,6 +5245,7 @@ export async function runDaemon(
       busyLanes,
       dispatchable: idleLaneDispatchable,
       cause: idleLaneTickCause,
+      freshnessDrain: idleLaneFreshnessDrain,
       selectionRan,
       capacity: idleLaneCapacity,
       ...(idleLaneTickHold ? { hold: idleLaneTickHold } : {}),
@@ -5245,17 +5255,25 @@ export async function runDaemon(
     if (idleLaneStateChanged(before, after)) {
       emitLog("lane.idle_changed", {
         at_ms: atMs,
+        checkpoint: true,
         cause: after.cause,
         idle_slots: after.idleSlots,
         capacity: idleLaneCapacity,
         dispatchable: after.dispatchable,
         hold: after.hold,
+        // W1-T11139: the charged, unsummarized window rides the checkpoint, so a kill loses none of it.
+        open_window: idleLaneOpenWindowRow(idleLaneAccount),
       });
     }
     if (closeWindow && atMs - idleLaneAccount.windowStartMs >= IDLE_LANE_SUMMARY_WINDOW_MS) {
       emitLog("lane.idle_summary", { ...summarizeIdleLaneAccount(idleLaneAccount, atMs) });
       idleLaneAccount = rollIdleLaneWindow(idleLaneAccount, atMs);
     }
+  };
+  const setIdleLaneFreshnessDrain = (active: boolean): void => {
+    if (idleLaneFreshnessDrain === active) return;
+    idleLaneFreshnessDrain = active;
+    sampleIdleLane(idleLaneBusyLanes, false, undefined, false);
   };
   // W1-T4939: every exit (operator stop, freshness restart, error, max) passes through `summary`, and the
   // daemon restarts on merges long before most hourly windows close, so the open window is written out as a
@@ -5270,6 +5288,7 @@ export async function runDaemon(
       capacity: idleLaneCapacity,
       dispatchable: state.dispatchable,
       cause: state.cause ?? undefined,
+      freshnessDrain: idleLaneFreshnessDrain,
       hold: state.hold ?? undefined,
     });
     const row = summarizeIdleLaneAccount(idleLaneAccount, atMs);
@@ -5574,9 +5593,6 @@ export async function runDaemon(
     for (const task of collected) passedOverStates.delete(task.id);
     for (const id of passedOverStates.keys()) if (!current.byId.has(id)) passedOverStates.delete(id);
   };
-  // W1-T8235: the gap since the previous process's last idle record is charged to `restart` (this process's first
-  // sample ends it), at the idle slots that record left.
-  idleLaneAccount = chargeRestartGap(idleLaneAccount, lastIdleLaneRecord(bootLedgerLines));
   let restartHistoryLines: readonly string[] = bootLedgerLines;
   let sweepSeedSource: "ledger_union" | "live_ledger" = deps.readRestartHistory ? "ledger_union" : "live_ledger";
   try { restartHistoryLines = deps.readRestartHistory?.() ?? bootLedgerLines; }
@@ -5594,6 +5610,18 @@ export async function runDaemon(
   // immediately; it cannot synchronously reread the seven-day ledger union on the throttled tick. A new boot, new rung.
   containerShedBoots.set(deps, { teardownMs: restartWorkHistory(restartHistoryLines, clockFromDateFn(deps.now).now()).yieldCost.ms });
   deps.bootPhases?.mark("restart_history");
+  // W1-T8235: the gap since the previous process's last idle record is charged to `restart` (this process's first
+  // sample ends it), at the idle slots that record left. W1-T11139: the record may sit in a rotated archive, so the
+  // union is read beside the live file; the newest record by its own time wins, wherever it sits.
+  const lastIdleCheckpoint = lastIdleLaneRecord(restartHistoryLines === bootLedgerLines ? bootLedgerLines
+    : [...restartHistoryLines, ...bootLedgerLines]);
+  const idleGapEndsAtBoot = lastIdleCheckpoint && restartStartedAtMs >= lastIdleCheckpoint.atMs ? restartStartedAtMs : undefined;
+  const idleAccountBeforeBoot = idleLaneAccount;
+  idleLaneAccount = chargeRestartGap(idleLaneAccount, lastIdleCheckpoint, idleGapEndsAtBoot);
+  // W1-T11139: the recovered charge is written before any sample can move the anchor, so a second kill keeps it.
+  if (lastIdleCheckpoint?.checkpoint && idleLaneAccount !== idleAccountBeforeBoot) {
+    emitLog("lane.idle_checkpoint", idleLaneCheckpointRow(idleLaneAccount, idleLaneAccount.lastAtMs ?? idleLaneClock.now()));
+  }
   // W1-T9632: the union holds the live file too, so ONE source seeds the learner and no live row counts twice.
   for (const ms of settledSweepDurations(sweepSeedSource === "ledger_union" ? restartHistoryLines : bootLedgerLines)) recordSettledSweep(sweepBound, ms);
   sweepBound.seededFrom = sweepSeedSource;
@@ -10975,6 +11003,7 @@ export async function runDaemon(
       freshnessPhases.settle = { ...settleParts, process_by_task: { ...settleProcess } };
       return stopForFreshness(restartDecided, restartWait.decidedAtMs);
     }
+    setIdleLaneFreshnessDrain(false);
     restartWindow = undefined;
     openDirectMergeAdmissions();
 

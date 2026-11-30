@@ -38,7 +38,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { hostname } from "node:os";
 import { AsyncLocalStorage, createHook } from "node:async_hooks";
 import type { AdmissionPorts } from "./host-memory-admission.js";
-import { readReviewTreeResidents, reviewAdmissionCharge } from "./host-memory-admission.js";
+import { fixSwapMib, readReviewTreeResidents, reviewAdmissionCharge } from "./host-memory-admission.js";
 import fs, { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
@@ -777,6 +777,15 @@ export function fixLedgerTaskIdFor(pr: { taskId?: string; prNumber: number }): s
   return reviewLedgerKeyFor(pr.taskId, pr.prNumber);
 }
 
+/** The fix rung uses orchestrator lane IDs for taskless lane branches it owns. */
+function fixRungTaskId(pr: { taskId?: string; prNumber: number }, headRefName?: string): string {
+  const branchTaskId = taskIdFromRunBranch(headRefName);
+  const syntheticLaneId = branchTaskId && /^(?:RETRO|TRIAGE-.+|PLAN-.+|APPROVE-.+)$/.test(branchTaskId)
+    ? branchTaskId
+    : undefined;
+  return (pr.taskId === UNFILED_RUN_SENTINEL ? undefined : pr.taskId) ?? syntheticLaneId ?? fixLedgerTaskIdFor(pr);
+}
+
 /** W1-T5866 — the id the fix lane's branch-OWNERSHIP check uses: a run-unfiled PR's own `run-unfiled-<epochMs>` head is
  *  still owned by the `unfiled` shape even though its rows are keyed `PR-<n>`. Any other PR keeps the task's own id. */
 export function fixOwnershipIdFor(prTaskId: string | undefined, taskId: string): string {
@@ -841,17 +850,13 @@ export function fixRungTaskFor(
 ): { task: { id: string; title: string; risk: TaskRisk; acceptance: AcceptanceCriterion[]; budget_usd?: number; files: string[] }; synthetic: boolean } {
   const found = pr.taskId ? plan.tasks.find((t) => t.id === pr.taskId) : undefined;
   if (found) return { task: found as never, synthetic: false };
-  const branchTaskId = taskIdFromRunBranch(headRefName);
-  const syntheticLaneId = branchTaskId && /^(?:RETRO|TRIAGE-.+|PLAN-.+|APPROVE-.+)$/.test(branchTaskId)
-    ? branchTaskId
-    : undefined;
   return {
     task: {
       // A plan-only lane PR deliberately has no credited task, even when its body carries a lane
       // trailer. The fix rung still needs the lane identity to recognize that
       // `run-RETRO-*`/TRIAGE/PLAN/APPROVE is its own head. Restrict this fallback to the four
       // orchestrator lane namespaces; a synthetic PR on `run-W1-T*` remains foreign and refused.
-      id: (pr.taskId === UNFILED_RUN_SENTINEL ? undefined : pr.taskId) ?? syntheticLaneId ?? escalationTaskIdFor(pr),
+      id: fixRungTaskId(pr, headRefName),
       title: `PR #${pr.prNumber}`,
       risk: DEFAULT_RISK,
       acceptance: body ? parseAcceptanceBlock(body) : [],
@@ -3274,15 +3279,15 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
   /** The protection of the PR's own base branch, read fresh from the PR: undefined when the PR or its protection is
    *  unreadable, so only ci-gate's own required list can release a hold. */
-  const readPrBaseRequiredChecks = async (pr: OpenPrView): Promise<BaseRequiredChecks | undefined> => {
+  const readPrBaseRequiredChecks = async (pr: OpenPrView, liveBase?: { ref?: unknown }): Promise<BaseRequiredChecks | undefined> => {
     if (deps.readRequiredContextsImpl) {
       return { checks: new Map((deps.readRequiredContextsImpl(owner, repo) ?? []).map(name => [name, null])), complete: true };
     }
     let base: string | undefined;
     try {
-      const view = await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`], { fresh: true }) as
-        { base?: { ref?: unknown } } | undefined;
-      base = typeof view?.base?.ref === "string" && view.base.ref.length > 0 ? view.base.ref : undefined;
+      const branch = liveBase ?? (await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`], { fresh: true }) as
+        { base?: { ref?: unknown } } | undefined)?.base;
+      base = typeof branch?.ref === "string" && branch.ref.length > 0 ? branch.ref : undefined;
     } catch (error) {
       log("sweep.prior_round_hold.base_unreadable", { pr_number: pr.prNumber, head_sha: pr.headSha, error: String(error) });
       return undefined;
@@ -5105,6 +5110,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           return declineClaim({ pr_number: pr.prNumber, reason: "head_identity", owner_recovery_reason: "head_identity_unreadable" });
         }
         if (headRef.headRefOid !== pr.headSha) {
+          if (evidence.resumeCi) return { roundNotRun: true, reason: "head moved before the CI handoff resumed" };
           if (evidence.conflictGardenRound) return { roundNotRun: true, reason: "head moved before the conflict round" };
           const heads = { pr_number: pr.prNumber, from_head: pr.headSha, to_head: headRef.headRefOid };
           const moved = await adoptMovedFixHead(pr, { headRefOid: headRef.headRefOid }, evidence, {
@@ -5913,8 +5919,42 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             onPhase?.("worker");
           }
         };
+        const resumeCi = evidence.resumeCi;
+        const readResumePr = async () =>
+          await readJsonImpl(singlePrRestArgs(owner, repo, pr.prNumber), { fresh: true }) as
+            { state?: string; head?: { sha?: string }; base?: { ref?: string }; mergeable?: boolean } | undefined;
+        let resumeStarted = false;
+        const beginCiWaitResume = resumeCi === undefined ? undefined : async (): Promise<string | undefined> => {
+          const live = await readResumePr();
+          if (live?.state !== "open" || live.head?.sha !== pr.headSha)
+            return "CI handoff head is no longer current";
+          if (live.mergeable === false) return "CI handoff head is now conflicted";
+          if (birthWorktreeSnapshot.headSha !== resumeCi.handoff.headSha)
+            return "CI handoff checkout does not contain the handed-off head";
+          const [rollup, protection] = await Promise.all([
+            readCiGateRollup(pr, args => readJsonImpl(args, { fresh: true })),
+            readPrBaseRequiredChecks(pr, live.base),
+          ]);
+          const required = protection?.checks.keys();
+          const names = required === undefined ? [...requiredChecks] : [...required];
+          if (!checksSettleFixHandoff(rollup, names, resumeCi.state))
+            return "CI handoff checks changed before the round resumed";
+          const history = await readSweepRepairHistory(ledgerPath);
+          if (!history.ok) return "CI handoff history could not be read";
+          const current = await readResumePr();
+          if (current?.state !== "open" || current.head?.sha !== pr.headSha)
+            return "CI handoff head is no longer current";
+          if (current.mergeable === false || current.base?.ref !== live.base?.ref)
+            return "CI handoff merge base changed before the round resumed";
+          if (!consumeFixCiHandoff(pr, resumeCi, history.rows, log)) return "CI handoff was already consumed or replaced";
+          resumeStarted = true;
+          return undefined;
+        };
         const rung = await runFixRung({
           guardRoundHead: true,
+          handOffCiWait: control?.handOffCiWait === true && !evidence.conflictGardenRound,
+          resumeCi,
+          beginCiWaitResume,
           ...(ownedConflictPushGuard === undefined ? {} : { ownedConflictPushGuard }),
           ...(priorPartialWork ? { priorPartialWork } : {}),
           ...buildFixRungDispatchArgs({
@@ -5990,7 +6030,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             // W1-T138: refresh the ci-log evidence whenever a strike leaves CI
             // non-green — see runFixRung's own doc for why this must happen on
             // every strike, not just the first.
-            fetchCiFailures: async (prUrlArg: string) => {
+            fetchCiFailures: async (prUrlArg: string, sha?: string) => {
+              if (resumeCi && sha && prUrlArg === pr.prUrl) {
+                return fetchCiFailures(owner, repo, await restRollupFor(owner, repo, sha, (args: string[]) => readJsonImpl(args, { fresh: true })));
+              }
               const v = ghJson(["pr", "view", prUrlArg, "--json", "statusCheckRollup"]) as {
                 statusCheckRollup?: RollupCheck[];
               };
@@ -6112,6 +6155,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           },
         });
         keepWorktree = rung?.superseded !== undefined || rung?.retainWorktree !== undefined;
+        if (resumeCi && !resumeStarted) return { roundNotRun: true, reason: rung.reason };
         if (rung?.outcome === "handed_off" && !dispatchStarted) return { roundNotRun: true, reason: rung.reason };
       } catch (e) {
         if (evidence.conflictGardenRound && e === gardenerYield)
@@ -10162,6 +10206,13 @@ export function pendingQualityGateNames(rollup: RollupCheckEntry[] | undefined, 
   const running = gate.filter((c) => !REQUIRED_CHECK_FAIL.has(rollupState(c)) && !REQUIRED_CHECK_OK.has(rollupState(c)));
   const unregistered = [...new Set(requiredCheckNames ?? [])].filter((name) => name !== REVIEW_CONTEXT && !seen.has(name));
   return [...new Set([...running.map((c) => c.name ?? c.context ?? "unknown"), ...unregistered])].sort();
+}
+
+/** The fresh exact-head gate must still agree with the sweep's settled snapshot. */
+function checksSettleFixHandoff(rollup: RollupCheckEntry[] | undefined, required: string[], state: "green" | "red"): boolean {
+  if (checksStateFromRollup(rollup, required) !== state) return false;
+  const { gate, missingRequired } = requiredCheckGate(rollup, required);
+  return !missingRequired && gate.every(entry => REQUIRED_CHECK_OK.has(rollupState(entry)) || REQUIRED_CHECK_FAIL.has(rollupState(entry)));
 }
 
 /** Job-level statuses {@link stalledRunReason} treats as that job having reached a final state. */
@@ -17168,6 +17219,7 @@ export function operatorVerdictEvidence(
  *  ALONGSIDE `unmetCriteria` on a review-mode dispatch, which used to discard it at this boundary. */
 export interface FixDispatchEvidence {
   unmetCriteria: CriterionVerdict[];
+  resumeCi?: { handoff: FixCiWaitHandoff; state: "green" | "red" };
   progressDecision?: FixProgressVerdict;
   /** W1-T7096: the judge the sweep asked, so the dispatched rung asks the same one. */
   progressJudge?: FixProgressJudge;
@@ -19430,6 +19482,36 @@ function inconclusiveLoadLoweredRow(
 /** W1-T13380: the reviewer outcome a review run records when its reviewer could not start (a spawn error). */
 export const REVIEWER_START_FAILED_OUTCOME = "spawn_error";
 
+/** W1-T15320: a load-held proof delivered no terminal verdict. Its replacement claims stop owning it once
+ * each named run records a start failure for this exact input. A newer unfailed claim still owns the review. */
+function loadHoldFollowupStartFailed(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>): boolean {
+  if (pr.reviewState !== "pending" || pr.reviewInputDigest === undefined) return false;
+  const posted = postedRowsForInput(pr, lines);
+  const pending = posted.at(-1);
+  if (pending?.state !== "pending" || posted.some(row => row.state === "success" || row.state === "failure")) return false;
+  const verdict = pending.decision_verdict as ReviewVerdict | undefined;
+  const loadHeld = verdict?.criteria?.some(criterion => criterion.proof_exec === "inconclusive_load");
+  if (verdict?.cannotEvaluate === true || loadHeld !== true) return false;
+
+  const unsettled = new Set<string>();
+  let latestClaim: string | undefined;
+  for (let index = lines.indexOf(pending) + 1; index < lines.length; index++) {
+    const row = lines[index]!;
+    if (row.task_id !== pending.task_id || row.pr_url !== pr.prUrl || row.head_sha !== pr.headSha ||
+        row.review_input_digest !== pr.reviewInputDigest) continue;
+    if (row.step === "review.pending_posted") {
+      if (typeof row.run_id !== "string") return false;
+      latestClaim = row.run_id;
+      unsettled.add(latestClaim);
+    } else if (row.step === "review.semantic_incomplete" && row.reviewer_outcome === REVIEWER_START_FAILED_OUTCOME &&
+        typeof row.reason === "string" && typeof row.run_id === "string") {
+      unsettled.delete(row.run_id);
+    }
+  }
+  const statusOwner = pr.reviewPendingStatusRunId ?? pr.reviewPendingOwnerRunId;
+  return latestClaim !== undefined && unsettled.size === 0 && (statusOwner === undefined || statusOwner === latestClaim);
+}
+
 /** W1-T13380: the HEAD sha of a checkout, read from its git files (no spawn), as reviewer-health's checkoutHeadSha reads it. */
 function checkoutHeadOf(root: string): string {
   const dotGit = join(root, ".git");
@@ -20910,7 +20992,8 @@ function priorActionsFromLedger(
     // W1-T12994: a pending cannot-evaluate hold whose owner is proven dead is no standing verdict either. Released HERE, in the
     // set the walk, the claim and review admission all read, so none of them can dedup what another decided to run.
     if (reviewDeliveredFailureOvertaken(pr, reviewDeliveredFailureAt.get(key)) || incompletePromiseHarvestFromLedger(pr, lines) ||
-        inconclusiveLoadLowered(pr, lines, sample) || pendingHoldOwnerProvenDead(pr, lines)) reviewDelivered.delete(key);
+        inconclusiveLoadLowered(pr, lines, sample) || pendingHoldOwnerProvenDead(pr, lines) ||
+        loadHoldFollowupStartFailed(pr, lines)) reviewDelivered.delete(key);
   }
   return {
     armed,
@@ -21083,10 +21166,11 @@ function readFixRoundArchiveRows(ledgerPath: string): ReadonlyArray<Record<strin
   return fixRoundArchiveRows(readLedgerUnionRecordsSync(dirname(ledgerPath), { step: [...FIX_ROUND_ARCHIVE_STEPS], refuseIncomplete: true }));
 }
 
+export const FIX_CI_WAIT_HANDOFF_STEP = "fix.ci_wait_handoff";
 const SWEEP_REFRESH_STEPS = ["fix.base_refreshed", BASE_RED_REFRESH_STEP, BASE_FIXED_REFRESH_STEP, REFRESH_CLEARANCE_STEP];
 const SWEEP_REPAIR_HISTORY_SLICE: EscalationTriageSlice = { holder: "sweep.repair-history",
   steps: [...SWEEP_REFRESH_STEPS, ...FIX_ROUND_ARCHIVE_STEPS, "fix.scope_amendment", PR_TERMINAL_STEP,
-    "fix.progress_judged", "fix.progress_reused", "panel.question_answered"] };
+    "fix.progress_judged", "fix.progress_reused", "panel.question_answered", FIX_CI_WAIT_HANDOFF_STEP, "fix.live_round_resumed"] };
 const sweepRepairHistoryReaders = new Map<string, EscalationTriageHistoryReader>();
 
 /** W1-T12954: the repair rows across rotations and the live file, as a strict union read gives them (`ok` false
@@ -22076,6 +22160,7 @@ const inFlightReviewKeys = new Set<string>();
  *  {@link claimFixDispatch} RE-READS the ledger the instant the claim is taken. A SEPARATE Set from
  *  the review mutex. // Why: 13 dispatches across two PRs against a cap of 2. */
 const inFlightFixKeys = new Set<string>();
+const inFlightFixResumes = new Set<string>();
 const hostedFixGrants = new Set<string>();
 
 /** W1-T5032 — a proof amendment's `fix.dispatch` identity row is an idempotency record, never a strike;
@@ -22242,9 +22327,51 @@ export type DetachedActionKind = "fix-dispatch" | "retro" | "auto-triage" | "ci-
 export type DetachedFixPhase = "admission" | "worker" | "ci-wait";
 export type DetachedFixPhaseObserver = (phase: DetachedFixPhase, wait?: { sinceMs: number; attempts: number }) => void;
 export interface DetachedFixControl {
-  signal: AbortSignal; admissionSinceMs?: number; onBranchClaim?: () => void;
+  signal: AbortSignal; admissionSinceMs?: number; handOffCiWait?: true; onBranchClaim?: () => void;
   /** W1-T15005: told when the dispatch defers on a moved head, the one other `false` answer beside a review yield. */
   onHeadMovedDeferred?: () => void;
+}
+
+export interface FixCiWaitHandoff {
+  roundId: string;
+  headSha: string;
+  priorHeadSha: string;
+  strikes: number;
+  retriggers: number;
+  generatorAttempts?: number;
+  mode: string;
+  workerRound?: { runId: string; attempt: number; round: string };
+  transcript?: { runId: string; rung: string };
+  priorUnmetClaims?: string[];
+  priorCiFailures?: CiFailure[];
+  proofDiscrimination?: ProofDiscriminationEvidence;
+}
+
+const isFixCiWaitRow = (row: Record<string, unknown>) => row.step === FIX_CI_WAIT_HANDOFF_STEP ||
+  (row.step === "fix.live_round_resumed" && row.ci_wait_handoff === true);
+
+function pendingFixCiHandoff(lines: readonly Record<string, unknown>[], pr: OpenPrView): FixCiWaitHandoff | undefined {
+  const taskId = fixRungTaskId(pr, pr.headRefName);
+  const own = (entry: Record<string, unknown>) => entry.task_id === taskId && entry.pr_number === pr.prNumber &&
+    entry.pr_url === pr.prUrl && entry.head_sha === pr.headSha;
+  if (lines.some((entry) => own(entry) && entry.step === "fix.live_round_resumed" && entry.ci_wait_handoff === true)) return undefined;
+  const row = lines.findLast((entry) => own(entry) && entry.step === FIX_CI_WAIT_HANDOFF_STEP);
+  const handoff = row?.handoff as Partial<FixCiWaitHandoff> | undefined;
+  return handoff?.headSha === pr.headSha && typeof handoff.roundId === "string" && typeof handoff.priorHeadSha === "string" &&
+    typeof handoff.strikes === "number" && typeof handoff.retriggers === "number" && typeof handoff.mode === "string"
+    ? handoff as FixCiWaitHandoff : undefined;
+}
+
+/** Called under the branch claim, after the live head has been checked. */
+export function consumeFixCiHandoff(
+  pr: OpenPrView, resume: NonNullable<FixDispatchEvidence["resumeCi"]>, rows: readonly Record<string, unknown>[],
+  log: (step: string, fields: Record<string, unknown>) => void,
+): boolean {
+  const latest = pendingFixCiHandoff(rows, pr);
+  if (latest?.roundId !== resume.handoff.roundId) return false;
+  log("fix.live_round_resumed", { task_id: fixRungTaskId(pr, pr.headRefName), pr_number: pr.prNumber, pr_url: pr.prUrl,
+    head_sha: pr.headSha, round_id: latest.roundId, ci_wait_handoff: true, ci: resume.state });
+  return true;
 }
 interface DetachedFixClaim {
   fixKey: string; release: () => void; abandon: AbortController; control: DetachedFixControl;
@@ -22730,6 +22857,7 @@ export interface ChildWorkRegistration {
   memoryShed?: boolean;
   readPhase?: () => string | undefined;
   planLane?: boolean;
+  resumesFixCi?: boolean;
 }
 interface RegisteredChildWork extends ChildWorkRegistration {
   registeredAtMs: number;
@@ -23047,7 +23175,7 @@ export async function recheckFixDispatch(
     if (live.merged === true || live.state.toLowerCase() !== "open") return refuse(`the PR is no longer open (${live.merged === true ? "merged" : live.state})`);
     let adopted: FixDispatchEnvelope | undefined;
     if (live.headSha !== envelope.pr.headSha) {
-      adopted = await conflictedChildHeadAdoption(envelope, live, ports.readMergeFacts ?? childMergeFacts);
+      if (!envelope.evidence.resumeCi) adopted = await conflictedChildHeadAdoption(envelope, live, ports.readMergeFacts ?? childMergeFacts);
       if (adopted !== undefined && (await ports.readLivePr(envelope.pr.prUrl))?.headSha !== adopted.pr.headSha) adopted = undefined;
       if (adopted === undefined) return refuse(`the PR head moved from ${envelope.pr.headSha} to ${live.headSha ?? "an unreadable head"}`);
     }
@@ -23140,8 +23268,8 @@ async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefi
       envelope.pr, { ...envelope.evidence, ...(envelope.dedupeKey === undefined ? {} : { codeqlDedupeKey: envelope.dedupeKey }),
         ...(effects.fixProgressJudge === undefined ? {} : { progressJudge: effects.fixProgressJudge }) },
       (phase) => {
-        // W1-T13991: the CI wait frees the charge only. The PR's admission lock stays held, so no second round on this PR,
-        // on any head, is admitted while this child still holds the host's memory reservation.
+        // An owned push exits through the handoff. A fallback wait can release projected growth
+        // while host memory admission still accounts for the live child's RSS and swap.
         if (phase === "ci-wait" && grant?.admitted && grant.lock !== undefined && chargeHeld) {
           chargeHeld = false;
           grant.releaseCharge?.();
@@ -23150,14 +23278,14 @@ async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefi
         deps.onPhase?.(phase);
         deps.log("sweep.fix.child_phase", { pr_number: envelope.pr.prNumber, head_sha: envelope.pr.headSha, phase });
       },
-      { signal: new AbortController().signal, admissionSinceMs: envelope.admissionSinceMs },
+      { signal: new AbortController().signal, admissionSinceMs: envelope.admissionSinceMs, handOffCiWait: true },
     );
-    const declined = fixClaimDeclinedReason(outcome);
+    const declined = fixClaimDeclinedReason(outcome) ??
+      (envelope.evidence.resumeCi === undefined ? undefined : fixRoundNotRunReason(outcome));
     if (declined !== undefined) throw new Error(`fix dispatch refused: ${declined}`);
   } finally {
     try {
       if (grant?.admitted && (chargeHeld || grant.lock === undefined)) grant.release?.();
-      // A lock this child claimed itself (no sweep handed it one) is its own to free, after its charge.
       else if (grant?.admitted && grant.lock !== undefined && !grant.adopted) releaseOwnedFixClaim(grant.lock.path, grant.lock.owner);
     } finally {
       hostedFixGrants.delete(grantKey);
@@ -23197,9 +23325,12 @@ export function adoptChildWork(child: AdoptedWorkChild, log: (step: string, extr
   if (settledChildWork.has(childWorkSettleKey(child.runId, child.work.headSha))) return Promise.resolve();
   const { inputs, ...registered } = child.work;
   const planLane = registered.planLane ?? (child.work.kind === "review" && inputs?.planOnlyFiling === true);
+  const resumesFixCi = child.work.kind === "fix-dispatch" && (inputs?.resumesFixCi === true ||
+    readFixDispatchEnvelope(inputs?.envelope)?.evidence.resumeCi !== undefined);
   registerChildWork({
     runId: child.runId, taskId: child.taskId, ...registered, pid: child.pid ?? registered.pid,
     ...(planLane ? { planLane } : {}), readPhase: child.readPhase,
+    ...(resumesFixCi ? { resumesFixCi } : {}),
     ...(child.admittedAtMs === undefined ? {} : { admittedAtMs: child.admittedAtMs }),
     ...(child.memoryShed ? { memoryShed: true } : {}),
   });
@@ -23446,7 +23577,7 @@ export type FixAdmissionResidents = ({ readonly [K in FixAdmissionClass]: readon
    *  reading): no live child is charged, and each reservation is charged as before this field existed. */
   readonly live?: readonly LiveHostedChild[];
   /** W1-T15115: the reading run child's own fix entry, never in `live`; `residentMib` absent when it cannot be read. */
-  readonly ownFix?: { readonly residentMib?: number };
+  readonly ownFix?: { readonly residentMib?: number; readonly rssMib?: number };
 }) | undefined;
 
 /** W1-T15115: one owned, unreleased fix or review entry of this container, as the fix admission charges it. */
@@ -23455,7 +23586,8 @@ export interface LiveHostedChild {
   workerClass: FixAdmissionClass;
   /** Its tree's rss+swap (MiB); absent when its record cannot be read, and then it is charged its whole estimate. */
   residentMib?: number;
-  /** Its fix admission lock reads `charge_released`: a round waiting on CI, charged nothing beyond its resident. */
+  rssMib?: number;
+  /** Its fix admission lock reads `charge_released`, so its projected growth was released. */
   chargeReleased: boolean;
 }
 
@@ -23498,7 +23630,7 @@ export function fixAdmissionChargeMib(count: number, estimateMib: number, reside
  * W1-T15115 — A LIVE HOSTED CHILD STAYS CHARGED ITS UNREALIZED ESTIMATE. The W1-T9498 rule, max(0, class estimate -
  * resident), applied to every live fix and review tree of this container rather than only to this controller's pending
  * reservations: a child the host spawned is charged its growth to the estimate until it settles. An unread tree is
- * charged whole; a round waiting on CI (`chargeReleased`) nothing. `reviewsReserved` reviews still spawning are charged
+ * charged whole. A fix's swapped pages still count if its lock released the growth allowance. `reviewsReserved` reviews still spawning are charged
  * by their own term, which takes the smallest readable review residents first ({@link fixAdmissionChargeMib}), so those
  * trees are not charged again here. Pure.
  */
@@ -23511,8 +23643,10 @@ export function liveHostedChildChargeMib(
     .sort((a, b) => a.residentMib! - b.residentMib!).slice(0, Math.max(0, reviewsReserved)));
   let charge = 0;
   for (const child of live) {
-    if (paired.has(child) || child.chargeReleased) continue;
-    charge += Math.max(0, estimates[child.workerClass] - (child.residentMib ?? 0));
+    if (paired.has(child)) continue;
+    const resident = child.residentMib ?? 0;
+    if (child.workerClass === "fix") charge += fixSwapMib(resident, child.rssMib);
+    if (!child.chargeReleased) charge += Math.max(0, estimates[child.workerClass] - resident);
   }
   return charge;
 }
@@ -23605,7 +23739,7 @@ export function productionFixAdmissionResidents(
   const ownReservationId = currentRunChildReservationId();
   const live = reading.entries.filter((entry) => entry.status === "owned" && !entry.occupancyReleased &&
     (entry.workerClass === "review" || (entry.workerClass === "fix" && entry.id !== ownReservationId)));
-  const residents = residentsOf(readFile, live.map((entry) => entry.path));
+  const residents = residentsOf(readFile, live.map((entry) => entry.path), undefined, { includeRss: true });
   const out: { fix: number[]; review: number[] } = { fix: [], review: [] };
   let pendingFix = 0;
   let typicalMib: number | undefined;
@@ -23633,12 +23767,15 @@ export function productionFixAdmissionResidents(
       const pids = released ??= readChargeReleasedPids();
       chargeReleased = pids.size > 0 && recorded.some((pid) => pids.has(pid));
     }
-    return [{ id: entry.id, workerClass, ...("unread" in resident ? {} : { residentMib: resident.mib }), chargeReleased }];
+    return [{ id: entry.id, workerClass, ...("unread" in resident ? {} : {
+      residentMib: resident.mib, ...(resident.rssMib === undefined ? {} : { rssMib: resident.rssMib }),
+    }), chargeReleased }];
   });
   const own = reading.entries.find((entry) => entry.id === ownReservationId && entry.status === "owned" &&
     !entry.occupancyReleased && entry.workerClass === "fix");
-  const [ownResident] = own === undefined ? [] : residentsOf(readFile, [own.path]);
-  const ownFix = ownResident === undefined ? undefined : "unread" in ownResident ? {} : { residentMib: ownResident.mib };
+  const [ownResident] = own === undefined ? [] : residentsOf(readFile, [own.path], undefined, { includeRss: true });
+  const ownFix = ownResident === undefined ? undefined : "unread" in ownResident ? {} :
+    { residentMib: ownResident.mib, rssMib: ownResident.rssMib };
   Object.defineProperties(out, {
     pendingFix: { value: pendingFix }, readFixMemoryCalm: { value: readFixMemoryCalm }, live: { value: children },
     ownFix: { value: ownFix },
@@ -23874,14 +24011,16 @@ export function createSweepFixAdmissionController(input: {
       : liveHostedChildChargeMib(liveChildren.filter((child) => child.workerClass === "fix"), estimates);
     // W1-T15115: a run child claims for its own running tree, whose resident the headroom already holds, so its claim
     // is charged only the rest of the estimate: the parent's admission is not charged a second time in the child.
-    const ownResidentMib = Math.min(reading?.ownFix?.residentMib ?? 0, fix.estimateMib);
-    unclaimedOwnMib = reservations === 0 ? ownResidentMib : 0;
+    const ownResidentMib = reading?.ownFix?.residentMib ?? 0;
+    const ownSwapMib = fixSwapMib(ownResidentMib, reading?.ownFix?.rssMib);
+    const ownCreditMib = Math.min(ownResidentMib, fix.estimateMib) - ownSwapMib;
+    unclaimedOwnMib = reservations === 0 ? ownCreditMib : 0;
     charge = {
       headroomMib: Math.max(0, pressure.availableMib - pressure.floorMib),
       reviewChargeMib: fixAdmissionChargeMib(charged(), review.estimateMib, residents?.review),
       // W1-T15115: with the live entries read, a reservation whose child is visible is charged through that entry.
       fixChargeMib: liveChildren === undefined ? fixAdmissionChargeMib(reservations, fix.estimateMib, residents?.fix)
-        : Math.max(0, fix.estimateMib * held.filter((r) => r.matched === undefined).length - ownResidentMib),
+        : Math.max(0, fix.estimateMib * held.filter((r) => r.matched === undefined).length - (reservations > 0 ? ownCreditMib : 0)),
       fixEstimateMib: fix.estimateMib,
       fixEstimateSource: fix.samples > 0 ? "measured" : "default-unmeasured",
       ...(fix.basis ? { fixEstimateBasis: fix.basis } : {}),
@@ -23899,6 +24038,8 @@ export function createSweepFixAdmissionController(input: {
       charge.admissionRung = "fits";
       return;
     }
+    // A softer estimate cannot free RAM a live child needs to bring its own pages back from swap.
+    if (reservations === 0 && ownSwapMib > Math.max(0, left - charge.liveChildChargeMib)) return;
     // Nothing to wait for: one is admitted, never wedged, while nothing else is outstanding (pressureWorkers' rule).
     if (pressure.tier === "nothing-to-wait-for" && charged() + reservations === 0) {
       available = 1;
@@ -26095,6 +26236,12 @@ async function runSweepPinned(
     const union = await readRepairHistory();
     return union.ok ? union.rows : undefined;
   };
+  let ciWaitRows: readonly Record<string, unknown>[] | undefined;
+  async function readCiWaitRows(): Promise<readonly Record<string, unknown>[]> {
+    if (ciWaitRows !== undefined) return ciWaitRows;
+    const archived = deps.readLedger === undefined && deps.repairAdmissionSurface !== "light" ? await readRepairArchive() : undefined;
+    return ciWaitRows = [...(archived?.filter(isFixCiWaitRow) ?? []), ...ledgerLines.filter(isFixCiWaitRow)];
+  }
   let priorRoundHistory: readonly Record<string, unknown>[] | undefined;
   // W1-T13865: one live read per amendment PR per pass, shared by the hold and the pending-amendment wait below.
   const amendmentMergeReads = new Map<string, Promise<string | null | undefined>>();
@@ -26944,7 +27091,8 @@ async function runSweepPinned(
     detachedFixes.push(hosted.settled);
     void adoptChildWork({
       runId: hosted.runId, taskId: escalationTaskIdFor(pr),
-      work: { kind: "fix-dispatch", prNumber: pr.prNumber, headSha: pr.headSha, fixKey: claim.fixKey, ...(dedupeKey === undefined ? {} : { inputs: { dedupeKey } }) },
+      work: { kind: "fix-dispatch", prNumber: pr.prNumber, headSha: pr.headSha, fixKey: claim.fixKey,
+        inputs: { dedupeKey, resumesFixCi: evidence.resumeCi !== undefined } },
       settled: hosted.settled, ...(hosted.acknowledge === undefined ? {} : { acknowledge: hosted.acknowledge }),
     }, log);
     log("sweep.fix.child", { pr_number: pr.prNumber, head_sha: pr.headSha, fix_key: claim.fixKey, child_run_id: hosted.runId });
@@ -27011,6 +27159,27 @@ async function runSweepPinned(
     if (reviewRunAtDispatch !== undefined) return deferFixForReview(pr, claim, reviewRunAtDispatch, dedupeKey);
   }
 
+  async function resumeHandedOffFix(pr: OpenPrView, handoff: FixCiWaitHandoff, state: "green" | "red"): Promise<string | undefined> {
+    const claim = claimFixDispatch(pr, false, true);
+    if (!claim.ok) return claim.reason;
+    try {
+      const admission = claimFixAdmission?.(pr);
+      if (admission?.admitted === false) {
+        claim.release();
+        return admission.reason;
+      }
+      const evidence: FixDispatchEvidence = { unmetCriteria: pr.unmetCriteria, resumeCi: { handoff, state },
+        ...(state === "red" ? { ciFailures: pr.ciFailures ?? [] } : { proofDiscrimination: handoff.proofDiscrimination }) };
+      const run = (onPhase?: DetachedFixPhaseObserver, decided = evidence) => claim.run(() => deps.dispatchFix(pr, decided, onPhase, claim.control));
+      if (deps.detachFixWait) return await detachFixDispatch(pr, run, claim, undefined, evidence);
+      const outcome = await run();
+      return fixClaimDeclinedReason(outcome) ?? fixRoundNotRunReason(outcome);
+    } catch (error) {
+      claim.release();
+      throw error;
+    }
+  }
+
   function releaseFixCapacity(pr: OpenPrView): void {
     const key = fixCapacityKey(pr);
     const release = fixCapacityReleases.get(key);
@@ -27027,6 +27196,7 @@ async function runSweepPinned(
     pr: OpenPrView,
     /** W1-T5544: the dispatch is the plan-shard flag (no worker round), so two refused WORKER rounds do not bar it. */
     planFlagRung = false,
+    resumeCi = false,
   ): ({ ok: true } & DetachedFixClaim) | { ok: false; reason: string; holder?: FixDispatchHolder } {
     const fixTaskId = fixLedgerTaskIdFor(pr);
     const fixKey = `${fixTaskId ?? ""}@${pr.headSha}`;
@@ -27040,6 +27210,14 @@ async function runSweepPinned(
     }
     // The dispatch and strike budget stay keyed by head. The memory charge follows the PR.
     const child = registeredFixChild(fixKey);
+    if (inFlightFixResumes.has(fixTaskId) ||
+        (resumeCi && [...inFlightFixKeys].some(key => key.startsWith(`${fixTaskId}@`)))) {
+      return { ok: false, reason: "a fix round for this task is still live" };
+    }
+    if ([...childWork.values()].some(work => work.kind === "fix-dispatch" && work.taskId === fixTaskId &&
+        (resumeCi || work.resumesFixCi))) {
+      return { ok: false, reason: "a fix child for this task is still live" };
+    }
     const heldKey = child?.fixKey ?? (inFlightFixKeys.has(fixKey) ? fixKey : undefined);
     if (heldKey !== undefined) {
       const nowMs = deps.now?.() ?? systemClock.now();
@@ -27067,7 +27245,7 @@ async function runSweepPinned(
     // repeated refusal, was never ruled by the progress judge — refuse it here exactly as before; a PR
     // the judge ruled "continue" this pass (`progressContinue`) is allowed its next round.
     const ceiling = fixCeilingInForce(pr, policy.strikeCap, policy.clarify);
-    if (pr.progressContinue === undefined &&
+    if (!resumeCi && pr.progressContinue === undefined &&
         (freshTally.strikes >= ceiling || (freshTally.repeatedRefusal !== undefined && !planFlagRung))) {
       return {
         ok: false,
@@ -27093,11 +27271,13 @@ async function runSweepPinned(
     }
     const abandon = new AbortController();
     inFlightFixKeys.add(fixKey);
+    if (resumeCi) inFlightFixResumes.add(fixTaskId);
     let released = false;
     const release = () => {
       if (released) return;
       released = true;
       inFlightFixKeys.delete(fixKey);
+      if (resumeCi) inFlightFixResumes.delete(fixTaskId);
       if (!abandon.signal.aborted) fixAdmissionSince.delete(fixKey);
       releaseFixCapacity(pr);
     };
@@ -29213,7 +29393,41 @@ async function runSweepPinned(
       conflictNoWorkerMode(pr, ledgerLines, mainTipSha, deps.regenerateConflict !== undefined) !== undefined &&
       !ledgerLines.some((row) => row.step === "sweep.conflict_regenerated" && row.pr_number === pr.prNumber &&
         row.head_sha === pr.headSha && row.main_sha === mainTipSha));
-    if (acted) {
+    const ciHandoff = deps.dryRun ? undefined : pendingFixCiHandoff(await readCiWaitRows(), pr);
+    const settled = (pr.checksState === "green" || pr.checksState === "red") &&
+      (pr.pendingRequiredChecks?.length ?? 0) === 0;
+    // A handoff coordinates CI and fix work. Other dispositions keep their own actions.
+    const handoffDisposition = disposition === "blocked-fixable" ||
+      (disposition === "wait" && derived.disposition === "wait" &&
+        (derived.blocker === "awaiting-ci" || (settled && derived.blocker === "awaiting-review"))) ||
+      (settled && (disposition === "mergeable" || isReviewLaneDisposition(disposition)));
+    // A red ci-gate can conclude with checks that never registered. Let it and overdue red checks
+    // reach the normal recovery path.
+    const recoverUnsettledCi = ciHandoff !== undefined && !settled && isBlockedCi(pr) &&
+      (redCheckNames(pr).includes(CI_GATE_CHECK_NAME) ||
+        (pendingAgeMinutes(pr, actNowMs) ?? policy.pendingCeilingMinutes) >= policy.pendingCeilingMinutes);
+    if (ciHandoff && handoffDisposition && !recoverUnsettledCi && !pr.isDraft && holdToWithdraw === undefined &&
+        pr.mergeState !== "dirty" && !stackParentWithdrawal && !pr.planResequenceIneligible &&
+        !pr.taskRetirement && queueMembership !== "queued") {
+      acted = false;
+      standDownReason = !settled ? "waiting for CI on the handed-off fix head" : workerAdmissionHoldReason(deps);
+      if (settled && standDownReason === undefined && deps.actionable?.("blocked-fixable") === false) {
+        standDownReason = deps.standDownReasonFor?.("blocked-fixable") ?? "CI handoff deferred by this pass";
+      }
+      if (settled && standDownReason === undefined) {
+        try {
+          standDownReason = await resumeHandedOffFix(pr, ciHandoff, pr.checksState === "green" ? "green" : "red");
+          if (standDownReason === undefined) {
+            // The resume did not perform the ordinary review or merge action for this disposition.
+            acted = disposition === "blocked-fixable";
+            if (!acted) standDownReason = "resumed the recorded fix round after CI settled";
+          }
+        } catch (error) {
+          actionError = String(error);
+          log("sweep.fix.dispatch_failed", { task_id: fixLedgerTaskIdFor(pr), pr_number: pr.prNumber, head_sha: pr.headSha, error: actionError });
+        }
+      }
+    } else if (acted) {
       // W1-T254 — LIGHT-SWEEP RESTRICTION. `actionable` defaults to everything, so `rmd sweep` and
       // the full sweep are unchanged. The light ticker passes `d => d === "post-review"`, so every
       // other lane stands down here and is re-derived on the next full sweep, never dropped.
