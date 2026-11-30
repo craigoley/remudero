@@ -42210,8 +42210,9 @@ export function repairProofGraderFor(worktreePath: string, revertExecutorRoot?: 
         // check-proof also exits zero when head passes and the base comparison is inconclusive.
         return stdout.trimEnd().split("\n").at(-1)?.startsWith("discrimination: discriminates — ") ? CHECK_PROOF_EXIT.pass : null;
       } catch (error) {
-        // Preserve check-proof's exit code. A spawn failure or killed child leaves the comparison unknown.
-        const code = (error as { code?: unknown }).code;
+        const { code, stdout } = error as { code?: unknown; stdout?: string };
+        // The Node entry can also exit 1 before running check-proof. Only a recorded verdict proves head failure.
+        if (code === CHECK_PROOF_EXIT.fail && (stdout === undefined || !/^verdict:\s+fail$/m.test(stdout))) return null;
         return typeof code === "number" ? code : null;
       }
     });

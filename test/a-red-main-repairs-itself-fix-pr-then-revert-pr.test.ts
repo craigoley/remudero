@@ -374,6 +374,10 @@ test("the revert grader reads the real executor's stale exit", async (t) => {
   const grade = repairProofGraderFor(repo.dir, REPO_ROOT);
   assert.ok(grade);
   assert.equal(await grade("grep: stable marker in marker.txt"), "stale");
+  assert.equal(await grade("grep: missing marker in marker.txt"), "head-failed");
+  const unavailableGrade = repairProofGraderFor(repo.dir, join(repo.dir, "uninstalled"));
+  assert.ok(unavailableGrade);
+  assert.equal(await unavailableGrade("grep: stable marker in marker.txt"), "unknown");
 });
 
 test("W1-T15040 criterion 2: a stale revert proof reaches MAIN-HEALTH without pushing a branch or opening a PR", async () => {
