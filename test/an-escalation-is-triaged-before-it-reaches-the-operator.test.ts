@@ -393,6 +393,40 @@ test("W1-T15408: the runtime answers every qualifying escalation, with no five-a
   assert.equal(rows(lp).filter((r) => r.step === "escalation.auto_resolve_attempted").length, 6);
   assert.ok(issues.calls.every((c) => c.labels.includes(FLEET_NOTICE_LABEL)));
   assert.ok(!rows(lp).some((r) => r.step === "escalation.auto_resolve_declined"));
+
+  // The same shared runtime must also keep one already-actioned escalation from using a
+  // changed GitHub body as a new action slot. Five distinct actions consume the old cap;
+  // stale rejudge then sees the same issue with a changed state key and must still skip it.
+  let body = "**Task:** W1-TS\nOperator note: original";
+  let includePriorRows = false;
+  const amendmentTasks: string[] = [];
+  const f = sweepFixture(async (e) => {
+    amendmentTasks.push(e.taskId);
+    return "https://github.com/o/r/pull/1 proposes the proof amendment; decline it to undo";
+  }, {
+    body: () => body,
+    history: (birth) => [birth, ...(includePriorRows ? rows(f.lp) : [])],
+  });
+  await f.run();
+  assert.equal(amendmentTasks.filter((taskId) => taskId === "W1-TS").length, 1);
+  const extraIssues = gateway();
+  for (let i = 0; i < 4; i++) {
+    await escalateAsync({ ...staleProof(), taskId: `W1-T-extra-${i}` }, {
+      issues: extraIssues,
+      ledgerPath: f.lp,
+      runId: "same-pass",
+      triage: f.runtime({ issues: extraIssues, ledgerPath: f.lp, runId: "same-pass" }),
+    });
+  }
+  assert.equal(rows(f.lp).filter((r) => r.step === "escalation.auto_resolve_attempted").length, 5);
+
+  includePriorRows = true;
+  body = "**Task:** W1-TS\nOperator note: edited after the first action";
+  await f.run();
+  assert.equal(amendmentTasks.filter((taskId) => taskId === "W1-TS").length, 1,
+    "editing an already-actioned issue cannot repeat its executor");
+  assert.equal(rows(f.lp).filter((r) => r.step === "escalation.auto_resolve_attempted").length, 5,
+    "the same issue is not a sixth action after five distinct escalations");
 });
 
 // ── the production executors, driven through their real defaults ─────────────────────────────
@@ -531,7 +565,7 @@ test("W1-T8868: plan_amendment_pr over the real sweep effects holds the task and
 
 // ── the daemon-loop rejudge sweep ────────────────────────────────────────────────────────────
 
-function sweepFixture(amend: () => Promise<string>, options: {
+function sweepFixture(amend: (e: Escalation) => Promise<string>, options: {
   subject?: Escalation;
   openPrs?: OpenPrView[];
   judge?: (e: Escalation) => Promise<EscalationJudgeVerdict>;
@@ -566,7 +600,7 @@ function sweepFixture(amend: () => Promise<string>, options: {
     ...(options.defaultRelabel ? {} : { relabel: (u: string, label: string) => { relabels.push([u, label]); } }),
     ...(options.execAsync ? { execAsync: options.execAsync } : {}),
   });
-  return { run, url, lp, comments, relabels, logged, issues };
+  return { run, url, lp, comments, relabels, logged, issues, runtime };
 }
 
 test("W1-T8868: the rejudge sweep auto-resolves an old issue and relabels it fleet-notice", async () => {
