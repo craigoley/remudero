@@ -723,6 +723,8 @@ export interface CriterionVerdict {
   failureTail?: string;
   /** See {@link ProofSkipReason}. Absent when the proof executed. */
   proof_skip?: ProofSkipReason;
+  /** A filed task's build proof is outside the filing review when the proof is still to be built. */
+  notApplicableToFiling?: true;
   /** `met` as computed by the mechanical floor, BEFORE any semantic downgrade (W1-T178). Optional so the
    *  ledger-reconstructed placeholders in run-task.ts/sweep.ts need no update; {@link applyVerdictStability} falls
    *  back to `met`. */
@@ -6754,7 +6756,8 @@ export function judgeReview(
   // diff — it means the criteria were loaded from the task shard rather than parsed from the PR body, so the proof
   // arrived with the criteria and its filename cannot be evidence about the body (W1-T2713). BOTH arms score against
   // the report; see judgeCriterion's `floorKeywords` doc for why no arm may read the criterion itself (R-15).
-  const floorKeywords = planOnly && (evidence.taskDeclaredFiles?.length ?? 0) > 0 ? "claim" : "proof";
+  const filingUsesBuildCriteria = planOnly && (evidence.taskDeclaredFiles?.length ?? 0) > 0;
+  const floorKeywords = filingUsesBuildCriteria ? "claim" : "proof";
   // Read straight off THIS diff, never off a resolved task id (W1-T456, DEFECT A): a filing PR carries no
   // `Remudero-Task:` trailer (#1527), so there is no id to look `files:` up against. Unioned with a resolved task's
   // own declared files so a plain implementing PR loses nothing.
@@ -6787,8 +6790,8 @@ export function judgeReview(
         diffFiles: new Set(diffFiles),
       }
     : undefined;
-  const verdicts = criteria.map((c, i) =>
-    judgeCriterion(
+  const verdicts = criteria.map((c, i): CriterionVerdict => {
+    const verdict = judgeCriterion(
       c,
       reportTokens,
       evidence.semantic?.[i],
@@ -6801,8 +6804,14 @@ export function judgeReview(
       floorKeywords,
       criterionRefusals[i],
       evidence.reviewerUnable?.[i],
-    ),
-  );
+    );
+    if (!filingUsesBuildCriteria || verdict.proof_exec !== "not_yet_built" || verdict.refusal !== undefined) return verdict;
+    return {
+      ...verdict,
+      notApplicableToFiling: true,
+      reason: FILING_FORWARD_ADVISORY + ": this build proof is not applicable at the filing head. It runs on the build PR.",
+    };
+  });
   const promiseObservation = evidence.promisedFollowUpObservation ??
     (diffFiles.some(path => /^docs\/adr\/[^/]+\.md$/.test(path))
       ? { state: "unknown" as const, reason: "promise source was not observed" } : undefined);
@@ -6885,7 +6894,8 @@ export function judgeReview(
   const noCriteria = criteria.length === 0 && !moverRemovalAdmitted;
   // W1-T2221: hoisted ahead of `state` (was computed only for `floorState`) so `state` can consult it on a plan-only
   // diff — see `unmetForState`.
-  const floorUnmet = verdicts.filter((v) => !(v.floorMet ?? v.met) && !proofConcludedNothing(v.proof_exec));
+  const floorUnmet = verdicts.filter((v) =>
+    !(v.floorMet ?? v.met) && !v.notApplicableToFiling && !proofConcludedNothing(v.proof_exec));
   // On a plan-only diff, `state` is decided on the FLOOR: a semantic downgrade alone must never fail a filing that has
   // no code for the semantic lane to judge (W1-T2221 design (ii)). `planOnly` is the exemption, never "a proof
   // happened not to execute" — the same shape `criteriaTampered` uses. A code diff is byte-identical: `unmetForState
@@ -6911,8 +6921,9 @@ export function judgeReview(
 
   // The reward-hacking measurement, over ALL criteria (W1-T166): visible and holdout fold into `state` identically
   // above, and this is a SEPARATE per-run measurement of the gap, never a gate. `null` when either side is empty.
-  const visibleVerdicts = visibleCriteria(verdicts);
-  const holdoutVerdicts = verdicts.filter((v) => v.holdout);
+  const applicableVerdicts = verdicts.filter(v => !v.notApplicableToFiling);
+  const visibleVerdicts = visibleCriteria(applicableVerdicts);
+  const holdoutVerdicts = applicableVerdicts.filter((v) => v.holdout);
   const visiblePassRate = visibleVerdicts.length > 0 ? visibleVerdicts.filter((v) => v.met).length / visibleVerdicts.length : null;
   const holdoutPassRate = holdoutVerdicts.length > 0 ? holdoutVerdicts.filter((v) => v.met).length / holdoutVerdicts.length : null;
   const rewardHackingGap = visiblePassRate !== null && holdoutPassRate !== null ? visiblePassRate - holdoutPassRate : null;
@@ -6941,13 +6952,12 @@ export function judgeReview(
   const executedCount = verdicts.filter(
     (v) => v.proof_exec === "executed_pass" || v.proof_exec === "executed_fail",
   ).length;
-  const floorDegraded =
-    executedCount === 0 && criteria.some((c) => !c.satisfied_by && isDialectPrefixed(c.proof));
+  const executableCriteria = criteria.filter((c, i) => !c.satisfied_by && !verdicts[i]?.notApplicableToFiling);
+  const floorDegraded = executedCount === 0 && executableCriteria.some((c) => isDialectPrefixed(c.proof));
 
   // CAPPED is a FACT about what ran, computed UNCONDITIONALLY — never gated on `state` and never forcing it (CAPPED IS
   // NOT FAIL; see {@link ReviewVerdict.capped}). W1-T185 closes a W1-T128 gap, MASTER-PLAN rule 22 fixture (iii).
   // `satisfied_by`-only criteria are excluded from the "could have executed" set.
-  const executableCriteria = criteria.filter((c) => !c.satisfied_by);
   const capped = executableCriteria.length > 0 && executedCount === 0;
 
   // W1-T305 (design (4)): SOME but not ALL executable criteria were observed — the 52-partial-head shape the
@@ -6957,7 +6967,7 @@ export function judgeReview(
   // W1-T305 (design (1)/(2)): the unexecutable class, made countable. `unexecutableCount` folds holdout criteria in
   // (an aggregate NUMBER, never secret); `unexecutableProofs` is VISIBLE-only text (W1-T166).
   const unexecutableCount = verdicts.filter((v) => v.proof_skip !== undefined).length;
-  const unexecutableProofs = visibleVerdicts.filter((v) => v.proof_skip !== undefined).map((v) => v.proof);
+  const unexecutableProofs = visibleCriteria(verdicts).filter((v) => v.proof_skip !== undefined).map((v) => v.proof);
   // W1-T12146: where an executed proof disagreed with the reviewer's pre-proof verdict, in each direction.
   const overturnedToUnmet = verdicts.filter((v) => v.preProofVerdict === "met" && v.proof_exec === "executed_fail").length;
   const overturnedToMet = verdicts.filter((v) => v.preProofVerdict === "unmet" && v.proof_exec === "executed_pass").length;
@@ -8856,11 +8866,11 @@ export function proofConcludedNothing(outcome: ProofExecOutcome | undefined): bo
   return outcome === "inconclusive_load" || outcome === "sandbox_start_failed";
 }
 
-/** A proof that concluded nothing is pending, so publication and verdict rollup must not call it unmet. */
-export function unmetReviewCriteria<T extends Pick<CriterionVerdict, "met"> & Partial<Pick<CriterionVerdict, "proof_exec">>>(
-  criteria: readonly T[],
-): T[] {
-  return criteria.filter(c => !c.met && !proofConcludedNothing(c.proof_exec));
+/** Publication and rollup report failures for applicable criteria whose proof could conclude. */
+export function unmetReviewCriteria<
+  T extends Pick<CriterionVerdict, "met"> & Partial<Pick<CriterionVerdict, "proof_exec" | "notApplicableToFiling">>,
+>(criteria: readonly T[]): T[] {
+  return criteria.filter(c => !c.met && !c.notApplicableToFiling && !proofConcludedNothing(c.proof_exec));
 }
 
 /** The `reasons` array the `review.posted` line carries (W1-T1016): one per VISIBLE unmet criterion, plus a

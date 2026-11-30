@@ -22790,6 +22790,13 @@ export function inFlightReviewCount(): number {
   return inFlightReviewRuns.size;
 }
 
+function planReviewInFlight(pr: Pick<OpenPrView, "prNumber" | "headSha">): boolean {
+  const sameHead = (review: Pick<ReviewRegistration, "prNumber" | "headSha">): boolean =>
+    review.prNumber === pr.prNumber && review.headSha === pr.headSha;
+  return [...inFlightReviewRuns.values()].some(review => review.kind === "plan-review" && sameHead(review)) ||
+    [...childWork.values()].some(work => work.kind === "review" && work.planLane === true && sameHead(work));
+}
+
 /** The draft rung outlives its sweep pass. Keep it in the restart inventory until its writes and cleanup settle. */
 const inboxDraftBatches = new Map<Promise<void>, number>();
 export function inboxDraftBatchesInFlight(): number {
@@ -22837,7 +22844,7 @@ export function inFlightFullReviewCount(): number {
     if (review.kind === "full-review") add(review.prNumber, review.headSha);
   }
   for (const work of childWork.values()) {
-    if (work.kind === "review") add(work.prNumber, work.headSha);
+    if (work.kind === "review" && work.planLane !== true) add(work.prNumber, work.headSha);
   }
   return running.size + anonymous;
 }
@@ -22858,7 +22865,7 @@ function inFlightFullReviewPids(): Array<number | undefined> {
     if (review.kind === "full-review") add(review.prNumber, review.headSha);
   }
   for (const work of childWork.values()) {
-    if (work.kind === "review") add(work.prNumber, work.headSha, work.pid);
+    if (work.kind === "review" && work.planLane !== true) add(work.prNumber, work.headSha, work.pid);
   }
   return [...running.values()];
 }
@@ -27010,6 +27017,10 @@ async function runSweepPinned(
     reviewKey: string, pr: OpenPrView,
   ): Promise<{ ok: true; release: () => void; restore?: { judgedHeadSha: string; regressionKey: string } } |
     { ok: false; deduped: boolean; reason: string; cause?: ReviewDedupCause; wait?: true }> {
+    // The claim runs before this attempt is registered. A filing already running for this head keeps it.
+    if (reviewsInPlanLane(pr) && planReviewInFlight(pr)) {
+      return { ok: false, deduped: false, wait: true, reason: "a plan filing review is already running for this head" };
+    }
     if (claimedReviewKeys.has(reviewKey)) {
       return {
         ok: false,
@@ -32153,7 +32164,8 @@ async function runSweepPinned(
   // W1-T11340: the review runs inside this lane's view of its PR, so its archive scans stay within the PR's lifetime.
   const startReview = (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void): Promise<void> => trackInFlightReview(
     () => reviewLanePr.run({ prUrl: job.pr.prUrl, createdAt: job.pr.createdAt }, () => runReview(job, onPhase)), {
-    taskId: job.pr.taskId, prNumber: job.pr.prNumber, headSha: job.pr.headSha, kind: job.mode.kind, admittedAtMs: deps.now?.() ?? systemClock.now(),
+    taskId: job.pr.taskId, prNumber: job.pr.prNumber, headSha: job.pr.headSha,
+    kind: reviewsInPlanLane(job.pr) ? "plan-review" : job.mode.kind, admittedAtMs: deps.now?.() ?? systemClock.now(),
   });
   const lightAdmitted = deps.repairAdmissionSurface === "light"; // its light pass already bounded and reserved each plan review
   const planBound = planLane.jobs.length === 0 || lightAdmitted ? undefined

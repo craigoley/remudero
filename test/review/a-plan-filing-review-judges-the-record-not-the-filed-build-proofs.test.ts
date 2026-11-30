@@ -1,0 +1,87 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { judgeReview, unmetReviewCriteria, type ReviewEvidence } from "#src/lib/review.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+
+const FILE = "test/review/the-future-filing-proof.test.ts";
+const SHARD = "plan/tasks.d/W1-T900331-future-filing-proof.yaml";
+const PLAN_DIFF = [
+  "diff --git a/" + SHARD + " b/" + SHARD,
+  "new file mode 100644", "--- /dev/null", "+++ b/" + SHARD, "@@ -0,0 +1,5 @@",
+  "+- id: W1-T900331", "+  title: Future build", "+  status: queued",
+  "+  files:", "+    - " + FILE,
+].join("\n");
+const CODE_DIFF = [
+  "diff --git a/src/future-filing.ts b/src/future-filing.ts",
+  "--- a/src/future-filing.ts", "+++ b/src/future-filing.ts", "@@ -1 +1 @@",
+  "-old", "+new",
+].join("\n");
+const CRITERIA = [{
+  claim: "Reconcile the stabilized production cache entries and verify transaction ordering.",
+  proof: "unit test: " + FILE,
+}];
+
+function reviewEvidence(t: TestContext): ReviewEvidence {
+  const headCheckoutDir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}plan-filing-review-`));
+  t.after(() => rmSync(headCheckoutDir, { recursive: true, force: true }));
+  return {
+    diff: PLAN_DIFF,
+    report: "Filed the task record.",
+    headCheckoutDir,
+    taskDeclaredFiles: [FILE],
+    planLint: { ran: true, label: "fixture plan lint", checked: 1, violations: [] },
+    baseTaskIdDeclarations: [],
+    reservationOwnership: [],
+  };
+}
+
+test("a clean filing is judged on its record while its build proof is still absent", (t) => {
+  const verdict = judgeReview(CRITERIA, { ...reviewEvidence(t),
+    execProof: () => { assert.fail("an absent build proof must not start on the filing head"); },
+  });
+  assert.equal(verdict.planOnly, true);
+  assert.equal(verdict.state, "success");
+  assert.equal(verdict.floorState, "success");
+  assert.match(verdict.summary, /^remudero-review: PASS — plan-only PR/);
+  assert.equal(verdict.criteria[0]?.proof_exec, "not_yet_built");
+  assert.match(verdict.criteria[0]?.reason ?? "", /not applicable at the filing head/i);
+  assert.deepEqual(unmetReviewCriteria(verdict.criteria), []);
+});
+
+test("W1-T15331 criterion 2: a plan lint refusal still supplies the filing verdict", (t) => {
+  const verdict = judgeReview(CRITERIA, { ...reviewEvidence(t),
+    planLint: { ran: true, label: "fixture plan lint", checked: 1, violations: ["the task record has no allowed priority"] },
+  });
+  assert.equal(verdict.state, "failure");
+  assert.equal(verdict.floorState, "failure");
+  assert.match(verdict.summary, /^remudero-review: FAIL .*lint-plan: the task record has no allowed priority/);
+});
+
+test("a mixed change must still prove the work at its own head", (t) => {
+  const verdict = judgeReview(CRITERIA, { ...reviewEvidence(t),
+    diff: PLAN_DIFF + "\n" + CODE_DIFF, execProof: () => "fail",
+  });
+  assert.equal(verdict.planOnly, false);
+  assert.equal(verdict.state, "failure");
+  assert.equal(verdict.criteria[0]?.proof_exec, "executed_fail");
+  assert.equal(unmetReviewCriteria(verdict.criteria).length, 1);
+});
+
+
+test("a proof that exists and fails still blocks a plan filing", (t) => {
+  const evidence = reviewEvidence(t);
+  const root = evidence.headCheckoutDir!;
+  mkdirSync(join(root, "test", "review"), { recursive: true });
+  writeFileSync(join(root, FILE), "// test fixture for the existing proof\n");
+  let executions = 0;
+  const verdict = judgeReview(CRITERIA, { ...evidence,
+    execProof: () => { executions++; return "fail"; },
+  });
+  assert.ok(executions > 0);
+  assert.equal(verdict.state, "failure");
+  assert.equal(verdict.criteria[0]?.proof_exec, "executed_fail");
+  assert.equal(unmetReviewCriteria(verdict.criteria).length, 1);
+});
