@@ -54,7 +54,7 @@ import {
 import type { RunResult } from "./run-result.js";
 import { assertCleanBoot, type BootAssertion } from "./env.js";
 import { classifyFailure } from "./classify.js";
-import { changesInstallInputs, coalesceFreshnessRestart, decideFreshnessRestart, DEPLOY_RESTART_RATE_CEILING_MS, deriveRestartBounds, DEPLOY_RESTART_SCORE_THRESHOLD, EXPEDITE_RELEASE, FRESHNESS_COALESCE_WINDOW_MS, FRESHNESS_DECISION_STEP, FRESHNESS_LIKELY_FRACTION, FRESHNESS_MAX_DRAIN_WAIT_MS, FRESHNESS_MIN_LIFETIME_MS, freshnessMinLifetimeForStall, INSTALL_INPUTS_RELEASE, LOOP_STALL_RELEASE, measuredRestarts, MIN_LIFETIME_HOLD, pendingExpedite, timeToLikelyFreshnessRestart, type DeployRestartPressureState, type DeployWorthChange, type RestartBounds } from "./deploy-judge.js";
+import { changesInstallInputs, coalesceFreshnessRestart, decideFreshnessRestart, freshnessHandover, HANDOVER_DRAINED_BUSY_REASONS, DEPLOY_RESTART_RATE_CEILING_MS, deriveRestartBounds, DEPLOY_RESTART_SCORE_THRESHOLD, EXPEDITE_RELEASE, FRESHNESS_COALESCE_WINDOW_MS, FRESHNESS_DECISION_STEP, FRESHNESS_LIKELY_FRACTION, FRESHNESS_MAX_DRAIN_WAIT_MS, FRESHNESS_MIN_LIFETIME_MS, freshnessMinLifetimeForStall, INSTALL_INPUTS_RELEASE, LOOP_STALL_RELEASE, measuredRestarts, MIN_LIFETIME_HOLD, pendingExpedite, timeToLikelyFreshnessRestart, type DeployRestartPressureState, type DeployWorthChange, type RestartBounds } from "./deploy-judge.js";
 import { INITIAL_RETRY_STATE, reasonAboutBlock, type RetryState } from "./block-reason.js";
 import {
   nextRunnable,
@@ -6538,11 +6538,22 @@ export async function runDaemon(
       const readAtMs = changeFirstReadMs.get(change.sha) ?? staleAtMs;
       if (changeClass !== "worker_only") classSinceMs[changeClass] = Math.min(classSinceMs[changeClass] ?? readAtMs, readAtMs);
     }
+    // W1-T15401: busy, ask whether the blue-green handover could take the advance now. The drain is predicted only when
+    // every busy reason is one it waits out, as deriveLatchDrainDeadline would predict it at a latch taken now. A daemon
+    // with no handoff wired asks nothing, and its decision reads as before.
+    const handsOff = deps.handoff?.enabled() === true;
+    const drained = handsOff && busyReasons.every((busyReason) => HANDOVER_DRAINED_BUSY_REASONS.includes(busyReason));
+    const inProcessLanes = lanes.filter((dir) => dir === undefined).length;
+    const handover = busy && deps.handoff ? freshnessHandover({ enabled: handsOff, busyReasons, maxDrainWaitMs: freshnessMaxDrainWaitMs,
+      ...(adoptableLanes !== undefined
+        ? { lanes: { inProcess: inProcessLanes, notAdoptable: lanes.length - inProcessLanes - adoptableLanes } } : {}),
+      ...(drained ? { drain: deriveLatchDrainDeadline(nowMs) } : {}),
+      ...(drained && deps.handoff?.headroom ? { headroom: deps.handoff.headroom() } : {}) }) : undefined;
     const decision = decideFreshnessRestart({ changes, busy, staleSinceMs: staleAtMs, nowMs, state: freshnessPressure, withheldReviews,
       threshold: bounds.threshold, ageHorizonMs: bounds.stalenessHorizonMs,
-      loopOnlyHorizonMs: bounds.loopOnlyHorizonMs ?? bounds.stalenessHorizonMs, classSinceMs, stallShare });
+      loopOnlyHorizonMs: bounds.loopOnlyHorizonMs ?? bounds.stalenessHorizonMs, classSinceMs, stallShare, ...(handover ? { handover } : {}) });
     freshnessPressure = decision.state;
-    return { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds };
+    return { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds, handover };
   };
 
   const measureLoopStalls = (nowMs: number) => {
@@ -6563,7 +6574,7 @@ export async function runDaemon(
     observeFreshnessAdvance(freshness.newSha, nowMs, freshness.staleSinceMs, freshness.changes);
     const staleAtMs = staleSinceMs!;
     const stall = measureLoopStalls(nowMs);
-    const { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds } = scoreFreshness(freshness.changes, nowMs, lanes, stall.share);
+    const { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds, handover } = scoreFreshness(freshness.changes, nowMs, lanes, stall.share);
     freshnessOutlook = { weight: decision.weight, staleSinceMs: staleAtMs };
     const expedite = deps.taskExpedite ? pendingExpedite(freshness.changes, deps.taskExpedite) : undefined;
     const coalesced = coalesceFreshnessRestart({
@@ -6608,6 +6619,8 @@ export async function runDaemon(
       busy,
       busy_reasons: busyReasons,
       ...(adoptableLanes !== undefined ? { adoptable_lanes: adoptableLanes } : {}),
+      // W1-T15401: whether a busy daemon could hand over now, and why not.
+      ...(handover ? { handover: handover.safe ? { safe: true, detail: handover.detail } : { safe: false, reason: handover.reason } } : {}),
       background,
       weight: decision.weight,
       age_pressure: decision.agePressure,
