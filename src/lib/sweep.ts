@@ -8081,6 +8081,24 @@ export function deliveredKeyReviewDecision(
   return "row" in restorable ? { dedups: false, restore: restorable } : { dedups: true };
 }
 
+/** A pending post is not a delivered verdict, but while its reviewer is still running it is an active claim.
+ *  Keep that claim from admitting duplicate work; an exact reviewer-start failure releases it so the next
+ *  disposition can retry. This is separate from `reviewDelivered`, which represents completed judgments only. */
+function pendingReviewClaimDedups(
+  pr: ReviewInputView & Pick<OpenPrView, "reviewPendingOwnerDead">,
+  lines: ReadonlyArray<Record<string, unknown>>,
+): boolean {
+  if (pr.reviewState !== "pending" || pr.reviewPendingOwnerDead === true) return false;
+  const posted = postedRowsForInput(pr, lines);
+  const claim = posted.findLast(row => row.state === "pending" &&
+    (row.decision_verdict as ReviewVerdict | undefined)?.cannotEvaluate !== true);
+  if (claim === undefined || typeof claim.run_id !== "string") return false;
+  return !lines.some(row => row.step === "review.semantic_incomplete" &&
+    row.reviewer_outcome === REVIEWER_START_FAILED_OUTCOME && row.run_id === claim.run_id &&
+    row.task_id === reviewOutcomeTaskIdFor(pr) && row.pr_url === pr.prUrl && row.head_sha === pr.headSha &&
+    row.review_input_digest === pr.reviewInputDigest);
+}
+
 /** W1-T12994 — a delivered FAILURE settles a view that still reads pending: the disposition is derived from the verdict, so the
  *  head takes what a failed review takes (the fix lane, for unmet criteria) instead of a wait or a re-run its claim refuses.
  *  OBSERVED 2026-11-15 on #18701: a failure delivered at 18:06:56Z was re-posted twice and then deduped; no fix round in 40 minutes.
@@ -8162,10 +8180,11 @@ function deliveredFailureView(
 export const REVIEW_RERUN_CONTRADICTION_STEP = "sweep.review_rerun_contradiction";
 
 /** W1-T12994 — why a review the disposition asked for did not start. */
-export type ReviewDedupCause = "delivered" | "refused" | "backoff" | "claimed";
+export type ReviewDedupCause = "delivered" | "pending-claim" | "refused" | "backoff" | "claimed";
 
 const REVIEW_NOT_STARTED_CAUSE: Record<ReviewDedupCause, string> = {
   delivered: "a verdict is already recorded delivered for this head and input",
+  "pending-claim": "a reviewer claim is still pending for this head and input",
   refused: "a review post was already refused for this head and input",
   backoff: "the review retry is inside its backoff",
   claimed: "a review of this head and input is already claimed",
@@ -27030,6 +27049,7 @@ async function runSweepPinned(
       const delivered = fresh.reviewDelivered.has(reviewKey) && !incompletePromiseHarvestFromLedger(pr, freshLines);
       // W1-T12994: the walk's own rule, read again under the claim on the fresh ledger.
       const deliveredRule = deliveredKeyReviewDecision(pr, delivered, freshLines, reviewKey);
+      const pendingClaimDedup = pendingReviewClaimDedups(pr, freshLines);
       const durableRefusal = fresh.reviewRefused.has(reviewKey);
       const retryBackoff =
         retryableReviewThrowBackoffReason(fresh.reviewRetryableThrows, reviewKey, policy, now, fresh.reviewRetryableThrowCounts) ??
@@ -27045,7 +27065,7 @@ async function runSweepPinned(
       // W1-T14035/W1-T14177: a review the old death proof admits waits on a live replacement in the fresh ledger, or on
       // GitHub's live status no longer being the post that proof was bound to (the threat model on deadOwnerProofSuperseded).
       let stale: string | undefined;
-      if (!(deliveredDedups || durableRefusal || retryBackoff !== undefined)) {
+      if (!(deliveredDedups || pendingClaimDedup || durableRefusal || retryBackoff !== undefined)) {
         const liveRun = deadOwnerProofSuperseded(pr, freshLines);
         if (liveRun !== undefined) stale = `the fresh ledger holds a live claim by ${liveRun} on this head`;
         else if (pr.reviewState === "pending" && pr.reviewPendingStatusConflict === true) {
@@ -27068,14 +27088,17 @@ async function runSweepPinned(
         return { ok: false, deduped: false, wait: true,
           reason: `remudero-review owner proof superseded — ${stale}; waiting, re-deriving next sweep` };
       }
-      if (deliveredDedups || durableRefusal || retryBackoff !== undefined) {
+      if (deliveredDedups || pendingClaimDedup || durableRefusal || retryBackoff !== undefined) {
         claimedReviewKeys.delete(reviewKey);
+        const cause = deliveredDedups ? "delivered" : pendingClaimDedup ? "pending-claim" : durableRefusal ? "refused" : "backoff";
         return {
           ok: false,
           deduped: true,
-          cause: deliveredDedups ? "delivered" : durableRefusal ? "refused" : "backoff",
+          cause,
           reason: deliveredDedups
             ? `a verdict was already DELIVERED for ${reviewKey} — the action-time re-read deduped the re-post`
+            : pendingClaimDedup
+              ? `a reviewer claim is still pending for ${reviewKey} — the action-time re-read deduped the re-post`
             : durableRefusal
               ? `a review post was already REFUSED for ${reviewKey} — the action-time re-read deduped the re-post`
               : retryBackoff!,
@@ -29269,11 +29292,12 @@ async function runSweepPinned(
         const reviewKey = reviewOutcomeKeyForPr(pr);
         // W1-T12994: the rule the claim reads again at action time, so the two cannot decide differently for one ledger.
         const reviewDelivered = deliveredKeyReviewDecision(pr, prior.reviewDelivered.has(reviewKey), ledgerLines, reviewKey).dedups;
+        const pendingClaimDedup = pendingReviewClaimDedups(pr, ledgerLines);
         const reviewDurablyRefused = prior.reviewRefused.has(reviewKey);
         const retryBackoff =
           retryableReviewThrowBackoffReason(prior.reviewRetryableThrows, reviewKey, policy, now, prior.reviewRetryableThrowCounts) ??
           await freshnessBackoff(prior.reviewFreshnessRefusals, pr);
-        alreadyDone = reviewDelivered || reviewDurablyRefused || retryBackoff !== undefined;
+        alreadyDone = reviewDelivered || pendingClaimDedup || reviewDurablyRefused || retryBackoff !== undefined;
         // W1-T2427 — THE SENTENCE MUST SEPARATE FOUR STATES THAT OTHERWISE LOOK IDENTICAL: this
         // dedup firing, `deps.postReview` never being wired, the light-pass admission being lost to
         // another PR, or a dry run. Only the first is this arm, and only this arm can say so.
@@ -29281,6 +29305,8 @@ async function runSweepPinned(
           dedupStandDownReason = reviewDelivered
             ? `a verdict was already DELIVERED for ${reviewKey} — the re-post is deduped by this ` +
               `arm, not lost to an admission and not unwired`
+            : pendingClaimDedup
+              ? `a reviewer claim is still pending for ${reviewKey} — the re-post is deduped by this arm`
             : reviewDurablyRefused
               ? `a review post was already REFUSED for ${reviewKey} — the re-post is deduped by this ` +
                 `arm, not lost to an admission and not unwired`
@@ -29289,6 +29315,8 @@ async function runSweepPinned(
           // named as the claim's refusal is. Every dedup this arm already made keeps W1-T2427's shape: no new step, no new text.
           if (reviewDelivered && pr.reviewState === "pending") {
             reason = reviewNotStarted(pr, disposition, reason, reviewKey, "delivered", dedupStandDownReason ?? "", "walk");
+          } else if (pendingClaimDedup && pr.reviewState === "pending") {
+            reason = reviewNotStarted(pr, disposition, reason, reviewKey, "pending-claim", dedupStandDownReason ?? "", "walk");
           }
         }
         break;
