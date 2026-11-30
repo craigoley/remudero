@@ -42730,7 +42730,7 @@ function renderMainRepairRevertBody(request: MainRepairRevertRequest, criteria: 
  * W1-T6403 — ONE revert PR of the offending merge: `git revert --no-edit <sha>` on a fresh branch off
  * origin/main, the branch pushed (never forced, never to main) and the PR opened over REST through
  * `fetch`. A revert that does not apply cleanly is aborted and refused with its conflicting paths.
- * Proven stale proofs must be replaced before the branch is pushed. Inconclusive proofs retain their criteria.
+ * An available grader requires a surviving proof candidate before the branch is pushed. Inconclusive proofs retain their criteria.
  */
 export async function openMainRepairRevertPr(
   owner: string,
@@ -42775,7 +42775,7 @@ export async function openMainRepairRevertPr(
     const evidence = { testFiles, ...(revertDiff === undefined ? {} : { revertDiff }) };
     const { criteria, stale } = await selectRevertProofs(revertProofGroups(request, evidence), grade);
     const staleProofEvidence = stale.length > 0 ? { stale_proofs: stale } : {};
-    if (criteria.length === 0 && stale.length > 0) {
+    if (criteria.length === 0 && grade !== undefined) {
       const reason = "no-discriminating-proof";
       log("main-repair.revert_refused", { branch, offending_sha: request.offendingSha, reason, ...staleProofEvidence });
       return { refused: reason };

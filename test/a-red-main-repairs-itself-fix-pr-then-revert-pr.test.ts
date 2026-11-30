@@ -377,7 +377,7 @@ test("the revert grader reads the real executor's stale exit", async (t) => {
 });
 
 test("W1-T15040 criterion 2: a stale revert proof reaches MAIN-HEALTH without pushing a branch or opening a PR", async () => {
-  const git = gitFixture({ addOnly: true });
+  const git = gitFixture({ addition: "file" });
   try {
     const ledgerPath = join(git.root, "ledger.ndjson");
     const w = world();
@@ -411,7 +411,7 @@ test("W1-T15040 criterion 2: a stale revert proof reaches MAIN-HEALTH without pu
 });
 
 test("W1-T15040 criterion 2: an unreadable merge base leaves revert proofs ungraded and the PR can open", async () => {
-  const git = gitFixture({ addOnly: true });
+  const git = gitFixture({ addition: "file" });
   try {
     const request = revertRequest(git.offending);
     const testFiles = ["test/repair.test.ts", "test/recovery.test.ts"];
@@ -425,6 +425,25 @@ test("W1-T15040 criterion 2: an unreadable merge base leaves revert proofs ungra
     ]);
   } finally {
     git.cleanup();
+  }
+});
+
+test("W1-T15040 criterion 2: a pure addition with no proof candidates refuses instead of publishing the fallback", async (t) => {
+  for (const addition of ["file", "line"] as const) {
+    await t.test(addition, async () => {
+      const git = gitFixture({ addition });
+      try {
+        const outcome = await git.revert(revertRequest(git.offending), [], () => async (proof) => {
+          assert.fail(`there is no candidate to grade, but received ${proof}`);
+        });
+        assert.deepEqual(outcome, { refused: "no-discriminating-proof" });
+        assert.deepEqual(git.originBranches(), ["main"]);
+        assert.equal(git.prs.length, 0);
+        assert.equal(rowsOf(join(git.root, "ledger.ndjson"), "main-repair.revert_refused")[0]?.reason, "no-discriminating-proof");
+      } finally {
+        git.cleanup();
+      }
+    });
   }
 });
 
@@ -688,7 +707,7 @@ function revertRequest(offendingSha: string): MainRepairRevertRequest {
 }
 
 /** A real origin + clone: a green commit, the offending merge, and (for a conflict) a later edit. */
-function gitFixture(opts: { conflict?: boolean; addOnly?: boolean } = {}) {
+function gitFixture(opts: { conflict?: boolean; addition?: "file" | "line" } = {}) {
   const root = tmpRoot();
   const originFixture = gitRepo({ bare: true, kind: "t6403-origin" });
   const origin = originFixture.dir;
@@ -709,7 +728,8 @@ function gitFixture(opts: { conflict?: boolean; addOnly?: boolean } = {}) {
   writeFileSync(join(repoDir, "census.txt"), "recorded 33/53\n");
   run(repoDir, "add", ".");
   run(repoDir, "commit", "--quiet", "-m", "green");
-  if (opts.addOnly) writeFileSync(join(repoDir, "added.txt"), "introduced by #10092\n");
+  if (opts.addition === "file") writeFileSync(join(repoDir, "added.txt"), "introduced by #10092\n");
+  else if (opts.addition === "line") writeFileSync(join(repoDir, "census.txt"), "recorded 33/53\nintroduced by #10092\n");
   else writeFileSync(join(repoDir, "census.txt"), "recorded 32/52 by #10092\n");
   run(repoDir, "add", ".");
   run(repoDir, "commit", "--quiet", "-am", "test(review): witness timer progress (#10092)");
