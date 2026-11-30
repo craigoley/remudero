@@ -19441,7 +19441,27 @@ export function withheldEvaluatorsForInput(
         isWorkerProviderId((entry as { provider?: unknown }).provider)).map((entry) => entry.provider))]
     : [];
   return { attempts, eligible: eligible.length > 0 ? eligible : undefined,
-    exclusionUnhonoured: latestReviewer?.exclusion_unhonoured !== undefined && latestReviewer.exclusion_unhonoured !== null };
+    exclusionUnhonoured: latestReviewer?.exclusion_unhonoured !== undefined && latestReviewer.exclusion_unhonoured !== null &&
+      !stickyDispatchedLatest(pr.headSha, rows, lines) };
+}
+
+/** W1-T15447 — whether the sweep's sticky-reviewer exclusion, not this ladder's, dispatched the latest withheld attempt: a
+ *  `review.sweep.sticky_reviewer` row with an exclusion for this head sits after the previous attempt and before the
+ *  latest one. A sticky exclusion that found its provider ineligible says nothing about which evaluators are left. */
+function stickyDispatchedLatest(
+  headSha: string, attempts: ReadonlyArray<Record<string, unknown>>, lines: ReadonlyArray<Record<string, unknown>>,
+): boolean {
+  const latest = attempts.at(-1);
+  if (latest === undefined) return false;
+  const latestAt = lines.indexOf(latest);
+  const previousAt = attempts.length > 1 ? lines.indexOf(attempts.at(-2)!) : -1;
+  for (let i = latestAt - 1; i > previousAt; i--) {
+    const row = lines[i]!;
+    if (row.step === STICKY_REVIEWER_STEP && row.head_sha === headSha) {
+      return Array.isArray(row.exclude_providers) && row.exclude_providers.length > 0;
+    }
+  }
+  return false;
 }
 
 /** W1-T13945 — where a repeated withheld verdict at this input stands. One attempt is rung 1 (undefined here: re-admitted
@@ -31792,14 +31812,14 @@ async function runSweepPinned(
       const withheldLadder = reviewWithheldLadder(pr, ledgerLines);
       const excludedProviders = [...new Set([...(reviewerUnavailableProvidersForReadmission(pr, ledgerLines) ?? []),
         ...(withheldLadder?.rung === 2 ? withheldLadder.excludeProviders : [])])];
-      // W1-T15447: with no exclusion of its own, the review keeps the provider that judged this PR's newest judged head.
+      // W1-T15447: with no exclusion of its own, the review keeps the provider that judged this PR's newest earlier head.
       if (excludedProviders.length === 0) {
         const sticky = stickyReviewerExclusion(pr, ledgerLines);
         excludedProviders.push(...(sticky.excludeProviders ?? []));
         const stickyLine = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: STICKY_REVIEWER_STEP, pr_number: pr.prNumber,
           head_sha: pr.headSha, provider: sticky.provider ?? null, judged_head_sha: sticky.judgedHeadSha ?? null,
           exclude_providers: sticky.excludeProviders ?? [], reason: sticky.reason };
-        log(STICKY_REVIEWER_STEP, stickyLine);
+        // Written once, here: the production `log` appends to the ledger too (W1-T15447 C4).
         if (!deps.dryRun) appendLine(deps.ledgerPath, stickyLine);
       }
       const dispatchPr: ReviewDispatchPr = excludedProviders.length ? { ...pr, excludeProviders: excludedProviders } : pr;
