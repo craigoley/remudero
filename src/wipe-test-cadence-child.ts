@@ -14,7 +14,9 @@ export function runWipeTestCadenceChild(opts: {
   input: WipeTestCadenceChildInput;
   attempt: number;
   env?: NodeJS.ProcessEnv;
-  build?: typeof buildWipeTestCadenceDaemonHooks;
+  /** A test's stand-ins for the hooks' seams (the arms, the merged-state read, the policy); the child's own config,
+   *  run id, attempt and fire clock always win over them. */
+  hooks?: Partial<NonNullable<Parameters<typeof buildWipeTestCadenceDaemonHooks>[0]>>;
 }): Promise<number> {
   return cadenceChildMain(opts.statePath, opts.runId, async () => {
     const env = opts.env ?? process.env;
@@ -34,8 +36,8 @@ export function runWipeTestCadenceChild(opts: {
       }
       const { decision, firedAt } = opts.input;
       const clock = fixedClock(Date.parse(firedAt));
-      return await (opts.build ?? buildWipeTestCadenceDaemonHooks)({
-        config, childRunId: opts.runId, recovering: opts.attempt > 1, now: clock.date,
+      return await buildWipeTestCadenceDaemonHooks({
+        ...opts.hooks, config, childRunId: opts.runId, recovering: opts.attempt > 1, now: clock.date,
       }).runWipeTestCadence(decision);
     } finally {
       uninstall?.();

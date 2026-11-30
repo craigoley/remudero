@@ -14,13 +14,18 @@ import {
   MEASUREMENT_CADENCE_CHILD_CONFIG_ENV,
   measurementCadenceChildAlive,
   measurementCadenceChildLogPath,
+  recordWipeTestCadenceFire,
   wipeTestCadenceChildRunner,
+  wipeTestCadenceMarkerPath,
   type WipeTestCadenceChildInput,
 } from "#src/lib/measurement-cadence.js";
 import { loadPlan } from "#src/lib/plan.js";
+import type { Policy } from "#src/lib/policy.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { runWipeTestPair } from "#src/lib/wipe-test.js";
 import { runWipeTestCadenceChild } from "#src/wipe-test-cadence-child.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -57,6 +62,7 @@ async function boot(
   const rows: (Record<string, unknown> & { step: string; tick: number })[] = [];
   let tick = 0;
   await runDaemon(loadPlan(planPath), {
+    ...hostIndependentDaemonDeps(),
     refreshMerged: () => () => true,
     runOne: async () => { assert.fail("no dispatch is due"); },
     checkStop: () => ++tick > ticks ? "test tick limit" : undefined,
@@ -142,16 +148,22 @@ test("W1-T15200 criterion 3: the child kills a hung sandbox fetch at its own lea
   const bin = join(root, "bin");
   const fetchPid = join(root, "fetch.pid");
   mkdirSync(bin);
+  // The fetch forks a transport-helper stand-in that inherits git's stdout and stderr, as git-remote-https does, and
+  // then waits on it: killing the git process alone leaves the helper holding the pipes and the fetch never settles.
   writeFileSync(join(bin, "git"), [
     "#!/bin/sh",
     "for arg do",
     '  if [ "$arg" = fetch ]; then',
-    '    echo "$$" > "$RMD_WIPE_FIXTURE_PID"',
-    '    exec "$RMD_WIPE_FIXTURE_NODE" -e \'setInterval(() => {}, 1_000)\'',
+    '    "$RMD_WIPE_FIXTURE_NODE" -e \'setInterval(() => {}, 1_000)\' &',
+    '    echo "$$ $!" > "$RMD_WIPE_FIXTURE_PID"',
+    "    wait",
+    "    exit 0",
     "  fi",
     "done",
     'exec "$RMD_WIPE_FIXTURE_GIT" "$@"',
   ].join("\n") + "\n", { mode: 0o755 });
+  const fetchPids = (): number[] =>
+    existsSync(fetchPid) ? readFileSync(fetchPid, "utf8").trim().split(/\s+/).map(Number).filter((pid) => pid > 0) : [];
 
   let subprocess: ChildProcess | undefined;
   const runner = wipeTestCadenceChildRunner({
@@ -188,7 +200,10 @@ test("W1-T15200 criterion 3: the child kills a hung sandbox fetch at its own lea
     ]);
     assert.equal(result?.status, "refused");
     assert.equal(result.reason, "wipe-test sandbox fetch exceeded its 750 ms bound (observed_passes, 5 samples)");
-    assert.equal(measurementCadenceChildAlive(Number(readFileSync(fetchPid, "utf8"))), false);
+    const [gitPid, helperPid] = fetchPids();
+    assert.ok(gitPid && helperPid, "the stub recorded the git process and the helper it forked");
+    assert.equal(await stops(gitPid), true, "the git process was stopped at the bound");
+    assert.equal(await stops(helperPid), true, "the forked helper holding the pipes was stopped with it");
     assert.equal(readLedgerLines(ledgerPath).filter((row) => row.fetch_elapsed_ms).length, observations.length);
     assert.equal(readLedgerLines(ledgerPath).some((row) => row.step === "wipetest.pair"), false);
     assert.deepEqual(await exited, [0, null]);
@@ -197,10 +212,78 @@ test("W1-T15200 criterion 3: the child kills a hung sandbox fetch at its own lea
       subprocess.kill("SIGKILL");
       await exited;
     }
-    if (existsSync(fetchPid)) {
-      const pid = Number(readFileSync(fetchPid, "utf8"));
-      if (measurementCadenceChildAlive(pid)) process.kill(pid, "SIGKILL");
-    }
+    for (const pid of fetchPids()) if (running(pid)) process.kill(pid, "SIGKILL");
   }
+});
+
+/** Whether `pid` still runs. A killed process its reaper has not collected yet is a zombie (state Z in /proc), which
+ *  a signal probe still finds: it has stopped. Without /proc the probe is the answer. */
+function running(pid: number): boolean {
+  if (!measurementCadenceChildAlive(pid)) return false;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const state = stat.slice(stat.lastIndexOf(")") + 2).charAt(0);
+    return state !== "Z" && state !== "X";
+  } catch (error) {
+    // ENOENT: no /proc entry (no procfs, or the process was just reaped): probe once more; anything else reads alive.
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? measurementCadenceChildAlive(pid) : true;
+  }
+}
+
+/** Waits briefly for a SIGKILLed `pid` to stop: delivery to a group is not synchronous with the kill call. */
+async function stops(pid: number): Promise<boolean> {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (!running(pid)) return true;
+    await delay(50);
+  }
+  return false;
+}
+
+test("W1-T15200 criterion 4: the child writes the same pair row and cadence marker for the same arms", async (t) => {
+  const legacy = fixture(t);
+  const child = fixture(t);
+  sandbox(t, legacy.root);
+  sandbox(t, child.root);
+  const now = () => new Date(INPUT.firedAt);
+  t.mock.timers.enable({ apis: ["Date"], now: now() });
+  const { subject, factor, seq } = INPUT.decision;
+  const armRunner = (): Parameters<typeof runWipeTestPair>[2]["runTaskFn"] => {
+    let arm = 0;
+    return async (taskId, options) => ({
+      taskId, runId: `ARM-${++arm}`, costUsd: options.maskRecon ? 2 : 5, verdict: "merged", merged: true,
+    });
+  };
+
+  // origin/main's in-process run: the rung recorded the fire, then the pair ran in the daemon with a sync sandbox git.
+  recordWipeTestCadenceFire(legacy.root, now());
+  assert.equal((await runWipeTestPair(subject, factor, {
+    config: legacy.config, repoRoot: REPO_ROOT, owner: "test", selfRepo: "remudero", now, pairIndex: seq - 1,
+    resolveMergedState: () => ({ merged: false }), runTaskFn: armRunner(), execFileSyncFn: execFileSync,
+  })).status, "measured");
+
+  const run = (attempt: number) => runWipeTestCadenceChild({
+    statePath: child.statePath, runId: "WIPE-CHILD", input: INPUT, attempt,
+    env: { [MEASUREMENT_CADENCE_CHILD_CONFIG_ENV]: JSON.stringify(child.config) },
+    hooks: {
+      runTaskFn: armRunner(), resolveMergedState: () => ({ merged: false }),
+      policy: { values: { wipeTestCadence: { minIntervalMinutes: 2 } } } as Policy,
+    },
+  });
+  assert.equal(await run(1), 0);
+  const ledger = (config: Config) => readLedgerLines(ledgerPathFor(config));
+  const pair = (config: Config) => ledger(config).find((row) => row.step === "wipetest.pair");
+  assert.ok(pair(legacy.config));
+  assert.deepEqual(pair(child.config), pair(legacy.config));
+  assert.equal(readFileSync(wipeTestCadenceMarkerPath(child.root), "utf8"), readFileSync(wipeTestCadenceMarkerPath(legacy.root), "utf8"));
+  const fetch = ledger(child.config).find((row) => row.outcome === "fetch_settled");
+  assert.equal(fetch?.run_id, "WIPE-CHILD");
+  assert.equal(fetch?.bound_ms, 120_000);
+  assert.equal(fetch?.bound_basis, "no_history_fallback");
+  assert.equal(fetch?.bound_samples, 0);
+  assert.ok(Number(fetch?.fetch_elapsed_ms) > 0);
+
+  // A restarted child (attempt 2) re-runs the same fire and does not record it twice.
+  assert.equal(await run(2), 0);
+  assert.equal(readFileSync(wipeTestCadenceMarkerPath(child.root), "utf8"), readFileSync(wipeTestCadenceMarkerPath(legacy.root), "utf8"));
 });
 

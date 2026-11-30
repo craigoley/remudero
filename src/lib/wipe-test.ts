@@ -698,7 +698,7 @@ async function prepareWipeTestSandbox(
   }
 
   const timeout = sandboxGitBound?.boundMs;
-  const options = { timeout, configReadTimeoutMs: timeout, killSignal: "SIGKILL" as const };
+  const options = { timeout, configReadTimeoutMs: timeout, killSignal: "SIGKILL" as const, processGroup: timeout !== undefined };
   let operation = "fetch";
   try {
     if (execFileSyncFn) {
