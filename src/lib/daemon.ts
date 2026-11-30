@@ -100,6 +100,7 @@ import {
   canExpeditePastWip,
   checkExpeditedStart,
   declaredExpediteReason,
+  expediteReason,
   logExpeditePastWip,
   logExpeditePastWipSettled,
   wipOnlyHold,
@@ -6293,6 +6294,7 @@ export async function runDaemon(
   /** W1-T13681: why ops dispatch is held this iteration (the hold's own outcome label), or undefined while it is not. */
   const opsDispatchHoldReason = (): string | undefined => deps.readOpsTaskDispatch === undefined ? "ops_dispatch_unwired"
     : lastOpsDispatchHold === undefined ? undefined : String((JSON.parse(lastOpsDispatchHold) as unknown[])[0]);
+  const fitsOpsPendingWait = (task: Task): boolean => resumableHandoffs.has(task.id) || expediteReason(task) !== undefined;
   const waitForOpsDispatch = (hold: typeof opsPendingHold): boolean => {
     const { boundMs, basis, samples } = opsPendingBound;
     if (!hold || boundMs === 0 || hold.reported === "expired") return false;
@@ -9773,7 +9775,11 @@ export async function runDaemon(
       }
     }
     const opsPendingWait = waitForOpsDispatch(opsPendingHold);
-    if (opsPendingWait) dispatchSet = dispatchSet.filter(task => resumableHandoffs.has(task.id));
+    if (opsPendingWait) {
+      dispatchSet = dispatchSet.filter(fitsOpsPendingWait);
+      // The no-start detector counts ordinary demand, which this tick deliberately holds.
+      if (noStart) noStart.tick = undefined;
+    }
     tickTiming.write();
     logTickPhases();
     // Keep the selector's output distinct from adopted children, which are re-added to `dispatchSet`
@@ -10405,7 +10411,7 @@ export async function runDaemon(
           for (const d of fits.serialized) if (poolIds.has(d.task)) log("dispatch.serialized", serializedLedgerPayload(d));
           const waitingForOps = waitForOpsDispatch(refillOpsPendingHold);
           const candidates = fits.dispatch.filter((t) => !inFlightTasks.has(t) && !refillProposals.has(t) &&
-            (!waitingForOps || resumableHandoffs.has(t.id)));
+            (!waitingForOps || fitsOpsPendingWait(t)));
           if (waitingForOps && candidates.length === 0) reason = "source_pending";
           offered = candidates.length > 0;
           if (restartDecided && !refillClosed) {

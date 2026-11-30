@@ -4,6 +4,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { runDaemon, type DaemonDeps, type OpsTaskDispatchRead } from "#src/lib/daemon.js";
 import { createSweepWakeSignal } from "#src/lib/github-event-wake.js";
 import type { Plan, Task } from "#src/lib/plan.js";
+import { checkQueueGovernor, DEFAULT_SWEEP_POLICY } from "#src/lib/sweep.js";
 import { assertLintClean } from "#src/lib/task-linter.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
@@ -17,6 +18,7 @@ const PUBLIC = "W1-T9001";
 const RESUME = "W1-T9002";
 const OTHER_RESUME = "W1-T9003";
 const OPS = "W1-T9004";
+const EXPEDITE = "W1-T9006";
 
 function catalog(...entries: [id: string, priority: number][]): Plan {
   const tasks = entries.map(([id, priority]): Task => ({
@@ -59,7 +61,9 @@ interface Scenario {
   onSleep?: (elapsedMs: number) => void;
   onLog?: (step: string) => void;
   onStarvation?: () => void;
-  wakeDeps?: Pick<DaemonDeps, "sleep" | "sleepUntilSweepWake" | "acknowledgeSweepWake" | "sweep" | "sweepLight" | "checkStop">;
+  expedite?: { after?: string };
+  deps?: Partial<Pick<DaemonDeps, "sleep" | "sleepUntilSweepWake" | "acknowledgeSweepWake" | "sweep" | "sweepLight" |
+    "checkStop" | "checkQueueGovernor" | "readExpeditePastWipHistory" | "openPrCount" | "onNoTaskStarted">>;
 }
 
 async function dispatch(scenario: Scenario = {}) {
@@ -72,6 +76,13 @@ async function dispatch(scenario: Scenario = {}) {
   let elapsedMs = 0;
   let sleeps = 0;
   const plan = catalog([PUBLIC, 3], ...resume.map((id): [string, number] => [id, 4]));
+  if (scenario.expedite) {
+    const expedite = catalog([EXPEDITE, 10]).tasks[0]!;
+    expedite.expedite = "operator request";
+    if (scenario.expedite.after) expedite.depends_on = [scenario.expedite.after];
+    plan.tasks.push(expedite);
+    plan.byId.set(expedite.id, expedite);
+  }
   if (scenario.unmetDeps) {
     const blocked = catalog(["W1-T9005", 5]).tasks[0]!;
     blocked.depends_on = ["W1-T9999"];
@@ -96,7 +107,7 @@ async function dispatch(scenario: Scenario = {}) {
       merged.add(id);
       return { taskId: id, runId: id, merged: true, costUsd: 0, verdict: "merged" };
     },
-    ...scenario.wakeDeps,
+    ...scenario.deps,
   }, { laneCount: scenario.laneCount ?? 1, max: scenario.max ?? 1 });
   return { starts, waits: rows.filter(row => row.step === WAIT).map(row => row.fields), rows, starvationCalls };
 }
@@ -159,6 +170,86 @@ test("W1-T15197 criterion 5: other holds, dispatch off, a resumable handoff and 
   assert.deepEqual(result.waits, [waited]);
 });
 
+const wipHold = checkQueueGovernor(3, { ...DEFAULT_SWEEP_POLICY, wipLimit: 3 });
+const emptyExpediteHistory = async () => [];
+
+test("an expedite admitted past the WIP hold still starts while the catalog is pending", async () => {
+  const scenario: Scenario = {
+    expedite: {}, laneCount: 2, idleTicks: 1,
+    deps: {
+      checkQueueGovernor: () => wipHold,
+      openPrCount: () => 3,
+      readExpeditePastWipHistory: emptyExpediteHistory,
+    },
+  };
+  for (const ops of [() => OFF, () => PENDING]) {
+    const result = await dispatch({ ...scenario, ops });
+    assert.deepEqual(result.starts, [{ id: EXPEDITE, elapsedMs: 0 }]);
+    assert.deepEqual(result.rows.filter(row => row.step === "dispatch.expedite_past_wip").map(row => row.fields.task_id),
+      [EXPEDITE]);
+  }
+});
+
+test("a refill admits an expedite past the WIP hold while the catalog is pending", { timeout: 5_000 }, async () => {
+  let releaseSibling!: () => void;
+  const sibling = new Promise<void>(resolve => { releaseSibling = resolve; });
+  let finished = false;
+  let released = false;
+  let expeditedDuringSibling = false;
+  const release = () => { released = true; releaseSibling(); };
+  try {
+    const result = await dispatch({
+      resume: [RESUME, OTHER_RESUME], expedite: { after: RESUME }, laneCount: 2, max: 3, idleTicks: 1,
+      deps: {
+        checkQueueGovernor: () => finished ? wipHold : undefined,
+        openPrCount: () => finished ? 3 : 0,
+        readExpeditePastWipHistory: emptyExpediteHistory,
+      },
+      onStart: async id => {
+        if (id === RESUME) finished = true;
+        if (id === OTHER_RESUME) await sibling;
+        if (id === EXPEDITE) {
+          expeditedDuringSibling = !released;
+          release();
+        }
+      },
+      onLog: step => {
+        if (step === "dispatch.lane_parked" || step === "dispatch.lane_refill_held") release();
+      },
+    });
+    assert.equal(expeditedDuringSibling, true);
+    assert.deepEqual(result.starts.map(start => start.id), [RESUME, OTHER_RESUME, EXPEDITE]);
+    assert.deepEqual(result.rows.filter(row => row.step === "dispatch.expedite_past_wip").map(row => row.fields.task_id),
+      [EXPEDITE]);
+  } finally {
+    release();
+  }
+});
+
+test("the no-start detector does not page during a learned pending-source hold", async () => {
+  const recentStarts = Array.from({ length: 9 }, (_, index) => {
+    const identity = {
+      ts: new Date(BOOT - (9 - index) * 60_000).toISOString(),
+      run_id: `earlier-${index}`,
+      task_id: `earlier-task-${index}`,
+    };
+    return [
+      JSON.stringify({ ...identity, step: "run.start" }),
+      JSON.stringify({ ...identity, step: "dispatch.claim", outcome: "created", proceed: true }),
+    ];
+  }).flat();
+  let pages = 0;
+  const result = await dispatch({
+    advanceMs: 60_000,
+    history: [...recentStarts, holdRow(HELD, -180_000, "earlier-boot"), holdRow(CLEARED, -120_000, "earlier-boot")],
+    deps: { onNoTaskStarted: () => { pages++; } },
+  });
+  assert.deepEqual(result.starts, [{ id: PUBLIC, elapsedMs: 180_000 }]);
+  assert.deepEqual(result.waits.map(row => [row.outcome, row.bound_ms, row.elapsed_ms]),
+    [["wait", 180_000, 0], ["expired", 180_000, 180_000]]);
+  assert.equal(pages, 0);
+});
+
 test("a lane freed by a completed handoff still waits for the pending ops source", async () => {
   let release!: () => void;
   const sibling = new Promise<void>(resolve => { release = resolve; });
@@ -216,7 +307,7 @@ test("a parked pending-source refill leaves successive GitHub wakes for the disp
     const result = await dispatch({
       resume: [RESUME, OTHER_RESUME], laneCount: 2, max: 3,
       onStart: async id => { if (id === OTHER_RESUME) await sibling; },
-      wakeDeps: {
+      deps: {
         sleep: () => nextTurn(),
         sleepUntilSweepWake: wake.sleep,
         acknowledgeSweepWake: wake.acknowledge,
