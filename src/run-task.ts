@@ -29632,7 +29632,9 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       const judge = issueRevalidationRunTaskPorts({ owner, repo, repoRoot, stateDir, log });
       // W1-T14882: the plan case's ops source; its sealed landing records each redesign record's own outcome.
       const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log, landTaskFiles: redesignOpsLandTaskFiles(log, undefined, { codeRoot: repoRoot }) });
-      const pass = gardenPass(redesignGardenSpec(redesignDeps, { judgeText: (prompt) => judge.judgeText(prompt, 0) }, ops), redesignDeps);
+      // W1-T15406: a split's children take ids reserved against the ops landing's branch.
+      const pass = gardenPass(redesignGardenSpec(redesignDeps, { judgeText: (prompt) => judge.judgeText(prompt, 0),
+        mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions) }, ops), redesignDeps);
       return withDue(async () => { await pass(); await ops.settled(); }, pass.due!);
     }
     case "queue-judge": {

@@ -1,0 +1,133 @@
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+
+import { fixedClock } from "#src/lib/clock.js";
+import { runGardenAsync, type GardenerDeps } from "#src/lib/gardener.js";
+import type { PlanOpsRead } from "#src/lib/plan-gardener.js";
+import { parseTasksFromYaml } from "#src/lib/plan.js";
+import { applyRedesignSplit, redesignGardenSpec, redesignSplitRefusal, type RedesignSources, type RedesignSplit } from "#src/lib/redesign-gardener.js";
+import { parseWhitelistedProof } from "#src/lib/review.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+
+const OPS_ID = "W1-T101";
+const OPS_SHARD = "plan/tasks.d/W1-T101-three-parts.yaml";
+const PIN = "a".repeat(40);
+const BRANCH = "rmd/task-files-ops";
+const clock = fixedClock(Date.parse("2026-11-30T12:00:00Z"));
+const answer = (value: object) => `REDESIGN: ${JSON.stringify(value)}`;
+
+/** Three criteria, one a guard with a wrapped claim, so the copy must keep every byte of each item. */
+function record(id = OPS_ID): string {
+  return [
+    `- id: ${id}`, "  title: build three parts", "  repo: remudero", "  type: implement",
+    "  verify: auto", "  risk: high # span", "  band_meaning: span", "  depends_on: []", "  priority: 2",
+    "  origin: \"operator-session#example\"",
+    `  # refusal-amendment (${id}, run run-example, 2026-11-30T08:00:00.000Z): the worker refused criterion 2`,
+    `  #   worker evidence: ${id} is three concerns.`,
+    "  files:", "    - src/a.ts", "    - src/b.ts", "    - src/c.ts",
+    "  status: queued", "  attempts: 3",
+    "  acceptance:",
+    "    - claim: \"part a works\"", "      proof: \"grep: export const a in src/a.ts\"",
+    "    - claim: >-", "        part b works,", "        across two lines", "      proof: \"grep: export const b in src/b.ts\"",
+    "    - claim: \"invariant:c-holds — part c holds\"", "      kind: guard", "      proof: \"grep: export const c in src/c.ts\"",
+    "  design: |", "    One design paragraph the children keep.", "",
+  ].join("\n");
+}
+
+const goodSplit: RedesignSplit = { reason: "three separable parts", children: [
+  { criteria: [1, 3], files: ["src/a.ts", "src/c.ts"], amendment: "Build a and c." },
+  { criteria: [2], files: ["src/b.ts"], amendment: "Build b." },
+] };
+
+function opsRead(text = record()): Extract<PlanOpsRead, { outcome: "ok" }> {
+  return { outcome: "ok", pin: PIN, tasks: parseTasksFromYaml(text, OPS_SHARD), shards: new Map([[OPS_ID, OPS_SHARD]]), sources: new Map([[OPS_SHARD, text]]) };
+}
+
+function fixture(t: TestContext, response: string, mint?: (branch: string) => string) {
+  const { dir: root } = gitRepo({ scope: t, kind: "redesign-split" });
+  for (const dir of ["plan/tasks.d", "src", "state"]) mkdirSync(join(root, dir), { recursive: true });
+  writeFileSync(join(root, "plan/tasks.yaml"), "[]\n");
+  for (const f of ["a", "b", "c"]) writeFileSync(join(root, `src/${f}.ts`), `export const ${f} = 1;\n`);
+  const rows: Array<Record<string, unknown>> = [];
+  const deps: GardenerDeps = {
+    repoRoot: root, stateDir: join(root, "state"), clock, seed: 1,
+    log: (step, data) => { rows.push({ ...data, step, ts: clock.iso() }); },
+    mergedPlanLint: () => undefined,
+    openWorkspace: () => ({ root, land: () => "https://example.test/pull/100", dispose: () => {} }),
+  };
+  const overrides: Partial<RedesignSources> = {
+    judgeText: async () => response,
+    ledger: (steps, since) => rows.filter((r) => steps.includes(String(r.step)) && String(r.ts) >= since),
+    ...(mint ? { mintTaskId: mint } : {}),
+  };
+  const landed: Array<{ relPath: string; content: string; proof: string; newFile?: true }> = [];
+  const seam = { read: async () => opsRead(), land: (inputs: readonly { relPath: string; content: string; proof: string; newFile?: true }[]) => { landed.push(...inputs); },
+    landingBranch: () => BRANCH };
+  return { root, deps, overrides, rows, landed, seam };
+}
+
+test("W1-T15406 criterion 1: a split answer lands the withdrawn parent and children whose criteria together are the parent's verbatim", async (t) => {
+  const branches: string[] = [];
+  let next = 15500;
+  const w = fixture(t, answer({ verdict: "split", ...goodSplit }), (branch) => { branches.push(branch); return `W1-T${next++}`; });
+  await runGardenAsync(redesignGardenSpec(w.deps, w.overrides, w.seam), w.deps);
+  assert.deepEqual(branches, [BRANCH, BRANCH], "each child id is reserved against the ops landing's branch");
+  assert.deepEqual(w.landed.map((i) => i.relPath), [OPS_SHARD, "plan/tasks.d/W1-T15500-split-of-w1-t101.yaml", "plan/tasks.d/W1-T15501-split-of-w1-t101.yaml"]);
+  assert.deepEqual(w.landed.map((i) => i.newFile === true), [false, true, true]);
+  const [parent] = parseTasksFromYaml(w.landed[0]!.content, OPS_SHARD);
+  assert.equal(parent!.status, "blocked");
+  assert.equal(parent!.retirement, "withdrawn");
+  assert.match(w.landed[0]!.content, /split into W1-T15500, W1-T15501/);
+  const original = parseTasksFromYaml(record(), OPS_SHARD)[0]!;
+  const children = w.landed.slice(1).map((i) => parseTasksFromYaml(i.content, i.relPath)[0]!);
+  assert.deepEqual([children[0]!.acceptance![0], children[1]!.acceptance![0], children[0]!.acceptance![1]], original.acceptance);
+  for (const c of children) {
+    assert.equal(c.status, "queued");
+    assert.equal(c.attempts, 0);
+    assert.equal(c.risk, original.risk);
+    assert.equal(c.design, original.design);
+    assert.ok(c.files!.every((f) => original.files!.includes(f)));
+    assert.match(c.amendment!, /split of W1-T101/);
+  }
+  assert.deepEqual(children.map((c) => c.files), [["src/a.ts", "src/c.ts"], ["src/b.ts"]]);
+  assert.ok(!/refusal-amendment/.test(w.landed[1]!.content), "the parent's pointers stay with the parent");
+  for (const input of w.landed) assert.equal(parseWhitelistedProof(input.proof)?.kind, "grep");
+  assert.ok(!w.rows.some((r) => r.step === "redesign.judged" && r.outcome === "refused"));
+});
+
+test("W1-T15406 criterion 2: a split is refused when a claim is dropped or duplicated, a file is added, a child is alone, the record is public or no id can be reserved", async (t) => {
+  const task = parseTasksFromYaml(record(), OPS_SHARD)[0]!;
+  const refuse = (split: RedesignSplit, ops = true) => redesignSplitRefusal(task, split, ops);
+  assert.match(refuse({ ...goodSplit, children: [goodSplit.children[0]!, { ...goodSplit.children[1]!, criteria: [] }] }) ?? "", /carries no criterion/);
+  assert.match(refuse({ ...goodSplit, children: [{ ...goodSplit.children[0]!, criteria: [1] }, goodSplit.children[1]!] }) ?? "", /criterion 3 is in no child/);
+  assert.match(refuse({ ...goodSplit, children: [goodSplit.children[0]!, { ...goodSplit.children[1]!, criteria: [2, 3] }] }) ?? "", /criterion 3 is in child 1 and child 2/);
+  assert.match(refuse({ ...goodSplit, children: [goodSplit.children[0]!, { ...goodSplit.children[1]!, files: ["src/b.ts", "src/new.ts"] }] }) ?? "", /declares src\/new\.ts/);
+  assert.match(refuse({ ...goodSplit, children: [{ criteria: [1, 2, 3], files: ["src/a.ts"], amendment: "all" }] }) ?? "", /two or more children/);
+  assert.match(refuse({ ...goodSplit, children: [goodSplit.children[0]!, { ...goodSplit.children[1]!, criteria: [4] }] }) ?? "", /criterion 4, which the task does not have/);
+  assert.match(refuse(goodSplit, false) ?? "", /only an ops record splits/);
+  assert.equal(refuse(goodSplit), undefined);
+  // Through the pass: no minter refuses and lands nothing; a public record is refused at judgement.
+  const w = fixture(t, answer({ verdict: "split", ...goodSplit }));
+  await runGardenAsync(redesignGardenSpec(w.deps, w.overrides, w.seam), w.deps);
+  assert.deepEqual(w.landed, []);
+  assert.ok(w.rows.some((r) => r.step === "redesign.judged" && r.outcome === "refused" && r.reason === "no task-id minter for the ops landing" && r.retryable === true));
+});
+
+test("W1-T15406 criterion 3: invariant:split-keeps-every-claim — every partition's children carry the parent's acceptance items byte for byte", () => {
+  const text = record();
+  const items = text.slice(text.indexOf("  acceptance:\n") + "  acceptance:\n".length, text.indexOf("  design: |"));
+  const partitions: number[][][] = [[[1], [2], [3]], [[1, 2], [3]], [[2], [1, 3]], [[3], [1, 2]], [[2, 3], [1]]];
+  for (const parts of partitions) {
+    const split: RedesignSplit = { reason: "r", children: parts.map((criteria) => ({ criteria, files: ["src/a.ts"], amendment: "x" })) };
+    const ids = parts.map((_, i) => `W1-T${900 + i}`);
+    const draft = applyRedesignSplit(text, OPS_SHARD, split, "0123456789abcdef", ids, "2026-11-30");
+    assert.ok(!("refused" in draft), JSON.stringify(draft));
+    const carried = draft.children.map((c) => c.text.slice(c.text.indexOf("  acceptance:\n") + "  acceptance:\n".length, c.text.indexOf("  amendment: |")));
+    const byIndex = new Map<number, string>();
+    const raw = items.split(/(?=^ {4}- )/m);
+    parts.forEach((criteria, i) => { const pieces = carried[i]!.split(/(?=^ {4}- )/m); [...criteria].sort().forEach((n, k) => byIndex.set(n, pieces[k]!)); });
+    assert.deepEqual([1, 2, 3].map((n) => byIndex.get(n)), raw, `${JSON.stringify(parts)} keeps every item's bytes`);
+  }
+});
