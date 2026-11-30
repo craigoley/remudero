@@ -5,7 +5,8 @@ import { test, type TestContext } from "node:test";
 
 import { fixedClock } from "#src/lib/clock.js";
 import { runGardenAsync, type GardenerDeps } from "#src/lib/gardener.js";
-import type { PlanOpsRead } from "#src/lib/plan-gardener.js";
+import { landingIdentity } from "#src/lib/feedback-landing.js";
+import { productionPlanGardenOps, type PlanOpsRead } from "#src/lib/plan-gardener.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
 import { applyRedesignSplit, redesignGardenSpec, redesignSplitRefusal, type RedesignSources, type RedesignSplit } from "#src/lib/redesign-gardener.js";
 import { parseWhitelistedProof } from "#src/lib/review.js";
@@ -113,6 +114,22 @@ test("W1-T15406 criterion 2: a split is refused when a claim is dropped or dupli
   await runGardenAsync(redesignGardenSpec(w.deps, w.overrides, w.seam), w.deps);
   assert.deepEqual(w.landed, []);
   assert.ok(w.rows.some((r) => r.step === "redesign.judged" && r.outcome === "refused" && r.reason === "no task-id minter for the ops landing" && r.retryable === true));
+  // A minter that cannot reserve refuses retryably and lands nothing.
+  const failing = fixture(t, answer({ verdict: "split", ...goodSplit }), () => { throw new Error("reservation contested"); });
+  await runGardenAsync(redesignGardenSpec(failing.deps, failing.overrides, failing.seam), failing.deps);
+  assert.deepEqual(failing.landed, []);
+  assert.ok(failing.rows.some((r) => r.step === "redesign.judged" && r.outcome === "refused"
+    && r.reason === "a child id could not be reserved: reservation contested" && r.retryable === true));
+});
+
+test("W1-T15406 criterion 2: the production ops seam names the ops landing's branch only when a plan destination is named", (t) => {
+  const { dir: root } = gitRepo({ scope: t, kind: "redesign-split-branch" });
+  const stateDir = join(root, "state");
+  mkdirSync(stateDir, { recursive: true });
+  const seam = () => productionPlanGardenOps({ repoRoot: root, stateDir, stateRoot: root, log: () => {} });
+  assert.equal(seam().landingBranch?.(), undefined, "no destination, no branch to reserve against");
+  writeFileSync(join(stateDir, "plan-destination.json"), JSON.stringify({ repository: "acme/ops", kinds: ["task"] }));
+  assert.equal(seam().landingBranch?.(), landingIdentity({ family: "task-files", targetRepository: { owner: "acme", repo: "ops" } }).branch);
 });
 
 test("W1-T15406 criterion 3: invariant:split-keeps-every-claim — every partition's children carry the parent's acceptance items byte for byte", () => {
