@@ -8,6 +8,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Config } from "#src/lib/config.js";
 import { runDaemon } from "#src/lib/daemon.js";
+import { heldTokenDeadlineMs, TOKEN_REFRESHED_STEP } from "#src/lib/github-app.js";
 import { ledgerPathFor } from "#src/lib/ledger-path.js";
 import {
   childWipeTestCadenceSpawn,
@@ -181,7 +182,7 @@ test("W1-T15200 criterion 3: the child kills a hung sandbox fetch at its own lea
       env: {
         ...process.env, PATH: [bin, process.env.PATH].join(delimiter),
         RMD_WIPE_FIXTURE_GIT: realGit, RMD_WIPE_FIXTURE_PID: fetchPid, RMD_WIPE_FIXTURE_NODE: process.execPath,
-        NODE_TEST_CONTEXT: undefined, NODE_V8_COVERAGE: "",
+        NODE_TEST_CONTEXT: undefined,
         GH_APP_ID: undefined, GH_APP_INSTALLATION_ID: undefined, GH_APP_PRIVATE_KEY_PATH: undefined,
       },
     }),
@@ -261,16 +262,39 @@ test("W1-T15200 criterion 4: the child writes the same pair row and cadence mark
     resolveMergedState: () => ({ merged: false }), runTaskFn: armRunner(), execFileSyncFn: execFileSync,
   })).status, "measured");
 
-  const run = (attempt: number) => runWipeTestCadenceChild({
-    statePath: child.statePath, runId: "WIPE-CHILD", input: INPUT, attempt,
-    env: { [MEASUREMENT_CADENCE_CHILD_CONFIG_ENV]: JSON.stringify(child.config) },
-    hooks: {
-      runTaskFn: armRunner(), resolveMergedState: () => ({ merged: false }),
-      policy: { values: { wipeTestCadence: { minIntervalMinutes: 2 } } } as Policy,
-    },
-  });
+  const token = "wipe-test-fixture-token";
+  const expiresAtMs = now().getTime() + 3_600_000;
+  const run = (attempt: number) => {
+    const runArm = armRunner();
+    return runWipeTestCadenceChild({
+      statePath: child.statePath, runId: "WIPE-CHILD", input: INPUT, attempt,
+      env: {
+        [MEASUREMENT_CADENCE_CHILD_CONFIG_ENV]: JSON.stringify(child.config),
+        GH_APP_ID: "1", GH_APP_INSTALLATION_ID: "2", GH_APP_PRIVATE_KEY_PATH: "/fixture.pem",
+      },
+      tokenRefresh: async ({ env, log }) => {
+        assert.ok(env);
+        env.GH_TOKEN = token;
+        log?.(TOKEN_REFRESHED_STEP, {});
+        return { ok: true, expiresAtMs };
+      },
+      hooks: {
+        runTaskFn: (...args) => {
+          assert.equal(heldTokenDeadlineMs(token), expiresAtMs, "the first mint completes before either arm");
+          return runArm(...args);
+        },
+        resolveMergedState: () => ({ merged: false }),
+        policy: { values: { wipeTestCadence: { minIntervalMinutes: 2 } } } as Policy,
+      },
+    });
+  };
   assert.equal(await run(1), 0);
+  assert.equal(heldTokenDeadlineMs(token), undefined, "the child stops refreshing after the pair");
   const ledger = (config: Config) => readLedgerLines(ledgerPathFor(config));
+  const refreshed = ledger(child.config).find((row) => row.step === TOKEN_REFRESHED_STEP);
+  assert.equal(refreshed?.run_id, "WIPE-CHILD");
+  assert.equal(refreshed?.task_id, "DAEMON");
+  assert.equal(refreshed?.lane, "wipe-test");
   const pair = (config: Config) => ledger(config).find((row) => row.step === "wipetest.pair");
   assert.ok(pair(legacy.config));
   assert.deepEqual(pair(child.config), pair(legacy.config));

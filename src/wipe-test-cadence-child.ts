@@ -14,6 +14,7 @@ export function runWipeTestCadenceChild(opts: {
   input: WipeTestCadenceChildInput;
   attempt: number;
   env?: NodeJS.ProcessEnv;
+  tokenRefresh?: Parameters<typeof startInstallationTokenRefresh>[0]["refresh"];
   /** A test's stand-ins for the hooks' seams (the arms, the merged-state read, the policy); the child's own config,
    *  run id, attempt and fire clock always win over them. */
   hooks?: Partial<NonNullable<Parameters<typeof buildWipeTestCadenceDaemonHooks>[0]>>;
@@ -23,7 +24,7 @@ export function runWipeTestCadenceChild(opts: {
     const config = namedMeasurementCadenceChildConfig(env) ?? loadConfig();
     const token = startInstallationTokenRefresh({
       env,
-      refresh: refreshReviewPublisherToken,
+      refresh: opts.tokenRefresh ?? refreshReviewPublisherToken,
       log: (step, extra) => appendLedger(ledgerPathFor(config), {
         run_id: opts.runId, task_id: "DAEMON", lane: "wipe-test", step, ...extra,
       }),
