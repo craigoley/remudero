@@ -1144,6 +1144,7 @@ const REVIEW_OUTCOME_CLASSIFIER = "src/lib/review-outcome-class.ts";
 const REVIEW_HELPERS = "src/lib/review.ts";
 const REVIEW_COMMAND = "src/cli/commands/review.ts";
 const REVIEW_RUN_TASK = "src/run-task.ts";
+const REQUIRED_SEMANTIC_POLICY = "src/lib/required-semantic-review.ts";
 
 function emitsReviewSignature(source: string, signature: readonly string[], kind: "literal" | "template" | "either" = "either"): boolean {
   // The policy uses literal reasons, named constants and a template for reviewer outcomes.
@@ -1194,20 +1195,39 @@ function changedReviewSpans(diff: string, before: ReviewSourceSpan[], after: Rev
   return false;
 }
 
-function signatureImports(path: string, source: string, signature: readonly string[]): string[] {
+type ReviewDependency = { path: string; symbol: string };
+
+function reviewImportedBindings(path: string, source: string, used: ReadonlySet<string>): ReviewDependency[] {
+  const lines = source.split("\n");
+  const dependencies: ReviewDependency[] = [];
+  for (const unit of topLevelUnits(source) ?? []) {
+    if (!unit.imports) continue;
+    const statement = stripComments(lines.slice(unit.start - 1, unit.end).join("\n"));
+    const [importedPath] = relativeReviewModules(path, statement);
+    if (importedPath === undefined) continue;
+    const named = /^\s*import\s*(?:[A-Za-z_$][\w$]*\s*,\s*)?\{([^}]+)\}/.exec(statement)?.[1];
+    for (const specifier of named?.split(",") ?? []) {
+      const binding = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(specifier.trim());
+      if (binding && used.has(binding[2] ?? binding[1])) {
+        dependencies.push({ path: importedPath, symbol: binding[1] });
+      }
+    }
+  }
+  return dependencies;
+}
+
+function signatureImports(path: string, source: string, signature: readonly string[]): ReviewDependency[] {
   const lines = source.split("\n");
   const reasonCode = reviewSignatureSpans(source, signature)
     .map(({ start, end }) => lines.slice(start - 1, end).join("\n")).join("\n");
-  const reasonWords = new Set(reasonCode.match(/[A-Za-z_$][\w$]*/g) ?? []);
-  return (topLevelUnits(source) ?? []).flatMap((unit) => unit.imports && unit.names?.some((name) => reasonWords.has(name))
-    ? relativeReviewModules(path, lines.slice(unit.start - 1, unit.end).join("\n"))
-    : []);
+  const reasonWords = new Set(maskLiterals(stripComments(reasonCode)).match(/[A-Za-z_$][\w$]*/g) ?? []);
+  return reviewImportedBindings(path, source, reasonWords);
 }
 
 /** Imports used to reach a setup refusal include the failing setup attempt in its try/catch,
  *  while the reason itself is logged in the catch. Keep the dependency slice bounded to that
  *  branch so unrelated imports in the large review command do not become blame candidates. */
-function setupSignatureImports(path: string, source: string, signature: readonly string[]): string[] {
+function setupSignatureImports(path: string, source: string, signature: readonly string[]): ReviewDependency[] {
   const lines = source.split("\n");
   const contexts: string[] = [];
   for (const [index, line] of lines.entries()) {
@@ -1226,12 +1246,10 @@ function setupSignatureImports(path: string, source: string, signature: readonly
       end = after;
       if (lines[after]!.trim() === "}" && lines[after]!.length - lines[after]!.trimStart().length === catchIndent) break;
     }
-    contexts.push(lines.slice(start, end + 1).join("\n"));
+    if (index >= catchIndex && index <= end) contexts.push(lines.slice(start, end + 1).join("\n"));
   }
-  const words = new Set(contexts.join("\n").match(/[A-Za-z_$][\w$]*/g) ?? []);
-  return (topLevelUnits(source) ?? []).flatMap((unit) => unit.imports && unit.names?.some((name) => words.has(name))
-    ? relativeReviewModules(path, lines.slice(unit.start - 1, unit.end).join("\n"))
-    : []);
+  const words = new Set(maskLiterals(stripComments(contexts.join("\n"))).match(/[A-Za-z_$][\w$]*/g) ?? []);
+  return reviewImportedBindings(path, source, words);
 }
 
 function runTaskClassifierSpans(source: string): ReviewSourceSpan[] {
@@ -1268,8 +1286,16 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
   const policy = historical ?? readOptional(fileURLToPath(import.meta.resolve(`#${REVIEW_OUTCOME_CLASSIFIER}`)));
   const paths = new Set<string>();
   const emitters = new Set<string>();
-  const reviewSymbols = new Set<string>();
-  if (policy === undefined) return { paths, emitters, reviewSymbols };
+  const dependencies = new Map<string, Set<string>>();
+  const pending: ReviewDependency[] = [];
+  const addDependency = ({ path, symbol }: ReviewDependency) => {
+    const roots = dependencies.get(path) ?? new Set<string>();
+    if (roots.has(symbol)) return;
+    roots.add(symbol);
+    dependencies.set(path, roots);
+    pending.push({ path, symbol });
+  };
+  if (policy === undefined) return { paths, emitters, dependencies };
   const sources = [[REVIEW_OUTCOME_CLASSIFIER, policy] as const, ...await Promise.all(
     relativeReviewModules(REVIEW_OUTCOME_CLASSIFIER, policy).map(async (path) => [path, await reviewerSourceAt(git, sha, path)] as const),
   )];
@@ -1280,19 +1306,19 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
     if (!emitsReviewSignature(source, signature)) continue;
     (historical === undefined ? paths : emitters).add(path);
     const imports = signatureImports(path, raw, signature);
-    for (const imported of imports) paths.add(imported);
+    for (const imported of imports) addDependency(imported);
     if (path === REVIEW_OUTCOME_CLASSIFIER) continue;
     importedEmitter = true;
     // The interpolated outcome reason is selected before the policy examines the verdicts.
     if (emitsReviewSignature(source, signature, "literal")) {
-      reviewSymbols.add("parseReviewerVerdicts");
-      reviewSymbols.add("parseReviewerUnable");
+      addDependency({ path: REVIEW_HELPERS, symbol: "parseReviewerVerdicts" });
+      addDependency({ path: REVIEW_HELPERS, symbol: "parseReviewerUnable" });
     }
     // Templated refusals use the worker outcome before the policy looks at verdicts.
-    if (emitsReviewSignature(source, signature, "template")) reviewSymbols.add("reviewerOutcome");
+    if (emitsReviewSignature(source, signature, "template")) addDependency({ path: REVIEW_HELPERS, symbol: "reviewerOutcome" });
   }
   if (importedEmitter) paths.add(REVIEW_OUTCOME_CLASSIFIER);
-  if (signature.includes(DOWNGRADE_UNCLASSIFIED)) reviewSymbols.add("classifyDowngrade");
+  if (signature.includes(DOWNGRADE_UNCLASSIFIED)) addDependency({ path: REVIEW_HELPERS, symbol: "classifyDowngrade" });
   if (paths.has(REVIEW_OUTCOME_CLASSIFIER) || emitters.has(REVIEW_OUTCOME_CLASSIFIER)) {
     // The classifier imports a large review library, but a registry edit there cannot change
     // setup admission or verdict parsing. Require evidence at the actual call or emitting site.
@@ -1300,7 +1326,7 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
     const command = await reviewerSourceAt(git, sha, REVIEW_COMMAND);
     if (command !== undefined && emitsReviewSignature(stripComments(command), signature)) {
       emitters.add(REVIEW_COMMAND);
-      for (const imported of setupSignatureImports(REVIEW_COMMAND, command, signature)) paths.add(imported);
+      for (const imported of setupSignatureImports(REVIEW_COMMAND, command, signature)) addDependency(imported);
     }
     // The outcome table is also consumed directly by run-task's review path. A signature in that
     // table can be emitted there even when its source spelling is only the table's returned reason.
@@ -1309,28 +1335,41 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
     const runTask = await reviewerSourceAt(git, sha, REVIEW_RUN_TASK);
     if (runTask !== undefined && runTaskClassifierSpans(runTask).length > 0) emitters.add(REVIEW_RUN_TASK);
   }
-  return { paths, emitters, reviewSymbols };
+  const sourcesByPath = new Map<string, string | undefined>(sources);
+  for (const { path, symbol } of pending) {
+    if (!sourcesByPath.has(path)) sourcesByPath.set(path, await reviewerSourceAt(git, sha, path));
+    const source = sourcesByPath.get(path);
+    if (source === undefined) continue;
+    const reached = reviewDeclarationUnits(source, new Set([symbol]));
+    const used = new Set(reached.filter((unit) => !unit.imports).flatMap((unit) => [...unit.refs]));
+    for (const imported of reviewImportedBindings(path, source, used)) addDependency(imported);
+  }
+  return { paths, emitters, dependencies };
 }
 
-async function reviewHelpersChanged(git: GitText, parent: string, sha: string, roots: ReadonlySet<string>): Promise<boolean> {
-  const diff = await git(["diff", "-U0", parent, sha, "--", REVIEW_HELPERS]);
-  const spans = await Promise.all([parent, sha].map(async (side) => {
-    const source = await reviewerSourceAt(git, side, REVIEW_HELPERS);
-    const units = source === undefined ? [] : topLevelUnits(source) ?? [];
-    const reached = new Set(roots);
-    const selected = new Set<(typeof units)[number]>();
-    // The parser calls local helpers as well. Follow their declarations within this file.
-    for (let size = -1; size !== reached.size;) {
-      size = reached.size;
-      for (const unit of units) {
-        if (selected.has(unit) || unit.names === undefined || !unit.names.some((name) => reached.has(name))) continue;
-        selected.add(unit);
-        if (!unit.imports) for (const ref of unit.refs) reached.add(ref);
-      }
+function reviewDeclarationUnits(source: string, roots: ReadonlySet<string>) {
+  const units = topLevelUnits(source) ?? [];
+  const reached = new Set(roots);
+  const selected = new Set<(typeof units)[number]>();
+  for (let size = -1; size !== reached.size;) {
+    size = reached.size;
+    for (const unit of units) {
+      if (selected.has(unit) || unit.names === undefined || !unit.names.some((name) => reached.has(name))) continue;
+      selected.add(unit);
+      if (!unit.imports) for (const ref of unit.refs) reached.add(ref);
     }
-    return [...selected];
-  }));
-  return changedReviewSpans(diff, spans[0], spans[1]);
+  }
+  return [...selected];
+}
+
+function directReviewEmitterSpans(path: string, source: string, signature: readonly string[]): ReviewSourceSpan[] {
+  if (path === REVIEW_RUN_TASK) return runTaskClassifierSpans(source);
+  if (path !== REQUIRED_SEMANTIC_POLICY) return reviewSignatureSpans(source, signature, path !== REVIEW_HELPERS);
+  // The dedicated policy routine can prepare inputs or return early before the refusal guard.
+  // Keep the whole emitting declaration and leave other declarations in the module out.
+  const lines = stripComments(source, { keepLines: true }).split("\n");
+  return (topLevelUnits(source) ?? []).filter((unit) => !unit.imports &&
+    emitsReviewSignature(lines.slice(unit.start - 1, unit.end).join("\n"), signature));
 }
 
 /** The first first-parent commit whose diff reaches an emitter of the regression's signature. */
@@ -1339,27 +1378,27 @@ export async function findOffendingMerge(
 ): Promise<OffendingMerge | undefined> {
   const commits = (await git(["rev-list", "--first-parent", "--reverse", `${healthySha}..${regressedSha}`])).split("\n").map((s) => s.trim()).filter(Boolean);
   if (commits.length === 0 || signature.length === 0) return undefined;
-  const { paths: reached, emitters, reviewSymbols } = await reviewSignaturePaths(git, regressedSha, signature);
+  const { paths: reached, emitters, dependencies } = await reviewSignaturePaths(git, regressedSha, signature);
   for (const sha of commits) {
     const parent = `${sha}^1`;
     const paths = (await git(["diff", "--name-only", parent, sha])).split("\n").map((s) => s.trim()).filter(Boolean);
     const material = paths.filter((path) => path !== "src/run-task.ts" && reached.has(path));
-    for (const path of paths.filter((candidate) => emitters.has(candidate) &&
+    for (const path of paths.filter((candidate) => (emitters.has(candidate) || dependencies.has(candidate)) &&
       (!reached.has(candidate) || candidate === REVIEW_RUN_TASK))) {
       const [diff, before, after] = await Promise.all([
         git(["diff", "-U0", parent, sha, "--", path]),
         reviewerSourceAt(git, parent, path),
         reviewerSourceAt(git, sha, path),
       ]);
-      const spans = (source: string) => path === REVIEW_RUN_TASK
-        ? runTaskClassifierSpans(source)
-        : reviewSignatureSpans(source, signature, path !== REVIEW_HELPERS);
+      const spans = (source: string): ReviewSourceSpan[] => {
+        const direct = emitters.has(path) ? directReviewEmitterSpans(path, source, signature) : [];
+        const roots = dependencies.get(path);
+        return roots === undefined ? direct : [...direct, ...reviewDeclarationUnits(source, roots)];
+      };
       if (changedReviewSpans(diff, spans(before ?? ""), spans(after ?? ""))) {
         material.push(path);
       }
     }
-    if (reviewSymbols.size > 0 && !reached.has(REVIEW_HELPERS) && paths.includes(REVIEW_HELPERS) &&
-        await reviewHelpersChanged(git, parent, sha, reviewSymbols)) material.push(REVIEW_HELPERS);
     const reason = material.length > 0 ? `touches ${material.join(", ")}` : undefined;
     if (reason === undefined) continue;
     const subject = (await git(["log", "-1", "--format=%s", sha])).trim();

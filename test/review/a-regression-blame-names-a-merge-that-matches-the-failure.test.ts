@@ -123,19 +123,24 @@ test("W1-T15039 criterion 1 class: setup refusal follows the failing module impo
     [classifier]: `export function classify(input) { if (input.setup_unavailable) return { reason: "${reason}" }; return { reason: "review-gates-complete" }; }`,
     [command]: [
       fixtureImport("resolveMount", "mounts.js", ["..", "..", "lib"].join("/")),
+      fixtureImport("renderWorkerSettings", "worker.js", ["..", "..", "lib"].join("/")),
       "export async function review() {",
       "  try {",
-      "    return resolveMount();",
+      "    return renderWorkerSettings(resolveMount());",
       "  } catch (error) {",
       `    log("review.semantic_setup_refused", { reason: "${reason}" });`,
       "  }",
       "}",
     ].join("\n"),
     "src/lib/mounts.ts": "export function resolveMount() { return true; }\n",
+    "src/lib/worker.ts": "export function renderWorkerSettings(mount) { return mount; }\nexport function spawnWorker() { return 1; }\n",
     [review]: reviewerLibrary(["core"]),
   });
   const registry = commit(repo, "add an unrelated review registry entry (#131)", {
     [review]: reviewerLibrary(["core", "console"]),
+  });
+  commit(repo, "change unrelated worker spawning (#139)", {
+    "src/lib/worker.ts": "export function renderWorkerSettings(mount) { return mount; }\nexport function spawnWorker() { return 2; }\n",
   });
   const mountChange = commit(repo, "change reviewer mount setup (#132)", {
     "src/lib/mounts.ts": "export function resolveMount() { throw new Error('mount unavailable'); }\n",
@@ -144,6 +149,34 @@ test("W1-T15039 criterion 1 class: setup refusal follows the failing module impo
   assert.equal(incident.offending?.sha, mountChange);
   assert.notEqual(incident.offending?.sha, registry);
   assert.deepEqual(reverts, [mountChange]);
+});
+
+test("W1-T15039 criterion 1 class: an earlier assignment can change the semantic refusal guard", async (t) => {
+  const repo = gitRepo({ scope: t });
+  const policy = (verdicts: string) => [
+    "export function refusal(input) {",
+    `  const verdicts = ${verdicts};`,
+    "  if (verdicts.length !== input.expected) {",
+    `    return "${signature}";`,
+    "  }",
+    "  return undefined;",
+    "}",
+  ].join("\n");
+  const healthy = commit(repo, "healthy semantic policy (#151)", {
+    [classifier]: [
+      fixtureImport("refusal", "required-semantic-review.js"),
+      "export function classifyReviewOutcome(input) { return { reason: refusal(input) }; }",
+    ].join("\n"),
+    [emitter]: policy("input.verdicts"),
+    [review]: reviewerLibrary(["core"]),
+  });
+  commit(repo, "add a registry entry unrelated to refusal (#152)", {
+    [review]: reviewerLibrary(["core", "console"]),
+  });
+  const regressed = commit(repo, "drop verdicts before the refusal guard (#153)", { [emitter]: policy("[]") });
+  const { incident, reverts } = await regress(repo, healthy, regressed);
+  assert.equal(incident.offending?.sha, regressed);
+  assert.deepEqual(reverts, [regressed]);
 });
 
 test("W1-T15039 criterion 1 class: a classifier-table setup refusal emitted by run-task remains attributable", async (t) => {
