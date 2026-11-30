@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runDaemon, type OpsTaskDispatchRead } from "#src/lib/daemon.js";
-import { runnableCandidates } from "#src/lib/drain.js";
 import type { Plan, Task } from "#src/lib/plan.js";
 import { assertLintClean } from "#src/lib/task-linter.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
@@ -117,11 +116,14 @@ test("W1-T15197 criterion 1: pending holds measure through their next clear in t
 });
 
 test("W1-T15197 criterion 2: a pending source holds fresh builds and records the learned wait once", async () => {
-  assert.deepEqual(runnableCandidates(catalog([PUBLIC, 3]), () => false, 1).map(task => task.id), [PUBLIC]);
+  const scenario = { idleTicks: 2, unmetDeps: true };
+  const baseline = await dispatch({ ...scenario, history: [] });
+  assert.deepEqual(baseline.starts, [{ id: PUBLIC, elapsedMs: 0 }], "the daemon starts the public candidate in its first tick without a learned wait");
+  assert.deepEqual(baseline.waits, []);
   // Exercise the idle producer with an unrelated recoverable blocker present. The ops wait owns
   // this empty selection: it must neither page queue starvation nor charge the idle lane with the
   // unrelated selection refusal.
-  const result = await dispatch({ idleTicks: 2, unmetDeps: true });
+  const result = await dispatch(scenario);
   assert.deepEqual(result.starts, []);
   assert.deepEqual(result.waits, [waited]);
   assert.equal(result.starvationCalls, 0);
