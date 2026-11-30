@@ -1143,6 +1143,7 @@ export async function reviewPathImportedModules(git: GitText, sha: string): Prom
 const REVIEW_OUTCOME_CLASSIFIER = "src/lib/review-outcome-class.ts";
 const REVIEW_HELPERS = "src/lib/review.ts";
 const REVIEW_COMMAND = "src/cli/commands/review.ts";
+const REVIEW_RUN_TASK = "src/run-task.ts";
 
 function emitsReviewSignature(source: string, signature: readonly string[], includeTemplates = true): boolean {
   // The policy uses literal reasons, named constants and a template for reviewer outcomes.
@@ -1158,7 +1159,7 @@ type ReviewSourceSpan = { start: number; end: number };
 
 /** Find the reason and its immediate guard. The review command is large enough that even
  * another change in the same function can belong to a completely different review stage. */
-function reviewSignatureSpans(source: string, signature: readonly string[]): ReviewSourceSpan[] {
+function reviewSignatureSpans(source: string, signature: readonly string[], expandGuard = true): ReviewSourceSpan[] {
   const lines = stripComments(source, { keepLines: true }).split("\n");
   const indentation = (line: string) => line.length - line.trimStart().length;
   const spans: ReviewSourceSpan[] = [];
@@ -1171,8 +1172,10 @@ function reviewSignatureSpans(source: string, signature: readonly string[]): Rev
       const previous = lines[before];
       if (previous.trim() === "" || indentation(previous) >= indent) continue;
       if (/^\s*if\s*\(/.test(previous)) {
-        start = before;
-        while (lines[end + 1]?.trim() && indentation(lines[end + 1]) > indentation(previous)) end++;
+        if (expandGuard) {
+          start = before;
+          while (lines[end + 1]?.trim() && indentation(lines[end + 1]) > indentation(previous)) end++;
+        }
       }
       break;
     }
@@ -1231,6 +1234,18 @@ function setupSignatureImports(path: string, source: string, signature: readonly
     : []);
 }
 
+function runTaskUsesOutcomeClassifier(source: string): boolean {
+  const units = topLevelUnits(source);
+  if (units === undefined) return false;
+  const lines = source.split("\n");
+  const bindings = units.flatMap((unit) => unit.imports &&
+    relativeReviewModules(REVIEW_RUN_TASK, lines.slice(unit.start - 1, unit.end).join("\n")).includes(REVIEW_OUTCOME_CLASSIFIER)
+    ? unit.names ?? [] : []);
+  if (bindings.length === 0) return false;
+  const used = new Set(units.filter((unit) => !unit.imports).flatMap((unit) => [...unit.refs]));
+  return bindings.some((binding) => used.has(binding));
+}
+
 async function reviewSignaturePaths(git: GitText, sha: string, signature: readonly string[]) {
   // The installed policy also recognizes ledger reasons from trees that predate the classifier's extraction.
   const historical = await reviewerSourceAt(git, sha, REVIEW_OUTCOME_CLASSIFIER);
@@ -1278,6 +1293,15 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
       emitters.add(REVIEW_COMMAND);
       for (const imported of setupSignatureImports(REVIEW_COMMAND, command, signature)) paths.add(imported);
     }
+    // The outcome table is also consumed directly by run-task's review path. A signature in that
+    // table can be emitted there even when its source spelling is only the table's returned reason.
+    // Keep run-task scoped to code its own review-path scanner can reach; unrelated declarations
+    // and imports in this large file must not become blame candidates.
+    const runTask = await reviewerSourceAt(git, sha, REVIEW_RUN_TASK);
+    if (runTask !== undefined) {
+      const spans = reviewPathSpans(runTask);
+      if ("spans" in spans && runTaskUsesOutcomeClassifier(runTask)) emitters.add(REVIEW_RUN_TASK);
+    }
   }
   return { paths, emitters, reviewSymbols };
 }
@@ -1314,13 +1338,20 @@ export async function findOffendingMerge(
     const parent = `${sha}^1`;
     const paths = (await git(["diff", "--name-only", parent, sha])).split("\n").map((s) => s.trim()).filter(Boolean);
     const material = paths.filter((path) => path !== "src/run-task.ts" && reached.has(path));
-    for (const path of paths.filter((candidate) => emitters.has(candidate) && !reached.has(candidate))) {
+    for (const path of paths.filter((candidate) => emitters.has(candidate) &&
+      (!reached.has(candidate) || candidate === REVIEW_RUN_TASK))) {
       const [diff, before, after] = await Promise.all([
         git(["diff", "-U0", parent, sha, "--", path]),
         reviewerSourceAt(git, parent, path),
         reviewerSourceAt(git, sha, path),
       ]);
-      if (changedReviewSpans(diff, reviewSignatureSpans(before ?? "", signature), reviewSignatureSpans(after ?? "", signature))) {
+      const spans = (source: string | undefined): ReviewSourceSpan[] => {
+        if (path !== REVIEW_RUN_TASK) return reviewSignatureSpans(source ?? "", signature, path !== REVIEW_HELPERS);
+        if (source === undefined) return [];
+        const scanned = reviewPathSpans(source);
+        return "spans" in scanned ? scanned.spans.map(([start, end]) => ({ start, end })) : [];
+      };
+      if (changedReviewSpans(diff, spans(before), spans(after))) {
         material.push(path);
       }
     }

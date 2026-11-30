@@ -146,6 +146,34 @@ test("W1-T15039 criterion 1 class: setup refusal follows the failing module impo
   assert.deepEqual(reverts, [mountChange]);
 });
 
+test("W1-T15039 criterion 1 class: a classifier-table setup refusal emitted by run-task remains attributable", async (t) => {
+  const reason = "semantic-setup-unavailable";
+  const repo = gitRepo({ scope: t });
+  const roots = [
+    fixtureImport("classifyReviewOutcome", "lib/review-outcome-class.js"),
+    "export async function runReview() {",
+    "  return classifyReviewOutcome({ setup_unavailable: true });",
+    "}",
+    "export async function reviewCommand() { return runReview(); }",
+    "export function buildFreshTreeReviewRunner() { return 1; }",
+    "export function spawnRmdReviewForFreshTree() { return 2; }",
+  ].join("\n");
+  const healthy = commit(repo, "healthy run-task outcome path (#133)", {
+    [classifier]: `export function classifyReviewOutcome(input) { if (input.setup_unavailable) return { reason: "${reason}" }; }`,
+    "src/run-task.ts": roots,
+  });
+  const reached = commit(repo, "emit setup outcome from run-task (#134)", {
+    "src/run-task.ts": roots.replace("  return classifyReviewOutcome({ setup_unavailable: true });", [
+      "  const result = classifyReviewOutcome({ setup_unavailable: true });",
+      "  log(\"review.semantic_setup_refused\", result);",
+      "  return result;",
+    ].join("\n")),
+  });
+  const { incident, reverts } = await regress(repo, healthy, reached, reason);
+  assert.equal(incident.offending?.sha, reached);
+  assert.deepEqual(reverts, [reached]);
+});
+
 test("W1-T15039 criterion 2: a registry-only range escalates with blame unavailable and requests no revert", async (t) => {
   const { repo, healthy, registry } = history(t);
   const { incident, issues, reverts, decision } = await regress(repo, healthy, registry);
@@ -169,6 +197,42 @@ test("W1-T15039 criterion 2 class: legacy trees do not inherit the current class
   const { incident, issues, reverts } = await regress(repo, healthy, registry);
   assert.equal(incident.offending, null);
   assert.equal(incident.offendingUnavailable, `no merge in range reaches ${signature}`);
+  assert.ok(issues[0]?.includes(incident.offendingUnavailable));
+  assert.deepEqual(reverts, []);
+});
+
+test("W1-T15039 criterion 2 class: a legacy parser's adjacent presentation edit does not reach its spawn failure", async (t) => {
+  const reason = "required-semantic-spawn_error";
+  const repo = gitRepo({ scope: t });
+  const legacyClassifier = commit(repo, "healthy legacy parser path (#142)", {
+    [classifier]: [
+      fixtureImport("parseSpawn", "review.js"),
+      `export function classify(input) { return { reason: parseSpawn(input) }; }`,
+    ].join("\n"),
+    [review]: [
+      `export function parseSpawn(input) {`,
+      `  if (input.semantic) {`,
+      `    const failPresentation = "FAIL";`,
+      `    try { return input.spawn(); } catch (error) { return "${reason}"; }`,
+      `  }`,
+      `  return "review-gates-complete";`,
+      `}`,
+    ].join("\n"),
+  });
+  const presentationOnly = commit(repo, "adjust fail clause presentation (#143)", {
+    [review]: [
+      `export function parseSpawn(input) {`,
+      `  if (input.semantic) {`,
+      `    const failPresentation = "FAIL (see the clause below)";`,
+      `    try { return input.spawn(); } catch (error) { return "${reason}"; }`,
+      `  }`,
+      `  return "review-gates-complete";`,
+      `}`,
+    ].join("\n"),
+  });
+  const { incident, issues, reverts } = await regress(repo, legacyClassifier, presentationOnly, reason);
+  assert.equal(incident.offending, null);
+  assert.equal(incident.offendingUnavailable, `no merge in range reaches ${reason}`);
   assert.ok(issues[0]?.includes(incident.offendingUnavailable));
   assert.deepEqual(reverts, []);
 });
