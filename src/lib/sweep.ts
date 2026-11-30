@@ -32330,8 +32330,13 @@ async function runSweepPinned(
         if (hold) return { outcome: "deferred", reason: hold };
         if (!hasCapturedMergeConflictEvidence(observed.mergeConflict))
           return { outcome: "deferred", reason: "conflicted files are unreadable" };
-        if (standDownForNewPathRefusal())
-          return { outcome: "deferred", reason: "new paths need a successor task record" };
+        const newPathHold = live.taskId !== undefined &&
+          activeNewPathScopeRefusal(rows, live.taskId, live.prNumber, undefined);
+        if (newPathHold !== undefined) {
+          const revision = readWitnessContractRevision(newPathHold.taskId);
+          if (revision !== undefined && revision === newPathHold.revision)
+            return { outcome: "deferred", reason: "new paths need a successor task record" };
+        }
         // The gardener has already judged the previous round. The ordinary claim still owns
         // exact-head exclusion, history revalidation and the fix worker slot.
         const progressing = { ...observed, progressContinue: { reason: "the conflict gardener admitted one round" } };
