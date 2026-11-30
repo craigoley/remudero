@@ -460,3 +460,70 @@ test("W1-T14973 criterion 3: a dry compression summary uses the net space saving
     assert.ok(result.stdout.includes("SUMMARY class=dumps bytes_freed=" + expected + " bytes_kept=0 "), result.stdout);
   }
 });
+
+test("W1-T14973 criterion 1: marked scratch parents and foreign inflight locks report kept bytes", t => {
+  const { fx, env } = setup();
+  t.after(() => rmSync(fx.root, { recursive: true, force: true }));
+  const parent = join(fx.root, "protected-parent");
+  const unit = join(parent, "child");
+  mkdirSync(unit, { recursive: true });
+  writeFileSync(join(unit, "payload"), Buffer.alloc(3 * 1024 * 1024, 0x61));
+  writeFileSync(join(parent, ".rmd-scratch-keep"), "held for the fixture\n");
+  age(parent);
+  const locks = join(fx.root, "inflight");
+  const lock = join(locks, "task.lock");
+  mkdirSync(locks);
+  writeFileSync(lock, '{"host":"janitor-test-remote.invalid","pid":1}\n');
+  const config = {
+    ...env,
+    RMD_CLEANUP_ONLY_TMP: "1",
+    RMD_CLEANUP_SCRATCH_PARENTS: parent,
+    RMD_CLEANUP_INFLIGHT_DIRS: locks,
+  };
+  const expectedParent = stateAllocatedBytes(parent);
+  const expectedLock = stateAllocatedBytes(lock);
+  assert.ok(expectedParent >= 3 * 1024 * 1024 && expectedLock > 0);
+  for (const dry of ["0", "1"]) {
+    const result = run(fx, { ...config, DRY_RUN: dry });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(result.stdout.includes("KEEP " + parent + ": scratch keep marker or symbolic link"), result.stdout);
+    assert.ok(result.stdout.includes("KEEP " + lock + ": written on host"), result.stdout);
+    assert.ok(result.stdout.includes("SUMMARY class=sweep bytes_freed=0 bytes_kept=" + expectedParent + " refused=0 "), result.stdout);
+    assert.ok(result.stdout.includes("SUMMARY class=inflight-lock bytes_freed=0 bytes_kept=" + expectedLock + " refused=0 "), result.stdout);
+    assert.equal(existsSync(unit), true);
+    assert.equal(existsSync(lock), true);
+  }
+});
+
+test("W1-T14973 criterion 1: archive holds after protected worktrees stay in the archive class", t => {
+  const { fx, env } = setup();
+  t.after(() => rmSync(fx.root, { recursive: true, force: true }));
+  const worktrees = join(fx.root, "hand-worktrees");
+  const protectedTree = join(worktrees, "protected");
+  mkdirSync(protectedTree, { recursive: true });
+  writeFileSync(join(protectedTree, "payload"), "retained checkout");
+  const archived = join(fx.archive, "old.jsonl");
+  mkdirSync(fx.archive);
+  writeFileSync(archived, Buffer.alloc(2 * 1024 * 1024, 0x42));
+  age(archived, 40 * 24);
+  const docker = join(fx.root, "bin", "docker");
+  writeFileSync(docker, [
+    "#!/usr/bin/env bash",
+    'case "$1:$*" in',
+    "  ps:*) echo fixture-container ;;",
+    "  *Destination*) printf '%s\\t%s\\n' \"$MOUNT_SOURCE\" /active-log ;;",
+    '  inspect:*) printf "%s\\n" "$MOUNT_SOURCE" ;;',
+    "esac",
+  ].join("\n"));
+  const result = run(fx, {
+    ...env,
+    MOUNT_SOURCE: archived,
+    RMD_CLEANUP_WORKTREE_ROOTS: worktrees,
+    RMD_CLEANUP_PROTECTED_WORKTREE_ROOTS: protectedTree,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.includes("KEEP " + fx.archive + ": running container mount"), result.stdout);
+  assert.ok(result.stdout.includes("SUMMARY class=sweep bytes_freed=0 bytes_kept=" + stateAllocatedBytes(protectedTree) + " refused=0 "), result.stdout);
+  assert.ok(result.stdout.includes("SUMMARY class=transcripts bytes_freed=0 bytes_kept=" + stateAllocatedBytes(fx.archive) + " refused=0 "), result.stdout);
+  assert.equal(existsSync(archived), true);
+});

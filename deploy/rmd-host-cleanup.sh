@@ -391,7 +391,10 @@ summary_decision() {
     "KEEP "*)
       [ "${summary_parent_only:-0}" = 0 ] || return 0
       summary_index "${summary_class:-pass}"
-      if [ -n "${summary_path:-}" ] && { [[ "$1" == "KEEP $summary_path:"* ]] || [[ "$1" == "KEEP $summary_path/"* ]]; }; then
+      if [ -n "${summary_path:-}" ] && [[
+        "$1" == "KEEP $summary_path:"* || "$1" == "KEEP $summary_path/"* ||
+        "$1" == "KEEP rm "*" $summary_path: audit log unwritable ("*
+      ]]; then
         SUMMARY_PATHS+=("$summary_path"); SUMMARY_PATH_KEYS+=("$SUMMARY_INDEX")
       else
         SUMMARY_UNKNOWN[SUMMARY_INDEX]=$(( SUMMARY_UNKNOWN[SUMMARY_INDEX] + 1 ))
@@ -618,7 +621,7 @@ act() {
   if [ "$DRY_RUN" = 1 ]; then log "DRYRUN would: $*"; return 0; fi
   # A destructive step with no audit trail is refused, not done silently (W1-T8861).
   case "$1" in
-    rm) audit_writable || { log "KEEP $*: audit log unwritable ($AUDIT_LOG)"; return 1; } ;;
+    rm) audit_writable || { summary_path="${!#}" log "KEEP $*: audit log unwritable ($AUDIT_LOG)"; return 1; } ;;
   esac
   "$@"
 }
@@ -1423,7 +1426,7 @@ sweep_home_clone_worktrees() {
   while IFS= read -r clone; do
     clone="${clone%/}"
     [ -n "$clone" ] && [ -d "$clone/.git" ] && [ ! -L "$clone" ] && [ ! -L "$clone/.git" ] || continue
-    if ! list="$(rgit "$clone" worktree list --porcelain 2>/dev/null)"; then log "KEEP $clone: worktree list unreadable"; continue; fi
+    if ! list="$(rgit "$clone" worktree list --porcelain 2>/dev/null)"; then summary_path="$clone" log "KEEP $clone: worktree list unreadable"; continue; fi
     first=1
     while IFS= read -r line; do
       case "$line" in "worktree "*) ;; *) continue ;; esac
@@ -1633,7 +1636,7 @@ sweep_serve_git_entry() {
   fi
 }
 sweep_live_checkout() {
-  local summary_class=sweep summary_path="$1"
+  local summary_class=sweep
   local checkout="${1%/}" wt child status top
   [ -d "$checkout/.git" ] || [ -f "$checkout/.git" ] || return
   [ ! -L "$checkout" ] && [ ! -L "$checkout/.git" ] || return
@@ -1647,7 +1650,7 @@ sweep_live_checkout() {
     rgit "$checkout" ls-files --error-unmatch -- "$child" >/dev/null 2>&1; status=$?
     # Only Git's explicit no-match is a candidate; errors and tracked paths stay untouched.
     [ "$status" = 1 ] || continue
-    if is_protected_worktree "$wt"; then log "KEEP $wt: protected by janitor configuration"
+    if is_protected_worktree "$wt"; then summary_path="$wt" log "KEEP $wt: protected by janitor configuration"
     else sweep_worktree "$wt"; fi
   done
 }
@@ -1724,7 +1727,7 @@ snapshot_docker() {
   esac
 }
 keep_container_path() {
-  local p="$1"
+  local p="$1" summary_path="$1"
   if [ "$DOCKER_OK" != 1 ]; then log "KEEP $p: $DOCKER_PATH_REASON $DOCKER_FAIL_NOTE"; return 0; fi
   if is_docker_mount "$p"; then log "KEEP $p: $DOCKER_PATH_REASON"; return 0; fi
   return 1
@@ -3045,7 +3048,7 @@ compress_dump() {   # compress_dump <file> <root> <gz|zst>
   packed="$(wc -c < "$f.$ext" | tr -d ' ')"
   log "PRUNE $f: $(( orig - packed )) bytes, compressed beside itself as $f.$ext after a full read-back"
   { mkdir -p -- "$(dirname -- "$DUMP_RECEIPT")" && printf '%s\t%s\n' "$f.$ext" "$packed" >> "$DUMP_RECEIPT"; } 2>/dev/null ||
-    log "KEEP $f.$ext: compression receipt unwritable; this copy will not expire"
+    summary_path="$f.$ext" log "KEEP $f.$ext: compression receipt unwritable; this copy will not expire"
   if rm -f -- "$f"; then DUMP_COMPRESSED=$(( DUMP_COMPRESSED + 1 )); tally "dumps-$tool $root" "$(( orig - packed ))" "$f" partial; fi
 }
 # A dump is a file of at least DUMP_MIN_MB, never inside a repository or an installed package/toolchain tree.
@@ -3119,7 +3122,7 @@ dump_housekeeping() {
   while IFS= read -r root; do
     root="${root%/}"
     [ -n "$root" ] && [ -d "$root" ] && [ ! -L "$root" ] || continue
-    [ "$(owner_uid "$root")" = "$RUN_UID" ] || { log "KEEP $root: resumable dump root is not the pass identity's own"; continue; }
+    [ "$(owner_uid "$root")" = "$RUN_UID" ] || { summary_path="$root" log "KEEP $root: resumable dump root is not the pass identity's own"; continue; }
     dump_walk "$root" "$root" 1
   done < <(printf '%s\n' "$DUMP_RESUMABLE_ROOTS" | tr ':' '\n' | awk 'NF && !seen[$0]++')
   log "rmd-host-cleanup: dump housekeeping compressed $DUMP_COMPRESSED and expired $DUMP_EXPIRED dumps"
@@ -3158,13 +3161,14 @@ expire_entry() {   # expire_entry <entry> <days> <tally key> <why>
   if act rm -rf -- "$e"; then tally "$key" "$bytes"; else log "KEEP $e: removal failed"; fi
 }
 expire_dated_root() {
-  local summary_class=retention summary_path="$1"
+  local summary_class=retention summary_path=""
   local root="${1%/}" e c RETAIN_REASON="" why="archived copy unchanged ${RETAIN_DAYS} days (operator ruling 2026-10-23)"
   [ -e "$root" ] || return 0
   if ! retain_root_ok "$root"; then log "REFUSE retention $root: $RETAIN_REASON"; return; fi
   for e in "$root"/* "$root"/.[!.]* "$root"/..?*; do
     [ -e "$e" ] && [ ! -L "$e" ] || continue
     case "${e##*/}" in host-cleanup-validation-bundles-*) continue ;; esac
+    summary_path="$e"
     keep_container_path "$e" && continue
     if [ -d "$e" ]; then
       if [ "$RUN_UID" != 0 ] && [ ! -w "$e" ]; then log "KEEP $e: its expired entries are the root pass's (folder not writable by uid $RUN_UID)"; continue; fi
@@ -3478,6 +3482,7 @@ inflight_verdict() {
   fi
 }
 reclaim_host_inflight_locks() {
+  local summary_class=inflight-lock summary_path=""
   local dir f self host slot run_id pid started owner dest ledger identity current seen=":"
   self="$(hostname 2>/dev/null || true)"
   while IFS= read -r dir; do
@@ -3486,6 +3491,7 @@ reclaim_host_inflight_locks() {
     seen="$seen$dir:"
     for f in "$dir"/*.lock; do
       [ -f "$f" ] && [ ! -L "$f" ] || continue
+      summary_path="$f"
       identity="$(inflight_lock_identity "$f")" || { log "KEEP $f: lock identity unreadable"; continue; }
       host="$(inflight_field "$f" host)"
       if ! inflight_same_host "$host" "$self"; then log "KEEP $f: written on host ${host:-unknown}, not this host"; continue; fi
@@ -3582,7 +3588,7 @@ while IFS= read -r parent; do
   parent="${parent%/}"
   keep_parent "$parent"
   if keep_marker "$parent" || [ -L "$parent" ]; then
-    log "KEEP $parent: scratch keep marker or symbolic link"; continue
+    summary_class=sweep summary_path="$parent" log "KEEP $parent: scratch keep marker or symbolic link"; continue
   fi
   sweep_scratch_root "$parent"
 done < <(printf '%s\n' "$SCRATCH_PARENTS" | tr ':' '\n')
@@ -3617,7 +3623,7 @@ reclaim_host_inflight_locks
 if [ "$ONLY_TMP" != 1 ]; then
   for wt in "$CLEAN_HOME"/*/.claude/worktrees/*; do
     [ -d "$wt" ] || continue
-    if is_protected_worktree "$wt"; then summary_class=sweep; summary_path="$wt"; log "KEEP $wt: protected by janitor configuration"
+    if is_protected_worktree "$wt"; then summary_class=sweep summary_path="$wt" log "KEEP $wt: protected by janitor configuration"
     else sweep_worktree "$wt"; fi
   done
 
@@ -3625,7 +3631,7 @@ if [ "$ONLY_TMP" != 1 ]; then
     [ -n "$root" ] && [ -d "$root" ] || continue
     for wt in "$root"/*; do
       [ -d "$wt" ] || continue
-      if is_protected_worktree "$wt"; then summary_class=sweep; summary_path="$wt"; log "KEEP $wt: protected by janitor configuration"
+      if is_protected_worktree "$wt"; then summary_class=sweep summary_path="$wt" log "KEEP $wt: protected by janitor configuration"
       else sweep_worktree "$wt"; fi
     done
   done < <(printf '%s\n' "$WORKTREE_ROOTS" | tr ':' '\n')
@@ -3648,10 +3654,10 @@ if [ "$ONLY_TMP" != 1 ]; then
     if [ -d "$ARCHIVE_ROOT" ] && [ ! -L "$ARCHIVE_ROOT" ]; then
       while IFS= read -r old; do
         [ -n "$old" ] || continue
-        keep_container_path "$old" && continue
+        summary_class=archive-expire keep_container_path "$old" && continue
         bytes="$(du_bytes "$old")"
         log "REMOVE $old: archive older than ${ARCHIVE_DAYS} days"
-        act rm -f -- "$old" && tally "archive-expire $ARCHIVE_ROOT" "$bytes" "$old"
+        summary_class=archive-expire act rm -f -- "$old" && tally "archive-expire $ARCHIVE_ROOT" "$bytes" "$old"
       done < <(find "$ARCHIVE_ROOT" -type f -mtime "+$ARCHIVE_DAYS" 2>/dev/null)
       if [ -n "$(find "$ARCHIVE_ROOT" -mindepth 1 -type d -empty -mmin "+$IDLE_MINUTES" -print -quit 2>/dev/null)" ]; then
         log "REMOVE $ARCHIVE_ROOT/*: empty transcript folders idle $(fmt_minutes "$IDLE_MINUTES")"
