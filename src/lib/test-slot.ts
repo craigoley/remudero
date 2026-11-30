@@ -610,9 +610,9 @@ function clearQuiescentScan(path: string): void {
 /**
  * W1-T14253 — the `proc-scan-quiescent` evidence class, for a lease that records no dedicated cgroup scope. One /proc
  * scan cannot end a reservation: a descendant can replace its environment or fork while the scan runs. Two complete
- * quiescent scans at least one recorded heartbeat apart can, as a weaker class than scope evidence: a descendant would
- * have to slip past both, a full cadence apart. The spacing is the lease's own `heartbeatIntervalMs`; a lease without
- * one never takes this class. The first scan is kept beside the slot record ({@link quiescentScanPath}), keyed by the
+ * quiescent scans can, as a weaker class than scope evidence. They must be separated by the lease's own heartbeat
+ * interval, or by the default poll interval after a withdrawn heartbeat becomes stale. The first scan is kept
+ * beside the slot record ({@link quiescentScanPath}), keyed by the
  * exact reservation identity, and any scan that is not quiescent voids it. The owner pid, boot, namespace and uid
  * checks stay with the callers. INVARIANT scope-evidence-unchanged: a recorded dedicated scope never takes this class.
  */
@@ -630,13 +630,14 @@ function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence:
   const firstAt = Date.parse(kept?.firstScanAt ?? "");
   const sameReservation = kept !== undefined && Object.entries(identity).every(([key, value]) =>
     kept.reservation?.[key as keyof TestSlotReservationIdentity] === value);
+  const interval = held.heartbeatIntervalMs === undefined ? "poll interval" : "recorded heartbeat";
   const pending = (firstScanAt: string): ReservedTreeEvidence => ({ ...evidence, firstScanAt,
-    reason: `first quiescent scan at ${firstScanAt}; a second complete scan one recorded heartbeat (${cadence}ms) later releases` });
+    reason: `first quiescent scan at ${firstScanAt}; a second complete scan one ${interval} (${cadence}ms) later releases` });
   if (sameReservation && firstAt >= Date.parse(held.heartbeatAt) && firstAt <= nowMs) {
     const spacingMs = nowMs - firstAt;
     if (spacingMs < cadence) return pending(kept.firstScanAt);
     return { state: "ended", complete: true, coverage: "proc-scan-quiescent", reservation: identity, scans: 2, spacingMs,
-      reason: `two complete scans ${spacingMs}ms apart, at least one recorded heartbeat (${cadence}ms), found no process ` +
+      reason: `two complete scans ${spacingMs}ms apart, at least one ${interval} (${cadence}ms), found no process ` +
         `carrying the reservation marker and none unreadable (${kept.scanned} then ${evidence.quiescentScan.scanned} scanned)` };
   }
   const firstScanAt = clock.iso();
