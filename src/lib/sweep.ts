@@ -24024,16 +24024,45 @@ export function readSweepFlowPlan(input: {
 }
 
 export function sweepFlowPeerOverage(snapshots: readonly ObservedFlowSnapshot[],
-  instances: SweepFlowPlan["instances"], instance: string): number {
+  instances: SweepFlowPlan["instances"], instance: string, pendingReviews?: ReadonlyMap<string, number>): number {
   const byInstance = new Map(instances.map(row => [row.instance, row.shares]));
+  const running = new Map(snapshots.map(row => [row.snapshot.instance, row.inFlight]));
+  const peers = new Set([...running.keys(), ...(pendingReviews?.keys() ?? [])]);
   let overage = 0;
-  for (const { snapshot: peer, inFlight } of snapshots) {
-    if (peer.instance === instance || inFlight === null) continue;
-    const allocated = byInstance.get(peer.instance);
+  for (const peer of peers) {
+    if (peer === instance) continue;
+    const inFlight = running.get(peer);
+    const allocated = byInstance.get(peer);
     const peerBudget = allocated === undefined ? 0 : allocated.build + allocated.review + allocated.fix;
-    overage += Math.max(0, inFlight.build + inFlight.review + inFlight.fix - peerBudget);
+    overage += Math.max(0, (inFlight?.build ?? 0) + (inFlight?.review ?? 0) + (inFlight?.fix ?? 0) +
+      (pendingReviews?.get(peer) ?? 0) - peerBudget);
   }
   return overage;
+}
+
+const SWEEP_FLOW_REVIEW_CLAIMS_DIR = ".sweep-flow-reviews";
+
+export function readPendingSweepFlowReviews(location = defaultMemoryLedgerLocation()): ReadonlyMap<string, number> {
+  const dir = join(location.dir, SWEEP_FLOW_REVIEW_CLAIMS_DIR);
+  const pending = new Map<string, number>();
+  let files: string[];
+  try {
+    files = readdirSync(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return pending;
+  }
+  for (const name of files) {
+    if (!/^[a-f0-9-]{36}\.lock$/.test(name)) continue;
+    const claim = reclaimStaleLock(join(dir, name), {
+      parseHolder: raw => parseInflightLockInfo(raw) as (InflightLockInfo & { instance?: string }) | null,
+      isStale: holder => isHolderStale(holder, { isPidAlive: defaultIsPidAlive }),
+    });
+    if (claim.outcome !== "live" || claim.holder.instance === undefined) continue;
+    const instance = claim.holder.instance;
+    pending.set(instance, (pending.get(instance) ?? 0) + 1);
+  }
+  return pending;
 }
 
 function sweepFlowIdentity(deps: SweepDeps) {
@@ -24049,7 +24078,8 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number, 
   if (mode !== "enforce") return undefined;
   const now = at ?? deps.now?.() ?? systemClock.now();
   const { location, instance } = sweepFlowIdentity(deps);
-  const { snapshots, unreadable_snapshots } = createFlowAllocationReader({ dir: location.dir })(now);
+  const read = createFlowAllocationReader({ dir: location.dir });
+  const { snapshots, unreadable_snapshots } = read(now);
   let plan: SweepFlowPlan | undefined;
   try {
     plan = readSweepFlowPlan({ location, now, snapshots, hostWorkerBudget: policy.reviewCapacity.hostWorkerBudget,
@@ -24063,20 +24093,25 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number, 
     return undefined;
   }
   if (plan === undefined) return undefined;
+  const pending = readPendingSweepFlowReviews(location);
+  // Read the registry after the claims. A review handing off between reads can count twice for
+  // this decision, but cannot disappear: it registers before releasing the claim.
+  const liveSnapshots = read(now).snapshots;
   const shares = plan.instances.find(row => row.instance === instance)?.shares;
-  const local = snapshots.find(row => row.snapshot.instance === instance);
+  const running = liveSnapshots.find(row => row.snapshot.instance === instance)?.inFlight;
+  const runningReviews = running?.review ?? 0;
+  const pendingReviews = pending.get(instance) ?? 0;
   // A publisher that appeared between reads has no slots in this host plan.
-  const runningReviews = local?.inFlight?.review ?? 0;
-  if (shares === undefined) return { expiresAt: plan.expiresAt, review: 0, fix: 0, runningReviews };
-  const peerOverage = sweepFlowPeerOverage(snapshots, plan.instances, instance);
-  const running = local?.inFlight;
+  if (shares === undefined) return { expiresAt: plan.expiresAt, review: 0, fix: 0, runningReviews, pendingReviews };
+  const peerOverage = sweepFlowPeerOverage(liveSnapshots, plan.instances, instance, pending);
   // Existing workers can outlive a smaller allocation. Leave room for them before admitting more.
   const buildOverage = Math.max(0, (running?.build ?? 0) - shares.build);
   return {
     expiresAt: plan.expiresAt,
     runningReviews,
+    pendingReviews,
     review: Math.max(0, shares.review - peerOverage - buildOverage - Math.max(0, (running?.fix ?? 0) - shares.fix)),
-    fix: Math.max(0, shares.fix - peerOverage - buildOverage - Math.max(0, (running?.review ?? 0) - shares.review)),
+    fix: Math.max(0, shares.fix - peerOverage - buildOverage - Math.max(0, runningReviews + pendingReviews - shares.review)),
   };
 }
 
@@ -24087,27 +24122,18 @@ function claimSweepFlowReview(deps: SweepDeps, policy: SweepPolicy, passExpiry?:
   const clock = clockFromMillisFn(deps.now);
   if (flowAllocationExpired(passExpiry, clock)) return { reason: FLOW_ALLOCATION_EXPIRED };
   if (deps.dryRun) return {};
-  if (passExpiry === undefined && readSweepFlowShares(deps, policy, clock.now(), true) === undefined) return {};
-  const { location, instance } = sweepFlowIdentity(deps);
-  const dir = join(location.dir, ".sweep-flow-reviews", createHash("sha256").update(instance).digest("hex"));
   try {
+    if (passExpiry === undefined && readSweepFlowShares(deps, policy, clock.now(), true) === undefined) return {};
+    const { location, instance } = sweepFlowIdentity(deps);
+    const dir = join(location.dir, SWEEP_FLOW_REVIEW_CLAIMS_DIR);
     return withMemoryAdmissionLock(() => {
       const current = readSweepFlowShares(deps, policy, clock.now(), true);
       if (current === undefined) return { reason: FLOW_ALLOCATION_EXPIRED };
-      mkdirSync(dir, { recursive: true });
-      let pending = 0;
-      for (const file of readdirSync(dir, { withFileTypes: true })) {
-        if (!file.isFile() || !/^[a-f0-9-]{36}\.lock$/.test(file.name)) continue;
-        const claim = reclaimStaleLock(join(dir, file.name), {
-          parseHolder: parseInflightLockInfo,
-          isStale: (holder) => isHolderStale(holder, { isPidAlive: defaultIsPidAlive }),
-        });
-        if (claim.outcome === "live") pending++;
-      }
-      if (pending + current.runningReviews >= current.review) {
+      if (current.pendingReviews + current.runningReviews >= current.review) {
         return { reason: `flow allocation review share ${current.review} exhausted — review remains queued` };
       }
-      const owner = { run_id: randomUUID(), pid: process.pid, host: hostname(), startedAt: systemClock.iso() };
+      mkdirSync(dir, { recursive: true });
+      const owner = { instance, run_id: randomUUID(), pid: process.pid, host: hostname(), startedAt: systemClock.iso() };
       const path = inflightLockPath(dir, owner.run_id);
       if (!publishFixRoundFile(path, JSON.stringify(owner))) return { reason: "flow allocation review slot publication lost" };
       let released = false;

@@ -133,6 +133,7 @@ import type { CostGovernorResult, LightPassScopeName, MemoryGovernorResult, Queu
 import {
   DEFAULT_SWEEP_POLICY,
   readSweepFlowPlan,
+  readPendingSweepFlowReviews,
   sweepFlowPeerOverage,
   drainInboxDraftBatches,
   detectStaleBody,
@@ -5779,11 +5780,17 @@ export async function runDaemon(
     const wipLimit = opts.wipLimit ?? DEFAULT_SWEEP_POLICY.wipLimit;
     let observation: FlowAllocationReading;
     let plan: ReturnType<typeof readSweepFlowPlan>;
+    let pendingReviews: ReturnType<typeof readPendingSweepFlowReviews> | undefined;
     try {
       observation = read(now);
       if (useSharedFlowPlan) {
         plan = readSweepFlowPlan({ now, snapshots: observation.snapshots, hostWorkerBudget, wipLimit,
           location: deps.flowAllocationLocation });
+        if (plan !== undefined) {
+          pendingReviews = readPendingSweepFlowReviews(deps.flowAllocationLocation);
+          // A hosted review acquires its memory reservation before releasing its pending claim.
+          observation = read(now);
+        }
       }
     } catch (error) {
       // An unreadable allocation leaves the legacy lane budget in force. The tick row records the read failure.
@@ -5799,11 +5806,11 @@ export async function runDaemon(
       allocation.unallocated = hostWorkerBudget - plan.instances.reduce((sum, row) =>
         sum + row.shares.build + row.shares.review + row.shares.fix, 0);
     }
-    return { allocation, snapshots, reading };
+    return { allocation, snapshots, reading, pendingReviews };
   };
   const enforceBuildShare = (room: number, buildsInFlight: number, observed?: ReturnType<typeof observeFlow>) => {
     if (room <= 0 || flowAllocationMode !== "enforce" || flowInstance === undefined || !readFlowAllocation) return { budget: room };
-    const { allocation, snapshots } = (useSharedFlowPlan ? undefined : observed) ?? observeFlow(readFlowAllocation);
+    const { allocation, snapshots, pendingReviews } = (useSharedFlowPlan ? undefined : observed) ?? observeFlow(readFlowAllocation);
     const local = snapshots.find(row => row.snapshot.instance === flowInstance);
     const running = local?.inFlight;
     // A valid host plan has already assigned its slots. A new peer needs a share in the next plan.
@@ -5816,9 +5823,10 @@ export async function runDaemon(
         in_flight_target: opts.wipLimit ?? DEFAULT_SWEEP_POLICY.wipLimit,
         build_held: true,
       } : undefined);
-    const peerOverage = useSharedFlowPlan ? sweepFlowPeerOverage(snapshots, allocation.instances, flowInstance) : 0;
+    const peerOverage = useSharedFlowPlan ? sweepFlowPeerOverage(snapshots, allocation.instances, flowInstance, pendingReviews) : 0;
     const overage = planned === undefined ? 0 : peerOverage + Math.max(0,
-      (running?.review ?? 0) + (running?.fix ?? 0) - planned.shares.review - planned.shares.fix);
+      (running?.review ?? 0) + (pendingReviews?.get(flowInstance) ?? 0) + (running?.fix ?? 0) -
+      planned.shares.review - planned.shares.fix);
     const instance = planned === undefined ? undefined : {
       ...planned, shares: { ...planned.shares, build: Math.max(0, planned.shares.build - overage) },
     };

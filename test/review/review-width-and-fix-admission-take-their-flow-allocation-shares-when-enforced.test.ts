@@ -7,7 +7,8 @@ import { test, type TestContext } from "node:test";
 import { FLOW_SNAPSHOT_SUBDIR, type FlowSnapshot } from "#src/lib/flow-snapshot.js";
 import { initialReviewCapacityState, selectAdaptiveReviewWidth, selectRuntimeReviewWidth } from "#src/lib/review-capacity.js";
 import { writeProviderRoutingStatus } from "#src/lib/provider-routing-status.js";
-import { buildSweepEffects, claimFixAdmissionForPr, createSweepFixAdmissionController, DEFAULT_SWEEP_POLICY, fleetWithheldStageMs,
+import * as sweepModule from "#src/lib/sweep.js";
+import { buildSweepEffects, createSweepFixAdmissionController, DEFAULT_SWEEP_POLICY, fleetWithheldStageMs,
   resetReviewProviderBound, reviewProviderBound, runSweep, runSweepLightPass, withFullSweepRepairAdmission,
   type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -91,19 +92,21 @@ function fixture(t: TestContext) {
     assert.ok(capacity);
     return { review: Number(capacity.review_reservations), fix: Number(capacity.fix_admissions_available), started: started.length };
   }
-  function reserveSecondBuild() {
+  function reserveBuilds(count: number) {
     writeFileSync(join(dir, ".ledger-id"), "flow-fixture\n");
-    for (const id of ["first-build", "second-build"]) {
+    for (let i = 0; i < count; i++) {
+      const id = `running-build-${i}`;
       writeFileSync(join(dir, `${id}.json`), JSON.stringify({ schema: 1, id, instance: "core", workerClass: "implement" }));
     }
   }
-  return { dir, policyPath, publish, mode, sweep, pressure, reserveSecondBuild, dispositions: () => dispositions };
+  return { dir, policyPath, publish, mode, sweep, pressure, reserveBuilds, dispositions: () => dispositions };
 }
 
 // W1-T15012 criterion 1 in test/review/review-width-and-fix-admission-take-their-flow-allocation-shares-when-enforced.test.ts
 test("W1-T15012 criterion 1: an enforced allocation gives reviews five lanes during CPU pressure and fixes their own lane", async t => {
-  const { mode, publish, sweep, pressure } = fixture(t);
+  const { dir, mode, publish, sweep, pressure, reserveBuilds } = fixture(t);
   mode("enforce");
+  reserveBuilds(1);
   publish(NOW);
   assert.equal((await sweep(NOW)).review, 2, "one snapshot cannot establish freshness");
   publish(NOW + MINUTE);
@@ -113,6 +116,9 @@ test("W1-T15012 criterion 1: an enforced allocation gives reviews five lanes dur
     assert.ok(reading.started >= 5, surface);
     assert.equal(reading.fix, 1, surface);
   }
+  const plan = sweepModule.readSweepFlowPlan({ now: NOW + MINUTE, snapshots: [], readOnly: true,
+    hostWorkerBudget: policy.reviewCapacity.hostWorkerBudget, wipLimit: policy.wipLimit, location: { dir, scope: "local" } });
+  assert.deepEqual(plan?.instances.find(row => row.instance === "core")?.shares, { build: 1, review: 5, fix: 1 });
 
   const fixInputs = {
     hostWorkerBudget: policy.reviewCapacity.hostWorkerBudget, queueDepth: 2,
@@ -191,7 +197,7 @@ test("W1-T15012 criterion 1: an enforced allocation gives reviews five lanes dur
 });
 
 test("W1-T15012 criterion 2: the host budget holds across instances, including zero shares, with legacy fallback", async t => {
-  const { mode, publish, sweep, reserveSecondBuild } = fixture(t);
+  const { mode, publish, sweep, reserveBuilds } = fixture(t);
   mode("enforce");
   publish(NOW);
   const legacy = await sweep(NOW);
@@ -202,7 +208,7 @@ test("W1-T15012 criterion 2: the host budget holds across instances, including z
   assert.deepEqual([peer.review, peer.fix, peer.started], [0, 0, 0], "peer's budget goes to its build");
   assert.equal(core.review + core.fix + 1, 7, "core's reviews, fixes and single build fit its total");
   assert.equal(7 + 1, policy.reviewCapacity.hostWorkerBudget);
-  reserveSecondBuild();
+  reserveBuilds(2);
   const draining = await sweep(NOW + MINUTE);
   assert.deepEqual([draining.review, draining.fix], [4, 0], "existing workers can outlive a smaller build share");
   assert.deepEqual(await sweep(NOW + MINUTE, "missing"), { review: 0, fix: 0, started: 0 },
@@ -282,7 +288,7 @@ test("separate sweep processes cannot take the same last fix slot", t => {
   const flow = { limit: 1, location: { dir, scope: "local" as const } };
   const inputs = { hostWorkerBudget: 8, activeWorkers: 0, queueDepth: 2, reviewReservations: 0, fixShare: 1 };
   const controller = createSweepFixAdmissionController({ ...inputs, surface: "light" });
-  const owner = claimFixAdmissionForPr(lockDir, pr(1), controller.claim, undefined, undefined, flow);
+  const owner = sweepModule.claimFixAdmissionForPr(lockDir, pr(1), controller.claim, undefined, undefined, flow);
   assert.ok(owner.admitted);
   t.after(() => owner.release?.());
 

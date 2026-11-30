@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
@@ -116,7 +118,10 @@ test("W1-T15011 criterion 1: the daemon rechecks the live build share when concu
     { mode: "shadow", reading: one, expected: 3 },
     { mode: "enforce", reading: one, expected: 1, shared: true },
     { mode: "enforce", reading: one, expected: 0, shared: true, newPeer: true },
+    { mode: "enforce", reading: one, expected: 0, shared: true, rollover: true },
   ] as const) {
+    const rollover = "rollover" in scenario;
+    let pendingClaim: string | undefined;
     writeFileSync(policy, `sweep: { flowAllocation: { mode: { value: ${scenario.mode}, origin: proposal } } }\n`);
     const running = new Map<string, (result: RunResult) => void>();
     const started: string[] = [];
@@ -129,7 +134,7 @@ test("W1-T15011 criterion 1: the daemon rechecks the live build share when concu
       : undefined;
     const run = runDaemon(all, {
       ...hostIndependentDaemonDeps(),
-      now: () => new Date(now),
+      now: () => new Date(rollover ? now + 1 : now),
       refreshMerged: () => id => merged.has(id),
       refreshMergedAsync: async () => id => merged.has(id),
       readFlowAllocation: () => ({ snapshots, unreadable_snapshots: 0 }),
@@ -158,7 +163,38 @@ test("W1-T15011 criterion 1: the daemon rechecks the live build share when concu
     try {
       await setImmediate();
       assert.deepEqual(started, initial);
-      if (location !== undefined) {
+      if (rollover && location !== undefined) {
+        const hostWorkerBudget = DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget;
+        const incumbent: ObservedFlowSnapshot = {
+          ...zero, snapshot: { ...zero.snapshot, instance: "incumbent", stages: {
+            ...zero.snapshot.stages, fleet: { ...zero.snapshot.stages.fleet, failing: 0 },
+          } },
+          inFlight: { review: 7, build: 0, fix: 0 },
+        };
+        const idlePeer: ObservedFlowSnapshot = {
+          ...one, snapshot: { ...one.snapshot, runnableTasks: 0, stages: {
+            fleet: { checks_running: 0, awaiting_review: 0, failing: 0, ready: 0 },
+            operator: { checks_running: 0, awaiting_review: 0, failing: 0, ready: 0 },
+          } },
+        };
+        const publish = (at: number) => [incumbent, idlePeer].map(row => ({
+          ...row, snapshot: { ...row.snapshot, publishedAt: new Date(at).toISOString() },
+        }));
+        const first = now - 3 * minute;
+        const next = first + minute;
+        readSweepFlowPlan({ location, now: first, snapshots: publish(first), hostWorkerBudget, wipLimit: base.wipLimit });
+        const old = readSweepFlowPlan({ location, now: next, snapshots: publish(next), hostWorkerBudget, wipLimit: base.wipLimit });
+        assert.equal(old?.expiresAt, now);
+        assert.equal(old?.instances.find(row => row.instance === "incumbent")?.shares.review, 8);
+        const id = randomUUID();
+        const dir = join(location.dir, ".sweep-flow-reviews");
+        mkdirSync(dir);
+        pendingClaim = join(dir, `${id}.lock`);
+        writeFileSync(pendingClaim, JSON.stringify({
+          instance: "incumbent", run_id: id, pid: process.pid, host: hostname(), startedAt: new Date().toISOString(),
+        }));
+        snapshots = [incumbent, { ...idlePeer, snapshot: { ...idlePeer.snapshot, runnableTasks: 1 } }];
+      } else if (location !== undefined) {
         const hostWorkerBudget = DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget;
         const first = now - minute;
         const newPeer = "newPeer" in scenario;
@@ -186,12 +222,21 @@ test("W1-T15011 criterion 1: the daemon rechecks the live build share when concu
       assert.equal(started.length - initial.length, scenario.expected);
       if (scenario.mode === "enforce") {
         assert.ok(holds.some(row => row?.reason === "flow allocation" &&
-          row.build_share === scenario.expected && row.builds_in_flight === scenario.expected && row.review_backlog === 20));
+          row.build_share === scenario.expected && row.builds_in_flight === scenario.expected && row.review_backlog === (rollover ? 0 : 20)));
       }
       if (scenario.expected === 0) {
         // Moving to a new dispatch tick must not immediately bypass the refill hold.
         assert.ok(tickHolds.some(row => row?.build_share === 0 && row.open_pull_requests === scenario.reading.snapshot.open.total &&
           row.in_flight_target === 24));
+      }
+      if (rollover && pendingClaim !== undefined && location !== undefined) {
+        const current = readSweepFlowPlan({ location, now: now + 1, snapshots: [], readOnly: true,
+          hostWorkerBudget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget, wipLimit: base.wipLimit });
+        assert.equal(current?.instances.find(row => row.instance === "incumbent")?.shares.review, 7);
+        assert.equal(current?.instances.find(row => row.instance === "core")?.shares.build, 1);
+        unlinkSync(pendingClaim);
+        for (let i = 0; i < 10 && started.length === initial.length; i++) await setImmediate();
+        assert.equal(started.length - initial.length, 1, "the new plan admits the peer build after the pending review releases");
       }
     } finally {
       stopped = true;
