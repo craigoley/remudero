@@ -66,7 +66,10 @@ const text = (value: unknown): string | undefined => (typeof value === "string" 
  * W1-T15387: THE KIND OF RED A ROUND WAS SENT AGAINST. An enum, never free text: a check name or claim a PR controls can
  * only choose among these, so it can neither grow the key space without bound nor reach a prompt.
  */
-export type FixRedKind = "ci" | "codeql" | "review-proof" | "review-semantic" | "conflict" | "other";
+const FIX_RED_KINDS = ["ci", "codeql", "review-proof", "review-semantic", "conflict", "other"] as const;
+export type FixRedKind = (typeof FIX_RED_KINDS)[number];
+
+const isFixRedKind = (value: unknown): value is FixRedKind => FIX_RED_KINDS.some(kind => kind === value);
 
 /** A round's red and PR identity. The bucket counts the task's same-kind dispatches, capped at 3. */
 export interface FixRoutingContext {
@@ -177,8 +180,9 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
     for (const { row } of dispatches) {
       const id = text(row.round_id);
       if (id !== undefined && dispatched.has(id)) continue;
-      const { kind, family } = typeof row.red_kind === "string"
-        ? { kind: row.red_kind as FixRedKind, family: text(row.red_family) ?? "" } : fixRedKindOf(row);
+      const { kind, family } = isFixRedKind(row.red_kind)
+        ? { kind: row.red_kind, family: row.red_kind === "ci" ? text(row.red_family) ?? "" : "" }
+        : fixRedKindOf(row);
       const taskId = text(row.task_id);
       const subject = routingSubject(taskId, row.repair_pr_url ?? row.pr_url);
       const key = bucketKey(taskId, subject, kind);
@@ -381,7 +385,11 @@ export function fixRoutingWeights(
   }
   // The row names EVERY arm the evidence holds for a provider in play, drawn or not, so no acceptance rate is hidden.
   for (const stats of evidence.arms) {
-    if (seen.has(`${stats.provider}\u0000${stats.model}`) || !served.has(stats.provider)) continue;
+    const key = `${stats.provider}\u0000${stats.model}`;
+    if (seen.has(key) || !served.has(stats.provider)) continue;
+    const levels = evidence.context?.levels.get(key);
+    const { alpha, beta } = contextualPosterior(evidence.priorWeight * evidence.priorMean + stats.acceptedWeight,
+      evidence.priorWeight * (1 - evidence.priorMean) + stats.refusedWeight, levels, evidence.priorWeight);
     arms.push({
       provider: stats.provider,
       model: stats.model,
@@ -389,9 +397,10 @@ export function fixRoutingWeights(
       acceptedWeight: stats.acceptedWeight,
       refusedWeight: stats.refusedWeight,
       nEff: stats.nEff,
-      alpha: evidence.priorWeight * evidence.priorMean + stats.acceptedWeight,
-      beta: evidence.priorWeight * (1 - evidence.priorMean) + stats.refusedWeight,
+      alpha,
+      beta,
       draw: null,
+      ...(levels ? { levels } : {}),
     });
   }
   const nEffMin = served.size > 0 ? Math.min(...[...served.values()].map((arm) => arm.nEff)) : 0;
@@ -471,7 +480,7 @@ export function fixRoutingDecisionFields(input: {
         // null: this provider serves a different arm at this decision, so this arm held no share of it.
         p_headroom: p ? p.headroom : null,
         p_final: p ? p.final : null,
-        ...(arm.levels ? { context_levels: arm.levels } : {}),
+        ...(weights.context ? { context_levels: arm.levels ?? {} } : {}),
       };
     }),
     ...(weights.context ? { context: { kind: weights.context.kind, family: weights.context.family,
@@ -513,7 +522,7 @@ function projectEvidence(row: Row): Row {
   if (row.step === "fix.dispatch") {
     const prUrl = text(row.repair_pr_url) ?? text(row.pr_url);
     if (prUrl !== undefined) projected.repair_pr_url = prUrl;
-    const { kind, family } = typeof row.red_kind === "string" ? { kind: row.red_kind, family: text(row.red_family) ?? "" } : fixRedKindOf(row);
+    const { kind, family } = fixRedKindOf(row);
     projected.red_kind = kind;
     projected.red_family = family;
   }
@@ -527,7 +536,7 @@ function projectEvidenceLine(row: Row, line: string): Row {
 async function readEvidence(stateDir: string, since: string, stats?: FixRoutingReadStats): Promise<Row[]> {
   const memo = createLedgerRotationMemo(
     (rows) => rows.filter((row) => typeof row.step === "string" && EVIDENCE_STEPS.includes(row.step)),
-    { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "3" },
+    { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "4" },
       pattern: EVIDENCE_PATTERN, projectLine: projectEvidenceLine },
   );
   const live: Row[] = [];
