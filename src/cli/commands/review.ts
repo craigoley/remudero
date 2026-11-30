@@ -798,16 +798,22 @@ async function readSharedReviewStatusHistory(owner: string, repo: string, prUrl:
 /** W1-T14179 (invariant no-silent-override): why a PASS may not replace another run's standing FAIL on this head,
  *  input and reviewer code (an unknown code on either side counts as the same). A criterion is answered when its own proof executed and passed where the FAIL's proof did not, or when the
  *  reproduced-failure rule recorded it addressed. A FAIL whose criteria are unreadable is never answered. */
-export function passDisputesStandingFailure(verdict: Pick<ReviewVerdict, "state" | "criteria">, headSha: string, writer: ReviewWriter,
+export function passDisputesStandingFailure(verdict: Pick<ReviewVerdict, "state" | "criteria" | "verdictFlipMajority">, headSha: string, writer: ReviewWriter,
   history: ReviewStatusHistory, answeredClaims: ReadonlySet<string> = new Set()): ReviewPassDispute | undefined {
   if (verdict.state !== "success" || history.kind !== "readable") return undefined;
   const standing = (history as SharedReviewStatusHistory).standingFailure;
   if (standing === undefined || standing.headSha !== headSha || standing.runId === writer.runId) return undefined;
   if (standing.inputDigest !== undefined && writer.inputDigest !== undefined && standing.inputDigest !== writer.inputDigest) return undefined;
   if (standing.codeSha !== undefined && writer.codeSha !== undefined && standing.codeSha !== writer.codeSha) return undefined;
+  const majority = verdict.verdictFlipMajority;
+  const majoritySettledClaims = new Set(standing.inputDigest !== undefined && writer.inputDigest !== undefined &&
+    standing.inputDigest === writer.inputDigest && majority !== undefined && Number.isInteger(majority.samples) && majority.samples >= 3 &&
+    Array.isArray(majority.rawMet) && majority.rawMet.length === verdict.criteria.length && majority.rawMet.every((met) => typeof met === "boolean") &&
+    Array.isArray(majority.met) && majority.met.length === verdict.criteria.length && majority.met.every((met) => typeof met === "boolean")
+    ? verdict.criteria.flatMap((criterion, index) => criterion.met && majority.met[index] === true ? [criterion.claim.trim()] : []) : []);
   const answers = (failed: { claim: string; reason: string }): boolean => {
     const matches = verdict.criteria.filter((criterion) => criterion.claim.trim() === failed.claim);
-    return answeredClaims.has(failed.claim) || (matches.length === 1 && matches[0]!.met && matches[0]!.proof_exec === "executed_pass" &&
+    return answeredClaims.has(failed.claim) || majoritySettledClaims.has(failed.claim) || (matches.length === 1 && matches[0]!.met && matches[0]!.proof_exec === "executed_pass" &&
       failed.reason !== "" && !/proof executed and PASSED/i.test(failed.reason));
   };
   const unanswered = standing.unmet.length === 0 ? ["the FAIL names no readable criterion"]
@@ -2448,7 +2454,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   if (!suppressed && !args.shadow && args.ledgerPath && inputDigest !== undefined) {
     const mets = verdict.criteria.map((c) => c.met);
     const flip = decideVerdictFlip(mets, verdictFlipSamples(priorReviewRows(), { prUrl, headSha, inputDigest, contractDigest, count: mets.length }));
-    if (flip.kind === "majority") verdict = applyVerdictMajority(verdict, flip.met, flip.samples);
+    if (flip.kind === "majority") verdict = { ...applyVerdictMajority(verdict, flip.met, flip.samples),
+      verdictFlipMajority: { rawMet: mets, met: [...flip.met], samples: flip.samples } };
     else if (flip.kind === "tiebreak") {
       verdictFlip = { met: mets, contractDigest };
       replayInput = { ...replayInput, verdict_flip_tiebreak: true };

@@ -885,6 +885,8 @@ export interface ReviewVerdict {
   /** W1-T15002: milliseconds this review's proof children waited for host CPU pressure to leave a free core. */
   proofCpuWaitMs?: number;
   criteria: CriterionVerdict[];
+  /** W1-T15409: the raw reading and settled per-criterion majority that produced this posted verdict. */
+  verdictFlipMajority?: { rawMet: boolean[]; met: boolean[]; samples: number };
   /** True when the diff adds tests that assert nothing (a global fail signal). */
   testTheater: boolean;
   /** One-line human summary, safe to use as the commit-status description. */
@@ -7588,9 +7590,18 @@ export function verdictFlipSamples(rows: readonly Record<string, unknown>[],
     if (row.pr_url !== key.prUrl || row.head_sha !== key.headSha || row.review_input_digest !== key.inputDigest) continue;
     let met: boolean[] | undefined;
     if (row.step === "review.posted" && (row.state === "success" || row.state === "failure")) {
-      const verdict = row.decision_verdict as { reviewContractDigest?: unknown } | undefined;
+      const verdict = row.decision_verdict as { reviewContractDigest?: unknown; verdictFlipMajority?: unknown } | undefined;
       if (verdict?.reviewContractDigest !== key.contractDigest) continue;
-      met = metsOf(verdict, key.count);
+      if (verdict.verdictFlipMajority !== undefined) {
+        const majority = verdict.verdictFlipMajority as { rawMet?: unknown; met?: unknown; samples?: unknown } | null;
+        const rawMet = majority?.rawMet, majorityMet = majority?.met;
+        // A malformed majority record is not a legacy row: falling back to the rewritten criteria would lose the
+        // raw sample again and could manufacture a majority. Legacy posted rows have no marker and remain readable.
+        if (!Array.isArray(rawMet) || rawMet.length !== key.count || !rawMet.every((m) => typeof m === "boolean") ||
+            !Array.isArray(majorityMet) || majorityMet.length !== key.count || !majorityMet.every((m) => typeof m === "boolean") ||
+            !Number.isInteger(majority?.samples) || Number(majority?.samples) < 3) continue;
+        met = rawMet as boolean[];
+      } else met = metsOf(verdict, key.count);
     } else if (row.step === "review.semantic_incomplete" && row.reason === VERDICT_FLIP_TIEBREAK) {
       if (row.review_contract_digest !== key.contractDigest || !Array.isArray(row.flip_met) || row.flip_met.length !== key.count) continue;
       met = row.flip_met.every((m) => typeof m === "boolean") ? (row.flip_met as boolean[]) : undefined;

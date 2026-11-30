@@ -73,7 +73,6 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
     { when: "pulls/1", stdout: JSON.stringify({ number: 1, html_url: prUrl, state: "open", merged_at: null, head: { ref: "b", sha: head } }) },
     { when: "pr diff", stdout: CODE_DIFF(target) },
     { when: "pr view", stdout: '{"state":"OPEN"}' },
-    { when: "/statuses?", stdout: "[[]]" },
     { when: "/status", stdout: '{"statuses":[]}' },
     { when: "api ", stdout: "{}" },
   ], { kind: "verdict-flip-review", parent: ownedFixtureDir(t, "verdict-flip-gh").dir });
@@ -100,7 +99,21 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
         run_id: runId, task_id: "W1-T15409", step: health.reviewerShadowStep(step, opts.shadow === true), ...extra,
       }),
       say: () => {}, account: (worker: unknown) => worker, spawnReviewer: true, readReviewReuseFacts: () => undefined,
-      readReviewStatusHistory: opts.readReviewStatusHistory,
+      // Model the real status plus review comment posted by an earlier run. In particular, the first FAIL is
+      // presented to the third-run majority PASS as a standing failure for this same head, input and reviewer code.
+      readReviewStatusHistory: opts.readReviewStatusHistory ?? (async () => {
+        const priorFailure = posted(readLedgerLines(ledgerPath)).findLast(row => row.state === "failure");
+        if (!priorFailure) return { kind: "readable", failures: [] };
+        const prior = priorFailure.decision_verdict as review.ReviewVerdict;
+        const status = { context: "remudero-review", state: "failure", description: prior.summary };
+        const body = `**remudero-review=failure**\n${prior.criteria.filter(c => !c.met)
+          .map(c => `1. ${c.claim}\n   ${c.reason}`).join("\n")}\n` +
+          reviewCommand.reviewWriterMarker(String(priorFailure.run_id), String(priorFailure.review_input_digest),
+            typeof priorFailure.reviewer_code_sha === "string" ? priorFailure.reviewer_code_sha : undefined);
+        const comment = { commit_id: String(priorFailure.head_sha), body, submitted_at: "2026-11-30T00:00:00Z" };
+        const standingFailure = reviewCommand.standingReviewFailureFromHistory([status], [comment], head);
+        return { kind: "readable", failures: [], ...(standingFailure ? { standingFailure } : {}) } as review.ReviewStatusHistory;
+      }),
       runtimeImageSha: null,
       reviewerSpawnWorker: async (args: { prompt: string }) => {
         prompts.push(args.prompt);
@@ -138,6 +151,8 @@ test("W1-T15409 criterion 1: a re-review that flips a verdict on the same input 
   assert.equal(third.verdict.verdictWithheld, undefined);
   assert.equal(third.verdict.state, "success", "two of three samples read met");
   assert.equal(third.verdict.criteria[0]!.met, true);
+  assert.deepEqual((posted(third.rows).at(-1)!.decision_verdict as review.ReviewVerdict).verdictFlipMajority,
+    { rawMet: [true], met: [true], samples: 3 }, "the ledger retains the raw reading and the settled majority");
   assert.equal(posted(third.rows).length, 2);
 });
 
@@ -190,6 +205,9 @@ test("W1-T15409 criterion 2: samples count only the same PR, head, input and con
     { step: "review.semantic_incomplete", reason: "downgrade-unclassified", pr_url: "u", head_sha: "h", review_input_digest: "d" },
   ];
   assert.deepEqual(review.verdictFlipSamples(rows, key), [[true, false], [false, false]]);
+  assert.deepEqual(review.verdictFlipSamples([row({ decision_verdict: { reviewContractDigest: "c", criteria: [{ met: true }, { met: true }],
+    verdictFlipMajority: { rawMet: [false, true], met: [true, true], samples: 3 } } })], key), [[false, true]],
+  "a settled row contributes its raw review as a sample, not its rewritten majority");
   assert.deepEqual(review.decideVerdictFlip([true, false], []), { kind: "agree" });
   assert.deepEqual(review.decideVerdictFlip([true, false], [[true, false]]), { kind: "agree" });
   assert.deepEqual(review.decideVerdictFlip([true, true], [[true, false]]), { kind: "tiebreak", samples: 2 });
