@@ -780,6 +780,9 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "daemon.memory_exit",
   "daemon.memory_drain.completed",
   "daemon.signal_exit",
+  // W1-T15427: stoppedCycleRow reads how a signal stop's drain went from these.
+  "daemon.signal_drain.started",
+  "daemon.signal_drain.completed",
   "daemon.headroom_reserve.escalated",
   // W1-T12440: `buildHeadroomRecoveryCandidates` (lib/headroom-recovery.ts) skips escalations this
   // row already retired; dropping it re-lists issues every sweep to re-learn a closed retirement.

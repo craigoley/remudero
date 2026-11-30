@@ -316,6 +316,9 @@ export function startDaemonSreLane(
 /** Terminal loop states. Headroom exhaustion and pause idle in process to avoid supervisor relaunch
  * loops (W1-T197; 2026-07-22); stale exits to load newer code through a restart (W1-T126). */
 
+/** W1-T15427: drains in-flight work for a signal stop, then resolves; the caller exits after it. */
+export type SignalDrain = (signal: NodeJS.Signals) => Promise<void>;
+
 export type DaemonStopReason = "stopped" | "blocked" | "max_reached" | "error" | "stale" | "heap_pressure" | "idle_starved";
 
 /** Filesystem-free idle fallback; daemonCommand supplies the live policy value (W1-T253).
@@ -2003,6 +2006,9 @@ export interface DaemonDeps {
   /** W1-T11327: read and delete the `RESTART_REQUESTED` marker, consumed once. A defined return asks this process to
    *  leave through its freshness exit (DAEMON_EXIT_STALE), leaving run children for the next boot to adopt. */
   consumeRestartRequest?: () => { origin: string; requestedAt: string; codeSha?: string } | null;
+  /** W1-T15427: receives the drain a SIGTERM runs before the process exits (daemonCommand's `onSignal`): the drain the
+   *  freshness exit takes, bounded by the predicted end of the work in flight. The returned function withdraws it. */
+  registerSignalDrain?: (drain: SignalDrain) => () => void;
   /** W1-T14545: a freshness restart hands off to a standby while `state/daemon-handoff.on` exists. Absent: today's exit. */
   handoff?: DaemonHandoff;
   /** W1-T14662: whether a successor booting now would adopt the run child in `dir` (run-child.ts `runChildHandsOver`). Under
@@ -5956,9 +5962,12 @@ export async function runDaemon(
     pauseReview.reported = 0;
   };
   let ownedServicesClosed = false;
+  // W1-T15427: set once the signal drain is registered; a signal after the loop ends takes the caller's immediate exit.
+  let withdrawSignalDrain: (() => void) | undefined;
   const closeOwnedServices = async (report: typeof emitLog = log): Promise<void> => {
     if (ownedServicesClosed) return;
     ownedServicesClosed = true;
+    withdrawSignalDrain?.();
     repositoryMaintenanceStopped = true;
     dueRungsStopped = true;
     if (dueRungsTimer) clearInterval(dueRungsTimer);
@@ -6732,7 +6741,7 @@ export async function runDaemon(
   type DrainPrediction = { kind: string; wait_ms: number; source: DerivedDrainWait["source"] | "no_history"; samples: number;
     lanes: ReadonlyArray<{ run_id: string; age_s: number; remaining_s?: number; basis?: string }> };
   type DrainDeadline = { deadlineMs: number; source: "derived" | "no_history" | "limit"; derivedWaitMs: number;
-    predictions: DrainPrediction[]; ledgerUnreadable?: string };
+    predictions: DrainPrediction[]; ledgerUnreadable?: string; uncapped?: true };
   const deriveLatchDrainDeadline = (latchAtMs: number): DrainDeadline => {
     let lines: readonly string[] = [];
     let ledgerUnreadable: string | undefined;
@@ -6763,7 +6772,8 @@ export async function runDaemon(
       ...(ledgerUnreadable === undefined ? {} : { ledgerUnreadable }) };
   };
   const drainDeadlineFields = (deadline: DrainDeadline, withPredictions: boolean): Record<string, unknown> => ({
-    deadline_source: deadline.source, derived_wait_ms: deadline.derivedWaitMs, max_drain_wait_ms: freshnessMaxDrainWaitMs,
+    deadline_source: deadline.source, derived_wait_ms: deadline.derivedWaitMs,
+    ...(deadline.uncapped ? {} : { max_drain_wait_ms: freshnessMaxDrainWaitMs }),
     drain_deadline_at: fixedClock(deadline.deadlineMs).iso(),
     ...(withPredictions ? { predictions: deadline.predictions } : {}),
     ...(deadline.ledgerUnreadable === undefined ? {} : { ledger_unreadable: deadline.ledgerUnreadable }),
@@ -6924,8 +6934,8 @@ export async function runDaemon(
     }
   };
   const drainBeforeRestart = async (
-    stepPrefix: "daemon.freshness_drain" | "daemon.memory_drain", latchAtMs?: number, pass?: ExitPass,
-    exitDeadlineAtMs?: number,
+    stepPrefix: "daemon.freshness_drain" | "daemon.memory_drain" | "daemon.signal_drain", latchAtMs?: number, pass?: ExitPass,
+    exitDeadlineAtMs?: number, signalDeadline?: DrainDeadline,
   ): Promise<void> => {
     const fromLatch = stepPrefix === "daemon.freshness_drain" && latchAtMs !== undefined &&
       latchDrain?.latchAtMs === latchAtMs && !latchDrain.done ? latchDrain : undefined;
@@ -6944,7 +6954,7 @@ export async function runDaemon(
     const reviewsAtExit = inFlightReviewRunsNow();
     const reviewsAtFreshness = reviewsAtExit.length;
     const latchStarted = fromLatch?.started === true ? fromLatch : undefined;
-    const latchDeadline = stepPrefix === "daemon.freshness_drain" ? (fromLatch ?? latchDrain)?.deadline : undefined;
+    const latchDeadline = stepPrefix === "daemon.freshness_drain" ? (fromLatch ?? latchDrain)?.deadline : signalDeadline;
     if (detachedAtFreshness > 0 || reviewsAtFreshness > 0 || directMergesAtFreshness > 0 ||
         inboxDraftBatchesInFlight() > 0 || latchStarted || hasChildrenLeft || pass?.overlapped) {
       const drainStartedAtMs = latchStarted ? latchStarted.latchAtMs : exitAtMs;
@@ -7003,7 +7013,8 @@ export async function runDaemon(
       });
       // An overlapping sweep can start the rung at its tail. Check after that pass, using the same deadline.
       const passDrain = pass?.overlapped ? passWithinLimit(pass) : Promise.resolve();
-      const draftDeadlineMs = Math.min(
+      // W1-T15427: a signal drain's inbox batches share its derived deadline, which no maxDrainWaitMs caps.
+      const draftDeadlineMs = signalDeadline ? signalDeadline.deadlineMs : Math.min(
         exitDeadlineAtMs ?? fromLatch?.windowDeadlineMs ?? exitAtMs + sweepWallClockBoundMs,
         pass?.limitAtMs ?? exitAtMs + freshnessMaxDrainWaitMs,
       );
@@ -7080,6 +7091,7 @@ export async function runDaemon(
           ...(latchDeadline ? drainDeadlineFields(latchDeadline, false) : {}),
           ...(pass ? { pre_exit_pass: pass.kind, pass_overlap_ms: pass.overlapMs } : {}),
         } : {}),
+        ...(signalDeadline ? { exit_bound_ms: Math.max(reviewBoundMs, detachedBoundMs), ...drainDeadlineFields(signalDeadline, false) } : {}),
         ...(fromLatch ? {
           admitted_after_latch: afterLatch().length,
           abandoned_admitted_after_latch: afterLatch().filter((review) => !settled.has(review)).length,
@@ -7090,6 +7102,29 @@ export async function runDaemon(
       freshnessPhases.drain = (freshnessPhases.drain ?? 0) + Math.max(0, daemonClock.now() - exitAtMs - (pass?.overlapMs ?? 0));
     }
   };
+  // W1-T15427 — A SIGTERM TAKES THE RESTART DRAIN. 11-16..11-30, 24 core boots followed a predecessor's
+  // daemon.signal_exit with no drain row: a deploy or operator recreate killed its in-flight reviews uncounted. The
+  // drain is the freshness exit's own, with nothing latched: its bound is the predicted end of the work in flight at
+  // the signal (deriveLatchDrainDeadline), never capped by maxDrainWaitMs, so measured work alone sets the wait. Its
+  // started row is written before the first await, so a kill mid-drain still leaves the inventory. Admission holds
+  // work that would not end by that bound (restartAdmission); the loop's next tick waits for the drain and stops.
+  let signalStop: { signal: NodeJS.Signals; drained: Promise<void> } | undefined;
+  const drainForSignal: SignalDrain = (signal) => {
+    if (signalStop) return signalStop.drained;
+    closeDirectMergeAdmissions("signal_exit");
+    const startedAtMs = daemonClock.now();
+    const derived = deriveLatchDrainDeadline(startedAtMs);
+    const deadline: DrainDeadline = { ...derived, deadlineMs: startedAtMs + derived.derivedWaitMs, uncapped: true,
+      source: derived.predictions.some((prediction) => prediction.source === "no_history") ? "no_history" : "derived" };
+    const lengths = measuredReviewLength();
+    restartWindow = { latchAtMs: startedAtMs, ...restartWindow, exitDrainBegun: true, deadlineMs: deadline.deadlineMs,
+      held: restartWindow?.held ?? 0, lengths: { review: lengths.codeMs ?? lengths.ms, "plan-review": lengths.planMs ?? lengths.ms,
+        "fix-dispatch": lengths.fixMs } };
+    const drained = drainBeforeRestart("daemon.signal_drain", undefined, undefined, deadline.deadlineMs, deadline);
+    signalStop = { signal, drained };
+    return drained;
+  };
+  if (deps.registerSignalDrain) withdrawSignalDrain = deps.registerSignalDrain(drainForSignal);
 
   // One stale-exit path for both freshness boundaries. Both must preserve the same install, bounded pass, named
   // ledger and stale summary contract; duplicating that sequence would let them drift (W1-T2845).
@@ -8479,6 +8514,11 @@ export async function runDaemon(
 
     // Fleet control: checked first, every tick, so a hard STOP wins any race against PAUSE and against
     // picking up the next task. Neither check can interrupt a task already running (W1-T11).
+    // W1-T15427: a signal drain in progress admits nothing more; the caller exits once it settles.
+    if (signalStop) {
+      await signalStop.drained.catch(() => {});
+      return summary("stopped", `${signalStop.signal} received; drained`);
+    }
     const stopped = deps.checkStop?.();
     if (stopped) {
       log("daemon.stop", { detail: stopped });

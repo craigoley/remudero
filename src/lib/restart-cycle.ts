@@ -88,6 +88,31 @@ export interface StoppedCycleRow {
   head_changed: boolean | null;
   /** Only on a `signal` cycle: the signal the predecessor received. */
   signal?: unknown;
+  /** Only on a `signal` cycle (W1-T15427): how its drain went. `cut_short` started and never completed: the process was
+   *  killed inside it. `not_run` wrote no drain: a signal before or after the loop, an older daemon, or a SIGINT. */
+  drain?: SignalDrainOutcome;
+  /** Only on a `signal` cycle: the reviews in flight when its drain began, and those its bound gave up; null unknown. */
+  in_flight_reviews?: number | null;
+  abandoned_in_flight_reviews?: number | null;
+  drain_ms?: number | null;
+}
+
+export type SignalDrainOutcome = "completed" | "cut_short" | "nothing_in_flight" | "not_run";
+
+const count = (n: unknown): number | null => typeof n === "number" && Number.isInteger(n) && n >= 0 ? n : null;
+
+/** W1-T15427: the drain a SIGTERM ran, from the rows daemon.signal_exit and drainForSignal (daemon.ts) wrote after it. */
+function signalDrainFields(exit: TimedRow, after: readonly TimedRow[]): Pick<StoppedCycleRow,
+  "drain" | "in_flight_reviews" | "abandoned_in_flight_reviews" | "drain_ms"> {
+  const started = after.find(r => r.row.step === "daemon.signal_drain.started");
+  const completed = after.find(r => r.row.step === "daemon.signal_drain.completed");
+  // No started row after a begun drain: drainBeforeRestart writes none when nothing is in flight.
+  const drain: SignalDrainOutcome = completed ? "completed" : started ? "cut_short"
+    : exit.row.drain === "begun" ? "nothing_in_flight" : "not_run";
+  const none = drain === "nothing_in_flight" ? 0 : null;
+  return { drain, in_flight_reviews: count((started ?? completed)?.row.in_flight_reviews) ?? none,
+    abandoned_in_flight_reviews: count(completed?.row.abandoned_in_flight_reviews) ?? none,
+    drain_ms: count(completed?.row.duration_ms) ?? none };
 }
 
 const headSha = (row: Row | undefined): string | undefined =>
@@ -113,7 +138,7 @@ export function stoppedCycleRow(rows: readonly Row[], startAtMs: number): Stoppe
     predecessor_last_row_at: iso(own.at(-1)?.ms), predecessor_run_id: priorBoot.row.run_id ?? null,
     old_sha: oldSha ?? null, new_sha: newSha ?? null,
     head_changed: oldSha !== undefined && newSha !== undefined ? oldSha !== newSha : null,
-    ...(kind === "signal" ? { signal: end!.row.signal ?? null } : {}),
+    ...(kind === "signal" ? { signal: end!.row.signal ?? null, ...signalDrainFields(end!, before.filter(r => r.ms >= end!.ms)) } : {}),
   };
 }
 
