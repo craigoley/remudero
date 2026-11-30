@@ -256,6 +256,56 @@ test("W1-T15286 criterion 2: overdue CI can escalate and keep the handoff availa
   assert.equal(f.counts().reviews, 1);
 });
 
+test("W1-T15286 criterion 2: a concluded red CI gate can be repaired with a required check still absent", async (t) => {
+  const f = fixture(t);
+  await f.handOff();
+  const red = {
+    ...f.view(f.pushedHead, "red"),
+    redRequiredChecks: ["ci-gate"],
+    pendingRequiredChecks: ["coverage-ratchet"],
+  };
+  const dispatched: string[] = [];
+  await f.pass(red, "red-gate-with-missing-check", {
+    dispatchFix: (pr, evidence) => {
+      assert.equal(evidence.resumeCi, undefined);
+      dispatched.push(pr.headSha);
+      return true;
+    },
+  });
+  assert.deepEqual(dispatched, [f.pushedHead]);
+  assert.equal(f.rows.some(row => row.step === "fix.live_round_resumed"), false);
+  await f.pass(f.view(f.pushedHead, "green"), "red-gate-recovered");
+  assert.equal(f.rows.filter(row => row.step === "fix.live_round_resumed").length, 1);
+});
+
+test("W1-T15286 criterion 2: a red child check waits for its gate until the ordinary CI ceiling", async (t) => {
+  const f = fixture(t);
+  await f.handOff();
+  const now = Date.now();
+  const red = {
+    ...f.view(f.pushedHead, "red"),
+    redRequiredChecks: ["coverage-ratchet"],
+    pendingRequiredChecks: ["ci-gate"],
+    checksPendingSince: new Date(now).toISOString(),
+  };
+  const dispatched: string[] = [];
+  const repair: Partial<SweepDeps> = {
+    dispatchFix: (pr, evidence) => {
+      assert.equal(evidence.resumeCi, undefined);
+      dispatched.push(pr.headSha);
+      return true;
+    },
+  };
+  await f.pass(red, "red-child-with-live-gate", { ...repair, now: () => now });
+  assert.deepEqual(dispatched, []);
+  await f.pass(red, "red-child-with-overdue-gate", {
+    ...repair,
+    now: () => now + sweep.DEFAULT_SWEEP_POLICY.pendingCeilingMinutes * 60_000,
+  });
+  assert.deepEqual(dispatched, [f.pushedHead]);
+  assert.equal(f.rows.some(row => row.step === "fix.live_round_resumed"), false);
+});
+
 test("a resumed child reports an unstarted round when its checked-out head does not match", async (t) => {
   const f = fixture(t);
   await f.handOff();

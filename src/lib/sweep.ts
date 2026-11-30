@@ -29339,8 +29339,12 @@ async function runSweepPinned(
     const ciHandoff = deps.dryRun ? undefined : pendingFixCiHandoff(await readCiWaitRows(), pr);
     const settled = (pr.checksState === "green" || pr.checksState === "red") &&
       (pr.pendingRequiredChecks?.length ?? 0) === 0;
-    // Unsettled heads classified as blocked-ambiguous still need the existing CI recovery or escalation.
-    if (ciHandoff && (settled || disposition !== "blocked-ambiguous") &&
+    // A red ci-gate can conclude with checks that never registered. Let it and overdue red checks
+    // reach the normal recovery path, along with the stalled, absent, and overdue CI dispositions.
+    const recoverUnsettledCi = ciHandoff !== undefined && !settled && (disposition === "blocked-ambiguous" ||
+      (isBlockedCi(pr) && (redCheckNames(pr).includes(CI_GATE_CHECK_NAME) ||
+        (pendingAgeMinutes(pr, actNowMs) ?? policy.pendingCeilingMinutes) >= policy.pendingCeilingMinutes)));
+    if (ciHandoff && !recoverUnsettledCi &&
         pr.mergeState !== "dirty" && !stackParentWithdrawal && !pr.planResequenceIneligible &&
         !pr.taskRetirement && queueMembership !== "queued") {
       acted = false;
