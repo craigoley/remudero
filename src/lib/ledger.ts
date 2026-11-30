@@ -652,6 +652,12 @@ export type RiskOverrideReasonClass = (typeof RISK_OVERRIDE_REASON_CLASSES)[numb
 export const RISK_OVERRIDE_DISPOSITIONS = ["merged_by_hand", "redispatched", "abandoned"] as const;
 export type RiskOverrideDisposition = (typeof RISK_OVERRIDE_DISPOSITIONS)[number];
 
+export const DISPATCH_PICK_SCORED_STEP = "dispatch.pick_scored";
+
+export function isDispatchPickWait(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
 /** Deciding readers' steps: retain through rotation, bounded by MAX_RETAINED_LINES_PER_STEP.
  * Trap: forgetting these rows resets breakers/dedup; entries name readers and consequences.
  * Display history uses RENDER_RELEVANT_LEDGER_STEPS; daemon.boot/deploy.* heartbeats instead
@@ -667,6 +673,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "queue_judge.scorecard", // W1-T12551: the machine dispatch share reads the last completed queue-judge pass.
   "queue_judge.unavailable", // W1-T12551: and the unavailable passes after it.
   "daemon.in_flight_review_abandoned", // W1-T12229: restart-cycle recovery needs the pre-cancel review identity and age after rotation.
+  DISPATCH_PICK_SCORED_STEP, // W1-T15198: boot restores measured waits even after a quiet week.
   "dispatch.claim", // W1-T9001: promise recovery uses the earliest claim to bound its archive read.
   "memory_read.recovered", // W1-T7720: past recovery durations derive the sustained-unreadable bound.
   "sweep.fix.owner_residue_preserved", // W1-T6434: the next fix round reads the preserved patch it names.
@@ -909,6 +916,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "fix.done",
   "fix.learnings_shadow",
   "fix.learnings_outcome",
+  "fix.ci_wait_handoff", // A settled check resumes this round across a daemon restart or ledger rotation.
   "fix.live_round_resumed", // The sweep uses this row to end the round's CI wait.
   "fix.self_check", // W1-T14136: what a fix round's pre-push review left uncleared, kept for the after-deploy measure.
   "fix.progress_judged", // the sweep labels each judged PR from its newest judgement; rotated away, the label reverts to the stale strike ratio.
@@ -2136,6 +2144,9 @@ function rotateLedgerLocked(
   for (const parsed of originalOrder) {
     if (
       parsed.step && parsed.step !== OPS_CATALOG_HOLD_STEP &&
+      // A pick without a measured wait must not evict one from the bounded restart history.
+      (parsed.step !== DISPATCH_PICK_SCORED_STEP ||
+        (parsed.tsMs !== undefined && isDispatchPickWait(parsed.json?.ready_wait_ms))) &&
       (retention.retained.has(parsed.step) ||
         isModelAttributionStep(parsed.step) ||
         isHealthOrDeployStep(parsed.step) ||

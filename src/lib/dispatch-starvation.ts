@@ -2,7 +2,7 @@
  * W1-T14490 — a ready task the selector keeps ranking below the lanes it fills is named in a row.
  *
  * INVARIANT a-long-wait-is-named: an eligible task the daemon's pick leaves unpicked past
- * STARVATION_AGE_MS writes one `dispatch.starved` row per UTC day, naming its rank in the selector's
+ * the bound learned from earlier picks writes one `dispatch.starved` row per UTC day, naming its rank in the selector's
  * own ordered eligible set, the eligible count, when it became ready, the days it has waited and the
  * ids ranked above it. The selector already names a task it filters (onFiltered) and one a disjoint
  * pack passes over (onPassedOver, W1-T8771); `dispatch.pick_scored` (W1-T10028) describes only a
@@ -16,8 +16,6 @@ import type { DispatchValueContext } from "./dispatch-value.js";
 import type { Task } from "./plan.js";
 
 export const DISPATCH_STARVED_STEP = "dispatch.starved";
-/** A week ready and unpicked: past every tier's ordinary wait, short of a month of silence. */
-export const STARVATION_AGE_MS = 7 * 24 * 60 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 const OUTRANKED_LIMIT = 5;
 
@@ -28,6 +26,9 @@ export interface DispatchStarvedRow {
   readonly eligible_count: number;
   readonly ready_since: string;
   readonly waited_days: number;
+  readonly bound_ms: number;
+  readonly basis: string;
+  readonly samples: number;
   readonly priority: number | null;
   /** The head of the order: up to five ids ranked above this task. */
   readonly outranked_by: readonly string[];
@@ -38,6 +39,7 @@ export interface DispatchStarvationInput {
   readonly picked: readonly Pick<Task, "id">[];
   readonly readySinceById: ReadonlyMap<string, number>;
   readonly nowMs: number;
+  readonly bound: { readonly boundMs: number; readonly basis: string; readonly samples: number } | undefined;
   /** The UTC day (YYYY-MM-DD) of each task's newest prior `dispatch.starved` row. */
   readonly lastRowDayById: ReadonlyMap<string, string>;
 }
@@ -46,6 +48,8 @@ export const utcDayOf = (ms: number): string => fixedClock(ms).iso().slice(0, 10
 
 /** The rows this pick owes: one per starved task not already named today. Pure; never changes the pick. */
 export function observeDispatchStarvation(input: DispatchStarvationInput): DispatchStarvedRow[] {
+  const { bound } = input;
+  if (bound === undefined) return [];
   const picked = new Set(input.picked.map(task => task.id));
   const today = utcDayOf(input.nowMs);
   const rows: DispatchStarvedRow[] = [];
@@ -56,11 +60,12 @@ export function observeDispatchStarvation(input: DispatchStarvationInput): Dispa
     // An undatable task is not named: a wait nobody can measure is not evidence of one.
     if (readySince === undefined || !Number.isFinite(readySince)) return;
     const waited = input.nowMs - readySince;
-    if (waited <= STARVATION_AGE_MS) return;
+    if (waited <= bound.boundMs) return;
     named.add(task.id);
     rows.push({
       task: task.id, rank: index + 1, eligible_count: input.eligible.length,
       ready_since: fixedClock(readySince).iso(), waited_days: Math.round((waited / DAY_MS) * 10) / 10,
+      bound_ms: bound.boundMs, basis: bound.basis, samples: bound.samples,
       priority: task.priority ?? null,
       outranked_by: input.eligible.slice(0, Math.min(index, OUTRANKED_LIMIT)).map(above => above.id),
     });
