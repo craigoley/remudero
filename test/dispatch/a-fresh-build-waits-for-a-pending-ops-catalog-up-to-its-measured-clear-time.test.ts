@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { runDaemon, type OpsTaskDispatchRead } from "#src/lib/daemon.js";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { runDaemon, type DaemonDeps, type OpsTaskDispatchRead } from "#src/lib/daemon.js";
+import { createSweepWakeSignal } from "#src/lib/github-event-wake.js";
 import type { Plan, Task } from "#src/lib/plan.js";
 import { assertLintClean } from "#src/lib/task-linter.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
@@ -57,6 +59,7 @@ interface Scenario {
   onSleep?: (elapsedMs: number) => void;
   onLog?: (step: string) => void;
   onStarvation?: () => void;
+  wakeDeps?: Pick<DaemonDeps, "sleep" | "sleepUntilSweepWake" | "acknowledgeSweepWake" | "sweep" | "sweepLight" | "checkStop">;
 }
 
 async function dispatch(scenario: Scenario = {}) {
@@ -93,6 +96,7 @@ async function dispatch(scenario: Scenario = {}) {
       merged.add(id);
       return { taskId: id, runId: id, merged: true, costUsd: 0, verdict: "merged" };
     },
+    ...scenario.wakeDeps,
   }, { laneCount: scenario.laneCount ?? 1, max: scenario.max ?? 1 });
   return { starts, waits: rows.filter(row => row.step === WAIT).map(row => row.fields), rows, starvationCalls };
 }
@@ -195,6 +199,55 @@ test("a refill lane parked for source_pending is re-offered after the learned bo
   ]);
   assert.deepEqual(result.waits, [waited, { ...waited, outcome: "expired", elapsed_ms: 1_500 }]);
   assert.ok(result.rows.some(row => row.step === "dispatch.lane_parked" && row.fields.reason === "source_pending"));
+});
+
+test("a parked pending-source refill leaves successive GitHub wakes for the dispatch sweep", { timeout: 5_000 }, async () => {
+  const wake = createSweepWakeSignal(false, {
+    // Expire the short interphase clock's waits, with dispatch waits driven only by deliveries.
+    setTimer: (callback, ms) => ms < 60_000 ? setImmediate(callback) : undefined,
+    clearTimer: handle => clearImmediate(handle as NodeJS.Immediate),
+  });
+  let releaseSibling!: () => void;
+  const sibling = new Promise<void>(resolve => { releaseSibling = resolve; });
+  let stopped = false;
+  let sweeps = 0;
+
+  try {
+    const result = await dispatch({
+      resume: [RESUME, OTHER_RESUME], laneCount: 2, max: 3,
+      onStart: async id => { if (id === OTHER_RESUME) await sibling; },
+      wakeDeps: {
+        sleep: () => nextTurn(),
+        sleepUntilSweepWake: wake.sleep,
+        acknowledgeSweepWake: wake.acknowledge,
+        sweep: async () => { sweeps++; },
+        sweepLight: async () => {},
+        checkStop: () => stopped ? "fixture stop" : undefined,
+      },
+      onLog: step => {
+        if (step !== "dispatch.lane_parked") return;
+        void (async () => {
+          await nextTurn();
+          wake.wake();
+          // Let the first sweep finish and its ticker subscribe again before the next delivery.
+          await nextTurn();
+          await nextTurn();
+          wake.wake();
+          await nextTurn();
+          await nextTurn();
+          stopped = true;
+          releaseSibling();
+        })();
+      },
+    });
+    assert.deepEqual(result.starts.map(start => start.id), [RESUME, OTHER_RESUME]);
+    assert.equal(result.rows.filter(row => row.step === "dispatch.lane_parked" && row.fields.reason === "source_pending").length, 1);
+    assert.equal(result.rows.filter(row => row.step === "daemon.sweep.retriggered" && row.fields.trigger === "github-event").length, 2, "both deliveries retrigger the sweep while the refill is parked");
+    assert.equal(sweeps, 3, "the initial sweep and one full sweep for each GitHub delivery");
+  } finally {
+    releaseSibling();
+    wake.close();
+  }
 });
 
 test("a short history uses the settled maximum and a lost ledger write cannot release admission", async () => {

@@ -10207,7 +10207,8 @@ export async function runDaemon(
       laneParkedFor.set(lane, reason);
       if (reason === "source_pending" && !opsPendingWakeScheduled) {
         opsPendingWakeScheduled = true;
-        void sleepUntilSweepWake(pollIntervalMs).then(() => {
+        // Leave the single-consumer GitHub wake signal with the sweep ticker.
+        void deps.sleep(pollIntervalMs).then(() => {
           opsPendingWakeScheduled = false;
           wakeParkedLanes();
         }, (error: unknown) => {
