@@ -67,7 +67,9 @@ async function runRepair(t: TestContext, problem: Problem, files: readonly strin
   repo.git("push", "-q", "origin", branch);
   const start = repo.git("rev-parse", "HEAD");
   const rows: Array<{ step: string } & Record<string, unknown>> = [];
-  const checked: Array<{ refused?: string; verdict: number }> = [];
+  const checked: Array<{ refused?: string; unrelatedBroken: boolean; verdict: number }> = [];
+  // What the worker's checkout held for src/other.ts while the gate ran: the worker's edit, still uncommitted.
+  const worktreeAtCheck: Array<{ unrelated: string; status: string }> = [];
   let pushes = 0;
   const shouldNotWrite = () => assert.fail("this fixture refuses the scope amendment before it writes");
   const review = {
@@ -80,7 +82,10 @@ async function runRepair(t: TestContext, problem: Problem, files: readonly strin
     prUrl: "https://github.com/acme/remudero/pull/7", branch, worktreePath: repo.dir, initialSessionId: "initial", mount,
     partialRepairTypecheck: { typecheck: async (dir) => {
       const run = fixtureTypecheck(dir);
-      checked.push({ refused: existsSync(join(dir, refused)) ? readFileSync(join(dir, refused), "utf8") : undefined, verdict: run.status });
+      worktreeAtCheck.push({ unrelated: readFileSync(join(repo.dir, unrelated), "utf8"),
+        status: repo.git("--no-optional-locks", "status", "--porcelain", "--", unrelated) });
+      checked.push({ refused: existsSync(join(dir, refused)) ? readFileSync(join(dir, refused), "utf8") : undefined,
+        unrelatedBroken: /broken/.test(readFileSync(join(dir, unrelated), "utf8")), verdict: run.status });
       return run;
     } },
     settingsFile: join(repo.dir, "settings.json"), config: { root: repo.dir, workerProviders: { harnessCommitsFix: true } } as Config,
@@ -129,7 +134,17 @@ async function runRepair(t: TestContext, problem: Problem, files: readonly strin
     row.step === "fix.scope_amendment" || row.step === "fix.partial_repair_refused" || row.step === "fix.commit_refused" ||
     row.step === "fix.partial_repair_typecheck")
     .map(({ step, outcome, reason, paths }) => ({ step, outcome, reason, paths })) });
-  return { pushes, rows, start, head, checked, summary, remoteFile: (path: string) => remote.git("show", `${head}:${path}`) };
+  return { pushes, rows, start, head, checked, worktreeAtCheck, summary, remoteFile: (path: string) => remote.git("show", `${head}:${path}`) };
+}
+
+/** The reviewer's precondition, read while the gate ran: the worker's broken src/other.ts was still an unstaged
+ *  worktree edit, so the harness commit (commitWorkerEdits) left it out of the candidate. */
+function assertWorkerLeftUnrelatedEditOut(result: Awaited<ReturnType<typeof runRepair>>, removal: string): void {
+  assert.ok(result.worktreeAtCheck.length > 0, `${removal}: the gate typechecked`);
+  for (const seen of result.worktreeAtCheck) {
+    assert.match(seen.unrelated, /broken/, removal);
+    assert.match(seen.status, /^M src\/other\.ts$/, removal);
+  }
 }
 
 test("W1-T14818 criterion 1: a stripped tree that fails to typecheck is not pushed", async (t) => {
@@ -140,9 +155,11 @@ test("W1-T14818 criterion 1: a stripped tree that fails to typecheck is not push
     const result = await runRepair(t, "changed-type", files, true);
     assert.equal(result.pushes, 0, `${removal}: ${result.summary}`);
     assert.equal(result.head, result.start, removal);
-    // The publishable tree kept the old string answer; the worker's whole edit, with its number answer, passed.
-    assert.deepEqual(result.checked, [{ refused: 'export const answer = "old";\n', verdict: 2 },
-      { refused: "export const answer = 42;\n", verdict: 0 }], removal);
+    // The publishable tree kept the old string answer; the comparison (candidate plus refused scope edits only,
+    // never the broken src/other.ts) held the number answer and passed.
+    assertWorkerLeftUnrelatedEditOut(result, removal);
+    assert.deepEqual(result.checked, [{ refused: 'export const answer = "old";\n', unrelatedBroken: false, verdict: 2 },
+      { refused: "export const answer = 42;\n", unrelatedBroken: false, verdict: 0 }], removal);
     const receipt = result.rows.find(row => row.step === "fix.partial_repair_refused");
     assert.deepEqual(receipt?.blocked_paths, [refused], removal);
     assert.equal(receipt?.head_sha, result.start, removal);
@@ -159,7 +176,9 @@ test("W1-T14818 criterion 2: an in-scope import of a refused new file holds the 
     const result = await runRepair(t, "missing-file", files, true);
     assert.equal(result.pushes, 0, `${removal}: ${result.summary}`);
     assert.equal(result.head, result.start, removal);
-    assert.deepEqual(result.checked, [{ refused: undefined, verdict: 2 }, { refused: "export const answer = 42;\n", verdict: 0 }], removal);
+    assertWorkerLeftUnrelatedEditOut(result, removal);
+    assert.deepEqual(result.checked, [{ refused: undefined, unrelatedBroken: false, verdict: 2 },
+      { refused: "export const answer = 42;\n", unrelatedBroken: false, verdict: 0 }], removal);
     const receipt = result.rows.find(row => row.step === "fix.partial_repair_refused");
     assert.deepEqual(receipt?.blocked_paths, [refused], removal);
     assert.match(String(receipt?.typecheck_output), /Cannot find module '#src\/refused\.js'/, removal);
