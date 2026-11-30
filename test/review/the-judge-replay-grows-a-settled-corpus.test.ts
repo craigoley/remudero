@@ -119,7 +119,7 @@ test("W1-T14854 criterion 6: sampling is balanced, stable and bounded by the res
   ])), () => safePrompt).cases;
   assert.equal(pool.length, 12);
 
-  const select = (items: typeof pool, budget: number) => sampleSettledJudgeCorpus(items, "fixed-digest", sample => sample.length * 0.25 <= budget);
+  const select = (items: typeof pool, budget: number) => sampleSettledJudgeCorpus(items, "fixed-digest", () => 0.25, sample => sample.length * 0.25 <= budget);
   const sample = select(pool, 1);
   assert.equal(sample.length, 4);
   assert.equal(sample.filter(row => row.expected === "low").length, 2);
@@ -207,7 +207,8 @@ test("W1-T14854 criterion 7: the measurement grower joins archived live answers 
   const archive = join(stateDir, "ledger.2026-11-27T10-26-00-000Z.ndjson.gz");
   recordRiskReplayPair(location, () => safePrompt, (step, fields) => {
     const row = { step, ...fields, ts: "2026-11-27T10:25:59.000Z" };
-    writeFileSync(archive, gzipSync(JSON.stringify(row) + "\n"));
+    // The torn row names the wanted step but does not prove it. Keep the intact row in the same archive.
+    writeFileSync(archive, gzipSync('{"step":"shadow_judge.paired","surface":"risk"\n' + JSON.stringify(row) + "\n"));
   })("shadow_judge.paired", {
     surface: "risk", decision_key: "fixture:" + settled, shadow_model: "fixture-shadow", shadow_decision: "low",
   });
@@ -286,4 +287,22 @@ test("W1-T14854 criterion 5: the shadow pool still requests fixture corpora afte
     assert.ok(cases && cases.cases.length > 0);
     assert.deepEqual(cases, loadJudgeReplayCorpus(REPO_ROOT, selected));
   }
+});
+
+test("W1-T14854 criterion 6: a costly digest prefix does not hide a larger balanced sample", () => {
+  const pool = (["low", "high"] as const).flatMap(expected =>
+    Array.from({ length: 4 }, (_, index) => ({ caseId: expected + ":" + index, role: "risk" as const, expected })));
+  const digest = "costly-first";
+  const prefix = sampleSettledJudgeCorpus(pool, digest, () => 1, sample => sample.length <= 2);
+  assert.equal(prefix.length, 2);
+  const costly = new Set(prefix.map(item => item.caseId));
+  const weight = (item: typeof pool[number]): number => costly.has(item.caseId) ? 0.8 : 0.2;
+  const estimate = (sample: readonly typeof pool[number][]): number => sample.reduce((sum, item) => sum + weight(item), 0);
+  assert.ok(estimate(prefix) > 1);
+  const reserve = (sample: readonly typeof pool[number][]): boolean => estimate(sample) <= 1;
+  const selected = sampleSettledJudgeCorpus(pool, digest, weight, reserve);
+  assert.equal(selected.length, 4);
+  assert.ok(reserve(selected));
+  assert.equal(selected.filter(item => item.expected === "low").length, 2);
+  assert.deepEqual(sampleSettledJudgeCorpus([...pool].reverse(), digest, weight, reserve), selected);
 });

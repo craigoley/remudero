@@ -236,7 +236,8 @@ function settledReplayCase(item: SettledJudgeCase): JudgeReplayCase {
 }
 
 function budgetSettledReplay<T>(
-  rows: readonly T[], itemOf: (row: T) => JudgeReplayCase, digest: string, canReserve: (rows: readonly T[]) => boolean,
+  rows: readonly T[], itemOf: (row: T) => JudgeReplayCase, digest: string,
+  weight: (row: T) => number, canReserve: (rows: readonly T[]) => boolean,
 ): T[] {
   const fixtures: T[] = [];
   const settled = rows.flatMap(row => {
@@ -244,7 +245,7 @@ function budgetSettledReplay<T>(
     if (item.corpus !== "settled") { fixtures.push(row); return []; }
     return [{ row, caseId: item.caseId, role: item.role as SettledJudgeCase["role"], expected: item.expected }];
   });
-  const sampled = sampleSettledJudgeCorpus(settled, digest, sample =>
+  const sampled = sampleSettledJudgeCorpus(settled, digest, item => weight(item.row), sample =>
     canReserve([...fixtures, ...sample.map(item => item.row)]));
   return [...fixtures, ...sampled.map(item => item.row)];
 }
@@ -401,7 +402,10 @@ async function replayJudgeCorpusBatch(config: Config, request: JudgeReplayReques
     openWeightReservationUsd(request.model, Buffer.byteLength(judgeReplayBatchBody(request.model, cases), "utf8"),
       0, JUDGE_REPLAY_MAX_TOKENS * cases.length, price);
   const cases = includesSettledCorpus(request.corpus)
-    ? budgetSettledReplay(loaded.cases, item => item, corpusDigest!, sample => estimate(sample) <= JUDGE_REPLAY_CEILING_USD)
+    // At a fixed case count, batch size differs only by the encoded request bytes.
+    ? budgetSettledReplay(loaded.cases, item => item, corpusDigest!,
+      item => Buffer.byteLength(judgeReplayBatchBody(request.model, [item]), "utf8"),
+      sample => estimate(sample) <= JUDGE_REPLAY_CEILING_USD)
     : loaded.cases;
   row.case_count = cases.length;
   if (cases.length === 0) return finish({ reason: "no-balanced-sample", detail: "no balanced settled sample fits the replay ceiling" });
@@ -738,7 +742,8 @@ async function replayJudgeCorpusDirect(config: Config, request: JudgeReplayReque
   row.too_large = row.too_large_cases.length;
   const estimate = (plans: readonly DirectPlan[]): number => plans.reduce((total, plan) => total + plan.estimatedUsd, 0);
   const plans = includesSettledCorpus(request.corpus)
-    ? budgetSettledReplay(sized, plan => plan.item, row.corpus_digest!, sample => estimate(sample) <= JUDGE_REPLAY_CEILING_USD)
+    ? budgetSettledReplay(sized, plan => plan.item, row.corpus_digest!, plan => plan.estimatedUsd,
+      sample => estimate(sample) <= JUDGE_REPLAY_CEILING_USD)
     : sized;
   if (includesSettledCorpus(request.corpus)) {
     row.case_count = plans.length;

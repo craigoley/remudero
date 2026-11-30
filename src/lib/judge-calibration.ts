@@ -53,7 +53,7 @@ export async function growPrivateRiskReplayAtMeasurement(config: Config, clock: 
     if (!hasCapturedRiskInputs(location)) return;
     const read = await readLedgerUnionRawLinesAsync(location.stateDir, {
       refuseIncomplete: true,
-      keep: line => line.includes('"shadow_judge.paired"') || line.includes('"' + VERDICT_OUTCOME_STEP + '"'),
+      step: ["shadow_judge.paired", VERDICT_OUTCOME_STEP],
     });
     if (!read.ok) { record({ status: "refused", reason: "ledger-unavailable" }); return; }
     const evidence = emptyJudgeVerdictFold();

@@ -101,11 +101,11 @@ export function growSettledJudgeCorpus(
   return { cases: [...cases.values()].sort((a, b) => a.caseId < b.caseId ? -1 : a.caseId === b.caseId ? 0 : 1), added, replaced, skipped };
 }
 
-/** Choose the largest balanced prefix whose lane-specific reservation fits. */
+/** Choose the largest balanced sample whose lane-specific reservation fits. */
 export function sampleSettledJudgeCorpus<T extends Pick<SettledJudgeCase, "caseId" | "role" | "expected">>(
-  cases: readonly T[], corpusDigest: string, canReserve: (sample: readonly T[]) => boolean,
+  cases: readonly T[], corpusDigest: string, weight: (item: T) => number, canReserve: (sample: readonly T[]) => boolean,
 ): T[] {
-  const groups = new Map<string, Array<{ item: T; rank: string }>>();
+  const groups = new Map<string, Array<{ item: T; rank: string; weight: number }>>();
   for (const { role } of cases) {
     for (const option of new Set(Object.values(SETTLED_OUTCOME_SOURCES[role].options))) {
       const key = `${role}:${option}`;
@@ -114,10 +114,13 @@ export function sampleSettledJudgeCorpus<T extends Pick<SettledJudgeCase, "caseI
   }
   for (const item of cases) {
     const rank = createHash("sha256").update(`${corpusDigest}:${item.caseId}`).digest("hex");
-    groups.get(`${item.role}:${item.expected}`)?.push({ item, rank });
+    groups.get(`${item.role}:${item.expected}`)?.push({ item, rank, weight: weight(item) });
   }
   if (groups.size === 0) return [];
-  const ordered = [...groups.keys()].sort().map(key => groups.get(key)!.sort((a, b) => a.rank.localeCompare(b.rank, "en")));
+  // At each balanced size the lightest cases in each class form the minimum reservation.
+  // Digest rank decides between equal-weight cases so input order cannot change a replay.
+  const ordered = [...groups.keys()].sort().map(key => groups.get(key)!.sort((a, b) =>
+    a.weight - b.weight || a.rank.localeCompare(b.rank, "en")));
   const prefix = (layers: number): T[] => {
     const selected: T[] = [];
     for (let i = 0; i < layers; i++) for (const group of ordered) selected.push(group[i]!.item);
