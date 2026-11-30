@@ -8658,6 +8658,7 @@ export async function runDaemon(
       planForBatch = captured.plan;
       opsDispatchObservation = captured.observation;
     }
+    const batchOpsPendingHold = opsPendingHold;
     // W1-T13681: the move-task tick, detached after this iteration's ops hold is read.
     startPlanTaskMoveTick(opsDispatchHoldReason);
     startOpsPullRequestWatch();
@@ -10385,7 +10386,7 @@ export async function runDaemon(
         let refillOpsPendingHold: typeof opsPendingHold;
         let refillPublicPlan = plan;
         let composedRefillPlan: Plan | undefined;
-        let heldByOpsWithBuildDemand = false;
+        let withheldForOps: Task | undefined;
         let boardUnreadable = false;
         let offered: boolean | undefined; // W1-T15291: whether this refill's selection offered a candidate
         // W1-T15171: an expedite refill held before its reads holds as origin/main does; one held after it began reading
@@ -10444,8 +10445,8 @@ export async function runDaemon(
           const candidates = waitingForOps ? fitted.filter(fitsOpsPendingWait) : fitted;
           if (candidates.length < fitted.length) {
             if (candidates.length === 0) reason = "source_pending";
-            heldByOpsWithBuildDemand = restartDecided && !refillClosed
-              ? fitted.some(t => !fitsOpsPendingWait(t) && runsAsChild(t)) : true;
+            withheldForOps = restartDecided && !refillClosed
+              ? fitted.find(t => !fitsOpsPendingWait(t) && runsAsChild(t)) : fitted.find(t => !fitsOpsPendingWait(t));
           }
           offered = fitted.length > 0;
           if (restartDecided && !refillClosed) {
@@ -10489,13 +10490,15 @@ export async function runDaemon(
             return grow ? holdGrow(lane, reason!) : parkLane(lane, finished!, reason!, phaseAgeMs);
           }
           // W1-T6274: the reads above are awaited; a restart, stop or pause decided meanwhile still holds the lane.
-          if (next) {
-            const latched = refillClosed ?? (restartDecided && (grow || !runsAsChild(next)) ? "stale code" : undefined) ??
+          const lateCandidate = next ?? withheldForOps;
+          if (lateCandidate) {
+            const latched = refillClosed ?? (restartDecided && (grow || !runsAsChild(lateCandidate)) ? "stale code" : undefined) ??
               (timing.probe("checkStop", () => deps.checkStop?.()) ? "stop" : undefined) ??
               (timing.probe("checkPause", () => deps.checkPause?.()) ? "pause" : undefined);
             if (latched !== undefined) {
               reason = `${latched} (decided while the refill read was in flight)`;
               next = undefined;
+              withheldForOps = undefined;
             }
           }
           // W1-T15171: every expedite selection that ends with no task (none ready, a failed read, a latched hold) is
@@ -10510,7 +10513,7 @@ export async function runDaemon(
             }
           }
           if (review) {
-            if (next || heldByOpsWithBuildDemand) stampBuildDemand();
+            if (next || withheldForOps) stampBuildDemand();
             [reason, next] = [review.reason, undefined];
           }
           // Preserve ordinary build demand after an empty expedite-only selection, including during a review hold.
@@ -10549,6 +10552,7 @@ export async function runDaemon(
         const decideFromPlan = (composedPlan?: Plan): Task | undefined | Promise<Task | undefined> => {
           try {
             refillPublicPlan = plan;
+            const pendingBeforeCapture = shouldRefreshOpsPendingWait(opsPendingHold) || shouldRefreshOpsPendingWait(batchOpsPendingHold);
             const refillPlan = composedPlan ?? (deps.readOpsTaskDispatch
               ? timing.probe("captureOpsDispatchPlan", () => captureOpsDispatchPlan(refillPublicPlan).plan) : refillPublicPlan);
             refillOpsPendingHold = composedPlan === undefined ? opsPendingHold : undefined;
@@ -10559,7 +10563,8 @@ export async function runDaemon(
             deps.takeRefreshMergedPhases?.();
             deps.takeTickReadStages?.();
             // A public projection cannot answer merge eligibility for newly included ops tasks.
-            const refillRead = composedPlan !== undefined ? deps.refreshMergedAsync
+            const needsComposedProjection = composedPlan !== undefined || (pendingBeforeCapture && refillPlan !== refillPublicPlan);
+            const refillRead = needsComposedProjection ? deps.refreshMergedAsync
               : deps.refreshMergedAsync && (deps.refreshMergedForRefill ?? deps.refreshMergedAsync);
             if (refillRead) {
               return timing.probe("refreshMerged", () => refillRead(refillPlan)).then(

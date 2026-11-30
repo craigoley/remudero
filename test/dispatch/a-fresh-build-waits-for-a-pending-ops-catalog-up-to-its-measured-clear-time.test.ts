@@ -68,7 +68,7 @@ interface Scenario {
   onStarvation?: () => void;
   expedite?: { after?: string };
   deps?: Partial<Pick<DaemonDeps, "sleep" | "sleepUntilSweepWake" | "acknowledgeSweepWake" | "sweep" | "sweepLight" |
-    "checkStop" | "checkQueueGovernor" | "readExpeditePastWipHistory" | "openPrCount" | "onNoTaskStarted" | "refreshMergedAsync" |
+    "checkStop" | "checkPause" | "checkQueueGovernor" | "readExpeditePastWipHistory" | "openPrCount" | "onNoTaskStarted" | "refreshMergedAsync" |
     "refreshMergedForRefill" | "readPushedRunBranches" | "checkFreshness" | "now">>;
 }
 
@@ -132,10 +132,14 @@ test("W1-T15197 criterion 1: pending holds measure through their next clear in t
     holdRow(HELD, -900, "refused", "unreadable"), holdRow(CLEARED, -800, "refused", "unreadable"),
     holdRow(HELD, -700, "first"), holdRow(HELD, -600, "first"), holdRow(CLEARED, -500, "first"),
     holdRow(CLEARED, -450, "first"), holdRow(HELD, -400, "second"), holdRow(CLEARED, -300, "second"),
+    holdRow(HELD, -2_000, "recovered"), holdRow(HELD, -1_500, "recovered", "unreadable"),
+    holdRow(CLEARED, -1_000, "recovered", "unreadable"),
+    holdRow(HELD, -500, "new-episode"), holdRow(HELD, -400, "new-episode", "unreadable"),
+    holdRow(HELD, -300, "new-episode"), holdRow(CLEARED, -200, "new-episode"),
     holdRow(HELD, -200, "still-pending"), `{"step":"${CLEARED}",`,
     JSON.stringify({ step: CLEARED, ts: "invalid", run_id: "still-pending" }),
   ];
-  assert.deepEqual(opsPendingHoldSpans(rows.reverse()), [200, 100, 100]);
+  assert.deepEqual(opsPendingHoldSpans(rows.reverse()), [200, 100, 100, 100]);
   assert.equal(opsPendingWaitDecision(100, 10, 109), "wait");
   assert.equal(opsPendingWaitDecision(100, 10, 110), "expired");
   assert.equal(opsPendingWaitDecision(0, 10, 10), "expired");
@@ -470,8 +474,12 @@ test("a refill projects a newly composed catalog instead of reusing the public m
     ...COMPOSED,
     source: { ...COMPOSED.source, plan: ops },
   };
-  for (const learned of [true, false]) {
-    await t.test(learned ? "active wait refreshes the projection" : "zero-bound refill retains cache reuse", async () => {
+  for (const { name, learned, readyAtCapture } of [
+    { name: "active wait refreshes the projection after an in-flight read", learned: true, readyAtCapture: false },
+    { name: "active wait refreshes the projection at the first refill capture", learned: true, readyAtCapture: true },
+    { name: "zero-bound refill retains cache reuse", learned: false, readyAtCapture: true },
+  ]) {
+    await t.test(name, async () => {
       let elapsedMs = 0;
       const projectedCatalogs: boolean[] = [];
       const stored = { atMs: BOOT, merged: new Set([RESUME]) };
@@ -494,7 +502,7 @@ test("a refill projects a newly composed catalog instead of reusing the public m
           history: learned ? HISTORY : [],
           resume: [RESUME, OTHER_RESUME], laneCount: 2, max: 3,
           onStart: async id => {
-            if (id === RESUME && !learned) elapsedMs = 750;
+            if (id === RESUME && readyAtCapture) elapsedMs = 750;
             if (id === OTHER_RESUME) await sibling;
             if (id !== OTHER_RESUME && id !== RESUME) release();
           },
@@ -610,15 +618,28 @@ test("a refill held by review still defers a newer fix while the catalog is pend
   const available = () => ({ admitted: true as const });
   const headSha = "d".repeat(40);
   try {
-    for (const [name, ops] of [["off", () => OFF], ["pending", () => PENDING]] as const) {
+    for (const [name, ops, pauseDuringRefill] of [
+      ["off", () => OFF, false],
+      ["pending", () => PENDING, false],
+      ["off with late PAUSE", () => OFF, true],
+      ["pending with late PAUSE", () => PENDING, true],
+    ] as const) {
       recordBuildDemandSince(undefined);
       yieldingFixClaim("light", available, [], BOOT, undefined, []);
       let release!: () => void;
       const sibling = new Promise<void>(resolve => { release = resolve; });
       const fixAdmissions: boolean[] = [];
+      let paused = false;
       try {
         const result = await dispatch({
           ops, resume: [RESUME, OTHER_RESUME], laneCount: 2, max: 3, idleTicks: 1,
+          deps: {
+            refreshMergedForRefill: async () => {
+              paused = pauseDuringRefill;
+              return id => id === RESUME;
+            },
+            checkPause: () => paused ? "fixture pause" : undefined,
+          },
           onStart: async id => {
             if (id === RESUME) yieldingFixClaim("light", available, [
               width,
@@ -631,6 +652,7 @@ test("a refill held by review still defers a newer fix while the catalog is pend
           onLog: (step, fields) => {
             if (step !== "dispatch.lane_refill_held" || fields.finished_task !== RESUME ||
                 !String(fields.reason).startsWith("review precedence hold:")) return;
+            paused = false;
             const claim = yieldingFixClaim("light", available, [
               width,
               { step: "sweep.disposed", pr_number: 2, blocker: "own-red",
@@ -641,7 +663,7 @@ test("a refill held by review still defers a newer fix while the catalog is pend
           },
         });
         assert.deepEqual(result.starts.slice(0, 2).map(row => row.id), [RESUME, OTHER_RESUME]);
-        assert.deepEqual(fixAdmissions, [false], name);
+        assert.deepEqual(fixAdmissions, [pauseDuringRefill], name);
       } finally {
         release();
       }
