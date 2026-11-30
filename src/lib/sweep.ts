@@ -23928,8 +23928,8 @@ interface SweepFlowState {
 const FLOW_ALLOCATION_EXPIRED = "flow allocation expired during this pass — re-derived next pass";
 let sweepFlowMode: ReturnType<typeof readFlowAllocationMode>["mode"] | undefined;
 
-function flowAllocationExpired(expiresAt: number | undefined, readNow?: () => number): boolean {
-  return expiresAt !== undefined && (readNow?.() ?? systemClock.now()) > expiresAt;
+function flowAllocationExpired(expiresAt: number | undefined, clock: Pick<Clock, "now"> = systemClock): boolean {
+  return expiresAt !== undefined && clock.now() > expiresAt;
 }
 
 function readSweepFlowState(path: string): SweepFlowState {
@@ -23991,13 +23991,17 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number) 
   const { dir } = location;
   const root = snapshot?.root ?? dirname(dirname(deps.ledgerPath));
   const instance = (snapshot?.instance ?? defaultInstance)(root).name;
-  const { snapshots } = createFlowAllocationReader({ dir })(now);
+  const { snapshots, unreadable_snapshots } = createFlowAllocationReader({ dir })(now);
   if (snapshots.length === 0) return undefined;
   let plan: SweepFlowPlan | undefined;
   try {
     plan = sweepFlowPlan(join(dir, ".sweep-flow-allocation"), location, policy, now, snapshots, deps.dryRun === true);
   } catch (error) {
-    deps.log?.("sweep.flow_allocation_unavailable", { reason: String(error) });
+    const hostWorkerBudget = policy.reviewCapacity.hostWorkerBudget;
+    if (deps.log) deps.log("flow.allocation", {
+      mode, host_worker_budget: hostWorkerBudget, instances: [], ignored_instances: [],
+      unallocated: hostWorkerBudget, unreadable_snapshots, snapshot_read_error: String(error),
+    });
     return undefined;
   }
   if (plan === undefined) return undefined;
@@ -24050,7 +24054,7 @@ export function createSweepFixAdmissionController(input: {
   activeWorkers: number;
   fixShare?: number;
   flowAllocationExpiresAt?: number;
-  now?: () => number;
+  clock?: Pick<Clock, "now">;
   /** Shared by the full and light controllers of one instance. */
   flowScope?: string;
   /** The review reservations when no live reader is given. */
@@ -24262,7 +24266,7 @@ export function createSweepFixAdmissionController(input: {
   };
   const flowRoom = (): number => {
     if (input.fixShare === undefined) return Infinity;
-    if (flowAllocationExpired(input.flowAllocationExpiresAt, input.now)) return 0;
+    if (flowAllocationExpired(input.flowAllocationExpiresAt, input.clock)) return 0;
     const claimed = [...(input.flowScope === undefined ? held : flowFixReservations.get(input.flowScope) ?? [])];
     // A worker can publish its ledger entry without a hand-off (the in-process path), and a hosted
     // worker appears after hand-off. In both cases its entry must carry the reservation once, even
@@ -24403,7 +24407,7 @@ export function createSweepFixAdmissionController(input: {
         ahead = undefined;
         return {
           admitted: false,
-          reason: flowAllocationExpired(input.flowAllocationExpiresAt, input.now) ? FLOW_ALLOCATION_EXPIRED :
+          reason: flowAllocationExpired(input.flowAllocationExpiresAt, input.clock) ? FLOW_ALLOCATION_EXPIRED :
             shareExhausted ? `flow allocation fix share ${input.fixShare} exhausted — repair remains queued` :
             `${standIn ? `host worker budget ${input.hostWorkerBudget}` : "live host capacity"} exhausted for this ${input.surface} pass ` +
             arithmetic +
@@ -26277,7 +26281,7 @@ async function runSweepPinned(
           ...sweepFixAdmissionReaders(deps, policy),
           fixShare: flowShares?.fix,
           flowAllocationExpiresAt: flowShares?.expiresAt,
-          now: deps.now,
+          clock: clockFromMillisFn(deps.now),
           flowScope: deps.ledgerPath,
           activeWorkers: fullRepairActiveWorkers,
           reviewReservations: fullReviews.planned,
@@ -32060,7 +32064,7 @@ async function runSweepPinned(
 
   const takeNextReview = (lane: ReviewLane, index = lane.next): (typeof orderedReviews)[number] | undefined => {
     if (admissionStopReason !== undefined || lane.stop !== undefined) return undefined;
-    if (flowAllocationExpired(flowShares?.expiresAt ?? deps.flowAllocationExpiresAt, deps.now)) {
+    if (flowAllocationExpired(flowShares?.expiresAt ?? deps.flowAllocationExpiresAt, clockFromMillisFn(deps.now))) {
       closeAdmissions(FLOW_ALLOCATION_EXPIRED);
       return undefined;
     }
@@ -34033,7 +34037,7 @@ async function runSweepLightPassCore(
     ...sweepFixAdmissionReaders(deps, policy),
     fixShare: flowShares?.fix,
     flowAllocationExpiresAt: flowShares?.expiresAt,
-    now: deps.now,
+    clock: clockFromMillisFn(deps.now),
     flowScope: deps.ledgerPath,
     activeWorkers,
     reviewReservations: unsettledSpawning,
