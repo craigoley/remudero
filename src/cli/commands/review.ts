@@ -2064,6 +2064,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   let reviewerFindingText: string | undefined;
   // W1-T15413: the settled verdict's own lines, when a failing first sample was sampled again.
   let settledVerdictLines: string[] | undefined;
+  let settledHistoryEvidence: ReturnType<typeof semanticSample>["historyEvidence"] | undefined;
+  let settledNoMajority = false;
   if (planOnlySkip) {
     // The ledger must say WHICH PATH RAN. Without this row a skipped review and a completed one
     // differ only by the ABSENCE of `review.reviewer`, which is not something a query can count.
@@ -2312,6 +2314,8 @@ export async function runReview(host: ReviewCommandHost, args: {
           semanticClauses = settled.clauses;
           reviewerUnable = settled.unable;
           settledVerdictLines = settled.lines.flat();
+          settledHistoryEvidence = settled.historyEvidence;
+          settledNoMajority = settled.settledVotes.some((vote) => vote === "none");
         }
         // The reviewer is fresh (no resume) — reap its SDK scratchpad now, before
         // withTempDir removes reviewCwd. Best-effort, guarded (lib/worker-scratch).
@@ -2357,6 +2361,9 @@ export async function runReview(host: ReviewCommandHost, args: {
     deterministicMode: args.spawnReviewer === false && criteria.length > 0,
   });
   replayInput = { ...replayInput, stage: "semantic", plan_only: planOnlySkip,
+    // A settled criterion with no majority is incomplete even in advisory mode: otherwise the proof floor could
+    // turn a first-sample FAIL followed by errored/split samples into a success nobody voted for.
+    required_semantic: args.requireSemanticReview === true || settledNoMajority,
     criteria_count: criteria.length, reviewer_outcome: outcome,
     verdict_lines: settledVerdictLines ?? recordedReviewVerdictLines(reviewerFindingText ?? "", criteria.length) };
   const completionDecision = classifyReviewOutcome(replayInput);
@@ -2614,7 +2621,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   const poster = failureRecordingPoster();
   const publishingState = verdict.state;
   const codeSha = reviewerCodeFreshness?.status === "fresh" ? reviewerCodeFreshness.codeSha : undefined;
-  const historyEvidence = reviewerFindingText === undefined ? undefined : parseReviewerHistoryEvidence(reviewerFindingText, criteria.length);
+  const historyEvidence = settledHistoryEvidence ?? (reviewerFindingText === undefined ? undefined
+    : parseReviewerHistoryEvidence(reviewerFindingText, criteria.length));
   const presentedFailureIds = initialStatusHistory.kind === "readable" ? initialStatusHistory.failures.map(finding => finding.id) : [];
   let dispute: ReviewPassDispute | undefined;
   // W1-T15077: the private findings page of an ops task's failed or capped verdict, landed at most once per run. EVERY

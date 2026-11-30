@@ -12,7 +12,8 @@
  *
  * Pure: the caller (`runReview`, src/cli/commands/review.ts) spawns the samples; this module only reads them.
  */
-import { parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts } from "./review.js";
+import { parseReviewerHistoryEvidence, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts,
+  type ReviewerHistoryEvidence } from "./review.js";
 import { recordedReviewVerdictLines } from "./review-outcome-class.js";
 
 /** One criterion's vote in one sample. `unable` is an answered UNABLE; `none` is no verdict at all. */
@@ -25,6 +26,8 @@ export interface SemanticSample {
   unable: (string | undefined)[];
   /** `recordedReviewVerdictLines` grouped by criterion index. */
   lines: string[][];
+  /** Same-sample pass clauses and acknowledgements, later selected per settled criterion. */
+  historyEvidence: ReviewerHistoryEvidence;
 }
 
 /** The ledger step that records each settle, so flips are countable. */
@@ -34,14 +37,15 @@ export const REVIEW_VERDICT_SETTLED_STEP = "review.verdict_settled";
 export function semanticSample(transcript: string, count: number, usable: boolean): SemanticSample {
   if (!usable) {
     return { semantic: new Array(count).fill(undefined), clauses: new Array(count).fill(undefined),
-      unable: new Array(count).fill(undefined), lines: Array.from({ length: count }, () => []) };
+      unable: new Array(count).fill(undefined), lines: Array.from({ length: count }, () => []),
+      historyEvidence: { passClauses: new Map(), acknowledgements: [] } };
   }
   const lines: string[][] = Array.from({ length: count }, () => []);
   for (const line of recordedReviewVerdictLines(transcript, count)) {
     lines[Number(/REVIEW_VERDICT[ \t]+(\d+)/i.exec(line)![1]) - 1]!.push(line);
   }
   return { semantic: parseReviewerVerdicts(transcript, count), clauses: parseReviewerVerdictClauses(transcript, count),
-    unable: parseReviewerUnable(transcript, count), lines };
+    unable: parseReviewerUnable(transcript, count), lines, historyEvidence: parseReviewerHistoryEvidence(transcript, count) };
 }
 
 function vote(sample: SemanticSample, i: number): SemanticVote {
@@ -64,6 +68,8 @@ export interface SettledSemantic extends SemanticSample {
   votes: SemanticVote[][];
   /** Per criterion, the vote that stands (`none` when no vote had a majority). */
   settledVotes: SemanticVote[];
+  /** History evidence selected from the first sample that supplied each criterion's majority. */
+  historyEvidence: ReviewerHistoryEvidence;
   /** True when any criterion's votes disagreed. */
   flip: boolean;
 }
@@ -74,8 +80,10 @@ export interface SettledSemantic extends SemanticSample {
  *  clause, UNABLE marker and verdict lines come from the first sample that voted with the majority. */
 export function settleSemanticSamples(samples: readonly SemanticSample[]): SettledSemantic {
   const count = samples[0]!.semantic.length;
+  const historyPassClauses = new Map<number, string>();
+  const historyAcknowledgements: { criterion: number; id: string }[] = [];
   const settled: SettledSemantic = { semantic: [], clauses: [], unable: [], lines: [], votes: [], settledVotes: [],
-    flip: false };
+    historyEvidence: { passClauses: historyPassClauses, acknowledgements: historyAcknowledgements }, flip: false };
   for (let i = 0; i < count; i++) {
     const votes = samples.map((sample) => vote(sample, i));
     if (votes.some((v) => v !== votes[0])) settled.flip = true;
@@ -87,6 +95,10 @@ export function settleSemanticSamples(samples: readonly SemanticSample[]): Settl
     settled.clauses.push(from?.clauses[i]);
     settled.unable.push(from?.unable[i]);
     settled.lines.push(from?.lines[i] ?? []);
+    const criterion = i + 1;
+    const passClause = from?.historyEvidence.passClauses.get(criterion);
+    if (passClause !== undefined) historyPassClauses.set(criterion, passClause);
+    historyAcknowledgements.push(...(from?.historyEvidence.acknowledgements.filter((item) => item.criterion === criterion) ?? []));
   }
   return settled;
 }

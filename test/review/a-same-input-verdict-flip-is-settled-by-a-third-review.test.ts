@@ -9,7 +9,7 @@ import { test, type TestContext } from "node:test";
 import { appendLedger } from "#src/lib/ledger.js";
 import { reviewDecisionDigest } from "#src/lib/review.js";
 import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
-import { REVIEW_VERDICT_SETTLED_STEP } from "#src/lib/review-verdict-settle.js";
+import { REVIEW_VERDICT_SETTLED_STEP, semanticSample, settleSemanticSamples } from "#src/lib/review-verdict-settle.js";
 import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
 import { WorkerSpawnRetiredError, type WorkerResult } from "#src/lib/worker.js";
 import { runReview } from "#test/helpers/run-task-test.js";
@@ -27,7 +27,7 @@ const PR21047_SECOND = sample(1);
 
 type Sample = string | Error | { subtype: string };
 
-async function review(t: TestContext, samples: Sample[]) {
+async function review(t: TestContext, samples: Sample[], requireSemanticReview = true) {
   const repo = gitRepo({ scope: t, kind: "review-flip" });
   mkdirSync(join(repo.dir, "src"));
   writeFileSync(join(repo.dir, "src/marker.ts"), "export const ONE = 1;\nexport const TWO = 2;\nexport const THREE = 3;\n");
@@ -61,7 +61,7 @@ async function review(t: TestContext, samples: Sample[]) {
     process.env.PATH = `${shim.dir}:${previousPath ?? ""}`;
     const verdict = await runReview({ owner: "acme", repo: "remudero", prUrl, task, report,
       settingsFile: join(repo.dir, "settings.json"), config: { root: repo.dir, claudeBin: "/unused" } as never,
-      requireSemanticReview: true, headCheckoutDir: repo.dir, ledgerPath, runId: "review-flip",
+      requireSemanticReview, headCheckoutDir: repo.dir, ledgerPath, runId: "review-flip",
       log: (step, fields = {}) => { rows.push({ step, fields }); appendLedger(ledgerPath, { run_id: "review-flip", task_id: task.id, step, ...fields }); },
       say: () => {}, account: result => result,
       reviewerMount: { model: "sonnet", effort: "high", maxTurns: 10, contextBudget: 120000 }, budgetUsd: 0.5,
@@ -120,6 +120,23 @@ test("W1-T15413 criterion 2: a flipped criterion takes a third sample and the ma
   assert.equal(held.verdict.state, "failure");
   assert.deepEqual(unmet(held.verdict), [2], "only the criterion a majority failed is unmet");
   assert.match(held.verdict.criteria[1]!.reason, /does not do what the claim says \(2\)/, "the majority sample's reason");
+
+  const advisoryNoMajority = await review(t, [PR21047_FIRST, { subtype: "error_max_turns" }, sample()], false);
+  assert.deepEqual(advisoryNoMajority.settled[0]!.settled, ["pass", "none", "pass"]);
+  assert.equal(advisoryNoMajority.posted.length, 0, "advisory mode cannot let the proof floor post a no-majority PASS");
+  assert.equal(advisoryNoMajority.verdict.verdictWithheld, "required-semantic-incomplete-verdicts");
+});
+
+test("W1-T15413: each settled criterion carries history evidence from its majority supplier", () => {
+  const a = "a".repeat(64), b = "b".repeat(64), c = "c".repeat(64), d = "d".repeat(64);
+  const settled = settleSemanticSamples([
+    semanticSample(`${pass(1)}\n${fail(2)}\n${pass(3)}\nREVIEW_ADDRESSED_FAILURE 1: ${a}`, 3, true),
+    semanticSample(`${fail(1)}\n${pass(2)}\n${pass(3)}\nREVIEW_ADDRESSED_FAILURE 2: ${b}`, 3, true),
+    semanticSample(`${pass(1)}\n${pass(2)}\n${pass(3)}\nREVIEW_ADDRESSED_FAILURE 1: ${c}\nREVIEW_ADDRESSED_FAILURE 2: ${d}`, 3, true),
+  ]);
+  assert.deepEqual(settled.historyEvidence.acknowledgements, [
+    { criterion: 1, id: a }, { criterion: 2, id: b },
+  ], "criterion 1 is supplied by sample 1 and criterion 2 by sample 2");
 });
 
 test("W1-T15413 criterion 3: a passing first sample posts with no extra sample", async (t) => {
