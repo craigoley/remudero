@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
 
 import * as drain from "#src/lib/drain.js";
+import { runDaemon } from "#src/lib/daemon.js";
 import { computeFlowAllocation, type ObservedFlowSnapshot } from "#src/lib/flow-allocation.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
+import type { RunResult } from "#src/lib/run-result.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 const hour = 3_600_000;
 const minute = 60_000;
@@ -24,9 +31,10 @@ const observed: ObservedFlowSnapshot = {
   passIntervalMs: minute,
   inFlight: { build: 0, review: 0, fix: 0 },
 };
-const plan = loadPlanFromYaml(["A", "B", "C"].map(id =>
+const fixturePlan = (ids: readonly string[]) => loadPlanFromYaml(ids.map(id =>
   `- {id: ${id}, title: ${id}, repo: r, type: implement, files: [src/${id}.ts], depends_on: [], status: queued}`,
 ).join("\n"), "build refill fixture");
+const plan = fixturePlan(["A", "B", "C"]);
 const base = { laneCount: 3, wipLimit: 24, openPrCount: 21 };
 
 function flowReading(options: Partial<Parameters<typeof computeFlowAllocation>[0]> = {}) {
@@ -90,4 +98,77 @@ test("W1-T15011 criterion 2: shadow and stale allocations preserve the legacy bu
   }
   assert.equal(drain.laneDispatchBudget({ ...base, flowAllocation: { ...wide, buildsInFlight: 4 } }), 2);
   assert.deepEqual(drain.laneDispatchDecision({ ...base, laneCount: 0, flowAllocation: zero }), { budget: 0 });
+});
+
+test("W1-T15011 criterion 1: the daemon rechecks the live build share when concurrent refills start", async t => {
+  const policy = join(ownedFixtureDir(t, "daemon-build-share").dir, "policy.yaml");
+  const initial = ["A", "B", "C"];
+  const all = fixturePlan([...initial, "D", "E", "F"]);
+  // Make build, review and fix all demand a lane, with review dominating the remaining host budget.
+  const one = { ...observed, snapshot: { ...observed.snapshot, completions: {
+    ...observed.snapshot.completions, build: 100,
+  } } };
+  const zero = { ...observed, snapshot: { ...observed.snapshot, open: { fleet: 23, operator: 2, total: 25 } } };
+  for (const scenario of [
+    { mode: "enforce", reading: one, expected: 1 },
+    { mode: "enforce", reading: zero, expected: 0 },
+    { mode: "shadow", reading: one, expected: 3 },
+  ] as const) {
+    writeFileSync(policy, `sweep: { flowAllocation: { mode: { value: ${scenario.mode}, origin: proposal } } }\n`);
+    const running = new Map<string, (result: RunResult) => void>();
+    const started: string[] = [];
+    const holds: Array<Record<string, unknown> | undefined> = [];
+    const tickHolds: Array<Record<string, unknown> | undefined> = [];
+    const merged = new Set<string>();
+    let stopped = false;
+    let snapshots: ObservedFlowSnapshot[] = [];
+    const run = runDaemon(all, {
+      ...hostIndependentDaemonDeps(),
+      now: () => new Date(now),
+      refreshMerged: () => id => merged.has(id),
+      refreshMergedAsync: async () => id => merged.has(id),
+      readFlowAllocation: () => ({ snapshots, unreadable_snapshots: 0 }),
+      flowAllocationInstance: "core",
+      flowAllocationPolicyPath: policy,
+      openPrCount: () => base.openPrCount,
+      checkStop: () => stopped ? "finished fixture" : undefined,
+      log: (step, fields) => {
+        if (step === "dispatch.lane_refill_held") holds.push(fields);
+        if (step === "daemon.admission_held" && fields?.reason === "flow allocation") tickHolds.push(fields);
+      },
+      runOne: id => {
+        started.push(id);
+        return new Promise<RunResult>(resolve => { running.set(id, resolve); });
+      },
+      sleep: async () => { await setImmediate(); },
+    }, base);
+    const finish = (id: string) => {
+      const resolve = running.get(id);
+      if (!resolve) return;
+      running.delete(id);
+      merged.add(id);
+      resolve({ taskId: id, runId: id, verdict: "merged", merged: true, costUsd: 0 });
+    };
+    try {
+      await setImmediate();
+      assert.deepEqual(started, initial);
+      snapshots = [scenario.reading];
+      initial.forEach(finish);
+      await setImmediate();
+      assert.equal(started.length - initial.length, scenario.expected);
+      if (scenario.mode === "enforce") {
+        assert.ok(holds.some(row => row?.reason === "flow allocation" &&
+          row.build_share === scenario.expected && row.builds_in_flight === scenario.expected && row.review_backlog === 20));
+      }
+      if (scenario.expected === 0) {
+        // Moving to a new dispatch tick must not immediately bypass the refill hold.
+        assert.ok(tickHolds.some(row => row?.build_share === 0 && row.open_pull_requests === 25 &&
+          row.in_flight_target === 24));
+      }
+    } finally {
+      stopped = true;
+      for (const id of running.keys()) finish(id);
+      await run;
+    }
+  }
 });
