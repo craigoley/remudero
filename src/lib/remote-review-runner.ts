@@ -237,28 +237,52 @@ export interface RemoteReviewRunnerState {
 
 export const initialRemoteReviewRunnerState = (): RemoteReviewRunnerState => ({ inFlight: new Map(), samples: [], done: new Set() });
 
-export interface RemoteReviewTickDeps {
-  readCapacity: () => Promise<HostCapacityReading>;
-  listCandidates: (skip: ReadonlySet<string>) => Promise<ReviewCandidate[]>;
-  review: (candidate: ReviewCandidate) => Promise<RemoteReviewOutcome & { usage?: { cpuCores: number; memMib: number } }>;
-  /** Brings the reviewer code to origin/main; called only when nothing is in flight. */
-  refreshReviewerCode?: () => Promise<void>;
+export interface RemoteReviewRunnerConfig {
+  repos: ReadonlyArray<{ owner: string; repo: string }>;
+  /** The checkout the runner runs from: its code is the reviewer code. */
+  checkout: string;
+  rmd: readonly string[];
+  localSpoolDir: string;
+  target: RemotePostTarget;
+  env: NodeJS.ProcessEnv;
+  claudeTokenFile?: string;
+  /** The one port to the outside world: every reading, read, review, copy and post is a command. */
+  run: RunCommand;
   log: (step: string, extra?: Record<string, unknown>) => void;
   nowMs: () => number;
 }
 
+/** Brings the checkout to origin/main, with `npm ci` when the lockfile moved. Called only when nothing is in flight, so a
+ *  running review never has its code changed under it. */
+export async function refreshReviewerCode(config: Pick<RemoteReviewRunnerConfig, "checkout" | "run" | "log">): Promise<void> {
+  const git = (args: readonly string[]) => config.run("git", args, { cwd: config.checkout });
+  const before = (await git(["rev-parse", "HEAD"])).stdout.trim();
+  await git(["fetch", "-q", "origin", "main"]);
+  const main = (await git(["rev-parse", "origin/main"])).stdout.trim();
+  if (main === "" || main === before) return;
+  const lockChanged = (await git(["diff", "--quiet", before, main, "--", "package-lock.json"])).code !== 0;
+  const checkout = await git(["checkout", "-q", "--detach", main]);
+  if (checkout.code !== 0) { config.log("remote_review.reviewer_code_unmoved", { from: before, to: main, error: checkout.stderr.trim() }); return; }
+  const ci = lockChanged ? await config.run("npm", ["ci", "--no-audit", "--no-fund"], { cwd: config.checkout }) : undefined;
+  config.log("remote_review.reviewer_code", { from: before, to: main, npm_ci: ci === undefined ? "skipped" : ci.code === 0 ? "ok" : "failed" });
+}
+
 /** One pass: read the host, then start candidates oldest first while measured headroom admits one more. Returns the
  *  started reviews' promises so a caller (or a test) can await them; the runner itself does not. */
-export async function remoteReviewTick(state: RemoteReviewRunnerState, deps: RemoteReviewTickDeps): Promise<{ started: Array<Promise<void>>; held?: string }> {
-  if (state.inFlight.size === 0 && deps.refreshReviewerCode) await deps.refreshReviewerCode();
-  const reading = await deps.readCapacity();
+export async function remoteReviewTick(state: RemoteReviewRunnerState, config: RemoteReviewRunnerConfig): Promise<{ started: Array<Promise<void>>; held?: string }> {
+  const { log } = config;
+  if (state.inFlight.size === 0) await refreshReviewerCode(config);
+  const reading = await readMacCapacity(config.checkout, config.run);
   for (const entry of state.inFlight.values()) {
     if (finite(reading.diskFreeMib)) entry.minDiskMib = Math.min(entry.minDiskMib ?? reading.diskFreeMib, reading.diskFreeMib);
   }
   const skip = new Set([...state.done, ...state.inFlight.keys()]);
   let candidates: ReviewCandidate[];
-  try { candidates = await deps.listCandidates(skip); } catch (error) {
-    deps.log("remote_review.candidates_unread", { error: String((error as Error)?.message ?? error) });
+  try {
+    candidates = (await Promise.all(config.repos.map((at) => listReviewCandidates(at, skip, config.run)))).flat()
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.number - b.number);
+  } catch (error) {
+    log("remote_review.candidates_unread", { error: String((error as Error)?.message ?? error) });
     return { started: [], held: "candidates unread" };
   }
   const started: Array<Promise<void>> = [];
@@ -267,23 +291,24 @@ export async function remoteReviewTick(state: RemoteReviewRunnerState, deps: Rem
     const key = candidateKey(candidate.owner, candidate.repo, candidate.number, candidate.headSha);
     const verdict = admitRemoteReview({ reading, cost: learnedReviewCost(state.samples), inFlight: state.inFlight.size, startedSinceReading });
     if (!verdict.admit) {
-      deps.log("remote_review.held", { reason: verdict.reason, in_flight: state.inFlight.size, waiting: candidates.length - started.length, ...reading });
+      log("remote_review.held", { reason: verdict.reason, in_flight: state.inFlight.size, waiting: candidates.length - started.length, ...reading });
       return { started, held: verdict.reason };
     }
-    const entry: InFlightReview = { startedAtMs: deps.nowMs(), startDiskMib: reading.diskFreeMib, minDiskMib: reading.diskFreeMib, peakInFlight: state.inFlight.size + 1 };
+    const entry: InFlightReview = { startedAtMs: config.nowMs(), startDiskMib: reading.diskFreeMib, minDiskMib: reading.diskFreeMib, peakInFlight: state.inFlight.size + 1 };
     state.inFlight.set(key, entry);
     for (const other of state.inFlight.values()) other.peakInFlight = Math.max(other.peakInFlight, state.inFlight.size);
     startedSinceReading += 1;
-    deps.log("remote_review.started", { pr: key, why: verdict.why, in_flight: state.inFlight.size, ...reading });
-    started.push(deps.review(candidate).then((result) => {
+    log("remote_review.started", { pr: key, why: verdict.why, in_flight: state.inFlight.size, ...reading });
+    started.push(reviewOnce({ candidate, rmd: config.rmd, cwd: config.checkout, localSpoolDir: config.localSpoolDir, target: config.target,
+      env: config.env, claudeTokenFile: config.claudeTokenFile, run: config.run }).then((result) => {
       const usage = result.usage;
       if (usage !== undefined) {
         const diskMib = finite(entry.startDiskMib) && finite(entry.minDiskMib) ? Math.max(0, entry.startDiskMib - entry.minDiskMib) / entry.peakInFlight : 0;
         state.samples.push({ cpuCores: usage.cpuCores, memMib: usage.memMib, diskMib });
       }
-      deps.log("remote_review.finished", { pr: key, outcome: result.outcome, ms: deps.nowMs() - entry.startedAtMs, ...(usage ?? {}) });
+      log("remote_review.finished", { pr: key, outcome: result.outcome, ms: config.nowMs() - entry.startedAtMs, ...(usage ?? {}) });
     }, (error: unknown) => {
-      deps.log("remote_review.failed", { pr: key, error: String((error as Error)?.message ?? error) });
+      log("remote_review.failed", { pr: key, error: String((error as Error)?.message ?? error) });
     }).finally(() => {
       state.inFlight.delete(key);
       state.done.add(key);

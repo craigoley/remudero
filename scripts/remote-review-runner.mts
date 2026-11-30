@@ -7,9 +7,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { appendLedger } from "#src/lib/ledger.js";
-import {
-  AZURE_POST_TARGET, initialRemoteReviewRunnerState, listReviewCandidates, readMacCapacity, remoteReviewTick, reviewOnce, runCommand,
-} from "#src/lib/remote-review-runner.js";
+import { AZURE_POST_TARGET, initialRemoteReviewRunnerState, remoteReviewTick, runCommand } from "#src/lib/remote-review-runner.js";
 
 const { values } = parseArgs({ options: {
   repo: { type: "string", multiple: true }, "interval-s": { type: "string", default: "60" }, once: { type: "boolean", default: false },
@@ -26,23 +24,8 @@ const log = (step: string, extra: Record<string, unknown> = {}): void => { appen
 const state = initialRemoteReviewRunnerState();
 
 const tick = () => remoteReviewTick(state, {
-  readCapacity: () => readMacCapacity(checkout),
-  listCandidates: async (skip) => (await Promise.all(repos.map((at) => listReviewCandidates(at, skip)))).flat()
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
-  review: (candidate) => reviewOnce({ candidate, rmd: ["./bin/rmd"], cwd: checkout, localSpoolDir, target: AZURE_POST_TARGET, env: process.env,
-    claudeTokenFile: values["token-file"] }),
-  refreshReviewerCode: async () => {
-    const before = (await runCommand("git", ["rev-parse", "HEAD"], { cwd: checkout })).stdout.trim();
-    await runCommand("git", ["fetch", "-q", "origin", "main"], { cwd: checkout });
-    const main = (await runCommand("git", ["rev-parse", "origin/main"], { cwd: checkout })).stdout.trim();
-    if (main === "" || main === before) return;
-    const lockChanged = (await runCommand("git", ["diff", "--quiet", before, main, "--", "package-lock.json"], { cwd: checkout })).code !== 0;
-    await runCommand("git", ["checkout", "-q", "--detach", main], { cwd: checkout });
-    if (lockChanged) await runCommand("npm", ["ci", "--no-audit", "--no-fund"], { cwd: checkout });
-    log("remote_review.reviewer_code", { from: before, to: main, npm_ci: lockChanged });
-  },
-  log,
-  nowMs: () => Date.now(),
+  repos, checkout, rmd: ["./bin/rmd"], localSpoolDir, target: AZURE_POST_TARGET, env: process.env,
+  claudeTokenFile: values["token-file"], run: runCommand, log, nowMs: () => Date.now(),
 });
 
 if (values.once) {

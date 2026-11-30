@@ -1488,6 +1488,8 @@
     "remote_review.held": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row per tick that held, naming the short resource; the next tick re-measures, nothing re-reads the row.",
     "remote_review.finished": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row per finished review with its outcome and measured cpu and memory; the runner learns cost in memory, not from the row.",
     "remote_review.failed": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row per review that threw, with the error.",
-    "remote_review.candidates_unread": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row per tick whose candidate read failed; the tick starts nothing."
+    "remote_review.candidates_unread": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row per tick whose candidate read failed; the tick starts nothing.",
+    "remote_review.reviewer_code": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row per move of the runner's checkout to origin/main, with whether npm ci ran.",
+    "remote_review.reviewer_code_unmoved": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row when the checkout could not move to origin/main, with git's error."
   }
 }

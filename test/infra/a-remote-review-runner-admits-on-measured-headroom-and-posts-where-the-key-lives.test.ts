@@ -5,7 +5,7 @@ import { test } from "node:test";
 
 import {
   AZURE_POST_TARGET, admitRemoteReview, initialRemoteReviewRunnerState, learnedReviewCost, listReviewCandidates, parseMacCapacity,
-  parseTimeUsage, readMacCapacity, remoteReviewTick, reviewCandidates, reviewOnce, runCommand,
+  parseTimeUsage, readMacCapacity, refreshReviewerCode, remoteReviewTick, reviewCandidates, reviewOnce, runCommand,
   type CommandResult, type ReviewCandidate, type RunCommand,
 } from "#src/lib/remote-review-runner.js";
 
@@ -115,64 +115,101 @@ test("W1-T15440 a withheld or unwritten record is never shipped, and an unshippe
   assert.equal((await reviewOnce({ candidate: CANDIDATE, rmd: ["./bin/rmd"], cwd: "/co", localSpoolDir: "/spool", target: AZURE_POST_TARGET, env: {}, run: refused.run })).outcome, "post-refused");
 });
 
+/** A fake host behind the one command port: macOS readings, a git checkout, gh reads, and reviews that wait on `gate`. */
+function fakeHost(opts: { prs: number[]; load1?: number; gate?: Promise<void>; mainMoves?: boolean; failPulls?: boolean; reviewThrows?: boolean }) {
+  const calls: string[] = [];
+  let head = SHA("h");
+  const run: RunCommand = async (file, args) => {
+    calls.push([file, ...args].join(" "));
+    if (file === "sysctl") return ok(args[1] === "hw.ncpu" ? "10" : args[1] === "vm.loadavg" ? `{ ${opts.load1 ?? 3} 2 2 }` : "17179869184");
+    if (file === "memory_pressure") return ok("System-wide memory free percentage: 66%");
+    if (file === "df") return ok("h\n/dev/x 1 1 24576000 88% /\n");
+    if (file === "git" && args[0] === "rev-parse") return ok(args[1] === "HEAD" ? head : opts.mainMoves ? SHA("m") : head);
+    if (file === "git" && args[0] === "checkout") { head = String(args[3]); return ok(); }
+    if (file === "git") return ok();
+    if (file === "gh" && args[2]?.includes("/pulls")) {
+      if (opts.failPulls) return { code: 1, stdout: "", stderr: "gh down" };
+      return ok(opts.prs.map((n) => JSON.stringify({ number: n, created_at: `t${n}`, head: { sha: SHA(String(n)) } })).join("\n"));
+    }
+    if (file === "gh") return ok("");
+    if (file === "/usr/bin/time") {
+      if (opts.reviewThrows) throw new Error("spawn died");
+      await opts.gate;
+      return ok("", "  10.00 real  25.00 user  5.00 sys\n  1048576000  maximum resident set size\n");
+    }
+    return ok();
+  };
+  return { run, calls };
+}
+
+function runnerConfig(run: RunCommand, rows: Array<{ step: string } & Record<string, unknown>>) {
+  return { repos: [{ owner: "craigoley", repo: "remudero" }], checkout: "/co", rmd: ["./bin/rmd"], localSpoolDir: "/spool",
+    target: AZURE_POST_TARGET, env: {}, run, log: (step: string, extra: Record<string, unknown> = {}) => { rows.push({ step, ...extra }); }, nowMs: () => 0 };
+}
+
 test("W1-T15440 a tick starts reviews while measured headroom admits, holds naming why, and learns each finished review's cost", async () => {
   const state = initialRemoteReviewRunnerState();
   const rows: Array<{ step: string } & Record<string, unknown>> = [];
-  const candidates = [1, 2, 3].map((n) => ({ ...CANDIDATE, number: n, headSha: SHA(String(n)) }));
-  let refreshed = 0;
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
-  const deps = {
-    readCapacity: async () => READING,
-    listCandidates: async (skip: ReadonlySet<string>) => candidates.filter((c) => !skip.has(`craigoley/remudero#${c.number}@${c.headSha}`)),
-    review: async () => { await gate; return { outcome: "posted" as const, record: "r", post: ok(), usage: { cpuCores: 3, memMib: 1000 } }; },
-    refreshReviewerCode: async () => { refreshed += 1; },
-    log: (step: string, extra: Record<string, unknown> = {}) => { rows.push({ step, ...extra }); },
-    nowMs: () => 0,
-  };
+  const host = fakeHost({ prs: [1, 2, 3, 4], gate, mainMoves: true });
+  const config = runnerConfig(host.run, rows);
   // Nothing measured yet: one review starts, the next is held until a cost is learned.
-  const first = await remoteReviewTick(state, deps);
+  const first = await remoteReviewTick(state, config);
   assert.equal(first.started.length, 1);
   assert.equal(first.held, "no review cost measured yet");
-  assert.equal(refreshed, 1, "the reviewer code is refreshed while nothing is in flight");
-  const second = await remoteReviewTick(state, deps);
+  assert.ok(host.calls.includes(`git checkout -q --detach ${SHA("m")}`), "the reviewer code is refreshed while nothing is in flight");
+  const fetches = () => host.calls.filter((call) => call.startsWith("git fetch")).length;
+  assert.equal(fetches(), 1);
+  const second = await remoteReviewTick(state, config);
   assert.equal(second.started.length, 0);
-  assert.equal(refreshed, 1, "never while a review is in flight");
+  assert.equal(fetches(), 1, "never while a review is in flight");
   release();
   await Promise.all(first.started);
+  // /usr/bin/time measured 3 cores and 1000 MiB.
   assert.equal(state.samples.length, 1);
   assert.equal(state.samples[0]!.cpuCores, 3);
-  // Learned 3 cores a review, 7 free: two more start, the third would leave 1 free core.
-  state.samples.push({ cpuCores: 3, memMib: 1000, diskMib: 0 });
-  const blocker = new Promise<void>(() => {});
-  const third = await remoteReviewTick(state, { ...deps, review: async () => { await blocker; return { outcome: "posted" as const, record: "r", post: ok() }; } });
-  assert.equal(third.started.length, 2);
-  assert.equal(rows.filter((row) => row.step === "remote_review.started").length, 3);
   assert.ok(rows.some((row) => row.step === "remote_review.finished" && row.outcome === "posted"));
+  // Learned 3 cores a review with 7 free: two start, a third would leave 1 free core.
+  state.samples.push({ cpuCores: 3, memMib: 1000, diskMib: 0 });
+  const stuck = fakeHost({ prs: [2, 3, 4], gate: new Promise<void>(() => {}) });
+  state.inFlight.set("someone", { startedAtMs: 0, peakInFlight: 1 });
+  const third = await remoteReviewTick(state, runnerConfig(stuck.run, rows));
+  assert.equal(third.started.length, 2);
+  assert.match(third.held ?? "", /^cpu: 1\.00 free cores < 3\.00/);
+  assert.equal(rows.filter((row) => row.step === "remote_review.started").length, 3);
   assert.ok(rows.some((row) => row.step === "remote_review.held" && row.reason === "no review cost measured yet"));
 });
 
 test("W1-T15440 a tick whose candidate read fails starts nothing and says so", async () => {
-  const rows: string[] = [];
-  const result = await remoteReviewTick(initialRemoteReviewRunnerState(), {
-    readCapacity: async () => READING, listCandidates: async () => { throw new Error("gh down"); },
-    review: async () => { throw new Error("never"); }, log: (step) => { rows.push(step); }, nowMs: () => 0,
-  });
+  const rows: Array<{ step: string } & Record<string, unknown>> = [];
+  const result = await remoteReviewTick(initialRemoteReviewRunnerState(), runnerConfig(fakeHost({ prs: [], failPulls: true }).run, rows));
   assert.deepEqual(result, { started: [], held: "candidates unread" });
-  assert.deepEqual(rows, ["remote_review.candidates_unread"]);
+  assert.deepEqual(rows.map((row) => row.step), ["remote_review.candidates_unread"]);
 });
 
 test("W1-T15440 a review that throws is logged and leaves the runner free", async () => {
   const state = initialRemoteReviewRunnerState();
-  const rows: string[] = [];
-  const { started } = await remoteReviewTick(state, {
-    readCapacity: async () => READING, listCandidates: async () => [CANDIDATE],
-    review: async () => { throw new Error("spawn died"); }, log: (step) => { rows.push(step); }, nowMs: () => 0,
-  });
+  const rows: Array<{ step: string } & Record<string, unknown>> = [];
+  const { started } = await remoteReviewTick(state, runnerConfig(fakeHost({ prs: [21376], reviewThrows: true }).run, rows));
   await Promise.all(started);
   assert.equal(state.inFlight.size, 0);
-  assert.ok(state.done.has(`craigoley/remudero#21376@${SHA("a")}`));
-  assert.ok(rows.includes("remote_review.failed"));
+  assert.deepEqual([...state.done], [`craigoley/remudero#21376@${SHA("21376")}`]);
+  assert.ok(rows.some((row) => row.step === "remote_review.failed"));
+});
+
+test("W1-T15440 the reviewer code refresh says when the checkout could not move", async () => {
+  const rows: Array<Record<string, unknown>> = [];
+  const run: RunCommand = async (file, args) => file === "git" && args[0] === "rev-parse" ? ok(args[1] === "HEAD" ? SHA("h") : SHA("m"))
+    : file === "git" && args[0] === "checkout" ? { code: 1, stdout: "", stderr: "dirty tree" } : file === "git" && args[0] === "diff" ? { code: 1, stdout: "", stderr: "" } : ok();
+  await refreshReviewerCode({ checkout: "/co", run, log: (step, extra = {}) => { rows.push({ step, ...extra }); } });
+  assert.deepEqual(rows.slice(), [{ step: "remote_review.reviewer_code_unmoved", from: SHA("h"), to: SHA("m"), error: "dirty tree" }]);
+  rows.length = 0;
+  const calls: string[] = [];
+  await refreshReviewerCode({ checkout: "/co", run: async (file, args) => { calls.push(file); return file === "git" && args[0] === "rev-parse" ? ok(args[1] === "HEAD" ? SHA("h") : SHA("m")) : file === "git" && args[0] === "diff" ? { code: 1, stdout: "", stderr: "" } : ok(); },
+    log: (step, extra = {}) => { rows.push({ step, ...extra }); } });
+  assert.deepEqual(rows.slice(), [{ step: "remote_review.reviewer_code", from: SHA("h"), to: SHA("m"), npm_ci: "ok" }]);
+  assert.ok(calls.includes("npm"), "a moved lockfile reinstalls");
 });
 
 test("W1-T15440 the macOS reader and the candidate reader drive the commands they name, and an unread status skips the head", async () => {
