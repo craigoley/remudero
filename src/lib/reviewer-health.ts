@@ -1333,7 +1333,8 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
     // Keep run-task scoped to code its own review-path scanner can reach; unrelated declarations
     // and imports in this large file must not become blame candidates.
     const runTask = await reviewerSourceAt(git, sha, REVIEW_RUN_TASK);
-    if (runTask !== undefined && runTaskClassifierSpans(runTask).length > 0) emitters.add(REVIEW_RUN_TASK);
+    if (runTask !== undefined && (runTaskClassifierSpans(runTask).length > 0 ||
+        emitsReviewSignature(stripComments(runTask), signature))) emitters.add(REVIEW_RUN_TASK);
   }
   const sourcesByPath = new Map<string, string | undefined>(sources);
   for (const { path, symbol } of pending) {
@@ -1363,13 +1364,46 @@ function reviewDeclarationUnits(source: string, roots: ReadonlySet<string>) {
 }
 
 function directReviewEmitterSpans(path: string, source: string, signature: readonly string[]): ReviewSourceSpan[] {
-  if (path === REVIEW_RUN_TASK) return runTaskClassifierSpans(source);
+  if (path === REVIEW_RUN_TASK) return [
+    ...runTaskClassifierSpans(source),
+    ...runTaskLiteralEmitterSpans(source, signature),
+  ];
   if (path !== REQUIRED_SEMANTIC_POLICY) return reviewSignatureSpans(source, signature, path !== REVIEW_HELPERS);
   // The dedicated policy routine can prepare inputs or return early before the refusal guard.
   // Keep the whole emitting declaration and leave other declarations in the module out.
   const lines = stripComments(source, { keepLines: true }).split("\n");
   return (topLevelUnits(source) ?? []).filter((unit) => !unit.imports &&
     emitsReviewSignature(lines.slice(unit.start - 1, unit.end).join("\n"), signature));
+}
+
+/** A legacy run-task refusal can be emitted directly from a guard over metadata defaults. Include
+ *  only the local declarations feeding that guard so a change to those inputs reaches the refusal. */
+function runTaskLiteralEmitterSpans(source: string, signature: readonly string[]): ReviewSourceSpan[] {
+  const lines = stripComments(source, { keepLines: true }).split("\n");
+  const units = topLevelUnits(source) ?? [];
+  const spans = reviewSignatureSpans(source, signature);
+  const result = [...spans];
+  for (const span of spans) {
+    const owner = units.find((unit) => !unit.imports && unit.start <= span.start && unit.end >= span.end);
+    if (owner === undefined) continue;
+    const names = new Set(maskLiterals(lines.slice(span.start - 1, span.end).join("\n"))
+      .match(/[A-Za-z_$][\w$]*/g) ?? []);
+    for (let changed = true; changed;) {
+      changed = false;
+      for (let index = owner.end - 1; index >= owner.start - 1; index--) {
+        const assignment = /^\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/.exec(lines[index]!);
+        if (!assignment || !names.has(assignment[1]!)) continue;
+        const lineSpan = { start: index + 1, end: index + 1 };
+        if (!result.some((candidate) => candidate.start === lineSpan.start && candidate.end === lineSpan.end)) {
+          result.push(lineSpan);
+          changed = true;
+        }
+        const rhs = lines[index]!.slice(assignment[0].length);
+        for (const word of maskLiterals(rhs).match(/[A-Za-z_$][\w$]*/g) ?? []) names.add(word);
+      }
+    }
+  }
+  return result;
 }
 
 /** The first first-parent commit whose diff reaches an emitter of the regression's signature. */

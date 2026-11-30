@@ -234,6 +234,32 @@ test("W1-T15039 criterion 1 class: the first review-path input change stays blam
   assert.deepEqual(reverts, [firstReaching]);
 });
 
+test("W1-T15039 criterion 1 class: a reachable legacy refusal is found without a classifier call", async (t) => {
+  const reason = "head-task-metadata-unavailable";
+  const repo = gitRepo({ scope: t });
+  const runTask = (missing: boolean) => [
+    "export async function runReview() {",
+    `  const taskRisk = ${missing ? "undefined" : '"medium"'};`,
+    `  const taskBudgetUsd = ${missing ? "undefined" : "10"};`,
+    `  if (taskRisk === undefined || taskBudgetUsd === undefined) return { reason: "${reason}" };`,
+    "  return { taskRisk, taskBudgetUsd };",
+    "}",
+    "export async function reviewCommand() { return runReview(); }",
+    "export function buildFreshTreeReviewRunner() { return reviewCommand; }",
+    "export function spawnRmdReviewForFreshTree() { return buildFreshTreeReviewRunner(); }",
+  ].join("\n");
+  const healthy = commit(repo, "healthy legacy metadata path (#159)", {
+    [classifier]: `export function classify(input) { if (input.missing) return { reason: "${reason}" }; return { reason: "review-gates-complete" }; }`,
+    "src/run-task.ts": runTask(false),
+  });
+  const refusal = commit(repo, "refuse unavailable review metadata (#160)", {
+    "src/run-task.ts": runTask(true),
+  });
+  const { incident, reverts } = await regress(repo, healthy, refusal, reason);
+  assert.equal(incident.offending?.sha, refusal);
+  assert.deepEqual(reverts, [refusal]);
+});
+
 test("W1-T15039 criterion 2: a registry-only range escalates with blame unavailable and requests no revert", async (t) => {
   const { repo, healthy, registry } = history(t);
   const { incident, issues, reverts, decision } = await regress(repo, healthy, registry);
