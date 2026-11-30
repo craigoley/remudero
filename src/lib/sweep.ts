@@ -21498,10 +21498,20 @@ export function fixSeedRead(
   let from = seedAt;
   while (from > 0 && !disposed(lines[from - 1])) from -= 1;
   const window = lines.slice(from);
-  // Taskless gardener repairs write PR-number identities. Require this seed's own
-  // exact-head dispatch before reading that identity; absent evidence stays unknown.
+  const atHead = (line: Record<string, unknown>) => line.task_id === taskId &&
+    (line.pr_number === undefined || line.pr_number === pr.prNumber) &&
+    (line.head_sha ?? line.read_head_sha) === pr.headSha;
+  const fromFixChild = (line: Record<string, unknown>) =>
+    typeof line.run_id === "string" && line.run_id.startsWith(`work-fix-dispatch-${taskId}-`);
+  const seedIndex = seedAt - from;
+  let earlyStandDown: Record<string, unknown> | undefined;
   if (pr.taskId === undefined && !window.some(line => line.step === "fix.dispatch" &&
-      line.task_id === taskId && line.head_sha === pr.headSha)) return undefined;
+      line.task_id === taskId && line.head_sha === pr.headSha)) {
+    // A hosted taskless child can stand down before it writes a dispatch row; only the newest seed's child speaks.
+    earlyStandDown = window.findLast((line, index) => index > seedIndex && line.step === "fix.stood_down" &&
+      line.outcome !== "handed_off" && atHead(line) && fromFixChild(line));
+    if (earlyStandDown === undefined) return undefined;
+  }
   // W1-T11169: a written settlement for this (PR, head, seed) is read back until a later dispatch starts a new seed.
   const settledAt = fixSeedSettlementAt(lines, pr, seed);
   if (seed.runId !== runId && settledAt > seedAt && !lines.slice(settledAt + 1).some(line => line.step === "fix.dispatch" &&
@@ -21526,8 +21536,24 @@ export function fixSeedRead(
     if (seed.runId !== undefined && seed.runId !== runId) return { kind: "orphaned", seed };
     return { kind: fixRungStalledWithoutNewHead([...lines], taskId) ? "ended" : "live", seed };
   }
-  const end = readFixRungEnd([...window], taskId);
+  const end = earlyStandDown === undefined ? readFixRungEnd(window, taskId) : { stalled: true, standDown: earlyStandDown };
   if (end.stalled) {
+    const standDown = end.standDown;
+    if (standDown !== undefined && atHead(standDown)) {
+      // Failure to read the PR or its scope authority provides no input to hold on.
+      const unreadable = standDown.site === "rung.scope_authority_unreadable" ||
+        (typeof standDown.reason === "string" && /^PR (diff|view) unreadable\b/i.test(standDown.reason));
+      if (unreadable || earlyStandDown !== undefined) {
+        const standDownAt = window.lastIndexOf(standDown);
+        const settledAt = typeof standDown.run_id !== "string" ? -1 : window.findIndex((line, index) =>
+          index > standDownAt && line.step === "run_child.settled" && line.task_id === taskId &&
+          line.run_id === standDown.run_id && line.verdict === "no_pr");
+        if (settledAt < 0 && fromFixChild(standDown)) return { kind: "live", seed };
+        // A child that settled before the newest seed was written was an earlier seed's: this seed dispatched another.
+        if (settledAt >= 0 && settledAt < seedIndex) return { kind: "live", seed };
+        if (unreadable) return { kind: "ended", seed };
+      }
+    }
     // W1-T10339: a stand-down whose recorded inputs all still stand is a hold, not an ended rung.
     if (current !== undefined && end.standDown !== undefined && fixRungInputsUnchanged(end.standDown, current)) {
       return { kind: "held", seed, hold: { site: String(end.standDown.site ?? "unknown"),
