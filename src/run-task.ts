@@ -8893,7 +8893,8 @@ async function admitSavedRegenerableFix(
   if (result.isError) return result;
   const outcome = anchoredFixOutcome(workerTranscript(result));
   if (outcome?.kind !== "NEEDS_SCOPE" ||
-      !outcome.paths.every(path => Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path))) return result;
+      !outcome.paths.every(path => Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path) &&
+        !isUngrantableInstrumentPath(path))) return result;
 
   const status = await hostWorktreeGitAnswerAsync(worktreePath, [
     "status", "--porcelain", "-z", "--no-renames", GIT_UNTRACKED_FILES_ALL, "--", ...outcome.paths,

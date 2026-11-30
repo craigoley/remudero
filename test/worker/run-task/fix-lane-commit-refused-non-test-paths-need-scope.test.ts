@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join, posix } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import type { ProofAmendmentWritePorts } from "#src/lib/proof-amendment.js";
@@ -9,18 +9,18 @@ import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
 import { runFixRung } from "#test/helpers/run-task-test.js";
 
 const taskId = "W1-T10598";
-const generatedDir = "docs";
-const baseline = posix.join(generatedDir, "docs-index.json");
-const unrelated = posix.join(generatedDir, "unregistered.json");
+const baseline = "docs/docs-index.json";
+const unrelated = "docs/unregistered.json";
 const mount = { model: "sonnet", effort: "medium" as const, maxTurns: 20, contextBudget: 120000 };
 
-async function runRound(t: TestContext, requested: string[], edits: string[], declared = "README.md") {
+async function runRound(t: TestContext, requested: string[], edits: string[], declared = "README.md",
+  artifact = baseline) {
   const repo = gitRepo({ scope: t, kind: "fix-generated-scope" });
   repo.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
   repo.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
-  mkdirSync(join(repo.dir, generatedDir));
-  writeFileSync(join(repo.dir, baseline), "{}\n");
-  repo.git("add", "--", baseline);
+  mkdirSync(join(repo.dir, dirname(artifact)), { recursive: true });
+  writeFileSync(join(repo.dir, artifact), "{}\n");
+  repo.git("add", "--", artifact);
   repo.git("commit", "-qm", "seed baseline");
   repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
   writeFileSync(join(repo.dir, declared), "PR change\n");
@@ -111,6 +111,16 @@ test("a requested registered baseline without a saved change still requires scop
 test("a plan-only fix round keeps the scope boundary for registered documentation", async t => {
   const { result, repo, headSha, pushes } = await runRound(t, [baseline], [baseline], "MASTER-PLAN.md");
   assert.equal(result.reason, "non-test paths need scope");
+  assert.deepEqual(pushes, []);
+  assert.equal(repo.git("rev-parse", "HEAD"), headSha);
+});
+
+test("a registered instrument baseline still requires operator scope approval", async t => {
+  const instrument = "scripts/comment-load-baseline.json";
+  const { result, repo, headSha, rows, pushes } = await runRound(t, [instrument], [instrument],
+    "README.md", instrument);
+  assert.equal(result.reason, "instrument scope escalation undelivered");
+  assert.equal(rows.some(row => row.outcome === "regenerable-admitted"), false);
   assert.deepEqual(pushes, []);
   assert.equal(repo.git("rev-parse", "HEAD"), headSha);
 });
