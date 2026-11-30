@@ -115,6 +115,7 @@ test("W1-T15011 criterion 1: the daemon rechecks the live build share when concu
     { mode: "enforce", reading: zero, expected: 0 },
     { mode: "shadow", reading: one, expected: 3 },
     { mode: "enforce", reading: one, expected: 1, shared: true },
+    { mode: "enforce", reading: one, expected: 0, shared: true, newPeer: true },
   ] as const) {
     writeFileSync(policy, `sweep: { flowAllocation: { mode: { value: ${scenario.mode}, origin: proposal } } }\n`);
     const running = new Map<string, (result: RunResult) => void>();
@@ -160,14 +161,25 @@ test("W1-T15011 criterion 1: the daemon rechecks the live build share when concu
       if (location !== undefined) {
         const hostWorkerBudget = DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget;
         const first = now - minute;
+        const newPeer = "newPeer" in scenario;
+        const incumbent = newPeer ? { ...zero, snapshot: {
+          ...zero.snapshot, instance: "incumbent",
+          stages: { ...zero.snapshot.stages, fleet: { ...zero.snapshot.stages.fleet, failing: 0 } },
+        } } : one;
         readSweepFlowPlan({ location, now: first, hostWorkerBudget, wipLimit: base.wipLimit,
-          snapshots: [{ ...one, snapshot: { ...one.snapshot, publishedAt: new Date(first).toISOString() } }] });
-        const pinned = readSweepFlowPlan({ location, now, snapshots: [one], hostWorkerBudget, wipLimit: base.wipLimit });
-        assert.equal(pinned?.instances[0]?.shares.build, 1);
-        // A later publication would reassign most of the host budget to builds if the daemon recomputed the shares.
-        snapshots = [{ ...one, snapshot: { ...one.snapshot, runnableTasks: 20_000 } }];
-        const independent = computeFlowAllocation({ snapshots, now, hostWorkerBudget, wipLimit: base.wipLimit });
-        assert.ok(independent.instances[0]!.shares.build > 1);
+          snapshots: [{ ...incumbent, snapshot: { ...incumbent.snapshot, publishedAt: new Date(first).toISOString() } }] });
+        const pinned = readSweepFlowPlan({ location, now, snapshots: [incumbent], hostWorkerBudget, wipLimit: base.wipLimit });
+        assert.equal(pinned?.instances[0]?.shares.build, scenario.expected);
+        const changed = { ...one, snapshot: { ...one.snapshot, runnableTasks: 20_000 } };
+        if (newPeer) {
+          assert.equal(pinned?.instances[0]?.shares.review, hostWorkerBudget);
+          snapshots = [{ ...incumbent, inFlight: { review: hostWorkerBudget, build: 0, fix: 0 } }, changed];
+        } else {
+          // A later publication would reassign most slots to builds if the daemon recomputed the shares.
+          snapshots = [changed];
+          const independent = computeFlowAllocation({ snapshots, now, hostWorkerBudget, wipLimit: base.wipLimit });
+          assert.ok(independent.instances[0]!.shares.build > 1);
+        }
       } else snapshots = [scenario.reading];
       initial.forEach(finish);
       await setImmediate();
@@ -178,7 +190,7 @@ test("W1-T15011 criterion 1: the daemon rechecks the live build share when concu
       }
       if (scenario.expected === 0) {
         // Moving to a new dispatch tick must not immediately bypass the refill hold.
-        assert.ok(tickHolds.some(row => row?.build_share === 0 && row.open_pull_requests === 25 &&
+        assert.ok(tickHolds.some(row => row?.build_share === 0 && row.open_pull_requests === scenario.reading.snapshot.open.total &&
           row.in_flight_target === 24));
       }
     } finally {

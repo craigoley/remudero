@@ -23995,7 +23995,7 @@ export function readSweepFlowPlan(input: {
   const path = join(location.dir, ".sweep-flow-allocation");
   const pinned = readSweepFlowState(path).plan;
   if (pinned !== undefined && now <= pinned.expiresAt) return pinned;
-  if (readOnly) return undefined;
+  if (readOnly || snapshots.length === 0) return undefined;
   return withMemoryAdmissionLock(() => {
     const { samples, plan } = readSweepFlowState(path);
     if (plan !== undefined && now <= plan.expiresAt) return plan;
@@ -24047,7 +24047,6 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number) 
   const root = snapshot?.root ?? dirname(dirname(deps.ledgerPath));
   const instance = (snapshot?.instance ?? defaultInstance)(root).name;
   const { snapshots, unreadable_snapshots } = createFlowAllocationReader({ dir })(now);
-  if (snapshots.length === 0) return undefined;
   let plan: SweepFlowPlan | undefined;
   try {
     plan = readSweepFlowPlan({ location, now, snapshots, hostWorkerBudget: policy.reviewCapacity.hostWorkerBudget,
@@ -24065,7 +24064,7 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number) 
   const local = snapshots.find(row => row.snapshot.instance === instance);
   // A publisher that appeared between reads has no slots in this host plan.
   const runningReviews = local?.inFlight?.review ?? 0;
-  if (shares === undefined) return local === undefined ? undefined : { expiresAt: plan.expiresAt, review: 0, fix: 0, runningReviews };
+  if (shares === undefined) return { expiresAt: plan.expiresAt, review: 0, fix: 0, runningReviews };
   const peerOverage = sweepFlowPeerOverage(snapshots, plan.instances, instance);
   const running = local?.inFlight;
   // Existing workers can outlive a smaller allocation. Leave room for them before admitting more.

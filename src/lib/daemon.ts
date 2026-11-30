@@ -5781,7 +5781,7 @@ export async function runDaemon(
     let plan: ReturnType<typeof readSweepFlowPlan>;
     try {
       observation = read(now);
-      if (useSharedFlowPlan && observation.snapshots.length > 0) {
+      if (useSharedFlowPlan) {
         plan = readSweepFlowPlan({ now, snapshots: observation.snapshots, hostWorkerBudget, wipLimit,
           location: deps.flowAllocationLocation });
       }
@@ -5804,9 +5804,18 @@ export async function runDaemon(
   const enforceBuildShare = (room: number, buildsInFlight: number, observed?: ReturnType<typeof observeFlow>) => {
     if (room <= 0 || flowAllocationMode !== "enforce" || flowInstance === undefined || !readFlowAllocation) return { budget: room };
     const { allocation, snapshots } = (useSharedFlowPlan ? undefined : observed) ?? observeFlow(readFlowAllocation);
-    const planned = allocation.instances.find(row => row.instance === flowInstance);
     const local = snapshots.find(row => row.snapshot.instance === flowInstance);
     const running = local?.inFlight;
+    // A valid host plan has already assigned its slots. A new peer needs a share in the next plan.
+    const planned = allocation.instances.find(row => row.instance === flowInstance) ??
+      (useSharedFlowPlan && allocation.instances.length > 0 ? {
+        instance: flowInstance,
+        shares: { build: 0, review: 0, fix: 0 },
+        in_flight: running ?? null,
+        open_pull_requests: local?.snapshot.open.total ?? 0,
+        in_flight_target: opts.wipLimit ?? DEFAULT_SWEEP_POLICY.wipLimit,
+        build_held: true,
+      } : undefined);
     const peerOverage = useSharedFlowPlan ? sweepFlowPeerOverage(snapshots, allocation.instances, flowInstance) : 0;
     const overage = planned === undefined ? 0 : peerOverage + Math.max(0,
       (running?.review ?? 0) + (running?.fix ?? 0) - planned.shares.review - planned.shares.fix);

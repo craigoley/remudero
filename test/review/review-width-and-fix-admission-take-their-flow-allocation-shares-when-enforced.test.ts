@@ -205,7 +205,8 @@ test("W1-T15012 criterion 2: the host budget holds across instances, including z
   reserveSecondBuild();
   const draining = await sweep(NOW + MINUTE);
   assert.deepEqual([draining.review, draining.fix], [4, 0], "existing workers can outlive a smaller build share");
-  assert.deepEqual(await sweep(NOW + MINUTE, "missing"), legacy);
+  assert.deepEqual(await sweep(NOW + MINUTE, "missing"), { review: 0, fix: 0, started: 0 },
+    "a current host plan has no slots for an unallocated instance");
   mode("shadow");
   assert.deepEqual(await sweep(NOW + MINUTE), legacy, "shadow uses the same admissions as a missing allocation");
   mode("enforce");
