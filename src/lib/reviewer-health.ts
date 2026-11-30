@@ -62,7 +62,7 @@ import { parseOwnerRepoFromRemoteUrl } from "./onboard/inventory.js";
 import { openPrsRestArgs, type RestPullRow } from "./open-prs-rest.js";
 import { REVIEWER_IDENTITY_ENV } from "./review.js";
 import { DOWNGRADE_UNCLASSIFIED } from "./review-outcome-class.js";
-import { REVIEW_MATERIAL_ADVANCE_PATHS, reviewAdvanceIsMaterial, reviewPathSpans, runTaskAdvanceTouchesReviewPath, topLevelUnits } from "./self-sync.js";
+import { reviewPathSpans, topLevelUnits } from "./self-sync.js";
 import { runtimeSpecifiers } from "./source-text-readers.js";
 import { stripComments } from "./test-impact-map.js";
 import { isFleetAppAuthor } from "./sweep.js";
