@@ -85,6 +85,7 @@ function fixture(t: TestContext) {
   return { publish, mode, sweep, pressure, reserveSecondBuild };
 }
 
+// W1-T15012 criterion 1 in test/review/review-width-and-fix-admission-take-their-flow-allocation-shares-when-enforced.test.ts
 test("W1-T15012 criterion 1: an enforced allocation gives reviews five lanes during CPU pressure and fixes their own lane", async t => {
   const { mode, publish, sweep, pressure } = fixture(t);
   mode("enforce");
@@ -113,6 +114,25 @@ test("W1-T15012 criterion 1: an enforced allocation gives reviews five lanes dur
   const second = full.claim(pr(2));
   assert.ok(second.admitted);
   second.release?.();
+
+  const liveChildren: Array<{ id: string; workerClass: "fix"; chargeReleased: boolean }> = [];
+  const crossPass = {
+    hostWorkerBudget: policy.reviewCapacity.hostWorkerBudget, queueDepth: 2,
+    activeWorkers: 1, reviewReservations: 0, readPressure: pressure, fixShare: 2, flowScope: "cross-controller",
+    readResidents: () => ({ fix: [], review: [], live: liveChildren }),
+  };
+  const handingOff = createSweepFixAdmissionController({ surface: "light", ...crossPass });
+  const handed = handingOff.claim(pr(3));
+  assert.ok(handed.admitted);
+  handed.handOff?.();
+  liveChildren.push({ id: "hosted-child", workerClass: "fix", chargeReleased: false });
+
+  const laterPass = createSweepFixAdmissionController({ surface: "full", ...crossPass });
+  const nextShare = laterPass.claim(pr(4));
+  assert.ok(nextShare.admitted, "a live child across controllers consumes the handoff's slot only once");
+  assert.equal(laterPass.claim(pr(5)).admitted, false, "the live child and later claim fill the two-lane share");
+  nextShare.release?.();
+  handed.release?.();
 });
 
 test("W1-T15012 criterion 2: the host budget holds across instances, including zero shares, with legacy fallback", async t => {

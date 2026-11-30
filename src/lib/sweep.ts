@@ -23937,8 +23937,11 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number) 
   };
 }
 
-// A detached or hosted fix keeps its slot across overlapping passes until the claim releases.
-const flowFixReservations = new Map<string, Set<{ matched?: string }>>();
+// A detached or hosted fix keeps its slot across overlapping passes until the claim releases. The
+// shared record also carries the hand-off baseline so a later controller can pair a live child
+// with the reservation even though it did not perform the hand-off itself.
+type FlowFixReservation = { matched?: string; baseline?: ReadonlySet<string>; handed?: boolean };
+const flowFixReservations = new Map<string, Set<FlowFixReservation>>();
 
 /** W1-T7243: reserve concurrent starts, re-read occupancy and pressure, release completed rounds.
  *
@@ -24012,7 +24015,7 @@ export function createSweepFixAdmissionController(input: {
   let reading: FixAdmissionResidents;
   // W1-T15115: each reservation and the live fix entries that cannot be its child's: those there at its claim or
   // hand-off. Its child is an entry seen since (pair by count), which then carries its charge.
-  type HeldReservation = { baseline?: ReadonlySet<string>; matched?: string; handed: boolean };
+  type HeldReservation = FlowFixReservation & { handed: boolean };
   // Every reservation until its own release, a hand-off its child's entry carries included: a release or abandonment
   // then drops exactly its own reservation, never one another hand-off's entry was standing in for.
   const held: HeldReservation[] = [];
@@ -24172,6 +24175,22 @@ export function createSweepFixAdmissionController(input: {
   const flowRoom = (): number => {
     if (input.fixShare === undefined) return Infinity;
     const claimed = [...(input.flowScope === undefined ? held : flowFixReservations.get(input.flowScope) ?? [])];
+    // A reservation handed off by another controller may still have no matched id here. Pair it
+    // with a live child that appeared after its baseline before counting unpaired live fixes.
+    const live = liveFixes();
+    if (live !== undefined) {
+      const liveIds = new Set(live.map((entry) => entry.id));
+      const paired = new Set(claimed.map((reservation) => reservation.matched).filter((id): id is string =>
+        id !== undefined && liveIds.has(id)));
+      for (const reservation of claimed) {
+        if (!reservation.handed || reservation.matched !== undefined) continue;
+        const child = live.find((entry) => !reservation.baseline?.has(entry.id) && !paired.has(entry.id));
+        if (child !== undefined) {
+          reservation.matched = child.id;
+          paired.add(child.id);
+        }
+      }
+    }
     const paired = new Set(claimed.map((reservation) => reservation.matched));
     const other = liveFixes()?.filter((entry) => !paired.has(entry.id)).length ?? 0;
     return Math.max(0, input.fixShare - claimed.length - other);
