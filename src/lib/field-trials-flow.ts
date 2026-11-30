@@ -235,7 +235,7 @@ export function projectFlowRow(row: Record<string, unknown>, fingerprint: string
   const evaluator = record(row.evaluator_provenance);
   const nonnegativeInteger = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0 ? value as number : null;
   const pinned = (field: string) => record(stack?.[field])?.state === "observed";
-  const url = PR_URL_RE.exec(String(row.pr_url ?? ""));
+  const url = PR_URL_RE.exec(String(row.pr_url ?? "")) ?? PR_URL_RE.exec(String(row.repair_pr_url ?? ""));
   const judge = JUDGE_STEPS.has(String(row.step)) ? projectJudgeTrialRow(row) : undefined;
   return {
     ...(judge ? { judge } : {}),
@@ -1021,9 +1021,18 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
         deploymentsKnown: Object.keys(store?.deployments ?? {}).length } });
     privateKeys.add(source.repo);
     const pulls = Object.values(store?.pulls ?? {});
-    for (const row of ledgerRows) if (row.step === "review.finding" || row.step === "fix.dispatch")
+    // W1-T15383: only a complete ledger read can stand behind a `held`; a partial, failed or unprovided read still
+    // contributes the recurrences it saw, never an exposure. A CI outcome is observed only when the round read CI's
+    // failures (a review-unmet fix.dispatch carries none); a review outcome when a review posted or found on that PR.
+    const ledgerComplete = ledger.state === "observed";
+    for (const row of ledgerRows) {
+      if (row.step !== "review.finding" && row.step !== "review.posted" && row.step !== "fix.dispatch") continue;
+      const checks = row.ciFailureChecks ?? [];
+      const outcome = !ledgerComplete ? undefined : row.step === "fix.dispatch" ? (checks.length > 0 ? "ci" as const : undefined)
+        : "review" as const;
       chainRows.push({ repo: row.prRepo ?? source.repo, step: row.step, taskId: row.taskId, prNumber: row.prNumber,
-        findingClassKey: row.findingClassKey ?? null, ciFailureChecks: row.ciFailureChecks ?? [] });
+        findingClassKey: row.findingClassKey ?? null, ciFailureChecks: checks, ...(outcome ? { observedOutcome: outcome } : {}) });
+    }
     for (const pull of pulls) chainPulls.push({ repo: source.repo, number: pull.number, createdAt: pull.createdAt,
       mergedAt: pull.mergedAt, trailerTaskIds: pull.trailerTaskIds });
     preventionSources.push({ source: source.label, repo: source.repo, evidence: preventionAdoption(ledgerRows, input.asOf) });
@@ -1859,6 +1868,7 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
     : await readLearningCatalog(input.repoRoot, defaultLedgers.get("core") ?? join(config.root, "state"));
   const snapshot = build({ asOf: nowIso, sources, github, githubPass, findingEvidence,
     ...lessonCatalog, ...(prior ? { prior } : {}), ...(caseFiles ? { caseFiles } : {}) });
+  if (lessonCatalog.lessonCatalogComplete === false) snapshot.reasons.push("learning-chain:lesson-catalog-incomplete");
   if (refreshSteps) {
     snapshot.refresh = refreshSection(refreshSteps, scriptBlob as string, snapshot.state === "unavailable" ? null : snapshot.asOf,
       prior?.refresh ? prior.refresh.lastGoodSnapshotAsOf : prior?.asOf ?? null);
