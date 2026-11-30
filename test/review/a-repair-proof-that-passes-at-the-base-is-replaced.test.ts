@@ -285,6 +285,8 @@ test("W1-T15040 criterion 2: a non-revert claim beginning with file state keeps 
   const body = `Acceptance:\n- ${claim}\n  proof: ${proof}\n`;
   assert.deepEqual(parseAcceptanceBlock(body), [{ claim, proof }]);
   assert.deepEqual(mainRepairAcceptanceFor({ body, diffText: undefined }), { body });
+  const claimWithPipe = `Recovery | ${claim}`;
+  assert.deepEqual(parseAcceptanceBlock(`Acceptance:\n- ${claimWithPipe} | ${proof}`), [{ claim: claimWithPipe, proof }]);
 });
 
 test("W1-T15040 criterion 2: stale proof candidates with no fallback anchor leave a revert without a proof", async () => {

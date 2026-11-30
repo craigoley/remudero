@@ -9592,7 +9592,9 @@ function acceptanceSeparator(item: string): { index: number; width: number } | n
   for (let i = item.indexOf(" | "); i >= 0; i = item.indexOf(" | ", i + 1)) spaced.push({ index: i, width: 3 });
   const yieldsExecutableProof = (sep: { index: number; width: number }): boolean => {
     const rhs = item.slice(sep.index + sep.width).trim();
-    return rhs.length > 0 && (matchesDialectPrefix(rhs) || matchesDialectPrefix(stripCodeSpan(rhs)));
+    const unwrapped = stripCodeSpan(rhs);
+    if (FILE_STATE_DIALECT.test(unwrapped)) return parseWhitelistedProof(unwrapped) !== null;
+    return rhs.length > 0 && (matchesDialectPrefix(rhs) || matchesDialectPrefix(unwrapped));
   };
   const legacy = { index: bare, width: 1 };
   if (yieldsExecutableProof(legacy)) return legacy;
