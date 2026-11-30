@@ -9,6 +9,7 @@ import {
   accountIdleLaneMinutes, chargeRestartGap, lastIdleLaneRecord, newIdleLaneAccount, summarizeIdleLaneAccount,
 } from "#src/lib/idle-lane-accounting.js";
 import { buildStatusBoard, renderStatusBoardText } from "#src/lib/status-board.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
@@ -67,6 +68,7 @@ async function lifetime(ledger: string[], startMs: number, firstSampleMs: number
   let dead = false;
   const ticks = firstSampleMs === undefined ? 0 : 1;
   const result = await runDaemon(onePlan(), {
+    ...hostIndependentDaemonDeps(),
     refreshMerged: () => () => false,
     runOne: async (id) => { throw new Error(`unexpected dispatch: ${id}`); },
     readLedgerLines: () => snapshot,
@@ -126,6 +128,7 @@ test("W1-T11139 criterion 1: a drain checkpoint a real rotation archived is stil
 
   const rows: Array<{ step: string; fields: Record<string, unknown> }> = [];
   const result = await runDaemon(onePlan(), {
+    ...hostIndependentDaemonDeps(),
     refreshMerged: () => () => false,
     runOne: async (id) => { throw new Error(`unexpected dispatch: ${id}`); },
     // The production pair: the live file, and the boot's archive union.
