@@ -2,7 +2,7 @@
 // judge per shard). On 2026-11-30 that held one settle 1,742,843 ms and a selection phase 60 min, so RESTART_REQUESTED
 // and the freshness restart went unread. The judging now runs detached; a task in a running judge is not sent again.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -14,6 +14,7 @@ import type { Task } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const scratch: string[] = [];
 after(() => { for (const dir of scratch) rmSync(dir, { recursive: true, force: true }); });
@@ -26,7 +27,7 @@ function deferred<T>() {
 const result = (id: string): RunResult => ({ taskId: id, runId: id, merged: false, verdict: "no_pr", costUsd: 0 });
 
 /** A daemon whose pressured tasks' judgings each wait on their own deferred; `pressured` names who is signaled. */
-function harness(opts: { pressured: Set<string>; judge?: (ids: string[]) => Promise<void>; extra?: () => Partial<DaemonDeps> }) {
+function harness(opts: { pressured: Set<string>; judge?: (ids: string[]) => Promise<void>; extra?: () => Partial<DaemonDeps>; laneCount?: number; max?: number; boundMs?: number }) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15435-`));
   scratch.push(root);
   const planPath = join(root, "tasks.yaml");
@@ -54,19 +55,38 @@ function harness(opts: { pressured: Set<string>; judge?: (ids: string[]) => Prom
     log: (step, extra) => { rows.push({ step, ...extra }); },
     ...opts.extra?.(),
   };
-  const run = runDaemon(loadPlan(planPath), deps, { laneCount: 2, pollIntervalMs: 5 });
+  const run = runDaemon(loadPlan(planPath), deps, { laneCount: opts.laneCount ?? 2, pollIntervalMs: 5, ...(opts.max === undefined ? {} : { max: opts.max }),
+    ...(opts.boundMs === undefined ? {} : { sweepWallClockBoundMs: opts.boundMs }) });
   const ticks = () => rows.filter((row) => row.step === "daemon.tick").length;
   const finish = async (): Promise<void> => {
     state.stop = true;
     for (const judging of judgings) judging.done.resolve();
     await run;
   };
-  return { rows, judgings, ticks, finish };
+  return { rows, judgings, ticks, finish, run };
 }
 
 const waitFor = async (done: () => boolean): Promise<void> => { for (let i = 0; i < 2000 && !done(); i++) await delay(2); };
 
+/** Every lifetime-pressure flush site in runDaemon, by the line just above it, and whether it awaits the flush. */
+function flushSites(): Array<{ above: string; awaited: boolean }> {
+  const lines = readFileSync(join(REPO_ROOT, "src/lib/daemon.ts"), "utf8").split("\n");
+  return lines.flatMap((line, i) => /\bflushLifetimePressure\(\);/.test(line)
+    ? [{ above: lines.slice(Math.max(0, i - 8), i).join("\n"), awaited: /\bawait\s+flushLifetimePressure\(/.test(line) }] : []);
+}
+
 test("W1-T15435 a tick does not wait for a running lifetime-pressure judge", async () => {
+  // Every flush site starts the judging and moves on: the flush is synchronous and none awaits it. The sites are the
+  // settle, the idle and governor-deferred selection flushes (driven below and in the next two tests), and the
+  // target-job reservation flush (W1-T14600), which paces past core selection while a reserved lane waits.
+  const sites = flushSites();
+  assert.equal(sites.length, 4, `positive control: the census sees every flush site (${sites.length})`);
+  assert.deepEqual(sites.filter((site) => site.awaited), [], "no flush site awaits the judging");
+  assert.ok(sites.some((site) => site.above.includes("reservedForTargetJob && dispatchSet.length === 0")),
+    "the target-job reservation flush is one of the censused sites");
+  assert.match(readFileSync(join(REPO_ROOT, "src/lib/daemon.ts"), "utf8"), /const flushLifetimePressure = \(\): void =>/,
+    "the flush returns void, so a site cannot await the judge through it");
+
   const h = harness({ pressured: new Set(["A", "B"]) });
   try {
     await waitFor(() => h.judgings.length > 0);
@@ -171,4 +191,30 @@ test("W1-T15435 a detached lifetime-pressure judge that throws still writes its 
     assert.deepEqual([...(row.tasks as string[])].sort(), ["A", "B"]);
     assert.equal(row.error, "judge refused");
   }
+});
+
+test("W1-T15435 a bounded run waits for a detached judge that rejects after the loop returns", async () => {
+  // `rmd daemon --max 1`: B's run reaches the bound while A's judging is still running. The CLI exits as soon as
+  // runDaemon returns (src/lib/flush-exit.ts), so the summary must not return before the judge has settled and reported.
+  let rejected = false;
+  const h = harness({ pressured: new Set(["A"]), max: 1, judge: async () => { await delay(50); rejected = true; throw new Error("judge refused late"); } });
+  const summary = await h.run;
+  assert.equal(summary.stopReason, "max_reached", "positive control: the bound ended the run");
+  assert.ok(h.judgings.length >= 1, "positive control: the judge was started");
+  assert.ok(rejected, "runDaemon returned only after the judge settled");
+  const failed = h.rows.filter((row) => row.step === "dispatch.lifetime_pressure.failed");
+  assert.equal(failed.length, 1, "its failed row is written before the run returns");
+  assert.deepEqual(failed[0]!.tasks, ["A"]);
+  assert.equal(failed[0]!.error, "judge refused late");
+});
+
+test("W1-T15435 a bounded run names a judge still running at the stop bound instead of hanging on it", async () => {
+  const never = new Promise<void>(() => {});
+  const h = harness({ pressured: new Set(["A"]), max: 1, boundMs: 20, judge: () => never });
+  const summary = await h.run;
+  assert.equal(summary.stopReason, "max_reached");
+  const failed = h.rows.filter((row) => row.step === "dispatch.lifetime_pressure.failed");
+  assert.equal(failed.length, 1, "the outlived judging is reported once");
+  assert.deepEqual(failed[0]!.tasks, ["A"]);
+  assert.equal(failed[0]!.error, "still judging at the 20 ms stop bound; left unjudged");
 });

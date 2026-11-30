@@ -5059,14 +5059,20 @@ export function runLanePool<T extends { id: string }, R>(
 export function createDetachedLifetimePressure(
   hook: ((tasks: readonly Task[]) => Promise<void>) | undefined,
   log: (step: string, extra?: Record<string, unknown>) => void,
-): { judging: ReadonlySet<string>; flush: (pending: Map<string, Task>) => Promise<void> | undefined } {
+): {
+  judging: ReadonlySet<string>;
+  flush: (pending: Map<string, Task>) => Promise<void> | undefined;
+  /** Settles once every judging started so far has settled (and reported its failure, if it threw). */
+  settled: () => Promise<void>;
+} {
   const judging = new Set<string>();
+  const running = new Set<Promise<void>>();
   const flush = (pending: Map<string, Task>): Promise<void> | undefined => {
     if (pending.size === 0 || hook === undefined) return undefined;
     const tasks = [...pending.values()].filter((task) => !judging.has(task.id));
     if (tasks.length === 0) return undefined;
     for (const task of tasks) { pending.delete(task.id); judging.add(task.id); }
-    return (async () => {
+    const run = (async () => {
       try {
         await hook(tasks);
       } catch (error) {
@@ -5082,8 +5088,12 @@ export function createDetachedLifetimePressure(
         for (const task of tasks) judging.delete(task.id);
       }
     })();
+    running.add(run);
+    void run.finally(() => running.delete(run));
+    return run;
   };
-  return { judging, flush };
+  const settled = async (): Promise<void> => { while (running.size > 0) await Promise.all([...running]); };
+  return { judging, flush, settled };
 }
 
 /** W1-T12057: appends one `github.pace.loop_wait` row for each wait the gh pacer or the read cadence
@@ -5533,7 +5543,9 @@ export async function runDaemon(
     for (const id of lifetimePressureTasks.keys()) lifetimePressureLeftToSuccessor.add(id);
     lifetimePressureTasks.clear();
   };
-  const flushLifetimePressure = async (): Promise<void> => { lifetimePressure.flush(lifetimePressureTasks); };
+  /** Starts the judging of the pending pressure and returns at once: it is synchronous, so no flush site can await
+   *  the judge (the settle, the idle, governor-deferred and target-job reservation selection flushes alike). */
+  const flushLifetimePressure = (): void => { void lifetimePressure.flush(lifetimePressureTasks); };
   // Spawn-infra escalation dedup, content-keyed on the failure's own reason text rather than task id:
   // the vanished-binary class blocks dispatch identically for every task, so task-id keying would
   // re-escalate once per distinct task hitting the same cause (W1-T113 part iii).
@@ -6012,6 +6024,21 @@ export async function runDaemon(
   };
   const summary = async (stopReason: DaemonStopReason, stopDetail?: string, reporting: SettlementReporting = createSettlementReporting()): Promise<DaemonSummary> => {
     const report = reporting.report;
+    // W1-T15435: a run that ends for any reason but a decided restart waits for its detached lifetime-pressure judging,
+    // so a bounded `rmd daemon --max N` never exits under a pending judge and drops its failed row. A restart leaves
+    // the judging to its successor (W1-T14788): its selection re-signals every pressured task.
+    // The wait shares the stop drain's bound; a judging still running past it is named, never silently cut.
+    if (stopReason !== "stale" && stopReason !== "heap_pressure" && lifetimePressure.judging.size > 0) {
+      let bound: ReturnType<typeof setTimeout> | undefined;
+      const outlived = await Promise.race([
+        lifetimePressure.settled().then(() => false),
+        new Promise<boolean>((resolve) => { bound = setTimeout(() => resolve(true), sweepWallClockBoundMs); bound.unref?.(); }),
+      ]);
+      clearTimeout(bound);
+      if (outlived) report("dispatch.lifetime_pressure.failed", {
+        tasks: [...lifetimePressure.judging], error: `still judging at the ${sweepWallClockBoundMs} ms stop bound; left unjudged`,
+      });
+    }
     await closeOwnedServices(report);
     if (stopReason === "stopped") {
       if (backgroundSweep) await backgroundSweep;
@@ -9917,7 +9944,7 @@ export async function runDaemon(
     // lane pool would await every in-flight lane before the next tick, so the job would wait for the slowest; the tick
     // paces instead, and the next one admits the job as soon as one in-flight child has settled.
     if (reservedForTargetJob && dispatchSet.length === 0) {
-      await flushLifetimePressure();
+      flushLifetimePressure();
       ticks++;
       await sleepUntilSweepWake(pollIntervalMs);
       continue;
@@ -9929,7 +9956,7 @@ export async function runDaemon(
       scheduleRepositoryMaintenance(false);
       // Unlike drain.ts, where nothing runnable is a terminal stop, the daemon is persistent: new work can
       // land later, so it paces itself with the injected clock and keeps polling.
-      await flushLifetimePressure();
+      flushLifetimePressure();
       ticks++;
       log("daemon.idle", { tick: ticks, poll_interval_ms: pollIntervalMs });
       {
@@ -10209,7 +10236,7 @@ export async function runDaemon(
       deferredVerdict.result.pressure)) stampBuildDemand();
     if (admitted.length === 0) {
       noteBootFirstDispatch({ heldReason: `governor:${deferredVerdict!.kind}` });
-      await flushLifetimePressure();
+      flushLifetimePressure();
       ticks++;
       logDispatchGovernorDefer(deferredVerdict!, ticks);
       sampleIdleLane(0, true, dispatchSet.length);
@@ -10954,7 +10981,7 @@ export async function runDaemon(
     // W1-T14788: after a decided restart the judging is the successor's. Its selection re-signals every task whose
     // ledger-read predicate holds; awaited here it held a hand-over's promote marker 542 s (2026-11-25).
     if (restartDecided) leaveLifetimePressureToSuccessor();
-    else await flushLifetimePressure();
+    else flushLifetimePressure();
     markSettle("lifetime_pressure");
     if (!childMode || !restartDecided) restartInterphaseReviewClock();
     if (admitted.length === 0 && newBuildHeld && poolOutcome.fault === undefined && phaseFaults.length === 0) {
