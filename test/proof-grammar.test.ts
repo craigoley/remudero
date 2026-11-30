@@ -4,7 +4,7 @@ import { ACCEPTANCE_PROOF_GRAMMAR } from "#src/lib/proof-grammar.js";
 import { triagePrompt } from "#src/lib/triage.js";
 import { planArchitectPrompt, type PlanMode } from "#src/lib/plan-architect.js";
 import { parseWhitelistedProof } from "#src/lib/review.js";
-import { breMetacharsIn, lintTask } from "#src/lib/task-linter.js";
+import { breMetacharsIn, lintTask, proofGrepSafetyViolations } from "#src/lib/task-linter.js";
 import type { FeedbackEntry } from "#src/lib/feedback.js";
 import type { Task } from "#src/lib/plan.js";
 
@@ -129,6 +129,16 @@ test("both filing prompts carry the acceptance-proof grammar verbatim", () => {
       );
     }
   }
+});
+
+test("tracked-file proofs do not inherit the regular-expression target rules", () => {
+  const task = {
+    acceptance: [
+      { claim: "drop the old script", proof: "grep: @file-absent in bin/old-script" },
+      { claim: "drop the old import", proof: "grep: @line-count 0 YWJj in src/example.ts" },
+    ],
+  } as unknown as Task;
+  assert.deepEqual(proofGrepSafetyViolations(task), []);
 });
 
 test("the triage prompt no longer points at the W1-T278 exemplar for proofs", () => {
