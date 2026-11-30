@@ -122,7 +122,10 @@ function prRounds(rows: readonly Row[]): Map<number, PrRoundHistory> {
     if (retrigger || (row.step === "fix.dispatch" && row.kind !== "proof_amendment")) {
       const id = text(row.round_id) ?? `legacy:${index}`;
       if (entry.ids.has(id)) continue;
-      if (retrigger && !timedRounds.get(pr)?.has(id)) continue;
+      if (retrigger) {
+        const timed = timedRounds.get(pr);
+        if (timed === undefined || timed.has(id) === false) continue;
+      }
       entry.ids.add(id);
       // Retriggers spend worker time but their receipts lack the dispatch red needed for a hazard observation.
       entry.reds.push(retrigger ? undefined : economicsRedSet(row));
