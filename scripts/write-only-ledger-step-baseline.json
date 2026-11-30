@@ -1483,6 +1483,11 @@
     "typecheck.worktree_beat_failed": "W1-T15169: a stderr diagnostic that a worktree typecheck lock could not be beaten because it was already released or taken over; the holder runs on, and nothing reads the line.",
     "sweep.full_tail": "2026-11-29: per-step timings of a full pass from runSweep to the inbox draft rung, for an operator's read of where the pass's end spends its time; no code decides on it.",
     "wipetest.child_priority_degraded": "The daemon writes this stderr diagnostic when lowering the wipe-test child priority fails. The child still starts, and no controller reads the warning.",
-    "inbox.drafts_prune_deferred": "2026-11-28: the receipt that the draft rung's orphan prune met a busy proposal registry lock and left the prune to the next pass; the rung goes on drafting, so nothing decides on the row."
+    "inbox.drafts_prune_deferred": "2026-11-28: the receipt that the draft rung's orphan prune met a busy proposal registry lock and left the prune to the next pass; the rung goes on drafting, so nothing decides on the row.",
+    "remote_review.started": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row per admitted review with the measured reading and why headroom admitted it.",
+    "remote_review.held": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row per tick that held, naming the short resource; the next tick re-measures, nothing re-reads the row.",
+    "remote_review.finished": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row per finished review with its outcome and measured cpu and memory; the runner learns cost in memory, not from the row.",
+    "remote_review.failed": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row per review that threw, with the error.",
+    "remote_review.candidates_unread": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row per tick whose candidate read failed; the tick starts nothing."
   }
 }
