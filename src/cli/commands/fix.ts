@@ -53,6 +53,7 @@ import { loadPlan, loadPlanAtRefAsync, visibleCriteria, type AcceptanceCriterion
 import { loadMounts, mountsPath, type Mount } from "../../lib/mounts.js";
 import { codexCapabilityBelow, codexCapabilityForRequestedModel } from "../../lib/worker-provider.js";
 import { fixArmEvidence, fixRoutingWeights, readFixRoutingRows, type FixLearnedArms } from "../../lib/fix-routing-learner.js";
+import { fixRoundEconomics, roundEconomicsFields } from "../../lib/fix-round-economics.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FIX_TASK_TYPE, SKILL_WITHHOLDING_SHARE, skillWithheldUnderRetirement, stagedSkillRetirements } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
@@ -3636,6 +3637,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           site: retriggers >= retriggerCap ? "fix-retrigger" : "fix-strike",
           parked_reason: input.parkedReason, former_ceiling: input.formerCeiling, red_class: input.redClass,
           round_count: input.rounds.length, signals: input.signals, ...decision, ...judged.receipt });
+        // W1-T15388: SHADOW. What the measured economics would decide for this round, beside the judge's verdict.
+        const economics = fixRoundEconomics(persisted, input.rounds.filter(r => r.completed).length);
+        if (economics) deps.log("fix.round_economics", { pr_number: prNumber, head_sha: review.headSha,
+          site: retriggers >= retriggerCap ? "fix-retrigger" : "fix-strike", ...roundEconomicsFields(economics, decision.verdict) });
       }
       if (decision.verdict === "unavailable") return { outcome: "handed_off", review, strikes, retriggers, reason: decision.reason };
       if (decision.verdict === "escalate") {
