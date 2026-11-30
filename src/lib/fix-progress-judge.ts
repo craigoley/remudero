@@ -24,6 +24,7 @@ export interface FixProgressRound {
   fixOutcome?: string;
   subtype?: string;
   refusal?: string;
+  partialRepairRefusal?: string;
   redBefore: string[];
   /** The class of {@link redBefore} ({@link fixRedClass}): which red this round was dispatched against. */
   redClass?: string;
@@ -460,11 +461,12 @@ export function buildFixProgressInput(facts: {
     } else if (row.step === "review.posted") {
       const failures = failuresOfReview(row, reviewLoadFromCapacity(capacity, row.ts));
       for (const round of rounds) if (round.completed && round.reviewAfter === undefined) round.reviewAfter = failures;
-    } else if (row.step === "fix.done" || row.step === "fix.commit_refused") {
+    } else if (row.step === "fix.done" || row.step === "fix.commit_refused" || row.step === "fix.partial_repair_refused") {
       const round = id ? byId.get(id) : rounds.findLast(r => !r.completed &&
         (row.head_sha === undefined || r.dispatchedHead === row.head_sha));
       if (!round) continue;
       if (row.step === "fix.commit_refused") round.refusal = stringValue(row.reason);
+      else if (row.step === "fix.partial_repair_refused") round.partialRepairRefusal = stringValue(row.typecheck_output);
       else {
         round.completed = true;
         round.pushedHead = stringValue(row.pushed_head_sha);
@@ -502,7 +504,7 @@ export function buildFixProgressInput(facts: {
     identicalRedSets: rounds.filter(r => r.redAfter !== undefined && same(r.redBefore, r.redAfter)).length,
     identicalDiffs: rounds.filter((r, i) => i > 0 && r.diffDigest !== undefined && r.diffDigest === rounds[i - 1].diffDigest).length,
     oscillating: rounds.length >= 2 && same(currentRed, rounds.at(-2)!.redBefore) && !same(currentRed, rounds.at(-1)!.redBefore),
-    refusedRounds: rounds.filter(r => r.refusal !== undefined || r.subtype === "commit_refused").length,
+    refusedRounds: rounds.filter(r => r.refusal !== undefined || r.partialRepairRefusal !== undefined || r.subtype === "commit_refused").length,
     incompleteRounds: rounds.filter(r => !r.completed).length,
     reviewerOnlyFailurePersists: 0,
   };
