@@ -26,6 +26,7 @@ import { defaultIsPidAlive } from "./drain-lock.js";
 import { sameHost } from "./host-identity.js";
 import { isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { observeProofFileInside, type ProofFileObservation } from "./proof-file-read.js";
+import { executeFileStateCheck, executeFileStateCheckAsync, fileStateTreeArgs, isFileStatePattern, parseFileStateCheck, type FileStateCheck } from "./file-state-proof.js";
 import { appendLedger } from "./ledger.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { combinedStatusRestArgs, prStateFromRest, singlePrRestArgs, type GhApiFetcher, type RestPullRow } from "./open-prs-rest.js";
@@ -1184,6 +1185,7 @@ export function detectTestTheater(diff: string): boolean {
 /** A proof shape the floor is willing to mechanically execute. */
 export interface WhitelistedProof {
   kind: "test" | "grep";
+  fileState?: FileStateCheck;
   /** argv[0] — passed to execFile, never a shell. */
   command: string;
   /** argv[1..] — proof text is never concatenated into a shell string. */
@@ -1453,6 +1455,9 @@ export function explainGrepProofRefusal(proof: string): string | undefined {
   const m = proof.trim().match(/^grep:\s*([\s\S]*)$/i);
   if (!m) return undefined;
   const trimmed = m[1].trim();
+  if (isFileStatePattern(trimmed)) {
+    return parseDialectGrep(trimmed) ? undefined : "invalid tracked-file check or repository-relative path";
+  }
   if (!trimmed) return "empty `grep:` body — nothing to search for";
   const withPath = trimmed.match(DIALECT_GREP_PATH_RE);
   if (!withPath) return "no `in <path>` clause — a `grep:` proof needs an explicit file target (W1-T219)";
@@ -1517,6 +1522,11 @@ export function explainUnitTestProofRefusal(proof: string, target?: SuiteRegistr
 function parseDialectGrep(body: string): WhitelistedProof | null {
   const trimmed = body.trim();
   if (!trimmed) return null;
+  if (isFileStatePattern(trimmed)) {
+    const match = /^(.*?)\s+in\s+(\S+)$/.exec(trimmed);
+    const check = match ? parseFileStateCheck(match[1], match[2]) : undefined;
+    return check ? { kind: "grep", command: "git", args: fileStateTreeArgs(check.path), label: trimmed, fileState: check } : null;
+  }
   const withPath = trimmed.match(DIALECT_GREP_PATH_RE);
   const pattern = (withPath ? withPath[1] : trimmed).trim();
   const path = withPath ? withPath[2] : undefined;
@@ -4002,6 +4012,7 @@ export function execWhitelistedProof(
   spawn: ProofSpawner = defaultProofSpawner,
   deps: ProofExecutionDeps = {},
 ): ReturnType<ProofExecutor> {
+  if (whitelisted.fileState) return executeFileStateCheck(whitelisted.fileState, cwd);
   // THE REAL PROOF EXECUTOR: run a {@link WhitelistedProof}'s argv, no shell, in `cwd`, under a hard per-proof timeout,
   // so a hanging test can never stall the required check into the absent-check deadlock class. `"pass"` on a clean
   // exit 0, `"fail"` on a genuine clean nonzero exit; it THROWS — the caller surfacing `exec_error` and the keyword
@@ -4229,6 +4240,7 @@ export async function execWhitelistedProofAsync(
   spawn: AsyncProofSpawner = defaultAsyncProofSpawner,
   deps: ProofExecutionDeps = {},
 ): Promise<ReturnType<ProofExecutor>> {
+  if (whitelisted.fileState) return executeFileStateCheckAsync(whitelisted.fileState, cwd);
   const vitestNameFiltered = whitelisted.nameFiltered === true && whitelisted.runner === "vitest";
   let args = whitelisted.args as readonly string[];
   let preflightFiles: readonly string[] | undefined =
@@ -4680,6 +4692,7 @@ function classifyBaseProofOutcome(
   onMissingExport?: (note: string) => void,
   missingExportNotes?: ReadonlyMap<string, string | undefined>,
 ): "stale" | "discriminates" | "base_unknown" | "base_unreadable" {
+  if (whitelisted.fileState && baseIsCheckout !== true) return "base_unknown";
   const target = grepProofTargetPath(whitelisted);
   if (target !== undefined && baseUnreadablePaths?.has(target)) return "base_unreadable";
   // (W1-T3190) A `grep:` whose target this diff ADDS discriminates BY CONSTRUCTION: the path did
@@ -4688,7 +4701,7 @@ function classifyBaseProofOutcome(
   // graded a forward reference, the STRONGEST discrimination a proof has, as the weakest. Only
   // `grep:` is short-circuited: a `unit test:` proof on a copied-in file is exactly what W1-T3098
   // built the copy for, and its base run stays a real measurement.
-  if (whitelisted.kind === "grep" && target !== undefined && addedTestFiles?.has(target)) return "discriminates";
+  if (!whitelisted.fileState && whitelisted.kind === "grep" && target !== undefined && addedTestFiles?.has(target)) return "discriminates";
   // (R-11) A `unit test:` proof can only be re-run in a REAL checkout of the base. In the blob-only fallback
   // `node --test` finds no file, exits 1 with empty stdout, and the executor returns "fail" — which the line below
   // would grade `discriminates`, certifying a test that passes identically at both commits. Fails closed.
@@ -5030,7 +5043,10 @@ export function judgeCriterion(
                       missingExportNote = note;
                     }, execCtx.missingExportNotes)
                   : undefined;
-              if (baseOutcome === "base_unreadable") {
+              if (whitelisted.fileState && (baseOutcome === undefined || baseOutcome === "base_unknown")) {
+                proofExec = "base_unreadable";
+                reason += " — NOTE: the tracked-file check could not compare the merge-base tree";
+              } else if (baseOutcome === "base_unreadable") {
                 // The base tree exists and siblings were checked against it, but THIS proof's base blob never arrived,
                 // so its head-side pass proves nothing about discrimination (W1-T460). Withdraw the positive override
                 // and fall back to the keyword floor verbatim, as `executed_stale` degrades. NOT a failure: we did not

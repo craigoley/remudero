@@ -1870,6 +1870,7 @@ import { diagnoseBodyDefects, rewriteCriterionProofs } from "./lib/body-repair.j
 import { criterionFieldTampered, filingSelfCreditCheck, missingReviewReuseFact, priorPostedReviewRow, proofChildEnv, proofSandboxArgv, proofSandboxStatus, ProofSandboxUnavailableError } from "./lib/review.js";
 import { inertAcceptanceProofs, PR_BODY_ACCEPTANCE_GRAMMAR } from "./lib/proof-grammar.js";
 import { type BaseProofGrader, diffAnchor, mainRepairAcceptanceFor, mainRepairRevertCriteria as collectRevertCriteria, type MainRepairRevertEvidence, revertProofGroups, selectRevertProofs, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
+import { readRevertProofText } from "./lib/file-state-proof.js";
 import { checkProofBaseGrader } from "./lib/repair-proof-grader.js";
 export { diffAnchor };
 export type { DiffAnchor, DiffAnchorUnavailableReason } from "./lib/main-repair-acceptance.js";
@@ -42772,7 +42773,7 @@ export async function openMainRepairRevertPr(
       ? repairProofGrader(worktreePath)
       : repairProofGraderFor(worktreePath, isSelf ? worktreePath : repoRoot);
     const revertDiff = diffSinceMergeBase(worktreePath);
-    const evidence = { testFiles, ...(revertDiff === undefined ? {} : { revertDiff }) };
+    const evidence = { testFiles, revertDiff, readFile: (path: string) => readRevertProofText(worktreePath, path) };
     const { criteria, stale } = await selectRevertProofs(revertProofGroups(request, evidence), grade);
     const staleProofEvidence = stale.length > 0 ? { stale_proofs: stale } : {};
     if (criteria.length === 0 && grade !== undefined) {

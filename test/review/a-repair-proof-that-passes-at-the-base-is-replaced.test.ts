@@ -15,7 +15,8 @@ import { test } from "node:test";
 import { type BaseProofGrade, mainRepairRevertCriteria, revertProofGroups, selectRevertProofs, withoutStaleRepairProofs } from "#src/lib/main-repair-acceptance.js";
 import { CHECK_PROOF_EXIT } from "#src/lib/check-proof.js";
 import { checkProofBaseGrader, gradeFromCheckProofExit, runCheckProofChild } from "#src/lib/repair-proof-grader.js";
-import { parseAcceptanceBlock, parseWhitelistedProof } from "#src/lib/review.js";
+import { execWhitelistedProof, execWhitelistedProofAsync, explainGrepProofRefusal, judgeCriterion, parseAcceptanceBlock, parseWhitelistedProof } from "#src/lib/review.js";
+import { fileStateProofText, readRevertProofText } from "#src/lib/file-state-proof.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -40,6 +41,57 @@ const BODY_19011 = [
 ].join("\n");
 
 const grades = (byProof: Record<string, BaseProofGrade>) => async (proof: string): Promise<BaseProofGrade> => byProof[proof] ?? "unknown";
+
+test("tracked-file proofs compare exact committed lines and literal paths in both executors", async (t) => {
+  const repo = gitRepo({ scope: t });
+  const line = "  const a = 'x | y';";
+  writeFileSync(join(repo.dir, "code.txt"), `${line}\n${line}\n${line.trim()}\n`);
+  writeFileSync(join(repo.dir, "removed.txt"), "");
+  writeFileSync(join(repo.dir, "binary.txt"), Buffer.from([0, 192]));
+  repo.git("add", ".");
+  repo.git("commit", "-qm", "before revert");
+  const base = repo.addWorktree(join(repo.dir, "proof-base"), "proof-base", "HEAD");
+  repo.git("rm", "removed.txt");
+  writeFileSync(join(repo.dir, "code.txt"), `${line}\n${line.trim()}\n`);
+  repo.git("commit", "-qam", "after revert");
+  // A worktree-local file does not count as a tracked path or affect the committed line count.
+  writeFileSync(join(repo.dir, "removed.txt"), "untracked");
+  writeFileSync(join(repo.dir, "code.txt"), "uncommitted");
+
+  for (const text of [
+    "grep: @file-absent in removed.txt",
+    fileStateProofText({ kind: "line-count", path: "code.txt", expected: 1, line })!,
+  ]) {
+    const proof = parseWhitelistedProof(text);
+    assert.ok(proof?.fileState);
+    assert.equal(execWhitelistedProof(proof, repo.dir), "pass");
+    assert.equal(await execWhitelistedProofAsync(proof, repo.dir), "pass");
+    assert.equal(execWhitelistedProof(proof, base.dir), "fail");
+    assert.equal(await execWhitelistedProofAsync(proof, base.dir), "fail");
+    const criterion = { claim: "the tracked file state changed", proof: text };
+    const context = { cwd: repo.dir, baseCwd: base.dir, exec: execWhitelistedProof };
+    assert.equal(judgeCriterion(criterion, new Set(), undefined, { ...context, baseIsCheckout: true }).proof_exec, "executed_pass");
+    assert.equal(judgeCriterion(criterion, new Set(), undefined, { ...context, baseIsCheckout: false }).proof_exec, "base_unreadable");
+    assert.equal(judgeCriterion(criterion, new Set(), undefined, { ...context, baseCwd: repo.dir, baseIsCheckout: true }).proof_exec, "executed_stale");
+  }
+
+  const binary = parseWhitelistedProof(fileStateProofText({ kind: "line-count", path: "binary.txt", expected: 0, line })!)!;
+  assert.throws(() => execWhitelistedProof(binary, repo.dir), /requires UTF-8/);
+  await assert.rejects(execWhitelistedProofAsync(binary, repo.dir), /requires UTF-8/);
+  assert.equal(readRevertProofText(repo.dir, "removed.txt"), undefined);
+  assert.equal(readRevertProofText(repo.dir, "../outside.txt"), undefined);
+  for (const invalid of [
+    "grep: @file-absent in ../outside.txt",
+    "grep: @file-absent in .git/config",
+    "grep: @line-count 9007199254740992 YQ in code.txt",
+    "grep: @line-count -1 YQ in code.txt",
+    "grep: @line-count 0 Cg in code.txt",
+    "grep: @line-count 0 YR in code.txt",
+  ]) {
+    assert.equal(parseWhitelistedProof(invalid), null, invalid);
+    assert.match(explainGrepProofRefusal(invalid) ?? "", /invalid tracked-file check/);
+  }
+});
 
 test("W1-T13351 criterion 1: #19011's stale unit test proofs are replaced by a grep of the line the repair adds", async () => {
   const verdict = await withoutStaleRepairProofs({
@@ -151,7 +203,7 @@ test("W1-T15040 criterion 1: an add-only merge yields a surviving test proof tha
 });
 
 test("W1-T15040 criterion 2: stale proof candidates with no fallback anchor leave a revert without a proof", async () => {
-  const revertDiff = ["diff --git a/README.md b/README.md", "--- a/README.md", "+++ /dev/null", "@@ -1 +0,0 @@", "-an add-only merge"].join("\n");
+  const revertDiff = ["diff --git a/README.md b/README.md", "--- a/README.md", "+++ b/README.md", "@@ -1 +0,0 @@", "-an add-only merge"].join("\n");
   const request = { offendingSha: "abc123" };
   const testFiles = [SUITE, CONTAINMENT];
   const initial = mainRepairRevertCriteria(request, { testFiles, revertDiff });

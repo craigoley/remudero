@@ -10,6 +10,8 @@ const GREP_PROOF_DIALECT_RULES: readonly string[] = [
   "  satisfies it — restate it positively: grep the text your change ADDS, never what it removes.",
   "  A `grep:` PATTERN must never contain ` in ` — the parser splits on the LAST ` in ` before a",
   "  path-like token, so a pattern carrying those words mis-splits into a different pattern and path.",
+  "  Tracked-file checks use `grep: @file-absent in <path>` or `grep: @line-count <N> <base64url UTF-8 line> in <path>`.",
+  "  The latter counts exact complete lines in a tracked text file. Zero proves the line is absent.",
 ];
 
 /**

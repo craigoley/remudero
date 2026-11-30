@@ -747,8 +747,8 @@ export function checkProofCommand(
   // own comment, unchanged) before this task; pattern is the element right before it, matching how
   // parseDialectGrep (review.ts) always compiles a `grep:` proof's args as `[..flags, "--", pattern,
   // path]`.
-  const grepTargetPath = w.kind === "grep" && w.args.length >= 1 ? w.args[w.args.length - 1] : undefined;
-  const grepPattern = w.kind === "grep" && w.args.length >= 2 ? w.args[w.args.length - 2] : undefined;
+  const grepTargetPath = !w.fileState && w.kind === "grep" && w.args.length >= 1 ? w.args[w.args.length - 1] : undefined;
+  const grepPattern = !w.fileState && w.kind === "grep" && w.args.length >= 2 ? w.args[w.args.length - 2] : undefined;
 
   // W1-T1224: the static BRE-metacharacter note used to print unconditionally on every non-pass
   // grep verdict, whether or not the pattern actually carried one — now gated (below) behind
@@ -976,6 +976,10 @@ export function checkProofCommand(
 
   function compareAgainstBase(base: BaseProofDir): number {
     const { baseCheckoutDir, baseUnreadablePaths } = base;
+    if (w!.fileState && base.baseIsCheckout !== true) {
+      console.log("discrimination: unknown — a tracked-file check needs the merge-base checkout");
+      return outcome === "pass" ? CHECK_PROOF_EXIT.execError : headExit;
+    }
     // W1-T9860: the base resolves the CITED path in its own tree, as buildBaseProofDir materialised it. A base that
     // cannot resolve it re-runs the head's proof, as if the plan had cited the moved path itself.
     const baseResolution = resolveProofTestPath(proof, process.cwd(), { tree: baseRef!, target });
@@ -986,7 +990,7 @@ export function checkProofCommand(
         : baseResolution.resolution !== undefined && "path" in baseResolution.resolution
           ? (parseWhitelistedProof(proof, target) ?? w!)
           : w!;
-    const baseGrepTargetPath = baseW.kind === "grep" && baseW.args.length >= 1 ? baseW.args[baseW.args.length - 1] : undefined;
+    const baseGrepTargetPath = !baseW.fileState && baseW.kind === "grep" && baseW.args.length >= 1 ? baseW.args[baseW.args.length - 1] : undefined;
     // baseGrepTargetPath mirrors grepProofTargetPath (review.ts, unexported): the argv's last element, read off the
     // base's own resolved proof. It equals the head's grepTargetPath unless a test moved between the two trees.
     // A grep tree holds a target only when the base had it and the read succeeded, so a missing one
@@ -1098,6 +1102,7 @@ export function checkProofCommand(
         `base:       COULD NOT EXECUTE — ${proofFailureTail(String((e as Error)?.message ?? e).split("\n")[0])} — an environment gap, never\n` +
           "            evidence either way, same as the reviewer's own base_unknown degrade.",
       );
+      if (baseW.fileState && outcome === "pass") return CHECK_PROOF_EXIT.execError;
       console.log("discrimination: unknown — reported verdict above stands unchanged");
       return headExit;
     }

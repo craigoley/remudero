@@ -10,6 +10,7 @@
  * {@link diffAnchor} never anchors on a line the reviewer's own comment classifier reads as a comment.
  */
 import { breMetacharsIn } from "./bre-metachars.js";
+import { fileLineCount, fileStateProofText } from "./file-state-proof.js";
 import type { AcceptanceCriterion } from "./plan.js";
 import { renderAcceptanceBlock } from "./plan-pr-emitter.js";
 import { inertAcceptanceProofs } from "./proof-grammar.js";
@@ -53,16 +54,18 @@ function addedLineIsComment(path: string, line: string, lineNumber: number | und
 /** The first added line eligible to anchor a grep proof. */
 export function diffAnchor(diffText: string | undefined, readFile?: DiffAnchorFileReader): DiffAnchor {
   const first = diffAnchorCandidates(diffText, readFile).next();
-  return first.done ? { kind: "unavailable", reason: first.value } : first.value;
+  if (first.done) return { kind: "unavailable", reason: first.value };
+  const { kind, path, line, proof } = first.value;
+  return { kind, path, line, proof };
 }
 
 /** Added lines eligible for grep, skipping moves and comment-only matches. A candidate may still match at base. */
 export function* diffAnchorCandidates(
   diffText: string | undefined,
   readFile?: DiffAnchorFileReader,
-): Generator<AnchoredDiffLine, DiffAnchorUnavailableReason> {
+): Generator<AnchoredDiffLine & { literal: string }, DiffAnchorUnavailableReason> {
   if (diffText === undefined || diffText.trim() === "") return "no-diff";
-  const added: Array<{ path: string; line: string; lineNumber: number | undefined }> = [];
+  const added: Array<{ path: string; literal: string; lineNumber: number | undefined }> = [];
   const removed = new Set<string>();
   let file: string | undefined;
   let sawHeader = false;
@@ -88,7 +91,7 @@ export function* diffAnchorCandidates(
     }
     if (raw.startsWith("-")) removed.add(raw.slice(1).trim());
     else if (raw.startsWith("+")) {
-      if (file) added.push({ path: file, line: raw.slice(1).trim(), lineNumber: newLine });
+      if (file) added.push({ path: file, literal: raw.slice(1), lineNumber: newLine });
       if (newLine !== undefined) newLine += 1;
     } else if (raw.startsWith(" ") && newLine !== undefined) newLine += 1;
   }
@@ -98,7 +101,8 @@ export function* diffAnchorCandidates(
     if (!texts.has(path)) texts.set(path, readFile?.(path));
     return texts.get(path);
   };
-  for (const { path, line, lineNumber } of added) {
+  for (const { path, literal, lineNumber } of added) {
+    const line = literal.trim();
     if (line.length < DIFF_ANCHOR_MIN_LENGTH || removed.has(line) || /\sin\s/i.test(line)) continue;
     if (!/\.[^/]+$/.test(path) || /\s/.test(path) || path.includes("..")) continue;
     if (addedLineIsComment(path, line, lineNumber, textAt(path))) continue;
@@ -109,7 +113,7 @@ export function* diffAnchorCandidates(
     // The proof must survive the block it is written into, verbatim.
     const roundTrip = parseAcceptanceBlock(renderAcceptanceBlock([{ claim: "anchor", proof }]));
     if (roundTrip.length !== 1 || roundTrip[0].proof !== proof) continue;
-    yield { kind: "anchored", path, line, proof };
+    yield { kind: "anchored", path, line, proof, literal };
   }
   return "no-safe-candidate";
 }
@@ -190,30 +194,74 @@ export function revertDiffTestCriteria(diffText: string | undefined): Acceptance
 export interface MainRepairRevertEvidence {
   testFiles?: readonly string[];
   revertDiff?: string;
+  readFile?: DiffAnchorFileReader;
 }
 
 interface RevertProofGroup {
-  kind: "reported-suites" | "diff-anchor" | "diff-suites";
+  kind: "reported-suites" | "diff-anchor" | "diff-suites" | "diff-removal";
   criteria: AcceptanceCriterion[];
 }
 
-/** Prefer reported failing suites, then a restored line, then surviving suites the diff changes. */
+function lineCountCriterion(path: string, line: string, text: string | undefined): AcceptanceCriterion | undefined {
+  if (text === undefined || /[\0\uFFFD]/.test(text)) return;
+  const expected = fileLineCount(text, line);
+  const proof = fileStateProofText({ kind: "line-count", path, line, expected });
+  if (proof) return { claim: `the revert leaves ${expected} exact match(es) for the changed line in ${path}`, proof };
+}
+
+function* removedDiffCriteria(diff: string | undefined, readFile: DiffAnchorFileReader): Generator<AcceptanceCriterion> {
+  let formerPath: string | undefined;
+  let path: string | undefined;
+  let inHunk = false;
+  for (const raw of (diff ?? "").split("\n").map((line) => line.replace(/\r$/, ""))) {
+    if (raw.startsWith("diff --git ")) {
+      formerPath = undefined;
+      path = undefined;
+      inHunk = false;
+    } else if (!inHunk && raw.startsWith("--- a/")) {
+      formerPath = raw.slice(6);
+    } else if (!inHunk && raw === "+++ /dev/null" && formerPath) {
+      const proof = fileStateProofText({ kind: "absent", path: formerPath });
+      if (proof) yield { claim: `the revert removes ${formerPath}`, proof };
+    } else if (!inHunk && raw.startsWith("+++ b/")) {
+      path = raw.slice(6);
+    } else if (raw.startsWith("@@ ")) {
+      inHunk = true;
+    } else if (inHunk && path && raw.startsWith("-") && raw.slice(1).trim()) {
+      const criterion = lineCountCriterion(path, raw.slice(1), readFile(path));
+      if (criterion) yield criterion;
+    }
+  }
+}
+
+/** Prefer reported suites, then restored lines, surviving changed suites and proof of removal. */
 export function* revertProofGroups(
   request: { offendingSha: string },
   evidence: MainRepairRevertEvidence,
 ): Generator<RevertProofGroup, void> {
   const sha = request.offendingSha.slice(0, 12);
   const testFiles = evidence.testFiles ?? [];
+  const texts = new Map<string, string | undefined>();
+  const readFile = (path: string): string | undefined => {
+    if (!texts.has(path)) texts.set(path, evidence.readFile?.(path));
+    return texts.get(path);
+  };
   if (testFiles.length > 0) {
     yield {
       kind: "reported-suites",
       criteria: testFiles.map((path) => ({ claim: `${path} passes again with ${sha} reverted`, proof: `unit test: ${path}` })),
     };
   }
-  for (const anchor of diffAnchorCandidates(evidence.revertDiff)) {
+  for (const anchor of diffAnchorCandidates(evidence.revertDiff, readFile)) {
     yield { kind: "diff-anchor", criteria: [{ claim: `reverting ${sha} restores its parent's ${anchor.path}`, proof: anchor.proof }] };
+    const criterion = lineCountCriterion(anchor.path, anchor.literal, readFile(anchor.path));
+    if (criterion) yield { kind: "diff-anchor", criteria: [criterion] };
   }
-  yield { kind: "diff-suites", criteria: revertDiffTestCriteria(evidence.revertDiff) };
+  const suites = revertDiffTestCriteria(evidence.revertDiff);
+  if (suites.length > 0) yield { kind: "diff-suites", criteria: suites };
+  for (const criterion of removedDiffCriteria(evidence.revertDiff, readFile)) {
+    yield { kind: "diff-removal", criteria: [criterion] };
+  }
 }
 
 export function mainRepairRevertCriteria(
@@ -232,7 +280,7 @@ export async function selectRevertProofs(
   const stale: string[] = [];
   let reportedSurvivors: AcceptanceCriterion[] = [];
   for (const group of groups) {
-    if (group.kind === "diff-suites" && reportedSurvivors.length > 0) break;
+    if (reportedSurvivors.length > 0 && group.kind !== "diff-anchor") break;
     const criteria: AcceptanceCriterion[] = [];
     for (const criterion of group.criteria) {
       const { proof } = criterion;
@@ -240,7 +288,7 @@ export async function selectRevertProofs(
       seen.add(proof);
       const result = grade ? await grade(proof) : "unknown";
       if (result === "stale") stale.push(proof);
-      else criteria.push(criterion);
+      else if (result === "discriminates" || !grade || !parseWhitelistedProof(proof)?.fileState) criteria.push(criterion);
     }
     if (criteria.length === 0) continue;
     if (group.kind === "reported-suites" && stale.length > 0) {

@@ -395,7 +395,7 @@ test("W1-T15040 criterion 2: a stale revert proof reaches MAIN-HEALTH without pu
     w.prs.get("10102")!.state = "closed";
     await daemon.observe();
 
-    assert.deepEqual(graded, ["unit test: test/a-wall-clock-bound-declares-itself.test.ts"]);
+    assert.deepEqual(graded, ["unit test: test/a-wall-clock-bound-declares-itself.test.ts", "grep: @file-absent in added.txt"]);
     assert.deepEqual(git.originBranches(), ["main"]);
     assert.equal(git.prs.length, 0);
     assert.deepEqual(rowsOf(ledgerPath, "main-repair.revert_refused")[0]?.stale_proofs, graded);
@@ -421,29 +421,43 @@ test("W1-T15040 criterion 2: an unreadable merge base leaves revert proofs ungra
 
     assert.deepEqual(await git.revert(request, [], () => undefined), { prUrl: REVERT_PR });
     assert.deepEqual(parseAcceptanceBlock(git.prs[1]!.body!).map(({ proof }) => proof), [
-      "grep: ^export function acceptanceAuthorTimeCheck in src/lib/review.ts",
+      "grep: @file-absent in added.txt",
     ]);
   } finally {
     git.cleanup();
   }
 });
 
-test("W1-T15040 criterion 2: a pure addition with no proof candidates refuses instead of publishing the fallback", async (t) => {
-  for (const addition of ["file", "line"] as const) {
+test("W1-T15040 criterion 1: a source-only addition opens with an executable absence check", async (t) => {
+  const checks = [
+    { addition: "file", pattern: /^grep: @file-absent in added\.txt$/ },
+    { addition: "line", pattern: /^grep: @line-count 0 [A-Za-z0-9_-]+ in census\.txt$/ },
+  ] as const;
+  for (const { addition, pattern } of checks) {
     await t.test(addition, async () => {
       const git = gitFixture({ addition });
       try {
-        const outcome = await git.revert(revertRequest(git.offending), [], () => async (proof) => {
-          assert.fail(`there is no candidate to grade, but received ${proof}`);
-        });
-        assert.deepEqual(outcome, { refused: "no-discriminating-proof" });
-        assert.deepEqual(git.originBranches(), ["main"]);
-        assert.equal(git.prs.length, 0);
-        assert.equal(rowsOf(join(git.root, "ledger.ndjson"), "main-repair.revert_refused")[0]?.reason, "no-discriminating-proof");
+        assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+        const proof = parseAcceptanceBlock(git.prs[0]!.body!)[0]?.proof;
+        assert.match(proof ?? "", pattern);
+        assert.equal(git.originBranches().length, 2);
       } finally {
         git.cleanup();
       }
     });
+  }
+});
+
+test("W1-T15040 criterion 2: restoring an already present line uses a discriminating match count", async () => {
+  const git = gitFixture({ duplicate: true });
+  try {
+    assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+    const proof = parseAcceptanceBlock(git.prs[0]!.body!)[0]?.proof;
+    assert.match(proof ?? "", /^grep: @line-count 2 [A-Za-z0-9_-]+ in census\.txt$/);
+    const [opened] = rowsOf(join(git.root, "ledger.ndjson"), "main-repair.revert_pr_opened");
+    assert.deepEqual(opened?.stale_proofs, ["grep: recorded 33/53 in census.txt"]);
+  } finally {
+    git.cleanup();
   }
 });
 
@@ -723,7 +737,7 @@ function revertRequest(offendingSha: string): MainRepairRevertRequest {
 }
 
 /** A real origin + clone: a green commit, the offending merge, and (for a conflict) a later edit. */
-function gitFixture(opts: { conflict?: boolean; addition?: "file" | "line" } = {}) {
+function gitFixture(opts: { conflict?: boolean; addition?: "file" | "line"; duplicate?: boolean } = {}) {
   const root = tmpRoot();
   const originFixture = gitRepo({ bare: true, kind: "t6403-origin" });
   const origin = originFixture.dir;
@@ -741,12 +755,13 @@ function gitFixture(opts: { conflict?: boolean; addition?: "file" | "line" } = {
   mkdirSync(join(root, "repos"), { recursive: true });
   renameSync(checkout.dir, repoDir);
   run(repoDir, "remote", "add", "origin", origin);
-  writeFileSync(join(repoDir, "census.txt"), "recorded 33/53\n");
+  const clean = opts.duplicate ? "recorded 33/53\nrecorded 33/53\n" : "recorded 33/53\n";
+  writeFileSync(join(repoDir, "census.txt"), clean);
   run(repoDir, "add", ".");
   run(repoDir, "commit", "--quiet", "-m", "green");
   if (opts.addition === "file") writeFileSync(join(repoDir, "added.txt"), "introduced by #10092\n");
   else if (opts.addition === "line") writeFileSync(join(repoDir, "census.txt"), "recorded 33/53\nintroduced by #10092\n");
-  else writeFileSync(join(repoDir, "census.txt"), "recorded 32/52 by #10092\n");
+  else writeFileSync(join(repoDir, "census.txt"), opts.duplicate ? "recorded 33/53\n" : "recorded 32/52 by #10092\n");
   run(repoDir, "add", ".");
   run(repoDir, "commit", "--quiet", "-am", "test(review): witness timer progress (#10092)");
   const offending = run(repoDir, "rev-parse", "HEAD");
