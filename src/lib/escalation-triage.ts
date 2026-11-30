@@ -8,10 +8,12 @@
  *   - `digest`       — the operator rarely acts on this class (escalation-precision.ts's tier), or
  *   - `deliver`      — it needs the operator.
  *
- * DETERMINISTIC RULES DECIDE FIRST. The model judge only ever sees the REMAINDER, and only chooses
- * between `digest` and `deliver` — it can never select an action, because the only value it can
- * hand {@link triageEscalation} is an {@link EscalationJudgeVerdict} (`deliver | demote`), which is
- * mapped onto `digest | deliver` and is ignored entirely once a rule has decided.
+ * DETERMINISTIC RULES DECIDE FIRST. The model judge only ever sees the REMAINDER, and chooses
+ * between `digest` and `deliver` — plus ONE action, `fleet_answer`, and only for an escalation the
+ * sweep marked {@link TriageSubject.answerable} (W1-T15393): a PR clarification that an answer re-arms
+ * the fix rung for. That answer does exactly what the operator's own reply would do, through the same
+ * `pendingAnswer` row; every gate the next fix round crosses is unchanged. The verdict is ignored
+ * entirely once a rule has decided, and {@link fleetAnswerRefusal}'s guards run before it is taken.
  *
  * THE POLARITY is the judge's own: when in doubt, DELIVER. MANUAL and HARD_STOP are operator-owned
  * by definition and are never auto-resolved and never digested; an unreadable input, a thrown rule
@@ -23,8 +25,9 @@
 
 import type { EscalationSignalTier } from "./escalation-precision.js";
 
-/** The CLOSED set of reversible executors an auto-resolve may name. No fifth value, no free text. */
-export const TRIAGE_ACTIONS = ["feedback_reply", "plan_amendment_pr", "rekick_once", "apply_default"] as const;
+/** The CLOSED set of reversible executors an auto-resolve may name. No free text. W1-T15393 added
+ *  `fleet_answer`, the only one the model judge may select (see {@link triageEscalation}). */
+export const TRIAGE_ACTIONS = ["feedback_reply", "plan_amendment_pr", "rekick_once", "apply_default", "fleet_answer"] as const;
 export type TriageAction = (typeof TRIAGE_ACTIONS)[number];
 
 /** `shadow` ledgers the would-be outcome and still delivers; `act` follows the outcome. */
@@ -38,12 +41,15 @@ export interface TriageSubject {
   readonly summary: string;
   readonly detail: string;
   readonly recommendation: string;
+  /** W1-T15393: set by the sweep only when an answer would re-arm this PR's fix rung (`fleetAnswerWouldRearm`). */
+  readonly answerable?: "fix-constraint";
 }
 
-/** The model judge's verdict, as `escalate.ts` already types it. Only its `decision` is read. */
+/** The model judge's verdict, as `escalate.ts` already types it. `constraint` is read only for `answer`. */
 export interface TriageModelVerdict {
-  readonly decision: "demote" | "deliver";
+  readonly decision: "demote" | "deliver" | "answer";
   readonly reason: string;
+  readonly constraint?: string;
 }
 
 /** What the caller knows that the escalation text does not. Every field is optional: an absent field
@@ -56,10 +62,14 @@ export interface TriageEvidence {
   /** The failure behind a block is NEW since the last strike, and this head/contract revision has
    *  been re-kicked `priorRekicks` times already. */
   readonly rekick?: { readonly newFailureSinceLastStrike: boolean; readonly priorRekicks: number };
+  /** W1-T15393: the constraint of the fleet answer already given for this task at this escalation's head. */
+  readonly fleetAnswerAtHead?: string;
 }
 
 export type TriageOutcome =
   | { readonly kind: "auto_resolve"; readonly action: TriageAction; readonly reason: string; readonly decidedBy: "rule" }
+  | { readonly kind: "auto_resolve"; readonly action: "fleet_answer"; readonly reason: string; readonly decidedBy: "model";
+      readonly constraint: string }
   | { readonly kind: "digest"; readonly reason: string; readonly decidedBy: "rule" | "model" }
   | { readonly kind: "deliver"; readonly reason: string; readonly decidedBy: "rule" | "model" | "default" };
 
@@ -132,6 +142,24 @@ function ruleOutcome(e: TriageSubject, evidence: TriageEvidence): TriageOutcome 
   return undefined;
 }
 
+/** W1-T15393: an answer that would change the contract or a gate is a question for the operator, never a fix
+ *  round's constraint. Matched on the constraint text the judge wrote; the fix round's own scope guard and rule 15
+ *  stand behind it. */
+const CONTRACT_OR_GATE_CHANGE =
+  /\b(?:skip|waive|disable|loosen|weaken|relax|narrow|drop|delete|remove|bypass|ignore|exempt)\b[^.;]*\b(?:tests?|proofs?|criteri(?:on|a)|acceptance|gates?|checks?|baselines?|ratchets?|guards?|review)\b|\b(?:amend|revise|edit|change|rewrite)\b[^.;]*\b(?:acceptance|criteri(?:on|a)|proofs?|contract|tasks?\.ya?ml|test expectations?)\b|\b(?:tasks\.d|plan\/tasks)/i;
+
+/** W1-T15393: why the model's `answer` cannot be taken for `e`, or undefined when it can. PURE. */
+export function fleetAnswerRefusal(e: TriageSubject, evidence: TriageEvidence, constraint: string | undefined): string | undefined {
+  if (e.answerable !== "fix-constraint") return "the sweep did not mark this escalation as one an answer re-arms";
+  if (e.class !== "BLOCKED") return `${e.class} is never answered by the fleet`;
+  if (evidence.fleetAnswerAtHead !== undefined) {
+    return `the fleet already answered this task at this head ("${evidence.fleetAnswerAtHead}") and it is held again`;
+  }
+  if (typeof constraint !== "string" || constraint.trim() === "") return "the answer carries no constraint";
+  if (CONTRACT_OR_GATE_CHANGE.test(constraint)) return "the answer asks to change the contract or a gate";
+  return undefined;
+}
+
 /**
  * Triage ONE escalation. Total: it never throws; any failure is a `deliver`.
  *
@@ -155,6 +183,7 @@ export function triageEscalation(
     if (!evidence || typeof evidence !== "object" ||
         (evidence.classTier !== undefined && !["issue", "digest", "board"].includes(evidence.classTier)) ||
         (evidence.defaultApplies !== undefined && typeof evidence.defaultApplies !== "boolean") ||
+        (evidence.fleetAnswerAtHead !== undefined && typeof evidence.fleetAnswerAtHead !== "string") ||
         (evidence.rekick !== undefined && (!evidence.rekick ||
           typeof evidence.rekick.newFailureSinceLastStrike !== "boolean" ||
           !Number.isInteger(evidence.rekick.priorRekicks) || evidence.rekick.priorRekicks < 0))) {
@@ -162,6 +191,12 @@ export function triageEscalation(
     }
     const byRule = ruleOutcome(e, evidence);
     if (byRule) return byRule;
+    if (modelVerdict?.decision === "answer" && typeof modelVerdict.reason === "string") {
+      const refused = fleetAnswerRefusal(e, evidence, modelVerdict.constraint);
+      if (refused !== undefined) return { kind: "deliver", decidedBy: "rule", reason: `fleet answer refused: ${refused}` };
+      return { kind: "auto_resolve", action: "fleet_answer", decidedBy: "model", reason: modelVerdict.reason,
+        constraint: modelVerdict.constraint!.trim() };
+    }
     if (modelVerdict?.decision === "demote" && typeof modelVerdict.reason === "string") {
       return { kind: "digest", decidedBy: "model", reason: modelVerdict.reason };
     }

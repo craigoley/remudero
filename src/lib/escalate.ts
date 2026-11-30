@@ -154,6 +154,8 @@ export interface Escalation {
   /** W1-T2498: inaction consequence; missing is annotated, never held. Explicit `null` counts as
    *  present (docs/operator-message-standard.md); see withExplicitConsequence for normalization. */
   consequence?: string | null;
+  /** W1-T15393: set by the sweep only when an answer would re-arm this PR's fix rung; offers the judge `answer`. */
+  answerable?: "fix-constraint";
 }
 
 /** W1-T2498: project existing fields onto checkOperatorMessage's four presence slots.
@@ -850,9 +852,9 @@ export function undoDefaultAnswer(answer: AppliedDefaultAnswer, deps: EscalateDe
 // called, so an exempt class is delivered by never being asked.
 // Why: the residue this judge exists for, and its polarity (W1-T349) — docs/forensics/escalate.md.
 
-/** What {@link judgeEscalation} decides for one escalation. Demote-only by construction — there
- *  is no third value that could mean "drop"; the type itself cannot express suppression. */
-export type EscalationJudgeDecision = "demote" | "deliver";
+/** What {@link judgeEscalation} decides. No value means "drop". W1-T15393: `answer` only for an answerable
+ *  escalation, whose issue still opens as a fleet notice. */
+export type EscalationJudgeDecision = "demote" | "deliver" | "answer";
 
 /** The step {@link escalateWithJudge} writes for EVERY judged escalation, both arms — proving the
  *  judge had NEVER run took three reads because no such row existed. READER: the operator, and
@@ -869,6 +871,8 @@ export const ESCALATION_TRIAGED_STEP = "escalation.triaged";
 export interface EscalationJudgeVerdict {
   decision: EscalationJudgeDecision;
   reason: string;
+  /** W1-T15393: the one-line constraint the next fix round carries; present only on `answer`. */
+  constraint?: string;
 }
 
 /** Classes exempt from judgement ENTIRELY — MANUAL and GRILL are operator-owned by rule. Anything
@@ -910,18 +914,44 @@ export function buildEscalationJudgePrompt(e: Escalation): string {
     ``,
     `RECOMMENDATION: ${e.recommendation}`,
     ``,
-    `Decide — exactly one of:`,
-    `  deliver  — this needs the operator's real-time attention now`,
-    `  demote   — this can wait; file it as a fleet notice instead`,
-    ``,
-    `MACHINE-READABLE OUTPUT (required, in addition to any prose): emit exactly one of each of`,
-    `these lines, and nothing else on the line:`,
-    `  ESCALATION_JUDGE_DECISION: <deliver|demote>`,
-    `  ESCALATION_JUDGE_REASON: <one concrete, specific reason — this becomes the first comment`,
-    `    on the issue if demoted>`,
+    ...(e.answerable === "fix-constraint" ? FLEET_ANSWER_PROMPT : DELIVER_OR_DEMOTE_PROMPT),
   ];
   return lines.filter((l): l is string => l !== undefined).join("\n");
 }
+
+const DELIVER_OR_DEMOTE_PROMPT: readonly string[] = [
+  `Decide — exactly one of:`,
+  `  deliver  — this needs the operator's real-time attention now`,
+  `  demote   — this can wait; file it as a fleet notice instead`,
+  ``,
+  `MACHINE-READABLE OUTPUT (required, in addition to any prose): emit exactly one of each of`,
+  `these lines, and nothing else on the line:`,
+  `  ESCALATION_JUDGE_DECISION: <deliver|demote>`,
+  `  ESCALATION_JUDGE_REASON: <one concrete, specific reason — this becomes the first comment`,
+  `    on the issue if demoted>`,
+];
+
+/** W1-T15393: `answer` re-arms the fix rung with the constraint, as the operator's reply would. */
+const FLEET_ANSWER_PROMPT: readonly string[] = [
+  `This is a pull request's clarification question, and an answer re-arms its fix round. You may`,
+  `ANSWER it yourself when the evidence above already says what the next fix round must do.`,
+  `Answer ONLY with a concrete instruction for the next fix round inside the task's own files and`,
+  `contract. Never answer when the right move changes the acceptance criteria, a proof, a test's`,
+  `expectations, a baseline or any gate, touches security, changes an operator ruling, or needs a`,
+  `product decision: deliver those. If the evidence does not say what to do, deliver.`,
+  ``,
+  `Decide — exactly one of:`,
+  `  answer   — the next fix round runs with your constraint; the issue opens as a fleet notice`,
+  `  deliver  — this needs the operator's real-time attention now`,
+  `  demote   — this can wait; file it as a fleet notice instead`,
+  ``,
+  `MACHINE-READABLE OUTPUT (required, in addition to any prose): emit exactly one of each of`,
+  `these lines, and nothing else on the line:`,
+  `  ESCALATION_JUDGE_DECISION: <answer|deliver|demote>`,
+  `  ESCALATION_JUDGE_REASON: <one concrete, specific reason — this becomes the first comment`,
+  `    on the issue unless delivered>`,
+  `  ESCALATION_JUDGE_CONSTRAINT: <for answer only: one line the next fix round must follow>`,
+];
 
 const VALID_JUDGE_DECISIONS = new Set<EscalationJudgeDecision>(["demote", "deliver"]);
 
@@ -961,19 +991,22 @@ export function escalationJudgeReceiptFields(verdict: EscalationJudgeVerdict): R
 
 /** Parse the judge's `ESCALATION_JUDGE_DECISION`/`ESCALATION_JUDGE_REASON` lines. A missing or
  *  unrecognised decision fails OPEN ({@link FAIL_OPEN_JUDGE_VERDICT} — `deliver`, never `demote`). */
-export function parseEscalationJudgeVerdict(text: string): EscalationJudgeVerdict {
-  return parseEscalationJudgeOutput(text).verdict;
+export function parseEscalationJudgeVerdict(text: string, answerOffered = false): EscalationJudgeVerdict {
+  return parseEscalationJudgeOutput(text, answerOffered).verdict;
 }
 
-function parseEscalationJudgeOutput(text: string): { verdict: EscalationJudgeVerdict; state: EscalationJudgeOutputState } {
+/** W1-T15393: `answer` parses only when offered and with a constraint; else it fails open to deliver. */
+function parseEscalationJudgeOutput(text: string, answerOffered = false): { verdict: EscalationJudgeVerdict; state: EscalationJudgeOutputState } {
   const decisionMatch = text.match(/ESCALATION_JUDGE_DECISION:\s*(\w+)/i);
   const decision = decisionMatch?.[1]?.toLowerCase() as EscalationJudgeDecision | undefined;
-  if (!decision || !VALID_JUDGE_DECISIONS.has(decision)) {
+  const constraint = text.match(/ESCALATION_JUDGE_CONSTRAINT:[ \t]*(.+)/i)?.[1]?.trim();
+  const answered = answerOffered && decision === "answer" && constraint !== undefined && constraint !== "";
+  if (!decision || (!VALID_JUDGE_DECISIONS.has(decision) && !answered)) {
     return { verdict: { ...FAIL_OPEN_JUDGE_VERDICT }, state: "unparseable" };
   }
   const reasonMatch = text.match(/ESCALATION_JUDGE_REASON:\s*(.+)/i);
   const reason = reasonMatch?.[1]?.trim() || "(no reason stated)";
-  return { verdict: { decision, reason }, state: "accepted" };
+  return { verdict: answered ? { decision, reason, constraint } : { decision, reason }, state: "accepted" };
 }
 
 /** Injectable judge dependency — real callers wire this to {@link realEscalationJudge}; tests
@@ -993,7 +1026,9 @@ export async function judgeEscalation(e: Escalation, deps: EscalationJudgeDeps):
   }
   try {
     const verdict = await deps.judge(e);
-    if (!verdict || !VALID_JUDGE_DECISIONS.has(verdict.decision) || typeof verdict.reason !== "string") {
+    const answered = verdict?.decision === "answer" && e.answerable === "fix-constraint" &&
+      typeof verdict.constraint === "string" && verdict.constraint.trim() !== "";
+    if (!verdict || (!VALID_JUDGE_DECISIONS.has(verdict.decision) && !answered) || typeof verdict.reason !== "string") {
       return { ...FAIL_OPEN_JUDGE_VERDICT };
     }
     return verdict;
@@ -1076,7 +1111,7 @@ export function realEscalationJudge(opts: {
       settingsFile: opts.settingsFile,
       spawn: opts.spawn,
     });
-    const parsed = parseEscalationJudgeOutput(result.text);
+    const parsed = parseEscalationJudgeOutput(result.text, e.answerable === "fix-constraint");
     const assignmentId = result.selectionAssignmentId;
     escalationJudgeReceipts.set(parsed.verdict, {
       state: parsed.state, decision: parsed.verdict.decision, runId,
@@ -1399,11 +1434,14 @@ export interface EscalateTriageSettings {
   judge?: EscalationJudgeDeps["judge"];
   /** The reversible executors, keyed by the CLOSED {@link TriageAction} set. Each returns a one-line
    *  account of the effect AND how to undo it; a throw means the action failed → deliver. */
-  execute?: Partial<Record<TriageAction, (e: Escalation) => string | Promise<string>>>;
+  execute?: Partial<Record<TriageAction, (e: Escalation, taken?: TriageActionContext) => string | Promise<string>>>;
   observe?: (e: Escalation, action: TriageAction, effect: string) => string | undefined | Promise<string | undefined>;
   /** Production actions can require an async driver before starting any effect. */
   asyncExecutors?: boolean;
 }
+
+/** W1-T15393: the judge's constraint for `fleet_answer`. */
+export interface TriageActionContext { readonly constraint?: string }
 
 let productionTriage: ((deps: EscalateDeps<AsyncIssueGateway>) => EscalateTriageSettings) | undefined;
 
@@ -2104,6 +2142,7 @@ function* triageRoute(
       appendLedger(deps.ledgerPath, {
         run_id: deps.runId, task_id: e.taskId, step: ESCALATION_JUDGED_STEP,
         class: e.class, judge_decision: verdict.decision, judge_reason: verdict.reason,
+        ...(verdict.constraint === undefined ? {} : { judge_constraint: verdict.constraint }),
         ...escalationJudgeReceiptFields(verdict),
       });
       outcome = triageEscalation(e, evidence, verdict);
@@ -2119,6 +2158,7 @@ function* triageRoute(
     triage_mode: mode,
     triage_outcome: outcome.kind,
     ...(outcome.kind === "auto_resolve" ? { triage_action: outcome.action } : {}),
+    ...("constraint" in outcome ? { triage_constraint: outcome.constraint } : {}),
     triage_decided_by: outcome.decidedBy,
     triage_reason: outcome.reason,
   });
@@ -2155,7 +2195,7 @@ function* triageRoute(
   let effect: string;
   if (awaited) awaited.ran = true;
   try {
-    effect = yield* step(() => execute(e));
+    effect = yield* step(() => execute(e, "constraint" in outcome ? { constraint: outcome.constraint } : {}));
     if (typeof effect !== "string" || !effect.trim()) throw new Error("executor supplied no effect receipt");
   } catch (err) {
     return deliverBecause(`${action} failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -2331,7 +2371,9 @@ export async function triageExistingEscalation(
   e: Escalation, url: string, deps: EscalateDeps<AsyncIssueGateway>,
   relabel: (url: string, label: string) => void | Promise<void>,
 ): Promise<void> {
-  const route = await runStepsAsync(triageRoute(e, deps, true));
+  // W1-T15393: only a birth is answered, never an issue already in front of the operator.
+  const { answerable: _offeredAtBirthOnly, ...existing } = e;
+  const route = await runStepsAsync(triageRoute(existing, deps, true));
   if (route.queueLabel === NEEDS_HUMAN_LABEL) throw new Error("auto-resolve declined; retain needs-human");
   await relabel(url, route.queueLabel);
   if (route.firstComment) await deps.issues.comment?.(url, route.firstComment);

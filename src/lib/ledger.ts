@@ -868,6 +868,9 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // reversible triage action ran before its issue was opened — the audit row an undo starts from.
   "escalation.rejudged",
   "escalation.auto_resolve_attempted",
+  // W1-T15393. READER: operatorVerdictEvidence (sweep.ts) turns the fleet's answer into the PR's pendingAnswer, and the
+  // triage evidence refuses a second answer at the same head; rotating it away would re-answer or drop the answer.
+  "unstick.answered",
   // W1-T3212: `ruling.judged` is the ONLY record of what the ruling judge decided and why, on
   // both arms. Nothing else writes it, and no measurement yet establishes that this judge
   // calibrates well — reading the first weeks of these rows is what will settle that, so a
