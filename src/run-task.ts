@@ -16209,18 +16209,22 @@ export function callerSweepCommand(
  *  `machineAuthorVerifyViolation` refuses at `verify: auto`. The command stages the linter-checked
  *  bytes outside its checkout and uses the same gated landing bridge as the scheduled rung, so a
  *  manual inspection cannot leave a daemon checkout unable to refresh. */
+async function readTaskIdDestinationForMinter(checks: TaskIdDestinationChecks): Promise<{
+  destinationSnapshot: TaskIdDestinationSnapshot | null; destinationFailure?: string;
+}> {
+  try {
+    return { destinationSnapshot: (await taskIdDestinationSnapshot(checks)) ?? null };
+  } catch (error) {
+    // Report-only paths can continue; any reservation refuses with this cause.
+    return { destinationSnapshot: null, destinationFailure: taskIdDestinationFailureReason(error) };
+  }
+}
+
 /** The production CLI awaits its new source reads; the report/landing API stays synchronous. */
 export async function ciLearningCommandWithDestination(
   rest: string[], checks: TaskIdDestinationChecks = {}, command: typeof ciLearningCommand = ciLearningCommand,
 ): Promise<number> {
-  let destinationSnapshot: TaskIdDestinationSnapshot | null = null;
-  let destinationFailure: string | undefined;
-  try { destinationSnapshot = (await taskIdDestinationSnapshot(checks)) ?? null; }
-  catch (error) {
-    const reason = taskIdDestinationFailureReason(error);
-    destinationFailure = reason; // Report-only/deduplicated paths do not mint; a real mint refuses this cause.
-  }
-  return command(rest, { destinationSnapshot, destinationFailure });
+  return command(rest, await readTaskIdDestinationForMinter(checks));
 }
 
 export function ciLearningCommand(
@@ -16421,11 +16425,7 @@ export async function prepareGardenTaskIdMinter(
   checks: TaskIdDestinationChecks,
   opts: Parameters<typeof ciLearningTaskIdMinter>[3],
 ): Promise<ReturnType<typeof ciLearningTaskIdMinter>> {
-  let destinationSnapshot: TaskIdDestinationSnapshot | null = null;
-  let destinationFailure: string | undefined;
-  try { destinationSnapshot = (await taskIdDestinationSnapshot(checks)) ?? null; }
-  catch (error) { destinationFailure = taskIdDestinationFailureReason(error); }
-  return ciLearningTaskIdMinter(root, log, undefined, { ...opts, destinationSnapshot, destinationFailure });
+  return ciLearningTaskIdMinter(root, log, undefined, { ...opts, ...await readTaskIdDestinationForMinter(checks) });
 }
 
 const gardenMintBudgets = new Map<string, GardenMintBudget>();
