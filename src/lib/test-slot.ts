@@ -727,6 +727,56 @@ export function probeRecordedPidNamespace(held: TestSlotHolder, host: ReservedTr
   }
 }
 
+/** The processes carrying one reservation's marker, or why the scan proves nothing (W1-T15114). */
+export type ReservationMarkerScan = { complete: true; scanned: number; carriers: readonly string[] } | { complete: false; reason: string };
+
+/**
+ * W1-T15114: every process on this boot started at or after the owner, read from the initial pid namespace (the only
+ * one that sees every namespace's members), checked for this reservation's marker. Complete only when the waiter is
+ * in the initial namespace, /proc lists pid 1, and every such process's stat and environment was read or gone
+ * mid-scan; any unreadable or malformed entry leaves it incomplete. Carriers are the pids still holding the marker.
+ */
+export function scanReservationMarkers(held: TestSlotHolder, host: ReservedTreeProbeHost = {}): ReservationMarkerScan {
+  const unknown = (reason: string): ReservationMarkerScan => ({ complete: false, reason });
+  if ((host.platform ?? process.platform) !== "linux") return unknown("reservation marker scan requires linux");
+  if (!/^proc:[0-9]+$/.test(held.processStart ?? "")) return unknown("recorded kernel process start missing or invalid");
+  const ownerStart = BigInt(held.processStart!.slice(5));
+  const read = host.read ?? ((path: string) => path.endsWith("/ns/pid") ? readlinkSync(path) : readFileSync(path, "utf8"));
+  const markerPrefix = `${TEST_SLOT_RUN_ENV}=`;
+  try {
+    if (read("/proc/self/ns/pid") !== INITIAL_PID_NAMESPACE || nsPids(read("/proc/self/status"))?.length !== 1) {
+      return unknown("waiter is not in the initial pid namespace");
+    }
+    const pids = (host.list ?? (() => readdirSync("/proc")))().filter(name => /^[0-9]+$/.test(name));
+    if (!pids.includes("1")) return unknown("incomplete: /proc lists no pid 1");
+    const carriers: string[] = [];
+    let scanned = 0;
+    for (const pid of pids) {
+      let start: string | undefined;
+      let environ: string;
+      try {
+        start = kernelStartOf(read(`/proc/${pid}/stat`));
+        if (start === undefined) return unknown(`incomplete: /proc/${pid}/stat unparseable`);
+        if (BigInt(start) < ownerStart) continue;
+        environ = read(`/proc/${pid}/environ`);
+      } catch (error) {
+        if (goneProcess(error)) continue;
+        return unknown(`incomplete: /proc/${pid} unreadable: ${String(error)}`);
+      }
+      scanned += 1;
+      const marker = environ.split("\0").find(entry => entry.startsWith(markerPrefix));
+      if (marker === undefined) continue;
+      let claim: { nonce?: unknown; pid?: unknown; start?: unknown };
+      try { claim = JSON.parse(marker.slice(markerPrefix.length)); }
+      catch (error) { return unknown(`incomplete: /proc/${pid} carries a malformed reservation marker (${String(error)})`); }
+      if (claim?.nonce === held.ownerNonce && claim.pid === held.pid && claim.start === held.processStart) carriers.push(pid);
+    }
+    return { complete: true, scanned, carriers };
+  } catch (error) {
+    return unknown(`reservation marker scan unreadable: ${String(error)}`);
+  }
+}
+
 /** Every kernel start on this boot, or why the scan proves nothing (W1-T12822). */
 export type ProcessStartScan = { complete: true; starts: ReadonlySet<string> } | { complete: false; reason: string };
 
@@ -1426,6 +1476,8 @@ export interface TestSlotOptions {
   pidNamespaceProbe?: (held: TestSlotHolder) => ReservedTreeEvidence;
   /** Every kernel start on this boot, for a static record or an aged slot hold from another namespace; default {@link scanProcessStarts}. */
   processStartScan?: () => ProcessStartScan;
+  /** W1-T15114: the processes carrying an aged hold's marker, when its owner's namespace is live; default {@link scanReservationMarkers}. */
+  reservationMarkerScan?: (held: TestSlotHolder) => ReservationMarkerScan;
   /** This waiter's cgroup namespace, named in an aged hold's diagnostic; default {@link readCgroupNamespace}. */
   cgroupNamespace?: () => string | undefined;
   /** Whether any process holds a mutation guard open; default {@link defaultGuardHolderProbe}. */
@@ -2342,7 +2394,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
             try { evidence = (opts.pidNamespaceProbe ?? probeRecordedPidNamespace)(structuredClone(held)); }
             catch (error) { evidence = { state: "unknown", coverage: "pid-namespace-ended", reason: `pid namespace probe failed: ${String(error)}` }; }
             if (evidence.state === "ended") { quiescent = { held, evidence }; return true; }
-            if (evidence.state === "live" || !/^proc:[0-9]+$/.test(held.processStart ?? "")) return retainUnknown(held, probeReason, evidence.reason);
+            if (!/^proc:[0-9]+$/.test(held.processStart ?? "")) return retainUnknown(held, probeReason, evidence.reason);
             // W1-T12825: one kernel clock spans every pid namespace on a boot, so a complete scan lacking the start proves it ended.
             let scan: ProcessStartScan;
             try {
@@ -2350,10 +2402,28 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
               scan = opts.processStartScan?.() ?? (held.bootId === readBootId() ? scanProcessStarts()
                 : { complete: false, reason: "record boot id is not this kernel's" });
             } catch (error) { scan = { complete: false, reason: `process start scan failed: ${String(error)}` }; }
-            if (scan.complete && !scan.starts.has(held.processStart!)) {
+            const startGone = scan.complete && !scan.starts.has(held.processStart!);
+            if (startGone && evidence.state !== "live") {
               quiescent = { held, evidence: { state: "ended", complete: true, coverage: "boot-start-scan",
                 reason: `no process on boot ${held.bootId} started at ${held.processStart}`, reservation: testSlotReservationIdentity(held) } };
               return true;
+            }
+            if (startGone) {
+              // W1-T15114: a live namespace can still hold a reparented descendant of a dead owner, so the owner's
+              // absence speaks only beside a complete marker scan from the initial namespace that finds no carrier.
+              let markers: ReservationMarkerScan;
+              try {
+                markers = opts.reservationMarkerScan?.(structuredClone(held)) ?? (held.bootId === readBootId() ? scanReservationMarkers(held)
+                  : { complete: false, reason: "record boot id is not this kernel's" });
+              } catch (error) { markers = { complete: false, reason: `reservation marker scan failed: ${String(error)}` }; }
+              if (markers.complete && markers.carriers.length === 0) {
+                quiescent = { held, evidence: { state: "ended", complete: true, coverage: "boot-start-and-marker-scan",
+                  reason: `no process on boot ${held.bootId} started at ${held.processStart} and none of ${markers.scanned} later process(es) carries its marker`,
+                  reservation: testSlotReservationIdentity(held) } };
+                return true;
+              }
+              return retainUnknown(held, probeReason, `${evidence.reason}; process start scan: no process started at ${held.processStart}; ` +
+                `reservation marker scan: ${markers.complete ? `pid ${markers.carriers.join(",")} carries the marker` : markers.reason}`);
             }
             return retainUnknown(held, probeReason, `${evidence.reason}; process start scan: ${scan.complete
               ? `a process started at ${held.processStart} is live` : scan.reason}`);
