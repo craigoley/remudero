@@ -11,7 +11,9 @@ import {
   parseReviewDecisionRecord,
   readReviewDecisionRecord,
   REVIEW_RECORDED_STEP,
+  reviewDecisionRecord,
   SHADOW_NO_PUBLICATION,
+  writeReviewDecisionRecord,
   type ShadowReviewResult,
 } from "#src/lib/review-record.js";
 import { fixedClock } from "#src/lib/clock.js";
@@ -121,13 +123,11 @@ function recordFixture(): string {
   const dir = makeTempDir("t15438-fixture");
   fixturePath = join(dir, "r.json");
   // A record written by the production writer.
-  const { reviewDecisionRecord, writeReviewDecisionRecord } = recordModule;
   writeReviewDecisionRecord(fixturePath, reviewDecisionRecord({ result: shadowResult(), prUrl: PR, owner: "craigoley",
     repo: "remudero", prNumber: 7, taskId: "W1-T1", inputDigest: undefined, reviewerCode: { status: "fresh", codeSha: CODE },
     now: new Date("2026-11-30T18:30:00Z") }));
   return fixturePath;
 }
-const recordModule = await import("#src/lib/review-record.js");
 
 test("W1-T15438 rmd review --record-only judges as the shadow and posts nothing", async () => {
   const dir = makeTempDir("t15438-command");
