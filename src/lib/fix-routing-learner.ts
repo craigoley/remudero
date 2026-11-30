@@ -90,10 +90,11 @@ export type FixContextLevel = (typeof FIX_CONTEXT_LEVELS)[number];
 /** One arm's context evidence: each level's rounds, and `lifted`, their decayed weight taken out of the arm's base. */
 export type FixContextEvidence = Partial<Record<FixContextLevel | "lifted", FixLevelStats>>;
 
-// Only complete, trailing matrix shard markers identify a shared check family.
-const SHARD_INDEX = /\s+\(\s*\d+\s*(?:\/|of)\s*\d+\s*\)\s*$/i;
+// These are the matrix job names defined in ci.yml. Numeric suffixes in other
+// check names are part of those checks' identities.
+const MATRIX_SHARD = /^((?:ci|coverage|test-slow)-shard)\s+\(\s*\d+\s*(?:\/|of)\s*\d+\s*\)$/;
 const CODEQL_CHECK = /^(?:codeql(?: alert #\d+(?: \(.+\))?)?|security-merge-policy)$/;
-const SYNTHETIC_TASK_ID = /^(?:unfiled|pr-\d+)$/i;
+const SYNTHETIC_TASK_ID = /^(?:unfiled|pr-\d+|retro|(?:triage|plan|approve)-.+)$/i;
 
 function filedRoutingTask(taskId: string | undefined): string | undefined {
   return taskId && !SYNTHETIC_TASK_ID.test(taskId) ? taskId : undefined;
@@ -103,7 +104,7 @@ function checkNames(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((f: unknown) => {
     const name = typeof f === "string" ? f : f && typeof f === "object" ? text((f as Row).check) ?? text((f as Row).name) : undefined;
-    const folded = name?.replace(SHARD_INDEX, "").trim().toLowerCase();
+    const folded = name?.trim().toLowerCase().replace(MATRIX_SHARD, "$1");
     return folded ? [folded] : [];
   });
 }
@@ -283,28 +284,28 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
   };
 }
 
-const CONTEXT_WEIGHTS: Record<FixContextLevel, number> = { kind: 0.5, family: 1, local: 2 };
+const CONTEXT_WEIGHTS: Record<FixContextLevel, number> = { kind: 1, family: 1, local: 2 };
 
-/** Pool the disjoint levels once, with more influence for closer matches. The base's prior
- * mass stays below the weight of observed context, including a single matched round.
+/** Pool each outcome once. Same-kind outcomes keep the same weight across bucket
+ * boundaries, and PR-local outcomes get more weight. A common lane-wide prior at a fixed
+ * fraction of the observed mass preserves ordering between observed rates. Family and round
+ * matches increase confidence without changing the mean.
  */
 export function contextualPosterior(alpha: number, beta: number,
-  levels: FixContextEvidence | undefined, priorWeight: number): { alpha: number; beta: number } {
+  levels: FixContextEvidence | undefined, priorMean: number): { alpha: number; beta: number } {
   const lifted = levels?.lifted;
   if (!lifted || lifted.nEff <= 0) return { alpha, beta };
-  const baseAlpha = alpha - lifted.acceptedWeight;
-  const baseBeta = beta - lifted.refusedWeight;
-  const prior = Math.min(priorWeight, lifted.nEff / 4);
-  const mean = baseAlpha / (baseAlpha + baseBeta);
-  let a = prior * mean;
-  let b = prior * (1 - mean);
+  const prior = lifted.nEff / 4;
+  let a = prior * priorMean;
+  let b = prior * (1 - priorMean);
   for (const level of FIX_CONTEXT_LEVELS) {
     const stats = levels?.[level];
     if (!stats) continue;
     a += CONTEXT_WEIGHTS[level] * stats.acceptedWeight;
     b += CONTEXT_WEIGHTS[level] * stats.refusedWeight;
   }
-  return { alpha: a, beta: b };
+  const confidence = 1 + (levels?.family?.nEff ?? 0) / (4 * lifted.nEff);
+  return { alpha: a * confidence, beta: b * confidence };
 }
 
 export interface FixRoutingCandidate {
@@ -366,7 +367,7 @@ export function fixRoutingWeights(
     const acceptedWeight = stats?.acceptedWeight ?? 0;
     const refusedWeight = stats?.refusedWeight ?? 0;
     const { alpha, beta } = contextualPosterior(evidence.priorWeight * evidence.priorMean + acceptedWeight,
-      evidence.priorWeight * (1 - evidence.priorMean) + refusedWeight, evidence.context?.levels.get(key), evidence.priorWeight);
+      evidence.priorWeight * (1 - evidence.priorMean) + refusedWeight, evidence.context?.levels.get(key), evidence.priorMean);
     arms.push({
       provider: candidate.provider,
       model,
@@ -398,7 +399,7 @@ export function fixRoutingWeights(
     if (seen.has(key) || !served.has(stats.provider)) continue;
     const levels = evidence.context?.levels.get(key);
     const { alpha, beta } = contextualPosterior(evidence.priorWeight * evidence.priorMean + stats.acceptedWeight,
-      evidence.priorWeight * (1 - evidence.priorMean) + stats.refusedWeight, levels, evidence.priorWeight);
+      evidence.priorWeight * (1 - evidence.priorMean) + stats.refusedWeight, levels, evidence.priorMean);
     arms.push({
       provider: stats.provider,
       model: stats.model,
@@ -463,15 +464,19 @@ export function fixRoutingContextFields(context: FixRoutingContext | undefined):
     ...(context.taskId ? { task_id: context.taskId } : {}), ...(context.prUrl ? { pr_url: context.prUrl } : {}) } };
 }
 
-/** Evidence for workers that report a routing decision before an auction runs. */
-export function fixRoutingDecisionContextFields(evidence: FixArmEvidence): Record<string, unknown> {
+/** Retain context from arms that were ineligible or bypassed by the auction. */
+export function fixRoutingDecisionContextFields(evidence: FixArmEvidence, fields: Record<string, unknown> = {}): Record<string, unknown> {
   const context = evidence.context;
-  if (!context) return {};
-  return {
-    ...fixRoutingContextFields(context.routed),
-    arms: evidence.arms.map(arm => ({ provider: arm.provider, model: arm.model,
-      context_levels: context.levels.get(`${arm.provider}\u0000${arm.model}`) ?? {} })),
-  };
+  if (!context) return fields;
+  const arms = Array.isArray(fields.arms) ? fields.arms : [];
+  const recorded = new Set(arms.map(arm => `${arm.provider}\u0000${arm.model}`));
+  const undrawn = evidence.arms.flatMap(({ provider, model }) => {
+    const key = `${provider}\u0000${model}`;
+    if (recorded.has(key)) return [];
+    return [{ provider, model, draw: null, p_headroom: null, p_final: null,
+      context_levels: context.levels.get(key) ?? {} }];
+  });
+  return { ...fields, ...fixRoutingContextFields(context.routed), arms: [...arms, ...undrawn] };
 }
 
 /** The `fix.routing_decision` ledger fields. `applied: false` names why the learner stood aside. */
@@ -560,7 +565,7 @@ function projectEvidenceLine(row: Row, line: string): Row {
 async function readEvidence(stateDir: string, since: string, stats?: FixRoutingReadStats): Promise<Row[]> {
   const memo = createLedgerRotationMemo(
     (rows) => rows.filter((row) => typeof row.step === "string" && EVIDENCE_STEPS.includes(row.step)),
-    { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "6" },
+    { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "7" },
       pattern: EVIDENCE_PATTERN, projectLine: projectEvidenceLine },
   );
   const live: Row[] = [];

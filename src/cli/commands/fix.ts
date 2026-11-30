@@ -1640,7 +1640,7 @@ async function fixLearnedArmsFor(
     return {
       evidence,
       weigh: (candidates, seed) => fixRoutingWeights(evidence, candidates, seed),
-      onDecision: (fields) => ledger.log("fix.routing_decision", { ...strike, ...fixRoutingDecisionContextFields(evidence), ...fields }),
+      onDecision: (fields) => ledger.log("fix.routing_decision", { ...strike, ...fixRoutingDecisionContextFields(evidence, fields) }),
     };
   } catch (error) {
     readError = String(error);
