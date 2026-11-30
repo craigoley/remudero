@@ -23,6 +23,7 @@ import {
   type CrashLoopVerdict,
   type CrashLoopWindow,
   type DaemonBootTimestamp,
+  type DaemonStopReason,
 } from "./daemon.js";
 import { COST_ANOMALY_STEP } from "./cost-anomaly.js";
 import { IMAGE_DRIFT_STEP } from "./image-drift.js";
@@ -97,6 +98,7 @@ import {
   type LedgerReader,
   type StatusProjection,
   readLedgerUnionBounded,
+  STATUS_BOARD_WINDOW_MS,
 } from "./status.js";
 import { taskCardRuns } from "./task-card.js";
 import { latestSpendPerMergedRow, renderSpendPerMergedLine, SPEND_PER_MERGED_DAILY_STEP, type LatestSpendPerMerged } from "./spend-per-merged.js";
@@ -571,6 +573,7 @@ export interface StatusBoardModel {
   learningsInjection: LearningsInjectionSection;
   /** W1-T4939. Optional so a model assembled before this section existed still renders; `buildStatusBoard` always sets it. */
   idleLane?: IdleLaneSection;
+  restartCost?: RestartCostSection;
   spendPerMerged?: LatestSpendPerMerged;
   needsMe: NeedsMeSection;
 }
@@ -2011,6 +2014,97 @@ function deriveHeadroomDegraded(
   return best;
 }
 
+const RESTART_DAYS = STATUS_BOARD_WINDOW_MS / 86_400_000;
+const EXIT_STEP_CAUSE = {
+  "daemon.freshness_exit": "freshness",
+  daemon_selfrestart_for_freshness: "freshness",
+  "daemon.heap_pressure_exit": "heap",
+  "daemon.memory_exit": "memory",
+  "daemon.signal_exit": "signal",
+  "daemon.stop": "stop",
+} as const;
+const EXIT_SUMMARY_CAUSE = {
+  stopped: "stop",
+  blocked: "blocked",
+  max_reached: "stop",
+  error: "error",
+  stale: "freshness",
+  heap_pressure: "heap",
+  idle_starved: "idle_starved",
+} as const satisfies Record<DaemonStopReason, string>;
+const RESTART_STEPS = ["daemon.boot", "daemon.boot_first_dispatch", "daemon.summary", ...Object.keys(EXIT_STEP_CAUSE)];
+const RESTART_HISTORY_NEEDLES = [...RESTART_STEPS, SPEND_PER_MERGED_DAILY_STEP].map((step) => JSON.stringify(step));
+interface RestartCostSection {
+  bootsPerDay: number | null;
+  byCause: Record<string, number>;
+  firstDispatchP50Ms: number | null;
+}
+
+function restartExitCause(row: Record<string, unknown>): string | undefined {
+  if (row.step === "daemon.summary") {
+    const reason = row.stopReason;
+    return typeof reason === "string" && Object.hasOwn(EXIT_SUMMARY_CAUSE, reason)
+      ? EXIT_SUMMARY_CAUSE[reason as DaemonStopReason] : undefined;
+  }
+  return typeof row.step === "string" && Object.hasOwn(EXIT_STEP_CAUSE, row.step)
+    ? EXIT_STEP_CAUSE[row.step as keyof typeof EXIT_STEP_CAUSE] : undefined;
+}
+
+function deriveRestartCost(lines: ReadonlyArray<Record<string, unknown>>, nowMs: number): RestartCostSection {
+  if ("present" in lines && lines.present === false) return { bootsPerDay: null, byCause: {}, firstDispatchP50Ms: null };
+  const sinceMs = nowMs - STATUS_BOARD_WINDOW_MS;
+  const records = lines.flatMap((row) => {
+    if (typeof row.step !== "string" || !RESTART_STEPS.includes(row.step) || typeof row.ts !== "string") return [];
+    const ms = Date.parse(row.ts);
+    return Number.isFinite(ms) && ms <= nowMs ? [{ row, ms }] : [];
+  }).sort((a, b) => a.ms - b.ms);
+  let priorBootSeen = false;
+  let priorRun: string | undefined;
+  let exit: string | undefined;
+  let boots = 0;
+  const bootRuns = new Set<string>();
+  const startTimes = new Map<string, number>();
+  const byCause: Record<string, number> = {};
+  for (const { row, ms } of records) {
+    if (row.step === "daemon.boot") {
+      if (ms >= sinceMs) {
+        // Attribute the boot to the preceding process's durable exit row. Unflushed kills
+        // have no such row and remain unknown; never accept a fixture-only boot field.
+        const cause = exit ?? "unknown";
+        byCause[cause] = (byCause[cause] ?? 0) + 1;
+        boots++;
+        if (typeof row.run_id === "string") bootRuns.add(row.run_id);
+      }
+      priorBootSeen = true;
+      priorRun = typeof row.run_id === "string" ? row.run_id : undefined;
+      exit = undefined;
+    } else if (row.step !== "daemon.boot_first_dispatch" && (priorRun === undefined || row.run_id === priorRun)) {
+      const cause = restartExitCause(row);
+      if (cause !== undefined && (row.step !== "daemon.summary" || exit === undefined)) exit = cause;
+    }
+  }
+  for (const { row, ms } of records) {
+    if (row.step !== "daemon.boot_first_dispatch" || ms < sinceMs ||
+        typeof row.first_run_start_ms !== "number" || !Number.isFinite(row.first_run_start_ms) || row.first_run_start_ms < 0) continue;
+    const bootAt = typeof row.boot_at === "string" ? Date.parse(row.boot_at) : NaN;
+    const key = typeof row.run_id === "string" ? row.run_id : String(bootAt);
+    if (typeof row.run_id === "string" ? !bootRuns.has(row.run_id) : !(bootAt >= sinceMs && bootAt <= nowMs)) continue;
+    if (!startTimes.has(key)) startTimes.set(key, row.first_run_start_ms);
+  }
+  const times = [...startTimes.values()].sort((a, b) => a - b);
+  const upperMiddle = Math.floor(times.length / 2);
+  const lowerMiddle = Math.floor((times.length - 1) / 2);
+  return { bootsPerDay: priorBootSeen ? boots / RESTART_DAYS : null, byCause,
+    firstDispatchP50Ms: times.length ? (times[upperMiddle]! + times[lowerMiddle]!) / 2 : null };
+}
+
+function renderRestartCost(section: RestartCostSection): string {
+  const rate = section.bootsPerDay === null ? "unknown" : section.bootsPerDay.toFixed(2);
+  const causes = Object.entries(section.byCause).map(([cause, count]) => `${cause} ${count}`).join(", ");
+  const dispatch = section.firstDispatchP50Ms === null ? "unknown" : formatAgeMs(section.firstDispatchP50Ms);
+  return `boots/day (${RESTART_DAYS}d): ${rate}${causes ? ` [${causes}]` : ""} · boot to first dispatch p50: ${dispatch}`;
+}
+
 const IDLE_LANE_STATUS_WINDOW_HOURS = 24;
 
 /** W1-T4939: sum the `lane.idle_summary` rows whose window closed within the last day, by cause. A row is placed by its
@@ -2497,8 +2591,11 @@ export function buildStatusBoard(root: string, ledgerPath: string, deps: StatusB
 
   // ── W1-T4939: IDLE LANE — the same `lines` window, one more pure fold, no second ledger read. ──
   const idleLane = deriveIdleLane(lines, nowMs);
-  const spendPerMerged = latestSpendPerMergedRow(deps.readLedger ? lines : readLedgerUnionBounded(ledgerPath, {
-    keep: (line) => line.includes(`"${SPEND_PER_MERGED_DAILY_STEP}"`) }));
+  const history = deps.readLedger ? lines : readLedgerUnionBounded(ledgerPath, {
+    keep: (line) => RESTART_HISTORY_NEEDLES.some((quotedStep) => line.includes(quotedStep)),
+  });
+  const spendPerMerged = latestSpendPerMergedRow(history);
+  const restartCost = deriveRestartCost(history, nowMs);
 
   // W1-T931: NEEDS ME is another pure fold of that window, without another ledger read.
   const operatorReleases = readOperatorReleaseRecordsForBoard(root, plan, lines);
@@ -2526,6 +2623,7 @@ export function buildStatusBoard(root: string, ledgerPath: string, deps: StatusB
     cacheHit,
     learningsInjection,
     idleLane,
+    restartCost,
     ...(spendPerMerged ? { spendPerMerged } : {}),
     needsMe,
   };
@@ -3067,6 +3165,7 @@ export function renderStatusBoardText(model: StatusBoardModel, opts: { colourEna
       rendered: renderLearningsInjectionBlock(model.learningsInjection),
     },
     ...(model.idleLane ? [{ label: "idle lane", section: model.idleLane, rendered: renderIdleLaneBlock(model.idleLane) }] : []),
+    ...(model.restartCost ? [{ label: "restart cost", section: model.restartCost, rendered: [renderRestartCost(model.restartCost)] }] : []),
     ...(model.spendPerMerged ? [{ label: "spend per merged", section: model.spendPerMerged,
       rendered: [renderSpendPerMergedLine(model.spendPerMerged, Date.parse(model.generatedAt))] }] : []),
     { label: "needs me", section: model.needsMe, rendered: renderNeedsMeBlock(model.needsMe) },
