@@ -535,6 +535,7 @@ export function decideFreshnessRestart(input: {
   const pressureTerms = `change ${weight} + staleness ${agePressure}`;
   const stallTerm = stallShare > 0 ? ` + stall ${stallPressure}` : "";
   const restartTrigger = input.changes === undefined ? "unreadable"
+    : input.busy && input.handover?.safe === true && weight > 0 ? "handover"
     : withheldPressure > 0 ? "withheld_reviews"
     : weight >= threshold.value ? "change"
     : !input.busy ? "idle"
@@ -543,6 +544,15 @@ export function decideFreshnessRestart(input: {
   if (!input.busy) {
     const stall = stallShare > 0 ? ` (stall pressure ${stallPressure})` : "";
     return { action: "restart", restartTrigger, idle: true, reason: `idle: nothing in flight, so the restart costs only a boot${stall}`, ...scores };
+  }
+  // A measured handover is the reason for this busy restart. Preserve that trigger through coalescing:
+  // a change-threshold trigger would otherwise wait out the quiet window after minimum lifetime.
+  if (restartTrigger === "handover" && input.handover?.safe === true) {
+    return { action: "restart", restartTrigger, reason: `busy, but a safe handover is available: ${input.handover.detail}`, ...scores };
+  }
+  // When a handoff is wired but its preconditions fail, pressure alone must not take the cold exit.
+  if (input.handover?.safe === false) {
+    return { action: "defer", reason: `busy, and pressure ${pressure} (${pressureTerms}${stallTerm}): no safe handover: ${input.handover.reason}`, ...scores };
   }
   if (withheldPressure > 0) {
     return {
@@ -561,10 +571,6 @@ export function decideFreshnessRestart(input: {
       reason: `busy, but pressure ${pressure} (${pressureTerms}${stallTerm}) >= ${threshold.value}: drain and restart`,
       ...scores,
     };
-  }
-  // W1-T15401: a safe handover takes the advance now; the drain still settles what is in flight before the yield.
-  if (restartTrigger === "handover" && input.handover?.safe === true) {
-    return { action: "restart", restartTrigger, reason: `busy, but a safe handover is available: ${input.handover.detail}`, ...scores };
   }
   const handoverWhy = input.handover === undefined ? ""
     : input.handover.safe ? "; a safe handover is available, but the advance changes no code this daemon runs"

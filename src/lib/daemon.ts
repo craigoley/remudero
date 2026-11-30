@@ -6544,7 +6544,10 @@ export async function runDaemon(
     const handsOff = deps.handoff?.enabled() === true;
     const drained = handsOff && busyReasons.every((busyReason) => HANDOVER_DRAINED_BUSY_REASONS.includes(busyReason));
     const inProcessLanes = lanes.filter((dir) => dir === undefined).length;
-    const handover = busy && deps.handoff ? freshnessHandover({ enabled: handsOff, busyReasons, maxDrainWaitMs: freshnessMaxDrainWaitMs,
+    // The cycle-top exit has no dispatch latch: drainBeforeRestart waits at most sweepWallClockBoundMs there.
+    // Keep a prediction from approving more wait than that real exit path can provide.
+    const handover = busy && deps.handoff ? freshnessHandover({ enabled: handsOff, busyReasons,
+      maxDrainWaitMs: Math.min(freshnessMaxDrainWaitMs, sweepWallClockBoundMs),
       ...(adoptableLanes !== undefined
         ? { lanes: { inProcess: inProcessLanes, notAdoptable: lanes.length - inProcessLanes - adoptableLanes } } : {}),
       ...(drained ? { drain: deriveLatchDrainDeadline(nowMs) } : {}),
@@ -6615,6 +6618,7 @@ export async function runDaemon(
     freshnessHeld = coalesced.action === "hold";
     log(FRESHNESS_DECISION_STEP, {
       action,
+      restart_trigger: decision.restartTrigger,
       stale_since_ms: staleAtMs,
       busy,
       busy_reasons: busyReasons,
@@ -7075,7 +7079,9 @@ export async function runDaemon(
     advanceSinceMs?: number,
   ): Promise<FreshnessPass> => {
     closeDirectMergeAdmissions("freshness_exit");
-    if (deps.handoff?.enabled()) handoffStart ??= deps.handoff.begin(freshness.newSha);
+    // A watchdog restart request is an in-place recycle of this boot SHA, not delivery of a newer tree.
+    // It has no freshness decision to justify handing a current daemon over to a standby.
+    if (deps.handoff?.enabled() && !freshness.restartRequest) handoffStart ??= deps.handoff.begin(freshness.newSha);
     // Install BEFORE the loop stops, so the relaunched process inherits deps matching the new sha (W1-T151).
     if (freshness.installNeeded) {
       deps.runInstall?.();

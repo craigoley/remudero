@@ -38,6 +38,10 @@ async function until(predicate: () => boolean, what: string): Promise<void> {
 // A low-weight advance: a busy daemon defers it on pressure alone (W1-T14662's fixture change).
 const STALE: Extract<DaemonFreshness, { stale: true }> = { stale: true, oldSha: "a".repeat(40), newSha: "b".repeat(40),
   changes: [{ sha: "b".repeat(40), subject: "feat: x", files: ["src/lib/inbox.ts"] }] };
+// Eighteen daemon-code commits reach the scorer's change threshold while the review remains in flight.
+const THRESHOLD_STALE: Extract<DaemonFreshness, { stale: true }> = { ...STALE,
+  changes: Array.from({ length: 18 }, (_, index) => ({ sha: index.toString(16).padStart(40, "0"),
+    subject: `feat: daemon change ${index}`, files: ["src/lib/inbox.ts"] })) };
 
 /** Three measured reviews of one minute each, in the rows `reviewRunLengthsMs` reads. */
 const REVIEW_HISTORY = [1, 2, 3].flatMap((pr) => [
@@ -61,6 +65,8 @@ async function busyDaemon(input: {
   lanes?: Record<"A" | "B", "child" | "refused" | "in-process">;
   /** Waits for this before stopping, while the review is still in flight; default the first freshness decision. */
   settle?: (rows: Row[], begun: string[]) => boolean;
+  /** A watchdog in-place restart request, delivered after the lanes are live. */
+  restartRequest?: boolean;
 }): Promise<{ rows: Row[]; begun: string[] }> {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15401-`));
   scratch.push(root);
@@ -72,6 +78,7 @@ async function busyDaemon(input: {
   const begun: string[] = [];
   const started: string[] = [];
   let reading = false;
+  let requestConsumed = false;
   let stop = false;
   const review = deferred<void>();
   void trackInFlightReview(review.promise, { taskId: "A", prNumber: 15401 });
@@ -80,6 +87,11 @@ async function busyDaemon(input: {
     refreshMerged: () => () => false,
     checkStop: () => stop ? "cleanup" : undefined,
     checkFreshness: () => reading ? input.freshness : { stale: false },
+    consumeRestartRequest: () => {
+      if (!input.restartRequest || !reading || requestConsumed) return null;
+      requestConsumed = true;
+      return { origin: "watchdog", requestedAt: new Date().toISOString(), codeSha: "a".repeat(40) };
+    },
     sleep: async () => { await delay(1); },
     readLedgerLines: () => input.history ?? [],
     runOne: (id, options) => {
@@ -124,6 +136,14 @@ test("W1-T15401 criterion 1: a stale busy daemon hands over once a safe handover
   assert.match(String(decision.reason), /^busy, but a safe handover is available: the drain's predicted wait \d+ ms fits its limit/);
   assert.equal((decision.handover as { safe: boolean }).safe, true);
   assert.deepEqual(begun, [STALE.newSha], "the blue-green handover was started for the new head");
+
+  const threshold = await busyDaemon({ freshness: THRESHOLD_STALE, history: REVIEW_HISTORY,
+    settle: (_rows, started) => started.length > 0 });
+  const thresholdDecision = firstDecision(threshold.rows);
+  assert.equal(thresholdDecision.action, "restart");
+  assert.equal(thresholdDecision.restart_trigger, "handover", "measured handover takes precedence at the change threshold");
+  assert.ok(Number(thresholdDecision.weight) >= judge.DEPLOY_RESTART_SCORE_THRESHOLD.value);
+  assert.deepEqual(threshold.begun, [THRESHOLD_STALE.newSha]);
 });
 
 test("W1-T15401 criterion 1: a safe handover restarts past the minimum lifetime and is still held by it inside", () => {
@@ -146,24 +166,38 @@ test("W1-T15401 criterion 1: a safe handover restarts past the minimum lifetime 
     busy: true, staleSinceMs: nowMs, nowMs, state: { total: 0, scoredShas: [] }, handover });
   assert.equal(testsOnly.action, "defer", "an advance no daemon code loads gives the handover nothing to take");
   assert.match(testsOnly.reason, /a safe handover is available, but the advance changes no code this daemon runs$/);
+
+  const thresholdChanges = THRESHOLD_STALE.changes!;
+  const recentThreshold = judge.decideFreshnessRestart({ changes: thresholdChanges, busy: true, staleSinceMs: nowMs, nowMs,
+    state: { total: 0, scoredShas: [] }, handover });
+  assert.equal(recentThreshold.restartTrigger, "handover");
+  assert.equal(judge.coalesceFreshnessRestart({ decision: recentThreshold, newSha: THRESHOLD_STALE.newSha,
+    lastAdvanceAtMs: nowMs, staleSinceMs: nowMs, nowMs, window: judge.FRESHNESS_COALESCE_WINDOW_MS,
+    lifetimeStartedAtMs: nowMs - judge.FRESHNESS_MIN_LIFETIME_MS }).action, "restart",
+  "a safe positive-weight handover bypasses the quiet window after the minimum lifetime");
 });
 
 test("W1-T15401 criterion 2: a stale daemon with no safe handover keeps running and says why", async () => {
   const unmeasured = await busyDaemon({ freshness: STALE });
   const decision = firstDecision(unmeasured.rows);
   assert.equal(decision.action, "defer");
-  assert.match(String(decision.reason), /; no safe handover: no measured length covers the review in flight$/);
+  assert.match(String(decision.reason), /no safe handover: no measured length covers the review in flight$/);
   assert.deepEqual(decision.handover, { safe: false, reason: "no measured length covers the review in flight" });
   assert.deepEqual(unmeasured.begun, [], "nothing was started");
 
   const tight = await busyDaemon({ freshness: STALE, history: REVIEW_HISTORY, headroom: { ok: false, detail: "fixture: 1 byte free" } });
   assert.equal(firstDecision(tight.rows).action, "defer");
-  assert.match(String(firstDecision(tight.rows).reason), /; no safe handover: no memory headroom for the standby: fixture: 1 byte free$/);
+  assert.match(String(firstDecision(tight.rows).reason), /no safe handover: no memory headroom for the standby: fixture: 1 byte free$/);
   assert.deepEqual(tight.begun, []);
 
   const off = await busyDaemon({ freshness: STALE, history: REVIEW_HISTORY, switchOn: false });
   assert.equal(firstDecision(off.rows).action, "defer");
-  assert.match(String(firstDecision(off.rows).reason), /; no safe handover: the handoff switch is off$/);
+  assert.match(String(firstDecision(off.rows).reason), /no safe handover: the handoff switch is off$/);
+
+  const pressuredOff = await busyDaemon({ freshness: THRESHOLD_STALE, history: REVIEW_HISTORY, switchOn: false });
+  assert.equal(firstDecision(pressuredOff.rows).action, "defer", "unsafe handover blocks a pressure-triggered cold exit");
+  assert.match(String(firstDecision(pressuredOff.rows).reason), /no safe handover: the handoff switch is off$/);
+  assert.deepEqual(pressuredOff.begun, []);
 
   // A lane the successor cannot adopt: the pool awaits an in-process build for its whole length, which the drain does not
   // predict, and a child adoption refuses is not carried across. Either keeps the restart, and the row names which.
@@ -171,7 +205,7 @@ test("W1-T15401 criterion 2: a stale daemon with no safe handover keeps running 
   const laneDecision = firstDecision(lanes.rows);
   assert.deepEqual(laneDecision.busy_reasons, ["lanes", "reviews"]);
   assert.equal(laneDecision.action, "defer");
-  assert.match(String(laneDecision.reason), /; no safe handover: lanes the successor cannot adopt are in flight: 1 in-process \(awaited for the whole build, which the drain does not predict\), 1 child\(ren\) adoption would refuse$/);
+  assert.match(String(laneDecision.reason), /no safe handover: lanes the successor cannot adopt are in flight: 1 in-process \(awaited for the whole build, which the drain does not predict\), 1 child\(ren\) adoption would refuse$/);
   assert.deepEqual(lanes.begun, []);
 });
 
@@ -217,4 +251,11 @@ test("W1-T15401 criterion 3: a fresh daemon never hands over", async () => {
   assert.equal(rows.some((row) => row.step === "daemon.freshness_decision"), false, "no freshness decision while fresh");
   assert.equal(rows.some((row) => row.step === "daemon.freshness_exit"), false);
   assert.deepEqual(begun, [], "no handover was started");
+
+  const requested = await busyDaemon({ freshness: { stale: false, notStale: { arm: "up_to_date", } }, history: REVIEW_HISTORY,
+    restartRequest: true, settle: (r) => r.some((row) => row.step === "daemon.restart_request_consumed") });
+  assert.equal(requested.rows.some((row) => row.step === "daemon.freshness_decision"), false,
+    "an in-place watchdog request on a current boot is not a freshness decision");
+  assert.equal(requested.rows.some((row) => row.step === "daemon.restart_request_consumed"), true);
+  assert.deepEqual(requested.begun, [], "a current boot's restart request does not start a standby");
 });
