@@ -441,6 +441,8 @@ import {
   draftRefusalAmendment,
   extractRefusal,
   holdTaskForRefusal,
+  activeNewPathScopeRefusal,
+  newPathScopeRefusalCandidates,
   noPrVerdictRowsFromLedger,
   readTaskShard,
   readTaskShardAtMain,
@@ -3193,6 +3195,11 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
 
   const repoDir = repo === localRepoName ? entrypointRepoRoot : join(config.root, "repos", repo);
+  // W1-T15157: task ids are one global sequence, minted and reserved in the public repository. The daemon starts in the
+  // public checkout even when --repo selects a separate target checkout (remudero-ops), so that checkout is the id
+  // authority: the reservation is minted from its plan, pushed to its origin, read back there and released there.
+  // On the public instance it is repoDir itself, so the reservation runs exactly as before.
+  const taskIdAuthority = { owner, repo: localRepoName, checkoutDir: entrypointRepoRoot } as const;
   const publicTaskRepository = { owner, repo, checkoutDir: repoDir };
   const taskFileRepository = async (taskId: string, byId = plan.byId) => {
     const found = await findTaskInCatalogs(taskId, {
@@ -3791,9 +3798,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       ...pr, ...(target.checkoutDir === repoDir ? {} : { codeRoot: repoDir, bodyProofRoot: "plan" as const }),
     }, { log }),
     ...(deps.planRepairGitImpl ? { git: (args: string[]) => planRepairGit("git", ["-C", target.checkoutDir, ...args]) } : {}),
-    // W1-T13169: task ids are reserved in the public repository, so a landing into the plan destination releases one there.
-    ...(target.checkoutDir === repoDir ? {} : {
-      reservationGitAsync: planRepairGitAsync(repoDir),
+    // W1-T13169: task ids are reserved in the public repository, so a landing into any other checkout releases one there.
+    // W1-T15157: that is the id authority's checkout, not repoDir: an ops instance's own landing reserved its id publicly.
+    ...(target.checkoutDir === taskIdAuthority.checkoutDir ? {} : {
+      reservationGitAsync: planRepairGitAsync(taskIdAuthority.checkoutDir),
     }),
     // W1-T14748: a landing held on an unread destination-gate log asks the operator once for that head.
     escalateGateFindingsUnread: gateFindingsUnreadEscalation({ issues, ledgerPath, runId }),
@@ -6374,13 +6382,13 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       // W1-T13944: `beforePush` records each reservation push in the split's claim before it is made.
       reserveTaskId: (target, beforePush) => {
         const branch = landingIdentity({ family: "task-files", targetRepository: { owner: target.owner, repo: target.repo },
-          sourceRepository: { owner, repo } }).branch;
-        return deps.planRepairReserveIdImpl ? deps.planRepairReserveIdImpl(repoDir, branch, beforePush)
-          : reservePlanRepairTaskIdAsync(repoDir, branch, undefined, log, beforePush);
+          sourceRepository: { owner: taskIdAuthority.owner, repo: taskIdAuthority.repo } }).branch;
+        return deps.planRepairReserveIdImpl ? deps.planRepairReserveIdImpl(taskIdAuthority.checkoutDir, branch, beforePush)
+          : reservePlanRepairTaskIdAsync(taskIdAuthority.checkoutDir, branch, undefined, log, beforePush);
       },
       // W1-T13944: the id is minted in the public repository, so its reservation ref is read there.
       reservationHeld: async (taskId, anchor) => {
-        const listed = await planRepairGitRunAsync(repoDir)(["ls-remote", "origin", taskIdReservationRef(taskId)]);
+        const listed = await planRepairGitRunAsync(taskIdAuthority.checkoutDir)(["ls-remote", "origin", taskIdReservationRef(taskId)]);
         // A failed listing says nothing about the ref: the split is refused and keeps the pending push for the next pass,
         // rather than reserve a second id beside one that may be held.
         if (listed.status !== 0) {
@@ -6491,10 +6499,16 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           }
         }
         const shardOf = (taskId: string) => isPublic ? readTaskShard(target.checkoutDir, taskId) : atMain;
+        if (c.scopeRefusal && taskContractRevision(task) !== c.scopeRefusal.revision) continue;
         try {
-          holdTaskForRefusal(join(config.root, "state"), task, c.refusals, c.runId, c.contractRevision);
+          holdTaskForRefusal(join(config.root, "state"), task, c.refusals, c.runId,
+            c.scopeRefusal ? undefined : c.contractRevision, c.scopeRefusal);
         } catch (e) {
           log("sweep.refusal_amendment.hold_failed", { task_id: c.taskId, error: String((e as Error)?.message ?? e) });
+          if (c.scopeRefusal) {
+            results.push({ ...base, outcome: "error", error: "the new-path scope hold could not be recorded" });
+            continue;
+          }
         }
         results.push(
           await draftRefusalAmendment(c, {
@@ -6508,6 +6522,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
                 : undefined;
               const waiting = relPath === undefined || (scoped && !scoped.includes(relPath)) ? undefined
                 : stagedTaskFiles(config.root).find((f) => f.relPath === relPath);
+              if (c.scopeRefusal && waiting && relPath !== undefined) {
+                stagedFor.set(c.taskId, { relPath, repository: target.owner + "/" + target.repo });
+              }
               return waiting ? { ...(waiting.prUrl ? { prUrl: waiting.prUrl } : {}) } : probeExistingPlanPr(ghJsonForBuild, target.owner, target.repo, branch);
             },
             nowIso: () => clockFromMillisFn(nowMsImpl).iso(),
@@ -6549,7 +6566,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         if (landed.error) log("sweep.task_files_landing.error", { error: landed.error, waiting: landed.waiting });
       }
       return results.map((r) => {
-        const staged = r.outcome === "waiting" ? stagedFor.get(r.taskId) : undefined;
+        const staged = r.outcome === "waiting" || (r.outcome === "deduped" && r.prUrl === undefined)
+          ? stagedFor.get(r.taskId) : undefined;
         const landed = staged && landings.get(staged.repository);
         return staged !== undefined && landed?.prUrl !== undefined && landed.landed.includes(staged.relPath)
           ? { ...r, outcome: "drafted" as const, prUrl: landed.prUrl }
@@ -26727,7 +26745,8 @@ async function runSweepPinned(
   // W1-T12199: the effect runs with no candidate too, so a task file that waits is landed on this pass.
   if (deps.draftRefusalAmendments && deps.repairAdmissionSurface !== "light") {
     try {
-      const candidates: RefusalCandidate[] = [];
+      const newPathCandidates = newPathScopeRefusalCandidates(ledgerLines, readWitnessContractRevision);
+      const candidates: RefusalCandidate[] = [...newPathCandidates];
       for (const row of noPrVerdictRowsFromLedger(ledgerLines, now, REFUSAL_AMENDMENT_MAX_AGE_MS, mainTipSha)) {
         const refusals = extractRefusal(row.reportExcerpt);
         if (refusals.length > 0) candidates.push({ ...row, refusals });
@@ -26749,6 +26768,12 @@ async function runSweepPinned(
             ...(r.prUrl !== undefined ? { pr_url: r.prUrl } : {}),
           });
           log(REFUSAL_AMENDMENT_STEP, { task_id: r.taskId, outcome: r.outcome, pr_url: r.prUrl });
+          const scope = newPathCandidates.find((c) => c.runId === r.sourceRunId)?.scopeRefusal;
+          if (scope && r.prUrl) appendLine(deps.ledgerPath, {
+            step: "fix.scope_amendment", run_id: deps.runId, task_id: scope.taskId,
+            outcome: "new-path-amendment-drafted", pr_number: scope.prNumber, head_sha: scope.head,
+            paths: [...scope.paths], amendment_url: r.prUrl, contract_revision: scope.revision,
+          });
         }
       }
     } catch (e) {
@@ -29319,6 +29344,7 @@ async function runSweepPinned(
     }
 
     let acted = !alreadyDone && !deps.dryRun;
+    const newPathHold = pr.taskId !== undefined && activeNewPathScopeRefusal(ledgerLines, pr.taskId, pr.prNumber, undefined);
     deps.observeRepairTurn?.({ prNumber: pr.prNumber, headSha: pr.headSha, disposition, due: acted });
     // The dep-review lane's decision for THIS pass (dep-review disposition only)
     // — ledgered so priorActionsFromLedger can tell terminal from hold.
@@ -29328,6 +29354,14 @@ async function runSweepPinned(
     // is false without conflating the three. W1-T1110 seeds it from `dedupStandDownReason` so a
     // still-deduped fix dispatch NAMES ITSELF on this same field rather than standing down silently.
     let standDownReason: string | undefined = dedupStandDownReason;
+    const standDownForNewPathRefusal = () => {
+      if (!newPathHold) return false;
+      const revision = readWitnessContractRevision(newPathHold.taskId);
+      if (revision !== undefined && revision !== newPathHold.revision) return false;
+      acted = false;
+      standDownReason = "new paths need a successor task record";
+      return true;
+    };
     // W1-T1061: the FIELD twin of `standDownReason`'s prose, set ONLY when the mergeable case
     // actually calls `deps.arm` and gets a concrete outcome back; every other path leaves this
     // `undefined` so no `arm_outcome` field is written at all.
@@ -29604,6 +29638,7 @@ async function runSweepPinned(
                   standDownReason = reason;
                   break;
                 }
+                if (standDownForNewPathRefusal()) break;
                 if (standDownForPriorRound(await readSweepPriorRoundHold(pr))) break;
                 const retryHold = await holdRepeatedFixClaimDecline(pr, dispatchCauseHolds.get(pr.prNumber), deps.escalate);
                 if (retryHold !== undefined) {
@@ -30101,6 +30136,7 @@ async function runSweepPinned(
               // below applies to a PR whose every required check is green.
               const codeqlAlert = repairableCodeqlBlocker(pr);
               if (codeqlAlert) {
+                if (standDownForNewPathRefusal()) break;
                 if (standDownForPriorRound(await readSweepPriorRoundHold(pr))) break;
                 const hold = workerAdmissionHoldReason(deps);
                 if (hold) {
@@ -30901,6 +30937,7 @@ async function runSweepPinned(
               // W1-T2520 — THE FIX-DISPATCH CLAIM. See {@link claimFixDispatch} for why a claim
               // alone, without the fresh re-read it also performs, would not have stopped the
               // observed race. A refusal spends nothing and stands down like any declined lane.
+              if (standDownForNewPathRefusal()) break;
               const fixClaim = claimFixDispatch(pr, proofRepairRoute !== undefined && !proofRepairActive);
               if (!fixClaim.ok) {
                 acted = false;
@@ -31033,6 +31070,7 @@ async function runSweepPinned(
                 standDownReason = deps.standDownReasonFor?.(disposition) ?? "deferred to full sweep (light pass)";
                 break;
               }
+              if (standDownForNewPathRefusal()) break;
               if (standDownForPriorRound(await readSweepPriorRoundHold(pr))) break;
               // The "conflicted" row already gated this on the admission predicates, so the
               // dispatch carries merge-conflict evidence and never a mix. W1-T2231: the
@@ -31868,7 +31906,10 @@ async function runSweepPinned(
 
   const takeNextReview = (lane: ReviewLane, index = lane.next): (typeof orderedReviews)[number] | undefined => {
     if (admissionStopReason !== undefined || lane.stop !== undefined) return undefined;
-    const workerHold = workerAdmissionHoldReason(deps, "review");
+    // W1-T15425: a pass of any surface still running when its daemon retired admits no review; a light pass carries no
+    // worker admission hold, so the retirement's spawn scope is read here, and each unstarted job's row names it.
+    const retiredBy = workerSpawnRetiredBy();
+    const workerHold = retiredBy !== undefined ? `retired: ${retiredBy}` : workerAdmissionHoldReason(deps, "review");
     if (workerHold) {
       closeAdmissions(workerHold);
       return undefined;
@@ -32605,6 +32646,13 @@ async function runSweepPinned(
         if (hold) return { outcome: "deferred", reason: hold };
         if (!hasCapturedMergeConflictEvidence(observed.mergeConflict))
           return { outcome: "deferred", reason: "conflicted files are unreadable" };
+        const newPathHold = live.taskId === undefined ? undefined :
+          activeNewPathScopeRefusal(rows, live.taskId, live.prNumber, undefined);
+        if (newPathHold !== undefined) {
+          const revision = readWitnessContractRevision(newPathHold.taskId);
+          if (revision !== undefined && revision === newPathHold.revision)
+            return { outcome: "deferred", reason: "new paths need a successor task record" };
+        }
         // The gardener has already judged the previous round. The ordinary claim still owns
         // exact-head exclusion, history revalidation and the fix worker slot.
         const progressing = { ...observed, progressContinue: { reason: "the conflict gardener admitted one round" } };
@@ -34093,6 +34141,20 @@ async function runSweepLightPassCore(
     }
     return true;
   };
+  let retiredRefillHeld = false;
+  const refillHeldForRetirement = (): boolean => {
+    // W1-T15425: a pass still running when its daemon retired (drain lock released) refills no review; the
+    // successor owns the queue. Read from the retirement's spawn scope, never an `admit`, so an unlatched pass
+    // keeps its closed-refill behavior.
+    const retiredBy = workerSpawnRetiredBy();
+    if (retiredBy === undefined) return false;
+    if (!retiredRefillHeld && !deps.dryRun) {
+      append(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", step: "sweep.review_refill_held",
+        reason: "retired", detail: retiredBy });
+      retiredRefillHeld = true;
+    }
+    return true;
+  };
   let boundZeroHeld = false;
   let boundZeroWaiting = false;
   let boundZeroEpoch = lightPassRefillEpoch;
@@ -34121,7 +34183,7 @@ async function runSweepLightPassCore(
     const refillsClosed = (): boolean => lightPassRefillsClosed || epoch !== lightPassRefillEpoch;
     const askedAtAdmit = deps.restartAdmission?.recycleWait === true && recycleRefillDetail() !== undefined;
     if (providerFloorMet || (!askedAtAdmit && deps.restartAdmission?.("review", "light-refill") === false)) return false;
-    if (refillHeldForRecycle()) return false;
+    if (refillHeldForRetirement() || refillHeldForRecycle()) return false;
     // Read the queue only when a lane is actually free, so a refill that admits nothing reads nothing.
     const freeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
     const freeWidth = effectiveReviewWidth(deps, policy, Math.max(1, refillTail.length), deps.now ? deps.now() : systemClock.now(),
@@ -34129,7 +34191,7 @@ async function runSweepLightPassCore(
     const free = reviewAdmissionBound(freeWidth);
     if (free.bound === 0) return holdAtBoundZero(freeWidth, free.inFlight, freeWorkers);
     await refreshRefillTail();
-    if (refillsClosed() || refillHeldForRecycle()) return false;
+    if (refillsClosed() || refillHeldForRetirement() || refillHeldForRecycle()) return false;
     if (refillTail.length === 0) return false;
     const nowMs = deps.now ? deps.now() : systemClock.now();
     const activeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
@@ -34188,7 +34250,7 @@ async function runSweepLightPassCore(
     }
     try {
       if (released) return true;
-      if (refillsClosed() || refillHeldForRecycle(true)) {
+      if (refillsClosed() || refillHeldForRetirement() || refillHeldForRecycle(true)) {
         unreserve();
         refilledHeads.delete(key);
         refillTail.splice(index, 0, next);
