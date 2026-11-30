@@ -7341,9 +7341,6 @@ export async function runDaemon(
   let buildDemandSinceMs: number | undefined;
   const noteBuildDemandSince = (sinceMs: number | undefined): void => { buildDemandSinceMs = sinceMs; recordBuildDemandSince(sinceMs); };
   const stampBuildDemand = (): void => noteBuildDemandSince(buildDemandSinceMs ?? daemonClock.now());
-  const memoryHeldDispatch = (verdict: DispatchGovernorVerdict | undefined): boolean =>
-    verdict?.kind === "memory" ||
-    (verdict?.kind === "queue" && verdict.result.measuredBound === 0 && Boolean(verdict.result.pressure));
   // W1-T14608: every task start ends the episode; a paged episode is cleared without holding the start up.
   const noteTaskStart = (taskId: string): void => {
     noteBuildDemandSince(undefined);
@@ -9779,23 +9776,7 @@ export async function runDaemon(
         if (mode === "enforce") dispatchSet = shadow.dispatch.filter((task) => !hasChildTask(task.id));
       }
     }
-    if (shouldRefreshOpsPendingWait(opsPendingHold)) {
-      const latest = captureOpsDispatchPlan(publicPlanForBatch);
-      if (latest.plan !== planForBatch) {
-        // Start a new selection with merged-state and live reads for the composed catalog.
-        if (noStart) noStart.tick = undefined;
-        tickTiming.write();
-        logTickPhases();
-        continue;
-      }
-    }
-    // Keep ordinary build demand visible even when the ops wait holds its selected candidate.
     const selectionOfferedBuildCandidate = dispatchSet.length > 0;
-    const admittedByOps = waitForOpsDispatch(opsPendingHold) ? dispatchSet.filter(fitsOpsPendingWait) : dispatchSet;
-    const opsWaitWithheldBuild = admittedByOps.length < dispatchSet.length;
-    dispatchSet = admittedByOps;
-    // The no-start detector counts ordinary demand, which this tick deliberately holds.
-    if (opsWaitWithheldBuild && noStart) noStart.tick = undefined;
     tickTiming.write();
     logTickPhases();
     // W1-T15171: an empty expedite-only selection defers on the WIP hold and preserves ordinary build demand.
@@ -9836,15 +9817,7 @@ export async function runDaemon(
 
     dispatchSet.unshift(...occupiedTasks);
     if (dispatchSet.length === 0) {
-      if (opsWaitWithheldBuild) {
-        idleLaneTickHold = { reason: "source_pending" };
-        const workerHold = holdWorkerAdmission("dispatch");
-        if (workerHold?.control === "REVIEW" ||
-            (workerHold === undefined && memoryHeldDispatch(checkDispatchGovernors(deps, dailyCostCeilingUsd)))) {
-          stampBuildDemand();
-        }
-      }
-      noteBootFirstDispatch({ heldReason: opsWaitWithheldBuild ? "source_pending" : "nothing_runnable" });
+      noteBootFirstDispatch({ heldReason: "nothing_runnable" });
       scheduleRepositoryMaintenance(false);
       // Unlike drain.ts, where nothing runnable is a terminal stop, the daemon is persistent: new work can
       // land later, so it paces itself with the injected clock and keeps polling.
@@ -9887,42 +9860,40 @@ export async function runDaemon(
       // and at least one task filtered by a recoverable class. Already-merged, verify-not-auto and retired are
       // excluded, because counting any of them would report "nothing left to do" as starvation; they stay
       // named on the census rather than dropped (W1-T2474). Forensics: docs/forensics/daemon.md.
-      if (!opsWaitWithheldBuild) {
-        const idleTally = idleReasons.snapshot();
-        const starvationCensus: StarvationCensus = {
-          circuitBroken: bucketFromIds(circuitBrokenThisTick),
-          blocked: idleTally.blocked,
-          unmetDeps: idleTally["unmet-deps"],
-          retired: idleTally.retired,
-        };
-        const starved =
-          starvationCensus.circuitBroken.count > 0 ||
-          starvationCensus.blocked.count > 0 ||
-          starvationCensus.unmetDeps.count > 0;
-        if (starved) {
-          if (!starvationEscalated) {
-            starvationEscalated = true;
-            // Same backstop discipline as the other escalation hooks: a failed notification costs one logged
-            // line, never the daemon's liveness.
-            try {
-              await deps.onStarvation?.(starvationCensus);
-            } catch (e) {
-              log("daemon.escalation.failed", { task: "daemon", error: String((e as Error)?.message ?? e) });
-            }
+      const idleTally = idleReasons.snapshot();
+      const starvationCensus: StarvationCensus = {
+        circuitBroken: bucketFromIds(circuitBrokenThisTick),
+        blocked: idleTally.blocked,
+        unmetDeps: idleTally["unmet-deps"],
+        retired: idleTally.retired,
+      };
+      const starved =
+        starvationCensus.circuitBroken.count > 0 ||
+        starvationCensus.blocked.count > 0 ||
+        starvationCensus.unmetDeps.count > 0;
+      if (starved) {
+        if (!starvationEscalated) {
+          starvationEscalated = true;
+          // Same backstop discipline as the other escalation hooks: a failed notification costs one logged
+          // line, never the daemon's liveness.
+          try {
+            await deps.onStarvation?.(starvationCensus);
+          } catch (e) {
+            log("daemon.escalation.failed", { task: "daemon", error: String((e as Error)?.message ?? e) });
           }
-        } else {
-          // Nothing recoverable is blocking this tick — re-arm, so a later starvation episode escalates again
-          // rather than staying silenced for the rest of this process's life.
-          const wasEscalated = starvationEscalated;
-          starvationEscalated = false;
-          if (wasEscalated) {
-            // Same backstop discipline as the `onStarvation` catch above: a failed notification
-            // costs one logged line, never the daemon's liveness.
-            try {
-              await deps.onStarvationCleared?.({ reason: "no-recoverable-blockers" });
-            } catch (e) {
-              log("daemon.escalation.failed", { task: "daemon", error: String((e as Error)?.message ?? e) });
-            }
+        }
+      } else {
+        // Nothing recoverable is blocking this tick — re-arm, so a later starvation episode escalates again
+        // rather than staying silenced for the rest of this process's life.
+        const wasEscalated = starvationEscalated;
+        starvationEscalated = false;
+        if (wasEscalated) {
+          // Same backstop discipline as the `onStarvation` catch above: a failed notification
+          // costs one logged line, never the daemon's liveness.
+          try {
+            await deps.onStarvationCleared?.({ reason: "no-recoverable-blockers" });
+          } catch (e) {
+            log("daemon.escalation.failed", { task: "daemon", error: String((e as Error)?.message ?? e) });
           }
         }
       }
@@ -10093,6 +10064,17 @@ export async function runDaemon(
       });
     }
 
+    // Freshness, branch, and live reads can yield while the ops source settles. Take the
+    // last observation here and select again if it now supplies a different catalog.
+    if (shouldRefreshOpsPendingWait(opsPendingHold)) {
+      const latest = captureOpsDispatchPlan(publicPlanForBatch);
+      if (latest.plan !== planForBatch) {
+        if (noStart) noStart.tick = undefined;
+        continue;
+      }
+    }
+    const opsPendingWait = waitForOpsDispatch(opsPendingHold);
+
     // The per-lane governor gate, adopted verbatim from `runDrainLanes`. A sequential loop taking its own
     // fresh reading per candidate — never one reading admitting the whole batch — so a ceiling crossed
     // between lanes refuses the later one without touching the earlier: the break stops ADMITTING and
@@ -10122,11 +10104,29 @@ export async function runDaemon(
         }
         break;
       }
+      if (opsPendingWait && !fitsOpsPendingWait(t)) {
+        if (noStart) noStart.tick = undefined;
+        continue;
+      }
       if (start?.governor) expeditePastWip = { task: t, governor: start.governor };
       admitted.push(t);
     }
     // W1-T15291: a candidate the memory governor held is build demand; the pool's start clears it again.
-    if (memoryHeldDispatch(deferredVerdict)) stampBuildDemand();
+    if (deferredVerdict?.kind === "memory" || (deferredVerdict?.kind === "queue" && deferredVerdict.result.measuredBound === 0 &&
+      deferredVerdict.result.pressure)) stampBuildDemand();
+    if (admitted.length === 0 && deferredVerdict === undefined) {
+      noteBootFirstDispatch({ heldReason: "source_pending" });
+      idleLaneTickHold = { reason: "source_pending" };
+      scheduleRepositoryMaintenance(false);
+      await flushLifetimePressure();
+      ticks++;
+      log("daemon.idle", { tick: ticks, poll_interval_ms: pollIntervalMs });
+      sampleIdleLane(0, true, dispatchSet.length);
+      claimStallStreak = 0;
+      if (await stopInterphaseReviewClock()) continue;
+      await sleepIdleWithReviewDemand();
+      continue;
+    }
     if (admitted.length === 0) {
       noteBootFirstDispatch({ heldReason: `governor:${deferredVerdict!.kind}` });
       await flushLifetimePressure();
@@ -10559,9 +10559,7 @@ export async function runDaemon(
             deps.takeRefreshMergedPhases?.();
             deps.takeTickReadStages?.();
             // A public projection cannot answer merge eligibility for newly included ops tasks.
-            const needsComposedRead = composedPlan !== undefined ||
-              (opsDispatchContexts.has(refillPlan) && !opsDispatchContexts.has(planForBatch));
-            const refillRead = needsComposedRead ? deps.refreshMergedAsync
+            const refillRead = composedPlan !== undefined ? deps.refreshMergedAsync
               : deps.refreshMergedAsync && (deps.refreshMergedForRefill ?? deps.refreshMergedAsync);
             if (refillRead) {
               return timing.probe("refreshMerged", () => refillRead(refillPlan)).then(

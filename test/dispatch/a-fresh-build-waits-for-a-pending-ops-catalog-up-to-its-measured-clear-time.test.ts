@@ -69,7 +69,7 @@ interface Scenario {
   expedite?: { after?: string };
   deps?: Partial<Pick<DaemonDeps, "sleep" | "sleepUntilSweepWake" | "acknowledgeSweepWake" | "sweep" | "sweepLight" |
     "checkStop" | "checkQueueGovernor" | "readExpeditePastWipHistory" | "openPrCount" | "onNoTaskStarted" | "refreshMergedAsync" |
-    "refreshMergedForRefill" | "readPushedRunBranches" | "now">>;
+    "refreshMergedForRefill" | "readPushedRunBranches" | "checkFreshness" | "now">>;
 }
 
 async function dispatch(scenario: Scenario = {}) {
@@ -462,59 +462,65 @@ test("an ops catalog published during the tick read beats the public candidate",
   assert.ok(mergedReads.includes(true), "the composed catalog received its own merge eligibility read");
 });
 
-test("a refill projects a newly composed catalog instead of reusing the public merge cache", { timeout: 5_000 }, async () => {
+test("a refill projects a newly composed catalog instead of reusing the public merge cache", { timeout: 5_000 }, async (t) => {
   const dependencyId = "W1-T9007";
-  const ops = catalog([OPS, 0.2], [dependencyId, 2]);
+  const ops = catalog([OPS, 0.2], [dependencyId, 5]);
   ops.byId.get(OPS)!.depends_on = [dependencyId];
   const composed: OpsTaskDispatchRead = {
     ...COMPOSED,
     source: { ...COMPOSED.source, plan: ops },
   };
-  let elapsedMs = 0;
-  const projectedCatalogs: boolean[] = [];
-  const stored = { atMs: BOOT, merged: new Set([RESUME]) };
-  const read = async (currentPlan?: Plan) => {
-    assert.ok(currentPlan);
-    const composedRead = currentPlan.byId.has(dependencyId);
-    projectedCatalogs.push(composedRead);
-    return (id: string) => id === RESUME || (composedRead && id === dependencyId);
-  };
-  const refillReader = createRefillReader<Plan | undefined>({
-    read, published: () => stored, clock: fixedClock(BOOT + 1_600), log: () => {},
-  });
-  refillReader.observeRead(BOOT - 60_000);
-  refillReader.observeRead(BOOT);
-  let release!: () => void;
-  const sibling = new Promise<void>(resolve => { release = resolve; });
-  try {
-    const result = await dispatch({
-      ops: () => elapsedMs >= 750 ? composed : PENDING,
-      resume: [RESUME, OTHER_RESUME], laneCount: 2, max: 3,
-      onStart: async id => {
-        if (id === OTHER_RESUME) await sibling;
-        if (id !== OTHER_RESUME && id !== RESUME) release();
-      },
-      deps: {
-        now: () => new Date(BOOT + elapsedMs),
-        refreshMergedAsync: async currentPlan => {
-          if (elapsedMs === 0) {
-            assert.ok(currentPlan);
-            projectedCatalogs.push(currentPlan.byId.has(dependencyId));
-            return () => false;
-          }
-          return read(currentPlan);
-        },
-        refreshMergedForRefill: async currentPlan => {
-          await nextTurn();
-          elapsedMs = 1_600;
-          return refillReader.refill(currentPlan);
-        },
-      },
+  for (const learned of [true, false]) {
+    await t.test(learned ? "active wait refreshes the projection" : "zero-bound refill retains cache reuse", async () => {
+      let elapsedMs = 0;
+      const projectedCatalogs: boolean[] = [];
+      const stored = { atMs: BOOT, merged: new Set([RESUME]) };
+      const read = async (currentPlan?: Plan) => {
+        assert.ok(currentPlan);
+        const composedRead = currentPlan.byId.has(dependencyId);
+        projectedCatalogs.push(composedRead);
+        return (id: string) => id === RESUME || (composedRead && id === dependencyId);
+      };
+      const refillReader = createRefillReader<Plan | undefined>({
+        read, published: () => stored, clock: fixedClock(BOOT + 1_600), log: () => {},
+      });
+      refillReader.observeRead(BOOT - 60_000);
+      refillReader.observeRead(BOOT);
+      let release!: () => void;
+      const sibling = new Promise<void>(resolve => { release = resolve; });
+      try {
+        const result = await dispatch({
+          ops: () => elapsedMs >= 750 ? composed : PENDING,
+          history: learned ? HISTORY : [],
+          resume: [RESUME, OTHER_RESUME], laneCount: 2, max: 3,
+          onStart: async id => {
+            if (id === RESUME && !learned) elapsedMs = 750;
+            if (id === OTHER_RESUME) await sibling;
+            if (id !== OTHER_RESUME && id !== RESUME) release();
+          },
+          deps: {
+            now: () => new Date(BOOT + elapsedMs),
+            refreshMergedAsync: async currentPlan => {
+              if (elapsedMs === 0) {
+                assert.ok(currentPlan);
+                projectedCatalogs.push(currentPlan.byId.has(dependencyId));
+                return () => false;
+              }
+              return read(currentPlan);
+            },
+            refreshMergedForRefill: async currentPlan => {
+              await nextTurn();
+              elapsedMs = 1_600;
+              return refillReader.refill(currentPlan);
+            },
+          },
+        });
+        assert.deepEqual(result.starts.map(row => row.id), [RESUME, OTHER_RESUME, learned ? OPS : PUBLIC]);
+        assert.deepEqual(projectedCatalogs.slice(0, 2), learned ? [false, true] : [false]);
+      } finally {
+        release();
+      }
     });
-    assert.deepEqual(result.starts.map(row => row.id), [RESUME, OTHER_RESUME, OPS]);
-    assert.deepEqual(projectedCatalogs.slice(0, 2), [false, true]);
-  } finally {
-    release();
   }
 });
 
@@ -655,16 +661,16 @@ test("a late memory hold still defers a newer fix while the catalog is pending",
     for (const [name, ops] of [["off", () => OFF], ["pending", () => PENDING]] as const) {
       recordBuildDemandSince(undefined);
       yieldingFixClaim("light", available, [], BOOT, undefined, []);
-      let readingFinished = false;
+      let freshnessReads = 0;
       const fixAdmissions: boolean[] = [];
       const result = await dispatch({
         ops, idleTicks: 1,
         deps: {
-          checkQueueGovernor: () => readingFinished ? pressure : undefined,
-          readPushedRunBranches: async () => {
+          checkQueueGovernor: () => freshnessReads >= 2 ? pressure : undefined,
+          checkFreshness: async () => {
             await nextTurn();
-            readingFinished = true;
-            return "";
+            freshnessReads++;
+            return { stale: false };
           },
         },
         onSleep: elapsed => {
