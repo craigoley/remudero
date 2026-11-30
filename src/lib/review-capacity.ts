@@ -997,7 +997,7 @@ export interface RuntimeReviewCapacityInput extends ReviewCapacityBounds {
   laneCpuBound?: number;
   /** W1-T11149: hands the sample's provider reading to the sweep's provider bound and returns the review phase split the row
    *  records. Absent: no split is recorded. */
-  observeReviewPhases?: (provider: ReviewProviderCapacityObservation, width: number) => {
+  observeReviewPhases?: (provider: ReviewProviderCapacityObservation, width: number, legacyWidth: number) => {
     cpuPhaseInFlight: number; judgePhaseInFlight: number; providerBound: number;
   };
   /** W1-T14903 — the sweep pass this width is cut for: its pinned snapshot is read, and the shared row is recorded into
@@ -1046,7 +1046,8 @@ export function selectRuntimeReviewWidth(input: RuntimeReviewCapacityInput): num
   };
   const legacyOwn = selectAdaptiveReviewWidth(legacyPrior, input.policy, observation, input);
   const legacyShared = selectAdaptiveReviewWidth(prior, input.policy, sharedObservation, input);
-  runtimeStates.set(input.root, legacyShared.decision.effectiveWidth < legacyOwn.decision.effectiveWidth ? legacyShared.state : legacyOwn.state);
+  const legacy = legacyShared.decision.effectiveWidth < legacyOwn.decision.effectiveWidth ? legacyShared : legacyOwn;
+  runtimeStates.set(input.root, legacy.state);
   legacyCeilingStates.set(input.root, legacyOwn.state);
   let own = legacyOwn;
   let sharedCut = legacyShared;
@@ -1061,7 +1062,8 @@ export function selectRuntimeReviewWidth(input: RuntimeReviewCapacityInput): num
   const result = sharedCut.decision.effectiveWidth < own.decision.effectiveWidth ? sharedCut : own;
   if (share === undefined) flowStates.delete(input.root);
   else flowStates.set(input.root, { share, state: result.state });
-  const phaseSplit = input.observeReviewPhases?.(observation.provider, result.decision.effectiveWidth);
+  const phaseSplit = input.observeReviewPhases?.(observation.provider, result.decision.effectiveWidth,
+    legacy.decision.effectiveWidth);
   if (shared !== undefined && input.memoryPass !== undefined) {
     const yieldedWidth = result === sharedCut && sharedCut.decision.effectiveWidth < own.decision.effectiveWidth;
     input.memoryPass.width = {

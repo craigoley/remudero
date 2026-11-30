@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { FLOW_SNAPSHOT_SUBDIR, type FlowSnapshot } from "#src/lib/flow-snapshot.js";
 import { initialReviewCapacityState, selectAdaptiveReviewWidth, selectRuntimeReviewWidth } from "#src/lib/review-capacity.js";
-import { createSweepFixAdmissionController, DEFAULT_SWEEP_POLICY, fleetWithheldStageMs, runSweep, runSweepLightPass, withFullSweepRepairAdmission,
+import { writeProviderRoutingStatus } from "#src/lib/provider-routing-status.js";
+import { buildSweepEffects, createSweepFixAdmissionController, DEFAULT_SWEEP_POLICY, fleetWithheldStageMs,
+  resetReviewProviderBound, reviewProviderBound, runSweep, runSweepLightPass, withFullSweepRepairAdmission,
   type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
@@ -27,8 +30,9 @@ function fixture(t: TestContext) {
   const policyPath = join(dir, "policy.yaml");
   const snapshotDir = join(dir, FLOW_SNAPSHOT_SUBDIR);
   mkdirSync(snapshotDir);
-  function publish(at: number) {
-    for (const [instance, build, review, fix] of [["core", 2, 18, 1], ["peer", 6, 0, 0]] as const) {
+  function publish(at: number, only?: "peer" | "core", peerReviews = 0) {
+    for (const [instance, build, review, fix] of [["core", 2, 18, 1], ["peer", 6, peerReviews, 0]] as const) {
+      if (only !== undefined && instance !== only) continue;
       const snapshot: FlowSnapshot = {
         schema: 1, instance, instanceHostUnique: true, publishedAt: iso(at), historySince: iso(at - 24 * 60 * MINUTE),
         stages: {
@@ -49,22 +53,27 @@ function fixture(t: TestContext) {
   const pressure = () => ({ availableMib: 100_000, floorMib: 0 });
   let pass = 0;
   let dispositions: Array<Record<string, unknown>> = [];
-  async function sweep(at: number, name = "core", surface: "light" | "full" = "light", suppliedBoard?: OpenPrView[]) {
+  async function sweep(at: number, name = "core", surface: "light" | "full" = "light", suppliedBoard?: OpenPrView[],
+    opts: { dryRun?: boolean; timeAfterPlan?: number } = {}) {
     const root = join(dir, String(++pass));
     const rows: Array<Record<string, unknown>> = [];
     const started: number[] = [];
     const board = suppliedBoard ?? Array.from({ length: 6 }, (_, i) => pr(pass * 100 + i));
     dispositions = [];
+    let clock = at;
     const deps: SweepDeps = {
-      ledgerPath: join(root, "state", "ledger.ndjson"), runId: "FLOW-SWEEP", now: () => at,
-      flowAllocationPolicyPath: policyPath,
+      ledgerPath: join(root, "state", "ledger.ndjson"), runId: "FLOW-SWEEP", now: () => clock,
+      dryRun: opts.dryRun, flowAllocationPolicyPath: policyPath,
       flowSnapshot: { location: () => ({ dir, scope: "local" }), instance: () => ({ name, hostUnique: true }), write: () => {} },
       reviewDemand: { location: () => ({ dir, scope: "local" }), instance: () => ({ name, hostUnique: true }) },
       readLedger: () => [],
       appendLine: (_path, row) => {
         if (row.step === "sweep.disposed") dispositions.push({ ...row, ts: iso(at) });
       },
-      log: (step, fields) => { rows.push({ step, ...fields }); },
+      log: (step, fields) => {
+        rows.push({ step, ...fields });
+        if (step === "sweep.fix_capacity") clock = opts.timeAfterPlan ?? clock;
+      },
       arm: () => {}, close: () => {}, escalate: () => {}, dispatchFix: () => {},
       postReview: head => { started.push(head.prNumber); },
       readActiveWorkerCount: () => 1, readFixPressure: pressure,
@@ -88,7 +97,7 @@ function fixture(t: TestContext) {
       writeFileSync(join(dir, `${id}.json`), JSON.stringify({ schema: 1, id, instance: "core", workerClass: "implement" }));
     }
   }
-  return { publish, mode, sweep, pressure, reserveSecondBuild, dispositions: () => dispositions };
+  return { dir, policyPath, publish, mode, sweep, pressure, reserveSecondBuild, dispositions: () => dispositions };
 }
 
 // W1-T15012 criterion 1 in test/review/review-width-and-fix-admission-take-their-flow-allocation-shares-when-enforced.test.ts
@@ -200,6 +209,134 @@ test("W1-T15012 criterion 2: the host budget holds across instances, including z
   assert.deepEqual(await sweep(NOW + MINUTE), legacy, "shadow uses the same admissions as a missing allocation");
   mode("enforce");
   assert.deepEqual(await sweep(NOW + 3 * MINUTE + 1), legacy, "an expired allocation uses the legacy admissions");
+});
+
+test("one-shot sweeps share a host allocation across staggered publications", async t => {
+  const { dir, policyPath, mode, publish, sweep } = fixture(t);
+  mode("enforce");
+  publish(NOW);
+  await sweep(NOW);
+  publish(NOW + MINUTE);
+  assert.equal((await sweep(NOW + MINUTE)).review, 5);
+
+  function oneShot(name: "core" | "peer" | "late", at: number) {
+    const board = Array.from({ length: 8 }, (_, i) => pr(i + 1));
+    const source = `
+      import { join } from "node:path";
+      import { runSweep, withFullSweepRepairAdmission } from "#src/lib/sweep.js";
+      const { dir, policyPath, board, name, at } = JSON.parse(process.argv[1]);
+      const ledgerPath = join(dir, name, "state", "ledger.ndjson");
+      await runSweep(board, withFullSweepRepairAdmission({
+        ledgerPath,
+        runId: "one-shot-flow",
+        now: () => at,
+        flowAllocationPolicyPath: policyPath,
+        flowSnapshot: { location: () => ({ dir, scope: "local" }), instance: () => ({ name, hostUnique: true }) },
+        readLedger: () => [],
+        appendLine: () => {},
+        log: (step, row) => {
+          if (step === "sweep.fix_capacity" && row.surface === "full")
+            process.stdout.write(JSON.stringify([row.review_reservations, row.fix_admissions_available]) + "\\n");
+        },
+        arm: () => {},
+        close: () => {},
+        escalate: () => {},
+        dispatchFix: () => {},
+        postReview: () => {},
+        readActiveWorkerCount: () => 1,
+        readFixPressure: () => ({ availableMib: 100_000, floorMib: 0 }),
+        selectAdaptiveReviewWidth: ({ flowReviewShare }) => flowReviewShare ?? 2,
+      }));
+    `;
+    const args = JSON.stringify({ dir, policyPath, board, name, at });
+    const output = execFileSync(process.execPath,
+      ["--import", "tsx", "--input-type=module", "--eval", source, args], { encoding: "utf8" });
+    return JSON.parse(output.trim().split("\n")[0]) as [number, number];
+  }
+
+  assert.deepEqual(oneShot("core", NOW + MINUTE), [5, 1]);
+  publish(NOW + MINUTE + 10_000, "peer", 140);
+  assert.deepEqual(oneShot("peer", NOW + MINUTE + 10_000), [0, 0]);
+  assert.deepEqual(oneShot("core", NOW + MINUTE + 10_000), [5, 1]);
+  const peerSnapshot = JSON.parse(readFileSync(join(dir, FLOW_SNAPSHOT_SUBDIR, "peer.json"), "utf8")) as FlowSnapshot;
+  writeFileSync(join(dir, FLOW_SNAPSHOT_SUBDIR, "late.json"), JSON.stringify({ ...peerSnapshot, instance: "late" }));
+  assert.deepEqual(oneShot("late", NOW + MINUTE + 10_000), [0, 0]);
+
+  publish(NOW + 2 * MINUTE, "core");
+  publish(NOW + 2 * MINUTE + 10_000, "peer", 140);
+  const afterExpiry = NOW + 3 * MINUTE + 1;
+  const core = oneShot("core", afterExpiry);
+  const peer = oneShot("peer", afterExpiry);
+  assert.ok(peer[0] > 0, "the next host plan sees the peer's review backlog");
+  assert.ok(core[0] + core[1] + peer[0] + peer[1] <= policy.reviewCapacity.hostWorkerBudget);
+});
+
+test("a pass cannot pull a review or repair from an expired host plan", async t => {
+  const { mode, publish, sweep, dispositions } = fixture(t);
+  mode("enforce");
+  publish(NOW);
+  await sweep(NOW);
+  const at = NOW + MINUTE;
+  publish(at);
+  const red: OpenPrView = {
+    ...pr(21302), taskId: "W1-T21302", checksState: "red", reviewState: "pending",
+    redRequiredChecks: ["ci"], ciFailures: [{ name: "ci", logTail: "assertion failed at this head" }],
+  };
+  const board = [pr(21301), red];
+  for (const surface of ["full", "light"] as const) {
+    const reading = await sweep(at, "core", surface, board, { timeAfterPlan: NOW + 3 * MINUTE + 1 });
+    assert.equal(reading.started, 0);
+    for (const pr of board) {
+      const rows = dispositions().filter(row => row.pr_number === pr.prNumber);
+      assert.ok(rows.some(row => row.stand_down_reason === "flow allocation expired during this pass — re-derived next pass"),
+        `${surface} PR #${pr.prNumber}`);
+      assert.equal(fleetWithheldStageMs(rows, at + MINUTE), MINUTE);
+    }
+  }
+});
+
+test("a peer's running workers above its plan reduce the room left on the host", async t => {
+  const { dir, mode, publish, sweep } = fixture(t);
+  mode("enforce");
+  publish(NOW);
+  await sweep(NOW);
+  const at = NOW + MINUTE;
+  publish(at);
+  assert.equal((await sweep(at)).review, 5);
+  writeFileSync(join(dir, ".ledger-id"), "flow-fixture\n");
+  for (const id of ["first-peer-build", "second-peer-build"]) {
+    writeFileSync(join(dir, `${id}.json`), JSON.stringify({ schema: 1, id, instance: "peer", workerClass: "implement" }));
+  }
+  const after = await sweep(at);
+  assert.deepEqual([after.review, after.fix], [4, 0]);
+});
+
+test("a dry sweep never creates a host plan and unreadable plan state keeps legacy admission", async t => {
+  const { dir, mode, publish, sweep } = fixture(t);
+  const statePath = join(dir, ".sweep-flow-allocation");
+  mode("enforce");
+  const legacy = await sweep(NOW);
+  publish(NOW);
+  await sweep(NOW, "core", "full", undefined, { dryRun: true });
+  assert.equal(existsSync(statePath), false);
+  writeFileSync(statePath, "null");
+  assert.deepEqual(await sweep(NOW), legacy);
+});
+
+test("a provider refusal observed under enforce leaves the legacy review bound on expiry", t => {
+  const { dir: root } = ownedFixtureDir(t, "flow-provider-fallback");
+  resetReviewProviderBound();
+  t.after(resetReviewProviderBound);
+  writeProviderRoutingStatus(root, { state: "blocked", enabledProviders: ["codex"], reservePercent: 5,
+    observedAtMs: NOW, cacheValidMs: MINUTE, capacities: [] });
+  const select = buildSweepEffects({
+    owner: "o", repo: "r", config: { root } as never, ledgerPath: join(root, "state", "ledger.ndjson"),
+    runId: "flow-provider-fallback", plan: { tasks: [], byId: new Map() }, policy, log: () => {},
+  }).selectAdaptiveReviewWidth;
+  assert.ok(select);
+  assert.equal(select({ queueDepth: 8, nowMs: NOW, ledgerLines: [], activeWorkers: 1, flowReviewShare: 5 }), 4);
+  const legacyWidth = select({ queueDepth: 8, nowMs: NOW + 3 * MINUTE, ledgerLines: [], activeWorkers: 1 });
+  assert.equal(reviewProviderBound(legacyWidth), 1);
 });
 
 test("enforced flow holds pause the stuck backstop for reviews and repairs", async t => {
