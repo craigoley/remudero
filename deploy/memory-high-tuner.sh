@@ -25,8 +25,6 @@
 MHT_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./resource-policy.sh
 . "${MHT_SELF_DIR}/resource-policy.sh"
-# shellcheck source=./launch-instance-name.sh
-. "${MHT_SELF_DIR}/launch-instance-name.sh"
 
 RMD_MEMORY_HIGH_STEP_MIB="${RMD_MEMORY_HIGH_STEP_MIB:-256}" # the quantum every step is rounded to
 RMD_CGROUP_ROOT="${RMD_CGROUP_ROOT:-/sys/fs/cgroup}"
@@ -280,7 +278,7 @@ mht_json_escape() { printf '%s' "$1" | tr -d '"\\' | tr '\n\t' '  '; }
 
 # Resolve the key the daemon publishes, using the same registry mapping as its launcher.
 mht_cpu_instance() {
-  local name="$1" registry="$2" dir instance=""
+  local name="$1" dir instance=""
   if dir="$(RMD_MEMORY_HIGH_TUNED_DIR="" resource_policy_instance_state_dir "${name}")"; then
     # flow snapshots use defaultInstance(), whose host-side mount root basename is the
     # allocation key. The registry key (for example, "core") is not that instance name.
@@ -296,16 +294,20 @@ mht_cpu_instance() {
 }
 
 # Read the newest flow.allocation and the daemon.tick that supplies its poll interval.
-# Scan backwards from the live ledger tail. An old, shadow, or unreadable decision gives equal lanes.
+# Scan backwards from the live ledger tail. An old, shadow, or unreadable decision restores launch weights.
 mht_cpu_targets() {
   python3 -I - "$@" <<'PY'
 import json
-import math
+import os
 import sys
+import tempfile
 import time
 from datetime import datetime
 
-ledger, total_weight, build_shares, *instances = sys.argv[1:]
+ledger, baseline_path, *fleet = sys.argv[1:]
+instances = fleet[::3]
+container_ids = fleet[1::3]
+live = dict(zip(container_ids, map(int, fleet[2::3])))
 
 def newest_lines(source):
     cursor = source.seek(0, 2)
@@ -356,25 +358,37 @@ def enforced_lanes():
 try:
     lanes = enforced_lanes()
 except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
-    lanes = {}  # A missing ledger or a malformed decision restores equal weight.
+    lanes = {}  # A missing ledger or malformed decision restores the launch weights.
+
+# Capture each container's kernel weight before the first write, under the fleet lock.
+# Container IDs keep a recycled daemon's new launch weight separate from its predecessor's.
+try:
+    with open(baseline_path, encoding="utf-8") as source:
+        saved = json.load(source)
+except FileNotFoundError:
+    saved = {}
+
+if len(live) != len(container_ids) or any(not 1 <= w <= 10000 for w in live.values()):
+    sys.exit("invalid live CPU weights")
+if not isinstance(saved, dict) or any(type(w) is not int or not 1 <= w <= 10000 for w in saved.values()):
+    sys.exit("invalid saved CPU weights")
+
+baseline = {cid: saved.get(cid, weight) for cid, weight in live.items()}
+if baseline != saved and (lanes or saved):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(baseline_path), delete=False) as tmp:
+        try:
+            json.dump(baseline, tmp)
+            tmp.flush()
+            os.replace(tmp.name, baseline_path)
+        finally:
+            if os.path.exists(tmp.name):
+                os.unlink(tmp.name)
 
 if not lanes:
-    # Reproduce the launch policy even if the live total changed during a recycle or write.
-    # runc's cgroup v2 conversion maps the default 512 shares to weight 59.
-    shares = int(build_shares)
-    if shares == 0:
-        baseline = 100
-    elif shares <= 2:
-        baseline = 1
-    elif shares >= 262144:
-        baseline = 10000
-    else:
-        log = math.log2(shares)
-        baseline = math.ceil(10 ** ((log * log + 125 * log) / 612 - 7 / 34))
-    print(*([baseline] * len(instances)))
+    print(*(baseline[cid] for cid in container_ids))
     sys.exit(0)
 
-remaining = int(total_weight)
+remaining = sum(baseline.values())
 units = [max(1, lanes.get(name, 0)) for name in instances]
 weights = [0] * len(units)
 pending = list(range(len(units)))
@@ -422,30 +436,29 @@ mht_apply_cpu_weight() {
 # one then ages out (previous_updated_at_s is the write interval the reader judges staleness by).
 # applied_weights lists the daemon targets confirmed live by this tick.
 mht_record_cpu_weights() {
-  local container="$1" id="$2" state="$3" primary registry serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}"
+  local container="$1" id="$2" state="$3" primary serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}"
   case "${container}" in "${serve}") return 0 ;; remudero-*daemon) : ;; *) return 0 ;; esac
   mht_fleet_list || return 1
-  registry="${RMD_INSTANCE_REGISTRY-${RMD_RESOURCE_POLICY_REGISTRY:-${MHT_SELF_DIR}/../.remudero/daemon-instances.yaml}}"
   # Every watchdog uses the primary allocation and serializes the fleet update with its peers.
   if ! primary="$(RMD_MEMORY_HIGH_TUNED_DIR="" resource_policy_instance_state_dir "${serve}")"; then
     primary=""
     [ "${container}" != remudero-daemon ] || primary="${state}"
   fi
   if [ -z "${primary}" ] || ! command -v python3 >/dev/null || ! command -v flock >/dev/null; then
-    mht_cpu_snapshot "${container}" "${id}" "${state}" "" "${registry}"
+    mht_cpu_snapshot "${container}" "${id}" "${state}" ""
   else
     (
       flock -x 9 || exit 1
-      mht_cpu_snapshot "${container}" "${id}" "${state}" "${primary}" "${registry}"
+      mht_cpu_snapshot "${container}" "${id}" "${state}" "${primary}"
     ) 9>>"${primary}/cpu-weights.lock"
   fi
 }
 
 mht_cpu_snapshot() {
-  local container="$1" id="$2" state="$3" primary="$4" registry="$5" file="${3}/cpu-weights.json"
+  local container="$1" id="$2" state="$3" primary="$4" file="${3}/cpu-weights.json"
   local name oid extra ocg w seen=0 now prev tmp i j k targets weights="" applied=""
   local serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}"
-  local names=() paths=() live=() daemons=() instances=() target=()
+  local names=() paths=() live=() daemons=() fleet=() target=()
   while read -r name oid extra; do
     case "${name}" in remudero-*daemon|"${serve}") : ;; *) continue ;; esac
     if [ "${#oid}" -ne 64 ] || [[ "${oid}" = *[!0-9a-f]* || "${name}" = *[!a-zA-Z0-9_.-]* ]] || [ -n "${extra}" ]; then return 1; fi
@@ -458,18 +471,14 @@ mht_cpu_snapshot() {
     case "${w}" in ''|0*|*[!0-9]*) return 1 ;; esac
     if [ "${name}" != "${serve}" ]; then
       daemons+=("${#names[@]}")
-      instances+=("$(mht_cpu_instance "${name}" "${registry}")")
+      fleet+=("$(mht_cpu_instance "${name}")" "${oid}" "${w}")
     fi
     names+=("${name}") paths+=("${ocg}") live+=("${w}")
   done <<< "${MHT_FLEET_PS}"
   [ "${seen}" -eq 1 ] || return 1
   if [ -n "${primary}" ]; then
     local decreases=() increases=() attempted=()
-    local daemon_weight_total=0
-    for i in "${daemons[@]}"; do
-      daemon_weight_total=$((daemon_weight_total + live[i]))
-    done
-    targets="$(mht_cpu_targets "${primary}/ledger.ndjson" "${daemon_weight_total}" "${RMD_BUILD_CPU_SHARES}" "${instances[@]}")" || return 1
+    targets="$(mht_cpu_targets "${primary}/ledger.ndjson" "${primary}/cpu-weights-baseline.json" "${fleet[@]}")" || return 1
     read -ra target <<< "${targets}"
     [ "${#target[@]}" -eq "${#daemons[@]}" ] || return 1
     for j in "${!daemons[@]}"; do

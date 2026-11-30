@@ -19,7 +19,7 @@ const PROPORTIONAL = { [CORE]: 101, [CONSOLE]: 17, [SERVE]: 303 };
 const RECYCLED_EQUAL = { [CORE]: 303, [CONSOLE]: 303, [SERVE]: 303 };
 const RECYCLED_PROPORTIONAL = { [CORE]: 519, [CONSOLE]: 87, [SERVE]: 303 };
 
-function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemonWeight = 59, buildShares = 512) {
+function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemonWeight = 59) {
   const { dir } = ownedFixtureDir(t, "flow-cpu-weights");
   const bin = join(dir, "bin");
   const cg = join(dir, "cg");
@@ -33,19 +33,29 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     { name: CONSOLE, id: "b".repeat(64), weight: daemonWeight },
     { name: SERVE, id: "c".repeat(64), weight: EQUAL[SERVE] },
   ];
-  const scopes = Object.fromEntries(fleet.map(({ name, id }) => [name,
-    driver === "systemd" ? join(cg, "system.slice", `docker-${id}.scope`) : join(cg, "docker", id),
-  ]));
-  for (const { name, weight } of fleet) {
-    const scope = scopes[name]!;
+  const scopes: Record<string, string> = {};
+  function startContainer({ name, id, weight }: (typeof fleet)[number]) {
+    const scope = driver === "systemd" ? join(cg, "system.slice", `docker-${id}.scope`) : join(cg, "docker", id);
+    scopes[name] = scope;
     mkdirSync(scope, { recursive: true });
     writeFileSync(join(scope, "memory.high"), "2147483648\n");
     writeFileSync(join(scope, "cpu.weight"), `${weight}\n`);
   }
+  for (const container of fleet) startContainer(container);
   const fake = (name: string, body: string) => writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
-  const inspect = fleet.map(({ name, id }) => `${name}) echo '${id}' ;;`).join(" ");
-  const ps = fleet.map(({ name, id }) => `'${name} ${id}'`).join(" ");
-  fake("docker", `case "$1" in inspect) case "$4" in ${inspect} *) exit 1 ;; esac ;; ps) printf '%s\\n' ${ps} ;; *) exit 1 ;; esac`);
+  function updateDocker() {
+    const inspect = fleet.map(({ name, id }) => `${name}) echo '${id}' ;;`).join(" ");
+    const ps = fleet.map(({ name, id }) => `'${name} ${id}'`).join(" ");
+    fake("docker", `case "$1" in inspect) case "$4" in ${inspect} *) exit 1 ;; esac ;; ps) printf '%s\\n' ${ps} ;; *) exit 1 ;; esac`);
+  }
+  updateDocker();
+  function recycleConsole(weight: number) {
+    const console = fleet.find(({ name }) => name === CONSOLE)!;
+    console.id = "d".repeat(64);
+    console.weight = weight;
+    startContainer(console);
+    updateDocker();
+  }
   fake("systemctl", [
     '[ "$1" = set-property ] && [ "$2" = --runtime ] || exit 1',
     `if [ -f '${refuseIncrease}' ] && [ "$4" = CPUWeight=101 ]; then exit 0; fi`,
@@ -87,11 +97,6 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   function weights() {
     return Object.fromEntries(fleet.map(({ name }) => [name, Number(readFileSync(join(scopes[name]!, "cpu.weight"), "utf8"))]));
   }
-  function seedUnequalWeights() {
-    for (const name of [CORE, CONSOLE] as const) {
-      writeFileSync(join(scopes[name]!, "cpu.weight"), `${PROPORTIONAL[name]}\n`);
-    }
-  }
   function tick(container: keyof typeof roots = CORE) {
     const root = roots[container];
     execFileSync("bash", [TUNER, "--container", container, "--state-dir", root], {
@@ -99,7 +104,6 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
       env: {
         PATH: `${bin}:${process.env.PATH}`,
         RMD_CGROUP_ROOT: cg,
-        RMD_BUILD_CPU_SHARES: String(buildShares),
         RMD_RESOURCE_POLICY_REGISTRY: registry,
         RMD_MEMORY_HIGH_SUDO: "env",
         RMD_MEMINFO_PATH: join(dir, "absent-meminfo"),
@@ -112,7 +116,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
       applied_weights: Record<string, number>;
     };
   }
-  return { allocation, ledger, refuseIncrease, seedUnequalWeights, tick, weights };
+  return { allocation, ledger, refuseIncrease, recycleConsole, tick, weights };
 }
 
 test("W1-T15013 criterion 1: six lanes get six times the weight of one, rounded within the daemon budget", async (t) => {
@@ -147,7 +151,6 @@ test("W1-T15013 criterion 2: absent, stale or shadow allocations heal both daemo
     h.tick();
     assert.deepEqual(h.weights(), PROPORTIONAL);
   };
-  h.seedUnequalWeights();
   assertEqual();
   await enforce();
   await h.allocation("shadow");
@@ -167,8 +170,9 @@ test("the allocation writer's measured daemon cycle extends freshness beyond its
     "a five-minute-old allocation remains fresh when the writer's measured cycle is three minutes");
 });
 
-test("fresh allocations preserve the live budget and fallback restores the configured launch weight", async (t) => {
+test("fresh allocations keep the launch budget and shadow restores the actual kernel weights", async (t) => {
   const h = host(t, "systemd", 303);
+  assert.deepEqual(h.tick().weights, RECYCLED_EQUAL);
   await h.allocation("enforce");
   const proportional = h.tick();
   assert.deepEqual(h.weights(), RECYCLED_PROPORTIONAL);
@@ -176,12 +180,24 @@ test("fresh allocations preserve the live budget and fallback restores the confi
   assert.deepEqual(proportional.weights, RECYCLED_PROPORTIONAL);
 
   await h.allocation("shadow");
-  assert.deepEqual(h.tick().weights, EQUAL);
-  assert.deepEqual(h.weights(), EQUAL);
+  assert.deepEqual(h.tick().weights, RECYCLED_EQUAL);
+  assert.deepEqual(h.weights(), RECYCLED_EQUAL);
+});
 
-  const customized = host(t, "systemd", 59, 4096);
-  assert.deepEqual(customized.tick().weights, RECYCLED_EQUAL);
-  assert.deepEqual(customized.weights(), RECYCLED_EQUAL);
+test("a replacement cgroup contributes its own launch weight while its peer stays apportioned", async (t) => {
+  const h = host(t);
+  await h.allocation("enforce");
+  assert.deepEqual(h.tick().weights, PROPORTIONAL);
+
+  h.recycleConsole(303);
+  const { weights } = h.tick(CONSOLE);
+  assert.equal(weights[CORE]! + weights[CONSOLE]!, 59 + 303);
+  assert.ok(weights[CORE]! > weights[CONSOLE]!);
+  assert.equal(weights[SERVE], EQUAL[SERVE]);
+
+  rmSync(h.ledger);
+  assert.deepEqual(h.tick().weights, { ...EQUAL, [CONSOLE]: 303 });
+  assert.deepEqual(h.weights(), { ...EQUAL, [CONSOLE]: 303 });
 });
 
 test("a failed CPU weight readback restores the weight already given back and leaves the record alone", async (t) => {
