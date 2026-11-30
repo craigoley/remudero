@@ -14,6 +14,7 @@ const GREP_PROOF_DIALECT_RULES: readonly string[] = [
   "  The latter counts exact physical lines in a tracked text file. Use `b` for a blank line and count zero to prove absence.",
   "  A long line can use `h<SHA-256 of the UTF-8 line>` instead of its literal encoding. `file state: blob <Git object ID> in <path>` checks a tracked blob without reading its contents.",
   "  Append ` and grep: <pattern> in <same-path>` to a tracked-file check to require both checks in one criterion.",
+  "  For a path with spaces or other punctuation, use `encoded:<base64url UTF-8 path>` as the path token.",
 ];
 
 /**

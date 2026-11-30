@@ -87,6 +87,10 @@ test("tracked-file proofs compare exact committed lines and literal paths", asyn
     "file state: line-count 0 bCg in code.txt",
     "file state: line-count 0 bYR in code.txt",
     "file state: line-count 0 b in code.txt and grep: marker in other.txt",
+    "file state: absent in code.txt and grep: marker in code.txt",
+    "file state: absent in encoded:YR",
+    `file state: absent in encoded:${Buffer.from("../outside.txt").toString("base64url")}`,
+    `file state: absent in encoded:${Buffer.from("C:/outside.txt").toString("base64url")}`,
   ]) {
     assert.equal(parseWhitelistedProof(invalid), null, invalid);
   }

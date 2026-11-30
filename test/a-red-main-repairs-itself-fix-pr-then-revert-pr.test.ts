@@ -12,11 +12,11 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
-import { parseAcceptanceBlock } from "#src/lib/review.js";
+import { parseAcceptanceBlock, parseWhitelistedProof } from "#src/lib/review.js";
 import type { AsyncIssueGateway } from "../src/lib/escalate.js";
 import type { Config } from "../src/lib/config.js";
 import {
@@ -466,6 +466,25 @@ test("W1-T15040 criterion 2: restoring a duplicate keeps the executable grep and
   }
 });
 
+test("W1-T15040 criterion 1: paths with spaces can prove a removed line or file", async (t) => {
+  const path = "build scripts/check.sh";
+  for (const addition of ["line", "file"] as const) {
+    await t.test(addition, async () => {
+      const git = gitFixture({ addition, path });
+      try {
+        assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+        const proof = parseAcceptanceBlock(git.prs[0]!.body!)[0]?.proof;
+        assert.match(proof ?? "", / in encoded:[A-Za-z0-9_-]+$/);
+        const check = parseWhitelistedProof(proof!)?.fileState;
+        assert.equal(check?.path, path);
+        assert.equal(check?.kind, addition === "line" ? "line-count" : "absent");
+      } finally {
+        git.cleanup();
+      }
+    });
+  }
+});
+
 test("W1-T15040 criterion 2: the opened revert keeps the surviving suite and replaces the stale suite with an anchor", async () => {
   const git = gitFixture();
   try {
@@ -742,7 +761,7 @@ function revertRequest(offendingSha: string): MainRepairRevertRequest {
 }
 
 /** A real origin + clone: a green commit, the offending merge, and (for a conflict) a later edit. */
-function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file" | "line" | "blank-line" | "long-line" | "large-file-line"; duplicate?: boolean } = {}) {
+function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file" | "line" | "blank-line" | "long-line" | "large-file-line"; duplicate?: boolean; path?: string } = {}) {
   const root = tmpRoot();
   const originFixture = gitRepo({ bare: true, kind: "t6403-origin" });
   const origin = originFixture.dir;
@@ -762,12 +781,14 @@ function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file"
   run(repoDir, "remote", "add", "origin", origin);
   const marker = "recorded 33/53\n";
   const clean = opts.addition === "large-file-line" ? marker.repeat(320_000) : marker.repeat(opts.duplicate ? 2 : 1);
-  writeFileSync(join(repoDir, "census.txt"), clean);
+  const censusFile = join(repoDir, opts.addition === "line" ? opts.path ?? "census.txt" : "census.txt");
+  if (opts.path) mkdirSync(dirname(join(repoDir, opts.path)), { recursive: true });
+  writeFileSync(censusFile, clean);
   run(repoDir, "add", ".");
   run(repoDir, "commit", "--quiet", "-m", "green");
   if (opts.addition === "file" || opts.addition === "empty-file") {
-    writeFileSync(join(repoDir, "added.txt"), opts.addition === "file" ? "introduced by #10092\n" : "");
-  } else if (opts.addition === "line") writeFileSync(join(repoDir, "census.txt"), "recorded 33/53\nintroduced by #10092\n");
+    writeFileSync(join(repoDir, opts.path ?? "added.txt"), opts.addition === "file" ? "introduced by #10092\n" : "");
+  } else if (opts.addition === "line") writeFileSync(censusFile, "recorded 33/53\nintroduced by #10092\n");
   else if (opts.addition === "blank-line") writeFileSync(join(repoDir, "census.txt"), `${clean}\n`);
   else if (opts.addition === "long-line") writeFileSync(join(repoDir, "census.txt"), `${clean}${"x".repeat(4097)}\n`);
   else if (opts.addition === "large-file-line") writeFileSync(join(repoDir, "census.txt"), `${clean}extra line in a large file\n`);

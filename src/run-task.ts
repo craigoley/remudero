@@ -42773,10 +42773,11 @@ export async function openMainRepairRevertPr(
       ? repairProofGrader(worktreePath)
       : repairProofGraderFor(worktreePath, isSelf ? worktreePath : repoRoot);
     const revertDiff = diffSinceMergeBase(worktreePath);
-    const changedPaths = new Set(Array.from((revertDiff ?? "").matchAll(/^\+\+\+ b\/(\S+)\r?$/gm), (match) => match[1]));
+    const treeChecks = await readRevertTreeChecks(worktreePath);
+    const changedPaths = new Set(treeChecks.filter((check) => check.kind === "blob").map((check) => check.path));
+    for (const match of (revertDiff ?? "").matchAll(/^\+\+\+ b\/(\S+)\r?$/gm)) changedPaths.add(match[1]);
     const trackedTexts = new Map<string, string | undefined>();
     for (const path of changedPaths) trackedTexts.set(path, await readRevertProofText(worktreePath, path));
-    const treeChecks = await readRevertTreeChecks(worktreePath);
     const evidence = { testFiles, revertDiff, readFile: (path: string) => trackedTexts.get(path), treeChecks };
     const { criteria, stale } = await selectRevertProofs(revertProofGroups(request, evidence), grade);
     const staleProofEvidence = stale.length > 0 ? { stale_proofs: stale } : {};

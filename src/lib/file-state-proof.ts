@@ -10,11 +10,22 @@ export type FileStateCheck =
 export const FILE_STATE_DIALECT = /^file state:\s*(.*)$/i;
 const LINE_COUNT = /^line-count (0|[1-9]\d*) (b[A-Za-z0-9_-]{0,5462}|h[a-f0-9]{64})$/;
 const BLOB = /^blob ([a-f0-9]{40}|[a-f0-9]{64})$/;
+const PLAIN_PATH = /^[\w.@+/-]+$/;
+const ENCODED_PATH = /^encoded:([A-Za-z0-9_-]+)$/;
 const GIT_OPTIONS = { env: { GIT_LITERAL_PATHSPECS: "1" }, maxBuffer: 4 * 1024 * 1024, timeout: 5_000 };
 
+export function decodeFileStatePath(token: string): string | undefined {
+  if (PLAIN_PATH.test(token)) return token;
+  const match = ENCODED_PATH.exec(token);
+  if (!match) return;
+  const path = Buffer.from(match[1], "base64url").toString("utf8");
+  return Buffer.from(path, "utf8").toString("base64url") === match[1] ? path : undefined;
+}
+
 export function parseFileStateCheck(pattern: string, path: string): FileStateCheck | undefined {
+  if (/[\0\uFFFD\\]/.test(path) || /^[a-z]:/i.test(path)) return;
   const components = path.split("/");
-  if (components.some((part) => !/^[\w.@+-]+$/.test(part) || [".", "..", ".git"].includes(part.toLowerCase()))) return;
+  if (components.some((part) => part === "" || [".", "..", ".git"].includes(part.toLowerCase()))) return;
   if (pattern === "absent") return { kind: "absent", path };
   const blob = BLOB.exec(pattern);
   if (blob) return { kind: "blob", path, oid: blob[1] };
@@ -43,7 +54,9 @@ export function fileStateProofText(check: FileStateCheck): string | undefined {
       break;
     }
   }
-  return parseFileStateCheck(pattern, check.path) ? `file state: ${pattern} in ${check.path}` : undefined;
+  if (!parseFileStateCheck(pattern, check.path)) return;
+  const pathToken = PLAIN_PATH.test(check.path) ? check.path : `encoded:${Buffer.from(check.path, "utf8").toString("base64url")}`;
+  return `file state: ${pattern} in ${pathToken}`;
 }
 
 function fileStateTreeArgs(path: string): string[] {

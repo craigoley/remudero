@@ -26,7 +26,7 @@ import { defaultIsPidAlive } from "./drain-lock.js";
 import { sameHost } from "./host-identity.js";
 import { isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { observeProofFileInside, type ProofFileObservation } from "./proof-file-read.js";
-import { executeFileStateCheckAsync, FILE_STATE_DIALECT, parseFileStateCheck, type FileStateCheck } from "./file-state-proof.js";
+import { decodeFileStatePath, executeFileStateCheckAsync, FILE_STATE_DIALECT, parseFileStateCheck, type FileStateCheck } from "./file-state-proof.js";
 import { appendLedger } from "./ledger.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { combinedStatusRestArgs, prStateFromRest, singlePrRestArgs, type GhApiFetcher, type RestPullRow } from "./open-prs-rest.js";
@@ -1184,7 +1184,7 @@ export function detectTestTheater(diff: string): boolean {
 
 /** A proof shape the floor is willing to mechanically execute. */
 export interface WhitelistedProof {
-  kind: "test" | "grep";
+  kind: "test" | "grep" | "file-state";
   fileState?: FileStateCheck;
   requiredGrep?: WhitelistedProof;
   /** argv[0] — passed to execFile, never a shell. */
@@ -2076,13 +2076,15 @@ export function parseWhitelistedProof(proof: string, target?: SuiteRegistryTarge
     const body = dialectFileState[1];
     const match = /^(.*?)\s+in\s+(\S+)(?: and grep: (.+))?$/.exec(body);
     if (!match) return null;
-    const check = parseFileStateCheck(match[1], match[2]);
+    const path = decodeFileStatePath(match[2]);
+    if (path === undefined) return null;
+    const check = parseFileStateCheck(match[1], path);
     if (!check) return null;
-    const proof: WhitelistedProof = { kind: "grep", command: "file state", args: [body], label: body, fileState: check };
+    const proof: WhitelistedProof = { kind: "file-state", command: "file state", args: [body, check.path], label: body, fileState: check };
     if (match[3] === undefined) return proof;
     const requiredGrep = parseDialectGrep(match[3]);
-    if (!requiredGrep || dialectGrepTargetPath(requiredGrep) !== check.path) return null;
-    return { ...proof, requiredGrep };
+    if (check.kind === "absent" || !requiredGrep || dialectGrepTargetPath(requiredGrep) !== check.path) return null;
+    return { ...proof, kind: "grep", requiredGrep };
   }
   // `demonstration:` is never executable by construction (W1-T277) — it names an operator action, not an artifact this
   // process can observe. Refuse rather than falling through to a legacy shape; task-linter.ts decides whether that null

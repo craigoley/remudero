@@ -223,7 +223,7 @@ function* removedDiffCriteria(diff: string | undefined, readFile: DiffAnchorFile
       const proof = fileStateProofText({ kind: "absent", path: diffPath });
       if (proof) yield { claim: `the revert removes ${diffPath}`, proof };
     } else if (!inHunk && raw.startsWith("+++ b/")) {
-      path = raw.slice(6);
+      path = raw.slice(6).replace(/\t$/, "");
     } else if (raw.startsWith("@@ ")) {
       inHunk = true;
     } else if (inHunk && path && raw.startsWith("-")) {
@@ -265,7 +265,7 @@ export function* revertProofGroups(
   }
   for (const check of evidence.treeChecks ?? []) {
     const proof = fileStateProofText(check);
-    if (proof) yield { kind: "diff-removal", criteria: [{ claim: `reverting ${sha} changes the tracked state of ${check.path}`, proof }] };
+    if (proof) yield { kind: "diff-removal", criteria: [{ claim: `reverting ${sha} changes the tracked state of ${JSON.stringify(check.path)}`, proof }] };
   }
 }
 
