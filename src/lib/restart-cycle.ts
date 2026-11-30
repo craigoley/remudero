@@ -23,6 +23,8 @@ export interface RestartCycleRow {
   verdicts_posted: number;
   verdict_gap_ms: number | null;
   review_wait_ms: number | null;
+  /** W1-T15410: the first read of the merged advance to the boot that loaded it; 0 when no advance was read waiting. */
+  load_wait_ms: number | null;
   waiting_cost_ms: number | null;
   restart_cost_ms: number | null;
   missing_parts: string[];
@@ -102,6 +104,10 @@ export function restartCycleRow(rows: readonly Row[], startAtMs: number): Restar
     waits.set(key, verdict ? verdict.ms - stopped.ms : null);
   }
   const waitMs = sum([...waits.values()]);
+  // W1-T15410: a merged change the daemon loads waits from its first stale reading until the successor boots on it, and
+  // that wait is a cost whether or not it stopped a review. The first reading is at or after the merge, so this is the
+  // part of the merge-to-load wait the ledger measured. No advance read as waiting is no wait.
+  const loadWaitMs = materialMs === undefined ? 0 : materialMs <= startAtMs ? startAtMs - materialMs : null;
   const drain = before.findLast(r => r.row.step === "daemon.freshness_drain.completed" && r.ms <= exit.ms);
   const inventory = Array.isArray(drain?.row.waited_on) ? drain.row.waited_on.filter((item): item is Record<string, unknown> =>
     item !== null && typeof item === "object") : undefined;
@@ -160,7 +166,7 @@ export function restartCycleRow(rows: readonly Row[], startAtMs: number): Restar
     yield_to_first_tick_ms: firstTick ? firstTick.ms - yielded.ms : null } : { handed_off: false };
   const missing: string[] = [];
   for (const [name, value] of Object.entries({ first_material_change_at: materialMs, decided_at: decision?.ms,
-    first_verdict_at: first?.ms, refused_review_ms: refusedMs, review_wait_ms: waitMs, gave_up_age_ms: gaveUpMs, verdict_gap_ms: gapMs })) {
+    first_verdict_at: first?.ms, refused_review_ms: refusedMs, review_wait_ms: waitMs, load_wait_ms: loadWaitMs, gave_up_age_ms: gaveUpMs, verdict_gap_ms: gapMs })) {
     if (value === null || value === undefined) missing.push(name);
   }
   return {
@@ -174,6 +180,6 @@ export function restartCycleRow(rows: readonly Row[], startAtMs: number): Restar
       (r.row.reason === "restart latched" || r.row.reason === "restart decided")).length,
     gave_up: { reviews, fix_rounds: fixes }, gave_up_age_ms: gaveUpMs,
     verdicts_posted: window.filter(r => r.row.step === "review.posted").length, verdict_gap_ms: gapMs, review_wait_ms: waitMs,
-    waiting_cost_ms: sum([refusedMs, waitMs]), restart_cost_ms: sum([gapMs, gaveUpMs]), missing_parts: missing, ...handoff,
+    load_wait_ms: loadWaitMs, waiting_cost_ms: sum([refusedMs, waitMs, loadWaitMs]), restart_cost_ms: sum([gapMs, gaveUpMs]), missing_parts: missing, ...handoff,
   };
 }

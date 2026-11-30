@@ -163,7 +163,7 @@ test("W1-T12229 criterion 4: verdict count and gap end at the first verdict", ()
 test("W1-T12229 criterion 5: costs sum known parts and name unavailable parts as null", () => {
   const r = cycle();
   assert.equal(r.review_wait_ms, 380 + 400);
-  assert.equal(r.waiting_cost_ms, 810);
+  assert.equal(r.waiting_cost_ms, 810 + 300, "W1-T15410: plus the 300 ms from the first stale reading to the boot");
   assert.equal(r.restart_cost_ms, 460);
   assert.deepEqual(r.missing_parts, []);
   const missing = cycle(fixture().filter(r => r.step !== "review.reviewer" && r.step !== "daemon.freshness_drain.completed" &&
@@ -353,7 +353,7 @@ test("missing pull request identity and reviewer duration leave waiting cost unk
 test("a stale skip naming a pull request by URL joins its next verdict", () => {
   const rows = fixture().map(r => r.step === "review.skipped_stale_reviewer_code" ? { ...r, pr: "https://github.com/o/r/pull/1" } : r);
   assert.equal(cycle(rows).review_wait_ms, 780);
-  assert.equal(cycle(rows).waiting_cost_ms, 810);
+  assert.equal(cycle(rows).waiting_cost_ms, 810 + 300);
 });
 
 test("the exit marker names the final target when main advances after the decision", () => {
