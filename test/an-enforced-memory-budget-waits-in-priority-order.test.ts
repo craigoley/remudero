@@ -1528,8 +1528,9 @@ test("W1-T10208: validation estimates require complete compatible private-store 
     assert.deepEqual(read(), expected, "actual writer, directory listing, tail reader and parser see the complete private corpus");
     memoryLearning.resetLearnedEstimateCacheForTests();
     const legacy = memoryLearning.classEstimate("test", store), typical = memoryLearning.classTypical("test", store);
-    assert.deepEqual(legacy, { estimateMib: 900, samples: 30 });
-    assert.deepEqual(typical, legacy);
+    // W1-T15428: test learns concurrent-first, so legacy-only peaks are labelled as the fallback they are.
+    assert.deepEqual(legacy, { estimateMib: 900, samples: 30, basis: "legacy-hwm-fallback" });
+    assert.deepEqual(typical, { estimateMib: 900, samples: 30 });
     writeFileSync(path, "{malformed-json\n", { flag: "a" });
     unavailable("estimate-population-incomplete");
     memoryLearning.resetLearnedEstimateCacheForTests();
@@ -1557,8 +1558,10 @@ test("W1-T10208: validation estimates require complete compatible private-store 
       { ...store, measurementBasis: "concurrent-rss", legacyPeakMib: 900 }), true);
     assert.deepEqual(read(), expected, "paired concurrent RSS uses its 900 MiB legacy metric, not its 90 MiB RSS");
     memoryLearning.resetLearnedEstimateCacheForTests();
-    assert.deepEqual(memoryLearning.classEstimate("test", store), legacy);
-    assert.deepEqual(memoryLearning.classTypical("test", store), typical);
+    // W1-T15428 (operator 2026-11-30 15:49Z): the admission estimate learns test from concurrent RSS first, as for fix;
+    // only the validation estimate above keeps the paired legacy metric.
+    assert.deepEqual(memoryLearning.classEstimate("test", store), { estimateMib: 90, samples: 30, basis: "concurrent-rss" });
+    assert.deepEqual(memoryLearning.classTypical("test", store), { estimateMib: 90, samples: 30 });
     unavailable("estimate-reader-unavailable", { ...store, location: () => { throw new Error("private-location-unavailable"); } });
   } finally {
     memoryLearning.resetLearnedEstimateCacheForTests();

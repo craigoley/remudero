@@ -1,11 +1,22 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { Config } from "#src/lib/config.js";
+import { readPriorRefusal } from "#src/lib/dispatch-repair.js";
+import { taskContractRevision } from "#src/lib/escalate.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import { loadPlanFromYaml } from "#src/lib/plan.js";
+import { buildSweepEffects } from "#src/lib/sweep.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import {
+  newPathScopeRefusalCandidates,
   noPrVerdictRowsFromLedger,
   REFUSAL_AMENDMENT_STEP,
   extractRefusal,
   refusalExcerptFromFixReport,
-} from "../src/lib/refusal-amendment.js";
+} from "#src/lib/refusal-amendment.js";
 import { renderFixPrompt } from "../src/lib/prompt-render.js";
 
 const NOW = Date.parse("2026-10-16T02:00:00.000Z");
@@ -76,4 +87,61 @@ test("W1-T9792: the fix footer asks for the categorized refusal block on an unme
   assert.match(prompt, /cannot be met as written/);
   assert.match(prompt, /REFUSED:/);
   assert.match(prompt, /proof-unexecutable-at-head/);
+});
+
+
+test("a waiting new-path refusal records the shared landing URL and requires a current, writable hold", async (t) => {
+  const root = ownedFixtureDir(t, "new-path-landing").dir;
+  const state = join(root, "state");
+  const taskId = "W1-T14819";
+  const shard = `plan/tasks.d/${taskId}-fixture.yaml`;
+  const yaml = `- id: ${taskId}\n  title: scope fixture\n  repo: remudero\n  type: implement\n  verify: auto\n  risk: medium\n  depends_on: []\n  status: queued\n  attempts: 0\n`;
+  const plan = loadPlanFromYaml(yaml, shard);
+  const revision = taskContractRevision(plan.byId.get(taskId)!);
+  const checkout = gitRepo({ scope: t });
+  const origin = gitRepo({ scope: t, bare: true });
+  checkout.git("config", "user.name", "Scope fixture");
+  checkout.git("config", "user.email", "scope-fixture@example.invalid");
+  mkdirSync(join(checkout.dir, "plan", "tasks.d"), { recursive: true });
+  writeFileSync(join(checkout.dir, shard), yaml);
+  checkout.git("add", shard);
+  checkout.git("commit", "-qm", "seed the plan");
+  checkout.addRemote("origin", origin.dir);
+  checkout.git("push", "-qu", "origin", "main");
+  const landingUrl = "https://github.com/acme/remudero/pull/11";
+  let landingOpen = true;
+  const { draftRefusalAmendments } = buildSweepEffects({
+    owner: "acme", repo: "remudero", repoRoot: checkout.dir,
+    config: { root, claudeBin: "/bin/true" } as Config, plan,
+    ledgerPath: join(state, "ledger.ndjson"), runId: "scope-landing", log: () => {},
+    reloadPlanForFixImpl: () => plan, nowMsImpl: () => NOW,
+    planPrPreflightImpl: () => ({ ok: true, failures: [], unreadable: [] }),
+    ghJsonImpl: (args) => {
+      if (args[0] === "pr" && args[1] === "list" && landingOpen) {
+        return [{ url: "https://github.com/acme/remudero/pull/10" }];
+      }
+      if (args[0] === "pr" && args[1] === "create") return landingUrl;
+      return [];
+    },
+  });
+  const pending = { task_id: taskId, step: "fix.scope_amendment", outcome: "new-path-amendment-needed",
+    pr_number: 42, head_sha: HEAD, paths: ["src/new.ts"], contract_revision: revision };
+  const draft = (contractRevision = revision) => withLiveWritesAllowed(() => draftRefusalAmendments!(
+    newPathScopeRefusalCandidates([{ ...pending, contract_revision: contractRevision }], () => contractRevision),
+  ));
+  assert.deepEqual(await draft("b".repeat(64)), []);
+  assert.equal(readPriorRefusal(state, taskId), undefined);
+  mkdirSync(state, { recursive: true });
+  writeFileSync(join(state, "dispatch-repair"), "block the task hold directory");
+  const [failure] = await draft();
+  assert.equal(failure?.outcome, "error");
+  assert.match(failure?.error ?? "", /hold could not be recorded/);
+  unlinkSync(join(state, "dispatch-repair"));
+  const [waiting] = await draft();
+  assert.equal(waiting?.outcome, "waiting");
+  assert.equal(readPriorRefusal(state, taskId)?.escalated, true);
+  landingOpen = false;
+  const [landed] = await draft();
+  assert.equal(landed?.outcome, "drafted");
+  assert.equal(landed?.prUrl, landingUrl);
 });

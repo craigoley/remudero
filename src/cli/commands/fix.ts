@@ -49,7 +49,7 @@ import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
 import { observeAdmissionDisposition } from "../../lib/action-executor.js";
 import { fixLaneBenchmarkWork } from "../../lib/benchmark-run.js";
 import { captureCiRemedyComponent, recordCiRemedyExecution, upsertCiRemedyRoundComment, type CiRemedyExecution } from "../../lib/ci-remedy-execution.js";
-import { loadPlan, visibleCriteria, type AcceptanceCriterion, type Plan } from "../../lib/plan.js";
+import { loadPlan, loadPlanAtRefAsync, visibleCriteria, type AcceptanceCriterion, type Plan } from "../../lib/plan.js";
 import { loadMounts, mountsPath, type Mount } from "../../lib/mounts.js";
 import { codexCapabilityBelow, codexCapabilityForRequestedModel } from "../../lib/worker-provider.js";
 import { fixArmEvidence, fixRoutingWeights, readFixRoutingRows, type FixLearnedArms } from "../../lib/fix-routing-learner.js";
@@ -77,6 +77,7 @@ import { FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "../../lib/fi
 import { assertLiveWriteAllowed } from "../../lib/live-write-guard.js";
 import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
 import { extractRefusal, refusalExcerptForNeedsDesign, refusalExcerptFromFixReport } from "../../lib/refusal-amendment.js";
+import { activeNewPathScopeRefusal, newPathScopeRefusalPaths } from "../../lib/refusal-amendment.js";
 import type { CriterionRefusalClass } from "../../lib/review.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { reviewTaskIdFromBody } from "../../lib/report-commands.js";
@@ -2202,7 +2203,8 @@ async function routeFix(
         : pr.unmetCriteria.filter((c) => !c.met).map((c) => `review:${c.claim}`),
       ledger: [...(deps.ledgerLines?.() ?? [])], formerCeiling: policy.strikeCap,
       parkedReason: "fix-strike: another operator-requested repair after prior rounds" }, deps.readHostedProofResults);
-    const decision = await judgeFixProgress(input, judge);
+    // W1-T15386: a refused answer is asked again now, not deferred to the next pass.
+    const decision = await judgeFixProgress(input, judge, { reaskThenHold: true });
     log("fix.progress_judged", { pr_number: pr.prNumber, head_sha: pr.headSha, prior_strikes: pr.priorStrikes,
       site: "fix-strike", parked_reason: input.parkedReason, former_ceiling: input.formerCeiling, ...decision });
     if (decision.verdict === "unavailable") {
@@ -2698,7 +2700,19 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   // built by the next sweep, after a plan amendment, would ever see a different one). Threaded
   // into both the pre-strike probe's key and the false-block producer below, so the two can never
   // disagree about "current".
-  const currentContractRevision = taskContractRevision(opts.task);
+  let currentContractRevision = taskContractRevision(opts.task);
+  const readNewPathContractRevision = async (): Promise<string | undefined> => {
+    const git = (args: string[], input?: string) =>
+      hostWorktreeGitAsync(opts.worktreePath, args, { input, maxBuffer: 1 << 26 });
+    try {
+      const main = (await git(["rev-parse", "--verify", "refs/remotes/origin/main"])).trim();
+      const task = (await loadPlanAtRefAsync(opts.worktreePath, "plan/tasks.yaml", main, git)).byId.get(opts.taskId);
+      return task && taskContractRevision(task);
+    } catch (error) {
+      deps.log("fix.gate_read_error", { site: "rung.scope_refusal", read: "main_contract", error: String(error) });
+      return undefined;
+    }
+  };
   const currentSemanticRevision = taskSemanticRevision(opts.task);
   let progressReviewInputDigest = opts.progressReviewInputDigest;
   const admitFixTests = !(opts.task.files?.length && opts.task.files.every(isInPlanScope));
@@ -3166,6 +3180,17 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         for (const { name } of added) everRedCiCheckNames.add(name);
       }
     }
+    const holdLedgerRows = [...(deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(), ...roundRows];
+    const newPathHold = prNumber === undefined
+      ? undefined : activeNewPathScopeRefusal(holdLedgerRows, opts.taskId, prNumber, undefined);
+    if (newPathHold) {
+      const revision = await readNewPathContractRevision();
+      if (revision === undefined || revision === newPathHold.revision) {
+        const reason = "new paths need a successor task record";
+        deps.log("fix.stood_down", { site: "rung.scope_refusal", pr_number: prNumber, head_sha: currentPrHeadSha, reason });
+        return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
+      }
+    }
     // A wired judge rules every round itself (below); only the stand-in stops at the former bounds here.
     if (judgeIsStandIn && (strikes - needsDesignRefunds >= opts.strikeCap || retriggers >= retriggerCap || consecutiveMergeRefusalReasons.length >= 2)) {
       const bound = consecutiveMergeRefusalReasons.length >= 2
@@ -3226,7 +3251,6 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         : undefined;
     // W1-T12544: red CI can leave review at A after our conflict push to B. Trace the hold from
     // the current PR head, and compare the carried head to that same head when selecting its cause.
-    const holdLedgerRows = [...(deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(), ...roundRows];
     let holdRows: ReadonlyArray<Record<string, unknown>> = holdLedgerRows;
     // W1-T13712: the rotations come from the sweep's async reader, kept across rounds, never from a synchronous union read.
     const repairHistory = prNumber === undefined ? undefined : await readSweepRepairHistory(deps.ledgerPath);
@@ -3605,9 +3629,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           operatorAnswer: opts.constraint, formerCeiling: retriggers >= retriggerCap ? retriggerCap : opts.strikeCap,
           parkedReason: consecutiveMergeRefusalReasons.length > 0
             ? `Consecutive merge refusals:\n${consecutiveMergeRefusalReasons.join("\n")}` : progressRoundReason }, readHostedProofs);
+        // W1-T15386: a refused answer is asked again in this pass instead of handing the round off until the next one.
         const judged = await resolveFixProgress(input, persisted,
           { judge: progressJudge, firstRound: true, reviewInputDigest: progressReviewInputDigest,
-            contractRevision: currentContractRevision });
+            contractRevision: currentContractRevision, reaskThenHold: true });
         decision = judged.decision;
         deps.log(judged.receipt.step, { pr_number: prNumber, head_sha: review.headSha,
           site: retriggers >= retriggerCap ? "fix-retrigger" : "fix-strike",
@@ -4713,6 +4738,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           throw new Error(`the locally merged task contract does not admit the amendment paths: ${contract.divergence?.reason ?? JSON.stringify(contract.taskDeclaredFiles)}`);
         }
         opts.task = { ...opts.task, files: contract.taskDeclaredFiles, acceptance: contract.criteria };
+        currentContractRevision = taskContractRevision(opts.task);
       } catch (error) {
         let reason = `${String(error)}\n${String((error as { stdout?: unknown }).stdout ?? "")}\n${String((error as { stderr?: unknown }).stderr ?? "")}`;
         // W1-T10787: the conflict is read while the merge is still pending; an unreadable one is a named gap, never evidence.
@@ -4762,6 +4788,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             throw new Error(`the amended task contract on main does not admit the amendment paths: ${contract.divergence?.reason ?? JSON.stringify(declaredFiles)}`);
           }
           opts.task = { ...opts.task, files: declaredFiles, acceptance: contract.criteria };
+          currentContractRevision = taskContractRevision(opts.task);
           admitted = mainSha;
         } catch (proofError) {
           deps.log("fix.scope_amendment", { outcome: "conflict_repair_refused", reason: String(proofError), paths,
@@ -6136,6 +6163,18 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (amendment.kind !== "refused") {
         logFixDone(undefined, "scope_amendment_pending");
         return finish({ outcome: "stood_down", review, strikes, retriggers, reason: "awaiting scope amendment merge" });
+      }
+      const newPaths = newPathScopeRefusalPaths(opts.taskId, amendment, fixAction.paths);
+      if (prNumber !== undefined && newPaths.length > 0) {
+        const previouslyPresent = host.hostWorktreeGitResult(opts.worktreePath, ["ls-tree", "-z", priorHeadSha, "--", ...newPaths]);
+        if (previouslyPresent.status === 0 && previouslyPresent.stdout.length === 0) {
+          const reason = "new paths need a successor task record";
+          const revision = await readNewPathContractRevision() ?? currentContractRevision;
+          deps.log("fix.scope_amendment", { outcome: "new-path-amendment-needed", task_id: opts.taskId,
+            paths: newPaths, head_sha: priorHeadSha, pr_number: prNumber, contract_revision: revision });
+          finishScopeRound();
+          return finish({ outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason });
+        }
       }
       const repairedHead = await pushScopeRepair();
       if (renameRefusal) {
