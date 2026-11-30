@@ -1,9 +1,6 @@
 // W1-T15440: the remote review runner (the Mac agent account) judges with --record-only, ships the record, and posts it
 // with --post-record inside the container that holds the App key. Admission follows measured headroom, never a count.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -12,6 +9,7 @@ import {
   parseTimeUsage, readMacCapacity, checkoutGit, refreshReviewerCode, remoteReviewTick, reviewCandidates, reviewOnce, runCommand,
   type CheckoutGit, type CommandResult, type ReviewCandidate, type RunCommand,
 } from "#src/lib/remote-review-runner.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 const SHA = (c: string) => c.repeat(40);
 const READING = { cpus: 10, load1: 3, memTotalMib: 16384, memFreePct: 66, diskFreeMib: 24000 };
@@ -247,41 +245,31 @@ test("W1-T15440 the real command seam shells out, and a failure is an exit code,
 });
 
 test("W1-T15440 the real checkout git moves a clone to origin/main through the hardened leaf, and folds every failure to a result", async () => {
-  const root = mkdtempSync(join(tmpdir(), "rmd-remote-review-git-"));
+  const origin = gitRepo({ kind: "t15440-origin" });
+  const clone = gitRepo({ kind: "t15440-clone", cloneFrom: origin.dir });
   try {
-    // CI has no git identity: the fixture sets its own.
-    const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
-    const sh = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", ...args], { cwd, env, encoding: "utf8" }).trim();
-    const origin = join(root, "origin");
-    execFileSync("git", ["init", "-q", "-b", "main", origin], { env });
-    writeFileSync(join(origin, "package-lock.json"), "{}\n");
-    sh(origin, "add", "-A");
-    sh(origin, "commit", "-q", "-m", "one");
-    const clone = join(root, "clone");
-    execFileSync("git", ["clone", "-q", origin, clone], { env });
-    writeFileSync(join(origin, "a.txt"), "two\n");
-    sh(origin, "add", "-A");
-    sh(origin, "commit", "-q", "-m", "two");
-    const before = sh(clone, "rev-parse", "HEAD");
-    const after = sh(origin, "rev-parse", "HEAD");
+    origin.git("commit", "--quiet", "--allow-empty", "-m", "two");
+    const before = clone.git("rev-parse", "HEAD");
+    const after = origin.git("rev-parse", "HEAD");
     const rows: Array<Record<string, unknown>> = [];
     const spawned: string[] = [];
     const run: RunCommand = async (file) => { spawned.push(file); return ok(); };
     const log = (step: string, extra: Record<string, unknown> = {}) => { rows.push({ step, ...extra }); };
-    await refreshReviewerCode({ checkout: clone, run, log });
+    await refreshReviewerCode({ checkout: clone.dir, run, log });
     assert.deepEqual(rows.slice(), [{ step: "remote_review.reviewer_code", from: before, to: after, npm_ci: "skipped" }]);
-    assert.equal(sh(clone, "rev-parse", "HEAD"), after);
+    assert.equal(clone.git("rev-parse", "HEAD"), after);
     assert.deepEqual(spawned, [], "git never goes through the command port, and an unmoved lockfile skips npm ci");
     rows.length = 0;
-    await refreshReviewerCode({ checkout: clone, run, log });
+    await refreshReviewerCode({ checkout: clone.dir, run, log });
     assert.deepEqual(rows.slice(), [], "a checkout already at origin/main does nothing");
     // A git that runs and fails keeps its exit status; a tree the leaf refuses to pin is exit 1. Neither throws.
-    const failed = await checkoutGit(clone, ["rev-parse", "--verify", "-q", "no-such-ref"]);
+    const failed = await checkoutGit(clone.dir, ["rev-parse", "--verify", "-q", "no-such-ref"]);
     assert.ok(failed.code !== 0 && failed.stdout === "");
-    const refused = await checkoutGit(join(root, "not-a-repo"), ["rev-parse", "HEAD"]);
+    const refused = await checkoutGit(join(clone.dir, "not-a-repo"), ["rev-parse", "HEAD"]);
     assert.equal(refused.code, 1);
     assert.match(refused.stderr, /no \.git entry/);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    origin.cleanup();
+    clone.cleanup();
   }
 });
