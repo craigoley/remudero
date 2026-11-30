@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { closeDaemonCleanup, sreLanePageHandoff } from "#src/cli/commands/daemon.js";
+import { closeDaemonCleanup, restartExitHasSuccessor, sreLanePageHandoff } from "#src/cli/commands/daemon.js";
 import type { IssueGateway } from "#src/lib/escalate.js";
 import {
   escalateSreLaneUnresolved,
@@ -121,4 +121,18 @@ test("W1-T15431 a handed-off SRE lane clear closes no issue and writes no row", 
   await escalateSreLaneUnresolvedCleared({ stateRoot: info.stateRoot, instance: "core" }, f.ctx, sreLanePageHandoff().mayWrite);
   assert.equal(f.closed.length, 1, "the successor's clear closes the issue");
   assert.deepEqual(f.steps(), [SRE_LANE_UNRESOLVED_ESCALATED_STEP, SRE_LANE_UNRESOLVED_CLEARED_STEP]);
+});
+
+test("W1-T15431 a restart exit counts as followed only under the supervisor that restarts it", () => {
+  const supervised = { RMD_IDLE_STARVED_SUPERVISED: "1" };
+  assert.equal(restartExitHasSuccessor("stale", supervised), true);
+  assert.equal(restartExitHasSuccessor("heap_pressure", supervised), true);
+  // A foreground `rmd daemon` that exits 75 has no supervisor to start a successor: its page is waited on.
+  assert.equal(restartExitHasSuccessor("heap_pressure", {}), false);
+  assert.equal(restartExitHasSuccessor("stale", {}), false);
+  assert.equal(restartExitHasSuccessor("heap_pressure", { RMD_IDLE_STARVED_SUPERVISED: "0" }), false);
+  // A plain stop is never a restart, supervised or not.
+  for (const reason of ["stopped", "max_reached", "blocked", "error", "idle_starved", undefined]) {
+    assert.equal(restartExitHasSuccessor(reason, supervised), false, String(reason));
+  }
 });

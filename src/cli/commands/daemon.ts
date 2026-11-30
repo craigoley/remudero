@@ -3547,8 +3547,8 @@ export async function daemonCommand(
       },
       opts,
     );
-    // W1-T15431: a restart exit is followed by a successor whose own boot runs the SRE lane page.
-    if (summary.stopReason === "stale" || summary.stopReason === "heap_pressure") srePage.successorFollows();
+    // W1-T15431: a restart exit is followed by a successor whose own boot runs the SRE lane page, but only under a supervisor.
+    if (restartExitHasSuccessor(summary.stopReason)) srePage.successorFollows();
     writeSyncLine(1, "\n" + renderDaemonSummary(summary));
     // The pure stop-reason -> exit-code mapping lives in lib/daemon.ts
     // (`daemonExitCode`), unit-tested there with no process spawn (Rule 18):
@@ -3635,6 +3635,16 @@ export async function closeDaemonCleanup(
     // A timing row that cannot be written changes nothing: the lock is already released.
     console.error("daemon after-release reporting failed", { error: String(error) });
   }
+}
+
+/**
+ * W1-T15431: whether a restart exit (stale code or heap pressure, exit 75) is followed by a successor. Only the container
+ * supervisor (deploy/entrypoint-supervise.sh) restarts one, in-container or through docker's restart policy; it marks a
+ * `./bin/rmd daemon` it runs with RMD_IDLE_STARVED_SUPERVISED=1. A foreground `rmd daemon` exits 75 with nothing to
+ * follow it, so its page is waited on. Read from process.env: a spawn writes a child's environment.
+ */
+export function restartExitHasSuccessor(stopReason: string | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
+  return (stopReason === "stale" || stopReason === "heap_pressure") && env.RMD_IDLE_STARVED_SUPERVISED === "1";
 }
 
 /** W1-T14873 / W1-T15431: work an exit finishes after the drain lock is released. */
