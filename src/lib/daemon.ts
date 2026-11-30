@@ -10197,6 +10197,7 @@ export async function runDaemon(
     // A measured bound parks such a lane instead; a dispatch tick or a sibling's finish re-decides it.
     const parkedLanes: Array<{ lane: number; finished: Task; wake: (next: Promise<Task | undefined>) => void }> = [];
     const laneParkedFor = new Map<number, string>();
+    let opsPendingWakeScheduled = false;
     // One row per lane and reason, not per tick; the row for a closed API window names when the lane is asked again.
     const parkLane = (lane: number, finished: Task, reason: string, phaseAgeMs: number): Promise<Task | undefined> => {
       if (laneParkedFor.get(lane) !== reason) log("dispatch.lane_parked", { lane, finished_task: finished.id, reason, phase_age_ms: phaseAgeMs,
@@ -10204,6 +10205,16 @@ export async function runDaemon(
         waiting_on: [...inFlightTasks].map((t) => t.id) });
       sampleLaneChange();
       laneParkedFor.set(lane, reason);
+      if (reason === "source_pending" && !opsPendingWakeScheduled) {
+        opsPendingWakeScheduled = true;
+        void sleepUntilSweepWake(pollIntervalMs).then(() => {
+          opsPendingWakeScheduled = false;
+          wakeParkedLanes();
+        }, (error: unknown) => {
+          opsPendingWakeScheduled = false;
+          log("dispatch.lane_wake_failed", { reason: "source_pending", error: String((error as Error)?.message ?? error) });
+        });
+      }
       return new Promise<Task | undefined>((wake) => parkedLanes.push({ lane, finished, wake }));
     };
     const wakeParkedLanes = (): void => {
@@ -10452,7 +10463,6 @@ export async function runDaemon(
               return grow ? holdGrow(lane, reason) : parkLane(lane, finished!, reason, phaseAgeMs);
             }
           }
-          laneParkedFor.delete(lane);
           if (review) {
             if (next) stampBuildDemand();
             [reason, next] = [review.reason, undefined];
@@ -10469,10 +10479,18 @@ export async function runDaemon(
               ...(freshnessAction ? { freshness_action: freshnessAction } : {}),
             };
             if (grow) return holdGrow(lane, heldReason, heldFields);
+            // A source-pending wait is temporary: keep a finished lane available while a sibling runs,
+            // then re-run this selection on the next dispatch tick or sibling completion. Retiring it
+            // here loses the lane even after the source clears or the learned wait expires.
+            if (heldReason === "source_pending" && inFlightTasks.size > 0) {
+              return parkLane(lane, finished!, heldReason, phaseAgeMs);
+            }
+            laneParkedFor.delete(lane);
             log("dispatch.lane_refill_held", { lane, finished_task: finished!.id, reason: heldReason, ...heldFields });
             sampleLaneChange();
             return undefined;
           }
+          laneParkedFor.delete(lane);
           // A promised refill still crosses the pool's handoff before it actually starts. No
           // attempt/snapshot/overlap slot is committed here. Give concurrent decisions distinct keys.
           const candidate = { ...next };

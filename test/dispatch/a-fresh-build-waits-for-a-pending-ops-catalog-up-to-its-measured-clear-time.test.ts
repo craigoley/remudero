@@ -55,6 +55,7 @@ interface Scenario {
   advanceMs?: number;
   unmetDeps?: boolean;
   onStart?: (id: string) => Promise<void>;
+  onSleep?: (elapsedMs: number) => void;
   onLog?: (step: string) => void;
 }
 
@@ -83,7 +84,7 @@ async function dispatch(scenario: Scenario = {}) {
     readLedgerLines: () => [...(scenario.history ?? HISTORY), ...resume.map(checkpoint)],
     readRestartHistory: archived && (() => archived),
     checkStop: () => sleeps >= (scenario.idleTicks ?? 5) ? "fixture stop" : undefined,
-    sleep: async () => { sleeps++; elapsedMs += scenario.advanceMs ?? 500; },
+    sleep: async () => { sleeps++; elapsedMs += scenario.advanceMs ?? 500; scenario.onSleep?.(elapsedMs); },
     log: (step, fields = {}) => { rows.push({ step, fields }); scenario.onLog?.(step); },
     onStarvation: () => { starvationCalls++; },
     runOne: async id => {
@@ -159,11 +160,40 @@ test("a lane freed by a completed handoff still waits for the pending ops source
   const result = await dispatch({
     resume: [RESUME, OTHER_RESUME], laneCount: 2, max: 3, idleTicks: 1,
     onStart: async id => { if (id === OTHER_RESUME) await sibling; else if (id === PUBLIC) release(); },
-    onLog: step => { if (step === "dispatch.lane_refill_held") release(); },
+    onLog: step => { if (step === "dispatch.lane_refill_held" || step === "dispatch.lane_parked") release(); },
   });
   assert.deepEqual(result.starts, [{ id: RESUME, elapsedMs: 0 }, { id: OTHER_RESUME, elapsedMs: 0 }]);
   assert.deepEqual(result.waits, [waited]);
-  assert.ok(result.rows.some(row => row.step === "dispatch.lane_refill_held" && row.fields.reason === "source_pending"));
+  assert.ok(result.rows.some(row => row.step === "dispatch.lane_parked" && row.fields.reason === "source_pending"));
+});
+
+test("a refill lane parked for source_pending is re-offered when the source composes before the bound", async () => {
+  let release!: () => void;
+  const sibling = new Promise<void>(resolve => { release = resolve; });
+  const result = await dispatch({
+    ops: elapsed => elapsed === 0 ? PENDING : COMPOSED,
+    resume: [RESUME, OTHER_RESUME], laneCount: 2, max: 3, idleTicks: 8,
+    onStart: async id => { if (id === OTHER_RESUME) await sibling; else if (id === OPS) release(); },
+  });
+  assert.deepEqual(result.starts, [
+    { id: RESUME, elapsedMs: 0 }, { id: OTHER_RESUME, elapsedMs: 0 }, { id: OPS, elapsedMs: 500 },
+  ]);
+  assert.deepEqual(result.waits, [waited]);
+  assert.ok(result.rows.some(row => row.step === "dispatch.lane_parked" && row.fields.reason === "source_pending"));
+});
+
+test("a refill lane parked for source_pending is re-offered after the learned bound expires", async () => {
+  let release!: () => void;
+  const sibling = new Promise<void>(resolve => { release = resolve; });
+  const result = await dispatch({
+    history: [], archived: HISTORY, resume: [RESUME, OTHER_RESUME], laneCount: 2, max: 3, idleTicks: 8,
+    onStart: async id => { if (id === OTHER_RESUME) await sibling; else if (id === PUBLIC) release(); },
+  });
+  assert.deepEqual(result.starts, [
+    { id: RESUME, elapsedMs: 0 }, { id: OTHER_RESUME, elapsedMs: 0 }, { id: PUBLIC, elapsedMs: 1_500 },
+  ]);
+  assert.deepEqual(result.waits, [waited, { ...waited, outcome: "expired", elapsed_ms: 1_500 }]);
+  assert.ok(result.rows.some(row => row.step === "dispatch.lane_parked" && row.fields.reason === "source_pending"));
 });
 
 test("a short history uses the settled maximum and a lost ledger write cannot release admission", async () => {
