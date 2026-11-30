@@ -476,3 +476,46 @@ test("W1-T15406: moving one split path on main sets the whole staged split aside
   assert.deepEqual(result.landed, []);
   assert.equal(f.branchSha(), undefined);
 });
+
+test("W1-T15406: a split staged during another edit's preflight keeps ownership of the parent", async () => {
+  const f = fixture();
+  const id = "W1-T90006";
+  const parent = { relPath: pathOf(A), claim: A, proof: "parent" };
+  const group = [
+    { ...parent, content: shard(A).replace("queued", "blocked") },
+    { relPath: pathOf(id), content: shard(id), claim: id, proof: "child", newFile: true as const },
+  ].map((input) => ({ ...input, atomicGroup: "race" }));
+  const opts = { ...f.landingOpts(), stageOnly: true };
+  const result = await landTaskFilesAsync(f.checkout.dir,
+    [{ ...parent, content: `${shard(A)}  # competing edit\n` }], {
+      ...opts,
+      planPrPreflight: async () => {
+        const split = await landTaskFilesAsync(f.checkout.dir, group, opts);
+        assert.deepEqual(split.waiting, group.map(({ relPath }) => relPath));
+        return GREEN;
+      },
+    });
+  assert.equal(result.refused[0]?.path, parent.relPath);
+  const landed = await withLiveWritesAllowed(() => landTaskFilesAsync(f.checkout.dir, [], f.landingOpts()));
+  assert.deepEqual(landed.landed, group.map(({ relPath }) => relPath));
+  assert.match(f.origin.git("show", `${f.branchSha()}:${parent.relPath}`), /status: blocked/);
+});
+
+test("W1-T15406: a rebuild isolating a red child sets aside the whole split and lands an independent edit", async () => {
+  const f = fixture();
+  const id = "W1-T90007";
+  const opts = f.landingOpts();
+  const group = [
+    { relPath: pathOf(A), content: shard(A).replace("queued", "blocked"), claim: A, proof: "parent" },
+    { relPath: pathOf(id), content: shard(id), claim: id, proof: "child", newFile: true as const },
+  ].map((input) => ({ ...input, atomicGroup: "rebuild" }));
+  const independent = { relPath: pathOf(B), content: `${shard(B)}  # independent edit\n`, claim: B, proof: "independent" };
+  const staged = await landTaskFilesAsync(f.checkout.dir, [...group, independent], { ...opts, stageOnly: true });
+  assert.equal(staged.waiting.length, 3);
+  f.commitOnMain(pathOf(C), `${shard(C)}  # intervening main update\n`);
+  f.preflight.red.add(id);
+  const landed = await withLiveWritesAllowed(() => landTaskFilesAsync(f.checkout.dir, [], opts));
+  assert.deepEqual(landed.landed, [independent.relPath]);
+  assert.deepEqual(landed.setAside.map(({ path }) => path), group.map(({ relPath }) => relPath));
+  assert.match(f.origin.git("show", `${f.branchSha()}:${pathOf(A)}`), /status: queued/);
+});
