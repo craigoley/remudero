@@ -198,6 +198,6 @@ test("W1-T10598 criterion 1: a missing source path lands after the scope amendme
   assert.deepEqual(pushes, [repo.git("rev-parse", "HEAD")]);
   assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], pushes[0]);
   assert.equal(rows.find(row => row.outcome === "amendment_merged")?.recovery_status, "restored");
-  assert.ok(rows.some(row => row.outcome === "declared-source-admitted"));
+  assert.ok(rows.some(row => row.outcome === "amended-source-admitted"));
   assert.equal(rows.some(row => row.step === "fix.commit_refused"), false);
 });
