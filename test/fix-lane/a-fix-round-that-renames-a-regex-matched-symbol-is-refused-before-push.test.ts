@@ -127,6 +127,23 @@ test("W1-T15207 criterion 1: backticks in literals do not hide code in incomplet
   }
 });
 
+
+test("W1-T15207 criterion 1: contextual names and code before template tails remain visible in real line fragments", async (t) => {
+  const { pureIdentifierRename } = await import("#src/lib/gate-gardener.js");
+  for (const [line, old, next] of [
+    [": childBound.historyRuns === 0 ? \"no recorded run\" : \"no usable history\"})`;","historyRuns","observedRuns"],
+    ["elapsedMs: Number(process.hrtime.bigint() - started) / 1e6, ...extra })}\\n`);","elapsedMs","durationMs"],
+    [": clean ? fromHarness : unknown(\"executing-source-not-clean\");","unknown","unavailable"],
+    ["function number(value: unknown): number | undefined {","number","numeric"],
+    ["...(s.unmeasuredReason ? { why: s.unmeasuredReason } : {}) })}\\n`;","unmeasuredReason","missingReason"],
+    ["? { kind: \"accepted\", prNumber: number(merged), reason: `PR #${number(merged)} merged` }","number","parseNumber"],
+  ] as const) {
+    const after = old === "number" && line.startsWith("?") ? line.replaceAll("number(", "parseNumber(") : line.replace(old, next);
+    await t.test(old + " in " + line, () =>
+      assert.deepEqual(pureIdentifierRename(line, after, { repeated: true }), { old, next }));
+  }
+});
+
 test("W1-T15207 criterion 2: moving the call sites and leaving an alias still starves both readers", async () => {
   const { renamePairs, renameDodgeRefusal } = await import(["#src/lib", "fix-round-rename-dodge.js"].join("/"));
   const script = "scripts/status-census.mjs";
@@ -448,6 +465,8 @@ test("W1-T15207 criterion 4: a rename after numeric division is refused by both 
 test("W1-T15207 criterion 4: regex and template text cannot hide a changed call site", async (t) => {
   const shapes = [
     ["regex", (name: string) => `if (/^refs\\\\//.test(path)) return ${name}(id);\n`],
+    ["nested template closing", (name: string) => "const timeoutMessage = `the fixed backstop (${childBound.overruns > 0 ? `recent overrun`\n  : childBound.historyRuns === 0 ? \"no recorded run\" : \"no usable history\"})`;\n".replace("historyRuns", name)],
+    ["contextual call", (name: string) => "  return at === headSha\n    ? { kind: \"accepted\", prNumber: number(merged), reason: `PR #${number(merged)} merged` }\n    : undefined;\n".replaceAll("number(", name + "(")],
     ["regex with a backtick", (name: string) => NAME_PATTERN_LOOP.replace("readFile", name) + "\n}\n"],
     ["template", (name: string) => 'const url = `https://example.test/${' + name + '(id)}`;\n'],
     ["multiline template", (name: string) => 'db.prepare(`SELECT\n  rows FROM table\n  `).' + name + '(id);\n'],
@@ -473,6 +492,37 @@ test("W1-T15207 criterion 3: code-like text at the end of a multiline template i
   assert.equal(run.harnessCommits.length, 1);
   assert.deepEqual(run.pushes, run.harnessCommits);
   assert.equal(run.rows.some(({ step }) => step === "fix.commit_refused"), false);
+});
+
+
+test("W1-T15207 criterion 3: editing a shell or Python comment does not rename a symbol", async (t) => {
+  for (const [path, source] of [
+    ["scripts/heartbeat.sh", 'mini() { printf "%s" "# still in a quote"; }\n# the mini sends a heartbeat from the mini\n'],
+    ["scripts/heartbeat.py", "def mini():\n    return '''a # literal\nnext line'''  # the mini's heartbeat\n"],
+  ] as const) {
+    await t.test(path, async (subtest) => {
+      const { readRenameDodgeRound, renameDodgeRefusal } = await import(["#src/lib", "fix-round-rename-dodge.js"].join("/"));
+      const repo = gitRepo({ scope: subtest, kind: "producer-comments" });
+      mkdirSync(join(repo.dir, "scripts"));
+      mkdirSync(join(repo.dir, "test"));
+      writeFileSync(join(repo.dir, path), source);
+      writeFileSync(join(repo.dir, "test/reader.test.ts"), 'const reference = /\\bmini\\b/;\n');
+      repo.git("add", "--", path, "test/reader.test.ts");
+      repo.git("commit", "-qm", "seed a source comment and a literal reader");
+      const base = repo.git("rev-parse", "HEAD");
+      const commentChanged = source.replace(/# the mini[^\r\n]*/g, (comment) => comment.replaceAll("mini", "host"));
+      assert.notEqual(commentChanged, source);
+      writeFileSync(join(repo.dir, path), commentChanged);
+      assert.equal(await readRenameDodgeRound(repo.dir, base), undefined);
+      repo.git("commit", "-qam", "edit the source comment");
+      assert.equal(await readRenameDodgeRound(repo.dir, base, "HEAD"), undefined);
+      writeFileSync(join(repo.dir, path), commentChanged.replace("mini(", "host("));
+      const actualRename = await readRenameDodgeRound(repo.dir, base);
+      assert.ok(actualRename);
+      assert.equal(await renameDodgeRefusal(actualRename),
+        "census-rename-dodge: mini → host leaves an unchanged reader at test/reader.test.ts:1");
+    });
+  }
 });
 
 test("W1-T15207 criterion 5: a merge round is judged on its own renames, never on the ones main brought in", async (t) => {
