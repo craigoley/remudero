@@ -52,7 +52,7 @@ import { captureCiRemedyComponent, recordCiRemedyExecution, upsertCiRemedyRoundC
 import { loadPlan, loadPlanAtRefAsync, visibleCriteria, type AcceptanceCriterion, type Plan } from "../../lib/plan.js";
 import { loadMounts, mountsPath, type Mount } from "../../lib/mounts.js";
 import { codexCapabilityBelow, codexCapabilityForRequestedModel } from "../../lib/worker-provider.js";
-import { fixArmEvidence, fixRedKindOf, fixRoutingWeights, invalidateFixRoutingEvidence, readFixRoutingRows, type FixLearnedArms, type FixRoutingContext } from "../../lib/fix-routing-learner.js";
+import { fixArmEvidence, fixRedKindOf, fixRoutingContextFields, fixRoutingWeights, invalidateFixRoutingEvidence, readFixRoutingEvidence, type FixLearnedArms, type FixRoutingContext } from "../../lib/fix-routing-learner.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FIX_TASK_TYPE, SKILL_WITHHOLDING_SHARE, skillWithheldUnderRetirement, stagedSkillRetirements } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
@@ -1629,26 +1629,27 @@ async function fixLearnedArmsFor(
   const started = performance.now();
   const stats = { rotations_from_digest: 0, rotations_parsed: 0 };
   const stateDir = dirname(ledger.ledgerPath);
-  let rows: Array<Record<string, unknown>> | undefined;
+  let rows = 0;
   let readError: string | undefined;
   try {
-    rows = await (ledger.readFixRoutingRows
-      ? ledger.readFixRoutingRows(stateDir, nowMs)
-      : readFixRoutingRows(stateDir, nowMs, undefined, stats));
+    const loaded = ledger.readFixRoutingRows
+      ? await ledger.readFixRoutingRows(stateDir, nowMs).then(rows => ({ evidence: fixArmEvidence(rows, nowMs, context), rows: rows.length }))
+      : await readFixRoutingEvidence(stateDir, nowMs, context, stats);
+    rows = loaded.rows;
+    const { evidence } = loaded;
+    return {
+      evidence,
+      weigh: (candidates, seed) => fixRoutingWeights(evidence, candidates, seed),
+      onDecision: (fields) => ledger.log("fix.routing_decision", { ...strike, ...fields, ...fixRoutingContextFields(evidence.context?.routed) }),
+    };
   } catch (error) {
     readError = String(error);
     ledger.log("fix.routing_learner_unavailable", { ...strike, reason: "ledger-read-failed", error: readError });
     return undefined;
   } finally {
     ledger.log("fix.routing_evidence_read", { ...strike, ...stats, elapsed_ms: performance.now() - started,
-      rows: rows?.length ?? 0, ...(readError === undefined ? {} : { error: readError }) });
+      rows, ...(readError === undefined ? {} : { error: readError }) });
   }
-  const evidence = fixArmEvidence(rows, nowMs, context);
-  return {
-    evidence,
-    weigh: (candidates, seed) => fixRoutingWeights(evidence, candidates, seed),
-    onDecision: (fields) => ledger.log("fix.routing_decision", { ...strike, ...fields }),
-  };
 }
 
 /** W1-T7096: the pre-judge fixed bound, for a caller that wires no judge. It announces itself on

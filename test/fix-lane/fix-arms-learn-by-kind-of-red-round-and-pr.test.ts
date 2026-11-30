@@ -7,7 +7,9 @@ import {
   fixRedKindOf,
   fixRoutingDecisionFields,
   fixRoutingWeights,
+  readFixRoutingEvidence,
   readFixRoutingRows,
+  invalidateFixRoutingEvidence,
   clearFixRoutingEvidenceCache,
   type FixRoutingCandidate,
 } from "#src/lib/fix-routing-learner.js";
@@ -46,12 +48,38 @@ test("W1-T15387 criterion 1: a context with no rounds in the ledger routes exact
   assert.deepEqual(contextualPosterior(3, 2, { kind: { acceptedWeight: 0, refusedWeight: 0, nEff: 0, rounds: 0 } }, 2), { alpha: 3, beta: 2 });
 });
 
+test("W1-T15387 criterion 1: a newly recorded review result cannot refresh the unseen CI baseline", async t => {
+  const { dir, append } = writeLedger([], { scope: t });
+  const baseline = await readFixRoutingRows(dir, NOW);
+  const rows = round(CODEX, "W1-T1", REVIEW, "success");
+  append([{ ...rows[0]! }, { ...rows[1]!, pushed_head_sha: "red" },
+    { step: "fix.ci_not_green", ts: rows[1]!.ts, task_id: "W1-T1", sha: "red" }]);
+  invalidateFixRoutingEvidence(dir);
+  const context = { taskId: "W1-T1", kind: "ci", family: "ci-shard" } as const;
+  const { evidence } = await readFixRoutingEvidence(dir, NOW + 100, context);
+  const old = fixRoutingWeights(fixArmEvidence(baseline, NOW + 100), CANDIDATES, "retry");
+  const actual = fixRoutingWeights(evidence, CANDIDATES, "retry");
+  assert.deepEqual(actual.arms, old.arms);
+  assert.deepEqual(actual.multipliers, old.multipliers);
+  assert.equal(evidence.context?.levels.size, 0);
+});
+
+test("W1-T15387 criterion 1: a failed refresh preserves the baseline and retries contextual evidence", async t => {
+  const { dir } = writeLedger([], { scope: t });
+  const baseline = await readFixRoutingRows(dir, NOW);
+  invalidateFixRoutingEvidence(dir);
+  await assert.rejects(readFixRoutingRows(dir, NOW + 100, async () => { throw new Error("refresh failed"); }, undefined, true), /refresh failed/);
+  assert.equal(await readFixRoutingRows(dir, NOW + 100), baseline);
+  const rows = round(CODEX, "W1-T1", REVIEW, "success");
+  assert.equal((await readFixRoutingRows(dir, NOW + 100, async () => rows, undefined, true)).length, 2);
+});
+
 test("W1-T15387 criterion 2: an arm strong on CI reds but weak on review reds ranks below its rival for a review round", async t => {
   const { dir } = writeLedger([
     ...times(10, () => round(CODEX, "W1-T1", CI, "success")),
-    ...times(4, () => round(CODEX, "W1-T2", { ...REVIEW, ci_failures: CI.ci_failures }, "commit_refused")),
-    ...times(4, () => round(CLAUDE, "W1-T3", REVIEW, "success")),
-    ...times(4, () => round(CLAUDE, "W1-T4", CI, "commit_refused")),
+    ...round(CODEX, "W1-T2", { ...REVIEW, ci_failures: CI.ci_failures }, "commit_refused"),
+    ...round(CLAUDE, "W1-T3", REVIEW, "success"),
+    ...times(10, () => round(CLAUDE, "W1-T4", CI, "commit_refused")),
   ], { scope: t });
   const rows = await readFixRoutingRows(dir, NOW);
   const plain = fixRoutingWeights(fixArmEvidence(rows, NOW), CANDIDATES, "s");
@@ -82,6 +110,17 @@ test("W1-T15387 criterion 3: an arm that keeps failing this PR's red loses its s
   assert.ok(armOf(here, CODEX).levels?.local?.rounds === 2);
   assert.equal(armOf(elsewhere, CODEX).levels?.local, undefined);
   assert.ok(mean(armOf(here, CODEX)) < mean(armOf(elsewhere, CODEX)) - 0.1, "the PR's own failures weigh more on that PR than on another");
+});
+
+test("W1-T15387 criterion 3: splitting two refusals across broad levels cannot compound the penalty", () => {
+  const rows = [...times(6, () => round(CLAUDE, "W1-T1", CI, "success")),
+    ...times(2, () => round(CODEX, "W1-T7", REVIEW, "commit_refused"))];
+  const context = { kind: "review-semantic", family: "" } as const;
+  const here = fixRoutingWeights(fixArmEvidence(rows, NOW, { ...context, taskId: "W1-T7" }), CANDIDATES, "s");
+  const away = fixRoutingWeights(fixArmEvidence(rows, NOW, { ...context, taskId: "W1-T8" }), CANDIDATES, "s");
+  assert.equal(armOf(away, CODEX).levels?.kind?.rounds, 1);
+  assert.equal(armOf(away, CODEX).levels?.family?.rounds, 1);
+  assert.ok(mean(armOf(here, CODEX)) < mean(armOf(away, CODEX)));
 });
 
 test("W1-T15387 criterion 3: a second PR sharing the unfiled task identity inherits no PR-local refusals", async t => {
@@ -135,6 +174,20 @@ test("W1-T15387 criterion 4: a filed task keeps its same-kind dispatch count acr
 
   const legacyDispatch = { ts: first.ts, step: "fix.dispatch", task_id: taskId, ...REVIEW };
   assert.equal(fixArmEvidence([...rows, legacyDispatch], NOW, context).context?.routed.roundBucket, 3);
+});
+
+test("W1-T15387 criterion 4: CodeQL alert details and the bare check share a round counter", () => {
+  const rows = round(CODEX, "W1-T7", { mode: "ci-log", ci_failures: [{ check: "CodeQL alert #456 (js/rule)" }] }, "commit_refused");
+  const retry = fixRedKindOf({ mode: "ci-log", ci_failures: ["CodeQL"] });
+  assert.equal(fixArmEvidence(rows, NOW, { taskId: "W1-T7", ...retry }).context?.routed.roundBucket, 2);
+});
+
+test("W1-T15387 criterion 5: a plus sign in a check name does not join a different check family", () => {
+  const rows = round(CODEX, "W1-T7", { mode: "ci-log", ci_failures: ["Lint+Test"] }, "success");
+  const retry = fixRedKindOf({ mode: "ci-log", ci_failures: ["Lint", "Test"] });
+  const weights = fixRoutingWeights(fixArmEvidence(rows, NOW, { taskId: "W1-T8", ...retry }), CANDIDATES, "s");
+  assert.equal(armOf(weights, CODEX).levels?.family, undefined);
+  assert.equal(armOf(weights, CODEX).levels?.kind?.rounds, 1);
 });
 
 test("W1-T15387 criterion 5: invariant:red-text-never-routes — a dispatch row keeps only its kind and folded family", async () => {

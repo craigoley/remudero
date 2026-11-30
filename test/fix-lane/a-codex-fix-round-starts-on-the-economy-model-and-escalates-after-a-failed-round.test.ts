@@ -359,3 +359,15 @@ test("W1-T15387 criterion 4: a retry reads the dispatch and refusal just written
   assert.deepEqual(arms.map(arm => arm?.evidence.context?.routed.roundBucket), [1, 2]);
   assert.equal(arms[1]?.weigh([{ provider: "codex", model: SOL }], "retry").arms[0]?.levels?.local?.rounds, 1);
 });
+
+test("W1-T15387 criterion 6: an economy-first bypass still logs the routed context", async t => {
+  const run = await runRung(t, { onSpawn: args => {
+    assert.equal(args.economyFirst?.codexCapability, "economy");
+    args.providerRouting?.learnedArms?.onDecision?.({ applied: false, reason: "fix-economy-first" });
+    return result("codex", LUNA);
+  } });
+  const decision = run.rows.find(row => row.step === "fix.routing_decision");
+  assert.equal(decision?.applied, false);
+  assert.deepEqual(decision?.context, { kind: "review-semantic", family: "", round_bucket: 1,
+    task_id: "unfiled", pr_url: "https://github.com/o/r/pull/42" });
+});

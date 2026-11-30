@@ -91,7 +91,7 @@ export type FixContextLevel = (typeof FIX_CONTEXT_LEVELS)[number];
 export type FixContextEvidence = Partial<Record<FixContextLevel | "lifted", FixLevelStats>>;
 
 const SHARD_INDEX = /\s*\(?\b\d+\s*(?:\/|of)\s*\d+\)?/g;
-const CODEQL = "codeql";
+const CODEQL_CHECK = /^codeql(?: alert #\d+ \(.+\))?$/;
 
 function checkNames(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
@@ -112,8 +112,8 @@ export function fixRedKindOf(fields: { mode?: unknown; ci_failures?: unknown; un
   // Check details can survive from an earlier CI round after the rung moves on to review.
   if (fields.mode === "ci-log" || fields.mode === undefined) {
     const checks = [...new Set(checkNames(fields.ci_failures))].sort();
-    if (checks.includes(CODEQL)) return { kind: "codeql", family: "" };
-    if (fields.mode === "ci-log" || checks.length > 0) return { kind: "ci", family: checks.join("+") };
+    if (checks.some(name => CODEQL_CHECK.test(name))) return { kind: "codeql", family: "" };
+    if (fields.mode === "ci-log" || checks.length > 0) return { kind: "ci", family: checks.map(name => name.replaceAll("%", "%25").replaceAll("+", "%2b")).join("+") };
   }
   if (Array.isArray(fields.reviewer_proof_failures) && fields.reviewer_proof_failures.length > 0) return { kind: "review-proof", family: "" };
   if (Array.isArray(fields.unmet_claims) && fields.unmet_claims.length > 0) return { kind: "review-semantic", family: "" };
@@ -277,23 +277,26 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
   };
 }
 
-/**
- * W1-T15387: walk an arm's posterior down its context levels. `alpha`/`beta` are the arm's context-free posterior; the
- * context's own rounds are first taken out, leaving the arm's base. Each level with rounds then takes the level
- * above's posterior mean as its prior, at the lane's prior weight, plus its own (disjoint) evidence; a level with no
- * rounds passes the level above through unchanged. So a context the ledger has never seen routes exactly as the
- * context-free learner did, and no round is counted twice. PURE.
+const CONTEXT_WEIGHTS: Record<FixContextLevel, number> = { kind: 0.5, family: 1, local: 2 };
+
+/** Pool the disjoint levels once, with more influence for closer matches. The base's prior
+ * mass stays below the weight of observed context, including a single matched round.
  */
 export function contextualPosterior(alpha: number, beta: number,
   levels: FixContextEvidence | undefined, priorWeight: number): { alpha: number; beta: number } {
-  // The arm's base is its record outside this context; the levels then add the context's rounds, coarsest first.
-  let a = alpha - (levels?.lifted?.acceptedWeight ?? 0), b = beta - (levels?.lifted?.refusedWeight ?? 0);
+  const lifted = levels?.lifted;
+  if (!lifted || lifted.nEff <= 0) return { alpha, beta };
+  const baseAlpha = alpha - lifted.acceptedWeight;
+  const baseBeta = beta - lifted.refusedWeight;
+  const prior = Math.min(priorWeight, lifted.nEff / 4);
+  const mean = baseAlpha / (baseAlpha + baseBeta);
+  let a = prior * mean;
+  let b = prior * (1 - mean);
   for (const level of FIX_CONTEXT_LEVELS) {
     const stats = levels?.[level];
-    if (!stats || stats.rounds === 0) continue;
-    const mean = a / (a + b);
-    a = priorWeight * mean + stats.acceptedWeight;
-    b = priorWeight * (1 - mean) + stats.refusedWeight;
+    if (!stats) continue;
+    a += CONTEXT_WEIGHTS[level] * stats.acceptedWeight;
+    b += CONTEXT_WEIGHTS[level] * stats.refusedWeight;
   }
   return { alpha: a, beta: b };
 }
@@ -448,6 +451,12 @@ export interface FixProviderProbability {
   final: number;
 }
 
+export function fixRoutingContextFields(context: FixRoutingContext | undefined): Record<string, unknown> {
+  if (!context) return {};
+  return { context: { kind: context.kind, family: context.family, round_bucket: context.roundBucket,
+    ...(context.taskId ? { task_id: context.taskId } : {}), ...(context.prUrl ? { pr_url: context.prUrl } : {}) } };
+}
+
 /** The `fix.routing_decision` ledger fields. `applied: false` names why the learner stood aside. */
 export function fixRoutingDecisionFields(input: {
   weights: FixRoutingWeights;
@@ -483,9 +492,7 @@ export function fixRoutingDecisionFields(input: {
         ...(weights.context ? { context_levels: arm.levels ?? {} } : {}),
       };
     }),
-    ...(weights.context ? { context: { kind: weights.context.kind, family: weights.context.family,
-      round_bucket: weights.context.roundBucket, ...(weights.context.taskId ? { task_id: weights.context.taskId } : {}),
-      ...(weights.context.prUrl ? { pr_url: weights.context.prUrl } : {}) } } : {}),
+    ...fixRoutingContextFields(weights.context),
     selected_provider: selected.provider,
     ...(selected.model ? { selected_model: selected.model } : {}),
   };
@@ -500,7 +507,7 @@ export interface FixLearnedArms {
 }
 
 const EVIDENCE_TTL_MS = 5 * 60_000;
-const evidenceCache = new Map<string, { at: number; rows: Promise<Row[]> }>();
+const evidenceCache = new Map<string, { at: number; rows: Promise<Row[]>; contextualRows?: Promise<Row[]> }>();
 const EVIDENCE_STEPS = ["fix.done", "fix.ci_not_green", "worker.attempt", "fix.dispatch"];
 const EVIDENCE_PATTERN = /"fix\.done"|"fix\.ci_not_green"|"worker\.attempt"|"fix\.dispatch"/;
 const EVIDENCE_FIELDS = [
@@ -536,7 +543,7 @@ function projectEvidenceLine(row: Row, line: string): Row {
 async function readEvidence(stateDir: string, since: string, stats?: FixRoutingReadStats): Promise<Row[]> {
   const memo = createLedgerRotationMemo(
     (rows) => rows.filter((row) => typeof row.step === "string" && EVIDENCE_STEPS.includes(row.step)),
-    { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "4" },
+    { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "5" },
       pattern: EVIDENCE_PATTERN, projectLine: projectEvidenceLine },
   );
   const live: Row[] = [];
@@ -570,9 +577,10 @@ async function readEvidence(stateDir: string, since: string, stats?: FixRoutingR
   }
 }
 
-/** Invalidate the snapshot after the rung writes new evidence. */
+/** Refresh contextual evidence after a write while the lane-wide snapshot keeps its original TTL. */
 export function invalidateFixRoutingEvidence(stateDir: string): void {
-  evidenceCache.delete(stateDir);
+  const cached = evidenceCache.get(stateDir);
+  if (cached) delete cached.contextualRows;
 }
 
 /** Drop the process cache (tests). */
@@ -589,16 +597,38 @@ export async function readFixRoutingRows(
   nowMs: number,
   read?: (stateDir: string, since: string) => Promise<Row[]>,
   stats?: FixRoutingReadStats,
+  contextual = false,
 ): Promise<Row[]> {
   const cached = evidenceCache.get(stateDir);
-  if (cached && nowMs - cached.at < EVIDENCE_TTL_MS) return cached.rows;
   const since = fixedClock(nowMs - FIX_ROUTING_READ_WINDOW_MS).iso();
-  const rows = read ? read(stateDir, since).then((rows) => rows.map(projectEvidence)) : readEvidence(stateDir, since, stats);
-  evidenceCache.set(stateDir, { at: nowMs, rows });
+  const load = () => read ? read(stateDir, since).then(rows => rows.map(projectEvidence)) : readEvidence(stateDir, since, stats);
+  if (cached && nowMs - cached.at < EVIDENCE_TTL_MS) {
+    if (!contextual) return cached.rows;
+    const rows = cached.contextualRows ??= load();
+    try {
+      return await rows;
+    } catch (error) {
+      if (cached.contextualRows === rows) delete cached.contextualRows;
+      throw error;
+    }
+  }
+  const rows = load();
+  evidenceCache.set(stateDir, { at: nowMs, rows, contextualRows: rows });
   try {
     return await rows;
   } catch (error) {
     if (evidenceCache.get(stateDir)?.rows === rows) evidenceCache.delete(stateDir);
     throw error;
   }
+}
+
+/** Use fresh rows for matched contexts. An unseen context keeps the same lane-wide snapshot as the old auction. */
+export async function readFixRoutingEvidence(stateDir: string, nowMs: number,
+  context?: Omit<FixRoutingContext, "roundBucket">, stats?: FixRoutingReadStats,
+): Promise<{ evidence: FixArmEvidence; rows: number }> {
+  const base = await readFixRoutingRows(stateDir, nowMs, undefined, stats);
+  const rows = context ? await readFixRoutingRows(stateDir, nowMs, undefined, stats, true) : base;
+  const contextual = fixArmEvidence(rows, nowMs, context);
+  if (rows === base || !contextual.context || contextual.context.levels.size > 0) return { evidence: contextual, rows: rows.length };
+  return { evidence: { ...fixArmEvidence(base, nowMs), context: contextual.context }, rows: rows.length };
 }
