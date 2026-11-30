@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { parse } from "yaml";
 
 import type { Config } from "#src/lib/config.js";
+import { landingIdentity } from "#src/lib/feedback-landing.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { planRoundExhaustedRemedy } from "#src/lib/parked-pr-remedy.js";
+import type { PlanPrPreflightResult } from "#src/lib/plan-pr-emitter.js";
 import { buildSweepEffects } from "#src/lib/sweep.js";
 import { GIT_REPO_FIXTURE_IDENTITY, originWithClone } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -29,13 +33,19 @@ function fixture(t: TestContext) {
     clone.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
     clone.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
   }
-  const host = (repo = OPS) => buildSweepEffects({
+  const gitCalls: string[][] = [];
+  const host = (repo = OPS, preflight?: () => PlanPrPreflightResult) => buildSweepEffects({
     owner: OWNER, repo, localRepoName: PUBLIC, repoRoot: publicCheckout.clone.dir,
     config: { root } as Config, ledgerPath: join(root, "ledger.ndjson"), runId: "reservation-fixture",
     plan: { tasks: [], byId: new Map() } as never, ciGateRequired: [], log: () => {},
+    planRepairGitImpl: (file, args) => {
+      gitCalls.push([...args]);
+      return execFileSync(file, [...args], { encoding: "utf8", stdio: "pipe" }) as string;
+    },
     reloadPlanForFixImpl: () => undefined, readJsonImpl: async () => assert.fail("unexpected GitHub read"),
+    ...(preflight === undefined ? {} : { planPrPreflightImpl: preflight }),
   }).parkedPr!;
-  return { root, publicCheckout, opsCheckout, host };
+  return { root, publicCheckout, opsCheckout, host, gitCalls };
 }
 
 test("W1-T15157 criterion 1: the ops sweep mints from the public plan and pushes the public reservation", async t => {
@@ -46,7 +56,10 @@ test("W1-T15157 criterion 1: the ops sweep mints from the public plan and pushes
   const opsRef = opsCheckout.origin.git("ls-remote", ".", reservationRef(id));
   assert.deepEqual({ id, onPublic: publicRef !== "", onOps: opsRef !== "" },
     { id: PUBLIC_ID, onPublic: true, onOps: false });
-  assert.match(publicCheckout.origin.git("show", "-s", "--format=%B", reservationRef(id)), /^rmd-id holder branch=task-files-landing /m);
+  const expectedBranch = landingIdentity({ family: "task-files", targetRepository: { owner: OWNER, repo: OPS },
+    sourceRepository: { owner: OWNER, repo: PUBLIC } }).branch;
+  assert.match(publicCheckout.origin.git("show", "-s", "--format=%B", reservationRef(id)),
+    new RegExp(`^rmd-id holder branch=${expectedBranch} `, "m"));
 });
 
 test("W1-T15157 criterion 2: a restarted ops sweep recovers the public reservation by its anchor", async t => {
@@ -127,4 +140,27 @@ test("W1-T15157 criterion 4: the held ops rebuild passes the reserved rule again
   const reservedFindings = (ids: Set<string>) => records.filter(record => record.id && !record.verified && !ids.has(record.id));
   assert.deepEqual(reservedFindings(reservedIds(publicCheckout.origin.git("ls-remote", ".", "refs/rmd-id/*"))), []);
   assert.deepEqual(reservedFindings(reservedIds(opsCheckout.origin.git("ls-remote", ".", "refs/rmd-id/*"))), records);
+});
+
+test("W1-T15157: an ops landing refusal releases its held id from the public reservation repository", async t => {
+  const { publicCheckout, opsCheckout, host, gitCalls } = fixture(t);
+  const ops = host(OPS, () => ({ ok: false, failures: [{ check: "proof-discrimination", firstLine: "fixture refusal" }], unreadable: [] }));
+  const id = await ops.reserveTaskId(ops.planFilingTarget!);
+  const relPath = `plan/tasks.d/${id}-held-follow-up.yaml`;
+  const result = await withLiveWritesAllowed(() => ops.landTaskFiles!([{
+    relPath,
+    newFile: true,
+    content: `- id: ${id}\n  title: Held follow-up\n  repo: ${OPS}\n`,
+    claim: "fixture claim",
+    proof: "grep: fixture claim in src/x.ts",
+  }], ops.planFilingTarget!));
+
+  assert.equal(result.refused?.[0]?.reservationReleased, true, JSON.stringify(result.refused));
+  const ref = reservationRef(id);
+  assert.ok(gitCalls.some(args => args[0] === "-C" && args[1] === publicCheckout.clone.dir && args.includes("push") && args.includes(`:${ref}`)),
+    "the lease-protected release push runs in the public checkout");
+  assert.equal(gitCalls.some(args => args[0] === "-C" && args[1] === opsCheckout.clone.dir && args.includes(ref)), false,
+    "the ops checkout is never asked to read or release the reservation");
+  assert.equal(publicCheckout.origin.git("ls-remote", ".", ref), "", "the public reservation was released");
+  assert.equal(opsCheckout.origin.git("ls-remote", ".", reservationRef(id)), "", "the ops origin was never used for the reservation");
 });
