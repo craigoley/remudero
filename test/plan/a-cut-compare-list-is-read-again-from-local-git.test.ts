@@ -95,8 +95,18 @@ test("W1-T15390 criterion 2: an unread local delta keeps the cut list, and a who
   assert.equal(await completeCutBaseFiles([{ prNumber: 7, headSha: mainSha }], failing,
     (args) => ({ status: args[0] === "fetch" ? 0 : 1, stdout: "" }), (s, e) => failRows.push({ s, ...e }), "f".repeat(40)), 0);
   assert.match(String(failRows[1]!.reason), /is not in the checkout after a fetch/);
+  // A merge base or a diff that fails after both commits resolve also keeps the cut list.
+  const failingAt = (verb: string): MergeProbeGit => (args) =>
+    args[0] === verb ? { status: 1, stdout: "" } : { status: 0, stdout: args[0] === "merge-base" ? `${"a".repeat(40)}\n` : "" };
+  assert.equal(await completeCutBaseFiles([{ prNumber: 7, headSha: mainSha }], failing, failingAt("merge-base"),
+    (s, e) => failRows.push({ s, ...e }), mainSha), 0);
+  assert.equal(failRows.at(-1)!.reason, "the merge base did not resolve");
+  assert.equal(await completeCutBaseFiles([{ prNumber: 7, headSha: mainSha }], failing, failingAt("diff"),
+    (s, e) => failRows.push({ s, ...e }), mainSha), 0);
+  assert.equal(failRows.at(-1)!.reason, "the diff did not list");
+  assert.equal(failing.get(7), cut);
   const throwing: MergeProbeGit = () => { throw new Error("spawn EAGAIN"); };
   assert.equal(await completeCutBaseFiles([{ prNumber: 7, headSha: mainSha }], failing, throwing, (s, e) => failRows.push({ s, ...e })), 0);
-  assert.match(String(failRows[2]!.reason), /git threw: Error: spawn EAGAIN/);
+  assert.match(String(failRows.at(-1)!.reason), /git threw: Error: spawn EAGAIN/);
   assert.equal(failing.get(7), cut);
 });
