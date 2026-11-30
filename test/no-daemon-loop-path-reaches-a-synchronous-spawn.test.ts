@@ -345,7 +345,7 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   runDaemon: 2,
   runDeploymentBakeoff: 1,
   runDigestCadenceReport: 1,
-  runFixRung: 13,
+  runFixRung: 12,
   runReview: 1,
   runTaskBody: 2,
   runWipeTestPair: 2,
