@@ -200,6 +200,7 @@ export interface MainRepairRevertEvidence {
 interface RevertProofGroup {
   kind: "reported-suites" | "diff-anchor" | "diff-suites" | "diff-removal";
   criteria: AcceptanceCriterion[];
+  anchor?: string;
 }
 
 function lineCountCriterion(path: string, line: string, text: string | undefined): AcceptanceCriterion | undefined {
@@ -225,7 +226,7 @@ function* removedDiffCriteria(diff: string | undefined, readFile: DiffAnchorFile
       path = raw.slice(6);
     } else if (raw.startsWith("@@ ")) {
       inHunk = true;
-    } else if (inHunk && path && raw.startsWith("-") && raw.slice(1).trim()) {
+    } else if (inHunk && path && raw.startsWith("-")) {
       const criterion = lineCountCriterion(path, raw.slice(1), readFile(path));
       if (criterion) yield criterion;
     }
@@ -253,7 +254,7 @@ export function* revertProofGroups(
   for (const anchor of diffAnchorCandidates(evidence.revertDiff, readFile)) {
     yield { kind: "diff-anchor", criteria: [{ claim: `reverting ${sha} restores its parent's ${anchor.path}`, proof: anchor.proof }] };
     const criterion = lineCountCriterion(anchor.path, anchor.literal, readFile(anchor.path));
-    if (criterion) yield { kind: "diff-anchor", criteria: [criterion] };
+    if (criterion) yield { kind: "diff-anchor", criteria: [criterion], anchor: anchor.proof };
   }
   const suites = revertDiffTestCriteria(evidence.revertDiff);
   if (suites.length > 0) yield { kind: "diff-suites", criteria: suites };
@@ -273,7 +274,7 @@ export function mainRepairRevertCriteria(
 export async function selectRevertProofs(
   groups: Iterable<RevertProofGroup>,
   grade?: BaseProofGrader,
-): Promise<{ criteria: AcceptanceCriterion[]; stale: string[] }> {
+): Promise<{ criteria: AcceptanceCriterion[]; stale: string[]; supportingAnchor?: string }> {
   const seen = new Set<string>();
   const stale: string[] = [];
   let reportedSurvivors: AcceptanceCriterion[] = [];
@@ -295,7 +296,9 @@ export async function selectRevertProofs(
       reportedSurvivors = criteria;
       continue;
     }
-    return { criteria: [...reportedSurvivors, ...criteria], stale };
+    // An anchor that matches both trees still describes the restored line. The exact count proves the change.
+    const supportingAnchor = group.anchor !== undefined && stale.includes(group.anchor) ? group.anchor : undefined;
+    return { criteria: [...reportedSurvivors, ...criteria], stale, ...(supportingAnchor === undefined ? {} : { supportingAnchor }) };
   }
   return { criteria: reportedSurvivors, stale };
 }

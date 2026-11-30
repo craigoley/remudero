@@ -135,8 +135,8 @@ test("tracked-file proofs do not inherit the regular-expression target rules", (
   const task = {
     files: ["src/example.ts"],
     acceptance: [
-      { claim: "drop the old script", proof: "grep: @file-absent in bin/old-script" },
-      { claim: "drop the old import", proof: "grep: @line-count 0 YWJj in src/example.ts" },
+      { claim: "drop the old script", proof: "file state: absent in bin/old-script" },
+      { claim: "drop the old import", proof: "file state: line-count 0 bYWJj in src/example.ts" },
     ],
   } as unknown as Task;
   assert.deepEqual(proofGrepSafetyViolations(task), []);

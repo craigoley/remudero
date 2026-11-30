@@ -395,7 +395,7 @@ test("W1-T15040 criterion 2: a stale revert proof reaches MAIN-HEALTH without pu
     w.prs.get("10102")!.state = "closed";
     await daemon.observe();
 
-    assert.deepEqual(graded, ["unit test: test/a-wall-clock-bound-declares-itself.test.ts", "grep: @file-absent in added.txt"]);
+    assert.deepEqual(graded, ["unit test: test/a-wall-clock-bound-declares-itself.test.ts", "file state: absent in added.txt"]);
     assert.deepEqual(git.originBranches(), ["main"]);
     assert.equal(git.prs.length, 0);
     assert.deepEqual(rowsOf(ledgerPath, "main-repair.revert_refused")[0]?.stale_proofs, graded);
@@ -421,7 +421,7 @@ test("W1-T15040 criterion 2: an unreadable merge base leaves revert proofs ungra
 
     assert.deepEqual(await git.revert(request, [], () => undefined), { prUrl: REVERT_PR });
     assert.deepEqual(parseAcceptanceBlock(git.prs[1]!.body!).map(({ proof }) => proof), [
-      "grep: @file-absent in added.txt",
+      "file state: absent in added.txt",
     ]);
   } finally {
     git.cleanup();
@@ -430,9 +430,10 @@ test("W1-T15040 criterion 2: an unreadable merge base leaves revert proofs ungra
 
 test("W1-T15040 criterion 1: a source-only addition opens with an executable absence check", async (t) => {
   const checks = [
-    { addition: "file", pattern: /^grep: @file-absent in added\.txt$/ },
-    { addition: "empty-file", pattern: /^grep: @file-absent in added\.txt$/ },
-    { addition: "line", pattern: /^grep: @line-count 0 [A-Za-z0-9_-]+ in census\.txt$/ },
+    { addition: "file", pattern: /^file state: absent in added\.txt$/ },
+    { addition: "empty-file", pattern: /^file state: absent in added\.txt$/ },
+    { addition: "line", pattern: /^file state: line-count 0 b[A-Za-z0-9_-]+ in census\.txt$/ },
+    { addition: "blank-line", pattern: /^file state: line-count 0 b in census\.txt$/ },
   ] as const;
   for (const { addition, pattern } of checks) {
     await t.test(addition, async () => {
@@ -454,7 +455,9 @@ test("W1-T15040 criterion 2: restoring an already present line uses a discrimina
   try {
     assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
     const proof = parseAcceptanceBlock(git.prs[0]!.body!)[0]?.proof;
-    assert.match(proof ?? "", /^grep: @line-count 2 [A-Za-z0-9_-]+ in census\.txt$/);
+    assert.match(proof ?? "", /^file state: line-count 2 b[A-Za-z0-9_-]+ in census\.txt$/);
+    assert.match(git.prs[0]!.body!, /^> grep: recorded 33\/53 in census\.txt$/m);
+    assert.equal(parseAcceptanceBlock(git.prs[0]!.body!).length, 1);
     const [opened] = rowsOf(join(git.root, "ledger.ndjson"), "main-repair.revert_pr_opened");
     assert.deepEqual(opened?.stale_proofs, ["grep: recorded 33/53 in census.txt"]);
   } finally {
@@ -738,7 +741,7 @@ function revertRequest(offendingSha: string): MainRepairRevertRequest {
 }
 
 /** A real origin + clone: a green commit, the offending merge, and (for a conflict) a later edit. */
-function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file" | "line"; duplicate?: boolean } = {}) {
+function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file" | "line" | "blank-line"; duplicate?: boolean } = {}) {
   const root = tmpRoot();
   const originFixture = gitRepo({ bare: true, kind: "t6403-origin" });
   const origin = originFixture.dir;
@@ -763,6 +766,7 @@ function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file"
   if (opts.addition === "file" || opts.addition === "empty-file") {
     writeFileSync(join(repoDir, "added.txt"), opts.addition === "file" ? "introduced by #10092\n" : "");
   } else if (opts.addition === "line") writeFileSync(join(repoDir, "census.txt"), "recorded 33/53\nintroduced by #10092\n");
+  else if (opts.addition === "blank-line") writeFileSync(join(repoDir, "census.txt"), `${clean}\n`);
   else writeFileSync(join(repoDir, "census.txt"), opts.duplicate ? "recorded 33/53\n" : "recorded 32/52 by #10092\n");
   run(repoDir, "add", ".");
   run(repoDir, "commit", "--quiet", "-am", "test(review): witness timer progress (#10092)");

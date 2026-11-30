@@ -981,7 +981,6 @@ export function proofGrepSafetyViolations(task: Task, opts: LintOpts = {}): Lint
     if (!split) continue;
     const pattern = split[1].trim();
     if (!pattern) continue;
-    if (parseWhitelistedProof(proof)?.fileState) continue;
     const where = `criterion ${i + 1} ("${(c.claim ?? "").slice(0, 56)}")`;
     // R-12/W1-T3653: checkout facts distinguish extensionless files, directories and typos;
     // without them, GREP_TARGET_EXTENSIONLESS keeps parseDialectGrep's heuristic and wording.

@@ -26,7 +26,7 @@ import { defaultIsPidAlive } from "./drain-lock.js";
 import { sameHost } from "./host-identity.js";
 import { isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { observeProofFileInside, type ProofFileObservation } from "./proof-file-read.js";
-import { executeFileStateCheck, executeFileStateCheckAsync, fileStateTreeArgs, isFileStatePattern, parseFileStateCheck, type FileStateCheck } from "./file-state-proof.js";
+import { executeFileStateCheckAsync, FILE_STATE_DIALECT, parseFileStateCheck, type FileStateCheck } from "./file-state-proof.js";
 import { appendLedger } from "./ledger.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { combinedStatusRestArgs, prStateFromRest, singlePrRestArgs, type GhApiFetcher, type RestPullRow } from "./open-prs-rest.js";
@@ -1355,7 +1355,7 @@ function stripCodeSpan(s: string): string {
 
 /** Does this text already lead with a dialect label? Used to keep the bare form on its fast path. */
 function matchesDialectPrefix(s: string): boolean {
-  return DIALECT_TEST_RE.test(s) || DIALECT_GREP_RE.test(s) || DIALECT_DEMO_RE.test(s);
+  return DIALECT_TEST_RE.test(s) || DIALECT_GREP_RE.test(s) || FILE_STATE_DIALECT.test(s) || DIALECT_DEMO_RE.test(s);
 }
 /** The project's own `test` script glob (package.json) — reused verbatim so a
  * name-filtered run scopes to exactly the suite `npm test` would run. */
@@ -1370,8 +1370,7 @@ const TMP_HYGIENE_IMPORT = "./test/setup/tmp-hygiene.ts";
  *  W1-T72) or an on-the-record declaration that no execution will occur (`demonstration:`, W1-T277). Independent of
  *  whether {@link parseWhitelistedProof} accepted it. Used ONLY for `floorDegraded`; it never affects execution. */
 export function isDialectPrefixed(proof: string): boolean {
-  const trimmed = proof.trim();
-  return DIALECT_GREP_RE.test(trimmed) || DIALECT_TEST_RE.test(trimmed) || DIALECT_DEMO_RE.test(trimmed);
+  return matchesDialectPrefix(proof.trim());
 }
 
 /** True when a proof's TEXT is written in the `demonstration:` dialect (W1-T277) — the single source of truth
@@ -1387,13 +1386,13 @@ function isMalformedDialectProof(proof: string): boolean {
   const trimmed = proof.trim();
   const dialectSource = matchesDialectPrefix(trimmed) ? trimmed : stripCodeSpan(trimmed);
   if (DIALECT_DEMO_RE.test(dialectSource)) return false;
-  return DIALECT_GREP_RE.test(dialectSource) || DIALECT_TEST_RE.test(dialectSource);
+  return matchesDialectPrefix(dialectSource);
 }
 
 /** The executable proof a claim-less `unit test:`/`grep:` bullet already is (code span unwrapped), or `""`. */
 function bareDialectProof(item: string): string {
   const dialectSource = matchesDialectPrefix(item) ? item : stripCodeSpan(item);
-  return DIALECT_GREP_RE.test(dialectSource) || DIALECT_TEST_RE.test(dialectSource) ? dialectSource : "";
+  return matchesDialectPrefix(dialectSource) && !DIALECT_DEMO_RE.test(dialectSource) ? dialectSource : "";
 }
 
 /** Sentence-level punctuation a bare test-name title would not carry: comma, colon, semicolon, parenthetical aside,
@@ -1455,9 +1454,6 @@ export function explainGrepProofRefusal(proof: string): string | undefined {
   const m = proof.trim().match(/^grep:\s*([\s\S]*)$/i);
   if (!m) return undefined;
   const trimmed = m[1].trim();
-  if (isFileStatePattern(trimmed)) {
-    return parseDialectGrep(trimmed) ? undefined : "invalid tracked-file check or repository-relative path";
-  }
   if (!trimmed) return "empty `grep:` body — nothing to search for";
   const withPath = trimmed.match(DIALECT_GREP_PATH_RE);
   if (!withPath) return "no `in <path>` clause — a `grep:` proof needs an explicit file target (W1-T219)";
@@ -1522,11 +1518,6 @@ export function explainUnitTestProofRefusal(proof: string, target?: SuiteRegistr
 function parseDialectGrep(body: string): WhitelistedProof | null {
   const trimmed = body.trim();
   if (!trimmed) return null;
-  if (isFileStatePattern(trimmed)) {
-    const match = /^(.*?)\s+in\s+(\S+)$/.exec(trimmed);
-    const check = match ? parseFileStateCheck(match[1], match[2]) : undefined;
-    return check ? { kind: "grep", command: "git", args: fileStateTreeArgs(check.path), label: trimmed, fileState: check } : null;
-  }
   const withPath = trimmed.match(DIALECT_GREP_PATH_RE);
   const pattern = (withPath ? withPath[1] : trimmed).trim();
   const path = withPath ? withPath[2] : undefined;
@@ -2079,6 +2070,14 @@ export function parseWhitelistedProof(proof: string, target?: SuiteRegistryTarge
   if (dialectTest) return parseTestTarget(dialectTest[1], target);
   const dialectGrep = dialectSource.match(DIALECT_GREP_RE);
   if (dialectGrep) return parseDialectGrep(dialectGrep[1]);
+  const dialectFileState = dialectSource.match(FILE_STATE_DIALECT);
+  if (dialectFileState) {
+    const body = dialectFileState[1];
+    const match = /^(.*?)\s+in\s+(\S+)$/.exec(body);
+    if (!match) return null;
+    const check = parseFileStateCheck(match[1], match[2]);
+    return check ? { kind: "grep", command: "file state", args: [...match[1].split(" "), "in", check.path], label: body, fileState: check } : null;
+  }
   // `demonstration:` is never executable by construction (W1-T277) — it names an operator action, not an artifact this
   // process can observe. Refuse rather than falling through to a legacy shape; task-linter.ts decides whether that null
   // is a defect (verify:auto) or the whole point (verify:human), review.ts having no `verify` field to consult.
@@ -4012,7 +4011,7 @@ export function execWhitelistedProof(
   spawn: ProofSpawner = defaultProofSpawner,
   deps: ProofExecutionDeps = {},
 ): ReturnType<ProofExecutor> {
-  if (whitelisted.fileState) return executeFileStateCheck(whitelisted.fileState, cwd);
+  if (whitelisted.fileState) throw new Error("Tracked-file checks require the asynchronous proof executor");
   // THE REAL PROOF EXECUTOR: run a {@link WhitelistedProof}'s argv, no shell, in `cwd`, under a hard per-proof timeout,
   // so a hanging test can never stall the required check into the absent-check deadlock class. `"pass"` on a clean
   // exit 0, `"fail"` on a genuine clean nonzero exit; it THROWS — the caller surfacing `exec_error` and the keyword

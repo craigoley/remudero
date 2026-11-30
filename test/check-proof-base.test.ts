@@ -69,7 +69,7 @@ const FAKE_BASE_REF = "deadbeef0000000000000000000000000000000";
 
 test("a tracked-file check refuses to infer comparison from an unmaterialized base", (t) => {
   const repo = gitRepo({ scope: t });
-  const proof = "grep: @file-absent in removed.txt";
+  const proof = "file state: absent in removed.txt";
   const result = runCheckProof([proof, "--base", "HEAD"], repo.dir, {
     baseBlobDeps: {
       addWorktree: () => { throw new Error("base checkout unavailable"); },
@@ -86,7 +86,7 @@ test("a line-count check can't compare if the base lacks a readable regular file
   writeFileSync(join(repo.dir, "marker.txt"), "abc\n");
   repo.git("add", "marker.txt");
   repo.git("commit", "-qm", "add marker");
-  const result = runCheckProof(["grep: @line-count 1 YWJj in marker.txt", "--base", base], repo.dir);
+  const result = runCheckProof(["file state: line-count 1 bYWJj in marker.txt", "--base", base], repo.dir);
   assert.equal(result.code, CHECK_PROOF_EXIT.execError);
   assert.match(result.out, /COULD NOT EXECUTE/);
 });

@@ -42707,13 +42707,14 @@ export function mainRepairRevertBody(request: MainRepairRevertRequest, evidence:
   return renderMainRepairRevertBody(request, mainRepairRevertCriteria(request, evidence));
 }
 
-function renderMainRepairRevertBody(request: MainRepairRevertRequest, criteria: AcceptanceCriterion[]): string {
+function renderMainRepairRevertBody(request: MainRepairRevertRequest, criteria: AcceptanceCriterion[], supportingAnchor?: string): string {
   const taskId = mainRepairRevertTaskId(request.offendingSha);
   const pr = request.offendingPr !== undefined ? `#${request.offendingPr}` : "an unnamed PR";
   const acceptance = criteria.length === 0 ? [] : [renderAcceptanceBlock(criteria), ""];
+  const restoredLine = supportingAnchor === undefined ? [] : ["Restored-line grep (matches both trees)", "", `> ${supportingAnchor}`, ""];
   // W1-T10269: a reviewer regression names its outcome-mix evidence, not failing checks.
   const regression = reviewerRegressionRevertText(request);
-  if (regression) return [...regression.lead, "", ...acceptance, `Remudero-Task: ${taskId}`].join("\n");
+  if (regression) return [...regression.lead, "", ...restoredLine, ...acceptance, `Remudero-Task: ${taskId}`].join("\n");
   return [
     `Reverts \`${request.offendingSha}\` (${pr}), the first red merge on \`${request.branch}\`.`,
     "",
@@ -42723,6 +42724,7 @@ function renderMainRepairRevertBody(request: MainRepairRevertRequest, criteria: 
     "Opened by the red-main repair lane (W1-T6403) as an ordinary PR: review, CI and branch protection",
     "judge it like any other. It is closed automatically if main turns green on its own head first.",
     "",
+    ...restoredLine,
     ...acceptance,
     `Remudero-Task: ${taskId}`,
   ].join("\n");
@@ -42773,15 +42775,18 @@ export async function openMainRepairRevertPr(
       ? repairProofGrader(worktreePath)
       : repairProofGraderFor(worktreePath, isSelf ? worktreePath : repoRoot);
     const revertDiff = diffSinceMergeBase(worktreePath);
-    const evidence = { testFiles, revertDiff, readFile: (path: string) => readRevertProofText(worktreePath, path) };
-    const { criteria, stale } = await selectRevertProofs(revertProofGroups(request, evidence), grade);
+    const changedPaths = new Set(Array.from((revertDiff ?? "").matchAll(/^\+\+\+ b\/(\S+)\r?$/gm), (match) => match[1]));
+    const trackedTexts = new Map<string, string | undefined>();
+    for (const path of changedPaths) trackedTexts.set(path, await readRevertProofText(worktreePath, path));
+    const evidence = { testFiles, revertDiff, readFile: (path: string) => trackedTexts.get(path) };
+    const { criteria, stale, supportingAnchor } = await selectRevertProofs(revertProofGroups(request, evidence), grade);
     const staleProofEvidence = stale.length > 0 ? { stale_proofs: stale } : {};
     if (criteria.length === 0 && grade !== undefined) {
       const reason = "no-discriminating-proof";
       log("main-repair.revert_refused", { branch, offending_sha: request.offendingSha, reason, ...staleProofEvidence });
       return { refused: reason };
     }
-    const body = renderMainRepairRevertBody(request, criteria.length > 0 ? criteria : PR_OPEN_TIME_ACCEPTANCE_FALLBACK);
+    const body = renderMainRepairRevertBody(request, criteria.length > 0 ? criteria : PR_OPEN_TIME_ACCEPTANCE_FALLBACK, supportingAnchor);
     await gitPushRunBranchAsync(worktreePath, { stdio: "ignore" });
     const subject = request.offendingPr !== undefined ? `revert #${request.offendingPr}` : `revert ${request.offendingSha.slice(0, 12)}`;
     const created = (await fetch(

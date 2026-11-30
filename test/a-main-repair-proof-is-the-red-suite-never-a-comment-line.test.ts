@@ -86,7 +86,7 @@ test("the revert considers only executable suite paths present before and after 
   const diff = [
     `--- a/${RED_SUITE}\n+++ b/${RED_SUITE}\n@@ -1 +0,0 @@\n-assert.fail();`,
     "--- a/test/deleted.test.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-assert.fail();",
-    "--- /dev/null\n+++ b/test/restored.test.ts\n@@ -0,0 +1 @@\n+assert.ok(true);",
+    "--- /dev/null\n+++ b/test/restored.test.ts\n@@ -0,0 +1 @@\n+checkRestoredBehavior();",
     "--- a/src/helper.ts\n+++ b/src/helper.ts\n@@ -1 +0,0 @@\n-export const helper = 1;",
   ].join("\n");
   assert.deepEqual(revertDiffTestCriteria(diff).map((criterion) => criterion.proof), [`unit test: ${RED_SUITE}`]);

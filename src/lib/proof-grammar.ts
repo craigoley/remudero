@@ -10,8 +10,8 @@ const GREP_PROOF_DIALECT_RULES: readonly string[] = [
   "  satisfies it — restate it positively: grep the text your change ADDS, never what it removes.",
   "  A `grep:` PATTERN must never contain ` in ` — the parser splits on the LAST ` in ` before a",
   "  path-like token, so a pattern carrying those words mis-splits into a different pattern and path.",
-  "  Tracked-file checks use `grep: @file-absent in <path>` or `grep: @line-count <N> <base64url UTF-8 line> in <path>`.",
-  "  The latter counts exact complete lines in a tracked text file. Zero proves the line is absent.",
+  "  Tracked-file checks use `file state: absent in <path>` or `file state: line-count <N> b<base64url UTF-8 line> in <path>`.",
+  "  The latter counts exact physical lines in a tracked text file. Use `b` for a blank line and count zero to prove absence.",
 ];
 
 /**
@@ -26,7 +26,7 @@ const GREP_PROOF_DIALECT_RULES: readonly string[] = [
  */
 export const ACCEPTANCE_PROOF_GRAMMAR: readonly string[] = [
   "  ACCEPTANCE PROOFS are EXECUTED by the reviewer, and CI's `rmd lint-plan` REFUSES free prose on",
-  "  any task you touch — an unparseable proof means your own proposal cannot merge. Two forms only:",
+  "  any task you touch — an unparseable proof means your own proposal cannot merge. Common forms:",
   '    proof: "unit test: test/<name>.test.ts"   — runs that whole test file',
   '    proof: "grep: <pattern> in <path>"        — greps <pattern> in ONE real file or directory',
   "  DEFAULT TO THE WHOLE-FILE `unit test:` FORM. You are FILING work, so its test does not exist",
@@ -47,7 +47,7 @@ export const PR_BODY_ACCEPTANCE_GRAMMAR: readonly string[] = [
   "  the verdict, so the PR cannot merge without an operator. Under the `Acceptance:` header write",
   "  `- <claim> | <proof>` bullets, CONTIGUOUS, ONE PER PHYSICAL LINE — never wrap a claim or a proof",
   "  onto a second line. Write the bare proof right after the `|`: no `proof:` label, no quotes, no",
-  "  backticks. Two forms only:",
+  "  backticks. Common forms:",
   "    - <claim> | unit test: <exact title of a test this change adds>",
   "    - <claim> | grep: <pattern> in <path>",
   "  Each proof must FAIL on the PR's base and PASS on its head. A test file that already passes on",

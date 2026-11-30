@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { loadDefaultPolicy } from "./policy.js";
 import { breMetacharsIn } from "./bre-metachars.js";
 import { classifyGrepZeroHit } from "./grep-zero-cause.js";
+import { executeFileStateCheckCli } from "./file-state-proof.js";
 import {
   BLOB_READ_OPTIONS, LS_TREE_OPTIONS, blobReadArgv, grepOnlyBaseTargets, lsTreeArgv, lsTreeRows, materialiseBaseGrepTree,
   type BaseGrepTreeReaders,
@@ -881,7 +882,9 @@ export function checkProofCommand(
 
   let outcome: "pass" | "fail" | "no-match";
   try {
-    outcome = execWhitelistedProof(w, process.cwd(), checkProofTimeoutMs(), capturingSpawn);
+    outcome = w.fileState
+      ? executeFileStateCheckCli(w.fileState, process.cwd())
+      : execWhitelistedProof(w, process.cwd(), checkProofTimeoutMs(), capturingSpawn);
   } catch (e) {
     // exec_error: a timeout, a spawn failure, or (grep only) exit 2 — "could not even look",
     // never treated as evidence of a failing proof (W1-T219). Same class of run the reviewer
@@ -1083,7 +1086,9 @@ export function checkProofCommand(
     };
     let baseOutcome: "pass" | "fail" | "no-match";
     try {
-      baseOutcome = execWhitelistedProof(baseW, baseCheckoutDir, checkProofTimeoutMs(), baseCapturingSpawn);
+      baseOutcome = baseW.fileState
+        ? executeFileStateCheckCli(baseW.fileState, baseCheckoutDir)
+        : execWhitelistedProof(baseW, baseCheckoutDir, checkProofTimeoutMs(), baseCapturingSpawn);
     } catch (e) {
       const loadOutput = (e as { loadOutput?: unknown }).loadOutput;
       printFailureOutput("base", baseDiag, baseDiag === undefined && typeof loadOutput === "string" ? proofFailureTail(loadOutput) : undefined);
