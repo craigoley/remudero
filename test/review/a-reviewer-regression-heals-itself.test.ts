@@ -797,7 +797,7 @@ test("W1-T10269: the healed tree builder refuses rather than falls back", async 
   const merge = await (async () => {
     // A merge commit reverts against its first parent.
     f.work.git("checkout", "-q", "-b", "side");
-    commitFile(f.work, { "src/lib/review.ts": "side\n" }, "side change");
+    commitFile(f.work, { "src/cli/commands/review.ts": 'export function setupRefusal() { return { reason: "head-task-metadata-unavailable" }; }\n' }, "side change");
     f.work.git("checkout", "-q", "main");
     f.work.git("merge", "-q", "--no-ff", "-m", "Merge pull request #106 from acme/side", "side");
     f.work.git("push", "-q", "origin", "main");

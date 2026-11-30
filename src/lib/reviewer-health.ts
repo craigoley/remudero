@@ -1201,6 +1201,36 @@ function signatureImports(path: string, source: string, signature: readonly stri
     : []);
 }
 
+/** Imports used to reach a setup refusal include the failing setup attempt in its try/catch,
+ *  while the reason itself is logged in the catch. Keep the dependency slice bounded to that
+ *  branch so unrelated imports in the large review command do not become blame candidates. */
+function setupSignatureImports(path: string, source: string, signature: readonly string[]): string[] {
+  const lines = source.split("\n");
+  const contexts: string[] = [];
+  for (const [index, line] of lines.entries()) {
+    if (!emitsReviewSignature(line, signature)) continue;
+    let start = -1;
+    for (let before = index - 1; before >= 0; before--) {
+      if (/^\s*try\s*\{\s*$/.test(lines[before]!)) { start = before; break; }
+    }
+    if (start < 0) continue;
+    const catchIndex = lines.findIndex((candidate, candidateIndex) => candidateIndex > start &&
+      /^\s*}\s*catch\s*\(/.test(candidate));
+    if (catchIndex < 0) continue;
+    let end = catchIndex;
+    const catchIndent = lines[catchIndex]!.length - lines[catchIndex]!.trimStart().length;
+    for (let after = catchIndex + 1; after < lines.length; after++) {
+      end = after;
+      if (lines[after]!.trim() === "}" && lines[after]!.length - lines[after]!.trimStart().length === catchIndent) break;
+    }
+    contexts.push(lines.slice(start, end + 1).join("\n"));
+  }
+  const words = new Set(contexts.join("\n").match(/[A-Za-z_$][\w$]*/g) ?? []);
+  return (topLevelUnits(source) ?? []).flatMap((unit) => unit.imports && unit.names?.some((name) => words.has(name))
+    ? relativeReviewModules(path, lines.slice(unit.start - 1, unit.end).join("\n"))
+    : []);
+}
+
 async function reviewSignaturePaths(git: GitText, sha: string, signature: readonly string[]) {
   // The installed policy also recognizes ledger reasons from trees that predate the classifier's extraction.
   const historical = await reviewerSourceAt(git, sha, REVIEW_OUTCOME_CLASSIFIER);
@@ -1218,7 +1248,7 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
     const source = stripComments(raw);
     if (!emitsReviewSignature(source, signature)) continue;
     (historical === undefined ? paths : emitters).add(path);
-    const imports = historical === undefined ? relativeReviewModules(path, source) : signatureImports(path, raw, signature);
+    const imports = signatureImports(path, raw, signature);
     for (const imported of imports) paths.add(imported);
     if (path === REVIEW_OUTCOME_CLASSIFIER) continue;
     importedEmitter = true;
@@ -1230,19 +1260,24 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
   }
   if (importedEmitter) {
     paths.add(REVIEW_OUTCOME_CLASSIFIER);
-    if (historical === undefined) {
-      for (const imported of relativeReviewModules(REVIEW_OUTCOME_CLASSIFIER, policy)) paths.add(imported);
+    // Semantic refusal reasons are selected from the parsed verdicts. Follow those specific
+    // parser declarations below instead of admitting every module imported by review.ts.
+    const classifierImports = relativeReviewModules(REVIEW_OUTCOME_CLASSIFIER, policy);
+    if (classifierImports.includes(REVIEW_HELPERS)) {
+      reviewSymbols.add("parseReviewerVerdicts");
+      reviewSymbols.add("parseReviewerUnable");
     }
   }
   if (signature.includes(DOWNGRADE_UNCLASSIFIED)) reviewSymbols.add("classifyDowngrade");
-  if (historical !== undefined && (paths.has(REVIEW_OUTCOME_CLASSIFIER) || emitters.has(REVIEW_OUTCOME_CLASSIFIER))) {
+  if (paths.has(REVIEW_OUTCOME_CLASSIFIER) || emitters.has(REVIEW_OUTCOME_CLASSIFIER)) {
     // The classifier imports a large review library, but a registry edit there cannot change
     // setup admission or verdict parsing. Require evidence at the actual call or emitting site.
     paths.delete(REVIEW_HELPERS);
     const command = await reviewerSourceAt(git, sha, REVIEW_COMMAND);
-    if (command !== undefined && emitsReviewSignature(stripComments(command), signature)) emitters.add(REVIEW_COMMAND);
-  } else {
-    reviewSymbols.clear();
+    if (command !== undefined && emitsReviewSignature(stripComments(command), signature)) {
+      emitters.add(REVIEW_COMMAND);
+      for (const imported of setupSignatureImports(REVIEW_COMMAND, command, signature)) paths.add(imported);
+    }
   }
   return { paths, emitters, reviewSymbols };
 }

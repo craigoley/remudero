@@ -116,6 +116,36 @@ test("W1-T15039 criterion 1: an earlier registry edit is skipped for the merge t
   assert.deepEqual(reverts, [later]);
 });
 
+test("W1-T15039 criterion 1 class: setup refusal follows the failing module imported by its branch", async (t) => {
+  const reason = "semantic-setup-unavailable";
+  const repo = gitRepo({ scope: t });
+  const healthy = commit(repo, "healthy setup path (#130)", {
+    [classifier]: `export function classify(input) { if (input.setup_unavailable) return { reason: "${reason}" }; return { reason: "review-gates-complete" }; }`,
+    [command]: [
+      `import { resolveMount } from "../../lib/mounts.js";`,
+      "export async function review() {",
+      "  try {",
+      "    return resolveMount();",
+      "  } catch (error) {",
+      `    log("review.semantic_setup_refused", { reason: "${reason}" });`,
+      "  }",
+      "}",
+    ].join("\n"),
+    "src/lib/mounts.ts": "export function resolveMount() { return true; }\n",
+    [review]: reviewerLibrary(["core"]),
+  });
+  const registry = commit(repo, "add an unrelated review registry entry (#131)", {
+    [review]: reviewerLibrary(["core", "console"]),
+  });
+  const mountChange = commit(repo, "change reviewer mount setup (#132)", {
+    "src/lib/mounts.ts": "export function resolveMount() { throw new Error('mount unavailable'); }\n",
+  });
+  const { incident, reverts } = await regress(repo, healthy, mountChange, reason);
+  assert.equal(incident.offending?.sha, mountChange);
+  assert.notEqual(incident.offending?.sha, registry);
+  assert.deepEqual(reverts, [mountChange]);
+});
+
 test("W1-T15039 criterion 2: a registry-only range escalates with blame unavailable and requests no revert", async (t) => {
   const { repo, healthy, registry } = history(t);
   const { incident, issues, reverts, decision } = await regress(repo, healthy, registry);
@@ -124,6 +154,23 @@ test("W1-T15039 criterion 2: a registry-only range escalates with blame unavaila
   assert.ok(issues[0]?.includes(incident.offendingUnavailable));
   assert.deepEqual(reverts, []);
   assert.equal(decision.route, "normal");
+});
+
+test("W1-T15039 criterion 2 class: legacy trees do not inherit the current classifier's broad imports", async (t) => {
+  const repo = gitRepo({ scope: t });
+  const legacyEmitter = "src/lib/required-semantic-review.ts";
+  const healthy = commit(repo, "healthy legacy reviewer (#140)", {
+    [legacyEmitter]: `export function refusal() { return "${signature}"; }`,
+    [review]: reviewerLibrary(["core"]),
+  });
+  const registry = commit(repo, "add a legacy registry entry (#141)", {
+    [review]: reviewerLibrary(["core", "console"]),
+  });
+  const { incident, issues, reverts } = await regress(repo, healthy, registry);
+  assert.equal(incident.offending, null);
+  assert.equal(incident.offendingUnavailable, `no merge in range reaches ${signature}`);
+  assert.ok(issues[0]?.includes(incident.offendingUnavailable));
+  assert.deepEqual(reverts, []);
 });
 
 test("W1-T15039: classifier-imported verdict parsing can emit the incident signature", async (t) => {
