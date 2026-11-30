@@ -24188,7 +24188,7 @@ export function createSweepFixAdmissionController(input: {
       }
       const paired = new Set(claimed.map((reservation) => reservation.matched).filter((id): id is string => id !== undefined));
       const candidates = (reservation: FlowFixReservation): string[] => live
-        .filter((entry) => !reservation.baseline?.has(entry.id) && !paired.has(entry.id))
+        .filter((entry) => reservation.baseline?.has(entry.id) !== true && !paired.has(entry.id))
         .map((entry) => entry.id);
       const unmatched = claimed.filter((reservation) => reservation.matched === undefined)
         .map((reservation) => ({ reservation, count: candidates(reservation).length }))
