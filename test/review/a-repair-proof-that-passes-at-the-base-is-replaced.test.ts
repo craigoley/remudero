@@ -152,7 +152,15 @@ test("W1-T15040 criterion 1: an add-only merge yields a surviving test proof tha
 
 test("W1-T15040 criterion 2: stale proof candidates with no fallback anchor leave a revert without a proof", async () => {
   const revertDiff = ["diff --git a/README.md b/README.md", "--- a/README.md", "+++ /dev/null", "@@ -1 +0,0 @@", "-an add-only merge"].join("\n");
-  const groups = revertProofGroups({ offendingSha: "abc123" }, { testFiles: [SUITE], revertDiff });
-  const proof = `unit test: ${SUITE}`;
-  assert.deepEqual(await selectRevertProofs(groups, grades({ [proof]: "stale" })), { criteria: [], stale: [proof] });
+  const request = { offendingSha: "abc123" };
+  const testFiles = [SUITE, CONTAINMENT];
+  const initial = mainRepairRevertCriteria(request, { testFiles, revertDiff });
+  const groups = () => revertProofGroups(request, { testFiles, revertDiff });
+  const staleProofs = [`unit test: ${SUITE}`, `unit test: ${CONTAINMENT}`];
+  assert.deepEqual(await selectRevertProofs(groups(), async () => "stale"), { criteria: [], stale: staleProofs });
+  assert.deepEqual(await selectRevertProofs(groups(), grades({ [staleProofs[0]!]: "stale" })), {
+    criteria: [initial[1]], stale: staleProofs.slice(0, 1),
+  });
+  assert.deepEqual(await selectRevertProofs(groups(), async () => "unknown"), { criteria: initial, stale: [] });
+  assert.deepEqual(await selectRevertProofs(groups()), { criteria: initial, stale: [] });
 });

@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { parseAcceptanceBlock } from "#src/lib/review.js";
 import type { AsyncIssueGateway } from "../src/lib/escalate.js";
 import type { Config } from "../src/lib/config.js";
 import {
@@ -404,6 +405,24 @@ test("W1-T15040 criterion 2: a stale revert proof reaches MAIN-HEALTH without pu
 
     await rig(w, lane, ledgerPath).observe();
     assert.equal(lane.reverts.length, 1, "the recorded refusal survives a restart");
+  } finally {
+    git.cleanup();
+  }
+});
+
+test("W1-T15040 criterion 2: an unreadable merge base leaves revert proofs ungraded and the PR can open", async () => {
+  const git = gitFixture({ addOnly: true });
+  try {
+    const request = revertRequest(git.offending);
+    const testFiles = ["test/repair.test.ts", "test/recovery.test.ts"];
+    assert.deepEqual(await git.revert(request, testFiles, () => undefined), { prUrl: REVERT_PR });
+    assert.deepEqual(parseAcceptanceBlock(git.prs[0]!.body!).map(({ proof }) => proof), testFiles.map((path) => `unit test: ${path}`));
+    assert.equal(rowsOf(join(git.root, "ledger.ndjson"), "main-repair.revert_pr_opened")[0]?.proofs_ungraded, true);
+
+    assert.deepEqual(await git.revert(request, [], () => undefined), { prUrl: REVERT_PR });
+    assert.deepEqual(parseAcceptanceBlock(git.prs[1]!.body!).map(({ proof }) => proof), [
+      "grep: ^export function acceptanceAuthorTimeCheck in src/lib/review.ts",
+    ]);
   } finally {
     git.cleanup();
   }

@@ -213,10 +213,10 @@ export function mainRepairRevertCriteria(
   return revertProofGroups(request, evidence).next().value ?? [];
 }
 
-/** Prefer the first group with a proof that passes at head and misses at base. Grade each distinct proof once. */
+/** Prefer the first group with a proof that has not been proven stale. Grade each distinct proof once. */
 export async function selectRevertProofs(
   groups: Iterable<AcceptanceCriterion[]>,
-  grade: BaseProofGrader,
+  grade?: BaseProofGrader,
 ): Promise<{ criteria: AcceptanceCriterion[]; stale: string[] }> {
   const seen = new Set<string>();
   const stale: string[] = [];
@@ -226,9 +226,9 @@ export async function selectRevertProofs(
       const { proof } = criterion;
       if (seen.has(proof)) continue;
       seen.add(proof);
-      const result = await grade(proof);
-      if (result === "discriminates") criteria.push(criterion);
+      const result = grade ? await grade(proof) : "unknown";
       if (result === "stale") stale.push(proof);
+      else criteria.push(criterion);
     }
     if (criteria.length > 0) return { criteria, stale };
   }
