@@ -2147,7 +2147,8 @@ function* triageRoute(
   };
   if (!execute) return deliverBecause(`no executor wired for ${action}`);
   if (cfg?.asyncExecutors && !allowAsyncJudge) return deliverBecause("action awaits the async sweep driver");
-  if (cfg?.pass === undefined || !takeAutoResolve(cfg.pass)) return deliverBecause("auto-resolve cap for this pass is unavailable or spent");
+  if (cfg?.pass === undefined) return deliverBecause("auto-resolve is not armed for this pass");
+  takeAutoResolve(cfg.pass);
   appendLedger(deps.ledgerPath, {
     run_id: deps.runId, task_id: e.taskId, step: "escalation.auto_resolve_attempted",
     class: e.class, triage_action: action, head_sha: e.headSha, contract_revision: e.contractRevision,

@@ -168,7 +168,7 @@ test("W1-T8868: an escalation is triaged before it reaches the operator", async 
   assert.match(actIssues.comments[0], /plan_amendment_pr.*opened plan-only PR #1/s);
   assert.ok(rows(alp).some((r) => r.step === "escalation.auto_resolve_started" && r.triage_action === "plan_amendment_pr"));
 
-  // an unwired executor, a failing executor and a spent pass cap all fall back to needs-human
+  // an unwired executor and a failing executor fall back to needs-human
   const unwired = gateway();
   escalate(staleProof(), { issues: unwired, ledgerPath: ledger(), runId: "r", triage: { mode: "act" } });
   assert.ok(unwired.calls[0].labels.includes(NEEDS_HUMAN_LABEL));
@@ -180,12 +180,14 @@ test("W1-T8868: an escalation is triaged before it reaches the operator", async 
     triage: { mode: "act", pass: newTriagePass(), execute: { plan_amendment_pr: () => { throw new Error("nope"); } } },
   });
   assert.ok(failing.calls[0].labels.includes(NEEDS_HUMAN_LABEL));
-  const pass = newTriagePass(1);
-  const capped = gateway();
+  // W1-T15408: no count bounds a pass: every qualifying escalation is answered by its own executor run
+  const pass = newTriagePass();
+  const uncapped = gateway();
   const cfg = { mode: "act", pass, execute: { plan_amendment_pr: () => "done" } } as const;
-  escalate(staleProof(), { issues: capped, ledgerPath: ledger(), runId: "r", triage: cfg });
-  escalate({ ...staleProof(), taskId: "W1-TT" }, { issues: capped, ledgerPath: ledger(), runId: "r", triage: cfg });
-  assert.deepEqual(capped.calls.map((c) => c.labels.includes(FLEET_NOTICE_LABEL)), [true, false], "cap of 1 per pass");
+  const keys = Array.from({ length: 7 }, (_, i) => `W1-TT${i}`);
+  for (const taskId of keys) escalate({ ...staleProof(), taskId }, { issues: uncapped, ledgerPath: ledger(), runId: "r", triage: cfg });
+  assert.deepEqual(uncapped.calls.map((c) => c.labels.includes(FLEET_NOTICE_LABEL)), keys.map(() => true), "W1-T15408 no per-pass auto-resolve cap");
+  assert.equal(pass.used, keys.length);
 
   // act mode never auto-resolves a MANUAL escalation, even with an executor wired for it
   const manual = gateway();
@@ -197,13 +199,11 @@ test("W1-T8868: an escalation is triaged before it reaches the operator", async 
   });
   assert.ok(manual.calls[0].labels.includes(NEEDS_HUMAN_LABEL));
 
-  // ── policy: absent or unreadable is shadow; the per-pass cap never exceeds 5 ──────────────
+  // ── policy: absent or unreadable is shadow; a legacy per-pass count bounds nothing (W1-T15408) ──
   assert.equal(parseEscalationTriagePolicy({}).mode, "shadow");
   assert.equal(parseEscalationTriagePolicy({ escalationTriage: "act" }).mode, "shadow");
-  assert.deepEqual(parseEscalationTriagePolicy({ escalationTriage: { mode: "act", maxAutoResolvesPerPass: 99 } }), {
-    mode: "act",
-    maxAutoResolvesPerPass: 5,
-  });
+  assert.deepEqual(parseEscalationTriagePolicy({ escalationTriage: { mode: "act", maxAutoResolvesPerPass: 99 } }), { mode: "act" });
+  assert.deepEqual(parseEscalationTriagePolicy({ escalationTriage: { mode: "act" } }), { mode: "act" });
 });
 
 test("W1-T8868: a judged producer inherits the installed policy and executors", async () => {
@@ -376,7 +376,7 @@ test("W1-T8868: stale demotion awaits the write and records a rejected write", a
   assert.match(String(logged.find((l) => l.step === "sweep.escalation_rejudge_demote_failed")?.extra?.error), /label write refused/);
 });
 
-test("W1-T8868: the runtime shares five actions across birth and stale issues", async () => {
+test("W1-T15408: the runtime answers every qualifying escalation, with no five-action bound", async () => {
   const root = mkdtempSync(join(tmpdir(), "rmd-triage-runtime-"));
   const runtime = buildEscalationTriageRuntime({ root, config: { root } as Config, owner: "o", repo: "r" }, {
     readPolicy: () => ({ escalationTriage: { mode: "act", maxAutoResolvesPerPass: 5 } }),
@@ -390,9 +390,9 @@ test("W1-T8868: the runtime shares five actions across birth and stale issues", 
       issues, ledgerPath: lp, runId: "pass", triage: runtime({ issues, ledgerPath: lp, runId: "pass" }),
     });
   }
-  assert.equal(rows(lp).filter((r) => r.step === "escalation.auto_resolve_attempted").length, 5);
-  assert.ok(issues.calls.slice(0, 5).every((c) => c.labels.includes(FLEET_NOTICE_LABEL)));
-  assert.ok(issues.calls[5].labels.includes(NEEDS_HUMAN_LABEL));
+  assert.equal(rows(lp).filter((r) => r.step === "escalation.auto_resolve_attempted").length, 6);
+  assert.ok(issues.calls.every((c) => c.labels.includes(FLEET_NOTICE_LABEL)));
+  assert.ok(!rows(lp).some((r) => r.step === "escalation.auto_resolve_declined"));
 });
 
 // ── the production executors, driven through their real defaults ─────────────────────────────

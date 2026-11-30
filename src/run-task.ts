@@ -3303,7 +3303,7 @@ export function buildEscalationTriageRuntime(
   };
   return Object.assign((deps: EscalateDeps<AsyncIssueGateway>): EscalateTriageSettings => {
     const policy = parseEscalationTriagePolicy((io.readPolicy ?? (() => readEscalationTriagePolicySource(root)))());
-    pass ??= newTriagePass(policy.maxAutoResolvesPerPass);
+    pass ??= newTriagePass();
     const receipts = new Map<string, string>();
     return {
       mode: policy.mode, pass, asyncExecutors: true,
