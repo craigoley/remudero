@@ -294,9 +294,7 @@ function pairsInHunks(hunks: readonly SourceHunk[], before?: CodeByPath, after?:
 
 /** Project full-file tokens onto the changed Git lines. Portions of a multiline literal stay opaque. */
 function namesOnLines(path: string, source: string, changed: ReadonlySet<number>): Map<number, NameToken[]> {
-  const { code, literals } = scriptProducerSource(path, source);
-  const values = /\.[cm]?tsx?$/i.test(path) ? valueSyntax(code) : code;
-  const tokens = [...scanSourceTokens(code, values), ...literals].sort((a, b) => a.start - b.start);
+  const { tokens, values } = producerTokens(path, source);
   const inferred = values === undefined ? typePositions(tokens) : undefined;
   const result = new Map<number, NameToken[]>();
   let start = 0, firstToken = 0;
@@ -368,29 +366,173 @@ function wholeNameAt(text: string, at: number, old: string): boolean {
 
 type ReaderLiteral = { text: string; start: number };
 
-// Shell hashes need a word boundary. Quoted hashes and escaped spaces remain part of the word.
-const SHELL_SOURCE_TOKEN = /\\[\s\S]|(?<comment>(?:^|[\s;|&()<>])#[^\r\n]*)|(?<literal>"(?:\\[\s\S]|[^"\\])*"|'[^']*')/g;
+const SHELL_PATH = /\.(?:ba|z|k)?sh$/i;
+const SHELL_BACKTICK = String.fromCharCode(96);
+const SHELL_KEYWORDS = new Set(["if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "until", "case", "esac", "function", "select", "time"]);
+type ShellHere = { marker: string; stripTabs: boolean; expand: boolean };
+
+/** Shell owns its lexical boundaries. A glob is ordinary code, and heredoc payload cannot change quote state. */
+function shellSourceTokens(source: string): SourceToken[] {
+  const tokens: SourceToken[] = [];
+  const name = /[A-Za-z_]\w*/y;
+  const redirect = /<<(-?)[ \t]*(?:'([^'\r\n]*)'|"([^"\r\n]*)"|(\\?)([\w.-]+))/y;
+  let at = 0;
+
+  function emit(start: number, kind = SyntaxKind.Unknown): void {
+    if (start < at) tokens.push({ start, kind, text: source.slice(start, at) });
+  }
+
+  function takeName(variable: boolean): boolean {
+    name.lastIndex = at;
+    const match = name.exec(source);
+    if (!match) return false;
+    const start = at;
+    at = name.lastIndex;
+    emit(start, !variable && SHELL_KEYWORDS.has(match[0]) ? SyntaxKind.Unknown : SyntaxKind.Identifier);
+    return true;
+  }
+
+  function takeExpansion(): boolean {
+    const start = at;
+    const opening = source[at] === SHELL_BACKTICK ? SHELL_BACKTICK
+      : source.startsWith("$((", at) ? "$((" : source.slice(at, at + 2);
+    const close = opening === "$((" ? "))" : opening === "$(" ? ")" : opening === "${" ? "}"
+      : opening === SHELL_BACKTICK ? SHELL_BACKTICK : undefined;
+    if (close !== undefined) {
+      at += opening.length;
+      emit(start);
+      scanCode(close);
+      return true;
+    }
+    if (source[at] !== "$" || !/^[A-Za-z_0-9#?*$!@-]$/.test(source[at + 1] ?? "")) return false;
+    at++;
+    emit(start);
+    if (!takeName(true)) {
+      const parameter = at++;
+      emit(parameter);
+    }
+    return true;
+  }
+
+  function scanLiteral(limit: number, closing?: string): void {
+    let start = at;
+    if (closing !== undefined) at++;
+    while (at < limit) {
+      const char = source[at];
+      if (char === closing) { at++; break; }
+      if (closing !== "'" && char === "\\") { at = Math.min(at + 2, limit); continue; }
+      if (closing !== "'" && (char === "$" || char === SHELL_BACKTICK)) {
+        const previous = at;
+        const first = tokens.length;
+        if (takeExpansion()) {
+          if (start < previous) tokens.splice(first, 0, {
+            start, kind: SyntaxKind.StringLiteral, text: source.slice(start, previous),
+          });
+          start = at;
+          continue;
+        }
+      }
+      at++;
+    }
+    emit(start, SyntaxKind.StringLiteral);
+  }
+
+  function scanHere({ marker, stripTabs, expand }: ShellHere): void {
+    const start = at;
+    let bodyEnd = at, after = at;
+    while (bodyEnd < source.length) {
+      const newline = source.indexOf("\n", bodyEnd);
+      after = newline < 0 ? source.length : newline + 1;
+      const line = source.slice(bodyEnd, after).replace(/\r?\n$/, "");
+      if ((stripTabs ? line.replace(/^\t+/, "") : line) === marker) break;
+      bodyEnd = after;
+    }
+    if (expand) scanLiteral(bodyEnd);
+    else {
+      at = bodyEnd;
+      emit(start, SyntaxKind.StringLiteral);
+    }
+    at = after;
+  }
+
+  function scanCode(end?: string): void {
+    const pending: ShellHere[] = [];
+    let wordStart = true;
+    while (at < source.length) {
+      const char = source[at]!;
+      const start = at;
+      if (end !== undefined && source.startsWith(end, at)) {
+        at += end.length;
+        emit(start);
+        return;
+      }
+      if (char === "#" && wordStart && end !== "}" && end !== "))") {
+        const newline = source.indexOf("\n", at);
+        at = newline < 0 ? source.length : newline;
+        continue;
+      }
+      if (/\s/.test(char)) {
+        at++;
+        wordStart = true;
+        if (char === "\n") for (const here of pending.splice(0)) scanHere(here);
+        continue;
+      }
+      if (char === "'" || char === '"') scanLiteral(source.length, char);
+      else if (char === "\\") {
+        at = Math.min(at + 2, source.length);
+        if (source[start + 1] === "\n") continue;
+        emit(start);
+      } else if ((char === "$" || char === SHELL_BACKTICK) && takeExpansion()) {
+        // The expansion supplies its own code and literal spans.
+      } else if (char === "(" && end !== "}") {
+        const arithmetic = source.startsWith("((", at);
+        at += arithmetic ? 2 : 1;
+        emit(start);
+        scanCode(arithmetic ? "))" : ")");
+      } else if (char === "<" && end !== "))" && source.startsWith("<<", at)) {
+        redirect.lastIndex = at;
+        const match = redirect.exec(source);
+        if (match) {
+          const [, tabs, single, double, backslash, bare] = match;
+          pending.push({ marker: single ?? double ?? bare!, stripTabs: tabs === "-", expand: backslash === "" });
+          at = redirect.lastIndex;
+        } else at += source.startsWith("<<<", at) ? 3 : 2;
+        emit(start);
+      } else if (!takeName(false)) {
+        at++;
+        emit(start);
+      }
+      wordStart = at === start + 1 && /[;|&()<>]/.test(char);
+    }
+  }
+
+  scanCode();
+  return tokens;
+}
+
 // In Python a hash starts a comment outside quotes, including triple-quoted strings across lines.
 const PYTHON_SOURCE_TOKEN = /(?<comment>#[^\r\n]*)|(?<literal>"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*')/g;
 
-function* scriptReaderLiterals(source: string, tokens: RegExp): Generator<ReaderLiteral> {
-  for (const match of source.matchAll(tokens)) {
+function* pythonReaderLiterals(source: string): Generator<ReaderLiteral> {
+  for (const match of source.matchAll(PYTHON_SOURCE_TOKEN)) {
     if (match.groups?.literal !== undefined) yield { text: match[0], start: match.index };
   }
 }
 
-function scriptProducerSource(path: string, source: string): {
-  code: string; literals: Array<ReaderLiteral & { kind: SyntaxKind }>;
-} {
-  const literals: Array<ReaderLiteral & { kind: SyntaxKind }> = [];
-  const pattern = /\.(?:ba|z|k)?sh$/i.test(path) ? SHELL_SOURCE_TOKEN : /\.pyw?$/i.test(path) ? PYTHON_SOURCE_TOKEN : undefined;
-  if (!pattern) return { code: source, literals };
-  // Remove comments and save quoted tokens as opaque data. Preserve offsets for the Git line projection.
-  const code = source.replace(pattern, (text, comment, literal, start) => {
+function producerTokens(path: string, source: string): { tokens: SourceToken[]; values: string | undefined } {
+  if (SHELL_PATH.test(path)) return { tokens: shellSourceTokens(source), values: source };
+  const literals: SourceToken[] = [];
+  // Remove Python comments and save quoted tokens as opaque data, preserving offsets for the line projection.
+  const code = /\.pyw?$/i.test(path) ? source.replace(PYTHON_SOURCE_TOKEN, (text, _comment, literal, start) => {
     if (literal !== undefined) literals.push({ text, start, kind: SyntaxKind.StringLiteral });
-    return comment !== undefined || literal !== undefined ? text.replace(/[^\r\n]/g, " ") : text;
-  });
-  return { code, literals };
+    return text.replace(/[^\r\n]/g, " ");
+  }) : source;
+  const values = /\.[cm]?tsx?$/i.test(path) ? valueSyntax(code) : code;
+  return { tokens: [...scanSourceTokens(code, values), ...literals].sort((a, b) => a.start - b.start), values };
+}
+
+function shellReaderLiterals(source: string): ReaderLiteral[] {
+  return shellSourceTokens(source).filter(({ kind }) => kind === SyntaxKind.StringLiteral);
 }
 
 /** Reader locations use the source language's comment and string boundaries. */
@@ -408,7 +550,7 @@ function* readerLiterals(path: string, source: string): Generator<ReaderLiteral>
             const header = "props" in token ? token.props : [];
             const start = token.offset + header.reduce((size, prop) =>
               size + ("source" in prop ? prop.source.length : 0), 0);
-            for (const literal of scriptReaderLiterals(token.source, SHELL_SOURCE_TOKEN)) {
+            for (const literal of shellReaderLiterals(token.source)) {
               literals.push({ text: literal.text, start: start + literal.start });
             }
           }
@@ -418,12 +560,12 @@ function* readerLiterals(path: string, source: string): Generator<ReaderLiteral>
     }
     return;
   }
-  if (/\.(?:ba|z|k)?sh$/i.test(path)) {
-    yield* scriptReaderLiterals(source, SHELL_SOURCE_TOKEN);
+  if (SHELL_PATH.test(path)) {
+    yield* shellReaderLiterals(source);
     return;
   }
   if (/\.pyw?$/i.test(path)) {
-    yield* scriptReaderLiterals(source, PYTHON_SOURCE_TOKEN);
+    yield* pythonReaderLiterals(source);
     return;
   }
   const values = /\.[cm]?tsx?$/i.test(path) && /!\s*\//.test(source) ? valueSyntax(source) : undefined;
