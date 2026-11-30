@@ -759,6 +759,8 @@ export type PromisedFollowUpObservation =
   | { state: "unknown"; reason: string; cause?: "promise-harvest-incomplete" };
 
 export interface ReviewEvidence {
+  /** True when the criteria were loaded from the task record, even if it declares no files. */
+  criteriaFromTaskRecord?: boolean;
   /** W1-T14195: the verified mover removal (one or more receipts) this pull request is, read by the caller from both repositories. Present and
    *  `verified`, with a diff that is exactly the receipt's one deletion, an empty criteria list is not a refusal. */
   moverRemoval?: MoverRemovalVerdict;
@@ -4561,6 +4563,8 @@ export interface ProofExecContext {
    *  being scored `executed_fail` — the union of {@link shardDeclaredFilesInDiff}'s read of THIS
    *  diff's own added shard(s) and, when a task id resolved, that task's declared `files:`. */
   forwardReferenceFiles?: ReadonlySet<string>;
+  /** Omit absent exact-path unit tests that belong to the resolved filing's build. */
+  filingBuildCriteria?: boolean;
   /** True when THIS diff changes only plan/docs — a FILING PR (W1-T2737), supplied from the same `planOnly` {@link
    *  judgeReview} computes. WHY THE GREP CARVE-OUT NEEDS IT AND THE `unit test:` ONE DOES NOT: on the BUILD PR the
    *  same paths are declared either way, but the `unit test:` arm is filing-scoped by its `!existsSync` half, while a
@@ -5002,7 +5006,7 @@ export function judgeCriterion(
         filingScopeHead &&
         whitelisted.kind === "test" &&
         !whitelisted.nameFiltered &&
-        execCtx.forwardReferenceFiles?.has(whitelisted.label) === true &&
+        (execCtx.filingBuildCriteria === true || execCtx.forwardReferenceFiles?.has(whitelisted.label) === true) &&
         !existsSync(join(execCtx.cwd, whitelisted.label));
       // The same forward-reference judgement for the dialect `callSiteViolations` mandates (W1-T2737). Computed here
       // beside its `unit test:` sibling so the two read together, but CONSUMED only in the post-execution failure
@@ -5015,10 +5019,7 @@ export function judgeCriterion(
       if (forwardReference) {
         proofExec = "not_yet_built";
         proofSkip = "forward-reference";
-        reason =
-          `${reason} — NOTE: proof names ${whitelisted.label}, absent on the PR head but declared in ` +
-          `this diff's own plan shard \`files:\` — a forward reference to work not yet built, not a ` +
-          `failure; not executed, keyword floor applied`;
+        reason = filingForwardReason(reason, whitelisted, whitelisted.label);
       } else {
         const rawExec = execCtx.exec ?? execWhitelistedProof;
         const exec = execCtx.executionLoadsRecorded ? rawExec : memoizeProofExecutor(rawExec, execCtx.sampleLoad).exec;
@@ -6752,11 +6753,9 @@ export function judgeReview(
   const diffFiles = changedFiles(walkDiff(evidence.diff));
   const enforcementData = enforcementDataInDiff(diffFiles);
   const planOnly = planOnlyFromFiles(diffFiles, enforcementData);
-  // `taskDeclaredFiles` is the resolved-task signal throughout this module. On the only arm changed here — a plan-only
-  // diff — it means the criteria were loaded from the task shard rather than parsed from the PR body, so the proof
-  // arrived with the criteria and its filename cannot be evidence about the body (W1-T2713). BOTH arms score against
-  // the report; see judgeCriterion's `floorKeywords` doc for why no arm may read the criterion itself (R-15).
-  const filingUsesBuildCriteria = planOnly && (evidence.taskDeclaredFiles?.length ?? 0) > 0;
+  // Keep the scope-derived default for callers that supply task files without criteria provenance.
+  const criteriaFromTaskRecord = evidence.criteriaFromTaskRecord ?? ((evidence.taskDeclaredFiles?.length ?? 0) > 0);
+  const filingUsesBuildCriteria = planOnly && criteriaFromTaskRecord;
   const floorKeywords = filingUsesBuildCriteria ? "claim" : "proof";
   // Read straight off THIS diff, never off a resolved task id (W1-T456, DEFECT A): a filing PR carries no
   // `Remudero-Task:` trailer (#1527), so there is no id to look `files:` up against. Unioned with a resolved task's
@@ -6784,6 +6783,7 @@ export function judgeReview(
         baseIsCheckout: evidence.baseIsCheckout,
         addedTestFiles: evidence.addedTestFiles,
         forwardReferenceFiles,
+        filingBuildCriteria: filingUsesBuildCriteria,
         // W1-T2737: the SAME `planOnly` computed above — one derivation, so the reviewer's
         // scope judgement and the forward-reference carve-out can never disagree.
         planOnlyDiff: planOnly,

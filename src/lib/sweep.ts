@@ -4181,13 +4181,15 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         // W1-T9114: a full review the installed host starts as a run child is not run (or waited for) here. The registry holds its
         // mutex key until settlement; its slot ends at the observed posted phase (W1-T11151). A restart adopts it.
         const reviewKey = reviewOutcomeKeyForPr(pr);
+        const planLane = reviewsInPlanLane(pr);
+        const reviewPr = pr.planFilingSource === "emitter-ledger" ? { ...pr, isPlanFiling: planLane } : pr;
         const hosted = mode.kind === "full-review"
-          ? await installedWorkHost?.spawnReview({ pr, reviewKey, reviewAttemptId }) : undefined;
+          ? await installedWorkHost?.spawnReview({ pr: reviewPr, reviewKey, reviewAttemptId, planLane }) : undefined;
         if (hosted !== undefined) {
           // W1-T15116: the launched child's pid (run-child.ts spawnReview), so memory.high admission reads its own live RSS.
           void adoptChildWork({
             runId: hosted.runId, taskId: pr.taskId ?? `PR-${pr.prNumber}`, pid: hosted.pid,
-            work: { kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey, planLane: reviewsInPlanLane(pr) },
+            work: { kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey, planLane },
             settled: hosted.settled, readPhase: hosted.readPhase,
             ...(hosted.acknowledge === undefined ? {} : { acknowledge: hosted.acknowledge }),
           }, log);
@@ -4206,7 +4208,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         }
         const exit = await reviewPhaseObserver.run(phase, async () =>
           mode.kind === "full-review" || !deps.reviewReuseRunner
-            ? await reviewRunner(pr.prNumber, pr.isPlanFiling, reviewAttemptId, phase, pr.excludeProviders)
+            ? await reviewRunner(pr.prNumber, reviewPr.isPlanFiling, reviewAttemptId, phase, pr.excludeProviders)
             : await deps.reviewReuseRunner(pr, mode, reviewAttemptId, phase));
         log("sweep.post_review.done", {
           ...(postedAtMs === undefined ? {} : { post_to_settle_ms: Math.max(0, systemClock.now() - postedAtMs) }),
@@ -23106,6 +23108,7 @@ export interface DetachedWorkHost {
     pr: { prNumber: number; headSha: string; taskId?: string; isPlanFiling?: boolean; excludeProviders?: readonly WorkerProviderId[] };
     reviewKey: string;
     reviewAttemptId: string | undefined;
+    planLane?: boolean;
   }) => Promise<ReviewChildLaunch | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` to stay in process. Absent: stay in process. */
   spawnFix?: (input: {
@@ -23410,7 +23413,8 @@ export function adoptChildWork(child: AdoptedWorkChild, log: (step: string, extr
   // Already settled in this process for this head: nothing to claim, post or acknowledge a second time.
   if (settledChildWork.has(childWorkSettleKey(child.runId, child.work.headSha))) return Promise.resolve();
   const { inputs, ...registered } = child.work;
-  const planLane = registered.planLane ?? (child.work.kind === "review" && inputs?.planOnlyFiling === true);
+  const persistedPlanLane = typeof inputs?.planLane === "boolean" ? inputs.planLane : inputs?.planOnlyFiling === true;
+  const planLane = child.work.kind === "review" && (registered.planLane ?? persistedPlanLane);
   const resumesFixCi = child.work.kind === "fix-dispatch" && (inputs?.resumesFixCi === true ||
     readFixDispatchEnvelope(inputs?.envelope)?.evidence.resumeCi !== undefined);
   registerChildWork({
@@ -34590,20 +34594,24 @@ function planLaneBoundForPass(deps: SweepDeps, policy: SweepPolicy, eligible: nu
 }
 const planOnlyHeadDiffs = new Map<number, { headSha: string; planOnly: boolean | undefined }>();
 
-/** W1-T11148: the plan lane is a plan filing, or an unread classification whose head diff the reviewer's predicate calls plan-only. */
+/** Wide review admission requires head-specific filing evidence when GitHub file classification is absent. */
 export function reviewsInPlanLane(pr: Pick<OpenPrView, "prNumber" | "headSha" | "isPlanFiling" | "planFilingSource">): boolean {
-  if (pr.isPlanFiling === true) return true;
-  const read = pr.planFilingSource === "unreadable" ? planOnlyHeadDiffs.get(pr.prNumber) : undefined;
+  if (!planLaneNeedsHeadDiff(pr)) return pr.isPlanFiling === true;
+  const read = planOnlyHeadDiffs.get(pr.prNumber);
   return read?.headSha === pr.headSha && read.planOnly === true;
 }
 
-/** Reads each review-eligible unread head's diff once per process; a failed read is remembered as unknown, so it stays code. */
+function planLaneNeedsHeadDiff(pr: Pick<OpenPrView, "planFilingSource">): boolean {
+  return pr.planFilingSource === "unreadable" || pr.planFilingSource === "emitter-ledger";
+}
+
+/** Reads each review-eligible unverified head once per process. A failed read keeps full-review accounting. */
 export async function resolveUnreadPlanLanes(
   openPrs: readonly OpenPrView[], deps: Pick<SweepDeps, "readPrHeadDiff">, policy: SweepPolicy, now: number,
 ): Promise<void> {
   const readDiff = deps.readPrHeadDiff;
   if (readDiff === undefined) return;
-  const unread = openPrs.filter((pr) => pr.isPlanFiling !== true && pr.planFilingSource === "unreadable" &&
+  const unread = openPrs.filter((pr) => planLaneNeedsHeadDiff(pr) &&
     planOnlyHeadDiffs.get(pr.prNumber)?.headSha !== pr.headSha &&
     isReviewLaneDisposition(deriveDisposition(pr, policy, now).disposition));
   for (const pr of unread) planOnlyHeadDiffs.set(pr.prNumber, { headSha: pr.headSha, planOnly: undefined });

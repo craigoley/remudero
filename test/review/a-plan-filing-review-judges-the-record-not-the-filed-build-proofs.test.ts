@@ -85,3 +85,23 @@ test("a proof that exists and fails still blocks a plan filing", (t) => {
   assert.equal(verdict.criteria[0]?.proof_exec, "executed_fail");
   assert.equal(unmetReviewCriteria(verdict.criteria).length, 1);
 });
+
+test("a resolved task without declared files defers its absent build proof to the build PR", (t) => {
+  const evidence = reviewEvidence(t);
+  const verdict = judgeReview(CRITERIA, { ...evidence,
+    diff: PLAN_DIFF.split("\n").slice(0, -2).join("\n").replace("+1,5", "+1,3"),
+    taskDeclaredFiles: undefined,
+    criteriaFromTaskRecord: true,
+    execProof: () => { assert.fail("the filing should not start an absent exact-path proof"); },
+  });
+  assert.equal(verdict.state, "success");
+  assert.equal(verdict.criteria[0]?.notApplicableToFiling, true);
+  assert.deepEqual(unmetReviewCriteria(verdict.criteria), []);
+});
+
+test("a proof supplied by the PR body retains its floor when task scope is available", (t) => {
+  const verdict = judgeReview(CRITERIA, { ...reviewEvidence(t), criteriaFromTaskRecord: false });
+  assert.equal(verdict.criteria[0]?.proof_exec, "not_yet_built");
+  assert.notEqual(verdict.criteria[0]?.notApplicableToFiling, true);
+  assert.equal(unmetReviewCriteria(verdict.criteria).length, 1);
+});

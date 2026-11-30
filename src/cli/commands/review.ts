@@ -1485,6 +1485,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   task: { catalog?: "public" | "ops"; id: string; title?: string; acceptance?: AcceptanceCriterion[]; files?: string[]; risk?: TaskRisk; budget_usd?: number; sourcePath?: string } & ReviewTaskNarrativeInput;
   /** W1-T14902 test seam: the named task's `dispatch_hold` reading. Omitted, the guarded poster reads it at main. */
   taskHold?: TaskHoldReading;
+  /** Whether the command resolved the acceptance criteria from the task record at this head. */
+  criteriaFromTaskRecord?: boolean;
   /** W1-T3704 (completed here) — injectable producer for the review-reuse pair recorded on this verdict's
    *  `review.posted` line (`own_diff_digest`/`merge_base_sha`). Production omits it and gets one
    *  best-effort REST compare against `main`; a test supplies a stub so it never reaches the
@@ -2049,6 +2051,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     addedTestFiles: args.addedTestFiles,
     // W1-T322: advisory-only inputs — see ReviewEvidence's own doc for both fields.
     taskDeclaredFiles: task.files,
+    criteriaFromTaskRecord: args.criteriaFromTaskRecord,
     openTaskIds: args.openTaskIds,
     moverRemoval: args.moverRemoval,
   };
@@ -4073,6 +4076,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
             onPhase: deps.onPhase,
             ...(deps.planLintRetryHead === undefined ? {} : { planLintRetryHead: deps.planLintRetryHead }),
             reviewReplaySetupInput: replaySetupInput,
+            criteriaFromTaskRecord: headTaskResolved && !criteriaFromBody,
             owner,
             repo,
             prUrl: view.url,
