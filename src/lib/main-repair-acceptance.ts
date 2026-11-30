@@ -210,19 +210,17 @@ function lineCountCriterion(path: string, line: string, text: string | undefined
 }
 
 function* removedDiffCriteria(diff: string | undefined, readFile: DiffAnchorFileReader): Generator<AcceptanceCriterion> {
-  let formerPath: string | undefined;
+  let diffPath: string | undefined;
   let path: string | undefined;
   let inHunk = false;
   for (const raw of (diff ?? "").split("\n").map((line) => line.replace(/\r$/, ""))) {
     if (raw.startsWith("diff --git ")) {
-      formerPath = undefined;
+      diffPath = /^diff --git a\/(\S+) b\/\1$/.exec(raw)?.[1];
       path = undefined;
       inHunk = false;
-    } else if (!inHunk && raw.startsWith("--- a/")) {
-      formerPath = raw.slice(6);
-    } else if (!inHunk && raw === "+++ /dev/null" && formerPath) {
-      const proof = fileStateProofText({ kind: "absent", path: formerPath });
-      if (proof) yield { claim: `the revert removes ${formerPath}`, proof };
+    } else if (!inHunk && raw.startsWith("deleted file mode ") && diffPath) {
+      const proof = fileStateProofText({ kind: "absent", path: diffPath });
+      if (proof) yield { claim: `the revert removes ${diffPath}`, proof };
     } else if (!inHunk && raw.startsWith("+++ b/")) {
       path = raw.slice(6);
     } else if (raw.startsWith("@@ ")) {

@@ -431,6 +431,7 @@ test("W1-T15040 criterion 2: an unreadable merge base leaves revert proofs ungra
 test("W1-T15040 criterion 1: a source-only addition opens with an executable absence check", async (t) => {
   const checks = [
     { addition: "file", pattern: /^grep: @file-absent in added\.txt$/ },
+    { addition: "empty-file", pattern: /^grep: @file-absent in added\.txt$/ },
     { addition: "line", pattern: /^grep: @line-count 0 [A-Za-z0-9_-]+ in census\.txt$/ },
   ] as const;
   for (const { addition, pattern } of checks) {
@@ -737,7 +738,7 @@ function revertRequest(offendingSha: string): MainRepairRevertRequest {
 }
 
 /** A real origin + clone: a green commit, the offending merge, and (for a conflict) a later edit. */
-function gitFixture(opts: { conflict?: boolean; addition?: "file" | "line"; duplicate?: boolean } = {}) {
+function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file" | "line"; duplicate?: boolean } = {}) {
   const root = tmpRoot();
   const originFixture = gitRepo({ bare: true, kind: "t6403-origin" });
   const origin = originFixture.dir;
@@ -759,8 +760,9 @@ function gitFixture(opts: { conflict?: boolean; addition?: "file" | "line"; dupl
   writeFileSync(join(repoDir, "census.txt"), clean);
   run(repoDir, "add", ".");
   run(repoDir, "commit", "--quiet", "-m", "green");
-  if (opts.addition === "file") writeFileSync(join(repoDir, "added.txt"), "introduced by #10092\n");
-  else if (opts.addition === "line") writeFileSync(join(repoDir, "census.txt"), "recorded 33/53\nintroduced by #10092\n");
+  if (opts.addition === "file" || opts.addition === "empty-file") {
+    writeFileSync(join(repoDir, "added.txt"), opts.addition === "file" ? "introduced by #10092\n" : "");
+  } else if (opts.addition === "line") writeFileSync(join(repoDir, "census.txt"), "recorded 33/53\nintroduced by #10092\n");
   else writeFileSync(join(repoDir, "census.txt"), opts.duplicate ? "recorded 33/53\n" : "recorded 32/52 by #10092\n");
   run(repoDir, "add", ".");
   run(repoDir, "commit", "--quiet", "-am", "test(review): witness timer progress (#10092)");
