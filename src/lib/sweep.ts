@@ -32388,7 +32388,7 @@ async function runSweepPinned(
         if (hold) return { outcome: "deferred", reason: hold };
         if (!hasCapturedMergeConflictEvidence(observed.mergeConflict))
           return { outcome: "deferred", reason: "conflicted files are unreadable" };
-        const newPathHold = live.taskId !== undefined &&
+        const newPathHold = live.taskId === undefined ? undefined :
           activeNewPathScopeRefusal(rows, live.taskId, live.prNumber, undefined);
         if (newPathHold !== undefined) {
           const revision = readWitnessContractRevision(newPathHold.taskId);
