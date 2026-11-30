@@ -256,7 +256,6 @@
     "dispatch.ops_task_hold_cleared",
     "dispatch.overlap_shadow",
     "dispatch.passed_over",
-    "dispatch.pick_scored",
     "dispatch.pool_failed",
     "dispatch.precondition_unmet",
     "dispatch.priority_reservation_released",
