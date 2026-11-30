@@ -131,3 +131,15 @@ test("W1-T15447 an unread or split history adds no exclusion and names why", () 
   assert.equal(split.excludeProviders, undefined);
   assert.equal(split.reason, "the judged head was reviewed by claude and codex");
 });
+
+test("W1-T15447 a verdict posted under a run with no reviewer row keeps the provider its provenance names", async () => {
+  // An outbox drain or a reused decision writes review.posted under its own run, which has no review.reviewer row.
+  const drained: Row = { ts: new Date(NOW - 5 * 60_000).toISOString(), run_id: "SWEEP-DRAIN-7", task_id: "W1-T15342",
+    step: "review.posted", pr_url: PR_URL, head_sha: OLD, state: "failure", evaluator_provenance: { provider: "codex" } };
+  const { pr, sticky } = await dispatched([drained]);
+  assert.deepEqual(pr.excludeProviders, ["claude", "cash", "openweight"], "every provider but the stamped judge is excluded");
+  assert.equal(sticky?.provider, "codex");
+  // The stamp wins over a same-run reviewer row that disagrees with it.
+  const stamped = judged(1, "claude").map((row) => row.step === "review.posted" ? { ...row, evaluator_provenance: { provider: "codex" } } : row);
+  assert.equal(stickyReviewerExclusion({ prUrl: PR_URL, headSha: HEAD }, stamped).provider, "codex");
+});
