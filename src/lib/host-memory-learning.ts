@@ -109,8 +109,11 @@ export interface LearnedEstimate {
 }
 
 /** W1-T13878: classes learned from concurrent RSS peaks first, read from the whole retained store file. The operator
- *  approved this loosening of the fix admission charge on 2026-11-19; other classes keep the legacy metric. */
-const CONCURRENT_FIRST_CLASSES: ReadonlySet<WorkerClass> = new Set<WorkerClass>(["fix"]);
+ *  approved this loosening of the fix admission charge on 2026-11-19, and of the whole-tree test charge on 2026-11-30
+ *  15:49Z ("Yes, use concurrent RSS like fix"): 0 of 2,078 test reservations in 24 h reached their ~2.6 GiB charge,
+ *  whose p90 was set by legacy-hwm fallback rows written when the concurrent walk failed. Other classes keep the
+ *  legacy metric. */
+const CONCURRENT_FIRST_CLASSES: ReadonlySet<WorkerClass> = new Set<WorkerClass>(["fix", "test"]);
 
 /** The decayed weighted quantile of `samples` with `priorMib` as a non-decaying pseudo-sample. Pure. */
 export function learnEstimate(
