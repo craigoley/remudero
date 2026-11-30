@@ -103,6 +103,15 @@ test("W1-T15413 criterion 1: a failing review is sampled again on the same input
   assert.equal(r.posted[0]?.state, "failure");
   const settledAt = r.rows.findIndex((row) => row.step === REVIEW_VERDICT_SETTLED_STEP);
   assert.ok(settledAt < r.rows.findIndex((row) => row.step === "review.posted"), "settled before it posts");
+
+  const omitted = `REVIEW_VERDICT 1: FAIL (c) — ${why} (1)\nREVIEW_VERDICT 3: PASS`;
+  const advisory = await review(t, [omitted, omitted], false);
+  assert.equal(advisory.spawns.length, 2, "agreeing samples that omit a criterion still settle after the second sample");
+  assert.equal(advisory.settled[0]!.flip, false);
+  assert.deepEqual(advisory.settled[0]!.settled, ["fail", "none", "pass"]);
+  assert.equal(advisory.verdict.state, "failure", "a settled failure still posts when another criterion has no vote");
+  assert.deepEqual(unmet(advisory.verdict), [1]);
+  assert.equal(advisory.posted[0]?.state, "failure");
 });
 
 test("W1-T15413 criterion 2: a flipped criterion takes a third sample and the majority stands", async (t) => {

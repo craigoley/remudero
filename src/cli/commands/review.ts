@@ -2066,6 +2066,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   let settledVerdictLines: string[] | undefined;
   let settledHistoryEvidence: ReturnType<typeof semanticSample>["historyEvidence"] | undefined;
   let settledNoMajority = false;
+  let settledFailure = false;
   if (planOnlySkip) {
     // The ledger must say WHICH PATH RAN. Without this row a skipped review and a completed one
     // differ only by the ABSENCE of `review.reviewer`, which is not something a query can count.
@@ -2316,6 +2317,7 @@ export async function runReview(host: ReviewCommandHost, args: {
           settledVerdictLines = settled.lines.flat();
           settledHistoryEvidence = settled.historyEvidence;
           settledNoMajority = settled.settledVotes.some((vote) => vote === "none");
+          settledFailure = settled.semantic.some((vote) => vote === false);
         }
         // The reviewer is fresh (no resume) — reap its SDK scratchpad now, before
         // withTempDir removes reviewCwd. Best-effort, guarded (lib/worker-scratch).
@@ -2363,7 +2365,9 @@ export async function runReview(host: ReviewCommandHost, args: {
   replayInput = { ...replayInput, stage: "semantic", plan_only: planOnlySkip,
     // A settled criterion with no majority is incomplete even in advisory mode: otherwise the proof floor could
     // turn a first-sample FAIL followed by errored/split samples into a success nobody voted for.
-    required_semantic: args.requireSemanticReview === true || settledNoMajority,
+    // Missing majority votes must never let the proof floor post a success. A separate, settled FAIL remains
+    // decisive, though: withholding the whole review would erase a failure that the samples agreed on.
+    required_semantic: args.requireSemanticReview === true || (settledNoMajority && !settledFailure),
     criteria_count: criteria.length, reviewer_outcome: outcome,
     verdict_lines: settledVerdictLines ?? recordedReviewVerdictLines(reviewerFindingText ?? "", criteria.length) };
   const completionDecision = classifyReviewOutcome(replayInput);
