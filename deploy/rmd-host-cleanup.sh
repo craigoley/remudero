@@ -386,17 +386,21 @@ summary_index() {
   SUMMARY_FREED_UNKNOWN[SUMMARY_INDEX]=0
   SUMMARY_COUNT=$(( SUMMARY_COUNT + 1 ))
 }
+summary_keep_path() {
+  summary_index "$1"
+  SUMMARY_PATHS+=("$2"); SUMMARY_PATH_KEYS+=("$SUMMARY_INDEX")
+}
 summary_decision() {
   case "$1" in
     "KEEP "*)
-      [ "${summary_parent_only:-0}" = 0 ] || return 0
-      summary_index "${summary_class:-pass}"
+      [ "${summary_skip_keep:-0}" = 0 ] || return 0
       if [ -n "${summary_path:-}" ] && [[
         "$1" == "KEEP $summary_path:"* || "$1" == "KEEP $summary_path/"* ||
         "$1" == "KEEP rm "*" $summary_path: audit log unwritable ("*
       ]]; then
-        SUMMARY_PATHS+=("$summary_path"); SUMMARY_PATH_KEYS+=("$SUMMARY_INDEX")
+        summary_keep_path "${summary_class:-pass}" "$summary_path"
       else
+        summary_index "${summary_class:-pass}"
         SUMMARY_UNKNOWN[SUMMARY_INDEX]=$(( SUMMARY_UNKNOWN[SUMMARY_INDEX] + 1 ))
       fi
       ;;
@@ -591,7 +595,11 @@ rotate_log() {
   case "$bytes" in ""|*[!0-9]*) return 0 ;; esac
   [ "$bytes" -gt $(( 10#$LOG_MAX_MB * 1048576 )) ] || return 0
   owner=$(stat -c %u -- "$f" 2>/dev/null || stat -f %u -- "$f" 2>/dev/null) || return 0
-  if [ "$owner" != "$RUN_UID" ]; then printf '%s\n' "KEEP $f: log rotation skipped (owner uid $owner, pass uid $RUN_UID)"; return 0; fi
+  if [ "$owner" != "$RUN_UID" ]; then
+    printf '%s\n' "KEEP $f: log rotation skipped (owner uid $owner, pass uid $RUN_UID)"
+    summary_keep_path log-rotation "$f"
+    return 0
+  fi
   if [ "$DRY_RUN" = 1 ]; then printf '%s\n' "DRYRUN would: rotate $f ($bytes bytes)"; return 0; fi
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   sib="$f.$stamp.gz"
@@ -1774,7 +1782,7 @@ keep_parent() {
   case "$PARENTS_LOGGED" in *":$1:"*) return ;; esac
   PARENTS_LOGGED="$PARENTS_LOGGED$1:"
   # The parent stays in place while its children supply their own keep or remove totals.
-  summary_parent_only=1 log "KEEP $1: workspace parent root"
+  summary_skip_keep=1 log "KEEP $1: workspace parent root"
 }
 # A keep marker whose first line is `keep-until: YYYY-MM-DD` (or JSON "until") lapses after that UTC date.
 MARKERS_SEEN="|"; TODAY_UTC="$(date -u +%Y-%m-%d)"
@@ -2414,7 +2422,7 @@ state_units() {
   done < <(printf '%s\n' "$STATE_PARENTS" | tr ':' '\n')
 }
 sweep_state_parent() {
-  local summary_class=sweep summary_path="$1"
+  local summary_class=sweep summary_path="${1%/}"
   local parent="${1%/}" unit STATE_REASON=""
   [ -d "$parent" ] || return
   keep_parent "$parent"
@@ -3213,6 +3221,14 @@ expire_preserved_copies() {
 # Codex rollout logs. On Azure ~/.codex IS $STATE_DISK/agent-codex (one bind mount), so these are
 # the same files DUMP_RESUMABLE_ROOTS keeps uncompressed for a resume; a resume happens within its
 # run, never a week later. On 2026-11-07 18,426 logs idle over 7 days held 10 GB of /mnt/rmd.
+keep_codex_session_dirs() {
+  local dir
+  summary_skip_keep=1 log "KEEP $CLEAN_HOME/.codex: $1"
+  for dir in "$CLEAN_HOME/.codex/sessions" "$CLEAN_HOME/.codex/archived_sessions"; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+    summary_keep_path codex-sessions "$dir"
+  done
+}
 sweep_codex_sessions() {
   local summary_class=codex-sessions summary_path=""
   local dir f bytes id mounts source dest extra resolved identity held hold_reason i cursor suffix
@@ -3220,20 +3236,20 @@ sweep_codex_sessions() {
   [ "$CODEX_SESSION_DAYS" -gt 0 ] || return 0
   [ -d "$CLEAN_HOME/.codex/sessions" ] || [ -d "$CLEAN_HOME/.codex/archived_sessions" ] || return 0
   snapshot_docker
-  if [ "$DOCKER_OK" != 1 ]; then log "KEEP $CLEAN_HOME/.codex: $DOCKER_PATH_REASON $DOCKER_FAIL_NOTE"; return; fi
+  if [ "$DOCKER_OK" != 1 ]; then keep_codex_session_dirs "$DOCKER_PATH_REASON $DOCKER_FAIL_NOTE"; return; fi
   snapshot_open
-  if [ "$OPEN_OK" != 1 ]; then log "KEEP $CLEAN_HOME/.codex: $OPEN_FAILURE (fail closed)"; return; fi
+  if [ "$OPEN_OK" != 1 ]; then keep_codex_session_dirs "$OPEN_FAILURE (fail closed)"; return; fi
   while IFS= read -r id; do
     [ -n "$id" ] || continue
     if ! mounts="$($DOCKER_CMD inspect --format '{{range .Mounts}}{{printf "%s\t%s\n" .Source .Destination}}{{end}}' "$id" 2>/dev/null)"; then
-      log "KEEP $CLEAN_HOME/.codex: container log aliases unreadable (fail closed)"; return
+      keep_codex_session_dirs "container log aliases unreadable (fail closed)"; return
     fi
     while IFS=$'\t' read -r source dest extra; do
       [ -n "$source$dest$extra" ] || continue
-      case "$source:$dest" in /*:/*) ;; *) log "KEEP $CLEAN_HOME/.codex: container log aliases invalid (fail closed)"; return ;; esac
-      [ -z "$extra" ] || { log "KEEP $CLEAN_HOME/.codex: container log aliases invalid (fail closed)"; return; }
+      case "$source:$dest" in /*:/*) ;; *) keep_codex_session_dirs "container log aliases invalid (fail closed)"; return ;; esac
+      [ -z "$extra" ] || { keep_codex_session_dirs "container log aliases invalid (fail closed)"; return; }
       [ -d "$source" ] || continue
-      identity="$(container_path_identity "$source")" || { log "KEEP $CLEAN_HOME/.codex: mount source unreadable: container=$(docker_container_name "$id") source=$source read=$identity (fail closed)"; return; }
+      identity="$(container_path_identity "$source")" || { keep_codex_session_dirs "mount source unreadable: container=$(docker_container_name "$id") source=$source read=$identity (fail closed)"; return; }
       source_ids+=("$identity"); destinations+=("${dest%/}")
     done <<< "$mounts"
   done <<< "$DOCKER_IDS"

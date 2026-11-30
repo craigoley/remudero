@@ -527,3 +527,35 @@ test("W1-T14973 criterion 1: archive holds after protected worktrees stay in the
   assert.ok(result.stdout.includes("SUMMARY class=transcripts bytes_freed=0 bytes_kept=" + stateAllocatedBytes(fx.archive) + " refused=0 "), result.stdout);
   assert.equal(existsSync(archived), true);
 });
+
+test("W1-T14973 criterion 1: retained Codex sessions are measured when safety probes fail", t => {
+  const { fx, env } = setup();
+  t.after(() => rmSync(fx.root, { recursive: true, force: true }));
+  const codex = join(fx.home, ".codex");
+  const sessions = join(codex, "sessions");
+  const archived = join(codex, "archived_sessions");
+  for (const dir of [sessions, archived]) {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "retained.jsonl"), Buffer.alloc(3 * 1024 * 1024, 0x64));
+  }
+  writeFileSync(join(codex, "index.json"), Buffer.alloc(1024 * 1024, 0x69));
+  age(codex, 10 * 24);
+  const expected = stateAllocatedBytes(sessions) + stateAllocatedBytes(archived);
+  const dockerFailure = join(fx.root, "bin", "docker-unavailable");
+  writeFileSync(dockerFailure, "#!/bin/bash\nexit 1\n", { mode: 0o755 });
+  const config = {
+    ...env,
+    RMD_CLEANUP_CODEX_SESSION_DAYS: "7",
+    RMD_CLEANUP_DUMP_ROOTS: "",
+    RMD_CLEANUP_DUMP_RESUMABLE_ROOTS: "",
+  };
+  for (const probe of [{ FAKE_LSOF_FAIL: "1" }, { RMD_CLEANUP_DOCKER: dockerFailure }]) {
+    for (const dry of ["0", "1"]) {
+      const result = run(fx, { ...config, ...probe, DRY_RUN: dry });
+      assert.equal(result.status, 0, result.stderr);
+      assert.ok(result.stdout.includes("KEEP " + codex + ":"), result.stdout);
+      assert.ok(result.stdout.includes("SUMMARY class=codex-sessions bytes_freed=0 bytes_kept=" + expected + " refused=0 "), result.stdout);
+      for (const dir of [sessions, archived]) assert.equal(existsSync(join(dir, "retained.jsonl")), true);
+    }
+  }
+});
