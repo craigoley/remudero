@@ -133,11 +133,16 @@ export function readFlowAllocationMode(path = installPolicyPath()): { mode: Flow
 function parsedSnapshot(text: string, name: string): FlowSnapshot | undefined {
   const row = JSON.parse(text) as FlowSnapshot | null;
   if (row?.schema !== 1 || typeof row.instance !== "string" || !row.instance || flowSnapshotFileName(row.instance) !== name ||
-    typeof row.publishedAt !== "string" || !Number.isFinite(Date.parse(row.publishedAt)) || !nonnegative(row.open?.total) ||
-    (row.runnableTasks !== null && !nonnegative(row.runnableTasks)) || !nonnegative(row.completions?.windowHours) ||
-    !LANES.every(lane => nonnegative(row.completions[lane])) || !nonnegative(row.merges?.leadTimeSamples)) return undefined;
+    typeof row.publishedAt !== "string" || !Number.isFinite(Date.parse(row.publishedAt)) || row.open === null ||
+    typeof row.open !== "object" || !nonnegative(row.open.total) ||
+    (row.runnableTasks !== null && !nonnegative(row.runnableTasks)) || row.completions === null ||
+    typeof row.completions !== "object" || !nonnegative(row.completions.windowHours) ||
+    !LANES.every(lane => nonnegative(row.completions[lane])) || row.merges === null ||
+    typeof row.merges !== "object" || !nonnegative(row.merges.leadTimeSamples)) return undefined;
   for (const owner of ["fleet", "operator"] as const) {
-    if (!nonnegative(row.stages?.[owner]?.awaiting_review) || !nonnegative(row.stages[owner].failing)) return undefined;
+    if (row.stages === null || typeof row.stages !== "object" || row.stages[owner] === null ||
+      typeof row.stages[owner] !== "object" || !nonnegative(row.stages[owner].awaiting_review) ||
+      !nonnegative(row.stages[owner].failing)) return undefined;
   }
   return row;
 }
