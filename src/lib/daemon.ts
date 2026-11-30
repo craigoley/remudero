@@ -6295,6 +6295,8 @@ export async function runDaemon(
   const opsDispatchHoldReason = (): string | undefined => deps.readOpsTaskDispatch === undefined ? "ops_dispatch_unwired"
     : lastOpsDispatchHold === undefined ? undefined : String((JSON.parse(lastOpsDispatchHold) as unknown[])[0]);
   const fitsOpsPendingWait = (task: Task): boolean => resumableHandoffs.has(task.id) || expediteReason(task) !== undefined;
+  const shouldRefreshOpsPendingWait = (hold: typeof opsPendingHold): boolean =>
+    hold !== undefined && hold.reported !== "expired" && opsPendingBound.boundMs > 0;
   const waitForOpsDispatch = (hold: typeof opsPendingHold): boolean => {
     const { boundMs, basis, samples } = opsPendingBound;
     if (!hold || boundMs === 0 || hold.reported === "expired") return false;
@@ -8661,18 +8663,6 @@ export async function runDaemon(
     startOpsPullRequestWatch();
     cycleStage("refresh_merged");
     const isMerged = deps.refreshMergedAsync ? await deps.refreshMergedAsync(planForBatch) : deps.refreshMerged(planForBatch);
-    // The merged-state read may yield while the async ops refresh publishes a composed catalog.
-    // Re-observe a pending source after that boundary, before the measured wait can expire and
-    // release a public-only selection. The normal selection below then uses the composed plan.
-    // A zero learned bound preserves the original single-snapshot selection for this tick.
-    // With a positive bound, re-observe after the merged read because the asynchronous ops
-    // refresh can publish while that read is in flight; this must happen before expiration
-    // releases the public-only selection.
-    if (opsPendingHold !== undefined && opsPendingBound.boundMs > 0 && deps.readOpsTaskDispatch) {
-      const refreshed = captureOpsDispatchPlan(publicPlanForBatch);
-      planForBatch = refreshed.plan;
-      opsDispatchObservation = refreshed.observation;
-    }
     cycleStage("boot_review_and_gates");
     for (const taskId of pendingMergedCredit) {
       if (!isMerged(taskId)) continue;
@@ -9786,19 +9776,25 @@ export async function runDaemon(
         if (mode === "enforce") dispatchSet = shadow.dispatch.filter((task) => !hasChildTask(task.id));
       }
     }
-    // Review precedence accounts for ordinary demand offered by the selector, even when the ops
-    // wait temporarily withholds its start. Keep that signal separate from the admission list.
-    const selectionOfferedBuildCandidate = dispatchSet.length > 0;
-    const opsPendingWait = waitForOpsDispatch(opsPendingHold);
-    if (opsPendingWait) {
-      dispatchSet = dispatchSet.filter(fitsOpsPendingWait);
-      // The no-start detector counts ordinary demand, which this tick deliberately holds.
-      if (noStart) noStart.tick = undefined;
+    if (shouldRefreshOpsPendingWait(opsPendingHold)) {
+      const latest = captureOpsDispatchPlan(publicPlanForBatch);
+      if (latest.plan !== planForBatch) {
+        // Start a new selection with merged-state and live reads for the composed catalog.
+        if (noStart) noStart.tick = undefined;
+        tickTiming.write();
+        logTickPhases();
+        continue;
+      }
     }
+    // Keep ordinary build demand visible even when the ops wait holds its selected candidate.
+    const selectionOfferedBuildCandidate = dispatchSet.length > 0;
+    const admittedByOps = waitForOpsDispatch(opsPendingHold) ? dispatchSet.filter(fitsOpsPendingWait) : dispatchSet;
+    const opsWaitWithheldBuild = admittedByOps.length < dispatchSet.length;
+    dispatchSet = admittedByOps;
+    // The no-start detector counts ordinary demand, which this tick deliberately holds.
+    if (opsWaitWithheldBuild && noStart) noStart.tick = undefined;
     tickTiming.write();
     logTickPhases();
-    // Keep the selector's output distinct from adopted children, which are re-added to `dispatchSet`
-    // below so their existing lanes can be watched.
     // W1-T15171: an empty expedite-only selection defers on the WIP hold and preserves ordinary build demand.
     if (tickExpedite && dispatchSet.length === 0) {
       ticks++;
@@ -9837,11 +9833,11 @@ export async function runDaemon(
 
     dispatchSet.unshift(...occupiedTasks);
     if (dispatchSet.length === 0) {
-      if (opsPendingWait) idleLaneTickHold = { reason: "source_pending" };
-      // The wait withholds only build admission. Keep the ordinary selector demand visible to
-      // review precedence even though this tick takes the idle path before worker admission.
-      if (opsPendingWait && selectionOfferedBuildCandidate) stampBuildDemand();
-      noteBootFirstDispatch({ heldReason: opsPendingWait ? "source_pending" : "nothing_runnable" });
+      if (opsWaitWithheldBuild) {
+        idleLaneTickHold = { reason: "source_pending" };
+        if (selectionOfferedBuildCandidate && holdWorkerAdmission("dispatch")?.control === "REVIEW") stampBuildDemand();
+      }
+      noteBootFirstDispatch({ heldReason: opsWaitWithheldBuild ? "source_pending" : "nothing_runnable" });
       scheduleRepositoryMaintenance(false);
       // Unlike drain.ts, where nothing runnable is a terminal stop, the daemon is persistent: new work can
       // land later, so it paces itself with the injected clock and keeps polling.
@@ -9884,7 +9880,7 @@ export async function runDaemon(
       // and at least one task filtered by a recoverable class. Already-merged, verify-not-auto and retired are
       // excluded, because counting any of them would report "nothing left to do" as starvation; they stay
       // named on the census rather than dropped (W1-T2474). Forensics: docs/forensics/daemon.md.
-      if (!opsPendingWait) {
+      if (!opsWaitWithheldBuild) {
         const idleTally = idleReasons.snapshot();
         const starvationCensus: StarvationCensus = {
           circuitBroken: bucketFromIds(circuitBrokenThisTick),
@@ -10381,6 +10377,9 @@ export async function runDaemon(
         let refillEligible: Task[] = [];
         let refillContext: DispatchValueContext | undefined;
         let refillOpsPendingHold: typeof opsPendingHold;
+        let refillPublicPlan = plan;
+        let composedRefillPlan: Plan | undefined;
+        let heldByOpsWithBuildDemand = false;
         let boardUnreadable = false;
         let offered: boolean | undefined; // W1-T15291: whether this refill's selection offered a candidate
         // W1-T15171: an expedite refill held before its reads holds as origin/main does; one held after it began reading
@@ -10426,11 +10425,23 @@ export async function runDaemon(
           // The same row the tick path writes, for pool tasks only: an occupied lane's own deferral is not a refill's.
           const poolIds = new Set(pool.map((t) => t.id));
           for (const d of fits.serialized) if (poolIds.has(d.task)) log("dispatch.serialized", serializedLedgerPayload(d));
+          if (shouldRefreshOpsPendingWait(refillOpsPendingHold)) {
+            const latest = captureOpsDispatchPlan(refillPublicPlan);
+            refillOpsPendingHold = opsPendingHold;
+            if (latest.plan !== snapshot.plan) {
+              composedRefillPlan = latest.plan;
+              return;
+            }
+          }
           const waitingForOps = waitForOpsDispatch(refillOpsPendingHold);
-          const candidates = fits.dispatch.filter((t) => !inFlightTasks.has(t) && !refillProposals.has(t) &&
-            (!waitingForOps || fitsOpsPendingWait(t)));
-          if (waitingForOps && candidates.length === 0) reason = "source_pending";
-          offered = candidates.length > 0;
+          const fitted = fits.dispatch.filter((t) => !inFlightTasks.has(t) && !refillProposals.has(t));
+          const candidates = waitingForOps ? fitted.filter(fitsOpsPendingWait) : fitted;
+          if (candidates.length < fitted.length) {
+            if (candidates.length === 0) reason = "source_pending";
+            heldByOpsWithBuildDemand = restartDecided && !refillClosed
+              ? fitted.some(t => !fitsOpsPendingWait(t) && runsAsChild(t)) : true;
+          }
+          offered = fitted.length > 0;
           if (restartDecided && !refillClosed) {
             next = timing.probe("runsAsChild", () => candidates.find(runsAsChild));
             heldForRestart = !next && candidates.length > 0;
@@ -10458,6 +10469,11 @@ export async function runDaemon(
           prefetchLive(timing, refillPlan, isMerged).then((live) => decideWithClosed({ plan: refillPlan, isMerged }, live))
             .then(conclude, (e) => { readFailed(e); return conclude(); });
         const conclude = (): Task | undefined | Promise<Task | undefined> => {
+          if (composedRefillPlan) {
+            const latest = composedRefillPlan;
+            composedRefillPlan = undefined;
+            return decideFromPlan(latest);
+          }
           const review = reviewAfterSelection ? holdReviewPrecedence("lane-refill") : undefined;
           // A review hold may take precedence over an empty expedite refill, but that selection still
           // represents the WIP-held path and must not erase ordinary build demand.
@@ -10488,7 +10504,7 @@ export async function runDaemon(
             }
           }
           if (review) {
-            if (next) stampBuildDemand();
+            if (next || heldByOpsWithBuildDemand) stampBuildDemand();
             [reason, next] = [review.reason, undefined];
           }
           // Preserve ordinary build demand after an empty expedite-only selection, including during a review hold.
@@ -10524,10 +10540,12 @@ export async function runDaemon(
           refillProposals.add(candidate);
           return candidate;
         };
-        const decideFromPlan = (): Task | undefined | Promise<Task | undefined> => {
+        const decideFromPlan = (composedPlan?: Plan): Task | undefined | Promise<Task | undefined> => {
           try {
-            const refillPlan = deps.readOpsTaskDispatch ? timing.probe("captureOpsDispatchPlan", () => captureOpsDispatchPlan(plan).plan) : plan;
-            refillOpsPendingHold = opsPendingHold;
+            refillPublicPlan = plan;
+            const refillPlan = composedPlan ?? (deps.readOpsTaskDispatch
+              ? timing.probe("captureOpsDispatchPlan", () => captureOpsDispatchPlan(refillPublicPlan).plan) : refillPublicPlan);
+            refillOpsPendingHold = composedPlan === undefined ? opsPendingHold : undefined;
             // W1-T5846: with the async port wired the merged set is read through it, never `refreshMerged`, whose
             // stale-generation fallback (W1-T5762) is a synchronous live read on the event loop. Only a deps
             // object that supplies no async port keeps the synchronous read, and its refill stays synchronous.
@@ -10559,7 +10577,7 @@ export async function runDaemon(
         };
         if (reason !== undefined) return conclude();
         // W1-T7743: the reload is awaited (its git runs off the loop); a deps object with no reloader stays synchronous.
-        return deps.reloadPlan ? timing.probe("reloadPlan", reloadPlanBinding).then(decideFromPlan) : decideFromPlan();
+        return deps.reloadPlan ? timing.probe("reloadPlan", reloadPlanBinding).then(() => decideFromPlan()) : decideFromPlan();
       };
       const runBranchRead = reason === undefined ? readRunBranchesFor(timing, "lane-refill", tickRunBranchListing) : undefined;
       return runBranchRead instanceof Promise ? runBranchRead.then(chooseRefill) : chooseRefill(runBranchRead);

@@ -4,6 +4,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { runDaemon, type DaemonDeps, type OpsTaskDispatchRead } from "#src/lib/daemon.js";
 import { createSweepWakeSignal } from "#src/lib/github-event-wake.js";
 import type { Plan, Task } from "#src/lib/plan.js";
+import { PRECEDENCE_WIDTH_REASON, recordBuildDemandSince, yieldingFixClaim } from "#src/lib/review-precedence.js";
 import { checkQueueGovernor, DEFAULT_SWEEP_POLICY } from "#src/lib/sweep.js";
 import { assertLintClean } from "#src/lib/task-linter.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
@@ -57,15 +58,16 @@ interface Scenario {
   idleTicks?: number;
   advanceMs?: number;
   unmetDeps?: boolean;
+  publicBlocked?: boolean;
   onStart?: (id: string) => Promise<void>;
   onSleep?: (elapsedMs: number) => void;
   afterRefreshMerged?: (elapsedMs: number) => void;
-  onLog?: (step: string) => void;
+  onLog?: (step: string, fields: Record<string, unknown>) => void;
   onStarvation?: () => void;
   expedite?: { after?: string };
   deps?: Partial<Pick<DaemonDeps, "sleep" | "sleepUntilSweepWake" | "acknowledgeSweepWake" | "sweep" | "sweepLight" |
     "checkStop" | "checkQueueGovernor" | "readExpeditePastWipHistory" | "openPrCount" | "onNoTaskStarted" | "refreshMergedAsync" |
-    "readIdleReviewDemand">>;
+    "refreshMergedForRefill" | "readPushedRunBranches" | "now">>;
 }
 
 async function dispatch(scenario: Scenario = {}) {
@@ -78,6 +80,7 @@ async function dispatch(scenario: Scenario = {}) {
   let elapsedMs = 0;
   let sleeps = 0;
   const plan = catalog([PUBLIC, 3], ...resume.map((id): [string, number] => [id, 4]));
+  if (scenario.publicBlocked) plan.byId.get(PUBLIC)!.depends_on = ["W1-T9999"];
   if (scenario.expedite) {
     const expedite = catalog([EXPEDITE, 10]).tasks[0]!;
     expedite.expedite = "operator request";
@@ -105,7 +108,7 @@ async function dispatch(scenario: Scenario = {}) {
     readRestartHistory: archived && (() => archived),
     checkStop: () => sleeps >= (scenario.idleTicks ?? 5) ? "fixture stop" : undefined,
     sleep: async () => { sleeps++; elapsedMs += scenario.advanceMs ?? 500; scenario.onSleep?.(elapsedMs); },
-    log: (step, fields = {}) => { rows.push({ step, fields }); scenario.onLog?.(step); },
+    log: (step, fields = {}) => { rows.push({ step, fields }); scenario.onLog?.(step, fields); },
     onStarvation: () => { starvationCalls++; scenario.onStarvation?.(); },
     runOne: async id => {
       starts.push({ id, elapsedMs });
@@ -152,21 +155,28 @@ test("W1-T15197 criterion 2: a pending source holds fresh builds and records the
     (row.fields.hold as { reason?: string } | undefined)?.reason === "source_pending"));
 });
 
-test("W1-T15197 criterion 2: a held public candidate remains older than a later fix admission", async () => {
-  const { PRECEDENCE_WIDTH_REASON, recordBuildDemandSince, yieldingFixClaim } = await import("#src/lib/review-precedence.js");
+test("W1-T15197 criterion 2: a public candidate held by review remains older than a later fix admission", async () => {
+  const width = { step: "review.capacity", reason: PRECEDENCE_WIDTH_REASON };
+  const available = () => ({ admitted: true as const });
   try {
+    yieldingFixClaim("light", available, [
+      width,
+      { step: "sweep.disposed", pr_number: 1, blocker: "awaiting-review",
+        blocker_since: new Date(BOOT - 120_000).toISOString(), head_sha: "d".repeat(40) },
+    ], BOOT, undefined, [{ prNumber: 1, headSha: "d".repeat(40), checksState: "green" }]);
     const result = await dispatch({ idleTicks: 1 });
     assert.deepEqual(result.starts, []);
-    const claim = yieldingFixClaim("light", () => ({ admitted: true as const }), [
-      { step: "review.capacity", reason: PRECEDENCE_WIDTH_REASON },
-      { step: "sweep.disposed", pr_number: 1, blocker: "awaiting-review",
-        blocker_since: new Date(BOOT + 1).toISOString(), head_sha: "d".repeat(40) },
-    ], BOOT + 60_000, undefined, [{ prNumber: 1, headSha: "d".repeat(40), checksState: "green" }]);
-    const fixAdmission = claim?.({ prNumber: 1 });
-    assert.equal(fixAdmission?.admitted, false);
-    assert.match(fixAdmission?.reason ?? "", /build demand has waited/);
+    const claim = yieldingFixClaim("light", available, [
+      width,
+      { step: "sweep.disposed", pr_number: 2, blocker: "own-red",
+        blocker_since: new Date(BOOT + 1).toISOString() },
+    ], BOOT + 500, undefined, []);
+    const fixAdmission = claim({ prNumber: 2 });
+    assert.equal(fixAdmission.admitted, false);
+    assert.match(fixAdmission.admitted ? "" : fixAdmission.reason, /build demand has waited/);
   } finally {
     recordBuildDemandSince(undefined);
+    yieldingFixClaim("light", available, [], BOOT, undefined, []);
   }
 });
 
@@ -426,4 +436,187 @@ test("after a pending-source wait expires, a failed starvation notification leav
   assert.deepEqual(result.rows.filter(row => row.step === "daemon.escalation.failed").map(row => row.fields), [
     { task: "daemon", error: "fixture escalation failed" },
   ]);
+});
+
+test("an ops catalog published during the tick read beats the public candidate", async () => {
+  let elapsedMs = 0;
+  const mergedReads: boolean[] = [];
+  const result = await dispatch({
+    ops: () => elapsedMs >= 750 ? COMPOSED : PENDING,
+    advanceMs: 100, idleTicks: 3,
+    deps: {
+      now: () => new Date(BOOT + elapsedMs),
+      refreshMergedAsync: async currentPlan => {
+        assert.ok(currentPlan);
+        mergedReads.push(currentPlan.byId.has(OPS));
+        await nextTurn();
+        elapsedMs = 1_600;
+        return () => false;
+      },
+    },
+  });
+  assert.deepEqual(result.starts.map(row => row.id), [OPS]);
+  assert.equal(mergedReads[0], false);
+  assert.ok(mergedReads.includes(true), "the composed catalog received its own merge eligibility read");
+});
+
+test("an ops catalog published during the refill read beats the public candidate", { timeout: 5_000 }, async () => {
+  let elapsedMs = 0;
+  const refillReads: boolean[] = [];
+  let release!: () => void;
+  const sibling = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const result = await dispatch({
+      ops: () => elapsedMs >= 750 ? COMPOSED : PENDING,
+      resume: [RESUME, OTHER_RESUME], laneCount: 2, max: 3,
+      onStart: async id => {
+        if (id === OTHER_RESUME) await sibling;
+        if (id === PUBLIC || id === OPS) release();
+      },
+      deps: {
+        now: () => new Date(BOOT + elapsedMs),
+        refreshMergedAsync: async () => () => false,
+        refreshMergedForRefill: async currentPlan => {
+          assert.ok(currentPlan);
+          refillReads.push(currentPlan.byId.has(OPS));
+          await nextTurn();
+          elapsedMs = 1_600;
+          return id => id === RESUME;
+        },
+      },
+    });
+    assert.deepEqual(result.starts.map(row => row.id), [RESUME, OTHER_RESUME, OPS]);
+    assert.equal(refillReads[0], false);
+    assert.ok(refillReads.includes(true), "the composed catalog received its own refill eligibility read");
+  } finally {
+    release();
+  }
+});
+
+test("an already-merged ops task cannot start using public-only eligibility", async () => {
+  let elapsedMs = 0;
+  const result = await dispatch({
+    ops: () => elapsedMs >= 750 ? COMPOSED : PENDING,
+    deps: {
+      now: () => new Date(BOOT + elapsedMs),
+      refreshMergedAsync: async currentPlan => {
+        elapsedMs = 1_600;
+        assert.ok(currentPlan);
+        const opsWasPresent = currentPlan.byId.has(OPS);
+        return id => opsWasPresent && id === OPS;
+      },
+    },
+  });
+  assert.deepEqual(result.starts.map(row => row.id), [PUBLIC]);
+});
+
+test("ops published during the branch read is selected before public work", async () => {
+  let elapsedMs = 0;
+  const result = await dispatch({
+    ops: () => elapsedMs >= 750 ? COMPOSED : PENDING,
+    deps: {
+      now: () => new Date(BOOT + elapsedMs),
+      readPushedRunBranches: async () => {
+        await nextTurn();
+        elapsedMs = 1_600;
+        return "";
+      },
+    },
+  });
+  assert.deepEqual(result.starts.map(row => row.id), [OPS]);
+});
+
+test("without review precedence the catalog hold does not defer a later fix", async () => {
+  const width = { step: "review.capacity", reason: PRECEDENCE_WIDTH_REASON };
+  const fixWait = {
+    step: "sweep.disposed", pr_number: 12, blocker: "own-red", blocker_since: new Date(BOOT + 100).toISOString(),
+  };
+  const tryClaim = () => ({ admitted: true as const });
+  try {
+    for (const [name, ops] of [["off", () => OFF], ["pending", () => PENDING]] as const) {
+      recordBuildDemandSince(undefined);
+      yieldingFixClaim("light", tryClaim, [], BOOT, undefined, []);
+      await dispatch({ ops, idleTicks: 1 });
+      const claim = yieldingFixClaim("light", tryClaim, [width, fixWait], BOOT + 500, undefined, []);
+      assert.equal(claim({ prNumber: 12 }).admitted, true, name);
+    }
+  } finally {
+    recordBuildDemandSince(undefined);
+    yieldingFixClaim("light", tryClaim, [], BOOT, undefined, []);
+  }
+});
+
+test("an ops flag or source failure during the branch read releases the old pending wait", async () => {
+  for (const settled of [OFF, { outcome: "unavailable", reason: "unreadable" } as const]) {
+    let elapsedMs = 0;
+    const result = await dispatch({
+      ops: () => elapsedMs === 0 ? PENDING : settled,
+      idleTicks: 1,
+      deps: {
+        now: () => new Date(BOOT + elapsedMs),
+        readPushedRunBranches: async () => {
+          await nextTurn();
+          elapsedMs = 750;
+          return "";
+        },
+      },
+    });
+    assert.deepEqual(result.starts.map(row => row.id), [PUBLIC], settled.outcome === "off" ? "ops off" : settled.reason);
+    assert.deepEqual(result.waits, []);
+  }
+});
+
+test("dependency starvation still notifies when a pending catalog withholds no runnable build", async () => {
+  for (const ops of [() => OFF, () => PENDING]) {
+    const result = await dispatch({ ops, publicBlocked: true, idleTicks: 2 });
+    assert.deepEqual(result.starts, []);
+    assert.equal(result.starvationCalls, 1);
+  }
+});
+
+test("a refill held by review still defers a newer fix while the catalog is pending", { timeout: 5_000 }, async () => {
+  const width = { step: "review.capacity", reason: PRECEDENCE_WIDTH_REASON };
+  const available = () => ({ admitted: true as const });
+  const headSha = "d".repeat(40);
+  try {
+    for (const [name, ops] of [["off", () => OFF], ["pending", () => PENDING]] as const) {
+      recordBuildDemandSince(undefined);
+      yieldingFixClaim("light", available, [], BOOT, undefined, []);
+      let release!: () => void;
+      const sibling = new Promise<void>(resolve => { release = resolve; });
+      const fixAdmissions: boolean[] = [];
+      try {
+        const result = await dispatch({
+          ops, resume: [RESUME, OTHER_RESUME], laneCount: 2, max: 3, idleTicks: 1,
+          onStart: async id => {
+            if (id === RESUME) yieldingFixClaim("light", available, [
+              width,
+              { step: "sweep.disposed", pr_number: 1, blocker: "awaiting-review", head_sha: headSha,
+                blocker_since: new Date(BOOT - 120_000).toISOString() },
+            ], BOOT, undefined, [{ prNumber: 1, headSha, checksState: "green" }]);
+            if (id === OTHER_RESUME) await sibling;
+            if (id === PUBLIC) release();
+          },
+          onLog: (step, fields) => {
+            if (step !== "dispatch.lane_refill_held" || fields.finished_task !== RESUME ||
+                !String(fields.reason).startsWith("review precedence hold:")) return;
+            const claim = yieldingFixClaim("light", available, [
+              width,
+              { step: "sweep.disposed", pr_number: 2, blocker: "own-red",
+                blocker_since: new Date(BOOT + 1).toISOString() },
+            ], BOOT + 500, undefined, []);
+            fixAdmissions.push(claim({ prNumber: 2 }).admitted);
+            release();
+          },
+        });
+        assert.deepEqual(result.starts.slice(0, 2).map(row => row.id), [RESUME, OTHER_RESUME]);
+        assert.deepEqual(fixAdmissions, [false], name);
+      } finally {
+        release();
+      }
+    }
+  } finally {
+    recordBuildDemandSince(undefined);
+    yieldingFixClaim("light", available, [], BOOT, undefined, []);
+  }
 });
