@@ -5050,6 +5050,42 @@ export function runLanePool<T extends { id: string }, R>(
   });
 }
 
+/**
+ * W1-T15435: lifetime-pressure judging (a live-ledger read, filing history and an LLM judge per shard) runs detached,
+ * and the daemon loop never waits for it. Awaited, it held one settle 1,742,843 ms and a selection phase 60 min on
+ * 2026-11-30, while RESTART_REQUESTED and the freshness restart went unread until the next tick. A task already in a
+ * running judgment stays pending and is sent by the first flush after that run settles. A failure is still reported.
+ */
+export function createDetachedLifetimePressure(
+  hook: ((tasks: readonly Task[]) => Promise<void>) | undefined,
+  log: (step: string, extra?: Record<string, unknown>) => void,
+): { judging: ReadonlySet<string>; flush: (pending: Map<string, Task>) => Promise<void> | undefined } {
+  const judging = new Set<string>();
+  const flush = (pending: Map<string, Task>): Promise<void> | undefined => {
+    if (pending.size === 0 || hook === undefined) return undefined;
+    const tasks = [...pending.values()].filter((task) => !judging.has(task.id));
+    if (tasks.length === 0) return undefined;
+    for (const task of tasks) { pending.delete(task.id); judging.add(task.id); }
+    return (async () => {
+      try {
+        await hook(tasks);
+      } catch (error) {
+        try {
+          log("dispatch.lifetime_pressure.failed", {
+            tasks: tasks.map((task) => task.id),
+            error: String((error as Error)?.message ?? error),
+          });
+        } catch {
+          // A failed report cannot reach the loop: the judging is detached and its tasks are signaled again.
+        }
+      } finally {
+        for (const task of tasks) judging.delete(task.id);
+      }
+    })();
+  };
+  return { judging, flush };
+}
+
 /** W1-T12057: appends one `github.pace.loop_wait` row for each wait the gh pacer or the read cadence
  *  slept on this loop since the previous tick. The transport's buffer is empty afterwards. */
 export function drainGhPaceLoopWaits(log: (step: string, extra?: Record<string, unknown>) => void): void {
@@ -5485,24 +5521,21 @@ export async function runDaemon(
   const lifetimePressureObserved = new Set<string>();
   /** W1-T14788: the tasks a decided restart left unjudged; its daemon.freshness_exit row names them. */
   const lifetimePressureLeftToSuccessor = new Set<string>();
+  /** W1-T15435: a detached judging's refused failure report, kept for the next settle and the summary to name. */
+  const detachedReportingFaults: SettlementReporting["faults"] = [];
+  const lifetimePressure = createDetachedLifetimePressure(deps.onLifetimePressure, (step, fields) => {
+    noteLog(step, fields);
+    try { emitLog(step, fields); }
+    catch (reason) { detachedReportingFaults.push({ phase: `report.${step}`, reason: reason }); }
+  });
   const leaveLifetimePressureToSuccessor = (): void => {
     if (deps.onLifetimePressure === undefined) return;
     for (const id of lifetimePressureTasks.keys()) lifetimePressureLeftToSuccessor.add(id);
+    // A judging still running when the process exits is cut short, so the successor judges its tasks too.
+    for (const id of lifetimePressure.judging) lifetimePressureLeftToSuccessor.add(id);
     lifetimePressureTasks.clear();
   };
-  const flushLifetimePressure = async (report: typeof emitLog = log): Promise<void> => {
-    if (lifetimePressureTasks.size === 0 || deps.onLifetimePressure === undefined) return;
-    const tasks = [...lifetimePressureTasks.values()];
-    lifetimePressureTasks.clear();
-    try {
-      await deps.onLifetimePressure(tasks);
-    } catch (error) {
-      report("dispatch.lifetime_pressure.failed", {
-        tasks: tasks.map((task) => task.id),
-        error: String((error as Error)?.message ?? error),
-      });
-    }
-  };
+  const flushLifetimePressure = async (): Promise<void> => { lifetimePressure.flush(lifetimePressureTasks); };
   // Spawn-infra escalation dedup, content-keyed on the failure's own reason text rather than task id:
   // the vanished-binary class blocks dispatch identically for every task, so task-id keying would
   // re-escalate once per distinct task hitting the same cause (W1-T113 part iii).
@@ -6012,6 +6045,7 @@ export async function runDaemon(
       gated_cadence_runs: gatedCadenceRuns,
       gate_opened_without_cadence: bootGateOpenedAtMs !== undefined && gatedCadenceRuns === 0,
     } : {}) });
+    reporting.faults.push(...detachedReportingFaults.splice(0));
     if (reporting.faults.length) {
       s.reportingFaults = reporting.faults.map(({ phase, reason }) => ({ phase, detail: reportingFaultDetail(reason) }));
       // A hard operator STOP must stay a clean stop, not invite a supervisor restart.
@@ -10922,7 +10956,7 @@ export async function runDaemon(
     // W1-T14788: after a decided restart the judging is the successor's. Its selection re-signals every task whose
     // ledger-read predicate holds; awaited here it held a hand-over's promote marker 542 s (2026-11-25).
     if (restartDecided) leaveLifetimePressureToSuccessor();
-    else await flushLifetimePressure(reporting.report);
+    else await flushLifetimePressure();
     markSettle("lifetime_pressure");
     if (!childMode || !restartDecided) restartInterphaseReviewClock();
     if (admitted.length === 0 && newBuildHeld && poolOutcome.fault === undefined && phaseFaults.length === 0) {
@@ -11131,6 +11165,7 @@ export async function runDaemon(
     }
     await settleClaimStall();
     markSettle("claim_stall");
+    reporting.faults.push(...detachedReportingFaults.splice(0));
     if (fatalError || phaseFaults.length > 0 || reporting.faults.length > 0) {
       // A pool fault closes starts, but genuine workers still earn their result/cost/merge credit.
       // Preserve original classification/detail; named logging faults remain separate secondary facts.
