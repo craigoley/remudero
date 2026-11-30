@@ -34182,6 +34182,11 @@ export async function sweepEscalationTriage(
     const issues = io.issues ?? ghIssueGatewayAsync(owner, repo, { exec: (args) => ghTextAsync(args, {}, io.execAsync) });
     const open = await listRetirableEscalationIssuesAsync(issues);
     const { births, judgedStateKeys } = indexEscalationTriageHistory(history);
+    // The issue body is operator-editable and participates in `stateKey` below. Keep a separate,
+    // stable per-issue receipt so a body edit cannot make a successful auto-resolve run again.
+    const autoResolvedIssueUrls = new Set(history
+      .filter((row) => row.step === "escalation.auto_resolve_started" && typeof row.issue_url === "string")
+      .map((row) => row.issue_url as string));
     const nowMs = (io.clock ?? systemClock).now();
     const runtime = io.runtime ?? buildEscalationTriageRuntime(context);
     // W1-T9406: the evidence slice is refreshed off the loop before any candidate's evidence is read.
@@ -34197,6 +34202,7 @@ export async function sweepEscalationTriage(
     });
     const candidates: StaleEscalationRejudgeCandidate[] = [];
     for (const issue of open) {
+      if (autoResolvedIssueUrls.has(issue.url)) continue;
       const birth = births.get(issue.url);
       if (!birth || typeof birth.ts !== "string" || !Number.isFinite(Date.parse(birth.ts))) continue;
       const subject = birth.triage_subject as Escalation;

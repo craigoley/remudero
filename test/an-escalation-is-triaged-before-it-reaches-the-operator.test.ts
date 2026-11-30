@@ -537,6 +537,8 @@ function sweepFixture(amend: () => Promise<string>, options: {
   judge?: (e: Escalation) => Promise<EscalationJudgeVerdict>;
   defaultRelabel?: boolean;
   execAsync?: GhAsyncExecutor;
+  body?: () => string;
+  history?: (birth: Record<string, unknown>) => Record<string, unknown>[];
 } = {}) {
   const root = runtimeRoot();
   const lp = ledger();
@@ -546,7 +548,7 @@ function sweepFixture(amend: () => Promise<string>, options: {
   const relabels: Array<[string, string]> = [];
   const logged: Array<{ step: string; extra?: Record<string, unknown> }> = [];
   const issues = {
-    listOpen: (label: string) => label === NEEDS_HUMAN_LABEL ? [{ number: 41, url, title: subject.summary, body: `**Task:** ${subject.taskId}\n` }] : [],
+    listOpen: (label: string) => label === NEEDS_HUMAN_LABEL ? [{ number: 41, url, title: subject.summary, body: options.body?.() ?? `**Task:** ${subject.taskId}\n` }] : [],
     comment: (_url: string, body: string) => { comments.push(body); },
   } as unknown as IssueGateway;
   const birth = {
@@ -559,7 +561,7 @@ function sweepFixture(amend: () => Promise<string>, options: {
     judge: options.judge, amend,
   });
   const run = () => sweepEscalationTriage(context, options.openPrs ?? [], (step, extra) => { logged.push({ step, extra }); }, {
-    rows: [birth], issues, runtime,
+    rows: options.history?.(birth) ?? [birth], issues, runtime,
     ...(options.defaultRelabel ? {} : { relabel: (u: string, label: string) => { relabels.push([u, label]); } }),
     ...(options.execAsync ? { execAsync: options.execAsync } : {}),
   });
@@ -574,6 +576,29 @@ test("W1-T8868: the rejudge sweep auto-resolves an old issue and relabels it fle
   assert.ok(rows(f.lp).some((r) => r.step === "escalation.auto_resolve_started" && r.issue_url === f.url));
   assert.ok(rows(f.lp).some((r) => r.step === "escalation.rejudged" && r.issue_url === f.url));
   assert.deepEqual(f.logged.filter((l) => /failed/.test(l.step)), []);
+});
+
+test("W1-T15408: an edited issue body cannot repeat a successful auto-resolve", async () => {
+  let body = "**Task:** W1-TS\nOperator note: original";
+  let includePriorRows = false;
+  let amendments = 0;
+  const f = sweepFixture(async () => {
+    amendments++;
+    return "https://github.com/o/r/pull/1 proposes the proof amendment; decline the PR to undo";
+  }, {
+    body: () => body,
+    history: (birth) => [birth, ...(includePriorRows ? rows(f.lp) : [])],
+  });
+  await f.run();
+  assert.equal(amendments, 1);
+  assert.equal(rows(f.lp).filter((r) => r.step === "escalation.auto_resolve_started" && r.issue_url === f.url).length, 1);
+
+  // GitHub body edits change the stale rejudge state key; the stable issue URL receipt still wins.
+  includePriorRows = true;
+  body = "**Task:** W1-TS\nOperator note: edited after the first action";
+  await f.run();
+  assert.equal(amendments, 1, "the same escalation issue is auto-resolved at most once");
+  assert.equal(rows(f.lp).filter((r) => r.step === "escalation.auto_resolve_started" && r.issue_url === f.url).length, 1);
 });
 
 test("W1-T8868: a failed auto-resolve in the rejudge sweep puts the issue back on needs-human", async () => {
