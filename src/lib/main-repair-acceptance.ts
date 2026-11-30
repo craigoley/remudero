@@ -202,11 +202,15 @@ interface RevertProofGroup {
   criteria: AcceptanceCriterion[];
 }
 
+function displayRevertPath(path: string): string {
+  return JSON.stringify(path).replaceAll("\u2028", "\\u2028").replaceAll("\u2029", "\\u2029");
+}
+
 function lineCountCriterion(path: string, line: string, text: string | undefined): AcceptanceCriterion | undefined {
   if (text === undefined || /[\0\uFFFD]/.test(text)) return;
   const expected = fileLineCount(text, line);
   const proof = fileStateProofText({ kind: "line-count", path, line, expected });
-  if (proof) return { claim: `the revert leaves ${expected} exact match(es) for the changed line in ${path}`, proof };
+  if (proof) return { claim: `the revert leaves ${expected} exact match(es) for the changed line in ${displayRevertPath(path)}`, proof };
 }
 
 function* removedDiffCriteria(diff: string | undefined, readFile: DiffAnchorFileReader): Generator<AcceptanceCriterion> {
@@ -220,7 +224,7 @@ function* removedDiffCriteria(diff: string | undefined, readFile: DiffAnchorFile
       inHunk = false;
     } else if (!inHunk && raw.startsWith("deleted file mode ") && diffPath) {
       const proof = fileStateProofText({ kind: "absent", path: diffPath });
-      if (proof) yield { claim: `the revert removes ${diffPath}`, proof };
+      if (proof) yield { claim: `the revert removes ${displayRevertPath(diffPath)}`, proof };
     } else if (!inHunk && raw.startsWith("+++ b/")) {
       path = raw.slice(6).replace(/\t$/, "");
     } else if (raw.startsWith("@@ ")) {
@@ -264,7 +268,7 @@ export function* revertProofGroups(
   }
   for (const check of evidence.treeChecks ?? []) {
     const proof = fileStateProofText(check);
-    if (proof) yield { kind: "diff-removal", criteria: [{ claim: `reverting ${sha} changes the tracked state of ${JSON.stringify(check.path)}`, proof }] };
+    if (proof) yield { kind: "diff-removal", criteria: [{ claim: `reverting ${sha} changes the tracked state of ${displayRevertPath(check.path)}`, proof }] };
   }
 }
 
@@ -282,9 +286,11 @@ export async function selectRevertProofs(
 ): Promise<{ criteria: AcceptanceCriterion[]; stale: string[] }> {
   const seen = new Set<string>();
   const stale: string[] = [];
+  let reportedCandidates: AcceptanceCriterion[] = [];
   let reportedSurvivors: AcceptanceCriterion[] = [];
+  let provisional: AcceptanceCriterion[] | undefined;
   for (const group of groups) {
-    if (reportedSurvivors.length > 0 && group.kind !== "diff-anchor") break;
+    if (reportedSurvivors.length > 0 && reportedSurvivors.length === reportedCandidates.length && group.kind !== "diff-anchor") break;
     const candidates: Array<{ criterion: AcceptanceCriterion; headFailed: boolean }> = [];
     let discriminates = false;
     for (const criterion of group.criteria) {
@@ -303,16 +309,23 @@ export async function selectRevertProofs(
       // A suite inferred from a diff has no prior failure report to support it. Require a completed comparison.
       else if (result === "unknown" && parsed.fileState === undefined && group.kind !== "diff-suites") candidates.push({ criterion, headFailed: false });
     }
-    // A reported failure remains visible when a sibling proves the revert. By itself it cannot justify opening a PR.
-    const criteria = candidates.filter(({ headFailed }) => discriminates || !headFailed).map(({ criterion }) => criterion);
-    if (criteria.length === 0) continue;
-    if (group.kind === "reported-suites" && stale.length > 0) {
-      reportedSurvivors = criteria;
+    const criteria = candidates.filter(({ headFailed }) => !headFailed).map(({ criterion }) => criterion);
+    if (group.kind === "reported-suites") {
+      // Preserve the reports when this group or a later group supplies a discriminator.
+      reportedCandidates = candidates.map(({ criterion }) => criterion);
+      reportedSurvivors = discriminates ? reportedCandidates : criteria;
+      if (criteria.length > 0 && stale.length === 0 && reportedSurvivors.length === reportedCandidates.length) {
+        return { criteria: reportedSurvivors, stale };
+      }
       continue;
     }
-    return { criteria: [...reportedSurvivors, ...criteria], stale };
+    if (criteria.length === 0) continue;
+    if (discriminates) return { criteria: [...reportedCandidates, ...criteria], stale };
+    const available = [...reportedSurvivors, ...criteria];
+    if (reportedSurvivors.length === reportedCandidates.length) return { criteria: available, stale };
+    provisional ??= available;
   }
-  return { criteria: reportedSurvivors, stale };
+  return { criteria: provisional ?? reportedSurvivors, stale };
 }
 
 export type StaleRepairProofVerdict =

@@ -502,6 +502,19 @@ test("W1-T15040 criterion 1: a revert proves the restored blob for a literal bac
   }
 });
 
+test("W1-T15040 criterion 1: a revert's acceptance claim safely renders Unicode line separators in its path", async () => {
+  const path = "build\u2028and\u2029test.sh";
+  const git = gitFixture({ addition: "file", path });
+  try {
+    assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+    const [criterion] = parseAcceptanceBlock(git.prs[0]!.body!);
+    assert.match(criterion?.claim ?? "", /build\\u2028and\\u2029test\.sh/);
+    assert.equal(parseWhitelistedProof(criterion!.proof)?.fileState?.path, path);
+  } finally {
+    git.cleanup();
+  }
+});
+
 test("W1-T15040 criterion 2: the opened revert keeps the surviving suite and replaces the stale suite with an anchor", async () => {
   const git = gitFixture();
   try {

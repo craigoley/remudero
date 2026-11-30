@@ -330,3 +330,20 @@ test("W1-T15040 criterion 2: a discriminating reported suite keeps its still-fai
   const allFailed = await selectRevertProofs(revertProofGroups(request, evidence), async () => "head-failed");
   assert.deepEqual(allFailed, { criteria: [], stale: [] });
 });
+
+test("W1-T15040 criterion 2: a discriminating restored-line anchor keeps even a sole failed reported suite", async () => {
+  const request = { offendingSha: "abc123" };
+  const path = "src/helper.ts";
+  const uncertainLine = "const UNCERTAIN = process.arch;";
+  const evidence = { testFiles: [SUITE], revertDiff: diffOf(path, [uncertainLine, CODE]) };
+  const failed = `unit test: ${SUITE}`;
+  const uncertain = `grep: ${uncertainLine.replace(".", "\\.")} in ${path}`;
+  const anchor = `grep: ${CODE} in ${path}`;
+  const verdict = await selectRevertProofs(revertProofGroups(request, evidence), grades({
+    [failed]: "head-failed", [uncertain]: "unknown", [anchor]: "discriminates",
+  }));
+  assert.deepEqual(verdict.criteria.map(({ proof }) => proof), [failed, anchor]);
+  assert.deepEqual(verdict.stale, []);
+  const onlyUnknown = await selectRevertProofs(revertProofGroups(request, evidence), grades({ [failed]: "head-failed" }));
+  assert.deepEqual(onlyUnknown.criteria.map(({ proof }) => proof), [uncertain]);
+});
