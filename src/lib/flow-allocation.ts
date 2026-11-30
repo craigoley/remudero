@@ -239,7 +239,7 @@ export function createFlowAllocationReader(options: { dir?: string } = {}): (now
         continue;
       }
       const instance = snapshot.instance;
-      const publishedAt = Date.parse(snapshot.publishedAt);
+      const publishedAt = Date.parse(snapshot.publishedAt); // expiring-fixture: exempt -- freshness is 2x the measured pass interval, no fixed threshold; tests stamp from a fixed NOW.
       const observed: Observation = prior.get(instance) ?? { publishedAt, passIntervalMs: undefined, samples: [] };
       if (publishedAt > observed.publishedAt && publishedAt <= now) {
         const interval = publishedAt - observed.publishedAt;
