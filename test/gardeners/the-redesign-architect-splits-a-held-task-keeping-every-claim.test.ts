@@ -125,6 +125,11 @@ test("W1-T15406 criterion 2: a split is refused when a claim is dropped or dupli
   assert.deepEqual(failing.landed, []);
   assert.ok(failing.rows.some((r) => r.step === "redesign.judged" && r.outcome === "refused"
     && r.reason === "a child id could not be reserved: reservation contested" && r.retryable === true));
+  // A production-shaped empty children array is parsed as a split and reaches the minimum-child rule.
+  const empty = fixture(t, answer({ verdict: "split", reason: "no partition", children: [] }));
+  await runGardenAsync(redesignGardenSpec(empty.deps, empty.overrides, empty.seam), empty.deps);
+  assert.deepEqual(empty.landed, []);
+  assert.ok(empty.rows.some((r) => r.step === "redesign.judged" && r.outcome === "refused" && r.reason === "a split needs two or more children"));
 });
 
 test("W1-T15406 criterion 2: the production ops seam names the ops landing's branch only when a plan destination is named", (t) => {
@@ -138,7 +143,7 @@ test("W1-T15406 criterion 2: the production ops seam names the ops landing's bra
 });
 
 test("W1-T15406 criterion 3: invariant:split-keeps-every-claim — every partition's children carry the parent's acceptance items byte for byte", () => {
-  const text = record();
+  const text = record().replace("  acceptance:\n", "  acceptance:\n      # architect note before the first acceptance item\n");
   const items = text.slice(text.indexOf("  acceptance:\n") + "  acceptance:\n".length, text.indexOf("  design: |"));
   const partitions: number[][][] = [[[1], [2], [3]], [[1, 2], [3]], [[2], [1, 3]], [[3], [1, 2]], [[2, 3], [1]]];
   for (const parts of partitions) {
@@ -148,7 +153,7 @@ test("W1-T15406 criterion 3: invariant:split-keeps-every-claim — every partiti
     assert.ok(!("refused" in draft), JSON.stringify(draft));
     const carried = draft.children.map((c) => c.text.slice(c.text.indexOf("  acceptance:\n") + "  acceptance:\n".length, c.text.indexOf("  amendment: |")));
     const byIndex = new Map<number, string>();
-    const raw = items.split(/(?=^ {4}- )/m);
+    const raw = items.split(/(?=^ {4}- )/m).filter((item) => /^    - /m.test(item));
     parts.forEach((criteria, i) => { const pieces = carried[i]!.split(/(?=^ {4}- )/m); [...criteria].sort().forEach((n, k) => byIndex.set(n, pieces[k]!)); });
     assert.deepEqual([1, 2, 3].map((n) => byIndex.get(n)), raw, `${JSON.stringify(parts)} keeps every item's bytes`);
   }

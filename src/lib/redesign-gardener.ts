@@ -407,7 +407,9 @@ export function parseRedesignAnswer(text: string): Parsed {
       Array.isArray((c as Row).criteria) && ((c as Row).criteria as unknown[]).every(Number.isSafeInteger) &&
       Array.isArray((c as Row).files) && ((c as Row).files as unknown[]).every((f) => typeof f === "string") &&
       typeof (c as Row).amendment === "string" && ((c as Row).amendment as string).trim() !== "");
-    if (!reason || children.length === 0 || !shaped) return { verdict: "unparseable", reason: "split needs a reason and children of {criteria, files, amendment}" };
+    // An empty array is a well-shaped split answer. Let the split rule refuse it as too few
+    // children so the Architect's decision is recorded as a refusal, not as malformed JSON.
+    if (!reason || !shaped) return { verdict: "unparseable", reason: "split needs a reason and children of {criteria, files, amendment}" };
     return { verdict: "split", edit: { reason: reason.replace(/\s+/g, " "), children: children.map((c) => ({
       criteria: [...(c as Row).criteria as number[]], files: [...(c as Row).files as string[]], amendment: ((c as Row).amendment as string).trim() })) } };
   }
@@ -565,6 +567,7 @@ export function applyRedesignSplit(
 ): RedesignSplitDraft | { refused: string } {
   const [task, ...others] = parseTasksFromYaml(text, rel);
   if (task === undefined || others.length > 0) return { refused: "a split needs a shard holding one record" };
+  if (split.children.length < 2) return { refused: "a split needs two or more children" };
   if (childIds.length !== split.children.length || new Set(childIds).size !== childIds.length) return { refused: "a split needs one fresh id per child" };
   const lines = text.replace(/\n+$/, "").split("\n");
   if (!/^- id:/.test(lines[0] ?? "")) return { refused: "the shard does not open with its record's id" };
@@ -575,6 +578,9 @@ export function applyRedesignSplit(
   for (const line of acceptance.lines.slice(1)) {
     if (/^ {4}- /.test(line)) items.push([line]);
     else if (items.length > 0 && (line.trim() === "" || /^ {6}/.test(line))) items.at(-1)!.push(line);
+    // YAML permits comments between the block key and first item. They are not acceptance
+    // items, so ignore them while extracting the source byte ranges of the actual items.
+    else if (items.length === 0 && /^ {6}#/.test(line)) continue;
     else return { refused: "the acceptance block is not one item per criterion" };
   }
   const criteria = task.acceptance ?? [];
