@@ -123,10 +123,12 @@ function shadowTypedAnswer(line: Row): TypedAnswerRow | undefined {
   const model = str(line.shadow_model);
   if (role === undefined || model === undefined || line.shadow_decision === undefined) return undefined;
   const key = str(line.decision_key);
+  const capturedDigest = role === "risk" ? str(line.input_digest) : undefined;
   return {
     role, question: null, model, source: "generative", modelSurface: "text", questionType: null, options: null,
     head: headOfTypedAnswerLine(line, role),
-    inputDigest: key === undefined ? null : createHash("sha256").update(key).digest("hex").slice(0, 16),
+    inputDigest: capturedDigest !== undefined && /^[a-f0-9]{64}$/.test(capturedDigest)
+      ? capturedDigest : key === undefined ? null : createHash("sha256").update(key).digest("hex").slice(0, 16),
     answer: { kind: "single", option: answerText(line.shadow_decision) },
     incumbent: line.primary_decision === undefined ? null : answerText(line.primary_decision), outcome: null,
   };

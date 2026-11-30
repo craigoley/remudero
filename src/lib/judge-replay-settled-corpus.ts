@@ -1,13 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  constants, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
+  constants, closeSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
   realpathSync, renameSync, rmSync, writeFileSync, type Stats,
 } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 
 import { withInflightLock } from "./inflight-lock.js";
-import type { JudgeVerdictFold } from "./judge-calibration.js";
 import { scrubRiskJudgeInput } from "./risk-judge.js";
+import type { TypedAnswerRow } from "./typed-answer-scores.js";
 import { VERDICT_OUTCOME_KINDS, type VerdictOutcomeKind } from "./verdict-calibration.js";
 
 export const TYPED_ANSWER_OUTCOME_MAP: Readonly<Record<string, Readonly<Record<VerdictOutcomeKind, string>>>> = {
@@ -21,7 +21,10 @@ export const SETTLED_OUTCOME_SOURCES = {
 } as const;
 
 type SettledRole = keyof typeof SETTLED_OUTCOME_SOURCES;
-type JudgeEvidence = Pick<JudgeVerdictFold, "typedAnswers" | "outcomes">;
+type JudgeEvidence = {
+  typedAnswers: readonly Pick<TypedAnswerRow, "role" | "question" | "head" | "inputDigest">[];
+  outcomes: ReadonlyMap<string, readonly VerdictOutcomeKind[]>;
+};
 
 export interface SettledInputKey {
   role: SettledRole;
@@ -233,4 +236,109 @@ export function updateSettledJudgeCorpus(
     }
     return grown;
   }, { run_id: `settled-corpus-${randomUUID()}` });
+}
+
+const CAPTURE_DIRECTORY = "risk-inputs-v1";
+// The live risk prompt already has an input budget. Refuse oversized or malformed files at the private boundary as well.
+const MAX_RISK_INPUT_BYTES = 512 * 1024;
+const RISK_INPUT_DIGEST = /^[a-f0-9]{64}$/;
+
+function riskInputDirectory(location: SettledCorpusLocation, create: boolean): string | undefined {
+  const parent = openCorpusDirectory(location, create);
+  if (parent === undefined) return undefined;
+  const directory = join(parent, CAPTURE_DIRECTORY);
+  if (create) {
+    try { mkdirSync(directory, { mode: 0o700 }); }
+    catch (error) {
+      // Another live risk decision may have created it first. The metadata check below settles ownership.
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+  try {
+    const stat = lstatSync(directory);
+    if (!stat.isDirectory() || !privateOwned(stat)) throw new Error("risk input directory must be private and owned");
+  } catch (error) {
+    // A cadence before the first capture has nothing to grow.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" && !create) return undefined;
+    throw error;
+  }
+  return directory;
+}
+
+function capturedRiskPrompt(directory: string, digest: string): string | undefined {
+  let file: number;
+  try { file = openSync(join(directory, digest), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  catch (error) {
+    // Historical ledger rows precede capture and do not have a private prompt.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  try {
+    const stat = fstatSync(file);
+    if (!stat.isFile() || !privateOwned(stat) || stat.size > MAX_RISK_INPUT_BYTES) {
+      throw new Error("risk input file must be bounded, private and owned");
+    }
+    const prompt = readFileSync(file, "utf8");
+    if (createHash("sha256").update(prompt).digest("hex") !== digest) throw new Error("risk input does not match its digest");
+    return settledPromptAllowed(prompt) ? prompt : undefined;
+  } finally {
+    closeSync(file);
+  }
+}
+
+/** Capture the already-scrubbed risk prompt only for a live paired answer. The ledger records its digest. */
+export function captureSettledRiskInput(location: SettledCorpusLocation, prompt: string): string | undefined {
+  if (Buffer.byteLength(prompt) > MAX_RISK_INPUT_BYTES || !settledPromptAllowed(prompt)) return undefined;
+  const digest = createHash("sha256").update(prompt).digest("hex");
+  const directory = riskInputDirectory(location, true)!;
+  if (capturedRiskPrompt(directory, digest) === prompt) return digest;
+  const final = join(directory, digest);
+  const staged = join(directory, ".risk-input-" + randomUUID());
+  const file = openSync(staged, "wx", 0o600);
+  try {
+    try {
+      writeFileSync(file, prompt);
+      fsyncSync(file);
+    } finally {
+      closeSync(file);
+    }
+    try { linkSync(staged, final); }
+    catch (error) {
+      // Concurrent captures of the same input share an immutable file.
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || capturedRiskPrompt(directory, digest) !== prompt) throw error;
+    }
+  } finally {
+    rmSync(staged, { force: true });
+  }
+  return digest;
+}
+
+/** A refused capture remains advisory. Never pass a prompt or filesystem error through the supplied ledger writer. */
+export function recordRiskReplayPair(
+  location: SettledCorpusLocation, prompt: () => string, log: (step: string, fields: Record<string, unknown>) => void,
+): (step: string, fields: Record<string, unknown>) => void {
+  return (step, fields) => {
+    if (step !== "shadow_judge.paired" || fields.surface !== "risk") { log(step, fields); return; }
+    let digest: string | undefined;
+    try { digest = captureSettledRiskInput(location, prompt()); }
+    catch {
+      // Private capture is advisory and a refusal must not change the live risk decision.
+      log(step, { ...fields, replay_input_capture: "unavailable" });
+      return;
+    }
+    log(step, digest === undefined ? { ...fields, replay_input_capture: "scrub-refused" } : { ...fields, input_digest: digest });
+  };
+}
+
+export function hasCapturedRiskInputs(location: SettledCorpusLocation): boolean {
+  return riskInputDirectory(location, false) !== undefined;
+}
+
+export function growCapturedRiskCorpus(location: SettledCorpusLocation, evidence: JudgeEvidence): ReturnType<typeof growSettledJudgeCorpus> {
+  const directory = riskInputDirectory(location, false);
+  return updateSettledJudgeCorpus(location, evidence, key => (
+    directory !== undefined && key.role === "risk" && key.question === "risk" && RISK_INPUT_DIGEST.test(key.inputDigest)
+      ? capturedRiskPrompt(directory, key.inputDigest)
+      : undefined
+  ));
 }

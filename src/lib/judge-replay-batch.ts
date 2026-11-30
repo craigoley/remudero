@@ -6,7 +6,7 @@ import { parse as parseYaml } from "yaml";
 import { cashEndpointIdentity, type CashRequestIdentity } from "./cash-accounting.js";
 import { CASH_RESPONSES_DEPLOYMENTS } from "./cash-responses.js";
 import { unknownArgError } from "./cli-args.js";
-import { systemClock, type Clock } from "./clock.js";
+import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { loadConfig, type Config } from "./config.js";
 import { cashDeploymentEndpoint } from "./config-schema.js";
 import {
@@ -23,6 +23,7 @@ import {
 } from "./judge-replay-settled-corpus.js";
 import { appendProducerLedger } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
+import { readLedgerUnionRawLinesAsync } from "./ledger-union.js";
 import { loadMounts, mountsPath, MountsMissingError, type DecisionCandidate, type DecisionModelShape } from "./mounts.js";
 import { scrubRiskJudgeInput } from "./risk-judge.js";
 import { isWorkerBoundaryEnv, mintSentinel, MODEL_HOST_DEFAULT, startBoundaryProxy } from "./secret-boundary.js";
@@ -856,6 +857,35 @@ export function parseJudgeReplayLane(rest: readonly string[]): { lane: JudgeRepl
     : { error: `rmd judge-replay: --lane is one of ${JUDGE_REPLAY_LANES.join(", ")}, got ${JSON.stringify(value ?? "")}` };
 }
 
+async function recentSettledCorpusGrowth(config: Config): Promise<string | undefined> {
+  const sinceTs = clockFromMillisFn(() => systemClock.now() - 2 * 24 * 60 * 60 * 1000).iso();
+  const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  try {
+    const read = await readLedgerUnionRawLinesAsync(dirname(ledgerPathFor(config)), {
+      sinceTs, step: "judge_replay.corpus_grown", refuseIncomplete: true,
+    });
+    if (!read.ok) return undefined;
+    let latest: Record<string, unknown> | undefined;
+    let latestTs = sinceTs;
+    for (const line of read.rawLines) {
+      const row = JSON.parse(line) as Record<string, unknown>;
+      if (row.step === "judge_replay.corpus_grown" && typeof row.ts === "string" && row.ts >= latestTs) {
+        latest = row;
+        latestTs = row.ts;
+      }
+    }
+    if (latest?.status === "refused") return "the latest settled corpus measurement was refused";
+    if (latest?.status === "measured" && count(latest.added) && count(latest.replaced) && count(latest.cases)) {
+      return "latest settled corpus measurement added " + latest.added + " and corrected " + latest.replaced +
+        ". Corpus size " + latest.cases + ".";
+    }
+  } catch {
+    // A missing growth receipt never blocks replay from the already verified private corpus.
+    return undefined;
+  }
+  return undefined;
+}
+
 /**
  * `rmd judge-replay`: replay one corpus through one model and print its row. The batch lane takes
  * `--model`; the direct lane takes `--candidate`. Exit 0 ended or finished, 1 otherwise, 2 bad usage.
@@ -886,7 +916,12 @@ export async function judgeReplayCommand(
     log(`${bad ?? `rmd judge-replay: ${nameFlag} and --corpus are required`}\n${REPLAY_USAGE}`);
     return 2;
   }
-  const row = await replay((host.config ?? loadConfig)(), { model, corpus, repoRoot: host.repoRoot, lane });
+  const config = (host.config ?? loadConfig)();
+  if (corpus === "settled" || corpus === "all+settled") {
+    const growth = await recentSettledCorpusGrowth(config);
+    if (growth !== undefined) log("rmd judge-replay: " + growth);
+  }
+  const row = await replay(config, { model, corpus, repoRoot: host.repoRoot, lane });
   if (lane === "batch") log(`rmd judge-replay: ${JUDGE_REPLAY_RETENTION}`);
   out(JSON.stringify(row));
   return row.outcome === "ended" || row.outcome === "finished" ? 0 : 1;
