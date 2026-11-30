@@ -31,7 +31,8 @@ import { ghPrDiffAsync } from "../../lib/pr-diff.js";
 import { riskJudgePlanContextDigestFor } from "../../lib/risk-judge.js";
 import { fixRebaseMergeFactsFromRest, ghUpdateBranch, readHeadShaRest } from "../../lib/arm-auto-merge.js";
 import { reviewLedgerLegibilityFields, fetchPrLifecycle, fetchPrLifecycleAsync, postReviewPending, postReviewStatusGuarded } from "../../lib/review.js";
-import { applyMergeProbeEvidence, probeOpenPrMerges } from "../../lib/merge-probe.js";
+import { applyMergeProbeEvidence, defaultMergeProbeGit, probeOpenPrMerges, type MergeProbeGit } from "../../lib/merge-probe.js";
+import { completeCutBaseFiles } from "../../lib/local-base-delta.js";
 import type { ComposedRealGraph } from "../../lib/composition-root.js";
 import type { EscalationAnswerGateway } from "../../lib/escalation-answers.js";
 import { readEscalationAnswers } from "../../lib/escalation-answers.js";
@@ -836,6 +837,8 @@ export async function sweepCommand(host: SweepCommandHost & Required<Pick<SweepC
   const updatedForWorkflow = updatedForWorkflowFromLedger(ledgerPath);
   const baseChangedFilesByPr = new Map<number, BaseChangedFiles>();
   const behindMainByPr = buildBehindMainByPr(owner, repo, prsForFixRung, undefined, undefined, baseChangedFilesByPr);
+  // W1-T15390: a compare list GitHub cut at 300 files is read again from the local checkout.
+  await completeCutBaseFiles(prsForFixRung, baseChangedFilesByPr, defaultMergeProbeGit(join(config.root, "repos", repo)), log);
   applyMergeProbeEvidence(prsForFixRung, await probeOpenPrMerges(prsForFixRung, ledgerPath, log, join(config.root, "repos", repo), { dryRun, behindMainByPr }));
   // W1-T2794 — BUILT HERE, BEFORE DISPOSITION, AND REUSED BY THE BACKFILL RUNG BELOW. This is a
   // composition change, not a new read: the credit rung already built exactly this set, just
@@ -1220,6 +1223,9 @@ export function buildSweepHook(
       const behindMainByPr = await prelude.time("behind_main", () => tickRead?.behindMainByPr
         ?? buildBehindMainByPrAsync(owner, repo, prsForFixRung, undefined, nextDistanceProbe(), freshBaseChangedFiles));
       const baseChangedFilesByPr = tickRead?.baseChangedFilesByPr ?? freshBaseChangedFiles;
+      // W1-T15390: a compare list GitHub cut at 300 files is read again from the local checkout.
+      await prelude.time("base_delta_local", () =>
+        completeCutBaseFiles(prsForFixRung, baseChangedFilesByPr, defaultMergeProbeGit(join(config.root, "repos", repo)), log));
       applyMergeProbeEvidence(prsForFixRung, await prelude.time("merge_probes", () =>
         probeOpenPrMerges(prsForFixRung, ledgerPath, log, join(config.root, "repos", repo), { behindMainByPr })));
       // W1-T2794 — BUILT HERE, BEFORE DISPOSITION, AND REUSED BY THE BACKFILL RUNG BELOW. This is a
@@ -1381,6 +1387,8 @@ export function buildSweepLightHook(
       (Promise<OpenPrView[]> & { servedReadStartedAtMs?: number }) | undefined;
     effects?: (deps: Parameters<SweepCommandHost["buildSweepEffects"]>[0]) => SweepDeps;
     readCompare?: (args: string[]) => Promise<unknown>;
+    /** W1-T15390: the local checkout's git for a cut compare list; absent, `<config.root>/repos/<repo>`. */
+    baseDeltaGit?: MergeProbeGit;
     clock?: Pick<Clock, "now">;
     /** W1-T12530: the pacer the list reads share; absent, the hook's own. A test gives one whose backoff does not wait. */
     pacer?: GhCallPacer;
@@ -1595,6 +1603,9 @@ export function buildSweepLightHook(
           });
           // An unread tip keeps the former symbolic compare, without caching an unidentified main.
           const facts = await compares.read(readyPrs, main, timing);
+          // W1-T15390: a compare list GitHub cut at 300 files is read again from the local checkout, at the same main.
+          await timing.measure("base_delta_local", () => completeCutBaseFiles(readyPrs, facts.baseChangedFilesByPr,
+            io.baseDeltaGit ?? defaultMergeProbeGit(join(config.root, "repos", repo)), log, main));
           measuredReadyPrs = readyPrs.filter((pr) => facts.behindMainByPr.has(pr.prNumber));
           if (reviewOnly) {
             // The refresh admission's waiters are refreshed by the ordinary pass's admission, which this pass skips.
