@@ -117,14 +117,12 @@ test("W1-T15197 criterion 1: pending holds measure through their next clear in t
 
 test("W1-T15197 criterion 2: a pending source holds fresh builds and records the learned wait once", async () => {
   assert.deepEqual(runnableCandidates(catalog([PUBLIC, 3]), () => false, 1).map(task => task.id), [PUBLIC]);
-  const result = await dispatch({ idleTicks: 2 });
-  assert.deepEqual(result.starts, []);
-  assert.deepEqual(result.waits, [waited]);
-});
-
-test("a pending ops wait names the idle hold and suppresses starvation escalation for unrelated blockers", async () => {
+  // Exercise the idle producer with an unrelated recoverable blocker present. The ops wait owns
+  // this empty selection: it must neither page queue starvation nor charge the idle lane with the
+  // unrelated selection refusal.
   const result = await dispatch({ idleTicks: 2, unmetDeps: true });
   assert.deepEqual(result.starts, []);
+  assert.deepEqual(result.waits, [waited]);
   assert.equal(result.starvationCalls, 0);
   assert.ok(result.rows.some(row => row.step === "lane.idle_changed" &&
     (row.fields.hold as { reason?: string } | undefined)?.reason === "source_pending"));
