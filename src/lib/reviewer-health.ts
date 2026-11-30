@@ -32,7 +32,7 @@
  * A departure opens ONE incident naming the boot head at onset, the regressed reviewer code sha (they
  * differ: the 10-20 onset rows came from a fresh tree at the offending sha while the boot head predated
  * it), the last healthy sha, and the offending merge: the first first-parent commit in healthy..regressed
- * whose diff is review-material. While it is open the review runs from a HEALED tree, origin/main with
+ * whose diff reaches a failure signature. While it is open the review runs from a HEALED tree, origin/main with
  * that merge reverted on top, so W1-T228 reads it fresh with no exemption; a revert PR is opened through
  * the main-repair path; and the incident closes when the current reviewer's outcomes return to baseline.
  *
@@ -49,7 +49,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Clock } from "./clock.js";
 import { escalationTaskId, NEEDS_HUMAN_LABEL, renderIssueBody, tryEscalateAsync, type AsyncIssueGateway, type EscalateDeps, type Escalation, type OpenIssue } from "./escalate.js";
@@ -60,7 +60,9 @@ import type { MainRepairLane, MainRepairRevertRequest } from "./main-health-rung
 import { upperNormalQuantile, wilsonInterval } from "./model-drift.js";
 import { REVIEWER_IDENTITY_ENV } from "./review.js";
 import { DOWNGRADE_UNCLASSIFIED } from "./review-outcome-class.js";
-import { REVIEW_MATERIAL_ADVANCE_PATHS, reviewAdvanceIsMaterial, reviewPathSpans, runTaskAdvanceTouchesReviewPath } from "./self-sync.js";
+import { reviewPathSpans, runTaskAdvanceTouchesReviewPath } from "./self-sync.js";
+import { runtimeSpecifiers } from "./source-text-readers.js";
+import { stripComments } from "./test-impact-map.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 export const REVIEWER_HEALTH_VERSION = "reviewer-health-v1" as const;
@@ -1103,43 +1105,84 @@ export interface OffendingMerge { sha: string; subject: string; pr: number | nul
 /** git in one checkout, off the event loop (the daemon review path must not block it). */
 export type GitText = (args: string[]) => Promise<string>;
 
+async function reviewerSourceAt(git: GitText, sha: string, path: string): Promise<string | undefined> {
+  try {
+    return await git(["show", `${sha}:${path}`]);
+  } catch {
+    return undefined; // an unread blob supplies no source evidence
+  }
+}
+
+function relativeReviewModules(path: string, source: string): string[] {
+  return runtimeSpecifiers(source)
+    .filter((specifier) => /^\.{1,2}\/.*\.js$/.test(specifier))
+    .map((specifier) => posix.join(posix.dirname(path), specifier.slice(0, -3) + ".ts"));
+}
+
 /** The src/lib modules the review path imports: src/lib/review.ts's own relative imports, and the
  *  import lines run-task.ts's review path reaches. #12954 added required-semantic-review.ts, which
  *  REVIEW_MATERIAL_ADVANCE_PATHS does not list. */
 export async function reviewPathImportedModules(git: GitText, sha: string): Promise<string[]> {
-  const found = new Set<string>();
-  const show = async (path: string): Promise<string | undefined> => {
-    try {
-      return await git(["show", `${sha}:${path}`]);
-    } catch {
-      return undefined; // deliberate: a path absent at this sha imports nothing
-    }
-  };
-  for (const match of ((await show("src/lib/review.ts")) ?? "").matchAll(/from\s+["']\.\/([^"']+)\.js["']/g)) found.add(`src/lib/${match[1]}.ts`);
-  const runTask = await show("src/run-task.ts");
+  const review = "src/lib/review.ts";
+  const found = new Set(relativeReviewModules(review, (await reviewerSourceAt(git, sha, review)) ?? ""));
+  const runTask = await reviewerSourceAt(git, sha, "src/run-task.ts");
   const spans = runTask === undefined ? undefined : reviewPathSpans(runTask);
   if (runTask !== undefined && spans !== undefined && "spans" in spans) {
     const reached = runTask.split("\n").filter((_line, index) => spans.spans.some(([from, to]) => index + 1 >= from && index + 1 <= to));
-    for (const match of reached.join("\n").matchAll(/from\s+["']\.\/(lib\/[^"']+)\.js["']/g)) found.add(`src/${match[1]}.ts`);
+    for (const path of relativeReviewModules("src/run-task.ts", reached.join("\n"))) {
+      if (path.startsWith("src/lib/")) found.add(path);
+    }
   }
   return [...found].sort();
 }
 
-/** The first first-parent commit in healthy..regressed whose own diff is review-material. A squash
- *  merge and a merge commit both diff against their first parent. undefined: none qualifies. */
-export async function findOffendingMerge(git: GitText, healthySha: string, regressedSha: string): Promise<OffendingMerge | undefined> {
+const REVIEW_OUTCOME_CLASSIFIER = "src/lib/review-outcome-class.ts";
+
+function emitsReviewSignature(source: string, signature: readonly string[]): boolean {
+  // The policy uses literal reasons, named constants and a template for reviewer outcomes.
+  for (const [, , value] of source.matchAll(/(?:\breason\s*:|\breturn\s+|\bconst\s+\w+\s*=|=>)\s*(["'`])([^"'`\r\n]+)\1/g)) {
+    const prefix = /^([\w-]+)\$\{[\w.]+\}$/.exec(value)?.[1];
+    if (signature.includes(value) || (prefix !== undefined && signature.some((reason) => reason.startsWith(prefix) && reason.length > prefix.length))) return true;
+  }
+  return false;
+}
+
+async function reviewSignaturePaths(git: GitText, sha: string, signature: readonly string[]): Promise<Set<string>> {
+  // The installed policy also recognizes ledger reasons from trees that predate the classifier's extraction.
+  const policy = await reviewerSourceAt(git, sha, REVIEW_OUTCOME_CLASSIFIER) ??
+    readOptional(fileURLToPath(import.meta.resolve(`#${REVIEW_OUTCOME_CLASSIFIER}`)));
+  const reached = new Set<string>();
+  if (policy === undefined) return reached;
+  const sources = [[REVIEW_OUTCOME_CLASSIFIER, policy] as const, ...await Promise.all(
+    relativeReviewModules(REVIEW_OUTCOME_CLASSIFIER, policy).map(async (path) => [path, await reviewerSourceAt(git, sha, path)] as const),
+  )];
+  for (const [path, raw] of sources) {
+    if (raw === undefined) continue;
+    const source = stripComments(raw);
+    if (!emitsReviewSignature(source, signature)) continue;
+    reached.add(path);
+    for (const imported of relativeReviewModules(path, source)) reached.add(imported);
+  }
+  return reached;
+}
+
+/** The first first-parent commit whose diff reaches an emitter of the regression's signature. */
+export async function findOffendingMerge(
+  git: GitText, healthySha: string, regressedSha: string, signature: readonly string[],
+): Promise<OffendingMerge | undefined> {
   const commits = (await git(["rev-list", "--first-parent", "--reverse", `${healthySha}..${regressedSha}`])).split("\n").map((s) => s.trim()).filter(Boolean);
-  const widened = new Set<string>([...REVIEW_MATERIAL_ADVANCE_PATHS, ...(await reviewPathImportedModules(git, regressedSha))]);
+  if (commits.length === 0 || signature.length === 0) return undefined;
+  const reached = await reviewSignaturePaths(git, regressedSha, signature);
   for (const sha of commits) {
     const parent = `${sha}^1`;
     const paths = (await git(["diff", "--name-only", parent, sha])).split("\n").map((s) => s.trim()).filter(Boolean);
     // run-task.ts counts only when a hunk meets its review path (W1-T4469), never as a whole file.
-    const material = paths.filter((path) => path !== "src/run-task.ts" && (widened.has(path) || reviewAdvanceIsMaterial([path])));
+    const material = paths.filter((path) => path !== "src/run-task.ts" && reached.has(path));
     let reason: string | undefined;
     if (material.length > 0) reason = `touches ${material.join(", ")}`;
-    else if (paths.includes("src/run-task.ts")) {
+    else if (reached.has("src/run-task.ts") && paths.includes("src/run-task.ts")) {
       const touched = runTaskAdvanceTouchesReviewPath(await prefetchedRunTaskGit(git, parent, sha), parent, sha);
-      if (touched.touchesReviewPath) reason = `src/run-task.ts: ${touched.reason}`;
+      if (touched.touchesReviewPath && touched.reason.startsWith("hunk ")) reason = `src/run-task.ts: ${touched.reason}`;
     }
     if (reason === undefined) continue;
     const subject = (await git(["log", "-1", "--format=%s", sha])).trim();
@@ -1666,15 +1709,15 @@ export async function evaluateReviewerHealthNow(
     return undefined;
   };
 
-  const findBlame = async (rec: ReviewerShaRecord) => {
+  const findBlame = async (rec: ReviewerShaRecord, signature: readonly string[]) => {
     const lastHealthy = await newestHealthyAncestor(rec);
     let offending: OffendingMerge | undefined;
     let offendingUnavailable: string | undefined;
     if (lastHealthy === undefined) offendingUnavailable = "no healthy reviewer code sha precedes the regression";
     else {
       try {
-        offending = await findOffendingMerge(git, lastHealthy.sha, rec.sha);
-        if (offending === undefined) offendingUnavailable = `no review-material merge in ${lastHealthy.sha.slice(0, 12)}..${rec.sha.slice(0, 12)}`;
+        offending = await findOffendingMerge(git, lastHealthy.sha, rec.sha, signature);
+        if (offending === undefined) offendingUnavailable = `no merge in range reaches ${signature.join(", ") || "(unnamed signature)"}`;
       } catch (error) {
         offendingUnavailable = `merge history unreadable: ${String((error as Error)?.message ?? error)}`;
       }
@@ -1685,27 +1728,25 @@ export async function evaluateReviewerHealthNow(
     const signature = signatureOf(rec);
     const bootHeadSha = rec.firstFailHost === undefined ? null : state.bootHeads[rec.firstFailHost] ?? null;
     const prior = [...state.closed].reverse().find((c) => c.signature.some((s) => signature.includes(s)));
+    const blame = await findBlame(rec, signature);
+    const attribution = {
+      lastHealthySha: blame.lastHealthy?.sha ?? null,
+      offending: blame.offending ?? null,
+      ...(blame.offendingUnavailable === undefined ? {} : { offendingUnavailable: blame.offendingUnavailable }),
+    };
     let incident: ReviewerIncident;
     if (prior !== undefined) {
       // W1-T13393: the healed-tree record and its escalation belong to the closed incident, never its reopening.
       const { closedAt: _closedAt, closedReason: _closedReason, revertPrUrl: _url, revertRefused: _refused,
         offendingUnavailable: _oldUnavailable, healedTree: _healedTree, conflictEscalatedAt: _escalated, conflictIssueUrl: _conflictIssue, ...rest } = prior;
       void [_closedAt, _closedReason, _url, _refused, _oldUnavailable, _healedTree, _escalated, _conflictIssue];
-      const blame = await findBlame(rec);
-      const priorOffenderInRange = prior.offending !== null && blame.lastHealthy !== undefined
-        && await isAncestor(blame.lastHealthy.sha, prior.offending.sha) && await isAncestor(prior.offending.sha, rec.sha);
       incident = { ...rest, id: `reviewer-regression-${rec.sha.slice(0, 12)}`, openedAt: clock.iso(),
-        regressedSha: rec.sha, regressedSeq: rec.seq, bootHeadSha,
-        lastHealthySha: blame.lastHealthy?.sha ?? null,
-        offending: priorOffenderInRange ? prior.offending : blame.offending ?? null,
-        ...(priorOffenderInRange || blame.offendingUnavailable === undefined ? {} : { offendingUnavailable: blame.offendingUnavailable }),
+        regressedSha: rec.sha, regressedSeq: rec.seq, bootHeadSha, ...attribution,
         signature: [...new Set([...rest.signature, ...signature])].sort(), evidence: judgment, reopenedFrom: prior.id };
       state.closed = state.closed.filter((c) => c.id !== prior.id);
     } else {
-      const blame = await findBlame(rec);
       incident = { id: `reviewer-regression-${rec.sha.slice(0, 12)}`, openedAt: clock.iso(), regressedSha: rec.sha, regressedSeq: rec.seq,
-        bootHeadSha, lastHealthySha: blame.lastHealthy?.sha ?? null, offending: blame.offending ?? null,
-        ...(blame.offendingUnavailable === undefined ? {} : { offendingUnavailable: blame.offendingUnavailable }), signature, evidence: judgment };
+        bootHeadSha, ...attribution, signature, evidence: judgment };
     }
     state.incident = incident;
     if (!live) return;
@@ -1938,8 +1979,7 @@ export async function evaluateReviewerHealthNow(
         if (live) await raiseIncident(state.incident!);
         continue;
       }
-      // A later sha failing the same way joins the open incident: its reasons extend the signature a
-      // recurrence after a close is matched on, so the recurrence keeps the original blame.
+      // A later sha extends the signature used to recognize a recurrence after closing.
       state.incident.signature = [...new Set([...state.incident.signature, ...signatureOf(rec)])].sort();
       if (live) log("reviewer.regression_extended", { incident_id: state.incident.id, reviewer_code_sha: rec.sha,
         k: judgment.k, n: judgment.n, signature: state.incident.signature });
@@ -1979,7 +2019,7 @@ export async function evaluateReviewerHealthNow(
       rows: state.coverage.rows, unattributed: state.coverage.unattributed, open_incident: state.incident?.id ?? null,
       closed_incidents: state.closed.map((c) => c.id) });
     // History's incident is raised only when today's reviewer is itself regressed; otherwise it is
-    // carried as closed, so a recurrence of its failure signature reopens it with the original blame.
+    // carried as closed, so a recurrence can reopen it and attribute the new range.
     if (state.incident !== null && (input.originMainSha === null || judgeReviewerSha(state, input.originMainSha).state !== "regressed")) {
       log("reviewer.regression_carried", { incident_id: state.incident.id, offending_sha: state.incident.offending?.sha ?? null,
         signature: state.incident.signature, reason: "today's reviewer code is not judged regressed" });
