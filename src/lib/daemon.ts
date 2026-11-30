@@ -5771,6 +5771,7 @@ export async function runDaemon(
     let observation: FlowAllocationReading;
     try { observation = read(now); }
     catch (error) {
+      // An unreadable allocation leaves the legacy lane budget in force. The tick row records the read failure.
       observation = { snapshots: [], unreadable_snapshots: 0, snapshot_read_error: reportingFaultDetail(error) };
     }
     const { snapshots, ...reading } = observation;
