@@ -2670,8 +2670,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...(observation ? { early_ci_recheck: observation } : {}),
       ...(lateNames.length > 0 ? { unaddressed_checks: lateNames } : {}),
     } : row;
+    const identified = step === "fix.dispatch" ? { repair_pr_url: opts.prUrl, ...completed } : completed;
     const attributed = roundModelFields && ["fix.dispatch", "fix.done", "fix.exhausted", "fix.commit_refused", "fix.stood_down"].includes(step)
-      ? { ...(step === "fix.dispatch" ? { requested_model: roundModelFields.requested_model } : roundModelFields), ...completed } : completed;
+      ? { ...(step === "fix.dispatch" ? { requested_model: roundModelFields.requested_model } : roundModelFields), ...identified } : identified;
     roundRows.push({ ...attributed, task_id: opts.taskId, step });
     opts.deps.log(step, attributed);
     if (step === "fix.dispatch" || step === "fix.done" || step === "fix.ci_not_green") {

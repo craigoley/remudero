@@ -148,6 +148,8 @@ describe("test/fix-lane/a-merge-conflict-round-never-asks-the-ci-progress-judge.
         : { verdict: "escalate", loop: "judge loop", reason: "the judge stopped it" });
       f.run.deps.startShellLessMergeConflictMerge = () => ({ started: false, reason: "fetch of origin main failed" });
       const outcome = await runFixRung(f.run);
+      assert.deepEqual(f.rows.filter(row => row.step === "fix.dispatch").map(row => row.repair_pr_url),
+        [f.run.prUrl, f.run.prUrl]);
       assert.equal(outcome.outcome, "escalated", outcome.reason);
       assert.match(outcome.reason, /fix progress loop: conflict/);
       assert.equal(outcome.strikes, 2);

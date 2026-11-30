@@ -107,6 +107,8 @@ test("test/fix-lane/a-codex-fix-round-starts-on-the-economy-model-and-escalates-
   assert.deepEqual(decision?.capabilityOverride, { from: "balanced", reason: "fix-economy-first" });
   assert.deepEqual(first.decisions.map(({ applied, reason }) => ({ applied, reason })),
     [{ applied: false, reason: "fix-economy-first" }]);
+  assert.equal(first.decisions[0]?.selected_provider, "codex");
+  assert.equal(first.decisions[0]?.selected_model, LUNA);
   assert.deepEqual(first.starts, ["economy-first"]);
 });
 
