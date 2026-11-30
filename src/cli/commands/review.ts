@@ -19,7 +19,7 @@ import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmD
 import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/composition-root.js";
 import { writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
 import { SPECIALIST_TOOLS } from "../../lib/specialist-panel.js";
-import { REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, reviewDecisionRecord, writeReviewDecisionRecord, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
+import { REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, SHADOW_NO_PUBLICATION, reviewDecisionRecord, writeReviewDecisionRecord, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
 import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
 import { isCalibrationCaseOf, reviewerModelPin } from "../../lib/reviewer-calibration.js";
 import { withTempDir } from "../../lib/tmp.js";
@@ -3393,7 +3393,13 @@ export async function writeRecordOnlyReview(args: {
   write?: typeof writeReviewDecisionRecord;
 }): Promise<number> {
   let reviewerCode: ReviewerCodeReading;
+  const disposition = (args.result as { decisionDisposition?: unknown }).decisionDisposition;
+  // An identical decision in flight elsewhere judged nothing here: the record withholds, naming why.
+  const result = disposition === "in_flight" && (args.result.verdictWithheld === undefined || args.result.verdictWithheld === SHADOW_NO_PUBLICATION)
+    ? { ...args.result, verdictWithheld: args.result.summary } : args.result;
   try {
+    // A replayed decision was judged by an earlier run, whose code this process cannot vouch for.
+    if (disposition === "replayed") throw new Error("replayed an earlier decision; this process did not judge it");
     const read = await args.freshness();
     reviewerCode = read.status === "fresh" ? { status: "fresh", codeSha: read.codeSha }
       : read.status === "stale" ? { status: "stale", codeSha: read.codeSha, reason: `origin/main is ${read.originMainSha}` }
@@ -3401,7 +3407,7 @@ export async function writeRecordOnlyReview(args: {
   } catch (error) {
     reviewerCode = { status: "unreadable", reason: String((error as Error)?.message ?? error) };
   }
-  const record = reviewDecisionRecord({ result: args.result, prUrl: args.prUrl, owner: args.owner, repo: args.repo,
+  const record = reviewDecisionRecord({ result, prUrl: args.prUrl, owner: args.owner, repo: args.repo,
     prNumber: args.prNumber, taskId: args.taskId, inputDigest: args.inputDigest, reviewerCode, now: (args.clock ?? systemClock).date() });
   const fields = { pr_url: args.prUrl, head_sha: record.head_sha, state: record.verdict.state, withheld: record.withheld,
     reviewer_code_status: reviewerCode.status, review_decision_digest: record.review_decision_digest, record_path: args.path };
@@ -3635,7 +3641,8 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   let startFailure: string | undefined;
   const log = (step: string, extra: Record<string, unknown> = {}) => {
     if (step === "review.semantic_incomplete" && extra.reviewer_outcome === REVIEWER_START_FAILED_OUTCOME) startFailure = String(extra.reason);
-    appendLedger(ledgerPath, { run_id: runId, task_id: reviewKey, step: reviewerShadowStep(step, shadow), lane: "review",
+    // W1-T15438: the record-only row is the posting host's evidence, not a shadow row, so it keeps its name.
+    appendLedger(ledgerPath, { run_id: runId, task_id: reviewKey, step: step === REVIEW_RECORDED_STEP ? step : reviewerShadowStep(step, shadow), lane: "review",
       ...(reviewAttemptId === undefined ? {} : { review_attempt_id: reviewAttemptId, review_input_digest: inputDigest }), ...extra,
       ...reviewerHealthRowFields(step, flagValue(rest, REVIEWER_INCIDENT_FLAG)) });
   };

@@ -72,6 +72,14 @@ test("W1-T15438 a record-only review whose judge withheld the verdict exits 2 an
   assert.ok(read.ok);
   assert.equal(read.record.withheld, "semantic reviewer did not finish");
   assert.deepEqual(r.causes, ["record-withheld"]);
+  // An identical decision already in flight elsewhere judged nothing here: withheld, naming why, never a postable failure.
+  const held = recordRun({ result: shadowResult({ state: "failure", summary: "identical review decision is already in flight",
+    decisionDisposition: "in_flight" } as Partial<ShadowReviewResult>) });
+  assert.equal(await held.run, 2);
+  const heldRead = readReviewDecisionRecord(held.path);
+  assert.ok(heldRead.ok);
+  assert.equal(heldRead.record.withheld, "identical review decision is already in flight");
+  assert.deepEqual(held.causes, ["record-withheld"]);
 });
 
 test("W1-T15438 a record-only review records stale reviewer code so the posting host can refuse it", async () => {
@@ -85,6 +93,12 @@ test("W1-T15438 a record-only review records stale reviewer code so the posting 
   const unreadable = readReviewDecisionRecord(thrown.path);
   assert.ok(unreadable.ok);
   assert.deepEqual(unreadable.record.reviewer_code, { status: "unreadable", reason: "git unreadable" });
+  // A replayed earlier decision was judged by code this process cannot vouch for, however fresh this process is.
+  const replayed = recordRun({ result: shadowResult({ decisionDisposition: "replayed" } as Partial<ShadowReviewResult>) });
+  assert.equal(await replayed.run, 0);
+  const replayedRead = readReviewDecisionRecord(replayed.path);
+  assert.ok(replayedRead.ok);
+  assert.deepEqual(replayedRead.record.reviewer_code, { status: "unreadable", reason: "replayed an earlier decision; this process did not judge it" });
 });
 
 test("W1-T15438 a record-only review that cannot write its record exits 1 and names why", async () => {
@@ -165,4 +179,9 @@ test("W1-T15438 rmd review --record-only judges as the shadow and posts nothing"
   assert.ok(read.ok, JSON.stringify(read));
   assert.equal(read.record.head_sha, HEAD);
   assert.equal(read.record.pr_number, 7);
+  // The command's own logger renames shadow rows; the record row keeps its name for the posting host.
+  const ledger = readFileSync(join(dir, "config-root", "state", "ledger.ndjson"), "utf8").split("\n").filter(Boolean)
+    .map((line) => JSON.parse(line) as Row);
+  const recorded = ledger.filter((row) => String(row.step).endsWith(REVIEW_RECORDED_STEP));
+  assert.deepEqual(recorded.map((row) => [row.step, row.written]), [[REVIEW_RECORDED_STEP, true]]);
 });
