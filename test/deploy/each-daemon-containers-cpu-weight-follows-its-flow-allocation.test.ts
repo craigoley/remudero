@@ -57,6 +57,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     fake("docker", [
       'case "$1" in',
       `  inspect) if [ "$3" = '{{.Id}}' ]; then case "$4" in ${inspect} *) exit 1 ;; esac`,
+      `           elif [[ "$3" = *'.Config.Cmd'* ]]; then [ "$4" != '${fleet[0]!.id}' ] || echo "$4"`,
       `           else case "$4" in ${mounts} *) exit 1 ;; esac; fi ;;`,
       `  ps) printf '%s\\n' ${ps} ;;`,
       '  *) exit 1 ;;',
@@ -112,7 +113,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     startContainer(core);
     updateDocker();
   }
-  async function allocation(mode: "enforce" | "shadow", consoleLanes = 1, ageMs = 0, cycleMs = 0) {
+  async function allocation(mode: "enforce" | "shadow", consoleLanes = 1, ageMs = 0, cycleMs = 0, writer: typeof CORE | typeof CONSOLE = CORE) {
     const now = Date.now();
     const snapshots = [[CORE, 6], [CONSOLE, consoleLanes]].map(([container, count]) => {
       const stateRoot = roots[container as keyof typeof roots];
@@ -138,7 +139,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     const row = { ...run, ...computed, ts, step: "flow.allocation" };
     const tick = { ...run, ts, step: "daemon.tick", poll_interval_ms: 60_000 };
     const cycle = cycleMs > 0 ? { ...run, ts: new Date(now).toISOString(), step: "daemon.cycle_phases", total_ms: cycleMs } : undefined;
-    appendFileSync(ledger, [tick, row, ...(cycle ? [cycle] : [])].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    appendFileSync(join(roots[writer], "state", "ledger.ndjson"), [tick, row, ...(cycle ? [cycle] : [])].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
   }
   function weights() {
     return Object.fromEntries(fleet.map(({ name }) => [name, Number(readFileSync(join(scopes[name]!, "cpu.weight"), "utf8"))]));
@@ -156,7 +157,6 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
         PATH: `${bin}:${process.env.PATH}`,
         RMD_CGROUP_ROOT: cg,
         RMD_INSTANCE_REGISTRY: useRegistry ? registry : "",
-        RMD_DAEMON_CONTAINER: !useRegistry && coreContainer !== CORE ? coreContainer : undefined,
         XDG_STATE_HOME: join(dir, "host-state"),
         RMD_CPU_SYSTEMD_RUN_DIR: systemdRun,
         RMD_CPU_SYSTEMD_ETC_DIR: systemdRun,
@@ -313,6 +313,7 @@ test("a custom primary container name works for registered and legacy watchdogs"
     const h = host(t);
     h.renamePrimary(alias);
     await h.allocation("enforce");
+    await h.allocation("shadow", 1, 0, 0, CONSOLE);
     assert.deepEqual(h.tick(CONSOLE, useRegistry).weights, { [alias]: 101, [CONSOLE]: 17, [SERVE]: 303 });
     assert.deepEqual(h.weights(), PROPORTIONAL);
   }

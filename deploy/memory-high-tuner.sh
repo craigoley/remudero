@@ -292,6 +292,22 @@ mht_cpu_primary_name() {
   printf '%s' "${name:-${RMD_DAEMON_CONTAINER:-remudero-daemon}}"
 }
 
+# Legacy watchdogs don't receive one another's launch environment. Identify the unique
+# container started with the same core daemon command used by recycle-container.sh.
+mht_cpu_legacy_primary() {
+  local name id extra match primary=""
+  while read -r name id extra; do
+    case "${name}" in remudero-*daemon) : ;; *) continue ;; esac
+    [ "${#id}" -eq 64 ] && [[ "${id}" != *[!0-9a-f]* ]] && [ -z "${extra}" ] || continue
+    match="$(docker inspect --format '{{if ge (len .Config.Cmd) 4}}{{if and (eq (index .Config.Cmd 0) "./bin/rmd") (eq (index .Config.Cmd 1) "daemon") (eq (index .Config.Cmd 2) "--repo") (eq (index .Config.Cmd 3) "remudero")}}{{.Id}}{{end}}{{end}}' "${id}" 2>/dev/null)" || continue
+    [ "${match}" = "${id}" ] || continue
+    [ -z "${primary}" ] || return 1
+    primary="${id}"
+  done <<< "${MHT_FLEET_PS}"
+  [ -n "${primary}" ] || return 1
+  printf '%s' "${primary}"
+}
+
 # Flow snapshots name the running container’s state bind mount, including after a launch override.
 mht_cpu_bind_state() {
   local root
@@ -528,7 +544,7 @@ mht_apply_cpu_weight() {
 mht_record_cpu_weights() {
   local container="$1" id="$2" state="$3" cg="$4" primary primary_name ledger=""
   local serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}"
-  local host_state="${XDG_STATE_HOME:-${HOME}/.local/state}/remudero"
+  local host_state="${XDG_STATE_HOME:-${HOME}/.local/state}/remudero" ownership
   case "${container}" in "${serve}") return 0 ;; remudero-*daemon) : ;; *) return 0 ;; esac
   mht_fleet_list || return 1
   [ -r "${cg}/cpu.weight" ] || return 1
@@ -540,16 +556,21 @@ mht_record_cpu_weights() {
   if primary="$(mht_cpu_bind_state "${primary_name}")"; then
     ledger="${primary}/ledger.ndjson"
   elif [ -z "${RMD_INSTANCE_REGISTRY:-}${RMD_RESOURCE_POLICY_REGISTRY:-}${RMD_DAEMON_CONTAINER:-}" ] &&
-       primary="$(mht_cpu_bind_state "${id}")"; then
-    # A registry-less watchdog launched with a legacy container-name override knows its own primary.
+       primary_name="$(mht_cpu_legacy_primary)" &&
+       primary="$(mht_cpu_bind_state "${primary_name}")"; then
     ledger="${primary}/ledger.ndjson"
+  fi
+  ownership="${host_state}/cpu-weight-ownership.json"
+  if [ -z "${ledger}" ] && [ ! -e "${ownership}" ]; then
+    mht_cpu_snapshot "${container}" "${id}" "${state}" "" ""
+    return
   fi
   # Lock and ownership are tied to the host account. A primary recycle can move the ledger
   # while sibling cgroups still need their previously applied weights restored.
   (umask 077; mkdir -p "${host_state}") || return 1
   (
     flock -x 9 || exit 1
-    mht_cpu_snapshot "${container}" "${id}" "${state}" "${ledger}" "${host_state}/cpu-weight-ownership.json"
+    mht_cpu_snapshot "${container}" "${id}" "${state}" "${ledger}" "${ownership}"
   ) 9>>"${host_state}/cpu-weights.lock"
 }
 
