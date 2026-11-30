@@ -4,7 +4,8 @@ import { createHash } from "node:crypto";
 import { GH_CHECK_IDENTITY_UNREADABLE } from "./poll-read-retry.js";
 import { computeFlowAllocation, createFlowAllocationReader, readFlowAllocationMode, type FlowAllocationReading } from "./flow-allocation.js";
 import type { DaemonHandoff, HandoffAttempt } from "./daemon-handoff.js";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { defaultInstance } from "./host-memory-ledger.js";
 import type { LedgerRecord } from "./retro.js";
 import type { ReleaseEvidence } from "./operator-release.js";
 /** Scheduler core (W1-T12a): headless loop; launchd lives in lib/launchd.ts (W1-T12b).
@@ -61,6 +62,7 @@ import {
   runnableCandidates,
   passedOverStateKey,
   laneDispatchBudget,
+  laneDispatchDecision,
   wipDeferredAdmissionFields,
   type QueueAdmissionReading,
   type MergedSet,
@@ -2062,6 +2064,8 @@ export interface DaemonDeps {
   log?: (step: string, extra?: Record<string, unknown>) => void;
   /** Host-wide observation port. The live daemon reads the snapshot and reservation stores. */
   readFlowAllocation?: (now: number) => FlowAllocationReading;
+  flowAllocationInstance?: string;
+  flowAllocationPolicyPath?: string;
   /** The level-triggered PR-pipeline reconciler: the same entry point `rmd sweep` invokes, wired here so
    *  it runs once per poll iteration, re-deriving every open PR to a disposition and taking its gated
    *  action. Best-effort, and called alongside dispatch, never instead of it (W1-T77, ratifies P22).
@@ -5757,7 +5761,35 @@ export async function runDaemon(
   // it directly), adapted here once for every reading this loop needs.
   const daemonClock: Clock = clockFromDateFn(deps.now);
   const readFlowAllocation = deps.readFlowAllocation ?? (deps.fleetLane ? createFlowAllocationReader() : undefined);
-  const { mode: flowAllocationMode, policy_error: flowPolicyError } = readFlowAllocation ? readFlowAllocationMode() : {};
+  const { mode: flowAllocationMode, policy_error: flowPolicyError } = readFlowAllocation
+    ? readFlowAllocationMode(deps.flowAllocationPolicyPath) : {};
+  // Match the snapshot publisher's instance identity, derived from the same ledger root.
+  const flowInstance = deps.flowAllocationInstance ?? (flowAllocationMode === "enforce" && deps.fleetLane
+    ? defaultInstance(dirname(dirname(deps.fleetLane.ledgerPath))).name : undefined);
+  const observeFlow = (read: NonNullable<DaemonDeps["readFlowAllocation"]>) => {
+    const now = daemonClock.now();
+    let observation: FlowAllocationReading;
+    try { observation = read(now); }
+    catch (error) {
+      // An unreadable allocation leaves the legacy lane budget in force. The tick row records the read failure.
+      observation = { snapshots: [], unreadable_snapshots: 0, snapshot_read_error: reportingFaultDetail(error) };
+    }
+    const { snapshots, ...reading } = observation;
+    const allocation = computeFlowAllocation({ snapshots, now, mode: flowAllocationMode,
+      hostWorkerBudget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget,
+      wipLimit: opts.wipLimit ?? DEFAULT_SWEEP_POLICY.wipLimit });
+    return { allocation, snapshots, reading };
+  };
+  const enforceBuildShare = (room: number, buildsInFlight: number, observed?: ReturnType<typeof observeFlow>) => {
+    if (room <= 0 || flowAllocationMode !== "enforce" || flowInstance === undefined || !readFlowAllocation) return { budget: room };
+    const { allocation, snapshots } = observed ?? observeFlow(readFlowAllocation);
+    const instance = allocation.instances.find(row => row.instance === flowInstance);
+    const stages = snapshots.find(row => row.snapshot.instance === flowInstance)?.snapshot.stages;
+    return laneDispatchDecision({ laneCount: room, flowAllocation: {
+      mode: allocation.mode, instance, buildsInFlight,
+      reviewBacklog: stages ? stages.fleet.awaiting_review + stages.operator.awaiting_review : 0,
+    } });
+  };
   // W1-T8883: the heap-ceiling shadow learns from live heap samples kept across boots (7 days) and ledgers the ceiling
   // it would propose, at start and hourly. REPORT ONLY: the ceiling in force is unchanged. Needs the state directory.
   const heapShadowStateDir = deps.fleetLane?.stateDir ?? deps.plainBackfill?.stateDir;
@@ -8395,18 +8427,9 @@ export async function runDaemon(
     // no row has within one poll interval; a throwing sampler rides it as mem_telemetry, never escapes it.
     log("daemon.tick", { poll_interval_ms: pollIntervalMs, ...tickMemorySample(deps, daemonClock.now(), pollIntervalMs, tickMemory),
       ...(conflictReceipts ? { conflict_garden_stopped: [...conflictGovernorState.stopped], conflict_garden_error: conflictGovernorState.error } : {}) });
-    if (readFlowAllocation) {
-      const now = daemonClock.now();
-      let observation: FlowAllocationReading;
-      try { observation = readFlowAllocation(now); }
-      catch (error) {
-        // An unavailable observation still gets a tick row, with the read failure attached.
-        observation = { snapshots: [], unreadable_snapshots: 0, snapshot_read_error: reportingFaultDetail(error) };
-      }
-      const { snapshots, ...reading } = observation;
-      const allocation = computeFlowAllocation({ snapshots, now, mode: flowAllocationMode,
-        hostWorkerBudget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget,
-        wipLimit: opts.wipLimit ?? DEFAULT_SWEEP_POLICY.wipLimit });
+    const tickFlow = readFlowAllocation && observeFlow(readFlowAllocation);
+    if (tickFlow) {
+      const { allocation, reading } = tickFlow;
       try {
         deps.log?.("flow.allocation", { ...allocation, ...reading, ...(flowPolicyError ? { policy_error: flowPolicyError } : {}) });
       } catch (error) {
@@ -9684,10 +9707,15 @@ export async function runDaemon(
       const tickLaneTarget = enforcedLaneTarget(occupiedTasks.length, tickQueueAdmission?.wipLimit);
       // W1-T14600: a lane held for a capacity-deferred target job is one core does not fill this tick.
       // W1-T15171: an expedite tick passed the WIP hold for one free lane, whatever the WIP budget reads.
-      const budget = tickExpedite
+      const room = tickExpedite
         ? Math.min(1, Math.max(0, Math.min(laneCount, tickLaneTarget) - occupiedTasks.length - targetJobReserve()))
         : Math.max(0, Math.min(wipBudget, tickLaneTarget) - occupiedTasks.length - targetJobReserve());
-      if (laneCount >= 2 && budget <= 0) {
+      const { budget, flowHold } = enforceBuildShare(room, occupiedTasks.length, tickFlow);
+      if (flowHold) {
+        log("daemon.admission_held", { surface: "dispatch", ...flowHold });
+        idleLaneTickHold = { reason: flowHold.reason };
+      }
+      if (laneCount >= 2 && room <= 0) {
         // Mirrors `runDrainLanes`' own WIP-deferred row: runnable work may exist, held back by the governor
         // rather than absent, which is distinct from an ordinary idle tick. Never reached at one lane.
         // W1-T9097: a zero the enforced lane target produced (the WIP budget had room) is named as the target's.
@@ -10345,6 +10373,7 @@ export async function runDaemon(
         let refillEligible: Task[] = [];
         let refillContext: DispatchValueContext | undefined;
         let boardUnreadable = false;
+        let flowHold: ReturnType<typeof enforceBuildShare>["flowHold"];
         let offered: boolean | undefined; // W1-T15291: whether this refill's selection offered a candidate
         // W1-T15171: an expedite refill held before its reads holds as origin/main does; one held after it began reading
         // (a failed read, a latched stop, no expedited task) was a WIP-held refill on origin/main, which never read.
@@ -10355,6 +10384,12 @@ export async function runDaemon(
           try { openPrCount = timing.probe("openPrCount", () => deps.openPrCount?.()); } catch (e) { boardUnreadable = true; throw e; }
           const queueAdmission = timing.probe("readQueueAdmission", () => deps.readQueueAdmission?.());
           const budget = expediteRefill ? laneCount : laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount, queueAdmission });
+          const flow = enforceBuildShare(Math.max(0, budget - inFlightTasks.size), inFlightTasks.size);
+          flowHold = flow.flowHold;
+          if (flowHold) {
+            reason = flowHold.reason;
+            return;
+          }
           const runBranchState = runBranchStateFrom(
             runBranchListing, timing.probe("readRunBranchEvidence", readRunBranchEvidence), resumableHandoffs,
             lazyClosedUnmerged(closedRows === undefined ? undefined : () => closedRows),
@@ -10374,7 +10409,7 @@ export async function runDaemon(
             // W1-T8502: pack the pool disjoint from the occupied lanes too, so a head they block cannot crowd out the rest.
             inFlight: [...inFlightTasks, ...refillProposals],
             // W1-T14654: the pool spans every lane, so the expedite share is read from the lanes this refill may fill.
-            expediteLanes: Math.min(budget, enforcedLaneTarget(inFlightTasks.size, queueAdmission?.wipLimit)),
+            expediteLanes: Math.min(budget, flow.budget + inFlightTasks.size, enforcedLaneTarget(inFlightTasks.size, queueAdmission?.wipLimit)),
             onPassedOver: observePassedOver("lane-refill"),
             onDeferredForPriority: (d) => { refillDeferrals.push(d); logPriorityDeferral(d); },
           });
@@ -10439,7 +10474,7 @@ export async function runDaemon(
           // W1-T15171: every expedite selection that ends with no task (none ready, a failed read, a latched hold) is
           // still held by the WIP hold it asked past, so it holds as that hold does: parked (a grow held) while a
           // sibling builds, and decided again on the next tick; with none in flight, held on the governor.
-          if (!review && expediteSelecting && !next) {
+          if (!review && expediteSelecting && !next && !flowHold) {
             reason = "governor: queue";
             heldForRestart = false;
             if (inFlightTasks.size > 0) {
@@ -10460,6 +10495,7 @@ export async function runDaemon(
               ? `priority reservation: ${refillDeferrals.map((d) => `${d.task.id} deferred for waiting ${d.waiting.id}`).join(", ")}`
               : "no disjoint runnable task within the lane budget");
             const heldFields = {
+              ...(heldReason === flowHold?.reason ? flowHold : {}),
               ...(reason === "phase bound" ? { phase_age_ms: phaseAgeMs, ...(measuredRefillBound ? { refill_bound_ms: refillBoundMs } : {}) } : {}),
               ...(freshnessAction ? { freshness_action: freshnessAction } : {}),
             };
@@ -10607,6 +10643,7 @@ export async function runDaemon(
         const budget = refillGovernor ? laneCount : laneDispatchBudget({
           laneCount, wipLimit: opts.wipLimit, openPrCount: deps.openPrCount?.(), queueAdmission: deps.readQueueAdmission?.(),
         });
+        const flowHold = enforceBuildShare(Math.max(0, budget - inFlightTasks.size), inFlightTasks.size).flowHold;
         const reason = refillClosed ??
           (restartDecided && (refill?.grow || !runsAsChild(task)) ? "stale code" : undefined) ??
           (deps.checkStop?.() ? "stop" : undefined) ?? (deps.checkPause?.() ? "pause" : undefined) ??
@@ -10618,6 +10655,7 @@ export async function runDaemon(
           (enforcedLaneTarget(inFlightTasks.size, deps.readQueueAdmission?.()?.wipLimit) <= inFlightTasks.size ? "lane target" : undefined) ??
           // W1-T13695: a grow never starts past the target read at its tick.
           (refill?.grow && refill.grow.target <= inFlightTasks.size ? "lane target" : undefined) ??
+          flowHold?.reason ??
           (!partitionByFileOverlap([...inFlightTasks, task], deps.observedByTask ?? NO_OBSERVED_SCOPE).dispatch.includes(task)
             ? "file overlap at start" : undefined);
         if (reason !== undefined) {
@@ -10627,7 +10665,9 @@ export async function runDaemon(
             refusedExpedites.set(task, { finished: refill.finished, reason });
             return false;
           }
-          log("dispatch.lane_refill_held", { lane, finished_task: refill?.finishedTaskId, reason });
+          log("dispatch.lane_refill_held", {
+            lane, finished_task: refill?.finishedTaskId, reason, ...(reason === flowHold?.reason ? flowHold : {}),
+          });
           sampleLaneChange();
           return false;
         }

@@ -56,11 +56,15 @@ import { escalationTaskId, NEEDS_HUMAN_LABEL, renderIssueBody, tryEscalateAsync,
 import { writeAtomic } from "./fs-race-safe.js";
 import { ghJsonAsync, type GhJsonReadOptions } from "./github-transport.js";
 import { ledgerLivePath, ledgerRotationEntries, openLedgerUnion } from "./ledger-union.js";
-import type { MainRepairLane, MainRepairRevertRequest } from "./main-health-rung.js";
+import type { MainRepairLane, MainRepairRevertOutcome, MainRepairRevertRequest } from "./main-health-rung.js";
 import { upperNormalQuantile, wilsonInterval } from "./model-drift.js";
+import { parseOwnerRepoFromRemoteUrl } from "./onboard/inventory.js";
+import { openPrsRestArgs, type RestPullRow } from "./open-prs-rest.js";
 import { REVIEWER_IDENTITY_ENV } from "./review.js";
 import { DOWNGRADE_UNCLASSIFIED } from "./review-outcome-class.js";
 import { REVIEW_MATERIAL_ADVANCE_PATHS, reviewAdvanceIsMaterial, reviewPathSpans, runTaskAdvanceTouchesReviewPath } from "./self-sync.js";
+import { isFleetAppAuthor } from "./sweep.js";
+import { extractTaskTrailerId } from "./untasked-review.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 export const REVIEWER_HEALTH_VERSION = "reviewer-health-v1" as const;
@@ -1101,7 +1105,7 @@ async function publishedModelFails(fails: readonly EvaluatorModelFail[], readJso
 
 export interface OffendingMerge { sha: string; subject: string; pr: number | null; reason: string }
 /** git in one checkout, off the event loop (the daemon review path must not block it). */
-export type GitText = (args: string[]) => Promise<string>;
+export type GitText = ((args: string[]) => Promise<string>) & { readOrigin?: () => Promise<string> };
 
 /** The src/lib modules the review path imports: src/lib/review.ts's own relative imports, and the
  *  import lines run-task.ts's review path reaches. #12954 added required-semantic-review.ts, which
@@ -1386,6 +1390,58 @@ async function closeClosedIncidentIssues(issues: AsyncIssueGateway, openId: stri
       log("reviewer.regression_issue_close_failed", { incident_id: id, issue_url: issue.url, phase: "closed-incident-issue-sweep",
         error: String((error as Error)?.message ?? error) });
     }
+  }
+}
+
+// The first line emitted by reviewerRegressionRevertText identifies the merge and the incident.
+const REVIEWER_REVERT_LEAD = /^Reverts `([0-9a-f]{40,64})` \((?:#\d+|an unnamed PR)\), the first review-material merge before reviewer incident `(reviewer-regression-[0-9a-f]{12})`\./i;
+
+async function closeOrphanedReviewerReverts(statePath: string, readOrigin: () => Promise<string>, readJson: EvidenceJsonReader,
+  closePr: NonNullable<MainRepairLane["closePr"]>, log: ReviewerHealthLog): Promise<void> {
+  const phase = "orphaned-reviewer-revert-sweep";
+  let open: RestPullRow[];
+  let repoUrl: string;
+  try {
+    const origin = await readOrigin();
+    if (!/^(?:(?:https?|ssh):\/\/(?:[^/@]+@)?|git@)github\.com[/:]/i.test(origin)) return;
+    const target = parseOwnerRepoFromRemoteUrl(origin);
+    if (!target) return;
+    repoUrl = `https://github.com/${target.owner}/${target.repo}/pull/`.toLowerCase();
+    const pages = await readJson([...openPrsRestArgs(target.owner, target.repo), "--paginate", "--slurp"], { fresh: true });
+    if (!Array.isArray(pages) || !pages.every(Array.isArray)) throw new Error("GitHub returned no open PR list");
+    open = pages.flat();
+  } catch (error) {
+    log("reviewer.health_unavailable", { phase, error: String((error as Error)?.message ?? error) });
+    return;
+  }
+  for (const pr of open) {
+    const { html_url: url, body, number, user } = pr ?? {};
+    if (typeof url !== "string" || !Number.isSafeInteger(number) || url.toLowerCase() !== `${repoUrl}${number}` ||
+        typeof body !== "string") continue;
+    const login = user?.login;
+    const task = extractTaskTrailerId(body);
+    if (!isFleetAppAuthor(login) || task === undefined || !task.startsWith("main-repair-revert-")) continue;
+    const lead = REVIEWER_REVERT_LEAD.exec(body);
+    if (!lead) continue;
+    // A checkpoint written during the listing or a previous close can name this PR.
+    try {
+      const saved = loadReviewerHealthState(statePath);
+      if (saved.cursor === null) throw new Error("no saved reviewer-health checkpoint");
+      const named = [saved.incident, ...saved.closed].some((incident) => incident?.revertPrUrl?.toLowerCase() === url.toLowerCase());
+      if (named) continue;
+    } catch (error) {
+      log("reviewer.health_unavailable", { phase, pr_url: url, error: String((error as Error)?.message ?? error) });
+      return;
+    }
+    const [, offendingSha, incidentId] = lead;
+    const reason = `Closing the revert for reviewer-regression incident ${incidentId} because no saved reviewer-health incident names this revert PR.`;
+    try {
+      await closePr(url, reason);
+    } catch (error) {
+      log("reviewer.regression_revert_close_failed", { phase, incident_id: incidentId, revert_pr: url, error: String((error as Error)?.message ?? error) });
+      continue;
+    }
+    log("reviewer.regression_revert_orphan_closed", { incident_id: incidentId, offending_sha: offendingSha, pr_url: url, reason });
   }
 }
 
@@ -1724,16 +1780,18 @@ export async function evaluateReviewerHealthNow(
     // tryEscalateAsync never rejects: a failed filing is ledgered as escalation.failed and reads null.
     incident.issueUrl = await tryEscalateAsync(reviewerRegressionEscalation(incident), escalation);
     if (incident.offending === null || incident.revertPrUrl !== undefined) return;
+    let outcome: MainRepairRevertOutcome;
     try {
-      const outcome = await lane.openRevertPr(reviewerRegressionRevertRequest(incident as ReviewerIncident & { offending: OffendingMerge }));
-      if ("prUrl" in outcome) {
-        incident.revertPrUrl = outcome.prUrl;
-        return;
-      }
-      incident.revertRefused = { reason: outcome.refused, paths: [...(outcome.conflictPaths ?? [])] };
+      outcome = await lane.openRevertPr(reviewerRegressionRevertRequest(incident as ReviewerIncident & { offending: OffendingMerge }));
     } catch (error) {
-      incident.revertRefused = { reason: String((error as Error)?.message ?? error), paths: [] };
+      outcome = { refused: String((error as Error)?.message ?? error) };
     }
+    if ("prUrl" in outcome) {
+      incident.revertPrUrl = outcome.prUrl;
+      log("main-repair.revert_opened", { incident_id: incident.id, offending_sha: incident.offending.sha, pr_url: outcome.prUrl });
+      return;
+    }
+    incident.revertRefused = { reason: outcome.refused, paths: [...(outcome.conflictPaths ?? [])] };
     // A conflicting revert is ledgered with its paths; the healed reviewer (or the escalation) still covers it.
     log("main-repair.revert_refused", { incident_id: incident.id, offending_sha: incident.offending.sha,
       reason: incident.revertRefused.reason, conflict_paths: incident.revertRefused.paths });
@@ -2052,6 +2110,9 @@ export async function evaluateReviewerHealthNow(
     reportModelHealthFailure(error, log);
     if (!entered) commit();
   }
+  if (git.readOrigin && lane.closePr) {
+    await closeOrphanedReviewerReverts(statePath, git.readOrigin, readJson, lane.closePr.bind(lane), log);
+  }
   const current = input.originMainSha === null ? null : judgeReviewerSha(state, input.originMainSha);
   const incident = state.incident;
   const decision: ReviewerHealthDecision = incident === null
@@ -2325,5 +2386,6 @@ export function reviewerHealthStatePath(stateDir: string): string {
 
 /** git in a directory, for the default seams: the hardened leaf, off the event loop. */
 export function gitIn(dir: string): GitText {
-  return (args) => hostWorktreeGitAsync(dir, args, { maxBuffer: 256 * 1024 * 1024 });
+  const git = (args: string[]) => hostWorktreeGitAsync(dir, args, { maxBuffer: 256 * 1024 * 1024 });
+  return Object.assign(git, { readOrigin: () => git(["config", "--get", "--default", "", "remote.origin.url"]) });
 }
