@@ -6952,7 +6952,7 @@ export function judgeReview(
   const executedCount = verdicts.filter(
     (v) => v.proof_exec === "executed_pass" || v.proof_exec === "executed_fail",
   ).length;
-  const executableCriteria = criteria.filter((c, i) => !c.satisfied_by && !verdicts[i]?.notApplicableToFiling);
+  const executableCriteria = criteria.filter((c, i) => !c.satisfied_by && verdicts[i]?.notApplicableToFiling !== true);
   const floorDegraded = executedCount === 0 && executableCriteria.some((c) => isDialectPrefixed(c.proof));
 
   // CAPPED is a FACT about what ran, computed UNCONDITIONALLY — never gated on `state` and never forcing it (CAPPED IS
