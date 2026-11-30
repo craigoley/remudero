@@ -19419,7 +19419,8 @@ export function pendingProofRetryCause(
 function heldProofVerdict(row: Record<string, unknown> | undefined): ReviewVerdict | undefined {
   if (row?.step !== "review.posted" || row.state !== "pending") return undefined;
   const verdict = row.decision_verdict as ReviewVerdict | undefined;
-  if (verdict?.cannotEvaluate === true || verdict?.promisedFollowUpObservation?.state === "unknown" ||
+  const hasInconclusiveLoad = verdict?.criteria?.some(c => c.proof_exec === "inconclusive_load") === true;
+  if ((verdict?.cannotEvaluate === true && !hasInconclusiveLoad) || verdict?.promisedFollowUpObservation?.state === "unknown" ||
       verdict?.testTheater || verdict?.criteriaTampered ||
       verdict?.criteria?.some(c => !c.met && !proofConcludedNothing(c.proof_exec))) return undefined;
   return verdict;
@@ -26877,7 +26878,7 @@ async function runSweepPinned(
     claimedReviewKeys.add(reviewKey);
     try {
       const freshLines = readLedger(deps.ledgerPath);
-      const fresh = priorActionsFromLedger(freshLines, [pr], deps.sampleLoad, now);
+      const fresh = priorActionsFromLedger(freshLines, openPrs, deps.sampleLoad, now);
       const proofWait = fresh.reviewProofWait.get(reviewKey);
       if (proofWait !== undefined) {
         claimedReviewKeys.delete(reviewKey);

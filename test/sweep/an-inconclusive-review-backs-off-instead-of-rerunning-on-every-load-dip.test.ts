@@ -17,12 +17,12 @@ const pr: OpenPrView = {
   unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
 };
 
-function posted(view: OpenPrView, now: number, load1 = 40) {
+function posted(view: OpenPrView, now: number, load1 = 40, cannotEvaluate = false) {
   return {
     step: "review.posted", state: "pending", ts: new Date(now).toISOString(),
     task_id: reviewOutcomeTaskIdFor(view), pr_url: view.prUrl, head_sha: view.headSha,
     review_input_digest: view.reviewInputDigest,
-    decision_verdict: { state: "pending", criteria: [{ met: false, proof_exec: "inconclusive_load",
+    decision_verdict: { state: "pending", ...(cannotEvaluate ? { cannotEvaluate: true } : {}), criteria: [{ met: false, proof_exec: "inconclusive_load",
       load: { start: { load1 }, end: { load1 } } }] },
   };
 }
@@ -156,4 +156,30 @@ test("the claim rechecks the cooldown when another review finishes after sweep s
   const disposed = rows.findLast(row => row.step === "sweep.disposed");
   assert.equal(disposed?.disposition, "wait");
   assert.match(String(disposed?.reason), /5m remaining/);
+});
+
+test("W1-T15007 criterion 1: a dead-owner cannot-evaluate load hold reaches the claim after a timed-out read", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-load-backoff-cannot-evaluate-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, "ledger.ndjson");
+  const view = { ...pr, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "inconclusive-load" as const };
+  const rows: Record<string, unknown>[] = [{
+    step: "review.posted", state: "pending", ts: new Date(began - 10 * minute).toISOString(),
+    task_id: reviewOutcomeTaskIdFor(view), pr_url: view.prUrl, head_sha: view.headSha,
+    review_input_digest: view.reviewInputDigest,
+    unknown_reservations: [{ reason: "base-unreadable: timed out" }],
+  }, posted(view, began, 40, true)];
+  const reviews: number[] = [];
+  const deps: SweepDeps = {
+    ledgerPath, runId: "proof-load-backoff-cannot-evaluate", now: () => began,
+    sampleLoad: () => ({ load1: 20 }), readLedger: () => rows,
+    appendLine: (_path, row) => { rows.push(row); },
+    arm: () => assert.fail("pending review cannot arm"), close: () => assert.fail("unexpected close"),
+    dispatchFix: () => assert.fail("unexpected fix"), escalate: () => assert.fail("unexpected escalation"),
+    postReview: () => { reviews.push(began); },
+  };
+
+  await runSweep([view], deps);
+
+  assert.deepEqual(reviews, [began], "the action-time claim must admit the first quieter retry");
 });
