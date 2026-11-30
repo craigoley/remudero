@@ -24,6 +24,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   const { dir } = ownedFixtureDir(t, "flow-cpu-weights");
   const bin = join(dir, "bin");
   const cg = join(dir, "cg");
+  const systemdRun = join(dir, "systemd");
   const refuseIncrease = join(dir, "refuse-cpu-increase");
   const roots = { [CORE]: join(dir, "rmd-state2"), [CONSOLE]: join(dir, "remudero-console-state") };
   const ledger = join(roots[CORE], "state", "ledger.ndjson");
@@ -46,8 +47,19 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   const fake = (name: string, body: string) => writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
   function updateDocker() {
     const inspect = fleet.map(({ name, id }) => `${name}) echo '${id}' ;;`).join(" ");
+    const mounts = fleet.flatMap(({ name, id }) => {
+      const root = roots[name as keyof typeof roots];
+      return root ? [`${name}|${id}) echo '${root}' ;;`] : [];
+    }).join(" ");
     const ps = fleet.map(({ name, id }) => `'${name} ${id}'`).join(" ");
-    fake("docker", `case "$1" in inspect) case "$4" in ${inspect} *) exit 1 ;; esac ;; ps) printf '%s\\n' ${ps} ;; *) exit 1 ;; esac`);
+    fake("docker", [
+      'case "$1" in',
+      `  inspect) if [ "$3" = '{{.Id}}' ]; then case "$4" in ${inspect} *) exit 1 ;; esac`,
+      `           else case "$4" in ${mounts} *) exit 1 ;; esac; fi ;;`,
+      `  ps) printf '%s\\n' ${ps} ;;`,
+      '  *) exit 1 ;;',
+      'esac',
+    ].join("\n"));
   }
   updateDocker();
   function recycleConsole(weight: number) {
@@ -59,8 +71,17 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   }
   fake("systemctl", [
     '[ "$1" = set-property ] && [ "$2" = --runtime ] || exit 1',
-    `if [ -f '${refuseIncrease}' ] && [ "$4" = CPUWeight=101 ]; then exit 0; fi`,
-    'case "$4" in CPUWeight=*) printf \'%s\\n\' "${4#CPUWeight=}" > "$RMD_CGROUP_ROOT/system.slice/$3/cpu.weight" ;; *) exit 1 ;; esac',
+    'case "$4" in CPUWeight=*) ;; *) exit 1 ;; esac',
+    'dir="$RMD_CPU_SYSTEMD_RUN_DIR/transient/$3.d"',
+    'mkdir -p "$dir"',
+    'printf "%s\\n" "$4" > "$dir/temp"',
+    'mv "$dir/temp" "$dir/50-CPUWeight.conf"',
+    'printf "%s\\n" "${4#CPUWeight=}" > "$RMD_CGROUP_ROOT/system.slice/$3/cpu.weight"',
+  ].join("\n"));
+  fake("tee", [
+    'IFS= read -r weight',
+    `if [ -f '${refuseIncrease}' ] && [ "$weight" = 101 ]; then exit 0; fi`,
+    'printf "%s\\n" "$weight" > "$1"',
   ].join("\n"));
   const registry = join(dir, "instances.yaml");
   writeFileSync(registry, [
@@ -100,17 +121,19 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   }
   function setOperatorWeight(container: string, weight: number) {
     execFileSync(join(bin, "systemctl"), ["set-property", "--runtime", basename(scopes[container]!), `CPUWeight=${weight}`], {
-      env: { ...process.env, RMD_CGROUP_ROOT: cg },
+      env: { ...process.env, RMD_CGROUP_ROOT: cg, RMD_CPU_SYSTEMD_RUN_DIR: systemdRun },
     });
   }
-  function tick(container: keyof typeof roots = CORE) {
+  function tick(container: keyof typeof roots = CORE, useRegistry = true) {
     const root = roots[container];
     execFileSync("bash", [TUNER, "--container", container, "--state-dir", root], {
       encoding: "utf8",
       env: {
         PATH: `${bin}:${process.env.PATH}`,
         RMD_CGROUP_ROOT: cg,
-        RMD_RESOURCE_POLICY_REGISTRY: registry,
+        RMD_INSTANCE_REGISTRY: useRegistry ? registry : "",
+        RMD_CPU_SYSTEMD_RUN_DIR: systemdRun,
+        RMD_CPU_SYSTEMD_ETC_DIR: systemdRun,
         RMD_MEMORY_HIGH_SUDO: "env",
         RMD_MEMINFO_PATH: join(dir, "absent-meminfo"),
         RMD_VMSTAT_PATH: join(dir, "absent-vmstat"),
@@ -233,6 +256,30 @@ test("shadow restores tuner weights while preserving a later operator change on 
 
   h.setOperatorWeight(CORE, 250);
   assert.deepEqual(h.tick().weights, { ...expected, [CORE]: 250 });
+});
+
+test("legacy watchdogs read live bind-mount instance names and the primary ledger without a registry", async (t) => {
+  const h = host(t);
+  await h.allocation("enforce");
+  assert.deepEqual(h.tick(CORE, false).weights, PROPORTIONAL);
+  assert.deepEqual(h.weights(), PROPORTIONAL);
+
+  await h.allocation("shadow");
+  assert.deepEqual(h.tick(CONSOLE, false).weights, EQUAL);
+  await h.allocation("enforce");
+  assert.deepEqual(h.tick(CONSOLE, false).weights, PROPORTIONAL);
+});
+
+test("shadow preserves an operator CPUWeight write that matches the tuner's live weight", async (t) => {
+  const h = host(t);
+  await h.allocation("enforce");
+  assert.deepEqual(h.tick().weights, PROPORTIONAL);
+  h.setOperatorWeight(CORE, PROPORTIONAL[CORE]);
+
+  await h.allocation("shadow");
+  const expected = { ...EQUAL, [CORE]: PROPORTIONAL[CORE] };
+  assert.deepEqual(h.tick().weights, expected);
+  assert.deepEqual(h.weights(), expected);
 });
 
 test("a failed CPU weight readback restores the weight already given back and leaves the record alone", async (t) => {

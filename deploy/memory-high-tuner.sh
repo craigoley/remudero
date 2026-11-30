@@ -276,21 +276,40 @@ mht_peer_order() {
 
 mht_json_escape() { printf '%s' "$1" | tr -d '"\\' | tr '\n\t' '  '; }
 
-# Resolve the key the daemon publishes, using the same registry mapping as its launcher.
+# Legacy launches without a registry still publish the source basename of this bind mount.
+mht_cpu_bind_state() {
+  local root
+  root="$(docker inspect --format '{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/home/node/Remudero")}}{{.Source}}{{end}}{{end}}' "$1" 2>/dev/null)" || return 1
+  [[ "${root}" = /* && "${root}" != *$'\n'* && -d "${root}/state" ]] || return 1
+  printf '%s/state' "${root}"
+}
+
 mht_cpu_instance() {
-  local name="$1" dir instance=""
-  if dir="$(RMD_MEMORY_HIGH_TUNED_DIR="" resource_policy_instance_state_dir "${name}")"; then
-    # flow snapshots use defaultInstance(), whose host-side mount root basename is the
-    # allocation key. The registry key (for example, "core") is not that instance name.
-    dir="${dir%/state}"
-    dir="${dir%/}"
-    instance="${dir##*/}"
-  fi
-  case "${instance}:${name}" in
-    :remudero-daemon) instance=core ;;
-    :remudero-*-daemon) instance="${name#remudero-}"; instance="${instance%-daemon}" ;;
-  esac
-  printf '%s' "${instance}"
+  local name="$1" id="$2" dir
+  dir="$(RMD_MEMORY_HIGH_TUNED_DIR="" resource_policy_instance_state_dir "${name}")" ||
+    dir="$(mht_cpu_bind_state "${id}")" || return 1
+  dir="${dir%/state}"
+  dir="${dir%/}"
+  printf '%s' "${dir##*/}"
+}
+
+# systemctl records CPUWeight in a per-property drop-in, including for a same-value write.
+# Compare that revision along with the live kernel value before claiming or restoring a weight.
+mht_cpu_setting_stamp() {
+  local path="$1" unit="${1##*/}" dropin revision stamp=""
+  [[ "${path}" = *.scope ]] || { printf 'cgroupfs'; return; }
+  local run="${RMD_CPU_SYSTEMD_RUN_DIR:-/run/systemd}" etc="${RMD_CPU_SYSTEMD_ETC_DIR:-/etc/systemd}"
+  for dropin in "${run}/transient/${unit}.d/50-CPUWeight.conf" \
+                "${run}/system.control/${unit}.d/50-CPUWeight.conf" \
+                "${etc}/system.control/${unit}.d/50-CPUWeight.conf"; do
+    revision=absent
+    if [ -e "${dropin}" ]; then
+      revision="$(stat -c '%d:%i:%y:%z' "${dropin}" 2>/dev/null)" ||
+        revision="$(stat -f '%d:%i:%m:%c' "${dropin}" 2>/dev/null)" || return 1
+    fi
+    stamp="${stamp}|${revision}"
+  done
+  printf '%s' "${stamp}"
 }
 
 # Read the newest flow.allocation and the daemon.tick that supplies its poll interval.
@@ -307,9 +326,10 @@ import time
 from datetime import datetime
 
 ledger, ownership_path, *fleet = sys.argv[1:]
-instances = fleet[::3]
-container_ids = fleet[1::3]
-live = dict(zip(container_ids, map(int, fleet[2::3])))
+instances = fleet[::4]
+container_ids = fleet[1::4]
+live = dict(zip(container_ids, map(int, fleet[2::4])))
+stamps = dict(zip(container_ids, fleet[3::4]))
 
 def newest_lines(source):
     cursor = source.seek(0, 2)
@@ -406,18 +426,26 @@ except FileNotFoundError:
 
 if len(live) != len(container_ids) or not all(map(valid_weight, live.values())):
     sys.exit("invalid live CPU weights")
-if not isinstance(saved, dict) or not all(
+# Earlier ownership records had no systemd revision and cannot prove attribution.
+if isinstance(saved, dict) and all(
     isinstance(record, list) and 2 <= len(record) <= 3 and all(map(valid_weight, record))
+    for record in saved.values()
+):
+    saved = {}
+if not isinstance(saved, dict) or not all(
+    isinstance(record, list) and 3 <= len(record) <= 4 and isinstance(record[0], str)
+    and all(map(valid_weight, record[1:]))
     for record in saved.values()
 ):
     sys.exit("invalid saved CPU weights")
 
-# Claim only the values this tuner wrote (or may have written before an interrupted tick).
+# Records are [systemd revision, baseline, target, optional prior tuner value].
+# Claim only values this tuner wrote or may have written before an interrupted tick.
 # A different live value is an external change, so preserve it as the new baseline.
 baseline = dict(live)
 for cid, record in saved.items():
-    if cid in live and live[cid] in record[1:]:
-        baseline[cid] = record[0]
+    if stamps.get(cid) == record[0] and live[cid] in record[2:]:
+        baseline[cid] = record[1]
 
 remaining = sum(baseline.values())
 if not lanes:
@@ -453,9 +481,9 @@ committed_state = {}
 for cid, target in zip(container_ids, weights):
     original = baseline[cid]
     if target != original:
-        committed_state[cid] = [original, target]
+        committed_state[cid] = [stamps[cid], original, target]
     if target != original or live[cid] != original:
-        pending_state[cid] = [original, *dict.fromkeys((target, live[cid]))]
+        pending_state[cid] = [stamps[cid], original, *dict.fromkeys((target, live[cid]))]
 if pending_state != saved:
     write_state(pending_state)
 print(*weights)
@@ -464,16 +492,12 @@ PY
 }
 
 mht_apply_cpu_weight() {
-  local path="$1" weight="$2" expected="$3"
+  local path="$1" weight="$2" expected="$3" stamp="$4" actual_stamp
+  actual_stamp="$(mht_cpu_setting_stamp "${path}")" && [ "${actual_stamp}" = "${stamp}" ] || return 1
   [ "$(cat "${path}/cpu.weight" 2>/dev/null)" = "${expected}" ] || return 1
-  # Use the scope property for the systemd driver and the cgroup file for cgroupfs.
+  # Change the kernel value without rewriting systemd's operator-owned CPUWeight setting.
   # shellcheck disable=SC2086 # RMD_MEMORY_HIGH_SUDO is a command prefix
-  if [[ "${path}" = *.scope ]] && ${RMD_MEMORY_HIGH_SUDO} systemctl set-property --runtime "${path##*/}" "CPUWeight=${weight}" >/dev/null 2>&1; then
-    :
-  else
-    # shellcheck disable=SC2086
-    printf '%s\n' "${weight}" | ${RMD_MEMORY_HIGH_SUDO} tee "${path}/cpu.weight" >/dev/null 2>&1 || return 1
-  fi
+  printf '%s\n' "${weight}" | ${RMD_MEMORY_HIGH_SUDO} tee "${path}/cpu.weight" >/dev/null 2>&1 || return 1
   [ "$(cat "${path}/cpu.weight" 2>/dev/null)" = "${weight}" ]
 }
 
@@ -490,8 +514,11 @@ mht_record_cpu_weights() {
   mht_fleet_list || return 1
   # Every watchdog uses the primary allocation and serializes the fleet update with its peers.
   if ! primary="$(RMD_MEMORY_HIGH_TUNED_DIR="" resource_policy_instance_state_dir "${serve}")"; then
-    primary=""
-    [ "${container}" != remudero-daemon ] || primary="${state}"
+    if [ "${container}" = remudero-daemon ]; then
+      primary="${state}"
+    else
+      primary="$(mht_cpu_bind_state remudero-daemon)" || primary=""
+    fi
   fi
   if [ -z "${primary}" ] || ! command -v python3 >/dev/null || ! command -v flock >/dev/null; then
     mht_cpu_snapshot "${container}" "${id}" "${state}" ""
@@ -505,9 +532,9 @@ mht_record_cpu_weights() {
 
 mht_cpu_snapshot() {
   local container="$1" id="$2" state="$3" primary="$4" file="${3}/cpu-weights.json"
-  local name oid extra ocg w seen=0 now prev tmp i j k targets weights="" applied=""
+  local name oid extra ocg w stamp instance seen=0 now prev tmp i j k targets weights="" applied=""
   local serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}"
-  local names=() paths=() live=() daemons=() fleet=() target=()
+  local names=() paths=() live=() stamps=() daemons=() fleet=() target=()
   while read -r name oid extra; do
     case "${name}" in remudero-*daemon|"${serve}") : ;; *) continue ;; esac
     if [ "${#oid}" -ne 64 ] || [[ "${oid}" = *[!0-9a-f]* || "${name}" = *[!a-zA-Z0-9_.-]* ]] || [ -n "${extra}" ]; then return 1; fi
@@ -518,11 +545,14 @@ mht_cpu_snapshot() {
     ocg="$(mht_cgroup_dir "${oid}")" || return 1
     w="$(cat "${ocg}/cpu.weight" 2>/dev/null)"
     case "${w}" in ''|0*|*[!0-9]*) return 1 ;; esac
-    if [ "${name}" != "${serve}" ]; then
+    stamp=""
+    if [ -n "${primary}" ] && [ "${name}" != "${serve}" ]; then
+      stamp="$(mht_cpu_setting_stamp "${ocg}")" || return 1
+      instance="$(mht_cpu_instance "${name}" "${oid}")" || instance=""
       daemons+=("${#names[@]}")
-      fleet+=("$(mht_cpu_instance "${name}")" "${oid}" "${w}")
+      fleet+=("${instance}" "${oid}" "${w}" "${stamp}")
     fi
-    names+=("${name}") paths+=("${ocg}") live+=("${w}")
+    names+=("${name}") paths+=("${ocg}") live+=("${w}") stamps+=("${stamp}")
   done <<< "${MHT_FLEET_PS}"
   [ "${seen}" -eq 1 ] || return 1
   if [ -n "${primary}" ]; then
@@ -544,11 +574,11 @@ mht_cpu_snapshot() {
     for j in "${decreases[@]}" "${increases[@]}"; do
       i="${daemons[j]}" w="${target[j]}"
       attempted+=("${j}")
-      if ! mht_apply_cpu_weight "${paths[i]}" "${w}" "${live[i]}"; then
+      if ! mht_apply_cpu_weight "${paths[i]}" "${w}" "${live[i]}" "${stamps[i]}"; then
         for ((k = ${#attempted[@]} - 1; k >= 0; k--)); do
           j="${attempted[k]}"
           i="${daemons[j]}"
-          mht_apply_cpu_weight "${paths[i]}" "${live[i]}" "${target[j]}" || true
+          mht_apply_cpu_weight "${paths[i]}" "${live[i]}" "${target[j]}" "${stamps[i]}" || true
         done
         return 1
       fi
@@ -624,8 +654,7 @@ memory_high_tune() {
     esac
   done
   [ -n "${container}" ] && [ -n "${state_root}" ] || { echo "memory-high-tuner: --container and --state-dir are required" >&2; return 2; }
-  local state="${state_root}/state" id cg unit now high_b max_b events refault pswpin zswpin stall psi_full avail
-  local sample prev v pts pid pev prf psw pst prate rate interval x anon file shmem refanon pra own net refault_pages
+  local state="${state_root}/state" id cg rc=0
   # shellcheck disable=SC2034 # read by resource-policy.sh's resource_policy_tuned_file
   STATE_DIR="${state_root}"
   MHT_FLEET_LISTED=""
@@ -636,10 +665,17 @@ memory_high_tune() {
     echo "memory-high-tuner: ${container} — hold: container identity unavailable"; return 0
   fi
   cg="$(mht_cgroup_dir "${id}")" || { echo "memory-high-tuner: ${container} — hold: cgroup of ${id:0:12} unreadable"; return 0; }
-  case "${cg}" in *.scope) unit="${cg##*/}" ;; *) unit="" ;; esac
-  # Reconcile and record the fleet's weights before any memory hold below.
+  mht_tune_memory "${container}" "${state}" "${id}" "${cg}" || rc=$?
+  # A systemd memory update can reapply unit CPU settings. Reconcile CPU at the end of this tick.
   mht_record_cpu_weights "${container}" "${id}" "${state}" ||
     echo "memory-high-tuner: ${container} — could not confirm the fleet's cpu.weight; cpu-weights.json not refreshed"
+  return "${rc}"
+}
+
+mht_tune_memory() {
+  local container="$1" state="$2" id="$3" cg="$4" unit now high_b max_b events refault pswpin zswpin stall psi_full avail
+  local sample prev v pts pid pev prf psw pst prate rate interval x anon file shmem refanon pra own net refault_pages
+  case "${cg}" in *.scope) unit="${cg##*/}" ;; *) unit="" ;; esac
   now="$(date -u +%s)"
   high_b="$(cat "${cg}/memory.high" 2>/dev/null)"
   max_b="$(cat "${cg}/memory.max" 2>/dev/null)"
