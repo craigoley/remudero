@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-
+import { identifierRename, repairHunks, type IdentifierRenameOptions } from "./fix-round-rename-dodge.js";
 import { fixedClock, systemClock } from "./clock.js";
 import { checkoutHeadStamp } from "./checkout-head.js";
 import { landedPrUrl, prepareGardenTaskIds, type GardenLandResult, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type Outcome } from "./gardener.js";
@@ -80,34 +80,14 @@ function rebuiltTokens(line: string): Array<{ expression: string; value: string 
   });
 }
 
-const SOURCE_TOKEN = new RegExp(`${STRING_LITERAL.source}|//[^\\n]*|/\\*[\\s\\S]*?\\*/|[A-Za-z_$][\\w$]*|\\s+|[^\\w\\s]`, "g");
-const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
-
-/** A diff line's code: a comment line is empty, and a trailing comment or a whitespace run is not the edit. */
-function codeOf(line: string): string {
-  if (/^\s*(?:\/\/|\/\*|\*)/.test(line)) return "";
-  return (line.match(SOURCE_TOKEN) ?? []).filter((token) => !token.startsWith("//") && !token.startsWith("/*"))
-    .map((token) => /^\s+$/.test(token) ? " " : token).join("").trim();
-}
-
-/** Each hunk's removed and added code lines, with the file its `diff --git` header names. */
-function repairHunks(repairDiff: string): Array<{ file?: string; removed: string[]; added: string[] }> {
-  const hunks: Array<{ file?: string; removed: string[]; added: string[] }> = [];
-  let file: string | undefined, hunk: (typeof hunks)[number] | undefined;
-  for (const line of repairDiff.split("\n")) {
-    const header = /^diff --git a\/\S+ b\/(\S+)/.exec(line);
-    if (header || line.startsWith("@@")) {
-      if (header) file = header[1];
-      hunk = undefined;
-      continue;
-    }
-    if (line.startsWith("---") || line.startsWith("+++") || !/^[-+]/.test(line)) continue;
-    const code = codeOf(line.slice(1));
-    if (!code) continue;
-    if (!hunk) hunks.push(hunk = { file, removed: [], added: [] });
-    (line.startsWith("-") ? hunk.removed : hunk.added).push(code);
-  }
-  return hunks;
+/**
+ * The single-identifier token rule (W1-T15207): `{ old, next }` when the two lines differ in exactly one name token,
+ * else undefined. `repeated` admits a line that spells OLD more than once; `wordTokens` splits with this gardener's
+ * word tokenizer. The fix round's rename-dodge check applies the same rule to a round's diff. Its tokenizer lives in
+ * fix-round-rename-dodge.ts, a leaf that fix.ts can import without joining this module to the fix command's cycle.
+ */
+export function pureIdentifierRename(before: string, after: string, options: IdentifierRenameOptions = {}): { old: string; next: string } | undefined {
+  return identifierRename(before, after, options);
 }
 
 /** How one added line dodges the gate that matched one removed line, if it does. */
@@ -117,12 +97,8 @@ function lineDodge(before: string, after: string, gateRegex: RegExp): "token-dod
       if (stringValue(literal) === rebuilt.value && before.replace(literal, "<token>") === after.replace(rebuilt.expression, "<token>")) return "token-dodge";
     }
   }
-  const oldTokens = before.match(SOURCE_TOKEN) ?? [], newTokens = after.match(SOURCE_TOKEN) ?? [];
-  if (oldTokens.length !== newTokens.length) return undefined;
-  const changed = oldTokens.flatMap((old, i) => old === newTokens[i] ? [] : [{ old, next: newTokens[i]! }]);
-  const first = changed[0];
-  if (first && changed.every(({ old, next }) => old === first.old && next === first.next && IDENTIFIER.test(old) && IDENTIFIER.test(next)) &&
-      matchesGate(gateRegex, first.old) && !matchesGate(gateRegex, first.next)) return "rename-dodge";
+  const rename = pureIdentifierRename(before, after, { repeated: true, wordTokens: true });
+  if (rename && matchesGate(gateRegex, rename.old) && !matchesGate(gateRegex, rename.next)) return "rename-dodge";
   return undefined;
 }
 
