@@ -1,7 +1,7 @@
 import { fixedClock } from "./clock.js";
 import { prUrlKey } from "./ledger-carry.js";
 import { createLedgerRotationMemo, fingerprintLedgerLine, openLedgerUnion, readLedgerUnionRecordsMemoized } from "./ledger-union.js";
-import { betaDraw, DISPATCH_VALUE_PRIOR_WEIGHT } from "./dispatch-value.js";
+import { betaDraw } from "./dispatch-value.js";
 
 /**
  * W1-T5535: THE FIX LANE LEARNS WHICH ARM'S ROUNDS THE HARNESS ACCEPTS.
@@ -21,8 +21,8 @@ export const FIX_ROUTING_HALF_LIFE_MS = 72 * 3_600_000;
 /** How far back the ledger read reaches: about five half-lives, past which a round weighs under 4%. */
 export const FIX_ROUTING_READ_WINDOW_MS = 14 * 24 * 3_600_000;
 
-/** Pseudo-rounds of fix-lane-wide evidence each arm starts from (the dispatch-value.ts pooled-prior pattern). */
-export const FIX_ROUTING_PRIOR_WEIGHT = DISPATCH_VALUE_PRIOR_WEIGHT;
+/** Pseudo-rounds each level starts from; one sparse contextual result can move an arm without erasing its overall record. */
+export const FIX_ROUTING_PRIOR_WEIGHT = 1;
 
 /** What one fix round is worth: refused by the harness, pushed but CI red, or pushed and CI not red. */
 export const FIX_ROUND_REWARD = { refused: 0, ciNotGreen: 0.5, accepted: 1 } as const;
@@ -102,6 +102,12 @@ function checkNames(value: unknown): string[] {
   });
 }
 
+/** Keep the set boundary: one check named `Lint+Test` is not the same red as two checks named `Lint` and `Test`. */
+function checkFamily(checks: readonly string[]): string {
+  const folded = [...new Set(checks)].sort();
+  return folded.length === 0 ? "" : JSON.stringify(folded);
+}
+
 /**
  * W1-T15387: a round's red kind and family from its `fix.dispatch` fields (or the same fields the rung holds before it
  * spawns). PURE. A conflict mode, a CodeQL check, a CI check, a reviewer-side proof failure, then any unmet claim.
@@ -112,8 +118,11 @@ export function fixRedKindOf(fields: { mode?: unknown; ci_failures?: unknown; un
   // Check details can survive from an earlier CI round after the rung moves on to review.
   if (fields.mode === "ci-log" || fields.mode === undefined) {
     const checks = [...new Set(checkNames(fields.ci_failures))].sort();
-    if (checks.includes(CODEQL)) return { kind: "codeql", family: "" };
-    if (fields.mode === "ci-log" || checks.length > 0) return { kind: "ci", family: checks.join("+") };
+    // Sweep can replace the original check name with `CodeQL alert #…` on a retry.
+    if (checks.some(check => check === CODEQL || check.startsWith(`${CODEQL} `) || check.startsWith(`${CODEQL}:`))) {
+      return { kind: "codeql", family: "" };
+    }
+    if (fields.mode === "ci-log" || checks.length > 0) return { kind: "ci", family: checkFamily(checks) };
   }
   if (Array.isArray(fields.reviewer_proof_failures) && fields.reviewer_proof_failures.length > 0) return { kind: "review-proof", family: "" };
   if (Array.isArray(fields.unmet_claims) && fields.unmet_claims.length > 0) return { kind: "review-semantic", family: "" };
@@ -488,6 +497,20 @@ export function fixRoutingDecisionFields(input: {
       ...(weights.context.prUrl ? { pr_url: weights.context.prUrl } : {}) } } : {}),
     selected_provider: selected.provider,
     ...(selected.model ? { selected_model: selected.model } : {}),
+  };
+}
+
+/** Context fields for decisions where the worker stood aside before producing auction weights. */
+export function fixRoutingDecisionContextFields(evidence: FixArmEvidence): Record<string, unknown> {
+  const context = evidence.context;
+  if (!context) return {};
+  return {
+    context: { kind: context.routed.kind, family: context.routed.family,
+      round_bucket: context.routed.roundBucket,
+      ...(context.routed.taskId ? { task_id: context.routed.taskId } : {}),
+      ...(context.routed.prUrl ? { pr_url: context.routed.prUrl } : {}) },
+    arms: evidence.arms.map(arm => ({ provider: arm.provider, model: arm.model,
+      context_levels: context.levels.get(`${arm.provider}\u0000${arm.model}`) ?? {} })),
   };
 }
 
