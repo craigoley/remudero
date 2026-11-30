@@ -1,5 +1,5 @@
 import { settledSpansByClass } from "./cost-anomaly.js";
-import { restartCycleLedgerRows, restartCycleRow } from "./restart-cycle.js";
+import { restartCycleLedgerRows, restartCycleRow, stoppedCycleRow } from "./restart-cycle.js";
 import { createHash } from "node:crypto";
 import { GH_CHECK_IDENTITY_UNREADABLE } from "./poll-read-retry.js";
 import { computeFlowAllocation, createFlowAllocationReader, readFlowAllocationMode, type FlowAllocationReading } from "./flow-allocation.js";
@@ -5592,6 +5592,15 @@ export async function runDaemon(
       measuredCycleRows.push({ step: "daemon.restart_cycle", ...cycle });
       recordedRestartStarts.add(started);
     }
+  }
+  // W1-T15427: this boot, after any other end or after a lifetime that wrote no end, gets its cycle now: nothing in it
+  // waits for a verdict. Earlier boots are not backfilled, as rotation may have removed the boot rows that bound their
+  // lifetimes. The row prices no restart, so the restart bounds never read it (measuredRestarts needs `handed_off`).
+  const stoppedCycle = restartBoots.length > 1 && !recordedRestartStarts.has(restartStartedAtMs)
+    ? stoppedCycleRow(restartLedger.rows, restartStartedAtMs) : null;
+  if (stoppedCycle) {
+    log("daemon.restart_cycle", { ...stoppedCycle });
+    recordedRestartStarts.add(restartStartedAtMs);
   }
   let restartCyclePending = !recordedRestartStarts.has(restartStartedAtMs) &&
     restartCycleRow(restartLedger.rows, restartStartedAtMs) !== null;
