@@ -7075,7 +7075,11 @@ export async function runDaemon(
     advanceSinceMs?: number,
   ): Promise<FreshnessPass> => {
     closeDirectMergeAdmissions("freshness_exit");
-    if (deps.handoff?.enabled()) handoffStart ??= deps.handoff.begin(freshness.newSha);
+    // Watchdog requests restart this process in place at its current code sha. Only a code advance has a
+    // different tree for a standby to run, so never prepare a handover for the same-sha request path.
+    if (deps.handoff?.enabled() && freshness.restartRequest === undefined && freshness.oldSha !== freshness.newSha) {
+      handoffStart ??= deps.handoff.begin(freshness.newSha);
+    }
     // Install BEFORE the loop stops, so the relaunched process inherits deps matching the new sha (W1-T151).
     if (freshness.installNeeded) {
       deps.runInstall?.();
