@@ -59,7 +59,7 @@ const STALE = `PR-body proof ${JSON.stringify(PROOF)} passes at origin/main too`
 
 test("W1-T15402 criterion 1: a grep proof matching more lines at head than at origin/main passes the landing preflight", async (t) => {
   const grown = baseAndHead(t, ONE, TWO);
-  const pr = { title: TITLE, body, codeRoot: REPO_ROOT, bodyProofRoot: "plan" };
+  const pr = { title: TITLE, body, codeRoot: REPO_ROOT, bodyProofRoot: "plan" as const };
   const sync = planPrPreflightAtCommit(grown.dir, grown.head, pr, SYNC_OTHERS);
   assert.ok(!lines(sync).includes(STALE), `sync: ${lines(sync).join("\n")}`);
   assert.equal(sync.ok, true, lines(sync).join("\n"));
@@ -72,7 +72,7 @@ test("W1-T15402 criterion 2: a grep proof whose count does not grow still reads 
   for (const [name, base, head] of [["the same count", TWO, record(["counted-marker one", "counted-marker two", "unrelated"])],
     ["a smaller count", TWO, ONE]] as const) {
     const repo = baseAndHead(t, base, head);
-    const pr = { title: TITLE, body, codeRoot: REPO_ROOT, bodyProofRoot: "plan" };
+    const pr = { title: TITLE, body, codeRoot: REPO_ROOT, bodyProofRoot: "plan" as const };
     assert.ok(lines(planPrPreflightAtCommit(repo.dir, repo.head, pr, SYNC_OTHERS)).includes(STALE), `${name}: sync`);
     assert.ok(lines(await planPrPreflightAtCommitAsync(repo.dir, repo.head, pr, ASYNC_OTHERS)).includes(STALE), `${name}: async`);
   }
