@@ -180,3 +180,23 @@ test("W1-T9564: a pass with no read plane reads its own views and names that sou
   assert.equal(typeof (row?.stages as Record<string, number>).open_pr_views, "number", "the in-pass view build is timed");
   assert.ok(events.includes("end:escalation_answers"), "control: the answers stage ran");
 });
+
+test("2026-11-29: a full pass names how long each step after its walk took, ending with the draft rung", async () => {
+  const { logs } = await runFullPass(true);
+  const rows = logs.filter((l) => l.step === "sweep.full_tail");
+  assert.equal(rows.length, 1, "one tail-timer row per full pass");
+  const row = rows[0].extra;
+  assert.equal(row.completed, true, "written after the draft rung returns");
+  const stages = row.stages as Record<string, number>;
+  for (const stage of ["run_sweep", "escalation_reconcile", "escalation_triage", "credit_backfill", "pr_terminal",
+    "worktree_reap", "tmp_sweep", "worker_tail_sweep", "inflight_lock_sweep", "worker_stall_detector",
+    "mount_recommender", "inbox_draft"]) {
+    assert.equal(typeof stages[stage], "number", `the row names ${stage}`);
+    assert.ok(stages[stage] >= 0, `${stage} is a duration`);
+  }
+  assert.ok(Number(row.elapsed_ms) >= stages.run_sweep, "the row's span covers the walk and every step after it");
+  assert.deepEqual(logs.filter((l) => l.step === "sweep.error").map((l) => l.extra), [], "control: the pass ran clean");
+  const tailAt = logs.findIndex((l) => l.step === "sweep.full_tail");
+  assert.ok(tailAt > logs.findIndex((l) => l.step === "sweep.summary"), "the row follows the walk's summary");
+  assert.equal(tailAt, logs.length - 1, "nothing the pass logs comes after it");
+});
