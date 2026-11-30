@@ -386,12 +386,15 @@ export function readDaemonHeadroomFraction(
   } catch (error) {
     cgroup = { kind: "unread", reason: error instanceof Error ? error.message : String(error) };
   }
+  if (cgroup.kind === "bounded" && cgroup.highMib === 0) {
+    return { fraction: 0, source: "cgroup" };
+  }
   if (cgroup.kind === "bounded" && Number.isFinite(cgroup.highMib) && cgroup.highMib > 0 && Number.isFinite(cgroup.workingSetMib)) {
     return { fraction: Math.max(0, cgroup.highMib - cgroup.workingSetMib) / cgroup.highMib, source: "cgroup" };
   }
   const fallback = cgroup.kind === "unbounded" ? "daemon cgroup memory.high reads max"
     : cgroup.kind === "unread" ? `daemon cgroup unread: ${cgroup.reason}`
-    : `daemon cgroup memory.high ${String(cgroup.highMib)} MiB is not a positive size`;
+    : `daemon cgroup memory.high ${String(cgroup.highMib)} MiB or its working set is invalid`;
   return { fraction: readHost(), source: "host", fallback };
 }
 

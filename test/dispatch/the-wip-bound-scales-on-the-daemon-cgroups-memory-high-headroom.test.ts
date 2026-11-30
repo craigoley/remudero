@@ -59,6 +59,18 @@ test("W1-T15395 criterion 2: an unbounded or unread cgroup hands over to host me
   assert.deepEqual(thrown, { fraction: 0.25, source: "host", fallback: "daemon cgroup unread: boom" });
 });
 
+test("W1-T15395 criterion 2: a zero memory.high gives zero cgroup headroom even when the host has room", () => {
+  const read = cgroupFiles(0, 1024, 0);
+  const flow = assembleAdaptiveQueueFlow({
+    lines: [], nowMs: NOW, baseLimit: 10, trailingMergedCount: 0,
+    readHeadroom: () => readDaemonHeadroomFraction(() => readDaemonCgroupMemory({ readFile: read }), () => 0.6),
+  });
+  assert.equal(flow.headroomSource, "cgroup");
+  assert.equal(flow.headroomFraction, 0);
+  assert.equal(flow.adaptiveBound, 2);
+  assert.equal(flow.headroomFallback, undefined);
+});
+
 test("W1-T15395 criterion 2: with both pools unreadable the bound stays unscaled and the reading is unread", () => {
   const flow = assembleAdaptiveQueueFlow({
     lines: [], nowMs: NOW, baseLimit: 10, trailingMergedCount: 0,
