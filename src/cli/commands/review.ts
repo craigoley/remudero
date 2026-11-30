@@ -19,6 +19,7 @@ import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmD
 import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/composition-root.js";
 import { writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
 import { SPECIALIST_TOOLS } from "../../lib/specialist-panel.js";
+import { REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, reviewDecisionRecord, writeReviewDecisionRecord, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
 import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
 import { isCalibrationCaseOf, reviewerModelPin } from "../../lib/reviewer-calibration.js";
 import { withTempDir } from "../../lib/tmp.js";
@@ -198,6 +199,7 @@ export const REVIEW_EXIT_CAUSES = [
   "task-metadata-unavailable", "semantic-setup-unavailable", "own-task-record-missing",
   "shadow-verdict-withheld", "replayed-verdict-withheld", "verdict-not-posted",
   "verdict-failure", "verdict-pending", "verdict-not-success", "review-claim-held", "reviewer-stale-at-start",
+  "record-withheld", "record-unwritten",
   ...REVIEW_EXIT_STEPS.map((step) => `threw-in-${step}` as const),
 ] as const;
 export type ReviewExitCause = (typeof REVIEW_EXIT_CAUSES)[number];
@@ -3371,6 +3373,51 @@ export function planTreeIsBehindMain(host: ReviewCommandHost, source: string, re
 }
 
 /**
+ * W1-T15438: the record-only terminal. The verdict the shadow reached is written with the head, the digests and the
+ * judging code's freshness, read now, so a posting host can refuse a stale one. Exit 0 when the record holds a
+ * postable verdict, 2 when the judge withheld it, 1 when no record could be written. A review.recorded row says which.
+ */
+export async function writeRecordOnlyReview(args: {
+  path: string;
+  result: ShadowReviewResult;
+  prUrl: string;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  taskId: string;
+  inputDigest: string | undefined;
+  freshness: () => ReviewerCodeFreshness | Promise<ReviewerCodeFreshness>;
+  log: (step: string, extra?: Record<string, unknown>) => void;
+  exit: Pick<ReviewExit, "as">;
+  now?: () => Date;
+  write?: typeof writeReviewDecisionRecord;
+}): Promise<number> {
+  let reviewerCode: ReviewerCodeReading;
+  try {
+    const read = await args.freshness();
+    reviewerCode = read.status === "fresh" ? { status: "fresh", codeSha: read.codeSha }
+      : read.status === "stale" ? { status: "stale", codeSha: read.codeSha, reason: `origin/main is ${read.originMainSha}` }
+      : { status: "unreadable", reason: read.reason };
+  } catch (error) {
+    reviewerCode = { status: "unreadable", reason: String((error as Error)?.message ?? error) };
+  }
+  const record = reviewDecisionRecord({ result: args.result, prUrl: args.prUrl, owner: args.owner, repo: args.repo,
+    prNumber: args.prNumber, taskId: args.taskId, inputDigest: args.inputDigest, reviewerCode, now: (args.now ?? (() => new Date()))() });
+  const fields = { pr_url: args.prUrl, head_sha: record.head_sha, state: record.verdict.state, withheld: record.withheld,
+    reviewer_code_status: reviewerCode.status, review_decision_digest: record.review_decision_digest, record_path: args.path };
+  try {
+    (args.write ?? writeReviewDecisionRecord)(args.path, record);
+  } catch (error) {
+    args.log(REVIEW_RECORDED_STEP, { ...fields, written: false, error: String((error as Error)?.message ?? error) });
+    args.exit.as("record-unwritten");
+    return 1;
+  }
+  args.log(REVIEW_RECORDED_STEP, { ...fields, written: true });
+  if (record.withheld !== null) { args.exit.as("record-withheld"); return 2; }
+  return 0;
+}
+
+/**
  * Run `body` against a possibly-materialized worktree, tearing it down on
  * EVERY exit path — `body` resolving, AND `body` throwing — never just the
  * success path, which would reproduce the W1-T175 leak class (that task
@@ -3521,7 +3568,9 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   exit.release?.();
   exit.release = holdReviewRunLive(runId);
   const reviewAttemptId = acceptedReviewAttemptId(deps.reviewAttemptId, view.number);
-  const shadow = rest.includes(REVIEWER_SHADOW_FLAG);
+  // W1-T15438: a record-only review judges as the shadow does and writes the decision for another host to post.
+  const recordOnlyPath = flagValue(rest, REVIEW_RECORD_ONLY_FLAG);
+  const shadow = rest.includes(REVIEWER_SHADOW_FLAG) || recordOnlyPath !== undefined;
   const startPhasesStep = reviewerShadowStep("review.start_phases", shadow);
   const inputDigest = reviewInputDigest(view.headRefOid, body);
   const fallbackStartPhasesLedgerPath = deps.startPhasesLedgerPath ?? ledgerPathFor({ root: join(homedir(), "Remudero") });
@@ -4134,6 +4183,10 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     );
     // W1-T10269: a shadow review ends at its verdict: no restore, no status, no comment, no arm.
     exit.step = "publish";
+    if (recordOnlyPath !== undefined) {
+      return await writeRecordOnlyReview({ path: recordOnlyPath, result: verdict, prUrl: view.url, owner, repo,
+        prNumber: view.number, taskId: reviewKey, inputDigest, freshness: publicationFreshness, log, exit });
+    }
     if (shadow && verdict.verdictWithheld) exit.as("shadow-verdict-withheld");
     if (shadow) return verdict.verdictWithheld ? 2 : 0;
     // W1-T13380: a reviewer that never started leaves no review running, so this run replaces its own claim with the truth.

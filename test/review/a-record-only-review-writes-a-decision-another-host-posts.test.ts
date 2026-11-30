@@ -1,0 +1,165 @@
+// W1-T15438: a review judged on one host and posted from another. `rmd review --record-only <path>` judges as the
+// reviewer-health shadow does (no claim, status, comment or arm) and writes a decision record. The App key never leaves
+// the posting host, whose `--post-record` (W1-T15439) re-checks the head and reviewer code before it posts.
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+
+import { reviewCommand, writeRecordOnlyReview } from "#src/cli/commands/review.js";
+import {
+  parseReviewDecisionRecord,
+  readReviewDecisionRecord,
+  REVIEW_RECORDED_STEP,
+  SHADOW_NO_PUBLICATION,
+  type ShadowReviewResult,
+} from "#src/lib/review-record.js";
+import { makeTempDir } from "#src/lib/tmp.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+const HEAD = "c".repeat(40);
+const CODE = "d".repeat(40);
+const PR = "https://github.com/craigoley/remudero/pull/7";
+type Row = Record<string, unknown>;
+
+const shadowResult = (over: Partial<ShadowReviewResult> = {}): ShadowReviewResult => ({
+  state: "success", headSha: HEAD, reviewerOutcome: "success", criteria: [{ claim: "the change works", met: true }],
+  testTheater: false, summary: "fixture review complete", floorDegraded: false, capped: false, keywordOnly: false, planOnly: false,
+  verdictWithheld: SHADOW_NO_PUBLICATION, reviewDecisionDigest: "digest-1",
+  evaluatorProvenance: { provider: "claude", requestedModel: "m", servedModel: "m", effort: null, sessionId: "s" },
+  ...over,
+} as ShadowReviewResult);
+
+function recordRun(over: { result?: ShadowReviewResult; freshness?: () => unknown; write?: () => void } = {}) {
+  const dir = makeTempDir("t15438-record");
+  const path = join(dir, "records", "pr-7.json");
+  const rows: Row[] = [];
+  const causes: string[] = [];
+  const run = writeRecordOnlyReview({
+    path, result: over.result ?? shadowResult(), prUrl: PR, owner: "craigoley", repo: "remudero", prNumber: 7,
+    taskId: "W1-T1", inputDigest: "input-1",
+    freshness: (over.freshness ?? (() => ({ status: "fresh", codeSha: CODE, originMainSha: CODE, advance: "none" }))) as never,
+    log: (step, extra = {}) => { rows.push({ step, ...extra }); }, exit: { as: (cause) => { causes.push(cause); } },
+    now: () => new Date("2026-11-30T18:30:00Z"), ...(over.write ? { write: over.write } : {}),
+  });
+  return { path, rows, causes, run };
+}
+
+test("W1-T15438 a record-only review writes the shadow's verdict as a postable record", async () => {
+  const r = recordRun();
+  assert.equal(await r.run, 0);
+  const read = readReviewDecisionRecord(r.path);
+  assert.ok(read.ok, JSON.stringify(read));
+  const record = read.record;
+  assert.equal(record.head_sha, HEAD);
+  assert.equal(record.withheld, null, "the shadow's own no-publication label is not a withhold reason");
+  assert.deepEqual(record.reviewer_code, { status: "fresh", codeSha: CODE });
+  assert.equal(record.verdict.state, "success");
+  assert.deepEqual(record.verdict.criteria, [{ claim: "the change works", met: true }]);
+  assert.equal(record.review_decision_digest, "digest-1");
+  assert.equal(record.review_input_digest, "input-1");
+  assert.equal(statSync(r.path).mode & 0o777, 0o600, "only its owner can read the record");
+  assert.deepEqual(r.rows.map((row) => [row.step, row.written, row.reviewer_code_status]), [[REVIEW_RECORDED_STEP, true, "fresh"]]);
+});
+
+test("W1-T15438 a record-only review whose judge withheld the verdict exits 2 and records why", async () => {
+  const r = recordRun({ result: shadowResult({ verdictWithheld: "semantic reviewer did not finish" }) });
+  assert.equal(await r.run, 2);
+  const read = readReviewDecisionRecord(r.path);
+  assert.ok(read.ok);
+  assert.equal(read.record.withheld, "semantic reviewer did not finish");
+  assert.deepEqual(r.causes, ["record-withheld"]);
+});
+
+test("W1-T15438 a record-only review records stale reviewer code so the posting host can refuse it", async () => {
+  const r = recordRun({ freshness: () => ({ status: "stale", codeSha: CODE, originMainSha: "e".repeat(40) }) });
+  assert.equal(await r.run, 0);
+  const read = readReviewDecisionRecord(r.path);
+  assert.ok(read.ok);
+  assert.equal(read.record.reviewer_code.status, "stale");
+  const thrown = recordRun({ freshness: () => { throw new Error("git unreadable"); } });
+  assert.equal(await thrown.run, 0);
+  const unreadable = readReviewDecisionRecord(thrown.path);
+  assert.ok(unreadable.ok);
+  assert.deepEqual(unreadable.record.reviewer_code, { status: "unreadable", reason: "git unreadable" });
+});
+
+test("W1-T15438 a record-only review that cannot write its record exits 1 and names why", async () => {
+  const r = recordRun({ write: () => { throw new Error("disk full"); } });
+  assert.equal(await r.run, 1);
+  assert.equal(existsSync(r.path), false);
+  assert.deepEqual(r.causes, ["record-unwritten"]);
+  assert.equal(r.rows[0]?.written, false);
+  assert.equal(r.rows[0]?.error, "disk full");
+});
+
+test("W1-T15438 a decision record with a missing or malformed field is refused, naming it", () => {
+  const good = JSON.parse(readFileSync(recordFixture(), "utf8")) as Row;
+  assert.ok(parseReviewDecisionRecord(JSON.stringify(good)).ok, "positive control: the written record parses");
+  const refused = (change: (r: Row) => void): string => {
+    const copy = structuredClone(good);
+    change(copy);
+    const read = parseReviewDecisionRecord(JSON.stringify(copy));
+    assert.equal(read.ok, false);
+    return read.ok ? "" : read.reason;
+  };
+  assert.match(refused((r) => { r.version = 2; }), /unknown version/);
+  assert.match(refused((r) => { r.head_sha = "abc"; }), /head_sha/);
+  assert.match(refused((r) => { delete r.pr_url; }), /pr_url/);
+  assert.match(refused((r) => { r.reviewer_code = { status: "fresh" }; }), /fresh reviewer_code/);
+  assert.match(refused((r) => { delete r.verdict; }), /verdict/);
+  assert.match(refused((r) => { r.pr_number = 0; }), /pr_number/);
+  assert.equal(parseReviewDecisionRecord("{").ok, false);
+});
+
+let fixturePath: string | undefined;
+function recordFixture(): string {
+  if (fixturePath) return fixturePath;
+  const dir = makeTempDir("t15438-fixture");
+  fixturePath = join(dir, "r.json");
+  // A record written by the production writer.
+  const { reviewDecisionRecord, writeReviewDecisionRecord } = recordModule;
+  writeReviewDecisionRecord(fixturePath, reviewDecisionRecord({ result: shadowResult(), prUrl: PR, owner: "craigoley",
+    repo: "remudero", prNumber: 7, taskId: "W1-T1", inputDigest: undefined, reviewerCode: { status: "fresh", codeSha: CODE },
+    now: new Date("2026-11-30T18:30:00Z") }));
+  return fixturePath;
+}
+const recordModule = await import("#src/lib/review-record.js");
+
+test("W1-T15438 rmd review --record-only judges as the shadow and posts nothing", async () => {
+  const dir = makeTempDir("t15438-command");
+  const path = join(dir, "pr-7.json");
+  const posts: string[] = [];
+  const reviewArgs: Row[] = [];
+  const unexpected = () => { throw new Error("unexpected review fixture dependency"); };
+  const host = {
+    GIT_UNTRACKED_FILES_ALL: "--untracked-files=all", JUDGE_AT_OWN_START_FLAG: "--judge-at-own-start",
+    acceptedReviewAttemptId: (value: unknown) => typeof value === "string" ? value : undefined,
+    attributeWorkerStreamEvent: unexpected, ledgeredNonDispatchSpawn: unexpected, lintPlanForReview: unexpected,
+    liveWorkerRunIds: new Set(), materializeReviewWorktree: unexpected, readHeadShaRest: unexpected,
+    readMainPlanTreeSha: unexpected, realDeps: () => ({ reviewWorktree: { fetch: unexpected } }),
+    reviewPostedDescription: (verdict: { summary: string }) => verdict.summary, reviewWorkerLockId: (runId: string) => runId,
+    reviewerClockBoundMs: unexpected, reviewSubjectGit: unexpected,
+  };
+  const pull = { number: 7, state: "open", html_url: PR, head: { sha: HEAD, ref: "feature-branch" },
+    body: "## Acceptance\n- the change works | grep: review in src/lib/review.ts\n" };
+  const code = await reviewCommand(host as never, "7", ["--repo", "craigoley/remudero", "--record-only", path], {
+    resolveOwnerRepo: () => ({ owner: "craigoley", repo: "remudero" }),
+    fetchView: () => pull,
+    loadConfig: () => ({ root: join(dir, "config-root"), installRoot: REPO_ROOT, claudeBin: "/bin/true" }),
+    fetchHead: () => {},
+    postReviewPending: async () => { posts.push("pending"); return { posted: true }; },
+    postStatus: async () => { posts.push("status"); return { posted: true }; },
+    reviewerCodeFreshness: () => ({ status: "fresh", codeSha: CODE, originMainSha: CODE, advance: "none" }),
+    materialize: () => ({ worktreePath: undefined, failure: { errorClass: "other", message: "fixture" } }),
+    runReview: async (args: Row) => { reviewArgs.push(args); return shadowResult(); },
+  } as never);
+  assert.equal(code, 0);
+  assert.deepEqual(posts, [], "a record-only review posts no claim and no status");
+  assert.equal(reviewArgs.length, 1);
+  assert.equal(reviewArgs[0]!.shadow, true, "it judges as the shadow");
+  const read = readReviewDecisionRecord(path);
+  assert.ok(read.ok, JSON.stringify(read));
+  assert.equal(read.record.head_sha, HEAD);
+  assert.equal(read.record.pr_number, 7);
+});

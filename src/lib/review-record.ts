@@ -1,0 +1,128 @@
+/**
+ * W1-T15438: a review judged on one host and posted from another. `rmd review --record-only <path>` judges a PR exactly
+ * as the reviewer-health shadow does (W1-T10269: no claim, status, comment or arm) and writes this record. The App key
+ * never leaves the posting host: its `--post-record` (W1-T15439) re-checks the head and the reviewer code, re-applies
+ * the guards that read its own ledger, and only then posts. This file holds the record's shape, writer and reader.
+ */
+import { readFileSync } from "node:fs";
+import { hostname } from "node:os";
+import { writeAtomic } from "./fs-race-safe.js";
+import type { ReviewEvaluatorProvenance, ReviewVerdict } from "./review.js";
+
+export const REVIEW_DECISION_RECORD_VERSION = 1;
+export const REVIEW_RECORD_ONLY_FLAG = "--record-only";
+export const REVIEW_RECORDED_STEP = "review.recorded";
+
+/** The withhold text the shadow puts on every verdict it returns: not a reason, only "this run publishes nothing". */
+export const SHADOW_NO_PUBLICATION = "reviewer-health shadow: no publication";
+
+export type ReviewerCodeReading =
+  | { status: "fresh"; codeSha: string }
+  | { status: "stale" | "unreadable"; codeSha?: string; reason?: string };
+
+export interface ReviewDecisionRecord {
+  version: typeof REVIEW_DECISION_RECORD_VERSION;
+  pr_url: string;
+  owner: string;
+  repo: string;
+  pr_number: number;
+  head_sha: string;
+  task_id: string;
+  review_input_digest: string | null;
+  review_decision_digest: string | null;
+  /** The judging code's freshness when the verdict was reached. Only `fresh` with a sha may be posted. */
+  reviewer_code: ReviewerCodeReading;
+  reviewer_outcome: string;
+  evaluator_provenance: ReviewEvaluatorProvenance | null;
+  /** A real withhold reason (the judge never reached a postable verdict), or null when the verdict is postable. */
+  withheld: string | null;
+  verdict: ReviewVerdict;
+  recorded_at: string;
+  recorded_host: string;
+}
+
+/** The shadow's result, as `runReview` returns it (`ReviewRunResult`). */
+export type ShadowReviewResult = ReviewVerdict & {
+  headSha: string;
+  reviewerOutcome: string;
+  verdictWithheld?: string;
+  reviewDecisionDigest?: string;
+  evaluatorProvenance?: ReviewEvaluatorProvenance;
+};
+
+export function reviewDecisionRecord(input: {
+  result: ShadowReviewResult;
+  prUrl: string;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  taskId: string;
+  inputDigest: string | undefined;
+  reviewerCode: ReviewerCodeReading;
+  now: Date;
+  host?: string;
+}): ReviewDecisionRecord {
+  const { headSha, reviewerOutcome, verdictWithheld, reviewDecisionDigest, evaluatorProvenance, ...rest } = input.result;
+  const verdict = { ...rest } as ReviewVerdict & { decisionDisposition?: unknown };
+  delete verdict.decisionDisposition;
+  return {
+    version: REVIEW_DECISION_RECORD_VERSION,
+    pr_url: input.prUrl,
+    owner: input.owner,
+    repo: input.repo,
+    pr_number: input.prNumber,
+    head_sha: headSha,
+    task_id: input.taskId,
+    review_input_digest: input.inputDigest ?? null,
+    review_decision_digest: reviewDecisionDigest ?? null,
+    reviewer_code: input.reviewerCode,
+    reviewer_outcome: reviewerOutcome,
+    evaluator_provenance: evaluatorProvenance ?? null,
+    withheld: verdictWithheld === undefined || verdictWithheld === SHADOW_NO_PUBLICATION ? null : verdictWithheld,
+    verdict,
+    recorded_at: input.now.toISOString(),
+    recorded_host: input.host ?? hostname(),
+  };
+}
+
+/** Written whole or not at all, owner-readable only: the record is what the posting host will act on. */
+export function writeReviewDecisionRecord(path: string, record: ReviewDecisionRecord): void {
+  writeAtomic(path, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600, tmpTag: "record" });
+}
+
+export type ReviewDecisionRecordRead = { ok: true; record: ReviewDecisionRecord } | { ok: false; reason: string };
+
+const SHA = /^[0-9a-f]{40}$/;
+
+/** Every field the posting host relies on is checked here; anything else refuses, naming the first gap. */
+export function parseReviewDecisionRecord(text: string): ReviewDecisionRecordRead {
+  let value: unknown;
+  try { value = JSON.parse(text); } catch (error) { return { ok: false, reason: `not JSON: ${String((error as Error)?.message ?? error)}` }; }
+  if (typeof value !== "object" || value === null) return { ok: false, reason: "not an object" };
+  const r = value as Record<string, unknown>;
+  if (r.version !== REVIEW_DECISION_RECORD_VERSION) return { ok: false, reason: `unknown version ${JSON.stringify(r.version)}` };
+  for (const key of ["pr_url", "owner", "repo", "task_id", "reviewer_outcome", "recorded_at", "recorded_host"] as const) {
+    if (typeof r[key] !== "string" || r[key] === "") return { ok: false, reason: `missing ${key}` };
+  }
+  if (!Number.isInteger(r.pr_number) || (r.pr_number as number) <= 0) return { ok: false, reason: "missing pr_number" };
+  if (typeof r.head_sha !== "string" || !SHA.test(r.head_sha)) return { ok: false, reason: "head_sha is not a full sha" };
+  const code = r.reviewer_code as Record<string, unknown> | undefined;
+  if (typeof code !== "object" || code === null || !["fresh", "stale", "unreadable"].includes(String(code.status))) {
+    return { ok: false, reason: "missing reviewer_code" };
+  }
+  if (code.status === "fresh" && (typeof code.codeSha !== "string" || !SHA.test(code.codeSha))) {
+    return { ok: false, reason: "a fresh reviewer_code names no full sha" };
+  }
+  const verdict = r.verdict as Record<string, unknown> | undefined;
+  if (typeof verdict !== "object" || verdict === null || typeof verdict.state !== "string" || !Array.isArray(verdict.criteria)) {
+    return { ok: false, reason: "missing verdict" };
+  }
+  if (r.withheld !== null && typeof r.withheld !== "string") return { ok: false, reason: "withheld is neither null nor a reason" };
+  return { ok: true, record: value as ReviewDecisionRecord };
+}
+
+export function readReviewDecisionRecord(path: string, read: (path: string) => string = (p) => readFileSync(p, "utf8")): ReviewDecisionRecordRead {
+  let text: string;
+  try { text = read(path); } catch (error) { return { ok: false, reason: `unreadable: ${String((error as Error)?.message ?? error)}` }; }
+  return parseReviewDecisionRecord(text);
+}
