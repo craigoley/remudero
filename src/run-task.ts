@@ -42800,12 +42800,10 @@ export async function openMainRepairRevertPr(
     const { criteria, stale } = grade
       ? await selectRevertProofs(revertProofGroups(request, evidence), grade)
       : { criteria: [], stale: [] };
-    if (stale.length > 0) log("main-repair.revert.stale_proofs", {
-      stale_proofs: stale, resolution: criteria.length > 0 ? "rewritten" : "refused",
-    });
+    const staleProofEvidence = stale.length > 0 ? { stale_proofs: stale } : {};
     if (criteria.length === 0) {
       const reason = "no-discriminating-proof";
-      log("main-repair.revert_refused", { branch, offending_sha: request.offendingSha, reason });
+      log("main-repair.revert_refused", { branch, offending_sha: request.offendingSha, reason, ...staleProofEvidence });
       return { refused: reason };
     }
     const body = renderMainRepairRevertBody(request, criteria);
@@ -42821,7 +42819,7 @@ export async function openMainRepairRevertPr(
     )) as { html_url?: unknown };
     if (typeof created?.html_url !== "string") throw new Error(`GitHub's PR create for ${branch} returned no html_url`);
     const prUrl = created.html_url;
-    log("main-repair.revert_pr_opened", { pr_url: prUrl, branch, offending_sha: request.offendingSha });
+    log("main-repair.revert_pr_opened", { pr_url: prUrl, branch, offending_sha: request.offendingSha, ...staleProofEvidence });
     return { prUrl };
   } finally {
     try {

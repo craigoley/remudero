@@ -199,5 +199,7 @@ test("W1-T15040 criterion 2: a revert with only stale proof candidates is refuse
   assert.equal(opened, 0);
   assert.equal(origin.git("for-each-ref", "--format=%(refname:short)", "refs/heads/"), "main");
   const rows = readLedgerLines(ledgerPath).filter((row) => row.step === "main-repair.revert_refused"); // ledger-read-intent: live
-  assert.deepEqual(rows.map((row) => row.reason), ["no-discriminating-proof"]);
+  assert.deepEqual(rows.map((row) => ({ reason: row.reason, staleProofs: row.stale_proofs })), [
+    { reason: "no-discriminating-proof", staleProofs: [`unit test: ${SUITE}`] },
+  ]);
 });
