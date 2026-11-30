@@ -70,6 +70,7 @@
 #   RMD_CLEANUP_TSX_MAX_AGE_HOURS  pins the age (h; under 6 is clamped to 6) past which a file
 #                               inside a `tsx-*` cache directly under a tmp root is pruned
 #                               (default: the idle window)
+#   RMD_CLEANUP_FLEET_TRANSCRIPT_ARCHIVE_ROOT  persistent archive for idle fleet transcripts
 #   RMD_CLEANUP_ARCHIVE_ROOT    where transcripts go (default <state disk>/host/archive)
 #   RMD_CLEANUP_STATE_DISK, RMD_SCRATCH_ROOT  the data disks (/mnt/rmd, /mnt/scratch); setting the first selects the host layout
 #   RMD_CLEANUP_{RETAIN_DAYS,RETAIN_ROOTS,PRESERVE_ROOTS,PRESERVE_ROOT,MAX_UNTRACKED_MB,PUBLISHED_REMOTES,DUMP_ROOTS,
@@ -3218,6 +3219,53 @@ expire_preserved_copies() {
     done
   done
 }
+snapshot_transcript_mount_aliases() {
+  # Populate arrays owned by the calling sweep from its validated Docker snapshot.
+  local id mounts source dest extra identity
+  TRANSCRIPT_MOUNT_ERROR=""
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    if ! mounts="$($DOCKER_CMD inspect --format '{{range .Mounts}}{{printf "%s\t%s\n" .Source .Destination}}{{end}}' "$id" 2>/dev/null)"; then
+      TRANSCRIPT_MOUNT_ERROR="container log aliases unreadable (fail closed)"; return 1
+    fi
+    while IFS=$'\t' read -r source dest extra; do
+      [ -n "$source$dest$extra" ] || continue
+      case "$source:$dest" in /*:/*) ;; *) TRANSCRIPT_MOUNT_ERROR="container log aliases invalid (fail closed)"; return 1 ;; esac
+      [ -z "$extra" ] || { TRANSCRIPT_MOUNT_ERROR="container log aliases invalid (fail closed)"; return 1; }
+      [ -d "$source" ] || continue
+      identity="$(container_path_identity "$source")" || { TRANSCRIPT_MOUNT_ERROR="mount source unreadable: container=$(docker_container_name "$id") source=$source read=$identity (fail closed)"; return 1; }
+      source_ids+=("$identity"); destinations+=("${dest%/}")
+    done <<< "$mounts"
+  done <<< "$DOCKER_IDS"
+  return 0
+}
+transcript_path_held() {
+  local f="$1" alias="${2:-}" identity resolved hold_reason="" i cursor suffix held=0
+  TRANSCRIPT_HOLD_REASON=""
+  if [ "$OPEN_OK" != 1 ]; then TRANSCRIPT_HOLD_REASON="$OPEN_FAILURE"; return 0; fi
+  identity="$(container_path_identity "$f")" ||
+    { TRANSCRIPT_HOLD_REASON="log identity unreadable: read=$identity (unknown)"; return 0; }
+  case "$DOCKER_IDENTITIES" in *"|$identity|"*) TRANSCRIPT_HOLD_REASON="running container mount"; return 0 ;; esac
+  resolved="$(cd -P -- "${f%/*}" 2>&1 && pwd -P)" ||
+    { TRANSCRIPT_HOLD_REASON="log parent unreadable: path=${f%/*} read=$resolved (unknown)"; return 0; }
+  resolved="$resolved/${f##*/}"
+  if is_open "$f" || is_open "$resolved" || { [ -n "$alias" ] && is_open "$alias"; }; then held=1; fi
+  if [ "${#source_ids[@]}" -gt 0 ]; then
+    cursor="${resolved%/*}"; suffix="/${resolved##*/}"
+    while :; do
+      identity="$(container_path_identity "$cursor")" ||
+        { held=1; hold_reason="parent path identity unreadable: path=$cursor read=$identity"; break; }
+      for i in "${!source_ids[@]}"; do
+        if [ "$identity" = "${source_ids[$i]}" ] && is_open "${destinations[$i]}$suffix"; then held=1; fi
+      done
+      [ "$cursor" = / ] && break
+      suffix="/${cursor##*/}$suffix"; cursor="${cursor%/*}"; [ -n "$cursor" ] || cursor=/
+    done
+  fi
+  [ "$held" = 1 ] || return 1
+  TRANSCRIPT_HOLD_REASON="${hold_reason:-held open by a process}"
+}
+
 # Codex rollout logs. On Azure ~/.codex IS $STATE_DISK/agent-codex (one bind mount), so these are
 # the same files DUMP_RESUMABLE_ROOTS keeps uncompressed for a resume; a resume happens within its
 # run, never a week later. On 2026-11-07 18,426 logs idle over 7 days held 10 GB of /mnt/rmd.
@@ -3231,7 +3279,7 @@ keep_codex_session_dirs() {
 }
 sweep_codex_sessions() {
   local summary_class=codex-sessions summary_path=""
-  local dir f bytes id mounts source dest extra resolved identity held hold_reason i cursor suffix
+  local dir f bytes
   local -a source_ids=() destinations=()
   [ "$CODEX_SESSION_DAYS" -gt 0 ] || return 0
   [ -d "$CLEAN_HOME/.codex/sessions" ] || [ -d "$CLEAN_HOME/.codex/archived_sessions" ] || return 0
@@ -3239,47 +3287,218 @@ sweep_codex_sessions() {
   if [ "$DOCKER_OK" != 1 ]; then keep_codex_session_dirs "$DOCKER_PATH_REASON $DOCKER_FAIL_NOTE"; return; fi
   snapshot_open
   if [ "$OPEN_OK" != 1 ]; then keep_codex_session_dirs "$OPEN_FAILURE (fail closed)"; return; fi
-  while IFS= read -r id; do
-    [ -n "$id" ] || continue
-    if ! mounts="$($DOCKER_CMD inspect --format '{{range .Mounts}}{{printf "%s\t%s\n" .Source .Destination}}{{end}}' "$id" 2>/dev/null)"; then
-      keep_codex_session_dirs "container log aliases unreadable (fail closed)"; return
-    fi
-    while IFS=$'\t' read -r source dest extra; do
-      [ -n "$source$dest$extra" ] || continue
-      case "$source:$dest" in /*:/*) ;; *) keep_codex_session_dirs "container log aliases invalid (fail closed)"; return ;; esac
-      [ -z "$extra" ] || { keep_codex_session_dirs "container log aliases invalid (fail closed)"; return; }
-      [ -d "$source" ] || continue
-      identity="$(container_path_identity "$source")" || { keep_codex_session_dirs "mount source unreadable: container=$(docker_container_name "$id") source=$source read=$identity (fail closed)"; return; }
-      source_ids+=("$identity"); destinations+=("${dest%/}")
-    done <<< "$mounts"
-  done <<< "$DOCKER_IDS"
+  if ! snapshot_transcript_mount_aliases; then keep_codex_session_dirs "$TRANSCRIPT_MOUNT_ERROR"; return; fi
   for dir in "$CLEAN_HOME/.codex/sessions" "$CLEAN_HOME/.codex/archived_sessions"; do
     [ -d "$dir" ] && [ ! -L "$dir" ] || continue
     while IFS= read -r -d '' f; do
       summary_path="$f"
       # A mounted Codex HOME is expected; a bind-mounted log itself must still stay in place.
-      identity="$(container_path_identity "$f")" || { log "KEEP $f: log identity unreadable: read=$identity (unknown)"; continue; }
-      case "$DOCKER_IDENTITIES" in *"|$identity|"*) log "KEEP $f: running container mount"; continue ;; esac
-      resolved="$(cd -P -- "${f%/*}" 2>&1 && pwd -P)" || { log "KEEP $f: log parent unreadable: path=${f%/*} read=$resolved (unknown)"; continue; }
-      resolved="$resolved/${f##*/}"; held=0; hold_reason=""
-      if is_open "$f" || is_open "$resolved"; then held=1; fi
-      if [ "${#source_ids[@]}" -gt 0 ]; then
-        cursor="${resolved%/*}"; suffix="/${resolved##*/}"
-        while :; do
-          identity="$(container_path_identity "$cursor")" || { held=1; hold_reason="parent path identity unreadable: path=$cursor read=$identity"; break; }
-          for i in "${!source_ids[@]}"; do
-            if [ "$identity" = "${source_ids[$i]}" ] && is_open "${destinations[$i]}$suffix"; then held=1; fi
-          done
-          [ "$cursor" = / ] && break
-          suffix="/${cursor##*/}$suffix"; cursor="${cursor%/*}"; [ -n "$cursor" ] || cursor=/
-        done
-      fi
-      if [ "$held" = 1 ]; then log "KEEP $f: ${hold_reason:-held open by a process}"; continue; fi
+      if transcript_path_held "$f"; then log "KEEP $f: $TRANSCRIPT_HOLD_REASON"; continue; fi
       bytes="$(du_bytes "$f")"
       log "REMOVE $f: Codex session log idle ${CODEX_SESSION_DAYS} days"
       act rm -f -- "$f" && tally "codex-sessions $dir" "$bytes"
     done < <($FIND_CMD -P "$dir" -xdev -type f \( -name 'rollout-*.jsonl' -o -name 'rollout-*.jsonl.zst' -o -name 'rollout-*.jsonl.gz' \) \
                -mmin "+$(( CODEX_SESSION_DAYS * 1440 ))" -cmin "+$(( CODEX_SESSION_DAYS * 1440 ))" -print0 2>/dev/null)
+  done
+}
+
+# Fleet transcript objects and their private index live on a persistent disk other than the source.
+FLEET_ARCHIVE_ROOT="${RMD_CLEANUP_FLEET_TRANSCRIPT_ARCHIVE_ROOT:-$CLEAN_HOME/.local/state/remudero/fleet-transcript-archive}"
+fleet_private_entry() {
+  local mode
+  [ ! -L "$1" ] && [ "$(owner_uid "$1")" = "$RUN_UID" ] || return 1
+  mode="$(stat -c %a -- "$1" 2>/dev/null || stat -f %Lp -- "$1" 2>/dev/null)" || return 1
+  [ "$mode" = "$2" ]
+}
+fleet_archive_device() {
+  local probe="$1" source_fs target_fs root_fs
+  case "$probe" in /*) ;; *) return 1 ;; esac
+  while [ ! -e "$probe" ] && [ ! -L "$probe" ] && [ "$probe" != / ]; do probe="$(dirname -- "$probe")"; done
+  [ -d "$probe" ] && [ ! -L "$probe" ] || return 1
+  source_fs="$(fs_id "$STATE_DISK")" && target_fs="$(fs_id "$probe")" && root_fs="$(fs_id "$ROOT_FS")" || return 1
+  # The host OS disk is persistent. Scratch and RAM mounts must never receive the only copy.
+  [ -n "$source_fs" ] && [ -n "$root_fs" ] && [ "$target_fs" = "$root_fs" ] && [ "$source_fs" != "$target_fs" ] || return 1
+  case "$probe/" in "${SCRATCH_DISK%/}/"*) return 1 ;; esac
+}
+fleet_transcript_mtime() {
+  stat -c %Y -- "$1" 2>/dev/null || stat -f %m -- "$1" 2>/dev/null
+}
+fleet_transcript_signature() {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  # A hard link leaves another writer path that this sweep cannot enumerate.
+  local links
+  links="$(stat -c %h -- "$1" 2>/dev/null || stat -f %l -- "$1" 2>/dev/null)" || return 1
+  [ "$links" = 1 ] || return 1
+  stat -c '%d:%i:%s:%y:%z' -- "$1" 2>/dev/null || stat -f '%d:%i:%z:%m:%c' -- "$1" 2>/dev/null
+}
+fleet_digest() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1"
+  else shasum -a 256 < "$1"; fi
+}
+fleet_resume_index() {
+  # Keep the prior mtime even when a transcript disappears and is later resumed from a copy.
+  printf '%s\n\t\n%s\n' "$1" "$2" | awk -F '\t' '
+    $0 == "\t" { current = 1; next }
+    NF == 0 { next }
+    !current && $1 == "largest-gap" && NF == 2 && $2 ~ /^[0-9]+$/ && $2 <= 2147483647 && !header {
+      gap = $2 + 0; header = 1; next
+    }
+    NF != 2 || $1 !~ /[.]jsonl$/ || $2 !~ /^[0-9]+$/ || $2 > 9999999999 { bad = 1; next }
+    !current { if (!header) bad = 1; mtimes[$1] = $2; next }
+    ($1 in mtimes) && $2 > mtimes[$1] {
+      elapsed = $2 - mtimes[$1]
+      if (elapsed > 2147483647) bad = 1
+      if (elapsed > gap) gap = elapsed
+    }
+    { mtimes[$1] = $2 }
+    END {
+      if (bad) exit 1
+      printf "largest-gap\t%.0f\n", gap
+      for (name in mtimes) printf "%s\t%s\n", name, mtimes[name]
+    }'
+}
+write_fleet_resume_index() (
+  umask 077
+  local temp
+  temp="$(mktemp "$1/.resume.XXXXXXXX")" || return 1
+  if ! printf '%s\n' "$2" > "$temp" || ! sync -- "$temp" || ! mv -- "$temp" "$1/RESUME" || ! sync -- "$1"; then
+    rm -f -- "$temp"
+    return 1
+  fi
+)
+archive_fleet_transcript() {
+  local f="$1" rel="$2" mtime="$3" archive="$4" signature bytes temp digest object receipt manifest
+  [ "$(owner_uid "$f")" = "$RUN_UID" ] || { log "KEEP $f: transcript is owned by another user"; return; }
+  signature="$(fleet_transcript_signature "$f")" && [ "$(fleet_transcript_mtime "$f")" = "$mtime" ] ||
+    { log "KEEP $f: transcript changed or has an unverified link"; return; }
+  bytes="$(wc -c < "$f" | tr -d '[:space:]')" || bytes=""
+  [[ "$bytes" =~ ^[0-9]+$ ]] || { log "KEEP $f: transcript size unreadable"; return; }
+  if [ "$DRY_RUN" = 1 ]; then
+    log "DRYRUN would: archive idle fleet transcript $f"
+    tally "fleet-transcripts $archive" "$(du_bytes "$f")"
+    return
+  fi
+  audit_writable || { log "KEEP $f: audit log unavailable"; return; }
+  temp="$(mktemp "$archive/files/.incoming.XXXXXXXX")" || { log "KEEP $f: could not stage archive copy"; return; }
+  if ! cp -- "$f" "$temp" || [ "$(wc -c < "$temp" | tr -d '[:space:]')" != "$bytes" ] || ! cmp -s -- "$f" "$temp"; then
+    rm -f -- "$temp"
+    log "KEEP $f: archive copy did not verify"; return
+  fi
+  digest="$(fleet_digest "$temp")" || digest=""
+  digest="${digest%% *}"
+  if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+    rm -f -- "$temp"
+    log "KEEP $f: archive checksum unavailable"; return
+  fi
+  object="$archive/files/$digest.jsonl"
+  if [ -e "$object" ] || [ -L "$object" ]; then
+    if [ ! -f "$object" ] || ! fleet_private_entry "$object" 600 || ! cmp -s -- "$temp" "$object"; then
+      rm -f -- "$temp"
+      log "KEEP $f: existing archive object did not verify"; return
+    fi
+    rm -f -- "$temp"
+  elif ! mv -- "$temp" "$object"; then
+    rm -f -- "$temp"
+    log "KEEP $f: could not publish archive copy"; return
+  fi
+  if ! sync -- "$object" || ! sync -- "$archive/files"; then
+    log "KEEP $f: could not sync archive copy"; return
+  fi
+  manifest="$archive/MANIFEST"
+  receipt="$(printf '%s\t%s\t%s' "$digest" "$bytes" "$rel")"
+  if [ ! -e "$manifest" ] && [ ! -L "$manifest" ]; then
+    (umask 077; set -o noclobber; : > "$manifest") || { log "KEEP $f: could not create archive manifest"; return; }
+  fi
+  if [ ! -f "$manifest" ] || ! fleet_private_entry "$manifest" 600; then
+    log "KEEP $f: archive manifest is not private and owned"; return
+  fi
+  if ! grep -Fqx -- "$receipt" "$manifest"; then
+    if [ -s "$manifest" ] && [ -n "$(tail -c 1 -- "$manifest")" ]; then
+      log "KEEP $f: archive manifest has an incomplete receipt"; return
+    fi
+    printf '%s\n' "$receipt" >> "$manifest" || { log "KEEP $f: could not write archive receipt"; return; }
+  fi
+  if ! sync -- "$manifest" || ! sync -- "$archive"; then
+    log "KEEP $f: could not sync archive receipt"; return
+  fi
+  # Check again after the durable copy and receipt. A newly open or changed original stays put.
+  snapshot_open
+  if transcript_path_held "$f" "${host_projects_alias:+$host_projects_alias/$rel}" ||
+     [ "$(fleet_transcript_signature "$f")" != "$signature" ] || ! cmp -s -- "$f" "$object"; then
+    log "KEEP $f: transcript became active or changed after archive copy"; return
+  fi
+  bytes="$(du_bytes "$f")"
+  log "ARCHIVE $f -> $object"
+  if act rm -f -- "$f"; then tally "fleet-transcripts $archive" "$bytes"
+  else log "KEEP $f: original removal failed; verified copy retained"; fi
+}
+sweep_fleet_transcripts() {
+  local summary_class=fleet-transcripts summary_path=""
+  local source="${STATE_DISK%/}/agent-claude/projects" archive="${FLEET_ARCHIVE_ROOT%/}"
+  local f rel mtime previous="" index now gap window complete=0 i host_projects_alias="" alias_identity
+  local -a files=() mtimes=() observations=() source_ids=() destinations=()
+  [ -d "$source" ] && [ ! -L "$source" ] || return 0
+  if ! fleet_archive_device "$archive"; then
+    log "REFUSE fleet transcripts: archive must be on a different persistent disk"; return
+  fi
+  if [ -e "$archive" ] || [ -L "$archive" ]; then
+    if [ ! -d "$archive" ] || ! fleet_private_entry "$archive" 700; then
+      log "REFUSE fleet transcripts: archive directory is not private and owned"; return
+    fi
+  fi
+  if [ -e "$archive/RESUME" ] || [ -L "$archive/RESUME" ]; then
+    if [ ! -f "$archive/RESUME" ] || ! fleet_private_entry "$archive/RESUME" 600 || ! previous="$(cat -- "$archive/RESUME")"; then
+      log "REFUSE fleet transcripts: resume index is unreadable or not private"; return
+    fi
+    case "$previous" in "largest-gap"$'\t'*) ;; *) log "REFUSE fleet transcripts: resume index header is invalid"; return ;; esac
+  fi
+  if [ -d "$CLEAN_HOME/.claude/projects" ]; then
+    if ! alias_identity="$(container_path_identity "$CLEAN_HOME/.claude/projects")"; then
+      log "REFUSE fleet transcripts: host project alias could not be verified"; return
+    fi
+    if [ "$(container_path_identity "$source")" = "$alias_identity" ]; then host_projects_alias="$CLEAN_HOME/.claude/projects"; fi
+  fi
+  now="$(date +%s)"
+  while IFS= read -r -d '' f; do
+    if [ -z "$f" ]; then complete=1; break; fi
+    summary_path="$f"
+    rel="${f#"$source"/}"
+    case "$rel" in *$'\t'*|*$'\n'*|*$'\r'*) log "KEEP $f: transcript path cannot be recorded safely"; continue ;; esac
+    mtime="$(fleet_transcript_mtime "$f")" || mtime=""
+    if [[ ! "$mtime" =~ ^[0-9]{1,10}$ ]] || [ "$mtime" -gt "$now" ]; then
+      log "KEEP $f: transcript mtime unavailable or in the future"; continue
+    fi
+    files+=("$f"); mtimes+=("$mtime")
+    observations+=("$rel"$'\t'"$mtime")
+  done < <($FIND_CMD -P "$source" -xdev -type f -name '*.jsonl' -print0 2>/dev/null && printf '\0')
+  if [ "$complete" != 1 ] || ! index="$(fleet_resume_index "$previous" "$(printf '%s\n' "${observations[@]}")")"; then
+    log "REFUSE fleet transcripts: transcript scan or resume index was incomplete"; return
+  fi
+  read -r _ gap <<< "$index"
+  window=$(( gap * 2 ))
+  [ "$window" -ge 1209600 ] || window=1209600
+  log "rmd-host-cleanup: fleet transcript idle window seconds=$window largest_resume_gap_seconds=$gap"
+  [ "${#files[@]}" -gt 0 ] || return 0
+  snapshot_docker; snapshot_open
+  if [ "$DOCKER_OK" != 1 ] || [ "$OPEN_OK" != 1 ] || ! snapshot_transcript_mount_aliases; then
+    summary_path="$source"
+    log "KEEP $source: transcript activity or mount aliases could not be verified"; return
+  fi
+  if [ "$DRY_RUN" != 1 ]; then
+    if [ ! -d "$archive" ]; then (umask 077; mkdir -p -- "$archive") || return; fi
+    if [ ! -e "$archive/files" ] && [ ! -L "$archive/files" ]; then (umask 077; mkdir -- "$archive/files") || return; fi
+    if [ ! -d "$archive/files" ] || ! fleet_private_entry "$archive/files" 700 ||
+       ! fleet_archive_device "$archive/files" || ! write_fleet_resume_index "$archive" "$index"; then
+      log "REFUSE fleet transcripts: could not persist the archive or resume index safely"; return
+    fi
+  fi
+  for i in "${!files[@]}"; do
+    f="${files[$i]}"; mtime="${mtimes[$i]}"; summary_path="$f"; rel="${f#"$source"/}"
+    if [ "$(( now - mtime ))" -lt "$window" ]; then log "KEEP $f: within the learned transcript idle window"; continue; fi
+    if transcript_path_held "$f" "${host_projects_alias:+$host_projects_alias/$rel}"; then
+      log "KEEP $f: $TRANSCRIPT_HOLD_REASON"; continue
+    fi
+    archive_fleet_transcript "$f" "$rel" "$mtime" "$archive"
   done
 }
 
@@ -3683,6 +3902,7 @@ if [ "$ONLY_TMP" != 1 ]; then
   fi
   expire_preserved_copies
   sweep_codex_sessions
+  sweep_fleet_transcripts
   while IFS= read -r root; do
     [ -n "$root" ] && sweep_agent_scratch "$root"
   done < <(printf '%s\n' "$AGENT_SCRATCH" | tr ':' '\n')
