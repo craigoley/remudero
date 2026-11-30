@@ -4,38 +4,50 @@
  * Fix rounds have no fixed ceiling (W1-T7096). This module estimates, from the ledger, the expected worker time to
  * merge by another fix round against the expected worker time to merge by restructuring (rebuilding) the task:
  *
- *   E[fix]         = (round cost) / P(the next round is the PR's last before it merges | the PR reached that round)
- *   E[restructure] = (build cost + review cost) / P(a build attempt merges)
+ *   E[fix]         = (round cost) / P(the next round is the PR's last before it merges | its stall depth)
+ *   E[restructure] = (build cost + review cost) / P(a build attempt merges) + (a fresh PR's expected fix time)
+ *
+ * The hazard is keyed on STALL DEPTH, not on the round index: how many rounds in a row the PR has already spent on
+ * the red it is red on now. A round index is a round count in disguise, and a host replay of v1 (keyed on the index)
+ * flagged 60 PRs of which 52 merged after a median of two more rounds (OBSERVED 2026-11-30). A PR whose red keeps
+ * changing is making progress; one whose red does not is stuck. A rebuild is not free of fix rounds either: the fresh
+ * PR pays the lane's mean fix rounds per merged PR, so that cost is on the restructure side.
  *
  * Both paths deliver the same PR, so the PR's value cancels out of the comparison. Worker time is the unit, because
  * subscription rounds report cost_usd 0 (OBSERVED 2026-11-30: codex fix.done cost_usd sums to $0). The decision is
  * `continue` while E[fix] <= E[restructure], else `restructure`. Every number is measured, and none is a round count.
  * SHADOW ONLY in W1-T15388: the caller records the row and acts on nothing.
  */
-import { rowPrNumber } from "./fix-progress-judge.js";
+import { redSet, rowPrNumber } from "./fix-progress-judge.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
 
 type Row = Record<string, unknown>;
 
-export const FIX_ROUND_ECONOMICS = "fix-round-economics/v1";
+export const FIX_ROUND_ECONOMICS = "fix-round-economics/v2";
 
-/** Pseudo-observations of the lane-wide hazard each round index starts from (the dispatch-value pooled-prior weight). */
+/** Pseudo-observations of the lane-wide hazard each stall depth starts from (the dispatch-value pooled-prior weight). */
 export const ECONOMICS_PRIOR_WEIGHT = 2;
 
-export interface HazardCell { k: number; merged: number; failed: number }
+/** At stall depth `stall`: rounds that were the PR's last before it merged, and rounds that were not. */
+export interface HazardCell { stall: number; merged: number; failed: number }
 
 export interface RoundEconomics {
   learner: typeof FIX_ROUND_ECONOMICS;
-  /** The round being decided: completed fix rounds on this PR plus one. */
+  /** The round being decided: completed fix rounds on this PR plus one. Recorded, never read by the decision. */
   nextRound: number;
+  /** Rounds in a row this PR has already spent on its current red. */
+  stallDepth: number;
   /** Posterior mean that the next round is this PR's last before it merges. */
   pNext: number;
-  /** The hazard cell the estimate read for `nextRound`, and the pooled lane hazard it was shrunk toward. */
+  /** The hazard cell the estimate read for `stallDepth`, and the pooled lane hazard it was shrunk toward. */
   cell: HazardCell;
   laneHazard: number;
   roundCostMs: number;
   buildCostMs: number;
   buildMergeRate: number;
+  /** Mean fix rounds a merged PR took, counting merged PRs that took none. */
+  roundsPerMergedPr: number;
+  freshFixMs: number;
   expectedFixMs: number;
   expectedRestructureMs: number;
   decision: "continue" | "restructure";
@@ -45,6 +57,7 @@ export interface RoundEconomics {
 
 const num = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 const text = (value: unknown): string | undefined => typeof value === "string" && value.length > 0 ? value : undefined;
+const sameRed = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((v, i) => v === b[i]);
 
 /** The median of a non-empty list; undefined for an empty one. */
 export function median(values: readonly number[]): number | undefined {
@@ -54,47 +67,76 @@ export function median(values: readonly number[]): number | undefined {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
-/**
- * The fix-round hazard table: for each round index k, how many PRs that reached round k merged with no round k+1
- * (`merged`), and how many went on to round k+1 or closed unmerged (`failed`). An open PR's last round is censored:
- * it is neither, since its outcome is not known yet. Rounds are counted from `fix.done` rows by PR number.
- */
-export function fixRoundHazard(rows: readonly Row[]): HazardCell[] {
-  const rounds = new Map<number, Set<string>>();
-  const terminal = new Map<number, string>();
-  for (const row of rows) {
-    const pr = rowPrNumber(row);
-    if (pr === undefined) continue;
-    if (row.step === "fix.done") {
-      const id = text(row.round_id) ?? `${text(row.ts) ?? ""}:${String(row.strike ?? "")}`;
-      const set = rounds.get(pr) ?? new Set<string>();
-      set.add(id);
-      rounds.set(pr, set);
-    } else if (row.step === PR_TERMINAL_STEP && (row.state === "merged" || row.state === "closed")) {
-      terminal.set(pr, row.state);
-    }
-  }
-  const cells = new Map<number, HazardCell>();
-  const cell = (k: number) => cells.get(k) ?? cells.set(k, { k, merged: 0, failed: 0 }).get(k)!;
-  for (const [pr, ids] of rounds) {
-    const n = ids.size;
-    const state = terminal.get(pr);
-    for (let k = 1; k < n; k += 1) cell(k).failed += 1;
-    if (state === "merged") cell(n).merged += 1;
-    else if (state === "closed") cell(n).failed += 1;
-  }
-  return [...cells.values()].sort((a, b) => a.k - b.k);
+/** Stall depth of each round in order: 0 when its red differs from the round before, else that round's depth plus 1. */
+export function stallDepths(reds: readonly (readonly string[])[]): number[] {
+  const depths: number[] = [];
+  reds.forEach((red, i) => depths.push(i > 0 && sameRed(red, reds[i - 1]!) ? depths[i - 1]! + 1 : 0));
+  return depths;
 }
 
-/** Posterior mean hazard at round k: the cell's own counts over the pooled lane hazard at ECONOMICS_PRIOR_WEIGHT. */
-export function hazardAt(cells: readonly HazardCell[], k: number): { p: number; cell: HazardCell; lane: number } {
+/** The stall depth of the round about to run: completed rounds in a row, newest first, dispatched against `currentRed`. */
+export function currentStallDepth(rounds: readonly { redBefore: readonly string[]; completed: boolean }[], currentRed: readonly string[]): number {
+  const red = [...new Set(currentRed)].sort();
+  let depth = 0;
+  for (let i = rounds.length - 1; i >= 0 && rounds[i]!.completed && sameRed(rounds[i]!.redBefore, red); i -= 1) depth += 1;
+  return depth;
+}
+
+/** Each PR's fix rounds in dispatch order (their red sets) and its terminal state, from `fix.dispatch` and `pr.terminal`. */
+function prRounds(rows: readonly Row[]): Map<number, { reds: string[][]; state?: string }> {
+  const prs = new Map<number, { reds: string[][]; ids: Set<string>; state?: string }>();
+  for (const [index, row] of rows.entries()) {
+    const pr = rowPrNumber(row);
+    if (pr === undefined) continue;
+    const entry = prs.get(pr) ?? prs.set(pr, { reds: [], ids: new Set() }).get(pr)!;
+    // A proof-amendment dispatch row is an idempotency identity, not a worker round (W1-T5032).
+    if (row.step === "fix.dispatch" && row.kind !== "proof_amendment") {
+      const id = text(row.round_id) ?? `legacy:${index}`;
+      if (entry.ids.has(id)) continue;
+      entry.ids.add(id);
+      entry.reds.push(redSet(row));
+    } else if (row.step === PR_TERMINAL_STEP && (row.state === "merged" || row.state === "closed")) {
+      entry.state = row.state;
+    }
+  }
+  return prs;
+}
+
+/**
+ * The fix-round hazard table by stall depth: for each depth, how many rounds at that depth were the PR's last before
+ * it merged (`merged`), and how many were followed by another round or by the PR closing unmerged (`failed`). An open
+ * PR's last round is censored: its outcome is not known yet.
+ */
+export function fixRoundHazard(rows: readonly Row[]): HazardCell[] {
+  const cells = new Map<number, HazardCell>();
+  const cell = (stall: number) => cells.get(stall) ?? cells.set(stall, { stall, merged: 0, failed: 0 }).get(stall)!;
+  for (const { reds, state } of prRounds(rows).values()) {
+    const depths = stallDepths(reds);
+    depths.forEach((stall, i) => {
+      if (i < depths.length - 1) cell(stall).failed += 1;
+      else if (state === "merged") cell(stall).merged += 1;
+      else if (state === "closed") cell(stall).failed += 1;
+    });
+  }
+  return [...cells.values()].sort((a, b) => a.stall - b.stall);
+}
+
+/** Posterior mean hazard at a stall depth: the cell's own counts over the pooled lane hazard at ECONOMICS_PRIOR_WEIGHT. */
+export function hazardAt(cells: readonly HazardCell[], stall: number): { p: number; cell: HazardCell; lane: number } {
   const merged = cells.reduce((sum, c) => sum + c.merged, 0);
   const total = cells.reduce((sum, c) => sum + c.merged + c.failed, 0);
   const lane = total > 0 ? merged / total : 0.5;
-  // Past the deepest observed round, the deepest cell stands in: its PRs are the nearest evidence.
-  const own = cells.find(c => c.k === k) ?? (cells.length > 0 && k > cells.at(-1)!.k ? { ...cells.at(-1)!, k } : { k, merged: 0, failed: 0 });
+  // Past the deepest observed stall, the deepest cell stands in: its PRs are the nearest evidence.
+  const own = cells.find(c => c.stall === stall)
+    ?? (cells.length > 0 && stall > cells.at(-1)!.stall ? { ...cells.at(-1)!, stall } : { stall, merged: 0, failed: 0 });
   const p = (ECONOMICS_PRIOR_WEIGHT * lane + own.merged) / (ECONOMICS_PRIOR_WEIGHT + own.merged + own.failed);
   return { p, cell: own, lane };
+}
+
+/** Mean fix rounds per merged PR, a merged PR with no fix round counting 0; undefined when no PR merged. */
+export function roundsPerMergedPr(rows: readonly Row[]): number | undefined {
+  const merged = [...prRounds(rows).values()].filter(pr => pr.state === "merged");
+  return merged.length > 0 ? merged.reduce((sum, pr) => sum + pr.reds.length, 0) / merged.length : undefined;
 }
 
 /** The medians of worker time per fix round, per review, and per build run, and the share of build runs that merged. */
@@ -118,34 +160,41 @@ export function laneCosts(rows: readonly Row[]): { roundMs?: number; reviewMs?: 
 }
 
 /**
- * The economics of PR `prNumber`'s next fix round over `rows`. Undefined when the ledger holds no fix round, no
- * build run or no round duration at all: then nothing is measured and the caller records nothing.
+ * The economics of a PR's next fix round over the lane's `rows`, given its completed rounds and its stall depth.
+ * Undefined when the ledger holds no fix round, no build run, no round duration or no merged build: then nothing is
+ * measured and the caller records nothing.
  */
-export function fixRoundEconomics(rows: readonly Row[], completedRounds: number): RoundEconomics | undefined {
+export function fixRoundEconomics(rows: readonly Row[], pr: { completedRounds: number; stallDepth: number }): RoundEconomics | undefined {
   const cells = fixRoundHazard(rows);
   const costs = laneCosts(rows);
   if (cells.length === 0 || costs.roundMs === undefined || costs.buildMs === undefined || !costs.buildMergeRate) return undefined;
   const substitutions: string[] = [];
   const reviewMs = costs.reviewMs ?? 0;
   if (costs.reviewMs === undefined) substitutions.push("review-duration-unmeasured:0");
-  const nextRound = completedRounds + 1;
-  const { p, cell, lane } = hazardAt(cells, nextRound);
-  if (cell.merged + cell.failed === 0) substitutions.push(`round-${nextRound}-unobserved:lane-hazard`);
+  const { p, cell, lane } = hazardAt(cells, pr.stallDepth);
+  if (cell.merged + cell.failed === 0) substitutions.push(`stall-${pr.stallDepth}-unobserved:lane-hazard`);
+  const measuredRounds = roundsPerMergedPr(rows);
+  // No merged PR in the window: a fresh PR is priced at the lane hazard's expected rounds.
+  const rounds = measuredRounds ?? 1 / lane;
+  if (measuredRounds === undefined) substitutions.push("rounds-per-merged-pr-unmeasured:1/lane-hazard");
   const roundCostMs = costs.roundMs + reviewMs;
   const buildCostMs = costs.buildMs + reviewMs;
+  const freshFixMs = rounds * roundCostMs;
   const expectedFixMs = roundCostMs / p;
-  const expectedRestructureMs = buildCostMs / costs.buildMergeRate;
-  return { learner: FIX_ROUND_ECONOMICS, nextRound, pNext: p, cell, laneHazard: lane, roundCostMs, buildCostMs,
-    buildMergeRate: costs.buildMergeRate, expectedFixMs, expectedRestructureMs,
+  const expectedRestructureMs = buildCostMs / costs.buildMergeRate + freshFixMs;
+  return { learner: FIX_ROUND_ECONOMICS, nextRound: pr.completedRounds + 1, stallDepth: pr.stallDepth, pNext: p, cell,
+    laneHazard: lane, roundCostMs, buildCostMs, buildMergeRate: costs.buildMergeRate, roundsPerMergedPr: rounds, freshFixMs,
+    expectedFixMs, expectedRestructureMs,
     decision: expectedFixMs <= expectedRestructureMs ? "continue" : "restructure", substitutions };
 }
 
 /** The `fix.round_economics` shadow row's fields, beside the verdict the judge actually returned. */
 export function roundEconomicsFields(economics: RoundEconomics, judged: string): Record<string, unknown> {
   return {
-    learner: economics.learner, shadow: true, next_round: economics.nextRound, p_next: economics.pNext,
-    hazard_cell: economics.cell, lane_hazard: economics.laneHazard, round_cost_ms: economics.roundCostMs,
-    build_cost_ms: economics.buildCostMs, build_merge_rate: economics.buildMergeRate,
+    learner: economics.learner, shadow: true, next_round: economics.nextRound, stall_depth: economics.stallDepth,
+    p_next: economics.pNext, hazard_cell: economics.cell, lane_hazard: economics.laneHazard,
+    round_cost_ms: economics.roundCostMs, build_cost_ms: economics.buildCostMs, build_merge_rate: economics.buildMergeRate,
+    rounds_per_merged_pr: economics.roundsPerMergedPr, fresh_fix_ms: economics.freshFixMs,
     expected_fix_ms: economics.expectedFixMs, expected_restructure_ms: economics.expectedRestructureMs,
     decision: economics.decision, judged_verdict: judged,
     // The judge stops a round only by escalating; any other verdict runs it.

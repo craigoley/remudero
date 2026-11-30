@@ -297,7 +297,8 @@ function offHostPassEvidenceOf(facts: {
   });
 }
 const stringValue = (value: unknown): string | undefined => typeof value === "string" ? value : undefined;
-const redSet = (row: Record<string, unknown>): string[] => row.mode === "merge-conflict" && Array.isArray(row.conflicted_files)
+/** The red a fix round was dispatched against: its conflicted files, or its failing checks and unmet claims. */
+export const redSet = (row: Record<string, unknown>): string[] => row.mode === "merge-conflict" && Array.isArray(row.conflicted_files)
   ? sorted(row.conflicted_files.filter((p): p is string => typeof p === "string").map(p => `conflict:${p}`))
   : sorted([
   ...(Array.isArray(row.ci_failures) ? row.ci_failures.flatMap((f: unknown) => {
