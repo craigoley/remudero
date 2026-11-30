@@ -25,16 +25,52 @@
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { systemClock, type Clock } from "./clock.js";
+import type { Config } from "./config.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { JUDGE_REPLAY_DECISION_ROLE_PREFIX } from "./judge-replay-batch.js";
-import { TYPED_ANSWER_OUTCOME_MAP } from "./judge-replay-settled-corpus.js";
+import { growCapturedRiskCorpus, hasCapturedRiskInputs, TYPED_ANSWER_OUTCOME_MAP } from "./judge-replay-settled-corpus.js";
+import { appendLedger } from "./ledger.js";
+import { ledgerPathFor } from "./ledger-path.js";
+import { readLedgerUnionRawLinesAsync } from "./ledger-union.js";
 import { JUDGE_SHADOW_COMPARED_KEY } from "./risk-judge.js";
 import { appendPanelLedger, bearerTokenId, isRecord, jsonAction, sendJson } from "./panel-actions.js";
 import type { Route } from "./service.js";
 import { decisionAnsweredTypedAnswers, scoreTypedAnswers, type TypedAnswer, type TypedAnswerRow, type TypedAnswerScores } from "./typed-answer-scores.js";
 import { isVerdictOutcomeKind, VERDICT_OUTCOME_KINDS, VERDICT_OUTCOME_STEP, type VerdictOutcomeKind } from "./verdict-calibration.js";
+
+/** Risk replay is advisory and retains only a scrubbed private prompt and aggregate telemetry. */
+export async function growPrivateRiskReplayAtMeasurement(config: Config, clock: Clock, repoRoot: string): Promise<void> {
+  const ledgerPath = ledgerPathFor(config);
+  const location = { stateDir: dirname(ledgerPath), repoRoot };
+  const record = (fields: Record<string, unknown>) => appendLedger(ledgerPath, {
+    run_id: "JUDGE-REPLAY-CORPUS-" + clock.now(),
+    task_id: "JUDGE-REPLAY", lane: "measurement-cadence", step: "judge_replay.corpus_grown", ...fields,
+  });
+  let summary: Record<string, unknown>;
+  try {
+    if (!hasCapturedRiskInputs(location)) return;
+    const read = await readLedgerUnionRawLinesAsync(location.stateDir, {
+      refuseIncomplete: true,
+      keep: line => line.includes('"shadow_judge.paired"') || line.includes('"' + VERDICT_OUTCOME_STEP + '"'),
+    });
+    if (!read.ok) { record({ status: "refused", reason: "ledger-unavailable" }); return; }
+    const evidence = emptyJudgeVerdictFold();
+    for (const line of read.rawLines) {
+      const row = JSON.parse(line) as Record<string, unknown>;
+      if (row.step === VERDICT_OUTCOME_STEP || (row.step === "shadow_judge.paired" && row.surface === "risk")) {
+        foldJudgeVerdictRow(evidence, row);
+      }
+    }
+    const grown = growCapturedRiskCorpus(location, evidence);
+    summary = { status: "measured", added: grown.added, replaced: grown.replaced, skipped: grown.skipped, cases: grown.cases.length };
+  } catch {
+    // The private path, input and filesystem error never become part of a public report.
+    summary = { status: "refused", reason: "private-corpus-unavailable" };
+  }
+  record(summary);
+}
 
 export const JUDGE_CALIBRATION_VERSION = "judge-calibration-v1" as const;
 
