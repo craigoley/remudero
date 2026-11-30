@@ -238,7 +238,7 @@ import { StringDecoder } from "node:string_decoder";
 import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync } from "node:fs/promises";
 import { BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason, baseReproductionFiles, decideBaseReproduction, probeCacheFromLedger, probeCacheKey, type BaseProbeFile, type BaseProbeResult } from "./lib/base-reproduction.js";
 import { assessRefreshClearance, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger, type ImportClosureRead } from "./lib/base-reproduction.js";
-import { assembleAdaptiveQueueFlow, createFixRoundUnionReader, readMemoryHeadroomFraction, type FixRoundReader } from "./lib/adaptive-wip.js";
+import { assembleAdaptiveQueueFlow, createFixRoundUnionReader, readDaemonHeadroomFraction, type FixRoundReader } from "./lib/adaptive-wip.js";
 import { RUN_AGENT_WAIT_HEAP_STEP, type AgentWaitHeap } from "./lib/agent-wait-heap.js";
 import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome } from "./lib/fix-outcome.js";
 import { fixRoundBaseHead } from "./lib/fix-round-base.js";
@@ -388,7 +388,7 @@ export {
 };
 export type { ArmDeps, ArmOutcome, ArmAttemptResult, DirectMergePreflightEvidence, DisarmOutcome, ArmLane };
 import { resolveProviderRoutingPolicy } from "./lib/provider-routing-policy.js";
-import { selectRuntimeReviewWidth } from "./lib/review-capacity.js";
+import { readDaemonCgroupMemory, selectRuntimeReviewWidth } from "./lib/review-capacity.js";
 import { createBoardSnapshotCache, readOpenBoardSnapshot, type BoardSnapshotCache } from "./lib/board-snapshot-cache.js";
 import { createChangedFilesCache, type ChangedFilesCache } from "./lib/changed-files-cache.js";
 import { isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic } from "./lib/fs-race-safe.js";
@@ -26507,7 +26507,9 @@ function queueGovernorGateFor(
     const flow = deriveQueueGovernorTrailingFlow(lines, nowMs, policy);
     const adaptive = assembleAdaptiveQueueFlow({
       lines, ownedPrNumbers, nowMs, baseLimit: policy.wipLimit,
-      trailingMergedCount: flow.trailingMergedCount, readHeadroom: () => readMemoryHeadroomFraction(),
+      trailingMergedCount: flow.trailingMergedCount,
+      // W1-T15395: the daemon cgroup's memory.high headroom; host MemAvailable only when the cgroup is unbounded or unread.
+      readHeadroom: () => readDaemonHeadroomFraction(() => readDaemonCgroupMemory()),
     });
     const result = checkQueueGovernor(owned, policy, {
       pressure: readQueuePressure(policy.memoryFloorMib, ledgerPath),
@@ -26526,6 +26528,8 @@ function queueGovernorGateFor(
       pressure_reason: result.pressure?.reason, pressure_binding: result.pressure?.binding, pressure_tier: result.pressure?.tier,
       pressure_host_available_mib: result.pressure?.hostAvailableMib,
       ...reclaimLedgerFields(result.pressure?.reclaim),
+      headroom_fraction: adaptive.headroomFraction ?? null, headroom_source: adaptive.headroomSource ?? null,
+      ...(adaptive.headroomFallback !== undefined ? { headroom_fallback: adaptive.headroomFallback } : {}),
       tier: result.tier, deferred: result.deferred });
     if (!result.deferred) {
       admission = result;
@@ -26534,6 +26538,8 @@ function queueGovernorGateFor(
           run_id: runId, task_id: "GOVERNOR", step: "dispatch_admitted_adaptive_wip",
           observed_open_count: owned, base_wip_limit: policy.wipLimit, wip_limit: result.wipLimit,
           stuck_owned_count: result.stuckOwnedCount ?? 0, headroom_fraction: result.headroomFraction ?? null,
+          headroom_source: adaptive.headroomSource ?? null,
+          ...(adaptive.headroomFallback !== undefined ? { headroom_fallback: adaptive.headroomFallback } : {}),
           headroom_unread: adaptive.headroomUnread, headroom_error: adaptive.headroomError ?? null, trailing_merged_count: flow.trailingMergedCount,
           trailing_opened_count: flow.trailingOpenedCount, tier: result.tier,
         });
