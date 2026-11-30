@@ -7,10 +7,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { appendLedger } from "#src/lib/ledger.js";
-import { reviewDecisionDigest } from "#src/lib/review.js";
-import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
 import { REVIEW_VERDICT_SETTLED_STEP, semanticSample, settleSemanticSamples } from "#src/lib/review-verdict-settle.js";
-import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
 import { WorkerSpawnRetiredError, type WorkerResult } from "#src/lib/worker.js";
 import { runReview } from "#test/helpers/run-task-test.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -42,13 +39,7 @@ async function review(t: TestContext, samples: Sample[], requireSemanticReview =
   const task = { id: "W1-T1", files: ["src/marker.ts"], acceptance, risk: "low" as const, budget_usd: 0.5 };
   const diff = "diff --git a/src/marker.ts b/src/marker.ts\n--- /dev/null\n+++ b/src/marker.ts\n@@ -0,0 +1,3 @@\n" +
     "+export const ONE = 1;\n+export const TWO = 2;\n+export const THREE = 3;\n";
-  let report = "";
-  for (let n = 0; n < 1000; n++) {
-    const candidate = `the markers are present (${n})`;
-    const digest = reviewDecisionDigest({ headSha, diff, report: candidate, body: candidate, acceptance, declaredFiles: task.files });
-    if (!shadowJudgeSampled(`review:${prUrl}:${headSha}:${requiredSemanticDecisionDigest(digest, true)}`)) { report = candidate; break; }
-  }
-  assert.ok(report, "a real sampled-key control excludes the independent shadow call");
+  const report = "the markers are present";
   const ledgerPath = join(repo.dir, ".git", "ledger.ndjson");
   const shim = ghShim([{ when: "pulls/21047", stdout: JSON.stringify({ number: 21047, state: "open", body: report,
     head: { ref: "fixture", sha: headSha }, html_url: prUrl }) }, { when: "pr diff", stdout: diff },
@@ -61,6 +52,8 @@ async function review(t: TestContext, samples: Sample[], requireSemanticReview =
     process.env.PATH = `${shim.dir}:${previousPath ?? ""}`;
     const verdict = await runReview({ owner: "acme", repo: "remudero", prUrl, task, report,
       settingsFile: join(repo.dir, "settings.json"), config: { root: repo.dir, claudeBin: "/unused" } as never,
+      // Known-answer samples exercise verdict settling without dispatching an independent shadow judge.
+      calibrationCase: true,
       requireSemanticReview, headCheckoutDir: repo.dir, ledgerPath, runId: "review-flip",
       log: (step, fields = {}) => { rows.push({ step, fields }); appendLedger(ledgerPath, { run_id: "review-flip", task_id: task.id, step, ...fields }); },
       say: () => {}, account: result => result,
