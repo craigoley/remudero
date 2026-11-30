@@ -1901,13 +1901,15 @@ async function commitPartialScopeRepair(
       // augmented only with refused scope edits. The latter preserves left-out scope repairs, while
       // excluding unrelated worker edits that could otherwise make a passing candidate look broken.
       let typecheck: PartialRepairTypecheck | undefined;
+      // An unwritable scope-only tree loses one comparison, never the check against the harness candidate.
+      let scopedWorkerTree: string | undefined;
       try {
-        const scopedWorkerTree = await workerEditTree(worktree, scratch, candidateTree, scopePaths);
-        if (candidateTree !== tree || scopedWorkerTree !== tree) {
-          typecheck = await typecheckPartialRepair(worktree, tree, typecheckPorts, candidateTree, scopedWorkerTree);
-        }
+        scopedWorkerTree = await workerEditTree(worktree, scratch, candidateTree, scopePaths);
       } catch (error) {
-        typecheck = { outcome: "skipped", reason: `the worker's whole edit could not be written as a tree: ${String(error)}` };
+        typecheck = { outcome: "skipped", reason: `the refused scope edits could not be written as a tree: ${String(error)}` };
+      }
+      if (candidateTree !== tree || (scopedWorkerTree !== undefined && scopedWorkerTree !== tree)) {
+        typecheck = await typecheckPartialRepair(worktree, tree, typecheckPorts, candidateTree, scopedWorkerTree);
       }
       const blockedPaths = [...new Set([...blocked, ...scopePaths])].sort();
       if (typecheck?.outcome === "fails") return { blocked: blockedPaths, typecheck };
