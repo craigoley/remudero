@@ -96,8 +96,9 @@ export interface LaneTargetInputs {
   cpuCount: number;
   /** What the CPU arm has learned (W1-T11129); absent or unlearned keeps the cap at {@link cpuCount}. */
   cpu?: LaneCpuReading;
-  /** The lane pool's size (the fixed `sweep.dispatchLanes`). Present: the target never grows past it, so a later
-   *  shed (pressure is the previous target less one) bites at once instead of first walking down from above the pool. */
+  /** The lane pool's size in shadow mode (`sweep.dispatchLanes`, the width shadow dispatches at). Present: the target
+   *  never grows past it. Enforce passes none (W1-T15381): the pool follows the target, and a shed bites at once because
+   *  pressure is taken from the lanes in flight, never only from the previous target. */
   maxLanes?: number;
 }
 
@@ -180,7 +181,9 @@ export function laneTarget(inputs: LaneTargetInputs): LaneTarget {
     const rising = memory.highEvents !== undefined && highEvents !== undefined && memory.highEvents > highEvents;
     pressed = memory.containerPressed || rising;
     if (memory.highEvents !== undefined) highEvents = memory.highEvents;
-    if (pressed) bounds.push([(prior ?? inFlight) - 1, "pressure"]);
+    // W1-T15381: a shed is one lane under the lower of the previous target and the lanes in flight, so a target that
+    // climbed past the running lanes on quiet readings admits nothing on the first pressed one.
+    if (pressed) bounds.push([Math.min(prior ?? inFlight, inFlight) - 1, "pressure"]);
     if (memory.containerBaseMib !== null && memory.containerOnsetMib !== null) {
       projectionBase = memory.containerBaseMib;
       onsetMib = memory.containerOnsetMib;
@@ -309,14 +312,15 @@ export function laneCpuReading(state: LaneCpuLearnerState, laneClass: string): L
   return { baselineCpus: median(state.idle), perLaneCpus: median(state.perClass[laneClass] ?? []) };
 }
 
-/** The `dispatch.lane_target` row: the target beside the fixed number it would replace. */
+/** The `dispatch.lane_target` row: the target, and in shadow the fixed `sweep.dispatchLanes` width it would replace.
+ *  An enforcing row names no fixed number (W1-T15381): none bounds it. */
 export function laneTargetPayload(
-  result: LaneTarget, context: { mode: LaneGovernorMode; fixed: number; inFlight: number },
+  result: LaneTarget, context: { mode: LaneGovernorMode; fixed?: number; inFlight: number },
 ): Record<string, unknown> {
   return {
     mode: context.mode,
     target: result.target,
-    fixed: context.fixed,
+    ...(context.fixed !== undefined ? { fixed: context.fixed } : {}),
     binding: result.binding,
     projection_mib: result.projectionMib === null ? null : Math.round(result.projectionMib),
     onset_mib: result.onsetMib === null ? null : Math.round(result.onsetMib),

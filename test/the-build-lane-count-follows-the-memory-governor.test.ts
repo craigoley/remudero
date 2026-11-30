@@ -232,7 +232,7 @@ test("W1-T9097: an unreadable reading holds the target and an unreadable mode ne
   await drainMicrotasks();
   assert.deepEqual(u.started, ["A"], "one lane: the unread reading holds the floor");
   assert.deepEqual(laneTargetRows(u.steps)[0], {
-    mode: "enforce", target: 1, fixed: 2, binding: "unread", projection_mib: null, onset_mib: null, in_flight: 0, pressed: false,
+    mode: "enforce", target: 1, binding: "unread", projection_mib: null, onset_mib: null, in_flight: 0, pressed: false,
     host_base_available_mib: null, host_reserve_mib: null, per_lane_mib: null, per_lane_typical_mib: null,
     unread: "EACCES: memory.current",
   });

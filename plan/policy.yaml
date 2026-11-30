@@ -577,6 +577,13 @@ sweep:
   # IT RULES ON NOTHING. The sweep reports whether the condition reads met; taking the third lane
   # is an operator ruling with its own evidence (the 2026-09-02 memory ceiling bears on it too),
   # and W1-T2708 deliberately did not reopen it.
+  #
+  # W1-T15381 — THIS ROW IS NOW THE SHADOW-MODE WIDTH ONLY (W1-T9097 design step 4). With
+  # `sweep.laneGovernor.mode: enforce` the daemon's build lane pool is as wide as the CPU count and
+  # the lane target (memory, WIP, CPU) decides how many lanes new admissions fill; this value bounds
+  # nothing there. Under `shadow` it is the width dispatch runs at, exactly as before, and
+  # `rmd drain`, which has no lane governor, still runs at it. The row stays because policy load
+  # requires the field.
   dispatchLanes:
     value: 3
     origin: "lifted:src/lib/sweep.ts:359 (DEFAULT_SWEEP_POLICY.dispatchLanes)"

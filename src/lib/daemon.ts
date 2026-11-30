@@ -5179,8 +5179,9 @@ export async function runDaemon(
   let idleLaneDispatchable = 0;
   let idleLaneBusyLanes = 0;
   let idleLaneFreshnessDrain = false;
-  // W1-T8235: the lanes this daemon fills — the figure the refill path sizes its pool by.
-  const idleLaneCapacity = Math.max(1, opts.laneCount ?? 1);
+  // W1-T8235: the lanes this daemon fills — the figure the refill path sizes its pool by. W1-T15381: re-set to the lane
+  // pool's width once the lane governor's mode is read (below), before any lane is sampled.
+  let idleLaneCapacity = Math.max(1, opts.laneCount ?? 1);
   let livenessPulse: ReturnType<typeof startLivenessPulse> | undefined;
   // W1-T14608: the no-start watch. Unwired, it does not exist: no ledger read, no predicate, no row.
   const noStart = deps.onNoTaskStarted === undefined ? undefined : {
@@ -5832,6 +5833,13 @@ export async function runDaemon(
     // An unreadable mode never enforces: the governor stays in shadow and the row names why.
     log(LANE_TARGET_STEP, { mode: "shadow", mode_unread: error instanceof Error ? error.message : String(error) });
   }
+  // W1-T15381 (W1-T9097 design step 4): under enforce the build lane pool follows the governor, not the fixed
+  // sweep.dispatchLanes. The pool is as wide as the CPU count (floored at the two lanes the governor needs to exist at
+  // all), and the target (memory, WIP and CPU) decides how many of those lanes new admissions may fill. Shadow keeps
+  // dispatchLanes' width exactly as before. Every site that sizes a refill, a grow, a forced dispatch or the idle-lane
+  // account reads this, never laneCount.
+  const poolLanes = laneGovernorPorts && laneGovernorMode === "enforce" ? Math.max(2, laneGovernorPorts.cpuCount()) : laneCount;
+  idleLaneCapacity = poolLanes;
   let laneTargetReading: { atMs: number; result: LaneTarget } | undefined;
   // W1-T11129: the CPU arm learns from the container's cgroup cpu.stat, crediting each interval to the lanes that ran
   // THROUGH it: each dispatch lane is an implement build (by task id), each review (in process or a run child) a review.
@@ -5877,10 +5885,11 @@ export async function runDaemon(
       }
       const cpuReading = sampleLaneCpu(nowMs)!;
       const result = laneTarget({
-        previous: laneTargetReading?.result.next, inFlight, memory, wipBound, cpuCount: laneGovernorPorts.cpuCount(), cpu: cpuReading.cpu, maxLanes: laneCount,
+        previous: laneTargetReading?.result.next, inFlight, memory, wipBound, cpuCount: laneGovernorPorts.cpuCount(), cpu: cpuReading.cpu,
+        ...(laneGovernorMode === "enforce" ? {} : { maxLanes: laneCount }),
       });
       laneTargetReading = { atMs: nowMs, result };
-      log(LANE_TARGET_STEP, laneTargetPayload(result, { mode: laneGovernorMode, fixed: laneCount, inFlight }));
+      log(LANE_TARGET_STEP, laneTargetPayload(result, { mode: laneGovernorMode, ...(laneGovernorMode === "enforce" ? {} : { fixed: laneCount }), inFlight }));
     }
     return laneGovernorMode === "enforce" ? laneTargetReading.result.target : Infinity;
   };
@@ -7295,8 +7304,8 @@ export async function runDaemon(
       if (sinceLastStartMs < 2 * pollIntervalMs) return undefined;
       const bound = (noStart.bound ??= noStartBound(noStartRows(ledgerReader?.() ?? []), pollIntervalMs));
       if (sinceLastStartMs < bound.boundMs) return undefined;
-      const wipBudget = laneCount <= 1 ? laneCount
-        : laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount: deps.openPrCount?.(), queueAdmission: prev.admission });
+      const wipBudget = poolLanes <= 1 ? poolLanes
+        : laneDispatchBudget({ laneCount: poolLanes, wipLimit: opts.wipLimit, openPrCount: deps.openPrCount?.(), queueAdmission: prev.admission });
       const freeLanes = Math.min(wipBudget, enforcedLaneTarget(prev.inFlight, prev.admission?.wipLimit)) - prev.inFlight;
       const dispatchable = freeLanes >= 1 ? noStartDispatchable(prev) : 0;
       noStart.ticks = dispatchable >= 1 ? noStart.ticks + 1 : 0;
@@ -9407,8 +9416,8 @@ export async function runDaemon(
         // W1-T14576: the job takes a FREE lane under the same limit core's own dispatch uses, never only an empty daemon.
         const inFlight = unsettledChildCount();
         const laneTarget = enforcedLaneTarget(inFlight, tickQueueAdmission?.wipLimit);
-        const wipBudget = laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount: deps.openPrCount?.(), queueAdmission: tickQueueAdmission });
-        const sharedLanes = Math.min(laneCount, wipBudget, laneTarget);
+        const wipBudget = laneDispatchBudget({ laneCount: poolLanes, wipLimit: opts.wipLimit, openPrCount: deps.openPrCount?.(), queueAdmission: tickQueueAdmission });
+        const sharedLanes = Math.min(poolLanes, wipBudget, laneTarget);
         const lanePayload = { lane_target: Number.isFinite(laneTarget) ? laneTarget : null, wip_budget: wipBudget };
         // W1-T14600: every deferral counts toward the stall bound from the job's first deferral in this process, whether
         // or not its (throttled) row is written; past the bound the operator is paged once for the episode.
@@ -9674,20 +9683,20 @@ export async function runDaemon(
     expeditedPicks.clear();
     const tickMerged = isMerged;
     if (forcedNext) {
-      dispatchSet = hasChildTask(forcedNext.id) || occupiedTasks.length >= laneCount ? [] : [forcedNext];
+      dispatchSet = hasChildTask(forcedNext.id) || occupiedTasks.length >= poolLanes ? [] : [forcedNext];
       tickEligible = [...dispatchSet];
     } else {
-      const wipBudget = laneCount <= 1
-        ? laneCount
-        : laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit,
+      const wipBudget = poolLanes <= 1
+        ? poolLanes
+        : laneDispatchBudget({ laneCount: poolLanes, wipLimit: opts.wipLimit,
           openPrCount: tickTiming.probe("openPrCount", () => deps.openPrCount?.()), queueAdmission: tickQueueAdmission });
       const tickLaneTarget = enforcedLaneTarget(occupiedTasks.length, tickQueueAdmission?.wipLimit);
       // W1-T14600: a lane held for a capacity-deferred target job is one core does not fill this tick.
       // W1-T15171: an expedite tick passed the WIP hold for one free lane, whatever the WIP budget reads.
       const budget = tickExpedite
-        ? Math.min(1, Math.max(0, Math.min(laneCount, tickLaneTarget) - occupiedTasks.length - targetJobReserve()))
+        ? Math.min(1, Math.max(0, Math.min(poolLanes, tickLaneTarget) - occupiedTasks.length - targetJobReserve()))
         : Math.max(0, Math.min(wipBudget, tickLaneTarget) - occupiedTasks.length - targetJobReserve());
-      if (laneCount >= 2 && budget <= 0) {
+      if (poolLanes >= 2 && budget <= 0) {
         // Mirrors `runDrainLanes`' own WIP-deferred row: runnable work may exist, held back by the governor
         // rather than absent, which is distinct from an ordinary idle tick. Never reached at one lane.
         // W1-T9097: a zero the enforced lane target produced (the WIP budget had room) is named as the target's.
@@ -10354,12 +10363,12 @@ export async function runDaemon(
           let openPrCount: number | undefined;
           try { openPrCount = timing.probe("openPrCount", () => deps.openPrCount?.()); } catch (e) { boardUnreadable = true; throw e; }
           const queueAdmission = timing.probe("readQueueAdmission", () => deps.readQueueAdmission?.());
-          const budget = expediteRefill ? laneCount : laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount, queueAdmission });
+          const budget = expediteRefill ? poolLanes : laneDispatchBudget({ laneCount: poolLanes, wipLimit: opts.wipLimit, openPrCount, queueAdmission });
           const runBranchState = runBranchStateFrom(
             runBranchListing, timing.probe("readRunBranchEvidence", readRunBranchEvidence), resumableHandoffs,
             lazyClosedUnmerged(closedRows === undefined ? undefined : () => closedRows),
           );
-          const limit = budget > inFlightTasks.size ? laneCount : 0;
+          const limit = budget > inFlightTasks.size ? poolLanes : 0;
           const pass = timing.selectionInputs(snapshot.plan, snapshot.isMerged, limit, {
             ...dispatchOpts,
             ...(expediteRefill ? { expeditesOnly: true } : {}),
@@ -10527,12 +10536,12 @@ export async function runDaemon(
     // readings fitted three: a lane the pool never started was never offered again. Each in-flight tick now reads the
     // target once and offers such a lane a task through decideRefill's own choice and admitAtStart's refill checks,
     // never more lanes than that reading. It decides only through the async merged-set read (no sync read on the loop).
-    const growsOnTick = laneGovernorMode === "enforce" && laneCount >= 2 && deps.refreshMergedAsync !== undefined;
+    const growsOnTick = laneGovernorMode === "enforce" && poolLanes >= 2 && deps.refreshMergedAsync !== undefined;
     let growsDeciding = 0;
     const growIdleLanes = (): void => {
       if (!growsOnTick || inFlightTasks.size === 0) return;
       const target = enforcedLaneTarget(inFlightTasks.size, deps.readQueueAdmission?.()?.wipLimit);
-      const idle = poolControl.unstarted?.(laneCount) ?? [];
+      const idle = poolControl.unstarted?.(poolLanes) ?? [];
       const growNext = (k: number): void => {
         const lane = idle[k];
         if (lane === undefined || inFlightTasks.size + refillProposals.size + growsDeciding >= target) return;
@@ -10604,8 +10613,8 @@ export async function runDaemon(
         }
         // Concurrent proposals cannot spend the same task, overlap, max or WIP slot at handoff.
         // A throwing reader/logger is a pool fault, not a success-shaped refusal.
-        const budget = refillGovernor ? laneCount : laneDispatchBudget({
-          laneCount, wipLimit: opts.wipLimit, openPrCount: deps.openPrCount?.(), queueAdmission: deps.readQueueAdmission?.(),
+        const budget = refillGovernor ? poolLanes : laneDispatchBudget({
+          laneCount: poolLanes, wipLimit: opts.wipLimit, openPrCount: deps.openPrCount?.(), queueAdmission: deps.readQueueAdmission?.(),
         });
         const reason = refillClosed ??
           (restartDecided && (refill?.grow || !runsAsChild(task)) ? "stale code" : undefined) ??
