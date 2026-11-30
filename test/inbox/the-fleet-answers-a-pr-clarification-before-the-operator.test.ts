@@ -10,8 +10,10 @@ import {
   UNSTICK_ANSWERED_STEP,
   buildSweepEffects,
   deriveDisposition,
+  fleetAnswerAtHead,
   fleetAnswerWouldRearm,
   operatorVerdictEvidence,
+  recordFleetAnswer,
   renderClarificationQuestion,
   DEFAULT_SWEEP_POLICY,
   type OpenPrView,
@@ -29,9 +31,8 @@ import {
   type IssueGateway,
   type OpenIssue,
 } from "#src/lib/escalate.js";
-import { fleetAnswerRefusal, newTriagePass, triageEscalation, type TriageSubject } from "#src/lib/escalation-triage.js";
+import { fleetAnswerRefusal, newTriagePass, parseEscalationTriagePolicy, triageEscalation, type TriageSubject } from "#src/lib/escalation-triage.js";
 import { DECISION_RELEVANT_LEDGER_STEPS } from "#src/lib/ledger.js";
-import { buildEscalationTriageRuntime, recordFleetAnswer } from "#src/run-task.js";
 import type { Config } from "#src/lib/config.js";
 import type { Plan, Task } from "#src/lib/plan.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -75,9 +76,15 @@ function fixture(t: TestContext, judge: (e: Escalation) => Promise<EscalationJud
     } catch { return []; }
   };
   const judged: Escalation[] = [];
-  configureEscalationTriage(buildEscalationTriageRuntime({ root, config: { root } as Config, owner: "craigoley", repo: "remudero" }, {
-    readPolicy: ACT, readRows: () => rows(), seenAt: () => undefined, windowMs: () => 1,
+  // The production runtime's fleet_answer wiring (run-task.ts), built by hand: this suite imports no run-task.ts.
+  configureEscalationTriage((deps) => ({
+    mode: parseEscalationTriagePolicy(ACT()).mode, pass: newTriagePass(), asyncExecutors: true,
+    evidence: (e) => {
+      const fleetAnswer = e.headSha === undefined ? undefined : fleetAnswerAtHead(rows(), e.taskId, e.headSha);
+      return fleetAnswer === undefined ? {} : { fleetAnswerAtHead: fleetAnswer };
+    },
     judge: async (e) => { judged.push(e); return judge(e); },
+    execute: { fleet_answer: (e, taken) => recordFleetAnswer(e, taken?.constraint, deps) },
   }));
   t.after(() => { configureEscalationTriage(undefined); rmSync(root, { recursive: true, force: true }); });
   const task = { id: "W1-T15198", files: ["src/run-task.ts"], acceptance: [] } as unknown as Task;

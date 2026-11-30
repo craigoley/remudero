@@ -380,6 +380,8 @@ import {
   type IssueGateway,
   type OpenIssue,
   operatorNotifyLogins,
+  prReferentFromIssueText,
+  type EscalateDeps,
 } from "./escalate.js";
 import { triageEscalation, type EscalationTriageMode, type TriageEvidence, type TriageAction } from "./escalation-triage.js";
 import {
@@ -17218,6 +17220,23 @@ export const UNSTICK_ANSWERED_STEP = "unstick.answered";
 export function fleetAnswerAtHead(rows: readonly Record<string, unknown>[], taskId: string, headSha: string): string | undefined {
   const row = rows.findLast((r) => r.step === UNSTICK_ANSWERED_STEP && r.task_id === taskId && r.head_sha === headSha);
   return typeof row?.constraint === "string" ? row.constraint : undefined;
+}
+
+/** W1-T15393: the `fleet_answer` executor. It writes the one row the next pass reads as this task's answer; a head
+ *  the fleet already answered is refused (the rule checks it first; this read covers a second process). */
+export function recordFleetAnswer(e: Escalation, constraint: string | undefined,
+  deps: Pick<EscalateDeps<AsyncIssueGateway>, "ledgerPath" | "runId">): string {
+  const prNumber = prReferentFromIssueText(`${e.summary}\n${e.detail}`);
+  if (typeof constraint !== "string" || constraint.trim() === "") throw new Error("the fleet answer carries no constraint");
+  if (e.headSha === undefined || prNumber === undefined) throw new Error("the escalation names no pull request head");
+  if (fleetAnswerAtHead(readLedgerLines(deps.ledgerPath), e.taskId, e.headSha) !== undefined) { // ledger-read-intent: live
+    throw new Error(`the fleet already answered ${e.taskId} at ${e.headSha.slice(0, 12)}`);
+  }
+  appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: e.taskId, step: UNSTICK_ANSWERED_STEP,
+    pr_number: prNumber, head_sha: e.headSha, constraint: constraint.trim(), answered_by: "escalation-judge" });
+  return `the fleet's unstick judge answered re-dispatch-with-constraint for PR #${prNumber}: "${constraint.trim()}". ` +
+    "The next fix round carries it. To override, reply on this issue (your answer joins that round's constraint) " +
+    "or relabel it needs-human";
 }
 
 /** W1-T435 — the fix rung's OPERATOR-STEERED re-arm, producing the SAME
