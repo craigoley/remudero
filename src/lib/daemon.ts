@@ -8664,7 +8664,11 @@ export async function runDaemon(
     // The merged-state read may yield while the async ops refresh publishes a composed catalog.
     // Re-observe a pending source after that boundary, before the measured wait can expire and
     // release a public-only selection. The normal selection below then uses the composed plan.
-    if (opsPendingHold !== undefined && deps.readOpsTaskDispatch) {
+    // A zero learned bound preserves the original single-snapshot selection for this tick.
+    // With a positive bound, re-observe after the merged read because the asynchronous ops
+    // refresh can publish while that read is in flight; this must happen before expiration
+    // releases the public-only selection.
+    if (opsPendingHold !== undefined && opsPendingBound.boundMs > 0 && deps.readOpsTaskDispatch) {
       const refreshed = captureOpsDispatchPlan(publicPlanForBatch);
       planForBatch = refreshed.plan;
       opsDispatchObservation = refreshed.observation;
@@ -9834,6 +9838,9 @@ export async function runDaemon(
     dispatchSet.unshift(...occupiedTasks);
     if (dispatchSet.length === 0) {
       if (opsPendingWait) idleLaneTickHold = { reason: "source_pending" };
+      // The wait withholds only build admission. Keep the ordinary selector demand visible to
+      // review precedence even though this tick takes the idle path before worker admission.
+      if (opsPendingWait && selectionOfferedBuildCandidate) stampBuildDemand();
       noteBootFirstDispatch({ heldReason: opsPendingWait ? "source_pending" : "nothing_runnable" });
       scheduleRepositoryMaintenance(false);
       // Unlike drain.ts, where nothing runnable is a terminal stop, the daemon is persistent: new work can

@@ -64,7 +64,8 @@ interface Scenario {
   onStarvation?: () => void;
   expedite?: { after?: string };
   deps?: Partial<Pick<DaemonDeps, "sleep" | "sleepUntilSweepWake" | "acknowledgeSweepWake" | "sweep" | "sweepLight" |
-    "checkStop" | "checkQueueGovernor" | "readExpeditePastWipHistory" | "openPrCount" | "onNoTaskStarted" | "refreshMergedAsync">>;
+    "checkStop" | "checkQueueGovernor" | "readExpeditePastWipHistory" | "openPrCount" | "onNoTaskStarted" | "refreshMergedAsync" |
+    "readIdleReviewDemand">>;
 }
 
 async function dispatch(scenario: Scenario = {}) {
@@ -151,6 +152,24 @@ test("W1-T15197 criterion 2: a pending source holds fresh builds and records the
     (row.fields.hold as { reason?: string } | undefined)?.reason === "source_pending"));
 });
 
+test("W1-T15197 criterion 2: a held public candidate remains older than a later fix admission", async () => {
+  const { PRECEDENCE_WIDTH_REASON, recordBuildDemandSince, yieldingFixClaim } = await import("#src/lib/review-precedence.js");
+  try {
+    const result = await dispatch({ idleTicks: 1 });
+    assert.deepEqual(result.starts, []);
+    const claim = yieldingFixClaim("light", () => ({ admitted: true as const }), [
+      { step: "review.capacity", reason: PRECEDENCE_WIDTH_REASON },
+      { step: "sweep.disposed", pr_number: 1, blocker: "awaiting-review",
+        blocker_since: new Date(BOOT + 1).toISOString(), head_sha: "d".repeat(40) },
+    ], BOOT + 60_000, undefined, [{ prNumber: 1, headSha: "d".repeat(40), checksState: "green" }]);
+    const fixAdmission = claim?.({ prNumber: 1 });
+    assert.equal(fixAdmission?.admitted, false);
+    assert.match(fixAdmission?.reason ?? "", /build demand has waited/);
+  } finally {
+    recordBuildDemandSince(undefined);
+  }
+});
+
 test("W1-T15197 criterion 3: a source that clears before the bound gets the next tick's first lane", async () => {
   const result = await dispatch({ ops: elapsed => elapsed === 0 ? PENDING : COMPOSED });
   assert.deepEqual(result.starts, [{ id: OPS, elapsedMs: 500 }]);
@@ -185,6 +204,15 @@ test("W1-T15197 criterion 5: other holds, dispatch off, a resumable handoff and 
   const result = await dispatch({ resume: [RESUME] });
   assert.deepEqual(result.starts, [{ id: RESUME, elapsedMs: 0 }]);
   assert.deepEqual(result.waits, [waited]);
+
+  let published = false;
+  const zeroBound = await dispatch({
+    history: [],
+    ops: () => published ? COMPOSED : PENDING,
+    afterRefreshMerged: () => { published = true; },
+  });
+  assert.deepEqual(zeroBound.starts, [{ id: PUBLIC, elapsedMs: 0 }]);
+  assert.deepEqual(zeroBound.waits, []);
 });
 
 const wipHold = checkQueueGovernor(3, { ...DEFAULT_SWEEP_POLICY, wipLimit: 3 });
