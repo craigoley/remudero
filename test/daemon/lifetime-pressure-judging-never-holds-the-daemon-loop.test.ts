@@ -191,6 +191,14 @@ test("W1-T15435 a detached lifetime-pressure judge that throws still writes its 
     assert.deepEqual([...(row.tasks as string[])].sort(), ["A", "B"]);
     assert.equal(row.error, "judge refused");
   }
+  // A bounded run (`rmd daemon --max 1`) whose judge rejects only after the loop has reached its bound: the CLI exits
+  // once runDaemon returns (src/lib/flush-exit.ts), so the run returns only after the failed row is written.
+  let rejected = false;
+  const bounded = harness({ pressured: new Set(["A"]), max: 1, judge: async () => { await delay(50); rejected = true; throw new Error("judge refused late"); } });
+  assert.equal((await bounded.run).stopReason, "max_reached", "positive control: the bound ended the run");
+  assert.ok(rejected, "runDaemon returned only after the late judge settled");
+  assert.deepEqual(bounded.rows.filter((row) => row.step === "dispatch.lifetime_pressure.failed").map((row) => [row.tasks, row.error]),
+    [[["A"], "judge refused late"]], "the late failure is reported before the run returns");
 });
 
 test("W1-T15435 a bounded run waits for a detached judge that rejects after the loop returns", async () => {
