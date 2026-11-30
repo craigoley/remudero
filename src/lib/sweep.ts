@@ -29339,12 +29339,17 @@ async function runSweepPinned(
     const ciHandoff = deps.dryRun ? undefined : pendingFixCiHandoff(await readCiWaitRows(), pr);
     const settled = (pr.checksState === "green" || pr.checksState === "red") &&
       (pr.pendingRequiredChecks?.length ?? 0) === 0;
+    // A handoff coordinates CI and fix work. Other dispositions keep their own actions.
+    const handoffDisposition = disposition === "blocked-fixable" ||
+      (disposition === "wait" && derived.disposition === "wait" &&
+        (derived.blocker === "awaiting-ci" || (settled && derived.blocker === "awaiting-review"))) ||
+      (settled && (disposition === "mergeable" || isReviewLaneDisposition(disposition)));
     // A red ci-gate can conclude with checks that never registered. Let it and overdue red checks
-    // reach the normal recovery path, along with the stalled, absent, and overdue CI dispositions.
-    const recoverUnsettledCi = ciHandoff !== undefined && !settled && (disposition === "blocked-ambiguous" ||
-      (isBlockedCi(pr) && (redCheckNames(pr).includes(CI_GATE_CHECK_NAME) ||
-        (pendingAgeMinutes(pr, actNowMs) ?? policy.pendingCeilingMinutes) >= policy.pendingCeilingMinutes)));
-    if (ciHandoff && !recoverUnsettledCi &&
+    // reach the normal recovery path.
+    const recoverUnsettledCi = ciHandoff !== undefined && !settled && isBlockedCi(pr) &&
+      (redCheckNames(pr).includes(CI_GATE_CHECK_NAME) ||
+        (pendingAgeMinutes(pr, actNowMs) ?? policy.pendingCeilingMinutes) >= policy.pendingCeilingMinutes);
+    if (ciHandoff && handoffDisposition && !recoverUnsettledCi && !pr.isDraft && holdToWithdraw === undefined &&
         pr.mergeState !== "dirty" && !stackParentWithdrawal && !pr.planResequenceIneligible &&
         !pr.taskRetirement && queueMembership !== "queued") {
       acted = false;
@@ -29355,7 +29360,11 @@ async function runSweepPinned(
       if (settled && standDownReason === undefined) {
         try {
           standDownReason = await resumeHandedOffFix(pr, ciHandoff, pr.checksState === "green" ? "green" : "red");
-          acted = standDownReason === undefined;
+          if (standDownReason === undefined) {
+            // The resume did not perform the ordinary review or merge action for this disposition.
+            acted = disposition === "blocked-fixable";
+            if (!acted) standDownReason = "resumed the recorded fix round after CI settled";
+          }
         } catch (error) {
           actionError = String(error);
           log("sweep.fix.dispatch_failed", { task_id: fixLedgerTaskIdFor(pr), pr_number: pr.prNumber, head_sha: pr.headSha, error: actionError });

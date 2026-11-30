@@ -306,6 +306,36 @@ test("W1-T15286 criterion 2: a red child check waits for its gate until the ordi
   assert.equal(f.rows.some(row => row.step === "fix.live_round_resumed"), false);
 });
 
+test("W1-T15286 criterion 2: another PR merging the task closes a handed-off PR", async (t) => {
+  for (const checksState of ["pending", "green"] as const) {
+    const f = fixture(t);
+    await f.handOff();
+    const stale = { ...f.view(f.pushedHead, checksState), taskMergedBy: prNumber + 1 };
+    const closed: number[] = [];
+    const close: SweepDeps["close"] = (pr) => { closed.push(pr.prNumber); };
+    await f.pass(stale, "another-pr-merged", { close });
+    await f.pass(stale, "already-closed", { close });
+    assert.deepEqual(closed, [stale.prNumber]);
+    assert.equal(f.rows.some(row => row.step === "fix.live_round_resumed"), false);
+    assert.equal(f.counts().reviews, 0);
+  }
+});
+
+test("W1-T15286 criterion 2: resuming a mergeable head does not deduplicate its later arm", async (t) => {
+  const f = fixture(t);
+  await f.handOff();
+  const green = { ...f.view(f.pushedHead, "green"), reviewState: "success" as const };
+  const armed: number[] = [];
+  const arm: SweepDeps["arm"] = (pr) => { armed.push(pr.prNumber); };
+  await f.pass(green, "settled-and-reviewed", { arm });
+  assert.deepEqual(armed, []);
+  assert.equal(f.rows.filter(row => row.step === "fix.live_round_resumed").length, 1);
+  f.log("review.posted", { pr_url: green.prUrl, head_sha: green.headSha,
+    state: "success", capped: false, plan_only: false, proof_exec: ["executed_pass"] });
+  await f.pass(green, "mergeable-after-resume", { arm });
+  assert.deepEqual(armed, [green.prNumber]);
+});
+
 test("a resumed child reports an unstarted round when its checked-out head does not match", async (t) => {
   const f = fixture(t);
   await f.handOff();
