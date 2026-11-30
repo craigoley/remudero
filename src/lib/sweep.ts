@@ -13,7 +13,7 @@ import { instanceRegistryRuntimePresent, runtimeInstanceRegistryText, runtimeIns
 import { parseInstanceRegistry } from "./instance-registry.js";
 import { selectedInstanceRegistryEnvPath } from "./instance-registry-selection.js";
 import { buildFixProgressInput as buildBaseFixProgressInput, fixRedClass, resolveFixProgress, parseFixProgressVerdict, scopeEscalationStandDown, priorRoundHold, PRIOR_ROUND_HOLD_FIELD,
-  scopeAmendmentsWithoutMergeTime, priorRoundRuling, unfiledScopeGrantAfterRound, newFindingsRedesignReason, type PriorRoundFacts,
+  scopeAmendmentsWithoutMergeTime, priorRoundRuling, unfiledScopeGrantAfterRound, newFindingsRedesignReason, NEW_FINDINGS_REDESIGN_REASON, type PriorRoundFacts,
   type FixProgressWitness, type FixProgressHostedProofResult,
   type FixProgressInput, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict,
   sameCriterionStall, nextStallRemedy, stallRemedyRows, failedApproaches, rowPrNumber, type StallRemedy,
@@ -25867,8 +25867,12 @@ async function runSweepPinned(
   // W1-T7096: judge every PR whose rounds reached the former ceiling BEFORE dispositions derive, so an
   // escalate verdict takes main's strikes-exhausted route and a continue verdict takes one more round.
   const judgedContinue = new Map<number, FixProgressVerdict>();
-  /** W1-T15384: a cached change-approach whose input had new findings each round: the design hold it routes to. */
-  const judgedRedesign = new Map<number, string>();
+  // A review-only sweep still reports an existing hold. Any intervening non-hold or new head ends it.
+  const latestDisposition = new Map<number, Record<string, unknown>>();
+  for (const row of ledgerLines) {
+    if (row.step === "sweep.disposed" && typeof row.pr_number === "number") latestDisposition.set(row.pr_number, row);
+  }
+  const judgedRedesign = new Map<string, string>();
   const judgedUnavailable = new Map<number, string>();
   const preflightEscalations = new Map<number, { loop: string; reason: string; inputKey: string; alreadyDelivered: boolean }>();
   // An unwired caller (a fixture) keeps the former bound as an announced stand-in: escalate once the
@@ -25911,6 +25915,14 @@ async function runSweepPinned(
       if (scopeHold) {
         judgedUnavailable.set(pr.prNumber, scopeHold);
         next.push({ ...pr, progressContinue: { reason: scopeHold, unavailable: true } });
+        continue;
+      }
+      const previous = latestDisposition.get(pr.prNumber);
+      if (pr.reviewState === "failure" && previous?.head_sha === pr.headSha && previous.pr_url === pr.prUrl &&
+          previous.disposition === "refused-escalate" && typeof previous.reason === "string" &&
+          previous.reason.startsWith(NEW_FINDINGS_REDESIGN_REASON)) {
+        judgedRedesign.set(lightPassHeadKey(pr), previous.reason);
+        next.push({ ...pr, progressContinue: { reason: previous.reason } });
         continue;
       }
       if (judged && cappedProofDiscriminationFromLedger(pr, ledgerLines) !== undefined) {
@@ -25965,7 +25977,7 @@ async function runSweepPinned(
       if (result.verdict === "continue" || result.verdict === "change-approach") {
         judgedContinue.set(pr.prNumber, result);
         const redesign = newFindingsRedesignReason(result, input.signals);
-        if (redesign !== undefined) judgedRedesign.set(pr.prNumber, redesign);
+        if (redesign !== undefined) judgedRedesign.set(lightPassHeadKey(pr), redesign);
         next.push({ ...pr, progressContinue: { reason: result.reason } });
       } else {
         judgedUnavailable.set(pr.prNumber, result.reason);
@@ -27964,6 +27976,14 @@ async function runSweepPinned(
       deriveDisposition(dispositionView, policy, actNowMs, dispositionFacts);
     ruleBlockerByIndex.set(prIndex, derived.blocker);
     let { disposition, reason } = derived;
+    const redesignHold = judgedRedesign.get(lightPassHeadKey(pr));
+    if (redesignHold !== undefined && (disposition === "blocked-fixable" || disposition === "conflicted")) {
+      ruleBlockerByIndex.set(prIndex, "escalated");
+      byDisposition["refused-escalate"]++;
+      await finalizeDisposition(prIndex, pr, "refused-escalate", redesignHold, undefined, false, false, undefined,
+        redesignHold, undefined, undefined, false);
+      continue;
+    }
     // W1-T13193: the review-setup refusal hold, named so the dedup and action arms escalate it once per head and input.
     const setupRefusalHeld = pr.reviewSetupRefused !== undefined && derived.disposition === "blocked-ambiguous" &&
       derived.blocker === "other" &&
@@ -29944,7 +29964,9 @@ async function runSweepPinned(
               // W1-T15384: a change-approach on new findings each round is a design hold the redesign gardener reads
               // (its "fix needs design at this exact head" matcher), never a constraint on another fix round here.
               const holdForRedesign = (why: string): false => {
+                byDisposition[disposition]--;
                 disposition = "refused-escalate";
+                byDisposition[disposition]++;
                 reason = why;
                 acted = false;
                 spent = false;
@@ -29953,12 +29975,8 @@ async function runSweepPinned(
                 return false;
               };
               const askProgress = async (): Promise<boolean> => {
-                const cached = progressParkedReason ? undefined : judgedContinue.get(pr.prNumber);
-                if (!progressDecision && cached) {
-                  const redesign = judgedRedesign.get(pr.prNumber);
-                  if (redesign !== undefined) return holdForRedesign(redesign);
-                }
-                progressDecision ??= cached;
+                if (redesignHold !== undefined) return holdForRedesign(redesignHold);
+                progressDecision ??= progressParkedReason ? undefined : judgedContinue.get(pr.prNumber);
                 if (progressDecision) return true;
                 const unavailable = judgedUnavailable.get(pr.prNumber);
                 if (unavailable !== undefined) {

@@ -49,17 +49,18 @@ const pr = (priorStrikes = 3): OpenPrView => ({
 });
 
 function sweepFixture(rows: Row[], judge: FixProgressJudge, priorStrikes?: number) {
+  let now = NOW;
   const dispatched: unknown[] = [];
   const judged: FixProgressInput[] = [];
   const deps: SweepDeps = {
-    ledgerPath: "/unused/new-findings-ledger", runId: "new-findings-test", now: () => NOW,
-    readLedger: () => rows, appendLine: (_path, row) => { rows.push({ ts: new Date(NOW).toISOString(), ...row }); },
+    ledgerPath: "/unused/new-findings-ledger", runId: "new-findings-test", now: () => now,
+    readLedger: () => rows, appendLine: (_path, row) => { rows.push({ ts: new Date(now).toISOString(), ...row }); },
     readTaskContractRevision: () => "contract-A",
     fixProgressJudge: async input => { judged.push(input); return judge(input); },
     arm: () => {}, close: () => {}, escalate: () => {},
     dispatchFix: (_pr, evidence) => { dispatched.push(evidence); },
   };
-  return { rows, deps, dispatched, judged, pass: () => runSweep([pr(priorStrikes)], deps, DEFAULT_SWEEP_POLICY) };
+  return { rows, deps, dispatched, judged, advance: (ms: number) => { now += ms; }, pass: () => runSweep([pr(priorStrikes)], deps, DEFAULT_SWEEP_POLICY) };
 }
 
 const changeApproach: FixProgressJudge = async () =>
@@ -73,13 +74,11 @@ const shardText = [
   "  files:", "    - src/lib/lease.ts", "  acceptance:", `    - claim: "${CLAIM}"`, '      proof: "unit test: lease writers"', "",
 ].join("\n");
 
-/** The Architect's candidate for a PR held by `reason` for longer than the gardener's hour. */
-function candidateFor(held: Row) {
-  const at = (ms: number): Row => ({ ...held, ts: new Date(ms).toISOString() });
-  const rows = [at(NOW - REDESIGN_AFTER_MS - 10 * MIN), at(NOW - MIN)];
+/** Feed the gardener the actual dispositions from both sweeps. */
+function candidateFor(rows: Row[], now: number) {
   const tasks = parseTasksFromYaml(shardText, SHARD);
   const sources = {
-    clock: { now: () => NOW, date: () => new Date(NOW), iso: () => new Date(NOW).toISOString() },
+    clock: { now: () => now, date: () => new Date(now), iso: () => new Date(now).toISOString() },
     plan: () => ({ open: tasks, all: tasks, shards: new Map([[TASK, SHARD]]) }),
     readShard: () => shardText,
     ledger: (steps: readonly string[], since: string) => rows.filter(r => steps.includes(String(r.step)) && String(r.ts) >= since),
@@ -125,7 +124,7 @@ describe("a PR whose every review round finds a new issue goes to the redesign A
 
   test("W1-T15384 criterion 2: a change-approach on new findings each round routes to redesign with a threat-model prompt", async () => {
     const rows = newEachRound();
-    const f = sweepFixture(rows, changeApproach);
+    const f = sweepFixture(rows, changeApproach, 1);
     await f.pass();
     assert.equal(f.judged.at(-1)?.signals.newFindingRounds, 3);
     assert.equal(f.dispatched.length, 0, "no fix round is dispatched for this head");
@@ -135,23 +134,32 @@ describe("a PR whose every review round finds a new issue goes to the redesign A
     assert.ok(String(held.reason).startsWith(NEW_FINDINGS_REDESIGN_REASON), String(held.reason));
     assert.equal(NEW_FINDINGS_REDESIGN_REASON, "fix needs design at this exact head (new findings each round)");
     assert.match(String(held.reason), /redesign the lease around one writer/, "the judge's approach rides the hold");
-    // A later pass at the unchanged head holds again rather than dispatching.
+    // A review-only pass still reports the same hold, so it can age into the gardener's queue.
+    f.deps.actionable = () => false;
+    f.advance(REDESIGN_AFTER_MS + MIN);
     await f.pass();
     assert.equal(f.dispatched.length, 0);
-    // Below the former ceiling the verdict is asked at the dispatch itself, not ahead of it: it holds the same way.
-    const atDispatch = sweepFixture(newEachRound(), changeApproach, 1);
-    await atDispatch.pass();
-    assert.equal(atDispatch.judged.length, 1);
-    assert.equal(atDispatch.dispatched.length, 0);
-    const atDispatchHeld = atDispatch.rows.findLast(r => r.step === "sweep.disposed" && r.pr_number === PR);
-    assert.equal(atDispatchHeld?.disposition, "refused-escalate");
-    assert.ok(String(atDispatchHeld?.reason).startsWith(NEW_FINDINGS_REDESIGN_REASON), String(atDispatchHeld?.reason));
+    assert.equal(f.judged.length, 1, "the recorded hold needs no new judgment");
+    const laterHold = rows.findLast(r => r.step === "sweep.disposed" && r.pr_number === PR);
+    assert.equal(laterHold?.reason, held.reason);
+    assert.equal(laterHold?.disposition, "refused-escalate");
+    // The same hold is reported when the judge runs in the pre-pass at the former ceiling.
+    const prepass = sweepFixture(newEachRound(), changeApproach);
+    await prepass.pass();
+    assert.equal(prepass.judged.length, 1);
+    assert.equal(prepass.dispatched.length, 0);
+    const prepassHeld = prepass.rows.findLast(r => r.step === "sweep.disposed" && r.pr_number === PR);
+    assert.equal(prepassHeld?.disposition, "refused-escalate");
+    assert.equal(prepassHeld?.reason, held.reason);
 
-    const prompt = redesignPrompt(candidateFor(held));
+    const gardenNow = NOW + REDESIGN_AFTER_MS + MIN;
+    const prompt = redesignPrompt(candidateFor(rows, gardenNow));
     assert.match(prompt, /THREAT MODEL/);
     for (const asked of [/identity key/, /single writer/, /lease on the last-read tip/, /locked re-read/]) assert.match(prompt, asked);
     // An ordinary design hold keeps today's smallest-amendment prompt, with no threat-model ask.
-    const ordinary = redesignPrompt(candidateFor({ ...held, reason: "fix needs design at this exact head (round R:1:1) — a worker report" }));
+    const ordinaryRows = rows.map(row => row.step === "sweep.disposed"
+      ? { ...row, reason: "fix needs design at this exact head (round R:1:1) — a worker report" } : row);
+    const ordinary = redesignPrompt(candidateFor(ordinaryRows, gardenNow));
     assert.doesNotMatch(ordinary, /THREAT MODEL/);
   });
 
