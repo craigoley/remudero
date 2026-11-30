@@ -549,7 +549,11 @@ test("W1-T14973 criterion 1: retained Codex sessions are measured when safety pr
     RMD_CLEANUP_DUMP_ROOTS: "",
     RMD_CLEANUP_DUMP_RESUMABLE_ROOTS: "",
   };
-  for (const probe of [{ FAKE_LSOF_FAIL: "1" }, { RMD_CLEANUP_DOCKER: dockerFailure }]) {
+  const probes: Record<string, string>[] = [
+    { FAKE_LSOF_FAIL: "1" },
+    { RMD_CLEANUP_DOCKER: dockerFailure },
+  ];
+  for (const probe of probes) {
     for (const dry of ["0", "1"]) {
       const result = run(fx, { ...config, ...probe, DRY_RUN: dry });
       assert.equal(result.status, 0, result.stderr);
