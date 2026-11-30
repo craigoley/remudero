@@ -17224,12 +17224,18 @@ export function fleetAnswerAtHead(rows: readonly Record<string, unknown>[], task
 
 /** W1-T15393: the `fleet_answer` executor. It writes the one row the next pass reads as this task's answer; a head
  *  the fleet already answered is refused (the rule checks it first; this read covers a second process). */
-export function recordFleetAnswer(e: Escalation, constraint: string | undefined,
-  deps: Pick<EscalateDeps<AsyncIssueGateway>, "ledgerPath" | "runId">): string {
+export async function recordFleetAnswer(e: Escalation, constraint: string | undefined,
+  deps: Pick<EscalateDeps<AsyncIssueGateway>, "ledgerPath" | "runId">): Promise<string> {
   const prNumber = prReferentFromIssueText(`${e.summary}\n${e.detail}`);
   if (typeof constraint !== "string" || constraint.trim() === "") throw new Error("the fleet answer carries no constraint");
   if (e.headSha === undefined || prNumber === undefined) throw new Error("the escalation names no pull request head");
-  if (fleetAnswerAtHead(readLedgerLines(deps.ledgerPath), e.taskId, e.headSha) !== undefined) { // ledger-read-intent: live
+  // The live file, read off the loop: only this step's rows are parsed.
+  const live = await fs.promises.readFile(deps.ledgerPath, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  });
+  const rows = live.split("\n").filter((line) => line.includes(UNSTICK_ANSWERED_STEP)).map((line) => JSON.parse(line) as Record<string, unknown>);
+  if (fleetAnswerAtHead(rows, e.taskId, e.headSha) !== undefined) {
     throw new Error(`the fleet already answered ${e.taskId} at ${e.headSha.slice(0, 12)}`);
   }
   appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: e.taskId, step: UNSTICK_ANSWERED_STEP,

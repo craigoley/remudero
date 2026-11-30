@@ -196,8 +196,8 @@ test("W1-T15393 criterion 2: the fleet's answer is refused and the escalation de
   assert.equal(again.rows().filter((r) => r.step === UNSTICK_ANSWERED_STEP).length, 1);
   // A second process that reaches the executor for an answered head writes nothing.
   const esc = again.judged[0];
-  assert.throws(() => recordFleetAnswer(esc, CONSTRAINT, { ledgerPath: again.ledgerPath, runId: "other" }), /already answered/);
-  assert.throws(() => recordFleetAnswer({ ...esc, headSha: "f".repeat(40) }, " ", { ledgerPath: again.ledgerPath, runId: "other" }),
+  await assert.rejects(() => recordFleetAnswer(esc, CONSTRAINT, { ledgerPath: again.ledgerPath, runId: "other" }), /already answered/);
+  await assert.rejects(() => recordFleetAnswer({ ...esc, headSha: "f".repeat(40) }, " ", { ledgerPath: again.ledgerPath, runId: "other" }),
     /carries no constraint/);
 });
 
