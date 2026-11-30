@@ -3621,6 +3621,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         : noReviewYet ? (currentCiFailures ?? []).map(f => f.name)
         : review.criteria.filter(c => !c.met).map(c => `review:${c.claim}`);
       let decision: FixProgressResult;
+      let judgmentLink: { input_key?: string; judged_at?: string } = {};
       if (conflictConsultation) {
         decision = conflictRoundDecision(persisted, site);
       } else {
@@ -3636,16 +3637,20 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           { judge: progressJudge, firstRound: true, reviewInputDigest: progressReviewInputDigest,
             contractRevision: currentContractRevision });
         decision = judged.decision;
+        const { input_key, judged_at } = judged.receipt;
+        judgmentLink = { input_key, ...(judged_at === undefined ? {} : { judged_at }) };
         deps.log(judged.receipt.step, { pr_number: prNumber, head_sha: headSha, site,
           parked_reason: input.parkedReason, former_ceiling: input.formerCeiling, red_class: input.redClass,
           round_count: input.rounds.length, signals: input.signals, ...decision, ...judged.receipt });
       }
-      // W1-T15388: shadow uses the same head and target red as the consultation above.
-      const { rounds } = buildShadowFixProgressInput({ taskId: opts.taskId, prNumber, headSha, currentRed, ledger }, economicsRedSet);
+      // W1-T15388: shadow uses the judged head and the red that dispatch would target.
+      const dispatchRed = currentMergeConflict === undefined && noReviewYet
+        ? dropDerivativeAggregateCiFailure(currentCiFailures ?? []).map(f => f.name) : currentRed;
+      const { rounds } = buildShadowFixProgressInput({ taskId: opts.taskId, prNumber, headSha, currentRed: dispatchRed, ledger }, economicsRedSet);
       const economics = fixRoundEconomics(persisted, { completedRounds: rounds.filter(r => r.completed).length,
-        stallDepth: currentStallDepth(rounds, currentRed) });
+        stallDepth: currentStallDepth(rounds, dispatchRed) });
       if (economics) deps.log("fix.round_economics", { pr_number: prNumber, head_sha: headSha, site,
-        ...roundEconomicsFields(economics, decision.verdict) });
+        ...judgmentLink, ...roundEconomicsFields(economics, decision.verdict) });
       if (decision.verdict === "unavailable") return { outcome: "handed_off", review, strikes, retriggers, reason: decision.reason };
       if (decision.verdict === "escalate") {
         const loop = `fix progress loop: ${decision.loop} — ${decision.reason}`;

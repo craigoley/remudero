@@ -81,10 +81,13 @@ export function median(values: readonly number[]): number | undefined {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
-/** Stall depth of each round in order: 0 when its red differs from the round before, else that round's depth plus 1. */
-export function stallDepths(reds: readonly (readonly string[])[]): number[] {
+/** A different or unrecorded red breaks the streak of rounds at the same stall depth. */
+export function stallDepths(reds: readonly (readonly string[] | undefined)[]): number[] {
   const depths: number[] = [];
-  reds.forEach((red, i) => depths.push(i > 0 && sameRed(red, reds[i - 1]!) ? depths[i - 1]! + 1 : 0));
+  reds.forEach((red, i) => {
+    const previous = reds[i - 1];
+    depths.push(red !== undefined && previous !== undefined && sameRed(red, previous) ? depths[i - 1]! + 1 : 0);
+  });
   return depths;
 }
 
@@ -96,25 +99,38 @@ export function currentStallDepth(rounds: readonly { redBefore: readonly string[
   return depth;
 }
 
-interface PrRoundHistory { reds: string[][]; ids: Set<string>; state?: "merged" | "closed" }
+interface PrRoundHistory { reds: (string[] | undefined)[]; ids: Set<string>; state?: "merged" | "closed" }
 
 /** Each PR's fix rounds in dispatch order, and the terminal state of its latest open period. */
 function prRounds(rows: readonly Row[]): Map<number, PrRoundHistory> {
   const prs = new Map<number, PrRoundHistory>();
+  const timedRounds = new Map<number, Set<string>>();
+  for (const row of rows) {
+    if (row.step !== "fix.done" || num(row.worker_duration_ms) === undefined) continue;
+    const pr = rowPrNumber(row);
+    const id = text(row.round_id);
+    if (pr === undefined || id === undefined) continue;
+    const ids = timedRounds.get(pr) ?? timedRounds.set(pr, new Set()).get(pr)!;
+    ids.add(id);
+  }
   for (const [index, row] of rows.entries()) {
     const pr = rowPrNumber(row);
     if (pr === undefined) continue;
     const entry = prs.get(pr) ?? prs.set(pr, { reds: [], ids: new Set() }).get(pr)!;
     // A proof-amendment dispatch row is an idempotency identity, not a worker round (W1-T5032).
-    if (row.step === "fix.dispatch" && row.kind !== "proof_amendment") {
+    const retrigger = row.step === "fix.retrigger";
+    if (retrigger || (row.step === "fix.dispatch" && row.kind !== "proof_amendment")) {
       const id = text(row.round_id) ?? `legacy:${index}`;
       if (entry.ids.has(id)) continue;
+      if (retrigger && !timedRounds.get(pr)?.has(id)) continue;
       entry.ids.add(id);
-      entry.reds.push(economicsRedSet(row));
-      // A genuine dispatch after a close proves the PR reopened even when the reopen was manual.
+      // Retriggers spend worker time but their receipts lack the dispatch red needed for a hazard observation.
+      entry.reds.push(retrigger ? undefined : economicsRedSet(row));
       if (entry.state === "closed") delete entry.state;
     } else if (row.step === PR_TERMINAL_STEP && (row.state === "merged" || row.state === "closed")) {
       entry.state = row.state;
+    } else if (row.step === "sweep.resequence_close_reversed" && entry.state === "closed") {
+      delete entry.state;
     }
   }
   return prs;
@@ -135,6 +151,7 @@ function hazardCells(prs: Iterable<PrRoundHistory>): HazardCell[] {
   for (const { reds, state } of prs) {
     const depths = stallDepths(reds);
     depths.forEach((stall, i) => {
+      if (reds[i] === undefined) return;
       if (i < depths.length - 1) cell(stall).failed += 1;
       else if (state === "merged") cell(stall).merged += 1;
       else if (state === "closed") cell(stall).failed += 1;

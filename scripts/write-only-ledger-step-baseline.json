@@ -1212,7 +1212,6 @@
     "sweep.resequence_close.unclaimed",
     "sweep.resequence_close.unreadable",
     "sweep.resequence_close_reverse_failed",
-    "sweep.resequence_close_reversed",
     "sweep.review_evidence_recovery_failed",
     "sweep.review_order_shadow",
     "sweep.review_order_shadow.failed",
