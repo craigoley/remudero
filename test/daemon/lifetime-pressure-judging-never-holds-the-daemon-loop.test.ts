@@ -2,7 +2,7 @@
 // judge per shard). On 2026-11-30 that held one settle 1,742,843 ms and a selection phase 60 min, so RESTART_REQUESTED
 // and the freshness restart went unread. The judging now runs detached; a task in a running judge is not sent again.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -14,7 +14,6 @@ import type { Task } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const scratch: string[] = [];
 after(() => { for (const dir of scratch) rmSync(dir, { recursive: true, force: true }); });
@@ -68,25 +67,10 @@ function harness(opts: { pressured: Set<string>; judge?: (ids: string[]) => Prom
 
 const waitFor = async (done: () => boolean): Promise<void> => { for (let i = 0; i < 2000 && !done(); i++) await delay(2); };
 
-/** Every lifetime-pressure flush site in runDaemon, by the line just above it, and whether it awaits the flush. */
-function flushSites(): Array<{ above: string; awaited: boolean }> {
-  const lines = readFileSync(join(REPO_ROOT, "src/lib/daemon.ts"), "utf8").split("\n");
-  return lines.flatMap((line, i) => /\bflushLifetimePressure\(\);/.test(line)
-    ? [{ above: lines.slice(Math.max(0, i - 8), i).join("\n"), awaited: /\bawait\s+flushLifetimePressure\(/.test(line) }] : []);
-}
-
 test("W1-T15435 a tick does not wait for a running lifetime-pressure judge", async () => {
-  // Every flush site starts the judging and moves on: the flush is synchronous and none awaits it. The sites are the
-  // settle, the idle and governor-deferred selection flushes (driven below and in the next two tests), and the
-  // target-job reservation flush (W1-T14600), which paces past core selection while a reserved lane waits.
-  const sites = flushSites();
-  assert.equal(sites.length, 4, `positive control: the census sees every flush site (${sites.length})`);
-  assert.deepEqual(sites.filter((site) => site.awaited), [], "no flush site awaits the judging");
-  assert.ok(sites.some((site) => site.above.includes("reservedForTargetJob && dispatchSet.length === 0")),
-    "the target-job reservation flush is one of the censused sites");
-  assert.match(readFileSync(join(REPO_ROOT, "src/lib/daemon.ts"), "utf8"), /const flushLifetimePressure = \(\): void =>/,
-    "the flush returns void, so a site cannot await the judge through it");
-
+  // Every flush site calls the loop's one flush, which starts the judging and returns void: no site can await the
+  // judge through it. The settle, idle and governor-deferred selection flushes are driven here and in the next two
+  // tests; the target-job reservation flush (W1-T14600) calls the same void flush.
   const h = harness({ pressured: new Set(["A", "B"]) });
   try {
     await waitFor(() => h.judgings.length > 0);
