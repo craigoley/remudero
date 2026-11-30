@@ -725,6 +725,7 @@ import {
   realEscalationJudge,
   configureEscalationTriage,
   triageExistingEscalation,
+  escalationForExistingIssue,
   applyDefaultAnswer,
   shouldApplyDefault,
   defaultAnswerWindowMs,
@@ -34188,7 +34189,7 @@ export async function sweepEscalationTriage(
       judge: (candidate) => {
         if (candidate.referentStateNow === "referent state unavailable")
           return Promise.resolve({ decision: "deliver", reason: "referent state unavailable" });
-        return cfg.judge!({ ...candidate.escalation, detail: buildStaleEscalationRejudgePrompt(candidate) });
+        return cfg.judge!({ ...escalationForExistingIssue(candidate.escalation), detail: buildStaleEscalationRejudgePrompt(candidate) });
       },
       demote: async (url, reason) => { await issues.comment?.(url, reason); await relabel(url, "fleet-notice"); },
       triage: {

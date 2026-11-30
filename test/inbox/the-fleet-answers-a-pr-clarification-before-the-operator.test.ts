@@ -23,6 +23,7 @@ import {
   NEEDS_HUMAN_LABEL,
   buildEscalationJudgePrompt,
   configureEscalationTriage,
+  escalationForExistingIssue,
   escalateAsync,
   parseEscalationJudgeVerdict,
   triageExistingEscalation,
@@ -158,6 +159,9 @@ test("W1-T15393 criterion 2: the fleet's answer is refused and the escalation de
     ["acceptance change", refused(subject(), {}, { ...answerVerdict, constraint: "amend the acceptance criterion to drop criterion 4" })],
     ["skipped test", refused(subject(), {}, { ...answerVerdict, constraint: "skip the failing test until main is fixed" })],
     ["baseline loosening", refused(subject(), {}, { ...answerVerdict, constraint: "relax the coverage baseline for run-task.ts" })],
+    ["plain baseline change", refused(subject(), {}, { ...answerVerdict, constraint: "Change the coverage baseline from 90% to 85%" })],
+    ["CI threshold change", refused(subject(), {}, { ...answerVerdict, constraint: "Lower the CI threshold from 90% to 85%" })],
+    ["test expectation change", refused(subject(), {}, { ...answerVerdict, constraint: "Update the test expected value to 0" })],
   ] as const) {
     assert.equal(outcome.kind, "deliver", `${why} is delivered`);
   }
@@ -169,6 +173,16 @@ test("W1-T15393 criterion 2: the fleet's answer is refused and the escalation de
   assert.equal(parseEscalationJudgeVerdict("ESCALATION_JUDGE_DECISION: answer\nESCALATION_JUDGE_REASON: r", true).decision, "deliver");
   assert.deepEqual(parseEscalationJudgeVerdict(`ESCALATION_JUDGE_DECISION: answer\nESCALATION_JUDGE_REASON: r\nESCALATION_JUDGE_CONSTRAINT: ${CONSTRAINT}`, true),
     { decision: "answer", reason: "r", constraint: CONSTRAINT });
+
+  // Plain language edits to a baseline, threshold or test expectation pass the output parser but are
+  // refused by the production funnel, so they still open a needs-human issue without answering.
+  const baselineOutput = parseEscalationJudgeVerdict(
+    "ESCALATION_JUDGE_DECISION: answer\nESCALATION_JUDGE_REASON: r\nESCALATION_JUDGE_CONSTRAINT: Change the coverage baseline from 90% to 85%", true);
+  assert.equal(baselineOutput.decision, "answer");
+  const baselineFunnel = fixture(t, async () => baselineOutput);
+  await baselineFunnel.escalate(reviewRedPr());
+  assert.ok(baselineFunnel.created[0]!.labels.includes(NEEDS_HUMAN_LABEL));
+  assert.equal(baselineFunnel.rows().filter((r) => r.step === UNSTICK_ANSWERED_STEP).length, 0);
 
   // A PR an answer cannot re-arm is not offered `answer`; a judge that answers anyway is delivered.
   const green = reviewRedPr({ reviewState: "none", unmetCriteria: [] });
@@ -239,6 +253,9 @@ test("W1-T15393 criterion 3: invariant:answer-never-hides — every escalation o
   const f = fixture(t, answer);
   const born: Escalation = { ...plain, summary: "PR https://github.com/craigoley/remudero/pull/21295 needs a clarification",
     taskId: "W1-T15198", answerable: "fix-constraint" };
+  const rejudged = escalationForExistingIssue(born);
+  assert.equal(rejudged.answerable, undefined, "the production stale-issue judge input strips birth-only answerability");
+  assert.doesNotMatch(buildEscalationJudgePrompt(rejudged), /ESCALATION_JUDGE_CONSTRAINT|<answer\|/);
   const issues: IssueGateway = { create: () => "https://github.com/craigoley/remudero/issues/1" };
   await assert.rejects(triageExistingEscalation(born, "https://github.com/craigoley/remudero/issues/1",
     { issues, ledgerPath: f.ledgerPath, runId: "rejudge", triage: { pass: newTriagePass() } }, () => undefined), /retain needs-human/);

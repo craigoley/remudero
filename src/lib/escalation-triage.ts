@@ -146,7 +146,7 @@ function ruleOutcome(e: TriageSubject, evidence: TriageEvidence): TriageOutcome 
  *  round's constraint. Matched on the constraint text the judge wrote; the fix round's own scope guard and rule 15
  *  stand behind it. */
 const CONTRACT_OR_GATE_CHANGE =
-  /\b(?:skip|waive|disable|loosen|weaken|relax|narrow|drop|delete|remove|bypass|ignore|exempt)\b[^.;]*\b(?:tests?|proofs?|criteri(?:on|a)|acceptance|gates?|checks?|baselines?|ratchets?|guards?|review)\b|\b(?:amend|revise|edit|change|rewrite)\b[^.;]*\b(?:acceptance|criteri(?:on|a)|proofs?|contract|tasks?\.ya?ml|test expectations?)\b|\b(?:tasks\.d|plan\/tasks)/i;
+  /\b(?:skip|waive|disable|loosen|weaken|relax|narrow|drop|delete|remove|bypass|ignore|exempt)\b[^.;]*\b(?:tests?|proofs?|criteri(?:on|a)|acceptance|gates?|checks?|baselines?|ratchets?|guards?|review|thresholds?)\b|\b(?:amend|revise|edit|change|rewrite|modify|update|adjust|set|lower|raise|increase|decrease|replace)\b[^.;]*\b(?:acceptance|criteri(?:on|a)|proofs?|contract|tasks?\.ya?ml|tests?|test expectations?|expected values?|assertions?|gates?|checks?|baselines?|ratchets?|thresholds?|coverage|ci)\b|\b(?:tasks\.d|plan\/tasks)/i;
 
 /** W1-T15393: why the model's `answer` cannot be taken for `e`, or undefined when it can. PURE. */
 export function fleetAnswerRefusal(e: TriageSubject, evidence: TriageEvidence, constraint: string | undefined): string | undefined {

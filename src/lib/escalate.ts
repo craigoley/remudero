@@ -2372,7 +2372,7 @@ export async function triageExistingEscalation(
   relabel: (url: string, label: string) => void | Promise<void>,
 ): Promise<void> {
   // W1-T15393: only a birth is answered, never an issue already in front of the operator.
-  const { answerable: _offeredAtBirthOnly, ...existing } = e;
+  const existing = escalationForExistingIssue(e);
   const route = await runStepsAsync(triageRoute(existing, deps, true));
   if (route.queueLabel === NEEDS_HUMAN_LABEL) throw new Error("auto-resolve declined; retain needs-human");
   await relabel(url, route.queueLabel);
@@ -2389,6 +2389,13 @@ export async function triageExistingEscalation(
     run_id: deps.runId, task_id: e.taskId, step: "escalation.auto_resolved", issue_url: url,
     triage_action: pending.action, evidence: observed,
   });
+}
+
+/** W1-T15393: answerability is birth-only metadata. Stale-issue rejudging must not offer a second
+ *  answer after the issue already exists in front of the operator. */
+export function escalationForExistingIssue(e: Escalation): Escalation {
+  const { answerable: _offeredAtBirthOnly, ...existing } = e;
+  return existing;
 }
 
 /** W1-T15282 — who an escalation assigns and mentions: `config.operatorGithubLogins`, each login once
