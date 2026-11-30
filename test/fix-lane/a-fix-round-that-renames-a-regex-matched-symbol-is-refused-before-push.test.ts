@@ -201,6 +201,8 @@ test("W1-T15207 criterion 3: a changed reader, a comment or identifier, and no r
 test("W1-T15207 criterion 3: tracked comments, regex assignments and assertion division recognize only literal readers", async (t) => {
   const { readRenameDodgeRound, renameDodgeRefusal } = await import(["#src/lib", "fix-round-rename-dodge.js"].join("/"));
   for (const [path, old, reader, literal] of [
+    ["scripts/fleet-heartbeat.sh", "coerce", readFileSync(join(REPO_ROOT, "scripts/fleet-heartbeat.sh"), "utf8"),
+      "grep -E 'coerce(' path # 'irrelevant comment'"],
     ["scripts/fleet-heartbeat.sh", "deriveLastPoll", readFileSync(join(REPO_ROOT, "scripts/fleet-heartbeat.sh"), "utf8"),
       "grep -E 'deriveLastPoll(' path # 'irrelevant comment'"],
     ["scripts/census-precheck.mjs", "lines", readFileSync(join(REPO_ROOT, "scripts/census-precheck.mjs"), "utf8"),
@@ -271,15 +273,17 @@ function review(headSha: string, met: boolean): ReviewVerdict & { headSha: strin
 }
 
 async function fixRung(t: TestContext, kind: RoundKind,
-  source: { before: string; after: string; reproduction?: boolean } = { before: BEFORE, after: AFTER }) {
+  source: { before: string; after: string; path?: string; reader?: string; reproduction?: boolean } = { before: BEFORE, after: AFTER }) {
   const branch = `run-${TASK}-1`;
   const repo = gitRepo({ scope: t, branch, kind: "rename-dodge" });
   const put = (path: string, text: string) => writeFileSync(join(repo.dir, path), text);
   mkdirSync(join(repo.dir, "src"));
   mkdirSync(join(repo.dir, "test"));
-  put(SOURCE, source.before);
-  put(READER, REGEX_READER);
-  repo.git("add", "--", SOURCE, READER);
+  const producer = source.path ?? SOURCE;
+  mkdirSync(dirname(join(repo.dir, producer)), { recursive: true });
+  put(producer, source.before);
+  put(READER, source.reader ?? REGEX_READER);
+  repo.git("add", "--", producer, READER);
   const reproductionPath = "test/reproduction.test.ts";
   if (source.reproduction) {
     put(reproductionPath, "import { test } from 'node:test'; test('the census caller runs', () => {});\n");
@@ -321,7 +325,7 @@ async function fixRung(t: TestContext, kind: RoundKind,
   } : {};
   const outcome = await runFixRung({
     ...(kind.endsWith("-generator") ? { ciFailures: [GENERATOR_RED] } : {}),
-    taskId: TASK, runId: "rename-dodge-run", task: { id: TASK, title: "fix the census", files: [SOURCE, READER] },
+    taskId: TASK, runId: "rename-dodge-run", task: { id: TASK, title: "fix the census", files: [producer, READER] },
     prUrl: "https://github.com/craigoley/remudero/pull/21071", branch, worktreePath: repo.dir,
     initialSessionId: "initial", mount: MOUNT, settingsFile: join(repo.dir, "settings.json"),
     config: { root: repo.dir, workerProviders: { harnessCommitsFix: kind.startsWith("harness") || kind === "genuine" } } as Config,
@@ -336,19 +340,19 @@ async function fixRung(t: TestContext, kind: RoundKind,
       spawn: async (args: SpawnWorkerArgs) => {
         prompts.push(String(args.prompt));
         if (prompts.length === 1) {
-          put(SOURCE, source.reproduction ? source.before.replace("() {}", "() { return 1; }") : source.after);
+          put(producer, source.reproduction ? source.before.replace("() {}", "() { return 1; }") : source.after);
           if (kind === "genuine") put(READER, REGEX_READER.replace(OLD, NEXT));
           if (kind.startsWith("worker")) {
-            repo.git("add", "--", SOURCE);
+            repo.git("add", "--", producer);
             repo.git("commit", "-m", "fix(review): move the call sites");
           }
           if (kind === "worker-dirty-reader") put(READER, REGEX_READER.replace(OLD, NEXT));
         } else if (kind === "worker-dirty-reader") {
           put(READER, REGEX_READER);
         } else if (source.reproduction && prompts.length === 2) {
-          put(SOURCE, source.after);
+          put(producer, source.after);
           if (kind === "worker") {
-            repo.git("add", "--", SOURCE);
+            repo.git("add", "--", producer);
             repo.git("commit", "-m", "fix(review): rename the census caller");
           }
         }
@@ -378,8 +382,8 @@ async function fixRung(t: TestContext, kind: RoundKind,
         input: Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[0],
       ) => harnessCommitForShellLessWorker(input, {
         commit: () => {
-          repo.git("add", "--", SOURCE, READER);
-          if (!repo.git("diff", "--cached", "--name-only", "--", SOURCE, READER)) return { committed: false, undeclared: [] };
+          repo.git("add", "--", producer, READER);
+          if (!repo.git("diff", "--cached", "--name-only", "--", producer, READER)) return { committed: false, undeclared: [] };
           repo.git("commit", "-m", "fix(review): repair the census");
           const sha = repo.git("rev-parse", "HEAD");
           harnessCommits.push(sha);
@@ -484,6 +488,54 @@ test("W1-T15207 criterion 4: regex and template text cannot hide a changed call 
       });
     }
   }
+});
+
+test("W1-T15207 criterion 4: a fleet-heartbeat shell rename is refused by both commit paths", async (t) => {
+  const path = "scripts/fleet-heartbeat.sh";
+  const before = readFileSync(join(REPO_ROOT, path), "utf8");
+  const after = before.replaceAll(/\bRMD_VERDICT\b/g, "RMD_TOOL_STATUS");
+  assert.notEqual(before, after);
+  const reader = 'const pattern = /\\bRMD_VERDICT\\b/;\n';
+  const expected = 'census-rename-dodge: RMD_VERDICT → RMD_TOOL_STATUS leaves an unchanged reader at ' + READER + ':1';
+  for (const kind of ["harness", "worker"] as const) {
+    await t.test(kind, async (sub) => {
+      const run = await fixRung(sub, kind, { path, before, after, reader });
+      assert.deepEqual(run.pushes, []);
+      assert.deepEqual(run.harnessCommits, []);
+      assert.equal(run.rows.find((row) => row.step === "fix.commit_refused")?.reason, expected);
+      assert.ok(run.prompts[1]?.includes(expected));
+    });
+  }
+});
+
+test("W1-T15207 criterion 4: shell expansions remain code across nested quotes and heredocs", async (t) => {
+  const path = "scripts/shell-quoting.sh";
+  const lines = (name: string) => [
+    "#!/bin/bash",
+    'echo "$(printf \'%s\' "$' + name + '")"',
+    "echo $" + "((" + name + " << 1))",
+    "cat <<-'RAW' <<LIVE",
+    "\t${payload} only \\\" opaque ' text",
+    "\tRAW",
+    "\"This unmatched quote is payload #" + "\nvalue=$" + name,
+    "LIVE",
+    'echo "$#" > /dev/null',
+    "",
+  ].join("\n");
+  const reader = 'const pattern = /\\bprobeValue\\b/;\n';
+  const before = lines("probeValue");
+  const after = lines("hostValue");
+  const run = await fixRung(t, "harness", { path, before, after, reader });
+  assert.deepEqual(run.pushes, []);
+  assert.deepEqual(run.harnessCommits, []);
+  assert.equal(run.rows.find(({ step }) => step === "fix.commit_refused")?.reason,
+    'census-rename-dodge: probeValue → hostValue leaves an unchanged reader at ' + READER + ':1');
+
+  const onlyPayload = (name: string) => ["cat <<\\TEXT", "$" + name + ' " unmatched quote', "TEXT", ""].join("\n");
+  const data = await fixRung(t, "harness", { path, before: onlyPayload("probeValue"), after: onlyPayload("hostValue"), reader });
+  assert.equal(data.harnessCommits.length, 1);
+  assert.deepEqual(data.pushes, data.harnessCommits);
+  assert.equal(data.rows.some(({ step }) => step === "fix.commit_refused"), false);
 });
 
 test("W1-T15207 criterion 3: code-like text at the end of a multiline template is not a rename", async (t) => {
