@@ -7,7 +7,7 @@
  *
  * Three measured inputs, each continuous, none a gate on its own:
  *  - STUCK OWNED PRS do not hold the queue: a PR parked on a blocker no fix lane is moving (or one
- *    past its blocker SLO) is subtracted from the owned count before the bound is compared.
+ *    past its blocker class's measured dwell deadline) is subtracted from the owned count before the bound is compared.
  *  - TRAILING THROUGHPUT loosens the bound: every merge in the governor's flow window adds a slot,
  *    so a queue that is draining fast admits more work (Little's law: WIP follows throughput).
  *  - HOST HEADROOM tightens it: below a comfortable available-memory fraction the bound scales down
@@ -20,7 +20,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { clockFromMillisFn, type Clock } from "./clock.js";
 import { LEDGER_ROTATION_LOCK_SUFFIX } from "./ledger-path.js";
 import { ledgerLivePath, readLedgerUnionRecords } from "./ledger-union.js";
-import { BLOCKER_SLO_MS, type PrBlocker } from "./pr-blocker.js";
+import { blockerDeadlines, blockerDwellFromLedger, type PrBlocker } from "./pr-blocker.js";
 
 /** BACKSTOP ONLY: the adaptive bound never exceeds this multiple of the base limit. */
 export const WIP_BOUND_BACKSTOP_MULTIPLE = 3;
@@ -58,11 +58,13 @@ export function adaptiveWipBound(inputs: AdaptiveWipInputs): number {
 }
 
 /** Each owned PR's latest `sweep.disposed` row, classed `parked`, or `ageing` once past its SLO; a PR with no row,
- *  one that is moving, and one under its SLO yield nothing. */
+ *  one that is moving, and one under its SLO yield nothing. W1-T15382: the SLO is the deadline the sweep's rung reads,
+ *  the p95 of the blocker class's cleared dwell in these same lines; an unmeasured one rules no PR stuck by age. */
 function* stuckOwnedClasses(
   lines: ReadonlyArray<Record<string, unknown>>, ownedPrNumbers: readonly number[], nowMs: number,
 ): Generator<"parked" | "ageing"> {
   const owned = new Set(ownedPrNumbers);
+  const deadlineOf = blockerDeadlines(blockerDwellFromLedger(lines));
   const latest = new Map<number, Record<string, unknown>>();
   for (const line of lines) {
     if (line.step !== "sweep.disposed" || typeof line.pr_number !== "number" || !owned.has(line.pr_number)) continue;
@@ -76,7 +78,8 @@ function* stuckOwnedClasses(
     const ts = typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
     const ageAtRow = typeof row.blocker_age_ms === "number" ? row.blocker_age_ms : NaN;
     if (!Number.isFinite(ts) || !Number.isFinite(ageAtRow)) continue;
-    if (ageAtRow + Math.max(0, nowMs - ts) >= BLOCKER_SLO_MS) yield cls;
+    const deadlineMs = deadlineOf(blocker as PrBlocker);
+    if (deadlineMs !== undefined && ageAtRow + Math.max(0, nowMs - ts) >= deadlineMs) yield cls;
   }
 }
 

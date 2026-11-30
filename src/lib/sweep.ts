@@ -122,7 +122,8 @@ import {
 import { readHostPressure, type HostPressure } from "./daemon-health.js";
 import { installedDaemonSlackReclaimer, reclaimLedgerFields, type SlackReclaimPool, type SlackReclaimRecord } from "./daemon-memory-policy.js";
 import {
-  blockerFields, decideSloRung, judgeSloRebuild, finalBlocker, priorBlockersFromLedger, type PrBlocker, type SloRung,
+  blockerDeadlines, blockerDwellFromLedger, blockerFields, decideSloRung, judgeSloRebuild, finalBlocker, priorBlockersFromLedger,
+  type PrBlocker, type SloRung,
   securityArmRefusalAtHead, securityHoldReason, securityPolicyCause, type SecurityArmRefusal,
 } from "./pr-blocker.js";
 import { clockFromMillisFn, fixedClock, systemClock, type Clock } from "./clock.js";
@@ -25555,6 +25556,8 @@ async function runSweepPinned(
   // Only a full pass holds the whole open set; on any other pass every absent PR would read as gone.
   if (!deps.dryRun && deps.repairAdmissionSurface === "full" && openPrs.length > 0) recordRefreshOutcomes(deps, openPrs, ledgerLines, appendLine);
   const priorBlockerByPr = priorBlockersFromLedger(ledgerLines);
+  // W1-T15382: each blocker class's SLO deadline is the p95 of its own cleared dwell in the lines this pass already read.
+  const blockerDeadlineOf = blockerDeadlines(blockerDwellFromLedger(ledgerLines));
   const stageKey = (row: Record<string, unknown>) => JSON.stringify([row.pr_number, row.blocker, row.blocker_since]);
   const stuckStages = new Map<string, Record<string, unknown>>();
   const resolvedStages = new Set<string>();
@@ -26797,9 +26800,13 @@ async function runSweepPinned(
   const ladderUpdatedPrs = new Set<number>();
   const ladderActedPrs = new Set<number>();
   // W1-T5690: the SLO clock's view of one PR — set only for a blocked-ambiguous PR whose blocker has
-  // outlived BLOCKER_SLO_MS. `noOp` is the repeated-refusal hold, which enters the climb at rebuild.
+  // outlived its class's measured dwell deadline (`deadlineMs`, undefined when unmeasured, W1-T15382). `noOp` is the
+  // repeated-refusal hold, which enters the climb at rebuild.
   // `held` (W1-T5690 extension, operator ruling 2026-10-30) names the escalation an unanswered refused-escalate PR waits on.
-  interface SloContext { blocker: PrBlocker; owner: string; ageMs: number; noOp: boolean; strikeOwned: boolean; held?: string }
+  interface SloContext {
+    blocker: PrBlocker; owner: string; ageMs: number; deadlineMs: number | undefined; noOp: boolean; strikeOwned: boolean;
+    held?: string;
+  }
   const applyStrikeLadder = async (pr: OpenPrView, slo?: SloContext): Promise<string> => {
     const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, head_sha: pr.headSha };
     const record = (step: string, extra: Record<string, unknown>) => {
@@ -26842,7 +26849,7 @@ async function runSweepPinned(
             currentMergeBaseSha === mainRepair.sha || !deps.updateBranch) unavailable.push("refresh");
         if (!effects || pr.taskId === undefined || input.requeueable !== true || (!deps.fixProgressJudge && rebuilds >= 2)) unavailable.push("rebuild");
         const sloDecision = decideSloRung({
-          blocker: slo.blocker, owner: slo.owner, blockerAgeMs: slo.ageMs, nowMs: now,
+          blocker: slo.blocker, owner: slo.owner, blockerAgeMs: slo.ageMs, deadlineMs: slo.deadlineMs, nowMs: now,
           rungHistory: deps.fixProgressJudge ? rungHistory.filter(row => row.rung === "refresh") : rungHistory, unavailable,
           reasonClass: slo.noOp ? "no-op-hold" : decision.rung === "hold" ? "ladder-hold" : "other",
         });
@@ -26887,9 +26894,12 @@ async function runSweepPinned(
         while (history.filter(row => row.rung === "rebuild").length < rebuilds) {
           history.push({ rung: "rebuild", atMs: now, atThisHead: false });
         }
+        // The ladder (or the SLO rung above) already chose this rebuild, so the judge is asked whatever the age: the
+        // deadline is the age itself, never a fixed clock (W1-T15382).
+        const ageMs = slo?.ageMs ?? 0;
         const progress = await judgeSloRebuild({
           blocker: slo?.blocker ?? "strikes-exhausted", owner: slo?.owner ?? "strike-ladder",
-          blockerAgeMs: Math.max(slo?.ageMs ?? 0, 45 * 60_000), reasonClass: "no-op-hold",
+          blockerAgeMs: ageMs, deadlineMs: ageMs, reasonClass: "no-op-hold",
           nowMs: now, rungHistory: history, unavailable: ["refresh"],
         }, await buildFixProgressInputWithHostedProofs({ redClassNames: prRedClassNames(pr), pendingChecks: pr.pendingRequiredChecks, ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
           currentRed: redCheckNames(pr), ledger: strikeLadderRows, operatorAnswer: pr.pendingAnswer?.constraint }, deps.readHostedProofResults),
@@ -28162,14 +28172,15 @@ async function runSweepPinned(
     const sloBlocker = blockerFields(derived.blocker, priorBlockerByPr.get(pr.prNumber), now, false, undefined, pr.headSha);
     const sloContext: SloContext = {
       blocker: derived.blocker, owner: sloBlocker.blocker_owner, ageMs: sloBlocker.blocker_age_ms,
+      deadlineMs: blockerDeadlineOf(derived.blocker),
       noOp: derived.blocker === "strikes-exhausted" && pr.repeatedFixRefusal !== undefined,
       strikeOwned: strikeLadderDue,
     };
     const sloLadderDue = deps.strikeLadder !== undefined && disposition === "blocked-ambiguous" && !(pr.pendingAnswer && !pr.pendingAnswer.spent) &&
       !deps.dryRun && pr.isPlanFiling !== true &&
       decideSloRung({
-        blocker: sloContext.blocker, owner: sloContext.owner, blockerAgeMs: sloContext.ageMs, nowMs: now,
-        reasonClass: sloContext.noOp ? "no-op-hold" : "other",
+        blocker: sloContext.blocker, owner: sloContext.owner, blockerAgeMs: sloContext.ageMs,
+        deadlineMs: sloContext.deadlineMs, nowMs: now, reasonClass: sloContext.noOp ? "no-op-hold" : "other",
         rungHistory: sloRungHistory(strikeLadderRows, {
           taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha, mainSha: mainRepair?.sha })
           .filter(row => !deps.fixProgressJudge || row.rung === "refresh"),
@@ -28928,7 +28939,8 @@ async function runSweepPinned(
     const heldEscalationSlo: SloContext | undefined = deps.strikeLadder !== undefined && disposition === "refused-escalate" &&
       !deps.dryRun && pr.isPlanFiling !== true && !(pr.pendingAnswer && !pr.pendingAnswer.spent) &&
       Number.isFinite(heldAgeMs) && heldAgeMs >= HELD_ESCALATION_SLO_MS
-      ? { blocker: "escalated", owner: "NONE", ageMs: heldAgeMs, noOp: true, strikeOwned: false, held: reason } : undefined;
+      ? { blocker: "escalated", owner: "NONE", ageMs: heldAgeMs, deadlineMs: HELD_ESCALATION_SLO_MS, noOp: true, strikeOwned: false,
+        held: reason } : undefined;
     byDisposition[disposition]++;
     const isContradictory = disposition === "blocked-ambiguous" && reason === CONTRADICTORY_REASON && !strikeLadderDue && !sloLadderDue;
     const contradictionKey = isContradictory ? contradictoryKey(pr, ledgerLines) : undefined;

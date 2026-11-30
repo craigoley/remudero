@@ -7,7 +7,7 @@ import type { Config } from "#src/lib/config.js";
 import type { IssueGateway, OpenIssue } from "#src/lib/escalate.js";
 import type { Plan } from "#src/lib/plan.js";
 import {
-  BLOCKER_SLO_MS, blockerFields, decideSloRung, PR_BLOCKER_OWNERS, PR_BLOCKERS, priorBlockersFromLedger,
+  blockerDeadlineMs, blockerDwellFromLedger, blockerFields, decideSloRung, PR_BLOCKER_OWNERS, PR_BLOCKERS, priorBlockersFromLedger,
   SLO_CLIMBING_BLOCKERS, type PrBlocker, type SloRungInput, type SloRungTaken,
 } from "#src/lib/pr-blocker.js";
 import {
@@ -20,13 +20,29 @@ const MIN = 60_000;
 const NOW = Date.parse("2026-10-04T12:00:00.000Z");
 const stamp = (offset = 0) => new Date(NOW + offset).toISOString();
 
+/** W1-T15382: the deadline is measured, not fixed. Twenty cleared episodes of `blocker` lasting `first`..`first + 19`
+ *  minutes, each on its own PR, ended by an awaiting-arm row; their nearest-rank p95 is `first + 18` minutes. */
+function clearedDwell(blocker: PrBlocker, firstMin: number, firstPr = 7000): Record<string, unknown>[] {
+  return Array.from({ length: 20 }, (_, i) => {
+    const start = NOW - 30 * 24 * 60 * MIN + i * 24 * 60 * MIN;
+    return [
+      { step: "sweep.disposed", pr_number: firstPr + i, blocker, blocker_since: stamp(start - NOW), ts: stamp(start - NOW) },
+      { step: "sweep.disposed", pr_number: firstPr + i, blocker: "awaiting-arm", blocker_since: stamp(start - NOW + (firstMin + i) * MIN),
+        ts: stamp(start - NOW + (firstMin + i) * MIN) },
+    ];
+  }).flat();
+}
+/** The strike ladder's measured deadline in these fixtures: the p95 of 27..46 minutes. */
+const DWELL = clearedDwell("strikes-exhausted", 27);
+const DEADLINE = blockerDeadlineMs(blockerDwellFromLedger(DWELL), "strikes-exhausted")!;
+
 const input = (over: Partial<SloRungInput> = {}): SloRungInput => ({
   blocker: "strikes-exhausted", owner: "strike-ladder", reasonClass: "other",
-  blockerAgeMs: BLOCKER_SLO_MS + MIN, rungHistory: [], nowMs: NOW, ...over,
+  blockerAgeMs: DEADLINE + MIN, deadlineMs: DEADLINE, rungHistory: [], nowMs: NOW, ...over,
 });
 
 test("every blocked-ambiguous source in DISPOSITION_RULES maps to a rung with a deadline", () => {
-  assert.equal(BLOCKER_SLO_MS, 45 * MIN);
+  assert.equal(DEADLINE, 45 * MIN, "the fixture's measured deadline is the p95 of its cleared dwell");
   const sources: Array<{ source: string; blocker: PrBlocker }> = [];
   DISPOSITION_RULES.forEach((rule, i) => {
     if (rule.disposition === "blocked-ambiguous") sources.push({ source: `DISPOSITION_RULES[${i}]`, blocker: rule.blocker });
@@ -51,8 +67,8 @@ test("every blocked-ambiguous source in DISPOSITION_RULES maps to a rung with a 
     const owner = PR_BLOCKER_OWNERS[blocker];
     const over = decideSloRung(input({ blocker, owner }));
     assert.notEqual(over.rung, "none", `${source} (${blocker}) takes no rung past its deadline`);
-    assert.equal(over.deadlineMs, BLOCKER_SLO_MS, source);
-    assert.equal(decideSloRung(input({ blocker, owner, blockerAgeMs: BLOCKER_SLO_MS - 1 })).rung, "none", `${source} under SLO`);
+    assert.equal(over.deadlineMs, DEADLINE, source);
+    assert.equal(decideSloRung(input({ blocker, owner, blockerAgeMs: DEADLINE - 1 })).rung, "none", `${source} under SLO`);
   }
   // Every owner-NONE blocker climbs, whether or not it is in the explicit set.
   for (const blocker of PR_BLOCKERS) {
@@ -65,7 +81,7 @@ test("every blocked-ambiguous source in DISPOSITION_RULES maps to a rung with a 
 test("a no-op hold older than 45 minutes rebuilds without refreshing", () => {
   const noOp = input({ reasonClass: "no-op-hold" });
   assert.equal(decideSloRung(noOp).rung, "rebuild");
-  assert.equal(decideSloRung({ ...noOp, blockerAgeMs: BLOCKER_SLO_MS - 1 }).rung, "none");
+  assert.equal(decideSloRung({ ...noOp, blockerAgeMs: DEADLINE - 1 }).rung, "none");
   // The same age with an ordinary blocker climbs from refresh.
   assert.equal(decideSloRung(input()).rung, "refresh");
   // A rebuild that cannot run falls to the digest, never back to refresh.
@@ -106,15 +122,15 @@ test("a replay of #8954's hold rows yields a rung action within 45 minutes", () 
     const fields = blockerFields("strikes-exhausted", priorBlockersFromLedger(rows).get(8954), now);
     const d = decideSloRung({
       blocker: fields.blocker, owner: fields.blocker_owner, reasonClass: "no-op-hold",
-      blockerAgeMs: fields.blocker_age_ms, rungHistory: [], nowMs: now,
+      blockerAgeMs: fields.blocker_age_ms, deadlineMs: DEADLINE, rungHistory: [], nowMs: now,
     });
     if (d.rung !== "none") { actions++; firstActionAt.at ??= now; firstActionAt.rung ??= d.rung; }
     rows.push({ step: "sweep.disposed", pr_number: 8954, acted: false, ts: new Date(now).toISOString(), ...fields });
   }
   assert.ok(firstActionAt.at !== undefined, "the replay yields no rung action at all");
   assert.equal(firstActionAt.rung, "rebuild");
-  assert.ok(firstActionAt.at - start <= BLOCKER_SLO_MS + 2 * MIN, `first action ${(firstActionAt.at - start) / MIN} min in`);
-  assert.ok(firstActionAt.at - start >= BLOCKER_SLO_MS, "never before the SLO");
+  assert.ok(firstActionAt.at - start <= DEADLINE + 2 * MIN, `first action ${(firstActionAt.at - start) / MIN} min in`);
+  assert.ok(firstActionAt.at - start >= DEADLINE, "never before the SLO");
   assert.ok(actions > 400, "once over the SLO every pass has a rung to take until one is recorded");
 });
 
@@ -134,11 +150,13 @@ function basePr(over: Partial<OpenPrView> = {}): OpenPrView {
   };
 }
 
-function fixture(t: { after: (fn: () => void) => void }, ageMin: number, extraRows: Record<string, unknown>[] = []) {
+function fixture(t: { after: (fn: () => void) => void }, ageMin: number, extraRows: Record<string, unknown>[] = [],
+  dwell: Record<string, unknown>[] = DWELL) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}slo-rung-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "state"));
   const rows: Record<string, unknown>[] = [
+    ...dwell,
     { step: "fix.dispatch", task_id: "W1-T4270", head_sha: "old-head", ts: stamp(-2000), strike: 1 },
     { step: "sweep.disposed", pr_number: 8954, blocker: "strikes-exhausted", blocker_since: stamp(-ageMin * MIN), ts: stamp(-MIN) },
     ...extraRows,
@@ -197,6 +215,30 @@ test("runSweep: the same no-op hold inside its SLO takes the ordinary ladder and
   await f.sweep([basePr({ repeatedFixRefusal: "the worker changed nothing" })]);
   assert.deepEqual(f.calls, ["refresh"]);
   assert.equal(f.logs.some(l => l.step === "sweep.slo_rung"), false);
+});
+
+test("W1-T15382 criterion 1: each blocker class's deadline is the p95 of its own cleared dwell — runSweep reads it from the pass's ledger lines", async (t) => {
+  // The same 50-minute no-op hold: past a strike ladder whose cleared dwell runs 27..46 minutes, inside one whose runs
+  // 2..21 hours, and the slow history of another class leaves the strike ladder's own deadline where it was.
+  const slow = clearedDwell("strikes-exhausted", 120);
+  const fast = fixture(t, 50, [], [...DWELL, ...clearedDwell("conflict", 120, 8000)]);
+  await fast.sweep([basePr({ repeatedFixRefusal: "the worker changed nothing" })]);
+  assert.deepEqual(fast.calls, ["close"], "past its own class's p95, the hold rebuilds");
+  assert.equal(fast.logs.find(l => l.step === "sweep.slo_rung")?.extra.rung, "rebuild");
+  const patient = fixture(t, 50, [], slow);
+  await patient.sweep([basePr({ repeatedFixRefusal: "the worker changed nothing" })]);
+  assert.deepEqual(patient.calls, ["refresh"], "inside its own class's p95, the ordinary ladder acts");
+  assert.equal(patient.logs.some(l => l.step === "sweep.slo_rung"), false);
+});
+
+test("W1-T15382 criterion 2: a cold class falls back to the pooled p95, never a literal — runSweep takes no rung by age on an unmeasured deadline", async (t) => {
+  const f = fixture(t, 24 * 60, [], []);
+  await f.sweep([basePr({ repeatedFixRefusal: "the worker changed nothing" })]);
+  assert.equal(f.logs.some(l => l.step === "sweep.slo_rung"), false, "a day-old hold with no cleared dwell anywhere is not ruled stuck by age");
+  const pooled = fixture(t, 50, [], clearedDwell("conflict", 27, 8000));
+  await pooled.sweep([basePr({ repeatedFixRefusal: "the worker changed nothing" })]);
+  assert.equal(pooled.logs.find(l => l.step === "sweep.slo_rung")?.extra.rung, "rebuild",
+    "a strike ladder with no history of its own reads the pooled p95");
 });
 
 test("runSweep: a second rebuild for the same task on the same UTC day opens the digest instead", async (t) => {

@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import * as wip from "#src/lib/adaptive-wip.js";
 import * as incidents from "#src/lib/incident-invariants.js";
-import { BLOCKER_SLO_MS, PR_BLOCKERS } from "#src/lib/pr-blocker.js";
+import { blockerDeadlineMs, blockerDwellFromLedger, PR_BLOCKERS } from "#src/lib/pr-blocker.js";
 
 /**
  * W1-T9673 — W1-T9633 (#12044) added security-alert-hold and security-unknown-hold to pr-blocker.ts, for a
@@ -32,9 +32,19 @@ test("W1-T9673: every pr-blocker.ts blocker is classified by the wip bound and t
   assert.deepEqual(Object.keys(green).filter((b) => !known.has(b)), [], "no stale blocker name in the incident rule");
 });
 
+/** W1-T15382: twenty cleared security-alert-hold episodes of 1..20 hours, each ended by an awaiting-arm row. */
+const DWELL = Array.from({ length: 20 }, (_, i) => {
+  const start = NOW - 30 * 24 * 3_600_000 + i * 24 * 3_600_000;
+  return [disposed(100 + i, "security-alert-hold", 0, start), disposed(100 + i, "awaiting-arm", 0, start + (i + 1) * 3_600_000)];
+}).flat();
+
 test("W1-T9673: a security hold past its slo counts as a stuck owned pr", () => {
-  const past = BLOCKER_SLO_MS + 60_000;
+  const dwell = blockerDwellFromLedger(DWELL);
+  const deadline = blockerDeadlineMs(dwell, "security-alert-hold")!;
+  assert.equal(blockerDeadlineMs(dwell, "security-unknown-hold"), deadline, "a cold class reads the pooled deadline");
+  const past = deadline + 60_000;
   const lines = [
+    ...DWELL,
     disposed(1, "security-alert-hold", past),
     disposed(2, "security-unknown-hold", past),
     disposed(3, "security-alert-hold", 5 * 60_000),
@@ -42,7 +52,7 @@ test("W1-T9673: a security hold past its slo counts as a stuck owned pr", () => 
   ];
   assert.equal(wip.deriveStuckOwnedCount(lines, [1, 2, 3, 4], NOW), 2,
     "both security holds past the SLO are stuck; one under it and awaiting-arm are not");
-  assert.equal(wip.deriveStuckOwnedCount(lines, [3], NOW + BLOCKER_SLO_MS), 1, "a young hold turns stuck as it ages");
+  assert.equal(wip.deriveStuckOwnedCount(lines, [3], NOW + deadline), 1, "a young hold turns stuck as it ages");
 });
 
 test("W1-T9673: green work waiting counts a security-held pr and names its blocker", () => {

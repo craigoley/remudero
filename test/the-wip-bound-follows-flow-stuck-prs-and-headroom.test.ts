@@ -24,6 +24,9 @@ test("a queue of mostly stuck PRs still admits new work", async () => {
     ...[5, 6, 7].map((n) => disposed(n, "own-red", 120)),
     disposed(8, "operator-hold", 1),
     disposed(9, "awaiting-ci", 300),
+    // W1-T15382: the SLO is measured; one cleared hour-long episode on an unowned PR is the pooled dwell deadline.
+    { ts: new Date(NOW - 10 * 3_600_000).toISOString(), step: "sweep.disposed", pr_number: 100, blocker: "awaiting-ci" },
+    { ts: new Date(NOW - 9 * 3_600_000).toISOString(), step: "sweep.disposed", pr_number: 100, blocker: "awaiting-arm" },
   ];
   const flow = assembleAdaptiveQueueFlow({
     lines, ownedPrNumbers: owned, nowMs: NOW, baseLimit: BASE.wipLimit, trailingMergedCount: 0, readHeadroom: () => 0.6,
