@@ -2120,7 +2120,9 @@ export async function daemonCommand(
     ...(readPlane ? [{ resource: "read_plane", close: stopReadPlane }] : []),
   ];
   // W1-T14873: the SRE lane page reads the whole ledger union; the exit waits for it only after the lock is released.
-  const afterRelease: Array<{ resource: string; settled: Promise<void> }> = [];
+  const afterRelease: AfterReleaseWork[] = [];
+  // W1-T15431: the boot SRE lane page; an exit still reading it hands it to the successor's boot instead of waiting.
+  const srePage = sreLanePageHandoff();
   // W1-T14916: after the release, the in-flight page still finishes but no new sweep pass or worker starts.
   const retirement = createDaemonRetirement(log);
   try {
@@ -3202,9 +3204,9 @@ export async function daemonCommand(
                 // and dropped when off; either way one `sre_lane.started`/`sre_lane.disabled` row
                 // says so. `state/SRE_LANE_OFF` stays the pause switch.
                 ...(await daemonSreLaneEnabled(config.root, repoRoot, log, {
-                  escalate: (info) => escalateSreLaneUnresolved(info, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
-                  clear: (info) => escalateSreLaneUnresolvedCleared(info, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
-                }, (paged) => { afterRelease.push({ resource: "sre_lane_page", settled: paged }); }) ? [
+                  escalate: (info) => escalateSreLaneUnresolved(info, { owner: target.owner, repo: target.repo, ledgerPath, runId }, srePage.mayWrite),
+                  clear: (info) => escalateSreLaneUnresolvedCleared(info, { owner: target.owner, repo: target.repo, ledgerPath, runId }, srePage.mayWrite),
+                }, (paged) => { afterRelease.push({ resource: "sre_lane_page", settled: srePage.track(paged), handOff: srePage.handOff }); }) ? [
                   startBoundedDaemonSreLane(
                     (mergedLastDay) => daemonSreLaneInput({
                       stateDir: join(config.root, "state"),
@@ -3576,7 +3578,7 @@ export async function closeDaemonCleanup(
   log: (step: string, extra?: Record<string, unknown>) => void,
   clock: Pick<Clock, "now">,
   /** W1-T14873: work the exit still finishes, but only after the drain lock is released, so no successor waits on it. */
-  afterRelease: Array<{ resource: string; settled: Promise<void> }> = [],
+  afterRelease: AfterReleaseWork[] = [],
   /** W1-T14916: called once every resource, the drain lock last, is released, before the after-release work settles. */
   onReleased?: () => void,
 ): Promise<void> {
@@ -3614,9 +3616,11 @@ export async function closeDaemonCleanup(
   }
   if (!releasedInStep) onReleased?.();
   if (afterRelease.length === 0) return;
-  const afterMs: Record<string, number> = {};
+  const afterMs: Record<string, number | boolean> = {};
   const afterStartMs = clock.now();
-  for (const { resource, settled } of afterRelease) {
+  for (const { resource, settled, handOff } of afterRelease) {
+    // W1-T15431: work still in a phase a successor repeats is handed off, never waited on; its row says so.
+    if (handOff?.() === true) { afterMs[`${resource}_handed_off`] = true; continue; }
     const settleStartMs = clock.now();
     await settled.catch((error: unknown) => { console.error("daemon after-release work failed", { resource, error: String(error) }); });
     afterMs[`${resource}_ms`] = clock.now() - settleStartMs;
@@ -3627,6 +3631,41 @@ export async function closeDaemonCleanup(
     // A timing row that cannot be written changes nothing: the lock is already released.
     console.error("daemon after-release reporting failed", { error: String(error) });
   }
+}
+
+/** W1-T14873 / W1-T15431: work an exit finishes after the drain lock is released. */
+export interface AfterReleaseWork {
+  resource: string;
+  settled: Promise<void>;
+  /** True when the work is still in a phase its successor repeats: the exit then stops waiting for it. */
+  handOff?: () => boolean;
+}
+
+/**
+ * W1-T15431: the boot SRE lane page reads the whole ledger union, then writes (closes or opens an issue, then a ledger
+ * row). An exit held on that read for 320 s to 1357 s on 11-30, long after the successor owned the lane, and the
+ * successor's own boot runs the same page. So an exit that finds the page still reading hands it off: the page
+ * then never writes, and the process exits. A page already writing is waited on, so no issue is left half done.
+ */
+export function sreLanePageHandoff(): {
+  mayWrite: () => boolean;
+  handOff: () => boolean;
+  track: (paged: Promise<void>) => Promise<void>;
+} {
+  let phase: "reading" | "writing" | "settled" | "handed_off" = "reading";
+  return {
+    mayWrite: () => {
+      if (phase === "handed_off") return false;
+      phase = "writing";
+      return true;
+    },
+    handOff: () => {
+      if (phase !== "reading") return false;
+      phase = "handed_off";
+      return true;
+    },
+    track: (paged) => paged.finally(() => { if (phase !== "handed_off") phase = "settled"; }),
+  };
 }
 
 /** W1-T14916: once a retiring daemon releases its drain lock, the successor owns the sweeps and their workers. */
