@@ -32431,45 +32431,67 @@ async function runSweepPinned(
         ...(target.updateReason === undefined ? {} : { update_reason: target.updateReason }),
         ...(target.matchingBaseFiles === undefined ? {} : { matching_base_files: target.matchingBaseFiles }),
       };
-      appendLine(deps.ledgerPath, {
-        run_id: deps.runId,
-        task_id: target.taskId ?? "SWEEP",
-        step: "sweep.update_branch.attempted",
-        pr_number: target.prNumber,
-        pr_url: target.prUrl,
-        head_sha: target.headSha,
-        ...staleWorkflowFields,
-        ...behindFields,
-        ...updateReasonFields,
-      });
-      try {
-        const outcome = await deps.updateBranch(target);
-        const updatedHead = outcome === "updated" ? await confirmedUpdateHead(deps, viewOf(target), target.headSha) : {};
+      // W1-T15400: the same live re-read the light pass makes, before the attempted row. A merged,
+      // closed or moved target stands down; an unreadable read refreshes as before.
+      const live = await readLiveBeforeRefresh(deps.readLiveState, viewOf(target));
+      const notOpen = refreshNotOpenReason(live, target.headSha);
+      if (notOpen !== undefined) {
         appendLine(deps.ledgerPath, {
           run_id: deps.runId,
           task_id: target.taskId ?? "SWEEP",
-          step: `sweep.update_branch.${outcome}`,
+          step: "sweep.update_branch.skipped_not_open",
           pr_number: target.prNumber,
           pr_url: target.prUrl,
           head_sha: target.headSha,
-          ...updatedHead,
+          reason: notOpen,
+          ...notOpenLiveFields(live),
           ...staleWorkflowFields,
           ...behindFields,
           ...updateReasonFields,
         });
-      } catch (e) {
+      } else {
         appendLine(deps.ledgerPath, {
           run_id: deps.runId,
           task_id: target.taskId ?? "SWEEP",
-          step: "sweep.update_branch.error",
+          step: "sweep.update_branch.attempted",
           pr_number: target.prNumber,
           pr_url: target.prUrl,
           head_sha: target.headSha,
-          error: String((e as Error)?.message ?? e),
           ...staleWorkflowFields,
           ...behindFields,
           ...updateReasonFields,
         });
+        try {
+          const outcome = await deps.updateBranch(target);
+          const updatedHead = outcome === "updated" ? await confirmedUpdateHead(deps, viewOf(target), target.headSha) : {};
+          appendLine(deps.ledgerPath, {
+            run_id: deps.runId,
+            task_id: target.taskId ?? "SWEEP",
+            step: `sweep.update_branch.${outcome}`,
+            pr_number: target.prNumber,
+            pr_url: target.prUrl,
+            head_sha: target.headSha,
+            ...updatedHead,
+            ...staleWorkflowFields,
+            ...behindFields,
+            ...updateReasonFields,
+          });
+        } catch (e) {
+          const error = updateBranchErrorText(e);
+          appendLine(deps.ledgerPath, {
+            run_id: deps.runId,
+            task_id: target.taskId ?? "SWEEP",
+            step: "sweep.update_branch.error",
+            pr_number: target.prNumber,
+            pr_url: target.prUrl,
+            head_sha: target.headSha,
+            error,
+            ...staleWorkflowFields,
+            ...behindFields,
+            ...updateReasonFields,
+            ...headRefGoneOverride(error),
+          });
+        }
       }
     }
   }
@@ -32801,6 +32823,50 @@ export function selectLightPassReadyOverlap(
     waiting: refreshAdmissionWaiters(lines) };
 }
 
+/** W1-T14315/W1-T15400 — the ONE live re-read every refresh slot makes immediately before its
+ *  update-branch write: the open-PR snapshot predates the base facts, so a PR that merged, closed
+ *  or was pushed since must stand down rather than be written. A thrown or rejected read is an
+ *  unread one (`ok: false`), and an unread one refreshes as before (fail-open). */
+function readLiveBeforeRefresh(
+  readLiveState: SweepDeps["readLiveState"], pr: OpenPrView,
+): Promise<LiveStateResult | undefined> {
+  return Promise.resolve().then(() => readLiveState?.(pr)).catch((): LiveStateResult => ({ ok: false }));
+}
+
+/** W1-T14315/W1-T15400 — why a refresh target read live is no longer the open PR at the selected
+ *  head, or `undefined` when it is (or the read failed, which never stands a refresh down). */
+function refreshNotOpenReason(live: LiveStateResult | undefined, selectedHeadSha: string): string | undefined {
+  if (live?.ok !== true) return undefined;
+  return terminalStateReason(live.state) ??
+    (live.headSha !== undefined && live.headSha !== selectedHeadSha
+      ? `head moved from ${selectedHeadSha} to ${live.headSha}` : undefined);
+}
+
+/** The live facts a `sweep.update_branch.skipped_not_open` row carries beside its reason. */
+function notOpenLiveFields(live: LiveStateResult | undefined): Record<string, string> {
+  return {
+    ...(live?.state === undefined ? {} : { live_state: live.state }),
+    ...(live?.headSha === undefined ? {} : { live_head_sha: live.headSha }),
+  };
+}
+
+/** GitHub's 422 refusal of an update-branch on a PR whose head branch is gone ("head ref does not exist"). */
+const HEAD_REF_GONE = /\bhead ref does not exist\b/i;
+
+/** The raw text of a failed update-branch call. */
+function updateBranchErrorText(e: unknown): string {
+  return String((e as Error)?.message ?? e);
+}
+
+/** W1-T15400 — what a refresh's `.error` row becomes when its failure is a gone head branch. A catch
+ *  that wrote every failure as `.error` collapsed two remedies into one: a PR whose head branch was
+ *  deleted (it merged or closed between the snapshot and the write) needs nothing, while any other
+ *  failure is a fault someone can act on. Spread AFTER the `.error` fields: the gone-branch refusal
+ *  is recorded as not open, its raw text kept in `error`; every other failure stays `.error`. */
+function headRefGoneOverride(error: string): { step?: "sweep.update_branch.skipped_not_open"; reason?: string } {
+  return HEAD_REF_GONE.test(error) ? { step: "sweep.update_branch.skipped_not_open", reason: "head ref deleted" } : {};
+}
+
 export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-overlap refresh, once per light pass
   openPrs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "ledgerPath" | "runId" | "updateBranch" | "mergeQueue" | "readActionsStatusSummary" |
@@ -32863,9 +32929,7 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
       ...(c.matchingBaseFiles === undefined ? {} : { matching_base_files: c.matchingBaseFiles }),
       source: "light_pass",
     });
-    const readLive = (selected: ArmedStalledPr) => Promise.resolve()
-      .then(() => deps.readLiveState?.(byNumber.get(selected.prNumber)!))
-      .catch((): LiveStateResult => ({ ok: false }));
+    const readLive = (selected: ArmedStalledPr) => readLiveBeforeRefresh(deps.readLiveState, byNumber.get(selected.prNumber)!);
     // W1-T14315: the snapshot predates the base facts, so a PR that merged since reads its own files as main
     // moving under it. Each selected PR is read live before its write; a merged, closed or moved one stands
     // down and the slot passes to the next eligible candidate. An unreadable read refreshes as before.
@@ -32877,13 +32941,10 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
       if (!target) return undefined;
       const selected = target;
       const live = await (timing ? timing.measure("ready_update", () => readLive(selected)) : readLive(selected));
-      const notOpen = live?.ok !== true ? undefined : terminalStateReason(live.state) ??
-        (live.headSha !== undefined && live.headSha !== selected.headSha
-          ? `head moved from ${selected.headSha} to ${live.headSha}` : undefined);
+      const notOpen = refreshNotOpenReason(live, selected.headSha);
       if (notOpen === undefined) break;
       appendLine(deps.ledgerPath, { ...rowFor(selected), step: "sweep.update_branch.skipped_not_open", reason: notOpen,
-        ...(live?.state === undefined ? {} : { live_state: live.state }),
-        ...(live?.headSha === undefined ? {} : { live_head_sha: live.headSha }) });
+        ...notOpenLiveFields(live) });
       pool = pool.filter((c) => c !== selected);
     }
     const chosen = target;
@@ -32896,7 +32957,8 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
       const outcome = await (timing ? timing.measure("ready_update", update) : update());
       appendLine(deps.ledgerPath, { ...row, step: `sweep.update_branch.${outcome}` });
     } catch (e) {
-      appendLine(deps.ledgerPath, { ...row, step: "sweep.update_branch.error", error: String((e as Error)?.message ?? e) });
+      const error = updateBranchErrorText(e);
+      appendLine(deps.ledgerPath, { ...row, step: "sweep.update_branch.error", error, ...headRefGoneOverride(error) });
     }
     return target.prNumber;
   } finally {
