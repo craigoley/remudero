@@ -1869,10 +1869,7 @@ import { prBodyDigest } from "./lib/sweep.js";
 import { diagnoseBodyDefects, rewriteCriterionProofs } from "./lib/body-repair.js";
 import { criterionFieldTampered, filingSelfCreditCheck, missingReviewReuseFact, priorPostedReviewRow, proofChildEnv, proofSandboxArgv, proofSandboxStatus, ProofSandboxUnavailableError } from "./lib/review.js";
 import { inertAcceptanceProofs, PR_BODY_ACCEPTANCE_GRAMMAR } from "./lib/proof-grammar.js";
-import {
-  type BaseProofGrader, diffAnchor, diffAnchorCandidates, mainRepairAcceptanceFor, revertDiffTestCriteria,
-  selectRevertProofs, withoutStaleRepairProofs,
-} from "./lib/main-repair-acceptance.js";
+import { type BaseProofGrader, diffAnchor, diffAnchorCandidates, mainRepairAcceptanceFor, revertDiffTestCriteria, selectRevertProofs, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
 import { checkProofBaseGrader } from "./lib/repair-proof-grader.js";
 export { diffAnchor };
 export type { DiffAnchor, DiffAnchorUnavailableReason } from "./lib/main-repair-acceptance.js";
