@@ -537,6 +537,7 @@ function sweepFixture(amend: () => Promise<string>, options: {
   judge?: (e: Escalation) => Promise<EscalationJudgeVerdict>;
   defaultRelabel?: boolean;
   execAsync?: GhAsyncExecutor;
+  commentFailure?: Error;
   body?: () => string;
   history?: (birth: Record<string, unknown>) => Record<string, unknown>[];
 } = {}) {
@@ -549,7 +550,7 @@ function sweepFixture(amend: () => Promise<string>, options: {
   const logged: Array<{ step: string; extra?: Record<string, unknown> }> = [];
   const issues = {
     listOpen: (label: string) => label === NEEDS_HUMAN_LABEL ? [{ number: 41, url, title: subject.summary, body: options.body?.() ?? `**Task:** ${subject.taskId}\n` }] : [],
-    comment: (_url: string, body: string) => { comments.push(body); },
+    comment: (_url: string, body: string) => { comments.push(body); if (options.commentFailure) throw options.commentFailure; },
   } as unknown as IssueGateway;
   const birth = {
     ts: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString(), step: "escalation.issue_opened",
@@ -598,6 +599,30 @@ test("W1-T15408: an edited issue body cannot repeat a successful auto-resolve", 
   body = "**Task:** W1-TS\nOperator note: edited after the first action";
   await f.run();
   assert.equal(amendments, 1, "the same escalation issue is auto-resolved at most once");
+  assert.equal(rows(f.lp).filter((r) => r.step === "escalation.auto_resolve_started" && r.issue_url === f.url).length, 1);
+});
+
+test("W1-T15408: a failed issue comment cannot hide a successful auto-resolve receipt", async () => {
+  let body = "**Task:** W1-TS\nOperator note: original";
+  let includePriorRows = false;
+  let amendments = 0;
+  const f = sweepFixture(async () => {
+    amendments++;
+    return "https://github.com/o/r/pull/1 proposes the proof amendment; decline it to undo";
+  }, {
+    body: () => body,
+    commentFailure: new Error("GitHub comment failed"),
+    history: (birth) => [birth, ...(includePriorRows ? rows(f.lp) : [])],
+  });
+  await f.run();
+  assert.equal(amendments, 1);
+  assert.equal(rows(f.lp).filter((r) => r.step === "escalation.auto_resolve_started" && r.issue_url === f.url).length, 1,
+    "the executor success receipt is durable before the comment write");
+
+  includePriorRows = true;
+  body = "**Task:** W1-TS\nOperator note: edited after the failed comment";
+  await f.run();
+  assert.equal(amendments, 1, "a failed GitHub comment cannot make the same issue eligible again");
   assert.equal(rows(f.lp).filter((r) => r.step === "escalation.auto_resolve_started" && r.issue_url === f.url).length, 1);
 });
 

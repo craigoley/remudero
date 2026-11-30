@@ -2334,11 +2334,20 @@ export async function triageExistingEscalation(
 ): Promise<void> {
   const route = await runStepsAsync(triageRoute(e, deps, true));
   if (route.queueLabel === NEEDS_HUMAN_LABEL) throw new Error("auto-resolve declined; retain needs-human");
+  // The executor has succeeded. Persist its stable issue receipt before fallible GitHub writes so
+  // a relabel/comment failure cannot make a later stale rejudge execute the same action again.
+  if (route.step === "escalation.auto_resolve_started") {
+    appendLedger(deps.ledgerPath, {
+      run_id: deps.runId, task_id: e.taskId, step: route.step, issue_url: url, ...route.extra,
+    });
+  }
   await relabel(url, route.queueLabel);
   if (route.firstComment) await deps.issues.comment?.(url, route.firstComment);
-  appendLedger(deps.ledgerPath, {
-    run_id: deps.runId, task_id: e.taskId, step: route.step, issue_url: url, ...route.extra,
-  });
+  if (route.step !== "escalation.auto_resolve_started") {
+    appendLedger(deps.ledgerPath, {
+      run_id: deps.runId, task_id: e.taskId, step: route.step, issue_url: url, ...route.extra,
+    });
+  }
   const pending = route.pending;
   if (pending === undefined || pending.cfg.observe === undefined || !deps.issues.closeWithComment) return;
   const observed = await pending.cfg.observe(e, pending.action, pending.effect);
