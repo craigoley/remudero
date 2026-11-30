@@ -7594,12 +7594,12 @@ export function verdictFlipSamples(rows: readonly Record<string, unknown>[],
       if (verdict?.reviewContractDigest !== key.contractDigest) continue;
       if (verdict.verdictFlipMajority !== undefined) {
         const majority = verdict.verdictFlipMajority as { rawMet?: unknown; met?: unknown; samples?: unknown } | null;
-        const rawMet = majority?.rawMet, majorityMet = majority?.met;
+        const rawMet = majority?.rawMet, majorityMet = majority?.met, sampleCount = majority?.samples;
         // A malformed majority record is not a legacy row: falling back to the rewritten criteria would lose the
         // raw sample again and could manufacture a majority. Legacy posted rows have no marker and remain readable.
         if (!Array.isArray(rawMet) || rawMet.length !== key.count || !rawMet.every((m) => typeof m === "boolean") ||
             !Array.isArray(majorityMet) || majorityMet.length !== key.count || !majorityMet.every((m) => typeof m === "boolean") ||
-            !Number.isInteger(majority?.samples) || Number(majority?.samples) < 3) continue;
+            typeof sampleCount !== "number" || !Number.isInteger(sampleCount) || sampleCount < 3) continue;
         met = rawMet as boolean[];
       } else met = metsOf(verdict, key.count);
     } else if (row.step === "review.semantic_incomplete" && row.reason === VERDICT_FLIP_TIEBREAK) {

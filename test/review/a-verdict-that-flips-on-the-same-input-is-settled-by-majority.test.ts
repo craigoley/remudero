@@ -208,6 +208,12 @@ test("W1-T15409 criterion 2: samples count only the same PR, head, input and con
   assert.deepEqual(review.verdictFlipSamples([row({ decision_verdict: { reviewContractDigest: "c", criteria: [{ met: true }, { met: true }],
     verdictFlipMajority: { rawMet: [false, true], met: [true, true], samples: 3 } } })], key), [[false, true]],
   "a settled row contributes its raw review as a sample, not its rewritten majority");
+  const malformedRows = [undefined, "3", 3.5, 2].map((samples) => row({
+    decision_verdict: { reviewContractDigest: "c", criteria: [{ met: true }, { met: true }],
+      verdictFlipMajority: { rawMet: [false, true], met: [true, true], samples } },
+  }));
+  assert.deepEqual(review.verdictFlipSamples(malformedRows, key), [],
+    "malformed majority counts do not turn rewritten criteria into votes");
   assert.deepEqual(review.decideVerdictFlip([true, false], []), { kind: "agree" });
   assert.deepEqual(review.decideVerdictFlip([true, false], [[true, false]]), { kind: "agree" });
   assert.deepEqual(review.decideVerdictFlip([true, true], [[true, false]]), { kind: "tiebreak", samples: 2 });
