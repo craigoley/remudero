@@ -24175,20 +24175,29 @@ export function createSweepFixAdmissionController(input: {
   const flowRoom = (): number => {
     if (input.fixShare === undefined) return Infinity;
     const claimed = [...(input.flowScope === undefined ? held : flowFixReservations.get(input.flowScope) ?? [])];
-    // A reservation handed off by another controller may still have no matched id here. Pair it
-    // with a live child that appeared after its baseline before counting unpaired live fixes.
+    // A worker can publish its ledger entry without a hand-off (the in-process path), and a hosted
+    // worker appears after hand-off. In both cases its entry must carry the reservation once, even
+    // when a different controller is doing the next admission. Reconcile against the full live set
+    // each time: entries that disappeared free their old pairing, then the tightest baselines pair
+    // first so later reservations cannot steal an earlier reservation's only possible child.
     const live = liveFixes();
     if (live !== undefined) {
       const liveIds = new Set(live.map((entry) => entry.id));
-      const paired = new Set(claimed.map((reservation) => reservation.matched).filter((id): id is string =>
-        id !== undefined && liveIds.has(id)));
       for (const reservation of claimed) {
-        if (!reservation.handed || reservation.matched !== undefined) continue;
-        const child = live.find((entry) => !reservation.baseline?.has(entry.id) && !paired.has(entry.id));
-        if (child !== undefined) {
-          reservation.matched = child.id;
-          paired.add(child.id);
-        }
+        if (reservation.matched !== undefined && !liveIds.has(reservation.matched)) reservation.matched = undefined;
+      }
+      const paired = new Set(claimed.map((reservation) => reservation.matched).filter((id): id is string => id !== undefined));
+      const candidates = (reservation: FlowFixReservation): string[] => live
+        .filter((entry) => !reservation.baseline?.has(entry.id) && !paired.has(entry.id))
+        .map((entry) => entry.id);
+      const unmatched = claimed.filter((reservation) => reservation.matched === undefined)
+        .map((reservation) => ({ reservation, count: candidates(reservation).length }))
+        .sort((a, b) => a.count - b.count);
+      for (const { reservation } of unmatched) {
+        const child = candidates(reservation)[0];
+        if (child === undefined) continue;
+        reservation.matched = child;
+        paired.add(child);
       }
     }
     const paired = new Set(claimed.map((reservation) => reservation.matched));

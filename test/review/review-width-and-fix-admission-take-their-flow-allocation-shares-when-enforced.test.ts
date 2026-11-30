@@ -133,6 +133,45 @@ test("W1-T15012 criterion 1: an enforced allocation gives reviews five lanes dur
   assert.equal(laterPass.claim(pr(5)).admitted, false, "the live child and later claim fill the two-lane share");
   nextShare.release?.();
   handed.release?.();
+
+  const inProcessChildren: Array<{ id: string; workerClass: "fix"; chargeReleased: boolean }> = [];
+  const inProcessInputs = { ...crossPass, flowScope: "in-process-controller", fixShare: 2,
+    readResidents: () => ({ fix: [], review: [], live: inProcessChildren }) };
+  const inProcess = createSweepFixAdmissionController({ surface: "light", ...inProcessInputs });
+  const running = inProcess.claim(pr(6));
+  assert.ok(running.admitted);
+  inProcessChildren.push({ id: "in-process-child", workerClass: "fix", chargeReleased: false });
+  const acrossPass = createSweepFixAdmissionController({ surface: "full", ...inProcessInputs });
+  const secondFix = acrossPass.claim(pr(7));
+  assert.ok(secondFix.admitted, "an in-process child and its reservation consume one share slot across controllers");
+  assert.equal(acrossPass.claim(pr(8)).admitted, false, "the in-process child and second claim fill the share");
+  secondFix.release?.();
+  running.release?.();
+
+  const multipleChildren: Array<{ id: string; workerClass: "fix"; chargeReleased: boolean }> = [];
+  const multipleInputs = { ...crossPass, flowScope: "multiple-handoffs", fixShare: 3,
+    readResidents: () => ({ fix: [], review: [], live: multipleChildren }) };
+  const handingOffMany = createSweepFixAdmissionController({ surface: "light", ...multipleInputs });
+  const firstHandoff = handingOffMany.claim(pr(9));
+  const secondHandoff = handingOffMany.claim(pr(10));
+  assert.ok(firstHandoff.admitted && secondHandoff.admitted);
+  firstHandoff.handOff?.();
+  secondHandoff.handOff?.();
+  multipleChildren.push(
+    { id: "hosted-child-one", workerClass: "fix", chargeReleased: false },
+    { id: "hosted-child-two", workerClass: "fix", chargeReleased: false },
+  );
+  const laterMany = createSweepFixAdmissionController({ surface: "full", ...multipleInputs });
+  const thirdFix = laterMany.claim(pr(11));
+  assert.ok(thirdFix.admitted, "two live hosted children pair with two handoffs across controllers");
+  assert.equal(laterMany.claim(pr(12)).admitted, false, "two children and the third claim fill the share");
+  multipleChildren.splice(0, 1);
+  firstHandoff.release?.();
+  const afterSettlement = createSweepFixAdmissionController({ surface: "light", ...multipleInputs, fixShare: 2 });
+  assert.equal(afterSettlement.claim(pr(13)).admitted, false,
+    "after one child settles, the remaining live child and held claim still consume exactly two slots");
+  thirdFix.release?.();
+  secondHandoff.release?.();
 });
 
 test("W1-T15012 criterion 2: the host budget holds across instances, including zero shares, with legacy fallback", async t => {
