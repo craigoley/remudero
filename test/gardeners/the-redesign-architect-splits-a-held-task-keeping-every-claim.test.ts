@@ -23,7 +23,7 @@ const answer = (value: object) => `REDESIGN: ${JSON.stringify(value)}`;
 function record(id = OPS_ID): string {
   return [
     `- id: ${id}`, "  title: build three parts", "  repo: remudero", "  type: implement",
-    "  verify: auto", "  risk: high # span", "  band_meaning: span", "  depends_on: []", "  priority: 2",
+    "  verify: human", "  risk: high # span", "  band_meaning: span", "  depends_on: [W1-T50]", "  priority: 2",
     "  origin: \"operator-session#example\"",
     `  # refusal-amendment (${id}, run run-example, 2026-11-30T08:00:00.000Z): the worker refused criterion 2`,
     `  #   worker evidence: ${id} is three concerns.`,
@@ -88,6 +88,11 @@ test("W1-T15406 criterion 1: a split answer lands the withdrawn parent and child
     assert.equal(c.status, "queued");
     assert.equal(c.attempts, 0);
     assert.equal(c.risk, original.risk);
+    assert.equal(c.verify, "human", "a non-default verify is carried, not reset");
+    assert.equal(c.verify, original.verify);
+    assert.equal(c.priority, original.priority);
+    assert.deepEqual(c.depends_on, ["W1-T50"]);
+    assert.deepEqual(c.depends_on, original.depends_on);
     assert.equal(c.design, original.design);
     assert.ok(c.files!.every((f) => original.files!.includes(f)));
     assert.match(c.amendment!, /split of W1-T101/);
