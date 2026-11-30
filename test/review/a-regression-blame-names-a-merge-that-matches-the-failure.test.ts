@@ -11,8 +11,8 @@ const classifier = "src/lib/review-outcome-class.ts";
 const emitter = "src/lib/required-semantic-review.ts";
 const review = "src/lib/review.ts";
 const command = "src/cli/commands/review.ts";
-const fixtureImport = (binding: string, file: string) =>
-  `import { ${binding} } from ${JSON.stringify([".", file].join("/"))};`;
+const fixtureImport = (binding: string, file: string, directory = ".") =>
+  `import { ${binding} } from ${JSON.stringify([directory, file].join("/"))};`;
 
 function reviewerLibrary(registries: string[], parser = "Array(count).fill(undefined)") {
   return [
@@ -122,7 +122,7 @@ test("W1-T15039 criterion 1 class: setup refusal follows the failing module impo
   const healthy = commit(repo, "healthy setup path (#130)", {
     [classifier]: `export function classify(input) { if (input.setup_unavailable) return { reason: "${reason}" }; return { reason: "review-gates-complete" }; }`,
     [command]: [
-      `import { resolveMount } from "../../lib/mounts.js";`,
+      fixtureImport("resolveMount", "mounts.js", ["..", "..", "lib"].join("/")),
       "export async function review() {",
       "  try {",
       "    return resolveMount();",
