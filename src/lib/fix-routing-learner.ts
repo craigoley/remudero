@@ -55,9 +55,65 @@ export interface FixArmEvidence {
   priorMean: number;
   priorWeight: number;
   halfLifeMs: number;
+  /** W1-T15387: present only when the caller named a context; per arm key (provider NUL model), each level's evidence. */
+  context?: { routed: FixRoutingContext; levels: Map<string, FixContextEvidence> };
 }
 
 const text = (value: unknown): string | undefined => (typeof value === "string" && value.length > 0 ? value : undefined);
+
+/**
+ * W1-T15387: THE KIND OF RED A ROUND WAS SENT AGAINST. An enum, never free text: a check name or claim a PR controls can
+ * only choose among these, so it can neither grow the key space without bound nor reach a prompt.
+ */
+export type FixRedKind = "ci" | "codeql" | "review-proof" | "review-semantic" | "conflict" | "other";
+
+/** W1-T15387: what one fix round is routed for. `taskId` keys the PR-local level; `roundBucket` (1, 2, or 3 for 3+) is
+ *  counted from the task's earlier dispatches against the same kind of red. */
+export interface FixRoutingContext {
+  taskId?: string;
+  kind: FixRedKind;
+  /** For `ci`, the failing check names with shard indexes folded, lower-cased and sorted; otherwise "". */
+  family: string;
+  roundBucket: 1 | 2 | 3;
+}
+
+/** One context level's decay-weighted evidence for one arm (the PR-local level is not decayed). */
+export interface FixLevelStats { acceptedWeight: number; refusedWeight: number; nEff: number; rounds: number }
+
+/** W1-T15387: the levels below an arm, finest last. A level with no rounds is skipped, so it changes nothing. */
+export const FIX_CONTEXT_LEVELS = ["kind", "family", "local"] as const;
+export type FixContextLevel = (typeof FIX_CONTEXT_LEVELS)[number];
+/** One arm's context evidence: each level's rounds, and `lifted`, their decayed weight taken out of the arm's base. */
+export type FixContextEvidence = Partial<Record<FixContextLevel | "lifted", FixLevelStats>>;
+
+const SHARD_INDEX = /\s*\(?\b\d+\s*(?:\/|of)\s*\d+\)?/g;
+const CODEQL = "codeql";
+
+function checkNames(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((f: unknown) => {
+    const name = typeof f === "string" ? f : f && typeof f === "object" ? text((f as Row).check) ?? text((f as Row).name) : undefined;
+    const folded = name?.replace(SHARD_INDEX, "").trim().toLowerCase();
+    return folded ? [folded] : [];
+  });
+}
+
+/**
+ * W1-T15387: a round's red kind and family from its `fix.dispatch` fields (or the same fields the rung holds before it
+ * spawns). PURE. A conflict mode, a CodeQL check, a CI check, a reviewer-side proof failure, then any unmet claim.
+ */
+export function fixRedKindOf(fields: { mode?: unknown; ci_failures?: unknown; unmet_claims?: unknown;
+  reviewer_proof_failures?: unknown; conflicted_files?: unknown }): { kind: FixRedKind; family: string } {
+  if (fields.mode === "merge-conflict") return { kind: "conflict", family: "" };
+  const checks = [...new Set(checkNames(fields.ci_failures))].sort();
+  if (checks.includes(CODEQL)) return { kind: "codeql", family: "" };
+  if (checks.length > 0) return { kind: "ci", family: checks.join("+") };
+  if (Array.isArray(fields.reviewer_proof_failures) && fields.reviewer_proof_failures.length > 0) return { kind: "review-proof", family: "" };
+  if (Array.isArray(fields.unmet_claims) && fields.unmet_claims.length > 0) return { kind: "review-semantic", family: "" };
+  return { kind: "other", family: "" };
+}
+
+const bucketOf = (index: number): 1 | 2 | 3 => (index <= 1 ? 1 : index === 2 ? 2 : 3);
 
 /**
  * W1-T6028: A SIGNAL-ENDED ROUND THAT PUSHED NOTHING TEACHES THE LEARNER NOTHING. A process ended from outside
@@ -73,7 +129,8 @@ function endedBySignalWithNothingPushed(row: Row): boolean {
 }
 
 /** Fold the ledger's `fix.done` and `fix.ci_not_green` rows into per-(provider, selected_model) evidence. */
-export function fixArmEvidence(rows: readonly Row[], nowMs: number): FixArmEvidence {
+export function fixArmEvidence(rows: readonly Row[], nowMs: number,
+  round?: Omit<FixRoutingContext, "roundBucket">): FixArmEvidence {
   const redShas = new Map<string, Set<string>>();
   const orphanedAssignments = new Set(rows.filter(row => row.step === "worker.attempt"
     && row.worker_failure === "orphaned-by-process-exit").flatMap(row =>
@@ -88,6 +145,51 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number): FixArmEvide
     redShas.set(task, set);
   }
   const byArm = new Map<string, FixArmStats>();
+  // W1-T15387: each round's red kind, family and round index, from the fix.dispatch row its fix.done shares a round_id with.
+  const dispatched = new Map<string, { kind: FixRedKind; family: string; bucket: 1 | 2 | 3 }>();
+  const levels = new Map<string, FixContextEvidence>();
+  let routed: FixRoutingContext | undefined;
+  if (round) {
+    const seenPerTaskKind = new Map<string, number>();
+    const dispatches = rows.filter(row => row.step === "fix.dispatch" && text(row.round_id) !== undefined)
+      .map(row => ({ row, ts: typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN }))
+      .filter(d => !Number.isNaN(d.ts)).sort((a, b) => a.ts - b.ts);
+    for (const { row } of dispatches) {
+      const id = text(row.round_id)!;
+      if (dispatched.has(id)) continue;
+      const { kind, family } = typeof row.red_kind === "string"
+        ? { kind: row.red_kind as FixRedKind, family: text(row.red_family) ?? "" } : fixRedKindOf(row);
+      const counter = `${text(row.task_id) ?? ""}\u0000${kind}`;
+      const index = (seenPerTaskKind.get(counter) ?? 0) + 1;
+      seenPerTaskKind.set(counter, index);
+      dispatched.set(id, { kind, family, bucket: bucketOf(index) });
+    }
+    // The round being routed comes after every dispatch this task already made against this kind of red.
+    const before = round.taskId === undefined ? 0 : seenPerTaskKind.get(`${round.taskId}\u0000${round.kind}`) ?? 0;
+    routed = { ...round, roundBucket: bucketOf(before + 1) };
+  }
+  const foldContext = (key: string, row: Row, task: string | undefined, weight: number, reward: number) => {
+    const round = dispatched.get(text(row.round_id) ?? "");
+    if (!routed || !round || round.kind !== routed.kind) return;
+    const entry = levels.get(key) ?? {};
+    const add = (level: FixContextLevel | "lifted", w: number) => {
+      const stats = entry[level] ?? { acceptedWeight: 0, refusedWeight: 0, nEff: 0, rounds: 0 };
+      stats.acceptedWeight += w * reward;
+      stats.refusedWeight += w * (1 - reward);
+      stats.nEff += w;
+      stats.rounds += 1;
+      entry[level] = stats;
+    };
+    // The levels are DISJOINT, so no round is counted twice: this PR's own rounds against this kind of red, else
+    // rounds at the same family and round bucket, else the rest of the kind. `lifted` is the decayed weight each
+    // takes out of the arm's base, so the base is the arm's record on everything else.
+    // This PR's own rounds weigh in full, undecayed: an arm that keeps failing HERE loses its share HERE.
+    if (routed.taskId !== undefined && task === routed.taskId) add("local", 1);
+    else if (round.family === routed.family && round.bucket === routed.roundBucket) add("family", weight);
+    else add("kind", weight);
+    add("lifted", weight);
+    levels.set(key, entry);
+  };
   let unattributedExcluded = 0;
   let signalExcluded = 0;
   let infrastructureExcluded = 0;
@@ -123,6 +225,7 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number): FixArmEvide
         : FIX_ROUND_REWARD.accepted;
     const weight = 0.5 ** (Math.max(0, nowMs - ts) / FIX_ROUTING_HALF_LIFE_MS);
     const key = `${provider}\u0000${model}`;
+    if (routed) foldContext(key, row, task, weight, reward);
     const arm = byArm.get(key) ?? { provider, model, rounds: 0, acceptedWeight: 0, refusedWeight: 0, nEff: 0 };
     arm.rounds += 1;
     arm.acceptedWeight += weight * reward;
@@ -143,7 +246,29 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number): FixArmEvide
     priorMean: Math.min(Math.max(mean, PRIOR_MEAN_EPSILON), 1 - PRIOR_MEAN_EPSILON),
     priorWeight: FIX_ROUTING_PRIOR_WEIGHT,
     halfLifeMs: FIX_ROUTING_HALF_LIFE_MS,
+    ...(routed ? { context: { routed, levels } } : {}),
   };
+}
+
+/**
+ * W1-T15387: walk an arm's posterior down its context levels. `alpha`/`beta` are the arm's context-free posterior; the
+ * context's own rounds are first taken out, leaving the arm's base. Each level with rounds then takes the level
+ * above's posterior mean as its prior, at the lane's prior weight, plus its own (disjoint) evidence; a level with no
+ * rounds passes the level above through unchanged. So a context the ledger has never seen routes exactly as the
+ * context-free learner did, and no round is counted twice. PURE.
+ */
+export function contextualPosterior(alpha: number, beta: number,
+  levels: FixContextEvidence | undefined, priorWeight: number): { alpha: number; beta: number } {
+  // The arm's base is its record outside this context; the levels then add the context's rounds, coarsest first.
+  let a = alpha - (levels?.lifted?.acceptedWeight ?? 0), b = beta - (levels?.lifted?.refusedWeight ?? 0);
+  for (const level of FIX_CONTEXT_LEVELS) {
+    const stats = levels?.[level];
+    if (!stats || stats.rounds === 0) continue;
+    const mean = a / (a + b);
+    a = priorWeight * mean + stats.acceptedWeight;
+    b = priorWeight * (1 - mean) + stats.refusedWeight;
+  }
+  return { alpha: a, beta: b };
 }
 
 export interface FixRoutingCandidate {
@@ -163,6 +288,8 @@ export interface FixWeighedArm {
   beta: number;
   /** `null`: evidence names this arm but no candidate would serve it at this decision, so it was not drawn. */
   draw: number | null;
+  /** W1-T15387: the context levels that moved this arm's posterior, with their own evidence. */
+  levels?: FixContextEvidence;
 }
 
 export interface FixRoutingWeights {
@@ -178,6 +305,8 @@ export interface FixRoutingWeights {
   signalExcluded: number;
   infrastructureExcluded: number;
   halfLifeMs: number;
+  /** W1-T15387: the context this decision was routed for, when the caller named one. */
+  context?: FixRoutingContext;
 }
 
 /**
@@ -200,8 +329,8 @@ export function fixRoutingWeights(
     const stats = evidence.arms.find((arm) => arm.provider === candidate.provider && arm.model === model);
     const acceptedWeight = stats?.acceptedWeight ?? 0;
     const refusedWeight = stats?.refusedWeight ?? 0;
-    const alpha = evidence.priorWeight * evidence.priorMean + acceptedWeight;
-    const beta = evidence.priorWeight * (1 - evidence.priorMean) + refusedWeight;
+    const { alpha, beta } = contextualPosterior(evidence.priorWeight * evidence.priorMean + acceptedWeight,
+      evidence.priorWeight * (1 - evidence.priorMean) + refusedWeight, evidence.context?.levels.get(key), evidence.priorWeight);
     arms.push({
       provider: candidate.provider,
       model,
@@ -212,6 +341,7 @@ export function fixRoutingWeights(
       alpha,
       beta,
       draw: betaDraw(alpha, beta, seed, key),
+      ...(evidence.context?.levels.get(key) ? { levels: evidence.context.levels.get(key) } : {}),
     });
   }
   const multipliers: Record<string, number> = {};
@@ -252,6 +382,7 @@ export function fixRoutingWeights(
     signalExcluded: evidence.signalExcluded,
     infrastructureExcluded: evidence.infrastructureExcluded,
     halfLifeMs: evidence.halfLifeMs,
+    ...(evidence.context ? { context: evidence.context.routed } : {}),
   };
 }
 
@@ -317,8 +448,11 @@ export function fixRoutingDecisionFields(input: {
         // null: this provider serves a different arm at this decision, so this arm held no share of it.
         p_headroom: p ? p.headroom : null,
         p_final: p ? p.final : null,
+        ...(arm.levels ? { context_levels: arm.levels } : {}),
       };
     }),
+    ...(weights.context ? { context: { kind: weights.context.kind, family: weights.context.family,
+      round_bucket: weights.context.roundBucket, ...(weights.context.taskId ? { task_id: weights.context.taskId } : {}) } } : {}),
     selected_provider: selected.provider,
     ...(selected.model ? { selected_model: selected.model } : {}),
   };
@@ -334,11 +468,11 @@ export interface FixLearnedArms {
 
 const EVIDENCE_TTL_MS = 5 * 60_000;
 const evidenceCache = new Map<string, { at: number; rows: Promise<Row[]> }>();
-const EVIDENCE_STEPS = ["fix.done", "fix.ci_not_green", "worker.attempt"];
-const EVIDENCE_PATTERN = /"fix\.done"|"fix\.ci_not_green"|"worker\.attempt"/;
+const EVIDENCE_STEPS = ["fix.done", "fix.ci_not_green", "worker.attempt", "fix.dispatch"];
+const EVIDENCE_PATTERN = /"fix\.done"|"fix\.ci_not_green"|"worker\.attempt"|"fix\.dispatch"/;
 const EVIDENCE_FIELDS = [
   "step", "ts", "task_id", "sha", "provider", "selected_model", "subtype", "worker_exit",
-  "worker_subtype", "worker_failure", "selection_assignment_id", "pushed_head_sha",
+  "worker_subtype", "worker_failure", "selection_assignment_id", "pushed_head_sha", "round_id",
 ] as const;
 
 interface FixRoutingReadStats {
@@ -351,6 +485,12 @@ function projectEvidence(row: Row): Row {
   for (const field of EVIDENCE_FIELDS) {
     if (Object.hasOwn(row, field)) projected[field] = row[field];
   }
+  // W1-T15387: a dispatch row keeps only its derived red kind and family, never its CI excerpts or claim text.
+  if (row.step === "fix.dispatch") {
+    const { kind, family } = typeof row.red_kind === "string" ? { kind: row.red_kind, family: text(row.red_family) ?? "" } : fixRedKindOf(row);
+    projected.red_kind = kind;
+    projected.red_family = family;
+  }
   return projected;
 }
 
@@ -361,7 +501,7 @@ function projectEvidenceLine(row: Row, line: string): Row {
 async function readEvidence(stateDir: string, since: string, stats?: FixRoutingReadStats): Promise<Row[]> {
   const memo = createLedgerRotationMemo(
     (rows) => rows.filter((row) => typeof row.step === "string" && EVIDENCE_STEPS.includes(row.step)),
-    { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "1" },
+    { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "2" },
       pattern: EVIDENCE_PATTERN, projectLine: projectEvidenceLine },
   );
   const live: Row[] = [];

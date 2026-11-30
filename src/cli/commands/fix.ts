@@ -52,7 +52,7 @@ import { captureCiRemedyComponent, recordCiRemedyExecution, upsertCiRemedyRoundC
 import { loadPlan, loadPlanAtRefAsync, visibleCriteria, type AcceptanceCriterion, type Plan } from "../../lib/plan.js";
 import { loadMounts, mountsPath, type Mount } from "../../lib/mounts.js";
 import { codexCapabilityBelow, codexCapabilityForRequestedModel } from "../../lib/worker-provider.js";
-import { fixArmEvidence, fixRoutingWeights, readFixRoutingRows, type FixLearnedArms } from "../../lib/fix-routing-learner.js";
+import { fixArmEvidence, fixRedKindOf, fixRoutingWeights, readFixRoutingRows, type FixLearnedArms, type FixRoutingContext } from "../../lib/fix-routing-learner.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FIX_TASK_TYPE, SKILL_WITHHOLDING_SHARE, skillWithheldUnderRetirement, stagedSkillRetirements } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
@@ -1623,6 +1623,7 @@ async function fixLearnedArmsFor(
   ledger: { ledgerPath: string; log: (step: string, extra?: Record<string, unknown>) => void;
     readFixRoutingRows?: (stateDir: string, nowMs: number) => Promise<Array<Record<string, unknown>>> },
   strike: { strike: number; round: string },
+  context?: Omit<FixRoutingContext, "roundBucket">,
 ): Promise<FixLearnedArms | undefined> {
   const nowMs = systemClock.now();
   const started = performance.now();
@@ -1642,7 +1643,7 @@ async function fixLearnedArmsFor(
     ledger.log("fix.routing_evidence_read", { ...strike, ...stats, elapsed_ms: performance.now() - started,
       rows: rows?.length ?? 0, ...(readError === undefined ? {} : { error: readError }) });
   }
-  const evidence = fixArmEvidence(rows, nowMs);
+  const evidence = fixArmEvidence(rows, nowMs, context);
   return {
     evidence,
     weigh: (candidates, seed) => fixRoutingWeights(evidence, candidates, seed),
@@ -5012,7 +5013,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...(escalation ? { failed_round_id: escalation.failedRoundId } : {}),
     };
     // W1-T5535: a mount that names its provider bypasses the auction, so there is nothing to learn for.
-    const learnedArms = strikeMount.provider === undefined ? await fixLearnedArmsFor(deps, { strike: attempt, round }) : undefined;
+    // W1-T15387: the learner weighs each arm on this kind of red, at this round, on this PR, over its lane-wide record.
+    const learnedArms = strikeMount.provider === undefined ? await fixLearnedArmsFor(deps, { strike: attempt, round }, {
+      ...(opts.taskId === undefined ? {} : { taskId: opts.taskId }),
+      ...fixRedKindOf({ mode: fixMode, ci_failures: currentCiFailures?.map(f => f.name),
+        unmet_claims: unmet.map(criterion => criterion.claim), reviewer_proof_failures: reviewerProofFailures(unmet) }),
+    }) : undefined;
     const fixArgs: SpawnWorkerArgs = {
       cwd: opts.worktreePath,
       permissionMode: "bypassPermissions",
