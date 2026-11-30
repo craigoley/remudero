@@ -25891,7 +25891,7 @@ async function runSweepPinned(
   for (const row of ledgerLines) {
     if (row.step === "sweep.disposed" && typeof row.pr_number === "number") latestDisposition.set(row.pr_number, row);
     if (row.step === "fix.stood_down" && row.site === FIX_PROGRESS_REDESIGN_SITE) {
-      rungRedesignHolds.set(`${row.pr_url}@${row.head_sha}`, row);
+      rungRedesignHolds.set(`${row.repair_pr_url}@${row.head_sha}`, row);
     }
   }
   const judgedRedesign = new Map<string, string>();
@@ -25944,7 +25944,7 @@ async function runSweepPinned(
       const previous = disposed?.head_sha === pr.headSha && disposed.disposition === "refused-escalate" &&
         typeof disposed.reason === "string" &&
         disposed.reason.startsWith(NEW_FINDINGS_REDESIGN_REASON) ? disposed : rungHold;
-      if (previous?.head_sha === pr.headSha && previous.pr_url === pr.prUrl &&
+      if (previous?.head_sha === pr.headSha && (previous.repair_pr_url ?? previous.pr_url) === pr.prUrl &&
           typeof previous.reason === "string" && previous.reason.startsWith(NEW_FINDINGS_REDESIGN_REASON) &&
           (isFixCandidate(pr) || cappedProofDiscriminationFromLedger(pr, ledgerLines) !== undefined)) {
         judgedRedesign.set(lightPassHeadKey(pr), previous.reason);

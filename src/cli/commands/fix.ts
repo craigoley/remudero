@@ -2192,7 +2192,7 @@ async function routeFix(
   }
   let progressDecision: FixProgressVerdict | undefined;
   const persisted = disposition === "blocked-fixable" ? deps.ledgerLines?.() ?? [] : [];
-  const hold = persisted.findLast(row => row.pr_url === pr.prUrl && row.head_sha === pr.headSha &&
+  const hold = persisted.findLast(row => (row.repair_pr_url ?? row.pr_url) === pr.prUrl && row.head_sha === pr.headSha &&
     (row.step === "fix.stood_down" && row.site === FIX_PROGRESS_REDESIGN_SITE ||
       row.step === "sweep.disposed" && row.disposition === "refused-escalate") &&
     typeof row.reason === "string" && row.reason.startsWith(NEW_FINDINGS_REDESIGN_REASON));
@@ -2219,7 +2219,7 @@ async function routeFix(
     const redesign = newFindingsRedesignReason(decision, input.signals);
     if (redesign !== undefined) {
       log("fix.stood_down", { site: FIX_PROGRESS_REDESIGN_SITE, task_id: pr.taskId,
-        pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, reason: redesign });
+        pr_number: pr.prNumber, repair_pr_url: pr.prUrl, head_sha: pr.headSha, reason: redesign });
       return { outcome: "refused", reason: redesign };
     }
     if (decision.verdict === "unavailable") {
@@ -3095,7 +3095,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   const conflictBaseField = () => currentMergeConflict !== undefined && opts.baseSha !== undefined ? { base_sha: opts.baseSha } : {};
   const standDownForRedesign = (reason: string): FixRungOutcome => {
     deps.log("fix.stood_down", { site: FIX_PROGRESS_REDESIGN_SITE, pr_number: prNumber,
-      pr_url: opts.prUrl, head_sha: currentPrHeadSha, reason });
+      repair_pr_url: opts.prUrl, head_sha: currentPrHeadSha, reason });
     return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
   };
   const readProgressHistory = () => readSweepRepairHistory(deps.ledgerPath);
@@ -3203,7 +3203,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     }
     const holdLedgerRows = [...(deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(), ...roundRows];
     const redesignHold = holdLedgerRows.findLast(row => row.step === "fix.stood_down" && row.site === FIX_PROGRESS_REDESIGN_SITE &&
-      row.task_id === opts.taskId && row.pr_url === opts.prUrl && row.head_sha === currentPrHeadSha &&
+      row.task_id === opts.taskId && row.repair_pr_url === opts.prUrl && row.head_sha === currentPrHeadSha &&
       typeof row.reason === "string" && row.reason.startsWith(NEW_FINDINGS_REDESIGN_REASON));
     if (typeof redesignHold?.reason === "string") {
       return { outcome: "stood_down", review, strikes, retriggers, reason: redesignHold.reason, standDownReason: redesignHold.reason };
