@@ -3,7 +3,7 @@ set -eu
 
 # Run a transcript writer with the shared half of the archive exclusion. The
 # lock is provisioned once in the config directory and shared through its binds.
-# Keep this shell alive so a child closing inherited descriptors cannot drop it.
+# Keep the supervisor alive so a child closing inherited descriptors cannot drop it.
 if [ -n "${RMD_CLAUDE_TRANSCRIPT_EXECUTABLE:-}" ]; then
   config="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
   set -- "$RMD_CLAUDE_TRANSCRIPT_EXECUTABLE" "$@"
@@ -38,23 +38,42 @@ if ! stable_file "$pin" || ! exec 7<"$pin" || ! IFS=' ' read -r config_id lock_i
   exit 75
 fi
 exec 7<&-
-# A managed SDK may signal only its direct child. Forward cancellation and
-# keep the lock while the CLI exits. Its process group still belongs to the SDK.
-child=""
-interrupted=""
-forward_cancellation() {
-  interrupted="$1"
-  [ -z "$child" ] || kill "-$1" "$child" 2>/dev/null || true
+# waitpid retains the distinction between a signaled child and an explicit exit
+# of 128 plus that signal. The supervisor inherits the shared lock and SDK group.
+CLAUDE_CONFIG_DIR="$config" exec perl -e '
+use Errno qw(EINTR);
+use POSIX qw(:sys_wait_h SIGINT SIGTERM SIG_UNBLOCK);
+
+my ($child, $pending);
+sub forward {
+    my ($signal) = @_;
+    $pending = $signal;
+    kill $signal, $child if $child;
 }
-trap 'forward_cancellation TERM' TERM
-trap 'forward_cancellation INT' INT
-# Bash ignores INT and QUIT for asynchronous commands without job control.
-CLAUDE_CONFIG_DIR="$config" env --default-signal=INT,QUIT -- "$@" <&0 &
-child=$!
-[ -z "$interrupted" ] || forward_cancellation "$interrupted"
-while true; do
-  interrupted=""
-  status=0
-  wait "$child" || status=$?
-  [ -n "$interrupted" ] || exit "$status"
-done
+$SIG{INT} = sub { forward(SIGINT) };
+$SIG{TERM} = sub { forward(SIGTERM) };
+$child = fork();
+defined $child or exit 75;
+if (!$child) {
+    $SIG{INT} = $SIG{TERM} = "DEFAULT";
+    exec { $ARGV[0] } @ARGV or exit 126;
+}
+kill $pending, $child if defined $pending;
+while (1) {
+    my $reaped = waitpid($child, 0);
+    if ($reaped == $child) {
+        my $status = $?;
+        exit WEXITSTATUS($status) if WIFEXITED($status);
+        if (WIFSIGNALED($status)) {
+            my $signal = WTERMSIG($status);
+            POSIX::sigaction($signal, POSIX::SigAction->new("DEFAULT"));
+            POSIX::sigprocmask(SIG_UNBLOCK, POSIX::SigSet->new($signal));
+            kill $signal, $$;
+            exit 128 + $signal;
+        }
+        exit 75;
+    }
+    next if $reaped == -1 && $! == EINTR;
+    exit 75;
+}
+' -- "$@"

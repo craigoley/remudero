@@ -91,6 +91,22 @@ test("W1-T15446 criterion 1: a wrapped SIGINT preserves the writer's direct exit
   }
 });
 
+test("W1-T15446 criterion 1: a SIGINT death and an explicit exit 130 stay distinguishable", linux, async () => {
+  const { home, env } = writerFixture();
+  const payload = ["perl", "-e", '$|=1; $SIG{INT}="DEFAULT"; print "ready"; scalar <STDIN>; exit 130;'];
+  for (const [command, argv] of [[payload[0]!, payload.slice(1)], [writer, [home, ...payload]]] as const) {
+    for (const signal of [true, false]) {
+      const child = spawn(command, argv, { env });
+      const closed = once(child, "close");
+      const [ready] = await Promise.race([once(child.stdout, "data"), closed]);
+      assert.equal(String(ready), "ready");
+      if (signal) child.kill("SIGINT");
+      else child.stdin.end();
+      assert.deepEqual(await closed, signal ? [null, "SIGINT"] : [130, null]);
+    }
+  }
+});
+
 test("W1-T15446 criterion 2: the exclusive owner blocks a writer opened through a store alias", linux, () => {
   const { root, home, flock, lock, env } = writerFixture();
   const alias = join(root, "container-store");
