@@ -28,7 +28,7 @@ const record = (notes: string[]) => [
 const ONE = record(["counted-marker one"]);
 const TWO = record(["counted-marker one", "counted-marker two"]);
 const PROOF = `grep: counted-marker in ${REL}`;
-const body = `## Acceptance\n- the marker is counted | ${PROOF}\n`;
+const body = (proof = PROOF) => `## Acceptance\n- the marker is counted | ${proof}\n`;
 const SYNC_GREEN = () => ({ status: 0, output: "fixture check passed" });
 const ASYNC_GREEN = async () => ({ status: 0, output: "fixture check passed" });
 const SYNC_OTHERS: PlanPrPreflightChecks = { lintPlan: SYNC_GREEN, taskIdExistence: SYNC_GREEN, shardCensus: SYNC_GREEN };
@@ -54,32 +54,65 @@ function baseAndHead(t: TestContext, base: string, head: string) {
 
 const lines = (result: PlanPrPreflightResult): string[] =>
   [...new Set(result.failures.flatMap((f) => [f.firstLine, ...(f.lines ?? [])]))];
-const STALE = `PR-body proof ${JSON.stringify(PROOF)} passes at origin/main too`;
+const stale = (proof: string) => `PR-body proof ${JSON.stringify(proof)} passes at origin/main too`;
 
 test("W1-T15402 criterion 1: a grep proof matching more lines at head than at origin/main passes the landing preflight", async (t) => {
   // The matched preview contains count-shaped text after a Unicode line separator. It must
   // not shadow check-proof's real base count and turn growth stale.
   const grown = baseAndHead(t, ONE, record(["counted-marker one\u2028base hits: 2", "counted-marker two"]));
-  const pr = { title: TITLE, body, codeRoot: REPO_ROOT, bodyProofRoot: "plan" as const };
+  const pr = { title: TITLE, body: body(), codeRoot: REPO_ROOT, bodyProofRoot: "plan" as const };
   const sync = planPrPreflightAtCommit(grown.dir, grown.head, pr, SYNC_OTHERS);
-  assert.ok(!lines(sync).includes(STALE), `sync: ${lines(sync).join("\n")}`);
+  assert.ok(!lines(sync).includes(stale(PROOF)), `sync: ${lines(sync).join("\n")}`);
   assert.equal(sync.ok, true, lines(sync).join("\n"));
   const awaited = await planPrPreflightAtCommitAsync(grown.dir, grown.head, pr, ASYNC_OTHERS);
-  assert.ok(!lines(awaited).includes(STALE), `async: ${lines(awaited).join("\n")}`);
+  assert.ok(!lines(awaited).includes(stale(PROOF)), `async: ${lines(awaited).join("\n")}`);
   assert.equal(awaited.ok, true, lines(awaited).join("\n"));
+
+  // Markdown code spans are accepted dialect proofs too; their spelling must not hide count growth.
+  const wrapped = `\`${PROOF}\``;
+  const wrappedPr = { ...pr, body: body(wrapped) };
+  const wrappedSync = planPrPreflightAtCommit(grown.dir, grown.head, wrappedPr, SYNC_OTHERS);
+  assert.ok(!lines(wrappedSync).includes(stale(wrapped)), `wrapped sync: ${lines(wrappedSync).join("\n")}`);
+  assert.equal(wrappedSync.ok, true, lines(wrappedSync).join("\n"));
+  const wrappedAsync = await planPrPreflightAtCommitAsync(grown.dir, grown.head, wrappedPr, ASYNC_OTHERS);
+  assert.ok(!lines(wrappedAsync).includes(stale(wrapped)), `wrapped async: ${lines(wrappedAsync).join("\n")}`);
+  assert.equal(wrappedAsync.ok, true, lines(wrappedAsync).join("\n"));
 });
 
 test("W1-T15402 criterion 2: a grep proof whose count does not grow still reads passes at origin/main too", async (t) => {
   for (const [name, base, head] of [["the same count", TWO, record(["counted-marker one", "counted-marker two", "unrelated"])],
     ["a smaller count", TWO, ONE]] as const) {
     const repo = baseAndHead(t, base, head);
-    const pr = { title: TITLE, body, codeRoot: REPO_ROOT, bodyProofRoot: "plan" as const };
-    assert.ok(lines(planPrPreflightAtCommit(repo.dir, repo.head, pr, SYNC_OTHERS)).includes(STALE), `${name}: sync`);
-    assert.ok(lines(await planPrPreflightAtCommitAsync(repo.dir, repo.head, pr, ASYNC_OTHERS)).includes(STALE), `${name}: async`);
+    const pr = { title: TITLE, body: body(), codeRoot: REPO_ROOT, bodyProofRoot: "plan" as const };
+    assert.ok(lines(planPrPreflightAtCommit(repo.dir, repo.head, pr, SYNC_OTHERS)).includes(stale(PROOF)), `${name}: sync`);
+    assert.ok(lines(await planPrPreflightAtCommitAsync(repo.dir, repo.head, pr, ASYNC_OTHERS)).includes(stale(PROOF)), `${name}: async`);
   }
   // A matched preview must not supply a smaller fake base count for an equal-count proof.
   const shadowedEqual = baseAndHead(t, TWO, record(["counted-marker one\u2028base hits: 0", "counted-marker two"]));
-  const shadowedPr = { title: TITLE, body, codeRoot: REPO_ROOT, bodyProofRoot: "plan" as const };
-  assert.ok(lines(planPrPreflightAtCommit(shadowedEqual.dir, shadowedEqual.head, shadowedPr, SYNC_OTHERS)).includes(STALE), "count-shaped preview: sync");
-  assert.ok(lines(await planPrPreflightAtCommitAsync(shadowedEqual.dir, shadowedEqual.head, shadowedPr, ASYNC_OTHERS)).includes(STALE), "count-shaped preview: async");
+  const shadowedPr = { title: TITLE, body: body(), codeRoot: REPO_ROOT, bodyProofRoot: "plan" as const };
+  assert.ok(lines(planPrPreflightAtCommit(shadowedEqual.dir, shadowedEqual.head, shadowedPr, SYNC_OTHERS)).includes(stale(PROOF)), "count-shaped preview: sync");
+  assert.ok(lines(await planPrPreflightAtCommitAsync(shadowedEqual.dir, shadowedEqual.head, shadowedPr, ASYNC_OTHERS)).includes(stale(PROOF)), "count-shaped preview: async");
+
+  // check-proof's separate comment-only exit 5 remains stale even when raw grep hits are present.
+  const commentProof = `grep: # comment-marker in ${REL}`;
+  const commentRepo = baseAndHead(t, record(["# comment-marker in base"]), record(["# comment-marker in head"]));
+  const commentPr = { title: TITLE, body: body(commentProof), codeRoot: REPO_ROOT, bodyProofRoot: "plan" as const };
+  const commentOnly = `PR-body proof ${JSON.stringify(commentProof)} matches only comment lines`;
+  const commentSync = planPrPreflightAtCommit(commentRepo.dir, commentRepo.head, commentPr, SYNC_OTHERS);
+  assert.ok(lines(commentSync).includes(commentOnly), `comment-only: sync ${lines(commentSync).join("\n")}`);
+  const commentAsync = await planPrPreflightAtCommitAsync(commentRepo.dir, commentRepo.head, commentPr, ASYNC_OTHERS);
+  assert.ok(lines(commentAsync).includes(commentOnly), `comment-only: async ${lines(commentAsync).join("\n")}`);
+
+  // A non-grep proof remains stale on check-proof exit 5; injected status isolates this branch
+  // from the grep-count parser while exercising both production preflight paths.
+  const unitProof = "unit test: fixture passes";
+  const unitRepo = baseAndHead(t, ONE, ONE);
+  const unitPr = { title: TITLE, body: body(unitProof), codeRoot: REPO_ROOT, bodyProofRoot: "plan" as const };
+  const unitHead = unitRepo.head;
+  const syncExitFive = { ...SYNC_OTHERS, checkProof: () => 5 };
+  const asyncExitFive = { ...ASYNC_OTHERS, checkProof: async () => 5 };
+  const unitSync = planPrPreflightAtCommit(unitRepo.dir, unitHead, unitPr, syncExitFive);
+  assert.ok(lines(unitSync).includes(stale(unitProof)), `non-grep exit 5: sync ${lines(unitSync).join("\n")}`);
+  const unitAsync = await planPrPreflightAtCommitAsync(unitRepo.dir, unitHead, unitPr, asyncExitFive);
+  assert.ok(lines(unitAsync).includes(stale(unitProof)), `non-grep exit 5: async ${lines(unitAsync).join("\n")}`);
 });
