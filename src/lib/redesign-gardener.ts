@@ -44,7 +44,7 @@ export const REDESIGN_OPS_LANDING_RESULT_STEP = `${REDESIGN_NAME}.ops_landing_re
 /** A submitted ops record no landing result answered for this long was lost (a restart, a skipped landing), so is released. */
 export const REDESIGN_OPS_LANDING_LOST_MS = 2 * 60 * 60_000;
 /** A refusal that judged nothing about the record's bytes: another edit holds the path, or main moved under it. */
-const UNJUDGED_REFUSAL = /^(?:another edit of .+ waits for its landing|origin\/main (?:does not hold|changed) )/;
+const UNJUDGED_REFUSAL = /^(?:another edit of .+ waits for its landing|another member of the atomic landing was removed or changed|origin\/main (?:does not hold|changed) )/;
 /** A hold younger than this is left to the fix lane's own next pass; an hour also bounds re-asking on a flapping hold. */
 export const REDESIGN_AFTER_MS = 60 * 60_000;
 /** BACKSTOP on spend: how many tasks one pass asks about. Each answer is one Architect spawn, and each landing is one
@@ -140,6 +140,7 @@ export interface RedesignSources {
   readTarget?: (rel: string) => string | undefined;
   /** W1-T15406: reserves one task id for a split child against the branch its landing files from. Absent, no split lands. */
   mintTaskId?: (filingBranch: string) => string;
+  prepareSplitMinter?: () => Promise<(filingBranch: string) => string>;
 }
 
 const signatureOf = (id: string, evidence: readonly string[]): string =>
@@ -402,12 +403,13 @@ export function parseRedesignAnswer(text: string): Parsed {
       : { verdict: "unparseable", reason: "retire needs a closed or withdrawn retirement and a reason" };
   }
   if (value.verdict === "split") {
-    const children = Array.isArray(value.children) ? value.children : [];
+    const children = value.children;
+    if (!Array.isArray(children)) return { verdict: "unparseable", reason: "split needs a children array" };
     const shaped = children.every((c) => c !== null && typeof c === "object" && !Array.isArray(c) &&
       Array.isArray((c as Row).criteria) && ((c as Row).criteria as unknown[]).every(Number.isSafeInteger) &&
       Array.isArray((c as Row).files) && ((c as Row).files as unknown[]).every((f) => typeof f === "string") &&
       typeof (c as Row).amendment === "string" && ((c as Row).amendment as string).trim() !== "");
-    if (!reason || children.length === 0 || !shaped) return { verdict: "unparseable", reason: "split needs a reason and children of {criteria, files, amendment}" };
+    if (!reason || !shaped) return { verdict: "unparseable", reason: "split needs a reason and children of {criteria, files, amendment}" };
     return { verdict: "split", edit: { reason: reason.replace(/\s+/g, " "), children: children.map((c) => ({
       criteria: [...(c as Row).criteria as number[]], files: [...(c as Row).files as string[]], amendment: ((c as Row).amendment as string).trim() })) } };
   }
@@ -574,7 +576,8 @@ export function applyRedesignSplit(
   const items: string[][] = [];
   for (const line of acceptance.lines.slice(1)) {
     if (/^ {4}- /.test(line)) items.push([line]);
-    else if (items.length > 0 && (line.trim() === "" || /^ {6}/.test(line))) items.at(-1)!.push(line);
+    else if (items.length > 0 && (line.trim() === "" || /^ {4,}#/.test(line) || /^ {6}/.test(line))) items.at(-1)!.push(line);
+    else if (items.length === 0 && (line.trim() === "" || /^ {4,}#/.test(line))) continue;
     else return { refused: "the acceptance block is not one item per criterion" };
   }
   const criteria = task.acceptance ?? [];
@@ -771,6 +774,7 @@ export function redesignGardenSpec(
 ): GardenSpec<RedesignClass, RedesignInventory, RedesignAction, GardenCheckout> {
   const sources = buildRedesignSources(deps, overrides);
   let readOps: PlanOpsCatalog | undefined;
+  let mintTaskId = sources.mintTaskId;
   const isPublic = (action: RedesignAction) => readOps === undefined || !readOps.shards.has(action.target);
   /** W1-T15406: a split's one landing: the withdrawn parent and every child, each child under an id reserved against
    *  the ops landing's own branch. Refused before any id is reserved when the record moved or nothing can reserve. */
@@ -779,9 +783,10 @@ export function redesignGardenSpec(
     if (opsPath === undefined) return { refused: "only an ops record splits: the public plan takes no new task record" };
     if (original !== action.original) return { refused: "the shard changed after the split was judged", retryable: true };
     const branch = opsSeam?.landingBranch?.();
-    if (sources.mintTaskId === undefined || branch === undefined) return { refused: "no task-id minter for the ops landing", retryable: true };
+    const mint = mintTaskId;
+    if (mint === undefined || branch === undefined) return { refused: "no task-id minter for the ops landing", retryable: true };
     let ids: string[];
-    try { ids = action.edit.children.map(() => sources.mintTaskId!(branch)); }
+    try { ids = action.edit.children.map(() => mint(branch)); }
     catch (error) { return { refused: `a child id could not be reserved: ${String((error as Error)?.message ?? error)}`, retryable: true }; }
     const draft = applyRedesignSplit(original, opsPath, action.edit, action.signature, ids, sources.clock.date().toISOString().slice(0, 10));
     if ("refused" in draft) return draft;
@@ -790,7 +795,7 @@ export function redesignGardenSpec(
       { relPath: opsPath, content: draft.parent, claim: `${action.target} is withdrawn into its split children`,
         proof: `grep: ^  retirement: withdrawn[[:space:]]*$ in ${opsPath}` },
       ...draft.children.map((c) => ({ relPath: c.rel, content: c.text, claim: claim(c.id), proof: `grep: ^- id: ${escapeGrepLiteral(c.id)}[[:space:]]*$ in ${c.rel}`, newFile: true as const })),
-    ] };
+    ].map((input) => ({ ...input, atomicGroup: action.signature })) };
   };
   return {
     name: REDESIGN_NAME,
@@ -806,7 +811,11 @@ export function redesignGardenSpec(
     inventoryAsync: async () => {
       const snapshot = await opsSeam?.read();
       readOps = snapshot?.outcome === "ok" ? snapshot : undefined;
-      return redesignInventory(readOps ? buildRedesignSources(deps, overrides, snapshot) : sources, deps);
+      const inventory = await redesignInventory(readOps ? buildRedesignSources(deps, overrides, snapshot) : sources, deps);
+      if (overrides.prepareSplitMinter !== undefined && inventory.actions.some((action) => action.class === "split")) {
+        mintTaskId = await overrides.prepareSplitMinter();
+      }
+      return inventory;
     },
     fingerprint: (i) => i.actions.map((a) => a.signature).join(",") || "none",
     unfinished: (i) => i.actions.length > 0,

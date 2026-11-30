@@ -72,7 +72,11 @@ function fixture(t: TestContext, response: string, mint?: (branch: string) => st
 test("W1-T15406 criterion 1: a split answer lands the withdrawn parent and children whose criteria together are the parent's verbatim", async (t) => {
   const branches: string[] = [];
   let next = 15500;
-  const w = fixture(t, answer({ verdict: "split", ...goodSplit }), (branch) => { branches.push(branch); return `W1-T${next++}`; });
+  const w = fixture(t, answer({ verdict: "split", ...goodSplit }));
+  w.overrides.prepareSplitMinter = async () => {
+    await Promise.resolve();
+    return (branch) => { branches.push(branch); return `W1-T${next++}`; };
+  };
   await runGardenAsync(redesignGardenSpec(w.deps, w.overrides, w.seam), w.deps);
   assert.deepEqual(branches, [BRANCH, BRANCH], "each child id is reserved against the ops landing's branch");
   assert.deepEqual(w.landed.map((i) => i.relPath), [OPS_SHARD, "plan/tasks.d/W1-T15500-split-of-w1-t101.yaml", "plan/tasks.d/W1-T15501-split-of-w1-t101.yaml"]);
@@ -115,6 +119,14 @@ test("W1-T15406 criterion 2: a split is refused when a claim is dropped or dupli
   assert.match(refuse(goodSplit, false) ?? "", /only an ops record splits/);
   assert.equal(refuse(goodSplit), undefined);
   // Through the pass: no minter refuses and lands nothing; a public record is refused at judgement.
+  const malformed = fixture(t, answer({ verdict: "split", reason: "bad children", children: null }));
+  await runGardenAsync(redesignGardenSpec(malformed.deps, malformed.overrides, malformed.seam), malformed.deps);
+  assert.deepEqual(malformed.landed, []);
+  assert.ok(malformed.rows.some((r) => r.step === "redesign.judged" && r.outcome === "unparseable" && /needs a children array/.test(String(r.reason))));
+  const empty = fixture(t, answer({ verdict: "split", reason: "empty split", children: [] }));
+  await runGardenAsync(redesignGardenSpec(empty.deps, empty.overrides, empty.seam), empty.deps);
+  assert.deepEqual(empty.landed, []);
+  assert.ok(empty.rows.some((r) => r.step === "redesign.judged" && r.outcome === "refused" && r.reason === "a split needs two or more children"));
   const w = fixture(t, answer({ verdict: "split", ...goodSplit }));
   await runGardenAsync(redesignGardenSpec(w.deps, w.overrides, w.seam), w.deps);
   assert.deepEqual(w.landed, []);
@@ -139,12 +151,14 @@ test("W1-T15406 criterion 2: the production ops seam names the ops landing's bra
 
 test("W1-T15406 criterion 3: invariant:split-keeps-every-claim — every partition's children carry the parent's acceptance items byte for byte", () => {
   const text = record();
-  const items = text.slice(text.indexOf("  acceptance:\n") + "  acceptance:\n".length, text.indexOf("  design: |"));
+  const layout = text.replace('    - claim: >-', '    # The next claim wraps.\n    - claim: >-');
+  const items = layout.slice(layout.indexOf("  acceptance:\n") + "  acceptance:\n".length, layout.indexOf("  design: |"));
   const partitions: number[][][] = [[[1], [2], [3]], [[1, 2], [3]], [[2], [1, 3]], [[3], [1, 2]], [[2, 3], [1]]];
   for (const parts of partitions) {
     const split: RedesignSplit = { reason: "r", children: parts.map((criteria) => ({ criteria, files: ["src/a.ts"], amendment: "x" })) };
     const ids = parts.map((_, i) => `W1-T${900 + i}`);
-    const draft = applyRedesignSplit(text, OPS_SHARD, split, "0123456789abcdef", ids, "2026-11-30");
+    const commented = layout.replace("  acceptance:\n", "  acceptance:\n\n    # Applies to the original task.\n");
+    const draft = applyRedesignSplit(commented, OPS_SHARD, split, "0123456789abcdef", ids, "2026-11-30");
     assert.ok(!("refused" in draft), JSON.stringify(draft));
     const carried = draft.children.map((c) => c.text.slice(c.text.indexOf("  acceptance:\n") + "  acceptance:\n".length, c.text.indexOf("  amendment: |")));
     const byIndex = new Map<number, string>();

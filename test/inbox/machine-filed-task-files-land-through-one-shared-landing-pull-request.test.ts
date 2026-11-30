@@ -419,3 +419,60 @@ test("W1-T12199 criterion 12: the escalation triage accepts an amendment that wa
   assert.throws(() => planAmendmentReceipt(A, { outcome: "text_drift" }), /amendment not opened: text_drift/);
   assert.throws(() => planAmendmentReceipt(A, undefined), /amendment not opened: unavailable/);
 });
+
+test("W1-T15406: a split survives the queue and lands the parent and every child in one Git commit", async () => {
+  const f = fixture();
+  const children = ["W1-T90004", "W1-T90005"];
+  const ids = [A, ...children];
+  const inputs = ids.map((id) => ({
+    relPath: pathOf(id), content: id === A ? shard(A).replace("queued", "blocked") : shard(id),
+    claim: id, proof: `grep: ^- id: ${id} in ${pathOf(id)}`, atomicGroup: "split",
+    ...(id === A ? {} : { newFile: true as const }),
+  }));
+  const stage = await landTaskFilesAsync(f.checkout.dir, inputs, { ...f.landingOpts(), stageOnly: true });
+  assert.deepEqual(stage.waiting, ids.map(pathOf));
+  const landed = await withLiveWritesAllowed(() => landTaskFilesAsync(f.checkout.dir, [], f.landingOpts()));
+  assert.deepEqual(landed.landed, ids.map(pathOf));
+  const tip = f.branchSha();
+  assert.ok(tip);
+  for (const input of inputs) assert.equal(f.origin.git("show", `${tip}:${input.relPath}`).trimEnd(), input.content.trimEnd());
+});
+
+test("W1-T15406: a waiting parent, existing child or timed-out preflight never stages part of a split", async () => {
+  for (const failure of ["waiting parent", "existing child", "timeout", "red preflight"] as const) {
+    const f = fixture();
+    const id = failure === "existing child" ? B : "W1-T90004";
+    const parent = { relPath: pathOf(A), content: `${shard(A).replace("queued", "blocked")}  # ${failure}\n`, claim: A, proof: "parent" };
+    const child = { relPath: pathOf(id), content: shard(id), claim: id, proof: "child", newFile: true as const };
+    const opts = f.landingOpts();
+    if (failure === "waiting parent") {
+      await landTaskFilesAsync(f.checkout.dir, [{ ...parent, content: `${shard(A)}  # other edit\n` }], { ...opts, stageOnly: true });
+    }
+    if (failure === "red preflight") f.preflight.red.add(id);
+    const result = await withLiveWritesAllowed(() => landTaskFilesAsync(f.checkout.dir,
+      [parent, child].map((file) => ({ ...file, atomicGroup: "split" })), {
+        ...opts, ...(failure === "timeout" ? { planPrPreflight: () => ({ ...GREEN, timedOut: LINT_RED.failures }) } : {}),
+      }));
+    assert.deepEqual(result.refused.map((entry) => entry.path), [parent.relPath, child.relPath], failure);
+    assert.deepEqual(result.landed, failure === "waiting parent" ? [parent.relPath] : [], failure);
+    const tip = f.branchSha();
+    if (tip !== undefined) assert.match(f.origin.git("show", `${tip}:${parent.relPath}`), /status: queued/, failure);
+    assert.ok(stagedTaskFiles(f.root).every(({ relPath }) => relPath === parent.relPath), failure);
+  }
+});
+
+test("W1-T15406: moving one split path on main sets the whole staged split aside", async () => {
+  const f = fixture();
+  const id = "W1-T90004";
+  const files = [
+    { relPath: pathOf(A), content: shard(A).replace("queued", "blocked"), claim: A, proof: "parent" },
+    { relPath: pathOf(id), content: shard(id), claim: id, proof: "child", newFile: true as const },
+  ].map((input) => ({ ...input, atomicGroup: "split" }));
+  const staged = await landTaskFilesAsync(f.checkout.dir, files, { ...f.landingOpts(), stageOnly: true });
+  assert.deepEqual(staged.waiting, files.map(({ relPath }) => relPath), JSON.stringify(staged));
+  f.commitOnMain(pathOf(A), `${shard(A)}  # updated elsewhere\n`);
+  const result = await withLiveWritesAllowed(() => landTaskFilesAsync(f.checkout.dir, [], f.landingOpts()));
+  assert.deepEqual(result.setAside.map((entry) => entry.path), files.map(({ relPath }) => relPath), JSON.stringify(result));
+  assert.deepEqual(result.landed, []);
+  assert.equal(f.branchSha(), undefined);
+});

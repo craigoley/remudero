@@ -16414,6 +16414,20 @@ export function ciLearningPlanOrigins(root: string): string[] {
   }
 }
 
+/** Prepare the plan destination's id population before a garden calls its synchronous minter. */
+export async function prepareGardenTaskIdMinter(
+  root: string,
+  log: Parameters<typeof ciLearningTaskIdMinter>[1],
+  checks: TaskIdDestinationChecks,
+  opts: Parameters<typeof ciLearningTaskIdMinter>[3],
+): Promise<ReturnType<typeof ciLearningTaskIdMinter>> {
+  let destinationSnapshot: TaskIdDestinationSnapshot | null = null;
+  let destinationFailure: string | undefined;
+  try { destinationSnapshot = (await taskIdDestinationSnapshot(checks)) ?? null; }
+  catch (error) { destinationFailure = taskIdDestinationFailureReason(error); }
+  return ciLearningTaskIdMinter(root, log, undefined, { ...opts, destinationSnapshot, destinationFailure });
+}
+
 const gardenMintBudgets = new Map<string, GardenMintBudget>();
 
 /** The shared reservation path, with a learned deadline for CLI pushes and daemon children.
@@ -29634,7 +29648,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log, landTaskFiles: redesignOpsLandTaskFiles(log, undefined, { codeRoot: repoRoot }) });
       // W1-T15406: a split's children take ids reserved against the ops landing's branch.
       const pass = gardenPass(redesignGardenSpec(redesignDeps, { judgeText: (prompt) => judge.judgeText(prompt, 0),
-        mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions) }, ops), redesignDeps);
+        prepareSplitMinter: prepareGardenTaskIdMinter.bind(undefined, repoRoot, log, { destinationStateDir: () => stateDir }, mintOptions) }, ops), redesignDeps);
       return withDue(async () => { await pass(); await ops.settled(); }, pass.due!);
     }
     case "queue-judge": {
