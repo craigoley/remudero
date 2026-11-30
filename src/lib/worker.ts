@@ -3651,7 +3651,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   // PREFLIGHT: resolve the real binary FRESH before any worker-home or keychain work. Throws ClaudeToolchainBlockedError,
   // never a raw ENOENT, naming every searched path and carrying `reasonClass: "blocked_toolchain"` so daemon.ts can classify
   // it duck-typed (W1-T113, W1-T91).
-  const claudeBin = resolveClaudeExecutable(args.claudeExecutable?.cache ?? claudeExecutableCache, args.claudeExecutable?.deps);
+  const resolvedClaudeBin = resolveClaudeExecutable(args.claudeExecutable?.cache ?? claudeExecutableCache, args.claudeExecutable?.deps);
   // Isolation mechanism: HOME is redirected to a scratch dir holding ONLY empty rc files, with the few paths a worker
   // legitimately needs symlinked back in. Best-effort and idempotent. EVERY SPAWN GETS ITS OWN HOME, a sibling of the root
   // and never the root itself, reaped on every exit path. The singleton root does not survive concurrency (WS-2), and keying
@@ -3673,7 +3673,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       const keychainSummary = ensureWorkerKeychain({
         ...workerKeychainPaths(join(config.root, "state")),
         loginKeychainPath: join(realHome, "Library", "Keychains", "login.keychain-db"),
-        grantApps: workerKeychainGrantApps(claudeBin),
+        grantApps: workerKeychainGrantApps(resolvedClaudeBin),
         runner: args.keychain?.runner,
         exists: args.keychain?.exists,
         accountId,
@@ -3777,6 +3777,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // TRAP (SDK 0.3.209): passing BOTH a `settings` file path and the `sandbox` option throws "Cannot use both …". The
     // sandbox config therefore lives inside the settings file, and the probe (verdict 7) confirms empirically that it engaged
     // rather than being silently dropped.
+    const claudeBin = claudeTranscriptExecutable(resolvedClaudeBin, childEnv);
     const options: Options = {
       cwd: args.cwd,
       permissionMode: selectedPolicy && args.permissionMode !== "plan" ? DENY_FLOOR_FALLBACK_MODE : args.permissionMode,
@@ -3905,7 +3906,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       const egressMode = args.egress?.mode ?? workerEgressMode(process.env.RMD_WORKER_EGRESS);
       if (egressMode !== "off") {
         try {
-          (args.egress?.checkVersion ?? assertWorkerEgressEnforcerVersion)(claudeBin);
+          (args.egress?.checkVersion ?? assertWorkerEgressEnforcerVersion)(resolvedClaudeBin);
           const policy = (privateSettings ?? JSON.parse(fs.readFileSync(args.settingsFile, "utf8"))) as { sandbox?: { network?: Record<string, unknown> } };
           egressProxy = await (args.egress?.startProxy ?? startWorkerEgressProxy)(policy);
           await verifyWorkerEgressProxy(egressProxy, diagnostic => {
@@ -4068,6 +4069,13 @@ export type UsageProbeQueryFn = (params: {
   options: Pick<Options, "env" | "settingSources" | "pathToClaudeCodeExecutable"> & ReturnType<typeof workerMcpProbeBoundary>;
 }) => UsageProbeSession;
 
+function claudeTranscriptExecutable(executable: string, env: NodeJS.ProcessEnv): string {
+  const writer = process.env.RMD_CLAUDE_TRANSCRIPT_WRITER;
+  if (!writer) return executable;
+  env.RMD_CLAUDE_TRANSCRIPT_EXECUTABLE = executable;
+  return writer;
+}
+
 /** No user message is produced. Keep streaming stdin open until teardown: EOF tells the SDK to
  * end input and can stop the CLI while its native OAuth initialization is still running. */
 async function* emptyUsagePrompt(untilClosed: Promise<void>): AsyncIterable<never> {
@@ -4152,8 +4160,9 @@ export function openUsageProbeSession(
   try {
     options.pathToClaudeCodeExecutable =
       resolveClaudeExecutable(context.claudeExecutable?.cache ?? claudeExecutableCache, context.claudeExecutable?.deps);
-  } catch {
-    // Deliberately empty: absent option = today's behaviour; spawnWorker owns refusing a blocked toolchain.
+  } catch (error) {
+    // An enrolled usage probe must never fall back to an unguarded SDK binary.
+    if (process.env.RMD_CLAUDE_TRANSCRIPT_WRITER) throw error;
   }
   // Linux workers consume the narrowed credential grant; capacity must observe that same store.
   // Darwin continues to use its existing keychain rather than selecting a different config store.
@@ -4166,6 +4175,9 @@ export function openUsageProbeSession(
       ...process.env,
       CLAUDE_CONFIG_DIR: workerClaudeCredentialDir(context.realHome ?? homedir()),
     };
+    if (options.pathToClaudeCodeExecutable) {
+      options.pathToClaudeCodeExecutable = claudeTranscriptExecutable(options.pathToClaudeCodeExecutable, options.env);
+    }
     if (!usageHasEnvironmentAuthentication(options.env)) {
       assertWorkerCredentialFile(join(options.env.CLAUDE_CONFIG_DIR!, ".credentials.json"));
     }
