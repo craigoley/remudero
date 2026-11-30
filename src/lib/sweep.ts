@@ -19430,6 +19430,36 @@ function inconclusiveLoadLoweredRow(
 /** W1-T13380: the reviewer outcome a review run records when its reviewer could not start (a spawn error). */
 export const REVIEWER_START_FAILED_OUTCOME = "spawn_error";
 
+/** W1-T15320: a load-held proof delivered no terminal verdict. Its replacement claims stop owning it once
+ * each named run records a start failure for this exact input. A newer unfailed claim still owns the review. */
+function loadHoldFollowupStartFailed(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>): boolean {
+  if (pr.reviewState !== "pending" || pr.reviewInputDigest === undefined) return false;
+  const posted = postedRowsForInput(pr, lines);
+  const pending = posted.at(-1);
+  if (pending?.state !== "pending" || posted.some(row => row.state === "success" || row.state === "failure")) return false;
+  const verdict = pending.decision_verdict as ReviewVerdict | undefined;
+  const loadHeld = verdict?.criteria?.some(criterion => criterion.proof_exec === "inconclusive_load");
+  if (verdict?.cannotEvaluate === true || loadHeld !== true) return false;
+
+  const unsettled = new Set<string>();
+  let latestClaim: string | undefined;
+  for (let index = lines.indexOf(pending) + 1; index < lines.length; index++) {
+    const row = lines[index]!;
+    if (row.task_id !== pending.task_id || row.pr_url !== pr.prUrl || row.head_sha !== pr.headSha ||
+        row.review_input_digest !== pr.reviewInputDigest) continue;
+    if (row.step === "review.pending_posted") {
+      if (typeof row.run_id !== "string") return false;
+      latestClaim = row.run_id;
+      unsettled.add(latestClaim);
+    } else if (row.step === "review.semantic_incomplete" && row.reviewer_outcome === REVIEWER_START_FAILED_OUTCOME &&
+        typeof row.reason === "string" && typeof row.run_id === "string") {
+      unsettled.delete(row.run_id);
+    }
+  }
+  const statusOwner = pr.reviewPendingStatusRunId ?? pr.reviewPendingOwnerRunId;
+  return latestClaim !== undefined && unsettled.size === 0 && (statusOwner === undefined || statusOwner === latestClaim);
+}
+
 /** W1-T13380: the HEAD sha of a checkout, read from its git files (no spawn), as reviewer-health's checkoutHeadSha reads it. */
 function checkoutHeadOf(root: string): string {
   const dotGit = join(root, ".git");
@@ -20910,7 +20940,8 @@ function priorActionsFromLedger(
     // W1-T12994: a pending cannot-evaluate hold whose owner is proven dead is no standing verdict either. Released HERE, in the
     // set the walk, the claim and review admission all read, so none of them can dedup what another decided to run.
     if (reviewDeliveredFailureOvertaken(pr, reviewDeliveredFailureAt.get(key)) || incompletePromiseHarvestFromLedger(pr, lines) ||
-        inconclusiveLoadLowered(pr, lines, sample) || pendingHoldOwnerProvenDead(pr, lines)) reviewDelivered.delete(key);
+        inconclusiveLoadLowered(pr, lines, sample) || pendingHoldOwnerProvenDead(pr, lines) ||
+        loadHoldFollowupStartFailed(pr, lines)) reviewDelivered.delete(key);
   }
   return {
     armed,
