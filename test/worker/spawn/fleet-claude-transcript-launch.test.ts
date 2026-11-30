@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -14,7 +14,26 @@ test("W1-T15446 criterion 1: the worker and usage SDK routes select the guarded 
   const { root, home } = fixture();
   const config = join(home, ".claude");
   mkdirSync(config);
-  writeFileSync(join(config, ".rmd-transcript-writers.lock"), "");
+  const lock = join(config, ".rmd-transcript-writers.lock");
+  const pin = join(config, ".rmd-transcript-writers.lock-id");
+  writeFileSync(lock, "", { mode: 0o444 });
+  const configStat = statSync(config);
+  const lockStat = statSync(lock);
+  writeFileSync(pin, `${configStat.dev}:${configStat.ino} ${lockStat.dev}:${lockStat.ino}\n`, { mode: 0o444 });
+  // CI runs unprivileged. Simulate only immutable, root-owned fixture metadata.
+  // The launcher still validates the actual directory and lock inode and takes the kernel lock.
+  const probes = join(root, "writer-metadata");
+  mkdirSync(probes);
+  writeFileSync(join(probes, "stat"), [
+    "#!/bin/bash",
+    'if [ "$1" = -c ] && [ "$2" = %u:%a ] && { [ "$4" = "$TEST_WRITER_LOCK" ] || [ "$4" = "$TEST_WRITER_PIN" ]; }; then',
+    '  echo 0:444',
+    'else PATH="$TEST_WRITER_HOST_PATH" exec stat "$@"; fi',
+  ].join("\n"), { mode: 0o700 });
+  writeFileSync(join(probes, "lsattr"), [
+    "#!/bin/bash",
+    'if [ "$3" = "$TEST_WRITER_LOCK" ] || [ "$3" = "$TEST_WRITER_PIN" ]; then echo "----i $3"; else exit 1; fi',
+  ].join("\n"), { mode: 0o700 });
   const credential = JSON.stringify({ claudeAiOauth: { accessToken: "fixture", expiresAt: 4_102_444_800_000 } });
   writeFileSync(join(config, ".credentials.json"), credential, { mode: 0o600 });
   const previous = process.env.RMD_CLAUDE_TRANSCRIPT_WRITER;
@@ -32,7 +51,10 @@ test("W1-T15446 criterion 1: the worker and usage SDK routes select the guarded 
     assert.equal(options.env?.RMD_CLAUDE_TRANSCRIPT_EXECUTABLE, "/bin/bash");
     assert.equal(options.env?.CLAUDE_CONFIG_DIR, config);
     if (process.platform === "linux") {
-      const command = spawnSync(writer, ["-c", 'test -s "$CLAUDE_CONFIG_DIR/.credentials.json"; exit 37'], { env: options.env });
+      const path = options.env?.PATH ?? process.env.PATH;
+      const command = spawnSync(writer, ["-ec", 'test -s "$CLAUDE_CONFIG_DIR/.credentials.json"; exit 37'], {
+        env: { ...options.env, PATH: `${probes}:${path}`, TEST_WRITER_HOST_PATH: path, TEST_WRITER_LOCK: lock, TEST_WRITER_PIN: pin },
+      });
       assert.equal(command.status, 37, command.stderr?.toString());
     }
   };
