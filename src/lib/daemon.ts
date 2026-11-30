@@ -215,6 +215,8 @@ import {
   accountIdleLaneMinutes,
   chargeRestartGap,
   idleLaneCauseForStep,
+  idleLaneCheckpointRow,
+  idleLaneOpenWindowRow,
   selectionHoldForStep,
   selectionRefusalReason,
   idleLaneStateChanged,
@@ -5230,6 +5232,8 @@ export async function runDaemon(
         capacity: idleLaneCapacity,
         dispatchable: after.dispatchable,
         hold: after.hold,
+        // W1-T11139: the charged, unsummarized window rides the checkpoint, so a kill loses none of it.
+        open_window: idleLaneOpenWindowRow(idleLaneAccount),
       });
     }
     if (closeWindow && atMs - idleLaneAccount.windowStartMs >= IDLE_LANE_SUMMARY_WINDOW_MS) {
@@ -5562,10 +5566,12 @@ export async function runDaemon(
   // sample ends it), at the idle slots that record left.
   const lastIdleCheckpoint = lastIdleLaneRecord(bootLedgerLines, restartBoots.at(-1));
   const idleGapEndsAtBoot = lastIdleCheckpoint && restartStartedAtMs >= lastIdleCheckpoint.atMs ? restartStartedAtMs : undefined;
+  const idleAccountBeforeBoot = idleLaneAccount;
   idleLaneAccount = chargeRestartGap(idleLaneAccount, lastIdleCheckpoint, idleGapEndsAtBoot);
-  // Do not advance the durable idle boundary here: the restart charge above exists only in
-  // memory until a lane sample/summary records it. If this process is killed before then, the
-  // next boot must recover from the preceding durable lane checkpoint rather than lose that gap.
+  // W1-T11139: the recovered charge is written before any sample can move the anchor, so a second kill keeps it.
+  if (lastIdleCheckpoint?.checkpoint && idleLaneAccount !== idleAccountBeforeBoot) {
+    emitLog("lane.idle_checkpoint", idleLaneCheckpointRow(idleLaneAccount, idleLaneAccount.lastAtMs ?? idleLaneClock.now()));
+  }
   let restartHistoryLines: readonly string[] = bootLedgerLines;
   let sweepSeedSource: "ledger_union" | "live_ledger" = deps.readRestartHistory ? "ledger_union" : "live_ledger";
   try { restartHistoryLines = deps.readRestartHistory?.() ?? bootLedgerLines; }
