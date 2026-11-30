@@ -1437,8 +1437,6 @@ export function mintProofDebtProposals(
 
   let mintedProposalIds: string[] = [];
   let excludedOffenders: string[] = [];
-  // Reject purpose-invalid task ids before opening the proposal registry update. Besides avoiding
-  // an unstampable proposal, this keeps malformed placeholders out of the registry transaction.
   const byTask = new Map<string, { shardPath: string; rows: ProofQueueAuditOffender[] }>();
   for (const { o, shardPath } of ordered) {
     const seen = byTask.get(o.taskId);
@@ -1466,7 +1464,7 @@ export function mintProofDebtProposals(
       evidenceAnchors: anchors,
     };
     const criteriaDigest = inboxSemanticDigest(anchors);
-    // The shape check only needs a well-formed task digest. The stamp gets its real digest from the permit.
+    // The permit supplies the task digest at mint time.
     if (!mechanicalAskPurpose({
       ...proposal,
       automaticRetirement: {
