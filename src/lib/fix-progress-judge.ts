@@ -440,7 +440,7 @@ export function scopeEscalationStandDown(ledger: readonly Record<string, unknown
 
 export function buildFixProgressInput(facts: {
   taskId?: string; prNumber?: number; headSha: string; strikesSpent?: number; currentRed: string[];
-  ledger: readonly Record<string, unknown>[]; findingHistoryIncomplete?: true; operatorAnswer?: string; formerCeiling?: number; parkedReason?: string;
+  ledger: readonly Record<string, unknown>[]; omitFindingSignals?: true; operatorAnswer?: string; formerCeiling?: number; parkedReason?: string;
   /** W1-T7762: the red's names at gate granularity, when the caller can name the failing sub-gate. */
   redClassNames?: readonly string[];
   /** W1-T10067: the head's required checks that have not concluded, at gate granularity. */
@@ -485,7 +485,7 @@ export function buildFixProgressInput(facts: {
       if (refused) round.scopeAmendment = { number, state: "refused" };
       else if (number !== undefined && ["created", "resumed", "branch_update_requested", "scope_amendment"].includes(String(row.outcome ?? row.kind)))
         round.scopeAmendment = { number, state: "pending" };
-    } else if (row.step === "review.finding" && !facts.findingHistoryIncomplete) {
+    } else if (row.step === "review.finding" && !facts.omitFindingSignals) {
       const head = stringValue(row.head_sha), key = stringValue(row.lineage_key);
       if (head === undefined || key === undefined) continue;
       const keys = findingKeys.get(head) ?? new Set<string>();

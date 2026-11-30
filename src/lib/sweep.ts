@@ -21859,12 +21859,29 @@ export async function buildFixProgressInputWithHostedProofs(
   facts: Parameters<typeof buildFixProgressInput>[0], read?: HostedFixProofReader,
   readHistory?: () => Promise<LedgerUnionRecordRead>,
 ): Promise<ReturnType<typeof buildFixProgressInput>> {
+  const findingSignals: Pick<FixProgressInput["signals"], "newFindingRounds" | "repeatedFindingRounds"> = {};
   if (readHistory) {
     const history = await readHistory();
-    facts = history.ok ? { ...facts, ledger: mergePriorRoundHistory(history.rows, facts.ledger) }
-      : { ...facts, findingHistoryIncomplete: true };
+    if (history.ok) {
+      // The archive can deduplicate legacy round receipts. Use it for lineage only and keep the
+      // live snapshot's original counts, ordering and proof evidence for every other signal.
+      const lineageRows = (rows: readonly Record<string, unknown>[]) => rows.filter(row =>
+        (row.step === "review.finding" || row.step === "fix.dispatch" || row.step === "fix.retrigger" || row.step === "fix.done") &&
+        (facts.taskId !== undefined ? row.task_id === facts.taskId : rowPrNumber(row) === facts.prNumber));
+      const { newFindingRounds, repeatedFindingRounds } = buildFixProgressInput({
+        ...facts, ledger: mergePriorRoundHistory(lineageRows(history.rows), lineageRows(facts.ledger)),
+      }).signals;
+      if (newFindingRounds !== undefined) findingSignals.newFindingRounds = newFindingRounds;
+      if (repeatedFindingRounds !== undefined) findingSignals.repeatedFindingRounds = repeatedFindingRounds;
+    }
+    facts = { ...facts, omitFindingSignals: true };
   }
-  const input = buildFixProgressInput(facts);
+  const buildInput = (hostedProofResults = facts.hostedProofResults) => {
+    const input = buildFixProgressInput({ ...facts, hostedProofResults });
+    Object.assign(input.signals, findingSignals);
+    return input;
+  };
+  const input = buildInput();
   const round = input.rounds.at(-1);
   const proofs = (facts.reviewFailures ?? []).filter(c => !c.met && c.proof_exec === "executed_fail" &&
     round?.workerProofResults?.some(r => r.headSha === facts.headSha && r.proof === c.proof && r.result === "pass"))
@@ -21872,7 +21889,7 @@ export async function buildFixProgressInputWithHostedProofs(
   if (!read || input.signals.reviewerOnlyFailurePersists === 0 || input.pendingChecks?.length ||
       input.currentRed.some(red => !red.startsWith("review:")) || proofs.length === 0) return input;
   try {
-    return buildFixProgressInput({ ...facts, hostedProofResults: await read(facts.headSha, proofs) });
+    return buildInput(await read(facts.headSha, proofs));
   } catch (error) {
     const reason = String(error);
     return { ...input, harnessGuidance: `hosted proof evidence unavailable: ${reason}` };
