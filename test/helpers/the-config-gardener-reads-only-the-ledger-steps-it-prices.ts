@@ -83,6 +83,7 @@ export function corpus(): Array<Record<string, unknown>> {
   fallback(["review.semantic_pass_refused"], "pr_url", 600);
   fallback(["review.refused_after_finished_review"], "pr_url", 700);
   fallback(["fix.learnings_outcome", "fix.live_round_resumed"], "pr_url", 900);
+  fallback(["reviewer.health_unavailable", "reviewer.regression_revert_orphan_closed", "main-repair.revert_opened"], "pr_url", 1000);
   // W1-T12187: one judge-shadow row of each step, each under its own role, so each step moves the summary.
   JUDGE_SHADOW_STEPS.forEach((step, i) => rows.push({ step, run_id: "sweep-1", role: `role-${i}`, cost_usd: 0.0002, ts: at(m++) }));
   return rows;
