@@ -353,6 +353,8 @@ fi
 # ISO time, uid, DRY_RUN, pid, then the decision as logged (action, path, reason).
 AUDIT_LOG="${RMD_CLEANUP_AUDIT_LOG:-$CLEAN_HOME/.local/state/remudero/janitor-audit.log}"
 DECISION_LOG="${RMD_CLEANUP_DECISION_LOG:-$CLEAN_HOME/.local/state/remudero/janitor-decisions.tsv}"
+GROWTH_FILE="${RMD_CLEANUP_GROWTH_FILE:-$CLEAN_HOME/.local/state/remudero/janitor-disk-usage-$RUN_UID.tsv}"
+GROWTH_HORIZON_HOURS=72
 # A dry run writes nothing anywhere: no receipt, no audit line, no lock file (operator 2026-10-23).
 if [ "$DRY_RUN" = 1 ]; then DECISION_LOG=/dev/null
 else mkdir -p "$(dirname "$DECISION_LOG")" && : >> "$DECISION_LOG" || exit 2; fi
@@ -364,9 +366,54 @@ audit_append() {
   printf '%s uid=%s dry_run=%s pid=%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$RUN_UID" "$DRY_RUN" "$$" "$*" \
     >> "$AUDIT_LOG" 2>/dev/null
 }
+SUMMARY_KEYS=(); SUMMARY_FREED=(); SUMMARY_KEPT=(); SUMMARY_REFUSED=(); SUMMARY_UNKNOWN=(); SUMMARY_FREED_UNKNOWN=()
+SUMMARY_PATHS=(); SUMMARY_PATH_KEYS=(); SUMMARY_COUNT=0
+RECLAIM_PATHS=(); RECLAIM_CLASSES=(); RECLAIM_BYTES=(); RECLAIM_KINDS=()
+summary_index() {
+  local class="$1"
+  case "$class" in
+    dumps-*) class=dumps ;;
+    coverage-cache|seed-variant|serve-folder) class=regenerable-cache ;;
+  esac
+  for (( SUMMARY_INDEX=0; SUMMARY_INDEX<SUMMARY_COUNT; SUMMARY_INDEX++ )); do
+    [ "${SUMMARY_KEYS[$SUMMARY_INDEX]}" != "$class" ] || return 0
+  done
+  SUMMARY_KEYS[SUMMARY_INDEX]="$class"
+  SUMMARY_FREED[SUMMARY_INDEX]=0
+  SUMMARY_KEPT[SUMMARY_INDEX]=0
+  SUMMARY_REFUSED[SUMMARY_INDEX]=0
+  SUMMARY_UNKNOWN[SUMMARY_INDEX]=0
+  SUMMARY_FREED_UNKNOWN[SUMMARY_INDEX]=0
+  SUMMARY_COUNT=$(( SUMMARY_COUNT + 1 ))
+}
+summary_keep_path() {
+  summary_index "$1"
+  SUMMARY_PATHS+=("$2"); SUMMARY_PATH_KEYS+=("$SUMMARY_INDEX")
+}
+summary_decision() {
+  case "$1" in
+    "KEEP "*)
+      [ "${summary_skip_keep:-0}" = 0 ] || return 0
+      if [ -n "${summary_path:-}" ] && [[
+        "$1" == "KEEP $summary_path:"* || "$1" == "KEEP $summary_path/"* ||
+        "$1" == "KEEP rm "*" $summary_path: audit log unwritable ("*
+      ]]; then
+        summary_keep_path "${summary_class:-pass}" "$summary_path"
+      else
+        summary_index "${summary_class:-pass}"
+        SUMMARY_UNKNOWN[SUMMARY_INDEX]=$(( SUMMARY_UNKNOWN[SUMMARY_INDEX] + 1 ))
+      fi
+      ;;
+    "REFUSE "*)
+      summary_index "${summary_class:-pass}"
+      SUMMARY_REFUSED[SUMMARY_INDEX]=$(( SUMMARY_REFUSED[SUMMARY_INDEX] + 1 ))
+      ;;
+  esac
+}
 log() {
   rmd_decision_record "$DECISION_LOG" "$*" || { echo 'REFUSE decision log unwritable' >&2; exit 2; }
   printf '%s\n' "$*"
+  summary_decision "$*"
   case "$*" in
     "REMOVE "*|"ARCHIVE "*|"ARCHIVE-WORKTREE "*|"PRUNE "*|"PRESERVE "*) audit_append "$*" || true ;;
   esac
@@ -379,10 +426,21 @@ retention_window() {
 fmt_minutes() { if [ $(( $1 % 60 )) = 0 ]; then printf '%s h' "$(( $1 / 60 ))"; else printf '%s min' "$1"; fi; }
 
 TALLY_KEYS=(); TALLY_BYTES=(); TALLY_COUNT=(); TALLY_N=0
-du_bytes() { du -sk -- "$1" 2>/dev/null | awk 'NR == 1 { print $1 * 1024 }'; }
+du_bytes() { du -sk -- "$1" 2>/dev/null | awk 'NR == 1 && $1 ~ /^[0-9]+$/ { printf "%.0f", $1 * 1024 }'; }
+summary_reclaim() {
+  local class="$1" bytes="$2" path="$3" kind="$4"
+  summary_index "$class"
+  if [ -z "$path" ]; then
+    SUMMARY_FREED[SUMMARY_INDEX]=$(( SUMMARY_FREED[SUMMARY_INDEX] + bytes ))
+    return
+  fi
+  RECLAIM_PATHS+=("$path"); RECLAIM_CLASSES+=("$SUMMARY_INDEX")
+  RECLAIM_BYTES+=("$bytes"); RECLAIM_KINDS+=("$kind")
+}
 tally() {
   local key="$1" bytes="${2:-0}" i=0
   case "$bytes" in ""|*[!0-9]*) bytes=0 ;; esac
+  summary_reclaim "${key%% *}" "$bytes" "${3:-${summary_path:-}}" "${4:-whole}"
   while [ "$i" -lt "$TALLY_N" ]; do
     if [ "${TALLY_KEYS[$i]}" = "$key" ]; then
       TALLY_BYTES[i]=$(( TALLY_BYTES[i] + bytes )); TALLY_COUNT[i]=$(( TALLY_COUNT[i] + 1 )); return
@@ -398,6 +456,84 @@ print_tallies() {
   while [ "$i" -lt "$TALLY_N" ]; do
     log "rmd-host-cleanup: reclaim-total ${TALLY_KEYS[$i]}: $verb $(( TALLY_BYTES[i] / 1048576 )) MB (${TALLY_BYTES[$i]} bytes) in ${TALLY_COUNT[$i]} entries"
     i=$(( i + 1 ))
+  done
+}
+
+# Terminate the path key with / so each subtree is contiguous, even beside e.g. dir-old.
+# Escape the field separator and its escape character. The index retains the original path.
+summary_sort_row() {
+  local path="${1%/}"
+  path="${path//%/%25}"
+  path="${path//$'\t'/%09}"
+  printf '%s/\t%s\t%012d\0' "$path" "$2" "$3"
+}
+summary_rows() {
+  local i order
+  for i in "${!RECLAIM_PATHS[@]}"; do
+    order=partial
+    [ "${RECLAIM_KINDS[$i]}" != whole ] || order=entire
+    summary_sort_row "${RECLAIM_PATHS[$i]}" "$order" "$i"
+  done
+  for i in "${!SUMMARY_PATHS[@]}"; do
+    summary_sort_row "${SUMMARY_PATHS[$i]}" retained "$i"
+  done
+}
+# Dry runs can see a path again after projecting its removal. Visit parents before descendants
+# and whole removals before partial ones. One sort replaces scans of all earlier decisions.
+print_class_summary() {
+  local i row key kind index bytes kept freed mode=live deadline=$(( SECONDS + 5 ))
+  local whole="" partial="" partial_bytes=0 class deduction
+  local -a kept_roots=() kept_remaining=()
+  [ "$DRY_RUN" != 1 ] || mode=dry-run
+  while IFS= read -r -d '' row; do
+    key="${row%%$'\t'*}"; row="${row#*$'\t'}"
+    kind="${row%%$'\t'*}"; index=$(( 10#${row#*$'\t'} ))
+    if [ "$kind" = retained ]; then
+      [ -z "$whole" ] || [[ "$key" != "$whole"* ]] || continue
+      i="${SUMMARY_PATH_KEYS[$index]}"
+      if [ -n "${kept_roots[$i]:-}" ] && [[ "$key" == "${kept_roots[$i]}"* ]]; then continue; fi
+      kept_roots[i]="$key"; kept_remaining[i]=0
+      bytes=""
+      if [ "$SECONDS" -lt "$deadline" ]; then
+        bytes="$(timeout -k 1s 1s du -skx -- "${SUMMARY_PATHS[$index]}" 2>/dev/null | awk 'NR == 1 && $1 ~ /^[0-9]+$/ { printf "%.0f", $1 * 1024 }')" || bytes=""
+      fi
+      if [ -z "$bytes" ]; then
+        SUMMARY_UNKNOWN[i]=$(( SUMMARY_UNKNOWN[i] + 1 ))
+      else
+        [ "$DRY_RUN" != 1 ] || [ "$key" != "$partial" ] || bytes=$(( bytes - partial_bytes ))
+        kept_remaining[i]=$(( bytes > 0 ? bytes : 0 ))
+        SUMMARY_KEPT[i]=$(( SUMMARY_KEPT[i] + kept_remaining[i] ))
+      fi
+      continue
+    fi
+
+    if [ "$DRY_RUN" = 1 ]; then
+      [ -z "$whole" ] || [[ "$key" != "$whole"* ]] || continue
+      [ "$kind" != partial ] || [ "$key" != "$partial" ] || continue
+    fi
+    if [ "$kind" = entire ] && { [ -z "$whole" ] || [[ "$key" != "$whole"* ]]; }; then whole="$key"; fi
+    i="${RECLAIM_CLASSES[$index]}"; bytes="${RECLAIM_BYTES[$index]}"
+    if [ "$bytes" = unknown ]; then
+      SUMMARY_FREED_UNKNOWN[i]=$(( SUMMARY_FREED_UNKNOWN[i] + 1 ))
+      bytes=0
+    fi
+    SUMMARY_FREED[i]=$(( SUMMARY_FREED[i] + bytes ))
+    if [ "$DRY_RUN" = 1 ]; then
+      if [ "$kind" = partial ]; then partial="$key"; partial_bytes="$bytes"; fi
+      for class in "${!kept_roots[@]}"; do
+        if [[ "$key" == "${kept_roots[$class]}"* ]]; then
+          deduction=$(( bytes < kept_remaining[class] ? bytes : kept_remaining[class] ))
+          SUMMARY_KEPT[class]=$(( SUMMARY_KEPT[class] - deduction ))
+          kept_remaining[class]=$(( kept_remaining[class] - deduction ))
+        fi
+      done
+    fi
+  done < <(summary_rows | LC_ALL=C sort -z)
+  for (( i=0; i<SUMMARY_COUNT; i++ )); do
+    kept="${SUMMARY_KEPT[$i]}"; freed="${SUMMARY_FREED[$i]}"
+    [ "${SUMMARY_UNKNOWN[$i]}" = 0 ] || kept=unknown
+    [ "${SUMMARY_FREED_UNKNOWN[$i]}" = 0 ] || freed=unknown
+    log "SUMMARY class=${SUMMARY_KEYS[$i]} bytes_freed=$freed bytes_kept=$kept refused=${SUMMARY_REFUSED[$i]} kept_bytes_observed=${SUMMARY_KEPT[$i]} kept_size_unknown=${SUMMARY_UNKNOWN[$i]} freed_bytes_observed=${SUMMARY_FREED[$i]} freed_size_unknown=${SUMMARY_FREED_UNKNOWN[$i]} mode=$mode"
   done
 }
 
@@ -459,7 +595,11 @@ rotate_log() {
   case "$bytes" in ""|*[!0-9]*) return 0 ;; esac
   [ "$bytes" -gt $(( 10#$LOG_MAX_MB * 1048576 )) ] || return 0
   owner=$(stat -c %u -- "$f" 2>/dev/null || stat -f %u -- "$f" 2>/dev/null) || return 0
-  if [ "$owner" != "$RUN_UID" ]; then printf '%s\n' "KEEP $f: log rotation skipped (owner uid $owner, pass uid $RUN_UID)"; return 0; fi
+  if [ "$owner" != "$RUN_UID" ]; then
+    printf '%s\n' "KEEP $f: log rotation skipped (owner uid $owner, pass uid $RUN_UID)"
+    summary_keep_path log-rotation "$f"
+    return 0
+  fi
   if [ "$DRY_RUN" = 1 ]; then printf '%s\n' "DRYRUN would: rotate $f ($bytes bytes)"; return 0; fi
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   sib="$f.$stamp.gz"
@@ -489,7 +629,7 @@ act() {
   if [ "$DRY_RUN" = 1 ]; then log "DRYRUN would: $*"; return 0; fi
   # A destructive step with no audit trail is refused, not done silently (W1-T8861).
   case "$1" in
-    rm) audit_writable || { log "KEEP $*: audit log unwritable ($AUDIT_LOG)"; return 1; } ;;
+    rm) audit_writable || { summary_path="${!#}" log "KEEP $*: audit log unwritable ($AUDIT_LOG)"; return 1; } ;;
   esac
   "$@"
 }
@@ -580,6 +720,7 @@ worktree_root_inside() {   # prints a worktree root strictly inside $1
 
 # One decision per path: keep-with-reason, or remove.
 sweep_path() {
+  local summary_class=sweep summary_path="$1"
   local p="$1" idle_status seed_reason entries bytes
   keep_container_path "$p" && return
   # Generic temp globs must not bypass Git safety for a checkout or a unit
@@ -737,6 +878,7 @@ clone_live_worktree() {
 # by exact name, never through a symlink, while Git confirms it is ignored and tracks nothing in it,
 # and never one holding a nested .git or a *.bundle.
 prune_held_worktree() {
+  local summary_class=prune summary_path="$1"
   local wt="$1" reason="$2" name tree found tracked bytes root_time
   log "KEEP $wt: $reason"
   is_worktree_idle "$wt" || return 0
@@ -758,6 +900,12 @@ prune_held_worktree() {
     fi
     bytes="$(du_bytes "$tree")"
     log "PRUNE $tree: ${bytes:-unknown} bytes, worktree kept for $reason"
+    if [ "$DRY_RUN" = 1 ]; then
+      act rm -rf -- "$tree"
+      PRUNED_COUNT=$((PRUNED_COUNT + 1)); PRUNED_BYTES=$((PRUNED_BYTES + ${bytes:-0}))
+      tally "prune ${wt%/*}" "$bytes" "$tree"
+      continue
+    fi
     root_time="$(mktemp "${wt%/*}/.rmd-cleanup-mtime.XXXXXX" 2>/dev/null)" || {
       log "KEEP $tree: cannot snapshot the worktree idle timestamp"; continue;
     }
@@ -769,7 +917,7 @@ prune_held_worktree() {
       # timestamp so pruning an ignored cache cannot restart the retirement retention clock.
       touch -r "$root_time" "$wt" 2>/dev/null || log "NOTE $wt: could not restore its idle timestamp after pruning $name"
       PRUNED_COUNT=$((PRUNED_COUNT + 1)); PRUNED_BYTES=$((PRUNED_BYTES + ${bytes:-0}))
-      tally "prune ${wt%/*}" "$bytes"
+      tally "prune ${wt%/*}" "$bytes" "$tree"
     fi
     rm -f -- "$root_time"
   done
@@ -806,6 +954,7 @@ keep_declared() {
 # INVARIANT nothing-unsaved-is-removed: a failed save or read-back, a locked, open, recent or keep-marked worktree
 # is kept.
 retire_held_worktree() {
+  local summary_class=held-worktree summary_path="$1"
   local wt="$1" reason="$2" gitdir bytes copy
   local IDLE_MINUTES=$(( HELD_WORKTREE_DAYS * 1440 ))
   # Shadows the scratch preserve root and its watched mark for the save, room check and read-back below.
@@ -850,6 +999,7 @@ retire_held_worktree() {
   else log "KEEP $wt: git worktree remove failed; no recursive filesystem fallback (copy kept: $copy)"; fi
 }
 sweep_worktree() {
+  local summary_class=sweep summary_path="$1"
   local wt="$1" gitdir idle_status kind head hosted unsaved orphaned=0 finished=0 seed_reason bytes
   if seed_reason=$(rmd_dependency_seed_risk "$wt"); then log "KEEP $wt: $seed_reason"; return; fi
   [ -d "$wt" ] && [ ! -L "$wt" ] || { log "KEEP $wt: not a regular directory"; return; }
@@ -1028,6 +1178,7 @@ home_tree_open_pr() {
 # retire_orphan_home_tree <clone> <tree>: a linked worktree whose admin directory under the clone is gone. Git no
 # longer resolves it, so it is saved as a tarball (node_modules left out) with a MANIFEST, then removed.
 retire_orphan_home_tree() {
+  local summary_class=home-orphan summary_path="$2"
   local clone="$1" wt="$2" uid bytes name final work found
   local IDLE_MINUTES=$(( HELD_WORKTREE_DAYS * 1440 ))
   local PRESERVE_ROOT="$HELD_PRESERVE_ROOT" PRESERVE_MARK_PCT="" PRESERVE_MARK_KB=0
@@ -1214,10 +1365,12 @@ SHADOWED_UNREACHED=""
 SHADOWED_GITDIR=""
 SHADOWED_GITWORKTREE=""
 sweep_shadowed_worktree_roots() {
+  local summary_class=sweep summary_path=""
   local root wt status translated original_gitfile original_backfile mapped_gitdir
   while IFS= read -r root; do
     root="${root%/}"
     [ -n "$root" ] && [ -d "$root" ] && [ ! -L "$root" ] || continue
+    summary_path="$root"
     container_reaches_root "$root"; status=$?
     case "$status" in
       0) log "KEEP $root: a running container reaches this worktree root"; continue ;;
@@ -1228,6 +1381,7 @@ sweep_shadowed_worktree_roots() {
     for wt in "$root"/* "$root"/.[!.]* "$root"/..?*; do
       [ -d "$wt" ] && [ ! -L "$wt" ] || continue
       { [ -e "$wt/.git" ] || [ -L "$wt/.git" ]; } || continue
+      summary_path="$wt"
       if is_protected_worktree "$wt"; then log "KEEP $wt: protected by janitor configuration"; continue; fi
       translated=""
       if ! rgit "$wt" rev-parse --absolute-git-dir >/dev/null 2>&1; then
@@ -1274,18 +1428,20 @@ shadowed_root_candidates() {
   done < <(printf '%s\n' "$SHADOWED_WORKTREE_ROOTS" | tr ':' '\n') | awk 'NF && !seen[$0]++'
 }
 sweep_home_clone_worktrees() {
+  local summary_class=home-orphan summary_path=""
   local IDLE_MINUTES=$(( HELD_WORKTREE_DAYS * 1440 ))
   local clone list line wt first gitdir d
   while IFS= read -r clone; do
     clone="${clone%/}"
     [ -n "$clone" ] && [ -d "$clone/.git" ] && [ ! -L "$clone" ] && [ ! -L "$clone/.git" ] || continue
-    if ! list="$(rgit "$clone" worktree list --porcelain 2>/dev/null)"; then log "KEEP $clone: worktree list unreadable"; continue; fi
+    if ! list="$(rgit "$clone" worktree list --porcelain 2>/dev/null)"; then summary_path="$clone" log "KEEP $clone: worktree list unreadable"; continue; fi
     first=1
     while IFS= read -r line; do
       case "$line" in "worktree "*) ;; *) continue ;; esac
       wt="${line#worktree }"
       if [ "$first" = 1 ]; then first=0; continue; fi   # the clone's own checkout
       [ -d "$wt" ] && [ ! -L "$wt" ] || continue
+      summary_path="$wt"
       configured_hand_worktree "$wt" && continue        # a sweep root already judged it
       if is_protected_worktree "$wt"; then log "KEEP $wt: protected by janitor configuration"; continue; fi
       if home_tree_open_pr "$wt"; then log "KEEP $wt: linked worktree of $clone has an open pull request, or its state is unreadable"; continue; fi
@@ -1294,6 +1450,7 @@ sweep_home_clone_worktrees() {
     # Linked worktrees whose admin directory is gone are no longer listed; they sit in the clone's worktree folders.
     for d in "$clone"/.claude/worktrees/* "$clone"/.worktrees/*; do
       [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d/.git" ] && [ ! -L "$d/.git" ] || continue
+      summary_path="$d"
       gitdir="$(sed -n '1s/^gitdir: //p' -- "$d/.git" 2>/dev/null)"
       case "$gitdir" in "$clone/.git/worktrees/"*) ;; *) continue ;; esac
       [ -e "$gitdir" ] && continue
@@ -1357,6 +1514,7 @@ seed_variant_unreferenced() {
   return 0
 }
 regen_remove() {   # regen_remove <path> <class> <why>: the shared idle, open and mount checks, then removal
+  local summary_class="$2" summary_path="$1"
   local p="$1" class="$2" why="$3" bytes mount
   is_idle "$p"; case "$?" in
     0) ;;
@@ -1409,6 +1567,7 @@ is_regenerable_entry_mount() {
   return 1
 }
 sweep_regenerable_caches() {
+  local summary_class=regenerable-cache summary_path=""
   local root unit p current name
   while IFS= read -r root; do
     for unit in "$root"/governed-app-review-*; do
@@ -1418,7 +1577,7 @@ sweep_regenerable_caches() {
   done < <(expand_roots "$REVIEW_TMP_ROOTS")
   while IFS= read -r p; do
     [ -e "$p" ] && [ ! -L "$p" ] || continue
-    if ! coverage_lock_free "$p"; then log "KEEP $p: coverage cache; $LOCK_REASON"; continue; fi
+    if ! coverage_lock_free "$p"; then summary_path="$p" log "KEEP $p: coverage cache; $LOCK_REASON"; continue; fi
     regen_remove "$p" coverage-cache "coverage cache idle past the window, no lock held"
   done < <(printf '%s\n' "$REGEN_COVERAGE_PATHS" | tr ':' '\n' | awk 'NF && !seen[$0]++')
   if [ -n "$SEED_VARIANT_PARENT" ] && [ -d "$SEED_VARIANT_PARENT" ]; then
@@ -1431,6 +1590,7 @@ sweep_regenerable_caches() {
     fi
     current=" ${SEED_VARIANT_PARENT%/}/dependencies ${configured%/} ${seed_override%/} "
     for p in "$SEED_VARIANT_PARENT"/dependencies-*; do
+      summary_path="$p"
       [ -d "$p" ] && [ ! -L "$p" ] || continue
       case "$current" in *" $p "*) log "KEEP $p: the current dependency seed store"; continue ;; esac
       [ "$cfg_ok" = 1 ] || { log "KEEP $p: seed variant; $cfg is unreadable"; continue; }
@@ -1457,6 +1617,7 @@ sweep_regenerable_caches() {
 # through the running container's mount table, never rewritten, and the entry is kept when they cannot be mapped.
 REGEN_CONTAINER_GITDIR=""
 sweep_serve_git_entry() {
+  local summary_class=sweep summary_path="$1"
   local p="$1" raw translated admin entries
   if rgit "$p" rev-parse --absolute-git-dir >/dev/null 2>&1; then sweep_scratch_unit "$p" regenerable-entry; return; fi
   raw="$(sed -n '1s/^gitdir: //p' -- "$p/.git" 2>/dev/null)"
@@ -1483,6 +1644,7 @@ sweep_serve_git_entry() {
   fi
 }
 sweep_live_checkout() {
+  local summary_class=sweep
   local checkout="${1%/}" wt child status top
   [ -d "$checkout/.git" ] || [ -f "$checkout/.git" ] || return
   [ ! -L "$checkout" ] && [ ! -L "$checkout/.git" ] || return
@@ -1496,7 +1658,7 @@ sweep_live_checkout() {
     rgit "$checkout" ls-files --error-unmatch -- "$child" >/dev/null 2>&1; status=$?
     # Only Git's explicit no-match is a candidate; errors and tracked paths stay untouched.
     [ "$status" = 1 ] || continue
-    if is_protected_worktree "$wt"; then log "KEEP $wt: protected by janitor configuration"
+    if is_protected_worktree "$wt"; then summary_path="$wt" log "KEEP $wt: protected by janitor configuration"
     else sweep_worktree "$wt"; fi
   done
 }
@@ -1573,7 +1735,7 @@ snapshot_docker() {
   esac
 }
 keep_container_path() {
-  local p="$1"
+  local p="$1" summary_path="$1"
   if [ "$DOCKER_OK" != 1 ]; then log "KEEP $p: $DOCKER_PATH_REASON $DOCKER_FAIL_NOTE"; return 0; fi
   if is_docker_mount "$p"; then log "KEEP $p: $DOCKER_PATH_REASON"; return 0; fi
   return 1
@@ -1619,7 +1781,8 @@ PARENTS_LOGGED=":"
 keep_parent() {
   case "$PARENTS_LOGGED" in *":$1:"*) return ;; esac
   PARENTS_LOGGED="$PARENTS_LOGGED$1:"
-  log "KEEP $1: workspace parent root"
+  # The parent stays in place while its children supply their own keep or remove totals.
+  summary_skip_keep=1 log "KEEP $1: workspace parent root"
 }
 # A keep marker whose first line is `keep-until: YYYY-MM-DD` (or JSON "until") lapses after that UTC date.
 MARKERS_SEEN="|"; TODAY_UTC="$(date -u +%Y-%m-%d)"
@@ -1764,11 +1927,11 @@ keep_scratch_for_repo() {
       if ! is_idle "$tree" || is_open "$tree" || [ "$DOCKER_OK" != 1 ] || is_docker_mount "$tree"; then
         log "KEEP $tree: recent, active or unverified cache"; continue
       fi
-      bytes="$(du -sk -- "$tree" 2>/dev/null | awk '{print $1 * 1024}')"
+      bytes="$(du_bytes "$tree")"
       log "PRUNE $tree: ${bytes:-unknown} bytes, unit kept for $reason"
       if act rm -rf -- "$tree"; then
         PRUNED_COUNT=$((PRUNED_COUNT + 1)); PRUNED_BYTES=$((PRUNED_BYTES + ${bytes:-0}))
-        tally "prune ${p%/*}" "$bytes"
+        tally "prune ${p%/*}" "$bytes" "$tree"
       fi
     done
   done <<< "$entries"
@@ -1785,6 +1948,7 @@ keep_scratch_for_repo() {
 TSX_PRUNED_COUNT=0
 TSX_PRUNED_BYTES=0
 prune_tsx_cache() {
+  local summary_class=tsx summary_path="$1"
   local dir="$1" minutes stats count bytes
   minutes="$TSX_MAX_AGE_MINUTES"
   keep_container_path "$dir" && return
@@ -1799,7 +1963,7 @@ prune_tsx_cache() {
     log "PRUNE $dir: ${bytes} bytes, ${count} tsx cache files older than $(fmt_minutes "$TSX_MAX_AGE_MINUTES")"
     if act find "$dir" -xdev -type f -mmin "+$minutes" -delete; then
       TSX_PRUNED_COUNT=$((TSX_PRUNED_COUNT + count)); TSX_PRUNED_BYTES=$((TSX_PRUNED_BYTES + bytes))
-      tally "tsx $dir" "$bytes"
+      tally "tsx $dir" "$bytes" "$dir" partial
     fi
   fi
   if [ -n "$(find "$dir" -xdev -mindepth 1 -type d -empty -mmin "+$minutes" -print -quit 2>/dev/null)" ]; then
@@ -2015,6 +2179,7 @@ held_unit_unreferenced() {   # fails with SCRATCH_REASON when a link outside uni
   return 0
 }
 retire_held_scratch_unit() {
+  local summary_class=hold-expired summary_path="$1"
   local p="$1" kind="$2" why="$3" uid bytes found name final work rel bare listed walked
   local -a bares=()
   bytes="$(du_bytes "$p")"
@@ -2104,6 +2269,7 @@ retire_held_scratch_unit() {
   act rm -rf -- "$p" && tally "hold-expired ${p%/*}" "$bytes"
 }
 sweep_scratch_unit() {
+  local summary_class=sweep summary_path="$1"
   local p="$1" mount_policy="${2:-all}" status entries entry repo head bundles bytes seed_reason gitdir hosted wt_root
   local IDLE_MINUTES="$SCRATCH_IDLE_MINUTES" SCRATCH_REASON=""
   # Empty when the unit holds no repository: healthy, and it still passes every check below.
@@ -2172,6 +2338,7 @@ sweep_scratch_unit() {
     [ -n "$entry" ] || continue
     if ! archive_scratch_bundle "$entry"; then keep_scratch_for_repo "$p" "bundle could not be archived safely" "$entries"; return; fi
   done <<< "$bundles"
+  bytes="$(du_bytes "$p")"
   if [ "$DRY_RUN" != 1 ]; then
     snapshot_open; snapshot_docker
     if [ "$mount_policy" = regenerable-entry ]; then
@@ -2201,12 +2368,12 @@ sweep_scratch_unit() {
       fi
     fi
   done
-  bytes="$(du -sk -- "$p" 2>/dev/null | awk '{print $1 * 1024}')"
   log "REMOVE $p"
   [ "$DRY_RUN" = 1 ] && log "DRYRUN would reclaim ${bytes:-unknown} bytes from $p"
   act rm -rf -- "$p" && tally "sweep ${p%/*}" "$bytes"
 }
 sweep_scratch_root() {
+  local summary_class=sweep summary_path="$1"
   local root="$1" unit
   root="${root%/}"
   [ -d "$root" ] && [ ! -L "$root" ] || return
@@ -2255,6 +2422,7 @@ state_units() {
   done < <(printf '%s\n' "$STATE_PARENTS" | tr ':' '\n')
 }
 sweep_state_parent() {
+  local summary_class=sweep summary_path="${1%/}"
   local parent="${1%/}" unit STATE_REASON=""
   [ -d "$parent" ] || return
   keep_parent "$parent"
@@ -2264,6 +2432,7 @@ sweep_state_parent() {
   if ! state_parent_ok "$parent"; then log "KEEP $parent: $STATE_REASON"; return; fi
   for unit in "$parent"/* "$parent"/.[!.]* "$parent"/..?*; do
     [ -e "$unit" ] || [ -L "$unit" ] || continue
+    summary_path="$unit"
     if state_child_guard "$unit" "$parent"; then sweep_scratch_unit "$unit"; else log "KEEP $unit: $STATE_REASON"; fi
   done
 }
@@ -2301,10 +2470,12 @@ coverage_lock_free() {
 }
 NESTED_COVERAGE_SEEN=""
 sweep_nested_coverage() {
+  local summary_class=coverage summary_path=""
   local root="${1%/}" p idle_status bytes LOCK_REASON
   local IDLE_MINUTES="$SCRATCH_IDLE_MINUTES"
   [ -d "$root" ] && [ ! -L "$root" ] || return
   while IFS= read -r p; do
+    summary_path="$p"
     [ -n "$p" ] || continue
     [[ "${p##*/}" =~ ^rmd-c-[0-9a-f]{12}$ ]] || continue
     ruling_namespace "$p" && continue
@@ -2320,7 +2491,7 @@ sweep_nested_coverage() {
     esac
     if ! coverage_lock_free "$p"; then log "KEEP $p: $LOCK_REASON"; continue; fi
     if is_open "$p"; then log "KEEP $p: held open by a process"; continue; fi
-    bytes="$(du -sk -- "$p" 2>/dev/null | awk '{print $1 * 1024}')"
+    bytes="$(du_bytes "$p")"
     log "REMOVE $p: nested coverage scratch with no lock, ${bytes:-unknown} bytes"
     act rm -rf -- "$p" && tally "coverage $root" "$bytes"
   done < <(find "$root" -xdev -maxdepth 6 \( -name .git -o -name node_modules -o -name docker -o -name containerd \) -prune -o \
@@ -2328,6 +2499,7 @@ sweep_nested_coverage() {
 }
 ARCHIVE_OK=0
 check_archive_root() {
+  local summary_class=transcripts
   local a b probe="$ARCHIVE_ROOT"
   ARCHIVE_OK=0
   keep_container_path "$ARCHIVE_ROOT" && return
@@ -2343,7 +2515,8 @@ check_archive_root() {
   ARCHIVE_OK=1
 }
 archive_transcript() {
-  local f="$1" rel dest idle_status
+  local summary_class=transcripts summary_path="$1"
+  local f="$1" rel dest idle_status bytes
   keep_container_path "$f" && return
   is_idle "$f"; idle_status=$?
   case "$idle_status" in
@@ -2354,8 +2527,9 @@ archive_transcript() {
   if is_open "$f"; then log "KEEP $f: held open by a process"; return; fi
   rel="${f#"$CLEAN_HOME"/}"; dest="$ARCHIVE_ROOT/$rel"
   log "ARCHIVE $f -> $dest"
-  if [ "$DRY_RUN" = 1 ]; then log "DRYRUN would: move $f to $dest"; return; fi
-  mkdir -p "$(dirname "$dest")" && cp -p -- "$f" "$dest" && rm -f -- "$f"
+  bytes="$(du_bytes "$f")"
+  if [ "$DRY_RUN" = 1 ]; then log "DRYRUN would: move $f to $dest"; tally "transcripts $ARCHIVE_ROOT" "$bytes"; return; fi
+  mkdir -p "$(dirname "$dest")" && cp -p -- "$f" "$dest" && rm -f -- "$f" && tally "transcripts $ARCHIVE_ROOT" "$bytes"
 }
 
 # ── preserve-then-retire (operator 2026-10-23): the Mac preserve-retire.py design on this janitor's
@@ -2580,7 +2754,7 @@ preserve_bundles() {
 # A repository is judged whole; a folder held only by something inside it is descended, each child
 # judged on its own, and stays while any child does (operator 2026-10-23).
 preserve_unit() {
-  local p="$1" entries bundles status uid found seed_reason entry repo gitdir reg target i bytes copies="" pp
+  local p="$1" summary_path="$1" entries bundles status uid found seed_reason entry repo gitdir reg target i bytes copies="" pp
   local is_repo=0 descend="" protected denied wt_root
   local IDLE_MINUTES="$SCRATCH_IDLE_MINUTES" SCRATCH_REASON=""
   local -a repos=() heads=() ref_hashes=()
@@ -2757,6 +2931,7 @@ link_lender_check() {   # fails with SCRATCH_REASON when a live link outside uni
   [ -z "$borrowers" ] || { SCRATCH_REASON="lends files to symlinks $borrowers"; return 1; }
 }
 ruling_remove_plain() {
+  local summary_class=ruling summary_path="$1"
   local c="$1" n="$2" status bytes seed_reason
   local IDLE_MINUTES="$SCRATCH_IDLE_MINUTES"
   if keep_marker "$c"; then preserve_hold "$c" "scratch keep marker"; return; fi
@@ -2795,6 +2970,7 @@ ruling_retire() {
   done < <(printf '%s\n' "$RULING_NAMESPACES" | tr ':' '\n' | awk 'NF && !seen[$0]++')
 }
 preserve_then_retire() {
+  local summary_class=preserve-retire summary_path=""
   local root unit retired_before lender
   [ -n "$PRESERVE_ROOTS" ] || return 0
   if [ -L "$PRESERVE_ROOT" ]; then log "REFUSE preserve-then-retire: $PRESERVE_ROOT is a symbolic link"; return; fi
@@ -2813,6 +2989,7 @@ preserve_then_retire() {
     [ -n "$root" ] && [ -d "$root" ] && [ ! -L "$root" ] || continue
     for unit in "$root"/* "$root"/.[!.]* "$root"/..?*; do
       { [ -e "$unit" ] || [ -L "$unit" ]; } || continue
+      summary_path="$unit"
       preserve_unit "$unit"
     done
   done < <(printf '%s\n' "$PRESERVE_ROOTS" | tr ':' '\n' | awk 'NF && !seen[$0]++')
@@ -2822,6 +2999,7 @@ preserve_then_retire() {
     set -- "${LINK_LENDERS[@]}"; LINK_LENDERS=()
     for lender in "$@"; do
       if ruling_namespace "$lender"; then RULING_CHILD="$lender"; fi
+      summary_path="$lender"
       preserve_unit "$lender"; RULING_CHILD=""
     done
   done
@@ -2830,7 +3008,7 @@ preserve_then_retire() {
 
 # ── dump housekeeping (the Mac rule, JANITOR.md). A resumable root (Codex sessions) is compressed to
 # `.zst`, which Codex resumes (it cannot resume `.gz`), and is never deleted from.
-DUMP_COMPRESSED=0; DUMP_EXPIRED=0
+DUMP_COMPRESSED=0; DUMP_EXPIRED=0; DUMP_ESTIMATE_DEADLINE=""
 dump_in_repo() {   # true when an ancestor of file $1, up to root $2, is a repository
   local d="${1%/*}" stop="$2"
   while :; do
@@ -2840,7 +3018,10 @@ dump_in_repo() {   # true when an ancestor of file $1, up to root $2, is a repos
   done
 }
 file_sig() { stat -c '%s %Y' -- "$1" 2>/dev/null || stat -f '%z %m' -- "$1" 2>/dev/null; }
-dump_pack() { if [ "$1" = zst ]; then zstd -q -3 -c -- "$2"; else gzip -6 -c -- "$2"; fi; }
+dump_pack() {
+  local ext="$1" path="$2"; shift 2
+  if [ "$ext" = zst ]; then "$@" zstd -q -3 -c -- "$path"; else "$@" gzip -6 -c -- "$path"; fi
+}
 dump_unpack() { if [ "$1" = zst ]; then zstd -q -dc -- "$2"; else gzip -dc -- "$2"; fi; }
 compress_dump() {   # compress_dump <file> <root> <gz|zst>
   local f="$1" root="$2" ext="$3" tmp="$1.$3.incoming" before after mode orig packed tool=gzip
@@ -2851,7 +3032,16 @@ compress_dump() {   # compress_dump <file> <root> <gz|zst>
   if ! command -v "$tool" >/dev/null 2>&1; then log "KEEP $f: $tool unavailable"; return; fi
   orig="$(wc -c < "$f" | tr -d ' ')"
   if [ "$DRY_RUN" = 1 ]; then
-    log "DRYRUN would: $tool $f (${orig} bytes; idle dump)"; tally "dumps-$tool $root" "$orig"; return
+    log "DRYRUN would: $tool $f (${orig} bytes; idle dump)"
+    # Stream an estimate without writing a copy. Bound both the per-file and pass-wide work.
+    if [ -z "$DUMP_ESTIMATE_DEADLINE" ]; then DUMP_ESTIMATE_DEADLINE=$(( SECONDS + 5 )); fi
+    if [ "$SECONDS" -lt "$DUMP_ESTIMATE_DEADLINE" ] &&
+      packed="$(dump_pack "$ext" "$f" timeout -k 1s 1s 2>/dev/null </dev/null | wc -c | tr -d ' ')"; then
+      tally "dumps-$tool $root" "$(( orig > packed ? orig - packed : 0 ))" "$f" partial
+    else
+      summary_reclaim "dumps-$tool" unknown "$f" partial
+    fi
+    return
   fi
   before="$(file_sig "$f")" || { log "KEEP $f: stat failed (unknown)"; return; }
   if ! dump_pack "$ext" "$f" > "$tmp" 2>/dev/null </dev/null || ! dump_unpack "$ext" "$tmp" 2>/dev/null </dev/null | cmp -s - "$f"; then
@@ -2866,8 +3056,8 @@ compress_dump() {   # compress_dump <file> <root> <gz|zst>
   packed="$(wc -c < "$f.$ext" | tr -d ' ')"
   log "PRUNE $f: $(( orig - packed )) bytes, compressed beside itself as $f.$ext after a full read-back"
   { mkdir -p -- "$(dirname -- "$DUMP_RECEIPT")" && printf '%s\t%s\n' "$f.$ext" "$packed" >> "$DUMP_RECEIPT"; } 2>/dev/null ||
-    log "KEEP $f.$ext: compression receipt unwritable; this copy will not expire"
-  if rm -f -- "$f"; then DUMP_COMPRESSED=$(( DUMP_COMPRESSED + 1 )); tally "dumps-$tool $root" "$(( orig - packed ))"; fi
+    summary_path="$f.$ext" log "KEEP $f.$ext: compression receipt unwritable; this copy will not expire"
+  if rm -f -- "$f"; then DUMP_COMPRESSED=$(( DUMP_COMPRESSED + 1 )); tally "dumps-$tool $root" "$(( orig - packed ))" "$f" partial; fi
 }
 # A dump is a file of at least DUMP_MIN_MB, never inside a repository or an installed package/toolchain tree.
 dump_excluded() {   # dump_excluded <file> <root>
@@ -2884,7 +3074,7 @@ dump_excluded() {   # dump_excluded <file> <root>
 DUMP_RECEIPT="${RMD_CLEANUP_DUMP_RECEIPT:-$CLEAN_HOME/.local/state/remudero/janitor-compressed.tsv}"
 dump_receipted() { [ -f "$DUMP_RECEIPT" ] && grep -qxF -- "$1$(printf '\t')$(wc -c < "$1" | tr -d ' ')" "$DUMP_RECEIPT" 2>/dev/null; }
 dump_walk() {   # dump_walk <root> <unit> <resumable 0|1>
-  local root="$1" unit="$2" only="$3" f bytes idle_m="$IDLE_MINUTES" keep_m=$(( DUMP_RETAIN_DAYS * 1440 ))
+  local root="$1" unit="$2" only="$3" f summary_path="" bytes idle_m="$IDLE_MINUTES" keep_m=$(( DUMP_RETAIN_DAYS * 1440 ))
   local min_c=$(( DUMP_MIN_MB * 1048576 - 1 ))
   local -a plain=(-name "*.json") packed=(-name "*.json.gz" -o -name "*.json.zst")
   local -a prune=(\( -name docker -o -name containerd -o -name node_modules -o -name .git -o -name site-packages -o -name dist-packages -o -name .venv -o -name venv
@@ -2901,6 +3091,7 @@ dump_walk() {   # dump_walk <root> <unit> <resumable 0|1>
       dump_excluded "$f" "$root" && continue
       [ "$(owner_uid "$f")" = "$RUN_UID" ] || continue
       case "$f" in *.gz|*.zst) dump_receipted "$f" || continue ;; esac
+      summary_path="$f"
       if is_open "$f"; then log "KEEP $f: held open by a process"; continue; fi
       bytes="$(du_bytes "$f")"
       log "REMOVE $f: dump unchanged ${DUMP_RETAIN_DAYS} days"
@@ -2910,6 +3101,7 @@ dump_walk() {   # dump_walk <root> <unit> <resumable 0|1>
   fi
   while IFS= read -r f; do
     [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] || continue
+    summary_path="$f"
     keep_container_path "$f" && continue
     dump_excluded "$f" "$root" && continue
     [ "$(owner_uid "$f")" = "$RUN_UID" ] || continue
@@ -2919,6 +3111,7 @@ dump_walk() {   # dump_walk <root> <unit> <resumable 0|1>
              ! -mmin "-$idle_m" ! -cmin "-$idle_m" -size "+${min_c}c" -print 2>/dev/null)
 }
 dump_housekeeping() {
+  local summary_class=dumps
   local root unit
   [ -n "$DUMP_ROOTS$DUMP_RESUMABLE_ROOTS" ] || return 0
   if [ "$OPEN_OK" != 1 ]; then log "REFUSE dump housekeeping: $OPEN_FAILURE — keeping everything (fail closed)"; return; fi
@@ -2937,7 +3130,7 @@ dump_housekeeping() {
   while IFS= read -r root; do
     root="${root%/}"
     [ -n "$root" ] && [ -d "$root" ] && [ ! -L "$root" ] || continue
-    [ "$(owner_uid "$root")" = "$RUN_UID" ] || { log "KEEP $root: resumable dump root is not the pass identity's own"; continue; }
+    [ "$(owner_uid "$root")" = "$RUN_UID" ] || { summary_path="$root" log "KEEP $root: resumable dump root is not the pass identity's own"; continue; }
     dump_walk "$root" "$root" 1
   done < <(printf '%s\n' "$DUMP_RESUMABLE_ROOTS" | tr ':' '\n' | awk 'NF && !seen[$0]++')
   log "rmd-host-cleanup: dump housekeeping compressed $DUMP_COMPRESSED and expired $DUMP_EXPIRED dumps"
@@ -2960,6 +3153,7 @@ retain_root_ok() {
   done
 }
 expire_entry() {   # expire_entry <entry> <days> <tally key> <why>
+  local summary_class="${3%% *}" summary_path="$1"
   local e="$1" days="$2" key="$3" why="$4" m recent bytes
   keep_container_path "$e" && return
   [ -e "$e" ] && [ ! -L "$e" ] || return 0
@@ -2975,12 +3169,14 @@ expire_entry() {   # expire_entry <entry> <days> <tally key> <why>
   if act rm -rf -- "$e"; then tally "$key" "$bytes"; else log "KEEP $e: removal failed"; fi
 }
 expire_dated_root() {
+  local summary_class=retention summary_path=""
   local root="${1%/}" e c RETAIN_REASON="" why="archived copy unchanged ${RETAIN_DAYS} days (operator ruling 2026-10-23)"
   [ -e "$root" ] || return 0
   if ! retain_root_ok "$root"; then log "REFUSE retention $root: $RETAIN_REASON"; return; fi
   for e in "$root"/* "$root"/.[!.]* "$root"/..?*; do
     [ -e "$e" ] && [ ! -L "$e" ] || continue
     case "${e##*/}" in host-cleanup-validation-bundles-*) continue ;; esac
+    summary_path="$e"
     keep_container_path "$e" && continue
     if [ -d "$e" ]; then
       if [ "$RUN_UID" != 0 ] && [ ! -w "$e" ]; then log "KEEP $e: its expired entries are the root pass's (folder not writable by uid $RUN_UID)"; continue; fi
@@ -2998,7 +3194,7 @@ expire_dated_root() {
   done
 }
 expire_preserved_copies() {
-  local e root
+  local summary_class=retention summary_path="" e root bytes
   local -a roots=("$PRESERVE_ROOT")
   [ "$HELD_PRESERVE_ROOT" = "$PRESERVE_ROOT" ] || roots+=("$HELD_PRESERVE_ROOT")
   for root in "${roots[@]}"; do
@@ -3007,11 +3203,16 @@ expire_preserved_copies() {
              "$root"/*@[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z.held \
              "$root"/*@[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z.orphan "$root"/.incoming-*; do
       [ -d "$e" ] && [ ! -L "$e" ] || continue
+      summary_path="$e"
       keep_container_path "$e" && continue
       [ "$(owner_uid "$e")" = "$RUN_UID" ] || continue   # only copies this identity made
       case "${e##*/}" in
         .incoming-*)   # an interrupted copy never counted as one; it goes once idle
-          if is_idle "$e" && ! is_open "$e"; then log "REMOVE $e: interrupted preservation"; act rm -rf -- "$e"; fi ;;
+          if is_idle "$e" && ! is_open "$e"; then
+            bytes="$(du_bytes "$e")"
+            log "REMOVE $e: interrupted preservation"
+            act rm -rf -- "$e" && tally "retention $root" "$bytes"
+          fi ;;
         *) expire_entry "$e" "$RETAIN_DAYS" "retention $root" "preserved copy older than ${RETAIN_DAYS} days (operator ruling 2026-10-23)" ;;
       esac
     done
@@ -3020,32 +3221,42 @@ expire_preserved_copies() {
 # Codex rollout logs. On Azure ~/.codex IS $STATE_DISK/agent-codex (one bind mount), so these are
 # the same files DUMP_RESUMABLE_ROOTS keeps uncompressed for a resume; a resume happens within its
 # run, never a week later. On 2026-11-07 18,426 logs idle over 7 days held 10 GB of /mnt/rmd.
+keep_codex_session_dirs() {
+  local dir
+  summary_skip_keep=1 log "KEEP $CLEAN_HOME/.codex: $1"
+  for dir in "$CLEAN_HOME/.codex/sessions" "$CLEAN_HOME/.codex/archived_sessions"; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+    summary_keep_path codex-sessions "$dir"
+  done
+}
 sweep_codex_sessions() {
+  local summary_class=codex-sessions summary_path=""
   local dir f bytes id mounts source dest extra resolved identity held hold_reason i cursor suffix
   local -a source_ids=() destinations=()
   [ "$CODEX_SESSION_DAYS" -gt 0 ] || return 0
   [ -d "$CLEAN_HOME/.codex/sessions" ] || [ -d "$CLEAN_HOME/.codex/archived_sessions" ] || return 0
   snapshot_docker
-  if [ "$DOCKER_OK" != 1 ]; then log "KEEP $CLEAN_HOME/.codex: $DOCKER_PATH_REASON $DOCKER_FAIL_NOTE"; return; fi
+  if [ "$DOCKER_OK" != 1 ]; then keep_codex_session_dirs "$DOCKER_PATH_REASON $DOCKER_FAIL_NOTE"; return; fi
   snapshot_open
-  if [ "$OPEN_OK" != 1 ]; then log "KEEP $CLEAN_HOME/.codex: $OPEN_FAILURE (fail closed)"; return; fi
+  if [ "$OPEN_OK" != 1 ]; then keep_codex_session_dirs "$OPEN_FAILURE (fail closed)"; return; fi
   while IFS= read -r id; do
     [ -n "$id" ] || continue
     if ! mounts="$($DOCKER_CMD inspect --format '{{range .Mounts}}{{printf "%s\t%s\n" .Source .Destination}}{{end}}' "$id" 2>/dev/null)"; then
-      log "KEEP $CLEAN_HOME/.codex: container log aliases unreadable (fail closed)"; return
+      keep_codex_session_dirs "container log aliases unreadable (fail closed)"; return
     fi
     while IFS=$'\t' read -r source dest extra; do
       [ -n "$source$dest$extra" ] || continue
-      case "$source:$dest" in /*:/*) ;; *) log "KEEP $CLEAN_HOME/.codex: container log aliases invalid (fail closed)"; return ;; esac
-      [ -z "$extra" ] || { log "KEEP $CLEAN_HOME/.codex: container log aliases invalid (fail closed)"; return; }
+      case "$source:$dest" in /*:/*) ;; *) keep_codex_session_dirs "container log aliases invalid (fail closed)"; return ;; esac
+      [ -z "$extra" ] || { keep_codex_session_dirs "container log aliases invalid (fail closed)"; return; }
       [ -d "$source" ] || continue
-      identity="$(container_path_identity "$source")" || { log "KEEP $CLEAN_HOME/.codex: mount source unreadable: container=$(docker_container_name "$id") source=$source read=$identity (fail closed)"; return; }
+      identity="$(container_path_identity "$source")" || { keep_codex_session_dirs "mount source unreadable: container=$(docker_container_name "$id") source=$source read=$identity (fail closed)"; return; }
       source_ids+=("$identity"); destinations+=("${dest%/}")
     done <<< "$mounts"
   done <<< "$DOCKER_IDS"
   for dir in "$CLEAN_HOME/.codex/sessions" "$CLEAN_HOME/.codex/archived_sessions"; do
     [ -d "$dir" ] && [ ! -L "$dir" ] || continue
     while IFS= read -r -d '' f; do
+      summary_path="$f"
       # A mounted Codex HOME is expected; a bind-mounted log itself must still stay in place.
       identity="$(container_path_identity "$f")" || { log "KEEP $f: log identity unreadable: read=$identity (unknown)"; continue; }
       case "$DOCKER_IDENTITIES" in *"|$identity|"*) log "KEEP $f: running container mount"; continue ;; esac
@@ -3080,9 +3291,11 @@ AGENT_SCRATCH_HOLD=(-name .rmd-janitor-keep -o -name .rmd-scratch-keep -o \( -ty
   -o -name '*.jsonl' -o -name '*.json' -o -name state -o -name '*.sqlite*' -o -name '*.lock' -o -name '*.pid' -o -name .env -o -name '.env.*'
   -o -name '*.pem' -o -name '*.key' -o -name 'id_rsa*' -o -name 'id_ed25519*' -o -type s -o -type p)
 sweep_agent_scratch() {
+  local summary_class=agent-scratch summary_path=""
   local root="${1%/}" e found idle_status bytes
   [ -d "$root" ] && [ ! -L "$root" ] || return 0
   for e in "$root"/* "$root"/.[!.]* "$root"/..?*; do
+    summary_path="$e"
     { [ -e "$e" ] || [ -L "$e" ]; } || continue
     keep_container_path "$e" && continue
     if keep_marker "$e"; then log "KEEP $e: scratch keep marker"; continue; fi
@@ -3113,24 +3326,56 @@ retention() {
 fmt_kb() { if [ "$1" -ge 1048576 ]; then printf '%sG' "$(( $1 / 1048576 ))"; else printf '%sM' "$(( $1 / 1024 ))"; fi; }
 mark_text() { printf '%s%%' "$1"; [ -z "$2" ] || printf '/%s' "$2"; }
 
+report_disk_growth() {
+  local now="$1" device="$2" used="$3" avail="$4" mount="$5" line
+  [ -f "$GROWTH_FILE" ] && [ ! -L "$GROWTH_FILE" ] || return 0
+  line="$(awk -F '\t' -v now="$now" -v device="$device" -v used="$used" -v avail="$avail" -v mount="$mount" \
+    -v horizon="$GROWTH_HORIZON_HOURS" '
+      $1 == device && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && now > $2 && used > $3 {
+        elapsed = now - $2
+        growth = used - $3
+        hours = avail * elapsed / growth / 3600
+        if (hours <= horizon)
+          printf "DISK-GROWTH mount=%s device=%s fills_within_hours=%.1f free_bytes=%.0f growth_bytes_per_day=%.0f",
+            mount, device, hours, avail * 1024, growth * 1024 * 86400 / elapsed
+        exit
+      }' "$GROWTH_FILE" 2>/dev/null)" || return 0
+  [ -z "$line" ] || log "$line"
+}
+save_disk_growth() {
+  local samples="$1" dir="${GROWTH_FILE%/*}" temp
+  [ "$DRY_RUN" != 1 ] && [ -n "$samples" ] || return 0
+  [ "$dir" != "$GROWTH_FILE" ] || dir=.
+  if [ -L "$GROWTH_FILE" ] || { [ -e "$GROWTH_FILE" ] && [ ! -f "$GROWTH_FILE" ]; } ||
+      ! mkdir -p -- "$dir" 2>/dev/null || ! temp="$(mktemp "$dir/.janitor-growth.XXXXXX" 2>/dev/null)"; then
+    log "WARN $GROWTH_FILE: disk growth sample could not be written"
+    return 0
+  fi
+  if ! { printf '%s' "$samples" > "$temp" && mv -f -- "$temp" "$GROWTH_FILE"; }; then
+    rm -f -- "$temp"
+    log "WARN $GROWTH_FILE: disk growth sample could not be written"
+  fi
+}
+
 # One line per watched device, then a FAIL line for each device at or above its percent or below
 # its minimum free space. Paths sharing a device merge into one entry holding the strictest of each
 # part (lowest percent, largest minimum free). Sets FS_FAILED.
 judge_filesystems() {
-  local i j n=0 row dev avail pct mount fails=""
-  local D_DEV=() D_MOUNT=() D_PCT=() D_AVAIL=() D_MPCT=() D_MKB=() D_MTXT=()
+  local i j n=0 row dev avail pct mount used fails="" now samples=""
+  local D_DEV=() D_MOUNT=() D_PCT=() D_AVAIL=() D_USED=() D_MPCT=() D_MKB=() D_MTXT=()
+  now="$(date -u +%s)"
   FS_FAILED=0
   for i in "${!W_PATH[@]}"; do
     [ -e "${W_PATH[$i]}" ] || continue
-    row="$($DF_CMD "${W_PATH[$i]}" 2>/dev/null | awk 'NR==2 { gsub("%","",$5); print $1, $5, $4, $6 }')"
-    read -r dev pct avail mount <<<"$row"
+    row="$($DF_CMD "${W_PATH[$i]}" 2>/dev/null | awk 'NR==2 { gsub("%","",$5); print $1, $5, $4, $3, $6 }')"
+    read -r dev pct avail used mount <<<"$row"
     case "${pct:-x}${avail:-x}" in *[!0-9]*)
       log "rmd-host-cleanup: fs ${W_PATH[$i]} unknown (df unreadable), mark $(mark_text "${W_PCT[$i]}" "${W_FREE_TXT[$i]}")"
       continue ;;
     esac
     for (( j = 0; j < n; j++ )); do [ "${D_DEV[$j]}" = "$dev" ] && break; done
     if [ "$j" = "$n" ]; then
-      D_DEV[n]="$dev"; D_MOUNT[n]="${mount:-${W_PATH[$i]}}"; D_PCT[n]="$pct"; D_AVAIL[n]="$avail"
+      D_DEV[n]="$dev"; D_MOUNT[n]="${mount:-${W_PATH[$i]}}"; D_PCT[n]="$pct"; D_AVAIL[n]="$avail"; D_USED[n]="$used"
       D_MPCT[n]="${W_PCT[$i]}"; D_MKB[n]="${W_FREE_KB[$i]}"; D_MTXT[n]="${W_FREE_TXT[$i]}"; n=$(( n + 1 ))
     else
       [ "${W_PCT[$i]}" -lt "${D_MPCT[$j]}" ] && D_MPCT[j]="${W_PCT[$i]}"
@@ -3139,12 +3384,20 @@ judge_filesystems() {
   done
   for (( j = 0; j < n; j++ )); do
     log "rmd-host-cleanup: fs ${D_MOUNT[$j]} (${D_DEV[$j]}) ${D_PCT[$j]}% used, $(fmt_kb "${D_AVAIL[$j]}") free, mark $(mark_text "${D_MPCT[$j]}" "${D_MTXT[$j]}")"
+    used="${D_USED[$j]}"
+    case "$now:$used" in :*|*:|*[!0-9:]*) ;;
+      *)
+        report_disk_growth "$now" "${D_DEV[$j]}" "$used" "${D_AVAIL[$j]}" "${D_MOUNT[$j]}"
+        samples="$samples$(printf '%s\t%s\t%s' "${D_DEV[$j]}" "$now" "$used")"$'\n'
+        ;;
+    esac
     if [ "${D_PCT[$j]}" -ge "${D_MPCT[$j]}" ] || [ "${D_AVAIL[$j]}" -lt "${D_MKB[$j]}" ]; then
       fails="${fails}rmd-host-cleanup: FAIL ${D_MOUNT[$j]} is at ${D_PCT[$j]}% with $(fmt_kb "${D_AVAIL[$j]}") free (${D_DEV[$j]}), past its mark $(mark_text "${D_MPCT[$j]}" "${D_MTXT[$j]}")
 "
       FS_FAILED=1
     fi
   done
+  save_disk_growth "$samples"
   [ -z "$fails" ] || printf '%s' "$fails"
 }
 
@@ -3245,6 +3498,7 @@ inflight_verdict() {
   fi
 }
 reclaim_host_inflight_locks() {
+  local summary_class=inflight-lock summary_path=""
   local dir f self host slot run_id pid started owner dest ledger identity current seen=":"
   self="$(hostname 2>/dev/null || true)"
   while IFS= read -r dir; do
@@ -3253,6 +3507,7 @@ reclaim_host_inflight_locks() {
     seen="$seen$dir:"
     for f in "$dir"/*.lock; do
       [ -f "$f" ] && [ ! -L "$f" ] || continue
+      summary_path="$f"
       identity="$(inflight_lock_identity "$f")" || { log "KEEP $f: lock identity unreadable"; continue; }
       host="$(inflight_field "$f" host)"
       if ! inflight_same_host "$host" "$self"; then log "KEEP $f: written on host ${host:-unknown}, not this host"; continue; fi
@@ -3349,7 +3604,7 @@ while IFS= read -r parent; do
   parent="${parent%/}"
   keep_parent "$parent"
   if keep_marker "$parent" || [ -L "$parent" ]; then
-    log "KEEP $parent: scratch keep marker or symbolic link"; continue
+    summary_class=sweep summary_path="$parent" log "KEEP $parent: scratch keep marker or symbolic link"; continue
   fi
   sweep_scratch_root "$parent"
 done < <(printf '%s\n' "$SCRATCH_PARENTS" | tr ':' '\n')
@@ -3384,7 +3639,7 @@ reclaim_host_inflight_locks
 if [ "$ONLY_TMP" != 1 ]; then
   for wt in "$CLEAN_HOME"/*/.claude/worktrees/*; do
     [ -d "$wt" ] || continue
-    if is_protected_worktree "$wt"; then log "KEEP $wt: protected by janitor configuration"
+    if is_protected_worktree "$wt"; then summary_class=sweep summary_path="$wt" log "KEEP $wt: protected by janitor configuration"
     else sweep_worktree "$wt"; fi
   done
 
@@ -3392,7 +3647,7 @@ if [ "$ONLY_TMP" != 1 ]; then
     [ -n "$root" ] && [ -d "$root" ] || continue
     for wt in "$root"/*; do
       [ -d "$wt" ] || continue
-      if is_protected_worktree "$wt"; then log "KEEP $wt: protected by janitor configuration"
+      if is_protected_worktree "$wt"; then summary_class=sweep summary_path="$wt" log "KEEP $wt: protected by janitor configuration"
       else sweep_worktree "$wt"; fi
     done
   done < <(printf '%s\n' "$WORKTREE_ROOTS" | tr ':' '\n')
@@ -3415,10 +3670,10 @@ if [ "$ONLY_TMP" != 1 ]; then
     if [ -d "$ARCHIVE_ROOT" ] && [ ! -L "$ARCHIVE_ROOT" ]; then
       while IFS= read -r old; do
         [ -n "$old" ] || continue
-        keep_container_path "$old" && continue
+        summary_class=archive-expire keep_container_path "$old" && continue
         bytes="$(du_bytes "$old")"
         log "REMOVE $old: archive older than ${ARCHIVE_DAYS} days"
-        act rm -f -- "$old" && tally "archive-expire $ARCHIVE_ROOT" "$bytes"
+        summary_class=archive-expire act rm -f -- "$old" && tally "archive-expire $ARCHIVE_ROOT" "$bytes" "$old"
       done < <(find "$ARCHIVE_ROOT" -type f -mtime "+$ARCHIVE_DAYS" 2>/dev/null)
       if [ -n "$(find "$ARCHIVE_ROOT" -mindepth 1 -type d -empty -mmin "+$IDLE_MINUTES" -print -quit 2>/dev/null)" ]; then
         log "REMOVE $ARCHIVE_ROOT/*: empty transcript folders idle $(fmt_minutes "$IDLE_MINUTES")"
@@ -3461,6 +3716,7 @@ log "rmd-host-cleanup: / ${before_pct} -> ${after_pct}${reclaimed}"
 [ "$DRY_RUN" = 1 ] && log "rmd-host-cleanup: DRY_RUN=1 — nothing was changed"
 
 print_tallies
+print_class_summary
 rmd_decision_summary "$DECISION_LOG"
 if [ "$DRY_RUN" = 1 ]; then log "rmd-host-cleanup: decision-report none (a dry run writes no receipt)"
 else log "rmd-host-cleanup: decision-report $DECISION_LOG"; fi

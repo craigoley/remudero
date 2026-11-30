@@ -228,9 +228,39 @@ function titleClauses(tail: string): string[] | undefined {
 }
 
 export function fitDependabotTitle(title: string, body: string): DependabotTitleFit {
-  if (!overHeaderLimit(title)) return { kind: "fits" };
+  const violations = checkCommitMessage(title);
+  const needsShortening = violations.some((violation) => violation.rule === "header-max-length");
+  const needsLowerCase = violations.some((violation) => violation.rule === "subject-case");
+  if (!needsShortening && !needsLowerCase) return { kind: "fits" };
+
   const prefix = CONVENTIONAL_TITLE_PREFIX_RE.exec(title)?.[0] ?? "";
-  const pin = actionShaPinSummary(title);
+  const facts = (t: string) => JSON.stringify(parseDependabotBumpFacts(t, body));
+  const keepsFacts = (t: string) => facts(t) === facts(title) && overallSemverLevel(t, body) === overallSemverLevel(title, body);
+  const acceptFittedTitle = (candidate: string): DependabotTitleFit => {
+    if (checkCommitMessage(candidate).some((violation) => violation.rule === "subject-case")) {
+      return { kind: "unfittable", reason: "the fitted title still violates subject-case" };
+    }
+    return { kind: "fitted", title: candidate };
+  };
+  let normalizedTitle = title;
+  if (needsLowerCase) {
+    // Every bump grammar this fitter accepts below — a single bump, a group bump, or an action
+    // SHA-pin bump — is lower-case-fittable; anything else keeps its own unfittable reason.
+    const subject = title.slice(prefix.length).trimStart();
+    if (!SINGLE_BUMP_RE.test(subject) && !GROUP_BUMP_RE.test(subject) && !actionShaPinSummary(subject)) {
+      return { kind: "unfittable", reason: "the sentence-case subject is not Dependabot's bump grammar" };
+    }
+    const verbAt = title.length - subject.length;
+    const verb = /^[A-Za-z]+/.exec(subject)![0];
+    normalizedTitle = title.slice(0, verbAt) + verb.toLowerCase() + title.slice(verbAt + verb.length);
+    if (!needsShortening) {
+      if (!keepsFacts(normalizedTitle)) {
+        return { kind: "unfittable", reason: "a fitted title would change the bump facts the lane reads" };
+      }
+      return acceptFittedTitle(normalizedTitle);
+    }
+  }
+  const pin = actionShaPinSummary(normalizedTitle);
   if (pin) {
     // The body retains both full pins. A display abbreviation must never replace the
     // only exact identity evidence consumed by isActionShaPinOnlyProposal.
@@ -242,9 +272,9 @@ export function fitDependabotTitle(title: string, body: string): DependabotTitle
     if (!retained) return { kind: "unfittable", reason: "the body does not retain the action and both full SHA pins" };
     const fitted = `${prefix}bump ${pin.action} to ${pin.toSha.slice(0, 12)}`;
     if (overHeaderLimit(fitted)) return { kind: "unfittable", reason: "the action identity alone exceeds the title limit" };
-    return { kind: "fitted", title: fitted };
+    return acceptFittedTitle(fitted);
   }
-  const rest = title.slice(prefix.length).replace(/\s+/g, " ").trim();
+  const rest = normalizedTitle.slice(prefix.length).replace(/\s+/g, " ").trim();
   const single = SINGLE_BUMP_RE.exec(rest), group = single ? null : GROUP_BUMP_RE.exec(rest);
   const clauses = single ?? group ? titleClauses(rest.slice((single ?? group)![0].length)) : undefined;
   if (clauses === undefined) return { kind: "unfittable", reason: "the title is not Dependabot's bump grammar" };
@@ -265,11 +295,10 @@ export function fitDependabotTitle(title: string, body: string): DependabotTitle
   if (overHeaderLimit(fitted)) {
     return { kind: "unfittable", reason: `the dependency and versions alone exceed ${CONVENTIONAL_LIMITS.headerMaxLength} characters` };
   }
-  const facts = (t: string) => JSON.stringify(parseDependabotBumpFacts(t, body));
-  if (facts(fitted) !== facts(title) || overallSemverLevel(fitted, body) !== overallSemverLevel(title, body)) {
+  if (!keepsFacts(fitted)) {
     return { kind: "unfittable", reason: "a fitted title would change the bump facts the lane reads" };
   }
-  return { kind: "fitted", title: fitted };
+  return acceptFittedTitle(fitted);
 }
 
 export type DependabotRetitleOutcome = "fits" | "retitled" | "failed" | "refused";
