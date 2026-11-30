@@ -27,7 +27,9 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   const systemdRun = join(dir, "systemd");
   const refuseIncrease = join(dir, "refuse-cpu-increase");
   const roots = { [CORE]: join(dir, "rmd-state2"), [CONSOLE]: join(dir, "remudero-console-state") };
-  const ledger = join(roots[CORE], "state", "ledger.ndjson");
+  let ledger = join(roots[CORE], "state", "ledger.ndjson");
+  let coreContainer = CORE;
+  const dockerName = (name: string) => name === CORE ? coreContainer : name;
   mkdirSync(bin);
   for (const root of Object.values(roots)) mkdirSync(join(root, "state"), { recursive: true });
   const fleet = [
@@ -46,12 +48,12 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   for (const container of fleet) startContainer(container);
   const fake = (name: string, body: string) => writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
   function updateDocker() {
-    const inspect = fleet.map(({ name, id }) => `${name}) echo '${id}' ;;`).join(" ");
+    const inspect = fleet.map(({ name, id }) => `${dockerName(name)}) echo '${id}' ;;`).join(" ");
     const mounts = fleet.flatMap(({ name, id }) => {
       const root = roots[name as keyof typeof roots];
-      return root ? [`${name}|${id}) echo '${root}' ;;`] : [];
+      return root ? [`${dockerName(name)}|${id}) echo '${root}' ;;`] : [];
     }).join(" ");
-    const ps = fleet.map(({ name, id }) => `'${name} ${id}'`).join(" ");
+    const ps = fleet.map(({ name, id }) => `'${dockerName(name)} ${id}'`).join(" ");
     fake("docker", [
       'case "$1" in',
       `  inspect) if [ "$3" = '{{.Id}}' ]; then case "$4" in ${inspect} *) exit 1 ;; esac`,
@@ -86,7 +88,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   const registry = join(dir, "instances.yaml");
   function writeRegistry(core: string, console: string) {
     writeFileSync(registry, [
-      "instances:", "  core:", "    primary: true", `    container_name: ${CORE}`, `    state_dir: ${core}`,
+      "instances:", "  core:", "    primary: true", `    container_name: ${coreContainer}`, `    state_dir: ${core}`,
       "  console:", `    container_name: ${CONSOLE}`, `    state_dir: ${console}`, "",
     ].join("\n"));
   }
@@ -95,6 +97,20 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     const oldRoots = [join(dir, "old-core"), join(dir, "old-console")] as const;
     for (const root of oldRoots) mkdirSync(join(root, "state"), { recursive: true });
     writeRegistry(...oldRoots);
+  }
+  function renamePrimary(name: string) {
+    coreContainer = name;
+    writeRegistry(roots[CORE], roots[CONSOLE]);
+    updateDocker();
+  }
+  function recyclePrimaryIntoNewMount() {
+    roots[CORE] = join(dir, "new-core-state");
+    mkdirSync(join(roots[CORE], "state"), { recursive: true });
+    ledger = join(roots[CORE], "state", "ledger.ndjson");
+    const core = fleet.find(({ name }) => name === CORE)!;
+    core.id = "e".repeat(64);
+    startContainer(core);
+    updateDocker();
   }
   async function allocation(mode: "enforce" | "shadow", consoleLanes = 1, ageMs = 0, cycleMs = 0) {
     const now = Date.now();
@@ -134,12 +150,14 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   }
   function tick(container: keyof typeof roots = CORE, useRegistry = true) {
     const root = roots[container];
-    execFileSync("bash", [TUNER, "--container", container, "--state-dir", root], {
+    execFileSync("bash", [TUNER, "--container", dockerName(container), "--state-dir", root], {
       encoding: "utf8",
       env: {
         PATH: `${bin}:${process.env.PATH}`,
         RMD_CGROUP_ROOT: cg,
         RMD_INSTANCE_REGISTRY: useRegistry ? registry : "",
+        RMD_DAEMON_CONTAINER: !useRegistry && coreContainer !== CORE ? coreContainer : undefined,
+        XDG_STATE_HOME: join(dir, "host-state"),
         RMD_CPU_SYSTEMD_RUN_DIR: systemdRun,
         RMD_CPU_SYSTEMD_ETC_DIR: systemdRun,
         RMD_MEMORY_HIGH_SUDO: "env",
@@ -153,7 +171,10 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
       applied_weights: Record<string, number>;
     };
   }
-  return { allocation, ledger, refuseIncrease, recycleConsole, setOperatorWeight, staleRegistry, tick, weights };
+  return {
+    allocation, get ledger() { return ledger; }, refuseIncrease, recycleConsole, recyclePrimaryIntoNewMount,
+    renamePrimary, setOperatorWeight, staleRegistry, tick, weights,
+  };
 }
 
 test("W1-T15013 criterion 1: six lanes get six times the weight of one, rounded within the daemon budget", async (t) => {
@@ -284,6 +305,28 @@ test("live Docker mounts take precedence over registry state roots that still ex
   await h.allocation("enforce");
   assert.deepEqual(h.tick(CONSOLE).weights, PROPORTIONAL);
   assert.deepEqual(h.weights(), PROPORTIONAL);
+});
+
+test("a custom primary container name works for registered and legacy watchdogs", async (t) => {
+  const alias = "remudero-core-daemon";
+  for (const useRegistry of [true, false]) {
+    const h = host(t);
+    h.renamePrimary(alias);
+    await h.allocation("enforce");
+    assert.deepEqual(h.tick(CONSOLE, useRegistry).weights, { [alias]: 101, [CONSOLE]: 17, [SERVE]: 303 });
+    assert.deepEqual(h.weights(), PROPORTIONAL);
+  }
+});
+
+test("a primary state-root move still restores a surviving peer's tuner-owned weight", async (t) => {
+  const h = host(t);
+  await h.allocation("enforce");
+  assert.deepEqual(h.tick().weights, PROPORTIONAL);
+
+  h.recyclePrimaryIntoNewMount();
+  assert.deepEqual(h.weights(), { ...EQUAL, [CONSOLE]: 17 });
+  assert.deepEqual(h.tick(CONSOLE).weights, EQUAL);
+  assert.deepEqual(h.weights(), EQUAL);
 });
 
 test("shadow preserves an operator CPUWeight write that matches the tuner's live weight", async (t) => {
