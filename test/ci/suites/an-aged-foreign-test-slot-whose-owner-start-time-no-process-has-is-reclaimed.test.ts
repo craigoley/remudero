@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import {
-  acquireTestSlot, probeRecordedPidNamespace, readBootId, scanProcessStarts,
+  acquireTestSlot, probeRecordedPidNamespace, readBootId, scanProcessStarts, scanRecordedOwner,
   type ProcessStartScan, type ReservedTreeEvidence, type ReservedTreeProbeHost, type TestSlotHolder, type TestSlotOptions,
 } from "#src/lib/test-slot.js";
 
@@ -62,7 +62,8 @@ function slot(t: TestContext, held = holder()) {
       memoryHeadroom: () => undefined, load: () => ({ cores: 8, load1: 0 }),
       log: line => rows.push(JSON.parse(line)), say: () => {},
       pidNamespaceProbe: record => probeRecordedPidNamespace(record, host),
-      processStartScan: () => { scans += 1; return scanProcessStarts(host); }, ...extra,
+      processStartScan: () => { scans += 1; return scanProcessStarts(host); },
+      recordedOwnerScan: record => scanRecordedOwner(record, host), ...extra,
     });
     t.after(() => lease.release());
     return lease;
@@ -124,7 +125,7 @@ test("W1-T12825 criterion 2: no-reclaim-without-start-proof keeps the hold with 
   };
   const cases: Array<{ name: string; host?: ReservedTreeProbeHost; waiter?: Partial<TestSlotOptions>; reason: RegExp }> = [
     { name: "a process has the recorded start", host: fakeHost({}, { "/proc/42/stat": stat("155563263") }),
-      reason: /process start scan: a process started at proc:155563263 is live/ },
+      reason: /recorded owner scan: incomplete: \/proc\/42 owner identity unreadable/ },
     { name: "an unreadable stat leaves the scan incomplete", host: fakeHost({}, { "/proc/42/stat": failure("EACCES") }),
       reason: /process start scan: incomplete: \/proc\/42\/stat unreadable/ },
     { name: "an unparseable stat leaves the scan incomplete", host: fakeHost({}, { "/proc/42/stat": "malformed" }),
@@ -189,7 +190,7 @@ test("W1-T12825 criterion 2: the default scan reads this kernel and keeps a hold
     });
     assert.equal(lease.outcome, "wait_bound_exceeded");
     // This process has the start, so a complete scan reads it live; an unprivileged or namespaced one is incomplete.
-    assertKept(fixture, "own start", /process start scan: (a process started at proc:[0-9]+ is live|.*(incomplete|initial pid namespace))/);
+    assertKept(fixture, "own start", /process start scan: (a process started at proc:[0-9]+ is live in the recorded namespace and pid|.*(incomplete|initial pid namespace))/);
   });
 
 test("W1-T12825 criterion 3: an ended or live namespace answer keeps priority and a changed record survives", t => {

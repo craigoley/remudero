@@ -12,7 +12,7 @@ import { test, type TestContext } from "node:test";
 
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import {
-  acquireTestSlot, probeRecordedPidNamespace, scanProcessStarts, scanReservationMarkers, TEST_SLOT_RUN_ENV,
+  acquireTestSlot, probeRecordedPidNamespace, scanProcessStarts, scanRecordedOwner, scanReservationMarkers, TEST_SLOT_RUN_ENV,
   type ReservedTreeProbeHost, type TestSlotHolder, type TestSlotOptions,
 } from "#src/lib/test-slot.js";
 
@@ -75,6 +75,7 @@ function slot(t: TestContext, held = holder()) {
       log: line => rows.push(JSON.parse(line)), say: () => {},
       pidNamespaceProbe: record => probeRecordedPidNamespace(record, host),
       processStartScan: () => scanProcessStarts(host),
+      recordedOwnerScan: record => scanRecordedOwner(record, host),
       reservationMarkerScan: record => scanReservationMarkers(record, host), ...extra,
     });
     t.after(() => lease.release());
@@ -119,10 +120,19 @@ test("W1-T15114 criterion 1: a process carrying another reservation's marker doe
   assert.deepEqual(stepRows(fixture, "test_slot.reclaimed_quiescent").map(row => row.coverage), ["boot-start-and-marker-scan"]);
 });
 
+test("W1-T15114 criterion 1: an unrelated PID with the same start tick does not keep the aged slot", t => {
+  const fixture = slot(t);
+  const unrelated = fakeHost({ "/proc/43/stat": stat("155563263"), "/proc/43/status": "NSpid:\t43\t9\n" });
+  const lease = fixture.acquire(unrelated);
+  assert.equal(lease.outcome, "acquired");
+  assert.deepEqual(stepRows(fixture, "test_slot.reclaimed_quiescent").map(row => row.coverage), ["boot-start-and-marker-scan"]);
+});
+
 test("W1-T15114 criterion 2: a live owner or a marked live descendant keeps the slot", t => {
   const cases: Array<{ name: string; host?: ReservedTreeProbeHost; waiter?: Partial<TestSlotOptions>; reason: RegExp }> = [
-    { name: "the owner is alive with its recorded start", host: fakeHost({ "/proc/43/stat": stat("155563263") }),
-      reason: /process start scan: a process started at proc:155563263 is live/ },
+    { name: "the owner is alive with its recorded start", host: fakeHost({ "/proc/43/stat": stat("155563263"),
+      "/proc/43/status": "NSpid:\t43\t18\n" }),
+      reason: /process start scan: a process started at proc:155563263 is live in the recorded namespace and pid/ },
     { name: "a live descendant carries the owner's marker", host: fakeHost({ "/proc/43/environ": marker() }),
       reason: /reservation marker scan: pid 43 carries the marker/ },
     { name: "a descendant's environment is unreadable", host: fakeHost({ "/proc/43/environ": failure("EACCES") }),
@@ -145,8 +155,9 @@ test("W1-T15114 criterion 2: the marker scan is complete only when it read every
   const held = holder();
   assert.deepEqual(scanReservationMarkers(held, fakeHost()), { complete: true, scanned: 1, carriers: [] });
   assert.deepEqual(scanReservationMarkers(held, fakeHost({ "/proc/43/environ": marker() })), { complete: true, scanned: 1, carriers: ["43"] });
-  // A process that exits mid-scan is gone, not unread.
-  assert.deepEqual(scanReservationMarkers(held, fakeHost({ "/proc/43/environ": failure("ESRCH") })), { complete: true, scanned: 0, carriers: [] });
+  // A listed process that exits mid-scan might have forked an inheriting child after the listing.
+  assert.deepEqual(scanReservationMarkers(held, fakeHost({ "/proc/43/environ": failure("ESRCH") })),
+    { complete: false, reason: "incomplete: /proc/43 vanished during marker scan" });
   const incomplete: Array<[string, ReturnType<typeof fakeHost>, RegExp, TestSlotHolder?]> = [
     ["not linux", fakeHost({}, { platform: "darwin" }), /requires linux/],
     ["no recorded start", fakeHost(), /recorded kernel process start missing or invalid/, holder({ processStart: undefined })],
