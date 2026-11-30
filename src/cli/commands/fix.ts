@@ -3638,8 +3638,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           parked_reason: input.parkedReason, former_ceiling: input.formerCeiling, red_class: input.redClass,
           round_count: input.rounds.length, signals: input.signals, ...decision, ...judged.receipt });
         // W1-T15388: SHADOW. What the measured economics would decide for this round, beside the judge's verdict.
+        const economicsRed = noReviewYet
+          ? dropDerivativeAggregateCiFailure(currentCiFailures ?? []).map(f => f.name)
+          : input.currentRed;
         const economics = fixRoundEconomics(persisted, { completedRounds: input.rounds.filter(r => r.completed).length,
-          stallDepth: currentStallDepth(input.rounds, input.currentRed) });
+          stallDepth: currentStallDepth(input.rounds, economicsRed) });
         if (economics) deps.log("fix.round_economics", { pr_number: prNumber, head_sha: review.headSha,
           site: retriggers >= retriggerCap ? "fix-retrigger" : "fix-strike", ...roundEconomicsFields(economics, decision.verdict) });
       }

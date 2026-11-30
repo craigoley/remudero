@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { currentStallDepth, fixRoundEconomics, fixRoundHazard, hazardAt, laneCosts, roundEconomicsFields, roundsPerMergedPr, stallDepths } from "#src/lib/fix-round-economics.js";
+import { dropDerivativeAggregateCiFailure } from "#src/lib/derivative-ci-failure.js";
 
 // W1-T15388 (stuck-PR plan WP7c): another fix round is weighed, in worker time, against rebuilding the task.
 // OBSERVED 2026-11-30 (host replay of v1, keyed on the round index): 60 PRs decided restructure, 52 of which merged
@@ -50,6 +51,13 @@ test("W1-T15388 criterion 2: a stall depth's hazard shrinks its own cell toward 
   assert.equal(currentStallDepth(rounds, ["b", "a"]), 2);
   assert.equal(currentStallDepth(rounds, ["c"]), 0);
   assert.equal(currentStallDepth([...rounds, { redBefore: ["a", "b"], completed: false }], ["a", "b"]), 0, "an incomplete newest round breaks the run");
+  const shardRed = dropDerivativeAggregateCiFailure([
+    { name: "ci", logTail: "matrix summary" },
+    { name: "ci-shard (3/8)", logTail: "shard failed" },
+  ]).map(failure => failure.name);
+  const repeatedShard = Array.from({ length: 3 }, () => ({ redBefore: ["ci-shard (3/8)"], completed: true }));
+  assert.equal(currentStallDepth(repeatedShard, shardRed), 3,
+    "the aggregate CI row is dropped before matching the repeated shard red");
 });
 
 test("W1-T15388 criterion 3: worker time is the cost unit — medians of fix.done, review.reviewer and build verdict durations, the build merge share, and fix rounds per merged PR", () => {
