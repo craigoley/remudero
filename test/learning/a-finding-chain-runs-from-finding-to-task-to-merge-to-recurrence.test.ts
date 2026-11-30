@@ -7,10 +7,15 @@
  * a task-free class, and reads `unmeasurable` until a merged task has a later PR to judge against.
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { buildFieldTrialsFlowSnapshot, projectFlowRow, type FieldTrialsLedgerRead } from "#src/lib/field-trials-flow.js";
+import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand, projectFlowRow, type FieldTrialsLedgerRead } from "#src/lib/field-trials-flow.js";
 import { emptyRepoStore, type GithubPull, type GithubRepoStore } from "#src/lib/field-trials-github.js";
 import { deriveLearningChain, reviewFindingClassKey, type LearningChainPull } from "#src/lib/learning-chain.js";
+import { opsCatalogBlobCacheDir, opsCatalogLastGoodFile } from "#src/lib/ops-catalog-source.js";
 
 const REPO = "acme/core";
 const T = (day: number, hour = 0) => new Date(Date.UTC(2026, 10, day, hour)).toISOString();
@@ -93,6 +98,10 @@ test("W1-T15383 criterion 2: a review finding class recurring on another task's 
   const oneTask = snapshot([finding(201, T(2), "W1-A", first), finding(201, T(3), "W1-A", second, 1)], pulls, []).families.learningChain;
   assert.equal(oneTask.reviewClassesSeen, 1);
   assert.equal(oneTask.unlessonedRecurringReviewClasses, 0);
+  for (const secondFinding of [finding(201, T(3), "W1-B", second, 1), finding(202, T(3), null, second, 1)]) {
+    assert.equal(snapshot([finding(201, T(2), "W1-A", first), secondFinding], pulls, [])
+      .families.learningChain.unlessonedRecurringReviewClasses, 0);
+  }
 
   // A filed lesson of that class removes it from the unlessoned count and becomes a chain of its own, whose window
   // opens at its merge: PR 203 opened after it and raised the class again.
@@ -133,4 +142,50 @@ test("W1-T15383: an origin that names no finding class is no lesson, and an unsu
   const bare = buildFieldTrialsFlowSnapshot({ asOf: T(30), sources: [{ label: "core", repo: REPO, ledger: observedRead([]) }],
     github: { version: "field-trials-github-v1", repos: { [REPO]: storeOf([]) } } });
   assert.equal(bare.families.learningChain.lessonsSupplied, false);
+  assert.equal(bare.families.learningChain.unlessonedRecurringReviewClasses, null);
+});
+
+test("field-trials reads filed lessons from the public plan and the saved ops catalog", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-learning-chain-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stateDir = join(root, "state");
+  const out = join(root, "out");
+  const write = (path: string, body: string) => {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, body);
+  };
+  const publicId = "W1-T1000";
+  const opsId = "W1-T1001";
+  const key = reviewFindingClassKey({ category: "correctness", path: "src/lib/ledger.ts", mechanism: "write races read" });
+  const task = (id: string, origin: string) => `- id: ${id}\n  title: A fixture lesson\n  repo: remudero\n  type: implement\n  origin: "${origin}"\n`;
+  write(join(root, "plan", "tasks.yaml"), "[]\n");
+  write(join(root, "plan", "tasks.d", `${publicId}-lesson.yaml`), task(publicId, LESSON.origin));
+  const pulls = [pull(107, T(3), { mergedAt: T(5), trailerTaskIds: [publicId] }), pull(110, T(6)), pull(111, T(7))];
+  write(join(out, "field-trials-github-v1.json"), JSON.stringify({ version: "field-trials-github-v1", repos: { [REPO]: storeOf(pulls) } }));
+  const rows = [gateRed(110, T(7)), finding(110, T(8), "W1-A", "write races read"), finding(111, T(8), "W1-B", "write races read")];
+  const run = async (repoRoot = root) => {
+    assert.equal(await fieldTrialsCommand(["--offline", "--source", `core=${REPO}`, "--ledger", `core=${stateDir}`, "--out-dir", out],
+      buildFieldTrialsFlowSnapshot, { repoRoot, nowIso: T(30), resolveConfig: () => ({ root }),
+        readLedger: async () => observedRead(rows), print: () => undefined }), 0);
+    return (JSON.parse(readFileSync(join(out, "field-trials-flow-v1.json"), "utf8")) as ReturnType<typeof snapshot>).families.learningChain;
+  };
+  const publicOnly = await run();
+  assert.deepEqual(publicOnly.chains.map(({ taskId, verdict }) => [taskId, verdict]), [[publicId, "recurred"]]);
+  assert.equal(publicOnly.unlessonedRecurringReviewClasses, 1);
+  assert.equal((await run(join(root, "missing-checkout"))).lessonsSupplied, false);
+
+  const repository = "acme/ops";
+  write(join(stateDir, "plan-destination.json"), JSON.stringify({ repository, kinds: [] }));
+  const missing = await run();
+  assert.equal(missing.chains.length, 1);
+  assert.equal(missing.unlessonedRecurringReviewClasses, null);
+  const text = task(opsId, `review-finding:${key}`);
+  const blob = createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0${text}`).digest("hex");
+  const repositoryId = 1234;
+  write(join(opsCatalogBlobCacheDir(stateDir, repositoryId), blob), text);
+  write(opsCatalogLastGoodFile(stateDir, repository), JSON.stringify({ version: 1, repository, acceptedAt: Date.parse(T(9)),
+    binding: { repositoryId, ref: "refs/heads/main", commit: "1".repeat(40), tasksYamlBlob: blob, shardTreeSha: "", shardBlobs: {} } }));
+  const both = await run();
+  assert.deepEqual(both.chains.map(({ taskId, verdict }) => [taskId, verdict]), [[publicId, "recurred"], [opsId, "unmeasurable"]]);
+  assert.equal(both.unlessonedRecurringReviewClasses, 0);
 });

@@ -46238,7 +46238,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["ledger-compact", (rest) => ledgerCompactCommand(rest)],
   ["read-model", (rest) => readModelCommand(rest)],
   ["hand-runs", (rest) => handRunsCommand(rest)],
-  ["field-trials", async (rest) => await fieldTrialsCommand(rest, (input) => buildFieldTrialsFlowSnapshot(input))],
+  ["field-trials", async (rest) => await fieldTrialsCommand(rest, (input) => buildFieldTrialsFlowSnapshot(input), { repoRoot })],
   ["ci-failures", (rest) => ciFailuresCommand(rest)],
   ["board", (rest) => boardCommand(rest)],
   ["census-membership", (rest) => censusMembershipCommand(rest)],

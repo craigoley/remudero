@@ -52,6 +52,8 @@ export interface LearningChainInput {
   rows: readonly LearningChainRow[];
   /** `undefined` means no shard set was supplied: the unlessoned count is then not a claim that none was filed. */
   tasks?: readonly LearningChainTask[];
+  /** A partial catalog can identify filed lessons but cannot establish that no lesson was filed. */
+  catalogComplete?: boolean;
   pulls: readonly LearningChainPull[];
 }
 
@@ -85,7 +87,7 @@ export interface LearningChainReport {
   /** Positive control for the count below: distinct review finding classes the fold saw at all. */
   reviewClassesSeen: number;
   /** Review finding classes raised on two or more distinct tasks' PRs with no filed lesson of that class. */
-  unlessonedRecurringReviewClasses: number;
+  unlessonedRecurringReviewClasses: number | null;
   verdicts: Record<LearningChainVerdict, number>;
 }
 
@@ -121,9 +123,9 @@ const prRef = (repo: string, number: number) => `${repo.toLowerCase()}#${number}
 export function deriveLearningChain(input: LearningChainInput): LearningChainReport {
   // Two sources over one repository hand in its pulls twice; one PR is one exposure.
   const pulls = [...new Map(input.pulls.map((pull) => [prRef(pull.repo, pull.number), pull])).values()];
-  // Where each class was raised: the PR refs per class, and the distinct tasks per repo-scoped review class.
+  // Where each class was raised, and which named tasks can be attributed to each review PR.
   const raisedOn = new Map<string, Set<string>>();
-  const reviewTasks = new Map<string, Set<string>>();
+  const tasksByPr = new Map<string, Set<string>>();
   const reviewKeys = new Set<string>();
   const raise = (cls: string, ref: string) => {
     const refs = raisedOn.get(cls);
@@ -136,11 +138,10 @@ export function deriveLearningChain(input: LearningChainInput): LearningChainRep
     if (row.step !== "review.finding" || !row.findingClassKey) continue;
     raise(`review:${row.findingClassKey}`, ref);
     reviewKeys.add(row.findingClassKey);
-    // A row with no task id is attributed to its PR, so one PR never counts as two tasks and two PRs never as one.
-    const task = row.taskId ?? `pr:${ref}`;
-    const scoped = `${row.repo.toLowerCase()}\n${row.findingClassKey}`;
-    const tasks = reviewTasks.get(scoped);
-    if (tasks) tasks.add(task); else reviewTasks.set(scoped, new Set([task]));
+    if (row.taskId !== null) {
+      const tasks = tasksByPr.get(ref);
+      if (tasks) tasks.add(row.taskId); else tasksByPr.set(ref, new Set([row.taskId]));
+    }
   }
 
   const chains: LearningChainEntry[] = [];
@@ -171,10 +172,15 @@ export function deriveLearningChain(input: LearningChainInput): LearningChainRep
   }
   chains.sort((a, b) => a.class.localeCompare(b.class) || a.taskId.localeCompare(b.taskId));
 
-  let unlessoned = 0;
-  for (const [scoped, tasks] of reviewTasks) {
-    if (tasks.size >= 2 && !lessonedReviewKeys.has(scoped.slice(scoped.indexOf("\n") + 1))) unlessoned += 1;
-  }
+  const unlessoned = input.tasks === undefined || input.catalogComplete === false ? null : [...reviewKeys].filter((key) => {
+    if (lessonedReviewKeys.has(key)) return false;
+    const tasks = new Set<string>();
+    for (const ref of raisedOn.get(`review:${key}`) ?? []) {
+      const candidates = tasksByPr.get(ref);
+      if (candidates?.size === 1) for (const task of candidates) tasks.add(task);
+    }
+    return tasks.size >= 2;
+  }).length;
   const verdicts: Record<LearningChainVerdict, number> = { held: 0, recurred: 0, unmeasurable: 0 };
   for (const chain of chains) verdicts[chain.verdict] += 1;
   return { basis: "task-merge-window", lessonsSupplied: input.tasks !== undefined, chains,

@@ -48,6 +48,10 @@ import { ingestFieldTrialsGithub, pacedGhApiFetch, observedCurrentHeadGreen, par
 import { fingerprintLedgerLine, ledgerLivePath, ledgerRotationEntries, openLedgerUnion, readLedgerUnionRecords } from "./ledger-union.js";
 import { deriveLearningChain, reviewFindingClassKey, type LearningChainPull, type LearningChainReport, type LearningChainRow,
   type LearningChainTask } from "./learning-chain.js";
+import { loadPlanForLayout } from "./plan.js";
+import { planDestinationRepository } from "./plan-destination.js";
+import { readLastGoodOpsCatalogSnapshot } from "./ops-catalog-source.js";
+import { resolveRepoLayout } from "./repo-layout.js";
 import { deriveReviewFindingOutcomes, type FindingOutcomeReport, type VerifiedFindingEvidence } from "./review-finding-outcomes.js";
 import { deriveVerifiedReviewFindingEvidence, readReviewFindingEvidence, type FindingEvidenceInput, type FindingEvidenceReport } from "./review-finding-evidence.js";
 import type { TaskCaseFile } from "./task-case-file.js";
@@ -635,6 +639,7 @@ export interface FieldTrialsFlowInput {
   findingEvidence?: FindingEvidenceInput;
   /** W1-T15383: filed task records; a lesson is one whose origin names a finding class. Absent, the chain says so. */
   lessonTasks?: readonly LearningChainTask[];
+  lessonCatalogComplete?: boolean;
 }
 
 function stratum(value: string | null): string {
@@ -1149,7 +1154,7 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
     judges: rebuildFamily("judges", units.judges, prior?.judges, (members) => judgeTrialCells(members.map((unit) => unit.row), periodOf)[0]!,
       rebuilt, reused),
     learningChain: deriveLearningChain({ rows: chainRows, pulls: chainPulls,
-      ...(input.lessonTasks ? { tasks: input.lessonTasks } : {}) }),
+      tasks: input.lessonTasks, catalogComplete: input.lessonCatalogComplete }),
   };
   const githubFresh = (input.githubPass?.pagesRead ?? 0) > 0;
   const anyObserved = githubFresh || provenance.some((source) => source.ledger.state !== "unavailable");
@@ -1582,6 +1587,7 @@ function isFullCommitSha(value: string): boolean {
 }
 
 export interface FieldTrialsCommandInput {
+  repoRoot?: string;
   refreshIssues?: IssueGateway;
   nowIso?: string;
   print?: (line: string) => void;
@@ -1597,6 +1603,22 @@ export interface FieldTrialsCommandInput {
   readRows?: (stateDir: string) => Promise<Record<string, unknown>[]>;
   /** W1-T10832: the site import's git, stage and REST seams. */
   siteImport?: Parameters<typeof syncFieldNoteSiteImport>[1];
+}
+
+/** Use the same local plan and verified ops catalog snapshot the fleet has available offline. */
+async function readLearningCatalog(repoRoot: string, stateDir: string): Promise<Pick<FieldTrialsFlowInput, "lessonTasks" | "lessonCatalogComplete">> {
+  let publicTasks: readonly LearningChainTask[] | undefined;
+  try { publicTasks = loadPlanForLayout(resolveRepoLayout(repoRoot)).tasks; }
+  catch { /* An unreadable plan leaves the inventory incomplete. */ }
+  const destination = planDestinationRepository(stateDir);
+  if (destination.outcome !== "named") {
+    return { lessonTasks: publicTasks, lessonCatalogComplete: publicTasks !== undefined && destination.outcome === "off" };
+  }
+  const saved = await readLastGoodOpsCatalogSnapshot({ repository: `${destination.owner}/${destination.repo}` }, undefined, { stateDir });
+  if (saved.outcome !== "ok" || saved.plan === undefined) return { lessonTasks: publicTasks, lessonCatalogComplete: false };
+  const tasks = new Map((publicTasks ?? []).map((task) => [task.id, task]));
+  for (const task of saved.plan.tasks) if (!tasks.has(task.id)) tasks.set(task.id, task);
+  return { lessonTasks: [...tasks.values()], lessonCatalogComplete: publicTasks !== undefined };
 }
 
 /** W1-T14778: a long pass persists its GitHub store at most this often, so a killed pass resumes near where it stopped. */
@@ -1833,8 +1855,10 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
   }
   const findingEvidence = readReviewFindingEvidence(values["finding-evidence"] as string | undefined,
     values["finding-evidence-keys"] as string | undefined);
+  const lessonCatalog = input.repoRoot === undefined ? {}
+    : await readLearningCatalog(input.repoRoot, defaultLedgers.get("core") ?? join(config.root, "state"));
   const snapshot = build({ asOf: nowIso, sources, github, githubPass, findingEvidence,
-    ...(prior ? { prior } : {}), ...(caseFiles ? { caseFiles } : {}) });
+    ...lessonCatalog, ...(prior ? { prior } : {}), ...(caseFiles ? { caseFiles } : {}) });
   if (refreshSteps) {
     snapshot.refresh = refreshSection(refreshSteps, scriptBlob as string, snapshot.state === "unavailable" ? null : snapshot.asOf,
       prior?.refresh ? prior.refresh.lastGoodSnapshotAsOf : prior?.asOf ?? null);
