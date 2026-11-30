@@ -13431,6 +13431,7 @@ export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts:
     try {
       record = JSON.parse((opts.readFile ?? ((p: string) => readFileSync(p, "utf8")))(join(dir, name))) as Partial<ReviewHeadHoldRecord>;
     } catch {
+      // Deliberate skip: a torn or vanished record names no holder, so it holds nothing (a listing error throws above).
       continue;
     }
     if (record.head_sha !== headSha || typeof record.pr_url !== "string" || (opts.prUrl !== undefined && record.pr_url !== opts.prUrl)) continue;
