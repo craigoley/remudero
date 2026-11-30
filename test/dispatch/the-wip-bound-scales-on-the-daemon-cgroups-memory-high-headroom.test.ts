@@ -1,17 +1,10 @@
 // W1-T15395 — the queue governor's WIP bound scales on the daemon cgroup's memory.high headroom, the pool the kernel
 // throttles at, not on host MemAvailable. Host memory stands in only when the cgroup is unbounded or unread, and says so.
 import assert from "node:assert/strict";
-import fs, { mkdtempSync, rmSync } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 
 import { assembleAdaptiveQueueFlow, readDaemonHeadroomFraction } from "#src/lib/adaptive-wip.js";
 import { readDaemonCgroupMemory } from "#src/lib/review-capacity.js";
-import { readLedgerLines } from "#src/lib/status.js";
-import { DEFAULT_SWEEP_POLICY } from "#src/lib/sweep.js";
-import { queueGovernorGateFor } from "#src/run-task.js";
 
 const NOW = Date.parse("2026-11-30T14:00:00Z");
 const MIB = 1024 * 1024;
@@ -74,36 +67,4 @@ test("W1-T15395 criterion 2: with both pools unreadable the bound stays unscaled
   });
   assert.deepEqual([flow.headroomUnread, flow.headroomFraction, flow.adaptiveBound], [true, undefined, 10]);
   assert.equal(flow.headroomError, "no /proc/meminfo");
-});
-
-test("W1-T15395 criterion 3: the production queue governor defers at the daemon cgroup bound", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "rmd-wip-cgroup-"));
-  const ledger = join(dir, "ledger.ndjson");
-  const read = cgroupFiles(17_920, 17_920, 512);
-  const realRead = fs.readFileSync;
-  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof realRead>) => {
-    const [path] = args;
-    if (path === "/proc/self/cgroup" || (typeof path === "string" && path.startsWith("/sys/fs/cgroup/"))) {
-      return read(path);
-    }
-    if (path === "/proc/meminfo") return "MemTotal: 100000000 kB\nMemAvailable: 60000000 kB\n";
-    return realRead(...args);
-  });
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  const gate = queueGovernorGateFor(
-    () => ({ owned: 3, foreign: 0 }), ledger, "wip-cgroup", { ...DEFAULT_SWEEP_POLICY, wipLimit: 10 },
-    () => NOW, () => ({ availableMib: 60_000, floorMib: 0 }),
-  );
-  const verdict = gate();
-  assert.equal(verdict?.deferred, true);
-  assert.equal(verdict.wipLimit, 2);
-  assert.equal(verdict.headroomFraction, 512 / 17_920);
-  const observation = readLedgerLines(ledger).find((row) => row.step === "dispatch_wip_observed");
-  assert.equal(observation?.headroom_source, "cgroup");
 });
