@@ -1,4 +1,4 @@
-import { stampMechanicalAsk } from "./inbox-retirement.js";
+import { inboxMechanicalProposalDigest, inboxSemanticDigest, mechanicalAskPurpose, stampMechanicalAsk } from "./inbox-retirement.js";
 import { composeRecordStatuses, reconcilePlanByFile, requeueRevertedShard, type RevertedRequeue } from "./plan-reconcile.js";
 import { PLAN_RECONCILE_LANDING_BODY_BUDGET, PLAN_RECONCILE_LANDING_RECORD_LIMIT, takePlanReconcileBatch } from "./plan-reconcile-batch.js";
 import { execFile, execFileSync, spawn } from "node:child_process";
@@ -1406,7 +1406,7 @@ export interface ProofDebtMintCadenceResult {
   status: "clear" | "backlog";
   /** Actually written, oldest-filed-first, capped at {@link ADOPTION_MINT_CEILING}. */
   mintedProposalIds: string[];
-  /** Every ceiling-excluded offender, named oldest-filed-first like adoption exclusions. */
+  /** Offenders set aside in filing order, with a reason for an unstampable task id. */
   excludedOffenders: string[];
 }
 
@@ -1453,11 +1453,6 @@ export function mintProofDebtProposals(
       }
       for (const [taskId, { shardPath, rows }] of byTask) {
         const id = proofDebtProposalId({ taskId });
-        if (existingIds.has(id)) continue; // already open — idempotent, never re-drafted
-        if (additions.length >= ADOPTION_MINT_CEILING) {
-          excludedOffenders.push(taskId); // named, never dropped
-          continue;
-        }
         // ONE ANCHOR PER CRITERION: `classifyProposal` re-greps each, so fixing any criterion
         // drifts the evidence and redrafts the remaining ask instead of retaining a stale proof.
         const anchors: EvidenceAnchor[] = rows.map((o) => ({
@@ -1468,13 +1463,35 @@ export function mintProofDebtProposals(
         const detail = rows
           .map((o) => `criterion ${o.criterionIndex} (${o.cause}) — "${o.claim}"`)
           .join("; ");
-        additions.push(stampMechanicalAsk({
+        const proposal: Proposal = {
           id,
           summary:
             `proof-debt: ${taskId} has ${rows.length} criterion(s) whose proof cannot resolve against the ` +
             `checkout (rmd proof-queue-audit): ${detail}.`,
           evidenceAnchors: anchors,
-        }, taskId, opts?.sourcePermit));
+        };
+        const criteriaDigest = inboxSemanticDigest(anchors);
+        // The shape check only needs a well-formed task digest. The stamp gets its real digest from the permit.
+        if (!mechanicalAskPurpose({
+          ...proposal,
+          automaticRetirement: {
+            producer: "proof-queue-audit-v1",
+            kind: "mechanical-task",
+            taskId,
+            criteriaDigest,
+            proposalDigest: inboxMechanicalProposalDigest(proposal),
+            taskDigest: criteriaDigest,
+          },
+        })) {
+          excludedOffenders.push(`${taskId}: task id rejected by mechanicalAskPurpose`);
+          continue;
+        }
+        if (existingIds.has(id)) continue; // already open — idempotent, never re-drafted
+        if (additions.length >= ADOPTION_MINT_CEILING) {
+          excludedOffenders.push(taskId); // named, never dropped
+          continue;
+        }
+        additions.push(stampMechanicalAsk(proposal, taskId, opts?.sourcePermit));
         mintedProposalIds.push(id);
       }
       return additions.length > 0 ? [...current, ...additions] : null;
@@ -1899,6 +1916,7 @@ export interface MeasurementCadenceRunResult {
   proofDebtReport?: ProofQueueAuditReport;
   /** The proof-debt producer's mint outcome — see {@link mintProofDebtProposals}. */
   proofDebtMint?: ProofDebtMintCadenceResult;
+  proofDebtError?: string;
   /** The verb census, run unconditionally needing no opt-in beyond `stateDir`/`checkoutDir`. */
   verbCensus?: VerbCensusCadenceResult;
   /** The wipe-test aggregate seat, refusing below the per-factor pairing floor. */
@@ -2816,26 +2834,30 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
       })
     : undefined;
 
-  // ── proof-queue-audit's offenders — a second producer into the same minter. Skipped when
-  // `opts.proofDebt` is absent. `proofQueueAudit` never throws, so this can't turn a cadence tick
-  // into a failure however large the backlog is.
+  // ── proof-queue-audit's offenders — skip when absent and record failures before moving on.
   noteMeasurementCadencePhase("proof_debt");
   let proofDebtReport: ProofQueueAuditReport | undefined;
   let proofDebtMint: ProofDebtMintCadenceResult | undefined;
+  let proofDebtError: string | undefined;
   if (opts.proofDebt) {
-    proofDebtReport = proofQueueAudit(opts.proofDebt.tasks, {
-      resolveNameFilteredCandidates: opts.proofDebt.resolveNameFilteredCandidates,
-      pathExists: opts.proofDebt.pathExists,
-      creditedIds: opts.proofDebt.creditedIds,
-      symbolFoundAt: opts.proofDebt.symbolFoundAt,
-    });
-    proofDebtMint = opts.escalate
-      ? mintProofDebtProposals(proofDebtReport.offenders, opts.proofDebt.shardPathFor, registryPath, { sourcePermit: opts.proofDebt.sourcePermit })
-      : {
-          status: proofDebtReport.offenders.length > 0 ? "backlog" : "clear",
-          mintedProposalIds: [],
-          excludedOffenders: [],
-        };
+    try {
+      proofDebtReport = proofQueueAudit(opts.proofDebt.tasks, {
+        resolveNameFilteredCandidates: opts.proofDebt.resolveNameFilteredCandidates,
+        pathExists: opts.proofDebt.pathExists,
+        creditedIds: opts.proofDebt.creditedIds,
+        symbolFoundAt: opts.proofDebt.symbolFoundAt,
+      });
+      proofDebtMint = opts.escalate
+        ? mintProofDebtProposals(proofDebtReport.offenders, opts.proofDebt.shardPathFor, registryPath, { sourcePermit: opts.proofDebt.sourcePermit })
+        : {
+            status: proofDebtReport.offenders.length > 0 ? "backlog" : "clear",
+            mintedProposalIds: [],
+            excludedOffenders: [],
+          };
+    } catch (error) {
+      // The cadence row carries this failure reason while plan reconciliation proceeds.
+      proofDebtError = String((error as Error)?.message ?? error);
+    }
   }
 
   // ── W1-T3226: the plan-status drift report. Skipped when `opts.planReconcile` is absent.
@@ -2879,6 +2901,7 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     boardReview,
     proofDebtReport,
     proofDebtMint,
+    ...(proofDebtError !== undefined ? { proofDebtError } : {}),
     wipeTest,
     ...(coverageImprovement ? { coverageImprovement } : {}),
     verbCensus,
