@@ -21,7 +21,6 @@ import { runFixRung } from "#test/helpers/run-task-test.js";
 
 const taskId = "W1-T14819";
 const path = "src/lib/new-branch-proof.ts";
-const oldHead = "a".repeat(40);
 const nextHead = "b".repeat(40);
 const prNumber = 42;
 const prUrl = `https://github.com/acme/remudero/pull/${prNumber}`;
@@ -41,17 +40,15 @@ const shard = `- id: ${taskId}
     - claim: "The result records its proof"
       proof: "grep: verified in src/lib/verified.ts"
 `;
-const task = parseTasksFromYaml(shard, shardPath)[0]!;
-const revision = taskContractRevision(task);
 const missing = {
   reason: "amended-shard-lint",
   detail: `machine-filing-admission: task ${taskId} declares file path(s) that exist in neither the checkout nor the base tree: ${path}`,
 };
-const request = { step: "fix.scope_amendment", outcome: "new-path-amendment-needed",
-  task_id: taskId, pr_number: prNumber, head_sha: oldHead, paths: [path], contract_revision: revision };
 
 test("W1-T14819 criterion 1: a new-path scope refusal drafts a pointer amendment and holds the task", async (t) => {
-  const actual = await scopeRound(t, "new-path");
+  for (const id of [taskId, "W3-T2", "W1-T9a", "PORTAL-T4"]) {
+    await t.test(id, async (t) => {
+  const actual = await scopeRound(t, "new-path", "same", id);
   assert.equal(actual.result.outcome, "stood_down");
   assert.equal(actual.heldResult?.standDownReason, "new paths need a successor task record");
   assert.equal(actual.rows.filter((r) => r.step === "fix.dispatch").length, 1);
@@ -60,78 +57,58 @@ test("W1-T14819 criterion 1: a new-path scope refusal drafts a pointer amendment
   const refusal = actual.rows.find((r) => r.outcome === "refused" && r.reason === "amended-shard-lint");
   const detail = String(refusal?.detail);
   assert.match(detail, /verify:human — not auto-runnable by the proto-runner; .*exist in neither/);
-  assert.deepEqual(newPathScopeRefusalPaths(taskId, { ...missing, detail: detail.split("; ")[0]! }, [path]), []);
-  assert.deepEqual(newPathScopeRefusalPaths(taskId, { ...missing, detail: `${detail}; sizing: another blocker` }, [path]), []);
+  assert.deepEqual(newPathScopeRefusalPaths(id, { ...missing, detail: detail.split("; ")[0]! }, [path]), []);
+  assert.deepEqual(newPathScopeRefusalPaths(id, { ...missing, detail: `${detail}; sizing: another blocker` }, [path]), []);
   assert.deepEqual(actual.rows.find((r) => r.outcome === "new-path-amendment-needed")?.paths, [path]);
-  assert.deepEqual(newPathScopeRefusalPaths(taskId, missing, [path]), [path]);
-  const candidates = newPathScopeRefusalCandidates([request, request], () => revision);
-  assert.equal(candidates.length, 1);
+  const actualRequest = actual.rows.find((row) => row.outcome === "new-path-amendment-needed")!;
+  const missingForId = { ...missing, detail: `machine-filing-admission: task ${id} declares file path(s) that exist in neither the checkout nor the base tree: ${path}` };
+  assert.deepEqual(newPathScopeRefusalPaths(id, missingForId, [path]), [path]);
+  const actualCandidates = newPathScopeRefusalCandidates([actualRequest, actualRequest], () => actual.admittedRevision);
+  assert.equal(actualCandidates.length, 1);
   for (const malformed of ["W1", "PORTAL", "W3-T2/extra", " W1-T9a", "W1--T4"]) {
-    assert.deepEqual(newPathScopeRefusalCandidates([{ ...request, task_id: malformed }], () => revision), []);
+    assert.deepEqual(newPathScopeRefusalCandidates([{ ...actualRequest, task_id: malformed }], () => actual.admittedRevision), []);
   }
-  const candidate = candidates[0]!;
-  const state = ownedFixtureDir(t, "new-path-hold").dir;
-  holdTaskForRefusal(state, task, candidate.refusals, candidate.runId, undefined, candidate.scopeRefusal);
-  assert.equal(readPriorRefusal(state, taskId)?.escalated, true);
-  assert.equal(readPriorRefusal(state, taskId)?.preDispatchContractRevision, preDispatchContractRevision(task));
-  let text = "";
+  const candidate = actualCandidates[0]!;
+  const candidateTask = parseTasksFromYaml(shard.replaceAll(taskId, id), `plan/tasks.d/${id}-fixture.yaml`)[0]!;
+  const state = ownedFixtureDir(t, `new-path-hold-${id}`).dir;
+  holdTaskForRefusal(state, candidateTask, candidate.refusals, candidate.runId, undefined, candidate.scopeRefusal);
+  assert.equal(readPriorRefusal(state, id)?.escalated, true);
+  assert.equal(readPriorRefusal(state, id)?.preDispatchContractRevision, preDispatchContractRevision(candidateTask));
+  let text = "", drafted = 0;
   const result = await draftRefusalAmendment(candidate, {
-    readShard: () => ({ relPath: shardPath, text: shard }),
+    readShard: () => ({ relPath: `plan/tasks.d/${id}-fixture.yaml`, text: shard.replaceAll(taskId, id) }),
     probeExisting: () => undefined,
     nowIso: () => new Date(now).toISOString(),
     openAmendmentPr: (input) => {
-      assert.equal(readPriorRefusal(state, taskId)?.escalated, true);
+      assert.equal(readPriorRefusal(state, id)?.escalated, true);
+      drafted++;
       text = input.amendedText;
       return { prUrl: amendmentUrl };
     },
   });
   assert.equal(result.prUrl, amendmentUrl);
-  assert.deepEqual(parseTasksFromYaml(text, shardPath)[0], task);
-  assert.ok(text.includes(path) && text.includes(oldHead) && text.includes("PR #42"));
+  assert.equal(drafted, 1);
+  assert.deepEqual(parseTasksFromYaml(text, `plan/tasks.d/${id}-fixture.yaml`)[0], candidateTask);
+  assert.ok(text.includes(path) && text.includes(String(actualRequest.head_sha)) && text.includes("PR #42"));
   assert.match(text, /Save that head as a recovery ref and file a successor/);
-});
-
-test("new-path pointer amendments accept every plan task-id shape", async (t) => {
-  for (const id of ["W3-T2", "W1-T9a", "PORTAL-T4"]) {
-    await t.test(id, async (t) => {
-      const actual = await scopeRound(t, "new-path", "same", id);
-      assert.equal(actual.result.outcome, "stood_down");
-      assert.equal(actual.heldResult?.standDownReason, "new paths need a successor task record");
-      const refusal = actual.rows.find((row) => row.outcome === "new-path-amendment-needed");
-      assert.equal(refusal?.task_id, id);
-      const candidates = newPathScopeRefusalCandidates([refusal!], () => actual.admittedRevision);
-      assert.equal(candidates.length, 1);
-      const candidate = candidates[0]!;
-      const state = ownedFixtureDir(t, `new-path-hold-${id}`).dir;
-      const candidateTask = parseTasksFromYaml(shard.replaceAll(taskId, id), shardPath)[0]!;
-      holdTaskForRefusal(state, candidateTask, candidate.refusals, candidate.runId, undefined, candidate.scopeRefusal);
-      assert.equal(readPriorRefusal(state, id)?.escalated, true);
-      let amendedText = "", drafted = 0;
-      const result = await draftRefusalAmendment(candidate, {
-        readShard: () => ({ relPath: shardPath, text: shard.replaceAll(taskId, id) }),
-        probeExisting: () => undefined,
-        nowIso: () => new Date(now).toISOString(),
-        openAmendmentPr: (input) => { drafted++; amendedText = input.amendedText; return { prUrl: amendmentUrl }; },
-      });
-      assert.equal(result.prUrl, amendmentUrl);
-      assert.equal(drafted, 1);
-      assert.ok(amendedText.includes(path) && amendedText.includes(String(refusal?.head_sha)) &&
-        amendedText.includes(`PR #${prNumber}`));
     });
   }
 });
 
 test("W1-T14819 criterion 2: no further fix round or escalation follows a new-path refusal", async (t) => {
-  const actual = await scopeRound(t, "new-path");
+  for (const id of [taskId, "W3-T2", "W1-T9a", "PORTAL-T4"]) {
+    await t.test(id, async (t) => {
+  const actual = await scopeRound(t, "new-path", "same", id);
   const actualRequest = actual.rows.find((row) => row.outcome === "new-path-amendment-needed");
   assert.ok(actualRequest);
   const rows = [actualRequest];
   let dispatched = 0, escalated = 0, drafted = 0, postReviewed = 0;
-  const amended = taskContractRevision({ ...task, files: [...(task.files ?? []), path] });
-  let current = revision;
-  const pr: OpenPrView = { prNumber, prUrl, taskId, headSha: nextHead, checksState: "red", reviewState: "pending",
+  const currentTask = parseTasksFromYaml(shard.replaceAll(taskId, id), `plan/tasks.d/${id}-fixture.yaml`)[0]!;
+  const amended = taskContractRevision({ ...currentTask, files: [...(currentTask.files ?? []), path] });
+  let current = actual.admittedRevision;
+  const pr: OpenPrView = { prNumber, prUrl, taskId: id, headSha: nextHead, checksState: "red", reviewState: "pending",
     unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false, lastActivityAt: new Date(now).toISOString(),
-    body: `Remudero-Task: ${taskId}`,
+    body: `Remudero-Task: ${id}`,
     ciFailures: [{ name: "test-shard (1/8)", logTail: "not ok 1 - current repair" }] };
   const deps: SweepDeps = {
     ledgerPath: "/unused/new-path-scope-ledger", runId: "SWEEP-14819", now: () => now, readLedger: () => rows,
@@ -142,7 +119,7 @@ test("W1-T14819 criterion 2: no further fix round or escalation follows a new-pa
     readTaskContractRevision: () => current,
     draftRefusalAmendments: async (candidates) => candidates.map((candidate) => {
       drafted++;
-      return { taskId, sourceRunId: candidate.runId, classes: [], outcome: "drafted", prUrl: amendmentUrl };
+      return { taskId: id, sourceRunId: candidate.runId, classes: [], outcome: "drafted", prUrl: amendmentUrl };
     }),
   };
   for (const headSha of [nextHead, "c".repeat(40)]) await runSweep([{ ...pr, headSha }], deps);
@@ -156,34 +133,6 @@ test("W1-T14819 criterion 2: no further fix round or escalation follows a new-pa
   current = amended;
   await runSweep([pr], deps);
   assert.equal(dispatched, 1);
-});
-
-test("new-path refusals for every plan task-id shape suppress dispatch and escalation", async (t) => {
-  for (const id of ["W3-T2", "W1-T9a", "PORTAL-T4"]) {
-    await t.test(id, async (t) => {
-      const actual = await scopeRound(t, "new-path", "same", id);
-      const requestRow = actual.rows.find((row) => row.outcome === "new-path-amendment-needed");
-      assert.ok(requestRow);
-      const rows: Record<string, unknown>[] = [requestRow];
-      let dispatched = 0, escalated = 0, drafted = 0;
-      const pr: OpenPrView = { prNumber, prUrl, taskId: id, headSha: nextHead, checksState: "red", reviewState: "pending",
-        unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false, lastActivityAt: new Date(now).toISOString(),
-        body: `Remudero-Task: ${id}`,
-        ciFailures: [{ name: "test-shard (1/8)", logTail: "not ok 1 - current repair" }] };
-      const deps: SweepDeps = {
-        ledgerPath: "/unused/new-path-scope-ledger", runId: "SWEEP-14819", now: () => now, readLedger: () => rows,
-        appendLine: (_file, row) => { rows.push(row); },
-        fixProgressJudge: async () => ({ verdict: "continue", reason: "fixture failure is repairable" }),
-        arm: () => {}, postReview: async () => {}, close: () => {}, escalate: () => { escalated++; },
-        dispatchFix: () => { dispatched++; }, claimFixAdmission: () => ({ admitted: true }),
-        readTaskContractRevision: () => actual.admittedRevision,
-        draftRefusalAmendments: async (candidates) => candidates.map((candidate) => {
-          drafted++;
-          return { taskId: id, sourceRunId: candidate.runId, classes: [], outcome: "drafted", prUrl: amendmentUrl };
-        }),
-      };
-      await runSweep([{ ...pr, headSha: nextHead }, { ...pr, headSha: "c".repeat(40) }], deps);
-      assert.deepEqual([drafted, dispatched, escalated], [1, 0, 0]);
     });
   }
 });
