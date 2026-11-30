@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { evaluateReviewerHealthNow, loadReviewerHealthState } from "#src/lib/reviewer-health.js";
+import { evaluateReviewerHealthNow, findOffendingMerge, loadReviewerHealthState } from "#src/lib/reviewer-health.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 
 const signature = "required-semantic-incomplete-verdicts";
@@ -182,6 +182,48 @@ test("W1-T15039 criterion 2: a registry-only range escalates with blame unavaila
   assert.ok(issues[0]?.includes(incident.offendingUnavailable));
   assert.deepEqual(reverts, []);
   assert.equal(decision.route, "normal");
+});
+
+test("W1-T15039 criterion 1 class: a templated spawn refusal follows the reviewer outcome producer", async (t) => {
+  const reason = "required-semantic-spawn_error";
+  const repo = gitRepo({ scope: t });
+  const healthy = commit(repo, "healthy reviewer outcome path (#135)", {
+    [classifier]: [
+      fixtureImport("refusal", "required-semantic-review.js"),
+      fixtureImport("parseReviewerVerdicts", "review.js"),
+      "export function classifyReviewOutcome(input) { return { reason: refusal(input.reviewer_outcome) }; }",
+    ].join("\n"),
+    [emitter]: 'export function refusal(outcome) { if (outcome !== "success") return `required-semantic-${outcome}`; }',
+    [review]: 'export function reviewerOutcome(input) { return input.subtype ?? "unknown"; }\n',
+  });
+  const regressed = commit(repo, "misclassify successful reviewer exits as spawn errors (#136)", {
+    [review]: 'export function reviewerOutcome(input) { if (input.subtype === "success") return "spawn_error"; return "unknown"; }\n',
+  });
+  const offending = await findOffendingMerge(async (args) => repo.git(...args), healthy, regressed, [reason]);
+  assert.equal(offending?.sha, regressed);
+});
+
+test("W1-T15039 criterion 2 class: referencing the classifier's input type does not make run-task an emitter", async (t) => {
+  const reason = "head-task-metadata-unavailable";
+  const repo = gitRepo({ scope: t });
+  const roots = [
+    fixtureImport("classifyReviewOutcome, type ReviewReplayInput", "lib/review-outcome-class.js"),
+    "export async function runReview(input: ReviewReplayInput) { return input; }",
+    "export async function reviewCommand(input: ReviewReplayInput) { return runReview(input); }",
+    "export function buildFreshTreeReviewRunner() { return 1; }",
+    "export function spawnRmdReviewForFreshTree() { return 2; }",
+  ].join("\n");
+  const healthy = commit(repo, "healthy typed review harness (#137)", {
+    [classifier]: `export function classifyReviewOutcome(input) { if (input.missing) return { reason: "${reason}" }; }`,
+    "src/run-task.ts": roots,
+  });
+  const retired = commit(repo, "stop fresh review work after retirement (#138)", {
+    "src/run-task.ts": roots.replace("return input;", "if (process.env.RETIRED) return undefined; return input;"),
+  });
+  const { incident, reverts } = await regress(repo, healthy, retired, reason);
+  assert.equal(incident.offending, null);
+  assert.equal(incident.offendingUnavailable, `no merge in range reaches ${reason}`);
+  assert.deepEqual(reverts, []);
 });
 
 test("W1-T15039 criterion 2 class: legacy trees do not inherit the current classifier's broad imports", async (t) => {

@@ -64,7 +64,7 @@ import { REVIEWER_IDENTITY_ENV } from "./review.js";
 import { DOWNGRADE_UNCLASSIFIED } from "./review-outcome-class.js";
 import { reviewPathSpans, topLevelUnits } from "./self-sync.js";
 import { runtimeSpecifiers } from "./source-text-readers.js";
-import { stripComments } from "./test-impact-map.js";
+import { maskLiterals, stripComments } from "./test-impact-map.js";
 import { isFleetAppAuthor } from "./sweep.js";
 import { extractTaskTrailerId } from "./untasked-review.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
@@ -1145,11 +1145,11 @@ const REVIEW_HELPERS = "src/lib/review.ts";
 const REVIEW_COMMAND = "src/cli/commands/review.ts";
 const REVIEW_RUN_TASK = "src/run-task.ts";
 
-function emitsReviewSignature(source: string, signature: readonly string[], includeTemplates = true): boolean {
+function emitsReviewSignature(source: string, signature: readonly string[], kind: "literal" | "template" | "either" = "either"): boolean {
   // The policy uses literal reasons, named constants and a template for reviewer outcomes.
   for (const [, , value] of source.matchAll(/(?:\breason\s*:|\breturn\s+|\bconst\s+\w+\s*=|=>)\s*(["'`])([^"'`\r\n]+)\1/g)) {
     const prefix = /^([\w-]+)\$\{[\w.]+\}$/.exec(value)?.[1];
-    if (signature.includes(value) || (includeTemplates && prefix !== undefined &&
+    if ((kind !== "template" && signature.includes(value)) || (kind !== "literal" && prefix !== undefined &&
         signature.some((reason) => reason.startsWith(prefix) && reason.length > prefix.length))) return true;
   }
   return false;
@@ -1234,16 +1234,32 @@ function setupSignatureImports(path: string, source: string, signature: readonly
     : []);
 }
 
-function runTaskUsesOutcomeClassifier(source: string): boolean {
-  const units = topLevelUnits(source);
-  if (units === undefined) return false;
-  const lines = source.split("\n");
-  const bindings = units.flatMap((unit) => unit.imports &&
-    relativeReviewModules(REVIEW_RUN_TASK, lines.slice(unit.start - 1, unit.end).join("\n")).includes(REVIEW_OUTCOME_CLASSIFIER)
-    ? unit.names ?? [] : []);
-  if (bindings.length === 0) return false;
-  const used = new Set(units.filter((unit) => !unit.imports).flatMap((unit) => [...unit.refs]));
-  return bindings.some((binding) => used.has(binding));
+function runTaskClassifierSpans(source: string): ReviewSourceSpan[] {
+  const reviewPath = reviewPathSpans(source);
+  if (!("spans" in reviewPath)) return [];
+  const units = topLevelUnits(source) ?? [];
+  const clean = stripComments(source, { keepLines: true });
+  const lines = clean.split("\n");
+  const bindings = new Set<string>();
+  for (const unit of units) {
+    if (!unit.imports) continue;
+    const statement = lines.slice(unit.start - 1, unit.end).join("\n");
+    if (!relativeReviewModules(REVIEW_RUN_TASK, statement).includes(REVIEW_OUTCOME_CLASSIFIER)) continue;
+    // Select the runtime classifier binding itself. Type imports and other replay helpers
+    // can be referenced by review code without ever calling the outcome classifier.
+    const named = /^\s*import\s*\{([^}]+)\}/.exec(statement)?.[1];
+    for (const specifier of named?.split(",") ?? []) {
+      const binding = /^classifyReviewOutcome(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(specifier.trim());
+      if (binding) bindings.add(binding[1] ?? "classifyReviewOutcome");
+    }
+  }
+  if (bindings.size === 0) return [];
+  const code = maskLiterals(clean).split("\n");
+  return units.filter((unit) => {
+    if (unit.imports || !reviewPath.spans.some(([from, to]) => unit.start <= to && unit.end >= from)) return false;
+    const body = code.slice(unit.start - 1, unit.end).join("\n");
+    return [...body.matchAll(/(?:^|[^\w$.])([A-Za-z_$][\w$]*)\s*\(/g)].some((call) => bindings.has(call[1]));
+  });
 }
 
 async function reviewSignaturePaths(git: GitText, sha: string, signature: readonly string[]) {
@@ -1268,21 +1284,14 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
     if (path === REVIEW_OUTCOME_CLASSIFIER) continue;
     importedEmitter = true;
     // The interpolated outcome reason is selected before the policy examines the verdicts.
-    if (emitsReviewSignature(source, signature, false)) {
+    if (emitsReviewSignature(source, signature, "literal")) {
       reviewSymbols.add("parseReviewerVerdicts");
       reviewSymbols.add("parseReviewerUnable");
     }
+    // Templated refusals use the worker outcome before the policy looks at verdicts.
+    if (emitsReviewSignature(source, signature, "template")) reviewSymbols.add("reviewerOutcome");
   }
-  if (importedEmitter) {
-    paths.add(REVIEW_OUTCOME_CLASSIFIER);
-    // Semantic refusal reasons are selected from the parsed verdicts. Follow those specific
-    // parser declarations below instead of admitting every module imported by review.ts.
-    const classifierImports = relativeReviewModules(REVIEW_OUTCOME_CLASSIFIER, policy);
-    if (classifierImports.includes(REVIEW_HELPERS)) {
-      reviewSymbols.add("parseReviewerVerdicts");
-      reviewSymbols.add("parseReviewerUnable");
-    }
-  }
+  if (importedEmitter) paths.add(REVIEW_OUTCOME_CLASSIFIER);
   if (signature.includes(DOWNGRADE_UNCLASSIFIED)) reviewSymbols.add("classifyDowngrade");
   if (paths.has(REVIEW_OUTCOME_CLASSIFIER) || emitters.has(REVIEW_OUTCOME_CLASSIFIER)) {
     // The classifier imports a large review library, but a registry edit there cannot change
@@ -1298,10 +1307,7 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
     // Keep run-task scoped to code its own review-path scanner can reach; unrelated declarations
     // and imports in this large file must not become blame candidates.
     const runTask = await reviewerSourceAt(git, sha, REVIEW_RUN_TASK);
-    if (runTask !== undefined) {
-      const spans = reviewPathSpans(runTask);
-      if ("spans" in spans && runTaskUsesOutcomeClassifier(runTask)) emitters.add(REVIEW_RUN_TASK);
-    }
+    if (runTask !== undefined && runTaskClassifierSpans(runTask).length > 0) emitters.add(REVIEW_RUN_TASK);
   }
   return { paths, emitters, reviewSymbols };
 }
@@ -1345,13 +1351,10 @@ export async function findOffendingMerge(
         reviewerSourceAt(git, parent, path),
         reviewerSourceAt(git, sha, path),
       ]);
-      const spans = (source: string | undefined): ReviewSourceSpan[] => {
-        if (path !== REVIEW_RUN_TASK) return reviewSignatureSpans(source ?? "", signature, path !== REVIEW_HELPERS);
-        if (source === undefined) return [];
-        const scanned = reviewPathSpans(source);
-        return "spans" in scanned ? scanned.spans.map(([start, end]) => ({ start, end })) : [];
-      };
-      if (changedReviewSpans(diff, spans(before), spans(after))) {
+      const spans = (source: string) => path === REVIEW_RUN_TASK
+        ? runTaskClassifierSpans(source)
+        : reviewSignatureSpans(source, signature, path !== REVIEW_HELPERS);
+      if (changedReviewSpans(diff, spans(before ?? ""), spans(after ?? ""))) {
         material.push(path);
       }
     }
