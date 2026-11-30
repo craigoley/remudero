@@ -92,6 +92,31 @@ test("W1-T13950 criterion 3: a live child dedups and a stand-down on unchanged i
   assert.equal(held.disposition.stand_down_hold, true);
 });
 
+test("W1-T13950 criterion 3: an earlier seed's settled child never ends the newest seed's live child", async t => {
+  // Each rung: seed1's child stood down and settled, then seed2 dispatched a child that has written nothing yet.
+  const early = incident(21072, "701d191", "work-fix-dispatch-PR-21072-1795740995443-2a5e",
+    "2026-11-27T01:06:35Z", "rung.scope_authority_unreadable", "scope authority history is incomplete");
+  const diff = unreadableDiff();
+  for (const [name, { pr, seed, standDown, settled, inputs }, firstRung] of [
+    ["no fix.dispatch", early, [early.standDown, early.settled]],
+    ["exact-head fix.dispatch", diff, [diff.dispatch, diff.standDown, diff.settled]],
+  ] as const) {
+    const seed2 = { ...seed, run_id: "later-sweep", ts: "2026-11-30T00:00:00Z" };
+    const ended = [seed, ...firstRung];
+    assert.equal(fixSeedRead(ended, pr, RUN, inputs)?.kind, "ended", `${name}: seed1's own rung ended`);
+    const rows = [...ended, seed2];
+    assert.equal(fixSeedRead(rows, pr, RUN, inputs)?.kind ?? "live", "live", `${name}: seed2's child is live`);
+    assert.equal(fixSeedRead(rows, pr, RUN)?.kind ?? "live", "live", `${name}: without inputs too`);
+    const live = await sweep(t, pr, rows);
+    assert.deepEqual(live.dispatched, [], name);
+    assert.match(String(live.disposition.stand_down_reason), /fix already dispatched for this head/, name);
+    // Once seed2's own child stands down on an unreadable read and settles, that rung ends.
+    const child2 = "work-fix-dispatch-PR-" + pr.prNumber + "-1795999999999-ffff";
+    const own = [...rows, { ...standDown, run_id: child2 }, { ...settled, run_id: child2 }];
+    assert.equal(fixSeedRead(own, pr, RUN, inputs)?.kind, "ended", `${name}: seed2's own child settled`);
+  }
+});
+
 test("W1-T13950 criterion 4: a settled taskless child can end its seed before writing a dispatch row", async t => {
   const { pr, seed, standDown, settled, inputs } = incident(21072, "701d191", "work-fix-dispatch-PR-21072-1795740995443-2a5e",
     "2026-11-27T01:06:35Z", "rung.scope_authority_unreadable", "scope authority history is incomplete");

@@ -21502,12 +21502,13 @@ export function fixSeedRead(
     (line.head_sha ?? line.read_head_sha) === pr.headSha;
   const fromFixChild = (line: Record<string, unknown>) =>
     typeof line.run_id === "string" && line.run_id.startsWith(`work-fix-dispatch-${taskId}-`);
+  const seedIndex = seedAt - from;
   let earlyStandDown: Record<string, unknown> | undefined;
   if (pr.taskId === undefined && !window.some(line => line.step === "fix.dispatch" &&
       line.task_id === taskId && line.head_sha === pr.headSha)) {
-    // A hosted taskless child can stand down before it writes a dispatch row.
-    earlyStandDown = window.findLast(line => line.step === "fix.stood_down" && line.outcome !== "handed_off" &&
-      atHead(line) && fromFixChild(line));
+    // A hosted taskless child can stand down before it writes a dispatch row; only the newest seed's child speaks.
+    earlyStandDown = window.findLast((line, index) => index > seedIndex && line.step === "fix.stood_down" &&
+      line.outcome !== "handed_off" && atHead(line) && fromFixChild(line));
     if (earlyStandDown === undefined) return undefined;
   }
   // W1-T11169: a written settlement for this (PR, head, seed) is read back until a later dispatch starts a new seed.
@@ -21543,10 +21544,12 @@ export function fixSeedRead(
         (typeof standDown.reason === "string" && /^PR (diff|view) unreadable\b/i.test(standDown.reason));
       if (unreadable || earlyStandDown !== undefined) {
         const standDownAt = window.lastIndexOf(standDown);
-        const settled = typeof standDown.run_id === "string" && window.some((line, index) =>
+        const settledAt = typeof standDown.run_id !== "string" ? -1 : window.findIndex((line, index) =>
           index > standDownAt && line.step === "run_child.settled" && line.task_id === taskId &&
           line.run_id === standDown.run_id && line.verdict === "no_pr");
-        if (!settled && fromFixChild(standDown)) return { kind: "live", seed };
+        if (settledAt < 0 && fromFixChild(standDown)) return { kind: "live", seed };
+        // A child that settled before the newest seed was written was an earlier seed's: this seed dispatched another.
+        if (settledAt >= 0 && settledAt < seedIndex) return { kind: "live", seed };
         if (unreadable) return { kind: "ended", seed };
       }
     }
