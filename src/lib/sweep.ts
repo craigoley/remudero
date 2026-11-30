@@ -19416,11 +19416,12 @@ export function pendingProofRetryCause(
   return pendingProofRetryDecision(pr, lines, sample, now)?.cause;
 }
 
-function heldProofVerdict(row: Record<string, unknown> | undefined): ReviewVerdict | undefined {
+function heldProofVerdict(row: Record<string, unknown> | undefined, allowDeadOwnerLoadHold = false): ReviewVerdict | undefined {
   if (row?.step !== "review.posted" || row.state !== "pending") return undefined;
   const verdict = row.decision_verdict as ReviewVerdict | undefined;
   const hasInconclusiveLoad = verdict?.criteria?.some(c => c.proof_exec === "inconclusive_load") === true;
-  if ((verdict?.cannotEvaluate === true && !hasInconclusiveLoad) || verdict?.promisedFollowUpObservation?.state === "unknown" ||
+  if ((verdict?.cannotEvaluate === true && !(allowDeadOwnerLoadHold && hasInconclusiveLoad)) ||
+      verdict?.promisedFollowUpObservation?.state === "unknown" ||
       verdict?.testTheater || verdict?.criteriaTampered ||
       verdict?.criteria?.some(c => !c.met && !proofConcludedNothing(c.proof_exec))) return undefined;
   return verdict;
@@ -19436,7 +19437,8 @@ function pendingProofRetryDecision(
   const rows = lines.filter(row => row.task_id === taskId && row.pr_url === pr.prUrl && row.head_sha === pr.headSha &&
     isReviewOutcomeLedgerRow(row));
   const row = rows.at(-1);
-  const verdict = heldProofVerdict(row);
+  const allowDeadOwnerLoadHold = pr.reviewPendingOwnerDead === true && pr.reviewPendingOwnerGone === "inconclusive-load";
+  const verdict = heldProofVerdict(row, allowDeadOwnerLoadHold);
   if (row === undefined || verdict?.criteria === undefined) return undefined;
   if (row.review_input_digest !== undefined && pr.reviewInputDigest !== undefined && row.review_input_digest !== pr.reviewInputDigest) return undefined;
   const postedAt = typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
@@ -19453,7 +19455,7 @@ function pendingProofRetryDecision(
       const previous = rows[i];
       if (previous.step !== "review.posted") continue;
       if (previous.review_input_digest !== pr.reviewInputDigest) break;
-      const previousCriteria = heldProofVerdict(previous)?.criteria;
+      const previousCriteria = heldProofVerdict(previous, allowDeadOwnerLoadHold)?.criteria;
       if (previousCriteria === undefined || !previousCriteria.some(criterion => criterion.proof_exec === "inconclusive_load")) break;
       streak++;
     }

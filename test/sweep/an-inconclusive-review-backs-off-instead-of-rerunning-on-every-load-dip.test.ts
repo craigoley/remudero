@@ -102,6 +102,28 @@ test("W1-T15007 criterion 2: only consecutive holds for the same head and review
   assert.equal(retry(pr, [earlier, latest]), false, "only the uninterrupted series accrues a wait");
 });
 
+test("W1-T15007 criterion 2: a first cannot-evaluate load hold keeps main's delivered-hold behavior", async t => {
+  for (const sweep of [runSweep, runSweepLightPass]) {
+    const dir = mkdtempSync(join(tmpdir(), "rmd-load-backoff-first-cannot-evaluate-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const ledgerPath = join(dir, "ledger.ndjson");
+    const rows: Record<string, unknown>[] = [posted(pr, began, 40, true)];
+    const reviews: number[] = [];
+    const deps: SweepDeps = {
+      ledgerPath, runId: "proof-load-backoff-first-cannot-evaluate", now: () => began,
+      sampleLoad: () => ({ load1: 20 }), readLedger: () => rows,
+      appendLine: (_path, row) => { rows.push(row); },
+      arm: () => assert.fail("pending review cannot arm"), close: () => assert.fail("unexpected close"),
+      dispatchFix: () => assert.fail("unexpected fix"), escalate: () => assert.fail("unexpected escalation"),
+      postReview: () => { reviews.push(began); },
+    };
+
+    await sweep([pr], deps, DEFAULT_SWEEP_POLICY);
+
+    assert.deepEqual(reviews, [], `${sweep.name} must preserve main's first cannot-evaluate hold`);
+  }
+});
+
 test("W1-T15007 criterion 1 preserves non-review waits while pacing review reruns", () => {
   const dirty = {
     ...pr,
