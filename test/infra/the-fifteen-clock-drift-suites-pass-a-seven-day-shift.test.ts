@@ -107,9 +107,8 @@ const DRIFTING: readonly { file: string; tests: readonly string[]; bash4?: reado
 ];
 /**
  * Each suite's whole-file wall time at the sweep's shift, two at a time (seconds, measured 2026-11-26 in a 4-core cloud
- * container; the paused-instance suite re-measured once its beats stopped walking the host's /tmp, 137 s to 13 s). Only
- * an order is read from them: the pool starts the slowest first, and the tests await the quickest first. The proof
- * runner gives each test 120 s from the end of the one before it, so a test never waits behind a slower suite's start.
+ * container; the paused-instance suite re-measured once its beats stopped walking the host's /tmp, 137 s to 13 s).
+ * The whole-suite pool starts jobs in the order their tests await them, quickest suite first.
  */
 const WHOLE_SECONDS: Readonly<Record<string, number>> = {
   "test/daemon/repository-maintenance-escalation-heals-itself.test.ts": 3,
@@ -283,9 +282,8 @@ function runShift(days: number, whole: boolean, title: (suite: Suite) => string)
       { promise: new Promise<Run>((r) => { resolve = r; }), resolve: (run) => resolve(run), queued: false, left: 0, runs: [] };
     return [suite.file, entry] as const;
   }));
-  // Slowest first over one shared pool (longest-processing-time): the wall time is then about the slowest child alone
-  // rather than the quick suites' sum split across two workers (~161 s at 4 cores, W1-T14786 at 2a5f). A split
-  // suite's shards each count as an equal share of its whole time.
+  // The whole-suite queue follows verdict order. Starting longer suites first can spend the first verdict's
+  // entire timeout on queueing, before its child has started. Pinned runs keep longest-first scheduling.
   const queue: { suite: Suite; shard: Shard; index: number; seconds: number }[] = [];
   // Half a child per core. Serially a proof took ~150 s against the reviewer's 180 s proof bound and failed on a hosted
   // runner (#20913); the children mostly wait, so a pool cuts that roughly in half. The flake screen runs twice
@@ -322,12 +320,13 @@ function runShift(days: number, whole: boolean, title: (suite: Suite) => string)
       const shards = shardsOf(suite, whole);
       entry.left = shards.length;
       shards.forEach((shard, index) => queue.push({ suite, shard, index, seconds: WHOLE_SECONDS[suite.file]! / shards.length }));
-      queue.sort((a, b) => b.seconds - a.seconds);
+      if (!whole) queue.sort((a, b) => b.seconds - a.seconds);
       pump();
     }
     return entry.promise;
   };
-  for (const suite of [...DRIFTING].sort((a, b) => byTime(b, a))) if (selected(title(suite))) request(suite);
+  const order = whole ? WHOLE_TEST_ORDER : [...DRIFTING].sort((a, b) => byTime(b, a));
+  for (const suite of order) if (selected(title(suite))) request(suite);
   return request;
 }
 // Each shift runs only when a test asks for it, so a proof run that selects one shift's tests spawns only its children.
