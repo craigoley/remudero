@@ -8661,6 +8661,14 @@ export async function runDaemon(
     startOpsPullRequestWatch();
     cycleStage("refresh_merged");
     const isMerged = deps.refreshMergedAsync ? await deps.refreshMergedAsync(planForBatch) : deps.refreshMerged(planForBatch);
+    // The merged-state read may yield while the async ops refresh publishes a composed catalog.
+    // Re-observe a pending source after that boundary, before the measured wait can expire and
+    // release a public-only selection. The normal selection below then uses the composed plan.
+    if (opsPendingHold !== undefined && deps.readOpsTaskDispatch) {
+      const refreshed = captureOpsDispatchPlan(publicPlanForBatch);
+      planForBatch = refreshed.plan;
+      opsDispatchObservation = refreshed.observation;
+    }
     cycleStage("boot_review_and_gates");
     for (const taskId of pendingMergedCredit) {
       if (!isMerged(taskId)) continue;
@@ -9774,6 +9782,9 @@ export async function runDaemon(
         if (mode === "enforce") dispatchSet = shadow.dispatch.filter((task) => !hasChildTask(task.id));
       }
     }
+    // Review precedence accounts for ordinary demand offered by the selector, even when the ops
+    // wait temporarily withholds its start. Keep that signal separate from the admission list.
+    const selectionOfferedBuildCandidate = dispatchSet.length > 0;
     const opsPendingWait = waitForOpsDispatch(opsPendingHold);
     if (opsPendingWait) {
       dispatchSet = dispatchSet.filter(fitsOpsPendingWait);
@@ -9784,7 +9795,6 @@ export async function runDaemon(
     logTickPhases();
     // Keep the selector's output distinct from adopted children, which are re-added to `dispatchSet`
     // below so their existing lanes can be watched.
-    const selectionOfferedBuildCandidate = dispatchSet.length > 0;
     // W1-T15171: an empty expedite-only selection defers on the WIP hold and preserves ordinary build demand.
     if (tickExpedite && dispatchSet.length === 0) {
       ticks++;

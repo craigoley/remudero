@@ -59,11 +59,12 @@ interface Scenario {
   unmetDeps?: boolean;
   onStart?: (id: string) => Promise<void>;
   onSleep?: (elapsedMs: number) => void;
+  afterRefreshMerged?: (elapsedMs: number) => void;
   onLog?: (step: string) => void;
   onStarvation?: () => void;
   expedite?: { after?: string };
   deps?: Partial<Pick<DaemonDeps, "sleep" | "sleepUntilSweepWake" | "acknowledgeSweepWake" | "sweep" | "sweepLight" |
-    "checkStop" | "checkQueueGovernor" | "readExpeditePastWipHistory" | "openPrCount" | "onNoTaskStarted">>;
+    "checkStop" | "checkQueueGovernor" | "readExpeditePastWipHistory" | "openPrCount" | "onNoTaskStarted" | "refreshMergedAsync">>;
 }
 
 async function dispatch(scenario: Scenario = {}) {
@@ -94,6 +95,10 @@ async function dispatch(scenario: Scenario = {}) {
     now: () => new Date(BOOT + elapsedMs),
     targetRepo: "remudero",
     refreshMerged: () => id => merged.has(id),
+    refreshMergedAsync: async () => {
+      scenario.afterRefreshMerged?.(elapsedMs);
+      return id => merged.has(id);
+    },
     readOpsTaskDispatch: () => scenario.ops?.(elapsedMs) ?? PENDING,
     readLedgerLines: () => [...(scenario.history ?? HISTORY), ...resume.map(checkpoint)],
     readRestartHistory: archived && (() => archived),
@@ -149,6 +154,18 @@ test("W1-T15197 criterion 2: a pending source holds fresh builds and records the
 test("W1-T15197 criterion 3: a source that clears before the bound gets the next tick's first lane", async () => {
   const result = await dispatch({ ops: elapsed => elapsed === 0 ? PENDING : COMPOSED });
   assert.deepEqual(result.starts, [{ id: OPS, elapsedMs: 500 }]);
+  assert.deepEqual(result.waits, [waited]);
+});
+
+test("W1-T15197 criterion 3: an ops catalog published during the merged read wins before wait expiration", async () => {
+  let published = false;
+  const result = await dispatch({
+    advanceMs: 800,
+    max: 1,
+    ops: () => published ? COMPOSED : PENDING,
+    afterRefreshMerged: elapsed => { if (elapsed >= 1_500) published = true; },
+  });
+  assert.deepEqual(result.starts, [{ id: OPS, elapsedMs: 1_600 }]);
   assert.deepEqual(result.waits, [waited]);
 });
 
