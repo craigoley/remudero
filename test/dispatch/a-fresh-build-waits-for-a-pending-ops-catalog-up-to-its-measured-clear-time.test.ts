@@ -53,6 +53,7 @@ interface Scenario {
   max?: number;
   idleTicks?: number;
   advanceMs?: number;
+  unmetDeps?: boolean;
   onStart?: (id: string) => Promise<void>;
   onLog?: (step: string) => void;
 }
@@ -61,11 +62,19 @@ async function dispatch(scenario: Scenario = {}) {
   const rows: { step: string; fields: Record<string, unknown> }[] = [];
   const starts: { id: string; elapsedMs: number }[] = [];
   const merged = new Set<string>();
+  let starvationCalls = 0;
   const resume = scenario.resume ?? [];
   const archived = scenario.archived;
   let elapsedMs = 0;
   let sleeps = 0;
-  await runDaemon(catalog([PUBLIC, 3], ...resume.map((id): [string, number] => [id, 4])), {
+  const plan = catalog([PUBLIC, 3], ...resume.map((id): [string, number] => [id, 4]));
+  if (scenario.unmetDeps) {
+    const blocked = catalog(["W1-T9005", 5]).tasks[0]!;
+    blocked.depends_on = ["W1-T9999"];
+    plan.tasks.push(blocked);
+    plan.byId.set(blocked.id, blocked);
+  }
+  await runDaemon(plan, {
     ...hostIndependentDaemonDeps(),
     now: () => new Date(BOOT + elapsedMs),
     targetRepo: "remudero",
@@ -76,6 +85,7 @@ async function dispatch(scenario: Scenario = {}) {
     checkStop: () => sleeps >= (scenario.idleTicks ?? 5) ? "fixture stop" : undefined,
     sleep: async () => { sleeps++; elapsedMs += scenario.advanceMs ?? 500; },
     log: (step, fields = {}) => { rows.push({ step, fields }); scenario.onLog?.(step); },
+    onStarvation: () => { starvationCalls++; },
     runOne: async id => {
       starts.push({ id, elapsedMs });
       await scenario.onStart?.(id);
@@ -83,7 +93,7 @@ async function dispatch(scenario: Scenario = {}) {
       return { taskId: id, runId: id, merged: true, costUsd: 0, verdict: "merged" };
     },
   }, { laneCount: scenario.laneCount ?? 1, max: scenario.max ?? 1 });
-  return { starts, waits: rows.filter(row => row.step === WAIT).map(row => row.fields), rows };
+  return { starts, waits: rows.filter(row => row.step === WAIT).map(row => row.fields), rows, starvationCalls };
 }
 
 const waited = { outcome: "wait", bound_ms: 1_500, basis: "observed_passes", samples: 5, elapsed_ms: 0 };
@@ -109,6 +119,14 @@ test("W1-T15197 criterion 2: a pending source holds fresh builds and records the
   const result = await dispatch({ idleTicks: 2 });
   assert.deepEqual(result.starts, []);
   assert.deepEqual(result.waits, [waited]);
+});
+
+test("a pending ops wait names the idle hold and suppresses starvation escalation for unrelated blockers", async () => {
+  const result = await dispatch({ idleTicks: 2, unmetDeps: true });
+  assert.deepEqual(result.starts, []);
+  assert.equal(result.starvationCalls, 0);
+  assert.ok(result.rows.some(row => row.step === "lane.idle_changed" &&
+    (row.fields.hold as { reason?: string } | undefined)?.reason === "source_pending"));
 });
 
 test("W1-T15197 criterion 3: a source that clears before the bound gets the next tick's first lane", async () => {

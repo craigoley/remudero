@@ -9817,6 +9817,7 @@ export async function runDaemon(
 
     dispatchSet.unshift(...occupiedTasks);
     if (dispatchSet.length === 0) {
+      if (opsPendingWait) idleLaneTickHold = { reason: "source_pending" };
       noteBootFirstDispatch({ heldReason: opsPendingWait ? "source_pending" : "nothing_runnable" });
       scheduleRepositoryMaintenance(false);
       // Unlike drain.ts, where nothing runnable is a terminal stop, the daemon is persistent: new work can
@@ -9860,40 +9861,42 @@ export async function runDaemon(
       // and at least one task filtered by a recoverable class. Already-merged, verify-not-auto and retired are
       // excluded, because counting any of them would report "nothing left to do" as starvation; they stay
       // named on the census rather than dropped (W1-T2474). Forensics: docs/forensics/daemon.md.
-      const idleTally = idleReasons.snapshot();
-      const starvationCensus: StarvationCensus = {
-        circuitBroken: bucketFromIds(circuitBrokenThisTick),
-        blocked: idleTally.blocked,
-        unmetDeps: idleTally["unmet-deps"],
-        retired: idleTally.retired,
-      };
-      const starved =
-        starvationCensus.circuitBroken.count > 0 ||
-        starvationCensus.blocked.count > 0 ||
-        starvationCensus.unmetDeps.count > 0;
-      if (starved) {
-        if (!starvationEscalated) {
-          starvationEscalated = true;
-          // Same backstop discipline as the other escalation hooks: a failed notification costs one logged
-          // line, never the daemon's liveness.
-          try {
-            await deps.onStarvation?.(starvationCensus);
-          } catch (e) {
-            log("daemon.escalation.failed", { task: "daemon", error: String((e as Error)?.message ?? e) });
+      if (!opsPendingWait) {
+        const idleTally = idleReasons.snapshot();
+        const starvationCensus: StarvationCensus = {
+          circuitBroken: bucketFromIds(circuitBrokenThisTick),
+          blocked: idleTally.blocked,
+          unmetDeps: idleTally["unmet-deps"],
+          retired: idleTally.retired,
+        };
+        const starved =
+          starvationCensus.circuitBroken.count > 0 ||
+          starvationCensus.blocked.count > 0 ||
+          starvationCensus.unmetDeps.count > 0;
+        if (starved) {
+          if (!starvationEscalated) {
+            starvationEscalated = true;
+            // Same backstop discipline as the other escalation hooks: a failed notification costs one logged
+            // line, never the daemon's liveness.
+            try {
+              await deps.onStarvation?.(starvationCensus);
+            } catch (e) {
+              log("daemon.escalation.failed", { task: "daemon", error: String((e as Error)?.message ?? e) });
+            }
           }
-        }
-      } else {
-        // Nothing recoverable is blocking this tick — re-arm, so a later starvation episode escalates again
-        // rather than staying silenced for the rest of this process's life.
-        const wasEscalated = starvationEscalated;
-        starvationEscalated = false;
-        if (wasEscalated) {
-          // Same backstop discipline as the `onStarvation` catch above: a failed notification
-          // costs one logged line, never the daemon's liveness.
-          try {
-            await deps.onStarvationCleared?.({ reason: "no-recoverable-blockers" });
-          } catch (e) {
-            log("daemon.escalation.failed", { task: "daemon", error: String((e as Error)?.message ?? e) });
+        } else {
+          // Nothing recoverable is blocking this tick — re-arm, so a later starvation episode escalates again
+          // rather than staying silenced for the rest of this process's life.
+          const wasEscalated = starvationEscalated;
+          starvationEscalated = false;
+          if (wasEscalated) {
+            // Same backstop discipline as the `onStarvation` catch above: a failed notification
+            // costs one logged line, never the daemon's liveness.
+            try {
+              await deps.onStarvationCleared?.({ reason: "no-recoverable-blockers" });
+            } catch (e) {
+              log("daemon.escalation.failed", { task: "daemon", error: String((e as Error)?.message ?? e) });
+            }
           }
         }
       }
