@@ -68,7 +68,7 @@ const text = (value: unknown): string | undefined => (typeof value === "string" 
  */
 export type FixRedKind = "ci" | "codeql" | "review-proof" | "review-semantic" | "conflict" | "other";
 
-/** A round's red and PR identity. The bucket (1, 2, or 3 for 3+) counts earlier dispatches against the same red kind. */
+/** A round's red and PR identity. The bucket counts the task's same-kind dispatches, capped at 3. */
 export interface FixRoutingContext {
   taskId?: string;
   prUrl?: string;
@@ -164,24 +164,31 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
   const target = routingSubject(round?.taskId, round?.prUrl);
   const legacyTask = routingSubject(round?.taskId, undefined);
   if (round) {
-    const seenPerSubjectKind = new Map<string, number>();
-    const dispatches = rows.filter(row => row.step === "fix.dispatch" && text(row.round_id) !== undefined)
+    // Filed tasks carry their round count across PRs. An unfiled round uses its PR
+    // because the shared task ID does not identify a task's history.
+    const bucketKey = (taskId: string | undefined, subject: string | undefined, kind: FixRedKind) => {
+      const scope = taskId === undefined || taskId === "unfiled" ? subject : taskId;
+      return scope === undefined ? undefined : `${scope}\u0000${kind}`;
+    };
+    const counts = new Map<string, number>();
+    const dispatches = rows.filter(row => row.step === "fix.dispatch")
       .map(row => ({ row, ts: typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN }))
-      .filter(d => !Number.isNaN(d.ts)).sort((a, b) => a.ts - b.ts);
+      .filter(d => d.ts <= nowMs).sort((a, b) => a.ts - b.ts);
     for (const { row } of dispatches) {
-      const id = text(row.round_id)!;
-      if (dispatched.has(id)) continue;
+      const id = text(row.round_id);
+      if (id !== undefined && dispatched.has(id)) continue;
       const { kind, family } = typeof row.red_kind === "string"
         ? { kind: row.red_kind as FixRedKind, family: text(row.red_family) ?? "" } : fixRedKindOf(row);
-      const subject = routingSubject(text(row.task_id), row.repair_pr_url ?? row.pr_url);
-      const counter = `${subject ?? ""}\u0000${kind}`;
-      const index = subject === undefined ? 1 : (seenPerSubjectKind.get(counter) ?? 0) + 1;
-      if (subject !== undefined) seenPerSubjectKind.set(counter, index);
-      dispatched.set(id, { kind, family, bucket: bucketOf(index), ...(subject === undefined ? {} : { subject }) });
+      const taskId = text(row.task_id);
+      const subject = routingSubject(taskId, row.repair_pr_url ?? row.pr_url);
+      const key = bucketKey(taskId, subject, kind);
+      const index = key === undefined ? 1 : (counts.get(key) ?? 0) + 1;
+      if (key !== undefined) counts.set(key, index);
+      // A dispatch can count toward the bucket without having an outcome or an ID to join.
+      if (id !== undefined) dispatched.set(id, { kind, family, bucket: bucketOf(index), subject });
     }
-    // A filed task can also have historical dispatches written before the repair URL was recorded.
-    const earlier = (subject: string | undefined) => seenPerSubjectKind.get(`${subject ?? ""}\u0000${round.kind}`) ?? 0;
-    const before = earlier(target) + (target === legacyTask ? 0 : earlier(legacyTask));
+    const key = bucketKey(round.taskId, target, round.kind);
+    const before = key === undefined ? 0 : counts.get(key) ?? 0;
     routed = { ...round, roundBucket: bucketOf(before + 1) };
   }
   const foldContext = (key: string, row: Row, weight: number, reward: number) => {

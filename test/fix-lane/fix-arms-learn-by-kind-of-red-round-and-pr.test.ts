@@ -24,7 +24,7 @@ let n = 0;
 /** One round: its fix.dispatch (the red it was sent against) and its fix.done (the outcome). */
 function round(arm: { provider: string; model: string }, task: string, red: Record<string, unknown>, subtype: string) {
   const id = `r${++n}`;
-  const ts = new Date(NOW - 3_600_000 + n * 1000).toISOString();
+  const ts = new Date(NOW - 3_600_000 + n).toISOString();
   return [
     { ts, step: "fix.dispatch", task_id: task, round_id: id, ...red },
     { ts, step: "fix.done", task_id: task, round_id: id, provider: arm.provider, selected_model: arm.model, subtype },
@@ -112,6 +112,29 @@ test("W1-T15387 criterion 4: the round bucket counts this task's earlier dispatc
   assert.equal(fixArmEvidence(rows, NOW, { taskId: "W1-T7", kind: "review-semantic", family: "" }).context?.routed.roundBucket, 3);
   assert.equal(fixArmEvidence(rows, NOW, { taskId: "W1-T7", kind: "ci", family: "ci-shard" }).context?.routed.roundBucket, 2);
   assert.equal(fixArmEvidence(rows, NOW, { taskId: "W1-T6", kind: "ci", family: "ci-shard" }).context?.routed.roundBucket, 1);
+});
+
+test("W1-T15387 criterion 4: a filed task keeps its same-kind dispatch count across replacement PRs", async t => {
+  const taskId = "W1-T7";
+  const prUrl = "https://github.com/o/r/pull/42";
+  const olderPr = "https://github.com/o/r/pull/41";
+  const [first, refused] = round(CODEX, taskId, { ...REVIEW, repair_pr_url: olderPr }, "commit_refused");
+  assert.ok(first && refused);
+  const context = { taskId, prUrl, kind: "review-semantic", family: "" } as const;
+  const { dir } = writeLedger([
+    ...round(CODEX, taskId, { ...CI, repair_pr_url: prUrl }, "success"),
+    { ...first, round_id: "future", ts: new Date(NOW + 1000).toISOString() },
+  ], { scope: t, rotations: [{ at: String(first.ts), gz: true, rows: [first, refused] }] });
+  const rows = await readFixRoutingRows(dir, NOW);
+  const weights = fixRoutingWeights(fixArmEvidence(rows, NOW, context), CANDIDATES, "replacement");
+  assert.equal(weights.context?.roundBucket, 2);
+  assert.equal(armOf(weights, CODEX).levels?.local, undefined);
+  const otherTaskDispatch = { ...first, round_id: "other-task", task_id: "W1-T8", repair_pr_url: prUrl };
+  assert.equal(fixArmEvidence([...rows, otherTaskDispatch], NOW, context).context?.routed.roundBucket, 2);
+  assert.equal(fixArmEvidence([...rows, otherTaskDispatch], NOW, { ...context, taskId: "W1-T9" }).context?.routed.roundBucket, 1);
+
+  const legacyDispatch = { ts: first.ts, step: "fix.dispatch", task_id: taskId, ...REVIEW };
+  assert.equal(fixArmEvidence([...rows, legacyDispatch], NOW, context).context?.routed.roundBucket, 3);
 });
 
 test("W1-T15387 criterion 5: invariant:red-text-never-routes — a dispatch row keeps only its kind and folded family", async () => {
