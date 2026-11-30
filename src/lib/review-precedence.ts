@@ -13,6 +13,10 @@
  * W1-T15291: the next free worker goes to the oldest waiter, by wait alone. A green head outranks build demand only if it
  * began waiting no later than the build did (a tie goes to the review); a NEW fix round yields to build demand that began
  * before its pull request's wait. The daemon records when build demand began; with none, every answer is W1-T12712's.
+ *
+ * W1-T15455: a hosted fix round waits for the work host's memory admission and then starts a run child whose own claim
+ * never sees the review queue, so a round the pass had not claimed started past waiting reviews. The work host asks
+ * {@link fixChildPrecedenceHold} after that admission and before the child starts; a yield keeps the round queued.
  */
 import { fixedClock } from "./clock.js";
 import { priorBlockersFromLedger } from "./pr-blocker.js";
@@ -115,6 +119,16 @@ const waitingText = (waiting: readonly WaitingGreenHead[]): string =>
 
 const buildWaitText = (sinceMs: number, nowMs: number): string =>
   `build demand has waited ${Math.max(0, Math.floor((nowMs - sinceMs) / 60_000))} min (since ${fixedClock(sinceMs).iso()})`;
+
+/** W1-T15455: the work host's question after a fix child's memory admission: the reason it waits, or `undefined` to start.
+ *  It answers on the newest sweep reading, as the build dispatch does; a reading older than two cadences, or none yet, holds
+ *  nothing (no evidence that a review waits). The round's own pull request never holds it. */
+export function fixChildPrecedenceHold(prNumber: number, nowMs: number, cadenceMs: number, log?: Log): string | undefined {
+  if (latestReading === undefined || nowMs - latestReading.atMs > 2 * cadenceMs) return undefined;
+  const precedence = decideReviewPrecedence("fix", "child-admission", latestReading, nowMs, cadenceMs, log, prNumber);
+  if (precedence.decision === "proceed") return undefined;
+  return `review precedence: ${waitingText(precedence.waiting)} — the fix round stays queued and will be re-derived next pass`;
+}
 
 type FixClaim<P> = (pr: P) => { admitted: true; release?: () => void } | { admitted: false; reason: string };
 

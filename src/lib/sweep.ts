@@ -296,7 +296,7 @@ import {
 import {
   flushLateSharedHostMemoryPass, flushSharedHostMemoryPass, openSharedHostMemoryPass, type SharedHostMemoryPass,
 } from "./lane-governor.js";
-import { yieldingFixClaim } from "./review-precedence.js";
+import { fixChildPrecedenceHold, yieldingFixClaim } from "./review-precedence.js";
 import {
   capacityDecisionText,
   publishReviewDemand,
@@ -23084,7 +23084,7 @@ export interface ReviewChildLaunch {
 
 /** Abandoned admission refuses the dispatch; only ordinary unavailability permits an in-process fallback. */
 export type FixChildLaunch = ReviewChildLaunch | ({ abandoned: true; runId: string; waitedMs: number } &
-  ({ reason: "admission-abandoned" } | { reason: "review-in-flight"; reviewRun: string }));
+  ({ reason: "admission-abandoned" } | { reason: "review-in-flight"; reviewRun: string } | { reason: "review-precedence"; detail: string }));
 
 /**
  * W1-T9114: what starts detached work as a run child in this process, installed by the daemon's composition root. Unset, every kind
@@ -23109,6 +23109,8 @@ export interface DetachedWorkHost {
     onPending?: (pending: { runId: string; abort: () => Promise<void> }) => void;
     /** Re-reads the exact-head review claim in the daemon after child admission. */
     reviewInFlight?: () => string | undefined;
+    /** W1-T15455: asked after child admission: why the round yields to waiting reviews, or `undefined` to start it. */
+    reviewPrecedence?: () => string | undefined;
   }) => Promise<FixChildLaunch | undefined>;
   /** Hosts the existing retro subprocess's settle when its measured drain cost moves it. */
   spawnRetro?: (input: { decision: Record<string, unknown> }) => Promise<FixChildLaunch | undefined>;
@@ -27138,7 +27140,7 @@ async function runSweepPinned(
           const checked = readReviewAtFixDispatch(pr, deps.ledgerPath, undefined, true);
           envelope.evidence.reviewInFlight = checked;
           return checked.reviewRun;
-        } });
+        }, reviewPrecedence: () => fixChildPrecedenceHold(pr.prNumber, deps.now?.() ?? systemClock.now(), DEFAULT_POLL_INTERVAL_MS, log) });
       launched = hosted !== undefined && !("abandoned" in hosted);
     } catch (error) {
       log("sweep.fix.child_spawn_failed", { pr_number: pr.prNumber, head_sha: pr.headSha, error: String((error as Error)?.message ?? error) });
@@ -27168,6 +27170,13 @@ async function runSweepPinned(
     if (hosted === undefined) return false;
     if ("abandoned" in hosted) {
       if (hosted.reason === "review-in-flight") return deferFixForReview(pr, claim, hosted.reviewRun, dedupeKey);
+      if (hosted.reason === "review-precedence") {
+        // W1-T15455: reviews go first; the round stays queued and the next pass re-derives it.
+        claim.release();
+        log(FIX_CLAIM_YIELDED_STEP, { surface: "child-admission", pr_number: pr.prNumber, head_sha: pr.headSha,
+          cause: "review_precedence", reason: hosted.detail, admission_run_id: hosted.runId, admission_waited_ms: hosted.waitedMs });
+        return hosted.detail;
+      }
       claim.release();
       appendLine(deps.ledgerPath, {
         run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: "sweep.fix.dispatch_failed",
