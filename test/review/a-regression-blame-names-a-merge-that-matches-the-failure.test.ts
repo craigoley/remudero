@@ -9,6 +9,18 @@ const signature = "required-semantic-incomplete-verdicts";
 const issueUrl = "https://github.com/acme/remudero/issues/1";
 const classifier = "src/lib/review-outcome-class.ts";
 const emitter = "src/lib/required-semantic-review.ts";
+const review = "src/lib/review.ts";
+const command = "src/cli/commands/review.ts";
+const fixtureImport = (binding: string, file: string) =>
+  `import { ${binding} } from ${JSON.stringify([".", file].join("/"))};`;
+
+function reviewerLibrary(registries: string[], parser = "Array(count).fill(undefined)") {
+  return [
+    `export const MANDATORY_REGISTRIES = ${JSON.stringify(registries)};`,
+    `export const parseReviewerVerdicts = (text, count) => ${parser};`,
+    "",
+  ].join("\n");
+}
 
 function commit(repo: GitRepo, subject: string, files: Record<string, string>): string {
   for (const [path, source] of Object.entries(files)) {
@@ -25,19 +37,20 @@ function history(t: TestContext) {
   const repo = gitRepo({ scope: t });
   const healthy = commit(repo, "healthy reviewer (#100)", {
     [classifier]: [
-      `import { refusal } from ${JSON.stringify(["", "required-semantic-review.js"].join("./"))};`,
-      "export const classifyReviewOutcome = (input) => ({ reason: refusal(input) });",
+      fixtureImport("refusal", "required-semantic-review.js"),
+      fixtureImport("parseReviewerVerdicts", "review.js"),
+      "export const classifyReviewOutcome = (input) => ({ reason: refusal(input, parseReviewerVerdicts(input.lines, input.count)) });",
     ].join("\n"),
     [emitter]: `export function refusal(input) { if (input.required && !input.complete) return "${signature}"; }`,
-    "src/lib/review-registry.ts": 'export const registry = ["core"];\n',
+    [review]: reviewerLibrary(["core"]),
   });
   const registry = commit(repo, "add a review registry entry (#101)", {
-    "src/lib/review-registry.ts": 'export const registry = ["core", "console"];\n',
+    [review]: reviewerLibrary(["core", "console"]),
   });
   return { repo, healthy, registry };
 }
 
-async function regress(repo: GitRepo, healthy: string, regressed: string) {
+async function regress(repo: GitRepo, healthy: string, regressed: string, reason = signature) {
   const at = "2026-11-26T00:00:00.000Z";
   const row = (codeSha: string, pr: number) => ({
     ts: at,
@@ -46,6 +59,7 @@ async function regress(repo: GitRepo, healthy: string, regressed: string) {
     head_sha: pr.toString(16).padStart(40, "0"),
   });
   const posted = (sha: string, pr: number) => ({ ...row(sha, pr), step: "review.posted", state: "success" });
+  const failureStep = reason === signature ? "review.semantic_incomplete" : "review.semantic_setup_refused";
   const statePath = join(repo.dir, "reviewer-health.json");
   const issues: string[] = [];
   const reverts: string[] = [];
@@ -57,7 +71,7 @@ async function regress(repo: GitRepo, healthy: string, regressed: string) {
         ...Array.from({ length: 100 }, (_, i) => posted("a".repeat(40), i + 1)),
         ...Array.from({ length: 10 }, (_, i) => posted(healthy, i + 101)),
         ...Array.from({ length: 6 }, (_, i) => ({
-          ...row(regressed, i + 111), step: "review.semantic_incomplete", reason: signature, reviewer_outcome: "success",
+          ...row(regressed, i + 111), step: failureStep, reason, reviewer_outcome: "success",
         })),
       ],
       cursor: { liveOffset: 0 },
@@ -85,7 +99,7 @@ async function regress(repo: GitRepo, healthy: string, regressed: string) {
   const incident = loadReviewerHealthState(statePath).incident;
   assert.ok(incident);
   assert.equal(incident.lastHealthySha, healthy);
-  assert.deepEqual(incident.signature, [signature]);
+  assert.deepEqual(incident.signature, [reason]);
   assert.equal(incident.issueUrl, issueUrl);
   assert.equal(issues.length, 1);
   return { incident, issues, reverts, decision };
@@ -116,23 +130,44 @@ test("W1-T15039: classifier-imported verdict parsing can emit the incident signa
   const repo = gitRepo({ scope: t });
   const healthy = commit(repo, "healthy reviewer (#110)", {
     [classifier]: [
-      'import { parseReviewerVerdicts } from "./review.js";',
-      'import { refusal } from "./required-semantic-review.js";',
+      fixtureImport("parseReviewerVerdicts", "review.js"),
+      fixtureImport("refusal", "required-semantic-review.js"),
       "export const classifyReviewOutcome = (input) => ({ reason: refusal(parseReviewerVerdicts(input.lines, input.count)) });",
     ].join("\n"),
     [emitter]: `export function refusal(verdicts) { if (verdicts.includes(undefined)) return "${signature}"; }`,
-    "src/lib/review.ts": 'export const parseReviewerVerdicts = (_text, count) => Array(count).fill(undefined);\n',
-    "src/lib/review-registry.ts": 'export const registry = ["core"];\n',
+    [review]: reviewerLibrary(["core"]),
   });
   const registry = commit(repo, "add a review registry entry (#111)", {
-    "src/lib/review-registry.ts": 'export const registry = ["core", "console"];\n',
+    [review]: reviewerLibrary(["core", "console"]),
   });
   const parser = commit(repo, "parse semantic verdict lines (#112)", {
-    "src/lib/review.ts": 'export const parseReviewerVerdicts = (text, count) => text.includes("REVIEW_VERDICT") ? Array(count).fill(true) : Array(count).fill(undefined);\n',
+    [review]: reviewerLibrary(["core", "console"], 'text.includes("REVIEW_VERDICT") ? Array(count).fill(true) : Array(count).fill(undefined)'),
   });
   const { incident, reverts } = await regress(repo, healthy, parser);
   assert.equal(incident.offending?.sha, parser);
   assert.equal(incident.offending?.pr, 112);
   assert.notEqual(incident.offending?.sha, registry);
   assert.deepEqual(reverts, [parser]);
+});
+
+test("W1-T15039: metadata refusal blames the command that emitted it after a registry-only change", async (t) => {
+  const reason = "head-task-metadata-unavailable";
+  const repo = gitRepo({ scope: t });
+  const healthy = commit(repo, "healthy reviewer (#120)", {
+    [classifier]: [
+      fixtureImport("parseReviewerVerdicts", "review.js"),
+      `export function classify(input) { if (input.missing) return { reason: "${reason}" }; return parseReviewerVerdicts(input.lines, input.count); }`,
+    ].join("\n"),
+    [command]: 'export function review(input) { return input.metadata; }\n',
+    [review]: reviewerLibrary(["core"]),
+  });
+  commit(repo, "add a review registry entry (#121)", {
+    [review]: reviewerLibrary(["core", "console"]),
+  });
+  const later = commit(repo, "refuse missing head task metadata (#122)", {
+    [command]: `export function review(input) { if (!input.metadata) return { reason: "${reason}" }; return input.metadata; }\n`,
+  });
+  const { incident, reverts } = await regress(repo, healthy, later, reason);
+  assert.equal(incident.offending?.sha, later);
+  assert.deepEqual(reverts, [later]);
 });

@@ -18,8 +18,8 @@ function fixture(t: TestContext, prepareWorktree: runTask.FreshTreeReviewSeams["
   const baseline = worker.git("rev-parse", "HEAD");
   mkdirSync(join(worker.dir, "src", "lib"), { recursive: true });
   writeFileSync(join(worker.dir, classifierFile), [
-    'import { parseReviewerVerdicts } from "./review.js";',
-    'import { refusal } from "./required-semantic-review.js";',
+     `import { parseReviewerVerdicts } from ${JSON.stringify([".", "review.js"].join("/"))};`,
+     `import { refusal } from ${JSON.stringify([".", "required-semantic-review.js"].join("/"))};`,
     "export const classify = (text, count) => refusal(parseReviewerVerdicts(text, count));",
   ].join("\n") + "\n");
   writeFileSync(join(worker.dir, refusalFile), 'export function refusal(verdicts) { if (verdicts.includes(undefined)) return "required-semantic-incomplete-verdicts"; }\n');
