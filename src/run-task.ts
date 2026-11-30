@@ -8774,6 +8774,7 @@ async function spawnFixWorkerBounded(
   deps: Parameters<RunTaskCommandHost["spawnFixWorkerBounded"]>[0],
   args: Parameters<RunTaskCommandHost["spawnFixWorkerBounded"]>[1],
   ctx: Parameters<RunTaskCommandHost["spawnFixWorkerBounded"]>[2],
+  declaredFiles?: readonly string[],
 ): ReturnType<RunTaskCommandHost["spawnFixWorkerBounded"]> {
   // W1-T1219: this bound is the FIX-RUNG SPAWN's own — see `fixSpawnWallClockBoundMs`'s own
   // plan/policy.yaml row for why it is no longer `sweepWallClockBoundMs` (the sweep-tick bound,
@@ -8876,7 +8877,7 @@ async function spawnFixWorkerBounded(
     }
     const elapsedMs = Date.now() - startedAt;
     const result = ctx.fixRound && args.config && fixRoundGitOwnership(args.config).harnessCommits
-      ? await admitSavedRegenerableFix(winner, args.cwd, ctx, deps.log)
+      ? await admitSavedFix(winner, args.cwd, ctx, deps.log, declaredFiles)
       : winner;
     return { kind: "spawned", result, elapsedMs };
   } finally {
@@ -8885,18 +8886,20 @@ async function spawnFixWorkerBounded(
   }
 }
 
-async function admitSavedRegenerableFix(
+async function admitSavedFix(
   result: WorkerResult,
   worktreePath: string,
   ctx: Parameters<RunTaskCommandHost["spawnFixWorkerBounded"]>[2],
   log: Parameters<RunTaskCommandHost["spawnFixWorkerBounded"]>[0]["log"],
+  declaredFiles?: readonly string[],
 ): Promise<WorkerResult> {
   if (result.isError || /^PR-\d+$/.test(ctx.taskId)) return result;
   const outcome = anchoredFixOutcome(workerTranscript(result));
   // The conflict generator registry also contains instruments that the scope lane must escalate.
   const protectedScopePath = (path: string) => path.startsWith(".github/workflows/") || isUngrantableInstrumentPath(path);
-  if (outcome?.kind !== "NEEDS_SCOPE" ||
-      !outcome.paths.every(path => Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path) && !protectedScopePath(path))) return result;
+  if (outcome?.kind !== "NEEDS_SCOPE" || outcome.paths.some(protectedScopePath)) return result;
+  const sourcePaths = outcome.paths.filter(path => !Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path));
+  if (sourcePaths.some(path => !path.startsWith("src/") || declaredFiles?.includes(path) !== true)) return result;
 
   const status = await hostWorktreeGitAnswerAsync(worktreePath, [
     "status", "--porcelain", "-z", "--no-renames", GIT_UNTRACKED_FILES_ALL,
@@ -8907,13 +8910,23 @@ async function admitSavedRegenerableFix(
 
   const diff = await hostWorktreeGitAnswerAsync(worktreePath, ["diff", "--name-only", "-z", "origin/main...HEAD"]);
   const baselinePaths = nulPaths(diff.stdout);
-  if (diff.status !== 0 || baselinePaths.length === 0 || fixScopeRegime(undefined, baselinePaths) === "plan") return result;
+  if (diff.status !== 0 || baselinePaths.length === 0 || fixScopeRegime(declaredFiles, baselinePaths) === "plan") return result;
 
-  log("fix.scope_amendment", { outcome: "regenerable-admitted", paths: outcome.paths,
-    task_id: ctx.taskId, run_id: ctx.runId, head_sha: ctx.snapshot?.headSha,
-    reason: "the requested paths are saved edits to registered regenerable artifacts" });
+  if (sourcePaths.length > 0) {
+    // The fix rung reloads the declared files after verifying a merged scope amendment.
+    // A worker's repeated NEEDS_SCOPE can otherwise strand a saved new file already authorized there.
+    const head = ctx.snapshot?.headSha;
+    if (head === undefined) return result;
+    const tree = await hostWorktreeGitAnswerAsync(worktreePath, [
+      "ls-tree", "-z", head, "--", ...sourcePaths.map(path => `:(literal)${path}`),
+    ]);
+    if (tree.status !== 0 || tree.stdout.length > 0) return result;
+  }
+
+  log("fix.scope_amendment", { outcome: sourcePaths.length > 0 ? "declared-source-admitted" : "regenerable-admitted",
+    paths: outcome.paths, task_id: ctx.taskId, run_id: ctx.runId, head_sha: ctx.snapshot?.headSha });
   // Keep the worker's report and append the harness disposition. The normal commit and push
-  // gates still judge the saved edits, including the scope of paths outside this registry.
+  // gates still judge the saved edits, including paths the worker did not name.
   const blocks = result.blocks.at(-1) === result.text ? result.blocks.slice(0, -1) : result.blocks;
   return { ...result, blocks: [...blocks, "FIX_OUTCOME: FIXED"] };
 }
@@ -9148,7 +9161,11 @@ export function formerBoundStandIn(reached: () => boolean,
 }
 
 export async function runFixRung(opts: FixRungOptions): ReturnType<RunTaskCommandHost["runFixRung"]> {
-  return runFixRungFromModule(asyncFixRungOptions(opts, hostWorktreeGitAsync), fixCommandHost());
+  const live = asyncFixRungOptions(opts, hostWorktreeGitAsync);
+  return runFixRungFromModule(live, {
+    ...fixCommandHost(),
+    spawnFixWorkerBounded: (deps, args, context) => spawnFixWorkerBounded(deps, args, context, live.task.files),
+  });
 }
 
 function asyncFixRungOptions(opts: FixRungOptions, git: typeof hostWorktreeGitAsync) {

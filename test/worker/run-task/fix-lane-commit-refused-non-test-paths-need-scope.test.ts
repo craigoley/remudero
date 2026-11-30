@@ -1,21 +1,27 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join, posix } from "node:path";
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join, posix } from "node:path";
 import { test, type TestContext } from "node:test";
+import { pathToFileURL } from "node:url";
 import type { Config } from "#src/lib/config.js";
-import type { ProofAmendmentWritePorts } from "#src/lib/proof-amendment.js";
+import { saveScopeAmendmentWork, type ProofAmendmentWritePorts } from "#src/lib/proof-amendment.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { runFixRung } from "#test/helpers/run-task-test.js";
 
 const taskId = "W1-T10598";
+const branch = `run-${taskId}-1`;
+const importer = "src/importer.ts";
+const missingSource = "src/lib/rule-suites.ts";
+const sourceContent = "export const ruleSuites = [\"source-fixture\"];\n";
 const generatedDir = "docs";
 const baseline = posix.join(generatedDir, "docs-index.json");
 const instrument = "scripts/comment-load-baseline.json";
 const unrelated = posix.join(generatedDir, "unregistered.json");
 const mount = { model: "sonnet", effort: "medium" as const, maxTurns: 20, contextBudget: 120000 };
 
-async function runRound(t: TestContext, requested: string[], edits: string[], declared = "README.md") {
+async function runRound(t: TestContext, requested: string[], edits: string[], declared = "README.md", mergedScope = false) {
   const repo = gitRepo({ scope: t, kind: "fix-generated-scope" });
   repo.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
   repo.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
@@ -23,18 +29,50 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
   mkdirSync(join(repo.dir, "scripts"));
   writeFileSync(join(repo.dir, baseline), "{}\n");
   writeFileSync(join(repo.dir, instrument), "{}\n");
-  repo.git("add", "--", baseline, instrument);
+  writeFileSync(join(repo.dir, "package.json"), JSON.stringify({
+    type: "module", imports: { "#fixture/rule-suites": "./src/lib/rule-suites.ts" },
+  }));
+  repo.git("add", "--", baseline, instrument, "package.json");
   repo.git("commit", "-qm", "seed baseline");
   repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
-  writeFileSync(join(repo.dir, declared), "PR change\n");
+  if (mergedScope) repo.git("switch", "-qc", branch);
+  mkdirSync(join(repo.dir, dirname(declared)), { recursive: true });
+  writeFileSync(join(repo.dir, declared), declared === importer
+    ? 'export { ruleSuites } from "#fixture/rule-suites";\n' : "PR change\n");
   repo.git("add", "--", declared);
   repo.git("commit", "-qm", "seed PR change");
   const headSha = repo.git("rev-parse", "HEAD");
   const rows: Array<{ step: string } & Record<string, unknown>> = [];
   const pushes: string[] = [];
+  const configRoot = ownedFixtureDir(t, "scope-state").dir;
+  if (mergedScope) {
+    const origin = gitRepo({ scope: t, bare: true });
+    repo.addRemote("origin", origin.dir);
+    repo.git("push", "-q", "origin", branch);
+    repo.git("switch", "-q", "main");
+    const shard = `plan/tasks.d/${taskId}-fixture.yaml`;
+    mkdirSync(join(repo.dir, dirname(shard)), { recursive: true });
+    writeFileSync(join(repo.dir, "plan/tasks.yaml"), "[]\n");
+    writeFileSync(join(repo.dir, shard), `- id: ${taskId}\n  title: repair missing source\n  repo: remudero\n  type: implement\n  verify: auto\n  files: [${declared}, ${missingSource}]\n  acceptance:\n    - claim: repair missing source\n      proof: 'unit test: repair missing source'\n`);
+    repo.git("add", "plan");
+    repo.git("commit", "-qm", "merge scope amendment for missing source");
+    repo.git("push", "-q", "origin", "main");
+    repo.git("switch", "-q", branch);
+
+    mkdirSync(join(repo.dir, dirname(missingSource)), { recursive: true });
+    writeFileSync(join(repo.dir, missingSource), sourceContent);
+    await saveScopeAmendmentWork({
+      root: configRoot, worktreePath: repo.dir, taskId, prNumber: 7, amendmentNumber: 8, paths: [missingSource],
+    });
+    unlinkSync(join(repo.dir, missingSource));
+    rows.push({ step: "fix.scope_amendment", task_id: taskId, pr_number: 7, head_sha: headSha,
+      outcome: "created", paths: [missingSource] });
+  }
   const scopeAmendmentWritePorts: ProofAmendmentWritePorts = {
     repoDir: repo.dir, findShard: () => undefined, probeExisting: () => undefined,
-    lookupIdentity: () => undefined,
+    lookupIdentity: () => mergedScope
+      ? { amendmentNumber: 8, amendmentUrl: "https://github.com/acme/remudero/pull/8", merged: true }
+      : undefined,
     worktreePathFor: () => assert.fail("unexpected amendment worktree"),
     worktreeAdd: () => assert.fail("unexpected amendment worktree"),
     worktreeRemove: () => assert.fail("unexpected amendment worktree"),
@@ -54,14 +92,18 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
   };
   const result = await runFixRung({
     taskId, runId: "scope-fixture", task: { id: taskId, title: "repair baseline", files: [declared] },
-    prUrl: "https://github.com/acme/remudero/pull/7", branch: `run-${taskId}-1`,
+    prUrl: "https://github.com/acme/remudero/pull/7", branch,
     worktreePath: repo.dir, initialSessionId: "initial", mount, settingsFile: join(repo.dir, "settings.json"),
-    config: { root: repo.dir, workerProviders: { harnessCommitsFix: true } } as Config,
+    config: { root: configRoot, workerProviders: { harnessCommitsFix: true } } as Config,
     budgetUsd: 1, strikeCap: 1, initialReview: review,
     reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: mount },
     deps: {
       spawn: async () => {
-        for (const path of edits) writeFileSync(join(repo.dir, path), '{"repaired":true}\n');
+        if (mergedScope) assert.equal(readFileSync(join(repo.dir, missingSource), "utf8"), sourceContent);
+        for (const path of edits) {
+          mkdirSync(join(repo.dir, dirname(path)), { recursive: true });
+          writeFileSync(join(repo.dir, path), path === missingSource ? sourceContent : '{"repaired":true}\n');
+        }
         return {
           sessionId: "fix", costUsd: 0, numTurns: 1, text: `FIX_OUTCOME: NEEDS_SCOPE ${requested.join(",")}`,
           blocks: [], stderr: "", subtype: "success", isError: false, apiError: false, permissionDenials: [],
@@ -77,7 +119,11 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
       runReview: async () => ({ ...review, state: "success", criteria: [], headSha: repo.git("rev-parse", "HEAD"),
         reviewerOutcome: "success" }),
       readHeadShaForProvenance: () => repo.git("rev-parse", "HEAD"),
-      push: (_dir, _branch, sha) => { pushes.push(sha!); },
+      push: (_dir, ref, sha) => {
+        assert.ok(sha);
+        if (mergedScope) repo.git("push", "-q", "origin", `${sha}:refs/heads/${ref}`);
+        pushes.push(sha);
+      },
       issues: { create: () => assert.fail("unexpected operator issue"), listOpen: () => [], comment: () => {} },
       ledgerPath: join(repo.dir, "ledger.ndjson"), ledgerLines: () => rows,
       log: (step, fields) => { rows.push({ step, ...fields }); }, say: () => {}, account: result => result,
@@ -134,4 +180,24 @@ test("a registered instrument baseline still requires operator scope approval", 
   assert.equal(rows.some(row => row.outcome === "regenerable-admitted"), false);
   assert.deepEqual(pushes, []);
   assert.equal(repo.git("rev-parse", "HEAD"), headSha);
+});
+
+test("W1-T10598 criterion 1: a missing source path lands after the scope amendment merges", async t => {
+  const refused = await runRound(t, [missingSource], [missingSource], importer);
+  assert.equal(refused.result.reason, "non-test paths need scope");
+  assert.deepEqual(refused.pushes, []);
+  assert.equal(refused.repo.git("ls-tree", refused.headSha, "--", missingSource), "");
+
+  const { result, repo, headSha, rows, pushes } = await runRound(t, [missingSource], [], importer, true);
+  assert.equal(result.outcome, "fixed", JSON.stringify({result, rows: rows.filter(row => row.step === "fix.scope_amendment" || row.step === "fix.stood_down")}));
+  assert.equal(repo.git("ls-tree", headSha, "--", missingSource), "");
+  assert.equal(repo.git("ls-tree", "origin/main", "--", missingSource), "");
+  assert.equal(repo.git("show", `HEAD:${missingSource}`), sourceContent.trim());
+  const { ruleSuites } = await import(pathToFileURL(join(repo.dir, importer)).href);
+  assert.deepEqual(ruleSuites, ["source-fixture"]);
+  assert.deepEqual(pushes, [repo.git("rev-parse", "HEAD")]);
+  assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], pushes[0]);
+  assert.equal(rows.find(row => row.outcome === "amendment_merged")?.recovery_status, "restored");
+  assert.ok(rows.some(row => row.outcome === "declared-source-admitted"));
+  assert.equal(rows.some(row => row.step === "fix.commit_refused"), false);
 });
