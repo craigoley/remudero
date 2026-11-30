@@ -8,6 +8,7 @@ import {
   fixRoutingDecisionFields,
   fixRoutingDecisionContextFields,
   fixRoutingWeights,
+  FIX_ROUTING_PRIOR_WEIGHT,
   readFixRoutingRows,
   clearFixRoutingEvidenceCache,
   type FixRoutingCandidate,
@@ -45,6 +46,7 @@ test("W1-T15387 criterion 1: a context with no rounds in the ledger routes exact
   assert.deepEqual(unseen.multipliers, plain.multipliers);
   assert.deepEqual(contextualPosterior(3, 2, undefined, 2), { alpha: 3, beta: 2 });
   assert.deepEqual(contextualPosterior(3, 2, { kind: { acceptedWeight: 0, refusedWeight: 0, nEff: 0, rounds: 0 } }, 2), { alpha: 3, beta: 2 });
+  assert.equal(FIX_ROUTING_PRIOR_WEIGHT, 2, "the context-free arm keeps the established two-round prior");
 });
 
 test("W1-T15387 criterion 2: an arm strong on CI reds but weak on review reds ranks below its rival for a review round", async t => {
@@ -72,6 +74,20 @@ test("W1-T15387 criterion 2: an arm strong on CI reds but weak on review reds ra
     }
     assert.ok(wins > 64, `${winner.provider} wins most draws in its stronger context`);
   }
+});
+
+test("W1-T15387 criterion 2: sparse three-day-old review evidence can outweigh a lopsided CI record", () => {
+  const old = (rows: Record<string, unknown>[]) => rows.map(row => ({ ...row, ts: new Date(NOW - 3 * 24 * 3_600_000).toISOString() }));
+  const rows = [
+    ...times(10, () => round(CODEX, "W1-T1", CI, "success")),
+    ...old(round(CODEX, "W1-T2", REVIEW, "commit_refused")),
+    ...times(10, () => round(CLAUDE, "W1-T3", CI, "commit_refused")),
+    ...old(round(CLAUDE, "W1-T4", REVIEW, "success")),
+  ];
+  const review = fixRoutingWeights(fixArmEvidence(rows, NOW, { taskId: "W1-T9", kind: "review-semantic", family: "" }), CANDIDATES, "sparse-review");
+  const ci = fixRoutingWeights(fixArmEvidence(rows, NOW, { taskId: "W1-T9", kind: "ci", family: "ci-shard" }), CANDIDATES, "sparse-ci");
+  assert.ok(mean(armOf(review, CLAUDE)) > mean(armOf(review, CODEX)), "review-specific evidence reverses the CI record");
+  assert.ok(mean(armOf(ci, CODEX)) > mean(armOf(ci, CLAUDE)), "the same evidence leaves the CI leader ahead");
 });
 
 test("W1-T15387 criterion 3: an arm that keeps failing this PR's red loses its share on this PR only", () => {
@@ -119,6 +135,10 @@ test("W1-T15387 criterion 4: the round bucket counts this task's earlier dispatc
   const codeqlRows = [...round(CODEX, "W1-T7", { mode: "ci-log", ci_failures: [{ name: "CodeQL" }] }, "commit_refused"),
     ...round(CODEX, "W1-T7", { mode: "ci-log", ci_failures: [{ name: "CodeQL alert #123" }] }, "commit_refused")];
   assert.equal(fixArmEvidence(codeqlRows, NOW, { taskId: "W1-T7", kind: "codeql", family: "" }).context?.routed.roundBucket, 3);
+  const enrichedCodeqlRows = [...round(CODEX, "W1-T7", { mode: "ci-log", ci_failures: [{ name: "security-merge-policy" }] }, "commit_refused"),
+    ...round(CODEX, "W1-T7", { mode: "ci-log", ci_failures: [{ name: "CodeQL alert #123" }] }, "commit_refused")];
+  assert.equal(fixRedKindOf({ mode: "ci-log", ci_failures: [{ name: "security-merge-policy" }] }).kind, "codeql");
+  assert.equal(fixArmEvidence(enrichedCodeqlRows, NOW, { taskId: "W1-T7", kind: "codeql", family: "" }).context?.routed.roundBucket, 3);
 });
 
 test("W1-T15387 criterion 4: a filed task keeps its same-kind dispatch count across replacement PRs", async t => {
@@ -159,6 +179,12 @@ test("W1-T15387 criterion 5: invariant:red-text-never-routes — a dispatch row 
   assert.equal(compound.kind, "ci");
   assert.equal(separate.kind, "ci");
   assert.notEqual(compound.family, separate.family, "a compound name cannot lend its family evidence to two distinct checks");
+  const api12 = fixRedKindOf({ mode: "ci-log", ci_failures: [{ check: "API 1/2 compatibility" }] });
+  const api34 = fixRedKindOf({ mode: "ci-log", ci_failures: [{ check: "API 3/4 compatibility" }] });
+  assert.notEqual(api12.family, api34.family, "embedded numeric job-name fragments remain distinct");
+  const apiEvidenceRows = [...round(CODEX, "W1-T1", { mode: "ci-log", ci_failures: [{ check: "API 1/2 compatibility" }] }, "success")];
+  assert.equal(fixArmEvidence(apiEvidenceRows, NOW, { taskId: "W1-T2", kind: "ci", family: api34.family })
+    .context?.levels.get(`codex\u0000${CODEX.model}`)?.family, undefined);
   const familyRows = [...round(CODEX, "W1-T1", { mode: "ci-log", ci_failures: [{ check: "Lint+Test" }] }, "success")];
   const separateContext = fixArmEvidence(familyRows, NOW, { taskId: "W1-T2", kind: "ci", family: separate.family });
   assert.equal(separateContext.context?.levels.get(`codex\u0000${CODEX.model}`)?.family, undefined,

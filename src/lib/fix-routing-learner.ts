@@ -22,7 +22,9 @@ export const FIX_ROUTING_HALF_LIFE_MS = 72 * 3_600_000;
 export const FIX_ROUTING_READ_WINDOW_MS = 14 * 24 * 3_600_000;
 
 /** Pseudo-rounds each level starts from; one sparse contextual result can move an arm without erasing its overall record. */
-export const FIX_ROUTING_PRIOR_WEIGHT = 1;
+export const FIX_ROUTING_PRIOR_WEIGHT = 2;
+/** One observed red must be able to move a sparse contextual arm while the base keeps its two-round prior. */
+const FIX_ROUTING_CONTEXT_PRIOR_WEIGHT = 0.25;
 
 /** What one fix round is worth: refused by the harness, pushed but CI red, or pushed and CI not red. */
 export const FIX_ROUND_REWARD = { refused: 0, ciNotGreen: 0.5, accepted: 1 } as const;
@@ -90,7 +92,9 @@ export type FixContextLevel = (typeof FIX_CONTEXT_LEVELS)[number];
 /** One arm's context evidence: each level's rounds, and `lifted`, their decayed weight taken out of the arm's base. */
 export type FixContextEvidence = Partial<Record<FixContextLevel | "lifted", FixLevelStats>>;
 
-const SHARD_INDEX = /\s*\(?\b\d+\s*(?:\/|of)\s*\d+\)?/g;
+// Drop explicit trailing shard markers only. Numbers embedded in a job name such as
+// "API 1/2 compatibility" distinguish checks and must remain part of the family key.
+const SHARD_INDEX = /\s+\(?\s*\d+\s*(?:\/|of)\s*\d+\s*\)?\s*$/i;
 const CODEQL = "codeql";
 
 function checkNames(value: unknown): string[] {
@@ -119,7 +123,7 @@ export function fixRedKindOf(fields: { mode?: unknown; ci_failures?: unknown; un
   if (fields.mode === "ci-log" || fields.mode === undefined) {
     const checks = [...new Set(checkNames(fields.ci_failures))].sort();
     // Sweep can replace the original check name with `CodeQL alert #…` on a retry.
-    if (checks.some(check => check === CODEQL || check.startsWith(`${CODEQL} `) || check.startsWith(`${CODEQL}:`))) {
+    if (checks.some(check => /\bcodeql\b|security-merge-policy/.test(check))) {
       return { kind: "codeql", family: "" };
     }
     if (fields.mode === "ci-log" || checks.length > 0) return { kind: "ci", family: checkFamily(checks) };
@@ -220,10 +224,12 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
     // rounds at the same family and round bucket, else the rest of the kind. `lifted` is the decayed weight each
     // takes out of the arm's base, so the base is the arm's record on everything else.
     // This PR's own rounds weigh in full, undecayed: an arm that keeps failing HERE loses its share HERE.
-    if (round.subject !== undefined && (round.subject === target || round.subject === legacyTask)) add("local", 1);
+    const local = round.subject !== undefined && (round.subject === target || round.subject === legacyTask);
+    if (local) add("local", 1);
     else if (round.family === routed.family && round.bucket === routed.roundBucket) add("family", weight);
     else add("kind", weight);
-    add("lifted", weight);
+    // Local evidence is explicitly undecayed, so lift the same full weight back out of the base.
+    add("lifted", local ? 1 : weight);
     levels.set(key, entry);
   };
   let unattributedExcluded = 0;
@@ -366,7 +372,8 @@ export function fixRoutingWeights(
     const acceptedWeight = stats?.acceptedWeight ?? 0;
     const refusedWeight = stats?.refusedWeight ?? 0;
     const { alpha, beta } = contextualPosterior(evidence.priorWeight * evidence.priorMean + acceptedWeight,
-      evidence.priorWeight * (1 - evidence.priorMean) + refusedWeight, evidence.context?.levels.get(key), evidence.priorWeight);
+      evidence.priorWeight * (1 - evidence.priorMean) + refusedWeight, evidence.context?.levels.get(key),
+      evidence.context ? FIX_ROUTING_CONTEXT_PRIOR_WEIGHT : evidence.priorWeight);
     arms.push({
       provider: candidate.provider,
       model,
@@ -398,7 +405,8 @@ export function fixRoutingWeights(
     if (seen.has(key) || !served.has(stats.provider)) continue;
     const levels = evidence.context?.levels.get(key);
     const { alpha, beta } = contextualPosterior(evidence.priorWeight * evidence.priorMean + stats.acceptedWeight,
-      evidence.priorWeight * (1 - evidence.priorMean) + stats.refusedWeight, levels, evidence.priorWeight);
+      evidence.priorWeight * (1 - evidence.priorMean) + stats.refusedWeight, levels,
+      evidence.context ? FIX_ROUTING_CONTEXT_PRIOR_WEIGHT : evidence.priorWeight);
     arms.push({
       provider: stats.provider,
       model: stats.model,
