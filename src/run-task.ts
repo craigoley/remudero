@@ -8873,11 +8873,45 @@ async function spawnFixWorkerBounded(
       }
       return winner === "abandoned" ? { kind: "abandoned", elapsedMs } : { kind: "superseded", elapsedMs, superseded: winner.superseded };
     }
-    return { kind: "spawned", result: winner, elapsedMs: Date.now() - startedAt };
+    const elapsedMs = Date.now() - startedAt;
+    const result = ctx.fixRound && args.config && fixRoundGitOwnership(args.config).harnessCommits
+      ? await admitSavedRegenerableFix(winner, args.cwd, ctx, deps.log)
+      : winner;
+    return { kind: "spawned", result, elapsedMs };
   } finally {
     if (timer) clearTimeout(timer);
     watchStop.abort();
   }
+}
+
+async function admitSavedRegenerableFix(
+  result: WorkerResult,
+  worktreePath: string,
+  ctx: Parameters<RunTaskCommandHost["spawnFixWorkerBounded"]>[2],
+  log: Parameters<RunTaskCommandHost["spawnFixWorkerBounded"]>[0]["log"],
+): Promise<WorkerResult> {
+  if (result.isError) return result;
+  const outcome = anchoredFixOutcome(workerTranscript(result));
+  if (outcome?.kind !== "NEEDS_SCOPE" ||
+      !outcome.paths.every(path => Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path))) return result;
+
+  const status = await hostWorktreeGitAnswerAsync(worktreePath, [
+    "status", "--porcelain", "-z", "--no-renames", GIT_UNTRACKED_FILES_ALL, "--", ...outcome.paths,
+  ]);
+  if (status.status !== 0) return result;
+  const changed = workerChangedPaths(status.stdout);
+  if (!outcome.paths.every(path => changed.includes(path))) return result;
+
+  const diff = await hostWorktreeGitAnswerAsync(worktreePath, ["diff", "--name-only", "-z", "origin/main...HEAD"]);
+  if (diff.status !== 0 || fixScopeRegime(undefined, nulPaths(diff.stdout)) === "plan") return result;
+
+  log("fix.scope_amendment", { outcome: "regenerable-admitted", paths: outcome.paths,
+    task_id: ctx.taskId, run_id: ctx.runId, head_sha: ctx.snapshot?.headSha,
+    reason: "the requested paths are saved edits to registered regenerable artifacts" });
+  // Keep the worker's report and append the harness disposition. The normal commit and push
+  // gates still judge the saved edits, including the scope of paths outside this registry.
+  const blocks = result.blocks.at(-1) === result.text ? result.blocks.slice(0, -1) : result.blocks;
+  return { ...result, blocks: [...blocks, "FIX_OUTCOME: FIXED"] };
 }
 
 /** W1-T8141: resolves with the recycle PAUSE detail once one is pending, at the supersession watch's cadence. */
