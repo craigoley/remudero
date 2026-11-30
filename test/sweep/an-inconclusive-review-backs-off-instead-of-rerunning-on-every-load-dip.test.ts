@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
-  DEFAULT_SWEEP_POLICY, inconclusiveLoadLowered, reviewOutcomeTaskIdFor, runSweep, runSweepLightPass,
+  DEFAULT_SWEEP_POLICY, deriveDisposition, inconclusiveLoadLowered, reviewOutcomeTaskIdFor, runSweep, runSweepLightPass,
   type OpenPrView, type SweepDeps,
 } from "#src/lib/sweep.js";
 
@@ -100,6 +100,22 @@ test("W1-T15007 criterion 2: only consecutive holds for the same head and review
   assert.equal(retry(pr, [earlier, { ...earlier, state: "success" }, latest]), true);
   assert.equal(retry(pr, [earlier, { ...earlier, review_input_digest: undefined }, latest]), true);
   assert.equal(retry(pr, [earlier, latest]), false, "only the uninterrupted series accrues a wait");
+});
+
+test("W1-T15007 criterion 1 preserves non-review waits while pacing review reruns", () => {
+  const dirty = {
+    ...pr,
+    headRefName: "run-W1-T15007-1795992611591",
+    mergeState: "dirty" as const,
+    mergeableState: "unknown" as const,
+    pendingProofWaitReason: "proof inconclusive under host load 2 times — backoff has 5m remaining",
+  };
+  const result = deriveDisposition(dirty, DEFAULT_SWEEP_POLICY, began);
+
+  assert.equal(result.disposition, "wait");
+  assert.equal(result.blocker, "conflict");
+  assert.match(result.reason, /mergeability-unknown/);
+  assert.match(result.reason, /escalates after .* passes on this head/);
 });
 
 test("the claim rechecks the cooldown when another review finishes after sweep selection", async t => {

@@ -15362,7 +15362,7 @@ export function deriveDisposition(
     return { disposition: "blocked-ambiguous", blocker: "other", reason: "default (no rule matched) — escalating" };
   }
   const proofWait = (pr as SweepPrView).pendingProofWaitReason;
-  if (proofWait !== undefined && (rule.disposition === "wait" || isReviewLaneDisposition(rule.disposition))) {
+  if (proofWait !== undefined && isReviewLaneDisposition(rule.disposition)) {
     return { disposition: "wait", blocker: "awaiting-review", reason: proofWait };
   }
   const reason = rule.reason(pr, policy, ageDays, now);
