@@ -7,9 +7,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  mainDeltaReachingReview, reviewDispatchModeFor, reviewModeAfterReach, reviewReuseVerdict, type OpenPrView,
-  type ReviewReuseInputs, type ReviewReuseReach,
+  mainDeltaReachingReview, reviewDispatchModeFor, reviewModeAfterReach, reviewReuseVerdict, runSweep, type OpenPrView,
+  type ReviewReuseInputs, type ReviewReuseReach, type SweepDeps,
 } from "#src/lib/sweep.js";
+import { readLedgerLines } from "#src/lib/status.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 const JUDGED_HEAD = "a".repeat(40);
 const inputs = (over: Partial<ReviewReuseInputs> = {}): ReviewReuseInputs => ({
@@ -31,7 +33,7 @@ const reach = (mainChangedFiles: string[], over: Partial<ReviewReuseReach> = {})
   ...over,
 });
 
-test("W1-T15392 criterion 1: a judged path main reached keeps the passed verdict and re-runs its proofs", () => {
+test("W1-T15392 criterion 1: a judged path main reached keeps the passed verdict and re-runs its proofs", async () => {
   const mode = reviewReuseVerdict(inputs());
   assert.deepEqual(mode, { kind: "discriminate-only", judgedHeadSha: JUDGED_HEAD }, "a moved merge base with the own diff unchanged");
   // Each way main can reach what the review judged: a PR file, a proof target path, a proof test's import closure.
@@ -44,6 +46,30 @@ test("W1-T15392 criterion 1: a judged path main reached keeps the passed verdict
   // A green refreshed head dispatches that same discrimination mode, never a plain reuse that would skip the proofs.
   const pr = { ...inputs(), checksState: "green", reviewOrphanedByPush: true } as unknown as OpenPrView;
   assert.deepEqual(reviewDispatchModeFor(pr, "discriminate-only"), mode);
+
+  // End to end: the sweep dispatches the kept verdict, and its sweep.review_reuse_reach row names the reached paths.
+  const modes: string[] = [];
+  const ledger = writeLedger();
+  const refreshed = {
+    prNumber: 15392, prUrl: "https://github.com/craigoley/remudero/pull/15392", taskId: "W1-T15392F",
+    headRefName: "run-W1-T15392F-1796048146474", reviewState: "none", checksState: "pending",
+    checksPendingSince: "2026-11-30T11:55:00Z", lastActivityAt: "2026-11-30T11:55:00Z", unmetCriteria: [], priorStrikes: 0,
+    headSha: "e".repeat(40), autoMergeArmed: false, reviewOrphanedByPush: true, priorReviewAttemptsForInput: 0, ...inputs(),
+  } as unknown as OpenPrView;
+  const deps: SweepDeps = {
+    arm: () => assert.fail("never arms"), close: () => assert.fail("never closes"),
+    dispatchFix: () => assert.fail("never fixes"), escalate: () => assert.fail("never escalates"),
+    postReview: async (_pr, dispatched) => { modes.push(dispatched?.kind ?? "full-review"); },
+    readReviewReuseReach: async () => reach(["src/lib/helper.ts", "src/lib/target.ts", "docs/unrelated.md"]),
+    ledgerPath: ledger.path, runId: "W1-T15392", now: () => Date.parse("2026-11-30T12:00:00Z"),
+  };
+  await runSweep([refreshed], deps);
+  assert.deepEqual(modes, ["discriminate-only"], "the prior verdict stands and every proof re-runs, no full review");
+  const rows = readLedgerLines(ledger.path).filter((line) => line.step === "sweep.review_reuse_reach");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.effective_review_mode, "discriminate-only");
+  assert.deepEqual([...(rows[0]!.counted_paths as string[])].sort(), ["src/lib/helper.ts", "src/lib/target.ts"]);
+  assert.match(String(rows[0]!.reason), /main changed 2 path\(s\) the review judged .*verdict is kept and every proof re-runs/);
 });
 
 test("W1-T15392 criterion 2: an own-diff change still gets a full review", () => {
