@@ -60,7 +60,7 @@ import type { MainRepairLane, MainRepairRevertRequest } from "./main-health-rung
 import { upperNormalQuantile, wilsonInterval } from "./model-drift.js";
 import { REVIEWER_IDENTITY_ENV } from "./review.js";
 import { DOWNGRADE_UNCLASSIFIED } from "./review-outcome-class.js";
-import { reviewPathSpans, runTaskAdvanceTouchesReviewPath } from "./self-sync.js";
+import { reviewPathSpans } from "./self-sync.js";
 import { runtimeSpecifiers } from "./source-text-readers.js";
 import { stripComments } from "./test-impact-map.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
@@ -1163,6 +1163,13 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
     reached.add(path);
     for (const imported of relativeReviewModules(path, source)) reached.add(imported);
   }
+  // classifyReviewOutcome passes requiredSemanticRefusal's reason through unchanged. That makes
+  // the classifier an emitter too: its parsing of verdicts in review.ts can determine whether
+  // the imported refusal produces this signature, even though review.ts contains no reason literal.
+  if (sources.slice(1).some(([, raw]) => raw !== undefined && emitsReviewSignature(stripComments(raw), signature))) {
+    reached.add(REVIEW_OUTCOME_CLASSIFIER);
+    for (const imported of relativeReviewModules(REVIEW_OUTCOME_CLASSIFIER, stripComments(policy))) reached.add(imported);
+  }
   return reached;
 }
 
@@ -1176,40 +1183,14 @@ export async function findOffendingMerge(
   for (const sha of commits) {
     const parent = `${sha}^1`;
     const paths = (await git(["diff", "--name-only", parent, sha])).split("\n").map((s) => s.trim()).filter(Boolean);
-    // run-task.ts counts only when a hunk meets its review path (W1-T4469), never as a whole file.
     const material = paths.filter((path) => path !== "src/run-task.ts" && reached.has(path));
-    let reason: string | undefined;
-    if (material.length > 0) reason = `touches ${material.join(", ")}`;
-    else if (reached.has("src/run-task.ts") && paths.includes("src/run-task.ts")) {
-      const touched = runTaskAdvanceTouchesReviewPath(await prefetchedRunTaskGit(git, parent, sha), parent, sha);
-      if (touched.touchesReviewPath && touched.reason.startsWith("hunk ")) reason = `src/run-task.ts: ${touched.reason}`;
-    }
+    const reason = material.length > 0 ? `touches ${material.join(", ")}` : undefined;
     if (reason === undefined) continue;
     const subject = (await git(["log", "-1", "--format=%s", sha])).trim();
     const pr = /\(#(\d+)\)\s*$/.exec(subject)?.[1] ?? /^Merge pull request #(\d+)/.exec(subject)?.[1];
     return { sha, subject, pr: pr === undefined ? null : Number(pr), reason };
   }
   return undefined;
-}
-
-/** runTaskAdvanceTouchesReviewPath reads three things through a synchronous git: the run-task.ts
- *  diff and both blobs. They are read here off the event loop first and served from memory; an
- *  unread one throws, which that function already reads as "touches the review path". */
-async function prefetchedRunTaskGit(git: GitText, from: string, to: string): Promise<(args: string[]) => string> {
-  const reads = [["diff", "-U0", `${from}..${to}`, "--", "src/run-task.ts"], ["show", `${from}:src/run-task.ts`], ["show", `${to}:src/run-task.ts`]];
-  const served = new Map<string, string>();
-  for (const args of reads) {
-    try {
-      served.set(args.join("\u0000"), await git(args));
-    } catch {
-      // deliberate: an unread side stays unserved, and the sync reader below throws for it
-    }
-  }
-  return (args) => {
-    const text = served.get(args.join("\u0000"));
-    if (text === undefined) throw new Error(`git ${args.join(" ")} was not read`);
-    return text;
-  };
 }
 
 /** A healed reviewer tree: origin/main with the offending merge reverted (or an operator-named fix PR

@@ -868,7 +868,7 @@ test("W1-T10269: blame reads run-task.ts's review path and the modules it import
   assert.equal(blamed?.pr, 4, "the first review-material commit, past an unrelated run-task hunk and module");
   const reviewHunk = commitFile(repo, { "src/run-task.ts": runTask("2").replace("return helper();", "return helper() + 1;") }, "a review-path hunk (#5)");
   const viaRunTask = await health.findOffendingMerge(git, helperChange, reviewHunk, signature);
-  assert.match(viaRunTask?.reason ?? "", /^src\/run-task\.ts: hunk /);
+  assert.equal(viaRunTask, undefined, "a fixture-only classifier import does not make run-task.ts a production emitter");
 });
 
 test("W1-T10269: terminal rows carry the judging code's sha; a shadow review is renamed and publishes nothing", async (t) => {

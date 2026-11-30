@@ -29,10 +29,10 @@ function history(t: TestContext) {
       "export const classifyReviewOutcome = (input) => ({ reason: refusal(input) });",
     ].join("\n"),
     [emitter]: `export function refusal(input) { if (input.required && !input.complete) return "${signature}"; }`,
-    "src/lib/review.ts": 'export const registry = ["core"];\n',
+    "src/lib/review-registry.ts": 'export const registry = ["core"];\n',
   });
   const registry = commit(repo, "add a review registry entry (#101)", {
-    "src/lib/review.ts": 'export const registry = ["core", "console"];\n',
+    "src/lib/review-registry.ts": 'export const registry = ["core", "console"];\n',
   });
   return { repo, healthy, registry };
 }
@@ -110,4 +110,29 @@ test("W1-T15039 criterion 2: a registry-only range escalates with blame unavaila
   assert.ok(issues[0]?.includes(incident.offendingUnavailable));
   assert.deepEqual(reverts, []);
   assert.equal(decision.route, "normal");
+});
+
+test("W1-T15039: classifier-imported verdict parsing can emit the incident signature", async (t) => {
+  const repo = gitRepo({ scope: t });
+  const healthy = commit(repo, "healthy reviewer (#110)", {
+    [classifier]: [
+      'import { parseReviewerVerdicts } from "./review.js";',
+      'import { refusal } from "./required-semantic-review.js";',
+      "export const classifyReviewOutcome = (input) => ({ reason: refusal(parseReviewerVerdicts(input.lines, input.count)) });",
+    ].join("\n"),
+    [emitter]: `export function refusal(verdicts) { if (verdicts.includes(undefined)) return "${signature}"; }`,
+    "src/lib/review.ts": 'export const parseReviewerVerdicts = (_text, count) => Array(count).fill(undefined);\n',
+    "src/lib/review-registry.ts": 'export const registry = ["core"];\n',
+  });
+  const registry = commit(repo, "add a review registry entry (#111)", {
+    "src/lib/review-registry.ts": 'export const registry = ["core", "console"];\n',
+  });
+  const parser = commit(repo, "parse semantic verdict lines (#112)", {
+    "src/lib/review.ts": 'export const parseReviewerVerdicts = (text, count) => text.includes("REVIEW_VERDICT") ? Array(count).fill(true) : Array(count).fill(undefined);\n',
+  });
+  const { incident, reverts } = await regress(repo, healthy, parser);
+  assert.equal(incident.offending?.sha, parser);
+  assert.equal(incident.offending?.pr, 112);
+  assert.notEqual(incident.offending?.sha, registry);
+  assert.deepEqual(reverts, [parser]);
 });
