@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { diffAnchor, diffAnchorCandidates, mainRepairAcceptanceFor, revertDiffTestCriteria, selectRevertProofs } from "#src/lib/main-repair-acceptance.js";
+import { diffAnchor, mainRepairAcceptanceFor, revertDiffTestCriteria, revertProofGroups, selectRevertProofs } from "#src/lib/main-repair-acceptance.js";
 import { grepProofCanOnlyCertifyComments, parseAcceptanceBlock, parseWhitelistedProof } from "#src/lib/review.js";
 
 const RED_SUITE = "test/gardeners/a-comment-compression-pin-never-freezes-its-module.test.ts";
@@ -94,12 +94,9 @@ test("the revert considers only executable suite paths present before and after 
 
 test("the revert tries the next added line when the first anchor already matches at base", async () => {
   const staleLine = "const alreadyPresent = 1;";
-  const anchors = diffAnchorCandidates(diffOf(CENSUS_FILE, [COMMENT, staleLine, CODE]));
-  function* groups() {
-    for (const { line, proof } of anchors) yield [{ claim: line, proof }];
-  }
+  const groups = revertProofGroups({ offendingSha: "abc123" }, { revertDiff: diffOf(CENSUS_FILE, [COMMENT, staleLine, CODE]) });
   const stale = `grep: ${staleLine} in ${CENSUS_FILE}`;
-  const verdict = await selectRevertProofs(groups(), async (proof) => proof === stale ? "stale" : "discriminates");
+  const verdict = await selectRevertProofs(groups, async (proof) => proof === stale ? "stale" : "discriminates");
   assert.deepEqual(verdict.stale, [stale]);
   assert.deepEqual(verdict.criteria.map(({ proof }) => proof), [`grep: ${CODE} in ${CENSUS_FILE}`]);
 });

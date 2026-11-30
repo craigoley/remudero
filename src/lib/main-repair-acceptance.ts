@@ -192,37 +192,49 @@ export interface MainRepairRevertEvidence {
   revertDiff?: string;
 }
 
+interface RevertProofGroup {
+  kind: "reported-suites" | "diff-anchor" | "diff-suites";
+  criteria: AcceptanceCriterion[];
+}
+
 /** Prefer reported failing suites, then a restored line, then surviving suites the diff changes. */
 export function* revertProofGroups(
   request: { offendingSha: string },
   evidence: MainRepairRevertEvidence,
-): Generator<AcceptanceCriterion[]> {
+): Generator<RevertProofGroup, void> {
   const sha = request.offendingSha.slice(0, 12);
   const testFiles = evidence.testFiles ?? [];
-  if (testFiles.length > 0) yield testFiles.map((path) => ({ claim: `${path} passes again with ${sha} reverted`, proof: `unit test: ${path}` }));
-  for (const anchor of diffAnchorCandidates(evidence.revertDiff)) {
-    yield [{ claim: `reverting ${sha} restores its parent's ${anchor.path}`, proof: anchor.proof }];
+  if (testFiles.length > 0) {
+    yield {
+      kind: "reported-suites",
+      criteria: testFiles.map((path) => ({ claim: `${path} passes again with ${sha} reverted`, proof: `unit test: ${path}` })),
+    };
   }
-  yield revertDiffTestCriteria(evidence.revertDiff);
+  for (const anchor of diffAnchorCandidates(evidence.revertDiff)) {
+    yield { kind: "diff-anchor", criteria: [{ claim: `reverting ${sha} restores its parent's ${anchor.path}`, proof: anchor.proof }] };
+  }
+  yield { kind: "diff-suites", criteria: revertDiffTestCriteria(evidence.revertDiff) };
 }
 
 export function mainRepairRevertCriteria(
   request: { offendingSha: string },
   evidence: MainRepairRevertEvidence = {},
 ): AcceptanceCriterion[] {
-  return revertProofGroups(request, evidence).next().value ?? [];
+  return revertProofGroups(request, evidence).next().value?.criteria ?? [];
 }
 
-/** Prefer the first group with a proof that has not been proven stale. Grade each distinct proof once. */
+/** Grade each proof once. When a reported suite is stale, keep its surviving peers and look for a replacement anchor. */
 export async function selectRevertProofs(
-  groups: Iterable<AcceptanceCriterion[]>,
+  groups: Iterable<RevertProofGroup>,
   grade?: BaseProofGrader,
 ): Promise<{ criteria: AcceptanceCriterion[]; stale: string[] }> {
   const seen = new Set<string>();
   const stale: string[] = [];
+  let reportedSurvivors: AcceptanceCriterion[] = [];
   for (const group of groups) {
+    if (group.kind === "diff-suites" && reportedSurvivors.length > 0) break;
     const criteria: AcceptanceCriterion[] = [];
-    for (const criterion of group) {
+    for (const criterion of group.criteria) {
       const { proof } = criterion;
       if (seen.has(proof)) continue;
       seen.add(proof);
@@ -230,9 +242,14 @@ export async function selectRevertProofs(
       if (result === "stale") stale.push(proof);
       else criteria.push(criterion);
     }
-    if (criteria.length > 0) return { criteria, stale };
+    if (criteria.length === 0) continue;
+    if (group.kind === "reported-suites" && stale.length > 0) {
+      reportedSurvivors = criteria;
+      continue;
+    }
+    return { criteria: [...reportedSurvivors, ...criteria], stale };
   }
-  return { criteria: [], stale };
+  return { criteria: reportedSurvivors, stale };
 }
 
 export type StaleRepairProofVerdict =

@@ -447,6 +447,22 @@ test("W1-T15040 criterion 2: a pure addition with no proof candidates refuses in
   }
 });
 
+test("W1-T15040 criterion 2: the opened revert keeps the surviving suite and replaces the stale suite with an anchor", async () => {
+  const git = gitFixture();
+  try {
+    const staleProof = "unit test: test/repair.test.ts";
+    const outcome = await git.revert(revertRequest(git.offending), ["test/repair.test.ts", "test/recovery.test.ts"], () =>
+      async (proof) => proof === staleProof ? "stale" : "discriminates");
+    assert.deepEqual(outcome, { prUrl: REVERT_PR });
+    assert.deepEqual(parseAcceptanceBlock(git.prs[0]!.body!).map(({ proof }) => proof), [
+      "unit test: test/recovery.test.ts", "grep: recorded 33/53 in census.txt",
+    ]);
+    assert.deepEqual(rowsOf(join(git.root, "ledger.ndjson"), "main-repair.revert_pr_opened")[0]?.stale_proofs, [staleProof]);
+  } finally {
+    git.cleanup();
+  }
+});
+
 test("W1-T6403: a red with no first red merge is ledgered unlocated and escalates as before", async () => {
   const root = tmpRoot();
   const ledgerPath = join(root, "ledger.ndjson");

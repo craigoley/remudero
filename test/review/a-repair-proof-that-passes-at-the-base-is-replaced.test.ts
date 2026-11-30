@@ -164,3 +164,18 @@ test("W1-T15040 criterion 2: stale proof candidates with no fallback anchor leav
   assert.deepEqual(await selectRevertProofs(groups(), async () => "unknown"), { criteria: initial, stale: [] });
   assert.deepEqual(await selectRevertProofs(groups()), { criteria: initial, stale: [] });
 });
+
+test("W1-T15040 criterion 2: a stale reported suite keeps its surviving peer and gains a replacement anchor", async () => {
+  const request = { offendingSha: "abc123" };
+  const staleLine = 'const ALREADY_PRESENT = "stable";';
+  const evidence = { testFiles: [SUITE, CONTAINMENT], revertDiff: diffOf("src/helper.ts", [staleLine, CODE]) };
+  const staleSuite = `unit test: ${SUITE}`;
+  const liveSuite = `unit test: ${CONTAINMENT}`;
+  const staleAnchor = `grep: ${staleLine} in src/helper.ts`;
+  const liveAnchor = `grep: ${CODE} in src/helper.ts`;
+  const verdict = await selectRevertProofs(revertProofGroups(request, evidence), grades({
+    [staleSuite]: "stale", [liveSuite]: "discriminates", [staleAnchor]: "stale", [liveAnchor]: "discriminates",
+  }));
+  assert.deepEqual(verdict.criteria.map(({ proof }) => proof), [liveSuite, liveAnchor]);
+  assert.deepEqual(verdict.stale, [staleSuite, staleAnchor]);
+});
