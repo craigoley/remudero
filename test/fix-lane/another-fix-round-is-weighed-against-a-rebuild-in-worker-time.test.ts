@@ -55,6 +55,20 @@ test("W1-T15388 criterion 2: a stall depth's hazard shrinks its own cell toward 
 test("W1-T15388 criterion 3: worker time is the cost unit — medians of fix.done, review.reviewer and build verdict durations, the build merge share, and fix rounds per merged PR", () => {
   const costs = laneCosts([...pr(1, same(3), "merged", 4 * MIN), ...builds(4, 3)]);
   assert.deepEqual(costs, { roundMs: 4 * MIN, reviewMs: 10 * MIN, buildMs: 40 * MIN, buildMergeRate: 0.75 });
+  const measuredWithOtherLanes = laneCosts([
+    ...builds(2, 0),
+    { ts: ts(), step: "run.start", type: "triage", run_id: "triage", task_id: "W1-T0" },
+    { ts: ts(), step: "verdict", run_id: "triage", task_id: "W1-T0", worker_duration_ms: 900 * MIN },
+    { ts: ts(), step: "run.start", type: "retro", run_id: "retro", task_id: "W1-T1" },
+    { ts: ts(), step: "verdict", run_id: "retro", task_id: "W1-T1", worker_duration_ms: 900 * MIN },
+    { ts: ts(), step: "run.start", type: "implement", run_id: "unattributed", worker_duration_ms: 900 * MIN },
+    { ts: ts(), step: "verdict", run_id: "unattributed", worker_duration_ms: 900 * MIN },
+    // A self-merged queue run carries merge credit on verdict, without a separate verdict.merged row.
+    { ts: ts(), step: "run.start", type: "implement", run_id: "self-merge", task_id: "W1-Tself" },
+    { ts: ts(), step: "verdict", run_id: "self-merge", task_id: "W1-Tself", verdict: "merged", worker_duration_ms: 40 * MIN },
+  ]);
+  assert.deepEqual(measuredWithOtherLanes, { roundMs: undefined, reviewMs: 10 * MIN, buildMs: 40 * MIN, buildMergeRate: 1 / 3 },
+    "merge-credit verdicts count as merged tasks, while triage and retro run starts are not build attempts");
   const merged0 = { ts: ts(), step: "pr.terminal", pr_number: 9, state: "merged" };
   assert.equal(roundsPerMergedPr([...pr(1, same(3), "merged"), ...pr(2, same(4), "closed"), merged0]), 1.5, "a merged PR with no round counts 0");
   assert.equal(roundsPerMergedPr(pr(2, same(4), "closed")), undefined);
@@ -87,6 +101,9 @@ test("W1-T15388 criterion 5: invariant:no-measure-no-row — with no fix round, 
   assert.equal(fixRoundEconomics([...pr(1, same(2), "merged"), ...builds(2, 0)], at), undefined, "a zero merge rate prices a rebuild at nothing measurable");
   const unmerged = fixRoundEconomics([...pr(1, same(2), "closed"), ...builds(2, 1)], at)!;
   assert.ok(unmerged.substitutions.includes("rounds-per-merged-pr-unmeasured:1/lane-hazard"), "no merged PR prices fresh rounds at the lane hazard and says so");
+  assert.equal(unmerged.laneHazard, 0.5, "zero observed merges use the finite neutral lane prior");
+  for (const value of [unmerged.roundsPerMergedPr, unmerged.freshFixMs, unmerged.expectedFixMs, unmerged.expectedRestructureMs])
+    assert.ok(Number.isFinite(value), "no-merge evidence still produces finite worker-time estimates");
 });
 
 test("W1-T15388 criterion 6: the shadow row names both expectations, the stall depth, the decision, the judge's verdict and whether it would override", () => {

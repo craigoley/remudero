@@ -20,6 +20,8 @@
  */
 import { redSet, rowPrNumber } from "./fix-progress-judge.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
+import { isMergeCreditLine } from "./status.js";
+import { isQueueDispatchRunStart } from "./ledger.js";
 
 type Row = Record<string, unknown>;
 
@@ -125,7 +127,9 @@ export function fixRoundHazard(rows: readonly Row[]): HazardCell[] {
 export function hazardAt(cells: readonly HazardCell[], stall: number): { p: number; cell: HazardCell; lane: number } {
   const merged = cells.reduce((sum, c) => sum + c.merged, 0);
   const total = cells.reduce((sum, c) => sum + c.merged + c.failed, 0);
-  const lane = total > 0 ? merged / total : 0.5;
+  // If the observed window has no successes, a zero lane hazard would make both expected costs infinite.
+  // Keep the lane estimate finite with the same neutral prior used when the lane has no observations.
+  const lane = total > 0 && merged > 0 ? merged / total : 0.5;
   // Past the deepest observed stall, the deepest cell stands in: its PRs are the nearest evidence.
   const own = cells.find(c => c.stall === stall)
     ?? (cells.length > 0 && stall > cells.at(-1)!.stall ? { ...cells.at(-1)!, stall } : { stall, merged: 0, failed: 0 });
@@ -148,9 +152,9 @@ export function laneCosts(rows: readonly Row[]): { roundMs?: number; reviewMs?: 
     const ms = num(row.worker_duration_ms);
     if (row.step === "fix.done" && ms !== undefined) fix.push(ms);
     else if (row.step === "review.reviewer" && ms !== undefined) review.push(ms);
-    else if (row.step === "run.start" && text(row.run_id)) runs.set(text(row.run_id)!, text(row.task_id));
-    else if (row.step === "verdict.merged" && text(row.task_id)) merged.add(text(row.task_id)!);
-    if (row.step === "verdict" && ms !== undefined && text(row.run_id) && runs.has(text(row.run_id)!)) build.push(ms);
+    if (isQueueDispatchRunStart(row) && text(row.run_id)) runs.set(text(row.run_id)!, text(row.task_id));
+    if (isMergeCreditLine(row) && text(row.task_id)) merged.add(text(row.task_id)!);
+    if (row.step === "verdict" && ms !== undefined && text(row.run_id) && runs.get(text(row.run_id)!) !== undefined) build.push(ms);
   }
   const attempts = [...runs.values()].filter(task => task !== undefined);
   return {
