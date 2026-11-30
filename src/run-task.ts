@@ -1869,9 +1869,9 @@ import { prBodyDigest } from "./lib/sweep.js";
 import { diagnoseBodyDefects, rewriteCriterionProofs } from "./lib/body-repair.js";
 import { criterionFieldTampered, filingSelfCreditCheck, missingReviewReuseFact, priorPostedReviewRow, proofChildEnv, proofSandboxArgv, proofSandboxStatus, ProofSandboxUnavailableError } from "./lib/review.js";
 import { inertAcceptanceProofs, PR_BODY_ACCEPTANCE_GRAMMAR } from "./lib/proof-grammar.js";
-import { type BaseProofGrader, diffAnchor, diffAnchorCandidates, mainRepairAcceptanceFor, revertDiffTestCriteria, selectRevertProofs, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
+import { type BaseProofGrader, diffAnchor, mainRepairAcceptanceFor, mainRepairRevertCriteria, type MainRepairRevertEvidence, revertProofGroups, selectRevertProofs, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
 import { checkProofBaseGrader } from "./lib/repair-proof-grader.js";
-export { diffAnchor };
+export { diffAnchor, mainRepairRevertCriteria };
 export type { DiffAnchor, DiffAnchorUnavailableReason } from "./lib/main-repair-acceptance.js";
 import { alertFixBodyDeps, judgeOpenedAlertFixBody, type AlertFixAcceptanceCheck, type AlertFixBodyRead } from "./lib/alert-fix-body.js";
 import { baseLacksPrAddedExports } from "./lib/proof-missing-export.js";
@@ -42697,32 +42697,6 @@ async function openCheckedRepairPr(
     log(`${lane}.pr_open_failed`, { branch, error: String((error as Error)?.message ?? error) });
     return undefined;
   }
-}
-
-interface MainRepairRevertEvidence {
-  testFiles?: readonly string[];
-  revertDiff?: string;
-}
-
-/** Prefer reported failing suites, then a restored line, then surviving suites the diff changes. */
-function* revertProofGroups(
-  request: MainRepairRevertRequest,
-  evidence: MainRepairRevertEvidence,
-): Generator<AcceptanceCriterion[]> {
-  const sha = request.offendingSha.slice(0, 12);
-  const testFiles = evidence.testFiles ?? [];
-  if (testFiles.length > 0) yield testFiles.map((path) => ({ claim: `${path} passes again with ${sha} reverted`, proof: `unit test: ${path}` }));
-  for (const anchor of diffAnchorCandidates(evidence.revertDiff)) {
-    yield [{ claim: `reverting ${sha} restores its parent's ${anchor.path}`, proof: anchor.proof }];
-  }
-  yield revertDiffTestCriteria(evidence.revertDiff);
-}
-
-export function mainRepairRevertCriteria(
-  request: MainRepairRevertRequest,
-  evidence: MainRepairRevertEvidence = {},
-): AcceptanceCriterion[] {
-  return revertProofGroups(request, evidence).next().value ?? [];
 }
 
 /** The revert PR body: the failing check, the fix PR, and why that fix was not enough. */

@@ -187,6 +187,32 @@ export function revertDiffTestCriteria(diffText: string | undefined): Acceptance
   });
 }
 
+export interface MainRepairRevertEvidence {
+  testFiles?: readonly string[];
+  revertDiff?: string;
+}
+
+/** Prefer reported failing suites, then a restored line, then surviving suites the diff changes. */
+export function* revertProofGroups(
+  request: { offendingSha: string },
+  evidence: MainRepairRevertEvidence,
+): Generator<AcceptanceCriterion[]> {
+  const sha = request.offendingSha.slice(0, 12);
+  const testFiles = evidence.testFiles ?? [];
+  if (testFiles.length > 0) yield testFiles.map((path) => ({ claim: `${path} passes again with ${sha} reverted`, proof: `unit test: ${path}` }));
+  for (const anchor of diffAnchorCandidates(evidence.revertDiff)) {
+    yield [{ claim: `reverting ${sha} restores its parent's ${anchor.path}`, proof: anchor.proof }];
+  }
+  yield revertDiffTestCriteria(evidence.revertDiff);
+}
+
+export function mainRepairRevertCriteria(
+  request: { offendingSha: string },
+  evidence: MainRepairRevertEvidence = {},
+): AcceptanceCriterion[] {
+  return revertProofGroups(request, evidence).next().value ?? [];
+}
+
 /** Prefer the first group with a proof that passes at head and misses at base. Grade each distinct proof once. */
 export async function selectRevertProofs(
   groups: Iterable<AcceptanceCriterion[]>,

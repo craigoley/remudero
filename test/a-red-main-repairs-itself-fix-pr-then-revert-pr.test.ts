@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import type { AsyncIssueGateway } from "../src/lib/escalate.js";
 import type { Config } from "../src/lib/config.js";
 import {
@@ -40,6 +41,7 @@ import {
   mainRepairRevertTaskId,
   mainRepairTaskId,
   openMainRepairRevertPr,
+  repairProofGraderFor,
   type AlertFixDispatchDeps,
 } from "../src/run-task.js";
 
@@ -362,6 +364,17 @@ test("W1-T6403: a revert that does not apply is refused with its conflicting pat
   }
 });
 
+test("the revert grader reads the real executor's stale exit", async (t) => {
+  const repo = gitRepo({ scope: t });
+  writeFileSync(join(repo.dir, "marker.txt"), "stable marker\n");
+  repo.git("add", "marker.txt");
+  repo.git("commit", "-qm", "add the marker");
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  const grade = repairProofGraderFor(repo.dir, REPO_ROOT);
+  assert.ok(grade);
+  assert.equal(await grade("grep: stable marker in marker.txt"), "stale");
+});
+
 test("W1-T15040 criterion 2: a stale revert proof reaches MAIN-HEALTH without pushing a branch or opening a PR", async () => {
   const git = gitFixture({ addOnly: true });
   try {
@@ -384,6 +397,7 @@ test("W1-T15040 criterion 2: a stale revert proof reaches MAIN-HEALTH without pu
     assert.deepEqual(graded, ["unit test: test/a-wall-clock-bound-declares-itself.test.ts"]);
     assert.deepEqual(git.originBranches(), ["main"]);
     assert.equal(git.prs.length, 0);
+    assert.deepEqual(rowsOf(ledgerPath, "main-repair.revert_refused")[0]?.stale_proofs, graded);
     assert.equal(rowsOf(ledgerPath, "main.repair.revert_refused")[0]?.reason, "no-discriminating-proof");
     assert.equal(daemon.created.length, 1);
     assert.match(daemon.created[0]!.body, /no-discriminating-proof/);
