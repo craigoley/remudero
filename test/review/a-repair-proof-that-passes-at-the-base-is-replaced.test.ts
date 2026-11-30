@@ -80,6 +80,7 @@ test("tracked-file proofs compare exact committed lines and literal paths", asyn
   await assert.rejects(execWhitelistedProofAsync(binary, repo.dir), /requires UTF-8/);
   assert.equal(await readRevertProofText(repo.dir, "removed.txt"), undefined);
   assert.equal(await readRevertProofText(repo.dir, "../outside.txt"), undefined);
+  const traversal = "../outside.txt";
   for (const invalid of [
     "file state: absent in ../outside.txt",
     "file state: absent in .git/config",
@@ -90,7 +91,7 @@ test("tracked-file proofs compare exact committed lines and literal paths", asyn
     "file state: line-count 0 b in code.txt and grep: marker in other.txt",
     "file state: absent in code.txt and grep: marker in code.txt",
     "file state: absent in encoded:YR",
-    `file state: absent in encoded:${Buffer.from("../outside.txt").toString("base64url")}`,
+    `file state: absent in encoded:${Buffer.from(traversal).toString("base64url")}`,
     `file state: absent in encoded:${Buffer.from("C:/outside.txt").toString("base64url")}`,
   ]) {
     assert.equal(parseWhitelistedProof(invalid), null, invalid);
