@@ -209,6 +209,44 @@ test("W1-T14973: a protected listed home worktree is measured by the home-clone 
   assert.match(result.stdout, /^SUMMARY class=home-orphan bytes_freed=0 bytes_kept=[1-9]\d* refused=0 /m);
 });
 
+test("W1-T14973 criterion 1: protected worktrees in top-level roots contribute measured kept bytes", () => {
+  const { fx, env } = setup();
+  const homeTree = join(fx.home, "owner", ".claude", "worktrees", "protected");
+  const handRoot = join(fx.root, "hand-worktrees");
+  const handTree = join(handRoot, "protected");
+  for (const tree of [homeTree, handTree]) mkdirSync(tree, { recursive: true });
+  writeFileSync(join(homeTree, "payload"), Buffer.alloc(3 * 1024 * 1024, 0x51));
+  writeFileSync(join(handTree, "payload"), Buffer.alloc(3 * 1024 * 1024, 0x52));
+  const expected = [homeTree, handTree].reduce((sum, tree) => sum + stateAllocatedBytes(tree), 0);
+  const config = {
+    ...env,
+    RMD_CLEANUP_ONLY_TMP: "0",
+    RMD_CLEANUP_WORKTREE_ROOTS: handRoot,
+    RMD_CLEANUP_PROTECTED_WORKTREE_ROOTS: `${homeTree}:${handTree}`,
+    RMD_CLEANUP_HOME_CLONES: "",
+    RMD_CLEANUP_LIVE_CHECKOUTS: "",
+    RMD_CLEANUP_SHADOWED_WORKTREE_ROOTS: "",
+    RMD_CLEANUP_PRESERVE_ROOTS: "",
+    RMD_CLEANUP_DUMP_ROOTS: "",
+    RMD_CLEANUP_DUMP_RESUMABLE_ROOTS: "",
+    RMD_CLEANUP_RETAIN_ROOTS: "",
+    RMD_CLEANUP_AGENT_SCRATCH: "",
+  };
+  const dry = run(fx, { ...config, DRY_RUN: "1" });
+  const live = run(fx, config);
+  for (const result of [dry, live]) {
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(result.stdout.includes(`KEEP ${homeTree}: protected by janitor configuration`), result.stdout);
+    assert.ok(result.stdout.includes(`KEEP ${handTree}: protected by janitor configuration`), result.stdout);
+    const rows = result.stdout.split("\n").filter(line => line.startsWith("SUMMARY class=sweep "));
+    assert.equal(rows.length, 1, result.stdout);
+    assert.match(rows[0]!, new RegExp(`bytes_freed=0 bytes_kept=${expected} refused=0 `));
+  }
+  const decisions = (output: string) => output.split("\n").filter(line => /^(KEEP|REMOVE) /.test(line));
+  assert.deepEqual(decisions(live.stdout), decisions(dry.stdout));
+  assert.equal(existsSync(homeTree) && existsSync(handTree), true);
+});
+
 test("W1-T14973: dry-run tsx reclaim is excluded from the kept cache size", () => {
   const { fx } = setup();
   const cache = join(fx.scratch, "tsx-fixture");

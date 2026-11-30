@@ -3617,7 +3617,7 @@ reclaim_host_inflight_locks
 if [ "$ONLY_TMP" != 1 ]; then
   for wt in "$CLEAN_HOME"/*/.claude/worktrees/*; do
     [ -d "$wt" ] || continue
-    if is_protected_worktree "$wt"; then log "KEEP $wt: protected by janitor configuration"
+    if is_protected_worktree "$wt"; then summary_class=sweep; summary_path="$wt"; log "KEEP $wt: protected by janitor configuration"
     else sweep_worktree "$wt"; fi
   done
 
@@ -3625,7 +3625,7 @@ if [ "$ONLY_TMP" != 1 ]; then
     [ -n "$root" ] && [ -d "$root" ] || continue
     for wt in "$root"/*; do
       [ -d "$wt" ] || continue
-      if is_protected_worktree "$wt"; then log "KEEP $wt: protected by janitor configuration"
+      if is_protected_worktree "$wt"; then summary_class=sweep; summary_path="$wt"; log "KEEP $wt: protected by janitor configuration"
       else sweep_worktree "$wt"; fi
     done
   done < <(printf '%s\n' "$WORKTREE_ROOTS" | tr ':' '\n')
