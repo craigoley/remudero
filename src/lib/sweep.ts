@@ -27140,7 +27140,7 @@ async function runSweepPinned(
           const checked = readReviewAtFixDispatch(pr, deps.ledgerPath, undefined, true);
           envelope.evidence.reviewInFlight = checked;
           return checked.reviewRun;
-        }, reviewPrecedence: () => fixChildPrecedenceHold(pr.prNumber, deps.now?.() ?? systemClock.now(), DEFAULT_POLL_INTERVAL_MS, log) });
+        }, reviewPrecedence: () => fixChildPrecedenceHold(pr.prNumber, deps.now?.() ?? systemClock.now(), undefined, log) });
       launched = hosted !== undefined && !("abandoned" in hosted);
     } catch (error) {
       log("sweep.fix.child_spawn_failed", { pr_number: pr.prNumber, head_sha: pr.headSha, error: String((error as Error)?.message ?? error) });

@@ -24,7 +24,7 @@ import type { LearnedReservation } from "#src/lib/host-memory-learning.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { acquireInflightLock } from "#src/lib/inflight-lock.js";
 import { rotateLedger } from "#src/lib/ledger.js";
-import { fixChildPrecedenceHold, yieldingFixClaim } from "#src/lib/review-precedence.js";
+import { fixChildPrecedenceHold, reviewPrecedenceHold, yieldingFixClaim } from "#src/lib/review-precedence.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "#src/lib/poll-interval.js";
 import { ghStubPath } from "#test/helpers/gh-stub.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -1643,6 +1643,17 @@ test("W1-T15455 criterion 1: a hosted fix round admitted on memory while a green
   const free = await admittedHostedPass(t);
   assert.equal(free.seen.spawns, 1, "positive control: the round starts its child");
   assert.equal(free.rows.some((row) => row.step === sweep.FIX_CLAIM_YIELDED_STEP), false);
+
+  // The daemon's own cadence decides, not a fixed 60 s: at --poll-ms 30000 a head waiting 45 s holds the round.
+  reviewPrecedenceHold("intake", Date.now(), 30_000);
+  try {
+    recordPrecedenceReading(Date.now(), [{ prNumber: 15006, sinceMs: Date.now() - 45_000 }]);
+    const fast = await admittedHostedPass(t);
+    assert.equal(fast.seen.spawns, 0, "a 45 s wait past a 30 s cadence holds the child");
+    assert.deepEqual(fast.rows.filter((row) => row.step === sweep.FIX_CLAIM_YIELDED_STEP).map((row) => row.surface), ["child-admission"]);
+  } finally {
+    reviewPrecedenceHold("intake", Date.now(), DEFAULT_POLL_INTERVAL_MS);
+  }
 });
 
 test("W1-T15455 criterion 2: the child-admission check holds only on a fresh reading of another green head waiting past one cadence", () => {
@@ -1652,6 +1663,8 @@ test("W1-T15455 criterion 2: the child-admission check holds only on a fresh rea
   assert.match(fixChildPrecedenceHold(15005, now, cadence) ?? "", /review precedence: .*#15006/, "positive control: it holds");
   assert.equal(fixChildPrecedenceHold(15006, now, cadence), undefined, "the round's own pull request never holds it");
   assert.equal(fixChildPrecedenceHold(15005, now + 2 * cadence + 1, cadence), undefined, "a reading older than two cadences holds nothing");
+  assert.equal(fixChildPrecedenceHold(15005, now + 2 * cadence, cadence), undefined, "a reading exactly two cadences old holds nothing");
+  assert.match(fixChildPrecedenceHold(15005, now + 2 * cadence - 1, cadence) ?? "", /#15006/, "one just under two cadences holds");
   recordPrecedenceReading(now, [{ prNumber: 15006, sinceMs: now - cadence / 2 }]);
   assert.equal(fixChildPrecedenceHold(15005, now, cadence), undefined, "a head inside one cadence holds nothing");
   recordPrecedenceReading(now, [{ prNumber: 15006, sinceMs: now - 10 * cadence }], "cpu-pressure-not-review");
