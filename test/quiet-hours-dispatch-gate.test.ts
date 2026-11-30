@@ -104,6 +104,7 @@ test("W1-T2655: omitting quiet hours is byte-identical to a quiet-hours dep that
   assert.deepEqual(clear.summary, absent.summary);
   // W1-T4998: `daemon.tick_phases` carries real elapsed milliseconds, which differ run to run.
   // W1-T8235: `lane.idle_changed` stamps `at_ms` from the same wall clock.
+  // W1-T11139: and its `open_window` carries that clock's window start and charged milliseconds.
   // W1-T9072: so does `daemon.boot_first_dispatch`, from boot to its first selection and lane start.
   // #12826: `daemon.memory_pressure` now logs the first reading, and its bytes are this process's real
   // RSS and swap, which move between the two runs; its tier and decision fields are still compared.
@@ -116,7 +117,7 @@ test("W1-T2655: omitting quiet hours is byte-identical to a quiet-hours dep that
   const untimed = (lines: typeof clear.lines) =>
     lines.map((l) =>
       l.step === "daemon.tick_phases" ? { ...l, extra: { ...l.extra, ms_to_admission: 0, ms_in_cadences: 0 } }
-        : l.step === "lane.idle_changed" ? { ...l, extra: { ...l.extra, at_ms: 0 } }
+        : l.step === "lane.idle_changed" ? { ...l, extra: { ...l.extra, at_ms: 0, open_window: 0 } }
           : l.step === "daemon.boot_first_dispatch" ? { ...l, extra: { ...l.extra, boot_at: 0, first_selection_ms: 0, first_run_start_ms: 0 } }
             : l.step === "daemon.memory_pressure" ? { ...l, extra: { ...unmeasured(l.extra), baseline: unmeasured(l.extra.baseline) } }
               : l.step === "dispatch.selection_timing" ? { ...l, extra: { ...l.extra, total_ms: 0, probe_ms: Object.fromEntries(Object.keys(l.extra.probe_ms as object).map((k) => [k, 0])) } }
