@@ -57,6 +57,7 @@ interface Scenario {
   onStart?: (id: string) => Promise<void>;
   onSleep?: (elapsedMs: number) => void;
   onLog?: (step: string) => void;
+  onStarvation?: () => void;
 }
 
 async function dispatch(scenario: Scenario = {}) {
@@ -86,7 +87,7 @@ async function dispatch(scenario: Scenario = {}) {
     checkStop: () => sleeps >= (scenario.idleTicks ?? 5) ? "fixture stop" : undefined,
     sleep: async () => { sleeps++; elapsedMs += scenario.advanceMs ?? 500; scenario.onSleep?.(elapsedMs); },
     log: (step, fields = {}) => { rows.push({ step, fields }); scenario.onLog?.(step); },
-    onStarvation: () => { starvationCalls++; },
+    onStarvation: () => { starvationCalls++; scenario.onStarvation?.(); },
     runOne: async id => {
       starts.push({ id, elapsedMs });
       await scenario.onStart?.(id);
@@ -203,5 +204,35 @@ test("a short history uses the settled maximum and a lost ledger write cannot re
   assert.deepEqual(result.waits, [
     { outcome: "wait", bound_ms: 300, basis: "settled_max_fallback", samples: 1, elapsed_ms: 0 },
     { outcome: "expired", bound_ms: 300, basis: "settled_max_fallback", samples: 1, elapsed_ms: 500 },
+  ]);
+});
+
+test("a failed pending-source wake is recorded and the running sibling can finish", async () => {
+  let release!: () => void;
+  const sibling = new Promise<void>(resolve => { release = resolve; });
+  const result = await dispatch({
+    resume: [RESUME, OTHER_RESUME], laneCount: 2, max: 3, idleTicks: 1,
+    onStart: async id => { if (id === OTHER_RESUME) await sibling; },
+    onSleep: elapsed => {
+      if (elapsed !== 500) return;
+      release();
+      throw new Error("fixture wake failed");
+    },
+  });
+  assert.deepEqual(result.starts, [{ id: RESUME, elapsedMs: 0 }, { id: OTHER_RESUME, elapsedMs: 0 }]);
+  assert.deepEqual(result.rows.filter(row => row.step === "dispatch.lane_wake_failed").map(row => row.fields), [
+    { reason: "source_pending", error: "fixture wake failed" },
+  ]);
+});
+
+test("after a pending-source wait expires, a failed starvation notification leaves the daemon running", async () => {
+  const result = await dispatch({
+    max: 2, unmetDeps: true,
+    onStarvation: () => { throw new Error("fixture escalation failed"); },
+  });
+  assert.deepEqual(result.starts, [{ id: PUBLIC, elapsedMs: 1_500 }]);
+  assert.equal(result.starvationCalls, 1);
+  assert.deepEqual(result.rows.filter(row => row.step === "daemon.escalation.failed").map(row => row.fields), [
+    { task: "daemon", error: "fixture escalation failed" },
   ]);
 });
