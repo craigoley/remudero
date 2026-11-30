@@ -3193,6 +3193,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
 
   const repoDir = repo === localRepoName ? entrypointRepoRoot : join(config.root, "repos", repo);
+  // The daemon starts in the public checkout even when --repo selects a separate target checkout.
+  const taskIdAuthorityDir = entrypointRepoRoot;
   const publicTaskRepository = { owner, repo, checkoutDir: repoDir };
   const taskFileRepository = async (taskId: string, byId = plan.byId) => {
     const found = await findTaskInCatalogs(taskId, {
@@ -6375,12 +6377,12 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       reserveTaskId: (target, beforePush) => {
         const branch = landingIdentity({ family: "task-files", targetRepository: { owner: target.owner, repo: target.repo },
           sourceRepository: { owner, repo } }).branch;
-        return deps.planRepairReserveIdImpl ? deps.planRepairReserveIdImpl(repoDir, branch, beforePush)
-          : reservePlanRepairTaskIdAsync(repoDir, branch, undefined, log, beforePush);
+        return deps.planRepairReserveIdImpl ? deps.planRepairReserveIdImpl(taskIdAuthorityDir, branch, beforePush)
+          : reservePlanRepairTaskIdAsync(taskIdAuthorityDir, branch, undefined, log, beforePush);
       },
       // W1-T13944: the id is minted in the public repository, so its reservation ref is read there.
       reservationHeld: async (taskId, anchor) => {
-        const listed = await planRepairGitRunAsync(repoDir)(["ls-remote", "origin", taskIdReservationRef(taskId)]);
+        const listed = await planRepairGitRunAsync(taskIdAuthorityDir)(["ls-remote", "origin", taskIdReservationRef(taskId)]);
         // A failed listing says nothing about the ref: the split is refused and keeps the pending push for the next pass,
         // rather than reserve a second id beside one that may be held.
         if (listed.status !== 0) {
