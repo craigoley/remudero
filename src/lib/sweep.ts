@@ -127,6 +127,7 @@ import {
 } from "./pr-blocker.js";
 import { clockFromMillisFn, fixedClock, systemClock, type Clock } from "./clock.js";
 import { isWorkerProviderId, type Config, type WorkerProviderId, fixStrikeCap, overflowFallbackRefusal } from "./config.js";
+import { STICKY_REVIEWER_STEP, stickyReviewerExclusion } from "./review-sticky-provider.js";
 import { defaultGitCaptureAsync, gitPushEmptyCommit, gitPushRunBranchAsync, worktreePushExec, worktreePushExecAsync, runStepsSync, runStepsAsync, step, type Steps } from "./git-push.js";
 import { ghExec, ghJson, ghJsonAsync, ghLinesAsync, ghTextAsync, GhPaceWouldBlockError, paceGhEntryAsync, type GhJsonReadOptions } from "./github-transport.js";
 import { readReviewEvidenceRecord } from "./review-evidence-record.js";
@@ -31791,6 +31792,16 @@ async function runSweepPinned(
       const withheldLadder = reviewWithheldLadder(pr, ledgerLines);
       const excludedProviders = [...new Set([...(reviewerUnavailableProvidersForReadmission(pr, ledgerLines) ?? []),
         ...(withheldLadder?.rung === 2 ? withheldLadder.excludeProviders : [])])];
+      // W1-T15447: with no exclusion of its own, the review keeps the provider that judged this PR's newest judged head.
+      if (excludedProviders.length === 0) {
+        const sticky = stickyReviewerExclusion(pr, ledgerLines);
+        excludedProviders.push(...(sticky.excludeProviders ?? []));
+        const stickyLine = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: STICKY_REVIEWER_STEP, pr_number: pr.prNumber,
+          head_sha: pr.headSha, provider: sticky.provider ?? null, judged_head_sha: sticky.judgedHeadSha ?? null,
+          exclude_providers: sticky.excludeProviders ?? [], reason: sticky.reason };
+        log(STICKY_REVIEWER_STEP, stickyLine);
+        if (!deps.dryRun) appendLine(deps.ledgerPath, stickyLine);
+      }
       const dispatchPr: ReviewDispatchPr = excludedProviders.length ? { ...pr, excludeProviders: excludedProviders } : pr;
       // W1-T9047: discriminate-only is then decided by main's reach.
       const requested = reviewDispatchModeFor(pr, disposition);
