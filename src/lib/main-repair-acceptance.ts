@@ -284,9 +284,11 @@ export async function selectRevertProofs(
       const { proof } = criterion;
       if (seen.has(proof)) continue;
       seen.add(proof);
+      const parsed = parseWhitelistedProof(proof);
+      if (parsed === null) continue;
       const result = grade ? await grade(proof) : "unknown";
       if (result === "stale") stale.push(proof);
-      else if (result === "discriminates" || !grade || !parseWhitelistedProof(proof)?.fileState) criteria.push(criterion);
+      else if (result === "discriminates" || !grade || parsed.fileState === undefined) criteria.push(criterion);
     }
     if (criteria.length === 0) continue;
     if (group.kind === "reported-suites" && stale.length > 0) {

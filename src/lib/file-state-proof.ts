@@ -58,6 +58,7 @@ export function readRevertProofText(cwd: string, path: string): string | undefin
   try {
     return readFileStateText(cwd, path);
   } catch {
+    // Deliberate: an unreadable tracked file leaves this candidate unavailable. The selector can try other proofs.
     return undefined;
   }
 }
