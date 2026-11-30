@@ -162,6 +162,7 @@ import {
   type IncrementalUnionPass, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerRotationMemo, type LedgerRotationRecords, type LedgerUnionRecordRead,
 } from "./ledger-union.js";
 import { isMergedLedgerRow, PR_TERMINAL_STEP, prUrlKey } from "./ledger-carry.js";
+import { ledgerRowPrNumbers } from "./ledger-key-manifest.js";
 import { checkReaderAgreement, type ReaderAgreementOptions } from "./reader-agreement.js";
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
 import {
@@ -271,6 +272,7 @@ import {
 } from "./review.js";
 import { withTempDir } from "./tmp.js";
 import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
+import { ORPHANED_REVIEW_OWNER_SILENCE_MS, reviewOwnerOrphaned, type ReviewOwnerOrphanedOpts } from "./review.js";
 import type {
   ArmDecision,
   AutomergeHold,
@@ -9532,7 +9534,8 @@ export interface OpenPrView {
    *  dead, which keep {@link reviewPendingIsStale}'s timeout behaviour. Only the real gateway sets
    *  this, from the durable pending ledger row. */
   reviewPendingOwnerDead?: boolean;
-  reviewPendingOwnerGone?: "owner-pid-dead" | "refused-after-pending" | "promise-harvest-incomplete" | "inconclusive-load" | "sandbox-start-failed" | "start-failed";
+  reviewPendingOwnerGone?: "owner-pid-dead" | "refused-after-pending" | "promise-harvest-incomplete" | "inconclusive-load" |
+    "sandbox-start-failed" | "start-failed" | "owner-orphaned";
   reviewPendingOwnerGoneReason?: string;
   /** W1-T14035 — the `run_id` of the current head's `review.pending_posted` row the producer judged. Evidence only. */
   reviewPendingOwnerRunId?: string;
@@ -15235,6 +15238,10 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
           if (pr.reviewPendingOwnerGone === "promise-harvest-incomplete") {
             return `checks green, its promise harvest did not complete — re-running the review lane on #${pr.prNumber}`;
           }
+          if (pr.reviewPendingOwnerGone === "owner-orphaned") {
+            return `checks green, the pending review's run ${pr.reviewPendingOwnerGoneReason ?? "(unnamed)"} has no live process and ` +
+              `no ledger row for ${ORPHANED_REVIEW_OWNER_SILENCE_MS / 60_000}m — re-running the review lane on #${pr.prNumber}`;
+          }
           const withheldLadder = withheldLadderOf(pr);
           if (withheldLadder?.rung === 2) {
             return `checks green, remudero-review owner proven dead and ${withheldLadder.reason} —re-running the review lane on #${pr.prNumber}`;
@@ -19311,11 +19318,17 @@ function reviewOutcomeKeyForPr(pr: OpenPrView): string {
   return reviewOutcomeKey(taskId, pr.prUrl, pr.headSha, pr.reviewInputDigest);
 }
 
+/** A claim-lost refusal says nothing about the review outcome: another run owns the claim and this run published no
+ *  verdict. Keep it out of readers that select the latest outcome for a pending review. */
+function isReviewOutcomeLedgerRow(row: Record<string, unknown>): boolean {
+  return row.step === "review.posted" || row.step === "review.pending_posted" ||
+    (row.step === "review.post_refused" && row.reason !== "claim_lost");
+}
+
 function incompletePromiseHarvestFromLedger(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>): boolean {
   if (pr.reviewState !== "pending") return false;
   const row = lines.findLast(row => row.task_id === reviewOutcomeTaskIdFor(pr) && row.pr_url === pr.prUrl &&
-    row.head_sha === pr.headSha &&
-    (row.step === "review.posted" || row.step === "review.pending_posted" || row.step === "review.post_refused"));
+    row.head_sha === pr.headSha && isReviewOutcomeLedgerRow(row));
   if (row?.step !== "review.posted" || row.state !== "pending") return false;
   if (row.review_input_digest !== undefined && pr.reviewInputDigest !== undefined && row.review_input_digest !== pr.reviewInputDigest) return false;
   if (pr.reviewPendingSince && typeof row.ts === "string" && Date.parse(pr.reviewPendingSince) > Date.parse(row.ts)) return false;
@@ -19335,7 +19348,7 @@ export function reviewerUnavailableProvidersForReadmission(
   if (pr.reviewState !== "pending") return undefined;
   const taskId = reviewOutcomeTaskIdFor(pr);
   const pending = lines.findLast((row) => row.task_id === taskId && row.pr_url === pr.prUrl && row.head_sha === pr.headSha &&
-    (row.step === "review.posted" || row.step === "review.pending_posted" || row.step === "review.post_refused"));
+    isReviewOutcomeLedgerRow(row));
   if (pending?.step !== "review.posted" || pending.state !== "pending") return undefined;
   if (pending.review_input_digest !== undefined && pr.reviewInputDigest !== undefined &&
       pending.review_input_digest !== pr.reviewInputDigest) return undefined;
@@ -19447,7 +19460,7 @@ function inconclusiveLoadLoweredRow(
   if (pr.reviewState !== "pending") return false;
   const taskId = reviewOutcomeTaskIdFor(pr);
   const rows = lines.filter(row => row.task_id === taskId && row.pr_url === pr.prUrl && row.head_sha === pr.headSha &&
-    (row.step === "review.posted" || row.step === "review.pending_posted" || row.step === "review.post_refused"));
+    isReviewOutcomeLedgerRow(row));
   const row = rows.at(-1);
   if (row?.step !== "review.posted" || row.state !== "pending") return false;
   if (row.review_input_digest !== undefined && pr.reviewInputDigest !== undefined && row.review_input_digest !== pr.reviewInputDigest) return false;
@@ -19547,8 +19560,22 @@ function reviewStartFailures(pr: SweepPrView, lines: ReadonlyArray<Record<string
   return { ...(standing !== undefined && ownerFailed ? { standing } : {}), ...(held === undefined ? {} : { held }) };
 }
 
+/** W1-T15030 — a pending status whose named run is orphaned ({@link reviewOwnerOrphaned}: no live process and no ledger
+ *  row for 30 minutes) owns nothing, so the sweep re-admits the PR at that head. The run is the live status's own writer
+ *  where the view names it, else the judged claim's run. */
+export function orphanedOwnerRetryView<T extends Pick<SweepPrView, "reviewState" | "headSha" | "reviewPendingOwnerDead" |
+  "reviewPendingOwnerGone" | "reviewPendingOwnerGoneReason" | "reviewPendingStatusRunId" | "reviewPendingOwnerRunId">>(
+  pr: T, lines: ReadonlyArray<Record<string, unknown>>, opts: ReviewOwnerOrphanedOpts = {},
+): T {
+  if (pr.reviewState !== "pending" || pr.reviewPendingOwnerDead === true) return pr;
+  const run = pr.reviewPendingStatusRunId ?? pr.reviewPendingOwnerRunId;
+  if (run === undefined || !reviewOwnerOrphaned(run, pr.headSha, lines, opts)) return pr;
+  return { ...pr, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "owner-orphaned", reviewPendingOwnerGoneReason: run };
+}
+
 function promiseHarvestRetryView(
   view: SweepPrView, lines: ReadonlyArray<Record<string, unknown>>, sample: () => HostLoadSample = sampleHostLoad,
+  now: number = systemClock.now(),
 ): SweepPrView {
   // W1-T13380: the sweep runs each review in process, so this process's code sha is the next review's (as W1-T13193's producer).
   const started = reviewStartFailures(view, lines, runningReviewerCodeSha());
@@ -19568,7 +19595,7 @@ function promiseHarvestRetryView(
       (pr.reviewPendingStatusRunId === undefined || pr.reviewPendingStatusRunId === pr.reviewPendingOwnerRunId)
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "start-failed", reviewPendingOwnerGoneReason: started.standing }
     : pr.reviewPendingOwnerDead === true && pr.reviewPendingOwnerGone === undefined
-      ? { ...pr, reviewPendingOwnerGone: "owner-pid-dead" } : pr;
+      ? { ...pr, reviewPendingOwnerGone: "owner-pid-dead" } : orphanedOwnerRetryView(pr, lines, { now });
   // W1-T13945: a pending status with no live owner and a repeated withheld verdict at this input climbs the ladder.
   const ladder = result.reviewState === "pending" ? reviewWithheldLadder(result, lines) : undefined;
   return ladder === undefined ? result : { ...result, reviewWithheld: ladder };
@@ -19678,8 +19705,18 @@ export async function postReviewPastPacerGaps(
 
 const RETRYABLE_REVIEW_THROW_PREFIX = "post-review attempt threw — standing down rather than retrying this head unbounded:";
 
+/** W1-T15030: review refusals that say nothing about the input, so the next pass simply reviews it again. GitHub
+ *  refused the run's token twice (`token_unrenewable`), or another run took this run's claim over (`claim_lost`: the
+ *  taker owns the input, and the pending-owner rules decide when it is re-admitted, so a taker that dies is): no count,
+ *  no backoff and no strike cap, as for a review.post_failed. */
+export function isUncountedRetryableReviewRefusal(reason: unknown): boolean {
+  return reason === "token_unrenewable" || reason === "claim_lost";
+}
+
+/** The one classification every reader of a review refusal shares (the sweep's fold, tick-read-worker's
+ *  reviewPostRefusedFor): a thrown post-review attempt, or (W1-T15030) an uncounted retryable refusal, is retried. */
 export function isRetryableReviewThrow(reason: unknown): boolean {
-  return typeof reason === "string" && reason.startsWith(RETRYABLE_REVIEW_THROW_PREFIX);
+  return isUncountedRetryableReviewRefusal(reason) || (typeof reason === "string" && reason.startsWith(RETRYABLE_REVIEW_THROW_PREFIX));
 }
 
 export function isPostReviewDiffCeilingRefusal(reason: unknown): boolean {
@@ -20758,6 +20795,9 @@ function priorActionsFromLedger(
         } else if (isPostReviewDiffCeilingRefusal(line.reason)) {
           reviewDiffCeilingRefused.add(key);
           reviewRefused.add(key);
+        } else if (isUncountedRetryableReviewRefusal(line.reason)) {
+          // W1-T15030: retryable by the shared classifier, and uncounted: it enters no strike count, backoff or durable
+          // set, so the next pass re-reviews it, as a review.post_failed is.
         } else if (isRetryableReviewThrow(line.reason)) {
           const parsed = typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN;
           const existing = reviewRetryableThrows.get(key);
@@ -22547,7 +22587,7 @@ export function currentReviewSignal(): AbortSignal | undefined {
 /** W1-T10057: a read-only view of the existing wait registries, not another owner of work.
  * `settled` is an internal identity/settlement handle; ledger writers must omit it. */
 export interface RestartDrainInventoryEntry {
-  what: "review" | "detached" | "direct-merge";
+  what: "review" | "detached" | "direct-merge" | "inbox-draft";
   kind: string;
   task_id?: string;
   pr?: number;
@@ -22587,7 +22627,7 @@ export function restartDrainInventory(opts: { children?: boolean } = {}): Restar
   const owned = [...inFlightReviewRuns].map(([work, review]) => reviewRestartItem(work, review)).concat(
     [...detachedSweepActions].filter(([, action]) => isRestartInterruptible(action))
       .map(([work, action]) => detachedRestartItem(work, action)),
-    directMergeOperationsInFlight().map(directMergeRestartItem));
+    directMergeOperationsInFlight().map(directMergeRestartItem), inboxDraftRestartItems());
   if (opts.children !== true) return owned;
   return owned.concat([...childWork.values()].flatMap((work) => work.settled === undefined ? [] : [childRestartItem(work, work.settled)]));
 }
@@ -22614,15 +22654,35 @@ export function inFlightReviewCount(): number {
   return inFlightReviewRuns.size;
 }
 
-/** Inbox draft batches running in this process. The rung runs inside a background sweep pass, so a freshness restart
- *  read the daemon as idle and killed a batch's Architects mid-draft (2026-11-28 14:48Z, three proposals). */
-let inboxDraftBatches = 0;
+/** The draft rung outlives its sweep pass. Keep it in the restart inventory until its writes and cleanup settle. */
+const inboxDraftBatches = new Map<Promise<void>, number>();
 export function inboxDraftBatchesInFlight(): number {
-  return inboxDraftBatches;
+  return inboxDraftBatches.size;
 }
-export async function trackInboxDraftBatch<T>(work: () => Promise<T>): Promise<T> {
-  inboxDraftBatches++;
-  try { return await work(); } finally { inboxDraftBatches--; }
+export function trackInboxDraftBatch<T>(work: () => Promise<T>): Promise<T> {
+  const result = Promise.resolve().then(work).finally(() => { inboxDraftBatches.delete(settled); });
+  const settled = result.then(() => undefined, () => undefined);
+  inboxDraftBatches.set(settled, systemClock.now());
+  return result;
+}
+
+function inboxDraftRestartItems(): RestartDrainInventoryEntry[] {
+  return [...inboxDraftBatches].map(([settled, admitted_at_ms]) => ({
+    what: "inbox-draft", kind: "inbox-draft", phase: "draft", admitted_at_ms, settled,
+  }));
+}
+
+export async function drainInboxDraftBatches(boundMs: number, onWait: (item: RestartDrainInventoryEntry) => void): Promise<void> {
+  const running = inboxDraftRestartItems();
+  if (running.length === 0) return;
+  for (const batch of running) onWait(batch);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const bound = new Promise<void>((resolve) => { timer = setTimeout(resolve, Math.max(0, boundMs)); });
+  try {
+    await Promise.race([Promise.all(running.map((batch) => batch.settled)), bound]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** W1-T15116: this process's admitted full reviews still running, from every pass and surface (a light pass's
@@ -25344,7 +25404,7 @@ async function runSweepPinned(
   const progressWitness = (pr: OpenPrView): FixProgressWitness => ({ reviewInputDigest: pr.reviewInputDigest,
     contractRevision: pr.taskId === undefined || pr.taskId === "unfiled" || pr.taskId === `PR-${pr.prNumber}`
       ? null : readWitnessContractRevision(pr.taskId) });
-  openPrs = openPrs.map(pr => promiseHarvestRetryView(pr, ledgerLines, deps.sampleLoad));
+  openPrs = openPrs.map(pr => promiseHarvestRetryView(pr, ledgerLines, deps.sampleLoad, now));
   // W1-T9970: the running reviewer image, read at most once per pass and only when a blocked-fixable PR asks.
   let runningImage: { sha: string | undefined } | undefined;
   // W1-T9124: a body-only edit leaves the head-keyed status on the old verdict; queue one re-review of the new input.
@@ -27727,7 +27787,7 @@ async function runSweepPinned(
       ledgerLines, reviewOutcomeKeyForPr(pr));
     if (settledView !== undefined) pr = settledView.view;
     const hostGapRefusal = prior.reviewHostGapRefusals.get(reviewOutcomeKeyForPr(pr));
-    const dispositionView = promiseHarvestRetryView(completedRefusalRetryView(pr, prior), ledgerLines, deps.sampleLoad);
+    const dispositionView = promiseHarvestRetryView(completedRefusalRetryView(pr, prior), ledgerLines, deps.sampleLoad, now);
     pr = { ...pr, reviewPendingOwnerGone: dispositionView.reviewPendingOwnerGone,
       reviewPendingOwnerGoneReason: dispositionView.reviewPendingOwnerGoneReason };
     // W1-T5813: the SAME delivered set the post-review claim dedups on, so the two cannot disagree.
@@ -34761,7 +34821,9 @@ export interface QueueGovernorFlow {
 export interface QueueGovernorResult {
   measuredBound?: number;
   pressure?: FixHostPressure;
-  /** true ⇒ the dispatch path MUST defer — do not open a new PR this pass. */
+  /** Whether the host can accommodate a new implement worker. */
+  pressureHeld?: boolean;
+  /** true ⇒ ordinary dispatch defers. */
   deferred: boolean;
   /** The FLEET-OWNED open-PR count the decision was made against (design (i)) — an open PR the
    *  fleet did not author never inflates this field. */
@@ -34827,7 +34889,7 @@ export function checkQueueGovernor(
   const movable = flow.movableStuckOwnedCount;
   const common = {
     observedOpenCount: openPrCount, wipLimit: limit, observedForeignCount, trailingMergedCount, trailingOpenedCount,
-    baseWipLimit: policy.wipLimit, stuckOwnedCount, headroomFraction: flow.headroomFraction, measuredBound, pressure,
+    baseWipLimit: policy.wipLimit, stuckOwnedCount, headroomFraction: flow.headroomFraction, measuredBound, pressure, pressureHeld,
     ...(movable === undefined ? {} : { movableStuckOwnedCount: Math.min(stuckOwnedCount, Math.max(0, movable)) }),
   };
   if (!pressureHeld && openPrCount - stuckOwnedCount < limit) return { deferred: false, tier: "under_limit", ...common };
@@ -34883,6 +34945,12 @@ export function logQueueGovernorDeferral(
     run_id: runId,
     task_id: "GOVERNOR",
     step: "dispatch_deferred_wip",
+    ...queueGovernorDeferralFields(result),
+  });
+}
+
+export function queueGovernorDeferralFields(result: QueueGovernorResult): Record<string, unknown> {
+  return {
     observed_open_count: result.observedOpenCount,
     wip_limit: result.wipLimit,
     observed_foreign_count: result.observedForeignCount ?? 0,
@@ -34894,6 +34962,7 @@ export function logQueueGovernorDeferral(
     ...(result.movableStuckOwnedCount === undefined ? {} : { movable_stuck_owned_count: result.movableStuckOwnedCount }),
     headroom_fraction: result.headroomFraction ?? null,
     measured_bound: result.measuredBound,
+    pressure_held: result.pressureHeld,
     pressure_available_mib: result.pressure?.availableMib,
     pressure_floor_mib: result.pressure?.floorMib,
     pressure_reason: result.pressure?.reason,
@@ -34901,7 +34970,85 @@ export function logQueueGovernorDeferral(
     pressure_tier: result.pressure?.tier,
     pressure_host_available_mib: result.pressure?.hostAvailableMib,
     ...reclaimLedgerFields(result.pressure?.reclaim),
-  });
+  };
+}
+
+export const EXPEDITE_PAST_WIP = "dispatch.expedite_past_wip";
+export const EXPEDITE_PAST_WIP_SETTLED = "dispatch.expedite_past_wip_settled";
+
+/** Admission precedes the build's start row. Follow its run id, then its PR's terminal row. */
+export function expeditePastWipInFlight(lines: readonly string[]): boolean {
+  return expeditePastWipActive(lines) !== undefined;
+}
+
+/** W1-T15171: the admitted build still in flight, if any: its task, the run followed, and its PR once one opened. */
+export function expeditePastWipActive(lines: readonly string[]): { taskId: string; runId?: string; pr?: string } | undefined {
+  let active: { taskId: string; runId?: string; pr?: string } | undefined;
+  for (const raw of lines) {
+    if (!raw.includes(EXPEDITE_PAST_WIP) && (!active ||
+      !/run\.start|pr\.opened|pr\.terminal|verdict/.test(raw))) continue;
+    const row = JSON.parse(raw) as Record<string, unknown>;
+    if (row.step === EXPEDITE_PAST_WIP && typeof row.task_id === "string") {
+      active = { taskId: row.task_id };
+    } else if (active) {
+      if (row.step === EXPEDITE_PAST_WIP_SETTLED && row.task_id === active.taskId) {
+        if (typeof row.build_run_id === "string") active.runId = row.build_run_id;
+        active.pr = prUrlKey(row.pr_url) ?? active.pr;
+        if (row.merged === true || active.pr === undefined) active = undefined;
+      } else if (active.pr !== undefined && prUrlKey(row.pr_url) === active.pr &&
+        (isMergedLedgerRow(row) || (row.step === PR_TERMINAL_STEP && row.state === "closed"))) {
+        active = undefined;
+      } else if (row.task_id === active.taskId && typeof row.run_id === "string") {
+        // A later start of the same task, with no PR to track yet, means the followed run ended unrecorded (lost with
+        // its daemon): follow the new run, whose verdict or PR then settles the admission.
+        if (row.step === "run.start" && (active.runId === undefined || active.pr === undefined)) active.runId = row.run_id;
+        if (row.run_id !== active.runId) continue;
+        if (row.step === "pr.opened" || row.step === "verdict") active.pr = prUrlKey(row.pr_url) ?? active.pr;
+        if (row.step === "verdict" && (row.verdict === "merged" || active.pr === undefined)) active = undefined;
+      }
+    }
+  }
+  return active;
+}
+
+/**
+ * W1-T15171: the production history behind {@link expeditePastWipInFlight}, read from the ledger union so a restart
+ * and a rotation keep the count. Keyed reads only: the admission steps everywhere, then the newest admission's own
+ * task and PR rows from its time on. Each opens only the archives whose key manifest holds them, and streams the live
+ * file through the same filters, so no read holds the ledger. An unread archive throws; the caller holds the queue.
+ */
+export function expeditePastWipHistoryReader(ledgerPath: string): () => Promise<readonly string[]> {
+  const stateDir = dirname(ledgerPath);
+  const read = async (query: Parameters<typeof ledgerRowsFor>[1]): Promise<Array<Record<string, unknown>>> => {
+    const result = await ledgerRowsFor(stateDir, query, { refuseIncomplete: true });
+    if (!result.ok) throw new Error(`expedite history unreadable: ${result.unread.join(", ")}`);
+    return result.rows;
+  };
+  return async () => {
+    const receipts = await read({ steps: [EXPEDITE_PAST_WIP, EXPEDITE_PAST_WIP_SETTLED] });
+    const admission = receipts.findLast((row) => row.step === EXPEDITE_PAST_WIP && typeof row.task_id === "string");
+    if (admission === undefined) return [];
+    const since = typeof admission.ts === "string" ? admission.ts : undefined;
+    const runRows = await read({ steps: ["run.start", "pr.opened", "verdict"], taskIds: [admission.task_id as string], since });
+    const prs = new Set<number>();
+    for (const row of [...receipts, ...runRows]) for (const n of ledgerRowPrNumbers(row)) prs.add(n);
+    const prRows = prs.size === 0 ? [] : await read({ steps: [PR_TERMINAL_STEP, "verdict.merged", "verdict"], prNumbers: [...prs], since });
+    const ms = (row: Record<string, unknown>): number => {
+      const parsed = typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
+      return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+    };
+    const at = ms(admission);
+    // Time order across the three reads; on a tie, read order, so the admission precedes the build it admitted.
+    const seen = new Set<string>();
+    const timed: Array<{ line: string; ms: number; index: number }> = [];
+    for (const row of [...receipts, ...runRows, ...prRows]) {
+      const line = JSON.stringify(row);
+      if (ms(row) < at || seen.has(line)) continue;
+      seen.add(line);
+      timed.push({ line, ms: ms(row), index: timed.length });
+    }
+    return timed.sort((a, b) => (a.ms === b.ms ? a.index - b.index : a.ms < b.ms ? -1 : 1)).map((entry) => entry.line);
+  };
 }
 
 // ── W1-T148 — THE COST GOVERNOR (the $206/60-run spin-loop incident) ─────────────────────────
