@@ -202,10 +202,12 @@ test("W1-T12825 criterion 3: an ended or live namespace answer keeps priority an
       pidNamespaceProbe: () => ({ state, coverage: "pid-namespace-ended", reason: `namespace ${state}` }),
     });
     assert.equal(lease.outcome, outcome, state);
-    assert.equal(fixture.scans(), 0, `${state}: the start scan is not consulted`);
+    // W1-T15114: from the initial namespace a LIVE answer is no longer final; the start scan and a marker scan run,
+    // and without a complete marker scan the hold is still kept.
+    assert.equal(fixture.scans(), state === "ended" ? 0 : 1, `${state}: the start scan is consulted only past a live answer`);
     const reclaimed = stepRows(fixture, "test_slot.reclaimed_quiescent");
     if (state === "ended") assert.deepEqual(reclaimed.map(row => row.coverage), ["pid-namespace-ended"]);
-    else assertKept(fixture, state, /pid namespace probe: namespace live$/);
+    else assertKept(fixture, state, /pid namespace probe: namespace live; process start scan: no process started at proc:155563263; reservation marker scan: record boot id is not this kernel's$/);
   }
 
   for (const change of [{ heartbeatAt: new Date(NOW).toISOString() }, { ownerNonce: "replacement-owner", processStart: "proc:300" }]) {
