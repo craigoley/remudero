@@ -3195,6 +3195,11 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
 
   const repoDir = repo === localRepoName ? entrypointRepoRoot : join(config.root, "repos", repo);
+  // W1-T15157: task ids are one global sequence, minted and reserved in the public repository. The daemon starts in the
+  // public checkout even when --repo selects a separate target checkout (remudero-ops), so that checkout is the id
+  // authority: the reservation is minted from its plan, pushed to its origin, read back there and released there.
+  // On the public instance it is repoDir itself, so the reservation runs exactly as before.
+  const taskIdAuthority = { owner, repo: localRepoName, checkoutDir: entrypointRepoRoot } as const;
   const publicTaskRepository = { owner, repo, checkoutDir: repoDir };
   const taskFileRepository = async (taskId: string, byId = plan.byId) => {
     const found = await findTaskInCatalogs(taskId, {
@@ -3793,9 +3798,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       ...pr, ...(target.checkoutDir === repoDir ? {} : { codeRoot: repoDir, bodyProofRoot: "plan" as const }),
     }, { log }),
     ...(deps.planRepairGitImpl ? { git: (args: string[]) => planRepairGit("git", ["-C", target.checkoutDir, ...args]) } : {}),
-    // W1-T13169: task ids are reserved in the public repository, so a landing into the plan destination releases one there.
-    ...(target.checkoutDir === repoDir ? {} : {
-      reservationGitAsync: planRepairGitAsync(repoDir),
+    // W1-T13169: task ids are reserved in the public repository, so a landing into any other checkout releases one there.
+    // W1-T15157: that is the id authority's checkout, not repoDir: an ops instance's own landing reserved its id publicly.
+    ...(target.checkoutDir === taskIdAuthority.checkoutDir ? {} : {
+      reservationGitAsync: planRepairGitAsync(taskIdAuthority.checkoutDir),
     }),
     // W1-T14748: a landing held on an unread destination-gate log asks the operator once for that head.
     escalateGateFindingsUnread: gateFindingsUnreadEscalation({ issues, ledgerPath, runId }),
@@ -6376,13 +6382,13 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       // W1-T13944: `beforePush` records each reservation push in the split's claim before it is made.
       reserveTaskId: (target, beforePush) => {
         const branch = landingIdentity({ family: "task-files", targetRepository: { owner: target.owner, repo: target.repo },
-          sourceRepository: { owner, repo } }).branch;
-        return deps.planRepairReserveIdImpl ? deps.planRepairReserveIdImpl(repoDir, branch, beforePush)
-          : reservePlanRepairTaskIdAsync(repoDir, branch, undefined, log, beforePush);
+          sourceRepository: { owner: taskIdAuthority.owner, repo: taskIdAuthority.repo } }).branch;
+        return deps.planRepairReserveIdImpl ? deps.planRepairReserveIdImpl(taskIdAuthority.checkoutDir, branch, beforePush)
+          : reservePlanRepairTaskIdAsync(taskIdAuthority.checkoutDir, branch, undefined, log, beforePush);
       },
       // W1-T13944: the id is minted in the public repository, so its reservation ref is read there.
       reservationHeld: async (taskId, anchor) => {
-        const listed = await planRepairGitRunAsync(repoDir)(["ls-remote", "origin", taskIdReservationRef(taskId)]);
+        const listed = await planRepairGitRunAsync(taskIdAuthority.checkoutDir)(["ls-remote", "origin", taskIdReservationRef(taskId)]);
         // A failed listing says nothing about the ref: the split is refused and keeps the pending push for the next pass,
         // rather than reserve a second id beside one that may be held.
         if (listed.status !== 0) {
