@@ -5,11 +5,11 @@ import { test } from "node:test";
 import { setImmediate as drainMicrotasks } from "node:timers/promises";
 // The daemon and the live analytics cache import each other; the cache loads first (see ops-catalog-shadow-revision).
 import "#src/lib/live-analytics-snapshot-cache.js";
-import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
+import { runDaemon, starvationWaitBound, type DaemonDeps } from "#src/lib/daemon.js";
 import * as dispatchValue from "#src/lib/dispatch-value.js";
 import type { DispatchValueContext } from "#src/lib/dispatch-value.js";
 import {
-  DISPATCH_STARVED_STEP, STARVATION_AGE_MS, dispatchReadySince, indexStarvationLedger, observeDispatchStarvation,
+  DISPATCH_STARVED_STEP, dispatchReadySince, indexStarvationLedger, observeDispatchStarvation,
 } from "#src/lib/dispatch-starvation.js";
 import { runnableCandidates } from "#src/lib/drain.js";
 import type { Plan, Task } from "#src/lib/plan.js";
@@ -20,6 +20,10 @@ import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const NOW = Date.parse("2026-10-13T12:00:00Z");
+const PICK_WAIT = 2 * DAY;
+const BOUND = starvationWaitBound([PICK_WAIT])!;
+const PICK_ROW = JSON.stringify({ ts: new Date(NOW - HOUR).toISOString(), step: "dispatch.pick_scored", ready_wait_ms: PICK_WAIT });
+const BOUND_FIELDS = { bound_ms: BOUND.boundMs, basis: BOUND.basis, samples: BOUND.samples };
 
 function task(id: string, overrides: Partial<Task> = {}): Task {
   const value: Task = {
@@ -74,6 +78,7 @@ function harness(tasks: Task[], context: DispatchValueContext, lanes: number, ex
   const run = runDaemon(plan, {
     ...hostIndependentDaemonDeps(),
     now: () => new Date(NOW),
+    readLedgerLines: () => [PICK_ROW],
     refreshMerged: () => id => merged.has(id),
     log: (step, payload) => { rows.push({ step, extra: payload }); },
     buildDispatchValueContext: () => context,
@@ -104,7 +109,7 @@ const FOUR = () => [task("W1-T9001"), task("W1-T9002"), task("W1-T9003"), task("
 const TEN_DAYS_ON_FOURTH = { "W1-T9004": 10 * DAY };
 const ROW = {
   task: "W1-T9004", rank: 4, eligible_count: 4, ready_since: new Date(NOW - 10 * DAY).toISOString(),
-  waited_days: 10, priority: 2, outranked_by: ["W1-T9001", "W1-T9002", "W1-T9003"],
+  waited_days: 10, priority: 2, outranked_by: ["W1-T9001", "W1-T9002", "W1-T9003"], ...BOUND_FIELDS,
 };
 
 test("W1-T14490 criterion 1: a 10-day-old eligible task ranked fourth with three lanes writes one dispatch.starved row", async () => {
@@ -117,7 +122,7 @@ test("W1-T14490 criterion 1: a 10-day-old eligible task ranked fourth with three
   } finally { await h.finish(); }
 
   // A second pass the same day writes none: a new process reads today's row back from the ledger.
-  const ledger = [JSON.stringify({ ts: new Date(NOW - HOUR).toISOString(), step: DISPATCH_STARVED_STEP, ...ROW })];
+  const ledger = [PICK_ROW, JSON.stringify({ ts: new Date(NOW - HOUR).toISOString(), step: DISPATCH_STARVED_STEP, ...ROW })];
   const again = harness(tasks, contextFor(tasks, [4, 3, 2, 1], TEN_DAYS_ON_FOURTH), 3, { readLedgerLines: () => ledger });
   try {
     await again.ready;
@@ -153,28 +158,29 @@ test("W1-T14490 criterion 1: the lane refill names a task its own fresh frontier
     assert.deepEqual(h.started, ["W1-T9001", "W1-T9002", "W1-T9003", "W1-T9004"]);
     assert.deepEqual(h.starved(), [{
       task: "W1-T9005", rank: 2, eligible_count: 2, ready_since: new Date(NOW - 10 * DAY).toISOString(),
-      waited_days: 10, priority: 1, outranked_by: ["W1-T9004"],
+      waited_days: 10, priority: 1, outranked_by: ["W1-T9004"], ...BOUND_FIELDS, samples: 4,
     }]);
   } finally { await h.finish(); }
 });
 
 test("W1-T14490 criterion 1: the pure observer names rank, wait and what outranked it once per UTC day", () => {
   const eligible = [...FOUR(), task("W1-T9005"), task("W1-T9006"), task("W1-T9007", { priority: undefined })];
-  const readySinceById = new Map([["W1-T9004", NOW - 10 * DAY], ["W1-T9006", NOW - STARVATION_AGE_MS],
+  const readySinceById = new Map([["W1-T9004", NOW - 10 * DAY], ["W1-T9006", NOW - BOUND.boundMs],
     ["W1-T9007", NOW - 8.25 * DAY], ["W1-T9001", NOW - 30 * DAY]]);
   const picked = eligible.slice(0, 3);
-  const first = observeDispatchStarvation({ eligible, picked, readySinceById, nowMs: NOW, lastRowDayById: new Map() });
-  assert.deepEqual(first.map(r => r.task), ["W1-T9004", "W1-T9007"], "picked, undated and exactly-a-week tasks are not named");
+  const input = { eligible, picked, readySinceById, nowMs: NOW, bound: BOUND, lastRowDayById: new Map() };
+  const first = observeDispatchStarvation(input);
+  assert.deepEqual(first.map(r => r.task), ["W1-T9004", "W1-T9007"], "picked, undated and exactly-at-bound tasks are not named");
   assert.deepEqual(first[1], {
     task: "W1-T9007", rank: 7, eligible_count: 7, ready_since: new Date(NOW - 8.25 * DAY).toISOString(),
-    waited_days: 8.3, priority: null, outranked_by: ["W1-T9001", "W1-T9002", "W1-T9003", "W1-T9004", "W1-T9005"],
+    waited_days: 8.3, priority: null, outranked_by: ["W1-T9001", "W1-T9002", "W1-T9003", "W1-T9004", "W1-T9005"], ...BOUND_FIELDS,
   });
   const days = indexStarvationLedger(first.map(r => JSON.stringify({ ts: new Date(NOW).toISOString(), step: DISPATCH_STARVED_STEP, ...r })));
-  const later = observeDispatchStarvation({ eligible, picked, readySinceById, nowMs: NOW + HOUR, lastRowDayById: days.lastRowDayById });
+  const later = observeDispatchStarvation({ ...input, nowMs: NOW + HOUR, lastRowDayById: days.lastRowDayById });
   assert.deepEqual(later.map(r => r.task), ["W1-T9006"], "the same day names only the task that has just crossed the age");
-  const tomorrow = observeDispatchStarvation({ eligible, picked, readySinceById, nowMs: NOW + DAY, lastRowDayById: days.lastRowDayById });
-  assert.deepEqual(tomorrow.map(r => [r.task, r.waited_days]), [["W1-T9004", 11], ["W1-T9006", 8], ["W1-T9007", 9.3]]);
-  const doubled = observeDispatchStarvation({ eligible: [eligible[3], eligible[3]], picked: [], readySinceById, nowMs: NOW, lastRowDayById: new Map() });
+  const tomorrow = observeDispatchStarvation({ ...input, nowMs: NOW + DAY, lastRowDayById: days.lastRowDayById });
+  assert.deepEqual(tomorrow.map(r => [r.task, r.waited_days]), [["W1-T9004", 11], ["W1-T9006", 7], ["W1-T9007", 9.3]]);
+  const doubled = observeDispatchStarvation({ ...input, eligible: [eligible[3], eligible[3]], picked: [] });
   assert.equal(doubled.length, 1, "a task listed twice is named once");
 });
 

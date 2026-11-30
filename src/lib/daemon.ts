@@ -2,6 +2,7 @@ import { settledSpansByClass } from "./cost-anomaly.js";
 import { restartCycleLedgerRows, restartCycleRow } from "./restart-cycle.js";
 import { createHash } from "node:crypto";
 import { GH_CHECK_IDENTITY_UNREADABLE } from "./poll-read-retry.js";
+import { computeFlowAllocation, createFlowAllocationReader, readFlowAllocationMode, type FlowAllocationReading } from "./flow-allocation.js";
 import type { DaemonHandoff, HandoffAttempt } from "./daemon-handoff.js";
 import { join } from "node:path";
 import type { LedgerRecord } from "./retro.js";
@@ -127,6 +128,7 @@ import type { GhRateLimitBuckets } from "./daemon-health.js";
 import type { CostGovernorResult, LightPassScopeName, MemoryGovernorResult, QueueGovernorResult, SweepConflictGarden } from "./sweep.js";
 // Value imports are cycle-free: sweep.ts imports nothing from here (W1-T3691, W1-T2744).
 import {
+  DEFAULT_SWEEP_POLICY,
   drainInboxDraftBatches,
   detectStaleBody,
   trackStaleReviewerSkipRecurrence,
@@ -205,7 +207,7 @@ import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUni
 import { CONFLICT_GARDEN_ACT, CONFLICT_GARDEN_TIERS, CONFLICT_GARDEN_VERIFIED,
   conflictGardenGovernorVerdict, type ConflictGardenTier } from "./conflict-gardener-governor.js";
 import { conflictGardenPass } from "./garden-registry.js";
-import { queueDispatchRunStarts } from "./ledger.js";
+import { DISPATCH_PICK_SCORED_STEP, isDispatchPickWait, queueDispatchRunStarts } from "./ledger.js";
 import { reportRetirableWorktrees, type WorktreeRetireOptions } from "./worktree-retire.js";
 import { createGateObservationState, observeGate } from "./gate-observations.js";
 import { getHeapStatistics } from "node:v8";
@@ -382,6 +384,31 @@ export function learnedSweepBound(learner: SweepBoundLearner): LearnedSweepBound
   return { boundMs: Math.round(p * SWEEP_BOUND_HEADROOM), basis: "observed_passes", samples };
 }
 
+export function starvationWaitBound(waits: readonly number[]): LearnedSweepBound | undefined {
+  return waits.length === 0 ? undefined : learnedSweepBound({ fallbackMs: 0, settledMs: [...waits] });
+}
+
+/** Boot seed in ledger timestamp order, including zero waits from tasks picked as soon as they were ready. One pick
+ *  (ts, task, site, wait) counts once, so the live file and the rotation union may both be passed. */
+export function dispatchPickWaits(lines: readonly string[], window: number): number[] {
+  const waits: Array<{ at: number; ms: number }> = [];
+  const seen = new Set<string>();
+  for (const raw of lines) {
+    if (!raw.includes(DISPATCH_PICK_SCORED_STEP) || !raw.includes('"ready_wait_ms"')) continue;
+    let row: Record<string, unknown>;
+    try { row = JSON.parse(raw); } catch (error) { /* a torn row supplies no wait */ continue; }
+    if (row?.step !== DISPATCH_PICK_SCORED_STEP || typeof row.ts !== "string") continue;
+    const at = Date.parse(row.ts);
+    const ms = row.ready_wait_ms;
+    if (!Number.isFinite(at) || !isDispatchPickWait(ms)) continue;
+    const key = JSON.stringify([row.ts, row.task, row.site, ms]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    waits.push({ at, ms });
+  }
+  return waits.sort((a, b) => a.at - b.at).slice(-window).map(({ ms }) => ms);
+}
+
 /** Appends one settled duration, keeping the newest {@link SWEEP_BOUND_WINDOW}; a non-positive one measures nothing. */
 export function recordSettledSweep(learner: SweepBoundLearner, elapsedMs: number): void {
   if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) return;
@@ -515,6 +542,8 @@ export const RESTART_HISTORY_STEPS: readonly string[] = ["run.start", "verdict",
   "daemon.iteration", "verdict.merged",
   // W1-T15181: an adopted run child's spawn time and a shed signalled before the boot.
   "run_child.spawned", "run_child.abort",
+  // W1-T15198: rotation archives the picks' waits, so the starvation bound's boot seed reads them here.
+  DISPATCH_PICK_SCORED_STEP,
   // W1-T11139: rotation archives the idle checkpoints, so the boot recovers a killed process's charge from the union.
   "lane.idle_changed", "lane.idle_checkpoint", "lane.idle_summary"];
 export function readRestartHistoryLines(stateDir: string, nowMs = systemClock.now(),
@@ -2031,6 +2060,8 @@ export interface DaemonDeps {
   now?: () => Date;
   /** One ledger line per tick/task/terminal reason (reuses run-task's ledger). */
   log?: (step: string, extra?: Record<string, unknown>) => void;
+  /** Host-wide observation port. The live daemon reads the snapshot and reservation stores. */
+  readFlowAllocation?: (now: number) => FlowAllocationReading;
   /** The level-triggered PR-pipeline reconciler: the same entry point `rmd sweep` invokes, wired here so
    *  it runs once per poll iteration, re-deriving every open PR to a disposition and taking its gated
    *  action. Best-effort, and called alongside dispatch, never instead of it (W1-T77, ratifies P22).
@@ -2761,7 +2792,7 @@ function opsCatalogShadowRow(
 
 export function dispatchPickPayload(
   task: Task, site: "tick" | "lane-refill", eligible: readonly Task[], context: DispatchValueContext | undefined,
-  started: readonly Task[], occupied: readonly Task[], observed: ObservedScopeByTask,
+  started: readonly Task[], occupied: readonly Task[], observed: ObservedScopeByTask, readyWaitMs?: number,
 ): Record<string, unknown> {
   const startedIds = new Set(started.map(t => t.id));
   const runner = eligible.find(t => !startedIds.has(t.id));
@@ -2769,6 +2800,7 @@ export function dispatchPickPayload(
   return {
     task: task.id, site, rank: Math.max(1, eligible.findIndex(t => t.id === task.id) + 1),
     ...explainDispatchScore(task, context),
+    ...(readyWaitMs === undefined ? {} : { ready_wait_ms: readyWaitMs }),
     runner_up: runner ? { task: runner.id, ...explainDispatchScore(runner, context), reason: serialized ? "serialized" : "order" } : null,
   };
 }
@@ -5503,6 +5535,7 @@ export async function runDaemon(
   let previousStartExpedited: boolean;
   // W1-T14490: a ready task ranked below the lanes it would fill is named once per UTC day, after the pick is final.
   const starvationLedger = indexStarvationLedger(bootLedgerLines);
+  const pickWaits = dispatchPickWaits(bootLedgerLines, SWEEP_BOUND_WINDOW);
   const readySinceFor = (eligible: readonly Task[], context: DispatchValueContext | undefined, nowMs: number) =>
     dispatchReadySince(eligible, context, nowMs, starvationLedger.mergedAtById);
   const captureExpediteFrontier = (plan: Plan, opts: NextRunnableOpts, limit: number) => {
@@ -5519,10 +5552,22 @@ export async function runDaemon(
       onExpediteYielded: row => log(EXPEDITE_YIELDED_STEP, { ...row }),
     });
   };
-  const logDispatchStarvation = (eligible: readonly Task[], picked: readonly Task[], context: DispatchValueContext | undefined) => {
+  const logDispatchPicks = (site: "tick" | "lane-refill", eligible: readonly Task[], picked: readonly Task[],
+    occupied: readonly Task[], context: DispatchValueContext | undefined) => {
     const nowMs = daemonClock.now();
-    for (const row of observeDispatchStarvation({ eligible, picked, nowMs, lastRowDayById: starvationLedger.lastRowDayById,
-      readySinceById: readySinceFor(eligible, context, nowMs) })) {
+    const bound = starvationWaitBound(pickWaits);
+    const readySinceById = readySinceFor([...eligible, ...picked], context, nowMs);
+    for (const task of picked) {
+      const readySince = readySinceById.get(task.id);
+      const wait = readySince === undefined ? NaN : nowMs - readySince;
+      const readyWaitMs = isDispatchPickWait(wait) ? wait : undefined;
+      log(DISPATCH_PICK_SCORED_STEP, dispatchPickPayload(task, site, eligible, context, picked, occupied,
+        deps.observedByTask ?? NO_OBSERVED_SCOPE, readyWaitMs));
+      if (readyWaitMs !== undefined) pickWaits.push(readyWaitMs);
+    }
+    if (pickWaits.length > SWEEP_BOUND_WINDOW) pickWaits.splice(0, pickWaits.length - SWEEP_BOUND_WINDOW);
+    for (const row of observeDispatchStarvation({ eligible, picked, nowMs, bound, readySinceById,
+      lastRowDayById: starvationLedger.lastRowDayById })) {
       starvationLedger.lastRowDayById.set(row.task, utcDayOf(nowMs));
       log(DISPATCH_STARVED_STEP, { ...row });
     }
@@ -5625,6 +5670,8 @@ export async function runDaemon(
   // W1-T9632: the union holds the live file too, so ONE source seeds the learner and no live row counts twice.
   for (const ms of settledSweepDurations(sweepSeedSource === "ledger_union" ? restartHistoryLines : bootLedgerLines)) recordSettledSweep(sweepBound, ms);
   sweepBound.seededFrom = sweepSeedSource;
+  // W1-T15198: the union adds the rotated picks; dispatchPickWaits drops a row both reads hold.
+  if (restartHistoryLines !== bootLedgerLines) pickWaits.splice(0, pickWaits.length, ...dispatchPickWaits([...bootLedgerLines, ...restartHistoryLines], SWEEP_BOUND_WINDOW));
   const endedRunEvidence = endedRunBranchEvidence(bootLedgerLines);
   const restartSpan = endedRunBranchEvidence(restartHistoryLines).longestSettledRunMs;
   if (restartSpan !== undefined && (endedRunEvidence.longestSettledRunMs === undefined ||
@@ -5709,6 +5756,8 @@ export async function runDaemon(
   // The Clock port (W1-T2897): `deps.now` keeps its legacy `() => Date` shape (many tests inject
   // it directly), adapted here once for every reading this loop needs.
   const daemonClock: Clock = clockFromDateFn(deps.now);
+  const readFlowAllocation = deps.readFlowAllocation ?? (deps.fleetLane ? createFlowAllocationReader() : undefined);
+  const { mode: flowAllocationMode, policy_error: flowPolicyError } = readFlowAllocation ? readFlowAllocationMode() : {};
   // W1-T8883: the heap-ceiling shadow learns from live heap samples kept across boots (7 days) and ledgers the ceiling
   // it would propose, at start and hourly. REPORT ONLY: the ceiling in force is unchanged. Needs the state directory.
   const heapShadowStateDir = deps.fleetLane?.stateDir ?? deps.plainBackfill?.stateDir;
@@ -8346,6 +8395,24 @@ export async function runDaemon(
     // no row has within one poll interval; a throwing sampler rides it as mem_telemetry, never escapes it.
     log("daemon.tick", { poll_interval_ms: pollIntervalMs, ...tickMemorySample(deps, daemonClock.now(), pollIntervalMs, tickMemory),
       ...(conflictReceipts ? { conflict_garden_stopped: [...conflictGovernorState.stopped], conflict_garden_error: conflictGovernorState.error } : {}) });
+    if (readFlowAllocation) {
+      const now = daemonClock.now();
+      let observation: FlowAllocationReading;
+      try { observation = readFlowAllocation(now); }
+      catch (error) {
+        // An unavailable observation still gets a tick row, with the read failure attached.
+        observation = { snapshots: [], unreadable_snapshots: 0, snapshot_read_error: reportingFaultDetail(error) };
+      }
+      const { snapshots, ...reading } = observation;
+      const allocation = computeFlowAllocation({ snapshots, now, mode: flowAllocationMode,
+        hostWorkerBudget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget,
+        wipLimit: opts.wipLimit ?? DEFAULT_SWEEP_POLICY.wipLimit });
+      try {
+        deps.log?.("flow.allocation", { ...allocation, ...reading, ...(flowPolicyError ? { policy_error: flowPolicyError } : {}) });
+      } catch (error) {
+        void error; // A failed observation write cannot stop admissions or change idle and no-start accounting.
+      }
+    }
     const noStartPage = judgeNoStart();
     if (noStartPage) await noStartPage;
     deps.bootPhases?.firstTick(log);
@@ -10639,9 +10706,7 @@ export async function runDaemon(
         log("dispatch.lane_grow", { lane, target: refill.grow.target, in_flight: refill.grow.inFlight, task: task.id });
       } else if (isRefill) log("dispatch.lane_refilled", { lane, finished_task: refill!.finishedTaskId, next_task: task.id,
         ...(restartDecided ? { restart_decided: true } : {}) });
-      if (isRefill) log("dispatch.pick_scored", dispatchPickPayload(task, "lane-refill", refill!.eligible, refill!.context,
-        [task], [...inFlightTasks].filter(t => t !== task), deps.observedByTask ?? NO_OBSERVED_SCOPE));
-      if (isRefill) logDispatchStarvation(refill!.eligible, [task], refill!.context);
+      if (isRefill) logDispatchPicks("lane-refill", refill!.eligible, [task], [...inFlightTasks].filter(t => t !== task), refill!.context);
       log("daemon.iteration", { task: task.id, attempted: attempted.length, max: opts.max ?? null, expedited: previousStartExpedited,
         ...(resumableHandoffs.has(task.id) ? { resumes_handoff: resumableHandoffs.get(task.id)!.branch } : {}) });
       // The first wave is sampled once, by the tick (below): a refill is the lane change.
@@ -10730,9 +10795,7 @@ export async function runDaemon(
       let phase = "dispatch.concurrent_set";
       try {
         const tickStarted = admitted.filter(t => !occupiedChildren.has(t));
-        for (const task of tickStarted) log("dispatch.pick_scored", dispatchPickPayload(task, "tick", tickEligible,
-          tickContext, tickStarted, occupiedTasks, deps.observedByTask ?? NO_OBSERVED_SCOPE));
-        logDispatchStarvation(tickEligible, tickStarted, tickContext);
+        logDispatchPicks("tick", tickEligible, tickStarted, occupiedTasks, tickContext);
         if (dispatchSet.length > 1 && admitted.length > 0) {
           log("dispatch.concurrent_set", { tasks: admitted.map((t) => t.id), lane_count: laneCount });
         }
