@@ -153,19 +153,40 @@ test("W1-T15039: classifier-imported verdict parsing can emit the incident signa
 test("W1-T15039: metadata refusal blames the command that emitted it after a registry-only change", async (t) => {
   const reason = "head-task-metadata-unavailable";
   const repo = gitRepo({ scope: t });
+  const commandSource = (shadow: boolean, warn: boolean) => [
+    "export function review(input) {",
+    `  const shadow = ${shadow};`,
+    `  if (${warn ? "!input.metadata" : "!input.metadata && input.required"}) {`,
+    `    return { reason: "${reason}" };`,
+    "  }",
+    "  return { metadata: input.metadata, shadow };",
+    "}",
+  ].join("\n");
+  const classify = `export function classify(input) { if (input.missing) return { reason: "${reason}" }; return parseReviewerVerdicts(input.lines, input.count); }`;
+  const policySource = (multiplier: number) => [
+    fixtureImport("parseReviewerVerdicts", "review.js"),
+    fixtureImport("proofCount", "required-semantic-review.js"),
+    classify,
+    `export const shadowProofCount = () => proofCount() * ${multiplier};`,
+  ].join("\n");
   const healthy = commit(repo, "healthy reviewer (#120)", {
-    [classifier]: [
-      fixtureImport("parseReviewerVerdicts", "review.js"),
-      `export function classify(input) { if (input.missing) return { reason: "${reason}" }; return parseReviewerVerdicts(input.lines, input.count); }`,
-    ].join("\n"),
-    [command]: 'export function review(input) { return input.metadata; }\n',
+    [classifier]: policySource(1),
+    [command]: commandSource(false, false),
+    [emitter]: 'export const proofCount = () => 1;\n',
     [review]: reviewerLibrary(["core"]),
   });
   commit(repo, "add a review registry entry (#121)", {
     [review]: reviewerLibrary(["core", "console"]),
   });
-  const later = commit(repo, "refuse missing head task metadata (#122)", {
-    [command]: `export function review(input) { if (!input.metadata) return { reason: "${reason}" }; return input.metadata; }\n`,
+  commit(repo, "record shadow proof-discrimination evidence (#122)", {
+    [command]: commandSource(true, false),
+  });
+  commit(repo, "change the separate completion policy (#123)", {
+    [classifier]: policySource(2),
+    [emitter]: 'export const proofCount = () => 2;\n',
+  });
+  const later = commit(repo, "refuse missing head task metadata (#124)", {
+    [command]: commandSource(true, true),
   });
   const { incident, reverts } = await regress(repo, healthy, later, reason);
   assert.equal(incident.offending?.sha, later);

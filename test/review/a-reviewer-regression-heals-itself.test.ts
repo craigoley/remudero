@@ -853,7 +853,7 @@ test("W1-T10269: blame reads run-task.ts's review path and the modules it import
   const classifier = [
     importLine("helper", "helper.js"),
     `import { runReview } from ${JSON.stringify(["..", "run-task.js"].join("/"))};`,
-    'export function decision(outcome: string) { return `required-semantic-${outcome}`; }',
+    'export function decision(outcome: string) { if (helper()) return `required-semantic-${outcome}`; }',
   ].join("\n");
   const base = commitFile(repo, { "src/run-task.ts": runTask("1"), "src/lib/helper.ts": "export const helper = () => 1;\n",
     "src/lib/review-outcome-class.ts": classifier,

@@ -1154,13 +1154,61 @@ function emitsReviewSignature(source: string, signature: readonly string[], incl
   return false;
 }
 
+type ReviewSourceSpan = { start: number; end: number };
+
+/** Find the reason and its immediate guard. The review command is large enough that even
+ * another change in the same function can belong to a completely different review stage. */
+function reviewSignatureSpans(source: string, signature: readonly string[]): ReviewSourceSpan[] {
+  const lines = stripComments(source, { keepLines: true }).split("\n");
+  const indentation = (line: string) => line.length - line.trimStart().length;
+  const spans: ReviewSourceSpan[] = [];
+  for (const [index, line] of lines.entries()) {
+    if (!emitsReviewSignature(line, signature)) continue;
+    let start = index;
+    let end = index;
+    const indent = indentation(line);
+    for (let before = index - 1; before >= 0; before--) {
+      const previous = lines[before];
+      if (previous.trim() === "" || indentation(previous) >= indent) continue;
+      if (/^\s*if\s*\(/.test(previous)) {
+        start = before;
+        while (lines[end + 1]?.trim() && indentation(lines[end + 1]) > indentation(previous)) end++;
+      }
+      break;
+    }
+    spans.push({ start: start + 1, end: end + 1 });
+  }
+  return spans;
+}
+
+function changedReviewSpans(diff: string, before: ReviewSourceSpan[], after: ReviewSourceSpan[]): boolean {
+  const overlaps = (spans: ReviewSourceSpan[], start: number, count: number) =>
+    count > 0 && spans.some((span) => start <= span.end && start + count - 1 >= span.start);
+  for (const hunk of diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
+    if (overlaps(before, Number(hunk[1]), Number(hunk[2] ?? "1")) ||
+        overlaps(after, Number(hunk[3]), Number(hunk[4] ?? "1"))) return true;
+  }
+  return false;
+}
+
+function signatureImports(path: string, source: string, signature: readonly string[]): string[] {
+  const lines = source.split("\n");
+  const reasonCode = reviewSignatureSpans(source, signature)
+    .map(({ start, end }) => lines.slice(start - 1, end).join("\n")).join("\n");
+  const reasonWords = new Set(reasonCode.match(/[A-Za-z_$][\w$]*/g) ?? []);
+  return (topLevelUnits(source) ?? []).flatMap((unit) => unit.imports && unit.names?.some((name) => reasonWords.has(name))
+    ? relativeReviewModules(path, lines.slice(unit.start - 1, unit.end).join("\n"))
+    : []);
+}
+
 async function reviewSignaturePaths(git: GitText, sha: string, signature: readonly string[]) {
   // The installed policy also recognizes ledger reasons from trees that predate the classifier's extraction.
   const historical = await reviewerSourceAt(git, sha, REVIEW_OUTCOME_CLASSIFIER);
   const policy = historical ?? readOptional(fileURLToPath(import.meta.resolve(`#${REVIEW_OUTCOME_CLASSIFIER}`)));
   const paths = new Set<string>();
+  const emitters = new Set<string>();
   const reviewSymbols = new Set<string>();
-  if (policy === undefined) return { paths, reviewSymbols };
+  if (policy === undefined) return { paths, emitters, reviewSymbols };
   const sources = [[REVIEW_OUTCOME_CLASSIFIER, policy] as const, ...await Promise.all(
     relativeReviewModules(REVIEW_OUTCOME_CLASSIFIER, policy).map(async (path) => [path, await reviewerSourceAt(git, sha, path)] as const),
   )];
@@ -1169,8 +1217,9 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
     if (raw === undefined) continue;
     const source = stripComments(raw);
     if (!emitsReviewSignature(source, signature)) continue;
-    paths.add(path);
-    for (const imported of relativeReviewModules(path, source)) paths.add(imported);
+    (historical === undefined ? paths : emitters).add(path);
+    const imports = historical === undefined ? relativeReviewModules(path, source) : signatureImports(path, raw, signature);
+    for (const imported of imports) paths.add(imported);
     if (path === REVIEW_OUTCOME_CLASSIFIER) continue;
     importedEmitter = true;
     // The interpolated outcome reason is selected before the policy examines the verdicts.
@@ -1181,19 +1230,21 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
   }
   if (importedEmitter) {
     paths.add(REVIEW_OUTCOME_CLASSIFIER);
-    for (const imported of relativeReviewModules(REVIEW_OUTCOME_CLASSIFIER, policy)) paths.add(imported);
+    if (historical === undefined) {
+      for (const imported of relativeReviewModules(REVIEW_OUTCOME_CLASSIFIER, policy)) paths.add(imported);
+    }
   }
   if (signature.includes(DOWNGRADE_UNCLASSIFIED)) reviewSymbols.add("classifyDowngrade");
-  if (historical !== undefined && paths.has(REVIEW_OUTCOME_CLASSIFIER)) {
+  if (historical !== undefined && (paths.has(REVIEW_OUTCOME_CLASSIFIER) || emitters.has(REVIEW_OUTCOME_CLASSIFIER))) {
     // The classifier imports a large review library, but a registry edit there cannot change
     // setup admission or verdict parsing. Require evidence at the actual call or emitting site.
     paths.delete(REVIEW_HELPERS);
     const command = await reviewerSourceAt(git, sha, REVIEW_COMMAND);
-    if (command !== undefined && emitsReviewSignature(stripComments(command), signature)) paths.add(REVIEW_COMMAND);
+    if (command !== undefined && emitsReviewSignature(stripComments(command), signature)) emitters.add(REVIEW_COMMAND);
   } else {
     reviewSymbols.clear();
   }
-  return { paths, reviewSymbols };
+  return { paths, emitters, reviewSymbols };
 }
 
 async function reviewHelpersChanged(git: GitText, parent: string, sha: string, roots: ReadonlySet<string>): Promise<boolean> {
@@ -1214,12 +1265,7 @@ async function reviewHelpersChanged(git: GitText, parent: string, sha: string, r
     }
     return [...selected];
   }));
-  for (const hunk of diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
-    const [oldStart, oldCount, newStart, newCount] = [hunk[1], hunk[2] ?? "1", hunk[3], hunk[4] ?? "1"].map(Number);
-    if (spans[0].some(({ start, end }) => oldCount > 0 && oldStart <= end && oldStart + oldCount - 1 >= start) ||
-        spans[1].some(({ start, end }) => newCount > 0 && newStart <= end && newStart + newCount - 1 >= start)) return true;
-  }
-  return false;
+  return changedReviewSpans(diff, spans[0], spans[1]);
 }
 
 /** The first first-parent commit whose diff reaches an emitter of the regression's signature. */
@@ -1228,11 +1274,21 @@ export async function findOffendingMerge(
 ): Promise<OffendingMerge | undefined> {
   const commits = (await git(["rev-list", "--first-parent", "--reverse", `${healthySha}..${regressedSha}`])).split("\n").map((s) => s.trim()).filter(Boolean);
   if (commits.length === 0 || signature.length === 0) return undefined;
-  const { paths: reached, reviewSymbols } = await reviewSignaturePaths(git, regressedSha, signature);
+  const { paths: reached, emitters, reviewSymbols } = await reviewSignaturePaths(git, regressedSha, signature);
   for (const sha of commits) {
     const parent = `${sha}^1`;
     const paths = (await git(["diff", "--name-only", parent, sha])).split("\n").map((s) => s.trim()).filter(Boolean);
     const material = paths.filter((path) => path !== "src/run-task.ts" && reached.has(path));
+    for (const path of paths.filter((candidate) => emitters.has(candidate) && !reached.has(candidate))) {
+      const [diff, before, after] = await Promise.all([
+        git(["diff", "-U0", parent, sha, "--", path]),
+        reviewerSourceAt(git, parent, path),
+        reviewerSourceAt(git, sha, path),
+      ]);
+      if (changedReviewSpans(diff, reviewSignatureSpans(before ?? "", signature), reviewSignatureSpans(after ?? "", signature))) {
+        material.push(path);
+      }
+    }
     if (reviewSymbols.size > 0 && !reached.has(REVIEW_HELPERS) && paths.includes(REVIEW_HELPERS) &&
         await reviewHelpersChanged(git, parent, sha, reviewSymbols)) material.push(REVIEW_HELPERS);
     const reason = material.length > 0 ? `touches ${material.join(", ")}` : undefined;

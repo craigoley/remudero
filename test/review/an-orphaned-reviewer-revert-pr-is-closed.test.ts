@@ -146,11 +146,11 @@ test("W1-T15041 criterion 3: live and seeded revert opens both record the incide
   const git: GitText = async ([command, revision]) => {
     switch (command) {
       case "merge-base": return "";
-      case "show": return revision === `${regressedSha}:${classifierPath}`
+      case "show": return revision === `${regressedSha}:${classifierPath}` || revision === `${offendingSha}:${classifierPath}`
         ? `export const classifyReviewOutcome = () => ({ reason: "${reason}" });`
         : "";
       case "rev-list": return offendingSha;
-      case "diff": return classifierPath;
+      case "diff": return revision === "-U0" ? "@@ -0,0 +1 @@" : classifierPath;
       case "log": return "fix(review): example (#42)";
       default: throw new Error(`unexpected git read ${command}`);
     }
