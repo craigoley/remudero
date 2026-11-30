@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { FLOW_SNAPSHOT_SUBDIR, type FlowSnapshot } from "#src/lib/flow-snapshot.js";
 import { initialReviewCapacityState, selectAdaptiveReviewWidth, selectRuntimeReviewWidth } from "#src/lib/review-capacity.js";
 import { createSweepFixAdmissionController, DEFAULT_SWEEP_POLICY, runSweep, runSweepLightPass, withFullSweepRepairAdmission,
-  type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
+  observeReviewProviderReading, resetReviewProviderBound, reviewProviderBound, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 const NOW = 1_800_000_000_000;
@@ -27,6 +27,7 @@ function fixture(t: TestContext) {
   const policyPath = join(dir, "policy.yaml");
   const snapshotDir = join(dir, FLOW_SNAPSHOT_SUBDIR);
   mkdirSync(snapshotDir);
+  let historyRows: Array<Record<string, unknown>> = [];
   function publish(at: number) {
     for (const [instance, build, review, fix] of [["core", 2, 18, 1], ["peer", 6, 0, 0]] as const) {
       const snapshot: FlowSnapshot = {
@@ -58,7 +59,7 @@ function fixture(t: TestContext) {
       flowAllocationPolicyPath: policyPath,
       flowSnapshot: { location: () => ({ dir, scope: "local" }), instance: () => ({ name, hostUnique: true }), write: () => {} },
       reviewDemand: { location: () => ({ dir, scope: "local" }), instance: () => ({ name, hostUnique: true }) },
-      readLedger: () => [], appendLine: () => {}, log: (step, fields) => { rows.push({ step, ...fields }); },
+      readLedger: () => historyRows, appendLine: () => {}, log: (step, fields) => { rows.push({ step, ...fields }); },
       arm: () => {}, close: () => {}, escalate: () => {}, dispatchFix: () => {},
       postReview: head => { started.push(head.prNumber); },
       readActiveWorkerCount: () => 1, readFixPressure: pressure,
@@ -82,7 +83,12 @@ function fixture(t: TestContext) {
       writeFileSync(join(dir, `${id}.json`), JSON.stringify({ schema: 1, id, instance: "core", workerClass: "implement" }));
     }
   }
-  return { publish, mode, sweep, pressure, reserveSecondBuild };
+  function seedPublishedCadence(first: number, second: number) {
+    historyRows = ["core", "peer"].flatMap(instance => [first, second].map(at => ({
+      step: "flow.snapshot", instance, publishedAt: iso(at),
+    })));
+  }
+  return { publish, mode, sweep, pressure, reserveSecondBuild, seedPublishedCadence };
 }
 
 // W1-T15012 criterion 1 in test/review/review-width-and-fix-admission-take-their-flow-allocation-shares-when-enforced.test.ts
@@ -174,6 +180,18 @@ test("W1-T15012 criterion 1: an enforced allocation gives reviews five lanes dur
   secondHandoff.release?.();
 });
 
+test("W1-T15012 criterion 1: a one-shot sweep uses a fresh persisted allocation without warming an in-process reader", async t => {
+  const { mode, publish, sweep, seedPublishedCadence } = fixture(t);
+  mode("enforce");
+  seedPublishedCadence(NOW - 2 * MINUTE, NOW - MINUTE);
+  publish(NOW);
+  const reading = await sweep(NOW);
+  assert.equal(reading.review, 5, "durable cadence makes the latest fresh snapshot usable on the first sweep");
+  assert.ok(reading.started >= 5);
+  assert.equal(reading.fix, 1);
+});
+
+// W1-T15012 criterion 2 in test/review/review-width-and-fix-admission-take-their-flow-allocation-shares-when-enforced.test.ts
 test("W1-T15012 criterion 2: the host budget holds across instances, including zero shares, with legacy fallback", async t => {
   const { mode, publish, sweep, reserveSecondBuild } = fixture(t);
   mode("enforce");
@@ -214,4 +232,11 @@ test("enforced review width still sheds for memory reserve and a fresh provider 
   }, bounds, 5);
   assert.equal(provider.decision.effectiveWidth, 4);
   assert.equal(provider.decision.reason, "provider-refused");
+
+  resetReviewProviderBound();
+  observeReviewProviderReading({ fresh: true, readable: false, refused: true },
+    Math.min(provider.decision.effectiveWidth, policy.reviewLanes));
+  assert.equal(reviewProviderBound(provider.decision.effectiveWidth), 1,
+    "a refusal learned under a larger flow share retains main's bound after the share expires");
+  resetReviewProviderBound();
 });

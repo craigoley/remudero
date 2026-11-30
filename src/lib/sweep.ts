@@ -3885,7 +3885,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         // W1-T11149: the provider bound learns from this pass's ledger and from the sample's own provider reading.
         observeReviewPhases: (provider, width) => {
           seedReviewProviderBound(ledgerLines);
-          observeReviewProviderReading(provider, width);
+          // A flow share can widen the CPU lane, but a refusal's learned provider bound must
+          // remain compatible with the legacy width after that allocation expires.
+          observeReviewProviderReading(provider, Math.min(width, policy.reviewLanes));
           return reviewPhaseSplit(width);
         },
       }),
@@ -23906,7 +23908,8 @@ function sweepFixAdmissionReaders(
 const sweepFlowReaders = new Map<string, { read: ReturnType<typeof createFlowAllocationReader>; lastReadAt: number }>();
 let sweepFlowMode: ReturnType<typeof readFlowAllocationMode>["mode"] | undefined;
 
-function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number) {
+function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number,
+  ledgerLines: ReadonlyArray<Readonly<Record<string, unknown>>> = []) {
   const mode = deps.flowAllocationPolicyPath === undefined ? (sweepFlowMode ??= readFlowAllocationMode().mode)
     : readFlowAllocationMode(deps.flowAllocationPolicyPath).mode;
   if (mode !== "enforce") return undefined;
@@ -23923,8 +23926,32 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number) 
   reader.lastReadAt = now;
   const root = snapshot?.root ?? dirname(dirname(deps.ledgerPath));
   const instance = (snapshot?.instance ?? defaultInstance)(root).name;
+  const reading = reader.read(now);
+  // A one-shot sweep starts a new in-process reader, while the durable snapshot file contains only
+  // the latest publication. Recover the measured cadence from this instance's flow.snapshot rows
+  // so a fresh persisted snapshot does not need two more daemon passes before it can be used.
+  const cadenceByInstance = new Map<string, number>();
+  const published = new Map<string, number[]>();
+  for (const line of ledgerLines) {
+    if (line.step !== "flow.snapshot" || typeof line.instance !== "string" || typeof line.publishedAt !== "string") continue;
+    const publishedAt = Date.parse(line.publishedAt);
+    if (!Number.isFinite(publishedAt) || publishedAt > now) continue;
+    const times = published.get(line.instance) ?? [];
+    times.push(publishedAt);
+    published.set(line.instance, times);
+  }
+  for (const [name, times] of published) {
+    const unique = [...new Set(times)].sort((a, b) => a - b);
+    if (unique.length < 2) continue;
+    const interval = unique.at(-1)! - unique.at(-2)!;
+    if (interval > 0) cadenceByInstance.set(name, interval);
+  }
+  const snapshots = reading.snapshots.map((observed) => ({
+    ...observed,
+    passIntervalMs: observed.passIntervalMs ?? cadenceByInstance.get(observed.snapshot.instance),
+  }));
   const { instances } = computeFlowAllocation({
-    snapshots: reader.read(now).snapshots, now, mode, hostWorkerBudget: policy.reviewCapacity.hostWorkerBudget, wipLimit: policy.wipLimit,
+    snapshots, now, mode, hostWorkerBudget: policy.reviewCapacity.hostWorkerBudget, wipLimit: policy.wipLimit,
   });
   const allocation = instances.find((row) => row.instance === instance);
   if (allocation === undefined) return undefined;
@@ -26156,7 +26183,7 @@ async function runSweepPinned(
     : undefined;
   const fullReviewQueueDepth = fullReviewCandidates?.length;
   if (fullReviewQueueDepth !== undefined) noteIdleReviewDemand(fullReviewQueueDepth, openPrs.length, now);
-  const flowShares = deps.repairAdmissionSurface === "light" ? undefined : readSweepFlowShares(deps, policy);
+  const flowShares = deps.repairAdmissionSurface === "light" ? undefined : readSweepFlowShares(deps, policy, undefined, ledgerLines);
   const fullReviewLanes = fullReviewQueueDepth === undefined
     ? undefined
     : effectiveReviewWidth(deps, policy, fullReviewQueueDepth, now, ledgerLines, fullRepairActiveWorkers, memoryPass, flowShares?.review);
@@ -33754,7 +33781,7 @@ async function runSweepLightPassCore(
     openPrs.filter((pr) => lightPassReservedHeads.has(lightPassHeadKey(pr))).map(lightPassHeadKey),
   );
   const activeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
-  const flowShares = readSweepFlowShares(deps, policy);
+  const flowShares = readSweepFlowShares(deps, policy, undefined, selectionLedgerLines);
   const policySemanticBound = effectiveReviewWidth(deps, policy, queueDepth, now, selectionLedgerLines, activeWorkers, memoryPass,
     flowShares?.review);
   const { bound: semanticBound, inFlight: reviewsInFlight } = reviewAdmissionBound(policySemanticBound, flowShares !== undefined);
@@ -34240,7 +34267,7 @@ async function runSweepLightPassCore(
     // Read the queue only when a lane is actually free, so a refill that admits nothing reads nothing.
     const freeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
     const freeAt = deps.now ? deps.now() : systemClock.now();
-    const freeShare = readSweepFlowShares(deps, policy, freeAt)?.review;
+    const freeShare = readSweepFlowShares(deps, policy, freeAt, selectionLedgerLines)?.review;
     const freeWidth = effectiveReviewWidth(deps, policy, Math.max(1, refillTail.length), freeAt,
       selectionLedgerLines, freeWorkers, memoryPass, freeShare);
     const free = reviewAdmissionBound(freeWidth, freeShare !== undefined);
@@ -34250,7 +34277,7 @@ async function runSweepLightPassCore(
     if (refillTail.length === 0) return false;
     const nowMs = deps.now ? deps.now() : systemClock.now();
     const activeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
-    const refillShare = readSweepFlowShares(deps, policy, nowMs)?.review;
+    const refillShare = readSweepFlowShares(deps, policy, nowMs, selectionLedgerLines)?.review;
     const width = effectiveReviewWidth(deps, policy, refillTail.length, nowMs, selectionLedgerLines, activeWorkers, memoryPass, refillShare);
     const { bound, inFlight } = reviewAdmissionBound(width, refillShare !== undefined);
     if (bound === 0) return holdAtBoundZero(width, inFlight, activeWorkers);
