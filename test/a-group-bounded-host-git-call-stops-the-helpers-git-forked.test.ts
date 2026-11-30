@@ -63,7 +63,7 @@ test("W1-T15200: a processGroup call returns git's stdout, fails as execFile doe
   );
 });
 
-test("W1-T15200: a processGroup call stopped at its bound stops the helper git forked, which held the pipes", { timeout: 60_000 }, async (t) => {
+test("W1-T15200: a processGroup call stopped at its bound stops the helper git forked, which held the pipes", { timeout: 30_000 }, async (t) => {
   const repo = gitRepo({ scope: t });
   const bin = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}group-git-`));
   const pidFile = join(bin, "pids");
@@ -81,7 +81,6 @@ test("W1-T15200: a processGroup call stopped at its bound stops the helper git f
     "exit 0",
   ].join("\n") + "\n", { mode: 0o755 });
 
-  const started = performance.now();
   const stopped = await hostWorktreeGitAsync(repo.dir, ["fetch", "--quiet", "origin"], {
     processGroup: true, timeout: 300, killSignal: "SIGKILL",
     env: { PATH: [bin, process.env.PATH].join(delimiter), RMD_GROUP_GIT_NODE: process.execPath, RMD_GROUP_GIT_PIDS: pidFile },
@@ -90,7 +89,6 @@ test("W1-T15200: a processGroup call stopped at its bound stops the helper git f
   assert.ok(stopped instanceof LoopBoundedChildTimeout, `the call rejects at its bound: ${String(stopped)}`);
   assert.equal(stopped.budgetMs, 300);
   assert.equal(stopped.signal, "SIGKILL");
-  assert.ok(performance.now() - started < 30_000, "the call settled at its bound, not when the helper chose to exit");
   const [gitPid, helperPid] = pids();
   assert.ok(gitPid !== undefined && helperPid !== undefined, "the stand-in recorded itself and the helper it forked");
   assert.equal(await stops(gitPid), true, "git was stopped");
