@@ -171,21 +171,24 @@ test("W1-T9047: a base-merge head with pending CI is reviewed by reuse, not a fu
   );
 });
 
+// W1-T15392 (operator ruling 2026-11-30) supersedes this title's "forces a full review": with the own diff unchanged, a
+// reached judged path keeps the verdict and re-runs every proof (discriminate-only). The title stays, since W1-T9047's
+// merged record cites it; what this test still pins is that the reach is read, counted and ledgered.
 test("W1-T9047: a main change inside the PR's proof import closure forces a full review", async () => {
-  // (a) Main changed a module the proof test imports (not a PR file): full review.
+  // (a) Main changed a module the proof test imports (not a PR file): counted, and the proofs re-run.
   const closureHit = sweepDeps(async () => reach(["src/lib/helper.ts", "docs/unrelated.md"]));
   await runSweep([refreshedPr()], closureHit);
-  assert.deepEqual(closureHit.modes, ["full-review"]);
+  assert.deepEqual(closureHit.modes, ["discriminate-only"]);
   const [row] = reachRows(closureHit.ledgerPath);
-  assert.equal(row?.effective_review_mode, "full-review");
+  assert.equal(row?.effective_review_mode, "discriminate-only");
   assert.deepEqual(row?.counted_paths, ["src/lib/helper.ts"]);
   assert.match(String(row?.reason), /main changed 1 path\(s\) the review judged \(src\/lib\/helper\.ts\)/);
 
-  // (b) Main changed one of the PR's own files: full review, on the GREEN discrimination row too,
-  // which at origin/main ran discrimination alone without asking.
+  // (b) Main changed one of the PR's own files: on the GREEN discrimination row too, the reach is read and the
+  // proofs re-run; it never upgrades to plain reuse.
   const fileHit = sweepDeps(async () => reach(["src/lib/feature.ts"]));
   await runSweep([refreshedPr({ checksState: "green" })], fileHit);
-  assert.deepEqual(fileHit.modes, ["full-review"]);
+  assert.deepEqual(fileHit.modes, ["discriminate-only"]);
 
   // (c) A proof target path the PR does not change (a `grep:` target) also counts.
   assert.deepEqual(
@@ -235,7 +238,7 @@ test("W1-T9047: a main change inside the PR's proof import closure forces a full
   });
   const viaReader = sweepDeps(read);
   await runSweep([refreshedPr()], viaReader);
-  assert.deepEqual(viaReader.modes, ["full-review"], "the real reader finds the closure hit");
+  assert.deepEqual(viaReader.modes, ["discriminate-only"], "the real reader finds the closure hit, so the proofs re-run");
   assert.deepEqual(closureAsks, [{ files: ["test/feature.test.ts"], mainSha: CURRENT_BASE }]);
   const built = await read(refreshedPr(), REVIEWED_BASE, CURRENT_BASE);
   assert.deepEqual(built?.proofTargetPaths, ["src/lib/target.ts"]);

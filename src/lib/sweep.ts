@@ -14323,8 +14323,11 @@ export function mainDeltaReachingReview(reach: ReviewReuseReach): { counted: str
   return { counted, complete };
 }
 
-/** W1-T9047 — operator ruling 2026-10-13: any overlap forces a full review; none, with complete
- *  evidence, reuses the verdict; unread or incomplete keeps `discriminate-only`. */
+/** W1-T9047 — none, with complete evidence, reuses the verdict; unread or incomplete keeps `discriminate-only`.
+ *  W1-T15392 — operator ruling 2026-11-30 (the stuck-PR plan's WP5 card, superseding 2026-10-13's "any overlap forces a
+ *  full review"): a clean merge of main that leaves the PR's own diff unchanged keeps the passed semantic verdict, and
+ *  every proof and CI still re-run on the new head. So a reached judged path keeps `discriminate-only`. An own diff or
+ *  contract change never reaches here: {@link reviewReuseVerdict} already made it a full review. */
 export function reviewModeAfterReach(
   mode: ReviewDispatchMode,
   reach: { counted: string[]; complete: boolean } | undefined,
@@ -14333,8 +14336,9 @@ export function reviewModeAfterReach(
   if (reach === undefined) return { mode, reason: "main's delta since the reviewed merge base is unread" };
   if (reach.counted.length > 0) {
     return {
-      mode: { kind: "full-review" },
-      reason: `main changed ${reach.counted.length} path(s) the review judged (${reach.counted.slice(0, 5).join(", ")}) — a full review`,
+      mode,
+      reason: `main changed ${reach.counted.length} path(s) the review judged (${reach.counted.slice(0, 5).join(", ")}) — ` +
+        "the own diff is unchanged, so the verdict is kept and every proof re-runs (W1-T15392)",
     };
   }
   if (!reach.complete) {
