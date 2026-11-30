@@ -18287,6 +18287,8 @@ export function fleetWithheldStageMs(rows: ReadonlyArray<Record<string, unknown>
       /^not admitted this pass: semantic post-review admission bound \d+(?:, in-flight \d+)?(?:; admitted #\d+(?:, #\d+)* ahead)?(?:; queued behind reviews that need no person: .+)?$/.test(row.stand_down_reason) ||
       /^not admitted this pass: at most \d+ plan-filing post-review admissions (?:per light pass|available across light passes)$/.test(row.stand_down_reason) ||
       /^not admitted this pass: plan-lane bound \d+, in-flight \d+$/.test(row.stand_down_reason) ||
+      /^flow allocation fix share \d+ exhausted — repair remains queued$/.test(row.stand_down_reason) ||
+      /^not admitted this pass: flow allocation review slots available \d+$/.test(row.stand_down_reason) ||
       row.stand_down_reason === "not admitted this pass: restart latched, and the review would outlast its drain" ||
       row.stand_down_reason === "overtaken by a repair queued before it — this review keeps its place in the queue, re-derived next pass" ||
       row.stand_down_reason === "review lanes taken by repairs queued before their reviews — re-derived next pass"
@@ -32211,7 +32213,9 @@ async function runSweepPinned(
   const countReviewSlots = fullSurface || flowShares !== undefined;
   const expediteShare = reviewExpediteShare(reviewLanes);
   let passReviewsInFlight = 0;
-  let widthStopReason: string | undefined;
+  let widthStopReason = flowShares?.review === 0
+    ? "not admitted this pass: flow allocation review slots available 0"
+    : undefined;
   const workerCount = Math.min(reviewLanes, codeLane.jobs.length);
   // W1-T11340: the review runs inside this lane's view of its PR, so its archive scans stay within the PR's lifetime.
   const startReview = (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void): Promise<void> => trackInFlightReview(

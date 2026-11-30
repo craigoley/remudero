@@ -5,7 +5,7 @@ import { test, type TestContext } from "node:test";
 
 import { FLOW_SNAPSHOT_SUBDIR, type FlowSnapshot } from "#src/lib/flow-snapshot.js";
 import { initialReviewCapacityState, selectAdaptiveReviewWidth, selectRuntimeReviewWidth } from "#src/lib/review-capacity.js";
-import { createSweepFixAdmissionController, DEFAULT_SWEEP_POLICY, runSweep, runSweepLightPass, withFullSweepRepairAdmission,
+import { createSweepFixAdmissionController, DEFAULT_SWEEP_POLICY, fleetWithheldStageMs, runSweep, runSweepLightPass, withFullSweepRepairAdmission,
   type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
@@ -48,17 +48,23 @@ function fixture(t: TestContext) {
   }
   const pressure = () => ({ availableMib: 100_000, floorMib: 0 });
   let pass = 0;
-  async function sweep(at: number, name = "core", surface: "light" | "full" = "light") {
+  let dispositions: Array<Record<string, unknown>> = [];
+  async function sweep(at: number, name = "core", surface: "light" | "full" = "light", suppliedBoard?: OpenPrView[]) {
     const root = join(dir, String(++pass));
     const rows: Array<Record<string, unknown>> = [];
     const started: number[] = [];
-    const board = Array.from({ length: 6 }, (_, i) => pr(pass * 100 + i));
+    const board = suppliedBoard ?? Array.from({ length: 6 }, (_, i) => pr(pass * 100 + i));
+    dispositions = [];
     const deps: SweepDeps = {
       ledgerPath: join(root, "state", "ledger.ndjson"), runId: "FLOW-SWEEP", now: () => at,
       flowAllocationPolicyPath: policyPath,
       flowSnapshot: { location: () => ({ dir, scope: "local" }), instance: () => ({ name, hostUnique: true }), write: () => {} },
       reviewDemand: { location: () => ({ dir, scope: "local" }), instance: () => ({ name, hostUnique: true }) },
-      readLedger: () => [], appendLine: () => {}, log: (step, fields) => { rows.push({ step, ...fields }); },
+      readLedger: () => [],
+      appendLine: (_path, row) => {
+        if (row.step === "sweep.disposed") dispositions.push({ ...row, ts: iso(at) });
+      },
+      log: (step, fields) => { rows.push({ step, ...fields }); },
       arm: () => {}, close: () => {}, escalate: () => {}, dispatchFix: () => {},
       postReview: head => { started.push(head.prNumber); },
       readActiveWorkerCount: () => 1, readFixPressure: pressure,
@@ -82,7 +88,7 @@ function fixture(t: TestContext) {
       writeFileSync(join(dir, `${id}.json`), JSON.stringify({ schema: 1, id, instance: "core", workerClass: "implement" }));
     }
   }
-  return { publish, mode, sweep, pressure, reserveSecondBuild };
+  return { publish, mode, sweep, pressure, reserveSecondBuild, dispositions: () => dispositions };
 }
 
 // W1-T15012 criterion 1 in test/review/review-width-and-fix-admission-take-their-flow-allocation-shares-when-enforced.test.ts
@@ -194,6 +200,29 @@ test("W1-T15012 criterion 2: the host budget holds across instances, including z
   assert.deepEqual(await sweep(NOW + MINUTE), legacy, "shadow uses the same admissions as a missing allocation");
   mode("enforce");
   assert.deepEqual(await sweep(NOW + 3 * MINUTE + 1), legacy, "an expired allocation uses the legacy admissions");
+});
+
+test("enforced flow holds pause the stuck backstop for reviews and repairs", async t => {
+  const { mode, publish, sweep, dispositions } = fixture(t);
+  mode("enforce");
+  publish(NOW);
+  await sweep(NOW, "peer");
+  const at = NOW + MINUTE;
+  publish(at);
+  const red: OpenPrView = {
+    ...pr(21302), taskId: "W1-T21302", checksState: "red", reviewState: "pending",
+    redRequiredChecks: ["ci"], ciFailures: [{ name: "ci", logTail: "assertion failed at this head" }],
+  };
+  const board = [pr(21301), red, { ...pr(21303), isPlanFiling: true }];
+  for (const surface of ["full", "light"] as const) {
+    await sweep(at, "peer", surface, board);
+    const holds = board.map(pr => {
+      const rows = dispositions().filter(row => row.pr_number === pr.prNumber);
+      assert.ok(rows.length > 0, `${surface} PR #${pr.prNumber}`);
+      return fleetWithheldStageMs(rows, at + MINUTE);
+    });
+    assert.deepEqual(holds, [MINUTE, MINUTE, MINUTE], surface);
+  }
 });
 
 test("enforced review width still sheds for memory reserve and a fresh provider refusal", () => {
