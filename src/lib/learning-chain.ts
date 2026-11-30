@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { ciLearningGateOf } from "./ci-lesson-recurrence.js";
-import { UNFILED_RUN_SENTINEL } from "./untasked-review.js";
+import { HAND_FIX_ORIGIN_PREFIX, handFixClassOfOrigin } from "./measurement-cadence.js";
+import { PR_PENDING_PLACEHOLDER, usesUntaskedReviewMetadata } from "./untasked-review.js";
 
 /**
  * W1-T15383 — EACH LESSON MEASURED END TO END: finding class -> filed task -> that task's merge -> recurrence after it.
@@ -31,6 +32,7 @@ export interface LearningChainRow {
   findingClassKey?: string | null;
   /** fix.dispatch: the check names its `ci_failures` carried. */
   ciFailureChecks?: readonly string[];
+  handFixClassKey?: string;
   /** CI corpus observations name each gate. Review exposure requires a complete finding capture. */
   observedClasses?: readonly string[];
 }
@@ -49,6 +51,7 @@ export interface LearningChainPull {
   createdAt: string | null;
   mergedAt: string | null;
   trailerTaskIds: readonly string[];
+  headRef?: string | null;
 }
 
 export interface LearningChainInput {
@@ -64,7 +67,7 @@ export type LearningChainVerdict = "held" | "recurred" | "unmeasurable";
 
 export interface LearningChainEntry {
   class: string;
-  kind: "ci" | "review";
+  kind: "ci" | "hand-fix" | "review";
   taskId: string;
   origin: string;
   /** The earliest merge of a PR carrying this task's trailer; absent when none merged. */
@@ -114,10 +117,14 @@ export function reviewFindingClassKey(finding: { category: unknown; path: unknow
 }
 
 /** A lesson's finding class, from its origin; `undefined` for an origin that names none. */
-export function lessonClassOf(origin: string | undefined): { class: string; kind: "ci" | "review"; key: string } | undefined {
+export function lessonClassOf(origin: string | undefined): { class: string; kind: LearningChainEntry["kind"]; key: string } | undefined {
   if (typeof origin !== "string") return undefined;
   const gate = ciLearningGateOf(origin);
   if (gate !== undefined) return { class: `ci:${gate}`, kind: "ci", key: gate };
+  if (origin.startsWith(HAND_FIX_ORIGIN_PREFIX)) {
+    const key = handFixClassOfOrigin(origin);
+    if (key) return { class: `hand-fix:${key}`, kind: "hand-fix", key };
+  }
   const review = /^review-finding:([0-9a-f]{64})$/.exec(origin);
   return review ? { class: `review:${review[1]}`, kind: "review", key: review[1]! } : undefined;
 }
@@ -133,7 +140,8 @@ function opensAfterMerge(pull: LearningChainPull, merge: LearningChainPull, task
 
 export function deriveLearningChain(input: LearningChainInput): LearningChainReport {
   // Two sources over one repository hand in its pulls twice; one PR is one exposure.
-  const pulls = [...new Map(input.pulls.map((pull) => [prRef(pull.repo, pull.number), pull])).values()];
+  const pullsByRef = new Map(input.pulls.map((pull) => [prRef(pull.repo, pull.number), pull]));
+  const pulls = [...pullsByRef.values()];
   // Where each class was raised, and which named tasks can be attributed to each review PR.
   const raisedOn = new Map<string, Set<string>>();
   const observedOn = new Map<string, Set<string>>();
@@ -148,10 +156,12 @@ export function deriveLearningChain(input: LearningChainInput): LearningChainRep
     const ref = prRef(row.repo, row.prNumber);
     for (const cls of row.observedClasses ?? []) recordOn(observedOn, cls, ref);
     for (const check of row.ciFailureChecks ?? []) recordOn(raisedOn, `ci:${check}`, ref);
+    if (row.handFixClassKey) recordOn(raisedOn, `hand-fix:${row.handFixClassKey}`, ref);
     if (row.step !== "review.finding" || !row.findingClassKey) continue;
     recordOn(raisedOn, `review:${row.findingClassKey}`, ref);
     reviewKeys.add(row.findingClassKey);
-    if (row.taskId !== null && row.taskId !== UNFILED_RUN_SENTINEL && !/^PR-\d+$/.test(row.taskId)) {
+    if (row.taskId !== null && row.taskId !== PR_PENDING_PLACEHOLDER.taskId
+      && !usesUntaskedReviewMetadata(row.taskId, pullsByRef.get(ref)?.headRef ?? "")) {
       const tasks = tasksByPr.get(ref);
       if (tasks) tasks.add(row.taskId); else tasksByPr.set(ref, new Set([row.taskId]));
     }
@@ -174,7 +184,7 @@ export function deriveLearningChain(input: LearningChainInput): LearningChainRep
     }
     // Exposure is an OBSERVATION, never a PR's mere existence: a complete ledger read a class-relevant outcome on it,
     // or the class itself was raised there (a recurrence is evidence even from a partial read).
-    const observed = observedOn.get(lesson.kind === "ci" ? lesson.class : "review");
+    const observed = observedOn.get(lesson.kind === "review" ? "review" : lesson.class);
     const raised = raisedOn.get(lesson.class) ?? new Set<string>();
     const exposed = pulls.filter((pull) => opensAfterMerge(pull, merge, task.id)
       && (observed?.has(prRef(pull.repo, pull.number)) || raised.has(prRef(pull.repo, pull.number))));

@@ -48,6 +48,8 @@ import { ingestFieldTrialsGithub, pacedGhApiFetch, observedCurrentHeadGreen, par
 import { fingerprintLedgerLine, ledgerLivePath, ledgerRotationEntries, openLedgerUnion, readLedgerUnionRecords } from "./ledger-union.js";
 import { deriveLearningChain, reviewFindingClassKey, type LearningChainPull, type LearningChainReport, type LearningChainRow,
   type LearningChainTask } from "./learning-chain.js";
+import { handFixClassKey } from "./measurement-cadence.js";
+import { interventionFromLedgerRow, mostChangedFile, OPERATOR_INTERVENTION_STEP } from "./operator-interventions.js";
 import { loadPlanForLayout } from "./plan.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { readLastGoodOpsCatalogSnapshot } from "./ops-catalog-source.js";
@@ -172,13 +174,24 @@ export interface FlowRow {
   /** W1-T15383: the check names a fix.dispatch row's `ci_failures` carried. */
   ciFailureChecks?: string[];
   lessonChecks?: { gate: string; failedPrs: number[]; observedPrs: number[] }[];
+  handFix?: { prNumber: number; classKey: string };
 }
 
 function flowRelevant(row: Record<string, unknown>): boolean {
   const step = String(row.step);
   return FLOW_STEPS.has(step) || GUARDRAIL_STEPS.has(step) || JUDGE_STEPS.has(step) || step.endsWith(".scorecard") || step.endsWith(".gardener_judged")
     || (step === LEARNING_CHECKS_STEP && Array.isArray(row.lesson_checks))
+    || step === OPERATOR_INTERVENTION_STEP
     || (row.actor === "operator" && typeof row.task_id === "string");
+}
+
+function projectHandFix(row: Record<string, unknown>): FlowRow["handFix"] {
+  const intervention = interventionFromLedgerRow(row);
+  if (!intervention) return undefined;
+  const file = mostChangedFile(intervention);
+  const prNumber = Number(/^pr#(\d+)/.exec(intervention.target)?.[1]);
+  return file && Number.isSafeInteger(prNumber) && prNumber > 0
+    ? { prNumber, classKey: handFixClassKey(intervention.cause_class, file) } : undefined;
 }
 
 function projectLessonChecks(value: unknown[]): NonNullable<FlowRow["lessonChecks"]> {
@@ -239,6 +252,7 @@ function projectOutcomeSignals(row: Record<string, unknown>): Readonly<Record<st
 
 /** Only these fields leave the raw row; prompts, bodies and free text never enter the snapshot. */
 export function projectFlowRow(row: Record<string, unknown>, fingerprint: string): FlowRow {
+  const handFix = row.step === OPERATOR_INTERVENTION_STEP ? projectHandFix(row) : undefined;
   const assignment = record(row.worker_assignment);
   const benchmark = record(row.benchmark_run);
   const work = record(benchmark?.work);
@@ -299,6 +313,7 @@ export function projectFlowRow(row: Record<string, unknown>, fingerprint: string
       ? { ciFailureChecks: row.ci_failures.flatMap((failure) => text(record(failure)?.check) ?? []) } : {}),
     ...(row.step === LEARNING_CHECKS_STEP && Array.isArray(row.lesson_checks)
       ? { lessonChecks: projectLessonChecks(row.lesson_checks) } : {}),
+    ...(handFix === undefined ? {} : { handFix }),
   };
 }
 
@@ -1020,7 +1035,8 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
     const { rows: readRows, ...ledger } = source.ledger;
     // W1-T12423: judge rows enter only the judge family. Every other family and figure reads the rows without them.
     const judgeRows = readRows.filter((row) => JUDGE_STEPS.has(row.step));
-    const ledgerRows = readRows.filter((row) => !JUDGE_STEPS.has(row.step) && row.step !== LEARNING_CHECKS_STEP);
+    const ledgerRows = readRows.filter((row) => !JUDGE_STEPS.has(row.step) && row.step !== LEARNING_CHECKS_STEP
+      && (row.step !== OPERATOR_INTERVENTION_STEP || row.actor === "operator"));
     const judged = judgeTrialRows(source.label, judgeRows);
     for (const key of judged.privateKeys) privateKeys.add(key);
     for (const row of judgeRows) for (const key of [row.taskId, row.host, row.headSha]) if (key !== null) privateKeys.add(key);
@@ -1041,6 +1057,8 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
     // A partial read can still prove a recurrence. Only observed outcomes on this gate or a complete
     // review finding capture can establish exposure without a recurrence.
     const ledgerComplete = ledger.state === "observed";
+    for (const row of readRows) if (row.handFix) chainRows.push({ repo: source.repo, step: row.step, taskId: null,
+      prNumber: row.handFix.prNumber, handFixClassKey: row.handFix.classKey });
     for (const row of readRows) for (const check of row.lessonChecks ?? []) {
       for (const prNumber of check.failedPrs) chainRows.push({ repo: source.repo, step: row.step,
         taskId: null, prNumber, ciFailureChecks: [check.gate] });
@@ -1066,7 +1084,7 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
         findingClassKey: row.findingClassKey, ciFailureChecks: row.ciFailureChecks, ...(completeReview ? { observedClasses: ["review"] } : {}) });
     }
     for (const pull of pulls) chainPulls.push({ repo: source.repo, number: pull.number, createdAt: pull.createdAt,
-      mergedAt: pull.mergedAt, trailerTaskIds: pull.trailerTaskIds });
+      mergedAt: pull.mergedAt, trailerTaskIds: pull.trailerTaskIds, headRef: pull.headRef });
     preventionSources.push({ source: source.label, repo: source.repo, evidence: preventionAdoption(ledgerRows, input.asOf) });
     preventionExecutions.push({ source: source.label, repo: source.repo, evidence: ciRemedyExecutionReport(ledgerRows, input.asOf) });
     trialCohorts.push({ source: source.label, repo: source.repo, evidence: servedTrialCohorts(ledgerRows, input.asOf, periodOf) });

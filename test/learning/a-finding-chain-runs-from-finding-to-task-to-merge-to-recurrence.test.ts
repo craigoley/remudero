@@ -23,7 +23,9 @@ import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand, readFieldTrialsLedger
 import { emptyRepoStore, type GithubPull, type GithubRepoStore } from "#src/lib/field-trials-github.js";
 import { measureGateFireRates, recordGateFireRates } from "#src/lib/gate-fire-rate.js";
 import { deriveLearningChain, reviewFindingClassKey, type LearningChainPull, type LearningChainReport } from "#src/lib/learning-chain.js";
+import { ciLearningShardYaml, mintCiLearningShards } from "#src/lib/measurement-cadence.js";
 import { opsCatalogBlobCacheDir, opsCatalogLastGoodFile } from "#src/lib/ops-catalog-source.js";
+import { interventionLedgerLine, type OperatorInterventionRow } from "#src/lib/operator-interventions.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
@@ -111,7 +113,7 @@ async function runFieldTrials({ shards = { "W1-LESSON.yaml": LESSON_SHARD, "W1-P
       if (label === "core" && ciPrs) {
         const window = { prs: ciPrs };
         recordGateFireRates(measureGateFireRates(window), dir, (step, row) => receipts.push({ ts: T(15), step, ...row }),
-          T(15), collectCiFailureCorpus(window));
+          T(15), { corpus: collectCiFailureCorpus(window), window });
       }
       writeLedger([...list, ...receipts], { dir });
       args.push("--ledger", `${label}=${dir}`);
@@ -164,6 +166,28 @@ test("W1-T15383 criterion 1: a chain's recurrence window opens at the lesson tas
   assert.equal(downstream.verdict, "recurred");
   assert.deepEqual(downstream.evidence.recurredPrs, [`${REPO}#110`]);
 
+  const handFix = (number: number, at: string, file = "src/lib/ledger.ts"): OperatorInterventionRow =>
+    ({ at, surface: "pr", action: "push", target: `pr#${number}`, actor: "operator_craig",
+      cause_class: "ci-gate:owner:lint-failed", source: "fixture", evidence: { files: [file] } });
+  const origins = [handFix(100, T(1)), handFix(101, T(2))];
+  const draft = mintCiLearningShards(collectCiFailureCorpus({ prs: [] }), [], { rows: origins, now: new Date(T(3)) }).drafts[0]!;
+  const handFixRun = {
+    pulls: { [REPO]: [...pulls[REPO]!, pull(111, T(7))] },
+    shards: { "W1-LESSON.yaml": ciLearningShardYaml(draft, "W1-LESSON") },
+  };
+  const attempts = [handFix(105, T(6)), handFix(110, T(7), "src/lib/other.ts")];
+  const withHandFixes = (rows: OperatorInterventionRow[]) => core([
+    { ts: T(8), step: "operator.intervention" },
+    ...rows.map((row) => ({ ts: row.at, ...interventionLedgerLine(row) })),
+  ]);
+  const handUnseen = (await runFieldTrials({ ...handFixRun, rows: withHandFixes(attempts) })).chain.chains[0]!;
+  assert.equal(handUnseen.class, "hand-fix:ci-gate:owner:lint-failed@src/lib/ledger.ts");
+  assert.equal(handUnseen.mergedPr, `${REPO}#107`);
+  assert.equal(handUnseen.verdict, "unmeasurable");
+  const handRecurred = (await runFieldTrials({ ...handFixRun, rows: withHandFixes([...attempts, handFix(111, T(8))]) })).chain.chains[0]!;
+  assert.equal(handRecurred.verdict, "recurred");
+  assert.deepEqual(handRecurred.evidence.recurredPrs, [`${REPO}#111`]);
+
   // Two filed lesson origins are two chain rows, each with its own task and merge.
   const two = (await runFieldTrials({ pulls: { [REPO]: [...pulls[REPO]!, pull(108, T(3), { mergedAt: T(6, 12), trailerTaskIds: ["W1-LINT"] })] },
     shards: { "W1-LESSON.yaml": LESSON_SHARD, "W1-LINT.yaml": taskShard("W1-LINT", "ci-learning:102#r1:lint", [102]) },
@@ -201,6 +225,10 @@ test("W1-T15383 criterion 2: a review finding class recurring on another task's 
     rows: core([finding(201, T(2), "PR-201", first), finding(202, T(3), "PR-202", second, 1)]) });
   assert.equal(untasked.chain.reviewClassesSeen, 1);
   assert.equal(untasked.chain.unlessonedRecurringReviewClasses, 0);
+  const pending = await runFieldTrials({ pulls: { [REPO]: [pull(201, T(2)), pull(202, T(3), { headRef: "run-PR-pending-1" })] },
+    shards: plainOnly, rows: core([finding(201, T(2), "W1-A", first), finding(202, T(3), "PR-pending", second)]) });
+  assert.equal(pending.chain.reviewClassesSeen, 1);
+  assert.equal(pending.chain.unlessonedRecurringReviewClasses, 0);
   for (const secondFinding of [finding(201, T(3), "W1-B", second, 1), finding(202, T(3), null, second, 1)]) {
     const ambiguous = await runFieldTrials({ pulls, shards: plainOnly, rows: core([finding(201, T(2), "W1-A", first), secondFinding]) });
     assert.equal(ambiguous.chain.unlessonedRecurringReviewClasses, 0);
@@ -266,6 +294,13 @@ test("W1-T15383 criterion 3: an unmerged lesson task is unmeasurable not held", 
 
   // A partial ledger read cannot stand behind held either — but a recurrence it did see is still a recurrence.
   const ciPrs = [checked(110, { "unit-tests": "SUCCESS" })];
+  for (const conclusion of ["SKIPPED", "NEUTRAL"]) {
+    const skipped = await runFieldTrials({ pulls: later, rows: core([]), ciPrs: [checked(110, { "unit-tests": conclusion })] });
+    assert.equal(skipped.chain.chains[0]!.evidence.reason, "no-observed-class-exposure");
+  }
+  const partialRollup = { ...ciPrs[0]!, commits: [...ciPrs[0]!.commits, { sha: "unread-110" }] };
+  const unreadableGate = await runFieldTrials({ pulls: later, rows: core([]), ciPrs: [partialRollup] });
+  assert.equal(unreadableGate.chain.chains[0]!.verdict, "unmeasurable");
   const partialGreen = await runFieldTrials({ pulls: later, rows: core(partial([])), ciPrs });
   assert.ok(partialGreen.reasons.includes("core:ledger:ledger-source-invalid-timestamp"), partialGreen.reasons.join(","));
   assert.equal(partialGreen.chain.chains[0]!.verdict, "unmeasurable");

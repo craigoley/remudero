@@ -131,7 +131,7 @@ export function recordGateFireRates(
   stateDir: string,
   write: (step: string, extra: Record<string, unknown>) => void,
   atIso: string,
-  corpus?: Pick<CiFailureCorpus, "pairs" | "fullyObservedGatePrs">,
+  lessonEvidence?: { corpus: Pick<CiFailureCorpus, "pairs">; window: Pick<CiFailureCorpusInput, "prs"> },
 ): void {
   if (report.status === "measured") {
     for (const g of report.gates) {
@@ -153,11 +153,18 @@ export function recordGateFireRates(
   mkdirSync(stateDir, { recursive: true });
   writeAtomic(gateFireRatesPath(stateDir), JSON.stringify({ measuredAt: atIso, ...report }, null, 2) + "\n");
   const lessons = new Map<string, { failed: Set<number>; observed: Set<number> }>();
-  for (const [kind, rows] of [["failed", corpus?.pairs], ["observed", corpus?.fullyObservedGatePrs]] as const) {
-    for (const { gate, pr } of rows ?? []) {
-      let entry = lessons.get(gate);
-      if (!entry) lessons.set(gate, entry = { failed: new Set(), observed: new Set() });
-      entry[kind].add(pr);
+  const evidenceFor = (gate: string) => {
+    let entry = lessons.get(gate);
+    if (!entry) lessons.set(gate, entry = { failed: new Set(), observed: new Set() });
+    return entry;
+  };
+  for (const { gate, pr } of lessonEvidence?.corpus.pairs ?? []) evidenceFor(gate).failed.add(pr);
+  for (const pr of lessonEvidence?.window.prs ?? []) {
+    if (pr.commits.some((commit) => commit.rollup === undefined)) continue;
+    for (const commit of pr.commits) for (const entry of dedupeRollupByLatestAttempt(commit.rollup!)) {
+      const gate = gateOf(entry);
+      // Merge eligibility also accepts skipped and neutral. Exposure requires the gate actually ran.
+      if (gate && stateOf(entry) === "SUCCESS") evidenceFor(gate).observed.add(pr.number);
     }
   }
   write("gate.fire_rates", {
@@ -167,7 +174,7 @@ export function recordGateFireRates(
     gates: report.gates.length,
     never_fired: report.neverFired,
     always_fired: report.alwaysFired,
-    ...(corpus === undefined ? {} : { lesson_checks: [...lessons].map(([gate, { failed, observed }]) =>
+    ...(lessonEvidence === undefined ? {} : { lesson_checks: [...lessons].map(([gate, { failed, observed }]) =>
       ({ gate, failed_prs: [...failed], observed_prs: [...observed] })) }),
   });
 }
