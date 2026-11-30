@@ -23,7 +23,8 @@ export function decodeFileStatePath(token: string): string | undefined {
 }
 
 export function parseFileStateCheck(pattern: string, path: string): FileStateCheck | undefined {
-  if (/[\0\uFFFD\\]/.test(path) || /^[a-z]:/i.test(path)) return;
+  if (path.includes("\0")) return;
+  if (process.platform === "win32" && (path.includes("\\") || /^[a-z]:/i.test(path))) return;
   const components = path.split("/");
   if (components.some((part) => part === "" || [".", "..", ".git"].includes(part.toLowerCase()))) return;
   if (pattern === "absent") return { kind: "absent", path };

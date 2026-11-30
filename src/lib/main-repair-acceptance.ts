@@ -285,7 +285,8 @@ export async function selectRevertProofs(
   let reportedSurvivors: AcceptanceCriterion[] = [];
   for (const group of groups) {
     if (reportedSurvivors.length > 0 && group.kind !== "diff-anchor") break;
-    const criteria: AcceptanceCriterion[] = [];
+    const candidates: Array<{ criterion: AcceptanceCriterion; headFailed: boolean }> = [];
+    let discriminates = false;
     for (const criterion of group.criteria) {
       const { proof } = criterion;
       if (seen.has(proof)) continue;
@@ -294,10 +295,16 @@ export async function selectRevertProofs(
       if (parsed === null) continue;
       const result = grade ? await grade(proof) : "unknown";
       if (result === "stale") stale.push(proof);
-      else if (result === "discriminates" || !grade) criteria.push(criterion);
+      else if (result === "discriminates" || !grade) {
+        candidates.push({ criterion, headFailed: false });
+        discriminates ||= result === "discriminates";
+      }
+      else if (result === "head-failed" && group.kind === "reported-suites") candidates.push({ criterion, headFailed: true });
       // A suite inferred from a diff has no prior failure report to support it. Require a completed comparison.
-      else if (result === "unknown" && parsed.fileState === undefined && group.kind !== "diff-suites") criteria.push(criterion);
+      else if (result === "unknown" && parsed.fileState === undefined && group.kind !== "diff-suites") candidates.push({ criterion, headFailed: false });
     }
+    // A reported failure remains visible when a sibling proves the revert. By itself it cannot justify opening a PR.
+    const criteria = candidates.filter(({ headFailed }) => discriminates || !headFailed).map(({ criterion }) => criterion);
     if (criteria.length === 0) continue;
     if (group.kind === "reported-suites" && stale.length > 0) {
       reportedSurvivors = criteria;

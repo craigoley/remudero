@@ -92,7 +92,7 @@ test("tracked-file proofs compare exact committed lines and literal paths", asyn
     "file state: absent in code.txt and grep: marker in code.txt",
     "file state: absent in encoded:YR",
     `file state: absent in encoded:${Buffer.from(traversal).toString("base64url")}`,
-    `file state: absent in encoded:${Buffer.from("C:/outside.txt").toString("base64url")}`,
+    `file state: absent in encoded:${Buffer.from("/outside.txt").toString("base64url")}`,
   ]) {
     assert.equal(parseWhitelistedProof(invalid), null, invalid);
   }
@@ -317,4 +317,16 @@ test("W1-T15040 criterion 2: a stale reported suite keeps its surviving peer and
   }));
   assert.deepEqual(verdict.criteria.map(({ proof }) => proof), [liveSuite, liveAnchor]);
   assert.deepEqual(verdict.stale, [staleSuite, staleAnchor]);
+});
+
+test("W1-T15040 criterion 2: a discriminating reported suite keeps its still-failing reported peer", async () => {
+  const request = { offendingSha: "abc123" };
+  const evidence = { testFiles: [SUITE, CONTAINMENT] };
+  const failed = `unit test: ${SUITE}`;
+  const live = `unit test: ${CONTAINMENT}`;
+  const mixed = await selectRevertProofs(revertProofGroups(request, evidence), grades({ [failed]: "head-failed", [live]: "discriminates" }));
+  assert.deepEqual(mixed.criteria.map(({ proof }) => proof), [failed, live]);
+  assert.deepEqual(mixed.stale, []);
+  const allFailed = await selectRevertProofs(revertProofGroups(request, evidence), async () => "head-failed");
+  assert.deepEqual(allFailed, { criteria: [], stale: [] });
 });

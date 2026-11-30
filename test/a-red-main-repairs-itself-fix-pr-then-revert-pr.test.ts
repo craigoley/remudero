@@ -489,6 +489,19 @@ test("W1-T15040 criterion 1: paths with spaces can prove a removed line or file"
   }
 });
 
+test("W1-T15040 criterion 1: a revert proves the restored blob for a literal backslash path", { skip: process.platform === "win32" }, async () => {
+  const path = "scripts/check\\local.sh";
+  const git = gitFixture({ addition: "line", path });
+  try {
+    assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+    const proof = parseAcceptanceBlock(git.prs[0]!.body!)[0]?.proof;
+    assert.match(proof ?? "", /^file state: blob [a-f0-9]{40} in encoded:[A-Za-z0-9_-]+$/);
+    assert.equal(parseWhitelistedProof(proof!)?.fileState?.path, path);
+  } finally {
+    git.cleanup();
+  }
+});
+
 test("W1-T15040 criterion 2: the opened revert keeps the surviving suite and replaces the stale suite with an anchor", async () => {
   const git = gitFixture();
   try {
