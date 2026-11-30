@@ -201,7 +201,7 @@ describe("a PR whose every review round finds a new issue goes to the redesign A
     const { dir, git } = gitRepo({ scope: t, kind: "redesign-ci-resume" });
     const head = git("rev-parse", "HEAD");
     const ledgerPath = join(dir, "ledger.ndjson");
-    const resumeRows = newEachRound().map(row => ({
+    const resumeRows = newEachRound().map<Row>(row => ({
       ...row, head_sha: row.head_sha === "head-3" ? head : row.head_sha,
       ...(row.pushed_head_sha === "head-3" ? { pushed_head_sha: head } : {}),
     }));
@@ -215,31 +215,36 @@ describe("a PR whose every review round finds a new issue goes to the redesign A
       pr: view, reviewBase: { owner: "o", repo: "r", headCheckoutDir: dir, reviewerMount: mount },
     });
     let judgedResume = false;
+    const rungDeps: Parameters<typeof runFixRung>[0]["deps"] = {
+      ledgerPath, ledgerLines: () => resumeRows,
+      log: (step, fields) => void resumeRows.push({ task_id: TASK, step, ...fields }),
+      fixProgressJudge: async input => {
+        judgedResume = true;
+        assert.equal(input.headSha, head);
+        assert.equal(input.signals.newFindingRounds, 3);
+        return changeApproach(input);
+      },
+      readLiveState: async () => ({ ok: true, state: "OPEN" }),
+      runReview: async () => args.initialReview,
+      fetchPrBody: async () => "Current PR body",
+      issues: { listOpen: () => [], create: () => assert.fail("unexpected escalation"), comment: () => {}, closeWithComment: () => {} },
+      spawn: async () => assert.fail("the resumed rung must not start another worker"),
+      push: () => assert.fail("unexpected push"), waitForCiGreen: async () => assert.fail("unexpected CI wait"),
+      account: result => result, say: () => {},
+    };
     const resumed = await runFixRung({
       ...args,
       resumeCi: { handoff: { roundId: "round-2", headSha: head, priorHeadSha: "head-2", strikes: 3, retriggers: 0, mode: "review" },
         state: "green" },
-      beginCiWaitResume: async () => undefined,
-      deps: {
-        ledgerPath, ledgerLines: () => resumeRows,
-        log: (step, fields) => void resumeRows.push({ task_id: TASK, step, ...fields }),
-        fixProgressJudge: async input => {
-          judgedResume = true;
-          assert.equal(input.headSha, head);
-          assert.equal(input.signals.newFindingRounds, 3);
-          return changeApproach(input);
-        },
-        readLiveState: async () => ({ ok: true, state: "OPEN" }),
-        runReview: async () => args.initialReview,
-        fetchPrBody: async () => "Current PR body",
-        issues: { listOpen: () => [], create: () => assert.fail("unexpected escalation"), comment: () => {}, closeWithComment: () => {} },
-        spawn: async () => assert.fail("the resumed rung must not start another worker"),
-        push: () => assert.fail("unexpected push"), waitForCiGreen: async () => assert.fail("unexpected CI wait"),
-        account: result => result, say: () => {},
-      },
+      beginCiWaitResume: async () => undefined, deps: rungDeps,
     }, fixCommandHost());
     assert.equal(judgedResume, true);
     assert.equal(resumed.outcome, "stood_down");
+    const rerun = await runFixRung({ ...args, deps: { ...rungDeps,
+      fixProgressJudge: async () => assert.fail("the rung already recorded its exact-head hold"),
+    } }, fixCommandHost());
+    assert.equal(rerun.outcome, "stood_down");
+    assert.equal(rerun.reason, resumed.reason);
     const afterResume = sweepFixture(resumeRows, async () => assert.fail("the sweep should retain the rung's hold"));
     await runSweep([view], afterResume.deps, DEFAULT_SWEEP_POLICY);
     const rungHold = resumeRows.findLast(row => row.step === "sweep.disposed" && row.pr_number === PR);
@@ -289,6 +294,18 @@ describe("a PR whose every review round finds a new issue goes to the redesign A
     assert.equal(rotated.judged.at(-1)?.signals.newFindingRounds, undefined);
     assert.equal(rotated.judged.at(-1)?.signals.repeatedFindingRounds, 3);
     assert.equal(rotated.dispatched.length, 1, "rotation does not divert a repeating finding to redesign");
+
+    const { routeFix } = fixCommandHelpers(fixCommandHost());
+    const operator = await routeFix("OPEN", pr(), {
+      ledgerPath, ledgerLines: () => live, escalate: () => assert.fail("unexpected escalation"),
+      fixProgressJudge: async input => {
+        assert.equal(input.signals.newFindingRounds, undefined);
+        assert.equal(input.signals.repeatedFindingRounds, 3);
+        return changeApproach(input);
+      },
+      dispatchFix: async () => true,
+    });
+    assert.equal(operator.outcome, "fixed");
     assert.equal((repeat.dispatched[0] as { progressApproach?: string }).progressApproach, "redesign the lease around one writer");
 
     const proceed = sweepFixture(newEachRound(), keepGoing);

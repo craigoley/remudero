@@ -420,7 +420,7 @@ export type FixOutcome = "fixed" | "escalated" | "refused";
 
 /** The two gated effects `routeFix` may fire — the SAME shape `SweepDeps` wires. */
 export interface FixDeps {
-  readFixProgressHistory?: () => ReturnType<typeof readSweepRepairHistory>;
+  ledgerPath?: string;
   dispatchFix: SweepDeps["dispatchFix"];
   escalate: SweepDeps["escalate"];
   /** W1-T7096: decides whether a PR that already spent rounds gets another; unwired ⇒ the announced stand-in. */
@@ -2203,6 +2203,7 @@ async function routeFix(
     const log = deps.log ?? (() => {});
     const judge = deps.fixProgressJudge ?? formerBoundStandIn(() => (pr.priorStrikes ?? 0) >= policy.strikeCap, log,
       (line) => console.error(line));
+    const ledgerPath = deps.ledgerPath;
     const input = await buildFixProgressInputWithHostedProofs({ taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
       ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined,
       strikesSpent: pr.priorStrikes,
@@ -2210,7 +2211,7 @@ async function routeFix(
         : pr.unmetCriteria.filter((c) => !c.met).map((c) => `review:${c.claim}`),
       ledger: persisted, formerCeiling: policy.strikeCap,
       parkedReason: "fix-strike: another operator-requested repair after prior rounds" }, deps.readHostedProofResults,
-      deps.readFixProgressHistory);
+      ledgerPath === undefined ? undefined : () => readSweepRepairHistory(ledgerPath));
     // W1-T15386: a refused answer is asked again now, not deferred to the next pass.
     const decision = await judgeFixProgress(input, judge, { reaskThenHold: true });
     log("fix.progress_judged", { pr_number: pr.prNumber, head_sha: pr.headSha, prior_strikes: pr.priorStrikes,
@@ -7330,8 +7331,7 @@ export async function fixCommand(
   const { outcome, reason } = await (deps.route ?? routeFix)(
     raw.state,
     operatorRequested ? requestedFixView(pr) : pr,
-    { ...effects, ledgerLines: () => readLedgerLines(ledgerPath),
-      readFixProgressHistory: () => readSweepRepairHistory(ledgerPath), log },
+    { ...effects, ledgerLines: () => readLedgerLines(ledgerPath), ledgerPath, log },
     DEFAULT_SWEEP_POLICY,
   );
 
