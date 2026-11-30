@@ -441,6 +441,8 @@ import {
   draftRefusalAmendment,
   extractRefusal,
   holdTaskForRefusal,
+  activeNewPathScopeRefusal,
+  newPathScopeRefusalCandidates,
   noPrVerdictRowsFromLedger,
   readTaskShard,
   readTaskShardAtMain,
@@ -6491,10 +6493,16 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           }
         }
         const shardOf = (taskId: string) => isPublic ? readTaskShard(target.checkoutDir, taskId) : atMain;
+        if (c.scopeRefusal && taskContractRevision(task) !== c.scopeRefusal.revision) continue;
         try {
-          holdTaskForRefusal(join(config.root, "state"), task, c.refusals, c.runId, c.contractRevision);
+          holdTaskForRefusal(join(config.root, "state"), task, c.refusals, c.runId,
+            c.scopeRefusal ? undefined : c.contractRevision, c.scopeRefusal);
         } catch (e) {
           log("sweep.refusal_amendment.hold_failed", { task_id: c.taskId, error: String((e as Error)?.message ?? e) });
+          if (c.scopeRefusal) {
+            results.push({ ...base, outcome: "error", error: "the new-path scope hold could not be recorded" });
+            continue;
+          }
         }
         results.push(
           await draftRefusalAmendment(c, {
@@ -6508,6 +6516,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
                 : undefined;
               const waiting = relPath === undefined || (scoped && !scoped.includes(relPath)) ? undefined
                 : stagedTaskFiles(config.root).find((f) => f.relPath === relPath);
+              if (c.scopeRefusal && waiting && relPath !== undefined) {
+                stagedFor.set(c.taskId, { relPath, repository: target.owner + "/" + target.repo });
+              }
               return waiting ? { ...(waiting.prUrl ? { prUrl: waiting.prUrl } : {}) } : probeExistingPlanPr(ghJsonForBuild, target.owner, target.repo, branch);
             },
             nowIso: () => clockFromMillisFn(nowMsImpl).iso(),
@@ -6549,7 +6560,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         if (landed.error) log("sweep.task_files_landing.error", { error: landed.error, waiting: landed.waiting });
       }
       return results.map((r) => {
-        const staged = r.outcome === "waiting" ? stagedFor.get(r.taskId) : undefined;
+        const staged = r.outcome === "waiting" || (r.outcome === "deduped" && r.prUrl === undefined)
+          ? stagedFor.get(r.taskId) : undefined;
         const landed = staged && landings.get(staged.repository);
         return staged !== undefined && landed?.prUrl !== undefined && landed.landed.includes(staged.relPath)
           ? { ...r, outcome: "drafted" as const, prUrl: landed.prUrl }
@@ -26727,7 +26739,8 @@ async function runSweepPinned(
   // W1-T12199: the effect runs with no candidate too, so a task file that waits is landed on this pass.
   if (deps.draftRefusalAmendments && deps.repairAdmissionSurface !== "light") {
     try {
-      const candidates: RefusalCandidate[] = [];
+      const newPathCandidates = newPathScopeRefusalCandidates(ledgerLines, readWitnessContractRevision);
+      const candidates: RefusalCandidate[] = [...newPathCandidates];
       for (const row of noPrVerdictRowsFromLedger(ledgerLines, now, REFUSAL_AMENDMENT_MAX_AGE_MS, mainTipSha)) {
         const refusals = extractRefusal(row.reportExcerpt);
         if (refusals.length > 0) candidates.push({ ...row, refusals });
@@ -26749,6 +26762,12 @@ async function runSweepPinned(
             ...(r.prUrl !== undefined ? { pr_url: r.prUrl } : {}),
           });
           log(REFUSAL_AMENDMENT_STEP, { task_id: r.taskId, outcome: r.outcome, pr_url: r.prUrl });
+          const scope = newPathCandidates.find((c) => c.runId === r.sourceRunId)?.scopeRefusal;
+          if (scope && r.prUrl) appendLine(deps.ledgerPath, {
+            step: "fix.scope_amendment", run_id: deps.runId, task_id: scope.taskId,
+            outcome: "new-path-amendment-drafted", pr_number: scope.prNumber, head_sha: scope.head,
+            paths: [...scope.paths], amendment_url: r.prUrl, contract_revision: scope.revision,
+          });
         }
       }
     } catch (e) {
@@ -29319,6 +29338,7 @@ async function runSweepPinned(
     }
 
     let acted = !alreadyDone && !deps.dryRun;
+    const newPathHold = pr.taskId !== undefined && activeNewPathScopeRefusal(ledgerLines, pr.taskId, pr.prNumber, undefined);
     deps.observeRepairTurn?.({ prNumber: pr.prNumber, headSha: pr.headSha, disposition, due: acted });
     // The dep-review lane's decision for THIS pass (dep-review disposition only)
     // — ledgered so priorActionsFromLedger can tell terminal from hold.
@@ -29328,6 +29348,14 @@ async function runSweepPinned(
     // is false without conflating the three. W1-T1110 seeds it from `dedupStandDownReason` so a
     // still-deduped fix dispatch NAMES ITSELF on this same field rather than standing down silently.
     let standDownReason: string | undefined = dedupStandDownReason;
+    const standDownForNewPathRefusal = () => {
+      if (!newPathHold) return false;
+      const revision = readWitnessContractRevision(newPathHold.taskId);
+      if (revision !== undefined && revision !== newPathHold.revision) return false;
+      acted = false;
+      standDownReason = "new paths need a successor task record";
+      return true;
+    };
     // W1-T1061: the FIELD twin of `standDownReason`'s prose, set ONLY when the mergeable case
     // actually calls `deps.arm` and gets a concrete outcome back; every other path leaves this
     // `undefined` so no `arm_outcome` field is written at all.
@@ -29604,6 +29632,7 @@ async function runSweepPinned(
                   standDownReason = reason;
                   break;
                 }
+                if (standDownForNewPathRefusal()) break;
                 if (standDownForPriorRound(await readSweepPriorRoundHold(pr))) break;
                 const retryHold = await holdRepeatedFixClaimDecline(pr, dispatchCauseHolds.get(pr.prNumber), deps.escalate);
                 if (retryHold !== undefined) {
@@ -30101,6 +30130,7 @@ async function runSweepPinned(
               // below applies to a PR whose every required check is green.
               const codeqlAlert = repairableCodeqlBlocker(pr);
               if (codeqlAlert) {
+                if (standDownForNewPathRefusal()) break;
                 if (standDownForPriorRound(await readSweepPriorRoundHold(pr))) break;
                 const hold = workerAdmissionHoldReason(deps);
                 if (hold) {
@@ -30901,6 +30931,7 @@ async function runSweepPinned(
               // W1-T2520 — THE FIX-DISPATCH CLAIM. See {@link claimFixDispatch} for why a claim
               // alone, without the fresh re-read it also performs, would not have stopped the
               // observed race. A refusal spends nothing and stands down like any declined lane.
+              if (standDownForNewPathRefusal()) break;
               const fixClaim = claimFixDispatch(pr, proofRepairRoute !== undefined && !proofRepairActive);
               if (!fixClaim.ok) {
                 acted = false;
@@ -31033,6 +31064,7 @@ async function runSweepPinned(
                 standDownReason = deps.standDownReasonFor?.(disposition) ?? "deferred to full sweep (light pass)";
                 break;
               }
+              if (standDownForNewPathRefusal()) break;
               if (standDownForPriorRound(await readSweepPriorRoundHold(pr))) break;
               // The "conflicted" row already gated this on the admission predicates, so the
               // dispatch carries merge-conflict evidence and never a mix. W1-T2231: the
@@ -32605,6 +32637,13 @@ async function runSweepPinned(
         if (hold) return { outcome: "deferred", reason: hold };
         if (!hasCapturedMergeConflictEvidence(observed.mergeConflict))
           return { outcome: "deferred", reason: "conflicted files are unreadable" };
+        const newPathHold = live.taskId === undefined ? undefined :
+          activeNewPathScopeRefusal(rows, live.taskId, live.prNumber, undefined);
+        if (newPathHold !== undefined) {
+          const revision = readWitnessContractRevision(newPathHold.taskId);
+          if (revision !== undefined && revision === newPathHold.revision)
+            return { outcome: "deferred", reason: "new paths need a successor task record" };
+        }
         // The gardener has already judged the previous round. The ordinary claim still owns
         // exact-head exclusion, history revalidation and the fix worker slot.
         const progressing = { ...observed, progressContinue: { reason: "the conflict gardener admitted one round" } };
