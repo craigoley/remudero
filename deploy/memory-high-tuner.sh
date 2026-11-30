@@ -25,6 +25,8 @@
 MHT_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./resource-policy.sh
 . "${MHT_SELF_DIR}/resource-policy.sh"
+# shellcheck source=./launch-instance-name.sh
+. "${MHT_SELF_DIR}/launch-instance-name.sh"
 
 RMD_MEMORY_HIGH_STEP_MIB="${RMD_MEMORY_HIGH_STEP_MIB:-256}" # the quantum every step is rounded to
 RMD_CGROUP_ROOT="${RMD_CGROUP_ROOT:-/sys/fs/cgroup}"
@@ -276,38 +278,217 @@ mht_peer_order() {
 
 mht_json_escape() { printf '%s' "$1" | tr -d '"\\' | tr '\n\t' '  '; }
 
+# Resolve the key the daemon publishes, using the same registry mapping as its launcher.
+mht_cpu_instance() {
+  local name="$1" registry="$2" dir instance=""
+  if dir="$(RMD_MEMORY_HIGH_TUNED_DIR="" resource_policy_instance_state_dir "${name}")"; then
+    instance="$(rmd_launch_instance_name --registry "${registry}" --container "${name}" --state-dir "${dir%/state}")"
+  fi
+  case "${instance}:${name}" in
+    :remudero-daemon) instance=core ;;
+    :remudero-*-daemon) instance="${name#remudero-}"; instance="${instance%-daemon}" ;;
+  esac
+  printf '%s' "${instance}"
+}
+
+# Read the newest flow.allocation and the daemon.tick that supplies its poll interval.
+# Scan backwards from the live ledger tail. An old, shadow, or unreadable decision gives equal lanes.
+mht_cpu_targets() {
+  python3 -I - "$@" <<'PY'
+import json
+import math
+import sys
+import time
+from datetime import datetime
+
+ledger, shares, *instances = sys.argv[1:]
+
+def newest_lines(source):
+    cursor = source.seek(0, 2)
+    carry = b""
+    while cursor:
+        size = min(cursor, 64 * 1024)
+        cursor -= size
+        source.seek(cursor)
+        carry, *lines = (source.read(size) + carry).split(b"\n")
+        yield from reversed(lines)
+    yield carry
+
+def enforced_lanes():
+    allocation = None
+    with open(ledger, "rb") as source:
+        for line in newest_lines(source):
+            if b'"flow.allocation"' not in line and b'"daemon.tick"' not in line:
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                continue
+            if allocation is None and row.get("step") == "flow.allocation":
+                if row.get("mode") != "enforce" or not row.get("run_id"):
+                    return {}
+                allocation = row
+            elif allocation and row.get("step") == "daemon.tick" and row.get("run_id") == allocation["run_id"]:
+                at = datetime.fromisoformat(allocation["ts"].replace("Z", "+00:00"))
+                interval = row.get("poll_interval_ms")
+                age_ms = (time.time() - at.timestamp()) * 1000
+                if type(interval) is not int or interval <= 0 or not 0 <= age_ms <= 2 * interval:
+                    return {}
+                lanes = {}
+                for entry in allocation["instances"]:
+                    name = entry["instance"]
+                    counts = [entry["shares"][kind] for kind in ("build", "review", "fix")]
+                    if not isinstance(name, str) or not name or name in lanes or any(type(n) is not int or n < 0 for n in counts):
+                        return {}
+                    lanes[name] = sum(counts)
+                return lanes
+    return {}
+
+try:
+    lanes = enforced_lanes()
+except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+    lanes = {}  # A missing ledger or a malformed decision restores equal weight.
+
+# runc's cgroup-v2 conversion, matching the launch policy (512 shares gives weight 59).
+shares = int(shares)
+if shares == 0:
+    baseline = 100
+elif shares <= 2:
+    baseline = 1
+elif shares >= 262144:
+    baseline = 10000
+else:
+    log = math.log2(shares)
+    baseline = math.ceil(10 ** ((log * log + 125 * log) / 612 - 7 / 34))
+
+units = [max(1, lanes.get(name, 0)) for name in instances]
+weights = [0] * len(units)
+remaining = baseline * len(units)
+pending = list(range(len(units)))
+while pending:
+    total_units = sum(units[i] for i in pending)
+    # Pin out-of-range quotas before distributing the remainder in kernel weight units.
+    caps = [i for i in pending if remaining * units[i] > 10000 * total_units]
+    floors = [i for i in pending if remaining * units[i] < total_units]
+    if caps or floors:
+        pinned, weight = (caps, 10000) if caps else (floors, 1)
+        for i in pinned:
+            weights[i] = weight
+            remaining -= weight
+            pending.remove(i)
+        continue
+    remainders = {}
+    for i in pending:
+        weights[i], remainders[i] = divmod(remaining * units[i], total_units)
+    extra = remaining - sum(weights[i] for i in pending)
+    for i in sorted(pending, key=lambda i: (-remainders[i], instances[i]))[:extra]:
+        weights[i] += 1
+    break
+print(*weights)
+PY
+}
+
+mht_apply_cpu_weight() {
+  local path="$1" weight="$2"
+  # Use the scope property for the systemd driver and the cgroup file for cgroupfs.
+  # shellcheck disable=SC2086 # RMD_MEMORY_HIGH_SUDO is a command prefix
+  if [[ "${path}" = *.scope ]] && ${RMD_MEMORY_HIGH_SUDO} systemctl set-property --runtime "${path##*/}" "CPUWeight=${weight}" >/dev/null 2>&1; then
+    :
+  else
+    # shellcheck disable=SC2086
+    printf '%s\n' "${weight}" | ${RMD_MEMORY_HIGH_SUDO} tee "${path}/cpu.weight" >/dev/null 2>&1 || return 1
+  fi
+  [ "$(cat "${path}/cpu.weight" 2>/dev/null)" = "${weight}" ]
+}
+
 # W1-T11129 -- EVERY FLEET CONTAINER'S cpu.weight, FOR THE DAEMON'S SHARE. A container reads only its own
 # /sys/fs/cgroup/cpu.weight (core 59); its siblings' (serve 303) are visible only here, under their scopes. A daemon
 # tick writes them all into its instance's state dir as cpu-weights.json, which the lane governor's reader turns into
 # the share review capacity judges PSI against. Serve is tuned from core's tick and state dir: it writes nothing, so
 # the file always names the daemon that reads it. All or nothing: one unreadable weight writes no file, and the last
 # one then ages out (previous_updated_at_s is the write interval the reader judges staleness by).
+# applied_weights lists the daemon targets confirmed live by this tick.
 mht_record_cpu_weights() {
-  local container="$1" id="$2" state="$3" file others name oid extra ocg w weights="" seen=0 now prev tmp
-  case "${container}" in remudero-*daemon) : ;; *) return 0 ;; esac
-  file="${state}/cpu-weights.json"
+  local container="$1" id="$2" state="$3" primary registry serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}"
+  case "${container}" in "${serve}") return 0 ;; remudero-*daemon) : ;; *) return 0 ;; esac
   mht_fleet_list || return 1
-  others="${MHT_FLEET_PS}"
-  [ -n "${others}" ] || return 1
+  registry="${RMD_INSTANCE_REGISTRY-${RMD_RESOURCE_POLICY_REGISTRY:-${MHT_SELF_DIR}/../.remudero/daemon-instances.yaml}}"
+  # Every watchdog uses the primary allocation and serializes the fleet update with its peers.
+  if ! primary="$(RMD_MEMORY_HIGH_TUNED_DIR="" resource_policy_instance_state_dir "${serve}")"; then
+    primary=""
+    [ "${container}" != remudero-daemon ] || primary="${state}"
+  fi
+  if [ -z "${primary}" ] || ! command -v python3 >/dev/null || ! command -v flock >/dev/null; then
+    mht_cpu_snapshot "${container}" "${id}" "${state}" "" "${registry}"
+  else
+    (
+      flock -x 9 || exit 1
+      mht_cpu_snapshot "${container}" "${id}" "${state}" "${primary}" "${registry}"
+    ) 9>>"${primary}/cpu-weights.lock"
+  fi
+}
+
+mht_cpu_snapshot() {
+  local container="$1" id="$2" state="$3" primary="$4" registry="$5" file="${3}/cpu-weights.json"
+  local name oid extra ocg w seen=0 now prev tmp i j k targets weights="" applied=""
+  local serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}"
+  local names=() paths=() live=() daemons=() instances=() target=()
   while read -r name oid extra; do
-    case "${name}" in remudero-*daemon|"${RMD_SERVE_CONTAINER_NAME:-remudero-serve}") : ;; *) continue ;; esac
-    if [ "${#oid}" -ne 64 ] || [[ "${oid}" = *[!0-9a-f]* ]] || [ -n "${extra}" ]; then return 1; fi
+    case "${name}" in remudero-*daemon|"${serve}") : ;; *) continue ;; esac
+    if [ "${#oid}" -ne 64 ] || [[ "${oid}" = *[!0-9a-f]* || "${name}" = *[!a-zA-Z0-9_.-]* ]] || [ -n "${extra}" ]; then return 1; fi
     if [ "${name}" = "${container}" ]; then
       [ "${oid}" = "${id}" ] && [ "${seen}" -eq 0 ] || return 1
       seen=1
     fi
     ocg="$(mht_cgroup_dir "${oid}")" || return 1
     w="$(cat "${ocg}/cpu.weight" 2>/dev/null)"
-    case "${w}" in ''|0|*[!0-9]*) return 1 ;; esac
-    weights="${weights}${weights:+,}\"${name}\":${w}"
-  done <<< "${others}"
+    case "${w}" in ''|0*|*[!0-9]*) return 1 ;; esac
+    if [ "${name}" != "${serve}" ]; then
+      daemons+=("${#names[@]}")
+      instances+=("$(mht_cpu_instance "${name}" "${registry}")")
+    fi
+    names+=("${name}") paths+=("${ocg}") live+=("${w}")
+  done <<< "${MHT_FLEET_PS}"
   [ "${seen}" -eq 1 ] || return 1
+  if [ -n "${primary}" ]; then
+    local decreases=() increases=() attempted=()
+    targets="$(mht_cpu_targets "${primary}/ledger.ndjson" "${RMD_BUILD_CPU_SHARES}" "${instances[@]}")" || return 1
+    read -ra target <<< "${targets}"
+    [ "${#target[@]}" -eq "${#daemons[@]}" ] || return 1
+    for j in "${!daemons[@]}"; do
+      i="${daemons[j]}" w="${target[j]}"
+      if [ "${w}" -lt "${live[i]}" ]; then
+        decreases+=("${j}")
+      elif [ "${w}" -gt "${live[i]}" ]; then
+        increases+=("${j}")
+      fi
+    done
+    # Give back weight first. On failure, try to restore the prior weights in reverse order.
+    for j in "${decreases[@]}" "${increases[@]}"; do
+      i="${daemons[j]}" w="${target[j]}"
+      attempted+=("${i}")
+      if ! mht_apply_cpu_weight "${paths[i]}" "${w}"; then
+        for ((k = ${#attempted[@]} - 1; k >= 0; k--)); do
+          i="${attempted[k]}"
+          mht_apply_cpu_weight "${paths[i]}" "${live[i]}" || true
+        done
+        return 1
+      fi
+    done
+    for j in "${!daemons[@]}"; do
+      i="${daemons[j]}"
+      live[i]="${target[j]}"
+      applied="${applied}${applied:+,}\"${names[i]}\":${live[i]}"
+    done
+  fi
+  for i in "${!names[@]}"; do
+    weights="${weights}${weights:+,}\"${names[i]}\":${live[i]}"
+  done
   now="$(date -u +%s)"
   prev="$(sed -n 's/.*"updated_at_s":\([0-9][0-9]*\).*/\1/p' "${file}" 2>/dev/null | head -n 1)"
   [ -n "${prev}" ] || prev=null
   tmp="${file}.tmp.$$"
-  printf '{"self":"%s","weights":{%s},"updated_at_s":%s,"previous_updated_at_s":%s}\n' \
-    "${container}" "${weights}" "${now}" "${prev}" > "${tmp}" && mv -f "${tmp}" "${file}"
+  printf '{"self":"%s","weights":{%s},"applied_weights":{%s},"updated_at_s":%s,"previous_updated_at_s":%s}\n' \
+    "${container}" "${weights}" "${applied}" "${now}" "${prev}" > "${tmp}" && mv -f "${tmp}" "${file}"
 }
 
 mht_record() {
@@ -369,9 +550,9 @@ memory_high_tune() {
   fi
   cg="$(mht_cgroup_dir "${id}")" || { echo "memory-high-tuner: ${container} — hold: cgroup of ${id:0:12} unreadable"; return 0; }
   case "${cg}" in *.scope) unit="${cg##*/}" ;; *) unit="" ;; esac
-  # Before every hold below: the weights move with the fleet, not with this container's memory.
+  # Reconcile and record the fleet's weights before any memory hold below.
   mht_record_cpu_weights "${container}" "${id}" "${state}" ||
-    echo "memory-high-tuner: ${container} — cpu.weight of the fleet unreadable; cpu-weights.json not refreshed"
+    echo "memory-high-tuner: ${container} — could not confirm the fleet's cpu.weight; cpu-weights.json not refreshed"
   now="$(date -u +%s)"
   high_b="$(cat "${cg}/memory.high" 2>/dev/null)"
   max_b="$(cat "${cg}/memory.max" 2>/dev/null)"
