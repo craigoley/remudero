@@ -23,7 +23,12 @@ import { createDetachedWorkHost, readWorkSpec, spawnRunChild } from "#src/lib/ru
 import type { LearnedReservation } from "#src/lib/host-memory-learning.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { acquireInflightLock } from "#src/lib/inflight-lock.js";
-import { rotateLedger } from "#src/lib/ledger.js";
+import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
+import { fixChildPrecedenceHold, recordChildAdmissionReading, recordDaemonPrecedenceCadence, yieldingFixClaim } from "#src/lib/review-precedence.js";
+import { selectRuntimeReviewWidth } from "#src/lib/review-capacity.js";
+import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
+import { DEFAULT_POLL_INTERVAL_MS } from "#src/lib/poll-interval.js";
 import { ghStubPath } from "#test/helpers/gh-stub.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -1594,4 +1599,434 @@ test("W1-T15005 criterion 3: a CodeQL repair whose round ended before any review
       `${ending}: control: with no review rows the repair runs ${ending === "declined" ? "no round" : "one round"}, then dedups`);
     assert.equal(reviewed, control, `${ending}: THE CLAIM: reviews that claim the head after the round ended add no round: ${reviewed} vs ${control}`);
   }
+});
+
+/** W1-T15455: the newest sweep reading, as a pass records it: `waiting` green heads under the review width `reason`. */
+function recordPrecedenceReading(nowMs: number, waiting: Array<{ prNumber: number; sinceMs: number }>, reason = "host-worker-budget"): void {
+  const lines: Row[] = [{ step: "review.capacity", reason }, ...waiting.map((head) => ({ step: "sweep.disposed", pr_number: head.prNumber,
+    blocker: "awaiting-review", blocker_since: new Date(head.sinceMs).toISOString(), head_sha: OTHER }))];
+  recordChildAdmissionReading(nowMs, lines, waiting.map((head) => ({ prNumber: head.prNumber, headSha: OTHER, checksState: "green" })));
+}
+
+/** W1-T15455: the sweep's real hosted fix path into the real work host and `spawnRunChild`, with memory admission granted at
+ *  once and the child spawn counted (the fixture stops there). */
+async function admittedHostedPass(t: TestContext, view: Partial<OpenPrView> = { reviewState: "none" }, seed: Row[] = [],
+  patch: Partial<OpenPrView> = {}) {
+  const d = dispatcher(t, [], view, false);
+  Object.assign(d.pr, patch);
+  const stateRoot = dirname(d.ledgerPath);
+  const engineHash = "d".repeat(64);
+  const engine = join(stateRoot, "engines", engineHash);
+  mkdirSync(engine, { recursive: true });
+  writeFileSync(join(engine, "engine.json"), JSON.stringify({ sha: HEAD, sourceHash: engineHash, builtAt: Date.now() }));
+  const entry = join(engine, "entry.cjs");
+  writeFileSync(entry, 'process.stdout.write("detached-work-v1:" + process.argv[3]);\n');
+  const rows: Row[] = [...seed];
+  const log = (step: string, extra?: Record<string, unknown>) => { rows.push({ step, ...extra }); };
+  const seen = { spawns: 0, inProcess: 0, releases: 0 };
+  const reservation = { id: "fix-memory", releaseOccupancy: () => { seen.releases++; } } as LearnedReservation;
+  sweep.installDetachedWorkHost(createDetachedWorkHost({
+    stateRoot, root: d.root, repoDir: d.root, repo: "fixture", log, readMode: () => "on",
+    readLedger: () => [{ step: "daemon.freshness_drain.completed", duration_ms: 9_000,
+      waited_on: [{ what: "detached", kind: "fix-dispatch", settled_after_ms: 6_000 }] }],
+    spawn: (input) => spawnRunChild(input, {
+      mainSha: async () => HEAD, engine: { isCurrent: () => true },
+      launch: () => ({ kind: "bundle", argv: [entry], cwd: d.root, engineRoot: engine, reason: "fixture" }),
+      reserve: async () => reservation,
+      spawn: () => { seen.spawns++; throw new Error("fixture stops at child spawn"); },
+    }),
+  }));
+  t.after(() => { sweep.installDetachedWorkHost(undefined); sweep.resetChildWork(); });
+  const deps = {
+    ledgerPath: d.ledgerPath, runId: "SWEEP-T15455", detachFixWait: true,
+    readLedger: () => rows, appendLine: (_path: string, row: Row) => { rows.push(row); }, log,
+    arm: () => {}, close: () => assert.fail("a red PR cannot merge"), escalate: () => {},
+    dispatchFix: () => { seen.inProcess++; },
+    fixAdmissionLockDir: join(stateRoot, "fix-admission"), claimFixAdmission: () => ({ admitted: true }),
+    readActiveWorkerCount: () => 0, readFixPressure: () => ({ availableMib: 8192, floorMib: 1024 }),
+  } as unknown as sweep.SweepDeps;
+  await withLiveWritesAllowed(async () => { await sweep.runSweep([d.pr], deps); await sweep.drainDetachedSweepActions(); });
+  return { rows, seen, stateRoot };
+}
+
+test("W1-T15455 criterion 1: a hosted fix round admitted on memory while a green head waits for review starts no child", async (t) => {
+  // OBSERVED 2026-11-30 (Azure host desk): #21336 was yielded at the claim at 19:55:16Z and its fix child started at 19:58:05Z;
+  // five more started 20:18:52-20:19:18Z with no yield, while 18 green heads waited for review at host-worker-budget.
+  recordDaemonPrecedenceCadence(DEFAULT_POLL_INTERVAL_MS);
+  t.after(() => recordDaemonPrecedenceCadence(undefined));
+  recordPrecedenceReading(Date.now(), [{ prNumber: 15006, sinceMs: Date.now() - 10 * DEFAULT_POLL_INTERVAL_MS }]);
+  const held = await admittedHostedPass(t);
+  assert.equal(held.seen.spawns, 0, "THE CLAIM: no fix child starts while a review waits");
+  assert.equal(held.seen.inProcess, 0, "the yield does not fall back to an in-process fix");
+  assert.equal(held.seen.releases, 1, "the granted memory reservation goes back");
+  assert.equal(existsSync(join(held.stateRoot, "runs")), false, "the withheld child has no run spec");
+  const yielded = held.rows.filter((row) => row.step === sweep.FIX_CLAIM_YIELDED_STEP);
+  assert.deepEqual(yielded.map((row) => [row.surface, row.pr_number, row.cause]), [["child-admission", 15005, "review_precedence"]]);
+  assert.match(String(yielded[0]!.reason), /#15006/, "the row names the waiting head");
+  assert.equal(held.rows.some((row) => row.step === "sweep.fix.dispatch_failed"), false, "a yield is not a failed dispatch");
+
+  // Positive control: with no green head waiting, the same admitted round reaches its child spawn.
+  recordPrecedenceReading(Date.now(), []);
+  const free = await admittedHostedPass(t);
+  assert.equal(free.seen.spawns, 1, "positive control: the round starts its child");
+  assert.equal(free.rows.some((row) => row.step === sweep.FIX_CLAIM_YIELDED_STEP), false);
+
+  // The daemon's own cadence decides, not a fixed 60 s: at --poll-ms 30000 a head waiting 45 s holds the round.
+  recordDaemonPrecedenceCadence(30_000);
+  try {
+    recordPrecedenceReading(Date.now(), [{ prNumber: 15006, sinceMs: Date.now() - 45_000 }]);
+    const fast = await admittedHostedPass(t);
+    assert.equal(fast.seen.spawns, 0, "a 45 s wait past a 30 s cadence holds the child");
+    assert.deepEqual(fast.rows.filter((row) => row.step === sweep.FIX_CLAIM_YIELDED_STEP).map((row) => row.surface), ["child-admission"]);
+  } finally {
+    recordDaemonPrecedenceCadence(DEFAULT_POLL_INTERVAL_MS);
+  }
+});
+
+test("W1-T15455 criterion 2: the child-admission check holds only on a fresh reading of another green head waiting past one cadence", () => {
+  const now = Date.now();
+  const cadence = DEFAULT_POLL_INTERVAL_MS;
+  recordPrecedenceReading(now, [{ prNumber: 15006, sinceMs: now - 10 * cadence }]);
+  assert.match(fixChildPrecedenceHold(15005, now, cadence) ?? "", /review precedence: .*#15006/, "positive control: it holds");
+  assert.equal(fixChildPrecedenceHold(15006, now, cadence), undefined, "the round's own pull request never holds it");
+  assert.equal(fixChildPrecedenceHold(15005, now + 2 * cadence + 1, cadence), undefined, "a reading older than two cadences holds nothing");
+  assert.equal(fixChildPrecedenceHold(15005, now + 2 * cadence, cadence), undefined, "a reading exactly two cadences old holds nothing");
+  assert.match(fixChildPrecedenceHold(15005, now + 2 * cadence - 1, cadence) ?? "", /#15006/, "one just under two cadences holds");
+  recordPrecedenceReading(now, [{ prNumber: 15006, sinceMs: now - cadence / 2 }]);
+  assert.equal(fixChildPrecedenceHold(15005, now, cadence), undefined, "a head inside one cadence holds nothing");
+  recordPrecedenceReading(now, [{ prNumber: 15006, sinceMs: now - 10 * cadence }], "cpu-pressure-not-review");
+  assert.equal(fixChildPrecedenceHold(15005, now, cadence), undefined, "another width reason holds nothing");
+});
+
+test("W1-T15455 criterion 2: the check decides on the daemon's configured cadence from its start, and holds nothing without one", async () => {
+  const now = Date.now();
+  recordDaemonPrecedenceCadence(undefined);
+  recordPrecedenceReading(now, [{ prNumber: 15006, sinceMs: now - 65_000 }]);
+  assert.equal(fixChildPrecedenceHold(15005, now), undefined, "no recorded cadence is no evidence of a wait");
+  // The real daemon records its --poll-ms before its first sweep: at 120 s a head waiting 65 s is inside one cadence.
+  const deps = { ...hostIndependentDaemonDeps(), refreshMerged: () => () => false, log: () => {},
+    runOne: async () => assert.fail("no task runs"), checkStop: () => "test done", sleep: async () => {} } as unknown as DaemonDeps;
+  await runDaemon({ tasks: [], byId: new Map() } as never, deps, { laneCount: 1, wipLimit: 1, pollIntervalMs: 120_000 });
+  try {
+    recordPrecedenceReading(Date.now(), [{ prNumber: 15006, sinceMs: Date.now() - 65_000 }]);
+    assert.equal(fixChildPrecedenceHold(15005, Date.now()), undefined, "65 s is inside the configured 120 s cadence");
+    recordPrecedenceReading(Date.now(), [{ prNumber: 15006, sinceMs: Date.now() - 125_000 }]);
+    assert.match(fixChildPrecedenceHold(15005, Date.now()) ?? "", /#15006/, "positive control: past 120 s it holds");
+  } finally {
+    recordDaemonPrecedenceCadence(undefined);
+  }
+});
+
+test("W1-T15455 criterion 1: a code-scanning round the work host held for review precedence stays queued: its preparation no longer settles the head", () => {
+  // Review of f290f9497: the code-scanning route writes its `preparing` intent before the hosted dispatch; a child-admission
+  // yield must leave the head to be re-derived next pass, not read as already dispatched.
+  const preparing: Row = { step: sweep.CODE_SCANNING_FIX_DISPATCH_STEP, run_id: DAEMON_RUN, task_id: TASK, pr_number: 15005,
+    head_sha: HEAD, dispatched: false, phase: "preparing" };
+  const yielded = (surface: string): Row => ({ step: sweep.FIX_CLAIM_YIELDED_STEP, run_id: DAEMON_RUN, task_id: TASK,
+    surface, pr_number: 15005, head_sha: HEAD, cause: "review_precedence" });
+  assert.equal(sweep.codeScanningHeadSettled([preparing], 15005, HEAD), true, "positive control: a live preparation settles the head");
+  assert.equal(sweep.codeScanningHeadSettled([preparing, yielded("child-admission")], 15005, HEAD), false,
+    "THE CLAIM: the child-admission yield retires the preparation");
+  assert.equal(sweep.codeScanningHeadSettled([preparing, yielded("light")], 15005, HEAD), true,
+    "a claim-time yield, written before any preparation of its own, retires nothing here");
+  assert.equal(sweep.codeScanningHeadSettled([preparing, yielded("child-admission"),
+    { step: "fix.dispatch", run_id: DAEMON_RUN, task_id: TASK, head_sha: HEAD }], 15005, HEAD), true,
+  "a round that then started holds the head again");
+});
+
+test("W1-T15455 criterion 1: a code-scanning round's child-admission yield outlives a rotation beside its preparing intent", (t) => {
+  // Review of b02b5faac: the code-scanning route writes a `preparing` intent and its yield carries no dedupe key. Rotation
+  // kept the intent and archived the unkeyed yield, so the next pass read the unchanged head as already dispatched.
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15455-scan-rotate-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, "ledger.ndjson");
+  const ts = new Date().toISOString();
+  const preparing: Row = { ts, step: sweep.CODE_SCANNING_FIX_DISPATCH_STEP, run_id: DAEMON_RUN, task_id: TASK, pr_number: 15005,
+    head_sha: HEAD, dispatched: false, phase: "preparing" };
+  const yielded: Row = { ts, step: sweep.FIX_CLAIM_YIELDED_STEP, run_id: DAEMON_RUN, task_id: TASK, surface: "child-admission",
+    pr_number: 15005, head_sha: HEAD, cause: "review_precedence" };
+  const claimTime: Row = { ts, step: sweep.FIX_CLAIM_YIELDED_STEP, run_id: DAEMON_RUN, task_id: TASK, surface: "light",
+    pr_number: 15006, head_sha: OTHER, cause: "review_precedence" };
+  writeFileSync(ledgerPath, [preparing, yielded, claimTime, ...Array.from({ length: 400 }, (_, n) => ({ ts, run_id: DAEMON_RUN,
+    step: "t15455.rotation_padding", n, pad: "x".repeat(80) }))].map((row) => `${JSON.stringify(row)}\n`).join(""));
+  assert.equal(sweep.codeScanningHeadSettled([preparing, yielded], 15005, HEAD), false, "before rotation the yield retires the intent");
+  const rotated = withLiveWritesAllowed(() => rotateLedger(ledgerPath, { ceilingBytes: 16_384, smoothingWindowMs: 0 }));
+  assert.equal(rotated.rotated, true, "positive control: the live ledger rotated");
+  const live = readLedgerLines(ledgerPath) as unknown as Row[];
+  assert.equal(live.some((row) => row.step === "t15455.rotation_padding"), false, "positive control: the padding was archived");
+  assert.ok(live.some((row) => row.step === sweep.CODE_SCANNING_FIX_DISPATCH_STEP), "the preparing intent is retained");
+  assert.equal(sweep.codeScanningHeadSettled(live, 15005, HEAD), false,
+    "THE CLAIM: the unkeyed child-admission yield is retained too, so the head stays queued for the next pass");
+  assert.equal(live.some((row) => row.step === sweep.FIX_CLAIM_YIELDED_STEP && row.surface === "light"), false,
+    "a claim-time yield, which voids nothing, archives as before");
+});
+
+test("W1-T15455 criterion 1: a CodeQL round the work host held for review precedence voids its dedup key, so the next pass retries it", async (t) => {
+  // Review of b7b4bee10: the CodeQL route writes its dedup key row before the hosted dispatch, and a child-admission yield left
+  // it standing, so the next pass read the unchanged head as dispatched and never retried it once review pressure cleared.
+  recordDaemonPrecedenceCadence(DEFAULT_POLL_INTERVAL_MS);
+  t.after(() => recordDaemonPrecedenceCadence(undefined));
+  const view: Partial<OpenPrView> = { checksState: "green", reviewState: "success", mergeable: true, mergeableState: "blocked",
+    autoMergeArmed: true };
+  const patch = { scannerBlocker: { kind: "codeql-singleton", headSha: HEAD, mergeCommitSha: "b".repeat(40),
+    alert: { alertNumber: 915455, ruleId: "js/test-rule", path: "src/example.ts", line: 15, message: "finding" } } } as Partial<OpenPrView>;
+  const key = `15005@${HEAD}#915455`;
+  recordPrecedenceReading(Date.now(), [{ prNumber: 15006, sinceMs: Date.now() - 10 * DEFAULT_POLL_INTERVAL_MS }]);
+  const held = await admittedHostedPass(t, view, [], patch);
+  assert.equal(held.seen.spawns, 0, "the CodeQL round starts no child while a review waits");
+  assert.equal(held.rows.filter((row) => row.step === sweep.CODEQL_BLOCKER_DISPATCH_STEP && row.dedupe_key === key).length, 1,
+    "the route wrote its dedup key row before the hosted dispatch");
+  assert.deepEqual(held.rows.filter((row) => row.step === sweep.FIX_CLAIM_YIELDED_STEP).map((row) => [row.surface, row.dedupe_key]),
+    [["child-admission", key]], "the yield row names the key it voids");
+
+  // The live ledger rotates between the two passes, as production's does on size (review of 41eeb67a9: the key row was
+  // retained and the yield archived). Pad it with rows no reader keeps, well past a ceiling the kept rows fit under.
+  const ledgerDir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15455-rotate-`));
+  t.after(() => rmSync(ledgerDir, { recursive: true, force: true }));
+  const ledgerPath = join(ledgerDir, "ledger.ndjson");
+  writeFileSync(ledgerPath, [...held.rows, ...Array.from({ length: 400 }, (_, n) => ({ ts: new Date().toISOString(),
+    run_id: DAEMON_RUN, step: "t15455.rotation_padding", n, pad: "x".repeat(80) }))].map((row) => `${JSON.stringify(row)}\n`).join(""));
+  const rotated = withLiveWritesAllowed(() => rotateLedger(ledgerPath, { ceilingBytes: 16_384, smoothingWindowMs: 0 }));
+  assert.equal(rotated.rotated, true, "positive control: the live ledger rotated");
+  const live = readLedgerLines(ledgerPath) as unknown as Row[];
+  assert.equal(live.some((row) => row.step === "t15455.rotation_padding"), false, "positive control: the padding was archived");
+  assert.ok(live.some((row) => row.step === sweep.CODEQL_BLOCKER_DISPATCH_STEP && row.dedupe_key === key), "the key row is retained");
+  assert.ok(live.some((row) => row.step === sweep.FIX_CLAIM_YIELDED_STEP && row.dedupe_key === key),
+    "THE CLAIM: the keyed child-admission yield is retained beside it");
+
+  // Review pressure clears: the next pass over the rotated ledger retries the unchanged head.
+  recordPrecedenceReading(Date.now(), []);
+  const retried = await admittedHostedPass(t, view, live, patch);
+  assert.equal(retried.seen.spawns, 1, "THE CLAIM: the unchanged head is retried, not read as dispatched");
+  const deduped = (rows: Row[]) => rows.some((row) => row.step === "sweep.disposed" &&
+    /CodeQL blocker repair already dispatched/.test(String(row.stand_down_reason)));
+  assert.equal(deduped(retried.rows), false);
+
+  // Control: the same key row with no yield after it still dedups the head, as before.
+  const keyRow = held.rows.find((row) => row.step === sweep.CODEQL_BLOCKER_DISPATCH_STEP)!;
+  const control = await admittedHostedPass(t, view, [keyRow], patch);
+  assert.equal(control.seen.spawns, 0, "control: a dispatched key with no yield starts no second child");
+  assert.equal(deduped(control.rows), true, "control: the head reads as dispatched");
+});
+
+const T15455 = Date.UTC(2026, 11, 1, 12, 0, 0);
+const isoAt = (ms: number) => new Date(ms).toISOString();
+const ONE_LANE = { ...sweep.DEFAULT_SWEEP_POLICY, reviewLanes: 1, reviewLaneMin: 1, reviewLaneMax: 1 };
+
+function greenHead(prNumber: number): OpenPrView {
+  return { prNumber, prUrl: `https://github.com/o/r/pull/${prNumber}`, taskId: `W1-T${prNumber}`, headSha: `green-${prNumber}`,
+    checksState: "green", reviewState: "none", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
+    lastActivityAt: isoAt(T15455 - 600_000), createdAt: isoAt(T15455 - 900_000) };
+}
+
+function redHead(prNumber: number): OpenPrView {
+  return { prNumber, prUrl: `https://github.com/o/r/pull/${prNumber}`, taskId: `W1-T${prNumber}`, headSha: `red-${prNumber}`,
+    checksState: "red", reviewState: "pending", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
+    lastActivityAt: isoAt(T15455), redRequiredChecks: ["ci"], ciFailures: [{ name: "ci", logTail: "assertion failed in this diff" }] };
+}
+
+/** W1-T15455: the real light pass, with the production fix admission controller, over a ledger the test writes. */
+function lightPass(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15455-light-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dispatched: number[] = [];
+  const deps: sweep.SweepDeps = {
+    ledgerPath: join(dir, "ledger.ndjson"), runId: "SWEEP-T15455", now: () => T15455,
+    readActiveWorkerCount: () => 0, readFixPressure: () => ({ availableMib: 65_536, floorMib: 1_024 }),
+    actionable: (disposition) => disposition === "post-review" || disposition === "blocked-fixable",
+    arm: () => { assert.fail("nothing here arms"); }, close: () => { assert.fail("nothing here closes"); },
+    escalate: () => { assert.fail("nothing here escalates"); },
+    dispatchFix: (pr) => { dispatched.push(pr.prNumber); }, postReview: async () => {},
+  };
+  deps.log = (step, extra = {}) => appendLedger(deps.ledgerPath, { run_id: "SWEEP-T15455", task_id: "SWEEP", step, ...extra });
+  const rows = () => readLedgerLines(deps.ledgerPath);
+  const width = (reason: string) => appendLedger(deps.ledgerPath, { run_id: "SWEEP", task_id: "SWEEP", step: "review.capacity", reason });
+  const waiting = (pr: OpenPrView, sinceMs: number) => appendLedger(deps.ledgerPath, {
+    run_id: "SWEEP", task_id: pr.taskId!, step: "sweep.disposed", pr_number: pr.prNumber, disposition: "post-review",
+    blocker: "awaiting-review", blocker_since: isoAt(sinceMs), head_sha: pr.headSha,
+  });
+  const standDown = (prNumber: number) =>
+    String(rows().filter((row) => row.step === "sweep.disposed" && row.pr_number === prNumber).at(-1)?.stand_down_reason ?? "");
+  const pass = async (prs: OpenPrView[], over: Partial<sweep.SweepDeps> = {}) => {
+    await sweep.runSweepLightPass(prs, { ...deps, ...over }, ONE_LANE);
+    await sweep.drainInFlightReviews({ boundMs: 1_000 });
+    await sweep.drainDetachedSweepActions();
+  };
+  return { deps, dispatched, rows, width, waiting, standDown, pass };
+}
+
+/** Ends a held spell an earlier test left in this process, through the public entry point. */
+const endFixSpell = () => yieldingFixClaim("light", () => ({ admitted: true }), [], T15455, undefined, [])({ prNumber: 1 });
+
+test("W1-T15455 criterion 1: a fix-only light batch's child-admission reading names a green head another batch of the pass leaves waiting", async (t) => {
+  // Review of b7b4bee10: the CLI splits review heads from fixes into separate light batches, so a fix-only batch's own
+  // list held no green head and the reading the child-admission check decides on erased the wait.
+  endFixSpell();
+  const f = lightPass(t);
+  const [waits, red] = [greenHead(15460), redHead(15461)];
+  f.width("host-worker-budget");
+  f.waiting(waits, T15455 - 600_000);
+  await f.pass([red]);
+  assert.equal(fixChildPrecedenceHold(red.prNumber, T15455, DEFAULT_POLL_INTERVAL_MS), undefined,
+    "control: with no snapshot the batch sees no waiting head");
+  endFixSpell();
+  f.dispatched.length = 0;
+  await f.pass([red], { snapshotOpenPrs: [waits, red] });
+  assert.match(fixChildPrecedenceHold(red.prNumber, T15455, DEFAULT_POLL_INTERVAL_MS) ?? "", /#15460/,
+    "THE CLAIM: the fix-only batch's reading holds a hosted child for the snapshot's waiting head");
+  assert.deepEqual(f.dispatched, [red.prNumber], "the claim gate reads its own batch, unchanged: the in-process round is not held");
+});
+
+test("W1-T15455 criterion 2: a head a light pass already holds a review lane for does not hold a fix child", async (t) => {
+  endFixSpell();
+  const f = lightPass(t);
+  const [reviewing, red] = [greenHead(15462), redHead(15463)];
+  f.width("host-worker-budget");
+  f.waiting(reviewing, T15455 - 600_000);
+  let finish!: () => void;
+  const running = new Promise<void>((resolve) => { finish = resolve; });
+  const started: number[] = [];
+  // The review batch admits the head and its review stays in flight while the fix-only batch runs.
+  await sweep.runSweepLightPass([reviewing], { ...f.deps, postReview: async (pr) => { started.push(pr.prNumber); await running; } }, ONE_LANE);
+  assert.deepEqual(started, [reviewing.prNumber], "the review batch holds the head's lane");
+  try {
+    await f.pass([red], { snapshotOpenPrs: [reviewing, red] });
+    assert.equal(fixChildPrecedenceHold(red.prNumber, T15455, DEFAULT_POLL_INTERVAL_MS), undefined,
+      "THE CLAIM: a head in review is not a waiting head");
+  } finally {
+    finish();
+    await sweep.drainInFlightReviews({ boundMs: 1_000 });
+    await sweep.drainDetachedSweepActions();
+  }
+
+  // Review of b02b5faac: a hosted review runs as a registered run child, which no light-pass reservation records.
+  const hosted = greenHead(15467);
+  f.waiting(hosted, T15455 - 600_000);
+  endFixSpell();
+  await f.pass([red], { snapshotOpenPrs: [hosted, red] });
+  assert.match(fixChildPrecedenceHold(red.prNumber, T15455, DEFAULT_POLL_INTERVAL_MS) ?? "", /#15467/,
+    "positive control: with no review running, the head waits and holds the child");
+  const runId = "t15455-hosted-review";
+  sweep.registerChildWork({ runId, kind: "review", taskId: hosted.taskId!, prNumber: hosted.prNumber, headSha: hosted.headSha,
+    reviewKey: `${sweep.reviewOutcomeTaskIdFor(hosted)}@${hosted.headSha}` });
+  try {
+    endFixSpell();
+    await f.pass([red], { snapshotOpenPrs: [hosted, red] });
+    assert.equal(fixChildPrecedenceHold(red.prNumber, T15455, DEFAULT_POLL_INTERVAL_MS), undefined,
+      "THE CLAIM: a head a hosted review child runs on is not a waiting head");
+  } finally {
+    sweep.settleChildWork(runId);
+  }
+});
+
+test("W1-T15455 criterion 2: the child-admission check decides on the pass's own width decision, and the claim gate is unchanged", async (t) => {
+  // Review of b7b4bee10: the pass read the ledger before its width decision wrote this pass's review.capacity row, so a
+  // memory-pressure cut was published as host-worker-budget (and the reverse). Review of 41eeb67a9: the claim gate must
+  // stay as it was, deciding on the ledger's row at the fixed 60 s cadence; only the new check reads the pass's decision.
+  const decides = (reason: string | Error): Partial<sweep.SweepDeps> => ({
+    selectAdaptiveReviewWidth: ({ onWidthReason }) => {
+      if (reason instanceof Error) throw reason;
+      onWidthReason?.(reason);
+      return 1;
+    },
+  });
+  const setup = (ledgerReason: string, waitMs: number) => {
+    endFixSpell();
+    const f = lightPass(t);
+    const [admitted, waits, red] = [greenHead(15464), greenHead(15465), redHead(15466)];
+    f.width(ledgerReason);
+    f.waiting(admitted, T15455 - 900_000);
+    f.waiting(waits, T15455 - waitMs);
+    return { f, prs: [admitted, waits, red], red };
+  };
+  const run = async (ledgerReason: string, over: Partial<sweep.SweepDeps>, waitMs = 600_000, cadenceMs = DEFAULT_POLL_INTERVAL_MS) => {
+    const { f, prs, red } = setup(ledgerReason, waitMs);
+    await f.pass(prs, over);
+    return { dispatched: [...f.dispatched], child: fixChildPrecedenceHold(red.prNumber, T15455, cadenceMs) };
+  };
+  const held = await run("memory-pressure", decides("host-worker-budget"));
+  assert.match(held.child ?? "", /#15465/, "THE CLAIM: this pass's host-worker-budget decision holds the hosted child");
+  assert.deepEqual(held.dispatched, [15466], "the claim gate decides on the ledger's memory-pressure row, as before");
+  const freed = await run("host-worker-budget", decides("memory-pressure"));
+  assert.equal(freed.child, undefined, "THE CLAIM: this pass's memory-pressure decision holds no hosted child");
+  assert.deepEqual(freed.dispatched, [], "the claim gate decides on the ledger's host-worker-budget row, as before");
+  const failed = await run("memory-pressure", decides(new Error("selector fixture failure")));
+  assert.equal(failed.child, undefined, "a failed width decision falls back to the base width and holds nothing");
+  const ledger = await run("host-worker-budget", {});
+  assert.match(ledger.child ?? "", /#15465/, "with no adaptive selector the ledger's row decides");
+  // The reviewer's case: at --poll-ms 120000 a head waiting 100 s holds neither the claim nor the child.
+  const slow = await run("memory-pressure", decides("host-worker-budget"), 100_000, 120_000);
+  assert.deepEqual(slow.dispatched, [15466], "the claim reaches the capacity controller, as before");
+  assert.equal(slow.child, undefined, "100 s is inside the configured 120 s cadence");
+
+  // The full pass reads its ledger before its own width decision too; its child-admission reading takes that decision.
+  const full = async (ledgerReason: string, reason: string) => {
+    const { f, prs, red } = setup(ledgerReason, 600_000);
+    await sweep.runSweep(prs, { ...f.deps, repairAdmissionSurface: "full", ...decides(reason) }, ONE_LANE);
+    await sweep.drainInFlightReviews({ boundMs: 1_000 });
+    await sweep.drainDetachedSweepActions();
+    return fixChildPrecedenceHold(red.prNumber, T15455, DEFAULT_POLL_INTERVAL_MS);
+  };
+  assert.match(await full("memory-pressure", "host-worker-budget") ?? "", /#15465/,
+    "THE CLAIM: the full pass's own host-worker-budget decision holds the hosted child");
+  assert.equal(await full("host-worker-budget", "memory-pressure"), undefined,
+    "THE CLAIM: the full pass's own memory-pressure decision holds none");
+});
+
+test("W1-T15455 criterion 2: the runtime width hands every decision's reason to its caller, logged or not", (t) => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15455-width-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const reasons: string[] = [];
+  const logged: string[] = [];
+  const decide = (nowMs: number) => selectRuntimeReviewWidth({
+    root, queueDepth: 3, activeWorkers: 0, nowMs, ledgerLines: [], policy: sweep.DEFAULT_SWEEP_POLICY.reviewCapacity,
+    baseWidth: 2, minWidth: 1, maxWidth: 4, log: (step, extra) => { if (step === "review.capacity") logged.push(String(extra?.reason)); },
+    onDecision: (reason) => reasons.push(reason),
+  });
+  decide(T15455);
+  decide(T15455 + 1_000);
+  assert.equal(reasons.length, 2, "THE CLAIM: each decision's reason reaches the caller");
+  assert.equal(logged.length, 1, "while only the first of two identical decisions writes its row");
+  assert.equal(reasons[0], logged[0]);
+});
+
+test("W1-T15455 criterion 2: in the full pass too, a head already under review does not hold a fix child", async (t) => {
+  // Review of 1f67be723: the full pass recorded its candidates less only its own queue, so at width 1 a green head that a
+  // light pass held a lane for, or that a hosted review child ran on, still counted as waiting and held the fix child.
+  const decides: Partial<sweep.SweepDeps> = { selectAdaptiveReviewWidth: ({ onWidthReason }) => { onWidthReason?.("host-worker-budget"); return 1; } };
+  const fullPass = async (underReview?: (f: ReturnType<typeof lightPass>, head: OpenPrView) => Promise<() => Promise<void>>) => {
+    endFixSpell();
+    const f = lightPass(t);
+    const [admitted, waits, red] = [greenHead(15468), greenHead(15469), redHead(15470)];
+    f.width("host-worker-budget");
+    f.waiting(admitted, T15455 - 900_000);
+    f.waiting(waits, T15455 - 600_000);
+    const settle = underReview ? await underReview(f, waits) : async () => {};
+    try {
+      endFixSpell();
+      await sweep.runSweep([admitted, waits, red], { ...f.deps, repairAdmissionSurface: "full", ...decides }, ONE_LANE);
+      return fixChildPrecedenceHold(red.prNumber, T15455, DEFAULT_POLL_INTERVAL_MS);
+    } finally {
+      await settle();
+      await sweep.drainInFlightReviews({ boundMs: 1_000 });
+      await sweep.drainDetachedSweepActions();
+    }
+  };
+  assert.match(await fullPass() ?? "", /#15469/, "positive control: with no review running, the second head waits and holds the child");
+  const lightLane = await fullPass(async (f, head) => {
+    let finish!: () => void;
+    const running = new Promise<void>((resolve) => { finish = resolve; });
+    const started: number[] = [];
+    await sweep.runSweepLightPass([head], { ...f.deps, postReview: async (pr) => { started.push(pr.prNumber); await running; } }, ONE_LANE);
+    assert.deepEqual(started, [head.prNumber], "the light pass holds the head's lane");
+    return async () => { finish(); };
+  });
+  assert.equal(lightLane, undefined, "THE CLAIM: a head a light pass holds a review lane for is not a waiting head in the full pass");
+  const hostedChild = await fullPass(async (_f, head) => {
+    const runId = "t15455-full-hosted-review";
+    sweep.registerChildWork({ runId, kind: "review", taskId: head.taskId!, prNumber: head.prNumber, headSha: head.headSha,
+      reviewKey: `${sweep.reviewOutcomeTaskIdFor(head)}@${head.headSha}` });
+    return async () => { sweep.settleChildWork(runId); };
+  });
+  assert.equal(hostedChild, undefined, "THE CLAIM: a head a hosted review child runs on is not a waiting head in the full pass");
 });

@@ -305,7 +305,7 @@ import {
 import {
   flushLateSharedHostMemoryPass, flushSharedHostMemoryPass, openSharedHostMemoryPass, type SharedHostMemoryPass,
 } from "./lane-governor.js";
-import { yieldingFixClaim } from "./review-precedence.js";
+import { fixChildPrecedenceHold, recordChildAdmissionReading, yieldingFixClaim, type PassWidthDecision } from "./review-precedence.js";
 import {
   capacityDecisionText,
   publishReviewDemand,
@@ -3899,9 +3899,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // each pass supplies its already-read ledger snapshot. Host observation is local, provider
     // capacity comes only from the existing age-bounded status file, and all worker kinds count
     // against the same spawnWorker boundary counter.
-    selectAdaptiveReviewWidth: ({ queueDepth, nowMs, ledgerLines, activeWorkers, memoryPass, flowReviewShare, observeOrdinaryWidth }) =>
+    selectAdaptiveReviewWidth: ({ queueDepth, nowMs, ledgerLines, activeWorkers, memoryPass, flowReviewShare, observeOrdinaryWidth, onWidthReason }) =>
       selectRuntimeReviewWidth({
         ...(memoryPass === undefined ? {} : { memoryPass }),
+        ...(onWidthReason === undefined ? {} : { onDecision: onWidthReason }),
         root: config.root,
         queueDepth,
         flowReviewShare,
@@ -18410,7 +18411,13 @@ function isDetachedFixDispatchFailure(line: Record<string, unknown>): boolean {
   return line.step === "sweep.fix.dispatch_failed" && typeof line.pr_number === "number" && typeof line.head_sha === "string";
 }
 
+/** W1-T15455 — a hosted fix round the work host held for review precedence after its memory admission: no child started. */
+function isChildAdmissionYield(line: Record<string, unknown>): boolean {
+  return line.step === FIX_CLAIM_YIELDED_STEP && line.surface === "child-admission";
+}
+
 /** W1-T5951 — a CodeQL repair is dispatched unless its latest key row is followed by a dispatch failure for that key.
+ *  W1-T15455: or by a child-admission yield carrying that key.
  *  W1-T15005: or by a review's wait on that key (sweep.fix_deferred_review_in_flight, retained through rotation), or by a
  *  claim of a review of this head that came while the key's handoff was still pending: after the latest key row, before
  *  any row of the round's own (see {@link fixRoundProgressed}) and with no real round (fix.dispatch/fix.retrigger)
@@ -18427,7 +18434,8 @@ function codeqlBlockerDispatched(lines: ReadonlyArray<Record<string, unknown>>, 
   for (const line of lines) {
     if (line.dedupe_key === key) {
       if (line.step === CODEQL_BLOCKER_DISPATCH_STEP) [dispatched, claimedSince, ranSince, progressedSince] = [true, false, false, false];
-      else if (isDetachedFixDispatchFailure(line) || line.step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP) dispatched = false;
+      else if (isDetachedFixDispatchFailure(line) || line.step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP ||
+        isChildAdmissionYield(line)) dispatched = false;
       continue;
     }
     if (!dispatched) continue;
@@ -19058,6 +19066,8 @@ export interface SweepDeps {
     observeOrdinaryWidth?: (width: number) => void;
     /** W1-T14903 — the pass's pinned host memory snapshot, which the width reads and records its shared row into. */
     memoryPass?: SharedHostMemoryPass;
+    /** W1-T15455 — handed the reason of the width this call decides, so the pass's review precedence reads its own decision. */
+    onWidthReason?: (reason: string) => void;
   }) => number;
   /** W1-T14903 — the host memory snapshot this pass pinned when it started (runSweep and runSweepLightPass pin it);
    *  every consumer in the pass reads it, and its owner writes the pass's one host_memory.shared row. */
@@ -20609,8 +20619,9 @@ function codeScanningDispatchRead(
   // this process or a fix child) writes only its sweep.fix_deferred_review_in_flight row. That row, newer than this
   // preparation and not followed by a real round, retires the preparation exactly as the deferred_review phase does.
   const roundTask = fixLedgerTaskIdFor({ ...(typeof intent.task_id === "string" ? { taskId: intent.task_id } : {}), prNumber });
-  const deferredAt = lines.findLastIndex((line, index) => index > at && line.step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP &&
-    line.pr_number === prNumber && line.head_sha === headSha);
+  // W1-T15455: a round the work host held for review precedence after memory admission retires its preparation the same way.
+  const deferredAt = lines.findLastIndex((line, index) => index > at && line.pr_number === prNumber && line.head_sha === headSha &&
+    (line.step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP || isChildAdmissionYield(line)));
   if (deferredAt >= 0 && !lines.slice(deferredAt + 1).some((line) => (line.step === "fix.dispatch" || line.step === "fix.retrigger") &&
       line.head_sha === headSha && line.task_id === roundTask)) {
     return { kind: "retry",
@@ -23369,6 +23380,13 @@ export function resetChildWork(): void {
   settledChildWork.clear();
 }
 
+/** W1-T15455: is a review of this PR's head running as a registered run child (a hosted review, which no light-pass
+ *  reservation records)? Its head is under review, so it does not wait for one. */
+function childReviewRunsForHead(prNumber: number, headSha: string): boolean {
+  for (const work of childWork.values()) if (work.kind === "review" && work.prNumber === prNumber && work.headSha === headSha) return true;
+  return false;
+}
+
 /** Does a registered child hold this review's mutex key? The review that spawned it must not release the key behind it. */
 export function childWorkHoldsReviewKey(reviewKey: string): boolean {
   for (const work of childWork.values()) if (work.reviewKey === reviewKey) return true;
@@ -23388,7 +23406,7 @@ export interface ReviewChildLaunch {
 
 /** Abandoned admission refuses the dispatch; only ordinary unavailability permits an in-process fallback. */
 export type FixChildLaunch = ReviewChildLaunch | ({ abandoned: true; runId: string; waitedMs: number } &
-  ({ reason: "admission-abandoned" } | { reason: "review-in-flight"; reviewRun: string }));
+  ({ reason: "admission-abandoned" } | { reason: "review-in-flight"; reviewRun: string } | { reason: "review-precedence"; detail: string }));
 
 /**
  * W1-T9114: what starts detached work as a run child in this process, installed by the daemon's composition root. Unset, every kind
@@ -23414,6 +23432,8 @@ export interface DetachedWorkHost {
     onPending?: (pending: { runId: string; abort: () => Promise<void> }) => void;
     /** Re-reads the exact-head review claim in the daemon after child admission. */
     reviewInFlight?: () => string | undefined;
+    /** W1-T15455: asked after child admission: why the round yields to waiting reviews, or `undefined` to start it. */
+    reviewPrecedence?: () => string | undefined;
     beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
   }) => Promise<FixChildLaunch | undefined>;
   /** Hosts the existing retro subprocess's settle when its measured drain cost moves it. */
@@ -25551,6 +25571,7 @@ function effectiveReviewWidth(
   memoryPass: SharedHostMemoryPass | undefined = deps.sharedMemoryPass,
   flowReviewShare?: number,
   observeOrdinaryWidth?: (width: number) => void,
+  onWidthReason?: (reason: string) => void,
 ): number {
   const min = Math.max(1, Math.trunc(policy.reviewLaneMin));
   const max = Math.max(min, Math.trunc(policy.reviewLaneMax));
@@ -25566,6 +25587,7 @@ function effectiveReviewWidth(
       ...(observeOrdinaryWidth === undefined ? {} : {
         observeOrdinaryWidth: (width: number) => observeOrdinaryWidth(Math.min(max, Math.max(min, Math.trunc(width)))),
       }),
+      ...(onWidthReason === undefined ? {} : { onWidthReason }),
     });
     if (!Number.isFinite(selected)) throw new Error(`non-finite width ${JSON.stringify(selected)}`);
     return Math.min(flowReviewShare ?? max, Math.max(flowReviewShare === undefined ? min : 0, Math.trunc(selected)));
@@ -26986,11 +27008,14 @@ async function runSweepPinned(
   const fullReviewQueueDepth = fullReviewCandidates?.length;
   if (fullReviewQueueDepth !== undefined) noteIdleReviewDemand(fullReviewQueueDepth, openPrs.length, now);
   const flowShares = deps.repairAdmissionSurface === "light" ? undefined : readSweepFlowShares(deps, policy);
+  // W1-T15455: as in the light pass, the child-admission check reads this pass's own width decision, not the ledger's row.
+  let fullPassWidth: PassWidthDecision | undefined = fullReviewQueueDepth === undefined || deps.selectAdaptiveReviewWidth === undefined
+    ? undefined : { reason: undefined };
   let ordinaryReviewWidth: number | undefined;
   const measurePassReviewWidth = (queueDepth: number | undefined, at: number, share?: number) => queueDepth === undefined
     ? undefined
     : effectiveReviewWidth(deps, policy, queueDepth, at, ledgerLines, fullRepairActiveWorkers, memoryPass, share,
-      width => { ordinaryReviewWidth ??= width; });
+      width => { ordinaryReviewWidth ??= width; }, (reason) => { fullPassWidth = { reason }; });
   const fullReviewLanes = measurePassReviewWidth(fullReviewQueueDepth, now, flowShares?.review);
   let measuredFullWidth = fullReviewLanes;
   let measuredFlow = flowShares;
@@ -27073,6 +27098,10 @@ async function runSweepPinned(
     fullReviewCandidates ?? [], fullReviewQueue);
   let capacityClaim = buildCapacityClaim();
   let precedenceQueue = fullReviewQueue;
+  // W1-T15455: as in the light pass, a head a light pass holds a lane for or a hosted review child runs on is under review,
+  // not waiting, so it never holds a fix child.
+  if (fullRepairAdmission !== undefined) recordChildAdmissionReading(now, ledgerLines, (fullReviewCandidates ?? []).filter((pr) =>
+    !lightPassReservedHeads.has(lightPassHeadKey(pr)) && !childReviewRunsForHead(pr.prNumber, pr.headSha)), fullReviewQueue, fullPassWidth);
   const claimFixAdmission = capacityClaim ? (pr: OpenPrView) => {
     try {
       // W1-T13991: a head moved under a round that no longer holds the branch replaces that round's spent charge.
@@ -28102,7 +28131,7 @@ async function runSweepPinned(
           const checked = readReviewAtFixDispatch(pr, deps.ledgerPath, undefined, true);
           envelope.evidence.reviewInFlight = checked;
           return checked.reviewRun;
-        } });
+        }, reviewPrecedence: () => fixChildPrecedenceHold(pr.prNumber, deps.now?.() ?? systemClock.now(), undefined, log) });
       hosted = await (slot === undefined ? launchHostedFix() : slot.run(launchHostedFix));
       launched = hosted !== undefined && !("abandoned" in hosted);
     } catch (error) {
@@ -28141,6 +28170,16 @@ async function runSweepPinned(
     if (hosted === undefined) return false;
     if ("abandoned" in hosted) {
       if (hosted.reason === "review-in-flight") return deferFixForReview(pr, claim, hosted.reviewRun, dedupeKey);
+      if (hosted.reason === "review-precedence") {
+        // W1-T15455: reviews go first; the round stays queued and the next pass re-derives it.
+        claim.release();
+        // The row carries a CodeQL round's dedupe key: its key row was written before this admission, and the yield voids it,
+        // so the next pass re-derives the unchanged head instead of reading it as dispatched.
+        log(FIX_CLAIM_YIELDED_STEP, { surface: "child-admission", pr_number: pr.prNumber, head_sha: pr.headSha,
+          cause: "review_precedence", reason: hosted.detail, admission_run_id: hosted.runId, admission_waited_ms: hosted.waitedMs,
+          ...(dedupeKey === undefined ? {} : { dedupe_key: dedupeKey }) });
+        return hosted.detail;
+      }
       claim.release();
       appendLine(deps.ledgerPath, {
         run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: "sweep.fix.dispatch_failed",
@@ -34926,9 +34965,13 @@ async function runSweepLightPassCore(
   );
   const activeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
   const flowShares = readSweepFlowShares(deps, policy);
+  // W1-T15455: the child-admission check decides on THIS pass's width decision. Its review.capacity row is written after
+  // the selection read above, so the newest row in that read is an earlier decision's (a memory-pressure cut read as
+  // host-worker-budget, or the reverse). With no adaptive selector, the ledger's row decides. The claim gate is unchanged.
+  let passWidth: PassWidthDecision | undefined = deps.selectAdaptiveReviewWidth === undefined ? undefined : { reason: undefined };
   let ordinaryLightWidth: number | undefined;
   const policySemanticBound = effectiveReviewWidth(deps, policy, queueDepth, now, selectionLedgerLines, activeWorkers, memoryPass,
-    flowShares?.review, width => { ordinaryLightWidth = width; });
+    flowShares?.review, width => { ordinaryLightWidth = width; }, (reason) => { passWidth = { reason }; });
   const { bound: semanticBound, inFlight: reviewsInFlight } = reviewAdmissionBound(policySemanticBound, flowShares);
   const expediteShare = reviewExpediteShare(policySemanticBound);
   let expeditedInFlight = expeditedReviewsInFlight();
@@ -35139,6 +35182,15 @@ async function runSweepLightPassCore(
     },
     log: deps.log,
   });
+  // W1-T15455: for the child-admission check, the heads that wait are the whole open set's (the CLI batches split review
+  // heads from fixes, so a fix-only batch's own list holds none), less every head under review: one a light pass holds a
+  // lane for (this one's admissions included) or one a hosted review child runs on. The claim gate still reads its batch.
+  const precedenceWaiting = selectReviewAdmissions(
+    queuePrs.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)) && !childReviewRunsForHead(pr.prNumber, pr.headSha)),
+    policy, now, outcomes, queuePrs.length, undefined, needsPerson, queuedAt, yieldReReviews, selectionLedgerLines,
+    reviewIsExpedited, Infinity,
+  ).spawning;
+  recordChildAdmissionReading(now, selectionLedgerLines, precedenceWaiting, [], passWidth);
   const claimFixAdmission = countedYieldingFixClaim("light", deps.claimFixAdmission ?? repairAdmission.claim, selectionLedgerLines, now, deps.log, refillTail);
   const selectedNumbers = new Set<number>([
     ...spawning.map((p) => p.prNumber),
