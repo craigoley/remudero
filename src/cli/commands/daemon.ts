@@ -127,7 +127,7 @@ import { ensureWorkerKeychain, sweepStaleWorkerHomes, workerKeychainPaths } from
 import { acquireDrainLock, DrainLockError } from "../../lib/drain-lock.js";
 import { createLedgerRotationCache } from "../../lib/ledger-rotation-cache.js";
 import { abortStandby, acquireLockWhenFree, awaitPromotion, leaveExitCodeForEntrypoint, logPromoted, standbyPorts,
-  type StandbyOptions, type StandbyPorts } from "../../lib/daemon-standby.js";
+  standbyDir, type StandbyOptions, type StandbyPorts } from "../../lib/daemon-standby.js";
 import { createDaemonHandoff, daemonSlotsDir, type DaemonHandoff } from "../../lib/daemon-handoff.js";
 import { DAEMON_LABEL } from "../../lib/launchd.js";
 import { createSlotPreparer } from "../../lib/serve-slots.js";
@@ -3678,7 +3678,7 @@ export function successorProvenBy(step: string): boolean {
 }
 
 /** The marker a promoted standby writes once its post-lock plan sync succeeded. */
-export const standbySyncedPath = (stateDir: string, runId: string): string => join(stateDir, "standby", `${runId}.synced`);
+export const standbySyncedPath = (stateDir: string, runId: string): string => join(standbyDir(stateDir), `${runId}.synced`);
 
 /** The restart exit code launchd's KeepAlive restarts (stale code or heap pressure). */
 export const RESTART_EXIT_CODE = 75;

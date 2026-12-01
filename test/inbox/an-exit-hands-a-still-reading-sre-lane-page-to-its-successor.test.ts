@@ -9,6 +9,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { closeDaemonCleanup, isLaunchdDaemonJob, RESTART_EXIT_CODE, restartSuccessorProven, standbySyncedPath, SUCCESSOR_PROOF_STEP, sreLanePageHandoff,
   successorMarkingLog, successorProvenBy } from "#src/cli/commands/daemon.js";
+import { standbyDir } from "#src/lib/daemon-standby.js";
 import type { IssueGateway } from "#src/lib/escalate.js";
 import {
   escalateSreLaneUnresolved,
@@ -49,7 +50,8 @@ function exitWithPage(beforeExit?: (page: ReturnType<typeof sreLanePageHandoff>)
 }
 
 function markSynced(runId: string): void {
-  mkdirSync(join(stateDir, "standby"), { recursive: true });
+  // Match daemon-standby's production layout on a fresh state root.
+  mkdirSync(standbyDir(stateDir), { recursive: true });
   writeFileSync(standbySyncedPath(stateDir, runId), "1\n");
 }
 
