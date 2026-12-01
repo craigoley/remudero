@@ -13366,7 +13366,12 @@ const sharedReviewHeadHolds = new Map<string, number>();
 
 /** Record the hold before pending publication, and release it when the review exits. The command and
  * its inner review can hold the same run independently. A failure to create the file stops acquisition. */
-export function holdReviewHead(pr: { prUrl: string; headSha: string }, scope?: ReviewHeadHoldScope): () => void {
+export interface ReviewHeadHoldIo {
+  /** Removes an ended record; absent, `rmSync(path, { force: true })`. */
+  remove?: (path: string) => void;
+}
+
+export function holdReviewHead(pr: { prUrl: string; headSha: string }, scope?: ReviewHeadHoldScope, io: ReviewHeadHoldIo = {}): () => void {
   const key = reviewHeadHoldKey(pr.prUrl, pr.headSha);
   const path = scope === undefined ? undefined : reviewHeadHoldPath(pr.prUrl, pr.headSha, scope);
   if (scope !== undefined && path !== undefined) {
@@ -13385,10 +13390,12 @@ export function holdReviewHead(pr: { prUrl: string; headSha: string }, scope?: R
   let released = false;
   return () => {
     if (released) return;
-    // The record goes first: an unlink that throws leaves this hold and its bookkeeping in place, so the caller sees the
-    // failure and a retried release removes the record. Marked released before the unlink, the ended review read live.
+    // The record ends before it is removed. Production releases once (the settlement callback never retries), so a
+    // record whose unlink the kernel denies must already read as ended: the file is rewritten in place (no directory
+    // write needed), and a reader skips an ended or half-written record. Only when neither step lands does the release
+    // throw, with this hold and its bookkeeping left in place.
     const sharedRemaining = path === undefined ? undefined : sharedReviewHeadHolds.get(path)! - 1;
-    if (path !== undefined && sharedRemaining === 0) rmSync(path, { force: true });
+    if (path !== undefined && sharedRemaining === 0) endReviewHeadHoldRecord(path, scope!.runId, io);
     released = true;
     const remaining = localReviewHeadHolds.get(key)! - 1;
     if (remaining > 0) localReviewHeadHolds.set(key, remaining);
@@ -13397,6 +13404,21 @@ export function holdReviewHead(pr: { prUrl: string; headSha: string }, scope?: R
     if (sharedRemaining > 0) sharedReviewHeadHolds.set(path, sharedRemaining);
     else sharedReviewHeadHolds.delete(path);
   };
+}
+
+function endReviewHeadHoldRecord(path: string, runId: string, io: ReviewHeadHoldIo): void {
+  let ended = false;
+  try {
+    writeFileSync(path, JSON.stringify({ ended: true, run_id: runId }));
+    ended = true;
+  } catch {
+    // The removal below still ends the hold; if it fails too, its error reaches the caller.
+  }
+  try {
+    (io.remove ?? ((target: string) => rmSync(target, { force: true })))(path);
+  } catch (error) {
+    if (!ended) throw error;
+  }
 }
 
 export function reviewHeadHeldHere(prUrl: string, headSha: string): boolean {
@@ -13436,7 +13458,7 @@ export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts:
       // A malformed record carries no process identity.
       continue;
     }
-    if (!record || record.head_sha !== headSha || typeof record.pr_url !== "string" ||
+    if (!record || (record as { ended?: unknown }).ended === true || record.head_sha !== headSha || typeof record.pr_url !== "string" ||
         (opts.prUrl !== undefined && record.pr_url.toLowerCase() !== opts.prUrl.toLowerCase())) continue;
     const holder = record.holder;
     if (typeof record.run_id !== "string" || record.run_id.length === 0 || !holder || !Number.isSafeInteger(holder.pid) ||

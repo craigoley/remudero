@@ -5161,6 +5161,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             return false;
           }
           log("sweep.fix.head_adopted", heads);
+          control?.onHeadAdopted?.(moved.adopted);
           return await dispatchFix(moved.adopted, moved.evidence, onPhase, control);
         }
         if (adoptedMovedFixHeads.has(pr) || childAdoptedFixHeads.has(pr)) {
@@ -22455,6 +22456,8 @@ export interface DetachedFixControl {
   hosted?: true;
   /** W1-T15005: told when the dispatch defers on a moved head, the one other `false` answer beside a review yield. */
   onHeadMovedDeferred?: () => void;
+  /** W1-T15111: told the head a dispatch adopted after its own head read, so a hosted child can read that head's review hold. */
+  onHeadAdopted?: (pr: OpenPrView) => void;
 }
 
 export interface FixCiWaitHandoff {
@@ -23292,6 +23295,8 @@ export async function childMergeFacts(
  */
 export async function recheckFixDispatch(
   envelope: FixDispatchEnvelope, ports: FixDispatchRecheckPorts,
+  /** W1-T15111: told each head the recheck adopts, before it reads anything more, so a refusal can still read its hold. */
+  onHeadAdopted?: (pr: OpenPrView) => void,
 ): Promise<{ ok: true; adopted?: FixDispatchEnvelope } | { ok: false; reason: string }> {
   const refuse = (reason: string) => ({ ok: false as const, reason });
   const timed = <T>(stage: string, run: () => T): T => timedFixStage(ports.log, ports.stageClock, envelope.pr, stage, run);
@@ -23304,6 +23309,7 @@ export async function recheckFixDispatch(
     let adopted: FixDispatchEnvelope | undefined;
     if (live.headSha !== envelope.pr.headSha) {
       if (!envelope.evidence.resumeCi) adopted = await conflictedChildHeadAdoption(envelope, live, ports.readMergeFacts ?? childMergeFacts);
+      if (adopted !== undefined) onHeadAdopted?.(adopted.pr);
       if (adopted !== undefined && (await ports.readLivePr(envelope.pr.prUrl))?.headSha !== adopted.pr.headSha) adopted = undefined;
       if (adopted === undefined) return refuse(`the PR head moved from ${envelope.pr.headSha} to ${live.headSha ?? "an unreadable head"}`);
     }
@@ -23339,27 +23345,51 @@ export async function runFixDispatchChild(inputs: Record<string, unknown>, deps:
 
 async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefined, deps: FixDispatchChildPorts): Promise<void> {
   if (decided === undefined) throw new Error("fix dispatch refused: the spec carries no readable decision envelope");
-  // W1-T15111: a review can take its hold after this child spawned. Read the hold before any network read, and again when the
-  // recheck refuses, so a slow or failed GitHub read never turns a live review into a refused child.
+  // W1-T15111: a review can take its hold after this child spawned. The child reads the hold before any network read, and
+  // EVERY refusal or error before the branch claim reads it again, for each head the child has held (the decided head, a head
+  // its recheck adopted, a head dispatchFix adopted). So no early exit (a timed-out read, an unreadable plan, a refused
+  // admission) turns a live review into a refused child. After the claim a round ran, and its outcome stands.
+  const heads: OpenPrView[] = [decided.pr];
   const deferredForLiveReview = (): boolean => {
     if (deps.reviewInFlight === undefined) return false;
-    let reviewRun: string | undefined;
-    try {
-      reviewRun = deps.reviewInFlight(decided.pr);
-    } catch (error) {
-      const reason = `the review head hold could not be read (${String((error as Error)?.message ?? error)})`;
-      deps.log("sweep.fix.child_refused", { pr_number: decided.pr.prNumber, head_sha: decided.pr.headSha, reason });
-      throw new Error(`fix dispatch refused: ${reason}`);
+    for (const pr of [...heads].reverse()) {
+      let reviewRun: string | undefined;
+      try {
+        reviewRun = deps.reviewInFlight(pr);
+      } catch (error) {
+        const reason = `the review head hold could not be read (${String((error as Error)?.message ?? error)})`;
+        deps.log("sweep.fix.child_refused", { pr_number: pr.prNumber, head_sha: pr.headSha, reason });
+        throw new Error(`fix dispatch refused: ${reason}`);
+      }
+      if (reviewRun === undefined) continue;
+      deps.log(FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, { pr_number: pr.prNumber, head: pr.headSha, head_sha: pr.headSha,
+        review_run: reviewRun, ...(decided.dedupeKey === undefined ? {} : { dedupe_key: decided.dedupeKey }) });
+      return true;
     }
-    if (reviewRun === undefined) return false;
-    deps.log(FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, { pr_number: decided.pr.prNumber, head: decided.pr.headSha,
-      head_sha: decided.pr.headSha, review_run: reviewRun, ...(decided.dedupeKey === undefined ? {} : { dedupe_key: decided.dedupeKey }) });
-    return true;
+    return false;
   };
   if (deferredForLiveReview()) return;
-  const rechecked = await recheckFixDispatch(decided, deps);
+  const claim = { taken: false };
+  // A refusal before the claim is written only once the hold is read: a deferral replaces it.
+  const refusals: [string, Record<string, unknown> | undefined][] = [];
+  const log: FixDispatchChildPorts["log"] = (step, extra) => {
+    if (step === "sweep.fix.child_refused" && !claim.taken) refusals.push([step, extra]);
+    else deps.log(step, extra);
+  };
+  try {
+    await runRecheckedFixDispatchChild(decided, { ...deps, log }, heads, claim);
+  } catch (error) {
+    if (!claim.taken && deferredForLiveReview()) return;
+    for (const [step, extra] of refusals) deps.log(step, extra);
+    throw error;
+  }
+  for (const [step, extra] of refusals) deps.log(step, extra);
+}
+
+async function runRecheckedFixDispatchChild(decided: FixDispatchEnvelope, deps: FixDispatchChildPorts, heads: OpenPrView[],
+  claim: { taken: boolean }): Promise<void> {
+  const rechecked = await recheckFixDispatch(decided, deps, (adopted) => { heads.push(adopted); });
   if (!rechecked.ok) {
-    if (deferredForLiveReview()) return;
     deps.log("sweep.fix.child_refused", { pr_number: decided.pr.prNumber, head_sha: decided.pr.headSha, reason: rechecked.reason });
     throw new Error(`fix dispatch refused: ${rechecked.reason}`);
   }
@@ -23431,7 +23461,9 @@ async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefi
         deps.onPhase?.(phase);
         deps.log("sweep.fix.child_phase", { pr_number: envelope.pr.prNumber, head_sha: envelope.pr.headSha, phase });
       },
-      { signal: new AbortController().signal, admissionSinceMs: envelope.admissionSinceMs, handOffCiWait: true, hosted: true, ...recording },
+      { signal: new AbortController().signal, admissionSinceMs: envelope.admissionSinceMs, handOffCiWait: true, hosted: true, ...recording,
+        onBranchClaim: () => { claim.taken = true; recording.onBranchClaim?.(); },
+        onHeadAdopted: (adopted) => { heads.push(adopted); } },
     );
     const outcome = ownedRound === undefined ? await dispatch()
       : await dispatchRecordingOwnedRound(dispatch, () => deps.log(OWNED_CONFLICT_ROUND_STEP, {
