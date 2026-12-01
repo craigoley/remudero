@@ -7844,6 +7844,11 @@ function sharedReviewRun(pr: Pick<OpenPrView, "headSha" | "prUrl">, ledgerPath: 
   return liveReviewHeadHolders(ledgerPath, pr.headSha, { prUrl: pr.prUrl })[0]?.run_id;
 }
 
+/** W1-T15111: the run id of a review holding `pr`'s head beside `ledgerPath` in any process, or `undefined` when none holds it. */
+export function liveReviewOfHead(pr: Pick<OpenPrView, "headSha" | "prUrl">, ledgerPath: string): string | undefined {
+  return sharedReviewRun(pr, ledgerPath);
+}
+
 function readReviewAtFixDispatch(
   pr: Parameters<typeof reviewInFlightOnHead>[0],
   ledgerPath: string,
@@ -23224,6 +23229,9 @@ export interface FixDispatchChildPorts {
   readMergeFacts?: (prUrl: string) => Promise<{ mergeable?: string; headSha?: string }>;
   /** W1-T13427: the clock each step's elapsed_ms is read from; absent, performance.now. */
   stageClock?: () => number;
+  /** W1-T15111: the run id of a review that holds this head now, in any process ({@link liveReviewOfHead}), or `undefined`.
+   *  The child reads it before any network read and again when its recheck refuses. A read that throws refuses the child. */
+  reviewInFlight?: (pr: Pick<OpenPrView, "headSha" | "prUrl">) => string | undefined;
 }
 
 export type FixDispatchRecheckPorts = Pick<FixDispatchChildPorts, "readLivePr" | "readTask" | "hold" | "readMergeFacts" | "log" | "stageClock">;
@@ -23331,8 +23339,27 @@ export async function runFixDispatchChild(inputs: Record<string, unknown>, deps:
 
 async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefined, deps: FixDispatchChildPorts): Promise<void> {
   if (decided === undefined) throw new Error("fix dispatch refused: the spec carries no readable decision envelope");
+  // W1-T15111: a review can take its hold after this child spawned. Read the hold before any network read, and again when the
+  // recheck refuses, so a slow or failed GitHub read never turns a live review into a refused child.
+  const deferredForLiveReview = (): boolean => {
+    if (deps.reviewInFlight === undefined) return false;
+    let reviewRun: string | undefined;
+    try {
+      reviewRun = deps.reviewInFlight(decided.pr);
+    } catch (error) {
+      const reason = `the review head hold could not be read (${String((error as Error)?.message ?? error)})`;
+      deps.log("sweep.fix.child_refused", { pr_number: decided.pr.prNumber, head_sha: decided.pr.headSha, reason });
+      throw new Error(`fix dispatch refused: ${reason}`);
+    }
+    if (reviewRun === undefined) return false;
+    deps.log(FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, { pr_number: decided.pr.prNumber, head: decided.pr.headSha,
+      head_sha: decided.pr.headSha, review_run: reviewRun, ...(decided.dedupeKey === undefined ? {} : { dedupe_key: decided.dedupeKey }) });
+    return true;
+  };
+  if (deferredForLiveReview()) return;
   const rechecked = await recheckFixDispatch(decided, deps);
   if (!rechecked.ok) {
+    if (deferredForLiveReview()) return;
     deps.log("sweep.fix.child_refused", { pr_number: decided.pr.prNumber, head_sha: decided.pr.headSha, reason: rechecked.reason });
     throw new Error(`fix dispatch refused: ${rechecked.reason}`);
   }
@@ -23385,7 +23412,11 @@ async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefi
     }
     refuseOnHold("before the fix dispatch");
     // W1-T15111: an owned-conflict round hosted here records its worker round as the in-process round does.
-    const ownedRound = envelope.evidence.ownedConflictRound;
+    // An adopted head's conflict paths were never read: the sweep's paths describe the head it decided on, so the round row
+    // names that head instead of carrying its paths under the adopted SHA into the next head's progress history.
+    const ownedRound = envelope.evidence.ownedConflictRound === undefined || rechecked.adopted === undefined
+      ? envelope.evidence.ownedConflictRound
+      : (({ paths: _decidedPaths, ...rest }) => ({ ...rest, decided_head_sha: decided.pr.headSha }))(envelope.evidence.ownedConflictRound);
     const dispatch = (recording: Pick<DetachedFixControl, "onBranchClaim" | "onHeadMovedDeferred"> = {}) => effects.dispatchFix(
       envelope.pr, { ...envelope.evidence, ...(envelope.dedupeKey === undefined ? {} : { codeqlDedupeKey: envelope.dedupeKey }),
         ...(effects.fixProgressJudge === undefined ? {} : { progressJudge: effects.fixProgressJudge }) },

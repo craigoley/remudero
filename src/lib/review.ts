@@ -13385,17 +13385,17 @@ export function holdReviewHead(pr: { prUrl: string; headSha: string }, scope?: R
   let released = false;
   return () => {
     if (released) return;
+    // The record goes first: an unlink that throws leaves this hold and its bookkeeping in place, so the caller sees the
+    // failure and a retried release removes the record. Marked released before the unlink, the ended review read live.
+    const sharedRemaining = path === undefined ? undefined : sharedReviewHeadHolds.get(path)! - 1;
+    if (path !== undefined && sharedRemaining === 0) rmSync(path, { force: true });
     released = true;
     const remaining = localReviewHeadHolds.get(key)! - 1;
     if (remaining > 0) localReviewHeadHolds.set(key, remaining);
     else localReviewHeadHolds.delete(key);
-    if (path === undefined) return;
-    const sharedRemaining = sharedReviewHeadHolds.get(path)! - 1;
+    if (path === undefined || sharedRemaining === undefined) return;
     if (sharedRemaining > 0) sharedReviewHeadHolds.set(path, sharedRemaining);
-    else {
-      sharedReviewHeadHolds.delete(path);
-      rmSync(path, { force: true });
-    }
+    else sharedReviewHeadHolds.delete(path);
   };
 }
 

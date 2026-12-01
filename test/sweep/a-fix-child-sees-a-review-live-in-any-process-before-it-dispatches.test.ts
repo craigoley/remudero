@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -254,6 +254,60 @@ test("W1-T15111 criterion 1: a fix child defers on a live review when its GitHub
   assert.deepEqual(deferrals(quiet.rows), [], "no review, no deferral");
 });
 
+test("W1-T15111 criterion 1: a fix child defers on a live review when its live PR read fails", async (t) => {
+  // The production child (src/run-task.ts runFixDispatchWork) reads the PR's live state before dispatchFix. That read can time
+  // out, and a review that took its hold after the spawn must still defer the round instead of refusing the child.
+  const run = async (d: ReturnType<typeof dispatcher>, readPr: () => Promise<unknown>) => {
+    const planPath = join(d.root, "tasks.yaml");
+    writeFileSync(planPath, "[]");
+    const envelope = sweep.buildFixDispatchEnvelope(d.pr, decidedEvidence(), { fixKey: `${TASK}@${HEAD}`, decidedAtMs: 1 });
+    const childRows: Row[] = [];
+    const settled = await withLiveWritesAllowed(() => runDetachedWork(
+      { kind: "fix-dispatch", prNumber: d.pr.prNumber, headSha: HEAD, inputs: { envelope: JSON.parse(JSON.stringify(envelope)) } },
+      { runId: "fixture-fix-child", taskId: TASK }, {
+        config: { root: d.root } as Config, planPath,
+        planSnapshot: () => ({ plan: loadPlan(planPath), staleDispatch: false }),
+        readPr: readPr as never,
+        hold: () => undefined, claimFixAdmission: () => ({ admitted: true }),
+        dispatcher: () => ({ dispatchFix: d.effects.dispatchFix! }),
+        log: (step: string, extra?: Record<string, unknown>) => { childRows.push({ step, ...extra }); },
+      })).then(() => undefined, (error: unknown) => error);
+    return { childRows, settled };
+  };
+  const timedOut = async () => { throw new Error("gh pr view timed out"); };
+
+  // A hold taken while the live PR read is in flight: the read then times out.
+  const lateRun = "review-PR15111-live-read";
+  let releaseLate: (() => void) | undefined;
+  const late = dispatcher(t);
+  t.after(() => releaseLate?.());
+  const during = await run(late, async () => {
+    releaseLate = sweep.holdReviewOfHead({ prUrl: PR_URL, headSha: HEAD }, { ledgerPath: late.ledgerPath, runId: lateRun });
+    return timedOut();
+  });
+  assert.equal(during.settled, undefined, "a deferral settles the child; it is not a refusal");
+  assert.deepEqual(deferrals(during.childRows).map((row) => [row.head_sha, row.review_run]), [[HEAD, lateRun]],
+    "THE CLAIM: the hold is read again when the live PR read fails");
+  assert.equal(during.childRows.some((row) => row.step === "sweep.fix.child_refused"), false);
+  assert.equal(late.seen.claimKeys, 0);
+
+  // A hold that already stands when the child starts: no network read is made at all.
+  const held = dispatcher(t);
+  const review = await otherProcessReview(t, held.ledgerPath, HEAD, false);
+  let reads = 0;
+  const before = await run(held, async () => { reads++; return timedOut(); });
+  assert.equal(before.settled, undefined);
+  assert.equal(reads, 0, "the hold is read before the live PR read");
+  assert.deepEqual(deferrals(before.childRows).map((row) => row.review_run), [review.runId]);
+
+  // With no review, the failed read still refuses the child.
+  const quiet = dispatcher(t);
+  const refused = await run(quiet, timedOut);
+  assert.match(String(refused.settled), /fix dispatch refused: the recheck could not read its evidence/);
+  assert.deepEqual(deferrals(refused.childRows), []);
+  assert.ok(refused.childRows.some((row) => row.step === "sweep.fix.child_refused"));
+});
+
 test("W1-T15111 criterion 1: a fix child that adopts a moved head defers on a review of the new head", async (t) => {
   // The sweep decided against HEAD; the head moved to MOVED, which another process is now reviewing.
   const d = dispatcher(t, MOVED);
@@ -352,6 +406,30 @@ test("W1-T15111 criterion 2: liveness comes from the holder with no time bound",
   assert.throws(() => liveReviewHeadHolders(killed.ledgerPath, HEAD, { ...read, probe: {
     ...probe, generation: () => ({ ...containerGeneration, initStart: "unknown" }),
   } }), /could not identify this process generation/);
+});
+
+test("W1-T15111 criterion 2: a release whose unlink fails stays retryable, so an ended review never reads live", async (t) => {
+  // The holder process stays up (as the daemon does). If the record's unlink throws, the release must not already count
+  // itself done: a retry after the fault clears has to remove the record, or the ended review defers rounds for good.
+  const d = dispatcher(t);
+  const release = sweep.holdReviewOfHead({ prUrl: PR_URL, headSha: HEAD }, { ledgerPath: d.ledgerPath, runId: "review-unlink-fault" });
+  const dir = reviewHeadHoldDir(d.ledgerPath);
+  const [name] = readdirSync(dir);
+  const recordPath = join(dir, name!);
+  const record = readFileSync(recordPath, "utf8");
+  // Fault: the path cannot be unlinked (a non-empty directory stands where the record was; this fails even for root).
+  rmSync(recordPath);
+  mkdirSync(recordPath);
+  writeFileSync(join(recordPath, "pin"), "");
+  assert.throws(release, "the failed unlink reaches the caller");
+  // The fault clears and the record is back, as before the release.
+  rmSync(recordPath, { recursive: true });
+  writeFileSync(recordPath, record);
+  assert.equal(liveReviewHeadHolders(d.ledgerPath, HEAD).length, 1, "positive control: the record reads live while held");
+  release();
+  assert.deepEqual(liveReviewHeadHolders(d.ledgerPath, HEAD), [], "THE CLAIM: the retried release removes the record");
+  assert.equal(existsSync(recordPath), false);
+  release();
 });
 
 test("W1-T15111 criterion 2: an unreadable record directory refuses the round instead of reading as no review", async (t) => {
@@ -461,4 +539,6 @@ test("W1-T15111 criterion 3: the hosted conflicted path records its owned-confli
     },
   });
   assert.deepEqual(adoptedRounds.map((row) => row.head_sha), [MOVED], "the attempt is recorded against the adopted head");
+  assert.deepEqual(adoptedRounds.map((row) => [row.paths, row.decided_head_sha]), [[undefined, HEAD]],
+    "the decided head's conflict paths never ride under the adopted head; the row names the head they came from");
 });
