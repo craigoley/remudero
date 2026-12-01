@@ -52,7 +52,7 @@ import { fixedClock } from "./clock.js";
 
 import { daemonOwnedProcess, openLearnedReservation, readValidationClassEstimate, treeMembers, type LearnedReservation, type ValidationClassEstimate } from "./host-memory-learning.js";
 import { DEFAULT_WALK_LIMITS, defaultListProcesses, MEMORY_ADMISSION_LOCK_BUSY, ownedMemoryRunBinding, withMemoryAdmissionLock, type HostMemoryReading, type ProcessListing, type WorkerClass } from "./host-memory-ledger.js";
-import { rankDemand, type HostMemoryPriorityPolicy } from "./host-memory-priority.js";
+import { MERGE_DISTANCE_PRIORITY_PROPOSAL, MERGE_DISTANCE_SHADOW_STEP, rankDemand, type HostMemoryPriorityPolicy } from "./host-memory-priority.js";
 import {
   defaultShadowMemoryPorts,
   evaluateShadowMemory,
@@ -239,6 +239,9 @@ export interface AdmissionRequest {
   /** A "defer" caller's own pass cadence, and when it was last due if this process has not asked before (a restart).
    *  The due time seeds the streak at this process's first observed deferral, never a first ask's admission. */
   deferral?: { cadenceMs: number; cadenceBasis: "measured" | "carried" | "scheduled"; samples?: number; dueSinceMs?: number };
+  /** W1-T15397: the run child's lane (run-child-reservation.ts passes it), so the distance-to-merge shadow row names
+   *  which advisory lane held a place. Decides nothing. */
+  lane?: string;
 }
 
 export type AdmissionOutcome =
@@ -353,6 +356,8 @@ interface Waiter {
   instance: string;
   workerClass: WorkerClass;
   waitingSinceMs: number;
+  /** W1-T15397: reported on the distance-to-merge shadow row only. */
+  lane?: string;
 }
 
 const waiting: Waiter[] = [];
@@ -676,7 +681,8 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
     const since = open?.waitingSinceMs ?? Math.min(startedAt, request.sinceMs ?? startedAt);
     const askedSince = open?.askedSinceMs ?? startedAt;
     const seededSince = open === undefined && due !== undefined ? Math.min(startedAt, due) : undefined;
-    waiter = { instance: root, workerClass: request.workerClass, waitingSinceMs: since };
+    waiter = { instance: root, workerClass: request.workerClass, waitingSinceMs: since,
+      ...(typeof request.lane === "string" && request.lane ? { lane: request.lane } : {}) };
     waiting.push(waiter);
     const ownRunId = typeof request.runId === "string" && request.runId.trim() ? request.runId : undefined;
     const ownTaskId = typeof request.taskId === "string" && request.taskId.trim() ? request.taskId : undefined;
@@ -705,6 +711,29 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
       }
     };
     finishQueueObservation = () => { if (observationId !== undefined) observeQueue("settled", null, null, null); };
+    // W1-T15397 — SHADOW: where the distance-to-merge order would put a different start at the head. Only the waiter at
+    // the actual head writes, once per (actual head, would-be head) pair it sees, so one disagreement is one row per
+    // process, not one per waiter or per back-off step. A failure here is diagnostic loss and never touches admission.
+    const distanceSeen = new Set<string>();
+    const observeDistanceRank = (ranked: readonly Waiter[], at: number): void => {
+      try {
+        const self = waiter;
+        if (self === undefined || ranked[0] !== self || ranked.length < 2) return;
+        const distanceRanked = rankDemand(waiting, MERGE_DISTANCE_PRIORITY_PROPOSAL, at);
+        const wouldHead = distanceRanked[0];
+        if (wouldHead === undefined || wouldHead === self) return;
+        const pair = `${self.workerClass}\u0000${wouldHead.workerClass}\u0000${wouldHead.waitingSinceMs}`;
+        if (distanceSeen.has(pair)) return;
+        distanceSeen.add(pair);
+        const describe = (w: Waiter) => ({ worker_class: w.workerClass, lane: w.lane ?? null, waited_ms: Math.max(0, at - w.waitingSinceMs) });
+        write({ step: MERGE_DISTANCE_SHADOW_STEP, worker_class: self.workerClass, lane: self.lane ?? null,
+          queue_size: ranked.length, actual_head: describe(self), would_head: describe(wouldHead),
+          would_position_of_actual_head: distanceRanked.indexOf(self) + 1,
+          actual_order: ranked.map((w) => w.workerClass), would_order: distanceRanked.map((w) => w.workerClass) });
+      } catch {
+        // Deliberate diagnostic loss: the shadow order must never admit, hold or reorder a start.
+      }
+    };
     let noted = false;
     let ledgeredKey: string | undefined;
     let lastKey = "queued";
@@ -836,6 +865,9 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
             }
             return { inputs, verdict, tier, admitAs, agedBlock, ownTail, validationFailure, validationBasis, starvation };
           });
+          // W1-T15397: the shadow row is written only once this step's decision is made, so its append (which can rotate the
+          // ledger) never changes the evidence the decision it shadows reads.
+          observeDistanceRank(ranked, now);
           if (validation && request.signal?.aborted) return abandoned();
           if (validationFailure) return refuse(validationFailure);
           lastKey = verdict.reasons.join("+") || tier;

@@ -9,7 +9,7 @@ import { systemClock, type Clock } from "./clock.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { gardenLedgerBucket, runGardenAsync, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec } from "./gardener.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
-import { readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { ledgerRotationDigests, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook } from "./ledger-union.js";
 import { FLAKE_INCIDENT_POLICY, flakeIncidentOriginFile } from "./flake-incident-gardener.js";
 
 /**
@@ -267,8 +267,39 @@ interface FlakeEvidence {
   complete: boolean;
 }
 
+/** The two steps the flake evidence reads. */
+export const TEST_GARDEN_FLAKE_STEPS: readonly string[] = ["test.flake_retry", "flake_incident.filed"];
+/** Bump whenever {@link testGardenRotationDigests}' reduce changes. */
+export const TEST_GARDEN_DIGEST_VERSION = "1";
+export const TEST_GARDEN_FLAKE_DIGEST_HOLDER = "test-garden.flake";
+
+/**
+ * W1-T15515: the flake read's archived rotations, answered from durable digests ({@link ledgerRotationDigests}), reduced
+ * to {@link TEST_GARDEN_FLAKE_STEPS}. A test garden pass is a fresh garden child process every time, and before this
+ * every pass gunzipped and parsed every archived rotation to keep two steps' rows. OBSERVED 2026-12-01 on the fleet
+ * host: 24 test garden passes (124 wall-minutes) in 24 h over 324 rotations (1,335 MiB gzipped), while the host ran
+ * 10.26 cores of demand on 8. A rotation is written once, so a later pass decompresses only rotations cut since the
+ * last one; the rows are the full read's. Only a line naming a wanted step (or a torn one) is parsed.
+ */
+export function testGardenRotationDigests(stateDir: string, fsDeps?: LedgerGrepFsDeps): LedgerRotationHook {
+  const wanted = new Set(TEST_GARDEN_FLAKE_STEPS);
+  const rawPattern = new RegExp([...TEST_GARDEN_FLAKE_STEPS.map((name) => JSON.stringify(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "^[^{]", "[^}]$"].join("|"));
+  return ledgerRotationDigests(stateDir, (rows) => rows.filter((row) => wanted.has(row.step as string)),
+    { holder: TEST_GARDEN_FLAKE_DIGEST_HOLDER, reducerVersion: TEST_GARDEN_DIGEST_VERSION, rawPattern }, fsDeps).rotationRecords;
+}
+
+/** The flake evidence's union read. Archived rotations come from {@link testGardenRotationDigests} (W1-T15515);
+ *  an injected hook replaces them, and `null` reads every archive. */
+export function readTestGardenFlakeRows(
+  stateDir: string,
+  rotationRecords: LedgerRotationHook | null = testGardenRotationDigests(stateDir),
+): ReturnType<typeof readLedgerUnionRecordsSync> {
+  return readLedgerUnionRecordsSync(stateDir, { step: [...TEST_GARDEN_FLAKE_STEPS], refuseIncomplete: true,
+    ...(rotationRecords === null ? {} : { rotationRecords }) });
+}
+
 function flakeEvidence(stateDir: string, now: number, testFiles: string[]): FlakeEvidence {
-  const read = readLedgerUnionRecordsSync(stateDir, { step: ["test.flake_retry", "flake_incident.filed"], refuseIncomplete: true });
+  const read = readTestGardenFlakeRows(stateDir);
   const current = { files: Object.fromEntries(testFiles.map(file => [file, file])) };
   const runs = new Map<string, Set<number>>(), lastRetry = new Map<string, number>(), incidents = new Map<string, string>();
   for (const row of read.rows) {
