@@ -17,6 +17,7 @@ import {
 } from "#src/lib/review-reasons-mirror.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
+import { fakeGitDataGitHub } from "#test/helpers/fake-github.js";
 
 type Row = Record<string, unknown>;
 
@@ -39,55 +40,9 @@ function posted(o: { ts: string; head?: string; attempt: string; state?: string;
   };
 }
 
-/** An in-memory GitHub over the git-data API: every call is recorded, and a write can be made to fail. */
-function fakeGithub(o: { private?: boolean; visibility?: string; failOn?: RegExp } = {}) {
-  const calls: Array<{ args: string[]; body?: unknown }> = [];
-  const refs = new Map<string, string>();
-  const commits = new Map<string, { tree: string; parents: string[] }>();
-  const trees = new Map<string, Map<string, string>>();
-  let n = 0;
-  const failOn = { pattern: o.failOn };
-  const api: MirrorApi = async (args, body) => {
-    calls.push({ args, ...(body === undefined ? {} : { body }) });
-    const method = args.includes("--method") ? args[args.indexOf("--method") + 1]! : "GET";
-    const path = args.find((a) => a.startsWith("repos/"))!;
-    if (failOn.pattern?.test(`${method} ${path}`)) throw new Error(`HTTP 422: ${method} ${path} refused`);
-    const rest = path.replace(/^repos\/acme\/remudero-ops/, "");
-    if (method === "GET" && rest === "") return { private: o.private ?? true, ...(o.visibility === undefined ? { visibility: "private" } : { visibility: o.visibility }) };
-    const ref = /^\/git\/ref\/heads\/(.+)$/.exec(rest);
-    if (method === "GET" && ref) { const sha = refs.get(ref[1]!); if (!sha) throw new Error("HTTP 404: Not Found"); return { object: { sha } }; }
-    const commit = /^\/git\/commits\/(.+)$/.exec(rest);
-    if (method === "GET" && commit) return { sha: commit[1], tree: { sha: commits.get(commit[1]!)!.tree } };
-    if (method === "POST" && rest === "/git/trees") {
-      const b = body as { base_tree?: string; tree: Array<{ path: string; content: string }> };
-      const files = new Map(b.base_tree ? trees.get(b.base_tree) : []);
-      for (const e of b.tree) files.set(e.path, e.content);
-      const sha = `tree${++n}`; trees.set(sha, files); return { sha };
-    }
-    if (method === "POST" && rest === "/git/commits") {
-      const b = body as { tree: string; parents: string[] };
-      const sha = `commit${++n}`; commits.set(sha, { tree: b.tree, parents: b.parents }); return { sha };
-    }
-    const field = (name: string) => args[args.indexOf(args.find((a) => a.startsWith(`${name}=`))!)]!.slice(name.length + 1);
-    if (method === "POST" && rest === "/git/refs") {
-      const name = field("ref").replace("refs/heads/", "");
-      if (refs.has(name)) throw new Error("HTTP 422: Reference already exists");
-      refs.set(name, field("sha")); return {};
-    }
-    const patch = /^\/git\/refs\/heads\/(.+)$/.exec(rest);
-    if (method === "PATCH" && patch) {
-      const sha = field("sha");
-      const force = args.includes("force=true");
-      if (!force && !commits.get(sha)!.parents.includes(refs.get(patch[1]!)!)) throw new Error("HTTP 422: Update is not a fast forward");
-      refs.set(patch[1]!, sha); return {};
-    }
-    throw new Error(`unexpected call ${method} ${path}`);
-  };
-  const file = (path: string): string | undefined => {
-    const head = refs.get(REVIEW_REASONS_BRANCH);
-    return head === undefined ? undefined : trees.get(commits.get(head)!.tree)!.get(path);
-  };
-  return { api, calls, refs, file, failOn };
+/** The ops repository the mirror writes, served by the shared in-memory git-data GitHub. */
+function opsRemote(o: { private?: boolean; visibility?: string; failOn?: RegExp } = {}) {
+  return fakeGitDataGitHub({ owner: "acme", repo: "remudero-ops", fileBranch: REVIEW_REASONS_BRANCH, ...o });
 }
 
 function ports(rows: Row[], api: MirrorApi, destination: ReturnType<ReviewReasonsMirrorPorts["destination"]> = { owner: "acme", repo: "remudero-ops" }) {
@@ -101,7 +56,7 @@ function ports(rows: Row[], api: MirrorApi, destination: ReturnType<ReviewReason
 
 test("W1-T15465 criterion 1: a new review.posted row lands as review-reasons/pr-<n>/<head>.md with only the listed fields and the verbatim reason", async (t) => {
   await t.test("the file holds the PR, head, round, reviewer code, provider and model, verdict and each criterion's four fields", async () => {
-    const gh = fakeGithub();
+    const gh = opsRemote();
     const rows = [posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "review-PR41-1" }), posted({ ts: "2026-12-01T09:30:00.000Z", attempt: "review-PR41-2", head: HEAD2 })];
     const { ports: p } = ports(rows, gh.api);
     const result = await mirrorReviewReasons(p);
@@ -131,7 +86,7 @@ test("W1-T15465 criterion 1: a new review.posted row lands as review-reasons/pr-
   });
 
   await t.test("every pending head of one pass goes in ONE commit", async () => {
-    const gh = fakeGithub();
+    const gh = opsRemote();
     const { ports: p } = ports([posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a1" }), posted({ ts: "2026-12-01T09:01:00.000Z", attempt: "a2", head: HEAD2 })], gh.api);
     await mirrorReviewReasons(p);
     assert.equal(gh.calls.filter((c) => c.args.includes("POST") && c.args.some((a) => a.endsWith("/git/commits"))).length, 1);
@@ -162,7 +117,7 @@ test("W1-T15465 criterion 1: a new review.posted row lands as review-reasons/pr-
 
 test("W1-T15465 criterion 2: a mirrored review is never written again, and a failed push leaves it pending with one failure row", async (t) => {
   await t.test("a second pass over the same reviews writes nothing", async () => {
-    const gh = fakeGithub();
+    const gh = opsRemote();
     const { ports: p, logged } = ports([posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a1" })], gh.api);
     await mirrorReviewReasons(p);
     assert.deepEqual(logged.map((r) => [r.step, r.review_key, r.pr_number, r.head_sha, r.round]), [[REVIEW_REASONS_MIRRORED_STEP, "a1", 41, HEAD, 1]]);
@@ -172,7 +127,7 @@ test("W1-T15465 criterion 2: a mirrored review is never written again, and a fai
   });
 
   await t.test("a new attempt at a mirrored head re-renders that head with both rounds, once", async () => {
-    const gh = fakeGithub();
+    const gh = opsRemote();
     const rows = [posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a1" })];
     const { ports: p, logged } = ports(rows, gh.api);
     await mirrorReviewReasons(p);
@@ -184,7 +139,7 @@ test("W1-T15465 criterion 2: a mirrored review is never written again, and a fai
   });
 
   await t.test("a failed push writes one mirror_failed row naming the error, and the next pass mirrors what it left", async () => {
-    const gh = fakeGithub({ failOn: /^PATCH|^POST .*\/git\/refs$/ });
+    const gh = opsRemote({ failOn: /^PATCH|^POST .*\/git\/refs$/ });
     const { ports: p, logged } = ports([posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a1" }), posted({ ts: "2026-12-01T09:01:00.000Z", attempt: "a2", head: HEAD2 })], gh.api);
     const failed = await mirrorReviewReasons(p);
     assert.equal(failed.state, "failed");
@@ -198,7 +153,7 @@ test("W1-T15465 criterion 2: a mirrored review is never written again, and a fai
   });
 
   await t.test("a ledger that cannot be read in full writes one failure row and pushes nothing", async () => {
-    const gh = fakeGithub();
+    const gh = opsRemote();
     const { ports: p, logged } = ports([], gh.api);
     p.readRows = () => { throw new Error("the ledger union is incomplete"); };
     assert.equal((await mirrorReviewReasons(p)).state, "failed");
@@ -207,7 +162,7 @@ test("W1-T15465 criterion 2: a mirrored review is never written again, and a fai
   });
 
   await t.test("a branch another writer moved is a failed fast-forward, not an overwrite", async () => {
-    const gh = fakeGithub();
+    const gh = opsRemote();
     const rows = [posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a1" })];
     const { ports: p, logged } = ports(rows, gh.api);
     await mirrorReviewReasons(p);
@@ -225,7 +180,7 @@ test("W1-T15465 criterion 2: a mirrored review is never written again, and a fai
 
 test("W1-T15465 criterion 3: invariant:mirror-changes-nothing — no status, comment or PR, only the review-reasons ref, a private destination, and a daemon that runs exactly as without it", async (t) => {
   await t.test("every call is a read, a tree, a commit or the review-reasons ref; nothing posts a status, comment or pull request", async () => {
-    const gh = fakeGithub();
+    const gh = opsRemote();
     const rows = [posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a1" })];
     const { ports: p } = ports(rows, gh.api);
     await mirrorReviewReasons(p);
@@ -244,13 +199,13 @@ test("W1-T15465 criterion 3: invariant:mirror-changes-nothing — no status, com
 
   await t.test("a destination GitHub does not report private receives nothing, re-checked before every push", async () => {
     for (const meta of [{ private: false }, { private: true, visibility: "internal" }, { private: false, visibility: "public" }]) {
-      const gh = fakeGithub(meta);
+      const gh = opsRemote(meta);
       const { ports: p, logged } = ports([posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a1" })], gh.api);
       assert.equal((await mirrorReviewReasons(p)).state, "failed");
       assert.equal(gh.calls.length, 1, "only the metadata read");
       assert.match(String(logged[0]!.error), /refused: GitHub does not report acme\/remudero-ops private/);
     }
-    const gh = fakeGithub();
+    const gh = opsRemote();
     const rows = [posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a1" })];
     const { ports: p } = ports(rows, gh.api);
     await mirrorReviewReasons(p);
@@ -260,7 +215,7 @@ test("W1-T15465 criterion 3: invariant:mirror-changes-nothing — no status, com
   });
 
   await t.test("no named destination writes nothing at all", async () => {
-    const gh = fakeGithub();
+    const gh = opsRemote();
     const { ports: p, logged } = ports([posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a1" })], gh.api, { off: "no private plan destination is named" });
     assert.deepEqual(await mirrorReviewReasons(p), { state: "off", reason: "no private plan destination is named" });
     assert.deepEqual([gh.calls.length, logged.length], [0, 0]);

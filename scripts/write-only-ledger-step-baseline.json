@@ -1407,6 +1407,8 @@
     "worktree_retire.would_retire"
   ],
   "recordOnly": {
+    "review_reasons.mirrored": "W1-T15465: one receipt per review whose verbatim reasons the mirror committed to the private ops repo's review-reasons branch; only the mirror re-reads it, to stay idempotent per review attempt.",
+    "review_reasons.mirror_failed": "W1-T15465: one evidence row per mirror pass that could not commit (refused privacy check, API error); the pending reviews are retried next pass, and only the mirror re-reads the row for its prior-failure count.",
     "sweep.base_delta_local": "W1-T15390: one evidence row per cut compare list the sweep re-reads from its local checkout (outcome, main, merge base, file count); the replaced list itself feeds the refresh decision, so nothing re-reads the row.",
     "fix.reproduction_check": "W1-T15206 records the proof-named test outcomes on the round, reviewed and base trees. The round_id joins the check to its fix dispatch for comparison with the next review verdict.",
     "inbox.draft_outbox_flush_deferred": "2026-11-29: the draft rung met a busy registry lock while flushing an earlier pass's receipts; they stay in the outbox for the next pass, so nothing re-reads the row.",
