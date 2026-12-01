@@ -14382,9 +14382,11 @@ export function reviewReuseReachReader(input: {
     const proofTitleFiles: string[] = [];
     let proofTestsComplete = true;
     for (const criterion of task.acceptance ?? []) {
-      const proof = (criterion.proof ?? "").trim();
-      const title = /^unit test:\s*(.+)$/.exec(proof)?.[1]?.trim();
-      if (!title || /^test\/[\w./-]+\.test\.[mc]?[jt]s$/.test(title)) continue;
+      const rawProof = (criterion.proof ?? "").trim();
+      const codeSpan = /^(`+)\s*([\s\S]*?)\s*\1$/.exec(rawProof);
+      const proof = (codeSpan?.[2] ?? rawProof).trim();
+      const title = /^unit test:\s*(.+)$/i.exec(proof)?.[1]?.trim();
+      if (!title || /^test\/[\w./-]+\.test\.[mc]?[jt]s$/i.test(title)) continue;
       const resolution = await resolveNameFilteredCandidatesAsync(input.repoRoot, title);
       if (resolution.status === "resolved") proofTitleFiles.push(...resolution.files);
       else proofTestsComplete = false;
