@@ -1171,7 +1171,7 @@ test("W1-T529: a budget floor stand-down leaves no refusal key so the head recov
     // the call would make pass 3 look like a storm this code did not cause.
     postReview: (p) => {
       attempts2.push(p);
-      appendFileSync(lp, `${JSON.stringify({ run_id: "SWEEP-2", task_id: p.taskId ?? "", step: "review.posted", head_sha: p.headSha })}\n`);
+      appendFileSync(lp, `${JSON.stringify({ run_id: "SWEEP-2", task_id: p.taskId ?? "", step: "review.posted", state: "success", head_sha: p.headSha })}\n`);
     },
   };
   await runSweep([ungatedGreen], deps2, DEFAULT_SWEEP_POLICY);
