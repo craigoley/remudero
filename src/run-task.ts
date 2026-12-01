@@ -30135,29 +30135,34 @@ export function tickReadReverificationDeps(tickRead: Pick<TickReadFacts, "merged
 
 export function buildDaemonReadRefresher(options: {
   read: (input: { plan: Plan; previousProjection?: Array<[string, StatusProjection]> }) => Promise<ReadGeneration<TickReadFacts>>;
+  readForCatalogReselection?: (input: { plan: Plan; previousProjection?: Array<[string, StatusProjection]> }) => Promise<ReadGeneration<TickReadFacts>>;
   plan: () => Plan;
   previous: () => Map<string, StatusProjection> | undefined;
   invalidate: () => void;
-  publish: (snapshot: ReadGeneration<TickReadFacts>) => void;
+  publish: (snapshot: ReadGeneration<TickReadFacts>, purpose?: "catalog-reselection") => void;
   ledgerPath: string;
   statusPath: string;
   log: (step: string, extra?: Record<string, unknown>) => void;
   /** W1-T14644: told where this read's projection spent its time; a read that measured nothing tells nothing. */
   observePhases?: (phases: ProjectPlanPhases) => void;
-}): (plan?: Plan) => Promise<MergedSet> {
-  return async (plan = options.plan()) => {
-    options.invalidate();
+}): (plan?: Plan, purpose?: "catalog-reselection") => Promise<MergedSet> {
+  return async (plan = options.plan(), purpose) => {
+    if (purpose !== "catalog-reselection") options.invalidate();
     const previous = options.previous();
-    const snapshot = await options.read({ plan, previousProjection: previous ? [...previous] : undefined });
+    const read = purpose === "catalog-reselection" ? options.readForCatalogReselection ?? options.read : options.read;
+    const snapshot = await read({ plan, previousProjection: previous ? [...previous] : undefined });
     if (snapshot.facts.projectionPhases) options.observePhases?.(snapshot.facts.projectionPhases);
-    applyTickCreditUpdates(snapshot.facts, options.ledgerPath, options.log);
-    const stage = `${options.statusPath}.${process.pid}.tmp`;
-    mkdirSync(dirname(options.statusPath), { recursive: true });
-    writeFileSync(stage, JSON.stringify({ generated_at: new Date().toISOString(),
-      note: "Machine-owned projection derived from GitHub. tasks.yaml is never rewritten.",
-      tasks: Object.fromEntries(snapshot.facts.projection) }) + "\n");
-    renameSync(stage, options.statusPath);
-    options.publish(snapshot);
+    // A speculative catalog read supplies eligibility for this selection, without publishing durable status or credit.
+    if (purpose !== "catalog-reselection") {
+      applyTickCreditUpdates(snapshot.facts, options.ledgerPath, options.log);
+      const stage = `${options.statusPath}.${process.pid}.tmp`;
+      mkdirSync(dirname(options.statusPath), { recursive: true });
+      writeFileSync(stage, JSON.stringify({ generated_at: new Date().toISOString(),
+        note: "Machine-owned projection derived from GitHub. tasks.yaml is never rewritten.",
+        tasks: Object.fromEntries(snapshot.facts.projection) }) + "\n");
+      renameSync(stage, options.statusPath);
+    }
+    options.publish(snapshot, purpose);
     const merged = new Set(snapshot.facts.projection.filter(([, projection]) => projection.merged).map(([id]) => id));
     return (id) => merged.has(id);
   };
