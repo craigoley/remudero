@@ -16,6 +16,22 @@ export const REVIEW_RECORDED_STEP = "review.recorded";
 /** The withhold text the shadow puts on every verdict it returns: not a reason, only "this run publishes nothing". */
 export const SHADOW_NO_PUBLICATION = "reviewer-health shadow: no publication";
 
+/**
+ * W1-T15438 A: the withhold the shadow returns. An unreadable task-id reservation (judgeReview's
+ * `taskIdOwnershipWithheld`) is a real withhold the publishing path holds on; the shadow stops before that hold, so it
+ * carries the reason itself. Only a verdict nothing withheld takes the no-publication label.
+ */
+export function shadowVerdictWithheld(verdict: Pick<ReviewVerdict, "taskIdOwnershipWithheld">): string {
+  return verdict.taskIdOwnershipWithheld ?? SHADOW_NO_PUBLICATION;
+}
+
+/** The record's real withhold reason, or null when the verdict is postable. The no-publication label is no reason, but
+ *  it never masks one: a verdict that still carries `taskIdOwnershipWithheld` is withheld for it. */
+export function recordWithheldReason(result: Pick<ShadowReviewResult, "verdictWithheld" | "taskIdOwnershipWithheld">): string | null {
+  if (result.verdictWithheld !== undefined && result.verdictWithheld !== SHADOW_NO_PUBLICATION) return result.verdictWithheld;
+  return result.taskIdOwnershipWithheld ?? null;
+}
+
 /** The judging code's freshness when the verdict was reached. A stale reading names the code that judged and why it
  *  is stale; an unreadable one, why. Only `fresh` may be posted. */
 export type ReviewerCodeReading =
@@ -94,7 +110,7 @@ export function reviewDecisionRecord(input: {
     reviewer_code: input.reviewerCode,
     reviewer_outcome: reviewerOutcome,
     evaluator_provenance: evaluatorProvenance ?? null,
-    withheld: verdictWithheld === undefined || verdictWithheld === SHADOW_NO_PUBLICATION ? null : verdictWithheld,
+    withheld: recordWithheldReason({ verdictWithheld, taskIdOwnershipWithheld: rest.taskIdOwnershipWithheld }),
     verdict,
     recorded_at: input.now.toISOString(),
     recorded_host: input.host ?? hostname(),
@@ -116,7 +132,7 @@ export type ReviewDecisionRecordRead = { ok: true; record: ReviewDecisionRecord 
  * checked, required or optional. The first gap is named.
  */
 type Kind =
-  | "string" | "text" | "boolean" | "sha" | "digest" | "timestamp" | "positive integer" | "count"
+  | "string" | "text" | "boolean" | "sha" | "digest" | "decision digest" | "timestamp" | "positive integer" | "count"
   | { readonly nullable: Kind; readonly what: string }
   | { readonly oneOf: readonly string[]; readonly what: string }
   | { readonly optional: Kind }
@@ -128,6 +144,9 @@ type Schema = Readonly<Record<string, Kind>>;
 const SHA = /^[0-9a-f]{40}$/;
 /** A versioned sha-256 digest, as reviewInputDigest ("v2:") and requiredSemanticDecisionDigest write them. */
 const DIGEST = /^[a-z][a-z0-9-]*:[0-9a-f]{64}$/;
+/** W1-T15438 B: a decision digest is versioned, or the bare sha-256 hex runReview writes when a hosted-proof receipt
+ *  binds it (`createHash("sha256")...digest("hex")`). Nothing else. */
+const DECISION_DIGEST = /^(?:[a-z][a-z0-9-]*:)?[0-9a-f]{64}$/;
 /** `Date#toISOString`'s own form, as the writer stamps `recorded_at`. */
 const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
@@ -139,7 +158,6 @@ const PROOF_EXEC_OUTCOMES = Object.keys({
   inconclusive_load: true, sandbox_start_failed: true, executed_stale: true, base_unreadable: true, not_yet_built: true,
   stale_self_path: true,
 } satisfies Record<ProofExecOutcome, true>);
-const REVIEWER_CODE_STATUSES = Object.keys({ fresh: true, stale: true, unreadable: true } satisfies Record<ReviewerCodeReading["status"], true>);
 
 const nullableString: Kind = { nullable: "string", what: "a string" };
 /** `ReviewEvaluatorProvenance` (src/lib/review.ts): each key it declares, each a string or null. */
@@ -170,12 +188,12 @@ const REVIEWER_CODE: Kind = { by: "status", variants: {
   fresh: { status: "string", codeSha: "sha" },
   stale: { status: "string", codeSha: "sha", reason: "string" },
   unreadable: { status: "string", reason: "string" },
-} };
+} satisfies Record<ReviewerCodeReading["status"], Schema> };
 const RECORD: Schema = {
   version: "positive integer",
   pr_url: "string", owner: "string", repo: "string", pr_number: "positive integer", head_sha: "sha",
   request_head_sha: "sha", ["task_id"]: "string", review_input_digest: "digest",
-  review_decision_digest: { nullable: "digest", what: "a digest" },
+  review_decision_digest: { nullable: "decision digest", what: "a digest" },
   reviewer_code: REVIEWER_CODE, reviewer_outcome: "string",
   evaluator_provenance: { nullable: { object: PROVENANCE, closed: true }, what: "an object" },
   withheld: { nullable: "string", what: "a reason" }, verdict: { object: VERDICT },
@@ -191,6 +209,7 @@ const SCALAR: Record<string, [(value: unknown) => boolean, string]> = {
   boolean: [(v) => typeof v === "boolean", "a boolean"],
   sha: [(v) => typeof v === "string" && SHA.test(v), "a full sha"],
   digest: [(v) => typeof v === "string" && DIGEST.test(v), "a sha-256 hex digest"],
+  "decision digest": [(v) => typeof v === "string" && DECISION_DIGEST.test(v), "a sha-256 hex digest"],
   timestamp: [(v) => typeof v === "string" && ISO_TIMESTAMP.test(v) && !Number.isNaN(Date.parse(v)), "an ISO timestamp"],
   "positive integer": [(v) => Number.isInteger(v) && (v as number) > 0, "a positive integer"],
   count: [(v) => Number.isInteger(v) && (v as number) >= 0, "a count"],
