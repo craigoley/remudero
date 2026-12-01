@@ -2315,8 +2315,12 @@ export async function runReview(host: ReviewCommandHost, args: {
           reviewerUnable = settled.unable;
           settledVerdictLines = settled.lines.flat();
           settledHistoryEvidence = settled.historyEvidence;
-          // A split always needs another review. Agreeing omissions can accompany a settled FAIL.
-          settledRequiresCompleteVerdicts = settled.hasUnresolvedSplit ||
+          // A no-majority split always needs complete verdicts. Also withhold when a disputed criterion's
+          // majority is `none`: a peer FAIL cannot turn that omitted judgment into proof-floor success. An
+          // omission shared by both samples is still compatible with a settled FAIL.
+          const disputedOmission = settled.votes.some((votes, i) => settled.settledVotes[i] === "none" &&
+            votes.some((sampleVote) => sampleVote !== votes[0]));
+          settledRequiresCompleteVerdicts = settled.hasUnresolvedSplit || disputedOmission ||
             (settled.settledVotes.includes("none") && !settled.semantic.includes(false));
         }
         // The reviewer is fresh (no resume) — reap its SDK scratchpad now, before

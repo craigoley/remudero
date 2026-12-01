@@ -151,6 +151,19 @@ test("W1-T15413 criterion 2: a flipped criterion takes a third sample and the ma
   assert.deepEqual(splitWithPeerFailure.settled[0]!.settled, ["fail", "none", "pass"]);
   assert.equal(splitWithPeerFailure.posted.length, 0, "a peer FAIL cannot let the proof floor publish a split criterion");
   assert.equal(splitWithPeerFailure.verdict.verdictWithheld, "required-semantic-incomplete-verdicts");
+
+  const disputedOmissionWithPeerFailure = await review(t, [
+    [unclassifiedFailure, fail(2), pass(3)].join("\n"),
+    { subtype: "error_max_turns" },
+    [unclassifiedFailure, pass(3)].join("\n"),
+  ], false);
+  assert.deepEqual(disputedOmissionWithPeerFailure.settled[0]!.votes, [
+    ["fail", "none", "fail"], ["fail", "none", "none"], ["pass", "none", "pass"],
+  ]);
+  assert.deepEqual(disputedOmissionWithPeerFailure.settled[0]!.settled, ["fail", "none", "pass"]);
+  assert.equal(disputedOmissionWithPeerFailure.posted.length, 0,
+    "a peer FAIL cannot make a disputed criterion's settled omission publish as a proof-floor PASS");
+  assert.equal(disputedOmissionWithPeerFailure.verdict.verdictWithheld, "required-semantic-incomplete-verdicts");
 });
 
 test("W1-T15413: each settled criterion carries history evidence from its majority supplier", () => {
