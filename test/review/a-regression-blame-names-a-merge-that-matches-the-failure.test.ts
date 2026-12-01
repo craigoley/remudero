@@ -206,11 +206,14 @@ test("W1-T15039 criterion 1 class: setup refusals reach the validation call's ar
 test("W1-T15039 criterion 2 class: console wording and layout do not change a recorded metadata refusal", async (t) => {
   const reason = "head-task-metadata-unavailable";
   const repo = gitRepo({ scope: t });
-  const reviewer = (message: string, wrap = false) => [
+  const reviewer = (message: string, wrap = false, status = "Task metadata is missing.") => [
     "export function review(input) {",
     "  if (!input.metadata) {",
-    `    log("review.semantic_setup_refused", { reason: "${reason}" });`,
     wrap ? `    console.error(\n      ${JSON.stringify(message)},\n    );` : `    console.error(${JSON.stringify(message)});`,
+    '    log("review.semantic_setup_refused", {',
+    `      reason: "${reason}",`,
+    "    });",
+    `    publishUnreadHoldFor(${JSON.stringify(status)});`,
     "    return 2;",
     "  }",
     "}",
@@ -239,6 +242,11 @@ test("W1-T15039 criterion 2 class: console wording and layout do not change a re
   assert.equal(await findOffendingMerge(git, formatting, quoting, [reason]), undefined);
   assert.equal(await findOffendingMerge(git, quoting, concatenated, [reason]), undefined);
   assert.equal((await findOffendingMerge(git, concatenated, dynamic, [reason]))?.sha, dynamic);
+  const pending = commit(repo, "reword the pending status after recording refusal (#216)", {
+    [command]: reviewer("Review needs the task metadata; see the ledger.", true, "Load the task definition to continue.")
+      .replace('"Review needs the task metadata; see the ledger."', '"Review needs the task metadata; " + prepareRefusal()'),
+  });
+  assert.equal(await findOffendingMerge(git, dynamic, pending, [reason]), undefined);
 });
 
 test("W1-T15039 criterion 1 class: an earlier assignment can change the semantic refusal guard", async (t) => {
@@ -295,6 +303,17 @@ test("W1-T15039 criterion 1 class: a multiline grouped refusal includes its chan
   const regressed = commit(repo, "refuse reviews with up to two criteria (#215)", { [emitter]: policy(2) });
   const git = async (args: string[]) => repo.git(...args);
   assert.equal((await findOffendingMerge(git, healthy, regressed, [signature]))?.sha, regressed);
+
+  const modulePolicy = (threshold: number, unrelated: string) => [
+    `const INITIAL_THRESHOLD = ${threshold};`,
+    "const MIN_CRITERIA = INITIAL_THRESHOLD;",
+    `export const label = "${unrelated}";`,
+    policy(0).replace("input.criteriaCount <= 0", "input.criteriaCount <= MIN_CRITERIA"),
+  ].join("\n");
+  const moduleHealthy = commit(repo, "read the same threshold from a module declaration (#217)", { [emitter]: modulePolicy(2, "core") });
+  commit(repo, "change an unrelated declaration (#218)", { [emitter]: modulePolicy(2, "console") });
+  const raised = commit(repo, "raise the guard through a module-level alias (#219)", { [emitter]: modulePolicy(3, "console") });
+  assert.equal((await findOffendingMerge(git, moduleHealthy, raised, [signature]))?.sha, raised);
 });
 
 test("W1-T15039 criterion 1 class: a classifier-table setup refusal emitted by run-task remains attributable", async (t) => {

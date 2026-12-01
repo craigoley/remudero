@@ -1171,21 +1171,24 @@ function reviewSignatureSpans(
   const constants = new Set([...clean.matchAll(/^[ \t]*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)(?:\s*:[^=\r\n]+)?\s*=[ \t]*(?:\([ \t]*)*["']([\w-]+)["']/gm)]
     .filter((match) => signature.includes(match[2])).map((match) => match[1]));
   const indentation = (line: string) => line.length - line.trimStart().length;
+  const records = expandGuard ? recordedReviewReasonSpans(clean) : [];
   const spans: ReviewSourceSpan[] = [];
   for (const [index, line] of lines.entries()) {
     const named = constants.size === 0 || kind === "template" ? undefined
       : /(?:\breason\s*:|\breturn\b)[ \t]*(?:\([ \t]*)*([A-Za-z_$][\w$]*)\s*(?=[;,)\s}]|$)/.exec(maskLiterals(line))?.[1];
     if (!emitsReviewSignature(line, signature, kind) && (named === undefined || !constants.has(named))) continue;
-    let start = index;
-    let end = index;
-    const indent = indentation(line);
-    for (let before = index - 1; before >= 0; before--) {
+    const record = records.find(({ start, end }) => start <= index + 1 && index + 1 <= end);
+    let start = (record?.start ?? index + 1) - 1;
+    let end = (record?.end ?? index + 1) - 1;
+    const indent = indentation(lines[start]!);
+    for (let before = start - 1; before >= 0; before--) {
       const previous = lines[before];
       if (previous.trim() === "" || indentation(previous) >= indent) continue;
       if (/^\s*if\s*\(/.test(previous)) {
         if (expandGuard) {
           start = before;
-          while (lines[end + 1]?.trim() && indentation(lines[end + 1]) > indentation(previous)) end++;
+          // Publication and diagnostics after the recorded reason cannot change it.
+          while (record === undefined && lines[end + 1]?.trim() && indentation(lines[end + 1]) > indentation(previous)) end++;
         }
       }
       break;
@@ -1262,6 +1265,28 @@ function staticReviewString(expression: Expression | PrivateIdentifier | SpreadE
   const left = staticReviewString(expression.left);
   const right = staticReviewString(expression.right);
   return left === undefined || right === undefined ? undefined : left + right;
+}
+
+const REVIEW_REASON_EVENTS = new Set(["review.reviewer.skipped", "review.semantic_setup_refused"]);
+
+function recordedReviewReasonSpans(source: string): ReviewSourceSpan[] {
+  if (![...REVIEW_REASON_EVENTS].some((event) => source.includes(event))) return [];
+  const parsed = parseMappedReview(source);
+  if (parsed === undefined) return [];
+  const spans: ReviewSourceSpan[] = [];
+  const visit = (node: Node) => {
+    if (node.type === "ExpressionStatement") {
+      const { expression } = node as ExpressionStatement;
+      if (expression.type === "CallExpression" && expression.callee.type === "Identifier" &&
+          expression.callee.name === "log" && REVIEW_REASON_EVENTS.has(staticReviewString(expression.arguments[0]) ?? "")) {
+        const span = mappedReviewSpan(parsed.map, node);
+        if (span !== undefined) spans.push(span);
+      }
+    }
+    for (const child of reviewAstChildren(node)) visit(child);
+  };
+  for (const node of parsed.tree.body) visit(node);
+  return spans;
 }
 
 /** Resolve grouped returns whose expression starts on a later line. Acorn keeps a
@@ -1658,12 +1683,15 @@ function semanticPolicyEmitterSpans(source: string, signature: readonly string[]
     return constant === null ? [] : [[constant[1], { value: constant[2], start: index + 1, end: index + 1 }] as const];
   }));
   const spans: ReviewSourceSpan[] = [];
-  for (const unit of topLevelUnits(source) ?? []) {
+  const references = new Set<string>();
+  const emitters = new Set<number>();
+  for (const unit of topLevelUnits(source) ?? mappedReviewUnits(source)) {
     if (unit.imports) continue;
     const body = lines.slice(unit.start - 1, unit.end);
     const code = body.join("\n");
     const refusal = reviewSignatureSpans(code, signature);
     if (refusal.length === 0) continue;
+    emitters.add(unit.start);
     const end = refusal.at(-1)!.end;
     // Include earlier input preparation and gates. A branch that returns only for a
     // different outcome cannot affect the requested interpolated refusal.
@@ -1683,6 +1711,7 @@ function semanticPolicyEmitterSpans(source: string, signature: readonly string[]
       if (gate === undefined) outcomes.clear();
       else outcomes.add(gate[2]);
     }
+    const declarationNames = unit.names ?? [];
     for (const [offset, line] of body.slice(0, end).entries()) {
       if (line.trim() === "") continue;
       if (literals.length === 0 && /^\s*(?:verdicts|unable)\??:/.test(line)) continue;
@@ -1693,11 +1722,16 @@ function semanticPolicyEmitterSpans(source: string, signature: readonly string[]
         if (value !== undefined && !outcomes.has(value)) continue;
         if (constant !== undefined) spans.push(constant);
       }
+      for (const reference of maskLiterals(line).match(/(?<![\w$.])[A-Za-z_$][\w$]*/g) ?? []) {
+        if (!declarationNames.includes(reference)) references.add(reference);
+      }
       const at = unit.start + offset;
       spans.push({ start: at, end: at });
     }
   }
-  return spans;
+  // Follow module-level inputs from the relevant lines, after excluding bypasses
+  // that return only for different outcomes.
+  return [...spans, ...reviewDeclarationUnits(source, references).filter((unit) => !emitters.has(unit.start))];
 }
 
 function directReviewEmitterSpans(path: string, source: string, signature: readonly string[]): ReviewSourceSpan[] {
