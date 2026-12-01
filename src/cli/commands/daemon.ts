@@ -1129,6 +1129,21 @@ export function catalogTaskExpedite(
   };
 }
 
+/**
+ * W1-T15462: a task's declared `ends_incidents`, read like {@link catalogTaskExpedite}: the public plan first, then the
+ * ops catalog only when its snapshot is ok. A task in neither declares none.
+ */
+export function catalogTaskEndsIncidents(
+  publicPlan: () => Plan | undefined, ops: () => OpsCatalogShadowInput | undefined,
+): (taskId: string) => readonly string[] | undefined {
+  return (taskId) => {
+    const declared = publicPlan()?.byId.get(taskId)?.ends_incidents;
+    if (declared?.length) return declared;
+    const snapshot = ops();
+    return snapshot?.outcome === "ok" ? snapshot.plan?.byId.get(taskId)?.ends_incidents : undefined;
+  };
+}
+
 /** W1-T14360: the freshness reading, with each pending commit tagged with the tasks its own Remudero-Task lines name. */
 export function withPendingCommitTasks(
   read: () => Promise<DaemonFreshness>, git: (args: string[]) => Promise<string>,
@@ -3134,6 +3149,7 @@ export async function daemonCommand(
           ? withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot))
           : withEscalationSpoolDrain(withLiveEditLadders(withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot)), { ...liveEditLadderWiring(config), ...freshnessRestartLadder(policy.values.freshnessRestart) }), escalationSpoolDrainWiring(config)),
         taskExpedite: catalogTaskExpedite(() => activePlanRef.current, currentOpsCatalog),
+        taskEndsIncidents: catalogTaskEndsIncidents(() => activePlanRef.current, currentOpsCatalog),
         // W1-T10919: read main's tree directly; a config-only fetch need not reset the consumer checkout.
         readTerminalPreDispatchRefusalRevisions: () => terminalPreDispatchRefusalRevisions(join(config.root, "state"), () => runnerConfigDigest(targetCheckoutRoot, "origin/main")),
         categorizedRefusalRejoinFor: (id) => lastProj?.get(id)?.categorizedRefusalRejoin,

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -13,6 +13,7 @@ import {
 } from "./helpers/sweep-test.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 import type { runFixRung } from "./helpers/run-task-test.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
@@ -102,25 +103,34 @@ test("freshness releases every best-effort cadence without losing its in-flight 
   }
 });
 
-test("a live detached fix entering its CI wait wakes the freshness drain before its bound", async () => {
-  const worker = gate();
-  const ci = gate();
-  const releases: Array<{ phase: string; taskId: string }> = [];
-  const sweep = await runSweepLightPass([{
+/** W1-T15474: the case's light pass. Give it a private `writeLedger()` path: the dispatch-time review read opens
+ *  `ledgerPath` itself, so a shared path reads whatever the host holds there. */
+function liveFixSweep(
+  ledgerPath: string, dispatchFix: NonNullable<Parameters<typeof runSweepLightPass>[1]["dispatchFix"]>, headSha = "head",
+) {
+  return runSweepLightPass([{
     prNumber: 5721, prUrl: "https://github.com/o/r/pull/5721", taskId: "FIX",
-    reviewState: "failure", checksState: "green", headSha: "head", priorStrikes: 0,
+    reviewState: "failure", checksState: "green", headSha, priorStrikes: 0,
     autoMergeArmed: false, lastActivityAt: new Date().toISOString(),
     unmetCriteria: [{ claim: "repair", proof: "unit test: repair", met: false, reason: "broken", proof_exec: "executed_fail" }],
   }], {
     arm: () => {}, close: () => {}, escalate: () => {},
-    readLedger: () => [], appendLine: () => {}, ledgerPath: "/unused", runId: "T5721",
-    dispatchFix: async (_pr, _evidence, onPhase) => {
-      assert.equal(typeof onPhase, "function", "the sweep forwards the phase seam to its detached fix");
-      await worker.promise;
-      onPhase!("ci-wait");
-      await ci.promise;
-      onPhase!("worker");
-    },
+    readLedger: () => [], appendLine: () => {}, ledgerPath, runId: "T5721",
+    dispatchFix,
+  });
+}
+
+test("a live detached fix entering its CI wait wakes the freshness drain before its bound", async () => {
+  const worker = gate();
+  const ci = gate();
+  const releases: Array<{ phase: string; taskId: string }> = [];
+  const { dir, path: ledgerPath } = writeLedger();
+  const sweep = await liveFixSweep(ledgerPath, async (_pr, _evidence, onPhase) => {
+    assert.equal(typeof onPhase, "function", "the sweep forwards the phase seam to its detached fix");
+    await worker.promise;
+    onPhase!("ci-wait");
+    await ci.promise;
+    onPhase!("worker");
   });
   let finished = false;
   const drain = drainDetachedSweepActions({
@@ -128,6 +138,7 @@ test("a live detached fix entering its CI wait wakes the freshness drain before 
   }).then((result) => { finished = true; return result; });
   try {
     assert.equal(sweep.length, 1);
+    assert.equal(sweep[0]!.actions[0]!.actionError, undefined, "the light pass dispatched its fake fix");
     for (let i = 0; i < 20; i++) await tick();
     assert.equal(finished, false, "a running worker still holds the drain");
     worker.release();
@@ -140,6 +151,39 @@ test("a live detached fix entering its CI wait wakes the freshness drain before 
     ci.release();
     await drain;
     await drainDetachedSweepActions();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W1-T15474 criterion 1: the live detached fix fixture dispatches its fake fix from a private ledger path", async () => {
+  const { dir, path: ledgerPath } = writeLedger();
+  let dispatched = 0;
+  try {
+    assert.ok(ledgerPath.startsWith(join(tmpdir(), RMD_TMP_PREFIX)), "the ledger path lives under this run's tmpdir");
+    assert.equal(readFileSync(ledgerPath, "utf8"), "", "the pass reads a private, empty ledger file");
+    const sweep = await liveFixSweep(ledgerPath, async () => { dispatched++; });
+    assert.equal(sweep[0]!.actions[0]!.actionError, undefined);
+    await waitFor(() => dispatched === 1);
+  } finally {
+    await drainDetachedSweepActions();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W1-T15474 criterion 2: a directory at the sweep's ledger path holds the live detached fix out of dispatch", async () => {
+  const { dir } = writeLedger();
+  let dispatched = 0;
+  try {
+    // Its own head: a pass refused at dispatch leaves its fix-dispatch key claimed for the rest of the process.
+    const sweep = await liveFixSweep(dir, async () => { dispatched++; }, "eisdir-head");
+    assert.match(sweep[0]!.actions[0]!.actionError ?? "", /EISDIR/);
+    assert.equal(sweep[0]!.actions[0]!.acted, false);
+    for (let i = 0; i < 20; i++) await tick();
+    assert.equal(dispatched, 0);
+    assert.equal(detachedSweepActionCount(), 0);
+  } finally {
+    await drainDetachedSweepActions();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

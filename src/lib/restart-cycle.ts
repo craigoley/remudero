@@ -38,6 +38,98 @@ export interface RestartCycleRow {
   standby_ready_ms?: number | null;
   /** Only on a handed-off cycle: the yield to the successor's first loop tick, the gap a cold boot left dark. */
   yield_to_first_tick_ms?: number | null;
+  /** W1-T15462: the union of this lifetime's {@link BLOCKED_ON_LOADED_CODE_STEP} intervals, clipped to the cycle from
+   *  its first material change to the successor's start; 0 when none. RECORD ONLY: it enters neither cost. */
+  blocked_on_loaded_code_ms: number;
+}
+
+/**
+ * W1-T15462: the running daemon's row for a recurrence of an incident that a merged, not yet loaded fix declares it
+ * ends (`ends_incidents` on the fix's task). since_ms is the fixing commit's first stale reading, until_ms the
+ * recurrence. No review, dispatch, fix or arm decision is gated on the daemon's boot sha, so the recurrence is the
+ * measurable blocked work.
+ */
+export const BLOCKED_ON_LOADED_CODE_STEP = "daemon.blocked_on_loaded_code";
+
+/** One pending commit's declared incidents: the task that names it and the fingerprints that task ends. */
+export interface PendingIncidentFix { sha: string; taskId: string; fingerprints: readonly string[] }
+
+export interface BlockedOnLoadedCodeRow {
+  what: "incident";
+  fingerprint: string;
+  incident_step: string;
+  since_ms: number;
+  until_ms: number;
+  fix_task_ids: string[];
+  fix_shas: string[];
+}
+
+/** The pending commits' tasks that declare incidents. A catalog that throws declares nothing for that task. */
+export function pendingIncidentFixes(
+  changes: readonly { sha: string; tasks?: readonly string[] }[] | undefined,
+  endsIncidentsOf: (taskId: string) => readonly string[] | undefined,
+): PendingIncidentFix[] {
+  const fixes: PendingIncidentFix[] = [];
+  for (const change of changes ?? []) {
+    for (const taskId of change.tasks ?? []) {
+      let fingerprints: readonly string[] | undefined;
+      try {
+        fingerprints = endsIncidentsOf(taskId);
+      } catch (error) {
+        // Fail closed: an unreadable catalog declares no incident, so no row claims blocked work.
+        void error;
+        continue;
+      }
+      if (fingerprints?.length) fixes.push({ sha: change.sha, taskId, fingerprints });
+    }
+  }
+  return fixes;
+}
+
+/** One row per incident.event or incident.sampled row that a pending fix declares, stamped after that fix's commit was
+ *  first read stale. A 16-hex declaration matches the fingerprints it prefixes. */
+export function blockedOnLoadedCodeRows(
+  lines: readonly string[], fixes: readonly PendingIncidentFix[], firstReadMs: (sha: string) => number | undefined,
+): BlockedOnLoadedCodeRow[] {
+  if (fixes.length === 0) return [];
+  const rows: BlockedOnLoadedCodeRow[] = [];
+  for (const raw of lines) {
+    if (!raw.includes('"incident.')) continue;
+    let row: Row;
+    try {
+      row = JSON.parse(raw) as Row;
+    } catch (error) {
+      // A torn line is no recurrence; the rows around it are still read.
+      void error;
+      continue;
+    }
+    if ((row.step !== "incident.event" && row.step !== "incident.sampled") || typeof row.fingerprint !== "string") continue;
+    const fingerprint = row.fingerprint;
+    const atMs = time(row);
+    if (!Number.isFinite(atMs)) continue;
+    const ending = fixes.filter(fix => {
+      const readMs = firstReadMs(fix.sha);
+      return readMs !== undefined && atMs > readMs && fix.fingerprints.some(declared => fingerprint.startsWith(declared));
+    });
+    if (ending.length === 0) continue;
+    rows.push({ what: "incident", fingerprint, incident_step: row.step, since_ms: Math.min(...ending.map(fix => firstReadMs(fix.sha)!)),
+      until_ms: atMs, fix_task_ids: [...new Set(ending.map(fix => fix.taskId))], fix_shas: [...new Set(ending.map(fix => fix.sha))] });
+  }
+  return rows;
+}
+
+/** The time covered by the rows' since..until intervals inside [fromMs, toMs]: a union, since one fix's rows share since_ms. */
+export function blockedOnLoadedCodeMs(rows: readonly Row[], fromMs: number, toMs: number): number {
+  const spans = rows.filter(row => row.step === BLOCKED_ON_LOADED_CODE_STEP && finite(row.since_ms) && finite(row.until_ms))
+    .map(row => [Math.max(fromMs, row.since_ms as number), Math.min(toMs, row.until_ms as number)] as const)
+    .filter(([from, to]) => to > from).sort((a, b) => a[0] - b[0]);
+  let total = 0, reach = -Infinity;
+  for (const [from, to] of spans) {
+    if (to <= reach) continue;
+    total += to - Math.max(from, reach);
+    reach = to;
+  }
+  return total;
 }
 
 const time = (row: Row): number => typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
@@ -256,5 +348,6 @@ export function restartCycleRow(rows: readonly Row[], startAtMs: number): Restar
     gave_up: { reviews, fix_rounds: fixes }, gave_up_age_ms: gaveUpMs,
     verdicts_posted: window.filter(r => r.row.step === "review.posted").length, verdict_gap_ms: gapMs, review_wait_ms: waitMs,
     waiting_cost_ms: sum([refusedMs, waitMs]), restart_cost_ms: sum([gapMs, gaveUpMs]), missing_parts: missing, ...handoff,
+    blocked_on_loaded_code_ms: blockedOnLoadedCodeMs(before.map(r => r.row), windowStart, startAtMs),
   };
 }

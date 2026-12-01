@@ -1442,6 +1442,7 @@ export function proofEngineDivergenceViolations(task: Task, opts: LintOpts = {})
  *  IS the literal path unless `nameFiltered`, and a grep-kind proof's path is the token after the
  *  `--` separator. A legacy fenced proof carries none, so it names no path here. */
 function proofScopePath(w: WhitelistedProof): string | undefined {
+  if (w.fileState) return w.fileState.path;
   if (w.kind === "test") return w.nameFiltered ? undefined : w.label;
   return w.args[1] === "--" ? w.args[3] : undefined;
 }

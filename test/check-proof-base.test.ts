@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { checkProofCommand, CHECK_PROOF_EXIT, verifyBaseGrepAbsence } from "#src/lib/check-proof.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 /** This repo's own root — used by the base_unknown test below, which needs a real `unit test:`
  *  proof (a `grep:`-only fixture dir cannot resolve one) rather than the throwaway single-file
@@ -65,6 +66,30 @@ function headFixture(content: string): string {
 const NEEDLE = "NEEDLE_TOKEN_W1_T912";
 const PROOF_ARGV = ["grep:", NEEDLE, "in", "src/marker.txt"];
 const FAKE_BASE_REF = "deadbeef0000000000000000000000000000000";
+
+test("a tracked-file check refuses to infer comparison from an unmaterialized base", (t) => {
+  const repo = gitRepo({ scope: t });
+  const proof = "file state: absent in removed.txt";
+  const result = runCheckProof([proof, "--base", "HEAD"], repo.dir, {
+    baseBlobDeps: {
+      addWorktree: () => { throw new Error("base checkout unavailable"); },
+      showBlob: () => { throw Object.assign(new Error("absent"), { status: 128 }); },
+    },
+  });
+  assert.equal(result.code, CHECK_PROOF_EXIT.execError);
+  assert.match(result.out, /tracked-file check needs the merge-base checkout/);
+});
+
+test("a line-count check can't compare if the base lacks a readable regular file", (t) => {
+  const repo = gitRepo({ scope: t });
+  const base = repo.git("rev-parse", "HEAD");
+  writeFileSync(join(repo.dir, "marker.txt"), "abc\n");
+  repo.git("add", "marker.txt");
+  repo.git("commit", "-qm", "add marker");
+  const result = runCheckProof(["file state: line-count 1 bYWJj in marker.txt", "--base", base], repo.dir);
+  assert.equal(result.code, CHECK_PROOF_EXIT.execError);
+  assert.match(result.out, /COULD NOT EXECUTE/);
+});
 
 // ── Acceptance #1: matches head, NOT base ⇒ reported as discriminating ───────────────────────────
 
