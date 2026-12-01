@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { loadDefaultPolicy } from "./policy.js";
 import { breMetacharsIn } from "./bre-metachars.js";
 import { classifyGrepZeroHit } from "./grep-zero-cause.js";
+import { executeFileStateCheckCli } from "./file-state-proof.js";
 import {
   BLOB_READ_OPTIONS, LS_TREE_OPTIONS, blobReadArgv, grepOnlyBaseTargets, lsTreeArgv, lsTreeRows, materialiseBaseGrepTree,
   type BaseGrepTreeReaders,
@@ -17,13 +18,20 @@ import { resolveTestPath, type TestPathResolverGit } from "./test-path-resolver.
 import {
   explainGrepProofRefusal, explainUnitTestProofRefusal, materialiseBaseProofBlobs,
   commentOnlyGrepProofRefusal, parseWhitelistedProof, resolveNameFilteredCandidates, narrowNameFilteredArgs, resolveProofTestPath, wrappedGrepPattern,
-  execWhitelistedProof, defaultProofSpawner, proofFailureTail, registerReviewerCheckout, type ProofSpawner,
+  execWhitelistedProof,
+  proofTrackedGrep, defaultProofSpawner, literalNodeTestTarget, proofFailureTail, registerReviewerCheckout, type ProofSpawner, type WhitelistedProof,
 } from "./review.js";
 
 const CHECK_PROOF_USAGE = "usage: rmd check-proof <proof> [--allow-full-suite] [--base <ref>] [--repo <owner/name>]";
 export const CHECK_PROOF_CHILD_ENTRY = "src/check-proof-main.ts";
 export const COMMENT_ONLY_DISCRIMINATION_LINE = "discrimination: executed_stale — every matching line is a comment";
 export const MISSING_EXPORT_OBSERVATION_FLAG = "--observe-missing-exports";
+
+function executeCliProof(proof: WhitelistedProof, cwd: string, spawn: ProofSpawner): ReturnType<typeof execWhitelistedProof> {
+  const timeout = checkProofTimeoutMs();
+  if (proof.fileState === undefined) return execWhitelistedProof(proof, cwd, timeout, spawn);
+  return executeFileStateCheckCli(proof.fileState, cwd, proofTrackedGrep(proof));
+}
 
 /** A missing materialised file alone proves nothing: independently read the literal Git tree. */
 export function verifyBaseGrepAbsence(
@@ -747,8 +755,8 @@ export function checkProofCommand(
   // own comment, unchanged) before this task; pattern is the element right before it, matching how
   // parseDialectGrep (review.ts) always compiles a `grep:` proof's args as `[..flags, "--", pattern,
   // path]`.
-  const grepTargetPath = w.kind === "grep" && w.args.length >= 1 ? w.args[w.args.length - 1] : undefined;
-  const grepPattern = w.kind === "grep" && w.args.length >= 2 ? w.args[w.args.length - 2] : undefined;
+  const grepTargetPath = !w.fileState && w.kind === "grep" && w.args.length >= 1 ? w.args[w.args.length - 1] : undefined;
+  const grepPattern = !w.fileState && w.kind === "grep" && w.args.length >= 2 ? w.args[w.args.length - 2] : undefined;
 
   // W1-T1224: the static BRE-metacharacter note used to print unconditionally on every non-pass
   // grep verdict, whether or not the pattern actually carried one — now gated (below) behind
@@ -839,10 +847,10 @@ export function checkProofCommand(
   }
   let diag: SpawnDiagnostics | undefined;
   const capturingSpawn: ProofSpawner = (command, spawnArgs, spawnCwd, spawnTimeoutMs) => {
-    const proofPaths = grepTargetPath === undefined
-      ? spawnArgs.filter((arg) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(arg))
-        .flatMap((arg) => globSync(arg, { cwd: spawnCwd }))
-      : [grepTargetPath];
+    const literal = literalNodeTestTarget(spawnArgs);
+    const proofPaths = grepTargetPath !== undefined ? [grepTargetPath] : literal !== undefined ? [literal]
+      : spawnArgs.filter((arg) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(arg))
+        .flatMap((arg) => globSync(arg, { cwd: spawnCwd }));
     const pathStatus = deps.pathStatus ?? ((cwd: string, path: string) => hostWorktreeGitAtTopLevel(
       cwd, ["--literal-pathspecs", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--", resolve(cwd, path)],
       { log: () => {} },
@@ -881,7 +889,7 @@ export function checkProofCommand(
 
   let outcome: "pass" | "fail" | "no-match";
   try {
-    outcome = execWhitelistedProof(w, process.cwd(), checkProofTimeoutMs(), capturingSpawn);
+    outcome = executeCliProof(w, process.cwd(), capturingSpawn);
   } catch (e) {
     // exec_error: a timeout, a spawn failure, or (grep only) exit 2 — "could not even look",
     // never treated as evidence of a failing proof (W1-T219). Same class of run the reviewer
@@ -976,6 +984,10 @@ export function checkProofCommand(
 
   function compareAgainstBase(base: BaseProofDir): number {
     const { baseCheckoutDir, baseUnreadablePaths } = base;
+    if (w!.fileState && base.baseIsCheckout !== true) {
+      console.log("discrimination: unknown — a tracked-file check needs the merge-base checkout");
+      return outcome === "pass" ? CHECK_PROOF_EXIT.execError : headExit;
+    }
     // W1-T9860: the base resolves the CITED path in its own tree, as buildBaseProofDir materialised it. A base that
     // cannot resolve it re-runs the head's proof, as if the plan had cited the moved path itself.
     const baseResolution = resolveProofTestPath(proof, process.cwd(), { tree: baseRef!, target });
@@ -986,7 +998,7 @@ export function checkProofCommand(
         : baseResolution.resolution !== undefined && "path" in baseResolution.resolution
           ? (parseWhitelistedProof(proof, target) ?? w!)
           : w!;
-    const baseGrepTargetPath = baseW.kind === "grep" && baseW.args.length >= 1 ? baseW.args[baseW.args.length - 1] : undefined;
+    const baseGrepTargetPath = !baseW.fileState && baseW.kind === "grep" && baseW.args.length >= 1 ? baseW.args[baseW.args.length - 1] : undefined;
     // baseGrepTargetPath mirrors grepProofTargetPath (review.ts, unexported): the argv's last element, read off the
     // base's own resolved proof. It equals the head's grepTargetPath unless a test moved between the two trees.
     // A grep tree holds a target only when the base had it and the read succeeded, so a missing one
@@ -1079,7 +1091,7 @@ export function checkProofCommand(
     };
     let baseOutcome: "pass" | "fail" | "no-match";
     try {
-      baseOutcome = execWhitelistedProof(baseW, baseCheckoutDir, checkProofTimeoutMs(), baseCapturingSpawn);
+      baseOutcome = executeCliProof(baseW, baseCheckoutDir, baseCapturingSpawn);
     } catch (e) {
       const loadOutput = (e as { loadOutput?: unknown }).loadOutput;
       printFailureOutput("base", baseDiag, baseDiag === undefined && typeof loadOutput === "string" ? proofFailureTail(loadOutput) : undefined);
@@ -1098,6 +1110,7 @@ export function checkProofCommand(
         `base:       COULD NOT EXECUTE — ${proofFailureTail(String((e as Error)?.message ?? e).split("\n")[0])} — an environment gap, never\n` +
           "            evidence either way, same as the reviewer's own base_unknown degrade.",
       );
+      if (baseW.fileState && outcome === "pass") return CHECK_PROOF_EXIT.execError;
       console.log("discrimination: unknown — reported verdict above stands unchanged");
       return headExit;
     }
