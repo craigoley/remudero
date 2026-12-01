@@ -10368,7 +10368,9 @@ export async function runDaemon(
     const refillProposals = new Set<Task>();
     // W1-T15171: an expedite proposal the start recheck refused, kept for the pool's readmit to park its lane.
     const refusedExpedites = new WeakMap<Task, { finished: Task; reason: string }>();
-    const revokedAdmissions = new WeakMap<Task, { finished?: Task; grow?: LaneGrow; isMerged?: MergedSet }>();
+    const revokedAdmissions = new WeakMap<Task, { finished?: Task; grow?: LaneGrow; isMerged?: MergedSet; initial?: boolean }>();
+    let initialPublicFallback: MergedSet | undefined;
+    let initialPublicReadmit = Promise.resolve();
     let newBuildHeld = false;
     let refillClosed: string | undefined;
     let phaseApiWindow = apiWindowHoldState;
@@ -10942,17 +10944,22 @@ export async function runDaemon(
           admission_stage: "contract_reoffer",
         });
       }
-      // Recheck only catalog-owned work against its immutable admission snapshot. Public work
-      // keeps the legacy path; no run identity or claim is fabricated for a held private task.
       const admissionSnapshot = refill === undefined ? planForBatch : refill.snapshot.plan;
-      if (!opsAdmissionStillCurrent(task, admissionSnapshot)) {
-        const supplemental = refill?.supplementalCatalog ||
-          (!isRefill && publicMergedBeforeRefresh !== undefined && admissionSnapshot !== publicPlanForBatch);
-        if (supplemental) {
+      if (!isRefill && publicMergedBeforeRefresh && admissionSnapshot !== publicPlanForBatch) {
+        // A revoked supplemental catalog invalidates the whole unstarted first wave, including public picks
+        // whose eligibility and packing were decided alongside the ops picks.
+        if (!initialPublicFallback && readRevokedOpsCatalog(admissionSnapshot)) {
+          initialPublicFallback = deps.restorePublicDispatchProjection?.() || publicMergedBeforeRefresh;
+        }
+        if (initialPublicFallback) {
+          revokedAdmissions.set(task, { grow: { target: laneCount, inFlight: inFlightTasks.size },
+            isMerged: initialPublicFallback, initial: true });
+          return false;
+        }
+      } else if (!opsAdmissionStillCurrent(task, admissionSnapshot)) {
+        if (refill?.supplementalCatalog) {
           const restored = deps.restorePublicDispatchProjection?.();
-          const grow = isRefill ? refill?.grow : { target: laneCount, inFlight: inFlightTasks.size };
-          revokedAdmissions.set(task, { finished: refill?.finished, grow,
-            isMerged: restored || (isRefill ? undefined : publicMergedBeforeRefresh) });
+          revokedAdmissions.set(task, { finished: refill.finished, grow: refill.grow, isMerged: restored || undefined });
         }
         return false;
       }
@@ -11013,7 +11020,12 @@ export async function runDaemon(
       const revoked = revokedAdmissions.get(task);
       if (revoked) {
         revokedAdmissions.delete(task);
-        return Promise.resolve().then(() => decideRefill(lane, revoked.finished, revoked.grow, undefined, { isMerged: revoked.isMerged }));
+        const reselect = () => decideRefill(lane, revoked.finished, revoked.grow, undefined, { isMerged: revoked.isMerged });
+        if (!revoked.initial) return Promise.resolve().then(reselect);
+        const next = initialPublicReadmit.then(reselect);
+        // Let the pool admit this replacement and account for its capacity before selecting the next lane.
+        initialPublicReadmit = next.then(() => new Promise<void>(resolve => setImmediate(resolve)), () => {});
+        return next;
       }
       const refused = refusedExpedites.get(task);
       if (!refused) return undefined;

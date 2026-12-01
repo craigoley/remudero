@@ -61,6 +61,7 @@ interface Scenario {
   advanceMs?: number;
   unmetDeps?: boolean;
   publicBlocked?: boolean;
+  publicAlternative?: string;
   onStart?: (id: string) => Promise<void>;
   onSleep?: (elapsedMs: number) => void;
   afterRefreshMerged?: (elapsedMs: number) => void;
@@ -82,6 +83,12 @@ async function dispatch(scenario: Scenario = {}) {
   let elapsedMs = 0;
   let sleeps = 0;
   const plan = catalog([PUBLIC, 3], ...resume.map((id): [string, number] => [id, 4]));
+  if (scenario.publicAlternative) {
+    const alternate = catalog([scenario.publicAlternative, 3]).tasks[0]!;
+    plan.byId.get(PUBLIC)!.files = [`src/${PUBLIC}.ts`, `src/${alternate.id}.ts`];
+    plan.tasks.push(alternate);
+    plan.byId.set(alternate.id, alternate);
+  }
   if (scenario.publicBlocked) plan.byId.get(PUBLIC)!.depends_on = ["W1-T9999"];
   if (scenario.expedite) {
     const expedite = catalog([EXPEDITE, 10]).tasks[0]!;
@@ -673,6 +680,35 @@ test("initial admission re-offers public work when a supplemental ops pick is re
       assert.equal(projected, learned);
       assert.deepEqual(result.starts.map(row => row.id), [PUBLIC]);
       assert.deepEqual(startsAt, [1]);
+    });
+  }
+});
+
+test("revoking a two-lane supplemental batch preserves the public first pick and max", async (t) => {
+  for (const learned of [true, false]) {
+    await t.test(learned ? "learned wait" : "zero-bound control", async () => {
+      const alternate = "W1-T9010";
+      const ops = catalog([OPS, 0.2]);
+      ops.byId.get(OPS)!.files = [`src/${PUBLIC}.ts`];
+      let observation: OpsTaskDispatchRead = PENDING;
+      let tick = 0;
+      const startedAt: { id: string; tick: number }[] = [];
+      await dispatch({
+        laneCount: 2, max: 1, publicAlternative: alternate, history: learned ? HISTORY : [],
+        ops: () => observation,
+        onLog: step => {
+          if (step === "daemon.tick") tick++;
+          if (step === "dispatch.refill_bound") observation = OFF;
+        },
+        onStart: async id => { startedAt.push({ id, tick }); },
+        deps: {
+          refreshMergedAsync: async () => {
+            if (observation === PENDING) observation = { ...COMPOSED, source: { ...COMPOSED.source, plan: ops } };
+            return () => false;
+          },
+        },
+      });
+      assert.deepEqual(startedAt, [{ id: PUBLIC, tick: 1 }]);
     });
   }
 });
