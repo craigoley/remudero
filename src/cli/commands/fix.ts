@@ -1660,7 +1660,13 @@ async function fixLearnedArmsFor(
       if (pending === undefined || !evidence.context) return;
       const fields = pending;
       pending = undefined;
-      ledger.log("fix.routing_decision", { ...strike, ...fixStoodAsideContextFields(evidence.context, served), ...fields });
+      // The decision row is the rung's evidence, never a precondition: a failed write changes no round (as
+      // emitFixRoutingDecision in worker.ts treats the row it writes before selection).
+      try {
+        ledger.log("fix.routing_decision", { ...strike, ...fixStoodAsideContextFields(evidence.context, served), ...fields });
+      } catch (error) {
+        console.error(JSON.stringify({ event: "fix.routing_decision_write_failed", reason: "write-failed", error: String(error) }));
+      }
     },
   };
 }

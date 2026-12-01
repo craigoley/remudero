@@ -649,9 +649,19 @@ async function readEvidence(stateDir: string, since: string, stats?: FixRoutingR
  * out of the evidence window are read back on their own: only their projection (red kind, family, PR, task, round id).
  */
 async function readDispatchHistory(stateDir: string, before: string): Promise<Row[]> {
+  // The live file's rows are projected here too: an old dispatch still in the live ledger keeps only its red kind and
+  // family, and carries its own line fingerprint, so two distinct dispatches never collapse as one replay.
+  const live: Row[] = [];
+  for await (const row of openLedgerUnion(stateDir, {
+    step: ["fix.dispatch"], selectRotation: () => false, dedupe: false,
+    onAcceptedRecord: (row, line) => { live.push(projectEvidenceLine(row, line)); },
+  })) {
+    void row;
+  }
   // The evidence read's own digests: a rotation inside the window was digested by that read and is not opened again.
   const { rows } = await readLedgerUnionRecordsMemoized(stateDir, evidenceMemo(), {
     step: ["fix.dispatch"], pattern: EVIDENCE_PATTERN, dedupe: false, projectRotationLine: projectEvidenceLine,
+    readLiveRecords: () => live,
   });
   const seen = new Set<unknown>();
   const history: Row[] = [];

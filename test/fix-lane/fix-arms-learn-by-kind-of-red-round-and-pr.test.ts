@@ -337,3 +337,42 @@ test("W1-T15387 criterion 4: a dispatch another process appends is read on the n
   await readFixRoutingRows(notADir, NOW, read);
   assert.equal(reads, 2);
 });
+
+test("W1-T15387 criterion 4: two of a task's dispatches older than the window, still in the live ledger, both count", async t => {
+  clearFixRoutingEvidenceCache();
+  t.after(clearFixRoutingEvidenceCache);
+  const url = "https://github.com/o/r/pull/61";
+  const old = (id: string, ageDays: number) => ({ ts: new Date(NOW - ageDays * 86_400_000).toISOString(), step: "fix.dispatch",
+    task_id: "W1-T61", round_id: id, repair_pr_url: url, ...CI });
+  const { path } = writeLedger([old("a", 20), old("b", 19)], { scope: t });
+  const rows = await readFixRoutingRows(dirname(path), NOW);
+  assert.equal(fixArmEvidence(rows, NOW, { taskId: "W1-T61", prUrl: url, kind: "ci", family: SHARD }).context!.routed.roundBucket, 3);
+});
+
+test("W1-T15387 criterion 5: invariant:red-text-never-routes — an old dispatch read from the live ledger keeps no red text", async t => {
+  clearFixRoutingEvidenceCache();
+  t.after(clearFixRoutingEvidenceCache);
+  const old = { ts: new Date(NOW - 20 * 86_400_000).toISOString(), step: "fix.dispatch", task_id: "W1-T62", round_id: "x",
+    mode: "ci-log", ci_failures: [{ check: "ci-shard (2/8)", excerpt: "SECRET-EXCERPT" }], unmet_claims: ["SECRET-CLAIM"] };
+  const { path } = writeLedger([old], { scope: t });
+  const rows = await readFixRoutingRows(dirname(path), NOW);
+  assert.equal(rows.length, 1);
+  assert.equal(JSON.stringify(rows).includes("SECRET"), false, JSON.stringify(rows));
+  assert.equal(rows[0]!.red_kind, "ci");
+});
+
+test("W1-T15387 criterion 6: a stood-aside row that fails to write never fails the round", async t => {
+  clearFixRoutingEvidenceCache();
+  t.after(clearFixRoutingEvidenceCache);
+  const { path } = writeLedger(round(CLAUDE, "W1-T7", REVIEW, "success"), { scope: t });
+  const errors: unknown[] = [];
+  t.mock.method(console, "error", (line: unknown) => { errors.push(line); });
+  const ledger = { ledgerPath: path, log: (step: string) => {
+    if (step === "fix.routing_decision") throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+  } };
+  const learned = await fixCommandHelpers(NO_HOST).fixLearnedArmsFor(ledger, { strike: 1, round: "fresh" },
+    { taskId: "W1-T7", kind: "review-semantic", family: "" });
+  learned!.onDecision!({ learner: "fix-routing", applied: false, reason: "operator-preference" });
+  assert.doesNotThrow(() => learned!.settle!({ provider: "codex", model: CODEX.model }));
+  assert.match(String(errors[0]), /fix.routing_decision_write_failed/);
+});
