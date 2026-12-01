@@ -74,6 +74,7 @@ import {
 } from "./base-reproduction.js";
 export { failingTestFilesFromCiFailures } from "./base-reproduction.js";
 import { proofTargetPaths } from "./task-linter.js";
+import { SHARED_COMMITS_DETAIL_PREFIX, SHARED_COMMITS_REFUSED_STEP, type OpenHead } from "./shared-commits-guard.js";
 import { isAlias, isMap, isScalar, isSeq, parse as parseYaml, parseDocument } from "yaml";
 import {
   armAutoMergeDetailedAsync,
@@ -94,6 +95,7 @@ import {
   readArmTimeline,
   readMergeQueueMembership,
   realArmDepsAsync,
+  readSharedCommitsAsync,
   readMergedRatchetsAsync,
   mainChangedPathsReader,
   stackPrerequisiteFromRest,
@@ -3534,12 +3536,16 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   // shape this must fail closed on, matching the pre-existing behaviour byte for byte.
   // W1-T6595: `checksGreenReviewed` carries what the `mergeable` disposition observed, so a green,
   // reviewed plan PR GitHub reads `blocked` reaches the direct merge a local review would make.
-  const sweepArmImpl: (prUrl: string, taskId: string | undefined, checksGreenReviewed: boolean) => ArmOutcome | ArmAttemptResult | Promise<ArmOutcome | ArmAttemptResult> = (prUrl, taskId, checksGreenReviewed) => {
+  // W1-T15506: the pass's own open-PR list carries every head and its review state, so the shared-commits guard
+  // reads no GitHub list or status for the sweep's arm; with no list the arm keeps realArmDepsAsync's reader.
+  const passSharedCommits = (openPrs: readonly OpenPrView[] | undefined) => openPrs === undefined ? {} : {
+    sharedCommits: (prUrl: string) => readSharedCommitsAsync(prUrl, () => config, sweepOpenHeads(openPrs), (row) => log(SHARED_COMMITS_REFUSED_STEP, row)) };
+  const sweepArmImpl: (prUrl: string, taskId: string | undefined, checksGreenReviewed: boolean, openPrs?: readonly OpenPrView[]) => ArmOutcome | ArmAttemptResult | Promise<ArmOutcome | ArmAttemptResult> = (prUrl, taskId, checksGreenReviewed, openPrs) => {
     const prNumber = prNumberFromRef(prUrl);
     const armDeps = realArmDepsAsync(() => config, selectedModeQualification);
     return armImpl(prUrl, prNumber === undefined ? taskId : sweepArmTaskId({ taskId, prNumber }, armSessionPrs),
       { ...armDeps, ledgerLines: () => armLedgerLinesForPr(armDeps.ledgerLines(), prUrl),
-        ...(checksGreenReviewed ? { checksGreenReviewed: true as const } : {}) });
+        ...(checksGreenReviewed ? { checksGreenReviewed: true as const } : {}), ...(armDeps.sharedCommits ? passSharedCommits(openPrs) : {}) });
   };
   let mainCommitRead: Promise<{ sha?: string; committedAt?: string; error?: string } | undefined> | undefined;
   const readMainCommit = (): Promise<{ sha?: string; committedAt?: string; error?: string } | undefined> => {
@@ -3931,7 +3937,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // Every other outcome (including a bare "arm-error-ignored" with no captured text, which
     // cannot happen from this adapter but keeps every existing fake/test that returns a plain
     // `ArmOutcome` string compiling and behaving exactly as before) is returned unchanged.
-    arm: async (pr, mode) => observeSelectedMode(selectedModeQualification, "sweep-arm", async () => {
+    arm: async (pr, mode, openPrs) => observeSelectedMode(selectedModeQualification, "sweep-arm", async () => {
       if (config.contributorAdmission !== undefined || deps.contributorAdmissionImpl !== undefined) await observePr(pr, "auto-merge");
       if (repoMode === "shadow") {
         log("automerge.shadow_refused", {
@@ -3949,8 +3955,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         return "hold-refused";
       }
       // W1-T5492: select attemptArm's existing clean-status fallback without another --auto write.
-      const idleDeps: ArmDeps<true> | undefined = mode === "armed-idle" ? {
-        ...realArmDepsAsync(() => config, selectedModeQualification),
+      const idleBase = mode === "armed-idle" ? realArmDepsAsync(() => config, selectedModeQualification) : undefined;
+      const idleDeps: ArmDeps<true> | undefined = idleBase !== undefined ? {
+        ...idleBase, ...(idleBase.sharedCommits ? passSharedCommits(openPrs) : {}),
         ledgerLines: () => armLedgerLinesForPr(readLedgerLines(ledgerPath), pr.prUrl), // ledger-read-intent: live
         headSha: (prUrl) => readArmHeadShaRest(prUrl, (args) => {
           const fresh = ghJsonForBuild(args) as { state?: string; auto_merge?: unknown; head?: { sha?: string } };
@@ -3976,7 +3983,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         async (prUrl, taskId) => {
           const result = await (idleDeps
             ? armImpl(prUrl, sweepArmTaskId(pr, armSessionPrs), idleDeps, pr.isDraft)
-            : sweepArmImpl(prUrl, taskId, checksGreenReviewSuccess(pr)));
+            : sweepArmImpl(prUrl, taskId, checksGreenReviewSuccess(pr), openPrs));
           if (typeof result !== "string") {
             attemptError = result.error;
             const preflight = result.directMergePreflight;
@@ -18743,6 +18750,8 @@ export interface SweepDeps {
   arm: (
     pr: OpenPrView,
     mode?: "armed-idle",
+    /** W1-T15506 — the pass's open PRs, read by the shared-commits guard instead of a list of its own. */
+    openPrs?: readonly OpenPrView[],
   ) => ArmOutcomeName | ArmAttemptOutcome | void | Promise<ArmOutcomeName | ArmAttemptOutcome | void>;
   readArmFacts?: (pr: OpenPrView) => ArmReprobeFacts | undefined | Promise<ArmReprobeFacts | undefined>;
   /** Re-runs the closing-reference guard on a PR GitHub holds armed whose listed body names another
@@ -24318,6 +24327,18 @@ export function withFullSweepRepairAdmission(deps: SweepDeps): SweepDeps {
   return { ...deps, detachFixWait: true, repairAdmissionSurface: "full" };
 }
 
+/** W1-T15506 — an open PR's head and its review state, as the shared-commits guard reads them from the pass's list. */
+export function sweepOpenHeads(openPrs: readonly Pick<OpenPrView, "prNumber" | "headSha" | "reviewState">[]): OpenHead[] {
+  return openPrs.map((pr) => ({ prNumber: pr.prNumber, headSha: pr.headSha, reviewPassed: pr.reviewState === "success" }));
+}
+
+/** W1-T15506 — the blocker's cause on an unarmed PR whose arm the shared-commits guard refused this pass: the
+ *  refusal itself, which names the parent PR, so the stage stall that ages this blocker names it too. */
+export function sharedCommitsBlockerCause(blocker: PrBlocker, fields: Record<string, unknown> | undefined): string | undefined {
+  const hold = fields?.shared_commits_hold;
+  return blocker === "awaiting-arm" && typeof hold === "string" ? hold : undefined;
+}
+
 export function stackParentHoldReason(check: StackPrerequisiteCheck): string | undefined {
   const open = check.openParentNumbers ?? [];
   if (check.state !== "blocked" || open.length === 0) return undefined;
@@ -27630,7 +27651,7 @@ async function runSweepPinned(
         priorPlanRepairStrikesFromLedger(pr, ledgerLines) < MAX_PLAN_REPAIR_STRIKES);
     const blockerRow = {
       ...blockerFields(blocker, priorBlockerByPr.get(pr.prNumber), now, planRepairCapable,
-        blocker.startsWith("security-") ? securityText : policyCause, pr.headSha),
+        blocker.startsWith("security-") ? securityText : sharedCommitsBlockerCause(blocker, extraDisposedFields) ?? policyCause, pr.headSha),
       ...(blockerReadFailure ? { blocker_read_error: blockerReadFailure.reason } : {}),
     };
     if (armOutcome !== "armed" && armOutcome !== "direct-merged" && !gardenRecordRefusals.has(pr.prNumber)) {
@@ -29780,7 +29801,7 @@ async function runSweepPinned(
               armsInFlight.add(armKey);
               let armResult: Awaited<ReturnType<SweepDeps["arm"]>>;
               try {
-                armResult = armedIdleDue ? await deps.arm(pr, "armed-idle") : await deps.arm(pr);
+                armResult = armedIdleDue ? await deps.arm(pr, "armed-idle", openPrs) : await deps.arm(pr, undefined, openPrs);
               } finally {
                 armsInFlight.delete(armKey);
               }
@@ -29791,6 +29812,10 @@ async function runSweepPinned(
                 ...(deps.repairAdmissionSurface === "light" ? { arm_surface: "light" } : {}) };
               if (typeof armResult === "object" && armResult !== null) {
                 extraDisposedFields = { ...extraDisposedFields, arm_failure_class: armResult.failureClass, arm_error: armResult.error };
+                // W1-T15506: the refusal names the open PR whose commits this head carries; the blocker carries it.
+                if (armResult.outcome === "stack-parent-refused" && armResult.error?.startsWith(SHARED_COMMITS_DETAIL_PREFIX)) {
+                  extraDisposedFields = { ...extraDisposedFields, shared_commits_hold: armResult.error };
+                }
               }
               // W1-T1061: capture the concrete outcome whenever one came back. A `void` return is
               // the legacy "treat as armed" shape and names no real branch, so no field is written.
