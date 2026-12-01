@@ -2328,19 +2328,18 @@ export async function escalateWithSummary(e: Escalation, deps: EscalateWithSumma
 }
 
 /** Reuse the birth funnel for an existing issue, without creating or deduplicating another one. */
-/** W1-T15408: the operator's undo handoff (relabel and first comment) of a re-triaged auto-resolve has posted. */
+/** W1-T15408: a re-triaged auto-resolve's undo handoff posted. */
 export const AUTO_RESOLVE_HANDED_OFF_STEP = "escalation.auto_resolve_handed_off";
 
-/** W1-T15408: a re-triaged auto-resolve whose action ran but whose undo handoff never posted. */
+/** W1-T15408: an auto-resolve whose undo handoff is still owed. */
 export interface PendingAutoResolveHandoff { issueUrl: string; taskId: string; queueLabel: string; firstComment: string;
-  /** The undo comment already posted on an earlier retry whose relabel GitHub then refused; only the relabel is owed. */
+  /** The comment posted on an earlier retry; only the relabel is owed. */
   commented?: true }
 
-/** W1-T15408: a retried handoff's comment GitHub accepted, written before the relabel so a refused relabel never posts it twice. */
+/** W1-T15408: a retried handoff's comment posted, so it is never posted twice. */
 export const AUTO_RESOLVE_HANDOFF_COMMENTED_STEP = "escalation.auto_resolve_handoff_commented";
 
-/** W1-T15408: the action of an issue with a receipt never runs again, but a handoff GitHub refused is owed until it posts.
- *  PURE over the triage history rows. */
+/** W1-T15408: a refused handoff is owed until it posts; its action never reruns. PURE. */
 export function pendingAutoResolveHandoffs(rows: ReadonlyArray<Record<string, unknown>>): PendingAutoResolveHandoff[] {
   const handedOff = new Set(rows.filter((r) => r.step === AUTO_RESOLVE_HANDED_OFF_STEP).map((r) => r.issue_url));
   const commented = new Set(rows.filter((r) => r.step === AUTO_RESOLVE_HANDOFF_COMMENTED_STEP).map((r) => r.issue_url));
@@ -2354,10 +2353,8 @@ export function pendingAutoResolveHandoffs(rows: ReadonlyArray<Record<string, un
   return [...owed.values()];
 }
 
-/** W1-T15408: post an owed handoff, then record it; a throw leaves it owed for the next pass. Only `act` mode writes to
- *  GitHub: a policy that parses as shadow enables no action, the handoff included. The undo comment posts BEFORE the
- *  relabel, so a refused comment leaves the issue needs-human in the operator's queue, never a fleet notice without its
- *  amendment link and undo instructions. Returns whether it acted. */
+/** W1-T15408: retry an owed handoff in `act` mode only. The comment posts before the relabel, so a refusal leaves the
+ *  issue needs-human; a throw leaves it owed. Returns whether it acted. */
 export async function retryAutoResolveHandoff(h: PendingAutoResolveHandoff, deps: Pick<EscalateDeps<AsyncIssueGateway>, "ledgerPath" | "runId" | "issues">,
   relabel: (url: string, label: string) => void | Promise<void>, mode: EscalationTriageMode | undefined): Promise<boolean> {
   if (mode !== "act") return false;
