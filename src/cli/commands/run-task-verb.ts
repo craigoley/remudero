@@ -95,7 +95,8 @@ import { type ObjectReapDeps, type ObjectReapResult } from "../../lib/object-rea
 import { deriveTaskClass, implementRouteClass } from "../../lib/task-class.js";
 import { decideLunaBuildCanary, LUNA_BUILD_CANARY_ID } from "../../lib/luna-build-canary.js";
 import { readFixRoutingRows } from "../../lib/fix-routing-learner.js";
-import { DEFAULT_RISK_POLICY, readRiskPolicy, realRiskJudge, resolveRiskJudgeRoleMount, riskJudgeDiffInputBudget, riskJudgePlanContext, riskJudgePlanContextDigest, riskJudgeSpendCollector, runRiskJudge, type RiskJudgeChangeView, type RiskJudgeInput, type RiskJudgeVerdict, withoutRiskJudgePatches } from "../../lib/risk-judge.js";
+import { buildRiskJudgePrompt, DEFAULT_RISK_POLICY, readRiskPolicy, realRiskJudge, resolveRiskJudgeRoleMount, riskJudgeDiffInputBudget, riskJudgePlanContext, riskJudgePlanContextDigest, riskJudgeSpendCollector, runRiskJudge, type RiskJudgeChangeView, type RiskJudgeInput, type RiskJudgeVerdict, withoutRiskJudgePatches } from "../../lib/risk-judge.js";
+import { recordRiskReplayPair } from "../../lib/judge-replay-settled-corpus.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_WITHHOLDING_SHARE, skillsInjectedEvent, skillWithheldUnderRetirement, stagedSkillRetirements, type ObservedSkillSelection } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
@@ -8685,7 +8686,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         primaryMount: riskJudgeMount, primaryDecision: riskJudgeResult.verdict.verdict,
         primaryServedModel: primaryRiskServedModel,
         mounts: () => [riskJudgeMount, resolveMount(loadMounts(mountsPath(repoRoot)), "reviewer", task.risk)],
-        log,
+        log: recordRiskReplayPair({ stateDir: dirname(ledgerPath), repoRoot }, () => buildRiskJudgePrompt(judgedRiskInput), log),
         judge: async (mount) => {
           let shadowServedModel: string | null = null;
           const shadow = await realRiskJudge({
