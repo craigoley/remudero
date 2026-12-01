@@ -1407,6 +1407,8 @@
     "worktree_retire.would_retire"
   ],
   "recordOnly": {
+    "plan.not_run": "W1-T15068: the receipt that a plan worker never started (a fleet hold or a retired daemon withheld it), so the lane filed nothing and released its ids. Nothing decides on the row; the next run plans again.",
+    "triage.not_run": "W1-T15068: the receipt that a triage worker never started (a fleet hold or a retired daemon withheld it), so the entry stays new and its claim is released. Nothing decides on the row; the next pass triages the entry again.",
     "sweep.base_delta_local": "W1-T15390: one evidence row per cut compare list the sweep re-reads from its local checkout (outcome, main, merge base, file count); the replaced list itself feeds the refresh decision, so nothing re-reads the row.",
     "fix.reproduction_check": "W1-T15206 records the proof-named test outcomes on the round, reviewed and base trees. The round_id joins the check to its fix dispatch for comparison with the next review verdict.",
     "inbox.draft_outbox_flush_deferred": "2026-11-29: the draft rung met a busy registry lock while flushing an earlier pass's receipts; they stay in the outbox for the next pass, so nothing re-reads the row.",

@@ -40,6 +40,7 @@ import { ghExec } from "./github-transport.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { loadMounts, mountsPath } from "./mounts.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
+import { WorkerNotStartedError } from "./worker.js";
 import { readVerifyHumanCadencePlan, type TaskLookupOptions, type VerifyHumanCadencePlan } from "./task-lookup.js";
 import { isGardenLandRefused, isGardenLandWaiting, type GardenWorkspacePort, type PrState } from "./gardener.js";
 import { stagedTaskFiles } from "./feedback-landing.js";
@@ -438,6 +439,8 @@ export async function judgeMachineShard(
     const codeRoot = ports.codeRoot;
     verdict = await ports.riskJudge(machineJudgeInput(task, record, codeRoot === undefined ? undefined : (p) => existsSync(join(codeRoot, p)), ports.evidence));
   } catch (e) {
+    // W1-T15068: a judge whose worker never started ruled nothing; the record stays unjudged and is asked again next pass.
+    if (e instanceof WorkerNotStartedError) return { kind: "unavailable", task, reason: `the risk judge's worker never started (${e.notStarted})` };
     return { kind: "unavailable", task, reason: `the risk judge threw: ${String((e as Error)?.message ?? e)}` };
   }
   if (ports.log) {

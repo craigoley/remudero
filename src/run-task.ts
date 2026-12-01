@@ -36990,6 +36990,8 @@ async function triageCommandLocked(
           // minus WebSearch, the one entry `cashCanServeToolSurface` refuses. See TRIAGE_CASH_TOOLS.
           cashTools: TRIAGE_CASH_TOOLS,
         });
+        // W1-T15068: a worker that never started gave no verdict; it is not an unparseable one.
+        if (worker.notStarted !== undefined) throw new WorkerNotStartedError(worker.notStarted);
         log("triage.synthesized", {
           attempt,
           session_id: worker.sessionId,
@@ -37025,7 +37027,16 @@ async function triageCommandLocked(
         }),
         ...(changedTaskLint ? planLintRelintViolations(changedTaskLint, reservedIds) : []),
       ],
-    });
+    }).catch((error: unknown) => { if (error instanceof WorkerNotStartedError) return error; throw error; });
+    // W1-T15068: nothing ran, so nothing is filed. The entry stays `new`, and the finally releases the
+    // claim and the ids, so the next pass triages it again.
+    if (loop instanceof WorkerNotStartedError) {
+      triageEnding = `not started: ${loop.notStarted}`;
+      log("triage.not_run", { feedback_id: feedbackId, not_started: loop.notStarted, reason: "the triage worker never started" });
+      say(`triage not run — the worker never started (${loop.notStarted}); feedback#${feedbackId} stays new for the next pass`);
+      removeLane();
+      return 1;
+    }
     const { decision, changedFiles } = loop.decision;
     triageEnding = `verdict ${decision.action}`;
     if (view !== undefined) {
@@ -37785,6 +37796,8 @@ export async function planCommand(
           prompt,
           tools: PLAN_WORKER_TOOLS,
         });
+        // W1-T15068: a worker that never started gave no verdict; it is not an empty one.
+        if (worker.notStarted !== undefined) throw new WorkerNotStartedError(worker.notStarted);
         log("plan.synthesized", {
           attempt,
           session_id: worker.sessionId,
@@ -37808,7 +37821,15 @@ export async function planCommand(
         ...lintFiledTasks(worktreePath, reservedIds, { newMonolithIds: newMonolithIdsAgainstBase(worktreePath), ...(view === undefined ? {} : { localRepoName: repo }) }),
         ...(changedTaskLint ? planLintRelintViolations(changedTaskLint, reservedIds) : []),
       ],
-    });
+    }).catch((error: unknown) => { if (error instanceof WorkerNotStartedError) return error; throw error; });
+    // W1-T15068: nothing ran, so nothing is filed; the finally releases every reserved id for the next run.
+    if (loop instanceof WorkerNotStartedError) {
+      planEnding = `not started: ${loop.notStarted}`;
+      log("plan.not_run", { not_started: loop.notStarted, reason: "the plan worker never started" });
+      say(`plan not run — the worker never started (${loop.notStarted}); nothing filed`);
+      removePlanWorktree();
+      return 1;
+    }
 
     // Ground truth: what did the worker ACTUALLY touch, INCLUDING files it CREATED (impl-ER).
     // This lane carried the tracked-only `git diff` that PR #1100 replaced in the triage lane, and it
@@ -39889,6 +39910,8 @@ export function productionMachineFilingJudgePorts(opts: {
                 args.onModelFallbackAttempt?.(attempt);
               },
             }, identity));
+            // W1-T15068: a judge that never started gave no verdict; the catch records the attempt as not run.
+            if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
             recordAttempt(result, result.selectionAssignmentId ?? assignmentId);
             return result;
           } catch (error) {
@@ -43502,6 +43525,8 @@ export function defaultReconRunLens(
         mount: RECON_LENS_MOUNT,
         settingsFile: preparedSettingsFile,
       });
+      // W1-T15068: a lens whose worker never started read nothing; it is unavailable, never an empty finding set.
+      if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
       return result.text;
     } catch (e) {
       console.error(`rmd onboard recon: ${specialist} lens unavailable (advisory only, continuing): ${String((e as Error)?.message ?? e)}`);
