@@ -17,6 +17,7 @@ import {
   type ShadowReviewResult,
 } from "#src/lib/review-record.js";
 import { fixedClock } from "#src/lib/clock.js";
+import { appendLedger } from "#src/lib/ledger.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -25,8 +26,9 @@ const CODE = "d".repeat(40);
 const PR = "https://github.com/craigoley/remudero/pull/7";
 type Row = Record<string, unknown>;
 
+const CRITERION = { claim: "the change works", proof: "grep: review", met: true, reason: "", proof_exec: "executed_pass" };
 const shadowResult = (over: Partial<ShadowReviewResult> = {}): ShadowReviewResult => ({
-  state: "success", headSha: HEAD, reviewerOutcome: "success", criteria: [{ claim: "the change works", met: true }],
+  state: "success", headSha: HEAD, reviewerOutcome: "success", criteria: [CRITERION],
   testTheater: false, summary: "fixture review complete", floorDegraded: false, capped: false, keywordOnly: false, planOnly: false,
   verdictWithheld: SHADOW_NO_PUBLICATION, reviewDecisionDigest: "digest-1",
   evaluatorProvenance: { provider: "claude", requestedModel: "m", servedModel: "m", effort: null, sessionId: "s" },
@@ -34,7 +36,7 @@ const shadowResult = (over: Partial<ShadowReviewResult> = {}): ShadowReviewResul
 } as ShadowReviewResult);
 
 function recordRun(over: { result?: ShadowReviewResult; freshness?: () => unknown; write?: () => void; log?: () => void;
-  hashedHeadSha?: string; loadedCodeSha?: () => string | null } = {}) {
+  hashedHeadSha?: string; loadedCodeSha?: () => string | null; rereadHeadSha?: () => string } = {}) {
   const dir = makeTempDir("t15438-record");
   const path = join(dir, "records", "pr-7.json");
   const rows: Row[] = [];
@@ -42,6 +44,7 @@ function recordRun(over: { result?: ShadowReviewResult; freshness?: () => unknow
   const run = writeRecordOnlyReview({
     path, result: over.result ?? shadowResult(), prUrl: PR, owner: "craigoley", repo: "remudero", prNumber: 7,
     taskId: "W1-T1", inputDigest: "input-1", hashedHeadSha: over.hashedHeadSha ?? HEAD, loadedCodeSha: over.loadedCodeSha ?? (() => CODE),
+    rereadHeadSha: over.rereadHeadSha ?? (() => HEAD),
     freshness: (over.freshness ?? (() => ({ status: "fresh", codeSha: CODE, originMainSha: CODE, advance: "none" }))) as never,
     log: over.log ?? ((step, extra = {}) => { rows.push({ step, ...extra }); }), exit: { as: (cause) => { causes.push(cause); } },
     clock: fixedClock(Date.parse("2026-11-30T18:30:00Z")), ...(over.write ? { write: over.write } : {}),
@@ -59,7 +62,7 @@ test("W1-T15438 a record-only review writes the shadow's verdict as a postable r
   assert.equal(record.withheld, null, "the shadow's own no-publication label is not a withhold reason");
   assert.deepEqual(record.reviewer_code, { status: "fresh", codeSha: CODE });
   assert.equal(record.verdict.state, "success");
-  assert.deepEqual(record.verdict.criteria, [{ claim: "the change works", met: true }]);
+  assert.deepEqual(record.verdict.criteria, [CRITERION]);
   assert.equal(record.review_decision_digest, "digest-1");
   assert.equal(record.review_input_digest, "input-1");
   assert.equal(statSync(r.path).mode & 0o777, 0o600, "only its owner can read the record");
@@ -72,6 +75,18 @@ test("W1-T15438 a record-only review writes the shadow's verdict as a postable r
   assert.ok(movedRead.ok);
   assert.match(String(movedRead.record.withheld), /judged head cccccccccccc is not the head aaaaaaaaaaaa the review input was hashed over/);
   assert.deepEqual(moved.causes, ["record-withheld"]);
+  // A push after both head reads gives the judge's diff read the newer head: the head read after the judge names it,
+  // and the record withholds rather than pairing that diff's verdict with the older head.
+  const pushed = recordRun({ rereadHeadSha: () => "b".repeat(40) });
+  assert.equal(await pushed.run, 2);
+  const pushedRead = readReviewDecisionRecord(pushed.path);
+  assert.ok(pushedRead.ok);
+  assert.match(String(pushedRead.record.withheld), /PR head moved to bbbbbbbbbbbb after the judge read cccccccccccc/);
+  const unread = recordRun({ rereadHeadSha: () => { throw new Error("gh api refused"); } });
+  assert.equal(await unread.run, 2);
+  const unreadRead = readReviewDecisionRecord(unread.path);
+  assert.ok(unreadRead.ok);
+  assert.match(String(unreadRead.record.withheld), /could not be re-read after the judge \(gh api refused\)/);
 });
 
 test("W1-T15438 a record-only review whose judge withheld the verdict exits 2 and records why", async () => {
@@ -123,6 +138,13 @@ test("W1-T15438 a record-only review records stale reviewer code so the posting 
   const unknownRead = readReviewDecisionRecord(unknownLoad.path);
   assert.ok(unknownRead.ok);
   assert.equal(unknownRead.record.reviewer_code.status, "unreadable");
+  // In a fresh CLI process the code sha is captured before anything judges: a checkout fast-forwarded DURING the review
+  // is recorded as stale under the code that judged, not cached as the moved HEAD by a later first read.
+  let checkout = OLD;
+  const run = await commandRun({ loadedCodeSha: () => checkout, onJudge: () => { checkout = CODE; } });
+  assert.equal(run.code, 0);
+  assert.equal(run.read.ok && run.read.record.reviewer_code.status, "stale");
+  assert.equal(run.read.ok && run.read.record.reviewer_code.codeSha, OLD);
 });
 
 test("W1-T15438 a record-only review that cannot write its record exits 1 and names why", async () => {
@@ -138,6 +160,18 @@ test("W1-T15438 a record-only review that cannot write its record exits 1 and na
   assert.equal(await both.run, 1);
   assert.equal(existsSync(both.path), false);
   assert.deepEqual(both.causes, ["record-unwritten"]);
+  // The ledger filesystem fills after the record is written: the row append is refused, so the record is removed (no
+  // record the posting host cannot vouch for) and the command exits 1.
+  const rowRefused = recordRun({ log: () => { throw new Error("ledger: short write (10/200 bytes written); the row is torn"); } });
+  assert.equal(await rowRefused.run, 1);
+  assert.equal(existsSync(rowRefused.path), false);
+  assert.deepEqual(rowRefused.causes, ["record-unwritten"]);
+  // A short write of a row appended with onShortWrite: "throw" (the record row's append) is a failure the caller sees.
+  const ledgerPath = join(makeTempDir("t15438-short"), "ledger.ndjson");
+  assert.throws(() => appendLedger(ledgerPath, { run_id: "r", task_id: "t", step: REVIEW_RECORDED_STEP } as never,
+    { onShortWrite: "throw", writeSync: (_fd, _buf, _off, length) => length - 1 }), /short write .*the row is torn/);
+  assert.doesNotThrow(() => appendLedger(ledgerPath, { run_id: "r", task_id: "t", step: "other.step" } as never,
+    { writeSync: (_fd, _buf, _off, length) => length - 1 }), "the default still only logs a short write");
 });
 
 test("W1-T15438 a decision record with a missing or malformed field is refused, naming it", () => {
@@ -166,6 +200,14 @@ test("W1-T15438 a decision record with a missing or malformed field is refused, 
   assert.match(refused((r) => { delete r.withheld; }), /missing withheld/);
   assert.match(refused((r) => { r.reviewer_code = { status: "stale", codeSha: 5 }; }), /codeSha is not a full sha/);
   assert.equal(parseReviewDecisionRecord("{").ok, false);
+  // Every required nested field of the verdict and its criteria is checked, not only the verdict's presence.
+  assert.match(refused((r) => { delete (r.verdict as Row).summary; }), /missing verdict\.summary/);
+  assert.match(refused((r) => { (r.verdict as Row).capped = "no"; }), /verdict\.capped is not a boolean/);
+  assert.match(refused((r) => { (r.verdict as Row).state = "green"; }), /verdict\.state "green" is not a review state/);
+  assert.match(refused((r) => { delete (r.verdict as Row).criteria; }), /missing verdict\.criteria/);
+  assert.match(refused((r) => { delete ((r.verdict as Row).criteria as Row[])[0]!.claim; }), /missing verdict\.criteria\[0\]\.claim/);
+  assert.match(refused((r) => { ((r.verdict as Row).criteria as Row[])[0]!.met = "yes"; }), /verdict\.criteria\[0\]\.met is not a boolean/);
+  assert.match(refused((r) => { ((r.verdict as Row).criteria as unknown[])[0] = null; }), /verdict\.criteria\[0\] is not an object/);
 });
 
 let fixturePath: string | undefined;
@@ -180,7 +222,7 @@ function recordFixture(): string {
   return fixturePath;
 }
 
-test("W1-T15438 rmd review --record-only judges as the shadow and posts nothing", async () => {
+async function commandRun(over: { loadedCodeSha?: () => string | null; onJudge?: () => void } = {}) {
   const dir = makeTempDir("t15438-command");
   const path = join(dir, "pr-7.json");
   const posts: string[] = [];
@@ -206,13 +248,19 @@ test("W1-T15438 rmd review --record-only judges as the shadow and posts nothing"
     postStatus: async () => { posts.push("status"); return { posted: true }; },
     reviewerCodeFreshness: () => ({ status: "fresh", codeSha: CODE, originMainSha: CODE, advance: "none" }),
     materialize: () => ({ worktreePath: undefined, failure: { errorClass: "other", message: "fixture" } }),
-    runReview: async (args: Row) => { reviewArgs.push(args); return shadowResult(); },
+    runReview: async (args: Row) => { reviewArgs.push(args); over.onJudge?.(); return shadowResult(); },
+    loadedCodeSha: over.loadedCodeSha ?? (() => CODE),
+    rereadHeadSha: () => HEAD,
   } as never);
+  return { code, posts, reviewArgs, dir, read: readReviewDecisionRecord(path) };
+}
+
+test("W1-T15438 rmd review --record-only judges as the shadow and posts nothing", async () => {
+  const { code, posts, reviewArgs, dir, read } = await commandRun();
   assert.equal(code, 0);
   assert.deepEqual(posts, [], "a record-only review posts no claim and no status");
   assert.equal(reviewArgs.length, 1);
   assert.equal(reviewArgs[0]!.shadow, true, "it judges as the shadow");
-  const read = readReviewDecisionRecord(path);
   assert.ok(read.ok, JSON.stringify(read));
   assert.equal(read.record.head_sha, HEAD);
   assert.equal(read.record.pr_number, 7);

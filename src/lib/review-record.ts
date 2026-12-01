@@ -94,6 +94,44 @@ export type ReviewDecisionRecordRead = { ok: true; record: ReviewDecisionRecord 
 
 const SHA = /^[0-9a-f]{40}$/;
 
+type FieldKind = "string" | "text" | "boolean";
+/** W1-T15438: every field `ReviewVerdict` and `CriterionVerdict` (src/lib/review.ts) declare required, nested ones
+ *  included. A record whose verdict lacks one is an edited or truncated record, and the posting host refuses it. */
+const VERDICT_REQUIRED: Readonly<Record<string, FieldKind>> = {
+  state: "string", summary: "text", testTheater: "boolean", floorDegraded: "boolean", capped: "boolean",
+  keywordOnly: "boolean", planOnly: "boolean",
+};
+const CRITERION_REQUIRED: Readonly<Record<string, FieldKind>> = {
+  claim: "string", proof: "text", met: "boolean", reason: "text", proof_exec: "string",
+};
+const REVIEW_STATES: readonly string[] = ["success", "failure", "pending"];
+
+/** The first field of `fields` that `value` lacks or carries with the wrong type. `text` may be empty; `string` not. */
+function fieldGap(value: Record<string, unknown>, fields: Readonly<Record<string, FieldKind>>, at: string): string | undefined {
+  for (const [key, kind] of Object.entries(fields)) {
+    if (!(key in value)) return `missing ${at}.${key}`;
+    const v = value[key];
+    const ok = kind === "boolean" ? typeof v === "boolean" : typeof v === "string" && (kind === "text" || v !== "");
+    if (!ok) return `${at}.${key} is not a ${kind === "boolean" ? "boolean" : "string"}`;
+  }
+  return undefined;
+}
+
+function verdictSchemaGap(value: unknown): string | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return "missing verdict";
+  const verdict = value as Record<string, unknown>;
+  const gap = fieldGap(verdict, VERDICT_REQUIRED, "verdict");
+  if (gap !== undefined) return gap;
+  if (!REVIEW_STATES.includes(verdict.state as string)) return `verdict.state ${JSON.stringify(verdict.state)} is not a review state`;
+  if (!Array.isArray(verdict.criteria)) return "missing verdict.criteria";
+  for (const [i, criterion] of verdict.criteria.entries()) {
+    if (typeof criterion !== "object" || criterion === null || Array.isArray(criterion)) return `verdict.criteria[${i}] is not an object`;
+    const criterionGap = fieldGap(criterion as Record<string, unknown>, CRITERION_REQUIRED, `verdict.criteria[${i}]`);
+    if (criterionGap !== undefined) return criterionGap;
+  }
+  return undefined;
+}
+
 /** Every field the posting host relies on is checked here; anything else refuses, naming the first gap. */
 export function parseReviewDecisionRecord(text: string): ReviewDecisionRecordRead {
   let value: unknown;
@@ -126,10 +164,8 @@ export function parseReviewDecisionRecord(text: string): ReviewDecisionRecordRea
     return { ok: false, reason: "reviewer_code.codeSha is not a full sha" };
   }
   if (code.reason !== undefined && typeof code.reason !== "string") return { ok: false, reason: "reviewer_code.reason is not text" };
-  const verdict = r.verdict as Record<string, unknown> | undefined;
-  if (typeof verdict !== "object" || verdict === null || typeof verdict.state !== "string" || !Array.isArray(verdict.criteria)) {
-    return { ok: false, reason: "missing verdict" };
-  }
+  const verdictGap = verdictSchemaGap(r.verdict);
+  if (verdictGap !== undefined) return { ok: false, reason: verdictGap };
   if (!("withheld" in r)) return { ok: false, reason: "missing withheld" };
   if (r.withheld !== null && (typeof r.withheld !== "string" || r.withheld === "")) return { ok: false, reason: "withheld is neither null nor a reason" };
   return { ok: true, record: value as ReviewDecisionRecord };

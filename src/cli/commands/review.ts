@@ -3193,6 +3193,9 @@ export interface ReviewCommandDeps {
   startPhasesLedgerPath?: string;
   contributorAdmission?: AdmissionObserver;
   fetchView?: (args: string[]) => unknown;
+  /** W1-T15438: the record-only path's code-sha capture and post-judge head read; injectable so tests stay offline. */
+  loadedCodeSha?: () => string | null;
+  rereadHeadSha?: (prUrl: string) => string | Promise<string>;
   /** Shared status/review history reader, injectable so command tests stay offline. */
   readReviewStatusHistory?: ReviewStatusHistoryReader;
   loadConfig?: () => Config;
@@ -3391,6 +3394,9 @@ export async function writeRecordOnlyReview(args: {
   freshness: () => ReviewerCodeFreshness | Promise<ReviewerCodeFreshness>;
   /** The sha of the code this process loaded and judged with; a live HEAD read cannot vouch for it. */
   loadedCodeSha?: () => string | null;
+  /** W1-T15438 C2: the PR's head re-read after the judge. The judge's diff read follows both earlier head reads, so a
+   *  push between them gives a diff of another head; the head read after the judge then names that head. */
+  rereadHeadSha?: () => string | Promise<string>;
   log: (step: string, extra?: Record<string, unknown>) => void;
   exit: Pick<ReviewExit, "as">;
   clock?: Pick<Clock, "date">;
@@ -3401,10 +3407,20 @@ export async function writeRecordOnlyReview(args: {
   const postable = args.result.verdictWithheld === undefined || args.result.verdictWithheld === SHADOW_NO_PUBLICATION;
   // An identical decision in flight elsewhere judged nothing here: the record withholds, naming why. A head that moved
   // between the input digest and the judge's own read pairs one head's digest with another's verdict: withheld too.
+  let after: string | undefined;
+  let afterError: string | undefined;
+  if (postable && args.rereadHeadSha !== undefined) {
+    try { after = await args.rereadHeadSha(); } catch (error) { afterError = String((error as Error)?.message ?? error); }
+  }
   const result = disposition === "in_flight" && postable ? { ...args.result, verdictWithheld: args.result.summary }
     : args.result.headSha !== args.hashedHeadSha && postable
       ? { ...args.result, verdictWithheld: `the judged head ${args.result.headSha.slice(0, 12)} is not the head ` +
         `${args.hashedHeadSha.slice(0, 12)} the review input was hashed over; the PR moved during the review` }
+    : afterError !== undefined && postable
+      ? { ...args.result, verdictWithheld: `the head could not be re-read after the judge (${afterError}); the judged diff is unproven` }
+    : after !== undefined && after !== args.result.headSha && postable
+      ? { ...args.result, verdictWithheld: `the PR head moved to ${after.slice(0, 12)} after the judge read ` +
+        `${args.result.headSha.slice(0, 12)}; the diff it judged may be the newer head's` }
       : args.result;
   try {
     // A replayed decision was judged by an earlier run, whose code this process cannot vouch for.
@@ -3439,7 +3455,16 @@ export async function writeRecordOnlyReview(args: {
     }
     return 1;
   }
-  args.log(REVIEW_RECORDED_STEP, { ...fields, written: true });
+  try {
+    args.log(REVIEW_RECORDED_STEP, { ...fields, written: true });
+  } catch (logError) {
+    // A record without its row is evidence the posting host cannot vouch for: neither stays, and the command exits 1.
+    args.exit.as("record-unwritten");
+    try { rmSync(args.path, { force: true }); } catch { /* deliberate: the stderr line below names the record path */ }
+    console.error(`rmd review: the record's ${REVIEW_RECORDED_STEP} row was refused ` +
+      `(${String((logError as Error)?.message ?? logError)}); the record at ${args.path} was removed`);
+    return 1;
+  }
   if (record.withheld !== null) { args.exit.as("record-withheld"); return 2; }
   return 0;
 }
@@ -3598,6 +3623,9 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   // W1-T15438: a record-only review judges as the shadow does and writes the decision for another host to post.
   const recordOnlyPath = flagValue(rest, REVIEW_RECORD_ONLY_FLAG);
   const shadow = rest.includes(REVIEWER_SHADOW_FLAG) || recordOnlyPath !== undefined;
+  // W1-T15438 C4: the code sha is captured here, before anything judges, so a checkout moved during the review is
+  // recorded as the code that judged, never as the moved HEAD a later first read would cache.
+  const loadedAtStart = recordOnlyPath !== undefined ? (deps.loadedCodeSha ?? loadedReviewerCodeSha)() : null;
   const startPhasesStep = reviewerShadowStep("review.start_phases", shadow);
   const inputDigest = reviewInputDigest(view.headRefOid, body);
   const fallbackStartPhasesLedgerPath = deps.startPhasesLedgerPath ?? ledgerPathFor({ root: join(homedir(), "Remudero") });
@@ -3665,7 +3693,9 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     // W1-T15438: the record-only row is the posting host's evidence, not a shadow row, so it keeps its name.
     appendLedger(ledgerPath, { run_id: runId, task_id: reviewKey, step: step === REVIEW_RECORDED_STEP ? step : reviewerShadowStep(step, shadow), lane: "review",
       ...(reviewAttemptId === undefined ? {} : { review_attempt_id: reviewAttemptId, review_input_digest: inputDigest }), ...extra,
-      ...reviewerHealthRowFields(step, flagValue(rest, REVIEWER_INCIDENT_FLAG)) });
+      ...reviewerHealthRowFields(step, flagValue(rest, REVIEWER_INCIDENT_FLAG)) },
+      // W1-T15438 C5: the record row is the posting host's evidence; a torn append of it is a failure, never a log line.
+      step === REVIEW_RECORDED_STEP ? { onShortWrite: "throw" } : {});
   };
   const adoptionComment = flagValue(rest, "--admission-adopt-comment");
   if (!shadow) {
@@ -4213,7 +4243,8 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     exit.step = "publish";
     if (recordOnlyPath !== undefined) {
       return await writeRecordOnlyReview({ path: recordOnlyPath, result: verdict, prUrl: view.url, owner, repo,
-        prNumber: view.number, taskId: reviewKey, inputDigest, hashedHeadSha: view.headRefOid, freshness: publicationFreshness, log, exit });
+        prNumber: view.number, taskId: reviewKey, inputDigest, hashedHeadSha: view.headRefOid, freshness: publicationFreshness, log, exit,
+        loadedCodeSha: () => loadedAtStart, rereadHeadSha: () => deps.rereadHeadSha !== undefined ? deps.rereadHeadSha(view.url) : host.readHeadShaRest(view.url) });
     }
     if (shadow && verdict.verdictWithheld) exit.as("shadow-verdict-withheld");
     if (shadow) return verdict.verdictWithheld ? 2 : 0;
