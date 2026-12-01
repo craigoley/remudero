@@ -46,6 +46,17 @@ const REVIEW_HISTORY = [1, 2, 3].flatMap((pr) => [
     pr_url: `https://github.com/craigoley/remudero/pull/${pr}` }),
 ]);
 
+/** The admitted cold-fallback case: twenty one-minute reviews and one fifteen-minute review. */
+const LONG_REVIEW_HISTORY = Array.from({ length: 21 }, (_, index) => {
+  const pr = index + 1;
+  const started = Date.UTC(2026, 10, 29, 1, pr * 2);
+  const duration = index === 20 ? 900_000 : 60_000;
+  return [
+    JSON.stringify({ ts: new Date(started).toISOString(), step: "sweep.review_started", pr_number: pr }),
+    JSON.stringify({ ts: new Date(started + duration).toISOString(), step: "review.posted", pr_url: `https://github.com/craigoley/remudero/pull/${pr}` }),
+  ];
+}).flat();
+
 type Row = { step: string } & Record<string, unknown>;
 type HandoverObservations = { rows: Row[]; begun: string[] };
 
@@ -67,6 +78,7 @@ async function busyDaemon(input: {
   restartRequest?: { origin: string; codeSha: string };
   scoreLimit?: number;
   reviewAgeMs?: number;
+  releaseReviewOnDrain?: boolean;
 }): Promise<HandoverObservations & { beforeAdvance?: HandoverObservations }> {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15401-`));
   scratch.push(root);
@@ -120,7 +132,10 @@ async function busyDaemon(input: {
       requestAvailable = false;
       return { ...input.restartRequest!, requestedAt: new Date().toISOString() };
     },
-    log: (step, extra) => { rows.push({ step, ...extra }); },
+    log: (step, extra) => {
+      rows.push({ step, ...extra });
+      if (input.releaseReviewOnDrain && step === "daemon.freshness_drain.started") review.resolve();
+    },
   } as DaemonDeps, { laneCount: 2, pollIntervalMs: 5, freshnessMinLifetimeMs: 0,
     freshnessScoreLimit: input.scoreLimit });
   let observed: HandoverObservations | undefined;
@@ -263,6 +278,16 @@ test("W1-T15401 criterion 1: a stale busy daemon hands over once a safe handover
       await refused.cleanup();
     }
   }
+
+  const coldFallback = await busyDaemon({ freshness: STALE, history: LONG_REVIEW_HISTORY, reviewAgeMs: 60_900,
+    releaseReviewOnDrain: true, settle: (rows) => rows.some((row) => row.step === "daemon.freshness_drain.completed") });
+  const coldStarted = coldFallback.rows.find((row) => row.step === "daemon.freshness_drain.started");
+  const coldCompleted = coldFallback.rows.find((row) => row.step === "daemon.freshness_drain.completed");
+  assert.equal(coldStarted?.derived_wait_ms, 5_000,
+    "a standby fetch failure uses the whole-second cold prediction, not the precise 840-second handover estimate");
+  assert.equal(coldCompleted?.exit_bound_ms, 5_000, "the cold fallback retains the original drain bound");
+  assert.equal(coldFallback.rows.some((row) => row.step === "daemon.freshness_exit"), true);
+  assert.deepEqual(coldFallback.begun, [STALE.newSha], "the standby fetch was attempted and refused");
 
   const lost = await cycleTopDaemon({ freshness: STALE, loadedCodeSha: STALE.oldSha, detachedFix: true, withdrawReadiness: true });
   try {

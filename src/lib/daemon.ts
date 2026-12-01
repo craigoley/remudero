@@ -6857,11 +6857,11 @@ export async function runDaemon(
     sweepEndedEarly ||= stop;
     return stop;
   };
-  const beginLatchDrain = (latchAtMs: number, measuredDeadline?: DrainDeadline): void => {
+  const beginLatchDrain = (latchAtMs: number): void => {
     if (latchDrain?.latchAtMs === latchAtMs) return;
     closeDirectMergeAdmissions("freshness_latch");
     const lengths = measuredReviewLength();
-    const deadline = measuredDeadline ?? deriveLatchDrainDeadline(latchAtMs);
+    const deadline = deriveLatchDrainDeadline(latchAtMs);
     // Work admitted after the decision is drained on the exit's own bound, so its window keeps today's limit at least.
     const windowDeadlineMs = Math.max(deadline.deadlineMs, latchAtMs + Math.min(sweepWallClockBoundMs, freshnessMaxDrainWaitMs));
     restartWindow = { deadlineMs: windowDeadlineMs, held: 0, latchAtMs,
@@ -6968,7 +6968,10 @@ export async function runDaemon(
     const measuredDeadline = measuredExitDrain && {
       ...measuredExitDrain, deadlineMs: Math.max(measuredExitDrain.deadlineMs, exitAtMs + sweepWallClockBoundMs),
     };
-    const latchDeadline = stepPrefix === "daemon.freshness_drain" ? (fromLatch ?? latchDrain)?.deadline ?? measuredDeadline : undefined;
+    // A precise estimate is used only after standby readiness succeeds. A failed standby keeps the original
+    // whole-second cold-exit prediction captured at the latch.
+    const latchDeadline = stepPrefix === "daemon.freshness_drain"
+      ? measuredDeadline ?? (fromLatch ?? latchDrain)?.deadline : undefined;
     if (detachedAtFreshness > 0 || reviewsAtFreshness > 0 || directMergesAtFreshness > 0 ||
         inboxDraftBatchesInFlight() > 0 || latchStarted || hasChildrenLeft || pass?.overlapped) {
       const drainStartedAtMs = latchStarted ? latchStarted.latchAtMs : exitAtMs;
@@ -7134,7 +7137,7 @@ export async function runDaemon(
         (deps.loadedCodeSha ?? freshness.oldSha) !== freshness.newSha) {
       handoffStart ??= deps.handoff.begin(freshness.newSha);
     }
-    const plannedExitDrain = dispatchLatchAtMs === undefined && freshness.restartRequest === undefined &&
+    const plannedExitDrain = freshness.restartRequest === undefined &&
       safeHandoverDrain?.newSha === freshness.newSha ? safeHandoverDrain.deadline : undefined;
     if (plannedExitDrain && handoffStart) {
       cycleTopStandbyReady ??= handoffStart.then((attempt) => attempt?.ready() ?? false);
@@ -7185,7 +7188,8 @@ export async function runDaemon(
     const coldDeadlineAtMs = daemonClock.now() + sweepWallClockBoundMs;
     const standbyReady = cycleTopStandbyReady ? await cycleTopStandbyReady : false;
     await drainBeforeRestart("daemon.freshness_drain", dispatchLatchAtMs, pass,
-      cycleTopStandbyReady && !standbyReady ? coldDeadlineAtMs : undefined, standbyReady ? plannedExitDrain : undefined);
+      cycleTopStandbyReady && !standbyReady && dispatchLatchAtMs === undefined ? coldDeadlineAtMs : undefined,
+      standbyReady ? plannedExitDrain : undefined);
     return preExitPass;
   };
   const stopForFreshness = async (
@@ -10313,7 +10317,7 @@ export async function runDaemon(
         const handover = freshness.restartRequest === undefined && safeHandoverDrain?.newSha === freshness.newSha
           ? safeHandoverDrain : undefined;
         restartWait.decidedAtMs = handover?.atMs ?? daemonClock.now();
-        beginLatchDrain(restartWait.decidedAtMs, handover?.deadline);
+        beginLatchDrain(restartWait.decidedAtMs);
       }
       if (childMode) releaseChildren?.();
     };
