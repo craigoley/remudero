@@ -122,7 +122,7 @@ import {
 import { readHostPressure, type HostPressure } from "./daemon-health.js";
 import { installedDaemonSlackReclaimer, reclaimLedgerFields, type SlackReclaimPool, type SlackReclaimRecord } from "./daemon-memory-policy.js";
 import {
-  blockerDeadlines, blockerDwellFromLedger, blockerFields, decideSloRung, decideUnansweredEscalationRung,
+  blockerClearedRow, blockerDeadlines, blockerDwellFromLedger, blockerEpisodes, blockerFields, decideSloRung, decideUnansweredEscalationRung,
   judgeSloRebuild, finalBlocker, priorBlockersFromLedger,
   type PrBlocker, type SloRung,
   securityArmRefusalAtHead, securityHoldReason, securityPolicyCause, type SecurityArmRefusal,
@@ -25558,7 +25558,15 @@ async function runSweepPinned(
   if (!deps.dryRun && deps.repairAdmissionSurface === "full" && openPrs.length > 0) recordRefreshOutcomes(deps, openPrs, ledgerLines, appendLine);
   const priorBlockerByPr = priorBlockersFromLedger(ledgerLines);
   // W1-T15382: each blocker class's SLO deadline is the p95 of its own cleared dwell in the lines this pass already read.
-  const blockerDeadlineOf = blockerDeadlines(blockerDwellFromLedger(ledgerLines));
+  const episodesNow = blockerEpisodes(ledgerLines);
+  const blockerDeadlineOf = blockerDeadlines(blockerDwellFromLedger(ledgerLines, episodesNow));
+  // W1-T15382: an episode a PR's end cleared is persisted before carry prunes that PR's polls at the next rotation.
+  if (!deps.dryRun) {
+    for (const episode of episodesNow.cleared.values()) {
+      if (episode.endedBy !== "terminal") continue; // a recorded episode reads back as "summary"
+      appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", ...blockerClearedRow({ ...episode, endMs: episode.endMs! }) });
+    }
+  }
   const stageKey = (row: Record<string, unknown>) => JSON.stringify([row.pr_number, row.blocker, row.blocker_since]);
   const stuckStages = new Map<string, Record<string, unknown>>();
   const resolvedStages = new Set<string>();
@@ -27754,6 +27762,13 @@ async function runSweepPinned(
         ...(extraDisposedFields ?? {}),
         ...(deps.lightPassScope ? { light_pass_scope: deps.lightPassScope } : {}),
       };
+      // W1-T15382: a blocker class that clears here is recorded once, durably, ending when the new blocker began.
+      const clearedEpisode = episodesNow.open.get(pr.prNumber);
+      const newSinceMs = Date.parse(String(blockerRow.blocker_since));
+      if (clearedEpisode !== undefined && clearedEpisode.blocker !== blockerRow.blocker && newSinceMs >= clearedEpisode.startMs) {
+        appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP",
+          ...blockerClearedRow({ ...clearedEpisode, endMs: newSinceMs }) });
+      }
       appendLine(deps.ledgerPath, disposedLine);
       // W1-T905: mirrored in-memory with THIS PASS'S OWN `ts`, never re-read off disk. The real
       // append stamps its own write-time `ts`, which this never touches; the copy exists solely so

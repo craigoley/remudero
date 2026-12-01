@@ -233,6 +233,29 @@ test("W1-T15382 criterion 1: each blocker class's deadline is the p95 of its own
   await patient.sweep([basePr({ repeatedFixRefusal: "the worker changed nothing" })]);
   assert.deepEqual(patient.calls, ["refresh"], "inside its own class's p95, the ordinary ladder acts");
   assert.equal(patient.logs.some(l => l.step === "sweep.slo_rung"), false);
+  // The pass records each cleared episode durably, so rotation cannot take its dwell away: a class change ends the
+  // earlier episode when the new blocker began, and a PR's end ends its open episode. A second pass adds no copy.
+  const conflictRow = { step: "sweep.disposed", pr_number: 8954, blocker: "conflict", blocker_since: stamp(-20 * MIN), ts: stamp(-30_000) };
+  const endedRows = [
+    { step: "sweep.disposed", pr_number: 9100, blocker: "awaiting-ci", blocker_since: stamp(-90 * MIN), ts: stamp(-80 * MIN) },
+    { step: "pr.terminal", pr_number: 9100, state: "merged", merged_at: stamp(-60 * MIN), ts: stamp(-59 * MIN) },
+  ];
+  const recording = fixture(t, 50, [conflictRow, ...endedRows]);
+  await recording.sweep([basePr({ repeatedFixRefusal: "the worker changed nothing" })]);
+  const clearedRows = () => recording.rows.filter(r => r.step === "sweep.blocker_cleared");
+  const disposedNow = recording.rows.findLast(r => r.step === "sweep.disposed" && r.pr_number === 8954)!;
+  assert.notEqual(disposedNow.blocker, "conflict", "setup sanity: the pass moved the PR to another blocker");
+  const atChange = clearedRows().find(r => r.pr_number === 8954);
+  assert.deepEqual({ blocker: atChange?.blocker, blocker_since: atChange?.blocker_since, cleared_at: atChange?.cleared_at },
+    { blocker: "conflict", blocker_since: stamp(-20 * MIN), cleared_at: disposedNow.blocker_since },
+    "the conflict episode is recorded, ending when the new blocker began");
+  const atEnd = clearedRows().find(r => r.pr_number === 9100);
+  assert.deepEqual({ blocker: atEnd?.blocker, dwell_ms: atEnd?.dwell_ms }, { blocker: "awaiting-ci", dwell_ms: 30 * MIN },
+    "a merged PR's open episode is recorded, ending at its merge");
+  const recorded = clearedRows().length;
+  await recording.sweep([basePr({ repeatedFixRefusal: "the worker changed nothing" })]);
+  assert.equal(clearedRows().filter(r => r.pr_number === 9100).length, 1, "a recorded episode is not written again");
+  assert.ok(clearedRows().length >= recorded);
 });
 
 test("W1-T15382 criterion 2: a cold class falls back to the pooled p95, never a literal — runSweep takes no rung by age on an unmeasured deadline", async (t) => {

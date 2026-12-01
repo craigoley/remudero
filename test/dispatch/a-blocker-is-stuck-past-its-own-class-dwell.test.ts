@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import * as wip from "#src/lib/adaptive-wip.js";
+import { pruneCarriedRows } from "#src/lib/ledger-carry.js";
+import { appendLedger, rotateLedger, type LedgerLine } from "#src/lib/ledger.js";
 import * as blockers from "#src/lib/pr-blocker.js";
+import { readLedgerLines } from "#src/lib/status.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 /**
@@ -31,6 +36,41 @@ function cleared(blocker: string, durationsMs: readonly number[], firstPr: numbe
     return [disposed(firstPr + i, blocker, start), disposed(firstPr + i, blocker, start + d / 2, start),
       disposed(firstPr + i, blocker === "awaiting-arm" ? "armed-idle" : "awaiting-arm", start + d)];
   });
+}
+const prUrl = (pr: number) => `https://github.com/acme/remudero/pull/${pr}`;
+/** Twenty merged PRs, each with one cleared `blocker` episode per duration, as the live sweep writes them: polls that
+ *  carry `pr_url` and a head, the `pr.terminal` row, and (when `summaries`) the cleared row written at the class change. */
+function mergedHistory(blocker: blockers.PrBlocker, durationsMs: readonly number[], firstPr: number, summaries: boolean): Row[] {
+  return durationsMs.flatMap((d, i) => {
+    const pr = firstPr + i;
+    const start = NOW - 30 * 24 * HOUR + i * HOUR;
+    const extra = { pr_url: prUrl(pr), head_sha: "a".repeat(40), run_id: "r", task_id: "SWEEP" };
+    const rows: Row[] = [
+      disposed(pr, blocker, start, start, extra), disposed(pr, blocker, start + d / 2, start, extra),
+      disposed(pr, "awaiting-arm", start + d, start + d, extra),
+    ];
+    if (summaries) rows.push({ ts: iso(start + d), run_id: "r", task_id: "SWEEP",
+      ...blockers.blockerClearedRow({ pr, blocker, startMs: start, endMs: start + d }) });
+    rows.push({ ts: iso(start + d + MIN), run_id: "r", task_id: "SWEEP", step: "pr.terminal", pr_number: pr,
+      pr_url: prUrl(pr), state: "merged", merged_at: iso(start + d + MIN) });
+    return rows;
+  });
+}
+/** The rows a real rotation leaves in the live ledger after `rows` are padded past a small ceiling. */
+function rotated(rows: readonly Row[]): Row[] {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1t15382-rotation-`));
+  try {
+    const ledgerPath = join(dir, "ledger.ndjson");
+    for (const row of rows) appendLedger(ledgerPath, row as LedgerLine, { ceilingBytes: Number.MAX_SAFE_INTEGER });
+    for (let n = 0; n < 1500; n++) {
+      writeFileSync(ledgerPath, JSON.stringify({ step: "ci.polling", run_id: `noise-${n}`, task_id: "W1-NOISE", detail: "x".repeat(64) }) + "\n", { flag: "a" });
+    }
+    // A ceiling the retained rows fit under, so the byte shed (oldest-first) does not stand in for retention.
+    assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 100_000 }).rotated, true, "setup sanity: the ledger rotated");
+    return readLedgerLines(ledgerPath) as Row[];
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 const range = (n: number, unit: number) => Array.from({ length: n }, (_, i) => (i + 1) * unit);
 const sloInput = (blocker: blockers.PrBlocker, blockerAgeMs: number, deadlineMs: number | undefined): blockers.SloRungInput => ({
@@ -75,6 +115,29 @@ test("W1-T15382 criterion 1: each blocker class's deadline is the p95 of its own
   assert.equal(blockers.blockerDwellFromLedger(restarted).get("awaiting-review"), undefined);
   const changed = [...restarted, disposed(301, "awaiting-arm", NOW - 2 * HOUR)];
   assert.deepEqual(blockers.blockerDwellFromLedger(changed).get("awaiting-review"), [3 * HOUR]);
+  // A row naming the next blocker ends the episode when THAT blocker began (its blocker_since), not at the poll that
+  // happens to survive: rotation can keep only a later poll of the next class.
+  const lateSurvivor = [disposed(302, "conflict", NOW - 5 * HOUR), disposed(302, "awaiting-ci", NOW - 2 * HOUR, NOW - 4 * HOUR)];
+  assert.deepEqual(blockers.blockerDwellFromLedger(lateSurvivor).get("conflict"), [HOUR],
+    "the conflict cleared when awaiting-ci began, an hour in, not at the poll three hours in");
+
+  // Replay through a real rotation: PASS 3 keeps one poll per PR head and carry prunes a merged PR's polls, so the
+  // derived episodes are gone; the cleared rows the sweep wrote keep each class's own p95.
+  const fiveMinutes = range(20, 5 * MIN).map(() => 5 * MIN);
+  const history = [...mergedHistory("awaiting-ci", fiveMinutes, 400, true), ...mergedHistory("conflict", range(20, HOUR), 500, true)];
+  assert.equal(blockers.blockerDeadlineMs(blockers.blockerDwellFromLedger(history), "awaiting-ci"), 5 * MIN, "setup sanity: before rotation");
+  const survivors = rotated(history);
+  assert.ok(survivors.some(r => r.step === "pr.terminal"), "positive control: the rotated ledger was read");
+  assert.ok(survivors.filter(r => r.step === "sweep.disposed").length < history.filter(r => r.step === "sweep.disposed").length,
+    "setup sanity: the rotation dropped polls the episodes were derived from");
+  assert.equal(survivors.some(r => r.step === "ledger.rotation_shed"), false, "setup sanity: retention, not the byte shed, chose the survivors");
+  const after = blockers.blockerDwellFromLedger(survivors);
+  assert.equal(blockers.blockerDeadlineMs(after, "awaiting-ci"), 5 * MIN, "awaiting-ci keeps its own 5-minute p95 through rotation");
+  assert.equal(blockers.blockerDeadlineMs(after, "conflict"), 19 * HOUR, "conflict keeps its own 19-hour p95 through rotation");
+  const unsummarized = blockers.blockerDwellFromLedger(rotated(
+    [...mergedHistory("awaiting-ci", fiveMinutes, 400, false), ...mergedHistory("conflict", range(20, HOUR), 500, false)]));
+  assert.notEqual(blockers.blockerDeadlineMs(unsummarized, "awaiting-ci"), 5 * MIN,
+    "FALSIFIER: without the cleared rows the same rotation loses the class's measured dwell");
 });
 
 test("W1-T15382 criterion 2: a cold class falls back to the pooled p95, never a literal", () => {
@@ -107,6 +170,19 @@ test("W1-T15382 criterion 2: a cold class falls back to the pooled p95, never a 
   const ageing = [disposed(1, "conflict", NOW, NOW - 30 * 24 * HOUR)];
   assert.equal(wip.deriveStuckOwnedCount(ageing, [1], NOW), 0, "the WIP governor rules no ageing PR stuck by age either");
   assert.equal(wip.deriveStuckOwnedCount([disposed(1, "escalated", NOW)], [1], NOW), 1, "a parked PR is stuck at any age");
+  // Carry prunes a merged PR's polls; the cleared rows keep the pooled p95 a cold class reads.
+  const carried = (rows: Row[]) => pruneCarriedRows(rows.map(json => ({ json, step: json.step as string }))).map(r => r.json!);
+  const warmMerged = mergedHistory("awaiting-ci", range(20, MIN), 600, true);
+  const coldMerged = mergedHistory("conflict", [100 * MIN, 200 * MIN, 300 * MIN], 700, true);
+  const prunedRows = carried([...warmMerged, ...coldMerged]);
+  assert.ok(prunedRows.length < warmMerged.length + coldMerged.length, "setup sanity: carry pruned the merged PRs' polls");
+  const prunedDwell = blockers.blockerDwellFromLedger(prunedRows);
+  assert.equal(blockers.blockerDeadlineMs(prunedDwell, "conflict"), 200 * MIN, "a cold class still reads the pooled p95 after carry");
+  assert.equal(blockers.blockerDeadlineMs(prunedDwell, "awaiting-ci"), 19 * MIN);
+  const prunedBare = blockers.blockerDwellFromLedger(carried([
+    ...mergedHistory("awaiting-ci", range(20, MIN), 600, false), ...mergedHistory("conflict", [100 * MIN, 200 * MIN, 300 * MIN], 700, false)]));
+  assert.equal(blockers.blockerDeadlineMs(prunedBare, "conflict"), undefined,
+    "FALSIFIER: without the cleared rows carry leaves nothing measured");
 });
 
 test("W1-T15382 criterion 3: adaptive WIP and the sweep rung read one dwell deadline", () => {
