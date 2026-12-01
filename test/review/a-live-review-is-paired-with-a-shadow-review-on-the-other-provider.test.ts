@@ -201,6 +201,7 @@ test("W1-T15448 a posted live review gets one shadow review on the other provide
       say: () => {}, account: (result) => result,
       reviewerMount: { ...model, effort: "high", maxTurns: 10, contextBudget: 120_000 }, budgetUsd: 0.5,
       reviewerSpawnWorker: async ({ model: requested, mountProvider }) => {
+        assert.ok(requested, "the reviewer receives a model");
         spawns.push(`${mountProvider}:${requested}`);
         return {
           sessionId: runId, text: shadow ? "REVIEW_VERDICT 1: FAIL (a) The condition in the claim does not hold." : "REVIEW_VERDICT 1: PASS",
@@ -210,12 +211,14 @@ test("W1-T15448 a posted live review gets one shadow review on the other provide
           qualitySuspect: false, subtype: "success", isError: false, apiError: false,
         };
       },
-      readReviewStatusHistory: async () => ({ kind: "readable", failures: [] }),
       disarm: () => "not-armed", arm: () => "ledger-refused",
     } satisfies Parameters<typeof runReview>[0]);
     await withLiveWritesAllowed(async () => {
-      const live = await evaluate({ provider: "codex", model: "gpt-6.2-sol" }, false, "live-review");
+      const liveModel = { provider: "codex", model: "gpt-6.2-sol" } as const;
+      const live = await evaluate(liveModel, false, "live-review");
       assert.equal(live.state, "success");
+      const replay = await evaluate(liveModel, false, "live-review-repeat");
+      assert.equal(replay.decisionDisposition, "replayed", "ordinary live reviews still reuse a settled decision");
       assert.ok((await readShadowPairRows(stateDir)).some((row) => row.step === "review.posted" && row.head_sha === headSha));
       appendLedger(ledgerPath, { run_id: "earlier", task_id: task.id, ...postedRow({
         provider: "claude", model: "claude-sonnet-5-5", state: "success", met: [true, true], head: LATER_HEAD,
