@@ -15,6 +15,7 @@ import {
   runSweep, type OpenPrView, type SweepDeps,
 } from "#test/helpers/sweep-test.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { deriveStuckOwnedCount } from "#src/lib/adaptive-wip.js";
 
 const MIN = 60_000;
 const NOW = Date.parse("2026-10-04T12:00:00.000Z");
@@ -303,6 +304,10 @@ test("W1-T15382 criterion 3: adaptive WIP and the sweep rung read one dwell dead
   const slo = f.logs.find(l => l.step === "sweep.slo_rung" && l.extra.pr === 8954);
   assert.deepEqual({ age_min: slo?.extra.age_min, rung: slo?.extra.rung === undefined ? undefined : "taken" },
     { age_min: ageMin, rung: "taken" }, "the sweep judges the 25-minute base-red hold past base-red's 19-minute deadline");
+  // The row carries the one clock the sweep judged by, and the WIP governor reads that clock back, not a re-derived one.
+  assert.deepEqual([recorded.slo_blocker, recorded.slo_blocker_since, recorded.slo_deadline_ms],
+    ["base-red", stamp(-ageMin * MIN), baseRedDeadline], "the disposed row records the class, start and deadline the rung read");
+  assert.equal(deriveStuckOwnedCount([recorded], [8954], NOW), 1, "the governor counts it stuck from the recorded clock alone");
 });
 
 test("W1-T15382 criterion 3: adaptive WIP and the sweep rung read one dwell deadline — a dirty PR whose only red is commitlint", async (t) => {

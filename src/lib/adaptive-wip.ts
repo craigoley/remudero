@@ -21,7 +21,9 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { clockFromMillisFn, type Clock } from "./clock.js";
 import { LEDGER_ROTATION_LOCK_SUFFIX } from "./ledger-path.js";
 import { ledgerLivePath, readLedgerUnionRecords } from "./ledger-union.js";
-import { blockerDeadlines, blockerDwellFromLedger, isPastBlockerDeadline, type PrBlocker } from "./pr-blocker.js";
+import {
+  blockerDeadlines, blockerDwellFromLedger, isPastBlockerDeadline, recordedSloClock, type PrBlocker,
+} from "./pr-blocker.js";
 
 /** The available-memory fraction at and above which headroom does not scale the bound. */
 export const WIP_HEADROOM_COMFORT_FRACTION = 0.3;
@@ -63,7 +65,7 @@ function* stuckOwnedClasses(
   lines: ReadonlyArray<Record<string, unknown>>, ownedPrNumbers: readonly number[], nowMs: number,
 ): Generator<"parked" | "ageing"> {
   const owned = new Set(ownedPrNumbers);
-  const deadlineOf = blockerDeadlines(blockerDwellFromLedger(lines));
+  let derivedDeadlineOf: ((blocker: PrBlocker) => number | undefined) | undefined;
   const latest = new Map<number, Record<string, unknown>>();
   for (const line of lines) {
     if (line.step !== "sweep.disposed" || typeof line.pr_number !== "number" || !owned.has(line.pr_number)) continue;
@@ -74,10 +76,20 @@ function* stuckOwnedClasses(
     const cls = Object.hasOwn(WIP_BLOCKER_CLASS, blocker) ? WIP_BLOCKER_CLASS[blocker as PrBlocker] : undefined;
     if (cls === "parked") { yield cls; continue; }
     if (cls !== "ageing") continue;
+    // W1-T15382: the clock the sweep judged this PR by in the pass that wrote the row — its class's start and the
+    // deadline its SLO rung read (null: unmeasured, so not stuck by age). The governor re-derives none of it.
+    const recorded = recordedSloClock(row);
+    if (recorded !== undefined) {
+      if (isPastBlockerDeadline(nowMs - recorded.sinceMs, recorded.deadlineMs)) yield cls;
+      continue;
+    }
+    // FALLBACK, for a row written before the sweep recorded its clock: the row's own blocker age carried forward to
+    // now, against that blocker's p95 derived from these lines — what the governor read before rows carried a clock.
     const ts = typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
     const ageAtRow = typeof row.blocker_age_ms === "number" ? row.blocker_age_ms : NaN;
     if (!Number.isFinite(ts) || !Number.isFinite(ageAtRow)) continue;
-    if (isPastBlockerDeadline(ageAtRow + Math.max(0, nowMs - ts), deadlineOf(blocker as PrBlocker))) yield cls;
+    derivedDeadlineOf ??= blockerDeadlines(blockerDwellFromLedger(lines));
+    if (isPastBlockerDeadline(ageAtRow + Math.max(0, nowMs - ts), derivedDeadlineOf(blocker as PrBlocker))) yield cls;
   }
 }
 

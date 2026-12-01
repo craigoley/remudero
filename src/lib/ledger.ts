@@ -1563,6 +1563,10 @@ function boundSweepRows(rows: readonly ParsedLedgerLine[], nowMs: number): Parse
   });
 }
 
+/** W1-T15382 — the blocker clock a `sweep.disposed` row records: its class and start, and the SLO clock the sweep judged. */
+const recordedClockKey = (row: Record<string, unknown> | undefined): string =>
+  JSON.stringify([row?.blocker, row?.blocker_since, row?.slo_blocker, row?.slo_blocker_since]);
+
 /** Rotation summarizes whatever blocker the sweep recorded; the sweep's reader narrows to its own classes. */
 const isRecordedBlocker = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 
@@ -1671,9 +1675,15 @@ export function blockerEpisodes<B extends string>(lines: readonly Record<string,
     if ((row.step !== "sweep.disposed" && row.step !== BLOCKER_OPEN_STEP) || !isBlocker(row.blocker)) continue;
     const blocker = row.blocker;
     const current = open.get(pr);
-    if (current?.blocker === blocker) continue;
     const since = parsedMs(row.blocker_since);
     const startMs = Number.isFinite(since) ? Math.min(atMs, since) : atMs;
+    // A carried open episode is keyed by its class AND its start: auto-merge can run awaiting-arm, armed-idle, then
+    // awaiting-arm again on one head, and rotation can keep only the first poll, so a carried episode of the same class
+    // with a later start is the re-entered one. The earlier episode's own end is its summary row, never this start.
+    if (current?.blocker === blocker) {
+      if (row.step === BLOCKER_OPEN_STEP && startMs > current.startMs) open.set(pr, { pr, blocker, startMs });
+      continue;
+    }
     // The next blocker began when its own clock says; a later surviving poll is not when the earlier one cleared.
     if (current) clear(pr, startMs >= current.startMs ? startMs : atMs, "blocker");
     open.set(pr, { pr, blocker, startMs });
@@ -2414,6 +2424,12 @@ function rotateLedgerLocked(
     // marker is one additional row only while this is the PR's newest head.
     const selected = actedTrue.length > 0 ? actedTrue[actedTrue.length - 1]! : group[group.length - 1]!;
     const keep = new Set<ParsedLedgerLine>([selected]);
+    // W1-T15382: the newest poll is the PR's current blocker clock, the one the sweep's SLO rung judged and recorded and
+    // the WIP governor reads back. When an earlier acted row is the one kept and the newest poll records another clock
+    // (a dirty PR that turned base-red after its acted conflict poll), the newest is kept beside it, so neither reader
+    // falls back to the stale class or restarts the current one's age.
+    const newestPoll = group[group.length - 1]!;
+    if (newestPoll !== selected && recordedClockKey(newestPoll.json) !== recordedClockKey(selected.json)) keep.add(newestPoll);
     const marker = group.findLast((p) => p.json?.repeat_escalated === true);
     const prKey = key.slice(0, key.indexOf("@"));
     const head = typeof selected.json?.head_sha === "string" ? selected.json.head_sha : "";

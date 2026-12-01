@@ -327,6 +327,81 @@ test("W1-T15382 criterion 2: a cold class falls back to the pooled p95, never a 
   assert.equal(loneRung.rung, "refresh", "and takes its rung");
 });
 
+test("W1-T15382 criterion 2: a cold class falls back to the pooled p95, never a literal — a class re-entered on one head keeps its episode through rotation", () => {
+  // GitHub auto-merge runs awaiting-arm, armed-idle, then awaiting-arm again on one head. Rotation keeps the acted arm
+  // poll, so the re-entered awaiting-arm episode is carried as an open row of the SAME class with a later start; the
+  // reader must key that row by (class, start), or the merge that ends the hour-long episode closes the summarized one.
+  const base = Date.now() - 3 * HOUR; // inside the recent window, so retention (not the age bound) picks the survivors
+  const extra = { pr_url: prUrl(980), head_sha: "e".repeat(40), run_id: "r", task_id: "SWEEP" };
+  const rows: Row[] = [
+    disposed(980, "awaiting-arm", base, base, { ...extra, acted: true, disposition: "mergeable" }),
+    disposed(980, "armed-idle", base + MIN, base + MIN, { ...extra, acted: false, disposition: "mergeable" }),
+    ...range(30, MIN).map(offset => disposed(980, "awaiting-arm", base + MIN + offset, base + 2 * MIN,
+      { ...extra, acted: false, disposition: "mergeable" })),
+  ];
+  const mergedAt = base + 62 * MIN;
+  const terminal: Row = { ts: iso(mergedAt), run_id: "r", task_id: "SWEEP", step: "pr.terminal", pr_number: 980,
+    pr_url: prUrl(980), state: "merged", merged_at: iso(mergedAt) };
+  const whole = blockers.blockerDwellFromLedger([...rows, terminal]);
+  assert.deepEqual([whole.get("awaiting-arm"), whole.get("armed-idle")], [[MIN, 60 * MIN], [MIN]], "setup sanity: before rotation");
+  const live = rotated(rows);
+  assert.ok(live.some(r => r.step === "sweep.disposed" && r.pr_number === 980 && r.acted === true && r.blocker === "awaiting-arm"),
+    "setup sanity: rotation kept the acted arm poll");
+  assert.ok(live.some(r => r.step === blockers.BLOCKER_OPEN_STEP && r.pr_number === 980 && r.blocker === "awaiting-arm" &&
+    r.blocker_since === iso(base + 2 * MIN)), "setup sanity: the re-entered episode is carried as an open row of the same class");
+  const dwell = blockers.blockerDwellFromLedger([...live, terminal]);
+  assert.deepEqual([dwell.get("awaiting-arm"), dwell.get("armed-idle")], [[MIN, 60 * MIN], [MIN]],
+    "the merge ends the re-entered hour-long awaiting-arm episode, not the one-minute one already summarized");
+  assert.equal(blockers.blockerDeadlineMs(dwell, "conflict"), 60 * MIN,
+    "the cold conflict class reads the pooled p95 of 1, 1 and 60 minutes");
+});
+
+test("W1-T15382 criterion 3: adaptive WIP and the sweep rung read one dwell deadline — one recorded clock per PR per pass", () => {
+  // A dirty PR picks up a shared required-check red, which the sweep records as base-red after its acted conflict poll.
+  // The sweep writes the one clock it judged (class, start, deadline) on each row; rotation keeps the acted conflict poll,
+  // and it must keep the newest recorded clock beside it, or the governor reads conflict's 20 minutes while the sweep
+  // reads base-red's 5 minutes (and restarts base-red's age, its prior blocker reading conflict).
+  const history = [...cleared("conflict", range(20, HOUR).map(() => 20 * MIN), 100), ...cleared("base-red", range(20, MIN).map(() => 5 * MIN), 200)];
+  const deadlineOf = blockers.blockerDeadlines(blockers.blockerDwellFromLedger(history));
+  assert.deepEqual([deadlineOf("conflict"), deadlineOf("base-red")], [20 * MIN, 5 * MIN], "setup sanity: two warm classes");
+  const now = Date.now();
+  const conflictAt = now - 15 * MIN;
+  const baseRedSince = now - 10 * MIN;
+  const extra = { pr_url: prUrl(990), head_sha: "f".repeat(40), run_id: "r", task_id: "SWEEP", disposition: "conflicted" };
+  const rows: Row[] = [
+    disposed(990, "conflict", conflictAt, conflictAt, { ...extra, acted: true,
+      ...blockers.sloClockFields("conflict", iso(conflictAt), deadlineOf("conflict")) }),
+    ...range(5, MIN).map(offset => disposed(990, "base-red", baseRedSince + offset, baseRedSince, { ...extra, acted: false,
+      ...blockers.sloClockFields("base-red", iso(baseRedSince), deadlineOf("base-red")) })),
+  ];
+  const live = rotated(rows);
+  assert.ok(live.some(r => r.step === "sweep.disposed" && r.pr_number === 990 && r.acted === true && r.blocker === "conflict"),
+    "setup sanity: rotation kept the acted conflict poll");
+  const lines = [...history, ...live];
+  // The sweep's view: its prior blocker, its clock for the class it records, the deadline it reads.
+  const sweepClock = blockers.blockerFields("base-red", blockers.priorBlockersFromLedger(lines).get(990), now, false, undefined, "f".repeat(40));
+  assert.equal(sweepClock.blocker_since, iso(baseRedSince), "the sweep keeps base-red's own start, not a restart at 0");
+  const sweepPast = blockers.isPastBlockerDeadline(sweepClock.blocker_age_ms, deadlineOf("base-red"));
+  assert.equal(sweepPast, true, "ten minutes is past base-red's five");
+  assert.equal(wip.deriveStuckOwnedCount(lines, [990], now), 1, "the governor reads the same recorded base-red clock");
+  assert.equal(wip.deriveMovableStuckOwnedCount(lines, [990], now), 1);
+  // The governor reads the recorded deadline, never one re-derived from the lines it holds: with no history it still
+  // counts the PR stuck, where a re-derivation would read unmeasured.
+  const newest = rows.at(-1)!;
+  assert.equal(wip.deriveStuckOwnedCount([newest], [990], now), 1, "the recorded deadline, not a re-derived one");
+  assert.equal(wip.deriveMovableStuckOwnedCount([newest], [990], now), 1);
+  const unmeasured = { ...newest, ...blockers.sloClockFields("base-red", iso(baseRedSince), undefined) };
+  assert.equal(blockers.recordedSloClock(unmeasured)?.deadlineMs, undefined);
+  assert.equal(wip.deriveStuckOwnedCount([...history, unmeasured], [990], now), 0,
+    "a recorded unmeasured deadline rules nothing stuck by age, whatever the lines derive");
+  // FALLBACK: a row written before the sweep recorded a clock has no slo_* fields; the governor then carries the row's
+  // own blocker_age_ms forward and judges it against that blocker's p95 derived from the lines it holds.
+  const old = Object.fromEntries(Object.entries(newest).filter(([k]) => !k.startsWith("slo_")));
+  assert.equal(blockers.recordedSloClock(old), undefined, "an old row records no clock");
+  assert.equal(wip.deriveStuckOwnedCount([...history, old], [990], now), 1, "fallback: 5 minutes at the row plus 5 since, past 5");
+  assert.equal(wip.deriveStuckOwnedCount([old], [990], now), 0, "fallback: with no cleared episode the derived deadline is unmeasured");
+});
+
 test("W1-T15382 criterion 3: adaptive WIP and the sweep rung read one dwell deadline", () => {
   const history = [...cleared("conflict", range(20, HOUR), 100), ...cleared("other", range(20, 3 * MIN), 200)];
   const dwell = blockers.blockerDwellFromLedger(history);

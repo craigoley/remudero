@@ -123,7 +123,7 @@ import { readHostPressure, type HostPressure } from "./daemon-health.js";
 import { installedDaemonSlackReclaimer, reclaimLedgerFields, type SlackReclaimPool, type SlackReclaimRecord } from "./daemon-memory-policy.js";
 import {
   blockerClearedRow, blockerDeadlines, blockerDwellFromLedger, blockerEpisodes, blockerFields, decideSloRung, decideUnansweredEscalationRung,
-  judgeSloRebuild, finalBlocker, priorBlockersFromLedger,
+  judgeSloRebuild, finalBlocker, priorBlockersFromLedger, sloClockFields,
   type BlockerFacts, type PrBlocker, type SloRung,
   securityArmRefusalAtHead, securityHoldReason, securityPolicyCause, type SecurityArmRefusal,
 } from "./pr-blocker.js";
@@ -25855,6 +25855,9 @@ async function runSweepPinned(
   /** W1-T10339: taskless capped PRs, repaired in their own body by the fix lane (never plan repair). */
   const bodyProofRepairPrs = new Set<number>();
   const baseRedStandDownPrs = new Set<number>();
+  // W1-T15382: the one SLO clock (class, start, deadline) each PR was judged by this pass, written on its disposed row
+  // so the WIP governor reads that clock back rather than re-deriving one.
+  const sloClockByPr = new Map<number, Record<string, unknown>>();
   // W1-T15382: the blocker facts a pass reads before it acts. The recorded row and the SLO lookup both take them, so the
   // deadline and age the sweep judges a PR by belong to the class the WIP governor reads back from that row.
   // A metadata-only red (a commit title, say) waits on its metadata repair: plan-proof-unrunnable, as the row records.
@@ -27784,6 +27787,7 @@ async function runSweepPinned(
         ...rerunMemory,
         ...(extraDisposedFields ?? {}),
         ...(deps.lightPassScope ? { light_pass_scope: deps.lightPassScope } : {}),
+        ...(sloClockByPr.get(pr.prNumber) ?? {}),
       };
       // W1-T15382: a blocker class that clears here is recorded once, durably, ending when the new blocker began.
       const clearedEpisode = episodesNow.open.get(pr.prNumber);
@@ -28223,6 +28227,7 @@ async function runSweepPinned(
       noOp: derived.blocker === "strikes-exhausted" && pr.repeatedFixRefusal !== undefined,
       strikeOwned: strikeLadderDue,
     };
+    sloClockByPr.set(pr.prNumber, sloClockFields(recordedClass, recordedClock.blocker_since, sloContext.deadlineMs));
     const sloRungDecision = deps.strikeLadder !== undefined && disposition === "blocked-ambiguous" && !(pr.pendingAnswer && !pr.pendingAnswer.spent) &&
       !deps.dryRun && pr.isPlanFiling !== true
       ? decideSloRung({

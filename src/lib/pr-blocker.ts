@@ -249,6 +249,24 @@ export function blockerDeadlines(dwell: BlockerDwell): (blocker: PrBlocker) => n
   };
 }
 
+/** W1-T15382 — the one SLO clock the sweep judged a PR by in a pass: its class, that class's start and the deadline it
+ *  read. The sweep writes it on the PR's `sweep.disposed` row ({@link sloClockFields}); the WIP governor reads it back
+ *  ({@link recordedSloClock}) instead of re-deriving a class, age or deadline from polls, so the two cannot disagree. */
+export interface RecordedSloClock { blocker: PrBlocker; sinceMs: number; deadlineMs: number | undefined }
+/** The row fields of {@link RecordedSloClock}. An unmeasured deadline is written as `null`, never left out, so a row that
+ *  recorded "unmeasured" is told apart from an older row that recorded no clock at all. */
+export function sloClockFields(blocker: PrBlocker, sinceIso: string, deadlineMs: number | undefined): Record<string, unknown> {
+  return { slo_blocker: blocker, slo_blocker_since: sinceIso, slo_deadline_ms: deadlineMs ?? null };
+}
+/** The clock a row recorded, or undefined for a row written before the sweep recorded one (or a malformed one). */
+export function recordedSloClock(row: Record<string, unknown>): RecordedSloClock | undefined {
+  const sinceMs = typeof row.slo_blocker_since === "string" ? Date.parse(row.slo_blocker_since) : NaN;
+  const deadline = row.slo_deadline_ms;
+  if (!isPrBlocker(row.slo_blocker) || !Number.isFinite(sinceMs)) return undefined;
+  if (deadline !== null && !(typeof deadline === "number" && Number.isFinite(deadline))) return undefined;
+  return { blocker: row.slo_blocker, sinceMs, deadlineMs: deadline === null ? undefined : deadline };
+}
+
 const minutes = (ms: number): number => Math.round(ms / 60_000);
 export const SLO_RUNGS = ["refresh", "rebuild", "digest"] as const;
 export type SloRung = typeof SLO_RUNGS[number];
