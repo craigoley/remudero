@@ -2454,23 +2454,17 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
               scan = opts.processStartScan?.() ?? (held.bootId === readBootId() ? scanProcessStarts()
                 : { complete: false, reason: "record boot id is not this kernel's" });
             } catch (error) { scan = { complete: false, reason: `process start scan failed: ${String(error)}` }; }
-            let ownerGone = scan.complete && !scan.starts.has(held.processStart!);
-            if (scan.complete && scan.starts.has(held.processStart!)) {
+            if (!scan.complete) return retainUnknown(held, probeReason, `${evidence.reason}; process start scan: ${scan.reason}`);
+            if (scan.starts.has(held.processStart!)) {
               let owner: RecordedOwnerScan;
               try { owner = opts.recordedOwnerScan?.(structuredClone(held)) ?? (held.bootId === readBootId() ? scanRecordedOwner(held)
                 : { complete: false, reason: "record boot id is not this kernel's" }); }
               catch (error) { owner = { complete: false, reason: `recorded owner scan failed: ${String(error)}` }; }
               if (!owner.complete) return retainUnknown(held, probeReason, `${evidence.reason}; recorded owner scan: ${owner.reason}`);
-              ownerGone = !owner.live;
               if (owner.live) return retainUnknown(held, probeReason,
                 `${evidence.reason}; process start scan: a process started at ${held.processStart} is live in the recorded namespace and pid`);
             }
-            if (ownerGone && evidence.state !== "live") {
-              quiescent = { held, evidence: { state: "ended", complete: true, coverage: "boot-start-scan",
-                reason: `no process on boot ${held.bootId} started at ${held.processStart}`, reservation: testSlotReservationIdentity(held) } };
-              return true;
-            }
-            if (ownerGone) {
+            if (evidence.state === "live") {
               // W1-T15114: a live namespace can still hold a reparented descendant of a dead owner, so the owner's
               // absence speaks only beside a complete marker scan from the initial namespace that finds no carrier.
               let markers: ReservationMarkerScan;
@@ -2487,7 +2481,9 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
               return retainUnknown(held, probeReason, `${evidence.reason}; process start scan: no process started at ${held.processStart}; ` +
                 `reservation marker scan: ${markers.complete ? `pid ${markers.carriers.join(",")} carries the marker` : markers.reason}`);
             }
-            return retainUnknown(held, probeReason, `${evidence.reason}; process start scan: ${scan.reason}`);
+            quiescent = { held, evidence: { state: "ended", complete: true, coverage: "boot-start-scan",
+              reason: `no process on boot ${held.bootId} started at ${held.processStart}`, reservation: testSlotReservationIdentity(held) } };
+            return true;
           };
           const reclaim = reclaimStaleLock(path, {
             parseHolder: parseTestSlotHolder,

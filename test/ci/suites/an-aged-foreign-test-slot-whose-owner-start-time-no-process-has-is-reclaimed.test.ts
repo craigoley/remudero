@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import {
-  acquireTestSlot, probeRecordedPidNamespace, readBootId, scanProcessStarts, scanRecordedOwner,
+  acquireTestSlot, probeRecordedPidNamespace, readBootId, readPidNamespace, scanProcessStarts, scanRecordedOwner,
   type ProcessStartScan, type ReservedTreeEvidence, type ReservedTreeProbeHost, type TestSlotHolder, type TestSlotOptions,
 } from "#src/lib/test-slot.js";
 
@@ -182,10 +182,12 @@ test("W1-T12825 criterion 2: the default scan reads this kernel and keeps a hold
     const raw = readFileSync("/proc/self/stat", "utf8");
     const start = raw.slice(raw.lastIndexOf(")") + 1).trim().split(/\s+/)[19]!;
     const boot = readBootId();
+    const pidNs = readPidNamespace();
     assert.ok(boot, "this linux kernel names its boot id");
-    const fixture = slot(t, holder({ bootId: boot, processStart: `proc:${start}` }));
+    assert.ok(pidNs, "this process has a pid namespace");
+    const fixture = slot(t, holder({ bootId: boot, pidNs, pid: process.pid, processStart: `proc:${start}` }));
     const lease = fixture.acquire(fakeHost(), {
-      bootId: () => boot, processStartScan: undefined,
+      bootId: () => boot, processStartScan: undefined, recordedOwnerScan: undefined,
       pidNamespaceProbe: () => ({ state: "unknown", coverage: "pid-namespace-ended", reason: "links unreadable" }),
     });
     assert.equal(lease.outcome, "wait_bound_exceeded");
