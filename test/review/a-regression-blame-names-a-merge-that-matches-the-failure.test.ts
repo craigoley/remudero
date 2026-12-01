@@ -225,10 +225,20 @@ test("W1-T15039 criterion 2 class: console wording and layout do not change a re
     [command]: reviewer("Review needs the task metadata; see the ledger.", true)
       .replace('"Review needs the task metadata; see the ledger."', '`Review needs the task metadata; see the ledger.`'),
   });
+  const concatenated = commit(repo, "split the static diagnostic string (#211)", {
+    [command]: reviewer("Review needs the task metadata; see the ledger.", true)
+      .replace('"Review needs the task metadata; see the ledger."', '"Review needs the task metadata; " + `see the ledger.`'),
+  });
+  const dynamic = commit(repo, "call a helper while logging the refusal (#212)", {
+    [command]: reviewer("Review needs the task metadata; see the ledger.", true)
+      .replace('"Review needs the task metadata; see the ledger."', '"Review needs the task metadata; " + prepareRefusal()'),
+  });
   const git = async (args: string[]) => repo.git(...args);
   assert.equal(await findOffendingMerge(git, healthy, wording, [reason]), undefined);
   assert.equal(await findOffendingMerge(git, wording, formatting, [reason]), undefined);
   assert.equal(await findOffendingMerge(git, formatting, quoting, [reason]), undefined);
+  assert.equal(await findOffendingMerge(git, quoting, concatenated, [reason]), undefined);
+  assert.equal((await findOffendingMerge(git, concatenated, dynamic, [reason]))?.sha, dynamic);
 });
 
 test("W1-T15039 criterion 1 class: an earlier assignment can change the semantic refusal guard", async (t) => {
@@ -258,6 +268,33 @@ test("W1-T15039 criterion 1 class: an earlier assignment can change the semantic
   const { incident, reverts } = await regress(repo, healthy, regressed);
   assert.equal(incident.offending?.sha, regressed);
   assert.deepEqual(reverts, [regressed]);
+});
+
+test("W1-T15039 criterion 1 class: a multiline grouped refusal includes its changing guard", async (t) => {
+  const repo = gitRepo({ scope: t });
+  const policy = (threshold: number) => [
+    "export function refusal(input: { criteriaCount: number; outcome: string }) {",
+    '  if (input.outcome !== "success") return `required-semantic-${input.outcome}`;',
+    `  if (input.criteriaCount <= ${threshold}) {`,
+    "    return (",
+    `      "${signature}"`,
+    "    );",
+    "  }",
+    "  return undefined;",
+    "}",
+  ].join("\n");
+  const healthy = commit(repo, "only refuse reviews with no criteria (#213)", {
+    [classifier]: [
+      fixtureImport("refusal", "required-semantic-review.js"),
+      "export function classifyReviewOutcome(input) { return { reason: refusal(input) }; }",
+    ].join("\n"),
+    [emitter]: policy(0),
+    [review]: reviewerLibrary(["core"]),
+  });
+  commit(repo, "add an unrelated registry entry (#214)", { [review]: reviewerLibrary(["core", "console"]) });
+  const regressed = commit(repo, "refuse reviews with up to two criteria (#215)", { [emitter]: policy(2) });
+  const git = async (args: string[]) => repo.git(...args);
+  assert.equal((await findOffendingMerge(git, healthy, regressed, [signature]))?.sha, regressed);
 });
 
 test("W1-T15039 criterion 1 class: a classifier-table setup refusal emitted by run-task remains attributable", async (t) => {

@@ -51,7 +51,7 @@ import { closeSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync
 import { createRequire, SourceMap, stripTypeScriptTypes } from "node:module";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parse, tokenizer, type ExpressionStatement, type Node } from "acorn";
+import { parse, tokenizer, type Expression, type ExpressionStatement, type IfStatement, type Node, type PrivateIdentifier, type ReturnStatement, type SpreadElement } from "acorn";
 import type { Clock } from "./clock.js";
 import { escalationTaskId, NEEDS_HUMAN_LABEL, renderIssueBody, tryEscalateAsync, type AsyncIssueGateway, type EscalateDeps, type Escalation, type OpenIssue } from "./escalate.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -1155,7 +1155,7 @@ function emitsReviewSignature(source: string, signature: readonly string[], kind
     if ((kind !== "template" && signature.includes(value)) || (kind !== "literal" && prefix !== undefined &&
         signature.some((reason) => reason.startsWith(prefix) && reason.length > prefix.length))) return true;
   }
-  return false;
+  return wrappedReviewReturnSpans(source, signature, { expandGuard: false, kind }).length > 0;
 }
 
 type ReviewSourceSpan = { start: number; end: number };
@@ -1163,16 +1163,19 @@ type SemanticClassifierScope = "outcome" | "verdicts";
 
 /** Find the reason and its immediate guard. The review command is large enough that even
  * another change in the same function can belong to a completely different review stage. */
-function reviewSignatureSpans(source: string, signature: readonly string[], expandGuard = true): ReviewSourceSpan[] {
-  const lines = stripComments(source, { keepLines: true }).split("\n");
-  const constants = new Set([...lines.join("\n").matchAll(/^[ \t]*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)(?:\s*:[^=\r\n]+)?\s*=[ \t]*(?:\([ \t]*)*["']([\w-]+)["']/gm)]
+function reviewSignatureSpans(
+  source: string, signature: readonly string[], expandGuard = true, kind: "literal" | "template" | "either" = "either",
+): ReviewSourceSpan[] {
+  const clean = stripComments(source, { keepLines: true });
+  const lines = clean.split("\n");
+  const constants = new Set([...clean.matchAll(/^[ \t]*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)(?:\s*:[^=\r\n]+)?\s*=[ \t]*(?:\([ \t]*)*["']([\w-]+)["']/gm)]
     .filter((match) => signature.includes(match[2])).map((match) => match[1]));
   const indentation = (line: string) => line.length - line.trimStart().length;
   const spans: ReviewSourceSpan[] = [];
   for (const [index, line] of lines.entries()) {
-    const named = constants.size === 0 ? undefined
+    const named = constants.size === 0 || kind === "template" ? undefined
       : /(?:\breason\s*:|\breturn\b)[ \t]*(?:\([ \t]*)*([A-Za-z_$][\w$]*)\s*(?=[;,)\s}]|$)/.exec(maskLiterals(line))?.[1];
-    if (!emitsReviewSignature(line, signature) && (named === undefined || !constants.has(named))) continue;
+    if (!emitsReviewSignature(line, signature, kind) && (named === undefined || !constants.has(named))) continue;
     let start = index;
     let end = index;
     const indent = indentation(line);
@@ -1189,7 +1192,8 @@ function reviewSignatureSpans(source: string, signature: readonly string[], expa
     }
     spans.push({ start: start + 1, end: end + 1 });
   }
-  return spans;
+  spans.push(...wrappedReviewReturnSpans(clean, signature, { expandGuard, constants, kind }));
+  return spans.sort((left, right) => left.end - right.end || left.start - right.start);
 }
 
 type ReviewToken = { text: string; lineBreak?: true };
@@ -1246,6 +1250,61 @@ function mappedReviewSpan(map: SourceMap, node: Node): ReviewSourceSpan | undefi
   return { start: first.originalLine + 1, end: last.originalLine + 1 };
 }
 
+function reviewAstChildren(node: Node): Node[] {
+  return Object.values(node).flatMap((value) => Array.isArray(value) ? value : [value])
+    .filter((value): value is Node => value !== null && typeof value === "object" && "type" in value);
+}
+
+function staticReviewString(expression: Expression | PrivateIdentifier | SpreadElement | null | undefined): string | undefined {
+  if (expression?.type === "Literal" && typeof expression.value === "string") return expression.value;
+  if (expression?.type === "TemplateLiteral" && expression.expressions.length === 0) return expression.quasis[0]?.value.cooked ?? undefined;
+  if (expression?.type !== "BinaryExpression" || expression.operator !== "+") return undefined;
+  const left = staticReviewString(expression.left);
+  const right = staticReviewString(expression.right);
+  return left === undefined || right === undefined ? undefined : left + right;
+}
+
+/** Resolve grouped returns whose expression starts on a later line. Acorn keeps a
+ *  newline after an unparenthesized return separate by JavaScript's ASI rules. */
+function wrappedReviewReturnSpans(
+  source: string,
+  signature: readonly string[],
+  { expandGuard, constants, kind = "either" }: {
+    expandGuard: boolean;
+    constants?: ReadonlySet<string>;
+    kind?: "literal" | "template" | "either";
+  },
+): ReviewSourceSpan[] {
+  if (!/\breturn[ \t]*\([\s(]*[\r\n]/.test(source)) return [];
+  const parsed = parseMappedReview(source);
+  if (parsed === undefined) return [];
+  const spans: ReviewSourceSpan[] = [];
+  const visit = (node: Node, guard?: Node) => {
+    if (node.type === "ReturnStatement") {
+      const { argument } = node as ReturnStatement;
+      const value = staticReviewString(argument);
+      const literal = value !== undefined && signature.includes(value);
+      const named = argument?.type === "Identifier" && constants?.has(argument.name);
+      const template = argument?.type === "TemplateLiteral" && argument.expressions.length === 1
+        ? /^([\w-]+)\$\{[\w.]+\}$/.exec(parsed.code.slice(argument.start + 1, argument.end - 1))?.[1]
+        : undefined;
+      const matchesTemplate = template !== undefined &&
+        signature.some((reason) => reason.startsWith(template) && reason.length > template.length);
+      if ((kind !== "template" && (literal || named)) || (kind !== "literal" && matchesTemplate)) {
+        const span = mappedReviewSpan(parsed.map, node);
+        const guardSpan = expandGuard && guard !== undefined ? mappedReviewSpan(parsed.map, guard) : undefined;
+        if (span !== undefined) spans.push({ start: guardSpan?.start ?? span.start, end: span.end });
+      }
+      return;
+    }
+    const functionBoundary = /^(?:FunctionDeclaration|FunctionExpression|ArrowFunctionExpression)$/.test(node.type);
+    const condition = node.type === "IfStatement" ? (node as IfStatement).test : functionBoundary ? undefined : guard;
+    for (const child of reviewAstChildren(node)) visit(child, condition);
+  };
+  for (const node of parsed.tree.body) visit(node);
+  return spans;
+}
+
 /** A static console message has no value or control-flow effect on the recorded refusal. */
 function staticConsoleStatement(value: unknown): boolean {
   if (value === null || typeof value !== "object" || !("type" in value) || value.type !== "ExpressionStatement") return false;
@@ -1255,8 +1314,7 @@ function staticConsoleStatement(value: unknown): boolean {
   const [message] = expression.arguments;
   return !computed && object.type === "Identifier" && object.name === "console" && property.type === "Identifier" &&
     /^(?:error|warn|info|log|debug)$/.test(property.name) && expression.arguments.length === 1 &&
-    ((message?.type === "Literal" && typeof message.value === "string") ||
-      (message?.type === "TemplateLiteral" && message.expressions.length === 0));
+    staticReviewString(message) !== undefined;
 }
 
 /** Compare the AST nodes inside the evidence spans. Parsing makes optional punctuation
@@ -1274,11 +1332,7 @@ function runtimeReviewShape(source: string, spans: ReviewSourceSpan[]): string |
     let covered = true;
     for (let line = span.start; line <= span.end; line++) covered &&= selected.has(line);
     if (covered) { nodes.push(node); return; }
-    for (const value of Object.values(node)) {
-      for (const child of Array.isArray(value) ? value : [value]) {
-        if (typeof child === "object" && child !== null && "type" in child) visit(child as Node);
-      }
-    }
+    for (const child of reviewAstChildren(node)) visit(child);
   };
   for (const node of parsed.tree.body) visit(node);
   return JSON.stringify(nodes, function (key, value: unknown) {
@@ -1622,8 +1676,8 @@ function semanticPolicyEmitterSpans(source: string, signature: readonly string[]
     if (template !== null && literals.length > 0) {
       // The outcome filter before the literal rule leaves one outcome that can reach it.
       // If the guard is absent or its shape has changed, keep the earlier branches as evidence.
-      const literal = body.findIndex((line) => emitsReviewSignature(line, literals, "literal"));
-      const prior = body.slice(0, literal).join("\n");
+      const literal = reviewSignatureSpans(code, literals, false, "literal")[0]?.start ?? 1;
+      const prior = body.slice(0, literal - 1).join("\n");
       const gate = [...prior.matchAll(/^  if \(([\w.]+) !== ["']([\w-]+)["']\) return `([\w-]+)\$\{([\w.]+)\}`;$/gm)]
         .find((match) => match[1] === template[2] && match[4] === template[2]);
       if (gate === undefined) outcomes.clear();
