@@ -3126,7 +3126,8 @@ export function retroErrorLedgerFields(error: unknown): Record<string, unknown> 
 // W1-T2627/W1-T2888: `readWorktreeBase`'s only reader (doctorCommand) moved to
 // src/lib/report-commands.ts, which imports it directly from lib/worker.js.
 import { LiveSpawnBlockedError } from "./lib/spawn-guard.js";
-import { memoryStoreReadFailure, readMemoryLedger } from "./lib/host-memory-ledger.js";
+import { defaultInstance, memoryStoreReadFailure, readMemoryLedger } from "./lib/host-memory-ledger.js";
+import { claimDrainAdvice } from "./lib/flow-allocation.js";
 import { createMemoryReadTracker, type DispatchGovernorDeps, type MemoryReadHold, type MemoryReadSource, type MemoryReadTracker } from "./lib/dispatch-governor.js";
 import { captureHeavyNewBuildStartupGate } from "./lib/heavy-ready-startup.js";
 import { daemonOwnedProcess, withSyncChildReservation } from "./lib/host-memory-learning.js";
@@ -3208,7 +3209,7 @@ import { branchCitationPattern, branchNamesFingerprint, decideAutomaticBranchRea
 // (e.g. test/repo-root-identity.test.ts) keeps working unchanged; `repoRoot`/`resolveOwnerRepo`
 // were not exported before this move and stay that way, used here under their original names.
 import { repoRoot, resolveOwnerRepo, resolveRepoRoot } from "./lib/repo-location.js";
-import { resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
+import { daemonTargetRecordPath, readDaemonTargetRecord, resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
 import { resolveVerbTask } from "./lib/verb-task-lookup.js";
 import { planAmendmentReceipt, refusalExcerptFromFixReport, taskAwaitsAmendment } from "./lib/refusal-amendment.js";
 import { fetchPrDiff, ghPrDiffAsync, prDiffSourceAsync } from "./lib/pr-diff.js";
@@ -44547,6 +44548,81 @@ export interface ClaimVerbOpts {
   stateDir?: string;
 }
 
+function claimArgumentError(rest: string[], hold = false): string | null {
+  const [taskId, ...flags] = rest;
+  if (taskId === undefined || taskId.startsWith("-")) return "rmd claim: a task id is required";
+  const badArg = unknownArgError("claim", flags, hold ? ["--interval-ms", "--operator-override"] : ["--operator-override"],
+    hold ? ["--hold"] : ["--drop", "--renew"]);
+  if (badArg !== null) return badArg;
+  const overrideAt = flags.indexOf("--operator-override");
+  if (overrideAt === -1) return null;
+  const reason = flags[overrideAt + 1]?.trim();
+  if (!reason || reason.startsWith("--") || flags.lastIndexOf("--operator-override") !== overrideAt) {
+    return "rmd claim: --operator-override requires one nonempty reason";
+  }
+  return null;
+}
+
+function readClaimFlow(planRoot: string, configuredStateDir: string | undefined) {
+  try {
+    const stateDir = configuredStateDir ?? instanceStateDirIfConfigured();
+    if (stateDir === undefined) return undefined;
+    const targetPath = daemonTargetRecordPath(stateDir);
+    const before = statSync(targetPath);
+    const target = readDaemonTargetRecord(stateDir);
+    if (target.kind !== "record") return undefined;
+    const origin = resolveOwnerRepoAt(planRoot);
+    const repo = `${origin.owner}/${origin.repo}`;
+    if (repo.toLowerCase() !== `${target.record.owner}/${target.record.repo}`.toLowerCase()) return undefined;
+
+    // The target record is rewritten at boot. An allocation from before that boot may name a different repository.
+    const notBefore = Math.floor(before.mtimeMs);
+    const ledger = readLedgerUnionRecordsSync(stateDir, { step: "flow.allocation", since: new Date(notBefore).toISOString(),
+      order: "newest-first", liveFirst: true, refuseIncomplete: true, satisfied: seen => seen.has("flow.allocation") });
+    const after = statSync(targetPath);
+    if (!ledger.ok || before.ino !== after.ino || before.dev !== after.dev || before.mtimeMs !== after.mtimeMs) return undefined;
+    const allocation = ledger.rows.at(-1);
+    if (!allocation) return undefined;
+    return { stateDir, repo, instance: defaultInstance(dirname(stateDir)).name, notBefore, allocation };
+  } catch (error) {
+    void error; // Without readable, repository-scoped allocation evidence the original claim path applies.
+    return undefined;
+  }
+}
+
+function claimAllowedByFlow(taskId: string, planRoot: string, rest: string[], opts: ClaimVerbOpts): boolean {
+  const flow = readClaimFlow(planRoot, opts.stateDir);
+  if (!flow) return true;
+  const advice = claimDrainAdvice({ ...flow, now: systemClock.now(), operatorOverrideReason: flagValue(rest, "--operator-override") });
+  if (advice.counts) {
+    const { open_pull_requests, in_flight_target, review_backlog } = advice.counts;
+    console.error(`rmd claim: ${flow.repo} has 0 build lanes (${open_pull_requests} open pull requests, ` +
+      `in-flight target ${in_flight_target}, review backlog ${review_backlog})`);
+  }
+  if (advice.action === "defer") {
+    console.error('rmd claim: deferred by flow allocation. To proceed, pass --operator-override "<reason>".');
+    return false;
+  }
+  if (advice.override) {
+    try {
+      const runId = `CLAIM-${randomUUID()}`;
+      const since = systemClock.iso();
+      const { reason } = advice.override;
+      appendLedger(join(flow.stateDir, LEDGER_FILENAME), { run_id: runId, task_id: taskId, repo: flow.repo, ...advice.override });
+      // A short append only warns. Confirm the reason survived the write, including a concurrent rotation.
+      const receipt = readLedgerUnionRecordsSync(flow.stateDir, { step: "claim.drain_override", since,
+        order: "newest-first", liveFirst: true, refuseIncomplete: true,
+        where: row => row.run_id === runId && row.reason === reason,
+        satisfied: seen => seen.has("claim.drain_override") });
+      if (receipt.rows.length === 0) throw new Error("the override receipt is missing from the ledger");
+    } catch (error) {
+      console.error(`rmd claim: could not record the flow allocation override (${String(error)})`);
+      return false;
+    }
+  }
+  return true;
+}
+
 /** W1-T10925: the checkout whose origin/main plans the id — cwd's, else the instance's target — so the
  *  claim ref is reserved on the repository whose daemon reads it. */
 function claimPlanRoot(taskId: string, opts: ClaimVerbOpts): string | undefined {
@@ -44602,18 +44678,16 @@ async function claimCatalogPlanRoot(taskId: string, opts: ClaimVerbOpts): Promis
 export async function claimCommandWithCatalogs(rest: string[], opts: ClaimVerbOpts = {}): Promise<number> {
   const taskId = rest[0];
   if (taskId === undefined || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(taskId) ||
-      unknownArgError("claim", rest.slice(1), [], ["--drop", "--renew"]) !== null) return claimCommand(rest, opts);
+      claimArgumentError(rest) !== null) return claimCommand(rest, opts);
   const root = await claimCatalogPlanRoot(taskId, opts);
   return root === undefined ? 1 : claimCommand(rest, opts, root);
 }
 
 export function claimCommand(rest: string[], opts: ClaimVerbOpts = {}, preparedRoot?: string): number {
   const taskId = rest[0];
-  const badArg = taskId === undefined || taskId.startsWith("-")
-    ? "rmd claim: a task id is required"
-    : unknownArgError("claim", rest.slice(1), [], ["--drop", "--renew"]);
-  if (badArg !== null) {
-    console.error(badArg + "\n" + USAGE);
+  const badArg = claimArgumentError(rest);
+  if (badArg !== null || taskId === undefined) {
+    console.error((badArg ?? "rmd claim: a task id is required") + "\n" + USAGE);
     return 2;
   }
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(taskId)) {
@@ -44655,6 +44729,7 @@ export function claimCommand(rest: string[], opts: ClaimVerbOpts = {}, preparedR
     }
     return reportClaimRenewal(ref, renewDispatchClaim(reserver, taskId, sha)) === undefined ? 1 : 0;
   }
+  if (!claimAllowedByFlow(taskId, planRoot, rest, opts)) return 1;
   const outcome = reserver.attempt(taskId, reserver.mintAnchor());
   const decision = decideDispatchClaim(outcome, {
     taskId,
@@ -44691,11 +44766,9 @@ export interface ClaimHoldOpts extends ClaimVerbOpts {
 
 export async function claimHoldCommand(rest: string[], opts: ClaimHoldOpts = {}): Promise<number> {
   const taskId = rest[0];
-  const badArg = taskId === undefined || taskId.startsWith("-")
-    ? "rmd claim: a task id is required"
-    : unknownArgError("claim", rest.slice(1), ["--interval-ms"], ["--hold"]);
-  if (badArg !== null) {
-    console.error(badArg + "\n" + USAGE);
+  const badArg = claimArgumentError(rest, true);
+  if (badArg !== null || taskId === undefined) {
+    console.error((badArg ?? "rmd claim: a task id is required") + "\n" + USAGE);
     return 2;
   }
   const intervalMs = Number(flagValue(rest, "--interval-ms") ?? DISPATCH_CLAIM_RENEW_INTERVAL_MS);
@@ -44705,6 +44778,7 @@ export async function claimHoldCommand(rest: string[], opts: ClaimHoldOpts = {})
   }
   const planRoot = await claimCatalogPlanRoot(taskId, opts);
   if (planRoot === undefined) return 1;
+  if (!claimAllowedByFlow(taskId, planRoot, rest, opts)) return 1;
   const reserver = opts.reserver ?? (opts.reserverFor ?? dispatchClaimReserverFor)(planRoot);
   const held = takeOrAdoptClaim(taskId, reserver, opts.localHost ?? hostname());
   if (held === undefined) return 1;
