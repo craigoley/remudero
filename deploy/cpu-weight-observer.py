@@ -479,8 +479,12 @@ class Observer:
                 baselines[i] = record[1]
         targets = apportion(baselines, [name for _, name in fleet], lanes)
 
-        pending = {}
-        committed = {}
+        # Another watchdog can omit a live scope. Keep its baseline until a
+        # later tick sees the scope again, or the cgroup has actually gone away.
+        participating = {str(path) for path in paths}
+        committed = {name: record for name, record in saved.items()
+                     if name not in participating and Path(name).is_file()}
+        pending = committed.copy()
         for path, revision, baseline, weight, target in zip(paths, revisions, baselines, live, targets):
             if target != baseline:
                 committed[str(path)] = [revision, baseline, target]

@@ -36,6 +36,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   let coreContainer = CORE;
   let coreLaunchRepo = "remudero";
   let consoleContainer = CONSOLE;
+  let consoleCommandVisible = true;
   const dockerName = (name: string) => {
     if (name === CORE) return coreContainer;
     return name === CONSOLE ? consoleContainer : name;
@@ -77,12 +78,16 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
       const root = roots[name as keyof typeof roots];
       return root ? [`${dockerName(name)}|${id}) echo '${root}' ;;`] : [];
     }).join(" ");
+    const commands = fleet.flatMap(({ name, id }) => {
+      const repo = name === CORE ? coreLaunchRepo : name === CONSOLE && consoleCommandVisible ? "craigoley/remudero-console" : "";
+      return repo ? [`${id}) echo '/${dockerName(name)} ${repo}' ;;`] : [];
+    }).join(" ");
     const ps = fleet.map(({ name, id }) => `'${dockerName(name)} ${id}'`).join(" ");
     fake("docker", [
       'case "$1" in',
       `  inspect) if [ "$3" = '{{.Id}}' ]; then case "$4" in ${inspect} *) exit 1 ;; esac`,
       `           elif [ "$3" = '{{.State.Pid}}' ]; then case "$4" in ${processIds} *) exit 1 ;; esac`,
-      `           elif [[ "$3" = *'.Config.Cmd'* ]]; then if [ "$4" = '${fleet[0]!.id}' ] && [[ "$3" = *'"${coreLaunchRepo}"'* ]]; then echo "$4"; fi`,
+      `           elif [[ "$3" = *'.Config.Cmd'* ]]; then shift 3; for id in "$@"; do case "$id" in ${commands} *) : ;; esac; done`,
       `           else case "$4" in ${mounts} *) exit 1 ;; esac; fi ;;`,
       `  ps) printf '%s\\n' ${ps} ;;`,
       '  *) exit 1 ;;',
@@ -186,6 +191,10 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     writeRegistry(roots[CORE], roots[CONSOLE]);
     updateDocker();
   }
+  function hideConsoleCommand() {
+    consoleCommandVisible = false;
+    updateDocker();
+  }
   function recyclePrimaryIntoNewMount(name = "new-core-state") {
     roots[CORE] = join(dir, name);
     mkdirSync(join(roots[CORE], "state"), { recursive: true });
@@ -268,7 +277,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     };
   }
   return {
-    allocation, commentOnConsoleHeading, commentOnPrimaryRow, get ledger() { return ledger; }, refuseIncrease, recycleConsole, recyclePrimaryIntoNewMount,
+    allocation, commentOnConsoleHeading, commentOnPrimaryRow, hideConsoleCommand, get ledger() { return ledger; }, refuseIncrease, recycleConsole, recyclePrimaryIntoNewMount,
     mountCoreAtFilesystemRoot, quotePrimary, renameConsole, renamePrimary, setOperatorWeight, staleRegistry, tick, weights, writeRawWeight,
   };
 }
@@ -702,4 +711,29 @@ test("W1-T15013 criterion 1: a quoted primary flag selects the custom core ledge
   await h.allocation("enforce");
   await h.allocation("shadow", 1, 0, 0, CONSOLE);
   assert.deepEqual(h.tick(CONSOLE).weights, { [core]: 101, [CONSOLE]: 17, [SERVE]: 303 });
+});
+
+test("W1-T15013 criterion 1: a legacy watchdog apportions weights to a registered custom console", async (t) => {
+  const h = host(t);
+  const console = "remudero-console-worker";
+  h.renameConsole(console);
+  await h.allocation("enforce");
+  assert.deepEqual(h.tick(CORE, false).weights, { [CORE]: 101, [console]: 17, [SERVE]: 303 });
+  assert.deepEqual(h.weights(), PROPORTIONAL);
+});
+
+test("W1-T15013 criterion 2: omitting a live scope for one tick preserves its baseline for the next watchdog", async (t) => {
+  const h = host(t);
+  const console = "remudero-console-worker";
+  h.renameConsole(console);
+  await h.allocation("enforce");
+  h.tick(CONSOLE);
+  assert.deepEqual(h.weights(), PROPORTIONAL);
+
+  h.hideConsoleCommand();
+  await h.allocation("shadow");
+  assert.deepEqual(h.tick(CORE, false).weights, { [CORE]: 59, [SERVE]: 303 });
+  assert.deepEqual(h.weights(), { ...EQUAL, [CONSOLE]: 17 });
+  assert.deepEqual(h.tick(CONSOLE).weights, { [CORE]: 59, [console]: 59, [SERVE]: 303 });
+  assert.deepEqual(h.weights(), EQUAL);
 });

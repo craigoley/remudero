@@ -308,20 +308,16 @@ mht_cpu_is_daemon() {
   [[ "$2" = *$'\n'"$1"$'\n'* ]]
 }
 
-# Legacy watchdogs don't receive one another's launch environment. Identify the unique
-# container started with the same core daemon command used by recycle-container.sh.
-mht_cpu_legacy_primary() {
-  local name id extra match primary=""
+# The running commands identify peers even for watchdogs installed without a
+# registry. Match the launcher command and its state bind, never a name suffix alone.
+mht_cpu_command_rows() {
+  local name id extra ids=()
   while read -r name id extra; do
-    [[ "${name}" != *[!A-Za-z0-9_.-]* ]] || continue
     [ "${#id}" -eq 64 ] && [[ "${id}" != *[!0-9a-f]* ]] && [ -z "${extra}" ] || continue
-    match="$(docker inspect --format '{{if ge (len .Config.Cmd) 4}}{{if and (eq (index .Config.Cmd 0) "./bin/rmd") (eq (index .Config.Cmd 1) "daemon") (eq (index .Config.Cmd 2) "--repo") (or (eq (index .Config.Cmd 3) "remudero") (eq (index .Config.Cmd 3) "craigoley/remudero"))}}{{.Id}}{{end}}{{end}}' "${id}" 2>/dev/null)" || continue
-    [ "${match}" = "${id}" ] || continue
-    [ -z "${primary}" ] || return 1
-    primary="${name}"
+    ids+=("${id}")
   done <<< "${MHT_FLEET_PS}"
-  [ -n "${primary}" ] || return 1
-  printf '%s' "${primary}"
+  [ "${#ids[@]}" -gt 0 ] || return 0
+  docker inspect --format '{{if ge (len .Config.Cmd) 4}}{{if and (eq (index .Config.Cmd 0) "./bin/rmd") (eq (index .Config.Cmd 1) "daemon") (eq (index .Config.Cmd 2) "--repo")}}{{$name := .Name}}{{$repo := index .Config.Cmd 3}}{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/home/node/Remudero")}}{{printf "%s %s" $name $repo}}{{end}}{{end}}{{end}}{{end}}' "${ids[@]}" 2>/dev/null
 }
 
 # Flow snapshots name the running container’s state bind mount, including after a launch override.
@@ -377,6 +373,7 @@ mht_cpu_observer() {
 # applied_weights lists the daemon targets confirmed live by this tick.
 mht_record_cpu_weights() {
   local container="$1" id="$2" state="$3" cg="$4" primary role registered ledger=""
+  local name repo extra discovered_primary="" core_matches=0
   local primary_name="${RMD_DAEMON_CONTAINER:-remudero-daemon}" daemon_names=$'\n'
   local serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}"
   local tune=0 known_daemon=0 legacy=0
@@ -397,14 +394,23 @@ mht_record_cpu_weights() {
     mht_cpu_snapshot "${container}" "${id}" "${state}" "" 0 "${daemon_names}"
     return
   fi
-  if primary="$(mht_cpu_bind_state "${primary_name}")"; then
-    ledger="${primary}/ledger.ndjson"
-  elif [ "${legacy}" -eq 1 ] &&
-       primary_name="$(mht_cpu_legacy_primary)" &&
-       primary="$(mht_cpu_bind_state "${primary_name}")"; then
-    ledger="${primary}/ledger.ndjson"
-    daemon_names="${daemon_names}${primary_name}"$'\n'
+  while read -r name repo extra; do
+    [ -n "${name}" ] && [ -n "${repo}" ] && [ -z "${extra}" ] || continue
+    name="${name#/}"
+    [[ "${name}" != *[!A-Za-z0-9_.-]* ]] && [ "${name}" != "${serve}" ] || continue
+    daemon_names="${daemon_names}${name}"$'\n'
+    case "${repo}" in
+      remudero|craigoley/remudero)
+        discovered_primary="${name}"
+        core_matches=$((core_matches + 1))
+        ;;
+    esac
+  done <<< "$(mht_cpu_command_rows)"
+  if ! primary="$(mht_cpu_bind_state "${primary_name}")" &&
+     [ "${legacy}" -eq 1 ] && [ "${core_matches}" -eq 1 ]; then
+    primary="$(mht_cpu_bind_state "${discovered_primary}")" || primary=""
   fi
+  if [ -n "${primary}" ]; then ledger="${primary}/ledger.ndjson"; fi
   mht_cpu_is_daemon "${container}" "${daemon_names}" || return 0
   if [ -n "${ledger}${RMD_CPU_WEIGHT_OBSERVER_CLIENT:-}" ] ||
      [ -S /run/remudero-cpu-weight-observer-0/watch.sock ]; then
