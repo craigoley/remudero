@@ -64,6 +64,8 @@ async function busyDaemon(input: {
   lanes?: Record<"A" | "B", "child" | "refused" | "in-process">;
   /** Waits for this before stopping, while the review is still in flight; default the first freshness decision. */
   settle?: (rows: Row[], begun: string[]) => boolean;
+  restartRequest?: { origin: string; codeSha: string };
+  scoreLimit?: number;
 }): Promise<HandoverObservations & { beforeAdvance?: HandoverObservations }> {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15401-`));
   scratch.push(root);
@@ -78,6 +80,7 @@ async function busyDaemon(input: {
   let freshReads = 0;
   let beforeAdvance: HandoverObservations | undefined;
   let stop = false;
+  let requestAvailable = input.restartRequest !== undefined;
   const review = deferred<void>();
   void trackInFlightReview(review.promise, { taskId: "A", prNumber: 15401 });
   const run = runDaemon(loadPlan(path), {
@@ -108,20 +111,28 @@ async function busyDaemon(input: {
       headroom: () => input.headroom ?? { ok: true, detail: "fixture: 8 GiB free" },
       begin: async (sha: string) => { begun.push(sha); return undefined; },
     },
+    consumeRestartRequest: () => {
+      if (!requestAvailable || started.length < 2) return null;
+      requestAvailable = false;
+      return { ...input.restartRequest!, requestedAt: new Date().toISOString() };
+    },
     log: (step, extra) => { rows.push({ step, ...extra }); },
-  } as DaemonDeps, { laneCount: 2, pollIntervalMs: 5, freshnessMinLifetimeMs: 0 });
+  } as DaemonDeps, { laneCount: 2, pollIntervalMs: 5, freshnessMinLifetimeMs: 0,
+    freshnessScoreLimit: input.scoreLimit });
+  let observed: HandoverObservations | undefined;
   try {
     await until(() => started.length >= 2, "both lanes started");
     reading = true;
     await until(() => (input.settle ?? ((r) => r.some((row) => row.step === "daemon.freshness_decision")))(rows, begun), "the daemon settled");
-    // Copied before the finally below: once the review settles the daemon is idle, and an idle one restarts anyway.
-    return { rows: [...rows], begun: [...begun], beforeAdvance };
+    observed = { rows: [...rows], begun: [...begun] };
   } finally {
-    stop = true;
+    stop = input.restartRequest === undefined || observed === undefined;
     review.resolve();
     for (const [id, settle] of settles) settle.resolve(result(id));
     await run;
   }
+  // The watchdog proof needs to observe preparation and exit, which can run after the request is consumed.
+  return { ...(input.restartRequest ? { rows, begun } : observed), beforeAdvance };
 }
 
 const firstDecision = (rows: Row[]): Row => rows.find((row) => row.step === "daemon.freshness_decision")!;
@@ -136,6 +147,15 @@ test("W1-T15401 criterion 1: a stale busy daemon hands over once a safe handover
   assert.match(String(decision.reason), /^busy, but a safe handover is available: the drain's predicted wait \d+ ms fits its limit/);
   assert.equal((decision.handover as { safe: boolean }).safe, true);
   assert.deepEqual(begun, [STALE.newSha], "the blue-green handover was started for the new head");
+
+  const high = await busyDaemon({ freshness: STALE, history: REVIEW_HISTORY, scoreLimit: 1,
+    settle: (rows, begun) => begun.length > 0 || rows.some((row) =>
+      row.step === "daemon.freshness_decision" && row.action === "defer") });
+  const highDecision = firstDecision(high.rows);
+  assert.equal(highDecision.busy, true);
+  assert.ok(Number(highDecision.weight) >= Number(highDecision.score_limit), "change pressure reaches the score limit");
+  assert.equal(highDecision.action, "restart", "a safe handover takes precedence over the quiet window");
+  assert.deepEqual(high.begun, [STALE.newSha]);
 });
 
 test("W1-T15401 criterion 1: a safe handover restarts past the minimum lifetime and is still held by it inside", () => {
@@ -148,6 +168,11 @@ test("W1-T15401 criterion 1: a safe handover restarts past the minimum lifetime 
     state: { total: 0, scoredShas: [] }, handover });
   assert.equal(decision.action, "restart");
   assert.equal(decision.restartTrigger, "handover");
+  const scoreLimit = { value: 1, reason: "fixture threshold" };
+  const aboveChangeLimit = judge.decideFreshnessRestart({ changes: STALE.changes, busy: true, staleSinceMs: nowMs - 60_000, nowMs,
+    state: { total: 0, scoredShas: [] }, threshold: scoreLimit, handover });
+  assert.equal(aboveChangeLimit.action, "restart");
+  assert.equal(aboveChangeLimit.restartTrigger, "handover", "safe handover takes precedence over the change score limit");
   const base = { decision, newSha: "b".repeat(40), staleSinceMs: nowMs - 60_000, nowMs, window: judge.FRESHNESS_COALESCE_WINDOW_MS,
     lastAdvanceAtMs: nowMs - judge.FRESHNESS_COALESCE_WINDOW_MS.value };
   const past = judge.coalesceFreshnessRestart({ ...base, lifetimeStartedAtMs: nowMs - judge.FRESHNESS_MIN_LIFETIME_MS });
@@ -185,6 +210,15 @@ test("W1-T15401 criterion 2: a stale daemon with no safe handover keeps running 
   assert.equal(laneDecision.action, "defer");
   assert.match(String(laneDecision.reason), /; no safe handover: lanes the successor cannot adopt are in flight: 1 in-process \(awaited for the whole build, which the drain does not predict\), 1 child\(ren\) adoption would refuse$/);
   assert.deepEqual(lanes.begun, []);
+
+  const nowMs = 10 * 60 * 60_000;
+  const pressureDecision = judge.decideFreshnessRestart({ changes: STALE.changes, busy: true, staleSinceMs: nowMs - 60_000,
+    nowMs, ageHorizonMs: 1_000, threshold: { value: 10, reason: "fixture threshold" }, state: { total: 0, scoredShas: [] },
+    handover: { safe: false, reason: "the handoff switch is off" } });
+  assert.ok(pressureDecision.weight < 10, "change alone stays below the limit");
+  assert.ok(pressureDecision.pressure >= 10, "age raises pressure past the limit");
+  assert.equal(pressureDecision.action, "defer", "age pressure cannot bypass an unsafe handover");
+  assert.match(pressureDecision.reason, /no safe handover: the handoff switch is off$/);
 });
 
 test("W1-T15401 criterion 2: each unmet precondition is named", () => {
@@ -235,4 +269,15 @@ test("W1-T15401 criterion 3: a fresh daemon never hands over", async () => {
   assert.deepEqual(decision.busy_reasons, ["reviews"]);
   assert.equal(decision.action, "restart", "the same busy daemon can hand over after main advances");
   assert.deepEqual(begun, [STALE.newSha]);
+
+  const watchdog = await busyDaemon({ freshness: { stale: false }, history: REVIEW_HISTORY,
+    restartRequest: { origin: "watchdog", codeSha: STALE.oldSha },
+    settle: (rows) => rows.some((row) => row.step === "daemon.restart_request_consumed") });
+  assert.equal(watchdog.rows.some((row) => row.step === "daemon.freshness_decision"), false,
+    "a same-sha watchdog request does not become a freshness decision");
+  const exit = watchdog.rows.find((row) => row.step === "daemon_selfrestart_for_freshness");
+  assert.ok(exit, "the watchdog request reaches the restart-in-place exit");
+  assert.equal(exit.old_sha, STALE.oldSha);
+  assert.equal(exit.new_sha, STALE.oldSha);
+  assert.deepEqual(watchdog.begun, [], "a current daemon never starts a standby for a watchdog request");
 });

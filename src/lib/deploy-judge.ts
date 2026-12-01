@@ -534,15 +534,30 @@ export function decideFreshnessRestart(input: {
   const scores = { weight, agePressure, pressure, state, ...classes, ...(stallShare > 0 ? { stallPressure } : {}) };
   const pressureTerms = `change ${weight} + staleness ${agePressure}`;
   const stallTerm = stallShare > 0 ? ` + stall ${stallPressure}` : "";
-  const restartTrigger = input.changes === undefined ? "unreadable"
+  const restartTrigger = input.busy && input.handover?.safe === true && weight > 0 ? "handover"
+    : input.changes === undefined ? "unreadable"
     : withheldPressure > 0 ? "withheld_reviews"
     : weight >= threshold.value ? "change"
     : !input.busy ? "idle"
-    : input.handover?.safe === true && weight > 0 ? "handover"
     : pressure >= threshold.value && weight + agePressure < threshold.value ? "stall" : "age";
   if (!input.busy) {
     const stall = stallShare > 0 ? ` (stall pressure ${stallPressure})` : "";
     return { action: "restart", restartTrigger, idle: true, reason: `idle: nothing in flight, so the restart costs only a boot${stall}`, ...scores };
+  }
+  // A busy daemon must not let age or other score pressure bypass an explicitly unsafe handover. The pressure
+  // remains in the evidence, but the daemon keeps running until its unmet handover precondition changes.
+  if (input.handover?.safe === false) {
+    return {
+      action: "defer",
+      reason: `busy, and pressure ${pressure} (${pressureTerms}${stallTerm}): wait for an idle moment; ` +
+        `no safe handover: ${input.handover.reason}`,
+      ...scores,
+    };
+  }
+  // A safe handover takes a positive-weight advance immediately, even when ordinary change or withheld-review
+  // pressure would otherwise select a different restart trigger.
+  if (restartTrigger === "handover" && input.handover?.safe === true) {
+    return { action: "restart", restartTrigger, reason: `busy, but a safe handover is available: ${input.handover.detail}`, ...scores };
   }
   if (withheldPressure > 0) {
     return {
@@ -562,13 +577,8 @@ export function decideFreshnessRestart(input: {
       ...scores,
     };
   }
-  // W1-T15401: a safe handover takes the advance now; the drain still settles what is in flight before the yield.
-  if (restartTrigger === "handover" && input.handover?.safe === true) {
-    return { action: "restart", restartTrigger, reason: `busy, but a safe handover is available: ${input.handover.detail}`, ...scores };
-  }
   const handoverWhy = input.handover === undefined ? ""
-    : input.handover.safe ? "; a safe handover is available, but the advance changes no code this daemon runs"
-    : `; no safe handover: ${input.handover.reason}`;
+    : "; a safe handover is available, but the advance changes no code this daemon runs";
   return {
     action: "defer",
     reason: `busy, and pressure ${pressure} (${pressureTerms}${stallTerm}) < ${threshold.value}: wait for an idle moment${handoverWhy}`,
