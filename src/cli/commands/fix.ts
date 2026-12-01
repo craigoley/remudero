@@ -2728,6 +2728,14 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     });
   let review = opts.initialReview;
   let handedReview: LiveRoundHandoff | undefined;
+  const criteriaForDispatch = () => {
+    const indices = handedReview?.review === review ? handedReview.criterionIndices
+      : review === opts.initialReview ? opts.initialCriterionIndices : undefined;
+    return review.criteria.map((criterion, index) => {
+      const criterionIndex = indices?.[index] ?? index + 1;
+      return { ...criterion, criterionIndex, holdout: opts.task.acceptance?.[criterionIndex - 1]?.holdout ?? criterion.holdout };
+    });
+  };
   let reconstructedReviewChecked = false;
   let bodyCoverageSelfHealAttempted = false;
   const proofDiscriminationStillNeedsRepair = () =>
@@ -3643,14 +3651,18 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           parked_reason: input.parkedReason, former_ceiling: input.formerCeiling, red_class: input.redClass,
           round_count: input.rounds.length, signals: input.signals, ...decision, ...judged.receipt });
       }
-      // W1-T15388: shadow uses the judged head and the red that dispatch would target.
-      const dispatchRed = currentMergeConflict === undefined && noReviewYet
-        ? dropDerivativeAggregateCiFailure(currentCiFailures ?? []).map(f => f.name) : currentRed;
-      const { rounds } = buildShadowFixProgressInput({ taskId: opts.taskId, prNumber, headSha, currentRed: dispatchRed, ledger }, economicsRedSet);
-      const economics = fixRoundEconomics(persisted, { completedRounds: rounds.filter(r => r.completed).length,
-        stallDepth: currentStallDepth(rounds, dispatchRed) });
-      if (economics) deps.log("fix.round_economics", { pr_number: prNumber, head_sha: headSha, site,
-        ...judgmentLink, ...roundEconomicsFields(economics, decision.verdict) });
+      try {
+        const dispatchRed = currentMergeConflict !== undefined ? currentRed : noReviewYet
+          ? dropDerivativeAggregateCiFailure(currentCiFailures ?? []).map(f => f.name)
+          : visibleCriteria(criteriaForDispatch()).filter(c => !c.met).map(c => `review:${c.claim}`);
+        const { rounds } = buildShadowFixProgressInput({ taskId: opts.taskId, prNumber, headSha, currentRed: dispatchRed, ledger }, economicsRedSet);
+        const economics = fixRoundEconomics(persisted, { completedRounds: rounds.filter(r => r.completed).length,
+          stallDepth: currentStallDepth(rounds, dispatchRed) });
+        if (economics) deps.log("fix.round_economics", { pr_number: prNumber, head_sha: headSha, site,
+          ...judgmentLink, ...roundEconomicsFields(economics, decision.verdict) });
+      } catch (error) {
+        deps.say(`fix rung: could not record shadow economics for ${opts.prUrl}: ${String(error)}`);
+      }
       if (decision.verdict === "unavailable") return { outcome: "handed_off", review, strikes, retriggers, reason: decision.reason };
       if (decision.verdict === "escalate") {
         const loop = `fix progress loop: ${decision.loop} — ${decision.reason}`;
@@ -4451,12 +4463,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // only) so the empty-review-evidence guard below can tell "genuinely nothing unmet" apart
     // from "unmet, but only on a WORKER-hidden holdout criterion" (W1-T2236 design note i) —
     // the latter must keep dispatching off the review's own redacted summary, never stand down.
-    const criterionIndices = handedReview?.review === review ? handedReview.criterionIndices
-      : review === opts.initialReview ? opts.initialCriterionIndices : undefined;
-    const judgedCriteria = review.criteria.map((c, index) => {
-      const criterionIndex = criterionIndices?.[index] ?? index + 1;
-      return { ...c, criterionIndex, holdout: opts.task.acceptance?.[criterionIndex - 1]?.holdout ?? c.holdout };
-    });
+    const judgedCriteria = criteriaForDispatch();
     const rawUnmet = judgedCriteria.filter((c) => !c.met);
     const unmet = visibleCriteria(rawUnmet);
     const proofDiscriminationFromReview =

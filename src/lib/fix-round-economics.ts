@@ -104,35 +104,36 @@ interface PrRoundHistory { reds: (string[] | undefined)[]; ids: Set<string>; sta
 /** Each PR's fix rounds in dispatch order, and the terminal state of its latest open period. */
 function prRounds(rows: readonly Row[]): Map<number, PrRoundHistory> {
   const prs = new Map<number, PrRoundHistory>();
-  const timedRounds = new Map<number, Set<string>>();
+  const completions = new Map<string, Map<number, boolean>>();
   for (const row of rows) {
-    if (row.step !== "fix.done" || num(row.worker_duration_ms) === undefined) continue;
+    if (row.step !== "fix.done") continue;
     const pr = rowPrNumber(row);
     const id = text(row.round_id);
     if (pr === undefined || id === undefined) continue;
-    const ids = timedRounds.get(pr) ?? timedRounds.set(pr, new Set()).get(pr)!;
-    ids.add(id);
+    const prsForRound = completions.get(id) ?? completions.set(id, new Map()).get(id)!;
+    prsForRound.set(pr, prsForRound.get(pr) === true || num(row.worker_duration_ms) !== undefined);
   }
   for (const [index, row] of rows.entries()) {
-    const pr = rowPrNumber(row);
+    const retrigger = row.step === "fix.retrigger";
+    const dispatch = row.step === "fix.dispatch" && row.kind !== "proof_amendment";
+    const id = text(row.round_id) ?? `legacy:${index}`;
+    // Run-task can name the PR only on completion. An ambiguous round ID is insufficient to infer it.
+    const done = retrigger || dispatch ? completions.get(id) : undefined;
+    const pr = rowPrNumber(row) ?? (done?.size === 1 ? done.keys().next().value : undefined);
     if (pr === undefined) continue;
     const entry = prs.get(pr) ?? prs.set(pr, { reds: [], ids: new Set() }).get(pr)!;
     // A proof-amendment dispatch row is an idempotency identity, not a worker round (W1-T5032).
-    const retrigger = row.step === "fix.retrigger";
-    if (retrigger || (row.step === "fix.dispatch" && row.kind !== "proof_amendment")) {
-      const id = text(row.round_id) ?? `legacy:${index}`;
+    if (retrigger || dispatch) {
       if (entry.ids.has(id)) continue;
-      if (retrigger) {
-        const timed = timedRounds.get(pr);
-        if (timed === undefined || timed.has(id) === false) continue;
-      }
+      if (retrigger && done?.get(pr) !== true) continue;
       entry.ids.add(id);
       // Retriggers spend worker time but their receipts lack the dispatch red needed for a hazard observation.
       entry.reds.push(retrigger ? undefined : economicsRedSet(row));
       if (entry.state === "closed") delete entry.state;
     } else if (row.step === PR_TERMINAL_STEP && (row.state === "merged" || row.state === "closed")) {
       entry.state = row.state;
-    } else if (row.step === "sweep.resequence_close_reversed" && entry.state === "closed") {
+    } else if (entry.state === "closed" && (row.step === "sweep.resequence_close_reversed" ||
+      (row.step === "sweep.resequence_close.dropped" && row.reason === "the pull request is open"))) {
       delete entry.state;
     }
   }

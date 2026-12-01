@@ -46,6 +46,9 @@ test("W1-T15388 criterion 1: the hazard table is keyed on stall depth, counts a 
   assert.deepEqual(fixRoundHazard([...closed, reopened]), [{ stall: 0, merged: 0, failed: 1 }]);
   assert.deepEqual(fixRoundHazard([...closed, closed[0]!]), [{ stall: 0, merged: 0, failed: 1 }], "a duplicate dispatch is not a reopen");
   assert.deepEqual(fixRoundHazard([...closed, { step: "sweep.resequence_close_reversed", pr_number: 6 }]), []);
+  const dropped = { step: "sweep.resequence_close.dropped", pr_number: 6 };
+  assert.deepEqual(fixRoundHazard([...closed, { ...dropped, reason: "the pull request is open" }]), []);
+  assert.deepEqual(fixRoundHazard([...closed, { ...dropped, reason: "its events exceed one page" }]), [{ stall: 0, merged: 0, failed: 1 }]);
   assert.deepEqual(fixRoundHazard([...closed, reopened, { step: "pr.terminal", pr_number: 6, state: "closed" }]), [
     { stall: 0, merged: 0, failed: 1 }, { stall: 1, merged: 0, failed: 1 },
   ]);
@@ -87,9 +90,10 @@ test("W1-T15388 criterion 3: worker time is the cost unit — medians of fix.don
   assert.equal(roundsPerMergedPr([...pr(1, same(3), "merged"), ...pr(2, same(4), "closed"), merged0]), 1.5, "a merged PR with no round counts 0");
   assert.equal(roundsPerMergedPr(pr(2, same(4), "closed")), undefined);
   const [dispatch, done, merged] = pr(1, ["a"], "merged");
-  const retrigger = { step: "fix.retrigger", round_id: "retry", repair_pr_url: "https://github.com/acme/remudero/pull/1" };
-  const retriggerDone = { ...retrigger, step: "fix.done", worker_duration_ms: MIN };
+  const retrigger = { step: "fix.retrigger", round_id: "retry" };
+  const retriggerDone = { ...retrigger, step: "fix.done", repair_pr_url: "https://github.com/acme/remudero/pull/1", worker_duration_ms: MIN };
   assert.equal(roundsPerMergedPr([dispatch!, done!, retrigger, retriggerDone, retriggerDone, merged!]), 2);
+  assert.equal(roundsPerMergedPr([dispatch!, done!, { ...retrigger, pr_number: 1 }, retriggerDone, merged!]), 2);
   assert.equal(roundsPerMergedPr([dispatch!, done!, retrigger, merged!]), 1, "an unfinished retrigger adds no worker round");
   assert.deepEqual(fixRoundHazard([dispatch!, done!, retrigger, retriggerDone, merged!]), [{ stall: 0, merged: 0, failed: 1 }]);
 });
@@ -133,7 +137,7 @@ test("W1-T15388 criterion 5: invariant:no-measure-no-row — with no fix round, 
   assert.equal(censored?.freshFixMs, 2 * (6 * MIN + 10 * MIN));
   assert.ok(censored?.substitutions.includes("rounds-per-merged-pr-unmeasured:1/lane-hazard"));
   const [dispatch, done] = pr(1, ["a"], "open");
-  const retrigger = { ...dispatch, step: "fix.retrigger", ci_failures: undefined };
+  const retrigger = { step: "fix.retrigger", round_id: dispatch!.round_id };
   const retriggerOnly = fixRoundEconomics([retrigger, done!, ...builds(2, 1)], at);
   assert.equal(retriggerOnly?.laneHazard, 0.5);
   assert.equal(retriggerOnly?.freshFixMs, 2 * (6 * MIN + 10 * MIN));
@@ -160,6 +164,7 @@ describe("W1-T15388 criteria 2 and 7: strike paths record their own red and iden
   const headSha = "branch-head";
   const prNumber = 21348;
   const claim = "the changed behavior works";
+  const holdout = { claim: "private holdout", proof: "proof", met: false, reason: "red", proof_exec: "not_executable", holdout: true } as const;
   const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
   const shard = "ci-shard (1/8)";
   for (const mode of ["reviewer-unmet", "merge-conflict", "ci-log"] as const) {
@@ -182,7 +187,7 @@ describe("W1-T15388 criteria 2 and 7: strike paths record their own red and iden
         initialSessionId: "initial", mount, settingsFile: join(root, "settings.json"), config: { root } as Config,
         budgetUsd: 10, strikeCap: 5,
         initialReview: {
-          state: "failure", criteria: [{ claim, proof: "proof", met: false, reason: "red", proof_exec: "not_executable" }],
+          state: "failure", criteria: [{ claim, proof: "proof", met: false, reason: "red", proof_exec: "not_executable" }, holdout],
           summary: "red", headSha, testTheater: false, floorDegraded: false, capped: false, keywordOnly: false, planOnly: false,
           reviewerOutcome: "success",
         },
@@ -231,29 +236,38 @@ describe("W1-T15388 criteria 2 and 7: strike paths record their own red and iden
         assert.equal(outcome.outcome, "handed_off");
       }
       if (mode === "reviewer-unmet") {
-        const stopAfterShadow = new Error("captured strike shadow");
+        const messages: string[] = [];
         const runUntilShadow = async () => {
           rows.length = 0;
-          await assert.rejects(() => runFixRung(options), error => error === stopAfterShadow);
-          return rows.at(-1)!;
+          const outcome = await runFixRung(options);
+          assert.equal(outcome.outcome, "stood_down");
+          assert.match(outcome.reason ?? "", /fixture reached the PR diff read/);
+          const index = rows.findIndex(row => row.step === "fix.round_economics");
+          assert.ok(index > 0);
+          return { shadow: rows[index]!, judgment: rows[index - 1]! };
         };
         options.progressReviewInputDigest = "unchanged body";
         options.deps.fixProgressJudge = async () => ({ verdict: "continue", reason: "try another round" });
-        options.deps.log = (step, fields) => {
-          rows.push({ step, ...fields });
-          if (step === "fix.round_economics") throw stopAfterShadow;
+        options.deps.fetchPrDiffFiles = async () => {
+          if (rows.some(row => row.step === "fix.round_economics")) throw new Error("fixture reached the PR diff read");
+          return ["conflict.txt"];
         };
-        const fresh = await runUntilShadow();
-        const original = rows.at(-2)!;
+        const { shadow: fresh, judgment: original } = await runUntilShadow();
         assert.equal(original.step, "fix.progress_judged");
         assert.equal(fresh.input_key, original.input_key);
         const judgedAt = ts();
         history.push({ ...original, ts: judgedAt });
         options.deps.fixProgressJudge = async () => assert.fail("the exact prior judgment is reusable");
-        const replayed = await runUntilShadow();
-        assert.equal(rows.at(-2)?.step, "fix.progress_reused");
+        options.deps.say = (line) => { messages.push(line); };
+        options.deps.log = (step, fields) => {
+          rows.push({ step, ...fields });
+          if (step === "fix.round_economics") throw new Error("ENOSPC");
+        };
+        const { shadow: replayed, judgment: reused } = await runUntilShadow();
+        assert.equal(reused.step, "fix.progress_reused");
         assert.equal(replayed.input_key, original.input_key);
         assert.equal(replayed.judged_at, judgedAt);
+        assert.ok(messages.some(line => line.includes("ENOSPC")));
       }
     }));
   }

@@ -1206,7 +1206,6 @@
     "sweep.repair_filing.error",
     "sweep.repeat_escalate_failed",
     "sweep.replay_pr_excluded",
-    "sweep.resequence_close.dropped",
     "sweep.resequence_close.not_kept",
     "sweep.resequence_close.reversal_failed",
     "sweep.resequence_close.unclaimed",
