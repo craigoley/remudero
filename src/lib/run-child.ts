@@ -19,7 +19,7 @@ import { GARDEN_CHILD_NICENESS } from "./garden-registry.js";
 import { childHeapPolicyArgs } from "./daemon-memory-policy.js";
 import { type EnginePinOptions, type EngineRef, type EngineRefreshLag, listEngines, newestCurrentEngine, type NewestEngineOptions, pinEngineForRun, refreshEngineFromCodeTree } from "./engine-tree.js";
 import { childEntryStoreRoot } from "./child-entry-store.js";
-import { defaultInstance, type HostMemoryLedgerOptions } from "./host-memory-ledger.js";
+import { defaultInstance, flowWorkerLaunchHold, type FlowWorkerLaunchCheck, type HostMemoryLedgerOptions } from "./host-memory-ledger.js";
 import {
   createTreePeakSampler, daemonOwnedProcess, openLearnedReservation, type LearnedReservation, type PeakStoreOptions, type TreePeakSampler,
 } from "./host-memory-learning.js";
@@ -680,6 +680,8 @@ export interface SpawnRunChildInput {
   work?: DetachedWorkSpec;
   /** Rechecks a fix's exact-head review claim after memory admission and before any run spec or child exists. */
   reviewInFlight?: () => string | undefined;
+  /** Synchronous final flow check after memory admission and engine pinning. */
+  beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
 }
 
 /** A run waiting for its child's memory admission. `abort` abandons the wait; it resolves once the wait has ended. */
@@ -803,6 +805,7 @@ export interface RunChildHandle {
   runId: string;
   dir: string;
   pid: number;
+  reservationId?: string;
   /** Resolves the child's `RunResult`; rejects with the error the settle loop classifies, or with a lost run. */
   settled: Promise<RunResult>;
   readPhase?: () => string | undefined;
@@ -1062,13 +1065,19 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
     const shareDivisor = await runChildInstallationShareDivisor();
     // W1-T14916: the pin and share waits can outlast the caller's drain release too, so the mark is read again at the
     // spawn itself. The abandoned path removes the prepared run directory (its spec and stderr name a run that never ran).
-    const retiredAtSpawn = workerSpawnRetiredBy();
-    if (retiredAtSpawn !== undefined) {
+    let retiredAtSpawn = workerSpawnRetiredBy();
+    const reservationPublished = reservation.published === true;
+    const flowCheck = retiredAtSpawn !== undefined ? undefined : input.work === undefined
+      ? flowWorkerLaunchHold("implement", reservationPublished) : input.beforeLaunch?.(reservationPublished);
+    const flowHold = typeof flowCheck === "object" ? await flowCheck : flowCheck;
+    if (typeof flowCheck === "object") retiredAtSpawn = workerSpawnRetiredBy();
+    const spawnHold = retiredAtSpawn === undefined ? flowHold : `retired: ${retiredAtSpawn}`;
+    if (spawnHold !== undefined) {
       inFlightRunDirs.delete(dir);
       rmSync(dir, { recursive: true, force: true });
       reservation.releaseOccupancy();
       reservation = undefined;
-      log(RUN_CHILD_SPAWN_WITHHELD_STEP, { task_id: input.taskId, run_id: runId, hold: `retired: ${retiredAtSpawn}` });
+      log(RUN_CHILD_SPAWN_WITHHELD_STEP, { task_id: input.taskId, run_id: runId, hold: spawnHold });
       return { started: false, abandoned: true, reason: "admission-abandoned", runId, waitedMs: 0 };
     }
     stderrFd = openSync(join(dir, RUN_CHILD_STDERR_FILE), "a");
@@ -1139,7 +1148,7 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
       }
     },
   });
-  return { started: true, runId, dir, pid, settled, abort, acknowledge: settlementReceipt(input.taskId, runId, log),
+  return { started: true, runId, dir, pid, reservationId: held.id, settled, abort, acknowledge: settlementReceipt(input.taskId, runId, log),
     detach: () => { input.signal?.removeEventListener("abort", onAbort); detach?.(); } };
 }
 
@@ -1432,7 +1441,7 @@ export function adoptRunChildren(input: {
     });
     // Boot does more work before the pool attaches its handlers; retain the rejection on the handle.
     void settled.catch((error: unknown) => { void error; /* The pool owns and classifies this rejection. */ });
-    adopted.push({ started: true, taskId, runId, dir, pid, settled,
+    adopted.push({ started: true, taskId, runId, dir, pid, reservationId: assessed.spec.reservationId || undefined, settled,
       readPhase: () => readOwnedChildPhase(dir, runId), ...(work ? { work } : {}),
       acknowledge: settlementReceipt(taskId, runId, input.log), detach: () => detach?.(), abort: () => abortRunChild(dir, { probe: ports.probe, log: input.log }) });
   }
@@ -1464,7 +1473,8 @@ export interface DetachedWorkChildHost {
     reviewKey: string;
     reviewAttemptId: string | undefined;
     planLane?: boolean;
-  }) => Promise<{ runId: string; pid?: number; settled: Promise<unknown>; readPhase?: () => string | undefined; acknowledge?: (outcome: PromiseSettledResult<never>) => void } | undefined>;
+    beforeLaunch?: SpawnRunChildInput["beforeLaunch"];
+  }) => Promise<{ runId: string; pid?: number; reservationId?: string; settled: Promise<unknown>; readPhase?: () => string | undefined; acknowledge?: (outcome: PromiseSettledResult<never>) => void } | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` when it stays in process. */
   spawnFix: (input: {
     pr: { prNumber: number; headSha: string; taskId?: string };
@@ -1475,6 +1485,7 @@ export interface DetachedWorkChildHost {
     onPending?: (pending: RunChildPending) => void;
     /** Re-reads the exact-head review claim in the daemon after child admission. */
     reviewInFlight?: () => string | undefined;
+    beforeLaunch?: SpawnRunChildInput["beforeLaunch"];
   }) => Promise<{ runId: string; pid?: number; settled: Promise<unknown>; acknowledge?: (outcome: PromiseSettledResult<never>) => void } | RunChildAbandoned | undefined>;
   spawnRetro: (input: { decision: Record<string, unknown> }) => ReturnType<DetachedWorkChildHost["spawnFix"]>;
 }
@@ -1932,7 +1943,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
   return {
     hosts: HOSTED_DETACHED_WORK_KINDS,
     mode,
-    async spawnReview({ pr, reviewKey, reviewAttemptId, planLane }) {
+    async spawnReview({ pr, reviewKey, reviewAttemptId, planLane, beforeLaunch }) {
       // W1-T11162: a plan-only filing is lint and grep proofs, so it never pays for a run child's start.
       if (pr.isPlanFiling === true) {
         log("review.placement", { pr_number: pr.prNumber, head_sha: pr.headSha, placement: "in-process", reason: "plan-only-filing" });
@@ -1961,14 +1972,14 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
       if (placement.placement !== "child") return undefined;
       const launch = await (input.spawn ?? spawnRunChild)({
         taskId: pr.taskId ?? `PR-${pr.prNumber}`, lane: "review", stateRoot: input.stateRoot, repoDir: input.repoDir, root: input.root,
-        plan: async () => ({ plan: { tasks: [] } }), options: options(), log, work,
+        plan: async () => ({ plan: { tasks: [] } }), options: options(), log, work, beforeLaunch,
       });
       if (!launch.started) return undefined;
       // W1-T15116: the launched child's pid, so the sweep's memory.high admission reads that child's own tree RSS.
-      return { runId: launch.runId, pid: launch.pid, settled: launch.settled, acknowledge: launch.acknowledge,
+      return { runId: launch.runId, pid: launch.pid, reservationId: launch.reservationId, settled: launch.settled, acknowledge: launch.acknowledge,
         readPhase: () => readOwnedChildPhase(launch.dir, launch.runId) };
     },
-    async spawnFix({ pr, fixKey, envelope, onPending, reviewInFlight }) {
+    async spawnFix({ pr, fixKey, envelope, onPending, reviewInFlight, beforeLaunch }) {
       // A fix has no shadow probe of its own: the review's probe already round-trips the contract. Only `on` moves it.
       if (mode() !== "on") return undefined;
       const placement = detachedWorkPlacement("fix-dispatch", { mode: "on", hosted: HOSTED_DETACHED_WORK_KINDS, ...ledgerEvidence() });
@@ -1977,7 +1988,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
       const launch = await (input.spawn ?? spawnRunChild)({
         taskId: pr.taskId ?? `PR-${pr.prNumber}`, lane: "sweep-fix", stateRoot: input.stateRoot, repoDir: input.repoDir, root: input.root,
         plan: async () => ({ plan: { tasks: [] } }), options: options(), log, work, ...(onPending === undefined ? {} : { onPending }),
-        ...(reviewInFlight === undefined ? {} : { reviewInFlight }),
+        ...(reviewInFlight === undefined ? {} : { reviewInFlight }), beforeLaunch,
       });
       if (!launch.started) return launch.abandoned ? launch : undefined;
       return { runId: launch.runId, settled: launch.settled, acknowledge: launch.acknowledge };
