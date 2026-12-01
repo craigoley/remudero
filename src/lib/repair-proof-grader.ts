@@ -35,10 +35,11 @@ export const runCheckProofChild: CheckProofChildRun = async (argv, { cwd, timeou
 };
 
 /** Map a check-proof exit code to a grade. Only exit 5 is `stale`; only a clean pass that the base does not share is
- *  `discriminates`; a refusal, a no-match, an exec error or a kill stays `unknown`, so the caller keeps the proof. */
+ *  `discriminates`. A completed failing head is `head-failed`. Refusals, no matches and execution errors are unknown. */
 export function gradeFromCheckProofExit(code: number | null): BaseProofGrade {
   if (code === CHECK_PROOF_EXIT.executedStale) return "stale";
   if (code === CHECK_PROOF_EXIT.pass) return "discriminates";
+  if (code === CHECK_PROOF_EXIT.fail) return "head-failed";
   return "unknown";
 }
 
