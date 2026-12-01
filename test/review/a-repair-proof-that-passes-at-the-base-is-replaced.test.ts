@@ -14,6 +14,7 @@ import { test } from "node:test";
 
 import { type BaseProofGrade, mainRepairAcceptanceFor, mainRepairRevertCriteria, withoutStaleRepairProofs } from "#src/lib/main-repair-acceptance.js";
 import { CHECK_PROOF_EXIT } from "#src/lib/check-proof.js";
+import { renderAcceptanceBlock } from "#src/lib/plan-pr-emitter.js";
 import { checkProofBaseGrader, gradeFromCheckProofExit, runCheckProofChild } from "#src/lib/repair-proof-grader.js";
 import { execWhitelistedProof, execWhitelistedProofAsync, judgeCriterion, memoizeAsyncProofExecutor, parseAcceptanceBlock, parseWhitelistedProof, resolveProofTestPath } from "#src/lib/review.js";
 import { executeFileStateCheckCli, fileLineCount, fileStateProofText, readRevertProofText, readRevertTreeChecks } from "#src/lib/file-state-proof.js";
@@ -346,6 +347,28 @@ test("W1-T15040 criterion 2: a non-revert claim beginning with file state keeps 
   assert.deepEqual(mainRepairAcceptanceFor({ body, diffText: undefined }), { body });
   const claimWithPipe = `Recovery | ${claim}`;
   assert.deepEqual(parseAcceptanceBlock(`Acceptance:\n- ${claimWithPipe} | ${proof}`), [{ claim: claimWithPipe, proof }]);
+});
+
+test("W1-T15040 criterion 2: new proof labels inside existing Acceptance claims keep the original proof separator", () => {
+  const fragments = [
+    "file state: startup config is valid again",
+    "byte grep: startup bytes are available",
+    "unit test file: startup suite is available",
+  ];
+  const proof = "unit test: test/proof-grammar.test.ts";
+  for (const fragment of fragments) {
+    const claim = `Recovery | ${fragment}`;
+    const body = `Acceptance:\n- ${claim} | ${proof}\n`;
+    assert.deepEqual(parseAcceptanceBlock(body), [{ claim, proof }]);
+    assert.deepEqual(mainRepairAcceptanceFor({ body, diffText: diffOf("src/helper.ts", [CODE]) }), { body });
+  }
+
+  const criteria = [
+    { claim: "changed bytes", proof: "byte grep: YWJj in marker.txt" },
+    { claim: "verified suite", proof: `unit test file: encoded:${Buffer.from(SUITE).toString("base64url")}` },
+    { claim: "restored exact count", proof: "file state: line-count 2 bYWJj in marker.txt and grep: marker | unit test: literal in marker.txt" },
+  ];
+  assert.deepEqual(parseAcceptanceBlock(renderAcceptanceBlock(criteria)), criteria);
 });
 
 test("W1-T15040 criterion 2: stale proof candidates with no fallback anchor leave a revert without a proof", async () => {

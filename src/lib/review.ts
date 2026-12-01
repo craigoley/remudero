@@ -1358,10 +1358,13 @@ function stripCodeSpan(s: string): string {
   return m ? m[2].trim() : s;
 }
 
+function matchesLegacyDialectPrefix(s: string): boolean {
+  return DIALECT_TEST_RE.test(s) || DIALECT_GREP_RE.test(s) || DIALECT_DEMO_RE.test(s);
+}
+
 /** Does this text already lead with a dialect label? Used to keep the bare form on its fast path. */
 function matchesDialectPrefix(s: string): boolean {
-  return DIALECT_TEST_RE.test(s) || DIALECT_TEST_FILE_RE.test(s) || DIALECT_GREP_RE.test(s) ||
-    BYTE_GREP_DIALECT.test(s) || FILE_STATE_DIALECT.test(s) || DIALECT_DEMO_RE.test(s);
+  return matchesLegacyDialectPrefix(s) || DIALECT_TEST_FILE_RE.test(s) || BYTE_GREP_DIALECT.test(s) || FILE_STATE_DIALECT.test(s);
 }
 /** The project's own `test` script glob (package.json) — reused verbatim so a
  * name-filtered run scopes to exactly the suite `npm test` would run. */
@@ -9679,9 +9682,8 @@ function acceptanceSeparator(item: string): { index: number; width: number } | n
   for (let i = item.indexOf(" | "); i >= 0; i = item.indexOf(" | ", i + 1)) spaced.push({ index: i, width: 3 });
   const yieldsExecutableProof = (sep: { index: number; width: number }): boolean => {
     const rhs = item.slice(sep.index + sep.width).trim();
-    const unwrapped = stripCodeSpan(rhs);
-    if (FILE_STATE_DIALECT.test(unwrapped)) return parseWhitelistedProof(unwrapped) !== null;
-    return rhs.length > 0 && (matchesDialectPrefix(rhs) || matchesDialectPrefix(unwrapped));
+    // Keep the historical separator choices. New proof forms use the fallback separator or a proof continuation.
+    return rhs.length > 0 && (matchesLegacyDialectPrefix(rhs) || matchesLegacyDialectPrefix(stripCodeSpan(rhs)));
   };
   const legacy = { index: bare, width: 1 };
   if (yieldsExecutableProof(legacy)) return legacy;
