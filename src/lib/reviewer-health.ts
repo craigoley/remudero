@@ -1960,25 +1960,26 @@ function reviewCommandMetadataEvidence(
   if (refusal === undefined) return;
   const owner = parsed.tree.body.find((node) => node.start <= refusal.node.start && node.end >= refusal.node.end);
   if (owner === undefined) return;
-  const assignments = new Map<string, { node: Node; value: AnyNode }[]>();
+  const assignments = new Map<string, { node: Node; value: AnyNode; guards: readonly Node[] }[]>();
   const needed = new Set(["taskRisk", "taskBudgetUsd", "headTaskResolved", "resolverDivergence"]);
-  const record = (name: string, node: Node, value: AnyNode) => {
+  const record = (name: string, node: Node, value: AnyNode, guards: readonly Node[]) => {
     const writes = assignments.get(name) ?? [];
-    writes.push({ node, value });
+    writes.push({ node, value, guards });
     assignments.set(name, writes);
   };
-  const visit = (node: AnyNode) => {
+  const visit = (node: AnyNode, guards: readonly Node[]) => {
     if (node.start >= refusal.node.start) return;
     if (node.type === "IfStatement" && node.end >= refusal.node.end) {
       for (const name of reviewExpressionNames(parsed.code, node.test)) needed.add(name);
     }
+    const branch = node.type === "IfStatement" ? [...guards, node.test] : guards;
     if (node.type === "VariableDeclarator" && node.id.type === "Identifier" && node.init != null) {
-      record(node.id.name, node, node.init);
+      record(node.id.name, node, node.init, guards);
     }
-    if (node.type === "AssignmentExpression" && node.left.type === "Identifier") record(node.left.name, node, node.right);
-    for (const child of reviewAstChildren(node)) visit(child);
+    if (node.type === "AssignmentExpression" && node.left.type === "Identifier") record(node.left.name, node, node.right, guards);
+    for (const child of reviewAstChildren(node)) visit(child, branch);
   };
-  visit(owner);
+  visit(owner, []);
   // Follow the refusal guard to the classifier input. Its shared replay object
   // also holds verdict fields that the metadata decision never reads.
   const metadataFields = new Set(["required_semantic", "plan_only", "untasked", "head_task_resolved",
@@ -1991,8 +1992,15 @@ function reviewCommandMetadataEvidence(
       evidence.inputs.add(binding);
     }
   };
+  const recordedGuards = new Set<Node>();
   for (const name of needed) {
-    for (const { node, value } of assignments.get(name) ?? []) {
+    for (const { node, value, guards } of assignments.get(name) ?? []) {
+      // A write and the control flow that admits it both determine the classifier input.
+      for (const guard of guards) {
+        if (recordedGuards.has(guard)) continue;
+        recordedGuards.add(guard);
+        add(guard, guard);
+      }
       const fields = value.type === "ObjectExpression" ? value.properties
         .filter((property) => property.type === "Property")
         .filter((property) => metadataFields.has(
