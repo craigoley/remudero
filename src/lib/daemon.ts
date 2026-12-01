@@ -8402,7 +8402,7 @@ export async function runDaemon(
     cycleStageName = name;
     cycleStageAtMs = atMs;
   };
-  for (;;) {
+  dispatchCycle: for (;;) {
     tickLedgerActive = restartCyclePending;
     tickLedger = undefined;
     // The liveness tick: the one row this loop writes unconditionally, every iteration, on every path below.
@@ -8663,7 +8663,7 @@ export async function runDaemon(
     startPlanTaskMoveTick(opsDispatchHoldReason);
     startOpsPullRequestWatch();
     cycleStage("refresh_merged");
-    const isMerged = deps.refreshMergedAsync ? await deps.refreshMergedAsync(planForBatch) : deps.refreshMerged(planForBatch);
+    let isMerged = deps.refreshMergedAsync ? await deps.refreshMergedAsync(planForBatch) : deps.refreshMerged(planForBatch);
     cycleStage("boot_review_and_gates");
     for (const taskId of pendingMergedCredit) {
       if (!isMerged(taskId)) continue;
@@ -9460,13 +9460,6 @@ export async function runDaemon(
     // W1-T4077: console PR actions are no longer read here — `startPrActionPump` runs them on their own timer,
     // detached, so a long iteration can neither delay a nudge nor be held by one.
 
-    // Why the daemon is idle. The four eligibility conditions used to decline silently, so a ten-hour
-    // idle emitted about 390 bare idle lines and zero dispatch rows: the record could not distinguish
-    // "starved of work" from "everything filtered". Nothing about what is eligible changes.
-    const idleReasons = tallyDispatchFilters();
-    const tickPassedOver = new Set<string>();
-    const tickDeferredForPriority = new Set<string>();
-    const tickOpenPr = new Set<string>();
     // W1-T8676: every release the latch projects leaves its row, once per blocking run.
     const independentBlockReleasesThisPass = tickTiming.probe("independentBlockReleases", () => deps.independentBlockReleases?.()) ?? new Map<string, IndependentBlockRelease>();
     for (const [taskId, release] of independentBlockReleasesThisPass) {
@@ -9486,9 +9479,6 @@ export async function runDaemon(
     } catch (e) {
       log("dispatch.held_pre_dispatch_refusal_unreadable", { error: String((e as Error)?.message ?? e) });
     }
-    // Eligibility ledgers a circuit-broken decline through its own callback, never the filter tally, so
-    // it is collected here per tick and the census below can name it alongside the other buckets.
-    const circuitBrokenThisTick: string[] = [];
     // One branch sweep per tick, resolved before the options object so the closure below is a
     // set-membership test rather than a round trip per candidate (W1-T916). A failed read refuses
     // nothing, the direction a guard on whether work starts at all must fail.
@@ -9511,13 +9501,6 @@ export async function runDaemon(
             return undefined;
           })
           : undefined;
-      const tickClosedRead = readClosedRowsFor(tickTiming, "tick", tickRunBranchListing, planForBatch, isMerged);
-      const tickClosedRows = tickClosedRead instanceof Promise ? await tickClosedRead : tickClosedRead;
-      const runBranchStateThisTick = runBranchStateFrom(
-        tickRunBranchListing, tickTiming.probe("readRunBranchEvidence", readRunBranchEvidence), resumableHandoffs,
-        lazyClosedUnmerged(tickClosedRows === undefined ? undefined : () => tickClosedRows),
-      );
-      const tickMachineShareRows = await tickTiming.probe("machineShareRowsFor", () => machineShareRowsFor(tickLedgerLines));
       const prefetchLive = (timing: typeof tickTiming, passPlan: Plan, passMerged: MergedSet) => {
         const read = timing.wrap("readLiveState", deps.readLiveState);
         // The batch is wall time. Individual PR reads can overlap, so their summed time may exceed it.
@@ -9531,8 +9514,58 @@ export async function runDaemon(
             return state;
           }
         : undefined;
+    let tickMachineShareRows: Awaited<ReturnType<typeof machineShareRowsFor>>;
+    let dispatchOpts: NextRunnableOpts;
+    const occupiedChildren = new Map<Task, RunChildHandle>();
+    let occupiedTasks: Task[];
+    let dispatchSet: Task[];
+    let tickEligible: Task[];
+    let tickContext: DispatchValueContext | undefined;
+    let freshnessReadsAsync: boolean;
+    let selfFreshness: DaemonFreshness | undefined;
+    let catalogRefreshed = false;
+    let autoTriageConsidered = false;
+    const refreshTickOpsCatalog = (): Promise<void> | undefined => {
+      if (catalogRefreshed || !shouldRefreshOpsPendingWait(opsPendingHold)) return;
+      const latest = captureOpsDispatchPlan(publicPlanForBatch);
+      if (latest.plan === planForBatch) return;
+      return (async () => {
+        await stopInterphaseReviewClock();
+        planForBatch = latest.plan;
+        opsDispatchObservation = latest.observation;
+        const readMerged = deps.refreshMergedAsync ?? deps.refreshMerged;
+        isMerged = await tickTiming.probe("refreshMerged", () => readMerged(planForBatch));
+        tickTiming.noteRefreshMergedPhases(deps.takeRefreshMergedPhases?.());
+        tickTiming.noteTickReadStages(deps.takeTickReadStages?.());
+        if (noStart?.tick) {
+          noStart.tick.plan = planForBatch;
+          noStart.tick.isMerged = isMerged;
+        }
+        catalogRefreshed = true;
+      })();
+    };
+
+    // Reselect from a newly composed catalog without rerunning reconciliation or starting a second cycle.
+    for (;;) {
+      // Why the daemon is idle. The four eligibility conditions used to decline silently, so a ten-hour
+      // idle emitted about 390 bare idle lines and zero dispatch rows: the record could not distinguish
+      // "starved of work" from "everything filtered". Nothing about what is eligible changes.
+      const idleReasons = tallyDispatchFilters();
+      const tickPassedOver = new Set<string>();
+      const tickDeferredForPriority = new Set<string>();
+      const tickOpenPr = new Set<string>();
+      // Eligibility ledgers a circuit-broken decline through its own callback, never the filter tally, so
+      // it is collected here per tick and the census below can name it alongside the other buckets.
+      const circuitBrokenThisTick: string[] = [];
+      const tickClosedRead = readClosedRowsFor(tickTiming, "tick", tickRunBranchListing, planForBatch, isMerged);
+      const tickClosedRows = tickClosedRead instanceof Promise ? await tickClosedRead : tickClosedRead;
+      const runBranchStateThisTick = runBranchStateFrom(
+        tickRunBranchListing, tickTiming.probe("readRunBranchEvidence", readRunBranchEvidence), resumableHandoffs,
+        lazyClosedUnmerged(tickClosedRows === undefined ? undefined : () => tickClosedRows),
+      );
+      tickMachineShareRows = await tickTiming.probe("machineShareRowsFor", () => machineShareRowsFor(tickLedgerLines));
       const tickLive = deps.readLiveState ? await prefetchLive(tickTiming, planForBatch, isMerged) : undefined;
-      const dispatchOpts: NextRunnableOpts = {
+      dispatchOpts = {
       onPassedOver: (task, detail) => { tickPassedOver.add(task.id); observePassedOver("tick")(task, detail); },
       priorityBackfill,
       onDeferredForPriority: (d) => { tickDeferredForPriority.add(d.task.id); logPriorityDeferral(d); },
@@ -9652,8 +9685,8 @@ export async function runDaemon(
     // exists to apply. Otherwise the candidate walk applies the exact same eligibility chain the
     // single-task selector does, and at one lane the same single task is returned via the same walk, firing
     // the same callbacks in the same order (W1-T343). Forensics: docs/forensics/daemon.md.
-    const occupiedChildren = new Map<Task, RunChildHandle>();
-    const occupiedTasks: Task[] = [...children.values()].map((child) => {
+    occupiedChildren.clear();
+    occupiedTasks = [...children.values()].map((child) => {
       const task: Task = { ...(planForBatch.tasks.find((task) => task.id === child.taskId) ?? {
         id: child.taskId, title: child.taskId, repo: deps.targetRepo ?? "remudero", type: "implement", verify: "auto",
         risk: "low", attempts: 0, depends_on: [], status: "queued",
@@ -9661,9 +9694,7 @@ export async function runDaemon(
       occupiedChildren.set(task, child);
       return task;
     });
-    let dispatchSet: Task[];
-    let tickEligible: Task[] = [];
-    let tickContext: DispatchValueContext | undefined = dispatchOpts.dispatchValueContext;
+    tickContext = dispatchOpts.dispatchValueContext;
     // Hoisted here because the partition is scoped to the else branch below while the rung now runs
     // outside the idle branch. Zero means nothing was deferred this tick; the forced path leaves it zero,
     // which is correct — an operator-forced dispatch is not evidence of a collision.
@@ -9784,9 +9815,17 @@ export async function runDaemon(
     if (tickExpedite && dispatchSet.length === 0) {
       ticks++;
       logDispatchGovernorDefer(tickExpedite, ticks);
-      if (await stopInterphaseReviewClock()) continue;
+      if (await stopInterphaseReviewClock()) continue dispatchCycle;
       await sleepUntilSweepWake(pollIntervalMs);
-      continue;
+      continue dispatchCycle;
+    }
+
+    if (dispatchSet.length === 0) {
+      const refresh = refreshTickOpsCatalog();
+      if (refresh) {
+        await refresh;
+        continue;
+      }
     }
 
     // Clear an empty ordinary selection before auto-triage can exit the tick.
@@ -9799,11 +9838,14 @@ export async function runDaemon(
     // per held tick, each naming which bound held. Forensics: docs/forensics/daemon.md.
     // W1-T9321: one slot, `autoTriageCadence`; a gated tick owes it this tick's census for the due timer to pay.
     const autoTriageSignals = { deferralPending: deferredPairings > 0, dispatchCount: dispatchSet.length, laneBudget };
-    if (spendThisTick && deps.checkAutoTriage) {
-      if (await runAutoTriage(autoTriageSignals)) continue;
-    } else if (deps.checkAutoTriage && tickExpedite === undefined) {
-      lastAutoTriageSignals = [autoTriageSignals];
-      autoTriageCadence.owe(autoTriageSignals);
+    if (!autoTriageConsidered && deps.checkAutoTriage) {
+      autoTriageConsidered = true;
+      if (spendThisTick) {
+        if (await runAutoTriage(autoTriageSignals)) continue dispatchCycle;
+      } else if (tickExpedite === undefined) {
+        lastAutoTriageSignals = [autoTriageSignals];
+        autoTriageCadence.owe(autoTriageSignals);
+      }
     }
 
     // W1-T14600: a tick holding a lane for a target job admitted no new core task (its budget left that lane free). The
@@ -9813,7 +9855,7 @@ export async function runDaemon(
       await flushLifetimePressure();
       ticks++;
       await sleepUntilSweepWake(pollIntervalMs);
-      continue;
+      continue dispatchCycle;
     }
 
     dispatchSet.unshift(...occupiedTasks);
@@ -9946,9 +9988,9 @@ export async function runDaemon(
           log("daemon.idle_starved.unassessed", { reason: String((e as Error)?.message ?? e) });
         }
       }
-      if (await stopInterphaseReviewClock()) continue;
+      if (await stopInterphaseReviewClock()) continue dispatchCycle;
       await sleepIdleWithReviewDemand();
-      continue;
+      continue dispatchCycle;
     }
 
     // A dispatchable task ends any starvation episode — re-arm so a LATER one escalates again.
@@ -9987,7 +10029,7 @@ export async function runDaemon(
       }, deps.checkPauseHold?.());
       sampleIdleLane(0, false);
       await sleepUntilSweepWake(pollIntervalMs);
-      continue;
+      continue dispatchCycle;
     }
     // W1-T11383: a heap hold starts no batch and exits nothing; it is not a pause, so it writes no daemon.pause row.
     if (workerHold?.control === "HEAP" || workerHold?.control === "REVIEW") {
@@ -9997,7 +10039,7 @@ export async function runDaemon(
       [idleLaneTickCause, idleLaneTickHold] = [workerHold.control === "HEAP" ? "memory" : "governor", { reason: workerHold.reason }];
       sampleIdleLane(0, false, dispatchSet.length);
       await sleepUntilSweepWake(pollIntervalMs);
-      continue;
+      continue dispatchCycle;
     }
     const restopped = deps.checkStop?.();
     if (restopped) {
@@ -10018,7 +10060,7 @@ export async function runDaemon(
       }, deps.checkPauseHold?.());
       sampleIdleLane(0, false);
       await sleepUntilSweepWake(pollIntervalMs);
-      continue;
+      continue dispatchCycle;
     }
 
     // Awaited reconciliation rungs (incl. auto-merge) can make the top-of-tick freshness result stale
@@ -10041,8 +10083,8 @@ export async function runDaemon(
     // false. `reviewerCodeStale` is still computed here because `refetchedFreshness` (and the
     // `daemon.freshness_deferred` log below, which IS reached) reads it.
     const selfFreshnessRead = checkFreshness?.();
-    const freshnessReadsAsync = isPendingFreshness(selfFreshnessRead);
-    const selfFreshness = isPendingFreshness(selfFreshnessRead) ? await selfFreshnessRead : selfFreshnessRead;
+    freshnessReadsAsync = isPendingFreshness(selfFreshnessRead);
+    selfFreshness = isPendingFreshness(selfFreshnessRead) ? await selfFreshnessRead : selfFreshnessRead;
     logNotStaleFreshness(selfFreshness);
     const reviewerCodeStale = tickStaleReviewerAction.kind === "restart" ? sweepCycleOutcome?.reviewerCodeStale : undefined;
     const refetchedFreshness: DaemonFreshness | undefined =
@@ -10065,15 +10107,10 @@ export async function runDaemon(
       });
     }
 
-    // Freshness, branch, and live reads can yield while the ops source settles. Take the
-    // last observation here and select again if it now supplies a different catalog.
-    if (shouldRefreshOpsPendingWait(opsPendingHold)) {
-      const latest = captureOpsDispatchPlan(publicPlanForBatch);
-      if (latest.plan !== planForBatch) {
-        if (noStart) noStart.tick = undefined;
-        await stopInterphaseReviewClock();
-        continue;
-      }
+    // Freshness, branch, and live reads can yield while the ops source settles.
+    const refresh = refreshTickOpsCatalog();
+    if (!refresh) break;
+    await refresh;
     }
     const opsPendingWait = waitForOpsDispatch(opsPendingHold);
 

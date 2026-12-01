@@ -507,6 +507,37 @@ test("a catalog retry closes the interphase review clock from the previous tick"
   }
 });
 
+test("catalog reselection preserves the current tick's handoff and full sweep", { timeout: 5_000 }, async (t) => {
+  for (const { name, resume, publicBlocked, expected } of [
+    { name: "composed priority wins", resume: [], publicBlocked: false, expected: OPS },
+    { name: "a resumable handoff keeps its place", resume: [RESUME], publicBlocked: false, expected: RESUME },
+    { name: "an empty public selection can start ops work", resume: [], publicBlocked: true, expected: OPS },
+  ]) {
+    await t.test(name, async () => {
+      let composed = false;
+      let fullSweeps = 0;
+      let ticks = 0;
+      const startsAt: { sweeps: number; ticks: number }[] = [];
+      const result = await dispatch({
+        resume, publicBlocked,
+        ops: () => composed ? COMPOSED : PENDING,
+        onLog: step => { if (step === "daemon.tick") ticks++; },
+        onStart: async () => { startsAt.push({ sweeps: fullSweeps, ticks }); },
+        deps: {
+          sleep: () => nextTurn(),
+          sweep: async () => { fullSweeps++; },
+          refreshMergedAsync: async currentPlan => {
+            if (!currentPlan?.byId.has(OPS)) composed = true;
+            return () => false;
+          },
+        },
+      });
+      assert.deepEqual(result.starts.map(row => row.id), [expected]);
+      assert.deepEqual(startsAt, [{ sweeps: 1, ticks: 1 }], "the updated catalog still dispatches in the original tick");
+    });
+  }
+});
+
 test("a refill projects a newly composed catalog instead of reusing the public merge cache", { timeout: 5_000 }, async (t) => {
   const dependencyId = "W1-T9007";
   const ops = catalog([OPS, 0.2], [dependencyId, 5]);
