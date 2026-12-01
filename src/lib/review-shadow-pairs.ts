@@ -17,7 +17,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
-import { systemClock } from "./clock.js";
+import { systemClock, type Clock } from "./clock.js";
 import { isWorkerProviderId, type Config } from "./config.js";
 import { WORKER_PROVIDER_IDS, type WorkerProviderId } from "./config-schema.js";
 import { appendLedger } from "./ledger.js";
@@ -362,7 +362,7 @@ export interface ShadowPairPorts {
   /** Runs one shadow review of the live review's pull request with `model` pinned on `provider`; never publishes. */
   runShadow: (live: PostedLiveReview, model: CalibrationModel, attemptId: string) => Promise<ShadowReviewOutcome>;
   log: (row: Row) => void;
-  now: () => string;
+  clock: Clock;
   attemptId?: () => string;
 }
 
@@ -384,7 +384,7 @@ export async function pairLiveReview(pr: { prUrl: string; headSha: string }, por
   try {
     const rows = await ports.readRows();
     const result = await pairFromRows(pr, rows, ports);
-    for (const row of newlyScoredPairRows(await ports.readRows(), ports.now())) ports.log(row);
+    for (const row of newlyScoredPairRows(await ports.readRows(), ports.clock.iso())) ports.log(row);
     return result;
   } finally {
     inFlight.delete(key);
@@ -409,7 +409,7 @@ async function pairFromRows(pr: { prUrl: string; headSha: string }, rows: readon
   }
   const admission = shadowPairAdmission(live, model, capacity, ports.reservePercent, ports.timing);
   if (!admission.admitted) {
-    ports.log(skippedPairRow(live, admission, ports.now()));
+    ports.log(skippedPairRow(live, admission, ports.clock.iso()));
     return "skipped";
   }
   const attemptId = (ports.attemptId ?? randomUUID)();
@@ -420,7 +420,7 @@ async function pairFromRows(pr: { prUrl: string; headSha: string }, rows: readon
     // A shadow that could not run gave no verdict: the pair row records why and the pair is never scored.
     outcome = { verdict: null, criteria: null, costUsd: null, reason: `the shadow review could not run: ${String((error as Error)?.message ?? error)}` };
   }
-  ports.log(shadowPairRow(live, admission, outcome, attemptId, ports.now()));
+  ports.log(shadowPairRow(live, admission, outcome, attemptId, ports.clock.iso()));
   return "paired";
 }
 
@@ -487,7 +487,7 @@ export function liveShadowPairPorts(w: { config: Config; ledgerPath: string; rep
       return shadowReviewOutcome(live, model, await readCalibrationAttemptRows(stateDir, attemptId, sinceIso), { code });
     },
     log: (row) => appendLedger(w.ledgerPath, { run_id: w.runId, task_id: "REVIEW-SHADOW-PAIR", lane: "review", ...row, step: String(row.step) }),
-    now: () => systemClock.iso(),
+    clock: systemClock,
   };
 }
 
@@ -498,7 +498,7 @@ export function liveShadowPairPorts(w: { config: Config; ledgerPath: string; rep
 export function shadowPairHook(ports: ShadowPairPorts): (pr: { prUrl: string; headSha: string }) => void {
   return (pr) => {
     void pairLiveReview(pr, ports).catch((e: unknown) =>
-      ports.log({ step: REVIEW_SHADOW_PAIR_STEP, outcome: "unread", at: ports.now(), pr_url: pr.prUrl, head_sha: pr.headSha,
+      ports.log({ step: REVIEW_SHADOW_PAIR_STEP, outcome: "unread", at: ports.clock.iso(), pr_url: pr.prUrl, head_sha: pr.headSha,
         reason: String((e as Error)?.message ?? e) }));
   };
 }

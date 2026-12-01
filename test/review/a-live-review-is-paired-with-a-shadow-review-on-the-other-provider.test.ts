@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { fixedClock } from "#src/lib/clock.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import {
@@ -56,7 +57,7 @@ function fakePorts(rows: Row[], o: { capacity?: ProviderCapacity | undefined; ou
       return o.outcome ?? { verdict: "PASS", criteria: [{ claim: C1, met: true }, { claim: C2, met: true }], costUsd: 0.4 };
     },
     log: (row) => logged.push(row),
-    now: () => "2026-12-01T05:10:00.000Z",
+    clock: fixedClock(Date.parse("2026-12-01T05:10:00.000Z")),
     attemptId: () => `shadow-${++attempt}`,
   };
   return { ports, runs, logged };
