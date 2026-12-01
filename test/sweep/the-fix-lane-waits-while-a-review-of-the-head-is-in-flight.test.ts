@@ -1126,6 +1126,25 @@ test("W1-T15005 criterion 2: a fix round deferred by an `rmd review` claimed dur
   }
 });
 
+test("W1-T15111 criterion 1: a wait named by the daemon's review attempt id ends on that review's own rows", () => {
+  // OBSERVED 2026-12-01 (review of 0c301a2ae): the daemon holds a head under the attempt id it hands the review
+  // (buildSweepEffects postReview), so a deferral names that id. The review writes its rows under its own run id and
+  // carries the attempt id as review_attempt_id. The wait matched run_id alone, so the retry after the review ended did
+  // not re-seed the dedup: the head stayed open to another round as if the review were still live.
+  const pr = { prNumber: 15005, headSha: HEAD, prUrl: PR_URL, taskId: TASK };
+  const attempt = "review-PR15005-attempt-1";
+  const wait: Row = { step: sweep.FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, pr_number: 15005, head: HEAD, head_sha: HEAD, review_run: attempt };
+  const acted: Row = { step: "sweep.disposed", pr_number: 15005, head_sha: HEAD, acted: true, disposition: "blocked-fixable" };
+  for (const ending of ["review.posted", "review.capped_pass_held"]) {
+    const end = { ...settled("review-PR15005-1796100000000", ending), review_attempt_id: attempt };
+    assert.equal(sweep.fixAttemptYieldedToReview([wait], pr), true, "positive control: the wait stands while the review runs");
+    assert.equal(sweep.fixAttemptYieldedToReview([wait, end, acted], pr), false,
+      `THE CLAIM: ${ending} under the review's own run id ends the attempt's wait, so the retry re-seeds the dedup`);
+    assert.equal(sweep.fixAttemptYieldedToReview([wait, { ...end, review_attempt_id: "review-PR15005-attempt-0" }, acted], pr), true,
+      `${ending} of another attempt ends nothing`);
+  }
+});
+
 test("W1-T15005 criterion 3: a PR whose head carries an ended review's claim dispatches its fix round exactly as often as with no review rows", async (t) => {
   // OBSERVED 2026-11-29 (review of 1f77c275ad): with no review in flight (a finished claim and its review.posted at the
   // head), a CodeQL repair whose dispatchFix returns without writing fix.dispatch was dispatched on 4 of 4 real passes,

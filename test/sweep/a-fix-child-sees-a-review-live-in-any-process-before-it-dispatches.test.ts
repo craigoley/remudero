@@ -376,6 +376,22 @@ test("W1-T15111 criterion 1: every early exit of a fix child reads the hold of e
   assert.deepEqual(deferrals(unreadable.rows), []);
 });
 
+test("W1-T15111 criterion 1: the daemon holds a head under the attempt id its review writes on its rows", async (t) => {
+  // A deferral names the hold's run. The daemon's hold must name an id the review's own rows carry (review_attempt_id),
+  // so the wait ends with the review: never the sweep's run id, which no review row carries, even when no attempt id came in.
+  sweep.installDetachedWorkHost(undefined);
+  const seen: Array<{ attempt: unknown; holders: string[] }> = [];
+  const d = dispatcher(t, HEAD, (async (_prNumber: number, _plan?: boolean, attempt?: string) => {
+    seen.push({ attempt, holders: liveReviewHeadHolders(d.ledgerPath, HEAD).map((holder) => holder.run_id) });
+    return 0;
+  }) as never);
+  await d.effects.postReview!(d.pr, { kind: "full-review" }, "review-PR15111-given");
+  await d.effects.postReview!(d.pr, { kind: "full-review" });
+  assert.deepEqual(seen[0], { attempt: "review-PR15111-given", holders: ["review-PR15111-given"] }, "a given attempt id is held");
+  assert.match(String(seen[1]?.attempt), /^review-PR15111-[0-9a-f-]{36}$/, "with none given, the daemon mints one and hands it on");
+  assert.deepEqual(seen[1]?.holders, [seen[1]?.attempt], "THE CLAIM: the hold names the id the review carries, never the sweep run");
+});
+
 test("W1-T15111 criterion 1: a fix child that adopts a moved head defers on a review of the new head", async (t) => {
   // The sweep decided against HEAD; the head moved to MOVED, which another process is now reviewing.
   const d = dispatcher(t, MOVED);

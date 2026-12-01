@@ -4161,7 +4161,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // (sweep.ts) still marks `acted:false` + `action_error` on this PR's
     // `sweep.disposed` line — this is a MORE SPECIFIC sibling record, not a
     // replacement for it.
-    postReview: async (pr, mode = { kind: "full-review" }, reviewAttemptId, onPhase) => {
+    postReview: async (pr, mode = { kind: "full-review" }, givenAttemptId, onPhase) => {
+      // W1-T15111: the head is held under the attempt id the review carries on its rows, so a fix that defers to this hold
+      // sees the review's own rows end it. A caller with no attempt id still gets one: the sweep's run id ends nothing.
+      const reviewAttemptId = givenAttemptId ?? `review-PR${pr.prNumber}-${randomUUID()}`;
       let postedAtMs: number | undefined;
       const phase = (value: string): void => {
         if (value === "posted" && postedAtMs === undefined) postedAtMs = systemClock.now();
@@ -4170,7 +4173,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       // W1-T14916: a retired daemon (drain lock released) starts no review here, in a child or in-process, and writes no
       // attempt for one: the successor owns this head.
       if (workerSpawnRetiredBy() !== undefined) return;
-      let releaseHead: (() => void) | undefined = holdReviewOfHead(pr, { ledgerPath, runId: reviewAttemptId ?? runId });
+      let releaseHead: (() => void) | undefined = holdReviewOfHead(pr, { ledgerPath, runId: reviewAttemptId });
       try {
         await observePr(pr, "review");
         log("sweep.post_review.attempt", {
@@ -7720,6 +7723,13 @@ function alongsideCiReviewDue(pr: OpenPrView, policy: SweepPolicy, now: number):
 }
 
 /** W1-T14177: the rows by which a review run settles a head: after one, that run holds no claim on it. */
+/** W1-T15111: whether a review ledger row belongs to the review a fix deferred to. A deferral names the hold's run, and
+ *  the daemon holds a head under the review ATTEMPT id it hands the review, while the review writes its rows under its
+ *  own run id and carries that attempt id as `review_attempt_id`. So a row names the run by either id. */
+export function reviewRowNamesRun(line: Record<string, unknown>, run: string): boolean {
+  return line.run_id === run || line.review_attempt_id === run;
+}
+
 export const REVIEW_RUN_SETTLED_STEPS: ReadonlySet<string> = new Set(["review.posted", "review.stood_down", "review.post_refused", "review.replay_input",
   "review.skipped_closed_lifecycle"]);
 
@@ -18284,7 +18294,7 @@ function fixRoundProgressed(line: Record<string, unknown>, pr: Pick<OpenPrView, 
  *    next to its own wait (a detached round's acted row can land on either side of it) is the first after the yield; a
  *    second always re-seeds, so a yield whose owner died with no row buys one retry, not a retry per pass.
  *  - With no yield at all, which is every head no review waited on, the dedup is origin/main's for the same rows. */
-function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, unknown>>,
+export function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, unknown>>,
   pr: Pick<OpenPrView, "prNumber" | "headSha" | "prUrl" | "taskId">): boolean {
   const fixTask = fixLedgerTaskIdFor(pr);
   const reviewKey = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
@@ -18321,7 +18331,7 @@ function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, unknown>>
         if (yieldRun !== undefined ? line.took_over_run_id === yieldRun : attempted && !confirmed) {
           yieldTo(line.run_id, yieldRun !== undefined && explicitWait);
         }
-      } else if (line.run_id === yieldRun && (REVIEW_RUN_SETTLED_STEPS.has(step) || step === REVIEW_LANE_ABORTED_STEP ||
+      } else if (yieldRun !== undefined && reviewRowNamesRun(line, yieldRun) && (REVIEW_RUN_SETTLED_STEPS.has(step) || step === REVIEW_LANE_ABORTED_STEP ||
           REVIEW_HELD_PASS_STEPS.has(step))) {
         ended = true;
       }
