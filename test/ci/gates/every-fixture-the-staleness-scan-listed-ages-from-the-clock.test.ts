@@ -56,21 +56,20 @@ const LISTED = [
   "test/the-sweeps-arm-decision-reads-no-ledger-union-on-the-loop.test.ts",
 ] as const;
 
-/** The listed suites in eight groups by serial run time in scripts/test-tier-manifest.json: each 44 s suite alone, the
- *  rest about 18 s per group. OBSERVED 2026-12-01 (#21416): four groups run side by side, as proof-discrimination runs
- *  its proofs, took up to 160 s each on 4 cores, too near the reviewer's 180 s per-proof bound. Together they are
- *  exactly LISTED. */
+/** The listed suites in seven groups by serial run time in scripts/test-tier-manifest.json: two 44 s suites alone, the
+ *  third 44 s suite with the two that are clean at main, the rest about 18 s per group. Every group holds a suite main
+ *  still stamps, so each group's census check fails at the merge base. OBSERVED 2026-12-01 (#21416): four groups run
+ *  side by side, as proof-discrimination runs its proofs, took up to 160 s each on 4 cores, too near the reviewer's
+ *  180 s per-proof bound. Together they are exactly LISTED. */
 const GROUPS: readonly (readonly (typeof LISTED)[number][])[] = [
   [
     "test/sweep/a-held-id-whose-holder-branch-is-gone-gets-the-gates-hand-off-line.test.ts",
   ],
   [
-    "test/sweep/a-light-pass-with-no-scope-decides-from-the-tick-reads-open-pr-views.test.ts",
-  ],
-  [
     "test/sweep/the-open-pr-views-phase-finishes-in-under-a-minute.test.ts",
   ],
   [
+    "test/sweep/a-light-pass-with-no-scope-decides-from-the-tick-reads-open-pr-views.test.ts",
     "test/sweep/a-light-pass-decides-from-its-last-good-open-pr-list-when-the-read-fails.test.ts",
     "test/sweep/scout-sweep-fix-child-refused.test.ts",
     "test/the-sweeps-arm-decision-reads-no-ledger-union-on-the-loop.test.ts",
@@ -172,6 +171,10 @@ const ADMISSION_DIR = join(tmpdir(), "rmd-w1-t15072-shifted-suite-admission");
 
 /** One group, both legs at once: the real-clock child and runSuitesShifted's +7-day batch. */
 async function assertGroupPassesNowAndInSevenDays(group: readonly (typeof LISTED)[number][], k: number): Promise<void> {
+  const read: string[] = [];
+  const census = censusExpiringFixtures({ files: [...group], readFile: (p) => (read.push(p), readFileSync(join(REPO_ROOT, p), "utf8")), now: Date.now(), thresholdDays: 14 });
+  assert.deepEqual([...new Set(read)].sort(), [...group].sort(), "the census opened every suite of the group");
+  assert.deepEqual(group.filter((file) => (census.populationByFile[file] ?? 0) > 0), [], `group ${k} holds no counted stamp`);
   mkdirSync(ADMISSION_DIR, { recursive: true });
   const admission = await admitStaticWorkAsync(`test:W1-T15072 shifted suites group ${k}`, { memoryBytes: RUN_PEAK_BYTES, dir: ADMISSION_DIR, log: () => {} });
   let real: Awaited<ReturnType<typeof realClockRun>>;
@@ -193,18 +196,17 @@ async function assertGroupPassesNowAndInSevenDays(group: readonly (typeof LISTED
   assert.deepEqual([code, count("fail"), count("cancelled")], [0, 0, 0], `every suite passes at the real clock:\n${tap.slice(-2000)}`);
 }
 
-test("W1-T15072 criterion 10: the eight groups are exactly the listed suites", () => {
+test("W1-T15072 criterion 9: the seven groups are exactly the listed suites", () => {
   const flat = GROUPS.flat();
-  assert.equal(GROUPS.length, 8);
+  assert.equal(GROUPS.length, 7);
   assert.equal(flat.length, new Set(flat).size, "no suite sits in two groups");
   assert.deepEqual([...flat].sort(), [...LISTED].sort());
 });
 
-test("W1-T15072 criterion 2: the listed suites of group 1 of 8 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[0]!, 1));
-test("W1-T15072 criterion 3: the listed suites of group 2 of 8 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[1]!, 2));
-test("W1-T15072 criterion 4: the listed suites of group 3 of 8 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[2]!, 3));
-test("W1-T15072 criterion 5: the listed suites of group 4 of 8 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[3]!, 4));
-test("W1-T15072 criterion 6: the listed suites of group 5 of 8 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[4]!, 5));
-test("W1-T15072 criterion 7: the listed suites of group 6 of 8 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[5]!, 6));
-test("W1-T15072 criterion 8: the listed suites of group 7 of 8 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[6]!, 7));
-test("W1-T15072 criterion 9: the listed suites of group 8 of 8 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[7]!, 8));
+test("W1-T15072 criterion 2: the listed suites of group 1 of 7 hold no counted stamp and pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[0]!, 1));
+test("W1-T15072 criterion 3: the listed suites of group 2 of 7 hold no counted stamp and pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[1]!, 2));
+test("W1-T15072 criterion 4: the listed suites of group 3 of 7 hold no counted stamp and pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[2]!, 3));
+test("W1-T15072 criterion 5: the listed suites of group 4 of 7 hold no counted stamp and pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[3]!, 4));
+test("W1-T15072 criterion 6: the listed suites of group 5 of 7 hold no counted stamp and pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[4]!, 5));
+test("W1-T15072 criterion 7: the listed suites of group 6 of 7 hold no counted stamp and pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[5]!, 6));
+test("W1-T15072 criterion 8: the listed suites of group 7 of 7 hold no counted stamp and pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[6]!, 7));
