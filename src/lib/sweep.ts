@@ -3874,7 +3874,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // each pass supplies its already-read ledger snapshot. Host observation is local, provider
     // capacity comes only from the existing age-bounded status file, and all worker kinds count
     // against the same spawnWorker boundary counter.
-    selectAdaptiveReviewWidth: ({ queueDepth, nowMs, ledgerLines, activeWorkers, memoryPass, flowReviewShare }) =>
+    selectAdaptiveReviewWidth: ({ queueDepth, nowMs, ledgerLines, activeWorkers, memoryPass, flowReviewShare, observeOrdinaryWidth }) =>
       selectRuntimeReviewWidth({
         ...(memoryPass === undefined ? {} : { memoryPass }),
         root: config.root,
@@ -3894,6 +3894,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         observeReviewPhases: (provider, width, legacyWidth) => {
           seedReviewProviderBound(ledgerLines);
           observeReviewProviderReading(provider, legacyWidth);
+          observeOrdinaryWidth?.(legacyWidth);
           return reviewPhaseSplit(width);
         },
       }),
@@ -18858,6 +18859,7 @@ export interface SweepDeps {
     /** W1-T3202 — already-read process count shared with repair admission. */
     activeWorkers?: number;
     flowReviewShare?: number;
+    observeOrdinaryWidth?: (width: number) => void;
     /** W1-T14903 — the pass's pinned host memory snapshot, which the width reads and records its shared row into. */
     memoryPass?: SharedHostMemoryPass;
   }) => number;
@@ -24260,6 +24262,7 @@ export function createSweepFixAdmissionController(input: {
   controllerId?: string;
   log?: (step: string, extra?: Record<string, unknown>) => void;
   reviewQueue?: readonly FixAdmissionWaiter[]; // W1-T9582: the planned reviews, each with when its PR began waiting.
+  readReviewQueue?: () => readonly FixAdmissionWaiter[];
   waitSinceMs?: (pr: OpenPrView) => number; // W1-T9582: when a claiming PR began waiting.
 }): {
   claim: NonNullable<SweepDeps["claimFixAdmission"]>;
@@ -24267,7 +24270,8 @@ export function createSweepFixAdmissionController(input: {
   overtaken: () => ReadonlySet<number>;
 } {
   let reservations = 0;
-  const queue = [...(input.reviewQueue ?? [])].sort((a, b) => a.sinceMs - b.sinceMs); // W1-T9582: stable, so ties keep pool order.
+  const byWait = (a: FixAdmissionWaiter, b: FixAdmissionWaiter) => a.sinceMs - b.sinceMs;
+  let queue = [...(input.reviewQueue ?? [])].sort(byWait); // W1-T9582: stable, so ties keep pool order.
   const overtaken = new Set<number>();
   const kept = (): FixAdmissionWaiter[] => queue.filter((review) => !overtaken.has(review.prNumber));
   let ahead: FixAdmissionWaiter[] | undefined; // W1-T9582: the reviews charged ahead of the claim being judged.
@@ -24505,9 +24509,11 @@ export function createSweepFixAdmissionController(input: {
       else overtaken.add(review.prNumber);
     }
   };
-  const refresh = (handing?: HeldReservation) => {
+  const refresh = (handing?: HeldReservation, waitingSince?: number) => {
     activeWorkers = Math.max(0, Math.trunc(input.readActiveWorkers?.() ?? input.activeWorkers));
     reviewReservations = Math.max(0, Math.trunc(input.readReviewReservations?.() ?? input.reviewReservations));
+    if (input.readReviewQueue) queue = [...input.readReviewQueue()].sort(byWait);
+    if (waitingSince !== undefined) ahead = kept().filter((review) => review.sinceMs <= waitingSince);
     pressure = input.readPressure?.();
     const readable = pressure !== undefined && pressure.reason === undefined;
     flowFixShare = readFixShare();
@@ -24581,13 +24587,12 @@ export function createSweepFixAdmissionController(input: {
     snapshot,
     overtaken: () => overtaken,
     claim: (pr) => {
-      const since = input.reviewQueue && input.waitSinceMs ? input.waitSinceMs(pr) : undefined;
-      ahead = since === undefined ? undefined : kept().filter((review) => review.sinceMs <= since);
+      const since = input.reviewQueue || input.readReviewQueue ? input.waitSinceMs?.(pr) : undefined;
       const order = (): Record<string, unknown> | undefined => since === undefined ? undefined : {
         pr_number: pr.prNumber, blocker_since: clockFromMillisFn(() => since).iso(),
         ordered_ahead: ahead!.map((review) => review.prNumber), overtaken_reviews: [...overtaken],
       };
-      refresh();
+      refresh(undefined, since);
       if (available <= 0) {
         fixesRefused++;
         const shareExhausted = flowRoom() === 0;
@@ -25050,15 +25055,22 @@ function effectiveReviewWidth(
   activeWorkers?: number,
   memoryPass: SharedHostMemoryPass | undefined = deps.sharedMemoryPass,
   flowReviewShare?: number,
+  observeOrdinaryWidth?: (width: number) => void,
 ): number {
   const min = Math.max(1, Math.trunc(policy.reviewLaneMin));
   const max = Math.max(min, Math.trunc(policy.reviewLaneMax));
   const base = Math.min(max, Math.max(min, Math.trunc(policy.reviewLanes)));
-  if (!deps.selectAdaptiveReviewWidth) return flowReviewShare ?? base;
+  if (!deps.selectAdaptiveReviewWidth) {
+    observeOrdinaryWidth?.(base);
+    return flowReviewShare ?? base;
+  }
   try {
     const selected = deps.selectAdaptiveReviewWidth({
       queueDepth, nowMs, ledgerLines, activeWorkers, ...(flowReviewShare === undefined ? {} : { flowReviewShare }),
       ...(memoryPass === undefined ? {} : { memoryPass }),
+      ...(observeOrdinaryWidth === undefined ? {} : {
+        observeOrdinaryWidth: (width: number) => observeOrdinaryWidth(Math.min(max, Math.max(min, Math.trunc(width)))),
+      }),
     });
     if (!Number.isFinite(selected)) throw new Error(`non-finite width ${JSON.stringify(selected)}`);
     return Math.min(flowReviewShare ?? max, Math.max(flowReviewShare === undefined ? min : 0, Math.trunc(selected)));
@@ -26446,9 +26458,11 @@ async function runSweepPinned(
   const fullReviewQueueDepth = fullReviewCandidates?.length;
   if (fullReviewQueueDepth !== undefined) noteIdleReviewDemand(fullReviewQueueDepth, openPrs.length, now);
   const flowShares = deps.repairAdmissionSurface === "light" ? undefined : readSweepFlowShares(deps, policy);
+  let ordinaryReviewWidth: number | undefined;
   const measurePassReviewWidth = (queueDepth: number | undefined, at: number, share?: number) => queueDepth === undefined
     ? undefined
-    : effectiveReviewWidth(deps, policy, queueDepth, at, ledgerLines, fullRepairActiveWorkers, memoryPass, share);
+    : effectiveReviewWidth(deps, policy, queueDepth, at, ledgerLines, fullRepairActiveWorkers, memoryPass, share,
+      width => { ordinaryReviewWidth ??= width; });
   const fullReviewLanes = measurePassReviewWidth(fullReviewQueueDepth, now, flowShares?.review);
   let measuredFullWidth = fullReviewLanes;
   let measuredFlow = flowShares;
@@ -26457,7 +26471,10 @@ async function runSweepPinned(
     const current = deps.repairAdmissionSurface === "light" ? undefined : readSweepFlowShares(deps, policy, at);
     const changed = current?.review !== measuredFlow?.review || current?.expiresAt !== measuredFlow?.expiresAt;
     if (changed || (measuredFullWidth === undefined && fallbackQueueDepth !== undefined)) {
-      measuredFullWidth = measurePassReviewWidth(fullReviewQueueDepth ?? fallbackQueueDepth, changed ? at : now, current?.review);
+      // The ordinary selector takes one sample per pass. Reusing that result avoids shedding another
+      // lane merely because the plan expired between selection and the repair claim.
+      measuredFullWidth = current === undefined && ordinaryReviewWidth !== undefined ? ordinaryReviewWidth
+        : measurePassReviewWidth(fullReviewQueueDepth ?? fallbackQueueDepth, changed ? at : now, current?.review);
       measuredFlow = current;
     }
     return { width: measuredFullWidth, current };
@@ -26474,12 +26491,20 @@ async function runSweepPinned(
   };
   const fullNeedsPerson = needsPersonPredicate(ledgerLines);
   const fullQueuedAt = reviewInputQueuedAt(ledgerLines, now);
-  const fullExpediteFits = withinReviewExpediteShare(reviewIsExpedited,
-    reviewExpediteShare(fullReviewLanes ?? 0) - expeditedReviewsInFlight());
-  const fullReviewQueue = orderPendingReviewsNeedsPersonLast((fullReviewCandidates ?? []).map((candidate) => ({ pr: candidate })), fullNeedsPerson,
-    fullQueuedAt, reviewIsExpedited)
-    .filter(({ pr }) => fullExpediteFits(pr))
-    .slice(0, plannedFullReviews()).map(({ pr }) => ({ prNumber: pr.prNumber, sinceMs: waitSinceMs(pr, true) }));
+  const orderedFullReviews = orderPendingReviewsNeedsPersonLast((fullReviewCandidates ?? []).map((candidate) => ({ pr: candidate })),
+    fullNeedsPerson, fullQueuedAt, reviewIsExpedited);
+  const reviewsAtWidth = (width: number) => {
+    const fits = withinReviewExpediteShare(reviewIsExpedited, reviewExpediteShare(width) - expeditedReviewsInFlight());
+    return orderedFullReviews.filter(({ pr }) => fits(pr)).slice(0, plannedFullReviews(width))
+      .map(({ pr }) => ({ prNumber: pr.prNumber, sinceMs: waitSinceMs(pr, true) }));
+  };
+  let queueWidth = fullReviewLanes ?? 0;
+  let fullReviewQueue = reviewsAtWidth(queueWidth);
+  const refreshFullReviewQueue = (width: number) => {
+    if (width === queueWidth) return;
+    queueWidth = width;
+    fullReviewQueue = reviewsAtWidth(width);
+  };
   const fullRepairAdmission =
     fullRepairActiveWorkers === undefined || fullReviewQueueDepth === undefined || fullReviewLanes === undefined
       ? undefined
@@ -26493,11 +26518,13 @@ async function runSweepPinned(
           activeWorkers: fullRepairActiveWorkers,
           reviewReservations: plannedFullReviews(),
           readReviewReservations: () => {
-            const planned = fullReviews.pulling ? plannedFullReviews(readPassReviewWidth().width) : 0;
+            const width = readPassReviewWidth().width ?? 0;
+            refreshFullReviewQueue(width);
+            const planned = fullReviews.pulling ? plannedFullReviews(width) : 0;
             return Math.max(planned, fullReviews.started) - fullReviews.settled;
           },
           log,
-          reviewQueue: fullReviewQueue,
+          readReviewQueue: () => fullReviewQueue,
           waitSinceMs: (pr) => waitSinceMs(pr, false),
         });
   const fullRepairReading = fullRepairAdmission?.snapshot();
@@ -26514,17 +26541,27 @@ async function runSweepPinned(
   // W1-T13991: the per-PR admission lock each held charge carries, handed to a hosted child in place.
   const fixAdmissionLocks = new Map<string, { lock: FixAdmissionLock; releaseCharge?: () => void; handOffCharge?: () => void; flowSlot?: SweepFlowWorkerClaim }>();
   const fixCapacityKey = (pr: OpenPrView) => `${pr.prNumber}@${pr.headSha}`;
-  const capacityClaim = deps.claimFixAdmission ?? countedYieldingFixClaim("full", fullRepairAdmission?.claim, ledgerLines, now, log, fullReviewCandidates ?? [], fullReviewQueue);
+  const buildCapacityClaim = () => deps.claimFixAdmission ?? countedYieldingFixClaim("full", fullRepairAdmission?.claim, ledgerLines, now, log,
+    fullReviewCandidates ?? [], fullReviewQueue);
+  let capacityClaim = buildCapacityClaim();
+  let precedenceQueue = fullReviewQueue;
   const claimFixAdmission = capacityClaim ? (pr: OpenPrView) => {
     try {
       // W1-T13991: a head moved under a round that no longer holds the branch replaces that round's spent charge.
       const roundHoldsBranch = deps.fixRoundHoldsBranch === undefined ? undefined
         : () => deps.fixRoundHoldsBranch!(pr, readLedger(deps.ledgerPath));
+      if (fullRepairAdmission) {
+        refreshFullReviewQueue(readPassReviewWidth().width ?? 0);
+        if (precedenceQueue !== fullReviewQueue) {
+          capacityClaim = buildCapacityClaim();
+          precedenceQueue = fullReviewQueue;
+        }
+      }
       const limit = readSweepFlowShares(deps, policy)?.fix;
       const flow = limit === undefined ? undefined : {
         limit, ...sweepFlowIdentity(deps), readCapacity: () => readSweepFlowShares(deps, policy, undefined, true),
       };
-      const claim = claimFixAdmissionForPr(deps.fixAdmissionLockDir, pr, capacityClaim, undefined, roundHoldsBranch, flow);
+      const claim = claimFixAdmissionForPr(deps.fixAdmissionLockDir, pr, capacityClaim!, undefined, roundHoldsBranch, flow);
       if (claim.admitted && claim.release) fixCapacityReleases.set(fixCapacityKey(pr), claim.release);
       if (claim.admitted && claim.lock) {
         fixAdmissionLocks.set(fixCapacityKey(pr), { lock: claim.lock, releaseCharge: claim.releaseCharge,

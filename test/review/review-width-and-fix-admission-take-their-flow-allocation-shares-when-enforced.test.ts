@@ -85,6 +85,10 @@ function fixture(t: TestContext) {
       selectAdaptiveReviewWidth: input => selectRuntimeReviewWidth({
         ...input, activeWorkers: input.activeWorkers ?? 1, root, policy: policy.reviewCapacity,
         baseWidth: policy.reviewLanes, minWidth: policy.reviewLaneMin, maxWidth: policy.reviewLaneMax, log: () => {},
+        observeReviewPhases: (_provider, _width, ordinaryWidth) => {
+          input.observeOrdinaryWidth?.(ordinaryWidth);
+          return { cpuPhaseInFlight: 0, judgePhaseInFlight: 0, providerBound: 0 };
+        },
         cpuWeightShare: 1, readHostObservation: () => ({
           cpuPsiSomeAvg10Pct: 95, cpuPsiFullAvg10Pct: 95, memoryPsiSomeAvg10Pct: 0, memAvailableMib: 100_000,
         }),
@@ -472,6 +476,29 @@ test("a full sweep recharges its planned reviews at ordinary width before admitt
   const legacy = await sweep(at, "core", "full", board, opts);
   assert.equal(legacy.review, 2);
   assert.ok(repairActed());
+});
+
+test("a full sweep charges older reviews when a zero-slot plan expires before a repair claim", async t => {
+  const { mode, publish, sweep, dispositions } = fixture(t);
+  const at = NOW + MINUTE;
+  mode("enforce");
+  publish(NOW);
+  await sweep(NOW, "core", "full", [pr(100)]);
+  publish(at);
+  const red: OpenPrView = {
+    ...pr(21507), lastActivityAt: iso(at), taskId: "W1-T21507", checksState: "red", reviewState: "pending",
+    redRequiredChecks: ["ci"], ciFailures: [{ name: "ci", logTail: "assertion failed at this head" }],
+  };
+  const board = [...Array.from({ length: 6 }, (_, i) => pr(21501 + i)), red];
+  const opts = { timeAfterPlan: NOW + 3 * MINUTE + 1, headroomMib: 3000 };
+  const held = () => dispositions().find(row => row.pr_number === red.prNumber)?.stand_down_reason;
+  const expired = await sweep(at, "missing", "full", board, opts);
+  assert.equal(expired.review, 0, "the pass started with no review slots");
+  assert.match(String(held()), /charged 2048 MiB for 2 reviews/);
+  mode("shadow");
+  assert.equal((await sweep(at, "missing", "full", board, opts)).review, 2);
+  assert.equal(dispositions().some(row => row.pr_number === red.prNumber && row.acted === true), false);
+  assert.match(String(held()), /charged 2048 MiB for 2 reviews/);
 });
 
 test("a peer's running workers above its plan reduce the room left on the host", async t => {
