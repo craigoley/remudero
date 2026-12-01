@@ -237,7 +237,7 @@ function* removedDiffCriteria(diff: string | undefined, readFile: DiffAnchorFile
 }
 
 /** Prefer reported suites, then restored lines, surviving changed suites and proof of removal. */
-export function* revertProofGroups(
+function* revertProofGroups(
   request: { offendingSha: string },
   evidence: MainRepairRevertEvidence,
 ): Generator<RevertProofGroup, void> {
@@ -272,24 +272,26 @@ export function* revertProofGroups(
   }
 }
 
-export function mainRepairRevertCriteria(
+/** Candidate criteria for a body preview, before a proof runner has compared the two trees. */
+export function draftMainRepairRevertCriteria(
   request: { offendingSha: string },
   evidence: MainRepairRevertEvidence = {},
 ): AcceptanceCriterion[] {
   return revertProofGroups(request, evidence).next().value?.criteria ?? [];
 }
 
-/** Grade each proof once. When a reported suite is stale, keep its surviving peers and look for a replacement anchor. */
-export async function selectRevertProofs(
-  groups: Iterable<RevertProofGroup>,
-  grade?: BaseProofGrader,
+/** Choose the criteria for publication. When a reported suite is stale, keep its peers and try a replacement anchor. */
+export async function mainRepairRevertCriteria(
+  request: { offendingSha: string },
+  evidence: MainRepairRevertEvidence,
+  grade: BaseProofGrader | undefined,
 ): Promise<{ criteria: AcceptanceCriterion[]; stale: string[] }> {
   const seen = new Set<string>();
   const stale: string[] = [];
   let reportedCandidates: AcceptanceCriterion[] = [];
   let reportedSurvivors: AcceptanceCriterion[] = [];
   let provisional: AcceptanceCriterion[] | undefined;
-  for (const group of groups) {
+  for (const group of revertProofGroups(request, evidence)) {
     if (reportedSurvivors.length > 0 && reportedSurvivors.length === reportedCandidates.length && group.kind !== "diff-anchor") break;
     const candidates: Array<{ criterion: AcceptanceCriterion; headFailed: boolean }> = [];
     let discriminates = false;

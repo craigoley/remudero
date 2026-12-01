@@ -1877,7 +1877,7 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget): Whiteliste
   const roots = suiteRootsFor(target);
   if (!roots) return null; // W1-T3525: target repo carries no registry entry at all — refuse, never inherit
   if (suiteExactReFor(roots).test(trimmed)) {
-    if (trimmed.includes("..")) return null; // no path traversal out of the checkout — every root
+    if (trimmed.split("/").includes("..")) return null; // no path traversal out of the checkout — every root
     const suite = suiteRootFor(trimmed, roots);
     if (!suite) return null; // unreachable while the regex and roots agree; fail closed if not
     if (suite.runner === "vitest") {
@@ -2095,7 +2095,7 @@ export function parseWhitelistedProof(proof: string, target?: SuiteRegistryTarge
   const testMatch = proof.match(TEST_PATH_RE);
   if (testMatch) {
     const path = testMatch[0];
-    if (path.includes("..")) return null; // no path traversal out of the checkout
+    if (path.split("/").includes("..")) return null; // no path traversal out of the checkout
     return {
       kind: "test",
       command: "node",

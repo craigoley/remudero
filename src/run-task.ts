@@ -1869,7 +1869,7 @@ import { prBodyDigest } from "./lib/sweep.js";
 import { diagnoseBodyDefects, rewriteCriterionProofs } from "./lib/body-repair.js";
 import { criterionFieldTampered, filingSelfCreditCheck, missingReviewReuseFact, priorPostedReviewRow, proofChildEnv, proofSandboxArgv, proofSandboxStatus, ProofSandboxUnavailableError } from "./lib/review.js";
 import { inertAcceptanceProofs, PR_BODY_ACCEPTANCE_GRAMMAR } from "./lib/proof-grammar.js";
-import { type BaseProofGrader, diffAnchor, mainRepairAcceptanceFor, mainRepairRevertCriteria as collectRevertCriteria, type MainRepairRevertEvidence, revertProofGroups, selectRevertProofs, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
+import { type BaseProofGrader, diffAnchor, draftMainRepairRevertCriteria, mainRepairAcceptanceFor, mainRepairRevertCriteria, type MainRepairRevertEvidence, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
 import { readRevertProofText, readRevertTreeChecks } from "./lib/file-state-proof.js";
 import { checkProofBaseGrader } from "./lib/repair-proof-grader.js";
 export { diffAnchor };
@@ -42701,11 +42701,11 @@ async function openCheckedRepairPr(
   }
 }
 
-export const mainRepairRevertCriteria = collectRevertCriteria;
+export { mainRepairRevertCriteria };
 
 /** The revert PR body: the failing check, the fix PR, and why that fix was not enough. */
 export function mainRepairRevertBody(request: MainRepairRevertRequest, evidence: MainRepairRevertEvidence = {}): string {
-  return renderMainRepairRevertBody(request, mainRepairRevertCriteria(request, evidence));
+  return renderMainRepairRevertBody(request, draftMainRepairRevertCriteria(request, evidence));
 }
 
 function renderMainRepairRevertBody(request: MainRepairRevertRequest, criteria: AcceptanceCriterion[]): string {
@@ -42780,7 +42780,7 @@ export async function openMainRepairRevertPr(
     const trackedTexts = new Map<string, string | undefined>();
     for (const path of changedPaths) trackedTexts.set(path, await readRevertProofText(worktreePath, path));
     const evidence = { testFiles, revertDiff, readFile: (path: string) => trackedTexts.get(path), treeChecks };
-    const { criteria, stale } = await selectRevertProofs(revertProofGroups(request, evidence), grade);
+    const { criteria, stale } = await mainRepairRevertCriteria(request, evidence, grade);
     const staleProofEvidence = stale.length > 0 ? { stale_proofs: stale } : {};
     if (criteria.length === 0 && grade !== undefined) {
       const reason = "no-discriminating-proof";

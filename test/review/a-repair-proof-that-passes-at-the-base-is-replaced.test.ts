@@ -12,7 +12,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { type BaseProofGrade, mainRepairAcceptanceFor, mainRepairRevertCriteria, revertProofGroups, selectRevertProofs, withoutStaleRepairProofs } from "#src/lib/main-repair-acceptance.js";
+import { type BaseProofGrade, mainRepairAcceptanceFor, mainRepairRevertCriteria, withoutStaleRepairProofs } from "#src/lib/main-repair-acceptance.js";
 import { CHECK_PROOF_EXIT } from "#src/lib/check-proof.js";
 import { checkProofBaseGrader, gradeFromCheckProofExit, runCheckProofChild } from "#src/lib/repair-proof-grader.js";
 import { execWhitelistedProofAsync, judgeCriterion, memoizeAsyncProofExecutor, parseAcceptanceBlock, parseWhitelistedProof } from "#src/lib/review.js";
@@ -200,9 +200,9 @@ test("W1-T13351: a check-proof child killed at its loop-time budget grades unkno
   assert.equal(await runCheckProofChild(["-e", "0"], { cwd: process.cwd(), timeoutMs: 10_000 }), 0);
 });
 
-test("W1-T15040 criterion 1: an add-only merge yields a surviving test proof that fails at base and passes after revert", (t) => {
+test("W1-T15040 criterion 1: an add-only merge yields a surviving test proof that fails at base and passes after revert", async (t) => {
   const repo = gitRepo({ scope: t });
-  const path = "test/fixture.test.mjs";
+  const path = "test/api..v2.test.mjs";
   const pass = 'import { test } from "node:test";\ntest("passing test", () => {});\n';
   mkdirSync(join(repo.dir, "test"));
   writeFileSync(join(repo.dir, path), pass);
@@ -214,15 +214,17 @@ test("W1-T15040 criterion 1: an add-only merge yields a surviving test proof tha
   const atBase = repo.addWorktree(join(repo.dir, "proof-base"), "proof-base", base);
   repo.git("revert", "--no-edit", base);
   const revertDiff = repo.git("diff", "-U0", base, "HEAD");
-  const [criterion] = mainRepairRevertCriteria({ offendingSha: base }, { revertDiff });
-  assert.equal(criterion?.proof, `unit test: ${path}`);
-  const parsed = parseWhitelistedProof(criterion.proof!);
-  assert.equal(parsed?.kind, "test");
-  const run = (cwd: string) => execFileSync(process.execPath, ["--test", "--test-reporter=tap", parsed.args.at(-1)!], {
-    cwd, encoding: "utf8", stdio: "pipe", env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+  const { criteria } = await mainRepairRevertCriteria({ offendingSha: base }, { revertDiff }, async (text) => {
+    const parsed = parseWhitelistedProof(text);
+    assert.equal(parsed?.kind, "test");
+    const run = (cwd: string) => execFileSync(process.execPath, ["--test", "--test-reporter=tap", parsed.args.at(-1)!], {
+      cwd, encoding: "utf8", stdio: "pipe", env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+    });
+    assert.throws(() => run(atBase.dir), { status: 1, stdout: /not ok \d+ - regression/ });
+    assert.match(run(repo.dir), /ok \d+ - passing test/);
+    return "discriminates";
   });
-  assert.throws(() => run(atBase.dir), { status: 1, stdout: /not ok \d+ - regression/ });
-  assert.match(run(repo.dir), /ok \d+ - passing test/);
+  assert.deepEqual(criteria.map(({ proof }) => proof), [`unit test: ${path}`]);
 });
 
 test("W1-T15040 criterion 1: reverting a blank line yields a count that fails at base and passes at head", async (t) => {
@@ -239,12 +241,14 @@ test("W1-T15040 criterion 1: reverting a blank line yields a count that fails at
   repo.git("revert", "--no-edit", base);
   const revertDiff = repo.git("diff", "-U0", base, "HEAD");
   const text = await readRevertProofText(repo.dir, path);
-  const [criterion] = mainRepairRevertCriteria({ offendingSha: base }, { revertDiff, readFile: () => text });
-  assert.equal(criterion?.proof, `file state: line-count 0 b in ${path}`);
-  const proof = parseWhitelistedProof(criterion.proof!);
-  assert.ok(proof?.fileState);
-  assert.equal(await execWhitelistedProofAsync(proof, atBase.dir), "fail");
-  assert.equal(await execWhitelistedProofAsync(proof, repo.dir), "pass");
+  const { criteria } = await mainRepairRevertCriteria({ offendingSha: base }, { revertDiff, readFile: () => text }, async (proofText) => {
+    const proof = parseWhitelistedProof(proofText);
+    assert.ok(proof?.fileState);
+    assert.equal(await execWhitelistedProofAsync(proof, atBase.dir), "fail");
+    assert.equal(await execWhitelistedProofAsync(proof, repo.dir), "pass");
+    return "discriminates";
+  });
+  assert.deepEqual(criteria.map(({ proof }) => proof), [`file state: line-count 0 b in ${path}`]);
   assert.equal(fileLineCount("", ""), 0);
   assert.equal(fileLineCount("\n", ""), 1);
 });
@@ -267,7 +271,7 @@ test("W1-T15040 criterion 1: a failing inferred suite cannot displace a working 
   const text = await readRevertProofText(repo.dir, script);
   const grade = checkProofBaseGrader(REPO_ROOT, base, (argv, options) => runCheckProofChild(argv, { ...options, cwd: repo.dir }));
   const observed = new Map<string, BaseProofGrade>();
-  const verdict = await selectRevertProofs(revertProofGroups({ offendingSha: base }, { revertDiff, readFile: (path) => path === script ? text : undefined }), async (proof) => {
+  const verdict = await mainRepairRevertCriteria({ offendingSha: base }, { revertDiff, readFile: (path) => path === script ? text : undefined }, async (proof) => {
     const result = await grade(proof);
     observed.set(proof, result);
     return result;
@@ -293,15 +297,14 @@ test("W1-T15040 criterion 2: stale proof candidates with no fallback anchor leav
   const revertDiff = ["diff --git a/README.md b/README.md", "--- a/README.md", "+++ b/README.md", "@@ -1 +0,0 @@", "-an add-only merge"].join("\n");
   const request = { offendingSha: "abc123" };
   const testFiles = [SUITE, CONTAINMENT];
-  const initial = mainRepairRevertCriteria(request, { testFiles, revertDiff });
-  const groups = () => revertProofGroups(request, { testFiles, revertDiff });
+  const evidence = { testFiles, revertDiff };
+  const { criteria: initial } = await mainRepairRevertCriteria(request, evidence, undefined);
   const staleProofs = [`unit test: ${SUITE}`, `unit test: ${CONTAINMENT}`];
-  assert.deepEqual(await selectRevertProofs(groups(), async () => "stale"), { criteria: [], stale: staleProofs });
-  assert.deepEqual(await selectRevertProofs(groups(), grades({ [staleProofs[0]!]: "stale" })), {
+  assert.deepEqual(await mainRepairRevertCriteria(request, evidence, async () => "stale"), { criteria: [], stale: staleProofs });
+  assert.deepEqual(await mainRepairRevertCriteria(request, evidence, grades({ [staleProofs[0]!]: "stale" })), {
     criteria: [initial[1]], stale: staleProofs.slice(0, 1),
   });
-  assert.deepEqual(await selectRevertProofs(groups(), async () => "unknown"), { criteria: initial, stale: [] });
-  assert.deepEqual(await selectRevertProofs(groups()), { criteria: initial, stale: [] });
+  assert.deepEqual(await mainRepairRevertCriteria(request, evidence, async () => "unknown"), { criteria: initial, stale: [] });
 });
 
 test("W1-T15040 criterion 2: a stale reported suite keeps its surviving peer and gains a replacement anchor", async () => {
@@ -312,7 +315,7 @@ test("W1-T15040 criterion 2: a stale reported suite keeps its surviving peer and
   const liveSuite = `unit test: ${CONTAINMENT}`;
   const staleAnchor = `grep: ${staleLine} in src/helper.ts`;
   const liveAnchor = `grep: ${CODE} in src/helper.ts`;
-  const verdict = await selectRevertProofs(revertProofGroups(request, evidence), grades({
+  const verdict = await mainRepairRevertCriteria(request, evidence, grades({
     [staleSuite]: "stale", [liveSuite]: "discriminates", [staleAnchor]: "stale", [liveAnchor]: "discriminates",
   }));
   assert.deepEqual(verdict.criteria.map(({ proof }) => proof), [liveSuite, liveAnchor]);
@@ -324,11 +327,26 @@ test("W1-T15040 criterion 2: a discriminating reported suite keeps its still-fai
   const evidence = { testFiles: [SUITE, CONTAINMENT] };
   const failed = `unit test: ${SUITE}`;
   const live = `unit test: ${CONTAINMENT}`;
-  const mixed = await selectRevertProofs(revertProofGroups(request, evidence), grades({ [failed]: "head-failed", [live]: "discriminates" }));
+  const mixed = await mainRepairRevertCriteria(request, evidence, grades({ [failed]: "head-failed", [live]: "discriminates" }));
   assert.deepEqual(mixed.criteria.map(({ proof }) => proof), [failed, live]);
   assert.deepEqual(mixed.stale, []);
-  const allFailed = await selectRevertProofs(revertProofGroups(request, evidence), async () => "head-failed");
+  const allFailed = await mainRepairRevertCriteria(request, evidence, async () => "head-failed");
   assert.deepEqual(allFailed, { criteria: [], stale: [] });
+});
+
+test("W1-T15040 criterion 2: a reported filename with adjacent dots stays a literal suite path", async () => {
+  const suite = "test/api..v2.test.ts";
+  const suiteProof = `unit test: ${suite}`;
+  const attempted: string[] = [];
+  const { criteria } = await mainRepairRevertCriteria({ offendingSha: "abc123" }, { testFiles: [suite, SUITE] }, async (proof) => {
+    attempted.push(proof);
+    return "discriminates";
+  });
+  assert.deepEqual(attempted, [suiteProof, `unit test: ${SUITE}`]);
+  assert.deepEqual(criteria.map(({ proof }) => proof), attempted);
+  assert.equal(parseWhitelistedProof(suiteProof)?.args.at(-1), suite);
+  assert.equal(parseWhitelistedProof(`run \`${suite}\``)?.args.at(-1), suite);
+  assert.equal(parseWhitelistedProof("unit test: test/../api.test.ts"), null);
 });
 
 test("W1-T15040 criterion 2: a discriminating restored-line anchor keeps even a sole failed reported suite", async () => {
@@ -339,11 +357,11 @@ test("W1-T15040 criterion 2: a discriminating restored-line anchor keeps even a 
   const failed = `unit test: ${SUITE}`;
   const uncertain = `grep: ${uncertainLine.replace(".", "\\.")} in ${path}`;
   const anchor = `grep: ${CODE} in ${path}`;
-  const verdict = await selectRevertProofs(revertProofGroups(request, evidence), grades({
+  const verdict = await mainRepairRevertCriteria(request, evidence, grades({
     [failed]: "head-failed", [uncertain]: "unknown", [anchor]: "discriminates",
   }));
   assert.deepEqual(verdict.criteria.map(({ proof }) => proof), [failed, anchor]);
   assert.deepEqual(verdict.stale, []);
-  const onlyUnknown = await selectRevertProofs(revertProofGroups(request, evidence), grades({ [failed]: "head-failed" }));
+  const onlyUnknown = await mainRepairRevertCriteria(request, evidence, grades({ [failed]: "head-failed" }));
   assert.deepEqual(onlyUnknown.criteria.map(({ proof }) => proof), [uncertain]);
 });
