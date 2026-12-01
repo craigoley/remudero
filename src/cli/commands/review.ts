@@ -2451,8 +2451,9 @@ export async function runReview(host: ReviewCommandHost, args: {
 
   // W1-T10269: the shadow's would-be terminal. It reached publication and publishes nothing.
   if (args.shadow) {
+    // W1-T15448: each criterion's met value, so a live-and-shadow pair names the criteria the two reviews read differently.
     log(REVIEWER_SHADOW_VERDICT_STEP, { state: verdict.state, head_sha: headSha, pr_url: prUrl, reviewer_outcome: outcome,
-      review_decision_digest: decisionDigest });
+      review_decision_digest: decisionDigest, criteria: verdict.criteria.map((c) => ({ claim: c.claim, met: c.met })) });
     return { ...verdict, headSha, reviewerOutcome: outcome, verdictWithheld: "reviewer-health shadow: no publication",
       reviewDecisionDigest: decisionDigest, decisionDisposition, evaluatorProvenance };
   }

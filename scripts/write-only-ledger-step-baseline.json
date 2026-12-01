@@ -1483,6 +1483,8 @@
     "typecheck.worktree_beat_failed": "W1-T15169: a stderr diagnostic that a worktree typecheck lock could not be beaten because it was already released or taken over; the holder runs on, and nothing reads the line.",
     "sweep.full_tail": "2026-11-29: per-step timings of a full pass from runSweep to the inbox draft rung, for an operator's read of where the pass's end spends its time; no code decides on it.",
     "wipetest.child_priority_degraded": "The daemon writes this stderr diagnostic when lowering the wipe-test child priority fails. The child still starts, and no controller reads the warning.",
-    "inbox.drafts_prune_deferred": "2026-11-28: the receipt that the draft rung's orphan prune met a busy proposal registry lock and left the prune to the next pass; the rung goes on drafting, so nothing decides on the row."
+    "inbox.drafts_prune_deferred": "2026-11-28: the receipt that the draft rung's orphan prune met a busy proposal registry lock and left the prune to the next pass; the rung goes on drafting, so nothing decides on the row.",
+    "review.shadow_pair": "W1-T15448: the live-and-shadow pair record; only its own pairing reads it back (one shadow per head, and scoring), and no other controller decides on it until W1-T15449 reads the scores.",
+    "review.shadow_pair.scored": "W1-T15448: a decided pair's score; pairScores folds it into per-model rates, and no controller decides on it until W1-T15449 reads them."
   }
 }
