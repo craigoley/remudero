@@ -1968,3 +1968,44 @@ test("W1-T15455 criterion 2: the runtime width hands every decision's reason to 
   assert.equal(logged.length, 1, "while only the first of two identical decisions writes its row");
   assert.equal(reasons[0], logged[0]);
 });
+
+test("W1-T15455 criterion 2: in the full pass too, a head already under review does not hold a fix child", async (t) => {
+  // Review of 1f67be723: the full pass recorded its candidates less only its own queue, so at width 1 a green head that a
+  // light pass held a lane for, or that a hosted review child ran on, still counted as waiting and held the fix child.
+  const decides: Partial<sweep.SweepDeps> = { selectAdaptiveReviewWidth: ({ onWidthReason }) => { onWidthReason?.("host-worker-budget"); return 1; } };
+  const fullPass = async (underReview?: (f: ReturnType<typeof lightPass>, head: OpenPrView) => Promise<() => Promise<void>>) => {
+    endFixSpell();
+    const f = lightPass(t);
+    const [admitted, waits, red] = [greenHead(15468), greenHead(15469), redHead(15470)];
+    f.width("host-worker-budget");
+    f.waiting(admitted, T15455 - 900_000);
+    f.waiting(waits, T15455 - 600_000);
+    const settle = underReview ? await underReview(f, waits) : async () => {};
+    try {
+      endFixSpell();
+      await sweep.runSweep([admitted, waits, red], { ...f.deps, repairAdmissionSurface: "full", ...decides }, ONE_LANE);
+      return fixChildPrecedenceHold(red.prNumber, T15455, DEFAULT_POLL_INTERVAL_MS);
+    } finally {
+      await settle();
+      await sweep.drainInFlightReviews({ boundMs: 1_000 });
+      await sweep.drainDetachedSweepActions();
+    }
+  };
+  assert.match(await fullPass() ?? "", /#15469/, "positive control: with no review running, the second head waits and holds the child");
+  const lightLane = await fullPass(async (f, head) => {
+    let finish!: () => void;
+    const running = new Promise<void>((resolve) => { finish = resolve; });
+    const started: number[] = [];
+    await sweep.runSweepLightPass([head], { ...f.deps, postReview: async (pr) => { started.push(pr.prNumber); await running; } }, ONE_LANE);
+    assert.deepEqual(started, [head.prNumber], "the light pass holds the head's lane");
+    return async () => { finish(); };
+  });
+  assert.equal(lightLane, undefined, "THE CLAIM: a head a light pass holds a review lane for is not a waiting head in the full pass");
+  const hostedChild = await fullPass(async (_f, head) => {
+    const runId = "t15455-full-hosted-review";
+    sweep.registerChildWork({ runId, kind: "review", taskId: head.taskId!, prNumber: head.prNumber, headSha: head.headSha,
+      reviewKey: `${sweep.reviewOutcomeTaskIdFor(head)}@${head.headSha}` });
+    return async () => { sweep.settleChildWork(runId); };
+  });
+  assert.equal(hostedChild, undefined, "THE CLAIM: a head a hosted review child runs on is not a waiting head in the full pass");
+});

@@ -26161,7 +26161,10 @@ async function runSweepPinned(
   const fixAdmissionLocks = new Map<string, { lock: FixAdmissionLock; releaseCharge?: () => void; handOffCharge?: () => void }>();
   const fixCapacityKey = (pr: OpenPrView) => `${pr.prNumber}@${pr.headSha}`;
   const capacityClaim = deps.claimFixAdmission ?? countedYieldingFixClaim("full", fullRepairAdmission?.claim, ledgerLines, now, log, fullReviewCandidates ?? [], fullReviewQueue);
-  if (fullRepairAdmission !== undefined) recordChildAdmissionReading(now, ledgerLines, fullReviewCandidates ?? [], fullReviewQueue, fullPassWidth);
+  // W1-T15455: as in the light pass, a head a light pass holds a lane for or a hosted review child runs on is under review,
+  // not waiting, so it never holds a fix child.
+  if (fullRepairAdmission !== undefined) recordChildAdmissionReading(now, ledgerLines, (fullReviewCandidates ?? []).filter((pr) =>
+    !lightPassReservedHeads.has(lightPassHeadKey(pr)) && !childReviewRunsForHead(pr.prNumber, pr.headSha)), fullReviewQueue, fullPassWidth);
   const claimFixAdmission = capacityClaim ? (pr: OpenPrView) => {
     try {
       // W1-T13991: a head moved under a round that no longer holds the branch replaces that round's spent charge.
