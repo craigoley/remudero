@@ -2,6 +2,9 @@
 
 from contextlib import contextmanager
 import ctypes
+from datetime import datetime
+import fcntl
+import gzip
 import json
 import os
 from pathlib import Path
@@ -31,6 +34,8 @@ FAN_OPEN_PERM = 0x00010000
 FAN_Q_OVERFLOW = 0x00004000
 FANOTIFY_METADATA_VERSION = 3
 REQUEST_TIMEOUT = 1
+CLIENT_TIMEOUT = 10
+MESSAGE_LIMIT = 65536
 
 
 def checked_path(path):
@@ -41,6 +46,128 @@ def checked_path(path):
 
 def inode(stat):
     return stat.st_dev, stat.st_ino
+
+
+def write_json(path, data):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
+        try:
+            json.dump(data, tmp)
+            tmp.flush()
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def valid_weight(weight):
+    return type(weight) is int and 1 <= weight <= 10000
+
+
+def newest_lines(source):
+    cursor = source.seek(0, 2)
+    carry = b""
+    while cursor:
+        size = min(cursor, 64 * 1024)
+        cursor -= size
+        source.seek(cursor)
+        carry, *lines = (source.read(size) + carry).split(b"\n")
+        yield from reversed(lines)
+    yield carry
+
+EVENTS = (b'"flow.allocation"', b'"daemon.tick"', b'"daemon.cycle_phases"')
+ROTATION = re.compile(r"ledger[.]\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z[.]ndjson(?:[.]gz)?")
+
+def relevant(line):
+    return any(event in line for event in EVENTS)
+
+def recent_lines(ledger):
+    if not ledger:
+        return
+    try:
+        with open(ledger, "rb") as source:
+            yield from filter(relevant, newest_lines(source))
+    except FileNotFoundError:
+        pass
+    # Rotation publishes the archive before replacing the live file. Discover archives after
+    # reading live so a concurrent rotation cannot move a decision past both reads.
+    directory = os.path.dirname(ledger)
+    names = sorted((name for name in os.listdir(directory) if ROTATION.fullmatch(name)), reverse=True)
+    for name in names:
+        path = os.path.join(directory, name)
+        if name.endswith(".gz"):
+            # Gzip rotations cannot seek backwards. Keep only the records the tuner reads.
+            with gzip.open(path, "rb") as source:
+                yield from reversed(list(filter(relevant, source)))
+        else:
+            with open(path, "rb") as source:
+                yield from filter(relevant, newest_lines(source))
+
+def enforced_lanes(ledger):
+    allocation = None
+    cycle_ms = 0
+    for line in recent_lines(ledger):
+        row = json.loads(line)
+        if not isinstance(row, dict):
+            continue
+        if allocation is None and row.get("step") == "flow.allocation":
+            if row.get("mode") != "enforce" or not row.get("run_id"):
+                return {}
+            allocation = row
+        elif allocation is None and row.get("step") == "daemon.cycle_phases":
+            observed = row.get("total_ms")
+            if type(observed) is int and observed > 0:
+                cycle_ms = observed
+        elif allocation and row.get("step") == "daemon.tick" and row.get("run_id") == allocation["run_id"]:
+            at = datetime.fromisoformat(allocation["ts"].replace("Z", "+00:00"))
+            interval = row.get("poll_interval_ms")
+            age_ms = (time.time() - at.timestamp()) * 1000
+            freshness_ms = max(2 * interval, 2 * cycle_ms) if type(interval) is int and interval > 0 else 0
+            if freshness_ms <= 0 or not 0 <= age_ms <= freshness_ms:
+                return {}
+            lanes = {}
+            for entry in allocation["instances"]:
+                name = entry["instance"]
+                counts = [entry["shares"][kind] for kind in ("build", "review", "fix")]
+                if not isinstance(name, str) or not name or name in lanes or any(type(n) is not int or n < 0 for n in counts):
+                    return {}
+                lanes[name] = sum(counts)
+            return lanes
+    return {}
+
+
+def read_lanes(ledger):
+    try:
+        return enforced_lanes(ledger)
+    except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return {}  # Missing or malformed decisions release tuner-owned weights.
+
+
+def apportion(baselines, instances, lanes):
+    if not lanes:
+        return baselines
+    remaining = sum(baselines)
+    units = [max(1, lanes.get(name, 0)) for name in instances]
+    weights = [0] * len(units)
+    pending = list(range(len(units)))
+    while pending:
+        total_units = sum(units[i] for i in pending)
+        # Respect kernel bounds while redistributing whatever a capped or floored scope leaves.
+        caps = [i for i in pending if remaining * units[i] > 10000 * total_units]
+        floors = [i for i in pending if remaining * units[i] < total_units]
+        if caps or floors:
+            pinned, weight = (caps, 10000) if caps else (floors, 1)
+            for i in pinned:
+                weights[i] = weight
+                remaining -= weight
+                pending.remove(i)
+            continue
+        remainders = {}
+        for i in pending:
+            weights[i], remainders[i] = divmod(remaining * units[i], total_units)
+        extra = remaining - sum(weights[i] for i in pending)
+        for i in sorted(pending, key=lambda i: (-remainders[i], instances[i]))[:extra]:
+            weights[i] += 1
+        break
+    return weights
 
 
 def process_start(pid):
@@ -106,13 +233,7 @@ class Observer:
             "pending_write": self.pending_write,
             "watches": [[str(path), *key, self.revisions[key]] for path, key in self.watches.items()],
         }
-        with tempfile.NamedTemporaryFile(mode="w", dir=self.state_path.parent, delete=False) as tmp:
-            try:
-                json.dump(data, tmp)
-                tmp.flush()
-                os.replace(tmp.name, self.state_path)
-            finally:
-                Path(tmp.name).unlink(missing_ok=True)
+        write_json(self.state_path, data)
 
     def invalidate(self):
         self.pending_write = None
@@ -246,6 +367,65 @@ class Observer:
                     self.persist()
 
 
+    def reconcile(self, ownership, fleet, ledger):
+        # All watchdogs use this process and the same ownership file. A fleet update
+        # runs to completion before another watchdog can take a new ownership sample.
+        paths = [path for path, _ in fleet]
+        if len(set(paths)) != len(paths) or not paths:
+            raise ValueError("invalid CPU fleet")
+        if not isinstance(ledger, str) or any(not isinstance(name, str) for _, name in fleet):
+            raise ValueError("invalid CPU fleet allocation source")
+        lanes = read_lanes(ledger)
+        try:
+            saved = json.loads(ownership.read_text())
+        except FileNotFoundError:
+            saved = {}
+        if not isinstance(saved, dict) or not all(
+            isinstance(record, list) and 3 <= len(record) <= 4 and isinstance(record[0], str)
+            and all(map(valid_weight, record[1:])) for record in saved.values()
+        ):
+            raise ValueError("invalid saved CPU ownership")
+
+        revisions = [self.observe(path) for path in paths]
+        live = [int(path.read_text()) for path in paths]
+        if not all(map(valid_weight, live)):
+            raise ValueError("invalid live CPU weights")
+        baselines = list(live)
+        for i, path in enumerate(paths):
+            record = saved.get(str(path))
+            if record and revisions[i] == record[0] and live[i] in record[2:]:
+                baselines[i] = record[1]
+        targets = apportion(baselines, [name for _, name in fleet], lanes)
+
+        pending = {}
+        committed = {}
+        for path, revision, baseline, weight, target in zip(paths, revisions, baselines, live, targets):
+            if target != baseline:
+                committed[str(path)] = [revision, baseline, target]
+            if target != baseline or weight != baseline:
+                pending[str(path)] = [revision, baseline, *dict.fromkeys((target, weight))]
+        if pending != saved:
+            write_json(ownership, pending)
+
+        attempted = []
+        changed = [i for i in range(len(paths)) if targets[i] != live[i]]
+        try:
+            # Return weight to the budget before increasing any scope.
+            for i in sorted(changed, key=lambda i: targets[i] > live[i]):
+                attempted.append(i)
+                self.write(paths[i], revisions[i], live[i], targets[i])
+        except (OSError, ValueError):
+            for i in reversed(attempted):
+                try:
+                    self.write(paths[i], revisions[i], targets[i], live[i])
+                except (OSError, ValueError):
+                    pass  # Never overwrite a competing writer during rollback.
+            raise
+        if committed != pending:
+            write_json(ownership, committed)
+        return targets
+
+
 def endpoint(uid):
     return f"/run/remudero-cpu-weight-observer-{uid}/watch.sock"
 
@@ -282,13 +462,15 @@ def serve(uid):
                     continue
                 try:
                     with connection.makefile("rb") as request:
-                        op, weight_path, *arguments = json.loads(request.readline(1024))
-                    weight_path = checked_path(weight_path)
+                        op, weight_path, *arguments = json.loads(request.readline(MESSAGE_LIMIT))
                     if op == "observe" and not arguments:
-                        response = observer.observe(weight_path)
+                        response = observer.observe(checked_path(weight_path))
                     elif op == "write" and len(arguments) == 3:
-                        observer.write(weight_path, *arguments)
+                        observer.write(checked_path(weight_path), *arguments)
                         response = True
+                    elif op == "reconcile" and len(arguments) == 1:
+                        fleet = [(checked_path(weight_file), name) for weight_file, name in weight_path]
+                        response = observer.reconcile(path.with_name("ownership.json"), fleet, arguments[0])
                     else:
                         raise ValueError("unsupported CPU-weight observer request")
                 except (OSError, TypeError, ValueError) as error:
@@ -301,11 +483,11 @@ def serve(uid):
 
 def request(path, message):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(REQUEST_TIMEOUT)
+        connection.settimeout(CLIENT_TIMEOUT)
         connection.connect(path)
         connection.sendall(json.dumps(message).encode() + b"\n")
         with connection.makefile("rb") as response:
-            return json.loads(response.readline(1024))
+            return json.loads(response.readline(MESSAGE_LIMIT))
 
 
 def start(uid):
@@ -326,7 +508,7 @@ def start(uid):
             "--property=CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_CHOWN CAP_DAC_OVERRIDE",
             sys.executable, "-I", str(Path(__file__).resolve()), "serve", str(uid),
         ]
-    subprocess.run(["sudo", "-n", *command], check=True, timeout=5)
+    subprocess.run(command if uid == 0 else ["sudo", "-n", *command], check=True, timeout=5)
 
 
 def retain_descriptor_store(uid):
@@ -338,8 +520,9 @@ def retain_descriptor_store(uid):
     if result.returncode != 0:
         # Keep a dependency reference even when the observer is explicitly stopped.
         # A transient service with no references would be unloaded along with its queue.
+        privilege = [] if uid == 0 else ["sudo", "-n"]
         subprocess.run(
-            ["sudo", "-n", "systemd-run", "--quiet", "--collect", f"--unit={reference_unit}",
+            [*privilege, "systemd-run", "--quiet", "--collect", f"--unit={reference_unit}",
              "--remain-after-exit", "--service-type=oneshot", f"--property=Wants={observer_unit}",
              "/usr/bin/true"],
             check=True, timeout=5,
@@ -347,10 +530,20 @@ def retain_descriptor_store(uid):
 
 
 def client(op, path, *arguments):
-    checked_path(path)
+    if op != "reconcile":
+        checked_path(path)
     uid = os.getuid()
     address = endpoint(uid)
     message = [op, path, *arguments]
+    if op == "reconcile":
+        if uid != 0:
+            raise ValueError("CPU weight reconciliation requires root")
+        # Serialize creation of both transient systemd units across watchdog users.
+        with open("/run/remudero-cpu-weight-observer-start.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            start(uid)
+            retain_descriptor_store(uid)
+        return request(address, message)
     try:
         result = request(address, message)
     except (FileNotFoundError, ConnectionRefusedError):
@@ -377,8 +570,15 @@ def main(args):
         result = client(command, path, revision, int(expected), int(target))
         if result is not True:
             raise ValueError(result)
+    elif command == "reconcile" and len(arguments) >= 3 and len(arguments) % 2 == 1:
+        ledger, *items = arguments
+        fleet = list(zip(items[::2], items[1::2]))
+        result = client(command, fleet, ledger)
+        if not isinstance(result, list) or len(result) != len(fleet) or not all(map(valid_weight, result)):
+            raise ValueError(result)
+        print(*result)
     else:
-        raise ValueError("expected serve, observe or write")
+        raise ValueError("expected serve, observe, write or reconcile")
 
 
 if __name__ == "__main__":

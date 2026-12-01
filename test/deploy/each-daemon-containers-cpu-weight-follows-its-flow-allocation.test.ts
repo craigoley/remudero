@@ -108,27 +108,36 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   // cgroup filesystem the resident observer gets write attribution from fanotify.
   fake("cpu-observer", [
     `python3 -I - "$@" <<'PY'`,
-    'import json, os, sys, uuid',
+    'import importlib.util, json, os, sys, uuid',
     'from pathlib import Path',
-    'op, weight_path, *args = sys.argv[1:]',
-    'path = Path(weight_path)',
-    'record = path.with_name("observer.json")',
-    'def stamp():',
+    'spec = importlib.util.spec_from_file_location("cpu_weight_observer", os.environ["RMD_TEST_OBSERVER_SOURCE"])',
+    'module = importlib.util.module_from_spec(spec)',
+    'sys.dont_write_bytecode = True',
+    'spec.loader.exec_module(module)',
+    'op, ledger, *items = sys.argv[1:]',
+    'assert op == "reconcile"',
+    'def stamp(path):',
     '    stat = path.stat()',
     '    return [stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns]',
-    'revision, previous = json.loads(record.read_text()) if record.exists() else ("", [])',
-    'if stamp() != previous:',
-    '    revision = uuid.uuid4().hex',
-    'if op == "write":',
-    '    expected_revision, expected, target = args',
-    '    assert expected_revision == revision and int(expected) == int(path.read_text())',
-    '    if Path(os.environ["RMD_TEST_REFUSE_CPU_INCREASE"]).exists() and target == "101":',
-    '        sys.exit(1)',
-    '    path.write_text(target + chr(10))',
-    'else:',
-    '    assert op == "observe"',
-    '    print(revision)',
-    'record.write_text(json.dumps([revision, stamp()]))',
+    'def observe(path):',
+    '    record = path.with_name("observer.json")',
+    '    revision, previous = json.loads(record.read_text()) if record.exists() else ("", [])',
+    '    if stamp(path) != previous:',
+    '        revision = uuid.uuid4().hex',
+    '        record.write_text(json.dumps([revision, stamp(path)]))',
+    '    return revision',
+    'def write(path, revision, expected, target):',
+    '    if revision != observe(path) or expected != int(path.read_text()):',
+    '        raise ValueError("weight or revision changed")',
+    '    if Path(os.environ["RMD_TEST_REFUSE_CPU_INCREASE"]).exists() and target == 101:',
+    '        raise OSError("injected write failure")',
+    '    path.write_text(str(target) + chr(10))',
+    '    path.with_name("observer.json").write_text(json.dumps([revision, stamp(path)]))',
+    'observer = module.Observer.__new__(module.Observer)',
+    'observer.observe, observer.write = observe, write',
+    'ownership = Path(os.environ["RMD_TEST_OBSERVER_OWNERSHIP"])',
+    'fleet = [(Path(path), name) for path, name in zip(items[::2], items[1::2])]',
+    'print(*observer.reconcile(ownership, fleet, ledger))',
     'PY',
   ].join("\n"));
   const registry = join(dir, "instances.yaml");
@@ -141,6 +150,9 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   writeRegistry(roots[CORE], roots[CONSOLE]);
   function commentOnConsoleHeading() {
     writeFileSync(registry, readFileSync(registry, "utf8").replace("  console:", "  console: # operator note"));
+  }
+  function commentOnPrimaryRow() {
+    writeFileSync(registry, readFileSync(registry, "utf8").replace("    primary: true", "    primary: true\n# operator note"));
   }
   function staleRegistry() {
     const oldRoots = [join(dir, "old-core"), join(dir, "old-console")] as const;
@@ -213,7 +225,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   function writeRawWeight(container: string, weight: number) {
     writeFileSync(join(scopes[container]!, "cpu.weight"), `${weight}\n`);
   }
-  function tick(container: keyof typeof roots = CORE, useRegistry = true) {
+  function tick(container: keyof typeof roots = CORE, useRegistry = true, watchdogIdentity = "host-state") {
     const root = roots[container];
     execFileSync("bash", [TUNER, "--container", dockerName(container), "--state-dir", root], {
       encoding: "utf8",
@@ -222,7 +234,9 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
         RMD_CGROUP_ROOT: cg,
         RMD_CPU_PROC_ROOT: procRoot,
         RMD_INSTANCE_REGISTRY: useRegistry ? registry : "",
-        XDG_STATE_HOME: join(dir, "host-state"),
+        XDG_STATE_HOME: join(dir, watchdogIdentity),
+        RMD_TEST_OBSERVER_SOURCE: join(REPO_ROOT, "deploy/cpu-weight-observer.py"),
+        RMD_TEST_OBSERVER_OWNERSHIP: join(dir, "observer-ownership.json"),
         RMD_CPU_WEIGHT_OBSERVER_CLIENT: join(bin, "cpu-observer"),
         RMD_TEST_REFUSE_CPU_INCREASE: refuseIncrease,
         RMD_MEMORY_HIGH_SUDO: "env",
@@ -237,7 +251,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     };
   }
   return {
-    allocation, commentOnConsoleHeading, get ledger() { return ledger; }, refuseIncrease, recycleConsole, recyclePrimaryIntoNewMount,
+    allocation, commentOnConsoleHeading, commentOnPrimaryRow, get ledger() { return ledger; }, refuseIncrease, recycleConsole, recyclePrimaryIntoNewMount,
     mountCoreAtFilesystemRoot, renameConsole, renamePrimary, setOperatorWeight, staleRegistry, tick, weights, writeRawWeight,
   };
 }
@@ -552,4 +566,24 @@ test("the resident observer distinguishes writers and recovers only complete eve
     "observer.write(weight, 'expected', 101, 200)",
     "assert weight.read_text().strip() == '200' and not guard_active",
   ].join("\n"), source, file], { encoding: "utf8" });
+});
+
+test("W1-T15013 criterion 1: a standalone registry comment preserves a custom primary", async (t) => {
+  const h = host(t);
+  const core = "remudero-core-daemon";
+  h.renamePrimary(core);
+  h.commentOnPrimaryRow();
+  await h.allocation("enforce");
+  await h.allocation("shadow", 1, 0, 0, CONSOLE);
+  assert.deepEqual(h.tick(CONSOLE).weights, { [core]: 101, [CONSOLE]: 17, [SERVE]: 303 });
+});
+
+test("W1-T15013 criterion 2: a different watchdog user restores the surviving daemon after a primary recycle", async (t) => {
+  const h = host(t);
+  await h.allocation("enforce");
+  h.tick(CORE, true, "core-user-state");
+  assert.deepEqual(h.weights(), PROPORTIONAL);
+  h.recyclePrimaryIntoNewMount();
+  assert.deepEqual(h.tick(CONSOLE, true, "console-user-state").weights, EQUAL);
+  assert.deepEqual(h.weights(), EQUAL);
 });

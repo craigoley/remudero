@@ -285,6 +285,7 @@ mht_cpu_registry_rows() {
     function flush() {
       if (!retired && name ~ /^[A-Za-z0-9_.-]+$/) print (primary ? "primary" : "daemon"), name
     }
+    /^[[:space:]]*#/ { next }
     { sub(/[[:space:]]+#.*/, "") }
     /^[^ ]/ || /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { flush(); primary = retired = 0; name = "" }
     /^    primary:[[:space:]]*true([[:space:]]|$)/ { primary = 1 }
@@ -319,7 +320,7 @@ mht_cpu_legacy_primary() {
 mht_cpu_bind_state() {
   local root
   root="$(docker inspect --format '{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/home/node/Remudero")}}{{.Source}}{{end}}{{end}}' "$1" 2>/dev/null)" || return 1
-  [[ "${root}" = /* && "${root}" != *$'\n'* && -d "${root}/state" ]] || return 1
+  [[ "${root}" = /* && "${root}" != *$'\n'* ]] || return 1
   printf '%s/state' "${root}"
 }
 
@@ -355,189 +356,8 @@ mht_cpu_observer() {
   if [ -n "${RMD_CPU_WEIGHT_OBSERVER_CLIENT:-}" ]; then
     "${RMD_CPU_WEIGHT_OBSERVER_CLIENT}" "$@"
   else
-    python3 -I "${MHT_SELF_DIR}/cpu-weight-observer.py" "$@"
+    sudo -n python3 -I "${MHT_SELF_DIR}/cpu-weight-observer.py" "$@"
   fi
-}
-
-# Read the newest flow.allocation and the daemon.tick that supplies its poll interval.
-# Scan the live tail, then rotations in reverse order. An old, shadow, or unreadable decision releases tuner-owned weights.
-mht_cpu_targets() {
-  python3 -I - "$@" <<'PY'
-import gzip
-import json
-import os
-import re
-import sys
-import tempfile
-import time
-from datetime import datetime
-
-ledger, ownership_path, *fleet = sys.argv[1:]
-instances = fleet[::4]
-container_ids = fleet[1::4]
-live = dict(zip(container_ids, map(int, fleet[2::4])))
-stamps = dict(zip(container_ids, fleet[3::4]))
-
-def newest_lines(source):
-    cursor = source.seek(0, 2)
-    carry = b""
-    while cursor:
-        size = min(cursor, 64 * 1024)
-        cursor -= size
-        source.seek(cursor)
-        carry, *lines = (source.read(size) + carry).split(b"\n")
-        yield from reversed(lines)
-    yield carry
-
-EVENTS = (b'"flow.allocation"', b'"daemon.tick"', b'"daemon.cycle_phases"')
-ROTATION = re.compile(r"ledger[.]\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z[.]ndjson(?:[.]gz)?")
-
-def relevant(line):
-    return any(event in line for event in EVENTS)
-
-def recent_lines():
-    if not ledger:
-        return
-    try:
-        with open(ledger, "rb") as source:
-            yield from filter(relevant, newest_lines(source))
-    except FileNotFoundError:
-        pass
-    # Rotation publishes the archive before replacing the live file. Discover archives after
-    # reading live so a concurrent rotation cannot move a decision past both reads.
-    directory = os.path.dirname(ledger)
-    names = sorted((name for name in os.listdir(directory) if ROTATION.fullmatch(name)), reverse=True)
-    for name in names:
-        path = os.path.join(directory, name)
-        if name.endswith(".gz"):
-            # Gzip rotations cannot seek backwards. Keep only the records the tuner reads.
-            with gzip.open(path, "rb") as source:
-                yield from reversed(list(filter(relevant, source)))
-        else:
-            with open(path, "rb") as source:
-                yield from filter(relevant, newest_lines(source))
-
-def enforced_lanes():
-    allocation = None
-    cycle_ms = 0
-    for line in recent_lines():
-        row = json.loads(line)
-        if not isinstance(row, dict):
-            continue
-        if allocation is None and row.get("step") == "flow.allocation":
-            if row.get("mode") != "enforce" or not row.get("run_id"):
-                return {}
-            allocation = row
-        elif allocation is None and row.get("step") == "daemon.cycle_phases":
-            observed = row.get("total_ms")
-            if type(observed) is int and observed > 0:
-                cycle_ms = observed
-        elif allocation and row.get("step") == "daemon.tick" and row.get("run_id") == allocation["run_id"]:
-            at = datetime.fromisoformat(allocation["ts"].replace("Z", "+00:00"))
-            interval = row.get("poll_interval_ms")
-            age_ms = (time.time() - at.timestamp()) * 1000
-            freshness_ms = max(2 * interval, 2 * cycle_ms) if type(interval) is int and interval > 0 else 0
-            if freshness_ms <= 0 or not 0 <= age_ms <= freshness_ms:
-                return {}
-            lanes = {}
-            for entry in allocation["instances"]:
-                name = entry["instance"]
-                counts = [entry["shares"][kind] for kind in ("build", "review", "fix")]
-                if not isinstance(name, str) or not name or name in lanes or any(type(n) is not int or n < 0 for n in counts):
-                    return {}
-                lanes[name] = sum(counts)
-            return lanes
-    return {}
-
-try:
-    lanes = enforced_lanes()
-except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
-    lanes = {}  # A missing ledger or malformed decision releases tuner-owned weights.
-
-def valid_weight(weight):
-    return type(weight) is int and 1 <= weight <= 10000
-
-def write_state(state):
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(ownership_path), delete=False) as tmp:
-        try:
-            json.dump(state, tmp, separators=(",", ":"))
-            tmp.flush()
-            os.replace(tmp.name, ownership_path)
-        finally:
-            if os.path.exists(tmp.name):
-                os.unlink(tmp.name)
-
-try:
-    with open(ownership_path, encoding="utf-8") as source:
-        saved = json.load(source)
-except FileNotFoundError:
-    saved = {}
-
-if len(live) != len(container_ids) or not all(map(valid_weight, live.values())):
-    sys.exit("invalid live CPU weights")
-# Earlier ownership records had no write revision and cannot prove attribution.
-if isinstance(saved, dict) and all(
-    isinstance(record, list) and 2 <= len(record) <= 3 and all(map(valid_weight, record))
-    for record in saved.values()
-):
-    saved = {}
-if not isinstance(saved, dict) or not all(
-    isinstance(record, list) and 3 <= len(record) <= 4 and isinstance(record[0], str)
-    and all(map(valid_weight, record[1:]))
-    for record in saved.values()
-):
-    sys.exit("invalid saved CPU weights")
-
-# Records are [observer revision, baseline, target, optional prior tuner value].
-# Claim only values this tuner wrote or may have written before an interrupted tick.
-# A different live value is an external change, so preserve it as the new baseline.
-baseline = dict(live)
-for cid, record in saved.items():
-    if stamps.get(cid) == record[0] and live[cid] in record[2:]:
-        baseline[cid] = record[1]
-
-remaining = sum(baseline.values())
-if not lanes:
-    weights = [baseline[cid] for cid in container_ids]
-else:
-    units = [max(1, lanes.get(name, 0)) for name in instances]
-    weights = [0] * len(units)
-    pending = list(range(len(units)))
-    while pending:
-        total_units = sum(units[i] for i in pending)
-        # Pin out-of-range quotas before distributing the remainder in kernel weight units.
-        caps = [i for i in pending if remaining * units[i] > 10000 * total_units]
-        floors = [i for i in pending if remaining * units[i] < total_units]
-        if caps or floors:
-            pinned, weight = (caps, 10000) if caps else (floors, 1)
-            for i in pinned:
-                weights[i] = weight
-                remaining -= weight
-                pending.remove(i)
-            continue
-        remainders = {}
-        for i in pending:
-            weights[i], remainders[i] = divmod(remaining * units[i], total_units)
-        extra = remaining - sum(weights[i] for i in pending)
-        for i in sorted(pending, key=lambda i: (-remainders[i], instances[i]))[:extra]:
-            weights[i] += 1
-        break
-
-# Save the in-flight ownership before touching any cgroup. If a tick is interrupted,
-# either the prior tuner weight or the planned weight can still be restored safely.
-pending_state = {}
-committed_state = {}
-for cid, target in zip(container_ids, weights):
-    original = baseline[cid]
-    if target != original:
-        committed_state[cid] = [stamps[cid], original, target]
-    if target != original or live[cid] != original:
-        pending_state[cid] = [stamps[cid], original, *dict.fromkeys((target, live[cid]))]
-if pending_state != saved:
-    write_state(pending_state)
-print(*weights)
-print(json.dumps(committed_state, separators=(",", ":")))
-PY
 }
 
 # W1-T11129 -- EVERY FLEET CONTAINER'S cpu.weight, FOR THE DAEMON'S SHARE. A container reads only its own
@@ -551,7 +371,7 @@ mht_record_cpu_weights() {
   local container="$1" id="$2" state="$3" cg="$4" primary role registered ledger=""
   local primary_name="${RMD_DAEMON_CONTAINER:-remudero-daemon}" daemon_names=$'\n'
   local serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}"
-  local host_state="${XDG_STATE_HOME:-${HOME}/.local/state}/remudero" ownership
+  local tune=0
   [ "${container}" != "${serve}" ] || return 0
   while read -r role registered; do
     [ -n "${registered}" ] || continue
@@ -562,8 +382,8 @@ mht_record_cpu_weights() {
   mht_cpu_is_daemon "${container}" "${daemon_names}" || return 0
   mht_fleet_list || return 1
   [ -r "${cg}/cpu.weight" ] || return 1
-  if ! command -v python3 >/dev/null || ! command -v flock >/dev/null; then
-    mht_cpu_snapshot "${container}" "${id}" "${state}" "" "" "${daemon_names}"
+  if ! command -v python3 >/dev/null; then
+    mht_cpu_snapshot "${container}" "${id}" "${state}" "" 0 "${daemon_names}"
     return
   fi
   if primary="$(mht_cpu_bind_state "${primary_name}")"; then
@@ -573,25 +393,18 @@ mht_record_cpu_weights() {
        primary="$(mht_cpu_bind_state "${primary_name}")"; then
     ledger="${primary}/ledger.ndjson"
   fi
-  ownership="${host_state}/cpu-weight-ownership.json"
-  if [ -z "${ledger}" ] && [ ! -e "${ownership}" ]; then
-    mht_cpu_snapshot "${container}" "${id}" "${state}" "" "" "${daemon_names}"
-    return
+  if [ -n "${ledger}${RMD_CPU_WEIGHT_OBSERVER_CLIENT:-}" ] ||
+     [ -S /run/remudero-cpu-weight-observer-0/watch.sock ]; then
+    tune=1
   fi
-  # Lock and ownership are tied to the host account. A primary recycle can move the ledger
-  # while sibling cgroups still need their previously applied weights restored.
-  (umask 077; mkdir -p "${host_state}") || return 1
-  (
-    flock -x 9 || exit 1
-    mht_cpu_snapshot "${container}" "${id}" "${state}" "${ledger}" "${ownership}" "${daemon_names}"
-  ) 9>>"${host_state}/cpu-weights.lock"
+  mht_cpu_snapshot "${container}" "${id}" "${state}" "${ledger}" "${tune}" "${daemon_names}"
 }
 
 mht_cpu_snapshot() {
-  local container="$1" id="$2" state="$3" ledger="$4" ownership="$5" daemon_names="$6" file="${3}/cpu-weights.json"
-  local name oid extra ocg w stamp instance seen=0 observed=1 now prev tmp i j k targets weights="" applied=""
+  local container="$1" id="$2" state="$3" ledger="$4" tune="$5" daemon_names="$6" file="${3}/cpu-weights.json"
+  local name oid extra ocg w instance seen=0 now prev tmp i j targets weights="" applied=""
   local serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}"
-  local names=() paths=() live=() stamps=() daemons=() fleet=() target=()
+  local names=() live=() daemons=() fleet=() target=()
   while read -r name oid extra; do
     [ "${name}" = "${serve}" ] || mht_cpu_is_daemon "${name}" "${daemon_names}" || continue
     if [ "${#oid}" -ne 64 ] || [[ "${oid}" = *[!0-9a-f]* || "${name}" = *[!a-zA-Z0-9_.-]* ]] || [ -n "${extra}" ]; then return 1; fi
@@ -602,54 +415,18 @@ mht_cpu_snapshot() {
     ocg="$(mht_cgroup_dir "${oid}")" || return 1
     w="$(cat "${ocg}/cpu.weight" 2>/dev/null)"
     case "${w}" in ''|0*|*[!0-9]*) return 1 ;; esac
-    stamp=""
-    if [ -n "${ownership}" ] && [ "${name}" != "${serve}" ]; then
-      if [ "${observed}" -eq 1 ]; then
-        stamp="$(mht_cpu_observer observe "${ocg}/cpu.weight")" || observed=0
-      fi
+    if [ "${tune}" -eq 1 ] && [ "${name}" != "${serve}" ]; then
       instance="$(mht_cpu_instance "${oid}")" || instance=""
       daemons+=("${#names[@]}")
-      fleet+=("${instance}" "${oid}" "${w}" "${stamp}")
+      fleet+=("${ocg}/cpu.weight" "${instance}")
     fi
-    names+=("${name}") paths+=("${ocg}") live+=("${w}") stamps+=("${stamp}")
+    names+=("${name}") live+=("${w}")
   done <<< "${MHT_FLEET_PS}"
   [ "${seen}" -eq 1 ] || return 1
-  if [ -n "${ownership}" ] && [ "${observed}" -eq 1 ]; then
-    local decreases=() increases=() attempted=()
-    local committed ownership_tmp
-    targets="$(mht_cpu_targets "${ledger}" "${ownership}" "${fleet[@]}")" || return 1
-    read -ra target <<< "${targets%%$'\n'*}"
-    committed="${targets#*$'\n'}"
+  if [ "${tune}" -eq 1 ]; then
+    targets="$(mht_cpu_observer reconcile "${ledger}" "${fleet[@]}")" || return 1
+    read -ra target <<< "${targets}"
     [ "${#target[@]}" -eq "${#daemons[@]}" ] || return 1
-    for j in "${!daemons[@]}"; do
-      i="${daemons[j]}" w="${target[j]}"
-      if [ "${w}" -lt "${live[i]}" ]; then
-        decreases+=("${j}")
-      elif [ "${w}" -gt "${live[i]}" ]; then
-        increases+=("${j}")
-      fi
-    done
-    # Give back weight first. On failure, try to restore the prior weights in reverse order.
-    for j in "${decreases[@]}" "${increases[@]}"; do
-      i="${daemons[j]}" w="${target[j]}"
-      attempted+=("${j}")
-      if ! mht_cpu_observer write "${paths[i]}/cpu.weight" "${stamps[i]}" "${live[i]}" "${w}"; then
-        for ((k = ${#attempted[@]} - 1; k >= 0; k--)); do
-          j="${attempted[k]}"
-          i="${daemons[j]}"
-          mht_cpu_observer write "${paths[i]}/cpu.weight" "${stamps[i]}" "${target[j]}" "${live[i]}" || true
-        done
-        return 1
-      fi
-    done
-    if [ "$(cat "${ownership}" 2>/dev/null)" != "${committed}" ] &&
-       { [ "${committed}" != '{}' ] || [ -e "${ownership}" ]; }; then
-      ownership_tmp="$(mktemp "${ownership}.XXXXXX")" || return 1
-      if ! { printf '%s\n' "${committed}" > "${ownership_tmp}" && mv -f "${ownership_tmp}" "${ownership}"; }; then
-        rm "${ownership_tmp}"
-        return 1
-      fi
-    fi
     for j in "${!daemons[@]}"; do
       i="${daemons[j]}"
       live[i]="${target[j]}"
