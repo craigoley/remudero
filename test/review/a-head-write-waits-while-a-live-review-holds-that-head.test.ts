@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 
 import {
   HEAD_WRITE_IN_FLIGHT, headWriteInFlight, operatorReviewArgs, reviewCommand, type ReviewCommandDeps, type ReviewCommandHost,
@@ -16,55 +15,24 @@ import type { Config } from "#src/lib/config.js";
 import { gitPushRunBranch, HeadHeldByReviewError, PushFailedError } from "#src/lib/git-push.js";
 import { acquireInflightLock } from "#src/lib/inflight-lock.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
-import { holdReviewHead, liveReviewHeadHolders, reviewHeadHoldDir } from "#src/lib/review.js";
-import { BASE_RED_REFRESH_STEP, baseRedHistoryFromLedger, refreshSpentHeads, UPDATE_BRANCH_HELD_BY_REVIEW } from "#src/lib/sweep.js";
-import { fixBranchClaimKey, ghUpdateBranch as fixRungUpdateBranch, updateBranchViaGh } from "#src/run-task.js";
-import { withGhShim } from "#test/helpers/gh-shim.js";
+import { reviewHeadHoldDir } from "#src/lib/review.js";
+import { HOLD_OWNER as OWNER, HOLD_PR as PR, HOLD_PR_URL as PR_URL, HOLD_REPO as REPO, holdInstance as instance, liveReviewHold } from "#test/helpers/review-head-hold-fixture.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-const OWNER = "craigoley";
-const REPO = "remudero";
-const PR = 4242;
-const PR_URL = `https://github.com/${OWNER}/${REPO}/pull/${PR}`;
 // The review fixture reads its head's task metadata from this checkout, so the head is this checkout's own.
 const HEAD = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
 const OTHER = "b".repeat(40);
 const BRANCH = "codex/t15389-review";
 
-/** An instance under a private HOME: its config names `root`, so the write leaves read `<root>/state/...`. */
-function instance(t: TestContext): { root: string; ledgerPath: string; rows: () => Record<string, unknown>[] } {
-  const home = mkdtempSync(join(tmpdir(), "rmd-t15389-home-"));
-  const root = join(home, "Remudero");
-  mkdirSync(join(root, "state"), { recursive: true });
-  mkdirSync(join(home, ".config", "remudero"), { recursive: true });
-  writeFileSync(join(home, ".config", "remudero", "config.json"), JSON.stringify({ root, claudeBin: "/bin/true" }));
-  const oldHome = process.env.HOME;
-  const oldOverride = process.env[OVER_LIVE_REVIEW_ENV];
-  process.env.HOME = home;
-  delete process.env[OVER_LIVE_REVIEW_ENV];
-  t.after(() => {
-    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
-    if (oldOverride === undefined) delete process.env[OVER_LIVE_REVIEW_ENV]; else process.env[OVER_LIVE_REVIEW_ENV] = oldOverride;
-    rmSync(home, { recursive: true, force: true });
-  });
-  const ledgerPath = join(root, "state", "ledger.ndjson");
-  return {
-    root, ledgerPath,
-    rows: () => existsSync(ledgerPath)
-      ? readFileSync(ledgerPath, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>)
-      : [],
-  };
-}
+/** A live review of `head` in this process (W1-T15111's record); the returned release ends it. */
+const liveReview = (t: Parameters<typeof instance>[0], ledgerPath: string, head = HEAD) => liveReviewHold(t, ledgerPath, head);
 
-/** A review in THIS process holding `head`, with its W1-T15111 record written; the returned release ends it. */
-function liveReview(t: TestContext, ledgerPath: string, head = HEAD): () => void {
-  const release = holdReviewHead({ prUrl: PR_URL, headSha: head }, { ledgerPath, runId: `review-PR15389-${head.slice(0, 6)}` });
-  assert.equal(liveReviewHeadHolders(ledgerPath, head).length, 1, "the hold record is written");
-  let released = false;
-  const end = () => { if (!released) { released = true; release(); } };
-  t.after(end);
-  return end;
-}
+/**
+ * The review host's fix-branch claim key. Production wires run-task.ts's `fixBranchClaimKey`; this suite stays off
+ * run-task.ts (the affected-suite reach ratchet), and the review reads whatever key its host names, so any injective
+ * key pins the same behaviour. The run-task writers' own cases live in test/an-update-branch-422-is-not-always-a-conflict.test.ts.
+ */
+const fixBranchClaimKey = (owner: string, repo: string, branch: string) => `fix-branch--${owner}--${repo}--${branch}`.replace(/[/\\]/g, "__");
 
 /** A push seam: `capture` answers the branch and the remote tip; every git call is recorded. */
 function pushSeams(remoteTip: string) {
@@ -127,46 +95,6 @@ test("W1-T15389 criterion 1: a push over a head a live review holds is refused a
   assert.throws(() => withLiveWritesAllowed(() => gitPushRunBranch("/wt", blind.opts)), HeadHeldByReviewError);
   assert.deepEqual(blind.pushed, []);
   assert.ok(rows().some((row) => row.step === HEAD_WRITE_DEFERRED_STEP && row.reason === "review-head records unreadable"));
-});
-
-test("W1-T15389 criterion 2: each update-branch writer waits while a live review holds the head", async (t) => {
-  const { ledgerPath, rows } = instance(t);
-  liveReview(t, ledgerPath);
-  const recorded: Record<string, unknown>[] = [];
-  const record = (row: Record<string, unknown>) => { recorded.push(row); };
-
-  await withGhShim([{ when: "update-branch", stdout: "{}" }], async (shim) => {
-    const outcome = await withLiveWritesAllowed(() => updateBranchViaGh({ prNumber: PR, prUrl: PR_URL, headSha: HEAD,
-      updateReason: "ready-overlap" }, record));
-    assert.equal(outcome, UPDATE_BRANCH_HELD_BY_REVIEW, "the sweep's refresh returns its held outcome");
-    assert.deepEqual(shim.calls(), [], "the sweep's refresh makes no GitHub call");
-  });
-
-  let calls = 0;
-  const exec = (() => { calls++; return ""; }) as unknown as Parameters<typeof fixRungUpdateBranch>[3];
-  const rung = withLiveWritesAllowed(() => fixRungUpdateBranch(OWNER, REPO, PR, exec, "fix-rung", record, HEAD));
-  assert.equal(rung.ok, false);
-  assert.equal(rung.heldByReview, true, "the fix rung's update is held");
-  const arm = withLiveWritesAllowed(() => armUpdateBranch(OWNER, REPO, PR, exec as Parameters<typeof armUpdateBranch>[3], record));
-  assert.equal(arm.heldByReview, true, "the arm preflight, which knows only the PR, is held by any live hold on it");
-  assert.equal(calls, 0, "neither writer called GitHub");
-
-  const deferrals = recorded.filter((row) => row.step === HEAD_WRITE_DEFERRED_STEP);
-  assert.deepEqual(deferrals.map((row) => row.via), ["sweep:ready-overlap", "fix-rung", "arm-direct-merge-preflight"]);
-  assert.ok(deferrals.every((row) => row.holder_pid === process.pid && row.head_sha === HEAD), "each row names the holder and head");
-  assert.ok(!recorded.some((row) => row.step === "branch.update_requested"), "no update was requested");
-  assert.equal(rows().length, 0, "an injected recorder takes every row");
-
-  // The sweep reads a held attempt as not acted: it spends no once-per-head refresh, and no base-red refresh.
-  const key = `${PR}@${HEAD}`;
-  const attempted = { step: "sweep.update_branch.attempted", pr_number: PR, head_sha: HEAD };
-  assert.equal(refreshSpentHeads([attempted, { step: `sweep.update_branch.${UPDATE_BRANCH_HELD_BY_REVIEW}`, pr_number: PR, head_sha: HEAD }]).has(key), false);
-  assert.equal(refreshSpentHeads([attempted, { step: "sweep.update_branch.updated", pr_number: PR, head_sha: HEAD }]).has(key), true);
-  assert.equal(refreshSpentHeads([{ step: "sweep.ci_timeout_refresh.attempted", pr_number: PR, head_sha: HEAD },
-    { step: "sweep.ci_timeout_refresh.outcome", pr_number: PR, head_sha: HEAD, outcome: UPDATE_BRANCH_HELD_BY_REVIEW }]).has(key), false);
-  const baseRed = (outcome: string) => baseRedHistoryFromLedger([{ step: BASE_RED_REFRESH_STEP, pr_number: PR, head_sha: HEAD, outcome }]);
-  assert.equal(baseRed(UPDATE_BRANCH_HELD_BY_REVIEW).refreshed.has(key), false);
-  assert.equal(baseRed("updated").refreshed.has(key), true);
 });
 
 const reviewHost: ReviewCommandHost = {
@@ -253,16 +181,10 @@ test("W1-T15389 criterion 4: a head no live review holds is written exactly as t
   assert.deepEqual(seams.pushed, [["-C", "/wt", "push", "origin", "HEAD"]], "the push argv is today's");
   assert.deepEqual(seams.captured, [], "no extra git read, local or remote");
 
-  await withGhShim([{ when: "update-branch", stdout: "{}" }], async (shim) => {
-    const outcome = await withLiveWritesAllowed(() => updateBranchViaGh({ prNumber: PR, prUrl: PR_URL, headSha: HEAD }, () => {}));
-    assert.equal(outcome, "updated");
-    assert.equal(shim.calls().length, 1, "one GitHub call: the update itself");
-  });
   let calls = 0;
-  const exec = (() => { calls++; return ""; }) as unknown as Parameters<typeof fixRungUpdateBranch>[3];
-  assert.equal(withLiveWritesAllowed(() => fixRungUpdateBranch(OWNER, REPO, PR, exec, "fix-rung", () => {}, HEAD)).ok, true);
-  assert.equal(withLiveWritesAllowed(() => armUpdateBranch(OWNER, REPO, PR, exec as Parameters<typeof armUpdateBranch>[3], () => {})).ok, true);
-  assert.equal(calls, 2);
+  const exec = (() => { calls++; return ""; }) as unknown as Parameters<typeof armUpdateBranch>[3];
+  assert.equal(withLiveWritesAllowed(() => armUpdateBranch(OWNER, REPO, PR, exec, () => {})).ok, true);
+  assert.equal(calls, 1, "the arm preflight makes its one call");
   assert.equal(headWriteHeldByReview({ headSha: HEAD }, { via: "probe" }), undefined);
   assert.ok(!rows().some((row) => row.step === HEAD_WRITE_DEFERRED_STEP), "no deferral row");
 
