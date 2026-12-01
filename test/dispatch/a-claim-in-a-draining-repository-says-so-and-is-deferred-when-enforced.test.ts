@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { dispatchClaimRef, parseClaimAnchorMessage } from "#src/lib/dispatch-claim.js";
 import { claimDrainAdvice, computeFlowAllocation, type FlowAllocationMode } from "#src/lib/flow-allocation.js";
 import { defaultInstance } from "#src/lib/host-memory-ledger.js";
-import { claimCommand, claimCommandWithCatalogs, claimHoldCommand } from "#src/run-task.js";
+import { claimCommand, claimCommandWithCatalogs, claimHoldCommand } from "#test/dispatch/claim-command-test-api.js";
 import { gitRepo, GIT_REPO_FIXTURE_IDENTITY } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
