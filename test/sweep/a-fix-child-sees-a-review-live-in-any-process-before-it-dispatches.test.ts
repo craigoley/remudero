@@ -7,7 +7,7 @@
  * worker round, which only the in-process round did before.
  */
 import assert from "node:assert/strict";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import * as sweep from "#src/lib/sweep.js";
-import type { FixDispatchEvidence, OpenPrView, RollupCheckEntry } from "#src/lib/sweep.js";
+import type { FixDispatchEvidence, OpenPrView } from "#src/lib/sweep.js";
 import type { Config } from "#src/lib/config.js";
 import { liveReviewHeadHolders, postReviewPending } from "#src/lib/review.js";
 import { loadPlan } from "#src/lib/plan.js";
@@ -24,62 +24,29 @@ import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { REVIEW_FIX_CI_FAILURES, reviewFixDispatchFixture } from "#test/helpers/review-fix-dispatch-fixture.js";
 
 const HEAD = "a".repeat(40);
 const MOVED = "d".repeat(40);
 const TASK = "W1-T15111X";
-const BRANCH = `run-${TASK}-1795800000000`;
 const PR_URL = "https://github.com/o/fixture/pull/15111";
-const RED: RollupCheckEntry[] = [{ name: "ci", status: "COMPLETED", conclusion: "FAILURE" }];
-const CI_FAILURES = [{ name: "ci", logTail: "red at the head" }];
 
 type Row = { step: string } & Record<string, unknown>;
 /** Where a review records its head hold beside a ledger (src/lib/review.ts reviewHeadHoldDir). */
 const reviewHeadHoldDir = (ledgerPath: string): string => join(dirname(ledgerPath), "inflight", "review-heads");
 const deferrals = (rows: Row[]) => rows.filter((row) => row.step === sweep.FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP);
 
-/** The sweep's real fix dispatch over a temp ledger, every effect past the deferral point faked (as W1-T15005's suite). */
-function dispatcher(t: TestContext, head = HEAD, reviewRunner = async (): Promise<number> => 0) {
+function dispatcher(t: TestContext, head = HEAD, reviewRunner?: () => Promise<number>) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15111-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   for (const dir of ["state/inflight", "repos/fixture", "tmp"]) mkdirSync(join(root, dir), { recursive: true });
-  const ledgerPath = join(root, "state/ledger.ndjson");
-  writeFileSync(ledgerPath, "");
-  const rows: Row[] = [];
-  const seen = { claimKeys: 0 };
-  const task = { id: TASK, title: "repair", files: [], acceptance: [], verify: "auto", status: "queued", risk: "low" };
-  const effects = sweep.buildSweepEffects({
-    owner: "o", repo: "fixture", localRepoName: "remudero", repoRoot: REPO_ROOT, config: { root, claudeBin: "/bin/true" } as Config,
-    ledgerPath, runId: "SWEEP-T15111", plan: { tasks: [task], byId: new Map([[task.id, task]]) }, policy: sweep.DEFAULT_SWEEP_POLICY,
-    log: (step: string, extra?: Record<string, unknown>) => { rows.push({ step, ...extra }); },
-    say: () => {}, reviewRunner, issuesImpl: { create: () => assert.fail("no issue") },
-    stallNotice: () => {}, armImpl: () => "armed", armSessionPrsOverride: false, updateBranchImpl: async () => "updated",
-    captureRepairFeedbackImpl: () => {}, ghRunImpl: () => {}, disarmImpl: () => undefined,
-    readJsonImpl: async () => ({}), updatePrBodyImpl: async () => {},
-    registeredWorktreeOwnerImpl: () => undefined,
-    registeredOwnerRecovery: { capture: () => { throw new Error("no owner snapshot in this fixture"); }, remove: () => undefined },
-    boundedWorktreeOwnerPathImpl: (path: string) => path,
-    dispatchFixPreflightStandDownImpl: async () => undefined,
-    fixBranchClaimKeyImpl: () => { seen.claimKeys++; return "t15111-claim"; },
-    createFixRungWorktreeImpl: () => {},
-    captureWorktreeSnapshotImpl: () => ({ headSha: head }),
-    buildFixRungDispatchArgsImpl: () => ({}),
-    openTaskIdsFromPlanImpl: () => new Set([task.id]), readPackageScriptsImpl: () => ({}), worktreeRemoveImpl: () => {},
-    ghJsonImpl: (args: string[]) => args[0] === "pr" ? { headRefName: BRANCH, headRefOid: head, body: "", files: [] }
-      : { state: "open", head: { sha: head }, mergeable_state: "clean" },
-    restRollupForImpl: async () => RED,
-    readRequiredContextsImpl: () => ["ci"],
-    fetchCiFailuresImpl: () => CI_FAILURES,
-    runFixRungImpl: async () => ({ outcome: "stood_down", strikes: 0, retriggers: 0 }),
-  } as unknown as sweep.BuildSweepEffectsDeps);
-  const pr = { prNumber: 15111, taskId: TASK, headSha: head, headRefName: BRANCH, priorStrikes: 0, prUrl: PR_URL,
-    checksState: "red", mergeState: "clean", reviewState: "pending", unmetCriteria: [] } as unknown as OpenPrView;
-  return { rows, seen, effects, ledgerPath, pr, root };
+  writeFileSync(join(root, "state", "ledger.ndjson"), "");
+  return reviewFixDispatchFixture(root, head, TASK, PR_URL, reviewRunner);
 }
 
 /** The sweep's decision as a fix child receives it: no review of `decidedHead` was in flight when the sweep checked. */
 function decidedEvidence(decidedHead = HEAD): FixDispatchEvidence {
-  return { unmetCriteria: [], ciFailures: CI_FAILURES, reviewInFlight: { headSha: decidedHead, checked: true } };
+  return { unmetCriteria: [], ciFailures: REVIEW_FIX_CI_FAILURES, reviewInFlight: { headSha: decidedHead, checked: true } };
 }
 
 /** The real hosted fix child, run in this process on the envelope the sweep built for `pr` and `evidence`. */
@@ -162,7 +129,7 @@ test("W1-T15111 criterion 1: a fix child defers on a review live in another proc
 });
 
 test("W1-T15111 criterion 1: a fix child defers on a review live in another process during daemon review startup", async (t) => {
-  const d = dispatcher(t);
+  const d = dispatcher(t, MOVED);
   const latch = () => {
     let resolve!: () => void;
     let reject!: (error: Error) => void;
@@ -191,28 +158,63 @@ test("W1-T15111 criterion 1: a fix child defers on a review live in another proc
     },
   });
 
-  let reviewAction: Promise<unknown> | undefined;
-  await hostedChild(d, decidedEvidence(), HEAD, async () => {
-    reviewAction = Promise.resolve(d.effects.postReview!(d.pr, { kind: "full-review" }, attempt));
-    await Promise.race([startup.promise, reviewAction.then(() => assert.fail("review returned before reaching startup"))]);
-    assert.deepEqual(readLedgerLines(d.ledgerPath), [], "the daemon is launching the review before any pending publication");
-    const seenElsewhere = execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
-      import { liveReviewHeadHolders } from "#src/lib/review.js";
-      const [path, headSha, prUrl] = process.argv.slice(1);
-      console.log(liveReviewHeadHolders(path, headSha, { prUrl })[0]?.run_id);
-    `, d.ledgerPath, HEAD, PR_URL], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
-    assert.equal(seenElsewhere, attempt);
+  const planPath = join(d.root, "tasks.yaml");
+  writeFileSync(planPath, "[]");
+  const envelope = sweep.buildFixDispatchEnvelope({ ...d.pr, headSha: HEAD }, decidedEvidence(), { fixKey: `${TASK}@${HEAD}`, decidedAtMs: 1 });
+  const fixChild = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    import { once } from "node:events";
+    import { loadPlan } from "#src/lib/plan.js";
+    import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+    import { runDetachedWork } from "#test/helpers/run-task-test.js";
+    import { reviewFixDispatchFixture } from "#test/helpers/review-fix-dispatch-fixture.js";
+    const [root, planPath, rawEnvelope, dispatchHead] = process.argv.slice(1);
+    const envelope = JSON.parse(rawEnvelope);
+    const { headSha, prUrl, prNumber, taskId } = envelope.pr;
+    const fixture = reviewFixDispatchFixture(root, dispatchHead, taskId, prUrl);
+    await withLiveWritesAllowed(() => runDetachedWork({ kind: "fix-dispatch", prNumber, headSha, inputs: { envelope } },
+      { runId: "fixture-fix-child", taskId }, {
+        config: { root }, planPath,
+        planSnapshot: () => ({ plan: loadPlan(planPath), staleDispatch: false }),
+        readPr: async () => {
+          const resume = once(process, "message");
+          process.send("fix-child-started");
+          await resume;
+          return { state: "OPEN", headRefOid: headSha };
+        },
+        hold: () => undefined, claimFixAdmission: () => ({ admitted: true }),
+        dispatcher: () => ({ dispatchFix: fixture.effects.dispatchFix }),
+      }));
+    process.send({ rows: fixture.rows, claimKeys: fixture.seen.claimKeys });
+    process.disconnect();
+  `, d.root, planPath, JSON.stringify(envelope), MOVED], { cwd: REPO_ROOT, stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  const exited = once(fixChild, "exit");
+  t.after(async () => {
+    if (fixChild.exitCode === null && fixChild.signalCode === null) fixChild.kill();
+    await exited;
   });
-  assert.deepEqual(deferrals(d.rows).map((row) => row.review_run), [attempt]);
-  assert.equal(d.seen.claimKeys, 0, "the hosted fix takes no branch claim during review startup");
+  const readChildMessage = () => Promise.race([once(fixChild, "message").then(([message]) => message),
+    exited.then(([code]) => assert.fail(`fix child exited before sending its next message (${String(code)})`))]);
+  assert.equal(await readChildMessage(), "fix-child-started");
+
+  const reviewAction = Promise.resolve(d.effects.postReview!(d.pr, { kind: "full-review" }, attempt));
+  await Promise.race([startup.promise, reviewAction.then(() => assert.fail("review returned before reaching startup"))]);
+  assert.equal(readLedgerLines(d.ledgerPath).some((row) => row.step === "review.pending_posted"), false,
+    "the daemon is launching the review before any pending publication");
+  const fixed = readChildMessage();
+  fixChild.send("continue");
+  const observed = await fixed as { rows: Row[]; claimKeys: number };
+  assert.ok(observed.rows.some((row) => row.step === "sweep.fix.head_adopted" && row.to_head === MOVED));
+  assert.deepEqual(deferrals(observed.rows).map((row) => [row.review_run, row.head_sha]), [[attempt, MOVED]]);
+  assert.equal(observed.claimKeys, 0, "the hosted fix takes no branch claim during review startup");
+  assert.equal((await exited)[0], 0);
 
   launch.resolve();
   await reviewAction;
-  assert.equal(liveReviewHeadHolders(d.ledgerPath, HEAD).length, 1, "the daemon still holds the head after child registration");
+  assert.equal(liveReviewHeadHolders(d.ledgerPath, MOVED).length, 1, "the daemon still holds the head after child registration");
   childExit.reject(new Error("the review child exited unsuccessfully"));
   await sweep.drainDetachedSweepActions();
-  assert.deepEqual(liveReviewHeadHolders(d.ledgerPath, HEAD), [], "child settlement releases the daemon's hold");
-  await hostedChild(d, decidedEvidence());
+  assert.deepEqual(liveReviewHeadHolders(d.ledgerPath, MOVED), [], "child settlement releases the daemon's hold");
+  await hostedChild(d, decidedEvidence(MOVED));
   assert.equal(d.seen.claimKeys, 1, "the next hosted round dispatches");
 
   sweep.installDetachedWorkHost(undefined);
