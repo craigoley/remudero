@@ -324,23 +324,14 @@ mht_cpu_instance() {
   printf '%s' "${dir##*/}"
 }
 
-# systemctl records CPUWeight in a per-property drop-in, including for a same-value write.
-# Compare that revision along with the live kernel value before claiming or restoring a weight.
-mht_cpu_setting_stamp() {
-  local path="$1" unit="${1##*/}" dropin revision stamp=""
-  [[ "${path}" = *.scope ]] || { printf 'cgroupfs'; return; }
-  local run="${RMD_CPU_SYSTEMD_RUN_DIR:-/run/systemd}" etc="${RMD_CPU_SYSTEMD_ETC_DIR:-/etc/systemd}"
-  for dropin in "${run}/transient/${unit}.d/50-CPUWeight.conf" \
-                "${run}/system.control/${unit}.d/50-CPUWeight.conf" \
-                "${etc}/system.control/${unit}.d/50-CPUWeight.conf"; do
-    revision=absent
-    if [ -e "${dropin}" ]; then
-      revision="$(stat -c '%d:%i:%y:%z' "${dropin}" 2>/dev/null)" ||
-        revision="$(stat -f '%d:%i:%m:%c' "${dropin}" 2>/dev/null)" || return 1
-    fi
-    stamp="${stamp}|${revision}"
-  done
-  printf '%s' "${stamp}"
+# The resident Linux observer supplies a revision for every external write, including a
+# same-value write. Tests supply a client against their disposable cgroup trees.
+mht_cpu_observer() {
+  if [ -n "${RMD_CPU_WEIGHT_OBSERVER_CLIENT:-}" ]; then
+    "${RMD_CPU_WEIGHT_OBSERVER_CLIENT}" "$@"
+  else
+    python3 -I "${MHT_SELF_DIR}/cpu-weight-observer.py" "$@"
+  fi
 }
 
 # Read the newest flow.allocation and the daemon.tick that supplies its poll interval.
@@ -357,7 +348,10 @@ import time
 from datetime import datetime
 
 ledger, ownership_path, *fleet = sys.argv[1:]
-instances = fleet[::4]
+# Linux mountinfo escapes space, tab, newline and backslash in the host mount root.
+# The snapshot producer takes the basename of that escaped field.
+mountinfo_escapes = str.maketrans({" ": r"\040", "\t": r"\011", "\n": r"\012", "\\": r"\134"})
+instances = [name.translate(mountinfo_escapes) for name in fleet[::4]]
 container_ids = fleet[1::4]
 live = dict(zip(container_ids, map(int, fleet[2::4])))
 stamps = dict(zip(container_ids, fleet[3::4]))
@@ -459,7 +453,7 @@ except FileNotFoundError:
 
 if len(live) != len(container_ids) or not all(map(valid_weight, live.values())):
     sys.exit("invalid live CPU weights")
-# Earlier ownership records had no systemd revision and cannot prove attribution.
+# Earlier ownership records had no write revision and cannot prove attribution.
 if isinstance(saved, dict) and all(
     isinstance(record, list) and 2 <= len(record) <= 3 and all(map(valid_weight, record))
     for record in saved.values()
@@ -472,7 +466,7 @@ if not isinstance(saved, dict) or not all(
 ):
     sys.exit("invalid saved CPU weights")
 
-# Records are [systemd revision, baseline, target, optional prior tuner value].
+# Records are [observer revision, baseline, target, optional prior tuner value].
 # Claim only values this tuner wrote or may have written before an interrupted tick.
 # A different live value is an external change, so preserve it as the new baseline.
 baseline = dict(live)
@@ -524,16 +518,6 @@ print(json.dumps(committed_state, separators=(",", ":")))
 PY
 }
 
-mht_apply_cpu_weight() {
-  local path="$1" weight="$2" expected="$3" stamp="$4" actual_stamp
-  actual_stamp="$(mht_cpu_setting_stamp "${path}")" && [ "${actual_stamp}" = "${stamp}" ] || return 1
-  [ "$(cat "${path}/cpu.weight" 2>/dev/null)" = "${expected}" ] || return 1
-  # Change the kernel value without rewriting systemd's operator-owned CPUWeight setting.
-  # shellcheck disable=SC2086 # RMD_MEMORY_HIGH_SUDO is a command prefix
-  printf '%s\n' "${weight}" | ${RMD_MEMORY_HIGH_SUDO} tee "${path}/cpu.weight" >/dev/null 2>&1 || return 1
-  [ "$(cat "${path}/cpu.weight" 2>/dev/null)" = "${weight}" ]
-}
-
 # W1-T11129 -- EVERY FLEET CONTAINER'S cpu.weight, FOR THE DAEMON'S SHARE. A container reads only its own
 # /sys/fs/cgroup/cpu.weight (core 59); its siblings' (serve 303) are visible only here, under their scopes. A daemon
 # tick writes them all into its instance's state dir as cpu-weights.json, which the lane governor's reader turns into
@@ -576,7 +560,7 @@ mht_record_cpu_weights() {
 
 mht_cpu_snapshot() {
   local container="$1" id="$2" state="$3" ledger="$4" ownership="$5" file="${3}/cpu-weights.json"
-  local name oid extra ocg w stamp instance seen=0 now prev tmp i j k targets weights="" applied=""
+  local name oid extra ocg w stamp instance seen=0 observed=1 now prev tmp i j k targets weights="" applied=""
   local serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}"
   local names=() paths=() live=() stamps=() daemons=() fleet=() target=()
   while read -r name oid extra; do
@@ -591,7 +575,9 @@ mht_cpu_snapshot() {
     case "${w}" in ''|0*|*[!0-9]*) return 1 ;; esac
     stamp=""
     if [ -n "${ownership}" ] && [ "${name}" != "${serve}" ]; then
-      stamp="$(mht_cpu_setting_stamp "${ocg}")" || return 1
+      if [ "${observed}" -eq 1 ]; then
+        stamp="$(mht_cpu_observer observe "${ocg}/cpu.weight")" || observed=0
+      fi
       instance="$(mht_cpu_instance "${oid}")" || instance=""
       daemons+=("${#names[@]}")
       fleet+=("${instance}" "${oid}" "${w}" "${stamp}")
@@ -599,7 +585,7 @@ mht_cpu_snapshot() {
     names+=("${name}") paths+=("${ocg}") live+=("${w}") stamps+=("${stamp}")
   done <<< "${MHT_FLEET_PS}"
   [ "${seen}" -eq 1 ] || return 1
-  if [ -n "${ownership}" ]; then
+  if [ -n "${ownership}" ] && [ "${observed}" -eq 1 ]; then
     local decreases=() increases=() attempted=()
     local committed ownership_tmp
     targets="$(mht_cpu_targets "${ledger}" "${ownership}" "${fleet[@]}")" || return 1
@@ -618,11 +604,11 @@ mht_cpu_snapshot() {
     for j in "${decreases[@]}" "${increases[@]}"; do
       i="${daemons[j]}" w="${target[j]}"
       attempted+=("${j}")
-      if ! mht_apply_cpu_weight "${paths[i]}" "${w}" "${live[i]}" "${stamps[i]}"; then
+      if ! mht_cpu_observer write "${paths[i]}/cpu.weight" "${stamps[i]}" "${live[i]}" "${w}"; then
         for ((k = ${#attempted[@]} - 1; k >= 0; k--)); do
           j="${attempted[k]}"
           i="${daemons[j]}"
-          mht_apply_cpu_weight "${paths[i]}" "${live[i]}" "${target[j]}" "${stamps[i]}" || true
+          mht_cpu_observer write "${paths[i]}/cpu.weight" "${stamps[i]}" "${target[j]}" "${live[i]}" || true
         done
         return 1
       fi

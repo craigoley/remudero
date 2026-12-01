@@ -8,6 +8,7 @@ import { fixedClock } from "#src/lib/clock.js";
 import { computeFlowAllocation } from "#src/lib/flow-allocation.js";
 import { publishFlowSnapshot } from "#src/lib/flow-snapshot.js";
 import { rotateLedger } from "#src/lib/ledger.js";
+import { defaultInstance } from "#src/lib/host-memory-ledger.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -81,10 +82,32 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     'mv "$dir/temp" "$dir/50-CPUWeight.conf"',
     'printf "%s\\n" "${4#CPUWeight=}" > "$RMD_CGROUP_ROOT/system.slice/$3/cpu.weight"',
   ].join("\n"));
-  fake("tee", [
-    'IFS= read -r weight',
-    `if [ -f '${refuseIncrease}' ] && [ "$weight" = 101 ]; then exit 0; fi`,
-    'printf "%s\\n" "$weight" > "$1"',
+  // Model the observer's protocol on ordinary files on both Mac and Linux. On the real
+  // cgroup filesystem the resident observer gets write attribution from fanotify.
+  fake("cpu-observer", [
+    `python3 -I - "$@" <<'PY'`,
+    'import json, os, sys, uuid',
+    'from pathlib import Path',
+    'op, weight_path, *args = sys.argv[1:]',
+    'path = Path(weight_path)',
+    'record = path.with_name("observer.json")',
+    'def stamp():',
+    '    stat = path.stat()',
+    '    return [stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns]',
+    'revision, previous = json.loads(record.read_text()) if record.exists() else ("", [])',
+    'if stamp() != previous:',
+    '    revision = uuid.uuid4().hex',
+    'if op == "write":',
+    '    expected_revision, expected, target = args',
+    '    assert expected_revision == revision and int(expected) == int(path.read_text())',
+    '    if Path(os.environ["RMD_TEST_REFUSE_CPU_INCREASE"]).exists() and target == "101":',
+    '        sys.exit(1)',
+    '    path.write_text(target + chr(10))',
+    'else:',
+    '    assert op == "observe"',
+    '    print(revision)',
+    'record.write_text(json.dumps([revision, stamp()]))',
+    'PY',
   ].join("\n"));
   const registry = join(dir, "instances.yaml");
   function writeRegistry(core: string, console: string) {
@@ -104,8 +127,8 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     writeRegistry(roots[CORE], roots[CONSOLE]);
     updateDocker();
   }
-  function recyclePrimaryIntoNewMount() {
-    roots[CORE] = join(dir, "new-core-state");
+  function recyclePrimaryIntoNewMount(name = "new-core-state") {
+    roots[CORE] = join(dir, name);
     mkdirSync(join(roots[CORE], "state"), { recursive: true });
     ledger = join(roots[CORE], "state", "ledger.ndjson");
     const core = fleet.find(({ name }) => name === CORE)!;
@@ -115,24 +138,29 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   }
   async function allocation(mode: "enforce" | "shadow", consoleLanes = 1, ageMs = 0, cycleMs = 0, writer: typeof CORE | typeof CONSOLE = CORE) {
     const now = Date.now();
-    const snapshots = [[CORE, 6], [CONSOLE, consoleLanes]].map(([container, count]) => {
-      const stateRoot = roots[container as keyof typeof roots];
-      const instance = basename(stateRoot);
+    const snapshots = ([[CORE, 6], [CONSOLE, consoleLanes]] as const).map(([container, count]) => {
+      const stateRoot = roots[container];
+      const mountRoot = stateRoot.replaceAll(" ", String.fromCharCode(92) + "040");
+      const instance = defaultInstance("/home/node/Remudero",
+        () => `20 1 0:31 ${mountRoot} /home/node/Remudero rw - ext4 /dev/sdb rw`);
       const board = Array.from({ length: count as number }, (_, index) => ({
         prUrl: `https://github.com/example/${container}/pull/${index + 1}`,
         checksState: "green" as const, reviewState: "pending" as const, owner: "fleet" as const,
       }));
       const snapshot = publishFlowSnapshot(board, [], join(stateRoot, "state", "ledger.ndjson"), {
-        instance: () => ({ name: instance, hostUnique: true }), clock: fixedClock(now),
+        instance: () => instance, clock: fixedClock(now),
         location: () => ({ dir: join(dir, "published-snapshots"), scope: "local" }),
       });
-      assert.ok(snapshot, `production publisher wrote ${instance}'s flow snapshot`);
+      assert.ok(snapshot, `production publisher wrote ${instance.name}'s flow snapshot`);
       return { snapshot, passIntervalMs: 60_000, inFlight: null };
     });
     const computed = computeFlowAllocation({ snapshots, now, hostWorkerBudget: 7, wipLimit: 10, mode });
     const allocated = Object.fromEntries(computed.instances.map(row => [row.instance,
       Object.values(row.shares).reduce((sum, lanes) => sum + lanes, 0)]));
-    assert.deepEqual(allocated, { "remudero-console-state": consoleLanes, "rmd-state2": consoleLanes === 0 ? 7 : 6 },
+    assert.deepEqual(allocated, {
+      [snapshots[0]!.snapshot.instance]: consoleLanes === 0 ? 7 : 6,
+      [snapshots[1]!.snapshot.instance]: consoleLanes,
+    },
       "the production allocator names instances by the state mount basename");
     const run = { run_id: "DAEMON-fixture", task_id: "DAEMON", lane: "daemon" };
     const ts = new Date(now - ageMs).toISOString();
@@ -149,6 +177,9 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
       env: { ...process.env, RMD_CGROUP_ROOT: cg, RMD_CPU_SYSTEMD_RUN_DIR: systemdRun },
     });
   }
+  function writeRawWeight(container: string, weight: number) {
+    writeFileSync(join(scopes[container]!, "cpu.weight"), `${weight}\n`);
+  }
   function tick(container: keyof typeof roots = CORE, useRegistry = true) {
     const root = roots[container];
     execFileSync("bash", [TUNER, "--container", dockerName(container), "--state-dir", root], {
@@ -158,8 +189,8 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
         RMD_CGROUP_ROOT: cg,
         RMD_INSTANCE_REGISTRY: useRegistry ? registry : "",
         XDG_STATE_HOME: join(dir, "host-state"),
-        RMD_CPU_SYSTEMD_RUN_DIR: systemdRun,
-        RMD_CPU_SYSTEMD_ETC_DIR: systemdRun,
+        RMD_CPU_WEIGHT_OBSERVER_CLIENT: join(bin, "cpu-observer"),
+        RMD_TEST_REFUSE_CPU_INCREASE: refuseIncrease,
         RMD_MEMORY_HIGH_SUDO: "env",
         RMD_MEMINFO_PATH: join(dir, "absent-meminfo"),
         RMD_VMSTAT_PATH: join(dir, "absent-vmstat"),
@@ -173,7 +204,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   }
   return {
     allocation, get ledger() { return ledger; }, refuseIncrease, recycleConsole, recyclePrimaryIntoNewMount,
-    renamePrimary, setOperatorWeight, staleRegistry, tick, weights,
+    renamePrimary, setOperatorWeight, staleRegistry, tick, weights, writeRawWeight,
   };
 }
 
@@ -342,6 +373,28 @@ test("shadow preserves an operator CPUWeight write that matches the tuner's live
   assert.deepEqual(h.weights(), expected);
 });
 
+test("shadow preserves an operator's raw same-value write with either Docker cgroup driver", async (t) => {
+  for (const driver of ["systemd", "cgroupfs"] as const) {
+    const h = host(t, driver);
+    await h.allocation("enforce");
+    assert.deepEqual(h.tick().weights, PROPORTIONAL);
+    h.writeRawWeight(CORE, PROPORTIONAL[CORE]);
+
+    await h.allocation("shadow");
+    const expected = { ...EQUAL, [CORE]: PROPORTIONAL[CORE] };
+    assert.deepEqual(h.tick().weights, expected);
+    assert.deepEqual(h.weights(), expected);
+  }
+});
+
+test("a state mount with spaces uses the snapshot producer's mountinfo key", async (t) => {
+  const h = host(t);
+  h.recyclePrimaryIntoNewMount("core state");
+  await h.allocation("enforce");
+  assert.deepEqual(h.tick(CONSOLE).weights, PROPORTIONAL);
+  assert.deepEqual(h.weights(), PROPORTIONAL);
+});
+
 test("a failed CPU weight readback restores the weight already given back and leaves the record alone", async (t) => {
   const h = host(t);
   const previous = h.tick();
@@ -351,4 +404,36 @@ test("a failed CPU weight readback restores the weight already given back and le
   assert.deepEqual(h.weights(), EQUAL);
   rmSync(h.refuseIncrease);
   assert.deepEqual(h.tick().weights, PROPORTIONAL);
+});
+
+test("the resident observer distinguishes its own writes, other writers, and lost events", (t) => {
+  const { dir } = ownedFixtureDir(t, "cpu-weight-observer-events");
+  const source = join(REPO_ROOT, "deploy", "cpu-weight-observer.py");
+  const file = join(dir, "cpu.weight");
+  writeFileSync(file, "101\n");
+  execFileSync("python3", ["-I", "-B", "-c", [
+    "import importlib.util, os, sys",
+    'spec = importlib.util.spec_from_file_location("observer", sys.argv[1])',
+    "module = importlib.util.module_from_spec(spec)",
+    "spec.loader.exec_module(module)",
+    "observer = module.Observer.__new__(module.Observer)",
+    "observer.pid = os.getpid()",
+    "observer.fd, put = os.pipe()",
+    "os.set_blocking(observer.fd, False)",
+    "key = module.inode(os.stat(sys.argv[2]))",
+    "observer.revisions = {key: 'original'}",
+    "def event(writer, mask=module.FAN_MODIFY):",
+    "    fd = os.open(sys.argv[2], os.O_RDONLY) if mask == module.FAN_MODIFY else -1",
+    "    os.write(put, module.EVENT.pack(module.EVENT.size, 3, 0, module.EVENT.size, mask, fd, writer))",
+    "    observer.drain()",
+    "event(observer.pid)",
+    "assert observer.revisions[key] == 'original'",
+    "event(observer.pid + 1)",
+    "assert observer.revisions[key] != 'original'",
+    "external = observer.revisions[key]",
+    "event(0, module.FAN_Q_OVERFLOW)",
+    "assert observer.revisions[key] != external",
+    "os.close(put)",
+    "os.close(observer.fd)",
+  ].join("\n"), source, file], { encoding: "utf8" });
 });
