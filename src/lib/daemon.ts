@@ -5,7 +5,7 @@ import { GH_CHECK_IDENTITY_UNREADABLE } from "./poll-read-retry.js";
 import { computeFlowAllocation, createFlowAllocationReader, readFlowAllocationMode, type FlowAllocationReading } from "./flow-allocation.js";
 import type { DaemonHandoff, HandoffAttempt } from "./daemon-handoff.js";
 import { dirname, join } from "node:path";
-import { defaultInstance, defaultMemoryLedgerLocation, flowWorkerLaunchHold } from "./host-memory-ledger.js";
+import { defaultGeneration, defaultInstance, defaultMemoryLedgerLocation, flowWorkerLaunchHold } from "./host-memory-ledger.js";
 import type { LedgerRecord } from "./retro.js";
 import type { ReleaseEvidence } from "./operator-release.js";
 /** Scheduler core (W1-T12a): headless loop; launchd lives in lib/launchd.ts (W1-T12b).
@@ -5775,8 +5775,10 @@ export async function runDaemon(
   const { mode: flowAllocationMode, policy_error: flowPolicyError } = readFlowAllocation
     ? readFlowAllocationMode(deps.flowAllocationPolicyPath) : {};
   // Match the snapshot publisher's instance identity, derived from the same ledger root.
-  const flowInstance = deps.flowAllocationInstance ?? (flowAllocationMode === "enforce" && deps.fleetLane
-    ? defaultInstance(dirname(dirname(deps.fleetLane.ledgerPath))).name : undefined);
+  const flowIdentity = deps.flowAllocationInstance !== undefined ? { name: deps.flowAllocationInstance, hostUnique: false }
+    : flowAllocationMode === "enforce" && deps.fleetLane ? defaultInstance(dirname(dirname(deps.fleetLane.ledgerPath))) : undefined;
+  const flowInstance = flowIdentity?.name;
+  const claimOwner = flowIdentity === undefined ? undefined : { instance: flowIdentity, generation: defaultGeneration() };
   const useSharedFlowPlan = flowAllocationMode === "enforce" &&
     (deps.readFlowAllocation === undefined || deps.flowAllocationLocation !== undefined);
   const flowLocation = useSharedFlowPlan ? deps.flowAllocationLocation ?? defaultMemoryLedgerLocation() : undefined;
@@ -5791,9 +5793,9 @@ export async function runDaemon(
       observation = read(now);
       if (useSharedFlowPlan) {
         plan = readSweepFlowPlan({ now, snapshots: observation.snapshots, hostWorkerBudget, wipLimit,
-          location: flowLocation, readOnly, readOccupancy: () => read(now) });
+          location: flowLocation, readOnly, claimOwner, readOccupancy: () => read(now) });
         if (plan !== undefined) {
-          const claims = readPendingSweepFlowClaims(flowLocation);
+          const claims = readPendingSweepFlowClaims(flowLocation, claimOwner);
           observation = read(now);
           pendingWorkers = countPendingSweepFlowWorkers(claims, observation.registeredFlowClaims);
         }
@@ -5857,7 +5859,7 @@ export async function runDaemon(
         if (storageFault !== undefined && current.allocation.instances.length > 0) throw storageFault;
         if (enforceBuildShare(1, buildsInFlight, current).budget === 0) return { reason: "flow allocation" };
         const slot = publishPendingSweepFlowWorker(flowLocation, flowInstance, "build", {
-          hasPlan: () => observeFlow(readFlowAllocation, true).allocation.instances.length > 0,
+          owner: claimOwner, hasPlan: () => observeFlow(readFlowAllocation, true).allocation.instances.length > 0,
           beforeLaunch: reservationPublished => {
             const latest = observeFlow(readFlowAllocation, true);
             if (latest.allocation.instances.length === 0) return undefined;

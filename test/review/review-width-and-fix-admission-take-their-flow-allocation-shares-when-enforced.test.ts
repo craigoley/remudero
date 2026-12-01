@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 
 import { createFlowAllocationReader } from "#src/lib/flow-allocation.js";
-import { openMemoryReservation } from "#src/lib/host-memory-ledger.js";
+import { defaultGeneration, openMemoryReservation } from "#src/lib/host-memory-ledger.js";
 import { FLOW_SNAPSHOT_SUBDIR, type FlowSnapshot } from "#src/lib/flow-snapshot.js";
 import { initialReviewCapacityState, selectAdaptiveReviewWidth, selectRuntimeReviewWidth } from "#src/lib/review-capacity.js";
 import { writeProviderRoutingStatus } from "#src/lib/provider-routing-status.js";
@@ -347,6 +347,60 @@ test("a settled entry removed during occupancy scanning cannot hide live reviews
   const unreadable = createFlowAllocationReader({ dir })(at);
   assert.match(String(unreadable.occupancy_read_error), /unrecognized reservation entry bad.json/);
   assert.equal((await sweep(at, "core", "full", [pr(104)])).started, 0, "an unreadable registry cannot open another slot");
+});
+
+test("a replaced daemon's flow claims cannot hold its new review and fix lanes", async t => {
+  const { dir, mode, publish, sweep, reserveBuilds } = fixture(t);
+  const location = { dir, scope: "local" as const };
+  const previous = { instance: { name: "core", hostUnique: true },
+    generation: { containerId: "052e899060bc", initStart: "previous-init" } };
+  mode("enforce");
+  reserveBuilds(1);
+  publish(NOW);
+  assert.equal((await sweep(NOW)).review, 2);
+  for (const lane of ["review", "review", "review", "review", "review", "fix", "build"] as const) {
+    const claim = sweepModule.publishPendingSweepFlowWorker(location, "core", lane, { owner: previous });
+    assert.ok(claim);
+    t.after(claim.release);
+  }
+  assert.deepEqual(sweepModule.countPendingSweepFlowWorkers(sweepModule.readPendingSweepFlowClaims(location)).get("core"),
+    { build: 1, review: 5, fix: 1 }, "a reader without the instance's generation cannot reclaim its files");
+  const at = NOW + MINUTE;
+  publish(at);
+  const reviews = Array.from({ length: 5 }, (_, index) => pr(50 + index));
+  const repair: OpenPrView = { ...pr(99), taskId: "W1-T99", reviewState: "failure",
+    unmetCriteria: [{ claim: "A criterion", proof: "unit test: x", met: false, reason: "failed", proof_exec: "not_executable" }] };
+  for (const surface of ["light", "full"] as const) {
+    let fixes = 0;
+    const reading = await sweep(at, "core", surface, [...reviews, repair], {
+      hostedFix: true, dispatchFix: () => { fixes++; },
+    });
+    await sweepModule.drainDetachedSweepActions();
+    assert.deepEqual(reading, { review: 5, fix: 1, started: 5 }, surface);
+    assert.equal(fixes, 1, surface);
+  }
+  assert.deepEqual(sweepModule.readPendingSweepFlowClaims(location), []);
+});
+
+test("flow claim cleanup retains live peers and reaps an ended boot of the same container", async t => {
+  const { dir } = fixture(t);
+  const location = { dir, scope: "local" as const };
+  const owner = { instance: { name: "core", hostUnique: true },
+    generation: { containerId: defaultGeneration().containerId, initStart: "current-init" } };
+  const previous = { ...owner, generation: { ...owner.generation, initStart: `old:${owner.generation.initStart}` } };
+  const peer = { instance: { name: "peer", hostUnique: true }, generation: { containerId: "deadc0de0001", initStart: "peer-init" } };
+  const ambiguous = { instance: { name: "core", hostUnique: false }, generation: { containerId: "deadc0de0002", initStart: "unknown" } };
+  const unknownBoot = { ...owner, generation: { ...owner.generation, initStart: "unknown" } };
+  for (const info of [owner, previous, peer, ambiguous, unknownBoot]) {
+    const claim = sweepModule.publishPendingSweepFlowWorker(location, info.instance.name, "review", { owner: info });
+    assert.ok(claim);
+    t.after(claim.release);
+    assert.equal(await claim.start(() => undefined), undefined);
+  }
+  const live = sweepModule.readPendingSweepFlowClaims(location, owner);
+  assert.equal(live.length, 4);
+  assert.equal(live.filter(claim => claim.instance === "core").length, 3);
+  assert.ok(live.some(claim => claim.instance === "peer" && claim.committed === true));
 });
 
 test("first flow publication trims queued claims before live and committed reviews", async t => {

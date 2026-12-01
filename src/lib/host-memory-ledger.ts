@@ -793,7 +793,10 @@ function judgeOwned(ctx: Context, entry: MemoryReservationEntry, listing: Proces
   return { keep: walked };
 }
 
-function generationEnded(ctx: Context, entry: MemoryReservationEntry): boolean {
+export function memoryLedgerGenerationEnded(
+  ctx: { instance: LedgerInstance; generation: ContainerGeneration },
+  entry: Pick<MemoryReservationEntry, "instance" | "instanceHostUnique" | "generation">,
+): boolean {
   if (entry.generation.containerId === ctx.generation.containerId) return entry.generation.initStart !== ctx.generation.initStart;
   // A NEW container id is this instance's own recycle only when both names are host-unique; otherwise
   // a sibling container sharing a basename could be mistaken for a previous generation.
@@ -963,7 +966,7 @@ function sweepWith(ctx: Context, deps: HostMemoryLedgerOptions): SweepResult {
     const { entry, path } = item;
     try {
       if (!sameGeneration(entry.generation, ctx.generation)) {
-        if (mayRelease && generationEnded(ctx, entry)) {
+        if (mayRelease && memoryLedgerGenerationEnded(ctx, entry)) {
           ctx.remove(path);
           forgetOwn(ctx, entry);
           released.push({ id: entry.id, rule: "generation-ended" });

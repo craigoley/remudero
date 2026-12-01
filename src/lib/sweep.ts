@@ -112,8 +112,9 @@ import {
 import { diagnoseBodyDefects, type BodyRepairDeps } from "./body-repair.js";
 import { RATCHET_JUDGE_DECIDED_STEP, armedRejudgeHold, judgeMergedRatchets, ratchetJudgeLedgerFields, ratchetReadsAnyPath, withheldRatchetFixRoute, type MergedRatchetJudgement, type SweepFixRoute } from "./merged-ratchet-verdict.js";
 import { MAX_PLAN_REPAIR_STRIKES, planCappedRepair, judgeCappedRepair } from "./classify.js";
-import { DEFAULT_ESTIMATE_MIB, defaultInstance, defaultMemoryLedgerLocation, defaultProbe as probeProcess, MEMORY_ADMISSION_LOCK_BUSY,
-  readMemoryLedger, withFlowWorkerClaim, withMemoryAdmissionLock, type FlowWorkerLaunchCheck, type HostMemoryReading } from "./host-memory-ledger.js";
+import { DEFAULT_ESTIMATE_MIB, defaultGeneration, defaultInstance, defaultMemoryLedgerLocation, defaultProbe as probeProcess,
+  MEMORY_ADMISSION_LOCK_BUSY, memoryLedgerGenerationEnded, readMemoryLedger, withFlowWorkerClaim, withMemoryAdmissionLock,
+  type ContainerGeneration, type FlowWorkerLaunchCheck, type HostMemoryReading, type LedgerInstance } from "./host-memory-ledger.js";
 import { ESTIMATE_LEARNING, classEstimate, classSurvival, classTypical, type LearnedEstimate, type Survival } from "./host-memory-learning.js";
 import { currentRunChildReservationId } from "./run-child-reservation.js";
 import {
@@ -16883,7 +16884,7 @@ export function claimFixAdmissionForPr(
   inherited?: InflightLockInfo,
   roundHoldsBranch?: () => boolean,
   flow?: {
-    limit?: number; location: ReturnType<typeof defaultMemoryLedgerLocation>; instance?: string;
+    limit?: number; location: ReturnType<typeof defaultMemoryLedgerLocation>; instance?: string; claimOwner?: SweepFlowClaimOwner;
     readCapacity?: () => { fix: number; runningFixes: number; pendingFixes: number } | undefined;
   },
 ): PrFixAdmission {
@@ -16927,7 +16928,7 @@ export function claimFixAdmissionForPr(
       if (flow?.instance === undefined) return undefined;
       try {
         flowSlot = publishPendingSweepFlowWorker(flow.location, flow.instance, "fix", {
-          hasPlan: () => flow.readCapacity === undefined || flow.readCapacity() !== undefined,
+          owner: flow.claimOwner, hasPlan: () => flow.readCapacity === undefined || flow.readCapacity() !== undefined,
         });
         if (flowSlot !== undefined) return undefined;
         return "flow allocation fix slot publication lost";
@@ -24002,6 +24003,7 @@ interface SweepFlowState {
 
 const FLOW_ALLOCATION_EXPIRED = "flow allocation expired during this pass — re-derived next pass";
 let sweepFlowMode: ReturnType<typeof readFlowAllocationMode>["mode"] | undefined;
+let sweepFlowGeneration: ContainerGeneration | undefined;
 
 function readSweepFlowState(path: string): SweepFlowState {
   try {
@@ -24024,6 +24026,7 @@ export function readSweepFlowPlan(input: {
   wipLimit: number;
   location?: ReturnType<typeof defaultMemoryLedgerLocation>;
   readOnly?: boolean;
+  claimOwner?: SweepFlowClaimOwner;
   readOccupancy?: () => Pick<FlowAllocationReading, "snapshots" | "registeredFlowClaims" | "occupiedByInstance" | "occupancy_read_error">;
 }): SweepFlowPlan | undefined {
   const { now, snapshots, hostWorkerBudget, wipLimit, readOnly, location = defaultMemoryLedgerLocation() } = input;
@@ -24055,7 +24058,7 @@ export function readSweepFlowPlan(input: {
     let allocation: SweepFlowPlan | undefined;
     if (instances.length > 0) {
       // The shared transaction distinguishes reservations already published from claims still waiting.
-      const claims = readPendingSweepFlowClaims(location);
+      const claims = readPendingSweepFlowClaims(location, input.claimOwner);
       const live = input.readOccupancy?.();
       const pending = countPendingSweepFlowWorkers(claims.filter(claim => !claim.committed), live?.registeredFlowClaims);
       const committed = countPendingSweepFlowWorkers(claims.filter(claim => claim.committed), live?.registeredFlowClaims);
@@ -24103,6 +24106,7 @@ const SWEEP_FLOW_WORKER_CLAIMS = {
 } as const;
 type PendingSweepFlowLane = keyof typeof SWEEP_FLOW_WORKER_CLAIMS;
 type PendingSweepFlowWorkers = ReadonlyMap<string, Record<PendingSweepFlowLane, number>>;
+export type SweepFlowClaimOwner = { instance: LedgerInstance; generation: ContainerGeneration };
 
 export function withSweepFlowAdmissionLock<T>(action: () => T, location: ReturnType<typeof defaultMemoryLedgerLocation>,
   onUnavailable?: (error: unknown) => T): T {
@@ -24129,11 +24133,14 @@ export interface SweepFlowWorkerClaim {
 
 export function publishPendingSweepFlowWorker(location: ReturnType<typeof defaultMemoryLedgerLocation>,
   instance: string, lane: PendingSweepFlowLane, options: {
+    owner?: SweepFlowClaimOwner;
     hasPlan?: () => boolean;
     beforeLaunch?: (reservationPublished?: boolean) => string | undefined;
   } = {}): SweepFlowWorkerClaim | undefined {
   const dir = join(location.dir, SWEEP_FLOW_WORKER_CLAIMS[lane]);
-  const owner = { instance, run_id: randomUUID(), pid: process.pid, host: hostname(), startedAt: systemClock.iso() };
+  const generation = options.owner?.generation ?? (sweepFlowGeneration ??= defaultGeneration());
+  const owner = { instance, instanceHostUnique: options.owner?.instance.hostUnique === true, generation,
+    run_id: randomUUID(), pid: process.pid, host: generation.containerId, startedAt: systemClock.iso() };
   const path = inflightLockPath(dir, owner.run_id);
   let id: string | undefined;
   try {
@@ -24196,7 +24203,14 @@ export function publishPendingSweepFlowWorker(location: ReturnType<typeof defaul
 
 type PendingSweepFlowClaim = { id: string; lane: PendingSweepFlowLane; instance: string; committed?: true };
 
-export function readPendingSweepFlowClaims(location = defaultMemoryLedgerLocation()): PendingSweepFlowClaim[] {
+interface SweepFlowClaimHolder extends InflightLockInfo {
+  instance?: string;
+  instanceHostUnique?: boolean;
+  generation?: Partial<ContainerGeneration>;
+  committed?: true;
+}
+
+export function readPendingSweepFlowClaims(location = defaultMemoryLedgerLocation(), owner?: SweepFlowClaimOwner): PendingSweepFlowClaim[] {
   const pending: PendingSweepFlowClaim[] = [];
   for (const lane of ["build", "review", "fix"] as const) {
     const dir = join(location.dir, SWEEP_FLOW_WORKER_CLAIMS[lane]);
@@ -24210,9 +24224,18 @@ export function readPendingSweepFlowClaims(location = defaultMemoryLedgerLocatio
     for (const name of files) {
       if (!/^[a-f0-9-]{36}\.lock$/.test(name)) continue;
       const claim = reclaimStaleLock(join(dir, name), {
-        parseHolder: raw => parseInflightLockInfo(raw) as (InflightLockInfo & { instance?: string; committed?: true }) | null,
-        // A sibling container's PID belongs to its namespace, even when its hostname looks like a container ID.
-        isStale: holder => isHolderStale(holder, { isPidAlive: defaultIsPidAlive, inContainer: () => false }),
+        parseHolder: raw => parseInflightLockInfo(raw) as SweepFlowClaimHolder | null,
+        isStale: holder => {
+          const { containerId, initStart } = holder.generation ?? {};
+          if (owner !== undefined && typeof holder.instance === "string" && typeof containerId === "string" &&
+              typeof initStart === "string" && (containerId !== owner.generation.containerId ||
+                (initStart !== "unknown" && owner.generation.initStart !== "unknown")) && memoryLedgerGenerationEnded(owner, {
+                instance: holder.instance, instanceHostUnique: holder.instanceHostUnique === true, generation: { containerId, initStart },
+              })) return true;
+          // A live peer's PID belongs to its own namespace, regardless of the hostname's shape.
+          return isHolderStale(holder, { isPidAlive: defaultIsPidAlive, inContainer: () => false,
+            ...(owner === undefined ? {} : { hostname: () => owner.generation.containerId }) });
+        },
       });
       if (claim.outcome !== "live" || claim.holder.instance === undefined) continue;
       pending.push({ id: claim.holder.run_id, lane, instance: claim.holder.instance, committed: claim.holder.committed });
@@ -24237,7 +24260,9 @@ function sweepFlowIdentity(deps: SweepDeps) {
   const snapshot = deps.flowSnapshot;
   const location = (snapshot?.location ?? defaultMemoryLedgerLocation)();
   const root = snapshot?.root ?? dirname(dirname(deps.ledgerPath));
-  return { location, instance: (snapshot?.instance ?? defaultInstance)(root).name };
+  const instance = (snapshot?.instance ?? defaultInstance)(root);
+  const generation = sweepFlowGeneration ??= defaultGeneration();
+  return { location, instance: instance.name, claimOwner: { instance, generation } };
 }
 
 function sweepFlowAllocationMode(deps: SweepDeps) {
@@ -24249,13 +24274,13 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number, 
   const mode = sweepFlowAllocationMode(deps);
   if (mode !== "enforce") return undefined;
   const now = at ?? deps.now?.() ?? systemClock.now();
-  const { location, instance } = sweepFlowIdentity(deps);
+  const { location, instance, claimOwner } = sweepFlowIdentity(deps);
   const read = createFlowAllocationReader({ dir: location.dir });
   const { snapshots, unreadable_snapshots } = read(now);
   let plan: SweepFlowPlan | undefined;
   try {
     plan = readSweepFlowPlan({ location, now, snapshots, hostWorkerBudget: policy.reviewCapacity.hostWorkerBudget,
-      wipLimit: policy.wipLimit, readOnly, readOccupancy: () => read(now) });
+      wipLimit: policy.wipLimit, readOnly, claimOwner, readOccupancy: () => read(now) });
   } catch (error) {
     const hostWorkerBudget = policy.reviewCapacity.hostWorkerBudget;
     if (deps.log) deps.log("flow.allocation", {
@@ -24265,7 +24290,7 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number, 
     return undefined;
   }
   if (plan === undefined) return undefined;
-  const claims = readPendingSweepFlowClaims(location);
+  const claims = readPendingSweepFlowClaims(location, claimOwner);
   // A claim is published before launch and stays counted until a matching reservation registers.
   const { snapshots: liveSnapshots, registeredFlowClaims, occupiedByInstance, occupancy_read_error } = read(now);
   const pending = countPendingSweepFlowWorkers(claims, registeredFlowClaims);
@@ -24296,7 +24321,7 @@ function claimSweepFlowReview(deps: SweepDeps, policy: SweepPolicy):
   { claim?: SweepFlowWorkerClaim; governed?: boolean; reason?: string } {
   if (deps.dryRun || sweepFlowAllocationMode(deps) !== "enforce") return {};
   try {
-    const { location, instance } = sweepFlowIdentity(deps);
+    const { location, instance, claimOwner } = sweepFlowIdentity(deps);
     const hasPlan = () => readSweepFlowShares(deps, policy, undefined, true) !== undefined;
     const publish = (storageFault?: unknown) => {
       const current = readSweepFlowShares(deps, policy, undefined, true);
@@ -24308,7 +24333,7 @@ function claimSweepFlowReview(deps: SweepDeps, policy: SweepPolicy):
         return { reason: `flow allocation review share ${current.review} exhausted — review remains queued` };
       }
       // An ordinary admission still needs a marker so an allocation published during its wait sees it.
-      const claim = publishPendingSweepFlowWorker(location, instance, "review", { hasPlan });
+      const claim = publishPendingSweepFlowWorker(location, instance, "review", { owner: claimOwner, hasPlan });
       return claim === undefined ? { reason: "flow allocation review slot publication lost" }
         : { claim, governed: current !== undefined };
     };
