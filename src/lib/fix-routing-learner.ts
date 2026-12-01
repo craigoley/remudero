@@ -57,7 +57,9 @@ export interface FixArmEvidence {
   priorWeight: number;
   halfLifeMs: number;
   /** W1-T15387: present only when the caller named a context; per arm key (provider NUL model), each level's evidence. */
-  context?: { routed: FixRoutingContext; levels: Map<string, FixContextEvidence> };
+  context?: { routed: FixRoutingContext; levels: Map<string, FixContextEvidence>;
+    /** Every arm's decayed rounds on everything BUT the routed kind of red: the arms' common prior in this context. */
+    pool: { acceptedWeight: number; refusedWeight: number } };
 }
 
 const text = (value: unknown): string | undefined => (typeof value === "string" && value.length > 0 ? value : undefined);
@@ -87,7 +89,8 @@ export type FixContextLevel = (typeof FIX_CONTEXT_LEVELS)[number];
 /** One arm's context evidence: each level's rounds, and `lifted`, their decayed weight taken out of the arm's base. */
 export type FixContextEvidence = Partial<Record<FixContextLevel | "lifted", FixLevelStats>>;
 
-const SHARD_INDEX = /\s*\(?\b\d+\s*(?:\/|of)\s*\d+\)?/g;
+// Only a PARENTHESIZED index is a shard: `ci-shard (3/16)`, `Lint (2 of 4)`. A bare `20/22` names a different check.
+const SHARD_INDEX = /\s*\(\s*\d+\s*(?:\/|of)\s*\d+\s*\)/g;
 /** The CodeQL results check, and the per-alert red the sweep names `CodeQL alert #<n> (<rule>)` for the same scanner. */
 const isCodeqlCheck = (folded: string) => folded === "codeql" || /^codeql alert #\d+ \(.+\)$/.test(folded);
 
@@ -177,6 +180,7 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
   // W1-T15387: each round's red kind, family and round index, from the fix.dispatch row its fix.done shares a round_id with.
   const dispatched = new Map<string, { kind: FixRedKind; family: string; bucket: 1 | 2 | 3; subject?: string }>();
   const levels = new Map<string, FixContextEvidence>();
+  const pool = { acceptedWeight: 0, refusedWeight: 0 };
   let routed: FixRoutingContext | undefined;
   const target = routingSubject(round?.taskId, round?.prUrl);
   const legacyTask = routingSubject(round?.taskId, undefined);
@@ -204,7 +208,11 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
   }
   const foldContext = (key: string, row: Row, weight: number, reward: number) => {
     const round = dispatched.get(text(row.round_id) ?? "");
-    if (!routed || !round || round.kind !== routed.kind) return;
+    if (!routed || !round || round.kind !== routed.kind) {
+      pool.acceptedWeight += weight * reward;
+      pool.refusedWeight += weight * (1 - reward);
+      return;
+    }
     const entry = levels.get(key) ?? {};
     const add = (level: FixContextLevel | "lifted", w: number) => {
       const stats = entry[level] ?? { acceptedWeight: 0, refusedWeight: 0, nEff: 0, rounds: 0 };
@@ -214,13 +222,12 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
       stats.rounds += 1;
       entry[level] = stats;
     };
-    // The levels are DISJOINT, so no round is counted twice: this PR's own rounds against this kind of red, else
-    // rounds at the same family and round bucket, else the rest of the kind. `lifted` is the decayed weight each
+    // Every round of the kind counts at its family (same family and round bucket) or kind level, on every PR alike;
+    // this PR's own rounds ALSO count at `local`, in full and undecayed, so this PR's posterior is any other PR's plus
+    // its own record: an arm that keeps failing HERE loses more of its share HERE. `lifted` is the decayed weight each
     // takes out of the arm's base, so the base is the arm's record on everything else.
-    // This PR's own rounds weigh in full, undecayed: an arm that keeps failing HERE loses its share HERE.
     if (round.subject !== undefined && (round.subject === target || round.subject === legacyTask)) add("local", 1);
-    else if (round.family === routed.family && round.bucket === routed.roundBucket) add("family", weight);
-    else add("kind", weight);
+    add(round.family === routed.family && round.bucket === routed.roundBucket ? "family" : "kind", weight);
     add("lifted", weight);
     levels.set(key, entry);
   };
@@ -280,27 +287,42 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
     priorMean: Math.min(Math.max(mean, PRIOR_MEAN_EPSILON), 1 - PRIOR_MEAN_EPSILON),
     priorWeight: FIX_ROUTING_PRIOR_WEIGHT,
     halfLifeMs: FIX_ROUTING_HALF_LIFE_MS,
-    ...(routed ? { context: { routed, levels } } : {}),
+    ...(routed ? { context: { routed, levels, pool } } : {}),
   };
 }
 
 /**
- * W1-T15387: walk an arm's posterior down its context levels. `alpha`/`beta` are the arm's context-free posterior; the
- * context's own rounds are first taken out, leaving the arm's base. Each level with rounds then takes the level
- * above's posterior mean as its prior, at the lane's prior weight, plus its own (disjoint) evidence; a level with no
- * rounds passes the level above through unchanged. So a context the ledger has never seen routes exactly as the
- * context-free learner did, and no round is counted twice. PURE.
+ * W1-T15387: how much one round at each context level counts toward an arm's posterior in that context. This PR's own
+ * rounds count twice and undecayed; rounds at the same family and round bucket count once, decayed; the rest of the
+ * kind counts half. Own rounds count at `local` ON TOP of their family or kind level. One prior and one sum, never a
+ * level-by-level reset (OBSERVED 2026-12-01 review of 26c0bcb67: a chained reset let one isolated family round outweigh
+ * a PR's own rounds).
  */
-export function contextualPosterior(alpha: number, beta: number,
-  levels: FixContextEvidence | undefined, priorWeight: number): { alpha: number; beta: number } {
-  // The arm's base is its record outside this context; the levels then add the context's rounds, coarsest first.
-  let a = alpha - (levels?.lifted?.acceptedWeight ?? 0), b = beta - (levels?.lifted?.refusedWeight ?? 0);
+export const FIX_CONTEXT_LEVEL_WEIGHT: Record<FixContextLevel, number> = { local: 2, family: 1, kind: 0.5 };
+
+/**
+ * W1-T15387: an arm's posterior in the routed context. An arm with no round of this kind of red keeps its context-free
+ * posterior unchanged, so a context the ledger has never seen routes exactly as before. Otherwise the prior is the
+ * LANE's record on every OTHER kind of red (`pool`, all arms), the same for every arm, at the lane's prior weight; never
+ * the arm's own record on other kinds, which says little about this kind (OBSERVED 2026-11-30: one arm's later-red
+ * share was 66% on ci and 16% on review). Its own rounds of the kind are then added at their level's weight.
+ * PURE.
+ */
+export function contextualPosterior(alpha: number, beta: number, levels: FixContextEvidence | undefined, priorWeight: number,
+  pool?: { acceptedWeight: number; refusedWeight: number }): { alpha: number; beta: number } {
+  const rounds = FIX_CONTEXT_LEVELS.reduce((sum, level) => sum + (levels?.[level]?.rounds ?? 0), 0);
+  if (rounds === 0) return { alpha, beta };
+  // The prior holds no round of the routed kind, so a round of this kind enters once, at its levels below: it cannot
+  // also move the prior, which every arm and every PR share (OBSERVED 2026-12-01 review of 26c0bcb67: counted in both,
+  // a small pool let one refusal move another PR's posterior more than its own PR's).
+  const pooled = (pool?.acceptedWeight ?? 0) + (pool?.refusedWeight ?? 0);
+  const mean = pooled > 1e-9 ? pool!.acceptedWeight / pooled : 0.5;
+  let a = priorWeight * mean, b = priorWeight * (1 - mean);
   for (const level of FIX_CONTEXT_LEVELS) {
     const stats = levels?.[level];
-    if (!stats || stats.rounds === 0) continue;
-    const mean = a / (a + b);
-    a = priorWeight * mean + stats.acceptedWeight;
-    b = priorWeight * (1 - mean) + stats.refusedWeight;
+    if (!stats) continue;
+    a += FIX_CONTEXT_LEVEL_WEIGHT[level] * stats.acceptedWeight;
+    b += FIX_CONTEXT_LEVEL_WEIGHT[level] * stats.refusedWeight;
   }
   return { alpha: a, beta: b };
 }
@@ -364,7 +386,8 @@ export function fixRoutingWeights(
     const acceptedWeight = stats?.acceptedWeight ?? 0;
     const refusedWeight = stats?.refusedWeight ?? 0;
     const { alpha, beta } = contextualPosterior(evidence.priorWeight * evidence.priorMean + acceptedWeight,
-      evidence.priorWeight * (1 - evidence.priorMean) + refusedWeight, evidence.context?.levels.get(key), evidence.priorWeight);
+      evidence.priorWeight * (1 - evidence.priorMean) + refusedWeight, evidence.context?.levels.get(key), evidence.priorWeight,
+      evidence.context?.pool);
     arms.push({
       provider: candidate.provider,
       model,
@@ -392,7 +415,12 @@ export function fixRoutingWeights(
   }
   // The row names EVERY arm the evidence holds for a provider in play, drawn or not, so no acceptance rate is hidden.
   for (const stats of evidence.arms) {
-    if (seen.has(`${stats.provider}\u0000${stats.model}`) || !served.has(stats.provider)) continue;
+    const key = `${stats.provider}\u0000${stats.model}`;
+    if (seen.has(key) || !served.has(stats.provider)) continue;
+    // W1-T15387: an arm this provider did not serve still shows the posterior and levels it would have drawn from.
+    const levels = evidence.context?.levels.get(key);
+    const { alpha, beta } = contextualPosterior(evidence.priorWeight * evidence.priorMean + stats.acceptedWeight,
+      evidence.priorWeight * (1 - evidence.priorMean) + stats.refusedWeight, levels, evidence.priorWeight, evidence.context?.pool);
     arms.push({
       provider: stats.provider,
       model: stats.model,
@@ -400,9 +428,10 @@ export function fixRoutingWeights(
       acceptedWeight: stats.acceptedWeight,
       refusedWeight: stats.refusedWeight,
       nEff: stats.nEff,
-      alpha: evidence.priorWeight * evidence.priorMean + stats.acceptedWeight,
-      beta: evidence.priorWeight * (1 - evidence.priorMean) + stats.refusedWeight,
+      alpha,
+      beta,
       draw: null,
+      ...(levels ? { levels } : {}),
     });
   }
   const nEffMin = served.size > 0 ? Math.min(...[...served.values()].map((arm) => arm.nEff)) : 0;
@@ -454,6 +483,16 @@ export interface FixProviderProbability {
 export function fixRoutingContextFields(context: FixRoutingContext): Record<string, unknown> {
   return { kind: context.kind, family: context.family, round_bucket: context.roundBucket,
     ...(context.taskId ? { task_id: context.taskId } : {}), ...(context.prUrl ? { pr_url: context.prUrl } : {}) };
+}
+
+/**
+ * W1-T15387: a decision where the learner stood aside (economy-first, operator preference) names no arms, so its
+ * row carries the routed context and every arm's recorded levels, keyed `provider/model`.
+ */
+export function fixStoodAsideContextFields(context: NonNullable<FixArmEvidence["context"]>): Record<string, unknown> {
+  const levels: Record<string, FixContextEvidence> = {};
+  for (const [key, entry] of context.levels) levels[key.replace("\u0000", "/")] = entry;
+  return { context: fixRoutingContextFields(context.routed), ...(context.levels.size > 0 ? { context_levels: levels } : {}) };
 }
 
 /** The `fix.routing_decision` ledger fields. `applied: false` names why the learner stood aside. */

@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { fixCommandHelpers, type FixCommandHost } from "#src/cli/commands/fix.js";
 import {
@@ -171,7 +174,7 @@ test("W1-T15387 criterion 6: the fix.routing_decision row names the context and 
     { provider: "claude", headroom: 0.5, learned: 0.5, final: 0.5 }], selected: CLAUDE });
   assert.deepEqual(fields.context, { kind: "review-semantic", family: "", round_bucket: 2, task_id: "W1-T7" });
   const codex = (fields.arms as Record<string, unknown>[]).find(a => a.provider === "codex")!;
-  assert.deepEqual(Object.keys(codex.context_levels as object).sort(), ["lifted", "local"]);
+  assert.deepEqual(Object.keys(codex.context_levels as object).sort(), ["kind", "lifted", "local"]);
   assert.deepEqual(fixRoutingContextFields(weights.context!), fields.context);
 });
 
@@ -186,6 +189,90 @@ test("W1-T15387 criterion 6: a decision row where the learner stood aside names 
   const learned = await fixCommandHelpers(NO_HOST).fixLearnedArmsFor(ledger, { strike: 2, round: "reviewer-unmet" },
     { taskId: "W1-T7", kind: "review-semantic", family: "" });
   learned!.onDecision!({ learner: "fix-routing", applied: false, reason: "fix-economy-first" });
-  assert.deepEqual(logged, [{ strike: 2, round: "reviewer-unmet", learner: "fix-routing", applied: false, reason: "fix-economy-first",
-    context: { kind: "review-semantic", family: "", round_bucket: 2, task_id: "W1-T7" } }]);
+  assert.equal(logged.length, 1);
+  const row = logged[0]!;
+  assert.deepEqual({ ...row, context_levels: undefined }, { strike: 2, round: "reviewer-unmet", learner: "fix-routing", applied: false,
+    reason: "fix-economy-first", context: { kind: "review-semantic", family: "", round_bucket: 2, task_id: "W1-T7" }, context_levels: undefined });
+  const levels = row.context_levels as Record<string, Record<string, { rounds: number }>>;
+  assert.deepEqual(Object.keys(levels), [`codex/${CODEX.model}`], "the stood-aside row keeps each arm's recorded levels");
+  assert.equal(levels[`codex/${CODEX.model}`]!.local!.rounds, 1);
+});
+
+test("W1-T15387 criterion 2: a 1-of-3 review record ranks below a 2-of-3 one however strong the arm's CI record", () => {
+  const rows = [
+    ...times(10, () => round(CODEX, "W1-T1", CI, "success")),
+    ...round(CODEX, "W1-T2", REVIEW, "success"), ...times(2, () => round(CODEX, "W1-T3", REVIEW, "commit_refused")),
+    ...times(2, () => round(CLAUDE, "W1-T4", REVIEW, "success")), ...round(CLAUDE, "W1-T5", REVIEW, "commit_refused"),
+    ...times(4, () => round(CLAUDE, "W1-T6", CI, "commit_refused")),
+  ];
+  const review = fixRoutingWeights(fixArmEvidence(rows, NOW, { taskId: "W1-T9", kind: "review-semantic", family: "" }), CANDIDATES, "s");
+  assert.ok(mean(armOf(review, CLAUDE)) > mean(armOf(review, CODEX)),
+    `claude ${mean(armOf(review, CLAUDE))} must lead codex ${mean(armOf(review, CODEX))} on a review round`);
+  const ci = fixRoutingWeights(fixArmEvidence(rows, NOW, { taskId: "W1-T9", kind: "ci", family: SHARD }), CANDIDATES, "s");
+  assert.ok(mean(armOf(ci, CODEX)) > mean(armOf(ci, CLAUDE)), "codex keeps its lead on a CI round");
+});
+
+test("W1-T15387 criterion 3: one more refusal on this PR lowers the arm's posterior here at least as much as on another PR", () => {
+  const LINT = { mode: "ci-log", ci_failures: ["Lint"] };
+  const codexMean = (rows: Record<string, unknown>[], task: string) =>
+    mean(armOf(fixRoutingWeights(fixArmEvidence(rows, NOW, { taskId: task, kind: "review-semantic", family: "" }), CANDIDATES, "s"), CODEX));
+  const drops = (ledger: (flip: boolean) => Record<string, unknown>[]) => {
+    const [kept, flipped] = [ledger(false), ledger(true)];
+    return { own: codexMean(kept, "W1-T7") - codexMean(flipped, "W1-T7"), other: codexMean(kept, "W1-T8") - codexMean(flipped, "W1-T8") };
+  };
+  // OBSERVED 2026-12-01 at 26c0bcb67: on this ledger the flip lowered W1-T8's posterior by more than W1-T7's own.
+  const observed = drops(flip => { n = 0; return [
+    ...round(CLAUDE, "W1-T7", REVIEW, "commit_refused"), ...round(CODEX, "W1-T8", LINT, "commit_refused"),
+    ...round(CLAUDE, "W1-T9", LINT, "commit_refused"), ...round(CLAUDE, "W1-T8", REVIEW, "success"),
+    ...round(CODEX, "W1-T7", REVIEW, "commit_refused"), ...round(CLAUDE, "W1-T7", REVIEW, "success"),
+    ...round(CODEX, "W1-T9", REVIEW, "commit_refused"), ...round(CLAUDE, "W1-T8", LINT, "commit_refused"),
+    ...round(CLAUDE, "W1-T8", LINT, "success"), ...round(CLAUDE, "W1-T8", REVIEW, "success"),
+    ...round(CODEX, "W1-T7", REVIEW, flip ? "commit_refused" : "success")]; });
+  assert.ok(observed.other > 0 && observed.own >= observed.other, `own ${observed.own} vs other ${observed.other}`);
+  // And on every one of a seeded sweep of small ledgers, the tiny-pool case where a shared prior could tip it.
+  let state = 7;
+  const rnd = () => (state = (state * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const reds = [REVIEW, LINT, { mode: "ci-log", ci_failures: ["Test"] }];
+  for (let trial = 0; trial < 300; trial++) {
+    const spec = Array.from({ length: 2 + Math.floor(rnd() * 10) }, () => ({ arm: rnd() < 0.5 ? CODEX : CLAUDE,
+      task: ["W1-T7", "W1-T8", "W1-T9"][Math.floor(rnd() * 3)]!, red: reds[Math.floor(rnd() * 3)]!, ok: rnd() < 0.5 }));
+    spec.push({ arm: CODEX, task: "W1-T7", red: REVIEW, ok: true });
+    const d = drops(flip => { n = 0; return spec.flatMap((r, i) =>
+      round(r.arm, r.task, r.red, (flip && i === spec.length - 1) || !r.ok ? "commit_refused" : "success")); });
+    assert.ok(d.own >= d.other - 1e-12, `trial ${trial}: own ${d.own} < other ${d.other}`);
+  }
+});
+
+test("W1-T15387 criterion 4: every fix.dispatch writer names the PR, so a taskless PR's rounds count on it", () => {
+  const source = readFileSync(join(REPO_ROOT, "src/cli/commands/fix.ts"), "utf8");
+  const writers = source.split('deps.log("fix.dispatch", {').slice(1).map(chunk => chunk.slice(0, chunk.indexOf("});")));
+  assert.ok(writers.length >= 3, `expected the body-repair, merge-start-failed and ordinary writers, saw ${writers.length}`);
+  for (const writer of writers) assert.match(writer, /repair_pr_url: opts\.prUrl/, writer.slice(0, 200));
+  // A taskless PR's merge-start-failed dispatch, keyed by its URL, starts this PR's bucket over a sibling's.
+  const url = "https://github.com/o/r/pull/41";
+  const rows = [{ ts: new Date(NOW - 60_000).toISOString(), step: "fix.dispatch", task_id: "PR-41", round_id: "m1", repair_pr_url: url, ...CI }];
+  const evidence = fixArmEvidence(rows, NOW, { taskId: "PR-41", prUrl: url, kind: "ci", family: SHARD });
+  assert.equal(evidence.context?.routed.roundBucket, 2);
+});
+
+test("W1-T15387 criterion 5: a shard-range label is part of the check name, not a shard index", () => {
+  assert.notDeepEqual(fixRedKindOf({ mode: "ci-log", ci_failures: ["node compatibility 20/22 smoke"] }),
+    fixRedKindOf({ mode: "ci-log", ci_failures: ["node compatibility smoke"] }));
+  assert.deepEqual(fixRedKindOf({ mode: "ci-log", ci_failures: ["ci-shard (3/16)"] }), fixRedKindOf({ mode: "ci-log", ci_failures: ["ci-shard (7 of 16)"] }));
+});
+
+test("W1-T15387 criterion 6: an arm its provider did not serve still shows its contextual posterior and levels", () => {
+  const other = { provider: "codex", model: "gpt-older" };
+  const rows = [...times(3, () => round(other, "W1-T7", REVIEW, "commit_refused")), ...round(CODEX, "W1-T1", CI, "success")];
+  const evidence = fixArmEvidence(rows, NOW, { taskId: "W1-T7", kind: "review-semantic", family: "" });
+  const weights = fixRoutingWeights(evidence, CANDIDATES, "s");
+  const fields = fixRoutingDecisionFields({ weights, probabilities: [{ provider: "codex", headroom: 0.5, learned: 0.5, final: 0.5 },
+    { provider: "claude", headroom: 0.5, learned: 0.5, final: 0.5 }], selected: CLAUDE });
+  const older = (fields.arms as Record<string, unknown>[]).find(a => a.model === "gpt-older")!;
+  assert.equal(older.draw, null);
+  assert.deepEqual(older.context_levels, evidence.context!.levels.get(`codex\u0000gpt-older`));
+  const stats = evidence.arms.find(a => a.model === "gpt-older")!;
+  assert.deepEqual({ alpha: older.alpha, beta: older.beta }, contextualPosterior(evidence.priorWeight * evidence.priorMean + stats.acceptedWeight,
+    evidence.priorWeight * (1 - evidence.priorMean) + stats.refusedWeight, evidence.context!.levels.get(`codex\u0000gpt-older`),
+    evidence.priorWeight, evidence.context!.pool));
 });

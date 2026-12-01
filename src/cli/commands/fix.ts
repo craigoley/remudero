@@ -52,7 +52,7 @@ import { captureCiRemedyComponent, recordCiRemedyExecution, upsertCiRemedyRoundC
 import { loadPlan, loadPlanAtRefAsync, visibleCriteria, type AcceptanceCriterion, type Plan } from "../../lib/plan.js";
 import { loadMounts, mountsPath, type Mount } from "../../lib/mounts.js";
 import { codexCapabilityBelow, codexCapabilityForRequestedModel } from "../../lib/worker-provider.js";
-import { fixArmEvidence, fixRedKindOf, fixRoutingContextFields, fixRoutingWeights, invalidateFixRoutingEvidence, readFixRoutingRows, type FixLearnedArms, type FixRoutingContext } from "../../lib/fix-routing-learner.js";
+import { fixArmEvidence, fixRedKindOf, fixStoodAsideContextFields, fixRoutingWeights, invalidateFixRoutingEvidence, readFixRoutingRows, type FixLearnedArms, type FixRoutingContext } from "../../lib/fix-routing-learner.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FIX_TASK_TYPE, SKILL_WITHHOLDING_SHARE, skillWithheldUnderRetirement, stagedSkillRetirements } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
@@ -1649,7 +1649,7 @@ async function fixLearnedArmsFor(
     weigh: (candidates, seed) => fixRoutingWeights(evidence, candidates, seed),
     // W1-T15387: a row where the learner stood aside names the routed context too.
     onDecision: (fields) => ledger.log("fix.routing_decision", { ...strike,
-      ...(evidence.context ? { context: fixRoutingContextFields(evidence.context.routed) } : {}), ...fields }),
+      ...(evidence.context ? fixStoodAsideContextFields(evidence.context) : {}), ...fields }),
   };
 }
 
@@ -3787,6 +3787,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           // regime turned "executed", however many were spent (this task's rationale, §1/§2).
           const verdictRegime = strikeRegimeForDispatch(review.criteria);
           deps.log("fix.dispatch", {
+            repair_pr_url: opts.prUrl,
             strike: strikes,
             strike_cap: opts.strikeCap,
             unmet_count: 0,
@@ -5115,8 +5116,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const refusal = merged.reason ?? "the merge of current main did not start (no reason reported)";
         consecutiveMergeRefusalReasons.push(refusal);
         strikes = attempt;
+        // A taskless PR's rounds are counted by this URL (W1-T15387).
         deps.log("fix.dispatch", {
-          round_id: roundId,
+          round_id: roundId, repair_pr_url: opts.prUrl,
           strike: attempt, strike_cap: opts.strikeCap, unmet_count: unmet.length, round, mode: fixMode,
           verdict_regime: verdictRegime, head_sha: priorHeadSha, reason: refusal,
           conflicted_files: conflictedFilePaths(currentMergeConflict), ...conflictBaseField(),
@@ -5592,6 +5594,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (renameRefusal || (fixAction.kind !== "scope-needed" && (!harnessCommitRefused || mergeCommitRefused || markerCommitRefused || censusCheck?.refusal !== undefined))) strikes = attempt;
       deps.log("fix.dispatch", {
         round_id: roundId,
+        repair_pr_url: opts.prUrl,
         ...fixReceipt.joinFields(),
         ...startFields(),
         strike: attempt,
