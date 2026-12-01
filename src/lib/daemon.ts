@@ -157,6 +157,7 @@ import {
   drainDetachedSweepActions,
   abandonDetachedSweepAction,
   drainInFlightReviews,
+  holdReviewIntake,
   inFlightReviewCount,
   inboxDraftBatchesInFlight,
   inFlightReviewRunsNow,
@@ -6040,14 +6041,24 @@ export async function runDaemon(
     for (const child of children.values()) child.detach?.();
     if (failures.length) throw new AggregateError(failures, "owned daemon cleanup failed");
   };
-  const summary = async (stopReason: DaemonStopReason, stopDetail?: string, reporting: SettlementReporting = createSettlementReporting()): Promise<DaemonSummary> => {
+  // W1-T15435: the exit's stop intake. Review refills close (as the stop drain's own close does) and light passes admit
+  // no review, together with the PR action pump below, all BEFORE the wait on a detached judge: a review settling while
+  // `rmd stop` waited on a judge refilled its lane and started a review the exit then lost (host review, 2026-12-01).
+  // In-flight reviews still drain. The hold lifts once the summary has settled.
+  const summary = async (stopReason: DaemonStopReason, stopDetail?: string, reporting?: SettlementReporting): Promise<DaemonSummary> => {
+    const releaseReviewIntake = holdReviewIntake(`daemon exiting (${stopReason}); review intake is closed`);
+    try { return await settleSummary(stopReason, stopDetail, reporting); }
+    finally { releaseReviewIntake(); }
+  };
+  const settleSummary = async (stopReason: DaemonStopReason, stopDetail?: string, reporting: SettlementReporting = createSettlementReporting()): Promise<DaemonSummary> => {
     const report = reporting.report;
     // W1-T15435: a run that ends for any reason but a decided restart waits for its detached lifetime-pressure judging,
     // so a bounded `rmd daemon --max N` never exits under a pending judge and drops its failed row. A restart leaves
     // the judging to its successor (W1-T14788): its selection re-signals every pressured task.
     // The wait shares the stop drain's bound; a judging still running past it is named, never silently cut.
-    // It runs AFTER the owned services close: the PR action pump open during the wait started a Console review queued
-    // after `rmd stop` (host review, 2026-12-01). A failed close still waits, then throws as before.
+    // It runs AFTER the stop intake: review intake is held by `summary`, and the owned services (the PR action pump among
+    // them) close first, since a pump open during the wait started a Console review queued after `rmd stop` (host review,
+    // 2026-12-01). A failed close still waits, then throws as before.
     const awaitDetachedJudging = async (): Promise<void> => {
       if (stopReason === "stale" || stopReason === "heap_pressure" || lifetimePressure.judging.size === 0) return;
       let bound: ReturnType<typeof setTimeout> | undefined;

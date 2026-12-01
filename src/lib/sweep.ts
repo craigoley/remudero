@@ -33225,7 +33225,22 @@ const inFlightNote = (inFlight: number): string => (inFlight > 0 ? `, in-flight 
 // Closed by `drainInFlightReviews` (an exit), reopened by the next light pass.
 let lightPassRefillsClosed = false;
 let lightPassRefillEpoch = 0;
-registerProcessExitLatch("light-pass-refills", () => { lightPassRefillsClosed = false; }); // W1-T13363
+/** W1-T15435: the daemon's stop holds review intake while it waits on a detached judge; no light pass reopens it. */
+const reviewIntakeHolds = new Map<symbol, string>();
+registerProcessExitLatch("light-pass-refills", () => { lightPassRefillsClosed = false; reviewIntakeHolds.clear(); }); // W1-T13363
+const reviewIntakeHeldBy = (): string | undefined => reviewIntakeHolds.values().next().value;
+
+/** W1-T15435 — A STOP CLOSES REVIEW INTAKE BEFORE IT WAITS. `rmd stop` with a lifetime-pressure judge pending waits on
+ *  the judge before {@link drainInFlightReviews}; a review settling in that wait refilled its lane and started a review
+ *  the exit then lost (host review, 2026-12-01). The hold closes refills as the drain does, and while it stands a light
+ *  pass neither reopens them nor admits a review. In-flight reviews run on. The returned release lifts this hold. */
+export function holdReviewIntake(detail: string): () => void {
+  const hold = Symbol(detail);
+  reviewIntakeHolds.set(hold, detail);
+  lightPassRefillsClosed = true;
+  lightPassRefillEpoch++;
+  return () => { reviewIntakeHolds.delete(hold); };
+}
 
 const lightPassActionScope = new AsyncLocalStorage<{ onMemoryWait: () => void }>();
 const lightPassMemoryWaits = new Map<string, { sinceMs: number }>();
@@ -33637,7 +33652,7 @@ async function runSweepLightPassCore(
   let openEscalations: Promise<OpenIssue[]> | undefined;
   if (readOpenEscalations) deps = { ...deps,
     readOpenEscalations: () => openEscalations ??= Promise.resolve().then(readOpenEscalations) };
-  if (!deps.restartAdmission) lightPassRefillsClosed = false;
+  if (!deps.restartAdmission && reviewIntakeHeldBy() === undefined) lightPassRefillsClosed = false;
   // W1-T526/W1-T2792 — THE QUEUE-ADMISSION RULE. The light pass admits at most the existing
   // `reviewLanes` semantic width, never the old hidden hard-coded one. Every other PR's own
   // `deps.actionable` is wrapped so its disposition is still reconciled and its loss attributable.
@@ -33712,8 +33727,8 @@ async function runSweepLightPassCore(
   recordReviewOrderShadow(deps, selectionLedgerLines, reviewAdmissionCandidates(unreserved, policy, now, outcomes),
     selected.spawning, now, semanticBound);
   const latchHeld = new Set<number>();
-  const admitAfterLatch = (pr: OpenPrView): boolean =>
-    deps.restartAdmission?.(reviewsInPlanLane(pr) ? "plan-review" : "review", "light") !== false || !latchHeld.add(pr.prNumber);
+  const admitAfterLatch = (pr: OpenPrView): boolean => (reviewIntakeHeldBy() === undefined
+    && deps.restartAdmission?.(reviewsInPlanLane(pr) ? "plan-review" : "review", "light") !== false) || !latchHeld.add(pr.prNumber);
   const spawning = selected.spawning.filter(admitAfterLatch);
   const planFilings = selected.planFilings.filter(admitAfterLatch);
   publishLightPassReviewDemand(demandCandidates, spawning, policy, now, outcomes, deps);
@@ -33923,7 +33938,8 @@ async function runSweepLightPassCore(
               standDownReasonFor: (d) =>
                 isReviewLaneDisposition(d)
                   ? (latchHeld.has(pr.prNumber)
-                      ? (deps.restartAdmission?.heldBy !== undefined ? `not admitted this pass: ${deps.restartAdmission.heldBy}`
+                      ? (reviewIntakeHeldBy() !== undefined ? `not admitted this pass: ${reviewIntakeHeldBy()}`
+                        : deps.restartAdmission?.heldBy !== undefined ? `not admitted this pass: ${deps.restartAdmission.heldBy}`
                         : "not admitted this pass: restart latched, and the review would outlast its drain")
                       : heldElsewhere.has(lightPassHeadKey(pr))
                       // W1-T7955: the review is running, admitted by an overlapping pass — not a lost admission.
