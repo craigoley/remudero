@@ -802,11 +802,16 @@ const hostedLaunchCases = {
   "failed flow read": /admission failed closed/,
   "plan with room": undefined,
   "no fresh plan": undefined,
+  "expired full plan": /semantic post-review admission bound 0/,
+  "expired light plan": /semantic post-review admission bound 0/,
+  "expired plan with ordinary room": undefined,
 } as const;
 
 for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
   const lane = scenario === "zero-slot fix plan" ? "fix" : "review";
   const noSlot = scenario === "zero-slot plan" || lane === "fix";
+  const expiresWhileWaiting = scenario.startsWith("expired");
+  const ordinaryUsers = expiresWhileWaiting && standDown !== undefined ? 2 : 0;
   test(`a hosted ${lane} waiting for memory rechecks flow at launch with ${scenario}`, { timeout: 15_000 }, async t => {
     const { dir, mode, publish, sweep, dispositions } = fixture(t);
     mode("enforce");
@@ -819,19 +824,27 @@ for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
     writeFileSync(join(engineDir, "engine.json"), JSON.stringify({ sha, sourceHash, builtAt: 1 }));
     writeFileSync(entry, `console.log('detached-work-v1:${lane === "fix" ? "fix-dispatch" : "review"}');`);
     const rows: Array<Record<string, unknown>> = [];
-    const log = (step: string, fields?: Record<string, unknown>) => { rows.push({ step, ...fields }); };
+    let noteLateDecision!: () => void;
+    const lateDecision = new Promise<void>(resolve => { noteLateDecision = resolve; });
+    const log = (step: string, fields?: Record<string, unknown>) => {
+      rows.push({ step, ...fields });
+      if (step === "run_child.spawn_withheld") noteLateDecision();
+    };
     let spawned = 0;
     let fallback = 0;
     let releases = 0;
     let waits = 0;
     let failClock = false;
+    let oldReviews = 0;
+    let finishOldReviews!: () => void;
+    const oldReviewsCanFinish = new Promise<void>(resolve => { finishOldReviews = resolve; });
     let reachedMemory!: () => void;
     const waiting = new Promise<void>(resolve => { reachedMemory = resolve; });
     let giveMemory!: () => void;
     const admitted = new Promise<void>(resolve => { giveMemory = resolve; });
     const previousHost = sweepModule.installedDetachedWorkHost();
     t.after(() => sweepModule.installDetachedWorkHost(previousHost));
-    sweepModule.installDetachedWorkHost(createDetachedWorkHost({
+    const host = createDetachedWorkHost({
       root: dir, stateRoot, repoDir: dir, repo: "r", log, readMode: () => "on",
       readLedger: () => [{ step: "daemon.freshness_drain.completed", duration_ms: 9_000,
         in_flight_reviews: 1, waited_on: [{ what: lane === "fix" ? "detached" : "review",
@@ -852,36 +865,62 @@ for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
             workerClass: lane, estimateMib: 1, estimateSource: { kind: "default-unmeasured" },
             releaseOccupancy() { releases++; hold.releaseOccupancy(); } };
         },
-        spawn: () => { spawned++; throw new Error("fixture does not create a child process"); },
+        spawn: () => { spawned++; noteLateDecision(); throw new Error("fixture does not create a child process"); },
       }),
-    }));
+    });
+    sweepModule.installDetachedWorkHost({ ...host,
+      spawnReview: input => input.pr.prNumber <= ordinaryUsers ? Promise.resolve(undefined) : host.spawnReview(input),
+    });
     const postReview = buildSweepEffects({
       owner: "o", repo: "r", config: { root: dir } as never, ledgerPath: join(stateRoot, "ledger.ndjson"),
       runId: "flow-late-hosted-review", plan: { tasks: [], byId: new Map() }, policy, log,
       contributorAdmissionImpl: async () => {},
-      reviewRunner: async () => { fallback++; return 0; },
+      reviewRunner: async prNumber => {
+        if (prNumber <= ordinaryUsers) {
+          oldReviews++;
+          await oldReviewsCanFinish;
+        } else fallback++;
+        return 0;
+      },
       stallNotice: () => {},
     }).postReview;
     assert.ok(postReview);
 
     const at = NOW + MINUTE;
-    const candidate: OpenPrView = lane === "review" ? pr(1) : { ...pr(1), taskId: "W1-T1", reviewState: "failure",
+    let clock = at;
+    const location = { dir, scope: "local" as const };
+    const readSnapshots = createFlowAllocationReader({ dir });
+    const hostWorkerBudget = policy.reviewCapacity.hostWorkerBudget;
+    const publishPlan = (now: number) => {
+      publish(now);
+      return sweepModule.readSweepFlowPlan({ now, snapshots: readSnapshots(now).snapshots,
+        hostWorkerBudget, wipLimit: policy.wipLimit, location, readOccupancy: () => readSnapshots(now) });
+    };
+    if (expiresWhileWaiting) {
+      assert.equal(publishPlan(NOW), undefined);
+      assert.ok((publishPlan(at)?.instances.find(row => row.instance === "core")?.shares.review ?? 0) > ordinaryUsers);
+    }
+    const candidate: OpenPrView = lane === "review" ? pr(ordinaryUsers + 1) : { ...pr(1), taskId: "W1-T1", reviewState: "failure",
       unmetCriteria: [{ claim: "A criterion", proof: "unit test: x", met: false, reason: "failed", proof_exec: "not_executable" }] };
-    const pending = sweep(at, "core", "full", [candidate], { postReview, hostedFix: lane === "fix",
+    const board = [...Array.from({ length: ordinaryUsers }, (_, index) => pr(index + 1)), candidate];
+    const surface = scenario === "expired light plan" ? "light" : "full";
+    const pending = sweep(at, "core", surface, board, { postReview, hostedFix: lane === "fix",
       dispatchFix: () => { fallback++; }, readClock: () => {
       if (failClock) {
         failClock = false;
         throw new Error("fixture could not read the clock");
       }
-      return at;
+      return clock;
     } });
     try {
-      await Promise.race([waiting, pending.then(() => assert.fail(`the ${lane} did not reach memory admission: ${JSON.stringify({ rows, disposed: dispositions() })}`))]);
-      const location = { dir, scope: "local" as const };
+      if (surface === "light") await waiting;
+      else await Promise.race([waiting, pending.then(() => assert.fail(`the ${lane} did not reach memory admission: ${JSON.stringify({ rows, disposed: dispositions() })}`))]);
       const claims = sweepModule.readPendingSweepFlowClaims(location);
-      assert.deepEqual(claims.map(claim => claim.lane), [lane], "the waiting worker is visible before any reservation exists");
-      if (scenario !== "no fresh plan") {
-        const hostWorkerBudget = policy.reviewCapacity.hostWorkerBudget;
+      assert.deepEqual(claims.filter(claim => !claim.committed).map(claim => claim.lane), [lane],
+        "the waiting worker is visible before any reservation exists");
+      assert.equal(oldReviews, ordinaryUsers);
+      if (expiresWhileWaiting) clock = at + 2 * MINUTE + 1;
+      else if (scenario !== "no fresh plan") {
         if (noSlot) {
           writeFileSync(join(dir, ".ledger-id"), "flow-fixture\n");
           for (let i = 0; i < hostWorkerBudget; i++) {
@@ -889,21 +928,20 @@ for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
             writeFileSync(join(dir, `${id}.json`), JSON.stringify({ schema: 1, id, instance: "peer", workerClass: "implement" }));
           }
         }
-        const readSnapshots = createFlowAllocationReader({ dir });
-        const publishPlan = (now: number) => {
-          publish(now);
-          return sweepModule.readSweepFlowPlan({ now, snapshots: readSnapshots(now).snapshots,
-            hostWorkerBudget, wipLimit: policy.wipLimit, location, readOccupancy: () => readSnapshots(now) });
-        };
         assert.equal(publishPlan(NOW), undefined);
         const share = publishPlan(at)?.instances.find(row => row.instance === "core")?.shares[lane];
         if (noSlot) assert.equal(share, 0);
         else assert.ok(share !== undefined && share > 0);
         if (scenario === "unreadable occupancy") writeFileSync(join(dir, "broken.json"), "!");
       }
+      giveMemory();
+      await lateDecision;
     } finally {
       giveMemory();
+      finishOldReviews();
       await pending;
+      if (surface === "light") assert.equal(await sweepModule.drainInFlightReviews({ boundMs: 1_000, closeRefills: false }), 0);
+      await sweepModule.drainDetachedSweepActions();
     }
     assert.equal(waits, 1);
     assert.equal(spawned, standDown === undefined ? 1 : 0);
@@ -913,7 +951,8 @@ for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
     if (standDown !== undefined) {
       assert.deepEqual(readdirSync(join(stateRoot, "runs")), []);
       assert.ok(rows.some(row => row.step === "run_child.spawn_withheld" && standDown.test(String(row.hold))));
-      assert.ok(dispositions().some(row => standDown.test(String(row.stand_down_reason))));
+      assert.ok(dispositions().some(row => standDown.test(String(row.stand_down_reason))) ||
+        rows.some(row => standDown.test(String(row.reason))));
     }
   });
 }

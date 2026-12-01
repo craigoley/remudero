@@ -18863,6 +18863,8 @@ export interface SweepDeps {
   reviewerCodeAdvance?: ReviewerCodeAdvance;
   /** Recheck an initial light-pass selection immediately before its review starts. */
   beforeLightReviewStart?: (pr: OpenPrView, sharedSlot: boolean) => string | undefined;
+  /** The outer light pass supplies its ordinary width to detached launches after a plan expires. */
+  readOrdinaryReviewWidthAtLaunch?: () => number;
   /** W1-T2853 — choose this pass's review width from one already-derived queue and ledger snapshot.
    *  Omission preserves the committed `reviewLanes` behaviour for CLI and test callers. */
   selectAdaptiveReviewWidth?: (input: {
@@ -24276,11 +24278,11 @@ const reviewFlowLaunchCheck = new AsyncLocalStorage<{
 }>();
 
 function sweepFlowLaunchHold(deps: SweepDeps, policy: SweepPolicy, lane: "review" | "fix",
-  reservationPublished?: boolean): string | undefined {
+  reservationPublished?: boolean, checkOrdinary?: () => string | undefined): string | undefined {
   const queued = lane === "review" ? "review remains queued" : "repair remains queued";
   try {
     const current = readSweepFlowShares(deps, policy, undefined, true);
-    if (current === undefined) return undefined;
+    if (current === undefined) return checkOrdinary?.();
     if (current.occupancyError !== undefined) {
       return `flow allocation occupancy unreadable (${current.occupancyError}) — ${queued}`;
     }
@@ -32479,6 +32481,17 @@ async function runSweepPinned(
     return job;
   };
 
+  const ordinaryReviewLaunchHold = (): string | undefined => {
+    const at = deps.now?.() ?? systemClock.now();
+    const width = deps.readOrdinaryReviewWidthAtLaunch?.() ?? effectiveReviewWidth(
+      deps, policy, fullReviewQueueDepth ?? codeLane.jobs.length, at, ledgerLines, sweepActiveWorkerCount(deps), memoryPass);
+    const ordinaryWidth = Math.max(0, width - fullReviews.overtaken);
+    // The ordinary bound charges reviews that have reached launch. Requests admitted by the
+    // wider plan are still queued until their launch check commits their slot.
+    const { bound, inFlight } = reviewAdmissionBound(ordinaryWidth, undefined, pendingFlowReviewLaunches.size);
+    return bound > 0 ? undefined : `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
+  };
+
   const runReview = async (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void,
     beforeStart = deps.beforeLightReviewStart): Promise<void> => {
     const jobDisposition: Disposition =
@@ -32544,6 +32557,9 @@ async function runSweepPinned(
         false, false, undefined, startHold, undefined, undefined, undefined);
       return;
     }
+    const slot = flowSlot.claim;
+    const ordinaryAfterFlow = slot !== undefined && flowSlot.governed === true && !reviewsInPlanLane(job.pr);
+    if (ordinaryAfterFlow) pendingFlowReviewLaunches.add(slot);
     let acted = true;
     let actionError: string | undefined;
     // A budget floor stand-down is separate from a failed review.
@@ -32603,10 +32619,14 @@ async function runSweepPinned(
               wait_ms: gap.waitMs, attempt: gap.attempt, ...(gap.site === undefined ? {} : { site: gap.site }),
             }),
           });
-          const slot = flowSlot.claim;
           await (slot === undefined ? post() : slot.run(() =>
             reviewFlowLaunchCheck.run({
-              check: published => slot.start(() => sweepFlowLaunchHold(deps, policy, "review", published)),
+              check: published => {
+                const hold = slot.start(() => sweepFlowLaunchHold(deps, policy, "review", published,
+                  ordinaryAfterFlow ? ordinaryReviewLaunchHold : undefined));
+                if (hold === undefined) pendingFlowReviewLaunches.delete(slot);
+                return hold;
+              },
               held: reason => { standDownReason = reason; acted = false; },
             }, post)));
           if (standDownReason === undefined) noteReviewDuration(performance.now() - reviewStartedAtMs);
@@ -32676,8 +32696,12 @@ async function runSweepPinned(
         // success `postReview` has already durably written the reviewed state a later pass sees; on
         // failure the row just above establishes a bounded retry clock.
         // W1-T9114: a review child holds this key until it settles; releasing it here would re-admit the PR under a running review.
-        try { flowSlot.claim?.release(); }
-        finally { if (!childWorkHoldsReviewKey(job.reviewKey)) claim.release(); }
+        try {
+          if (slot !== undefined) {
+            pendingFlowReviewLaunches.delete(slot);
+            slot.release();
+          }
+        } finally { if (!childWorkHoldsReviewKey(job.reviewKey)) claim.release(); }
       }
       if (!deps.detachReviewWait) await finalizeDisposition(
         job.index,
@@ -33793,6 +33817,7 @@ async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], deps: SweepDe
 }
 // W1-T5931: full-pass reviews in flight; with the light reservations, one process-wide review count.
 let fullPassReviewsInFlight = 0;
+const pendingFlowReviewLaunches = new Set<SweepFlowWorkerClaim>();
 const reviewPhaseObserver = new AsyncLocalStorage<(phase: string) => void>();
 export function reportReviewPhase(phase: string): void {
   reviewPhaseObserver.getStore()?.(phase);
@@ -34431,6 +34456,8 @@ async function runSweepLightPassCore(
   const startedSpawning = new Set<number>();
   const readOrdinaryLightWidth = () => ordinaryLightWidth ??=
     effectiveReviewWidth(deps, policy, queueDepth, now, selectionLedgerLines, activeWorkers, memoryPass);
+  const readOrdinaryReviewWidthAtLaunch = () => effectiveReviewWidth(deps, policy, queueDepth, deps.now?.() ?? systemClock.now(),
+    selectionLedgerLines, (deps.readActiveWorkerCount ?? activeWorkerCount)(), memoryPass);
   const ordinaryReviewRoom = () => {
     const unstarted = unsettledSpawning - startedSpawning.size;
     return reviewAdmissionBound(readOrdinaryLightWidth(), undefined, unstarted);
@@ -34527,6 +34554,7 @@ async function runSweepLightPassCore(
               repairAdmissionSurface: "light",
               repairAdmissionTelemetry: repairAdmission.snapshot,
               beforeLightReviewStart,
+              readOrdinaryReviewWidthAtLaunch,
               selectAdaptiveReviewWidth: undefined,
               claimFixAdmission,
             }
@@ -34682,6 +34710,7 @@ async function runSweepLightPassCore(
     beforeLightReviewStart?: SweepDeps["beforeLightReviewStart"]): SweepDeps => ({
     ...deps,
     beforeLightReviewStart,
+    readOrdinaryReviewWidthAtLaunch,
     sharedMemoryPass: memoryPass,
     stuckStagePeers: openPrs,
     detachFixWait: true,
