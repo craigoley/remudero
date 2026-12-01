@@ -121,7 +121,7 @@ const VERDICT: Schema = {
 /** `ReviewerCodeReading`: only a fresh sha may be posted, so a fresh reading must name one. */
 const REVIEWER_CODE = { by: "status", variants: { fresh: { codeSha: "sha" }, stale: {}, unreadable: {} } } as const;
 const RECORD: Schema = {
-  pr_url: "string", owner: "string", repo: "string", pr_number: "positive integer", head_sha: "sha", task_id: "string",
+  pr_url: "string", owner: "string", repo: "string", pr_number: "positive integer", head_sha: "sha", ["task_id"]: "string",
   review_input_digest: { nullable: "string", what: "a digest" },
   review_decision_digest: { nullable: "string", what: "a digest" },
   reviewer_code: REVIEWER_CODE, reviewer_outcome: "string",
