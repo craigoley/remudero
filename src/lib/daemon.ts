@@ -6109,19 +6109,18 @@ export async function runDaemon(
       });
     };
     let abandonedInFlightReviews = 0;
-    let closeFailed = false;
-    let closeFailure: unknown;
+    // A failed close still drains and waits, then throws as before: the finally runs both before the error propagates.
     try { await closeOwnedServices(report); }
-    catch (error) { closeFailed = true; closeFailure = error; }
-    if (stopReason === "stopped") {
-      // Close refill admission as soon as STOP begins, but keep the review snapshot after its admitting pass settles.
-      // That pass may still own the review admission currently in hand (W1-T5491).
-      closeLightPassRefills();
-      if (backgroundSweep) await backgroundSweep;
-      abandonedInFlightReviews = await drainInFlightReviews({ boundMs: sweepWallClockBoundMs });
+    finally {
+      if (stopReason === "stopped") {
+        // Close refill admission as soon as STOP begins, but keep the review snapshot after its admitting pass settles.
+        // That pass may still own the review admission currently in hand (W1-T5491).
+        closeLightPassRefills();
+        if (backgroundSweep) await backgroundSweep;
+        abandonedInFlightReviews = await drainInFlightReviews({ boundMs: sweepWallClockBoundMs });
+      }
+      await awaitDetachedJudging();
     }
-    await awaitDetachedJudging();
-    if (closeFailed) throw closeFailure;
     if (stopReason === "stopped") {
       // The pump is stopped above, so no new handoff starts; the active one finishes within the review bound.
       // A full pass leaves its inbox draft batch running past the pass, so a stop waits for it too, within the same bound.
