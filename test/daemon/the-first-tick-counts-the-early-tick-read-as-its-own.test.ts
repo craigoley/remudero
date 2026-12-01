@@ -33,6 +33,7 @@ function fixture() {
   process.env.RMD_GH_SHARED_READ_GAP_MS = "0";
   const clock = { ms: Date.now() };
   const reads: unknown[] = [];
+  const purposes: Array<string | undefined> = [];
   const answers: Array<(plan: unknown, n: number) => Promise<unknown>> = [];
   const generation = (plan: unknown, n: number, publishedAtMs = clock.ms) => ({
     generation: n, source: "inline", publishedAtMs, settledAtMs: clock.ms,
@@ -65,14 +66,15 @@ function fixture() {
     wireSweepWake: () => ({ sleep: async () => "timeout", acknowledge: () => {}, close: () => {} }),
     startGitCredentialSocket: async () => undefined, startMemoryCensus: () => () => {},
     startReadPlane: (() => ({
-      read: async ({ plan }: { plan: unknown }) => {
+      read: async ({ plan, purpose }: { plan: unknown; purpose?: string }) => {
         reads.push(plan);
+        purposes.push(purpose);
         return answers[reads.length - 1]?.(plan, reads.length) ?? generation(plan, reads.length);
       },
       stop: async () => {},
     })) as never,
   };
-  return { clock, reads, answers, generation, ownReads,
+  return { clock, reads, purposes, answers, generation, ownReads,
     status: () => JSON.parse(readFileSync(join(root, "state", "status.json"), "utf8")).tasks,
     firstTickSources: () => rows().filter((row) => row.step === "daemon.first_tick_read").map((row) => row.source),
     viewsSources: () => rows().filter((row) => row.step === "sweep_light.pre_review_timing").map((row) => row.views_source),
@@ -193,6 +195,7 @@ test("a supplemental catalog projection leaves the tick's PR views available to 
       assert.deepEqual(f.viewsSources(), ["tick_read", "tick_read"]);
       assert.equal(f.ownReads(), 0);
       assert.equal(f.reads.length, 2);
+      assert.deepEqual(f.purposes, [undefined, "catalog-reselection"]);
     }), 0);
   } finally {
     release();

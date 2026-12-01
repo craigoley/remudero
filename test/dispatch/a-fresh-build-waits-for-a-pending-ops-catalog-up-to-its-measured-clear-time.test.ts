@@ -712,43 +712,50 @@ test("a refill projects a newly composed catalog instead of reusing the public m
   }
 });
 
-test("a revoked composed refill re-offers public work without waiting for the next tick", { timeout: 5_000 }, async () => {
-  let observation: OpsTaskDispatchRead = PENDING;
-  let projectedOps = false;
-  let tick = 0;
-  const startsAt: { id: string; tick: number }[] = [];
-  let release!: () => void;
-  const sibling = new Promise<void>(resolve => { release = resolve; });
-  try {
-    const result = await dispatch({
-      ops: () => observation,
-      resume: [RESUME, OTHER_RESUME], laneCount: 2, max: 3,
-      onStart: async id => {
-        startsAt.push({ id, tick });
-        if (id === RESUME) observation = COMPOSED;
-        if (id === OTHER_RESUME) await sibling;
-        if (id === PUBLIC) release();
-      },
-      onLog: (step, fields) => {
-        if (step === "daemon.tick") tick++;
-        if (step === HELD && fields.outcome === "selection_changed") release();
-      },
-      deps: {
-        refreshMergedAsync: async currentPlan => {
-          if (currentPlan?.byId.has(OPS)) {
-            projectedOps = true;
-            observation = OFF;
-          }
-          return id => projectedOps && id === RESUME;
-        },
-        refreshMergedForRefill: async () => id => id === RESUME,
-      },
+test("a revoked composed refill re-offers public work without waiting for the next tick", { timeout: 5_000 }, async (t) => {
+  for (const stage of ["projection", "pool handoff"] as const) {
+    await t.test(stage, async () => {
+      let observation: OpsTaskDispatchRead = PENDING;
+      let projectedOps = false;
+      let tick = 0;
+      const startsAt: { id: string; tick: number }[] = [];
+      let release!: () => void;
+      const sibling = new Promise<void>(resolve => { release = resolve; });
+      try {
+        const result = await dispatch({
+          ops: () => observation,
+          resume: [RESUME, OTHER_RESUME], laneCount: 2, max: 3,
+          onStart: async id => {
+            startsAt.push({ id, tick });
+            if (id === RESUME) observation = COMPOSED;
+            if (id === OTHER_RESUME) await sibling;
+            if (id === PUBLIC) release();
+          },
+          onLog: (step, fields) => {
+            if (step === "daemon.tick") tick++;
+            if (stage === "pool handoff" && projectedOps && step === "dispatch.selection_timing" && fields.site === "lane-refill") {
+              observation = OFF;
+            }
+            if (step === HELD && fields.outcome === "selection_changed") release();
+          },
+          deps: {
+            refreshMergedAsync: async currentPlan => {
+              if (currentPlan?.byId.has(OPS)) {
+                projectedOps = true;
+                if (stage === "projection") observation = OFF;
+              }
+              return id => projectedOps && id === RESUME;
+            },
+            refreshMergedForRefill: async () => id => id === RESUME,
+          },
+        });
+        assert.ok(projectedOps);
+        assert.deepEqual(result.starts.map(row => row.id), [RESUME, OTHER_RESUME, PUBLIC]);
+        assert.equal(startsAt.find(start => start.id === PUBLIC)?.tick, 1);
+      } finally {
+        release();
+      }
     });
-    assert.ok(projectedOps);
-    assert.deepEqual(result.starts.map(row => row.id), [RESUME, OTHER_RESUME, PUBLIC]);
-    assert.equal(startsAt.find(start => start.id === PUBLIC)?.tick, 1);
-  } finally {
-    release();
   }
 });
 

@@ -8,7 +8,7 @@ import type { RatifyCliGateway } from "../../lib/panel-graph.js";
  * (never an import — `cli-no-run-task`), and `src/run-task.ts` keeps a same-named function that builds the host
  * and delegates here, so HANDLERS and every caller are unchanged.
  */
-import type { tickReadProducer, TickReadFacts, TickReadRequest } from "../../lib/tick-read-worker.js";
+import type { tickReadProducer, TickReadFacts, TickReadInput, TickReadRequest } from "../../lib/tick-read-worker.js";
 import { registeredGardenEnabled, registeredGardenTargetArgs } from "../../lib/garden-registry.js";
 import { startReadPlane, startReadPlaneTelemetry, onePassPerGeneration, freshReadGeneration, joinableRead, keepLastServe, type ReadGeneration } from "../../lib/read-plane.js";
 import { remeasureSettledGoals, withGoalRemeasurement } from "../../lib/goals.js";
@@ -2728,7 +2728,8 @@ export async function daemonCommand(
     };
     const wakeMarkerPath = sweepWakeMarkerPath(config.root);
     const tickRefresher = firstTickRead ? buildDaemonReadRefresher({
-      read: firstTickRead, readForCatalogReselection: readTickFacts,
+      read: firstTickRead,
+      readForCatalogReselection: readTickFacts && ((input: TickReadInput) => readTickFacts({ ...input, purpose: "catalog-reselection" })),
       plan: () => activePlanRef.current, previous: () => lastProj,
       observePhases: (phases: ProjectPlanPhases) => { pendingRefreshMergedPhases = phases; },
       invalidate: () => { tickReadGeneration = undefined; tickReadStartedAtMs = tickReadClock.now(); },

@@ -10357,13 +10357,14 @@ export async function runDaemon(
     const refillAdmissions = new WeakMap<Task, {
       snapshot: { plan: Plan; isMerged: MergedSet }; finishedTaskId: string | null;
       eligible: Task[]; context: DispatchValueContext | undefined; grow?: LaneGrow; expediteLaunchCount?: number;
-      finished?: Task;
+      finished?: Task; supplementalCatalog?: boolean;
     }>();
     // A promised handoff owns only its proposal, never an attempt or active-worker slot.
     // Other freed lanes must not choose its ID/scope before the pool accepts it.
     const refillProposals = new Set<Task>();
     // W1-T15171: an expedite proposal the start recheck refused, kept for the pool's readmit to park its lane.
     const refusedExpedites = new WeakMap<Task, { finished: Task; reason: string }>();
+    const revokedRefills = new WeakMap<Task, Task>();
     let newBuildHeld = false;
     let refillClosed: string | undefined;
     let phaseApiWindow = apiWindowHoldState;
@@ -10485,7 +10486,7 @@ export async function runDaemon(
     };
     type RefillExpediteCheck = { allowed: boolean; launchCount: number; timing: ReturnType<typeof dispatchSelectionTiming> };
     const decideRefill = (lane: number, finished: Task | undefined, grow?: LaneGrow,
-      expediteCheck?: RefillExpediteCheck): Task | undefined | Promise<Task | undefined> => {
+      expediteCheck?: RefillExpediteCheck, publicOnly = false): Task | undefined | Promise<Task | undefined> => {
       const timing = expediteCheck?.timing ?? dispatchSelectionTiming("lane-refill", selectionTimingClock, timingSink);
       const phaseAgeMs = daemonClock.now() - dispatchPhaseStartedAtMs;
       const phaseBound = !refillClosed && phaseBoundHolds() ? "phase bound" : undefined;
@@ -10506,7 +10507,7 @@ export async function runDaemon(
       if (wip && expediteCheck === undefined && deps.readExpeditePastWipHistory) {
         const launchCount = expediteLaunchCount;
         return timing.probe("canExpeditePastWip", () => canExpeditePastWip(wip, plan, expediteDeps))
-          .then((allowed) => decideRefill(lane, finished, grow, { allowed, launchCount, timing }));
+          .then((allowed) => decideRefill(lane, finished, grow, { allowed, launchCount, timing }, publicOnly));
       }
       const expediteRefill = wip !== undefined && expediteCheck?.allowed === true &&
         expediteCheck.launchCount === expediteLaunchCount ? expediteCheck : undefined;
@@ -10564,7 +10565,7 @@ export async function runDaemon(
         let refillPublicPlan = plan;
         let refillReselectionPlan: Plan | undefined;
         let revalidateRefillCatalog = false;
-        let refillCatalogRevoked = false;
+        let refillCatalogRevoked = publicOnly;
         let withheldForOps: Task | undefined;
         let boardUnreadable = false;
         let flowHold: ReturnType<typeof enforceBuildShare>["flowHold"];
@@ -10738,6 +10739,7 @@ export async function runDaemon(
           const candidate = { ...next };
           refillAdmissions.set(candidate, { snapshot: nextSnapshot!, finishedTaskId: finished?.id ?? null,
             eligible: refillEligible, context: refillContext, ...(grow ? { grow } : {}), ...(finished ? { finished } : {}),
+            ...(revalidateRefillCatalog ? { supplementalCatalog: true } : {}),
             ...(expediteRefill ? { expediteLaunchCount: expediteRefill.launchCount } : {}) });
           refillProposals.add(candidate);
           return candidate;
@@ -10746,7 +10748,7 @@ export async function runDaemon(
           try {
             if (selectedPlan === undefined) refillPublicPlan = plan;
             const pendingBeforeCapture = shouldRefreshOpsPendingWait(opsPendingHold) || shouldRefreshOpsPendingWait(batchOpsPendingHold);
-            const refillPlan = selectedPlan ?? (deps.readOpsTaskDispatch
+            const refillPlan = selectedPlan ?? (!publicOnly && deps.readOpsTaskDispatch
               ? timing.probe("captureOpsDispatchPlan", () => captureOpsDispatchPlan(refillPublicPlan).plan) : refillPublicPlan);
             refillOpsPendingHold = refillPlan === refillPublicPlan ? opsPendingHold : undefined;
             // W1-T5846: with the async port wired the merged set is read through it, never `refreshMerged`, whose
@@ -10937,7 +10939,13 @@ export async function runDaemon(
       // Recheck only catalog-owned work against its immutable admission snapshot. Public work
       // keeps the legacy path; no run identity or claim is fabricated for a held private task.
       const admissionSnapshot = refill === undefined ? planForBatch : refill.snapshot.plan;
-      if (!opsAdmissionStillCurrent(task, admissionSnapshot)) return false;
+      if (!opsAdmissionStillCurrent(task, admissionSnapshot)) {
+        if (refill?.supplementalCatalog && refill.finished) {
+          deps.restorePublicDispatchProjection?.();
+          revokedRefills.set(task, refill.finished);
+        }
+        return false;
+      }
       const startedAtMs = daemonClock.now();
       // Last admission read: no await or fallible logging between this decision and runOne.
       const reservation = checkNewBuildReservation(deps, task);
@@ -10992,6 +11000,11 @@ export async function runDaemon(
     const batchChildren = new Map(occupiedChildren);
     const poolControl: LanePoolControl<RunResult, Task> = { occupied: new Map([...occupiedChildren].map(([task, child]) => [task, child.settled])) };
     poolControl.readmit = (task, lane) => {
+      const revoked = revokedRefills.get(task);
+      if (revoked) {
+        revokedRefills.delete(task);
+        return Promise.resolve().then(() => decideRefill(lane, revoked, undefined, undefined, true));
+      }
       const refused = refusedExpedites.get(task);
       if (!refused) return undefined;
       refusedExpedites.delete(task);
