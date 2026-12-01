@@ -18,6 +18,7 @@ import {
   statSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
   writeSync,
   renameSync,
@@ -354,6 +355,129 @@ export async function replaceClaudeFleetCredential(opts: {
   } finally {
     rmSync(temp, { force: true });
     release();
+  }
+}
+
+/** W1-T15578: renew the fleet credential this long before it expires. Claude Code 2.1.330 refreshes only once
+ *  `now + 300000 >= expiresAt` (its `DR`), so a store renewed an hour early never enters any worker's window. */
+export const CLAUDE_FLEET_EARLY_REFRESH_MARGIN_MS = 60 * 60 * 1000;
+/** W1-T15578: the CLI takes over a refresh lock whose mtime stood still for 7.5 s (its `aC`); touch it faster. */
+const CLAUDE_REFRESH_LOCK_HEARTBEAT_MS = 2_000;
+
+/** What {@link refreshClaudeFleetCredentialEarly} did. Only `refreshed` wrote the store. */
+export type ClaudeFleetEarlyRefresh =
+  | { kind: "fresh"; expiresAtMs: number }
+  | { kind: "busy" }
+  | { kind: "refreshed"; expiresAtMs: number }
+  | { kind: "refused"; reasonClass: string };
+
+type StoreCredentialRead =
+  | { kind: "usable"; bytes: Buffer; accessToken: string; refreshable: boolean; expiresAtMs?: number }
+  | { kind: "unusable"; reasonClass: string };
+
+function readStoreCredential(file: string): StoreCredentialRead {
+  let bytes: Buffer | undefined;
+  const verdict = classifyWorkerCredentialFile(() => {
+    bytes = readFileSync(file);
+    return bytes.toString("utf8");
+  });
+  if (verdict.kind !== "usable") return { kind: "unusable", reasonClass: verdict.reasonClass };
+  const oauth = (JSON.parse(bytes!.toString("utf8")) as { claudeAiOauth: { accessToken?: unknown; refreshToken?: unknown } }).claudeAiOauth;
+  return {
+    kind: "usable",
+    bytes: bytes!,
+    accessToken: typeof oauth.accessToken === "string" ? oauth.accessToken : "",
+    refreshable: typeof oauth.refreshToken === "string" && oauth.refreshToken.trim().length > 0,
+    ...(verdict.expiresAtMs === undefined ? {} : { expiresAtMs: verdict.expiresAtMs }),
+  };
+}
+
+/** W1-T15578: the fleet's ONE Claude OAuth refresher. Workers refresh the shared store only inside the CLI's
+ * five-minute window, so renewing an hour early leaves them nothing to refresh. Under BOTH CLI refresh locks,
+ * touched every 2 s so no CLI waiter takes them over, `renew` runs the CLI's own refresh on a private copy whose
+ * expiry reads as now. The result is published only when it is `usable`, newer and the store is unchanged.
+ * Never writes an unusable credential, never logs one, and returns `busy` when a peer holds a lock. */
+export async function refreshClaudeFleetCredentialEarly(opts: {
+  realHome: string;
+  renew: (stagingDir: string) => Promise<void>;
+  clock?: Clock;
+  marginMs?: number;
+  heartbeatMs?: number;
+}): Promise<ClaudeFleetEarlyRefresh> {
+  const clock = opts.clock ?? systemClock;
+  const marginMs = opts.marginMs ?? CLAUDE_FLEET_EARLY_REFRESH_MARGIN_MS;
+  const store = sharedClaudeCredentialDir(opts.realHome);
+  const file = join(store, ".credentials.json");
+  const due = (read: StoreCredentialRead): ClaudeFleetEarlyRefresh | undefined => {
+    if (read.kind !== "usable") return { kind: "refused", reasonClass: read.reasonClass };
+    if (!read.refreshable) return { kind: "refused", reasonClass: "no-refresh-credential" };
+    if (read.expiresAtMs === undefined) return { kind: "refused", reasonClass: "no-recorded-expiry" };
+    return read.expiresAtMs > clock.now() + marginMs ? { kind: "fresh", expiresAtMs: read.expiresAtMs } : undefined;
+  };
+  if (!existsSync(store)) return { kind: "refused", reasonClass: "fleet-store-absent" };
+  const early = due(readStoreCredential(file));
+  if (early) return early;
+
+  const held: string[] = [];
+  for (const lock of [join(store, CLAUDE_REFRESH_LOCK_NAME), `${realpathSync(store)}.lock`]) {
+    if (!tryClaudeRefreshLock(lock, clock.now())) break;
+    held.push(lock);
+  }
+  const heartbeat = setInterval(() => {
+    const now = new Date();
+    for (const lock of held) {
+      try {
+        utimesSync(lock, now, now);
+      } catch {
+        // A lock that vanished is reported by the CAS below, which re-reads the store before any write.
+      }
+    }
+  }, opts.heartbeatMs ?? CLAUDE_REFRESH_LOCK_HEARTBEAT_MS);
+  let staging: string | undefined;
+  try {
+    if (held.length < 2) return { kind: "busy" };
+    const before = readStoreCredential(file);
+    const settled = due(before);
+    if (settled || before.kind !== "usable") return settled ?? { kind: "refused", reasonClass: "store-unusable" };
+    staging = mkdtempSync(join(dirname(store), ".claude-refresh-"));
+    chmodSync(staging, 0o700);
+    const copy = JSON.parse(before.bytes.toString("utf8")) as { claudeAiOauth: Record<string, unknown> };
+    copy.claudeAiOauth.expiresAt = clock.now();
+    writeFileSync(join(staging, ".credentials.json"), JSON.stringify(copy), { mode: 0o600, flag: "wx" });
+    if (existsSync(join(store, CLAUDE_CONFIG_REL))) {
+      writeFileSync(join(staging, CLAUDE_CONFIG_REL), readFileSync(join(store, CLAUDE_CONFIG_REL)), { mode: 0o600, flag: "wx" });
+    }
+    try {
+      await opts.renew(staging);
+    } catch {
+      return { kind: "refused", reasonClass: "renewal-failed" };
+    }
+    const after = readStoreCredential(join(staging, ".credentials.json"));
+    if (after.kind !== "usable") return { kind: "refused", reasonClass: after.reasonClass };
+    if (!after.refreshable || after.accessToken === before.accessToken || after.expiresAtMs === undefined ||
+        after.expiresAtMs <= (before.expiresAtMs ?? 0) || after.expiresAtMs <= clock.now() + DEFAULT_CREDENTIAL_EXPIRY_SKEW_MS) {
+      return { kind: "refused", reasonClass: "renewal-did-not-refresh" };
+    }
+    let current: Buffer;
+    try {
+      current = readFileSync(file);
+    } catch {
+      return { kind: "refused", reasonClass: "store-changed-during-renewal" };
+    }
+    if (!current.equals(before.bytes)) return { kind: "refused", reasonClass: "store-changed-during-renewal" };
+    const temp = join(store, `.credentials.json.refresh-${randomUUID()}`);
+    try {
+      writeFileSync(temp, after.bytes, { mode: 0o600, flag: "wx" });
+      chmodSync(temp, 0o600);
+      renameSync(temp, file);
+    } finally {
+      rmSync(temp, { force: true });
+    }
+    return { kind: "refreshed", expiresAtMs: after.expiresAtMs };
+  } finally {
+    clearInterval(heartbeat);
+    if (staging !== undefined) rmSync(staging, { recursive: true, force: true });
+    for (const lock of held.splice(0).reverse()) rmSync(lock, { recursive: true, force: true });
   }
 }
 
