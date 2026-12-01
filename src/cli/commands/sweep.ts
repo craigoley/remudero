@@ -647,7 +647,7 @@ export function buildSweepEffects(
     repoRoot,
     localRepoName: deps.localRepoName ?? resolveOwnerRepo().repo,
     nowMsImpl: Date.now,
-    updateBranchImpl: updateBranchViaGh,
+    updateBranchImpl: (pr, onFailure) => updateBranchViaGh(pr, undefined, onFailure),
     captureRepairFeedbackImpl: (filing) => captureRepairFeedbackWithPriorVerdict(repoRoot, filing, deps.log, feedbackLandingStateRoot),
     reclaimWorkerImpl: (info) => reclaimAbandonedWorker(info, { log: deps.log }),
     registeredWorktreeOwnerImpl: registeredFixWorktreeOwner,

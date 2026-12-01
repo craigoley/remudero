@@ -1726,7 +1726,7 @@ export interface BuildSweepEffectsDeps {
   ) => void;
   armImpl?: (prUrl: string, taskId: string | undefined, deps?: ArmDeps<true>, isDraft?: boolean) => ArmOutcome | ArmAttemptResult | Promise<ArmOutcome | ArmAttemptResult>;
   armSessionPrsOverride?: boolean;
-  updateBranchImpl?: (pr: ArmedStalledPr) => Promise<UpdateBranchOutcome>;
+  updateBranchImpl?: (pr: ArmedStalledPr, onFailure?: (error: string) => void) => Promise<UpdateBranchOutcome>;
   rebaseDirtyFleetBranchImpl?: (pr: OpenPrView) => DirtyFleetRebaseOutcome | Promise<DirtyFleetRebaseOutcome>;
   captureRepairFeedbackImpl?: (filing: RepairFilingCapture) => void | Promise<void>;
   ghRunImpl?: (file: string, args: readonly string[]) => void;
@@ -6213,8 +6213,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // W1-T177 SITE (iii): consulted by `runSweep` immediately before a
     // blocked-fixable disposition actually spends a fix-rung strike — see
     // `SweepDeps.readLiveState`'s own doc for the fail-open contract.
-    readLiveState: async (pr) => {
-      const observed = await ghLiveState(pr.prUrl);
+    readLiveState: async (pr, fresh) => {
+      const observed = await ghLiveState(pr.prUrl, fresh);
       if (observed.ok && observed.state?.toUpperCase() === "MERGED") {
         await maintainPrimaryShadowAlert(() => primaryShadowAlerts.resolved(pr)).catch(primaryShadowAlertFailed);
       }
@@ -6287,7 +6287,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           ),
 
     // W1-T528 — the action half of W1-T520; see `SweepDeps.updateBranch`'s own doc.
-    updateBranch: (pr) => updateBranchImpl(pr),
+    updateBranch: (pr, onFailure) => updateBranchImpl(pr, onFailure),
     readMergedRatchets: (pr) => readMergedRatchetsAsync(pr.prUrl, () => config),
     readMainChangedPaths: () => mainChangedPathsReader(() => config),
 
@@ -18994,8 +18994,9 @@ export interface SweepDeps {
   /** W1-T177 — an OPTIONAL fresh re-read of ONE PR's live state, consulted immediately before a
    *  blocked-fixable disposition SPENDS a strike, never the snapshot this pass started from (#388:
    *  merged mid-sweep, dispatched anyway). Omitted, or a failed read, behaves exactly as before —
-   *  standing down fires ONLY on a positive, freshly observed terminal reading. */
-  readLiveState?: (pr: OpenPrView) => LiveStateResult | Promise<LiveStateResult>;
+   *  standing down fires ONLY on a positive, freshly observed terminal reading. Refresh slots request
+   *  a broker revalidation before acting. */
+  readLiveState?: (pr: OpenPrView, fresh?: true) => LiveStateResult | Promise<LiveStateResult>;
   /** W1-T15162 — a commit's parent shas in order, from GitHub's own commit record (`git/commits/{sha}`), never
    *  guessed from the head sha. `undefined` is unreadable. Omitted, no update-branch head is ever confirmed. */
   readCommitParents?: (pr: OpenPrView, sha: string) => readonly string[] | undefined | Promise<readonly string[] | undefined>;
@@ -19081,8 +19082,9 @@ export interface SweepDeps {
    *  ordinary escalation runs — the stand-down is named on the disposed line, never silent. */
   repushAbsent?: (pr: OpenPrView) => Promise<string | undefined>;
   /** W1-T528 — press update-branch: once per pass for {@link selectUpdateBranchTarget}'s one PR, and once per head
-   *  W1-T9595's refresh admission admits. A `"conflict"` outcome is REPORTED and never retried by this call. */
-  updateBranch?: (pr: ArmedStalledPr) => UpdateBranchOutcome | Promise<UpdateBranchOutcome>;
+   *  W1-T9595's refresh admission admits. A `"conflict"` outcome is REPORTED and never retried by this call.
+   *  The refresh slot can also receive the GitHub refusal text through `onFailure`. */
+  updateBranch?: (pr: ArmedStalledPr, onFailure?: (error: string) => void) => UpdateBranchOutcome | Promise<UpdateBranchOutcome>;
   /** W1-T9962 — the ratchet verdict on the merge of this PR's head into main's tip, for the armed re-judge. */
   readMergedRatchets?: (pr: OpenPrView) => Promise<MergedRatchetJudgement>;
   readMainChangedPaths?: () => (prUrl: string, fromSha: string, toSha: string) => Promise<string[] | undefined>;
@@ -32462,12 +32464,14 @@ async function runSweepPinned(
           ...updateReasonFields,
         });
         try {
-          const outcome = await deps.updateBranch(target);
+          let error: string | undefined;
+          const outcome = await deps.updateBranch(target, (text) => { error = text; });
           const updatedHead = outcome === "updated" ? await confirmedUpdateHead(deps, viewOf(target), target.headSha) : {};
           appendLine(deps.ledgerPath, {
             run_id: deps.runId,
             task_id: target.taskId ?? "SWEEP",
             step: `sweep.update_branch.${outcome}`,
+            ...refreshRefusalFields(error),
             pr_number: target.prNumber,
             pr_url: target.prUrl,
             head_sha: target.headSha,
@@ -32477,19 +32481,17 @@ async function runSweepPinned(
             ...updateReasonFields,
           });
         } catch (e) {
-          const error = updateBranchErrorText(e);
           appendLine(deps.ledgerPath, {
             run_id: deps.runId,
             task_id: target.taskId ?? "SWEEP",
             step: "sweep.update_branch.error",
+            ...refreshRefusalFields(updateBranchErrorText(e)),
             pr_number: target.prNumber,
             pr_url: target.prUrl,
             head_sha: target.headSha,
-            error,
             ...staleWorkflowFields,
             ...behindFields,
             ...updateReasonFields,
-            ...headRefGoneOverride(error),
           });
         }
       }
@@ -32830,7 +32832,7 @@ export function selectLightPassReadyOverlap(
 function readLiveBeforeRefresh(
   readLiveState: SweepDeps["readLiveState"], pr: OpenPrView,
 ): Promise<LiveStateResult | undefined> {
-  return Promise.resolve().then(() => readLiveState?.(pr)).catch((): LiveStateResult => ({ ok: false }));
+  return Promise.resolve().then(() => readLiveState?.(pr, true)).catch((): LiveStateResult => ({ ok: false }));
 }
 
 /** W1-T14315/W1-T15400 — why a refresh target read live is no longer the open PR at the selected
@@ -32858,13 +32860,13 @@ function updateBranchErrorText(e: unknown): string {
   return String((e as Error)?.message ?? e);
 }
 
-/** W1-T15400 — what a refresh's `.error` row becomes when its failure is a gone head branch. A catch
- *  that wrote every failure as `.error` collapsed two remedies into one: a PR whose head branch was
- *  deleted (it merged or closed between the snapshot and the write) needs nothing, while any other
- *  failure is a fault someone can act on. Spread AFTER the `.error` fields: the gone-branch refusal
- *  is recorded as not open, its raw text kept in `error`; every other failure stays `.error`. */
-function headRefGoneOverride(error: string): { step?: "sweep.update_branch.skipped_not_open"; reason?: string } {
-  return HEAD_REF_GONE.test(error) ? { step: "sweep.update_branch.skipped_not_open", reason: "head ref deleted" } : {};
+/** W1-T15400 — retain the GitHub refusal and record a deleted branch as a stand-down. */
+function refreshRefusalFields(error: string | undefined) {
+  if (error === undefined) return {};
+  if (HEAD_REF_GONE.test(error)) {
+    return { step: "sweep.update_branch.skipped_not_open", reason: "head ref deleted", error };
+  }
+  return { error };
 }
 
 export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-overlap refresh, once per light pass
@@ -32953,12 +32955,12 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
     const row = rowFor(chosen);
     appendLine(deps.ledgerPath, { ...row, step: "sweep.update_branch.attempted" });
     try {
-      const update = () => updateBranch(chosen);
+      let error: string | undefined;
+      const update = () => updateBranch(chosen, (text) => { error = text; });
       const outcome = await (timing ? timing.measure("ready_update", update) : update());
-      appendLine(deps.ledgerPath, { ...row, step: `sweep.update_branch.${outcome}` });
+      appendLine(deps.ledgerPath, { ...row, step: `sweep.update_branch.${outcome}`, ...refreshRefusalFields(error) });
     } catch (e) {
-      const error = updateBranchErrorText(e);
-      appendLine(deps.ledgerPath, { ...row, step: "sweep.update_branch.error", error, ...headRefGoneOverride(error) });
+      appendLine(deps.ledgerPath, { ...row, step: "sweep.update_branch.error", ...refreshRefusalFields(updateBranchErrorText(e)) });
     }
     return target.prNumber;
   } finally {

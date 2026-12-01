@@ -5744,7 +5744,9 @@ function ownerRepoFromPrUrl(prUrl: string): { owner: string; repo: string } | un
  * an honest reuse, not a bypass; a dedicated label is a one-line follow-up once that file is in
  * scope for some other task.
  */
-export async function updateBranchViaGh(pr: ArmedStalledPr, record?: BranchUpdateRecorder): Promise<UpdateBranchOutcome> {
+export async function updateBranchViaGh(
+  pr: ArmedStalledPr, record?: BranchUpdateRecorder, onFailure?: (error: string) => void,
+): Promise<UpdateBranchOutcome> {
   assertLiveWriteAllowed("gh-pr-merge", `requesting the update-branch REST endpoint on ${pr.prUrl}`);
   const ownerRepo = ownerRepoFromPrUrl(pr.prUrl);
   if (!ownerRepo) return "error";
@@ -5758,6 +5760,7 @@ export async function updateBranchViaGh(pr: ArmedStalledPr, record?: BranchUpdat
     const msg = String((e as { stderr?: unknown })?.stderr ?? (e as Error)?.message ?? e);
     const outcome = classifyUpdateBranchFailure(msg);
     recordBranchUpdate({ ...fields, outcome, error: msg }, record);
+    onFailure?.(msg);
     return outcome;
   }
 }
@@ -8064,8 +8067,8 @@ function ghLiveState(prUrl: string): LiveStateResult {
   return runStepsSync(liveStateSteps(prUrl, ghJson));
 }
 
-export function ghLiveStateAsync(prUrl: string): Promise<LiveStateResult> {
-  return runStepsAsync(liveStateSteps(prUrl, args => ghJsonAsync(args)));
+export function ghLiveStateAsync(prUrl: string, fresh?: true): Promise<LiveStateResult> {
+  return runStepsAsync(liveStateSteps(prUrl, args => ghJsonAsync(args, undefined, undefined, { fresh })));
 }
 
 function* liveStateSteps(prUrl: string, read: GhApiFetcher): Steps<LiveStateResult> {
