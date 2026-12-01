@@ -7586,10 +7586,14 @@ const metsOf = (verdict: unknown, count: number): boolean[] | undefined => {
 export function verdictFlipSamples(rows: readonly Record<string, unknown>[],
   key: { prUrl: string; headSha: string; inputDigest: string; contractDigest: string; count: number }): boolean[][] {
   const samples: boolean[][] = [];
+  const sampledRuns = new Set<string>();
   for (const row of rows) {
     if (row.pr_url !== key.prUrl || row.head_sha !== key.headSha || row.review_input_digest !== key.inputDigest) continue;
+    const runId = typeof row.run_id === "string" && row.run_id.length > 0 ? row.run_id : undefined;
+    if (runId !== undefined && sampledRuns.has(runId)) continue;
     let met: boolean[] | undefined;
     if (row.step === "review.posted" && (row.state === "success" || row.state === "failure")) {
+      if (row.status_confirmed === true || row.status_recovered === true || row.downgrade_suppressed === true) continue;
       const verdict = row.decision_verdict as { reviewContractDigest?: unknown; verdictFlipMajority?: unknown } | undefined;
       if (verdict?.reviewContractDigest !== key.contractDigest) continue;
       if (verdict.verdictFlipMajority !== undefined) {
@@ -7606,7 +7610,9 @@ export function verdictFlipSamples(rows: readonly Record<string, unknown>[],
       if (row.review_contract_digest !== key.contractDigest || !Array.isArray(row.flip_met) || row.flip_met.length !== key.count) continue;
       met = row.flip_met.every((m) => typeof m === "boolean") ? (row.flip_met as boolean[]) : undefined;
     }
-    if (met !== undefined) samples.push(met);
+    if (met === undefined) continue;
+    samples.push(met);
+    if (runId !== undefined) sampledRuns.add(runId);
   }
   return samples;
 }
@@ -13573,11 +13579,12 @@ export function fetchNewestPrReview(prUrl: string, fetch: GhApiFetcher = ghJson)
 }
 
 /** THE comparison this task's rationale found nowhere in `src/`: nothing compared the new verdict against the standing
- * one. This is that comparison, and its only home. Byte-exact, never fuzzy, trimmed or hashed — a verdict that changed
+ * one. Byte-exact by default, never fuzzy or hashed — a verdict that changed
  * by one byte is a DIFFERENT verdict and must still post, the distinction the shard's ledger drew between #3140 (ten
  * posts, exit unchanged: a real repeat) and #2434 (18 posts, exits `[0, 1]`: correctly excluded). */
-export function isDuplicateReviewComment(newBody: string, standing: PrCommentRecord | undefined): boolean {
-  return standing !== undefined && standing.body === newBody;
+export function isDuplicateReviewComment(newBody: string, standing: PrCommentRecord | undefined,
+  compareBody: (body: string) => string = body => body): boolean {
+  return standing !== undefined && compareBody(standing.body) === compareBody(newBody);
 }
 
 /** Injectable seam for {@link postReviewCommentGuarded} — mirrors every other guarded-write DI
@@ -13590,6 +13597,8 @@ export interface PostReviewCommentDeps {
   fetchNewestReview?: (prUrl: string) => PrCommentRecord | undefined;
   postReview?: (prUrl: string, body: string, commitSha?: string) => void;
   commitSha?: string;
+  /** Strip per-run metadata when comparing otherwise identical verdicts. Publication uses the original body. */
+  compareBody?: (body: string) => string;
 }
 
 /** Exported so a unit test can PATH-stub `gh` and drive this exact real invocation directly, mirroring {@link
@@ -13616,7 +13625,7 @@ export function execGhPrReview(prUrl: string, body: string, commitSha?: string):
 }
 
 /** THE ONE POST SITE for a review-verdict PR review (W1-T2419) — `runReview`'s only call path from here on.
- * Refuses to submit when `body` is byte-identical to the newest formal review ({@link isDuplicateReviewComment}). Otherwise it posts,
+ * Refuses to submit when `body` matches the newest formal review ({@link isDuplicateReviewComment}). Otherwise it posts,
  * best-effort failure contract included: a `gh` error is swallowed, status and ledger already carrying the verdict. */
 export function postReviewCommentGuarded(
   prUrl: string,
@@ -13635,7 +13644,7 @@ export function postReviewCommentGuarded(
   } catch {
     standing = undefined; // best-effort read: an unreadable comment list must never block the post below
   }
-  if (isDuplicateReviewComment(body, standing)) return { posted: false, reason: "duplicate" };
+  if (isDuplicateReviewComment(body, standing, deps.compareBody)) return { posted: false, reason: "duplicate" };
   try {
     postComment(prUrl, body);
     return { posted: true };

@@ -5,7 +5,7 @@
  * across 560 multi-verdict (PR, head, input) groups in the core ledger union. Operator card, 2026-11-30 14:51Z.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import * as reviewCommand from "#src/cli/commands/review.js";
@@ -138,13 +138,15 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
     const verdict = opts.catalog === "ops" ? await withLiveWritesAllowed(run) : await run();
     return { verdict, rows: readLedgerLines(ledgerPath) };
   };
+  const commentBodies = () => Array.from(
+    readFileSync(join(shim.dir, "calls.log"), "utf8").matchAll(/api -X POST [^\n]*\/reviews -f body=([\s\S]*?) -f event=COMMENT/g),
+    match => match[1]!);
   const opsFailureComment = () => {
-    const comments = [...shim.calls().join("\n").matchAll(/api -X POST [^\n]*\/reviews -f body=([\s\S]*?) -f event=COMMENT/g)];
-    const failure = comments.findLast(match => match[1]?.startsWith("**remudero-review=failure**"));
+    const failure = commentBodies().findLast(body => body.startsWith("**remudero-review=failure**"));
     assert.ok(failure, "the ops review published its failure comment through the real writer");
-    return failure[1]!;
+    return failure;
   };
-  return { drive, prompts, shim, head, opsFailureComment, ledgerPath: join(repo.dir, "ledger.ndjson") };
+  return { drive, prompts, shim, head, commentBodies, opsFailureComment, ledgerPath: join(repo.dir, "ledger.ndjson") };
 }
 
 
@@ -152,15 +154,22 @@ const posted = (rows: Record<string, unknown>[]) => rows.filter(row => row.step 
 const held = (rows: Record<string, unknown>[]) => rows.filter(row => row.step === "review.semantic_incomplete" && row.reason === review.VERDICT_FLIP_TIEBREAK);
 
 test("W1-T15409 criterion 1: a re-review that flips a verdict on the same input is withheld, and the majority of three is posted", async (t) => {
-  const { drive, opsFailureComment, shim } = reviewFixture(t, CRITERION);
+  const { drive, opsFailureComment, shim, ledgerPath } = reviewFixture(t, CRITERION);
   const opts = { catalog: "ops" } as const;
   const first = await drive(FAIL, opts);
   assert.equal(first.verdict.state, "failure");
   assert.equal(posted(first.rows).length, 1);
   assert.ok(opsFailureComment().includes(`- FAIL: ${CRITERION.claim}`));
+  const firstPost = posted(first.rows)[0]!;
+  const original = { ...firstPost, run_id: String(firstPost.run_id), task_id: "W1-T15409", step: "review.posted" };
+  appendLedger(ledgerPath, { ...original, run_id: "confirmed", status_confirmed: true });
+  appendLedger(ledgerPath, { ...original, run_id: "recovered", status_recovered: true });
+  appendLedger(ledgerPath, original);
+  const preTiePosts = posted(readLedgerLines(ledgerPath)).length;
+  assert.equal(preTiePosts, 4, "the ledger contains the original and three replayed or re-appended rows");
   const second = await drive(PASS, opts);
   assert.equal(second.verdict.verdictWithheld, review.VERDICT_FLIP_TIEBREAK, "a flip with a tie is withheld");
-  assert.equal(posted(second.rows).length, 1, "the flipped sample posts nothing");
+  assert.equal(posted(second.rows).length, preTiePosts, "the flipped sample posts nothing");
   assert.deepEqual(held(second.rows).map(row => row.flip_met), [[true]], "the withheld sample is kept for the next review");
   const third = await drive(PASS, opts);
   assert.equal(third.verdict.verdictWithheld, undefined);
@@ -168,7 +177,7 @@ test("W1-T15409 criterion 1: a re-review that flips a verdict on the same input 
   assert.equal(third.verdict.criteria[0]!.met, true);
   assert.deepEqual((posted(third.rows).at(-1)!.decision_verdict as review.ReviewVerdict).verdictFlipMajority,
     { rawMet: [true], met: [true], samples: 3 }, "the ledger retains the raw reading and the settled majority");
-  assert.equal(posted(third.rows).length, 2);
+  assert.equal(posted(third.rows).length, preTiePosts + 1);
   assert.ok(shim.calls().some(call => call.includes("state=success")), "the settled ops PASS reaches GitHub");
 });
 
@@ -211,6 +220,21 @@ test("W1-T15409 criterion 2: a re-review that agrees, or a first review, posts e
   assert.equal(repeated.verdict.reviewDecisionDigest, original.verdict.reviewDecisionDigest);
   assert.equal(repeated.verdict.decisionDisposition, "replayed", "PR 1 still reuses its exact decision");
   assert.equal(shared.prompts.length, before, "PR 2's tie does not spawn another reviewer for PR 1");
+
+  for (const transcript of [PASS, FAIL]) {
+    const ops = reviewFixture(t, CRITERION);
+    const opts = { catalog: "ops" } as const;
+    const firstOps = await ops.drive(transcript, opts);
+    const bodies = ops.commentBodies();
+    assert.equal(bodies.length, 1, "the first ops verdict reaches GitHub");
+    ops.shim.addRoute({ when: "pulls/1/reviews?per_page=100",
+      stdout: JSON.stringify([{ body: bodies[0], commit_id: ops.head, submitted_at: "2026-11-30T00:00:00Z" }]) });
+    const secondOps = await ops.drive(transcript, opts);
+    assert.equal(secondOps.verdict.state, firstOps.verdict.state);
+    assert.equal(secondOps.verdict.decisionDisposition, "computed", "the agreeing verdict comes from a fresh review");
+    assert.notEqual(posted(secondOps.rows).at(-1)?.run_id, posted(firstOps.rows).at(-1)?.run_id);
+    assert.deepEqual(ops.commentBodies(), bodies, "an agreeing ops verdict leaves the standing GitHub comment alone");
+  }
 });
 
 test("W1-T15409 criterion 2: samples count only the same PR, head, input and contract, and the decision is pure", () => {
@@ -224,6 +248,7 @@ test("W1-T15409 criterion 2: samples count only the same PR, head, input and con
     row({ decision_verdict: { reviewContractDigest: "c", criteria: [{ met: true }] } }),
     row({ decision_verdict: { reviewContractDigest: "c", criteria: [{ met: true }, { met: "yes" }] } }),
     row({ state: "pending" }),
+    row({ downgrade_suppressed: true }),
     { step: "review.semantic_incomplete", reason: review.VERDICT_FLIP_TIEBREAK, pr_url: "u", head_sha: "h", review_input_digest: "d",
       review_contract_digest: "c", flip_met: [false, false] },
     { step: "review.semantic_incomplete", reason: review.VERDICT_FLIP_TIEBREAK, pr_url: "u", head_sha: "h", review_input_digest: "d",

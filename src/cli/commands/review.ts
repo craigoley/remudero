@@ -720,7 +720,7 @@ export async function readChecksGreenReviewedAtHead(
 export { readReviewStatusHistory, type ReviewStatusHistoryReader } from "../../lib/review.js";
 
 /** W1-T14179: the writer a review comment names, hidden in the rendered text, so another host can tell its runs apart. */
-const REVIEW_WRITER_MARKER = /<!-- remudero-review writer run=(\S+) input=(\S+) code=(\S+) -->/;
+const REVIEW_WRITER_MARKER = /(?:^|\n)<!-- remudero-review writer run=(\S+) input=(\S+) code=(\S+) -->\s*$/;
 export function reviewWriterMarker(runId: string, inputDigest: string | undefined, codeSha: string | undefined): string {
   return `<!-- remudero-review writer run=${runId} input=${inputDigest ?? "none"} code=${codeSha ?? "none"} -->`;
 }
@@ -3000,11 +3000,20 @@ export async function runReview(host: ReviewCommandHost, args: {
   const followUpSection = followUpFindingsSection(followUps.filter((f) => verdict.criteria[f.criterion - 1]?.holdout !== true));
   if (followUpSection) parts.push(followUpSection);
   // Ops publication permits only acceptance text; derived reasons, proof output and scope stay local.
-  const comment = task.catalog === "ops"
+  const opsComment = task.catalog === "ops";
+  const comment = opsComment
     ? opsReviewCommentBody(verdict.state, task.acceptance ?? [], verdict.criteria)
     : parts.join("\n\n---\n\n");
-  const body = `${comment}\n\n${reviewWriterMarker(args.runId, inputDigest, codeSha)}`;
-  postReviewCommentGuarded(prUrl, body, { commitSha: headSha });
+  // Only a standing failure needs a writer in an ops comment. Repeated failures preserve the first
+  // marker for this input and reviewer code so changing just the run ID cannot append another review.
+  const opsFailure = opsComment && verdict.state === "failure";
+  const body = !opsComment || opsFailure ? `${comment}\n\n${reviewWriterMarker(args.runId, inputDigest, codeSha)}` : comment;
+  if (opsFailure) {
+    postReviewCommentGuarded(prUrl, body, { commitSha: headSha,
+      compareBody: value => value.replace(REVIEW_WRITER_MARKER, "\n<!-- remudero-review writer run=none input=$2 code=$3 -->") });
+  } else {
+    postReviewCommentGuarded(prUrl, body, { commitSha: headSha });
+  }
   // W1-T63/P10-a: the console summary distinguishes a completed review from a
   // floor-only one (reviewer never attempted, or attempted but walled/failed).
   // W1-T65/P15: and now names how many criteria the FLOOR itself OBSERVED
