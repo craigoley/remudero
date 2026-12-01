@@ -2,7 +2,7 @@
 // reviewer-health shadow does (no claim, status, comment or arm) and writes a decision record. The App key never leaves
 // the posting host, whose `--post-record` (W1-T15439) re-checks the head and reviewer code before it posts.
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, writeSync as fsWriteSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 
@@ -425,9 +425,12 @@ test("W1-T15438 rmd review --record-only judges as the shadow and posts nothing"
   assert.ok(readdirSync(ledgerDir).some((name) => name !== "ledger.ndjson" && name.startsWith("ledger.")),
     `positive control: the append rotated the ledger (${readdirSync(ledgerDir).join(", ")})`);
   assert.equal(appendLedgerWhole(live, { run_id: "r", task_id: "t", step: "x" }, { writeSync: (_fd, buf) => buf.length - 3 }), false);
-  // C2: that short write left the live tail unterminated. The next append (the record row, or any row) must not join
-  // it: it opens with the missing newline, so the readers still see the new row whole.
-  assert.notEqual(readFileSync(live, "utf8").at(-1), "\n", "positive control: the short write left an unterminated tail");
+  // C2: a kernel short write lands only part of a row, leaving the live tail unterminated. The next append (the record
+  // row, or any row) must not join it: it opens with the missing newline, so the readers still see the new row whole.
+  assert.equal(appendLedgerWhole(live, { run_id: "r", task_id: "t", step: "torn" },
+    { writeSync: (fd, buf, offset, length) => fsWriteSync(fd, buf, offset, length - 3) }), false);
+  const tornTail = readFileSync(live, "utf8");
+  assert.ok(tornTail.length > 0 && !tornTail.endsWith("\n"), "positive control: the short write left an unterminated tail");
   assert.equal(appendLedgerWhole(live, { run_id: "r", task_id: "t", step: REVIEW_RECORDED_STEP, after: "torn" }), true);
   const afterTorn = readLedgerLines(live); // ledger-read-intent: live
   assert.deepEqual(afterTorn.filter((row) => row.after === "torn").map((row) => row.step), [REVIEW_RECORDED_STEP],
