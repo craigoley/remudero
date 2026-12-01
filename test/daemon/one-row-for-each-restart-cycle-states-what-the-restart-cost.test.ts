@@ -222,7 +222,9 @@ async function daemon(rows: Row[], ticks: number, afterSleep?: (tick: number, ro
     },
     sleep: async () => {},
   }, { pollIntervalMs: 1 });
-  return { cycles: logs.filter(r => r.step === "daemon.restart_cycle").map(r => r.fields), reads, readsByTick, logs };
+  // W1-T15427: a boot after another end writes its own stopped cycle; these tests count the freshness cycles.
+  return { cycles: logs.filter(r => r.step === "daemon.restart_cycle" && r.fields.kind === "freshness").map(r => r.fields),
+    reads, readsByTick, logs };
 }
 
 test("W1-T12229 criterion 6: runDaemon writes once on the first tick with a verdict", async () => {
