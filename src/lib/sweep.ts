@@ -112,7 +112,9 @@ import {
 import { diagnoseBodyDefects, type BodyRepairDeps } from "./body-repair.js";
 import { RATCHET_JUDGE_DECIDED_STEP, armedRejudgeHold, judgeMergedRatchets, ratchetJudgeLedgerFields, ratchetReadsAnyPath, withheldRatchetFixRoute, type MergedRatchetJudgement, type SweepFixRoute } from "./merged-ratchet-verdict.js";
 import { MAX_PLAN_REPAIR_STRIKES, planCappedRepair, judgeCappedRepair } from "./classify.js";
-import { DEFAULT_ESTIMATE_MIB, defaultProbe as probeProcess, readMemoryLedger, type HostMemoryReading } from "./host-memory-ledger.js";
+import { DEFAULT_ESTIMATE_MIB, defaultGeneration, defaultInstance, defaultMemoryLedgerLocation, defaultProbe as probeProcess,
+  MEMORY_ADMISSION_LOCK_BUSY, memoryLedgerGenerationEnded, readMemoryLedger, withFlowWorkerClaim, withMemoryAdmissionLock,
+  type ContainerGeneration, type FlowWorkerLaunchCheck, type HostMemoryReading, type LedgerInstance } from "./host-memory-ledger.js";
 import { ESTIMATE_LEARNING, classEstimate, classSurvival, classTypical, type LearnedEstimate, type Survival } from "./host-memory-learning.js";
 import { currentRunChildReservationId } from "./run-child-reservation.js";
 import {
@@ -307,7 +309,8 @@ import {
   type CapacityDecision,
   type ReviewDemandOptions,
 } from "./host-memory-priority.js";
-import { FLOW_SNAPSHOT_STEP, publishFlowSnapshot, type FlowSnapshotOptions } from "./flow-snapshot.js";
+import { FLOW_SNAPSHOT_STEP, publishFlowSnapshot, type FlowLane, type FlowSnapshotOptions } from "./flow-snapshot.js";
+import { computeFlowAllocation, preserveOccupiedFlowSlots, createFlowAllocationReader, readFlowAllocationMode, type FlowAllocationReading, type ObservedFlowSnapshot } from "./flow-allocation.js";
 import { clearRepairMemoryDemand, noteRepairMemoryRefusal, repairMemoryDemandMark, repairYieldLedgerFields, settleRepairMemoryPass, type RepairYieldDecision } from "./repair-memory-demand.js";
 import { benchmarkNonDispatchSpawn } from "./benchmark-run.js";
 import {
@@ -3887,11 +3890,12 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // each pass supplies its already-read ledger snapshot. Host observation is local, provider
     // capacity comes only from the existing age-bounded status file, and all worker kinds count
     // against the same spawnWorker boundary counter.
-    selectAdaptiveReviewWidth: ({ queueDepth, nowMs, ledgerLines, activeWorkers, memoryPass }) =>
+    selectAdaptiveReviewWidth: ({ queueDepth, nowMs, ledgerLines, activeWorkers, memoryPass, flowReviewShare, observeOrdinaryWidth }) =>
       selectRuntimeReviewWidth({
         ...(memoryPass === undefined ? {} : { memoryPass }),
         root: config.root,
         queueDepth,
+        flowReviewShare,
         activeWorkers: activeWorkers ?? activeWorkerCount(),
         // W1-T2989: reviews waiting on the provider use no local CPU, so the host worker budget does not count them.
         providerPhaseWorkers: reviewPhaseSplit(policy.reviewLanes).judgePhaseInFlight,
@@ -3903,9 +3907,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         maxWidth: policy.reviewLaneMax,
         log,
         // W1-T11149: the provider bound learns from this pass's ledger and from the sample's own provider reading.
-        observeReviewPhases: (provider, width) => {
+        observeReviewPhases: (provider, width, legacyWidth) => {
           seedReviewProviderBound(ledgerLines);
-          observeReviewProviderReading(provider, width);
+          observeReviewProviderReading(provider, legacyWidth);
+          observeOrdinaryWidth?.(legacyWidth);
           return reviewPhaseSplit(width);
         },
       }),
@@ -4195,12 +4200,16 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         // W1-T9114: a full review the installed host starts as a run child is not run (or waited for) here. The registry holds its
         // mutex key until settlement; its slot ends at the observed posted phase (W1-T11151). A restart adopts it.
         const reviewKey = reviewOutcomeKeyForPr(pr);
+        const flowLaunch = reviewFlowLaunchCheck.getStore();
+        let launchHold: string | undefined;
         const hosted = mode.kind === "full-review"
-          ? await installedWorkHost?.spawnReview({ pr, reviewKey, reviewAttemptId }) : undefined;
+          ? await installedWorkHost?.spawnReview({ pr, reviewKey, reviewAttemptId,
+            beforeLaunch: flowLaunch && (async published => launchHold = await flowLaunch.check(published)),
+          }) : undefined;
         if (hosted !== undefined) {
           // W1-T15116: the launched child's pid (run-child.ts spawnReview), so memory.high admission reads its own live RSS.
           void adoptChildWork({
-            runId: hosted.runId, taskId: pr.taskId ?? `PR-${pr.prNumber}`, pid: hosted.pid,
+            runId: hosted.runId, taskId: pr.taskId ?? `PR-${pr.prNumber}`, pid: hosted.pid, reservationId: hosted.reservationId,
             work: { kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey, planLane: reviewsInPlanLane(pr) },
             settled: hosted.settled, readPhase: hosted.readPhase,
             ...(hosted.acknowledge === undefined ? {} : { acknowledge: hosted.acknowledge }),
@@ -4216,6 +4225,13 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         // W1-T11729: a restore never falls back to a full review; without its runner it does nothing.
         if (mode.kind === "restore" && !deps.reviewReuseRunner) {
           log("sweep.post_review.restore_unwired", { pr_number: pr.prNumber, head_sha: pr.headSha });
+          return;
+        }
+        const hold = launchHold ?? (flowLaunch === undefined ? undefined : await flowLaunch.check());
+        if (hold !== undefined) {
+          flowLaunch?.held(hold);
+          log("sweep.post_review.done", { pr_number: pr.prNumber, head_sha: pr.headSha, review_mode: mode.kind,
+            exit: "flow-held", reason: hold });
           return;
         }
         const exit = await reviewPhaseObserver.run(phase, async () =>
@@ -16930,7 +16946,7 @@ interface FixAdmissionLock { path: string; owner: FixAdmissionHolder }
 type PrFixAdmission =
   /** `adopted`: the lock is the dispatching sweep's, which frees it at the hosted child's settlement; `release` then frees
    *  only the charge. */
-  | { admitted: true; release?: () => void; releaseCharge?: () => void; handOffCharge?: () => void; lock?: FixAdmissionLock; adopted?: true }
+  | { admitted: true; release?: () => void; releaseCharge?: () => void; handOffCharge?: () => void; flowSlot?: SweepFlowWorkerClaim; lock?: FixAdmissionLock; adopted?: true }
   | { admitted: false; reason: string };
 
 function readFixAdmissionHolder(path: string): FixAdmissionHolder | null {
@@ -16968,15 +16984,20 @@ function markFixAdmissionChargeReleased(lock: FixAdmissionLock): void {
 
 /** Serialize the memory charge on the PR itself, across heads and sweep processes. `inherited` is the dispatching sweep's
  *  holder, which a hosted child adopts in place: the lock is never free between the sweep's charge and the child's. */
-function claimFixAdmissionForPr(
+export function claimFixAdmissionForPr(
   dir: string | undefined,
   pr: OpenPrView,
   charge: NonNullable<SweepDeps["claimFixAdmission"]>,
   inherited?: InflightLockInfo,
   roundHoldsBranch?: () => boolean,
+  flow?: {
+    limit?: number; location: ReturnType<typeof defaultMemoryLedgerLocation>; instance?: string; claimOwner?: SweepFlowClaimOwner;
+    readCapacity?: () => { fix: number; runningFixes: number; pendingFixes: number } | undefined;
+  },
 ): PrFixAdmission {
   if (dir === undefined) return charge(pr);
   const path = fixAdmissionLockPath(dir, pr);
+  let flowSlot: SweepFlowWorkerClaim | undefined;
   const current = inherited === undefined ? null : readFixAdmissionHolder(path);
   let adopted = inherited !== undefined && sameFixClaim(current, inherited);
   // An adopted lock keeps the sweep's run id, so the sweep frees it at settlement; its pid becomes this process's, and the
@@ -16988,15 +17009,49 @@ function claimFixAdmissionForPr(
     adopted = writeAtomic(path, JSON.stringify(owner), { beforeRename: () => sameFixClaim(readFixAdmissionHolder(path), inherited!) });
     if (!adopted) return { admitted: false, reason: "a fix round already holds admission for this pull request" };
   } else {
-    const stale = reclaimStaleLock(path, {
-      parseHolder: (raw) => parseInflightLockInfo(raw) as FixAdmissionHolder | null,
-      isStale: (holder) => fixAdmissionHolderStale(holder) || fixAdmissionSuperseded(holder, pr, roundHoldsBranch),
-    });
-    if (stale.outcome === "live" || !publishFixRoundFile(path, JSON.stringify(owner))) {
-      return { admitted: false, reason: "a fix round already holds admission for this pull request" };
-    }
+    const publish = (storageFault?: unknown): string | undefined => {
+      const duplicate = "a fix round already holds admission for this pull request";
+      const stale = reclaimStaleLock(path, {
+        parseHolder: (raw) => parseInflightLockInfo(raw) as FixAdmissionHolder | null,
+        isStale: (holder) => fixAdmissionHolderStale(holder) || fixAdmissionSuperseded(holder, pr, roundHoldsBranch),
+      });
+      if (stale.outcome === "live") return duplicate;
+      const capacity = flow?.readCapacity?.();
+      if (storageFault !== undefined && (flow?.readCapacity === undefined || capacity !== undefined)) throw storageFault;
+      const limit = flow?.readCapacity === undefined ? flow?.limit
+        : capacity === undefined ? undefined : Math.min(flow.limit ?? Infinity, capacity.fix);
+      if (limit !== undefined) {
+        mkdirSync(dir, { recursive: true });
+        let active = 0;
+        for (const file of readdirSync(dir, { withFileTypes: true })) {
+          if (!file.isFile() || !/^[a-f0-9]{64}\.lock$/.test(file.name)) continue;
+          const holder = readFixAdmissionHolder(join(dir, file.name));
+          if (holder && !fixAdmissionHolderStale(holder)) active++;
+        }
+        const occupied = Math.max(active, (capacity?.runningFixes ?? 0) + (capacity?.pendingFixes ?? 0));
+        if (occupied >= limit) return `flow allocation fix share ${limit} exhausted — repair remains queued`;
+      }
+      if (!publishFixRoundFile(path, JSON.stringify(owner))) return duplicate;
+      if (flow?.instance === undefined) return undefined;
+      try {
+        flowSlot = publishPendingSweepFlowWorker(flow.location, flow.instance, "fix", {
+          owner: flow.claimOwner, hasPlan: () => flow.readCapacity === undefined || flow.readCapacity() !== undefined,
+        });
+        if (flowSlot !== undefined) return undefined;
+        return "flow allocation fix slot publication lost";
+      } finally {
+        if (flowSlot === undefined) releaseOwnedFixClaim(path, owner);
+      }
+    };
+    // A per-PR lock stays published through hand-off. Check the instance's existing locks and publish
+    // this PR's lock in one host transaction so distinct sweeps cannot claim the same remaining slot.
+    const refusal = flow === undefined ? publish() : withSweepFlowAdmissionLock(publish, flow.location, publish);
+    if (refusal !== undefined) return { admitted: false, reason: refusal };
   }
-  const release = () => releaseOwnedFixClaim(path, owner);
+  const release = () => {
+    try { flowSlot?.release(); }
+    finally { releaseOwnedFixClaim(path, owner); }
+  };
   let grant: ReturnType<NonNullable<SweepDeps["claimFixAdmission"]>> | undefined;
   try {
     grant = charge(pr);
@@ -17004,7 +17059,7 @@ function claimFixAdmissionForPr(
     const releaseCapacity = grant.release;
     const handOffCharge = grant.handOff;
     if (adopted) return { admitted: true, releaseCharge: releaseCapacity, handOffCharge, lock: { path, owner }, adopted: true, release: () => releaseCapacity?.() };
-    return { admitted: true, releaseCharge: releaseCapacity, handOffCharge, lock: { path, owner }, release: () => {
+    return { admitted: true, releaseCharge: releaseCapacity, handOffCharge, flowSlot, lock: { path, owner }, release: () => {
       try { releaseCapacity?.(); }
       finally { release(); }
     } };
@@ -18417,6 +18472,9 @@ export function fleetWithheldStageMs(rows: ReadonlyArray<Record<string, unknown>
       /^not admitted this pass: semantic post-review admission bound \d+(?:, in-flight \d+)?(?:; admitted #\d+(?:, #\d+)* ahead)?(?:; queued behind reviews that need no person: .+)?$/.test(row.stand_down_reason) ||
       /^not admitted this pass: at most \d+ plan-filing post-review admissions (?:per light pass|available across light passes)$/.test(row.stand_down_reason) ||
       /^not admitted this pass: plan-lane bound \d+, in-flight \d+$/.test(row.stand_down_reason) ||
+      /^flow allocation fix share \d+ exhausted — repair remains queued$/.test(row.stand_down_reason) ||
+      /^not admitted this pass: flow allocation review slots available \d+$/.test(row.stand_down_reason) ||
+      row.stand_down_reason === FLOW_ALLOCATION_EXPIRED ||
       row.stand_down_reason === "not admitted this pass: restart latched, and the review would outlast its drain" ||
       row.stand_down_reason === "overtaken by a repair queued before it — this review keeps its place in the queue, re-derived next pass" ||
       row.stand_down_reason === "review lanes taken by repairs queued before their reviews — re-derived next pass"
@@ -18924,6 +18982,10 @@ export interface SweepDeps {
   };
   /** W1-T11847: judges a delivered verdict's reviewer code and posts pending before its fresh review. Omitted: no requeue. */
   reviewerCodeAdvance?: ReviewerCodeAdvance;
+  /** Recheck an initial light-pass selection immediately before its review starts. */
+  beforeLightReviewStart?: (pr: OpenPrView, sharedSlot: boolean) => string | undefined;
+  /** The outer light pass supplies its ordinary width to detached launches after a plan expires. */
+  readOrdinaryReviewWidthAtLaunch?: () => number;
   /** W1-T2853 — choose this pass's review width from one already-derived queue and ledger snapshot.
    *  Omission preserves the committed `reviewLanes` behaviour for CLI and test callers. */
   selectAdaptiveReviewWidth?: (input: {
@@ -18932,6 +18994,8 @@ export interface SweepDeps {
     ledgerLines: ReadonlyArray<Record<string, unknown>>;
     /** W1-T3202 — already-read process count shared with repair admission. */
     activeWorkers?: number;
+    flowReviewShare?: number;
+    observeOrdinaryWidth?: (width: number) => void;
     /** W1-T14903 — the pass's pinned host memory snapshot, which the width reads and records its shared row into. */
     memoryPass?: SharedHostMemoryPass;
   }) => number;
@@ -19086,6 +19150,7 @@ export interface SweepDeps {
   reviewDemand?: ReviewDemandOptions;
   /** W1-T15009 — seams for the flow snapshot (location, instance, clock, history path). Production omits it. */
   flowSnapshot?: FlowSnapshotOptions;
+  flowAllocationPolicyPath?: string;
   /** W1-T1275 — an OPTIONAL fresh read of ONE PR's live rollup, consulted immediately before a
    *  blocked-fixable disposition acts, never the snapshot this pass started from:
    *  {@link staleCiGateTransition} must compare against a sibling's CURRENT latest attempt. NOT a
@@ -23055,6 +23120,7 @@ export async function drainInFlightReviews(opts: {
  *  does not own. A posted review frees admission but retains its mutex key until settlement (W1-T11151). */
 export interface ChildWorkRegistration {
   runId: string; kind: string; taskId: string; prNumber?: number; headSha?: string; pid?: number; reviewKey?: string; fixKey?: string;
+  reservationId?: string;
   /** Original run admission recovered from run_child.spawned on boot. */
   admittedAtMs?: number;
   /** W1-T15181: set when the container-shed rung signalled this child, in this process or before the boot adopting it. */
@@ -23202,6 +23268,7 @@ export interface ReviewChildLaunch {
   runId: string;
   /** Process id for child kinds whose lifecycle is observed by the daemon. */
   pid?: number;
+  reservationId?: string;
   settled: Promise<unknown>;
   readPhase?: () => string | undefined;
   acknowledge?: (outcome: PromiseSettledResult<never>) => void;
@@ -23224,6 +23291,7 @@ export interface DetachedWorkHost {
     pr: { prNumber: number; headSha: string; taskId?: string; isPlanFiling?: boolean; excludeProviders?: readonly WorkerProviderId[] };
     reviewKey: string;
     reviewAttemptId: string | undefined;
+    beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
   }) => Promise<ReviewChildLaunch | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` to stay in process. Absent: stay in process. */
   spawnFix?: (input: {
@@ -23234,6 +23302,7 @@ export interface DetachedWorkHost {
     onPending?: (pending: { runId: string; abort: () => Promise<void> }) => void;
     /** Re-reads the exact-head review claim in the daemon after child admission. */
     reviewInFlight?: () => string | undefined;
+    beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
   }) => Promise<FixChildLaunch | undefined>;
   /** Hosts the existing retro subprocess's settle when its measured drain cost moves it. */
   spawnRetro?: (input: { decision: Record<string, unknown> }) => Promise<FixChildLaunch | undefined>;
@@ -23518,6 +23587,7 @@ export function installedDetachedWorkHost(): DetachedWorkHost | undefined {
 export interface AdoptedWorkChild {
   runId: string; taskId: string;
   pid?: number;
+  reservationId?: string;
   admittedAtMs?: number;
   memoryShed?: boolean;
   work: { kind: string; prNumber?: number; headSha?: string; pid?: number; reviewKey?: string; fixKey?: string; planLane?: boolean; inputs?: Record<string, unknown> };
@@ -23539,7 +23609,7 @@ export function adoptChildWork(child: AdoptedWorkChild, log: (step: string, extr
   const resumesFixCi = child.work.kind === "fix-dispatch" && (inputs?.resumesFixCi === true ||
     readFixDispatchEnvelope(inputs?.envelope)?.evidence.resumeCi !== undefined);
   registerChildWork({
-    runId: child.runId, taskId: child.taskId, ...registered, pid: child.pid ?? registered.pid,
+    runId: child.runId, taskId: child.taskId, ...registered, pid: child.pid ?? registered.pid, reservationId: child.reservationId,
     ...(planLane ? { planLane } : {}), readPhase: child.readPhase,
     ...(resumesFixCi ? { resumesFixCi } : {}),
     ...(child.admittedAtMs === undefined ? {} : { admittedAtMs: child.admittedAtMs }),
@@ -24049,6 +24119,407 @@ function sweepFixAdmissionReaders(
   };
 }
 
+interface SweepFlowSample {
+  instance: string;
+  publishedAt: number;
+  passIntervalMs?: number;
+}
+
+interface SweepFlowPlan {
+  expiresAt: number;
+  instances: ReturnType<typeof computeFlowAllocation>["instances"];
+}
+
+interface SweepFlowState {
+  schema: 1;
+  samples: SweepFlowSample[];
+  plan?: SweepFlowPlan;
+}
+
+const FLOW_ALLOCATION_EXPIRED = "flow allocation expired during this pass — re-derived next pass";
+let sweepFlowMode: ReturnType<typeof readFlowAllocationMode>["mode"] | undefined;
+let sweepFlowGeneration: ContainerGeneration | undefined;
+
+function readSweepFlowState(path: string): SweepFlowState {
+  try {
+    const state = JSON.parse(readFileSync(path, "utf8")) as SweepFlowState | null;
+    if (state?.schema === 1 && Array.isArray(state.samples)) return state;
+    throw new Error("unrecognized sweep flow allocation state");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return { schema: 1, samples: [] };
+  }
+}
+
+/** All sweep processes use one host plan through its freshness window, even when publishers advance
+ * their snapshots at different times. Cadence belongs to the host store so a one-shot reader can
+ * use the same plan as the daemon. Renewing a plan preserves the slots live workers already hold. */
+export function readSweepFlowPlan(input: {
+  now: number;
+  snapshots: readonly ObservedFlowSnapshot[];
+  hostWorkerBudget: number;
+  wipLimit: number;
+  location?: ReturnType<typeof defaultMemoryLedgerLocation>;
+  readOnly?: boolean;
+  claimOwner?: SweepFlowClaimOwner;
+  readOccupancy?: () => Pick<FlowAllocationReading, "snapshots" | "registeredFlowClaims" | "occupiedByInstance" | "occupancy_read_error">;
+}): SweepFlowPlan | undefined {
+  const { now, snapshots, hostWorkerBudget, wipLimit, readOnly, location = defaultMemoryLedgerLocation() } = input;
+  const path = join(location.dir, ".sweep-flow-allocation");
+  const pinned = readSweepFlowState(path).plan;
+  if (pinned !== undefined && now <= pinned.expiresAt) return pinned;
+  if (readOnly || snapshots.length === 0) return undefined;
+  return withMemoryAdmissionLock(() => {
+    const { samples, plan } = readSweepFlowState(path);
+    if (plan !== undefined && now <= plan.expiresAt) return plan;
+    const prior = new Map(samples.map(sample => [sample.instance, sample]));
+    const observed = snapshots.filter(({ snapshot }) => Date.parse(snapshot.publishedAt) <= now);
+    const next: SweepFlowSample[] = [];
+    for (const sample of observed) {
+      const { instance, publishedAt: published } = sample.snapshot;
+      const publishedAt = Date.parse(published);
+      const last = prior.get(instance);
+      const interval = last === undefined ? 0 : publishedAt - last.publishedAt;
+      const cadence = last?.passIntervalMs;
+      const passIntervalMs = interval === 0 ? cadence
+        : interval > 0 && (cadence === undefined || interval <= 2 * cadence) ? interval : undefined;
+      sample.passIntervalMs = passIntervalMs;
+      next.push({ instance, publishedAt, passIntervalMs });
+    }
+    const { instances } = computeFlowAllocation({ snapshots: observed, now, mode: "enforce", hostWorkerBudget, wipLimit });
+    const current = new Set(instances.map(({ instance }) => instance));
+    const expiresAt = Math.min(...next.filter(sample => current.has(sample.instance))
+      .map(sample => sample.publishedAt + 2 * (sample.passIntervalMs ?? 0)));
+    let allocation: SweepFlowPlan | undefined;
+    if (instances.length > 0) {
+      // The shared transaction distinguishes reservations already published from claims still waiting.
+      const claims = readPendingSweepFlowClaims(location, input.claimOwner);
+      const live = input.readOccupancy?.();
+      const pending = countPendingSweepFlowWorkers(claims.filter(claim => !claim.committed), live?.registeredFlowClaims);
+      const committed = countPendingSweepFlowWorkers(claims.filter(claim => claim.committed), live?.registeredFlowClaims);
+      const running = sweepFlowOccupancy(live?.snapshots ?? snapshots, committed, live?.occupiedByInstance);
+      if (live?.occupancy_read_error === undefined && preserveOccupiedFlowSlots(instances, running, hostWorkerBudget, wipLimit, pending)) {
+        allocation = { expiresAt, instances };
+      }
+    }
+    writeAtomic(path, `${JSON.stringify({ schema: 1, samples: next, plan: allocation })}\n`);
+    return allocation;
+  }, location);
+}
+
+export function sweepFlowOccupancy(snapshots: readonly ObservedFlowSnapshot[], pendingWorkers: PendingSweepFlowWorkers,
+  registered?: FlowAllocationReading["occupiedByInstance"]): Map<string, Record<FlowLane, number>> {
+  const observed = new Map(registered);
+  for (const { snapshot, inFlight } of snapshots) {
+    if (!observed.has(snapshot.instance) && inFlight !== null) observed.set(snapshot.instance, inFlight);
+  }
+  for (const [instance, pending] of pendingWorkers) {
+    const running = observed.get(instance);
+    observed.set(instance, {
+      build: (running?.build ?? 0) + pending.build, review: (running?.review ?? 0) + pending.review,
+      fix: (running?.fix ?? 0) + pending.fix,
+    });
+  }
+  return observed;
+}
+
+export function sweepFlowPeerOverage(occupied: ReadonlyMap<string, Record<FlowLane, number>>,
+  instances: SweepFlowPlan["instances"], instance: string): number {
+  const byInstance = new Map(instances.map(row => [row.instance, row.shares]));
+  let overage = 0;
+  for (const [peer, inFlight] of occupied) {
+    if (peer === instance) continue;
+    const allocated = byInstance.get(peer);
+    const peerBudget = allocated === undefined ? 0 : allocated.build + allocated.review + allocated.fix;
+    overage += Math.max(0, inFlight.build + inFlight.review + inFlight.fix - peerBudget);
+  }
+  return overage;
+}
+
+const SWEEP_FLOW_WORKER_CLAIMS = {
+  build: ".sweep-flow-builds", review: ".sweep-flow-reviews", fix: ".sweep-flow-fixes",
+} as const;
+type PendingSweepFlowLane = keyof typeof SWEEP_FLOW_WORKER_CLAIMS;
+type PendingSweepFlowWorkers = ReadonlyMap<string, Record<PendingSweepFlowLane, number>>;
+export type SweepFlowClaimOwner = { instance: LedgerInstance; generation: ContainerGeneration };
+
+export function withSweepFlowAdmissionLock<T>(action: () => T, location: ReturnType<typeof defaultMemoryLedgerLocation>,
+  onUnavailable?: (error: unknown) => T): T {
+  let entered = false;
+  try {
+    mkdirSync(location.dir, { recursive: true });
+    return withMemoryAdmissionLock(() => {
+      entered = true;
+      return action();
+    }, location);
+  } catch (error) {
+    if (entered || onUnavailable === undefined) throw error;
+    // Only the caller can tell whether a fresh plan still governs this start.
+    return onUnavailable(error);
+  }
+}
+
+export interface SweepFlowWorkerClaim {
+  id?: string;
+  release: () => void;
+  run<T>(operation: () => T): T;
+  /** Recheck under the same lock that publishes plans, then protect the launch until it registers. */
+  start: (check: () => string | undefined, onCommit?: () => void) => Promise<string | undefined>;
+}
+
+export function publishPendingSweepFlowWorker(location: ReturnType<typeof defaultMemoryLedgerLocation>,
+  instance: string, lane: PendingSweepFlowLane, options: {
+    owner?: SweepFlowClaimOwner;
+    hasPlan?: () => boolean;
+    beforeLaunch?: (reservationPublished?: boolean) => string | undefined;
+  } = {}): SweepFlowWorkerClaim | undefined {
+  const dir = join(location.dir, SWEEP_FLOW_WORKER_CLAIMS[lane]);
+  const generation = options.owner?.generation ?? (sweepFlowGeneration ??= defaultGeneration());
+  const owner = { instance, instanceHostUnique: options.owner?.instance.hostUnique === true, generation,
+    run_id: randomUUID(), pid: process.pid, host: generation.containerId, startedAt: systemClock.iso() };
+  const path = inflightLockPath(dir, owner.run_id);
+  let id: string | undefined;
+  try {
+    mkdirSync(dir, { recursive: true });
+    if (!publishFixRoundFile(path, JSON.stringify(owner))) return undefined;
+    id = owner.run_id;
+  } catch (error) {
+    if (options.hasPlan?.() !== false) throw error;
+    // Ordinary work remains eligible when the host store cannot write a marker.
+  }
+  let released = false;
+  let committed = false;
+  const start: SweepFlowWorkerClaim["start"] = async (check, onCommit) => {
+    const deadline = performance.now() + 5_000;
+    const ordinaryStart = (): string | undefined => {
+      const hold = check();
+      if (hold !== undefined) return hold;
+      if (options.hasPlan?.() !== false) return `flow allocation ${lane} slot unavailable — worker remains queued`;
+      onCommit?.();
+      return undefined;
+    };
+    if (id === undefined) return ordinaryStart();
+    for (;;) {
+      if (committed) return undefined;
+      try {
+        return withMemoryAdmissionLock(() => {
+          const hold = check();
+          if (hold !== undefined) return hold;
+          committed = writeAtomic(path, JSON.stringify({ ...owner, committed: true }), {
+            beforeRename: () => sameFixClaim(readInflightLock(dir, owner.run_id), owner),
+          });
+          if (!committed) return `flow allocation ${lane} slot disappeared before launch — worker remains queued`;
+          onCommit?.();
+          return undefined;
+        }, location);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== MEMORY_ADMISSION_LOCK_BUSY || performance.now() >= deadline) {
+          if (options.hasPlan?.() === false) return ordinaryStart();
+          const reason = `flow allocation ${lane} launch held (${String(error)}) — worker remains queued`;
+          return reason;
+        }
+        // The other admission takes a synchronous transaction. Yield while keeping this claim visible.
+        await delay(25);
+      }
+    }
+  };
+  const beforeLaunch = options.beforeLaunch;
+  return {
+    id,
+    start,
+    run: operation => withFlowWorkerClaim({ id, instance, dir: location.dir,
+      workerClass: lane === "build" ? "implement" : lane,
+      beforeLaunch: beforeLaunch && (published => start(() => beforeLaunch(published))) }, operation),
+    release: () => {
+      if (released || id === undefined) return;
+      releaseOwnedFixClaim(path, owner);
+      released = true;
+    },
+  };
+}
+
+type PendingSweepFlowClaim = { id: string; lane: PendingSweepFlowLane; instance: string; committed?: true };
+
+interface SweepFlowClaimHolder extends InflightLockInfo {
+  instance?: string;
+  instanceHostUnique?: boolean;
+  generation?: Partial<ContainerGeneration>;
+  committed?: true;
+}
+
+export function readPendingSweepFlowClaims(location = defaultMemoryLedgerLocation(), owner?: SweepFlowClaimOwner): PendingSweepFlowClaim[] {
+  const pending: PendingSweepFlowClaim[] = [];
+  for (const lane of ["build", "review", "fix"] as const) {
+    const dir = join(location.dir, SWEEP_FLOW_WORKER_CLAIMS[lane]);
+    let files: string[];
+    try {
+      files = readdirSync(dir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      continue;
+    }
+    for (const name of files) {
+      if (!/^[a-f0-9-]{36}\.lock$/.test(name)) continue;
+      const claim = reclaimStaleLock(join(dir, name), {
+        parseHolder: raw => parseInflightLockInfo(raw) as SweepFlowClaimHolder | null,
+        isStale: holder => {
+          const { containerId, initStart } = holder.generation ?? {};
+          if (owner !== undefined && typeof holder.instance === "string" && typeof containerId === "string" &&
+              typeof initStart === "string" && (containerId !== owner.generation.containerId ||
+                (initStart !== "unknown" && owner.generation.initStart !== "unknown")) && memoryLedgerGenerationEnded(owner, {
+                instance: holder.instance, instanceHostUnique: holder.instanceHostUnique === true, generation: { containerId, initStart },
+              })) return true;
+          // A live peer's PID belongs to its own namespace, regardless of the hostname's shape.
+          return isHolderStale(holder, { isPidAlive: defaultIsPidAlive, inContainer: () => false,
+            ...(owner === undefined ? {} : { hostname: () => owner.generation.containerId }) });
+        },
+      });
+      if (claim.outcome !== "live" || claim.holder.instance === undefined) continue;
+      pending.push({ id: claim.holder.run_id, lane, instance: claim.holder.instance, committed: claim.holder.committed });
+    }
+  }
+  return pending;
+}
+
+export function countPendingSweepFlowWorkers(claims: readonly PendingSweepFlowClaim[],
+  registered?: ReadonlySet<string>): PendingSweepFlowWorkers {
+  const pending = new Map<string, Record<PendingSweepFlowLane, number>>();
+  for (const { id, lane, instance } of claims) {
+    if (registered?.has(id)) continue;
+    const counts = pending.get(instance) ?? { build: 0, review: 0, fix: 0 };
+    counts[lane]++;
+    pending.set(instance, counts);
+  }
+  return pending;
+}
+
+function sweepFlowIdentity(deps: SweepDeps) {
+  const snapshot = deps.flowSnapshot;
+  const location = (snapshot?.location ?? defaultMemoryLedgerLocation)();
+  const root = snapshot?.root ?? dirname(dirname(deps.ledgerPath));
+  const instance = (snapshot?.instance ?? defaultInstance)(root);
+  const generation = sweepFlowGeneration ??= defaultGeneration();
+  return { location, instance: instance.name, claimOwner: { instance, generation } };
+}
+
+function sweepFlowAllocationMode(deps: SweepDeps) {
+  return deps.flowAllocationPolicyPath === undefined ? (sweepFlowMode ??= readFlowAllocationMode().mode)
+    : readFlowAllocationMode(deps.flowAllocationPolicyPath).mode;
+}
+
+function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number, readOnly = deps.dryRun) {
+  const mode = sweepFlowAllocationMode(deps);
+  if (mode !== "enforce") return undefined;
+  const now = at ?? deps.now?.() ?? systemClock.now();
+  const { location, instance, claimOwner } = sweepFlowIdentity(deps);
+  const read = createFlowAllocationReader({ dir: location.dir });
+  const { snapshots, unreadable_snapshots } = read(now);
+  let plan: SweepFlowPlan | undefined;
+  try {
+    plan = readSweepFlowPlan({ location, now, snapshots, hostWorkerBudget: policy.reviewCapacity.hostWorkerBudget,
+      wipLimit: policy.wipLimit, readOnly, claimOwner, readOccupancy: () => read(now) });
+  } catch (error) {
+    const hostWorkerBudget = policy.reviewCapacity.hostWorkerBudget;
+    if (deps.log) deps.log("flow.allocation", {
+      mode, host_worker_budget: hostWorkerBudget, instances: [], ignored_instances: [],
+      unallocated: hostWorkerBudget, unreadable_snapshots, snapshot_read_error: String(error),
+    });
+    return undefined;
+  }
+  if (plan === undefined) return undefined;
+  const claims = readPendingSweepFlowClaims(location, claimOwner);
+  // A claim is published before launch and stays counted until a matching reservation registers.
+  const { snapshots: liveSnapshots, registeredFlowClaims, registeredReviews, occupiedByInstance, occupancy_read_error } = read(now);
+  const pending = countPendingSweepFlowWorkers(claims, registeredFlowClaims);
+  const shares = plan.instances.find(row => row.instance === instance)?.shares;
+  const running = occupiedByInstance?.get(instance) ?? liveSnapshots.find(row => row.snapshot.instance === instance)?.inFlight;
+  const occupied = sweepFlowOccupancy(liveSnapshots, pending, occupiedByInstance);
+  const runningReviews = running?.review ?? 0;
+  const runningFixes = running?.fix ?? 0;
+  const pendingReviews = pending.get(instance)?.review ?? 0;
+  const pendingFixes = pending.get(instance)?.fix ?? 0;
+  const reviewClaimIds = new Set<string>();
+  const registeredReviewReservations = new Set<string>();
+  for (const [id, review] of registeredReviews ?? []) {
+    if (review.instance !== instance) continue;
+    registeredReviewReservations.add(id);
+    if (review.flowClaimId !== undefined) reviewClaimIds.add(review.flowClaimId);
+  }
+  for (const { lane, id, instance: owner } of claims) if (lane === "review" && owner === instance) reviewClaimIds.add(id);
+  const occupancy = { expiresAt: plan.expiresAt, runningReviews, pendingReviews, runningFixes, pendingFixes,
+    reviewClaimIds, registeredReviewReservations, occupancyError: occupancy_read_error };
+  // A publisher that appeared between reads has no slots in this host plan.
+  if (shares === undefined || occupancy_read_error !== undefined) return { ...occupancy, review: 0, fix: 0 };
+  const peerOverage = sweepFlowPeerOverage(occupied, plan.instances, instance);
+  // Existing workers can outlive a smaller allocation. Leave room for them before admitting more.
+  const buildOverage = Math.max(0, (running?.build ?? 0) + (pending.get(instance)?.build ?? 0) - shares.build);
+  return {
+    ...occupancy,
+    review: Math.max(0, shares.review - peerOverage - buildOverage - Math.max(0, runningFixes + pendingFixes - shares.fix)),
+    fix: Math.max(0, shares.fix - peerOverage - buildOverage - Math.max(0, runningReviews + pendingReviews - shares.review)),
+  };
+}
+
+/** Bridge the interval before a hosted review registers, and count in-process reviews across sweep processes.
+ *  After a hosted launch returns, the host reservation already accounts for the child. */
+function claimSweepFlowReview(deps: SweepDeps, policy: SweepPolicy):
+  { claim?: SweepFlowWorkerClaim; governed?: boolean; reason?: string } {
+  if (deps.dryRun || sweepFlowAllocationMode(deps) !== "enforce") return {};
+  try {
+    const { location, instance, claimOwner } = sweepFlowIdentity(deps);
+    const hasPlan = () => readSweepFlowShares(deps, policy, undefined, true) !== undefined;
+    const publish = (storageFault?: unknown) => {
+      const current = readSweepFlowShares(deps, policy, undefined, true);
+      if (storageFault !== undefined && current !== undefined) throw storageFault;
+      if (current?.occupancyError !== undefined) {
+        return { reason: `flow allocation occupancy unreadable (${current.occupancyError}) — review remains queued` };
+      }
+      if (current !== undefined && current.pendingReviews + current.runningReviews >= current.review) {
+        return { reason: `flow allocation review share ${current.review} exhausted — review remains queued` };
+      }
+      // An ordinary admission still needs a marker so an allocation published during its wait sees it.
+      const claim = publishPendingSweepFlowWorker(location, instance, "review", { owner: claimOwner, hasPlan });
+      return claim === undefined ? { reason: "flow allocation review slot publication lost" }
+        : { claim, governed: current !== undefined };
+    };
+    return withSweepFlowAdmissionLock(publish, location, publish);
+  } catch (error) {
+    return { reason: `flow allocation review admission failed closed (${String(error)}) — review remains queued` };
+  }
+}
+
+const reviewFlowLaunchCheck = new AsyncLocalStorage<{
+  check: FlowWorkerLaunchCheck;
+  held: (reason: string) => void;
+}>();
+
+function sweepFlowLaunchHold(deps: SweepDeps, policy: SweepPolicy, lane: "review" | "fix",
+  reservationPublished?: boolean, checkOrdinary?: () => string | undefined): string | undefined {
+  const queued = lane === "review" ? "review remains queued" : "repair remains queued";
+  try {
+    const current = readSweepFlowShares(deps, policy, undefined, true);
+    if (current === undefined) return checkOrdinary?.();
+    if (current.occupancyError !== undefined) {
+      return `flow allocation occupancy unreadable (${current.occupancyError}) — ${queued}`;
+    }
+    if (reservationPublished === false) return `flow allocation ${lane} reservation unpublished — ${queued}`;
+    // The slot already appears in this census, first as pending and then as its registered reservation.
+    const occupied = lane === "review" ? current.runningReviews + current.pendingReviews : current.runningFixes + current.pendingFixes;
+    const limit = current[lane];
+    if (occupied > limit) return `flow allocation ${lane} share ${limit} exhausted — ${queued}`;
+  } catch (error) {
+    const reason = `flow allocation review admission failed closed (${String(error)}) — ${queued}`;
+    return reason;
+  }
+  return undefined;
+}
+
+// A detached or hosted fix keeps its slot across overlapping passes until the claim releases. The
+// shared record also carries the hand-off baseline so a later controller can pair a live child
+// with the reservation even though it did not perform the hand-off itself.
+type FlowFixReservation = { flowMatched?: string; baseline?: ReadonlySet<string> };
+const flowFixReservations = new Map<string, Set<FlowFixReservation>>();
+
 /** W1-T7243: reserve concurrent starts, re-read occupancy and pressure, release completed rounds.
  *
  * W1-T9498 — EACH RESERVATION ITS OWN MEMORY, ONCE. With a pressure reading the controller accounts in MiB: the
@@ -24068,6 +24539,10 @@ export function createSweepFixAdmissionController(input: {
   queueDepth: number;
   hostWorkerBudget: number;
   activeWorkers: number;
+  fixShare?: number;
+  readFlowFixShare?: () => number | undefined;
+  /** Shared by the full and light controllers of one instance. */
+  flowScope?: string;
   /** The review reservations when no live reader is given. */
   reviewReservations: number;
   /** W1-T9498: the review reservations NOW: reviews reserved and not yet settled. */
@@ -24083,6 +24558,7 @@ export function createSweepFixAdmissionController(input: {
   controllerId?: string;
   log?: (step: string, extra?: Record<string, unknown>) => void;
   reviewQueue?: readonly FixAdmissionWaiter[]; // W1-T9582: the planned reviews, each with when its PR began waiting.
+  readReviewQueue?: () => readonly FixAdmissionWaiter[];
   waitSinceMs?: (pr: OpenPrView) => number; // W1-T9582: when a claiming PR began waiting.
 }): {
   claim: NonNullable<SweepDeps["claimFixAdmission"]>;
@@ -24090,7 +24566,8 @@ export function createSweepFixAdmissionController(input: {
   overtaken: () => ReadonlySet<number>;
 } {
   let reservations = 0;
-  const queue = [...(input.reviewQueue ?? [])].sort((a, b) => a.sinceMs - b.sinceMs); // W1-T9582: stable, so ties keep pool order.
+  const byWait = (a: FixAdmissionWaiter, b: FixAdmissionWaiter) => a.sinceMs - b.sinceMs;
+  let queue = [...(input.reviewQueue ?? [])].sort(byWait); // W1-T9582: stable, so ties keep pool order.
   const overtaken = new Set<number>();
   const kept = (): FixAdmissionWaiter[] => queue.filter((review) => !overtaken.has(review.prNumber));
   let ahead: FixAdmissionWaiter[] | undefined; // W1-T9582: the reviews charged ahead of the claim being judged.
@@ -24118,7 +24595,7 @@ export function createSweepFixAdmissionController(input: {
   let reading: FixAdmissionResidents;
   // W1-T15115: each reservation and the live fix entries that cannot be its child's: those there at its claim or
   // hand-off. Its child is an entry seen since (pair by count), which then carries its charge.
-  type HeldReservation = { baseline?: ReadonlySet<string>; matched?: string; handed: boolean };
+  type HeldReservation = FlowFixReservation & { handed: boolean; matched?: string };
   // Every reservation until its own release, a hand-off its child's entry carries included: a release or abandonment
   // then drops exactly its own reservation, never one another hand-off's entry was standing in for.
   const held: HeldReservation[] = [];
@@ -24178,10 +24655,11 @@ export function createSweepFixAdmissionController(input: {
   // With no entries ever read to watch for, the hand-off is origin/main's release.
   const handOver = (r: HeldReservation): void => {
     const now = liveFixIds();
-    if (now === undefined && r.baseline === undefined) held.splice(held.indexOf(r), 1);
+    if (now === undefined && r.baseline === undefined && flowFixShare === undefined) held.splice(held.indexOf(r), 1);
     else r.baseline = new Set([...(r.baseline ?? []), ...(r.matched === undefined ? [] : [r.matched]), ...(now ?? [])]);
     if (r.matched !== undefined) paired.delete(r.matched);
     r.matched = undefined;
+    r.flowMatched = undefined;
     r.handed = true;
     reservations = pendingCount();
   };
@@ -24203,7 +24681,7 @@ export function createSweepFixAdmissionController(input: {
   };
   // What the current readings admit. A claim's own admission recomputes it without re-reading: its worker has not
   // started, so it is charged whole on the reading the claim was judged on.
-  const compute = () => {
+  const computeMemoryCapacity = () => {
     charge = undefined;
     unclaimedOwnMib = 0;
     if (!pressure) {
@@ -24275,6 +24753,46 @@ export function createSweepFixAdmissionController(input: {
     }
     if (charge.admissionRung !== "none") available = 1;
   };
+  const readFixShare = input.readFlowFixShare ?? (() => input.fixShare);
+  let flowFixShare: number | undefined;
+  const flowRoom = (): number => {
+    const share = flowFixShare;
+    if (share === undefined) return Infinity;
+    const claimed = [...(input.flowScope === undefined ? held : flowFixReservations.get(input.flowScope) ?? [])];
+    // Memory matching is per controller. Only this shared reconciliation can bind a flow slot.
+    // A worker can publish its ledger entry without a hand-off (the in-process path), and a hosted
+    // worker appears after hand-off. In both cases its entry must carry the reservation once, even
+    // when a different controller is doing the next admission. Reconcile against the full live set
+    // each time: entries that disappeared free their old pairing, then the tightest baselines pair
+    // first so later reservations cannot steal an earlier reservation's only possible child.
+    const live = liveFixes();
+    if (live !== undefined) {
+      const liveIds = new Set(live.map((entry) => entry.id));
+      for (const reservation of claimed) {
+        if (reservation.flowMatched !== undefined && !liveIds.has(reservation.flowMatched)) reservation.flowMatched = undefined;
+      }
+      const paired = new Set(claimed.map((reservation) => reservation.flowMatched).filter((id): id is string => id !== undefined));
+      const candidates = (reservation: FlowFixReservation): string[] => live
+        .filter((entry) => reservation.baseline?.has(entry.id) !== true && !paired.has(entry.id))
+        .map((entry) => entry.id);
+      const unmatched = claimed.filter((reservation) => reservation.flowMatched === undefined)
+        .map((reservation) => ({ reservation, count: candidates(reservation).length }))
+        .sort((a, b) => a.count - b.count);
+      for (const { reservation } of unmatched) {
+        const child = candidates(reservation)[0];
+        if (child === undefined) continue;
+        reservation.flowMatched = child;
+        paired.add(child);
+      }
+    }
+    const paired = new Set(claimed.map((reservation) => reservation.flowMatched));
+    const other = liveFixes()?.filter((entry) => !paired.has(entry.id)).length ?? 0;
+    return Math.max(0, share - claimed.length - other);
+  };
+  const compute = () => {
+    computeMemoryCapacity();
+    available = Math.min(available, flowRoom());
+  };
   const reviewsFit = (count: number): boolean => !pressure
     ? Math.max(0, input.hostWorkerBudget - activeWorkers) - reservations - count >= 0
     : charge !== undefined && charge.headroomMib - charge.fixChargeMib - liveFixChargeMib -
@@ -24287,12 +24805,15 @@ export function createSweepFixAdmissionController(input: {
       else overtaken.add(review.prNumber);
     }
   };
-  const refresh = (handing?: HeldReservation) => {
+  const refresh = (handing?: HeldReservation, waitingSince?: number) => {
     activeWorkers = Math.max(0, Math.trunc(input.readActiveWorkers?.() ?? input.activeWorkers));
     reviewReservations = Math.max(0, Math.trunc(input.readReviewReservations?.() ?? input.reviewReservations));
+    if (input.readReviewQueue) queue = [...input.readReviewQueue()].sort(byWait);
+    if (waitingSince !== undefined) ahead = kept().filter((review) => review.sinceMs <= waitingSince);
     pressure = input.readPressure?.();
     const readable = pressure !== undefined && pressure.reason === undefined;
-    reading = readable ? readResidents() : undefined;
+    flowFixShare = readFixShare();
+    reading = readable || flowFixShare !== undefined ? readResidents() : undefined;
     if (handing) handOver(handing);
     matchLiveEntries();
     residentsRead = readable && reviewReservations + reservations > 0;
@@ -24362,16 +24883,16 @@ export function createSweepFixAdmissionController(input: {
     snapshot,
     overtaken: () => overtaken,
     claim: (pr) => {
-      const since = input.reviewQueue && input.waitSinceMs ? input.waitSinceMs(pr) : undefined;
-      ahead = since === undefined ? undefined : kept().filter((review) => review.sinceMs <= since);
+      const since = input.reviewQueue || input.readReviewQueue ? input.waitSinceMs?.(pr) : undefined;
       const order = (): Record<string, unknown> | undefined => since === undefined ? undefined : {
         pr_number: pr.prNumber, blocker_since: clockFromMillisFn(() => since).iso(),
         ordered_ahead: ahead!.map((review) => review.prNumber), overtaken_reviews: [...overtaken],
       };
-      refresh();
+      refresh(undefined, since);
       if (available <= 0) {
         fixesRefused++;
-        if (charge) noteRepairMemoryRefusal({ prNumber: pr.prNumber, waitingSinceMs: since ?? systemClock.now(), refusedAtMs: systemClock.now(),
+        const shareExhausted = flowRoom() === 0;
+        if (charge && !shareExhausted) noteRepairMemoryRefusal({ prNumber: pr.prNumber, waitingSinceMs: since ?? systemClock.now(), refusedAtMs: systemClock.now(),
           shortMib: Math.max(0, charge.fixEstimateMib - unclaimedOwnMib -
             (charge.headroomMib - charge.reviewChargeMib - charge.fixChargeMib - charge.liveChildChargeMib)) }); // W1-T9706
         emit(order());
@@ -24379,14 +24900,21 @@ export function createSweepFixAdmissionController(input: {
         ahead = undefined;
         return {
           admitted: false,
-          reason:
+          reason: shareExhausted ? `flow allocation fix share ${flowFixShare} exhausted — repair remains queued` :
             `${standIn ? `host worker budget ${input.hostWorkerBudget}` : "live host capacity"} exhausted for this ${input.surface} pass ` +
             arithmetic +
             " — repair remains queued and will be re-derived next pass",
         };
       }
+      const flowLimited = flowFixShare !== undefined;
+      const flowScope = flowLimited ? input.flowScope : undefined;
       const mine: HeldReservation = { baseline: liveFixIds(), handed: false };
       held.push(mine);
+      if (flowScope !== undefined) {
+        const slots = flowFixReservations.get(flowScope) ?? new Set();
+        slots.add(mine);
+        flowFixReservations.set(flowScope, slots);
+      }
       reservations = pendingCount();
       fixesAdmitted++;
       clearRepairMemoryDemand(pr.prNumber); // W1-T9706: an admission ends this repair's wait for memory.
@@ -24403,8 +24931,13 @@ export function createSweepFixAdmissionController(input: {
         if (mine.matched !== undefined) paired.delete(mine.matched);
         mine.matched = undefined;
         reservations = pendingCount();
+        if (flowScope !== undefined) {
+          const slots = flowFixReservations.get(flowScope)!;
+          slots.delete(mine);
+          if (slots.size === 0) flowFixReservations.delete(flowScope);
+        }
       };
-      return { admitted: true, release: standIn ? undefined : () => {
+      return { admitted: true, release: standIn && !flowLimited ? undefined : () => {
         if (state === "gone") return;
         // W1-T15115: a hand-off an entry carried on the last reading was charged nothing whole, so its settlement drops it
         // and emits nothing; one never carried (a child that ended unseen, or one abandoned) gives its charge back now.
@@ -24414,7 +24947,7 @@ export function createSweepFixAdmissionController(input: {
         if (carried) return;
         refresh();
         emit();
-      }, handOff: standIn ? undefined : () => {
+      }, handOff: standIn && !flowLimited ? undefined : () => {
         // W1-T15115: the host spawns the child after this; its entry takes the charge over once visible ({@link handOver}).
         if (state !== "held") return;
         refresh(mine);
@@ -24817,24 +25350,33 @@ function effectiveReviewWidth(
   ledgerLines: ReadonlyArray<Record<string, unknown>>,
   activeWorkers?: number,
   memoryPass: SharedHostMemoryPass | undefined = deps.sharedMemoryPass,
+  flowReviewShare?: number,
+  observeOrdinaryWidth?: (width: number) => void,
 ): number {
   const min = Math.max(1, Math.trunc(policy.reviewLaneMin));
   const max = Math.max(min, Math.trunc(policy.reviewLaneMax));
   const base = Math.min(max, Math.max(min, Math.trunc(policy.reviewLanes)));
-  if (!deps.selectAdaptiveReviewWidth) return base;
+  if (!deps.selectAdaptiveReviewWidth) {
+    observeOrdinaryWidth?.(base);
+    return flowReviewShare ?? base;
+  }
   try {
     const selected = deps.selectAdaptiveReviewWidth({
-      queueDepth, nowMs, ledgerLines, activeWorkers, ...(memoryPass === undefined ? {} : { memoryPass }),
+      queueDepth, nowMs, ledgerLines, activeWorkers, ...(flowReviewShare === undefined ? {} : { flowReviewShare }),
+      ...(memoryPass === undefined ? {} : { memoryPass }),
+      ...(observeOrdinaryWidth === undefined ? {} : {
+        observeOrdinaryWidth: (width: number) => observeOrdinaryWidth(Math.min(max, Math.max(min, Math.trunc(width)))),
+      }),
     });
     if (!Number.isFinite(selected)) throw new Error(`non-finite width ${JSON.stringify(selected)}`);
-    return Math.min(max, Math.max(min, Math.trunc(selected)));
+    return Math.min(flowReviewShare ?? max, Math.max(flowReviewShare === undefined ? min : 0, Math.trunc(selected)));
   } catch (error) {
     (deps.log ?? (() => {}))("review.capacity.selector_failed", {
       queue_depth: queueDepth,
       base_width: base,
       error: String((error as Error)?.message ?? error),
     });
-    return base;
+    return Math.min(base, flowReviewShare ?? base);
   }
 }
 
@@ -25525,13 +26067,17 @@ async function runSweepPinned(
     dispatchFix: (pr, evidence, onPhase, control) => {
       const started = performance.now();
       try {
-        return sweepDeps.dispatchFix(pr,
+        const dispatch = () => sweepDeps.dispatchFix(pr,
           { ...withDispatchCauseProgress(pr, evidence), progressJudge: evidence.progressJudge ?? sweepDeps.fixProgressJudge }, (phase, wait) => {
             if (phase === "ci-wait") {
               releaseFixCapacity(pr);
             }
             onPhase?.(phase, wait);
           }, control);
+        const slot = fixAdmissionLocks.get(fixCapacityKey(pr))?.flowSlot;
+        if (slot === undefined) return dispatch();
+        return slot.start(() => sweepFlowLaunchHold(deps, policy, "fix")).then(hold =>
+          hold === undefined ? slot.run(dispatch) : { roundNotRun: true, reason: hold });
       } finally {
         sweepDeps.log?.("sweep.fix.prepare_timing", { pr_number: pr.prNumber, stage: "dispatch-call",
           synchronous_ms: performance.now() - started });
@@ -26211,12 +26757,32 @@ async function runSweepPinned(
     : undefined;
   const fullReviewQueueDepth = fullReviewCandidates?.length;
   if (fullReviewQueueDepth !== undefined) noteIdleReviewDemand(fullReviewQueueDepth, openPrs.length, now);
-  const fullReviewLanes = fullReviewQueueDepth === undefined
+  const flowShares = deps.repairAdmissionSurface === "light" ? undefined : readSweepFlowShares(deps, policy);
+  let ordinaryReviewWidth: number | undefined;
+  const measurePassReviewWidth = (queueDepth: number | undefined, at: number, share?: number) => queueDepth === undefined
     ? undefined
-    : effectiveReviewWidth(deps, policy, fullReviewQueueDepth, now, ledgerLines, fullRepairActiveWorkers);
-  // W1-T9498: this full pass's review reservations, read live: its planned reviews while its pool can still start
-  // them, less those settled. Its pool counts each start and settle below.
-  const fullReviews = { planned: Math.min(fullReviewQueueDepth ?? 0, fullReviewLanes ?? 0), started: 0, settled: 0, pulling: true };
+    : effectiveReviewWidth(deps, policy, queueDepth, at, ledgerLines, fullRepairActiveWorkers, memoryPass, share,
+      width => { ordinaryReviewWidth ??= width; });
+  const fullReviewLanes = measurePassReviewWidth(fullReviewQueueDepth, now, flowShares?.review);
+  let measuredFullWidth = fullReviewLanes;
+  let measuredFlow = flowShares;
+  const readPassReviewWidth = (fallbackQueueDepth?: number) => {
+    const at = deps.now?.() ?? systemClock.now();
+    const current = deps.repairAdmissionSurface === "light" ? undefined : readSweepFlowShares(deps, policy, at);
+    const changed = current?.review !== measuredFlow?.review || current?.expiresAt !== measuredFlow?.expiresAt;
+    if (changed || (measuredFullWidth === undefined && fallbackQueueDepth !== undefined)) {
+      // The ordinary selector takes one sample per pass. Reusing that result avoids shedding another
+      // lane merely because the plan expired between selection and the repair claim.
+      measuredFullWidth = current === undefined && ordinaryReviewWidth !== undefined ? ordinaryReviewWidth
+        : measurePassReviewWidth(fullReviewQueueDepth ?? fallbackQueueDepth, changed ? at : now, current?.review);
+      measuredFlow = current;
+    }
+    return { width: measuredFullWidth, current };
+  };
+  // Charge future work at the current width. Work already started keeps its charge until settlement.
+  const fullReviews = { started: 0, settled: 0, pulling: true, overtaken: 0 };
+  const plannedFullReviews = (width = fullReviewLanes ?? 0) =>
+    Math.max(0, Math.min(fullReviewQueueDepth ?? 0, width) - fullReviews.overtaken);
   const waitSinceMs = (pr: OpenPrView, review: boolean): number => { // W1-T9582: the current blocker's since, else last activity.
     const priorBlocker = priorBlockerByPr.get(pr.prNumber);
     const at = priorBlocker?.since !== undefined && (priorBlocker.blocker === "awaiting-review") === review
@@ -26225,12 +26791,20 @@ async function runSweepPinned(
   };
   const fullNeedsPerson = needsPersonPredicate(ledgerLines);
   const fullQueuedAt = reviewInputQueuedAt(ledgerLines, now);
-  const fullExpediteFits = withinReviewExpediteShare(reviewIsExpedited,
-    reviewExpediteShare(fullReviewLanes ?? 0) - expeditedReviewsInFlight());
-  const fullReviewQueue = orderPendingReviewsNeedsPersonLast((fullReviewCandidates ?? []).map((candidate) => ({ pr: candidate })), fullNeedsPerson,
-    fullQueuedAt, reviewIsExpedited)
-    .filter(({ pr }) => fullExpediteFits(pr))
-    .slice(0, fullReviews.planned).map(({ pr }) => ({ prNumber: pr.prNumber, sinceMs: waitSinceMs(pr, true) }));
+  const orderedFullReviews = orderPendingReviewsNeedsPersonLast((fullReviewCandidates ?? []).map((candidate) => ({ pr: candidate })),
+    fullNeedsPerson, fullQueuedAt, reviewIsExpedited);
+  const reviewsAtWidth = (width: number) => {
+    const fits = withinReviewExpediteShare(reviewIsExpedited, reviewExpediteShare(width) - expeditedReviewsInFlight());
+    return orderedFullReviews.filter(({ pr }) => fits(pr)).slice(0, plannedFullReviews(width))
+      .map(({ pr }) => ({ prNumber: pr.prNumber, sinceMs: waitSinceMs(pr, true) }));
+  };
+  let queueWidth = fullReviewLanes ?? 0;
+  let fullReviewQueue = reviewsAtWidth(queueWidth);
+  const refreshFullReviewQueue = (width: number) => {
+    if (width === queueWidth) return;
+    queueWidth = width;
+    fullReviewQueue = reviewsAtWidth(width);
+  };
   const fullRepairAdmission =
     fullRepairActiveWorkers === undefined || fullReviewQueueDepth === undefined || fullReviewLanes === undefined
       ? undefined
@@ -26239,12 +26813,18 @@ async function runSweepPinned(
           controllerId: randomUUID(),
           queueDepth: fullReviewQueueDepth,
           ...sweepFixAdmissionReaders(deps, policy),
+          readFlowFixShare: () => readSweepFlowShares(deps, policy)?.fix,
+          flowScope: deps.ledgerPath,
           activeWorkers: fullRepairActiveWorkers,
-          reviewReservations: fullReviews.planned,
-          readReviewReservations: () =>
-            (fullReviews.pulling ? Math.max(fullReviews.planned, fullReviews.started) : fullReviews.started) - fullReviews.settled,
+          reviewReservations: plannedFullReviews(),
+          readReviewReservations: () => {
+            const width = readPassReviewWidth().width ?? 0;
+            refreshFullReviewQueue(width);
+            const planned = fullReviews.pulling ? plannedFullReviews(width) : 0;
+            return Math.max(planned, fullReviews.started) - fullReviews.settled;
+          },
           log,
-          reviewQueue: fullReviewQueue,
+          readReviewQueue: () => fullReviewQueue,
           waitSinceMs: (pr) => waitSinceMs(pr, false),
         });
   const fullRepairReading = fullRepairAdmission?.snapshot();
@@ -26259,18 +26839,33 @@ async function runSweepPinned(
   }
   const fixCapacityReleases = new Map<string, () => void>();
   // W1-T13991: the per-PR admission lock each held charge carries, handed to a hosted child in place.
-  const fixAdmissionLocks = new Map<string, { lock: FixAdmissionLock; releaseCharge?: () => void; handOffCharge?: () => void }>();
+  const fixAdmissionLocks = new Map<string, { lock: FixAdmissionLock; releaseCharge?: () => void; handOffCharge?: () => void; flowSlot?: SweepFlowWorkerClaim }>();
   const fixCapacityKey = (pr: OpenPrView) => `${pr.prNumber}@${pr.headSha}`;
-  const capacityClaim = deps.claimFixAdmission ?? countedYieldingFixClaim("full", fullRepairAdmission?.claim, ledgerLines, now, log, fullReviewCandidates ?? [], fullReviewQueue);
+  const buildCapacityClaim = () => deps.claimFixAdmission ?? countedYieldingFixClaim("full", fullRepairAdmission?.claim, ledgerLines, now, log,
+    fullReviewCandidates ?? [], fullReviewQueue);
+  let capacityClaim = buildCapacityClaim();
+  let precedenceQueue = fullReviewQueue;
   const claimFixAdmission = capacityClaim ? (pr: OpenPrView) => {
     try {
       // W1-T13991: a head moved under a round that no longer holds the branch replaces that round's spent charge.
       const roundHoldsBranch = deps.fixRoundHoldsBranch === undefined ? undefined
         : () => deps.fixRoundHoldsBranch!(pr, readLedger(deps.ledgerPath));
-      const claim = claimFixAdmissionForPr(deps.fixAdmissionLockDir, pr, capacityClaim, undefined, roundHoldsBranch);
+      if (fullRepairAdmission) {
+        refreshFullReviewQueue(readPassReviewWidth().width ?? 0);
+        if (precedenceQueue !== fullReviewQueue) {
+          capacityClaim = buildCapacityClaim();
+          precedenceQueue = fullReviewQueue;
+        }
+      }
+      const flow = sweepFlowAllocationMode(deps) !== "enforce" ? undefined : {
+        limit: readSweepFlowShares(deps, policy)?.fix, ...sweepFlowIdentity(deps),
+        readCapacity: () => readSweepFlowShares(deps, policy, undefined, true),
+      };
+      const claim = claimFixAdmissionForPr(deps.fixAdmissionLockDir, pr, capacityClaim!, undefined, roundHoldsBranch, flow);
       if (claim.admitted && claim.release) fixCapacityReleases.set(fixCapacityKey(pr), claim.release);
       if (claim.admitted && claim.lock) {
-        fixAdmissionLocks.set(fixCapacityKey(pr), { lock: claim.lock, releaseCharge: claim.releaseCharge, handOffCharge: claim.handOffCharge });
+        fixAdmissionLocks.set(fixCapacityKey(pr), { lock: claim.lock, releaseCharge: claim.releaseCharge,
+          handOffCharge: claim.handOffCharge, flowSlot: claim.flowSlot });
       }
       return claim.admitted ? { admitted: true as const, ...(claim.release ? { release: claim.release } : {}) } : claim;
     } catch (error) {
@@ -27252,6 +27847,7 @@ async function runSweepPinned(
       return false;
     }
     let hosted: FixChildLaunch | undefined;
+    let flowHold: string | undefined;
     let launched = false;
     try {
       // W1-T13440: while the run child waits for admission this pass holds the key; record who holds it, and ledger it once.
@@ -27272,12 +27868,16 @@ async function runSweepPinned(
         markFixAdmissionChargeReleased(heldAdmission.lock);
       } else if (deps.fixAdmissionLockDir !== undefined) releaseFixCapacity(pr);
       pendingFixLaunches.set(claim.fixKey, deps.now?.() ?? systemClock.now());
-      hosted = await host.spawnFix({ pr: { prNumber: pr.prNumber, headSha: pr.headSha, taskId: escalationTaskIdFor(pr) },
-        fixKey: claim.fixKey, envelope, onPending, reviewInFlight: () => {
+      const slot = heldAdmission?.flowSlot;
+      const launchHostedFix = () => host.spawnFix!({ pr: { prNumber: pr.prNumber, headSha: pr.headSha, taskId: escalationTaskIdFor(pr) },
+        fixKey: claim.fixKey, envelope, onPending,
+        beforeLaunch: slot && (async published => flowHold = await slot.start(() => sweepFlowLaunchHold(deps, policy, "fix", published))),
+        reviewInFlight: () => {
           const checked = readReviewAtFixDispatch(pr, deps.ledgerPath, undefined, true);
           envelope.evidence.reviewInFlight = checked;
           return checked.reviewRun;
         } });
+      hosted = await (slot === undefined ? launchHostedFix() : slot.run(launchHostedFix));
       launched = hosted !== undefined && !("abandoned" in hosted);
     } catch (error) {
       log("sweep.fix.child_spawn_failed", { pr_number: pr.prNumber, head_sha: pr.headSha, error: String((error as Error)?.message ?? error) });
@@ -27288,6 +27888,7 @@ async function runSweepPinned(
       // No child launched: free the lock now. A launched child may adopt it in place, but never frees it: the host holds the
       // child's memory reservation until it settles the child, so the lock is freed at that settlement, whoever holds it.
       if (heldAdmission !== undefined) {
+        if (!launched) heldAdmission.flowSlot?.release();
         const { path, owner } = heldAdmission.lock;
         // W1-T15115: no child launched, so no entry will carry a handed-off charge: it goes back now.
         if (!launched && heldAdmission.handOffCharge !== undefined) heldAdmission.releaseCharge?.();
@@ -27297,12 +27898,19 @@ async function runSweepPinned(
         // One its entry already carried releases nothing (the controller's release is a no-op then).
         else if (hosted !== undefined && !("abandoned" in hosted)) void hosted.settled.finally(() => {
           try { releaseFixAdmissionLineage(path, owner); }
-          finally { if (heldAdmission.handOffCharge !== undefined) heldAdmission.releaseCharge?.(); }
+          finally {
+            try { heldAdmission.flowSlot?.release(); }
+            finally { if (heldAdmission.handOffCharge !== undefined) heldAdmission.releaseCharge?.(); }
+          }
         }).catch((error: unknown) => {
           // A failed release leaves the lock for the stale-holder check; record it so the leak is visible.
           log("sweep.fix.admission_release_failed", { pr_number: pr.prNumber, head_sha: pr.headSha, error: String((error as Error)?.message ?? error) });
         });
       }
+    }
+    if (flowHold !== undefined) {
+      claim.release();
+      return flowHold;
     }
     if (hosted === undefined) return false;
     if ("abandoned" in hosted) {
@@ -27361,6 +27969,12 @@ async function runSweepPinned(
         claim.release();
         return admission.reason;
       }
+    }
+    const flowSlot = fixAdmissionLocks.get(fixCapacityKey(pr))?.flowSlot;
+    const flowHold = flowSlot === undefined ? undefined : await flowSlot.start(() => sweepFlowLaunchHold(deps, policy, "fix"));
+    if (flowHold !== undefined) {
+      claim.release();
+      return flowHold;
     }
     // The host may spend time preparing a child after the first check above. Re-read in the
     // detached action's synchronous start, immediately before invoking dispatchFix, so a review
@@ -32024,9 +32638,12 @@ async function runSweepPinned(
     jobs: orderedReviews.filter((job) => !reviewsInPlanLane(job.pr) && !heldReReviews.has(job)), next: 0, cls: "review",
   };
   const planLane: ReviewLane = { jobs: orderedReviews.filter((job) => reviewsInPlanLane(job.pr)), next: 0, cls: "plan-review" };
-  fullReviews.planned = Math.max(0, fullReviews.planned - overtakenReviews.size);
-  const reviewLanes = Math.max(0, (fullReviewLanes ?? effectiveReviewWidth(deps, policy, codeLane.jobs.length, now, ledgerLines)) -
-    overtakenReviews.size);
+  fullReviews.overtaken = overtakenReviews.size;
+  const reviewWidthAtPull = () => {
+    const { width, current } = readPassReviewWidth(codeLane.jobs.length);
+    return { width: Math.max(0, (width ?? 0) - fullReviews.overtaken), current };
+  };
+  const { width: reviewLanes, current: reviewFlow } = reviewWidthAtPull();
   const postReview = deps.postReview;
   const walkEndedEarly = walkEndedAt !== undefined;
   let admissionStopReason: string | undefined = walkEndedEarly ? "restart decided — re-derived after the restart" : undefined;
@@ -32095,7 +32712,19 @@ async function runSweepPinned(
     return job;
   };
 
-  const runReview = async (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void): Promise<void> => {
+  const ordinaryReviewLaunchHold = (): string | undefined => {
+    const at = deps.now?.() ?? systemClock.now();
+    const width = deps.readOrdinaryReviewWidthAtLaunch?.() ?? effectiveReviewWidth(
+      deps, policy, fullReviewQueueDepth ?? codeLane.jobs.length, at, ledgerLines, sweepActiveWorkerCount(deps), memoryPass);
+    const ordinaryWidth = Math.max(0, width - fullReviews.overtaken);
+    // The ordinary bound charges reviews that have reached launch. Requests admitted by the
+    // wider plan are still queued until their launch check commits their slot.
+    const { bound, inFlight } = reviewAdmissionBound(ordinaryWidth, undefined, pendingFlowReviewLaunches.size);
+    return bound > 0 ? undefined : `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
+  };
+
+  const runReview = async (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void,
+    beforeStart = deps.beforeLightReviewStart): Promise<void> => {
     const jobDisposition: Disposition =
       job.mode.kind === "full-review" ? "post-review" : job.mode.kind === "reuse" ? "review-reused" : "discriminate-only";
     const claim = await claimReview(job.reviewKey, job.pr);
@@ -32148,64 +32777,92 @@ async function runSweepPinned(
         return;
       }
     }
-    const reviewAttemptId = `review-PR${job.pr.prNumber}-${randomUUID()}`;
-    const hostGapSkips = hostGapReviews.get(job.reviewKey);
-    // W1-T11729: a restore is no admitted review, so it never counts toward the per-input admission backstop.
-    if (reviewMode.kind !== "restore") appendLine(deps.ledgerPath, {
-      run_id: deps.runId,
-      task_id: job.pr.taskId ?? "SWEEP",
-      step: "sweep.review_admitted",
-      pr_number: job.pr.prNumber,
-      pr_url: job.pr.prUrl,
-      head_sha: job.pr.headSha,
-      review_key: job.reviewKey,
-      review_input_digest: job.pr.reviewInputDigest,
-      review_mode: reviewMode.kind,
-      review_attempt_id: reviewAttemptId,
-      host_gap_rereview: hostGapSkips !== undefined,
-      ...(hostGapSkips === undefined ? {} : { skips: [...hostGapSkips] }),
-      ...(incompletePromiseHarvestFromLedger(job.pr, ledgerLines) ? { prior_cause: "promise-harvest-incomplete" } : {}),
-      ...(job.pr.reviewPendingOwnerGone === "inconclusive-load" || job.pr.reviewPendingOwnerGone === "sandbox-start-failed"
-        ? { prior_cause: job.pr.reviewPendingOwnerGone } : {}),
-      surface: deps.repairAdmissionSurface ?? "full",
-      observation_version: 1,
-    });
-    if (deps.detachReviewWait) {
+    const flowSlot = reviewMode.kind === "restore" ? {} :
+      claimSweepFlowReview(deps, policy);
+    const startHold = flowSlot.reason ?? (reviewMode.kind === "restore" ? undefined :
+      beforeStart?.(job.pr, flowSlot.governed === true));
+    if (startHold !== undefined) {
+      flowSlot.claim?.release();
+      claim.release();
       await finalizeDisposition(job.index, job.pr, jobDisposition, job.reason, job.question,
-        true, false, undefined, undefined, undefined, undefined, undefined);
+        false, false, undefined, startHold, undefined, undefined, undefined);
+      return;
     }
-    const repairCapacity = repairAdmissionTelemetry?.();
-    if (deps.repairAdmissionSurface && repairCapacity) {
-      log("sweep.review_started", {
-        surface: deps.repairAdmissionSurface,
-        queue_depth: repairCapacity.queueDepth,
-        host_worker_budget: repairCapacity.hostWorkerBudget,
-        active_workers: repairCapacity.activeWorkers,
-        review_reservations: repairCapacity.reviewReservations,
-        fixes_admitted: repairCapacity.fixesAdmitted,
-        fixes_refused: repairCapacity.fixesRefused,
-        review_began_while_repair_pending: detachedActionInFlight("fix-dispatch"),
+    const slot = flowSlot.claim;
+    const slotId = slot?.id;
+    const countedLocally = countReviewSlots || lightAdmitted || reviewsInPlanLane(job.pr);
+    if (slotId !== undefined && countedLocally) localFlowReviewClaims.add(slotId);
+    const ordinaryAfterFlow = slot !== undefined && flowSlot.governed === true && !reviewsInPlanLane(job.pr);
+    if (ordinaryAfterFlow) pendingFlowReviewLaunches.add(slot);
+    let acted = true;
+    let actionError: string | undefined;
+    // A budget floor stand-down is separate from a failed review.
+    let standDownReason: string | undefined;
+    try {
+      const reviewAttemptId = `review-PR${job.pr.prNumber}-${randomUUID()}`;
+      const hostGapSkips = hostGapReviews.get(job.reviewKey);
+      // W1-T11729: a restore is no admitted review, so it never counts toward the per-input admission backstop.
+      if (reviewMode.kind !== "restore") appendLine(deps.ledgerPath, {
+        run_id: deps.runId,
+        task_id: job.pr.taskId ?? "SWEEP",
+        step: "sweep.review_admitted",
         pr_number: job.pr.prNumber,
+        pr_url: job.pr.prUrl,
         head_sha: job.pr.headSha,
+        review_key: job.reviewKey,
+        review_input_digest: job.pr.reviewInputDigest,
+        review_mode: reviewMode.kind,
+        review_attempt_id: reviewAttemptId,
+        host_gap_rereview: hostGapSkips !== undefined,
+        ...(hostGapSkips === undefined ? {} : { skips: [...hostGapSkips] }),
+        ...(incompletePromiseHarvestFromLedger(job.pr, ledgerLines) ? { prior_cause: "promise-harvest-incomplete" } : {}),
+        ...(job.pr.reviewPendingOwnerGone === "inconclusive-load" || job.pr.reviewPendingOwnerGone === "sandbox-start-failed"
+          ? { prior_cause: job.pr.reviewPendingOwnerGone } : {}),
+        surface: deps.repairAdmissionSurface ?? "full",
+        observation_version: 1,
       });
-    }
-      let acted = true;
-      let actionError: string | undefined;
-      // W1-T529 (iv): set INSTEAD of `actionError` when the throw is a budget floor stand-down —
-      // carried onto this PR's own `sweep.disposed` line as `stand_down_reason`.
-      let standDownReason: string | undefined;
-      try {
+      if (deps.detachReviewWait) {
+        await finalizeDisposition(job.index, job.pr, jobDisposition, job.reason, job.question,
+          true, false, undefined, undefined, undefined, undefined, undefined);
+      }
+      const repairCapacity = repairAdmissionTelemetry?.();
+      if (deps.repairAdmissionSurface && repairCapacity) {
+        log("sweep.review_started", {
+          surface: deps.repairAdmissionSurface,
+          queue_depth: repairCapacity.queueDepth,
+          host_worker_budget: repairCapacity.hostWorkerBudget,
+          active_workers: repairCapacity.activeWorkers,
+          review_reservations: repairCapacity.reviewReservations,
+          fixes_admitted: repairCapacity.fixesAdmitted,
+          fixes_refused: repairCapacity.fixesRefused,
+          review_began_while_repair_pending: detachedActionInFlight("fix-dispatch"),
+          pr_number: job.pr.prNumber,
+          head_sha: job.pr.headSha,
+        });
+      }
         if (postReview) {
           try {
           const reviewStartedAtMs = performance.now();
-          await postReviewPastPacerGaps((phase) => postReview(job.pr, reviewMode, reviewAttemptId, phase), {
-            ...(onPhase === undefined ? {} : { onPhase }),
+          const post = () => postReviewPastPacerGaps((phase) => postReview(job.pr, reviewMode, reviewAttemptId, phase), {
+            onPhase: (phase) => {
+              if (phase === "posted") {
+                if (slotId !== undefined) localFlowReviewClaims.delete(slotId);
+                slot?.release();
+              }
+              onPhase?.(phase);
+            },
             onGap: (gap) => log("sweep.post_review.pacer_gap_waited", {
               pr_number: job.pr.prNumber, head_sha: job.pr.headSha, review_attempt_id: reviewAttemptId,
               wait_ms: gap.waitMs, attempt: gap.attempt, ...(gap.site === undefined ? {} : { site: gap.site }),
             }),
           });
-          noteReviewDuration(performance.now() - reviewStartedAtMs);
+          await (slot === undefined ? post() : slot.run(() =>
+            reviewFlowLaunchCheck.run({
+              check: published => slot.start(() => sweepFlowLaunchHold(deps, policy, "review", published,
+                ordinaryAfterFlow ? ordinaryReviewLaunchHold : undefined), () => pendingFlowReviewLaunches.delete(slot)),
+              held: reason => { standDownReason = reason; acted = false; },
+            }, post)));
+          if (standDownReason === undefined) noteReviewDuration(performance.now() - reviewStartedAtMs);
           // W1-T11929: the restore row is written only after the status post succeeded, so it alone earns the settled row.
           if (reviewMode.kind === "restore") {
             const regressionKey = reviewMode.regressionKey;
@@ -32272,7 +32929,13 @@ async function runSweepPinned(
         // success `postReview` has already durably written the reviewed state a later pass sees; on
         // failure the row just above establishes a bounded retry clock.
         // W1-T9114: a review child holds this key until it settles; releasing it here would re-admit the PR under a running review.
-        if (!childWorkHoldsReviewKey(job.reviewKey)) claim.release();
+        try {
+          if (slotId !== undefined) localFlowReviewClaims.delete(slotId);
+          if (slot !== undefined) {
+            pendingFlowReviewLaunches.delete(slot);
+            slot.release();
+          }
+        } finally { if (!childWorkHoldsReviewKey(job.reviewKey)) claim.release(); }
       }
       if (!deps.detachReviewWait) await finalizeDisposition(
         job.index,
@@ -32296,20 +32959,28 @@ async function runSweepPinned(
   // W1-T5931: a full pass claims each slot under `reviewAdmissionBound`, live at the pull; a worker
   // waits for a release while its own pass holds one, and otherwise stands the tail down.
   const fullSurface = deps.repairAdmissionSurface === "full";
-  const expediteShare = reviewExpediteShare(reviewLanes);
+  const countReviewSlots = fullSurface || flowShares !== undefined || reviewFlow !== undefined;
   let passReviewsInFlight = 0;
-  let widthStopReason: string | undefined;
-  const workerCount = Math.min(reviewLanes, codeLane.jobs.length);
+  let pendingFullReviewStarts = 0;
+  let widthStopReason = flowShares?.review === 0
+    ? "not admitted this pass: flow allocation review slots available 0"
+    : undefined;
+  const poolWidth = flowShares === undefined ? reviewLanes : Math.max(reviewLanes, policy.reviewLaneMax);
+  const workerCount = Math.min(poolWidth, codeLane.jobs.length);
   // W1-T11340: the review runs inside this lane's view of its PR, so its archive scans stay within the PR's lifetime.
-  const startReview = (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void): Promise<void> => trackInFlightReview(
-    () => reviewLanePr.run({ prUrl: job.pr.prUrl, createdAt: job.pr.createdAt }, () => runReview(job, onPhase)), {
+  const startReview = (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void,
+    beforeStart?: SweepDeps["beforeLightReviewStart"]): Promise<void> => trackInFlightReview(
+    () => reviewLanePr.run({ prUrl: job.pr.prUrl, createdAt: job.pr.createdAt }, () => runReview(job, onPhase, beforeStart)), {
     taskId: job.pr.taskId, prNumber: job.pr.prNumber, headSha: job.pr.headSha, kind: job.mode.kind, admittedAtMs: deps.now?.() ?? systemClock.now(),
   });
   const lightAdmitted = deps.repairAdmissionSurface === "light"; // its light pass already bounded and reserved each plan review
   const planBound = planLane.jobs.length === 0 || lightAdmitted ? undefined
     : planLaneBoundForPass(deps, policy, planLane.jobs.length, deps.repairAdmissionSurface ?? "full");
-  const planWidthStopReason = planBound && `not admitted this pass: plan-lane bound ${planBound.bound}, in-flight ${planBound.inFlight}`;
-  const planWorkers = planLane.jobs.slice(0, planBound?.available ?? planLane.jobs.length).map(async () => {
+  const planSlots = Math.min(planBound?.available ?? planLane.jobs.length,
+    reviewFlow === undefined ? Infinity : flowReviewRoom(reviewLanes, reviewFlow));
+  const planWidthStopReason = planBound && `not admitted this pass: ${planSlots < planBound.available
+    ? `flow allocation review slots available ${planSlots}` : `plan-lane bound ${planBound.bound}, in-flight ${planBound.inFlight}`}`;
+  const planWorkers = planLane.jobs.slice(0, planSlots).map(async () => {
     const job = takeNextReview(planLane);
     if (job === undefined) return;
     if (!lightAdmitted) planLaneReviewsInFlight++;
@@ -32329,8 +33000,9 @@ async function runSweepPinned(
     ...planWorkers,
     ...Array.from({ length: workerCount }, async () => {
       while (true) {
-        if (fullSurface && codeLane.next < codeLane.jobs.length) {
-          const { bound, inFlight } = reviewAdmissionBound(reviewLanes);
+        const { width, current: currentFlow } = countReviewSlots ? reviewWidthAtPull() : { width: reviewLanes, current: undefined };
+        if (countReviewSlots && codeLane.next < codeLane.jobs.length) {
+          const { bound, inFlight } = reviewAdmissionBound(width, currentFlow);
           if (bound === 0 && passReviewsInFlight === 0) {
             widthStopReason = `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
             return;
@@ -32342,6 +33014,7 @@ async function runSweepPinned(
         }
         const first = codeLane.jobs[codeLane.next];
         if (first === undefined) return;
+        const expediteShare = reviewExpediteShare(width);
         const expeditedInFlight = fullSurface ? expeditedReviewsInFlight() : 0;
         let index = codeLane.next;
         if (fullSurface && expeditedInFlight >= expediteShare && reviewIsExpedited(first.pr)) {
@@ -32356,29 +33029,49 @@ async function runSweepPinned(
         const reason = fullSurface ? reviewExpediteReason(job.pr) : undefined;
         if (reason !== undefined) recordExpeditedReview(deps, job.pr, reason, expediteShare, expeditedInFlight);
         const releaseExpedite = reason === undefined ? undefined : reserveExpeditedReview(job.pr);
-        if (fullSurface) {
+        if (countReviewSlots) {
           fullPassReviewsInFlight++;
           passReviewsInFlight++;
           fullReviews.started++;
         }
+        const pulledUnderFlow = currentFlow !== undefined;
+        let pendingStart = pulledUnderFlow;
+        if (pendingStart) pendingFullReviewStarts++;
+        const finishPendingStart = (): void => {
+          if (!pendingStart) return;
+          pendingStart = false;
+          pendingFullReviewStarts--;
+        };
         let released = false;
         const release = (): void => {
-          if (!fullSurface || released) return;
+          if (!countReviewSlots || released) return;
           released = true;
+          finishPendingStart();
           releaseExpedite?.();
           fullPassReviewsInFlight--;
           passReviewsInFlight--;
           fullReviews.settled++;
           releaseReviewSlot();
         };
+        const recheckOrdinaryRoom: SweepDeps["beforeLightReviewStart"] = pulledUnderFlow ? (_pr, sharedSlot) => {
+          const pending = pendingFullReviewStarts;
+          finishPendingStart();
+          if (sharedSlot) return undefined;
+          // A claim or evidence re-read can outlast the allocation. Other unstarted pulls do
+          // not occupy the ordinary slots, but reviews that already started still do.
+          const ordinaryWidth = ordinaryReviewWidth ?? measurePassReviewWidth(fullReviewQueueDepth ?? codeLane.jobs.length,
+            deps.now?.() ?? systemClock.now()) ?? 0;
+          const { bound, inFlight } = reviewAdmissionBound(Math.max(0, ordinaryWidth - fullReviews.overtaken), undefined, pending);
+          return bound > 0 ? undefined : `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
+        } : undefined;
         // W1-T11149: an in-process review's judge and posting phases leave the CPU bound for the provider bound.
         const phases = trackInProcessReviewPhase();
         const tracked = startReview(job, (phase) => {
           phases.phase(phase);
           if (phase === "posted") release();
           else if (isReviewProviderPhase(phase)) releaseReviewSlot();
-        }).finally(phases.done);
-        const work = !fullSurface ? tracked : tracked.finally(release);
+        }, recheckOrdinaryRoom).finally(phases.done);
+        const work = countReviewSlots ? tracked.finally(release) : tracked;
         if (deps.detachReviewWait) {
           deps.detachReviewWait(work);
           return;
@@ -33422,6 +34115,8 @@ async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], deps: SweepDe
 }
 // W1-T5931: full-pass reviews in flight; with the light reservations, one process-wide review count.
 let fullPassReviewsInFlight = 0;
+const pendingFlowReviewLaunches = new Set<SweepFlowWorkerClaim>();
+const localFlowReviewClaims = new Set<string>();
 const reviewPhaseObserver = new AsyncLocalStorage<(phase: string) => void>();
 export function reportReviewPhase(phase: string): void {
   reviewPhaseObserver.getStore()?.(phase);
@@ -33612,14 +34307,32 @@ export function reviewPhaseSplit(width: number): { cpuPhaseInFlight: number; jud
   return { cpuPhaseInFlight: inFlight - judge, judgePhaseInFlight: judge, providerBound: reviewProviderBound(width) };
 }
 
+type FlowReviewOccupancy = Pick<NonNullable<ReturnType<typeof readSweepFlowShares>>,
+  "runningReviews" | "pendingReviews" | "reviewClaimIds" | "registeredReviewReservations">;
+
 /** W1-T5931: the one review bound both passes admit under. W1-T11149: the CPU width bounds only reviews in their CPU phases
  *  (setup, proofs, or unread); every review in flight must also sit under the provider bound. `inFlight` stays every review. */
-export function reviewAdmissionBound(width: number): { bound: number; inFlight: number } {
+export function reviewAdmissionBound(width: number, flow?: FlowReviewOccupancy, unstarted = 0): { bound: number; inFlight: number } {
   // W1-T9114: a review child holds its slot while it runs, adopted or not; W1-T11151: its posted phase frees the slot
   // before settlement, while its key stays held.
-  const inFlight = lightPassSpawningReservations + fullPassReviewsInFlight + childWorkCount("review", "code");
+  const inFlight = Math.max(0, lightPassSpawningReservations + fullPassReviewsInFlight + childWorkCount("review", "code") - unstarted);
   const { cpuPhaseInFlight, providerBound } = reviewPhaseSplit(width);
-  return { bound: Math.max(0, Math.min(width - cpuPhaseInFlight, providerBound - inFlight)), inFlight };
+  const localRoom = flow === undefined ? width - Math.max(0, cpuPhaseInFlight - unstarted) : flowReviewRoom(width, flow);
+  return { bound: Math.max(0, Math.min(localRoom, providerBound - inFlight)),
+    inFlight: Math.max(inFlight, flow === undefined ? 0 : flow.runningReviews + flow.pendingReviews) };
+}
+
+function flowReviewRoom(width: number, flow: FlowReviewOccupancy): number {
+  const local = lightPassSpawningReservations + fullPassReviewsInFlight + planLaneReviewsInFlight + childWorkCount("review");
+  let overlapping = 0;
+  for (const id of localFlowReviewClaims) if (flow.reviewClaimIds.has(id)) overlapping++;
+  for (const child of childWork.values()) {
+    if (child.kind === "review" && child.releasedAtPost === undefined && child.reservationId !== undefined &&
+        flow.registeredReviewReservations.has(child.reservationId)) overlapping++;
+  }
+  // The host census counts unregistered claims and running reservations once. Add only local
+  // admissions it has not seen, including jobs between selection and publishing their claim.
+  return Math.max(0, width - flow.runningReviews - flow.pendingReviews - Math.max(0, local - overlapping));
 }
 
 /** Publish eligibility from the same selection inputs the light batch uses, before ready-only reads. */
@@ -33905,8 +34618,11 @@ async function runSweepLightPassCore(
     openPrs.filter((pr) => lightPassReservedHeads.has(lightPassHeadKey(pr))).map(lightPassHeadKey),
   );
   const activeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
-  const policySemanticBound = effectiveReviewWidth(deps, policy, queueDepth, now, selectionLedgerLines, activeWorkers, memoryPass);
-  const { bound: semanticBound, inFlight: reviewsInFlight } = reviewAdmissionBound(policySemanticBound);
+  const flowShares = readSweepFlowShares(deps, policy);
+  let ordinaryLightWidth: number | undefined;
+  const policySemanticBound = effectiveReviewWidth(deps, policy, queueDepth, now, selectionLedgerLines, activeWorkers, memoryPass,
+    flowShares?.review, width => { ordinaryLightWidth = width; });
+  const { bound: semanticBound, inFlight: reviewsInFlight } = reviewAdmissionBound(policySemanticBound, flowShares);
   const expediteShare = reviewExpediteShare(policySemanticBound);
   let expeditedInFlight = expeditedReviewsInFlight();
   const unreserved = openPrs.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)));
@@ -33928,7 +34644,8 @@ async function runSweepLightPassCore(
   const admitAfterLatch = (pr: OpenPrView): boolean =>
     deps.restartAdmission?.(reviewsInPlanLane(pr) ? "plan-review" : "review", "light") !== false || !latchHeld.add(pr.prNumber);
   const spawning = selected.spawning.filter(admitAfterLatch);
-  const planFilings = selected.planFilings.filter(admitAfterLatch);
+  const planSlots = flowShares === undefined ? Infinity : Math.max(0, flowReviewRoom(policySemanticBound, flowShares) - spawning.length);
+  const planFilings = selected.planFilings.slice(0, planSlots).filter(admitAfterLatch);
   publishLightPassReviewDemand(demandCandidates, spawning, policy, now, outcomes, deps);
   publishPassFlowSnapshot(queuePrs, selectionLedgerLines, deps, passId);
   // W1-T7734: what this pass leaves waiting is what an idle daemon should keep a light pass running for.
@@ -34046,6 +34763,29 @@ async function runSweepLightPassCore(
   const memoryDetachedNumbers = new Set<number>();
   // W1-T9498: this pass's spawning reviews not yet settled; the repair admission reads it live.
   let unsettledSpawning = spawning.length;
+  const startedSpawning = new Set<number>();
+  const readOrdinaryLightWidth = () => ordinaryLightWidth ??=
+    effectiveReviewWidth(deps, policy, queueDepth, now, selectionLedgerLines, activeWorkers, memoryPass);
+  const readOrdinaryReviewWidthAtLaunch = () => effectiveReviewWidth(deps, policy, queueDepth, deps.now?.() ?? systemClock.now(),
+    selectionLedgerLines, (deps.readActiveWorkerCount ?? activeWorkerCount)(), memoryPass);
+  const ordinaryReviewRoom = () => {
+    const unstarted = unsettledSpawning - startedSpawning.size;
+    return reviewAdmissionBound(readOrdinaryLightWidth(), undefined, unstarted);
+  };
+  const returnedToOrdinaryWidth = () => flowShares !== undefined && readSweepFlowShares(deps, policy) === undefined;
+  const beforeLightReviewStart = (pr: OpenPrView, sharedSlot: boolean): string | undefined => {
+    if (!spawningHeads.has(pr.prNumber)) return undefined;
+    if (flowShares !== undefined && !sharedSlot) {
+      const { bound, inFlight } = ordinaryReviewRoom();
+      if (bound === 0) {
+        // Keep the previous review order when a slot opens during this pass.
+        const firstUnselected = refillTail.findIndex(head => !spawningHeads.has(head.prNumber));
+        refillTail.splice(firstUnselected === -1 ? refillTail.length : firstUnselected, 0, pr);
+        return `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
+      }
+    }
+    startedSpawning.add(pr.prNumber);
+  };
   for (const pr of [...spawning, ...planFilings]) {
     let released = false;
     const headKey = lightPassHeadKey(pr);
@@ -34058,6 +34798,7 @@ async function runSweepLightPassCore(
       if (spawningHeads.has(pr.prNumber)) {
         lightPassSpawningReservations--;
         unsettledSpawning--;
+        startedSpawning.delete(pr.prNumber);
       } else planLaneReviewsInFlight--;
       lightPassReservedHeads.delete(headKey);
       releaseReviewSlot();
@@ -34081,9 +34822,14 @@ async function runSweepLightPassCore(
     controllerId: randomUUID(),
     queueDepth,
     ...sweepFixAdmissionReaders(deps, policy),
+    readFlowFixShare: () => readSweepFlowShares(deps, policy)?.fix,
+    flowScope: deps.ledgerPath,
     activeWorkers,
     reviewReservations: unsettledSpawning,
-    readReviewReservations: () => unsettledSpawning,
+    readReviewReservations: () => {
+      if (!returnedToOrdinaryWidth()) return unsettledSpawning;
+      return Math.min(unsettledSpawning + refillTail.length, startedSpawning.size + ordinaryReviewRoom().bound);
+    },
     log: deps.log,
   });
   const claimFixAdmission = countedYieldingFixClaim("light", deps.claimFixAdmission ?? repairAdmission.claim, selectionLedgerLines, now, deps.log, refillTail);
@@ -34117,6 +34863,8 @@ async function runSweepLightPassCore(
               detachFixWait: true,
               repairAdmissionSurface: "light",
               repairAdmissionTelemetry: repairAdmission.snapshot,
+              beforeLightReviewStart,
+              readOrdinaryReviewWidthAtLaunch,
               selectAdaptiveReviewWidth: undefined,
               claimFixAdmission,
             }
@@ -34268,8 +35016,11 @@ async function runSweepLightPassCore(
   // live first, so a stale snapshot never reviews a dead head. Only the review lane may act.
   const append = deps.appendLine ?? appendLedger;
   const detachedRefills = new Set<string>();
-  const refillDeps = (pr: OpenPrView, release: () => void): SweepDeps => ({
+  const refillDeps = (pr: OpenPrView, release: () => void,
+    beforeLightReviewStart?: SweepDeps["beforeLightReviewStart"]): SweepDeps => ({
     ...deps,
+    beforeLightReviewStart,
+    readOrdinaryReviewWidthAtLaunch,
     sharedMemoryPass: memoryPass,
     stuckStagePeers: openPrs,
     detachFixWait: true,
@@ -34399,17 +35150,21 @@ async function runSweepLightPassCore(
     if (refillHeldForRetirement() || refillHeldForRecycle()) return false;
     // Read the queue only when a lane is actually free, so a refill that admits nothing reads nothing.
     const freeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
-    const freeWidth = effectiveReviewWidth(deps, policy, Math.max(1, refillTail.length), deps.now ? deps.now() : systemClock.now(),
-      selectionLedgerLines, freeWorkers, memoryPass);
-    const free = reviewAdmissionBound(freeWidth);
+    const freeAt = deps.now ? deps.now() : systemClock.now();
+    const freeAllocation = readSweepFlowShares(deps, policy, freeAt);
+    const freeWidth = effectiveReviewWidth(deps, policy, Math.max(1, refillTail.length), freeAt,
+      selectionLedgerLines, freeWorkers, memoryPass, freeAllocation?.review);
+    const free = reviewAdmissionBound(freeWidth, freeAllocation);
     if (free.bound === 0) return holdAtBoundZero(freeWidth, free.inFlight, freeWorkers);
     await refreshRefillTail();
     if (refillsClosed() || refillHeldForRetirement() || refillHeldForRecycle()) return false;
     if (refillTail.length === 0) return false;
     const nowMs = deps.now ? deps.now() : systemClock.now();
     const activeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
-    const width = effectiveReviewWidth(deps, policy, refillTail.length, nowMs, selectionLedgerLines, activeWorkers, memoryPass);
-    const { bound, inFlight } = reviewAdmissionBound(width);
+    const refillAllocation = readSweepFlowShares(deps, policy, nowMs);
+    const refillShare = refillAllocation?.review;
+    const width = effectiveReviewWidth(deps, policy, refillTail.length, nowMs, selectionLedgerLines, activeWorkers, memoryPass, refillShare);
+    const { bound, inFlight } = reviewAdmissionBound(width, refillAllocation);
     if (bound === 0) return holdAtBoundZero(width, inFlight, activeWorkers);
     const share = reviewExpediteShare(width);
     const expeditedInFlight = expeditedReviewsInFlight();
@@ -34476,7 +35231,21 @@ async function runSweepLightPassCore(
       unreserve();
       throw error;
     }
-    void runSweep([next], refillDeps(next, release), policy).then(
+    // The GitHub read and the per-PR sweep both yield. Recheck ordinary room at the actual
+    // start if the earlier refill selection used an allocation that no longer covers it.
+    const recheckOrdinaryRoom: SweepDeps["beforeLightReviewStart"] = refillAllocation === undefined ? undefined
+      : (_pr, sharedSlot) => {
+        if (sharedSlot) return undefined;
+        const at = deps.now?.() ?? systemClock.now();
+        const active = (deps.readActiveWorkerCount ?? activeWorkerCount)();
+        const width = effectiveReviewWidth(deps, policy, refillTail.length + 1, at, selectionLedgerLines, active, memoryPass);
+        const { bound, inFlight } = reviewAdmissionBound(width, undefined, 1);
+        if (bound > 0) return undefined;
+        refilledHeads.delete(key);
+        refillTail.splice(index, 0, next);
+        return `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
+      };
+    void runSweep([next], refillDeps(next, release, recheckOrdinaryRoom), policy).then(
       () => { if (!detachedRefills.has(key)) release(); },
       (error) => {
         release();
@@ -34511,7 +35280,9 @@ async function runSweepLightPassCore(
   if (detachedNumbers.size > 0) await new Promise<void>((resolve) => setImmediate(resolve));
   refillArmed = true;
   // W1-T9904: a review may have settled before its release callback could reach this controller.
-  if (unsettledSpawning < spawning.length) setImmediate(() => { void refillFreedLanes(); });
+  if (unsettledSpawning < spawning.length || (refillTail.length > 0 && returnedToOrdinaryWidth())) {
+    setImmediate(() => { void refillFreedLanes(); });
+  }
   if (!deps.dryRun) await deps.reconcilePrimaryShadowAlert?.();
   return summaries;
   } finally {

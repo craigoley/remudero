@@ -3128,7 +3128,7 @@ export function retroErrorLedgerFields(error: unknown): Record<string, unknown> 
 // W1-T2627/W1-T2888: `readWorktreeBase`'s only reader (doctorCommand) moved to
 // src/lib/report-commands.ts, which imports it directly from lib/worker.js.
 import { LiveSpawnBlockedError } from "./lib/spawn-guard.js";
-import { defaultInstance, memoryStoreReadFailure, readMemoryLedger } from "./lib/host-memory-ledger.js";
+import { defaultInstance, flowWorkerLaunchHold, memoryStoreReadFailure, readMemoryLedger } from "./lib/host-memory-ledger.js";
 import { claimDrainAdvice } from "./lib/flow-allocation.js";
 import { createMemoryReadTracker, type DispatchGovernorDeps, type MemoryReadHold, type MemoryReadSource, type MemoryReadTracker } from "./lib/dispatch-governor.js";
 import { captureHeavyNewBuildStartupGate } from "./lib/heavy-ready-startup.js";
@@ -30274,13 +30274,18 @@ async function runInChildWithIntent(
   seams: { readMode?: () => RunChildMode; evidence?: () => RunChildModeEvidence; spawn?: typeof spawnRunChild; ports?: SpawnRunChildPorts },
 ): Promise<RunChildHandle | undefined> {
   const mode = runChildModeIsOn(seams.readMode, seams.evidence);
-  const inProcess = (reason: string): undefined => {
-    if (input.mayRunInProcess?.(reason) === false) {
-      throw new TaskAdmissionError(`restart decided: task ${input.taskId} was admitted to run as a child, and cannot run in-process (${reason})`);
-    }
-    return undefined;
+  const inProcess = (reason: string): Promise<undefined> | undefined => {
+    const finish = (flowHold: string | undefined): undefined => {
+      if (flowHold !== undefined) throw new TaskAdmissionError(flowHold);
+      if (input.mayRunInProcess?.(reason) === false) {
+        throw new TaskAdmissionError(`restart decided: task ${input.taskId} was admitted to run as a child, and cannot run in-process (${reason})`);
+      }
+      return undefined;
+    };
+    const flowHold = flowWorkerLaunchHold("implement");
+    return typeof flowHold === "object" ? flowHold.then(finish) : finish(flowHold);
   };
-  const fallback = (reason: string): undefined => {
+  const fallback = (reason: string): Promise<undefined> | undefined => {
     input.log(RUN_CHILD_FALLBACK_STEP, { task_id: input.taskId, reason });
     return inProcess(reason);
   };
