@@ -166,6 +166,9 @@ async function cycleTopDaemon(input: {
   refuseStandby?: boolean;
   failReadiness?: boolean;
   withdrawReadiness?: boolean;
+  adoptedChildRefused?: boolean;
+  slowStandbyFetchMs?: number;
+  longReview?: boolean;
 }) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15401-cycle-`));
   scratch.push(root);
@@ -178,6 +181,7 @@ async function cycleTopDaemon(input: {
   const yielded: string[] = [];
   let sweeps = 0;
   let readinessReads = 0;
+  let standbyFetchResolved = input.slowStandbyFetchMs === undefined;
   let stop = false;
   const measuredFixMs = input.activeSweep ? 5_000 : 900_000;
   const fixHistory = [1, 2, 3].flatMap((round) => {
@@ -188,6 +192,13 @@ async function cycleTopDaemon(input: {
       JSON.stringify({ ts: new Date(start + measuredFixMs).toISOString(), step: "fix.done", round_id }),
     ];
   });
+  const adoptedSettlement = deferred<RunResult>();
+  const adopted = input.adoptedChildRefused ? {
+    started: true as const, runId: "quiet-hours-build", taskId: "W1-QUIET", dir: join(root, "runs", "quiet-hours-build"),
+    pid: process.pid, settled: adoptedSettlement.promise, abort: async () => ({ outcome: "still_running" as const }),
+  } : undefined;
+  const review = input.longReview ? deferred<void>() : undefined;
+  if (review) void trackInFlightReview(review.promise, { taskId: "W1-LONG-REVIEW", prNumber: 15401, admittedAtMs: Date.now() - 60_900 });
   if (input.detachedFix) detachSweepAction(fix.promise, { actionKind: "fix-dispatch", taskId: "W1-FIX" });
   const run = runDaemon(loadPlan(path), {
     ...hostIndependentDaemonDeps(),
@@ -196,8 +207,9 @@ async function cycleTopDaemon(input: {
     checkStop: () => stop ? "cleanup" : undefined,
     checkFreshness: () => input.activeSweep && sweeps === 0 ? { stale: false } : input.freshness,
     sleep: async () => { await delay(1); },
-    readLedgerLines: () => fixHistory,
+    readLedgerLines: () => input.longReview ? LONG_REVIEW_HISTORY : fixHistory,
     runOne: async () => assert.fail("the empty plan cannot dispatch"),
+    ...(adopted ? { adoptRunChildren: () => [adopted], runChildAdoptable: () => false } : {}),
     ...(input.reviewerStale || input.activeSweep ? { sweep: async () => {
       sweeps++;
       if (input.activeSweep) await sweep.promise;
@@ -208,6 +220,8 @@ async function cycleTopDaemon(input: {
       headroom: () => ({ ok: true, detail: "fixture: 8 GiB free" }),
       begin: async (sha: string) => {
         begun.push(sha);
+        if (input.slowStandbyFetchMs !== undefined) await delay(input.slowStandbyFetchMs);
+        standbyFetchResolved = true;
         if (input.refuseStandby) return undefined;
         return {
           runId: "standby", pid: undefined, slot: { dir: root, sha },
@@ -221,7 +235,9 @@ async function cycleTopDaemon(input: {
   }, { pollIntervalMs: 5, freshnessMinLifetimeMs: 0, sweepWallClockBoundMs: input.activeSweep ? 9_000 : 50,
     freshnessMaxDrainWaitMs: input.activeSweep ? 10_000 : 1_800_000 });
   return { rows, begun, yielded, sweeps: () => sweeps, finishFix: () => fix.resolve(), finishSweep: () => sweep.resolve(), run,
-    cleanup: async () => { stop = true; fix.resolve(); sweep.resolve(); await run; } };
+    standbyFetchResolved: () => standbyFetchResolved,
+    cleanup: async () => { stop = true; fix.resolve(); sweep.resolve(); review?.resolve();
+      adoptedSettlement.resolve(result("W1-QUIET")); await run; } };
 }
 
 test("W1-T15401 criterion 1: a stale busy daemon hands over once a safe handover is available", async () => {
@@ -288,6 +304,19 @@ test("W1-T15401 criterion 1: a stale busy daemon hands over once a safe handover
   assert.equal(coldCompleted?.exit_bound_ms, 5_000, "the cold fallback retains the original drain bound");
   assert.equal(coldFallback.rows.some((row) => row.step === "daemon.freshness_exit"), true);
   assert.deepEqual(coldFallback.begun, [STALE.newSha], "the standby fetch was attempted and refused");
+
+  const slowFetch = await cycleTopDaemon({ freshness: STALE, loadedCodeSha: STALE.oldSha, longReview: true,
+    slowStandbyFetchMs: 500, refuseStandby: true });
+  try {
+    await until(() => slowFetch.rows.some((row) => row.step === "daemon.freshness_drain.completed"),
+      "the cold drain reaches its existing deadline while slot preparation is still pending");
+    const completed = slowFetch.rows.find((row) => row.step === "daemon.freshness_drain.completed");
+    assert.equal(slowFetch.standbyFetchResolved(), false, "the cold drain does not wait for the slow failed slot fetch");
+    assert.ok(Number(completed?.exit_bound_ms) <= 50, "the cold-exit bound is measured from the original decision");
+    assert.equal(slowFetch.rows.some((row) => row.step === "daemon.handoff_readiness_cold_deadline"), true);
+  } finally {
+    await slowFetch.cleanup();
+  }
 
   const lost = await cycleTopDaemon({ freshness: STALE, loadedCodeSha: STALE.oldSha, detachedFix: true, withdrawReadiness: true });
   try {
@@ -380,6 +409,21 @@ test("W1-T15401 criterion 2: a stale daemon with no safe handover keeps running 
   assert.equal(laneDecision.action, "defer");
   assert.match(String(laneDecision.reason), /; no safe handover: lanes the successor cannot adopt are in flight: 1 in-process \(awaited for the whole build, which the drain does not predict\), 1 child\(ren\) adoption would refuse$/);
   assert.deepEqual(lanes.begun, []);
+
+  const quietHoursChild = await cycleTopDaemon({ freshness: STALE, loadedCodeSha: STALE.oldSha,
+    adoptedChildRefused: true, detachedFix: true });
+  try {
+    await until(() => quietHoursChild.rows.some((row) => row.step === "daemon.freshness_decision"),
+      "cycle-top scoring includes an adopted build child the successor would refuse");
+    const childDecision = firstDecision(quietHoursChild.rows);
+    assert.equal(childDecision.action, "defer");
+    assert.deepEqual(childDecision.busy_reasons, ["lanes", "detached_work"]);
+    assert.deepEqual(childDecision.handover, { safe: false,
+      reason: "lanes the successor cannot adopt are in flight: 0 in-process (awaited for the whole build, which the drain does not predict), 1 child(ren) adoption would refuse" });
+    assert.deepEqual(quietHoursChild.begun, [], "the unsafe handover does not start a standby");
+  } finally {
+    await quietHoursChild.cleanup();
+  }
 
   const nowMs = 10 * 60 * 60_000;
   const pressureDecision = judge.decideFreshnessRestart({ changes: STALE.changes, busy: true, staleSinceMs: nowMs - 60_000,

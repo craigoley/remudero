@@ -6534,13 +6534,22 @@ export async function runDaemon(
     lanes: readonly (string | undefined)[] = [], stallShare = 0) => {
     const staleAtMs = staleSinceMs!;
     const bounds = restartBounds();
+    // A live child can be temporarily outside the dispatch pool; score it with the same successor-adoption probe.
+    const scoredLanes = [...lanes];
+    const scoredChildDirs = new Set(scoredLanes.filter((dir): dir is string => dir !== undefined));
+    for (const child of children.values()) {
+      if (child.work === undefined && !scoredChildDirs.has(child.dir)) {
+        scoredChildDirs.add(child.dir);
+        scoredLanes.push(child.dir);
+      }
+    }
     const reviews = inFlightReviewCount();
     const interruptible = restartInterruptibleDetachedActionCount();
-    const handsOver = lanes.length > 0 && deps.handoff?.enabled() === true;
+    const handsOver = scoredLanes.length > 0 && deps.handoff?.enabled() === true;
     const adoptableLanes = handsOver
-      ? lanes.filter((dir) => dir !== undefined && deps.runChildAdoptable?.(dir) === true).length : undefined;
+      ? scoredLanes.filter((dir) => dir !== undefined && deps.runChildAdoptable?.(dir) === true).length : undefined;
     const busyReasons = [
-      ...(lanes.length - (adoptableLanes ?? 0) > 0 ? ["lanes"] : []),
+      ...(scoredLanes.length - (adoptableLanes ?? 0) > 0 ? ["lanes"] : []),
       ...(reviews > 0 ? ["reviews"] : []),
       ...(inboxDraftBatchesInFlight() > 0 ? ["inbox_draft"] : []),
       ...(interruptible > 0 ? ["detached_work"] : []),
@@ -6581,11 +6590,11 @@ export async function runDaemon(
     const handsOff = handoff?.enabled() === true;
     const drained = busy && handsOff && handoff?.headroom !== undefined &&
       busyReasons.every((busyReason) => HANDOVER_DRAINED_BUSY_REASONS.includes(busyReason));
-    const inProcessLanes = lanes.filter((dir) => dir === undefined).length;
+    const inProcessLanes = scoredLanes.filter((dir) => dir === undefined).length;
     const handoverDrain = drained ? deriveLatchDrainDeadline(nowMs, "precise") : undefined;
     const handover = busy && handoff?.headroom ? freshnessHandover({ enabled: handsOff, busyReasons, maxDrainWaitMs: freshnessMaxDrainWaitMs,
       ...(adoptableLanes !== undefined
-        ? { lanes: { inProcess: inProcessLanes, notAdoptable: lanes.length - inProcessLanes - adoptableLanes } } : {}),
+        ? { lanes: { inProcess: inProcessLanes, notAdoptable: scoredLanes.length - inProcessLanes - adoptableLanes } } : {}),
       ...(handoverDrain ? { drain: handoverDrain } : {}),
       ...(drained ? { headroom: handoff.headroom() } : {}) }) : undefined;
     const decision = decideFreshnessRestart({ changes, busy, staleSinceMs: staleAtMs, nowMs, state: freshnessPressure, withheldReviews,
@@ -7185,10 +7194,29 @@ export async function runDaemon(
     // The caller stops its interphase clock before the final pass (W1-T2865).
     // Standby preparation and readiness overlap the sweep and the original cold drain window.
     // Increase the work wait only after the standby can actually take over.
-    const coldDeadlineAtMs = daemonClock.now() + sweepWallClockBoundMs;
-    const standbyReady = cycleTopStandbyReady ? await cycleTopStandbyReady : false;
+    const coldDeadlineAtMs = dispatchLatchAtMs !== undefined && latchDrain?.latchAtMs === dispatchLatchAtMs
+      ? latchDrain.deadline.deadlineMs : daemonClock.now() + sweepWallClockBoundMs;
+    // Standby preparation overlaps the original cold drain window. A failed or slow slot fetch must not
+    // postpone that drain; the existing cold deadline remains the fallback if readiness misses it.
+    let standbyReady = false;
+    if (cycleTopStandbyReady) {
+      const remainingColdMs = Math.max(0, coldDeadlineAtMs - daemonClock.now());
+      let coldDeadlineReached = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const coldDeadline = new Promise<false>((resolve) => {
+        timer = setTimeout(() => { coldDeadlineReached = true; resolve(false); }, remainingColdMs);
+      });
+      try {
+        standbyReady = await Promise.race([cycleTopStandbyReady, coldDeadline]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+      if (!standbyReady && coldDeadlineReached) log("daemon.handoff_readiness_cold_deadline", {
+        deadline_at_ms: coldDeadlineAtMs, waited_ms: Math.max(0, daemonClock.now() - (dispatchLatchAtMs ?? passStartedAtMs)),
+      });
+    }
     await drainBeforeRestart("daemon.freshness_drain", dispatchLatchAtMs, pass,
-      cycleTopStandbyReady && !standbyReady && dispatchLatchAtMs === undefined ? coldDeadlineAtMs : undefined,
+      cycleTopStandbyReady && !standbyReady ? coldDeadlineAtMs : undefined,
       standbyReady ? plannedExitDrain : undefined);
     return preExitPass;
   };
@@ -10279,7 +10307,19 @@ export async function runDaemon(
     const phaseStarts: MachineShareStart[] = [];
     const inFlightTasks = new Set<Task>();
     // W1-T14662: each live lane's run-child directory for the freshness question; a lane with no child reads undefined.
-    const freshnessLanes = (): (string | undefined)[] => [...inFlightTasks].map((task) => batchChildren.get(task)?.dir);
+    const freshnessLanes = (): (string | undefined)[] => {
+      const lanes = [...inFlightTasks].map((task) => batchChildren.get(task)?.dir);
+      const represented = new Set(lanes.filter((dir): dir is string => dir !== undefined));
+      // Adopted build children can be live without occupying a dispatch lane (for example while quiet hours
+      // suppress the pool). They still need to pass the successor's current adoption check before handover.
+      for (const child of children.values()) {
+        if (child.work === undefined && !represented.has(child.dir)) {
+          represented.add(child.dir);
+          lanes.push(child.dir);
+        }
+      }
+      return lanes;
+    };
     // W1-T13695: a grow is a never-started lane's proposal: no finished task, and the reading that admitted it.
     type LaneGrow = { target: number; inFlight: number };
     const refillAdmissions = new WeakMap<Task, {
