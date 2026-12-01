@@ -73,6 +73,7 @@ function fixture() {
     })) as never,
   };
   return { clock, reads, answers, generation, ownReads,
+    status: () => JSON.parse(readFileSync(join(root, "state", "status.json"), "utf8")).tasks,
     firstTickSources: () => rows().filter((row) => row.step === "daemon.first_tick_read").map((row) => row.source),
     viewsSources: () => rows().filter((row) => row.step === "sweep_light.pre_review_timing").map((row) => row.views_source),
     run: (loop: (plan: Plan, deps: DaemonDeps) => Promise<void>) => daemonCommand(
@@ -159,7 +160,6 @@ test("W1-T12358: a later tick serves only a read from that tick", async () => {
   } finally { f.cleanup(); }
 });
 
-
 test("a supplemental catalog projection leaves the tick's PR views available to light review", async () => {
   const f = fixture();
   let release!: () => void;
@@ -168,7 +168,8 @@ test("a supplemental catalog projection leaves the tick's PR views available to 
     await pending;
     const generation = f.generation(plan, n);
     return { ...generation, facts: { ...generation.facts,
-      projection: [["OPS", { merged: true }]], openPrError: "supplemental PR views unavailable" } };
+      projection: [["OPS", { merged: true }], ["PUBLIC", { merged: false, indeterminate: true, prState: "OPEN", prNumber: 7 }]],
+      openPrError: "supplemental PR views unavailable" } };
   };
   try {
     assert.equal(await f.run(async (plan, deps) => {
@@ -182,6 +183,12 @@ test("a supplemental catalog projection leaves the tick's PR views available to 
         release();
         assert.equal((await projection)("OPS"), true, "dispatch receives the supplemental eligibility");
       }
+      assert.equal(deps.isCreditIndeterminate?.("PUBLIC"), true);
+      assert.equal(deps.isOpenPr?.("PUBLIC"), 7);
+      deps.restorePublicDispatchProjection?.();
+      assert.equal(deps.isCreditIndeterminate?.("PUBLIC"), false);
+      assert.equal(deps.isOpenPr?.("PUBLIC"), undefined);
+      assert.deepEqual(f.status(), {}, "the supplemental projection never writes durable status");
       await deps.sweepLight!(BOOT);
       assert.deepEqual(f.viewsSources(), ["tick_read", "tick_read"]);
       assert.equal(f.ownReads(), 0);

@@ -2713,6 +2713,19 @@ export async function daemonCommand(
     let pendingTickReadStages: Readonly<Record<string, number>> | undefined;
     // W1-T14893: the last published tick read, which `invalidate` does not clear, and the refill reader that may reuse it.
     let lastPublishedRead: { atMs: number; merged: ReadonlySet<string> } | undefined;
+    const publishDispatchProjection = (snapshot: ReadGeneration<TickReadFacts>, projection: Map<string, StatusProjection>): void => {
+      lastProj = projection;
+      boardOpenPrCount.reset();
+      lastOpenRows = snapshot.facts.openBranches;
+      boardOpenPrCount.observe(lastOpenRows);
+      lastPublishedRead = { atMs: snapshot.publishedAtMs,
+        merged: new Set(snapshot.facts.projection.filter(([, value]) => value.merged).map(([id]) => id)) };
+    };
+    const restorePublicDispatchProjection = (): void => {
+      if (lastRepairSnapshotGeneration && lastReviewProjection && lastProj !== lastReviewProjection) {
+        publishDispatchProjection(lastRepairSnapshotGeneration, lastReviewProjection);
+      }
+    };
     const wakeMarkerPath = sweepWakeMarkerPath(config.root);
     const tickRefresher = firstTickRead ? buildDaemonReadRefresher({
       read: firstTickRead, readForCatalogReselection: readTickFacts,
@@ -2720,21 +2733,16 @@ export async function daemonCommand(
       observePhases: (phases: ProjectPlanPhases) => { pendingRefreshMergedPhases = phases; },
       invalidate: () => { tickReadGeneration = undefined; tickReadStartedAtMs = tickReadClock.now(); },
       publish: (snapshot: ReadGeneration<TickReadFacts>, purpose?: "catalog-reselection") => {
-        lastProj = new Map(snapshot.facts.projection);
+        const projection = new Map(snapshot.facts.projection);
+        publishDispatchProjection(snapshot, projection);
         // The supplemental dispatch projection does not replace the generation served to review and repair.
         if (purpose !== "catalog-reselection") {
           tickReadGeneration = snapshot;
           lastRepairSnapshotGeneration = snapshot;
-          lastReviewProjection = lastProj;
+          lastReviewProjection = projection;
+          refillReader?.observeRead(snapshot.settledAtMs ?? tickReadClock.now());
         }
         pendingTickReadStages = snapshot.facts.readStageMs;
-        boardOpenPrCount.reset();
-        // The same open rows the synchronous `refreshMerged` keeps: production ticks take this path.
-        lastOpenRows = snapshot.facts.openBranches;
-        boardOpenPrCount.observe(snapshot.facts.openBranches);
-        lastPublishedRead = { atMs: snapshot.publishedAtMs,
-          merged: new Set(snapshot.facts.projection.filter(([, projection]) => projection.merged).map(([id]) => id)) };
-        refillReader?.observeRead(snapshot.settledAtMs ?? tickReadClock.now());
       },
       ledgerPath, statusPath, log,
     }) : undefined;
@@ -2760,6 +2768,7 @@ export async function daemonCommand(
         bootPhases,
         refreshMerged,
         refreshMergedAsync: tickRefresher,
+        restorePublicDispatchProjection,
         // W1-T14893: the refill reuses the published tick read unless it is stale or a merge or push wake came since.
         refreshMergedForRefill: refillReader ? (plan) => refillReader.refill(plan) : undefined,
         takeRefreshMergedPhases: () => { const taken = pendingRefreshMergedPhases; pendingRefreshMergedPhases = undefined; return taken; },

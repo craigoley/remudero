@@ -1670,6 +1670,8 @@ export interface DaemonDeps {
   refreshMerged: (plan?: Plan) => MergedSet;
   /** Catalog reselection refreshes dispatch eligibility while preserving the tick's published review generation. */
   refreshMergedAsync?: (plan?: Plan, purpose?: "catalog-reselection") => Promise<MergedSet>;
+  /** Discard the supplemental catalog projection when selection returns to public work. */
+  restorePublicDispatchProjection?: () => void;
   /** W1-T14893: the lane refill's merged-set read, which may reuse the tick read published moments ago; absent, the refill reads through `refreshMergedAsync`. */
   refreshMergedForRefill?: (plan?: Plan) => Promise<MergedSet>;
   /** W1-T14644: where the last refreshMerged read's projection spent its time, handed over once; undefined when it measured nothing. */
@@ -9660,6 +9662,7 @@ export async function runDaemon(
       if (!publicMergedBeforeRefresh) return false;
       const latest = readRevokedOpsCatalog(planForBatch);
       if (!latest) return false;
+      deps.restorePublicDispatchProjection?.();
       selectTickCatalog(publicPlanForBatch, publicMergedBeforeRefresh, latest);
       return true;
     };
@@ -10325,7 +10328,10 @@ export async function runDaemon(
         // ticker below must own it — but the batch is dispatched and the wake is honoured at the
         // NEXT tick boundary. Every worker is cut a fresh worktree from origin/main HEAD anyway.
         const interphaseWakeSeen = await stopInterphaseReviewClock();
-        if (restorePublicTickCatalog()) continue;
+        if (restorePublicTickCatalog()) {
+          restartInterphaseReviewClock();
+          continue;
+        }
         if (interphaseWakeSeen) log("daemon.dispatch.wake_deferred", { tasks: admitted.map((t) => t.id) });
         break;
     }
@@ -10569,6 +10575,7 @@ export async function runDaemon(
         const decide = (snapshot: { plan: Plan; isMerged: MergedSet }, live: Awaited<ReturnType<typeof prefetchLive>> | undefined,
           closedRows: string | undefined): void => {
           if (revalidateRefillCatalog && readRevokedOpsCatalog(snapshot.plan)) {
+            deps.restorePublicDispatchProjection?.();
             refillCatalogRevoked = true;
             refillReselectionPlan = refillPublicPlan;
             return;

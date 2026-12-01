@@ -69,7 +69,7 @@ interface Scenario {
   expedite?: { after?: string };
   deps?: Partial<Pick<DaemonDeps, "sleep" | "sleepUntilSweepWake" | "acknowledgeSweepWake" | "sweep" | "sweepLight" |
     "checkStop" | "checkPause" | "checkQueueGovernor" | "readExpeditePastWipHistory" | "openPrCount" | "onNoTaskStarted" | "refreshMergedAsync" |
-    "refreshMergedForRefill" | "readPushedRunBranches" | "checkFreshness" | "now">>;
+    "refreshMergedForRefill" | "restorePublicDispatchProjection" | "isCreditIndeterminate" | "readPushedRunBranches" | "checkFreshness" | "now">>;
 }
 
 async function dispatch(scenario: Scenario = {}) {
@@ -558,6 +558,7 @@ test("a revoked ops catalog re-offers public work on the same tick", async (t) =
     await t.test(name, async () => {
       let observation: OpsTaskDispatchRead = PENDING;
       let projectedOps = false;
+      let supplementalCredit = false;
       let ticks = 0;
       let noStartPages = 0;
       const startedAt: number[] = [];
@@ -567,8 +568,11 @@ test("a revoked ops catalog re-offers public work on the same tick", async (t) =
         onStart: async () => { startedAt.push(ticks); },
         deps: {
           onNoTaskStarted: () => { noStartPages++; },
+          isCreditIndeterminate: id => id === PUBLIC && supplementalCredit,
+          restorePublicDispatchProjection: () => { supplementalCredit = false; },
           refreshMergedAsync: async currentPlan => {
             projectedOps = currentPlan?.byId.has(OPS) ?? false;
+            supplementalCredit = projectedOps;
             if (projectedOps && duringProjection) observation = revoked;
             else if (observation === PENDING) observation = COMPOSED;
             return () => false;
@@ -591,6 +595,9 @@ test("disabling ops during the review clock handoff still offers public work in 
   let observation: OpsTaskDispatchRead = PENDING;
   let projectedOps = false;
   let queuedRevocation = false;
+  let sentFallbackWake = false;
+  let readingFallbackFreshness = false;
+  let fallbackLightPasses = 0;
   let tick = 0;
   const startedAt: number[] = [];
   try {
@@ -603,7 +610,7 @@ test("disabling ops during the review clock handoff still offers public work in 
         sleepUntilSweepWake: wake.sleep,
         acknowledgeSweepWake: wake.acknowledge,
         sweep: async () => {},
-        sweepLight: async () => {},
+        sweepLight: async () => { if (readingFallbackFreshness) fallbackLightPasses++; },
         refreshMergedAsync: async currentPlan => {
           projectedOps = currentPlan?.byId.has(OPS) ?? false;
           if (observation === PENDING) observation = COMPOSED;
@@ -617,6 +624,15 @@ test("disabling ops during the review clock handoff still offers public work in 
               wake.close();
             });
           }
+          if (queuedRevocation && observation === OFF && !sentFallbackWake) {
+            sentFallbackWake = true;
+            readingFallbackFreshness = true;
+            wake.wake();
+            return nextTurn().then(() => {
+              readingFallbackFreshness = false;
+              return { stale: false as const };
+            });
+          }
           return { stale: false };
         },
       },
@@ -624,6 +640,7 @@ test("disabling ops during the review clock handoff still offers public work in 
     assert.ok(queuedRevocation);
     assert.deepEqual(result.starts.map(row => row.id), [PUBLIC]);
     assert.deepEqual(startedAt, [1]);
+    assert.equal(fallbackLightPasses, 1, "the public fallback services its GitHub wake");
   } finally {
     wake.close();
   }
