@@ -422,14 +422,14 @@ export function appendLedger(
 }
 
 /**
- * W1-T15455: a hosted fix round the work host held for review precedence voids the CodeQL dedupe key its route wrote
- * before admission (codeqlBlockerDispatched in sweep.ts). The key row (`sweep.codeql_blocker.dispatch`) is retained, so the
- * yield that voids it must be too, or a rotation between them leaves the unchanged head read as dispatched. Only a yield
- * carrying a `dedupe_key` is kept: the claim-time yields, which carry none, archive as before.
+ * W1-T15455: a hosted fix round the work host held for review precedence voids the dispatch record its route wrote before
+ * admission: the CodeQL dedupe key (codeqlBlockerDispatched in sweep.ts) and the code-scanning `preparing` intent
+ * (codeScanningDispatchRead). Both records are retained, so the yield that voids them must be too, or a rotation between
+ * them leaves the unchanged head read as dispatched. Every child-admission yield is kept, keyed or not; the claim-time
+ * yields (any other surface), which void nothing, archive as before.
  */
-function isKeyedChildAdmissionYield(parsed: ParsedLedgerLine): boolean {
-  return parsed.step === "sweep.fix.claim_yielded" && parsed.json?.surface === "child-admission" &&
-    typeof parsed.json?.dedupe_key === "string";
+function isChildAdmissionYield(parsed: ParsedLedgerLine): boolean {
+  return parsed.step === "sweep.fix.claim_yielded" && parsed.json?.surface === "child-admission";
 }
 
 /**
@@ -2159,7 +2159,7 @@ function rotateLedgerLocked(
       (parsed.step !== DISPATCH_PICK_SCORED_STEP ||
         (parsed.tsMs !== undefined && isDispatchPickWait(parsed.json?.ready_wait_ms))) &&
       (retention.retained.has(parsed.step) ||
-        isKeyedChildAdmissionYield(parsed) ||
+        isChildAdmissionYield(parsed) ||
         isModelAttributionStep(parsed.step) ||
         isHealthOrDeployStep(parsed.step) ||
         isRenderRelevantStep(parsed.step))

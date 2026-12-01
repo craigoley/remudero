@@ -23077,6 +23077,13 @@ export function resetChildWork(): void {
   settledChildWork.clear();
 }
 
+/** W1-T15455: is a review of this PR's head running as a registered run child (a hosted review, which no light-pass
+ *  reservation records)? Its head is under review, so it does not wait for one. */
+function childReviewRunsForHead(prNumber: number, headSha: string): boolean {
+  for (const work of childWork.values()) if (work.kind === "review" && work.prNumber === prNumber && work.headSha === headSha) return true;
+  return false;
+}
+
 /** Does a registered child hold this review's mutex key? The review that spawned it must not release the key behind it. */
 export function childWorkHoldsReviewKey(reviewKey: string): boolean {
   for (const work of childWork.values()) if (work.reviewKey === reviewKey) return true;
@@ -33909,10 +33916,10 @@ async function runSweepLightPassCore(
     log: deps.log,
   });
   // W1-T15455: for the child-admission check, the heads that wait are the whole open set's (the CLI batches split review
-  // heads from fixes, so a fix-only batch's own list holds none), less every head a light pass holds a review lane for,
-  // this one's admissions included. The claim gate below still reads its own batch, as before.
+  // heads from fixes, so a fix-only batch's own list holds none), less every head under review: one a light pass holds a
+  // lane for (this one's admissions included) or one a hosted review child runs on. The claim gate still reads its batch.
   const precedenceWaiting = selectReviewAdmissions(
-    queuePrs.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr))),
+    queuePrs.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)) && !childReviewRunsForHead(pr.prNumber, pr.headSha)),
     policy, now, outcomes, queuePrs.length, undefined, needsPerson, queuedAt, yieldReReviews, selectionLedgerLines,
     reviewIsExpedited, Infinity,
   ).spawning;

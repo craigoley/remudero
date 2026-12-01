@@ -1713,6 +1713,33 @@ test("W1-T15455 criterion 1: a code-scanning round the work host held for review
   "a round that then started holds the head again");
 });
 
+test("W1-T15455 criterion 1: a code-scanning round's child-admission yield outlives a rotation beside its preparing intent", (t) => {
+  // Review of b02b5faac: the code-scanning route writes a `preparing` intent and its yield carries no dedupe key. Rotation
+  // kept the intent and archived the unkeyed yield, so the next pass read the unchanged head as already dispatched.
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15455-scan-rotate-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, "ledger.ndjson");
+  const ts = new Date().toISOString();
+  const preparing: Row = { ts, step: sweep.CODE_SCANNING_FIX_DISPATCH_STEP, run_id: DAEMON_RUN, task_id: TASK, pr_number: 15005,
+    head_sha: HEAD, dispatched: false, phase: "preparing" };
+  const yielded: Row = { ts, step: sweep.FIX_CLAIM_YIELDED_STEP, run_id: DAEMON_RUN, task_id: TASK, surface: "child-admission",
+    pr_number: 15005, head_sha: HEAD, cause: "review_precedence" };
+  const claimTime: Row = { ts, step: sweep.FIX_CLAIM_YIELDED_STEP, run_id: DAEMON_RUN, task_id: TASK, surface: "light",
+    pr_number: 15006, head_sha: OTHER, cause: "review_precedence" };
+  writeFileSync(ledgerPath, [preparing, yielded, claimTime, ...Array.from({ length: 400 }, (_, n) => ({ ts, run_id: DAEMON_RUN,
+    step: "t15455.rotation_padding", n, pad: "x".repeat(80) }))].map((row) => `${JSON.stringify(row)}\n`).join(""));
+  assert.equal(sweep.codeScanningHeadSettled([preparing, yielded], 15005, HEAD), false, "before rotation the yield retires the intent");
+  const rotated = withLiveWritesAllowed(() => rotateLedger(ledgerPath, { ceilingBytes: 16_384, smoothingWindowMs: 0 }));
+  assert.equal(rotated.rotated, true, "positive control: the live ledger rotated");
+  const live = readLedgerLines(ledgerPath) as unknown as Row[];
+  assert.equal(live.some((row) => row.step === "t15455.rotation_padding"), false, "positive control: the padding was archived");
+  assert.ok(live.some((row) => row.step === sweep.CODE_SCANNING_FIX_DISPATCH_STEP), "the preparing intent is retained");
+  assert.equal(sweep.codeScanningHeadSettled(live, 15005, HEAD), false,
+    "THE CLAIM: the unkeyed child-admission yield is retained too, so the head stays queued for the next pass");
+  assert.equal(live.some((row) => row.step === sweep.FIX_CLAIM_YIELDED_STEP && row.surface === "light"), false,
+    "a claim-time yield, which voids nothing, archives as before");
+});
+
 test("W1-T15455 criterion 1: a CodeQL round the work host held for review precedence voids its dedup key, so the next pass retries it", async (t) => {
   // Review of b7b4bee10: the CodeQL route writes its dedup key row before the hosted dispatch, and a child-admission yield left
   // it standing, so the next pass read the unchanged head as dispatched and never retried it once review pressure cleared.
@@ -1849,6 +1876,25 @@ test("W1-T15455 criterion 2: a head a light pass already holds a review lane for
     finish();
     await sweep.drainInFlightReviews({ boundMs: 1_000 });
     await sweep.drainDetachedSweepActions();
+  }
+
+  // Review of b02b5faac: a hosted review runs as a registered run child, which no light-pass reservation records.
+  const hosted = greenHead(15467);
+  f.waiting(hosted, T15455 - 600_000);
+  endFixSpell();
+  await f.pass([red], { snapshotOpenPrs: [hosted, red] });
+  assert.match(fixChildPrecedenceHold(red.prNumber, T15455, DEFAULT_POLL_INTERVAL_MS) ?? "", /#15467/,
+    "positive control: with no review running, the head waits and holds the child");
+  const runId = "t15455-hosted-review";
+  sweep.registerChildWork({ runId, kind: "review", taskId: hosted.taskId!, prNumber: hosted.prNumber, headSha: hosted.headSha,
+    reviewKey: `${sweep.reviewOutcomeTaskIdFor(hosted)}@${hosted.headSha}` });
+  try {
+    endFixSpell();
+    await f.pass([red], { snapshotOpenPrs: [hosted, red] });
+    assert.equal(fixChildPrecedenceHold(red.prNumber, T15455, DEFAULT_POLL_INTERVAL_MS), undefined,
+      "THE CLAIM: a head a hosted review child runs on is not a waiting head");
+  } finally {
+    sweep.settleChildWork(runId);
   }
 });
 
