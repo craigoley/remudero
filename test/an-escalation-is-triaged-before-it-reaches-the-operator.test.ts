@@ -347,6 +347,11 @@ test("W1-T8868: a rekick requires a block and malformed policy cannot enable act
   assert.equal(parseEscalationTriagePolicy({ escalationTriage: {
     mode: "act", maxAutoResolvesPerPass: "five",
   } }).mode, "shadow");
+  // W1-T15408: a well-formed legacy count is read past, never carried: the parsed policy holds the mode alone.
+  assert.deepEqual(parseEscalationTriagePolicy({ escalationTriage: { mode: "act", maxAutoResolvesPerPass: 5 } }), { mode: "act" });
+  for (const malformed of [{ mode: "act", maxAutoResolvesPerPass: -1 }, { mode: "act", maxAutoResolvesPerPass: 1.5 }, { mode: "loud" }, "act"]) {
+    assert.deepEqual(parseEscalationTriagePolicy({ escalationTriage: malformed }), { mode: "shadow" }, JSON.stringify(malformed));
+  }
   const outcome = triageEscalation(esc(), {}, { decision: "deliver", reason: undefined } as never);
   assert.equal(outcome.kind, "deliver");
   assert.equal(typeof outcome.reason, "string");

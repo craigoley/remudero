@@ -868,6 +868,9 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // reversible triage action ran before its issue was opened — the audit row an undo starts from.
   "escalation.rejudged",
   "escalation.auto_resolve_attempted",
+  // W1-T15408. READER: sweepEscalationTriage (run-task.ts) skips an issue whose auto-resolve already started, keyed
+  // on its url, so an operator's body edit (a new state key) never runs the same action twice.
+  "escalation.auto_resolve_started",
   // W1-T3212: `ruling.judged` is the ONLY record of what the ruling judge decided and why, on
   // both arms. Nothing else writes it, and no measurement yet establishes that this judge
   // calibrates well — reading the first weeks of these rows is what will settle that, so a
