@@ -538,6 +538,44 @@ test("catalog reselection preserves the current tick's handoff and full sweep", 
   }
 });
 
+test("a revoked ops catalog re-offers public work on the same tick", async (t) => {
+  const unreadable = { outcome: "unavailable", reason: "unreadable" } as const;
+  for (const { name, revoked, duringProjection } of [
+    { name: "dispatch disabled during projection", revoked: OFF, duringProjection: true },
+    { name: "source unreadable during projection", revoked: unreadable, duringProjection: true },
+    { name: "dispatch disabled during late freshness", revoked: OFF, duringProjection: false },
+  ]) {
+    await t.test(name, async () => {
+      let observation: OpsTaskDispatchRead = PENDING;
+      let projectedOps = false;
+      let ticks = 0;
+      let noStartPages = 0;
+      const startedAt: number[] = [];
+      const result = await dispatch({
+        ops: () => observation,
+        onLog: step => { if (step === "daemon.tick") ticks++; },
+        onStart: async () => { startedAt.push(ticks); },
+        deps: {
+          onNoTaskStarted: () => { noStartPages++; },
+          refreshMergedAsync: async currentPlan => {
+            projectedOps = currentPlan?.byId.has(OPS) ?? false;
+            if (projectedOps && duringProjection) observation = revoked;
+            else if (observation === PENDING) observation = COMPOSED;
+            return () => false;
+          },
+          checkFreshness: async () => {
+            if (projectedOps && !duringProjection) observation = revoked;
+            return { stale: false };
+          },
+        },
+      });
+      assert.deepEqual(result.starts.map(row => row.id), [PUBLIC]);
+      assert.deepEqual(startedAt, [1]);
+      assert.equal(noStartPages, 0);
+    });
+  }
+});
+
 test("a refill projects a newly composed catalog instead of reusing the public merge cache", { timeout: 5_000 }, async (t) => {
   const dependencyId = "W1-T9007";
   const ops = catalog([OPS, 0.2], [dependencyId, 5]);
@@ -782,5 +820,41 @@ test("a late memory hold still defers a newer fix while the catalog is pending",
   } finally {
     recordBuildDemandSince(undefined);
     yieldingFixClaim("light", available, [], BOOT, undefined, []);
+  }
+});
+
+test("an ops-only wait clears demand left by relieved memory pressure", async () => {
+  const policy = { ...DEFAULT_SWEEP_POLICY, wipLimit: 3 };
+  const pressure = checkQueueGovernor(0, policy, { pressure: { availableMib: 0, floorMib: policy.memoryFloorMib } });
+  const width = { step: "review.capacity", reason: PRECEDENCE_WIDTH_REASON };
+  const available = () => ({ admitted: true as const });
+  const red = { step: "sweep.disposed", pr_number: 2, blocker: "own-red", blocker_since: new Date(BOOT + 1).toISOString() };
+  const fixAdmissions: boolean[] = [];
+  let freshnessReads = 0;
+  let memoryCleared = false;
+  try {
+    recordBuildDemandSince(undefined);
+    yieldingFixClaim("full", available, [], BOOT, undefined, []);
+    const result = await dispatch({
+      idleTicks: 2,
+      deps: {
+        checkQueueGovernor: () => freshnessReads >= 2 && !memoryCleared ? pressure : undefined,
+        checkFreshness: async () => {
+          await nextTurn();
+          freshnessReads++;
+          return { stale: false };
+        },
+      },
+      onSleep: elapsed => {
+        const claim = yieldingFixClaim("full", available, [width, red], BOOT + elapsed, undefined, []);
+        fixAdmissions.push(claim({ prNumber: 2 }).admitted);
+        memoryCleared = true;
+      },
+    });
+    assert.deepEqual(result.starts, []);
+    assert.deepEqual(fixAdmissions, [false, true]);
+  } finally {
+    recordBuildDemandSince(undefined);
+    yieldingFixClaim("full", available, [], BOOT, undefined, []);
   }
 });

@@ -6450,6 +6450,10 @@ export async function runDaemon(
       } catch (error) { void error; /* The skip stands either way; only the diagnostic is lost. */ }
     }
   };
+  const opsSelectionMatches = (captured: OpsDispatchContext, latest: OpsTaskDispatchRead): boolean =>
+    latest.outcome === "selected" && latest.source.outcome === "ok" &&
+    latest.publicCommit === captured.publicCommit && latest.source.identityDigest === captured.source.identityDigest &&
+    latest.source.opsCommit === captured.source.opsCommit;
   const opsAdmissionStillCurrent = (task: Task, snapshot: Plan): boolean => {
     const captured = opsDispatchContexts.get(snapshot);
     // A plan without a captured ops context is the unchanged public-only selection.
@@ -6457,9 +6461,7 @@ export async function runDaemon(
     if (captured === undefined) return true;
     if (!captured.opsIds.has(task.id)) return true;
     const latest = readOpsDispatch(captured.publicPlan);
-    if (latest.outcome === "selected" && latest.source.outcome === "ok" &&
-      latest.publicCommit === captured.publicCommit && latest.source.identityDigest === captured.source.identityDigest &&
-      latest.source.opsCommit === captured.source.opsCommit) return true;
+    if (opsSelectionMatches(captured, latest)) return true;
     holdOpsDispatch(latest.outcome === "unavailable" ? latest.reason : "selection_changed", latest);
     return false;
   };
@@ -9608,7 +9610,7 @@ export async function runDaemon(
           }
         : undefined;
     let tickMachineShareRows: Awaited<ReturnType<typeof machineShareRowsFor>>;
-    let dispatchOpts: NextRunnableOpts;
+    let refillDispatchOpts: NextRunnableOpts;
     const occupiedChildren = new Map<Task, RunChildHandle>();
     let occupiedTasks: Task[];
     let dispatchSet: Task[];
@@ -9616,26 +9618,41 @@ export async function runDaemon(
     let tickContext: DispatchValueContext | undefined;
     let freshnessReadsAsync: boolean;
     let selfFreshness: DaemonFreshness | undefined;
-    let catalogRefreshed = false;
+    let publicMergedBeforeRefresh: MergedSet | undefined;
     let autoTriageConsidered = false;
+    const selectTickCatalog = (catalogPlan: Plan, mergedForCatalog: MergedSet, observation: OpsTaskDispatchRead): void => {
+      planForBatch = catalogPlan;
+      isMerged = mergedForCatalog;
+      opsDispatchObservation = observation;
+      if (noStart?.tick) {
+        noStart.tick.plan = planForBatch;
+        noStart.tick.isMerged = isMerged;
+      }
+    };
     const refreshTickOpsCatalog = (): Promise<void> | undefined => {
-      if (catalogRefreshed || !shouldRefreshOpsPendingWait(opsPendingHold)) return;
+      if (publicMergedBeforeRefresh || !shouldRefreshOpsPendingWait(opsPendingHold)) return;
       const latest = captureOpsDispatchPlan(publicPlanForBatch);
       if (latest.plan === planForBatch) return;
       return (async () => {
         await stopInterphaseReviewClock();
-        planForBatch = latest.plan;
-        opsDispatchObservation = latest.observation;
-        const readMerged = deps.refreshMergedAsync ?? deps.refreshMerged;
-        isMerged = await tickTiming.probe("refreshMerged", () => readMerged(planForBatch));
+        publicMergedBeforeRefresh = isMerged;
+        const mergedForCatalog = await tickTiming.probe("refreshMerged", () =>
+          deps.refreshMergedAsync ? deps.refreshMergedAsync(latest.plan) : deps.refreshMerged(latest.plan));
+        selectTickCatalog(latest.plan, mergedForCatalog, latest.observation);
         tickTiming.noteRefreshMergedPhases(deps.takeRefreshMergedPhases?.());
         tickTiming.noteTickReadStages(deps.takeTickReadStages?.());
-        if (noStart?.tick) {
-          noStart.tick.plan = planForBatch;
-          noStart.tick.isMerged = isMerged;
-        }
-        catalogRefreshed = true;
       })();
+    };
+    const restorePublicTickCatalog = (): boolean => {
+      if (!publicMergedBeforeRefresh) return false;
+      const captured = opsDispatchContexts.get(planForBatch);
+      if (!captured) return false;
+      const latest = readOpsDispatch(captured.publicPlan);
+      if (opsSelectionMatches(captured, latest)) return false;
+      if (latest.outcome === "off") clearOpsDispatchHold();
+      else holdOpsDispatch(latest.outcome === "unavailable" ? latest.reason : "selection_changed", latest);
+      selectTickCatalog(publicPlanForBatch, publicMergedBeforeRefresh, latest);
+      return true;
     };
 
     // Reselect from a newly composed catalog without rerunning reconciliation or starting a second cycle.
@@ -9658,7 +9675,8 @@ export async function runDaemon(
       );
       tickMachineShareRows = await tickTiming.probe("machineShareRowsFor", () => machineShareRowsFor(tickLedgerLines));
       const tickLive = deps.readLiveState ? await prefetchLive(tickTiming, planForBatch, isMerged) : undefined;
-      dispatchOpts = {
+      if (restorePublicTickCatalog()) continue;
+      const dispatchOpts: NextRunnableOpts = {
       onPassedOver: (task, detail) => { tickPassedOver.add(task.id); observePassedOver("tick")(task, detail); },
       priorityBackfill,
       onDeferredForPriority: (d) => { tickDeferredForPriority.add(d.task.id); logPriorityDeferral(d); },
@@ -10206,8 +10224,12 @@ export async function runDaemon(
     }
 
     // Freshness, branch, and live reads can yield while the ops source settles.
+    if (restorePublicTickCatalog()) continue;
     const refresh = refreshTickOpsCatalog();
-    if (!refresh) break;
+    if (!refresh) {
+      refillDispatchOpts = dispatchOpts;
+      break;
+    }
     await refresh;
     }
     const opsPendingWait = waitForOpsDispatch(opsPendingHold);
@@ -10218,6 +10240,7 @@ export async function runDaemon(
     // never revokes a lane already admitted. At one candidate this runs exactly once (W1-T342, W1-T343).
     const admitted: Task[] = [];
     let deferredVerdict: DispatchGovernorVerdict | undefined;
+    let withheldByOps = false;
     // W1-T15171: the one expedited start this tick admitted past the WIP hold, and the hold it passed.
     let expeditePastWip: { task: Task; governor: QueueGovernorResult } | undefined;
     let expediteLaunchCount = 0;
@@ -10242,6 +10265,7 @@ export async function runDaemon(
         break;
       }
       if (opsPendingWait && !fitsOpsPendingWait(t)) {
+        withheldByOps = true;
         if (noStart) noStart.tick = undefined;
         continue;
       }
@@ -10251,6 +10275,7 @@ export async function runDaemon(
     // W1-T15291: a candidate the memory governor held is build demand; the pool's start clears it again.
     if (deferredVerdict?.kind === "memory" || (deferredVerdict?.kind === "queue" && deferredVerdict.result.measuredBound === 0 &&
       deferredVerdict.result.pressure)) stampBuildDemand();
+    else if (withheldByOps && deferredVerdict === undefined && admitted.every(t => hasChildTask(t.id))) noteBuildDemandSince(undefined);
     if (admitted.length === 0 && deferredVerdict === undefined) {
       noteBootFirstDispatch({ heldReason: "source_pending" });
       idleLaneTickHold = { reason: "source_pending" };
@@ -10547,7 +10572,7 @@ export async function runDaemon(
           );
           const limit = budget > inFlightTasks.size ? laneCount : 0;
           const pass = timing.selectionInputs(snapshot.plan, snapshot.isMerged, limit, {
-            ...dispatchOpts,
+            ...refillDispatchOpts,
             ...(expediteRefill ? { expeditesOnly: true } : {}),
             ...runBranchDispatchOpts(runBranchState, planOnlyReceiptsThisTick, log, reportedRunBranchReleases),
             readLiveState: liveStateLogged(live),
@@ -10555,7 +10580,7 @@ export async function runDaemon(
             machineShare: machineShareFor(snapshot.plan, tickMachineShareRows, phaseStarts),
             // Re-read at each refill: a lane that settled since the tick began may have written or spent a receipt.
             resumableTaskIds: new Set(resumableHandoffs.keys()),
-            excludeIds: new Set([...(dispatchOpts.excludeIds ?? []), ...pendingMergedCredit, ...passIds,
+            excludeIds: new Set([...(refillDispatchOpts.excludeIds ?? []), ...pendingMergedCredit, ...passIds,
               ...[...refillProposals].map((proposal) => proposal.id)]),
             // W1-T8502: pack the pool disjoint from the occupied lanes too, so a head they block cannot crowd out the rest.
             inFlight: [...inFlightTasks, ...refillProposals],
