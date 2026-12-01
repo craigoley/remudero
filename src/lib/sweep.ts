@@ -242,6 +242,7 @@ import {
   holdReviewHead,
   liveReviewHeadHolders,
   reviewHeadHeldHere,
+  type ReviewHeadHoldScope,
   automergeHoldFromLedger,
   describeHoldSetter,
   cappedOverrideFromLedger,
@@ -7731,15 +7732,9 @@ export function reviewOfHeadRunningHere(pr: Pick<OpenPrView, "prNumber" | "headS
   return false;
 }
 
-/** W1-T15005: hold `pr`'s head for a review running in this process; the returned release is idempotent. Every review that
- *  posts a pending claim in this process takes one before its claim and releases it on its exit: runReview (the daemon's
- *  task review, a fix rung's re-review, and the review inside every `rmd review`) and reviewCommand (from before its claim
- *  through materialization). Counted, so a review nested in another, or two of one head, release independently. Kept apart
- *  from the sweep's review mutex ({@link inFlightReviewKeys}), which dedups the sweep's own review starts.
- *  W1-T15111: the hold lives in src/lib/review.ts ({@link holdReviewHead}) so the pending claim can record it beside its
- *  ledger for other processes; releasing it removes that record. The owner pid in its pending row is not considered. */
-export function holdReviewOfHead(pr: Pick<OpenPrView, "headSha" | "prUrl">): () => void {
-  return holdReviewHead({ prUrl: pr.prUrl, headSha: pr.headSha });
+/** Hold the head through review completion. Production reviews share the hold through their ledger. */
+export function holdReviewOfHead(pr: Pick<OpenPrView, "headSha" | "prUrl">, scope?: ReviewHeadHoldScope): () => void {
+  return holdReviewHead(pr, scope);
 }
 
 /** W1-T15005: POSITIVE liveness of a review claimed by ANOTHER process on the same ledger (an operator `rmd review`, a
@@ -7761,17 +7756,6 @@ export function reviewClaimOwnerLiveElsewhere(
     ...(typeof claim.host === "string" && claim.host.length > 0 ? { ownerHost: claim.host } : {}),
     ...(typeof claim.owner_started_at === "string" ? { ownerStartedAt: claim.owner_started_at } : {}),
   }) === "active";
-}
-
-/** W1-T15111: POSITIVE liveness of a MARKED claim (`head_hold: true`, written only by a process that held the head and
- *  recorded the hold beside this ledger): a live hold record for this head, written by any process on this host
- *  ({@link liveReviewHeadHolders}). The claim's owner pid is not consulted: a daemon's pid outlives the review it ran, so
- *  only the record, which the hold's release removes on every exit, proves the review still running. No time bound
- *  decides. An unreadable record directory throws, as an unreadable ledger does, so the round refuses rather than run. */
-export function reviewHeadHoldLiveAnywhere(pr: Pick<OpenPrView, "headSha">, ledgerPath: string,
-  holders: typeof liveReviewHeadHolders = liveReviewHeadHolders): boolean {
-  // Matched on the head alone: a URL spelled another way must never hide a live review of this exact commit.
-  return holders(ledgerPath, pr.headSha).length > 0;
 }
 
 /** W1-T15005: the run whose review of `pr`'s current head is in flight, or undefined. In flight needs BOTH a claim on
@@ -7857,11 +7841,17 @@ function readReviewAtFixDispatch(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") text = "";
     else throw error;
   }
+  const holder = liveReviewHeadHolders(ledgerPath, pr.headSha, { prUrl: pr.prUrl })[0];
+  if (holder !== undefined) return { headSha: pr.headSha, checked: true, reviewRun: holder.run_id };
   const claims = outstandingReviewClaimsOnHead(pr, parseLedger(text));
   const runningHere = reviewOfHeadRunningHere(pr);
+  // Claims from reviews that publish a shared hold expire with that hold. Keep the PID
+  // fallback for claims written by older processes.
+  for (const [run, claim] of claims) {
+    if (claim.head_hold === true) claims.delete(run);
+  }
   const reviewRun = liveReviewClaim(pr, claims, () => runningHere,
-    (claim) => claim.head_hold === true ? reviewHeadHoldLiveAnywhere(pr, ledgerPath)
-      : inactiveLocalClaims?.includes(reviewClaimIdentity(claim)) !== true && reviewClaimOwnerLiveElsewhere(claim));
+    (claim) => inactiveLocalClaims?.includes(reviewClaimIdentity(claim)) !== true && reviewClaimOwnerLiveElsewhere(claim));
   // A fix child sees the daemon's PID as foreign. Carry its mutex's answer for the exact rows
   // checked at admission, so an ended daemon review cannot reappear as a live foreign claim.
   const inactive = captureLocalClaims && !runningHere
@@ -23395,7 +23385,9 @@ async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefi
       { signal: new AbortController().signal, admissionSinceMs: envelope.admissionSinceMs, handOffCiWait: true, ...recording },
     );
     const outcome = ownedRound === undefined ? await dispatch()
-      : await dispatchRecordingOwnedRound(dispatch, () => deps.log(OWNED_CONFLICT_ROUND_STEP, ownedRound));
+      : await dispatchRecordingOwnedRound(dispatch, () => deps.log(OWNED_CONFLICT_ROUND_STEP, {
+        ...ownedRound, pr_number: envelope.pr.prNumber, head_sha: envelope.pr.headSha, task_id: escalationTaskIdFor(envelope.pr),
+      }));
     const declined = fixClaimDeclinedReason(outcome) ??
       (envelope.evidence.resumeCi === undefined ? undefined : fixRoundNotRunReason(outcome));
     if (declined !== undefined) throw new Error(`fix dispatch refused: ${declined}`);
