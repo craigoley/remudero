@@ -333,7 +333,8 @@ test("W1-T13211 criterion 1: the reaper's own start is the shared reader's value
 });
 
 test("W1-T13211 criterion 2: an unreadable namespace start refuses boot evidence and the receipt, keeping every leftover", async () => {
-  const store = gitRepo({ kind: "maintenance-boot-unreadable-start" });
+  // A seed commit can start detached Git maintenance that removes the lock planted below.
+  const store = gitRepo({ kind: "maintenance-boot-unreadable-start", seedCommit: false });
   const gitDir = join(store.dir, ".git");
   const blind = () => readNamespaceBootMs({ platform: "linux", readFile: () => { throw new Error("EACCES: /proc locked down"); } });
   assert.equal(blind(), undefined, "the shared reader declines");
