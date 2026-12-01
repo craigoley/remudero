@@ -54,7 +54,11 @@ export async function readInvariantDropRefusal(worktree: string, base: string, h
   const show = (ref: string, path: string): Promise<string | undefined> =>
     git(["show", `${ref}:${path}`]).then((text) => text, () => undefined /* deliberate: that version does not hold the file */);
   try {
-    if (!(await git(["rev-parse", "--verify", "--quiet", MAIN]).then(() => true, () => false))) return undefined;
+    const hasMain = await git(["rev-parse", "--verify", "--quiet", MAIN]).then(() => true, (error: unknown) => {
+      if (error instanceof WorktreePointerRefusedError) throw error;
+      return false; // deliberate: git exits 1 when origin/main is absent
+    });
+    if (!hasMain) return undefined;
     const revision = head === undefined ? [base] : [base, head];
     const changed = (await git(["diff", "--name-only", "--no-renames", "-z", ...revision, "--", "src/", "scripts/"]))
       .split("\0").filter(Boolean);

@@ -82,6 +82,18 @@ test("W1-T15496 criterion 2: a round that keeps every main-held invariant, or ed
   assert.equal(await readInvariantDropRefusal(repo.dir, own), undefined, "a worktree without origin/main refuses nothing");
 });
 
+test("W1-T15496: an unreadable worktree pointer refuses nothing, and any other git failure is thrown", async (t) => {
+  const { repo, base } = seeded(t, "invariant-git-failure");
+  // POSITIVE CONTROL: the same repo reads a real drop before the failure cases.
+  writeFileSync(join(repo.dir, SOURCE), DROPPED);
+  assert.equal(await readInvariantDropRefusal(repo.dir, base), refusal);
+  await assert.rejects(readInvariantDropRefusal(repo.dir, "0".repeat(40)), /0{40}/, "an unknown base is not read as no drop");
+  const pointerless = join(repo.dir, "pointerless");
+  mkdirSync(join(pointerless, "src"), { recursive: true });
+  writeFileSync(join(pointerless, SOURCE), DROPPED);
+  assert.equal(await readInvariantDropRefusal(pointerless, base), undefined, "a worktree with no .git entry is left to the push guards");
+});
+
 const MOUNT = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
 type Row = Record<string, unknown> & { step: string };
 
