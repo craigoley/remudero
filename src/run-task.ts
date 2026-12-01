@@ -34205,7 +34205,7 @@ export async function sweepEscalationTriage(
     // W1-T15408: an issue whose undo handoff GitHub refused is owed that handoff, never a second action.
     for (const owed of pendingAutoResolveHandoffs(history)) {
       if (io.dryRun || !open.some((issue) => issue.url === owed.issueUrl)) continue;
-      await retryAutoResolveHandoff(owed, { ledgerPath, runId, issues }, relabel)
+      await retryAutoResolveHandoff(owed, { ledgerPath, runId, issues }, relabel, cfg.mode)
         .catch((err: unknown) => log("sweep.escalation_triage.handoff_retry_failed", { issue_url: owed.issueUrl, reason: String(err) }));
     }
     const candidates: StaleEscalationRejudgeCandidate[] = [];

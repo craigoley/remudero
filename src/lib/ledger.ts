@@ -873,6 +873,9 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "escalation.auto_resolve_started",
   // W1-T15408. READER: pendingAutoResolveHandoffs (escalate.ts) owes a refused undo handoff until this row says it posted.
   "escalation.auto_resolve_handed_off",
+  // W1-T15408. READER: pendingAutoResolveHandoffs (escalate.ts) posts a retried handoff's undo comment only once; this row
+  // says it posted while the relabel is still owed.
+  "escalation.auto_resolve_handoff_commented",
   // W1-T3212: `ruling.judged` is the ONLY record of what the ruling judge decided and why, on
   // both arms. Nothing else writes it, and no measurement yet establishes that this judge
   // calibrates well — reading the first weeks of these rows is what will settle that, so a

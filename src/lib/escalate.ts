@@ -2332,27 +2332,43 @@ export async function escalateWithSummary(e: Escalation, deps: EscalateWithSumma
 export const AUTO_RESOLVE_HANDED_OFF_STEP = "escalation.auto_resolve_handed_off";
 
 /** W1-T15408: a re-triaged auto-resolve whose action ran but whose undo handoff never posted. */
-export interface PendingAutoResolveHandoff { issueUrl: string; taskId: string; queueLabel: string; firstComment: string }
+export interface PendingAutoResolveHandoff { issueUrl: string; taskId: string; queueLabel: string; firstComment: string;
+  /** The undo comment already posted on an earlier retry whose relabel GitHub then refused; only the relabel is owed. */
+  commented?: true }
+
+/** W1-T15408: a retried handoff's comment GitHub accepted, written before the relabel so a refused relabel never posts it twice. */
+export const AUTO_RESOLVE_HANDOFF_COMMENTED_STEP = "escalation.auto_resolve_handoff_commented";
 
 /** W1-T15408: the action of an issue with a receipt never runs again, but a handoff GitHub refused is owed until it posts.
  *  PURE over the triage history rows. */
 export function pendingAutoResolveHandoffs(rows: ReadonlyArray<Record<string, unknown>>): PendingAutoResolveHandoff[] {
   const handedOff = new Set(rows.filter((r) => r.step === AUTO_RESOLVE_HANDED_OFF_STEP).map((r) => r.issue_url));
+  const commented = new Set(rows.filter((r) => r.step === AUTO_RESOLVE_HANDOFF_COMMENTED_STEP).map((r) => r.issue_url));
   const owed = new Map<string, PendingAutoResolveHandoff>();
   for (const r of rows) {
     if (r.step !== "escalation.auto_resolve_started" || typeof r.issue_url !== "string" || handedOff.has(r.issue_url)) continue;
     if (typeof r.first_comment !== "string" || typeof r.queue_label !== "string") continue;
-    owed.set(r.issue_url, { issueUrl: r.issue_url, taskId: String(r.task_id ?? ""), queueLabel: r.queue_label, firstComment: r.first_comment });
+    owed.set(r.issue_url, { issueUrl: r.issue_url, taskId: String(r.task_id ?? ""), queueLabel: r.queue_label, firstComment: r.first_comment,
+      ...(commented.has(r.issue_url) ? { commented: true as const } : {}) });
   }
   return [...owed.values()];
 }
 
-/** W1-T15408: post an owed handoff, then record it; a throw leaves it owed for the next pass. */
+/** W1-T15408: post an owed handoff, then record it; a throw leaves it owed for the next pass. Only `act` mode writes to
+ *  GitHub: a policy that parses as shadow enables no action, the handoff included. The undo comment posts BEFORE the
+ *  relabel, so a refused comment leaves the issue needs-human in the operator's queue, never a fleet notice without its
+ *  amendment link and undo instructions. Returns whether it acted. */
 export async function retryAutoResolveHandoff(h: PendingAutoResolveHandoff, deps: Pick<EscalateDeps<AsyncIssueGateway>, "ledgerPath" | "runId" | "issues">,
-  relabel: (url: string, label: string) => void | Promise<void>): Promise<void> {
+  relabel: (url: string, label: string) => void | Promise<void>, mode: EscalationTriageMode | undefined): Promise<boolean> {
+  if (mode !== "act") return false;
+  if (!h.commented) {
+    if (!deps.issues.comment) throw new Error("the issue gateway cannot comment; the handoff stays owed and the issue stays needs-human");
+    await deps.issues.comment(h.issueUrl, h.firstComment);
+    appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: h.taskId, step: AUTO_RESOLVE_HANDOFF_COMMENTED_STEP, issue_url: h.issueUrl });
+  }
   await relabel(h.issueUrl, h.queueLabel);
-  await deps.issues.comment?.(h.issueUrl, h.firstComment);
   appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: h.taskId, step: AUTO_RESOLVE_HANDED_OFF_STEP, issue_url: h.issueUrl, retried: true });
+  return true;
 }
 
 export async function triageExistingEscalation(

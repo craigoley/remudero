@@ -9,6 +9,9 @@ import {
   FLEET_NOTICE_LABEL,
   NEEDS_HUMAN_LABEL,
   AUTO_RESOLVE_HANDED_OFF_STEP,
+  AUTO_RESOLVE_HANDOFF_COMMENTED_STEP,
+  retryAutoResolveHandoff,
+  type AsyncIssueGateway,
   pendingAutoResolveHandoffs,
   escalate,
   escalateWithJudge,
@@ -32,6 +35,7 @@ import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import { pendingKicks } from "../src/lib/fleet-control.js";
 import type { Config } from "../src/lib/config.js";
 import type { EscalationJudgeVerdict } from "../src/lib/escalate.js";
+import { DECISION_RELEVANT_LEDGER_STEPS } from "../src/lib/ledger.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for o/r.
 process.env.RMD_ESCALATION_REPOSITORY ??= "o/r";
 
@@ -579,6 +583,8 @@ function sweepFixture(amend: (e: Escalation) => Promise<string>, options: {
   defaultRelabel?: boolean;
   execAsync?: GhAsyncExecutor;
   commentFailure?: Error | undefined;
+  relabelFailure?: Error | undefined;
+  policy?: () => unknown;
   body?: () => string;
   history?: (birth: Record<string, unknown>) => Record<string, unknown>[];
 } = {}) {
@@ -599,12 +605,15 @@ function sweepFixture(amend: (e: Escalation) => Promise<string>, options: {
   };
   const context = { root, config: { root } as Config, owner: "o", repo: "r", ledgerPath: lp, runId: "SWEEP-T8868" };
   const runtime = buildEscalationTriageRuntime(context, {
-    readPolicy: ACT_POLICY, readRows: () => [], seenAt: () => undefined, windowMs: () => 1,
+    readPolicy: options.policy ?? ACT_POLICY, readRows: () => [], seenAt: () => undefined, windowMs: () => 1,
     judge: options.judge, amend,
   });
   const run = () => sweepEscalationTriage(context, options.openPrs ?? [], (step, extra) => { logged.push({ step, extra }); }, {
     rows: options.history?.(birth) ?? [birth], issues, runtime,
-    ...(options.defaultRelabel ? {} : { relabel: (u: string, label: string) => { relabels.push([u, label]); } }),
+    ...(options.defaultRelabel ? {} : { relabel: (u: string, label: string) => {
+      if (options.relabelFailure && label !== NEEDS_HUMAN_LABEL) throw options.relabelFailure;
+      relabels.push([u, label]);
+    } }),
     ...(options.execAsync ? { execAsync: options.execAsync } : {}),
   });
   return { run, url, lp, comments, relabels, logged, issues, runtime };
@@ -687,8 +696,18 @@ test("W1-T15408: a refused undo handoff is retried until it posts, and the actio
   assert.match(String(receipt?.first_comment), /proposes the proof amendment; decline it to undo/, "the receipt keeps the handoff");
   assert.ok(!rows(f.lp).some((r) => r.step === AUTO_RESOLVE_HANDED_OFF_STEP));
 
-  // Next pass, after an operator edit: GitHub accepts the comment, so the owed handoff posts, and the action does not rerun.
+  // Review at a2910c0: GitHub refuses the retried comment too. The comment goes first, so the issue is never relabelled
+  // fleet-notice without its amendment link and undo text: it stays needs-human, and the refusal is recorded.
   includePriorRows = true;
+  const relabelsBefore = f.relabels.length;
+  await f.run();
+  assert.equal(amendments, 1, "a refused retry never reruns the action");
+  assert.equal(f.relabels.length, relabelsBefore, "a refused comment relabels nothing");
+  assert.ok(f.logged.some((l) => l.step === "sweep.escalation_triage.handoff_retry_failed" && l.extra?.issue_url === f.url &&
+    /GitHub comment failed/.test(String(l.extra?.reason))), "the refusal is recorded");
+  assert.deepEqual(pendingAutoResolveHandoffs(rows(f.lp)).map((h) => h.issueUrl), [f.url], "the handoff is still owed");
+
+  // Next pass, after an operator edit: GitHub accepts the comment, so the owed handoff posts, and the action does not rerun.
   failComment = false;
   body = "**Task:** W1-TS\nOperator note: edited after the failed comment";
   const before = f.comments.length;
@@ -706,13 +725,64 @@ test("W1-T15408: a refused undo handoff is retried until it posts, and the actio
   assert.deepEqual(pendingAutoResolveHandoffs(rows(f.lp)), []);
 });
 
-test("W1-T15408: a parsed triage policy carries its mode alone, and anything malformed is shadow", () => {
+test("W1-T15408: a parsed triage policy carries its mode alone, and anything malformed is shadow", async () => {
   assert.deepEqual(parseEscalationTriagePolicy({ escalationTriage: { mode: "act", maxAutoResolvesPerPass: 5 } }), { mode: "act" });
   assert.deepEqual(parseEscalationTriagePolicy({ escalationTriage: { mode: "act" } }), { mode: "act" });
   for (const malformed of [{ mode: "act", maxAutoResolvesPerPass: "five" }, { mode: "act", maxAutoResolvesPerPass: -1 },
     { mode: "act", maxAutoResolvesPerPass: 1.5 }, { mode: "loud" }, "act", null]) {
     assert.deepEqual(parseEscalationTriagePolicy({ escalationTriage: malformed }), { mode: "shadow" }, JSON.stringify(malformed));
   }
+  // Review at a2910c0: an owed handoff under a policy that parses as shadow is not retried. A shadow policy enables no
+  // action, and the handoff's relabel and comment are actions.
+  let includePriorRows = false;
+  let malformed = false;
+  const f = sweepFixture(async () => "https://github.com/o/r/pull/1 proposes the proof amendment; decline it to undo", {
+    get commentFailure() { return includePriorRows ? undefined : new Error("GitHub comment failed"); },
+    policy: () => malformed ? { escalationTriage: { mode: "act", maxAutoResolvesPerPass: "five" } } : ACT_POLICY(),
+    history: (birth) => [birth, ...(includePriorRows ? rows(f.lp) : [])],
+  });
+  await f.run();
+  includePriorRows = true;
+  malformed = true;
+  const comments = f.comments.length;
+  const relabels = f.relabels.length;
+  await f.run();
+  assert.equal(f.comments.length, comments, "no comment under a shadow policy");
+  assert.equal(f.relabels.length, relabels, "no relabel under a shadow policy");
+  assert.deepEqual(pendingAutoResolveHandoffs(rows(f.lp)).map((h) => h.issueUrl), [f.url], "the handoff stays owed for an act policy");
+});
+
+test("W1-T15408: a retried handoff whose relabel GitHub refuses posts its comment once, then relabels", async () => {
+  let includePriorRows = false;
+  let failComment = true;
+  let failRelabel = false;
+  const f = sweepFixture(async () => "https://github.com/o/r/pull/1 proposes the proof amendment; decline it to undo", {
+    get commentFailure() { return failComment ? new Error("GitHub comment failed") : undefined; },
+    get relabelFailure() { return failRelabel ? new Error("GitHub label edit failed") : undefined; },
+    history: (birth) => [birth, ...(includePriorRows ? rows(f.lp) : [])],
+  });
+  await f.run();
+  includePriorRows = true;
+  failComment = false;
+  failRelabel = true;
+  const comments = f.comments.length;
+  await f.run();
+  assert.equal(f.comments.length, comments + 1, "the comment posted");
+  assert.deepEqual(f.relabels.at(-1), [f.url, NEEDS_HUMAN_LABEL], "the refused relabel leaves it needs-human");
+  assert.ok(rows(f.lp).some((r) => r.step === AUTO_RESOLVE_HANDOFF_COMMENTED_STEP && r.issue_url === f.url));
+  assert.equal(pendingAutoResolveHandoffs(rows(f.lp))[0]?.commented, true);
+  failRelabel = false;
+  await f.run();
+  assert.equal(f.comments.length, comments + 1, "the comment is never posted twice");
+  assert.deepEqual(f.relabels.at(-1), [f.url, FLEET_NOTICE_LABEL]);
+  assert.deepEqual(pendingAutoResolveHandoffs(rows(f.lp)), []);
+  assert.ok(DECISION_RELEVANT_LEDGER_STEPS.has(AUTO_RESOLVE_HANDOFF_COMMENTED_STEP));
+  // A gateway that cannot comment leaves the handoff owed and relabels nothing.
+  const owed = { issueUrl: f.url, taskId: "W1-TS", queueLabel: FLEET_NOTICE_LABEL, firstComment: "undo text" };
+  const relabelled: string[] = [];
+  await assert.rejects(retryAutoResolveHandoff(owed, { ledgerPath: f.lp, runId: "r", issues: {} as unknown as AsyncIssueGateway },
+    (u) => { relabelled.push(u); }, "act"), /cannot comment/);
+  assert.deepEqual(relabelled, []);
 });
 
 test("W1-T8868: a failed auto-resolve in the rejudge sweep puts the issue back on needs-human", async () => {
