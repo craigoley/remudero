@@ -2141,6 +2141,8 @@ export async function runReview(host: ReviewCommandHost, args: {
         const recordedProofCommands = proofExecutions()
           .filter((execution) => execution.cwd === args.headCheckoutDir)
           .map(({ command, args: argv, cwd }) => ({ command, args: [...argv], cwd }));
+        // The calibration case reports its total separately; its call rows supply that total.
+        const calibrationSpend = args.calibrationCase ? { spend_role: "restated" } : {};
         // W1-T15413: one semantic sample of this exact input, run again (fresh) by the flip settle below.
         const askReviewer = async (): Promise<WorkerResult> => {
           let reviewer: WorkerResult;
@@ -2203,6 +2205,7 @@ export async function runReview(host: ReviewCommandHost, args: {
             log("review.reviewer.rerun", {
               pr_url: prUrl, first_signal: priorSignal, session_id: reviewer.sessionId, ...retryFields,
               total_cost_usd: retryFields.total_cost_usd,
+              ...calibrationSpend,
               ...(reviewerAssignment ? { selection_assignment_id: reviewerAssignment.id } : {}),
             });
           }
@@ -2249,6 +2252,7 @@ export async function runReview(host: ReviewCommandHost, args: {
           // W1-T6: the advisory reviewer is a BRAIN-PLANE call — same telemetry
           // shape as a worker call, so ledger lines are queryable uniformly.
           ...reviewerFields,
+          ...calibrationSpend,
           ...(reviewerFields.selection_assignment_id ? {}
             : reviewerAssignment ? { selection_assignment_id: reviewerAssignment.id }
             : { assignment_unavailable_reason: "assignment-not-observed" }),
@@ -2308,6 +2312,7 @@ export async function runReview(host: ReviewCommandHost, args: {
                 downgrades: extraSemantic.semantic.filter((vote) => vote === false).length,
                 unable: parseReviewerUnable(extraTranscript, criteria.length).filter((vote) => vote !== undefined).length,
                 ...workerLedgerFields(extra),
+                ...calibrationSpend,
                 ...(reviewerAssignment
                   ? { selection_assignment_id: reviewerAssignment.id }
                   : {}),
