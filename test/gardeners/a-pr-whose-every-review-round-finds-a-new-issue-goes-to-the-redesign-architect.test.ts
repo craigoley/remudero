@@ -137,6 +137,37 @@ describe("a PR whose every review round finds a new issue goes to the redesign A
       ? { ...r, task_id: "W1-T1", pr_url: "https://github.com/o/r/pull/1" } : r));
     assert.equal("newFindingRounds" in foreign.signals, false);
 
+    const manualReview = { step: "review.posted", task_id: TASK, pr_number: PR, head_sha: "manual-head",
+      review_decision_digest: "manual-review", finding_verified_count: 1, finding_unverified_count: 0 };
+    const manualFinding = { ...finding("manual-head", "race-1"), review_decision_digest: "manual-review" };
+    const laterManualReview = [...newEachRound(), manualReview, manualFinding];
+    const after = inputOf(laterManualReview);
+    assert.equal(after.signals.newFindingRounds, 3, "a later hand-pushed review cannot make an earlier key repeat");
+    assert.equal(after.signals.repeatedFindingRounds, undefined);
+    const earlierManualReview = [manualReview, ...newEachRound(), manualFinding];
+    const before = inputOf(earlierManualReview);
+    assert.equal(before.signals.newFindingRounds, 2);
+    assert.equal(before.signals.repeatedFindingRounds, 1, "an earlier hand-pushed review counts even if its receipt arrived late");
+    const pending = inputOf(earlierManualReview.slice(0, -1));
+    assert.equal(pending.signals.newFindingRounds, undefined, "an incomplete review cannot certify novelty");
+    assert.equal(pending.signals.repeatedFindingRounds, undefined);
+
+    const manualLedgerPath = join(gitRepo({ scope: t, kind: "redesign-manual-review" }).dir, "ledger.ndjson");
+    const unrelated = Array.from({ length: 205 }, (_, index) => ({
+      ...finding(`other-head-${index}`, `other-key-${index}`), task_id: "W1-T1", pr_url: "https://github.com/o/r/pull/1",
+    }));
+    const manualRows = [manualReview, ...unrelated, ...earlierManualReview.slice(1)].map((row, index) =>
+      ({ ...row, ts: new Date(NOW - 1000 + index).toISOString(), run_id: "manual-review-fixture" }));
+    writeFileSync(manualLedgerPath, manualRows.map(row => JSON.stringify(row)).join("\n") + "\n");
+    assert.equal(rotateLedger(manualLedgerPath, { ceilingBytes: 10_000, smoothingWindowMs: 0 }).rotated, true);
+    const manualLive = readLedgerLines(manualLedgerPath);
+    assert.ok(!manualLive.some(row => row.step === "review.posted" && row.head_sha === "manual-head"));
+    const readManualHistory = () => readSweepRepairHistory(manualLedgerPath);
+    const manualUnion = await buildFixProgressInputWithHostedProofs(inputFacts(manualLive), undefined, readManualHistory);
+    assert.equal(manualUnion.signals.newFindingRounds, 2);
+    assert.equal(manualUnion.signals.repeatedFindingRounds, 1);
+    assert.ok((await readManualHistory()).rows.some(row => row.step === "review.posted" && row.head_sha === "manual-head"));
+
     const { ledgerPath, live } = rotatedFindings(t);
     assert.equal(inputOf(live).signals.newFindingRounds, 1, "live-only control misreads the first retained finding");
     const readHistory = () => readSweepRepairHistory(ledgerPath);

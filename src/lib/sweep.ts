@@ -21258,10 +21258,15 @@ function readFixRoundArchiveRows(ledgerPath: string): ReadonlyArray<Record<strin
 
 export const FIX_CI_WAIT_HANDOFF_STEP = "fix.ci_wait_handoff";
 const SWEEP_REFRESH_STEPS = ["fix.base_refreshed", BASE_RED_REFRESH_STEP, BASE_FIXED_REFRESH_STEP, REFRESH_CLEARANCE_STEP];
+function projectFixReviewChronology(row: Record<string, unknown>): Record<string, unknown> {
+  if (row.step !== "review.posted") return row;
+  const { step, ts, task_id, head_sha, pr_number, pr_url, review_decision_digest, finding_verified_count, finding_unverified_count } = row;
+  return { step, ts, task_id, head_sha, pr_number, pr_url, review_decision_digest, finding_verified_count, finding_unverified_count };
+}
 const SWEEP_REPAIR_HISTORY_SLICE: EscalationTriageSlice = { holder: "sweep.repair-history",
   steps: [...SWEEP_REFRESH_STEPS, ...FIX_ROUND_ARCHIVE_STEPS, "fix.scope_amendment", PR_TERMINAL_STEP,
     "fix.progress_judged", "fix.progress_reused", "panel.question_answered", FIX_CI_WAIT_HANDOFF_STEP, "fix.live_round_resumed",
-    "review.finding"] };
+    "review.finding", "review.posted"], project: projectFixReviewChronology };
 const sweepRepairHistoryReaders = new Map<string, EscalationTriageHistoryReader>();
 
 /** W1-T12954: the repair rows across rotations and the live file, as a strict union read gives them (`ok` false
@@ -21892,8 +21897,8 @@ export async function buildFixProgressInputWithHostedProofs(
       // The archive can deduplicate legacy round receipts. Use it for lineage only and keep the
       // live snapshot's original counts, ordering and proof evidence for every other signal.
       const lineageRows = (rows: readonly Record<string, unknown>[]) => rows.filter(row =>
-        (row.step === "review.finding" || row.step === "fix.dispatch" || row.step === "fix.retrigger" || row.step === "fix.done") &&
-        (facts.taskId !== undefined ? row.task_id === facts.taskId : rowPrNumber(row) === facts.prNumber));
+        (row.step === "review.finding" || row.step === "review.posted" || row.step === "fix.dispatch" || row.step === "fix.retrigger" || row.step === "fix.done") &&
+        (facts.taskId !== undefined ? row.task_id === facts.taskId : rowPrNumber(row) === facts.prNumber)).map(projectFixReviewChronology);
       const { newFindingRounds, repeatedFindingRounds } = buildFixProgressInput({
         ...facts, ledger: mergePriorRoundHistory(lineageRows(history.rows), lineageRows(facts.ledger)),
       }).signals;
