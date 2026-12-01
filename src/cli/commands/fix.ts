@@ -53,7 +53,7 @@ import { loadPlan, loadPlanAtRefAsync, visibleCriteria, type AcceptanceCriterion
 import { loadMounts, mountsPath, type Mount } from "../../lib/mounts.js";
 import { codexCapabilityBelow, codexCapabilityForRequestedModel } from "../../lib/worker-provider.js";
 import { fixArmEvidence, fixRoutingWeights, readFixRoutingRows, type FixLearnedArms } from "../../lib/fix-routing-learner.js";
-import { currentStallDepth, economicsRedSet, fixRoundEconomics, roundEconomicsFields } from "../../lib/fix-round-economics.js";
+import { currentStallDepth, economicsRedSet, fixRoundEconomics, roundEconomicsFields, rowsOfPr } from "../../lib/fix-round-economics.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FIX_TASK_TYPE, SKILL_WITHHOLDING_SHARE, skillWithheldUnderRetirement, stagedSkillRetirements } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
@@ -3657,7 +3657,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const dispatchRed = currentMergeConflict !== undefined ? currentRed : noReviewYet
           ? dropDerivativeAggregateCiFailure(currentCiFailures ?? []).map(f => f.name)
           : visibleCriteria(criteriaForDispatch()).filter(c => !c.met).map(c => `review:${c.claim}`);
-        const { rounds } = buildShadowFixProgressInput({ taskId: opts.taskId, prNumber, headSha, currentRed: dispatchRed, ledger }, economicsRedSet);
+        const { rounds } = buildShadowFixProgressInput({ taskId: opts.taskId, prNumber, headSha, currentRed: dispatchRed, ledger: rowsOfPr(ledger, opts.prUrl) }, economicsRedSet);
         const economics = fixRoundEconomics(persisted, { completedRounds: rounds.filter(r => r.completed).length,
           stallDepth: currentStallDepth(rounds, dispatchRed) });
         if (economics) deps.log("fix.round_economics", { pr_number: prNumber, head_sha: headSha, site,

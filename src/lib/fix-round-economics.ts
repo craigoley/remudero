@@ -104,13 +104,62 @@ export function currentStallDepth(rounds: readonly { redBefore: readonly string[
 
 interface PrRoundHistory { reds: (string[] | undefined)[]; ids: Set<string>; state?: "merged" | "closed" }
 
+/** The repository-qualified PR a row names (`owner/repo#n`, lowercase), from its PR URL or its `repo` and number. */
+function urlPrKey(row: Row): string | undefined {
+  const url = prUrlKey(row.repair_pr_url) ?? prUrlKey(row.pr_url);
+  if (url !== undefined) return url.toLowerCase();
+  const repo = text(row.repo);
+  const pr = rowPrNumber(row);
+  return repo?.includes("/") && pr !== undefined ? `${repo.toLowerCase()}#${pr}` : undefined;
+}
+
+/**
+ * `rmd fix --repo` and `rmd sweep --repo` share one ledger across repositories, so a PR number alone names more than
+ * one PR. A row is keyed by its repository-qualified PR; a row naming only a number takes the one qualified PR the
+ * window holds with that number, stays a bare `#n` when none does, and reads `?#n` when several do, so it never joins
+ * another repository's PR.
+ */
+export function economicsPrKeys(rows: readonly Row[]): (row: Row) => string | undefined {
+  const byNumber = new Map<number, Set<string>>();
+  for (const row of rows) {
+    const key = urlPrKey(row);
+    const pr = rowPrNumber(row);
+    if (key === undefined || pr === undefined) continue;
+    (byNumber.get(pr) ?? byNumber.set(pr, new Set()).get(pr)!).add(key);
+  }
+  return (row) => {
+    const key = urlPrKey(row);
+    if (key !== undefined) return key;
+    const pr = rowPrNumber(row);
+    if (pr === undefined) return undefined;
+    const keys = byNumber.get(pr);
+    // `?#n`: several repositories' PRs carry this number, and the row cannot say which it belongs to.
+    return keys === undefined ? `#${pr}` : keys.size === 1 ? keys.values().next().value : `?#${pr}`;
+  };
+}
+
+/**
+ * The rows that can belong to the PR at `prUrl`: a row whose qualified PR is another one is dropped, so a task key
+ * shared across repositories (taskless `PR-<n>` keys, `unfiled`) never lends this PR another repository's rounds.
+ */
+export function rowsOfPr(rows: readonly Row[], prUrl: string): Row[] {
+  const target = prUrlKey(prUrl)?.toLowerCase();
+  if (target === undefined) return [...rows];
+  const prKey = economicsPrKeys(rows);
+  return rows.filter(row => {
+    const key = prKey(row);
+    return key === undefined || key === target || key.startsWith("#");
+  });
+}
+
 /** Each PR's fix rounds in dispatch order, and the terminal state of its latest open period. */
-function prRounds(rows: readonly Row[]): Map<number, PrRoundHistory> {
-  const prs = new Map<number, PrRoundHistory>();
-  const completions = new Map<string, Map<number, boolean>>();
+function prRounds(rows: readonly Row[]): Map<string, PrRoundHistory> {
+  const prKey = economicsPrKeys(rows);
+  const prs = new Map<string, PrRoundHistory>();
+  const completions = new Map<string, Map<string, boolean>>();
   for (const row of rows) {
     if (row.step !== "fix.done") continue;
-    const pr = rowPrNumber(row);
+    const pr = prKey(row);
     const id = text(row.round_id);
     if (pr === undefined || id === undefined) continue;
     const prsForRound = completions.get(id) ?? completions.set(id, new Map()).get(id)!;
@@ -122,7 +171,7 @@ function prRounds(rows: readonly Row[]): Map<number, PrRoundHistory> {
     const id = text(row.round_id) ?? `legacy:${index}`;
     // Run-task can name the PR only on completion. An ambiguous round ID is insufficient to infer it.
     const done = retrigger || dispatch ? completions.get(id) : undefined;
-    const pr = rowPrNumber(row) ?? (done?.size === 1 ? done.keys().next().value : undefined);
+    const pr = prKey(row) ?? (done?.size === 1 ? done.keys().next().value : undefined);
     if (pr === undefined) continue;
     const entry = prs.get(pr) ?? prs.set(pr, { reds: [], ids: new Set() }).get(pr)!;
     // A proof-amendment dispatch row is an idempotency identity, not a worker round (W1-T5032).

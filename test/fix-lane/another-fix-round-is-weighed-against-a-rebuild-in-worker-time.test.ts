@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import type { Config } from "#src/lib/config.js";
-import { currentStallDepth, fixRoundEconomics, fixRoundHazard, hazardAt, laneCosts, roundEconomicsFields, roundsPerMergedPr, stallDepths } from "#src/lib/fix-round-economics.js";
+import { currentStallDepth, fixRoundEconomics, fixRoundHazard, hazardAt, laneCosts, roundEconomicsFields, rowsOfPr, roundsPerMergedPr, stallDepths } from "#src/lib/fix-round-economics.js";
 import { withTempDir } from "#src/lib/tmp.js";
 import { runFixRung } from "#test/helpers/run-task-test.js";
+import { buildFixProgressInput } from "#src/lib/fix-progress-judge.js";
 
 // W1-T15388 (stuck-PR plan WP7c): another fix round is weighed, in worker time, against rebuilding the task.
 // OBSERVED 2026-11-30 (host replay of v1, keyed on the round index): 60 PRs decided restructure, 52 of which merged
@@ -23,6 +24,12 @@ function pr(pr: number, reds: string[], state: "merged" | "closed" | "open", ms 
   return rows;
 }
 const same = (k: number, check = "test") => Array.from({ length: k }, () => check);
+/** {@link pr}, but every row names its PR the way the fix lane and the sweep write it: the full repair or PR URL. */
+function repoPr(repo: string, number: number, reds: string[], state: "merged" | "closed" | "open"): Record<string, unknown>[] {
+  const url = `https://github.com/${repo}/pull/${number}`;
+  return pr(number, reds, state).map(({ pr_number: _, round_id, ...row }) => row.step === "pr.terminal"
+    ? { ...row, pr_url: url } : { ...row, round_id: `${repo}:${String(round_id)}`, repair_pr_url: url, task_id: `PR-${number}` });
+}
 /** `runs` build runs of `ms` each, `merged` of which merged, plus one `ms`-long review. */
 function builds(runs: number, merged: number, ms = 40 * MIN, reviewMs = 10 * MIN) {
   return [
@@ -56,6 +63,16 @@ test("W1-T15388 criterion 1: the hazard table is keyed on stall depth, counts a 
   assert.deepEqual(fixRoundHazard([...closed, reopened, { step: "pr.terminal", pr_number: 6, state: "closed" }]), [
     { stall: 0, merged: 0, failed: 1 }, { stall: 1, merged: 0, failed: 1 },
   ]);
+  // A ledger shared across repositories: PR #17 in acme/alpha merged after one round, PR #17 in acme/beta is open.
+  const twoRepos = [...repoPr("acme/alpha", 17, ["a"], "merged"), ...repoPr("acme/beta", 17, ["a"], "open")];
+  assert.deepEqual(fixRoundHazard(twoRepos), [{ stall: 0, merged: 1, failed: 0 }], "another repository's open PR #17 is censored, not credited");
+  assert.deepEqual(fixRoundHazard([...repoPr("acme/beta", 17, ["a"], "open"), ...repoPr("acme/alpha", 17, ["a"], "merged")]),
+    [{ stall: 0, merged: 1, failed: 0 }], "the merged PR's own last round counts as merged whichever repository's rows come first");
+  const bareTerminal = { step: "pr.terminal", pr_number: 17, state: "merged" };
+  assert.deepEqual(fixRoundHazard([...repoPr("acme/beta", 17, ["a"], "open"), bareTerminal]), [{ stall: 0, merged: 1, failed: 0 }],
+    "a number-only row joins the one qualified PR the window holds with that number");
+  assert.deepEqual(fixRoundHazard([...twoRepos.filter(r => r.step !== "pr.terminal"), bareTerminal]), [],
+    "a number-only row two repositories could own joins neither");
 });
 
 test("W1-T15388 criterion 2: a stall depth's hazard shrinks its own cell toward the lane hazard, and a depth past the deepest observed reads the deepest cell", () => {
@@ -69,6 +86,13 @@ test("W1-T15388 criterion 2: a stall depth's hazard shrinks its own cell toward 
   assert.equal(currentStallDepth(rounds, ["b", "a"]), 2);
   assert.equal(currentStallDepth(rounds, ["c"]), 0);
   assert.equal(currentStallDepth([...rounds, { redBefore: ["a", "b"], completed: false }], ["a", "b"]), 0, "an incomplete newest round breaks the run");
+  // Taskless PRs share the `PR-17` key across repositories; the shadow call reads only this PR's repository's rows.
+  const ledger = [...repoPr("acme/alpha", 17, ["a"], "open"), ...repoPr("acme/beta", 17, ["a"], "open")];
+  const depthOf = (rows: Record<string, unknown>[]) =>
+    currentStallDepth(buildFixProgressInput({ taskId: "PR-17", prNumber: 17, headSha: "h", currentRed: ["a"], ledger: rows }).rounds, ["a"]);
+  assert.equal(depthOf(ledger), 2, "the unfiltered ledger lends PR #17 another repository's round");
+  assert.equal(depthOf(rowsOfPr(ledger, "https://github.com/acme/beta/pull/17")), 1);
+  assert.equal(depthOf(rowsOfPr(pr(17, ["a", "a"], "open").map(row => ({ ...row, task_id: "PR-17" })), "https://github.com/acme/beta/pull/17")), 2, "a single-repository ledger with number-only rows is kept");
 });
 
 test("W1-T15388 criterion 3: worker time is the cost unit — medians of fix.done, review.reviewer and build verdict durations, the build merge share, and fix rounds per merged PR", () => {
@@ -93,6 +117,8 @@ test("W1-T15388 criterion 3: worker time is the cost unit — medians of fix.don
   const merged0 = { ts: ts(), step: "pr.terminal", pr_number: 9, state: "merged" };
   assert.equal(roundsPerMergedPr([...pr(1, same(3), "merged"), ...pr(2, same(4), "closed"), merged0]), 1.5, "a merged PR with no round counts 0");
   assert.equal(roundsPerMergedPr(pr(2, same(4), "closed")), undefined);
+  assert.equal(roundsPerMergedPr([...repoPr("acme/alpha", 17, ["a"], "merged"), ...repoPr("acme/beta", 17, ["a"], "open")]), 1,
+    "another repository's open PR with the same number lends the merged PR no round");
   const [dispatch, done, merged] = pr(1, ["a"], "merged");
   const retrigger = { step: "fix.retrigger", round_id: "retry" };
   const retriggerDone = { ...retrigger, step: "fix.done", repair_pr_url: "https://github.com/acme/remudero/pull/1", worker_duration_ms: MIN };
