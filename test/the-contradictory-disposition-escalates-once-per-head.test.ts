@@ -101,7 +101,12 @@ test("a legacy escalation seeds contradictory backoff without escalating again",
   assert.ok(dispositions(f.ledgerPath).length < 10);
   appendLedger(f.ledgerPath, { run_id: "noise", task_id: "noise", step: "noise", text: "x".repeat(10_000) });
   assert.equal(rotateLedger(f.ledgerPath, { ceilingBytes: 5_000, smoothingWindowMs: 0 }).rotated, true);
-  assert.equal(dispositions(f.ledgerPath).length, 1, "rotation retains the legacy acted row");
+  const retained = dispositions(f.ledgerPath);
+  assert.equal(retained.length, 2, "rotation retains the acted marker and the newer backoff checkpoint");
+  assert.equal(retained.filter((row) => row.acted === true).length, 1,
+    "the legacy escalation remains the only acted row");
+  assert.ok(retained.some((row) => row.acted !== true && typeof row.contradictory_pass_count === "number"),
+    "the newer unacted row carries the backoff checkpoint");
   f.review("decision-b");
   assert.equal((await f.pass(NOW + 40 * 90_000)).actions[0].acted, true);
   assert.equal(f.escalations.length, 1);
