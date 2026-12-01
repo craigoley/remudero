@@ -16,6 +16,7 @@ import {
   REVIEW_REASONS_MIRRORED_STEP, reviewReasonsPath, type MirrorApi, type ReviewReasonsMirrorPorts,
 } from "#src/lib/review-reasons-mirror.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 type Row = Record<string, unknown>;
 
@@ -274,6 +275,7 @@ test("W1-T15465 criterion 3: invariant:mirror-changes-nothing — no status, com
         let ticks = 0;
         const lines: Array<{ step: string; extra?: Record<string, unknown> }> = [];
         const summary = await runDaemon(loadPlan(planFile), {
+          ...hostIndependentDaemonDeps(),
           refreshMerged: () => () => false,
           runOne: async (id: string) => ({ taskId: id, runId: `${id}-run`, merged: true, costUsd: 0, verdict: "merged" as const }),
           sweepOrphans: async () => { ticks++; return { killed: [], leftAlone: [] }; },

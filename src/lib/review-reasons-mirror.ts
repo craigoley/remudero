@@ -178,6 +178,7 @@ export async function mirrorReviewReasons(ports: ReviewReasonsMirrorPorts): Prom
   try {
     rows = ports.readRows();
   } catch (e) {
+    // deliberate: an unread history is a failed pass, recorded as one mirror_failed row naming why; nothing is pushed.
     return failure(ports, [], [], `the ledger could not be read in full: ${errorText(e)}`);
   }
   const pending = pendingReviews(rows);
@@ -231,6 +232,7 @@ export async function mirrorReviewReasons(ports: ReviewReasonsMirrorPorts): Prom
     }
     return { state: "mirrored", reviews: pending.length, files: heads.size, commit: commit.sha };
   } catch (e) {
+    // deliberate: any GitHub failure is one mirror_failed row naming the error; every review stays pending for the next pass.
     return failure(ports, rows, pending, errorText(e));
   }
 }
