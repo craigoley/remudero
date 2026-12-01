@@ -214,7 +214,7 @@ import { DISPATCH_PICK_SCORED_STEP, isDispatchPickWait, queueDispatchRunStarts }
 import { reportRetirableWorktrees, type WorktreeRetireOptions } from "./worktree-retire.js";
 import { createGateObservationState, observeGate } from "./gate-observations.js";
 import { getHeapStatistics } from "node:v8";
-import { defaultLaneGovernorPorts, DISPATCH_LANE_CPU_CLASS, initialLaneCpuLearner, LANE_TARGET_STEP, laneTarget, laneTargetPayload, publishLaneCpuBound, publishLaneCpuClasses, readLaneCpu, relabelLaneCpu, REVIEW_LANE_CPU_CLASS, type LaneGovernorPorts, type LaneMemoryReading, type LaneTarget, type RunningLane } from "./lane-governor.js";
+import { defaultLaneGovernorPorts, DISPATCH_LANE_CPU_CLASS, initialLaneCpuLearner, LANE_TARGET_STEP, laneTarget, laneCpuHistoryChanged, laneCpuPayload, laneTargetPayload, publishLaneCpuBound, publishLaneCpuClasses, readLaneCpu, relabelLaneCpu, REVIEW_LANE_CPU_CLASS, type LaneGovernorPorts, type LaneCpuLearnerSource, type LaneMemoryReading, type LaneTarget, type RunningLane } from "./lane-governor.js";
 import type { LaneGovernorMode } from "./policy.js";
 import {
   createDaemonMemoryGovernor, createHeapShadow, heapSamplePath, installedHeapShadow, installHeapShadow, quantileOf, reclaimBeforeMemoryRestart, reclaimLedgerFields, type DaemonMemoryGovernor, type HeapShadowOptions,
@@ -5878,7 +5878,17 @@ export async function runDaemon(
   // EVERY lane start or end samples first, so the interval it closes is credited to the lanes from before it (never the
   // set after a refill removed a finished build, nor a build interval a review ran inside), and the next interval opens
   // with the new set. Builds transition below; reviews through the sweep registry's hook, installed for this run.
+  // W1-T15426: a restart keeps what the last run learned; the open interval never carries over.
+  let laneCpuLearnerSource: LaneCpuLearnerSource = "fresh";
   let laneCpuLearner = initialLaneCpuLearner();
+  if (laneGovernorPorts?.loadCpuLearner) {
+    try { ({ learner: laneCpuLearner, source: laneCpuLearnerSource } = laneGovernorPorts.loadCpuLearner()); }
+    catch (error) {
+      // A load that throws is a fresh start that says why on every lane target row, never a refused boot.
+      laneCpuLearnerSource = `unreadable: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  }
+  let laneCpuSaveError: string | undefined;
   const laneCpuBuilds = new Set<string>();
   const runningCpuLanes = (starting?: string): RunningLane[] => {
     const builds = new Set(laneCpuBuilds);
@@ -5891,7 +5901,20 @@ export async function runDaemon(
   const sampleLaneCpu = (nowMs: number, closes = false, starting?: string): ReturnType<typeof readLaneCpu> | undefined => {
     if (!laneGovernorPorts) return undefined;
     const reading = readLaneCpu(laneCpuLearner, laneGovernorPorts, nowMs, runningCpuLanes(starting), closes);
+    const learned = laneCpuHistoryChanged(laneCpuLearner, reading.learner);
     laneCpuLearner = reading.learner;
+    if (learned && laneGovernorPorts.saveCpuLearner) {
+      try { laneGovernorPorts.saveCpuLearner(laneCpuLearner); laneCpuSaveError = undefined; }
+      catch (error) {
+        // An unsaved history costs only what the next restart would relearn; the lane target rows say the save failed.
+        const failed = error instanceof Error ? error.message : String(error);
+        // Recorded when it happens, not only buffered for the next target row: a save that fails on a run's LAST lane
+        // close (`--max 1`, ENOSPC) has no later row, and the daemon would exit with the failure unrecorded. Once per
+        // distinct failure, so a full disk names itself once rather than on every lane transition.
+        if (failed !== laneCpuSaveError) log(LANE_TARGET_STEP, { mode: laneGovernorMode, lane_cpu_save_failed: failed });
+        laneCpuSaveError = failed;
+      }
+    }
     publishLaneCpuBound(reading.bound);
     publishLaneCpuClasses(reading.learner);
     return reading;
@@ -5920,7 +5943,13 @@ export async function runDaemon(
         previous: laneTargetReading?.result.next, inFlight, memory, wipBound, cpuCount: laneGovernorPorts.cpuCount(), cpu: cpuReading.cpu, maxLanes: laneCount,
       });
       laneTargetReading = { atMs: nowMs, result };
-      log(LANE_TARGET_STEP, laneTargetPayload(result, { mode: laneGovernorMode, fixed: laneCount, inFlight }));
+      log(LANE_TARGET_STEP, {
+        ...laneTargetPayload(result, { mode: laneGovernorMode, fixed: laneCount, inFlight }),
+        // A governor with no CPU counter and no saved history has no learner to report: its row stays as it was.
+        ...(laneGovernorPorts.cpuUsageUsec !== undefined || laneGovernorPorts.loadCpuLearner !== undefined
+          ? laneCpuPayload(cpuReading.learner, laneGovernorPorts.cpuCount(), laneCpuLearnerSource) : {}),
+        ...(laneCpuSaveError !== undefined ? { lane_cpu_save_failed: laneCpuSaveError } : {}),
+      });
     }
     return laneGovernorMode === "enforce" ? laneTargetReading.result.target : Infinity;
   };
