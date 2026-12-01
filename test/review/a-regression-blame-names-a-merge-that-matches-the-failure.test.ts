@@ -690,6 +690,51 @@ test("W1-T15039 criterion 1 class: a metadata refusal follows the path into plan
   assert.equal((await findOffendingMerge(git, resolver, caller, [reason]))?.sha, caller);
 });
 
+test("W1-T15039 criterion 1 class: metadata refusal follows the replay input to the task record check", async (t) => {
+  const reason = "head-task-metadata-unavailable";
+  const sweep = "src/lib/sweep.ts";
+  const repo = gitRepo({ scope: t });
+  const commandSource = [
+    fixtureImport("headLacksOwnTaskRecord", "sweep.js", "../../lib"),
+    fixtureImport("classifyReviewOutcome", "review-outcome-class.js", "../../lib"),
+    "export function runReview(atHead, atMain, untasked) {",
+    "  const setupDefaults = { required_semantic: true };",
+    "  const ownTaskRecordMissing = headLacksOwnTaskRecord(atHead, atMain);",
+    "  const setupInputs = {",
+    "    ...setupDefaults,",
+    '    "own_task_record_missing": ownTaskRecordMissing,',
+    "    untasked,",
+    "    verdict_lines: [],",
+    "  };",
+    "  const setupDecision = classifyReviewOutcome(setupInputs);",
+    "  if (setupDecision.class === 'refused') {",
+    '    console.error("metadata is unavailable");',
+    `    log("review.semantic_setup_refused", { reason: "${reason}" });`,
+    "  }",
+    "}",
+  ].join("\n");
+  const sweepSource = "export function headLacksOwnTaskRecord(atHead, atMain) { return !atHead.present && atMain.present; }";
+  const healthy = commit(repo, "record replay metadata for the review decision (#273)", {
+    [classifier]: `export function classifyReviewOutcome(input) { if (input.required_semantic && !input.untasked && !input.own_task_record_missing) return { class: "refused", reason: "${reason}" }; }`,
+    [review]: reviewerLibrary(["core"]),
+    [sweep]: sweepSource,
+    [command]: commandSource,
+  });
+  const diagnostic = commit(repo, "change an unread replay field and the console message (#274)", {
+    [command]: commandSource.replace("verdict_lines: []", 'verdict_lines: ["PASS"]').replace("metadata is unavailable", "metadata is missing"),
+  });
+  const producer = commit(repo, "treat a missing task record as present (#275)", {
+    [sweep]: sweepSource.replace("!atHead.present && atMain.present", "false"),
+  });
+  const projection = commit(repo, "drop the own-task record input (#276)", {
+    [command]: commandSource.replace('"own_task_record_missing": ownTaskRecordMissing', '"own_task_record_missing": false'),
+  });
+  const git = async (args: string[]) => repo.git(...args);
+  assert.equal(await findOffendingMerge(git, healthy, diagnostic, [reason]), undefined);
+  assert.equal((await findOffendingMerge(git, healthy, producer, [reason]))?.sha, producer);
+  assert.equal((await findOffendingMerge(git, producer, projection, [reason]))?.sha, projection);
+});
+
 test("W1-T15039 criterion 1 class: a spawn failure follows snapshot creation inside its try block", async (t) => {
   const reason = "required-semantic-spawn_error";
   const repo = gitRepo({ scope: t });

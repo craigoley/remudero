@@ -1960,14 +1960,18 @@ function reviewCommandMetadataEvidence(
   if (refusal === undefined) return;
   const owner = parsed.tree.body.find((node) => node.start <= refusal.node.start && node.end >= refusal.node.end);
   if (owner === undefined) return;
-  const assignments = new Map<string, { node: Node; value: Node }[]>();
-  const record = (name: string, node: Node, value: Node) => {
+  const assignments = new Map<string, { node: Node; value: AnyNode }[]>();
+  const needed = new Set(["taskRisk", "taskBudgetUsd", "headTaskResolved", "resolverDivergence"]);
+  const record = (name: string, node: Node, value: AnyNode) => {
     const writes = assignments.get(name) ?? [];
     writes.push({ node, value });
     assignments.set(name, writes);
   };
   const visit = (node: AnyNode) => {
     if (node.start >= refusal.node.start) return;
+    if (node.type === "IfStatement" && node.end >= refusal.node.end) {
+      for (const name of reviewExpressionNames(parsed.code, node.test)) needed.add(name);
+    }
     if (node.type === "VariableDeclarator" && node.id.type === "Identifier" && node.init != null) {
       record(node.id.name, node, node.init);
     }
@@ -1975,16 +1979,31 @@ function reviewCommandMetadataEvidence(
     for (const child of reviewAstChildren(node)) visit(child);
   };
   visit(owner);
-  // Resolution initializes the risk and budget and decides whether the defaults may fill them.
-  // Trace writes before the counted refusal, through the aliases used by those writes.
-  const needed = new Set(["taskRisk", "taskBudgetUsd", "headTaskResolved", "resolverDivergence"]);
+  // Follow the refusal guard to the classifier input. Its shared replay object
+  // also holds verdict fields that the metadata decision never reads.
+  const metadataFields = new Set(["required_semantic", "plan_only", "untasked", "head_task_resolved",
+    "own_task_record_missing", "risk_present", "budget_present"]);
+  const add = (node: Node, value: Node) => {
+    const span = mappedReviewSpan(parsed.map, node);
+    if (span !== undefined) evidence.spans.push(span);
+    for (const binding of reviewExpressionNames(parsed.code, value)) {
+      needed.add(binding);
+      evidence.inputs.add(binding);
+    }
+  };
   for (const name of needed) {
     for (const { node, value } of assignments.get(name) ?? []) {
-      const span = mappedReviewSpan(parsed.map, node);
-      if (span !== undefined) evidence.spans.push(span);
-      for (const binding of reviewExpressionNames(parsed.code, value)) {
-        needed.add(binding);
-        evidence.inputs.add(binding);
+      const fields = value.type === "ObjectExpression" ? value.properties
+        .filter((property) => property.type === "Property")
+        .filter((property) => metadataFields.has(
+          reviewPropertyKey(property.key, property.computed, { bindings: new Map() }) ?? "")) : [];
+      if (value.type !== "ObjectExpression" || fields.length === 0) {
+        add(node, value);
+        continue;
+      }
+      for (const field of fields) add(field, field.value);
+      for (const property of value.properties) {
+        if (property.type === "SpreadElement") add(property, property.argument);
       }
     }
   }
