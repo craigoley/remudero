@@ -14,7 +14,8 @@
  *
  * `sweep.laneGovernor.mode` (plan/policy.yaml) is `shadow` (shipped) or `enforce`. The daemon ledgers
  * `dispatch.lane_target` once per reading in both; only `enforce` lets it cap NEW admissions (a tick's dispatch set
- * and each lane refill). A running lane is never stopped by a lower target.
+ * and each lane refill). A pressed enforce reading with no lanes running closes admission at zero. A running lane is
+ * never stopped by a lower target.
  */
 import { readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
@@ -197,7 +198,10 @@ export function laneTarget(inputs: LaneTargetInputs): LaneTarget {
   if (inputs.maxLanes !== undefined && Number.isFinite(inputs.maxLanes)) bounds.push([Math.max(1, Math.floor(inputs.maxLanes)), "fixed"]);
   let [target, binding] = bounds[0]!;
   for (const [n, name] of bounds) if (n < target) [target, binding] = [n, name];
-  target = Math.max(1, target);
+  // Enforce mode is identified by the absence of maxLanes (shadow's configured width). At zero
+  // running lanes, a pressed reading must close admission rather than have the generic floor of
+  // one turn the pressure bound into permission to start a build.
+  target = Math.max(pressed && inFlight === 0 && inputs.maxLanes === undefined ? 0 : 1, target);
   const added = Math.max(0, target - inFlight);
   return {
     target,

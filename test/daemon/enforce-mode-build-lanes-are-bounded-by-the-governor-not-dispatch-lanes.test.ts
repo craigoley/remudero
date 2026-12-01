@@ -45,7 +45,7 @@ function deferred<T>() {
 
 const settle = async (): Promise<void> => { for (let i = 0; i < 40; i++) await drainMicrotasks(); };
 
-async function harness(o: { mode: "shadow" | "enforce"; fits: number; cpus?: number; tasks?: number }) {
+async function harness(o: { mode: "shadow" | "enforce"; fits: number; cpus?: number; tasks?: number; dispatchLanes?: number }) {
   const ids = Array.from({ length: o.tasks ?? 8 }, (_, i) => String.fromCharCode(65 + i));
   const dir = mkdtempSync(join(tmpdir(), "rmd-enforce-pool-"));
   const planFile = join(dir, "tasks.yaml");
@@ -90,7 +90,7 @@ async function harness(o: { mode: "shadow" | "enforce"; fits: number; cpus?: num
       checkStop: () => state.stop,
       laneGovernor,
     } as unknown as DaemonDeps,
-    { laneCount: DISPATCH_LANES, pollIntervalMs: POLL_MS },
+    { laneCount: o.dispatchLanes ?? DISPATCH_LANES, pollIntervalMs: POLL_MS },
   );
   const poll = async (): Promise<void> => {
     for (const wake of sleepers.splice(0)) wake();
@@ -120,6 +120,19 @@ test("W1-T15381 criterion 1: enforce starts as many lanes as the governor fits p
     assert.deepEqual(rows.map((r) => [r.target, r.binding]), [[5, "host"]]);
     assert.equal(rows.some((r) => r.binding === "fixed"), false, "no reading names the binding fixed");
     assert.equal("fixed" in rows[0]!, false, "an enforcing row names no fixed lane count it is held to");
+  } finally {
+    await h.end();
+  }
+});
+
+test("W1-T15381 criterion 1: enforce reads the governor when dispatchLanes is one", async () => {
+  // One is a supported shadow width, but it must not short-circuit reading enforce mode.
+  const h = await harness({ mode: "enforce", fits: 5, dispatchLanes: 1 });
+  try {
+    assert.deepEqual(h.started, ["A", "B", "C", "D", "E"], "the governor admits five builds despite the legacy one-lane width");
+    const rows = targetRows(h.steps);
+    assert.deepEqual(rows.map((r) => [r.mode, r.target, r.binding]), [["enforce", 5, "host"]]);
+    assert.equal("fixed" in rows[0]!, false, "the enforce row names no dispatchLanes bound");
   } finally {
     await h.end();
   }
@@ -158,6 +171,13 @@ test("W1-T15381 criterion 2: a pressure shed bites at once after the target outg
   // A prior target already under the lanes in flight sheds from that target.
   const low = laneTarget({ previous: { target: 2, highEvents: 10 }, inFlight: 4, cpuCount: 8, memory: { ...roomy, containerPressed: true } });
   assert.deepEqual([low.target, low.binding], [1, "pressure"]);
+  // A kernel memory.events high increment can be the pressure signal even without PSI. At an
+  // empty pool the first such reading must produce zero admission, not the ordinary floor of one.
+  const emptyPressure = laneTarget({
+    previous: { target: 8, highEvents: 10 }, inFlight: 0, cpuCount: 8,
+    memory: { ...roomy, containerPressed: false, highEvents: 11 },
+  });
+  assert.deepEqual([emptyPressure.target, emptyPressure.binding, emptyPressure.pressed], [0, "pressure", true]);
 });
 
 test("W1-T15381 criterion 3: shadow mode keeps the dispatchLanes width", async () => {

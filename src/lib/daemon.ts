@@ -1195,10 +1195,9 @@ export interface DaemonOpts {
    *  `maxSpawnInfraBackoffMs` uses, for a different signal. Policy data (rule 2). See
    *  {@link reasonAboutApiWindow} for why task identity is the discriminator (W1-T2517). */
   maxApiWindowHoldMs?: number;
-  /** How wide this tick's dispatch batch may be — `SweepPolicy.dispatchLanes` (policy data, rule 2),
-   *  resolved by the real command, never re-derived here. Ships dark: default 1, which is also the
-   *  floor, and at 1 the selection, callbacks and ordering are byte-identical to before this parameter
-   *  existed. W1-T344 owns raising the row that flips it (W1-T343). Forensics: docs/forensics/daemon.md. */
+  /** Shadow-mode width for this tick's dispatch batch — `SweepPolicy.dispatchLanes` (policy data, rule 2),
+   *  resolved by the real command, never re-derived here. Enforce mode sizes the build pool from the governor.
+   *  Forensics: docs/forensics/daemon.md. */
   laneCount?: number;
   /** Record dispatch selection timings. Defaults on. */
   selectionTiming?: boolean;
@@ -5859,8 +5858,9 @@ export async function runDaemon(
   const laneCount = Math.max(1, opts.laneCount ?? 1);
   // W1-T9097 (ADR 0007 C): the lane target, re-read at most once per poll interval and ledgered on each reading.
   // Shadow changes nothing; enforce caps NEW admissions only, so a running lane is never stopped by a lower target.
-  const laneGovernorPorts = laneCount < 2 ? undefined
-    : deps.laneGovernor ?? (deps.fleetLane ? defaultLaneGovernorPorts(deps.fleetLane.stateDir) : undefined);
+  // Read the governor even when shadow dispatch is configured at one lane: enforce mode uses the
+  // governor-sized pool, so dispatchLanes must not disable the governor before its mode is known.
+  const laneGovernorPorts = deps.laneGovernor ?? (deps.fleetLane ? defaultLaneGovernorPorts(deps.fleetLane.stateDir) : undefined);
   let laneGovernorMode: LaneGovernorMode = "shadow";
   try { if (laneGovernorPorts) laneGovernorMode = laneGovernorPorts.mode(); }
   catch (error) {

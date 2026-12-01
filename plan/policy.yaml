@@ -1050,8 +1050,8 @@ sweep:
   # tick's dispatch set and each lane refill); a running lane is never stopped by a lower target. ENFORCE SINCE
   # 2026-11-09 (operator ruling, W1-T11884): over 550 shadow readings the target sat below the fixed lane count in 13%
   # and builds ran at 3 or more in 3%, so this costs almost no throughput and sheds work when memory or CPU is short.
-  # Revert by setting this row back to shadow. Until dispatchLanes is retired (design step 4, a later change) it still
-  # sizes the pool, so enforce can only lower it. Read by src/lib/policy.ts (loadLaneGovernorMode), never by
+  # Revert by setting this row back to shadow. In enforce, the pool follows the CPU count and this target;
+  # dispatchLanes remains only the shadow-mode width. Read by src/lib/policy.ts (loadLaneGovernorMode), never by
   # validatePolicy.
   laneGovernor:
     mode:
