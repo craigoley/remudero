@@ -52,7 +52,7 @@ async function review(t: TestContext, samples: Sample[], requireSemanticReview =
       break;
     }
   }
-  assert.ok(report, "a real sampled-key control excludes the independent shadow call");
+  assert.ok(report, "the key is selected by the production shadow sampler");
   const ledgerPath = join(repo.dir, ".git", "ledger.ndjson");
   const shim = ghShim([{ when: "pulls/21047", stdout: JSON.stringify({ number: 21047, state: "open", body: report,
     head: { ref: "fixture", sha: headSha }, html_url: prUrl }) }, { when: "pr diff", stdout: diff },
@@ -91,7 +91,7 @@ async function review(t: TestContext, samples: Sample[], requireSemanticReview =
 const unmet = (verdict: { criteria: { met: boolean }[] }) => verdict.criteria.flatMap((c, i) => c.met ? [] : [i + 1]);
 
 test("W1-T15413 criterion 1: a failing review is sampled again on the same input before it posts", async (t) => {
-  const r = await review(t, [PR21047_FIRST, PR21047_FIRST]);
+  const r = await review(t, [PR21047_FIRST, PR21047_FIRST], true, true);
   assert.equal(r.spawns.length, 2, "a failing first sample is asked once more");
   assert.equal(r.spawns[1]!.prompt, r.spawns[0]!.prompt, "the same input");
   assert.equal(r.spawns[1]!.cwd, r.spawns[0]!.cwd, "the same reviewer snapshot");
@@ -119,7 +119,7 @@ test("W1-T15413 criterion 1: a failing review is sampled again on the same input
 });
 
 test("W1-T15413 criterion 2: a flipped criterion takes a third sample and the majority stands", async (t) => {
-  const cleared = await review(t, [PR21047_FIRST, PR21047_SECOND, sample()]);
+  const cleared = await review(t, [PR21047_FIRST, PR21047_SECOND, sample()], true, true);
   assert.equal(cleared.spawns.length, 3, "a flip takes exactly one more sample");
   assert.equal(cleared.settled[0]!.samples, 3);
   assert.equal(cleared.settled[0]!.flip, true);
@@ -134,11 +134,14 @@ test("W1-T15413 criterion 2: a flipped criterion takes a third sample and the ma
   assert.deepEqual(unmet(held.verdict), [2], "only the criterion a majority failed is unmet");
   assert.match(held.verdict.criteria[1]!.reason, /does not do what the claim says \(2\)/, "the majority sample's reason");
 
-  const wrappedPass = [PR21047_FIRST, `${pass(1)}\nREVIEW_VERDICT 2:\nPASS\n${pass(3)}`, sample()];
+  const wrappedPass = [PR21047_FIRST,
+    `${pass(1)}\nREVIEW_VERDICT 2:\nPASS\nREVIEW_VERDICT 2: UNABLE the SDK also emitted an unable marker\n${pass(3)}`,
+    sample()];
   const wrapped = await review(t, wrappedPass);
   assert.deepEqual((wrapped.settled[0]!.votes as string[][])[1], ["fail", "pass", "pass"]);
   assert.equal(wrapped.verdict.state, "success", "a wrapped majority PASS survives the publication gate");
   assert.equal(wrapped.posted[0]?.state, "success");
+  assert.equal(wrapped.verdict.criteria[1]?.met, true, "a losing UNABLE marker cannot erase the majority PASS");
 
   const advisoryNoMajority = await review(t, [PR21047_FIRST, { subtype: "error_max_turns" }, sample()], false);
   assert.deepEqual(advisoryNoMajority.settled[0]!.settled, ["pass", "none", "pass"]);

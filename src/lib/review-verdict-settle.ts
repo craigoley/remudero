@@ -100,7 +100,10 @@ export function settleSemanticSamples(samples: readonly SemanticSample[]): Settl
     settled.settledVotes.push(majority ?? "none");
     settled.semantic.push(from?.semantic[i]);
     settled.clauses.push(from?.clauses[i]);
-    settled.unable.push(from?.unable[i]);
+    // A transcript may contain both PASS and UNABLE for one criterion. `vote` gives the
+    // semantic verdict precedence; do not let the losing UNABLE marker turn a settled PASS
+    // or FAIL back into an incomplete publication decision.
+    settled.unable.push(majority === "unable" ? from?.unable[i] : undefined);
     settled.lines.push(from?.lines[i] ?? []);
     const criterion = i + 1;
     const passClause = from?.historyEvidence.passClauses.get(criterion);

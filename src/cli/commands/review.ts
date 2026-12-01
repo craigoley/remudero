@@ -2253,9 +2253,10 @@ export async function runReview(host: ReviewCommandHost, args: {
         // a tunable bound. Only the semantic judgment is sampled: the proofs already ran and stand.
         const usable = (result: WorkerResult) => result.subtype === "success" && !result.apiError && !result.isError;
         const first = semanticSample(reviewerFindingText, criteria.length, usable(reviewer));
-        // A passing first semantic sample is final. In particular, a production shadow-selected key must not
-        // dispatch an independent reviewer that acts as an unrecorded second sample after this decision.
-        if (!args.calibrationCase && sampleFails(first)) await runShadowJudge({
+        // The auxiliary shadow judge belongs to shadow-review runs. A live review's semantic
+        // samples are exactly the calls recorded by the settlement row; do not insert an
+        // unrecorded same-prompt reviewer before the second or third semantic sample.
+        if (args.shadow && !args.calibrationCase) await runShadowJudge({
           surface: "review", key: `${prUrl}:${headSha}:${decisionDigest}`,
           primaryMount: args.reviewerMount!, primaryDecision: candidateSemantic,
           primaryServedModel: reviewer.servedModel ?? reviewer.routedModel ?? null,
