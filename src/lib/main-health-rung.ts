@@ -1996,11 +1996,11 @@ export function buildMainHealthRung(
   /** One step of an existing repair. True while the lane still owns this red; false when it was refused. */
   const advanceRepair = async (lane: MainRepairLane, record: MainRepairRecord, ctx: RepairContext): Promise<boolean> => {
     const { sha, branch, atMs } = ctx;
-    if (record.revertWithheld) {
-      withheldNote = `the repair lane withheld its revert of \`${record.offendingSha}\`: ${record.revertWithheld}`;
+    const revertReason = record.revertWithheld ?? record.revertRefused;
+    if (revertReason) {
+      withheldNote = `the repair lane withheld its revert of \`${record.offendingSha}\`: ${revertReason}`;
       return false;
     }
-    if (record.revertRefused) return false;
     if (record.revertPrUrl) return (await readRepairPr(record.revertPrUrl))?.state !== "closed";
     if (fixInFlight.has(record.offendingSha)) return true;
     if (record.inherited && !record.fixDispatched) {
@@ -2102,6 +2102,7 @@ export function buildMainHealthRung(
       return true;
     }
     repairRow("main.repair.revert_refused", { ...at, reason: outcome.refused, conflict_paths: outcome.conflictPaths ?? [] });
+    withheldNote = `the repair lane withheld its revert of \`${record.offendingSha}\`: ${outcome.refused}`;
     return false;
   };
   let restProbes: MainRepairProbes | undefined;

@@ -5937,7 +5937,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           if (live?.state !== "open" || live.head?.sha !== pr.headSha)
             return "CI handoff head is no longer current";
           if (live.mergeable === false) return "CI handoff head is now conflicted";
-          if (birthWorktreeSnapshot.headSha !== resumeCi.handoff.headSha)
+          let checkoutHead: string;
+          try {
+            checkoutHead = (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "--verify", "HEAD"])).trim();
+          } catch {
+            // Leave the handoff pending when Git cannot establish the claimed checkout's identity.
+            return "CI handoff checkout HEAD could not be read";
+          }
+          if (checkoutHead !== resumeCi.handoff.headSha)
             return "CI handoff checkout does not contain the handed-off head";
           const [rollup, protection] = await Promise.all([
             readCiGateRollup(pr, args => readJsonImpl(args, { fresh: true })),
