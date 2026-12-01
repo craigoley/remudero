@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import {
   defaultLaneGovernorPorts, DISPATCH_LANE_CPU_CLASS, fitLaneCpu, initialLaneCpuLearner, LANE_CPU_LEARNER_FILE,
   laneCpuPayload, laneTarget, learnLaneCpu, readLaneCpu, loadLaneCpuLearner, publishLaneCpuBound, relabelLaneCpu, REVIEW_LANE_CPU_CLASS,
@@ -84,7 +85,7 @@ test("W1-T15426 criterion 3: the fit is record-only — the lane target reads th
 });
 
 test("W1-T15426 criterion 1: the saved history loads back without the open interval, and a bad file starts fresh", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "w1-t15426-store-"));
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15426-store-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   assert.deepEqual(loadLaneCpuLearner(dir), { learner: initialLaneCpuLearner(), source: "fresh" });
   const state = { ...busyHistory(), idle: [1, 1.2] };
@@ -136,7 +137,7 @@ async function daemonRun(ports: LaneGovernorPorts, dir: string) {
 }
 
 test("W1-T15426 criterion 1: in runDaemon a restart reads the saved history, its first lane target row binds on it, and learning saves", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "w1-t15426-daemon-"));
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15426-daemon-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   let usageUsec = 0;
   const saved: LaneCpuLearnerState[] = [];

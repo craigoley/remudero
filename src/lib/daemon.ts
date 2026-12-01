@@ -5934,7 +5934,9 @@ export async function runDaemon(
       laneTargetReading = { atMs: nowMs, result };
       log(LANE_TARGET_STEP, {
         ...laneTargetPayload(result, { mode: laneGovernorMode, fixed: laneCount, inFlight }),
-        ...laneCpuPayload(cpuReading.learner, laneGovernorPorts.cpuCount(), laneCpuLearnerSource),
+        // A governor with no CPU counter and no saved history has no learner to report: its row stays as it was.
+        ...(laneGovernorPorts.cpuUsageUsec !== undefined || laneGovernorPorts.loadCpuLearner !== undefined
+          ? laneCpuPayload(cpuReading.learner, laneGovernorPorts.cpuCount(), laneCpuLearnerSource) : {}),
         ...(laneCpuSaveError !== undefined ? { lane_cpu_save_failed: laneCpuSaveError } : {}),
       });
     }
