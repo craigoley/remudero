@@ -1,9 +1,9 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, relative, resolve, sep, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { execFileLoopBounded } from "./loop-bounded-child.js";
+import { boundChildByLoopTime, execFileLoopBounded } from "./loop-bounded-child.js";
 import { performance } from "node:perf_hooks";
 import { execFileRouted, spawnRoute } from "./spawn-helper.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
@@ -437,6 +437,8 @@ export interface HostWorktreeGitOptions {
   timeout?: number;
   /** The signal `timeout` kills with (node's default is SIGTERM). */
   killSignal?: NodeJS.Signals;
+  /** For async calls without stdin, stop Git and its subprocesses together at the deadline. */
+  processGroup?: boolean;
   signal?: AbortSignal;
   /** `latin1` maps each stdout byte to one char, so `Buffer.from(out, "latin1")` is the bytes exactly: a blob read
    *  must reach its reader as a checkout writes it, and a UTF-8 decode rewrites an invalid sequence. Default utf8. */
@@ -516,9 +518,67 @@ function directGit(pin: PinnedWorktreeGit, args: readonly string[], spawn: Omit<
   return childOutcomeWins(command, fed);
 }
 
+/** Keep the deadline armed until the pipes close. A Git helper can outlive its parent and hold both pipes open. */
+function groupedGit(pin: PinnedWorktreeGit, args: readonly string[], opts: HostWorktreeGitOptions,
+  overrides: ReadonlyArray<readonly [string, string]>): Promise<{ stdout: string }> {
+  const gitArgs = argv(pin, args);
+  const cmd = ["git", ...gitArgs].join(" ");
+  const detached = process.platform !== "win32";
+  const env = hostWorktreeGitEnv(pin, opts.env, process.env, overrides);
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", gitArgs, { env, detached, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    let error: Error | undefined;
+    const kill = (signal: NodeJS.Signals | number = "SIGTERM"): boolean => {
+      if (child.pid === undefined) return false;
+      try {
+        return detached ? process.kill(-child.pid, signal) : child.kill(signal);
+      } catch (cause) {
+        // A late kill can race a child already closing its pipes. Keep the error that triggered teardown.
+        if (!error && (cause as NodeJS.ErrnoException).code !== "ESRCH") reject(cause);
+        return false;
+      }
+    };
+    const timeout = opts.timeout ?? 0;
+    const bound = timeout > 0 ? boundChildByLoopTime({ kill }, timeout, { killSignal: opts.killSignal }) : undefined;
+    const abort = () => { kill("SIGKILL"); };
+    opts.signal?.addEventListener("abort", abort, { once: true });
+    const maxBuffer = opts.maxBuffer ?? 1024 * 1024;
+    const collect = (stream: "stdout" | "stderr"): Buffer[] => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      child[stream].on("data", (chunk: Buffer) => {
+        const remaining = maxBuffer - size;
+        if (remaining > 0) chunks.push(chunk.subarray(0, remaining));
+        size += chunk.length;
+        if (!error && size > maxBuffer) {
+          error = Object.assign(new RangeError(`${stream} maxBuffer length exceeded`), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
+          kill("SIGKILL");
+        }
+      });
+      return chunks;
+    };
+    const stdoutChunks = collect("stdout");
+    const stderrChunks = collect("stderr");
+    child.once("error", (cause) => { error = cause; });
+    child.once("close", (code, signal) => {
+      bound?.cancel();
+      opts.signal?.removeEventListener("abort", abort);
+      const stdout = Buffer.concat(stdoutChunks).toString(opts.encoding ?? "utf8");
+      const stderr = Buffer.concat(stderrChunks).toString(opts.encoding ?? "utf8");
+      if (opts.signal?.aborted) reject(opts.signal.reason);
+      else if (bound?.timedOut) reject(bound.timeoutError(cmd, { exitCode: code, ...(signal && { signal }), stdout, stderr }));
+      else if (error || code !== 0) {
+        reject(Object.assign(error ?? new Error(`Command failed: ${cmd}\n${stderr}`),
+          { code: (error as NodeJS.ErrnoException | undefined)?.code ?? code, signal, killed: signal !== null, cmd, stdout, stderr }));
+      } else resolve({ stdout });
+    });
+  });
+}
+
 /** {@link hostWorktreeGit} off the event loop. `inherit-stdout` writes stdout through on completion. */
 export async function hostWorktreeGitAsync(worktreePath: string, args: readonly string[], opts: HostWorktreeGitOptions = {}): Promise<string> {
   opts.signal?.throwIfAborted();
+  if (opts.processGroup && opts.input !== undefined) throw new Error("a processGroup call takes no input");
   const pin = pinWorktreeGit(worktreePath, opts.log);
   const overrides = await vetPinnedConfigAsync(pin, opts.log ?? stderrLog, opts.configReadTimeoutMs);
   opts.signal?.throwIfAborted();
@@ -527,7 +587,8 @@ export async function hostWorktreeGitAsync(worktreePath: string, args: readonly 
   const run = async (): Promise<string> => {
     // W1-T13434: through a healthy helper the git child forks there; a request it took is never sent again.
     const route = spawnRoute(spawn);
-    const { stdout } = opts.signal === undefined && route.helper !== undefined && route.why === undefined
+    const { stdout } = opts.processGroup ? await groupedGit(pin, args, opts, overrides)
+      : opts.signal === undefined && route.helper !== undefined && route.why === undefined
       ? await execFileRouted("git", argv(pin, args), { ...spawn, cwd: pin.worktree, ...(input === undefined ? {} : { input }) })
       : await directGit(pin, args, spawn, input, route);
     if (opts.stdio === "inherit-stdout") {
@@ -543,7 +604,10 @@ export async function hostWorktreeGitAsync(worktreePath: string, args: readonly 
     // The same repair as the sync leaf, off the loop; anything else rethrows.
     const { stdio: _repairStdio, ...repair } = spawnOptions(pin, {}, overrides);
     return retryAfterDanglingRefRepairAsync(async (a, timeout) =>
-      (await execFileRouted("git", argv(pin, a), { ...repair, cwd: pin.worktree, timeout, maxBuffer: DANGLING_REF_MAX_BUFFER })).stdout, args, error, run);
+      (opts.processGroup
+        ? await groupedGit(pin, a, { timeout, killSignal: opts.killSignal, signal: opts.signal, maxBuffer: DANGLING_REF_MAX_BUFFER }, overrides)
+        : await execFileRouted("git", argv(pin, a), { ...repair, cwd: pin.worktree, timeout, maxBuffer: DANGLING_REF_MAX_BUFFER })).stdout,
+      args, error, run);
   }
 }
 

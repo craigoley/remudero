@@ -6,6 +6,7 @@ import { gzipSync } from "node:zlib";
 import { after, test } from "node:test";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { defaultAsyncProofSpawner, defaultProofSpawner, execWhitelistedProof, judgeReview, judgeReviewAsync, memoizeAsyncProofExecutor,
+  memoizeProofExecutor,
   preparePromisedReviewDecision, ProofSandboxUnavailableError, recordedLoad1, setProofSandboxForTests,
   reviewLedgerReasons, sampleHostLoad, type ProofExecutor, type ReviewEvidence, type ReviewVerdict } from "#src/lib/review.js";
 import { reviewUnmetFields } from "#src/cli/commands/review.js";
@@ -483,5 +484,138 @@ test("W1-T11132 criterion 2: full and light sweeps release delivered pending rev
     assert.equal(rows.find(row => row.step === "sweep.review_admitted")?.prior_cause, "inconclusive-load");
     await sweep([view], deps, DEFAULT_SWEEP_POLICY);
     assert.equal(reviews, 1, "the conclusive result replaces the hold even with a stale pending snapshot");
+  }
+});
+
+// ── W1-T15302: a run that only TIMED OUT while load and CPU pressure both rose concluded nothing ───────────────────
+type Reading = { load1?: number; cpuPsiSomeAvg10Pct?: number };
+const T15302_START: Reading = { load1: 21.73, cpuPsiSomeAvg10Pct: 44 };
+const T15302_END: Reading = { load1: 38.49, cpuPsiSomeAvg10Pct: 82 };
+const T15302_PRIOR = 63.18;
+const T15302_SUMMARY = (fail: number, cancelled: number) =>
+  `1..${fail + cancelled}\n# tests ${fail + cancelled}\n# suites 0\n# pass 0\n# fail ${fail}\n# cancelled ${cancelled}\n` +
+  "# skipped 0\n# todo 0\n# duration_ms 60012.5\n";
+const tapResult = (n: number, name: string, failureType: string, error: string) =>
+  `# Subtest: ${name}\nnot ok ${n} - ${name}\n  ---\n  duration_ms: 60000\n  type: 'test'\n` +
+  `  location: '/repo/${PROOF_FILE}:1:1'\n  failureType: '${failureType}'\n  error: '${error}'\n  code: 'ERR_TEST_FAILURE'\n  ...\n`;
+const CANCELLED_TAP = `TAP version 13\n${tapResult(1, "x", "testTimeoutFailure", "test timed out after 60000ms")}${T15302_SUMMARY(0, 1)}`;
+const FAILING_TAP = `TAP version 13\n${tapResult(1, "x", "testCodeFailure", "Expected values to be strictly equal")}${T15302_SUMMARY(1, 0)}`;
+const FAILING_AND_CANCELLED_TAP = `TAP version 13\n${tapResult(1, "x", "testCodeFailure", "Expected values to be strictly equal")}` +
+  `${tapResult(2, "x slow", "testTimeoutFailure", "test timed out after 60000ms")}${T15302_SUMMARY(1, 1)}`;
+
+function startThenEnd(start: Reading, end: Reading): () => Reading {
+  let calls = 0;
+  return () => (calls++ === 0 ? start : end);
+}
+/** The real executor over a spawner that exits 1 with `tap` — the cancellation is read from the run's own output. */
+function tapExecutor(tap: string, opts: { named?: boolean; vitest?: boolean; runs?: { n: number } } = {}): ProofExecutor {
+  return (proof, cwd) => {
+    if (opts.vitest) proof.runner = "vitest";
+    return execWhitelistedProof(proof, cwd, 60_000, () => {
+      if (opts.runs) opts.runs.n++;
+      throw Object.assign(new Error("Command failed: node --test"), { status: 1, signal: null, stdout: tap, stderr: "" });
+    }, { preparedArgs: ["--test", "--test-reporter=tap", ...(opts.named ? ["--test-name-pattern=x"] : []), PROOF_FILE],
+      cacheSettled: true });
+  };
+}
+const T15302_NAMED = [{ claim: "the behaviour holds", proof: "unit test: x" }];
+async function t15302Judge(asynchronous: boolean, list: typeof criteria, exec: ProofExecutor, extra: Partial<ReviewEvidence>):
+  Promise<ReviewVerdict> {
+  const evidence: ReviewEvidence = { diff: DIFF, report: "the behaviour holds", headCheckoutDir: checkout,
+    sampleLoad: startThenEnd(T15302_START, T15302_END), hostedCiFilePassed: new Map([[PROOF_FILE, "passed"]]),
+    priorInconclusiveLoad1: T15302_PRIOR,
+    ...(asynchronous ? { asyncExecProof: async (proof, cwd) => exec(proof, cwd) } : { execProof: exec }), ...extra };
+  return asynchronous ? judgeReviewAsync(list, evidence) : judgeReview(list, evidence);
+}
+function assertTimedOutUnderRisingLoad(verdict: ReviewVerdict): void {
+  for (const criterion of verdict.criteria) {
+    assert.equal(criterion.proof_exec, "inconclusive_load", criterion.reason);
+    assert.equal(criterion.met, false);
+    assert.match(criterion.reason, /timed out while host load rose/);
+    assert.deepEqual(criterion.load, { start: T15302_START, end: T15302_END });
+  }
+  assert.equal(verdict.state, "pending");
+  assert.equal(verdict.floorState, "pending");
+  assert.deepEqual(reviewUnmetFields(verdict), { visibleUnmet: [], unmetClaims: [], reasons: [] });
+}
+
+test("W1-T15302 criterion 1: a cancellation-only run under rising load is inconclusive_load despite a higher prior load", async () => {
+  for (const asynchronous of [false, true]) {
+    for (const named of [false, true]) {
+      const verdict = await t15302Judge(asynchronous, named ? T15302_NAMED : criteria, tapExecutor(CANCELLED_TAP, { named }), {});
+      assertTimedOutUnderRisingLoad(verdict);
+    }
+  }
+});
+
+test("W1-T15302 criterion 2: a shared proof and both memoized replays keep the timed-out run inconclusive_load", async () => {
+  const runs = { n: 0 };
+  const shared = await t15302Judge(false, [...criteria, { ...criteria[0], claim: "another criterion" }],
+    tapExecutor(CANCELLED_TAP, { runs }), {});
+  assert.equal(shared.criteria.length, 2);
+  assertTimedOutUnderRisingLoad(shared);
+  assert.equal(runs.n, 1, "the second criterion reuses the first run");
+
+  const syncRuns = { n: 0 };
+  const memo = memoizeProofExecutor(tapExecutor(CANCELLED_TAP, { runs: syncRuns }), startThenEnd(T15302_START, T15302_END));
+  for (let replay = 0; replay < 2; replay++) {
+    assertTimedOutUnderRisingLoad(await t15302Judge(false, criteria, memo.exec, { sampleLoad: () => ({}) }));
+  }
+  assert.equal(syncRuns.n, 1);
+  assert.equal(memo.reuses(), 1);
+
+  const asyncRuns = { n: 0 };
+  const exec = tapExecutor(CANCELLED_TAP, { runs: asyncRuns });
+  const asyncMemo = memoizeAsyncProofExecutor(async (proof, cwd) => exec(proof, cwd), startThenEnd(T15302_START, T15302_END));
+  for (let replay = 0; replay < 2; replay++) {
+    assertTimedOutUnderRisingLoad(await judgeReviewAsync(criteria, { diff: DIFF, report: "the behaviour holds",
+      headCheckoutDir: checkout, sampleLoad: () => ({}), hostedCiFilePassed: new Map([[PROOF_FILE, "passed"]]),
+      priorInconclusiveLoad1: T15302_PRIOR, asyncExecProof: asyncMemo }));
+  }
+  assert.equal(asyncRuns.n, 1);
+  assert.ok(asyncMemo.reuses() >= 1);
+});
+
+test("W1-T15302 criterion 3: every other graded failure and every thrown timeout is graded as on origin/main", async () => {
+  const hostedPassed = new Map([[PROOF_FILE, "passed" as const]]);
+  const cases: { name: string; tap: string; start: Reading; end: Reading; hosted?: ReviewEvidence["hostedCiFilePassed"];
+    vitest?: boolean }[] = [
+    { name: "failing test alone", tap: FAILING_TAP, start: T15302_START, end: T15302_END },
+    { name: "failing beside cancelled", tap: FAILING_AND_CANCELLED_TAP, start: T15302_START, end: T15302_END },
+    { name: "flat load", tap: CANCELLED_TAP, start: T15302_START, end: T15302_START },
+    { name: "falling load", tap: CANCELLED_TAP, start: T15302_END, end: T15302_START },
+    { name: "only load1 rising", tap: CANCELLED_TAP, start: T15302_START, end: { load1: 38.49, cpuPsiSomeAvg10Pct: 44 } },
+    { name: "only cpu rising", tap: CANCELLED_TAP, start: T15302_START, end: { load1: 21.73, cpuPsiSomeAvg10Pct: 82 } },
+    { name: "end cpu absent", tap: CANCELLED_TAP, start: T15302_START, end: { load1: 38.49 } },
+    { name: "start cpu absent", tap: CANCELLED_TAP, start: { load1: 21.73 }, end: T15302_END },
+    { name: "start load1 absent", tap: CANCELLED_TAP, start: { cpuPsiSomeAvg10Pct: 44 }, end: T15302_END },
+    { name: "end load1 absent", tap: CANCELLED_TAP, start: T15302_START, end: { cpuPsiSomeAvg10Pct: 82 } },
+    { name: "no hosted evidence", tap: CANCELLED_TAP, start: T15302_START, end: T15302_END, hosted: new Map() },
+    { name: "hosted CI failed", tap: CANCELLED_TAP, start: T15302_START, end: T15302_END,
+      hosted: new Map([[PROOF_FILE, "failed" as const]]) },
+    { name: "vitest proof", tap: CANCELLED_TAP, start: T15302_START, end: T15302_END, vitest: true },
+  ];
+  for (const asynchronous of [false, true]) {
+    for (const c of cases) {
+      for (const prior of [T15302_PRIOR, undefined]) {
+        const hosted = c.hosted ?? hostedPassed;
+        const verdict = await t15302Judge(asynchronous, criteria, tapExecutor(c.tap, { vitest: c.vitest }), {
+          sampleLoad: startThenEnd(c.start, c.end), hostedCiFilePassed: hosted, priorInconclusiveLoad1: prior });
+        // origin/main's rule: hosted CI passed the file, and the run did not start below the prior recorded load.
+        const mainGrade = hosted.get(PROOF_FILE) === "passed" && !(prior !== undefined && (c.start.load1 ?? Infinity) < prior)
+          ? "inconclusive_load" : "executed_fail";
+        const label = `${c.name} / prior ${prior} / ${asynchronous ? "async" : "sync"}`;
+        assert.equal(verdict.criteria[0].proof_exec, mainGrade, label);
+        assert.doesNotMatch(verdict.criteria[0].reason, /timed out while host load rose/, label);
+        assert.equal(verdict.state, mainGrade === "executed_fail" ? "failure" : "pending", label);
+      }
+    }
+  }
+  // W1-T13945: a thrown timeout that started at or below the prior attempt's start is exec_error, even as load rose.
+  const timeout = Object.assign(new Error("spawnSync node ETIMEDOUT"), { code: "ETIMEDOUT" });
+  for (const [priorStart, expected] of [[30, "exec_error"], [21.73, "exec_error"], [10, "inconclusive_load"]] as const) {
+    const verdict = await t15302Judge(false, criteria, () => { throw timeout; },
+      { priorInconclusiveStartLoads: new Map([[criteria[0].proof, priorStart]]) });
+    assert.equal(verdict.criteria[0].proof_exec, expected, `prior start ${priorStart}`);
   }
 });
