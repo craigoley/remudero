@@ -14,6 +14,7 @@ import { fixCommandHost } from "#test/helpers/run-task-test.js";
 const taskId = "W1-T10598";
 const branch = `run-${taskId}-1`;
 const importer = "src/importer.ts";
+const importerContent = 'export { ruleSuites } from "#fixture/rule-suites";\n';
 const independentTest = "test/independent.test.ts";
 const missingSource = "src/lib/rule-suites.ts";
 const trackedCompanion = "src/lib/rule-options.ts";
@@ -29,7 +30,8 @@ const instrument = "scripts/comment-load-baseline.json";
 const unrelated = posix.join(generatedDir, "unregistered.json");
 const mount = { model: "sonnet", effort: "medium" as const, maxTurns: 20, contextBudget: 120000 };
 
-async function runRound(t: TestContext, requested: string[], edits: string[], declared = "README.md", mergedScope = false, unreachableRed = false, mainHasManifest = false) {
+async function runRound(t: TestContext, requested: string[], edits: string[], declared = "README.md",
+  { mergedScope = false, unreachableRed = false, mainHasManifest = false, scopeConflict = false } = {}) {
   const repo = gitRepo({ scope: t, kind: "fix-generated-scope" });
   repo.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
   repo.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
@@ -46,6 +48,10 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
     mkdirSync(join(repo.dir, dirname(trackedCompanion)), { recursive: true });
     writeFileSync(join(repo.dir, trackedCompanion), companionBefore);
   }
+  if (scopeConflict) {
+    mkdirSync(join(repo.dir, dirname(importer)), { recursive: true });
+    writeFileSync(join(repo.dir, importer), "export const old = true;\n");
+  }
   repo.git("add", "-A");
   repo.git("commit", "-qm", "seed baseline");
   const mainSha = repo.git("rev-parse", "HEAD");
@@ -53,7 +59,7 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
   if (mergedScope) repo.git("switch", "-qc", branch);
   mkdirSync(join(repo.dir, dirname(declared)), { recursive: true });
   writeFileSync(join(repo.dir, declared), declared === importer
-    ? 'export { ruleSuites } from "#fixture/rule-suites";\n' : "PR change\n");
+    ? importerContent : "PR change\n");
   repo.git("add", "--", declared);
   repo.git("commit", "-qm", "seed PR change");
   const headSha = repo.git("rev-parse", "HEAD");
@@ -78,6 +84,10 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
     if (mainHasManifest) {
       writeFileSync(join(repo.dir, manifest), manifestAfter);
       repo.git("add", "--", manifest);
+    }
+    if (scopeConflict) {
+      writeFileSync(join(repo.dir, importer), "export const fromMain = true;\n");
+      repo.git("add", "--", importer);
     }
     repo.git("commit", "-qm", "merge scope amendment for missing source");
     repo.git("push", "-q", "origin", "main");
@@ -110,7 +120,7 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
     gitPush: () => assert.fail("unexpected amendment push"),
     createPr: () => assert.fail("unexpected amendment PR"),
     recordIdentity: () => assert.fail("unexpected amendment identity"),
-    updateBranch: () => assert.fail("unexpected branch update"),
+    updateBranch: () => scopeConflict ? { ok: false, error: "HTTP 422" } : assert.fail("unexpected branch update"),
   };
   const review: ReviewVerdict & { headSha: string; reviewerOutcome: string } = {
     state: "failure", criteria: [{ claim: "baseline matches source", proof: "unit test: baseline",
@@ -129,6 +139,10 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
     deps: {
       spawn: async () => {
         if (mergedScope) assert.equal(readFileSync(join(repo.dir, missingSource), "utf8"), sourceContent);
+        if (scopeConflict) {
+          assert.equal(repo.git("rev-parse", "MERGE_HEAD"), repo.git("rev-parse", "origin/main"));
+          writeFileSync(join(repo.dir, importer), importerContent + "export const fromMain = true;\n");
+        }
         for (const path of edits) {
           mkdirSync(join(repo.dir, dirname(path)), { recursive: true });
           writeFileSync(join(repo.dir, path), path === missingSource ? sourceContent : '{"repaired":true}\n');
@@ -219,7 +233,7 @@ test("W1-T10598 criterion 1: a missing source path lands after the scope amendme
   assert.deepEqual(refused.pushes, []);
   assert.equal(refused.repo.git("ls-tree", refused.headSha, "--", missingSource), "");
 
-  const { result, repo, headSha, rows, pushes } = await runRound(t, [missingSource], [], importer, true);
+  const { result, repo, headSha, rows, pushes } = await runRound(t, [missingSource], [], importer, { mergedScope: true });
   assert.equal(result.outcome, "fixed", JSON.stringify({result, rows: rows.filter(row => row.step === "fix.scope_amendment" || row.step === "fix.stood_down")}));
   assert.equal(repo.git("ls-tree", headSha, "--", missingSource), "");
   assert.equal(repo.git("ls-tree", "origin/main", "--", missingSource), "");
@@ -235,7 +249,7 @@ test("W1-T10598 criterion 1: a missing source path lands after the scope amendme
 
 test("W1-T10598 criterion 1: a missing source and its tracked companion land under the same merged amendment", async t => {
   const paths = [missingSource, trackedCompanion];
-  const { result, repo, headSha, rows, pushes } = await runRound(t, paths, [], importer, true);
+  const { result, repo, headSha, rows, pushes } = await runRound(t, paths, [], importer, { mergedScope: true });
   assert.equal(result.outcome, "fixed", result.reason);
   assert.equal(repo.git("ls-tree", headSha, "--", missingSource), "");
   assert.equal(repo.git("show", `${headSha}:${trackedCompanion}`), companionBefore.trim());
@@ -249,7 +263,7 @@ test("W1-T10598 criterion 1: a missing source and its tracked companion land und
 
 test("W1-T10598 criterion 1: a missing source and its import-map edit land under the same merged amendment", async t => {
   const paths = [missingSource, manifest];
-  const { result, repo, headSha, rows, pushes } = await runRound(t, paths, [], importer, true);
+  const { result, repo, headSha, rows, pushes } = await runRound(t, paths, [], importer, { mergedScope: true });
   assert.equal(result.outcome, "fixed", result.reason);
   assert.equal(repo.git("ls-tree", headSha, "--", missingSource), "");
   assert.equal(repo.git("show", `${headSha}:${manifest}`), manifestBefore);
@@ -263,7 +277,7 @@ test("W1-T10598 criterion 1: a missing source and its import-map edit land under
 
 test("W1-T10598 criterion 1: a companion already supplied by the scope merge does not hold the restored source", async t => {
   const paths = [missingSource, manifest];
-  const { result, repo, headSha, rows, pushes } = await runRound(t, paths, [], importer, true, false, true);
+  const { result, repo, headSha, rows, pushes } = await runRound(t, paths, [], importer, { mergedScope: true, mainHasManifest: true });
   assert.equal(result.outcome, "fixed", result.reason);
   assert.equal(repo.git("show", `${headSha}:${manifest}`), manifestBefore);
   assert.equal(repo.git("show", `HEAD^:${manifest}`), manifestAfter);
@@ -274,8 +288,22 @@ test("W1-T10598 criterion 1: a companion already supplied by the scope merge doe
   assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], pushes[0]);
 });
 
+test("W1-T10598 criterion 1: a resolved scope merge commits the restored source after NEEDS_SCOPE", async t => {
+  const { result, repo, headSha, rows, pushes } = await runRound(t, [missingSource], [], importer,
+    { mergedScope: true, scopeConflict: true });
+  assert.equal(result.outcome, "fixed", result.reason);
+  assert.equal(repo.git("rev-parse", "HEAD^1"), headSha);
+  assert.equal(repo.git("rev-parse", "HEAD^2"), repo.git("rev-parse", "origin/main"));
+  assert.equal(repo.git("show", `HEAD:${missingSource}`), sourceContent.trim());
+  assert.match(repo.git("show", `HEAD:${importer}`), /fromMain/);
+  assert.equal(rows.find(row => row.outcome === "conflict_repair_resumed")?.recovery_status, "restored");
+  assert.deepEqual(rows.find(row => row.outcome === "merged-scope-admitted")?.paths, [missingSource]);
+  assert.deepEqual(pushes, [repo.git("rev-parse", "HEAD")]);
+  assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], pushes[0]);
+});
+
 test("W1-T10598 criterion 1: an unrelated red still reruns on the same head when the worker saves a generated repair", async t => {
-  const { result, repo, headSha, rows, pushes, requeued } = await runRound(t, [baseline], [baseline], "src/surface.ts", false, true);
+  const { result, repo, headSha, rows, pushes, requeued } = await runRound(t, [baseline], [baseline], "src/surface.ts", { unreachableRed: true });
   assert.equal(result.reason, "flake-confirmed", JSON.stringify(rows.filter(row => row.step.startsWith("fix.scope") || row.step === "fix.stood_down")));
   assert.equal(result.strikes, 0);
   assert.equal(rows.find(row => row.step === "fix.scope_rerouted")?.attribution, "diff-cannot-reach");

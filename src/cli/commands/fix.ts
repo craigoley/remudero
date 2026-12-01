@@ -4731,7 +4731,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       row.task_id === opts.taskId && row.pr_number === prNumber && row.head_sha === priorHeadSha &&
       ["created", "resumed", "branch_update_requested"].includes(String(row.outcome)));
     let scopeMergeStartSha: string | undefined;
-    let mergedScopePaths: readonly string[] = [];
+    let verifiedScopePaths: readonly string[] = [];
     let scopeMergeRecovery: ScopeMergeRecovery | undefined;
     let scopeRecoveryEvidence: string | undefined;
     let conflictRepairMainSha: string | undefined;
@@ -4763,7 +4763,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           throw new Error(`the locally merged task contract does not admit the amendment paths: ${contract.divergence?.reason ?? JSON.stringify(contract.taskDeclaredFiles)}`);
         }
         opts.task = { ...opts.task, files: contract.taskDeclaredFiles, acceptance: contract.criteria };
-        mergedScopePaths = paths;
+        verifiedScopePaths = paths;
         currentContractRevision = taskContractRevision(opts.task);
       } catch (error) {
         let reason = `${String(error)}\n${String((error as { stdout?: unknown }).stdout ?? "")}\n${String((error as { stderr?: unknown }).stderr ?? "")}`;
@@ -4814,6 +4814,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             throw new Error(`the amended task contract on main does not admit the amendment paths: ${contract.divergence?.reason ?? JSON.stringify(declaredFiles)}`);
           }
           opts.task = { ...opts.task, files: declaredFiles, acceptance: contract.criteria };
+          verifiedScopePaths = paths;
           currentContractRevision = taskContractRevision(opts.task);
           admitted = mainSha;
         } catch (proofError) {
@@ -5428,16 +5429,16 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let fixAction = admitUnfiledOwnDiff(admitOwnVerbRows(decideFixOutcomeAction(fixOutcome, { admitTests: admitFixTests, attribution: await attributeRed(fixOutcome) })));
     const protectedScopePath = (path: string) => isWorkflowPath(path) || isUngrantableInstrumentPath(path);
     // Attribution gets first say. Only a scope request that still needs action can use saved edits
-    // the commit path already permits. Each other path needs an exact grant in the locally merged amendment.
+    // the commit path already permits. Each other path needs an exact grant in the verified amendment.
     const admittedSavedScope = fixAction.kind === "scope-needed" && fixHarnessOwnsGit && !fixResult.isError &&
-      !unfiledScope && !proofRepairRound && currentMergeConflict === undefined &&
+      !unfiledScope && !proofRepairRound && (currentMergeConflict === undefined || conflictRepairMainSha !== undefined) &&
       baselineDiffFiles !== undefined && baselineDiffFiles.length > 0 && fixScopeRegime(opts.task.files, baselineDiffFiles) === "files" &&
       fixAction.paths.every(path => !protectedScopePath(path) && (Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path) ||
-        mergedScopePaths.includes(path))) &&
+        verifiedScopePaths.includes(path))) &&
       savedScopePathsAreCommitEligible(opts.worktreePath, fixAction.paths, protectedScopePath, host, scopeMergeRecovery);
     if (admittedSavedScope && fixAction.kind === "scope-needed") {
       deps.log("fix.scope_amendment", {
-        outcome: fixAction.paths.some(path => mergedScopePaths.includes(path)) ? "merged-scope-admitted" : "regenerable-admitted",
+        outcome: fixAction.paths.some(path => verifiedScopePaths.includes(path)) ? "merged-scope-admitted" : "regenerable-admitted",
         paths: fixAction.paths, head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId,
         attribution: fixAction.attribution?.kind, attribution_reason: fixAction.attribution?.reason,
       });
