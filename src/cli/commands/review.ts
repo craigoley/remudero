@@ -2869,6 +2869,13 @@ export async function runReview(host: ReviewCommandHost, args: {
     // zero.
     changeset_fence_unbalanced_at_eof: verdict.changesetFenceUnbalancedAtEof ?? null,
   };
+  // W1-T15384: this head's findings are appended BEFORE its `review.posted` row. The sweep treats a posted verdict as
+  // settled (REVIEW_RUN_SETTLED_STEPS) and the fix-progress judge reads the findings of every head it has settled, so a
+  // verdict whose findings were still to come read a re-raised key as new. Written after the authoritative post and
+  // with its final decision digest; replay returns above before reaching this call. The recorder swallows telemetry
+  // write failures, so the verdict row is never withheld by it.
+  recordReviewFindings(findingCapture, { taskId: task.id, prUrl, headSha, decisionDigest,
+    provenance: { ...evaluatorProvenance, servedModelReason: reviewerServedModelReason }, log });
   log("review.posted", reviewPostedRow);
   if (inputDigest !== undefined) settleReviewOutboxEntry(args.ledgerPath, prUrl, inputDigest);
   await writeReviewEvidenceRecord(reviewPostedRow, task.catalog).catch(error => {
@@ -2924,11 +2931,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   // W1-T9549: AWAITED. The daemon runs this review (`trackInFlightReview`), so the arm's gh and git leave its loop free.
   await armIfVerdictPermitsAsync(verdict, armCtx, { arm: args.arm });
   await landFindings(false);
-  // Record after both authoritative posting and auto-merge eligibility. The recorder
-  // swallows telemetry write failures; replay returns above before reaching this call.
   if (planOnlySkip) log("review.plan_only_phases", { head_sha: headSha, ...planOnlyPhaseFields(phases, systemClock.now(), args.materializeMs) });
-  recordReviewFindings(findingCapture, { taskId: task.id, prUrl, headSha, decisionDigest,
-    provenance: { ...evaluatorProvenance, servedModelReason: reviewerServedModelReason }, log });
   const followUps = reviewFollowUps(verdict.criteria, reviewerFindingText);
   for (const followUp of followUps) {
     log("review.follow_up_finding", { ...followUp, provider: evaluatorProvenance.provider,

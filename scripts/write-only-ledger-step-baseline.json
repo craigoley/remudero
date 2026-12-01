@@ -920,7 +920,6 @@
     "reconcile.commit_store_unreadable",
     "reconcile.commit_store_unwritable",
     "reconcile.unreadable",
-    "redesign.judged",
     "refresh.clearance.closure_unreadable",
     "refresh.clearance.main_tip_unreadable",
     "relay.bad_frame",

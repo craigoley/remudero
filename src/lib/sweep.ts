@@ -13,7 +13,7 @@ import { instanceRegistryRuntimePresent, runtimeInstanceRegistryText, runtimeIns
 import { parseInstanceRegistry } from "./instance-registry.js";
 import { selectedInstanceRegistryEnvPath } from "./instance-registry-selection.js";
 import { buildFixProgressInput as buildBaseFixProgressInput, fixRedClass, resolveFixProgress, parseFixProgressVerdict, scopeEscalationStandDown, priorRoundHold, PRIOR_ROUND_HOLD_FIELD,
-  scopeAmendmentsWithoutMergeTime, priorRoundRuling, unfiledScopeGrantAfterRound, type PriorRoundFacts,
+  scopeAmendmentsWithoutMergeTime, priorRoundRuling, unfiledScopeGrantAfterRound, newFindingsRedesignReason, NEW_FINDINGS_REDESIGN_REASON, FIX_PROGRESS_REDESIGN_SITE, type PriorRoundFacts,
   type FixProgressWitness, type FixProgressHostedProofResult,
   type FixProgressInput, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict,
   sameCriterionStall, nextStallRemedy, stallRemedyRows, failedApproaches, rowPrNumber, type StallRemedy,
@@ -2707,6 +2707,10 @@ export function productionFixProgressJudge(opts: {
       "Consider no-op/refused rounds, repeated diffs and red sets, oscillation, operator answers and parked reasons.",
       "reviewerOnlyFailurePersists > 0 means a worker reported FIXED and the reviewer then failed the same proof with the " +
         "same output: prefer change-approach naming a fresh-sandbox re-review, or escalate quoting persistentReviewerFailures.",
+      "newFindingRounds > 0 means a round's review raised a finding (a review.finding lineage key) that no earlier review of " +
+        "this PR raised, even when its claim and red set look identical; repeatedFindingRounds counts rounds that re-raised " +
+        "only keys already seen. New findings each round mean the design is unsound, not that the fix is close: " +
+        "change-approach should say redesign, which sends the task to the Architect instead of another fix round.",
       "scopeAmendmentsMerged > 0 means a round stopped for a scope amendment that has since MERGED: the paths it lacked " +
         "are now in scope, so that round is progress and the next round can act — prefer continue.",
       "scopeAmendmentsPending > 0 means an amendment PR is still open: that is a wait on it, not a failed round — never escalate for it.",
@@ -21437,9 +21441,15 @@ function readFixRoundArchiveRows(ledgerPath: string): ReadonlyArray<Record<strin
 
 export const FIX_CI_WAIT_HANDOFF_STEP = "fix.ci_wait_handoff";
 const SWEEP_REFRESH_STEPS = ["fix.base_refreshed", BASE_RED_REFRESH_STEP, BASE_FIXED_REFRESH_STEP, REFRESH_CLEARANCE_STEP];
+function projectFixReviewChronology(row: Record<string, unknown>): Record<string, unknown> {
+  if (row.step !== "review.posted") return row;
+  const { step, ts, task_id, head_sha, pr_number, pr_url, review_decision_digest, finding_verified_count, finding_unverified_count } = row;
+  return { step, ts, task_id, head_sha, pr_number, pr_url, review_decision_digest, finding_verified_count, finding_unverified_count };
+}
 const SWEEP_REPAIR_HISTORY_SLICE: EscalationTriageSlice = { holder: "sweep.repair-history",
   steps: [...SWEEP_REFRESH_STEPS, ...FIX_ROUND_ARCHIVE_STEPS, "fix.scope_amendment", PR_TERMINAL_STEP,
-    "fix.progress_judged", "fix.progress_reused", "panel.question_answered", FIX_CI_WAIT_HANDOFF_STEP, "fix.live_round_resumed"] };
+    "fix.progress_judged", "fix.progress_reused", "panel.question_answered", FIX_CI_WAIT_HANDOFF_STEP, "fix.live_round_resumed",
+    "review.finding", "review.posted"], project: projectFixReviewChronology };
 const sweepRepairHistoryReaders = new Map<string, EscalationTriageHistoryReader>();
 
 /** W1-T12954: the repair rows across rotations and the live file, as a strict union read gives them (`ok` false
@@ -21768,6 +21778,25 @@ export async function readOpenEscalationHistory(ledgerPath: string, taskId: stri
 /** Operator ruling 2026-10-30: how long a PR may wait on an unanswered fix-lane escalation before the ladder acts. */
 export const HELD_ESCALATION_SLO_MS = 6 * 60 * 60_000;
 
+/** W1-T15489: where a trailerless PR's redesign hold row names the Architect's answer. The hold before it is the
+ *  gardener's evidence (redesign-gardener.ts cuts the row's reason here), so the answer never re-asks the Architect. */
+export const REDESIGN_ANSWER_MARKER = " — redesign answer (W1-T15489): ";
+export const REDESIGN_GRILL_ESCALATION_FIELD = "redesign_grill_escalation";
+const redesignHoldBase = (hold: string) => hold.split(REDESIGN_ANSWER_MARKER)[0]!;
+
+/** W1-T15489: the redesign Architect's verdict for a trailerless PR at its current head (the gardener's
+ *  `redesign.judged` row, keyed `PR-<n>` and carrying the PR and head it was asked about). A GRILL outranks any other
+ *  verdict at the head; otherwise the newest verdict is named. A verdict for a head the PR has moved off is not read. */
+export function redesignAnswerAtHead(rows: readonly Record<string, unknown>[], pr: Pick<OpenPrView, "prNumber" | "headSha">):
+  { outcome: string; reason: string; signature?: string; at?: string } | undefined {
+  const answers = rows.filter(row => row.step === "redesign.judged" && row.task_id === `PR-${pr.prNumber}` &&
+    row.pr_number === pr.prNumber && row.head_sha === pr.headSha && typeof row.outcome === "string");
+  const row = answers.findLast(answer => answer.outcome === "grill") ?? answers.at(-1);
+  if (row === undefined) return undefined;
+  return { outcome: String(row.outcome), reason: typeof row.reason === "string" ? row.reason : "no reason recorded",
+    ...(typeof row.signature === "string" ? { signature: row.signature } : {}), ...(typeof row.ts === "string" ? { at: row.ts } : {}) };
+}
+
 /** W1-T9999 — the ledger row a pass writes when it settles an orphaned fix seed. */
 export const FIX_SEED_ORPHANED_STEP = "sweep.fix.seed_orphaned";
 
@@ -22042,8 +22071,31 @@ export type HostedFixProofReader = (headSha: string, proofs: readonly string[]) 
 /** Avoid log reads until a completed FIXED round and a repeated reviewer failure warrant corroboration. */
 export async function buildFixProgressInputWithHostedProofs(
   facts: Parameters<typeof buildFixProgressInput>[0], read?: HostedFixProofReader,
+  readHistory?: () => Promise<LedgerUnionRecordRead>,
 ): Promise<ReturnType<typeof buildFixProgressInput>> {
-  const input = buildFixProgressInput(facts);
+  const findingSignals: Pick<FixProgressInput["signals"], "newFindingRounds" | "repeatedFindingRounds"> = {};
+  if (readHistory) {
+    const history = await readHistory();
+    if (history.ok) {
+      // The archive can deduplicate legacy round receipts. Use it for lineage only and keep the
+      // live snapshot's original counts, ordering and proof evidence for every other signal.
+      const lineageRows = (rows: readonly Record<string, unknown>[]) => rows.filter(row =>
+        (row.step === "review.finding" || row.step === "review.posted" || row.step === "fix.dispatch" || row.step === "fix.retrigger" || row.step === "fix.done") &&
+        (facts.taskId !== undefined ? row.task_id === facts.taskId : rowPrNumber(row) === facts.prNumber)).map(projectFixReviewChronology);
+      const { newFindingRounds, repeatedFindingRounds } = buildFixProgressInput({
+        ...facts, ledger: mergePriorRoundHistory(lineageRows(history.rows), lineageRows(facts.ledger)),
+      }).signals;
+      if (newFindingRounds !== undefined) findingSignals.newFindingRounds = newFindingRounds;
+      if (repeatedFindingRounds !== undefined) findingSignals.repeatedFindingRounds = repeatedFindingRounds;
+    }
+    facts = { ...facts, omitFindingSignals: true };
+  }
+  const buildInput = (hostedProofResults = facts.hostedProofResults) => {
+    const input = buildFixProgressInput({ ...facts, hostedProofResults });
+    Object.assign(input.signals, findingSignals);
+    return input;
+  };
+  const input = buildInput();
   const round = input.rounds.at(-1);
   const proofs = (facts.reviewFailures ?? []).filter(c => !c.met && c.proof_exec === "executed_fail" &&
     round?.workerProofResults?.some(r => r.headSha === facts.headSha && r.proof === c.proof && r.result === "pass"))
@@ -22051,7 +22103,7 @@ export async function buildFixProgressInputWithHostedProofs(
   if (!read || input.signals.reviewerOnlyFailurePersists === 0 || input.pendingChecks?.length ||
       input.currentRed.some(red => !red.startsWith("review:")) || proofs.length === 0) return input;
   try {
-    return buildFixProgressInput({ ...facts, hostedProofResults: await read(facts.headSha, proofs) });
+    return buildInput(await read(facts.headSha, proofs));
   } catch (error) {
     const reason = String(error);
     return { ...input, harnessGuidance: `hosted proof evidence unavailable: ${reason}` };
@@ -26544,9 +26596,24 @@ async function runSweepPinned(
     const judged = lastProgressJudgementFor(ledgerLines, pr.prNumber, prRedClass(pr));
     return judged === undefined ? pr : { ...pr, lastProgressJudgement: judged };
   });
+  let repairHistory: Promise<LedgerUnionRecordRead> | undefined;
+  const readRepairHistory = () => repairHistory ??= readSweepRepairHistory(deps.ledgerPath);
+  const buildSweepProgressInput = (facts: Parameters<typeof buildFixProgressInput>[0]) =>
+    buildFixProgressInputWithHostedProofs(facts, deps.readHostedProofResults,
+      deps.readLedger === undefined ? readRepairHistory : undefined);
   // W1-T7096: judge every PR whose rounds reached the former ceiling BEFORE dispositions derive, so an
   // escalate verdict takes main's strikes-exhausted route and a continue verdict takes one more round.
   const judgedContinue = new Map<number, FixProgressVerdict>();
+  // A review-only sweep still reports an existing hold. Any intervening non-hold or new head ends it.
+  const latestDisposition = new Map<number, Record<string, unknown>>();
+  const rungRedesignHolds = new Map<string, Record<string, unknown>>();
+  for (const row of ledgerLines) {
+    if (row.step === "sweep.disposed" && typeof row.pr_number === "number") latestDisposition.set(row.pr_number, row);
+    if (row.step === "fix.stood_down" && row.site === FIX_PROGRESS_REDESIGN_SITE) {
+      rungRedesignHolds.set(`${row.repair_pr_url}@${row.head_sha}`, row);
+    }
+  }
+  const judgedRedesign = new Map<string, string>();
   const judgedUnavailable = new Map<number, string>();
   const preflightEscalations = new Map<number, { loop: string; reason: string; inputKey: string; alreadyDelivered: boolean }>();
   // An unwired caller (a fixture) keeps the former bound as an announced stand-in: escalate once the
@@ -26591,6 +26658,18 @@ async function runSweepPinned(
         next.push({ ...pr, progressContinue: { reason: scopeHold, unavailable: true } });
         continue;
       }
+      const disposed = latestDisposition.get(pr.prNumber);
+      const rungHold = rungRedesignHolds.get(`${pr.prUrl}@${pr.headSha}`);
+      const previous = disposed?.head_sha === pr.headSha && disposed.disposition === "refused-escalate" &&
+        typeof disposed.reason === "string" &&
+        disposed.reason.startsWith(NEW_FINDINGS_REDESIGN_REASON) ? disposed : rungHold;
+      if (previous?.head_sha === pr.headSha && (previous.repair_pr_url ?? previous.pr_url) === pr.prUrl &&
+          typeof previous.reason === "string" && previous.reason.startsWith(NEW_FINDINGS_REDESIGN_REASON) &&
+          (isFixCandidate(pr) || cappedProofDiscriminationFromLedger(pr, ledgerLines) !== undefined)) {
+        judgedRedesign.set(lightPassHeadKey(pr), previous.reason);
+        next.push({ ...pr, progressContinue: { reason: previous.reason } });
+        continue;
+      }
       if (judged && cappedProofDiscriminationFromLedger(pr, ledgerLines) !== undefined) {
         next.push({ ...pr, progressContinue: { reason: "capped repair judged at its own site" } });
         continue;
@@ -26620,11 +26699,11 @@ async function runSweepPinned(
       const parkedReason = pr.repeatedFixRefusal ? `refused-twice: ${pr.repeatedFixRefusal}` :
         (!isFixStrikeExhausted(pr, policy) && pr.reviewState === "failure" && fixRungRepeatsIdenticalFailure(pr)
           ? "fix strike repeated the identical unmet criteria" : undefined);
-      const input = await buildFixProgressInputWithHostedProofs({ redClassNames: prRedClassNames(pr), pendingChecks: pr.pendingRequiredChecks, ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: fixLedgerTaskIdFor(pr), prNumber: pr.prNumber, headSha: pr.headSha,
+      const input = await buildSweepProgressInput({ redClassNames: prRedClassNames(pr), pendingChecks: pr.pendingRequiredChecks, ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: fixLedgerTaskIdFor(pr), prNumber: pr.prNumber, headSha: pr.headSha,
         strikesSpent: pr.priorStrikes,
         currentRed: [...redCheckNames(pr).filter(r => !r.startsWith("review:")), ...pr.unmetCriteria.map(c => `review:${c.claim}`)],
         ledger: ledgerLines, operatorAnswer: pr.pendingAnswer?.constraint,
-        formerCeiling: pr.repeatedFixRefusal !== undefined ? 2 : fixCeilingInForce(pr, policy.strikeCap, policy.clarify), parkedReason }, deps.readHostedProofResults);
+        formerCeiling: pr.repeatedFixRefusal !== undefined ? 2 : fixCeilingInForce(pr, policy.strikeCap, policy.clarify), parkedReason });
       const judgeAndRecord = async (): Promise<FixProgressReaskResult> => {
         const { decision: result, receipt } = await resolveFixProgress(input, ledgerLines,
           { ...progressWitness(pr), judge: progressJudge, firstRound: true, reask: true });
@@ -26642,6 +26721,8 @@ async function runSweepPinned(
       }
       if (result.verdict === "continue" || result.verdict === "change-approach") {
         judgedContinue.set(pr.prNumber, result);
+        const redesign = newFindingsRedesignReason(result, input.signals);
+        if (redesign !== undefined) judgedRedesign.set(lightPassHeadKey(pr), redesign);
         next.push({ ...pr, progressContinue: { reason: result.reason } });
       } else {
         judgedUnavailable.set(pr.prNumber, result.reason);
@@ -27038,8 +27119,6 @@ async function runSweepPinned(
   const refusedClearances = refusedRefreshClearancesFromLedger(ledgerLines);
   const refreshSteps = [...SWEEP_REFRESH_STEPS];
   // Hold ancestry and refresh clearance share one archive snapshot for this pass.
-  let repairHistory: Promise<LedgerUnionRecordRead> | undefined;
-  const readRepairHistory = () => repairHistory ??= readSweepRepairHistory(deps.ledgerPath);
   const readRepairArchive = async () => {
     const union = await readRepairHistory();
     return union.ok ? union.rows : undefined;
@@ -28715,6 +28794,74 @@ async function runSweepPinned(
       deriveDisposition(dispositionView, policy, actNowMs, dispositionFacts);
     ruleBlockerByIndex.set(prIndex, derived.blocker);
     let { disposition, reason } = derived;
+    const judgedHold = judgedRedesign.get(lightPassHeadKey(pr));
+    const redesignHold = judgedHold === undefined ? undefined : redesignHoldBase(judgedHold);
+    const recordRedesignHold = async (hold: string) => {
+      ruleBlockerByIndex.set(prIndex, "escalated");
+      byDisposition["refused-escalate"]++;
+      // W1-T15489, invariant:no-silent-hold: a trailerless PR's hold names the Architect's answer at this head, and a
+      // GRILL moves it onto the held-escalation ladder: one needs-human escalation per head, then the SLO ladder. A
+      // task-backed hold has a record to amend and keeps its routing.
+      const answer = pr.taskId === undefined ? redesignAnswerAtHead(ledgerLines, pr) : undefined;
+      if (answer === undefined) {
+        await finalizeDisposition(prIndex, pr, "refused-escalate", hold, undefined, false, false, undefined,
+          hold, undefined, undefined, false);
+        return;
+      }
+      const short = pr.headSha.slice(0, 7);
+      const answerFields = { redesign_answer_outcome: answer.outcome, redesign_answer_reason: answer.reason,
+        ...(answer.signature === undefined ? {} : { redesign_answer_signature: answer.signature }),
+        ...(answer.at === undefined ? {} : { redesign_answer_at: answer.at }) };
+      if (answer.outcome !== "grill") {
+        const kept = `${hold}${REDESIGN_ANSWER_MARKER}the redesign Architect's answer for PR #${pr.prNumber} at head ${short} ` +
+          `was ${answer.outcome === "unparseable" ? "unparseable" : `"${answer.outcome}"`} (${answer.reason}), not a GRILL, ` +
+          "so the hold stays and no escalation is opened";
+        await finalizeDisposition(prIndex, pr, "refused-escalate", kept, undefined, false, false, undefined,
+          kept, undefined, undefined, false, undefined, answerFields);
+        return;
+      }
+      const grilled = `${hold}${REDESIGN_ANSWER_MARKER}the redesign Architect answered GRILL for PR #${pr.prNumber} ` +
+        `(${pr.prUrl}) at head ${short}${answer.at === undefined ? "" : ` at ${answer.at}`}: it has no task record to amend, ` +
+        `so a person rebuilds or re-scopes it against this threat model: ${answer.reason}`;
+      const delivered = ledgerLines.find(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber &&
+        row.head_sha === pr.headSha && row[REDESIGN_GRILL_ESCALATION_FIELD] === "delivered");
+      if (delivered !== undefined) {
+        // Escalated once for this head: the ladder reads the escalation's own row for its age, never a second issue.
+        const since = typeof delivered.ts === "string" ? delivered.ts : answer.at;
+        const ageMs = since === undefined ? NaN : now - Date.parse(since);
+        const ladder = deps.strikeLadder !== undefined && !deps.dryRun && Number.isFinite(ageMs) && ageMs >= HELD_ESCALATION_SLO_MS
+          ? await applyStrikeLadder(pr, { blocker: "escalated", owner: "NONE", ageMs, noOp: true, strikeOwned: false, held: grilled })
+          : undefined;
+        const standDown = ladder !== undefined && ladderActedPrs.has(pr.prNumber) ? ladder
+          : `${grilled} — escalated once for this head (${short})${since === undefined ? "" : ` at ${since}`}; no second ` +
+            `needs-human issue${ladder === undefined ? "" : `; ladder: ${ladder}`}`;
+        await finalizeDisposition(prIndex, pr, "refused-escalate", grilled, undefined, false, true, undefined,
+          standDown, undefined, undefined, false, undefined,
+          { ...answerFields, [REDESIGN_GRILL_ESCALATION_FIELD]: "deduped", ...(ladder === undefined ? {} : { held_escalation_ladder: ladder }) });
+        return;
+      }
+      if (deps.dryRun || !(deps.actionable?.("refused-escalate") ?? true)) {
+        await finalizeDisposition(prIndex, pr, "refused-escalate", grilled, undefined, false, false, undefined,
+          `${grilled} — this pass may not escalate; a full pass opens the needs-human escalation`, undefined, undefined, false,
+          undefined, { ...answerFields, [REDESIGN_GRILL_ESCALATION_FIELD]: "awaiting-full-pass" });
+        return;
+      }
+      const question = renderClarificationQuestion(pr, grilled, pr.strikeHistory ?? []);
+      try {
+        await deps.escalate(pr, grilled, question);
+      } catch (error) {
+        // Recorded, not erased: the failure is this row's action_error, and no delivered row exists, so the next pass retries.
+        await finalizeDisposition(prIndex, pr, "refused-escalate", grilled, question, false, false, String(error),
+          undefined, undefined, undefined, false, undefined, { ...answerFields, [REDESIGN_GRILL_ESCALATION_FIELD]: "failed" });
+        return;
+      }
+      await finalizeDisposition(prIndex, pr, "refused-escalate", grilled, question, true, false, undefined,
+        undefined, undefined, undefined, false, undefined, { ...answerFields, [REDESIGN_GRILL_ESCALATION_FIELD]: "delivered" });
+    };
+    if (redesignHold !== undefined && (disposition === "blocked-fixable" || disposition === "conflicted")) {
+      await recordRedesignHold(redesignHold);
+      continue;
+    }
     // W1-T13193: the review-setup refusal hold, named so the dedup and action arms escalate it once per head and input.
     const setupRefusalHeld = pr.reviewSetupRefused !== undefined && derived.disposition === "blocked-ambiguous" &&
       derived.blocker === "other" &&
@@ -29321,6 +29468,10 @@ async function runSweepPinned(
     let planShardRepairDue = false;
     if (proofDiscrimination !== undefined) await loadArmVerdictHistory(pr, ledgerLines);
     if (proofDiscrimination !== undefined && !decideSweepArm(pr, ledgerLines, undefined, readArmLedgerUnion).arm) {
+      if (redesignHold !== undefined) {
+        await recordRedesignHold(redesignHold);
+        continue;
+      }
       // W1-T10339: a PR with no task trailer has no plan shard to repair; its body is the Acceptance.
       const bodyRepairOnly = !carriesTaskTrailer(pr);
       if (bodyRepairOnly) { bodyProofRepairPrs.add(pr.prNumber); proofDiscrimination.bodyRepair = true; }
@@ -29367,18 +29518,26 @@ async function runSweepPinned(
         const ceiling = fixCeilingInForce(pr, policy.strikeCap, policy.clarify);
         const planRepairCapable = typeof deps.dispatchPlanOnlyRepair === "function" && !bodyRepairOnly;
         const planRepairStrikes = priorPlanRepairStrikesFromLedger(pr, ledgerLines);
-        const action = deps.fixProgressJudge
+        const cappedInput = deps.fixProgressJudge ? await buildSweepProgressInput({
+          redClassNames: prRedClassNames(pr), pendingChecks: pr.pendingRequiredChecks, ciFailures: pr.ciFailures,
+          reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: fixLedgerTaskIdFor(pr),
+          prNumber: pr.prNumber, headSha: pr.headSha, currentRed: proofDiscrimination.proofs.map(proof => `proof:${proof.proof}`),
+          ledger: ledgerLines, operatorAnswer: pr.pendingAnswer?.constraint,
+        }) : undefined;
+        const action = deps.fixProgressJudge && cappedInput
           ? await judgeCappedRepair({ bodyStrikes: pr.priorStrikes, planRepairStrikes }, ceiling, {
               planRepairCapable, judge: deps.fixProgressJudge,
-              input: { ...await buildFixProgressInputWithHostedProofs({ redClassNames: prRedClassNames(pr), pendingChecks: pr.pendingRequiredChecks, ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
-                currentRed: proofDiscrimination.proofs.map(proof => `proof:${proof.proof}`), ledger: ledgerLines,
-                operatorAnswer: pr.pendingAnswer?.constraint }, deps.readHostedProofResults),
-                remedyHistory: ledgerLines.filter(row => row.step === PLAN_REPAIR_DISPATCH_STEP && row.task_id === pr.taskId) },
+              input: { ...cappedInput, remedyHistory: ledgerLines.filter(row => row.step === PLAN_REPAIR_DISPATCH_STEP && row.task_id === pr.taskId) },
               log: (step, fields) => appendLine(deps.ledgerPath, { run_id: deps.runId,
                 task_id: pr.taskId ?? `PR-${pr.prNumber}`, step, ...fields }),
             })
           : planCappedRepair({ bodyStrikes: pr.priorStrikes, planRepairStrikes }, ceiling, { planRepairCapable });
         if ("progress" in action && action.progress) {
+          const redesign = cappedInput && newFindingsRedesignReason(action.progress, cappedInput.signals);
+          if (redesign !== undefined) {
+            await recordRedesignHold(redesign);
+            continue;
+          }
           if (action.progress.verdict === "continue" || action.progress.verdict === "change-approach") {
             judgedContinue.set(pr.prNumber, action.progress);
             pr.progressContinue = { reason: action.progress.reason };
@@ -30700,7 +30859,21 @@ async function runSweepPinned(
               // head carries the amendment, and a new head releases every head-keyed hold with it.
               // PR-13039: the NEEDS_SCOPE and NEEDS_DESIGN holds below await a plan amendment too, so they
               // release the same way; they pass no input key.
+              // W1-T15384: a change-approach on new findings each round is a design hold the redesign gardener reads
+              // (its "fix needs design at this exact head" matcher), never a constraint on another fix round here.
+              const holdForRedesign = (why: string): false => {
+                byDisposition[disposition]--;
+                disposition = "refused-escalate";
+                byDisposition[disposition]++;
+                reason = why;
+                acted = false;
+                spent = false;
+                standDownReason = why;
+                ruleBlockerByIndex.set(prIndex, "escalated");
+                return false;
+              };
               const askProgress = async (): Promise<boolean> => {
+                if (redesignHold !== undefined) return holdForRedesign(redesignHold);
                 progressDecision ??= progressParkedReason ? undefined : judgedContinue.get(pr.prNumber);
                 if (progressDecision) return true;
                 const unavailable = judgedUnavailable.get(pr.prNumber);
@@ -30720,9 +30893,7 @@ async function runSweepPinned(
                     : progressParkedReason?.startsWith("rerun-still-red") || progressParkedReason?.startsWith("amendment-closed") ? 1
                     : fixCeilingInForce(pr, policy.strikeCap, policy.clarify), parkedReason: progressParkedReason };
                 // Preserve admission ordering when hosted evidence cannot be read.
-                const input = deps.readHostedProofResults
-                  ? await buildFixProgressInputWithHostedProofs(facts, deps.readHostedProofResults)
-                  : buildFixProgressInput(facts);
+                const input = await buildSweepProgressInput(facts);
                 const inputKey = createHash("sha256").update(JSON.stringify(input)).digest("hex");
                 const latched = ledgerLines.filter(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber &&
                   row.head_sha === pr.headSha && row.progress_escalated_key === inputKey);
@@ -30762,6 +30933,8 @@ async function runSweepPinned(
                   standDownReason = reason;
                   return false;
                 }
+                const redesign = newFindingsRedesignReason(result, input.signals);
+                if (redesign !== undefined) return holdForRedesign(redesign);
                 progressDecision = result;
                 pr.progressContinue = { reason: result.reason };
                 return true;
