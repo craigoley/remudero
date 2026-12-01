@@ -33,6 +33,7 @@ async function captureReview(
   const effects: string[] = [];
   try {
     const deps = {
+      rereadHeadSha: () => HEAD,
       fetchView: () =>
         mode === "sweep"
           ? {

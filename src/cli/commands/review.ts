@@ -4220,7 +4220,8 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     if (!shadow) deps.onReviewClaim?.(holdReviewOfHead({ headSha: view.headRefOid, prUrl: view.url }, { ledgerPath, runId }));
     const headWrite = shadow || reviewPrNumber(String(view.number)) === undefined ? undefined : await headWriteInFlight({ inflightDir: join(config.root, "state", "inflight"), owner, repo,
         headRefName: view.headRefName, headSha: view.headRefOid, claimKey: "fixBranchClaimKey" in host ? host.fixBranchClaimKey?.bind(host) : undefined,
-        readHead: async () => mapRestPr(await (deps.fetchView ?? ghJsonAsync)(reviewViewArgs(owner, repo, String(view.number))) as RestPullRow).headRefOid });
+        // The head-only re-read seam the post-review freshness check uses: no second PR-view fetch.
+        readHead: async () => deps.rereadHeadSha !== undefined ? deps.rereadHeadSha(view.url) : host.readHeadShaRest(view.url) });
     if (headWrite !== undefined) {
       log("review.stood_down", { pr_url: view.url, head_sha: view.headRefOid, review_input_digest: inputDigest, reason: HEAD_WRITE_IN_FLIGHT,
         detail: headWrite });

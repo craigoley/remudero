@@ -127,7 +127,8 @@ async function reviewWhile(root: string, ledgerPath: string, liveHead: string) {
   const oldLog = console.log;
   console.log = () => {};
   const deps: ReviewCommandDeps = {
-    fetchView: (args) => args.join(" ").endsWith(`/pulls/${PR}`) ? restRow(reads++ === 0 ? HEAD : liveHead) : {},
+    fetchView: (args) => args.join(" ").endsWith(`/pulls/${PR}`) ? restRow(HEAD) : {},
+    rereadHeadSha: () => { reads++; return liveHead; },
     fetchHead: () => {},
     loadConfig: () => ({ root, installRoot: REPO_ROOT, claudeBin: "/bin/true", enabledProviders: ["claude"] }) as Config,
     postReviewPending: async () => { posted++; return { posted: true }; },

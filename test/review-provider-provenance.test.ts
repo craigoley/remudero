@@ -263,6 +263,7 @@ test("W1-T2594: the production review command resolves and ledgers provenance fo
     await assert.rejects(
       () =>
         reviewCommand("provenance-branch", ["--repo", "craigoley/remudero"], {
+          rereadHeadSha: () => HEAD,
           fetchView: () => ({
             headRefOid: HEAD,
             headRefName: "provenance-branch",
