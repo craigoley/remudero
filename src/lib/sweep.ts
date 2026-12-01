@@ -2984,11 +2984,12 @@ const stickyHistoryFields = (row: Record<string, unknown>): Record<string, unkno
   return {
     ts: row.ts, step: row.step, run_id: row.run_id, pr_url: row.pr_url, head_sha: row.head_sha, state: row.state, provider: row.provider,
     review_reused: row.review_reused, review_discriminated: row.review_discriminated,
+    reviewer_outcome: row.reviewer_outcome,
     ...(provenance === undefined || provenance === null ? {} : { evaluator_provenance: { provider: provenance.provider } }),
   };
 };
 const stickyReviewerHistoryMemo = createLedgerRotationMemo(rows => rows.filter(isStickyHistoryRow).map(stickyHistoryFields), {
-  holder: "sweep-sticky-reviewer-history", durableDigest: { reducerVersion: "sticky-reviewer-history-v1" },
+  holder: "sweep-sticky-reviewer-history", durableDigest: { reducerVersion: "sticky-reviewer-history-v2" },
   pattern: STICKY_HISTORY_LINE, requireObjects: true,
 });
 /** The rotated union's sticky history, or undefined when any part of it is unread: an unread history adds no exclusion. */
@@ -2996,7 +2997,7 @@ async function readStickyReviewerHistory(ledgerPath: string): Promise<Array<Reco
   const read = await readLedgerUnionRecordsMemoized(dirname(ledgerPath), stickyReviewerHistoryMemo, {
     refuseIncomplete: true, where: isStickyHistoryRow, pattern: STICKY_HISTORY_LINE, liveFirst: true,
   });
-  return read.ok && read.unclassified.length === 0 ? read.rows.map(stickyHistoryFields) : undefined;
+  return read.ok && read.unclassified.length === 0 && read.torn === 0 ? read.rows.map(stickyHistoryFields) : undefined;
 }
 
 export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
@@ -4240,7 +4241,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           log("sweep.post_review.restore_unwired", { pr_number: pr.prNumber, head_sha: pr.headSha });
           return;
         }
-        if (mode.kind === "full-review" || !deps.reviewReuseRunner) writeStickyReviewerRow(pr, reviewAttemptId);
+        // The reuse adapter may fall back to a full review when the prior verdict is unread. Record
+        // the sticky choice for that dispatch too; the adapter does not expose its fallback boundary.
+        writeStickyReviewerRow(pr, reviewAttemptId);
         const exit = await reviewPhaseObserver.run(phase, async () =>
           mode.kind === "full-review" || !deps.reviewReuseRunner
             ? await reviewRunner(pr.prNumber, pr.isPlanFiling, reviewAttemptId, phase, pr.excludeProviders)
@@ -19491,7 +19494,19 @@ export function reviewWithheldLadder(
   const withheld = withheldEvaluatorsForInput(pr, lines);
   if (withheld.attempts.length < 2) return undefined;
   const tried = [...new Set(withheld.attempts.map((attempt) => attempt.provider).filter((p): p is WorkerProviderId => p !== undefined))];
-  const exhausted = withheld.exclusionUnhonoured ||
+  const latestRunId = withheld.attempts.at(-1)?.runId;
+  const latestReviewer = latestRunId === undefined ? undefined : lines.findLast((row) => row.step === "review.reviewer" && row.run_id === latestRunId);
+  // A sticky exclusion is advisory: if the router cannot honor it in the subscription-first tier,
+  // that switch must not exhaust the W1-T13945 retry ladder. The receipt is keyed to the exact
+  // attempt; only a sticky-only dispatch (no run exclusion) qualifies.
+  const stickyReceipt = latestReviewer?.review_attempt_id === undefined ? undefined : lines.findLast((row) =>
+    row.step === STICKY_REVIEWER_STEP && row.review_attempt_id === latestReviewer.review_attempt_id &&
+    row.run_exclusion === undefined && Array.isArray(row.exclude_providers) && (row.exclude_providers as unknown[]).length > 0);
+  const stickyOnlyUnhonoured = stickyReceipt !== undefined && latestReviewer?.exclusion_unhonoured !== undefined &&
+    latestReviewer.exclusion_unhonoured !== null &&
+    JSON.stringify((latestReviewer.exclusion_unhonoured as { excludedProviders?: unknown }).excludedProviders) ===
+      JSON.stringify(stickyReceipt.exclude_providers);
+  const exhausted = (withheld.exclusionUnhonoured && !stickyOnlyUnhonoured) ||
     (withheld.eligible !== undefined && withheld.eligible.every((provider) => tried.includes(provider)));
   if (!exhausted && tried.length === 0) return undefined;
   const named = withheld.attempts.map((attempt, i) => withheldAttemptText(attempt, i + 1)).join("; ");

@@ -853,6 +853,16 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["converged", "not_converged"],
   },
   {
+    // W1-T15447: evidence for the sticky provider choice carried by a sweep review dispatch.
+    step: "review.sweep.sticky_reviewer",
+    meaning:
+      "One dispatched review's sticky-provider decision: the earlier reviewer and judged head whose provider the sweep " +
+      "keeps, or the reason no provider exclusion was added. `exclude_providers` is the sticky choice; `run_exclusion` " +
+      "records an exclusion already owned by that run. This row is evidence only and does not decide routing.",
+    writer: ["runSweep", "buildSweepEffects"],
+    outcomes: ["sticky exclusion added", "run exclusion kept", "no earlier judge", "unread or contradictory history"],
+  },
+  {
     // W1-T14987: a serve handoff the spacing would have held ran at once, because a merge changed only serve's own code.
     step: "serve.handoff_spacing_waived",
     meaning:

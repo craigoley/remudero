@@ -34,10 +34,9 @@ const isEarlierVerdict = (row: Record<string, unknown>, pr: { prUrl: string; hea
   row.review_reused !== true && row.review_discriminated !== true;
 
 /** The provider that judged the pull request's newest JUDGED earlier head: each terminal `review.posted` row's
- *  `evaluator_provenance.provider`, else the same run's `review.reviewer` row. A verdict with neither names no judge at all
- *  (a deterministic post, e.g. an unparseable acceptance block, posts a terminal failure with no semantic reviewer), so it
- *  is no history: the walk steps back to the next older head until a verdict names a judge, and a deterministic failure
- *  never hides the provider that judged before it. `lines` should be the rotated union (rotation archives an earlier
+ *  `evaluator_provenance.provider`, else the same run's `review.reviewer` row. A posted verdict with an explicit
+ *  `not_attempted*` outcome had no semantic judge and is skipped. Missing or null attribution without that outcome is
+ *  unread, not proof that no reviewer ran. `lines` should be the rotated union (rotation archives an earlier
  *  input's verdict on the same head), deduplicated here by row text so a live row and its archived copy count once. A
  *  withheld attempt on this head does not stop it: the ladder (W1-T13945) owns this head's exclusions. */
 export function stickyReviewerExclusion(
@@ -62,10 +61,11 @@ export function stickyReviewerExclusion(
     // The posted row's own evaluator provenance names its judge, also when an outbox drain or a reused decision wrote it
     // under a run with no `review.reviewer` row; rows written before provenance rode on them join that run's row.
     const provenance = posted.evaluator_provenance as { provider?: unknown } | undefined;
-    if (provenance !== undefined && provenance !== null) return isWorkerProviderId(provenance.provider) ? provenance.provider : null;
     const reviewer = reviewerOf.get(posted.run_id);
-    if (reviewer === undefined) return undefined;
-    return isWorkerProviderId(reviewer.provider) ? reviewer.provider : null;
+    if (provenance !== undefined && provenance !== null && isWorkerProviderId(provenance.provider)) return provenance.provider;
+    if (reviewer !== undefined) return isWorkerProviderId(reviewer.provider) ? reviewer.provider : null;
+    return typeof posted.reviewer_outcome === "string" && posted.reviewer_outcome.startsWith("not_attempted")
+      ? undefined : null;
   };
   const verdicts = rows.filter((row) => isEarlierVerdict(row, pr));
   const heads: string[] = [];

@@ -1484,6 +1484,6 @@
     "sweep.full_tail": "2026-11-29: per-step timings of a full pass from runSweep to the inbox draft rung, for an operator's read of where the pass's end spends its time; no code decides on it.",
     "wipetest.child_priority_degraded": "The daemon writes this stderr diagnostic when lowering the wipe-test child priority fails. The child still starts, and no controller reads the warning.",
     "inbox.drafts_prune_deferred": "2026-11-28: the receipt that the draft rung's orphan prune met a busy proposal registry lock and left the prune to the next pass; the rung goes on drafting, so nothing decides on the row.",
-    "review.sweep.sticky_reviewer": "W1-T15447: one row per review dispatch with no exclusion of its own, naming the earlier provider the sweep kept, the head it judged, or why it kept none; the dispatch carries the exclusion itself, so nothing decides on the row."
+    "review.sweep.sticky_reviewer": "W1-T15447: one row per review dispatch naming the earlier provider the sweep kept, the head it judged, or why it kept none. The receipt also covers reuse-mode dispatches whose adapter may fall back to a full review; it is evidence only and no decision reads it."
   }
 }
