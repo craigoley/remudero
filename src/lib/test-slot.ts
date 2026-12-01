@@ -928,6 +928,24 @@ function probeCgroupScope(held: TestSlotHolder, ownerStart: number, read: (path:
 
 type ScopePopulation = { state: "live" | "empty" } | { state: "unreadable"; reason: string };
 
+/** cgroup.threads lists even tasks outside this PID namespace, whose PID is rendered as zero. */
+function scanScopeThreads(root: string, read: (path: string) => string, deadline: number): ScopePopulation {
+  const pending = [root];
+  try {
+    for (const path of pending) {
+      if (performance.now() >= deadline) return { state: "unreadable", reason: "scope thread scan exceeded its bound" };
+      if (read(path + "/cgroup.threads").trim() !== "") return { state: "live" };
+      const children = readdirSync(path, { withFileTypes: true });
+      for (const child of children) {
+        if (child.isDirectory()) pending.push(path + "/" + child.name);
+      }
+    }
+    return { state: "empty" };
+  } catch (error) {
+    return { state: "unreadable", reason: `scope thread scan unreadable: ${String(error)}` };
+  }
+}
+
 /** The initial PID namespace is needed to see members outside the waiter's own process tree. */
 function scanScopeMembers(path: string, pidNs: string, read: (path: string) => string,
   pids: string[], deadline: number): ScopePopulation {
@@ -963,18 +981,22 @@ function scanWithdrawnScope(held: TestSlotHolder, host: ReservedTreeProbeHost, p
       !dedicatedScopePath(scope.path) || loginSessionScopePath(scope.path) ||
       !Number.isSafeInteger(scope.dev) || !Number.isSafeInteger(scope.ino) ||
       !scope.cgroupNs || scope.cgroupNs !== (host.cgroupNamespace ?? readCgroupNamespace())) return undefined;
+  const readCgroup = host.readCgroup ?? read;
   try {
     return withCgroupDirectory(scope.path, host, (pinnedPath, identity) => {
       if (identity.dev !== scope.dev || identity.ino !== scope.ino) return undefined;
       let count: string;
-      try { count = (host.readCgroup ?? read)(pinnedPath + "/pids.current").trim(); }
+      try { count = readCgroup(pinnedPath + "/pids.current").trim(); }
       catch (error) {
-        const observed = scanScopeMembers(scope.path, pidNs, read, pids, deadline);
+        const threads = scanScopeThreads(pinnedPath, readCgroup, deadline);
+        const observed = threads.state === "unreadable" ? scanScopeMembers(scope.path, pidNs, read, pids, deadline) : threads;
         if (observed.state === "live") return { state: "live" };
         if (observed.state === "unreadable") {
-          return { state: "unreadable", reason: `pinned scope task count unreadable: ${String(error)}; ${observed.reason}` };
+          const reasons = [`pinned scope task count unreadable: ${String(error)}`, observed.reason];
+          if (threads.state === "unreadable") reasons.push(threads.reason);
+          return { state: "unreadable", reason: reasons.join("; ") };
         }
-        count = "0"; // Every visible process was outside the pinned scope and its descendants.
+        count = "0";
       }
       if (count === "0") return { state: "empty", identity: JSON.stringify([scope.path, scope.cgroupNs, scope.dev, scope.ino]) };
       if (/^[1-9][0-9]*$/.test(count)) return { state: "live" };
