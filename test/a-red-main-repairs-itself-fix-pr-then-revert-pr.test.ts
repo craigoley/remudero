@@ -503,6 +503,24 @@ test("W1-T15040 criterion 2: restoring a UTF-16 checkout keeps the grep for the 
   }
 });
 
+test("W1-T15040 criterion 2: a regex opener does not hide restored code from diff grep", async () => {
+  const declaration = "const slashOrStar = /[/*]/;\n";
+  const git = gitFixture({
+    source: {
+      path: "revert-source.ts",
+      green: declaration + "export const ready = true;\n",
+      red: declaration + "export const ready = false;\n",
+    },
+  });
+  try {
+    assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+    const [criterion] = parseAcceptanceBlock(git.prs[0]!.body!);
+    assert.ok(criterion?.proof.endsWith("grep: export const ready = true; in revert-source.ts"), criterion?.proof);
+  } finally {
+    git.cleanup();
+  }
+});
+
 test("W1-T15040 criterion 2: a restored non-UTF-8 line retains a byte grep", async (t) => {
   const cases = [
     { name: "one exact match", duplicate: false, paddingBytes: 0, state: undefined },
@@ -885,7 +903,7 @@ function revertRequest(offendingSha: string): MainRepairRevertRequest {
 }
 
 /** A real origin + clone: a green commit, the offending merge, and (for a conflict) a later edit. */
-function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file" | "line" | "blank-line" | "long-line" | "large-file-line"; duplicate?: boolean; marker?: string; byteLine?: boolean; paddingBytes?: number; path?: string; modeOnly?: boolean; linkTarget?: string; checkoutEncoding?: boolean } = {}) {
+function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file" | "line" | "blank-line" | "long-line" | "large-file-line"; duplicate?: boolean; marker?: string; byteLine?: boolean; paddingBytes?: number; path?: string; modeOnly?: boolean; linkTarget?: string; checkoutEncoding?: boolean; source?: { path: string; green: string; red: string } } = {}) {
   const root = tmpRoot();
   const originFixture = gitRepo({ bare: true, kind: "t6403-origin" });
   const origin = originFixture.dir;
@@ -908,16 +926,17 @@ function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file"
   if (opts.checkoutEncoding) writeFileSync(join(repoDir, ".gitattributes"), "census.txt working-tree-encoding=UTF-16LE\n");
   const padding = ("unrelated line of padding ".repeat(40) + "\n").repeat(Math.ceil((opts.paddingBytes ?? 0) / 1024));
   const clean = opts.addition === "large-file-line" ? marker.repeat(640_000) : padding + marker.repeat(opts.duplicate ? 2 : 1);
-  const censusFile = join(repoDir, opts.addition === "line" ? opts.path ?? "census.txt" : "census.txt");
+  const censusFile = join(repoDir, opts.source?.path ?? (opts.addition === "line" ? opts.path ?? "census.txt" : "census.txt"));
   if (opts.path) mkdirSync(dirname(join(repoDir, opts.path)), { recursive: true });
-  writeFileSync(censusFile, clean, encoding);
+  writeFileSync(censusFile, opts.source?.green ?? clean, encoding);
   if (opts.linkTarget) {
     writeFileSync(join(repoDir, opts.linkTarget), "the actual configuration\n");
     symlinkSync(opts.linkTarget, join(repoDir, "config-link.txt"));
   }
   run(repoDir, "add", ".");
   run(repoDir, "commit", "--quiet", "-m", "green");
-  if (opts.linkTarget) run(repoDir, "rm", "config-link.txt");
+  if (opts.source) writeFileSync(censusFile, opts.source.red);
+  else if (opts.linkTarget) run(repoDir, "rm", "config-link.txt");
   else if (opts.modeOnly) chmodSync(censusFile, 0o755);
   else if (opts.addition === "file" || opts.addition === "empty-file") {
     writeFileSync(join(repoDir, opts.path ?? "added.txt"), opts.addition === "file" ? "introduced by #10092\n" : "");

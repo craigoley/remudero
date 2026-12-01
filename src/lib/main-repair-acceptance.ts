@@ -284,7 +284,9 @@ function* revertProofGroups(
     (evidence.treeChecks ?? []).flatMap((check) =>
       check.kind === "entry" && check.rawPath === undefined ? [[check.path, check] as const] : []),
   );
-  for (const anchor of diffAnchorCandidates(evidence.revertDiff, readFile, evidence.revertDiffBytes)) {
+  // Reverts use the diff line's own comment shape, as the original revert opener did.
+  // The whole-file heuristic can mistake regex literals for open block comments.
+  for (const anchor of diffAnchorCandidates(evidence.revertDiff, undefined, evidence.revertDiffBytes)) {
     const claim = `reverting ${sha} restores its parent's ${anchor.path}`;
     const entry = restoredEntries.get(anchor.path);
     const entryProof = entry && fileStateProofText(entry);
