@@ -119,7 +119,9 @@ test("the merge probe's allowlisted proof env still carries GOMEMLIMIT: 3GiB by 
   repo.git("add", ".");
   repo.git("commit", "-qm", "base");
   const lane = repo.addWorktree(join(root, "lane"), "lane", "main");
-  symlinkSync(join(REPO_ROOT, "node_modules"), join(lane.dir, "node_modules"));
+  // Model a worktree whose dependencies come from its managed checkout, including per-package seed links.
+  symlinkSync(join(REPO_ROOT, "node_modules"), join(repo.dir, "node_modules"));
+  symlinkSync(join(repo.dir, "node_modules"), join(lane.dir, "node_modules"));
   writeFileSync(join(lane.dir, "b.ts"), "export const b = 1;\n");
   lane.git("add", "b.ts");
   lane.git("commit", "-qm", "lane");
