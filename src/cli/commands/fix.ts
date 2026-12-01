@@ -4945,8 +4945,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         : evidenceBase;
     const fixMode = deriveFixMode(evidence, PROOF_REPAIR_FIX_MODE_RULES);
     const priorReproduction = pendingReproduction?.reviewedHead === priorHeadSha ? pendingReproduction : undefined;
-    const reproduction = fixMode === "reviewer-unmet" ? priorReproduction?.criteria ??
-      await reproductionCriteria(await resolveProofPathsAtTree(rawUnmet, opts.worktreePath, priorHeadSha), opts.task.acceptance ?? [],
+    // An amended scope round may target a conflict or CI failure while this head still has a review to reproduce.
+    const reproductionUnmet = fixMode === "reviewer-unmet" ? rawUnmet
+      : verifiedScopePaths.length === 0 ? []
+      : review.headSha === priorHeadSha && review.state === "failure" ? rawUnmet
+      : sameHeadReviewUnmet(roundLedger, opts.prUrl, priorHeadSha, opts.task.acceptance);
+    const reproduction = fixMode === "reviewer-unmet" || reproductionUnmet.length > 0 ? priorReproduction?.criteria ??
+      await reproductionCriteria(await resolveProofPathsAtTree(reproductionUnmet, opts.worktreePath, priorHeadSha), opts.task.acceptance ?? [],
         (title) => resolveNameFilteredCandidatesAsync(opts.worktreePath, title), async (file) => {
           try {
             return await hostWorktreeGitAsync(opts.worktreePath, ["show", `${priorHeadSha}:${file}`], { maxBuffer: 1 << 26 });
@@ -4955,6 +4960,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             return undefined;
           }
         }) : undefined;
+    const reproductionReview = evidence.review ?? (reproduction && {
+      unmetCriteria: visibleCriteria(reproductionUnmet),
+      summary: reviewSummaryFromLedger(roundLedger, opts.taskId, opts.prUrl, priorHeadSha) ?? review.summary,
+      findings: verifiedReviewFindingsForFix(roundLedger, opts.taskId, opts.prUrl, priorHeadSha),
+    });
     if (evidence.review && reproduction) {
       evidence.review.reproductionCriteria = reproduction.selected;
     }
@@ -5024,8 +5034,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             "still follows its rule."]
         : []),
       ...(scopeRecoveryEvidence ? [scopeRecoveryEvidence] : []),
-      ...(evidence.review && reproduction && priorReproduction
-        ? [renderFixReproductionRequired(priorReproduction.decision, evidence.review)] : []),
+      ...(reproductionReview && reproduction && priorReproduction
+        ? [renderFixReproductionRequired(priorReproduction.decision, reproductionReview)] : []),
       ...(refutedFlake ? [`this red reproduced on a rerun at ${priorHeadSha}; it is not a flake. Make a real fix; another FLAKE outcome will be recorded as a no-op without a rerun.`] : []),
       ...(proofRepairRound && proofDiscriminationNow
         ? proofRepairPromptLines({ proofs: proofDiscriminationNow.proofs, stageable: proofRepairStageable })
@@ -6130,7 +6140,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           // W1-T15206: this push is gated as the strike push is, so a commit that did not reproduce (this strike's,
           // or one an earlier strike held back beneath it) stays local instead of reaching the PR.
           const candidate: string = partialHead;
-          if (reproduction && evidence.review && candidate !== priorHeadSha &&
+          if (reproduction && reproductionReview && candidate !== priorHeadSha &&
               (await checkReproduction(reproduction, candidate, 0, "scope-repair")).state === "not-reproduced") {
             deps.say(`fix rung: scope repair ${candidate.slice(0, 12)} not pushed: its proof-named tests did not reproduce the review`);
             return undefined;
@@ -6352,7 +6362,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let roundPush: FixRungOutcome | "refused" | undefined;
     await selfCheckBeforePush();
     // A verified scope merge can already be the round-start tree while still being new to the PR.
-    if (!renameRefusal && reproduction && evidence.review && expectedHeadShaForPush !== undefined && expectedHeadShaForPush !== priorHeadSha &&
+    if (!renameRefusal && reproduction && reproductionReview && expectedHeadShaForPush !== undefined && expectedHeadShaForPush !== priorHeadSha &&
         (expectedHeadShaForPush !== roundStartSha || scopeRepair?.kind === "push-merge" || priorReproduction)) {
       let previousReproduced: ReadonlySet<number> | undefined;
       let previousTurn = fixResult;
@@ -6366,7 +6376,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         if (previousReproduced && (reproduced.size <= previousReproduced.size ||
             [...previousReproduced].some((index) => !reproduced.has(index)))) break;
         previousReproduced = reproduced;
-        const followupPrompt = [prompt, renderFixReproductionRequired(decision, evidence.review)].join("\n\n");
+        const followupPrompt = [prompt, renderFixReproductionRequired(decision, reproductionReview)].join("\n\n");
         try {
           const turnReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}-reproduction`,
             systemClock.now()), fixLaneBenchmarkWork(opts.task, deps.ledgerPath), { prUrl: opts.prUrl, roundId });

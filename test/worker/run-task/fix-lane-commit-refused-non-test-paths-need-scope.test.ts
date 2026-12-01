@@ -39,7 +39,7 @@ const unrelated = posix.join(generatedDir, "unregistered.json");
 const mount = { model: "sonnet", effort: "medium" as const, maxTurns: 20, contextBudget: 120000 };
 
 async function runRound(t: TestContext, requested: string[], edits: string[], declared = "README.md",
-  { mergedScope = false, unreachableRed = false, mainHasManifest = false, scopeConflict = false, replayConflict = false, mainUpdatesInstrument = false, workerStagesInstrument = false, mainHasSource = false, semanticDowngrade = undefined as "responsive" | "unresponsive" | undefined } = {}) {
+  { mergedScope = false, unreachableRed = false, mainHasManifest = false, scopeConflict = false, replayConflict = false, mainUpdatesInstrument = false, workerStagesInstrument = false, mainHasSource = false, semanticDowngrade = undefined as "responsive" | "unresponsive" | undefined, reviewFromLedger = false } = {}) {
   const repo = gitRepo({ scope: t, kind: "fix-generated-scope" });
   repo.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
   repo.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
@@ -56,8 +56,14 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
     mkdirSync(join(repo.dir, "test/setup"), { recursive: true });
     writeFileSync(join(repo.dir, ".gitignore"), "node_modules\n");
     writeFileSync(join(repo.dir, "test/setup/tmp-hygiene.ts"), "");
-    const body = semanticDowngrade === "responsive" ? 'await import("#fixture/importer");' : "";
-    writeFileSync(join(repo.dir, scopeProof), `import { test } from "node:test";\ntest("scope proof", async () => { ${body} });\n`);
+    const body = semanticDowngrade === "responsive"
+      ? 'const { ruleSuites } = await import("#fixture/importer"); assert.deepEqual(ruleSuites, ["source-fixture"]);'
+      : "";
+    writeFileSync(join(repo.dir, scopeProof), [
+      'import assert from "node:assert/strict";',
+      'import { test } from "node:test";',
+      `test("scope proof", async () => { ${body} });`,
+    ].join("\n"));
   }
   if (requested.includes(trackedCompanion)) {
     mkdirSync(join(repo.dir, dirname(trackedCompanion)), { recursive: true });
@@ -163,12 +169,18 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
     summary: "red", testTheater: false, floorDegraded: false, capped: false, keywordOnly: false,
     planOnly: false, headSha, reviewerOutcome: "failure",
   };
+  if (reviewFromLedger) rows.push({
+    step: "review.posted", pr_url: "https://github.com/acme/remudero/pull/7", task_id: taskId,
+    head_sha: headSha, state: "failure", decision_verdict: { criteria: review.criteria },
+  });
   const result = await runFixRung({
     taskId, runId: "scope-fixture", task: { id: taskId, title: "repair baseline", files: [declared] },
     prUrl: "https://github.com/acme/remudero/pull/7", branch,
     worktreePath: repo.dir, initialSessionId: "initial", mount, settingsFile: join(repo.dir, "settings.json"),
     config: { root: configRoot, workerProviders: { harnessCommitsFix: true } } as Config,
-    budgetUsd: 1, strikeCap: 1, initialReview: review,
+    budgetUsd: 1, strikeCap: 1,
+    initialReview: reviewFromLedger ? { ...review, state: "pending", criteria: [] } : review,
+    ...(reviewFromLedger ? { ciFailures: [{ name: "ci", logTail: "ci failed" }] } : {}),
     ...(unreachableRed ? { ciFailures: [{ name: "test-slow-shard", jobId: "77", logTail: `not ok 1 - ${independentTest}` }] } : {}),
     ...(semanticDowngrade ? {
       escalationJudge: async () => ({ decision: "deliver" as const, reason: "fixture" }),
@@ -180,9 +192,10 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
     } : {}),
     reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: mount },
     deps: {
-      spawn: async () => {
+      spawn: async ({ prompt }) => {
+        const checkingReproduction = prompt.includes("REPRODUCTION REQUIRED");
         if (mergedScope) assert.equal(readFileSync(join(repo.dir, missingSource), "utf8"), sourceContent);
-        if (scopeConflict) {
+        if (scopeConflict && !checkingReproduction) {
           assert.equal(repo.git("rev-parse", "MERGE_HEAD"), repo.git("rev-parse", "origin/main"));
           writeFileSync(join(repo.dir, importer), importerContent + "export const fromMain = true;\n");
         }
@@ -440,6 +453,45 @@ test("W1-T10598 criterion 1: a clean scope merge pushes after the proof reproduc
   assert.deepEqual(check?.criteria, [{ index: 1, test: scopeProof, head: "pass", reviewed: "fail", base: "fail" }]);
   assert.deepEqual(pushes, [mergeSha]);
   assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], mergeSha);
+});
+
+test("W1-T10598 criterion 1: a scope conflict preserves the reviewed-head proof requirement", async t => {
+  for (const semanticDowngrade of ["unresponsive", "responsive"] as const) {
+    await t.test(semanticDowngrade, async t => {
+      const { result, repo, headSha, rows, pushes } = await runRound(t, [missingSource], [], importer,
+        { mergedScope: true, scopeConflict: true, semanticDowngrade });
+      const mergeSha = repo.git("rev-parse", "HEAD");
+      assert.equal(repo.git("rev-parse", "HEAD^1"), headSha);
+      assert.equal(repo.git("rev-parse", "HEAD^2"), repo.git("rev-parse", "origin/main"));
+      assert.equal(repo.git("show", `HEAD:${missingSource}`), sourceContent.trim());
+      assert.equal(rows.find(row => row.outcome === "conflict_repair_resumed")?.recovery_status, "restored");
+      assert.deepEqual(rows.find(row => row.outcome === "merged-scope-admitted")?.paths, [missingSource]);
+      const responsive = semanticDowngrade === "responsive";
+      assert.deepEqual(pushes, responsive ? [mergeSha] : []);
+      assert.equal(result.outcome, responsive ? "fixed" : "escalated", result.reason);
+      assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], responsive ? mergeSha : headSha);
+      const check = rows.find(row => row.step === "fix.reproduction_check");
+      assert.equal(check?.head_sha, mergeSha);
+      assert.equal(check?.reviewed_head_sha, headSha);
+      assert.equal(check?.state, responsive ? "reproduced" : "not-reproduced");
+      const oldTree = responsive ? "fail" : "pass";
+      assert.deepEqual(check?.criteria, [{ index: 1, test: scopeProof, head: "pass", reviewed: oldTree, base: oldTree }]);
+    });
+  }
+});
+
+test("W1-T10598 criterion 1: scope recovery uses the exact-head review from the ledger while working on CI", async t => {
+  const { repo, headSha, rows, pushes } = await runRound(t, [missingSource], [], importer, {
+    mergedScope: true, mainHasSource: true, semanticDowngrade: "unresponsive", reviewFromLedger: true,
+  });
+  assert.equal(rows.find(row => row.step === "fix.dispatch")?.mode, "ci-log");
+  assert.equal(rows.find(row => row.outcome === "merged-scope-admitted")?.supplied_by_merge, true);
+  assert.deepEqual(pushes, []);
+  assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], headSha);
+  const check = rows.find(row => row.step === "fix.reproduction_check");
+  assert.equal(check?.state, "not-reproduced");
+  assert.equal(check?.reviewed_head_sha, headSha);
+  assert.deepEqual(check?.criteria, [{ index: 1, test: scopeProof, head: "pass", reviewed: "pass", base: "pass" }]);
 });
 
 test("W1-T10598 criterion 1: an unrelated red still reruns on the same head when the worker saves a generated repair", async t => {
