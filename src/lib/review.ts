@@ -7173,10 +7173,10 @@ export function judgeReview(
             )
       : planLintRefusal !== undefined && onlyPlanLintFailed
         ? planLintRefusal
-        // Keep established structural refusals under their own status budgets. Only an actual
-        // lint violation accompanies an unmet proof, and the combined description stays bounded.
-        : planLintRefusal !== undefined && evidence.planLint?.ran === true && !structuralFailure && unmetForState.length > 0
-          ? clipTo(`${planLintRefusal} — ${generalFailureSummary.slice(FAIL_PREFIX.length)}`, STATUS_DESC_MAX)
+        // An actual lint violation is reported beside the other failure — an unmet proof or a structural refusal
+        // (W1-T15331 C2: an unreserved id beside a lint refusal hid the lint). Both halves share the status budget.
+        : planLintRefusal !== undefined && evidence.planLint?.ran === true && (structuralFailure || unmetForState.length > 0)
+          ? joinFailReasons(planLintRefusal.slice(FAIL_PREFIX.length), generalFailureSummary.slice(FAIL_PREFIX.length))
           : generalFailureSummary;
 
   return {
@@ -9112,6 +9112,15 @@ export function unknownReservationReads(findings: readonly TaskIdOwnershipFindin
  * (Standing rule 25, advisory) names its paths and resolution only when no blocking reason is present (W1-T4602). `unmetClaims` is
  * caller-filtered to VISIBLE criteria only (W1-T166), and `hiddenUnmetCount` surfaces unmet HOLDOUT criteria as a bare
  * count, this text being readable by the very worker a holdout criterion must stay hidden from. */
+/** Two failure reasons in one status description. Neither is dropped: a reason shorter than half the budget keeps
+ *  all of it, and the other takes the rest, each clipped with an ellipsis. */
+function joinFailReasons(first: string, second: string): string {
+  const separator = " — ";
+  const budget = STATUS_DESC_MAX - FAIL_PREFIX.length - separator.length;
+  const firstRoom = Math.min(first.length, Math.max(Math.floor(budget / 2), budget - second.length));
+  return `${FAIL_PREFIX}${clipTo(first, firstRoom)}${separator}${clipTo(second, budget - firstRoom)}`;
+}
+
 export function failSummary(
   unmetClaims: string[],
   testTheater: boolean,
@@ -10551,7 +10560,10 @@ function walkDiff(diff: string): DiffLine[] {
       // changed-file list (W1-T389). The `diff --git` header one branch above already set the real path, so KEEP IT.
       // Fixed in the walker rather than at each of the four consumers, which is how the next one inherits the bug. An
       // ADDED file's `--- /dev/null` is skipped rather than assigned — asserted by test/review-deletion-blind.test.ts.
-      const plus = raw.replace(/^\+\+\+\s+(?:b\/)?/, "").trim();
+      const target = raw.replace(/^\+\+\+\s+/, "").trim();
+      // W1-T15331 C1: git quotes a non-ASCII or control-character path (`+++ "b/plan/caf\303\251/x.md"`).
+      const quoted = target.startsWith('"') ? readGitQuotedPath(target) : undefined;
+      const plus = (quoted !== undefined && quoted.end === target.length ? quoted.value : target).replace(/^b\//, "");
       if (plus !== "/dev/null") file = plus;
       continue;
     }
@@ -10565,6 +10577,7 @@ function walkDiff(diff: string): DiffLine[] {
 
 /** Parse a git diff header without mistaking ` b/` inside a spaced path for the separator. */
 function diffGitHeaderPaths(line: string): [string, string] | undefined {
+  if (line.startsWith('diff --git "') || line.endsWith('"')) return quotedDiffGitHeaderPaths(line.slice("diff --git ".length));
   const prefix = "diff --git a/";
   if (!line.startsWith(prefix)) return undefined;
   const rest = line.slice(prefix.length);
@@ -10575,6 +10588,58 @@ function diffGitHeaderPaths(line: string): [string, string] | undefined {
   }
   const fallback = rest.match(/^(.+?) b\/(.+)$/);
   return fallback === null ? undefined : [fallback[1]!, fallback[2]!];
+}
+
+/** W1-T15331 C1: a header where git quoted either side (core.quotePath, the default, quotes any byte above 0x7f).
+ *  Either side may be quoted alone, as in a rename from an ASCII path. Anything else unparsable is `undefined`. */
+function quotedDiffGitHeaderPaths(rest: string): [string, string] | undefined {
+  let left: string;
+  let right: string;
+  if (rest.startsWith('"')) {
+    const quoted = readGitQuotedPath(rest);
+    if (quoted === undefined || rest[quoted.end] !== " ") return undefined;
+    left = quoted.value;
+    right = rest.slice(quoted.end + 1);
+  } else {
+    const split = rest.lastIndexOf(' "');
+    if (split < 0) return undefined;
+    left = rest.slice(0, split);
+    right = rest.slice(split + 1);
+  }
+  if (right.startsWith('"')) {
+    const quoted = readGitQuotedPath(right);
+    if (quoted === undefined || quoted.end !== right.length) return undefined;
+    right = quoted.value;
+  }
+  if (!left.startsWith("a/") || !right.startsWith("b/")) return undefined;
+  return [left.slice(2), right.slice(2)];
+}
+
+const GIT_QUOTE_ESCAPES: Readonly<Record<string, number>> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 };
+
+/** Decode one git-quoted path starting at `text[0] === '"'`: C escapes and `\ooo` octal bytes, read as UTF-8.
+ *  `end` is the index after the closing quote; `undefined` when the quote never closes or an escape is unknown. */
+function readGitQuotedPath(text: string): { value: string; end: number } | undefined {
+  const bytes: number[] = [];
+  for (let index = 1; index < text.length; index++) {
+    const char = text[index]!;
+    if (char === '"') return { value: Buffer.from(bytes).toString("utf8"), end: index + 1 };
+    if (char !== "\\") {
+      bytes.push(...Buffer.from(char, "utf8"));
+      continue;
+    }
+    const next = text[++index];
+    const octal = text.slice(index, index + 3);
+    if (/^[0-3][0-7]{2}$/.test(octal)) {
+      bytes.push(parseInt(octal, 8));
+      index += 2;
+    } else if (next !== undefined && GIT_QUOTE_ESCAPES[next] !== undefined) {
+      bytes.push(GIT_QUOTE_ESCAPES[next]);
+    } else {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 /** A plan-shard's own `files:` line, house convention: a single flow-style YAML array, `  files: [a/b.ts, c/d.ts]` —

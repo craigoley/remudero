@@ -1482,6 +1482,7 @@
     "typecheck.worktree_beat_failed": "W1-T15169: a stderr diagnostic that a worktree typecheck lock could not be beaten because it was already released or taken over; the holder runs on, and nothing reads the line.",
     "sweep.full_tail": "2026-11-29: per-step timings of a full pass from runSweep to the inbox draft rung, for an operator's read of where the pass's end spends its time; no code decides on it.",
     "wipetest.child_priority_degraded": "The daemon writes this stderr diagnostic when lowering the wipe-test child priority fails. The child still starts, and no controller reads the warning.",
-    "inbox.drafts_prune_deferred": "2026-11-28: the receipt that the draft rung's orphan prune met a busy proposal registry lock and left the prune to the next pass; the rung goes on drafting, so nothing decides on the row."
+    "inbox.drafts_prune_deferred": "2026-11-28: the receipt that the draft rung's orphan prune met a busy proposal registry lock and left the prune to the next pass; the rung goes on drafting, so nothing decides on the row.",
+    "sweep.plan_lane_diff_unread": "W1-T15331: the evidence that a plan-lane head diff read failed (a timeout or refusal) and which lane the PR kept, so a filing is never charged a full review on an unread diff; the in-memory reading decides, nothing reads the row."
   }
 }

@@ -34652,7 +34652,10 @@ function planLaneBoundForPass(deps: SweepDeps, policy: SweepPolicy, eligible: nu
   }
   return derived;
 }
-const planOnlyHeadDiffs = new Map<number, { headSha: string; planOnly: boolean | undefined }>();
+/** One head's diff classification. `undefined` is a read in flight; `"unread"` is a read that failed (a timeout, a
+ *  refusal), which is neither a plan-only nor a code diff — see {@link planLaneHeadDiffReading}. */
+type PlanOnlyHeadDiff = { headSha: string; planOnly: boolean | undefined } | { headSha: string; planOnly: "unread"; reason: string };
+const planOnlyHeadDiffs = new Map<number, PlanOnlyHeadDiff>();
 const planOnlyHeadDiffReads = new Map<string, Promise<void>>();
 const unreadPlanDiffFailuresInRun = new Set<string>();
 
@@ -34665,8 +34668,19 @@ function rememberPlanLaneEvidence(prNumber: number, headSha: string): void {
 /** Wide review admission requires head-specific filing evidence when GitHub file classification is absent. */
 export function reviewsInPlanLane(pr: Pick<OpenPrView, "prNumber" | "headSha" | "isPlanFiling" | "planFilingSource">): boolean {
   if (!planLaneNeedsHeadDiff(pr)) return pr.isPlanFiling === true;
+  const reading = planLaneHeadDiffReading(pr);
+  // W1-T15331 C3: an unread diff is not a code diff. The emitter's receipt keeps the lane origin/main gave it, so a
+  // timed-out read never registers a filing as a full review; a PR with no positive receipt keeps the code lane.
+  if (reading === "unread") return pr.planFilingSource === "emitter-ledger" && pr.isPlanFiling === true;
+  return reading === "plan";
+}
+
+/** The head diff's answer for this exact head: `plan`, `code`, `unread` (the read failed, so the diff decided
+ *  nothing), or `unobserved` (no read for this head has finished). */
+export function planLaneHeadDiffReading(pr: Pick<OpenPrView, "prNumber" | "headSha">): "plan" | "code" | "unread" | "unobserved" {
   const read = planOnlyHeadDiffs.get(pr.prNumber);
-  return read?.headSha === pr.headSha && read.planOnly === true;
+  if (read?.headSha !== pr.headSha || read.planOnly === undefined) return "unobserved";
+  return read.planOnly === "unread" ? "unread" : read.planOnly ? "plan" : "code";
 }
 
 function planLaneNeedsHeadDiff(pr: Pick<OpenPrView, "planFilingSource">): boolean {
@@ -34675,14 +34689,17 @@ function planLaneNeedsHeadDiff(pr: Pick<OpenPrView, "planFilingSource">): boolea
 
 /** Coalesces reads for an unverified head. Failed or timed-out reads leave the next pass free to retry. */
 export async function resolveUnreadPlanLanes(
-  openPrs: readonly OpenPrView[], deps: Pick<SweepDeps, "readPrHeadDiff"> & Partial<Pick<SweepDeps, "runId">>, policy: SweepPolicy, now: number,
+  openPrs: readonly OpenPrView[],
+  deps: Pick<SweepDeps, "readPrHeadDiff"> & Partial<Pick<SweepDeps, "runId" | "ledgerPath" | "appendLine" | "dryRun">>,
+  policy: SweepPolicy, now: number,
 ): Promise<void> {
   const readDiff = deps.readPrHeadDiff;
   if (readDiff === undefined) return;
   const unreadByHead = new Map<string, OpenPrView>();
   for (const pr of openPrs) {
     const runHeadKey = typeof deps.runId === "string" ? `${deps.runId}:${pr.prNumber}:${pr.headSha}` : undefined;
-    if (!planLaneNeedsHeadDiff(pr) || planOnlyHeadDiffs.get(pr.prNumber)?.headSha === pr.headSha ||
+    const known = planOnlyHeadDiffs.get(pr.prNumber);
+    if (!planLaneNeedsHeadDiff(pr) || (known?.headSha === pr.headSha && known.planOnly !== "unread") ||
         (runHeadKey !== undefined && unreadPlanDiffFailuresInRun.has(runHeadKey)) ||
         !isReviewLaneDisposition(deriveDisposition(pr, policy, now).disposition)) continue;
     const key = `${pr.prNumber}:${pr.headSha}`;
@@ -34694,16 +34711,23 @@ export async function resolveUnreadPlanLanes(
     const runHeadKey = typeof deps.runId === "string" ? `${deps.runId}:${pr.prNumber}:${pr.headSha}` : undefined;
     const existing = planOnlyHeadDiffReads.get(key);
     if (existing !== undefined) return existing;
-    const pending = { headSha: pr.headSha, planOnly: undefined };
+    // A retry of an unread head keeps its unread reading until the retry answers, so the lane holds meanwhile.
+    const previous = planOnlyHeadDiffs.get(pr.prNumber);
+    const pending: PlanOnlyHeadDiff = previous?.headSha === pr.headSha && previous.planOnly === "unread"
+      ? previous : { headSha: pr.headSha, planOnly: undefined };
     planOnlyHeadDiffs.set(pr.prNumber, pending);
     const work = (async (): Promise<void> => {
       try {
         const planOnly = planOnlyDiff(await readDiff(pr));
         if (planOnlyHeadDiffs.get(pr.prNumber) === pending) planOnlyHeadDiffs.set(pr.prNumber, { headSha: pr.headSha, planOnly });
-      } catch {
-        // An unread diff decides nothing. Keep a newer head or the reviewer's own exact classification.
+      } catch (error) {
+        // W1-T15331 C3: a failed read is its own outcome, never "code". Keep a newer head or the reviewer's own exact
+        // classification; otherwise record `unread`, which the next pass retries, and say which lane it left.
         if (runHeadKey !== undefined) unreadPlanDiffFailuresInRun.add(runHeadKey);
-        if (planOnlyHeadDiffs.get(pr.prNumber) === pending) planOnlyHeadDiffs.delete(pr.prNumber);
+        if (planOnlyHeadDiffs.get(pr.prNumber) !== pending) return;
+        const reason = String((error as Error)?.message ?? error).slice(0, 300);
+        planOnlyHeadDiffs.set(pr.prNumber, { headSha: pr.headSha, planOnly: "unread", reason });
+        recordUnreadPlanLaneDiff(pr, reason, deps);
       }
     })();
     planOnlyHeadDiffReads.set(key, work);
@@ -34713,6 +34737,18 @@ export async function resolveUnreadPlanLanes(
     return work;
   });
   await Promise.all(reads);
+}
+
+/** The evidence row for an unread head diff: what failed, and the lane the PR kept because of it. */
+function recordUnreadPlanLaneDiff(
+  pr: OpenPrView, reason: string, deps: Partial<Pick<SweepDeps, "runId" | "ledgerPath" | "appendLine" | "dryRun">>,
+): void {
+  if (deps.dryRun === true || typeof deps.ledgerPath !== "string") return;
+  (deps.appendLine ?? appendLedger)(deps.ledgerPath, {
+    run_id: deps.runId ?? "SWEEP", task_id: pr.taskId ?? `PR-${pr.prNumber}`, step: "sweep.plan_lane_diff_unread",
+    pr_number: pr.prNumber, head_sha: pr.headSha, plan_filing_source: pr.planFilingSource ?? null,
+    lane: reviewsInPlanLane(pr) ? "plan-review" : "review", reason,
+  });
 }
 
 export function resetPlanLaneHeadDiffs(): void {

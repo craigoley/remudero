@@ -156,3 +156,38 @@ test("a cross-repository filing without files reports the plan lint refusal", (t
   assert.equal(verdict.criteria[0]?.notApplicableToFiling, true);
   assert.match(verdict.summary, /lint-plan: the task proof scope is undeclared/);
 });
+
+test("a companion note under a non-ASCII plan path is still a plan-only filing", () => {
+  // git's default core.quotePath writes `plan/café/` as octal bytes inside double quotes.
+  const quoted = String.raw`"a/plan/caf\303\251/note.md" "b/plan/caf\303\251/note.md"`;
+  const note = [
+    PLAN_DIFF,
+    "diff --git " + quoted, "new file mode 100644", "--- /dev/null",
+    String.raw`+++ "b/plan/caf\303\251/note.md"`, "@@ -0,0 +1 @@", "+A companion note.",
+  ].join("\n");
+  assert.equal(planOnlyDiff(note), true);
+  // A rename from an ASCII path quotes only the destination side, and the source still counts.
+  const renamedIn = [
+    String.raw`diff --git a/src/plain.ts "b/plan/caf\303\251/plain.ts"`,
+    "similarity index 100%", "rename from src/plain.ts", String.raw`rename to "plan/caf\303\251/plain.ts"`,
+  ].join("\n");
+  assert.equal(planOnlyDiff(renamedIn), false);
+  assert.equal(planOnlyDiff(renamedIn.replace("a/src/plain.ts", "a/plan/plain.ts")), true);
+  // A quote that never closes, or an escape git never writes, is unparsable and never plan-only.
+  assert.equal(planOnlyDiff(String.raw`diff --git "a/plan/x.md "b/plan/x.md"` + "\nold mode 100644\nnew mode 100755"), false);
+  assert.equal(planOnlyDiff(String.raw`diff --git "a/plan/\qx.md" "b/plan/\qx.md"` + "\nold mode 100644\nnew mode 100755"), false);
+  assert.equal(planOnlyDiff(String.raw`diff --git "a/plan/x.md"` + "\nold mode 100644\nnew mode 100755"), false);
+  assert.equal(planOnlyDiff(String.raw`diff --git plan/x.md "b/plan/x.md"` + "\nold mode 100644\nnew mode 100755"), false);
+});
+
+test("an unreserved filing id and its plan lint refusal are both reported", (t) => {
+  const verdict = judgeReview(CRITERIA, { ...reviewEvidence(t),
+    taskDeclaredFiles: undefined,
+    reservationOwnership: [{ id: "W1-T900331", file: SHARD, kind: "unreserved" }],
+    planLint: { ran: true, label: "fixture plan lint", checked: 1, violations: ["verify: auto needs a files: list"] },
+  });
+  assert.equal(verdict.state, "failure");
+  assert.match(verdict.summary, /^remudero-review: FAIL — lint-plan: verify: auto needs a files: list — /);
+  assert.match(verdict.summary, /id W1-T900331 is not reserved/);
+  assert.ok(verdict.summary.length <= 140, verdict.summary);
+});
