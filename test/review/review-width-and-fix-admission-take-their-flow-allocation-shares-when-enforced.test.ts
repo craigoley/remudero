@@ -4,6 +4,8 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
+import { createFlowAllocationReader } from "#src/lib/flow-allocation.js";
+import { openMemoryReservation } from "#src/lib/host-memory-ledger.js";
 import { FLOW_SNAPSHOT_SUBDIR, type FlowSnapshot } from "#src/lib/flow-snapshot.js";
 import { initialReviewCapacityState, selectAdaptiveReviewWidth, selectRuntimeReviewWidth } from "#src/lib/review-capacity.js";
 import { writeProviderRoutingStatus } from "#src/lib/provider-routing-status.js";
@@ -280,6 +282,42 @@ test("W1-T15012 criterion 2: overlapping sweeps cannot take the same last review
   }
   await settled;
   assert.deepEqual(oneShot(), ["light", "full"], "a posted review frees the slot for another process");
+});
+
+test("a pending flow slot and its registered worker count once through handoff", t => {
+  const { dir, publish } = fixture(t);
+  publish(NOW, "core");
+  const location = { dir, scope: "local" as const };
+  const read = createFlowAllocationReader({ dir });
+  const count = () => {
+    const claims = sweepModule.readPendingSweepFlowClaims(location);
+    const live = read(NOW);
+    return {
+      pending: sweepModule.countPendingSweepFlowWorkers(claims, live.registeredFlowClaims).get("core"),
+      running: live.snapshots[0]?.inFlight,
+    };
+  };
+
+  for (const [lane, workerClass] of [["build", "implement"], ["fix", "fix"], ["review", "review"]] as const) {
+    const claim = sweepModule.publishPendingSweepFlowWorker(location, "core", lane);
+    assert.ok(claim);
+    t.after(claim.release);
+    assert.equal(count().pending?.[lane], 1);
+    const reservation = claim.run(() => openMemoryReservation({ workerClass }, {
+      location: () => location, instance: () => ({ name: "core", hostUnique: true }),
+    }));
+    assert.equal(reservation.published, true);
+    try {
+      const registered = count();
+      assert.equal(registered.pending, undefined);
+      assert.equal(registered.running?.[lane], 1);
+    } finally {
+      reservation.releaseOccupancy();
+    }
+    assert.equal(count().pending?.[lane], 1, "a retry retains the lane when its prior reservation releases");
+    claim.release();
+    assert.equal(count().pending, undefined);
+  }
 });
 
 test("separate sweep processes cannot take the same last fix slot", t => {

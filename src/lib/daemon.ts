@@ -5,7 +5,7 @@ import { GH_CHECK_IDENTITY_UNREADABLE } from "./poll-read-retry.js";
 import { computeFlowAllocation, createFlowAllocationReader, readFlowAllocationMode, type FlowAllocationReading } from "./flow-allocation.js";
 import type { DaemonHandoff, HandoffAttempt } from "./daemon-handoff.js";
 import { dirname, join } from "node:path";
-import { defaultInstance } from "./host-memory-ledger.js";
+import { defaultInstance, defaultMemoryLedgerLocation, withMemoryAdmissionLock } from "./host-memory-ledger.js";
 import type { LedgerRecord } from "./retro.js";
 import type { ReleaseEvidence } from "./operator-release.js";
 /** Scheduler core (W1-T12a): headless loop; launchd lives in lib/launchd.ts (W1-T12b).
@@ -133,7 +133,10 @@ import type { CostGovernorResult, LightPassScopeName, MemoryGovernorResult, Queu
 import {
   DEFAULT_SWEEP_POLICY,
   readSweepFlowPlan,
-  readPendingSweepFlowReviews,
+  readPendingSweepFlowClaims,
+  countPendingSweepFlowWorkers,
+  type SweepFlowWorkerClaim,
+  publishPendingSweepFlowWorker,
   sweepFlowPeerOverage,
   drainInboxDraftBatches,
   detectStaleBody,
@@ -5774,29 +5777,30 @@ export async function runDaemon(
     ? defaultInstance(dirname(dirname(deps.fleetLane.ledgerPath))).name : undefined);
   const useSharedFlowPlan = flowAllocationMode === "enforce" &&
     (deps.readFlowAllocation === undefined || deps.flowAllocationLocation !== undefined);
-  const observeFlow = (read: NonNullable<DaemonDeps["readFlowAllocation"]>) => {
+  const flowLocation = useSharedFlowPlan ? deps.flowAllocationLocation ?? defaultMemoryLedgerLocation() : undefined;
+  const observeFlow = (read: NonNullable<DaemonDeps["readFlowAllocation"]>, readOnly = false) => {
     const now = daemonClock.now();
     const hostWorkerBudget = DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget;
     const wipLimit = opts.wipLimit ?? DEFAULT_SWEEP_POLICY.wipLimit;
     let observation: FlowAllocationReading;
     let plan: ReturnType<typeof readSweepFlowPlan>;
-    let pendingReviews: ReturnType<typeof readPendingSweepFlowReviews> | undefined;
+    let pendingWorkers: ReturnType<typeof countPendingSweepFlowWorkers> | undefined;
     try {
       observation = read(now);
       if (useSharedFlowPlan) {
         plan = readSweepFlowPlan({ now, snapshots: observation.snapshots, hostWorkerBudget, wipLimit,
-          location: deps.flowAllocationLocation });
+          location: flowLocation, readOnly });
         if (plan !== undefined) {
-          pendingReviews = readPendingSweepFlowReviews(deps.flowAllocationLocation);
-          // A hosted review acquires its memory reservation before releasing its pending claim.
+          const claims = readPendingSweepFlowClaims(flowLocation);
           observation = read(now);
+          pendingWorkers = countPendingSweepFlowWorkers(claims, observation.registeredFlowClaims);
         }
       }
     } catch (error) {
       // An unreadable allocation leaves the legacy lane budget in force. The tick row records the read failure.
       observation = { snapshots: [], unreadable_snapshots: 0, snapshot_read_error: reportingFaultDetail(error) };
     }
-    const { snapshots, ...reading } = observation;
+    const { snapshots, registeredFlowClaims: _registered, ...reading } = observation;
     const allocation = computeFlowAllocation({ snapshots: useSharedFlowPlan ? [] : snapshots, now,
       mode: flowAllocationMode, hostWorkerBudget, wipLimit });
     if (plan !== undefined) {
@@ -5806,11 +5810,11 @@ export async function runDaemon(
       allocation.unallocated = hostWorkerBudget - plan.instances.reduce((sum, row) =>
         sum + row.shares.build + row.shares.review + row.shares.fix, 0);
     }
-    return { allocation, snapshots, reading, pendingReviews };
+    return { allocation, snapshots, reading, pendingWorkers };
   };
   const enforceBuildShare = (room: number, buildsInFlight: number, observed?: ReturnType<typeof observeFlow>) => {
     if (room <= 0 || flowAllocationMode !== "enforce" || flowInstance === undefined || !readFlowAllocation) return { budget: room };
-    const { allocation, snapshots, pendingReviews } = (useSharedFlowPlan ? undefined : observed) ?? observeFlow(readFlowAllocation);
+    const { allocation, snapshots, pendingWorkers } = observed ?? observeFlow(readFlowAllocation);
     const local = snapshots.find(row => row.snapshot.instance === flowInstance);
     const running = local?.inFlight;
     // A valid host plan has already assigned its slots. A new peer needs a share in the next plan.
@@ -5823,16 +5827,17 @@ export async function runDaemon(
         in_flight_target: opts.wipLimit ?? DEFAULT_SWEEP_POLICY.wipLimit,
         build_held: true,
       } : undefined);
-    const peerOverage = useSharedFlowPlan ? sweepFlowPeerOverage(snapshots, allocation.instances, flowInstance, pendingReviews) : 0;
+    const peerOverage = useSharedFlowPlan ? sweepFlowPeerOverage(snapshots, allocation.instances, flowInstance, pendingWorkers) : 0;
+    const pending = pendingWorkers?.get(flowInstance);
     const overage = planned === undefined ? 0 : peerOverage + Math.max(0,
-      (running?.review ?? 0) + (pendingReviews?.get(flowInstance) ?? 0) + (running?.fix ?? 0) -
+      (running?.review ?? 0) + (pending?.review ?? 0) + (running?.fix ?? 0) + (pending?.fix ?? 0) -
       planned.shares.review - planned.shares.fix);
     const instance = planned === undefined ? undefined : {
       ...planned, shares: { ...planned.shares, build: Math.max(0, planned.shares.build - overage) },
     };
     const stages = local?.snapshot.stages;
     return laneDispatchDecision({ laneCount: room, flowAllocation: {
-      mode: allocation.mode, instance, buildsInFlight: Math.max(buildsInFlight, running?.build ?? 0),
+      mode: allocation.mode, instance, buildsInFlight: Math.max(buildsInFlight, (running?.build ?? 0) + (pending?.build ?? 0)),
       reviewBacklog: stages ? stages.fleet.awaiting_review + stages.operator.awaiting_review : 0,
     } });
   };
@@ -9800,7 +9805,7 @@ export async function runDaemon(
       const room = tickExpedite
         ? Math.min(1, Math.max(0, Math.min(laneCount, tickLaneTarget) - occupiedTasks.length - targetJobReserve()))
         : Math.max(0, Math.min(wipBudget, tickLaneTarget) - occupiedTasks.length - targetJobReserve());
-      const { budget, flowHold } = enforceBuildShare(room, occupiedTasks.length, tickFlow);
+      const { budget, flowHold } = enforceBuildShare(room, occupiedTasks.length, useSharedFlowPlan ? undefined : tickFlow);
       if (flowHold) {
         log("daemon.admission_held", { surface: "dispatch", ...flowHold });
         idleLaneTickHold = { reason: flowHold.reason };
@@ -10712,6 +10717,7 @@ export async function runDaemon(
     const lanes = { inFlight: 0 };
     sweepRetrigger.lanesInFlight = () => lanes.inFlight;
     const stopTicker = startInFlightTicker(deps, pollIntervalMs, log, "dispatch", diskHeadroomLatch, sweepRetrigger, headroomSampler).stop;
+    const pendingFlowBuilds = new Map<string, SweepFlowWorkerClaim>();
     const admitAtStart = (task: Task, lane: number, isRefill: boolean): boolean => {
       const refill = isRefill ? refillAdmissions.get(task) : undefined;
       let refillGovernor: QueueGovernorResult | undefined;
@@ -10802,6 +10808,32 @@ export async function runDaemon(
         if (isRefill) sampleLaneChange();
         return false;
       }
+      if (flowLocation && readFlowAllocation && flowInstance !== undefined && !forcedNext) {
+        const observed = observeFlow(readFlowAllocation);
+        if (observed.allocation.instances.length > 0) {
+          let slot: SweepFlowWorkerClaim | undefined;
+          try {
+            slot = withMemoryAdmissionLock(() => {
+              const current = observeFlow(readFlowAllocation, true);
+              if (current.allocation.instances.length === 0) return undefined;
+              if (enforceBuildShare(1, inFlightTasks.size, current).budget === 0) return undefined;
+              return publishPendingSweepFlowWorker(flowLocation, flowInstance, "build");
+            }, flowLocation);
+          } catch (error) {
+            log(isRefill ? "dispatch.lane_refill_held" : "daemon.admission_held", {
+              task: task.id, lane, reason: reportingFaultDetail(error), surface: "dispatch",
+            });
+            return false;
+          }
+          if (slot === undefined) {
+            log(isRefill ? "dispatch.lane_refill_held" : "daemon.admission_held", {
+              task: task.id, lane, reason: "flow allocation", surface: "dispatch",
+            });
+            return false;
+          }
+          pendingFlowBuilds.set(task.id, slot);
+        }
+      }
       preparedStartTimes.set(task.id, startedAtMs);
       if (refillGovernor) expeditePastWip = { task, governor: refillGovernor };
       return true;
@@ -10887,7 +10919,10 @@ export async function runDaemon(
         expeditePastWip = undefined;
       }
       // Launched synchronously, as the pool launches it; a synchronous throw is this lane's rejection, settled too.
-      const lane = new Promise<RunResult>((done) => done(launchLane()));
+      const slot = pendingFlowBuilds.get(id);
+      pendingFlowBuilds.delete(id);
+      const launched = new Promise<RunResult>((done) => done(slot === undefined ? launchLane() : slot.run(launchLane)));
+      const lane = slot === undefined ? launched : launched.finally(slot.release);
       if (expedited) settleExpeditePastWip(id, lane, () => boundRunId);
       return lane;
       // Preserve the current worker-boundary handoff; a reservation never preempts it.

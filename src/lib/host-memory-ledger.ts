@@ -25,6 +25,7 @@
  * diagnostic. A ledger failure never fails, delays or alters a worker start.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
@@ -81,6 +82,7 @@ export interface MemoryReservationEntry {
   /** The process holding the occupancy. Its verified exit ends the occupancy (a crashed worker). */
   owner: ProcessIdentity;
   workerClass: WorkerClass;
+  flowClaimId?: string;
   entry_kind?: "bundle" | "tsx";
   estimateMib: number;
   estimateSource: EstimateSource;
@@ -542,6 +544,12 @@ function mergeAndPersist(ctx: Context, entry: MemoryReservationEntry, deps: Host
   } : entry);
 }
 
+const flowWorkerClaim = new AsyncLocalStorage<{ id: string; instance: string; dir: string; workerClass: WorkerClass }>();
+
+export function withFlowWorkerClaim<T>(claim: NonNullable<ReturnType<typeof flowWorkerClaim.getStore>>, operation: () => T): T {
+  return flowWorkerClaim.run(claim, operation);
+}
+
 const NOOP_HANDLE: MemoryReservationHandle = { id: undefined, published: false, bindRoot: () => undefined, releaseOccupancy: () => undefined };
 
 /**
@@ -576,6 +584,10 @@ export function openMemoryReservation(input: OpenReservationInput, deps: HostMem
       roots: [],
       tree: [],
     };
+    const claim = flowWorkerClaim.getStore();
+    if (claim?.workerClass === input.workerClass && claim.instance === ctx.instance.name && claim.dir === ctx.dir) {
+      entry.flowClaimId = claim.id;
+    }
     rememberOwn(ctx, entry);
   } catch (error) {
     recordError(deps, "open", error);

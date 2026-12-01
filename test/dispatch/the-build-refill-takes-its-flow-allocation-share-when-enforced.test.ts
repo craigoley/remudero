@@ -11,7 +11,7 @@ import { runDaemon } from "#src/lib/daemon.js";
 import { computeFlowAllocation, type ObservedFlowSnapshot } from "#src/lib/flow-allocation.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
-import { DEFAULT_SWEEP_POLICY, readSweepFlowPlan } from "#src/lib/sweep.js";
+import { claimFixAdmissionForPr, countPendingSweepFlowWorkers, DEFAULT_SWEEP_POLICY, readPendingSweepFlowClaims, readSweepFlowPlan } from "#src/lib/sweep.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
@@ -118,10 +118,12 @@ test("W1-T15011 criterion 1: the daemon rechecks the live build share when concu
     { mode: "shadow", reading: one, expected: 3 },
     { mode: "enforce", reading: one, expected: 1, shared: true },
     { mode: "enforce", reading: one, expected: 0, shared: true, newPeer: true },
-    { mode: "enforce", reading: one, expected: 0, shared: true, rollover: true },
+    { mode: "enforce", reading: one, expected: 0, shared: true, rollover: "review" },
+    { mode: "enforce", reading: one, expected: 0, shared: true, rollover: "fix" },
   ] as const) {
     const rollover = "rollover" in scenario;
-    let pendingClaim: string | undefined;
+    const pendingFix = rollover && scenario.rollover === "fix";
+    let releasePending: (() => void) | undefined;
     writeFileSync(policy, `sweep: { flowAllocation: { mode: { value: ${scenario.mode}, origin: proposal } } }\n`);
     const running = new Map<string, (result: RunResult) => void>();
     const started: string[] = [];
@@ -167,9 +169,9 @@ test("W1-T15011 criterion 1: the daemon rechecks the live build share when concu
         const hostWorkerBudget = DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget;
         const incumbent: ObservedFlowSnapshot = {
           ...zero, snapshot: { ...zero.snapshot, instance: "incumbent", stages: {
-            ...zero.snapshot.stages, fleet: { ...zero.snapshot.stages.fleet, failing: 0 },
+            ...zero.snapshot.stages, fleet: { ...zero.snapshot.stages.fleet, failing: pendingFix ? 6 : 0 },
           } },
-          inFlight: { review: 7, build: 0, fix: 0 },
+          inFlight: { review: pendingFix ? 6 : 7, build: 0, fix: pendingFix ? 1 : 0 },
         };
         const idlePeer: ObservedFlowSnapshot = {
           ...one, snapshot: { ...one.snapshot, runnableTasks: 0, stages: {
@@ -185,14 +187,28 @@ test("W1-T15011 criterion 1: the daemon rechecks the live build share when concu
         readSweepFlowPlan({ location, now: first, snapshots: publish(first), hostWorkerBudget, wipLimit: base.wipLimit });
         const old = readSweepFlowPlan({ location, now: next, snapshots: publish(next), hostWorkerBudget, wipLimit: base.wipLimit });
         assert.equal(old?.expiresAt, now);
-        assert.equal(old?.instances.find(row => row.instance === "incumbent")?.shares.review, 8);
-        const id = randomUUID();
-        const dir = join(location.dir, ".sweep-flow-reviews");
-        mkdirSync(dir);
-        pendingClaim = join(dir, `${id}.lock`);
-        writeFileSync(pendingClaim, JSON.stringify({
-          instance: "incumbent", run_id: id, pid: process.pid, host: hostname(), startedAt: new Date().toISOString(),
-        }));
+        const oldShares = old?.instances.find(row => row.instance === "incumbent")?.shares;
+        assert.ok(oldShares);
+        assert.equal(oldShares.review + oldShares.fix, 8);
+        if (pendingFix) {
+          assert.equal(oldShares.fix, 2);
+          const grant = claimFixAdmissionForPr(join(location.dir, "fix-admission"), {
+            prNumber: 1, prUrl: "https://github.com/o/r/pull/1", headSha: "head-1", lastActivityAt: new Date(next).toISOString(),
+            reviewState: "failure", checksState: "red", priorStrikes: 0, unmetCriteria: [], autoMergeArmed: false,
+          }, () => ({ admitted: true }), undefined, undefined, { limit: oldShares.fix, location, instance: "incumbent" });
+          assert.ok(grant.admitted);
+          releasePending = grant.release;
+          assert.deepEqual(countPendingSweepFlowWorkers(readPendingSweepFlowClaims(location)).get("incumbent"), { build: 0, review: 0, fix: 1 });
+        } else {
+          const id = randomUUID();
+          const dir = join(location.dir, ".sweep-flow-reviews");
+          mkdirSync(dir);
+          const pendingClaim = join(dir, `${id}.lock`);
+          writeFileSync(pendingClaim, JSON.stringify({
+            instance: "incumbent", run_id: id, pid: process.pid, host: hostname(), startedAt: new Date().toISOString(),
+          }));
+          releasePending = () => unlinkSync(pendingClaim);
+        }
         snapshots = [incumbent, { ...idlePeer, snapshot: { ...idlePeer.snapshot, runnableTasks: 1 } }];
       } else if (location !== undefined) {
         const hostWorkerBudget = DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget;
@@ -229,16 +245,21 @@ test("W1-T15011 criterion 1: the daemon rechecks the live build share when concu
         assert.ok(tickHolds.some(row => row?.build_share === 0 && row.open_pull_requests === scenario.reading.snapshot.open.total &&
           row.in_flight_target === 24));
       }
-      if (rollover && pendingClaim !== undefined && location !== undefined) {
+      if (rollover && releasePending !== undefined && location !== undefined) {
         const current = readSweepFlowPlan({ location, now: now + 1, snapshots: [], readOnly: true,
           hostWorkerBudget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget, wipLimit: base.wipLimit });
-        assert.equal(current?.instances.find(row => row.instance === "incumbent")?.shares.review, 7);
+        const newShares = current?.instances.find(row => row.instance === "incumbent")?.shares;
+        assert.ok(newShares);
+        assert.equal(newShares.review + newShares.fix, 7);
         assert.equal(current?.instances.find(row => row.instance === "core")?.shares.build, 1);
-        unlinkSync(pendingClaim);
+        releasePending();
+        releasePending = undefined;
+        assert.equal(countPendingSweepFlowWorkers(readPendingSweepFlowClaims(location)).has("incumbent"), false);
         for (let i = 0; i < 10 && started.length === initial.length; i++) await setImmediate();
-        assert.equal(started.length - initial.length, 1, "the new plan admits the peer build after the pending review releases");
+        assert.equal(started.length - initial.length, 1, "the new plan admits the peer build after the pending worker releases");
       }
     } finally {
+      releasePending?.();
       stopped = true;
       for (const id of running.keys()) finish(id);
       await run;

@@ -150,12 +150,15 @@ function parsedSnapshot(text: string, name: string): FlowSnapshot | undefined {
 const RESERVATION_LANE = new Map<WorkerClass, FlowLane>([["implement", "build"], ["review", "review"], ["fix", "fix"]]);
 
 /** Read the reservation files without updating the memory admission reader's reset tracking. */
-function readOccupiedLanes(dir: string): Map<string, Record<FlowLane, number>> | undefined {
+function readOccupiedLanes(dir: string): {
+  occupied: Map<string, Record<FlowLane, number>>; registeredFlowClaims: ReadonlySet<string>;
+} | undefined {
   try {
     const identityPath = join(dir, ".ledger-id");
     const identity = readFileSync(identityPath, "utf8").trim();
     if (!identity) return undefined;
     const occupied = new Map<string, Record<FlowLane, number>>();
+    const registeredFlowClaims = new Set<string>();
     const files = readdirSync(dir, { withFileTypes: true });
     for (const file of files) {
       if (!file.isFile() || !file.name.endsWith(".json")) continue;
@@ -167,8 +170,9 @@ function readOccupiedLanes(dir: string): Map<string, Record<FlowLane, number>> |
       const counts = occupied.get(entry.instance) ?? laneCounts();
       counts[lane]++;
       occupied.set(entry.instance, counts);
+      if (typeof entry.flowClaimId === "string") registeredFlowClaims.add(entry.flowClaimId);
     }
-    return readFileSync(identityPath, "utf8").trim() === identity ? occupied : undefined;
+    return readFileSync(identityPath, "utf8").trim() === identity ? { occupied, registeredFlowClaims } : undefined;
   } catch (error) {
     void error; // Missing, replaced or unreadable reservation storage leaves occupancy unknown on this tick.
     return undefined;
@@ -204,6 +208,7 @@ function sampleOccupiedLanes(observed: Observation, now: number, windowHours: nu
 
 export interface FlowAllocationReading {
   snapshots: ObservedFlowSnapshot[];
+  registeredFlowClaims?: ReadonlySet<string>;
   unreadable_snapshots: number;
   snapshot_read_error?: string;
 }
@@ -225,7 +230,8 @@ export function createFlowAllocationReader(options: { dir?: string } = {}): (now
       // Distinguish a failed directory read from a readable directory with no snapshots yet.
       return { snapshots, unreadable_snapshots, snapshot_read_error: (error as NodeJS.ErrnoException)?.code ?? String(error) };
     }
-    const occupied = files.length > 0 ? readOccupiedLanes(hostDir) : undefined;
+    const occupancy = files.length > 0 ? readOccupiedLanes(hostDir) : undefined;
+    const occupied = occupancy?.occupied;
     const seen = new Set<string>();
     for (const name of files) {
       let snapshot: FlowSnapshot | undefined;
@@ -258,6 +264,6 @@ export function createFlowAllocationReader(options: { dir?: string } = {}): (now
       snapshots.push({ snapshot, passIntervalMs, inFlight, ...(averageOccupiedLanes ? { averageOccupiedLanes } : {}) });
     }
     for (const instance of prior.keys()) if (!seen.has(instance)) prior.delete(instance);
-    return { snapshots, unreadable_snapshots };
+    return { snapshots, unreadable_snapshots, registeredFlowClaims: occupancy?.registeredFlowClaims };
   };
 }
