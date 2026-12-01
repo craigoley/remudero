@@ -176,7 +176,7 @@ test("W1-T15578: the native renewal points both Claude config directories at the
         return: async () => { closed++; },
       } satisfies UsageProbeSession;
     };
-    await renewClaudeCredentialNatively(root, { runQuery });
+    await renewClaudeCredentialNatively(root, runQuery);
     assert.equal(env?.CLAUDE_CONFIG_DIR, root);
     assert.equal(env?.CLAUDE_SECURESTORAGE_CONFIG_DIR, root);
     assert.equal(closed, 1, "the renewal session is torn down");
@@ -192,7 +192,7 @@ test("W1-T15578: the usage probe runs the early refresher before it reads usage"
       const order: string[] = [];
       const outcomes: ClaudeFleetEarlyRefresh[] = [];
       const runQuery: UsageProbeQueryFn = () => ({
-        initializationResult: async () => { order.push("init"); },
+        initializationResult: async () => { order.push("initialized"); },
         usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => { order.push("usage"); return {}; },
         return: async () => undefined,
       });
@@ -208,7 +208,7 @@ test("W1-T15578: the usage probe runs the early refresher before it reads usage"
       });
       await session.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET!();
       await session.return?.();
-      assert.deepEqual(order, ["refresh", "init", "usage"]);
+      assert.deepEqual(order, ["refresh", "initialized", "usage"]);
       assert.deepEqual(outcomes, [fail ? { kind: "refused", reasonClass: "early-refresh-threw" } : { kind: "fresh", expiresAtMs: 1 }]);
     }
   } finally {

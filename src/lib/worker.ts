@@ -4123,10 +4123,11 @@ async function waitForUsageCredentialRefresh(path: string, wait: UsageCredential
  * store; waits for the copy to hold a renewed expiry, then tears the session down. It never reads or logs a token. */
 export async function renewClaudeCredentialNatively(
   stagingDir: string,
-  deps: { runQuery?: UsageProbeQueryFn; refresh?: UsageCredentialRefreshWait; claudeExecutable?: SpawnWorkerArgs["claudeExecutable"] } = {},
+  runQuery?: UsageProbeQueryFn,
+  context: Pick<NonNullable<Parameters<typeof openUsageProbeSession>[1]>, "refresh" | "claudeExecutable"> = {},
 ): Promise<void> {
-  if (deps.runQuery === undefined) assertLiveSpawnAllowed("renewClaudeCredentialNatively (SDK credential renewal)");
-  const q = deps.runQuery ?? ((p: Parameters<UsageProbeQueryFn>[0]) => query(p as never) as unknown as UsageProbeSession);
+  if (runQuery === undefined) assertLiveSpawnAllowed("renewClaudeCredentialNatively (SDK credential renewal)");
+  const q = runQuery ?? ((p: Parameters<UsageProbeQueryFn>[0]) => query(p as never) as unknown as UsageProbeSession);
   const options: Parameters<UsageProbeQueryFn>[0]["options"] = {
     settingSources: [],
     ...workerMcpProbeBoundary(),
@@ -4134,7 +4135,7 @@ export async function renewClaudeCredentialNatively(
   };
   try {
     options.pathToClaudeCodeExecutable =
-      resolveClaudeExecutable(deps.claudeExecutable?.cache ?? claudeExecutableCache, deps.claudeExecutable?.deps);
+      resolveClaudeExecutable(context.claudeExecutable?.cache ?? claudeExecutableCache, context.claudeExecutable?.deps);
   } catch {
     // Deliberately empty, as in openUsageProbeSession: the SDK then resolves its own binary.
   }
@@ -4144,7 +4145,7 @@ export async function renewClaudeCredentialNatively(
   try {
     session = q({ prompt: emptyUsagePrompt(untilClosed), options });
     await session.initializationResult?.();
-    await waitForUsageCredentialRefresh(join(stagingDir, ".credentials.json"), { maxWaitMs: 30_000, ...deps.refresh });
+    await waitForUsageCredentialRefresh(join(stagingDir, ".credentials.json"), { maxWaitMs: 30_000, ...context.refresh });
   } finally {
     closeInput();
     await session?.return?.(undefined);
@@ -4211,7 +4212,7 @@ export function openUsageProbeSession(
       const realHome = context.realHome ?? homedir();
       earlyRefresh = () => refreshClaudeFleetCredentialEarly({
         realHome,
-        renew: (stagingDir) => renewClaudeCredentialNatively(stagingDir, { claudeExecutable: context.claudeExecutable }),
+        renew: (stagingDir) => renewClaudeCredentialNatively(stagingDir, undefined, { claudeExecutable: context.claudeExecutable }),
       });
     }
     if (!usageHasEnvironmentAuthentication(options.env)) {

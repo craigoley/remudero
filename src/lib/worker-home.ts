@@ -424,7 +424,7 @@ export async function refreshClaudeFleetCredentialEarly(opts: {
     held.push(lock);
   }
   const heartbeat = setInterval(() => {
-    const now = new Date();
+    const now = clock.now() / 1000;
     for (const lock of held) {
       try {
         utimesSync(lock, now, now);
