@@ -58,6 +58,21 @@ export function reviewJudgeOf(
  *  step still names its task and run. It is another pull request's only when a complete field says so; otherwise it may hold
  *  this PR's judge, and the history is unread for this PR. */
 export function tornLineMayBeThisPr(line: string, pr: { prUrl: string; taskId?: string }): boolean {
+  // C5: a short write leaves no newline, so the next append joins the torn prefix on one line. Every appended row opens
+  // `{"ts":"` (appendLedger writes `ts` first), so each such opening starts one row: each is judged on its own fields, never
+  // the joined row's, and one whose complete step is no review history holds no judge.
+  return tornRowsOf(line).some((row) => mayHoldReviewHistory(row) && tornRowMayBeThisPr(row, pr));
+}
+
+/** C5: the rows a ledger line holds, split where a row opens. A line holds more than one only when a torn write was joined. */
+export function tornRowsOf(line: string): string[] {
+  return line.split(/(?=\{"ts":")/).filter((row) => row !== "");
+}
+
+const mayHoldReviewHistory = (row: string): boolean =>
+  /"step":"review\.(?:posted|reviewer)"/.test(row) || !/"step":"[^"]*"/.test(row);
+
+function tornRowMayBeThisPr(line: string, pr: { prUrl: string; taskId?: string }): boolean {
   // A field's complete JSON string literal, compared as written: no parse, so a torn escape attributes nothing.
   const field = (name: string): string | undefined => new RegExp(`"${name}":("(?:[^"\\\\]|\\\\.)*")`).exec(line)?.[1];
   const prUrl = field("pr_url");

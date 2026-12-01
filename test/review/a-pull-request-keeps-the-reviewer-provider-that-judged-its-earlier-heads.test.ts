@@ -409,7 +409,8 @@ async function tornSecondJudgeAddsNoExclusion(): Promise<void> {
   const torn = codexPosted.slice(0, codexPosted.indexOf('"head_sha"') + 14);
   const withTorn = async (line: string): Promise<{ pr: ReviewDispatchPr | undefined; reason: unknown }> => {
     const d = sweepDeps(judged(1, "claude"));
-    writeFileSync(d.ledgerPath, line + "\n", { flag: "a" });
+    // A short write leaves no newline (src/lib/ledger.ts appendLedger): the sweep's own next append joins the torn row.
+    writeFileSync(d.ledgerPath, line, { flag: "a" });
     await runSweep([viewFor()], d, DEFAULT_SWEEP_POLICY);
     return { pr: d.reviewed[0], reason: d.reviewed[0]?.stickyReviewerRow?.reason };
   };
@@ -478,7 +479,8 @@ test("W1-T15447 a verdict torn before its step is unreadable history", async () 
   assert.ok(!/"step":"[^"]*"/.test(torn), "setup sanity: the torn line names no complete step");
   const withTorn = async (line: string): Promise<{ pr: ReviewDispatchPr | undefined; reason: unknown }> => {
     const d = sweepDeps(judged(1, "claude"));
-    writeFileSync(d.ledgerPath, line + "\n", { flag: "a" });
+    // A short write leaves no newline (src/lib/ledger.ts appendLedger): the sweep's own next append joins the torn row.
+    writeFileSync(d.ledgerPath, line, { flag: "a" });
     await runSweep([viewFor()], d, DEFAULT_SWEEP_POLICY);
     return { pr: d.reviewed[0], reason: d.reviewed[0]?.stickyReviewerRow?.reason };
   };
@@ -493,4 +495,38 @@ test("W1-T15447 a verdict torn before its step is unreadable history", async () 
   const polling = JSON.stringify({ ts: new Date(NOW - 60_000).toISOString(), run_id: "review-PR21342-9", task_id: "W1-T15342",
     step: "ci.polling", detail: "xxxxxxxx" });
   assert.deepEqual((await withTorn(polling.slice(0, -6))).pr?.excludeProviders, ["codex"]);
+  // The join is real: the torn prefix and the next row share one line of the ledger.
+  const d = sweepDeps(judged(1, "claude"));
+  writeFileSync(d.ledgerPath, torn, { flag: "a" });
+  await runSweep([viewFor()], d, DEFAULT_SWEEP_POLICY);
+  const joined = readFileSync(d.ledgerPath, "utf8").split("\n").find((l) => l.startsWith(torn));
+  assert.ok(joined !== undefined && joined.length > torn.length && joined.slice(torn.length).startsWith('{"ts":"'),
+    `setup sanity: the next append joins the torn row: ${joined}`);
+});
+
+test("W1-T15447 a complete row appended onto a torn verdict leaves the history unread", async () => {
+  // C5: a short write tears this PR's Codex verdict before its step and leaves no newline; the next append is a complete
+  // review row of ANOTHER pull request. The joined line has that row's complete step and pr_url, so neither may hide the tear:
+  // the torn prefix is this PR's possible second judge, so no exclusion is added and the row says the history is unread.
+  const codexPosted = JSON.stringify({ ts: new Date(NOW - 10 * 60_000).toISOString(), host: "h", actor_pid: 1, ...judged(2, "codex")[1] });
+  const torn = codexPosted.slice(0, codexPosted.indexOf('"step"') + 5);
+  const otherVerdict: Row = { ...judged(3, "claude")[1], run_id: "review-PR29999-3", task_id: "W1-T29999",
+    pr_url: "https://github.com/o/r/pull/29999" };
+  const withJoined = async (prefix: string): Promise<{ pr: ReviewDispatchPr | undefined; reason: unknown; line: string | undefined }> => {
+    const d = sweepDeps(judged(1, "claude"));
+    writeFileSync(d.ledgerPath, prefix, { flag: "a" });
+    appendLedger(d.ledgerPath, otherVerdict as never);
+    const line = readFileSync(d.ledgerPath, "utf8").split("\n").find((l) => l.startsWith(prefix));
+    await runSweep([viewFor()], d, DEFAULT_SWEEP_POLICY);
+    return { pr: d.reviewed[0], reason: d.reviewed[0]?.stickyReviewerRow?.reason, line };
+  };
+  const mine = await withJoined(torn);
+  assert.ok(mine.line !== undefined && /"step":"review\.posted"/.test(mine.line.slice(torn.length)), `setup sanity: one joined line: ${mine.line}`);
+  assert.throws(() => JSON.parse(mine.line!), "setup sanity: the joined line is no single row");
+  assert.ok(mine.pr !== undefined, "the review is dispatched");
+  assert.equal(mine.pr.excludeProviders, undefined, "a torn verdict joined to a complete row adds no exclusion");
+  assert.equal(mine.reason, "a reviewer history row of this pull request is torn");
+  // Positive control: the same join under another pull request's torn prefix leaves this PR's history whole.
+  const other = await withJoined(torn.replaceAll("review-PR21342-", "review-PR29998-").replaceAll("W1-T15342", "W1-T29998"));
+  assert.deepEqual(other.pr?.excludeProviders, ["codex"], "another PR's torn row keeps claude");
 });

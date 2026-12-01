@@ -2983,8 +2983,10 @@ const primaryShadowEpisodeMemo = createLedgerRotationMemo(rows => rows.filter(is
 // C5: a row torn before its step is complete names no step, so the step pattern alone would drop it unparsed, before the
 // torn-row check could see it. Every ledger row writes `step` among its first fields (appendLedger), so a line with no
 // complete `"step":"..."` field is admitted too: parsed whole it is no history row (`where` drops it), torn it reaches
-// `onTorn`. A torn line whose complete step is another step's is no review history, and stays dropped.
-const STICKY_HISTORY_LINE = /"step":"review\.(?:posted|reviewer)"|^(?!.*"step":"[^"]*")/;
+// `onTorn`. A torn line whose complete step is another step's is no review history, and stays dropped. A short write leaves
+// no newline, so the next append joins the torn prefix, and that row's complete step would hide the tear: a line where a
+// second row opens (`{"ts":"`, appendLedger's first field) is admitted too, and tornLineMayBeThisPr judges each row of it.
+const STICKY_HISTORY_LINE = /"step":"review\.(?:posted|reviewer)"|^(?!.*"step":"[^"]*")|.\{"ts":"/;
 const isStickyHistoryRow = (row: Record<string, unknown>): boolean => row.step === "review.posted" || row.step === "review.reviewer";
 const stickyHistoryFields = (row: Record<string, unknown>): Record<string, unknown> => {
   const provenance = row.evaluator_provenance as { provider?: unknown; sessionId?: unknown; servedModel?: unknown } | undefined;
@@ -2997,7 +2999,7 @@ const stickyHistoryFields = (row: Record<string, unknown>): Record<string, unkno
   };
 };
 const stickyReviewerHistoryMemo = createLedgerRotationMemo(rows => rows.filter(isStickyHistoryRow).map(stickyHistoryFields), {
-  holder: "sweep-sticky-reviewer-history", durableDigest: { reducerVersion: "sticky-reviewer-history-v3" },
+  holder: "sweep-sticky-reviewer-history", durableDigest: { reducerVersion: "sticky-reviewer-history-v4" },
   pattern: STICKY_HISTORY_LINE, requireObjects: true,
 });
 /** The rotated union's sticky history and its torn history lines, or undefined when a file of it is unread: an unread
