@@ -26446,12 +26446,26 @@ async function runSweepPinned(
   const fullReviewQueueDepth = fullReviewCandidates?.length;
   if (fullReviewQueueDepth !== undefined) noteIdleReviewDemand(fullReviewQueueDepth, openPrs.length, now);
   const flowShares = deps.repairAdmissionSurface === "light" ? undefined : readSweepFlowShares(deps, policy);
-  const fullReviewLanes = fullReviewQueueDepth === undefined
+  const measurePassReviewWidth = (queueDepth: number | undefined, at: number, share?: number) => queueDepth === undefined
     ? undefined
-    : effectiveReviewWidth(deps, policy, fullReviewQueueDepth, now, ledgerLines, fullRepairActiveWorkers, memoryPass, flowShares?.review);
-  // W1-T9498: this full pass's review reservations, read live: its planned reviews while its pool can still start
-  // them, less those settled. Its pool counts each start and settle below.
-  const fullReviews = { planned: Math.min(fullReviewQueueDepth ?? 0, fullReviewLanes ?? 0), started: 0, settled: 0, pulling: true };
+    : effectiveReviewWidth(deps, policy, queueDepth, at, ledgerLines, fullRepairActiveWorkers, memoryPass, share);
+  const fullReviewLanes = measurePassReviewWidth(fullReviewQueueDepth, now, flowShares?.review);
+  let measuredFullWidth = fullReviewLanes;
+  let measuredFlow = flowShares;
+  const readPassReviewWidth = (fallbackQueueDepth?: number) => {
+    const at = deps.now?.() ?? systemClock.now();
+    const current = deps.repairAdmissionSurface === "light" ? undefined : readSweepFlowShares(deps, policy, at);
+    const changed = current?.review !== measuredFlow?.review || current?.expiresAt !== measuredFlow?.expiresAt;
+    if (changed || (measuredFullWidth === undefined && fallbackQueueDepth !== undefined)) {
+      measuredFullWidth = measurePassReviewWidth(fullReviewQueueDepth ?? fallbackQueueDepth, changed ? at : now, current?.review);
+      measuredFlow = current;
+    }
+    return { width: measuredFullWidth, current };
+  };
+  // Charge future work at the current width. Work already started keeps its charge until settlement.
+  const fullReviews = { started: 0, settled: 0, pulling: true, overtaken: 0 };
+  const plannedFullReviews = (width = fullReviewLanes ?? 0) =>
+    Math.max(0, Math.min(fullReviewQueueDepth ?? 0, width) - fullReviews.overtaken);
   const waitSinceMs = (pr: OpenPrView, review: boolean): number => { // W1-T9582: the current blocker's since, else last activity.
     const priorBlocker = priorBlockerByPr.get(pr.prNumber);
     const at = priorBlocker?.since !== undefined && (priorBlocker.blocker === "awaiting-review") === review
@@ -26465,7 +26479,7 @@ async function runSweepPinned(
   const fullReviewQueue = orderPendingReviewsNeedsPersonLast((fullReviewCandidates ?? []).map((candidate) => ({ pr: candidate })), fullNeedsPerson,
     fullQueuedAt, reviewIsExpedited)
     .filter(({ pr }) => fullExpediteFits(pr))
-    .slice(0, fullReviews.planned).map(({ pr }) => ({ prNumber: pr.prNumber, sinceMs: waitSinceMs(pr, true) }));
+    .slice(0, plannedFullReviews()).map(({ pr }) => ({ prNumber: pr.prNumber, sinceMs: waitSinceMs(pr, true) }));
   const fullRepairAdmission =
     fullRepairActiveWorkers === undefined || fullReviewQueueDepth === undefined || fullReviewLanes === undefined
       ? undefined
@@ -26477,9 +26491,11 @@ async function runSweepPinned(
           readFlowFixShare: () => readSweepFlowShares(deps, policy)?.fix,
           flowScope: deps.ledgerPath,
           activeWorkers: fullRepairActiveWorkers,
-          reviewReservations: fullReviews.planned,
-          readReviewReservations: () =>
-            (fullReviews.pulling ? Math.max(fullReviews.planned, fullReviews.started) : fullReviews.started) - fullReviews.settled,
+          reviewReservations: plannedFullReviews(),
+          readReviewReservations: () => {
+            const planned = fullReviews.pulling ? plannedFullReviews(readPassReviewWidth().width) : 0;
+            return Math.max(planned, fullReviews.started) - fullReviews.settled;
+          },
           log,
           reviewQueue: fullReviewQueue,
           waitSinceMs: (pr) => waitSinceMs(pr, false),
@@ -32259,19 +32275,10 @@ async function runSweepPinned(
     jobs: orderedReviews.filter((job) => !reviewsInPlanLane(job.pr) && !heldReReviews.has(job)), next: 0, cls: "review",
   };
   const planLane: ReviewLane = { jobs: orderedReviews.filter((job) => reviewsInPlanLane(job.pr)), next: 0, cls: "plan-review" };
-  fullReviews.planned = Math.max(0, fullReviews.planned - overtakenReviews.size);
-  const measureReviewLanes = (at: number, share: number | undefined) => effectiveReviewWidth(deps, policy,
-    fullReviewQueueDepth ?? codeLane.jobs.length, at, ledgerLines, fullRepairActiveWorkers, memoryPass, share);
-  let widthFlow = flowShares;
-  let measuredReviewLanes = fullReviewLanes ?? measureReviewLanes(now, flowShares?.review);
+  fullReviews.overtaken = overtakenReviews.size;
   const reviewWidthAtPull = () => {
-    const at = deps.now?.() ?? systemClock.now();
-    const current = deps.repairAdmissionSurface === "light" ? undefined : readSweepFlowShares(deps, policy, at);
-    if (current?.review !== widthFlow?.review || current?.expiresAt !== widthFlow?.expiresAt) {
-      measuredReviewLanes = measureReviewLanes(at, current?.review);
-      widthFlow = current;
-    }
-    return { width: Math.max(0, measuredReviewLanes - overtakenReviews.size), current };
+    const { width, current } = readPassReviewWidth(codeLane.jobs.length);
+    return { width: Math.max(0, (width ?? 0) - fullReviews.overtaken), current };
   };
   const { width: reviewLanes, current: reviewFlow } = reviewWidthAtPull();
   const postReview = deps.postReview;

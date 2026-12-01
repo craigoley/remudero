@@ -57,7 +57,7 @@ function fixture(t: TestContext) {
   let pass = 0;
   let dispositions: Array<Record<string, unknown>> = [];
   async function sweep(at: number, name = "core", surface: "light" | "full" = "light", suppliedBoard?: OpenPrView[],
-    opts: { dryRun?: boolean; timeAfterPlan?: number; postReview?: SweepDeps["postReview"] } = {}) {
+    opts: { dryRun?: boolean; timeAfterPlan?: number; headroomMib?: number; postReview?: SweepDeps["postReview"] } = {}) {
     const root = join(dir, String(++pass));
     const rows: Array<Record<string, unknown>> = [];
     const started: number[] = [];
@@ -80,7 +80,8 @@ function fixture(t: TestContext) {
       },
       arm: () => {}, close: () => {}, escalate: () => {}, dispatchFix: () => {},
       postReview: opts.postReview ?? (head => { started.push(head.prNumber); }),
-      readActiveWorkerCount: () => 1, readFixPressure: pressure,
+      readActiveWorkerCount: () => 1,
+      readFixPressure: () => ({ ...pressure(), availableMib: opts.headroomMib ?? pressure().availableMib }),
       selectAdaptiveReviewWidth: input => selectRuntimeReviewWidth({
         ...input, activeWorkers: input.activeWorkers ?? 1, root, policy: policy.reviewCapacity,
         baseWidth: policy.reviewLanes, minWidth: policy.reviewLaneMin, maxWidth: policy.reviewLaneMax, log: () => {},
@@ -448,6 +449,29 @@ test("a pass restores ordinary review and repair admission when its host plan ex
     assert.equal(expired.started, legacy.started, surface);
     assert.deepEqual(acted(), legacyActions, surface);
   }
+});
+
+test("a full sweep recharges its planned reviews at ordinary width before admitting a fix after expiry", async t => {
+  const { mode, publish, sweep, dispositions } = fixture(t);
+  const at = NOW + MINUTE;
+  mode("enforce");
+  publish(NOW);
+  await sweep(NOW, "core", "full", [pr(100)]);
+  publish(at);
+  const red: OpenPrView = {
+    ...pr(21407), lastActivityAt: iso(at), taskId: "W1-T21407", checksState: "red", reviewState: "pending",
+    redRequiredChecks: ["ci"], ciFailures: [{ name: "ci", logTail: "assertion failed at this head" }],
+  };
+  const board = [...Array.from({ length: 6 }, (_, i) => pr(21401 + i)), red];
+  const opts = { timeAfterPlan: NOW + 3 * MINUTE + 1, headroomMib: 4608 };
+  const repairActed = () => dispositions().some(row => row.pr_number === red.prNumber && row.acted === true);
+  const expired = await sweep(at, "core", "full", board, opts);
+  assert.equal(expired.review, 5, "the pass really started with five planned reviews");
+  assert.ok(repairActed(), "ordinary review charges leave room for the repair");
+  mode("shadow");
+  const legacy = await sweep(at, "core", "full", board, opts);
+  assert.equal(legacy.review, 2);
+  assert.ok(repairActed());
 });
 
 test("a peer's running workers above its plan reduce the room left on the host", async t => {
