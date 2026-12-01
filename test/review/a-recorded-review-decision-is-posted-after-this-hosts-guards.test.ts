@@ -63,7 +63,7 @@ const HOST = {
 interface Run { result: Awaited<ReturnType<typeof runReview>>; ledger: Array<Record<string, unknown>>; calls: string[] }
 
 interface PostOpts {
-  hostCode?: string; changed?: readonly string[]; hostStale?: boolean; requireSemanticReview?: boolean;
+  hostCode?: string; changed?: readonly string[] | "throws" | "real git"; hostStale?: boolean; requireSemanticReview?: boolean;
   /** The head GitHub serves when the poster re-reads the PR right before its post. Default: the recorded head. */
   headAtPost?: string;
 }
@@ -101,7 +101,10 @@ async function postRecorded(rec: ReviewDecisionRecord, opts: PostOpts = {}): Pro
         ? { status: "stale", codeSha: hostCode, originMainSha: "e".repeat(40), reason: "origin/main moved" }
         : { status: "fresh", codeSha: hostCode, originMainSha: hostCode, advance: "none" },
       ...(opts.requireSemanticReview === true ? { requireSemanticReview: true } : {}),
-      recordedCodeChangedPaths: async () => opts.changed,
+      ...(opts.changed === "real git" ? {} : { recordedCodeChangedPaths: async () => {
+        if (opts.changed === "throws") throw new Error("bad object c0dec0de");
+        return opts.changed as readonly string[] | undefined;
+      } }),
       recordedDecision: rec,
       ledgerPath,
       runId: "RUN-T15439",
@@ -154,6 +157,12 @@ test("W1-T15439 a recorded decision judged by other reviewer code is refused whe
   assert.deepEqual(statusPosts(material.calls, "success"), [], "no success is posted");
   const unreadable = await postRecorded(record(), { hostCode: "e".repeat(40), changed: undefined });
   assert.match(unreadable.result.verdictWithheld ?? "", /is unreadable/);
+  const threw = await postRecorded(record(), { hostCode: "e".repeat(40), changed: "throws" });
+  assert.match(threw.result.verdictWithheld ?? "", /is unreadable: bad object c0dec0de/);
+  // The default reads the diff with git in this checkout, where neither fixture sha exists: unreadable, so refused.
+  const realGit = await postRecorded(record(), { hostCode: "e".repeat(40), changed: "real git" });
+  assert.match(realGit.result.verdictWithheld ?? "", /is unreadable: /);
+  assert.deepEqual(statusPosts(realGit.calls, "success"), []);
   const stale = await postRecorded(record({ reviewer_code: { status: "stale", codeSha: CODE_SHA, reason: "origin/main moved" } }));
   assert.match(stale.result.verdictWithheld ?? "", /judged by stale reviewer code/);
 });

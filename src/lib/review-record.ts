@@ -328,9 +328,18 @@ export async function recordedReviewerCodeRefusal(
   }
   const recordedSha = record.reviewer_code.codeSha;
   if (here.codeSha === recordedSha) return undefined;
-  let paths: readonly string[] | undefined;
-  try { paths = await changedPaths(recordedSha, here.codeSha); } catch { paths = undefined; }
-  if (paths === undefined) return `the reviewer code diff ${recordedSha.slice(0, 12)}..${here.codeSha.slice(0, 12)} is unreadable`;
+  // A thrown read and an answer of no paths both refuse; the thrown one names its error.
+  let read: { ok: true; paths: readonly string[] | undefined } | { ok: false; reason: string };
+  try {
+    read = { ok: true, paths: await changedPaths(recordedSha, here.codeSha) };
+  } catch (error) {
+    read = { ok: false, reason: String((error as Error)?.message ?? error).slice(0, 200) };
+  }
+  const paths = read.ok ? read.paths : undefined;
+  if (paths === undefined) {
+    return `the reviewer code diff ${recordedSha.slice(0, 12)}..${here.codeSha.slice(0, 12)} is unreadable` +
+      (read.ok ? "" : `: ${read.reason}`);
+  }
   if (advanceIsMaterial(paths)) {
     return `recorded decision was judged by reviewer code ${recordedSha.slice(0, 12)}; this host runs ${here.codeSha.slice(0, 12)}, ` +
       `and the change between them touches reviewer code`;

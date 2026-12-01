@@ -1873,6 +1873,9 @@ export async function runReview(host: ReviewCommandHost, args: {
     Object.assign(preparedDecision, { judge: (evidence: Parameters<PreparedReview["judge"]>[0]) =>
       hostedProofs.judge(hostJudge, evidence) });
   }
+  // W1-T15439: a recorded decision's verdict is the binding one; its proofs ran where it was judged, so this host's
+  // judge returns it unchanged and runs no proof.
+  if (recorded !== undefined) Object.assign(preparedDecision, { judge: async () => structuredClone(recorded.verdict) });
   const proofExecutions = hostedProofs?.executions ?? preparedDecision.proofExecutions;
   // W1-T9970: read once per review; a reviewer-image re-review of this head is its own decision.
   const runtimeImageSha = args.runtimeImageSha === undefined ? readRuntimeImageSha() : args.runtimeImageSha ?? undefined;
@@ -2376,8 +2379,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   // returned "lint-plan aborted". Judging that would post a binding FAILURE nothing judged (#18803, 2026-11-16).
   const abortedAtLint = laneAbortedResult("plan-lint", planLint);
   if (abortedAtLint !== undefined) return abortedAtLint;
-  // W1-T15439: a recorded decision's verdict is the binding one; its proofs ran where it was judged.
-  const computed = recorded !== undefined ? structuredClone(recorded.verdict) : await preparedDecision.judge({
+  const computed = await preparedDecision.judge({
     ...proofEvidence, planLint, semantic, semanticClauses, reviewerUnable,
     diff, report,
     target: { owner, repo },
