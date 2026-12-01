@@ -150,6 +150,17 @@ export function renderProofDialectPage(grammar, headerRe, bulletRe, dialect, nar
   lines.push("");
   for (const r of dialect.unitTest.refusals) lines.push(`- REFUSED (${r.when}) -- ${r.message}`);
   lines.push("");
+  lines.push("## Tracked-file proofs");
+  lines.push("");
+  lines.push("Use `file state: absent in <path>` to prove a path is absent from the commit.");
+  lines.push("Use `file state: line-count <N> b<base64url UTF-8 line> in <path>` to count exact physical lines. Use `b` for a blank line and count zero when the line should be absent.");
+  lines.push("For a long or non-UTF-8 line, use `h<SHA-256 of the original line bytes>` in place of the literal encoding.");
+  lines.push("Use `file state: entry <Git mode> <object ID> in <path>` to check both fields of a tracked Git entry.");
+  lines.push("Append ` and grep: <pattern> in <same-path>` or ` and byte grep: <base64url bytes> in <same-path>` to require both checks. This grep searches the committed blob, including the recorded target path for a symlink.");
+  lines.push("Use `byte grep: <base64url bytes> in <path>` to search a committed file for a literal byte sequence.");
+  lines.push("For a path with spaces or other punctuation, use `encoded:<base64url of the original Git path bytes>` in a file-state check.");
+  lines.push("Use `unit test file: encoded:<base64url UTF-8 path>` to name a test file whose path is ambiguous as plain text.");
+  lines.push("");
   lines.push("## Scenario-narrative bounds (`SCENARIO_NARRATIVE_BOUNDS`)");
   lines.push("");
   lines.push(
@@ -168,10 +179,13 @@ export function renderProofDialectPage(grammar, headerRe, bulletRe, dialect, nar
   lines.push("");
   lines.push("## Examples");
   lines.push("");
-  lines.push("Two PASS examples, run through the real parser by `test/proof-dialect-doc.test.ts`:");
+  lines.push("PASS examples, run through the real parser by `test/proof-dialect-doc.test.ts`:");
   lines.push("");
   lines.push("- PASS `grep: someSymbol( in src/lib/review.ts`");
   lines.push("- PASS `unit test: test/proof-grammar.test.ts`");
+  lines.push("- PASS `file state: absent in retired.txt`");
+  lines.push("- PASS `file state: line-count 0 b in build.sh`");
+  lines.push("- PASS `file state: line-count 1 bcmVhZHk in config.txt and grep: ready in config.txt`");
   lines.push("");
   lines.push("Every `grep:` refusal above, restated as one example proof per row:");
   lines.push("");
