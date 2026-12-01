@@ -10,7 +10,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -481,6 +481,17 @@ test("W1-T15040 criterion 2: restoring a duplicate keeps the executable grep and
   }
 });
 
+test("W1-T15040 criterion 2: restoring a symlink retains the grep for its tracked target", { skip: process.platform === "win32" }, async () => {
+  const git = gitFixture({ linkTarget: "actual-config.txt" });
+  try {
+    assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+    const [criterion] = parseAcceptanceBlock(git.prs[0]!.body!);
+    assert.match(criterion?.proof ?? "", /^file state: entry 120000 [a-f0-9]{40} in config-link\.txt and grep: actual-config\\.txt in config-link\.txt$/);
+  } finally {
+    git.cleanup();
+  }
+});
+
 test("W1-T15040 criterion 2: a restored non-UTF-8 line retains a byte grep", async (t) => {
   const cases = [
     { name: "one exact match", duplicate: false, paddingBytes: 0, state: undefined },
@@ -863,7 +874,7 @@ function revertRequest(offendingSha: string): MainRepairRevertRequest {
 }
 
 /** A real origin + clone: a green commit, the offending merge, and (for a conflict) a later edit. */
-function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file" | "line" | "blank-line" | "long-line" | "large-file-line"; duplicate?: boolean; marker?: string; byteLine?: boolean; paddingBytes?: number; path?: string; modeOnly?: boolean } = {}) {
+function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file" | "line" | "blank-line" | "long-line" | "large-file-line"; duplicate?: boolean; marker?: string; byteLine?: boolean; paddingBytes?: number; path?: string; modeOnly?: boolean; linkTarget?: string } = {}) {
   const root = tmpRoot();
   const originFixture = gitRepo({ bare: true, kind: "t6403-origin" });
   const origin = originFixture.dir;
@@ -888,9 +899,14 @@ function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file"
   const censusFile = join(repoDir, opts.addition === "line" ? opts.path ?? "census.txt" : "census.txt");
   if (opts.path) mkdirSync(dirname(join(repoDir, opts.path)), { recursive: true });
   writeFileSync(censusFile, clean, encoding);
+  if (opts.linkTarget) {
+    writeFileSync(join(repoDir, opts.linkTarget), "the actual configuration\n");
+    symlinkSync(opts.linkTarget, join(repoDir, "config-link.txt"));
+  }
   run(repoDir, "add", ".");
   run(repoDir, "commit", "--quiet", "-m", "green");
-  if (opts.modeOnly) chmodSync(censusFile, 0o755);
+  if (opts.linkTarget) run(repoDir, "rm", "config-link.txt");
+  else if (opts.modeOnly) chmodSync(censusFile, 0o755);
   else if (opts.addition === "file" || opts.addition === "empty-file") {
     writeFileSync(join(repoDir, opts.path ?? "added.txt"), opts.addition === "file" ? "introduced by #10092\n" : "");
   } else if (opts.addition === "line") writeFileSync(censusFile, "recorded 33/53\nintroduced by #10092\n");

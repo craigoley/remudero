@@ -26,7 +26,7 @@ import { defaultIsPidAlive } from "./drain-lock.js";
 import { sameHost } from "./host-identity.js";
 import { isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { observeProofFileInside, type ProofFileObservation } from "./proof-file-read.js";
-import { BYTE_GREP_DIALECT, decodeFileStatePath, executeFileStateCheckAsync, FILE_STATE_DIALECT, parseByteGrep, parseFileStateCheck, type FileStateCheck } from "./file-state-proof.js";
+import { BYTE_GREP_DIALECT, decodeFileStatePath, executeFileStateCheckAsync, FILE_STATE_DIALECT, parseByteGrep, parseFileStateCheck, type FileStateCheck, type TrackedLinkGrep } from "./file-state-proof.js";
 import { appendLedger } from "./ledger.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { combinedStatusRestArgs, prStateFromRest, singlePrRestArgs, type GhApiFetcher, type RestPullRow } from "./open-prs-rest.js";
@@ -4331,6 +4331,15 @@ function timedProofChild(proof: WhitelistedProof, fixedMs: number): TimedProofCh
   };
 }
 
+/** A grep paired with a symlink entry searches the recorded Git target without following it. */
+export function proofTrackedLinkGrep(proof: WhitelistedProof): TrackedLinkGrep | undefined {
+  if (proof.fileState?.kind !== "entry" || proof.fileState.mode !== "120000" || !proof.requiredGrep) return;
+  const grep = proof.requiredGrep;
+  return grep.fileState?.kind === "byte-grep"
+    ? { pattern: grep.fileState.literal, fixed: true }
+    : { pattern: grep.args[2], fixed: false };
+}
+
 /** Run the review's external work asynchronously, then use the existing verdict classifier. */
 export async function execWhitelistedProofAsync(
   whitelisted: WhitelistedProof,
@@ -4340,8 +4349,9 @@ export async function execWhitelistedProofAsync(
   deps: ProofExecutionDeps = {},
 ): Promise<ReturnType<ProofExecutor>> {
   if (whitelisted.fileState) {
-    if (whitelisted.requiredGrep && await execWhitelistedProofAsync(whitelisted.requiredGrep, cwd, timeoutMs, spawn, deps) !== "pass") return "fail";
-    return executeFileStateCheckAsync(whitelisted.fileState, cwd);
+    const linkGrep = proofTrackedLinkGrep(whitelisted);
+    if (whitelisted.requiredGrep && !linkGrep && await execWhitelistedProofAsync(whitelisted.requiredGrep, cwd, timeoutMs, spawn, deps) !== "pass") return "fail";
+    return executeFileStateCheckAsync(whitelisted.fileState, cwd, linkGrep);
   }
   const vitestNameFiltered = whitelisted.nameFiltered === true && whitelisted.runner === "vitest";
   let args = whitelisted.args as readonly string[];

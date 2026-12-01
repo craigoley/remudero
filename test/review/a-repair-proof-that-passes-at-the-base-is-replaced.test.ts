@@ -8,7 +8,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -114,6 +114,31 @@ test("tracked-file proofs compare exact committed lines and literal paths", asyn
   assert.ok(parsedLong?.fileState);
   assert.equal(fileStateProofText(parsedLong.fileState), longCheck);
   assert.deepEqual(await readRevertTreeChecks(repo.dir), [], "a checkout with no origin/main has no tree comparison");
+});
+
+test("a symlink compound checks the recorded target and never reads the destination", { skip: process.platform === "win32" }, async (t) => {
+  const repo = gitRepo({ scope: t });
+  const path = "config-link.txt";
+  const target = "actual-config.txt";
+  const other = "destination only";
+  writeFileSync(join(repo.dir, target), other);
+  symlinkSync(target, join(repo.dir, path));
+  repo.git("add", ".");
+  repo.git("commit", "-qm", "record a symlink");
+  const entry = fileStateProofText({ kind: "entry", path, mode: "120000", oid: repo.git("rev-parse", `HEAD:${path}`) });
+  for (const [pattern, expected] of [[target, "pass"], [other, "fail"]]) {
+    const byteGrep = fileStateProofText({ kind: "byte-grep", path, literal: pattern });
+    const proof = parseWhitelistedProof(`${entry} and ${byteGrep}`);
+    assert.ok(proof?.requiredGrep);
+    assert.equal(await execWhitelistedProofAsync(proof, repo.dir), expected);
+  }
+  const proof = parseWhitelistedProof(`${entry} and grep: destination only in ${path}`);
+  assert.ok(proof?.requiredGrep);
+  assert.equal(await execWhitelistedProofAsync(proof, repo.dir), "fail");
+  const regular = parseWhitelistedProof(`byte grep: ${Buffer.from(other).toString("base64url")} in ${path}`);
+  assert.ok(regular?.fileState);
+  assert.equal(executeFileStateCheckCli(regular.fileState, repo.dir), "fail");
+  assert.equal(await execWhitelistedProofAsync(regular, repo.dir), "fail");
 });
 
 test("byte grep distinguishes the original Git bytes from decoded replacement characters", async (t) => {

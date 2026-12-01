@@ -186,13 +186,27 @@ function matchingLines(check: Extract<FileStateCheck, { expected: number }>, tex
   return check.kind === "line-count" ? fileLineCount(text, check.line) : byteStringLineCount(text, check.digest);
 }
 
-function byteGrepArgs(dir: string, literal: string, path: string): string[] {
+export type TrackedLinkGrep = { pattern: string; fixed: boolean };
+
+function trackedGrepArgs(dir: string, grep: TrackedLinkGrep, source: readonly string[]): string[] {
   const patternFile = join(dir, "pattern");
-  writeFileSync(patternFile, Buffer.from(`${literal}\n`, "latin1"), { flag: "wx", mode: 0o600 });
-  return ["grep", "--no-textconv", "-a", "-F", "-q", "-f", patternFile, "HEAD", "--", path];
+  writeFileSync(patternFile, Buffer.from(`${grep.pattern}\n`, grep.fixed ? "latin1" : "utf8"), { flag: "wx", mode: 0o600 });
+  return ["grep", "--no-textconv", "-a", grep.fixed ? "-F" : "-G", "-q", "-f", patternFile, ...source];
 }
 
-function byteGrepMiss(error: unknown): boolean {
+function trackedGrepSource(
+  check: FileStateCheck,
+  entry: ReturnType<typeof matchingTreeEntry>,
+  linkGrep: TrackedLinkGrep | undefined,
+): { grep: TrackedLinkGrep; source: string[] } | undefined {
+  if (check.kind === "entry" && check.mode === "120000" && linkGrep) {
+    if (entry?.mode === check.mode && entry.oid === check.oid) return { grep: linkGrep, source: [entry.oid] };
+  } else if (check.kind === "byte-grep" && (entry?.mode === "100644" || entry?.mode === "100755")) {
+    return { grep: { pattern: check.literal, fixed: true }, source: ["HEAD", "--", check.path] };
+  }
+}
+
+function trackedGrepMiss(error: unknown): boolean {
   const exit = error as { status?: number; code?: number; stderr?: string | Buffer };
   // Git can use exit 1 for an unreadable blob too. Only a silent miss is evidence.
   const stderr = (exit.stderr ?? "").toString().trim();
@@ -202,19 +216,20 @@ function byteGrepMiss(error: unknown): boolean {
 const BYTE_GREP_OPTIONS = { ...GIT_OPTIONS, env: { ...GIT_OPTIONS.env, LC_ALL: "C" } };
 
 /** Synchronous entry used by the standalone check-proof command. */
-export function executeFileStateCheckCli(check: FileStateCheck, cwd: string): "pass" | "fail" {
+export function executeFileStateCheckCli(check: FileStateCheck, cwd: string, linkGrep?: TrackedLinkGrep): "pass" | "fail" {
   const tree = hostWorktreeGit(cwd, fileStateTreeArgs(check), TREE_OPTIONS);
   const entry = matchingTreeEntry(tree, check);
   if (check.kind === "absent") return entry === undefined ? "pass" : "fail";
-  if (check.kind === "entry") return entry?.mode === check.mode && entry.oid === check.oid ? "pass" : "fail";
-  if (check.kind === "byte-grep") {
-    if (entry?.mode !== "100644" && entry?.mode !== "100755") return "fail";
+  if (check.kind === "entry" && linkGrep === undefined) return entry?.mode === check.mode && entry.oid === check.oid ? "pass" : "fail";
+  if (check.kind === "byte-grep" || check.kind === "entry") {
+    const grep = trackedGrepSource(check, entry, linkGrep);
+    if (grep === undefined) return "fail";
     const dir = makeTempDir("proof-grep-bytes");
     try {
-      hostWorktreeGit(cwd, byteGrepArgs(dir, check.literal, check.path), BYTE_GREP_OPTIONS);
+      hostWorktreeGit(cwd, trackedGrepArgs(dir, grep.grep, grep.source), BYTE_GREP_OPTIONS);
       return "pass";
     } catch (error) {
-      if (byteGrepMiss(error)) return "fail";
+      if (trackedGrepMiss(error)) return "fail";
       throw error;
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -226,19 +241,20 @@ export function executeFileStateCheckCli(check: FileStateCheck, cwd: string): "p
   return matchingLines(check, text) === check.expected ? "pass" : "fail";
 }
 
-export async function executeFileStateCheckAsync(check: FileStateCheck, cwd: string): Promise<"pass" | "fail"> {
+export async function executeFileStateCheckAsync(check: FileStateCheck, cwd: string, linkGrep?: TrackedLinkGrep): Promise<"pass" | "fail"> {
   const tree = await hostWorktreeGitAsync(cwd, fileStateTreeArgs(check), TREE_OPTIONS);
   const entry = matchingTreeEntry(tree, check);
   if (check.kind === "absent") return entry === undefined ? "pass" : "fail";
-  if (check.kind === "entry") return entry?.mode === check.mode && entry.oid === check.oid ? "pass" : "fail";
-  if (check.kind === "byte-grep") {
-    if (entry?.mode !== "100644" && entry?.mode !== "100755") return "fail";
+  if (check.kind === "entry" && linkGrep === undefined) return entry?.mode === check.mode && entry.oid === check.oid ? "pass" : "fail";
+  if (check.kind === "byte-grep" || check.kind === "entry") {
+    const grep = trackedGrepSource(check, entry, linkGrep);
+    if (grep === undefined) return "fail";
     const dir = makeTempDir("proof-grep-bytes");
     try {
-      await hostWorktreeGitAsync(cwd, byteGrepArgs(dir, check.literal, check.path), BYTE_GREP_OPTIONS);
+      await hostWorktreeGitAsync(cwd, trackedGrepArgs(dir, grep.grep, grep.source), BYTE_GREP_OPTIONS);
       return "pass";
     } catch (error) {
-      if (byteGrepMiss(error)) return "fail";
+      if (trackedGrepMiss(error)) return "fail";
       throw error;
     } finally {
       rmSync(dir, { recursive: true, force: true });

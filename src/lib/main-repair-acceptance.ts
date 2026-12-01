@@ -281,10 +281,18 @@ function* revertProofGroups(
     };
   }
   const restoredEntries = new Map(
-    (evidence.treeChecks ?? []).filter((check) => check.kind === "entry" && check.rawPath === undefined).map((check) => [check.path, check]),
+    (evidence.treeChecks ?? []).flatMap((check) =>
+      check.kind === "entry" && check.rawPath === undefined ? [[check.path, check] as const] : []),
   );
   for (const anchor of diffAnchorCandidates(evidence.revertDiff, readFile, evidence.revertDiffBytes)) {
     const claim = `reverting ${sha} restores its parent's ${anchor.path}`;
+    const entry = restoredEntries.get(anchor.path);
+    const entryProof = entry && fileStateProofText(entry);
+    // The diff shows a symlink's recorded target. Search that Git blob without dereferencing the link.
+    if (entry?.mode === "120000" && entryProof) {
+      yield { kind: "diff-anchor", criteria: [{ claim, proof: `${entryProof} and ${anchor.proof}` }] };
+      continue;
+    }
     yield { kind: "diff-anchor", criteria: [{ claim, proof: anchor.proof }] };
     const criterion = anchor.byteLine === undefined
       ? lineCountCriterion(anchor.path, anchor.literal, readFile(anchor.path))
@@ -292,8 +300,6 @@ function* revertProofGroups(
     // A restored duplicate can leave the grep true on both trees. Keep executing it and require the restored count too.
     if (criterion) yield { kind: "diff-anchor", criteria: [{ claim, proof: `${criterion.proof} and ${anchor.proof}` }] };
     // The entry pins the entire restored blob when it is too large to count or the count cannot be graded.
-    const entry = restoredEntries.get(anchor.path);
-    const entryProof = entry && fileStateProofText(entry);
     if (entryProof) yield { kind: "diff-anchor", criteria: [{ claim, proof: `${entryProof} and ${anchor.proof}` }] };
   }
   const suites = revertDiffTestCriteria(evidence.revertDiff);
