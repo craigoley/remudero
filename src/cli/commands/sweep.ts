@@ -743,7 +743,7 @@ export function reviewerCodeAdvanceFor(
     postPending: (pr) => postReviewPending({
       owner: at.owner, repo: at.repo, sha: pr.headSha, taskId: reviewLedgerKeyFor(pr.taskId, pr.prNumber), runId: at.runId,
       ledgerPath: at.ledgerPath, prUrl: pr.prUrl, reviewInputDigest: pr.reviewInputDigest, reviewEngineRevision: REVIEW_ENGINE_REVISION,
-      fetchLifecycle: () => fetchPrLifecycleAsync(pr.prUrl), judgeReviewerCode: judge,
+      fetchLifecycle: () => fetchPrLifecycleAsync(pr.prUrl), judgeReviewerCode: judge, requeueOnly: true,
     }),
   };
 }

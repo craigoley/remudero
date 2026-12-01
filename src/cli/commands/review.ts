@@ -1747,7 +1747,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   // names this process's pid, which the sweep sharing this process cannot judge. Hold the exact head from before that
   // claim until every return or throw from this attempt has settled. Holds are counted, so the hold an enclosing
   // reviewCommand already took on this head stays in place for its own outer finally.
-  const releaseHeadClaim = args.shadow ? undefined : holdReviewOfHead({ prUrl, headSha });
+  const releaseHeadClaim = args.shadow ? undefined : holdReviewOfHead({ prUrl, headSha }, { ledgerPath: args.ledgerPath, runId: args.runId });
   try {
   // W1-T913 (fb-1784901239119-1be356, PR #707): post `remudero-review=pending` the MOMENT this
   // head is detected as needing review — before the diff fetch, the advisory reviewer spawn or
@@ -4181,7 +4181,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     let claimPosted = false;
     // W1-T15005: held from before the claim is posted, so no read of the ledger ever finds this claim unheld; released
     // in the outer command's finally, after materialization and the review.
-    if (!shadow) deps.onReviewClaim?.(holdReviewOfHead({ headSha: view.headRefOid, prUrl: view.url }));
+    if (!shadow) deps.onReviewClaim?.(holdReviewOfHead({ headSha: view.headRefOid, prUrl: view.url }, { ledgerPath, runId }));
     if (!shadow) try {
       const claimLedger = await readLedgerUnionRecords(dirname(ledgerPath), {
         selectRotation: () => false,

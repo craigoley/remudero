@@ -32,7 +32,7 @@ import { bearerTokenId } from "./panel-actions.js";
 import type { LastSeenStore } from "./last-seen.js";
 import { buildRecapEvents, type RecapEvent } from "./recap.js";
 import { computeGlanceSpend, type GlanceSpend } from "./glance.js";
-import { FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, REVIEW_HELD_PASS_STEPS, REVIEW_RUN_SETTLED_STEPS } from "./sweep.js";
+import { FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, REVIEW_HELD_PASS_STEPS, REVIEW_RUN_SETTLED_STEPS, reviewRowNamesRun } from "./sweep.js";
 import { REVIEW_LANE_ABORTED_STEP } from "./ledger.js";
 import { deriveBlockedPrSections, type BlockedPrBlocker, type MergeHeldRow } from "./status-board.js";
 import { liveRunSpendByTask, subscribeStatusStream } from "./status-stream-publisher.js";
@@ -362,7 +362,7 @@ function derivePrQueue(
         waitingOn.set(`${line.pr_number}\u0000${line.head}`, line.review_run);
       } else if (waitingOn.size > 0 && typeof line.step === "string") {
         if (REVIEW_RUN_SETTLED_STEPS.has(line.step) || REVIEW_HELD_PASS_STEPS.has(line.step) || line.step === REVIEW_LANE_ABORTED_STEP) {
-          endWaits(line.head_sha, (_prNumber, run) => run === line.run_id);
+          endWaits(line.head_sha, (_prNumber, run) => reviewRowNamesRun(line, run));
         } else if (line.step === "fix.dispatch") {
           endWaits(line.head_sha, (prNumber) => typeof line.pr_number !== "number" || String(line.pr_number) === prNumber);
         }

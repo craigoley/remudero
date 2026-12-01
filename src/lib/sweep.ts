@@ -241,6 +241,10 @@ import {
 import {
   acceptanceBlockDiagnostics,
   assessPendingReviewOwner,
+  holdReviewHead,
+  liveReviewHeadHolders,
+  reviewHeadHeldHere,
+  type ReviewHeadHoldScope,
   automergeHoldFromLedger,
   describeHoldSetter,
   cappedOverrideFromLedger,
@@ -4180,7 +4184,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // (sweep.ts) still marks `acted:false` + `action_error` on this PR's
     // `sweep.disposed` line — this is a MORE SPECIFIC sibling record, not a
     // replacement for it.
-    postReview: async (pr, mode = { kind: "full-review" }, reviewAttemptId, onPhase) => {
+    postReview: async (pr, mode = { kind: "full-review" }, givenAttemptId, onPhase) => {
+      // W1-T15111: the head is held under the attempt id the review carries on its rows, so a fix that defers to this hold
+      // sees the review's own rows end it. A caller with no attempt id still gets one: the sweep's run id ends nothing.
+      const reviewAttemptId = givenAttemptId ?? `review-PR${pr.prNumber}-${randomUUID()}`;
       let postedAtMs: number | undefined;
       const phase = (value: string): void => {
         if (value === "posted" && postedAtMs === undefined) postedAtMs = systemClock.now();
@@ -4189,18 +4196,19 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       // W1-T14916: a retired daemon (drain lock released) starts no review here, in a child or in-process, and writes no
       // attempt for one: the successor owns this head.
       if (workerSpawnRetiredBy() !== undefined) return;
-      await observePr(pr, "review");
-      log("sweep.post_review.attempt", {
-        pr_number: pr.prNumber,
-        pr_url: pr.prUrl,
-        head_sha: pr.headSha,
-        review_key: reviewOutcomeKeyForPr(pr),
-        review_input_digest: pr.reviewInputDigest,
-        review_mode: mode.kind,
-        ...(reviewAttemptId === undefined ? {} : { review_attempt_id: reviewAttemptId }),
-        ...(mode.kind === "full-review" ? {} : { judged_head_sha: mode.judgedHeadSha }),
-      });
+      let releaseHead: (() => void) | undefined = holdReviewOfHead(pr, { ledgerPath, runId: reviewAttemptId });
       try {
+        await observePr(pr, "review");
+        log("sweep.post_review.attempt", {
+          pr_number: pr.prNumber,
+          pr_url: pr.prUrl,
+          head_sha: pr.headSha,
+          review_key: reviewOutcomeKeyForPr(pr),
+          review_input_digest: pr.reviewInputDigest,
+          review_mode: mode.kind,
+          ...(reviewAttemptId === undefined ? {} : { review_attempt_id: reviewAttemptId }),
+          ...(mode.kind === "full-review" ? {} : { judged_head_sha: mode.judgedHeadSha }),
+        });
         // W1-T9114: a full review the installed host starts as a run child is not run (or waited for) here. The registry holds its
         // mutex key until settlement; its slot ends at the observed posted phase (W1-T11151). A restart adopts it.
         const reviewKey = reviewOutcomeKeyForPr(pr);
@@ -4211,11 +4219,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             beforeLaunch: flowLaunch && (async published => launchHold = await flowLaunch.check(published)),
           }) : undefined;
         if (hosted !== undefined) {
+          // Carry the daemon's hold through child startup and settlement, including a failed child.
+          const settled = hosted.settled.finally(releaseHead);
+          releaseHead = undefined;
           // W1-T15116: the launched child's pid (run-child.ts spawnReview), so memory.high admission reads its own live RSS.
           void adoptChildWork({
             runId: hosted.runId, taskId: pr.taskId ?? `PR-${pr.prNumber}`, pid: hosted.pid, reservationId: hosted.reservationId,
             work: { kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey, planLane: reviewsInPlanLane(pr) },
-            settled: hosted.settled, readPhase: hosted.readPhase,
+            settled, readPhase: hosted.readPhase,
             ...(hosted.acknowledge === undefined ? {} : { acknowledge: hosted.acknowledge }),
           }, log);
           log("sweep.post_review.child", { pr_number: pr.prNumber, head_sha: pr.headSha, review_key: reviewKey, child_run_id: hosted.runId });
@@ -4279,6 +4290,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           log("sweep.post_review.stall_notice_failed", { error: String((notifyErr as Error)?.message ?? notifyErr) });
         }
         throw e;
+      } finally {
+        releaseHead?.();
       }
     },
 
@@ -5133,15 +5146,31 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         // why a hardcoded `[]` here made a `blocked_review` synthetic dispatch
         // permanently unjudgeable. `files` rides the SAME call for the SAME reason
         // (W1-T4460): the synthetic task's own commit surface.
-        const headReadStarted = performance.now();
-        const headRef = await (deps.ghJsonImpl
-          ? Promise.resolve(ghJsonForBuild(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"]))
-          : readJsonImpl(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"])) as {
-          headRefName?: string;
-          headRefOid?: string;
-          body?: string;
-          files?: { path: string }[];
+        const deferForLiveReview = (): boolean => {
+          const checked = evidence.reviewInFlight;
+          const reviewRun = control?.hosted === true ? sharedReviewRun(pr, ledgerPath)
+            : reviewInFlightAtDispatch(pr, ledgerPath, checked?.headSha === pr.headSha ? checked.inactiveLocalClaims : undefined);
+          if (reviewRun === undefined) return false;
+          log(FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, { pr_number: pr.prNumber, head: pr.headSha, head_sha: pr.headSha,
+            review_run: reviewRun, ...(evidence.codeqlDedupeKey === undefined ? {} : { dedupe_key: evidence.codeqlDedupeKey }) });
+          return true;
         };
+        // Keep active reviews clear of registered worktree recovery as well as the fix round.
+        const reviewHoldApplies = (): boolean => control?.hosted === true || evidence.reviewInFlight?.headSha !== pr.headSha ||
+          evidence.reviewInFlight.reviewRun !== undefined;
+        // W1-T15111: a review can take its hold after this child spawned. Read the hold before the head lookup, and again
+        // when the lookup fails, so a slow or failed GitHub read never turns a live review into a fix error.
+        if (reviewHoldApplies() && deferForLiveReview()) return false;
+        const headReadStarted = performance.now();
+        let headRef: { headRefName?: string; headRefOid?: string; body?: string; files?: { path: string }[] };
+        try {
+          headRef = await (deps.ghJsonImpl
+            ? Promise.resolve(ghJsonForBuild(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"]))
+            : readJsonImpl(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"])) as typeof headRef;
+        } catch (error) {
+          if (reviewHoldApplies() && deferForLiveReview()) return false;
+          throw error;
+        }
         log("sweep.fix.prepare_timing", { pr_number: pr.prNumber, stage: "head-lookup",
           elapsed_ms: performance.now() - headReadStarted, asynchronous: deps.ghJsonImpl === undefined });
         const headLookupHistoryHold = terminalHistoryHold(true);
@@ -5169,6 +5198,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             return false;
           }
           log("sweep.fix.head_adopted", heads);
+          control?.onHeadAdopted?.(moved.adopted);
           return await dispatchFix(moved.adopted, moved.evidence, onPhase, control);
         }
         if (adoptedMovedFixHeads.has(pr) || childAdoptedFixHeads.has(pr)) {
@@ -5179,17 +5209,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             return { roundNotRun: true, reason: held.reason };
           }
         }
-        const deferForLiveReview = (): boolean => {
-          const checked = evidence.reviewInFlight;
-          const reviewRun = reviewInFlightAtDispatch(pr, ledgerPath, checked?.headSha === pr.headSha ? checked.inactiveLocalClaims : undefined);
-          if (reviewRun === undefined) return false;
-          log(FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, { pr_number: pr.prNumber, head: pr.headSha, head_sha: pr.headSha,
-            review_run: reviewRun, ...(evidence.codeqlDedupeKey === undefined ? {} : { dedupe_key: evidence.codeqlDedupeKey }) });
-          return true;
-        };
-        // Keep active reviews clear of registered worktree recovery as well as the fix round.
-        if ((evidence.reviewInFlight?.headSha !== pr.headSha || evidence.reviewInFlight.reviewRun !== undefined) &&
-            deferForLiveReview()) return false;
+        if (reviewHoldApplies() && deferForLiveReview()) return false;
         const realBranch = headRef.headRefName;
         const changedPaths = (headRef.files ?? []).map((f) => f.path);
         // impl-FY: a PR with no plan task is STILL repairable — see fixRungTaskFor. The rung used to
@@ -7745,6 +7765,13 @@ function alongsideCiReviewDue(pr: OpenPrView, policy: SweepPolicy, now: number):
 }
 
 /** W1-T14177: the rows by which a review run settles a head: after one, that run holds no claim on it. */
+/** W1-T15111: whether a review ledger row belongs to the review a fix deferred to. A deferral names the hold's run, and
+ *  the daemon holds a head under the review ATTEMPT id it hands the review, while the review writes its rows under its
+ *  own run id and carries that attempt id as `review_attempt_id`. So a row names the run by either id. */
+export function reviewRowNamesRun(line: Record<string, unknown>, run: string): boolean {
+  return line.run_id === run || line.review_attempt_id === run;
+}
+
 export const REVIEW_RUN_SETTLED_STEPS: ReadonlySet<string> = new Set(["review.posted", "review.stood_down", "review.post_refused", "review.replay_input",
   "review.skipped_closed_lifecycle"]);
 
@@ -7759,7 +7786,7 @@ export const REVIEW_HELD_PASS_STEPS: ReadonlySet<string> = new Set(["review.capp
  *  attempt settles, and a review run child from registerChildWork (or its boot adoption) until settleChildWork, so the
  *  key goes the moment the review ends by any exit: a verdict, a hold, an abort or a throw. No age, pid or row decides. */
 export function reviewOfHeadRunningHere(pr: Pick<OpenPrView, "prNumber" | "headSha" | "prUrl" | "taskId" | "reviewInputDigest">): boolean {
-  if (reviewOfHeadHolds.has(reviewOfHeadHoldKey(pr))) return true;
+  if (reviewHeadHeldHere(pr.prUrl, pr.headSha)) return true;
   const legacy = `${reviewOutcomeTaskIdFor(pr)}@${pr.headSha}`;
   for (const key of inFlightReviewKeys) {
     if (key === legacy) return true;
@@ -7770,28 +7797,9 @@ export function reviewOfHeadRunningHere(pr: Pick<OpenPrView, "prNumber" | "headS
   return false;
 }
 
-/** W1-T15005: the heads a review running in this process holds outside the sweep's review lane, counted per PR url and
- *  head. Every review that posts a pending claim in this process takes one before its claim and releases it on its exit:
- *  runReview (the daemon's task review, a fix rung's re-review, and the review inside every `rmd review`) and
- *  reviewCommand (from before its claim through materialization). Counted, so a review nested in another, or two of one
- *  head, release independently. Kept apart from the sweep's review mutex ({@link inFlightReviewKeys}), which dedups the
- *  sweep's own review starts and is released by its own claim. */
-const reviewOfHeadHolds = new Map<string, number>();
-const reviewOfHeadHoldKey = (pr: Pick<OpenPrView, "prUrl" | "headSha">): string => `${pr.prUrl}\u0000${pr.headSha}`;
-
-/** W1-T15005: hold `pr`'s head for a review running in this process; the returned release is idempotent.
- *  The owner pid in its pending row is intentionally not considered: this hold is its positive liveness proof. */
-export function holdReviewOfHead(pr: Pick<OpenPrView, "headSha" | "prUrl">): () => void {
-  const key = reviewOfHeadHoldKey(pr);
-  reviewOfHeadHolds.set(key, (reviewOfHeadHolds.get(key) ?? 0) + 1);
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    const left = (reviewOfHeadHolds.get(key) ?? 1) - 1;
-    if (left > 0) reviewOfHeadHolds.set(key, left);
-    else reviewOfHeadHolds.delete(key);
-  };
+/** Hold the head through review completion. Production reviews share the hold through their ledger. */
+export function holdReviewOfHead(pr: Pick<OpenPrView, "headSha" | "prUrl">, scope?: ReviewHeadHoldScope): () => void {
+  return holdReviewHead(pr, scope);
 }
 
 /** W1-T15005: POSITIVE liveness of a review claimed by ANOTHER process on the same ledger (an operator `rmd review`, a
@@ -7885,6 +7893,15 @@ export function reviewInFlightAtDispatch(
   return readReviewAtFixDispatch(pr, ledgerPath, inactiveLocalClaims).reviewRun;
 }
 
+function sharedReviewRun(pr: Pick<OpenPrView, "headSha" | "prUrl">, ledgerPath: string): string | undefined {
+  return liveReviewHeadHolders(ledgerPath, pr.headSha, { prUrl: pr.prUrl })[0]?.run_id;
+}
+
+/** W1-T15111: the run id of a review holding `pr`'s head beside `ledgerPath` in any process, or `undefined` when none holds it. */
+export function liveReviewOfHead(pr: Pick<OpenPrView, "headSha" | "prUrl">, ledgerPath: string): string | undefined {
+  return sharedReviewRun(pr, ledgerPath);
+}
+
 function readReviewAtFixDispatch(
   pr: Parameters<typeof reviewInFlightOnHead>[0],
   ledgerPath: string,
@@ -7898,8 +7915,15 @@ function readReviewAtFixDispatch(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") text = "";
     else throw error;
   }
+  const heldRun = sharedReviewRun(pr, ledgerPath);
+  if (heldRun !== undefined) return { headSha: pr.headSha, checked: true, reviewRun: heldRun };
   const claims = outstandingReviewClaimsOnHead(pr, parseLedger(text));
   const runningHere = reviewOfHeadRunningHere(pr);
+  // Status announcements and ended shared holds carry no live review. The in-process lane
+  // retains its pending-owner check for older rows; hosted children use sharedReviewRun directly.
+  for (const [run, claim] of claims) {
+    if (typeof claim.head_hold === "boolean") claims.delete(run);
+  }
   const reviewRun = liveReviewClaim(pr, claims, () => runningHere,
     (claim) => inactiveLocalClaims?.includes(reviewClaimIdentity(claim)) !== true && reviewClaimOwnerLiveElsewhere(claim));
   // A fix child sees the daemon's PID as foreign. Carry its mutex's answer for the exact rows
@@ -13022,6 +13046,33 @@ export function sessionBranchUnheld(evidence: SessionOwnershipEvidence): Session
 export const OWNED_SESSION_PUSH_STEP = "sweep.owned_conflict.session_push";
 /** W1-T11170: the ledger row a worker conflict round on an owned head writes when it is dispatched. */
 export const OWNED_CONFLICT_ROUND_STEP = "sweep.owned_conflict.round";
+
+/** W1-T15005/W1-T15111: run an owned-conflict worker round's dispatch and record its round once. Only a round that yielded
+ *  to a live review before its branch claim records nothing; dispatchFix answers `false` for it. Every other outcome, a
+ *  decline or throw before the claim included, is recorded, so the fix progress judge still sees it. The moved-head
+ *  deferral answers `false` too, and says so through onHeadMovedDeferred as it writes its sweep.fix.head_moved_deferred
+ *  row. Shared by the in-process round and the hosted fix child, so the two cannot drift. */
+export async function dispatchRecordingOwnedRound<T>(
+  dispatch: (recording: Pick<DetachedFixControl, "onBranchClaim" | "onHeadMovedDeferred">) => T | Promise<T>,
+  recordRound: () => void,
+): Promise<T> {
+  let recorded = false;
+  const record = (): void => {
+    if (recorded) return;
+    recorded = true;
+    recordRound();
+  };
+  let headMoved = false;
+  let outcome: T;
+  try {
+    outcome = await dispatch({ onBranchClaim: record, onHeadMovedDeferred: () => { headMoved = true; } });
+  } catch (error) {
+    record();
+    throw error;
+  }
+  if (outcome !== false || headMoved) record();
+  return outcome;
+}
 /** W1-T11170: the one escalation an ambiguous session-branch ownership read files, per PR and head. */
 export const OWNED_CONFLICT_OWNERSHIP_ESCALATED_STEP = "sweep.owned_conflict.ownership_escalated";
 /** W1-T11170: the one escalation the fix progress judge may end an owned head's repair with, per PR and head. */
@@ -17442,6 +17493,10 @@ export interface FixDispatchEvidence {
   stallRemedy?: { criterion: string; mount: string; approaches: string[] };
   /** W1-T15005: the dispatching sweep's early review decision for this head. */
   reviewInFlight?: ReviewInFlightDecision;
+  /** W1-T15111: the owned-conflict worker-round row (fields after step) a HOSTED round writes in its fix child, under the
+   *  same rule the in-process round follows ({@link dispatchRecordingOwnedRound}). The in-process round writes its own row
+   *  and never reads this field, so a round is recorded once whichever side runs it. */
+  ownedConflictRound?: Record<string, unknown>;
   /** A review deferral after dispatch preparation reopens this CodeQL fix key for retry. */
   codeqlDedupeKey?: string;
 }
@@ -18412,7 +18467,7 @@ function fixRoundProgressed(line: Record<string, unknown>, pr: Pick<OpenPrView, 
  *    next to its own wait (a detached round's acted row can land on either side of it) is the first after the yield; a
  *    second always re-seeds, so a yield whose owner died with no row buys one retry, not a retry per pass.
  *  - With no yield at all, which is every head no review waited on, the dedup is origin/main's for the same rows. */
-function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, unknown>>,
+export function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, unknown>>,
   pr: Pick<OpenPrView, "prNumber" | "headSha" | "prUrl" | "taskId">): boolean {
   const fixTask = fixLedgerTaskIdFor(pr);
   const reviewKey = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
@@ -18449,7 +18504,7 @@ function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, unknown>>
         if (yieldRun !== undefined ? line.took_over_run_id === yieldRun : attempted && !confirmed) {
           yieldTo(line.run_id, yieldRun !== undefined && explicitWait);
         }
-      } else if (line.run_id === yieldRun && (REVIEW_RUN_SETTLED_STEPS.has(step) || step === REVIEW_LANE_ABORTED_STEP ||
+      } else if (yieldRun !== undefined && reviewRowNamesRun(line, yieldRun) && (REVIEW_RUN_SETTLED_STEPS.has(step) || step === REVIEW_LANE_ABORTED_STEP ||
           REVIEW_HELD_PASS_STEPS.has(step))) {
         ended = true;
       }
@@ -22649,8 +22704,12 @@ export type DetachedFixPhase = "admission" | "worker" | "ci-wait";
 export type DetachedFixPhaseObserver = (phase: DetachedFixPhase, wait?: { sinceMs: number; attempts: number }) => void;
 export interface DetachedFixControl {
   signal: AbortSignal; admissionSinceMs?: number; handOffCiWait?: true; onBranchClaim?: () => void;
+  /** The hosted child's review decision is based on the shared holder alone. */
+  hosted?: true;
   /** W1-T15005: told when the dispatch defers on a moved head, the one other `false` answer beside a review yield. */
   onHeadMovedDeferred?: () => void;
+  /** W1-T15111: told the head a dispatch adopted after its own head read, so a hosted child can read that head's review hold. */
+  onHeadAdopted?: (pr: OpenPrView) => void;
 }
 
 export interface FixCiWaitHandoff {
@@ -23433,6 +23492,9 @@ export interface FixDispatchChildPorts {
   readMergeFacts?: (prUrl: string) => Promise<{ mergeable?: string; headSha?: string }>;
   /** W1-T13427: the clock each step's elapsed_ms is read from; absent, performance.now. */
   stageClock?: () => number;
+  /** W1-T15111: the run id of a review that holds this head now, in any process ({@link liveReviewOfHead}), or `undefined`.
+   *  The child reads it before any network read and again when its recheck refuses. A read that throws refuses the child. */
+  reviewInFlight?: (pr: Pick<OpenPrView, "headSha" | "prUrl">) => string | undefined;
 }
 
 export type FixDispatchRecheckPorts = Pick<FixDispatchChildPorts, "readLivePr" | "readTask" | "hold" | "readMergeFacts" | "log" | "stageClock">;
@@ -23493,6 +23555,8 @@ export async function childMergeFacts(
  */
 export async function recheckFixDispatch(
   envelope: FixDispatchEnvelope, ports: FixDispatchRecheckPorts,
+  /** W1-T15111: told each head the recheck adopts, before it reads anything more, so a refusal can still read its hold. */
+  onHeadAdopted?: (pr: OpenPrView) => void,
 ): Promise<{ ok: true; adopted?: FixDispatchEnvelope } | { ok: false; reason: string }> {
   const refuse = (reason: string) => ({ ok: false as const, reason });
   const timed = <T>(stage: string, run: () => T): T => timedFixStage(ports.log, ports.stageClock, envelope.pr, stage, run);
@@ -23505,6 +23569,7 @@ export async function recheckFixDispatch(
     let adopted: FixDispatchEnvelope | undefined;
     if (live.headSha !== envelope.pr.headSha) {
       if (!envelope.evidence.resumeCi) adopted = await conflictedChildHeadAdoption(envelope, live, ports.readMergeFacts ?? childMergeFacts);
+      if (adopted !== undefined) onHeadAdopted?.(adopted.pr);
       if (adopted !== undefined && (await ports.readLivePr(envelope.pr.prUrl))?.headSha !== adopted.pr.headSha) adopted = undefined;
       if (adopted === undefined) return refuse(`the PR head moved from ${envelope.pr.headSha} to ${live.headSha ?? "an unreadable head"}`);
     }
@@ -23543,7 +23608,50 @@ export async function runFixDispatchChild(inputs: Record<string, unknown>, deps:
 
 async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefined, deps: FixDispatchChildPorts): Promise<void> {
   if (decided === undefined) throw new Error("fix dispatch refused: the spec carries no readable decision envelope");
-  const rechecked = await recheckFixDispatch(decided, deps);
+  // W1-T15111: a review can take its hold after this child spawned. The child reads the hold before any network read, and
+  // EVERY refusal or error before the branch claim reads it again, for each head the child has held (the decided head, a head
+  // its recheck adopted, a head dispatchFix adopted). So no early exit (a timed-out read, an unreadable plan, a refused
+  // admission) turns a live review into a refused child. After the claim a round ran, and its outcome stands.
+  const heads: OpenPrView[] = [decided.pr];
+  const deferredForLiveReview = (): boolean => {
+    if (deps.reviewInFlight === undefined) return false;
+    for (const pr of [...heads].reverse()) {
+      let reviewRun: string | undefined;
+      try {
+        reviewRun = deps.reviewInFlight(pr);
+      } catch (error) {
+        const reason = `the review head hold could not be read (${String((error as Error)?.message ?? error)})`;
+        deps.log("sweep.fix.child_refused", { pr_number: pr.prNumber, head_sha: pr.headSha, reason });
+        throw new Error(`fix dispatch refused: ${reason}`);
+      }
+      if (reviewRun === undefined) continue;
+      deps.log(FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, { pr_number: pr.prNumber, head: pr.headSha, head_sha: pr.headSha,
+        review_run: reviewRun, ...(decided.dedupeKey === undefined ? {} : { dedupe_key: decided.dedupeKey }) });
+      return true;
+    }
+    return false;
+  };
+  if (deferredForLiveReview()) return;
+  const claim = { taken: false };
+  // A refusal before the claim is written only once the hold is read: a deferral replaces it.
+  const refusals: [string, Record<string, unknown> | undefined][] = [];
+  const log: FixDispatchChildPorts["log"] = (step, extra) => {
+    if (step === "sweep.fix.child_refused" && !claim.taken) refusals.push([step, extra]);
+    else deps.log(step, extra);
+  };
+  try {
+    await runRecheckedFixDispatchChild(decided, { ...deps, log }, heads, claim);
+  } catch (error) {
+    if (!claim.taken && deferredForLiveReview()) return;
+    for (const [step, extra] of refusals) deps.log(step, extra);
+    throw error;
+  }
+  for (const [step, extra] of refusals) deps.log(step, extra);
+}
+
+async function runRecheckedFixDispatchChild(decided: FixDispatchEnvelope, deps: FixDispatchChildPorts, heads: OpenPrView[],
+  claim: { taken: boolean }): Promise<void> {
+  const rechecked = await recheckFixDispatch(decided, deps, (adopted) => { heads.push(adopted); });
   if (!rechecked.ok) {
     deps.log("sweep.fix.child_refused", { pr_number: decided.pr.prNumber, head_sha: decided.pr.headSha, reason: rechecked.reason });
     throw new Error(`fix dispatch refused: ${rechecked.reason}`);
@@ -23596,7 +23704,13 @@ async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefi
       throw new Error(`fix dispatch refused: ${reason}`);
     }
     refuseOnHold("before the fix dispatch");
-    const outcome = await effects.dispatchFix(
+    // W1-T15111: an owned-conflict round hosted here records its worker round as the in-process round does.
+    // An adopted head's conflict paths were never read: the sweep's paths describe the head it decided on, so the round row
+    // names that head instead of carrying its paths under the adopted SHA into the next head's progress history.
+    const ownedRound = envelope.evidence.ownedConflictRound === undefined || rechecked.adopted === undefined
+      ? envelope.evidence.ownedConflictRound
+      : (({ paths: _decidedPaths, ...rest }) => ({ ...rest, decided_head_sha: decided.pr.headSha }))(envelope.evidence.ownedConflictRound);
+    const dispatch = (recording: Pick<DetachedFixControl, "onBranchClaim" | "onHeadMovedDeferred"> = {}) => effects.dispatchFix(
       envelope.pr, { ...envelope.evidence, ...(envelope.dedupeKey === undefined ? {} : { codeqlDedupeKey: envelope.dedupeKey }),
         ...(effects.fixProgressJudge === undefined ? {} : { progressJudge: effects.fixProgressJudge }) },
       (phase) => {
@@ -23610,8 +23724,14 @@ async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefi
         deps.onPhase?.(phase);
         deps.log("sweep.fix.child_phase", { pr_number: envelope.pr.prNumber, head_sha: envelope.pr.headSha, phase });
       },
-      { signal: new AbortController().signal, admissionSinceMs: envelope.admissionSinceMs, handOffCiWait: true },
+      { signal: new AbortController().signal, admissionSinceMs: envelope.admissionSinceMs, handOffCiWait: true, hosted: true, ...recording,
+        onBranchClaim: () => { claim.taken = true; recording.onBranchClaim?.(); },
+        onHeadAdopted: (adopted) => { heads.push(adopted); } },
     );
+    const outcome = ownedRound === undefined ? await dispatch()
+      : await dispatchRecordingOwnedRound(dispatch, () => deps.log(OWNED_CONFLICT_ROUND_STEP, {
+        ...ownedRound, pr_number: envelope.pr.prNumber, head_sha: envelope.pr.headSha, task_id: escalationTaskIdFor(envelope.pr),
+      }));
     const declined = fixClaimDeclinedReason(outcome) ??
       (envelope.evidence.resumeCi === undefined ? undefined : fixRoundNotRunReason(outcome));
     if (declined !== undefined) throw new Error(`fix dispatch refused: ${declined}`);
@@ -32096,33 +32216,20 @@ async function runSweepPinned(
                 break;
               }
               // W1-T11170: an owned head's worker round is recorded before it starts, and comments after it lands.
+              // W1-T15111: the same row rides on the evidence, so a round hosted in a fix child records it there.
+              const ownedConflictRoundRow = ownedRound ? { pr_number: pr.prNumber, head_sha: pr.headSha, main_sha: mainTipSha ?? null,
+                round: "worker", head_kind: ownedRound.kind, push: conflictedEvidence.ownedConflictHead!.push,
+                paths: (pr.mergeConflict?.files ?? []).map((f) => f.path),
+                ...(ownedRound.ownership ? { ownership: ownedRound.ownership } : {}) } : undefined;
+              if (ownedConflictRoundRow !== undefined) conflictedEvidence.ownedConflictRound = ownedConflictRoundRow;
               const ownedDispatch = (onPhase?: DetachedFixPhaseObserver, control?: DetachedFixControl, carried?: FixDispatchEvidence) => async () => {
                 const decided = decideReviewInFlight(pr, carried ?? conflictedEvidence, deps.ledgerPath);
                 if (!ownedRound) return deps.dispatchFix(pr, decided, onPhase, control);
                 // Record the attempt at the branch claim so a review that arrives during preparation spends no round.
-                let recorded = false;
-                const recordRound = () => {
-                  recorded = true;
-                  appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: OWNED_CONFLICT_ROUND_STEP,
-                    pr_number: pr.prNumber, head_sha: pr.headSha, main_sha: mainTipSha ?? null, round: "worker",
-                    head_kind: ownedRound.kind, push: conflictedEvidence.ownedConflictHead!.push,
-                    paths: (pr.mergeConflict?.files ?? []).map((f) => f.path),
-                    ...(ownedRound.ownership ? { ownership: ownedRound.ownership } : {}) });
-                };
-                let headMoved = false;
-                let outcome: Awaited<ReturnType<typeof deps.dispatchFix>>;
-                try {
-                  outcome = await deps.dispatchFix(pr, decided, onPhase, { ...(control ?? conflictedFixClaim.control),
-                    onBranchClaim: recordRound, onHeadMovedDeferred: () => { headMoved = true; } });
-                } catch (error) {
-                  if (!recorded) recordRound();
-                  throw error;
-                }
-                // W1-T15005: only a round that yielded to a live review before its branch claim records nothing; dispatchFix
-                // answers `false` for it. Every other outcome, a decline or throw before the claim included, is the round
-                // origin/main recorded before dispatching, so the judge still sees it. The moved-head deferral answers `false`
-                // too, and says so through onHeadMovedDeferred as it writes its sweep.fix.head_moved_deferred row.
-                if (!recorded && (outcome !== false || headMoved)) recordRound();
+                const outcome = await dispatchRecordingOwnedRound(
+                  (recording) => deps.dispatchFix(pr, decided, onPhase, { ...(control ?? conflictedFixClaim.control), ...recording }),
+                  () => appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: OWNED_CONFLICT_ROUND_STEP,
+                    ...ownedConflictRoundRow }));
                 // A session branch is commented on only once the round's merge commit landed (the push's own row).
                 const landed = ownedRound.kind === "session"
                   ? readLedger(deps.ledgerPath).findLast((row) => row.step === OWNED_SESSION_PUSH_STEP &&
