@@ -305,8 +305,8 @@ import {
   type CapacityDecision,
   type ReviewDemandOptions,
 } from "./host-memory-priority.js";
-import { FLOW_SNAPSHOT_STEP, publishFlowSnapshot, type FlowSnapshotOptions } from "./flow-snapshot.js";
-import { computeFlowAllocation, createFlowAllocationReader, readFlowAllocationMode, type ObservedFlowSnapshot } from "./flow-allocation.js";
+import { FLOW_SNAPSHOT_STEP, publishFlowSnapshot, type FlowLane, type FlowSnapshotOptions } from "./flow-snapshot.js";
+import { computeFlowAllocation, preserveOccupiedFlowSlots, createFlowAllocationReader, readFlowAllocationMode, type FlowAllocationReading, type ObservedFlowSnapshot } from "./flow-allocation.js";
 import { clearRepairMemoryDemand, noteRepairMemoryRefusal, repairMemoryDemandMark, repairYieldLedgerFields, settleRepairMemoryPass, type RepairYieldDecision } from "./repair-memory-demand.js";
 import { benchmarkNonDispatchSpawn } from "./benchmark-run.js";
 import {
@@ -24001,7 +24001,7 @@ function readSweepFlowState(path: string): SweepFlowState {
 
 /** All sweep processes use one host plan through its freshness window, even when publishers advance
  * their snapshots at different times. Cadence belongs to the host store so a one-shot reader can
- * use the same plan as the daemon. Occupancy is read live and does not change the published shares. */
+ * use the same plan as the daemon. Renewing a plan preserves the slots live workers already hold. */
 export function readSweepFlowPlan(input: {
   now: number;
   snapshots: readonly ObservedFlowSnapshot[];
@@ -24009,6 +24009,7 @@ export function readSweepFlowPlan(input: {
   wipLimit: number;
   location?: ReturnType<typeof defaultMemoryLedgerLocation>;
   readOnly?: boolean;
+  readOccupancy?: () => Pick<FlowAllocationReading, "snapshots" | "registeredFlowClaims" | "occupiedByInstance">;
 }): SweepFlowPlan | undefined {
   const { now, snapshots, hostWorkerBudget, wipLimit, readOnly, location = defaultMemoryLedgerLocation() } = input;
   const path = join(location.dir, ".sweep-flow-allocation");
@@ -24036,26 +24037,45 @@ export function readSweepFlowPlan(input: {
     const current = new Set(instances.map(({ instance }) => instance));
     const expiresAt = Math.min(...next.filter(sample => current.has(sample.instance))
       .map(sample => sample.publishedAt + 2 * (sample.passIntervalMs ?? 0)));
+    if (instances.length > 0) {
+      // Ownership and the renewed shares are derived under the same host lock used by new claims.
+      const claims = readPendingSweepFlowClaims(location);
+      const live = input.readOccupancy?.();
+      const pending = countPendingSweepFlowWorkers(claims, live?.registeredFlowClaims);
+      const occupied = sweepFlowOccupancy(live?.snapshots ?? snapshots, pending, live?.occupiedByInstance);
+      preserveOccupiedFlowSlots(instances, occupied, hostWorkerBudget, wipLimit);
+    }
     const allocation = instances.length === 0 ? undefined : { expiresAt, instances };
     writeAtomic(path, `${JSON.stringify({ schema: 1, samples: next, plan: allocation })}\n`);
     return allocation;
   }, location);
 }
 
-export function sweepFlowPeerOverage(snapshots: readonly ObservedFlowSnapshot[],
-  instances: SweepFlowPlan["instances"], instance: string, pendingWorkers?: PendingSweepFlowWorkers): number {
+export function sweepFlowOccupancy(snapshots: readonly ObservedFlowSnapshot[], pendingWorkers: PendingSweepFlowWorkers,
+  registered?: FlowAllocationReading["occupiedByInstance"]): Map<string, Record<FlowLane, number>> {
+  const observed = new Map(registered);
+  for (const { snapshot, inFlight } of snapshots) {
+    if (!observed.has(snapshot.instance) && inFlight !== null) observed.set(snapshot.instance, inFlight);
+  }
+  for (const [instance, pending] of pendingWorkers) {
+    const running = observed.get(instance);
+    observed.set(instance, {
+      build: (running?.build ?? 0) + pending.build, review: (running?.review ?? 0) + pending.review,
+      fix: (running?.fix ?? 0) + pending.fix,
+    });
+  }
+  return observed;
+}
+
+export function sweepFlowPeerOverage(occupied: ReadonlyMap<string, Record<FlowLane, number>>,
+  instances: SweepFlowPlan["instances"], instance: string): number {
   const byInstance = new Map(instances.map(row => [row.instance, row.shares]));
-  const running = new Map(snapshots.map(row => [row.snapshot.instance, row.inFlight]));
-  const peers = new Set([...running.keys(), ...(pendingWorkers?.keys() ?? [])]);
   let overage = 0;
-  for (const peer of peers) {
+  for (const [peer, inFlight] of occupied) {
     if (peer === instance) continue;
-    const inFlight = running.get(peer);
     const allocated = byInstance.get(peer);
     const peerBudget = allocated === undefined ? 0 : allocated.build + allocated.review + allocated.fix;
-    const pending = pendingWorkers?.get(peer);
-    overage += Math.max(0, (inFlight?.build ?? 0) + (inFlight?.review ?? 0) + (inFlight?.fix ?? 0) +
-      (pending?.build ?? 0) + (pending?.review ?? 0) + (pending?.fix ?? 0) - peerBudget);
+    overage += Math.max(0, inFlight.build + inFlight.review + inFlight.fix - peerBudget);
   }
   return overage;
 }
@@ -24147,7 +24167,7 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number, 
   let plan: SweepFlowPlan | undefined;
   try {
     plan = readSweepFlowPlan({ location, now, snapshots, hostWorkerBudget: policy.reviewCapacity.hostWorkerBudget,
-      wipLimit: policy.wipLimit, readOnly });
+      wipLimit: policy.wipLimit, readOnly, readOccupancy: () => read(now) });
   } catch (error) {
     const hostWorkerBudget = policy.reviewCapacity.hostWorkerBudget;
     if (deps.log) deps.log("flow.allocation", {
@@ -24159,10 +24179,11 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number, 
   if (plan === undefined) return undefined;
   const claims = readPendingSweepFlowClaims(location);
   // A claim is published before launch and stays counted until a matching reservation registers.
-  const { snapshots: liveSnapshots, registeredFlowClaims } = read(now);
+  const { snapshots: liveSnapshots, registeredFlowClaims, occupiedByInstance } = read(now);
   const pending = countPendingSweepFlowWorkers(claims, registeredFlowClaims);
   const shares = plan.instances.find(row => row.instance === instance)?.shares;
-  const running = liveSnapshots.find(row => row.snapshot.instance === instance)?.inFlight;
+  const running = occupiedByInstance?.get(instance) ?? liveSnapshots.find(row => row.snapshot.instance === instance)?.inFlight;
+  const occupied = sweepFlowOccupancy(liveSnapshots, pending, occupiedByInstance);
   const runningReviews = running?.review ?? 0;
   const runningFixes = running?.fix ?? 0;
   const pendingReviews = pending.get(instance)?.review ?? 0;
@@ -24170,7 +24191,7 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number, 
   const occupancy = { expiresAt: plan.expiresAt, runningReviews, pendingReviews, runningFixes, pendingFixes };
   // A publisher that appeared between reads has no slots in this host plan.
   if (shares === undefined) return { ...occupancy, review: 0, fix: 0 };
-  const peerOverage = sweepFlowPeerOverage(liveSnapshots, plan.instances, instance, pending);
+  const peerOverage = sweepFlowPeerOverage(occupied, plan.instances, instance);
   // Existing workers can outlive a smaller allocation. Leave room for them before admitting more.
   const buildOverage = Math.max(0, (running?.build ?? 0) + (pending.get(instance)?.build ?? 0) - shares.build);
   return {
@@ -27497,14 +27518,14 @@ async function runSweepPinned(
         markFixAdmissionChargeReleased(heldAdmission.lock);
       } else if (deps.fixAdmissionLockDir !== undefined) releaseFixCapacity(pr);
       pendingFixLaunches.set(claim.fixKey, deps.now?.() ?? systemClock.now());
-      const spawn = () => host.spawnFix!({ pr: { prNumber: pr.prNumber, headSha: pr.headSha, taskId: escalationTaskIdFor(pr) },
+      const launchHostedFix = () => host.spawnFix!({ pr: { prNumber: pr.prNumber, headSha: pr.headSha, taskId: escalationTaskIdFor(pr) },
         fixKey: claim.fixKey, envelope, onPending, reviewInFlight: () => {
           const checked = readReviewAtFixDispatch(pr, deps.ledgerPath, undefined, true);
           envelope.evidence.reviewInFlight = checked;
           return checked.reviewRun;
         } });
       const slot = heldAdmission?.flowSlot;
-      hosted = await (slot === undefined ? spawn() : slot.run(spawn));
+      hosted = await (slot === undefined ? launchHostedFix() : slot.run(launchHostedFix));
       launched = hosted !== undefined && !("abandoned" in hosted);
     } catch (error) {
       log("sweep.fix.child_spawn_failed", { pr_number: pr.prNumber, head_sha: pr.headSha, error: String((error as Error)?.message ?? error) });

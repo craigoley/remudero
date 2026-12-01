@@ -87,6 +87,31 @@ test("W1-T15010 criterion 2: holds only builds above the instance's measured or 
   assert.equal(computeFlowAllocation({ ...input, snapshots: [] }).unallocated, 8);
 });
 
+test("an enforced plan reserves live workers even when their publisher is missing", async () => {
+  const { computeFlowAllocation, preserveOccupiedFlowSlots } = await import("#src/lib/flow-allocation.js");
+  const core = observation("core", 2, 18, 1);
+  const peer = observation("peer", 6, 0);
+  const desired = () => computeFlowAllocation({ snapshots: [core, peer], now: NOW, hostWorkerBudget: 8, wipLimit: 24 }).instances;
+  const allocations = desired();
+  const occupied = new Map([
+    ["core", { build: 1, review: 4, fix: 1 }],
+    ["draining", { build: 0, review: 1, fix: 0 }],
+  ]);
+  preserveOccupiedFlowSlots(allocations, occupied, 8, 24);
+  assert.deepEqual(allocations.map(row => [row.instance, shareTotal(row.shares)]), [["core", 6], ["peer", 1], ["draining", 1]]);
+  assert.equal(allocations.find(row => row.instance === "draining")?.build_held, true);
+
+  const overBudget = desired();
+  occupied.set("draining", { build: 0, review: 3, fix: 0 });
+  preserveOccupiedFlowSlots(overBudget, occupied, 8, 24);
+  assert.equal(overBudget.reduce((sum, row) => sum + shareTotal(row.shares), 0), 8);
+  for (const { instance, shares } of overBudget) {
+    for (const lane of ["build", "review", "fix"] as const) {
+      assert.ok(shares[lane] <= (occupied.get(instance)?.[lane] ?? 0), `${instance} ${lane} has room for a new worker`);
+    }
+  }
+});
+
 function snapshotWriter(root: string) {
   const dir = join(root, "flow-snapshot");
   mkdirSync(dir);

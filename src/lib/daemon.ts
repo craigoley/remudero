@@ -138,6 +138,7 @@ import {
   type SweepFlowWorkerClaim,
   publishPendingSweepFlowWorker,
   sweepFlowPeerOverage,
+  sweepFlowOccupancy,
   drainInboxDraftBatches,
   detectStaleBody,
   trackStaleReviewerSkipRecurrence,
@@ -5789,7 +5790,7 @@ export async function runDaemon(
       observation = read(now);
       if (useSharedFlowPlan) {
         plan = readSweepFlowPlan({ now, snapshots: observation.snapshots, hostWorkerBudget, wipLimit,
-          location: flowLocation, readOnly });
+          location: flowLocation, readOnly, readOccupancy: () => read(now) });
         if (plan !== undefined) {
           const claims = readPendingSweepFlowClaims(flowLocation);
           observation = read(now);
@@ -5800,23 +5801,24 @@ export async function runDaemon(
       // An unreadable allocation leaves the legacy lane budget in force. The tick row records the read failure.
       observation = { snapshots: [], unreadable_snapshots: 0, snapshot_read_error: reportingFaultDetail(error) };
     }
-    const { snapshots, registeredFlowClaims: _registered, ...reading } = observation;
+    const { snapshots, registeredFlowClaims: _registered, occupiedByInstance, ...reading } = observation;
+    const occupancy = sweepFlowOccupancy(snapshots, pendingWorkers ?? new Map(), occupiedByInstance);
     const allocation = computeFlowAllocation({ snapshots: useSharedFlowPlan ? [] : snapshots, now,
       mode: flowAllocationMode, hostWorkerBudget, wipLimit });
     if (plan !== undefined) {
       allocation.instances = plan.instances.map(row => ({
-        ...row, in_flight: snapshots.find(sample => sample.snapshot.instance === row.instance)?.inFlight ?? null,
+        ...row, in_flight: occupancy.get(row.instance) ?? null,
       }));
       allocation.unallocated = hostWorkerBudget - plan.instances.reduce((sum, row) =>
         sum + row.shares.build + row.shares.review + row.shares.fix, 0);
     }
-    return { allocation, snapshots, reading, pendingWorkers };
+    return { allocation, snapshots, reading, occupancy };
   };
   const enforceBuildShare = (room: number, buildsInFlight: number, observed?: ReturnType<typeof observeFlow>) => {
     if (room <= 0 || flowAllocationMode !== "enforce" || flowInstance === undefined || !readFlowAllocation) return { budget: room };
-    const { allocation, snapshots, pendingWorkers } = observed ?? observeFlow(readFlowAllocation);
+    const { allocation, snapshots, occupancy } = observed ?? observeFlow(readFlowAllocation);
     const local = snapshots.find(row => row.snapshot.instance === flowInstance);
-    const running = local?.inFlight;
+    const running = occupancy.get(flowInstance);
     // A valid host plan has already assigned its slots. A new peer needs a share in the next plan.
     const planned = allocation.instances.find(row => row.instance === flowInstance) ??
       (useSharedFlowPlan && allocation.instances.length > 0 ? {
@@ -5827,17 +5829,16 @@ export async function runDaemon(
         in_flight_target: opts.wipLimit ?? DEFAULT_SWEEP_POLICY.wipLimit,
         build_held: true,
       } : undefined);
-    const peerOverage = useSharedFlowPlan ? sweepFlowPeerOverage(snapshots, allocation.instances, flowInstance, pendingWorkers) : 0;
-    const pending = pendingWorkers?.get(flowInstance);
+    const peerOverage = useSharedFlowPlan ? sweepFlowPeerOverage(occupancy, allocation.instances, flowInstance) : 0;
     const overage = planned === undefined ? 0 : peerOverage + Math.max(0,
-      (running?.review ?? 0) + (pending?.review ?? 0) + (running?.fix ?? 0) + (pending?.fix ?? 0) -
+      (running?.review ?? 0) + (running?.fix ?? 0) -
       planned.shares.review - planned.shares.fix);
     const instance = planned === undefined ? undefined : {
       ...planned, shares: { ...planned.shares, build: Math.max(0, planned.shares.build - overage) },
     };
     const stages = local?.snapshot.stages;
     return laneDispatchDecision({ laneCount: room, flowAllocation: {
-      mode: allocation.mode, instance, buildsInFlight: Math.max(buildsInFlight, (running?.build ?? 0) + (pending?.build ?? 0)),
+      mode: allocation.mode, instance, buildsInFlight: Math.max(buildsInFlight, running?.build ?? 0),
       reviewBacklog: stages ? stages.fleet.awaiting_review + stages.operator.awaiting_review : 0,
     } });
   };

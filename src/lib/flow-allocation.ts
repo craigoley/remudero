@@ -116,6 +116,55 @@ export function computeFlowAllocation(input: {
   return { mode: input.mode ?? "shadow", host_worker_budget: input.hostWorkerBudget, instances, ignored_instances: ignored, unallocated };
 }
 
+/** Keep live work inside the published plan before offering its spare slots to new work. */
+export function preserveOccupiedFlowSlots(instances: InstanceAllocation[], occupied: ReadonlyMap<string, Record<FlowLane, number>>,
+  hostWorkerBudget: number, wipLimit: number): void {
+  const represented = new Set(instances.map(row => row.instance));
+  for (const [instance, inFlight] of occupied) {
+    if (represented.has(instance) || LANES.every(lane => inFlight[lane] === 0)) continue;
+    instances.push({
+      instance, shares: laneCounts(), in_flight: inFlight, open_pull_requests: 0, in_flight_target: wipLimit, build_held: true,
+    });
+  }
+  const lanes: Array<{ row: InstanceAllocation; lane: FlowLane; floor: number }> = [];
+  let reserved = 0;
+  for (const row of instances) {
+    const live = occupied.get(row.instance);
+    if (live !== undefined) row.in_flight = live;
+    const local = LANES.map(lane => ({ row, lane, floor: live?.[lane] ?? 0 }));
+    let increase = 0;
+    for (const { lane, floor } of local) {
+      increase += Math.max(0, floor - row.shares[lane]);
+      row.shares[lane] = Math.max(row.shares[lane], floor);
+    }
+    // Shift unused slots within this instance before taking room from its peers.
+    local.sort((a, b) => (row.shares[b.lane] - b.floor) - (row.shares[a.lane] - a.floor));
+    for (const { lane, floor } of local) {
+      const move = Math.min(row.shares[lane] - floor, increase);
+      row.shares[lane] -= move;
+      increase -= move;
+      reserved += row.shares[lane];
+    }
+    lanes.push(...local);
+  }
+  // The desired shares already fit the budget. A higher live floor only takes otherwise idle slots.
+  const surplus = lanes.map(entry => ({ ...entry, free: entry.row.shares[entry.lane] - entry.floor }));
+  surplus.sort((a, b) => b.free - a.free);
+  for (const { row, lane, free } of surplus) {
+    if (reserved <= hostWorkerBudget) return;
+    const relinquished = Math.min(free, reserved - hostWorkerBudget);
+    row.shares[lane] -= relinquished;
+    reserved -= relinquished;
+  }
+  // An inherited over-budget host can only drain. Keep every allocation at or below its live count.
+  for (const { row, lane } of lanes) {
+    if (reserved <= hostWorkerBudget) return;
+    const relinquished = Math.min(row.shares[lane], reserved - hostWorkerBudget);
+    row.shares[lane] -= relinquished;
+    reserved -= relinquished;
+  }
+}
+
 /** The mode is an optional policy row, in the same value/origin form as sweep.laneGovernor.mode. */
 export function readFlowAllocationMode(path = installPolicyPath()): { mode: FlowAllocationMode; policy_error?: string } {
   try {
@@ -209,6 +258,7 @@ function sampleOccupiedLanes(observed: Observation, now: number, windowHours: nu
 export interface FlowAllocationReading {
   snapshots: ObservedFlowSnapshot[];
   registeredFlowClaims?: ReadonlySet<string>;
+  occupiedByInstance?: ReadonlyMap<string, Record<FlowLane, number>>;
   unreadable_snapshots: number;
   snapshot_read_error?: string;
 }
@@ -230,7 +280,7 @@ export function createFlowAllocationReader(options: { dir?: string } = {}): (now
       // Distinguish a failed directory read from a readable directory with no snapshots yet.
       return { snapshots, unreadable_snapshots, snapshot_read_error: (error as NodeJS.ErrnoException)?.code ?? String(error) };
     }
-    const occupancy = files.length > 0 ? readOccupiedLanes(hostDir) : undefined;
+    const occupancy = readOccupiedLanes(hostDir);
     const occupied = occupancy?.occupied;
     const seen = new Set<string>();
     for (const name of files) {
@@ -264,6 +314,8 @@ export function createFlowAllocationReader(options: { dir?: string } = {}): (now
       snapshots.push({ snapshot, passIntervalMs, inFlight, ...(averageOccupiedLanes ? { averageOccupiedLanes } : {}) });
     }
     for (const instance of prior.keys()) if (!seen.has(instance)) prior.delete(instance);
-    return { snapshots, unreadable_snapshots, registeredFlowClaims: occupancy?.registeredFlowClaims };
+    return { snapshots, unreadable_snapshots, ...(occupancy === undefined ? {} : {
+      registeredFlowClaims: occupancy.registeredFlowClaims, occupiedByInstance: occupancy.occupied,
+    }) };
   };
 }
