@@ -4,7 +4,7 @@
  * never leaves the posting host: its `--post-record` (W1-T15439) re-checks the head and the reviewer code, re-applies
  * the guards that read its own ledger, and only then posts. This file holds the record's shape, writer and reader.
  */
-import { readFileSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { hostname } from "node:os";
 import { writeAtomic } from "./fs-race-safe.js";
 import type { ReviewEvaluatorProvenance, ReviewVerdict } from "./review.js";
@@ -175,4 +175,23 @@ export function readReviewDecisionRecord(path: string, read: (path: string) => s
   let text: string;
   try { text = read(path); } catch (error) { return { ok: false, reason: `unreadable: ${String((error as Error)?.message ?? error)}` }; }
   return parseReviewDecisionRecord(text);
+}
+
+/** W1-T15438 C5: whether the ledger holds the `review.recorded` row stamped `rowId`, whole. `appendLedger` only logs a
+ *  short write, so the record row's caller checks it landed: the row is searched for in the ledger's tail (it was just
+ *  appended; later appends by other writers only push it back) and must parse as a complete JSON line. */
+export function recordRowLanded(ledgerPath: string, rowId: string, tailBytes = 1 << 20): boolean {
+  const fd = openSync(ledgerPath, "r");
+  try {
+    const size = fstatSync(fd).size;
+    const length = Math.min(size, tailBytes);
+    const buf = Buffer.alloc(length);
+    readSync(fd, buf, 0, length, size - length);
+    return buf.toString("utf8").split("\n").some((line) => {
+      if (!line.includes(rowId)) return false;
+      try { return (JSON.parse(line) as { record_row_id?: unknown }).record_row_id === rowId; } catch { return false; }
+    });
+  } finally {
+    closeSync(fd);
+  }
 }

@@ -2,13 +2,14 @@
 // reviewer-health shadow does (no claim, status, comment or arm) and writes a decision record. The App key never leaves
 // the posting host, whose `--post-record` (W1-T15439) re-checks the head and reviewer code before it posts.
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { reviewCommand, writeRecordOnlyReview } from "#src/cli/commands/review.js";
 import {
   parseReviewDecisionRecord,
+  recordRowLanded,
   readReviewDecisionRecord,
   REVIEW_RECORDED_STEP,
   reviewDecisionRecord,
@@ -17,7 +18,6 @@ import {
   type ShadowReviewResult,
 } from "#src/lib/review-record.js";
 import { fixedClock } from "#src/lib/clock.js";
-import { appendLedger } from "#src/lib/ledger.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -166,12 +166,16 @@ test("W1-T15438 a record-only review that cannot write its record exits 1 and na
   assert.equal(await rowRefused.run, 1);
   assert.equal(existsSync(rowRefused.path), false);
   assert.deepEqual(rowRefused.causes, ["record-unwritten"]);
-  // A short write of a row appended with onShortWrite: "throw" (the record row's append) is a failure the caller sees.
+  // appendLedger only logs a short write, so the record row carries an id the command finds whole afterwards. A torn
+  // row is not found, the command's logger throws, and the record is removed: exit 1, no file.
   const ledgerPath = join(makeTempDir("t15438-short"), "ledger.ndjson");
-  assert.throws(() => appendLedger(ledgerPath, { run_id: "r", task_id: "t", step: REVIEW_RECORDED_STEP } as never,
-    { onShortWrite: "throw", writeSync: (_fd, _buf, _off, length) => length - 1 }), /short write .*the row is torn/);
-  assert.doesNotThrow(() => appendLedger(ledgerPath, { run_id: "r", task_id: "t", step: "other.step" } as never,
-    { writeSync: (_fd, _buf, _off, length) => length - 1 }), "the default still only logs a short write");
+  writeFileSync(ledgerPath, `${JSON.stringify({ step: REVIEW_RECORDED_STEP, record_row_id: "whole" })}\n{"step":"${REVIEW_RECORDED_STEP}","record_row_id":"torn"`);
+  assert.equal(recordRowLanded(ledgerPath, "whole"), true, "positive control: a whole row is found");
+  assert.equal(recordRowLanded(ledgerPath, "torn"), false, "a torn row is not");
+  assert.equal(recordRowLanded(ledgerPath, "absent"), false);
+  const torn = await commandRun({ recordRowLanded: () => false });
+  assert.equal(torn.code, 1, "the command exits 1 when its record row did not land whole");
+  assert.equal(torn.read.ok, false, "and leaves no record");
 });
 
 test("W1-T15438 a decision record with a missing or malformed field is refused, naming it", () => {
@@ -222,7 +226,7 @@ function recordFixture(): string {
   return fixturePath;
 }
 
-async function commandRun(over: { loadedCodeSha?: () => string | null; onJudge?: () => void } = {}) {
+async function commandRun(over: { loadedCodeSha?: () => string | null; onJudge?: () => void; recordRowLanded?: () => boolean } = {}) {
   const dir = makeTempDir("t15438-command");
   const path = join(dir, "pr-7.json");
   const posts: string[] = [];
@@ -251,6 +255,7 @@ async function commandRun(over: { loadedCodeSha?: () => string | null; onJudge?:
     runReview: async (args: Row) => { reviewArgs.push(args); over.onJudge?.(); return shadowResult(); },
     loadedCodeSha: over.loadedCodeSha ?? (() => CODE),
     rereadHeadSha: () => HEAD,
+    ...(over.recordRowLanded ? { recordRowLanded: over.recordRowLanded } : {}),
   } as never);
   return { code, posts, reviewArgs, dir, read: readReviewDecisionRecord(path) };
 }

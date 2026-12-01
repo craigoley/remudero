@@ -19,7 +19,7 @@ import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmD
 import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/composition-root.js";
 import { writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
 import { SPECIALIST_TOOLS } from "../../lib/specialist-panel.js";
-import { REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, SHADOW_NO_PUBLICATION, reviewDecisionRecord, writeReviewDecisionRecord, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
+import { REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, SHADOW_NO_PUBLICATION, recordRowLanded, reviewDecisionRecord, writeReviewDecisionRecord, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
 import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, loadedReviewerCodeSha, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
 import { isCalibrationCaseOf, reviewerModelPin } from "../../lib/reviewer-calibration.js";
 import { withTempDir } from "../../lib/tmp.js";
@@ -3196,6 +3196,7 @@ export interface ReviewCommandDeps {
   /** W1-T15438: the record-only path's code-sha capture and post-judge head read; injectable so tests stay offline. */
   loadedCodeSha?: () => string | null;
   rereadHeadSha?: (prUrl: string) => string | Promise<string>;
+  recordRowLanded?: (ledgerPath: string, rowId: string) => boolean;
   /** Shared status/review history reader, injectable so command tests stay offline. */
   readReviewStatusHistory?: ReviewStatusHistoryReader;
   loadConfig?: () => Config;
@@ -3691,11 +3692,16 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   const log = (step: string, extra: Record<string, unknown> = {}) => {
     if (step === "review.semantic_incomplete" && extra.reviewer_outcome === REVIEWER_START_FAILED_OUTCOME) startFailure = String(extra.reason);
     // W1-T15438: the record-only row is the posting host's evidence, not a shadow row, so it keeps its name.
+    // W1-T15438 C5: the record row is the posting host's evidence. appendLedger only logs a short write, so the row
+    // carries an id and must be found whole afterwards; a torn or missing row is a failure the caller sees.
+    const rowId = step === REVIEW_RECORDED_STEP ? randomUUID() : undefined;
     appendLedger(ledgerPath, { run_id: runId, task_id: reviewKey, step: step === REVIEW_RECORDED_STEP ? step : reviewerShadowStep(step, shadow), lane: "review",
       ...(reviewAttemptId === undefined ? {} : { review_attempt_id: reviewAttemptId, review_input_digest: inputDigest }), ...extra,
-      ...reviewerHealthRowFields(step, flagValue(rest, REVIEWER_INCIDENT_FLAG)) },
-      // W1-T15438 C5: the record row is the posting host's evidence; a torn append of it is a failure, never a log line.
-      step === REVIEW_RECORDED_STEP ? { onShortWrite: "throw" } : {});
+      ...(rowId === undefined ? {} : { record_row_id: rowId }),
+      ...reviewerHealthRowFields(step, flagValue(rest, REVIEWER_INCIDENT_FLAG)) });
+    if (rowId !== undefined && !(deps.recordRowLanded ?? recordRowLanded)(ledgerPath, rowId)) {
+      throw new Error(`the ${REVIEW_RECORDED_STEP} row did not land whole in ${ledgerPath}`);
+    }
   };
   const adoptionComment = flagValue(rest, "--admission-adopt-comment");
   if (!shadow) {

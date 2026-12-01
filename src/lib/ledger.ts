@@ -356,10 +356,6 @@ export function appendLedger(
     fstat?: (fd: number) => { mtimeMs: number };
     /** Append only to the complete live file version used to make the decision. */
     expectedLiveVersion?: string;
-    /** W1-T15438: `throw` makes a short write of the row a failure the caller sees; the default only logs it. */
-    onShortWrite?: "log" | "throw";
-    /** The row's write; a seam for the short-write path. */
-    writeSync?: (fd: number, buffer: Buffer, offset: number, length: number) => number;
   } = {},
 ): void {
   const actor = (opts.actor ?? deriveLedgerActor)();
@@ -392,11 +388,8 @@ export function appendLedger(
   const fd = openLedgerForAppend(path, opts.expectedLiveVersion);
   try {
     const checkedSize = opts.expectedLiveVersion === undefined ? undefined : verifyLedgerBeforeAppend(fd, opts.expectedLiveVersion);
-    const written = (opts.writeSync ?? writeSync)(fd, buf, 0, buf.length);
+    const written = writeSync(fd, buf, 0, buf.length);
     if (checkedSize !== undefined && written === buf.length) verifyAppendAtCheckedSize(path, fd, checkedSize, buf);
-    if (written !== buf.length && opts.onShortWrite === "throw") {
-      throw new Error(`ledger: short write for ${path} (${written}/${buf.length} bytes written); the row is torn`);
-    }
     if (written !== buf.length) {
       console.error(
         `ledger: short write for ${path} (${written}/${buf.length} bytes written) — ` +
