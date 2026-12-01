@@ -19,6 +19,7 @@ import {
   statSync,
   writeFileSync,
   writeSync,
+  writeSync as fsWriteSync,
   type BigIntStats,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
@@ -345,19 +346,36 @@ function withdrawAppendedRow(path: string, appendFd: number, offset: bigint, len
   }
 }
 
-export function appendLedger(
-  path: string,
-  line: LedgerLine,
-  opts: {
-    ceilingBytes?: number;
-    identity?: () => string;
-    actor?: () => LedgerActor;
-    clock?: Clock;
-    fstat?: (fd: number) => { mtimeMs: number };
-    /** Append only to the complete live file version used to make the decision. */
-    expectedLiveVersion?: string;
-  } = {},
-): void {
+const NEWLINE = Buffer.from("\n", "utf8");
+
+/** W1-T15438 C2: whether the file open at `fd` ends in a row with no newline: the mark of an earlier short write. */
+function endsUnterminated(fd: number): boolean {
+  const { size } = fstatSync(fd, { bigint: true });
+  if (size === 0n) return false;
+  const tail = Buffer.alloc(1);
+  return readSync(fd, tail, 0, 1, size - 1n) === 1 && tail[0] !== 0x0a;
+}
+
+export function appendLedger(path: string, line: LedgerLine, opts: AppendLedgerOptions = {}): void {
+  appendLedgerWhole(path, line, opts);
+}
+
+export interface AppendLedgerOptions {
+  ceilingBytes?: number;
+  identity?: () => string;
+  actor?: () => LedgerActor;
+  clock?: Clock;
+  fstat?: (fd: number) => { mtimeMs: number };
+  /** Append only to the complete live file version used to make the decision. */
+  expectedLiveVersion?: string;
+  /** W1-T15438: the row's own write, injectable because a SHORT write cannot be provoked on a regular file. */
+  writeSync?: (fd: number, buffer: Buffer, offset: number, length: number) => number;
+}
+
+/** W1-T15438: {@link appendLedger}, answering from the row's own write whether its bytes landed whole. A caller whose
+ *  row is evidence (the review decision record) needs that answer, and a re-read cannot give it: the same append may
+ *  rotate the live ledger and move the row into an archive. A failed open or write still throws. */
+export function appendLedgerWhole(path: string, line: LedgerLine, opts: AppendLedgerOptions = {}): boolean {
   const actor = (opts.actor ?? deriveLedgerActor)();
   if (deriveLedgerActor() === "test" || actor === "test") {
     const outside = (rel: string) => rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
@@ -385,14 +403,22 @@ export function appendLedger(
   const buf = Buffer.from(JSON.stringify(record) + "\n", "utf8");
   const rows = [buf];
   let behind: Buffer[];
+  let whole = false;
+  // The row's own write, through the seam when a test supplies one; named as the import so the call reads as on main.
+  const writeSync = opts.writeSync ?? fsWriteSync;
   const fd = openLedgerForAppend(path, opts.expectedLiveVersion);
   try {
     const checkedSize = opts.expectedLiveVersion === undefined ? undefined : verifyLedgerBeforeAppend(fd, opts.expectedLiveVersion);
-    const written = writeSync(fd, buf, 0, buf.length);
-    if (checkedSize !== undefined && written === buf.length) verifyAppendAtCheckedSize(path, fd, checkedSize, buf);
-    if (written !== buf.length) {
+    // W1-T15438 C2: a short write by an earlier append leaves the live tail unterminated, and a row appended after it
+    // joins that tail into one line the readers drop as torn. This row's own write opens with the missing newline, so
+    // a torn row can never swallow the next one. (A checked append already refuses an unterminated tail.)
+    const out = checkedSize === undefined && endsUnterminated(fd) ? Buffer.concat([NEWLINE, buf]) : buf;
+    const written = writeSync(fd, out, 0, out.length);
+    whole = written === out.length;
+    if (checkedSize !== undefined && whole) verifyAppendAtCheckedSize(path, fd, checkedSize, buf);
+    if (!whole) {
       console.error(
-        `ledger: short write for ${path} (${written}/${buf.length} bytes written) — ` +
+        `ledger: short write for ${path} (${written}/${out.length} bytes written) — ` +
           `the record may be torn; see readLedgerLines' torn-line handling`,
       );
     }
@@ -419,6 +445,7 @@ export function appendLedger(
   if (due) {
     rotateLedger(path, { ceilingBytes: opts.ceilingBytes });
   }
+  return whole;
 }
 
 /**
@@ -782,6 +809,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "daemon_selfrestart_for_freshness",
   "daemon.admission_held",
   "daemon.detached_action_abandoned", // restartCycleRow uses the bounded age after admission cancellation removes the wait row.
+  "daemon.blocked_on_loaded_code", // W1-T15462: restartCycleRow sums its intervals into blocked_on_loaded_code_ms.
   "daemon.restart_cycle",
   // W1-T14547: restartCycleRow marks a handed-off cycle by these and times it to the successor's first tick.
   "daemon.handoff_yielded",
@@ -1040,6 +1068,9 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "sweep.strike_ladder.held", // W1-T5635: a conflict hold at this main tip counts as already refreshed
   "sweep.plan_round.pushed",
   "sweep.plan_round.refused",
+  // W1-T15388: the round economics take this row as a plan round's spawn evidence; archived, a merged PR's plan
+  // round that ran and was refused drops out of the hazard table and the mean fix rounds per merged PR.
+  "sweep.plan_round.worker",
   // W1-T970: sweep.ts builds a sha-keyed `riskRefused` set off the escalated row, and (W1-T5403)
   // `handedOffHeadAwaitingJudgment` reads the decision row; losing either re-arms or re-judges a head.
   "risk_judge.escalated",
