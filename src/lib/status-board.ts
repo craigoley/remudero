@@ -80,6 +80,7 @@ import {
   type Proposal,
   type ReadinessContext,
   releasedHumanTaskPredicate,
+  askTaskPlan,
 } from "./inbox.js";
 import { loadPlan, type MergedResolver, type Plan, type RetirementReason, type Task } from "./plan.js";
 import { escalationAgeDays, machineFamily, MACHINE_JUDGE_UNANSWERED_WITHDRAW_DAYS, readOperatorReleaseRecords } from "./machine-filing-judge.js";
@@ -1917,6 +1918,7 @@ function deriveInbox(
   readProposalRegistry: () => Proposal[],
   readDraftCache: () => DraftCache,
   grepAnchorTrue: (a: EvidenceAnchor) => boolean,
+  opsCatalog?: { plan: Plan; projections: Map<string, StatusProjection> },
 ): InboxSection {
   if (!plan || !projections || ghUnknownReason) {
     const section: InboxSection = { readyCount: 0, notReadyCount: 0, unknownReason: ghUnknownReason ?? "plan/tasks.yaml is unreadable" };
@@ -1925,23 +1927,26 @@ function deriveInbox(
   }
   const proposals = readProposalRegistry();
   const drafts = readDraftCache();
-  // W1-T510: `projections` carries one entry per `plan.tasks` — the SAME `plan` — so an id absent from it is absent
-  // from `plan.byId`, which fails via `unmetDependencies`'s `!d` branch first. `=== true` is never an
+  // W1-T15492: an ask for an ops-catalog task is judged on that task, as serve's Inbox judges it.
+  const askPlan = askTaskPlan(plan, proposals, () => opsCatalog?.plan);
+  const askProjections = opsCatalog?.projections ?? projections;
+  // W1-T510: `askProjections` carries one entry per task of the plan it projects, so an id absent from it is absent
+  // from `askPlan.byId`, which fails via `unmetDependencies`'s `!d` branch first. `=== true` is never an
   // absent-as-unmerged conflation.
-  const isMerged: MergedResolver = (t) => projections.get(t.id)?.merged === true;
+  const isMerged: MergedResolver = (t) => askProjections.get(t.id)?.merged === true;
   const depsUnobservable = (taskId: string): GhFailureReason | undefined => {
-    const p = projections.get(taskId);
+    const p = askProjections.get(taskId);
     return p?.indeterminate === true ? (p.unavailableReason ?? "unknown") : undefined;
   };
   const ctx: ReadinessContext = {
     retirement: p => p.automaticRetirement ? { unknown: "Source-qualified lifecycle required; use the owned Inbox census" } : undefined,
-    plan,
+    plan: askPlan,
     isMerged,
     depsUnobservable,
     grepAnchorTrue,
     openProposalIds: new Set(proposals.map((p) => p.id)),
     isRatified: (id) => isRatifiedInLedger(lines, id),
-    isReleasedHumanTask: releasedHumanTaskPredicate(plan, lines),
+    isReleasedHumanTask: releasedHumanTaskPredicate(askPlan, lines),
   };
   const classifications: InboxClassification[] = proposals.map((p) => classifyProposal(p, drafts[p.id], ctx));
   const readyCount = classifications.filter((c) => c.state === "ready").length;
@@ -2575,7 +2580,8 @@ export function buildStatusBoard(root: string, ledgerPath: string, deps: StatusB
   const readProposalRegistry =
     deps.readProposalRegistry ?? (() => parseProposalRegistry(readTextFileIfExists(join(root, "state", "inbox-proposals.json"))));
   const readDraftCache = deps.readDraftCache ?? (() => parseDraftCache(readTextFileIfExists(join(root, "state", "inbox-drafts.json"))));
-  const inbox = deriveInbox(plan, lines, projections, ghUnknownReason, readProposalRegistry, readDraftCache, grepAnchorTrue);
+  const inbox = deriveInbox(plan, lines, projections, ghUnknownReason, readProposalRegistry, readDraftCache, grepAnchorTrue,
+    catalog?.outcome === "ok" && catalog.plan && catalogProjections ? { plan: catalog.plan, projections: catalogProjections } : undefined);
   const headroom = deriveHeadroom(lines, nowMs, (deps.resolveHeadroomEnabled ?? (() => true))());
 
   // W1-T929: CACHE HIT folds the shared lines window, without another ledger read.

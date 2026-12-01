@@ -276,38 +276,191 @@ mht_peer_order() {
 
 mht_json_escape() { printf '%s' "$1" | tr -d '"\\' | tr '\n\t' '  '; }
 
+# Read container identities even when a registry's state mount has moved. Live Docker
+# inspection supplies the mount paths separately.
+mht_cpu_registry_rows() {
+  local registry="${RMD_INSTANCE_REGISTRY-${RMD_RESOURCE_POLICY_REGISTRY:-}}"
+  [ -n "${registry}" ] && [ -r "${registry}" ] || return 0
+  awk '
+    function flush() {
+      if (!retired && name ~ /^[A-Za-z0-9_.-]+$/) print (primary ? "primary" : "daemon"), name
+    }
+    /^[[:space:]]*#/ { next }
+    { sub(/[[:space:]]+#.*/, "") }
+    /^[^ ]/ || /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { flush(); primary = retired = 0; name = "" }
+    /^    (primary|retired|container_name):/ {
+      key = value = $0
+      sub(/:.*/, "", key)
+      sub(/^    /, "", key)
+      sub(/^    [A-Za-z_]+:[[:space:]]*/, "", value)
+      sub(/[[:space:]]+$/, "", value)
+      gsub(/^"|"$/, "", value)
+      if (key == "primary") primary = (value == "true")
+      else if (key == "retired") retired = (value == "true")
+      else name = value
+    }
+    END { flush() }
+  ' "${registry}"
+}
+
+mht_cpu_is_daemon() {
+  case "$1" in remudero-*daemon) return 0 ;; esac
+  [[ "$2" = *$'\n'"$1"$'\n'* ]]
+}
+
+# The running commands identify peers even for watchdogs installed without a
+# registry. Match the launcher command and its state bind, never a name suffix alone.
+mht_cpu_command_rows() {
+  local name id extra ids=()
+  while read -r name id extra; do
+    [ "${#id}" -eq 64 ] && [[ "${id}" != *[!0-9a-f]* ]] && [ -z "${extra}" ] || continue
+    ids+=("${id}")
+  done <<< "${MHT_FLEET_PS}"
+  [ "${#ids[@]}" -gt 0 ] || return 0
+  docker inspect --format '{{if ge (len .Config.Cmd) 4}}{{if and (eq (index .Config.Cmd 0) "./bin/rmd") (eq (index .Config.Cmd 1) "daemon") (eq (index .Config.Cmd 2) "--repo")}}{{$name := .Name}}{{$repo := index .Config.Cmd 3}}{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/home/node/Remudero")}}{{printf "%s %s" $name $repo}}{{end}}{{end}}{{end}}{{end}}' "${ids[@]}" 2>/dev/null
+}
+
+# Flow snapshots name the running container’s state bind mount, including after a launch override.
+mht_cpu_bind_state() {
+  local root
+  root="$(docker inspect --format '{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/home/node/Remudero")}}{{.Source}}{{end}}{{end}}' "$1" 2>/dev/null)" || return 1
+  [[ "${root}" = /* && "${root}" != *$'\n'* ]] || return 1
+  printf '%s/state' "${root}"
+}
+
+mht_cpu_instance() {
+  local id="$1" pid dir mountinfo key
+  pid="$(docker inspect --format '{{.State.Pid}}' "${id}" 2>/dev/null)" || pid=""
+  case "${pid}" in
+    ''|0|*[!0-9]*) ;;
+    *)
+      # Match defaultInstance(): use the container's mountinfo root field verbatim.
+      mountinfo="${RMD_CPU_PROC_ROOT:-/proc}/${pid}/mountinfo"
+      key="$(awk '$5 == "/home/node/Remudero" {
+        if ($4 == "/") print "Remudero"; else { n = split($4, parts, "/"); print parts[n] }
+        exit
+      }' "${mountinfo}" 2>/dev/null)" || key=""
+      if [ -n "${key}" ]; then printf '%s' "${key}"; return; fi
+      ;;
+  esac
+  # Older Docker adapters may omit the host PID. Use the source basename in mountinfo's encoding.
+  dir="$(mht_cpu_bind_state "${id}")" || return 1
+  dir="${dir%/state}"
+  dir="${dir%/}"
+  python3 -I - "${dir##*/}" <<'PYTHON'
+import sys
+mountinfo_escapes = str.maketrans({" ": r"\040", "\t": r"\011", "\n": r"\012", "\\": r"\134"})
+print(sys.argv[1].translate(mountinfo_escapes), end="")
+PYTHON
+}
+
+# The resident Linux observer supplies a revision for every external write, including a
+# same-value write. Tests supply a client against their disposable cgroup trees.
+mht_cpu_observer() {
+  if [ -n "${RMD_CPU_WEIGHT_OBSERVER_CLIENT:-}" ]; then
+    "${RMD_CPU_WEIGHT_OBSERVER_CLIENT}" "$@"
+  else
+    sudo -n python3 -I "${MHT_SELF_DIR}/cpu-weight-observer.py" "$@"
+  fi
+}
+
 # W1-T11129 -- EVERY FLEET CONTAINER'S cpu.weight, FOR THE DAEMON'S SHARE. A container reads only its own
 # /sys/fs/cgroup/cpu.weight (core 59); its siblings' (serve 303) are visible only here, under their scopes. A daemon
 # tick writes them all into its instance's state dir as cpu-weights.json, which the lane governor's reader turns into
 # the share review capacity judges PSI against. Serve is tuned from core's tick and state dir: it writes nothing, so
 # the file always names the daemon that reads it. All or nothing: one unreadable weight writes no file, and the last
 # one then ages out (previous_updated_at_s is the write interval the reader judges staleness by).
+# applied_weights lists the daemon targets confirmed live by this tick.
 mht_record_cpu_weights() {
-  local container="$1" id="$2" state="$3" file others name oid extra ocg w weights="" seen=0 now prev tmp
-  case "${container}" in remudero-*daemon) : ;; *) return 0 ;; esac
-  file="${state}/cpu-weights.json"
+  local container="$1" id="$2" state="$3" cg="$4" primary role registered ledger=""
+  local name repo extra discovered_primary="" core_matches=0
+  local primary_name="${RMD_DAEMON_CONTAINER:-remudero-daemon}" daemon_names=$'\n'
+  local serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}"
+  local tune=0 known_daemon=0 legacy=0
+  [ "${container}" != "${serve}" ] || return 0
+  while read -r role registered; do
+    [ -n "${registered}" ] || continue
+    daemon_names="${daemon_names}${registered}"$'\n'
+    [ "${role}" != primary ] || primary_name="${registered}"
+  done <<< "$(mht_cpu_registry_rows)"
+  daemon_names="${daemon_names}${primary_name}"$'\n'
+  if mht_cpu_is_daemon "${container}" "${daemon_names}"; then known_daemon=1; fi
+  if [ -z "${RMD_INSTANCE_REGISTRY:-}${RMD_RESOURCE_POLICY_REGISTRY:-}${RMD_DAEMON_CONTAINER:-}" ]; then legacy=1; fi
+  [ "${known_daemon}" -eq 1 ] || [ "${legacy}" -eq 1 ] || return 0
   mht_fleet_list || return 1
-  others="${MHT_FLEET_PS}"
-  [ -n "${others}" ] || return 1
+  [ -r "${cg}/cpu.weight" ] || return 1
+  if ! command -v python3 >/dev/null; then
+    [ "${known_daemon}" -eq 1 ] || return 0
+    mht_cpu_snapshot "${container}" "${id}" "${state}" "" 0 "${daemon_names}"
+    return
+  fi
+  while read -r name repo extra; do
+    [ -n "${name}" ] && [ -n "${repo}" ] && [ -z "${extra}" ] || continue
+    name="${name#/}"
+    [[ "${name}" != *[!A-Za-z0-9_.-]* ]] && [ "${name}" != "${serve}" ] || continue
+    daemon_names="${daemon_names}${name}"$'\n'
+    case "${repo}" in
+      remudero|craigoley/remudero)
+        discovered_primary="${name}"
+        core_matches=$((core_matches + 1))
+        ;;
+    esac
+  done <<< "$(mht_cpu_command_rows)"
+  if ! primary="$(mht_cpu_bind_state "${primary_name}")" &&
+     [ "${legacy}" -eq 1 ] && [ "${core_matches}" -eq 1 ]; then
+    primary="$(mht_cpu_bind_state "${discovered_primary}")" || primary=""
+  fi
+  if [ -n "${primary}" ]; then ledger="${primary}/ledger.ndjson"; fi
+  mht_cpu_is_daemon "${container}" "${daemon_names}" || return 0
+  if [ -n "${ledger}${RMD_CPU_WEIGHT_OBSERVER_CLIENT:-}" ] ||
+     [ -S /run/remudero-cpu-weight-observer-0/watch.sock ]; then
+    tune=1
+  fi
+  mht_cpu_snapshot "${container}" "${id}" "${state}" "${ledger}" "${tune}" "${daemon_names}"
+}
+
+mht_cpu_snapshot() {
+  local container="$1" id="$2" state="$3" ledger="$4" tune="$5" daemon_names="$6" file="${3}/cpu-weights.json"
+  local name oid extra ocg w instance seen=0 now prev tmp i j targets weights="" applied=""
+  local serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}"
+  local names=() live=() daemons=() fleet=() target=()
   while read -r name oid extra; do
-    case "${name}" in remudero-*daemon|"${RMD_SERVE_CONTAINER_NAME:-remudero-serve}") : ;; *) continue ;; esac
-    if [ "${#oid}" -ne 64 ] || [[ "${oid}" = *[!0-9a-f]* ]] || [ -n "${extra}" ]; then return 1; fi
+    [ "${name}" = "${serve}" ] || mht_cpu_is_daemon "${name}" "${daemon_names}" || continue
+    if [ "${#oid}" -ne 64 ] || [[ "${oid}" = *[!0-9a-f]* || "${name}" = *[!a-zA-Z0-9_.-]* ]] || [ -n "${extra}" ]; then return 1; fi
     if [ "${name}" = "${container}" ]; then
       [ "${oid}" = "${id}" ] && [ "${seen}" -eq 0 ] || return 1
       seen=1
     fi
     ocg="$(mht_cgroup_dir "${oid}")" || return 1
     w="$(cat "${ocg}/cpu.weight" 2>/dev/null)"
-    case "${w}" in ''|0|*[!0-9]*) return 1 ;; esac
-    weights="${weights}${weights:+,}\"${name}\":${w}"
-  done <<< "${others}"
+    case "${w}" in ''|0*|*[!0-9]*) return 1 ;; esac
+    if [ "${tune}" -eq 1 ] && [ "${name}" != "${serve}" ]; then
+      instance="$(mht_cpu_instance "${oid}")" || instance=""
+      daemons+=("${#names[@]}")
+      fleet+=("${ocg}/cpu.weight" "${instance}")
+    fi
+    names+=("${name}") live+=("${w}")
+  done <<< "${MHT_FLEET_PS}"
   [ "${seen}" -eq 1 ] || return 1
+  if [ "${tune}" -eq 1 ]; then
+    targets="$(mht_cpu_observer reconcile "${ledger}" "${fleet[@]}")" || return 1
+    read -ra target <<< "${targets}"
+    [ "${#target[@]}" -eq "${#daemons[@]}" ] || return 1
+    for j in "${!daemons[@]}"; do
+      i="${daemons[j]}"
+      live[i]="${target[j]}"
+      applied="${applied}${applied:+,}\"${names[i]}\":${live[i]}"
+    done
+  fi
+  for i in "${!names[@]}"; do
+    weights="${weights}${weights:+,}\"${names[i]}\":${live[i]}"
+  done
   now="$(date -u +%s)"
   prev="$(sed -n 's/.*"updated_at_s":\([0-9][0-9]*\).*/\1/p' "${file}" 2>/dev/null | head -n 1)"
   [ -n "${prev}" ] || prev=null
   tmp="${file}.tmp.$$"
-  printf '{"self":"%s","weights":{%s},"updated_at_s":%s,"previous_updated_at_s":%s}\n' \
-    "${container}" "${weights}" "${now}" "${prev}" > "${tmp}" && mv -f "${tmp}" "${file}"
+  printf '{"self":"%s","weights":{%s},"applied_weights":{%s},"updated_at_s":%s,"previous_updated_at_s":%s}\n' \
+    "${container}" "${weights}" "${applied}" "${now}" "${prev}" > "${tmp}" && mv -f "${tmp}" "${file}"
 }
 
 mht_record() {
@@ -356,8 +509,7 @@ memory_high_tune() {
     esac
   done
   [ -n "${container}" ] && [ -n "${state_root}" ] || { echo "memory-high-tuner: --container and --state-dir are required" >&2; return 2; }
-  local state="${state_root}/state" id cg unit now high_b max_b events refault pswpin zswpin stall psi_full avail
-  local sample prev v pts pid pev prf psw pst prate rate interval x anon file shmem refanon pra own net refault_pages
+  local state="${state_root}/state" id cg rc=0
   # shellcheck disable=SC2034 # read by resource-policy.sh's resource_policy_tuned_file
   STATE_DIR="${state_root}"
   MHT_FLEET_LISTED=""
@@ -368,10 +520,17 @@ memory_high_tune() {
     echo "memory-high-tuner: ${container} — hold: container identity unavailable"; return 0
   fi
   cg="$(mht_cgroup_dir "${id}")" || { echo "memory-high-tuner: ${container} — hold: cgroup of ${id:0:12} unreadable"; return 0; }
+  mht_tune_memory "${container}" "${state}" "${id}" "${cg}" || rc=$?
+  # A systemd memory update can reapply unit CPU settings. Reconcile CPU at the end of this tick.
+  mht_record_cpu_weights "${container}" "${id}" "${state}" "${cg}" ||
+    echo "memory-high-tuner: ${container} — could not confirm the fleet's cpu.weight; cpu-weights.json not refreshed"
+  return "${rc}"
+}
+
+mht_tune_memory() {
+  local container="$1" state="$2" id="$3" cg="$4" unit now high_b max_b events refault pswpin zswpin stall psi_full avail
+  local sample prev v pts pid pev prf psw pst prate rate interval x anon file shmem refanon pra own net refault_pages
   case "${cg}" in *.scope) unit="${cg##*/}" ;; *) unit="" ;; esac
-  # Before every hold below: the weights move with the fleet, not with this container's memory.
-  mht_record_cpu_weights "${container}" "${id}" "${state}" ||
-    echo "memory-high-tuner: ${container} — cpu.weight of the fleet unreadable; cpu-weights.json not refreshed"
   now="$(date -u +%s)"
   high_b="$(cat "${cg}/memory.high" 2>/dev/null)"
   max_b="$(cat "${cg}/memory.max" 2>/dev/null)"
