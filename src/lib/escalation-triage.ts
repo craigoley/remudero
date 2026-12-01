@@ -50,6 +50,8 @@ export interface TriageModelVerdict {
   readonly decision: "demote" | "deliver" | "answer";
   readonly reason: string;
   readonly constraint?: string;
+  /** W1-T15393: the kind the judge declares its constraint to be; only a {@link FLEET_ANSWER_KINDS} kind is acted on. */
+  readonly constraintKind?: string;
 }
 
 /** What the caller knows that the escalation text does not. Every field is optional: an absent field
@@ -162,16 +164,53 @@ const SETTING_CHANGE: readonly RegExp[] = [
   /\b\w+_(?:pct|percent|threshold|floor|ceiling|limit|max|min|budget|cap|bound|quota|ratio|baseline)\b/i,
 ];
 
+/** W1-T15393: the only kinds of constraint the fleet acts on. Each steers HOW the next fix round meets the contract it
+ *  already has, inside the task's own files: never what is checked, never whether a check runs. Every other kind, and a
+ *  missing one, is the operator's question. An allow-list, because every deny-list round was phrased around. */
+export const FLEET_ANSWER_KINDS: ReadonlySet<string> = new Set(["scope", "approach", "ordering"]);
+
+/** W1-T15393: the stems of the fleet's own bounds and gates. A constraint naming one, in prose or inside a code
+ *  identifier (`isFixStrikeExhausted`, `max_auto_resolves`), can change what that bound decides, so it is the
+ *  operator's. A false match only delivers the issue. */
+const BOUND_STEMS = ["strike", "exhaust", "bound", "cap", "limit", "budget", "quota", "retry", "retries", "attempt", "timeout",
+  "rung", "hold", "standdown", "escalat", "needshuman", "fleetnotice", "label", "flag", "policy", "policies", "setting",
+  "config", "gate", "guard", "check", "threshold", "floor", "ceiling", "max", "min", "pct", "percent", "skip", "disable",
+  "bypass", "allow", "block", "ratchet", "baseline", "coverage", "lint", "review", "verify", "proof", "test", "spec",
+  "assert", "expect", "waive", "exempt", "suppress", "ignore", "override", "admit", "refus", "deny", "veto", "kill"];
+
+/** The words of an identifier: `isFixStrikeExhausted` → is fix strike exhausted; `max_auto` → max auto. */
+function identifierWords(token: string): string[] {
+  return token.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z])([A-Z][a-z])/g, "$1 $2").split(/[\s_\-.]+/)
+    .map((word) => word.toLowerCase()).filter((word) => word !== "");
+}
+
+/** W1-T15393: does `constraint` name one of the fleet's bounds, in prose or in an identifier, or force a result? */
+function namesABoundOrForcesAResult(constraint: string): boolean {
+  if (/\b(?:always|never)\s+(?:return|pass|succeed|fail|resolve|reject|be\s+(?:true|false))\b|\breturns?\s+(?:true|false|null|undefined|zero|0)\b/i
+    .test(constraint)) return true;
+  const squashed = constraint.toLowerCase().replace(/[\s_-]+/g, "");
+  if (squashed.includes("standdown") || squashed.includes("needshuman") || squashed.includes("fleetnotice")) return true;
+  return (constraint.match(/[A-Za-z][A-Za-z0-9_-]*/g) ?? []).some((token) =>
+    identifierWords(token).some((word) => BOUND_STEMS.some((stem) => word === stem || word.startsWith(stem) && stem.length >= 4 ||
+      word === `${stem}s` || word === `${stem}ed` || word === `${stem}ped` || word === `${stem}ping`)));
+}
+
 /** W1-T15393: why the model's `answer` cannot be taken for `e`, or undefined when it can. PURE. */
-export function fleetAnswerRefusal(e: TriageSubject, evidence: TriageEvidence, constraint: string | undefined): string | undefined {
+export function fleetAnswerRefusal(e: TriageSubject, evidence: TriageEvidence, constraint: string | undefined,
+  constraintKind?: string): string | undefined {
   if (e.answerable !== "fix-constraint") return "the sweep did not mark this escalation as one an answer re-arms";
   if (e.class !== "BLOCKED") return `${e.class} is never answered by the fleet`;
   if (evidence.fleetAnswerAtHead !== undefined) {
     return `the fleet already answered this task at this head ("${evidence.fleetAnswerAtHead}") and it is held again`;
   }
   if (typeof constraint !== "string" || constraint.trim() === "") return "the answer carries no constraint";
+  if (typeof constraintKind !== "string" || !FLEET_ANSWER_KINDS.has(constraintKind.trim().toLowerCase())) {
+    return `the answer's kind (${typeof constraintKind === "string" && constraintKind.trim() !== "" ? constraintKind.trim().slice(0, 40) : "none"}) ` +
+      `is not one the fleet acts on (${[...FLEET_ANSWER_KINDS].join(", ")})`;
+  }
   if (CONTRACT_OR_GATE_SUBJECT.test(constraint)) return "the answer touches the contract or a gate";
   if (SETTING_CHANGE.some((pattern) => pattern.test(constraint))) return "the answer sets a value on a named setting";
+  if (namesABoundOrForcesAResult(constraint)) return "the answer names one of the fleet's bounds or gates, or forces a result";
   return undefined;
 }
 
@@ -207,7 +246,7 @@ export function triageEscalation(
     const byRule = ruleOutcome(e, evidence);
     if (byRule) return byRule;
     if (modelVerdict?.decision === "answer" && typeof modelVerdict.reason === "string") {
-      const refused = fleetAnswerRefusal(e, evidence, modelVerdict.constraint);
+      const refused = fleetAnswerRefusal(e, evidence, modelVerdict.constraint, modelVerdict.constraintKind);
       if (refused !== undefined) return { kind: "deliver", decidedBy: "rule", reason: `fleet answer refused: ${refused}` };
       return { kind: "auto_resolve", action: "fleet_answer", decidedBy: "model", reason: modelVerdict.reason,
         constraint: modelVerdict.constraint!.trim() };

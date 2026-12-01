@@ -873,6 +873,8 @@ export interface EscalationJudgeVerdict {
   reason: string;
   /** W1-T15393: the one-line constraint the next fix round carries; present only on `answer`. */
   constraint?: string;
+  /** W1-T15393: the constraint's declared kind (escalation-triage.ts `FLEET_ANSWER_KINDS`); present only on `answer`. */
+  constraintKind?: string;
 }
 
 /** Classes exempt from judgement ENTIRELY — MANUAL and GRILL are operator-owned by rule. Anything
@@ -950,7 +952,13 @@ const FLEET_ANSWER_PROMPT: readonly string[] = [
   `  ESCALATION_JUDGE_DECISION: <answer|deliver|demote>`,
   `  ESCALATION_JUDGE_REASON: <one concrete, specific reason — this becomes the first comment`,
   `    on the issue unless delivered>`,
-  `  ESCALATION_JUDGE_CONSTRAINT: <for answer only: one line the next fix round must follow>`,
+  `  ESCALATION_JUDGE_CONSTRAINT: <for answer only: one plain-prose line the next fix round must follow; name no`,
+  `    function, variable, file path, setting, label or bound>`,
+  `  ESCALATION_JUDGE_CONSTRAINT_KIND: <for answer only: scope|approach|ordering>`,
+  `    scope    — which part of the task's own work the round changes`,
+  `    approach — how the round meets the criteria it already has`,
+  `    ordering — what the round does first`,
+  `  Any other kind of answer is the operator's: deliver it.`,
 ];
 
 const VALID_JUDGE_DECISIONS = new Set<EscalationJudgeDecision>(["demote", "deliver"]);
@@ -1000,13 +1008,15 @@ function parseEscalationJudgeOutput(text: string, answerOffered = false): { verd
   const decisionMatch = text.match(/ESCALATION_JUDGE_DECISION:\s*(\w+)/i);
   const decision = decisionMatch?.[1]?.toLowerCase() as EscalationJudgeDecision | undefined;
   const constraint = text.match(/ESCALATION_JUDGE_CONSTRAINT:[ \t]*(.+)/i)?.[1]?.trim();
+  const constraintKind = text.match(/ESCALATION_JUDGE_CONSTRAINT_KIND:[ \t]*(\S+)/i)?.[1]?.trim().toLowerCase();
   const answered = answerOffered && decision === "answer" && constraint !== undefined && constraint !== "";
   if (!decision || (!VALID_JUDGE_DECISIONS.has(decision) && !answered)) {
     return { verdict: { ...FAIL_OPEN_JUDGE_VERDICT }, state: "unparseable" };
   }
   const reasonMatch = text.match(/ESCALATION_JUDGE_REASON:\s*(.+)/i);
   const reason = reasonMatch?.[1]?.trim() || "(no reason stated)";
-  return { verdict: answered ? { decision, reason, constraint } : { decision, reason }, state: "accepted" };
+  return { verdict: answered ? { decision, reason, constraint, ...(constraintKind ? { constraintKind } : {}) } : { decision, reason },
+    state: "accepted" };
 }
 
 /** Injectable judge dependency — real callers wire this to {@link realEscalationJudge}; tests
@@ -1656,9 +1666,11 @@ export function openEscalationStandDownReason(
   currentContractRevision?: string,
   current?: { conflictEvidenceCaptured: boolean; baseSha?: string; conflictRound?: true },
   redCheckNames?: readonly string[],
-  pendingAnswer?: { spent?: true },
+  pendingAnswer?: { spent?: true; fleetOnly?: true },
 ): { reason: string } | undefined {
-  if (pendingAnswer && !pendingAnswer.spent) return undefined;
+  // W1-T15393: only an operator's answer releases an open needs-human question. A fleet answer opens its issue as a
+  // fleet notice, so a needs-human issue here is the operator's relabel: the advertised override, which revokes it.
+  if (pendingAnswer && !pendingAnswer.spent && !pendingAnswer.fleetOnly) return undefined;
   if (!candidate) return undefined; // nothing open on this key — the ordinary path
   // The sweep writes the question immediately after its clarification context paragraph.
   const body = escalationBodyInLegacyOrder(candidate.body ?? "");
@@ -2143,6 +2155,7 @@ function* triageRoute(
         run_id: deps.runId, task_id: e.taskId, step: ESCALATION_JUDGED_STEP,
         class: e.class, judge_decision: verdict.decision, judge_reason: verdict.reason,
         ...(verdict.constraint === undefined ? {} : { judge_constraint: verdict.constraint }),
+        ...(verdict.constraintKind === undefined ? {} : { judge_constraint_kind: verdict.constraintKind }),
         ...escalationJudgeReceiptFields(verdict),
       });
       outcome = triageEscalation(e, evidence, verdict);

@@ -9733,7 +9733,9 @@ export interface OpenPrView {
    *  end-to-end and tested, but nothing populates it today. */
   pendingAnswer?: { constraint: string; resetStrikeCounter?: boolean; spent?: true; contributions?: unknown[];
     /** W1-T15393: the fleet's unstick judge wrote the newest part of the constraint ({@link UNSTICK_ANSWERED_STEP}). */
-    fleetAnswered?: true };
+    fleetAnswered?: true;
+    /** W1-T15393: only the fleet answered, so an operator's needs-human relabel revokes it ({@link openEscalationStandDownReason}). */
+    fleetOnly?: true };
   /** W1-T176 — true when the ledger already carries a refusal for this exact task/PR/head/body
    *  input. It separates a FIRST-SEEN zero-runs required check, which still routes to post-review,
    *  from a SECOND absence for the unchanged input, which escalates. A transient `gh` error
@@ -17307,8 +17309,10 @@ export function operatorVerdictEvidence(
   const newestEvidence = evidenceTimes.reduce((a, b) => (b > a ? b : a), "");
   const spent = typeof lastDispatch?.ts === "string" && newestEvidence !== "" && lastDispatch.ts > newestEvidence;
   const fleetNewest = fleet !== undefined && typeof fleet.ts === "string" && fleet.ts === newestEvidence;
+  // Only the fleet answered: an operator's needs-human relabel of its notice revokes it (openEscalationStandDownReason).
+  const fleetOnly = fleet !== undefined && parts.length === 1;
   const evidence = { constraint: parts.join("\n\n"), ...(contributions.length ? { contributions } : {}),
-    ...(fleetNewest ? { fleetAnswered: true as const } : {}) };
+    ...(fleetNewest ? { fleetAnswered: true as const } : {}), ...(fleetOnly ? { fleetOnly: true as const } : {}) };
   return spent ? { ...evidence, spent: true } : evidence;
 }
 

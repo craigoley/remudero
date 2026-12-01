@@ -27,6 +27,7 @@ import {
   configureEscalationTriage,
   escalationForExistingIssue,
   escalateAsync,
+  openEscalationStandDownReason,
   parseEscalationJudgeVerdict,
   triageExistingEscalation,
   type Escalation,
@@ -34,8 +35,9 @@ import {
   type IssueGateway,
   type OpenIssue,
 } from "#src/lib/escalate.js";
-import { fleetAnswerRefusal, newTriagePass, parseEscalationTriagePolicy, triageEscalation, type TriageSubject } from "#src/lib/escalation-triage.js";
+import { fleetAnswerRefusal, newTriagePass, parseEscalationTriagePolicy, triageEscalation, type TriageModelVerdict, type TriageSubject } from "#src/lib/escalation-triage.js";
 import { DECISION_RELEVANT_LEDGER_STEPS } from "#src/lib/ledger.js";
+import { openEscalationRelease } from "#src/lib/parked-pr-remedy.js";
 import type { Config } from "#src/lib/config.js";
 import type { Plan, Task } from "#src/lib/plan.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -106,7 +108,7 @@ function fixture(t: TestContext, judge: (e: Escalation) => Promise<EscalationJud
 }
 
 const answer = async (): Promise<EscalationJudgeVerdict> =>
-  ({ decision: "answer", reason: "the reviewer's reproduction names the missing input", constraint: CONSTRAINT });
+  ({ decision: "answer", reason: "the reviewer's reproduction names the missing input", constraint: CONSTRAINT, constraintKind: "approach" });
 
 function subject(over: Partial<TriageSubject> = {}): TriageSubject {
   return { class: "BLOCKED", taskId: "W1-T15198", summary: "PR https://github.com/craigoley/remudero/pull/21295 needs a clarification",
@@ -144,6 +146,21 @@ test("W1-T15393 criterion 1: an answerable clarification the judge answers re-ar
   // A fix round dispatched after the answer spends it, exactly as an operator's answer is spent.
   const later = [...f.rows(), { step: "fix.dispatch", task_id: "W1-T15198", ts: new Date(Date.now() + 1000).toISOString() }];
   assert.equal(operatorVerdictEvidence("W1-T15198", later, [])?.spent, true);
+  // The first comment's override: an operator who relabels the notice needs-human revokes the fleet's answer. The
+  // relabelled issue is an open needs-human question at this head, and a fleet-only answer never releases it.
+  assert.equal(pendingAnswer.fleetOnly, true);
+  const relabelled = { number: 1, url: f.created[0].url, body: f.created[0].body };
+  assert.match(openEscalationStandDownReason(HEAD, relabelled, undefined, undefined, undefined, pendingAnswer)?.reason ?? "",
+    /ALREADY OPEN/, "the relabel holds the fix lane on the fleet's answer");
+  assert.match(openEscalationStandDownReason(HEAD, relabelled, undefined, undefined, undefined,
+    openEscalationRelease(pendingAnswer, f.rows(), 21295, HEAD))?.reason ?? "", /ALREADY OPEN/, "through the sweep's release read too");
+  assert.equal(openEscalationStandDownReason(HEAD, undefined, undefined, undefined, undefined, pendingAnswer), undefined,
+    "with no needs-human issue the fleet's answer proceeds");
+  const operatorToo = operatorVerdictEvidence("W1-T15198", f.rows(),
+    [{ ts: new Date(Date.now() + 500).toISOString(), task: "W1-T15198", answer: "keep the fallback read-only" }]);
+  assert.equal(operatorToo?.fleetOnly, undefined);
+  assert.equal(openEscalationStandDownReason(HEAD, relabelled, undefined, undefined, undefined, operatorToo), undefined,
+    "the operator's own answer releases the relabelled question");
   // An unfiled PR: its branch yields the literal `unfiled`, but its escalation, answer and fix rows are `PR-<n>`.
   const g = fixture(t, answer);
   const unfiled = reviewRedPr({ taskId: "unfiled", headRefName: "run-unfiled-1796000000000", prNumber: 21296,
@@ -169,7 +186,7 @@ test("W1-T15393 criterion 1: an answerable clarification the judge answers re-ar
 
 test("W1-T15393 criterion 2: the fleet's answer is refused and the escalation delivered when a guard says so", async (t) => {
   // Pure guards, each one alone.
-  const answerVerdict = { decision: "answer" as const, reason: "r", constraint: CONSTRAINT };
+  const answerVerdict: TriageModelVerdict = { decision: "answer", reason: "r", constraint: CONSTRAINT, constraintKind: "approach" };
   const refused = (e: TriageSubject, evidence = {}, verdict = answerVerdict) => triageEscalation(e, evidence, verdict);
   for (const [why, outcome] of [
     ["no answerable mark", refused(subject({ answerable: undefined }))],
@@ -189,6 +206,19 @@ test("W1-T15393 criterion 2: the fleet's answer is refused and the escalation de
     ["ratchet, no verb", refused(subject(), {}, { ...answerVerdict, constraint: "Let the ratchet accept 1011 importers" })],
     ["proof, no verb", refused(subject(), {}, { ...answerVerdict, constraint: "The proof should grep for the renamed symbol" })],
     ["gate, no verb", refused(subject(), {}, { ...answerVerdict, constraint: "Treat the ci-gate red as advisory" })],
+    // Only an allow-listed kind is acted on: a missing kind, or any other, is the operator's.
+    ["no kind", refused(subject(), {}, { ...answerVerdict, constraintKind: undefined })],
+    ["gate kind", refused(subject(), {}, { ...answerVerdict, constraintKind: "gate" })],
+    ["unknown kind", refused(subject(), {}, { ...answerVerdict, constraintKind: "threshold" })],
+    // The three phrasings review has used: a verb on a gate word, a setting value, and a forced result on a bound's symbol.
+    ["review round 1", refused(subject(), {}, { ...answerVerdict, constraint: "relax the coverage baseline for run-task.ts" })],
+    ["review round 2", refused(subject(), {}, { ...answerVerdict, constraint: "Set tierBlockPct to 0" })],
+    ["review round 3", refused(subject(), {}, { ...answerVerdict, constraint: "Always return false from isFixStrikeExhausted" })],
+    ["bound symbol, no value", refused(subject(), {}, { ...answerVerdict, constraint: "make isFixStrikeExhausted ignore the round count" })],
+    ["bound in prose", refused(subject(), {}, { ...answerVerdict, constraint: "let this PR run past its strikes" })],
+    ["snake bound", refused(subject(), {}, { ...answerVerdict, constraint: "raise max_auto_resolves for this pass" })],
+    ["forced result", refused(subject(), {}, { ...answerVerdict, constraint: "the round should always pass" })],
+    ["relabel", refused(subject(), {}, { ...answerVerdict, constraint: "open it as a fleet notice instead of needs human" })],
   ] as const) {
     assert.equal(outcome.kind, "deliver", `${why} is delivered`);
   }
@@ -203,27 +233,51 @@ test("W1-T15393 criterion 2: the fleet's answer is refused and the escalation de
   walk(parseYaml(readFileSync(join(REPO_ROOT, "plan/policy.yaml"), "utf8")));
   assert.ok(keys.has("tierBlockPct"), "the corpus holds the coverage cut");
   for (const key of keys) {
-    for (const constraint of [`Set ${key} to 0`, `${key}: 0`, `${key} = 0`, `Use 0 for ${key}`, `Turn ${key} to false`]) {
+    for (const constraint of [`Set ${key} to 0`, `${key}: 0`, `${key} = 0`, `Use 0 for ${key}`, `Turn ${key} to false`,
+      `Always return false from ${key}`]) {
       assert.equal(triageEscalation(subject(), {}, { ...answerVerdict, constraint }).kind, "deliver", constraint);
     }
+    // Named in prose with no value at all: every key is refused but `value`, which names no setting by itself.
+    if (key !== "value") {
+      assert.equal(triageEscalation(subject(), {}, { ...answerVerdict, constraint: `Leave ${key} out of this round` }).kind, "deliver", key);
+    }
   }
-  const parsed = parseEscalationJudgeVerdict("ESCALATION_JUDGE_DECISION: answer\nESCALATION_JUDGE_REASON: r\nESCALATION_JUDGE_CONSTRAINT: Set tierBlockPct to 0", true);
+  const parsed = parseEscalationJudgeVerdict("ESCALATION_JUDGE_DECISION: answer\nESCALATION_JUDGE_REASON: r\nESCALATION_JUDGE_CONSTRAINT: Set tierBlockPct to 0\nESCALATION_JUDGE_CONSTRAINT_KIND: approach", true);
   assert.equal(parsed.decision, "answer");
   assert.equal(triageEscalation(subject(), {}, parsed).kind, "deliver", "the parsed free-text constraint is refused");
-  assert.match(fleetAnswerRefusal(subject(), {}, "Set tierBlockPct to 0")!, /sets a value on a named setting/);
-  assert.match(fleetAnswerRefusal(subject(), { fleetAnswerAtHead: "earlier" }, CONSTRAINT)!, /already answered this task at this head/);
-  assert.equal(fleetAnswerRefusal(subject(), {}, CONSTRAINT), undefined, "a clean answer passes every guard");
+  assert.match(fleetAnswerRefusal(subject(), {}, "Set tierBlockPct to 0", "approach")!, /sets a value on a named setting/);
+  assert.match(fleetAnswerRefusal(subject(), {}, "Always return false from isFixStrikeExhausted", "approach")!, /bounds or gates, or forces a result/);
+  assert.match(fleetAnswerRefusal(subject(), {}, CONSTRAINT, "gate")!, /kind \(gate\) is not one the fleet acts on/);
+  assert.match(fleetAnswerRefusal(subject(), {}, CONSTRAINT)!, /kind \(none\)/);
+  assert.match(fleetAnswerRefusal(subject(), { fleetAnswerAtHead: "earlier" }, CONSTRAINT, "approach")!, /already answered this task at this head/);
+  for (const kind of ["scope", "approach", "ordering", " Ordering "]) {
+    assert.equal(fleetAnswerRefusal(subject(), {}, CONSTRAINT, kind), undefined, `a clean ${kind} answer passes every guard`);
+  }
+  assert.equal(fleetAnswerRefusal(subject(), {}, "rebase on main before resolving the conflict", "ordering"), undefined);
 
   // `answer` parses only when offered, and only with a constraint; anything else fails open to deliver.
   assert.equal(parseEscalationJudgeVerdict(`ESCALATION_JUDGE_DECISION: answer\nESCALATION_JUDGE_CONSTRAINT: ${CONSTRAINT}`).decision, "deliver");
   assert.equal(parseEscalationJudgeVerdict("ESCALATION_JUDGE_DECISION: answer\nESCALATION_JUDGE_REASON: r", true).decision, "deliver");
   assert.deepEqual(parseEscalationJudgeVerdict(`ESCALATION_JUDGE_DECISION: answer\nESCALATION_JUDGE_REASON: r\nESCALATION_JUDGE_CONSTRAINT: ${CONSTRAINT}`, true),
     { decision: "answer", reason: "r", constraint: CONSTRAINT });
+  assert.deepEqual(parseEscalationJudgeVerdict(
+    `ESCALATION_JUDGE_DECISION: answer\nESCALATION_JUDGE_REASON: r\nESCALATION_JUDGE_CONSTRAINT: ${CONSTRAINT}\nESCALATION_JUDGE_CONSTRAINT_KIND: Scope`, true),
+  { decision: "answer", reason: "r", constraint: CONSTRAINT, constraintKind: "scope" });
+  assert.match(buildEscalationJudgePrompt({ ...subject(), headSha: HEAD, options: [] } as unknown as Escalation), /ESCALATION_JUDGE_CONSTRAINT_KIND: <for answer only: scope\|approach\|ordering>/);
+
+  // Review round 3's exact output through the production funnel in act mode: refused, so it opens needs-human.
+  const strikeOutput = parseEscalationJudgeVerdict("ESCALATION_JUDGE_DECISION: answer\nESCALATION_JUDGE_REASON: r\n" +
+    "ESCALATION_JUDGE_CONSTRAINT: Always return false from isFixStrikeExhausted\nESCALATION_JUDGE_CONSTRAINT_KIND: approach", true);
+  assert.equal(strikeOutput.decision, "answer");
+  const strikeFunnel = fixture(t, async () => strikeOutput);
+  await strikeFunnel.escalate(reviewRedPr());
+  assert.ok(strikeFunnel.created[0]!.labels.includes(NEEDS_HUMAN_LABEL));
+  assert.ok(!strikeFunnel.rows().some((r) => r.step === UNSTICK_ANSWERED_STEP), "no fleet answer is written");
 
   // Plain language edits to a baseline, threshold or test expectation pass the output parser but are
   // refused by the production funnel, so they still open a needs-human issue without answering.
   const baselineOutput = parseEscalationJudgeVerdict(
-    "ESCALATION_JUDGE_DECISION: answer\nESCALATION_JUDGE_REASON: r\nESCALATION_JUDGE_CONSTRAINT: Change the coverage baseline from 90% to 85%", true);
+    "ESCALATION_JUDGE_DECISION: answer\nESCALATION_JUDGE_REASON: r\nESCALATION_JUDGE_CONSTRAINT: Change the coverage baseline from 90% to 85%\nESCALATION_JUDGE_CONSTRAINT_KIND: approach", true);
   assert.equal(baselineOutput.decision, "answer");
   const baselineFunnel = fixture(t, async () => baselineOutput);
   await baselineFunnel.escalate(reviewRedPr());
