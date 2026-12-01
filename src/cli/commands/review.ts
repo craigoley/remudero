@@ -1882,14 +1882,11 @@ export async function runReview(host: ReviewCommandHost, args: {
   // W1-T15409: each verdict-flip tie-break withheld at this head and input asks for a FRESH sample, so the next review
   // never replays an earlier sample's terminal decision in place of the third verdict the majority needs.
   if (inputDigest !== undefined) {
-    const tiebreaks = (await readLedgerUnionRawLinesAsync(dirname(args.ledgerPath), {
-      maxRotations: 0, step: reviewerShadowStep("review.semantic_incomplete", args.shadow === true),
-      keep: (line) => line.includes(headSha) && line.includes(VERDICT_FLIP_TIEBREAK) })).rawLines.filter((line) => {
-      // The union's exact step filter already verified each line as a JSON object.
-      const row = JSON.parse(line) as Record<string, unknown>;
-      return row.reason === VERDICT_FLIP_TIEBREAK && row.pr_url === prUrl && row.head_sha === headSha &&
-        row.review_input_digest === inputDigest && row.review_contract_digest === contractDigest;
-    }).length;
+    const tiebreakRows = await readLedgerUnionRecords(dirname(args.ledgerPath), {
+      step: reviewerShadowStep("review.semantic_incomplete", args.shadow === true),
+    });
+    const tiebreaks = tiebreakRows.filter((row) => row.reason === VERDICT_FLIP_TIEBREAK && row.pr_url === prUrl && row.head_sha === headSha &&
+      row.review_input_digest === inputDigest && row.review_contract_digest === contractDigest).length;
     if (tiebreaks > 0) decisionDigest = `v2:${createHash("sha256").update(`${decisionDigest}\0verdict-flip-tiebreak:${tiebreaks}`, "utf8").digest("hex")}`;
   }
   let planLintRetry: Parameters<typeof claimReviewDecision>[0]["planLintRetry"];
@@ -1999,6 +1996,11 @@ export async function runReview(host: ReviewCommandHost, args: {
   let priorReviewSnapshot: ReturnType<typeof readLedgerLines> | undefined;
   // ledger-read-intent: live — stability uses the same live rows as the earlier-head prompt.
   const priorReviewRows = () => priorReviewSnapshot ??= readLedgerLines(args.ledgerPath);
+  let priorFlipSnapshot: Promise<Array<Record<string, unknown>>> | undefined;
+  // Unlike prompt/stability history, samples must survive production rotation: archives are part of the vote.
+  const priorVerdictFlipRows = () => priorFlipSnapshot ??= readLedgerUnionRecords(dirname(args.ledgerPath), {
+    step: ["review.posted", reviewerShadowStep("review.semantic_incomplete", args.shadow === true)],
+  });
 
   // Advisory semantic layer — a FRESH read-only reviewer (no session inheritance),
   // in a throwaway cwd so it cannot touch the worktree/diff under review.
@@ -2455,7 +2457,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   // card, 2026-11-30 14:51Z); while a criterion is tied, this sample is withheld so one more review runs.
   if (!suppressed && !args.shadow && args.ledgerPath && inputDigest !== undefined) {
     const mets = verdict.criteria.map((c) => c.met);
-    const flip = decideVerdictFlip(mets, verdictFlipSamples(priorReviewRows(), { prUrl, headSha, inputDigest, contractDigest, count: mets.length }));
+    const flip = decideVerdictFlip(mets, verdictFlipSamples(await priorVerdictFlipRows(),
+      { prUrl, headSha, inputDigest, contractDigest, count: mets.length }));
     if (flip.kind === "majority") verdict = { ...applyVerdictMajority(verdict, flip.met, flip.samples),
       verdictFlipMajority: { rawMet: mets, met: [...flip.met], samples: flip.samples } };
     else if (flip.kind === "tiebreak") {
@@ -3010,7 +3013,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   const body = !opsComment || opsFailure ? `${comment}\n\n${reviewWriterMarker(args.runId, inputDigest, codeSha)}` : comment;
   if (opsFailure) {
     postReviewCommentGuarded(prUrl, body, { commitSha: headSha,
-      compareBody: value => value.replace(REVIEW_WRITER_MARKER, "\n<!-- remudero-review writer run=none input=$2 code=$3 -->") });
+      compareBody: value => value.replace(REVIEW_WRITER_MARKER, "").trimEnd() });
   } else {
     postReviewCommentGuarded(prUrl, body, { commitSha: headSha });
   }

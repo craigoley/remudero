@@ -5,6 +5,7 @@
  * across 560 multi-verdict (PR, head, input) groups in the core ledger union. Operator card, 2026-11-30 14:51Z.
  */
 import assert from "node:assert/strict";
+import { gzipSync } from "node:zlib";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -192,6 +193,30 @@ test("W1-T15409 criterion 1: the majority also holds a flipped pass to failure, 
   assert.equal(fourth.verdict.verdictWithheld, review.VERDICT_FLIP_TIEBREAK, "four samples tie again: one more review, never a coin flip");
 });
 
+test("W1-T15409 criterion 1: samples retained by ledger rotation still force a tie-break", async (t) => {
+  const { drive, ledgerPath } = reviewFixture(t, CRITERION);
+  assert.equal((await drive(FAIL)).verdict.state, "failure");
+  const firstLedger = readFileSync(ledgerPath);
+  writeFileSync(join(dirname(ledgerPath), "ledger.2026-11-30T00-00-00-000Z.ndjson.gz"), gzipSync(firstLedger));
+  writeFileSync(ledgerPath, "");
+
+  const flipped = await drive(PASS);
+  assert.equal(flipped.verdict.verdictWithheld, review.VERDICT_FLIP_TIEBREAK,
+    "the archived FAIL remains a vote when the live ledger no longer contains it");
+  assert.deepEqual(held(flipped.rows).map(row => row.flip_met), [[true]]);
+
+  const replay = reviewFixture(t, CRITERION);
+  assert.equal((await replay.drive(FAIL, { report: "\nsame" })).verdict.state, "failure");
+  assert.equal((await replay.drive(PASS, { report: "\nother" })).verdict.verdictWithheld, review.VERDICT_FLIP_TIEBREAK);
+  const tieLedger = readFileSync(replay.ledgerPath);
+  writeFileSync(join(dirname(replay.ledgerPath), "ledger.2026-11-30T00-00-00-000Z.ndjson.gz"), gzipSync(tieLedger));
+  writeFileSync(replay.ledgerPath, "");
+  const fresh = await replay.drive(FAIL, { report: "\nsame" });
+  assert.equal(fresh.verdict.state, "failure");
+  assert.equal(fresh.verdict.decisionDisposition, "computed",
+    "an archived tie-break remains in the decision digest and prevents replay of the first terminal decision");
+});
+
 test("W1-T15409 criterion 2: a re-review that agrees, or a first review, posts exactly as before", async (t) => {
   const { drive } = reviewFixture(t, CRITERION);
   const first = await drive(FAIL);
@@ -235,6 +260,17 @@ test("W1-T15409 criterion 2: a re-review that agrees, or a first review, posts e
     assert.notEqual(posted(secondOps.rows).at(-1)?.run_id, posted(firstOps.rows).at(-1)?.run_id);
     assert.deepEqual(ops.commentBodies(), bodies, "an agreeing ops verdict leaves the standing GitHub comment alone");
   }
+
+  const legacy = reviewFixture(t, CRITERION);
+  const legacyOpts = { catalog: "ops" } as const;
+  await legacy.drive(FAIL, legacyOpts);
+  const newBody = legacy.commentBodies()[0]!;
+  const markerlessBody = newBody.replace(/\n\n<!-- remudero-review writer run=.*? -->$/, "");
+  legacy.shim.addRoute({ when: "pulls/1/reviews?per_page=100",
+    stdout: JSON.stringify([{ body: markerlessBody, commit_id: legacy.head, submitted_at: "2026-11-30T00:00:00Z" }]) });
+  await legacy.drive(FAIL, legacyOpts);
+  assert.equal(legacy.commentBodies().length, 1,
+    "a legacy markerless ops FAIL is compatible with the identical verdict written with a marker");
 });
 
 test("W1-T15409 criterion 2: samples count only the same PR, head, input and contract, and the decision is pure", () => {
