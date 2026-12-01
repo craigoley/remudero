@@ -19,6 +19,7 @@ import {
   matchedLinesAreAllComments,
   parseAcceptanceBlock,
   parseWhitelistedProof,
+  testFileProofText,
   wrappedGrepPattern,
 } from "./review.js";
 
@@ -251,7 +252,7 @@ function* revertProofGroups(
   if (testFiles.length > 0) {
     yield {
       kind: "reported-suites",
-      criteria: testFiles.map((path) => ({ claim: `${path} passes again with ${sha} reverted`, proof: `unit test: ${path}` })),
+      criteria: testFiles.map((path) => ({ claim: `${path} passes again with ${sha} reverted`, proof: testFileProofText(path) })),
     };
   }
   for (const anchor of diffAnchorCandidates(evidence.revertDiff, readFile)) {

@@ -37,6 +37,7 @@ The latter counts exact physical lines in a tracked text file. Use `b` for a bla
 A long line can use `h<SHA-256 of the UTF-8 line>` instead of its literal encoding. `file state: entry <Git mode> <object ID> in <path>` checks both fields of a tracked Git entry.
 Append ` and grep: <pattern> in <same-path>` to a tracked-file check to require both checks in one criterion.
 For a path with spaces or other punctuation, use `encoded:<base64url of the original Git path bytes>` as the path token.
+`unit test: file encoded:<base64url UTF-8 path>` runs a literal suite filename that would be ambiguous as plain text.
 
 ## Acceptance header (`ACCEPTANCE_HEADER_RE`)
 

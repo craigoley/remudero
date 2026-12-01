@@ -1291,6 +1291,8 @@ const TEST_PATH_EXACT_RE = /^(?:test|apps\/dashboard\/src)\/[\w./-]+\.(?:test|sp
  *  Without it `src/foo.test.ts` reaches the title arm and matches nothing: the silent zero W1-T3073
  *  removed for `::`. Root-independent, so it needs no target awareness. */
 const TEST_PATH_SHAPED_RE = /^[\w./-]+\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
+const TEST_FILE_SUFFIX_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
+const ENCODED_TEST_FILE_PREFIX = "file encoded:";
 
 /** The suite roots a TARGET repo has registered, or `undefined` when it carries none (W1-T3525: an
  *  UNREGISTERED target refuses rather than inheriting another repo's runner). No `target` at all
@@ -1876,23 +1878,32 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget): Whiteliste
   if (TEST_PATH_TITLE_SEPARATOR_RE.test(trimmed)) return null;
   const roots = suiteRootsFor(target);
   if (!roots) return null; // W1-T3525: target repo carries no registry entry at all — refuse, never inherit
-  if (suiteExactReFor(roots).test(trimmed)) {
-    if (trimmed.split("/").includes("..")) return null; // no path traversal out of the checkout — every root
-    const suite = suiteRootFor(trimmed, roots);
+  let suitePath: string | undefined;
+  if (trimmed.startsWith(ENCODED_TEST_FILE_PREFIX)) {
+    const literal = decodeFileStatePath(trimmed.slice("file ".length));
+    if (!literal || literal.rawPath !== undefined || !parseFileStateCheck("absent", literal)) return null;
+    if (!TEST_FILE_SUFFIX_RE.test(literal.path) || /[\r\n\u2028\u2029\[\]*?{}]/.test(literal.path)) return null;
+    suitePath = literal.path;
+  } else if (suiteExactReFor(roots).test(trimmed)) {
+    suitePath = trimmed;
+  }
+  if (suitePath !== undefined) {
+    if (suitePath.split("/").includes("..")) return null; // no path traversal out of the checkout — every root
+    const suite = suiteRootFor(suitePath, roots);
     if (!suite) return null; // unreachable while the regex and roots agree; fail closed if not
     if (suite.runner === "vitest") {
       // The FULL repo-relative path stays in argv: `purePathTestFiles` reads the args back for the
       // not_yet_built carve-out and base discrimination, and a package-relative path hides it.
       const args = [pinnedVitestCli(process.cwd()), "run"];
       if (suite.configPath) args.push("--config", suite.configPath);
-      args.push(trimmed);
-      return { kind: "test", command: "node", args, label: trimmed, runner: "vitest" };
+      args.push(suitePath);
+      return { kind: "test", command: "node", args, label: suitePath, runner: "vitest" };
     }
     return {
       kind: "test",
       command: "node",
-      args: ["--test", "--test-reporter=tap", "--import", "tsx", "--import", TMP_HYGIENE_IMPORT, trimmed],
-      label: trimmed,
+      args: ["--test", "--test-reporter=tap", "--import", "tsx", "--import", TMP_HYGIENE_IMPORT, suitePath],
+      label: suitePath,
     };
   }
   // A path SHAPED like a suite file but under no declared root (for this target) is an authoring
@@ -1943,6 +1954,16 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget): Whiteliste
   // config: the target's own checkout-local pinned Vitest resolves its config the ordinary way.
   args.push("-t", trimmed, soleRoot.root);
   return { kind: "test", command: "node", args, label: trimmed, runner: "vitest", nameFiltered: true };
+}
+
+function encodedTestFileProof(path: string): string {
+  return `unit test: ${ENCODED_TEST_FILE_PREFIX}${Buffer.from(path, "utf8").toString("base64url")}`;
+}
+
+/** Render a reported suite as an exact file, including a filename that resembles the path/title separator. */
+export function testFileProofText(path: string): string {
+  const parsed = parseTestTarget(path);
+  return parsed?.label === path && parsed.nameFiltered !== true ? `unit test: ${path}` : encodedTestFileProof(path);
 }
 
 /** One `grep:` refusal, named for a human and paired with the REAL sentence {@link
@@ -2150,7 +2171,7 @@ export function resolveProofTestPath(
   const resolution = resolveTestPath(cited, { root, ...(opts.tree === undefined ? {} : { tree: opts.tree }), ...(opts.git ? { git: opts.git } : {}) });
   if (!("path" in resolution) || resolution.how !== "basename") return { proof, cited, resolution };
   const at = proof.lastIndexOf(cited);
-  const rewritten = proof.slice(0, at) + resolution.path + proof.slice(at + cited.length);
+  const rewritten = at < 0 ? encodedTestFileProof(resolution.path) : proof.slice(0, at) + resolution.path + proof.slice(at + cited.length);
   const reparsed = parseWhitelistedProof(rewritten, opts.target);
   if (!reparsed || citedTestPath(reparsed) !== resolution.path) return { proof, cited, resolution };
   return { proof: rewritten, cited, resolution, note: basenameResolutionNote(cited, resolution.path) };

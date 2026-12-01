@@ -15,7 +15,7 @@ import { test } from "node:test";
 import { type BaseProofGrade, mainRepairAcceptanceFor, mainRepairRevertCriteria, withoutStaleRepairProofs } from "#src/lib/main-repair-acceptance.js";
 import { CHECK_PROOF_EXIT } from "#src/lib/check-proof.js";
 import { checkProofBaseGrader, gradeFromCheckProofExit, runCheckProofChild } from "#src/lib/repair-proof-grader.js";
-import { execWhitelistedProofAsync, judgeCriterion, memoizeAsyncProofExecutor, parseAcceptanceBlock, parseWhitelistedProof } from "#src/lib/review.js";
+import { execWhitelistedProofAsync, judgeCriterion, memoizeAsyncProofExecutor, parseAcceptanceBlock, parseWhitelistedProof, resolveProofTestPath } from "#src/lib/review.js";
 import { fileLineCount, fileStateProofText, readRevertProofText, readRevertTreeChecks } from "#src/lib/file-state-proof.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { makeRuntimeFixture } from "#test/helpers/native-runtime-fixture.js";
@@ -375,6 +375,38 @@ test("W1-T15040 criterion 2: a reported filename with adjacent dots stays a lite
   assert.equal(parseWhitelistedProof(suiteProof)?.args.at(-1), suite);
   assert.equal(parseWhitelistedProof(`run \`${suite}\``)?.args.at(-1), suite);
   assert.equal(parseWhitelistedProof("unit test: test/../api.test.ts"), null);
+});
+
+test("W1-T15040 criterion 2: a reported suite containing a path-title separator still runs as a file", async (t) => {
+  const repo = makeRuntimeFixture();
+  t.after(() => repo.cleanup());
+  const suite = "test/rules/a.test.ts::b.test.ts";
+  mkdirSync(join(repo.dir, "test", "rules"));
+  writeFileSync(join(repo.dir, suite), 'import {test} from "node:test"; test("literal suite filename", () => {});\n');
+  const attempted: string[] = [];
+  const { criteria } = await mainRepairRevertCriteria({ offendingSha: "abc123" }, { testFiles: [suite, SUITE] }, async (text) => {
+    attempted.push(text);
+    const proof = parseWhitelistedProof(text);
+    assert.ok(proof);
+    if (proof.label !== suite) return "discriminates";
+    assert.equal(proof.args.at(-1), suite);
+    assert.equal(await execWhitelistedProofAsync(proof, repo.dir), "pass");
+    return "unknown";
+  });
+  assert.deepEqual(criteria.map(({ proof }) => proof), [
+    `unit test: file encoded:${Buffer.from(suite).toString("base64url")}`,
+    `unit test: ${SUITE}`,
+  ]);
+  assert.deepEqual(criteria.map(({ proof }) => proof), attempted);
+  assert.equal(parseWhitelistedProof(`unit test: ${suite}`), null, "the ordinary path/title syntax remains ambiguous");
+  const unsafe = "test/../outside.test.ts";
+  assert.equal(parseWhitelistedProof(`unit test: file encoded:${Buffer.from(unsafe).toString("base64url")}`), null);
+  const moved = "test/a.test.ts::b.test.ts";
+  repo.git("add", "--", suite);
+  repo.git("mv", "--", suite, moved);
+  repo.git("commit", "-qm", "move the literal suite filename");
+  const resolved = resolveProofTestPath(criteria[0]!.proof, repo.dir);
+  assert.equal(parseWhitelistedProof(resolved.proof)?.label, moved);
 });
 
 test("W1-T15040 criterion 2: a discriminating restored-line anchor keeps even a sole failed reported suite", async () => {
