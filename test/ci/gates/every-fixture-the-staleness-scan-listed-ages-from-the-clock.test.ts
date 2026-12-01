@@ -123,7 +123,11 @@ test("W1-T15072 criterion 1: the suites the census listed hold no counted stamp"
   for (const file of LISTED) assert.ok(!readFileSync(join(REPO_ROOT, file), "utf8").includes(EXEMPT_MARKER), `${file} adds no exemption marker`);
 
   // Positive control: the same call counts a fixed stamp of the shape these suites held, so the zero above is a reading.
-  const fixed = 'const pr = { number: 1, lastActivityAt: "2026-11-18T00:00:00Z" };\n';
+  // The stamp is written from the clock (20 days back, past the 14-day threshold), so this file holds no literal the
+  // census would itself count. OBSERVED 2026-12-01 (#21416): a literal here read as a near crossing, and the CI census
+  // re-ran this whole file shifted until the job timed out.
+  const stamp = new Date(Date.now() - 20 * 24 * 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const fixed = `const pr = { number: 1, lastActivityAt: "${stamp}" };\n`;
   const control = censusExpiringFixtures({ files: ["test/control.test.ts"], readFile: () => fixed, now: Date.now(), thresholdDays: 14 });
   assert.equal(control.population, 1);
 });
