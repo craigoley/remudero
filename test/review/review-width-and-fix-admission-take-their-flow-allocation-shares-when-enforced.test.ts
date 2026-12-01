@@ -62,7 +62,8 @@ function fixture(t: TestContext) {
     const rows: Array<Record<string, unknown>> = [];
     const started: number[] = [];
     const board = suppliedBoard ?? Array.from({ length: 6 }, (_, i) => pr(pass * 100 + i));
-    dispositions = [];
+    const passDispositions: Array<Record<string, unknown>> = [];
+    dispositions = passDispositions;
     let clock = at;
     const deps: SweepDeps = {
       ledgerPath: join(root, "state", "ledger.ndjson"), runId: "FLOW-SWEEP", now: () => clock,
@@ -71,7 +72,7 @@ function fixture(t: TestContext) {
       reviewDemand: { location: () => ({ dir, scope: "local" }), instance: () => ({ name, hostUnique: true }) },
       readLedger: () => [],
       appendLine: (_path, row) => {
-        if (row.step === "sweep.disposed") dispositions.push({ ...row, ts: iso(at) });
+        if (row.step === "sweep.disposed") passDispositions.push({ ...row, ts: iso(at) });
       },
       log: (step, fields) => {
         rows.push({ step, ...fields });
@@ -421,27 +422,31 @@ test("one-shot sweeps share a host allocation across staggered publications", as
   assert.ok(core[0] + core[1] + peer[0] + peer[1] <= policy.reviewCapacity.hostWorkerBudget);
 });
 
-test("a pass cannot pull a review or repair from an expired host plan", async t => {
+test("a pass restores ordinary review and repair admission when its host plan expires", async t => {
   const { mode, publish, sweep, dispositions } = fixture(t);
-  mode("enforce");
-  publish(NOW);
-  await sweep(NOW);
   const at = NOW + MINUTE;
-  publish(at);
+  const afterExpiry = NOW + 3 * MINUTE + 1;
   const red: OpenPrView = {
     ...pr(21302), taskId: "W1-T21302", checksState: "red", reviewState: "pending",
     redRequiredChecks: ["ci"], ciFailures: [{ name: "ci", logTail: "assertion failed at this head" }],
   };
   const board = [pr(21301), red];
+  const acted = () => [...new Set(dispositions().filter(row => row.acted === true).map(row => row.pr_number))].sort();
+  mode("enforce");
+  publish(NOW);
+  await sweep(NOW);
+  publish(at);
   for (const surface of ["full", "light"] as const) {
-    const reading = await sweep(at, "core", surface, board, { timeAfterPlan: NOW + 3 * MINUTE + 1 });
-    assert.equal(reading.started, 0);
-    for (const pr of board) {
-      const rows = dispositions().filter(row => row.pr_number === pr.prNumber);
-      assert.ok(rows.some(row => row.stand_down_reason === "flow allocation expired during this pass — re-derived next pass"),
-        `${surface} PR #${pr.prNumber}`);
-      assert.equal(fleetWithheldStageMs(rows, at + MINUTE), MINUTE);
-    }
+    mode("shadow");
+    const legacy = await sweep(at, "core", surface, board, { timeAfterPlan: afterExpiry });
+    const legacyActions = acted();
+    assert.equal(legacy.started, 1, surface);
+    assert.deepEqual(legacyActions, [21301, 21302], surface);
+
+    mode("enforce");
+    const expired = await sweep(at, "core", surface, board, { timeAfterPlan: afterExpiry });
+    assert.equal(expired.started, legacy.started, surface);
+    assert.deepEqual(acted(), legacyActions, surface);
   }
 });
 
