@@ -385,6 +385,19 @@ test("W1-T15382 criterion 3: adaptive WIP and the sweep rung read one dwell dead
   assert.equal(sweepPast, true, "ten minutes is past base-red's five");
   assert.equal(wip.deriveStuckOwnedCount(lines, [990], now), 1, "the governor reads the same recorded base-red clock");
   assert.equal(wip.deriveMovableStuckOwnedCount(lines, [990], now), 1);
+  // New cleared episodes can change the deadline while the blocker class and start stay the same.
+  const unchanged = { ...extra, acted: true, ...blockers.sloClockFields("base-red", iso(baseRedSince), 20 * MIN) };
+  const actedPoll = disposed(991, "base-red", baseRedSince + MIN, baseRedSince, unchanged);
+  for (const [deadline, count] of [[5 * MIN, 1], [undefined, 0]] as const) {
+    const nextPoll = disposed(991, "base-red", baseRedSince + 2 * MIN, baseRedSince, {
+      ...extra, acted: false, ...blockers.sloClockFields("base-red", iso(baseRedSince), deadline),
+    });
+    const rotatedPolls = rotated([actedPoll, nextPoll]);
+    const retained = rotatedPolls.findLast(r => r.step === "sweep.disposed" && r.pr_number === 991);
+    assert.equal(retained?.slo_deadline_ms, deadline ?? null, "rotation retains a deadline-only change");
+    assert.equal(wip.deriveStuckOwnedCount(rotatedPolls, [991], now), count);
+    assert.equal(wip.deriveMovableStuckOwnedCount(rotatedPolls, [991], now), count);
+  }
   // The governor reads the recorded deadline, never one re-derived from the lines it holds: with no history it still
   // counts the PR stuck, where a re-derivation would read unmeasured.
   const newest = rows.at(-1)!;

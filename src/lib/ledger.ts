@@ -1565,7 +1565,13 @@ function boundSweepRows(rows: readonly ParsedLedgerLine[], nowMs: number): Parse
 
 /** W1-T15382 — the blocker clock a `sweep.disposed` row records: its class and start, and the SLO clock the sweep judged. */
 const recordedClockKey = (row: Record<string, unknown> | undefined): string =>
-  JSON.stringify([row?.blocker, row?.blocker_since, row?.slo_blocker, row?.slo_blocker_since]);
+  JSON.stringify({
+    blocker: row?.blocker,
+    since: row?.blocker_since,
+    sloBlocker: row?.slo_blocker,
+    sloSince: row?.slo_blocker_since,
+    deadline: row?.slo_deadline_ms,
+  });
 
 /** Rotation summarizes whatever blocker the sweep recorded; the sweep's reader narrows to its own classes. */
 const isRecordedBlocker = (value: unknown): value is string => typeof value === "string" && value.length > 0;
