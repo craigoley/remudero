@@ -5799,7 +5799,8 @@ export async function runDaemon(
       }
     } catch (error) {
       // An unreadable allocation leaves the legacy lane budget in force. The tick row records the read failure.
-      observation = { snapshots: [], unreadable_snapshots: 0, snapshot_read_error: reportingFaultDetail(error) };
+      const reason = reportingFaultDetail(error);
+      observation = { snapshots: [], unreadable_snapshots: 0, snapshot_read_error: reason, occupancy_read_error: reason };
     }
     const { snapshots, registeredFlowClaims: _registered, occupiedByInstance, ...reading } = observation;
     const occupancy = sweepFlowOccupancy(snapshots, pendingWorkers ?? new Map(), occupiedByInstance);
@@ -5816,7 +5817,7 @@ export async function runDaemon(
   };
   const enforceBuildShare = (room: number, buildsInFlight: number, observed?: ReturnType<typeof observeFlow>) => {
     if (room <= 0 || flowAllocationMode !== "enforce" || flowInstance === undefined || !readFlowAllocation) return { budget: room };
-    const { allocation, snapshots, occupancy } = observed ?? observeFlow(readFlowAllocation);
+    const { allocation, snapshots, occupancy, reading } = observed ?? observeFlow(readFlowAllocation);
     const local = snapshots.find(row => row.snapshot.instance === flowInstance);
     const running = occupancy.get(flowInstance);
     // A valid host plan has already assigned its slots. A new peer needs a share in the next plan.
@@ -5834,7 +5835,8 @@ export async function runDaemon(
       (running?.review ?? 0) + (running?.fix ?? 0) -
       planned.shares.review - planned.shares.fix);
     const instance = planned === undefined ? undefined : {
-      ...planned, shares: { ...planned.shares, build: Math.max(0, planned.shares.build - overage) },
+      ...planned, shares: { ...planned.shares,
+        build: reading.occupancy_read_error === undefined ? Math.max(0, planned.shares.build - overage) : 0 },
     };
     const stages = local?.snapshot.stages;
     return laneDispatchDecision({ laneCount: room, flowAllocation: {

@@ -24175,7 +24175,7 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number, 
   if (plan === undefined) return undefined;
   const claims = readPendingSweepFlowClaims(location);
   // A claim is published before launch and stays counted until a matching reservation registers.
-  const { snapshots: liveSnapshots, registeredFlowClaims, occupiedByInstance } = read(now);
+  const { snapshots: liveSnapshots, registeredFlowClaims, occupiedByInstance, occupancy_read_error } = read(now);
   const pending = countPendingSweepFlowWorkers(claims, registeredFlowClaims);
   const shares = plan.instances.find(row => row.instance === instance)?.shares;
   const running = occupiedByInstance?.get(instance) ?? liveSnapshots.find(row => row.snapshot.instance === instance)?.inFlight;
@@ -24184,9 +24184,10 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number, 
   const runningFixes = running?.fix ?? 0;
   const pendingReviews = pending.get(instance)?.review ?? 0;
   const pendingFixes = pending.get(instance)?.fix ?? 0;
-  const occupancy = { expiresAt: plan.expiresAt, runningReviews, pendingReviews, runningFixes, pendingFixes };
+  const occupancy = { expiresAt: plan.expiresAt, runningReviews, pendingReviews, runningFixes, pendingFixes,
+    occupancyError: occupancy_read_error };
   // A publisher that appeared between reads has no slots in this host plan.
-  if (shares === undefined) return { ...occupancy, review: 0, fix: 0 };
+  if (shares === undefined || occupancy_read_error !== undefined) return { ...occupancy, review: 0, fix: 0 };
   const peerOverage = sweepFlowPeerOverage(occupied, plan.instances, instance);
   // Existing workers can outlive a smaller allocation. Leave room for them before admitting more.
   const buildOverage = Math.max(0, (running?.build ?? 0) + (pending.get(instance)?.build ?? 0) - shares.build);
@@ -24209,6 +24210,9 @@ function claimSweepFlowReview(deps: SweepDeps, policy: SweepPolicy):
     return withMemoryAdmissionLock(() => {
       const current = readSweepFlowShares(deps, policy, clock.now(), true);
       if (current === undefined) return {};
+      if (current.occupancyError !== undefined) {
+        return { reason: `flow allocation occupancy unreadable (${current.occupancyError}) — review remains queued` };
+      }
       if (current.pendingReviews + current.runningReviews >= current.review) {
         return { reason: `flow allocation review share ${current.review} exhausted — review remains queued` };
       }

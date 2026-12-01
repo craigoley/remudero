@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
@@ -59,7 +60,8 @@ function fixture(t: TestContext) {
   async function sweep(at: number, name = "core", surface: "light" | "full" = "light", suppliedBoard?: OpenPrView[],
     opts: { dryRun?: boolean; timeAfterPlan?: number; headroomMib?: number; postReview?: SweepDeps["postReview"];
       selectAdaptiveReviewWidth?: SweepDeps["selectAdaptiveReviewWidth"]; readClock?: () => number;
-      readLiveHeadSha?: SweepDeps["readLiveHeadSha"]; rereadPrAtAct?: SweepDeps["rereadPrAtAct"] } = {}) {
+      readLiveHeadSha?: SweepDeps["readLiveHeadSha"]; rereadPrAtAct?: SweepDeps["rereadPrAtAct"];
+      onFixCapacity?: () => void } = {}) {
     const root = join(dir, String(++pass));
     const rows: Array<Record<string, unknown>> = [];
     const started: number[] = [];
@@ -79,7 +81,10 @@ function fixture(t: TestContext) {
       },
       log: (step, fields) => {
         rows.push({ step, ...fields });
-        if (step === "sweep.fix_capacity") clock = opts.timeAfterPlan ?? clock;
+        if (step === "sweep.fix_capacity") {
+          clock = opts.timeAfterPlan ?? clock;
+          opts.onFixCapacity?.();
+        }
       },
       arm: () => {}, close: () => {}, escalate: () => {}, dispatchFix: () => {},
       postReview: opts.postReview ?? (head => { started.push(head.prNumber); }),
@@ -291,6 +296,54 @@ test("W1-T15012 criterion 2: overlapping sweeps cannot take the same last review
   }
   await settled;
   assert.deepEqual(oneShot(), ["light", "full"], "a posted review frees the slot for another process");
+});
+
+test("a settled entry removed during occupancy scanning cannot hide live reviews", async t => {
+  const { dir, mode, publish, sweep, dispositions } = fixture(t);
+  mode("enforce");
+  const core = { build: 0, review: 30, fix: 0 };
+  publish(NOW, "core", 0, core);
+  await sweep(NOW, "core", "full", [pr(100)]);
+  const at = NOW + MINUTE;
+  publish(at, "core", 0, core);
+  await sweep(at, "core", "full", [pr(101)]);
+  writeFileSync(join(dir, ".ledger-id"), "occupancy-fixture\n");
+  for (let index = 0; index < 8; index++) {
+    const id = `live-review-${index}`;
+    writeFileSync(join(dir, `${id}.json`), JSON.stringify({ schema: 1, id, instance: "core", workerClass: "review" }));
+  }
+  const settled = join(dir, "settled.json");
+  writeFileSync(settled, JSON.stringify({ schema: 1, id: "settled", instance: "core", workerClass: "fix", occupancyReleasedAt: iso(at) }));
+  let removed = false;
+  const read = fs.readFileSync;
+  const hooked = t.mock.method(fs, "readFileSync", ((...args: Parameters<typeof read>) => {
+    if (args[0] === settled && !removed) {
+      unlinkSync(settled);
+      removed = true;
+    }
+    return Reflect.apply(read, fs, args);
+  }) as typeof read);
+  syncBuiltinESMExports();
+  try {
+    const result = createFlowAllocationReader({ dir })(at);
+    assert.equal(removed, true);
+    assert.equal(result.occupancy_read_error, undefined);
+    assert.equal(result.occupiedByInstance?.get("core")?.review, 8);
+  } finally {
+    hooked.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal((await sweep(at, "core", "full", [pr(102)])).started, 0);
+  const malformed = join(dir, "bad.json");
+  unlinkSync(join(dir, "live-review-0.json"));
+  const corrupt = () => writeFileSync(malformed, "null");
+  const late = await sweep(at, "core", "light", [pr(103)], { onFixCapacity: corrupt });
+  assert.equal(late.started, 0, "a bad read between selection and launch must hold the review");
+  assert.ok(dispositions().some(row => row.pr_number === 103 &&
+    String(row.stand_down_reason).includes("flow allocation occupancy unreadable")));
+  const unreadable = createFlowAllocationReader({ dir })(at);
+  assert.match(String(unreadable.occupancy_read_error), /unrecognized reservation entry bad.json/);
+  assert.equal((await sweep(at, "core", "full", [pr(104)])).started, 0, "an unreadable registry cannot open another slot");
 });
 
 test("a pending flow slot and its registered worker count once through handoff", t => {

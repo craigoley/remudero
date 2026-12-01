@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 
@@ -198,22 +198,39 @@ function parsedSnapshot(text: string, name: string): FlowSnapshot | undefined {
 
 const RESERVATION_LANE = new Map<WorkerClass, FlowLane>([["implement", "build"], ["review", "review"], ["fix", "fix"]]);
 
+type OccupancyReading =
+  | { occupied: Map<string, Record<FlowLane, number>>; registeredFlowClaims: ReadonlySet<string> }
+  | { error?: string };
+
 /** Read the reservation files without updating the memory admission reader's reset tracking. */
-function readOccupiedLanes(dir: string): {
-  occupied: Map<string, Record<FlowLane, number>>; registeredFlowClaims: ReadonlySet<string>;
-} | undefined {
+function readOccupiedLanes(dir: string): OccupancyReading {
+  const identityPath = join(dir, ".ledger-id");
   try {
-    const identityPath = join(dir, ".ledger-id");
-    const identity = readFileSync(identityPath, "utf8").trim();
-    if (!identity) return undefined;
+    const reservationFiles = () => readdirSync(dir, { withFileTypes: true }).filter(file => file.isFile() && file.name.endsWith(".json"));
+    let identity: string;
+    try {
+      identity = readFileSync(identityPath, "utf8").trim();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT" && reservationFiles().length === 0 && !existsSync(identityPath)) return {};
+      throw error;
+    }
+    if (!identity) return { error: "reservation ledger identity is empty" };
     const occupied = new Map<string, Record<FlowLane, number>>();
     const registeredFlowClaims = new Set<string>();
-    const files = readdirSync(dir, { withFileTypes: true });
-    for (const file of files) {
-      if (!file.isFile() || !file.name.endsWith(".json")) continue;
-      const entry = JSON.parse(readFileSync(join(dir, file.name), "utf8")) as Partial<MemoryReservationEntry> | null;
+    for (const file of reservationFiles()) {
+      let raw: string;
+      try {
+        raw = readFileSync(join(dir, file.name), "utf8");
+      } catch (error) {
+        // A settled worker can be removed after the listing. It no longer holds a slot.
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      const entry = JSON.parse(raw) as Partial<MemoryReservationEntry> | null;
       if (entry?.schema !== 1 || typeof entry.id !== "string" || `${entry.id}.json` !== file.name ||
-        typeof entry.instance !== "string" || typeof entry.workerClass !== "string") return undefined;
+        typeof entry.instance !== "string" || typeof entry.workerClass !== "string") {
+        return { error: `unrecognized reservation entry ${file.name}` };
+      }
       const lane = RESERVATION_LANE.get(entry.workerClass);
       if (!lane || entry.occupancyReleasedAt !== undefined) continue;
       const counts = occupied.get(entry.instance) ?? laneCounts();
@@ -221,10 +238,10 @@ function readOccupiedLanes(dir: string): {
       occupied.set(entry.instance, counts);
       if (typeof entry.flowClaimId === "string") registeredFlowClaims.add(entry.flowClaimId);
     }
-    return readFileSync(identityPath, "utf8").trim() === identity ? { occupied, registeredFlowClaims } : undefined;
+    return readFileSync(identityPath, "utf8").trim() === identity ? { occupied, registeredFlowClaims }
+      : { error: "reservation ledger identity changed during the scan" };
   } catch (error) {
-    void error; // Missing, replaced or unreadable reservation storage leaves occupancy unknown on this tick.
-    return undefined;
+    return { error: (error as NodeJS.ErrnoException).code ?? String(error) };
   }
 }
 
@@ -259,6 +276,7 @@ export interface FlowAllocationReading {
   snapshots: ObservedFlowSnapshot[];
   registeredFlowClaims?: ReadonlySet<string>;
   occupiedByInstance?: ReadonlyMap<string, Record<FlowLane, number>>;
+  occupancy_read_error?: string;
   unreadable_snapshots: number;
   snapshot_read_error?: string;
 }
@@ -278,10 +296,11 @@ export function createFlowAllocationReader(options: { dir?: string } = {}): (now
       files = readdirSync(dir).filter(name => name.endsWith(".json"));
     } catch (error) {
       // Distinguish a failed directory read from a readable directory with no snapshots yet.
-      return { snapshots, unreadable_snapshots, snapshot_read_error: (error as NodeJS.ErrnoException)?.code ?? String(error) };
+      const reason = (error as NodeJS.ErrnoException)?.code ?? String(error);
+      return { snapshots, unreadable_snapshots, snapshot_read_error: reason, occupancy_read_error: reason };
     }
     const occupancy = readOccupiedLanes(hostDir);
-    const occupied = occupancy?.occupied;
+    const occupied = "occupied" in occupancy ? occupancy.occupied : undefined;
     const seen = new Set<string>();
     for (const name of files) {
       let snapshot: FlowSnapshot | undefined;
@@ -314,8 +333,8 @@ export function createFlowAllocationReader(options: { dir?: string } = {}): (now
       snapshots.push({ snapshot, passIntervalMs, inFlight, ...(averageOccupiedLanes ? { averageOccupiedLanes } : {}) });
     }
     for (const instance of prior.keys()) if (!seen.has(instance)) prior.delete(instance);
-    return { snapshots, unreadable_snapshots, ...(occupancy === undefined ? {} : {
+    return { snapshots, unreadable_snapshots, ...("occupied" in occupancy ? {
       registeredFlowClaims: occupancy.registeredFlowClaims, occupiedByInstance: occupancy.occupied,
-    }) };
+    } : occupancy.error === undefined ? {} : { occupancy_read_error: occupancy.error }) };
   };
 }
