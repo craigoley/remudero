@@ -222,26 +222,35 @@ test("W1-T9047: a main change inside the PR's proof import closure forces a full
   const plan = {
     tasks: [{ id: TASK, acceptance: [
       { claim: "c1", proof: "grep: needle in src/lib/target.ts" },
-      { claim: "c2", proof: "unit test: W1-T9047F: the feature works" },
+      { claim: "c2", proof: "unit test: W1-T9047: a base-merge head with pending CI is reviewed by reuse, not a full review" },
     ] }],
   } as unknown as Plan;
   const read = reviewReuseReachReader({
     plan,
+    repoRoot: process.cwd(),
     readFacts: (from, to, head) => {
       assert.deepEqual([from, to, head], [REVIEWED_BASE, CURRENT_BASE, HEAD]);
-      return { mainChangedFiles: ["src/lib/helper.ts"], prFiles: PR_FILES, blobFallbackPaths: [] };
+      return { mainChangedFiles: ["src/lib/review.ts"], prFiles: PR_FILES, blobFallbackPaths: [] };
     },
     readTestImportClosure: async (_pr, files, mainSha) => {
       closureAsks.push({ files, mainSha });
-      return CLOSURE;
+      return new Map([...CLOSURE, [
+        "test/a-refreshed-head-reuses-its-review-when-main-cannot-reach-the-pr.test.ts",
+        new Set(["test/a-refreshed-head-reuses-its-review-when-main-cannot-reach-the-pr.test.ts", "src/lib/review.ts"]),
+      ]]);
     },
   });
   const viaReader = sweepDeps(read);
   await runSweep([refreshedPr()], viaReader);
   assert.deepEqual(viaReader.modes, ["discriminate-only"], "the real reader finds the closure hit, so the proofs re-run");
-  assert.deepEqual(closureAsks, [{ files: ["test/feature.test.ts"], mainSha: CURRENT_BASE }]);
+  assert.deepEqual(closureAsks, [{ files: [
+    "test/a-refreshed-head-reuses-its-review-when-main-cannot-reach-the-pr.test.ts",
+    "test/feature.test.ts",
+  ], mainSha: CURRENT_BASE }]);
   const built = await read(refreshedPr(), REVIEWED_BASE, CURRENT_BASE);
   assert.deepEqual(built?.proofTargetPaths, ["src/lib/target.ts"]);
+  assert.deepEqual(mainDeltaReachingReview(built!).counted, ["src/lib/review.ts"],
+    "a title-based acceptance proof contributes its resolved test's import closure");
 
   // (g) The effect builder wires that reader to two paced compares over its own `ghJsonImpl`.
   const root = mkdtempSync(join(tmpdir(), "rmd-w1-t9047-"));

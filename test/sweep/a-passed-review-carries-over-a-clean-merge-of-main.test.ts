@@ -42,6 +42,7 @@ test("W1-T15392 criterion 1: a judged path main reached keeps the passed verdict
     assert.deepEqual(decided.mode, mode, `${path}: the prior verdict stands and every proof re-runs, no full review`);
     assert.match(decided.reason, new RegExp(`main changed 1 path\\(s\\) the review judged \\(${path.replaceAll(".", "\\.")}\\)`));
     assert.match(decided.reason, /verdict is kept and every proof re-runs/);
+    assert.match(decided.reason, /2026-11-30 ruling/);
   }
   // A green refreshed head dispatches that same discrimination mode, never a plain reuse that would skip the proofs.
   const pr = { ...inputs(), checksState: "green", reviewOrphanedByPush: true } as unknown as OpenPrView;

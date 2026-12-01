@@ -269,6 +269,7 @@ import {
   UNFILED_RUN_SENTINEL,
   unknownReservationReads,
   proofConcludedNothing,
+  resolveNameFilteredCandidatesAsync,
 } from "./review.js";
 import { withTempDir } from "./tmp.js";
 import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
@@ -6260,6 +6261,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // W1-T9047 — two paced compares plus the proof tests' import closure.
     readReviewReuseReach: reviewReuseReachReader({
       plan,
+      repoRoot,
       readFacts: (reviewedMergeBaseSha, currentMergeBaseSha, headSha) =>
         paceGhEntry(pacer, isGhRateLimitError, () =>
           fetchReviewReuseReachFacts(owner, repo, reviewedMergeBaseSha, currentMergeBaseSha, headSha, ghJsonForBuild)),
@@ -14314,6 +14316,8 @@ export interface ReviewReuseReach {
   proofTestFiles: readonly string[];
   /** Each proof test file's import closure, itself included. A file with no entry is unknown. */
   closure: ReadonlyMap<string, ReadonlySet<string>> | undefined;
+  /** False when a title-based acceptance proof could not be mapped to candidate test files. */
+  proofTestsComplete?: boolean;
   /** PR files whose digest part fell back to a blob sha (GitHub sent no patch). */
   blobFallbackPaths?: readonly string[];
 }
@@ -14324,7 +14328,7 @@ export function mainDeltaReachingReview(reach: ReviewReuseReach): { counted: str
   const reached = new Set([...reach.prFiles, ...reach.proofTargetPaths, ...reach.proofTestFiles]);
   for (const file of reach.proofTestFiles) for (const dep of reach.closure?.get(file) ?? []) reached.add(dep);
   const counted = reach.mainChangedFiles.filter((path) => reached.has(path));
-  const complete = reach.mainChangedFiles.length < GITHUB_COMPARE_FILES_LISTED &&
+  const complete = reach.proofTestsComplete !== false && reach.mainChangedFiles.length < GITHUB_COMPARE_FILES_LISTED &&
     reach.proofTestFiles.every((file) => reach.closure?.has(file) === true);
   return { counted, complete };
 }
@@ -14344,7 +14348,7 @@ export function reviewModeAfterReach(
     return {
       mode,
       reason: `main changed ${reach.counted.length} path(s) the review judged (${reach.counted.slice(0, 5).join(", ")}) — ` +
-        "the own diff is unchanged, so the verdict is kept and every proof re-runs (W1-T15392)",
+        "the own diff is unchanged, so the verdict is kept and every proof re-runs (2026-11-30 ruling, W1-T15392)",
     };
   }
   if (!reach.complete) {
@@ -14367,6 +14371,7 @@ export function reviewProofTestFiles(proofTargets: readonly string[], prFiles: r
  *  {@link fixRungTaskFor}; with no proof test, the empty closure is complete. */
 export function reviewReuseReachReader(input: {
   plan: Plan;
+  repoRoot: string;
   readFacts: (reviewedMergeBaseSha: string, currentMergeBaseSha: string, headSha: string) => ReviewReuseReachFacts;
   readTestImportClosure: ImportClosureRead | undefined;
 }): NonNullable<SweepDeps["readReviewReuseReach"]> {
@@ -14374,7 +14379,17 @@ export function reviewReuseReachReader(input: {
     const facts = input.readFacts(reviewedMergeBaseSha, currentMergeBaseSha, pr.headSha);
     const { task } = fixRungTaskFor(input.plan, pr, pr.body);
     const proofTargets = proofTargetPaths(task as never);
-    const proofTestFiles = reviewProofTestFiles(proofTargets, facts.prFiles);
+    const proofTitleFiles: string[] = [];
+    let proofTestsComplete = true;
+    for (const criterion of task.acceptance ?? []) {
+      const proof = (criterion.proof ?? "").trim();
+      const title = /^unit test:\s*(.+)$/.exec(proof)?.[1]?.trim();
+      if (!title || /^test\/[\w./-]+\.test\.[mc]?[jt]s$/.test(title)) continue;
+      const resolution = await resolveNameFilteredCandidatesAsync(input.repoRoot, title);
+      if (resolution.status === "resolved") proofTitleFiles.push(...resolution.files);
+      else proofTestsComplete = false;
+    }
+    const proofTestFiles = reviewProofTestFiles([...proofTargets, ...proofTitleFiles], facts.prFiles);
     const closure = proofTestFiles.length === 0
       ? new Map<string, ReadonlySet<string>>()
       : await input.readTestImportClosure?.(pr, proofTestFiles, currentMergeBaseSha);
@@ -14384,6 +14399,7 @@ export function reviewReuseReachReader(input: {
       proofTargetPaths: proofTargets,
       proofTestFiles,
       closure,
+      proofTestsComplete,
       blobFallbackPaths: facts.blobFallbackPaths,
     };
   };
