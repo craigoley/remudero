@@ -1150,7 +1150,10 @@ const REQUIRED_SEMANTIC_POLICY = "src/lib/required-semantic-review.ts";
 
 function emitsReviewSignature(source: string, signature: readonly string[], kind: "literal" | "template" | "either" = "either"): boolean {
   // The policy uses literal reasons, named constants and a template for reviewer outcomes.
-  for (const [, , value] of source.matchAll(/(?:\breason\s*:|\breturn\s+|\bconst\s+\w+(?:\s*:[^=\r\n]+)?\s*=|=>)\s*(["'`])([^"'`\r\n]+)\1/g)) {
+  // Parentheses around a returned reason are syntax only. Keep the value scanner
+  // tolerant of nested wrappers and whitespace so equivalent return expressions
+  // still identify the signature's emitter.
+  for (const [, , value] of source.matchAll(/(?:\breason\s*:|\breturn\s+|\bconst\s+\w+(?:\s*:[^=\r\n]+)?\s*=|=>)\s*\(*\s*(["'`])([^"'`\r\n]+)\1/g)) {
     const prefix = /^([\w-]+)\$\{[\w.]+\}$/.exec(value)?.[1];
     if ((kind !== "template" && signature.includes(value)) || (kind !== "literal" && prefix !== undefined &&
         signature.some((reason) => reason.startsWith(prefix) && reason.length > prefix.length))) return true;
@@ -1253,9 +1256,12 @@ function staticConsoleStatement(value: unknown): boolean {
   if (expression.type !== "CallExpression" || expression.callee.type !== "MemberExpression") return false;
   const { object, property, computed } = expression.callee;
   const [message] = expression.arguments;
+  const staticMessage = message?.type === "Literal" && typeof message.value === "string" ||
+    message?.type === "TemplateLiteral" && message.expressions.length === 0 &&
+      typeof message.quasis[0]?.value.cooked === "string";
   return !computed && object.type === "Identifier" && object.name === "console" && property.type === "Identifier" &&
     /^(?:error|warn|info|log|debug)$/.test(property.name) && expression.arguments.length === 1 &&
-    message?.type === "Literal" && typeof message.value === "string";
+    staticMessage;
 }
 
 /** Compare the AST nodes inside the evidence spans. Parsing makes optional punctuation

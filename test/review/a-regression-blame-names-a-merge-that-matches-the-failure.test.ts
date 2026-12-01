@@ -116,6 +116,23 @@ test("W1-T15039 criterion 1: an earlier registry edit is skipped for the merge t
   assert.deepEqual(reverts, [later]);
 });
 
+test("W1-T15039 criterion 1 class: a parenthesized returned reason still identifies its emitting merge", async (t) => {
+  const { repo, healthy } = history(t);
+  const parenthesized = commit(repo, "return the refusal through a parenthesized expression (#207)", {
+    [emitter]: [
+      "export function refusal(input) {",
+      "  if (input.required && !input.complete) {",
+      `    return (\"${signature}\");`,
+      "  }",
+      "}",
+    ].join("\n"),
+  });
+  const { incident, reverts } = await regress(repo, healthy, parenthesized);
+  assert.equal(incident.offending?.sha, parenthesized);
+  assert.equal(incident.offending?.pr, 207);
+  assert.deepEqual(reverts, [parenthesized]);
+});
+
 test("W1-T15039 criterion 1 class: setup refusal follows the failing module imported by its branch", async (t) => {
   const reason = "semantic-setup-unavailable";
   const repo = gitRepo({ scope: t });
@@ -221,9 +238,15 @@ test("W1-T15039 criterion 2 class: console wording and layout do not change a re
   });
   const wording = commit(repo, "clarify the console message (#194)", { [command]: reviewer("Review needs the task metadata; see the ledger.") });
   const formatting = commit(repo, "wrap the console message (#206)", { [command]: reviewer("Review needs the task metadata; see the ledger.", true) });
+  const templateMessage = commit(repo, "spell the same static message with a template (#208)", {
+    [command]: reviewer("Review needs the task metadata; see the ledger.", false).replace(
+      'console.error("Review needs the task metadata; see the ledger.");',
+      'console.error(`Review needs the task metadata; see the ledger.`);'),
+  });
   const git = async (args: string[]) => repo.git(...args);
   assert.equal(await findOffendingMerge(git, healthy, wording, [reason]), undefined);
   assert.equal(await findOffendingMerge(git, wording, formatting, [reason]), undefined);
+  assert.equal(await findOffendingMerge(git, formatting, templateMessage, [reason]), undefined);
 });
 
 test("W1-T15039 criterion 1 class: an earlier assignment can change the semantic refusal guard", async (t) => {
