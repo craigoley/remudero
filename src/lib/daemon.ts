@@ -10247,7 +10247,9 @@ export async function runDaemon(
       continue;
     }
     refillDispatchOpts = dispatchOpts;
-    const opsPendingWait = waitForOpsDispatch(opsPendingHold);
+    // A source wait cannot spend the first cycle that freshness leaves open for dispatch.
+    const firstCycleDefersFreshness = cyclesEntered === 1 && (freshness?.stale || refetchedFreshness?.stale);
+    const opsPendingWait = !firstCycleDefersFreshness && waitForOpsDispatch(opsPendingHold);
 
     // The per-lane governor gate, adopted verbatim from `runDrainLanes`. A sequential loop taking its own
     // fresh reading per candidate — never one reading admitting the whole batch — so a ceiling crossed
@@ -10582,7 +10584,7 @@ export async function runDaemon(
         const decide = (snapshot: { plan: Plan; isMerged: MergedSet }, live: Awaited<ReturnType<typeof prefetchLive>> | undefined,
           closedRows: string | undefined): void => {
           if (revalidateRefillCatalog && readRevokedOpsCatalog(snapshot.plan)) {
-            publicRefillFallback = { isMerged: deps.restorePublicDispatchProjection?.() || undefined };
+            publicRefillFallback = {};
             refillReselectionPlan = refillPublicPlan;
             return;
           }
@@ -10765,13 +10767,14 @@ export async function runDaemon(
             // W1-T14644: drop phases an earlier read left, so the row names only this probe's own.
             deps.takeRefreshMergedPhases?.();
             deps.takeTickReadStages?.();
-            // A public projection cannot answer merge eligibility for newly included ops tasks.
+            // A public cache cannot answer for new ops tasks, and its observations may predate a revoked refill.
             revalidateRefillCatalog = refillPlan !== refillPublicPlan && (selectedPlan !== undefined || pendingBeforeCapture);
-            const refillRead = revalidateRefillCatalog ? deps.refreshMergedAsync
+            const freshProjection = revalidateRefillCatalog || publicRefillFallback !== undefined;
+            const refillRead = freshProjection ? deps.refreshMergedAsync
               : deps.refreshMergedAsync && (deps.refreshMergedForRefill ?? deps.refreshMergedAsync);
             if (refillRead) {
               return timing.probe("refreshMerged", () =>
-                revalidateRefillCatalog ? refillRead(refillPlan, "catalog-reselection") : refillRead(refillPlan)).then(
+                freshProjection ? refillRead(refillPlan, "catalog-reselection") : refillRead(refillPlan)).then(
                 (isMerged) => {
                   timing.noteRefreshMergedPhases(deps.takeRefreshMergedPhases?.());
                   timing.noteTickReadStages(deps.takeTickReadStages?.());
@@ -10956,11 +10959,12 @@ export async function runDaemon(
             isMerged: initialPublicFallback, initial: true });
           return false;
         }
-      } else if (!opsAdmissionStillCurrent(task, admissionSnapshot)) {
-        if (refill?.supplementalCatalog) {
-          const restored = deps.restorePublicDispatchProjection?.();
-          revokedAdmissions.set(task, { finished: refill.finished, grow: refill.grow, isMerged: restored || undefined });
+      } else if (refill?.supplementalCatalog) {
+        if (readRevokedOpsCatalog(admissionSnapshot)) {
+          revokedAdmissions.set(task, { finished: refill.finished, grow: refill.grow });
+          return false;
         }
+      } else if (!opsAdmissionStillCurrent(task, admissionSnapshot)) {
         return false;
       }
       const startedAtMs = daemonClock.now();

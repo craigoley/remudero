@@ -103,7 +103,7 @@ async function dispatch(scenario: Scenario = {}) {
     plan.tasks.push(blocked);
     plan.byId.set(blocked.id, blocked);
   }
-  await runDaemon(plan, {
+  const summary = await runDaemon(plan, {
     ...hostIndependentDaemonDeps(),
     now: () => new Date(BOOT + elapsedMs),
     targetRepo: "remudero",
@@ -127,7 +127,8 @@ async function dispatch(scenario: Scenario = {}) {
     },
     ...scenario.deps,
   }, { laneCount: scenario.laneCount ?? 1, max: scenario.max ?? 1 });
-  return { starts, waits: rows.filter(row => row.step === WAIT).map(row => row.fields), rows, starvationCalls };
+  return { starts, waits: rows.filter(row => row.step === WAIT).map(row => row.fields), rows, starvationCalls,
+    stopReason: summary.stopReason };
 }
 
 const waited = { outcome: "wait", bound_ms: 1_500, basis: "observed_passes", samples: 5, elapsed_ms: 0 };
@@ -166,6 +167,32 @@ test("W1-T15197 criterion 2: a pending source holds fresh builds and records the
   assert.equal(result.starvationCalls, 0);
   assert.ok(result.rows.some(row => row.step === "lane.idle_changed" &&
     (row.fields.hold as { reason?: string } | undefined)?.reason === "source_pending"));
+});
+
+test("a pending source preserves the stale daemon's first-cycle dispatch", async (t) => {
+  for (const { name, learned, staleAtBoot } of [
+    { name: "stale at cycle entry", learned: true, staleAtBoot: true },
+    { name: "stale at first admission", learned: true, staleAtBoot: false },
+    { name: "zero-bound control", learned: false, staleAtBoot: true },
+  ]) {
+    await t.test(name, async () => {
+      let freshnessReads = 0;
+      const result = await dispatch({
+        history: learned ? HISTORY : [],
+        max: 2,
+        advanceMs: 60_000,
+        deps: { checkFreshness: () => ++freshnessReads === 1 && !staleAtBoot
+          ? { stale: false } : { stale: true, oldSha: "a".repeat(40), newSha: "b".repeat(40) } },
+      });
+      assert.deepEqual(result.starts.map(start => start.id), [PUBLIC]);
+      const firstStart = result.rows.findIndex(row => row.step === "daemon.iteration");
+      assert.equal(result.rows.slice(0, firstStart).filter(row => row.step === "daemon.tick").length, 1);
+      assert.deepEqual(result.waits, []);
+      assert.equal(result.stopReason, "stale");
+      const preCycleDeferrals = result.rows.filter(row => row.step === "daemon.freshness_deferred" && row.fields.phase === "pre_cycle");
+      assert.equal(preCycleDeferrals.length, staleAtBoot ? 1 : 0);
+    });
+  }
 });
 
 test("W1-T15197 criterion 2: a public candidate held by review remains older than a later fix admission", async () => {
@@ -782,8 +809,11 @@ test("a refill projects a newly composed catalog instead of reusing the public m
 test("a revoked composed refill re-offers public work without waiting for the next tick", { timeout: 5_000 }, async (t) => {
   for (const stage of ["projection", "pool handoff"] as const) {
     await t.test(stage, async () => {
+      const alternate = "W1-T9010";
       let observation: OpsTaskDispatchRead = PENDING;
       let projectedOps = false;
+      let publicMerged = false;
+      const projections: Array<{ ops: boolean; purpose?: string }> = [];
       let tick = 0;
       const startsAt: { id: string; tick: number }[] = [];
       let release!: () => void;
@@ -792,11 +822,15 @@ test("a revoked composed refill re-offers public work without waiting for the ne
         const result = await dispatch({
           ops: () => observation,
           resume: [RESUME, OTHER_RESUME], laneCount: 2, max: 3,
+          publicAlternative: alternate,
           onStart: async id => {
             startsAt.push({ id, tick });
-            if (id === RESUME) observation = COMPOSED;
+            if (id === RESUME) {
+              observation = COMPOSED;
+              publicMerged = true;
+            }
             if (id === OTHER_RESUME) await sibling;
-            if (id === PUBLIC) release();
+            if (id !== RESUME && id !== OTHER_RESUME) release();
           },
           onLog: (step, fields) => {
             if (step === "daemon.tick") tick++;
@@ -806,19 +840,28 @@ test("a revoked composed refill re-offers public work without waiting for the ne
             if (step === HELD && fields.outcome === "selection_changed") release();
           },
           deps: {
-            refreshMergedAsync: async currentPlan => {
-              if (currentPlan?.byId.has(OPS)) {
+            restorePublicDispatchProjection: () => () => false,
+            refreshMergedAsync: async (currentPlan, purpose) => {
+              const ops = currentPlan?.byId.has(OPS) ?? false;
+              const mergedAtRead = publicMerged;
+              projections.push({ ops, purpose });
+              if (ops) {
                 projectedOps = true;
                 if (stage === "projection") observation = OFF;
               }
-              return id => projectedOps && id === RESUME;
+              return id => mergedAtRead && (id === RESUME || id === PUBLIC);
             },
-            refreshMergedForRefill: async () => id => id === RESUME,
+            refreshMergedForRefill: async () => id => id === RESUME || id === PUBLIC,
           },
         });
         assert.ok(projectedOps);
-        assert.deepEqual(result.starts.map(row => row.id), [RESUME, OTHER_RESUME, PUBLIC]);
-        assert.equal(startsAt.find(start => start.id === PUBLIC)?.tick, 1);
+        assert.deepEqual(result.starts.map(row => row.id), [RESUME, OTHER_RESUME, alternate]);
+        assert.equal(startsAt.find(start => start.id === alternate)?.tick, 1);
+        assert.deepEqual(projections, [
+          { ops: false, purpose: undefined },
+          { ops: true, purpose: "catalog-reselection" },
+          { ops: false, purpose: "catalog-reselection" },
+        ]);
       } finally {
         release();
       }
