@@ -17,6 +17,7 @@ import { classifyReviewOutcome, reviewReplayInputDigest, type ReviewReplayInput 
 import * as review from "#src/lib/review.js";
 import * as health from "#src/lib/reviewer-health.js";
 import { readLedgerLines } from "#src/lib/status.js";
+import type { SpawnWorkerArgs } from "#src/lib/worker.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -84,8 +85,9 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
   const oldPath = process.env.PATH;
   process.env.PATH = `${shim.dir}:${oldPath}`;
   t.after(() => { if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath; });
-  const prompts: string[] = [];
+  const primaryPrompts: string[] = [];
   const failuresByPr = new Map<string, Record<string, unknown>>();
+  let attempts = 0;
   let rounds = 0;
   const drive = async (transcript: string, opts: {
     mount?: keyof typeof MOUNTS; ledger?: string; headRefName?: string; shadow?: boolean; inputBody?: string;
@@ -93,7 +95,7 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
   } = {}) => {
     const mount = MOUNTS[opts.mount ?? "sol"];
     const ledgerPath = join(repo.dir, opts.ledger ?? "ledger.ndjson");
-    const runId = `verdict-flip-${prompts.length}`;
+    const runId = `verdict-flip-${++attempts}`;
     const subject = prUrl.replace(/1$/, String(opts.pr ?? 1));
     const run = () => reviewCommand.runReview(reviewFixtureHost(head), {
       owner: "acme", repo: "remudero", prUrl: subject, ...(opts.headRefName ? { headRefName: opts.headRefName } : {}),
@@ -125,8 +127,9 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
         return { kind: "readable", failures: [], ...(standingFailure ? { standingFailure } : {}) } as review.ReviewStatusHistory;
       }),
       runtimeImageSha: null,
-      reviewerSpawnWorker: async (args: { prompt: string }) => {
-        prompts.push(args.prompt);
+      reviewerSpawnWorker: async (args: SpawnWorkerArgs) => {
+        // Only the primary reviewer receives proof lineage. The sampled shadow judge shares this seam.
+        if (args.reviewer !== undefined) primaryPrompts.push(args.prompt);
         return {
           sessionId: "verdict-flip", costUsd: 0, numTurns: 1, text: transcript,
           blocks: [], stderr: "", subtype: "success", isError: false, apiError: false, exit: { kind: "exit", code: 0 },
@@ -156,7 +159,7 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
     assert.ok(failure, "the ops review published its failure comment through the real writer");
     return failure;
   };
-  return { drive, prompts, shim, head, commentBodies, opsFailureComment, ledgerPath: join(repo.dir, "ledger.ndjson") };
+  return { drive, primaryPrompts, shim, head, commentBodies, opsFailureComment, ledgerPath: join(repo.dir, "ledger.ndjson") };
 }
 
 
@@ -194,7 +197,7 @@ async function rotateAtLiveOpen<T>(t: TestContext, ledgerPath: string, rotate: (
 }
 
 test("W1-T15409 criterion 1: a re-review that flips a verdict on the same input is withheld, and the majority of three is posted", async (t) => {
-  const { drive, opsFailureComment, prompts, shim, ledgerPath } = reviewFixture(t, CRITERION);
+  const { drive, opsFailureComment, primaryPrompts, shim, ledgerPath } = reviewFixture(t, CRITERION);
   const opts = { catalog: "ops", report: "\nsame decision" } as const;
   const first = await drive(FAIL, opts);
   assert.equal(first.verdict.state, "failure");
@@ -234,7 +237,7 @@ test("W1-T15409 criterion 1: a re-review that flips a verdict on the same input 
   const third = await drive(PASS, opts);
   assert.notEqual(third.verdict.reviewDecisionDigest, first.verdict.reviewDecisionDigest, "the archived tie changes the replay key");
   assert.equal(third.verdict.decisionDisposition, "computed");
-  assert.equal(prompts.length, 3);
+  assert.equal(primaryPrompts.length, 3);
   assert.equal(third.verdict.verdictWithheld, undefined);
   assert.equal(third.verdict.state, "success", "two of three samples read met");
   assert.equal(third.verdict.criteria[0]!.met, true);
@@ -269,7 +272,7 @@ test("W1-T15409 criterion 1: the majority also holds a flipped pass to failure, 
 });
 
 test("an incomplete verdict history leaves the review pending", async (t) => {
-  const { drive, ledgerPath, prompts } = reviewFixture(t, CRITERION);
+  const { drive, ledgerPath, primaryPrompts } = reviewFixture(t, CRITERION);
   const opts = { report: "\nsame decision" };
   const first = await drive(PASS, opts);
   assert.equal(first.verdict.state, "success");
@@ -297,7 +300,7 @@ test("an incomplete verdict history leaves the review pending", async (t) => {
   }, () => drive(PASS, opts), 2);
   assert.equal(unstable.verdict.state, "pending");
   assert.match(unstable.verdict.verdictWithheld!, /ledger changed during both reads/);
-  assert.equal(prompts.length, 4, "an unreadable history cannot replay the earlier terminal verdict");
+  assert.equal(primaryPrompts.length, 4, "an unreadable history cannot replay the earlier terminal verdict");
   assert.equal(posted(unstable.rows).length, 1, "only the original verdict was posted");
 });
 
@@ -325,11 +328,11 @@ test("W1-T15409 criterion 2: a re-review that agrees, or a first review, posts e
   await shared.drive(FAIL, { pr: 2, report });
   assert.equal((await shared.drive(PASS, { pr: 2, report: "\nnew decision" })).verdict.verdictWithheld,
     review.VERDICT_FLIP_TIEBREAK, "PR 2 records a tie with the same head, body and contract");
-  const before = shared.prompts.length;
+  const before = shared.primaryPrompts.length;
   const repeated = await shared.drive(PASS, { pr: 1, report });
   assert.equal(repeated.verdict.reviewDecisionDigest, original.verdict.reviewDecisionDigest);
   assert.equal(repeated.verdict.decisionDisposition, "replayed", "PR 1 still reuses its exact decision");
-  assert.equal(shared.prompts.length, before, "PR 2's tie does not spawn another reviewer for PR 1");
+  assert.equal(shared.primaryPrompts.length, before, "PR 2's tie does not spawn another primary reviewer for PR 1");
 
   for (const transcript of [FAIL, PASS]) {
     const ops = reviewFixture(t, CRITERION);
