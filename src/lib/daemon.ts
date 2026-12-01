@@ -6582,7 +6582,7 @@ export async function runDaemon(
     const drained = busy && handsOff && handoff?.headroom !== undefined &&
       busyReasons.every((busyReason) => HANDOVER_DRAINED_BUSY_REASONS.includes(busyReason));
     const inProcessLanes = lanes.filter((dir) => dir === undefined).length;
-    const handoverDrain = drained ? deriveLatchDrainDeadline(nowMs) : undefined;
+    const handoverDrain = drained ? deriveLatchDrainDeadline(nowMs, "precise") : undefined;
     const handover = busy && handoff?.headroom ? freshnessHandover({ enabled: handsOff, busyReasons, maxDrainWaitMs: freshnessMaxDrainWaitMs,
       ...(adoptableLanes !== undefined
         ? { lanes: { inProcess: inProcessLanes, notAdoptable: lanes.length - inProcessLanes - adoptableLanes } } : {}),
@@ -6751,7 +6751,7 @@ export async function runDaemon(
     lanes: ReadonlyArray<{ run_id: string; age_s: number; remaining_s?: number; basis?: string }> };
   type DrainDeadline = { deadlineMs: number; source: "derived" | "no_history" | "limit"; derivedWaitMs: number;
     predictions: DrainPrediction[]; ledgerUnreadable?: string };
-  const deriveLatchDrainDeadline = (latchAtMs: number): DrainDeadline => {
+  const deriveLatchDrainDeadline = (latchAtMs: number, agePrecision: "whole-seconds" | "precise" = "whole-seconds"): DrainDeadline => {
     let lines: readonly string[] = [];
     let ledgerUnreadable: string | undefined;
     try {
@@ -6766,8 +6766,11 @@ export async function runDaemon(
       byKind.set(kind, [...(byKind.get(kind) ?? []), work]);
     }
     const predictions = [...byKind].map(([kind, work]): DrainPrediction => {
-      const lanes: DrainWaitLane[] = work.map((item, i) => ({ runId: item.task_id ?? `${kind}-${i}`,
-        ...(item.task_id === undefined ? {} : { taskId: item.task_id }), ageS: Math.max(0, latchAtMs - item.admitted_at_ms) / 1000 }));
+      const lanes: DrainWaitLane[] = work.map((item, i) => {
+        const ageS = Math.max(0, latchAtMs - item.admitted_at_ms) / 1000;
+        return { runId: item.task_id ?? `${kind}-${i}`, ...(item.task_id === undefined ? {} : { taskId: item.task_id }),
+          ageS: agePrecision === "precise" ? ageS : Math.floor(ageS) };
+      });
       const lengths = kind === "review" ? reviewRunLengthsMs(lines) : kind === "fix-dispatch" ? fixRoundLengthsMs(lines) : [];
       if (lengths.length === 0) return { kind, wait_ms: sweepWallClockBoundMs, source: "no_history", samples: 0,
         lanes: lanes.map((lane) => ({ run_id: lane.runId, age_s: lane.ageS })) };

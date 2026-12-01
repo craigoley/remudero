@@ -255,6 +255,13 @@ test("W1-T15401 criterion 1: a stale busy daemon hands over once a safe handover
   } finally {
     await withSweep.cleanup();
   }
+
+  const watchdog = await busyDaemon({ freshness: { stale: false }, history: REVIEW_HISTORY,
+    switchOn: false, reviewAgeMs: 60_900, restartRequest: { origin: "watchdog", codeSha: STALE.oldSha },
+    settle: (rows) => rows.some((row) => row.step === "daemon.restart_request_consumed") });
+  const watchdogDrain = watchdog.rows.find((row) => row.step === "daemon.freshness_drain.started");
+  assert.equal(watchdogDrain?.derived_wait_ms, 5_000, "a watchdog restart retains its whole-second drain estimate");
+  assert.deepEqual(watchdog.begun, []);
 });
 
 test("W1-T15401 criterion 1: a safe handover restarts past the minimum lifetime and is still held by it inside", () => {
