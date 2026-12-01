@@ -391,3 +391,23 @@ test("W1-T15387 criterion 6: a server reroute names the model that served, not t
     { provider: "codex", model: "gpt-6.2-sol" });
   assert.deepEqual(fixServedArm({}, { provider: "claude" }), { provider: "claude", model: undefined });
 });
+
+// OBSERVED 2026-12-01 review of 37e0059fd: run-task's plan conflict round writes `mode: "plan-conflict"`, which read as
+// `other`, so it never advanced the conflict bucket that a `merge-conflict` dispatch advances.
+test("W1-T15387 criterion 4: a plan conflict round's dispatch counts toward the task's conflict bucket", () => {
+  const at = (s: number) => new Date(NOW - s * 1000).toISOString();
+  assert.deepEqual(fixRedKindOf({ mode: "plan-conflict" }), { kind: "conflict", family: "" });
+  const plan = { ts: at(30), step: "fix.dispatch", task_id: "W1-T72", round_id: "pc1", mode: "plan-conflict", head_sha: "h" };
+  const merge = { ...plan, ts: at(20), round_id: "mc1", mode: "merge-conflict" };
+  const bucket = (rows: Record<string, unknown>[]) =>
+    fixArmEvidence(rows, NOW, { taskId: "W1-T72", kind: "conflict", family: "" }).context!.routed.roundBucket;
+  assert.equal(bucket([plan]), 2);
+  assert.equal(bucket([plan]), bucket([{ ...plan, mode: "merge-conflict" }]), "the two conflict modes count alike");
+  assert.equal(bucket([plan, merge]), 3);
+});
+
+// OBSERVED 2026-12-01 review of 37e0059fd: an abandoned admission returns after the assignment with no worker launched,
+// and the stood-aside row named the assigned model as served.
+test("W1-T15387 criterion 6: an abandoned admission names no served arm", () => {
+  assert.equal(fixServedArm({ provider: "codex", selected_model: "gpt-6.2-luna" }, { notStarted: "admission-abandoned" }), undefined);
+});

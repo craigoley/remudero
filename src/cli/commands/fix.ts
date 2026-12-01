@@ -2598,8 +2598,10 @@ export function fixPromptTemplate(evidence: FixEvidence, harnessCommits: boolean
  * W1-T15387: the arm that served a fix round. The model the provider reports serving wins over the one the assignment
  * selected: a server reroute (worker-provider.ts) serves another model than the one drawn.
  */
-export function fixServedArm(receipt: Record<string, unknown>, result: { provider?: string; servedModel?: string | null }):
-  { provider?: string; model?: string } {
+export function fixServedArm(receipt: Record<string, unknown>, result: { provider?: string; servedModel?: string | null; notStarted?: string }):
+  { provider?: string; model?: string } | undefined {
+  // An abandoned admission returns after the assignment with no worker launched: no arm served the round.
+  if (result.notStarted !== undefined) return undefined;
   const selected = typeof receipt.selected_model === "string" ? receipt.selected_model : undefined;
   return { provider: typeof receipt.provider === "string" ? receipt.provider : result.provider,
     model: result.servedModel ?? selected };

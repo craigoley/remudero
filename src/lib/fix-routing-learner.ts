@@ -3,6 +3,7 @@ import { prUrlKey } from "./ledger-carry.js";
 import { statSync } from "node:fs";
 import { createLedgerRotationMemo, fingerprintLedgerLine, ledgerLivePath, openLedgerUnion, readLedgerUnionRecordsMemoized } from "./ledger-union.js";
 import { betaDraw, DISPATCH_VALUE_PRIOR_WEIGHT } from "./dispatch-value.js";
+import type { FixMode } from "./prompt-render.js";
 
 /**
  * W1-T5535: THE FIX LANE LEARNS WHICH ARM'S ROUNDS THE HARNESS ACCEPTS.
@@ -104,19 +105,42 @@ function checkNames(value: unknown): string[] {
   });
 }
 
+/** FixMode's named members: its `(string & {})` escape hatch is not one. */
+type NamedFixMode = FixMode extends infer M ? M extends string ? string extends M ? never : M : never : never;
+/**
+ * How each fix.dispatch mode reads its red: a conflict, the CI checks it names, or its review fields. Every named
+ * FixMode and every ledger-only mode (run-task's plan rounds, the body-only repair) has a row, so a new mode is a type
+ * error here, never a silent `other`. A mode the ledger holds but no writer names reads its fields.
+ */
+const FIX_MODE_RED_SOURCE = {
+  "merge-conflict": "conflict",
+  "plan-conflict": "conflict",
+  "ci-log": "checks",
+  "reviewer-unmet": "fields",
+  "body-coverage": "fields",
+  "gate-fix": "fields",
+  "proof-discrimination": "fields",
+  "plan-gate": "fields",
+  "body-repair": "fields",
+} as const satisfies Record<NamedFixMode | "plan-conflict" | "body-repair", "conflict" | "checks" | "fields">;
+const redSourceOf = (mode: unknown): "conflict" | "checks" | "fields" | "legacy" =>
+  mode === undefined ? "legacy" : typeof mode === "string" && Object.hasOwn(FIX_MODE_RED_SOURCE, mode)
+    ? FIX_MODE_RED_SOURCE[mode as keyof typeof FIX_MODE_RED_SOURCE] : "fields";
+
 /**
  * W1-T15387: a round's red kind and family from its `fix.dispatch` fields (or the same fields the rung holds before it
  * spawns). PURE. A conflict mode, a CodeQL check, a CI check, a reviewer-side proof failure, then any unmet claim.
  */
 export function fixRedKindOf(fields: { mode?: unknown; ci_failures?: unknown; unmet_claims?: unknown;
   reviewer_proof_failures?: unknown; conflicted_files?: unknown }): { kind: FixRedKind; family: string } {
-  if (fields.mode === "merge-conflict") return { kind: "conflict", family: "" };
+  const source = redSourceOf(fields.mode);
+  if (source === "conflict") return { kind: "conflict", family: "" };
   // Check details can survive from an earlier CI round after the rung moves on to review.
-  if (fields.mode === "ci-log" || fields.mode === undefined) {
+  if (source === "checks" || source === "legacy") {
     const checks = [...new Set(checkNames(fields.ci_failures))].sort();
     if (checks.some(isCodeqlCheck)) return { kind: "codeql", family: "" };
     // JSON keeps `Lint+Test` one check, distinct from the pair `Lint` and `Test`.
-    if (fields.mode === "ci-log" || checks.length > 0) return { kind: "ci", family: checks.length > 0 ? JSON.stringify(checks) : "" };
+    if (source === "checks" || checks.length > 0) return { kind: "ci", family: checks.length > 0 ? JSON.stringify(checks) : "" };
   }
   if (Array.isArray(fields.reviewer_proof_failures) && fields.reviewer_proof_failures.length > 0) return { kind: "review-proof", family: "" };
   if (Array.isArray(fields.unmet_claims) && fields.unmet_claims.length > 0) return { kind: "review-semantic", family: "" };
