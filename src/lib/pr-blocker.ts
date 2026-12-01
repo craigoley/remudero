@@ -271,7 +271,7 @@ export function blockerEpisodes(lines: readonly Record<string, unknown>[]): {
 export function blockerClearedRow(episode: BlockerEpisode & { endMs: number }): { step: string } & Record<string, unknown> {
   return {
     step: BLOCKER_CLEARED_STEP, pr_number: episode.pr, blocker: episode.blocker,
-    blocker_since: new Date(episode.startMs).toISOString(), cleared_at: new Date(episode.endMs).toISOString(),
+    blocker_since: fixedClock(episode.startMs).iso(), cleared_at: fixedClock(episode.endMs).iso(),
     dwell_ms: episode.endMs - episode.startMs,
   };
 }
