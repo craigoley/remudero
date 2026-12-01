@@ -27,6 +27,8 @@ const CONFIG_GARDEN_ADDITIONAL_STEPS = [
   "pr.body_normalize.raced",
   "review.history_guarded", "followup.filed", "review.semantic_pass_refused", "proof_reuse.disagreement",
   "review.refused_after_finished_review", "dispatch.expedite_past_wip_settled",
+  // Reviewer-health receipts that can identify a run's PR.
+  "reviewer.health_unavailable", "reviewer.regression_revert_orphan_closed", "main-repair.revert_opened",
   // W1-T12187: the judges' cash shadow rows.
   "judge_shadow.compared", "judge_shadow.skipped", "judge_shadow.paired", "judge_shadow.refused", "judge_shadow.unavailable",
 ];
