@@ -48,7 +48,7 @@
  */
 import { createHash } from "node:crypto";
 import { closeSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
-import { createRequire, stripTypeScriptTypes } from "node:module";
+import { createRequire, SourceMap, stripTypeScriptTypes } from "node:module";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse, tokenizer } from "acorn";
@@ -1231,7 +1231,9 @@ function runtimeReviewLines(source: string): ReviewToken[][] {
  *  template raw text because tag functions can observe it. */
 function runtimeReviewShape(source: string): string | undefined {
   try {
-    const tree = parse(stripTypeScriptTypes(source, { mode: "strip" }), { ecmaVersion: "latest", sourceType: "module" });
+    // Transform handles parameter properties and enums. This comparison uses the AST
+    // without source positions, so the transform need not preserve source offsets.
+    const tree = parse(stripTypeScriptTypes(source, { mode: "transform" }), { ecmaVersion: "latest", sourceType: "module" });
     return JSON.stringify(tree, function (key, value: unknown) {
       if (key === "start" || key === "end" || (key === "raw" && this.type === "Literal")) return undefined;
       return typeof value === "bigint" ? { bigint: value.toString() } : value;
@@ -1270,7 +1272,7 @@ type ReviewDependency = { path: string; symbol: string };
 function reviewImportedBindings(path: string, source: string, used: ReadonlySet<string>): ReviewDependency[] {
   const lines = source.split("\n");
   const dependencies: ReviewDependency[] = [];
-  for (const unit of topLevelUnits(source) ?? []) {
+  for (const unit of topLevelUnits(source) ?? mappedReviewUnits(source)) {
     if (!unit.imports) continue;
     const statement = stripComments(lines.slice(unit.start - 1, unit.end).join("\n"));
     const [importedPath] = relativeReviewModules(path, statement);
@@ -1403,7 +1405,11 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
     // setup admission or verdict parsing. Require evidence at the actual call or emitting site.
     paths.delete(REVIEW_HELPERS);
     const command = await reviewerSourceAt(git, sha, REVIEW_COMMAND);
-    if (command !== undefined && classifierScope !== undefined) emitters.add(REVIEW_COMMAND);
+    if (command !== undefined && classifierScope !== undefined) {
+      emitters.add(REVIEW_COMMAND);
+      const { inputs } = commandPolicyEvidence(command, classifierScope);
+      for (const imported of reviewImportedBindings(REVIEW_COMMAND, command, inputs)) addDependency(imported);
+    }
     if (command !== undefined && emitsReviewSignature(stripComments(command), signature)) {
       emitters.add(REVIEW_COMMAND);
       for (const imported of setupSignatureImports(REVIEW_COMMAND, command, signature)) addDependency(imported);
@@ -1428,8 +1434,33 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
   return { paths, emitters, dependencies, classifierScope };
 }
 
+/** The lexical splitter can reject valid TypeScript. Recover the original declaration
+ * ranges through the compiler's source map so an unrelated construct can't hide a binding. */
+function mappedReviewUnits(source: string): NonNullable<ReturnType<typeof topLevelUnits>> {
+  try {
+    const transformed = stripTypeScriptTypes(source, { mode: "transform", sourceMap: true });
+    const marker = "//# sourceMappingURL=data:application/json;base64,";
+    const offset = transformed.lastIndexOf(marker);
+    if (offset < 0) return [];
+    const code = transformed.slice(0, offset);
+    const map = new SourceMap(JSON.parse(Buffer.from(transformed.slice(offset + marker.length).trim(), "base64").toString("utf8")));
+    const tree = parse(code, { ecmaVersion: "latest", sourceType: "module", locations: true });
+    return tree.body.flatMap((node) => {
+      const declarations = topLevelUnits(code.slice(node.start, node.end)) ?? [];
+      const { start, end } = node.loc!;
+      const first = map.findEntry(start.line - 1, start.column);
+      const last = map.findEntry(end.line - 1, Math.max(0, end.column - 1));
+      if (!("originalLine" in first) || !("originalLine" in last)) return [];
+      return declarations.map((unit) => ({ ...unit, start: first.originalLine + 1, end: last.originalLine + 1 }));
+    });
+  } catch (error) {
+    if (!unreadableReviewSyntax(error)) throw error;
+    return [];
+  }
+}
+
 function reviewDeclarationUnits(source: string, roots: ReadonlySet<string>) {
-  const units = topLevelUnits(source) ?? [];
+  const units = topLevelUnits(source) ?? mappedReviewUnits(source);
   const reached = new Set(roots);
   const selected = new Set<(typeof units)[number]>();
   for (let size = -1; size !== reached.size;) {
@@ -1468,14 +1499,16 @@ function classifierPolicySpans(source: string, scope: SemanticClassifierScope): 
 }
 
 /** The command records the classifier's dynamic reason after enriching the worker input. */
-function commandPolicySpans(source: string, scope: SemanticClassifierScope): ReviewSourceSpan[] {
+function commandPolicyEvidence(source: string, scope: SemanticClassifierScope): { spans: ReviewSourceSpan[]; inputs: Set<string> } {
   const lines = stripComments(source, { keepLines: true }).split("\n");
+  const used = new Set<string>();
+  const empty = { spans: [], inputs: used };
   const inputs = lines.findIndex((line) => /\breplayInput\s*=\s*\{.*\bstage:\s*["']semantic["']/.test(line));
-  if (inputs < 0) return [];
+  if (inputs < 0) return empty;
   const classifier = lines.findIndex((line, index) => index > inputs && /\bclassifyReviewOutcome\s*\(\s*replayInput\s*\)/.test(line));
-  if (classifier < 0) return [];
+  if (classifier < 0) return empty;
   const recorded = lines.findIndex((line, index) => index > classifier && /\blog\s*\(\s*["']review\.semantic_incomplete["']/.test(line));
-  if (recorded < 0) return [];
+  if (recorded < 0) return empty;
   const spans = lines.slice(inputs, recorded + 1).flatMap((line, offset) => {
     if (scope === "outcome" && /^\s*verdict_lines:/.test(line)) return [];
     const at = inputs + offset + 1;
@@ -1484,11 +1517,11 @@ function commandPolicySpans(source: string, scope: SemanticClassifierScope): Rev
   const inputFields = lines.slice(inputs, classifier).join("\n");
   const inputBinding = scope === "outcome" ? /\breviewer_outcome:\s*([A-Za-z_$][\w$]*)/.exec(inputFields)?.[1]
     : /\bverdict_lines:\s*recordedReviewVerdictLines\s*\(\s*([A-Za-z_$][\w$]*)/.exec(inputFields)?.[1];
-  if (inputBinding === undefined) return spans;
+  if (inputBinding === undefined) return { spans, inputs: used };
   const owner = (topLevelUnits(source) ?? []).find((unit) => unit.start <= inputs + 1 && unit.end >= classifier + 1);
-  if (owner === undefined) return spans;
+  if (owner === undefined) return { spans, inputs: used };
   const code = maskLiterals(lines.slice(owner.start - 1, inputs).join("\n")).split("\n");
-  const used = new Set([inputBinding]);
+  used.add(inputBinding);
   for (let index = code.length - 1; index >= 0; index--) {
     const assignment = /^\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)(?:\s*:[^=]+)?\s*=(?!=|>)(.*)$/.exec(code[index]!);
     if (assignment === null || !used.has(assignment[1])) continue;
@@ -1510,7 +1543,7 @@ function commandPolicySpans(source: string, scope: SemanticClassifierScope): Rev
     for (const word of input.match(/[A-Za-z_$][\w$]*/g) ?? []) used.add(word);
     spans.push({ start: owner.start + first, end: owner.start + Math.min(end, code.length - 1) });
   }
-  return spans;
+  return { spans, inputs: used };
 }
 
 /** A fixed return for another outcome still controls reachability. Its predicate matters,
@@ -1647,7 +1680,7 @@ export async function findOffendingMerge(
           direct.push(...classifierPolicySpans(source, classifierScope));
         }
         if (path === REVIEW_COMMAND && classifierScope !== undefined) {
-          direct.push(...commandPolicySpans(source, classifierScope));
+          direct.push(...commandPolicyEvidence(source, classifierScope).spans);
         }
         return roots.size === 0 ? direct : [...direct, ...reviewDeclarationUnits(source, roots)];
       };

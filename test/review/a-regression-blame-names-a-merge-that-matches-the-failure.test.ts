@@ -178,6 +178,7 @@ test("W1-T15039 criterion 1 class: setup refusals reach the validation call's ar
   const repo = gitRepo({ scope: t });
   const reviewer = (path: string) => [
     fixtureImport("validateWorkerSettingsFile", "settings.js", ["..", "..", "lib"].join("/")),
+    "class ReviewState { constructor(public settingsFile: string) {} }",
     "export function review(settingsFile) {",
     "  try {",
     `    validateWorkerSettingsFile(${path});`,
@@ -192,8 +193,13 @@ test("W1-T15039 criterion 1 class: setup refusals reach the validation call's ar
     [review]: reviewerLibrary(["core"]),
   });
   commit(repo, "edit a registry unrelated to setup (#191)", { [review]: reviewerLibrary(["core", "console"]) });
+  const formatting = commit(repo, "wrap the validation call without changing the path (#195)", {
+    [command]: reviewer("\n      settingsFile,\n    "),
+  });
+  const git = async (args: string[]) => repo.git(...args);
+  assert.equal(await findOffendingMerge(git, healthy, formatting, [reason]), undefined);
   const regressed = commit(repo, "validate an empty path instead (#192)", { [command]: reviewer('""') });
-  assert.equal((await findOffendingMerge(async (args) => repo.git(...args), healthy, regressed, [reason]))?.sha, regressed);
+  assert.equal((await findOffendingMerge(git, healthy, regressed, [reason]))?.sha, regressed);
 });
 
 test("W1-T15039 criterion 2 class: console wording does not change a recorded metadata refusal", async (t) => {
@@ -526,6 +532,37 @@ test("W1-T15039 criterion 1 class: incomplete verdicts reach the command's trans
   const regressed = commit(repo, "discard the successful transcript (#181)", { [command]: runReview('""') });
   const git = async (args: string[]) => repo.git(...args);
   assert.equal((await findOffendingMerge(git, healthy, regressed, [signature]))?.sha, regressed);
+});
+
+test("W1-T15039 criterion 1 class: a transcript input follows its imported producer", async (t) => {
+  const repo = gitRepo({ scope: t });
+  const worker = "src/lib/worker.ts";
+  const workerSource = (transcript: string, telemetry: number) => [
+    `export function workerTranscript(worker) { return ${transcript}; }`,
+    `export function workerTelemetry() { return ${telemetry}; }`,
+    "function diskFraction(disk: { free?: number; total?: number }) { return disk.free! / disk.total!; }",
+  ].join("\n");
+  const healthy = commit(repo, "preserve the worker's transcript (#196)", {
+    [classifier]: fixtureImport("requiredSemanticRefusal", "required-semantic-review.js"),
+    [emitter]: `export function requiredSemanticRefusal(input) { if (input.verdicts.length === 0) return "${signature}"; }`,
+    [command]: [
+      fixtureImport("workerTranscript as transcriptOf", "worker.js", ["..", "..", "lib"].join("/")),
+      "export function runReview(replayInput, worker) {",
+      "  const reviewerFindingText = transcriptOf(worker);",
+      '  replayInput = { ...replayInput, stage: "semantic",',
+      "    verdict_lines: recordedReviewVerdictLines(reviewerFindingText, 1) };",
+      "  const completion = classifyReviewOutcome(replayInput);",
+      '  if (completion.class !== "posted") log("review.semantic_incomplete", { reason: completion.reason });',
+      "}",
+    ].join("\n"),
+    [worker]: workerSource("worker.text", 1),
+  });
+  commit(repo, "change other worker telemetry (#197)", { [worker]: workerSource("worker.text", 2) });
+  const regressed = commit(repo, "drop the transcript returned by the worker module (#198)", { [worker]: workerSource('""', 2) });
+  const git = async (args: string[]) => repo.git(...args);
+  assert.equal((await findOffendingMerge(git, healthy, regressed, [signature]))?.sha, regressed);
+  const unreadable = commit(repo, "break the transcript declaration syntax (#201)", { [worker]: workerSource("/", 2) });
+  assert.equal((await findOffendingMerge(git, regressed, unreadable, [signature]))?.sha, unreadable);
 });
 
 test("W1-T15039 criterion 1 class: a named refusal includes the guard that returns it", async (t) => {
