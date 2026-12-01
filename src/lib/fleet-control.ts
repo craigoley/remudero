@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { execFileRouted } from "./spawn-helper.js";
-import { closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, statSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { hostname, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { hostname } from "node:os";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import { describeActorEvidence, gatherActorEvidence, readActorEvidence, type ActorEvidence, type ActorEvidenceProbe } from "./actor-evidence.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { appendLedger, repoScopedTaskKey } from "./ledger.js";
@@ -351,14 +351,39 @@ export interface SharedPauseReadCache {
   drop(): void;
 }
 
-/** Where shared verdicts live: {@link SHARED_PAUSE_CACHE_DIR_ENV} when set, else a per-user directory under the
- *  temp dir. Under the test runner there is no default, so a test's fake git never answers for a live daemon. */
+/** Where shared verdicts live: {@link SHARED_PAUSE_CACHE_DIR_ENV} when set, else `rmd-shared-pause/` inside the
+ *  checkout's git common dir, which every worktree of that checkout shares and only its owner can write (never the
+ *  world-writable temp dir). Under the test runner there is no default, so a test's fake git never answers for a
+ *  live daemon. */
 export const SHARED_PAUSE_CACHE_DIR_ENV = "RMD_SHARED_PAUSE_CACHE_DIR";
-export function sharedPauseCacheDir(env: NodeJS.ProcessEnv = process.env): string | undefined {
+export function sharedPauseCacheDir(env: NodeJS.ProcessEnv = process.env, gitCommonDir?: string): string | undefined {
   const named = env[SHARED_PAUSE_CACHE_DIR_ENV];
   if (named) return named;
-  if (env.NODE_TEST_CONTEXT !== undefined) return undefined;
-  return join(tmpdir(), `rmd-shared-pause-${process.getuid?.() ?? "u"}`);
+  if (env.NODE_TEST_CONTEXT !== undefined || !gitCommonDir) return undefined;
+  return join(gitCommonDir, "rmd-shared-pause");
+}
+
+/** The git common dir of the checkout at `repoRoot` (a worktree's `.git` file points at it), or undefined. */
+function gitCommonDirOf(repoRoot: string): string | undefined {
+  try {
+    const dotGit = join(repoRoot, ".git");
+    if (statSync(dotGit).isDirectory()) return dotGit;
+    const gitDir = resolvePath(repoRoot, /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"))?.[1]?.trim() ?? "");
+    const common = join(gitDir, "commondir");
+    return existsSync(common) ? resolvePath(gitDir, readFileSync(common, "utf8").trim()) : gitDir;
+  } catch {
+    return undefined; // deliberate: not a readable checkout, so no shared home; every read stays direct
+  }
+}
+
+/** `remote.origin.url` from the common dir's config, or undefined. */
+function originUrlOf(commonDir: string): string | undefined {
+  try {
+    const section = /^\[remote "origin"\]\s*$([\s\S]*?)(?=^\[|(?![\s\S]))/m.exec(readFileSync(join(commonDir, "config"), "utf8"))?.[1] ?? "";
+    return /^\s*url\s*=\s*(.+?)\s*$/m.exec(section)?.[1];
+  } catch {
+    return undefined; // deliberate: no readable origin url, no shared key; every read stays direct
+  }
 }
 
 /**
@@ -371,17 +396,13 @@ export function sharedPauseCacheDir(env: NodeJS.ProcessEnv = process.env): strin
  * an unreachable origin still holds every reader (fail closed), and nothing here ever answers without a real read.
  * No url (no origin, or git unreadable) or no directory leaves every read direct, exactly as before.
  */
-export function sharedPauseReadCache(repoRoot: string, opts: { dir?: string; clock?: Clock; originUrl?: string } = {}): SharedPauseReadCache | undefined {
-  const dir = opts.dir ?? sharedPauseCacheDir();
+export function sharedPauseReadCache(repoRoot: string, opts: { dir?: string; clock?: Clock; originUrl?: string; env?: NodeJS.ProcessEnv } = {}): SharedPauseReadCache | undefined {
+  // Read from the checkout's files, never a git spawn: this runs on the daemon loop (W1-T9660's sync-spawn census).
+  const commonDir = opts.dir !== undefined && opts.originUrl !== undefined ? undefined : gitCommonDirOf(repoRoot);
+  const env = opts.env ?? process.env;
+  const dir = opts.dir ?? sharedPauseCacheDir(env, commonDir);
   if (dir === undefined) return undefined;
-  let url = opts.originUrl;
-  if (url === undefined) {
-    try {
-      url = execFileSync("git", ["-C", repoRoot, "config", "--get", "remote.origin.url"], { encoding: "utf8", timeout: SHARED_PAUSE_GIT_TIMEOUT_MS, stdio: ["ignore", "pipe", "ignore"] }).trim();
-    } catch {
-      return undefined; // deliberate: no readable origin url, no shared key; every read stays direct
-    }
-  }
+  const url = opts.originUrl ?? (commonDir === undefined ? undefined : originUrlOf(commonDir));
   if (!url) return undefined;
   const clock = opts.clock ?? systemClock;
   const now = (): number => clock.now();

@@ -127,5 +127,35 @@ test("W1-T15526 criterion 4: a verdict for another origin, a malformed one, or a
 test("W1-T15526 criterion 5: the test runner has no default verdict directory, and the env names one", () => {
   assert.equal(sharedPauseCacheDir({ NODE_TEST_CONTEXT: "child" }), undefined);
   assert.equal(sharedPauseCacheDir({ [SHARED_PAUSE_CACHE_DIR_ENV]: "/x", NODE_TEST_CONTEXT: "child" }), "/x");
-  assert.match(sharedPauseCacheDir({})!, /rmd-shared-pause-/);
+  assert.equal(sharedPauseCacheDir({}, "/repo/.git"), "/repo/.git/rmd-shared-pause", "the default lives in the checkout's git dir");
+  assert.equal(sharedPauseCacheDir({}), undefined, "no git dir, no default");
+  assert.equal(sharedPauseCacheDir({ NODE_TEST_CONTEXT: "child" }, "/repo/.git"), undefined);
+});
+
+test("W1-T15526 criterion 5: outside the test runner the verdict lives in the checkout's git dir, shared by its worktrees", async () => {
+  await withTempDir("pause-verdict-home", async (root) => {
+    const { execFileSync } = await import("node:child_process");
+    const run = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" } });
+    const main = join(root, "main");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(main);
+    run(main, "init", "-q");
+    run(main, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "seed");
+    run(main, "remote", "add", "origin", ORIGIN);
+    run(main, "worktree", "add", "-q", join(root, "wt"));
+    const now = () => 7_000;
+    const fromMain = sharedPauseReadCache(main, { env: {}, clock: { ...fixedClock(0), now } })!;
+    const fromWorktree = sharedPauseReadCache(join(root, "wt"), { env: {}, clock: { ...fixedClock(0), now } })!;
+    assert.ok(fromMain && fromWorktree, "a checkout with an origin gets a shared verdict");
+    fromMain.write({ status: 0, stdout: "held\n" });
+    assert.ok(existsSync(join(main, ".git", "rmd-shared-pause")), "the verdict lives in the git common dir");
+    assert.deepEqual(fromWorktree.read(), { status: 0, stdout: "held\n" }, "a worktree of the checkout reads the same verdict");
+    assert.equal(sharedPauseReadCache(root, { env: {} }), undefined, "outside a checkout every read stays direct");
+    const bare = join(root, "no-config");
+    mkdirSync(join(bare, ".git"), { recursive: true });
+    assert.equal(sharedPauseReadCache(bare, { env: {} }), undefined, "a checkout with no readable origin stays direct");
+    run(main, "remote", "remove", "origin");
+    assert.equal(sharedPauseReadCache(main, { env: {} }), undefined, "a checkout with no origin stays direct");
+    assert.equal(sharedPauseReadCache(main, { env: { NODE_TEST_CONTEXT: "child" } }), undefined, "under the test runner there is no default");
+  });
 });
