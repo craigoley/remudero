@@ -12,7 +12,7 @@ import { appendLedger } from "#src/lib/ledger.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import {
   criterionDisagreements, liveShadowPairPorts, newlyScoredPairRows, pairLiveReview, pairScores, postedLiveReviewOf,
-  REVIEW_SHADOW_PAIR_SCORED_STEP, REVIEW_SHADOW_PAIR_STEP, scorePair, shadowPairAdmission, shadowPairFromRow,
+  REVIEW_SHADOW_PAIR_SCORED_STEP, REVIEW_SHADOW_PAIR_STEP, scorePair, shadowPairAdmission, shadowPairFromRow, shadowPairHook,
   type PostedLiveReview, type ShadowPairPorts, type ShadowReviewOutcome,
 } from "#src/lib/review-shadow-pairs.js";
 import { REVIEWER_MODEL_PIN_FLAG } from "#src/lib/reviewer-calibration.js";
@@ -77,6 +77,14 @@ test("W1-T15448 a posted live review gets one shadow review on the other provide
     assert.equal(runs.length, 1);
   });
 
+  await t.test("the lane's hook never rejects: a pairing that cannot read the ledger writes an unread row naming why", async () => {
+    const { ports, logged } = fakePorts([]);
+    ports.readRows = async () => { throw new Error("the ledger union is incomplete"); };
+    shadowPairHook(ports)({ prUrl: PR_URL, headSha: HEAD });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(logged.map((r) => [r.step, r.outcome, r.reason]), [[REVIEW_SHADOW_PAIR_STEP, "unread", "the ledger union is incomplete"]]);
+  });
+
   await t.test("no posted live review at the head starts no shadow and writes no row", async () => {
     const { ports, runs, logged } = fakePorts([postedRow({ provider: "codex", model: "gpt-6.2-sol", state: "failure", met: [true, false], head: LATER_HEAD })]);
     assert.equal(await pairLiveReview({ prUrl: PR_URL, headSha: HEAD }, ports), "no-live-review");
@@ -126,7 +134,7 @@ test("W1-T15448 a posted live review gets one shadow review on the other provide
         log: () => {},
         reviewerCodeFreshnessImpl: () => ({ status: "fresh" as const, codeSha: "c".repeat(40), originMainSha: "c".repeat(40), advance: "none" as const }),
         reviewRunner: async () => 0,
-        shadowPairPortsImpl: lanePorts,
+        pairAfterLiveReviewImpl: shadowPairHook(lanePorts),
       });
       const pr = { prNumber: 41, prUrl: PR_URL, headSha: HEAD, reviewState: "none", checksState: "green", unmetCriteria: [], priorStrikes: 0,
         lastActivityAt: "2026-12-01T05:00:00Z", autoMergeArmed: false, body: "" } as unknown as OpenPrView;

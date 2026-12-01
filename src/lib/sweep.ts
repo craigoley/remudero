@@ -147,8 +147,7 @@ import { acquireInflightLock, InflightLockError, inflightLockPath, parseInflight
 import { sameHost } from "./host-identity.js";
 import { reclaimStaleLock, realWriteAtomicIo, writeAtomic } from "./fs-race-safe.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "./poll-interval.js";
-import { appendLedger, deriveLedgerActor, isRealStrike, type LedgerLine, REVIEW_LANE_ABORTED_STEP } from "./ledger.js";
-import { liveShadowPairPorts, pairLiveReview, REVIEW_SHADOW_PAIR_STEP, type ShadowPairPorts } from "./review-shadow-pairs.js";
+import { appendLedger, isRealStrike, type LedgerLine, REVIEW_LANE_ABORTED_STEP } from "./ledger.js";
 import { LEDGER_SECURITY_PRODUCER_LOCK_SUFFIX } from "./ledger-path.js";
 import { appendOperatorNote, loadOperatorNoteRows, loadOperatorNotesForTask, operatorNoteStore, type OperatorNoteEntry } from "./operator-notes.js";
 import {
@@ -1718,9 +1717,9 @@ export interface BuildSweepEffectsDeps {
     opts: { executionMode: "semantic"; planOnlyFiling?: boolean; reviewAttemptId?: string; onPhase?: (phase: string) => void;
       excludeProviders?: readonly WorkerProviderId[] },
   ) => Promise<number>;
-  /** W1-T15448: the live-and-shadow pairing a settled full review starts. Omitted: the live ports in a live process,
-   *  none under test (a review there pairs nothing); `null` turns pairing off. */
-  shadowPairPortsImpl?: ShadowPairPorts | null;
+  /** W1-T15448: the live-and-shadow pairing a settled full review starts, wired by the sweep entrypoint (a static
+   *  import here would close a module cycle through reviewer-health). It never rejects. Omitted: no pairing. */
+  pairAfterLiveReviewImpl?: (pr: { prUrl: string; headSha: string }) => void;
   spawnImpl?: (args: SpawnWorkerArgs) => Promise<WorkerResult>;
   pushEmptyCommit?: typeof gitPushEmptyCommit;
   issuesImpl?: IssueGateway;
@@ -3192,14 +3191,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
 
   // W1-T15448: after a full review settles, one shadow of its head on the other provider, admitted on that provider's
   // measured headroom. Never awaited by the lane and never thrown into it: a shadow publishes nothing and gates nothing.
-  const shadowPairs = deps.shadowPairPortsImpl === undefined
-    ? (deriveLedgerActor() === "test" ? undefined
-      : liveShadowPairPorts({ config, ledgerPath, repo, runId, reviewCommand: reviewCommandImpl }))
-    : deps.shadowPairPortsImpl ?? undefined;
   const pairAfterLiveReview = (pr: ReviewDispatchPr, mode: ReviewDispatchMode): void => {
-    if (shadowPairs === undefined || mode.kind !== "full-review" || workerSpawnRetiredBy() !== undefined) return;
-    void pairLiveReview({ prUrl: pr.prUrl, headSha: pr.headSha }, shadowPairs).catch((e: unknown) =>
-      log(REVIEW_SHADOW_PAIR_STEP, { outcome: "unread", pr_url: pr.prUrl, head_sha: pr.headSha, reason: String((e as Error)?.message ?? e) }));
+    if (deps.pairAfterLiveReviewImpl === undefined || mode.kind !== "full-review" || workerSpawnRetiredBy() !== undefined) return;
+    deps.pairAfterLiveReviewImpl({ prUrl: pr.prUrl, headSha: pr.headSha });
   };
 
   const admission: AdmissionObserver = deps.contributorAdmissionImpl ?? ((target, action) =>

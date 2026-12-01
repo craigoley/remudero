@@ -490,3 +490,15 @@ export function liveShadowPairPorts(w: { config: Config; ledgerPath: string; rep
     now: () => systemClock.iso(),
   };
 }
+
+/**
+ * The review lane's hook: start one pairing and never reject into the lane. A pairing that throws past its own
+ * handling (an unreadable ledger union) writes an `unread` row naming why, so a missing pair is never silent.
+ */
+export function shadowPairHook(ports: ShadowPairPorts): (pr: { prUrl: string; headSha: string }) => void {
+  return (pr) => {
+    void pairLiveReview(pr, ports).catch((e: unknown) =>
+      ports.log({ step: REVIEW_SHADOW_PAIR_STEP, outcome: "unread", at: ports.now(), pr_url: pr.prUrl, head_sha: pr.headSha,
+        reason: String((e as Error)?.message ?? e) }));
+  };
+}
