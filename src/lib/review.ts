@@ -13395,7 +13395,7 @@ export function holdReviewHead(pr: { prUrl: string; headSha: string }, scope?: R
     // write needed), and a reader skips an ended or half-written record. Only when neither step lands does the release
     // throw, with this hold and its bookkeeping left in place.
     const sharedRemaining = path === undefined ? undefined : sharedReviewHeadHolds.get(path)! - 1;
-    if (path !== undefined && sharedRemaining === 0) endReviewHeadHoldRecord(path, scope!.runId, io);
+    if (path !== undefined && sharedRemaining === 0) endReviewHeadHoldRecord(path, io);
     released = true;
     const remaining = localReviewHeadHolds.get(key)! - 1;
     if (remaining > 0) localReviewHeadHolds.set(key, remaining);
@@ -13406,10 +13406,13 @@ export function holdReviewHead(pr: { prUrl: string; headSha: string }, scope?: R
   };
 }
 
-function endReviewHeadHoldRecord(path: string, runId: string, io: ReviewHeadHoldIo): void {
+/** An ended record carries no data beyond the marker: a reader needs nothing else to skip it. */
+const ENDED_REVIEW_HEAD_HOLD = "{\"ended\":true}";
+
+function endReviewHeadHoldRecord(path: string, io: ReviewHeadHoldIo): void {
   let ended = false;
   try {
-    writeFileSync(path, JSON.stringify({ ended: true, run_id: runId }));
+    writeFileSync(path, ENDED_REVIEW_HEAD_HOLD);
     ended = true;
   } catch {
     // The removal below still ends the hold; if it fails too, its error reaches the caller.
