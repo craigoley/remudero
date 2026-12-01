@@ -60,9 +60,25 @@ const gateRed = (pr: number, ts: string, check = "unit-tests", repo = REPO) => (
 /** A review-unmet fix round: fix.dispatch with no CI failures read. It observes no CI outcome. */
 const reviewRound = (pr: number, ts: string) => ({ ...gateRed(pr, ts), ci_failures: [], unmet_count: 1 });
 
+/** Decoded check runs this PR's own head branch triggered (the GraphQL decoder's `pullRequestHead` binding). */
 function checked(number: number, checks: Record<string, string>, startedAt = T(7)): CorpusPr {
   return { number, commits: [{ sha: `sha-${number}`, rollup: Object.entries(checks).map(([name, conclusion]) =>
-    ({ name, status: "COMPLETED", conclusion, startedAt })) }] };
+    ({ name, status: "COMPLETED", conclusion, startedAt, pullRequestHead: true as const })) }] };
+}
+
+/** A GraphQL CheckRun node as GitHub returns it: its check suite names the branch it ran for and its workflow. */
+const checkRunNode = (name: string, conclusion: string, startedAt: string, suite: { branch: string; workflow: [number, string]; run: number }) => ({
+  __typename: "CheckRun", name, status: "COMPLETED", conclusion, startedAt, completedAt: startedAt, databaseId: suite.run * 10,
+  checkSuite: { branch: { name: suite.branch }, workflowRun: { databaseId: suite.run,
+    workflow: { databaseId: suite.workflow[0], name: suite.workflow[1] } } } });
+
+/** One PR's single commit decoded by the PRODUCTION GraphQL decoder, readCiPrGraphql. */
+async function decoded(number: number, nodes: unknown[], headRefName = `feature-${number}`): Promise<CorpusPr> {
+  return { number, commits: await readCiPrGraphql("acme", "core", number, async () => ({
+    data: { repository: { pullRequest: { headRefName, commits: { pageInfo: { hasNextPage: false }, nodes: [{ commit: {
+      oid: `sha-shared-${number}`, statusCheckRollup: { contexts: { pageInfo: { hasNextPage: false }, nodes } },
+    } }] } } } },
+  })) };
 }
 
 /** review-findings.ts's review.finding as the real writer emits it. */
@@ -181,6 +197,21 @@ test("W1-T15383 criterion 1: a chain's recurrence window opens at the lesson tas
   assert.equal(downstream.verdict, "recurred");
   assert.deepEqual(downstream.evidence.recurredPrs, [`${REPO}#110`]);
 
+  // Review C1 replay (PR #17793): two workflows, ci.yml and ci-gate.yml, both publish a check named `ci-gate`. The
+  // ci.yml run failed; the ci-gate.yml run succeeded later. Through the production GraphQL decoder each run is keyed
+  // by workflow plus name, so the later success of one workflow cannot erase the other's failure.
+  const ciGateShards = { "W1-LESSON.yaml": taskShard("W1-LESSON", "ci-learning:101:ci-gate", [101]) };
+  const ciYml = { branch: "feature-110", workflow: [11, "ci"] as [number, string], run: 501 };
+  const gateYml = { branch: "feature-110", workflow: [12, "ci-gate"] as [number, string], run: 502 };
+  const twoWorkflows = (await runFieldTrials({ pulls, rows: core([]), shards: ciGateShards, ciPrs: [await decoded(110, [
+    checkRunNode("ci-gate", "FAILURE", T(7), ciYml), checkRunNode("ci-gate", "SUCCESS", T(7, 1), gateYml)])] })).chain.chains[0]!;
+  assert.equal(twoWorkflows.verdict, "recurred", "another workflow's later success does not erase ci.yml's failure");
+  assert.deepEqual(twoWorkflows.evidence.recurredPrs, [`${REPO}#110`]);
+  // Control: a re-run of the SAME workflow does supersede its own failure.
+  const rerun = (await runFieldTrials({ pulls, rows: core([]), shards: ciGateShards, ciPrs: [await decoded(110, [
+    checkRunNode("ci-gate", "FAILURE", T(7), ciYml), checkRunNode("ci-gate", "SUCCESS", T(7, 1), { ...ciYml, run: 503 })])] })).chain.chains[0]!;
+  assert.equal(rerun.verdict, "held");
+
   const handFix = (number: number, at: string, file = "src/lib/ledger.ts"): OperatorInterventionRow =>
     ({ at, surface: "pr", action: "push", target: `pr#${number}`, actor: "operator_craig",
       cause_class: "ci-gate:owner:lint-failed", source: "fixture", evidence: { files: [file] } });
@@ -250,6 +281,15 @@ test("W1-T15383 criterion 2: a review finding class recurring on another task's 
     assert.equal(retro.chain.reviewClassesSeen, 1);
     assert.equal(retro.chain.unlessonedRecurringReviewClasses, 0);
   }
+  // Review C2 replay: PR 202 raised the class while untasked, then — after a PR body edit added a trailer and the next
+  // `rmd review` resolved task W1-B — raised a DIFFERENT class. Only task W1-A ever raised the first class: each finding
+  // belongs to the task in force when it was recorded, never to the PR's current task.
+  const retasked = (otherTask: string) => runFieldTrials({ pulls, shards: plainOnly, rows: core([finding(201, T(2), "W1-A", first),
+    finding(202, T(3), otherTask, second, 1), finding(202, T(4), "W1-B", "the cache key omits the tenant", 2)]) });
+  const assignedLater = (await retasked("PR-202")).chain;
+  assert.equal(assignedLater.reviewClassesSeen, 2, "positive control: both classes were seen");
+  assert.equal(assignedLater.unlessonedRecurringReviewClasses, 0, "the untasked raising is not task W1-B's");
+  assert.equal((await retasked("W1-B")).chain.unlessonedRecurringReviewClasses, 1, "control: raised under W1-B, it recurs");
   for (const secondFinding of [finding(201, T(3), "W1-B", second, 1), finding(202, T(3), null, second, 1)]) {
     const ambiguous = await runFieldTrials({ pulls, shards: plainOnly, rows: core([finding(201, T(2), "W1-A", first), secondFinding]) });
     assert.equal(ambiguous.chain.unlessonedRecurringReviewClasses, 0);
@@ -315,20 +355,23 @@ test("W1-T15383 criterion 3: an unmerged lesson task is unmeasurable not held", 
 
   // A partial ledger read cannot stand behind held either — but a recurrence it did see is still a recurrence.
   const ciPrs = [checked(110, { "unit-tests": "SUCCESS" })];
-  const fromGraphql = async (startedAt: string, conclusion: string) => ({ number: 110,
-    commits: await readCiPrGraphql("acme", "core", 110, async () => ({
-      data: { repository: { pullRequest: { commits: { pageInfo: { hasNextPage: false }, nodes: [{ commit: {
-        oid: "sha-reused-on-pr-110", statusCheckRollup: { contexts: { pageInfo: { hasNextPage: false }, nodes: [{
-          __typename: "CheckRun", name: "unit-tests", status: "COMPLETED", conclusion, startedAt, completedAt: T(7),
-        }] } },
-      } }] } } } },
-    })) });
+  const fromGraphql = async (startedAt: string, conclusion: string, branch = "feature-110") =>
+    decoded(110, [checkRunNode("unit-tests", conclusion, startedAt, { branch, workflow: [21, "unit"], run: 601 })]);
   for (const [startedAt, conclusion] of [[T(4), "SUCCESS"], [T(5, 12), "SUCCESS"], [T(4), "FAILURE"]] as const) {
     const stale = await runFieldTrials({ pulls: later, rows: core([]), ciPrs: [await fromGraphql(startedAt, conclusion)] });
     assert.equal(stale.chain.chains[0]!.evidence.reason, "no-observed-class-exposure");
   }
   const fresh = await runFieldTrials({ pulls: later, rows: core([]), ciPrs: [await fromGraphql(T(6), "SUCCESS")] });
   assert.equal(fresh.chain.chains[0]!.verdict, "held");
+  // Review C3 replay: PR 112 shares PR 110's commit. GitHub returns PR 112's run, which checked only PR 112, in PR 110's
+  // shared-commit rollup, and it started after PR 110 opened. It ran for PR 112's head branch, not PR 110's, so it is
+  // neither an exposure nor a recurrence on PR 110.
+  for (const conclusion of ["SUCCESS", "FAILURE"]) {
+    const inherited = await runFieldTrials({ pulls: { [REPO]: [...later[REPO]!, pull(112, T(6, 6))] }, rows: core([]),
+      ciPrs: [await fromGraphql(T(7), conclusion, "feature-112")] });
+    assert.equal(inherited.chain.chains[0]!.verdict, "unmeasurable", `an inherited ${conclusion} run is not PR 110's`);
+    assert.equal(inherited.chain.chains[0]!.evidence.reason, "no-observed-class-exposure");
+  }
   for (const conclusion of ["SKIPPED", "NEUTRAL"]) {
     const skipped = await runFieldTrials({ pulls: later, rows: core([]), ciPrs: [checked(110, { "unit-tests": conclusion })] });
     assert.equal(skipped.chain.chains[0]!.evidence.reason, "no-observed-class-exposure");

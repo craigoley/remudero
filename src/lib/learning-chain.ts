@@ -140,10 +140,12 @@ export function deriveLearningChain(input: LearningChainInput): LearningChainRep
   // Two sources over one repository hand in its pulls twice; one PR is one exposure.
   const pullsByRef = new Map(input.pulls.map((pull) => [prRef(pull.repo, pull.number), pull]));
   const pulls = [...pullsByRef.values()];
-  // Where each class was raised, and which named tasks can be attributed to each review PR.
+  // Where each class was raised, and, per review class, the (task, PR) pairs that raised it. A finding is attributed to
+  // the task its own row names, the task in force WHEN it was recorded, never to a task the PR was assigned later:
+  // `rmd review` resolves the task on each run, so one PR's rows can name different tasks over its life.
   const raisedOn = new Map<string, Set<string>>();
   const observedOn = new Map<string, Set<string>>();
-  const tasksByPr = new Map<string, Set<string>>();
+  const raisedByTask = new Map<string, { taskId: string; ref: string }[]>();
   const reviewKeys = new Set<string>();
   const recordOn = (index: Map<string, Set<string>>, cls: string, ref: string) => {
     const refs = index.get(cls);
@@ -163,8 +165,8 @@ export function deriveLearningChain(input: LearningChainInput): LearningChainRep
     // A generated review key is recognizable from the ledger even if the PR cache is empty.
     if (taskId !== null && taskId !== PR_PENDING_PLACEHOLDER.taskId && !usesUntaskedReviewMetadata(taskId, headRef)
       && !usesUntaskedReviewMetadata(taskId, `run-${taskId}-0`)) {
-      const tasks = tasksByPr.get(ref);
-      if (tasks) tasks.add(taskId); else tasksByPr.set(ref, new Set([taskId]));
+      const raisings = raisedByTask.get(row.findingClassKey);
+      if (raisings) raisings.push({ taskId, ref }); else raisedByTask.set(row.findingClassKey, [{ taskId, ref }]);
     }
   }
 
@@ -220,12 +222,10 @@ export function deriveLearningChain(input: LearningChainInput): LearningChainRep
 
   const unlessoned = input.tasks === undefined || input.catalogComplete === false ? null : [...reviewKeys].filter((key) => {
     if (lessonedReviewKeys.has(key)) return false;
-    const tasks = new Set<string>();
-    for (const ref of raisedOn.get(`review:${key}`) ?? []) {
-      const candidates = tasksByPr.get(ref);
-      if (candidates?.size === 1) for (const task of candidates) tasks.add(task);
-    }
-    return tasks.size >= 2;
+    // Recurrence across tasks: two raisings of the class by different tasks on different PRs. One PR re-tasked
+    // mid-life is one piece of work, not two tasks recurring.
+    const raisings = raisedByTask.get(key) ?? [];
+    return raisings.some((a) => raisings.some((b) => a.taskId !== b.taskId && a.ref !== b.ref));
   }).length;
   const verdicts: Record<LearningChainVerdict, number> = { held: 0, recurred: 0, unmeasurable: 0 };
   for (const chain of chains) verdicts[chain.verdict] += 1;

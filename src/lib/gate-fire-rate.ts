@@ -2,7 +2,8 @@ import { mkdirSync } from "node:fs";
 
 import { writeAtomic } from "./fs-race-safe.js";
 import { collectCiFailureCorpus, type CiFailureCorpusInput, type CorpusPr } from "./ci-failure-corpus.js";
-import { REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, dedupeRollupByLatestAttempt } from "./sweep.js";
+import { ranForPullRequest } from "./ci-learning-graphql.js";
+import { REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, dedupeRollupByLatestAttempt, rollupProducerKey } from "./sweep.js";
 
 /**
  * lib/gate-fire-rate.ts (W1-T4115) — every gate knows how often it fires and what it costs.
@@ -161,17 +162,29 @@ export function recordGateFireRates(
   const measuredAt = Date.parse(atIso);
   for (const pr of lessonWindow?.prs ?? []) {
     const complete = pr.commits.every((commit) => commit.rollup !== undefined);
-    for (const commit of pr.commits) for (const entry of dedupeRollupByLatestAttempt(commit.rollup ?? [])) {
-      const gate = gateOf(entry);
-      const started = Date.parse(entry.startedAt ?? "");
-      if (!gate || !Number.isFinite(started) || started > measuredAt) continue;
-      const state = stateOf(entry);
-      // A recorded failure is positive evidence even with a partial history. A held
-      // lesson requires an observed execution and a fully readable commit history.
-      const kind = REQUIRED_CHECK_FAIL.has(state) ? "failed" : complete && state === "SUCCESS" ? "observed" : undefined;
-      if (kind === undefined) continue;
-      const runs = evidenceFor(gate)[kind];
-      runs.set(pr.number, Math.max(runs.get(pr.number) ?? started, started));
+    for (const commit of pr.commits) {
+      // Only a check run this PR's own head branch triggered is evidence about this PR. A shared commit's rollup also
+      // carries runs another PR triggered on it, and those are filtered out BEFORE the per-producer dedupe, so another
+      // PR's newer run of the same workflow can neither stand in for nor erase this PR's own (W1-T15383).
+      const own = (commit.rollup ?? []).filter(ranForPullRequest);
+      const latest = dedupeRollupByLatestAttempt(own);
+      for (const entry of latest) {
+        const gate = gateOf(entry);
+        const started = Date.parse(entry.startedAt ?? "");
+        if (!gate || !Number.isFinite(started) || started > measuredAt) continue;
+        const state = stateOf(entry);
+        // A success from a producer with no workflow identity may have outranked another workflow's failure of the same
+        // name in the dedupe. It cannot then stand behind held.
+        const erasedFailure = !rollupProducerKey(entry).known && own.some((other) => !latest.includes(other)
+          && gateOf(other) === gate && REQUIRED_CHECK_FAIL.has(stateOf(other)));
+        // A recorded failure is positive evidence even with a partial history. A held
+        // lesson requires an observed execution and a fully readable commit history.
+        const kind = REQUIRED_CHECK_FAIL.has(state) ? "failed"
+          : complete && state === "SUCCESS" && !erasedFailure ? "observed" : undefined;
+        if (kind === undefined) continue;
+        const runs = evidenceFor(gate)[kind];
+        runs.set(pr.number, Math.max(runs.get(pr.number) ?? started, started));
+      }
     }
   }
   write("gate.fire_rates", {
