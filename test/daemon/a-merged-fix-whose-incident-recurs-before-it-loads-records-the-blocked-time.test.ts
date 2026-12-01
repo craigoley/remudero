@@ -9,7 +9,7 @@
  * The cycle records the union of those intervals as `blocked_on_loaded_code_ms`, and prices nothing.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -19,6 +19,7 @@ import { test } from "node:test";
 import * as cli from "#src/cli/commands/daemon.js";
 import { runDaemon, type DaemonDeps, type DaemonFreshness } from "#src/lib/daemon.js";
 import type { DeployWorthChange } from "#src/lib/deploy-judge.js";
+import { rotateLedger } from "#src/lib/ledger.js";
 import { loadPlan, loadPlanFromYaml, type Plan } from "#src/lib/plan.js";
 import * as cycle from "#src/lib/restart-cycle.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -109,11 +110,24 @@ test("W1-T15462 criterion 2: the stale daemon writes one blocked row for each re
   const blocked = rows.filter((row) => row.step === STEP);
   assert.deepEqual(blocked.map((row) => row.extra), [
     { what: "incident", fingerprint: FULL, incident_step: "incident.event", since_ms: START + 2 * MINUTE, until_ms: START + 5 * MINUTE,
-      fix_task_ids: ["W1-T900"], fix_shas: ["c".repeat(40)], code_sha: OLD, origin_sha: NEW },
+      fix_task_ids: ["W1-T900"], fix_shas: ["c".repeat(40)], code_sha: OLD, origin_sha: NEW,
+      lifetime_blocked_intervals: [[START + 2 * MINUTE, START + 5 * MINUTE]] },
     { what: "incident", fingerprint: SHORT_FULL, incident_step: "incident.sampled", since_ms: START + 2 * MINUTE, until_ms: START + 6 * MINUTE,
-      fix_task_ids: ["W1-T900"], fix_shas: ["c".repeat(40)], code_sha: OLD, origin_sha: NEW },
-  ], "one row per recurrence, though every later tick reads it again");
+      fix_task_ids: ["W1-T900"], fix_shas: ["c".repeat(40)], code_sha: OLD, origin_sha: NEW,
+      lifetime_blocked_intervals: [[START + 2 * MINUTE, START + 6 * MINUTE]] },
+  ], "one row per recurrence, though every later tick reads it again; each carries the lifetime's union so far");
   assert.deepEqual(blocked.map((row) => row.atMs >= START + 5 * MINUTE), [true, true], "written once the recurrence is in the ledger");
+
+  // A live-edit restore re-reads stale carrying the earlier edit episode's start (withLiveEditLadders' staleSinceMs). The
+  // fix is first read at minute 4, so its recurrence at minute 5 is blocked from minute 4, never from the episode's 1.
+  const restored = await oneLifetime(FIX, [incident(START + 5 * MINUTE, FULL)], {
+    taskEndsIncidents: cli.catalogTaskEndsIncidents(() => PLAN, () => undefined),
+    checkFreshness: (): DaemonFreshness => clock.nowMs < START + 4 * MINUTE ? { stale: false }
+      : { stale: true, oldSha: OLD, newSha: NEW, changes: FIX, staleSinceMs: START + MINUTE } });
+  assert.ok(restored.some((row) => row.step === "daemon.freshness_decision" && row.extra.stale_since_ms === START + MINUTE),
+    "the control: the restore's earlier episode start still dates the restart decision");
+  assert.deepEqual(restored.filter((row) => row.step === STEP).map((row) => [row.extra.since_ms, row.extra.until_ms]),
+    [[START + 4 * MINUTE, START + 5 * MINUTE]], "since_ms is the fix's own first stale reading");
 
   // Unread is named on its own row, once per error, and never read as no recurrence.
   const unreadable = await oneLifetime(FIX, LEDGER, { taskEndsIncidents: cli.catalogTaskEndsIncidents(() => PLAN, () => undefined),
@@ -136,6 +150,14 @@ test("W1-T15462 criterion 2: no blocked row without a declared fix recurring aft
     assert.ok(rows.some((row) => row.step === "daemon.freshness_decision"), `the control: ${label} still decided`);
     assert.deepEqual(rows.filter((row) => row.step.startsWith(STEP)), [], label);
   }
+
+  // An ingest-route incident.event at minute 2 precedes the fix's first stale reading at minute 4, though a live-edit
+  // restore dates the stale episode from minute 1: no row.
+  const restored = await oneLifetime(FIX, [incident(START + 2 * MINUTE, FULL)], { taskEndsIncidents: lookup,
+    checkFreshness: (): DaemonFreshness => clock.nowMs < START + 4 * MINUTE ? { stale: false }
+      : { stale: true, oldSha: OLD, newSha: NEW, changes: FIX, staleSinceMs: START + MINUTE } });
+  assert.ok(restored.some((row) => row.step === "daemon.freshness_decision"), "the control: the restored lifetime decided");
+  assert.deepEqual(restored.filter((row) => row.step.startsWith(STEP)), [], "a recurrence before the fix's own first read");
 
   const fixes = cycle.pendingIncidentFixes(FIX, lookup);
   assert.deepEqual(fixes, [{ sha: "c".repeat(40), taskId: "W1-T900", fingerprints: [FULL, SHORT] }]);
@@ -182,6 +204,27 @@ test("W1-T15462 criterion 3: the restart cycle records the union of the blocked 
   const without = cycle.restartCycleRow(lifetime([]), epoch + 400);
   assert.equal(without?.blocked_on_loaded_code_ms, 0, "no blocked row is 0, never null");
   assert.equal(cycle.blockedOnLoadedCodeMs([{ step: STEP, since_ms: 10, until_ms: 10 }, { step: "other", since_ms: 0, until_ms: 9 }], 0, 20), 0);
+
+  // Rotation keeps only the newest rows of a step. 201 blocked rows, the earliest disjoint from the rest: after a real
+  // rotation the earliest is gone, and the newest row's carried union still covers it.
+  const early: [number, number] = [epoch + 110, epoch + 130];
+  const many = [row(130, STEP, { since_ms: early[0], until_ms: early[1], lifetime_blocked_intervals: [early] }),
+    ...Array.from({ length: 200 }, (_, i) => row(190, STEP, { since_ms: epoch + 250, until_ms: epoch + 251 + i,
+      lifetime_blocked_intervals: [early, [epoch + 250, epoch + 251 + i]] }))];
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}blocked-rotation-`));
+  try {
+    const ledgerPath = join(dir, "ledger.ndjson");
+    const core = lifetime(many).map((line) => JSON.stringify(line)).join("\n") + "\n";
+    // Unretained noise puts the file over a ceiling the retained core fits under, so rotation sheds none of the core.
+    const ceilingBytes = 2 * Buffer.byteLength(core);
+    writeFileSync(ledgerPath, JSON.stringify(row(5, "noise.tick", { pad: "x".repeat(ceilingBytes) })) + "\n" + core);
+    assert.equal(rotateLedger(ledgerPath, { ceilingBytes, smoothingWindowMs: 0, now: () => new Date(epoch + 600) }).rotated, true);
+    const live = cycle.restartCycleLedgerRows(readFileSync(ledgerPath, "utf8").split("\n").filter(Boolean)).rows;
+    assert.equal(live.some((kept) => kept.step === STEP && kept.since_ms === early[0]), false, "the control: rotation dropped the earliest row");
+    assert.equal(cycle.restartCycleRow(live, epoch + 400)?.blocked_on_loaded_code_ms, 20 + 150, "110..130 and 250..400, after rotation");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("W1-T15462 criterion 3: the blocked time is record only and leaves waiting_cost_ms unchanged", () => {

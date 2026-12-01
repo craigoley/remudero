@@ -1,5 +1,5 @@
 import { settledSpansByClass } from "./cost-anomaly.js";
-import { BLOCKED_ON_LOADED_CODE_STEP, blockedOnLoadedCodeRows, pendingIncidentFixes, restartCycleLedgerRows, restartCycleRow } from "./restart-cycle.js";
+import { BLOCKED_ON_LOADED_CODE_STEP, blockedOnLoadedCodeRows, pendingIncidentFixes, restartCycleLedgerRows, restartCycleRow, unionIntervals } from "./restart-cycle.js";
 import { createHash } from "node:crypto";
 import { GH_CHECK_IDENTITY_UNREADABLE } from "./poll-read-retry.js";
 import { computeFlowAllocation, createFlowAllocationReader, readFlowAllocationMode, type FlowAllocationReading } from "./flow-allocation.js";
@@ -5132,6 +5132,10 @@ export async function runDaemon(
   let staleSinceMs: number | undefined;
   // W1-T12230: when this lifetime first read each commit of a stale advance, by sha.
   const changeFirstReadMs = new Map<string, number>();
+  // W1-T15462: when this lifetime itself first read each commit behind origin, by sha. Never the earlier start a
+  // live-edit restore carries (heldSinceMs dates the restart pressure above, not when this commit was first seen), so a
+  // fix's blocked rows run from its own first stale reading.
+  const changeOwnFirstReadMs = new Map<string, number>();
   let lastAdvanceSha: string | undefined;
   let lastAdvanceAtMs: number | undefined;
   let advancesCoalesced = 0;
@@ -6524,6 +6528,7 @@ export async function runDaemon(
     // the stale reading; a commit first read later, from that reading.
     const readAtMs = changeFirstReadMs.size === 0 || heldSinceMs !== undefined ? staleSinceMs : nowMs;
     for (const change of changes ?? []) changeFirstReadMs.set(change.sha, Math.min(changeFirstReadMs.get(change.sha) ?? readAtMs, readAtMs));
+    for (const change of changes ?? []) if (!changeOwnFirstReadMs.has(change.sha)) changeOwnFirstReadMs.set(change.sha, nowMs);
     if (newSha !== lastAdvanceSha) {
       lastAdvanceSha = newSha;
       lastAdvanceAtMs = nowMs;
@@ -6604,6 +6609,9 @@ export async function runDaemon(
   // W1-T15462: each recurrence, while stale, of an incident a pending fix declares it ends; written once per lifetime.
   const blockedRecurrencesWritten = new Set<string>();
   const blockedReadErrorsWritten = new Set<string>();
+  // W1-T15462: the union so far of this lifetime's blocked intervals, carried on each row so the successor's cycle reads
+  // it whole from the newest row though rotation keeps only the newest rows of the step.
+  let lifetimeBlockedIntervals: [number, number][] = [];
   const noteBlockedOnLoadedCode = (freshness: Extract<DaemonFreshness, { stale: true }>,
     read: { lines: readonly string[] } | { error: string } | undefined): void => {
     if (!deps.taskEndsIncidents || read === undefined) return;
@@ -6617,11 +6625,13 @@ export async function runDaemon(
       }
       return;
     }
-    for (const row of blockedOnLoadedCodeRows(read.lines, fixes, (sha) => changeFirstReadMs.get(sha))) {
+    for (const row of blockedOnLoadedCodeRows(read.lines, fixes, (sha) => changeOwnFirstReadMs.get(sha))) {
       const key = `${row.fingerprint}\u0000${row.until_ms}`;
       if (blockedRecurrencesWritten.has(key)) continue;
       blockedRecurrencesWritten.add(key);
-      log(BLOCKED_ON_LOADED_CODE_STEP, { ...row, code_sha: freshness.oldSha, origin_sha: freshness.newSha });
+      lifetimeBlockedIntervals = unionIntervals([...lifetimeBlockedIntervals, [row.since_ms, row.until_ms]]);
+      log(BLOCKED_ON_LOADED_CODE_STEP, { ...row, code_sha: freshness.oldSha, origin_sha: freshness.newSha,
+        lifetime_blocked_intervals: lifetimeBlockedIntervals });
     }
   };
   const decideFreshness = (freshness: Extract<DaemonFreshness, { stale: true }>, lanes: readonly (string | undefined)[] = []): "restart" | "defer" => {

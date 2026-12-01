@@ -112,18 +112,33 @@ export function blockedOnLoadedCodeRows(
   return rows;
 }
 
-/** The time covered by the rows' since..until intervals inside [fromMs, toMs]: a union, since one fix's rows share since_ms. */
-export function blockedOnLoadedCodeMs(rows: readonly Row[], fromMs: number, toMs: number): number {
-  const spans = rows.filter(row => row.step === BLOCKED_ON_LOADED_CODE_STEP && finite(row.since_ms) && finite(row.until_ms))
-    .map(row => [Math.max(fromMs, row.since_ms as number), Math.min(toMs, row.until_ms as number)] as const)
-    .filter(([from, to]) => to > from).sort((a, b) => a[0] - b[0]);
-  let total = 0, reach = -Infinity;
-  for (const [from, to] of spans) {
-    if (to <= reach) continue;
-    total += to - Math.max(from, reach);
-    reach = to;
+/** The union of `spans`, as sorted disjoint [from, to] pairs; an empty or inverted span covers nothing. */
+export function unionIntervals(spans: readonly (readonly [number, number])[]): [number, number][] {
+  const merged: [number, number][] = [];
+  for (const [from, to] of spans.filter(([from, to]) => to > from).toSorted((a, b) => a[0] - b[0])) {
+    const last = merged.at(-1);
+    if (last && from <= last[1]) last[1] = Math.max(last[1], to);
+    else merged.push([from, to]);
   }
-  return total;
+  return merged;
+}
+
+/** A blocked row's own since..until span, and the lifetime's union so far that the daemon carries on it. */
+function blockedSpans(row: Row): (readonly [number, number])[] {
+  const own = finite(row.since_ms) && finite(row.until_ms) ? [[row.since_ms, row.until_ms] as const] : [];
+  const carried = Array.isArray(row.lifetime_blocked_intervals) ? row.lifetime_blocked_intervals.filter((span): span is [number, number] =>
+    Array.isArray(span) && span.length === 2 && finite(span[0]) && finite(span[1])) : [];
+  return [...own, ...carried];
+}
+
+/** The time covered by the rows' since..until intervals inside [fromMs, toMs]: a union, since one fix's rows share
+ *  since_ms. Each row also carries its lifetime's union so far (`lifetime_blocked_intervals`), so the newest kept row
+ *  covers the older ones a rotation dropped: the per-step cap keeps only the newest rows of this step. W1-T15477 is the
+ *  general retention fix for a lifetime's rows; this one does not depend on it. */
+export function blockedOnLoadedCodeMs(rows: readonly Row[], fromMs: number, toMs: number): number {
+  const spans = rows.filter(row => row.step === BLOCKED_ON_LOADED_CODE_STEP).flatMap(blockedSpans)
+    .map(([from, to]) => [Math.max(fromMs, from), Math.min(toMs, to)] as const);
+  return unionIntervals(spans).reduce((total, [from, to]) => total + (to - from), 0);
 }
 
 const time = (row: Row): number => typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
