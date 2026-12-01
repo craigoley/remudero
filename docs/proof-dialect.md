@@ -19,7 +19,7 @@ Every acceptance criterion's `proof:` is EXECUTED by the reviewer against this g
 The grammar both filing lanes (`rmd triage`, `rmd plan`) teach, verbatim:
 
 ACCEPTANCE PROOFS are EXECUTED by the reviewer, and CI's `rmd lint-plan` REFUSES free prose on
-any task you touch — an unparseable proof means your own proposal cannot merge. Two forms only:
+any task you touch — an unparseable proof means your own proposal cannot merge. Common forms:
   proof: "unit test: test/<name>.test.ts"   — runs that whole test file
   proof: "grep: <pattern> in <path>"        — greps <pattern> in ONE real file or directory
 DEFAULT TO THE WHOLE-FILE `unit test:` FORM. You are FILING work, so its test does not exist
@@ -32,6 +32,13 @@ A `grep:` that must MISS after your change reads executed_fail and fails the ver
 satisfies it — restate it positively: grep the text your change ADDS, never what it removes.
 A `grep:` PATTERN must never contain ` in ` — the parser splits on the LAST ` in ` before a
 path-like token, so a pattern carrying those words mis-splits into a different pattern and path.
+Tracked-file checks use `file state: absent in <path>` or `file state: line-count <N> b<base64url UTF-8 line> in <path>`.
+The latter counts exact physical lines in a tracked text file. Use `b` for a blank line and count zero to prove absence.
+A long line can use `h<SHA-256 of the original line bytes>` instead of its literal encoding. `file state: entry <Git mode> <object ID> in <path>` checks both fields of a tracked Git entry.
+Append ` and grep: <pattern> in <same-path>` or ` and byte grep: <base64url bytes> in <same-path>` to require both checks in one criterion.
+`byte grep: <base64url bytes> in <path>` finds a literal byte sequence in the committed file.
+For a path with spaces or other punctuation, use `encoded:<base64url of the original Git path bytes>` as the path token.
+`unit test file: encoded:<base64url UTF-8 path>` runs a literal suite filename that would be ambiguous as plain text.
 
 ## Acceptance header (`ACCEPTANCE_HEADER_RE`)
 
@@ -80,6 +87,17 @@ Refusals:
 - REFUSED (a test-file path and a title joined by `::` — a THIRD form that does not exist) -- `test/cli-verbs-mint-the-app-token.test.ts::every help arm carries the token` is not a supported `unit test:` form — there are exactly two, and this is neither. Use the WHOLE FILE, `unit test: test/cli-verbs-mint-the-app-token.test.ts`, or the exact test TITLE on its own, `unit test: every help arm carries the token`. Written together they are escaped into ONE --test-name-pattern, which no test is named, so the proof matches zero tests and the criterion degrades to the keyword floor without saying so
 - REFUSED (a test-file path under a suite root the dialect does not declare) -- `src/lib/review.test.ts` is a test-file path under a suite root the `unit test:` dialect does not declare. The declared roots are `test/` (node). A path under any other root has no runner to execute it, and falling through to the TITLE arm would escape it into one --test-name-pattern that no test is named, matching zero tests and degrading the criterion to the keyword floor without saying so
 
+## Tracked-file proofs
+
+Use `file state: absent in <path>` to prove a path is absent from the commit.
+Use `file state: line-count <N> b<base64url UTF-8 line> in <path>` to count exact physical lines. Use `b` for a blank line and count zero when the line should be absent.
+For a long or non-UTF-8 line, use `h<SHA-256 of the original line bytes>` in place of the literal encoding.
+Use `file state: entry <Git mode> <object ID> in <path>` to check both fields of a tracked Git entry.
+Append ` and grep: <pattern> in <same-path>` or ` and byte grep: <base64url bytes> in <same-path>` to require both checks. This grep searches the committed blob, including the recorded target path for a symlink.
+Use `byte grep: <base64url bytes> in <path>` to search a committed file for a literal byte sequence.
+For a path with spaces or other punctuation, use `encoded:<base64url of the original Git path bytes>` in a file-state check.
+Use `unit test file: encoded:<base64url UTF-8 path>` to name a test file whose path is ambiguous as plain text.
+
 ## Scenario-narrative bounds (`SCENARIO_NARRATIVE_BOUNDS`)
 
 A `unit test:` body reads as a multi-clause SCENARIO NARRATIVE, not a single test's title, and is refused by `proof-resolvability` (`looksLikeScenarioNarrative`, src/lib/task-linter.ts), when it carries 2+ commas, or carries `"; "` plus 1+ comma(s). No length limit applies: a long single title passes filing, and whether it resolves is judged when the build runs the proof.
@@ -95,10 +113,13 @@ A `unit test:` body reads as a multi-clause SCENARIO NARRATIVE, not a single tes
 
 ## Examples
 
-Two PASS examples, run through the real parser by `test/proof-dialect-doc.test.ts`:
+PASS examples, run through the real parser by `test/proof-dialect-doc.test.ts`:
 
 - PASS `grep: someSymbol( in src/lib/review.ts`
 - PASS `unit test: test/proof-grammar.test.ts`
+- PASS `file state: absent in retired.txt`
+- PASS `file state: line-count 0 b in build.sh`
+- PASS `file state: line-count 1 bcmVhZHk in config.txt and grep: ready in config.txt`
 
 Every `grep:` refusal above, restated as one example proof per row:
 
