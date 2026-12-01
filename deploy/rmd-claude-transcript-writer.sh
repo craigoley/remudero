@@ -4,8 +4,12 @@ set -eu
 # Run a transcript writer with the shared half of the archive exclusion. The
 # lock is provisioned once in the config directory and shared through its binds.
 # Keep the supervisor alive so a child closing inherited descriptors cannot drop it.
+# Never repoint CLAUDE_CONFIG_DIR: Claude Code 2.1.330 keeps .claude.json in
+# $CLAUDE_CONFIG_DIR when it is set and in $HOME otherwise, so exporting the
+# shared store would move the private HOME's .claude.json into it. The lock must
+# instead name the same physical store the writer resolves for its transcripts.
 if [ -n "${RMD_CLAUDE_TRANSCRIPT_EXECUTABLE:-}" ]; then
-  config="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+  config="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}"
   set -- "$RMD_CLAUDE_TRANSCRIPT_EXECUTABLE" "$@"
 elif [ "$#" -ge 2 ]; then
   config="$1"
@@ -17,6 +21,7 @@ if [[ "$config" != /* ]]; then
   echo 'Usage: rmd-claude-transcript-writer.sh /absolute/claude-config-dir command [arg ...]' >&2
   exit 64
 fi
+store="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}"
 lock="$config/.rmd-transcript-writers.lock"
 pin="$config/.rmd-transcript-writers.lock-id"
 stable_file() {
@@ -29,18 +34,20 @@ if ! stable_file "$pin" || ! exec 7<"$pin" || ! IFS=' ' read -r config_id lock_i
    ! [[ "$config_id" =~ ^[0-9]+:[0-9]+$ && "$lock_id" =~ ^[0-9]+:[0-9]+$ ]] ||
    [ -n "$extra" ] || IFS= read -r extra <&7 || [ -n "$extra" ] ||
    [ "$(stat -Lc '%d:%i' -- "$config" 2>/dev/null)" != "$config_id" ] ||
+   [ "$(stat -Lc '%d:%i' -- "$store" 2>/dev/null)" != "$config_id" ] ||
    ! stable_file "$lock" || ! exec 8<"$lock" ||
    [ "$(stat -Lc '%d:%i' -- /dev/fd/8 2>/dev/null)" != "$lock_id" ] || ! flock -s 8 ||
    ! stable_file "$pin" || [ ! "$pin" -ef /dev/fd/7 ] ||
    ! stable_file "$lock" || [ ! "$lock" -ef /dev/fd/8 ] ||
-   [ "$(stat -Lc '%d:%i' -- "$config" 2>/dev/null)" != "$config_id" ]; then
+   [ "$(stat -Lc '%d:%i' -- "$config" 2>/dev/null)" != "$config_id" ] ||
+   [ "$(stat -Lc '%d:%i' -- "$store" 2>/dev/null)" != "$config_id" ]; then
   echo 'Claude transcript writer refused: cannot hold the shared store lock' >&2
   exit 75
 fi
 exec 7<&-
 # waitpid retains the distinction between a signaled child and an explicit exit
 # of 128 plus that signal. The supervisor inherits the shared lock and SDK group.
-CLAUDE_CONFIG_DIR="$config" exec perl -e '
+exec perl -e '
 use Errno qw(EINTR);
 use POSIX qw(:sys_wait_h SIGINT SIGTERM SIG_UNBLOCK);
 
