@@ -63,8 +63,10 @@ test("W1-T15427 criterion 1: a SIGTERM drains the in-flight review on a bound de
   assert.equal(result.stopReason, "stopped");
   assert.match(result.stopDetail ?? "", /SIGTERM received; drained/);
   assert.equal(withdrawn, 1, "the loop's end withdraws the drain, so a later signal exits at once");
-  const cycle = stoppedCycleRow([...prior, ...rows, { ts: iso(Date.now() + 1000), step: "daemon.boot", run_id: "DAEMON-new" }],
-    Date.now() + 1000);
+  // One reading for the successor's boot: two clock reads can straddle a millisecond and miss the boot row.
+  const successorAtMs = Date.now() + 1000;
+  const cycle = stoppedCycleRow([...prior, ...rows, { ts: iso(successorAtMs), step: "daemon.boot", run_id: "DAEMON-new" }],
+    successorAtMs);
   assert.equal(cycle?.kind, "signal");
   assert.equal(cycle?.signal, "SIGTERM");
   assert.equal(cycle?.drain, "completed");
