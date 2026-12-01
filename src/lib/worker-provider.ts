@@ -1152,6 +1152,8 @@ export const OPENWEIGHT_CONTEXT_WINDOWS: Readonly<Record<string, OpenWeightConte
   "DeepSeek-V4-Flash": { totalTokens: 1_000_000, readAt: "2026-10-27" },
   // Microsoft Learn: Kimi-K2.6 context window, read 2026-10-27.
   "Kimi-K2.6": { totalTokens: 262_144, readAt: "2026-10-27" },
+  // Foundry catalog: Kimi-K3.1-Pro (Direct from Azure, version 2026-11-04) context window 1,048,576, read 2026-12-01.
+  "Kimi-K3.1-Pro": { totalTokens: 1_048_576, readAt: "2026-12-01" },
   "claude-haiku-5-5": { totalTokens: 1_000_000, readAt: "2026-10-07" },
   "gpt-oss-120b": { totalTokens: 131_072, readAt: "2026-09-15" },
   "gpt-5-nano": { totalTokens: 272_000, readAt: "2026-09-15" },
@@ -4483,6 +4485,13 @@ export const OPENWEIGHT_PRICES: Readonly<Record<string, OpenWeightPrice>> = {
     inputUsdPerMillion: 0.95, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 0.16,
     reservationInputUsdPerMillion: 0.95, readAt: "2026-10-27",
   },
+  // Azure Retail Prices API: Azure Kimi / Kimi 3.1 Pro Inp Glbl, Kimi 3.1 Pro Outp Glbl, Kimi 3.1 Cached Inp Glbl
+  // 1M Tokens, effective 2026-11-01, read 2026-12-01 (the Direct-from-Azure family that bills K2.6, not the
+  // Fireworks or Baseten listings). Reserve the full input rate, as for every open-weight arm.
+  "Kimi-K3.1-Pro": {
+    inputUsdPerMillion: 2.3, outputUsdPerMillion: 11.5, cachedInputUsdPerMillion: 0.23,
+    reservationInputUsdPerMillion: 2.3, readAt: "2026-12-01",
+  },
   "claude-haiku-5-5": FOUNDRY_HAIKU_PRICE,
   // Azure serverless published rate. These are the two numbers this adapter has always used;
   // they are unchanged, and are now this deployment's ROW rather than the provider's default.
@@ -4617,6 +4626,8 @@ export const OPENWEIGHT_RESPONSE_FORMATS: Readonly<Record<string, readonly strin
 export const OPENWEIGHT_REASONING_EFFORTS: Readonly<Record<string, readonly string[]>> = {
   "DeepSeek-V4-Flash": ["low", "medium", "high"],
   "Kimi-K2.6": [],
+  // Measured 2026-12-01: the Responses route refuses every reasoning.effort, as for K2.6.
+  "Kimi-K3.1-Pro": [],
 };
 
 /** Raised INSTEAD of sending a structured-output request a deployment cannot honour. Thrown before
@@ -4656,6 +4667,8 @@ export const OPENWEIGHT_TEMPERATURE: Readonly<Record<string, number | null>> = {
   // All three accepted temperature: 0 on the adapter's route, measured 2026-10-27.
   "DeepSeek-V4-Flash": 0,
   "Kimi-K2.6": 0,
+  // Kimi-K3.1-Pro accepted temperature 0 with a correct tool call, measured 2026-12-01.
+  "Kimi-K3.1-Pro": 0,
   "claude-haiku-5-5": null,
   "gpt-oss-120b": 0,
   "gpt-5-nano": null,
