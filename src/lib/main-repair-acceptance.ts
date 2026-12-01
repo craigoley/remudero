@@ -118,7 +118,8 @@ export function* diffAnchorCandidates(
     if (!/\.[^/]+$/.test(path) || /\s/.test(path) || path.includes("..")) continue;
     if (addedLineIsComment(path, line, lineNumber, textAt(path))) continue;
     const pattern = byteLine === undefined ? escapeGrepLiteral(line) : byteGrepPattern(byteLine);
-    const proof = `grep: ${pattern} in ${path}`;
+    const dialect = byteLine === undefined ? "grep" : "byte grep";
+    const proof = `${dialect}: ${pattern} in ${path}`;
     if (parseWhitelistedProof(proof) === null || breMetacharsIn(pattern).blocking.length > 0) continue;
     if (wrappedGrepPattern(proof) !== undefined) continue;
     // The proof must survive the block it is written into, verbatim.

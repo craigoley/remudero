@@ -20,7 +20,8 @@ export type FileStateCheck = FileStatePath & (
 
 export const FILE_STATE_DIALECT = /^file state:\s*(.*)$/i;
 const LINE_COUNT = /^line-count (0|[1-9]\d*) (b[A-Za-z0-9_-]{0,5462}|h[a-f0-9]{64})$/;
-const BYTE_GREP = /^bytes-base64url:([A-Za-z0-9_-]{2,5462})$/;
+export const BYTE_GREP_DIALECT = /^byte grep:\s*(.*)$/i;
+const BYTE_GREP = /^[A-Za-z0-9_-]{2,5462}$/;
 const ENTRY = /^entry (100644|100755|120000|160000) ([a-f0-9]{40}|[a-f0-9]{64})$/;
 const PLAIN_PATH = /^[\w.@+/-]+$/;
 const ENCODED_PATH = /^encoded:([A-Za-z0-9_-]+)$/;
@@ -66,16 +67,15 @@ export function parseFileStateCheck(pattern: string, target: FileStatePath): Fil
 
 /** The encoded grep argument is one literal byte pattern, never a user-supplied regex or argv. */
 export function parseByteGrep(pattern: string, target: FileStatePath): FileStateCheck | undefined {
-  const match = BYTE_GREP.exec(pattern);
-  if (!match || target.rawPath !== undefined || !parseFileStateCheck("absent", target)) return;
-  const bytes = Buffer.from(match[1], "base64url");
+  if (!BYTE_GREP.test(pattern) || target.rawPath !== undefined || !parseFileStateCheck("absent", target)) return;
+  const bytes = Buffer.from(pattern, "base64url");
   const literal = bytes.toString("latin1");
-  if (/[\0\n]/.test(literal) || bytes.toString("base64url") !== match[1]) return;
+  if (/[\0\n]/.test(literal) || bytes.toString("base64url") !== pattern) return;
   return { kind: "byte-grep", ...target, literal };
 }
 
 export function byteGrepPattern(literal: string): string {
-  return `bytes-base64url:${Buffer.from(literal.slice(0, 4096), "latin1").toString("base64url")}`;
+  return Buffer.from(literal.slice(0, 4096), "latin1").toString("base64url");
 }
 
 export function fileStateProofText(check: FileStateCheck): string | undefined {
@@ -83,7 +83,7 @@ export function fileStateProofText(check: FileStateCheck): string | undefined {
   switch (check.kind) {
     case "byte-grep": {
       const pattern = byteGrepPattern(check.literal);
-      if (parseByteGrep(pattern, check)) return `grep: ${pattern} in ${check.path}`;
+      if (parseByteGrep(pattern, check)) return `byte grep: ${pattern} in ${check.path}`;
       return undefined;
     }
     case "absent": pattern = "absent"; break;

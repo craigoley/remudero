@@ -493,7 +493,7 @@ test("W1-T15040 criterion 2: a restored non-UTF-8 line retains a byte grep", asy
       try {
         assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
         const [criterion] = parseAcceptanceBlock(git.prs[0]!.body!);
-        const grep = `grep: bytes-base64url:${Buffer.from("recorded café", "latin1").toString("base64url")} in census.txt`;
+        const grep = `byte grep: ${Buffer.from("recorded café", "latin1").toString("base64url")} in census.txt`;
         if (state === undefined) assert.equal(criterion?.proof, grep);
         else {
           const [fileState, requiredGrep] = criterion!.proof.split(" and ");
@@ -506,6 +506,19 @@ test("W1-T15040 criterion 2: a restored non-UTF-8 line retains a byte grep", asy
         git.cleanup();
       }
     });
+  }
+});
+
+test("W1-T15040 criterion 2: byte encoding syntax remains literal when it appears in ordinary source", async () => {
+  const marker = "bytes-base64url:YWJj";
+  const git = gitFixture({ marker });
+  try {
+    assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+    const [criterion] = parseAcceptanceBlock(git.prs[0]!.body!);
+    assert.equal(criterion?.proof, `grep: ${marker} in census.txt`);
+    assert.equal(parseWhitelistedProof(criterion!.proof)?.fileState, undefined);
+  } finally {
+    git.cleanup();
   }
 });
 
@@ -850,7 +863,7 @@ function revertRequest(offendingSha: string): MainRepairRevertRequest {
 }
 
 /** A real origin + clone: a green commit, the offending merge, and (for a conflict) a later edit. */
-function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file" | "line" | "blank-line" | "long-line" | "large-file-line"; duplicate?: boolean; byteLine?: boolean; paddingBytes?: number; path?: string; modeOnly?: boolean } = {}) {
+function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file" | "line" | "blank-line" | "long-line" | "large-file-line"; duplicate?: boolean; marker?: string; byteLine?: boolean; paddingBytes?: number; path?: string; modeOnly?: boolean } = {}) {
   const root = tmpRoot();
   const originFixture = gitRepo({ bare: true, kind: "t6403-origin" });
   const origin = originFixture.dir;
@@ -868,7 +881,7 @@ function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file"
   mkdirSync(join(root, "repos"), { recursive: true });
   renameSync(checkout.dir, repoDir);
   run(repoDir, "remote", "add", "origin", origin);
-  const marker = opts.byteLine ? "recorded café\n" : "recorded 33/53\n";
+  const marker = `${opts.marker ?? (opts.byteLine ? "recorded café" : "recorded 33/53")}\n`;
   const encoding = opts.byteLine ? "latin1" : "utf8";
   const padding = ("unrelated line of padding ".repeat(40) + "\n").repeat(Math.ceil((opts.paddingBytes ?? 0) / 1024));
   const clean = opts.addition === "large-file-line" ? marker.repeat(640_000) : padding + marker.repeat(opts.duplicate ? 2 : 1);

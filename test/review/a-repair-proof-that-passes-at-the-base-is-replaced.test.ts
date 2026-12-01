@@ -123,6 +123,8 @@ test("byte grep distinguishes the original Git bytes from decoded replacement ch
   const grep = fileStateProofText({ kind: "byte-grep", path, literal: literal.toString("latin1") })!;
   const parsed = parseWhitelistedProof(grep)!;
   assert.equal(parsed.fileState?.kind, "byte-grep");
+  assert.equal(parseWhitelistedProof("byte grep: syntax-only"), null);
+  assert.equal(parseWhitelistedProof("byte grep: YR in text.txt"), null);
   assert.equal(executeFileStateCheckCli(parsed.fileState!, repo.dir), "fail");
   assert.equal(await execWhitelistedProofAsync(parsed, repo.dir), "fail");
   writeFileSync(join(repo.dir, path), miss);

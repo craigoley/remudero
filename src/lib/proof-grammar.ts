@@ -13,8 +13,8 @@ const GREP_PROOF_DIALECT_RULES: readonly string[] = [
   "  Tracked-file checks use `file state: absent in <path>` or `file state: line-count <N> b<base64url UTF-8 line> in <path>`.",
   "  The latter counts exact physical lines in a tracked text file. Use `b` for a blank line and count zero to prove absence.",
   "  A long line can use `h<SHA-256 of the original line bytes>` instead of its literal encoding. `file state: entry <Git mode> <object ID> in <path>` checks both fields of a tracked Git entry.",
-  "  Append ` and grep: <pattern> in <same-path>` to a tracked-file check to require both checks in one criterion.",
-  "  `grep: bytes-base64url:<pattern bytes> in <path>` finds a literal byte sequence in the committed file.",
+  "  Append ` and grep: <pattern> in <same-path>` or ` and byte grep: <base64url bytes> in <same-path>` to require both checks in one criterion.",
+  "  `byte grep: <base64url bytes> in <path>` finds a literal byte sequence in the committed file.",
   "  For a path with spaces or other punctuation, use `encoded:<base64url of the original Git path bytes>` as the path token.",
   "  `unit test: file encoded:<base64url UTF-8 path>` runs a literal suite filename that would be ambiguous as plain text.",
 ];

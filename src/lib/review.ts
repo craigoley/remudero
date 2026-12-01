@@ -26,7 +26,7 @@ import { defaultIsPidAlive } from "./drain-lock.js";
 import { sameHost } from "./host-identity.js";
 import { isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { observeProofFileInside, type ProofFileObservation } from "./proof-file-read.js";
-import { decodeFileStatePath, executeFileStateCheckAsync, FILE_STATE_DIALECT, parseByteGrep, parseFileStateCheck, type FileStateCheck } from "./file-state-proof.js";
+import { BYTE_GREP_DIALECT, decodeFileStatePath, executeFileStateCheckAsync, FILE_STATE_DIALECT, parseByteGrep, parseFileStateCheck, type FileStateCheck } from "./file-state-proof.js";
 import { appendLedger } from "./ledger.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { combinedStatusRestArgs, prStateFromRest, singlePrRestArgs, type GhApiFetcher, type RestPullRow } from "./open-prs-rest.js";
@@ -1360,7 +1360,7 @@ function stripCodeSpan(s: string): string {
 
 /** Does this text already lead with a dialect label? Used to keep the bare form on its fast path. */
 function matchesDialectPrefix(s: string): boolean {
-  return DIALECT_TEST_RE.test(s) || DIALECT_GREP_RE.test(s) || FILE_STATE_DIALECT.test(s) || DIALECT_DEMO_RE.test(s);
+  return DIALECT_TEST_RE.test(s) || DIALECT_GREP_RE.test(s) || BYTE_GREP_DIALECT.test(s) || FILE_STATE_DIALECT.test(s) || DIALECT_DEMO_RE.test(s);
 }
 /** The project's own `test` script glob (package.json) — reused verbatim so a
  * name-filtered run scopes to exactly the suite `npm test` would run. */
@@ -1554,8 +1554,7 @@ function parseDialectGrep(body: string): WhitelistedProof | null {
   // INDEPENDENT OF THE HOST'S GREP and can only widen. TRAP: without `-a` a NUL byte makes BSD grep exit 0 with
   // "Binary file … matches" where ugrep exits 1, which `grep: export function callSiteViolations in
   // src/lib/task-linter.ts` (#1071) hit — that file being one of the two source files carrying a NUL byte.
-  const raw = parseByteGrep(pattern, { path });
-  return { kind: "grep", command: "grep", args: ["-arn", "--", pattern, path], label: `${pattern} in ${path}`, ...(raw ? { fileState: raw } : {}) };
+  return { kind: "grep", command: "grep", args: ["-arn", "--", pattern, path], label: `${pattern} in ${path}` };
 }
 
 /** The TARGET PATH of a HOUSE-dialect `grep:` proof, or `undefined` for any other shape (W1-T2737). {@link
@@ -2097,10 +2096,18 @@ export function parseWhitelistedProof(proof: string, target?: SuiteRegistryTarge
   if (dialectTest) return parseTestTarget(dialectTest[1], target);
   const dialectGrep = dialectSource.match(DIALECT_GREP_RE);
   if (dialectGrep) return parseDialectGrep(dialectGrep[1]);
+  const byteGrep = dialectSource.match(BYTE_GREP_DIALECT);
+  if (byteGrep) {
+    const match = /^(\S+)\s+in\s+(\S+)$/.exec(byteGrep[1]);
+    if (!match) return null;
+    const fileState = parseByteGrep(match[1], { path: match[2] });
+    if (!fileState) return null;
+    return { kind: "grep", command: "file state", args: [match[1], match[2]], label: byteGrep[1], fileState };
+  }
   const dialectFileState = dialectSource.match(FILE_STATE_DIALECT);
   if (dialectFileState) {
     const body = dialectFileState[1];
-    const match = /^(.*?)\s+in\s+(\S+)(?: and grep: (.+))?$/.exec(body);
+    const match = /^(.*?)\s+in\s+(\S+)(?: and ((?:byte )?grep: .+))?$/.exec(body);
     if (!match) return null;
     const path = decodeFileStatePath(match[2]);
     if (path === undefined) return null;
@@ -2108,8 +2115,10 @@ export function parseWhitelistedProof(proof: string, target?: SuiteRegistryTarge
     if (!check) return null;
     const proof: WhitelistedProof = { kind: "file-state", command: "file state", args: [body, check.path], label: body, fileState: check };
     if (match[3] === undefined) return proof;
-    const requiredGrep = parseDialectGrep(match[3]);
-    if (check.kind === "absent" || check.rawPath !== undefined || !requiredGrep || dialectGrepTargetPath(requiredGrep) !== check.path) return null;
+    const requiredGrep = parseWhitelistedProof(match[3], target);
+    if (check.kind === "absent" || check.rawPath !== undefined || !requiredGrep) return null;
+    const grepPath = requiredGrep.fileState?.path ?? dialectGrepTargetPath(requiredGrep);
+    if (grepPath !== check.path) return null;
     return { ...proof, kind: "grep", requiredGrep };
   }
   // `demonstration:` is never executable by construction (W1-T277) — it names an operator action, not an artifact this
