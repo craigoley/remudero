@@ -27062,8 +27062,8 @@ async function runSweepPinned(
       const delivered = fresh.reviewDelivered.has(reviewKey) && !incompletePromiseHarvestFromLedger(pr, freshLines);
       // W1-T12994: the walk's own rule, read again under the claim on the fresh ledger.
       const deliveredRule = deliveredKeyReviewDecision(pr, delivered, freshLines, reviewKey);
-      const pendingClaimDedup = pendingReviewClaimDedups(pr, freshLines) ||
-        (pr.reviewState === "pending" && fresh.reviewPendingProofHolds.has(reviewKey));
+      const pendingClaimDedup = !delivered && (pendingReviewClaimDedups(pr, freshLines) ||
+        (pr.reviewState === "pending" && fresh.reviewPendingProofHolds.has(reviewKey)));
       const durableRefusal = fresh.reviewRefused.has(reviewKey);
       const retryBackoff =
         retryableReviewThrowBackoffReason(fresh.reviewRetryableThrows, reviewKey, policy, now, fresh.reviewRetryableThrowCounts) ??
@@ -29305,9 +29305,11 @@ async function runSweepPinned(
         // reaching this check already proves the PR is open again.
         const reviewKey = reviewOutcomeKeyForPr(pr);
         // W1-T12994: the rule the claim reads again at action time, so the two cannot decide differently for one ledger.
-        const reviewDelivered = deliveredKeyReviewDecision(pr, prior.reviewDelivered.has(reviewKey), ledgerLines, reviewKey).dedups;
-        const pendingClaimDedup = pendingReviewClaimDedups(pr, ledgerLines) ||
-          (pr.reviewState === "pending" && prior.reviewPendingProofHolds.has(reviewKey));
+        const delivered = prior.reviewDelivered.has(reviewKey);
+        const reviewDelivered = deliveredKeyReviewDecision(pr, delivered, ledgerLines, reviewKey).dedups;
+        // A pending post can only dedup an undelivered input. Delivered verdicts follow the restore rule above.
+        const pendingClaimDedup = !delivered && (pendingReviewClaimDedups(pr, ledgerLines) ||
+          (pr.reviewState === "pending" && prior.reviewPendingProofHolds.has(reviewKey)));
         const reviewDurablyRefused = prior.reviewRefused.has(reviewKey);
         const retryBackoff =
           retryableReviewThrowBackoffReason(prior.reviewRetryableThrows, reviewKey, policy, now, prior.reviewRetryableThrowCounts) ??
