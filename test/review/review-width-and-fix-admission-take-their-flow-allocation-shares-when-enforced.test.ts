@@ -815,12 +815,20 @@ const hostedLaunchCases = {
   "busy lock before a light review plan": undefined,
   "busy lock before a full fix plan": undefined,
   "busy lock before a light fix plan": undefined,
+  "unopenable lock before a full review plan": undefined,
+  "unopenable lock before a light fix plan": undefined,
+  "readonly store before a light review plan": undefined,
+  "readonly store before a full fix plan": undefined,
+  "readonly store recovers with a fresh review plan": /review slot unavailable/,
 } as const;
 
 for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
   const lane = scenario.includes("fix") ? "fix" : "review";
   const noSlot = scenario.startsWith("zero-slot");
   const busy = scenario.startsWith("busy");
+  const readonlyStore = scenario.startsWith("readonly");
+  const storeRecovers = scenario.includes("recovers");
+  const unopenable = readonlyStore || scenario.startsWith("unopenable");
   const expiresWhileWaiting = scenario.startsWith("expired");
   const ordinaryUsers = expiresWhileWaiting && standDown !== undefined ? 2 : 0;
   test(`a hosted ${lane} waiting for memory rechecks flow at launch with ${scenario}`, { timeout: 15_000 }, async t => {
@@ -915,9 +923,25 @@ for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
       unmetCriteria: [{ claim: "A criterion", proof: "unit test: x", met: false, reason: "failed", proof_exec: "not_executable" }] };
     const board = [...Array.from({ length: ordinaryUsers }, (_, index) => pr(index + 1)), candidate];
     const surface = scenario.includes("light") ? "light" : "full";
+    const lock = join(dir, ".admission-lock.sqlite");
+    if (unopenable) writeFileSync(lock, "fixture corrupt database");
+    const originalMkdir = fs.mkdirSync;
+    const restoreMkdir = () => {
+      fs.mkdirSync = originalMkdir;
+      syncBuiltinESMExports();
+    };
+    if (readonlyStore) {
+      const markerDirectory = join(dir, lane === "review" ? ".sweep-flow-reviews" : ".sweep-flow-fixes");
+      fs.mkdirSync = ((path: Parameters<typeof mkdirSync>[0], ...args: unknown[]) => {
+        if (path === markerDirectory) throw Object.assign(new Error("fixture read-only marker directory"), { code: "EROFS" });
+        return Reflect.apply(originalMkdir, fs, [path, ...args]);
+      }) as typeof mkdirSync;
+      syncBuiltinESMExports();
+      t.after(restoreMkdir);
+    }
     let holder: DatabaseSync | undefined;
     if (busy) {
-      holder = new DatabaseSync(join(dir, ".admission-lock.sqlite"));
+      holder = new DatabaseSync(lock);
       holder.exec("BEGIN IMMEDIATE");
     }
     const pending = sweep(at, "core", surface, board, { postReview, hostedFix: lane === "fix",
@@ -932,11 +956,15 @@ for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
       if (surface === "light") await waiting;
       else await Promise.race([waiting, pending.then(() => assert.fail(`the ${lane} did not reach memory admission: ${JSON.stringify({ rows, disposed: dispositions() })}`))]);
       const claims = sweepModule.readPendingSweepFlowClaims(location);
-      assert.deepEqual(claims.filter(claim => !claim.committed).map(claim => claim.lane), [lane],
-        "the waiting worker is visible before any reservation exists");
+      assert.deepEqual(claims.filter(claim => !claim.committed).map(claim => claim.lane), readonlyStore ? [] : [lane],
+        "a writable store records the waiting worker before any reservation exists");
       assert.equal(oldReviews, ordinaryUsers);
       if (expiresWhileWaiting) clock = at + 2 * MINUTE + 1;
-      else if (!busy && scenario !== "no fresh plan") {
+      else if (storeRecovers || (!busy && !unopenable && scenario !== "no fresh plan")) {
+        if (storeRecovers) {
+          restoreMkdir();
+          unlinkSync(lock);
+        }
         if (noSlot) {
           writeFileSync(join(dir, ".ledger-id"), "flow-fixture\n");
           for (let i = 0; i < hostWorkerBudget; i++) {

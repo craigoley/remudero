@@ -5852,19 +5852,22 @@ export async function runDaemon(
     // The selection read may publish a fresh plan. Under the lock, a no-plan admission still publishes its pending slot.
     observeFlow(readFlowAllocation);
     try {
-      const publish = (onlyBeforePlan = false) => {
+      const publish = (storageFault?: unknown) => {
         const current = observeFlow(readFlowAllocation, true);
-        if (onlyBeforePlan && current.allocation.instances.length > 0) return { reason: "admission-lock-held" };
+        if (storageFault !== undefined && current.allocation.instances.length > 0) throw storageFault;
         if (enforceBuildShare(1, buildsInFlight, current).budget === 0) return { reason: "flow allocation" };
-        const slot = publishPendingSweepFlowWorker(flowLocation, flowInstance, "build", reservationPublished => {
-          const latest = observeFlow(readFlowAllocation, true);
-          if (latest.allocation.instances.length === 0) return undefined;
-          return reservationPublished === false || enforceBuildShare(1, 0, latest, 1).budget === 0
-            ? "flow allocation build share exhausted — build remains queued" : undefined;
+        const slot = publishPendingSweepFlowWorker(flowLocation, flowInstance, "build", {
+          hasPlan: () => observeFlow(readFlowAllocation, true).allocation.instances.length > 0,
+          beforeLaunch: reservationPublished => {
+            const latest = observeFlow(readFlowAllocation, true);
+            if (latest.allocation.instances.length === 0) return undefined;
+            return reservationPublished === false || enforceBuildShare(1, 0, latest, 1).budget === 0
+              ? "flow allocation build share exhausted — build remains queued" : undefined;
+          },
         });
         return slot === undefined ? { reason: "flow allocation" } : { slot };
       };
-      return withSweepFlowAdmissionLock(publish, flowLocation, () => publish(true));
+      return withSweepFlowAdmissionLock(publish, flowLocation, publish);
     } catch (error) {
       return { reason: reportingFaultDetail(error) };
     }

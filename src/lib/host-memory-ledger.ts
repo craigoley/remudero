@@ -547,7 +547,7 @@ function mergeAndPersist(ctx: Context, entry: MemoryReservationEntry, deps: Host
 export type FlowWorkerLaunchCheck = (reservationPublished?: boolean) => string | undefined | Promise<string | undefined>;
 
 interface FlowWorkerClaimContext {
-  id: string;
+  id?: string;
   instance: string;
   dir: string;
   workerClass: WorkerClass;
@@ -600,7 +600,7 @@ export function openMemoryReservation(input: OpenReservationInput, deps: HostMem
       tree: [],
     };
     const claim = flowWorkerClaim.getStore();
-    if (claim?.workerClass === input.workerClass && claim.instance === ctx.instance.name && claim.dir === ctx.dir) {
+    if (claim?.id !== undefined && claim.workerClass === input.workerClass && claim.instance === ctx.instance.name && claim.dir === ctx.dir) {
       entry.flowClaimId = claim.id;
     }
     rememberOwn(ctx, entry);

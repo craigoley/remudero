@@ -16901,7 +16901,7 @@ export function claimFixAdmissionForPr(
     adopted = writeAtomic(path, JSON.stringify(owner), { beforeRename: () => sameFixClaim(readFixAdmissionHolder(path), inherited!) });
     if (!adopted) return { admitted: false, reason: "a fix round already holds admission for this pull request" };
   } else {
-    const publish = (onlyBeforePlan = false): string | undefined => {
+    const publish = (storageFault?: unknown): string | undefined => {
       const duplicate = "a fix round already holds admission for this pull request";
       const stale = reclaimStaleLock(path, {
         parseHolder: (raw) => parseInflightLockInfo(raw) as FixAdmissionHolder | null,
@@ -16909,7 +16909,7 @@ export function claimFixAdmissionForPr(
       });
       if (stale.outcome === "live") return duplicate;
       const capacity = flow?.readCapacity?.();
-      if (onlyBeforePlan && (flow?.readCapacity === undefined || capacity !== undefined)) return "flow allocation admission-lock-held";
+      if (storageFault !== undefined && (flow?.readCapacity === undefined || capacity !== undefined)) throw storageFault;
       const limit = flow?.readCapacity === undefined ? flow?.limit
         : capacity === undefined ? undefined : Math.min(flow.limit ?? Infinity, capacity.fix);
       if (limit !== undefined) {
@@ -16926,7 +16926,9 @@ export function claimFixAdmissionForPr(
       if (!publishFixRoundFile(path, JSON.stringify(owner))) return duplicate;
       if (flow?.instance === undefined) return undefined;
       try {
-        flowSlot = publishPendingSweepFlowWorker(flow.location, flow.instance, "fix");
+        flowSlot = publishPendingSweepFlowWorker(flow.location, flow.instance, "fix", {
+          hasPlan: () => flow.readCapacity === undefined || flow.readCapacity() !== undefined,
+        });
         if (flowSlot !== undefined) return undefined;
         return "flow allocation fix slot publication lost";
       } finally {
@@ -16935,7 +16937,7 @@ export function claimFixAdmissionForPr(
     };
     // A per-PR lock stays published through hand-off. Check the instance's existing locks and publish
     // this PR's lock in one host transaction so distinct sweeps cannot claim the same remaining slot.
-    const refusal = flow === undefined ? publish() : withSweepFlowAdmissionLock(publish, flow.location, () => publish(true));
+    const refusal = flow === undefined ? publish() : withSweepFlowAdmissionLock(publish, flow.location, publish);
     if (refusal !== undefined) return { admitted: false, reason: refusal };
   }
   const release = () => {
@@ -24103,14 +24105,18 @@ type PendingSweepFlowLane = keyof typeof SWEEP_FLOW_WORKER_CLAIMS;
 type PendingSweepFlowWorkers = ReadonlyMap<string, Record<PendingSweepFlowLane, number>>;
 
 export function withSweepFlowAdmissionLock<T>(action: () => T, location: ReturnType<typeof defaultMemoryLedgerLocation>,
-  whenBusy?: () => T): T {
-  mkdirSync(location.dir, { recursive: true });
+  onUnavailable?: (error: unknown) => T): T {
+  let entered = false;
   try {
-    return withMemoryAdmissionLock(action, location);
+    mkdirSync(location.dir, { recursive: true });
+    return withMemoryAdmissionLock(() => {
+      entered = true;
+      return action();
+    }, location);
   } catch (error) {
-    if (whenBusy === undefined || (error as NodeJS.ErrnoException).code !== MEMORY_ADMISSION_LOCK_BUSY) throw error;
-    // With no plan, the caller can publish an ordinary pending claim and take the lock at launch.
-    return whenBusy();
+    if (entered || onUnavailable === undefined) throw error;
+    // Only the caller can tell whether a fresh plan still governs this start.
+    return onUnavailable(error);
   }
 }
 
@@ -24122,17 +24128,34 @@ export interface SweepFlowWorkerClaim {
 }
 
 export function publishPendingSweepFlowWorker(location: ReturnType<typeof defaultMemoryLedgerLocation>,
-  instance: string, lane: PendingSweepFlowLane,
-  beforeLaunch?: (reservationPublished?: boolean) => string | undefined): SweepFlowWorkerClaim | undefined {
+  instance: string, lane: PendingSweepFlowLane, options: {
+    hasPlan?: () => boolean;
+    beforeLaunch?: (reservationPublished?: boolean) => string | undefined;
+  } = {}): SweepFlowWorkerClaim | undefined {
   const dir = join(location.dir, SWEEP_FLOW_WORKER_CLAIMS[lane]);
-  mkdirSync(dir, { recursive: true });
   const owner = { instance, run_id: randomUUID(), pid: process.pid, host: hostname(), startedAt: systemClock.iso() };
   const path = inflightLockPath(dir, owner.run_id);
-  if (!publishFixRoundFile(path, JSON.stringify(owner))) return undefined;
+  let id: string | undefined;
+  try {
+    mkdirSync(dir, { recursive: true });
+    if (!publishFixRoundFile(path, JSON.stringify(owner))) return undefined;
+    id = owner.run_id;
+  } catch (error) {
+    if (options.hasPlan?.() !== false) throw error;
+    // Ordinary work remains eligible when the host store cannot write a marker.
+  }
   let released = false;
   let committed = false;
   const start: SweepFlowWorkerClaim["start"] = async (check, onCommit) => {
     const deadline = performance.now() + 5_000;
+    const ordinaryStart = (): string | undefined => {
+      const hold = check();
+      if (hold !== undefined) return hold;
+      if (options.hasPlan?.() !== false) return `flow allocation ${lane} slot unavailable — worker remains queued`;
+      onCommit?.();
+      return undefined;
+    };
+    if (id === undefined) return ordinaryStart();
     for (;;) {
       if (committed) return undefined;
       try {
@@ -24148,6 +24171,7 @@ export function publishPendingSweepFlowWorker(location: ReturnType<typeof defaul
         }, location);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== MEMORY_ADMISSION_LOCK_BUSY || performance.now() >= deadline) {
+          if (options.hasPlan?.() === false) return ordinaryStart();
           const reason = `flow allocation ${lane} launch held (${String(error)}) — worker remains queued`;
           return reason;
         }
@@ -24156,13 +24180,14 @@ export function publishPendingSweepFlowWorker(location: ReturnType<typeof defaul
       }
     }
   };
+  const beforeLaunch = options.beforeLaunch;
   return {
     start,
-    run: operation => withFlowWorkerClaim({ id: owner.run_id, instance, dir: location.dir,
+    run: operation => withFlowWorkerClaim({ id, instance, dir: location.dir,
       workerClass: lane === "build" ? "implement" : lane,
       beforeLaunch: beforeLaunch && (published => start(() => beforeLaunch(published))) }, operation),
     release: () => {
-      if (released) return;
+      if (released || id === undefined) return;
       releaseOwnedFixClaim(path, owner);
       released = true;
     },
@@ -24272,9 +24297,10 @@ function claimSweepFlowReview(deps: SweepDeps, policy: SweepPolicy):
   if (deps.dryRun || sweepFlowAllocationMode(deps) !== "enforce") return {};
   try {
     const { location, instance } = sweepFlowIdentity(deps);
-    const publish = (onlyBeforePlan = false) => {
+    const hasPlan = () => readSweepFlowShares(deps, policy, undefined, true) !== undefined;
+    const publish = (storageFault?: unknown) => {
       const current = readSweepFlowShares(deps, policy, undefined, true);
-      if (onlyBeforePlan && current !== undefined) return { reason: "flow allocation admission-lock-held" };
+      if (storageFault !== undefined && current !== undefined) throw storageFault;
       if (current?.occupancyError !== undefined) {
         return { reason: `flow allocation occupancy unreadable (${current.occupancyError}) — review remains queued` };
       }
@@ -24282,11 +24308,11 @@ function claimSweepFlowReview(deps: SweepDeps, policy: SweepPolicy):
         return { reason: `flow allocation review share ${current.review} exhausted — review remains queued` };
       }
       // An ordinary admission still needs a marker so an allocation published during its wait sees it.
-      const claim = publishPendingSweepFlowWorker(location, instance, "review");
+      const claim = publishPendingSweepFlowWorker(location, instance, "review", { hasPlan });
       return claim === undefined ? { reason: "flow allocation review slot publication lost" }
         : { claim, governed: current !== undefined };
     };
-    return withSweepFlowAdmissionLock(publish, location, () => publish(true));
+    return withSweepFlowAdmissionLock(publish, location, publish);
   } catch (error) {
     return { reason: `flow allocation review admission failed closed (${String(error)}) — review remains queued` };
   }

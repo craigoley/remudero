@@ -405,7 +405,7 @@ test("console builds wait for a flow slot without consuming the request", async 
 });
 
 test("builds waiting for a child honor the first published flow plan", async t => {
-  for (const surface of ["hosted", "hosted with room", "hosted without a plan", "hosted under a busy lock"] as const) {
+  for (const surface of ["hosted", "hosted with room", "hosted without a plan", "hosted under a busy lock", "hosted with an unreadable lock"] as const) {
     const { dir } = ownedFixtureDir(t, "build-flow-launch");
     const location = { dir, scope: "local" as const };
     const policyPath = join(dir, "policy.yaml");
@@ -423,8 +423,10 @@ test("builds waiting for a child honor the first published flow plan", async t =
     const hostWorkerBudget = DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget;
     const withheld = surface === "hosted";
     let holder: DatabaseSync | undefined;
+    const lock = join(dir, ".admission-lock.sqlite");
+    if (surface === "hosted with an unreadable lock") writeFileSync(lock, "fixture corrupt database");
     if (surface === "hosted under a busy lock") {
-      holder = new DatabaseSync(join(dir, ".admission-lock.sqlite"));
+      holder = new DatabaseSync(lock);
       holder.exec("BEGIN IMMEDIATE");
       t.after(() => holder?.close());
     }
