@@ -33,17 +33,58 @@ const isEarlierVerdict = (row: Record<string, unknown>, pr: { prUrl: string; hea
   // reaches next.
   row.review_reused !== true && row.review_discriminated !== true;
 
+/** Who judged one terminal `review.posted` row, keyed on the record that a reviewer RAN, never on the row's shape:
+ *  a provider id, `null` when a reviewer ran but its provider is unread, `undefined` when no reviewer ran (no judge).
+ *  `rmd review` starts every verdict with `evaluator_provenance.provider: null` (src/cli/commands/review.ts) and fills it,
+ *  with the session, only once a reviewer runs, logging that run's `review.reviewer` row beside it. So a deterministic post
+ *  (no reviewer started) carries `provider: null` and no session: that names no judge, and is not "unread". The fields
+ *  are read in order: the stamped provider (an outbox drain or a reused decision carries the original judge's stamp under a
+ *  run with no reviewer row), then the same run's reviewer row, then a stamped session or served model with no provider. */
+export function reviewJudgeOf(
+  posted: Record<string, unknown>,
+  reviewerOf: ReadonlyMap<unknown, Record<string, unknown>>,
+): WorkerProviderId | null | undefined {
+  const provenance = (posted.evaluator_provenance ?? undefined) as { provider?: unknown; sessionId?: unknown; servedModel?: unknown } | undefined;
+  if (isWorkerProviderId(provenance?.provider)) return provenance.provider;
+  const reviewer = reviewerOf.get(posted.run_id);
+  if (reviewer !== undefined) return isWorkerProviderId(reviewer.provider) ? reviewer.provider : null;
+  const ran = (value: unknown): boolean => typeof value === "string" && value !== "";
+  if (provenance !== undefined && (ran(provenance.sessionId) || ran(provenance.servedModel))) return null;
+  return undefined;
+}
+
+/** W1-T15447 C5 — whether a torn history line may be this pull request's. A torn line keeps its prefix, and every ledger row
+ *  writes `run_id`, `task_id` and `step` before the body (src/lib/ledger.ts appendLedger), so a line the reader matched on its
+ *  step still names its task and run. It is another pull request's only when a complete field says so; otherwise it may hold
+ *  this PR's judge, and the history is unread for this PR. */
+export function tornLineMayBeThisPr(line: string, pr: { prUrl: string; taskId?: string }): boolean {
+  // A field's complete JSON string literal, compared as written: no parse, so a torn escape attributes nothing.
+  const field = (name: string): string | undefined => new RegExp(`"${name}":("(?:[^"\\\\]|\\\\.)*")`).exec(line)?.[1];
+  const prUrl = field("pr_url");
+  if (prUrl !== undefined) return prUrl === JSON.stringify(pr.prUrl);
+  const prNumber = /\/pull\/(\d+)$/.exec(pr.prUrl)?.[1];
+  const runPr = /^"review-PR(\d+)-/.exec(field("run_id") ?? "")?.[1];
+  if (runPr !== undefined) return runPr === prNumber;
+  const taskId = field("task_id");
+  if (taskId !== undefined && pr.taskId !== undefined) return taskId === JSON.stringify(pr.taskId) || taskId === JSON.stringify(`PR-${prNumber}`);
+  return true;
+}
+
 /** The provider that judged the pull request's newest JUDGED earlier head: each terminal `review.posted` row's
  *  `evaluator_provenance.provider`, else the same run's `review.reviewer` row. A verdict with neither names no judge at all
  *  (a deterministic post, e.g. an unparseable acceptance block, posts a terminal failure with no semantic reviewer), so it
  *  is no history: the walk steps back to the next older head until a verdict names a judge, and a deterministic failure
  *  never hides the provider that judged before it. `lines` should be the rotated union (rotation archives an earlier
  *  input's verdict on the same head), deduplicated here by row text so a live row and its archived copy count once. A
- *  withheld attempt on this head does not stop it: the ladder (W1-T13945) owns this head's exclusions. */
+ *  withheld attempt on this head does not stop it: the ladder (W1-T13945) owns this head's exclusions. `tornLines` are the
+ *  union read's unparsed history lines; one that may be this PR's makes its history unread. */
 export function stickyReviewerExclusion(
-  pr: { prUrl: string; headSha: string },
+  pr: { prUrl: string; headSha: string; taskId?: string },
   lines: ReadonlyArray<Record<string, unknown>>,
+  tornLines: readonly string[] = [],
 ): StickyReviewer {
+  // C5: a torn row that may be this PR's could be the judge that splits its newest judged head: partial history is unread.
+  if (tornLines.some((line) => tornLineMayBeThisPr(line, pr))) return { reason: "a reviewer history row of this pull request is torn" };
   const seen = new Set<string>();
   const unique = lines.filter((row) => {
     const text = JSON.stringify(row);
@@ -57,16 +98,7 @@ export function stickyReviewerExclusion(
     .sort((a, b) => (Number.isFinite(a.ms) && Number.isFinite(b.ms) && a.ms !== b.ms ? a.ms - b.ms : a.i - b.i)).map((e) => e.row);
   const reviewerOf = new Map<unknown, Record<string, unknown>>();
   for (const row of rows) if (row.step === "review.reviewer") reviewerOf.set(row.run_id, row);
-  // Undefined: no judge (skip the row); null: a judge whose provider is unreadable.
-  const judgeOf = (posted: Record<string, unknown>): WorkerProviderId | null | undefined => {
-    // The posted row's own evaluator provenance names its judge, also when an outbox drain or a reused decision wrote it
-    // under a run with no `review.reviewer` row; rows written before provenance rode on them join that run's row.
-    const provenance = posted.evaluator_provenance as { provider?: unknown } | undefined;
-    if (provenance !== undefined && provenance !== null) return isWorkerProviderId(provenance.provider) ? provenance.provider : null;
-    const reviewer = reviewerOf.get(posted.run_id);
-    if (reviewer === undefined) return undefined;
-    return isWorkerProviderId(reviewer.provider) ? reviewer.provider : null;
-  };
+  const judgeOf = (posted: Record<string, unknown>): WorkerProviderId | null | undefined => reviewJudgeOf(posted, reviewerOf);
   const verdicts = rows.filter((row) => isEarlierVerdict(row, pr));
   const heads: string[] = [];
   for (const row of verdicts) {

@@ -1864,6 +1864,9 @@ export interface ReviewDispatchPr extends OpenPrView {
    *  actually starts (a hosted child spawned, or the in-process runner about to run), so a review refused before it
    *  starts (a retired daemon, a recovered verdict, a restore) leaves no sticky row. Evidence only: nothing decides on it. */
   stickyReviewerRow?: LedgerLine;
+  /** W1-T15447 C3: the part of `excludeProviders` the sticky reviewer added. The review effect names it on the attempt's
+   *  `sweep.post_review.attempt` row, so the withheld ladder (W1-T13945) tells the sticky exclusion from its own reroute. */
+  stickyExcludeProviders?: readonly WorkerProviderId[];
   excludeProviders?: readonly WorkerProviderId[];
 }
 
@@ -2980,23 +2983,29 @@ const primaryShadowEpisodeMemo = createLedgerRotationMemo(rows => rows.filter(is
 const STICKY_HISTORY_LINE = /"step":"review\.(posted|reviewer)"/;
 const isStickyHistoryRow = (row: Record<string, unknown>): boolean => row.step === "review.posted" || row.step === "review.reviewer";
 const stickyHistoryFields = (row: Record<string, unknown>): Record<string, unknown> => {
-  const provenance = row.evaluator_provenance as { provider?: unknown } | undefined;
+  const provenance = row.evaluator_provenance as { provider?: unknown; sessionId?: unknown; servedModel?: unknown } | undefined;
   return {
     ts: row.ts, step: row.step, run_id: row.run_id, pr_url: row.pr_url, head_sha: row.head_sha, state: row.state, provider: row.provider,
     review_reused: row.review_reused, review_discriminated: row.review_discriminated,
-    ...(provenance === undefined || provenance === null ? {} : { evaluator_provenance: { provider: provenance.provider } }),
+    // C1: the session and served model say whether a reviewer ran (reviewJudgeOf), so a deterministic post is no judge.
+    ...(provenance === undefined || provenance === null ? {}
+      : { evaluator_provenance: { provider: provenance.provider, sessionId: provenance.sessionId, servedModel: provenance.servedModel } }),
   };
 };
 const stickyReviewerHistoryMemo = createLedgerRotationMemo(rows => rows.filter(isStickyHistoryRow).map(stickyHistoryFields), {
-  holder: "sweep-sticky-reviewer-history", durableDigest: { reducerVersion: "sticky-reviewer-history-v1" },
+  holder: "sweep-sticky-reviewer-history", durableDigest: { reducerVersion: "sticky-reviewer-history-v2" },
   pattern: STICKY_HISTORY_LINE, requireObjects: true,
 });
-/** The rotated union's sticky history, or undefined when any part of it is unread: an unread history adds no exclusion. */
-async function readStickyReviewerHistory(ledgerPath: string): Promise<Array<Record<string, unknown>> | undefined> {
+/** The rotated union's sticky history and its torn history lines, or undefined when a file of it is unread: an unread
+ *  history adds no exclusion. C5: a torn line is kept, not dropped, so the reader can refuse a PR whose judge it may hold. */
+async function readStickyReviewerHistory(ledgerPath: string): Promise<{ rows: Array<Record<string, unknown>>; torn: string[] } | undefined> {
+  const torn = new Set<string>();
   const read = await readLedgerUnionRecordsMemoized(dirname(ledgerPath), stickyReviewerHistoryMemo, {
-    refuseIncomplete: true, where: isStickyHistoryRow, pattern: STICKY_HISTORY_LINE, liveFirst: true,
+    refuseIncomplete: true, where: isStickyHistoryRow, pattern: STICKY_HISTORY_LINE, liveFirst: true, onTorn: (line) => { torn.add(line); },
   });
-  return read.ok && read.unclassified.length === 0 ? read.rows.map(stickyHistoryFields) : undefined;
+  if (!read.ok || read.unclassified.length !== 0) return undefined;
+  // A torn count the replayed lines do not account for is torn history this read cannot attribute to any PR.
+  return { rows: read.rows.map(stickyHistoryFields), torn: read.torn > torn.size ? [...torn, ""] : [...torn] };
 }
 
 export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
@@ -4188,10 +4197,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // `sweep.disposed` line — this is a MORE SPECIFIC sibling record, not a
     // replacement for it.
     postReview: async (pr, mode = { kind: "full-review" }, reviewAttemptId, onPhase) => {
-      // W1-T15447 C4: the sticky row lands only where a reviewer starts, once, naming the attempt it started.
+      // W1-T15447 C4: one sticky row per dispatch, written where the dispatch passes its last refusal and is handed to a runner
+      // (a hosted child, `rmd review`, or the reuse runner). Every runner carries `pr.excludeProviders` into any full review it
+      // starts, a reuse or restore that falls back included (src/cli/commands/sweep.ts), so the row does not depend on the
+      // requested mode: a fallback's exclusion always has its row.
       const writeStickyReviewerRow = (started: ReviewDispatchPr, attemptId: string | undefined): void => {
-        if (started.stickyReviewerRow === undefined || mode.kind === "restore") return;
-        appendLedger(ledgerPath, { ...started.stickyReviewerRow, ...(attemptId === undefined ? {} : { review_attempt_id: attemptId }) });
+        if (started.stickyReviewerRow === undefined) return;
+        appendLedger(ledgerPath, { ...started.stickyReviewerRow, review_mode: mode.kind,
+          ...(attemptId === undefined ? {} : { review_attempt_id: attemptId }) });
       };
       let postedAtMs: number | undefined;
       const phase = (value: string): void => {
@@ -4211,6 +4224,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         review_mode: mode.kind,
         ...(reviewAttemptId === undefined ? {} : { review_attempt_id: reviewAttemptId }),
         ...(mode.kind === "full-review" ? {} : { judged_head_sha: mode.judgedHeadSha }),
+        ...(pr.stickyExcludeProviders?.length ? { sticky_exclude_providers: [...pr.stickyExcludeProviders] } : {}),
       });
       try {
         // W1-T9114: a full review the installed host starts as a run child is not run (or waited for) here. The registry holds its
@@ -4240,7 +4254,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           log("sweep.post_review.restore_unwired", { pr_number: pr.prNumber, head_sha: pr.headSha });
           return;
         }
-        if (mode.kind === "full-review" || !deps.reviewReuseRunner) writeStickyReviewerRow(pr, reviewAttemptId);
+        writeStickyReviewerRow(pr, reviewAttemptId);
         const exit = await reviewPhaseObserver.run(phase, async () =>
           mode.kind === "full-review" || !deps.reviewReuseRunner
             ? await reviewRunner(pr.prNumber, pr.isPlanFiling, reviewAttemptId, phase, pr.excludeProviders)
@@ -7176,7 +7190,8 @@ export interface WithheldAttempt {
 
 /** W1-T13945 — the withheld attempts at one head and review input since its last terminal verdict, with the routing
  *  facts the latest attempt recorded: `eligible` is its routing record's eligible providers (undefined: unknown), and
- *  `exclusionUnhonoured` is true when its reviewer row says the exclusion found no eligible alternative. */
+ *  `exclusionUnhonoured` is true when its reviewer row says the exclusion found no eligible alternative, and the exclusion
+ *  was not the sticky reviewer's (W1-T15447: its dispatch row names `sticky_exclude_providers`). */
 export interface WithheldEvaluators {
   attempts: WithheldAttempt[];
   eligible: WorkerProviderId[] | undefined;
@@ -19476,8 +19491,15 @@ export function withheldEvaluatorsForInput(
         entry !== null && typeof entry === "object" && (entry as { eligible?: unknown }).eligible === true &&
         isWorkerProviderId((entry as { provider?: unknown }).provider)).map((entry) => entry.provider))]
     : [];
+  // W1-T15447: the sweep's dispatch of the latest attempt (`sweep.post_review.attempt`, the same `review_attempt_id`) names
+  // the exclusion the sticky reviewer added. That exclusion is not this ladder's reroute, so its unhonoured mark is none of
+  // the ladder's exhaustion: the run names the origin, and the evidence-only sticky row is never read.
+  const latestAttemptId = rows.at(-1)?.review_attempt_id;
+  const latestDispatch = typeof latestAttemptId !== "string" ? undefined
+    : lines.findLast((row) => row.step === "sweep.post_review.attempt" && row.review_attempt_id === latestAttemptId);
+  const stickyExclusion = Array.isArray(latestDispatch?.sticky_exclude_providers) && latestDispatch.sticky_exclude_providers.length > 0;
   return { attempts, eligible: eligible.length > 0 ? eligible : undefined,
-    exclusionUnhonoured: latestReviewer?.exclusion_unhonoured !== undefined && latestReviewer.exclusion_unhonoured !== null };
+    exclusionUnhonoured: !stickyExclusion && latestReviewer?.exclusion_unhonoured !== undefined && latestReviewer.exclusion_unhonoured !== null };
 }
 
 /** W1-T13945 — where a repeated withheld verdict at this input stands. One attempt is rung 1 (undefined here: re-admitted
@@ -27511,7 +27533,7 @@ async function runSweepPinned(
     reviewKey: string;
     mode: ReviewDispatchMode;
   }> = [];
-  let stickyHistoryRead: Promise<Array<Record<string, unknown>> | undefined> | undefined;
+  let stickyHistoryRead: ReturnType<typeof readStickyReviewerHistory> | undefined;
   const hostGapReviews = new Map<string, readonly string[]>();
   /** W1-T9047 — decides a `discriminate-only` mode by main's reach and ledgers one
    *  `sweep.review_reuse_reach` row per decision, a failed read's reason included. */
@@ -31835,7 +31857,8 @@ async function runSweepPinned(
       const history = await (stickyHistoryRead ??= readStickyReviewerHistory(deps.ledgerPath));
       const sticky = history === undefined
         ? { reason: "the reviewer history across ledger rotations is unread" } as ReturnType<typeof stickyReviewerExclusion>
-        : stickyReviewerExclusion(pr, history);
+        : stickyReviewerExclusion({ prUrl: pr.prUrl, headSha: pr.headSha, taskId: reviewLedgerKeyFor(pr.taskId, pr.prNumber) },
+          history.rows, history.torn);
       const runExclusion = [...excludedProviders];
       if (runExclusion.length === 0) excludedProviders.push(...(sticky.excludeProviders ?? []));
       const stickyLine: LedgerLine = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: STICKY_REVIEWER_STEP,
@@ -31844,7 +31867,9 @@ async function runSweepPinned(
         exclude_providers: runExclusion.length === 0 ? sticky.excludeProviders ?? [] : [],
         ...(runExclusion.length === 0 ? {} : { run_exclusion: runExclusion }),
         reason: runExclusion.length === 0 ? sticky.reason : `keeps the run's own exclusion (${runExclusion.join(", ")}); ${sticky.reason}` };
+      const stickyAdded = runExclusion.length === 0 ? sticky.excludeProviders ?? [] : [];
       const dispatchPr: ReviewDispatchPr = { ...(excludedProviders.length ? { ...pr, excludeProviders: excludedProviders } : pr),
+        ...(stickyAdded.length ? { stickyExcludeProviders: stickyAdded } : {}),
         ...(deps.dryRun ? {} : { stickyReviewerRow: stickyLine }) };
       // W1-T9047: discriminate-only is then decided by main's reach.
       const requested = reviewDispatchModeFor(pr, disposition);

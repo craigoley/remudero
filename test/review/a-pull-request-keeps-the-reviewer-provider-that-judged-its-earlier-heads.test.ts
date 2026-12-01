@@ -26,15 +26,27 @@ const HEAD = "aa11bb22".padEnd(40, "0");
 const tmp = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15447-`));
 after(() => rmSync(tmp, { recursive: true, force: true }));
 
-/** One posted review: the run's reviewer row (its provider) and its terminal verdict at `head`. */
+/** The `evaluator_provenance` `rmd review` stamps on every verdict (src/cli/commands/review.ts): it starts with no provider
+ *  and no session, and a reviewer that runs fills both. A deterministic post keeps the starting shape. */
+const provenanceOf = (provider: string | null, sessionId: string | null): Row =>
+  ({ provider, requestedModel: "opus", servedModel: sessionId === null ? null : "served-model", effort: "high", sessionId });
+
+/** One posted review, shaped as production writes it: the run's reviewer row (its provider) and its terminal verdict at
+ *  `head`, stamped with the reviewer's provenance. An unread provider stamps a session with no provider. */
 function judged(n: number, provider: string | undefined, head = OLD, state = "failure"): Row[] {
   const runId = `review-PR21342-${n}`;
   const at = new Date(NOW - (20 - n) * 60_000).toISOString();
   return [
     { ts: at, run_id: runId, task_id: "W1-T15342", step: "review.reviewer", ...(provider === undefined ? {} : { provider }) },
-    { ts: at, run_id: runId, task_id: "W1-T15342", step: "review.posted", pr_url: PR_URL, head_sha: head, state },
+    { ts: at, run_id: runId, task_id: "W1-T15342", step: "review.posted", pr_url: PR_URL, head_sha: head, state,
+      evaluator_provenance: provenanceOf(provider ?? null, `session-${n}`) },
   ];
 }
+
+/** A deterministic post (no reviewer started): `rmd review`'s starting provenance, no provider and no session. */
+const deterministicAt = (head: string, minutesAgo: number): Row => ({ ts: new Date(NOW - minutesAgo * 60_000).toISOString(),
+  run_id: `review-PR21342-det-${minutesAgo}`, task_id: "W1-T15342", step: "review.posted", pr_url: PR_URL, head_sha: head,
+  state: "failure", unmet_criteria: ["acceptance block unparseable"], evaluator_provenance: provenanceOf(null, null) });
 
 function viewFor(over: Partial<OpenPrView> = {}): OpenPrView {
   return {
@@ -55,7 +67,7 @@ function sweepDeps(rows: Row[], productionLog = false): SweepDeps & { reviewed: 
     // A reviewer that starts: the production effect appends the dispatch's sticky row where its reviewer starts (C4).
     postReview: (p: ReviewDispatchPr, mode?: { kind: string }, attemptId?: string) => {
       reviewed.push(p);
-      if (p.stickyReviewerRow !== undefined && mode?.kind !== "restore") appendLedger(ledgerPath, { ...p.stickyReviewerRow, review_attempt_id: attemptId } as never);
+      if (p.stickyReviewerRow !== undefined) appendLedger(ledgerPath, { ...p.stickyReviewerRow, review_mode: mode?.kind, review_attempt_id: attemptId } as never);
     }, runId: "SWEEP-1", now: () => NOW,
     // The CLI's own logger (src/cli/commands/sweep.ts) appends every logged step to the ledger.
     ...(productionLog ? { log: (step: string, extra: Record<string, unknown> = {}) =>
@@ -102,6 +114,15 @@ test("W1-T15447 a later head is spawned with every provider but the earlier revi
   assert.deepEqual(throughDeterministic.pr.excludeProviders, ["claude"], "a deterministic failure never hides the earlier judge");
   assert.equal(throughDeterministic.sticky?.judged_head_sha, OLD);
   assert.equal(stickyReviewerExclusion(viewFor(), [deterministic]).reason, "no earlier head of this pull request has a verdict a reviewer judged");
+  // The production deterministic row stamps `evaluator_provenance` with no provider and no session: it names no judge, so the
+  // walk still steps back to Codex's head rather than stopping at an "unread" provider.
+  const stamped = await dispatched([...judged(1, "codex"), deterministicAt(MID, 4)]);
+  assert.deepEqual(stamped.pr.excludeProviders, ["claude"], "a stamped deterministic failure never hides the earlier judge");
+  assert.equal(stamped.sticky?.judged_head_sha, OLD);
+  assert.match(String(stamped.sticky?.reason), /keeps codex/);
+  // A deterministic re-post on the judged head itself is no second judge either.
+  const sameHead = stickyReviewerExclusion(viewFor(), [...judged(1, "claude"), deterministicAt(OLD, 3)]);
+  assert.deepEqual(sameHead.excludeProviders, ["codex"]);
 });
 
 test("W1-T15447 an ineligible earlier provider never holds the review", () => {
@@ -163,6 +184,32 @@ test("W1-T15447 an explicit exclusion and a first review spawn exactly as on mai
     assert.deepEqual(reviewWithheldLadder(viewFor(), ladderRows(pr, attempt, latest)), reviewWithheldLadder(viewFor(), bare),
       `a sticky receipt (PR ${pr}, ${attempt}) leaves the ladder's decision exactly as without it`);
   }
+  // C3: earlier Codex is eligible only on credits, so the tier rule keeps Claude on subscription and Claude's reviewer row
+  // marks the sticky exclusion unhonoured (src/cli/commands/review.ts). The sweep's dispatch row for that attempt names the
+  // exclusion as the sticky reviewer's, so two Claude withholds re-run on another evaluator (rung 2) exactly as on main.
+  const unhonoured: Row = { exclusion_unhonoured: "no eligible alternative", exclude_providers: ["claude"] };
+  const dispatchOf = (n: number, sticky: boolean): Row => ({ ts: new Date(NOW - (10.5 - n) * 60_000).toISOString(), run_id: "SWEEP-0",
+    task_id: "SWEEP", step: "sweep.post_review.attempt", pr_number: 21342, pr_url: PR_URL, head_sha: HEAD, review_attempt_id: `attempt-w${n}`,
+    ...(sticky ? { sticky_exclude_providers: ["claude"] } : {}) });
+  const mainRows = [...judged(1, "codex"), dispatchOf(1, false), ...withheldAt(1, "claude"), dispatchOf(2, false), ...withheldAt(2, "claude")];
+  const onMain = reviewWithheldLadder(viewFor(), mainRows);
+  assert.equal(onMain?.rung, 2, "positive control: two Claude withholds with no exclusion re-run on another evaluator");
+  const stickyRows = [...judged(1, "codex"), dispatchOf(1, true), ...withheldAt(1, "claude", { ...unhonoured }),
+    dispatchOf(2, true), ...withheldAt(2, "claude", { ...unhonoured })];
+  assert.deepEqual(reviewWithheldLadder(viewFor(), stickyRows), onMain,
+    "an unhonoured sticky exclusion leaves the ladder's decision exactly as on main");
+  // The same unhonoured mark on an exclusion the sticky reviewer did not add (the ladder's own reroute, a re-admission) still
+  // holds at rung 4, as on main.
+  const ownRows = [...judged(1, "codex"), dispatchOf(1, false), ...withheldAt(1, "claude", { ...unhonoured }),
+    dispatchOf(2, false), ...withheldAt(2, "claude", { ...unhonoured })];
+  assert.equal(reviewWithheldLadder(viewFor(), ownRows)?.rung, 4);
+  // The dispatch names the sticky part of its exclusion, and the production review effect writes it on the attempt row.
+  assert.deepEqual((await dispatched(judged(1, "codex"))).pr.stickyExcludeProviders, ["claude"]);
+  assert.equal(explicit.pr.stickyExcludeProviders, undefined, "a run's own exclusion is never marked sticky");
+  const effect = productionPostReview();
+  await effect.postReview({ ...viewFor(), excludeProviders: ["claude"], stickyExcludeProviders: ["claude"] } as ReviewDispatchPr,
+    { kind: "full-review" }, "attempt-sticky");
+  assert.deepEqual(effect.logged.find((r) => r.step === "sweep.post_review.attempt")?.sticky_exclude_providers, ["claude"]);
   // A pending verdict is not a judged head.
   assert.equal(stickyReviewerExclusion(viewFor(), judged(1, "claude", OLD, "pending")).excludeProviders, undefined);
 });
@@ -218,6 +265,7 @@ test("W1-T15447 an unread or split history adds no exclusion and names why", asy
   assert.match(String(row?.reason), /the judged head was reviewed by claude and codex/);
   assert.deepEqual(row?.exclude_providers, []);  // C5: the split is read from the rotated union, not the live file alone.
   await splitAcrossRotationAddsNoExclusion();
+  await tornSecondJudgeAddsNoExclusion();
 });
 
 test("W1-T15447 a verdict posted under a run with no reviewer row keeps the provider its provenance names", async () => {
@@ -263,18 +311,26 @@ test("W1-T15447 one dispatch writes exactly one sticky row under the production 
 });
 
 /** The production review effect, with a recording in-process review runner in place of `rmd review`. */
-function productionPostReview(): { postReview: NonNullable<ReturnType<typeof buildSweepEffects>["postReview"]>; ledgerPath: string; ran: string[] } {
+function productionPostReview(withReuseRunner = false): {
+  postReview: NonNullable<ReturnType<typeof buildSweepEffects>["postReview"]>; ledgerPath: string; ran: string[]; logged: Row[];
+} {
   const root = join(tmp, `effects-${ledgerSeq++}`);
   mkdirSync(root, { recursive: true });
   const ledgerPath = join(root, "ledger.ndjson");
   const ran: string[] = [];
+  const logged: Row[] = [];
   const effects = buildSweepEffects({
     owner: "o", repo: "r", config: { root, claudeBin: "/bin/true" } as Config, ledgerPath, runId: "SWEEP-1",
-    plan: { tasks: [], byId: new Map() } as unknown as Plan, log: () => {}, policy: DEFAULT_SWEEP_POLICY,
+    plan: { tasks: [], byId: new Map() } as unknown as Plan, log: (step: string, extra: Row = {}) => { logged.push({ step, ...extra }); },
+    policy: DEFAULT_SWEEP_POLICY,
     contributorAdmissionImpl: async () => {},
     reviewRunner: async (_n: number, _plan: boolean, attemptId?: string) => { ran.push(String(attemptId)); return 0; },
+    // The CLI's reuse runner (src/cli/commands/sweep.ts) falls back to a full review carrying `pr.excludeProviders`.
+    ...(withReuseRunner ? { reviewReuseRunner: async (p: ReviewDispatchPr, m: { kind: string }, attemptId?: string) => {
+      ran.push(`${m.kind}->full:${String(attemptId)}:${(p.excludeProviders ?? []).join(",")}`); return 0;
+    } } : {}),
   } as unknown as BuildSweepEffectsDeps);
-  return { postReview: effects.postReview!, ledgerPath, ran };
+  return { postReview: effects.postReview!, ledgerPath, ran, logged };
 }
 
 /** a review the effect refuses to start writes no sticky row. */
@@ -293,6 +349,18 @@ async function refusedReviewWritesNoStickyRow(): Promise<void> {
   const rows = rowsAt(started.ledgerPath).filter((r) => r.step === STICKY_REVIEWER_STEP);
   assert.equal(rows.length, 1, "one sticky row where the reviewer starts");
   assert.equal(rows[0]?.review_attempt_id, "attempt-s", "naming the attempt it started");
+  // C4: a requested proof-only, reuse or restore review the runner turns into a full review carries the sticky exclusion, so
+  // that dispatch writes its one row too, whatever mode was requested.
+  for (const mode of [{ kind: "discriminate-only", judgedHeadSha: OLD }, { kind: "reuse", judgedHeadSha: OLD },
+    { kind: "restore", regressionKey: `W1-T15342@${HEAD}|x` }] as const) {
+    const fallback = productionPostReview(true);
+    await fallback.postReview({ ...pr, excludeProviders: ["codex"] } as ReviewDispatchPr, mode as never, `attempt-${mode.kind}`);
+    assert.deepEqual(fallback.ran, [`${mode.kind}->full:attempt-${mode.kind}:codex`], `positive control: the ${mode.kind} runner ran`);
+    const fallbackRows = rowsAt(fallback.ledgerPath).filter((r) => r.step === STICKY_REVIEWER_STEP);
+    assert.equal(fallbackRows.length, 1, `a ${mode.kind} dispatch writes exactly one sticky row`);
+    assert.equal(fallbackRows[0]?.review_mode, mode.kind);
+    assert.equal(fallbackRows[0]?.review_attempt_id, `attempt-${mode.kind}`);
+  }
 }
 
 /** a split earlier head across a ledger rotation adds no exclusion. */
@@ -331,3 +399,31 @@ test("W1-T15447 a split earlier head says so even when the new head has withheld
   assert.equal(pr.excludeProviders, undefined);
   assert.equal(sticky?.reason, "the judged head was reviewed by claude and codex");
 });
+
+/** a torn verdict that may be this PR's adds no exclusion. */
+async function tornSecondJudgeAddsNoExclusion(): Promise<void> {
+  // C5: Claude judged the old head and Codex's verdict on it was torn by a short write (src/lib/ledger.ts appendLedger). The
+  // torn line still names its run and task, so the reader knows it may be this PR's second judge: history unread.
+  const codexPosted = JSON.stringify(judged(2, "codex")[1]);
+  const torn = codexPosted.slice(0, codexPosted.indexOf('"head_sha"') + 14);
+  const withTorn = async (line: string): Promise<{ pr: ReviewDispatchPr | undefined; reason: unknown }> => {
+    const d = sweepDeps(judged(1, "claude"));
+    writeFileSync(d.ledgerPath, line + "\n", { flag: "a" });
+    await runSweep([viewFor()], d, DEFAULT_SWEEP_POLICY);
+    return { pr: d.reviewed[0], reason: d.reviewed[0]?.stickyReviewerRow?.reason };
+  };
+  assert.throws(() => JSON.parse(torn), "setup sanity: the line is torn");
+  const mine = await withTorn(torn);
+  assert.ok(mine.pr !== undefined, "the review is dispatched");
+  assert.equal(mine.pr.excludeProviders, undefined, "a torn verdict that may be this PR's judge adds no exclusion");
+  assert.equal(mine.reason, "a reviewer history row of this pull request is torn");
+  // Positive control: a torn line that names another pull request's run leaves this PR's history whole.
+  const otherPr = (line: string): string => line.replaceAll("review-PR21342-", "review-PR29999-").replaceAll("W1-T15342", "W1-T29999")
+    .replaceAll("/pull/21342", "/pull/29999");
+  const other = await withTorn(otherPr(torn));
+  assert.deepEqual(other.pr?.excludeProviders, ["codex"], "another PR's torn row keeps claude");
+  // Torn before its pr_url, the line still names its run: another PR's run is not this PR's judge, this PR's run is.
+  const beforeUrl = torn.slice(0, torn.indexOf('"pr_url"') + 4);
+  assert.deepEqual((await withTorn(otherPr(beforeUrl))).pr?.excludeProviders, ["codex"]);
+  assert.equal((await withTorn(beforeUrl)).pr?.excludeProviders, undefined);
+}
