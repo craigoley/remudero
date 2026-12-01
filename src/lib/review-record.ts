@@ -7,7 +7,7 @@
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { writeAtomic } from "./fs-race-safe.js";
-import type { ReviewEvaluatorProvenance, ReviewVerdict } from "./review.js";
+import type { ProofExecOutcome, ReviewEvaluatorProvenance, ReviewState, ReviewVerdict } from "./review.js";
 
 export const REVIEW_DECISION_RECORD_VERSION = 1;
 export const REVIEW_RECORD_ONLY_FLAG = "--record-only";
@@ -16,9 +16,25 @@ export const REVIEW_RECORDED_STEP = "review.recorded";
 /** The withhold text the shadow puts on every verdict it returns: not a reason, only "this run publishes nothing". */
 export const SHADOW_NO_PUBLICATION = "reviewer-health shadow: no publication";
 
+/** The judging code's freshness when the verdict was reached. A stale reading names the code that judged and why it
+ *  is stale; an unreadable one, why. Only `fresh` may be posted. */
 export type ReviewerCodeReading =
   | { status: "fresh"; codeSha: string }
-  | { status: "stale" | "unreadable"; codeSha?: string; reason?: string };
+  | { status: "stale"; codeSha: string; reason: string }
+  | { status: "unreadable"; reason: string };
+
+/**
+ * W1-T15438 C5: the request a record answers: the PR, the head the review input was hashed over, and that input's
+ * digest. A record is bound to it, so a reader serving another request (a later head, an edited body, another PR)
+ * refuses it: an earlier decision left at a path can never be posted for a new request.
+ */
+export interface ReviewDecisionRequest {
+  owner: string;
+  repo: string;
+  prNumber: number;
+  headSha: string;
+  inputDigest: string;
+}
 
 export interface ReviewDecisionRecord {
   version: typeof REVIEW_DECISION_RECORD_VERSION;
@@ -26,11 +42,13 @@ export interface ReviewDecisionRecord {
   owner: string;
   repo: string;
   pr_number: number;
+  /** The head the judge read. */
   head_sha: string;
+  /** The head the review input was hashed over: with owner, repo, pr_number and review_input_digest, the request. */
+  request_head_sha: string;
   task_id: string;
-  review_input_digest: string | null;
+  review_input_digest: string;
   review_decision_digest: string | null;
-  /** The judging code's freshness when the verdict was reached. Only `fresh` with a sha may be posted. */
   reviewer_code: ReviewerCodeReading;
   reviewer_outcome: string;
   evaluator_provenance: ReviewEvaluatorProvenance | null;
@@ -53,11 +71,8 @@ export type ShadowReviewResult = ReviewVerdict & {
 export function reviewDecisionRecord(input: {
   result: ShadowReviewResult;
   prUrl: string;
-  owner: string;
-  repo: string;
-  prNumber: number;
+  request: ReviewDecisionRequest;
   taskId: string;
-  inputDigest: string | undefined;
   reviewerCode: ReviewerCodeReading;
   now: Date;
   host?: string;
@@ -68,12 +83,13 @@ export function reviewDecisionRecord(input: {
   return {
     version: REVIEW_DECISION_RECORD_VERSION,
     pr_url: input.prUrl,
-    owner: input.owner,
-    repo: input.repo,
-    pr_number: input.prNumber,
+    owner: input.request.owner,
+    repo: input.request.repo,
+    pr_number: input.request.prNumber,
     head_sha: headSha,
+    request_head_sha: input.request.headSha,
     task_id: input.taskId,
-    review_input_digest: input.inputDigest ?? null,
+    review_input_digest: input.request.inputDigest,
     review_decision_digest: reviewDecisionDigest ?? null,
     reviewer_code: input.reviewerCode,
     reviewer_outcome: reviewerOutcome,
@@ -92,104 +108,180 @@ export function writeReviewDecisionRecord(path: string, record: ReviewDecisionRe
 
 export type ReviewDecisionRecordRead = { ok: true; record: ReviewDecisionRecord } | { ok: false; reason: string };
 
-const SHA = /^[0-9a-f]{40}$/;
-
 /**
- * W1-T15438 C6: the whole record's schema, in one place, nested required fields included. A field the posting host
- * relies on that a record lacks, or carries with the wrong type, marks an edited or truncated record: refused, naming
- * the first gap. `text` may be empty; `string` may not. Keys a type declares optional are absent here, so an older
- * writer's record still parses.
+ * W1-T15438 C6: the record's ONE schema. Every field has an exact type: a JSON type is never coerced (a list is not
+ * a string), an enum names its values, a sha is 40 hex, a digest is a versioned sha-256 hex. The record and its
+ * reviewer_code and evaluator_provenance are closed: an unknown key is refused. A verdict and its criteria carry
+ * fields this schema does not list (they are the judge's evidence, posted as written), but each field listed is
+ * checked, required or optional. The first gap is named.
  */
 type Kind =
-  | "string" | "text" | "boolean" | "sha" | "positive integer"
+  | "string" | "text" | "boolean" | "sha" | "digest" | "timestamp" | "positive integer" | "count"
   | { readonly nullable: Kind; readonly what: string }
   | { readonly oneOf: readonly string[]; readonly what: string }
-  | { readonly object: Schema }
-  | { readonly array: Schema }
+  | { readonly optional: Kind }
+  | { readonly object: Schema; readonly closed?: boolean }
+  | { readonly array: Kind }
   | { readonly variants: Readonly<Record<string, Schema>>; readonly by: string };
 type Schema = Readonly<Record<string, Kind>>;
 
-/** `ReviewEvaluatorProvenance` (src/lib/review.ts): every key it declares required, each a string or null. */
-const PROVENANCE: Schema = Object.fromEntries(["provider", "requestedModel", "servedModel", "effort", "sessionId"]
-  .map((key) => [key, { nullable: "string", what: "a string" }]));
-/** `CriterionVerdict` and `ReviewVerdict` (src/lib/review.ts): every key they declare required. */
-const CRITERION: Schema = { claim: "string", proof: "text", met: "boolean", reason: "text", proof_exec: "string" };
-const VERDICT: Schema = {
-  state: { oneOf: ["success", "failure", "pending"], what: "a review state" }, summary: "text", testTheater: "boolean",
-  floorDegraded: "boolean", capped: "boolean", keywordOnly: "boolean", planOnly: "boolean", criteria: { array: CRITERION },
+const SHA = /^[0-9a-f]{40}$/;
+/** A versioned sha-256 digest, as reviewInputDigest ("v2:") and requiredSemanticDecisionDigest write them. */
+const DIGEST = /^[a-z][a-z0-9-]*:[0-9a-f]{64}$/;
+
+/** `ReviewState` (src/lib/review.ts), every value. */
+const REVIEW_STATES = Object.keys({ success: true, failure: true, pending: true } satisfies Record<ReviewState, true>);
+/** `ProofExecOutcome` (src/lib/review.ts), every value: the `satisfies` fails the build when the type gains one. */
+const PROOF_EXEC_OUTCOMES = Object.keys({
+  executed_pass: true, executed_fail: true, not_executable: true, exec_error: true, cannot_evaluate: true,
+  inconclusive_load: true, sandbox_start_failed: true, executed_stale: true, base_unreadable: true, not_yet_built: true,
+  stale_self_path: true,
+} satisfies Record<ProofExecOutcome, true>);
+const REVIEWER_CODE_STATUSES = Object.keys({ fresh: true, stale: true, unreadable: true } satisfies Record<ReviewerCodeReading["status"], true>);
+
+const nullableString: Kind = { nullable: "string", what: "a string" };
+/** `ReviewEvaluatorProvenance` (src/lib/review.ts): each key it declares, each a string or null. */
+const PROVENANCE: Schema = {
+  provider: nullableString, requestedModel: nullableString, servedModel: nullableString, effort: nullableString,
+  sessionId: nullableString, routedModel: { optional: nullableString }, selectionAssignmentId: { optional: nullableString },
 };
-/** `ReviewerCodeReading`: only a fresh sha may be posted, so a fresh reading must name one. */
-const REVIEWER_CODE = { by: "status", variants: { fresh: { codeSha: "sha" }, stale: {}, unreadable: {} } } as const;
+/** `CriterionVerdict` (src/lib/review.ts): its required keys and its scalar optional ones. */
+const CRITERION: Schema = {
+  claim: "string", proof: "text", met: "boolean", reason: "text",
+  proof_exec: { oneOf: PROOF_EXEC_OUTCOMES, what: "a proof outcome" },
+  floorMet: { optional: "boolean" }, holdout: { optional: "boolean" }, clauseChars: { optional: "count" },
+  loadError: { optional: "text" }, reviewerUnavailable: { optional: "text" }, proofFailureOutput: { optional: "text" },
+  failureTail: { optional: "text" }, followUp: { optional: "text" },
+};
+/** `ReviewVerdict` (src/lib/review.ts): its required keys and its scalar optional ones. */
+const VERDICT: Schema = {
+  state: { oneOf: REVIEW_STATES, what: "a review state" }, summary: "text", testTheater: "boolean",
+  floorDegraded: "boolean", capped: "boolean", keywordOnly: "boolean", planOnly: "boolean",
+  criteria: { array: { object: CRITERION } },
+  floorState: { optional: { oneOf: REVIEW_STATES, what: "a review state" } }, cannotEvaluate: { optional: "boolean" },
+  criteriaTampered: { optional: "boolean" }, proofSandboxDegraded: { optional: "text" }, proofCpuWaitMs: { optional: "count" },
+  proofUniqueRuns: { optional: "count" }, proofReuses: { optional: "count" }, overturnedToUnmet: { optional: "count" },
+  overturnedToMet: { optional: "count" },
+};
+/** `ReviewerCodeReading`: each status with exactly its own keys. */
+const REVIEWER_CODE: Kind = { by: "status", variants: {
+  fresh: { status: "string", codeSha: "sha" },
+  stale: { status: "string", codeSha: "sha", reason: "string" },
+  unreadable: { status: "string", reason: "string" },
+} };
 const RECORD: Schema = {
-  pr_url: "string", owner: "string", repo: "string", pr_number: "positive integer", head_sha: "sha", ["task_id"]: "string",
-  review_input_digest: { nullable: "string", what: "a digest" },
-  review_decision_digest: { nullable: "string", what: "a digest" },
+  version: "positive integer",
+  pr_url: "string", owner: "string", repo: "string", pr_number: "positive integer", head_sha: "sha",
+  request_head_sha: "sha", ["task_id"]: "string", review_input_digest: "digest",
+  review_decision_digest: { nullable: "digest", what: "a digest" },
   reviewer_code: REVIEWER_CODE, reviewer_outcome: "string",
-  evaluator_provenance: { nullable: { object: PROVENANCE }, what: "an object" },
+  evaluator_provenance: { nullable: { object: PROVENANCE, closed: true }, what: "an object" },
   withheld: { nullable: "string", what: "a reason" }, verdict: { object: VERDICT },
-  recorded_at: "string", recorded_host: "string",
+  recorded_at: "timestamp", recorded_host: "string",
 };
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+const SCALAR: Record<string, [(value: unknown) => boolean, string]> = {
+  string: [(v) => typeof v === "string" && v !== "", "a non-empty string"],
+  text: [(v) => typeof v === "string", "text"],
+  boolean: [(v) => typeof v === "boolean", "a boolean"],
+  sha: [(v) => typeof v === "string" && SHA.test(v), "a full sha"],
+  digest: [(v) => typeof v === "string" && DIGEST.test(v), "a sha-256 hex digest"],
+  timestamp: [(v) => typeof v === "string" && !Number.isNaN(Date.parse(v)) && new Date(v).toISOString() === v, "an ISO timestamp"],
+  "positive integer": [(v) => Number.isInteger(v) && (v as number) > 0, "a positive integer"],
+  count: [(v) => Number.isInteger(v) && (v as number) >= 0, "a count"],
+};
+
 /** The first gap between `value` (at `at`) and `kind`, or undefined when it conforms. */
 function kindGap(value: unknown, kind: Kind, at: string): string | undefined {
-  if (kind === "string") return typeof value === "string" && value !== "" ? undefined : `${at} is not a non-empty string`;
-  if (kind === "text") return typeof value === "string" ? undefined : `${at} is not text`;
-  if (kind === "boolean") return typeof value === "boolean" ? undefined : `${at} is not a boolean`;
-  if (kind === "sha") return typeof value === "string" && SHA.test(value) ? undefined : `${at} is not a full sha`;
-  if (kind === "positive integer") return Number.isInteger(value) && (value as number) > 0 ? undefined : `${at} is not a positive integer`;
+  if (typeof kind === "string") {
+    const [ok, what] = SCALAR[kind]!;
+    return ok(value) ? undefined : `${at} is not ${what}`;
+  }
+  if ("optional" in kind) return kindGap(value, kind.optional, at);
   if ("nullable" in kind) {
     if (value === null) return undefined;
-    const inner = kindGap(value, kind.nullable, at);
     // A present object names its own first gap; any other wrong value is neither null nor the kind.
-    return inner === undefined || (typeof kind.nullable === "object" && "object" in kind.nullable && isObject(value)) ? inner
-      : `${at} is neither null nor ${kind.what}`;
+    if (typeof kind.nullable === "object" && "object" in kind.nullable && isObject(value)) return kindGap(value, kind.nullable, at);
+    return kindGap(value, kind.nullable, at) === undefined ? undefined : `${at} is neither null nor ${kind.what}`;
   }
-  if ("oneOf" in kind) return kind.oneOf.includes(value as string) ? undefined : `${at} ${JSON.stringify(value)} is not ${kind.what}`;
+  if ("oneOf" in kind) {
+    return typeof value === "string" && kind.oneOf.includes(value) ? undefined : `${at} ${JSON.stringify(value)} is not ${kind.what}`;
+  }
   if ("array" in kind) {
     if (!Array.isArray(value)) return `${at} is not a list`;
     for (const [i, item] of value.entries()) {
-      const gap = isObject(item) ? schemaGap(item, kind.array, `${at}[${i}]`) : `${at}[${i}] is not an object`;
+      const gap = kindGap(item, kind.array, `${at}[${i}]`);
       if (gap !== undefined) return gap;
     }
     return undefined;
   }
   if (!isObject(value)) return `${at} is not an object`;
-  if ("object" in kind) return schemaGap(value, kind.object, at);
-  const variant = kind.variants[String(value[kind.by])];
-  if (variant === undefined) return `${at}.${kind.by} ${JSON.stringify(value[kind.by])} is not one of ${Object.keys(kind.variants).join(", ")}`;
-  // Keys every variant may carry: a sha and a reason, checked whenever present.
-  if (value.codeSha !== undefined && kindGap(value.codeSha, "sha", `${at}.codeSha`) !== undefined) return `${at}.codeSha is not a full sha`;
-  if (value.reason !== undefined && typeof value.reason !== "string") return `${at}.reason is not text`;
-  const gap = schemaGap(value, variant, at);
-  return gap === undefined ? undefined : `a ${String(value[kind.by])} ${at}: ${gap}`;
+  if ("object" in kind) return schemaGap(value, kind.object, at, kind.closed === true);
+  const tag = value[kind.by];
+  const variant = typeof tag === "string" && Object.hasOwn(kind.variants, tag) ? kind.variants[tag] : undefined;
+  if (variant === undefined) {
+    return `${at}.${kind.by} ${JSON.stringify(tag)} is not one of ${Object.keys(kind.variants).join(", ")}`;
+  }
+  const gap = schemaGap(value, variant, at, true);
+  return gap === undefined ? undefined : `a ${tag} ${at}: ${gap}`;
 }
 
-function schemaGap(value: Record<string, unknown>, schema: Schema, at: string): string | undefined {
+function schemaGap(value: Record<string, unknown>, schema: Schema, at: string, closed: boolean): string | undefined {
+  const path = (key: string) => at === "" ? key : `${at}.${key}`;
   for (const [key, kind] of Object.entries(schema)) {
-    const path = at === "" ? key : `${at}.${key}`;
-    if (!(key in value)) return `missing ${path}`;
-    const gap = kindGap(value[key], kind, path);
+    if (!Object.hasOwn(value, key)) {
+      if (typeof kind === "object" && "optional" in kind) continue;
+      return `missing ${path(key)}`;
+    }
+    const gap = kindGap(value[key], kind, path(key));
     if (gap !== undefined) return gap;
+  }
+  if (closed) {
+    const unknown = Object.keys(value).find((key) => !Object.hasOwn(schema, key));
+    if (unknown !== undefined) return `unknown field ${path(unknown)}`;
   }
   return undefined;
 }
 
-/** Every field the posting host relies on is checked here, against {@link RECORD}; anything else refuses, naming the
- *  first gap. */
-export function parseReviewDecisionRecord(text: string): ReviewDecisionRecordRead {
+/** W1-T15438 C5: the first way `record` is not bound to `request`, or undefined when it answers it. */
+function bindingGap(record: ReviewDecisionRecord, request: ReviewDecisionRequest): string | undefined {
+  const pairs: Array<[string, unknown, unknown]> = [
+    ["owner", record.owner, request.owner], ["repo", record.repo, request.repo],
+    ["pr_number", record.pr_number, request.prNumber], ["request_head_sha", record.request_head_sha, request.headSha],
+    ["review_input_digest", record.review_input_digest, request.inputDigest],
+  ];
+  const differs = pairs.find(([, got, want]) => got !== want);
+  if (differs !== undefined) {
+    return `the record answers another request: its ${differs[0]} is ${JSON.stringify(differs[1])}, ` +
+      `this request's is ${JSON.stringify(differs[2])}`;
+  }
+  if (!record.pr_url.endsWith(`/${record.owner}/${record.repo}/pull/${record.pr_number}`)) {
+    return `the record's pr_url ${record.pr_url} is not PR ${record.owner}/${record.repo}#${record.pr_number}`;
+  }
+  return undefined;
+}
+
+/** Every field the posting host relies on is checked here, against {@link RECORD}, and the record must answer
+ *  `request`: anything else refuses, naming the first gap. There is no unbound read. */
+export function parseReviewDecisionRecord(text: string, request: ReviewDecisionRequest): ReviewDecisionRecordRead {
   let value: unknown;
   try { value = JSON.parse(text); } catch (error) { return { ok: false, reason: `not JSON: ${String((error as Error)?.message ?? error)}` }; }
   if (!isObject(value)) return { ok: false, reason: "not an object" };
   if (value.version !== REVIEW_DECISION_RECORD_VERSION) return { ok: false, reason: `unknown version ${JSON.stringify(value.version)}` };
-  const gap = schemaGap(value, RECORD, "");
-  return gap === undefined ? { ok: true, record: value as unknown as ReviewDecisionRecord } : { ok: false, reason: gap };
+  const gap = schemaGap(value, RECORD, "", true);
+  if (gap !== undefined) return { ok: false, reason: gap };
+  const record = value as unknown as ReviewDecisionRecord;
+  const unbound = bindingGap(record, request);
+  return unbound === undefined ? { ok: true, record } : { ok: false, reason: unbound };
 }
 
-export function readReviewDecisionRecord(path: string, read: (path: string) => string = (p) => readFileSync(p, "utf8")): ReviewDecisionRecordRead {
+/** The posting host's read of a record for the request it serves (W1-T15439): refused unless the record answers it. */
+export function readReviewDecisionRecord(path: string, request: ReviewDecisionRequest,
+  read: (path: string) => string = (p) => readFileSync(p, "utf8")): ReviewDecisionRecordRead {
   let text: string;
   try { text = read(path); } catch (error) { return { ok: false, reason: `unreadable: ${String((error as Error)?.message ?? error)}` }; }
-  return parseReviewDecisionRecord(text);
+  return parseReviewDecisionRecord(text, request);
 }

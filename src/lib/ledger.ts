@@ -346,6 +346,16 @@ function withdrawAppendedRow(path: string, appendFd: number, offset: bigint, len
   }
 }
 
+const NEWLINE = Buffer.from("\n", "utf8");
+
+/** W1-T15438 C2: whether the file open at `fd` ends in a row with no newline: the mark of an earlier short write. */
+function endsUnterminated(fd: number): boolean {
+  const { size } = fstatSync(fd, { bigint: true });
+  if (size === 0n) return false;
+  const tail = Buffer.alloc(1);
+  return readSync(fd, tail, 0, 1, size - 1n) === 1 && tail[0] !== 0x0a;
+}
+
 export function appendLedger(path: string, line: LedgerLine, opts: AppendLedgerOptions = {}): void {
   appendLedgerWhole(path, line, opts);
 }
@@ -399,12 +409,16 @@ export function appendLedgerWhole(path: string, line: LedgerLine, opts: AppendLe
   const fd = openLedgerForAppend(path, opts.expectedLiveVersion);
   try {
     const checkedSize = opts.expectedLiveVersion === undefined ? undefined : verifyLedgerBeforeAppend(fd, opts.expectedLiveVersion);
-    const written = writeSync(fd, buf, 0, buf.length);
-    whole = written === buf.length;
-    if (checkedSize !== undefined && written === buf.length) verifyAppendAtCheckedSize(path, fd, checkedSize, buf);
-    if (written !== buf.length) {
+    // W1-T15438 C2: a short write by an earlier append leaves the live tail unterminated, and a row appended after it
+    // joins that tail into one line the readers drop as torn. This row's own write opens with the missing newline, so
+    // a torn row can never swallow the next one. (A checked append already refuses an unterminated tail.)
+    const out = checkedSize === undefined && endsUnterminated(fd) ? Buffer.concat([NEWLINE, buf]) : buf;
+    const written = writeSync(fd, out, 0, out.length);
+    whole = written === out.length;
+    if (checkedSize !== undefined && whole) verifyAppendAtCheckedSize(path, fd, checkedSize, buf);
+    if (!whole) {
       console.error(
-        `ledger: short write for ${path} (${written}/${buf.length} bytes written) — ` +
+        `ledger: short write for ${path} (${written}/${out.length} bytes written) — ` +
           `the record may be torn; see readLedgerLines' torn-line handling`,
       );
     }
