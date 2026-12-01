@@ -13,6 +13,10 @@
  * W1-T15291: the next free worker goes to the oldest waiter, by wait alone. A green head outranks build demand only if it
  * began waiting no later than the build did (a tie goes to the review); a NEW fix round yields to build demand that began
  * before its pull request's wait. The daemon records when build demand began; with none, every answer is W1-T12712's.
+ *
+ * W1-T15456 (operator 2026-11-30 20:55Z: "slow builders to create more room for reviewers and fixers"): a green head
+ * past one cadence now holds a new build however long the build has waited, so reviews always go before builds. Fix
+ * rounds and builds still take turns by wait (the fix-side mirror above), so neither starves the other.
  */
 import { fixedClock } from "./clock.js";
 import { priorBlockersFromLedger } from "./pr-blocker.js";
@@ -30,21 +34,19 @@ export const PRECEDENCE_WIDTH_REASON = "host-worker-budget";
 const buildWaitedLonger = (waiterSinceMs: number, buildWaitingSinceMs: number | undefined): boolean =>
   buildWaitingSinceMs !== undefined && Number.isFinite(buildWaitingSinceMs) && buildWaitingSinceMs < waiterSinceMs;
 
-/** The heads that take the next free worker before the build: past one cadence, and waiting no less long than it. */
-const outrankingHeads = (heads: readonly WaitingGreenHead[], nowMs: number, cadenceMs: number,
-  buildWaitingSinceMs: number | undefined): WaitingGreenHead[] =>
-  heads.filter((head) => nowMs - head.sinceMs > cadenceMs && !buildWaitedLonger(head.sinceMs, buildWaitingSinceMs));
+/** W1-T15456: the heads that take the next free worker before a build: every head past one cadence, whatever the build waited. */
+const outrankingHeads = (heads: readonly WaitingGreenHead[], nowMs: number, cadenceMs: number): WaitingGreenHead[] =>
+  heads.filter((head) => nowMs - head.sinceMs > cadenceMs);
 
 /** Pure. `yield` when the width decision's reason is host-worker-budget and a green head has waited for review longer
- *  than one cadence and no less long than the build demand (`buildWaitingSinceMs`, absent when nothing is stamped);
- *  `proceed` otherwise (and for a cadence that is not positive). */
+ *  than one cadence, however long build demand (`buildWaitingSinceMs`) has waited (W1-T15456); `proceed` otherwise (and
+ *  for a cadence that is not positive). */
 export function reviewPrecedence(input: {
   waitingGreenHeads: readonly WaitingGreenHead[]; cadenceMs: number; nowMs: number; widthReason: string | undefined;
   buildWaitingSinceMs?: number;
 }): ReviewPrecedence {
   if (input.widthReason !== PRECEDENCE_WIDTH_REASON || !(input.cadenceMs > 0)) return "proceed";
-  return outrankingHeads(input.waitingGreenHeads, input.nowMs, input.cadenceMs, input.buildWaitingSinceMs).length > 0
-    ? "yield" : "proceed";
+  return outrankingHeads(input.waitingGreenHeads, input.nowMs, input.cadenceMs).length > 0 ? "yield" : "proceed";
 }
 
 type Row = Record<string, unknown>;
@@ -94,8 +96,7 @@ function decideReviewPrecedence(lane: PrecedenceLane, surface: string, reading: 
     heldSpells.delete(lane);
     return { decision, waiting: [] };
   }
-  // The build's wait decides WHETHER to yield; once it yields, the hold names every head past one cadence, as on
-  // origin/main (W1-T12712), not only the heads that outrank the build.
+  // W1-T15456: every head past one cadence holds the build, so the hold names them all, as W1-T12712 did.
   const waiting = heads.filter((head) => nowMs - head.sinceMs > cadenceMs);
   if (!heldSpells.has(lane)) {
     heldSpells.add(lane);
@@ -164,7 +165,8 @@ export function yieldingFixClaim<P extends { prNumber: number }>(surface: string
 
 /** The daemon's build dispatch: a `REVIEW` hold for a new batch or lane refill while the newest sweep reading yields.
  *  A reading older than two cadences is not evidence of a wait: it holds nothing. Other surfaces are never held.
- *  W1-T15291: `buildWaitingSinceMs` is when the daemon's build demand began; a head that began waiting later does not hold. */
+ *  W1-T15291: `buildWaitingSinceMs` is when the daemon's build demand began; W1-T15456: the held row carries it as evidence,
+ *  and it no longer lets a build pass a waiting head. */
 export function reviewPrecedenceHold(surface: string, now: number | (() => number), cadenceMs: number, log?: Log,
   buildWaitingSinceMs?: number):
   { control: "REVIEW"; detail: string; reason: string } | undefined {
