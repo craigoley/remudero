@@ -245,7 +245,12 @@ test("the plan merge-safety reading carries the same compares' own-files lists, 
   const { rest, reads } = fakeRest(fileRows(["src/run-task.ts", "plan/tasks.d/W1-T9082.yaml"]), fileRows(["src/run-task.ts"]));
   const git = () => ({ status: 128, stdout: "" });
   const readings = runStepsSync(safety.readPlanMergeSafetySteps(TARGET, rest, git));
-  assert.deepEqual(readings.ownFiles, { prFiles: ["src/run-task.ts"], mainFiles: { files: ["src/run-task.ts"], truncated: false } });
+  assert.deepEqual(readings.ownFiles, {
+    prFiles: ["src/run-task.ts"],
+    mainFiles: { files: ["src/run-task.ts"], truncated: false },
+    // W1-T15577: the hunk-level shadow verdict rides on the same reading; these rows carry no status or patch.
+    hunkShadow: { verdict: "refresh", why: "a shared file's status is unread", files: ["src/run-task.ts"] },
+  });
   assert.deepEqual(readings.prPlanPaths, ["plan/tasks.d/W1-T9082.yaml"]);
   assert.equal(reads.length, 3);
 });
