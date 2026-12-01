@@ -1,7 +1,8 @@
 import { fixedClock } from "./clock.js";
 import { judgeFixProgress, type FixProgressInput, type FixProgressJudge, type FixProgressResult } from "./fix-progress-judge.js";
 import {
-  BLOCKER_CLEARED_STEP, blockerClearedRow as ledgerBlockerClearedRow, blockerEpisodeKey, blockerEpisodes as ledgerBlockerEpisodes,
+  BLOCKER_CLEARED_STEP, BLOCKER_OPEN_STEP, blockerClearedRow as ledgerBlockerClearedRow, blockerEpisodeKey,
+  blockerEpisodes as ledgerBlockerEpisodes,
   type BlockerEpisode as LedgerBlockerEpisode, type BlockerEpisodes,
 } from "./ledger.js";
 import { quantile } from "./model-canary-metrics.js";
@@ -147,19 +148,31 @@ export interface PriorBlocker {
 export const HEAD_SCOPED_BLOCKERS: ReadonlySet<PrBlocker> = new Set<PrBlocker>(["awaiting-review", "awaiting-arm"]);
 
 export function priorBlockersFromLedger(lines: readonly Record<string, unknown>[]): Map<number, PriorBlocker> {
-  const byPr = new Map<number, PriorBlocker>();
+  const byPr = new Map<number, PriorBlocker & { atMs: number }>();
+  // W1-T15382: a PR's terminal row ends its blocker clock, so a PR reopened at the same head starts a new episode
+  // rather than inheriting the closed one's blocker_since (which would make both episodes one dwell sample).
+  const endedAt = new Map<number, number>();
   for (const row of lines) {
-    if (row.step !== "sweep.disposed" || typeof row.pr_number !== "number" ||
-        !PR_BLOCKERS.includes(row.blocker as PrBlocker)) continue;
+    if (typeof row.pr_number !== "number") continue;
+    const atMs = typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
+    if (row.step === "pr.terminal") {
+      if (Number.isFinite(atMs) && !(atMs <= (endedAt.get(row.pr_number) ?? -Infinity))) endedAt.set(row.pr_number, atMs);
+      continue;
+    }
+    if (row.step !== "sweep.disposed" || !PR_BLOCKERS.includes(row.blocker as PrBlocker)) continue;
     const since = typeof row.blocker_since === "string" && Number.isFinite(Date.parse(row.blocker_since))
       ? row.blocker_since : undefined;
     byPr.set(row.pr_number, {
-      blocker: row.blocker as PrBlocker, since,
+      blocker: row.blocker as PrBlocker, since, atMs,
       ...(row.blocker_since_source === "first-seen" ? { sinceSource: "first-seen" } : {}),
       ...(typeof row.head_sha === "string" ? { headSha: row.head_sha } : {}),
     });
   }
-  return byPr;
+  const prior = new Map<number, PriorBlocker>();
+  for (const [pr, { atMs, ...row }] of byPr) {
+    if (!(atMs <= (endedAt.get(pr) ?? -Infinity))) prior.set(pr, row);
+  }
+  return prior;
 }
 
 /** W1-T10266 — a plan-only PR red on a plan violation with no plan-repair lane able to act had owner NONE, so nothing
@@ -197,7 +210,7 @@ export type BlockerDwell = ReadonlyMap<PrBlocker, readonly number[]>;
 
 /** W1-T15382 — the episode reader lives in ledger.ts so rotation can summarize episodes without importing this module's
  *  judges into the baked supervisor's closure; here it is narrowed to {@link PR_BLOCKERS}. */
-export { BLOCKER_CLEARED_STEP, blockerEpisodeKey };
+export { BLOCKER_CLEARED_STEP, BLOCKER_OPEN_STEP, blockerEpisodeKey };
 export type BlockerEpisode = LedgerBlockerEpisode<PrBlocker>;
 const isPrBlocker = (value: unknown): value is PrBlocker => PR_BLOCKERS.includes(value as PrBlocker);
 export function blockerEpisodes(lines: readonly Record<string, unknown>[]): BlockerEpisodes<PrBlocker> {

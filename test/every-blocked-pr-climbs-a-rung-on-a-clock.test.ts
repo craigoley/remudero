@@ -304,3 +304,25 @@ test("W1-T15382 criterion 3: adaptive WIP and the sweep rung read one dwell dead
   assert.deepEqual({ age_min: slo?.extra.age_min, rung: slo?.extra.rung === undefined ? undefined : "taken" },
     { age_min: ageMin, rung: "taken" }, "the sweep judges the 25-minute base-red hold past base-red's 19-minute deadline");
 });
+
+test("W1-T15382 criterion 3: adaptive WIP and the sweep rung read one dwell deadline — a dirty PR whose only red is commitlint", async (t) => {
+  // Its only red is a metadata check, so the pass records plan-proof-unrunnable (a metadata repair is due); the SLO
+  // lookup must judge it by that class's deadline and clock, not as a conflict past conflict's short p95.
+  const dwell = [...clearedDwell("conflict", 1, 7000), ...clearedDwell("plan-proof-unrunnable", 120, 8000)];
+  assert.equal(blockerDeadlineMs(blockerDwellFromLedger(dwell), "conflict"), 19 * MIN, "setup sanity: conflict's measured p95");
+  assert.equal(blockerDeadlineMs(blockerDwellFromLedger(dwell), "plan-proof-unrunnable"), 138 * MIN,
+    "setup sanity: plan-proof-unrunnable's measured p95");
+  const ageMin = 25;
+  // The last pass recorded conflict 25 minutes ago, past conflict's 19-minute p95, before the commitlint red was read.
+  const prior = { step: "sweep.disposed", pr_number: 8954, blocker: "conflict", blocker_since: stamp(-ageMin * MIN),
+    ts: stamp(-MIN), head_sha: "old-head" };
+  const f = fixture(t, ageMin, [prior], dwell);
+  f.rows.splice(f.rows.findIndex(r => r.step === "sweep.disposed" && r.blocker === "strikes-exhausted"), 1);
+  await f.sweep([basePr({ mergeState: "dirty", priorStrikes: 0, headRefName: "contributor-branch",
+    ciFailures: [{ name: "commitlint", logTail: "✖ header must not be longer than 100 characters\n" }] })]);
+  const recorded = f.rows.findLast(r => r.step === "sweep.disposed" && r.pr_number === 8954)!;
+  assert.equal(recorded.blocker, "plan-proof-unrunnable", "setup sanity: the pass records the metadata wait");
+  assert.equal(f.logs.some(l => l.step === "sweep.slo_rung" && l.extra.pr === 8954), false,
+    "the pass judges the PR by the class it records, a fresh metadata wait, so no conflict rung is taken");
+  assert.equal(recorded.blocker_since, stamp(0), "and the recorded metadata wait's clock starts at this pass");
+});

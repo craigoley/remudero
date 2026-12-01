@@ -25844,11 +25844,16 @@ async function runSweepPinned(
   const baseRedStandDownPrs = new Set<number>();
   // W1-T15382: the blocker facts a pass reads before it acts. The recorded row and the SLO lookup both take them, so the
   // deadline and age the sweep judges a PR by belong to the class the WIP governor reads back from that row.
+  // A metadata-only red (a commit title, say) waits on its metadata repair: plan-proof-unrunnable, as the row records.
+  const metadataWaitOf = (pr: OpenPrView, extraDisposedFields?: Record<string, unknown>): boolean =>
+    metadataOnlyRed(pr) !== undefined && !metadataRedRuledOut(ledgerLines, pr) &&
+    extraDisposedFields?.metadata_repair_outcome !== "not-metadata";
   const blockerFactsBeforeAction = (pr: OpenPrView, disposition: Disposition):
-    Pick<BlockerFacts, "baseRedStandDown" | "baseCaused" | "strikesExhausted"> => ({
+    Pick<BlockerFacts, "baseRedStandDown" | "baseCaused" | "strikesExhausted" | "planProofUnrunnable"> => ({
     baseRedStandDown: baseRedStandDownPrs.has(pr.prNumber),
     baseCaused: isBlockedCi(pr) && classifyRedCause(pr, openPrs) === "base-caused",
     strikesExhausted: disposition === "blocked-ambiguous" && isFixStrikeExhausted(pr, policy),
+    planProofUnrunnable: metadataWaitOf(pr),
   });
   const incidentHeldPrs = new Set<number>(); // W1-T5939: blocker reads awaiting-ci, so no stage stall escalates
   const infrastructureBlockerByPr = new Map<number, PrBlocker>(); // W1-T9932: a plan-only infra red's re-run or escalation
@@ -27576,8 +27581,7 @@ async function runSweepPinned(
     // main walk's "blocked-fixable" arm.
     extraDisposedFields: Record<string, unknown> | undefined = undefined,
   ): Promise<void> {
-    const metadataWait = metadataOnlyRed(pr) !== undefined && !metadataRedRuledOut(ledgerLines, pr) &&
-      extraDisposedFields?.metadata_repair_outcome !== "not-metadata";
+    const metadataWait = metadataWaitOf(pr, extraDisposedFields);
     let reviewerWithheld = false;
     let blockerReadFailure: { reason: string } | undefined;
     const reviewDisposition = isReviewLaneDisposition(disposition);

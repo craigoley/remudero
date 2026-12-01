@@ -667,6 +667,7 @@ export function isDispatchPickWait(value: unknown): value is number {
  * derives membership from consumers. W1-T244: docs/forensics/ledger.md#decision_relevant_ledger_steps. */
 export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "sweep.blocker_cleared", // W1-T15382: each blocker class's SLO deadline is the p95 of these cleared dwell episodes.
+  "sweep.blocker_open", // W1-T15382: an episode still open when rotation pruned its polls, so a later end can close it.
   "auto_triage.run_failed", // W1-T9853: failedFireBackoff derives the per-entry retry from these rows.
   "retro_triggered", // W1-T9119: the retro cadence reader learns the persistent-deferral interval from these rows.
   "implement.preopen_gate", // preopen-gate.ts counts the fleet streak across rotations.
@@ -1570,6 +1571,9 @@ const isRecordedBlocker = (value: unknown): value is string => typeof value === 
  *  keeps one `sweep.disposed` row per PR and head and carry prunes a merged PR's rows, so the polls an episode was
  *  derived from do not survive: this row does. */
 export const BLOCKER_CLEARED_STEP = "sweep.blocker_cleared";
+/** W1-T15382 — an episode still open when rotation pruned the polls it was derived from: its class and start, carried
+ *  forward as one row so whichever row later ends it (another class, a merge, a terminal receipt) still can. */
+export const BLOCKER_OPEN_STEP = "sweep.blocker_open";
 
 /** One dwell episode: a PR held by one blocker class from `startMs` until `endMs` (absent while it is still open). */
 export interface BlockerEpisode<B extends string = string> {
@@ -1617,10 +1621,18 @@ export function blockerEpisodes<B extends string>(lines: readonly Record<string,
     const key = blockerEpisodeKey(episode);
     if (!summarized.has(key)) cleared.set(key, { ...episode, endMs, endedBy, ...(inferred ? { endInferred: true as const } : {}) });
   };
+  // The union is not in file order, and an open-episode row stands at its episode's start: read rows in time order.
+  const timed: { row: Record<string, unknown>; pr: number; atMs: number }[] = [];
   for (const row of lines) {
     // Carry keys a merge by pr_url, and a merge receipt may carry no pr_number: read the number from the url then.
     const pr = typeof row.pr_number === "number" ? row.pr_number : prNumberOfUrl(row.pr_url);
     if (pr === undefined) continue;
+    const atMs = row.step === BLOCKER_OPEN_STEP ? parsedMs(row.blocker_since)
+      : row.step === BLOCKER_CLEARED_STEP ? -Infinity : parsedMs(row.ts);
+    if (row.step === BLOCKER_CLEARED_STEP || Number.isFinite(atMs)) timed.push({ row, pr, atMs });
+  }
+  timed.sort((a, b) => a.atMs - b.atMs);
+  for (const { row, pr, atMs } of timed) {
     if (row.step === BLOCKER_CLEARED_STEP) {
       const startMs = parsedMs(row.blocker_since);
       const endMs = parsedMs(row.cleared_at);
@@ -1635,8 +1647,6 @@ export function blockerEpisodes<B extends string>(lines: readonly Record<string,
       cleared.set(key, episode);
       continue;
     }
-    const atMs = parsedMs(row.ts);
-    if (!Number.isFinite(atMs)) continue;
     if (row.step === PR_TERMINAL_STEP) {
       const endedAt = parsedMs(row.state === "merged" ? row.merged_at : row.closed_at);
       const real = Number.isFinite(endedAt) && endedAt <= atMs;
@@ -1658,7 +1668,7 @@ export function blockerEpisodes<B extends string>(lines: readonly Record<string,
       }
       continue;
     }
-    if (row.step !== "sweep.disposed" || !isBlocker(row.blocker)) continue;
+    if ((row.step !== "sweep.disposed" && row.step !== BLOCKER_OPEN_STEP) || !isBlocker(row.blocker)) continue;
     const blocker = row.blocker;
     const current = open.get(pr);
     if (current?.blocker === blocker) continue;
@@ -1684,6 +1694,9 @@ export function blockerEpisodes<B extends string>(lines: readonly Record<string,
     if (open.get(episode.pr) !== undefined && blockerEpisodeKey(open.get(episode.pr)!) === key) open.delete(episode.pr);
   }
   return { cleared, open, summarized };
+}
+export function blockerOpenRow(episode: BlockerEpisode): { step: string } & Record<string, unknown> {
+  return { step: BLOCKER_OPEN_STEP, pr_number: episode.pr, blocker: episode.blocker, blocker_since: fixedClock(episode.startMs).iso() };
 }
 export function blockerClearedRow(episode: BlockerEpisode & { endMs: number }): { step: string } & Record<string, unknown> {
   return {
@@ -2536,6 +2549,15 @@ function rotateLedgerLocked(
     const { step: _step, ...fields } = blockerClearedRow({ ...episode, endMs: episode.endMs! });
     return fields;
   });
+  // An episode still open whose polls the survivors no longer derive is carried as its class and start.
+  const blockerOpenNotes = [...blockerEpisodesBefore.open.values()].filter((episode) => {
+    const key = blockerEpisodeKey(episode);
+    const after = blockerEpisodesAfter.open.get(episode.pr);
+    return !(after !== undefined && blockerEpisodeKey(after) === key) && !blockerEpisodesAfter.cleared.has(key);
+  }).map((episode) => {
+    const { step: _step, ...fields } = blockerOpenRow(episode);
+    return fields;
+  });
 
   // The pointer sits AFTER the carried prefix: it is a new row, archived by the next rotation.
   const coreContent = keptLines.length > 0 ? keptLines.join("\n") + "\n" : "";
@@ -2566,6 +2588,7 @@ function rotateLedgerLocked(
       : "") +
     reviewMarkers.map((marker) => rotationRow(PLAN_ONLY_REVIEW_MARKER_STEP, marker, nowIso)).join("") +
     blockerClearedNotes.map((fields) => rotationRow(BLOCKER_CLEARED_STEP, fields, nowIso)).join("") +
+    blockerOpenNotes.map((fields) => rotationRow(BLOCKER_OPEN_STEP, fields, nowIso)).join("") +
     (retention.unreadable ? rotationRow("ledger.retained_steps_unreadable", { path: ledgerRetainedStepsPath(path) }, nowIso) : "") +
     (rateBytesPerHour > 0
       ? rotationRow("ledger.rotation_headroom", { rate_bytes_per_hour: rateBytesPerHour, ceiling_bytes: ceilingBytes }, nowIso)

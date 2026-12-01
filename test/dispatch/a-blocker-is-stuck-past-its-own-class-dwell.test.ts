@@ -224,6 +224,42 @@ test("W1-T15382 criterion 1: each blocker class's deadline is the p95 of its own
     assert.deepEqual(blockers.blockerDwellFromLedger(settled).get("awaiting-ci"), [6 * MIN],
       `the episode open at ${name} measures to the merge's own time`);
   }
+  // A conflicted PR closed, reopened at the same head and closed again holds two conflict episodes: the terminal row
+  // ends the first one's clock, so the second starts afresh and is its own sample rather than colliding with the first.
+  const reopenStart = NOW - 10 * 24 * HOUR;
+  const reopenRows: Row[] = [];
+  const poll = (atMs: number) => {
+    const fields = blockers.blockerFields("conflict", blockers.priorBlockersFromLedger(reopenRows).get(960), atMs, false, undefined, "c".repeat(40));
+    reopenRows.push({ ts: iso(atMs), step: "sweep.disposed", pr_number: 960, pr_url: prUrl(960), head_sha: "c".repeat(40), ...fields });
+  };
+  const closed = (atMs: number) => reopenRows.push({ ts: iso(atMs), step: "pr.terminal", pr_number: 960, pr_url: prUrl(960),
+    state: "closed", closed_at: iso(atMs) });
+  poll(reopenStart); poll(reopenStart + 30 * MIN); closed(reopenStart + HOUR);
+  poll(reopenStart + 2 * HOUR); poll(reopenStart + 2 * HOUR + 3 * MIN); closed(reopenStart + 2 * HOUR + 5 * MIN);
+  assert.equal(reopenRows.at(-3)!.blocker_since, iso(reopenStart + 2 * HOUR), "the reopened PR's conflict clock starts at its reopening");
+  const recordedTwice = [...reopenRows, ...[...blockers.blockerEpisodes(reopenRows).cleared.values()]
+    .map(e => ({ ts: iso(NOW), ...blockers.blockerClearedRow({ ...e, endMs: e.endMs! }) }))];
+  for (const rows of [reopenRows, recordedTwice]) {
+    assert.deepEqual(blockers.blockerDwellFromLedger(rows).get("conflict"), [HOUR, 5 * MIN],
+      "each conflict episode of the reopened PR is its own sample");
+  }
+  // The sweep arms a PR and polls it armed-idle at the same head; rotation keeps one poll per head (the acted arm row)
+  // before merge reconciliation, so the armed-idle episode is carried as its class and start, and the terminal receipt
+  // that arrives later still closes it at the merge.
+  const armStart = NOW - 9 * 24 * HOUR;
+  const armExtra = { pr_url: prUrl(970), head_sha: "d".repeat(40), run_id: "r", task_id: "SWEEP" };
+  const armRows: Row[] = [
+    disposed(970, "awaiting-arm", armStart, armStart, { ...armExtra, acted: true, disposition: "mergeable" }),
+    ...range(29, MIN).map(offset => disposed(970, "armed-idle", armStart + MIN + offset, armStart + MIN, { ...armExtra, acted: false })),
+  ];
+  const armTerminal: Row = { ts: iso(armStart + 31 * MIN), run_id: "r", task_id: "SWEEP", step: "pr.terminal", pr_number: 970,
+    pr_url: prUrl(970), state: "merged", merged_at: iso(armStart + 31 * MIN) };
+  const armLive = rotated(armRows);
+  assert.equal(armLive.some(r => r.step === "sweep.disposed" && r.pr_number === 970 && r.blocker === "armed-idle"), false,
+    "setup sanity: rotation kept no armed-idle poll of the armed PR");
+  const armDwell = blockers.blockerDwellFromLedger([...armLive, armTerminal]);
+  assert.deepEqual([armDwell.get("awaiting-arm"), armDwell.get("armed-idle")], [[MIN], [30 * MIN]],
+    "the armed-idle episode open at rotation ends at the later merge, and the arm episode ends when it began");
 });
 
 test("W1-T15382 criterion 2: a cold class falls back to the pooled p95, never a literal", () => {
