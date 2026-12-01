@@ -8,7 +8,7 @@ import { runGardenAsync, type GardenerDeps } from "#src/lib/gardener.js";
 import { machineSplitChildJudge, renderFilingRulingBlock } from "#src/lib/machine-filing-judge.js";
 import { withMovedFromLine } from "#src/lib/plan-task-move.js";
 import { DEFAULT_RISK_POLICY } from "#src/lib/risk-judge.js";
-import { machineAuthorVerifyViolation, taskRulingPin } from "#src/lib/task-linter.js";
+import { lintTask, machineAuthorVerifyViolation, taskRulingPin } from "#src/lib/task-linter.js";
 import { landingIdentity } from "#src/lib/feedback-landing.js";
 import { productionPlanGardenOps, soleTaskId, type PlanOpsRead } from "#src/lib/plan-gardener.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
@@ -109,6 +109,34 @@ test("W1-T15406 criterion 1: a split answer lands the withdrawn parent and child
   assert.ok(!/refusal-amendment/.test(w.landed[1]!.content), "the parent's pointers stay with the parent");
   for (const input of w.landed) assert.equal(parseWhitelistedProof(input.proof)?.kind, "grep");
   assert.ok(!w.rows.some((r) => r.step === "redesign.judged" && r.outcome === "refused"));
+
+  // REPRODUCTION REQUIRED — reviewer-unmet finding: the changed-task lint sees each child
+  // as a new record. Copying a task-wide invariant declaration to both children while assigning
+  // its one acceptance claim to only one child makes the other child's design-invalid by itself.
+  const invariantText = record().replace("  design: |", "  design: |\n    INVARIANT c-holds: the c behavior remains intact");
+  const unsafe = applyRedesignSplit(invariantText, OPS_SHARD, goodSplit, "0123456789abcdef",
+    ["W1-T15510", "W1-T15511"], "2026-11-30");
+  assert.ok(!("refused" in unsafe), "the reproducer drafts the children the production lint would inspect");
+  const unsafeChildren = unsafe.children.map((child) => parseTasksFromYaml(child.text, child.rel)[0]!);
+  const childLint = lintTask(unsafeChildren[1]!, { requireDesignInvariantDeclaration: true });
+  assert.ok(childLint.violations.some((violation) => violation.check === "design-invariant-proof"
+    && /invariant \"c-holds\" has no acceptance claim/.test(violation.message)),
+  "the child's copied design reproduces the production changed-task lint block");
+
+  // Drive the producer named by review: Architect response -> redesign inventory -> split landing.
+  // The refusal must happen before the ops id minter or atomic landing can accept the invalid group.
+  let invariantReservations = 0;
+  const guarded = fixture(t, answer({ verdict: "split", ...goodSplit }), undefined, invariantText);
+  guarded.overrides.prepareSplitMinter = async () => (branch) => {
+    assert.equal(branch, BRANCH);
+    invariantReservations++;
+    return `W1-T${15520 + invariantReservations}`;
+  };
+  await runGardenAsync(redesignGardenSpec(guarded.deps, guarded.overrides, guarded.seam), guarded.deps);
+  assert.deepEqual(guarded.landed, [], "the atomic landing must not receive a child that changed-task lint rejects");
+  assert.equal(invariantReservations, 0, "the inventory refuses the incompatible partition before reserving ids");
+  assert.ok(guarded.rows.some((row) => row.step === "redesign.judged" && row.outcome === "refused"
+    && /design invariant c-holds cannot be split/.test(String(row.reason))));
 });
 
 test("W1-T15406 criterion 2: a split is refused when a claim is dropped or duplicated, a file is added, a child is alone, the record is public or no id can be reserved", async (t) => {
