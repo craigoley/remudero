@@ -7120,6 +7120,7 @@ export async function runDaemon(
   let preparedFreshnessExit: Promise<FreshnessPass> | undefined;
   // W1-T14545: started with the exit's preparation, so the standby boots while this daemon drains.
   let handoffStart: Promise<HandoffAttempt | undefined> | undefined;
+  let cycleTopStandbyReady: Promise<boolean> | undefined;
   let advanceEvidence: { stale_since_ms: number; last_pass_completed_ms: number | null } | undefined;
   const prepareFreshnessExit = async (
     freshness: Extract<DaemonFreshness, { stale: true }>,
@@ -7132,6 +7133,11 @@ export async function runDaemon(
     if (deps.handoff?.enabled() && freshness.restartRequest === undefined &&
         (deps.loadedCodeSha ?? freshness.oldSha) !== freshness.newSha) {
       handoffStart ??= deps.handoff.begin(freshness.newSha);
+    }
+    const plannedExitDrain = dispatchLatchAtMs === undefined && freshness.restartRequest === undefined &&
+      safeHandoverDrain?.newSha === freshness.newSha ? safeHandoverDrain.deadline : undefined;
+    if (plannedExitDrain && handoffStart) {
+      cycleTopStandbyReady ??= handoffStart.then((attempt) => attempt?.ready() ?? false);
     }
     // Install BEFORE the loop stops, so the relaunched process inherits deps matching the new sha (W1-T151).
     if (freshness.installNeeded) {
@@ -7174,10 +7180,12 @@ export async function runDaemon(
     if (!pass.overlapped) { await passWithinLimit(pass); recordPass(); }
     // W1-T5721: protect live fix workers; cadences and CI waits are re-derived after restart.
     // The caller stops its interphase clock before the final pass (W1-T2865).
-    // At cycle top the measured wait applies to the work drain only. The active sweep above keeps its own wait.
-    const measuredExitDrain = dispatchLatchAtMs === undefined && freshness.restartRequest === undefined &&
-      safeHandoverDrain?.newSha === freshness.newSha ? safeHandoverDrain.deadline : undefined;
-    await drainBeforeRestart("daemon.freshness_drain", dispatchLatchAtMs, pass, undefined, measuredExitDrain);
+    // Standby preparation and readiness overlap the sweep and the original cold drain window.
+    // Increase the work wait only after the standby can actually take over.
+    const coldDeadlineAtMs = daemonClock.now() + sweepWallClockBoundMs;
+    const standbyReady = cycleTopStandbyReady ? await cycleTopStandbyReady : false;
+    await drainBeforeRestart("daemon.freshness_drain", dispatchLatchAtMs, pass,
+      cycleTopStandbyReady && !standbyReady ? coldDeadlineAtMs : undefined, standbyReady ? plannedExitDrain : undefined);
     return preExitPass;
   };
   const stopForFreshness = async (
@@ -7186,7 +7194,7 @@ export async function runDaemon(
     const preExitPass = await (preparedFreshnessExit ??= prepareFreshnessExit(freshness, dispatchLatchAtMs, advanceSinceMs));
     // W1-T14545: the drain is done; a ready standby takes over, and anything else is today's exit.
     const handoff = handoffStart ? await handoffStart : undefined;
-    const handedOff = handoff ? await handoff.ready() : false;
+    const handedOff = handoff ? await (cycleTopStandbyReady ?? handoff.ready()) : false;
     const requested = freshness.restartRequest;
     const detail = requested
       ? `restart in place requested by ${requested.origin} at ${requested.requestedAt}`

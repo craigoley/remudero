@@ -148,6 +148,8 @@ async function cycleTopDaemon(input: {
   switchOn?: boolean;
   detachedFix?: boolean;
   activeSweep?: boolean;
+  refuseStandby?: boolean;
+  failReadiness?: boolean;
 }) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15401-cycle-`));
   scratch.push(root);
@@ -189,9 +191,10 @@ async function cycleTopDaemon(input: {
       headroom: () => ({ ok: true, detail: "fixture: 8 GiB free" }),
       begin: async (sha: string) => {
         begun.push(sha);
+        if (input.refuseStandby) return undefined;
         return {
           runId: "standby", pid: undefined, slot: { dir: root, sha },
-          ready: async () => true,
+          ready: async () => !input.failReadiness,
           yieldTo: () => { yielded.push(sha); },
           abort: () => assert.fail("the ready standby should not be aborted"),
         };
@@ -240,6 +243,23 @@ test("W1-T15401 criterion 1: a stale busy daemon hands over once a safe handover
     assert.deepEqual(cycle.yielded, [STALE.newSha], "the standby takes over after the fix settles");
   } finally {
     await cycle.cleanup();
+  }
+
+  for (const standby of [{ refuseStandby: true }, { failReadiness: true }]) {
+    const refused = await cycleTopDaemon({ freshness: STALE, loadedCodeSha: STALE.oldSha, detachedFix: true, ...standby });
+    try {
+      await until(() => refused.rows.some((row) => row.step === "daemon.freshness_drain.started"), "failed standby falls back to a cold drain");
+      const drain = refused.rows.find((row) => row.step === "daemon.freshness_drain.started");
+      assert.deepEqual(refused.begun, [STALE.newSha]);
+      assert.equal(drain?.derived_wait_ms, undefined, "a refused standby does not carry the 900-second measured wait");
+      const summary = await refused.run;
+      const completed = refused.rows.find((row) => row.step === "daemon.freshness_drain.completed");
+      assert.equal(completed?.exit_bound_ms, 50, "the cold drain retains the original sweep bound");
+      assert.equal(summary.handedOff, undefined);
+      assert.deepEqual(refused.yielded, []);
+    } finally {
+      await refused.cleanup();
+    }
   }
 
   const withSweep = await cycleTopDaemon({ freshness: STALE, loadedCodeSha: STALE.oldSha, detachedFix: true, activeSweep: true });
