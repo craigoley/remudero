@@ -163,6 +163,8 @@ import {
   type Proposal,
   releasedHumanTaskIds,
   deriveTaskReferent,
+  askTaskPlan,
+  missingAskTasks,
 } from "./inbox.js";
 import { skillEvalInboxStatus } from "./skill-eval-gate.js";
 
@@ -2243,36 +2245,7 @@ function opsAskTasks(deps: Pick<PanelGraphDeps, "inboxReferentPlan">, plan: Plan
   return { askPlan, askProjection: new Map([...projection, ...rows]) };
 }
 
-function missingAskTasks(plan: Plan, proposals: readonly Proposal[]): Set<string> {
-  const named = new Set<string>();
-  for (const proposal of proposals) {
-    const id = deriveTaskReferent(proposal.id) ?? mechanicalAskPurpose(proposal)?.taskId;
-    if (id !== undefined && !plan.byId.has(id)) named.add(id);
-  }
-  return named;
-}
-
-/** Compose the public plan with only ops tasks named in the full proposal registry. */
-export function askTaskPlan(plan: Plan, proposals: readonly Proposal[], readCombined: () => Plan | undefined): Plan {
-  const named = missingAskTasks(plan, proposals);
-  if (named.size === 0) return plan;
-  const combined = readCombined();
-  const tasks = combined && combined !== plan ? [...named].sort().flatMap(id => combined.byId.get(id) ?? []) : [];
-  if (tasks.length === 0) return plan;
-  const ids = [...new Set(tasks.map(task => task.id))].sort().join("\0");
-  let byCombined = askTaskPlanMemo.get(plan);
-  if (!byCombined) askTaskPlanMemo.set(plan, byCombined = new WeakMap());
-  let byIds = byCombined.get(combined!);
-  if (!byIds) byCombined.set(combined!, byIds = new Map());
-  const cached = byIds.get(ids);
-  if (cached) return cached;
-  const composed = { tasks: [...plan.tasks, ...tasks], byId: new Map([...plan.byId, ...tasks.map(task => [task.id, task] as const)]) };
-  byIds.set(ids, composed);
-  return composed;
-}
-
-// FragmentMemo keys parsed drafts by Plan identity. Keep the composed identity while every source input is stable.
-const askTaskPlanMemo = new WeakMap<Plan, WeakMap<Plan, Map<string, Plan>>>();
+export { askTaskPlan };
 
 /** Read the catalog only when a classified ask names a task absent from the public plan. */
 export async function readAskTaskPlan(plan: Plan, proposals: readonly Proposal[], stateDir: string,
