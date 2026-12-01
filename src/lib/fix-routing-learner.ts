@@ -87,7 +87,9 @@ export type FixContextLevel = (typeof FIX_CONTEXT_LEVELS)[number];
 /** One arm's context evidence: each level's rounds, and `lifted`, their decayed weight taken out of the arm's base. */
 export type FixContextEvidence = Partial<Record<FixContextLevel | "lifted", FixLevelStats>>;
 
-const SHARD_INDEX = /\s*\(?\b\d+\s*(?:\/|of)\s*\d+\)?/g;
+// Only fold the runner's explicit parenthesized shard suffix. Static job names such as
+// "node compatibility 20/22 smoke" are independent checks, not shard indexes.
+const SHARD_INDEX = /\s+\(\s*\d+\s*(?:\/|of)\s*\d+\s*\)$/;
 /** The CodeQL results check, and the per-alert red the sweep names `CodeQL alert #<n> (<rule>)` for the same scanner. */
 const isCodeqlCheck = (folded: string) => folded === "codeql" || /^codeql alert #\d+ \(.+\)$/.test(folded);
 
@@ -218,7 +220,9 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
     // rounds at the same family and round bucket, else the rest of the kind. `lifted` is the decayed weight each
     // takes out of the arm's base, so the base is the arm's record on everything else.
     // This PR's own rounds weigh in full, undecayed: an arm that keeps failing HERE loses its share HERE.
-    if (round.subject !== undefined && (round.subject === target || round.subject === legacyTask)) add("local", 1);
+    // A filed task can have more than one repair PR; prefer the explicit PR identity whenever present.
+    if (round.subject !== undefined && target !== undefined && round.subject === target) add("local", 1);
+    else if (round.subject !== undefined && target === undefined && round.subject === legacyTask) add("local", 1);
     else if (round.family === routed.family && round.bucket === routed.roundBucket) add("family", weight);
     else add("kind", weight);
     add("lifted", weight);
@@ -393,6 +397,10 @@ export function fixRoutingWeights(
   // The row names EVERY arm the evidence holds for a provider in play, drawn or not, so no acceptance rate is hidden.
   for (const stats of evidence.arms) {
     if (seen.has(`${stats.provider}\u0000${stats.model}`) || !served.has(stats.provider)) continue;
+    const key = `${stats.provider}\u0000${stats.model}`;
+    const levels = evidence.context?.levels.get(key);
+    const { alpha, beta } = contextualPosterior(evidence.priorWeight * evidence.priorMean + stats.acceptedWeight,
+      evidence.priorWeight * (1 - evidence.priorMean) + stats.refusedWeight, levels, evidence.priorWeight);
     arms.push({
       provider: stats.provider,
       model: stats.model,
@@ -400,9 +408,10 @@ export function fixRoutingWeights(
       acceptedWeight: stats.acceptedWeight,
       refusedWeight: stats.refusedWeight,
       nEff: stats.nEff,
-      alpha: evidence.priorWeight * evidence.priorMean + stats.acceptedWeight,
-      beta: evidence.priorWeight * (1 - evidence.priorMean) + stats.refusedWeight,
+      alpha,
+      beta,
       draw: null,
+      ...(levels ? { levels } : {}),
     });
   }
   const nEffMin = served.size > 0 ? Math.min(...[...served.values()].map((arm) => arm.nEff)) : 0;
@@ -541,7 +550,7 @@ function projectEvidenceLine(row: Row, line: string): Row {
 
 const evidenceMemo = () => createLedgerRotationMemo(
   (rows) => rows.filter((row) => typeof row.step === "string" && EVIDENCE_STEPS.includes(row.step)),
-  { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "3" },
+  { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "2" },
     pattern: EVIDENCE_PATTERN, projectLine: projectEvidenceLine },
 );
 

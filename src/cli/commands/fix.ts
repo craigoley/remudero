@@ -1649,7 +1649,18 @@ async function fixLearnedArmsFor(
     weigh: (candidates, seed) => fixRoutingWeights(evidence, candidates, seed),
     // W1-T15387: a row where the learner stood aside names the routed context too.
     onDecision: (fields) => ledger.log("fix.routing_decision", { ...strike,
-      ...(evidence.context ? { context: fixRoutingContextFields(evidence.context.routed) } : {}), ...fields }),
+      ...(evidence.context ? { context: fixRoutingContextFields(evidence.context.routed) } : {}),
+      ...(!fields.applied ? { arms: evidence.arms.map((arm) => ({
+        provider: arm.provider,
+        model: arm.model,
+        rounds: arm.rounds,
+        accepted_weight: arm.acceptedWeight,
+        refused_weight: arm.refusedWeight,
+        n_eff: arm.nEff,
+        ...(evidence.context?.levels.get(`${arm.provider}\u0000${arm.model}`)
+          ? { context_levels: evidence.context.levels.get(`${arm.provider}\u0000${arm.model}`) } : {}),
+      })) } : {}),
+      ...fields }),
   };
 }
 
@@ -5117,6 +5128,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         strikes = attempt;
         deps.log("fix.dispatch", {
           round_id: roundId,
+          ...(opts.prUrl ? { repair_pr_url: opts.prUrl } : {}),
           strike: attempt, strike_cap: opts.strikeCap, unmet_count: unmet.length, round, mode: fixMode,
           verdict_regime: verdictRegime, head_sha: priorHeadSha, reason: refusal,
           conflicted_files: conflictedFilePaths(currentMergeConflict), ...conflictBaseField(),

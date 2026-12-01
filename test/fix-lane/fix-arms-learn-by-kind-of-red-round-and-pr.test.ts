@@ -79,6 +79,31 @@ test("W1-T15387 criterion 2: an arm strong on CI reds but weak on review reds ra
   }
 });
 
+test("W1-T15387 criterion 2: production PR history ranks 1/3 review acceptance below 2/3 while preserving the CI lead", () => {
+  const prUrl = "https://github.com/o/r/pull/61";
+  const task = "W1-T15387";
+  const onPr = (red: Record<string, unknown>) => ({ ...red, repair_pr_url: prUrl });
+  const rows = [
+    ...times(15, () => round(CODEX, task, onPr(CI), "success")),
+    ...times(3, () => round(CLAUDE, task, onPr(CI), "success")),
+    ...round(CODEX, task, onPr(REVIEW), "success"),
+    ...times(2, () => round(CODEX, task, onPr(REVIEW), "commit_refused")),
+    ...times(2, () => round(CLAUDE, task, onPr(REVIEW), "success")),
+    ...round(CLAUDE, task, onPr(REVIEW), "commit_refused"),
+  ];
+  const plain = fixRoutingWeights(fixArmEvidence(rows, NOW), CANDIDATES, "review-replay");
+  const context = { taskId: task, prUrl, kind: "review-semantic" as const, family: "" };
+  const review = fixRoutingWeights(fixArmEvidence(rows, NOW, context), CANDIDATES, "review-replay");
+  const ci = fixRoutingWeights(fixArmEvidence(rows, NOW, { ...context, kind: "ci", family: SHARD }), CANDIDATES, "review-replay");
+  assert.ok(mean(armOf(plain, CODEX)) > mean(armOf(plain, CLAUDE)), "Codex has the stronger overall record");
+  assert.equal(armOf(review, CODEX).levels?.local?.acceptedWeight, 1);
+  assert.equal(armOf(review, CODEX).levels?.local?.refusedWeight, 2);
+  assert.equal(armOf(review, CLAUDE).levels?.local?.acceptedWeight, 2);
+  assert.equal(armOf(review, CLAUDE).levels?.local?.refusedWeight, 1);
+  assert.ok(mean(armOf(review, CLAUDE)) > mean(armOf(review, CODEX)), "Claude leads on this PR's review reds");
+  assert.ok(mean(armOf(ci, CODEX)) > mean(armOf(ci, CLAUDE)), "Codex keeps its CI lead");
+});
+
 test("W1-T15387 criterion 3: an arm that keeps failing this PR's red loses its share on this PR only", () => {
   const lane = [...times(8, () => round(CODEX, "W1-T1", REVIEW, "success")), ...times(8, () => round(CLAUDE, "W1-T2", REVIEW, "success"))];
   const rows = [...lane, ...times(2, () => round(CODEX, "W1-T7", REVIEW, "commit_refused"))];
@@ -110,6 +135,21 @@ test("W1-T15387 criterion 3: a second PR sharing the unfiled task identity inher
   assert.ok(mean(armOf(local, CODEX)) < mean(armOf(remote, CODEX)));
   assert.equal(local.context?.roundBucket, 3);
   assert.equal(remote.context?.roundBucket, 2);
+});
+
+test("W1-T15387 criterion 3: filed task history stays local to its repair PR", () => {
+  const firstPr = "https://github.com/o/r/pull/52";
+  const secondPr = "https://github.com/o/r/pull/53";
+  const rows = [
+    ...times(2, () => round(CODEX, "W1-T7", { ...REVIEW, repair_pr_url: firstPr }, "commit_refused")),
+    ...round(CODEX, "W1-T7", { ...REVIEW, repair_pr_url: secondPr }, "success"),
+  ];
+  const local = fixRoutingWeights(fixArmEvidence(rows, NOW, { taskId: "W1-T7", prUrl: firstPr, kind: "review-semantic", family: "" }), CANDIDATES, "s");
+  const other = fixRoutingWeights(fixArmEvidence(rows, NOW, { taskId: "W1-T7", prUrl: secondPr, kind: "review-semantic", family: "" }), CANDIDATES, "s");
+  assert.equal(armOf(local, CODEX).levels?.local?.rounds, 2);
+  assert.equal(armOf(other, CODEX).levels?.local?.rounds, 1);
+  assert.equal(armOf(local, CODEX).levels?.family?.rounds, 1);
+  assert.equal(armOf(other, CODEX).levels?.family, undefined);
 });
 
 test("W1-T15387 criterion 4: the round bucket counts this task's earlier dispatches against the same kind of red", () => {
@@ -154,6 +194,15 @@ test("W1-T15387 criterion 5: invariant:red-text-never-routes — a dispatch row 
     "the sweep's per-alert red is the same scanner as the CodeQL check, so the bucket does not restart");
   assert.notDeepEqual(fixRedKindOf({ mode: "ci-log", ci_failures: ["Lint+Test"] }), fixRedKindOf({ mode: "ci-log", ci_failures: ["Lint", "Test"] }),
     "one check named Lint+Test is not the pair Lint and Test");
+  assert.notDeepEqual(fixRedKindOf({ mode: "ci-log", ci_failures: ["node compatibility 20/22 smoke"] }),
+    fixRedKindOf({ mode: "ci-log", ci_failures: ["node compatibility smoke"] }),
+    "static numeric check names remain distinct when the producer supplies no shard identity");
+  assert.deepEqual(fixRedKindOf({ mode: "ci-log", ci_failures: ["node compatibility smoke (2/4)"] }),
+    fixRedKindOf({ mode: "ci-log", ci_failures: ["node compatibility smoke"] }),
+    "the explicit parenthesized shard suffix folds");
+  assert.notDeepEqual(fixRedKindOf({ mode: "ci-log", ci_failures: ["node (2/4) compatibility smoke"] }),
+    fixRedKindOf({ mode: "ci-log", ci_failures: ["node compatibility smoke"] }),
+    "a numeric parenthetical inside a static name is not treated as shard metadata");
   assert.deepEqual(fixRedKindOf({ mode: "merge-conflict", conflicted_files: ["a.ts"] }), { kind: "conflict", family: "" });
   assert.deepEqual(fixRedKindOf({ unmet_claims: ["c"], reviewer_proof_failures: [{ claim: "c", digest: "d" }] }), { kind: "review-proof", family: "" });
   assert.deepEqual(fixRedKindOf({ mode: "ci-log", unmet_claims: ["c"] }), { kind: "ci", family: "" });
@@ -165,17 +214,22 @@ test("W1-T15387 criterion 5: invariant:red-text-never-routes — a dispatch row 
 });
 
 test("W1-T15387 criterion 6: the fix.routing_decision row names the context and each arm's context levels", () => {
-  const rows = [...round(CODEX, "W1-T7", REVIEW, "commit_refused")];
+  const legacyCodex = { provider: "codex", model: "gpt-6.1-sol" };
+  const rows = [...round(CODEX, "W1-T7", REVIEW, "commit_refused"),
+    ...round(legacyCodex, "W1-T7", REVIEW, "success")];
   const weights = fixRoutingWeights(fixArmEvidence(rows, NOW, { taskId: "W1-T7", kind: "review-semantic", family: "" }), CANDIDATES, "s");
   const fields = fixRoutingDecisionFields({ weights, probabilities: [{ provider: "codex", headroom: 0.5, learned: 0.5, final: 0.5 },
     { provider: "claude", headroom: 0.5, learned: 0.5, final: 0.5 }], selected: CLAUDE });
-  assert.deepEqual(fields.context, { kind: "review-semantic", family: "", round_bucket: 2, task_id: "W1-T7" });
+  assert.deepEqual(fields.context, { kind: "review-semantic", family: "", round_bucket: 3, task_id: "W1-T7" });
   const codex = (fields.arms as Record<string, unknown>[]).find(a => a.provider === "codex")!;
   assert.deepEqual(Object.keys(codex.context_levels as object).sort(), ["lifted", "local"]);
+  const historicalModel = (fields.arms as Record<string, unknown>[]).find(a => a.model === legacyCodex.model)!;
+  assert.deepEqual(Object.keys(historicalModel.context_levels as object).sort(), ["lifted", "local"],
+    "an evidence model omitted from the current candidates still logs the levels that shaped its posterior");
   assert.deepEqual(fixRoutingContextFields(weights.context!), fields.context);
 });
 
-test("W1-T15387 criterion 6: a decision row where the learner stood aside names the routed context too", async t => {
+test("W1-T15387 criterion 6: a decision row where the learner stood aside names context and evidence arms", async t => {
   clearFixRoutingEvidenceCache();
   t.after(clearFixRoutingEvidenceCache);
   const { path } = writeLedger(round(CODEX, "W1-T7", REVIEW, "commit_refused"), { scope: t });
@@ -186,6 +240,25 @@ test("W1-T15387 criterion 6: a decision row where the learner stood aside names 
   const learned = await fixCommandHelpers(NO_HOST).fixLearnedArmsFor(ledger, { strike: 2, round: "reviewer-unmet" },
     { taskId: "W1-T7", kind: "review-semantic", family: "" });
   learned!.onDecision!({ learner: "fix-routing", applied: false, reason: "fix-economy-first" });
-  assert.deepEqual(logged, [{ strike: 2, round: "reviewer-unmet", learner: "fix-routing", applied: false, reason: "fix-economy-first",
-    context: { kind: "review-semantic", family: "", round_bucket: 2, task_id: "W1-T7" } }]);
+  assert.equal(logged.length, 1);
+  assert.deepEqual(logged[0]!.context, { kind: "review-semantic", family: "", round_bucket: 2, task_id: "W1-T7" });
+  const arms = logged[0]!.arms as Record<string, unknown>[];
+  assert.equal(arms.length, 1);
+  assert.deepEqual([arms[0]!.provider, arms[0]!.model, arms[0]!.rounds], [CODEX.provider, CODEX.model, 1]);
+  assert.deepEqual(Object.keys(arms[0]!.context_levels as object).sort(), ["lifted", "local"]);
+});
+
+test("W1-T15387 criterion 6: a stand-aside decision with no evidence arms still logs its routed context", async t => {
+  clearFixRoutingEvidenceCache();
+  t.after(clearFixRoutingEvidenceCache);
+  const { path } = writeLedger([], { scope: t });
+  const logged: Record<string, unknown>[] = [];
+  const ledger = { ledgerPath: path, log: (step: string, fields?: Record<string, unknown>) => {
+    if (step === "fix.routing_decision") logged.push(fields ?? {});
+  } };
+  const learned = await fixCommandHelpers(NO_HOST).fixLearnedArmsFor(ledger, { strike: 1, round: "reviewer-unmet" },
+    { taskId: "W1-T9", kind: "review-semantic", family: "" });
+  learned!.onDecision!({ learner: "fix-routing", applied: false, reason: "operator-preference" });
+  assert.deepEqual(logged[0], { strike: 1, round: "reviewer-unmet", learner: "fix-routing", applied: false,
+    reason: "operator-preference", context: { kind: "review-semantic", family: "", round_bucket: 1, task_id: "W1-T9" }, arms: [] });
 });
