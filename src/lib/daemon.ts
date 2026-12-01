@@ -7196,9 +7196,11 @@ export async function runDaemon(
   // drain is the freshness exit's own, with nothing latched: its bound is the predicted end of the work in flight at
   // the signal (deriveLatchDrainDeadline), never capped by maxDrainWaitMs, so measured work alone sets the wait. Its
   // started row is written before the first await, so a kill mid-drain still leaves the inventory. Admission closes
-  // to every new review and fix at the signal (signalAdmission); the loop's next tick waits for the drain and stops.
+  // to every new review, fix, and build run at the signal; the loop waits and stops.
+  let signalHeldBy: string | undefined;
   const drainForSignal: SignalDrain = (signal) => {
     if (signalStop) return signalStop.drained;
+    signalHeldBy = `signal drain: ${signal} received`;
     signalAdmissionHolds.set(deps, signalAdmission);
     closeDirectMergeAdmissions("signal_exit");
     const startedAtMs = daemonClock.now();
@@ -7208,6 +7210,9 @@ export async function runDaemon(
     return drained;
   };
   if (deps.registerSignalDrain) withdrawSignalDrain = deps.registerSignalDrain(drainForSignal);
+  // #21395 review: build admission closes at the signal too (holdWorkerAdmission, decideRefill, admitAtStart), since
+  // a run started during the drain is killed by the exit that follows it.
+  const signalHoldReason = (): string | undefined => signalHeldBy;
 
   // One stale-exit path for both freshness boundaries. Both must preserve the same install, bounded pass, named
   // ledger and stale summary contract; duplicating that sequence would let them drift (W1-T2845).
@@ -7717,7 +7722,13 @@ export async function runDaemon(
   const holdReviewPrecedence = (surface: string) =>
     reviewPrecedenceHold(surface, () => daemonClock.now(), pollIntervalMs, log, buildDemandSinceMs);
   // W1-T15291: the lane refill asks REVIEW precedence after its selection (`review: false` here), so a held one can stamp.
-  const holdWorkerAdmission = (surface: string, review = true): (WorkerAdmissionHold & { reason: string }) | undefined => {
+  const holdWorkerAdmission = (surface: string, review = true):
+    ((WorkerAdmissionHold | { control: "SIGNAL"; detail: string }) & { reason: string }) | undefined => {
+    const signalHeld = signalHoldReason();
+    if (signalHeld !== undefined) {
+      log("daemon.admission_held", { surface, control: "SIGNAL", reason: signalHeld });
+      return { control: "SIGNAL", detail: signalHeld, reason: signalHeld };
+    }
     const sample = recordNearLimitHeapSample(deps, `admission:${surface}`);
     const hold = deps.workerAdmissionHold?.();
     if (!hold) return heapWorkerAdmissionHold(deps, surface, sample, log) ?? (review ? holdReviewPrecedence(surface) : undefined);
@@ -10172,6 +10183,10 @@ export async function runDaemon(
     // dispatched (W1-T1065). Nothing has been admitted yet, so a hold observed here defers the whole
     // dispatch set and can never abort a lane already running. Forensics: docs/forensics/daemon.md.
     const workerHold = holdWorkerAdmission("dispatch");
+    if (workerHold?.control === "SIGNAL") {
+      await stopInterphaseReviewClock();
+      return summary("stopped");
+    }
     if (workerHold?.control === "STOP") {
       await stopInterphaseReviewClock();
       log("daemon.stop", { detail: workerHold.detail });
@@ -10200,10 +10215,6 @@ export async function runDaemon(
       sampleIdleLane(0, false, dispatchSet.length);
       await sleepUntilSweepWake(pollIntervalMs);
       continue;
-    }
-    if (signalStop) {
-      await stopInterphaseReviewClock();
-      return summary("stopped");
     }
     const restopped = deps.checkStop?.();
     if (restopped) {
@@ -10477,6 +10488,16 @@ export async function runDaemon(
       expediteCheck?: RefillExpediteCheck): Task | undefined | Promise<Task | undefined> => {
       const timing = expediteCheck?.timing ?? dispatchSelectionTiming("lane-refill", selectionTimingClock, timingSink);
       const phaseAgeMs = daemonClock.now() - dispatchPhaseStartedAtMs;
+      // W1-T15427: a signal drain retires the lane before any park, read or governor: nothing starts past the signal.
+      const signalHeld = signalHoldReason();
+      if (signalHeld !== undefined) {
+        timing.write();
+        if (grow) return holdGrow(lane, signalHeld);
+        laneParkedFor.delete(lane);
+        log("dispatch.lane_refill_held", { lane, finished_task: finished!.id, reason: signalHeld });
+        sampleLaneChange();
+        return undefined;
+      }
       const phaseBound = !refillClosed && phaseBoundHolds() ? "phase bound" : undefined;
       // With no history no sibling can ever read slow, so parking could only end as a hold: hold now (W1-T5761).
       if (phaseBound && measuredRefillBound && inFlightTasks.size > 0) {
@@ -10640,7 +10661,7 @@ export async function runDaemon(
           }
           // W1-T6274: the reads above are awaited; a restart, stop or pause decided meanwhile still holds the lane.
           if (next) {
-            const latched = refillClosed ?? (restartDecided && (grow || !runsAsChild(next)) ? "stale code" : undefined) ??
+            const latched = signalHoldReason() ?? refillClosed ?? (restartDecided && (grow || !runsAsChild(next)) ? "stale code" : undefined) ??
               (timing.probe("checkStop", () => deps.checkStop?.()) ? "stop" : undefined) ??
               (timing.probe("checkPause", () => deps.checkPause?.()) ? "pause" : undefined);
             if (latched !== undefined) {
@@ -10800,8 +10821,19 @@ export async function runDaemon(
     sweepRetrigger.lanesInFlight = () => lanes.inFlight;
     const stopTicker = startInFlightTicker(deps, pollIntervalMs, log, "dispatch", diskHeadroomLatch, sweepRetrigger, headroomSampler).stop;
     const admitAtStart = (task: Task, lane: number, isRefill: boolean): boolean => {
-      if (signalStop) return false;
       const refill = isRefill ? refillAdmissions.get(task) : undefined;
+      // W1-T15427: the last admission read before runOne, so a signal during any await before it starts nothing.
+      const signalHeld = signalHoldReason();
+      if (signalHeld !== undefined) {
+        if (!isRefill) {
+          log("daemon.admission_held", { surface: "dispatch", control: "SIGNAL", task: task.id, lane, reason: signalHeld });
+          return false;
+        }
+        refillProposals.delete(task);
+        log("dispatch.lane_refill_held", { lane, finished_task: refill?.finishedTaskId ?? null, reason: signalHeld });
+        sampleLaneChange();
+        return false;
+      }
       let refillGovernor: QueueGovernorResult | undefined;
       if (isRefill) {
         refillProposals.delete(task);
