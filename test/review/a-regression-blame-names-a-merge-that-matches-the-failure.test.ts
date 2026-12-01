@@ -132,7 +132,7 @@ test("W1-T15039 criterion 1 class: setup refusal follows the failing module impo
       "  }",
       "}",
     ].join("\n"),
-    "src/lib/mounts.ts": "export function resolveMount() { return true; }\n",
+    "src/lib/mounts.ts": "export function resolveMount() {\n  return true;\n}\n",
     "src/lib/worker.ts": "export function renderWorkerSettings(mount) { return mount; }\nexport function spawnWorker() { return 1; }\n",
     [review]: reviewerLibrary(["core"]),
   });
@@ -142,6 +142,13 @@ test("W1-T15039 criterion 1 class: setup refusal follows the failing module impo
   commit(repo, "change unrelated worker spawning (#139)", {
     "src/lib/worker.ts": "export function renderWorkerSettings(mount) { return mount; }\nexport function spawnWorker() { return 2; }\n",
   });
+  const commentOnly = commit(repo, "explain how reviewer mounts are resolved (#165)", {
+    "src/lib/mounts.ts": "export function resolveMount() {\n  // Select the reviewer mount.\n  return true;\n}\n",
+  });
+  const explain = commit(repo, "document the mount return value inline (#166)", {
+    "src/lib/mounts.ts": "export function resolveMount() {\n  // Select the reviewer mount.\n  return true; // The fixture mount is ready.\n}\n",
+  });
+  assert.equal(await findOffendingMerge(async (args) => repo.git(...args), commentOnly, explain, [reason]), undefined);
   const mountChange = commit(repo, "change reviewer mount setup (#132)", {
     "src/lib/mounts.ts": "export function resolveMount() { throw new Error('mount unavailable'); }\n",
   });
@@ -348,6 +355,32 @@ test("W1-T15039 criterion 2 class: verdict-parser wiring is irrelevant to worker
     [classifier]: wiring("parseReviewerVerdicts, parseReviewerUnable", '"spawn_error"', "parseReviewerUnable(input.lines)"),
   });
   assert.equal((await findOffendingMerge(git, healthy, outcome, [reason]))?.sha, outcome);
+});
+
+test("W1-T15039 criterion 1 class: incomplete verdicts reach the transcript recorder", async (t) => {
+  const repo = gitRepo({ scope: t });
+  const classifierSource = (boundary: string) => [
+    fixtureImport("requiredSemanticRefusal", "required-semantic-review.js"),
+    "export function classifyReviewOutcome(input) {",
+    "  const reason = requiredSemanticRefusal({ outcome: input.outcome, verdicts: input.verdict_lines });",
+    '  if (reason !== undefined) return { class: "withheld", reason };',
+    "}",
+    "export function recordedReviewVerdictLines(lines, count) {",
+    `  return lines.filter((line) => line.index ${boundary} count);`,
+    "}",
+  ].join("\n");
+  const healthy = commit(repo, "record the last criterion as well (#167)", {
+    [classifier]: classifierSource("<="),
+    [emitter]: `export function requiredSemanticRefusal(input) { if (input.verdicts.length === 0) return "${signature}"; }`,
+    [review]: reviewerLibrary(["core"]),
+  });
+  commit(repo, "add an unrelated registry entry (#168)", { [review]: reviewerLibrary(["core", "console"]) });
+  const regressed = commit(repo, "drop the last criterion from the recorded transcript (#169)", {
+    [classifier]: classifierSource("<"),
+  });
+  const { incident, reverts } = await regress(repo, healthy, regressed);
+  assert.equal(incident.offending?.sha, regressed);
+  assert.deepEqual(reverts, [regressed]);
 });
 
 test("W1-T15039 criterion 2 class: a zero-criteria bypass only reaches its own outcome", async (t) => {

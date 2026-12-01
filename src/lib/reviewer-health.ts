@@ -1187,12 +1187,20 @@ function reviewSignatureSpans(source: string, signature: readonly string[], expa
   return spans;
 }
 
-function changedReviewSpans(diff: string, before: ReviewSourceSpan[], after: ReviewSourceSpan[]): boolean {
-  const overlaps = (spans: ReviewSourceSpan[], start: number, count: number) =>
-    count > 0 && spans.some((span) => start <= span.end && start + count - 1 >= span.start);
+function changedReviewSpans(diff: string, before: string, after: string, spans: (source: string) => ReviewSourceSpan[]): boolean {
+  const oldLines = stripComments(before, { keepLines: true }).split("\n");
+  const newLines = stripComments(after, { keepLines: true }).split("\n");
+  const oldSpans = spans(before);
+  const newSpans = spans(after);
+  const inHunk = (lines: string[], selected: ReviewSourceSpan[], start: number, count: number) =>
+    lines.slice(start - 1, start - 1 + count).filter((line, offset) => {
+      const at = start + offset;
+      return line.trim() !== "" && selected.some((span) => span.start <= at && at <= span.end);
+    }).map((line) => line.trimEnd()).join("\n");
   for (const hunk of diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
-    if (overlaps(before, Number(hunk[1]), Number(hunk[2] ?? "1")) ||
-        overlaps(after, Number(hunk[3]), Number(hunk[4] ?? "1"))) return true;
+    const oldCode = inHunk(oldLines, oldSpans, Number(hunk[1]), Number(hunk[2] ?? "1"));
+    const newCode = inHunk(newLines, newSpans, Number(hunk[3]), Number(hunk[4] ?? "1"));
+    if (oldCode !== newCode) return true;
   }
   return false;
 }
@@ -1377,16 +1385,17 @@ function classifierPolicySpans(source: string, scope: SemanticClassifierScope): 
   const units = topLevelUnits(source) ?? [];
   const imports = units.filter((unit) => unit.imports && unit.names?.some((name) => name === "requiredSemanticRefusal" ||
     (scope === "verdicts" && (name === "parseReviewerVerdicts" || name === "parseReviewerUnable"))));
+  const inputs = scope === "verdicts" ? [...imports, ...reviewDeclarationUnits(source, new Set(["recordedReviewVerdictLines"]))] : imports;
   const classifier = units.find((unit) => !unit.imports && unit.names?.includes("classifyReviewOutcome"));
-  if (classifier === undefined) return imports;
+  if (classifier === undefined) return inputs;
   const body = lines.slice(classifier.start - 1, classifier.end);
   const call = body.findIndex((line) => /\brequiredSemanticRefusal\s*\(\s*\{/.test(line));
-  if (call < 0) return [...imports, classifier];
+  if (call < 0) return [...inputs, classifier];
   const guard = body.slice(0, call).findLastIndex((line) => /^\s*if\s*\(/.test(line));
   const output = body.findIndex((line, index) => index > call && /\breturn\s*\{[^}]*\breason\b/.test(line));
-  if (output < 0) return [...imports, classifier];
+  if (output < 0) return [...inputs, classifier];
   const first = guard < 0 ? call : guard;
-  return [...imports, ...body.slice(first, output + 1).flatMap((line, offset) => {
+  return [...inputs, ...body.slice(first, output + 1).flatMap((line, offset) => {
     if (scope === "outcome" && /^\s*(?:verdicts|unable):/.test(line)) return [];
     const at = classifier.start + first + offset;
     return [{ start: at, end: at }];
@@ -1524,7 +1533,7 @@ export async function findOffendingMerge(
         }
         return roots.size === 0 ? direct : [...direct, ...reviewDeclarationUnits(source, roots)];
       };
-      if (changedReviewSpans(diff, spans(before ?? ""), spans(after ?? ""))) {
+      if (changedReviewSpans(diff, before ?? "", after ?? "", spans)) {
         material.push(path);
       }
     }
