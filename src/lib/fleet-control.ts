@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { execFileRouted } from "./spawn-helper.js";
-import { closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, statSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
@@ -363,14 +363,27 @@ export function sharedPauseCacheDir(env: NodeJS.ProcessEnv = process.env, gitCom
   return join(gitCommonDir, "rmd-shared-pause");
 }
 
+/** A file's text, or the `EISDIR`/`ENOENT` code that names why there is none, or undefined for any other failure. */
+function readOrCode(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    const code = (error as { code?: unknown }).code;
+    return code === "EISDIR" || code === "ENOENT" ? code : undefined;
+  }
+}
+
 /** The git common dir of the checkout at `repoRoot` (a worktree's `.git` file points at it), or undefined. */
 function gitCommonDirOf(repoRoot: string): string | undefined {
   try {
+    // Read, never check-then-read: a directory answers EISDIR, and a main checkout's git dir has no commondir file.
     const dotGit = join(repoRoot, ".git");
-    if (statSync(dotGit).isDirectory()) return dotGit;
-    const gitDir = resolvePath(repoRoot, /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"))?.[1]?.trim() ?? "");
-    const common = join(gitDir, "commondir");
-    return existsSync(common) ? resolvePath(gitDir, readFileSync(common, "utf8").trim()) : gitDir;
+    const pointer = readOrCode(dotGit);
+    if (pointer === "EISDIR") return dotGit;
+    if (pointer === undefined) return undefined;
+    const gitDir = resolvePath(repoRoot, /^gitdir:\s*(.+)$/m.exec(pointer)?.[1]?.trim() ?? "");
+    const common = readOrCode(join(gitDir, "commondir"));
+    return common === "ENOENT" ? gitDir : common === undefined || common === "EISDIR" ? undefined : resolvePath(gitDir, common.trim());
   } catch {
     return undefined; // deliberate: not a readable checkout, so no shared home; every read stays direct
   }
