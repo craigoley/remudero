@@ -3,7 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { typecheckStep } from "#src/lib/commit-message.js";
@@ -15,7 +15,8 @@ import type { Config } from "#src/lib/config.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 const modules = resolve("node_modules");
-const version = JSON.parse(readFileSync(createRequire(import.meta.url).resolve("typescript/package.json"), "utf8")).version;
+const typescriptPackage = createRequire(import.meta.url).resolve("typescript/package.json");
+const version = JSON.parse(readFileSync(typescriptPackage, "utf8")).version;
 const config = JSON.stringify({ compilerOptions: { types: [], noEmit: true }, include: ["*.ts"] });
 
 function fixture(t: TestContext): { root: string; slots: string } {
@@ -45,7 +46,7 @@ function tree(root: string): void {
   writeFileSync(join(root, "a.ts"), "export const a = 1;\n");
 }
 
-function probeTree(t: TestContext, root: string): string {
+function probeTree(t: TestContext, root: string, dependencyOwner: "managed" | "unowned" = "managed"): string {
   const repo = gitRepo({ kind: "cold-typecheck-probe" });
   t.after(() => repo.cleanup());
   writeFileSync(join(repo.dir, "tsconfig.json"), config);
@@ -53,7 +54,13 @@ function probeTree(t: TestContext, root: string): string {
   repo.git("add", ".");
   repo.git("commit", "-qm", "base");
   const lane = repo.addWorktree(join(root, "lane"), "lane", "main");
-  symlinkSync(modules, join(lane.dir, "node_modules"));
+  // Model host priming: a local directory with a symlink for each package in the dependency seed.
+  const seedLinks = join(root, "seed-links");
+  mkdirSync(seedLinks);
+  symlinkSync(dirname(typescriptPackage), join(seedLinks, "typescript"));
+  const managedModules = join(repo.dir, "node_modules");
+  if (dependencyOwner === "managed") symlinkSync(seedLinks, managedModules);
+  symlinkSync(dependencyOwner === "managed" ? managedModules : seedLinks, join(lane.dir, "node_modules"));
   writeFileSync(join(lane.dir, "b.ts"), "export const b = 1;\n");
   lane.git("add", "b.ts");
   lane.git("commit", "-qm", "lane");
@@ -117,6 +124,24 @@ test("W1-T7392: a cold fleet typecheck takes a host test slot, and W1-T14153: a 
     { model: "gpt-oss-120b", effort: "low" });
     assert.deepEqual(observed, [["typecheck:bwrap"], ["typecheck:bwrap"]]);
     assert.deepEqual(labels(fx.slots), []);
+  });
+});
+
+test("merge-probe accepts a managed per-package dependency seed and refuses an unowned seed", async (t) => {
+  await t.test("the managed checkout declares the seed for its linked worktree", async (t) => {
+    const fx = fixture(t);
+    const lane = probeTree(t, fx.root);
+    const result = await mergedHeadTypechecks(lane, { mainRef: "main" });
+    assert.equal(result.outcome, "passes", JSON.stringify(result));
+  });
+  await t.test("the same seed outside the known dependency roots still refuses", async (t) => {
+    const fx = fixture(t);
+    const lane = probeTree(t, fx.root, "unowned");
+    const result = await mergedHeadTypechecks(lane, { mainRef: "main" });
+    assert.equal(result.outcome, "skipped", JSON.stringify(result));
+    if (result.outcome === "skipped") {
+      assert.match(result.reason, /^node_modules resolves outside the worktree, the managed checkout and the harness install:/);
+    }
   });
 });
 

@@ -108,8 +108,8 @@ const DRIFTING: readonly { file: string; tests: readonly string[]; bash4?: reado
 /**
  * Each suite's whole-file wall time at the sweep's shift, two at a time (seconds, measured 2026-11-26 in a 4-core cloud
  * container; the paused-instance suite re-measured once its beats stopped walking the host's /tmp, 137 s to 13 s). Only
- * an order is read from them: the pool starts the slowest first, and the tests await the quickest first. The proof
- * runner gives each test 120 s from the end of the one before it, so a test never waits behind a slower suite's start.
+ * an order is read from them: the individual whole-suite tests start and await the quickest first, while a grouped
+ * proof starts the longest first. The runner's per-test timeout includes time spent waiting for a worker.
  */
 const WHOLE_SECONDS: Readonly<Record<string, number>> = {
   "test/daemon/repository-maintenance-escalation-heals-itself.test.ts": 3,
@@ -130,7 +130,7 @@ const WHOLE_SECONDS: Readonly<Record<string, number>> = {
 };
 type Suite = (typeof DRIFTING)[number];
 const byTime = (a: Suite, b: Suite) => WHOLE_SECONDS[a.file]! - WHOLE_SECONDS[b.file]!;
-/** The whole-suite tests, quickest suite first: each one's run has usually finished by the time its test starts. */
+/** The order in which individual whole-suite tests queue and await their children. */
 const WHOLE_TEST_ORDER = [...DRIFTING].sort(byTime);
 const FIFTEEN = DRIFTING.map((suite) => suite.file);
 assert.deepEqual(Object.keys(WHOLE_SECONDS).sort(), [...FIFTEEN].sort(), "every suite has a measured whole-file time");
@@ -283,10 +283,8 @@ function runShift(days: number, whole: boolean, title: (suite: Suite) => string)
       { promise: new Promise<Run>((r) => { resolve = r; }), resolve: (run) => resolve(run), queued: false, left: 0, runs: [] };
     return [suite.file, entry] as const;
   }));
-  // Slowest first over one shared pool (longest-processing-time): the wall time is then about the slowest child alone
-  // rather than the quick suites' sum split across two workers (~161 s at 4 cores, W1-T14786 at 2a5f). A split
-  // suite's shards each count as an equal share of its whole time.
-  const queue: { suite: Suite; shard: Shard; index: number; seconds: number }[] = [];
+  // Start children in request order so a test cannot time out behind suites that the runner will await later.
+  const queue: { suite: Suite; shard: Shard; index: number }[] = [];
   // Half a child per core. Serially a proof took ~150 s against the reviewer's 180 s proof bound and failed on a hosted
   // runner (#20913); the children mostly wait, so a pool cuts that roughly in half. The flake screen runs twice
   // availableParallelism() copies of this file at once, and a core-sized pool there held 32 children and ~14.5 GB on
@@ -321,13 +319,13 @@ function runShift(days: number, whole: boolean, title: (suite: Suite) => string)
       entry.queued = true;
       const shards = shardsOf(suite, whole);
       entry.left = shards.length;
-      shards.forEach((shard, index) => queue.push({ suite, shard, index, seconds: WHOLE_SECONDS[suite.file]! / shards.length }));
-      queue.sort((a, b) => b.seconds - a.seconds);
+      shards.forEach((shard, index) => queue.push({ suite, shard, index }));
       pump();
     }
     return entry.promise;
   };
-  for (const suite of [...DRIFTING].sort((a, b) => byTime(b, a))) if (selected(title(suite))) request(suite);
+  const order = whole ? WHOLE_TEST_ORDER : [...DRIFTING].sort((a, b) => byTime(b, a));
+  for (const suite of order) if (selected(title(suite))) request(suite);
   return request;
 }
 // Each shift runs only when a test asks for it, so a proof run that selects one shift's tests spawns only its children.
@@ -495,7 +493,7 @@ assert.deepEqual(WHOLE_GROUPS.flatMap((group) => group.suites).sort(), [...FIFTE
 
 for (const group of WHOLE_GROUPS) {
   test(group.title, async () => {
-    const suites = group.suites.map((file) => DRIFTING.find((suite) => suite.file === file)!);
+    const suites = group.suites.map((file) => DRIFTING.find((suite) => suite.file === file)!).sort((a, b) => byTime(b, a));
     suites.forEach(assertMeasuredOrLeft);
     // Ask for every suite of the group at once, so the pool runs them side by side.
     const runs = await Promise.all(suites.map((suite) => runOf(SWEEP_SHIFT_DAYS, suite, true)));
