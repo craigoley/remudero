@@ -192,11 +192,11 @@ function byteGrepArgs(dir: string, literal: string, path: string): string[] {
   return ["grep", "--no-textconv", "-a", "-F", "-q", "-f", patternFile, "HEAD", "--", path];
 }
 
-function byteGrepFailure(error: unknown): "fail" {
+function byteGrepMiss(error: unknown): boolean {
   const exit = error as { status?: number; code?: number; stderr?: string | Buffer };
   // Git can use exit 1 for an unreadable blob too. Only a silent miss is evidence.
-  if ((exit.status === 1 || exit.code === 1) && !exit.stderr?.toString().trim()) return "fail";
-  throw error;
+  const stderr = (exit.stderr ?? "").toString().trim();
+  return (exit.status === 1 || exit.code === 1) && stderr === "";
 }
 
 const BYTE_GREP_OPTIONS = { ...GIT_OPTIONS, env: { ...GIT_OPTIONS.env, LC_ALL: "C" } };
@@ -214,7 +214,8 @@ export function executeFileStateCheckCli(check: FileStateCheck, cwd: string): "p
       hostWorktreeGit(cwd, byteGrepArgs(dir, check.literal, check.path), BYTE_GREP_OPTIONS);
       return "pass";
     } catch (error) {
-      return byteGrepFailure(error);
+      if (byteGrepMiss(error)) return "fail";
+      throw error;
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -237,7 +238,8 @@ export async function executeFileStateCheckAsync(check: FileStateCheck, cwd: str
       await hostWorktreeGitAsync(cwd, byteGrepArgs(dir, check.literal, check.path), BYTE_GREP_OPTIONS);
       return "pass";
     } catch (error) {
-      return byteGrepFailure(error);
+      if (byteGrepMiss(error)) return "fail";
+      throw error;
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -136,6 +136,7 @@ test("byte grep distinguishes the original Git bytes from decoded replacement ch
   const object = repo.git("rev-parse", `HEAD:${path}`);
   const objectPath = repo.git("rev-parse", "--git-path", `objects/${object.slice(0, 2)}/${object.slice(2)}`);
   unlinkSync(join(repo.dir, objectPath));
+  assert.throws(() => executeFileStateCheckCli(parsed.fileState!, repo.dir), /unable to read|could not read|bad object/i);
   await assert.rejects(execWhitelistedProofAsync(parsed, repo.dir), /unable to read|could not read|bad object/i);
 });
 
