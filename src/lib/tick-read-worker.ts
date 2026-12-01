@@ -337,8 +337,8 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     exec: (args) => JSON.stringify(fetch(args)),
     commitTrailerIndex: io.commitTrailerIndex ?? buildCommitTrailerIndex({ slug: `${owner}/${repo}`, cwd: checkoutRoot }),
   });
-  return async (request: { plan: Plan; previousProjection?: Array<[string, StatusProjection]> }) => {
-    const { plan } = request;
+  return async (request: { plan: Plan; previousProjection?: Array<[string, StatusProjection]>; purpose?: "catalog-reselection" }) => {
+    const { plan, purpose } = request;
     // W1-T14883: contiguous laps on one clock, so the stages sum to the read's own elapsed time.
     const readStageMs: Record<string, number> = {};
     let lapAt = systemClock.now();
@@ -349,13 +349,15 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     github.resetFailureFlags?.();
     let openPrRows: OpenPrRest[] | undefined;
     let openPrError: string | undefined;
-    await headReadSweeper.begin(config.root, checkoutRoot, io.headReads);
-    try { openPrRows = await fetchTickOpenPrs(owner, repo, fetchAsync, pacer, headReadGate); }
-    catch (error) {
-      openPrError = String(error);
-      log("read_plane.open_failed", { reason: openPrError });
+    if (purpose !== "catalog-reselection") {
+      await headReadSweeper.begin(config.root, checkoutRoot, io.headReads);
+      try { openPrRows = await fetchTickOpenPrs(owner, repo, fetchAsync, pacer, headReadGate); }
+      catch (error) {
+        openPrError = String(error);
+        log("read_plane.open_failed", { reason: openPrError });
+      }
+      recordHeadReadCounts(dirname(ledgerPath), headReadGate.counts());
     }
-    recordHeadReadCounts(dirname(ledgerPath), headReadGate.counts());
     lap("open_pr_reads");
     let prior = request.previousProjection;
     if (!prior) {
@@ -395,6 +397,14 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     credits = creditBefore;
     projection = derive();
     lap("projection_settled");
+    // The dispatch-only projection must not consume review cohorts, head reads or stage reuse.
+    if (purpose === "catalog-reselection") {
+      return { plan, projection: [...projection], openBranches, openPrRows, openPrError, projectionPhases, readStageMs,
+        openPrViews: [], creditUpdates: [], creditCandidates: [], escalationCandidates: [], boardItems: [],
+        staleGateWorkflowsByPr: new Map<number, readonly string[]>(), behindMainByPr: new Map<number, number>(),
+        baseChangedFilesByPr: new Map<number, BaseChangedFiles>(), mergedFixPrNumbers: [] as number[],
+        postFixCiFailuresByPr: new Map<number, CiFailure[] | undefined>(), closedPrs: [], escalationIntake: undefined };
+    }
     const openPrViews = openPrRows ? await buildOpenPrViewsAsync(owner, repo, ledgerPath, {
       ciGateSource, log, ...io.viewsDeps, fetchAsync, pacer, planFilingFileCache: filingFiles, openPrRows, stageReuse,
       readMainPlan: () => plan, isMerged: (task) => projection.get(task.id)?.merged ?? false,

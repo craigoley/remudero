@@ -197,7 +197,8 @@ describe("test/fix-lane/a-merge-conflict-round-never-asks-the-ci-progress-judge.
       const outcome = await runFixRung(f.run);
       assert.equal(outcome.outcome, "handed_off", outcome.reason);
       assert.match(outcome.reason, /absent or unparseable/);
-      assert.equal(f.judged.length, 1);
+      // W1-T15386: the refused answer is asked once more in the same pass before the round hands off.
+      assert.equal(f.judged.length, 2);
       assert.ok(f.judged[0].rounds.length >= 2);
       assert.equal(progressRows(f.rows).some((row) => row.judge_skipped === "conflict-round"), false);
       assert.equal(f.counts().spawns, 0);

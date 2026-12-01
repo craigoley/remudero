@@ -4184,18 +4184,21 @@ export function measurementCadenceChildDeathDetail(statePath: string): string {
   }
 }
 
-export interface MeasurementCadenceChildState {
+interface CadenceChildState<Result, Input = undefined> {
   runId: string;
   pid: number;
   attempt: number;
   startedAt: string;
   status: "running" | "done" | "failed" | "discarded";
-  result?: MeasurementCadenceRunResult;
+  result?: Result;
+  input?: Input;
   error?: string;
   phase?: MeasurementCadencePhase;
   /** W1-T14713: the largest committed heap (heapTotal, MB) the child sampled, read into the heap history after the run. */
   peakHeapCommittedMb?: number;
 }
+
+export type MeasurementCadenceChildState = CadenceChildState<MeasurementCadenceRunResult>;
 
 export interface MeasurementCadencePhase {
   verb: string;
@@ -4217,9 +4220,10 @@ function phaseAccount(phase: MeasurementCadencePhase | undefined): string {
     : `last verb ${phase.verb}, heap ${phase.heapUsedMb} of ${phase.heapLimitMb} MB at ${phase.at}`;
 }
 
+type CadenceChildSpawn<Input = undefined> = (runId: string, statePath: string, input: Input | undefined, attempt: number) => number;
 export type MeasurementCadenceChildSpawn = (runId: string, statePath: string) => number;
 
-export type MeasurementCadenceChildOutcome =
+type CadenceChildOutcome<Result> =
   | { kind: "none" }
   | {
       kind: "started" | "adopted" | "restarted" | "discarded";
@@ -4229,18 +4233,28 @@ export type MeasurementCadenceChildOutcome =
       /** The dead run this outcome replaced or dropped, and the rule that decided it. */
       previous?: { runId: string; pid: number; rule: "restart_once" | "discard" | "unreadable"; cause?: "recycled" | "unexplained"; detail?: string };
       /** Settles with the child's result row; absent for a discard that started nothing. */
-      settled?: Promise<MeasurementCadenceRunResult>;
+      settled?: Promise<Result>;
     };
 
-export interface MeasurementCadenceChildRunner {
+export type MeasurementCadenceChildOutcome = CadenceChildOutcome<MeasurementCadenceRunResult>;
+
+interface CadenceChildRunner<Result, Input = undefined> {
   /** Whether the state file holds a run the daemon has not settled (alive or dead). */
   pending(): boolean;
-  start(opts: { fire: boolean }): MeasurementCadenceChildOutcome;
+  start(opts: { fire: boolean; input?: Input }): CadenceChildOutcome<Result>;
 }
 
-type ChildStateRead = { kind: "absent" } | { kind: "unreadable"; error: string } | { kind: "ok"; state: MeasurementCadenceChildState };
+export type MeasurementCadenceChildRunner = CadenceChildRunner<MeasurementCadenceRunResult>;
 
-function readChildState(path: string): ChildStateRead {
+export interface WipeTestCadenceChildInput {
+  decision: Extract<WipeTestCadenceDecision, { fire: true }>;
+  firedAt: string;
+}
+export type WipeTestCadenceChildRunner = CadenceChildRunner<WipeTestCadenceRunResult, WipeTestCadenceChildInput>;
+
+type ChildStateRead<Result, Input> = { kind: "absent" } | { kind: "unreadable"; error: string } | { kind: "ok"; state: CadenceChildState<Result, Input> };
+
+function readChildState<Result = MeasurementCadenceRunResult, Input = undefined>(path: string): ChildStateRead<Result, Input> {
   let text: string;
   try {
     text = readFileSync(path, "utf8");
@@ -4249,7 +4263,7 @@ function readChildState(path: string): ChildStateRead {
     return { kind: "unreadable", error: String((e as Error)?.message ?? e) };
   }
   try {
-    const state = JSON.parse(text) as MeasurementCadenceChildState;
+    const state = JSON.parse(text) as CadenceChildState<Result, Input>;
     if (typeof state?.runId !== "string" || typeof state.pid !== "number") return { kind: "unreadable", error: "malformed state" };
     return { kind: "ok", state };
   } catch (e) {
@@ -4257,11 +4271,11 @@ function readChildState(path: string): ChildStateRead {
   }
 }
 
-function writeChildState(path: string, state: MeasurementCadenceChildState): void {
+function writeChildState<Result, Input>(path: string, state: CadenceChildState<Result, Input>): void {
   writeAtomic(path, `${JSON.stringify(state)}\n`);
 }
 
-function childDeathCause(statePath: string, state: MeasurementCadenceChildState): { cause: "recycled" | "unexplained"; detail: string } {
+function childDeathCause(statePath: string, state: Pick<MeasurementCadenceChildState, "runId" | "pid">): { cause: "recycled" | "unexplained"; detail: string } {
   const path = `${statePath.replace(/\.json$/, "")}.recycled.json`;
   let marker: { runId?: unknown; pid?: unknown; container?: unknown; at?: unknown } | undefined;
   try {
@@ -4291,69 +4305,82 @@ export function measurementCadenceChildAlive(pid: number): boolean {
   }
 }
 
-export function measurementCadenceChildRunner(opts: {
+type CadenceChildRunnerOptions<Input = undefined> = {
   statePath: string;
-  spawn: MeasurementCadenceChildSpawn;
+  spawn: CadenceChildSpawn<Input>;
   isAlive?: (pid: number) => boolean;
   newRunId?: () => string;
   clock?: Clock;
   pollMs?: number;
-}): MeasurementCadenceChildRunner {
+};
+
+export function measurementCadenceChildRunner(opts: CadenceChildRunnerOptions): MeasurementCadenceChildRunner {
+  return cadenceChildRunner<MeasurementCadenceRunResult>(opts, "measurement cadence");
+}
+
+export function wipeTestCadenceChildRunner(opts: CadenceChildRunnerOptions<WipeTestCadenceChildInput>): WipeTestCadenceChildRunner {
+  return cadenceChildRunner<WipeTestCadenceRunResult, WipeTestCadenceChildInput>(opts, "wipe-test cadence");
+}
+
+function cadenceChildRunner<Result, Input = undefined>(
+  opts: CadenceChildRunnerOptions<Input>,
+  label: "measurement cadence" | "wipe-test cadence",
+): CadenceChildRunner<Result, Input> {
   const isAlive = opts.isAlive ?? measurementCadenceChildAlive;
   const clock = opts.clock ?? systemClock;
-  const newRunId = opts.newRunId ?? (() => `MEASUREMENT-CADENCE-CHILD-${clock.now()}`);
+  const newRunId = opts.newRunId ?? (() => `${label.toUpperCase().replaceAll(" ", "-")}-CHILD-${clock.now()}`);
   const pollMs = opts.pollMs ?? MEASUREMENT_CADENCE_CHILD_POLL_MS;
 
-  const settle = (runId: string, pid: number): Promise<MeasurementCadenceRunResult> =>
+  const settle = (runId: string, pid: number): Promise<Result> =>
     new Promise((resolve, reject) => {
       const look = () => {
-        const read = readChildState(opts.statePath);
+        const read = readChildState<Result, Input>(opts.statePath);
         const state = read.kind === "ok" && read.state.runId === runId ? read.state : undefined;
-        if (state?.status === "done" && state.result) return resolve(state.result);
-        if (state?.status === "failed") return reject(new Error(`measurement cadence child ${runId} failed: ${state.error ?? "no error recorded"}`));
+        if (state?.status === "done" && state.result !== undefined) return resolve(state.result);
+        if (state?.status === "failed") return reject(new Error(`${label} child ${runId} failed: ${state.error ?? "no error recorded"}`));
         if (state?.status === "running" && isAlive(pid)) return void setTimeout(look, pollMs).unref?.();
-        reject(new Error(`measurement cadence child ${runId} (pid ${pid}) exited without a result; stderr: ${measurementCadenceChildDeathDetail(opts.statePath)}; ${phaseAccount(state?.phase)}`));
+        reject(new Error(`${label} child ${runId} (pid ${pid}) exited without a result; stderr: ${measurementCadenceChildDeathDetail(opts.statePath)}${label === "measurement cadence" ? `; ${phaseAccount(state?.phase)}` : ""}`));
       };
       look();
     });
 
-  const launch = (runId: string, attempt: number): { pid: number; settled: Promise<MeasurementCadenceRunResult> } => {
-    const pid = opts.spawn(runId, opts.statePath);
-    writeChildState(opts.statePath, { runId, pid, attempt, startedAt: clock.iso(), status: "running" });
+  const launch = (runId: string, attempt: number, input: Input | undefined): { pid: number; settled: Promise<Result> } => {
+    const pid = opts.spawn(runId, opts.statePath, input, attempt);
+    writeChildState(opts.statePath, { runId, pid, attempt, startedAt: clock.iso(), status: "running", input });
     return { pid, settled: settle(runId, pid) };
   };
 
-  const startFresh = (previous?: NonNullable<Extract<MeasurementCadenceChildOutcome, { runId: string }>["previous"]>): MeasurementCadenceChildOutcome => {
+  const startFresh = (input: Input | undefined, previous?: NonNullable<Extract<CadenceChildOutcome<Result>, { runId: string }>["previous"]>): CadenceChildOutcome<Result> => {
     const runId = newRunId();
-    const { pid, settled } = launch(runId, 1);
+    const { pid, settled } = launch(runId, 1, input);
     return { kind: "started", runId, pid, attempt: 1, previous, settled };
   };
 
   return {
     pending: () => {
-      const read = readChildState(opts.statePath);
+      const read = readChildState<Result, Input>(opts.statePath);
       return read.kind === "ok" && read.state.status === "running";
     },
-    start: ({ fire }) => {
-      const read = readChildState(opts.statePath);
+    start: ({ fire, input }) => {
+      const read = readChildState<Result, Input>(opts.statePath);
       if (read.kind === "unreadable") {
         const previous = { runId: "unknown", pid: -1, rule: "unreadable" as const, detail: read.error };
-        return fire ? startFresh(previous) : { kind: "discarded", runId: "unknown", pid: -1, attempt: 0, previous };
+        return fire ? startFresh(input, previous) : { kind: "discarded", runId: "unknown", pid: -1, attempt: 0, previous };
       }
       const state = read.kind === "ok" && read.state.status === "running" ? read.state : undefined;
-      if (!state) return fire ? startFresh() : { kind: "none" };
+      if (!state) return fire ? startFresh(input) : { kind: "none" };
       if (isAlive(state.pid)) {
         return { kind: "adopted", runId: state.runId, pid: state.pid, attempt: state.attempt, settled: settle(state.runId, state.pid) };
       }
       const { cause, detail } = childDeathCause(opts.statePath, state);
       if (state.attempt < MEASUREMENT_CADENCE_CHILD_MAX_ATTEMPTS) {
         const attempt = state.attempt + 1;
-        const { pid, settled } = launch(state.runId, attempt);
+        const { pid, settled } = launch(state.runId, attempt, state.input);
         return { kind: "restarted", runId: state.runId, pid, attempt, settled, previous: { runId: state.runId, pid: state.pid, rule: "restart_once", cause, detail } };
       }
       writeChildState(opts.statePath, { ...state, status: "discarded", error: `child ${state.pid} died on attempt ${state.attempt}: ${detail}` });
       const previous = { runId: state.runId, pid: state.pid, rule: "discard" as const, cause, detail };
-      return fire ? startFresh(previous) : { kind: "discarded", runId: state.runId, pid: state.pid, attempt: state.attempt, previous };
+      return fire ? startFresh(input, previous) : { kind: "discarded", runId: state.runId, pid: state.pid, attempt: state.attempt, previous };
     },
   };
 }
@@ -4366,12 +4393,6 @@ export async function measurementCadenceChildMain(
   /** W1-T14713 seams: the committed-heap probe and the sampler's period. */
   heap: { committedBytes?: () => number; everyMs?: number } = {},
 ): Promise<number> {
-  const recorded = (): MeasurementCadenceChildState => {
-    const read = readChildState(statePath);
-    return read.kind === "ok" && read.state.runId === runId
-      ? read.state
-      : { runId, pid: process.pid, attempt: 1, startedAt: systemClock.date().toISOString(), status: "running" };
-  };
   const mb = (bytes: number) => Math.round(bytes / (1024 * 1024));
   // W1-T14713: the peak is the COMMITTED heap, never heapUsed. heapUsed at phase boundaries read ~976 MB, yet a fixed
   // 2048 MB limit killed every child (W1-T5723): the live peak inside a phase is far above any boundary sample. heapTotal
@@ -4387,19 +4408,41 @@ export async function measurementCadenceChildMain(
   cadencePhaseSink = (verb) => {
     sampleCommitted();
     const stats = getHeapStatistics();
-    writeChildState(statePath, { ...recorded(), peakHeapCommittedMb, phase: { verb, heapUsedMb: mb(stats.used_heap_size), heapLimitMb: mb(stats.heap_size_limit), at: systemClock.iso() } });
+    writeChildState(statePath, { ...recordedChildState(statePath, runId), peakHeapCommittedMb, phase: { verb, heapUsedMb: mb(stats.used_heap_size), heapLimitMb: mb(stats.heap_size_limit), at: systemClock.iso() } });
   };
   try {
-    const result = await run();
-    sampleCommitted();
-    writeChildState(statePath, { ...recorded(), status: "done", result, peakHeapCommittedMb });
-    return 0;
-  } catch (e) {
-    writeChildState(statePath, { ...recorded(), status: "failed", error: String((e as Error)?.message ?? e) });
-    return 1;
+    return await cadenceChildMain(statePath, runId, run, () => {
+      sampleCommitted();
+      return { peakHeapCommittedMb };
+    });
   } finally {
     clearInterval(sampler);
     cadencePhaseSink = undefined;
+  }
+}
+
+function recordedChildState<Result = MeasurementCadenceRunResult, Input = undefined>(
+  statePath: string, runId: string,
+): CadenceChildState<Result, Input> {
+  const read = readChildState<Result, Input>(statePath);
+  return read.kind === "ok" && read.state.runId === runId
+    ? read.state
+    : { runId, pid: process.pid, attempt: 1, startedAt: systemClock.iso(), status: "running" };
+}
+
+export async function cadenceChildMain<Result>(
+  statePath: string,
+  runId: string,
+  run: () => Promise<Result>,
+  settledFields?: () => Pick<MeasurementCadenceChildState, "peakHeapCommittedMb">,
+): Promise<number> {
+  try {
+    const result = await run();
+    writeChildState(statePath, { ...recordedChildState<Result>(statePath, runId), status: "done", result, ...settledFields?.() });
+    return 0;
+  } catch (e) {
+    writeChildState(statePath, { ...recordedChildState<Result>(statePath, runId), status: "failed", error: String((e as Error)?.message ?? e) });
+    return 1;
   }
 }
 
@@ -4474,7 +4517,7 @@ function boundDaemonGitCredentialSocket(config: Config | undefined): string | un
 }
 
 /** The production spawn: detached (a restart leaves it running), niced, stderr and exit kept in the child log. */
-export function childMeasurementCadenceSpawn(opts: {
+type CadenceChildSpawnOptions = {
   entry: string;
   execPath?: string;
   execArgv?: readonly string[];
@@ -4487,13 +4530,31 @@ export function childMeasurementCadenceSpawn(opts: {
   setPriority?: (pid: number, priority: number) => void;
   /** W1-T14537 seam: the daemon's bound git credential socket. */
   gitCredentialSocket?: () => string | undefined;
-}): MeasurementCadenceChildSpawn {
-  return (runId, statePath) => {
+};
+
+export function childMeasurementCadenceSpawn(opts: CadenceChildSpawnOptions): MeasurementCadenceChildSpawn {
+  const launch = cadenceChildSpawn(opts, MEASUREMENT_CADENCE_CHILD_FLAG);
+  return (runId, statePath) => launch(runId, statePath, undefined, 1);
+}
+
+export const WIPE_TEST_CADENCE_CHILD_FLAG = "--wipe-test-cadence-child";
+
+export function childWipeTestCadenceSpawn(opts: CadenceChildSpawnOptions): CadenceChildSpawn<WipeTestCadenceChildInput> {
+  return cadenceChildSpawn(opts, WIPE_TEST_CADENCE_CHILD_FLAG);
+}
+
+function cadenceChildSpawn<Input>(opts: CadenceChildSpawnOptions, flag: string): CadenceChildSpawn<Input> {
+  return (runId, statePath, input, attempt) => {
     const baseEnv = opts.env ?? process.env;
     const socketPath = (opts.gitCredentialSocket ?? (() => boundDaemonGitCredentialSocket(opts.config)))();
     const gitCredentialEnv = measurementCadenceChildGitCredentialEnv(baseEnv, socketPath);
-    const heapLimitMb = opts.heapLimitMb ?? nextMeasurementCadenceChildHeapLimitMb(statePath, opts.parentHeapLimitBytes?.());
-    const argv = [...(opts.execArgv ?? process.execArgv), `--max-old-space-size=${heapLimitMb}`, opts.entry, MEASUREMENT_CADENCE_CHILD_FLAG, statePath, runId];
+    const measurement = flag === MEASUREMENT_CADENCE_CHILD_FLAG;
+    const label = measurement ? "measurement cadence" : "wipe-test cadence";
+    const heapLimitMb = opts.heapLimitMb ?? (measurement
+      ? nextMeasurementCadenceChildHeapLimitMb(statePath, opts.parentHeapLimitBytes?.())
+      : measurementCadenceChildHeapLimitMb(opts.parentHeapLimitBytes?.()));
+    const argv = [...(opts.execArgv ?? process.execArgv), `--max-old-space-size=${heapLimitMb}`, opts.entry, flag, statePath, runId];
+    if (input !== undefined) argv.push(JSON.stringify(input), String(attempt));
     const logPath = measurementCadenceChildLogPath(statePath);
     let stderrFd: number | undefined;
     try {
@@ -4514,11 +4575,11 @@ export function childMeasurementCadenceSpawn(opts: {
     } finally {
       if (stderrFd !== undefined) closeSync(stderrFd);
     }
-    if (child.pid === undefined) throw new Error("measurement cadence child did not start");
+    if (child.pid === undefined) throw new Error(`${label} child did not start`);
     const pid = child.pid;
     child.once?.("exit", (code, signal) => {
       try {
-        appendFileSync(logPath, `\n[measurement cadence child ${pid} exited: code=${code} signal=${signal} heap_limit_mb=${heapLimitMb}]\n`);
+        appendFileSync(logPath, `\n[${label} child ${pid} exited: code=${code} signal=${signal} heap_limit_mb=${heapLimitMb}]\n`);
       } catch {
         // Best-effort, like the log itself.
       }
@@ -4527,7 +4588,7 @@ export function childMeasurementCadenceSpawn(opts: {
     try {
       (opts.setPriority ?? osSetPriority)(child.pid, MEASUREMENT_CADENCE_CHILD_NICENESS);
     } catch (e) {
-      process.stderr.write(`${JSON.stringify({ step: "measurement_cadence.child_priority_degraded", error: String((e as Error)?.message ?? e) })}\n`);
+      process.stderr.write(`${JSON.stringify({ step: measurement ? "measurement_cadence.child_priority_degraded" : "wipetest.child_priority_degraded", error: String((e as Error)?.message ?? e) })}\n`);
     }
     return child.pid;
   };

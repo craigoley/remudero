@@ -19,6 +19,7 @@ import {
   statSync,
   writeFileSync,
   writeSync,
+  writeSync as fsWriteSync,
   type BigIntStats,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
@@ -345,19 +346,36 @@ function withdrawAppendedRow(path: string, appendFd: number, offset: bigint, len
   }
 }
 
-export function appendLedger(
-  path: string,
-  line: LedgerLine,
-  opts: {
-    ceilingBytes?: number;
-    identity?: () => string;
-    actor?: () => LedgerActor;
-    clock?: Clock;
-    fstat?: (fd: number) => { mtimeMs: number };
-    /** Append only to the complete live file version used to make the decision. */
-    expectedLiveVersion?: string;
-  } = {},
-): void {
+const NEWLINE = Buffer.from("\n", "utf8");
+
+/** W1-T15438 C2: whether the file open at `fd` ends in a row with no newline: the mark of an earlier short write. */
+function endsUnterminated(fd: number): boolean {
+  const { size } = fstatSync(fd, { bigint: true });
+  if (size === 0n) return false;
+  const tail = Buffer.alloc(1);
+  return readSync(fd, tail, 0, 1, size - 1n) === 1 && tail[0] !== 0x0a;
+}
+
+export function appendLedger(path: string, line: LedgerLine, opts: AppendLedgerOptions = {}): void {
+  appendLedgerWhole(path, line, opts);
+}
+
+export interface AppendLedgerOptions {
+  ceilingBytes?: number;
+  identity?: () => string;
+  actor?: () => LedgerActor;
+  clock?: Clock;
+  fstat?: (fd: number) => { mtimeMs: number };
+  /** Append only to the complete live file version used to make the decision. */
+  expectedLiveVersion?: string;
+  /** W1-T15438: the row's own write, injectable because a SHORT write cannot be provoked on a regular file. */
+  writeSync?: (fd: number, buffer: Buffer, offset: number, length: number) => number;
+}
+
+/** W1-T15438: {@link appendLedger}, answering from the row's own write whether its bytes landed whole. A caller whose
+ *  row is evidence (the review decision record) needs that answer, and a re-read cannot give it: the same append may
+ *  rotate the live ledger and move the row into an archive. A failed open or write still throws. */
+export function appendLedgerWhole(path: string, line: LedgerLine, opts: AppendLedgerOptions = {}): boolean {
   const actor = (opts.actor ?? deriveLedgerActor)();
   if (deriveLedgerActor() === "test" || actor === "test") {
     const outside = (rel: string) => rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
@@ -385,14 +403,22 @@ export function appendLedger(
   const buf = Buffer.from(JSON.stringify(record) + "\n", "utf8");
   const rows = [buf];
   let behind: Buffer[];
+  let whole = false;
+  // The row's own write, through the seam when a test supplies one; named as the import so the call reads as on main.
+  const writeSync = opts.writeSync ?? fsWriteSync;
   const fd = openLedgerForAppend(path, opts.expectedLiveVersion);
   try {
     const checkedSize = opts.expectedLiveVersion === undefined ? undefined : verifyLedgerBeforeAppend(fd, opts.expectedLiveVersion);
-    const written = writeSync(fd, buf, 0, buf.length);
-    if (checkedSize !== undefined && written === buf.length) verifyAppendAtCheckedSize(path, fd, checkedSize, buf);
-    if (written !== buf.length) {
+    // W1-T15438 C2: a short write by an earlier append leaves the live tail unterminated, and a row appended after it
+    // joins that tail into one line the readers drop as torn. This row's own write opens with the missing newline, so
+    // a torn row can never swallow the next one. (A checked append already refuses an unterminated tail.)
+    const out = checkedSize === undefined && endsUnterminated(fd) ? Buffer.concat([NEWLINE, buf]) : buf;
+    const written = writeSync(fd, out, 0, out.length);
+    whole = written === out.length;
+    if (checkedSize !== undefined && whole) verifyAppendAtCheckedSize(path, fd, checkedSize, buf);
+    if (!whole) {
       console.error(
-        `ledger: short write for ${path} (${written}/${buf.length} bytes written) — ` +
+        `ledger: short write for ${path} (${written}/${out.length} bytes written) — ` +
           `the record may be torn; see readLedgerLines' torn-line handling`,
       );
     }
@@ -419,6 +445,18 @@ export function appendLedger(
   if (due) {
     rotateLedger(path, { ceilingBytes: opts.ceilingBytes });
   }
+  return whole;
+}
+
+/**
+ * W1-T15455: a hosted fix round the work host held for review precedence voids the dispatch record its route wrote before
+ * admission: the CodeQL dedupe key (codeqlBlockerDispatched in sweep.ts) and the code-scanning `preparing` intent
+ * (codeScanningDispatchRead). Both records are retained, so the yield that voids them must be too, or a rotation between
+ * them leaves the unchanged head read as dispatched. Every child-admission yield is kept, keyed or not; the claim-time
+ * yields (any other surface), which void nothing, archive as before.
+ */
+function isChildAdmissionYield(parsed: ParsedLedgerLine): boolean {
+  return parsed.step === "sweep.fix.claim_yielded" && parsed.json?.surface === "child-admission";
 }
 
 /**
@@ -667,6 +705,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "auto_triage.run_failed", // W1-T9853: failedFireBackoff derives the per-entry retry from these rows.
   "retro_triggered", // W1-T9119: the retro cadence reader learns the persistent-deferral interval from these rows.
   "implement.preopen_gate", // preopen-gate.ts counts the fleet streak across rotations.
+  "redesign.judged", // W1-T15489: the sweep reads a trailerless PR's GRILL at its head to escalate its redesign hold once.
   "implement.preopen_gate.alert", // preopen-gate.ts dedups raises and clears on recovery.
   "run.start",
   "panel.question_answered", // W1-T13940: taskInputAnswerWithLedger releases a needs_input task from this row.
@@ -771,6 +810,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "daemon_selfrestart_for_freshness",
   "daemon.admission_held",
   "daemon.detached_action_abandoned", // restartCycleRow uses the bounded age after admission cancellation removes the wait row.
+  "daemon.blocked_on_loaded_code", // W1-T15462: restartCycleRow sums its intervals into blocked_on_loaded_code_ms.
   "daemon.restart_cycle",
   // W1-T14547: restartCycleRow marks a handed-off cycle by these and times it to the successor's first tick.
   "daemon.handoff_yielded",
@@ -780,6 +820,9 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "daemon.memory_exit",
   "daemon.memory_drain.completed",
   "daemon.signal_exit",
+  // W1-T15427: stoppedCycleRow reads how a signal stop's drain went from these.
+  "daemon.signal_drain.started",
+  "daemon.signal_drain.completed",
   "daemon.headroom_reserve.escalated",
   // W1-T12440: `buildHeadroomRecoveryCandidates` (lib/headroom-recovery.ts) skips escalations this
   // row already retired; dropping it re-lists issues every sweep to re-learn a closed retirement.
@@ -868,6 +911,14 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // reversible triage action ran before its issue was opened — the audit row an undo starts from.
   "escalation.rejudged",
   "escalation.auto_resolve_attempted",
+  // W1-T15408. READER: sweepEscalationTriage (run-task.ts) skips an issue whose auto-resolve already started, keyed
+  // on its url, so an operator's body edit (a new state key) never runs the same action twice.
+  "escalation.auto_resolve_started",
+  // W1-T15408. READER: pendingAutoResolveHandoffs (escalate.ts) owes a refused undo handoff until this row says it posted.
+  "escalation.auto_resolve_handed_off",
+  // W1-T15408. READER: pendingAutoResolveHandoffs (escalate.ts) posts a retried handoff's undo comment only once; this row
+  // says it posted while the relabel is still owed.
+  "escalation.auto_resolve_handoff_commented",
   // W1-T3212: `ruling.judged` is the ONLY record of what the ruling judge decided and why, on
   // both arms. Nothing else writes it, and no measurement yet establishes that this judge
   // calibrates well — reading the first weeks of these rows is what will settle that, so a
@@ -1029,6 +1080,9 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "sweep.strike_ladder.held", // W1-T5635: a conflict hold at this main tip counts as already refreshed
   "sweep.plan_round.pushed",
   "sweep.plan_round.refused",
+  // W1-T15388: the round economics take this row as a plan round's spawn evidence; archived, a merged PR's plan
+  // round that ran and was refused drops out of the hazard table and the mean fix rounds per merged PR.
+  "sweep.plan_round.worker",
   // W1-T970: sweep.ts builds a sha-keyed `riskRefused` set off the escalated row, and (W1-T5403)
   // `handedOffHeadAwaitingJudgment` reads the decision row; losing either re-arms or re-judges a head.
   "risk_judge.escalated",
@@ -1077,6 +1131,10 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // believes still stands; dropping "hold_released" re-freezes a PR they already released.
   "automerge.hold_engaged",
   "automerge.hold_released",
+  // W1-T15461: review.ts's `fixHoldFromLedger` reads the per-PR fix hold back the same way, last one wins and never
+  // sha-bound, before the sweep claims a fix round. Dropping either row lifts or re-imposes a hold nobody changed.
+  "fix.hold_engaged",
+  "fix.hold_released",
   // W1-T1215: `armRunIdFromLedger` (run-task.ts) reads these rows to name WHICH lane armed a PR
   // that merged behind a refused verdict; dropping them turns that attribution into "unattributed".
   "automerge.armed",
@@ -1340,6 +1398,16 @@ export function appendDailyCostCeilingOverrideAudit(ledgerPath: string, audit: D
  * bursts of 12 rotations/second (docs/forensics/ledger.md#max_retained_lines_per_step).
  * Consumers read recent history. */
 export const MAX_RETAINED_LINES_PER_STEP = 200;
+
+/** W1-T15427 (#21395 review): a stopped cycle row (`kind` other than `freshness`; stoppedCycleRow, restart-cycle.ts)
+ *  prices no restart, so it takes its own MAX_RETAINED_LINES_PER_STEP quota within `daemon.restart_cycle` and never
+ *  evicts a freshness sample the restart bounds read. A row with no `kind` predates it and is a freshness cycle. */
+const STOPPED_CYCLE_QUOTA_KEY = "daemon.restart_cycle#stopped";
+function restartCycleQuotaKey(p: { step?: string; json?: Record<string, unknown> }): string {
+  const step = p.step ?? "";
+  return step === "daemon.restart_cycle" && p.json?.kind !== undefined && p.json.kind !== "freshness"
+    ? STOPPED_CYCLE_QUOTA_KEY : step;
+}
 
 export const REVIEW_POSTED_RETAINED_ROWS = 140; // W1-T5517 PRIMARY CONTROL: 200 x the 70% of rows newest for their task
 export const SWEEP_DISPOSED_RECENT_WINDOW_MS = 24 * 3_600_000; // W1-T5517: every sweep.disposed row inside it carries
@@ -2148,6 +2216,7 @@ function rotateLedgerLocked(
       (parsed.step !== DISPATCH_PICK_SCORED_STEP ||
         (parsed.tsMs !== undefined && isDispatchPickWait(parsed.json?.ready_wait_ms))) &&
       (retention.retained.has(parsed.step) ||
+        isChildAdmissionYield(parsed) ||
         isModelAttributionStep(parsed.step) ||
         isHealthOrDeployStep(parsed.step) ||
         isRenderRelevantStep(parsed.step))
@@ -2280,7 +2349,7 @@ function rotateLedgerLocked(
   // sweep.disposed and the health, deploy and render steps carry their own bound. ──────────────
   const byStep = new Map<string, ParsedLedgerLine[]>();
   for (const p of candidates) {
-    const key = p.step ?? "";
+    const key = restartCycleQuotaKey(p);
     const group = byStep.get(key) ?? [];
     group.push(p);
     byStep.set(key, group);
@@ -2298,7 +2367,8 @@ function rotateLedgerLocked(
   // W1-T14203: each PR with a kept sweep.disposed row keeps its first review_eligible row (re-entry key).
   const disposedPrs = new Set((byStep.get("sweep.disposed") ?? []).flatMap((p) =>
     (typeof p.json?.pr_number === "number" ? [String(p.json.pr_number)] : [])));
-  for (const [step, group] of byStep.entries()) {
+  for (const [key, group] of byStep.entries()) {
+    const step = key === STOPPED_CYCLE_QUOTA_KEY ? "daemon.restart_cycle" : key;
     if (
       step === "sweep.disposed" ||
       step === OPS_CATALOG_HOLD_STEP ||

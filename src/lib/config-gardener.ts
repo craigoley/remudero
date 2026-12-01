@@ -1,5 +1,6 @@
 import { threadName } from "./thread-names.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -33,7 +34,7 @@ import { openWeightCandidatesForCapability, openWeightCapabilityForRequestedMode
 import { gardenNeedsInventory, gardenPassDue, landedPrUrl, gardenStatePath, judgeGardenDecision, readGardenState, runGardenAsync, type GardenAction, type GardenCheckout, type GardenPassResult, type GardenSpec, type GardenerDeps, type PrState } from "./gardener.js";
 import { buildEntryWeightIndex, DEFAULT_KNOWLEDGE_BUDGET_CHARS, loadLearningsCorpus } from "./learnings.js";
 import type { LedgerLine } from "./ledger.js";
-import { ledgerRotationEntries, openLedgerUnion, readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { ledgerRotationDigests, ledgerRotationEntries, openLedgerUnion, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook } from "./ledger-union.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import type { BillingMode } from "./env.js";
 import {
@@ -416,6 +417,8 @@ export const CONFIG_GARDEN_LEDGER_STEPS: readonly string[] = [
   "proof_reuse.disagreement",
   // Automatic follow-up filing records the originating PR on this worker-priced receipt.
   "followup.filed",
+  // Reviewer-health receipts carry PR URLs and belong in the bounded run-history read.
+  "reviewer.health_unavailable", "reviewer.regression_revert_orphan_closed", "main-repair.revert_opened",
   // W1-T12187: the judges' cash shadow rows, for judgeShadowSummary.
   ...JUDGE_SHADOW_STEPS,
 ];
@@ -513,10 +516,41 @@ async function restartTuneInput(repoRoot: string, ledgerRows: readonly Record<st
 /** W1-T12232: what the measurement worker's own read asks for: the priced steps and the restart cycle rows. */
 export const CONFIG_GARDEN_READ_STEPS: readonly string[] = [...CONFIG_GARDEN_LEDGER_STEPS, ...RESTART_TUNE_LEDGER_STEPS];
 
+/** Bump whenever {@link configGardenRotationDigests}' reduce changes. */
+export const CONFIG_GARDEN_DIGEST_VERSION = "1";
+
+/** Each step set its own digest store, so the two reads this gardener makes never replace each other's digests. */
+export function configGardenDigestHolder(steps: readonly string[]): string {
+  return `config-garden.${createHash("sha256").update([...steps].sort().join("\n")).digest("hex").slice(0, 16)}`;
+}
+
+/**
+ * W1-T15508: the 60-day read's archived rotations, answered from durable digests ({@link ledgerRotationDigests}). A config
+ * pass is a fresh garden child process every time, so an in-memory memo never hits, and before this every pass
+ * gunzipped and parsed 60 days of rotations again. OBSERVED 2026-12-01 on the fleet host: one `garden run config`
+ * child used 365 CPU-seconds in a 604 s sample while the host ran 10.26 cores of demand on 8. A rotation is written
+ * once, so a later pass decompresses only rotations cut since the last one, and the rows are the full read's.
+ */
+export function configGardenRotationDigests(stateDir: string, steps: readonly string[], fsDeps?: LedgerGrepFsDeps): LedgerRotationHook {
+  const wanted = new Set(steps);
+  // Only a line naming a wanted step (or a torn one) is parsed, as createIncrementalLedgerUnion's candidate does, so a
+  // first digest of a rotation materialises no more rows than the undigested step-filtered read kept.
+  const rawPattern = new RegExp([...steps.map((name) => JSON.stringify(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "^[^{]", "[^}]$"].join("|"));
+  return ledgerRotationDigests(stateDir, (rows) => rows.filter((row) => wanted.has(row.step as string)),
+    { holder: configGardenDigestHolder(steps), reducerVersion: CONFIG_GARDEN_DIGEST_VERSION, rawPattern }, fsDeps).rotationRecords;
+}
+
 /** W1-T5474: the 60-day union read bounded to `steps`, by default {@link CONFIG_GARDEN_LEDGER_STEPS}. An incomplete
- *  union fails the pass rather than pricing budgets from a partial history. */
-export function readConfigGardenLedgerRows(stateDir: string, reader: typeof readLedgerUnionRecordsSync = readLedgerUnionRecordsSync, steps: readonly string[] = CONFIG_GARDEN_LEDGER_STEPS): Array<Record<string, unknown>> {
-  const read = reader(stateDir, { rotationWindowMs: 60 * 24 * 3600 * 1000, minRotations: 4, step: steps, refuseIncomplete: true });
+ *  union fails the pass rather than pricing budgets from a partial history. Archived rotations come from
+ *  {@link configGardenRotationDigests}; an injected `rotationRecords` replaces them, and `null` reads every archive. */
+export function readConfigGardenLedgerRows(
+  stateDir: string,
+  reader: typeof readLedgerUnionRecordsSync = readLedgerUnionRecordsSync,
+  steps: readonly string[] = CONFIG_GARDEN_LEDGER_STEPS,
+  rotationRecords: LedgerRotationHook | null = configGardenRotationDigests(stateDir, steps),
+): Array<Record<string, unknown>> {
+  const read = reader(stateDir, { rotationWindowMs: 60 * 24 * 3600 * 1000, minRotations: 4, step: steps, refuseIncomplete: true,
+    ...(rotationRecords === null ? {} : { rotationRecords }) });
   if (!read.ok) throw new Error(`config gardener: incomplete ledger union: ${read.unread.join(", ")}`);
   return read.rows;
 }

@@ -32,7 +32,7 @@
  * A departure opens ONE incident naming the boot head at onset, the regressed reviewer code sha (they
  * differ: the 10-20 onset rows came from a fresh tree at the offending sha while the boot head predated
  * it), the last healthy sha, and the offending merge: the first first-parent commit in healthy..regressed
- * whose diff is review-material. While it is open the review runs from a HEALED tree, origin/main with
+ * whose diff reaches a failure signature. While it is open the review runs from a HEALED tree, origin/main with
  * that merge reverted on top, so W1-T228 reads it fresh with no exemption; a revert PR is opened through
  * the main-repair path; and the incident closes when the current reviewer's outcomes return to baseline.
  *
@@ -46,21 +46,31 @@
  * each model's FAIL rate against the other models' the same Wilson way. It is observe-only: it opens one
  * incident per diverged model and changes no route, verdict or sha judgment.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { closeSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
-import { createRequire } from "node:module";
-import { basename, dirname, join, resolve } from "node:path";
+import { createRequire, SourceMap, stripTypeScriptTypes } from "node:module";
+import { basename, dirname, join, posix, resolve } from "node:path";
+import { setImmediate as yieldReviewTurn } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { parse, tokenizer, type AnyNode, type Expression, type ExpressionStatement, type Node, type Pattern, type PrivateIdentifier, type SpreadElement } from "acorn";
 import type { Clock } from "./clock.js";
 import { escalationTaskId, NEEDS_HUMAN_LABEL, renderIssueBody, tryEscalateAsync, type AsyncIssueGateway, type EscalateDeps, type Escalation, type OpenIssue } from "./escalate.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { ghJsonAsync, type GhJsonReadOptions } from "./github-transport.js";
 import { ledgerLivePath, ledgerRotationEntries, openLedgerUnion } from "./ledger-union.js";
-import type { MainRepairLane, MainRepairRevertRequest } from "./main-health-rung.js";
+import type { MainRepairLane, MainRepairRevertOutcome, MainRepairRevertRequest } from "./main-health-rung.js";
 import { upperNormalQuantile, wilsonInterval } from "./model-drift.js";
+import { parseOwnerRepoFromRemoteUrl } from "./onboard/inventory.js";
+import { openPrsRestArgs, type RestPullRow } from "./open-prs-rest.js";
+import { NO_CRITERIA_REVIEWER_OUTCOME } from "./required-semantic-review.js";
 import { REVIEWER_IDENTITY_ENV } from "./review.js";
 import { DOWNGRADE_UNCLASSIFIED } from "./review-outcome-class.js";
-import { REVIEW_MATERIAL_ADVANCE_PATHS, reviewAdvanceIsMaterial, reviewPathSpans, runTaskAdvanceTouchesReviewPath } from "./self-sync.js";
+import { reviewPathSpans, topLevelUnits } from "./self-sync.js";
+import { runtimeSpecifiers } from "./source-text-readers.js";
+import { maskLiterals, stripComments } from "./test-impact-map.js";
+import { isFleetAppAuthor } from "./sweep.js";
+import { extractTaskTrailerId } from "./untasked-review.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 export const REVIEWER_HEALTH_VERSION = "reviewer-health-v1" as const;
@@ -84,13 +94,15 @@ export const GITHUB_ISSUE_BODY_LIMIT = 65_536;
 export const ESCALATION_FOOTER_RESERVE = 4_096;
 /** review.ts's note on a criterion the reviewer downgraded though its proof passed; the clause follows it. */
 const SEMANTIC_DOWNGRADE_MARK = "(semantic downgrade):";
+const SETUP_REFUSAL_EVENT = "review.semantic_setup_refused";
+const SKIPPED_REVIEW_EVENT = "review.reviewer.skipped";
 
 /** The terminal review rows that record the judging process's code sha. */
 export const REVIEWER_HEALTH_STEPS = [
   "review.posted",
   "review.semantic_incomplete",
-  "review.semantic_setup_refused",
-  "review.reviewer.skipped",
+  SETUP_REFUSAL_EVENT,
+  SKIPPED_REVIEW_EVENT,
 ] as const;
 /** A shadow review's rows are renamed under this prefix, so no other ledger reader can mistake one
  *  for a published review; only this module reads them. */
@@ -354,7 +366,7 @@ export function classifyReviewerHealthRow(row: Record<string, unknown>): Classif
     hold = cls === "withheld-success" && reason === DOWNGRADE_UNCLASSIFIED
       ? str(row.review_input_digest) ?? str(row.review_decision_digest) : undefined;
     if (hold !== undefined) cls = "withheld-pending";
-  } else if (step === "review.semantic_setup_refused") {
+  } else if (step === SETUP_REFUSAL_EVENT) {
     cls = "setup-refused";
     reason = str(row.reason) ?? null;
   } else {
@@ -1101,72 +1113,1289 @@ async function publishedModelFails(fails: readonly EvaluatorModelFail[], readJso
 
 export interface OffendingMerge { sha: string; subject: string; pr: number | null; reason: string }
 /** git in one checkout, off the event loop (the daemon review path must not block it). */
-export type GitText = (args: string[]) => Promise<string>;
+export type GitText = ((args: string[]) => Promise<string>) & { readOrigin?: () => Promise<string> };
+
+async function reviewerSourceAt(git: GitText, sha: string, path: string): Promise<string | undefined> {
+  try {
+    return await git(["show", `${sha}:${path}`]);
+  } catch {
+    return undefined; // an unread blob supplies no source evidence
+  }
+}
+
+function relativeReviewModules(path: string, source: string): string[] {
+  return runtimeSpecifiers(source)
+    .filter((specifier) => /^\.{1,2}\/.*\.js$/.test(specifier))
+    .map((specifier) => posix.join(posix.dirname(path), specifier.slice(0, -3) + ".ts"));
+}
 
 /** The src/lib modules the review path imports: src/lib/review.ts's own relative imports, and the
  *  import lines run-task.ts's review path reaches. #12954 added required-semantic-review.ts, which
  *  REVIEW_MATERIAL_ADVANCE_PATHS does not list. */
 export async function reviewPathImportedModules(git: GitText, sha: string): Promise<string[]> {
-  const found = new Set<string>();
-  const show = async (path: string): Promise<string | undefined> => {
-    try {
-      return await git(["show", `${sha}:${path}`]);
-    } catch {
-      return undefined; // deliberate: a path absent at this sha imports nothing
-    }
-  };
-  for (const match of ((await show("src/lib/review.ts")) ?? "").matchAll(/from\s+["']\.\/([^"']+)\.js["']/g)) found.add(`src/lib/${match[1]}.ts`);
-  const runTask = await show("src/run-task.ts");
+  const review = "src/lib/review.ts";
+  const found = new Set(relativeReviewModules(review, (await reviewerSourceAt(git, sha, review)) ?? ""));
+  const runTask = await reviewerSourceAt(git, sha, "src/run-task.ts");
   const spans = runTask === undefined ? undefined : reviewPathSpans(runTask);
   if (runTask !== undefined && spans !== undefined && "spans" in spans) {
     const reached = runTask.split("\n").filter((_line, index) => spans.spans.some(([from, to]) => index + 1 >= from && index + 1 <= to));
-    for (const match of reached.join("\n").matchAll(/from\s+["']\.\/(lib\/[^"']+)\.js["']/g)) found.add(`src/${match[1]}.ts`);
+    for (const path of relativeReviewModules("src/run-task.ts", reached.join("\n"))) {
+      if (path.startsWith("src/lib/")) found.add(path);
+    }
   }
   return [...found].sort();
 }
 
-/** The first first-parent commit in healthy..regressed whose own diff is review-material. A squash
- *  merge and a merge commit both diff against their first parent. undefined: none qualifies. */
-export async function findOffendingMerge(git: GitText, healthySha: string, regressedSha: string): Promise<OffendingMerge | undefined> {
+const REVIEW_OUTCOME_CLASSIFIER = "src/lib/review-outcome-class.ts";
+const REVIEW_HELPERS = "src/lib/review.ts";
+const REVIEW_COMMAND = "src/cli/commands/review.ts";
+const REVIEW_RUN_TASK = "src/run-task.ts";
+const REQUIRED_SEMANTIC_POLICY = "src/lib/required-semantic-review.ts";
+
+type ReviewSignatureKind = "literal" | "template" | "either";
+
+function textEmitsReviewSignature(source: string, signature: readonly string[], kind: ReviewSignatureKind): boolean {
+  // The policy uses literal reasons, named constants and a template for reviewer outcomes.
+  for (const [, , value] of source.matchAll(/(?:\breason\s*:|\breturn\b|\bconst\s+\w+(?:\s*:[^=\r\n]+)?\s*=|=>)[ \t]*(?:\([ \t]*)*(["'`])([^"'`\r\n]+)\1/g)) {
+    const prefix = /^([\w-]+)\$\{[\w.]+\}$/.exec(value)?.[1];
+    if ((kind !== "template" && signature.includes(value)) || (kind !== "literal" && prefix !== undefined &&
+        signature.some((reason) => reason.startsWith(prefix) && reason.length > prefix.length))) return true;
+  }
+  return false;
+}
+
+function emitsReviewSignature(source: string, signature: readonly string[], kind: ReviewSignatureKind = "either"): boolean {
+  return textEmitsReviewSignature(source, signature, kind) ||
+    reviewReturnSpans(source, signature, { expandGuard: false, kind }).length > 0;
+}
+
+type ReviewSourceSpan = { start: number; end: number };
+type SemanticClassifierScope = "outcome" | "verdicts";
+
+/** Find the reason and its immediate guard. The review command is large enough that even
+ * another change in the same function can belong to a completely different review stage. */
+function reviewSignatureSpans(
+  source: string, signature: readonly string[], expandGuard = true, kind: ReviewSignatureKind = "either",
+): ReviewSourceSpan[] {
+  const clean = stripComments(source, { keepLines: true });
+  const lines = clean.split("\n");
+  const records = recordedReviewReasonSpans(clean, lines);
+  const constants = new Set([...clean.matchAll(/^[ \t]*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)(?:\s*:[^=\r\n]+)?\s*=[ \t]*(?:\([ \t]*)*["']([\w-]+)["']/gm)]
+    .filter((match) => signature.includes(match[2])).map((match) => match[1]));
+  const indentation = (line: string) => line.length - line.trimStart().length;
+  const spans: ReviewSourceSpan[] = [];
+  for (const [index, line] of lines.entries()) {
+    const named = constants.size === 0 || kind === "template" ? undefined
+      : /(?:\breason\s*:|\breturn\b)[ \t]*(?:\([ \t]*)*([A-Za-z_$][\w$]*)\s*(?=[;,)\s}]|$)/.exec(maskLiterals(line))?.[1];
+    if (!textEmitsReviewSignature(line, signature, kind) && (named === undefined || !constants.has(named))) continue;
+    const record = expandGuard ? records.find(({ start, end }) => start <= index + 1 && index + 1 <= end) : undefined;
+    let start = (record?.start ?? index + 1) - 1;
+    let end = (record?.end ?? index + 1) - 1;
+    const indent = indentation(lines[start]!);
+    for (let before = start - 1; before >= 0; before--) {
+      const previous = lines[before];
+      if (previous.trim() === "" || indentation(previous) >= indent) continue;
+      if (/^\s*if\s*\(/.test(previous)) {
+        if (expandGuard) {
+          start = before;
+          // Publication and diagnostics after the recorded reason cannot change it.
+          while (record === undefined && lines[end + 1]?.trim() && indentation(lines[end + 1]) > indentation(previous)) end++;
+        }
+      }
+      break;
+    }
+    if (record !== undefined) spans.push(...record.guards);
+    spans.push({ start: start + 1, end: end + 1 });
+  }
+  spans.push(...reviewReturnSpans(clean, signature, { expandGuard, kind }));
+  return spans.sort((left, right) => left.end - right.end || left.start - right.start);
+}
+
+type ReviewToken = { text: string; lineBreak?: true };
+
+function unreadableReviewSyntax(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return error instanceof SyntaxError || code === "ERR_INVALID_TYPESCRIPT_SYNTAX" || code === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX";
+}
+
+/** Use source lines to select tokens without making formatting part of the evidence. */
+function runtimeReviewLines(source: string): ReviewToken[][] {
+  try {
+    const erased = stripTypeScriptTypes(source, { mode: "strip" });
+    const lines: ReviewToken[][] = erased.split(/\r\n|[\n\r\u2028\u2029]/).map(() => []);
+    let previous = "";
+    let previousEnd = 0;
+    for (const token of tokenizer(erased, { ecmaVersion: "latest", sourceType: "module", locations: true })) {
+      const { start, end } = token.loc!;
+      const text = erased.slice(token.start, token.end);
+      // These tokens participate in newline-sensitive productions such as `return` and postfix `++`.
+      const restricted = /^(?:return|throw|break|continue|yield)$/.test(previous) || /^(?:\+\+|--|=>)$/.test(text);
+      const evidence: ReviewToken = restricted && start.line > previousEnd ? { text, lineBreak: true } : { text };
+      for (let line = start.line; line <= end.line; line++) lines[line - 1]!.push(evidence);
+      previous = text;
+      previousEnd = end.line;
+    }
+    return lines;
+  } catch (error) {
+    if (!unreadableReviewSyntax(error)) throw error;
+    return stripComments(source, { keepLines: true }).split("\n").map((line) => line.trim() === "" ? [] : [{ text: line.trimEnd() }]);
+  }
+}
+
+const reviewSyntaxCache = new AsyncLocalStorage<Map<string, ReturnType<typeof parseReviewWithSourceMap>>>();
+
+function parseMappedReview(source: string) {
+  const cache = reviewSyntaxCache.getStore();
+  if (cache?.has(source)) return cache.get(source);
+  const parsed = parseReviewWithSourceMap(source);
+  // A blame scan revisits the same blobs; keep its most recent sources only.
+  if (cache !== undefined) {
+    if (cache.size >= 6) cache.delete(cache.keys().next().value!);
+    cache.set(source, parsed);
+  }
+  return parsed;
+}
+
+function parseReviewWithSourceMap(source: string) {
+  try {
+    const transformed = stripTypeScriptTypes(source, { mode: "transform", sourceMap: true });
+    const marker = "//# sourceMappingURL=data:application/json;base64,";
+    const offset = transformed.lastIndexOf(marker);
+    if (offset < 0) return undefined;
+    const code = transformed.slice(0, offset);
+    const map = new SourceMap(JSON.parse(Buffer.from(transformed.slice(offset + marker.length).trim(), "base64").toString("utf8")));
+    return { code, map, tree: parse(code, { ecmaVersion: "latest", sourceType: "module", locations: true }) };
+  } catch (error) {
+    if (!unreadableReviewSyntax(error)) throw error;
+    return undefined;
+  }
+}
+
+function mappedReviewSpan(map: SourceMap, node: Node): ReviewSourceSpan | undefined {
+  const { start, end } = node.loc!;
+  const first = map.findEntry(start.line - 1, start.column);
+  const last = map.findEntry(end.line - 1, Math.max(0, end.column - 1));
+  if (!("originalLine" in first) || !("originalLine" in last) || first.originalLine > last.originalLine) return undefined;
+  return { start: first.originalLine + 1, end: last.originalLine + 1 };
+}
+
+function reviewAstChildren(node: AnyNode): AnyNode[];
+function reviewAstChildren(node: Node): Node[];
+function reviewAstChildren(node: Node): Node[] {
+  return Object.values(node).flatMap((value) => Array.isArray(value) ? value : [value])
+    .filter((value): value is Node => value !== null && typeof value === "object" && "type" in value);
+}
+
+function staticReviewString(expression: Expression | PrivateIdentifier | SpreadElement | null | undefined): string | undefined {
+  if (expression?.type === "Literal" && typeof expression.value === "string") return expression.value;
+  if (expression?.type === "TemplateLiteral" && expression.expressions.length === 0) return expression.quasis[0]?.value.cooked ?? undefined;
+  if (expression?.type !== "BinaryExpression" || expression.operator !== "+") return undefined;
+  const left = staticReviewString(expression.left);
+  const right = staticReviewString(expression.right);
+  return left === undefined || right === undefined ? undefined : left + right;
+}
+
+function reviewLogEvent(expression: Expression, scope: ReviewReturnScope, bindings: Set<Expression>): string | undefined {
+  if (expression.type === "CallExpression" && expression.callee.type === "Identifier" && expression.callee.name === "log") {
+    const value = reviewConstantValue(expression.arguments[0], scope, bindings);
+    if (typeof value === "string") return value;
+  }
+  return undefined;
+}
+
+function reviewFunction(node: AnyNode) {
+  return node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "ArrowFunctionExpression";
+}
+
+/** Preserve line and column offsets for counted events sharing a line with a skipped-review log. */
+function maskReviewDiagnostic(lines: string[], map: SourceMap, node: Node): void {
+  const { start, end } = node.loc!;
+  const first = map.findEntry(start.line - 1, start.column);
+  const last = map.findEntry(end.line - 1, Math.max(0, end.column - 1));
+  if (!("originalLine" in first) || !("originalLine" in last)) return;
+  for (let line = first.originalLine; line <= last.originalLine; line++) {
+    const text = lines[line]!;
+    const from = line === first.originalLine ? first.originalColumn : 0;
+    const to = line === last.originalLine ? last.originalColumn + 1 : text.length;
+    lines[line] = text.slice(0, from) + text.slice(from, to).replace(/\S/g, " ") + text.slice(to);
+  }
+}
+
+function reviewLogStatements(tree: AnyNode, map: SourceMap) {
+  const logs: { node: ExpressionStatement; event: string; guards: readonly ReviewSourceSpan[]; bindings: Set<Expression> }[] = [];
+  const visit = (node: AnyNode, scope: ReviewReturnScope, guards: readonly ReviewSourceSpan[]) => {
+    const nested = reviewReturnScope(node, scope);
+    if (node.type === "ExpressionStatement") {
+      const expression = discardedReviewExpression(node.expression);
+      const bindings = new Set<Expression>();
+      const event = reviewLogEvent(expression, nested, bindings);
+      if (event !== undefined) logs.push({ node, event, guards, bindings });
+    }
+    const guard = node.type === "IfStatement" ? mappedReviewSpan(map, node.test) : undefined;
+    const condition = guard !== undefined ? [...guards, guard] : reviewFunction(node) ? [] : guards;
+    for (const child of reviewAstChildren(node)) visit(child, nested, condition);
+  };
+  visit(tree, { bindings: new Map() }, []);
+  return logs;
+}
+
+/** Keep the guards of counted refusals and mask skipped-review logs during reason discovery. */
+function recordedReviewReasonSpans(source: string, lines: string[]) {
+  if (!/\blog\s*\(/.test(source)) return [];
+  const parsed = parseMappedReview(source);
+  if (parsed === undefined) return [];
+  const spans: (ReviewSourceSpan & { guards: readonly ReviewSourceSpan[] })[] = [];
+  for (const { node, event, guards } of reviewLogStatements(parsed.tree, parsed.map)) {
+    if (event === SETUP_REFUSAL_EVENT) {
+      const span = mappedReviewSpan(parsed.map, node);
+      if (span !== undefined) spans.push({ ...span, guards });
+    }
+    if (event === SKIPPED_REVIEW_EVENT) maskReviewDiagnostic(lines, parsed.map, node);
+  }
+  return spans;
+}
+
+type ReviewReturnScope = { parent?: ReviewReturnScope; bindings: Map<string, Expression | undefined> };
+
+function reviewBindingNames(pattern: Pattern): string[] {
+  switch (pattern.type) {
+    case "Identifier": return [pattern.name];
+    case "AssignmentPattern": return reviewBindingNames(pattern.left);
+    case "RestElement": return reviewBindingNames(pattern.argument);
+    case "ArrayPattern": return pattern.elements.flatMap((item) => item === null ? [] : reviewBindingNames(item));
+    case "ObjectPattern": return pattern.properties.flatMap((item) => reviewBindingNames(item.type === "RestElement" ? item.argument : item.value));
+    default: return [];
+  }
+}
+
+function reviewReturnScope(node: AnyNode, scope: ReviewReturnScope): ReviewReturnScope {
+  if (reviewFunction(node) || node.type === "CatchClause") {
+    const params = node.type === "CatchClause" ? (node.param == null ? [] : [node.param]) : node.params;
+    return { parent: scope, bindings: new Map(params.flatMap(reviewBindingNames).map((name) => [name, undefined])) };
+  }
+  if (node.type !== "Program" && node.type !== "BlockStatement") return scope;
+  const bindings = new Map<string, Expression | undefined>();
+  for (const statement of node.body) {
+    const declaration = statement.type === "ExportNamedDeclaration" ? statement.declaration : statement;
+    if (declaration?.type === "VariableDeclaration") {
+      for (const { id, init } of declaration.declarations) {
+        for (const name of reviewBindingNames(id)) {
+          bindings.set(name, declaration.kind === "const" && id.type === "Identifier" ? init ?? undefined : undefined);
+        }
+      }
+    } else if (declaration?.type === "FunctionDeclaration" || declaration?.type === "ClassDeclaration") {
+      if (declaration.id) bindings.set(declaration.id.name, undefined);
+    } else if (declaration?.type === "ImportDeclaration") {
+      for (const { local } of declaration.specifiers) bindings.set(local.name, undefined);
+    }
+  }
+  return bindings.size === 0 ? scope : { parent: scope, bindings };
+}
+
+function reviewBindingOwner(scope: ReviewReturnScope, name: string) {
+  let owner: ReviewReturnScope | undefined = scope;
+  while (owner !== undefined && !owner.bindings.has(name)) owner = owner.parent;
+  return owner;
+}
+
+function reviewReturnBinding(scope: ReviewReturnScope, name: string) {
+  const owner = reviewBindingOwner(scope, name);
+  const value = owner?.bindings.get(name);
+  return owner === undefined || value === undefined ? undefined : { owner, value };
+}
+
+type ReviewConstantValue = string | number | bigint | boolean | null;
+
+function reviewConstantValue(
+  expression: Expression | PrivateIdentifier | SpreadElement | undefined, scope: ReviewReturnScope,
+  bindings?: Set<Expression>, seen = new Set<Expression>(),
+): ReviewConstantValue | undefined {
+  if (expression?.type === "Identifier") {
+    const binding = reviewReturnBinding(scope, expression.name);
+    if (binding === undefined || seen.has(binding.value)) return undefined;
+    bindings?.add(binding.value);
+    return reviewConstantValue(binding.value, binding.owner, bindings, new Set([...seen, binding.value]));
+  }
+  if (expression?.type === "Literal" && !(expression.value instanceof RegExp)) return expression.value;
+  if (expression?.type === "BinaryExpression" && expression.operator === "+") {
+    const left = reviewConstantValue(expression.left, scope, bindings, seen);
+    const right = reviewConstantValue(expression.right, scope, bindings, seen);
+    if (left !== undefined && right !== undefined && (typeof left === "string" || typeof right === "string")) return String(left) + String(right);
+  }
+  return staticReviewString(expression);
+}
+
+function reviewPropertyKey(
+  key: Expression | PrivateIdentifier, computed: boolean, scope: ReviewReturnScope, seen = new Set<Expression>(),
+): string | undefined {
+  if (!computed && key.type === "Identifier") return key.name;
+  if (key.type === "Identifier") {
+    const binding = reviewReturnBinding(scope, key.name);
+    if (binding === undefined || seen.has(binding.value)) return undefined;
+    return reviewPropertyKey(binding.value, true, binding.owner, new Set([...seen, binding.value]));
+  }
+  if (key.type === "Literal" && (typeof key.value === "number" || typeof key.value === "bigint")) return String(key.value);
+  return staticReviewString(key);
+}
+
+/** A dynamic lookup can select any entry, while a fixed key selects only that entry. */
+function reviewTableValues(table: Expression, key: string | undefined, scope: ReviewReturnScope): Expression[] {
+  if (table.type === "ArrayExpression") return table.elements.flatMap((value, index) =>
+    value !== null && value.type !== "SpreadElement" && (key === undefined || key === String(index)) ? [value] : []);
+  if (table.type !== "ObjectExpression") return [];
+  const entries = new Map<string, Expression>();
+  for (const property of table.properties) {
+    if (property.type !== "Property") continue;
+    const name = reviewPropertyKey(property.key, property.computed, scope);
+    if (name === undefined) continue;
+    if (property.kind === "init" && !property.method) entries.set(name, property.value);
+    else entries.delete(name);
+  }
+  if (key === undefined) return [...entries.values()];
+  const value = entries.get(key);
+  return value === undefined ? [] : [value];
+}
+
+type ReviewLookup = { kind: "property"; key: string | undefined } | { kind: "map"; key: ReviewConstantValue | undefined };
+
+/** Resolve entries of a native Map literal without coercing keys to object property names. */
+function reviewMapValues(table: Expression, key: ReviewConstantValue | undefined, scope: ReviewReturnScope) {
+  if (table.type !== "NewExpression" || table.callee.type !== "Identifier" || table.callee.name !== "Map" ||
+      reviewBindingOwner(scope, "Map") !== undefined) return undefined;
+  let [rows] = table.arguments;
+  let owner = scope;
+  const seen = new Set<Expression>();
+  while (rows?.type === "Identifier") {
+    const binding = reviewReturnBinding(owner, rows.name);
+    if (binding === undefined || seen.has(binding.value)) return undefined;
+    seen.add(binding.value);
+    rows = binding.value;
+    owner = binding.owner;
+  }
+  if (rows?.type !== "ArrayExpression") return undefined;
+  const entries = new Map<ReviewConstantValue, Expression>();
+  const dynamic: Expression[] = [];
+  for (const row of rows.elements) {
+    if (row?.type !== "ArrayExpression") continue;
+    const [entryKey, value] = row.elements;
+    if (value == null || value.type === "SpreadElement") continue;
+    const selected = reviewConstantValue(entryKey ?? undefined, owner);
+    if (selected === undefined) dynamic.push(value);
+    else entries.set(selected, value);
+  }
+  const value = key === undefined ? undefined : entries.get(key);
+  return { owner, values: key === undefined ? [...entries.values(), ...dynamic] : [...dynamic, ...(value === undefined ? [] : [value])] };
+}
+
+/** Follow grouped and conditional returns, including values selected from const reason tables. */
+function reviewReturnSpans(
+  source: string,
+  signature: readonly string[],
+  { expandGuard, kind = "either" }: {
+    expandGuard: boolean;
+    kind?: ReviewSignatureKind;
+  },
+): ReviewSourceSpan[] {
+  if (!/\breturn\b|=>/.test(source)) return [];
+  const parsed = parseMappedReview(source);
+  if (parsed === undefined) return [];
+  const spans: ReviewSourceSpan[] = [];
+  const matches = (expression: Expression | null | undefined, scope: ReviewReturnScope,
+    keys: readonly ReviewLookup[] = [], seen = new Set<Expression>()): boolean => {
+    if (expression == null) return false;
+    if (expression.type === "Identifier") {
+      const binding = reviewReturnBinding(scope, expression.name);
+      if (binding === undefined || seen.has(binding.value)) return false;
+      return matches(binding.value, binding.owner, keys, new Set([...seen, binding.value]));
+    }
+    if (expression.type === "ChainExpression") return matches(expression.expression, scope, keys, seen);
+    if (expression.type === "MemberExpression" && expression.object.type !== "Super") {
+      const key = reviewPropertyKey(expression.property, expression.computed, scope);
+      return matches(expression.object, scope, [{ kind: "property", key }, ...keys], seen);
+    }
+    if (expression.type === "CallExpression" && expression.callee.type === "MemberExpression" &&
+        expression.callee.object.type !== "Super" && expression.arguments.length === 1 &&
+        reviewPropertyKey(expression.callee.property, expression.callee.computed, scope) === "get") {
+      const key = reviewConstantValue(expression.arguments[0], scope);
+      return matches(expression.callee.object, scope, [{ kind: "map", key }, ...keys], seen);
+    }
+    if (expression.type === "ConditionalExpression") {
+      const { test, consequent, alternate } = expression;
+      if (test.type === "Literal" && typeof test.value === "boolean") return matches(test.value ? consequent : alternate, scope, keys, seen);
+      return matches(consequent, scope, keys, seen) || matches(alternate, scope, keys, seen);
+    }
+    if (expression.type === "LogicalExpression" && (expression.operator === "??" || expression.operator === "||")) {
+      const left = staticReviewString(expression.left);
+      return matches(expression.left, scope, keys, seen) ||
+        ((left === undefined || (expression.operator === "||" && left === "")) && matches(expression.right, scope, keys, seen));
+    }
+    const lookup = keys[0];
+    if (lookup?.kind === "property") return reviewTableValues(expression, lookup.key, scope)
+      .some((value) => matches(value, scope, keys.slice(1), seen));
+    if (lookup?.kind === "map") {
+      const entries = reviewMapValues(expression, lookup.key, scope);
+      return entries !== undefined && entries.values.some((value) => matches(value, entries.owner, keys.slice(1), seen));
+    }
+    const value = staticReviewString(expression);
+    const literal = value !== undefined && signature.includes(value);
+    const template = expression.type === "TemplateLiteral" && expression.expressions.length === 1
+      ? /^([\w-]+)\$\{[\w.]+\}$/.exec(parsed.code.slice(expression.start + 1, expression.end - 1))?.[1]
+      : undefined;
+    const matchesTemplate = template !== undefined &&
+      signature.some((reason) => reason.startsWith(template) && reason.length > template.length);
+    return (kind !== "template" && literal) || (kind !== "literal" && matchesTemplate);
+  };
+  const visit = (node: AnyNode, scope: ReviewReturnScope, guard?: Node) => {
+    const nested = reviewReturnScope(node, scope);
+    const condition = node.type === "IfStatement" ? node.test : reviewFunction(node) ? undefined : guard;
+    if (node.type === "ReturnStatement") {
+      if (!matches(node.argument, nested)) return;
+    } else if (node.type !== "ArrowFunctionExpression" || node.body.type === "BlockStatement" || !matches(node.body, nested)) {
+      for (const child of reviewAstChildren(node)) visit(child, nested, condition);
+      return;
+    }
+    const span = mappedReviewSpan(parsed.map, node);
+    const guardSpan = expandGuard && node.type === "ReturnStatement" && guard !== undefined ? mappedReviewSpan(parsed.map, guard) : undefined;
+    if (span !== undefined) spans.push({ start: guardSpan?.start ?? span.start, end: span.end });
+  };
+  visit(parsed.tree, { bindings: new Map() });
+  return spans;
+}
+
+/** An expression statement discards its result either way. Keep the operand's effects. */
+function discardedReviewExpression(expression: Expression): Expression {
+  while (expression.type === "UnaryExpression" && expression.operator === "void") expression = expression.argument;
+  return expression;
+}
+
+/** A replay-only edit can change the audit record without changing the refusal.
+ *  Preserve argument evaluation that could call into the policy or mutate its inputs. */
+function replayOnlyArgument(argument: Expression | SpreadElement): boolean {
+  if (argument.type === "Identifier" || argument.type === "Literal") return true;
+  return argument.type === "ObjectExpression" && argument.properties.every((property) => {
+    if (property.type === "SpreadElement") {
+      return property.argument.type === "Identifier" && /^(?:setupDecision|decision|replayInput|replaySetupInput)$/.test(property.argument.name);
+    }
+    return !property.computed && property.kind === "init" &&
+      (property.value.type === "Identifier" || property.value.type === "Literal");
+  });
+}
+
+/** Project payload construction onto expressions that might affect execution before the refusal. */
+function diagnosticReviewEffects(argument: AnyNode): AnyNode[] {
+  if (argument.type === "Identifier" || argument.type === "Literal" || reviewFunction(argument)) return [];
+  if (argument.type === "ArrayExpression") return argument.elements.flatMap((item) => item === null ? [] : diagnosticReviewEffects(item));
+  if (argument.type === "ObjectExpression") return argument.properties.flatMap((property) => {
+    if (property.type !== "Property") return [property];
+    if (property.computed && property.key.type !== "Literal" && staticReviewString(property.key) === undefined) return [property];
+    return diagnosticReviewEffects(property.value);
+  });
+  if ((argument.type === "TemplateLiteral" || argument.type === "BinaryExpression") && staticReviewString(argument) !== undefined) return [];
+  return [argument];
+}
+
+function skippedReviewArgumentEffects(expression: Extract<Expression, { type: "CallExpression" }>): AnyNode[] {
+  return expression.arguments.slice(1).flatMap(diagnosticReviewEffects);
+}
+
+function nonPolicyReviewStatement(
+  value: unknown, diagnostics: ReadonlyMap<Expression, AnyNode[]>, unused: ReadonlySet<Expression>,
+): boolean {
+  if (value === null || typeof value !== "object" || !("type" in value)) return false;
+  const node = value as AnyNode;
+  if (node.type === "VariableDeclaration") return node.declarations.every((declaration) => nonPolicyReviewStatement(declaration, diagnostics, unused));
+  if (node.type === "VariableDeclarator") return node.init != null && unused.has(node.init);
+  if (node.type !== "ExpressionStatement") return false;
+  const expression = discardedReviewExpression((value as ExpressionStatement).expression);
+  if (expression.type !== "CallExpression") return false;
+  if (diagnostics.get(expression)?.length === 0) return true;
+  if (expression.callee.type === "Identifier" && /^(?:recordReplay|recordSetupReplay)$/.test(expression.callee.name)) {
+    return expression.arguments.every(replayOnlyArgument);
+  }
+  if (expression.callee.type !== "MemberExpression") return false;
+  const { object, property, computed } = expression.callee;
+  const [message] = expression.arguments;
+  return !computed && object.type === "Identifier" && object.name === "console" && property.type === "Identifier" &&
+    /^(?:error|warn|info|log|debug)$/.test(property.name) && expression.arguments.length === 1 &&
+    staticReviewString(message) !== undefined;
+}
+
+/** A static event-name binding disappears only when all of its uses disappear with the diagnostic. */
+function diagnosticEventBindings(tree: AnyNode, uses: Map<Expression, Node[]>, names: Node[]): Set<Expression> {
+  const unused = new Set<Expression>();
+  if (uses.size === 0) return unused;
+  const visit = (node: AnyNode, scope: ReviewReturnScope, parent?: AnyNode) => {
+    const nested = reviewReturnScope(node, scope);
+    if (node.type === "Identifier" && !(parent?.type === "VariableDeclarator" && parent.id === node)) {
+      const binding = reviewReturnBinding(nested, node.name);
+      if (binding !== undefined) uses.get(binding.value)?.push(node);
+    }
+    for (const child of reviewAstChildren(node)) visit(child, nested, node);
+  };
+  visit(tree, { bindings: new Map() });
+  for (let previous = -1; previous !== unused.size;) {
+    previous = unused.size;
+    for (const [value, references] of uses) {
+      if (unused.has(value)) continue;
+      if (references.every((ref) => names.some((event) => event.start <= ref.start && ref.end <= event.end))) {
+        unused.add(value);
+        names.push(value);
+      }
+    }
+  }
+  return unused;
+}
+
+/** Compare the AST nodes inside the evidence spans. Parsing makes optional punctuation
+ *  invisible, while projecting the spans keeps edits elsewhere in the file out. */
+function runtimeReviewShape(source: string, spans: ReviewSourceSpan[]): string | undefined {
+  const parsed = parseMappedReview(source);
+  if (parsed === undefined) return undefined;
+  const diagnostics = new Map<Expression, AnyNode[]>();
+  const eventNames: Node[] = [];
+  const eventUses = new Map<Expression, Node[]>();
+  for (const { node, event, bindings } of reviewLogStatements(parsed.tree, parsed.map)) {
+    if (event !== SKIPPED_REVIEW_EVENT) continue;
+    const expression = discardedReviewExpression(node.expression);
+    if (expression.type !== "CallExpression") continue;
+    const [name] = expression.arguments;
+    if (name !== undefined) eventNames.push(name);
+    for (const binding of bindings) eventUses.set(binding, []);
+    diagnostics.set(expression, skippedReviewArgumentEffects(expression));
+  }
+  const unused = diagnosticEventBindings(parsed.tree, eventUses, eventNames);
+  const selected = new Set<number>();
+  for (const { start, end } of spans) for (let line = start; line <= end; line++) selected.add(line);
+  const nodes: Node[] = [];
+  const visit = (node: Node) => {
+    if (nonPolicyReviewStatement(node, diagnostics, unused)) return;
+    const span = mappedReviewSpan(parsed.map, node);
+    if (span === undefined || !spans.some(({ start, end }) => span.start <= end && start <= span.end)) return;
+    let covered = true;
+    for (let line = span.start; line <= span.end; line++) covered &&= selected.has(line);
+    if (covered) { nodes.push(node); return; }
+    for (const child of reviewAstChildren(node)) visit(child);
+  };
+  for (const node of parsed.tree.body) visit(node);
+  return JSON.stringify(nodes, function (key, value: unknown) {
+    if (key === "start" || key === "end" || key === "loc" || (key === "raw" && this.type === "Literal")) return undefined;
+    if (key === "expression" && this.type === "ExpressionStatement") {
+      const expression = discardedReviewExpression(value as Expression);
+      return diagnostics.get(expression) ?? expression;
+    }
+    if (Array.isArray(value)) return value.filter((item) => !nonPolicyReviewStatement(item, diagnostics, unused));
+    if (nonPolicyReviewStatement(value, diagnostics, unused)) return { type: "EmptyStatement" };
+    return typeof value === "bigint" ? { bigint: value.toString() } : value;
+  });
+}
+
+function changedReviewSpans(diff: string, before: string, after: string, spans: (source: string) => ReviewSourceSpan[]): boolean {
+  const oldSpans = spans(before);
+  const newSpans = spans(after);
+  const intersects = (selected: ReviewSourceSpan[], start: number, count: number) =>
+    count > 0 && selected.some((span) => span.start < start + count && start <= span.end);
+  const hunks = [...diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)].filter((hunk) =>
+    intersects(oldSpans, Number(hunk[1]), Number(hunk[2] ?? "1")) ||
+    intersects(newSpans, Number(hunk[3]), Number(hunk[4] ?? "1")));
+  if (hunks.length === 0) return false;
+  const oldLines = runtimeReviewLines(before);
+  const newLines = runtimeReviewLines(after);
+  const inHunk = (lines: ReviewToken[][], selected: ReviewSourceSpan[], start: number, count: number) => {
+    const tokens = new Set(lines.slice(start - 1, start - 1 + count).flatMap((line, offset) => {
+      const at = start + offset;
+      return selected.some((span) => span.start <= at && at <= span.end) ? line : [];
+    }));
+    return JSON.stringify([...tokens]);
+  };
+  for (const hunk of hunks) {
+    const oldCode = inHunk(oldLines, oldSpans, Number(hunk[1]), Number(hunk[2] ?? "1"));
+    const newCode = inHunk(newLines, newSpans, Number(hunk[3]), Number(hunk[4] ?? "1"));
+    if (oldCode !== newCode) {
+      const oldShape = runtimeReviewShape(before, oldSpans);
+      return oldShape === undefined || oldShape !== runtimeReviewShape(after, newSpans);
+    }
+  }
+  return false;
+}
+
+type ReviewDependency = { path: string; symbol: string };
+
+function reviewImportedBindings(path: string, source: string, used: ReadonlySet<string>): ReviewDependency[] {
+  const lines = source.split("\n");
+  const dependencies: ReviewDependency[] = [];
+  for (const unit of topLevelUnits(source) ?? mappedReviewUnits(source)) {
+    if (!unit.imports) continue;
+    const statement = stripComments(lines.slice(unit.start - 1, unit.end).join("\n"));
+    const [importedPath] = relativeReviewModules(path, statement);
+    if (importedPath === undefined) continue;
+    const named = /^\s*import\s*(?:[A-Za-z_$][\w$]*\s*,\s*)?\{([^}]+)\}/.exec(statement)?.[1];
+    for (const specifier of named?.split(",") ?? []) {
+      const binding = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(specifier.trim());
+      if (binding && used.has(binding[2] ?? binding[1])) {
+        dependencies.push({ path: importedPath, symbol: binding[1] });
+      }
+    }
+  }
+  return dependencies;
+}
+
+function signatureImports(path: string, source: string, signature: readonly string[]): ReviewDependency[] {
+  const lines = source.split("\n");
+  const reasonCode = reviewSignatureSpans(source, signature)
+    .map(({ start, end }) => lines.slice(start - 1, end).join("\n")).join("\n");
+  const reasonWords = new Set(maskLiterals(stripComments(reasonCode)).match(/[A-Za-z_$][\w$]*/g) ?? []);
+  return reviewImportedBindings(path, source, reasonWords);
+}
+
+/** A setup refusal is logged in the catch, while the failing calls are in the try. */
+function setupSignatureAttempts(source: string, signature: readonly string[]) {
+  const clean = stripComments(source, { keepLines: true });
+  const lines = clean.split("\n");
+  recordedReviewReasonSpans(clean, lines);
+  const contexts = new Map<number, { start: number; catchStart: number; end: number }>();
+  for (const [index, line] of lines.entries()) {
+    if (!textEmitsReviewSignature(line, signature, "either")) continue;
+    let start = -1;
+    for (let before = index - 1; before >= 0; before--) {
+      if (/^\s*try\s*\{\s*$/.test(lines[before]!)) { start = before; break; }
+    }
+    if (start < 0) continue;
+    const catchIndex = lines.findIndex((candidate, candidateIndex) => candidateIndex > start &&
+      /^\s*}\s*catch\s*\(/.test(candidate));
+    if (catchIndex < 0) continue;
+    let end = catchIndex;
+    const catchIndent = lines[catchIndex]!.length - lines[catchIndex]!.trimStart().length;
+    for (let after = catchIndex + 1; after < lines.length; after++) {
+      end = after;
+      if (lines[after]!.trim() === "}" && lines[after]!.length - lines[after]!.trimStart().length === catchIndent) break;
+    }
+    if (index >= catchIndex && index <= end) contexts.set(start, { start: start + 1, catchStart: catchIndex + 1, end: end + 1 });
+  }
+  return [...contexts.values()];
+}
+
+function setupSignatureImports(path: string, source: string, signature: readonly string[]): ReviewDependency[] {
+  const lines = source.split("\n");
+  const contexts = setupSignatureAttempts(source, signature).map(({ start, end }) => lines.slice(start - 1, end).join("\n"));
+  const words = new Set(maskLiterals(stripComments(contexts.join("\n"))).match(/[A-Za-z_$][\w$]*/g) ?? []);
+  return reviewImportedBindings(path, source, words);
+}
+
+function runTaskClassifierSpans(source: string): ReviewSourceSpan[] {
+  const reviewPath = reviewPathSpans(source);
+  if (!("spans" in reviewPath)) return [];
+  const units = topLevelUnits(source) ?? [];
+  const clean = stripComments(source, { keepLines: true });
+  const lines = clean.split("\n");
+  const bindings = new Set<string>();
+  for (const unit of units) {
+    if (!unit.imports) continue;
+    const statement = lines.slice(unit.start - 1, unit.end).join("\n");
+    if (!relativeReviewModules(REVIEW_RUN_TASK, statement).includes(REVIEW_OUTCOME_CLASSIFIER)) continue;
+    // Select the runtime classifier binding itself. Type imports and other replay helpers
+    // can be referenced by review code without ever calling the outcome classifier.
+    const named = /^\s*import\s*\{([^}]+)\}/.exec(statement)?.[1];
+    for (const specifier of named?.split(",") ?? []) {
+      const binding = /^classifyReviewOutcome(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(specifier.trim());
+      if (binding) bindings.add(binding[1] ?? "classifyReviewOutcome");
+    }
+  }
+  if (bindings.size === 0) return [];
+  const code = maskLiterals(clean).split("\n");
+  return units.filter((unit) => {
+    if (unit.imports || !reviewPath.spans.some(([from, to]) => unit.start <= to && unit.end >= from)) return false;
+    const body = code.slice(unit.start - 1, unit.end).join("\n");
+    return [...body.matchAll(/(?:^|[^\w$.])([A-Za-z_$][\w$]*)\s*\(/g)].some((call) => bindings.has(call[1]));
+  });
+}
+
+async function reviewSignaturePaths(git: GitText, sha: string, signature: readonly string[]) {
+  // The installed policy also recognizes ledger reasons from trees that predate the classifier's extraction.
+  const historical = await reviewerSourceAt(git, sha, REVIEW_OUTCOME_CLASSIFIER);
+  const policy = historical ?? readOptional(fileURLToPath(import.meta.resolve(`#${REVIEW_OUTCOME_CLASSIFIER}`)));
+  const paths = new Set<string>();
+  const emitters = new Set<string>();
+  const dependencies = new Map<string, Set<string>>();
+  let classifierScope: SemanticClassifierScope | undefined;
+  const pending: ReviewDependency[] = [];
+  const addDependency = ({ path, symbol }: ReviewDependency) => {
+    const roots = dependencies.get(path) ?? new Set<string>();
+    if (roots.has(symbol)) return;
+    roots.add(symbol);
+    dependencies.set(path, roots);
+    pending.push({ path, symbol });
+  };
+  if (policy === undefined) return { paths, emitters, dependencies, classifierScope };
+  const sources = [[REVIEW_OUTCOME_CLASSIFIER, policy] as const, ...await Promise.all(
+    relativeReviewModules(REVIEW_OUTCOME_CLASSIFIER, policy).map(async (path) => [path, await reviewerSourceAt(git, sha, path)] as const),
+  )];
+  let importedEmitter = false;
+  for (const [path, raw] of sources) {
+    if (raw === undefined) continue;
+    await yieldReviewTurn();
+    const source = stripComments(raw);
+    if (!emitsReviewSignature(source, signature)) continue;
+    (historical === undefined ? paths : emitters).add(path);
+    const imports = signatureImports(path, raw, signature);
+    for (const imported of imports) addDependency(imported);
+    if (path === REVIEW_OUTCOME_CLASSIFIER) continue;
+    importedEmitter = true;
+    if (path === REQUIRED_SEMANTIC_POLICY && historical !== undefined) {
+      classifierScope = emitsReviewSignature(source, signature, "literal") ? "verdicts" : "outcome";
+    }
+    // The interpolated outcome reason is selected before the policy examines the verdicts.
+    if (emitsReviewSignature(source, signature, "literal")) {
+      addDependency({ path: REVIEW_HELPERS, symbol: "parseReviewerVerdicts" });
+      addDependency({ path: REVIEW_HELPERS, symbol: "parseReviewerUnable" });
+    }
+    // Templated refusals use the worker outcome before the policy looks at verdicts.
+    if (emitsReviewSignature(source, signature, "template")) addDependency({ path: REVIEW_HELPERS, symbol: "reviewerOutcome" });
+  }
+  if (classifierScope !== undefined) emitters.add(REVIEW_OUTCOME_CLASSIFIER);
+  else if (importedEmitter) paths.add(REVIEW_OUTCOME_CLASSIFIER);
+  if (signature.includes(DOWNGRADE_UNCLASSIFIED)) addDependency({ path: REVIEW_HELPERS, symbol: "classifyDowngrade" });
+  if (paths.has(REVIEW_OUTCOME_CLASSIFIER) || emitters.has(REVIEW_OUTCOME_CLASSIFIER) || signature.includes(DOWNGRADE_UNCLASSIFIED)) {
+    // The classifier imports a large review library, but a registry edit there cannot change
+    // setup admission or verdict parsing. Require evidence at the actual call or emitting site.
+    paths.delete(REVIEW_HELPERS);
+    const command = await reviewerSourceAt(git, sha, REVIEW_COMMAND);
+    if (command !== undefined && classifierScope !== undefined) {
+      emitters.add(REVIEW_COMMAND);
+      const { inputs } = commandPolicyEvidence(command, classifierScope);
+      for (const imported of reviewImportedBindings(REVIEW_COMMAND, command, inputs)) addDependency(imported);
+    }
+    if (command !== undefined) {
+      const { spans, inputs } = commandFailureEvidence(command, signature);
+      if (spans.length > 0) emitters.add(REVIEW_COMMAND);
+      for (const imported of reviewImportedBindings(REVIEW_COMMAND, command, inputs)) addDependency(imported);
+    }
+    if (command !== undefined && emitsReviewSignature(stripComments(command), signature)) {
+      emitters.add(REVIEW_COMMAND);
+      for (const imported of setupSignatureImports(REVIEW_COMMAND, command, signature)) addDependency(imported);
+    }
+    // The outcome table is also consumed directly by run-task's review path. A signature in that
+    // table can be emitted there even when its source spelling is only the table's returned reason.
+    // Keep run-task scoped to code its own review-path scanner can reach; unrelated declarations
+    // and imports in this large file must not become blame candidates.
+    const runTask = await reviewerSourceAt(git, sha, REVIEW_RUN_TASK);
+    if (runTask !== undefined && (runTaskClassifierSpans(runTask).length > 0 ||
+        emitsReviewSignature(stripComments(runTask), signature))) emitters.add(REVIEW_RUN_TASK);
+  }
+  const sourcesByPath = new Map<string, string | undefined>(sources);
+  for (const { path, symbol } of pending) {
+    if (!sourcesByPath.has(path)) sourcesByPath.set(path, await reviewerSourceAt(git, sha, path));
+    const source = sourcesByPath.get(path);
+    if (source === undefined) continue;
+    await yieldReviewTurn();
+    const reached = reviewDeclarationUnits(source, new Set([symbol]));
+    const used = new Set(reached.filter((unit) => !unit.imports).flatMap((unit) => [...unit.refs]));
+    for (const imported of reviewImportedBindings(path, source, used)) addDependency(imported);
+  }
+  return { paths, emitters, dependencies, classifierScope };
+}
+
+/** The lexical splitter can reject valid TypeScript. Recover the original declaration
+ * ranges through the compiler's source map so an unrelated construct can't hide a binding. */
+function mappedReviewUnits(source: string): NonNullable<ReturnType<typeof topLevelUnits>> {
+  const parsed = parseMappedReview(source);
+  if (parsed === undefined) return [];
+  return parsed.tree.body.flatMap((node) => {
+    const span = mappedReviewSpan(parsed.map, node);
+    if (span === undefined) return [];
+    const declarations = topLevelUnits(parsed.code.slice(node.start, node.end)) ?? [];
+    return declarations.map((unit) => ({ ...unit, ...span }));
+  });
+}
+
+function reviewDeclarationUnits(source: string, roots: ReadonlySet<string>) {
+  const units = topLevelUnits(source) ?? mappedReviewUnits(source);
+  const reached = new Set(roots);
+  const selected = new Set<(typeof units)[number]>();
+  for (let size = -1; size !== reached.size;) {
+    size = reached.size;
+    for (const unit of units) {
+      if (selected.has(unit) || unit.names === undefined || !unit.names.some((name) => reached.has(name))) continue;
+      selected.add(unit);
+      if (!unit.imports) for (const ref of unit.refs) reached.add(ref);
+    }
+  }
+  return [...selected];
+}
+
+/** The classifier has a dedicated policy call between setup refusal and publication. A
+ *  worker failure is decided before the policy uses the verdict-parser arguments. */
+function classifierPolicySpans(source: string, scope: SemanticClassifierScope): ReviewSourceSpan[] {
+  const lines = stripComments(source, { keepLines: true }).split("\n");
+  const units = topLevelUnits(source) ?? [];
+  const imports = units.filter((unit) => unit.imports && unit.names?.some((name) => name === "requiredSemanticRefusal" ||
+    (scope === "verdicts" && (name === "parseReviewerVerdicts" || name === "parseReviewerUnable"))));
+  const inputs = scope === "verdicts" ? [...imports, ...reviewDeclarationUnits(source, new Set(["recordedReviewVerdictLines"]))] : imports;
+  const classifier = units.find((unit) => !unit.imports && unit.names?.includes("classifyReviewOutcome"));
+  if (classifier === undefined) return inputs;
+  const body = lines.slice(classifier.start - 1, classifier.end);
+  const call = body.findIndex((line) => /\brequiredSemanticRefusal\s*\(\s*\{/.test(line));
+  if (call < 0) return [...inputs, classifier];
+  const guard = body.slice(0, call).findLastIndex((line) => /^\s*if\s*\(/.test(line));
+  const output = body.findIndex((line, index) => index > call && /\breturn\s*\{[^}]*\breason\b/.test(line));
+  if (output < 0) return [...inputs, classifier];
+  const first = guard < 0 ? call : guard;
+  return [...inputs, ...body.slice(first, output + 1).flatMap((line, offset) => {
+    if (scope === "outcome" && /^\s*(?:verdicts|unable):/.test(line)) return [];
+    const at = classifier.start + first + offset;
+    return [{ start: at, end: at }];
+  })];
+}
+
+type CommandFailureEvidence = { spans: ReviewSourceSpan[]; inputs: Set<string> };
+
+function reviewExpressionNames(source: string, node: Node): string[] {
+  return maskLiterals(source.slice(node.start, node.end)).match(/(?<![\w$.])[A-Za-z_$][\w$]*/g) ?? [];
+}
+
+function reviewCommandMetadataEvidence(
+  parsed: NonNullable<ReturnType<typeof parseMappedReview>>, evidence: CommandFailureEvidence, reason: string,
+): void {
+  const refusal = reviewLogStatements(parsed.tree, parsed.map).find(({ node, event }) => event === SETUP_REFUSAL_EVENT &&
+    textEmitsReviewSignature(parsed.code.slice(node.start, node.end), [reason], "literal"));
+  if (refusal === undefined) return;
+  const owner = parsed.tree.body.find((node) => node.start <= refusal.node.start && node.end >= refusal.node.end);
+  if (owner === undefined) return;
+  const assignments = new Map<string, { node: Node; value: AnyNode; guards: readonly Node[] }[]>();
+  const needed = new Set(["taskRisk", "taskBudgetUsd", "headTaskResolved", "resolverDivergence"]);
+  const record = (name: string, node: Node, value: AnyNode, guards: readonly Node[]) => {
+    const writes = assignments.get(name) ?? [];
+    writes.push({ node, value, guards });
+    assignments.set(name, writes);
+  };
+  const visit = (node: AnyNode, guards: readonly Node[]) => {
+    if (node.start >= refusal.node.start) return;
+    if (node.type === "IfStatement" && node.end >= refusal.node.end) {
+      for (const name of reviewExpressionNames(parsed.code, node.test)) needed.add(name);
+    }
+    const branch = node.type === "IfStatement" ? [...guards, node.test] : guards;
+    if (node.type === "VariableDeclarator" && node.id.type === "Identifier" && node.init != null) {
+      record(node.id.name, node, node.init, guards);
+    }
+    if (node.type === "AssignmentExpression" && node.left.type === "Identifier") record(node.left.name, node, node.right, guards);
+    for (const child of reviewAstChildren(node)) visit(child, branch);
+  };
+  visit(owner, []);
+  // Follow the refusal guard to the classifier input. Its shared replay object
+  // also holds verdict fields that the metadata decision never reads.
+  const metadataFields = new Set(["required_semantic", "plan_only", "untasked", "head_task_resolved",
+    "own_task_record_missing", "risk_present", "budget_present"]);
+  const add = (node: Node, value: Node) => {
+    const span = mappedReviewSpan(parsed.map, node);
+    if (span !== undefined) evidence.spans.push(span);
+    for (const binding of reviewExpressionNames(parsed.code, value)) {
+      needed.add(binding);
+      evidence.inputs.add(binding);
+    }
+  };
+  const recordedGuards = new Set<Node>();
+  for (const name of needed) {
+    for (const { node, value, guards } of assignments.get(name) ?? []) {
+      // A write and the control flow that admits it both determine the classifier input.
+      for (const guard of guards) {
+        if (recordedGuards.has(guard)) continue;
+        recordedGuards.add(guard);
+        add(guard, guard);
+      }
+      const fields = value.type === "ObjectExpression" ? value.properties
+        .filter((property) => property.type === "Property")
+        .filter((property) => metadataFields.has(
+          reviewPropertyKey(property.key, property.computed, { bindings: new Map() }) ?? "")) : [];
+      if (value.type !== "ObjectExpression" || fields.length === 0) {
+        add(node, value);
+        continue;
+      }
+      for (const field of fields) add(field, field.value);
+      for (const property of value.properties) {
+        if (property.type === "SpreadElement") add(property, property.argument);
+      }
+    }
+  }
+}
+
+function reviewCommandSpawnEvidence(
+  parsed: NonNullable<ReturnType<typeof parseMappedReview>>, evidence: CommandFailureEvidence,
+): void {
+  const marksSpawnFailure = (node: AnyNode): boolean =>
+    (node.type === "AssignmentExpression" && node.left.type === "Identifier" && node.left.name === "reviewerSpawnFailed") ||
+    (!reviewFunction(node) && reviewAstChildren(node).some(marksSpawnFailure));
+  // Verdict parsing runs after a worker starts. Inspect the acquisition calls so
+  // changing how the completed worker's text is interpreted cannot explain a spawn error.
+  const acquisitionCalls = new Set(["withTempDir", "materializeReviewerSnapshot", "reviewerSpawnWorker", "spawnWorker", "assertReviewerSnapshotIntegrity"]);
+  const collectCalls = (node: AnyNode) => {
+    if (node.type === "CallExpression" && node.callee.type === "Identifier" && acquisitionCalls.has(node.callee.name)) {
+      evidence.inputs.add(node.callee.name);
+      const affected = node.callee.name === "withTempDir"
+        ? [node.callee, ...node.arguments.filter((argument) => !reviewFunction(argument))]
+        : [node];
+      for (const part of affected) {
+        const span = mappedReviewSpan(parsed.map, part);
+        if (span !== undefined) evidence.spans.push(span);
+      }
+    }
+    for (const child of reviewAstChildren(node)) collectCalls(child);
+  };
+  const firstSpawn = (node: AnyNode): Node | undefined => {
+    if (node.type === "CallExpression" && node.callee.type === "Identifier" &&
+        /^(?:reviewerSpawnWorker|spawnWorker)$/.test(node.callee.name)) return node.callee;
+    for (const child of reviewAstChildren(node)) {
+      const spawn = firstSpawn(child);
+      if (spawn !== undefined) return spawn;
+    }
+    return undefined;
+  };
+  const visit = (node: AnyNode) => {
+    if (node.type === "TryStatement" && node.handler != null && marksSpawnFailure(node.handler.body)) {
+      const scope = mappedReviewSpan(parsed.map, node.block);
+      const spawn = firstSpawn(node.block);
+      const boundary = spawn === undefined ? undefined : mappedReviewSpan(parsed.map, spawn)?.start;
+      const last = boundary === undefined ? scope?.end : boundary - 1;
+      if (scope !== undefined && last !== undefined && scope.start <= last) evidence.spans.push({ start: scope.start, end: last });
+      collectCalls(node.block);
+    }
+    for (const child of reviewAstChildren(node)) visit(child);
+  };
+  visit(parsed.tree);
+}
+
+function reviewCommandDowngradeEvidence(
+  parsed: NonNullable<ReturnType<typeof parseMappedReview>>, evidence: CommandFailureEvidence,
+): void {
+  const add = (node: Node) => {
+    const span = mappedReviewSpan(parsed.map, node);
+    if (span !== undefined) evidence.spans.push(span);
+    for (const name of reviewExpressionNames(parsed.code, node)) evidence.inputs.add(name);
+  };
+  const visit = (node: AnyNode, guard?: Node) => {
+    if (node.type === "VariableDeclarator" && node.id.type === "Identifier" && node.id.name === "downgradeUnclassified") add(node);
+    if (node.type === "AssignmentExpression" && node.left.type === "Identifier" && node.left.name === "replayInput" &&
+        node.right.type === "ObjectExpression" && node.right.properties.some((property) =>
+          property.type === "Property" && (property.key.type === "Identifier" || property.key.type === "Literal") &&
+          /^(?:downgrade_unclassified|downgrade_unclassified_withheld)$/.test(property.key.type === "Identifier" ? property.key.name : String(property.key.value)))) {
+      add(node);
+      if (guard !== undefined) add(guard);
+    }
+    const condition = node.type === "IfStatement" ? node.test : reviewFunction(node) ? undefined : guard;
+    for (const child of reviewAstChildren(node)) visit(child, condition);
+  };
+  visit(parsed.tree);
+}
+
+function commandFailureEvidence(source: string, signature: readonly string[]): CommandFailureEvidence {
+  const metadataReason = "head-task-metadata-unavailable";
+  const metadata = signature.includes(metadataReason);
+  const spawn = signature.includes("required-semantic-spawn_error");
+  const downgrade = signature.includes(DOWNGRADE_UNCLASSIFIED);
+  const evidence: CommandFailureEvidence = { spans: [], inputs: new Set() };
+  if (!metadata && !spawn && !downgrade) return evidence;
+  const parsed = parseMappedReview(source);
+  if (parsed === undefined) return evidence;
+  if (metadata) reviewCommandMetadataEvidence(parsed, evidence, metadataReason);
+  if (spawn) reviewCommandSpawnEvidence(parsed, evidence);
+  if (downgrade) reviewCommandDowngradeEvidence(parsed, evidence);
+  if (evidence.spans.length === 0) return evidence;
+  const declarations = (topLevelUnits(source) ?? mappedReviewUnits(source))
+    .filter((unit) => !unit.imports && unit.names?.some((name) => evidence.inputs.has(name)));
+  for (const unit of declarations) {
+    evidence.spans.push(unit);
+    for (const reference of unit.refs) evidence.inputs.add(reference);
+  }
+  return evidence;
+}
+
+/** A verdict depends on the prompt passed to the worker that produced its transcript. */
+function commandVerdictPromptEvidence(source: string, evidence: CommandFailureEvidence): void {
+  const parsed = parseMappedReview(source);
+  if (parsed === undefined) return;
+  const { tree, map } = parsed;
+  const reached = [...evidence.spans];
+  const root: ReviewReturnScope = { bindings: new Map() };
+  const seen = new Set<Node>();
+  const trace = (node: AnyNode, scope: ReviewReturnScope): void => {
+    if (seen.has(node)) return;
+    seen.add(node);
+    if (node.type === "Identifier") {
+      const binding = reviewReturnBinding(scope, node.name);
+      if (binding === undefined) {
+        const owner = reviewBindingOwner(scope, node.name);
+        if (owner?.parent === root) evidence.inputs.add(node.name);
+        return;
+      }
+      const span = mappedReviewSpan(map, binding.value);
+      if (span !== undefined) evidence.spans.push(span);
+      trace(binding.value, binding.owner);
+      return;
+    }
+    // The prompt expression covers the arguments at the call site. Follow the
+    // builder itself without treating its entire input object as imported roots.
+    if (node.type === "CallExpression") {
+      trace(node.callee, scope);
+      return;
+    }
+    for (const child of reviewAstChildren(node)) trace(child, scope);
+  };
+  const visit = (node: AnyNode, scope: ReviewReturnScope): void => {
+    const nested = reviewReturnScope(node, scope);
+    if (node.type === "CallExpression" && node.callee.type === "Identifier" &&
+        /^(?:reviewerSpawnWorker|spawnWorker)$/.test(node.callee.name) && node.arguments[0]?.type === "ObjectExpression") {
+      const span = mappedReviewSpan(map, node.callee);
+      if (span !== undefined && reached.some(({ start, end }) => start <= span.start && span.start <= end)) {
+        for (const property of node.arguments[0].properties) {
+          if (property.type === "Property" && reviewPropertyKey(property.key, property.computed, nested) === "prompt") {
+            trace(property.value, nested);
+          }
+        }
+      }
+    }
+    for (const child of reviewAstChildren(node)) visit(child, nested);
+  };
+  visit(tree, root);
+}
+
+/** The command records the classifier's dynamic reason after enriching the worker input. */
+function commandPolicyEvidence(source: string, scope: SemanticClassifierScope): { spans: ReviewSourceSpan[]; inputs: Set<string> } {
+  const lines = stripComments(source, { keepLines: true }).split("\n");
+  const importedInputs = new Set<string>();
+  const empty = { spans: [], inputs: importedInputs };
+  const inputs = lines.findIndex((line) => /\breplayInput\s*=\s*\{.*\bstage:\s*["']semantic["']/.test(line));
+  if (inputs < 0) return empty;
+  const classifier = lines.findIndex((line, index) => index > inputs && /\bclassifyReviewOutcome\s*\(\s*replayInput\s*\)/.test(line));
+  if (classifier < 0) return empty;
+  const recorded = lines.findIndex((line, index) => index > classifier && /\blog\s*\(\s*["']review\.semantic_incomplete["']/.test(line));
+  if (recorded < 0) return empty;
+  const spans = lines.slice(inputs, recorded + 1).flatMap((line, offset) => {
+    if (scope === "outcome" && /^\s*verdict_lines:/.test(line)) return [];
+    const at = inputs + offset + 1;
+    return [{ start: at, end: at }];
+  });
+  const inputFields = lines.slice(inputs, classifier).join("\n");
+  const inputBinding = scope === "outcome" ? /\breviewer_outcome:\s*([A-Za-z_$][\w$]*)/.exec(inputFields)?.[1]
+    : /\bverdict_lines:\s*recordedReviewVerdictLines\s*\(\s*([A-Za-z_$][\w$]*)/.exec(inputFields)?.[1];
+  if (inputBinding === undefined) return { spans, inputs: importedInputs };
+  const owner = (topLevelUnits(source) ?? []).find((unit) => unit.start <= inputs + 1 && unit.end >= classifier + 1);
+  if (owner === undefined) return { spans, inputs: importedInputs };
+  const code = maskLiterals(lines.slice(owner.start - 1, inputs).join("\n")).split("\n");
+  const used = new Set([inputBinding]);
+  const transcriptValues = scope === "verdicts" ? new Set([inputBinding]) : new Set<string>();
+  for (let index = code.length - 1; index >= 0; index--) {
+    const assignment = /^\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)(?:\s*:[^=]+)?\s*=(?!=|>)(.*)$/.exec(code[index]!);
+    if (assignment === null || !used.has(assignment[1])) continue;
+    // The no-criteria override applies before a worker is attempted. The call's arguments
+    // still determine the outcome of a worker that was launched.
+    const workerCall = scope === "outcome" && assignment[1] === inputBinding && /^\s*(?:\w+\s*\?\s*NO_CRITERIA_REVIEWER_OUTCOME\s*:\s*)?reviewerOutcome\s*\(\s*\{\s*$/.test(assignment[2]);
+    let end = index;
+    let expression = assignment[2];
+    let depth = 0;
+    for (;;) {
+      const part = end === index ? expression : code[end]!;
+      depth += (part.match(/[({\[]/g)?.length ?? 0) - (part.match(/[)}\]]/g)?.length ?? 0);
+      if (depth <= 0 && !/(?:&&|\|\||\?|:)\s*$/.test(part)) break;
+      if (++end >= code.length) break;
+      expression += "\n" + code[end];
+    }
+    const first = workerCall && end > index ? index + 1 : index;
+    const input = first === index ? expression : expression.slice(expression.indexOf("\n") + 1);
+    if (transcriptValues.has(assignment[1])) {
+      for (const [, producer] of input.matchAll(/(?:^|[^.\w$])([A-Za-z_$][\w$]*)\s*\(/g)) importedInputs.add(producer);
+      const alias = /^\s*([A-Za-z_$][\w$]*)\s*;?\s*$/.exec(input)?.[1];
+      if (alias !== undefined) { transcriptValues.add(alias); importedInputs.add(alias); }
+    }
+    for (const word of input.match(/[A-Za-z_$][\w$]*/g) ?? []) used.add(word);
+    spans.push({ start: owner.start + first, end: owner.start + Math.min(end, code.length - 1) });
+  }
+  const evidence = { spans, inputs: importedInputs };
+  if (scope === "verdicts") commandVerdictPromptEvidence(source, evidence);
+  return evidence;
+}
+
+/** A fixed return for another outcome still controls reachability. Its predicate matters,
+ *  as do computed returns, but changing one unrelated return literal to another does not. */
+function reviewerOutcomeEvidence(source: string, signature: readonly string[]): string | undefined {
+  const unit = (topLevelUnits(source) ?? []).find((candidate) => !candidate.imports && candidate.names?.includes("reviewerOutcome"));
+  if (unit === undefined) return undefined;
+  const outcomes = signature.map((reason) => reason === "required-semantic-incomplete-verdicts" ? "success"
+    : reason.replace(/^required-semantic-/, ""));
+  const body = stripComments(source, { keepLines: true }).split("\n").slice(unit.start - 1, unit.end);
+  return body.map((line) => line.trim().replace(/\breturn\s+["']([\w-]+)["'];?\s*$/, (statement, value: string) =>
+    outcomes.includes(value) ? statement : "return")).filter(Boolean).join("\n");
+}
+
+function policyBodyBindings(source: string): string[] {
+  const first = parseMappedReview(source)?.tree.body[0];
+  const statement = first?.type === "ExportNamedDeclaration" ? first.declaration : first;
+  const declaration = statement?.type === "VariableDeclaration" ? statement.declarations[0]?.init : statement;
+  if (declaration == null || !reviewFunction(declaration)) return [];
+  const parameters = declaration.params.flatMap(reviewBindingNames);
+  if (declaration.body.type !== "BlockStatement") return parameters;
+  const locals = reviewReturnScope(declaration.body, { bindings: new Map() });
+  return [...parameters, ...locals.bindings.keys()];
+}
+
+function semanticPolicyEmitterSpans(source: string, signature: readonly string[]): ReviewSourceSpan[] {
+  const lines = stripComments(source, { keepLines: true }).split("\n");
+  const constants = new Map(lines.flatMap((line, index) => {
+    const constant = /^(?:export\s+)?const\s+(\w+)\s*=\s*["']([\w-]+)["'];/.exec(line);
+    return constant === null ? [] : [[constant[1], { value: constant[2], start: index + 1, end: index + 1 }] as const];
+  }));
+  const spans: ReviewSourceSpan[] = [];
+  const references = new Set<string>();
+  const emitters = new Set<number>();
+  const refusals = reviewSignatureSpans(source, signature);
+  const literalRefusals = signature.map((reason) => [reason, reviewSignatureSpans(source, [reason], false, "literal")] as const);
+  for (const unit of topLevelUnits(source) ?? mappedReviewUnits(source)) {
+    if (unit.imports) continue;
+    const body = lines.slice(unit.start - 1, unit.end);
+    const code = body.join("\n");
+    const contains = ({ start, end }: ReviewSourceSpan) => unit.start <= start && unit.end >= end;
+    const endOfRefusal = refusals.findLast(contains)?.end;
+    if (endOfRefusal === undefined) continue;
+    emitters.add(unit.start);
+    const end = endOfRefusal - unit.start + 1;
+    // Include earlier input preparation and gates. A branch that returns only for a
+    // different outcome cannot affect the requested interpolated refusal.
+    const template = code.match(/\breturn\s+`([\w-]+)\$\{([\w.]+)\}`/);
+    const literalSpans = literalRefusals.flatMap(([reason, matches]) => {
+      const first = matches.find(contains);
+      return first === undefined ? [] : [{ reason, start: first.start }];
+    });
+    const literals = literalSpans.map(({ reason }) => reason);
+    const outcomes = new Set(template === null ? [] : signature.filter((reason) => reason.startsWith(template[1]) &&
+      reason.length > template[1].length && !literals.includes(reason)).map((reason) => reason.slice(template[1].length)));
+    // Zero-criteria reviews were split out of the unattempted outcome at the calling site.
+    if (outcomes.has("not_attempted")) outcomes.add(NO_CRITERIA_REVIEWER_OUTCOME);
+    if (template !== null && literals.length > 0) {
+      // The outcome filter before the literal rule leaves one outcome that can reach it.
+      // If the guard is absent or its shape has changed, keep the earlier branches as evidence.
+      const literal = Math.min(...literalSpans.map(({ start }) => start));
+      const prior = body.slice(0, literal - unit.start).join("\n");
+      const gate = [...prior.matchAll(/^  if \(([\w.]+) !== ["']([\w-]+)["']\) return `([\w-]+)\$\{([\w.]+)\}`;$/gm)]
+        .find((match) => match[1] === template[2] && match[4] === template[2]);
+      if (gate === undefined) outcomes.clear();
+      else outcomes.add(gate[2]);
+    }
+    const localNames = new Set([...(unit.names ?? []), ...policyBodyBindings(code)]);
+    for (const [offset, line] of body.slice(0, end).entries()) {
+      if (line.trim() === "") continue;
+      if (literals.length === 0 && /^\s*(?:verdicts|unable)\??:/.test(line)) continue;
+      const bypass = /^\s*if\s*\(\s*([\w.]+)\s*===\s*(?:(\w+)|["']([\w-]+)["'])(?:\s*&&[^|;]*)?\)\s*return\s+undefined;\s*$/.exec(line);
+      if (outcomes.size > 0 && bypass !== null && bypass[1] === template?.[2]) {
+        const constant = constants.get(bypass[2]);
+        const value = bypass[3] ?? constant?.value;
+        if (value !== undefined && !outcomes.has(value)) continue;
+        if (constant !== undefined) spans.push(constant);
+      }
+      for (const reference of maskLiterals(line).match(/(?<![\w$.])[A-Za-z_$][\w$]*/g) ?? []) {
+        if (!localNames.has(reference)) references.add(reference);
+      }
+      const at = unit.start + offset;
+      spans.push({ start: at, end: at });
+    }
+  }
+  // Follow module-level inputs from the relevant lines, after excluding bypasses
+  // that return only for different outcomes.
+  return [...spans, ...reviewDeclarationUnits(source, references).filter((unit) => !emitters.has(unit.start))];
+}
+
+function directReviewEmitterSpans(path: string, source: string, signature: readonly string[]): ReviewSourceSpan[] {
+  if (path === REVIEW_RUN_TASK) return [
+    ...runTaskClassifierSpans(source),
+    ...runTaskLiteralEmitterSpans(source, signature),
+  ];
+  if (path === REQUIRED_SEMANTIC_POLICY) return semanticPolicyEmitterSpans(source, signature);
+  const spans = reviewSignatureSpans(source, signature, path !== REVIEW_HELPERS);
+  if (path === REVIEW_COMMAND) {
+    spans.push(...commandFailureEvidence(source, signature).spans);
+    for (const { start, catchStart } of setupSignatureAttempts(source, signature)) spans.push({ start, end: catchStart - 1 });
+  }
+  return spans;
+}
+
+/** A legacy run-task refusal can be emitted directly from a guard over metadata defaults. Include
+ *  only the local declarations feeding that guard so a change to those inputs reaches the refusal. */
+function runTaskLiteralEmitterSpans(source: string, signature: readonly string[]): ReviewSourceSpan[] {
+  const lines = stripComments(source, { keepLines: true }).split("\n");
+  const units = topLevelUnits(source) ?? [];
+  const spans = reviewSignatureSpans(source, signature);
+  const result = [...spans];
+  for (const span of spans) {
+    const owner = units.find((unit) => !unit.imports && unit.start <= span.start && unit.end >= span.end);
+    if (owner === undefined) continue;
+    const names = new Set(maskLiterals(lines.slice(span.start - 1, span.end).join("\n"))
+      .match(/[A-Za-z_$][\w$]*/g) ?? []);
+    for (let changed = true; changed;) {
+      changed = false;
+      for (let index = owner.end - 1; index >= owner.start - 1; index--) {
+        const assignment = /^\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/.exec(lines[index]!);
+        if (!assignment || !names.has(assignment[1]!)) continue;
+        const lineSpan = { start: index + 1, end: index + 1 };
+        if (!result.some((candidate) => candidate.start === lineSpan.start && candidate.end === lineSpan.end)) {
+          result.push(lineSpan);
+          changed = true;
+        }
+        const rhs = lines[index]!.slice(assignment[0].length);
+        for (const word of maskLiterals(rhs).match(/[A-Za-z_$][\w$]*/g) ?? []) names.add(word);
+      }
+    }
+  }
+  return result;
+}
+
+/** The first first-parent commit whose diff reaches an emitter of the regression's signature. */
+export async function findOffendingMerge(
+  git: GitText, healthySha: string, regressedSha: string, signature: readonly string[],
+): Promise<OffendingMerge | undefined> {
+  return reviewSyntaxCache.run(new Map(), () => scanOffendingMerges(git, healthySha, regressedSha, signature));
+}
+
+async function scanOffendingMerges(
+  git: GitText, healthySha: string, regressedSha: string, signature: readonly string[],
+): Promise<OffendingMerge | undefined> {
   const commits = (await git(["rev-list", "--first-parent", "--reverse", `${healthySha}..${regressedSha}`])).split("\n").map((s) => s.trim()).filter(Boolean);
-  const widened = new Set<string>([...REVIEW_MATERIAL_ADVANCE_PATHS, ...(await reviewPathImportedModules(git, regressedSha))]);
+  if (commits.length === 0 || signature.length === 0) return undefined;
+  const { paths: reached, emitters, dependencies, classifierScope } = await reviewSignaturePaths(git, regressedSha, signature);
   for (const sha of commits) {
     const parent = `${sha}^1`;
     const paths = (await git(["diff", "--name-only", parent, sha])).split("\n").map((s) => s.trim()).filter(Boolean);
-    // run-task.ts counts only when a hunk meets its review path (W1-T4469), never as a whole file.
-    const material = paths.filter((path) => path !== "src/run-task.ts" && (widened.has(path) || reviewAdvanceIsMaterial([path])));
-    let reason: string | undefined;
-    if (material.length > 0) reason = `touches ${material.join(", ")}`;
-    else if (paths.includes("src/run-task.ts")) {
-      const touched = runTaskAdvanceTouchesReviewPath(await prefetchedRunTaskGit(git, parent, sha), parent, sha);
-      if (touched.touchesReviewPath) reason = `src/run-task.ts: ${touched.reason}`;
+    const material = paths.filter((path) => path !== "src/run-task.ts" && reached.has(path));
+    for (const path of paths.filter((candidate) => (emitters.has(candidate) || dependencies.has(candidate)) &&
+      (!reached.has(candidate) || candidate === REVIEW_RUN_TASK))) {
+      const [diff, before, after] = await Promise.all([
+        git(["diff", "-U0", parent, sha, "--", path]),
+        reviewerSourceAt(git, parent, path),
+        reviewerSourceAt(git, sha, path),
+      ]);
+      await yieldReviewTurn();
+      const roots = new Set(dependencies.get(path));
+      if (path === REVIEW_HELPERS && roots.delete("reviewerOutcome") &&
+          reviewerOutcomeEvidence(before ?? "", signature) !== reviewerOutcomeEvidence(after ?? "", signature)) {
+        material.push(path);
+        continue;
+      }
+      const spans = (source: string): ReviewSourceSpan[] => {
+        const direct = emitters.has(path) ? directReviewEmitterSpans(path, source, signature) : [];
+        if (path === REVIEW_OUTCOME_CLASSIFIER && classifierScope !== undefined) {
+          direct.push(...classifierPolicySpans(source, classifierScope));
+        }
+        if (path === REVIEW_COMMAND && classifierScope !== undefined) {
+          direct.push(...commandPolicyEvidence(source, classifierScope).spans);
+        }
+        return roots.size === 0 ? direct : [...direct, ...reviewDeclarationUnits(source, roots)];
+      };
+      if (changedReviewSpans(diff, before ?? "", after ?? "", spans)) {
+        material.push(path);
+      }
     }
+    const reason = material.length > 0 ? `touches ${material.join(", ")}` : undefined;
     if (reason === undefined) continue;
     const subject = (await git(["log", "-1", "--format=%s", sha])).trim();
     const pr = /\(#(\d+)\)\s*$/.exec(subject)?.[1] ?? /^Merge pull request #(\d+)/.exec(subject)?.[1];
     return { sha, subject, pr: pr === undefined ? null : Number(pr), reason };
   }
   return undefined;
-}
-
-/** runTaskAdvanceTouchesReviewPath reads three things through a synchronous git: the run-task.ts
- *  diff and both blobs. They are read here off the event loop first and served from memory; an
- *  unread one throws, which that function already reads as "touches the review path". */
-async function prefetchedRunTaskGit(git: GitText, from: string, to: string): Promise<(args: string[]) => string> {
-  const reads = [["diff", "-U0", `${from}..${to}`, "--", "src/run-task.ts"], ["show", `${from}:src/run-task.ts`], ["show", `${to}:src/run-task.ts`]];
-  const served = new Map<string, string>();
-  for (const args of reads) {
-    try {
-      served.set(args.join("\u0000"), await git(args));
-    } catch {
-      // deliberate: an unread side stays unserved, and the sync reader below throws for it
-    }
-  }
-  return (args) => {
-    const text = served.get(args.join("\u0000"));
-    if (text === undefined) throw new Error(`git ${args.join(" ")} was not read`);
-    return text;
-  };
 }
 
 /** A healed reviewer tree: origin/main with the offending merge reverted (or an operator-named fix PR
@@ -1386,6 +2615,58 @@ async function closeClosedIncidentIssues(issues: AsyncIssueGateway, openId: stri
       log("reviewer.regression_issue_close_failed", { incident_id: id, issue_url: issue.url, phase: "closed-incident-issue-sweep",
         error: String((error as Error)?.message ?? error) });
     }
+  }
+}
+
+// The first line emitted by reviewerRegressionRevertText identifies the merge and the incident.
+const REVIEWER_REVERT_LEAD = /^Reverts `([0-9a-f]{40,64})` \((?:#\d+|an unnamed PR)\), the first review-material merge before reviewer incident `(reviewer-regression-[0-9a-f]{12})`\./i;
+
+async function closeOrphanedReviewerReverts(statePath: string, readOrigin: () => Promise<string>, readJson: EvidenceJsonReader,
+  closePr: NonNullable<MainRepairLane["closePr"]>, log: ReviewerHealthLog): Promise<void> {
+  const phase = "orphaned-reviewer-revert-sweep";
+  let open: RestPullRow[];
+  let repoUrl: string;
+  try {
+    const origin = await readOrigin();
+    if (!/^(?:(?:https?|ssh):\/\/(?:[^/@]+@)?|git@)github\.com[/:]/i.test(origin)) return;
+    const target = parseOwnerRepoFromRemoteUrl(origin);
+    if (!target) return;
+    repoUrl = `https://github.com/${target.owner}/${target.repo}/pull/`.toLowerCase();
+    const pages = await readJson([...openPrsRestArgs(target.owner, target.repo), "--paginate", "--slurp"], { fresh: true });
+    if (!Array.isArray(pages) || !pages.every(Array.isArray)) throw new Error("GitHub returned no open PR list");
+    open = pages.flat();
+  } catch (error) {
+    log("reviewer.health_unavailable", { phase, error: String((error as Error)?.message ?? error) });
+    return;
+  }
+  for (const pr of open) {
+    const { html_url: url, body, number, user } = pr ?? {};
+    if (typeof url !== "string" || !Number.isSafeInteger(number) || url.toLowerCase() !== `${repoUrl}${number}` ||
+        typeof body !== "string") continue;
+    const login = user?.login;
+    const task = extractTaskTrailerId(body);
+    if (!isFleetAppAuthor(login) || task === undefined || !task.startsWith("main-repair-revert-")) continue;
+    const lead = REVIEWER_REVERT_LEAD.exec(body);
+    if (!lead) continue;
+    // A checkpoint written during the listing or a previous close can name this PR.
+    try {
+      const saved = loadReviewerHealthState(statePath);
+      if (saved.cursor === null) throw new Error("no saved reviewer-health checkpoint");
+      const named = [saved.incident, ...saved.closed].some((incident) => incident?.revertPrUrl?.toLowerCase() === url.toLowerCase());
+      if (named) continue;
+    } catch (error) {
+      log("reviewer.health_unavailable", { phase, pr_url: url, error: String((error as Error)?.message ?? error) });
+      return;
+    }
+    const [, offendingSha, incidentId] = lead;
+    const reason = `Closing the revert for reviewer-regression incident ${incidentId} because no saved reviewer-health incident names this revert PR.`;
+    try {
+      await closePr(url, reason);
+    } catch (error) {
+      log("reviewer.regression_revert_close_failed", { phase, incident_id: incidentId, revert_pr: url, error: String((error as Error)?.message ?? error) });
+      continue;
+    }
+    log("reviewer.regression_revert_orphan_closed", { incident_id: incidentId, offending_sha: offendingSha, pr_url: url, reason });
   }
 }
 
@@ -1666,15 +2947,15 @@ export async function evaluateReviewerHealthNow(
     return undefined;
   };
 
-  const findBlame = async (rec: ReviewerShaRecord) => {
+  const findBlame = async (rec: ReviewerShaRecord, signature: readonly string[]) => {
     const lastHealthy = await newestHealthyAncestor(rec);
     let offending: OffendingMerge | undefined;
     let offendingUnavailable: string | undefined;
     if (lastHealthy === undefined) offendingUnavailable = "no healthy reviewer code sha precedes the regression";
     else {
       try {
-        offending = await findOffendingMerge(git, lastHealthy.sha, rec.sha);
-        if (offending === undefined) offendingUnavailable = `no review-material merge in ${lastHealthy.sha.slice(0, 12)}..${rec.sha.slice(0, 12)}`;
+        offending = await findOffendingMerge(git, lastHealthy.sha, rec.sha, signature);
+        if (offending === undefined) offendingUnavailable = `no merge in range reaches ${signature.join(", ") || "(unnamed signature)"}`;
       } catch (error) {
         offendingUnavailable = `merge history unreadable: ${String((error as Error)?.message ?? error)}`;
       }
@@ -1685,27 +2966,25 @@ export async function evaluateReviewerHealthNow(
     const signature = signatureOf(rec);
     const bootHeadSha = rec.firstFailHost === undefined ? null : state.bootHeads[rec.firstFailHost] ?? null;
     const prior = [...state.closed].reverse().find((c) => c.signature.some((s) => signature.includes(s)));
+    const blame = await findBlame(rec, signature);
+    const attribution = {
+      lastHealthySha: blame.lastHealthy?.sha ?? null,
+      offending: blame.offending ?? null,
+      ...(blame.offendingUnavailable === undefined ? {} : { offendingUnavailable: blame.offendingUnavailable }),
+    };
     let incident: ReviewerIncident;
     if (prior !== undefined) {
       // W1-T13393: the healed-tree record and its escalation belong to the closed incident, never its reopening.
       const { closedAt: _closedAt, closedReason: _closedReason, revertPrUrl: _url, revertRefused: _refused,
         offendingUnavailable: _oldUnavailable, healedTree: _healedTree, conflictEscalatedAt: _escalated, conflictIssueUrl: _conflictIssue, ...rest } = prior;
       void [_closedAt, _closedReason, _url, _refused, _oldUnavailable, _healedTree, _escalated, _conflictIssue];
-      const blame = await findBlame(rec);
-      const priorOffenderInRange = prior.offending !== null && blame.lastHealthy !== undefined
-        && await isAncestor(blame.lastHealthy.sha, prior.offending.sha) && await isAncestor(prior.offending.sha, rec.sha);
       incident = { ...rest, id: `reviewer-regression-${rec.sha.slice(0, 12)}`, openedAt: clock.iso(),
-        regressedSha: rec.sha, regressedSeq: rec.seq, bootHeadSha,
-        lastHealthySha: blame.lastHealthy?.sha ?? null,
-        offending: priorOffenderInRange ? prior.offending : blame.offending ?? null,
-        ...(priorOffenderInRange || blame.offendingUnavailable === undefined ? {} : { offendingUnavailable: blame.offendingUnavailable }),
+        regressedSha: rec.sha, regressedSeq: rec.seq, bootHeadSha, ...attribution,
         signature: [...new Set([...rest.signature, ...signature])].sort(), evidence: judgment, reopenedFrom: prior.id };
       state.closed = state.closed.filter((c) => c.id !== prior.id);
     } else {
-      const blame = await findBlame(rec);
       incident = { id: `reviewer-regression-${rec.sha.slice(0, 12)}`, openedAt: clock.iso(), regressedSha: rec.sha, regressedSeq: rec.seq,
-        bootHeadSha, lastHealthySha: blame.lastHealthy?.sha ?? null, offending: blame.offending ?? null,
-        ...(blame.offendingUnavailable === undefined ? {} : { offendingUnavailable: blame.offendingUnavailable }), signature, evidence: judgment };
+        bootHeadSha, ...attribution, signature, evidence: judgment };
     }
     state.incident = incident;
     if (!live) return;
@@ -1724,16 +3003,18 @@ export async function evaluateReviewerHealthNow(
     // tryEscalateAsync never rejects: a failed filing is ledgered as escalation.failed and reads null.
     incident.issueUrl = await tryEscalateAsync(reviewerRegressionEscalation(incident), escalation);
     if (incident.offending === null || incident.revertPrUrl !== undefined) return;
+    let outcome: MainRepairRevertOutcome;
     try {
-      const outcome = await lane.openRevertPr(reviewerRegressionRevertRequest(incident as ReviewerIncident & { offending: OffendingMerge }));
-      if ("prUrl" in outcome) {
-        incident.revertPrUrl = outcome.prUrl;
-        return;
-      }
-      incident.revertRefused = { reason: outcome.refused, paths: [...(outcome.conflictPaths ?? [])] };
+      outcome = await lane.openRevertPr(reviewerRegressionRevertRequest(incident as ReviewerIncident & { offending: OffendingMerge }));
     } catch (error) {
-      incident.revertRefused = { reason: String((error as Error)?.message ?? error), paths: [] };
+      outcome = { refused: String((error as Error)?.message ?? error) };
     }
+    if ("prUrl" in outcome) {
+      incident.revertPrUrl = outcome.prUrl;
+      log("main-repair.revert_opened", { incident_id: incident.id, offending_sha: incident.offending.sha, pr_url: outcome.prUrl });
+      return;
+    }
+    incident.revertRefused = { reason: outcome.refused, paths: [...(outcome.conflictPaths ?? [])] };
     // A conflicting revert is ledgered with its paths; the healed reviewer (or the escalation) still covers it.
     log("main-repair.revert_refused", { incident_id: incident.id, offending_sha: incident.offending.sha,
       reason: incident.revertRefused.reason, conflict_paths: incident.revertRefused.paths });
@@ -1938,8 +3219,7 @@ export async function evaluateReviewerHealthNow(
         if (live) await raiseIncident(state.incident!);
         continue;
       }
-      // A later sha failing the same way joins the open incident: its reasons extend the signature a
-      // recurrence after a close is matched on, so the recurrence keeps the original blame.
+      // A later sha extends the signature used to recognize a recurrence after closing.
       state.incident.signature = [...new Set([...state.incident.signature, ...signatureOf(rec)])].sort();
       if (live) log("reviewer.regression_extended", { incident_id: state.incident.id, reviewer_code_sha: rec.sha,
         k: judgment.k, n: judgment.n, signature: state.incident.signature });
@@ -1979,7 +3259,7 @@ export async function evaluateReviewerHealthNow(
       rows: state.coverage.rows, unattributed: state.coverage.unattributed, open_incident: state.incident?.id ?? null,
       closed_incidents: state.closed.map((c) => c.id) });
     // History's incident is raised only when today's reviewer is itself regressed; otherwise it is
-    // carried as closed, so a recurrence of its failure signature reopens it with the original blame.
+    // carried as closed, so a recurrence can reopen it and attribute the new range.
     if (state.incident !== null && (input.originMainSha === null || judgeReviewerSha(state, input.originMainSha).state !== "regressed")) {
       log("reviewer.regression_carried", { incident_id: state.incident.id, offending_sha: state.incident.offending?.sha ?? null,
         signature: state.incident.signature, reason: "today's reviewer code is not judged regressed" });
@@ -2051,6 +3331,9 @@ export async function evaluateReviewerHealthNow(
     // save as before the lock existed, so the route and the sha judgment stand.
     reportModelHealthFailure(error, log);
     if (!entered) commit();
+  }
+  if (git.readOrigin && lane.closePr) {
+    await closeOrphanedReviewerReverts(statePath, git.readOrigin, readJson, lane.closePr.bind(lane), log);
   }
   const current = input.originMainSha === null ? null : judgeReviewerSha(state, input.originMainSha);
   const incident = state.incident;
@@ -2325,5 +3608,6 @@ export function reviewerHealthStatePath(stateDir: string): string {
 
 /** git in a directory, for the default seams: the hardened leaf, off the event loop. */
 export function gitIn(dir: string): GitText {
-  return (args) => hostWorktreeGitAsync(dir, args, { maxBuffer: 256 * 1024 * 1024 });
+  const git = (args: string[]) => hostWorktreeGitAsync(dir, args, { maxBuffer: 256 * 1024 * 1024 });
+  return Object.assign(git, { readOrigin: () => git(["config", "--get", "--default", "", "remote.origin.url"]) });
 }

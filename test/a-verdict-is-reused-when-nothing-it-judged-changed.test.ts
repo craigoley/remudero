@@ -284,7 +284,7 @@ test("W1-T3704 (2, runSweep): a discriminate-only verdict likewise takes no gate
 test("W1-T3798 (dedup): a review-reused verdict already DELIVERED for this current head is not re-posted", async () => {
   const deps = modeDeps();
   deps.ledgerPath = writeLedger([
-    { step: "review.posted", task_id: TASK, head_sha: CURRENT_HEAD },
+    { step: "review.posted", task_id: TASK, head_sha: CURRENT_HEAD, state: "success" },
   ]).path;
   const pr = orphanedPr(unchangedInputs());
   const summary = await runSweep([pr], deps);
