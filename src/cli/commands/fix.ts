@@ -61,7 +61,7 @@ import { recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockReg
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
 import { recordHeadProviderAfterPush } from "../../lib/review-provider-provenance.js";
 import { ghRequiredStatusCheckContexts, readLedgerLines, taskIdFromRunBranch } from "../../lib/status.js";
-import { withCodeqlAlertEvidence, CODE_SCANNING_FALSE_POSITIVE_STEP, DEFAULT_SWEEP_POLICY, decideRedBaseRefresh, isCiHarnessPath, actionableGateFailuresFromReasons, dispatchFixSpent, fixRoundNotRunReason, checksStateFromRollup, earlyRedEvidenceRollup, checksPendingSinceFromRollup, deriveDisposition, fixRoundTally, buildFixProgressInput, flakeClaimsForHead, isBlockedCi, renderClarificationQuestion, redQualityGateNames, stillRedRequiredNames, terminalStateReason, type ActionableGateFailure, type CiFailure, type LiveStateResult, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type SweepDeps, type SweepPolicy, proofDiscriminationEvidenceFromCriteria, ADDITIVE_REGISTRATION_SURFACES, type RegistrationChange, hasCapturedMergeConflictEvidence, clearedConflictEscalationCause, withPrAddedVerbs, isVerbRegistrationPath, ownVerbRegistrationPaths, VERB_REGISTRATION_PATHS, COMMAND_REGISTRY, commandVerbsAddedByDiff } from "../../lib/sweep.js";
+import { withCodeqlAlertEvidence, CODE_SCANNING_FALSE_POSITIVE_STEP, DEFAULT_SWEEP_POLICY, decideRedBaseRefresh, isCiHarnessPath, actionableGateFailuresFromReasons, dispatchFixSpent, fixRoundNotRunReason, checksStateFromRollup, earlyRedEvidenceRollup, checksPendingSinceFromRollup, deriveDisposition, fixRoundTally, buildFixProgressInput, flakeClaimsForHead, isBlockedCi, renderClarificationQuestion, redQualityGateNames, stillRedRequiredNames, terminalStateReason, type ActionableGateFailure, type CiFailure, type LiveStateResult, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type SweepDeps, type SweepPolicy, proofDiscriminationEvidenceFromCriteria, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, type RegistrationChange, hasCapturedMergeConflictEvidence, clearedConflictEscalationCause, withPrAddedVerbs, isVerbRegistrationPath, ownVerbRegistrationPaths, VERB_REGISTRATION_PATHS, COMMAND_REGISTRY, commandVerbsAddedByDiff } from "../../lib/sweep.js";
 import { forcedRefreshFields, REFRESH_DECIDED_STEP } from "../../lib/refresh-value.js";
 import { detectReviewFalseBlock, detectCiLogVerdictUnchanged, shouldSelfHealNothingChanged } from "../../lib/fix-rung-classify.js";
 import { readCiGateRequiredNames, resolveCiGateRequiredSource } from "../../lib/ci-gate-required.js";
@@ -1848,6 +1848,7 @@ function fixRoundLandingFields(landing: FixRoundLanding | undefined, workerSubty
 
 const isWorkflowPath = (path: string): boolean => path.startsWith(".github/workflows/");
 
+
 /** The candidate tree with only refused scope paths as the worktree holds them — written through a private index,
  *  so unrelated worker edits cannot mask a stripped-tree typecheck failure. */
 async function workerEditTree(worktree: string, scratch: string, candidateTree: string, scopePaths: readonly string[]): Promise<string> {
@@ -2570,6 +2571,20 @@ export function fixPromptTemplate(evidence: FixEvidence, harnessCommits: boolean
   const placeholder = FIX_TEMPLATE_EVIDENCE[deriveFixMode(evidence)];
   return placeholder === undefined ? undefined : renderFixPrompt({ harnessCommits, round: 1, branch: "${BRANCH}",
     task: { id: "${TASK_ID}", title: "${TASK_TITLE}", files: ["${TASK_FILE}"] }, evidence: placeholder });
+}
+
+function savedScopePathsAreCommitEligible(
+  worktreePath: string, head: string, paths: readonly string[], protectedPath: (path: string) => boolean,
+  host: Pick<FixCommandHost, "GIT_UNTRACKED_FILES_ALL" | "hostWorktreeGitResult" | "workerChangedPaths">,
+): boolean {
+  const status = host.hostWorktreeGitResult(worktreePath, ["status", "--porcelain", "-z", "--no-renames", host.GIT_UNTRACKED_FILES_ALL]);
+  if (status.status !== 0) return false;
+  const changed = host.workerChangedPaths(status.stdout);
+  if (changed.some(protectedPath) || !paths.every(path => changed.includes(path))) return false;
+  const sourcePaths = paths.filter(path => !Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path));
+  if (sourcePaths.length === 0) return true;
+  const tree = host.hostWorktreeGitResult(worktreePath, ["ls-tree", "-z", head, "--", ...sourcePaths.map(path => `:(literal)${path}`)]);
+  return tree.status === 0 && tree.stdout.length === 0;
 }
 
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
@@ -4706,6 +4721,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       row.task_id === opts.taskId && row.pr_number === prNumber && row.head_sha === priorHeadSha &&
       ["created", "resumed", "branch_update_requested"].includes(String(row.outcome)));
     let scopeMergeStartSha: string | undefined;
+    let mergedScopePaths: readonly string[] = [];
     let scopeRecoveryEvidence: string | undefined;
     let conflictRepairMainSha: string | undefined;
     if (pendingScope && Array.isArray(pendingScope.paths)) {
@@ -4736,6 +4752,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           throw new Error(`the locally merged task contract does not admit the amendment paths: ${contract.divergence?.reason ?? JSON.stringify(contract.taskDeclaredFiles)}`);
         }
         opts.task = { ...opts.task, files: contract.taskDeclaredFiles, acceptance: contract.criteria };
+        mergedScopePaths = paths;
         currentContractRevision = taskContractRevision(opts.task);
       } catch (error) {
         let reason = `${String(error)}\n${String((error as { stdout?: unknown }).stdout ?? "")}\n${String((error as { stderr?: unknown }).stderr ?? "")}`;
@@ -5395,6 +5412,24 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     ownRows = fixHarnessOwnsGit && !proofRepairRound ? await ownVerbRows() : [];
     let fixAction = admitUnfiledOwnDiff(admitOwnVerbRows(decideFixOutcomeAction(fixOutcome, { admitTests: admitFixTests, attribution: await attributeRed(fixOutcome) })));
+    const protectedScopePath = (path: string) => isWorkflowPath(path) || isUngrantableInstrumentPath(path);
+    // Attribution gets first say. Only a scope request that still needs action can use saved edits
+    // the commit path already permits. A new source file needs the exact locally merged amendment.
+    const admittedSavedScope = fixAction.kind === "scope-needed" && fixHarnessOwnsGit && !fixResult.isError &&
+      !unfiledScope && !proofRepairRound && currentMergeConflict === undefined &&
+      baselineDiffFiles !== undefined && baselineDiffFiles.length > 0 && fixScopeRegime(opts.task.files, baselineDiffFiles) === "files" &&
+      fixAction.paths.every(path => !protectedScopePath(path) && (Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path) ||
+        (path.startsWith("src/") && mergedScopePaths.includes(path)))) &&
+      savedScopePathsAreCommitEligible(opts.worktreePath, priorHeadSha, fixAction.paths, protectedScopePath, host);
+    if (admittedSavedScope && fixAction.kind === "scope-needed") {
+      deps.log("fix.scope_amendment", {
+        outcome: fixAction.paths.some(path => mergedScopePaths.includes(path)) ? "amended-source-admitted" : "regenerable-admitted",
+        paths: fixAction.paths, head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId,
+        attribution: fixAction.attribution?.kind, attribution_reason: fixAction.attribution?.reason,
+      });
+      fixAction = { kind: "commit" };
+      fixOutcome = { kind: "FIXED" };
+    }
     // W1-T8524: one derived subject for every round that left edits; the task title is the last source.
     const roundDerivedCommit = () => derivedFixCommit([priorCiFailures?.[0]?.name, unmet[0]?.claim, gateFailuresNow?.[0]?.reason, opts.task.title]
       .find((source) => source !== undefined && source.trim().length > 0), opts.prUrl);
@@ -5663,6 +5698,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...(fixWorkerEndedBySignal(fixResult)
         ? { worker_exit: "signal", worker_exit_signal: fixResult.exit.signal } : {}),
       ...fixRoundLandingFields(landing, fixResult.subtype, fixOutcome?.kind ?? "unstated"),
+      ...(admittedSavedScope ? { worker_fix_outcome: "NEEDS_SCOPE" } : {}),
       cost_usd: additionalFixCostUsd > 0 ? (fixResult.costUsd ?? 0) + additionalFixCostUsd : fixResult.costUsd,
       billing_mode: billingMode(fixResult.childEnvKeys),
       account_label: fixResult.accountLabel,

@@ -3,16 +3,18 @@ import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
+import { runFixRung } from "#src/cli/commands/fix.js";
 import type { Config } from "#src/lib/config.js";
 import { saveScopeAmendmentWork, type ProofAmendmentWritePorts } from "#src/lib/proof-amendment.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
-import { runFixRung } from "#test/helpers/run-task-test.js";
+import { fixCommandHost } from "#test/helpers/run-task-test.js";
 
 const taskId = "W1-T10598";
 const branch = `run-${taskId}-1`;
 const importer = "src/importer.ts";
+const independentTest = "test/independent.test.ts";
 const missingSource = "src/lib/rule-suites.ts";
 const sourceContent = "export const ruleSuites = [\"source-fixture\"];\n";
 const generatedDir = "docs";
@@ -21,7 +23,7 @@ const instrument = "scripts/comment-load-baseline.json";
 const unrelated = posix.join(generatedDir, "unregistered.json");
 const mount = { model: "sonnet", effort: "medium" as const, maxTurns: 20, contextBudget: 120000 };
 
-async function runRound(t: TestContext, requested: string[], edits: string[], declared = "README.md", mergedScope = false) {
+async function runRound(t: TestContext, requested: string[], edits: string[], declared = "README.md", mergedScope = false, unreachableRed = false) {
   const repo = gitRepo({ scope: t, kind: "fix-generated-scope" });
   repo.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
   repo.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
@@ -32,9 +34,14 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
   writeFileSync(join(repo.dir, "package.json"), JSON.stringify({
     type: "module", imports: { "#fixture/rule-suites": "./src/lib/rule-suites.ts" },
   }));
-  repo.git("add", "--", baseline, instrument, "package.json");
+  if (unreachableRed) {
+    mkdirSync(join(repo.dir, "test"));
+    writeFileSync(join(repo.dir, independentTest), 'import { test } from "node:test";\ntest("independent", () => {});\n');
+  }
+  repo.git("add", "-A");
   repo.git("commit", "-qm", "seed baseline");
-  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  const mainSha = repo.git("rev-parse", "HEAD");
+  repo.git("update-ref", "refs/remotes/origin/main", mainSha);
   if (mergedScope) repo.git("switch", "-qc", branch);
   mkdirSync(join(repo.dir, dirname(declared)), { recursive: true });
   writeFileSync(join(repo.dir, declared), declared === importer
@@ -44,6 +51,11 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
   const headSha = repo.git("rev-parse", "HEAD");
   const rows: Array<{ step: string } & Record<string, unknown>> = [];
   const pushes: string[] = [];
+  const requeued: string[] = [];
+  if (unreachableRed) rows.push({
+    step: "sweep.base_reproduction", task_id: taskId, pr_number: 7, head_sha: headSha,
+    main_sha: mainSha, verdict: "clear", files: [{ file: independentTest, outcome: "passes", duration_ms: 1, cached: false }],
+  });
   const configRoot = ownedFixtureDir(t, "scope-state").dir;
   if (mergedScope) {
     const origin = gitRepo({ scope: t, bare: true });
@@ -96,6 +108,7 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
     worktreePath: repo.dir, initialSessionId: "initial", mount, settingsFile: join(repo.dir, "settings.json"),
     config: { root: configRoot, workerProviders: { harnessCommitsFix: true } } as Config,
     budgetUsd: 1, strikeCap: 1, initialReview: review,
+    ...(unreachableRed ? { ciFailures: [{ name: "test-slow-shard", jobId: "77", logTail: `not ok 1 - ${independentTest}` }] } : {}),
     reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: mount },
     deps: {
       spawn: async () => {
@@ -113,6 +126,8 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
         };
       },
       fetchPrDiffFiles: async () => [declared],
+      readMainTip: () => mainSha,
+      requeueCheck: (failure) => { requeued.push(String(failure.jobId)); return true; },
       fetchPrBody: async () => "",
       scopeAmendmentWritePorts,
       waitForCiGreen: async () => "green",
@@ -128,8 +143,8 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
       ledgerPath: join(repo.dir, "ledger.ndjson"), ledgerLines: () => rows,
       log: (step, fields) => { rows.push({ step, ...fields }); }, say: () => {}, account: result => result,
     },
-  });
-  return { result, repo, headSha, rows, pushes };
+  }, fixCommandHost());
+  return { result, repo, headSha, rows, pushes, requeued };
 }
 
 test("W1-T10598 criterion 1: a saved registered baseline repair proceeds through the fix lane without a scope amendment", async t => {
@@ -200,4 +215,15 @@ test("W1-T10598 criterion 1: a missing source path lands after the scope amendme
   assert.equal(rows.find(row => row.outcome === "amendment_merged")?.recovery_status, "restored");
   assert.ok(rows.some(row => row.outcome === "amended-source-admitted"));
   assert.equal(rows.some(row => row.step === "fix.commit_refused"), false);
+});
+
+test("W1-T10598 criterion 1: an unrelated red still reruns on the same head when the worker saves a generated repair", async t => {
+  const { result, repo, headSha, rows, pushes, requeued } = await runRound(t, [baseline], [baseline], "src/surface.ts", false, true);
+  assert.equal(result.reason, "flake-confirmed", JSON.stringify(rows.filter(row => row.step.startsWith("fix.scope") || row.step === "fix.stood_down")));
+  assert.equal(result.strikes, 0);
+  assert.equal(rows.find(row => row.step === "fix.scope_rerouted")?.attribution, "diff-cannot-reach");
+  assert.equal(rows.some(row => row.step === "fix.scope_amendment"), false);
+  assert.deepEqual(requeued, ["77"]);
+  assert.deepEqual(pushes, []);
+  assert.equal(repo.git("rev-parse", "HEAD"), headSha);
 });
