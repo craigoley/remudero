@@ -14378,19 +14378,28 @@ export function reviewReuseReachReader(input: {
   return async (pr, reviewedMergeBaseSha, currentMergeBaseSha) => {
     const facts = input.readFacts(reviewedMergeBaseSha, currentMergeBaseSha, pr.headSha);
     const { task } = fixRungTaskFor(input.plan, pr, pr.body);
-    const proofTargets = proofTargetPaths(task as never);
+    // W1-T15392: every proof is read through the review's own parser, so a code-span-wrapped proof, a whole-file
+    // `unit test:` path, a name-filtered title and a `grep:` target resolve exactly as the review executes them.
+    const proofTargetSet = new Set<string>(proofTargetPaths(task as never));
     const proofTitleFiles: string[] = [];
     let proofTestsComplete = true;
     for (const criterion of task.acceptance ?? []) {
-      const rawProof = (criterion.proof ?? "").trim();
-      const codeSpan = /^(`+)\s*([\s\S]*?)\s*\1$/.exec(rawProof);
-      const proof = (codeSpan?.[2] ?? rawProof).trim();
-      const title = /^unit test:\s*(.+)$/i.exec(proof)?.[1]?.trim();
-      if (!title || /^test\/[\w./-]+\.test\.[mc]?[jt]s$/i.test(title)) continue;
-      const resolution = await resolveNameFilteredCandidatesAsync(input.repoRoot, title);
+      const parsed = parseWhitelistedProof(criterion.proof ?? "");
+      if (parsed === null) continue;
+      if (parsed.kind === "grep") {
+        const target = parsed.args.at(-1);
+        if (target !== undefined && target !== "--") proofTargetSet.add(target);
+        continue;
+      }
+      if (parsed.nameFiltered !== true) {
+        proofTargetSet.add(parsed.label);
+        continue;
+      }
+      const resolution = await resolveNameFilteredCandidatesAsync(input.repoRoot, parsed.label);
       if (resolution.status === "resolved") proofTitleFiles.push(...resolution.files);
       else proofTestsComplete = false;
     }
+    const proofTargets = [...proofTargetSet].sort();
     const proofTestFiles = reviewProofTestFiles([...proofTargets, ...proofTitleFiles], facts.prFiles);
     const closure = proofTestFiles.length === 0
       ? new Map<string, ReadonlySet<string>>()

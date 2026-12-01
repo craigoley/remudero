@@ -8,8 +8,9 @@ import { test } from "node:test";
 
 import {
   mainDeltaReachingReview, reviewDispatchModeFor, reviewModeAfterReach, reviewReuseVerdict, runSweep, type OpenPrView,
-  type ReviewReuseInputs, type ReviewReuseReach, type SweepDeps,
+  reviewReuseReachReader, type ReviewReuseInputs, type ReviewReuseReach, type SweepDeps,
 } from "#src/lib/sweep.js";
+import type { Plan } from "#src/lib/plan.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
@@ -71,6 +72,41 @@ test("W1-T15392 criterion 1: a judged path main reached keeps the passed verdict
   assert.equal(rows[0]!.effective_review_mode, "discriminate-only");
   assert.deepEqual([...(rows[0]!.counted_paths as string[])].sort(), ["src/lib/helper.ts", "src/lib/target.ts"]);
   assert.match(String(rows[0]!.reason), /main changed 2 path\(s\) the review judged .*verdict is kept and every proof re-runs/);
+
+  // The production reader, from a real PR body: each proof resolves through the review's own parser, so a
+  // code-span-wrapped whole-file suite outside the PR diff, a wrapped grep target and a wrapped title all count.
+  const suite = "test/a-reviewer-that-cannot-see-the-repo-posts-no-verdict.test.ts";
+  const body = [
+    "## Acceptance",
+    "- claim: \"a whole-file suite the PR does not touch\"",
+    `  proof: "\`unit test: ${suite}\`"`,
+    "- claim: \"a grep target\"",
+    "  proof: \"`grep: needle in src/lib/target.ts`\"",
+    "- claim: \"a title\"",
+    "  proof: \"``unit test: W1-T15392 criterion 2: an own-diff change still gets a full review``\"",
+  ].join("\n");
+  const asked: string[][] = [];
+  const read = reviewReuseReachReader({
+    plan: { tasks: [] } as unknown as Plan,
+    repoRoot: process.cwd(),
+    readFacts: () => ({ mainChangedFiles: ["src/lib/review.ts"], prFiles: ["src/lib/feature.ts"], blobFallbackPaths: [] }),
+    readTestImportClosure: async (_pr, files) => {
+      asked.push([...files]);
+      return new Map(files.map((file) => [file, new Set(file === suite ? [file, "src/lib/review.ts"] : [file])]));
+    },
+  });
+  const built = await read({ ...refreshed, body } as OpenPrView, "b".repeat(40), "c".repeat(40));
+  assert.deepEqual(built?.proofTargetPaths, ["src/lib/target.ts", suite].sort());
+  assert.deepEqual(asked, [[suite, "test/sweep/a-passed-review-carries-over-a-clean-merge-of-main.test.ts"].sort()]);
+  assert.deepEqual(mainDeltaReachingReview(built!), { counted: ["src/lib/review.ts"], complete: true },
+    "main changing the wrapped suite's import is a reach, so the proofs re-run instead of a plain reuse");
+  const viaReader: string[] = [];
+  const readerLedger = writeLedger();
+  await runSweep([{ ...refreshed, body } as OpenPrView], { ...deps, ledgerPath: readerLedger.path, readReviewReuseReach: read,
+    postReview: async (_pr, dispatched) => { viaReader.push(dispatched?.kind ?? "full-review"); } });
+  assert.deepEqual(viaReader, ["discriminate-only"]);
+  const [readerRow] = readLedgerLines(readerLedger.path).filter((line) => line.step === "sweep.review_reuse_reach");
+  assert.deepEqual(readerRow?.counted_paths, ["src/lib/review.ts"]);
 });
 
 test("W1-T15392 criterion 2: an own-diff change still gets a full review", () => {
