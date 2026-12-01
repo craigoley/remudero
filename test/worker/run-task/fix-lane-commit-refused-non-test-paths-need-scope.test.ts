@@ -29,7 +29,7 @@ const instrument = "scripts/comment-load-baseline.json";
 const unrelated = posix.join(generatedDir, "unregistered.json");
 const mount = { model: "sonnet", effort: "medium" as const, maxTurns: 20, contextBudget: 120000 };
 
-async function runRound(t: TestContext, requested: string[], edits: string[], declared = "README.md", mergedScope = false, unreachableRed = false) {
+async function runRound(t: TestContext, requested: string[], edits: string[], declared = "README.md", mergedScope = false, unreachableRed = false, mainHasManifest = false) {
   const repo = gitRepo({ scope: t, kind: "fix-generated-scope" });
   repo.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
   repo.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
@@ -75,6 +75,10 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
     writeFileSync(join(repo.dir, "plan/tasks.yaml"), "[]\n");
     writeFileSync(join(repo.dir, shard), `- id: ${taskId}\n  title: repair missing source\n  repo: remudero\n  type: implement\n  verify: auto\n  files: [${[declared, ...requested].join(", ")}]\n  acceptance:\n    - claim: repair missing source\n      proof: 'unit test: repair missing source'\n`);
     repo.git("add", "plan");
+    if (mainHasManifest) {
+      writeFileSync(join(repo.dir, manifest), manifestAfter);
+      repo.git("add", "--", manifest);
+    }
     repo.git("commit", "-qm", "merge scope amendment for missing source");
     repo.git("push", "-q", "origin", "main");
     repo.git("switch", "-q", branch);
@@ -252,6 +256,19 @@ test("W1-T10598 criterion 1: a missing source and its import-map edit land under
   assert.equal(repo.git("show", `HEAD:${manifest}`), manifestAfter);
   assert.deepEqual((await import(pathToFileURL(join(repo.dir, importer)).href)).ruleSuites, ["source-fixture"]);
   assert.deepEqual(rows.find(row => row.outcome === "amendment_merged")?.restored_paths, [...paths].sort());
+  assert.deepEqual(rows.find(row => row.outcome === "merged-scope-admitted")?.paths, paths);
+  assert.deepEqual(pushes, [repo.git("rev-parse", "HEAD")]);
+  assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], pushes[0]);
+});
+
+test("W1-T10598 criterion 1: a companion already supplied by the scope merge does not hold the restored source", async t => {
+  const paths = [missingSource, manifest];
+  const { result, repo, headSha, rows, pushes } = await runRound(t, paths, [], importer, true, false, true);
+  assert.equal(result.outcome, "fixed", result.reason);
+  assert.equal(repo.git("show", `${headSha}:${manifest}`), manifestBefore);
+  assert.equal(repo.git("show", `HEAD^:${manifest}`), manifestAfter);
+  assert.equal(repo.git("diff", "--name-only", "HEAD^", "HEAD"), missingSource);
+  assert.deepEqual((await import(pathToFileURL(join(repo.dir, importer)).href)).ruleSuites, ["source-fixture"]);
   assert.deepEqual(rows.find(row => row.outcome === "merged-scope-admitted")?.paths, paths);
   assert.deepEqual(pushes, [repo.git("rev-parse", "HEAD")]);
   assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], pushes[0]);

@@ -2573,14 +2573,28 @@ export function fixPromptTemplate(evidence: FixEvidence, harnessCommits: boolean
     task: { id: "${TASK_ID}", title: "${TASK_TITLE}", files: ["${TASK_FILE}"] }, evidence: placeholder });
 }
 
+interface ScopeMergeRecovery {
+  before: string;
+  after: string;
+  restoredPaths: readonly string[];
+}
+
 function savedScopePathsAreCommitEligible(
   worktreePath: string, paths: readonly string[], protectedPath: (path: string) => boolean,
   host: Pick<FixCommandHost, "GIT_UNTRACKED_FILES_ALL" | "hostWorktreeGitResult" | "workerChangedPaths">,
+  scopeRecovery?: ScopeMergeRecovery,
 ): boolean {
   const status = host.hostWorktreeGitResult(worktreePath, ["status", "--porcelain", "-z", "--no-renames", host.GIT_UNTRACKED_FILES_ALL]);
   if (status.status !== 0) return false;
   const changed = host.workerChangedPaths(status.stdout);
-  return !changed.some(protectedPath) && paths.every(path => changed.includes(path));
+  if (changed.some(protectedPath)) return false;
+  const clean = paths.filter(path => !changed.includes(path));
+  if (clean.length === 0) return true;
+  if (clean.length === paths.length || !scopeRecovery || !clean.every(path => scopeRecovery.restoredPaths.includes(path))) return false;
+  // Recovery has verified the saved edits. A requested path can be clean when the local merge already supplied it.
+  const merged = host.hostWorktreeGitResult(worktreePath, ["diff", "--name-only", "-z", "--no-renames",
+    scopeRecovery.before, scopeRecovery.after, "--", ...clean.map(path => `:(literal)${path}`)]);
+  return merged.status === 0 && clean.every(path => merged.stdout.split("\0").includes(path));
 }
 
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
@@ -4718,6 +4732,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ["created", "resumed", "branch_update_requested"].includes(String(row.outcome)));
     let scopeMergeStartSha: string | undefined;
     let mergedScopePaths: readonly string[] = [];
+    let scopeMergeRecovery: ScopeMergeRecovery | undefined;
     let scopeRecoveryEvidence: string | undefined;
     let conflictRepairMainSha: string | undefined;
     if (pendingScope && Array.isArray(pendingScope.paths)) {
@@ -4814,6 +4829,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       let recovery: Record<string, unknown>;
       try {
         const restored = await restoreScopeAmendmentWork(scopeWork(paths, resumed.amendmentNumber));
+        if (scopeMergeStartSha !== undefined && mergeSha !== undefined) {
+          scopeMergeRecovery = { before: scopeMergeStartSha, after: mergeSha, restoredPaths: restored };
+        }
         recovery = { recovery_status: "restored", restored_paths: restored };
         scopeRecoveryEvidence = `Scope amendment #${resumed.amendmentNumber}: ${restored.join(", ")} restored from the round that asked for scope.`;
       } catch (error) {
@@ -5416,7 +5434,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       baselineDiffFiles !== undefined && baselineDiffFiles.length > 0 && fixScopeRegime(opts.task.files, baselineDiffFiles) === "files" &&
       fixAction.paths.every(path => !protectedScopePath(path) && (Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path) ||
         mergedScopePaths.includes(path))) &&
-      savedScopePathsAreCommitEligible(opts.worktreePath, fixAction.paths, protectedScopePath, host);
+      savedScopePathsAreCommitEligible(opts.worktreePath, fixAction.paths, protectedScopePath, host, scopeMergeRecovery);
     if (admittedSavedScope && fixAction.kind === "scope-needed") {
       deps.log("fix.scope_amendment", {
         outcome: fixAction.paths.some(path => mergedScopePaths.includes(path)) ? "merged-scope-admitted" : "regenerable-admitted",
