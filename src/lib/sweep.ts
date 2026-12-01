@@ -4160,7 +4160,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     postReview: async (pr, mode = { kind: "full-review" }, reviewAttemptId, onPhase) => {
       let postedAtMs: number | undefined;
       const phase = (value: string): void => {
-        if (value === "posted" && postedAtMs === undefined) postedAtMs = systemClock.now();
+        if ((value === "posted" || value === "plan-only:" + pr.headSha + ":posted") && postedAtMs === undefined) {
+          postedAtMs = systemClock.now();
+        }
         onPhase?.(value);
       };
       // W1-T14916: a retired daemon (drain lock released) starts no review here, in a child or in-process, and writes no
@@ -22688,7 +22690,10 @@ export function restartInterruptibleDetachedActionCount(): number {
 
 /** Reviews in flight in this process. A freshness exit used to wait only for detached actions, so a
  *  review started by a light pass the exit never awaits was killed mid-judgement (PR 6993, 2026-09-24). */
-interface ReviewRegistration { taskId?: string; prNumber?: number; headSha?: string; admittedAtMs: number; kind?: string; laneId?: string }
+interface ReviewRegistration {
+  taskId?: string; prNumber?: number; headSha?: string; admittedAtMs: number; kind?: string; laneId?: string;
+  latePlanClassification?: true;
+}
 const inFlightReviewRuns = new Map<Promise<void>, ReviewRegistration>();
 let reviewLaneSeq = 0;
 
@@ -22998,7 +23003,18 @@ function refreshChildReviewPhase(work: RegisteredChildWork): void {
     return;
   }
   if (read?.startsWith("review:")) {
-    const next = read.slice("review:".length);
+    let next = read.slice("review:".length);
+    if (next.startsWith("plan-only:")) {
+      const prefix = "plan-only:" + work.headSha + ":";
+      if (work.headSha === undefined || !next.startsWith(prefix)) return;
+      next = next.slice(prefix.length);
+      read = "review:" + next;
+      if (work.planLane !== true) {
+        work.planLane = true;
+        if (work.prNumber !== undefined && work.headSha !== undefined) rememberPlanLaneEvidence(work.prNumber, work.headSha);
+        releaseReviewSlot();
+      }
+    }
     // W1-T11149: leaving the CPU phases frees a CPU-bound slot, so a waiting admission re-checks at once.
     const leftCpu = !isReviewProviderPhase(work.phase) && isReviewProviderPhase(next);
     work.phase = next;
@@ -32166,11 +32182,30 @@ async function runSweepPinned(
   let widthStopReason: string | undefined;
   const workerCount = Math.min(reviewLanes, codeLane.jobs.length);
   // W1-T11340: the review runs inside this lane's view of its PR, so its archive scans stay within the PR's lifetime.
-  const startReview = (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void): Promise<void> => trackInFlightReview(
-    () => reviewLanePr.run({ prUrl: job.pr.prUrl, createdAt: job.pr.createdAt }, () => runReview(job, onPhase)), {
-    taskId: job.pr.taskId, prNumber: job.pr.prNumber, headSha: job.pr.headSha,
-    kind: reviewsInPlanLane(job.pr) ? "plan-review" : job.mode.kind, admittedAtMs: deps.now?.() ?? systemClock.now(),
-  });
+  const startReview = (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void): Promise<void> => {
+    const { pr } = job;
+    const phase = (value: string): void => {
+      if (!value.startsWith("plan-only:")) {
+        onPhase?.(value);
+        return;
+      }
+      const prefix = "plan-only:" + pr.headSha + ":";
+      if (job.mode.kind !== "full-review" || !value.startsWith(prefix)) return;
+      rememberPlanLaneEvidence(pr.prNumber, pr.headSha);
+      for (const review of inFlightReviewRuns.values()) {
+        if (review.kind !== "full-review" || review.prNumber !== pr.prNumber || review.headSha !== pr.headSha) continue;
+        review.kind = "plan-review";
+        review.latePlanClassification = true;
+        releaseReviewSlot();
+      }
+      onPhase?.(value.slice(prefix.length));
+    };
+    return trackInFlightReview(
+      () => reviewLanePr.run({ prUrl: pr.prUrl, createdAt: pr.createdAt }, () => runReview(job, phase)), {
+      taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
+      kind: reviewsInPlanLane(pr) ? "plan-review" : job.mode.kind, admittedAtMs: deps.now?.() ?? systemClock.now(),
+    });
+  };
   const lightAdmitted = deps.repairAdmissionSurface === "light"; // its light pass already bounded and reserved each plan review
   const planBound = planLane.jobs.length === 0 || lightAdmitted ? undefined
     : planLaneBoundForPass(deps, policy, planLane.jobs.length, deps.repairAdmissionSurface ?? "full");
@@ -34580,7 +34615,8 @@ function planLaneBoundForPass(deps: SweepDeps, policy: SweepPolicy, eligible: nu
   } catch (error) {
     reading = { headroom: { availableMib: 0, floorMib: 0, reason: `plan-lane capacity unreadable: ${String(error)}` }, unit: { estimateMib: 0, samples: 0 } };
   }
-  const derived = derivePlanLaneBound(reading, policy, planLaneReviewsInFlight + childWorkCount("review", "plan"));
+  const reclassifiedInProcess = [...inFlightReviewRuns.values()].filter(review => review.latePlanClassification === true).length;
+  const derived = derivePlanLaneBound(reading, policy, planLaneReviewsInFlight + reclassifiedInProcess + childWorkCount("review", "plan"));
   if (eligible > 0 && !deps.dryRun) {
     (deps.appendLine ?? appendLedger)(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", step: "sweep.plan_lane_bound",
       surface, eligible, bound: derived.bound, in_flight: derived.inFlight, available: derived.available, tier: derived.tier,
@@ -34594,6 +34630,12 @@ function planLaneBoundForPass(deps: SweepDeps, policy: SweepPolicy, eligible: nu
 }
 const planOnlyHeadDiffs = new Map<number, { headSha: string; planOnly: boolean | undefined }>();
 
+function rememberPlanLaneEvidence(prNumber: number, headSha: string): void {
+  const previous = planOnlyHeadDiffs.get(prNumber);
+  // An earlier review finishing its diff cannot replace a newer head's observation.
+  if (!previous || previous.headSha === headSha) planOnlyHeadDiffs.set(prNumber, { headSha, planOnly: true });
+}
+
 /** Wide review admission requires head-specific filing evidence when GitHub file classification is absent. */
 export function reviewsInPlanLane(pr: Pick<OpenPrView, "prNumber" | "headSha" | "isPlanFiling" | "planFilingSource">): boolean {
   if (!planLaneNeedsHeadDiff(pr)) return pr.isPlanFiling === true;
@@ -34605,7 +34647,7 @@ function planLaneNeedsHeadDiff(pr: Pick<OpenPrView, "planFilingSource">): boolea
   return pr.planFilingSource === "unreadable" || pr.planFilingSource === "emitter-ledger";
 }
 
-/** Reads each review-eligible unverified head once per process. A failed read keeps full-review accounting. */
+/** Coalesces reads for an unverified head. Failed or timed-out reads leave the next pass free to retry. */
 export async function resolveUnreadPlanLanes(
   openPrs: readonly OpenPrView[], deps: Pick<SweepDeps, "readPrHeadDiff">, policy: SweepPolicy, now: number,
 ): Promise<void> {
@@ -34614,15 +34656,19 @@ export async function resolveUnreadPlanLanes(
   const unread = openPrs.filter((pr) => planLaneNeedsHeadDiff(pr) &&
     planOnlyHeadDiffs.get(pr.prNumber)?.headSha !== pr.headSha &&
     isReviewLaneDisposition(deriveDisposition(pr, policy, now).disposition));
-  for (const pr of unread) planOnlyHeadDiffs.set(pr.prNumber, { headSha: pr.headSha, planOnly: undefined });
-  await Promise.all(unread.map(async (pr) => {
-    let planOnly: boolean | undefined;
+  const reads = unread.map(pr => {
+    const pending = { headSha: pr.headSha, planOnly: undefined };
+    planOnlyHeadDiffs.set(pr.prNumber, pending);
+    return { pr, pending };
+  });
+  await Promise.all(reads.map(async ({ pr, pending }) => {
     try {
-      planOnly = planOnlyDiff(await readDiff(pr));
-    } catch (error) {
-      void error; // An unread diff decides nothing: the PR keeps today's code lane, and its review reads the diff itself.
+      const planOnly = planOnlyDiff(await readDiff(pr));
+      if (planOnlyHeadDiffs.get(pr.prNumber) === pending) planOnlyHeadDiffs.set(pr.prNumber, { headSha: pr.headSha, planOnly });
+    } catch {
+      // An unread diff decides nothing. Keep a newer head or the reviewer's own exact classification.
+      if (planOnlyHeadDiffs.get(pr.prNumber) === pending) planOnlyHeadDiffs.delete(pr.prNumber);
     }
-    if (planOnlyHeadDiffs.get(pr.prNumber)?.headSha === pr.headSha) planOnlyHeadDiffs.set(pr.prNumber, { headSha: pr.headSha, planOnly });
   }));
 }
 

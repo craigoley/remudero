@@ -761,6 +761,8 @@ export type PromisedFollowUpObservation =
 export interface ReviewEvidence {
   /** True when the criteria were loaded from the task record, even if it declares no files. */
   criteriaFromTaskRecord?: boolean;
+  /** The filed repository owns build proofs even when the filing itself is in the ops catalog. */
+  filingTaskRepo?: string;
   /** W1-T14195: the verified mover removal (one or more receipts) this pull request is, read by the caller from both repositories. Present and
    *  `verified`, with a diff that is exactly the receipt's one deletion, an empty criteria list is not a refusal. */
   moverRemoval?: MoverRemovalVerdict;
@@ -6470,15 +6472,24 @@ export function decisionsEntryProvenanceViolations(diff: string): string[] {
 /** W1-T2472: THE one definition of "this changeset is plan-only", extracted so two callers cannot drift — {@link
  *  judgeReview} for the W1-T205 classification, and run-task.ts's reviewer-spawn gate via {@link planOnlyDiff}. Takes
  *  already-computed inputs rather than a diff, judgeReview holding them and re-deriving walking the diff twice. */
-function planOnlyFromFiles(diffFiles: string[], enforcementData: string[]): boolean {
-  return diffFiles.length > 0 && diffFiles.every(isInPlanScope) && enforcementData.length === 0;
+function planOnlyFromFiles(diffFiles: string[], enforcementData: string[], diff: string): boolean {
+  if (diffFiles.length === 0 || !diffFiles.every(isInPlanScope) || enforcementData.length > 0) return false;
+  // A changed mode, rename or binary file can have a header and no changed lines.
+  // Both sides must be in scope before a filing can take the narrower review.
+  return diff.split("\n").every(line => {
+    if (!line.startsWith("diff --git ")) return true;
+    const header = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+    if (header === null) return false;
+    const paths = [header[1]!, header[2]!];
+    return paths.every(isInPlanScope) && enforcementDataInDiff(paths).length === 0;
+  });
 }
 
 /** {@link planOnlyFromFiles} over a raw unified diff — the form run-task.ts's spawn gate needs, since it holds the
  *  diff text. Same predicate, one definition: a change to plan-only classification lands in both callers or neither. */
 export function planOnlyDiff(diff: string): boolean {
   const diffFiles = changedFiles(walkDiff(diff));
-  return planOnlyFromFiles(diffFiles, enforcementDataInDiff(diffFiles));
+  return planOnlyFromFiles(diffFiles, enforcementDataInDiff(diffFiles), diff);
 }
 
 /** W1-T2743 — ONE REVIEW, ONE EXECUTION PER UNIQUE PROOF. TRAP: `judgeReview` maps every criterion through {@link
@@ -6757,10 +6768,14 @@ export function judgeReview(
   // supplies the floor's keywords. The predicate and inputs are unchanged; this is only a move.
   const diffFiles = changedFiles(walkDiff(evidence.diff));
   const enforcementData = enforcementDataInDiff(diffFiles);
-  const planOnly = planOnlyFromFiles(diffFiles, enforcementData);
+  const planOnly = planOnlyFromFiles(diffFiles, enforcementData, evidence.diff);
   // Keep the scope-derived default for callers that supply task files without criteria provenance.
   const criteriaFromTaskRecord = evidence.criteriaFromTaskRecord ?? ((evidence.taskDeclaredFiles?.length ?? 0) > 0);
   const filingUsesBuildCriteria = planOnly && criteriaFromTaskRecord;
+  const filedRepository = evidence.filingTaskRepo?.split("/");
+  const proofTarget = filingUsesBuildCriteria && evidence.target && filedRepository
+    ? { owner: filedRepository.length === 2 ? filedRepository[0]! : evidence.target.owner, repo: filedRepository.at(-1)! }
+    : evidence.target;
   const floorKeywords = filingUsesBuildCriteria ? "claim" : "proof";
   // Read straight off THIS diff, never off a resolved task id (W1-T456, DEFECT A): a filing PR carries no
   // `Remudero-Task:` trailer (#1527), so there is no id to look `files:` up against. Unioned with a resolved task's
@@ -6782,7 +6797,7 @@ export function judgeReview(
         sampleLoad: evidence.sampleLoad,
         executionLoadsRecorded: true,
         exec: proofMemo?.exec,
-        target: evidence.target,
+        target: proofTarget,
         baseCwd: evidence.baseCheckoutDir,
         baseUnreadablePaths: evidence.baseUnreadablePaths,
         baseIsCheckout: evidence.baseIsCheckout,
@@ -10057,6 +10072,8 @@ export interface PlanCriteriaAtHeadResult {
    *  (claim 4: an untrailered body is unchanged — this function never touches git for it). */
   taskId?: string;
   taskDeclaredFiles?: string[];
+  /** Repository from the exact task record that supplied the criteria. */
+  taskRepo?: string;
   /** Routing/spend metadata from the same task record at the same head as {@link criteria}. */
   taskRisk?: TaskRisk;
   taskBudgetUsd?: number;
@@ -10152,6 +10169,7 @@ function planCriteriaAtHeadResult(
     criteria,
     taskId,
     taskDeclaredFiles: t?.files,
+    ...(t?.repo === undefined ? {} : { taskRepo: t.repo }),
     taskRisk: t?.risk,
     taskBudgetUsd: t?.budget_usd,
     ...(t && (t.design !== undefined || t.amendment !== undefined || t.narrativeUnavailable) ? {

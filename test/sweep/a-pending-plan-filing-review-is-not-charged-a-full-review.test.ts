@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { adoptChildWork, inFlightFullReviewCount, registerChildWork, resetPlanLaneHeadDiffs,
+import { adoptChildWork, childWorkCount, inFlightFullReviewCount, registerChildWork, resetPlanLaneHeadDiffs,
   resolveUnreadPlanLanes, reviewsInPlanLane, settleChildWork } from "#src/lib/sweep.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import {
@@ -29,6 +29,7 @@ function passFixture(t: TestContext) {
   const waiting: Promise<void>[] = [];
   const starts: OpenPrView[] = [];
   const begins = new Map<number, () => void>();
+  const phases = new Map<number, (phase: string) => void>();
   let finish!: () => void;
   const pending = new Promise<void>(resolve => { finish = resolve; });
   const deps: SweepDeps = {
@@ -36,7 +37,8 @@ function passFixture(t: TestContext) {
     close: () => {},
     dispatchFix: () => {},
     escalate: () => {},
-    postReview: (pr) => {
+    postReview: (pr, _mode, _attempt, onPhase) => {
+      if (onPhase !== undefined) phases.set(pr.prNumber, onPhase);
       starts.push(pr);
       begins.get(pr.prNumber)?.();
       return pending;
@@ -53,7 +55,7 @@ function passFixture(t: TestContext) {
     await entered;
   };
   const settle = async (): Promise<void> => { finish(); await Promise.allSettled(waiting); };
-  return { starts, deps, policy, start, settle };
+  return { starts, phases, deps, policy, start, settle };
 }
 
 test("a pending filing for the same head is neither restarted nor charged a full review", { timeout: 10_000 }, async (t) => {
@@ -155,5 +157,73 @@ test("restart restores the separately persisted lane for each detached review", 
   } finally {
     finish();
     await Promise.all([plan, code]);
+  }
+});
+
+const PLAN_ONLY_HEAD = [
+  "diff --git a/plan/tasks.d/scope.yaml b/plan/tasks.d/scope.yaml",
+  "--- a/plan/tasks.d/scope.yaml", "+++ b/plan/tasks.d/scope.yaml", "@@ -1 +1 @@", "-old", "+new",
+].join("\n");
+
+test("a mode-only code change keeps an emitter filing in the full review lane", async (t) => {
+  resetPlanLaneHeadDiffs();
+  t.after(resetPlanLaneHeadDiffs);
+  const filing = { ...view(902337, true), planFilingSource: "emitter-ledger" as const };
+  const diff = PLAN_ONLY_HEAD + "\ndiff --git a/src/lib/plan-scope.ts b/src/lib/plan-scope.ts\nold mode 100644\nnew mode 100755";
+  await resolveUnreadPlanLanes([filing], { readPrHeadDiff: async () => diff }, DEFAULT_SWEEP_POLICY, NOW);
+  assert.equal(reviewsInPlanLane(filing), false);
+});
+
+test("a transient read failure can be replaced by the exact filing classification", async (t) => {
+  resetPlanLaneHeadDiffs();
+  t.after(resetPlanLaneHeadDiffs);
+  const filing = { ...view(902338, true), planFilingSource: "unreadable" as const };
+  await resolveUnreadPlanLanes([filing], { readPrHeadDiff: async () => { throw new Error("fixture diff timeout"); } }, DEFAULT_SWEEP_POLICY, NOW);
+  assert.equal(reviewsInPlanLane(filing), false);
+  await resolveUnreadPlanLanes([filing], { readPrHeadDiff: async () => PLAN_ONLY_HEAD }, DEFAULT_SWEEP_POLICY, NOW);
+  assert.equal(reviewsInPlanLane(filing), true);
+});
+
+test("a detached review’s exact plan classification replaces its provisional full-review charge", (t) => {
+  resetPlanLaneHeadDiffs();
+  const runId = "provisional-review-902339";
+  const full = inFlightFullReviewCount();
+  const plan = childWorkCount("review", "plan");
+  const filing = { ...view(902339, true), planFilingSource: "unreadable" as const };
+  let phase = "review:worktree";
+  registerChildWork({
+    runId, kind: "review", taskId: "PR-902339", prNumber: filing.prNumber, headSha: HEAD,
+    reviewKey: "provisional-pr", planLane: false, readPhase: () => phase,
+  });
+  t.after(() => { settleChildWork(runId); resetPlanLaneHeadDiffs(); });
+  assert.equal(inFlightFullReviewCount(), full + 1);
+  phase = "review:plan-only:" + "e".repeat(40) + ":proofs";
+  assert.equal(childWorkCount("review", "plan"), plan);
+  assert.equal(inFlightFullReviewCount(), full + 1);
+  phase = "review:plan-only:" + HEAD + ":proofs";
+  assert.equal(childWorkCount("review", "plan"), plan + 1);
+  assert.equal(inFlightFullReviewCount(), full);
+  assert.equal(reviewsInPlanLane(filing), true);
+  assert.equal(reviewsInPlanLane({ ...filing, headSha: "e".repeat(40) }), false);
+});
+
+test("an in-process filing releases its full charge when its own diff is classified", async (t) => {
+  resetPlanLaneHeadDiffs();
+  t.after(resetPlanLaneHeadDiffs);
+  const pass = passFixture(t);
+  const filing = { ...view(902341, true), planFilingSource: "unreadable" as const };
+  const full = inFlightFullReviewCount();
+  try {
+    await pass.start(filing);
+    assert.equal(inFlightFullReviewCount(), full + 1);
+    const report = pass.phases.get(filing.prNumber);
+    assert.ok(report);
+    report("plan-only:" + "e".repeat(40) + ":proofs");
+    assert.equal(inFlightFullReviewCount(), full + 1);
+    report("plan-only:" + HEAD + ":proofs");
+    assert.equal(inFlightFullReviewCount(), full);
+    assert.equal(reviewsInPlanLane(filing), true);
+  } finally {
+    await pass.settle();
   }
 });

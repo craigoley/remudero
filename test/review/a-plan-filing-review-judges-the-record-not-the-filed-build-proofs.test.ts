@@ -105,3 +105,30 @@ test("a proof supplied by the PR body retains its floor when task scope is avail
   assert.notEqual(verdict.criteria[0]?.notApplicableToFiling, true);
   assert.equal(unmetReviewCriteria(verdict.criteria).length, 1);
 });
+
+test("a filing in the ops repository resolves absent build proofs against the filed repository", (t) => {
+  const verdict = judgeReview(CRITERIA, {
+    ...reviewEvidence(t),
+    target: { owner: "craigoley", repo: "remudero-ops" },
+    filingTaskRepo: "remudero",
+    criteriaFromTaskRecord: true,
+    execProof: () => { assert.fail("the build proof must not execute on the filing tree"); },
+  });
+  assert.equal(verdict.state, "success");
+  assert.equal(verdict.criteria[0]?.notApplicableToFiling, true);
+});
+
+test("a cross-repository filing without files reports the plan lint refusal", (t) => {
+  const verdict = judgeReview(CRITERIA, {
+    ...reviewEvidence(t),
+    diff: PLAN_DIFF.split("\n").slice(0, -2).join("\n").replace("+1,5", "+1,3"),
+    taskDeclaredFiles: undefined,
+    target: { owner: "craigoley", repo: "remudero-ops" },
+    filingTaskRepo: "craigoley/remudero",
+    criteriaFromTaskRecord: true,
+    planLint: { ran: true, label: "fixture plan lint", checked: 1, violations: ["the task proof scope is undeclared"] },
+  });
+  assert.equal(verdict.state, "failure");
+  assert.equal(verdict.criteria[0]?.notApplicableToFiling, true);
+  assert.match(verdict.summary, /lint-plan: the task proof scope is undeclared/);
+});
