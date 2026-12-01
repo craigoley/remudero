@@ -4184,11 +4184,11 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         // W1-T9114: a full review the installed host starts as a run child is not run (or waited for) here. The registry holds its
         // mutex key until settlement; its slot ends at the observed posted phase (W1-T11151). A restart adopts it.
         const reviewKey = reviewOutcomeKeyForPr(pr);
-        const beforeLaunch = reviewFlowLaunchCheck.getStore();
+        const flowLaunch = reviewFlowLaunchCheck.getStore();
         let launchHold: string | undefined;
         const hosted = mode.kind === "full-review"
           ? await installedWorkHost?.spawnReview({ pr, reviewKey, reviewAttemptId,
-            beforeLaunch: beforeLaunch && (published => launchHold = beforeLaunch(published)),
+            beforeLaunch: flowLaunch && (published => launchHold = flowLaunch.check(published)),
           }) : undefined;
         if (hosted !== undefined) {
           // W1-T15116: the launched child's pid (run-child.ts spawnReview), so memory.high admission reads its own live RSS.
@@ -4211,8 +4211,13 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           log("sweep.post_review.restore_unwired", { pr_number: pr.prNumber, head_sha: pr.headSha });
           return;
         }
-        const hold = launchHold ?? beforeLaunch?.();
-        if (hold !== undefined) throw new SweepFlowReviewHeld(hold);
+        const hold = launchHold ?? flowLaunch?.check();
+        if (hold !== undefined) {
+          flowLaunch?.held(hold);
+          log("sweep.post_review.done", { pr_number: pr.prNumber, head_sha: pr.headSha, review_mode: mode.kind,
+            exit: "flow-held", reason: hold });
+          return;
+        }
         const exit = await reviewPhaseObserver.run(phase, async () =>
           mode.kind === "full-review" || !deps.reviewReuseRunner
             ? await reviewRunner(pr.prNumber, pr.isPlanFiling, reviewAttemptId, phase, pr.excludeProviders)
@@ -4225,11 +4230,6 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           review_mode: mode.kind,
         });
       } catch (e) {
-        if (e instanceof SweepFlowReviewHeld) {
-          log("sweep.post_review.done", { pr_number: pr.prNumber, head_sha: pr.headSha, review_mode: mode.kind,
-            exit: "flow-held", reason: e.message });
-          throw e;
-        }
         log("sweep.post_review.failed", {
           ...(postedAtMs === undefined ? {} : { post_to_settle_ms: Math.max(0, systemClock.now() - postedAtMs) }),
           pr_number: pr.prNumber,
@@ -24240,9 +24240,10 @@ function claimSweepFlowReview(deps: SweepDeps, policy: SweepPolicy):
   }
 }
 
-class SweepFlowReviewHeld extends Error {}
-
-const reviewFlowLaunchCheck = new AsyncLocalStorage<(reservationPublished?: boolean) => string | undefined>();
+const reviewFlowLaunchCheck = new AsyncLocalStorage<{
+  check: (reservationPublished?: boolean) => string | undefined;
+  held: (reason: string) => void;
+}>();
 
 function sweepFlowReviewLaunchHold(deps: SweepDeps, policy: SweepPolicy, reservationPublished?: boolean): string | undefined {
   try {
@@ -32556,8 +32557,11 @@ async function runSweepPinned(
             }),
           });
           await (flowSlot.claim === undefined ? post() : flowSlot.claim.run(() =>
-            reviewFlowLaunchCheck.run(published => sweepFlowReviewLaunchHold(deps, policy, published), post)));
-          noteReviewDuration(performance.now() - reviewStartedAtMs);
+            reviewFlowLaunchCheck.run({
+              check: published => sweepFlowReviewLaunchHold(deps, policy, published),
+              held: reason => { standDownReason = reason; acted = false; },
+            }, post)));
+          if (standDownReason === undefined) noteReviewDuration(performance.now() - reviewStartedAtMs);
           // W1-T11929: the restore row is written only after the status post succeeded, so it alone earns the settled row.
           if (reviewMode.kind === "restore") {
             const regressionKey = reviewMode.regressionKey;
@@ -32579,9 +32583,7 @@ async function runSweepPinned(
             // unchanged input. THE REPEAT IS STILL BOUNDED, just not by a key: the pacer CONSUMES
             // its trip on the call it refuses.
             const floorStandDown = budgetFloorStandDown(e, jobDisposition);
-            if (e instanceof SweepFlowReviewHeld) {
-              standDownReason = e.message;
-            } else if (floorStandDown !== undefined) {
+            if (floorStandDown !== undefined) {
               standDownReason = floorStandDown;
               // W1-T2584: capacity is provider/account-wide, not a verdict about this PR. Once
               // one worker observes the floor, no worker may pull a later head from this same
