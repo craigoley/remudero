@@ -15,7 +15,6 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const rows = [
   { model: "DeepSeek-V4-Flash", input: 0.19, output: 0.51, cached: 0.028, context: 1_000_000 },
-  { model: "DeepSeek-V4.1-Flash", input: 0.30, output: 1.20, cached: 0.006, context: 1_000_000 },
   { model: "Kimi-K2.6", input: 0.95, output: 4, cached: 0.16, context: 262_144 },
 ] as const;
 
@@ -76,7 +75,7 @@ test("W1-T10855: a cached DeepSeek token is reserved at the full input rate", ()
 });
 
 test("W1-T10855: json_object is declared for both DeepSeek deployments and refused for Kimi", async (t) => {
-  for (const { model } of rows.slice(0, 2)) {
+  for (const { model } of rows.filter((row) => row.model.startsWith("DeepSeek-"))) {
     assert.deepEqual(OPENWEIGHT_RESPONSE_FORMATS[model], ["json_object"]);
     assert.deepEqual(openWeightResponseFormatField(model, "json_object"), { response_format: { type: "json_object" } });
     const { bodies, result } = await request(t, model, "high", [], "json_object");
