@@ -59,7 +59,7 @@ function fixture(t: TestContext) {
   async function sweep(at: number, name = "core", surface: "light" | "full" = "light", suppliedBoard?: OpenPrView[],
     opts: { dryRun?: boolean; timeAfterPlan?: number; headroomMib?: number; postReview?: SweepDeps["postReview"];
       selectAdaptiveReviewWidth?: SweepDeps["selectAdaptiveReviewWidth"]; readClock?: () => number;
-      readLiveHeadSha?: SweepDeps["readLiveHeadSha"] } = {}) {
+      readLiveHeadSha?: SweepDeps["readLiveHeadSha"]; rereadPrAtAct?: SweepDeps["rereadPrAtAct"] } = {}) {
     const root = join(dir, String(++pass));
     const rows: Array<Record<string, unknown>> = [];
     const started: number[] = [];
@@ -69,7 +69,7 @@ function fixture(t: TestContext) {
     let clock = at;
     const deps: SweepDeps = {
       ledgerPath: join(root, "state", "ledger.ndjson"), runId: "FLOW-SWEEP", now: opts.readClock ?? (() => clock),
-      readLiveHeadSha: opts.readLiveHeadSha,
+      readLiveHeadSha: opts.readLiveHeadSha, rereadPrAtAct: opts.rereadPrAtAct,
       dryRun: opts.dryRun, flowAllocationPolicyPath: policyPath,
       flowSnapshot: { location: () => ({ dir, scope: "local" }), instance: () => ({ name, hostUnique: true }), write: () => {} },
       reviewDemand: { location: () => ({ dir, scope: "local" }), instance: () => ({ name, hostUnique: true }) },
@@ -623,6 +623,61 @@ test("a refill waits if its GitHub head read crosses plan expiry", async t => {
     finishHeadRead();
     for (const release of releases.values()) release();
     await turn();
+  }
+});
+
+test("a full sweep holds a review when its GitHub owner recheck crosses plan expiry", async t => {
+  const { mode, publish, sweep, dispositions } = fixture(t);
+  mode("enforce");
+  publish(NOW);
+  await sweep(NOW, "core", "full", [pr(100)]);
+  let clock = NOW + MINUTE;
+  publish(clock);
+  const waitingAt = iso(clock - 20 * MINUTE).replace(/\.\d{3}Z$/, "Z");
+  const headOwner = "review-owner";
+  const ordinary = [21801, 21802].map(pr);
+  const recheck: OpenPrView = {
+    ...pr(21803), reviewState: "pending", reviewPendingSince: waitingAt, reviewVerdictPostedAt: waitingAt,
+    reviewPendingOwnerDead: true, reviewPendingOwnerGone: "owner-pid-dead",
+    reviewPendingOwnerRunId: headOwner, reviewPendingStatusRunId: headOwner, reviewPendingStatusId: 8001,
+  };
+  const started: number[] = [];
+  let finishRead!: () => void;
+  let finishReviews!: () => void;
+  const read = new Promise<void>(resolve => { finishRead = resolve; });
+  const reviews = new Promise<void>(resolve => { finishReviews = resolve; });
+  let waiting = false;
+  const turn = () => new Promise<void>(resolve => { setImmediate(resolve); });
+  const pass = sweep(clock, "core", "full", [...ordinary, recheck], {
+    readClock: () => clock,
+    rereadPrAtAct: async view => {
+      waiting = true;
+      await read;
+      return view;
+    },
+    selectAdaptiveReviewWidth: ({ flowReviewShare, observeOrdinaryWidth }) => {
+      observeOrdinaryWidth?.(2);
+      return flowReviewShare ?? 2;
+    },
+    postReview: async head => {
+      started.push(head.prNumber);
+      await reviews;
+    },
+  });
+  try {
+    for (let i = 0; i < 20 && (!waiting || started.length < 2); i++) await turn();
+    assert.equal(waiting, true, "the owner lookup is in flight");
+    assert.deepEqual(started, [21801, 21802]);
+    clock = NOW + 3 * MINUTE + 1;
+    finishRead();
+    for (let i = 0; i < 20 && !dispositions().some(row => row.pr_number === 21803); i++) await turn();
+    assert.deepEqual(started, [21801, 21802]);
+    assert.match(String(dispositions().find(row => row.pr_number === 21803)?.stand_down_reason),
+      /semantic post-review admission bound 0, in-flight 2/);
+  } finally {
+    finishRead();
+    finishReviews();
+    await pass;
   }
 });
 

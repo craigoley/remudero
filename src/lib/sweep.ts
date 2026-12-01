@@ -32388,7 +32388,8 @@ async function runSweepPinned(
     return job;
   };
 
-  const runReview = async (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void): Promise<void> => {
+  const runReview = async (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void,
+    beforeStart = deps.beforeLightReviewStart): Promise<void> => {
     const jobDisposition: Disposition =
       job.mode.kind === "full-review" ? "post-review" : job.mode.kind === "reuse" ? "review-reused" : "discriminate-only";
     const claim = await claimReview(job.reviewKey, job.pr);
@@ -32444,7 +32445,7 @@ async function runSweepPinned(
     const flowSlot = reviewMode.kind === "restore" ? {} :
       claimSweepFlowReview(deps, policy);
     const startHold = flowSlot.reason ?? (reviewMode.kind === "restore" ? undefined :
-      deps.beforeLightReviewStart?.(job.pr, flowSlot.claim !== undefined));
+      beforeStart?.(job.pr, flowSlot.claim !== undefined));
     if (startHold !== undefined) {
       flowSlot.claim?.release();
       claim.release();
@@ -32606,14 +32607,16 @@ async function runSweepPinned(
   const fullSurface = deps.repairAdmissionSurface === "full";
   const countReviewSlots = fullSurface || flowShares !== undefined || reviewFlow !== undefined;
   let passReviewsInFlight = 0;
+  let pendingFullReviewStarts = 0;
   let widthStopReason = flowShares?.review === 0
     ? "not admitted this pass: flow allocation review slots available 0"
     : undefined;
   const poolWidth = flowShares === undefined ? reviewLanes : Math.max(reviewLanes, policy.reviewLaneMax);
   const workerCount = Math.min(poolWidth, codeLane.jobs.length);
   // W1-T11340: the review runs inside this lane's view of its PR, so its archive scans stay within the PR's lifetime.
-  const startReview = (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void): Promise<void> => trackInFlightReview(
-    () => reviewLanePr.run({ prUrl: job.pr.prUrl, createdAt: job.pr.createdAt }, () => runReview(job, onPhase)), {
+  const startReview = (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void,
+    beforeStart?: SweepDeps["beforeLightReviewStart"]): Promise<void> => trackInFlightReview(
+    () => reviewLanePr.run({ prUrl: job.pr.prUrl, createdAt: job.pr.createdAt }, () => runReview(job, onPhase, beforeStart)), {
     taskId: job.pr.taskId, prNumber: job.pr.prNumber, headSha: job.pr.headSha, kind: job.mode.kind, admittedAtMs: deps.now?.() ?? systemClock.now(),
   });
   const lightAdmitted = deps.repairAdmissionSurface === "light"; // its light pass already bounded and reserved each plan review
@@ -32677,23 +32680,43 @@ async function runSweepPinned(
           passReviewsInFlight++;
           fullReviews.started++;
         }
+        const pulledUnderFlow = currentFlow !== undefined;
+        let pendingStart = pulledUnderFlow;
+        if (pendingStart) pendingFullReviewStarts++;
+        const finishPendingStart = (): void => {
+          if (!pendingStart) return;
+          pendingStart = false;
+          pendingFullReviewStarts--;
+        };
         let released = false;
         const release = (): void => {
           if (!countReviewSlots || released) return;
           released = true;
+          finishPendingStart();
           releaseExpedite?.();
           fullPassReviewsInFlight--;
           passReviewsInFlight--;
           fullReviews.settled++;
           releaseReviewSlot();
         };
+        const recheckOrdinaryRoom: SweepDeps["beforeLightReviewStart"] = pulledUnderFlow ? (_pr, sharedSlot) => {
+          const pending = pendingFullReviewStarts;
+          finishPendingStart();
+          if (sharedSlot) return undefined;
+          // A claim or evidence re-read can outlast the allocation. Other unstarted pulls do
+          // not occupy the ordinary slots, but reviews that already started still do.
+          const ordinaryWidth = ordinaryReviewWidth ?? measurePassReviewWidth(fullReviewQueueDepth ?? codeLane.jobs.length,
+            deps.now?.() ?? systemClock.now()) ?? 0;
+          const { bound, inFlight } = reviewAdmissionBound(Math.max(0, ordinaryWidth - fullReviews.overtaken), undefined, pending);
+          return bound > 0 ? undefined : `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
+        } : undefined;
         // W1-T11149: an in-process review's judge and posting phases leave the CPU bound for the provider bound.
         const phases = trackInProcessReviewPhase();
         const tracked = startReview(job, (phase) => {
           phases.phase(phase);
           if (phase === "posted") release();
           else if (isReviewProviderPhase(phase)) releaseReviewSlot();
-        }).finally(phases.done);
+        }, recheckOrdinaryRoom).finally(phases.done);
         const work = countReviewSlots ? tracked.finally(release) : tracked;
         if (deps.detachReviewWait) {
           deps.detachReviewWait(work);
