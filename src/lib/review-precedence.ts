@@ -85,8 +85,13 @@ let latestReading: PrecedenceReading | undefined;
 const heldSpells = new Set<PrecedenceLane>();
 // W1-T15291: when the daemon's build demand began; the fix-side mirror reads it in the same process.
 let buildDemandSinceMs: number | undefined;
-// W1-T15455: the cadence the daemon's build dispatch last asked with; the child-admission check uses it, not a fixed 60 s.
+// W1-T15455: the daemon's configured cadence (its --poll-ms); the child-admission check uses it, never a fixed 60 s.
 let daemonCadenceMs: number | undefined;
+
+/** W1-T15455: the daemon records its configured cadence at start, before its first sweep; `undefined` clears it. */
+export function recordDaemonPrecedenceCadence(cadenceMs: number | undefined): void {
+  daemonCadenceMs = cadenceMs !== undefined && cadenceMs > 0 ? cadenceMs : undefined;
+}
 
 /** W1-T15291: the daemon records when its build demand was stamped, or `undefined` when none is. */
 export function recordBuildDemandSince(sinceMs: number | undefined): void {
@@ -126,11 +131,13 @@ const buildWaitText = (sinceMs: number, nowMs: number): string =>
 /** W1-T15455: the work host's question after a fix child's memory admission: the reason it waits, or `undefined` to start.
  *  It answers on the newest sweep reading, as the build dispatch does; a reading two cadences old or older, or none yet,
  *  holds nothing (no evidence that a review waits). The round's own pull request never holds it. The cadence defaults to the
- *  one the daemon's build dispatch last asked with (its --poll-ms), else {@link DEFAULT_POLL_INTERVAL_MS}. */
-export function fixChildPrecedenceHold(prNumber: number, nowMs: number, cadenceMs: number = daemonCadenceMs ?? DEFAULT_POLL_INTERVAL_MS,
+ *  daemon's configured one ({@link recordDaemonPrecedenceCadence}, its --poll-ms); with none recorded it holds nothing. */
+export function fixChildPrecedenceHold(prNumber: number, nowMs: number, cadenceMs: number | undefined = daemonCadenceMs,
   log?: Log): string | undefined {
-  // Strictly under two cadences old: a reading exactly two cadences old holds nothing.
-  if (latestReading === undefined || !(cadenceMs > 0) || nowMs - latestReading.atMs >= 2 * cadenceMs) return undefined;
+  // No known cadence is no evidence of a wait. Strictly under two cadences old: a reading exactly two cadences old holds nothing.
+  if (latestReading === undefined || cadenceMs === undefined || !(cadenceMs > 0) || nowMs - latestReading.atMs >= 2 * cadenceMs) {
+    return undefined;
+  }
   const precedence = decideReviewPrecedence("fix", "child-admission", latestReading, nowMs, cadenceMs, log, prNumber);
   if (precedence.decision === "proceed") return undefined;
   return `review precedence: ${waitingText(precedence.waiting)} — the fix round stays queued and will be re-derived next pass`;
@@ -189,8 +196,6 @@ export function yieldingFixClaim<P extends { prNumber: number }>(surface: string
 export function reviewPrecedenceHold(surface: string, now: number | (() => number), cadenceMs: number, log?: Log,
   buildWaitingSinceMs?: number):
   { control: "REVIEW"; detail: string; reason: string } | undefined {
-  // W1-T15455: the daemon's own cadence (its --poll-ms), which the work host's child-admission check decides on.
-  if (cadenceMs > 0) daemonCadenceMs = cadenceMs;
   if (surface !== "dispatch" && surface !== "lane-refill") return undefined;
   // No sweep reading yet: nothing waits, and the injected clock is not advanced by a question that has no answer.
   if (latestReading === undefined) return undefined;

@@ -20365,8 +20365,9 @@ function codeScanningDispatchRead(
   // this process or a fix child) writes only its sweep.fix_deferred_review_in_flight row. That row, newer than this
   // preparation and not followed by a real round, retires the preparation exactly as the deferred_review phase does.
   const roundTask = fixLedgerTaskIdFor({ ...(typeof intent.task_id === "string" ? { taskId: intent.task_id } : {}), prNumber });
-  const deferredAt = lines.findLastIndex((line, index) => index > at && line.step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP &&
-    line.pr_number === prNumber && line.head_sha === headSha);
+  // W1-T15455: a round the work host held for review precedence after memory admission retires its preparation the same way.
+  const deferredAt = lines.findLastIndex((line, index) => index > at && line.pr_number === prNumber && line.head_sha === headSha &&
+    (line.step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP || (line.step === FIX_CLAIM_YIELDED_STEP && line.surface === "child-admission")));
   if (deferredAt >= 0 && !lines.slice(deferredAt + 1).some((line) => (line.step === "fix.dispatch" || line.step === "fix.retrigger") &&
       line.head_sha === headSha && line.task_id === roundTask)) {
     return { kind: "retry",

@@ -24,7 +24,9 @@ import type { LearnedReservation } from "#src/lib/host-memory-learning.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { acquireInflightLock } from "#src/lib/inflight-lock.js";
 import { rotateLedger } from "#src/lib/ledger.js";
-import { fixChildPrecedenceHold, reviewPrecedenceHold, yieldingFixClaim } from "#src/lib/review-precedence.js";
+import { fixChildPrecedenceHold, recordDaemonPrecedenceCadence, yieldingFixClaim } from "#src/lib/review-precedence.js";
+import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "#src/lib/poll-interval.js";
 import { ghStubPath } from "#test/helpers/gh-stub.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -1627,6 +1629,8 @@ async function admittedHostedPass(t: TestContext) {
 test("W1-T15455 criterion 1: a hosted fix round admitted on memory while a green head waits for review starts no child", async (t) => {
   // OBSERVED 2026-11-30 (Azure host desk): #21336 was yielded at the claim at 19:55:16Z and its fix child started at 19:58:05Z;
   // five more started 20:18:52-20:19:18Z with no yield, while 18 green heads waited for review at host-worker-budget.
+  recordDaemonPrecedenceCadence(DEFAULT_POLL_INTERVAL_MS);
+  t.after(() => recordDaemonPrecedenceCadence(undefined));
   recordPrecedenceReading(Date.now(), [{ prNumber: 15006, sinceMs: Date.now() - 10 * DEFAULT_POLL_INTERVAL_MS }]);
   const held = await admittedHostedPass(t);
   assert.equal(held.seen.spawns, 0, "THE CLAIM: no fix child starts while a review waits");
@@ -1645,14 +1649,14 @@ test("W1-T15455 criterion 1: a hosted fix round admitted on memory while a green
   assert.equal(free.rows.some((row) => row.step === sweep.FIX_CLAIM_YIELDED_STEP), false);
 
   // The daemon's own cadence decides, not a fixed 60 s: at --poll-ms 30000 a head waiting 45 s holds the round.
-  reviewPrecedenceHold("intake", Date.now(), 30_000);
+  recordDaemonPrecedenceCadence(30_000);
   try {
     recordPrecedenceReading(Date.now(), [{ prNumber: 15006, sinceMs: Date.now() - 45_000 }]);
     const fast = await admittedHostedPass(t);
     assert.equal(fast.seen.spawns, 0, "a 45 s wait past a 30 s cadence holds the child");
     assert.deepEqual(fast.rows.filter((row) => row.step === sweep.FIX_CLAIM_YIELDED_STEP).map((row) => row.surface), ["child-admission"]);
   } finally {
-    reviewPrecedenceHold("intake", Date.now(), DEFAULT_POLL_INTERVAL_MS);
+    recordDaemonPrecedenceCadence(DEFAULT_POLL_INTERVAL_MS);
   }
 });
 
@@ -1669,4 +1673,40 @@ test("W1-T15455 criterion 2: the child-admission check holds only on a fresh rea
   assert.equal(fixChildPrecedenceHold(15005, now, cadence), undefined, "a head inside one cadence holds nothing");
   recordPrecedenceReading(now, [{ prNumber: 15006, sinceMs: now - 10 * cadence }], "cpu-pressure-not-review");
   assert.equal(fixChildPrecedenceHold(15005, now, cadence), undefined, "another width reason holds nothing");
+});
+
+test("W1-T15455 criterion 2: the check decides on the daemon's configured cadence from its start, and holds nothing without one", async () => {
+  const now = Date.now();
+  recordDaemonPrecedenceCadence(undefined);
+  recordPrecedenceReading(now, [{ prNumber: 15006, sinceMs: now - 65_000 }]);
+  assert.equal(fixChildPrecedenceHold(15005, now), undefined, "no recorded cadence is no evidence of a wait");
+  // The real daemon records its --poll-ms before its first sweep: at 120 s a head waiting 65 s is inside one cadence.
+  const deps = { ...hostIndependentDaemonDeps(), refreshMerged: () => () => false, log: () => {},
+    runOne: async () => assert.fail("no task runs"), checkStop: () => "test done", sleep: async () => {} } as unknown as DaemonDeps;
+  await runDaemon({ tasks: [], byId: new Map() } as never, deps, { laneCount: 1, wipLimit: 1, pollIntervalMs: 120_000 });
+  try {
+    recordPrecedenceReading(Date.now(), [{ prNumber: 15006, sinceMs: Date.now() - 65_000 }]);
+    assert.equal(fixChildPrecedenceHold(15005, Date.now()), undefined, "65 s is inside the configured 120 s cadence");
+    recordPrecedenceReading(Date.now(), [{ prNumber: 15006, sinceMs: Date.now() - 125_000 }]);
+    assert.match(fixChildPrecedenceHold(15005, Date.now()) ?? "", /#15006/, "positive control: past 120 s it holds");
+  } finally {
+    recordDaemonPrecedenceCadence(undefined);
+  }
+});
+
+test("W1-T15455 criterion 1: a code-scanning round the work host held for review precedence stays queued: its preparation no longer settles the head", () => {
+  // Review of f290f9497: the code-scanning route writes its `preparing` intent before the hosted dispatch; a child-admission
+  // yield must leave the head to be re-derived next pass, not read as already dispatched.
+  const preparing: Row = { step: sweep.CODE_SCANNING_FIX_DISPATCH_STEP, run_id: DAEMON_RUN, task_id: TASK, pr_number: 15005,
+    head_sha: HEAD, dispatched: false, phase: "preparing" };
+  const yielded = (surface: string): Row => ({ step: sweep.FIX_CLAIM_YIELDED_STEP, run_id: DAEMON_RUN, task_id: TASK,
+    surface, pr_number: 15005, head_sha: HEAD, cause: "review_precedence" });
+  assert.equal(sweep.codeScanningHeadSettled([preparing], 15005, HEAD), true, "positive control: a live preparation settles the head");
+  assert.equal(sweep.codeScanningHeadSettled([preparing, yielded("child-admission")], 15005, HEAD), false,
+    "THE CLAIM: the child-admission yield retires the preparation");
+  assert.equal(sweep.codeScanningHeadSettled([preparing, yielded("light")], 15005, HEAD), true,
+    "a claim-time yield, written before any preparation of its own, retires nothing here");
+  assert.equal(sweep.codeScanningHeadSettled([preparing, yielded("child-admission"),
+    { step: "fix.dispatch", run_id: DAEMON_RUN, task_id: TASK, head_sha: HEAD }], 15005, HEAD), true,
+  "a round that then started holds the head again");
 });
