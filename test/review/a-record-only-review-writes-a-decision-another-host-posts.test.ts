@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 
-import { hostedProofDecisionDigest, pinnedPrDiffSource, REVIEW_CODE_SHA_AT_LOAD, reviewCommand, writeRecordOnlyReview } from "#src/cli/commands/review.js";
+import { hostedProofDecisionDigest, pinnedPrDiffSource, REVIEW_CODE_SHA_AT_LOAD, reviewCommand, runReview, writeRecordOnlyReview } from "#src/cli/commands/review.js";
 import { appendLedgerWhole } from "#src/lib/ledger.js";
 import { fetchPrDiff, type PrDiffSource } from "#src/lib/pr-diff.js";
 import { reviewInputDigest } from "#src/lib/review.js";
@@ -24,7 +24,6 @@ import {
 } from "#src/lib/review-record.js";
 import { fixedClock } from "#src/lib/clock.js";
 import { makeTempDir } from "#src/lib/tmp.js";
-import { runReview } from "#src/run-task.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -180,7 +179,16 @@ test("W1-T15438 a record-only review whose judge withheld the verdict exits 2 an
   process.env.PATH = `${shim.dir}:${oldPath}`;
   t.after(() => { process.env.PATH = oldPath; rmSync(shim.dir, { recursive: true, force: true }); });
   const steps: string[] = [];
-  const result = await runReview({
+  // The review command's own judge, handed only the host seams this shadow reaches: the head is the fixture's, and the
+  // plan lint ran clean. Any other seam the judge reaches throws.
+  const unexpected = (name: string) => () => { throw new Error(`unexpected host seam ${name}`); };
+  const host = {
+    readHeadShaRest: () => headSha, reviewPostedDescription: (verdict: { summary: string }) => verdict.summary,
+    lintPlanForReview: async () => ({ ran: true as const, label: "fixture", checked: 1, violations: [] }),
+    attributeWorkerStreamEvent: unexpected("attributeWorkerStreamEvent"), ledgeredNonDispatchSpawn: unexpected("ledgeredNonDispatchSpawn"),
+    reviewerClockBoundMs: unexpected("reviewerClockBoundMs"),
+  };
+  const result = await runReview(host as never, {
     owner: "acme", repo: "remudero", prUrl, shadow: true, headRefName: branch,
     task: { id: "W1-T99001", files: [shard, "changed.ts"], acceptance: [{ claim: "the shard exists", proof: `grep: W1-T99001 in ${shard}` }] },
     report: "changed", settingsFile: join(work.dir, "settings.json"), config: { root: work.dir, claudeBin: "/unused" } as never,
