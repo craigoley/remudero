@@ -12,7 +12,7 @@ import { lintTask, machineAuthorVerifyViolation, taskRulingPin } from "#src/lib/
 import { landingIdentity } from "#src/lib/feedback-landing.js";
 import { productionPlanGardenOps, soleTaskId, type PlanOpsRead } from "#src/lib/plan-gardener.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
-import { applyRedesignSplit, redesignGardenSpec, redesignSplitRefusal, type RedesignSources, type RedesignSplit } from "#src/lib/redesign-gardener.js";
+import { applyRedesignSplit, buildRedesignSources, redesignGardenSpec, redesignSplitRefusal, type RedesignSources, type RedesignSplit } from "#src/lib/redesign-gardener.js";
 import { parseWhitelistedProof } from "#src/lib/review.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
@@ -36,9 +36,17 @@ function record(id = OPS_ID): string {
     "  acceptance:",
     "    - claim: \"part a works\"", "      proof: \"grep: export const a in src/a.ts\"",
     "    - claim: >-", "        part b works,", "        across two lines", "      proof: \"grep: export const b in src/b.ts\"",
-    "    - claim: \"invariant:c-holds — part c holds\"", "      kind: guard", "      proof: \"grep: export const c in src/c.ts\"",
+    "    - claim: \"part c holds\"", "      kind: guard", "      proof: \"grep: export const c in src/c.ts\"",
     "  design: |", "    One design paragraph the children keep.", "",
   ].join("\n");
+}
+
+const LEGACY_DECLARATION = `NO-INVARIANTS: ${OPS_ID} was filed before declared invariants (W1-T11746) and declares none; this split only moves its criteria.`;
+
+/** The same record with criterion 3 mapping a declared design invariant. */
+function invariantRecord(): string {
+  return record().replace("\"part c holds\"", "\"invariant:c-holds — part c holds\"")
+    .replace("  design: |", "  design: |\n    INVARIANT c-holds: the c behavior remains intact");
 }
 
 const goodSplit: RedesignSplit = { reason: "three separable parts", children: [
@@ -101,7 +109,8 @@ test("W1-T15406 criterion 1: a split answer lands the withdrawn parent and child
     assert.equal(c.priority, original.priority);
     assert.deepEqual(c.depends_on, ["W1-T50"]);
     assert.deepEqual(c.depends_on, original.depends_on);
-    assert.equal(c.design, original.design);
+    assert.equal(c.design, `${original.design!.trimEnd()}\n${LEGACY_DECLARATION}\n`, "the parent's design plus only the declaration the lint asks for");
+    assert.deepEqual(lintTask(c, { requireDesignInvariantDeclaration: true }).violations.filter((v) => v.check === "design-invariant-proof"), []);
     assert.ok(c.files!.every((f) => original.files!.includes(f)));
     assert.match(c.amendment!, /split of W1-T101/);
   }
@@ -110,10 +119,33 @@ test("W1-T15406 criterion 1: a split answer lands the withdrawn parent and child
   for (const input of w.landed) assert.equal(parseWhitelistedProof(input.proof)?.kind, "grep");
   assert.ok(!w.rows.some((r) => r.step === "redesign.judged" && r.outcome === "refused"));
 
+  // Review finding at eabf815: a design filed before W1-T11746 declares neither form, so every child failed the
+  // changed-task lint and the atomic landing refused the whole split. A design that already declares is carried as is,
+  // and a record with no design at all gains one holding only the declaration.
+  const declared = record().replace("    One design paragraph the children keep.", "    One design paragraph the children keep.\n    NO-INVARIANTS: parts a, b and c keep no prior behavior.");
+  const noDesign = record().replace(/  design: \|\n.*\n/, "");
+  assert.equal(parseTasksFromYaml(noDesign, OPS_SHARD)[0]!.design, undefined);
+  for (const [source, expected] of [[declared, parseTasksFromYaml(declared, OPS_SHARD)[0]!.design], [noDesign, `${LEGACY_DECLARATION}\n`]] as const) {
+    const draft = applyRedesignSplit(source, OPS_SHARD, goodSplit, "0123456789abcdef", ["W1-T15500", "W1-T15501"], "2026-11-30");
+    assert.ok(!("refused" in draft), JSON.stringify(draft));
+    for (const child of draft.children) {
+      const parsed = parseTasksFromYaml(child.text, child.rel)[0]!;
+      assert.equal(parsed.design, expected);
+      assert.deepEqual(lintTask(parsed, { requireDesignInvariantDeclaration: true }).violations.filter((v) => v.check === "design-invariant-proof"), []);
+    }
+  }
+  // The inventory lints a non-machine child as the changed-task pass does, so an undeclared child is refused before
+  // any id is reserved instead of at the atomic landing.
+  const undeclaredChild = fixture(t, answer({ verdict: "split", ...goodSplit }));
+  const sources = buildRedesignSources(undeclaredChild.deps, {});
+  const childText = record("W1-T15530");
+  assert.match(String(sources.landingRefusal("plan/tasks.d/W1-T15530-child.yaml", childText, "", undefined)), /design-invariant-proof/);
+  assert.equal(sources.landingRefusal("plan/tasks.d/W1-T15530-child.yaml", declared.replace(OPS_ID, "W1-T15530"), "", undefined), undefined);
+
   // REPRODUCTION REQUIRED — reviewer-unmet finding: the changed-task lint sees each child
   // as a new record. Copying a task-wide invariant declaration to both children while assigning
   // its one acceptance claim to only one child makes the other child's design-invalid by itself.
-  const invariantText = record().replace("  design: |", "  design: |\n    INVARIANT c-holds: the c behavior remains intact");
+  const invariantText = invariantRecord();
   const unsafe = applyRedesignSplit(invariantText, OPS_SHARD, goodSplit, "0123456789abcdef",
     ["W1-T15510", "W1-T15511"], "2026-11-30");
   assert.ok(!("refused" in unsafe), "the reproducer drafts the children the production lint would inspect");
@@ -150,7 +182,7 @@ test("W1-T15406 criterion 2: a split is refused when a claim is dropped or dupli
   assert.match(refuse({ ...goodSplit, children: [goodSplit.children[0]!, { ...goodSplit.children[1]!, criteria: [4] }] }) ?? "", /criterion 4, which the task does not have/);
   assert.match(refuse(goodSplit, false) ?? "", /only an ops record splits/);
   assert.equal(refuse(goodSplit), undefined);
-  const invariantText = record().replace("  design: |", "  design: |\n    INVARIANT c-holds: the c behavior remains intact");
+  const invariantText = invariantRecord();
   const invariantTask = parseTasksFromYaml(invariantText, OPS_SHARD)[0]!;
   assert.match(redesignSplitRefusal(invariantTask, goodSplit, true) ?? "", /design invariant c-holds cannot be split across children/);
   // Through the pass: no minter refuses and lands nothing; a public record is refused at judgement.
@@ -222,6 +254,27 @@ test("W1-T15406 criterion 3: invariant:split-keeps-every-claim — every partiti
         assert.deepEqual([1, 2, 3].map((n) => byIndex.get(n)), sourceItems, `${JSON.stringify(parts)} keeps every item's bytes at indent ${markerIndent}`);
       }
     }
+  }
+
+  // Review finding at eabf815: a merged GitHub edit can put an item's `-` on its own line with its map below it. The
+  // production mover keeps that layout, and the copy must start at the dash, not at the map, or the child's acceptance
+  // parses as a map and the split is refused.
+  const dashSource = record().replace(/^    - claim:/gm, "    -\n      claim:");
+  const dashItems = dashSource.slice(dashSource.indexOf("  acceptance:\n") + "  acceptance:\n".length, dashSource.indexOf("  design: |"))
+    .split(/(?=^ {4}-$)/m);
+  assert.equal(dashItems.length, 3);
+  assert.deepEqual(parseTasksFromYaml(dashSource, OPS_SHARD)[0]!.acceptance, parseTasksFromYaml(record(), OPS_SHARD)[0]!.acceptance);
+  for (const parts of partitions) {
+    const split: RedesignSplit = { reason: "r", children: parts.map((criteria) => ({ criteria, files: ["src/a.ts"], amendment: "x" })) };
+    const draft = applyRedesignSplit(dashSource, OPS_SHARD, split, "0123456789abcdef", parts.map((_, i) => `W1-T${970 + i}`), "2026-11-30");
+    assert.ok(!("refused" in draft), JSON.stringify(draft));
+    const byIndex = new Map<number, string>();
+    parts.forEach((criteria, i) => {
+      const c = draft.children[i]!.text;
+      const pieces = c.slice(c.indexOf("  acceptance:\n") + "  acceptance:\n".length, c.indexOf("  amendment: |")).split(/(?=^ {4}-$)/m);
+      [...criteria].sort().forEach((n, k) => byIndex.set(n, pieces[k]!));
+    });
+    assert.deepEqual([1, 2, 3].map((n) => byIndex.get(n)), dashItems, `${JSON.stringify(parts)} keeps each dash-on-its-own-line item's bytes`);
   }
 
   // Public task shards may be edited into valid flow-style YAML. Preserve each flow item's

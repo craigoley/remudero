@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, posix } from "node:path";
-import { isMap, isScalar, isSeq, parseDocument } from "yaml";
+import { isMap, isScalar, isSeq, parseDocument, stringify } from "yaml";
 
 import { backlogEvidence, backlogLandingGuard, judgeBacklog, ownProofsHoldOnMain, satisfiedByMainFromRows, type BacklogDisposition } from "./backlog-gardener.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
@@ -19,7 +19,7 @@ import { escapeGrepLiteral, planPrPreflightAtCommitAsync } from "./plan-pr-emitt
 import { PR_OPEN_SATISFIED_BY_MAIN_STEP } from "./pr-open.js";
 import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
 import { INSTRUMENT_SURFACE, commentOnlyGrepProofRefusal, isDialectPrefixed } from "./review.js";
-import { lintTask, promoteIntroducedPlanOnlyDiagnostics, sharedProofViolations, taskRulingPin } from "./task-linter.js";
+import { declaresDesignInvariant, designContractChanged, lintTask, promoteIntroducedPlanOnlyDiagnostics, sharedProofViolations, taskRulingPin } from "./task-linter.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 /**
@@ -563,6 +563,11 @@ function topLevelBlocks(lines: readonly string[]): Array<{ key: string; lines: s
   return blocks;
 }
 
+function splitDesignWithLine(design: string, line: string): string {
+  const kept = design.replace(/\s+$/, "");
+  return kept === "" ? `${line}\n` : `${kept}\n${line}\n`;
+}
+
 /** Child fields a split never copies: the parent's progress, pointers, ruling and retirement are its own. */
 const SPLIT_DROPPED = new Set(["#", "title", "status", "attempts", "pr", "retirement", "superseded_by", "risk_ruling",
   "hand_built", "expedite", "expedite_invalid", "amendment", "files", "acceptance", "dispatch_hold", "origin", "moved_from"]);
@@ -599,6 +604,11 @@ export function applyRedesignSplit(
   // flow sequences. Node ranges keep each item's original spelling; flow-item comments live in
   // the range's `after` portion and must travel with that item when the child list is rendered.
   const items: string[][] = [];
+  const sequenceToken = acceptancePair.value.srcToken;
+  const dashes = sequenceToken?.type === "block-seq"
+    ? sequenceToken.items.map((entry) => entry.start.find((token) => token.type === "seq-item-ind")?.offset)
+    : [];
+  let at = 0;
   for (const item of acceptancePair.value.items) {
     const range = item.range;
     if (range === null) return { refused: "the acceptance block is not one item per criterion" };
@@ -606,13 +616,25 @@ export function applyRedesignSplit(
       const suffix = item.comment === undefined ? "" : text.slice(range[1], range[2]);
       items.push([`    - ${text.slice(range[0], range[1])}${suffix}`]);
     } else {
-      const lineStart = text.lastIndexOf("\n", range[0] - 1) + 1;
+      // The item's own `-` indicator opens its bytes: a valid item may put its map on the next line, so the value's
+      // range alone would drop the dash and the child would parse that item as a map.
+      const lineStart = text.lastIndexOf("\n", (dashes[at] ?? range[0]) - 1) + 1;
       items.push([text.slice(lineStart, range[1]).replace(/\n$/, "")]);
     }
+    at++;
   }
   const criteria = task.acceptance ?? [];
   if (items.length !== criteria.length) return { refused: "the acceptance block is not one item per criterion" };
-  const kept = blocks.filter((b) => !SPLIT_DROPPED.has(b.key));
+  // W1-T15406: each child is a new record, so the changed-task lint asks its design for INVARIANT or NO-INVARIANTS.
+  // A design filed before W1-T11746 declares neither; each child gains the one line the rule asks for, and nothing else.
+  const declaration = declaresDesignInvariant(task) ? undefined
+    : `NO-INVARIANTS: ${task.id} was filed before declared invariants (W1-T11746) and declares none; this split only moves its criteria.`;
+  const childDesign = declaration === undefined ? task.design : splitDesignWithLine(task.design ?? "", declaration);
+  const designBlock = declaration === undefined ? undefined
+    : stringify({ design: childDesign }, { lineWidth: 0 }).replace(/\n$/, "").split("\n").map((line) => (line ? `  ${line}` : line));
+  const kept = blocks.filter((b) => !SPLIT_DROPPED.has(b.key))
+    .map((b) => (b.key === "design" && designBlock !== undefined ? { key: b.key, lines: designBlock } : b));
+  if (designBlock !== undefined && !kept.some((b) => b.key === "design")) kept.push({ key: "design", lines: designBlock });
   const dir = posix.dirname(rel);
   const children = split.children.map((child, at) => {
     const id = childIds[at]!;
@@ -761,11 +783,15 @@ export function buildRedesignSources(deps: GardenerDeps, overrides: Partial<Rede
       });
       if (sharedProofs.length > 0) return sharedProofs.join("; ");
       if (head.some((t) => t.author_class === "machine")) return machineShardFilingRefusal(text, rel, { pathExists: exists, pathExistsAtBase: exists, catalog });
-      const blocks = (t: Task | undefined) => new Map((t === undefined ? [] : lintTask(t, { moduleExists: exists }).violations)
+      // The changed-task pass's own rule (W1-T12832): a new or re-authored contract must declare its invariants.
+      const blocks = (t: Task | undefined, requireDesignInvariantDeclaration: boolean) => new Map((t === undefined ? []
+        : lintTask(t, { moduleExists: exists, requireDesignInvariantDeclaration }).violations)
         .filter((v) => v.severity === "block").map((v) => [v.check, v.message]));
       const reasons = head.flatMap((t) => {
-        const had = blocks(base.find((b) => b.id === t.id));
-        return [...blocks(t)].filter(([check]) => !had.has(check)).map(([check, message]) => `${t.id}: ${check}: ${message}`);
+        const prior = base.find((b) => b.id === t.id);
+        const require = designContractChanged(prior, t) || declaresDesignInvariant(t);
+        const had = blocks(prior, require);
+        return [...blocks(t, require)].filter(([check]) => !had.has(check)).map(([check, message]) => `${t.id}: ${check}: ${message}`);
       });
       return reasons.length > 0 ? reasons.join("; ") : undefined;
     },
