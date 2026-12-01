@@ -35,6 +35,7 @@ import { LEDGER_CARRIED_PREFIX_SUFFIX, LEDGER_FILENAME, LEDGER_RETAINED_STEPS_SU
 import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
 import { PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers, PR_TERMINAL_STEP, pruneCarriedRows } from "./ledger-carry.js";
+import { BLOCKER_CLEARED_STEP, blockerClearedRow, blockerEpisodes } from "./pr-blocker.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
 import { WORKER_SCOPE_ENV, readGardenerOrigin } from "./worker-containment.js";
 import {
@@ -2231,6 +2232,10 @@ function rotateLedgerLocked(
     archivedLineCount--;
   }
 
+  // W1-T15382: every blocker episode the rows entering carry can derive. Carry prunes a merged or closed PR's polls, and
+  // PASS 3 keeps one poll per head, so an episode the sweep has not yet summarized could vanish here; the note below
+  // writes a sweep.blocker_cleared row for each one the survivors no longer derive, on every pruning path at once.
+  const blockerEpisodesBefore = blockerEpisodes(candidates.map((p) => p.json ?? {}));
   const carried = dropSupersededReviews(pruneCarriedRows(candidates));
   const reviewMarkers = planOnlyReviewMarkers(candidates, carried);
   archivedLineCount += candidates.length - carried.length;
@@ -2392,6 +2397,13 @@ function rotateLedgerLocked(
     keptLines = keptCandidates.map((p) => p.raw);
   }
 
+  const blockerEpisodesAfter = blockerEpisodes(keptCandidates.map((p) => p.json ?? {}));
+  const blockerClearedNotes = [...blockerEpisodesBefore.cleared].filter(([key, episode]) =>
+    episode.endedBy !== "summary" && !blockerEpisodesAfter.cleared.has(key)).map(([, episode]) => {
+    const { step: _step, ...fields } = blockerClearedRow({ ...episode, endMs: episode.endMs! });
+    return fields;
+  });
+
   // The pointer sits AFTER the carried prefix: it is a new row, archived by the next rotation.
   const coreContent = keptLines.length > 0 ? keptLines.join("\n") + "\n" : "";
   let pointerContent = "";
@@ -2420,6 +2432,7 @@ function rotateLedgerLocked(
       ? rotationRow("ledger.recarried", { count: recarriedCount, archives: recarry.archives, unreadable_archives: recarry.torn }, nowIso)
       : "") +
     reviewMarkers.map((marker) => rotationRow(PLAN_ONLY_REVIEW_MARKER_STEP, marker, nowIso)).join("") +
+    blockerClearedNotes.map((fields) => rotationRow(BLOCKER_CLEARED_STEP, fields, nowIso)).join("") +
     (retention.unreadable ? rotationRow("ledger.retained_steps_unreadable", { path: ledgerRetainedStepsPath(path) }, nowIso) : "") +
     (rateBytesPerHour > 0
       ? rotationRow("ledger.rotation_headroom", { rate_bytes_per_hour: rateBytesPerHour, ceiling_bytes: ceilingBytes }, nowIso)

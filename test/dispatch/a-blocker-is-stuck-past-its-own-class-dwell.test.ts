@@ -56,14 +56,24 @@ function mergedHistory(blocker: blockers.PrBlocker, durationsMs: readonly number
     return rows;
   });
 }
-/** The rows a real rotation leaves in the live ledger after `rows` are padded past a small ceiling. */
-function rotated(rows: readonly Row[]): Row[] {
+/** The rows a real rotation leaves in the live ledger after `rows` are padded past a small ceiling. With `onAppend`, the
+ *  rotation fires on the append of the LAST row instead, as production's appendLedger rotates on the write that crosses
+ *  the ceiling (a sweep's pr.terminal receipt, say). */
+function rotated(rows: readonly Row[], onAppend = false): Row[] {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1t15382-rotation-`));
   try {
     const ledgerPath = join(dir, "ledger.ndjson");
-    for (const row of rows) appendLedger(ledgerPath, row as LedgerLine, { ceilingBytes: Number.MAX_SAFE_INTEGER });
+    const head = onAppend ? rows.slice(0, -1) : rows;
+    for (const row of head) appendLedger(ledgerPath, row as LedgerLine, { ceilingBytes: Number.MAX_SAFE_INTEGER });
     for (let n = 0; n < 1500; n++) {
       writeFileSync(ledgerPath, JSON.stringify({ step: "ci.polling", run_id: `noise-${n}`, task_id: "W1-NOISE", detail: "x".repeat(64) }) + "\n", { flag: "a" });
+    }
+    if (onAppend) {
+      appendLedger(ledgerPath, rows.at(-1) as LedgerLine, { ceilingBytes: 100_000 });
+      const live = readLedgerLines(ledgerPath) as Row[];
+      assert.ok(live.some(r => r.step === "ledger.rotation_headroom" || r.step === "ledger.recarried" || r.step === blockers.BLOCKER_CLEARED_STEP)
+        || live.length < head.length + 1500, "setup sanity: the terminal append rotated the ledger");
+      return live;
     }
     // A ceiling the retained rows fit under, so the byte shed (oldest-first) does not stand in for retention.
     assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 100_000 }).rotated, true, "setup sanity: the ledger rotated");
@@ -134,10 +144,18 @@ test("W1-T15382 criterion 1: each blocker class's deadline is the p95 of its own
   const after = blockers.blockerDwellFromLedger(survivors);
   assert.equal(blockers.blockerDeadlineMs(after, "awaiting-ci"), 5 * MIN, "awaiting-ci keeps its own 5-minute p95 through rotation");
   assert.equal(blockers.blockerDeadlineMs(after, "conflict"), 19 * HOUR, "conflict keeps its own 19-hour p95 through rotation");
-  const unsummarized = blockers.blockerDwellFromLedger(rotated(
-    [...mergedHistory("awaiting-ci", fiveMinutes, 400, false), ...mergedHistory("conflict", range(20, HOUR), 500, false)]));
-  assert.notEqual(blockers.blockerDeadlineMs(unsummarized, "awaiting-ci"), 5 * MIN,
-    "FALSIFIER: without the cleared rows the same rotation loses the class's measured dwell");
+  // The sweep has not summarized anything yet: its pr.terminal append crosses the ceiling and rotation runs on that write.
+  // Carry prunes the merged PRs' polls in that same rotation, so the rotation itself writes the cleared rows first.
+  const unsummarized = [...mergedHistory("awaiting-ci", fiveMinutes, 400, false), ...mergedHistory("conflict", range(20, HOUR), 500, false)];
+  const terminalLast = [...unsummarized.filter(r => r.step !== "pr.terminal"), ...unsummarized.filter(r => r.step === "pr.terminal")];
+  const onTerminal = rotated(terminalLast, true);
+  assert.ok(onTerminal.filter(r => r.step === "sweep.disposed").length < unsummarized.filter(r => r.step === "sweep.disposed").length,
+    "setup sanity: carry pruned the merged PRs' polls in the rotation the terminal append started");
+  const unsummarizedDwell = blockers.blockerDwellFromLedger(onTerminal);
+  assert.equal(blockers.blockerDeadlineMs(unsummarizedDwell, "awaiting-ci"), 5 * MIN,
+    "a rotation started by the terminal append keeps awaiting-ci's own 5-minute p95, though the sweep summarized nothing");
+  const slo = blockers.decideSloRung(sloInput("awaiting-ci", 10 * MIN, blockers.blockerDeadlineMs(unsummarizedDwell, "awaiting-ci")));
+  assert.equal(slo.rung, "refresh", "a ten-minute awaiting-ci hold is past its class's measured dwell and takes its rung");
 });
 
 test("W1-T15382 criterion 2: a cold class falls back to the pooled p95, never a literal", () => {
@@ -179,10 +197,19 @@ test("W1-T15382 criterion 2: a cold class falls back to the pooled p95, never a 
   const prunedDwell = blockers.blockerDwellFromLedger(prunedRows);
   assert.equal(blockers.blockerDeadlineMs(prunedDwell, "conflict"), 200 * MIN, "a cold class still reads the pooled p95 after carry");
   assert.equal(blockers.blockerDeadlineMs(prunedDwell, "awaiting-ci"), 19 * MIN);
-  const prunedBare = blockers.blockerDwellFromLedger(carried([
-    ...mergedHistory("awaiting-ci", range(20, MIN), 600, false), ...mergedHistory("conflict", [100 * MIN, 200 * MIN, 300 * MIN], 700, false)]));
-  assert.equal(blockers.blockerDeadlineMs(prunedBare, "conflict"), undefined,
-    "FALSIFIER: without the cleared rows carry leaves nothing measured");
+  const bare = [...mergedHistory("awaiting-ci", range(20, MIN), 600, false), ...mergedHistory("conflict", [100 * MIN, 200 * MIN, 300 * MIN], 700, false)];
+  assert.equal(blockers.blockerDeadlineMs(blockers.blockerDwellFromLedger(carried(bare)), "conflict"), undefined,
+    "positive control: carry alone, with nothing summarized, leaves no episode to measure");
+  // Merge receipts appended before any sweep summarized them: the rotation they start writes the cleared rows itself.
+  const receiptsLast = [...bare.filter(r => r.step !== "pr.terminal"), ...bare.filter(r => r.step === "pr.terminal")];
+  const rotatedBare = blockers.blockerDwellFromLedger(rotated(receiptsLast, true));
+  // Each PR's last episode (one minute of awaiting-arm, ended by its merge) is measured too: 24 one-minute episodes, then
+  // 2..20 minutes, then 100, 200 and 300; the 44th of 46 is 100 minutes.
+  assert.equal(blockers.blockerDwellFromLedger(rotated(receiptsLast, true)).get("awaiting-arm")?.length, 23,
+    "every merged PR's open episode, ended by its merge receipt, survives the rotation");
+  assert.equal(blockers.blockerDeadlineMs(rotatedBare, "conflict"), 100 * MIN, "a cold class still reads the pooled p95 after the rotation");
+  const coldRung = blockers.decideSloRung(sloInput("conflict", 10 * MIN, blockers.blockerDeadlineMs(rotatedBare, "conflict")));
+  assert.equal(coldRung.deadlineMs, 100 * MIN, "the ten-minute conflict is judged against a measured deadline, not unmeasured");
 });
 
 test("W1-T15382 criterion 3: adaptive WIP and the sweep rung read one dwell deadline", () => {
