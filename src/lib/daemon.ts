@@ -5,7 +5,7 @@ import { GH_CHECK_IDENTITY_UNREADABLE } from "./poll-read-retry.js";
 import { computeFlowAllocation, createFlowAllocationReader, readFlowAllocationMode, type FlowAllocationReading } from "./flow-allocation.js";
 import type { DaemonHandoff, HandoffAttempt } from "./daemon-handoff.js";
 import { dirname, join } from "node:path";
-import { defaultInstance, defaultMemoryLedgerLocation, withMemoryAdmissionLock } from "./host-memory-ledger.js";
+import { defaultInstance, defaultMemoryLedgerLocation } from "./host-memory-ledger.js";
 import type { LedgerRecord } from "./retro.js";
 import type { ReleaseEvidence } from "./operator-release.js";
 /** Scheduler core (W1-T12a): headless loop; launchd lives in lib/launchd.ts (W1-T12b).
@@ -137,6 +137,7 @@ import {
   countPendingSweepFlowWorkers,
   type SweepFlowWorkerClaim,
   publishPendingSweepFlowWorker,
+  withSweepFlowAdmissionLock,
   sweepFlowPeerOverage,
   sweepFlowOccupancy,
   drainInboxDraftBatches,
@@ -5815,7 +5816,7 @@ export async function runDaemon(
     }
     return { allocation, snapshots, reading, occupancy };
   };
-  const enforceBuildShare = (room: number, buildsInFlight: number, observed?: ReturnType<typeof observeFlow>) => {
+  const enforceBuildShare = (room: number, buildsInFlight: number, observed?: ReturnType<typeof observeFlow>, ownClaim = 0) => {
     if (room <= 0 || flowAllocationMode !== "enforce" || flowInstance === undefined || !readFlowAllocation) return { budget: room };
     const { allocation, snapshots, occupancy, reading } = observed ?? observeFlow(readFlowAllocation);
     const local = snapshots.find(row => row.snapshot.instance === flowInstance);
@@ -5840,7 +5841,7 @@ export async function runDaemon(
     };
     const stages = local?.snapshot.stages;
     return laneDispatchDecision({ laneCount: room, flowAllocation: {
-      mode: allocation.mode, instance, buildsInFlight: Math.max(buildsInFlight, running?.build ?? 0),
+      mode: allocation.mode, instance, buildsInFlight: Math.max(buildsInFlight, (running?.build ?? 0) - ownClaim),
       reviewBacklog: stages ? stages.fleet.awaiting_review + stages.operator.awaiting_review : 0,
     } });
   };
@@ -5848,15 +5849,18 @@ export async function runDaemon(
     if (!flowLocation || !readFlowAllocation || flowInstance === undefined) {
       return enforceBuildShare(1, buildsInFlight).budget === 0 ? { reason: "flow allocation" } : {};
     }
-    const observed = observeFlow(readFlowAllocation);
-    if (observed.allocation.instances.length === 0) return {};
+    // The selection read may publish a fresh plan. Under the lock, a no-plan admission still publishes its pending slot.
+    observeFlow(readFlowAllocation);
     try {
-      return withMemoryAdmissionLock(() => {
+      return withSweepFlowAdmissionLock(() => {
         const current = observeFlow(readFlowAllocation, true);
-        if (current.allocation.instances.length === 0 || enforceBuildShare(1, buildsInFlight, current).budget === 0) {
-          return { reason: "flow allocation" };
-        }
-        const slot = publishPendingSweepFlowWorker(flowLocation, flowInstance, "build");
+        if (enforceBuildShare(1, buildsInFlight, current).budget === 0) return { reason: "flow allocation" };
+        const slot = publishPendingSweepFlowWorker(flowLocation, flowInstance, "build", reservationPublished => {
+          const latest = observeFlow(readFlowAllocation, true);
+          if (latest.allocation.instances.length === 0) return undefined;
+          return reservationPublished === false || enforceBuildShare(1, 0, latest, 1).budget === 0
+            ? "flow allocation build share exhausted — build remains queued" : undefined;
+        });
         return slot === undefined ? { reason: "flow allocation" } : { slot };
       }, flowLocation);
     } catch (error) {

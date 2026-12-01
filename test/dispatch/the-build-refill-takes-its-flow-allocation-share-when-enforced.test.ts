@@ -10,6 +10,9 @@ import { test } from "node:test";
 import * as drain from "#src/lib/drain.js";
 import { runDaemon } from "#src/lib/daemon.js";
 import { computeFlowAllocation, type ObservedFlowSnapshot } from "#src/lib/flow-allocation.js";
+import { openMemoryReservation } from "#src/lib/host-memory-ledger.js";
+import { spawnRunChild } from "#src/lib/run-child.js";
+import { runInChildWhenOn } from "#src/run-task.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
 import { claimFixAdmissionForPr, countPendingSweepFlowWorkers, DEFAULT_SWEEP_POLICY, readPendingSweepFlowClaims, readSweepFlowPlan } from "#src/lib/sweep.js";
@@ -107,7 +110,7 @@ test("W1-T15011 criterion 2: shadow and stale allocations preserve the legacy bu
 test("W1-T15011 criterion 1: the daemon rechecks the live build share when concurrent refills start", async t => {
   const policy = join(ownedFixtureDir(t, "daemon-build-share").dir, "policy.yaml");
   const initial = ["A", "B", "C"];
-  const all = fixturePlan([...initial, "D", "E", "F"]);
+  const all = fixturePlan([...initial, "D", "E", "F", "G"]);
   // Make build, review and fix all demand a lane, with review dominating the remaining host budget.
   const one = { ...observed, snapshot: { ...observed.snapshot, completions: {
     ...observed.snapshot.completions, build: 100,
@@ -117,7 +120,7 @@ test("W1-T15011 criterion 1: the daemon rechecks the live build share when concu
     { mode: "enforce", reading: one, expected: 1 },
     { mode: "enforce", reading: zero, expected: 0 },
     { mode: "shadow", reading: one, expected: 3 },
-    { mode: "enforce", reading: one, expected: 1, shared: true },
+    { mode: "enforce", reading: one, expected: 3, shared: true },
     { mode: "enforce", reading: one, expected: 0, shared: true, newPeer: true },
     { mode: "enforce", reading: one, expected: 0, shared: true, rollover: "review" },
     { mode: "enforce", reading: one, expected: 0, shared: true, rollover: "fix" },
@@ -138,6 +141,53 @@ test("W1-T15011 criterion 1: the daemon rechecks the live build share when concu
     let snapshots: ObservedFlowSnapshot[] = [];
     const location = "shared" in scenario ? { dir: ownedFixtureDir(t, "build-shared-flow").dir, scope: "local" as const }
       : undefined;
+    let rolloverSnapshots: ObservedFlowSnapshot[] | undefined;
+    if (rollover && location !== undefined) {
+      const hostWorkerBudget = DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget;
+      const incumbent: ObservedFlowSnapshot = {
+        ...zero, snapshot: { ...zero.snapshot, instance: "incumbent", stages: {
+          ...zero.snapshot.stages, fleet: { ...zero.snapshot.stages.fleet, failing: pendingFix ? 6 : 0 },
+        } },
+        inFlight: { review: pendingFix ? 6 : registered ? 8 : 7, build: 0, fix: pendingFix ? 1 : 0 },
+      };
+      const idlePeer: ObservedFlowSnapshot = {
+        ...one, snapshot: { ...one.snapshot, runnableTasks: 0, stages: {
+          fleet: { checks_running: 0, awaiting_review: 0, failing: 0, ready: 0 },
+          operator: { checks_running: 0, awaiting_review: 0, failing: 0, ready: 0 },
+        } },
+      };
+      const publish = (at: number) => [incumbent, idlePeer].map(row => ({
+        ...row, snapshot: { ...row.snapshot, publishedAt: new Date(at).toISOString() },
+      }));
+      const first = now - 3 * minute;
+      const next = first + minute;
+      readSweepFlowPlan({ location, now: first, snapshots: publish(first), hostWorkerBudget, wipLimit: base.wipLimit });
+      const old = readSweepFlowPlan({ location, now: next, snapshots: publish(next), hostWorkerBudget, wipLimit: base.wipLimit });
+      assert.equal(old?.expiresAt, now);
+      const oldShares = old?.instances.find(row => row.instance === "incumbent")?.shares;
+      assert.ok(oldShares);
+      assert.equal(oldShares.review + oldShares.fix, 8);
+      if (pendingFix) {
+        assert.equal(oldShares.fix, 2);
+        const grant = claimFixAdmissionForPr(join(location.dir, "fix-admission"), {
+          prNumber: 1, prUrl: "https://github.com/o/r/pull/1", headSha: "head-1", lastActivityAt: new Date(next).toISOString(),
+          reviewState: "failure", checksState: "red", priorStrikes: 0, unmetCriteria: [], autoMergeArmed: false,
+        }, () => ({ admitted: true }), undefined, undefined, { limit: oldShares.fix, location, instance: "incumbent" });
+        assert.ok(grant.admitted);
+        releasePending = grant.release;
+        assert.deepEqual(countPendingSweepFlowWorkers(readPendingSweepFlowClaims(location)).get("incumbent"), { build: 0, review: 0, fix: 1 });
+      } else if (!registered) {
+        const id = randomUUID();
+        const dir = join(location.dir, ".sweep-flow-reviews");
+        mkdirSync(dir);
+        const pendingClaim = join(dir, `${id}.lock`);
+        writeFileSync(pendingClaim, JSON.stringify({
+          instance: "incumbent", run_id: id, pid: process.pid, host: hostname(), startedAt: new Date().toISOString(),
+        }));
+        releasePending = () => unlinkSync(pendingClaim);
+      }
+      rolloverSnapshots = [incumbent, { ...idlePeer, snapshot: { ...idlePeer.snapshot, runnableTasks: 1 } }];
+    }
     const run = runDaemon(all, {
       ...hostIndependentDaemonDeps(),
       now: () => new Date(flowNow),
@@ -169,51 +219,8 @@ test("W1-T15011 criterion 1: the daemon rechecks the live build share when concu
     try {
       await setImmediate();
       assert.deepEqual(started, initial);
-      if (rollover && location !== undefined) {
-        const hostWorkerBudget = DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget;
-        const incumbent: ObservedFlowSnapshot = {
-          ...zero, snapshot: { ...zero.snapshot, instance: "incumbent", stages: {
-            ...zero.snapshot.stages, fleet: { ...zero.snapshot.stages.fleet, failing: pendingFix ? 6 : 0 },
-          } },
-          inFlight: { review: pendingFix ? 6 : registered ? 8 : 7, build: 0, fix: pendingFix ? 1 : 0 },
-        };
-        const idlePeer: ObservedFlowSnapshot = {
-          ...one, snapshot: { ...one.snapshot, runnableTasks: 0, stages: {
-            fleet: { checks_running: 0, awaiting_review: 0, failing: 0, ready: 0 },
-            operator: { checks_running: 0, awaiting_review: 0, failing: 0, ready: 0 },
-          } },
-        };
-        const publish = (at: number) => [incumbent, idlePeer].map(row => ({
-          ...row, snapshot: { ...row.snapshot, publishedAt: new Date(at).toISOString() },
-        }));
-        const first = now - 3 * minute;
-        const next = first + minute;
-        readSweepFlowPlan({ location, now: first, snapshots: publish(first), hostWorkerBudget, wipLimit: base.wipLimit });
-        const old = readSweepFlowPlan({ location, now: next, snapshots: publish(next), hostWorkerBudget, wipLimit: base.wipLimit });
-        assert.equal(old?.expiresAt, now);
-        const oldShares = old?.instances.find(row => row.instance === "incumbent")?.shares;
-        assert.ok(oldShares);
-        assert.equal(oldShares.review + oldShares.fix, 8);
-        if (pendingFix) {
-          assert.equal(oldShares.fix, 2);
-          const grant = claimFixAdmissionForPr(join(location.dir, "fix-admission"), {
-            prNumber: 1, prUrl: "https://github.com/o/r/pull/1", headSha: "head-1", lastActivityAt: new Date(next).toISOString(),
-            reviewState: "failure", checksState: "red", priorStrikes: 0, unmetCriteria: [], autoMergeArmed: false,
-          }, () => ({ admitted: true }), undefined, undefined, { limit: oldShares.fix, location, instance: "incumbent" });
-          assert.ok(grant.admitted);
-          releasePending = grant.release;
-          assert.deepEqual(countPendingSweepFlowWorkers(readPendingSweepFlowClaims(location)).get("incumbent"), { build: 0, review: 0, fix: 1 });
-        } else if (!registered) {
-          const id = randomUUID();
-          const dir = join(location.dir, ".sweep-flow-reviews");
-          mkdirSync(dir);
-          const pendingClaim = join(dir, `${id}.lock`);
-          writeFileSync(pendingClaim, JSON.stringify({
-            instance: "incumbent", run_id: id, pid: process.pid, host: hostname(), startedAt: new Date().toISOString(),
-          }));
-          releasePending = () => unlinkSync(pendingClaim);
-        }
-        snapshots = [incumbent, { ...idlePeer, snapshot: { ...idlePeer.snapshot, runnableTasks: 1 } }];
+      if (rolloverSnapshots !== undefined) {
+        snapshots = rolloverSnapshots;
       } else if (location !== undefined) {
         const hostWorkerBudget = DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget;
         const first = now - minute;
@@ -225,29 +232,32 @@ test("W1-T15011 criterion 1: the daemon rechecks the live build share when concu
         readSweepFlowPlan({ location, now: first, hostWorkerBudget, wipLimit: base.wipLimit,
           snapshots: [{ ...incumbent, snapshot: { ...incumbent.snapshot, publishedAt: new Date(first).toISOString() } }] });
         const pinned = readSweepFlowPlan({ location, now, snapshots: [incumbent], hostWorkerBudget, wipLimit: base.wipLimit });
-        assert.equal(pinned?.instances[0]?.shares.build, scenario.expected);
+        const runningCore = pinned?.instances.find(row => row.instance === "core");
+        assert.equal(runningCore?.shares.build, initial.length, "the first plan preserves builds admitted before it exists");
         const changed = { ...one, snapshot: { ...one.snapshot, runnableTasks: 20_000 } };
         if (newPeer) {
-          assert.equal(pinned?.instances[0]?.shares.review, hostWorkerBudget);
+          assert.equal(pinned?.instances[0]?.shares.review, hostWorkerBudget - initial.length);
           snapshots = [{ ...incumbent, inFlight: { review: hostWorkerBudget, build: 0, fix: 0 } }, changed];
         } else {
           // A later publication would reassign most slots to builds if the daemon recomputed the shares.
           snapshots = [changed];
           const independent = computeFlowAllocation({ snapshots, now, hostWorkerBudget, wipLimit: base.wipLimit });
-          assert.ok(independent.instances[0]!.shares.build > 1);
+          assert.ok(independent.instances[0]!.shares.build > scenario.expected);
         }
       } else snapshots = [scenario.reading];
       initial.forEach(finish);
       await setImmediate();
       assert.equal(started.length - initial.length, scenario.expected);
-      if (scenario.mode === "enforce") {
+      if (scenario.mode === "enforce" && scenario.expected < base.laneCount) {
         assert.ok(holds.some(row => row?.reason === "flow allocation" &&
-          row.build_share === scenario.expected && row.builds_in_flight === scenario.expected && row.review_backlog === (rollover ? 0 : 20)));
+          row.build_share === scenario.expected && row.builds_in_flight === scenario.expected && row.review_backlog === (rollover ? 0 : 20)),
+          JSON.stringify({ scenario, holds }));
       }
       if (scenario.expected === 0) {
         // Moving to a new dispatch tick must not immediately bypass the refill hold.
-        assert.ok(tickHolds.some(row => row?.build_share === 0 && row.open_pull_requests === scenario.reading.snapshot.open.total &&
-          row.in_flight_target === 24));
+        const plannedOpen = "newPeer" in scenario ? 0 : scenario.reading.snapshot.open.total;
+        assert.ok(tickHolds.some(row => row?.build_share === 0 && row.open_pull_requests === plannedOpen &&
+          row.in_flight_target === 24), JSON.stringify({ scenario, tickHolds }));
       }
       if (rollover && location !== undefined) {
         const current = readSweepFlowPlan({ location, now: now + 1, snapshots: [], readOnly: true,
@@ -388,5 +398,87 @@ test("console builds wait for a flow slot without consuming the request", async 
     if (surface === "late occupancy" || surface === "busy lock") assert.equal(refusedAtStart, true, surface);
     assert.deepEqual(started, [taskId]);
     assert.equal(pending, false, "only the accepted start consumes the request");
+  }
+});
+
+test("builds waiting for a child or falling back in-process honor the first published flow plan", async t => {
+  for (const surface of ["hosted", "in-process", "hosted with room", "hosted without a plan"] as const) {
+    const { dir } = ownedFixtureDir(t, "build-flow-launch");
+    const location = { dir, scope: "local" as const };
+    const policyPath = join(dir, "policy.yaml");
+    writeFileSync(policyPath, "sweep: { flowAllocation: { mode: { value: enforce, origin: proposal } } }\n");
+    const stateRoot = join(dir, "state");
+    const sha = "a".repeat(40);
+    const sourceHash = "b".repeat(64);
+    const engine = join(stateRoot, "engines", sourceHash);
+    mkdirSync(engine, { recursive: true });
+    writeFileSync(join(engine, "engine.json"), JSON.stringify({ sha, sourceHash, builtAt: 1 }));
+    const holds: string[] = [];
+    let starts = 0;
+    let released = 0;
+    let snaps: ObservedFlowSnapshot[] = [];
+    const hostWorkerBudget = DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget;
+    const withheld = surface === "hosted" || surface === "in-process";
+    const occupiedByInstance = new Map(withheld ? [["peer", { build: 0, fix: 0, review: hostWorkerBudget }]] : []);
+    const reading = () => ({ snapshots: snaps, occupiedByInstance, unreadable_snapshots: 0 });
+    const publish = () => {
+      const snapshot: ObservedFlowSnapshot = { ...observed,
+        snapshot: { ...observed.snapshot, runnableTasks: 100 } };
+      const seed = now - minute;
+      readSweepFlowPlan({ location, now: seed, hostWorkerBudget, wipLimit: base.wipLimit,
+        snapshots: [{ ...snapshot, snapshot: { ...snapshot.snapshot, publishedAt: new Date(seed).toISOString() } }] });
+      snaps = [snapshot];
+      const plan = readSweepFlowPlan({ location, now, hostWorkerBudget, wipLimit: base.wipLimit, snapshots: snaps,
+        readOccupancy: reading });
+      const builds = plan?.instances.find(row => row.instance === "core")?.shares.build;
+      if (withheld) assert.equal(builds, 0);
+      else assert.ok(builds !== undefined && builds > 0);
+    };
+
+    await runDaemon(fixturePlan(["A"]), {
+      ...hostIndependentDaemonDeps(),
+      now: () => new Date(now),
+      refreshMerged: () => () => false,
+      readFlowAllocation: reading,
+      flowAllocationInstance: "core", flowAllocationLocation: location, flowAllocationPolicyPath: policyPath,
+      openPrCount: () => base.openPrCount,
+      sleep: async () => { await setImmediate(); },
+      runOne: async id => {
+        assert.deepEqual(readPendingSweepFlowClaims(location).map(claim => claim.lane), ["build"]);
+        if (surface === "in-process") publish();
+        const run = runInChildWhenOn({
+          taskId: id, config: { root: dir } as never, repoDir: dir, allowStale: true,
+          options: { selectedRegistryIntent: undefined }, planSync: async () => ({ plan: { tasks: [] } }) as never,
+          log: (step, fields) => {
+            if (step === "run_child.spawn_withheld") holds.push(String(fields?.hold));
+          },
+        }, {
+          readMode: () => surface === "in-process" ? "off" : "on",
+          spawn: (input, ports) => spawnRunChild(input, { ...ports,
+            mainSha: async () => sha, engine: { isCurrent: () => true, git: async () => "" },
+            launch: () => ({ argv: [], kind: "bundle", reason: "fixture-entry", cwd: engine, engineRoot: engine }),
+            workerAdmissionHold: () => undefined,
+            reserve: async () => {
+              await setImmediate();
+              if (surface !== "hosted without a plan") publish();
+              const memory = openMemoryReservation({ workerClass: "implement" }, {
+                location: () => location, instance: () => ({ name: "core", hostUnique: true }),
+              });
+              return { ...memory, workerClass: "implement", estimateMib: 1, estimateSource: { kind: "default-unmeasured" },
+                releaseOccupancy() { released++; memory.releaseOccupancy(); } };
+            },
+            spawn: () => { starts++; throw new Error("fixture does not create a child process"); },
+          }),
+        });
+        if (withheld) await assert.rejects(run, surface === "hosted" ? /run child was abandoned/ : /build remains queued/);
+        else assert.equal(await run, undefined);
+        return { taskId: id, runId: id, verdict: "no_pr", merged: false, costUsd: 0 };
+      },
+    }, { ...base, max: 1 });
+
+    assert.equal(starts, withheld ? 0 : 1);
+    assert.equal(released, surface === "in-process" ? 0 : 1);
+    if (surface === "hosted") assert.deepEqual(holds, ["flow allocation build share exhausted — build remains queued"]);
+    assert.deepEqual(readPendingSweepFlowClaims(location), []);
   }
 });

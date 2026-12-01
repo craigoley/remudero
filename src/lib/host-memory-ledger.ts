@@ -544,10 +544,18 @@ function mergeAndPersist(ctx: Context, entry: MemoryReservationEntry, deps: Host
   } : entry);
 }
 
-const flowWorkerClaim = new AsyncLocalStorage<{ id: string; instance: string; dir: string; workerClass: WorkerClass }>();
+const flowWorkerClaim = new AsyncLocalStorage<{
+  id: string; instance: string; dir: string; workerClass: WorkerClass;
+  beforeLaunch?: (reservationPublished?: boolean) => string | undefined;
+}>();
 
 export function withFlowWorkerClaim<T>(claim: NonNullable<ReturnType<typeof flowWorkerClaim.getStore>>, operation: () => T): T {
   return flowWorkerClaim.run(claim, operation);
+}
+
+export function flowWorkerLaunchHold(workerClass: WorkerClass, reservationPublished?: boolean): string | undefined {
+  const claim = flowWorkerClaim.getStore();
+  return claim?.workerClass === workerClass ? claim.beforeLaunch?.(reservationPublished) : undefined;
 }
 
 const NOOP_HANDLE: MemoryReservationHandle = { id: undefined, published: false, bindRoot: () => undefined, releaseOccupancy: () => undefined };

@@ -62,7 +62,7 @@ function fixture(t: TestContext) {
     opts: { dryRun?: boolean; timeAfterPlan?: number; headroomMib?: number; postReview?: SweepDeps["postReview"];
       selectAdaptiveReviewWidth?: SweepDeps["selectAdaptiveReviewWidth"]; readClock?: () => number;
       readLiveHeadSha?: SweepDeps["readLiveHeadSha"]; rereadPrAtAct?: SweepDeps["rereadPrAtAct"];
-      onFixCapacity?: () => void } = {}) {
+      onFixCapacity?: () => void; dispatchFix?: SweepDeps["dispatchFix"]; hostedFix?: boolean } = {}) {
     const root = join(dir, String(++pass));
     const rows: Array<Record<string, unknown>> = [];
     const started: number[] = [];
@@ -74,6 +74,7 @@ function fixture(t: TestContext) {
       ledgerPath: join(root, "state", "ledger.ndjson"), runId: "FLOW-SWEEP", now: opts.readClock ?? (() => clock),
       readLiveHeadSha: opts.readLiveHeadSha, rereadPrAtAct: opts.rereadPrAtAct,
       dryRun: opts.dryRun, flowAllocationPolicyPath: policyPath,
+      ...(opts.hostedFix ? { detachFixWait: true, fixAdmissionLockDir: join(root, "fix-admission") } : {}),
       flowSnapshot: { location: () => ({ dir, scope: "local" }), instance: () => ({ name, hostUnique: true }), write: () => {} },
       reviewDemand: { location: () => ({ dir, scope: "local" }), instance: () => ({ name, hostUnique: true }) },
       readLedger: () => [],
@@ -87,7 +88,7 @@ function fixture(t: TestContext) {
           opts.onFixCapacity?.();
         }
       },
-      arm: () => {}, close: () => {}, escalate: () => {}, dispatchFix: () => {},
+      arm: () => {}, close: () => {}, escalate: () => {}, dispatchFix: opts.dispatchFix ?? (() => {}),
       postReview: opts.postReview ?? (head => { started.push(head.prNumber); }),
       readActiveWorkerCount: () => 1,
       readFixPressure: () => ({ ...pressure(), availableMib: opts.headroomMib ?? pressure().availableMib }),
@@ -737,6 +738,7 @@ test("a full sweep holds a review when its GitHub owner recheck crosses plan exp
 
 const hostedLaunchCases = {
   "zero-slot plan": /review share 0 exhausted/,
+  "zero-slot fix plan": /fix share 0 exhausted/,
   "unreadable occupancy": /occupancy unreadable/,
   "unpublished reservation": /reservation unpublished/,
   "failed flow read": /admission failed closed/,
@@ -745,7 +747,9 @@ const hostedLaunchCases = {
 } as const;
 
 for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
-  test(`a hosted review waiting for memory rechecks flow at launch with ${scenario}`, { timeout: 15_000 }, async t => {
+  const lane = scenario === "zero-slot fix plan" ? "fix" : "review";
+  const noSlot = scenario === "zero-slot plan" || lane === "fix";
+  test(`a hosted ${lane} waiting for memory rechecks flow at launch with ${scenario}`, { timeout: 15_000 }, async t => {
     const { dir, mode, publish, sweep, dispositions } = fixture(t);
     mode("enforce");
     const stateRoot = join(dir, "state");
@@ -755,7 +759,7 @@ for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
     const entry = join(engineDir, "entry.mjs");
     mkdirSync(engineDir, { recursive: true });
     writeFileSync(join(engineDir, "engine.json"), JSON.stringify({ sha, sourceHash, builtAt: 1 }));
-    writeFileSync(entry, "console.log('detached-work-v1:review');");
+    writeFileSync(entry, `console.log('detached-work-v1:${lane === "fix" ? "fix-dispatch" : "review"}');`);
     const rows: Array<Record<string, unknown>> = [];
     const log = (step: string, fields?: Record<string, unknown>) => { rows.push({ step, ...fields }); };
     let spawned = 0;
@@ -772,7 +776,8 @@ for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
     sweepModule.installDetachedWorkHost(createDetachedWorkHost({
       root: dir, stateRoot, repoDir: dir, repo: "r", log, readMode: () => "on",
       readLedger: () => [{ step: "daemon.freshness_drain.completed", duration_ms: 9_000,
-        in_flight_reviews: 1, waited_on: [{ what: "review", kind: "review", settled_after_ms: 4_000 }] }],
+        in_flight_reviews: 1, waited_on: [{ what: lane === "fix" ? "detached" : "review",
+          kind: lane === "fix" ? "fix-dispatch" : "review", settled_after_ms: 6_000 }] }],
       spawn: input => spawnRunChild(input, {
         mainSha: async () => sha, engine: { isCurrent: () => true, git: async () => "" },
         launch: () => ({ argv: [entry], kind: "bundle", reason: "fixture-entry", cwd: engineDir, engineRoot: engineDir }),
@@ -781,12 +786,12 @@ for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
           waits++;
           reachedMemory();
           await admitted;
-          const hold = openMemoryReservation({ workerClass: "review" }, {
+          const hold = openMemoryReservation({ workerClass: lane }, {
             location: () => ({ dir, scope: "local" }), instance: () => ({ name: "core", hostUnique: true }),
           });
           failClock = scenario === "failed flow read";
           return { ...hold, published: scenario !== "unpublished reservation" && hold.published,
-            workerClass: "review", estimateMib: 1, estimateSource: { kind: "default-unmeasured" },
+            workerClass: lane, estimateMib: 1, estimateSource: { kind: "default-unmeasured" },
             releaseOccupancy() { releases++; hold.releaseOccupancy(); } };
         },
         spawn: () => { spawned++; throw new Error("fixture does not create a child process"); },
@@ -802,7 +807,10 @@ for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
     assert.ok(postReview);
 
     const at = NOW + MINUTE;
-    const pending = sweep(at, "core", "full", [pr(1)], { postReview, readClock: () => {
+    const candidate: OpenPrView = lane === "review" ? pr(1) : { ...pr(1), taskId: "W1-T1", reviewState: "failure",
+      unmetCriteria: [{ claim: "A criterion", proof: "unit test: x", met: false, reason: "failed", proof_exec: "not_executable" }] };
+    const pending = sweep(at, "core", "full", [candidate], { postReview, hostedFix: lane === "fix",
+      dispatchFix: () => { fallback++; }, readClock: () => {
       if (failClock) {
         failClock = false;
         throw new Error("fixture could not read the clock");
@@ -810,13 +818,13 @@ for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
       return at;
     } });
     try {
-      await Promise.race([waiting, pending.then(() => assert.fail("the review did not reach memory admission"))]);
+      await Promise.race([waiting, pending.then(() => assert.fail(`the ${lane} did not reach memory admission: ${JSON.stringify({ rows, disposed: dispositions() })}`))]);
       const location = { dir, scope: "local" as const };
       const claims = sweepModule.readPendingSweepFlowClaims(location);
-      assert.equal(claims.length, 1, "the waiting review is visible before any reservation exists");
+      assert.deepEqual(claims.map(claim => claim.lane), [lane], "the waiting worker is visible before any reservation exists");
       if (scenario !== "no fresh plan") {
         const hostWorkerBudget = policy.reviewCapacity.hostWorkerBudget;
-        if (scenario === "zero-slot plan") {
+        if (noSlot) {
           writeFileSync(join(dir, ".ledger-id"), "flow-fixture\n");
           for (let i = 0; i < hostWorkerBudget; i++) {
             const id = `peer-build-${i}`;
@@ -830,9 +838,9 @@ for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
             hostWorkerBudget, wipLimit: policy.wipLimit, location, readOccupancy: () => readSnapshots(now) });
         };
         assert.equal(publishPlan(NOW), undefined);
-        const reviews = publishPlan(at)?.instances.find(row => row.instance === "core")?.shares.review;
-        if (scenario === "zero-slot plan") assert.equal(reviews, 0);
-        else assert.ok(reviews !== undefined && reviews > 0);
+        const share = publishPlan(at)?.instances.find(row => row.instance === "core")?.shares[lane];
+        if (noSlot) assert.equal(share, 0);
+        else assert.ok(share !== undefined && share > 0);
         if (scenario === "unreadable occupancy") writeFileSync(join(dir, "broken.json"), "!");
       }
     } finally {
@@ -851,6 +859,43 @@ for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
     }
   });
 }
+
+test("an in-process fix rechecks a plan published during hosted placement", async t => {
+  const { dir, mode, publish, sweep, dispositions } = fixture(t);
+  mode("enforce");
+  const location = { dir, scope: "local" as const };
+  const at = NOW + MINUTE;
+  const hostWorkerBudget = policy.reviewCapacity.hostWorkerBudget;
+  let attempts = 0;
+  const previousHost = sweepModule.installedDetachedWorkHost();
+  t.after(() => sweepModule.installDetachedWorkHost(previousHost));
+  sweepModule.installDetachedWorkHost({
+    hosts: new Set(["fix-dispatch"]),
+    mode: () => {
+      assert.deepEqual(sweepModule.readPendingSweepFlowClaims(location).map(claim => claim.lane), ["fix"]);
+      const occupancy = new Map([["peer", { build: hostWorkerBudget, review: 0, fix: 0 }]]);
+      const readSnapshots = createFlowAllocationReader({ dir });
+      const pin = (now: number) => {
+        publish(now);
+        const observation = readSnapshots(now);
+        return sweepModule.readSweepFlowPlan({ now, snapshots: observation.snapshots, hostWorkerBudget,
+          wipLimit: policy.wipLimit, location, readOccupancy: () => ({ ...observation, occupiedByInstance: occupancy }) });
+      };
+      assert.equal(pin(NOW), undefined);
+      assert.equal(pin(at)?.instances.find(row => row.instance === "core")?.shares.fix, 0);
+      return "off";
+    },
+    spawnReview: async () => undefined,
+    spawnFix: async () => assert.fail("the host is off"),
+  });
+  const candidate: OpenPrView = { ...pr(1), taskId: "W1-T1", reviewState: "failure",
+    unmetCriteria: [{ claim: "A criterion", proof: "unit test: x", met: false, reason: "failed", proof_exec: "not_executable" }] };
+  await sweep(at, "core", "full", [candidate], { hostedFix: true, dispatchFix: () => { attempts++; } });
+
+  assert.equal(attempts, 0);
+  assert.ok(dispositions().some(row => /fix share 0 exhausted/.test(String(row.stand_down_reason))));
+  assert.deepEqual(sweepModule.readPendingSweepFlowClaims(location), []);
+});
 
 test("a peer's running workers above its plan reduce the room left on the host", async t => {
   const { dir, mode, publish, sweep } = fixture(t);

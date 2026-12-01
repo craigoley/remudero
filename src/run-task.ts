@@ -3120,7 +3120,7 @@ export function retroErrorLedgerFields(error: unknown): Record<string, unknown> 
 // W1-T2627/W1-T2888: `readWorktreeBase`'s only reader (doctorCommand) moved to
 // src/lib/report-commands.ts, which imports it directly from lib/worker.js.
 import { LiveSpawnBlockedError } from "./lib/spawn-guard.js";
-import { memoryStoreReadFailure, readMemoryLedger } from "./lib/host-memory-ledger.js";
+import { flowWorkerLaunchHold, memoryStoreReadFailure, readMemoryLedger } from "./lib/host-memory-ledger.js";
 import { createMemoryReadTracker, type DispatchGovernorDeps, type MemoryReadHold, type MemoryReadSource, type MemoryReadTracker } from "./lib/dispatch-governor.js";
 import { captureHeavyNewBuildStartupGate } from "./lib/heavy-ready-startup.js";
 import { daemonOwnedProcess, withSyncChildReservation } from "./lib/host-memory-learning.js";
@@ -30217,6 +30217,8 @@ async function runInChildWithIntent(
 ): Promise<RunChildHandle | undefined> {
   const mode = runChildModeIsOn(seams.readMode, seams.evidence);
   const inProcess = (reason: string): undefined => {
+    const flowHold = flowWorkerLaunchHold("implement");
+    if (flowHold !== undefined) throw new TaskAdmissionError(flowHold);
     if (input.mayRunInProcess?.(reason) === false) {
       throw new TaskAdmissionError(`restart decided: task ${input.taskId} was admitted to run as a child, and cannot run in-process (${reason})`);
     }

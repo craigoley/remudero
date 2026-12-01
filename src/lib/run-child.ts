@@ -19,7 +19,7 @@ import { GARDEN_CHILD_NICENESS } from "./garden-registry.js";
 import { childHeapPolicyArgs } from "./daemon-memory-policy.js";
 import { type EnginePinOptions, type EngineRef, type EngineRefreshLag, listEngines, newestCurrentEngine, type NewestEngineOptions, pinEngineForRun, refreshEngineFromCodeTree } from "./engine-tree.js";
 import { childEntryStoreRoot } from "./child-entry-store.js";
-import { defaultInstance, type HostMemoryLedgerOptions } from "./host-memory-ledger.js";
+import { defaultInstance, flowWorkerLaunchHold, type HostMemoryLedgerOptions } from "./host-memory-ledger.js";
 import {
   createTreePeakSampler, daemonOwnedProcess, openLearnedReservation, type LearnedReservation, type PeakStoreOptions, type TreePeakSampler,
 } from "./host-memory-learning.js";
@@ -1065,8 +1065,10 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
     // W1-T14916: the pin and share waits can outlast the caller's drain release too, so the mark is read again at the
     // spawn itself. The abandoned path removes the prepared run directory (its spec and stderr name a run that never ran).
     const retiredAtSpawn = workerSpawnRetiredBy();
+    const reservationPublished = reservation.published === true;
     const spawnHold = retiredAtSpawn !== undefined ? `retired: ${retiredAtSpawn}`
-      : input.beforeLaunch?.(reservation.published === true);
+      : input.work === undefined ? flowWorkerLaunchHold("implement", reservationPublished)
+        : input.beforeLaunch?.(reservationPublished);
     if (spawnHold !== undefined) {
       inFlightRunDirs.delete(dir);
       rmSync(dir, { recursive: true, force: true });
@@ -1479,6 +1481,7 @@ export interface DetachedWorkChildHost {
     onPending?: (pending: RunChildPending) => void;
     /** Re-reads the exact-head review claim in the daemon after child admission. */
     reviewInFlight?: () => string | undefined;
+    beforeLaunch?: SpawnRunChildInput["beforeLaunch"];
   }) => Promise<{ runId: string; pid?: number; settled: Promise<unknown>; acknowledge?: (outcome: PromiseSettledResult<never>) => void } | RunChildAbandoned | undefined>;
   spawnRetro: (input: { decision: Record<string, unknown> }) => ReturnType<DetachedWorkChildHost["spawnFix"]>;
 }
@@ -1971,7 +1974,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
       return { runId: launch.runId, pid: launch.pid, settled: launch.settled, acknowledge: launch.acknowledge,
         readPhase: () => readOwnedChildPhase(launch.dir, launch.runId) };
     },
-    async spawnFix({ pr, fixKey, envelope, onPending, reviewInFlight }) {
+    async spawnFix({ pr, fixKey, envelope, onPending, reviewInFlight, beforeLaunch }) {
       // A fix has no shadow probe of its own: the review's probe already round-trips the contract. Only `on` moves it.
       if (mode() !== "on") return undefined;
       const placement = detachedWorkPlacement("fix-dispatch", { mode: "on", hosted: HOSTED_DETACHED_WORK_KINDS, ...ledgerEvidence() });
@@ -1980,7 +1983,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
       const launch = await (input.spawn ?? spawnRunChild)({
         taskId: pr.taskId ?? `PR-${pr.prNumber}`, lane: "sweep-fix", stateRoot: input.stateRoot, repoDir: input.repoDir, root: input.root,
         plan: async () => ({ plan: { tasks: [] } }), options: options(), log, work, ...(onPending === undefined ? {} : { onPending }),
-        ...(reviewInFlight === undefined ? {} : { reviewInFlight }),
+        ...(reviewInFlight === undefined ? {} : { reviewInFlight }), beforeLaunch,
       });
       if (!launch.started) return launch.abandoned ? launch : undefined;
       return { runId: launch.runId, settled: launch.settled, acknowledge: launch.acknowledge };
