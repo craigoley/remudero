@@ -18,6 +18,9 @@ const independentTest = "test/independent.test.ts";
 const missingSource = "src/lib/rule-suites.ts";
 const trackedCompanion = "src/lib/rule-options.ts";
 const companionBefore = "export const mode = 0;\n";
+const manifest = "package.json";
+const manifestBefore = JSON.stringify({ type: "module" });
+const manifestAfter = JSON.stringify({ type: "module", imports: { "#fixture/rule-suites": "./src/lib/rule-suites.ts" } });
 const companionAfter = "export const mode = 1;\n";
 const sourceContent = "export const ruleSuites = [\"source-fixture\"];\n";
 const generatedDir = "docs";
@@ -34,9 +37,7 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
   mkdirSync(join(repo.dir, "scripts"));
   writeFileSync(join(repo.dir, baseline), "{}\n");
   writeFileSync(join(repo.dir, instrument), "{}\n");
-  writeFileSync(join(repo.dir, "package.json"), JSON.stringify({
-    type: "module", imports: { "#fixture/rule-suites": "./src/lib/rule-suites.ts" },
-  }));
+  writeFileSync(join(repo.dir, manifest), requested.includes(manifest) ? manifestBefore : manifestAfter);
   if (unreachableRed) {
     mkdirSync(join(repo.dir, "test"));
     writeFileSync(join(repo.dir, independentTest), 'import { test } from "node:test";\ntest("independent", () => {});\n');
@@ -81,11 +82,13 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
     mkdirSync(join(repo.dir, dirname(missingSource)), { recursive: true });
     writeFileSync(join(repo.dir, missingSource), sourceContent);
     if (requested.includes(trackedCompanion)) writeFileSync(join(repo.dir, trackedCompanion), companionAfter);
+    if (requested.includes(manifest)) writeFileSync(join(repo.dir, manifest), manifestAfter);
     await saveScopeAmendmentWork({
       root: configRoot, worktreePath: repo.dir, taskId, prNumber: 7, amendmentNumber: 8, paths: requested,
     });
     unlinkSync(join(repo.dir, missingSource));
     if (requested.includes(trackedCompanion)) writeFileSync(join(repo.dir, trackedCompanion), companionBefore);
+    if (requested.includes(manifest)) writeFileSync(join(repo.dir, manifest), manifestBefore);
     rows.push({ step: "fix.scope_amendment", task_id: taskId, pr_number: 7, head_sha: headSha,
       outcome: "created", paths: requested });
   }
@@ -222,7 +225,7 @@ test("W1-T10598 criterion 1: a missing source path lands after the scope amendme
   assert.deepEqual(pushes, [repo.git("rev-parse", "HEAD")]);
   assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], pushes[0]);
   assert.equal(rows.find(row => row.outcome === "amendment_merged")?.recovery_status, "restored");
-  assert.ok(rows.some(row => row.outcome === "amended-source-admitted"));
+  assert.ok(rows.some(row => row.outcome === "merged-scope-admitted"));
   assert.equal(rows.some(row => row.step === "fix.commit_refused"), false);
 });
 
@@ -235,7 +238,21 @@ test("W1-T10598 criterion 1: a missing source and its tracked companion land und
   assert.equal(repo.git("show", `HEAD:${missingSource}`), sourceContent.trim());
   assert.equal(repo.git("show", `HEAD:${trackedCompanion}`), companionAfter.trim());
   assert.deepEqual(rows.find(row => row.outcome === "amendment_merged")?.restored_paths, [...paths].sort());
-  assert.deepEqual(rows.find(row => row.outcome === "amended-source-admitted")?.paths, paths);
+  assert.deepEqual(rows.find(row => row.outcome === "merged-scope-admitted")?.paths, paths);
+  assert.deepEqual(pushes, [repo.git("rev-parse", "HEAD")]);
+  assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], pushes[0]);
+});
+
+test("W1-T10598 criterion 1: a missing source and its import-map edit land under the same merged amendment", async t => {
+  const paths = [missingSource, manifest];
+  const { result, repo, headSha, rows, pushes } = await runRound(t, paths, [], importer, true);
+  assert.equal(result.outcome, "fixed", result.reason);
+  assert.equal(repo.git("ls-tree", headSha, "--", missingSource), "");
+  assert.equal(repo.git("show", `${headSha}:${manifest}`), manifestBefore);
+  assert.equal(repo.git("show", `HEAD:${manifest}`), manifestAfter);
+  assert.deepEqual((await import(pathToFileURL(join(repo.dir, importer)).href)).ruleSuites, ["source-fixture"]);
+  assert.deepEqual(rows.find(row => row.outcome === "amendment_merged")?.restored_paths, [...paths].sort());
+  assert.deepEqual(rows.find(row => row.outcome === "merged-scope-admitted")?.paths, paths);
   assert.deepEqual(pushes, [repo.git("rev-parse", "HEAD")]);
   assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], pushes[0]);
 });
