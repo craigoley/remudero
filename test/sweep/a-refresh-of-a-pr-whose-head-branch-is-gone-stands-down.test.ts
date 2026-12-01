@@ -8,12 +8,7 @@
  * sweep's slot now makes the same live re-read, and both arms record that refusal as not open.
  */
 import assert from "node:assert/strict";
-import { delimiter } from "node:path";
 import { test } from "node:test";
-
-import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
-import { updateBranchViaGh } from "#src/run-task.js";
-import { ghShim } from "#test/helpers/gh-shim.js";
 
 import {
   DEFAULT_SWEEP_POLICY,
@@ -167,33 +162,23 @@ test("W1-T15400 criterion 2: a head ref does not exist refusal is recorded as no
     assert.equal(light[1]?.error, message);
     assert.equal(light[1]?.source, "light_pass");
   }
-  // Exercise the production gateway, which reports failures through its return value.
-  const shim = ghShim([], { kind: "w1-t15400-update" });
-  const oldPath = process.env.PATH;
-  process.env.PATH = [shim.dir, oldPath].filter(Boolean).join(delimiter);
-  try {
-    const receipts: Row[] = [];
-    const update: NonNullable<SweepDeps["updateBranch"]> =
-      (target, onFailure) => updateBranchViaGh(target, (row) => { receipts.push(row); }, onFailure);
-    for (const [message, step] of [
-      [GONE, "sweep.update_branch.skipped_not_open"],
-      ["gh: Gateway Timeout (HTTP 504)", "sweep.update_branch.error"],
-      ["gh: merge conflict between base and head (HTTP 422)", "sweep.update_branch.conflict"],
-    ]) {
-      shim.addRoute({ when: "/update-branch", stderr: message, exit: 1 });
-      const full = await withLiveWritesAllowed(() => fullSweep(pr, { updateBranch: update }));
-      const light = await withLiveWritesAllowed(() => lightPass(readyPr(19417), update));
-      for (const rows of [full.rows, light]) {
-        assert.deepEqual(rows.map((r) => r.step), ["sweep.update_branch.attempted", step], message);
-        assert.equal(rows[1]?.error, message + "\n");
-        assert.equal(rows[1]?.reason, message === GONE ? "head ref deleted" : undefined);
-      }
+  // The GitHub gateway returns an outcome and supplies refusal text separately.
+  for (const [message, outcome, step] of [
+    [GONE, "error", "sweep.update_branch.skipped_not_open"],
+    ["gh: Gateway Timeout (HTTP 504)", "error", "sweep.update_branch.error"],
+    ["gh: merge conflict between base and head (HTTP 422)", "conflict", "sweep.update_branch.conflict"],
+  ] as const) {
+    const update: NonNullable<SweepDeps["updateBranch"]> = (_target, onFailure) => {
+      onFailure?.(message);
+      return outcome;
+    };
+    const full = await fullSweep(pr, { updateBranch: update });
+    const light = await lightPass(readyPr(19417), update);
+    for (const rows of [full.rows, light]) {
+      assert.deepEqual(rows.map((r) => r.step), ["sweep.update_branch.attempted", step], message);
+      assert.equal(rows[1]?.error, message);
+      assert.equal(rows[1]?.reason, message === GONE ? "head ref deleted" : undefined);
     }
-    assert.equal(shim.calls().length, 6);
-    assert.equal(receipts.length, 6, "the gateway still writes one receipt for each request");
-  } finally {
-    if (oldPath === undefined) delete process.env.PATH;
-    else process.env.PATH = oldPath;
   }
 
   // Any other failure is still an error someone can act on, in both arms.

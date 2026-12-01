@@ -32481,11 +32481,12 @@ async function runSweepPinned(
             ...updateReasonFields,
           });
         } catch (e) {
+          const error = updateBranchErrorText(e);
           appendLine(deps.ledgerPath, {
             run_id: deps.runId,
             task_id: target.taskId ?? "SWEEP",
             step: "sweep.update_branch.error",
-            ...refreshRefusalFields(updateBranchErrorText(e)),
+            ...refreshRefusalFields(error),
             pr_number: target.prNumber,
             pr_url: target.prUrl,
             head_sha: target.headSha,
@@ -32960,7 +32961,8 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
       const outcome = await (timing ? timing.measure("ready_update", update) : update());
       appendLine(deps.ledgerPath, { ...row, step: `sweep.update_branch.${outcome}`, ...refreshRefusalFields(error) });
     } catch (e) {
-      appendLine(deps.ledgerPath, { ...row, step: "sweep.update_branch.error", ...refreshRefusalFields(updateBranchErrorText(e)) });
+      const error = updateBranchErrorText(e);
+      appendLine(deps.ledgerPath, { ...row, step: "sweep.update_branch.error", ...refreshRefusalFields(error) });
     }
     return target.prNumber;
   } finally {
