@@ -35,7 +35,6 @@ import { LEDGER_CARRIED_PREFIX_SUFFIX, LEDGER_FILENAME, LEDGER_RETAINED_STEPS_SU
 import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
 import { PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers, PR_TERMINAL_STEP, pruneCarriedRows } from "./ledger-carry.js";
-import { BLOCKER_CLEARED_STEP, blockerClearedRow, blockerEpisodes } from "./pr-blocker.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
 import { WORKER_SCOPE_ENV, readGardenerOrigin } from "./worker-containment.js";
 import {
@@ -1165,6 +1164,65 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "followup.deduped",
 ]);
 
+// Keep ledger rotation independent of the SLO judge. The judge's module also loads the fix-progress
+// and model-canary paths, which are not runtime inputs to deploy-run. This small rotation fold emits
+// the same durable episode summary without adding those modules to the deployer's import closure.
+const BLOCKER_CLEARED_STEP = "sweep.blocker_cleared";
+interface RotationBlockerEpisode { pr: number; blocker: string; startMs: number; endMs?: number }
+function rotationBlockerEpisodes(lines: readonly Record<string, unknown>[]): { cleared: Map<string, RotationBlockerEpisode> } {
+  const cleared = new Map<string, RotationBlockerEpisode>();
+  const summarized = new Set<string>();
+  const open = new Map<number, RotationBlockerEpisode>();
+  const keyOf = (episode: RotationBlockerEpisode) => `${episode.pr}\u0000${episode.blocker}\u0000${episode.startMs}`;
+  const parse = (value: unknown) => typeof value === "string" ? Date.parse(value) : NaN;
+  const close = (pr: number, endMs: number) => {
+    const episode = open.get(pr);
+    open.delete(pr);
+    if (!episode || !(endMs >= episode.startMs)) return;
+    const key = keyOf(episode);
+    if (!summarized.has(key)) cleared.set(key, { ...episode, endMs });
+  };
+  for (const row of lines) {
+    if (typeof row.pr_number !== "number") continue;
+    if (row.step === BLOCKER_CLEARED_STEP) {
+      const startMs = parse(row.blocker_since), endMs = parse(row.cleared_at);
+      if (!Number.isFinite(startMs) || !(endMs >= startMs) || typeof row.blocker !== "string") continue;
+      const episode = { pr: row.pr_number, blocker: row.blocker, startMs, endMs };
+      const key = keyOf(episode);
+      summarized.add(key);
+      cleared.set(key, episode);
+      continue;
+    }
+    const atMs = parse(row.ts);
+    if (!Number.isFinite(atMs)) continue;
+    if (row.step === PR_TERMINAL_STEP) {
+      const terminalMs = parse(row.state === "merged" ? row.merged_at : row.closed_at);
+      close(row.pr_number, Number.isFinite(terminalMs) && terminalMs <= atMs ? terminalMs : atMs);
+      continue;
+    }
+    if (row.step !== "sweep.disposed" || typeof row.blocker !== "string") continue;
+    const current = open.get(row.pr_number);
+    if (current?.blocker === row.blocker) continue;
+    const sinceMs = parse(row.blocker_since);
+    const startMs = Number.isFinite(sinceMs) ? Math.min(atMs, sinceMs) : atMs;
+    if (current) close(row.pr_number, startMs >= current.startMs ? startMs : atMs);
+    open.set(row.pr_number, { pr: row.pr_number, blocker: row.blocker, startMs });
+  }
+  for (const key of summarized) {
+    const episode = cleared.get(key)!;
+    if (open.get(episode.pr) && keyOf(open.get(episode.pr)!) === key) open.delete(episode.pr);
+  }
+  return { cleared };
+}
+
+function rotationBlockerSummary(episode: RotationBlockerEpisode & { endMs: number }): Record<string, unknown> {
+  return {
+    pr_number: episode.pr, blocker: episode.blocker,
+    blocker_since: fixedClock(episode.startMs).iso(), cleared_at: fixedClock(episode.endMs).iso(),
+    dwell_ms: episode.endMs - episode.startMs,
+  };
+}
+
 /** W1-T2244: one recorded operator override of a risk-judge escalation. The judged VERDICT and
  *  CONFIDENCE are carried VERBATIM, copied at write time and never re-derived, so the row stays
  *  self-contained once the escalation itself has rotated away. */
@@ -2235,7 +2293,7 @@ function rotateLedgerLocked(
   // W1-T15382: every blocker episode the rows entering carry can derive. Carry prunes a merged or closed PR's polls, and
   // PASS 3 keeps one poll per head, so an episode the sweep has not yet summarized could vanish here; the note below
   // writes a sweep.blocker_cleared row for each one the survivors no longer derive, on every pruning path at once.
-  const blockerEpisodesBefore = blockerEpisodes(candidates.map((p) => p.json ?? {}));
+  const blockerEpisodesBefore = rotationBlockerEpisodes(candidates.map((p) => p.json ?? {}));
   const carried = dropSupersededReviews(pruneCarriedRows(candidates));
   const reviewMarkers = planOnlyReviewMarkers(candidates, carried);
   archivedLineCount += candidates.length - carried.length;
@@ -2397,11 +2455,10 @@ function rotateLedgerLocked(
     keptLines = keptCandidates.map((p) => p.raw);
   }
 
-  const blockerEpisodesAfter = blockerEpisodes(keptCandidates.map((p) => p.json ?? {}));
+  const blockerEpisodesAfter = rotationBlockerEpisodes(keptCandidates.map((p) => p.json ?? {}));
   const blockerClearedNotes = [...blockerEpisodesBefore.cleared].filter(([key, episode]) =>
     episode.endedBy !== "summary" && !blockerEpisodesAfter.cleared.has(key)).map(([, episode]) => {
-    const { step: _step, ...fields } = blockerClearedRow({ ...episode, endMs: episode.endMs! });
-    return fields;
+    return rotationBlockerSummary({ ...episode, endMs: episode.endMs! });
   });
 
   // The pointer sits AFTER the carried prefix: it is a new row, archived by the next rotation.
