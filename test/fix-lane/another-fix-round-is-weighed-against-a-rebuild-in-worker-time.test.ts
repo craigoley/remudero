@@ -4,6 +4,8 @@ import { describe, test } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import { currentStallDepth, economicsRedSet, fixRoundEconomics, fixRoundHazard, hazardAt, laneCosts, roundEconomicsFields, rowsOfPr, roundsPerMergedPr, shadowRowsOfPr, stallDepths } from "#src/lib/fix-round-economics.js";
 import { withTempDir } from "#src/lib/tmp.js";
+import { appendFileSync, readFileSync } from "node:fs";
+import { rotateLedger } from "#src/lib/ledger.js";
 import { runFixRung } from "#test/helpers/run-task-test.js";
 import { retriggerShadowPrFields } from "#src/cli/commands/fix.js";
 import { buildFixProgressInput, rowPrNumber } from "#src/lib/fix-progress-judge.js";
@@ -510,3 +512,39 @@ test("W1-T15388 criterion 5: invariant:no-measure-no-row — a plan round that f
     merged, ...builds(2, 1)];
   assert.equal(fixRoundEconomics(rows, { completedRounds: 0, stallDepth: 0 }), undefined);
 });
+
+// OBSERVED 2026-12-01 review of 705a4cb03: rotateLedger archived sweep.plan_round.worker (the only spawn evidence of a
+// plan round that ran and was refused) while keeping its dispatch, its fix.done and the merge, so after a real rotation
+// the merged PR's round vanished from the hazard ([{stall 0, merged 1}] became []) and the mean fell from 1 to 0.
+test("W1-T15388 criterion 1: a refused plan round's spawn evidence survives a real ledger rotation", () => withTempDir("w1-t15388-rotation", root => {
+  const path = join(root, "ledger.ndjson");
+  const rows = [
+    { ts: ts(), step: "fix.dispatch", pr_number: 12, head_sha: "h", round_id: "pg", mode: "plan-gate" },
+    { ts: ts(), step: "sweep.plan_round.worker", pr_number: 12, head_sha: "h", cost_usd: 0.1, num_turns: 3 },
+    { ts: ts(), step: "fix.commit_refused", pr_number: 12, head_sha: "h", round_id: "pg", mode: "plan-gate", reason: "the worker changed nothing" },
+    { ts: ts(), step: "fix.done", pr_number: 12, head_sha: "h", round_id: "pg", mode: "plan-gate", subtype: "commit_refused" },
+    { ts: ts(), step: "pr.terminal", pr_number: 12, state: "merged" },
+  ];
+  appendFileSync(path, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+  for (let i = 0; i < 250; i++) appendFileSync(path, JSON.stringify({ ts: ts(), step: "ci.polling", run_id: `noise-${i}`, detail: "x".repeat(64) }) + "\n");
+  assert.equal(rotateLedger(path, { ceilingBytes: 2000, smoothingWindowMs: 0 }).rotated, true);
+  const live = readFileSync(path, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>);
+  assert.ok(live.some(row => row.step === "sweep.plan_round.worker"), "the spawn evidence is retained live");
+  assert.deepEqual(fixRoundHazard(live), [{ stall: 0, merged: 1, failed: 0 }]);
+  assert.equal(roundsPerMergedPr(live), 1);
+}));
+
+test("W1-T15388 criterion 3: after a real rotation a merged PR's one refused plan round still counts one round", () => withTempDir("w1-t15388-rotation-mean", root => {
+  const path = join(root, "ledger.ndjson");
+  const rows = [
+    { ts: ts(), step: "fix.dispatch", pr_number: 13, head_sha: "k", round_id: "pg13", mode: "plan-gate" },
+    { ts: ts(), step: "sweep.plan_round.worker", pr_number: 13, head_sha: "k", cost_usd: 0.1 },
+    { ts: ts(), step: "fix.done", pr_number: 13, head_sha: "k", round_id: "pg13", mode: "plan-gate", subtype: "commit_refused" },
+    { ts: ts(), step: "pr.terminal", pr_number: 13, state: "merged" },
+  ];
+  appendFileSync(path, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+  for (let i = 0; i < 250; i++) appendFileSync(path, JSON.stringify({ ts: ts(), step: "ci.polling", run_id: `noise-${i}`, detail: "x".repeat(64) }) + "\n");
+  assert.equal(rotateLedger(path, { ceilingBytes: 2000, smoothingWindowMs: 0 }).rotated, true);
+  const live = readFileSync(path, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>);
+  assert.equal(roundsPerMergedPr(live), 1);
+}));
