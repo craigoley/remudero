@@ -345,19 +345,26 @@ function withdrawAppendedRow(path: string, appendFd: number, offset: bigint, len
   }
 }
 
-export function appendLedger(
-  path: string,
-  line: LedgerLine,
-  opts: {
-    ceilingBytes?: number;
-    identity?: () => string;
-    actor?: () => LedgerActor;
-    clock?: Clock;
-    fstat?: (fd: number) => { mtimeMs: number };
-    /** Append only to the complete live file version used to make the decision. */
-    expectedLiveVersion?: string;
-  } = {},
-): void {
+export function appendLedger(path: string, line: LedgerLine, opts: AppendLedgerOptions = {}): void {
+  appendLedgerWhole(path, line, opts);
+}
+
+export interface AppendLedgerOptions {
+  ceilingBytes?: number;
+  identity?: () => string;
+  actor?: () => LedgerActor;
+  clock?: Clock;
+  fstat?: (fd: number) => { mtimeMs: number };
+  /** Append only to the complete live file version used to make the decision. */
+  expectedLiveVersion?: string;
+  /** W1-T15438: the row's own write, injectable because a SHORT write cannot be provoked on a regular file. */
+  writeSync?: (fd: number, buffer: Buffer, offset: number, length: number) => number;
+}
+
+/** W1-T15438: {@link appendLedger}, answering from the row's own write whether its bytes landed whole. A caller whose
+ *  row is evidence (the review decision record) needs that answer, and a re-read cannot give it: the same append may
+ *  rotate the live ledger and move the row into an archive. A failed open or write still throws. */
+export function appendLedgerWhole(path: string, line: LedgerLine, opts: AppendLedgerOptions = {}): boolean {
   const actor = (opts.actor ?? deriveLedgerActor)();
   if (deriveLedgerActor() === "test" || actor === "test") {
     const outside = (rel: string) => rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
@@ -385,10 +392,12 @@ export function appendLedger(
   const buf = Buffer.from(JSON.stringify(record) + "\n", "utf8");
   const rows = [buf];
   let behind: Buffer[];
+  let whole = false;
   const fd = openLedgerForAppend(path, opts.expectedLiveVersion);
   try {
     const checkedSize = opts.expectedLiveVersion === undefined ? undefined : verifyLedgerBeforeAppend(fd, opts.expectedLiveVersion);
-    const written = writeSync(fd, buf, 0, buf.length);
+    const written = (opts.writeSync ?? writeSync)(fd, buf, 0, buf.length);
+    whole = written === buf.length;
     if (checkedSize !== undefined && written === buf.length) verifyAppendAtCheckedSize(path, fd, checkedSize, buf);
     if (written !== buf.length) {
       console.error(
@@ -419,6 +428,7 @@ export function appendLedger(
   if (due) {
     rotateLedger(path, { ceilingBytes: opts.ceilingBytes });
   }
+  return whole;
 }
 
 /**

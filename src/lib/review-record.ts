@@ -4,7 +4,7 @@
  * never leaves the posting host: its `--post-record` (W1-T15439) re-checks the head and the reviewer code, re-applies
  * the guards that read its own ledger, and only then posts. This file holds the record's shape, writer and reader.
  */
-import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { writeAtomic } from "./fs-race-safe.js";
 import type { ReviewEvaluatorProvenance, ReviewVerdict } from "./review.js";
@@ -94,107 +94,102 @@ export type ReviewDecisionRecordRead = { ok: true; record: ReviewDecisionRecord 
 
 const SHA = /^[0-9a-f]{40}$/;
 
-type FieldKind = "string" | "text" | "boolean";
-/** W1-T15438: every field `ReviewVerdict` and `CriterionVerdict` (src/lib/review.ts) declare required, nested ones
- *  included. A record whose verdict lacks one is an edited or truncated record, and the posting host refuses it. */
-const VERDICT_REQUIRED: Readonly<Record<string, FieldKind>> = {
-  state: "string", summary: "text", testTheater: "boolean", floorDegraded: "boolean", capped: "boolean",
-  keywordOnly: "boolean", planOnly: "boolean",
-};
-const CRITERION_REQUIRED: Readonly<Record<string, FieldKind>> = {
-  claim: "string", proof: "text", met: "boolean", reason: "text", proof_exec: "string",
-};
-const REVIEW_STATES: readonly string[] = ["success", "failure", "pending"];
+/**
+ * W1-T15438 C6: the whole record's schema, in one place, nested required fields included. A field the posting host
+ * relies on that a record lacks, or carries with the wrong type, marks an edited or truncated record: refused, naming
+ * the first gap. `text` may be empty; `string` may not. Keys a type declares optional are absent here, so an older
+ * writer's record still parses.
+ */
+type Kind =
+  | "string" | "text" | "boolean" | "sha" | "positive integer"
+  | { readonly nullable: Kind; readonly what: string }
+  | { readonly oneOf: readonly string[]; readonly what: string }
+  | { readonly object: Schema }
+  | { readonly array: Schema }
+  | { readonly variants: Readonly<Record<string, Schema>>; readonly by: string };
+type Schema = Readonly<Record<string, Kind>>;
 
-/** The first field of `fields` that `value` lacks or carries with the wrong type. `text` may be empty; `string` not. */
-function fieldGap(value: Record<string, unknown>, fields: Readonly<Record<string, FieldKind>>, at: string): string | undefined {
-  for (const [key, kind] of Object.entries(fields)) {
-    if (!(key in value)) return `missing ${at}.${key}`;
-    const v = value[key];
-    const ok = kind === "boolean" ? typeof v === "boolean" : typeof v === "string" && (kind === "text" || v !== "");
-    if (!ok) return `${at}.${key} is not a ${kind === "boolean" ? "boolean" : "string"}`;
+/** `ReviewEvaluatorProvenance` (src/lib/review.ts): every key it declares required, each a string or null. */
+const PROVENANCE: Schema = Object.fromEntries(["provider", "requestedModel", "servedModel", "effort", "sessionId"]
+  .map((key) => [key, { nullable: "string", what: "a string" }]));
+/** `CriterionVerdict` and `ReviewVerdict` (src/lib/review.ts): every key they declare required. */
+const CRITERION: Schema = { claim: "string", proof: "text", met: "boolean", reason: "text", proof_exec: "string" };
+const VERDICT: Schema = {
+  state: { oneOf: ["success", "failure", "pending"], what: "a review state" }, summary: "text", testTheater: "boolean",
+  floorDegraded: "boolean", capped: "boolean", keywordOnly: "boolean", planOnly: "boolean", criteria: { array: CRITERION },
+};
+/** `ReviewerCodeReading`: only a fresh sha may be posted, so a fresh reading must name one. */
+const REVIEWER_CODE = { by: "status", variants: { fresh: { codeSha: "sha" }, stale: {}, unreadable: {} } } as const;
+const RECORD: Schema = {
+  pr_url: "string", owner: "string", repo: "string", pr_number: "positive integer", head_sha: "sha", task_id: "string",
+  review_input_digest: { nullable: "string", what: "a digest" },
+  review_decision_digest: { nullable: "string", what: "a digest" },
+  reviewer_code: REVIEWER_CODE, reviewer_outcome: "string",
+  evaluator_provenance: { nullable: { object: PROVENANCE }, what: "an object" },
+  withheld: { nullable: "string", what: "a reason" }, verdict: { object: VERDICT },
+  recorded_at: "string", recorded_host: "string",
+};
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** The first gap between `value` (at `at`) and `kind`, or undefined when it conforms. */
+function kindGap(value: unknown, kind: Kind, at: string): string | undefined {
+  if (kind === "string") return typeof value === "string" && value !== "" ? undefined : `${at} is not a non-empty string`;
+  if (kind === "text") return typeof value === "string" ? undefined : `${at} is not text`;
+  if (kind === "boolean") return typeof value === "boolean" ? undefined : `${at} is not a boolean`;
+  if (kind === "sha") return typeof value === "string" && SHA.test(value) ? undefined : `${at} is not a full sha`;
+  if (kind === "positive integer") return Number.isInteger(value) && (value as number) > 0 ? undefined : `${at} is not a positive integer`;
+  if ("nullable" in kind) {
+    if (value === null) return undefined;
+    const inner = kindGap(value, kind.nullable, at);
+    // A present object names its own first gap; any other wrong value is neither null nor the kind.
+    return inner === undefined || (typeof kind.nullable === "object" && "object" in kind.nullable && isObject(value)) ? inner
+      : `${at} is neither null nor ${kind.what}`;
+  }
+  if ("oneOf" in kind) return kind.oneOf.includes(value as string) ? undefined : `${at} ${JSON.stringify(value)} is not ${kind.what}`;
+  if ("array" in kind) {
+    if (!Array.isArray(value)) return `${at} is not a list`;
+    for (const [i, item] of value.entries()) {
+      const gap = isObject(item) ? schemaGap(item, kind.array, `${at}[${i}]`) : `${at}[${i}] is not an object`;
+      if (gap !== undefined) return gap;
+    }
+    return undefined;
+  }
+  if (!isObject(value)) return `${at} is not an object`;
+  if ("object" in kind) return schemaGap(value, kind.object, at);
+  const variant = kind.variants[String(value[kind.by])];
+  if (variant === undefined) return `${at}.${kind.by} ${JSON.stringify(value[kind.by])} is not one of ${Object.keys(kind.variants).join(", ")}`;
+  // Keys every variant may carry: a sha and a reason, checked whenever present.
+  if (value.codeSha !== undefined && kindGap(value.codeSha, "sha", `${at}.codeSha`) !== undefined) return `${at}.codeSha is not a full sha`;
+  if (value.reason !== undefined && typeof value.reason !== "string") return `${at}.reason is not text`;
+  const gap = schemaGap(value, variant, at);
+  return gap === undefined ? undefined : `a ${String(value[kind.by])} ${at}: ${gap}`;
+}
+
+function schemaGap(value: Record<string, unknown>, schema: Schema, at: string): string | undefined {
+  for (const [key, kind] of Object.entries(schema)) {
+    const path = at === "" ? key : `${at}.${key}`;
+    if (!(key in value)) return `missing ${path}`;
+    const gap = kindGap(value[key], kind, path);
+    if (gap !== undefined) return gap;
   }
   return undefined;
 }
 
-function verdictSchemaGap(value: unknown): string | undefined {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return "missing verdict";
-  const verdict = value as Record<string, unknown>;
-  const gap = fieldGap(verdict, VERDICT_REQUIRED, "verdict");
-  if (gap !== undefined) return gap;
-  if (!REVIEW_STATES.includes(verdict.state as string)) return `verdict.state ${JSON.stringify(verdict.state)} is not a review state`;
-  if (!Array.isArray(verdict.criteria)) return "missing verdict.criteria";
-  for (const [i, criterion] of verdict.criteria.entries()) {
-    if (typeof criterion !== "object" || criterion === null || Array.isArray(criterion)) return `verdict.criteria[${i}] is not an object`;
-    const criterionGap = fieldGap(criterion as Record<string, unknown>, CRITERION_REQUIRED, `verdict.criteria[${i}]`);
-    if (criterionGap !== undefined) return criterionGap;
-  }
-  return undefined;
-}
-
-/** Every field the posting host relies on is checked here; anything else refuses, naming the first gap. */
+/** Every field the posting host relies on is checked here, against {@link RECORD}; anything else refuses, naming the
+ *  first gap. */
 export function parseReviewDecisionRecord(text: string): ReviewDecisionRecordRead {
   let value: unknown;
   try { value = JSON.parse(text); } catch (error) { return { ok: false, reason: `not JSON: ${String((error as Error)?.message ?? error)}` }; }
-  if (typeof value !== "object" || value === null) return { ok: false, reason: "not an object" };
-  const r = value as Record<string, unknown>;
-  if (r.version !== REVIEW_DECISION_RECORD_VERSION) return { ok: false, reason: `unknown version ${JSON.stringify(r.version)}` };
-  for (const key of ["pr_url", "owner", "repo", "task_id", "reviewer_outcome", "recorded_at", "recorded_host"] as const) {
-    if (typeof r[key] !== "string" || r[key] === "") return { ok: false, reason: `missing ${key}` };
-  }
-  if (!Number.isInteger(r.pr_number) || (r.pr_number as number) <= 0) return { ok: false, reason: "missing pr_number" };
-  if (typeof r.head_sha !== "string" || !SHA.test(r.head_sha)) return { ok: false, reason: "head_sha is not a full sha" };
-  // Both digests are always written, as a string or null: a missing key or another type is an edited record.
-  for (const key of ["review_input_digest", "review_decision_digest"] as const) {
-    if (!(key in r)) return { ok: false, reason: `missing ${key}` };
-    if (r[key] !== null && (typeof r[key] !== "string" || r[key] === "")) return { ok: false, reason: `${key} is neither null nor a digest` };
-  }
-  if (!("evaluator_provenance" in r)) return { ok: false, reason: "missing evaluator_provenance" };
-  if (r.evaluator_provenance !== null && (typeof r.evaluator_provenance !== "object" || Array.isArray(r.evaluator_provenance))) {
-    return { ok: false, reason: "evaluator_provenance is neither null nor an object" };
-  }
-  const code = r.reviewer_code as Record<string, unknown> | undefined;
-  if (typeof code !== "object" || code === null || !["fresh", "stale", "unreadable"].includes(String(code.status))) {
-    return { ok: false, reason: "missing reviewer_code" };
-  }
-  if (code.status === "fresh" && (typeof code.codeSha !== "string" || !SHA.test(code.codeSha))) {
-    return { ok: false, reason: "a fresh reviewer_code names no full sha" };
-  }
-  if (code.codeSha !== undefined && (typeof code.codeSha !== "string" || !SHA.test(code.codeSha))) {
-    return { ok: false, reason: "reviewer_code.codeSha is not a full sha" };
-  }
-  if (code.reason !== undefined && typeof code.reason !== "string") return { ok: false, reason: "reviewer_code.reason is not text" };
-  const verdictGap = verdictSchemaGap(r.verdict);
-  if (verdictGap !== undefined) return { ok: false, reason: verdictGap };
-  if (!("withheld" in r)) return { ok: false, reason: "missing withheld" };
-  if (r.withheld !== null && (typeof r.withheld !== "string" || r.withheld === "")) return { ok: false, reason: "withheld is neither null nor a reason" };
-  return { ok: true, record: value as ReviewDecisionRecord };
+  if (!isObject(value)) return { ok: false, reason: "not an object" };
+  if (value.version !== REVIEW_DECISION_RECORD_VERSION) return { ok: false, reason: `unknown version ${JSON.stringify(value.version)}` };
+  const gap = schemaGap(value, RECORD, "");
+  return gap === undefined ? { ok: true, record: value as unknown as ReviewDecisionRecord } : { ok: false, reason: gap };
 }
 
 export function readReviewDecisionRecord(path: string, read: (path: string) => string = (p) => readFileSync(p, "utf8")): ReviewDecisionRecordRead {
   let text: string;
   try { text = read(path); } catch (error) { return { ok: false, reason: `unreadable: ${String((error as Error)?.message ?? error)}` }; }
   return parseReviewDecisionRecord(text);
-}
-
-/** W1-T15438 C5: whether the ledger holds the `review.recorded` row stamped `rowId`, whole. `appendLedger` only logs a
- *  short write, so the record row's caller checks it landed: the row is searched for in the ledger's tail (it was just
- *  appended; later appends by other writers only push it back) and must parse as a complete JSON line. */
-export function recordRowLanded(ledgerPath: string, rowId: string, tailBytes = 1 << 20): boolean {
-  const fd = openSync(ledgerPath, "r");
-  try {
-    const size = fstatSync(fd).size;
-    const length = Math.min(size, tailBytes);
-    const buf = Buffer.alloc(length);
-    readSync(fd, buf, 0, length, size - length);
-    return buf.toString("utf8").split("\n").some((line) => {
-      if (!line.includes(rowId)) return false;
-      try { return (JSON.parse(line) as { record_row_id?: unknown }).record_row_id === rowId; } catch {
-        // A line that does not parse (a torn tail, or the cut at the window's start) cannot be the row: this one is not it.
-        return false;
-      }
-    });
-  } finally {
-    closeSync(fd);
-  }
 }
