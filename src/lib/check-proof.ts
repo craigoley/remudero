@@ -18,7 +18,7 @@ import { resolveTestPath, type TestPathResolverGit } from "./test-path-resolver.
 import {
   explainGrepProofRefusal, explainUnitTestProofRefusal, materialiseBaseProofBlobs,
   commentOnlyGrepProofRefusal, parseWhitelistedProof, resolveNameFilteredCandidates, narrowNameFilteredArgs, resolveProofTestPath, wrappedGrepPattern,
-  execWhitelistedProof, defaultProofSpawner, proofFailureTail, registerReviewerCheckout, type ProofSpawner, type WhitelistedProof,
+  execWhitelistedProof, defaultProofSpawner, literalNodeTestTarget, proofFailureTail, registerReviewerCheckout, type ProofSpawner, type WhitelistedProof,
 } from "./review.js";
 
 const CHECK_PROOF_USAGE = "usage: rmd check-proof <proof> [--allow-full-suite] [--base <ref>] [--repo <owner/name>]";
@@ -847,10 +847,10 @@ export function checkProofCommand(
   }
   let diag: SpawnDiagnostics | undefined;
   const capturingSpawn: ProofSpawner = (command, spawnArgs, spawnCwd, spawnTimeoutMs) => {
-    const proofPaths = grepTargetPath === undefined
-      ? spawnArgs.filter((arg) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(arg))
-        .flatMap((arg) => globSync(arg, { cwd: spawnCwd }))
-      : [grepTargetPath];
+    const literal = literalNodeTestTarget(spawnArgs);
+    const proofPaths = grepTargetPath !== undefined ? [grepTargetPath] : literal !== undefined ? [literal]
+      : spawnArgs.filter((arg) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(arg))
+        .flatMap((arg) => globSync(arg, { cwd: spawnCwd }));
     const pathStatus = deps.pathStatus ?? ((cwd: string, path: string) => hostWorktreeGitAtTopLevel(
       cwd, ["--literal-pathspecs", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--", resolve(cwd, path)],
       { log: () => {} },

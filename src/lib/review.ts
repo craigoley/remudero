@@ -1187,7 +1187,6 @@ export interface WhitelistedProof {
   kind: "test" | "grep" | "file-state";
   fileState?: FileStateCheck;
   requiredGrep?: WhitelistedProof;
-  encodedTestFile?: true;
   /** argv[0] — passed to execFile, never a shell. */
   command: string;
   /** argv[1..] — proof text is never concatenated into a shell string. */
@@ -1294,7 +1293,8 @@ const TEST_PATH_EXACT_RE = /^(?:test|apps\/dashboard\/src)\/[\w./-]+\.(?:test|sp
 const TEST_PATH_SHAPED_RE = /^[\w./-]+\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
 const TEST_FILE_SUFFIX_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 const ENCODED_TEST_FILE_PREFIX = "file encoded:";
-const NODE_TEST_GLOB_META = /[\[\]*?()]/;
+const LITERAL_NODE_TEST_ARG = "--rmd-literal-node-test";
+const VITEST_PATH_META = /[\[\]*?(){}\\]/;
 
 /** The suite roots a TARGET repo has registered, or `undefined` when it carries none (W1-T3525: an
  *  UNREGISTERED target refuses rather than inheriting another repo's runner). No `target` at all
@@ -1885,7 +1885,7 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget): Whiteliste
   if (encoded) {
     const literal = decodeFileStatePath(trimmed.slice("file ".length));
     if (!literal || literal.rawPath !== undefined || !parseFileStateCheck("absent", literal)) return null;
-    if (!TEST_FILE_SUFFIX_RE.test(literal.path) || /[\r\n\u2028\u2029\\{}]/.test(literal.path)) return null;
+    if (!TEST_FILE_SUFFIX_RE.test(literal.path) || /[\r\n\u2028\u2029]/.test(literal.path)) return null;
     suitePath = literal.path;
   } else if (suiteExactReFor(roots).test(trimmed)) {
     suitePath = trimmed;
@@ -1895,7 +1895,7 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget): Whiteliste
     const suite = suiteRootFor(suitePath, roots);
     if (!suite) return null; // unreachable while the regex and roots agree; fail closed if not
     if (suite.runner === "vitest") {
-      if (NODE_TEST_GLOB_META.test(suitePath)) return null;
+      if (VITEST_PATH_META.test(suitePath)) return null;
       // The FULL repo-relative path stays in argv: `purePathTestFiles` reads the args back for the
       // not_yet_built carve-out and base discrimination, and a package-relative path hides it.
       const args = [pinnedVitestCli(process.cwd()), "run"];
@@ -1903,14 +1903,11 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget): Whiteliste
       args.push(suitePath);
       return { kind: "test", command: "node", args, label: suitePath, runner: "vitest" };
     }
-    // Node expands positional test paths as globs, even when passed directly without a shell.
-    const literalArg = suitePath.replace(/[\[\]*?()]/g, (character) => `[${character}]`);
     return {
       kind: "test",
       command: "node",
-      args: ["--test", "--test-reporter=tap", "--import", "tsx", "--import", TMP_HYGIENE_IMPORT, literalArg],
+      args: [...(encoded ? [LITERAL_NODE_TEST_ARG] : []), "--test", "--test-reporter=tap", "--import", "tsx", "--import", TMP_HYGIENE_IMPORT, suitePath],
       label: suitePath,
-      ...(encoded ? { encodedTestFile: true as const } : {}),
     };
   }
   // A path SHAPED like a suite file but under no declared root (for this target) is an authoring
@@ -2717,14 +2714,61 @@ interface PreparedProofChild {
   cleanup: () => void;
 }
 
+/** The proof runner uses this literal path for encoded Node suites. */
+export function literalNodeTestTarget(args: readonly string[]): string | undefined {
+  return args[0] === LITERAL_NODE_TEST_ARG ? args.at(-1) : undefined;
+}
+
+// The Node CLI interprets every positional test path as a glob. The programmatic runner's files
+// option takes literal paths and emits the same isolated test events for the TAP and tally reporters.
+const LITERAL_NODE_TEST_RUNNER = `
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { PassThrough } from "node:stream";
+import { run } from "node:test";
+import { tap } from "node:test/reporters";
+
+const [file, timeout, tallyUrl] = process.argv.slice(2);
+if (!existsSync(file)) process.exit(1);
+const { default: tally } = await import(tallyUrl);
+const events = run({ files: [resolve(file)], forceExit: true, timeout: Number(timeout) });
+events.on("test:summary", ({ file, success }) => {
+  if (file === undefined && !success) process.exitCode = 1;
+});
+const tapEvents = events.pipe(new PassThrough({ objectMode: true }));
+const tallyEvents = events.pipe(new PassThrough({ objectMode: true }));
+const writeTap = async () => {
+  for await (const chunk of tap(tapEvents)) {
+    if (!process.stdout.write(chunk)) await once(process.stdout, "drain");
+  }
+};
+const [receipt] = await Promise.all([Array.fromAsync(tally(tallyEvents)), writeTap()]);
+process.stdout.write(receipt.join(""));
+`;
+
+function literalNodeTestCommand(command: string, args: readonly string[], home: string, file: string) {
+  const runner = join(home, "literal-node-test.mjs");
+  writeFileSync(runner, LITERAL_NODE_TEST_RUNNER, { flag: "wx", mode: 0o600 });
+  const timeout = args.find((arg) => arg.startsWith("--test-timeout="))!.slice("--test-timeout=".length);
+  const tally = args.find((arg) => arg.startsWith("--test-reporter=data:"))!.slice("--test-reporter=".length);
+  const imports = args.flatMap((arg, index) => {
+    if (arg === "--import") return [arg, args[index + 1]];
+    return arg.startsWith("--import=") ? [arg] : [];
+  });
+  return lowPriorityCommand(command, [...imports, runner, file, timeout, tally]);
+}
+
 /** One proof child's argv and env, with its throwaway HOME made (`rmd-proof-home-*`) and the cleanup that removes it. */
 function prepareProofChild(command: string, args: readonly string[], cwd: string, vitestSlot?: TestSlotLease): PreparedProofChild {
   if (!existsSync(cwd)) throw new ProofCwdMissingError(cwd);
-  const child = proofChildCommand(command, args, undefined, undefined, vitestSlot);
   const home = makeTempDir("proof-home");
   const cleanup = () => rmSync(home, { recursive: true, force: true });
   const env = proofChildEnv(home);
   try {
+    const literal = command === "node" ? literalNodeTestTarget(args) : undefined;
+    const child = literal === undefined ? proofChildCommand(command, args, undefined, undefined, vitestSlot)
+      : literalNodeTestCommand(command, args, home, literal);
     const status = proofSandboxStatus();
     if (status.mode === "unavailable") throw new ProofSandboxUnavailableError(status.reason);
     if (status.mode !== "bwrap") {
@@ -4122,7 +4166,7 @@ export function execWhitelistedProof(
     const { stdout, tallyText } = splitProofOutput(args, runChild());
     // Read before every verdict: an unfinished file can hide the very failure, or the very title, the verdict reads.
     const unfinished = whitelisted.kind === "test"
-      ? unfinishedProofRun(args, cwd, tallyText, whitelisted.encodedTestFile ? preflightFiles : undefined)
+      ? unfinishedProofRun(args, cwd, tallyText, literalNodeTestTarget(args) === undefined ? undefined : preflightFiles)
       : undefined;
     if (whitelisted.nameFiltered) {
       const outcome = vitestNameFiltered ? vitestNameFilteredOutcome(stdout) : nameFilteredOutcome(stdout);

@@ -438,6 +438,34 @@ test("W1-T15040 criterion 2: a reported suite with brackets runs exactly that fi
   assert.equal(parseWhitelistedProof(`unit test: file encoded:${Buffer.from(vitest).toString("base64url")}`, target), null);
 });
 
+test("W1-T15040 criterion 2: reported braces and other literal suite punctuation survive grading", async (t) => {
+  const repo = makeRuntimeFixture();
+  t.after(() => repo.cleanup());
+  mkdirSync(join(repo.dir, "test", "rules"));
+  const names = ["case{1}.test.ts", "case{1,2}.test.ts", "stars*.test.ts", "hash#.test.ts"];
+  const suites = names.map((name) => `test/rules/${name}`);
+  const cleanTest = 'import {test} from "node:test"; test("literal suite filename", () => {});\n';
+  for (const suite of suites) writeFileSync(join(repo.dir, suite), cleanTest);
+  writeFileSync(join(repo.dir, "test/rules/case1.test.ts"), 'throw new Error("brace expansion ran the wrong suite");\n');
+
+  const { criteria } = await mainRepairRevertCriteria({ offendingSha: "abc123" }, { testFiles: [...suites, SUITE] }, async (text) => {
+    const proof = parseWhitelistedProof(text);
+    assert.ok(proof);
+    if (proof.label === SUITE) return "discriminates";
+    assert.equal(await execWhitelistedProofAsync(proof, repo.dir), "pass", proof.label);
+    return "unknown";
+  });
+  assert.deepEqual(criteria.map(({ proof }) => parseWhitelistedProof(proof)?.label), [...suites, SUITE]);
+
+  const cli = execFileSync(process.execPath, ["--import", "tsx", join(REPO_ROOT, "src/check-proof-main.ts"), criteria[1]!.proof], {
+    cwd: repo.dir, encoding: "utf8",
+  });
+  assert.match(cli, /parse:\s+OK — kind=test/);
+  const failing = suites[1]!;
+  writeFileSync(join(repo.dir, failing), 'import {test} from "node:test"; test("literal suite fails", () => { throw new Error("fixture failure"); });\n');
+  assert.equal(await execWhitelistedProofAsync(parseWhitelistedProof(criteria[1]!.proof)!, repo.dir), "fail");
+});
+
 test("W1-T15040 criterion 2: a discriminating restored-line anchor keeps even a sole failed reported suite", async () => {
   const request = { offendingSha: "abc123" };
   const path = "src/helper.ts";
