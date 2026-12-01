@@ -25209,6 +25209,7 @@ export function orderPendingReviewsNeedsPersonLast<T extends { pr: Pick<OpenPrVi
   needsPerson?: (pr: T["pr"]) => boolean,
   queuedAt?: (pr: T["pr"]) => string | undefined,
   expedited?: (pr: T["pr"]) => boolean,
+  now: number = systemClock.now(),
 ): T[] {
   // W1-T14073: the same eligibility key the light pass ranks on, so both passes pick the same first PR.
   const createdMs = (job: T): number | undefined => {
@@ -25217,20 +25218,38 @@ export function orderPendingReviewsNeedsPersonLast<T extends { pr: Pick<OpenPrVi
     const parsed = Date.parse(raw);
     return Number.isNaN(parsed) ? undefined : parsed;
   };
-  const group = (job: T): number => reviewOrderGroup(job.pr, needsPerson, expedited);
+  // W1-T15565: a needs-person review stays after every other (W1-T11153); an expedited one outranks by weight, not group.
+  const last = (job: T): number => needsPerson?.(job.pr) ? 1 : 0;
   return [...jobs].sort((a, b) => {
-    const ga = group(a);
-    const gb = group(b);
-    if (ga !== gb) return ga - gb;
+    const la = last(a);
+    const lb = last(b);
+    if (la !== lb) return la - lb;
     const ta = createdMs(a);
     const tb = createdMs(b);
-    if (ta !== undefined && tb !== undefined && ta !== tb) return ta - tb;
+    if (ta !== undefined && tb !== undefined) {
+      const byWait = reviewWaitScore(now - tb, expedited?.(b.pr) === true) - reviewWaitScore(now - ta, expedited?.(a.pr) === true);
+      if (byWait !== 0) return byWait;
+      if (ta !== tb) return ta - tb;
+    } else {
+      // An unkeyed review keeps today's order: expedited first, then the PR number, which is monotone with creation
+      // (W1-T1218).
+      const ea = expedited?.(a.pr) === true ? 0 : 1, eb = expedited?.(b.pr) === true ? 0 : 1;
+      if (ea !== eb) return ea - eb;
+    }
     return a.pr.prNumber - b.pr.prNumber;
   });
 }
 
-function reviewOrderGroup<T>(pr: T, needsPerson?: (pr: T) => boolean, expedited?: (pr: T) => boolean): number {
-  return (needsPerson?.(pr) ? 2 : 0) + (expedited?.(pr) ? 0 : 1);
+/** W1-T15565 — how much more an expedited review's wait counts than an ordinary one's: the memory admission's
+ *  review-over-build ratio (HOST_MEMORY_PRIORITY_PROPOSAL classWeight review 3 : implement 1). A PROPOSAL. */
+export const REVIEW_EXPEDITE_WEIGHT = 3;
+/** W1-T15565 — how fast a review's wait raises its rank, as the memory admission ages its waiters. A PROPOSAL. */
+export const REVIEW_AGING_PER_MINUTE = 0.05;
+
+/** W1-T15565 — weight times aged wait, as {@link priorityScore} ranks memory waiters: monotone in wait, so every
+ *  eligible review eventually outranks any expedited one that became eligible after it, with no fixed bound. */
+export function reviewWaitScore(waitMs: number, expedited: boolean): number {
+  return (expedited ? REVIEW_EXPEDITE_WEIGHT : 1) * (1 + REVIEW_AGING_PER_MINUTE * Math.max(0, waitMs) / 60_000);
 }
 
 function reviewExpediteShare(width: number): number {
@@ -27001,7 +27020,7 @@ async function runSweepPinned(
   const fullNeedsPerson = needsPersonPredicate(ledgerLines);
   const fullQueuedAt = reviewInputQueuedAt(ledgerLines, now);
   const orderedFullReviews = orderPendingReviewsNeedsPersonLast((fullReviewCandidates ?? []).map((candidate) => ({ pr: candidate })),
-    fullNeedsPerson, fullQueuedAt, reviewIsExpedited);
+    fullNeedsPerson, fullQueuedAt, reviewIsExpedited, now);
   const reviewsAtWidth = (width: number) => {
     const fits = withinReviewExpediteShare(reviewIsExpedited, reviewExpediteShare(width) - expeditedReviewsInFlight());
     return orderedFullReviews.filter(({ pr }) => fits(pr)).slice(0, plannedFullReviews(width))
@@ -32914,7 +32933,7 @@ async function runSweepPinned(
   const overtakenReviews = fullRepairAdmission?.overtaken() ?? new Set<number>(); // W1-T9582
   const overtakenJobs = pendingReviews.filter((job) => overtakenReviews.has(job.pr.prNumber));
   const orderedReviews = orderPendingReviewsNeedsPersonLast(pendingReviews.filter((job) => !overtakenReviews.has(job.pr.prNumber)), fullNeedsPerson,
-    fullQueuedAt, reviewIsExpedited);
+    fullQueuedAt, reviewIsExpedited, now);
   type ReviewLane = { jobs: typeof orderedReviews; next: number; stop?: string; cls: ReviewLaneClass };
   // W1-T14903: while the pass's pinned snapshot has no room for a build and this review, a re-review of an
   // already-judged head waits, so the build lane is admitted before it; first reviews are never held here.
@@ -35950,16 +35969,22 @@ export function selectReviewAdmissions(
   // admitted before it; a first review of a head never waits on memory here.
   const rest = eligible.filter((pr) => !reviewsInPlanLane(pr) && !(yieldReReviews && reReviewYieldsForBuild(pr, ledgerLines)));
 
-  const oldestFirst = (a: OpenPrView, b: OpenPrView): number => {
-    const ka = Date.parse(queuedAt?.(a) ?? reviewAdmissionKey(a));
-    const kb = Date.parse(queuedAt?.(b) ?? reviewAdmissionKey(b));
-    const aa = Number.isNaN(ka) ? -Infinity : now - ka;
-    const ab = Number.isNaN(kb) ? -Infinity : now - kb;
-    return ab !== aa ? ab - aa : a.prNumber - b.prNumber;
+  // W1-T15565: within the needs-person split, an expedited head outranks by REVIEW_EXPEDITE_WEIGHT times its aged wait,
+  // never absolutely, so a stream of fresher expedited heads cannot starve an older ordinary one.
+  const order = (laneExpedited?: ReviewExpedited) => {
+    const rank = (pr: OpenPrView): { waited: number; score: number } => {
+      const key = Date.parse(queuedAt?.(pr) ?? reviewAdmissionKey(pr));
+      const expedite = laneExpedited?.(pr) === true;
+      // An unparseable key has no measured wait: it ranks after every keyed head, an expedited one first.
+      return Number.isNaN(key) ? { waited: -Infinity, score: expedite ? -1 : -2 } : { waited: now - key, score: reviewWaitScore(now - key, expedite) };
+    };
+    return (a: OpenPrView, b: OpenPrView): number => {
+      const last = (needsPerson?.(a) ? 1 : 0) - (needsPerson?.(b) ? 1 : 0);
+      if (last !== 0) return last;
+      const ra = rank(a), rb = rank(b);
+      return rb.score - ra.score || (rb.waited !== ra.waited ? rb.waited - ra.waited : a.prNumber - b.prNumber);
+    };
   };
-
-  const order = (laneExpedited?: ReviewExpedited) => (a: OpenPrView, b: OpenPrView): number =>
-    reviewOrderGroup(a, needsPerson, laneExpedited) - reviewOrderGroup(b, needsPerson, laneExpedited) || oldestFirst(a, b);
   const planFilings = filings.sort(order()).slice(0, Math.max(0, planLaneWidth));
   const spawning = rest.sort(order(expedited)).filter(withinReviewExpediteShare(expedited, expeditedSlots))
     .slice(0, Math.max(0, reviewWidth));
@@ -35992,7 +36017,7 @@ export function lightPassEarlyReviewBatch(
   const queuedAt = reviewInputQueuedAt(lines, now);
   const needsPerson = hasExpedite ? needsPersonPredicate(lines) : undefined;
   const inQueueOrder = (prs: readonly OpenPrView[]): OpenPrView[] =>
-    orderPendingReviewsNeedsPersonLast(prs.map((pr) => ({ pr })), needsPerson, queuedAt, reviewIsExpedited).map(({ pr }) => pr);
+    orderPendingReviewsNeedsPersonLast(prs.map((pr) => ({ pr })), needsPerson, queuedAt, reviewIsExpedited, now).map(({ pr }) => pr);
   if (delayed.length === 0) return inQueueOrder(earlyCandidates);
   const oldestDelayed = inQueueOrder(delayed)[0]!;
   return (hasExpedite ? inQueueOrder(earlyCandidates) : earlyCandidates)
