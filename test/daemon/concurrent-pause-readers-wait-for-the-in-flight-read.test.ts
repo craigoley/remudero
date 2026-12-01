@@ -50,16 +50,15 @@ const read = (): string[] => ["ls-remote", "origin", sharedPauseRef()];
 const markerPath = (dir: string): string => join(dir, `${createHash("sha256").update(ORIGIN).digest("hex").slice(0, 24)}.json.inflight`);
 const markers = (dir: string): string[] => (existsSync(dir) ? readdirSync(dir).filter((n) => n.endsWith(".inflight")) : []);
 /** Another process's claim, made `ageMs` before `now`. */
-function claimAs(dir: string, now: number, ageMs: number, pid = 1): void {
+function claimAs(dir: string, now: number, ageMs: number): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  writeFileSync(markerPath(dir), JSON.stringify({ claimedAtMs: now - ageMs, pid }), { mode: 0o600 });
+  writeFileSync(markerPath(dir), JSON.stringify({ claimedAtMs: now - ageMs, pid: 1 }), { mode: 0o600 });
 }
 /** An in-process reader on a fake clock whose waits run `onSleep` (the other process's work) instead of sleeping. */
 function fakeReader(ctx: { root: string; dir: string }, onSleep: (clock: { now: number; sleeps: number }) => void, wrap?: (c: SharedPauseReadCache) => SharedPauseReadCache) {
   const clock = { now: 1_000_000, sleeps: 0 };
   const opts = { dir: ctx.dir, originUrl: ORIGIN, clock: { ...fixedClock(0), now: () => clock.now } };
-  const cache = sharedPauseReadCache(ctx.root, { ...opts, sleep: () => { clock.sleeps += 1; onSleep(clock); },
-    sleepAsync: async () => { clock.sleeps += 1; onSleep(clock); } })!;
+  const cache = sharedPauseReadCache(ctx.root, { ...opts, sleepAsync: async () => { clock.sleeps += 1; onSleep(clock); } })!;
   const peer = sharedPauseReadCache(ctx.root, opts)!;
   return { clock, peer, deps: realSharedPauseGitDeps(ctx.root, wrap ? wrap(cache) : cache) };
 }
@@ -96,8 +95,9 @@ async function untilReady(root: string, names: string[]): Promise<void> {
   }
 }
 
-for (const mode of ["sync", "async"] as const) {
-  test(`W1-T15603 criterion 1: two processes missing the verdict together run one git ls-remote (${mode})`, { timeout: 120_000 }, async () => {
+{
+  const mode = "async";
+  test("W1-T15603 criterion 1: two processes missing the verdict together run one git ls-remote", { timeout: 120_000 }, async () => {
     await withFakeGit({ delayS: 1 }, async (ctx) => {
       const names = [`${mode}-a`, `${mode}-b`];
       const results = names.map((n) => reader(ctx, mode, n));
@@ -114,11 +114,11 @@ for (const mode of ["sync", "async"] as const) {
 
 test("W1-T15603 criterion 2: a reader behind a fresh in-flight marker answers from the holder's verdict", async () => {
   await withFakeGit({}, async (ctx) => {
-    for (const mode of ["sync", "async"] as const) {
-      const holderResult = { status: 0, stdout: `from-holder-${mode}\n` };
+    {
+      const holderResult = { status: 0, stdout: "from-holder\n" };
       const r = fakeReader(ctx, (clock) => { if (clock.sleeps === 2) { r.peer.write(holderResult); rmMarker(ctx.dir); } });
       claimAs(ctx.dir, r.clock.now, 0);
-      const got = mode === "sync" ? r.deps.run(read()) : await r.deps.runAsync!(read());
+      const got = await r.deps.runAsync!(read());
       assert.ok(r.clock.sleeps >= 2, "positive control: the reader really waited on the marker");
       assert.deepEqual(got, holderResult, "the reader returned the holder's verdict");
       assert.equal(ctx.reads(), 0, "the reader started no ls-remote");
@@ -148,15 +148,15 @@ test("W1-T15603 criterion 3: a stale marker, a lost verdict or a timed-out wait 
     // The holder never finishes: the waiter stops at the git timeout and reads the origin itself.
     r = fakeReader(ctx, (clock) => { clock.now += SHARED_PAUSE_GIT_TIMEOUT_MS / 4; });
     claimAs(ctx.dir, r.clock.now, 0);
-    assert.equal(r.deps.run(read()).status, 128);
+    assert.equal((await r.deps.runAsync!(read())).status, 128);
     assert.equal(r.clock.sleeps, 4, "the waiter stopped at the git timeout");
     assert.equal(ctx.reads(), 3);
     rmMarker(ctx.dir);
     r.peer.drop();
 
-    // A synchronous reader never waits on its own process's claim, which only its blocked event loop could finish.
-    r = fakeReader(ctx, () => assert.fail("a sync reader never waits on its own process"));
-    claimAs(ctx.dir, r.clock.now, 0, process.pid);
+    // A synchronous reader never waits (a blocking wait would freeze its event loop): behind a live claim it reads itself.
+    r = fakeReader(ctx, () => assert.fail("a sync reader never waits"));
+    claimAs(ctx.dir, r.clock.now, 0);
     assert.equal(r.deps.run(read()).status, 128);
     assert.equal(ctx.reads(), 4);
     rmMarker(ctx.dir);

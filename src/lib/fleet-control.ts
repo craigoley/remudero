@@ -350,11 +350,11 @@ export interface SharedPauseReadCache {
   /** Forget the verdict, so the next reader on the host reads the origin again (a push here just moved the ref). */
   drop(): void;
   /** W1-T15603: claim the host's one in-flight read. `holder` reads the origin and must `release`; `waiter` found a
-   *  fresh claim by another process and should {@link SharedPauseReadCache.awaitVerdict} instead. */
+   *  live claim and should {@link SharedPauseReadCache.awaitVerdictAsync} instead. A `sync` caller is never a waiter:
+   *  a blocking wait would freeze its event loop (the daemon-loop sync-spawn census), so it reads the origin itself. */
   claim(mode?: "sync" | "async"): SharedPauseClaim;
   /** The verdict the in-flight holder writes, or undefined once its claim is gone without one or has passed
    *  {@link SHARED_PAUSE_GIT_TIMEOUT_MS}: the caller then reads the origin itself. */
-  awaitVerdict(): { status: number; stdout: string } | undefined;
   awaitVerdictAsync(): Promise<{ status: number; stdout: string } | undefined>;
 }
 
@@ -420,7 +420,7 @@ function originUrlOf(commonDir: string): string | undefined {
  * No url (no origin, or git unreadable) or no directory leaves every read direct, exactly as before.
  */
 export function sharedPauseReadCache(repoRoot: string, opts: { dir?: string; clock?: Clock; originUrl?: string; env?: NodeJS.ProcessEnv;
-  sleep?: (ms: number) => void; sleepAsync?: (ms: number) => Promise<void> } = {}): SharedPauseReadCache | undefined {
+  sleepAsync?: (ms: number) => Promise<void> } = {}): SharedPauseReadCache | undefined {
   // Read from the checkout's files, never a git spawn: this runs on the daemon loop (W1-T9660's sync-spawn census).
   const commonDir = opts.dir !== undefined && opts.originUrl !== undefined ? undefined : gitCommonDirOf(repoRoot);
   const env = opts.env ?? process.env;
@@ -433,12 +433,10 @@ export function sharedPauseReadCache(repoRoot: string, opts: { dir?: string; clo
   const path = join(dir, `${createHash("sha256").update(url).digest("hex").slice(0, 24)}.json`);
   const uid = process.getuid?.();
   const marker = `${path}.inflight`;
-  const sleep = opts.sleep ?? ((ms: number) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); });
   const sleepAsync = opts.sleepAsync ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   /** When the in-flight claim was made; "none" with no marker, "malformed" for this user's unreadable one, "foreign"
    *  for a marker this process must not judge or touch (another user's, or not a regular file). */
   const claimedAt = (): number | "none" | "malformed" | "foreign" => {
-    markerPid = undefined;
     let fd: number;
     try {
       fd = openSync(marker, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
@@ -449,8 +447,7 @@ export function sharedPauseReadCache(repoRoot: string, opts: { dir?: string; clo
     try {
       const st = fstatSync(fd);
       if (!st.isFile() || (uid !== undefined && st.uid !== uid)) return "foreign";
-      const claim = JSON.parse(readFileSync(fd, "utf8")) as { claimedAtMs?: unknown; pid?: unknown };
-      markerPid = claim.pid;
+      const claim = JSON.parse(readFileSync(fd, "utf8")) as { claimedAtMs?: unknown };
       return typeof claim.claimedAtMs === "number" ? claim.claimedAtMs : "malformed";
     } catch {
       return "malformed"; // deliberate: a marker of ours with no readable claim time is abandoned, so it is replaced
@@ -461,7 +458,6 @@ export function sharedPauseReadCache(repoRoot: string, opts: { dir?: string; clo
   /** A claim another process may still be serving: younger than the git timeout that bounds its read. */
   const live = (at: number | "none" | "malformed" | "foreign"): boolean => typeof at === "number" && now() - at < SHARED_PAUSE_GIT_TIMEOUT_MS;
   let ownClaimMs: number | undefined;
-  let markerPid: unknown;
   const create = (): "created" | "exists" | "unavailable" => {
     let fd: number;
     try {
@@ -533,22 +529,13 @@ export function sharedPauseReadCache(repoRoot: string, opts: { dir?: string; clo
       const first = create();
       if (first !== "exists") return first === "created" ? holder : unclaimed;
       const at = claimedAt();
-      // A synchronous wait blocks this process's event loop, so it must never wait on this process's own async read.
-      if (live(at)) return mode === "sync" && markerPid === process.pid ? unclaimed : { kind: "waiter" };
+      if (live(at)) return mode === "sync" ? unclaimed : { kind: "waiter" };
       // Never judge or remove a marker this user did not write: read the origin unclaimed, exactly as before W1-T15603.
       if (at === "foreign") return unclaimed;
       // An abandoned claim (its holder outlived the git timeout, or died mid-write): replace it. Racers get one winner.
       remove();
       const second = create();
       return second === "exists" ? { kind: "waiter" } : second === "created" ? holder : unclaimed;
-    },
-    awaitVerdict() {
-      const since = now();
-      for (;;) {
-        const step = waitStep(since);
-        if (step !== "wait") return step;
-        sleep(SHARED_PAUSE_WAIT_POLL_MS);
-      }
     },
     async awaitVerdictAsync() {
       const since = now();
@@ -596,12 +583,8 @@ export function realSharedPauseGitDeps(repoRoot: string, cache: SharedPauseReadC
     if (!cache || !isPauseRead(args)) return direct(args);
     const fresh = cache.read();
     if (fresh) return fresh;
-    // W1-T15603: one in-flight read per host; a reader behind it takes its verdict instead of starting another.
+    // W1-T15603: claim the one in-flight read so async readers can wait on it; this sync reader never waits.
     const claim = cache.claim("sync");
-    if (claim.kind === "waiter") {
-      const shared = cache.awaitVerdict();
-      if (shared) return shared;
-    }
     try {
       const read = direct(args);
       cache.write(read);
@@ -628,7 +611,8 @@ export function realSharedPauseGitDeps(repoRoot: string, cache: SharedPauseReadC
       if (!cache || !isPauseRead(args)) return directAsync(args);
       const fresh = cache.read();
       if (fresh) return fresh;
-      const claim = cache.claim();
+      // W1-T15603: one in-flight read per host; an async reader behind it takes its verdict instead of starting another.
+      const claim = cache.claim("async");
       if (claim.kind === "waiter") {
         const shared = await cache.awaitVerdictAsync();
         if (shared) return shared;
