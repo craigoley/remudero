@@ -27207,8 +27207,21 @@ async function runSweepPinned(
   }
 
   /** The detached fix dispatch: hosted as a run child when the installed host takes it (`evidence` names the decision to carry),
-   *  otherwise started in this process and handed to the registry a restart drains. */
+   *  otherwise started in this process and handed to the registry a restart drains. W1-T15482: it owns `claim` until
+   *  `claim.run` or the registry takes it, so a throw before then (a ledger read failing at the review-in-flight check)
+   *  releases the key; the release is idempotent, so a path that already released or handed it on is unchanged. */
   async function detachFixDispatch(pr: OpenPrView,
+    work: (onPhase: DetachedFixPhaseObserver, decided?: FixDispatchEvidence) => Promise<unknown>, claim: DetachedFixClaim,
+    dedupeKey?: string, evidence?: FixDispatchEvidence): Promise<string | undefined> {
+    try {
+      return await startDetachedFixDispatch(pr, work, claim, dedupeKey, evidence);
+    } catch (error) {
+      claim.release();
+      throw error;
+    }
+  }
+
+  async function startDetachedFixDispatch(pr: OpenPrView,
     work: (onPhase: DetachedFixPhaseObserver, decided?: FixDispatchEvidence) => Promise<unknown>, claim: DetachedFixClaim,
     dedupeKey?: string, evidence?: FixDispatchEvidence): Promise<string | undefined> {
     // W1-T15005: decide here, in the sweep that holds the review mutex, before a fix child is started: a child's own mutex
