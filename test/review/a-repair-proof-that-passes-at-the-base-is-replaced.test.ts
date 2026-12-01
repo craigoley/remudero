@@ -371,6 +371,23 @@ test("W1-T15040 criterion 2: new proof labels inside existing Acceptance claims 
   assert.deepEqual(parseAcceptanceBlock(renderAcceptanceBlock(criteria)), criteria);
 });
 
+test("W1-T15040 criterion 2: worker-authored repairs still replace proofs introduced for reverts", () => {
+  const proofs = [
+    "file state: absent in src/lib/review.ts",
+    "byte grep: YWJj in marker.txt",
+    `unit test file: encoded:${Buffer.from(SUITE).toString("base64url")}`,
+  ];
+  const path = "src/helper.ts";
+  for (const proof of proofs) {
+    assert.ok(parseWhitelistedProof(proof), proof);
+    const body = `Acceptance:\n- verify the repair | ${proof}\n`;
+    const verdict = mainRepairAcceptanceFor({ body, diffText: diffOf(path, [CODE]) });
+    assert.ok("defect" in verdict && verdict.resolution === "rewritten", proof);
+    assert.deepEqual(verdict.inert, [proof]);
+    assert.deepEqual(parseAcceptanceBlock(verdict.body).map(({ proof }) => proof), [`grep: ${CODE} in ${path}`]);
+  }
+});
+
 test("W1-T15040 criterion 2: stale proof candidates with no fallback anchor leave a revert without a proof", async () => {
   const revertDiff = ["diff --git a/README.md b/README.md", "--- a/README.md", "+++ b/README.md", "@@ -1 +0,0 @@", "-an add-only merge"].join("\n");
   const request = { offendingSha: "abc123" };

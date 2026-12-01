@@ -1358,13 +1358,15 @@ function stripCodeSpan(s: string): string {
   return m ? m[2].trim() : s;
 }
 
-function matchesLegacyDialectPrefix(s: string): boolean {
-  return DIALECT_TEST_RE.test(s) || DIALECT_GREP_RE.test(s) || DIALECT_DEMO_RE.test(s);
+/** The proof labels used by worker-authored repair bodies before tracked-file proof support. */
+export function isLegacyDialectPrefixed(proof: string): boolean {
+  const text = proof.trim();
+  return DIALECT_TEST_RE.test(text) || DIALECT_GREP_RE.test(text) || DIALECT_DEMO_RE.test(text);
 }
 
 /** Does this text already lead with a dialect label? Used to keep the bare form on its fast path. */
 function matchesDialectPrefix(s: string): boolean {
-  return matchesLegacyDialectPrefix(s) || DIALECT_TEST_FILE_RE.test(s) || BYTE_GREP_DIALECT.test(s) || FILE_STATE_DIALECT.test(s);
+  return isLegacyDialectPrefixed(s) || DIALECT_TEST_FILE_RE.test(s) || BYTE_GREP_DIALECT.test(s) || FILE_STATE_DIALECT.test(s);
 }
 /** The project's own `test` script glob (package.json) — reused verbatim so a
  * name-filtered run scopes to exactly the suite `npm test` would run. */
@@ -9683,7 +9685,7 @@ function acceptanceSeparator(item: string): { index: number; width: number } | n
   const yieldsExecutableProof = (sep: { index: number; width: number }): boolean => {
     const rhs = item.slice(sep.index + sep.width).trim();
     // Keep the historical separator choices. New proof forms use the fallback separator or a proof continuation.
-    return rhs.length > 0 && (matchesLegacyDialectPrefix(rhs) || matchesLegacyDialectPrefix(stripCodeSpan(rhs)));
+    return rhs.length > 0 && (isLegacyDialectPrefixed(rhs) || isLegacyDialectPrefixed(stripCodeSpan(rhs)));
   };
   const legacy = { index: bare, width: 1 };
   if (yieldsExecutableProof(legacy)) return legacy;

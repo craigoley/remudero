@@ -1,4 +1,4 @@
-import { isDemonstrationProof, isDialectPrefixed, parseAcceptanceBlock, parseWhitelistedProof } from "./review.js";
+import { isDemonstrationProof, isLegacyDialectPrefixed, parseAcceptanceBlock, parseWhitelistedProof } from "./review.js";
 
 // W1-T8625: the `grep:` rules, true of the executor whoever writes the proof, worded ONCE and spread into both
 // grammars below.
@@ -10,6 +10,9 @@ const GREP_PROOF_DIALECT_RULES: readonly string[] = [
   "  satisfies it — restate it positively: grep the text your change ADDS, never what it removes.",
   "  A `grep:` PATTERN must never contain ` in ` — the parser splits on the LAST ` in ` before a",
   "  path-like token, so a pattern carrying those words mis-splits into a different pattern and path.",
+];
+
+const TRACKED_PROOF_DIALECT_RULES: readonly string[] = [
   "  Tracked-file checks use `file state: absent in <path>` or `file state: line-count <N> b<base64url UTF-8 line> in <path>`.",
   "  The latter counts exact physical lines in a tracked text file. Use `b` for a blank line and count zero to prove absence.",
   "  A long line can use `h<SHA-256 of the original line bytes>` instead of its literal encoding. `file state: entry <Git mode> <object ID> in <path>` checks both fields of a tracked Git entry.",
@@ -38,6 +41,7 @@ export const ACCEPTANCE_PROOF_GRAMMAR: readonly string[] = [
   "  yet: the path form parses NOW and executes that file once someone implements it, while a test",
   "  title you invent would match zero tests forever. The path need not exist yet.",
   ...GREP_PROOF_DIALECT_RULES,
+  ...TRACKED_PROOF_DIALECT_RULES,
 ];
 
 /**
@@ -62,8 +66,9 @@ export const PR_BODY_ACCEPTANCE_GRAMMAR: readonly string[] = [
 ];
 
 /**
- * W1-T8625 — a PR body's Acceptance proofs the reviewer will NOT execute, in block order (`[]` when all execute or
- * there is no block). The ONE helper every lane checking a body it opened uses (W1-T8572 reuses it), with
+ * W1-T8625 — a worker-authored repair body's inert proofs in block order (`[]` when all execute or there is no block).
+ * This check uses the repair prompt's original dialect. The revert opener builds and grades its own proof block.
+ * This is the helper for repair lanes checking worker-written bodies, with
  * plan-proposals.ts's falsifier test: `parseWhitelistedProof(...) === null` alone misses dialect-less prose naming a
  * test path, which its W1-T65 legacy bare-path match accepts. It parses the body itself, because
  * `acceptanceAuthorTimeCheck`'s trailer arm returns before it reads the block.
@@ -71,5 +76,5 @@ export const PR_BODY_ACCEPTANCE_GRAMMAR: readonly string[] = [
 export function inertAcceptanceProofs(body: string): string[] {
   return parseAcceptanceBlock(body)
     .map((c) => c.proof ?? "")
-    .filter((p) => !isDialectPrefixed(p) || isDemonstrationProof(p) || parseWhitelistedProof(p) === null);
+    .filter((p) => !isLegacyDialectPrefixed(p) || isDemonstrationProof(p) || parseWhitelistedProof(p) === null);
 }
