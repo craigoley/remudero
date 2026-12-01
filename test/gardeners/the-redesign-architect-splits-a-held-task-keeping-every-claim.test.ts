@@ -122,7 +122,17 @@ test("W1-T15406 criterion 2: a split is refused when a claim is dropped or dupli
   assert.match(refuse({ ...goodSplit, children: [goodSplit.children[0]!, { ...goodSplit.children[1]!, criteria: [4] }] }) ?? "", /criterion 4, which the task does not have/);
   assert.match(refuse(goodSplit, false) ?? "", /only an ops record splits/);
   assert.equal(refuse(goodSplit), undefined);
+  const invariantText = record().replace("  design: |", "  design: |\n    INVARIANT c-holds: the c behavior remains intact");
+  const invariantTask = parseTasksFromYaml(invariantText, OPS_SHARD)[0]!;
+  assert.match(redesignSplitRefusal(invariantTask, goodSplit, true) ?? "", /design invariant c-holds cannot be split across children/);
   // Through the pass: no minter refuses and lands nothing; a public record is refused at judgement.
+  let invariantReservations = 0;
+  const incompatible = fixture(t, answer({ verdict: "split", ...goodSplit }), undefined, invariantText);
+  incompatible.overrides.prepareSplitMinter = async () => (branch) => { invariantReservations++; return `W1-T${branch.length}`; };
+  await runGardenAsync(redesignGardenSpec(incompatible.deps, incompatible.overrides, incompatible.seam), incompatible.deps);
+  assert.deepEqual(incompatible.landed, []);
+  assert.equal(invariantReservations, 0, "an invariant-incompatible split is rejected before reserving child ids");
+  assert.ok(incompatible.rows.some((r) => r.step === "redesign.judged" && r.outcome === "refused" && /design invariant c-holds/.test(String(r.reason))));
   const malformed = fixture(t, answer({ verdict: "split", reason: "bad children", children: null }));
   await runGardenAsync(redesignGardenSpec(malformed.deps, malformed.overrides, malformed.seam), malformed.deps);
   assert.deepEqual(malformed.landed, []);
@@ -163,19 +173,26 @@ test("W1-T15406 criterion 3: invariant:split-keeps-every-claim — every partiti
     const acceptanceHeader = `  acceptance:${eol}`;
     const items = layout.slice(layout.indexOf(acceptanceHeader) + acceptanceHeader.length, layout.indexOf("  design: |"));
     const commented = layout.replace(acceptanceHeader, `  acceptance: # criteria follow${eol}${eol}    # Applies to the original task.${eol}`);
-    const raw = items.split(/(?=^ {4}- )/m);
-    for (const parts of partitions) {
-      const split: RedesignSplit = { reason: "r", children: parts.map((criteria) => ({ criteria, files: ["src/a.ts"], amendment: "x" })) };
-      const ids = parts.map((_, i) => `W1-T${900 + i}`);
-      const draft = applyRedesignSplit(commented, OPS_SHARD, split, "0123456789abcdef", ids, "2026-11-30");
-      assert.ok(!("refused" in draft), JSON.stringify(draft));
-      assert.ok(draft.parent.startsWith(header));
-      assert.equal(parseTasksFromYaml(draft.parent, OPS_SHARD)[0]!.moved_from, `remudero@${PIN}`);
-      assert.ok(draft.children.every((child) => parseTasksFromYaml(child.text, child.rel)[0]!.moved_from === undefined));
-      const carried = draft.children.map((c) => c.text.slice(c.text.indexOf("  acceptance:\n") + "  acceptance:\n".length, c.text.indexOf("  amendment: |")));
-      const byIndex = new Map<number, string>();
-      parts.forEach((criteria, i) => { const pieces = carried[i]!.split(/(?=^ {4}- )/m); [...criteria].sort().forEach((n, k) => byIndex.set(n, pieces[k]!)); });
-      assert.deepEqual([1, 2, 3].map((n) => byIndex.get(n)), raw, `${JSON.stringify(parts)} keeps every item's bytes`);
+    const aligned = commented.replace(/^    - /gm, "  - ").replace(/^      /gm, "    ");
+    for (const [source, markerIndent] of [[commented, 4], [aligned, 2]] as const) {
+      const raw = items.split(/(?=^ {4}- )/m).map((item) => item.replace(/^    # The next claim wraps\.\r?\n/m, ""));
+      const sourceItems = markerIndent === 4 ? raw : raw.map((item) => item.replace(/^    - /gm, "  - ").replace(/^      /gm, "    "));
+      for (const parts of partitions) {
+        const split: RedesignSplit = { reason: "r", children: parts.map((criteria) => ({ criteria, files: ["src/a.ts"], amendment: "x" })) };
+        const ids = parts.map((_, i) => `W1-T${900 + i}`);
+        const draft = applyRedesignSplit(source, OPS_SHARD, split, "0123456789abcdef", ids, "2026-11-30");
+        assert.ok(!("refused" in draft), JSON.stringify(draft));
+        assert.ok(draft.parent.startsWith(header));
+        assert.equal(parseTasksFromYaml(draft.parent, OPS_SHARD)[0]!.moved_from, `remudero@${PIN}`);
+        assert.ok(draft.children.every((child) => parseTasksFromYaml(child.text, child.rel)[0]!.moved_from === undefined));
+        const carried = draft.children.map((c) => c.text.slice(c.text.indexOf("  acceptance:\n") + "  acceptance:\n".length, c.text.indexOf("  amendment: |")));
+        const byIndex = new Map<number, string>();
+        parts.forEach((criteria, i) => {
+          const pieces = carried[i]!.split(/(?=^ {2,4}- claim:)/m);
+          [...criteria].sort().forEach((n, k) => byIndex.set(n, pieces[k]!));
+        });
+        assert.deepEqual([1, 2, 3].map((n) => byIndex.get(n)), sourceItems, `${JSON.stringify(parts)} keeps every item's bytes at indent ${markerIndent}`);
+      }
     }
   }
 });

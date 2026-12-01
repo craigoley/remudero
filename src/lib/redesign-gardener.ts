@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, posix } from "node:path";
+import { isMap, isSeq, parseDocument } from "yaml";
 
 import { backlogEvidence, backlogLandingGuard, judgeBacklog, ownProofsHoldOnMain, satisfiedByMainFromRows, type BacklogDisposition } from "./backlog-gardener.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
@@ -535,6 +536,18 @@ export function redesignSplitRefusal(task: Task, split: RedesignSplit, isOpsReco
   }
   const missing = Array.from({ length: count }, (_, i) => i + 1).filter((n) => !seen.has(n));
   if (missing.length > 0) return `criterion ${missing.join(", ")} is in no child`;
+  // A design invariant is a task-wide linter obligation. Because split criteria have exactly one
+  // owner, copying that design to multiple children would leave at least one child without its
+  // required invariant claim. Keep the normal task lint unchanged and refuse this incompatible
+  // partition before any child ids are reserved or any landing is submitted.
+  const invariantSlugs = [...(task.design ?? "").matchAll(/^[ \t]*INVARIANT[ \t]+([a-z0-9][a-z0-9-]*)[ \t]*:/gm)].map((m) => m[1]!);
+  for (const slug of invariantSlugs) {
+    const owners = (task.acceptance ?? []).flatMap((criterion, index) =>
+      new RegExp(`\\binvariant:${slug}\\b`).test(criterion.claim) ? [index + 1] : []);
+    if (owners.length !== 1 || split.children.some((child) => !child.criteria.includes(owners[0]!))) {
+      return `design invariant ${slug} cannot be split across children while each child keeps the parent's design and each criterion has one owner`;
+    }
+  }
   return undefined;
 }
 
@@ -574,14 +587,23 @@ export function applyRedesignSplit(
   const idAt = lines.findIndex((line) => /^- id:/.test(line));
   if (idAt === -1) return { refused: "the shard does not open with its record's id" };
   const blocks = topLevelBlocks(lines.slice(idAt + 1));
-  const acceptance = blocks.find((b) => b.key === "acceptance");
-  if (acceptance === undefined || !/^ {2}acceptance:[ \t]*(?:#[^\r]*)?\r?$/.test(acceptance.lines[0]!)) return { refused: "the task has no block-list acceptance:" };
+  const document = parseDocument(text, { keepSourceTokens: true });
+  if (document.errors.length > 0 || !isSeq(document.contents) || !isMap(document.contents.items[0])) {
+    return { refused: "the task has no parseable block-list acceptance:" };
+  }
+  const acceptancePair = document.contents.items[0].items.find((pair) => pair.key?.value === "acceptance");
+  if (acceptancePair === undefined || !isSeq(acceptancePair.value) || acceptancePair.value.flow) {
+    return { refused: "the task has no block-list acceptance:" };
+  }
+  // Read the actual YAML sequence nodes instead of assuming their dash markers are indented four
+  // spaces. YAML permits the markers to align with `acceptance:`; node ranges keep each source
+  // item's original spelling, folding, indentation and line endings intact.
   const items: string[][] = [];
-  for (const line of acceptance.lines.slice(1)) {
-    if (/^ {4}- /.test(line)) items.push([line]);
-    else if (items.length > 0 && (line.trim() === "" || /^ {4,}#/.test(line) || /^ {6}/.test(line))) items.at(-1)!.push(line);
-    else if (items.length === 0 && (line.trim() === "" || /^ {4,}#/.test(line))) continue;
-    else return { refused: "the acceptance block is not one item per criterion" };
+  for (const item of acceptancePair.value.items) {
+    const range = item.range;
+    if (range === null) return { refused: "the acceptance block is not one item per criterion" };
+    const lineStart = text.lastIndexOf("\n", range[0] - 1) + 1;
+    items.push([text.slice(lineStart, range[1]).replace(/\n$/, "")]);
   }
   const criteria = task.acceptance ?? [];
   if (items.length !== criteria.length) return { refused: "the acceptance block is not one item per criterion" };
