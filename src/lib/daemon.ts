@@ -5,7 +5,7 @@ import { GH_CHECK_IDENTITY_UNREADABLE } from "./poll-read-retry.js";
 import { computeFlowAllocation, createFlowAllocationReader, readFlowAllocationMode, type FlowAllocationReading } from "./flow-allocation.js";
 import type { DaemonHandoff, HandoffAttempt } from "./daemon-handoff.js";
 import { dirname, join } from "node:path";
-import { defaultInstance, defaultMemoryLedgerLocation } from "./host-memory-ledger.js";
+import { defaultInstance, defaultMemoryLedgerLocation, flowWorkerLaunchHold } from "./host-memory-ledger.js";
 import type { LedgerRecord } from "./retro.js";
 import type { ReleaseEvidence } from "./operator-release.js";
 /** Scheduler core (W1-T12a): headless loop; launchd lives in lib/launchd.ts (W1-T12b).
@@ -9580,7 +9580,9 @@ export async function runDaemon(
         } else {
           for (const other of waiting) await deferJob(other, "lane reserved by another job");
           const flow = claimBuildFlow(inFlight);
-          if (flow.reason !== undefined) {
+          const hold = flow.reason ?? flow.slot?.run(() => flowWorkerLaunchHold("implement"));
+          if (hold !== undefined) {
+            flow.slot?.release();
             await deferJob(job, "flow allocation");
           } else {
             targetJobDeferrals.delete(job.origin);

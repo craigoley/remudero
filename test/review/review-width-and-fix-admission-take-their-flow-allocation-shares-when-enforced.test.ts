@@ -348,6 +348,64 @@ test("a settled entry removed during occupancy scanning cannot hide live reviews
   assert.equal((await sweep(at, "core", "full", [pr(104)])).started, 0, "an unreadable registry cannot open another slot");
 });
 
+test("first flow publication trims queued claims before live and committed reviews", t => {
+  const { dir, publish } = fixture(t);
+  const location = { dir, scope: "local" as const };
+  const budget = policy.reviewCapacity.hostWorkerBudget;
+  const read = createFlowAllocationReader({ dir });
+  const pin = (now: number) => sweepModule.readSweepFlowPlan({
+    now, snapshots: read(now).snapshots, hostWorkerBudget: budget, wipLimit: policy.wipLimit,
+    location, readOccupancy: () => read(now),
+  });
+  const opened = [["core", 3], ["peer", 4]].flatMap(([name, count]) =>
+    Array.from({ length: Number(count) }, () => openMemoryReservation({ workerClass: "review" }, {
+      location: () => location, instance: () => ({ name: String(name), hostUnique: true }),
+    })));
+  for (const hold of opened) t.after(hold.releaseOccupancy);
+  const committed = sweepModule.publishPendingSweepFlowWorker(location, "peer", "review");
+  const waiting = sweepModule.publishPendingSweepFlowWorker(location, "late", "review");
+  assert.ok(committed && waiting);
+  t.after(committed.release);
+  t.after(waiting.release);
+  assert.equal(committed.start(() => undefined), undefined);
+  assert.equal(committed.start(() => assert.fail("an existing commitment needs no second decision")), undefined);
+
+  publish(NOW);
+  assert.equal(pin(NOW), undefined);
+  const at = NOW + MINUTE;
+  publish(at);
+  const allocation = pin(at);
+  assert.ok(allocation);
+  const reviews = (alloc: NonNullable<ReturnType<typeof pin>>) => alloc.instances.map(row => [row.instance, row.shares.review]);
+  assert.deepEqual(reviews(allocation), [["core", 3], ["peer", 5], ["late", 0]]);
+  assert.equal(sweepModule.readPendingSweepFlowClaims(location).find(claim => claim.instance === "peer")?.committed, true);
+  assert.equal(waiting.start(() => "no review room"), "no review room");
+  assert.equal(sweepModule.readPendingSweepFlowClaims(location).find(claim => claim.instance === "late")?.committed, undefined);
+
+  const extra = openMemoryReservation({ workerClass: "review" }, {
+    location: () => location, instance: () => ({ name: "peer", hostUnique: true }),
+  });
+  t.after(extra.releaseOccupancy);
+  const renewalAt = at + 3 * MINUTE;
+  publish(at + 2 * MINUTE);
+  assert.equal(pin(renewalAt), undefined, "never publish a fresh plan that would under-allocate existing workers");
+  extra.releaseOccupancy();
+  const broken = join(dir, "broken.json");
+  writeFileSync(broken, "!");
+  assert.equal(pin(renewalAt), undefined, "publication waits for a readable occupancy census");
+  unlinkSync(broken);
+  const recovered = pin(renewalAt);
+  assert.ok(recovered);
+  assert.deepEqual(reviews(recovered), [["core", 3], ["peer", 5], ["late", 0]]);
+
+  waiting.release();
+  assert.match(String(waiting.start(() => undefined)), /slot disappeared/);
+  const blocked = sweepModule.publishPendingSweepFlowWorker(location, "late", "review");
+  assert.ok(blocked);
+  t.after(blocked.release);
+  assert.match(String(sweepModule.withSweepFlowAdmissionLock(() => blocked.start(() => undefined), location)), /admission-lock-held/);
+});
+
 test("a pending flow slot and its registered worker count once through handoff", t => {
   const { dir, publish } = fixture(t);
   publish(NOW, "core");

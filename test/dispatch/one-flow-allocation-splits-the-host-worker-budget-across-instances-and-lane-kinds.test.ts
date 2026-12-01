@@ -97,19 +97,23 @@ test("an enforced plan reserves live workers even when their publisher is missin
     ["core", { build: 1, review: 4, fix: 1 }],
     ["draining", { build: 0, review: 1, fix: 0 }],
   ]);
-  preserveOccupiedFlowSlots(allocations, occupied, 8, 24);
+  assert.equal(preserveOccupiedFlowSlots(allocations, occupied, 8, 24), true);
   assert.deepEqual(allocations.map(row => [row.instance, shareTotal(row.shares)]), [["core", 6], ["peer", 1], ["draining", 1]]);
   assert.equal(allocations.find(row => row.instance === "draining")?.build_held, true);
 
-  const overBudget = desired();
+  const renewed = desired();
+  occupied.set("draining", { build: 0, review: 2, fix: 0 });
+  const queued = new Map([["queued", { build: 0, review: 1, fix: 0 }]]);
+  assert.equal(preserveOccupiedFlowSlots(renewed, occupied, 8, 24, queued), true);
+  assert.deepEqual(renewed.find(row => row.instance === "core")?.shares, occupied.get("core"));
+  assert.deepEqual(renewed.find(row => row.instance === "draining")?.shares, occupied.get("draining"));
+  assert.equal(shareTotal(renewed.find(row => row.instance === "queued")!.shares), 0);
+  assert.equal(renewed.reduce((sum, row) => sum + shareTotal(row.shares), 0), 8);
+
   occupied.set("draining", { build: 0, review: 3, fix: 0 });
-  preserveOccupiedFlowSlots(overBudget, occupied, 8, 24);
-  assert.equal(overBudget.reduce((sum, row) => sum + shareTotal(row.shares), 0), 8);
-  for (const { instance, shares } of overBudget) {
-    for (const lane of ["build", "review", "fix"] as const) {
-      assert.ok(shares[lane] <= (occupied.get(instance)?.[lane] ?? 0), `${instance} ${lane} has room for a new worker`);
-    }
-  }
+  const overBudget = desired();
+  assert.equal(preserveOccupiedFlowSlots(overBudget, occupied, 8, 24), false);
+  assert.deepEqual(overBudget, desired(), "an over-budget host cannot publish shares below the live floor");
 });
 
 function snapshotWriter(root: string) {

@@ -24018,7 +24018,7 @@ export function readSweepFlowPlan(input: {
   wipLimit: number;
   location?: ReturnType<typeof defaultMemoryLedgerLocation>;
   readOnly?: boolean;
-  readOccupancy?: () => Pick<FlowAllocationReading, "snapshots" | "registeredFlowClaims" | "occupiedByInstance">;
+  readOccupancy?: () => Pick<FlowAllocationReading, "snapshots" | "registeredFlowClaims" | "occupiedByInstance" | "occupancy_read_error">;
 }): SweepFlowPlan | undefined {
   const { now, snapshots, hostWorkerBudget, wipLimit, readOnly, location = defaultMemoryLedgerLocation() } = input;
   const path = join(location.dir, ".sweep-flow-allocation");
@@ -24046,15 +24046,18 @@ export function readSweepFlowPlan(input: {
     const current = new Set(instances.map(({ instance }) => instance));
     const expiresAt = Math.min(...next.filter(sample => current.has(sample.instance))
       .map(sample => sample.publishedAt + 2 * (sample.passIntervalMs ?? 0)));
+    let allocation: SweepFlowPlan | undefined;
     if (instances.length > 0) {
-      // Ownership and the renewed shares are derived under the same host lock used by new claims.
+      // The shared transaction distinguishes reservations already published from claims still waiting.
       const claims = readPendingSweepFlowClaims(location);
       const live = input.readOccupancy?.();
-      const pending = countPendingSweepFlowWorkers(claims, live?.registeredFlowClaims);
-      const occupied = sweepFlowOccupancy(live?.snapshots ?? snapshots, pending, live?.occupiedByInstance);
-      preserveOccupiedFlowSlots(instances, occupied, hostWorkerBudget, wipLimit);
+      const pending = countPendingSweepFlowWorkers(claims.filter(claim => !claim.committed), live?.registeredFlowClaims);
+      const committed = countPendingSweepFlowWorkers(claims.filter(claim => claim.committed), live?.registeredFlowClaims);
+      const running = sweepFlowOccupancy(live?.snapshots ?? snapshots, committed, live?.occupiedByInstance);
+      if (live?.occupancy_read_error === undefined && preserveOccupiedFlowSlots(instances, running, hostWorkerBudget, wipLimit, pending)) {
+        allocation = { expiresAt, instances };
+      }
     }
-    const allocation = instances.length === 0 ? undefined : { expiresAt, instances };
     writeAtomic(path, `${JSON.stringify({ schema: 1, samples: next, plan: allocation })}\n`);
     return allocation;
   }, location);
@@ -24103,6 +24106,8 @@ export function withSweepFlowAdmissionLock<T>(action: () => T, location: ReturnT
 export interface SweepFlowWorkerClaim {
   release: () => void;
   run<T>(operation: () => T): T;
+  /** Recheck under the same lock that publishes plans, then protect the launch until it registers. */
+  start: (check: () => string | undefined) => string | undefined;
 }
 
 export function publishPendingSweepFlowWorker(location: ReturnType<typeof defaultMemoryLedgerLocation>,
@@ -24114,9 +24119,28 @@ export function publishPendingSweepFlowWorker(location: ReturnType<typeof defaul
   const path = inflightLockPath(dir, owner.run_id);
   if (!publishFixRoundFile(path, JSON.stringify(owner))) return undefined;
   let released = false;
+  let committed = false;
+  const start: SweepFlowWorkerClaim["start"] = check => {
+    if (committed) return undefined;
+    try {
+      return withMemoryAdmissionLock(() => {
+        const hold = check();
+        if (hold !== undefined) return hold;
+        committed = writeAtomic(path, JSON.stringify({ ...owner, committed: true }), {
+          beforeRename: () => sameFixClaim(readInflightLock(dir, owner.run_id), owner),
+        });
+        return committed ? undefined : `flow allocation ${lane} slot disappeared before launch — worker remains queued`;
+      }, location);
+    } catch (error) {
+      const reason = `flow allocation ${lane} launch held (${String(error)}) — worker remains queued`;
+      return reason;
+    }
+  };
   return {
+    start,
     run: operation => withFlowWorkerClaim({ id: owner.run_id, instance, dir: location.dir,
-      workerClass: lane === "build" ? "implement" : lane, beforeLaunch }, operation),
+      workerClass: lane === "build" ? "implement" : lane,
+      beforeLaunch: beforeLaunch && (published => start(() => beforeLaunch(published))) }, operation),
     release: () => {
       if (released) return;
       releaseOwnedFixClaim(path, owner);
@@ -24125,7 +24149,7 @@ export function publishPendingSweepFlowWorker(location: ReturnType<typeof defaul
   };
 }
 
-type PendingSweepFlowClaim = { id: string; lane: PendingSweepFlowLane; instance: string };
+type PendingSweepFlowClaim = { id: string; lane: PendingSweepFlowLane; instance: string; committed?: true };
 
 export function readPendingSweepFlowClaims(location = defaultMemoryLedgerLocation()): PendingSweepFlowClaim[] {
   const pending: PendingSweepFlowClaim[] = [];
@@ -24141,12 +24165,12 @@ export function readPendingSweepFlowClaims(location = defaultMemoryLedgerLocatio
     for (const name of files) {
       if (!/^[a-f0-9-]{36}\.lock$/.test(name)) continue;
       const claim = reclaimStaleLock(join(dir, name), {
-        parseHolder: raw => parseInflightLockInfo(raw) as (InflightLockInfo & { instance?: string }) | null,
+        parseHolder: raw => parseInflightLockInfo(raw) as (InflightLockInfo & { instance?: string; committed?: true }) | null,
         // A sibling container's PID belongs to its namespace, even when its hostname looks like a container ID.
         isStale: holder => isHolderStale(holder, { isPidAlive: defaultIsPidAlive, inContainer: () => false }),
       });
       if (claim.outcome !== "live" || claim.holder.instance === undefined) continue;
-      pending.push({ id: claim.holder.run_id, lane, instance: claim.holder.instance });
+      pending.push({ id: claim.holder.run_id, lane, instance: claim.holder.instance, committed: claim.holder.committed });
     }
   }
   return pending;
@@ -25833,6 +25857,8 @@ async function runSweepPinned(
             onPhase?.(phase, wait);
           }, control);
         const slot = fixAdmissionLocks.get(fixCapacityKey(pr))?.flowSlot;
+        const hold = slot?.start(() => sweepFlowLaunchHold(deps, policy, "fix"));
+        if (hold !== undefined) return { roundNotRun: true, reason: hold };
         return slot === undefined ? dispatch() : slot.run(dispatch);
       } finally {
         sweepDeps.log?.("sweep.fix.prepare_timing", { pr_number: pr.prNumber, stage: "dispatch-call",
@@ -27620,7 +27646,7 @@ async function runSweepPinned(
       const slot = heldAdmission?.flowSlot;
       const launchHostedFix = () => host.spawnFix!({ pr: { prNumber: pr.prNumber, headSha: pr.headSha, taskId: escalationTaskIdFor(pr) },
         fixKey: claim.fixKey, envelope, onPending,
-        beforeLaunch: slot && (published => flowHold = sweepFlowLaunchHold(deps, policy, "fix", published)),
+        beforeLaunch: slot && (published => flowHold = slot.start(() => sweepFlowLaunchHold(deps, policy, "fix", published))),
         reviewInFlight: () => {
           const checked = readReviewAtFixDispatch(pr, deps.ledgerPath, undefined, true);
           envelope.evidence.reviewInFlight = checked;
@@ -27720,7 +27746,7 @@ async function runSweepPinned(
       }
     }
     const flowSlot = fixAdmissionLocks.get(fixCapacityKey(pr))?.flowSlot;
-    const flowHold = flowSlot && sweepFlowLaunchHold(deps, policy, "fix");
+    const flowHold = flowSlot?.start(() => sweepFlowLaunchHold(deps, policy, "fix"));
     if (flowHold !== undefined) {
       claim.release();
       return flowHold;
@@ -32577,9 +32603,10 @@ async function runSweepPinned(
               wait_ms: gap.waitMs, attempt: gap.attempt, ...(gap.site === undefined ? {} : { site: gap.site }),
             }),
           });
-          await (flowSlot.claim === undefined ? post() : flowSlot.claim.run(() =>
+          const slot = flowSlot.claim;
+          await (slot === undefined ? post() : slot.run(() =>
             reviewFlowLaunchCheck.run({
-              check: published => sweepFlowLaunchHold(deps, policy, "review", published),
+              check: published => slot.start(() => sweepFlowLaunchHold(deps, policy, "review", published)),
               held: reason => { standDownReason = reason; acted = false; },
             }, post)));
           if (standDownReason === undefined) noteReviewDuration(performance.now() - reviewStartedAtMs);

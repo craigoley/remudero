@@ -116,53 +116,58 @@ export function computeFlowAllocation(input: {
   return { mode: input.mode ?? "shadow", host_worker_budget: input.hostWorkerBudget, instances, ignored_instances: ignored, unallocated };
 }
 
-/** Keep live work inside the published plan before offering its spare slots to new work. */
-export function preserveOccupiedFlowSlots(instances: InstanceAllocation[], occupied: ReadonlyMap<string, Record<FlowLane, number>>,
-  hostWorkerBudget: number, wipLimit: number): void {
+/** Reserve live work first, then pending launches and finally unused desired capacity.
+ * A plan cannot represent inherited live work above the host budget. */
+export function preserveOccupiedFlowSlots(instances: InstanceAllocation[], running: ReadonlyMap<string, Record<FlowLane, number>>,
+  hostWorkerBudget: number, wipLimit: number, pending: ReadonlyMap<string, Record<FlowLane, number>> = new Map()): boolean {
+  let runningTotal = 0;
+  for (const counts of running.values()) for (const lane of LANES) runningTotal += counts[lane];
+  if (runningTotal > hostWorkerBudget) return false;
+
   const represented = new Set(instances.map(row => row.instance));
-  for (const [instance, inFlight] of occupied) {
-    if (represented.has(instance) || LANES.every(lane => inFlight[lane] === 0)) continue;
+  for (const instance of new Set([...running.keys(), ...pending.keys()])) {
+    if (represented.has(instance) || LANES.every(lane => (running.get(instance)?.[lane] ?? 0) + (pending.get(instance)?.[lane] ?? 0) === 0)) continue;
     instances.push({
-      instance, shares: laneCounts(), in_flight: inFlight, open_pull_requests: 0, in_flight_target: wipLimit, build_held: true,
+      instance, shares: laneCounts(), in_flight: null, open_pull_requests: 0, in_flight_target: wipLimit, build_held: true,
     });
   }
-  const lanes: Array<{ row: InstanceAllocation; lane: FlowLane; floor: number }> = [];
+  const lanes: Array<{ row: InstanceAllocation; lane: FlowLane; live: number; requested: number }> = [];
   let reserved = 0;
   for (const row of instances) {
-    const live = occupied.get(row.instance);
-    if (live !== undefined) row.in_flight = live;
-    const local = LANES.map(lane => ({ row, lane, floor: live?.[lane] ?? 0 }));
-    let increase = 0;
-    for (const { lane, floor } of local) {
-      increase += Math.max(0, floor - row.shares[lane]);
-      row.shares[lane] = Math.max(row.shares[lane], floor);
+    const live = running.get(row.instance);
+    const starting = pending.get(row.instance);
+    const local = LANES.map(lane => ({ row, lane, live: live?.[lane] ?? 0, requested: (live?.[lane] ?? 0) + (starting?.[lane] ?? 0) }));
+    if (live !== undefined || starting !== undefined) {
+      const counts = laneCounts();
+      for (const { lane, requested } of local) counts[lane] = requested;
+      row.in_flight = counts;
     }
-    // Shift unused slots within this instance before taking room from its peers.
-    local.sort((a, b) => (row.shares[b.lane] - b.floor) - (row.shares[a.lane] - a.floor));
-    for (const { lane, floor } of local) {
-      const move = Math.min(row.shares[lane] - floor, increase);
+    let increase = 0;
+    for (const { lane, requested } of local) {
+      increase += Math.max(0, requested - row.shares[lane]);
+      row.shares[lane] = Math.max(row.shares[lane], requested);
+    }
+    // Move spare slots within each instance before taking idle capacity from its peers.
+    local.sort((a, b) => (row.shares[b.lane] - b.requested) - (row.shares[a.lane] - a.requested));
+    for (const { lane, requested } of local) {
+      const move = Math.min(row.shares[lane] - requested, increase);
       row.shares[lane] -= move;
       increase -= move;
       reserved += row.shares[lane];
     }
     lanes.push(...local);
   }
-  // The desired shares already fit the budget. A higher live floor only takes otherwise idle slots.
-  const surplus = lanes.map(entry => ({ ...entry, free: entry.row.shares[entry.lane] - entry.floor }));
-  surplus.sort((a, b) => b.free - a.free);
-  for (const { row, lane, free } of surplus) {
-    if (reserved <= hostWorkerBudget) return;
-    const relinquished = Math.min(free, reserved - hostWorkerBudget);
-    row.shares[lane] -= relinquished;
-    reserved -= relinquished;
+  for (const floor of ["requested", "live"] as const) {
+    const surplus = lanes.map(entry => ({ ...entry, free: entry.row.shares[entry.lane] - entry[floor] }));
+    surplus.sort((a, b) => b.free - a.free);
+    for (const { row, lane, free } of surplus) {
+      if (reserved <= hostWorkerBudget) return true;
+      const relinquished = Math.min(free, reserved - hostWorkerBudget);
+      row.shares[lane] -= relinquished;
+      reserved -= relinquished;
+    }
   }
-  // An inherited over-budget host can only drain. Keep every allocation at or below its live count.
-  for (const { row, lane } of lanes) {
-    if (reserved <= hostWorkerBudget) return;
-    const relinquished = Math.min(row.shares[lane], reserved - hostWorkerBudget);
-    row.shares[lane] -= relinquished;
-    reserved -= relinquished;
-  }
+  return true;
 }
 
 /** The mode is an optional policy row, in the same value/origin form as sweep.laneGovernor.mode. */
