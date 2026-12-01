@@ -214,6 +214,29 @@ test("W1-T15446 criterion 3: a store argument the writer would not resolve is am
   assert.equal(existsSync(join(privateHome, ".claude", "written")), true);
 });
 
+test("W1-T15446 criterion 3: a private .claude whose projects links to the store is the store's writer", linux, async (t) => {
+  const { root, home, env } = writerFixture();
+  // W1-T15510's worker HOME: a real, private .claude holding only a projects link to the store.
+  const workerHome = join(root, "private-claude-home");
+  mkdirSync(join(workerHome, ".claude"), { recursive: true });
+  mkdirSync(join(home, "projects"));
+  symlinkSync(join(home, "projects"), join(workerHome, ".claude", "projects"));
+  const command = [home, "bash", "-c", ': > "$HOME/.claude/projects/written"; : > "$HOME/.claude/private"'];
+  assert.deepEqual(await startFixture(t, writer, command, { ...env, HOME: workerHome }).closed, [0, null]);
+  assert.equal(existsSync(join(home, "projects", "written")), true, "the transcript reaches the store");
+  assert.equal(existsSync(join(home, "private")), false, "everything else stays in the private .claude");
+});
+
+test("W1-T15446 criterion 3: a private projects directory outside the store is refused", linux, async (t) => {
+  const { root, home, env } = writerFixture();
+  const workerHome = join(root, "unlinked-claude-home");
+  mkdirSync(join(workerHome, ".claude", "projects"), { recursive: true });
+  mkdirSync(join(home, "projects"));
+  const command = [home, "bash", "-c", ': > "$HOME/.claude/projects/written"'];
+  assert.deepEqual(await startFixture(t, writer, command, { ...env, HOME: workerHome }).closed, [75, null]);
+  assert.equal(existsSync(join(workerHome, ".claude", "projects", "written")), false, "the payload never ran");
+});
+
 /** The native Claude Code binary the SDK ships for this platform: the real writer, not a stand-in. */
 function nativeClaude(): string {
   const require = createRequire(import.meta.url);

@@ -21,7 +21,9 @@ if [[ "$config" != /* ]]; then
   echo 'Usage: rmd-claude-transcript-writer.sh /absolute/claude-config-dir command [arg ...]' >&2
   exit 64
 fi
-store="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}"
+# The writer's own config dir. It may be the store itself (the whole .claude
+# linked) or a private dir whose projects/ alone links to the store (W1-T15510).
+writer_dir="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}"
 lock="$config/.rmd-transcript-writers.lock"
 pin="$config/.rmd-transcript-writers.lock-id"
 stable_file() {
@@ -30,17 +32,27 @@ stable_file() {
   attrs="$(lsattr -d -- "$1" 2>/dev/null)" || return 1
   [[ "${attrs%% *}" == *i* ]]
 }
+# The invariant the archive exclusion needs: the writer's transcripts are the
+# store's transcripts. Before the first transcript neither projects/ exists yet,
+# and the CLI creates it in its config dir, so that dir must then be the store.
+transcripts_in_store() {
+  if [ -e "$writer_dir/projects" ] || [ -L "$writer_dir/projects" ]; then
+    [ -d "$config/projects" ] && [ "$writer_dir/projects" -ef "$config/projects" ]
+  else
+    [ ! -e "$config/projects" ] && [ "$(stat -Lc '%d:%i' -- "$writer_dir" 2>/dev/null)" = "$config_id" ]
+  fi
+}
 if ! stable_file "$pin" || ! exec 7<"$pin" || ! IFS=' ' read -r config_id lock_id extra <&7 ||
    ! [[ "$config_id" =~ ^[0-9]+:[0-9]+$ && "$lock_id" =~ ^[0-9]+:[0-9]+$ ]] ||
    [ -n "$extra" ] || IFS= read -r extra <&7 || [ -n "$extra" ] ||
    [ "$(stat -Lc '%d:%i' -- "$config" 2>/dev/null)" != "$config_id" ] ||
-   [ "$(stat -Lc '%d:%i' -- "$store" 2>/dev/null)" != "$config_id" ] ||
+   ! transcripts_in_store ||
    ! stable_file "$lock" || ! exec 8<"$lock" ||
    [ "$(stat -Lc '%d:%i' -- /dev/fd/8 2>/dev/null)" != "$lock_id" ] || ! flock -s 8 ||
    ! stable_file "$pin" || [ ! "$pin" -ef /dev/fd/7 ] ||
    ! stable_file "$lock" || [ ! "$lock" -ef /dev/fd/8 ] ||
    [ "$(stat -Lc '%d:%i' -- "$config" 2>/dev/null)" != "$config_id" ] ||
-   [ "$(stat -Lc '%d:%i' -- "$store" 2>/dev/null)" != "$config_id" ]; then
+   ! transcripts_in_store; then
   echo 'Claude transcript writer refused: cannot hold the shared store lock' >&2
   exit 75
 fi
