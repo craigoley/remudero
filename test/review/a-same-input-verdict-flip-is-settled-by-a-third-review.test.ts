@@ -27,7 +27,7 @@ const PR21047_SECOND = sample(1);
 
 type Sample = string | Error | { subtype: string };
 
-async function review(t: TestContext, samples: Sample[], requireSemanticReview = true) {
+async function review(t: TestContext, samples: Sample[], requireSemanticReview = true, shadowSelected = false) {
   const repo = gitRepo({ scope: t, kind: "review-flip" });
   mkdirSync(join(repo.dir, "src"));
   writeFileSync(join(repo.dir, "src/marker.ts"), "export const ONE = 1;\nexport const TWO = 2;\nexport const THREE = 3;\n");
@@ -47,7 +47,7 @@ async function review(t: TestContext, samples: Sample[], requireSemanticReview =
     const candidate = `the markers are present (${n})`;
     const digest = reviewDecisionDigest({ headSha, diff, report: candidate, body: candidate, acceptance, declaredFiles: task.files });
     const decisionDigest = requiredSemanticDecisionDigest(digest, requireSemanticReview);
-    if (!shadowJudgeSampled(`review:${prUrl}:${headSha}:${decisionDigest}`)) {
+    if (shadowJudgeSampled(`review:${prUrl}:${headSha}:${decisionDigest}`) === shadowSelected) {
       report = candidate;
       break;
     }
@@ -134,6 +134,12 @@ test("W1-T15413 criterion 2: a flipped criterion takes a third sample and the ma
   assert.deepEqual(unmet(held.verdict), [2], "only the criterion a majority failed is unmet");
   assert.match(held.verdict.criteria[1]!.reason, /does not do what the claim says \(2\)/, "the majority sample's reason");
 
+  const wrappedPass = [PR21047_FIRST, `${pass(1)}\nREVIEW_VERDICT 2:\nPASS\n${pass(3)}`, sample()];
+  const wrapped = await review(t, wrappedPass);
+  assert.deepEqual((wrapped.settled[0]!.votes as string[][])[1], ["fail", "pass", "pass"]);
+  assert.equal(wrapped.verdict.state, "success", "a wrapped majority PASS survives the publication gate");
+  assert.equal(wrapped.posted[0]?.state, "success");
+
   const advisoryNoMajority = await review(t, [PR21047_FIRST, { subtype: "error_max_turns" }, sample()], false);
   assert.deepEqual(advisoryNoMajority.settled[0]!.settled, ["pass", "none", "pass"]);
   assert.equal(advisoryNoMajority.posted.length, 0, "advisory mode cannot let the proof floor post a no-majority PASS");
@@ -191,8 +197,8 @@ test("W1-T15413: each settled criterion carries history evidence from its majori
 });
 
 test("W1-T15413 criterion 3: a passing first sample posts with no extra sample", async (t) => {
-  const r = await review(t, [sample()]);
-  assert.equal(r.spawns.length, 1);
+  const r = await review(t, [sample()], true, true);
+  assert.equal(r.spawns.length, 1, "even a production shadow-selected key takes one reviewer sample");
   assert.equal(r.settled.length, 0);
   assert.equal(r.verdict.state, "success");
   assert.equal(r.posted[0]?.state, "success");

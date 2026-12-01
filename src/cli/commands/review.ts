@@ -2247,8 +2247,15 @@ export async function runReview(host: ReviewCommandHost, args: {
             : { assignment_unavailable_reason: "assignment-not-observed" }),
           ...(reviewerFields.routed_model || !reviewerAssignment ? {} : { routed_model: reviewerAssignment.selected.model }),
         });
-        // W1-T12145: a calibration case starts no shadow judge; its spend would skip the pass's idle gate and cap.
-        if (!args.calibrationCase) await runShadowJudge({
+        // W1-T15413 (owner ruling 2026-11-30, "Third review on a flip, majority wins"): a failing semantic judgment is
+        // asked again on this same snapshot, prompt and proofs before anything posts; a disagreement takes a third
+        // sample and each criterion's majority stands. Two samples on a fail and three on a flip ARE the ruling, not
+        // a tunable bound. Only the semantic judgment is sampled: the proofs already ran and stand.
+        const usable = (result: WorkerResult) => result.subtype === "success" && !result.apiError && !result.isError;
+        const first = semanticSample(reviewerFindingText, criteria.length, usable(reviewer));
+        // A passing first semantic sample is final. In particular, a production shadow-selected key must not
+        // dispatch an independent reviewer that acts as an unrecorded second sample after this decision.
+        if (!args.calibrationCase && sampleFails(first)) await runShadowJudge({
           surface: "review", key: `${prUrl}:${headSha}:${decisionDigest}`,
           primaryMount: args.reviewerMount!, primaryDecision: candidateSemantic,
           primaryServedModel: reviewer.servedModel ?? reviewer.routedModel ?? null,
@@ -2274,12 +2281,6 @@ export async function runReview(host: ReviewCommandHost, args: {
             };
           },
         });
-        // W1-T15413 (owner ruling 2026-11-30, "Third review on a flip, majority wins"): a failing semantic judgment is
-        // asked again on this same snapshot, prompt and proofs before anything posts; a disagreement takes a third
-        // sample and each criterion's majority stands. Two samples on a fail and three on a flip ARE the ruling, not
-        // a tunable bound. Only the semantic judgment is sampled: the proofs already ran and stand.
-        const usable = (result: WorkerResult) => result.subtype === "success" && !result.apiError && !result.isError;
-        const first = semanticSample(reviewerFindingText, criteria.length, usable(reviewer));
         if (usable(reviewer) && sampleFails(first)) {
           const samples = [first];
           const sessions: (string | null)[] = [reviewer.sessionId ?? null];
@@ -2314,7 +2315,10 @@ export async function runReview(host: ReviewCommandHost, args: {
           semantic = settled.semantic;
           semanticClauses = settled.clauses;
           reviewerUnable = settled.unable;
-          settledVerdictLines = settled.lines.flat();
+          // The parser accepts wrapped verdicts that the raw token scanner does not. Build replay/publication
+          // evidence from the canonical settled vote so a majority PASS cannot disappear at the gate.
+          settledVerdictLines = settled.settledVotes.flatMap((vote, i) =>
+            vote === "none" ? [] : [`REVIEW_VERDICT ${i + 1}: ${vote === "pass" ? "PASS" : vote === "fail" ? "FAIL" : "UNABLE"}`]);
           settledHistoryEvidence = settled.historyEvidence;
           // A disputed criterion with no majority verdict always needs another review, beside a peer FAIL too.
           settledRequiresCompleteVerdicts = settledRequiresCompleteVerdictsOf(settled);
