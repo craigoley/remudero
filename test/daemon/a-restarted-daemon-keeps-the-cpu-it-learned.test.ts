@@ -14,7 +14,7 @@ import { test } from "node:test";
 import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import {
-  defaultLaneGovernorPorts, DISPATCH_LANE_CPU_CLASS, fitLaneCpu, initialLaneCpuLearner, LANE_CPU_LEARNER_FILE,
+  defaultLaneGovernorPorts, DISPATCH_LANE_CPU_CLASS, fitLaneBound, fitLaneCpu, initialLaneCpuLearner, LANE_CPU_LEARNER_FILE,
   laneCpuPayload, laneTarget, learnLaneCpu, readLaneCpu, loadLaneCpuLearner, publishLaneCpuBound, relabelLaneCpu, REVIEW_LANE_CPU_CLASS,
   saveLaneCpuLearner, type LaneCpuLearnerState, type LaneGovernorPorts, type RunningLane,
 } from "#src/lib/lane-governor.js";
@@ -60,6 +60,21 @@ test("W1-T15426 criterion 2: a busy host with no idle interval still yields a fi
   assert.equal(row.lane_cpu_fit_bound, 3, "the fit's bound: (8 - 1.5) / 2");
   assert.equal(row.lane_cpu_fit_intervals, 6);
   assert.deepEqual(row.lane_cpu_fit_per_lane, { implement: 2, review: 0.5 });
+
+  // An exact integer quotient the elimination lands a few ulps under: cpu.stat reads 2.5, 4 and 4.5 CPUs at build and
+  // review counts (1,1), (2,1) and (2,2) on 8 CPUs. The fit is baseline 0.5 and 1.5 per build, so (8 - 0.5) / 1.5 = 5,
+  // where the raw floating quotient 4.99999... would floor to 4.
+  const exact: LaneCpuLearnerState = { idle: [], perClass: {}, intervals: [
+    { counts: { implement: 1, review: 1 }, cpus: 2.5 }, { counts: { implement: 2, review: 1 }, cpus: 4 },
+    { counts: { implement: 2, review: 2 }, cpus: 4.5 }] };
+  const exactRow = laneCpuPayload(exact, 8, "fresh");
+  assert.equal(exactRow.lane_cpu_fit_baseline, 0.5);
+  assert.deepEqual(exactRow.lane_cpu_fit_per_lane, { implement: 1.5, review: 0.5 });
+  assert.equal(exactRow.lane_cpu_fit_bound, 5, "the fit's bound: (8 - 0.5) / 1.5, not floored to 4 by rounding");
+  // The snap forgives only the fit's own rounding: a quotient genuinely short of an integer still floors.
+  assert.equal(fitLaneBound(8, 0.5, 1.5 * (1 + 1e-9)), 4, "a real shortfall is not snapped up");
+  assert.equal(fitLaneBound(8, 0.5000000000000011, 1.5000000000000009), 5);
+  assert.equal(fitLaneBound(8, 0.5, 0), null, "no per-lane figure: no bound");
 });
 
 test("W1-T15426 criterion 2: intervals that cannot tell the unknowns apart read underdetermined, never a guess", () => {
@@ -114,7 +129,7 @@ test("W1-T15426 criterion 1: the saved history loads back without the open inter
   assert.deepEqual(ports.loadCpuLearner!(), { learner: { idle: [2], perClass: { implement: [1] } }, source: "restored" });
 });
 
-async function daemonRun(ports: LaneGovernorPorts, dir: string) {
+async function daemonRun(ports: LaneGovernorPorts, dir: string, max = 3) {
   const planFile = join(dir, "tasks.yaml");
   const task = (id: string) => `- id: ${id}\n  title: ${id}\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n  files: [src/${id}.ts]\n`;
   writeFileSync(planFile, task("A") + task("B") + task("C"));
@@ -131,9 +146,9 @@ async function daemonRun(ports: LaneGovernorPorts, dir: string) {
     sleep: async () => {},
     now: () => new Date((clock.ms += 1_000)),
     laneGovernor: ports,
-  } as unknown as DaemonDeps, { max: 3, laneCount: 2, pollIntervalMs: 1000 });
+  } as unknown as DaemonDeps, { max, laneCount: 2, pollIntervalMs: 1000 });
   publishLaneCpuBound(null);
-  return { summary, targets: rows.filter((row) => row.step === "dispatch.lane_target") };
+  return { summary, rows, targets: rows.filter((row) => row.step === "dispatch.lane_target") };
 }
 
 test("W1-T15426 criterion 1: in runDaemon a restart reads the saved history, its first lane target row binds on it, and learning saves", async (t) => {
@@ -166,4 +181,24 @@ test("W1-T15426 criterion 1: in runDaemon a restart reads the saved history, its
   assert.equal(again.summary.stopReason, "max_reached");
   assert.equal(again.targets[0]!.lane_cpu_source, "unreadable: disk gone");
   assert.equal(again.targets.at(-1)!.lane_cpu_save_failed, "read-only", "a later row names the failed save");
+
+  // `--max 1`, and the disk fills on the run's LAST lane close: no target row follows that save, so a failure only
+  // buffered for the next row would leave with the daemon. It is recorded when it happens.
+  let saves = 0;
+  const lastCloseFails: LaneGovernorPorts = { ...ports,
+    saveCpuLearner: (learner) => {
+      saves += 1;
+      if ((learner.intervals ?? []).some((row) => (row.counts[DISPATCH_LANE_CPU_CLASS] ?? 0) > 0)) {
+        throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+      }
+    } };
+  const once = await daemonRun(lastCloseFails, dir, 1);
+  assert.equal(once.summary.stopReason, "max_reached");
+  assert.ok(saves >= 2, `the history saved before the build closed, then failed on its close (${saves} saves)`);
+  const lastTargetRow = once.rows.findLastIndex((row) => row.step === "dispatch.lane_target" && row.lane_cpu_source !== undefined);
+  const failedRows = once.rows.flatMap((row, i) => row.lane_cpu_save_failed === undefined ? [] : [{ row, i }]);
+  assert.equal(failedRows.length, 1, "the failed save is recorded once");
+  assert.equal(failedRows[0]!.row.step, "dispatch.lane_target");
+  assert.equal(failedRows[0]!.row.lane_cpu_save_failed, "ENOSPC: no space left on device, write");
+  assert.ok(failedRows[0]!.i > lastTargetRow, "the failure came after the run's last target row, and is still on the ledger");
 });

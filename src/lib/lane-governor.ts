@@ -363,6 +363,28 @@ export function fitLaneCpu(state: LaneCpuLearnerState): LaneCpuFit {
   };
 }
 
+/** How many units in the last place of rounding the fit's bound forgives: an elimination over a handful of unknowns
+ *  lands tens of ulps from an exact answer, and a real quotient this close to an integer is below any CPU measurement. */
+const FIT_BOUND_ROUNDING_ULPS = 1024;
+
+/**
+ * W1-T15426 — the bound the fit implies: `cpuLaneBound`'s floor, but snapped to an integer the quotient misses only by
+ * the fit's own rounding. A fit of baseline 0.5 and 1.5 CPUs per build on 8 CPUs solves to 0.5000000000000011 and
+ * 1.5000000000000009, and the raw quotient 4.9999999999999964 floors to 4 where the fit says 5. The tolerance is
+ * relative to the magnitudes the quotient was formed from (the CPU count, the baseline, and the per-lane figure times
+ * the quotient, each over the per-lane figure), so it scales with the fit instead of being a fixed absolute fudge.
+ */
+export function fitLaneBound(cpuCount: number, baselineCpus: number, perLaneCpus: number): number | null {
+  const raw = cpuLaneBound(cpuCount, { baselineCpus, perLaneCpus });
+  if (raw === null) return null;
+  const headroom = Math.max(0, cpuCount - Math.max(0, baselineCpus));
+  const quotient = headroom / perLaneCpus;
+  const nearest = Math.round(quotient);
+  const tolerance = FIT_BOUND_ROUNDING_ULPS * Number.EPSILON
+    * (Math.abs(cpuCount) + Math.abs(baselineCpus) + Math.abs(quotient * perLaneCpus)) / perLaneCpus;
+  return Math.abs(quotient - nearest) <= tolerance ? nearest : raw;
+}
+
 /** W1-T15426 — the `lane_cpu_*` fields of the `dispatch.lane_target` row: the medians' reading and bound, the fit and
  *  the bound it implies, and how much history each rests on, so a replay can judge the fit before it ever binds. */
 export function laneCpuPayload(learner: LaneCpuLearnerState, cpuCount: number, source: LaneCpuLearnerSource): Record<string, unknown> {
@@ -382,7 +404,7 @@ export function laneCpuPayload(learner: LaneCpuLearnerState, cpuCount: number, s
       lane_cpu_fit_baseline: round(fit.baselineCpus),
       lane_cpu_fit_per_lane: Object.fromEntries(Object.entries(fit.perLaneCpus).map(([cls, n]) => [cls, round(n)])),
       lane_cpu_fit_bound: fitImplement === undefined ? null
-        : cpuLaneBound(cpuCount, { baselineCpus: fit.baselineCpus, perLaneCpus: fitImplement }),
+        : fitLaneBound(cpuCount, fit.baselineCpus, fitImplement),
     } : { lane_cpu_fit_unfit: fit.reason }),
   };
 }

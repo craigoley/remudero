@@ -5898,10 +5898,15 @@ export async function runDaemon(
     const learned = laneCpuHistoryChanged(laneCpuLearner, reading.learner);
     laneCpuLearner = reading.learner;
     if (learned && laneGovernorPorts.saveCpuLearner) {
-      try { laneGovernorPorts.saveCpuLearner(laneCpuLearner); }
+      try { laneGovernorPorts.saveCpuLearner(laneCpuLearner); laneCpuSaveError = undefined; }
       catch (error) {
-        // An unsaved history costs only what the next restart would relearn; the lane target row says the save failed.
-        laneCpuSaveError = error instanceof Error ? error.message : String(error);
+        // An unsaved history costs only what the next restart would relearn; the lane target rows say the save failed.
+        const failed = error instanceof Error ? error.message : String(error);
+        // Recorded when it happens, not only buffered for the next target row: a save that fails on a run's LAST lane
+        // close (`--max 1`, ENOSPC) has no later row, and the daemon would exit with the failure unrecorded. Once per
+        // distinct failure, so a full disk names itself once rather than on every lane transition.
+        if (failed !== laneCpuSaveError) log(LANE_TARGET_STEP, { mode: laneGovernorMode, lane_cpu_save_failed: failed });
+        laneCpuSaveError = failed;
       }
     }
     publishLaneCpuBound(reading.bound);
