@@ -1863,6 +1863,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   }
   const scopeContext = reviewScopeContext(diff, task.files, reviewPlacementAdmitted(diff, args.headCheckoutDir, task.files, task.acceptance ?? []));
   const criteria = task.acceptance ?? [];
+  // W1-T2472: the deterministic floor and lint-plan judge plan-only diffs without a semantic sample.
+  const planOnlySkip = planOnlyDiff(diff);
   const taskIdEvidence = await reviewTaskIdEvidenceAsync(diff, args.headRefName, args.headCheckoutDir,
     args.reservationHomeDir && args.headCheckoutDir ? satelliteReservationRead(args.headCheckoutDir, args.reservationHomeDir) : undefined);
   const ownership = taskIdEvidence.ownership;
@@ -1912,24 +1914,14 @@ export async function runReview(host: ReviewCommandHost, args: {
   // W1-T15409: use the same archived and live samples for replay and voting. A withheld tie changes the
   // digest so the next run judges a fresh sample even after rotation removes that tie from the live file.
   const flipPrNumber = reviewPrNumber(prUrl);
-  const flipHoldStep = reviewerShadowStep("review.semantic_incomplete", args.shadow === true);
-  const flipHistory = inputDigest === undefined ? { rows: [] } : await readVerdictFlipHistory(dirname(args.ledgerPath), {
-    prNumbers: flipPrNumber === undefined ? undefined : [flipPrNumber],
-    steps: args.shadow ? [flipHoldStep] : ["review.posted", flipHoldStep],
-  }, signal);
-  if ("reason" in flipHistory) {
-    log("review.stood_down", { context: REVIEW_CONTEXT, state: "pending", head_sha: headSha, pr_url: prUrl, reason: flipHistory.reason });
-    say(`remudero-review: verdict WITHHELD for ${headSha.slice(0, 7)} — ${flipHistory.reason}`);
-    reportPhase("posted");
-    return {
-      state: "pending", criteria: [], testTheater: false, summary: `review stood down: ${flipHistory.reason}`,
-      floorDegraded: false, capped: false, keywordOnly: false, planOnly: false,
-      headSha, reviewerOutcome: "not_attempted_verdict_history_unreadable", verdictWithheld: flipHistory.reason,
-    };
-  }
-  const priorVerdictFlipRows = flipHistory.rows.filter(row =>
+  const flipHistory = inputDigest === undefined || args.shadow || planOnlySkip || criteria.length === 0
+    ? { rows: [] } : await readVerdictFlipHistory(dirname(args.ledgerPath), {
+      prNumbers: flipPrNumber === undefined ? undefined : [flipPrNumber],
+      steps: ["review.posted", "review.semantic_incomplete"],
+    }, signal);
+  const priorVerdictFlipRows = ("rows" in flipHistory ? flipHistory.rows : []).filter(row =>
     row.pr_url === prUrl && row.head_sha === headSha && row.review_input_digest === inputDigest);
-  const tiebreaks = priorVerdictFlipRows.filter(row => row.step === flipHoldStep && row.reason === VERDICT_FLIP_TIEBREAK &&
+  const tiebreaks = priorVerdictFlipRows.filter(row => row.step === "review.semantic_incomplete" && row.reason === VERDICT_FLIP_TIEBREAK &&
     row.review_contract_digest === contractDigest).length;
   if (tiebreaks > 0) decisionDigest = `v2:${createHash("sha256").update(`${decisionDigest}\0verdict-flip-tiebreak:${tiebreaks}`, "utf8").digest("hex")}`;
   let planLintRetry: Parameters<typeof claimReviewDecision>[0]["planLintRetry"];
@@ -1982,6 +1974,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   }
   const decisionClaim = await claimReviewDecision({
     ledgerPath: args.ledgerPath, taskId: task.id, prUrl, digest: decisionDigest, headCheckoutDir: args.headCheckoutDir,
+    replayTerminal: !("reason" in flipHistory),
     ...(planLintRetry === undefined ? {} : { planLintRetry }),
   });
   phases.decision = systemClock.now();
@@ -2045,15 +2038,6 @@ export async function runReview(host: ReviewCommandHost, args: {
   let semantic: (boolean | undefined)[] | undefined;
   let semanticClauses: (string | undefined)[] | undefined;
   let reviewerUnable: (string | undefined)[] | undefined;
-  // W1-T2472: a PLAN-ONLY changeset has no code for this advisory lane to judge, so the spawn is
-  // skipped rather than dispatched to discover there is nothing to execute. This does not weaken
-  // the gate: `judgeReview` decides a plan-only diff's state on `floorUnmet` (review.ts), and
-  // `floorMet` is captured BEFORE the semantic downgrade arm, so the reviewer's only output
-  // (`semantic[]`) cannot change a plan-only verdict — leaving it undefined is exactly what the
-  // catch arm below already produces when a spawn fails. Every other gating arm — the deterministic
-  // floor, lint-plan, and the plan-PR emitter — is untouched and still runs.
-  // The predicate is review.ts's own `planOnlyDiff`, never a second copy of the expression.
-  const planOnlySkip = planOnlyDiff(diff);
   // W1-T13151: the lane's signal aborted (or the lint says its own run was aborted), so this review judged nothing.
   // It posts no remudero-review verdict and writes one review.lane_aborted row. The pending status stays, so the
   // next sweep pass admits this head again through the ordinary post-review route. A lint that could not run for
@@ -2493,7 +2477,18 @@ export async function runReview(host: ReviewCommandHost, args: {
   }
   // W1-T15409: a verdict that disagrees with an earlier one on this head and input is settled by majority (operator
   // card, 2026-11-30 14:51Z); while a criterion is tied, this sample is withheld so one more review runs.
-  if (!suppressed && !args.shadow && args.ledgerPath && inputDigest !== undefined) {
+  // The unclassified-downgrade gate treats unreadable history as a prior hold, so its binding FAIL can still post.
+  if ("reason" in flipHistory && !suppressed && downgradeUnclassified.length === 0) {
+    const reason = flipHistory.reason;
+    log("review.stood_down", { context: REVIEW_CONTEXT, state: "pending", head_sha: headSha, pr_url: prUrl, reason });
+    say(`remudero-review: verdict WITHHELD for ${headSha.slice(0, 7)} — ${reason}`);
+    reportPhase("posted");
+    return {
+      ...verdict, state: "pending", summary: `review stood down: ${reason}`, headSha, verdictWithheld: reason,
+      reviewerOutcome: outcome, reviewDecisionDigest: decisionDigest, evaluatorProvenance,
+    };
+  }
+  if (!suppressed && !args.shadow && !planOnlySkip && inputDigest !== undefined && "rows" in flipHistory) {
     const mets = verdict.criteria.map((c) => c.met);
     const flip = decideVerdictFlip(mets, verdictFlipSamples(priorVerdictFlipRows,
       { prUrl, headSha, inputDigest, contractDigest, count: mets.length }));
@@ -3049,7 +3044,10 @@ export async function runReview(host: ReviewCommandHost, args: {
   if (opsComment) {
     postReviewCommentGuarded(prUrl, comment, {
       commitSha: headSha,
-      compareBody: value => REVIEW_WRITER_MARKER.test(value) ? value.replace(REVIEW_WRITER_MARKER, "").trimEnd() : value,
+      compareBody: value => {
+        const marker = REVIEW_WRITER_MARKER.exec(value);
+        return marker && value[marker.index - 1] === "\n" ? value.slice(0, marker.index - 1) : value;
+      },
     });
   } else {
     const body = `${comment}\n\n${reviewWriterMarker(args.runId, inputDigest, codeSha)}`;

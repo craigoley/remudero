@@ -9,6 +9,7 @@ import fs, { mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { gunzipSync } from "node:zlib";
 import * as reviewCommand from "#src/cli/commands/review.js";
 import { appendLedger, ledgerRotationLockPath, MAX_RETAINED_LINES_PER_STEP, REVIEW_POSTED_RETAINED_ROWS, rotateLedger, tryAcquireRotationLock } from "#src/lib/ledger.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
@@ -206,26 +207,31 @@ test("W1-T15409 criterion 1: a re-review that flips a verdict on the same input 
   appendLedger(ledgerPath, original);
   assert.equal(posted(readLedgerLines(ledgerPath)).length, 4, "the ledger contains the original and three replayed or re-appended rows");
   fillReviewCap(ledgerPath, "review.posted");
-  const second = await rotateAtLiveOpen(t, ledgerPath, () => {
-    appendLedger(ledgerPath, { run_id: "rotation-trigger", task_id: "rotation-noise", step: "noise" },
-      { ceilingBytes: statSync(ledgerPath).size });
-  }, () => drive(PASS, { ...opts, report: "\nnew decision" }));
-  assert.ok(fs.readdirSync(dirname(ledgerPath)).some(name => name.endsWith(".ndjson.gz")));
+  const gzip = rotateLedger(ledgerPath, { ceilingBytes: statSync(ledgerPath).size - 1, smoothingWindowMs: 0 }).archivePath;
+  assert.ok(gzip && gzip.endsWith(".ndjson.gz"));
+  assert.ok(gunzipSync(readFileSync(gzip)).toString("utf8").split("\n").includes(JSON.stringify(firstPost)),
+    "production rotation wrote the original FAIL into the gzip archive");
+  const rotatedPosts = posted(readLedgerLines(ledgerPath));
+  assert.ok(rotatedPosts.every(row => row.pr_url !== firstPost.pr_url), "all four rows left the live ledger before re-review");
+
+  const second = await drive(PASS, { ...opts, report: "\nnew decision" });
   assert.equal(second.verdict.verdictWithheld, review.VERDICT_FLIP_TIEBREAK, "the archived FAIL ties the new PASS");
-  assert.ok(posted(second.rows).every(row => row.pr_url !== firstPost.pr_url),
-    "rotation moved all four rows out of live history and the flipped sample posts nothing");
-  const preTiePosts = posted(second.rows).length;
+  assert.equal(posted(second.rows).length, rotatedPosts.length, "the flipped sample posts nothing");
   const ties = held(second.rows);
   assert.deepEqual(ties.map(row => row.flip_met), [[true]], "the withheld sample is kept for the next review");
   fillReviewCap(ledgerPath, "review.semantic_incomplete");
-  const third = await rotateAtLiveOpen(t, ledgerPath, () => {
-    rotateLedger(ledgerPath, {
-      ceilingBytes: statSync(ledgerPath).size - 1, smoothingWindowMs: 0,
-      archiveFsDeps: { gzipSync: () => { throw new Error("fixture compression failure"); } },
-    });
-  }, () => drive(PASS, opts));
-  assert.ok(fs.readdirSync(dirname(ledgerPath)).some(name => name !== "ledger.ndjson" && /^ledger\..+\.ndjson$/.test(name)));
-  assert.ok(held(third.rows).every(row => row.run_id !== ties[0]!.run_id), "production rotation moved the tie to a plain archive");
+  const plain = rotateLedger(ledgerPath, {
+    ceilingBytes: statSync(ledgerPath).size - 1, smoothingWindowMs: 0,
+    archiveFsDeps: { gzipSync: () => { throw new Error("fixture compression failure"); } },
+  }).archivePath;
+  assert.ok(plain && plain.endsWith(".ndjson"));
+  assert.ok(readFileSync(plain, "utf8").split("\n").includes(JSON.stringify(ties[0])),
+    "the compression fallback wrote the tie-break row into the plain archive");
+  const beforeThird = readLedgerLines(ledgerPath);
+  assert.ok(held(beforeThird).every(row => row.run_id !== ties[0]!.run_id),
+    "the tie-break row left the live ledger before testing replay");
+
+  const third = await drive(PASS, opts);
   assert.notEqual(third.verdict.reviewDecisionDigest, first.verdict.reviewDecisionDigest, "the archived tie changes the replay key");
   assert.equal(third.verdict.decisionDisposition, "computed");
   assert.equal(prompts.length, 3);
@@ -234,8 +240,21 @@ test("W1-T15409 criterion 1: a re-review that flips a verdict on the same input 
   assert.equal(third.verdict.criteria[0]!.met, true);
   assert.deepEqual((posted(third.rows).at(-1)!.decision_verdict as review.ReviewVerdict).verdictFlipMajority,
     { rawMet: [true], met: [true], samples: 3 }, "the ledger retains the raw reading and the settled majority");
-  assert.equal(posted(third.rows).length, preTiePosts + 1);
+  assert.equal(posted(third.rows).length, posted(beforeThird).length + 1);
   assert.ok(shim.calls().some(call => call.includes("state=success")), "the settled ops PASS reaches GitHub");
+});
+
+test("a verdict review retries when production rotation moves a vote during its read", async (t) => {
+  const { drive, ledgerPath } = reviewFixture(t, CRITERION);
+  const first = await drive(FAIL);
+  assert.equal(first.verdict.state, "failure");
+  fillReviewCap(ledgerPath, "review.posted");
+  const second = await rotateAtLiveOpen(t, ledgerPath, () => {
+    appendLedger(ledgerPath, { run_id: "rotation-trigger", task_id: "rotation-noise", step: "noise" },
+      { ceilingBytes: statSync(ledgerPath).size });
+  }, () => drive(PASS));
+  assert.ok(posted(second.rows).every(row => row.pr_url !== posted(first.rows)[0]!.pr_url));
+  assert.equal(second.verdict.verdictWithheld, review.VERDICT_FLIP_TIEBREAK);
 });
 
 test("W1-T15409 criterion 1: the majority also holds a flipped pass to failure, and a third tie-break never runs", async (t) => {
@@ -251,10 +270,13 @@ test("W1-T15409 criterion 1: the majority also holds a flipped pass to failure, 
 
 test("an incomplete verdict history leaves the review pending", async (t) => {
   const { drive, ledgerPath, prompts } = reviewFixture(t, CRITERION);
+  const opts = { report: "\nsame decision" };
+  const first = await drive(PASS, opts);
+  assert.equal(first.verdict.state, "success");
   const release = tryAcquireRotationLock(ledgerRotationLockPath(ledgerPath));
   assert.ok(release);
   try {
-    const busy = await drive(PASS);
+    const busy = await drive(PASS, opts);
     assert.equal(busy.verdict.state, "pending");
     assert.match(busy.verdict.verdictWithheld!, /ledger is being rotated or compacted/);
   } finally {
@@ -263,7 +285,7 @@ test("an incomplete verdict history leaves the review pending", async (t) => {
 
   const corrupt = join(dirname(ledgerPath), "ledger.corrupt.ndjson.gz");
   writeFileSync(corrupt, "not a gzip archive");
-  const unreadable = await drive(PASS);
+  const unreadable = await drive(PASS, opts);
   assert.equal(unreadable.verdict.state, "pending");
   assert.match(unreadable.verdict.verdictWithheld!, /ledger history is unreadable/);
   unlinkSync(corrupt);
@@ -272,11 +294,11 @@ test("an incomplete verdict history leaves the review pending", async (t) => {
     appendLedger(ledgerPath, { run_id: "concurrent-rotation", task_id: "rotation-noise", step: "noise" });
     const rotation = rotateLedger(ledgerPath, { ceilingBytes: statSync(ledgerPath).size - 1, smoothingWindowMs: 0 });
     assert.equal(rotation.rotated, true);
-  }, () => drive(PASS), 2);
+  }, () => drive(PASS, opts), 2);
   assert.equal(unstable.verdict.state, "pending");
   assert.match(unstable.verdict.verdictWithheld!, /ledger changed during both reads/);
-  assert.equal(prompts.length, 0);
-  assert.equal(posted(unstable.rows).length, 0);
+  assert.equal(prompts.length, 4, "an unreadable history cannot replay the earlier terminal verdict");
+  assert.equal(posted(unstable.rows).length, 1, "only the original verdict was posted");
 });
 
 test("W1-T15409 criterion 2: a re-review that agrees, or a first review, posts exactly as before", async (t) => {
@@ -292,6 +314,7 @@ test("W1-T15409 criterion 2: a re-review that agrees, or a first review, posts e
   // A pass followed by a semantic fail keeps W1-T178's stability: the earlier pass stands without a tie-break.
   const other = reviewFixture(t, CRITERION);
   assert.equal((await other.drive(PASS)).verdict.state, "success");
+  writeFileSync(join(dirname(other.ledgerPath), "ledger.corrupt.ndjson.gz"), "not a gzip archive");
   const downgrade = await other.drive(FAIL);
   assert.equal(downgrade.verdict.verdictWithheld, undefined);
   assert.equal(downgrade.verdict.state, "success");
@@ -330,9 +353,13 @@ test("W1-T15409 criterion 2: a re-review that agrees, or a first review, posts e
     }
     assert.deepEqual(bodies, [baseBody], "the first ops verdict preserves the base writer's acceptance-only body");
     if (!passed) {
-      setStandingReview(`${baseBody.replace(CRITERION.claim, "Different acceptance text")}\n\n${marker}`);
-      await ops.drive(transcript, opts);
-      assert.deepEqual(ops.commentBodies(), [baseBody, baseBody], "a verdict still posts when the standing acceptance text differs");
+      const changedBodies = [baseBody.replace(CRITERION.claim, "Different acceptance text"), `${baseBody} `];
+      for (const [index, changed] of changedBodies.entries()) {
+        setStandingReview(`${changed}\n\n${marker}`);
+        await ops.drive(transcript, opts);
+        assert.deepEqual(ops.commentBodies(), Array<string>(index + 2).fill(baseBody),
+          "a verdict still posts when the standing acceptance text differs by any byte");
+      }
     }
   }
 });

@@ -491,6 +491,8 @@ export async function claimReviewDecision(opts: {
   lockOpts?: AcquireReviewStatusLockOpts;
   /** W1-T11390: an explicit request; absent, nothing below changes. */
   planLintRetry?: PlanLintRetryRequest;
+  /** W1-T15409: incomplete vote history cannot establish this decision's replay key. */
+  replayTerminal?: boolean;
 }): Promise<ReviewDecisionClaim> {
   const retry = opts.planLintRetry;
   const lockPath = join(dirname(opts.ledgerPath), "review-decision-claims", `${opts.digest.replace(":", "-")}.lock`);
@@ -504,6 +506,7 @@ export async function claimReviewDecision(opts: {
     }
     throw error;
   }
+  if (opts.replayTerminal === false && retry === undefined) return { kind: "owned", release: () => handle.release() };
   const lines = readLiveLedgerRecords(opts.ledgerPath);
   const terminal = lastReviewDecisionTerminal(lines, opts.taskId, opts.prUrl, opts.digest);
   if (terminal) {
