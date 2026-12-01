@@ -30,7 +30,7 @@ import { isPrMergedNow, mergeTargetFromPrUrl } from "../../lib/arm-auto-merge.js
 import { ciFailureLedgerEntry } from "../../lib/ci-friction-gardener.js";
 import { conflictedFilePaths } from "../../lib/hot-file-gardener.js";
 import { billingMode } from "../../lib/env.js";
-import { FIX_MODE_RULES, bodyCoverageSelfHealCriteria, deriveFixMode, fixScopeRegime, outOfDeclaredScopeFiles, renderFixPrompt, renderFixReproductionRequired, renderPrerequisitePrPrompt, sameHeadReviewUnmet, type FixEvidence, type FixReviewFinding } from "../../lib/prompt-render.js";
+import { FIX_MODE_RULES, bodyCoverageSelfHealCriteria, deriveFixMode, fixScopeRegime, outOfDeclaredScopeFiles, renderFixPrompt, renderFixReproductionRequired, renderPrerequisitePrPrompt, sameHeadReviewUnmet, type FixEvidence, type FixMode, type FixReviewFinding } from "../../lib/prompt-render.js";
 import { bakedClosureCatalogDetails } from "../../lib/baked-closure-catalog.js";
 import { escalateWithJudge, escalationCause, operatorNotifyLogins, realEscalationJudge, escalationHeadSha, openEscalationStandDownReason, fixEscalationDedupKey, findDuplicateEscalations, taskContractRevision, taskSemanticRevision, type Escalation, type EscalationDedupKey, type IssueGateway, type OpenIssue } from "../../lib/escalate.js";
 import { fetchSinglePrRest, codeqlCheckFailed, hydrateCodeqlHeadAlertsSteps, CODEQL_CHECK_NAME, createPlanFilingFileCache, hydratePlanFilingFilesSteps, type GhApiFetcher } from "../../lib/open-prs-rest.js";
@@ -53,7 +53,7 @@ import { captureCiRemedyComponent, recordCiRemedyExecution, upsertCiRemedyRoundC
 import { loadPlan, loadPlanAtRefAsync, visibleCriteria, type AcceptanceCriterion, type Plan } from "../../lib/plan.js";
 import { loadMounts, mountsPath, type Mount } from "../../lib/mounts.js";
 import { codexCapabilityBelow, codexCapabilityForRequestedModel } from "../../lib/worker-provider.js";
-import { fixArmEvidence, fixRoutingWeights, readFixRoutingRows, type FixLearnedArms } from "../../lib/fix-routing-learner.js";
+import { FIX_MODE_RED_SOURCE, fixArmEvidence, fixRedKindOf, fixStoodAsideContextFields, fixRoutingWeights, invalidateFixRoutingEvidence, readFixRoutingRows, type FixLearnedArms, type FixRoutingContext } from "../../lib/fix-routing-learner.js";
 import { currentStallDepth, economicsRedSet, fixRoundEconomics, roundEconomicsFields, shadowRowsOfPr } from "../../lib/fix-round-economics.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FIX_TASK_TYPE, SKILL_WITHHOLDING_SHARE, skillWithheldUnderRetirement, stagedSkillRetirements } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
@@ -1627,6 +1627,7 @@ async function fixLearnedArmsFor(
   ledger: { ledgerPath: string; log: (step: string, extra?: Record<string, unknown>) => void;
     readFixRoutingRows?: (stateDir: string, nowMs: number) => Promise<Array<Record<string, unknown>>> },
   strike: { strike: number; round: string },
+  context?: Omit<FixRoutingContext, "roundBucket">,
 ): Promise<FixLearnedArms | undefined> {
   const nowMs = systemClock.now();
   const started = performance.now();
@@ -1646,11 +1647,31 @@ async function fixLearnedArmsFor(
     ledger.log("fix.routing_evidence_read", { ...strike, ...stats, elapsed_ms: performance.now() - started,
       rows: rows?.length ?? 0, ...(readError === undefined ? {} : { error: readError }) });
   }
-  const evidence = fixArmEvidence(rows, nowMs);
+  const evidence = fixArmEvidence(rows, nowMs, context);
+  let pending: Record<string, unknown> | undefined;
   return {
     evidence,
     weigh: (candidates, seed) => fixRoutingWeights(evidence, candidates, seed),
-    onDecision: (fields) => ledger.log("fix.routing_decision", { ...strike, ...fields }),
+    onDecision: (fields) => {
+      if (fields.applied === false && evidence.context) {
+        // W1-T15387: the learner stood aside before selection; the row waits for the arm that served (settle).
+        pending = fields;
+        return;
+      }
+      ledger.log("fix.routing_decision", { ...strike, ...fields });
+    },
+    settle: (served) => {
+      if (pending === undefined || !evidence.context) return;
+      const fields = pending;
+      pending = undefined;
+      // The decision row is the rung's evidence, never a precondition: a failed write changes no round (as
+      // emitFixRoutingDecision in worker.ts treats the row it writes before selection).
+      try {
+        ledger.log("fix.routing_decision", { ...strike, ...fixStoodAsideContextFields(evidence.context, served), ...fields });
+      } catch (error) {
+        console.error(JSON.stringify({ event: "fix.routing_decision_write_failed", reason: "write-failed", error: String(error) }));
+      }
+    },
   };
 }
 
@@ -2582,6 +2603,48 @@ export function fixPromptTemplate(evidence: FixEvidence, harnessCommits: boolean
     task: { id: "${TASK_ID}", title: "${TASK_TITLE}", files: ["${TASK_FILE}"] }, evidence: placeholder });
 }
 
+/** FixMode's named members: its `(string & {})` escape hatch is not one. */
+type NamedFixMode = FixMode extends infer M ? M extends string ? string extends M ? never : M : never : never;
+// W1-T15387: every named FixMode has a routing row, so a new mode fails typecheck instead of routing as `other`.
+FIX_MODE_RED_SOURCE satisfies Record<NamedFixMode | "plan-conflict" | "body-repair", "conflict" | "checks" | "fields">;
+
+/**
+ * W1-T15387: the arm that served a fix round: the model the provider reports serving, never the one the assignment
+ * selected, since a server reroute (worker-provider.ts) serves another model than the one drawn.
+ */
+export function fixServedArm(receipt: Record<string, unknown>, result: { provider?: string; servedModel?: string | null; notStarted?: string }):
+  { provider?: string; model?: string } | undefined {
+  // An abandoned admission returns after the assignment with no worker launched, and a provider that reports no
+  // served model (worker-provider.ts keeps it null) names none: either way no arm is known to have served the round,
+  // so the assigned model's history is never attached as serving-arm evidence.
+  if (result.notStarted !== undefined || typeof result.servedModel !== "string") return undefined;
+  return { provider: typeof receipt.provider === "string" ? receipt.provider : result.provider, model: result.servedModel };
+}
+
+/**
+ * W1-T15387: one follow-up spawn that reuses the round's learned arms (the commit-line re-ask, a self-check turn, a
+ * reproduction turn). Each such spawn draws its own decision, and one the learner stood aside for waits in `pending`
+ * for the arm that served, so every spawn settles it: with the served arm when it spawned, with none when it did not
+ * or threw. Without this only the round's first spawn wrote its fix.routing_decision row.
+ */
+export async function settledFollowUpSpawn<T extends { kind: string }>(learned: FixLearnedArms | undefined,
+  receipt: { ledgerFields: (result: WorkerResult) => Record<string, unknown> }, spawn: Promise<T>): Promise<T> {
+  let served: ReturnType<typeof fixServedArm>;
+  try {
+    const outcome = await spawn;
+    const result = outcome.kind === "spawned" ? (outcome as unknown as { result: WorkerResult }).result : undefined;
+    if (result !== undefined) served = fixServedArm(receipt.ledgerFields(result), result);
+    return outcome;
+  } finally {
+    learned?.settle?.(served);
+  }
+}
+
+/** W1-T15387: a `fix.dispatch` row's fields: the PR it was dispatched on, then the writer's own. */
+export function fixDispatchFields(prUrl: string, fields: Record<string, unknown>): Record<string, unknown> {
+  return { repair_pr_url: prUrl, ...fields };
+}
+
 /**
  * W1-T15388: the field a `fix.retrigger` row names its PR by, for the shadow economics only; a number alone is ambiguous
  * across repositories. Never `repair_pr_url` or `pr_url`, which the live progress judge reads (rowPrNumber): a shadow
@@ -2746,6 +2809,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ? { ...(step === "fix.dispatch" ? { requested_model: roundModelFields.requested_model } : roundModelFields), ...completed } : completed;
     roundRows.push({ ...attributed, task_id: opts.taskId, step });
     opts.deps.log(step, attributed);
+    if (step === "fix.dispatch" || step === "fix.done" || step === "fix.ci_not_green") {
+      invalidateFixRoutingEvidence(dirname(opts.deps.ledgerPath));
+    }
   } };
   // W1-T7096: production call sites opt into the LLM judge. A caller that wires none (a test
   // fixture) keeps the former bounds as an explicit, judge-shaped stand-in — never a silent LLM spawn.
@@ -2800,6 +2866,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       settingsFile: opts.settingsFile,
     });
   let review = opts.initialReview;
+  // W1-T15387: every fix.dispatch names its PR, so a taskless PR's rounds (body repair, a merge that never started,
+  // an ordinary round) are counted on it by the fix learner.
+  const logFixDispatch = (fields: Record<string, unknown>) => deps.log("fix.dispatch", fixDispatchFields(opts.prUrl, fields));
   let handedReview: LiveRoundHandoff | undefined;
   const criteriaForDispatch = () => {
     const indices = handedReview?.review === review ? handedReview.criterionIndices
@@ -3922,7 +3991,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           // amnesty in `priorStrikesFor` erase every body-repair strike the instant the task's
           // regime turned "executed", however many were spent (this task's rationale, §1/§2).
           const verdictRegime = strikeRegimeForDispatch(review.criteria);
-          deps.log("fix.dispatch", {
+          logFixDispatch({
             strike: strikes,
             strike_cap: opts.strikeCap,
             unmet_count: 0,
@@ -5190,7 +5259,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...(escalation ? { failed_round_id: escalation.failedRoundId } : {}),
     };
     // W1-T5535: a mount that names its provider bypasses the auction, so there is nothing to learn for.
-    const learnedArms = strikeMount.provider === undefined ? await fixLearnedArmsFor(deps, { strike: attempt, round }) : undefined;
+    // W1-T15387: the learner weighs each arm on this kind of red, at this round, on this PR, over its lane-wide record.
+    const learnedArms = strikeMount.provider === undefined ? await fixLearnedArmsFor(deps, { strike: attempt, round }, {
+      taskId: opts.taskId, prUrl: opts.prUrl,
+      ...fixRedKindOf({ mode: fixMode, ci_failures: priorCiFailures?.map(f => f.name),
+        unmet_claims: unmet.map(criterion => criterion.claim), reviewer_proof_failures: reviewerProofFailures(unmet) }),
+    }) : undefined;
     const fixArgs: SpawnWorkerArgs = {
       cwd: opts.worktreePath,
       permissionMode: "bypassPermissions",
@@ -5280,7 +5354,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const refusal = merged.reason ?? "the merge of current main did not start (no reason reported)";
         consecutiveMergeRefusalReasons.push(refusal);
         strikes = attempt;
-        deps.log("fix.dispatch", {
+        logFixDispatch({
           round_id: roundId,
           strike: attempt, strike_cap: opts.strikeCap, unmet_count: unmet.length, round, mode: fixMode,
           verdict_regime: verdictRegime, head_sha: priorHeadSha, reason: refusal,
@@ -5429,6 +5503,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
       spawnElapsedMs = spawnOutcome.elapsedMs;
       fixResult = deps.account(spawnOutcome.result);
+      const servedFields = fixReceipt.ledgerFields(fixResult);
+      learnedArms?.settle?.(fixServedArm(servedFields, fixResult));
       if (fixResult.notStarted === "admission-abandoned") {
         if (recheck) await recheck.refresh(roundId);
         deps.log("fix.done", { ...fixReceipt.joinFields(), round_id: roundId, head_sha: priorHeadSha,
@@ -5465,6 +5541,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           `strike: ${e.message}`,
       );
       throw e;
+    } finally {
+      // A spawn that never returned a result names no serving arm; a settled decision is not written twice.
+      learnedArms?.settle?.(undefined);
     }
 
     // W1-T5999: a worker KILLED BY A SIGNAL that left NO work (no edits, no commits) is not a refusal: no
@@ -5626,7 +5705,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.say("fix rung: no COMMIT_MESSAGE line in the report — resuming the worker's session once to ask for it");
       const askReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}-ask`, systemClock.now()), fixLaneBenchmarkWork(opts.task, deps.ledgerPath),
         { prUrl: opts.prUrl, roundId });
-      const asked = await host.spawnFixWorkerBounded(
+      const asked = await settledFollowUpSpawn(learnedArms, askReceipt, host.spawnFixWorkerBounded(
         { ...deps, spawn: askReceipt.spawn },
         {
           ...fixArgs,
@@ -5644,7 +5723,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           continuation: workerContinuation(fixResult, prompt, opts.worktreePath),
         },
         { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: (priorCiFailures ?? []).map((f) => f.name) } },
-      );
+      ));
       const answer = asked.kind === "spawned" ? deps.account(asked.result) : undefined;
       deps.log("fix.commit_line_answered", {
         strike: attempt,
@@ -5787,7 +5866,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       );
     } else {
       if (renameRefusal || (fixAction.kind !== "scope-needed" && (!harnessCommitRefused || mergeCommitRefused || markerCommitRefused || censusCheck?.refusal !== undefined))) strikes = attempt;
-      deps.log("fix.dispatch", {
+      logFixDispatch({
         round_id: roundId,
         ...fixReceipt.joinFields(),
         ...startFields(),
@@ -5983,10 +6062,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         try {
           const turnReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}-self-check`,
             systemClock.now()), fixLaneBenchmarkWork(opts.task, deps.ledgerPath), { prUrl: opts.prUrl, roundId });
-          const turn = await host.spawnFixWorkerBounded({ ...deps, spawn: turnReceipt.spawn }, {
+          const turn = await settledFollowUpSpawn(learnedArms, turnReceipt, host.spawnFixWorkerBounded({ ...deps, spawn: turnReceipt.spawn }, {
             ...fixArgs, prompt: [prompt, ...fixSelfCheckUnclearedLines(commitSha, decision.workerItems)].join("\n"),
             resumeSessionId: fixResult.sessionId, continuation: workerContinuation(fixResult, prompt, opts.worktreePath),
-          }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } });
+          }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } }));
           if (turn.kind !== "spawned") return;
           const turnResult = deps.account(turn.result);
           additionalFixCostUsd += turnResult.costUsd ?? 0;
@@ -6481,10 +6560,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         try {
           const turnReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}-reproduction`,
             systemClock.now()), fixLaneBenchmarkWork(opts.task, deps.ledgerPath), { prUrl: opts.prUrl, roundId });
-          const next = await host.spawnFixWorkerBounded({ ...deps, spawn: turnReceipt.spawn }, {
+          const next = await settledFollowUpSpawn(learnedArms, turnReceipt, host.spawnFixWorkerBounded({ ...deps, spawn: turnReceipt.spawn }, {
             ...fixArgs, prompt: followupPrompt, resumeSessionId: previousTurn.sessionId,
             continuation: workerContinuation(previousTurn, followupPrompt, opts.worktreePath),
-          }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } });
+          }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } }));
           if (next.kind !== "spawned") break;
           const result = deps.account(next.result);
           additionalFixCostUsd += result.costUsd ?? 0;

@@ -154,6 +154,7 @@ export interface ReviewCapacityBounds {
 }
 
 export type ReviewCapacityReason =
+  | "flow-allocation"
   | "cpu-pressure"
   | "memory-pressure"
   | "memory-reserve"
@@ -364,11 +365,12 @@ export function selectAdaptiveReviewWidth(
   policy: ReviewCapacityPolicy,
   observation: ReviewCapacityObservation,
   bounds: ReviewCapacityBounds,
+  flowReviewShare?: number,
 ): { state: ReviewCapacityState; decision: ReviewCapacityDecision } {
-  const minWidth = clampedWidth(bounds.minWidth, bounds);
-  const maxWidth = clampedWidth(bounds.maxWidth, bounds);
-  const baseWidth = clampedWidth(bounds.baseWidth, bounds);
-  let effectiveWidth = clampedWidth(prior.effectiveWidth, bounds);
+  const minWidth = flowReviewShare === undefined ? clampedWidth(bounds.minWidth, bounds) : 0;
+  const maxWidth = flowReviewShare ?? clampedWidth(bounds.maxWidth, bounds);
+  const baseWidth = flowReviewShare ?? clampedWidth(bounds.baseWidth, bounds);
+  let effectiveWidth = Math.min(maxWidth, Math.max(minWidth, Math.trunc(prior.effectiveWidth)));
   let healthySamples = Math.max(0, Math.trunc(prior.healthySamples));
   let lastHealthySampleAtMs = prior.lastHealthySampleAtMs;
   let reason: ReviewCapacityReason = "backlog-not-sustained";
@@ -490,7 +492,7 @@ export function selectAdaptiveReviewWidth(
   // weight's own contention. PSI over what the weight share predicts sheds, and so do reviews past the governor's learned
   // capacity; an unread share holds. Either way the shed is W1-T11150's: one lane per overloaded sample, recorded here,
   // and its effect check judges each one.
-  if (readingNow !== undefined && cpuOverloaded && !suspended) {
+  if (flowReviewShare === undefined && readingNow !== undefined && cpuOverloaded && !suspended) {
     const widthBefore = effectiveWidth;
     directPressure("cpu-pressure");
     if (effectiveWidth < widthBefore) {
@@ -516,6 +518,9 @@ export function selectAdaptiveReviewWidth(
     directPressure("memory-reserve");
   } else if (observation.provider.fresh && observation.provider.refused === true) {
     directPressure("provider-refused");
+  } else if (flowReviewShare !== undefined) {
+    effectiveWidth = flowReviewShare;
+    reason = "flow-allocation";
   } else if (
     observation.settlements.failures >= policy.unhealthySettlementThreshold ||
     observation.settlements.timeouts >= policy.unhealthySettlementThreshold
@@ -972,6 +977,7 @@ const runtimeStates = new Map<string, ReviewCapacityState>();
 // Keep the legacy ceiling's hysteresis independent. A shared-memory shed must not make the
 // comparator inherit that shed and later recover above what the legacy controller would allow.
 const legacyCeilingStates = new Map<string, ReviewCapacityState>();
+const flowStates = new Map<string, { share: number; state: ReviewCapacityState }>();
 
 export interface RuntimeReviewCapacityInput extends ReviewCapacityBounds {
   root: string;
@@ -982,6 +988,8 @@ export interface RuntimeReviewCapacityInput extends ReviewCapacityBounds {
   nowMs: number;
   ledgerLines: ReadonlyArray<Record<string, unknown>>;
   policy: ReviewCapacityPolicy;
+  /** The fresh enforced share for this instance, including zero. */
+  flowReviewShare?: number;
   log: (step: string, extra?: Record<string, unknown>) => void;
   /** W1-T11129 — the container's weight share; absent, the host tuner's record under `root` is read. */
   cpuWeightShare?: number;
@@ -989,7 +997,7 @@ export interface RuntimeReviewCapacityInput extends ReviewCapacityBounds {
   laneCpuBound?: number;
   /** W1-T11149: hands the sample's provider reading to the sweep's provider bound and returns the review phase split the row
    *  records. Absent: no split is recorded. */
-  observeReviewPhases?: (provider: ReviewProviderCapacityObservation, width: number) => {
+  observeReviewPhases?: (provider: ReviewProviderCapacityObservation, width: number, legacyWidth: number) => {
     cpuPhaseInFlight: number; judgePhaseInFlight: number; providerBound: number;
   };
   /** W1-T14903 — the sweep pass this width is cut for: its pinned snapshot is read, and the shared row is recorded into
@@ -1036,16 +1044,30 @@ export function selectRuntimeReviewWidth(input: RuntimeReviewCapacityInput): num
   // old controller's hysteresis across passes, so a shared shed cannot let a later recovery exceed that ceiling. The
   // ceiling reads the lane's OWN MemAvailable (origin/main's input): fed the projection, its one-lane reserve cut fired
   // before, and so masked, the proportional latency cut origin/main makes. Only the shared controller reads the snapshot.
-  const own = selectAdaptiveReviewWidth(legacyPrior, input.policy, observation, input);
   const sharedObservation: ReviewCapacityObservation = {
     ...observation, ...(memAvailableMib === undefined ? {} : { memAvailableMib }),
   };
-  const sharedCut = selectAdaptiveReviewWidth(prior, input.policy, sharedObservation, input);
+  const legacyOwn = selectAdaptiveReviewWidth(legacyPrior, input.policy, observation, input);
+  const legacyShared = selectAdaptiveReviewWidth(prior, input.policy, sharedObservation, input);
+  const legacy = legacyShared.decision.effectiveWidth < legacyOwn.decision.effectiveWidth ? legacyShared : legacyOwn;
+  runtimeStates.set(input.root, legacy.state);
+  legacyCeilingStates.set(input.root, legacyOwn.state);
+  let own = legacyOwn;
+  let sharedCut = legacyShared;
+  const share = input.flowReviewShare;
+  if (share !== undefined) {
+    const flowPrior = flowStates.get(input.root);
+    const state = flowPrior?.share === share ? flowPrior.state : initialReviewCapacityState(share);
+    own = selectAdaptiveReviewWidth(state, input.policy, observation, input, share);
+    sharedCut = memAvailableMib === host.memAvailableMib ? own
+      : selectAdaptiveReviewWidth(state, input.policy, sharedObservation, input, share);
+  }
   const result = sharedCut.decision.effectiveWidth < own.decision.effectiveWidth ? sharedCut : own;
-  runtimeStates.set(input.root, result.state);
-  legacyCeilingStates.set(input.root, own.state);
+  if (share === undefined) flowStates.delete(input.root);
+  else flowStates.set(input.root, { share, state: result.state });
   input.onDecision?.(result.decision.reason);
-  const phaseSplit = input.observeReviewPhases?.(observation.provider, result.decision.effectiveWidth);
+  const phaseSplit = input.observeReviewPhases?.(observation.provider, result.decision.effectiveWidth,
+    legacy.decision.effectiveWidth);
   if (shared !== undefined && input.memoryPass !== undefined) {
     const yieldedWidth = result === sharedCut && sharedCut.decision.effectiveWidth < own.decision.effectiveWidth;
     input.memoryPass.width = {
