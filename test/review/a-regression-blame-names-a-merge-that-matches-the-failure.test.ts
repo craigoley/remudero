@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { evaluateReviewerHealthNow, findOffendingMerge, loadReviewerHealthState } from "#src/lib/reviewer-health.js";
+import { pathToFileURL } from "node:url";
+import { classifyReviewerHealthRow, evaluateReviewerHealthNow, findOffendingMerge, loadReviewerHealthState } from "#src/lib/reviewer-health.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 
 const signature = "required-semantic-incomplete-verdicts";
@@ -60,7 +61,7 @@ async function regress(repo: GitRepo, healthy: string, regressed: string, reason
   });
   const posted = (sha: string, pr: number) => ({ ...row(sha, pr), step: "review.posted", state: "success" });
   const failureStep = reason === signature ? "review.semantic_incomplete" : "review.semantic_setup_refused";
-  const statePath = join(repo.dir, "reviewer-health.json");
+  const statePath = join(repo.dir, `reviewer-health-${regressed}.json`);
   const issues: string[] = [];
   const reverts: string[] = [];
   const decision = await evaluateReviewerHealthNow(
@@ -83,7 +84,7 @@ async function regress(repo: GitRepo, healthy: string, regressed: string, reason
         ensureLabel: async () => true,
         create: async (_title, body) => { issues.push(body); return issueUrl; },
       },
-      ledgerPath: join(repo.dir, "ledger.ndjson"),
+      ledgerPath: join(repo.dir, `ledger-${regressed}.ndjson`),
       runId: "reviewer-blame",
     },
     {
@@ -114,6 +115,138 @@ test("W1-T15039 criterion 1: an earlier registry edit is skipped for the merge t
   assert.equal(incident.offending?.sha, later);
   assert.equal(incident.offending?.pr, 102);
   assert.deepEqual(reverts, [later]);
+});
+
+test("W1-T15039 criterion 1 class: a return through a keyed reason table identifies the emitting merge", async (t) => {
+  const repo = gitRepo({ scope: t });
+  const counts = (lookup: string) => [
+    `const reasonsByCount = { 2: "${signature}" };`,
+    "export function requiredSemanticRefusal(input) {",
+    "  if (!input.required || input.planOnly) return undefined;",
+    '  if (input.outcome !== "success") return `required-semantic-${input.outcome}`;',
+    `  return ${lookup};`,
+    "}",
+  ].join("\n");
+  const healthy = commit(repo, "permit complete verdicts (#226)", {
+    [classifier]: fixtureImport("requiredSemanticRefusal", "required-semantic-review.js"),
+    [emitter]: counts("reasonsByCount[0]"),
+    [review]: reviewerLibrary(["core"]),
+  });
+  commit(repo, "add an unrelated reviewer registry (#227)", { [review]: reviewerLibrary(["core", "console"]) });
+  const regressed = commit(repo, "look up a refusal by the actual criterion count (#228)", {
+    [emitter]: counts("reasonsByCount[input.criteriaCount] ?? undefined"),
+  });
+  const { requiredSemanticRefusal } = await import(pathToFileURL(join(repo.dir, emitter)).href);
+  const reason = requiredSemanticRefusal({ required: true, planOnly: false, outcome: "success",
+    criteriaCount: 2, verdicts: [true, true] });
+  assert.equal(reason, signature);
+  const { incident, reverts } = await regress(repo, healthy, regressed, reason);
+  assert.equal(incident.offending?.sha, regressed);
+  assert.equal(incident.offending?.pr, 228);
+  assert.deepEqual(reverts, [regressed]);
+
+  const direct = (lookup: string) => counts(lookup).replace('return `required-semantic-${input.outcome}`;', "return undefined;");
+  const lookupAlias = direct("selected").replace("  return selected;", [
+    "  const reasons = reasonsByCount;",
+    "  const selected = reasons[input.criteriaCount];",
+    "  return selected;",
+  ].join("\n"));
+  const alias = commit(repo, "return the looked-up reason through local bindings (#229)", { [emitter]: lookupAlias });
+  const git = async (args: string[]) => repo.git(...args);
+  assert.equal((await findOffendingMerge(git, healthy, alias, [signature]))?.sha, regressed);
+  const arrayLookup = commit(repo, "store reasons in an indexed array (#236)", {
+    [emitter]: direct("reasonsByCount[input.criteriaCount]").replace(`{ 2: "${signature}" }`, `[,, "${signature}"]`),
+  });
+  assert.equal((await findOffendingMerge(git, alias, arrayLookup, [signature]))?.sha, arrayLookup);
+  const unusedEntry = commit(repo, "look up another key in the table (#230)", {
+    [emitter]: direct("reasonsByCount[0]"),
+  });
+  assert.equal(await findOffendingMerge(git, healthy, unusedEntry, [signature]), undefined);
+
+  const computedTable = (lookup: string) => [
+    "const completeCount = 2;",
+    "const missingCount = 0;",
+    `const reasonsByCount = { [completeCount]: "${signature}" };`,
+    `export const requiredSemanticRefusal = (input: { criteriaCount: number }) => ${lookup};`,
+  ].join("\n");
+  const fixedKey = commit(repo, "return only the reason for a fixed criterion count (#240)", {
+    [emitter]: computedTable("reasonsByCount[missingCount]"),
+  });
+  assert.equal(await findOffendingMerge(git, unusedEntry, fixedKey, [signature]), undefined);
+  commit(repo, "edit the registry while keeping the fixed lookup (#243)", { [review]: reviewerLibrary(["console", "core"]) });
+  const computedKey = commit(repo, "select a computed reason entry using the PR criterion count (#241)", {
+    [emitter]: computedTable("reasonsByCount[input.criteriaCount]"),
+  });
+  const { requiredSemanticRefusal: selectReason } = await import(`${pathToFileURL(join(repo.dir, emitter)).href}?computed`);
+  const selected = selectReason({ criteriaCount: 2 });
+  assert.equal(selected, signature);
+  const computedIncident = await regress(repo, fixedKey, computedKey, selected);
+  assert.equal(computedIncident.incident.offending?.sha, computedKey);
+  assert.deepEqual(computedIncident.reverts, [computedKey]);
+});
+
+test("W1-T15039 criterion 2 class: skipped-review diagnostics alone leave a counted refusal without blame", async (t) => {
+  const reason = "head-task-metadata-unavailable";
+  const repo = gitRepo({ scope: t });
+  const source = (diagnostic: string) => [
+    "export function review(input) {",
+    "  if (!input.metadata) {",
+    `    log("review.reviewer.skipped", { reason: "${reason}", missing: input.missing, ${diagnostic} });`,
+    "    if (input.setupDecision.class === 'refused') {",
+    `      log("review.semantic_setup_refused", { reason: "${reason}", head_sha: input.head, pr_url: input.pr });`,
+    "      return 2;",
+    "    }",
+    "  }",
+    "}",
+  ].join("\n");
+  const healthy = commit(repo, "record setup refusals independently of skipped reviews (#231)", {
+    [classifier]: `export function classifyReviewOutcome(input) { if (input.missing) return { reason: "${reason}" }; }`,
+    [command]: source(""),
+  });
+  commit(repo, "add a diagnostic field to skipped reviews (#232)", { [command]: source("diagnostic: true") });
+  commit(repo, "repeat the reason in nested diagnostic context (#244)", {
+    [command]: source(`details: { reason: "${reason}" }`),
+  });
+  const reflowed = source('detail: "metadata unavailable"')
+    .replace('log("review.reviewer.skipped", {', 'log(`review.reviewer.skipped`, {\n     ');
+  const diagnostic = commit(repo, "reflow the skipped-review diagnostic with a renamed field (#233)", { [command]: reflowed });
+  assert.equal(classifyReviewerHealthRow({ step: "review.reviewer.skipped", reason,
+    pr_url: "https://github.com/acme/remudero/pull/3", head_sha: "a".repeat(40) }), undefined);
+  const { incident, issues, reverts } = await regress(repo, healthy, diagnostic, reason);
+  assert.equal(incident.offending, null);
+  assert.equal(incident.offendingUnavailable, `no merge in range reaches ${reason}`);
+  assert.ok(issues[0]?.includes(incident.offendingUnavailable));
+  assert.deepEqual(reverts, []);
+
+  const changedDecision = reflowed.replace("=== 'refused'", "!== 'refused'");
+  const realChange = commit(repo, "count a different setup decision as a refusal (#234)", { [command]: changedDecision });
+  const git = async (args: string[]) => repo.git(...args);
+  assert.equal((await findOffendingMerge(git, healthy, realChange, [reason]))?.sha, realChange);
+  const outerGuard = commit(repo, "require metadata when deciding whether to record a refusal (#235)", {
+    [command]: changedDecision.replace("if (!input.metadata)", "if (input.metadata)"),
+  });
+  assert.equal((await findOffendingMerge(git, diagnostic, outerGuard, [reason]))?.sha, realChange);
+  assert.equal((await findOffendingMerge(git, realChange, outerGuard, [reason]))?.sha, outerGuard);
+
+  const sharedLine = source("diagnostic: true").replace(
+    /(    log\([^\n]+)\n(    if [^\n]+)\n(      log\([^\n]+)/, "$2\n  $1$3",
+  );
+  const adjacent = commit(repo, "put diagnostic and counted events on the same line (#237)", { [command]: sharedLine });
+  const wording = commit(repo, "change the diagnostic field beside the counted event (#238)", {
+    [command]: sharedLine.replace("diagnostic: true", 'detail: "metadata unavailable"'),
+  });
+  assert.equal(await findOffendingMerge(git, adjacent, wording, [reason]), undefined);
+  const nestedDiagnostic = commit(repo, "add nested context beside the counted event (#242)", {
+    [command]: sharedLine.replace("diagnostic: true", 'details: { fields: ["risk", "budget"], diagnostic: true }'),
+  });
+  const nestedIncident = await regress(repo, wording, nestedDiagnostic, reason);
+  assert.equal(nestedIncident.incident.offending, null);
+  assert.equal(nestedIncident.incident.offendingUnavailable, `no merge in range reaches ${reason}`);
+  assert.deepEqual(nestedIncident.reverts, []);
+  const effect = commit(repo, "evaluate a helper before recording the counted event (#239)", {
+    [command]: sharedLine.replace("diagnostic: true", 'details: { fields: ["risk", "budget"], diagnostic: prepareRefusal() }'),
+  });
+  assert.equal((await findOffendingMerge(git, nestedDiagnostic, effect, [reason]))?.sha, effect);
 });
 
 test("W1-T15039 criterion 1 class: setup refusal follows the failing module imported by its branch", async (t) => {

@@ -51,7 +51,7 @@ import { closeSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync
 import { createRequire, SourceMap, stripTypeScriptTypes } from "node:module";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parse, tokenizer, type Expression, type ExpressionStatement, type IfStatement, type Node, type PrivateIdentifier, type ReturnStatement, type SpreadElement } from "acorn";
+import { parse, tokenizer, type AnyNode, type Expression, type ExpressionStatement, type Node, type Pattern, type PrivateIdentifier, type SpreadElement } from "acorn";
 import type { Clock } from "./clock.js";
 import { escalationTaskId, NEEDS_HUMAN_LABEL, renderIssueBody, tryEscalateAsync, type AsyncIssueGateway, type EscalateDeps, type Escalation, type OpenIssue } from "./escalate.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -92,13 +92,15 @@ export const GITHUB_ISSUE_BODY_LIMIT = 65_536;
 export const ESCALATION_FOOTER_RESERVE = 4_096;
 /** review.ts's note on a criterion the reviewer downgraded though its proof passed; the clause follows it. */
 const SEMANTIC_DOWNGRADE_MARK = "(semantic downgrade):";
+const SETUP_REFUSAL_EVENT = "review.semantic_setup_refused";
+const SKIPPED_REVIEW_EVENT = "review.reviewer.skipped";
 
 /** The terminal review rows that record the judging process's code sha. */
 export const REVIEWER_HEALTH_STEPS = [
   "review.posted",
   "review.semantic_incomplete",
-  "review.semantic_setup_refused",
-  "review.reviewer.skipped",
+  SETUP_REFUSAL_EVENT,
+  SKIPPED_REVIEW_EVENT,
 ] as const;
 /** A shadow review's rows are renamed under this prefix, so no other ledger reader can mistake one
  *  for a published review; only this module reads them. */
@@ -362,7 +364,7 @@ export function classifyReviewerHealthRow(row: Record<string, unknown>): Classif
     hold = cls === "withheld-success" && reason === DOWNGRADE_UNCLASSIFIED
       ? str(row.review_input_digest) ?? str(row.review_decision_digest) : undefined;
     if (hold !== undefined) cls = "withheld-pending";
-  } else if (step === "review.semantic_setup_refused") {
+  } else if (step === SETUP_REFUSAL_EVENT) {
     cls = "setup-refused";
     reason = str(row.reason) ?? null;
   } else {
@@ -1175,16 +1177,16 @@ function reviewSignatureSpans(
 ): ReviewSourceSpan[] {
   const clean = stripComments(source, { keepLines: true });
   const lines = clean.split("\n");
+  const records = recordedReviewReasonSpans(clean, lines);
   const constants = new Set([...clean.matchAll(/^[ \t]*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)(?:\s*:[^=\r\n]+)?\s*=[ \t]*(?:\([ \t]*)*["']([\w-]+)["']/gm)]
     .filter((match) => signature.includes(match[2])).map((match) => match[1]));
   const indentation = (line: string) => line.length - line.trimStart().length;
-  const records = expandGuard ? recordedReviewReasonSpans(clean) : [];
   const spans: ReviewSourceSpan[] = [];
   for (const [index, line] of lines.entries()) {
     const named = constants.size === 0 || kind === "template" ? undefined
       : /(?:\breason\s*:|\breturn\b)[ \t]*(?:\([ \t]*)*([A-Za-z_$][\w$]*)\s*(?=[;,)\s}]|$)/.exec(maskLiterals(line))?.[1];
     if (!textEmitsReviewSignature(line, signature, kind) && (named === undefined || !constants.has(named))) continue;
-    const record = records.find(({ start, end }) => start <= index + 1 && index + 1 <= end);
+    const record = expandGuard ? records.find(({ start, end }) => start <= index + 1 && index + 1 <= end) : undefined;
     let start = (record?.start ?? index + 1) - 1;
     let end = (record?.end ?? index + 1) - 1;
     const indent = indentation(lines[start]!);
@@ -1200,9 +1202,10 @@ function reviewSignatureSpans(
       }
       break;
     }
+    if (record !== undefined) spans.push(...record.guards);
     spans.push({ start: start + 1, end: end + 1 });
   }
-  spans.push(...reviewReturnSpans(clean, signature, { expandGuard, constants, kind }));
+  spans.push(...reviewReturnSpans(clean, signature, { expandGuard, kind }));
   return spans.sort((left, right) => left.end - right.end || left.start - right.start);
 }
 
@@ -1260,6 +1263,8 @@ function mappedReviewSpan(map: SourceMap, node: Node): ReviewSourceSpan | undefi
   return { start: first.originalLine + 1, end: last.originalLine + 1 };
 }
 
+function reviewAstChildren(node: AnyNode): AnyNode[];
+function reviewAstChildren(node: Node): Node[];
 function reviewAstChildren(node: Node): Node[] {
   return Object.values(node).flatMap((value) => Array.isArray(value) ? value : [value])
     .filter((value): value is Node => value !== null && typeof value === "object" && "type" in value);
@@ -1274,73 +1279,187 @@ function staticReviewString(expression: Expression | PrivateIdentifier | SpreadE
   return left === undefined || right === undefined ? undefined : left + right;
 }
 
-const REVIEW_REASON_EVENTS = new Set(["review.reviewer.skipped", "review.semantic_setup_refused"]);
+function reviewLogEvent(expression: Expression): string | undefined {
+  if (expression.type === "CallExpression" && expression.callee.type === "Identifier" && expression.callee.name === "log") {
+    return staticReviewString(expression.arguments[0]);
+  }
+  return undefined;
+}
 
-function recordedReviewReasonSpans(source: string): ReviewSourceSpan[] {
-  if (![...REVIEW_REASON_EVENTS].some((event) => source.includes(event))) return [];
+function reviewFunction(node: AnyNode) {
+  return node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "ArrowFunctionExpression";
+}
+
+/** Preserve line and column offsets for counted events sharing a line with a skipped-review log. */
+function maskReviewDiagnostic(lines: string[], map: SourceMap, node: Node): void {
+  const { start, end } = node.loc!;
+  const first = map.findEntry(start.line - 1, start.column);
+  const last = map.findEntry(end.line - 1, Math.max(0, end.column - 1));
+  if (!("originalLine" in first) || !("originalLine" in last)) return;
+  for (let line = first.originalLine; line <= last.originalLine; line++) {
+    const text = lines[line]!;
+    const from = line === first.originalLine ? first.originalColumn : 0;
+    const to = line === last.originalLine ? last.originalColumn + 1 : text.length;
+    lines[line] = text.slice(0, from) + text.slice(from, to).replace(/\S/g, " ") + text.slice(to);
+  }
+}
+
+/** Keep the guards of counted refusals and mask skipped-review logs during reason discovery. */
+function recordedReviewReasonSpans(source: string, lines: string[]) {
+  if (!source.includes(SKIPPED_REVIEW_EVENT) && !source.includes(SETUP_REFUSAL_EVENT)) return [];
   const parsed = parseMappedReview(source);
   if (parsed === undefined) return [];
-  const spans: ReviewSourceSpan[] = [];
-  const visit = (node: Node) => {
+  const spans: (ReviewSourceSpan & { guards: readonly ReviewSourceSpan[] })[] = [];
+  const visit = (node: AnyNode, guards: readonly ReviewSourceSpan[]) => {
     if (node.type === "ExpressionStatement") {
-      const { expression } = node as ExpressionStatement;
-      if (expression.type === "CallExpression" && expression.callee.type === "Identifier" &&
-          expression.callee.name === "log" && REVIEW_REASON_EVENTS.has(staticReviewString(expression.arguments[0]) ?? "")) {
+      const expression = discardedReviewExpression(node.expression);
+      const event = reviewLogEvent(expression);
+      if (event === SETUP_REFUSAL_EVENT) {
         const span = mappedReviewSpan(parsed.map, node);
-        if (span !== undefined) spans.push(span);
+        if (span !== undefined) spans.push({ ...span, guards });
       }
+      if (event === SKIPPED_REVIEW_EVENT) maskReviewDiagnostic(lines, parsed.map, node);
     }
-    for (const child of reviewAstChildren(node)) visit(child);
+    const guard = node.type === "IfStatement" ? mappedReviewSpan(parsed.map, node.test) : undefined;
+    const condition = guard !== undefined ? [...guards, guard] : reviewFunction(node) ? [] : guards;
+    for (const child of reviewAstChildren(node)) visit(child, condition);
   };
-  for (const node of parsed.tree.body) visit(node);
+  for (const node of parsed.tree.body) visit(node, []);
   return spans;
 }
 
-/** Find every return that can produce the reason, including grouped expressions
- *  and static string concatenations. */
+type ReviewReturnScope = { parent?: ReviewReturnScope; bindings: Map<string, Expression | undefined> };
+
+function reviewBindingNames(pattern: Pattern): string[] {
+  switch (pattern.type) {
+    case "Identifier": return [pattern.name];
+    case "AssignmentPattern": return reviewBindingNames(pattern.left);
+    case "RestElement": return reviewBindingNames(pattern.argument);
+    case "ArrayPattern": return pattern.elements.flatMap((item) => item === null ? [] : reviewBindingNames(item));
+    case "ObjectPattern": return pattern.properties.flatMap((item) => reviewBindingNames(item.type === "RestElement" ? item.argument : item.value));
+    default: return [];
+  }
+}
+
+function reviewReturnScope(node: AnyNode, scope: ReviewReturnScope): ReviewReturnScope {
+  if (reviewFunction(node) || node.type === "CatchClause") {
+    const params = node.type === "CatchClause" ? (node.param == null ? [] : [node.param]) : node.params;
+    return { parent: scope, bindings: new Map(params.flatMap(reviewBindingNames).map((name) => [name, undefined])) };
+  }
+  if (node.type !== "Program" && node.type !== "BlockStatement") return scope;
+  const bindings = new Map<string, Expression | undefined>();
+  for (const statement of node.body) {
+    const declaration = statement.type === "ExportNamedDeclaration" ? statement.declaration : statement;
+    if (declaration?.type === "VariableDeclaration") {
+      for (const { id, init } of declaration.declarations) {
+        for (const name of reviewBindingNames(id)) {
+          bindings.set(name, declaration.kind === "const" && id.type === "Identifier" ? init ?? undefined : undefined);
+        }
+      }
+    } else if (declaration?.type === "FunctionDeclaration" || declaration?.type === "ClassDeclaration") {
+      if (declaration.id) bindings.set(declaration.id.name, undefined);
+    }
+  }
+  return bindings.size === 0 ? scope : { parent: scope, bindings };
+}
+
+function reviewReturnBinding(scope: ReviewReturnScope, name: string) {
+  let owner: ReviewReturnScope | undefined = scope;
+  while (owner !== undefined && !owner.bindings.has(name)) owner = owner.parent;
+  const value = owner?.bindings.get(name);
+  return owner === undefined || value === undefined ? undefined : { owner, value };
+}
+
+function reviewPropertyKey(
+  key: Expression | PrivateIdentifier, computed: boolean, scope: ReviewReturnScope, seen = new Set<Expression>(),
+): string | undefined {
+  if (!computed && key.type === "Identifier") return key.name;
+  if (key.type === "Identifier") {
+    const binding = reviewReturnBinding(scope, key.name);
+    if (binding === undefined || seen.has(binding.value)) return undefined;
+    return reviewPropertyKey(binding.value, true, binding.owner, new Set([...seen, binding.value]));
+  }
+  if (key.type === "Literal" && (typeof key.value === "number" || typeof key.value === "bigint")) return String(key.value);
+  return staticReviewString(key);
+}
+
+/** A dynamic lookup can select any entry, while a fixed key selects only that entry. */
+function reviewTableValues(table: Expression, key: string | undefined, scope: ReviewReturnScope): Expression[] {
+  if (table.type === "ArrayExpression") return table.elements.flatMap((value, index) =>
+    value !== null && value.type !== "SpreadElement" && (key === undefined || key === String(index)) ? [value] : []);
+  if (table.type !== "ObjectExpression") return [];
+  const entries = new Map<string, Expression>();
+  for (const property of table.properties) {
+    if (property.type !== "Property") continue;
+    const name = reviewPropertyKey(property.key, property.computed, scope);
+    if (name === undefined) continue;
+    if (property.kind === "init" && !property.method) entries.set(name, property.value);
+    else entries.delete(name);
+  }
+  if (key === undefined) return [...entries.values()];
+  const value = entries.get(key);
+  return value === undefined ? [] : [value];
+}
+
+/** Follow grouped and conditional returns, including values selected from const reason tables. */
 function reviewReturnSpans(
   source: string,
   signature: readonly string[],
-  { expandGuard, constants, kind = "either" }: {
+  { expandGuard, kind = "either" }: {
     expandGuard: boolean;
-    constants?: ReadonlySet<string>;
     kind?: ReviewSignatureKind;
   },
 ): ReviewSourceSpan[] {
-  if (!/\breturn\b/.test(source)) return [];
+  if (!/\breturn\b|=>/.test(source)) return [];
   const parsed = parseMappedReview(source);
   if (parsed === undefined) return [];
   const spans: ReviewSourceSpan[] = [];
-  const matches = (expression: Expression | null | undefined): boolean => {
-    if (expression?.type === "ConditionalExpression") {
-      const { test, consequent, alternate } = expression;
-      if (test.type === "Literal" && typeof test.value === "boolean") return matches(test.value ? consequent : alternate);
-      return matches(consequent) || matches(alternate);
+  const matches = (expression: Expression | null | undefined, scope: ReviewReturnScope,
+    keys: readonly (string | undefined)[] = [], seen = new Set<Expression>()): boolean => {
+    if (expression == null) return false;
+    if (expression.type === "Identifier") {
+      const binding = reviewReturnBinding(scope, expression.name);
+      if (binding === undefined || seen.has(binding.value)) return false;
+      return matches(binding.value, binding.owner, keys, new Set([...seen, binding.value]));
     }
+    if (expression.type === "ChainExpression") return matches(expression.expression, scope, keys, seen);
+    if (expression.type === "MemberExpression" && expression.object.type !== "Super") {
+      return matches(expression.object, scope, [reviewPropertyKey(expression.property, expression.computed, scope), ...keys], seen);
+    }
+    if (expression.type === "ConditionalExpression") {
+      const { test, consequent, alternate } = expression;
+      if (test.type === "Literal" && typeof test.value === "boolean") return matches(test.value ? consequent : alternate, scope, keys, seen);
+      return matches(consequent, scope, keys, seen) || matches(alternate, scope, keys, seen);
+    }
+    if (expression.type === "LogicalExpression" && (expression.operator === "??" || expression.operator === "||")) {
+      const left = staticReviewString(expression.left);
+      return matches(expression.left, scope, keys, seen) ||
+        ((left === undefined || (expression.operator === "||" && left === "")) && matches(expression.right, scope, keys, seen));
+    }
+    if (keys.length > 0) return reviewTableValues(expression, keys[0], scope).some((value) => matches(value, scope, keys.slice(1), seen));
     const value = staticReviewString(expression);
     const literal = value !== undefined && signature.includes(value);
-    const named = expression?.type === "Identifier" && constants?.has(expression.name);
-    const template = expression?.type === "TemplateLiteral" && expression.expressions.length === 1
+    const template = expression.type === "TemplateLiteral" && expression.expressions.length === 1
       ? /^([\w-]+)\$\{[\w.]+\}$/.exec(parsed.code.slice(expression.start + 1, expression.end - 1))?.[1]
       : undefined;
     const matchesTemplate = template !== undefined &&
       signature.some((reason) => reason.startsWith(template) && reason.length > template.length);
-    return (kind !== "template" && (literal || named === true)) || (kind !== "literal" && matchesTemplate);
+    return (kind !== "template" && literal) || (kind !== "literal" && matchesTemplate);
   };
-  const visit = (node: Node, guard?: Node) => {
+  const visit = (node: AnyNode, scope: ReviewReturnScope, guard?: Node) => {
+    const nested = reviewReturnScope(node, scope);
+    const condition = node.type === "IfStatement" ? node.test : reviewFunction(node) ? undefined : guard;
     if (node.type === "ReturnStatement") {
-      if (matches((node as ReturnStatement).argument)) {
-        const span = mappedReviewSpan(parsed.map, node);
-        const guardSpan = expandGuard && guard !== undefined ? mappedReviewSpan(parsed.map, guard) : undefined;
-        if (span !== undefined) spans.push({ start: guardSpan?.start ?? span.start, end: span.end });
-      }
+      if (!matches(node.argument, nested)) return;
+    } else if (node.type !== "ArrowFunctionExpression" || node.body.type === "BlockStatement" || !matches(node.body, nested)) {
+      for (const child of reviewAstChildren(node)) visit(child, nested, condition);
       return;
     }
-    const functionBoundary = /^(?:FunctionDeclaration|FunctionExpression|ArrowFunctionExpression)$/.test(node.type);
-    const condition = node.type === "IfStatement" ? (node as IfStatement).test : functionBoundary ? undefined : guard;
-    for (const child of reviewAstChildren(node)) visit(child, condition);
+    const span = mappedReviewSpan(parsed.map, node);
+    const guardSpan = expandGuard && node.type === "ReturnStatement" && guard !== undefined ? mappedReviewSpan(parsed.map, guard) : undefined;
+    if (span !== undefined) spans.push({ start: guardSpan?.start ?? span.start, end: span.end });
   };
-  for (const node of parsed.tree.body) visit(node);
+  visit(parsed.tree, { bindings: new Map() });
   return spans;
 }
 
@@ -1363,10 +1482,29 @@ function replayOnlyArgument(argument: Expression | SpreadElement): boolean {
   });
 }
 
+/** Project payload construction onto expressions that might affect execution before the refusal. */
+function diagnosticReviewEffects(argument: AnyNode): AnyNode[] {
+  if (argument.type === "Identifier" || argument.type === "Literal" || reviewFunction(argument)) return [];
+  if (argument.type === "ArrayExpression") return argument.elements.flatMap((item) => item === null ? [] : diagnosticReviewEffects(item));
+  if (argument.type === "ObjectExpression") return argument.properties.flatMap((property) => {
+    if (property.type !== "Property") return [property];
+    if (property.computed && property.key.type !== "Literal" && staticReviewString(property.key) === undefined) return [property];
+    return diagnosticReviewEffects(property.value);
+  });
+  if ((argument.type === "TemplateLiteral" || argument.type === "BinaryExpression") && staticReviewString(argument) !== undefined) return [];
+  return [argument];
+}
+
+function skippedReviewArgumentEffects(expression: Expression): AnyNode[] | undefined {
+  if (expression.type !== "CallExpression" || reviewLogEvent(expression) !== SKIPPED_REVIEW_EVENT) return undefined;
+  return expression.arguments.slice(1).flatMap(diagnosticReviewEffects);
+}
+
 function nonPolicyReviewStatement(value: unknown): boolean {
   if (value === null || typeof value !== "object" || !("type" in value) || value.type !== "ExpressionStatement") return false;
   const expression = discardedReviewExpression((value as ExpressionStatement).expression);
   if (expression.type !== "CallExpression") return false;
+  if (skippedReviewArgumentEffects(expression)?.length === 0) return true;
   if (expression.callee.type === "Identifier" && /^(?:recordReplay|recordSetupReplay)$/.test(expression.callee.name)) {
     return expression.arguments.every(replayOnlyArgument);
   }
@@ -1398,7 +1536,10 @@ function runtimeReviewShape(source: string, spans: ReviewSourceSpan[]): string |
   for (const node of parsed.tree.body) visit(node);
   return JSON.stringify(nodes, function (key, value: unknown) {
     if (key === "start" || key === "end" || key === "loc" || (key === "raw" && this.type === "Literal")) return undefined;
-    if (key === "expression" && this.type === "ExpressionStatement") return discardedReviewExpression(value as Expression);
+    if (key === "expression" && this.type === "ExpressionStatement") {
+      const expression = discardedReviewExpression(value as Expression);
+      return skippedReviewArgumentEffects(expression) ?? expression;
+    }
     if (Array.isArray(value)) return value.filter((item) => !nonPolicyReviewStatement(item));
     if (nonPolicyReviewStatement(value)) return { type: "EmptyStatement" };
     return typeof value === "bigint" ? { bigint: value.toString() } : value;
@@ -1459,7 +1600,9 @@ function signatureImports(path: string, source: string, signature: readonly stri
 
 /** A setup refusal is logged in the catch, while the failing calls are in the try. */
 function setupSignatureAttempts(source: string, signature: readonly string[]) {
-  const lines = stripComments(source, { keepLines: true }).split("\n");
+  const clean = stripComments(source, { keepLines: true });
+  const lines = clean.split("\n");
+  recordedReviewReasonSpans(clean, lines);
   const contexts = new Map<number, { start: number; catchStart: number; end: number }>();
   for (const [index, line] of lines.entries()) {
     if (!textEmitsReviewSignature(line, signature, "either")) continue;
@@ -1722,18 +1865,25 @@ function semanticPolicyEmitterSpans(source: string, signature: readonly string[]
   const spans: ReviewSourceSpan[] = [];
   const references = new Set<string>();
   const emitters = new Set<number>();
+  const refusals = reviewSignatureSpans(source, signature);
+  const literalRefusals = signature.map((reason) => [reason, reviewSignatureSpans(source, [reason], false, "literal")] as const);
   for (const unit of topLevelUnits(source) ?? mappedReviewUnits(source)) {
     if (unit.imports) continue;
     const body = lines.slice(unit.start - 1, unit.end);
     const code = body.join("\n");
-    const refusal = reviewSignatureSpans(code, signature);
-    if (refusal.length === 0) continue;
+    const contains = ({ start, end }: ReviewSourceSpan) => unit.start <= start && unit.end >= end;
+    const endOfRefusal = refusals.findLast(contains)?.end;
+    if (endOfRefusal === undefined) continue;
     emitters.add(unit.start);
-    const end = refusal.at(-1)!.end;
+    const end = endOfRefusal - unit.start + 1;
     // Include earlier input preparation and gates. A branch that returns only for a
     // different outcome cannot affect the requested interpolated refusal.
     const template = code.match(/\breturn\s+`([\w-]+)\$\{([\w.]+)\}`/);
-    const literals = signature.filter((reason) => emitsReviewSignature(code, [reason], "literal"));
+    const literalSpans = literalRefusals.flatMap(([reason, matches]) => {
+      const first = matches.find(contains);
+      return first === undefined ? [] : [{ reason, start: first.start }];
+    });
+    const literals = literalSpans.map(({ reason }) => reason);
     const outcomes = new Set(template === null ? [] : signature.filter((reason) => reason.startsWith(template[1]) &&
       reason.length > template[1].length && !literals.includes(reason)).map((reason) => reason.slice(template[1].length)));
     // Zero-criteria reviews were split out of the unattempted outcome at the calling site.
@@ -1741,8 +1891,8 @@ function semanticPolicyEmitterSpans(source: string, signature: readonly string[]
     if (template !== null && literals.length > 0) {
       // The outcome filter before the literal rule leaves one outcome that can reach it.
       // If the guard is absent or its shape has changed, keep the earlier branches as evidence.
-      const literal = reviewSignatureSpans(code, literals, false, "literal")[0]?.start ?? 1;
-      const prior = body.slice(0, literal - 1).join("\n");
+      const literal = Math.min(...literalSpans.map(({ start }) => start));
+      const prior = body.slice(0, literal - unit.start).join("\n");
       const gate = [...prior.matchAll(/^  if \(([\w.]+) !== ["']([\w-]+)["']\) return `([\w-]+)\$\{([\w.]+)\}`;$/gm)]
         .find((match) => match[1] === template[2] && match[4] === template[2]);
       if (gate === undefined) outcomes.clear();
