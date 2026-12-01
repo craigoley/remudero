@@ -207,7 +207,10 @@ export function loadJudgeReplayCorpus(
   ];
   if (includesSettledCorpus(corpus)) {
     if (stateDir === undefined) return { cases: [], refused: [], unavailable: true };
-    try { all.push(...readSettledJudgeCorpus({ repoRoot, stateDir }).map(settledReplayCase)); }
+    try {
+      // The corpus has no fixed ceiling. Appending each case avoids V8's function argument limit.
+      for (const item of readSettledJudgeCorpus({ repoRoot, stateDir })) all.push(settledReplayCase(item));
+    }
     catch (error) {
       // No state directory yet means that the private corpus has not been populated.
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { cases: [], refused: [], unavailable: true };
@@ -696,6 +699,7 @@ async function replayJudgeCorpusDirect(config: Config, request: JudgeReplayReque
   const sleep = request.sleep ?? realSleep;
   const ledgerPath = ledgerPathFor(config);
   const runId = `judge-replay-${clock.now()}-${randomUUID()}`;
+  const balancedReplay = includesSettledCorpus(request.corpus);
   const loaded = loadJudgeReplayCorpus(request.repoRoot, request.corpus, dirname(ledgerPath));
   const roles = [...new Set((loaded?.cases ?? []).map((item) => item.role))].sort();
   const row: JudgeReplayFinishedRow = { lane: "direct", candidate: request.model, deployment: null, model_surface: null,
@@ -710,7 +714,7 @@ async function replayJudgeCorpusDirect(config: Config, request: JudgeReplayReque
   const caseCosts: number[] = [];
   const finish = (patch: Partial<JudgeReplayFinishedRow>): JudgeReplayFinishedRow => {
     Object.assign(row, patch, { median_latency_ms: median(latencies), median_case_settled_usd: median(caseCosts) });
-    if (includesSettledCorpus(request.corpus) && row.outcome === "stopped") delete row.detail;
+    if (balancedReplay && row.outcome === "stopped") delete row.detail;
     write(JUDGE_REPLAY_FINISHED_STEP, { ...row });
     return row;
   };
@@ -722,6 +726,8 @@ async function replayJudgeCorpusDirect(config: Config, request: JudgeReplayReque
   if (!resolved.ok) return finish({ reason: resolved.reason, detail: resolved.detail });
   const { candidate } = resolved;
   Object.assign(row, { deployment: candidate.deployment, model_surface: candidate.surface });
+  hydrateCashCapacity(config);
+  const selectionTokenLimit = balancedReplay ? learnedCashLimit(candidate.deployment, candidate.endpoint) : undefined;
 
   // Criterion 5: a case above the candidate's input limit is counted as too large and never sent.
   // Criterion 3: the estimate is the reservation each sent case will make, summed, before any request.
@@ -736,25 +742,29 @@ async function replayJudgeCorpusDirect(config: Config, request: JudgeReplayReque
       row.too_large_cases.push({ caseId: item.caseId, tokens: inputTokens, limitTokens: candidate.inputLimitTokens });
       continue;
     }
+    const requestTokens = inputTokens + candidate.outputCeiling;
+    if (selectionTokenLimit !== undefined && requestTokens > selectionTokenLimit) {
+      row.too_large_cases.push({ caseId: item.caseId, tokens: requestTokens, limitTokens: selectionTokenLimit });
+      continue;
+    }
     sized.push({ item, bytes, inputTokens, estimatedUsd: openWeightReservationUsd(candidate.deployment, bytes, 0, candidate.outputCeiling, candidate.price),
       ...(cash ? { cash } : {}) });
   }
   row.too_large = row.too_large_cases.length;
   const estimate = (plans: readonly DirectPlan[]): number => plans.reduce((total, plan) => total + plan.estimatedUsd, 0);
-  const plans = includesSettledCorpus(request.corpus)
+  const plans = balancedReplay
     ? budgetSettledReplay(sized, plan => plan.item, row.corpus_digest!, plan => plan.estimatedUsd,
       sample => estimate(sample) <= JUDGE_REPLAY_CEILING_USD)
     : sized;
-  if (includesSettledCorpus(request.corpus)) {
+  if (balancedReplay) {
     row.case_count = plans.length;
-    if (plans.length === 0) return finish({ reason: "no-balanced-sample", detail: "no balanced settled sample fits the replay ceiling" });
+    if (plans.length === 0) return finish({ reason: "no-balanced-sample", detail: "no balanced settled sample fits the replay and known token limits" });
   }
   row.estimated_usd = estimate(plans);
   if (row.estimated_usd > JUDGE_REPLAY_CEILING_USD)
     return finish({ reason: "over-ceiling", detail: `the corpus is estimated at $${row.estimated_usd.toFixed(4)}, above the $${JUDGE_REPLAY_CEILING_USD.toFixed(2)} replay ceiling` });
 
   // Every response teaches the deployment's per-minute limit, as a worker's responses do (W1-T10856).
-  hydrateCashCapacity(config);
   const outbound = request.upstreamFetch ?? fetch;
   const observed: typeof fetch = async (url, init) => {
     const response = await outbound(url, init);
@@ -811,6 +821,7 @@ async function replayJudgeCorpusDirect(config: Config, request: JudgeReplayReque
       // The learned limit is a per-request ceiling too: a case it can never hold is too large, never sent.
       row.too_large_cases.push({ caseId: plan.item.caseId, tokens: need, limitTokens: paced.limitTokens });
       row.too_large = row.too_large_cases.length;
+      if (balancedReplay) return finish({ outcome: "stopped", reason: "quota-changed" });
       continue;
     }
     let caseUsd = 0;

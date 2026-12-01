@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 
-import { systemClock } from "#src/lib/clock.js";
+import { clockFromMillisFn, systemClock } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
+import { DEFAULT_CASH_KEY_ENV } from "#src/lib/config-schema.js";
 import { ledgerPathFor } from "#src/lib/ledger-path.js";
-import { judgeReplayCommand, judgeReplayCorpusDigest, loadJudgeReplayCorpus } from "#src/lib/judge-replay-batch.js";
+import { judgeReplayCommand, judgeReplayCorpusDigest, loadJudgeReplayCorpus, replayJudgeCorpus } from "#src/lib/judge-replay-batch.js";
 import { judgeShadowReplayCorpus } from "#src/lib/judge-shadow.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { emptyJudgeVerdictFold, foldJudgeVerdictRow, growPrivateRiskReplayAtMeasurement, type JudgeVerdictFold } from "#src/lib/judge-calibration.js";
@@ -25,6 +27,7 @@ import {
   type SettledInputKey,
 } from "#src/lib/judge-replay-settled-corpus.js";
 import { type TypedAnswerRow } from "#src/lib/typed-answer-scores.js";
+import { recordCashCapacity, resetLearnedCashCapacity } from "#src/lib/worker-provider.js";
 
 const settled = "a".repeat(40);
 const unsettled = "b".repeat(40);
@@ -305,4 +308,90 @@ test("W1-T14854 criterion 6: a costly digest prefix does not hide a larger balan
   assert.ok(reserve(selected));
   assert.equal(selected.filter(item => item.expected === "low").length, 2);
   assert.deepEqual(sampleSettledJudgeCorpus([...pool].reverse(), digest, weight, reserve), selected);
+});
+
+function storedReplayCase(index: number, prompt: string, expected: "high" | "low") {
+  const role = "risk";
+  const question = "risk";
+  const inputDigest = index.toString(16).padStart(16, "0");
+  const caseId = createHash("sha256").update(JSON.stringify([role, question, inputDigest])).digest("hex");
+  return { role, question, inputDigest, caseId, head: settled, prompt, expected };
+}
+
+function privateReplayFixture(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), "rmd-replay-private-fixture-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stateDir = join(root, "state");
+  const directory = join(stateDir, "judge-replay");
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  return { root, stateDir, path: join(directory, "settled-corpus-v1.ndjson") };
+}
+
+test("W1-T14854 criterion 6: a corpus beyond the JavaScript call argument limit is readable", (t) => {
+  const fixture = privateReplayFixture(t);
+  const size = 160_000;
+  const entries = Array.from({ length: size }, (_, index) => JSON.stringify(storedReplayCase(index, safePrompt, "high")));
+  writeFileSync(fixture.path, entries.join("\n") + "\n", { mode: 0o600 });
+  const loaded = loadJudgeReplayCorpus(REPO_ROOT, "settled", fixture.stateDir);
+  assert.ok(loaded);
+  assert.equal(loaded.unavailable, undefined);
+  assert.equal(loaded.cases.length, size);
+});
+
+async function quotaReplay(t: TestContext, quotaKnown: boolean) {
+  resetLearnedCashCapacity();
+  t.after(resetLearnedCashCapacity);
+  const fixture = privateReplayFixture(t);
+  const large = "oversized synthetic case. " + safePrompt.repeat(1_800);
+  const cases = quotaKnown
+    ? [storedReplayCase(1, "short high case", "high"), storedReplayCase(2, large, "high"),
+       storedReplayCase(3, "first short low case", "low"), storedReplayCase(4, "second short low case", "low")]
+    : [storedReplayCase(1, "short high case", "high"), storedReplayCase(2, large, "low")];
+  writeFileSync(fixture.path, cases.map(item => JSON.stringify(item)).join("\n") + "\n", { mode: 0o600 });
+
+  const model = "gpt-oss-120b";
+  const endpoint = "https://quota-replay.example.test/";
+  const config = { root: fixture.root, dailyCapUsd: 25, workerProviders: { cashEndpoint: endpoint } } as Config;
+  const headers = { "x-ratelimit-limit-tokens": "20000" };
+  let now = 1_794_830_400_000;
+  const clock = clockFromMillisFn(() => now);
+  if (quotaKnown) {
+    recordCashCapacity(config, model, new Headers(headers), { endpoint, clock });
+    resetLearnedCashCapacity(); // The next replay must use the persisted reading before selecting cases.
+  }
+  const loaded = loadJudgeReplayCorpus(REPO_ROOT, "settled", fixture.stateDir);
+  assert.ok(loaded);
+  const sent: string[] = [];
+  const row = await replayJudgeCorpus(config, {
+    lane: "direct", model, corpus: "settled", repoRoot: REPO_ROOT, clock,
+    env: { [DEFAULT_CASH_KEY_ENV]: "synthetic-replay-key" },
+    sleep: async delay => { now += delay; },
+    upstreamFetch: async (_target, request) => {
+      const body = JSON.parse(String(request?.body)) as { messages: Array<{ content: string }> };
+      const item = loaded.cases.find(candidate => body.messages.some(message => message.content === candidate.prompt));
+      assert.ok(item);
+      sent.push(item.expected);
+      return new Response(JSON.stringify({
+        model, choices: [{ finish_reason: "stop", message: { content: item.expected } }],
+        usage: { prompt_tokens: 100, completion_tokens: 1 },
+      }), { headers });
+    },
+  });
+  assert.equal(row.too_large, 1);
+  return { row, sent };
+}
+
+test("W1-T14854 criterion 6: known direct quota is applied before the balanced sample is selected", async (t) => {
+  const { row, sent } = await quotaReplay(t, true);
+  assert.deepEqual(sent, ["high", "low"]);
+  assert.equal(row.case_count, 2);
+  assert.equal(row.outcome, "finished");
+});
+
+test("W1-T14854 criterion 6: a quota learned after the first case marks the selected replay incomplete", async (t) => {
+  const { row, sent } = await quotaReplay(t, false);
+  assert.deepEqual(sent, ["high"]);
+  assert.equal(row.case_count, 2);
+  assert.equal(row.outcome, "stopped");
+  assert.equal(row.reason, "quota-changed");
 });
