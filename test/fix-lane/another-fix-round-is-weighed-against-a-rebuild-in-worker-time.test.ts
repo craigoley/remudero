@@ -49,6 +49,10 @@ test("W1-T15388 criterion 1: the hazard table is keyed on stall depth, counts a 
   const dropped = { step: "sweep.resequence_close.dropped", pr_number: 6 };
   assert.deepEqual(fixRoundHazard([...closed, { ...dropped, reason: "the pull request is open" }]), []);
   assert.deepEqual(fixRoundHazard([...closed, { ...dropped, reason: "its events exceed one page" }]), [{ stall: 0, merged: 0, failed: 1 }]);
+  const observedOpen = { step: "sweep.disposed", pr_number: 6, disposition: "wait", acted: false };
+  assert.deepEqual(fixRoundHazard([...closed, observedOpen]), []);
+  assert.deepEqual(fixRoundHazard([...closed, { ...observedOpen, disposition: "stale", acted: true }]),
+    [{ stall: 0, merged: 0, failed: 1 }]);
   assert.deepEqual(fixRoundHazard([...closed, reopened, { step: "pr.terminal", pr_number: 6, state: "closed" }]), [
     { stall: 0, merged: 0, failed: 1 }, { stall: 1, merged: 0, failed: 1 },
   ]);
@@ -96,6 +100,14 @@ test("W1-T15388 criterion 3: worker time is the cost unit — medians of fix.don
   assert.equal(roundsPerMergedPr([dispatch!, done!, { ...retrigger, pr_number: 1 }, retriggerDone, merged!]), 2);
   assert.equal(roundsPerMergedPr([dispatch!, done!, retrigger, merged!]), 1, "an unfinished retrigger adds no worker round");
   assert.deepEqual(fixRoundHazard([dispatch!, done!, retrigger, retriggerDone, merged!]), [{ stall: 0, merged: 0, failed: 1 }]);
+  assert.deepEqual(fixRoundHazard([dispatch!, done!, { ...retrigger, dispatch_red: ["a", "a", null] }, retriggerDone, merged!]),
+    [{ stall: 0, merged: 0, failed: 1 }, { stall: 1, merged: 1, failed: 0 }]);
+  const sameTask = { step: "run.start", lane: "run-task", task_id: "W1-T7" };
+  const credit = { step: "verdict.merged", task_id: sameTask.task_id, pr_url: "https://github.com/acme/alpha/pull/1" };
+  assert.equal(laneCosts([{ ...sameTask, run_id: "alpha", repo: "alpha" },
+    { ...sameTask, run_id: "beta", repo: "beta" }, credit]).buildMergeRate, 0.5);
+  assert.equal(laneCosts([{ ...sameTask, run_id: "other", repo: "other/alpha" },
+    { ...sameTask, run_id: "ambiguous", repo: "alpha" }, credit]).buildMergeRate, 0);
 });
 
 test("W1-T15388 criterion 4: a deep stall whose expected cost exceeds a rebuild plus its fresh fix rounds decides restructure; a PR whose red keeps changing decides continue at the same round", () => {
@@ -142,6 +154,11 @@ test("W1-T15388 criterion 5: invariant:no-measure-no-row — with no fix round, 
   assert.equal(retriggerOnly?.laneHazard, 0.5);
   assert.equal(retriggerOnly?.freshFixMs, 2 * (6 * MIN + 10 * MIN));
   assert.ok(retriggerOnly?.substitutions.includes("rounds-per-merged-pr-unmeasured:1/lane-hazard"));
+  assert.equal(fixRoundEconomics([...pr(1, ["a"], "merged"),
+    { step: "run.start", task_id: "W1-T7", run_id: "failed", repo: "beta" },
+    { step: "verdict", task_id: "W1-T7", run_id: "failed", verdict: "failed", worker_duration_ms: MIN },
+    { step: "verdict.merged", task_id: "W1-T7", pr_url: "https://github.com/acme/alpha/pull/1" },
+  ], at), undefined);
 });
 
 test("W1-T15388 criterion 6: the shadow row names both expectations, the stall depth, the decision, the judge's verdict and whether it would override", () => {
@@ -173,8 +190,9 @@ describe("W1-T15388 criteria 2 and 7: strike paths record their own red and iden
         ...builds(1, 1, 300 * MIN),
         ...pr(10, ["a"], "merged"),
         ...["r1", "r2"].flatMap(round_id => [
-          { step: "fix.dispatch", task_id: taskId, pr_number: prNumber, round_id, head_sha: headSha,
+          { step: mode === "ci-log" && round_id === "r2" ? "fix.retrigger" : "fix.dispatch", task_id: taskId, pr_number: prNumber, round_id, head_sha: headSha,
             mode, ci_failures: [{ check: mode === "ci-log" ? shard : "stale CI red" }],
+            ...(mode === "ci-log" && round_id === "r2" ? { ci_failures: undefined, dispatch_red: [shard] } : {}),
             unmet_claims: [claim], conflicted_files: ["conflict.txt"] },
           { step: "fix.done", task_id: taskId, pr_number: prNumber, round_id, head_sha: headSha, worker_duration_ms: MIN },
         ]),
@@ -258,7 +276,10 @@ describe("W1-T15388 criteria 2 and 7: strike paths record their own red and iden
         const judgedAt = ts();
         history.push({ ...original, ts: judgedAt });
         options.deps.fixProgressJudge = async () => assert.fail("the exact prior judgment is reusable");
-        options.deps.say = (line) => { messages.push(line); };
+        options.deps.say = (line) => {
+          messages.push(line);
+          if (line.includes("ENOSPC")) throw new Error("stdout is full too");
+        };
         options.deps.log = (step, fields) => {
           rows.push({ step, ...fields });
           if (step === "fix.round_economics") throw new Error("ENOSPC");

@@ -3661,7 +3661,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         if (economics) deps.log("fix.round_economics", { pr_number: prNumber, head_sha: headSha, site,
           ...judgmentLink, ...roundEconomicsFields(economics, decision.verdict) });
       } catch (error) {
-        deps.say(`fix rung: could not record shadow economics for ${opts.prUrl}: ${String(error)}`);
+        try {
+          deps.say(`fix rung: could not record shadow economics for ${opts.prUrl}: ${String(error)}`);
+        } catch {
+          // Output and ledger may share the same failing filesystem. The original judgment still applies.
+        }
       }
       if (decision.verdict === "unavailable") return { outcome: "handed_off", review, strikes, retriggers, reason: decision.reason };
       if (decision.verdict === "escalate") {
@@ -5587,6 +5591,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         strike: strikes,
         round,
         mode: fixMode,
+        dispatch_red: economicsRedSet({ mode: fixMode,
+          ci_failures: dropDerivativeAggregateCiFailure(priorCiFailures ?? []).map(f => f.name),
+          unmet_claims: [...priorUnmetClaims], conflicted_files: conflictedFilePaths(evidence.mergeConflict) }),
         commits: roundCommits.map((c) => ({ subject: c.subject, changed_files: c.changedFiles })),
         // W1-T1219: mirrors `fix.dispatch`'s own elapsed-ms field — see its doc, above.
         elapsed_ms: spawnElapsedMs,

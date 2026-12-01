@@ -19,7 +19,7 @@
  * SHADOW ONLY in W1-T15388: the caller records the row and acts on nothing.
  */
 import { redSet, rowPrNumber, type FixProgressResult } from "./fix-progress-judge.js";
-import { isMergedLedgerRow, PR_TERMINAL_STEP } from "./ledger-carry.js";
+import { isMergedLedgerRow, PR_TERMINAL_STEP, prUrlKey } from "./ledger-carry.js";
 import { isQueueDispatchRunStart } from "./ledger.js";
 
 type Row = Record<string, unknown>;
@@ -62,6 +62,9 @@ const sameRed = (a: readonly string[], b: readonly string[]) => a.length === b.l
 
 /** Ledger rows can carry evidence from another gate. Compare only the red the round was dispatched to fix. */
 export function economicsRedSet(row: Row): string[] {
+  if (Array.isArray(row.dispatch_red)) {
+    return [...new Set(row.dispatch_red.filter((red): red is string => typeof red === "string"))].sort();
+  }
   switch (row.mode) {
     case "ci-log": return redSet({ ci_failures: row.ci_failures });
     case "reviewer-unmet":
@@ -127,13 +130,14 @@ function prRounds(rows: readonly Row[]): Map<number, PrRoundHistory> {
       if (entry.ids.has(id)) continue;
       if (retrigger && done?.get(pr) !== true) continue;
       entry.ids.add(id);
-      // Retriggers spend worker time but their receipts lack the dispatch red needed for a hazard observation.
-      entry.reds.push(retrigger ? undefined : economicsRedSet(row));
+      // Legacy retriggers spent worker time without recording which red they targeted.
+      entry.reds.push(retrigger && Array.isArray(row.dispatch_red) === false ? undefined : economicsRedSet(row));
       if (entry.state === "closed") delete entry.state;
     } else if (row.step === PR_TERMINAL_STEP && (row.state === "merged" || row.state === "closed")) {
       entry.state = row.state;
     } else if (entry.state === "closed" && (row.step === "sweep.resequence_close_reversed" ||
-      (row.step === "sweep.resequence_close.dropped" && row.reason === "the pull request is open"))) {
+      (row.step === "sweep.resequence_close.dropped" && row.reason === "the pull request is open") ||
+      (row.step === "sweep.disposed" && row.dry_run !== true && (row.disposition !== "stale" || row.acted !== true)))) {
       delete entry.state;
     }
   }
@@ -190,26 +194,46 @@ function meanMergedRounds(prs: Iterable<PrRoundHistory>): number | undefined {
 /** The medians of worker time per fix round, per review, and per build run, and the share of build runs that merged. */
 export function laneCosts(rows: readonly Row[]): { roundMs?: number; reviewMs?: number; buildMs?: number; buildMergeRate?: number } {
   const fix: number[] = [], review: number[] = [];
-  const builds = new Map<string, string>();
+  const builds = new Map<string, { taskId: string; repo?: string }>();
   const verdictDurations = new Map<string, number>();
-  const merged = new Set<string>();
+  const mergeCredits: { taskId: string; repo?: string; runId?: string }[] = [];
+  const ownersBySlug = new Map<string, Set<string>>();
   for (const row of rows) {
     const ms = num(row.worker_duration_ms);
     const runId = text(row.run_id);
     const taskId = text(row.task_id);
+    const repo = (prUrlKey(row.pr_url)?.split("#", 1)[0] ?? text(row.repo))?.toLowerCase();
+    if (repo?.includes("/")) {
+      const slug = repo.split("/").at(-1)!;
+      const owners = ownersBySlug.get(slug) ?? ownersBySlug.set(slug, new Set()).get(slug)!;
+      owners.add(repo);
+    }
     if (row.step === "fix.done" && ms !== undefined) fix.push(ms);
     else if (row.step === "review.reviewer" && ms !== undefined) review.push(ms);
     // The lane also runs review tasks. The queue predicate distinguishes them from builds.
-    else if (runId && taskId && (row.lane === "run-task" || row.lane === undefined) && isQueueDispatchRunStart(row)) builds.set(runId, taskId);
+    else if (runId && taskId && (row.lane === "run-task" || row.lane === undefined) && isQueueDispatchRunStart(row)) builds.set(runId, { taskId, repo });
     if (row.step === "verdict" && runId && ms !== undefined) verdictDurations.set(runId, ms);
-    if (taskId && isMergedLedgerRow(row)) merged.add(taskId);
+    if (taskId && isMergedLedgerRow(row)) mergeCredits.push({ taskId, repo, runId });
+  }
+  const taskKey = (taskId: string, repo: string | undefined) => {
+    const owners = repo === undefined ? undefined : ownersBySlug.get(repo);
+    if (owners !== undefined && owners.size > 1) return undefined;
+    return JSON.stringify([owners?.values().next().value ?? repo, taskId]);
+  };
+  const merged = new Set<string>();
+  for (const credit of mergeCredits) {
+    const origin = builds.get(credit.runId ?? "");
+    const repo = credit.repo ?? (origin?.taskId === credit.taskId ? origin.repo : undefined);
+    const key = taskKey(credit.taskId, repo);
+    if (key !== undefined) merged.add(key);
   }
   const build: number[] = [];
   let mergedAttempts = 0;
-  for (const [runId, taskId] of builds) {
+  for (const [runId, { taskId, repo }] of builds) {
     const duration = verdictDurations.get(runId);
     if (duration !== undefined) build.push(duration);
-    if (merged.has(taskId)) mergedAttempts += 1;
+    const key = taskKey(taskId, repo);
+    if (key !== undefined && merged.has(key)) mergedAttempts += 1;
   }
   return {
     roundMs: median(fix), reviewMs: median(review), buildMs: median(build),
