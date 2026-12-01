@@ -10,6 +10,7 @@ import { homedir } from "node:os";
 import { checksStateFromRollup, currentReviewSignal, reportReviewPhase, withheldReviewRefusalRow, readHostedFixProofResults, type HostedFixProofReader } from "../../lib/sweep.js";
 import { MOVER_BRANCH_PREFIX, movedFromCommit, parseMoverReceipts, verifyMoverRemoval, type MoverOpsRead, verifyMoverRemovalPublic, type MoverRemovalVerdict, parseReviewerHistoryEvidence, parseWhitelistedProof, reviewRowNamesPr, resolveProofTestPath, resolveNameFilteredCandidatesAsync, publicTaskHoldDescription, taskHoldRefusal, type TaskHoldReading } from "../../lib/review.js";
 import { extractReviewFindings, recordReviewFindings, type FindingCapture } from "../../lib/review-findings.js";
+import { fileReviewFollowUps, liveReviewFollowUpFilingPorts, type ReviewFollowUpFilingInput, type ReviewFollowUpFilingResult } from "../../lib/review-follow-up-filing.js";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -29,7 +30,7 @@ import { resolveInstallRoot } from "../../lib/install-root.js";
 import { escalate, ghIssueGatewayAsync, tryEscalateAsync, type AsyncIssueGateway } from "../../lib/escalate.js";
 import { combinedStatusRestArgs, compareRestArgs, mapRestPr, rollupForAsync, tryFetchReviewReuseFacts, type ReviewReuseFacts, type RestPullRow } from "../../lib/open-prs-rest.js";
 import { ghJsonAsync, ghLinesAsync, ghTextAsync, type GhAsyncExecutor } from "../../lib/github-transport.js";
-import { appendLedger, appendLedgerWhole, REVIEW_LANE_ABORTED_STEP } from "../../lib/ledger.js";
+import { appendLedger, appendLedgerWhole, deriveLedgerActor, REVIEW_LANE_ABORTED_STEP } from "../../lib/ledger.js";
 import { NO_CRITERIA_FAIL_SUMMARY, NO_CRITERIA_REVIEWER_OUTCOME, requiredSemanticDecisionDigest } from "../../lib/required-semantic-review.js";
 import { deriveTaskClass } from "../../lib/task-class.js";
 import { withReceiptWork } from "../../lib/benchmark-run.js";
@@ -1378,6 +1379,37 @@ export function opsReviewFindingsMarkdown(record: OpsReviewRecord): string {
 
 /** W1-T15077: a failed or capped ops-task verdict lands its findings in remudero-ops. A refused landing changes no
  *  status: its cause is ledgered as review.record_write_failed beside the host record, and nothing else. */
+/** W1-T15491: files one review's follow-ups; see {@link fileReviewFollowUps}. */
+export type ReviewFollowUpFiler = (input: ReviewFollowUpFilingInput) => Promise<ReviewFollowUpFilingResult>;
+
+/** W1-T15491: the live filer, into this checkout's plan/feedback through the landing queue beside the ledger's state
+ *  dir. Under test (deriveLedgerActor() === "test") it is `null`, so a test that injects no filer files nothing. */
+export function defaultReviewFollowUpFiler(ledgerPath: string): ReviewFollowUpFiler | null {
+  if (deriveLedgerActor() === "test") return null;
+  const ports = liveReviewFollowUpFilingPorts(repoRoot, dirname(dirname(ledgerPath)));
+  return (input) => fileReviewFollowUps(input, ports);
+}
+
+/** W1-T15491: runs after the status and comment post, so it can change no verdict. A review without follow-ups, or
+ *  without a pull request number, files nothing; a failure is one row, never thrown. */
+export async function fileFollowUpsAfterPost(filer: ReviewFollowUpFiler | null, input: Omit<ReviewFollowUpFilingInput, "prNumber"> &
+  { prNumber: number | undefined }, log: (step: string, extra?: Record<string, unknown>) => void): Promise<void> {
+  const { prNumber } = input;
+  if (filer === null || input.followUps.length === 0 || prNumber === undefined) return;
+  try {
+    const result = await filer({ ...input, prNumber });
+    log(REVIEW_FOLLOW_UP_FILED_STEP, { pr_number: prNumber, head_sha: input.headSha, ...result });
+  } catch (error) {
+    log(REVIEW_FOLLOW_UP_FILING_FAILED_STEP, { pr_number: prNumber, head_sha: input.headSha, follow_ups: input.followUps.length,
+      reason: "the follow-ups stay in their review.follow_up_finding rows and the comment; the verdict is already posted",
+      error: String((error as Error)?.message ?? error) });
+  }
+}
+
+/** W1-T15491: one row per filing pass, and one per failed pass. */
+export const REVIEW_FOLLOW_UP_FILED_STEP = "review.follow_up_filed";
+export const REVIEW_FOLLOW_UP_FILING_FAILED_STEP = "review.follow_up_filing_failed";
+
 export async function publishOpsReviewFindings(stateDir: string, record: OpsReviewRecord,
   target: { prNumber: number | undefined; capped: boolean }, log: (step: string, extra?: Record<string, unknown>) => void,
   land: typeof landReviewFindingsAsync = landReviewFindingsAsync, say?: (line: string) => void): Promise<"landed" | "refused" | "not_failed"> {
@@ -1611,6 +1643,9 @@ export async function runReview(host: ReviewCommandHost, args: {
   arm?: (prUrl: string, taskId: string) => ArmOutcome | Promise<ArmOutcome>;
   /** W1-T15077: lands a failed ops-task review's findings privately. Default {@link landReviewFindingsAsync}. */
   landReviewFindings?: typeof landReviewFindingsAsync;
+  /** W1-T15491: files the posted review's follow-up findings as feedback entries. Default
+   *  {@link defaultReviewFollowUpFiler}; `null` files nothing. */
+  fileReviewFollowUps?: ReviewFollowUpFiler | null;
   /** W1-T13698: the repository's instance mode. Absent ⇒ read from the instance registry (unknown ⇒ live). */
   repoMode?: "shadow" | "live";
   /**
@@ -2901,6 +2936,10 @@ export async function runReview(host: ReviewCommandHost, args: {
       head_sha: headSha, review_decision_digest: decisionDigest,
       ...(inputDigest !== undefined ? { review_input_digest: inputDigest } : {}) });
   }
+  await fileFollowUpsAfterPost(args.fileReviewFollowUps ?? defaultReviewFollowUpFiler(args.ledgerPath), {
+    owner, repo, prNumber: reviewPrNumber(prUrl), headSha, provider: evaluatorProvenance.provider ?? "unknown",
+    model: evaluatorProvenance.servedModel ?? evaluatorProvenance.routedModel ?? evaluatorProvenance.requestedModel ?? "unknown",
+    followUps: followUps.filter((f) => verdict.criteria[f.criterion - 1]?.holdout !== true) }, log);
   if (verdict.capped) {
     // W1-T1085: the annotation gets the SAME `planOnly` fact the status three-ways on, so one run
     // stops emitting two contradictory sentences about one verdict. No decision changes here.

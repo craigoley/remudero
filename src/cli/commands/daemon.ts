@@ -61,7 +61,7 @@ import { loadTargetPlanForReload, loadTargetPlanOrEmptyWhenAbsent, plannedSequen
 import { fileTargetJobStore, nativeTargetAdmission, readTargetExecution, type ProductBuildInstances } from "../../lib/product-build.js";
 import { loadManagedRepos } from "../../lib/managed-repos.js";
 import type { RunResult } from "../../lib/run-result.js";
-import { runBoundedTargetJob, type BoundedTargetJobPorts, type BoundedTargetJobOutcome, daemonBoot, daemonExitCodeForSummary, resolveFleetControlHold, runDaemon, type FleetControlHold, readRestartHistoryLines, RESTART_HISTORY_STEPS, type BootPhases, type CrashLoopVerdict, type DaemonDeps, type DaemonFreshness, type OpsTaskDispatchRead, type DaemonKick, type DaemonOpts, type DaemonSummary, priorUnrecognisedResetStrings, daemonPushTokenSource, receivePackCredentialProbe, type PauseInFlightUnit } from "../../lib/daemon.js";
+import { runBoundedTargetJob, type BoundedTargetJobPorts, type BoundedTargetJobOutcome, daemonBoot, daemonExitCodeForSummary, resolveFleetControlHold, runDaemon, type FleetControlHold, readRestartHistoryLines, RESTART_HISTORY_STEPS, type BootPhases, type CrashLoopVerdict, type DaemonDeps, type DaemonFreshness, type OpsTaskDispatchRead, type DaemonKick, type DaemonOpts, type DaemonSummary, type SignalDrain, priorUnrecognisedResetStrings, daemonPushTokenSource, receivePackCredentialProbe, type PauseInFlightUnit } from "../../lib/daemon.js";
 import { sweepStrandedReviewWorktreesAsync } from "../../lib/review-worktree-reclaim.js";
 import { reapRetiredReviewerTreesAsync } from "../../lib/reviewer-tree-reaper.js";
 import { sweepReclaimableArtifacts } from "../../lib/disk-artifact-reclaim.js";
@@ -2141,6 +2141,10 @@ export async function daemonCommand(
   const afterRelease: Array<{ resource: string; settled: Promise<void> }> = [];
   // W1-T14916: after the release, the in-flight page still finishes but no new sweep pass or worker starts.
   const retirement = createDaemonRetirement(log);
+  // W1-T15427 (#21395 review): pending while a signal drain holds the exit. runDaemon can return on its own (max
+  // reached) with the drain still running, so the command's cleanup awaits this before it releases the drain lock.
+  let signalExit: Promise<void> | undefined;
+  let releaseSignalExit = (): void => {};
   try {
   if (standbyPromotion) {
     // W1-T14544: the checkout sync a standby skipped runs now that it holds the lock; a refusal releases it.
@@ -2235,18 +2239,38 @@ export async function daemonCommand(
   // W1-T15280: serve mounts this state but not this config, so it reads the operator list from here (operator-github-logins.ts).
   publishOperatorGithubLogins(config.root, config.operatorGithubLogins, log);
   const processKill = deps.processKill ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal));
-  const onSignal = (sig: NodeJS.Signals) => {
-    // W1-T11421: a signalled stop is a deliberate end, so the next boot's crash sentinel reads it as clean.
-    log("daemon.signal_exit", { signal: sig });
+  // W1-T15427: runDaemon registers the drain a SIGTERM takes (lib/daemon.ts drainForSignal); before it does, and after
+  // its loop ends, a signal exits at once as before.
+  let signalDrain: SignalDrain | undefined;
+  let signalled = false;
+  const exitOnSignal = (sig: NodeJS.Signals) => {
+    releaseSignalExit();
     archivedLifetime.history?.close?.();
-    githubEventWake.close();
-    consumeStop(config.root); // one-shot STOP: consumed on the daemon's terminal (see drainCommand)
     drainLock.release();
+    process.removeListener("SIGINT", onSignal);
+    process.removeListener("SIGTERM", onSignal);
     processKill(process.pid, sig); // re-raise with the default handler now cleared
   };
-  process.once("SIGINT", onSignal);
+  const onSignal = (sig: NodeJS.Signals) => {
+    // A second signal during the drain is an insistence: it exits at once, exactly as the first did before W1-T15427.
+    if (signalled) { exitOnSignal(sig); return; }
+    signalled = true;
+    const drain = sig === "SIGTERM" ? signalDrain : undefined;
+    // W1-T11421: a signalled stop is a deliberate end, so the next boot's crash sentinel reads it as clean. Written
+    // before the drain, so a container killed mid-drain still ends clean and its cycle still reads as a signal stop.
+    log("daemon.signal_exit", { signal: sig, drain: drain ? "begun" : "not_run" });
+    githubEventWake.close();
+    consumeStop(config.root); // one-shot STOP: consumed on the daemon's terminal (see drainCommand)
+    if (!drain) { exitOnSignal(sig); return; }
+    // The lock is held through the drain: no second daemon starts beside work still in flight. A kill mid-drain
+    // leaves it to the successor's stale-holder reclaim (isHolderStale), as any killed holder's is.
+    signalExit = new Promise<void>((resolve) => { releaseSignalExit = resolve; });
+    void drain(sig).catch((error: unknown) => log("daemon.signal_drain.failed", { signal: sig, error: String(error) }))
+      .finally(() => exitOnSignal(sig));
+  };
+  process.on("SIGINT", onSignal);
   cleanup.push({ resource: "sigint_listener", close: () => { process.removeListener("SIGINT", onSignal); } });
-  process.once("SIGTERM", onSignal);
+  process.on("SIGTERM", onSignal);
   cleanup.push({ resource: "sigterm_listener", close: () => { process.removeListener("SIGTERM", onSignal); } });
   const holdReadiness = startHoldReadinessObserver({ planCheckout: daemonTargetCheckoutRoot(target, config.root), creditCheckouts: [repoRoot], log });
   cleanup.push({ resource: "hold_readiness_observer", close: () => holdReadiness.close() });
@@ -2783,6 +2807,10 @@ export async function daemonCommand(
         targetRepo: target.repo,
         claimSweepSettled,
         bootPhases,
+        registerSignalDrain: (drain) => {
+          signalDrain = drain;
+          return () => { if (signalDrain === drain) signalDrain = undefined; };
+        },
         refreshMerged,
         refreshMergedAsync: tickRefresher,
         restorePublicDispatchProjection,
@@ -3586,6 +3614,8 @@ export async function daemonCommand(
     // reason still resolves through `daemonExitCode` itself, unchanged.
     return daemonExitCodeForSummary(summary);
   } finally {
+    // W1-T15427: a loop that ended beside a running signal drain leaves the lock to that drain's exit (onSignal).
+    if (signalExit) await signalExit;
     await closeDaemonCleanup(cleanup, log, clockFromMillisFn(deps.now), afterRelease, retirement.retire);
   }
   } finally {
