@@ -745,7 +745,6 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
       const ranked = rankDemand(waiting, ports.priorityPolicy(), now);
       const head = ranked[0];
       sampledAt = now;
-      observeDistanceRank(ranked, now);
       if (head !== waiter) {
         lastKey = "queued";
         observeQueue("queued-behind-rank", ranked.indexOf(waiter) + 1, ranked.length, head?.workerClass ?? null);
@@ -866,6 +865,9 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
             }
             return { inputs, verdict, tier, admitAs, agedBlock, ownTail, validationFailure, validationBasis, starvation };
           });
+          // W1-T15397: the shadow row is written only once this step's decision is made, so its append (which can rotate the
+          // ledger) never changes the evidence the decision it shadows reads.
+          observeDistanceRank(ranked, now);
           if (validation && request.signal?.aborted) return abandoned();
           if (validationFailure) return refuse(validationFailure);
           lastKey = verdict.reasons.join("+") || tier;

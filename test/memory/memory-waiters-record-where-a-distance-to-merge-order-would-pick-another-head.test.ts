@@ -188,3 +188,36 @@ test("W1-T15397 criterion 2: an appended shadow row never evicts an in-window da
   appendFileSync(ledger, `${JSON.stringify({ ts: new Date(NOW).toISOString(), step: MERGE_DISTANCE_SHADOW_STEP, pad: "y".repeat(MIB) })}\n`);
   assert.deepEqual(verdict(), before, "THE CLAIM: an appended row changes no input the admission decides on");
 });
+
+test("W1-T15397 criterion 2: the shadow row is written after the head's decision, so its append cannot change that decision", async () => {
+  // Review of f5c7c29b5: the append can rotate a ledger near its bound and drop evidence (a serve or daemon row) the head's
+  // own evaluation was about to read. Here the shadow write models that rotation: the NEXT memory read after it sees no room.
+  const run = async (rotateOnShadow: boolean) => {
+    resetShadowMemoryStateForTests();
+    resetMemoryAdmissionStateForTests();
+    const w: World = { rows: [], now: { ms: NOW }, availableMib: 2500, entries: [{ id: "busy" }], sleeps: 0, onSleep: () => undefined };
+    let rotated = false;
+    // Room opens once the second start is queued behind the first, so the head's first evaluation with room is the one the
+    // disagreement row lands beside.
+    w.onSleep = () => { w.availableMib = 9000; };
+    const p = ports(w);
+    const readFile = p.readFile!;
+    p.readFile = (path) => {
+      if (path === "/proc/meminfo" && rotated) { rotated = false; return "MemAvailable: 102400 kB\n"; }
+      return readFile(path);
+    };
+    p.write = (_path, row) => {
+      w.rows.push(row as LedgerLine);
+      if (rotateOnShadow && (row as LedgerLine).step === MERGE_DISTANCE_SHADOW_STEP) rotated = true;
+    };
+    const first = awaitMemoryAdmission({ ...base, workerClass: "advisory", lane: "retro" }, p);
+    w.now.ms += 5 * 60_000;
+    const second = awaitMemoryAdmission({ ...base, workerClass: "fix", lane: "sweep-fix" }, p);
+    const [a] = await Promise.all([first, second]);
+    return { attempts: (a as { attempts: number }).attempts, kind: a.kind,
+      shadowRows: w.rows.filter((row) => row.step === MERGE_DISTANCE_SHADOW_STEP).length };
+  };
+  const control = await run(false);
+  assert.equal(control.shadowRows, 1, "positive control: the head saw the disagreement and wrote its row");
+  assert.deepEqual(await run(true), control, "THE CLAIM: the head's admission is the same whether or not its row's append rotates evidence away");
+});
