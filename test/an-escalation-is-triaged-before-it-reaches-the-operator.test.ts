@@ -8,6 +8,8 @@ import { test } from "node:test";
 import {
   FLEET_NOTICE_LABEL,
   NEEDS_HUMAN_LABEL,
+  AUTO_RESOLVE_HANDED_OFF_STEP,
+  pendingAutoResolveHandoffs,
   escalate,
   escalateWithJudge,
   tryEscalate,
@@ -576,7 +578,7 @@ function sweepFixture(amend: (e: Escalation) => Promise<string>, options: {
   judge?: (e: Escalation) => Promise<EscalationJudgeVerdict>;
   defaultRelabel?: boolean;
   execAsync?: GhAsyncExecutor;
-  commentFailure?: Error;
+  commentFailure?: Error | undefined;
   body?: () => string;
   history?: (birth: Record<string, unknown>) => Record<string, unknown>[];
 } = {}) {
@@ -663,6 +665,54 @@ test("W1-T15408: a failed issue comment cannot hide a successful auto-resolve re
   await f.run();
   assert.equal(amendments, 1, "a failed GitHub comment cannot make the same issue eligible again");
   assert.equal(rows(f.lp).filter((r) => r.step === "escalation.auto_resolve_started" && r.issue_url === f.url).length, 1);
+});
+
+test("W1-T15408: a refused undo handoff is retried until it posts, and the action never runs twice", async () => {
+  let body = "**Task:** W1-TS\nOperator note: original";
+  let includePriorRows = false;
+  let failComment = true;
+  let amendments = 0;
+  const f = sweepFixture(async () => {
+    amendments++;
+    return "https://github.com/o/r/pull/1 proposes the proof amendment; decline it to undo";
+  }, {
+    body: () => body,
+    get commentFailure() { return failComment ? new Error("GitHub comment failed") : undefined; },
+    history: (birth) => [birth, ...(includePriorRows ? rows(f.lp) : [])],
+  });
+  await f.run();
+  assert.equal(amendments, 1);
+  assert.deepEqual(f.relabels.at(-1), [f.url, NEEDS_HUMAN_LABEL], "the refused comment puts the issue back on needs-human");
+  const receipt = rows(f.lp).find((r) => r.step === "escalation.auto_resolve_started" && r.issue_url === f.url);
+  assert.match(String(receipt?.first_comment), /proposes the proof amendment; decline it to undo/, "the receipt keeps the handoff");
+  assert.ok(!rows(f.lp).some((r) => r.step === AUTO_RESOLVE_HANDED_OFF_STEP));
+
+  // Next pass, after an operator edit: GitHub accepts the comment, so the owed handoff posts, and the action does not rerun.
+  includePriorRows = true;
+  failComment = false;
+  body = "**Task:** W1-TS\nOperator note: edited after the failed comment";
+  const before = f.comments.length;
+  await f.run();
+  assert.equal(amendments, 1, "the action ran once");
+  assert.equal(f.comments.length, before + 1);
+  assert.match(f.comments.at(-1)!, /Auto-resolved by `plan_amendment_pr`.*decline it to undo[\s\S]*reopen it to undo/, "the handoff carries the amendment link and undo text");
+  assert.deepEqual(f.relabels.at(-1), [f.url, FLEET_NOTICE_LABEL]);
+  assert.equal(rows(f.lp).filter((r) => r.step === AUTO_RESOLVE_HANDED_OFF_STEP && r.issue_url === f.url).length, 1);
+
+  // Once posted it is never posted again.
+  await f.run();
+  assert.equal(f.comments.length, before + 1);
+  assert.equal(amendments, 1);
+  assert.deepEqual(pendingAutoResolveHandoffs(rows(f.lp)), []);
+});
+
+test("W1-T15408: a parsed triage policy carries its mode alone, and anything malformed is shadow", () => {
+  assert.deepEqual(parseEscalationTriagePolicy({ escalationTriage: { mode: "act", maxAutoResolvesPerPass: 5 } }), { mode: "act" });
+  assert.deepEqual(parseEscalationTriagePolicy({ escalationTriage: { mode: "act" } }), { mode: "act" });
+  for (const malformed of [{ mode: "act", maxAutoResolvesPerPass: "five" }, { mode: "act", maxAutoResolvesPerPass: -1 },
+    { mode: "act", maxAutoResolvesPerPass: 1.5 }, { mode: "loud" }, "act", null]) {
+    assert.deepEqual(parseEscalationTriagePolicy({ escalationTriage: malformed }), { mode: "shadow" }, JSON.stringify(malformed));
+  }
 });
 
 test("W1-T8868: a failed auto-resolve in the rejudge sweep puts the issue back on needs-human", async () => {

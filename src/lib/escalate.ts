@@ -2328,6 +2328,33 @@ export async function escalateWithSummary(e: Escalation, deps: EscalateWithSumma
 }
 
 /** Reuse the birth funnel for an existing issue, without creating or deduplicating another one. */
+/** W1-T15408: the operator's undo handoff (relabel and first comment) of a re-triaged auto-resolve has posted. */
+export const AUTO_RESOLVE_HANDED_OFF_STEP = "escalation.auto_resolve_handed_off";
+
+/** W1-T15408: a re-triaged auto-resolve whose action ran but whose undo handoff never posted. */
+export interface PendingAutoResolveHandoff { issueUrl: string; taskId: string; queueLabel: string; firstComment: string }
+
+/** W1-T15408: the action of an issue with a receipt never runs again, but a handoff GitHub refused is owed until it posts.
+ *  PURE over the triage history rows. */
+export function pendingAutoResolveHandoffs(rows: ReadonlyArray<Record<string, unknown>>): PendingAutoResolveHandoff[] {
+  const handedOff = new Set(rows.filter((r) => r.step === AUTO_RESOLVE_HANDED_OFF_STEP).map((r) => r.issue_url));
+  const owed = new Map<string, PendingAutoResolveHandoff>();
+  for (const r of rows) {
+    if (r.step !== "escalation.auto_resolve_started" || typeof r.issue_url !== "string" || handedOff.has(r.issue_url)) continue;
+    if (typeof r.first_comment !== "string" || typeof r.queue_label !== "string") continue;
+    owed.set(r.issue_url, { issueUrl: r.issue_url, taskId: String(r.task_id ?? ""), queueLabel: r.queue_label, firstComment: r.first_comment });
+  }
+  return [...owed.values()];
+}
+
+/** W1-T15408: post an owed handoff, then record it; a throw leaves it owed for the next pass. */
+export async function retryAutoResolveHandoff(h: PendingAutoResolveHandoff, deps: Pick<EscalateDeps<AsyncIssueGateway>, "ledgerPath" | "runId" | "issues">,
+  relabel: (url: string, label: string) => void | Promise<void>): Promise<void> {
+  await relabel(h.issueUrl, h.queueLabel);
+  await deps.issues.comment?.(h.issueUrl, h.firstComment);
+  appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: h.taskId, step: AUTO_RESOLVE_HANDED_OFF_STEP, issue_url: h.issueUrl, retried: true });
+}
+
 export async function triageExistingEscalation(
   e: Escalation, url: string, deps: EscalateDeps<AsyncIssueGateway>,
   relabel: (url: string, label: string) => void | Promise<void>,
@@ -2339,11 +2366,14 @@ export async function triageExistingEscalation(
   if (route.step === "escalation.auto_resolve_started") {
     appendLedger(deps.ledgerPath, {
       run_id: deps.runId, task_id: e.taskId, step: route.step, issue_url: url, ...route.extra,
+      queue_label: route.queueLabel, ...(route.firstComment ? { first_comment: route.firstComment } : {}),
     });
   }
   await relabel(url, route.queueLabel);
   if (route.firstComment) await deps.issues.comment?.(url, route.firstComment);
-  if (route.step !== "escalation.auto_resolve_started") {
+  if (route.step === "escalation.auto_resolve_started") {
+    appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: e.taskId, step: AUTO_RESOLVE_HANDED_OFF_STEP, issue_url: url });
+  } else {
     appendLedger(deps.ledgerPath, {
       run_id: deps.runId, task_id: e.taskId, step: route.step, issue_url: url, ...route.extra,
     });

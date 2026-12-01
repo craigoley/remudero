@@ -36766,7 +36766,7 @@ export interface EscalationTriageSlice {
 
 /** The rung's own slice (W1-T9390): its births and the state keys it already rejudged. */
 export const ESCALATION_TRIAGE_HISTORY_SLICE: EscalationTriageSlice = {
-  holder: "sweep.escalation-triage-history", steps: [...ESCALATION_TRIAGE_BIRTH_STEPS, ESCALATION_REJUDGED_STEP],
+  holder: "sweep.escalation-triage-history", steps: [...ESCALATION_TRIAGE_BIRTH_STEPS, ESCALATION_REJUDGED_STEP, "escalation.auto_resolve_handed_off"],
 };
 
 /**

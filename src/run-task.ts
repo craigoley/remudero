@@ -725,6 +725,8 @@ import {
   realEscalationJudge,
   configureEscalationTriage,
   triageExistingEscalation,
+  pendingAutoResolveHandoffs,
+  retryAutoResolveHandoff,
   applyDefaultAnswer,
   shouldApplyDefault,
   defaultAnswerWindowMs,
@@ -34200,6 +34202,12 @@ export async function sweepEscalationTriage(
       await ghTextAsync(["issue", "edit", url, "--repo", issueUrlRepository(url) ?? `${owner}/${repo}`, "--add-label", label,
         "--remove-label", label === "needs-human" ? "fleet-notice" : "needs-human"], {}, io.execAsync);
     });
+    // W1-T15408: an issue whose undo handoff GitHub refused is owed that handoff, never a second action.
+    for (const owed of pendingAutoResolveHandoffs(history)) {
+      if (io.dryRun || !open.some((issue) => issue.url === owed.issueUrl)) continue;
+      await retryAutoResolveHandoff(owed, { ledgerPath, runId, issues }, relabel)
+        .catch((err: unknown) => log("sweep.escalation_triage.handoff_retry_failed", { issue_url: owed.issueUrl, reason: String(err) }));
+    }
     const candidates: StaleEscalationRejudgeCandidate[] = [];
     for (const issue of open) {
       if (autoResolvedIssueUrls.has(issue.url)) continue;
