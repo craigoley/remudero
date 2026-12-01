@@ -4,11 +4,11 @@ import { join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
 
 import { fixCommandHelpers, runFixRung } from "#src/cli/commands/fix.js";
+import { runReview, type ReviewCommandHost } from "#src/cli/commands/review.js";
 import type { Config } from "#src/lib/config.js";
 import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
 import { readLedgerLines } from "#src/lib/status.js";
-import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
-import { runReview } from "#src/run-task.js";
+import { spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "#src/lib/worker.js";
 
 import { buildFixProgressInput, NEW_FINDINGS_REDESIGN_REASON, type FixProgressInput, type FixProgressJudge } from "#src/lib/fix-progress-judge.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
@@ -358,7 +358,26 @@ describe("a PR whose every review round finds a new issue goes to the redesign A
     t.after(() => { process.env.PATH = oldPath; rmSync(shim.dir, { recursive: true, force: true }); });
     const raised = `REVIEW_FINDING ${JSON.stringify({ criterion: 1, category: "race", severity: "high",
       mechanism: "two writers both commit", remedy: "one writer", anchor: { path: "src/lease.ts", line: 1, kind: "changed" } })}`;
-    const result = await runReview({
+    const unexpected = (): never => { throw new Error("unexpected review fixture dependency"); };
+    // The review command's own host, as test/review/a-capped-code-review-does-not-post-success.test.ts builds it.
+    const host: ReviewCommandHost = {
+      GIT_UNTRACKED_FILES_ALL: "--untracked-files=all",
+      JUDGE_AT_OWN_START_FLAG: "--judge-at-own-start",
+      acceptedReviewAttemptId: (value) => typeof value === "string" ? value : undefined,
+      attributeWorkerStreamEvent: (event) => event,
+      ledgeredNonDispatchSpawn: (_lane, raw) => raw ?? spawnWorker,
+      lintPlanForReview: unexpected,
+      liveWorkerRunIds: new Set<string>(),
+      materializeReviewWorktree: unexpected,
+      readHeadShaRest: () => headSha,
+      readMainPlanTreeSha: unexpected,
+      realDeps: () => ({ reviewWorktree: { fetch: () => {} } }) as unknown as ReturnType<ReviewCommandHost["realDeps"]>,
+      reviewPostedDescription: (verdict) => verdict.summary,
+      reviewWorkerLockId: (runId) => runId,
+      reviewerClockBoundMs: () => 60_000,
+      reviewSubjectGit: unexpected,
+    };
+    const result = await runReview(host, {
       owner: "acme", repo: "remudero", prUrl,
       task: { id: TASK, files: ["src/lease.ts"], acceptance: [{ claim: "lease exists", proof: "grep: lease in src/lease.ts" }] },
       report: "lease", settingsFile: join(root, "settings.json"), config: { root, claudeBin: "/unused" } as never,
