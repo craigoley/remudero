@@ -7194,7 +7194,8 @@ export async function runDaemon(
     const preExitPass = await (preparedFreshnessExit ??= prepareFreshnessExit(freshness, dispatchLatchAtMs, advanceSinceMs));
     // W1-T14545: the drain is done; a ready standby takes over, and anything else is today's exit.
     const handoff = handoffStart ? await handoffStart : undefined;
-    const handedOff = handoff ? await (cycleTopStandbyReady ?? handoff.ready()) : false;
+    const standbyAvailable = cycleTopStandbyReady === undefined || await cycleTopStandbyReady;
+    const handedOff = handoff && standbyAvailable ? await handoff.ready() : false;
     const requested = freshness.restartRequest;
     const detail = requested
       ? `restart in place requested by ${requested.origin} at ${requested.requestedAt}`

@@ -150,6 +150,7 @@ async function cycleTopDaemon(input: {
   activeSweep?: boolean;
   refuseStandby?: boolean;
   failReadiness?: boolean;
+  withdrawReadiness?: boolean;
 }) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15401-cycle-`));
   scratch.push(root);
@@ -161,6 +162,7 @@ async function cycleTopDaemon(input: {
   const sweep = deferred<void>();
   const yielded: string[] = [];
   let sweeps = 0;
+  let readinessReads = 0;
   let stop = false;
   const measuredFixMs = input.activeSweep ? 5_000 : 900_000;
   const fixHistory = [1, 2, 3].flatMap((round) => {
@@ -194,7 +196,7 @@ async function cycleTopDaemon(input: {
         if (input.refuseStandby) return undefined;
         return {
           runId: "standby", pid: undefined, slot: { dir: root, sha },
-          ready: async () => !input.failReadiness,
+          ready: async () => !input.failReadiness && (!input.withdrawReadiness || readinessReads++ === 0),
           yieldTo: () => { yielded.push(sha); },
           abort: () => assert.fail("the ready standby should not be aborted"),
         };
@@ -260,6 +262,17 @@ test("W1-T15401 criterion 1: a stale busy daemon hands over once a safe handover
     } finally {
       await refused.cleanup();
     }
+  }
+
+  const lost = await cycleTopDaemon({ freshness: STALE, loadedCodeSha: STALE.oldSha, detachedFix: true, withdrawReadiness: true });
+  try {
+    await until(() => lost.rows.some((row) => row.step === "daemon.freshness_drain.started"), "the ready standby permits the measured drain");
+    lost.finishFix();
+    const summary = await lost.run;
+    assert.equal(summary.handedOff, undefined, "readiness is checked again after the drain before yielding");
+    assert.deepEqual(lost.yielded, []);
+  } finally {
+    await lost.cleanup();
   }
 
   const withSweep = await cycleTopDaemon({ freshness: STALE, loadedCodeSha: STALE.oldSha, detachedFix: true, activeSweep: true });
