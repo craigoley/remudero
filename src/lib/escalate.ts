@@ -2147,7 +2147,8 @@ function* triageRoute(
   };
   if (!execute) return deliverBecause(`no executor wired for ${action}`);
   if (cfg?.asyncExecutors && !allowAsyncJudge) return deliverBecause("action awaits the async sweep driver");
-  if (cfg?.pass === undefined || !takeAutoResolve(cfg.pass)) return deliverBecause("auto-resolve cap for this pass is unavailable or spent");
+  if (cfg?.pass === undefined) return deliverBecause("auto-resolve is not armed for this pass");
+  takeAutoResolve(cfg.pass);
   appendLedger(deps.ledgerPath, {
     run_id: deps.runId, task_id: e.taskId, step: "escalation.auto_resolve_attempted",
     class: e.class, triage_action: action, head_sha: e.headSha, contract_revision: e.contractRevision,
@@ -2327,17 +2328,69 @@ export async function escalateWithSummary(e: Escalation, deps: EscalateWithSumma
 }
 
 /** Reuse the birth funnel for an existing issue, without creating or deduplicating another one. */
+/** W1-T15408: a re-triaged auto-resolve's undo handoff posted. */
+export const AUTO_RESOLVE_HANDED_OFF_STEP = "escalation.auto_resolve_handed_off";
+
+/** W1-T15408: an auto-resolve whose undo handoff is still owed. */
+export interface PendingAutoResolveHandoff { issueUrl: string; taskId: string; queueLabel: string; firstComment: string;
+  /** The comment posted on an earlier retry; only the relabel is owed. */
+  commented?: true }
+
+/** W1-T15408: a retried handoff's comment posted, so it is never posted twice. */
+export const AUTO_RESOLVE_HANDOFF_COMMENTED_STEP = "escalation.auto_resolve_handoff_commented";
+
+/** W1-T15408: a refused handoff is owed until it posts; its action never reruns. PURE. */
+export function pendingAutoResolveHandoffs(rows: ReadonlyArray<Record<string, unknown>>): PendingAutoResolveHandoff[] {
+  const handedOff = new Set(rows.filter((r) => r.step === AUTO_RESOLVE_HANDED_OFF_STEP).map((r) => r.issue_url));
+  const commented = new Set(rows.filter((r) => r.step === AUTO_RESOLVE_HANDOFF_COMMENTED_STEP).map((r) => r.issue_url));
+  const owed = new Map<string, PendingAutoResolveHandoff>();
+  for (const r of rows) {
+    if (r.step !== "escalation.auto_resolve_started" || typeof r.issue_url !== "string" || handedOff.has(r.issue_url)) continue;
+    if (typeof r.first_comment !== "string" || typeof r.queue_label !== "string") continue;
+    owed.set(r.issue_url, { issueUrl: r.issue_url, taskId: String(r.task_id ?? ""), queueLabel: r.queue_label, firstComment: r.first_comment,
+      ...(commented.has(r.issue_url) ? { commented: true as const } : {}) });
+  }
+  return [...owed.values()];
+}
+
+/** W1-T15408: retry an owed handoff in `act` mode only. The comment posts before the relabel, so a refusal leaves the
+ *  issue needs-human; a throw leaves it owed. Returns whether it acted. */
+export async function retryAutoResolveHandoff(h: PendingAutoResolveHandoff, deps: Pick<EscalateDeps<AsyncIssueGateway>, "ledgerPath" | "runId" | "issues">,
+  relabel: (url: string, label: string) => void | Promise<void>, mode: EscalationTriageMode | undefined): Promise<boolean> {
+  if (mode !== "act") return false;
+  if (!h.commented) {
+    if (!deps.issues.comment) throw new Error("the issue gateway cannot comment; the handoff stays owed and the issue stays needs-human");
+    await deps.issues.comment(h.issueUrl, h.firstComment);
+    appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: h.taskId, step: AUTO_RESOLVE_HANDOFF_COMMENTED_STEP, issue_url: h.issueUrl });
+  }
+  await relabel(h.issueUrl, h.queueLabel);
+  appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: h.taskId, step: AUTO_RESOLVE_HANDED_OFF_STEP, issue_url: h.issueUrl, retried: true });
+  return true;
+}
+
 export async function triageExistingEscalation(
   e: Escalation, url: string, deps: EscalateDeps<AsyncIssueGateway>,
   relabel: (url: string, label: string) => void | Promise<void>,
 ): Promise<void> {
   const route = await runStepsAsync(triageRoute(e, deps, true));
   if (route.queueLabel === NEEDS_HUMAN_LABEL) throw new Error("auto-resolve declined; retain needs-human");
+  // The executor has succeeded. Persist its stable issue receipt before fallible GitHub writes so
+  // a relabel/comment failure cannot make a later stale rejudge execute the same action again.
+  if (route.step === "escalation.auto_resolve_started") {
+    appendLedger(deps.ledgerPath, {
+      run_id: deps.runId, task_id: e.taskId, step: route.step, issue_url: url, ...route.extra,
+      queue_label: route.queueLabel, ...(route.firstComment ? { first_comment: route.firstComment } : {}),
+    });
+  }
   await relabel(url, route.queueLabel);
   if (route.firstComment) await deps.issues.comment?.(url, route.firstComment);
-  appendLedger(deps.ledgerPath, {
-    run_id: deps.runId, task_id: e.taskId, step: route.step, issue_url: url, ...route.extra,
-  });
+  if (route.step === "escalation.auto_resolve_started") {
+    appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: e.taskId, step: AUTO_RESOLVE_HANDED_OFF_STEP, issue_url: url });
+  } else {
+    appendLedger(deps.ledgerPath, {
+      run_id: deps.runId, task_id: e.taskId, step: route.step, issue_url: url, ...route.extra,
+    });
+  }
   const pending = route.pending;
   if (pending === undefined || pending.cfg.observe === undefined || !deps.issues.closeWithComment) return;
   const observed = await pending.cfg.observe(e, pending.action, pending.effect);

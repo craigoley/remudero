@@ -9197,6 +9197,24 @@ export interface ReviewPromptInput {
   proofEvidencePath?: string;
 }
 
+/** W1-T15530: review step 5, the producer trace. Shared with the implement prompt's reviewer_rubric part, so the
+ *  builder reads the same bar the reviewer applies. */
+export const REVIEW_PRODUCER_TRACE_LINES: readonly string[] = [
+  `When an implementation introduces a new input, field, option, or configuration`,
+  `value, trace each new input backwards through the production caller to the`,
+  `material producer that supplies its runtime value. Test fixtures that inject the`,
+  `value while no production producer supplies it = FAILURE. A production path that`,
+  `always takes a fallback instead of the claimed behavior = FAILURE. A grep proving`,
+  `that a call site names the new function is not proof that its runtime value can`,
+  `reach that function; verify the data path, not only symbol reachability.`,
+];
+
+/** W1-T15530: the review's (c) class, the preservation bar. Shared with the implement prompt's reviewer_rubric part. */
+export const REVIEW_PRESERVATION_LINES: readonly string[] = [
+  `(c): the change breaks behaviour outside the claim: a previously passing test, a`,
+  `preservation constraint, a production path. Name that behaviour and where it breaks.`,
+];
+
 /** W1-T14161: when a counterexample's input can (a)/(c) FAIL a criterion. Rendered in step 4 and the verdict contract. */
 export const COUNTEREXAMPLE_PRODUCER_RULE =
   `A FAIL (a) or (c) that rests on a counterexample must name the production producer that can emit its input at ` +
@@ -9204,6 +9222,17 @@ export const COUNTEREXAMPLE_PRODUCER_RULE =
   `surface). A counterexample whose input only a test seam, an injected fixture or hand-forged bytes can produce, ` +
   `and that no production producer emits, is (b): emit PASS and a REVIEW_FOLLOW_UP line. A preservation invariant ` +
   `"exactly as on origin/main" is judged on the inputs production can produce.`;
+
+/** Craig's 2026-12-01 ruling (likelihood bar): a contrived edge case is a follow-up, not a FAIL. Rendered beside
+ *  {@link COUNTEREXAMPLE_PRODUCER_RULE} in step 4 and the verdict contract. */
+export const LIKELIHOOD_BAR_RULE =
+  `A FAIL (a) or (c) on a counterexample must also say why its input occurs in ordinary operation: a path ` +
+  `production takes on its normal inputs, a GitHub or OS state routine use produces, or an action the product ` +
+  `invites. An input that needs a contrived combination (an injected I/O fault such as a short write, ENOSPC or a ` +
+  `refused unlink; a hand edit of a state file the product never asks for; a rare interleaving; corrupted or ` +
+  `adversarial state; a pathological size; or two independent failures at once) is (b): emit ` +
+  `PASS and a REVIEW_FOLLOW_UP line. An absolute claim ("never", "exactly as on origin/main") is judged on those ` +
+  `ordinary inputs.`;
 
 /** Render the prompt for a FRESH-context REVIEW worker (acceptance #1/#3). The worker is read-only plus gh: it reads
  * the diff, the criteria and the implement REPORT, and verdicts each criterion against its proof. It does NOT post the
@@ -9311,13 +9340,9 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
       `   explicit instead of changing the proof or treating EPERM as a failed assertion.`,
     ]),
     `   ${COUNTEREXAMPLE_PRODUCER_RULE}`,
-    `5. When an implementation introduces a new input, field, option, or configuration`,
-    `   value, trace each new input backwards through the production caller to the`,
-    `   material producer that supplies its runtime value. Test fixtures that inject the`,
-    `   value while no production producer supplies it = FAILURE. A production path that`,
-    `   always takes a fallback instead of the claimed behavior = FAILURE. A grep proving`,
-    `   that a call site names the new function is not proof that its runtime value can`,
-    `   reach that function; verify the data path, not only symbol reachability.`,
+    `   ${LIKELIHOOD_BAR_RULE}`,
+    `5. ${REVIEW_PRODUCER_TRACE_LINES[0]}`,
+    ...REVIEW_PRODUCER_TRACE_LINES.slice(1).map((line) => `   ${line}`),
     `6. Inspect the WIDENED PATHS closely for harmful behavior that makes a claim false:`,
     `   unsafe or dead code, hidden coupling, unrelated regressions, or code that is not`,
     `   actually wired into production. Scope expansion alone must NEVER cause FAILURE.`,
@@ -9357,14 +9382,14 @@ export function reviewerVerdictContract(count: number): string {
     ``,
     `(a): on an input the claim itself names, the change does not do what the claim says,`,
     `or the proof never exercises that input. Name the input and what happens to it.`,
-    `(c): the change breaks behaviour outside the claim: a previously passing test, a`,
-    `preservation constraint, a production path. Name that behaviour and where it breaks.`,
+    ...REVIEW_PRESERVATION_LINES,
     `(b): a counterexample on an input outside the claim that exposes no regression`,
     `or preservation violation. Use at most one follow-up line per criterion:`,
     `  REVIEW_FOLLOW_UP <n>: <the input and the result>`,
     `Emit PASS if (b) is the only finding. Emit the appropriate FAIL for a separate`,
     `(a) or (c) finding on the same criterion, alongside the follow-up line.`,
     COUNTEREXAMPLE_PRODUCER_RULE,
+    LIKELIHOOD_BAR_RULE,
     ``,
     `ON A FAIL, THE TEXT AFTER THE TOKEN IS THE WHOLE POINT. It is recorded verbatim`,
     `on that criterion's row and is the ONLY thing an author or operator ever sees`,

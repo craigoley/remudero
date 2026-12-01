@@ -4,7 +4,13 @@ type Row = Readonly<Record<string, unknown>>;
 type TimedRow = { row: Row; ms: number };
 type AbandonedWork = Row & { age_ms: number | null };
 
+/** W1-T15427: what ended the lifetime before a boot. `freshness` is the measured restart above. The others are the
+ *  predecessor's other ends: its last end row (`memory`, `signal`, `stop`), or `unrecorded` when it wrote none (a kill,
+ *  a crash, a container removed under it). `cold` is not reused: it names a freshness cycle that did not hand off. */
+export type RestartCycleKind = "freshness" | "memory" | "signal" | "stop" | "unrecorded";
+
 export interface RestartCycleRow {
+  kind: "freshness";
   first_material_change_at: string | null;
   decided_at: string | null;
   exit_at: string;
@@ -169,12 +175,86 @@ export function restartCycleLedgerRows(lines: readonly string[]): { rows: Row[];
   return { rows, errors };
 }
 
+const EXIT_KIND: Readonly<Record<string, Exclude<RestartCycleKind, "freshness" | "unrecorded">>> = {
+  "daemon.memory_exit": "memory", "daemon.signal_exit": "signal", "daemon.stop": "stop",
+};
+const EXIT_STEPS = ["daemon.freshness_exit", ...Object.keys(EXIT_KIND)];
+
+/** W1-T15427: a boot whose predecessor ended other than by a freshness exit. No restart cost is priced here, so the row
+ *  has neither `handed_off` nor `first_verdict_at`, and the readers that price freshness restarts leave it out. */
+export interface StoppedCycleRow {
+  kind: Exclude<RestartCycleKind, "freshness">;
+  /** The predecessor's end row; null on an `unrecorded` cycle, which has none. */
+  exit_at: string | null;
+  started_at: string;
+  /** The predecessor's last row of any step: where an `unrecorded` lifetime went dark. */
+  predecessor_last_row_at: string | null;
+  predecessor_run_id: unknown;
+  old_sha: unknown;
+  new_sha: unknown;
+  head_changed: boolean | null;
+  /** Only on a `signal` cycle: the signal the predecessor received. */
+  signal?: unknown;
+  /** Only on a `signal` cycle (W1-T15427): how its drain went. `cut_short` started and never completed: the process was
+   *  killed inside it. `not_run` wrote no drain: a signal before or after the loop, an older daemon, or a SIGINT. */
+  drain?: SignalDrainOutcome;
+  /** Only on a `signal` cycle: the reviews in flight when its drain began, and those its bound gave up; null unknown. */
+  in_flight_reviews?: number | null;
+  abandoned_in_flight_reviews?: number | null;
+  drain_ms?: number | null;
+}
+
+export type SignalDrainOutcome = "completed" | "cut_short" | "nothing_in_flight" | "not_run";
+
+const count = (n: unknown): number | null => typeof n === "number" && Number.isInteger(n) && n >= 0 ? n : null;
+
+/** W1-T15427: the drain a SIGTERM ran, from the rows daemon.signal_exit and drainForSignal (daemon.ts) wrote after it. */
+function signalDrainFields(exit: TimedRow, after: readonly TimedRow[]): Pick<StoppedCycleRow,
+  "drain" | "in_flight_reviews" | "abandoned_in_flight_reviews" | "drain_ms"> {
+  const started = after.find(r => r.row.step === "daemon.signal_drain.started");
+  const completed = after.find(r => r.row.step === "daemon.signal_drain.completed");
+  // No started row after a begun drain: drainBeforeRestart writes none when nothing is in flight.
+  const drain: SignalDrainOutcome = completed ? "completed" : started ? "cut_short"
+    : exit.row.drain === "begun" ? "nothing_in_flight" : "not_run";
+  const none = drain === "nothing_in_flight" ? 0 : null;
+  return { drain, in_flight_reviews: count((started ?? completed)?.row.in_flight_reviews) ?? none,
+    abandoned_in_flight_reviews: count(completed?.row.abandoned_in_flight_reviews) ?? none,
+    drain_ms: count(completed?.row.duration_ms) ?? none };
+}
+
+const headSha = (row: Row | undefined): string | undefined =>
+  typeof row?.head_sha === "string" && row.head_sha !== "" ? row.head_sha : undefined;
+
+/** W1-T15427: the cycle of a boot whose predecessor left no freshness exit, so no boot after the first is a silent gap.
+ *  Null with no earlier boot in `rows`, or when the predecessor's end was a freshness exit ({@link restartCycleRow}). */
+export function stoppedCycleRow(rows: readonly Row[], startAtMs: number): StoppedCycleRow | null {
+  const ordered: TimedRow[] = rows.map(row => ({ row, ms: time(row) })).filter(r => Number.isFinite(r.ms)).sort((a, b) => a.ms - b.ms);
+  const priorBoot = ordered.findLast(r => r.row.step === "daemon.boot" && r.ms < startAtMs);
+  if (priorBoot === undefined) return null;
+  const before = ordered.filter(r => r.ms < startAtMs && r.ms >= priorBoot.ms);
+  const end = before.findLast(r => EXIT_STEPS.includes(String(r.row.step)));
+  if (end?.row.step === "daemon.freshness_exit") return null;
+  const kind = end === undefined ? "unrecorded" : EXIT_KIND[String(end.row.step)]!;
+  const successorBoot = ordered.find(r => r.row.step === "daemon.boot" && r.ms === startAtMs);
+  const oldSha = headSha(priorBoot.row), newSha = headSha(successorBoot?.row);
+  // The successor writes rows of its own before its daemon.boot row; the predecessor's are the ones under its run id.
+  const runId = priorBoot.row.run_id;
+  const own = typeof runId === "string" ? before.filter(r => r.row.run_id === runId) : before;
+  return {
+    kind, exit_at: end ? iso(end.ms) : null, started_at: iso(startAtMs)!,
+    predecessor_last_row_at: iso(own.at(-1)?.ms), predecessor_run_id: priorBoot.row.run_id ?? null,
+    old_sha: oldSha ?? null, new_sha: newSha ?? null,
+    head_changed: oldSha !== undefined && newSha !== undefined ? oldSha !== newSha : null,
+    ...(kind === "signal" ? { signal: end!.row.signal ?? null, ...signalDrainFields(end!, before.filter(r => r.ms >= end!.ms)) } : {}),
+  };
+}
+
 /** Join one freshness exit to the following lifetime; a later boot closes an unfinished cycle. */
 export function restartCycleRow(rows: readonly Row[], startAtMs: number): RestartCycleRow | null {
   const ordered: TimedRow[] = rows.map(row => ({ row, ms: time(row) })).filter(r => Number.isFinite(r.ms)).sort((a, b) => a.ms - b.ms);
   const priorBoot = ordered.findLast(r => r.row.step === "daemon.boot" && r.ms < startAtMs);
   const before = ordered.filter(r => r.ms < startAtMs && (priorBoot === undefined || r.ms >= priorBoot.ms));
-  const end = before.findLast(r => ["daemon.freshness_exit", "daemon.memory_exit", "daemon.signal_exit", "daemon.stop"].includes(String(r.row.step)));
+  const end = before.findLast(r => EXIT_STEPS.includes(String(r.row.step)));
   if (end?.row.step !== "daemon.freshness_exit") return null;
   const exit = end;
   const decisions = before.filter(r => r.row.step === "daemon.freshness_decision" && r.ms <= exit.ms);
@@ -271,6 +351,7 @@ export function restartCycleRow(rows: readonly Row[], startAtMs: number): Restar
     if (value === null || value === undefined) missing.push(name);
   }
   return {
+    kind: "freshness",
     first_material_change_at: iso(materialMs), decided_at: iso(decision?.ms), exit_at: iso(exit.ms)!, started_at: iso(startAtMs)!,
     first_verdict_at: iso(first?.ms), trigger: decision?.row.reason ?? (exit.row.restart_request as Row | undefined)?.origin ?? null,
     old_sha: marker?.row.old_sha ?? decision?.row.old_sha ?? null,

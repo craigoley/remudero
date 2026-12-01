@@ -37,6 +37,9 @@ import { machineFamily } from "./machine-filing-judge.js";
 import { lintTask, type LintViolation } from "./task-linter.js";
 import { taskIdFromRunBranch } from "./status.js";
 import { isTaskShardName } from "./task-shard-name.js";
+import { mergeTargetFromPrUrl } from "./arm-auto-merge.js";
+import type { TaskFilesLandingResult, TaskFileInput } from "./feedback-landing.js";
+import type { PlanDestinationRepository, PlanDestinationRepositoryRead } from "./plan-destination.js";
 
 /** One worker-proposed replacement, parsed from the fix-rung report (see {@link
  *  parseProofAmendmentProposal}) or constructed directly by a test. `claim`/`oldProof` must be
@@ -639,8 +642,17 @@ export function isUngrantableInstrumentPath(path: string): boolean {
     (INSTRUMENT_SURFACE.some((pattern) => new RegExp(pattern).test(path)) || /(?:-ratchet\.mjs|-baseline\.json)$/.test(path));
 }
 
-export function requestScopeAmendment(request: ScopeAmendmentRequest, deps: ProofAmendmentWritePorts): ScopeAmendmentOutcome {
-  const refuse = (reason: string, detail: string): ScopeAmendmentOutcome => ({ kind: "refused", reason, detail });
+function refuseScope(reason: string, detail: string): Extract<ScopeAmendmentOutcome, { kind: "refused" }> {
+  return { kind: "refused", reason, detail };
+}
+
+type ScopeShard = NonNullable<ReturnType<ProofAmendmentWritePorts["findShard"]>>;
+type ScopeIdentityPorts = Pick<ProofAmendmentWritePorts, "lookupIdentity" | "recordIdentity">;
+
+function prepareScopeRequest(request: ScopeAmendmentRequest, deps: Pick<ProofAmendmentWritePorts, "lookupIdentity">,
+  readBuildShard?: () => ScopeShard | undefined,
+): ScopeAmendmentOutcome | { key: string; digest: string; paths: string[] } {
+  const refuse = refuseScope;
   const build = request.kind === "build";
   if (build ? request.prNumber !== 0 || taskIdFromRunBranch(request.headRef) !== request.taskId
     : !Number.isSafeInteger(request.prNumber) || request.prNumber <= 0) {
@@ -652,7 +664,7 @@ export function requestScopeAmendment(request: ScopeAmendmentRequest, deps: Proo
   if (identities.length === 0 || identities.some((id) => id !== request.taskId)) {
     return refuse("no-task-trailer", "the implementation PR must carry the matching task trailer or run-<taskId>-<epochMs> head");
   }
-  const buildShard = build ? deps.findShard(deps.repoDir, request.taskId) : undefined;
+  const buildShard = build ? readBuildShard?.() : undefined;
   const buildDoc = buildShard ? parseDocument(buildShard.text) : undefined;
   const buildTask = isSeq(buildDoc?.contents) ? buildDoc.contents.items.find((t) => isMap(t) && String(t.get("id")) === request.taskId) : undefined;
   const buildFiles = isMap(buildTask) ? buildTask.get("files", true) : undefined;
@@ -678,14 +690,25 @@ export function requestScopeAmendment(request: ScopeAmendmentRequest, deps: Proo
     return { kind: "amendment_merged", amendmentNumber: existing.amendmentNumber };
   }
   if (existing) return { kind: "resumed", amendmentUrl: existing.amendmentUrl, amendmentNumber: existing.amendmentNumber };
+  return { key, digest, paths };
+}
+
+function preparePublicScopeRequest(request: ScopeAmendmentRequest, deps: ProofAmendmentWritePorts) {
+  const prepared = prepareScopeRequest(request, deps, () => deps.findShard(deps.repoDir, request.taskId));
+  if ("kind" in prepared) return prepared;
+  const { key, digest } = prepared;
+  const build = request.kind === "build";
   const branch = build ? `scope-amendment/${request.taskId}-build-${digest}` : `scope-amendment/${request.taskId}-${request.prNumber}`;
   const probed = deps.probeExisting(branch);
   if (probed) {
     deps.recordIdentity(key, { amendmentUrl: probed.prUrl, amendmentNumber: probed.prNumber, merged: false });
-    return { kind: "resumed", amendmentUrl: probed.prUrl, amendmentNumber: probed.prNumber };
+    return { kind: "resumed" as const, amendmentUrl: probed.prUrl, amendmentNumber: probed.prNumber };
   }
-  const shard = deps.findShard(deps.repoDir, request.taskId);
-  if (!shard || !shard.path.startsWith("plan/")) return refuse("shard-not-found", request.taskId);
+  return { ...prepared, branch };
+}
+
+function amendScopeShard(shard: ScopeShard, request: ScopeAmendmentRequest, paths: readonly string[], soleRecord = false) {
+  const refuse = refuseScope;
   const doc = parseDocument(shard.text);
   const tasks = isSeq(doc.contents) ? doc.contents.items : [];
   const matches = tasks.filter((task) => {
@@ -693,10 +716,14 @@ export function requestScopeAmendment(request: ScopeAmendmentRequest, deps: Proo
     return isScalar(id) && String(id.value) === request.taskId;
   });
   const task = matches[0];
+  if (soleRecord) {
+    if (doc.errors.length || matches.length !== 1) return refuse("ops-record-unreadable", shard.path);
+    if (tasks.length !== 1) return refuse("ops-record-shared", shard.path);
+  }
   const files = isMap(task) ? task.get("files", true) : undefined;
   if (doc.errors.length > 0 || matches.length !== 1 || !isSeq(files) || !files.range ||
       !files.items.every((item) => isScalar(item) && typeof item.value === "string")) {
-    return refuse("shard-drifted", "the task must have one readable files sequence");
+    return refuse(soleRecord ? "ops-record-unreadable" : "shard-drifted", "the task must have one readable files sequence");
   }
   const additions = paths.filter((path) => !files.toJSON().includes(path));
   if (additions.length === 0) return refuse("already-declared", "all requested paths are already in files");
@@ -751,7 +778,7 @@ export function requestScopeAmendment(request: ScopeAmendmentRequest, deps: Proo
     const sizing = verdict.blockers.filter((v) => v.check === "sizing" && verdict!.task !== undefined && verdict!.task.risk !== "high");
     if (sizing.length === verdict.blockers.length) {
       const subsystems = /\((.*?)\) at risk:/.exec(sizing[0]!.message)?.[1] ?? "more than one subsystem";
-      const raised = raiseRiskToHigh(text, request.taskId, subsystems, request.prNumber, build);
+      const raised = raiseRiskToHigh(text, request.taskId, subsystems, request.prNumber, request.kind === "build");
       if (raised !== undefined && parseDocument(raised).errors.length === 0) {
         text = raised;
         riskRaise = { subsystems };
@@ -762,6 +789,32 @@ export function requestScopeAmendment(request: ScopeAmendmentRequest, deps: Proo
   if (verdict && verdict.blockers.length > 0) {
     return refuse("amended-shard-lint", verdict.blockers.map((v) => `${v.check}: ${v.message}`).join("; "));
   }
+  const fileCriteria = additions.map((path) => ({ claim: `files includes ${path}`,
+    proof: `grep: ${addedFilesEntryPattern(path, files.flow === true, !shard.text.slice(start, end).includes("\n"))} in ${shard.path}` }));
+  return { text, riskRaise, reparked, newlyReparked, fileCriteria };
+}
+
+export function requestScopeAmendment(request: ScopeAmendmentRequest, deps: ProofAmendmentWritePorts): ScopeAmendmentOutcome {
+  const prepared = preparePublicScopeRequest(request, deps);
+  return "kind" in prepared ? prepared : writePublicScopeAmendment(request, deps, prepared, deps.findShard(deps.repoDir, request.taskId));
+}
+
+export async function requestScopeAmendmentAtMain(request: ScopeAmendmentRequest, deps: ProofAmendmentWritePorts,
+  readShard: () => Promise<ScopeShard | undefined>,
+): Promise<ScopeAmendmentOutcome> {
+  const prepared = preparePublicScopeRequest(request, deps);
+  return "kind" in prepared ? prepared : writePublicScopeAmendment(request, deps, prepared, await readShard());
+}
+
+function writePublicScopeAmendment(request: ScopeAmendmentRequest, deps: ProofAmendmentWritePorts,
+  { key, digest, paths, branch }: { key: string; digest: string; paths: string[]; branch: string }, shard: ScopeShard | undefined,
+): ScopeAmendmentOutcome {
+  const refuse = refuseScope;
+  if (!shard || !shard.path.startsWith("plan/")) return refuse("shard-not-found", request.taskId);
+  const amended = amendScopeShard(shard, request, paths);
+  if ("kind" in amended) return amended;
+  const { text, riskRaise, reparked, newlyReparked, fileCriteria } = amended;
+  const build = request.kind === "build";
   const wp = deps.worktreePathFor(build ? `${request.taskId}-build-${digest}` : request.taskId, request.prNumber);
   deps.worktreeAdd(deps.repoDir, wp, branch);
   try {
@@ -791,8 +844,7 @@ export function requestScopeAmendment(request: ScopeAmendmentRequest, deps: Proo
           `because the task linter counted ${riskRaise.subsystems} (Rule 19 sizing); band_meaning: span is added only when none was declared.\n\n`
         : `Scope amendment for ${target}. ${reparked ? shard.path + "'s files list changes" : "Only " + shard.path + "'s files list changes"}.\n\n`) +
         (newlyReparked ? "Set verify: human and remove the stale risk ruling so the amended machine task returns to the judge.\n\n" : "") +
-        renderAcceptanceBlock([...additions.map((path) => ({ claim: `files includes ${path}`,
-          proof: `grep: ${addedFilesEntryPattern(path, files.flow === true, !shard.text.slice(start, end).includes("\n"))} in ${shard.path}` })),
+        renderAcceptanceBlock([...fileCriteria,
           ...(riskRaise ? [{ claim: `risk is raised to high for ${riskRaise.subsystems}`, proof: `grep: ^ *risk: high in ${shard.path}` }] : []),
           ...(newlyReparked ? [{ claim: "the amended machine task returns to the judge", proof: `grep: ^ *verify: human in ${shard.path}` }] : [])]) });
     deps.recordIdentity(key, { amendmentUrl: created.prUrl, amendmentNumber: created.prNumber, merged: false });
@@ -800,6 +852,55 @@ export function requestScopeAmendment(request: ScopeAmendmentRequest, deps: Proo
   } finally {
     deps.worktreeRemove(deps.repoDir, wp);
   }
+}
+
+export interface OpsScopeAmendmentIo {
+  destination: () => PlanDestinationRepositoryRead;
+  readRecord: (at: PlanDestinationRepository, sourcePath: string | undefined) => Promise<(ScopeShard & { pin: string }) | undefined>;
+  land: (at: PlanDestinationRepository, input: TaskFileInput, pin: string) => Promise<TaskFilesLandingResult>;
+}
+
+export async function requestOpsScopeAmendment(request: ScopeAmendmentRequest, sourcePath: string | undefined,
+  ports: ScopeIdentityPorts & OpsScopeAmendmentIo,
+): Promise<ScopeAmendmentOutcome> {
+  const refuse = refuseScope;
+  const prepared = prepareScopeRequest(request, ports);
+  if ("kind" in prepared) return prepared;
+  const at = ports.destination();
+  if (at.outcome !== "named") return refuse(`ops-destination-${at.outcome}`, "reason" in at ? at.reason : "no plan destination is configured");
+  let shard: Awaited<ReturnType<OpsScopeAmendmentIo["readRecord"]>>;
+  try {
+    shard = await ports.readRecord(at, sourcePath);
+  } catch (error) {
+    return { kind: "refused", reason: "ops-record-unreadable", detail: String(error) };
+  }
+  if (shard === undefined) return refuse("ops-record-unreadable", `no record at ops main for ${request.taskId}`);
+  const amended = amendScopeShard(shard, request, prepared.paths, true);
+  if ("kind" in amended) return amended;
+  const [first, ...rest] = amended.fileCriteria;
+  // The landing accepts one file input. Its PR body renders the first bullet and the continuation carries the rest.
+  const proof = rest.length === 0 ? first!.proof
+    : `${first!.proof}\n${renderAcceptanceBlock(rest).slice("Acceptance:\n".length)}`;
+  let result: TaskFilesLandingResult;
+  try {
+    result = await ports.land(at, { relPath: shard.path, content: amended.text, claim: first!.claim, proof }, shard.pin);
+  } catch (error) {
+    return { kind: "refused", reason: "ops-landing-failed", detail: String(error) };
+  }
+  const refusal = [...result.refused, ...result.setAside].find((entry) => entry.path === shard.path);
+  if (refusal) {
+    const rules = refusal.rules ?? refusal.failures?.map((failure) => failure.check);
+    return refuse("ops-landing-refused", [refusal.reason, ...(rules ?? [])].join("; "));
+  }
+  if (result.error) return refuse("ops-landing-failed", result.error);
+  if (!result.landed.includes(shard.path) || !result.prUrl) return refuse("ops-landing-waiting", shard.path);
+  const target = mergeTargetFromPrUrl(result.prUrl);
+  if (!target || target.owner.toLowerCase() !== at.owner.toLowerCase() || target.repo.toLowerCase() !== at.repo.toLowerCase() ||
+      !Number.isSafeInteger(target.prNumber) || target.prNumber <= 0) {
+    return refuse("ops-landing-failed", "landing did not name a pull request in the plan destination");
+  }
+  ports.recordIdentity(prepared.key, { amendmentUrl: result.prUrl, amendmentNumber: target.prNumber, merged: false });
+  return { kind: "created", amendmentUrl: result.prUrl, amendmentNumber: target.prNumber };
 }
 
 export interface BuildScopeRecovery {

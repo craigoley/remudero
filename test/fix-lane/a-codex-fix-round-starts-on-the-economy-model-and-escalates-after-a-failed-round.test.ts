@@ -10,6 +10,7 @@ import { createClaudeExecutableCache, spawnWorker, type SpawnWorkerArgs, type Wo
   type WorkerSelectionAssignment } from "#src/lib/worker.js";
 import * as codex from "#src/lib/worker-provider.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { runFixRung } from "#test/helpers/run-task-test.js";
 
@@ -242,9 +243,11 @@ type FixRun = Parameters<typeof runFixRung>[0];
 async function runRung(t: TestContext, options: {
   history?: Row[]; mount?: FixRun["mount"]; attempts?: number;
   onSpawn?: (args: SpawnWorkerArgs) => WorkerResult;
+  persistRoutingHistory?: boolean;
 }) {
   const config = checkout(t);
   const rows = [...options.history ?? []];
+  const ledger = options.persistRoutingHistory ? writeLedger(rows, { dir: config.root }) : undefined;
   const initialRowCount = rows.length;
   const spawns: SpawnWorkerArgs[] = [];
   const review = {
@@ -275,8 +278,12 @@ async function runRung(t: TestContext, options: {
       fetchPrBody: async () => "", fetchPrDiffFiles: async () => [],
       push: () => {}, issues: { create: () => "https://github.com/o/r/issues/1" },
       ledgerPath: join(config.root, "ledger.ndjson"), ledgerLines: () => rows,
-      readFixRoutingRows: async () => [],
-      log: (step, fields) => rows.push({ task_id: "unfiled", ...fields, step }),
+      ...(ledger ? {} : { readFixRoutingRows: async () => [] }),
+      log: (step, fields) => {
+        const row = { ts: new Date().toISOString(), task_id: "unfiled", repair_pr_url: "https://github.com/o/r/pull/42", ...fields, step };
+        rows.push(row);
+        ledger?.append([row]);
+      },
       say: () => {}, account: worker => worker,
     },
   });
@@ -339,4 +346,16 @@ test("W1-T13967 criterion 5: the stronger mount and final fresh strike bypass th
   assert.equal(final.spawns[1]?.economyFirst, undefined);
   assert.deepEqual(final.rows.filter(row => row.step === "fix.step_up").map(({ strike, from, to }) => ({ strike, from, to })),
     [{ strike: 2, from: defaultMount.model, to: table.step_up?.model }]);
+});
+
+test("W1-T15387 criterion 4: a retry reads the dispatch and refusal just written by the live rung", async t => {
+  const { assignment } = await route(checkout(t), { draw: 0.9999 });
+  const arms: NonNullable<SpawnWorkerArgs["providerRouting"]>["learnedArms"][] = [];
+  await runRung(t, { attempts: 2, persistRoutingHistory: true, onSpawn: args => {
+    arms.push(args.providerRouting?.learnedArms);
+    args.onSelectionAssignment?.(assignment);
+    return result("codex", SOL, "error_incomplete_output");
+  } });
+  assert.deepEqual(arms.map(arm => arm?.evidence.context?.routed.roundBucket), [1, 2]);
+  assert.equal(arms[1]?.weigh([{ provider: "codex", model: SOL }], "retry").arms[0]?.levels?.local?.rounds, 1);
 });
