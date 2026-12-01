@@ -52,6 +52,8 @@ const REVIEWED_BASE = "0ldbase00ldbase00ldbase00ldbase00ldbase0";
 const CURRENT_BASE = "newbase1newbase1newbase1newbase1newbase1";
 const OWN_DIFF = "own-diff:unchanged";
 const CONTRACT = "contract-v1:unchanged";
+const REVIEW_SOURCE_PROOF_TITLE = "a review whose target repo has no managed checkout " +
+  "posts no commit status and exits non-zero";
 
 /** A reviewed head that then took main: the review was orphaned by the refresh push, its own diff
  *  and contract are unchanged, and the merge base moved. CI on the new head is still pending. */
@@ -171,21 +173,24 @@ test("W1-T9047: a base-merge head with pending CI is reviewed by reuse, not a fu
   );
 });
 
+// W1-T15392 (operator ruling 2026-11-30) supersedes this title's "forces a full review": with the own diff unchanged, a
+// reached judged path keeps the verdict and re-runs every proof (discriminate-only). The title stays, since W1-T9047's
+// merged record cites it; what this test still pins is that the reach is read, counted and ledgered.
 test("W1-T9047: a main change inside the PR's proof import closure forces a full review", async () => {
-  // (a) Main changed a module the proof test imports (not a PR file): full review.
+  // (a) Main changed a module the proof test imports (not a PR file): counted, and the proofs re-run.
   const closureHit = sweepDeps(async () => reach(["src/lib/helper.ts", "docs/unrelated.md"]));
   await runSweep([refreshedPr()], closureHit);
-  assert.deepEqual(closureHit.modes, ["full-review"]);
+  assert.deepEqual(closureHit.modes, ["discriminate-only"]);
   const [row] = reachRows(closureHit.ledgerPath);
-  assert.equal(row?.effective_review_mode, "full-review");
+  assert.equal(row?.effective_review_mode, "discriminate-only");
   assert.deepEqual(row?.counted_paths, ["src/lib/helper.ts"]);
   assert.match(String(row?.reason), /main changed 1 path\(s\) the review judged \(src\/lib\/helper\.ts\)/);
 
-  // (b) Main changed one of the PR's own files: full review, on the GREEN discrimination row too,
-  // which at origin/main ran discrimination alone without asking.
+  // (b) Main changed one of the PR's own files: on the GREEN discrimination row too, the reach is read and the
+  // proofs re-run; it never upgrades to plain reuse.
   const fileHit = sweepDeps(async () => reach(["src/lib/feature.ts"]));
   await runSweep([refreshedPr({ checksState: "green" })], fileHit);
-  assert.deepEqual(fileHit.modes, ["full-review"]);
+  assert.deepEqual(fileHit.modes, ["discriminate-only"]);
 
   // (c) A proof target path the PR does not change (a `grep:` target) also counts.
   assert.deepEqual(
@@ -219,26 +224,40 @@ test("W1-T9047: a main change inside the PR's proof import closure forces a full
   const plan = {
     tasks: [{ id: TASK, acceptance: [
       { claim: "c1", proof: "grep: needle in src/lib/target.ts" },
-      { claim: "c2", proof: "unit test: W1-T9047F: the feature works" },
+      { claim: "c2", proof: `UNIT TEST: ${REVIEW_SOURCE_PROOF_TITLE}` },
+      { claim: "c3", proof: `\`unit test: ${REVIEW_SOURCE_PROOF_TITLE}\`` },
     ] }],
   } as unknown as Plan;
   const read = reviewReuseReachReader({
     plan,
+    repoRoot: process.cwd(),
     readFacts: (from, to, head) => {
       assert.deepEqual([from, to, head], [REVIEWED_BASE, CURRENT_BASE, HEAD]);
-      return { mainChangedFiles: ["src/lib/helper.ts"], prFiles: PR_FILES, blobFallbackPaths: [] };
+      return { mainChangedFiles: ["src/lib/review.ts"], prFiles: PR_FILES, blobFallbackPaths: [] };
     },
     readTestImportClosure: async (_pr, files, mainSha) => {
       closureAsks.push({ files, mainSha });
-      return CLOSURE;
+      return new Map([...CLOSURE, [
+        "test/a-reviewer-that-cannot-see-the-repo-posts-no-verdict.test.ts",
+        new Set(["test/a-reviewer-that-cannot-see-the-repo-posts-no-verdict.test.ts", "src/lib/review.ts"]),
+      ]]);
     },
   });
   const viaReader = sweepDeps(read);
   await runSweep([refreshedPr()], viaReader);
-  assert.deepEqual(viaReader.modes, ["full-review"], "the real reader finds the closure hit");
-  assert.deepEqual(closureAsks, [{ files: ["test/feature.test.ts"], mainSha: CURRENT_BASE }]);
+  assert.deepEqual(viaReader.modes, ["discriminate-only"], "the real reader finds the closure hit, so the proofs re-run");
+  assert.deepEqual(closureAsks, [{ files: [
+    "test/a-reviewer-that-cannot-see-the-repo-posts-no-verdict.test.ts",
+    "test/feature.test.ts",
+  ], mainSha: CURRENT_BASE }]);
   const built = await read(refreshedPr(), REVIEWED_BASE, CURRENT_BASE);
   assert.deepEqual(built?.proofTargetPaths, ["src/lib/target.ts"]);
+  assert.deepEqual(built?.proofTestFiles, [
+    "test/a-reviewer-that-cannot-see-the-repo-posts-no-verdict.test.ts",
+    "test/feature.test.ts",
+  ].sort(), "uppercase dialect and whole-proof code spans resolve to the title's suite");
+  assert.deepEqual(mainDeltaReachingReview(built!).counted, ["src/lib/review.ts"],
+    "plain, uppercase, and code-spanned title proofs contribute their resolved suites' import closure");
 
   // (g) The effect builder wires that reader to two paced compares over its own `ghJsonImpl`.
   const root = mkdtempSync(join(tmpdir(), "rmd-w1-t9047-"));
