@@ -10,7 +10,7 @@ import { appendLedger } from "#src/lib/ledger.js";
 import { reviewDecisionDigest } from "#src/lib/review.js";
 import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
 import { REVIEW_VERDICT_SETTLED_STEP, semanticSample, settleSemanticSamples } from "#src/lib/review-verdict-settle.js";
-import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
+import { SHADOW_JUDGE_MAX_BUDGET_USD, shadowJudgeSampled } from "#src/lib/shadow-judge.js";
 import { WorkerSpawnRetiredError, type WorkerResult } from "#src/lib/worker.js";
 import { runReview } from "#test/helpers/run-task-test.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -27,7 +27,8 @@ const PR21047_SECOND = sample(1);
 
 type Sample = string | Error | { subtype: string };
 
-async function review(t: TestContext, samples: Sample[], requireSemanticReview = true) {
+/** `shadow` puts the decision key INSIDE the shadow judge's sampled bucket, and is the shadow reviewer's answer. */
+async function review(t: TestContext, samples: Sample[], requireSemanticReview = true, shadow?: string) {
   const repo = gitRepo({ scope: t, kind: "review-flip" });
   mkdirSync(join(repo.dir, "src"));
   writeFileSync(join(repo.dir, "src/marker.ts"), "export const ONE = 1;\nexport const TWO = 2;\nexport const THREE = 3;\n");
@@ -47,12 +48,13 @@ async function review(t: TestContext, samples: Sample[], requireSemanticReview =
     const candidate = `the markers are present (${n})`;
     const digest = reviewDecisionDigest({ headSha, diff, report: candidate, body: candidate, acceptance, declaredFiles: task.files });
     const decisionDigest = requiredSemanticDecisionDigest(digest, requireSemanticReview);
-    if (!shadowJudgeSampled(`review:${prUrl}:${headSha}:${decisionDigest}`)) {
+    if (shadowJudgeSampled(`review:${prUrl}:${headSha}:${decisionDigest}`) === (shadow !== undefined)) {
       report = candidate;
       break;
     }
   }
-  assert.ok(report, "a real sampled-key control excludes the independent shadow call");
+  assert.ok(report, shadow === undefined ? "a real sampled-key control excludes the independent shadow call"
+    : "a real sampled-key control selects a key inside the shadow bucket");
   const ledgerPath = join(repo.dir, ".git", "ledger.ndjson");
   const shim = ghShim([{ when: "pulls/21047", stdout: JSON.stringify({ number: 21047, state: "open", body: report,
     head: { ref: "fixture", sha: headSha }, html_url: prUrl }) }, { when: "pr diff", stdout: diff },
@@ -60,6 +62,7 @@ async function review(t: TestContext, samples: Sample[], requireSemanticReview =
   const previousPath = process.env.PATH;
   const rows: { step: string; fields: Record<string, unknown> }[] = [];
   const spawns: { prompt: string; cwd: string; resume: unknown }[] = [];
+  const shadowSpawns: { prompt: string; cwd: string }[] = [];
   let next = 0;
   try {
     process.env.PATH = `${shim.dir}:${previousPath ?? ""}`;
@@ -70,8 +73,12 @@ async function review(t: TestContext, samples: Sample[], requireSemanticReview =
       say: () => {}, account: result => result,
       reviewerMount: { model: "sonnet", effort: "high", maxTurns: 10, contextBudget: 120000 }, budgetUsd: 0.5,
       reviewerSpawnWorker: async (spawnArgs) => {
-        spawns.push({ prompt: spawnArgs.prompt, cwd: spawnArgs.cwd, resume: (spawnArgs as { resumeSessionId?: unknown }).resumeSessionId });
-        const answer = samples[next++];
+        // The advisory shadow judge (src/lib/shadow-judge.ts) is its own capped call on a different model, not a sample.
+        const isShadow = (spawnArgs as { maxBudgetUsd?: number }).maxBudgetUsd === SHADOW_JUDGE_MAX_BUDGET_USD;
+        if (isShadow) shadowSpawns.push({ prompt: spawnArgs.prompt, cwd: spawnArgs.cwd });
+        else spawns.push({ prompt: spawnArgs.prompt, cwd: spawnArgs.cwd, resume: (spawnArgs as { resumeSessionId?: unknown }).resumeSessionId });
+        assert.ok(!isShadow || shadow !== undefined, "a key outside the shadow bucket starts no shadow judge");
+        const answer = isShadow ? shadow! : samples[next++];
         assert.ok(answer !== undefined, `sample ${next} was not scripted`);
         if (answer instanceof Error) throw answer;
         const subtype = typeof answer === "string" ? "success" : answer.subtype;
@@ -84,7 +91,7 @@ async function review(t: TestContext, samples: Sample[], requireSemanticReview =
     });
     const settled = rows.filter((row) => row.step === REVIEW_VERDICT_SETTLED_STEP).map((row) => row.fields);
     const posted = rows.filter((row) => row.step === "review.posted").map((row) => row.fields);
-    return { verdict, rows, spawns, settled, posted };
+    return { verdict, rows, spawns, shadowSpawns, settled, posted };
   } finally { process.env.PATH = previousPath; rmSync(shim.dir, { recursive: true, force: true }); }
 }
 
@@ -127,6 +134,17 @@ test("W1-T15413 criterion 2: a flipped criterion takes a third sample and the ma
   assert.deepEqual(cleared.settled[0]!.settled, ["pass", "pass", "pass"]);
   assert.equal(cleared.verdict.state, "success", "#21047's flip settles to the majority: every criterion met");
   assert.equal(cleared.posted[0]?.state, "success");
+
+  // Review of 8e6b091ce: the reviewer SDK can wrap `REVIEW_VERDICT 2:` and its `PASS` onto two lines. The vote and the
+  // required-semantic gate read that sample through ONE parser, so a [fail,pass,pass] majority posts its PASS.
+  const wrapped = `${pass(1)}\nREVIEW_VERDICT 2:\nPASS\n${pass(3)}`;
+  const wrappedPass = await review(t, [PR21047_FIRST, wrapped, sample()]);
+  assert.equal(wrappedPass.spawns.length, 3);
+  assert.deepEqual((wrappedPass.settled[0]!.votes as string[][])[1], ["fail", "pass", "pass"]);
+  assert.deepEqual(wrappedPass.settled[0]!.settled, ["pass", "pass", "pass"]);
+  assert.equal(wrappedPass.verdict.verdictWithheld, undefined, "the gate sees the settled PASS the tally counted");
+  assert.equal(wrappedPass.verdict.state, "success");
+  assert.equal(wrappedPass.posted[0]?.state, "success");
 
   const held = await review(t, [PR21047_FIRST, PR21047_SECOND, PR21047_FIRST]);
   assert.deepEqual(held.settled[0]!.settled, ["pass", "fail", "pass"]);
@@ -193,9 +211,21 @@ test("W1-T15413: each settled criterion carries history evidence from its majori
 test("W1-T15413 criterion 3: a passing first sample posts with no extra sample", async (t) => {
   const r = await review(t, [sample()]);
   assert.equal(r.spawns.length, 1);
+  assert.equal(r.shadowSpawns.length, 0);
   assert.equal(r.settled.length, 0);
   assert.equal(r.verdict.state, "success");
   assert.equal(r.posted[0]?.state, "success");
+
+  // Review of 8e6b091ce: a key INSIDE the shadow bucket also starts the advisory shadow judge, a separate capped call on
+  // another model whose answer is only logged. Even a FAILING shadow answer is not a semantic sample: still one
+  // reviewer sample, no review.verdict_settled row, and the first sample's PASS posts.
+  const shadowed = await review(t, [sample()], true, PR21047_FIRST);
+  assert.equal(shadowed.shadowSpawns.length, 1, "positive control: the shadow judge really ran on this key");
+  assert.ok(shadowed.rows.some((row) => row.step === "shadow_judge.paired"), "positive control: its pairing is logged");
+  assert.equal(shadowed.spawns.length, 1, "no extra semantic sample");
+  assert.equal(shadowed.settled.length, 0, "no review.verdict_settled row");
+  assert.equal(shadowed.verdict.state, "success");
+  assert.equal(shadowed.posted[0]?.state, "success");
 });
 
 test("W1-T15413: an extra sample that cannot run casts no vote and the other two settle the criterion", async (t) => {

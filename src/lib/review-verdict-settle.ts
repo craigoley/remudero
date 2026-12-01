@@ -14,7 +14,6 @@
  */
 import { parseReviewerHistoryEvidence, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts,
   type ReviewerHistoryEvidence } from "./review.js";
-import { recordedReviewVerdictLines } from "./review-outcome-class.js";
 
 /** One criterion's vote in one sample. `unable` is an answered UNABLE; `none` is no verdict at all. */
 export type SemanticVote = "pass" | "fail" | "unable" | "none";
@@ -24,7 +23,7 @@ export interface SemanticSample {
   semantic: (boolean | undefined)[];
   clauses: (string | undefined)[];
   unable: (string | undefined)[];
-  /** `recordedReviewVerdictLines` grouped by criterion index. */
+  /** Per criterion, the canonical `REVIEW_VERDICT n: TOKEN` line of this sample's parsed vote (none when it cast none). */
   lines: string[][];
   /** Same-sample pass clauses and acknowledgements, later selected per settled criterion. */
   historyEvidence: ReviewerHistoryEvidence;
@@ -40,12 +39,18 @@ export function semanticSample(transcript: string, count: number, usable: boolea
       unable: new Array(count).fill(undefined), lines: Array.from({ length: count }, () => []),
       historyEvidence: { passClauses: new Map(), acknowledgements: [] } };
   }
-  const lines: string[][] = Array.from({ length: count }, () => []);
-  for (const line of recordedReviewVerdictLines(transcript, count)) {
-    lines[Number(/REVIEW_VERDICT[ \t]+(\d+)/i.exec(line)![1]) - 1]!.push(line);
-  }
-  return { semantic: parseReviewerVerdicts(transcript, count), clauses: parseReviewerVerdictClauses(transcript, count),
-    unable: parseReviewerUnable(transcript, count), lines, historyEvidence: parseReviewerHistoryEvidence(transcript, count) };
+  const semantic = parseReviewerVerdicts(transcript, count);
+  const unable = parseReviewerUnable(transcript, count);
+  // ONE PARSER for the vote and the gate (review of #21363 at 8e6b091ce): a reviewer may wrap `REVIEW_VERDICT 2:` and
+  // its `PASS` onto two lines. `parseReviewerVerdicts` reads that as a vote, but the same-line recorder does not, so a
+  // settled PASS reached the required-semantic gate with no line and was withheld. Each criterion's line is therefore
+  // written from the parsed vote itself, in the recorder's canonical one-line form, which the gate re-parses alike.
+  const lines = semantic.map((value, i) => {
+    const token = value === true ? "PASS" : value === false ? "FAIL" : unable[i] !== undefined ? "UNABLE" : undefined;
+    return token === undefined ? [] : [`REVIEW_VERDICT ${i + 1}: ${token}`];
+  });
+  return { semantic, clauses: parseReviewerVerdictClauses(transcript, count), unable, lines,
+    historyEvidence: parseReviewerHistoryEvidence(transcript, count) };
 }
 
 function vote(sample: SemanticSample, i: number): SemanticVote {
