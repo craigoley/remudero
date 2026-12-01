@@ -1,4 +1,7 @@
+import { stat } from "node:fs/promises";
+import { join } from "node:path";
 import { fixedClock } from "./clock.js";
+import { NEVER_ROTATE_FILENAME } from "./log-rotation.js";
 import { prUrlKey } from "./ledger-carry.js";
 import { createLedgerRotationMemo, fingerprintLedgerLine, openLedgerUnion, readLedgerUnionRecordsMemoized } from "./ledger-union.js";
 import { betaDraw, DISPATCH_VALUE_PRIOR_WEIGHT } from "./dispatch-value.js";
@@ -76,7 +79,7 @@ export interface FixRoutingContext {
   taskId?: string;
   prUrl?: string;
   kind: FixRedKind;
-  /** For `ci`, the failing check names with shard indexes folded, lower-cased and sorted; otherwise "". */
+  /** For `ci`, the canonical set of exact failing check names; otherwise "". */
   family: string;
   roundBucket: 1 | 2 | 3;
 }
@@ -90,10 +93,8 @@ export type FixContextLevel = (typeof FIX_CONTEXT_LEVELS)[number];
 /** One arm's context evidence: each level's rounds, and `lifted`, their decayed weight taken out of the arm's base. */
 export type FixContextEvidence = Partial<Record<FixContextLevel | "lifted", FixLevelStats>>;
 
-// These are the matrix job names defined in ci.yml. Numeric suffixes in other
-// check names are part of those checks' identities.
-const MATRIX_SHARD = /^(ci-shard) \([1-8]\/8\)$|^(coverage-shard) \((?:[1-9]|1[0-6])\/16\)$/;
-const CODEQL_CHECK = /^(?:codeql(?: alert #\d+(?: \(.+\))?)?|security-merge-policy)$/;
+// Display names cannot distinguish static jobs from matrix jobs.
+const CODEQL_CHECK = /^(?:codeql(?: alert #\d+(?: \(.+\))?)?|security-merge-policy)$/i;
 const SYNTHETIC_TASK_ID = /^(?:unfiled|pr-\d+|retro|(?:triage|plan|approve)-.+)$/i;
 
 function filedRoutingTask(taskId: string | undefined): string | undefined {
@@ -104,8 +105,7 @@ function checkNames(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((f: unknown) => {
     const name = typeof f === "string" ? f : f && typeof f === "object" ? text((f as Row).check) ?? text((f as Row).name) : undefined;
-    const folded = name?.trim().toLowerCase().replace(MATRIX_SHARD, "$1$2");
-    return folded ? [folded] : [];
+    return name?.trim() ? [name] : [];
   });
 }
 
@@ -119,7 +119,7 @@ export function fixRedKindOf(fields: { mode?: unknown; ci_failures?: unknown; un
   // Check details can survive from an earlier CI round after the rung moves on to review.
   if (fields.mode === "ci-log" || fields.mode === undefined) {
     const checks = [...new Set(checkNames(fields.ci_failures))].sort();
-    if (checks.some(name => CODEQL_CHECK.test(name))) return { kind: "codeql", family: "" };
+    if (checks.some(name => CODEQL_CHECK.test(name.trim()))) return { kind: "codeql", family: "" };
     if (fields.mode === "ci-log" || checks.length > 0) return { kind: "ci", family: checks.length > 0 ? JSON.stringify(checks) : "" };
   }
   if (Array.isArray(fields.reviewer_proof_failures) && fields.reviewer_proof_failures.length > 0) return { kind: "review-proof", family: "" };
@@ -286,27 +286,40 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
 
 const CONTEXT_WEIGHTS: Record<FixContextLevel, number> = { kind: 1, family: 1, local: 2 };
 
-/** Pool each outcome once. Same-kind outcomes keep the same weight across bucket
- * boundaries, and PR-local outcomes get more weight. A common lane-wide prior at a fixed
- * fraction of the observed mass preserves ordering between observed rates. Family and round
- * matches increase confidence across the auction without letting differently aged arms
- * draw from differently dispersed distributions.
+interface ContextPosteriorOptions {
+  drawMass?: number;
+  min?: number;
+  max?: number;
+}
+
+// Neutral smoothing keeps this prior independent of the outcome being compared.
+const contextualPrior = (nEff: number) => nEff / 4;
+
+function sameKindMean(stats: FixLevelStats): number {
+  const prior = contextualPrior(stats.nEff);
+  return (stats.acceptedWeight + prior / 2) / (stats.nEff + prior);
+}
+
+/** Give local outcomes more influence within the range allowed by the lane's
+ * same-kind ordering. Matched arms share draw concentration.
  */
 export function contextualPosterior(alpha: number, beta: number,
-  levels: FixContextEvidence | undefined, priorMean: number, drawMass = 8): { alpha: number; beta: number } {
+  levels: FixContextEvidence | undefined, options: ContextPosteriorOptions = {},
+): { alpha: number; beta: number } {
   const lifted = levels?.lifted;
   if (!lifted || lifted.nEff <= 0) return { alpha, beta };
-  const prior = lifted.nEff / 4;
-  let a = prior * priorMean;
-  let b = prior * (1 - priorMean);
+  const prior = contextualPrior(lifted.nEff);
+  let a = prior / 2;
+  let b = prior / 2;
   for (const level of FIX_CONTEXT_LEVELS) {
     const stats = levels?.[level];
     if (!stats) continue;
     a += CONTEXT_WEIGHTS[level] * stats.acceptedWeight;
     b += CONTEXT_WEIGHTS[level] * stats.refusedWeight;
   }
-  const mass = a + b;
-  return { alpha: drawMass * a / mass, beta: drawMass * b / mass };
+  const mean = Math.max(options.min ?? 0, Math.min(options.max ?? 1, a / (a + b)));
+  const drawMass = options.drawMass ?? 8;
+  return { alpha: drawMass * mean, beta: drawMass * (1 - mean) };
 }
 
 export interface FixRoutingCandidate {
@@ -359,9 +372,26 @@ export function fixRoutingWeights(
 ): FixRoutingWeights {
   const seen = new Set<string>();
   const arms: FixWeighedArm[] = [];
-  const familyMass = [...(evidence.context?.levels.values() ?? [])]
-    .reduce((total, levels) => total + (levels.family?.nEff ?? 0), 0);
+  const contextLevels = evidence.context?.levels;
+  const means = new Map<string, number>();
+  let familyMass = 0;
+  for (const [key, levels] of contextLevels ?? []) {
+    const lifted = levels.lifted;
+    if (lifted && lifted.nEff > 0) means.set(key, sameKindMean(lifted));
+    familyMass += levels.family?.nEff ?? 0;
+  }
   const drawMass = 8 + Math.min(4, familyMass);
+  const ordered = [...new Set(means.values())].sort((a, b) => a - b);
+  const limits = new Map(ordered.map((mean, index) => {
+    const below = ordered[index - 1];
+    const above = ordered[index + 1];
+    return [mean, {
+      drawMass,
+      min: below === undefined ? 0 : mean - (mean - below) / 3,
+      max: above === undefined ? 1 : mean + (above - mean) / 3,
+    }];
+  }));
+  const posteriorOptions = (key: string) => limits.get(means.get(key) ?? -1) ?? { drawMass };
   for (const candidate of candidates) {
     const model = candidate.model ?? "";
     const key = `${candidate.provider}\u0000${model}`;
@@ -371,7 +401,7 @@ export function fixRoutingWeights(
     const acceptedWeight = stats?.acceptedWeight ?? 0;
     const refusedWeight = stats?.refusedWeight ?? 0;
     const { alpha, beta } = contextualPosterior(evidence.priorWeight * evidence.priorMean + acceptedWeight,
-      evidence.priorWeight * (1 - evidence.priorMean) + refusedWeight, evidence.context?.levels.get(key), evidence.priorMean, drawMass);
+      evidence.priorWeight * (1 - evidence.priorMean) + refusedWeight, contextLevels?.get(key), posteriorOptions(key));
     arms.push({
       provider: candidate.provider,
       model,
@@ -403,7 +433,7 @@ export function fixRoutingWeights(
     if (seen.has(key) || !served.has(stats.provider)) continue;
     const levels = evidence.context?.levels.get(key);
     const { alpha, beta } = contextualPosterior(evidence.priorWeight * evidence.priorMean + stats.acceptedWeight,
-      evidence.priorWeight * (1 - evidence.priorMean) + stats.refusedWeight, levels, evidence.priorMean, drawMass);
+      evidence.priorWeight * (1 - evidence.priorMean) + stats.refusedWeight, levels, posteriorOptions(key));
     arms.push({
       provider: stats.provider,
       model: stats.model,
@@ -539,7 +569,7 @@ export interface FixLearnedArms {
 }
 
 const EVIDENCE_TTL_MS = 5 * 60_000;
-const evidenceCache = new Map<string, { at: number; rows: Promise<Row[]>; contextualRows?: Promise<Row[]> }>();
+const evidenceCache = new Map<string, { at: number; rows: Promise<Row[]>; contextualRows?: Promise<Row[]>; contextualVersion?: string }>();
 const EVIDENCE_STEPS = ["fix.done", "fix.ci_not_green", "worker.attempt", "fix.dispatch"];
 const EVIDENCE_PATTERN = /"fix\.done"|"fix\.ci_not_green"|"worker\.attempt"|"fix\.dispatch"/;
 const EVIDENCE_FIELDS = [
@@ -575,7 +605,7 @@ function projectEvidenceLine(row: Row, line: string): Row {
 async function readEvidence(stateDir: string, since: string, stats?: FixRoutingReadStats): Promise<Row[]> {
   const memo = createLedgerRotationMemo(
     (rows) => rows.filter((row) => typeof row.step === "string" && EVIDENCE_STEPS.includes(row.step)),
-    { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "8" },
+    { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "9" },
       pattern: EVIDENCE_PATTERN, projectLine: projectEvidenceLine },
   );
   const live: Row[] = [];
@@ -620,6 +650,16 @@ export function clearFixRoutingEvidenceCache(): void {
   evidenceCache.clear();
 }
 
+async function liveLedgerVersion(stateDir: string): Promise<string | undefined> {
+  try {
+    const file = await stat(join(stateDir, NEVER_ROTATE_FILENAME), { bigint: true });
+    return `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
 /**
  * Read compact evidence from durable rotation digests and the live ledger. Strikes in the same rung
  * reuse the projected rows for a short TTL. A failed read is retried by the next caller.
@@ -632,11 +672,17 @@ export async function readFixRoutingRows(
   contextual = false,
 ): Promise<Row[]> {
   const cached = evidenceCache.get(stateDir);
+  const warm = cached && nowMs - cached.at < EVIDENCE_TTL_MS;
+  if (warm && !contextual) return cached.rows;
+  const version = read ? undefined : await liveLedgerVersion(stateDir);
   const since = fixedClock(nowMs - FIX_ROUTING_READ_WINDOW_MS).iso();
   const load = () => read ? read(stateDir, since).then(rows => rows.map(projectEvidence)) : readEvidence(stateDir, since, stats);
-  if (cached && nowMs - cached.at < EVIDENCE_TTL_MS) {
-    if (!contextual) return cached.rows;
-    const rows = cached.contextualRows ??= load();
+  if (warm) {
+    if (!cached.contextualRows || cached.contextualVersion !== version) {
+      cached.contextualRows = load();
+      cached.contextualVersion = version;
+    }
+    const rows = cached.contextualRows;
     try {
       return await rows;
     } catch (error) {
@@ -645,7 +691,7 @@ export async function readFixRoutingRows(
     }
   }
   const rows = load();
-  evidenceCache.set(stateDir, { at: nowMs, rows, contextualRows: rows });
+  evidenceCache.set(stateDir, { at: nowMs, rows, contextualRows: rows, contextualVersion: version });
   try {
     return await rows;
   } catch (error) {

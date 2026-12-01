@@ -49,6 +49,7 @@ interface Run {
   served?: string;
   excludeProviders?: SpawnWorkerArgs["excludeProviders"];
   /** Fix-lane evidence: present, the spawn carries the learner's arms as runFixRung passes them. */
+  contextual?: boolean;
   evidence?: Row[];
 }
 
@@ -113,7 +114,8 @@ async function route(root: string, run: Run): Promise<Routed> {
   const decisions: Row[] = [];
   const asked: string[] = [];
   const weighed: FixRoutingCandidate[][] = [];
-  const evidence = run.evidence ? fixArmEvidence(run.evidence, NOW) : undefined;
+  const evidence = run.evidence ? fixArmEvidence(run.evidence, NOW,
+    run.contextual ? { taskId: run.taskId, kind: "review-semantic", family: "" } : undefined) : undefined;
   const learnedArms: FixLearnedArms | undefined = evidence && {
     evidence,
     weigh: (candidates, seed) => {
@@ -297,6 +299,19 @@ test("W1-T14297 criterion 2: an operator's own routing policy still wins over th
       if (role === "fixer") assert.deepEqual(decisions[0], { learner: FIX_ROUTING_LEARNER, applied: false, reason: "operator-preference" });
     }
   }
+});
+
+test("W1-T15387 criterion 6: a contextual operator override carries the selected model", async t => {
+  const root = checkout(t);
+  writeProviderRoutingPolicyOverride(root, {
+    enabledProviders: ["claude", "codex"], preference: "codex", reservePercent: 5, parks: [],
+    expiresAt: new Date(NOW + 3_600_000).toISOString(),
+  }, { config: config(root), writerFingerprint: "unknown", now: () => NOW });
+  const run = await route(root, { role: "fixer", taskId: tasks(1)[0]!, contextual: true,
+    evidence: arm("claude", "claude-sonnet-5-5", 1, 0) });
+  assert.equal(run.decisions[0]?.reason, "operator-preference");
+  assert.equal(run.decisions[0]?.selected_provider, "codex");
+  assert.equal(run.decisions[0]?.selected_model, run.assignment.selected.model);
 });
 
 test("W1-T14297 criterion 3: a balanced fix whose evidence favours Claude goes to Codex at p=1, and the learner still applies", async (t) => {

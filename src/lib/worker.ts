@@ -3033,7 +3033,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       // W1-T14297: only the OPERATOR's own preference stands the learner aside, never one the committed table produced.
       const stoodAside = startsOnEconomy ? "fix-economy-first" : keyed.unit === "task" ? "live-routing-experiment"
         : routingPolicy.preference !== "automatic" ? "operator-preference" : undefined;
-      if (learned && stoodAside && !startsOnEconomy) {
+      const reportBypassWithSelection = startsOnEconomy || learned?.evidence.context !== undefined;
+      if (learned && stoodAside && !reportBypassWithSelection) {
         emitFixRoutingDecision(learned, { learner: FIX_ROUTING_LEARNER, applied: false, reason: stoodAside });
       }
       if (learned && !stoodAside) {
@@ -3072,8 +3073,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       preferenceBypass = routed.preferenceBypass;
       assignmentExclusionUnhonoured = routed.exclusion_unhonoured;
       const learnedProbabilities = selection.draw?.learned?.probabilities;
-      if (learned && startsOnEconomy) {
-        emitFixRoutingDecision(learned, { learner: FIX_ROUTING_LEARNER, applied: false, reason: "fix-economy-first",
+      if (learned && stoodAside && reportBypassWithSelection) {
+        emitFixRoutingDecision(learned, { learner: FIX_ROUTING_LEARNER, applied: false, reason: stoodAside,
           selected_provider: selection.provider, selected_model: fixArmModel(args, selection.capacity, capabilities) });
       } else if (fixLearning && learned && learnedProbabilities) {
         emitFixRoutingDecision(learned, fixRoutingDecisionFields({
