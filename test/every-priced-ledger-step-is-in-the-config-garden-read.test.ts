@@ -109,6 +109,7 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "sweep.update_branch.attempted": A_LANE_RUN_ID,
   "sweep.update_branch.pending_guard": A_LANE_RUN_ID,
   "sweep.update_branch.error": A_LANE_RUN_ID,
+  "sweep.update_branch.skipped_not_open": A_LANE_RUN_ID, // W1-T15400: the full sweep slot's stand-down, under the sweep pass's run_id
   "automerge.hold_withdrawal": A_LANE_RUN_ID,
   "automerge.shadow_refused": A_LANE_RUN_ID,
   "refusal_amendment.drafted": A_LANE_RUN_ID,
