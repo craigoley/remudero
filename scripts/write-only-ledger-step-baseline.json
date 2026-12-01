@@ -634,7 +634,6 @@
     "main-repair.ratchet_pr_superseded",
     "main-repair.ratchet_standing",
     "main-repair.revert_abort_failed",
-    "main-repair.revert_anchor_unavailable",
     "main-repair.revert_pr_opened",
     "main-repair.worktree_remove_failed",
     "main.health.ci_evidence_unreadable",

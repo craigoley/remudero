@@ -771,6 +771,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "daemon_selfrestart_for_freshness",
   "daemon.admission_held",
   "daemon.detached_action_abandoned", // restartCycleRow uses the bounded age after admission cancellation removes the wait row.
+  "daemon.blocked_on_loaded_code", // W1-T15462: restartCycleRow sums its intervals into blocked_on_loaded_code_ms.
   "daemon.restart_cycle",
   // W1-T14547: restartCycleRow marks a handed-off cycle by these and times it to the successor's first tick.
   "daemon.handoff_yielded",
