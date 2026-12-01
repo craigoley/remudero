@@ -911,6 +911,9 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // reversible triage action ran before its issue was opened — the audit row an undo starts from.
   "escalation.rejudged",
   "escalation.auto_resolve_attempted",
+  // W1-T15393. READER: operatorVerdictEvidence (sweep.ts) turns the fleet's answer into the PR's pendingAnswer, and the
+  // triage evidence refuses a second answer at the same head; rotating it away would re-answer or drop the answer.
+  "unstick.answered",
   // W1-T15408. READER: sweepEscalationTriage (run-task.ts) skips an issue whose auto-resolve already started, keyed
   // on its url, so an operator's body edit (a new state key) never runs the same action twice.
   "escalation.auto_resolve_started",
