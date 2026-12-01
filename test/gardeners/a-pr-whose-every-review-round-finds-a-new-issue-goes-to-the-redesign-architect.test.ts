@@ -9,7 +9,7 @@ import { rotateLedger } from "#src/lib/ledger.js";
 
 import { buildFixProgressInput, NEW_FINDINGS_REDESIGN_REASON, type FixProgressInput, type FixProgressJudge } from "#src/lib/fix-progress-judge.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
-import { REDESIGN_AFTER_MS, redesignCandidates, redesignPrompt, type RedesignSources } from "#src/lib/redesign-gardener.js";
+import { REDESIGN_AFTER_MS, redesignCandidates, redesignInventory, redesignPrompt, type RedesignSources } from "#src/lib/redesign-gardener.js";
 import { buildFixProgressInputWithHostedProofs, DEFAULT_SWEEP_POLICY, productionFixProgressJudge, readSweepRepairHistory,
   runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -278,6 +278,90 @@ describe("a PR whose every review round finds a new issue goes to the redesign A
     assert.equal(capped.judged.length, 1);
     assert.equal(capped.dispatched.length, 0);
     assert.equal(cappedRows.findLast(row => row.step === "sweep.disposed")?.reason, held.reason);
+  });
+
+  test("W1-T15384 criterion 2: a trailerless PR's new-findings hold reaches the Architect with a threat-model prompt", async () => {
+    // A PR with no Remudero-Task trailer runs its review and fix rounds under `PR-<n>`, and the sweep writes its
+    // disposition under task "SWEEP": the gardener must still see the hold, under the PR's own key.
+    const key = `PR-${PR}`;
+    const rows = newEachRound().map<Row>(row => ({ ...row, task_id: key }));
+    const f = sweepFixture(rows, changeApproach, 1);
+    const trailerless: OpenPrView = { ...pr(1), taskId: undefined };
+    await runSweep([trailerless], f.deps, DEFAULT_SWEEP_POLICY);
+    assert.equal(f.judged.at(-1)?.signals.newFindingRounds, 3);
+    assert.equal(f.dispatched.length, 0, "no fix round is dispatched for this head");
+    const held = rows.findLast(r => r.step === "sweep.disposed" && r.pr_number === PR)!;
+    assert.equal(held.disposition, "refused-escalate");
+    assert.ok(String(held.reason).startsWith(NEW_FINDINGS_REDESIGN_REASON), String(held.reason));
+    f.deps.actionable = () => false;
+    f.advance(REDESIGN_AFTER_MS + MIN);
+    await runSweep([trailerless], f.deps, DEFAULT_SWEEP_POLICY);
+    assert.equal(f.dispatched.length, 0);
+
+    const now = NOW + REDESIGN_AFTER_MS + 2 * MIN;
+    const sources = {
+      clock: { now: () => now, date: () => new Date(now), iso: () => new Date(now).toISOString() },
+      plan: () => ({ open: [], all: [], shards: new Map() }),
+      readShard: () => assert.fail("a trailerless PR has no shard to read"),
+      ledger: (steps: readonly string[], since: string) => rows.filter(r => steps.includes(String(r.step)) && String(r.ts) >= since),
+      settled: () => new Set<string>(),
+      judgeText: async (prompt: string) => {
+        assert.match(prompt, /THREAT MODEL/);
+        return `REDESIGN: ${JSON.stringify({ verdict: "amend", reason: "one writer", files_add: [], proofs: [], amendment: "x" })}`;
+      },
+    } as unknown as RedesignSources;
+    const candidates = redesignCandidates(sources);
+    assert.deepEqual(candidates.map(c => c.id), [key], "the Architect is asked about the trailerless PR's hold");
+    const prompt = redesignPrompt(candidates[0]!);
+    for (const asked of [/THREAT MODEL/, /identity key/, /single writer/, /lease on the last-read tip/, /locked re-read/, /NO TASK RECORD/]) {
+      assert.match(prompt, asked);
+    }
+    assert.match(prompt, new RegExp(`PR ${key}:`));
+    const logged: Row[] = [];
+    const inventory = await redesignInventory(sources, { log: (step: string, fields: Row) => void logged.push({ step, ...fields }) } as never);
+    assert.equal(inventory.actions.length, 0, "nothing lands for a PR with no record");
+    assert.equal(inventory.outcomes[0]?.task_id, key);
+    assert.equal(inventory.outcomes[0]?.outcome, "refused");
+    assert.equal(logged.at(-1)?.step, "redesign.judged", "the verdict is recorded, so the hold is not asked again");
+    // An ordinary trailerless design hold is not widened into the Architect's queue.
+    const ordinary = rows.map<Row>(row => row.step === "sweep.disposed" ? { ...row, reason: "fix needs design at this exact head — a report" } : row);
+    assert.deepEqual(redesignCandidates({ ...sources, ledger: (steps: readonly string[], since: string) =>
+      ordinary.filter(r => steps.includes(String(r.step)) && String(r.ts) >= since) }), []);
+  });
+
+  test("W1-T15384 criterion 3: a baseline finding received after round 1 still reads as repeating", async (t) => {
+    // A review publishes its verdict before it appends its findings, so head-0's baseline finding can reach the ledger
+    // after round 1 re-raised it. Earlier means an earlier ROUND, never an earlier receipt.
+    const delayed = (): Row[] => [
+      { task_id: TASK, step: "fix.dispatch", round_id: "round-0", head_sha: "head-0", unmet_claims: [CLAIM] },
+      { task_id: TASK, step: "fix.done", round_id: "round-0", head_sha: "head-0", pushed_head_sha: "head-1",
+        fix_outcome: "FIXED", subtype: "success" },
+      finding("head-1", "race-0"),
+      finding("head-0", "race-0"),
+      { task_id: TASK, step: "fix.dispatch", round_id: "round-1", head_sha: "head-1", unmet_claims: [CLAIM] },
+      { task_id: TASK, step: "fix.done", round_id: "round-1", head_sha: "head-1", pushed_head_sha: "head-2",
+        fix_outcome: "FIXED", subtype: "success" },
+      finding("head-2", "race-0"),
+    ];
+    const facts = (ledger: Row[]) => ({ ...inputFacts(ledger), headSha: "head-2", strikesSpent: 2 });
+    const live = buildFixProgressInput(facts(delayed()));
+    assert.equal(live.signals.newFindingRounds, undefined, "both rounds re-raised the baseline key");
+    assert.equal(live.signals.repeatedFindingRounds, 2);
+    // The archive union orders by receipt time too; it must count the same.
+    const ledgerPath = join(gitRepo({ scope: t, kind: "redesign-delayed-baseline" }).dir, "ledger.ndjson");
+    writeFileSync(ledgerPath, delayed().map((row, index) =>
+      JSON.stringify({ ...row, ts: new Date(NOW - 1000 + index).toISOString(), run_id: "delayed-fixture" })).join("\n") + "\n");
+    const union = await buildFixProgressInputWithHostedProofs(facts(delayed()), undefined, () => readSweepRepairHistory(ledgerPath));
+    assert.equal(union.signals.newFindingRounds, undefined);
+    assert.equal(union.signals.repeatedFindingRounds, 2);
+    // The in-order control and the delayed receipt dispatch the same one fix round on a change-approach.
+    for (const rows of [history(() => ["race-0"]).slice(0, 7), delayed()]) {
+      const f = sweepFixture(rows, changeApproach);
+      await runSweep([{ ...pr(2), headSha: "head-2" }], f.deps, DEFAULT_SWEEP_POLICY);
+      assert.equal(f.judged.at(-1)?.signals.newFindingRounds, undefined);
+      assert.equal(f.judged.at(-1)?.signals.repeatedFindingRounds, 2);
+      assert.equal(f.dispatched.length, 1, "a change-approach on repeating findings dispatches one fix round");
+    }
   });
 
   test("W1-T15384 criterion 3: repeating findings or a continue verdict still dispatch a fix round", async (t) => {

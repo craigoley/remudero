@@ -438,6 +438,36 @@ export function scopeEscalationStandDown(ledger: readonly Record<string, unknown
     `no automatic judge or fix round spent${grantHint(carried.paths as unknown[])}` };
 }
 
+/**
+ * W1-T15384: how many landed rounds pushed a head whose review raised a lineage key no EARLIER ROUND's head raised, and
+ * how many re-raised only keys already seen. Earlier is the rounds' own order, never the order `review.finding` rows
+ * reached the ledger: a review publishes its verdict before it appends its findings, so a baseline head's findings can
+ * land after a later round's. Each round contributes its dispatched head, then the head it pushed; a key is new at a
+ * round's pushed head only when no head before it in that chain raised it. A reviewed head that no round dispatched or
+ * pushed (a hand push between rounds) has no place in the chain, so it is read as earlier than every round: its keys can
+ * only make a round repeat, never make one new. The live snapshot and the archive union both count through here. PURE.
+ */
+export function findingRoundCounts(rounds: readonly Pick<FixProgressRound, "dispatchedHead" | "pushedHead" | "subtype">[],
+  findingKeys: ReadonlyMap<string, ReadonlySet<string>>): { newFindingRounds: number; repeatedFindingRounds: number } {
+  const chained = new Set<string>();
+  for (const round of rounds) for (const head of [round.dispatchedHead, round.pushedHead]) if (head !== undefined) chained.add(head);
+  const seen = new Set<string>();
+  const see = (head: string | undefined) => { for (const key of head === undefined ? [] : findingKeys.get(head) ?? []) seen.add(key); };
+  for (const head of findingKeys.keys()) if (!chained.has(head)) see(head);
+  let newFindingRounds = 0, repeatedFindingRounds = 0;
+  for (const round of rounds) {
+    see(round.dispatchedHead);
+    const head = round.pushedHead;
+    const keys = head === undefined ? undefined : findingKeys.get(head);
+    if (keys !== undefined && head !== round.dispatchedHead && round.subtype !== "push_failed") {
+      if ([...keys].some(key => !seen.has(key))) newFindingRounds += 1;
+      else repeatedFindingRounds += 1;
+    }
+    see(head);
+  }
+  return { newFindingRounds, repeatedFindingRounds };
+}
+
 export function buildFixProgressInput(facts: {
   taskId?: string; prNumber?: number; headSha: string; strikesSpent?: number; currentRed: string[];
   ledger: readonly Record<string, unknown>[]; omitFindingSignals?: true; operatorAnswer?: string; formerCeiling?: number; parkedReason?: string;
@@ -458,7 +488,8 @@ export function buildFixProgressInput(facts: {
     if (row.step === PR_TERMINAL_STEP && typeof row.state === "string") terminal.set(Number(row.pr_number), row.state);
   }
   let capacity: Record<string, unknown> | undefined;
-  // W1-T15384: each reviewed head's finding lineage keys, and the order heads were first reviewed in.
+  // W1-T15384: each reviewed head's finding lineage keys. Their receipt order is NOT the rounds' order (a review publishes
+  // its verdict before it appends its findings), so findingRoundCounts orders heads by the rounds themselves.
   const findingKeys = new Map<string, Set<string>>();
   for (const [index, row] of facts.ledger.entries()) {
     if (row.step === "review.capacity") capacity = row;
@@ -558,22 +589,7 @@ export function buildFixProgressInput(facts: {
     signals.reviewerOnlyFailurePersists += 1;
     persistentReviewerFailures.push(...repeated);
   }
-  // W1-T15384: a round's review is the one at the head it pushed; its keys are compared with every head reviewed before.
-  const seenFindingKeys = new Set<string>();
-  const newFindingHeads = new Set<string>();
-  for (const [head, keys] of findingKeys) {
-    for (const key of keys) {
-      if (!seenFindingKeys.has(key)) newFindingHeads.add(head);
-      seenFindingKeys.add(key);
-    }
-  }
-  let newFindingRounds = 0, repeatedFindingRounds = 0;
-  for (const round of rounds) {
-    const head = round.pushedHead;
-    if (head === undefined || head === round.dispatchedHead || !findingKeys.has(head) || notLanded(round)) continue;
-    if (newFindingHeads.has(head)) newFindingRounds += 1;
-    else repeatedFindingRounds += 1;
-  }
+  const { newFindingRounds, repeatedFindingRounds } = findingRoundCounts(rounds, findingKeys);
   if (newFindingRounds > 0) signals.newFindingRounds = newFindingRounds;
   if (repeatedFindingRounds > 0) signals.repeatedFindingRounds = repeatedFindingRounds;
   // Rounds carry their class at check granularity, so they are compared with the current red at that granularity.
