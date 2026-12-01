@@ -808,6 +808,9 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "daemon.memory_exit",
   "daemon.memory_drain.completed",
   "daemon.signal_exit",
+  // W1-T15427: stoppedCycleRow reads how a signal stop's drain went from these.
+  "daemon.signal_drain.started",
+  "daemon.signal_drain.completed",
   "daemon.headroom_reserve.escalated",
   // W1-T12440: `buildHeadroomRecoveryCandidates` (lib/headroom-recovery.ts) skips escalations this
   // row already retired; dropping it re-lists issues every sweep to re-learn a closed retirement.
@@ -1379,6 +1382,16 @@ export function appendDailyCostCeilingOverrideAudit(ledgerPath: string, audit: D
  * bursts of 12 rotations/second (docs/forensics/ledger.md#max_retained_lines_per_step).
  * Consumers read recent history. */
 export const MAX_RETAINED_LINES_PER_STEP = 200;
+
+/** W1-T15427 (#21395 review): a stopped cycle row (`kind` other than `freshness`; stoppedCycleRow, restart-cycle.ts)
+ *  prices no restart, so it takes its own MAX_RETAINED_LINES_PER_STEP quota within `daemon.restart_cycle` and never
+ *  evicts a freshness sample the restart bounds read. A row with no `kind` predates it and is a freshness cycle. */
+const STOPPED_CYCLE_QUOTA_KEY = "daemon.restart_cycle#stopped";
+function restartCycleQuotaKey(p: { step?: string; json?: Record<string, unknown> }): string {
+  const step = p.step ?? "";
+  return step === "daemon.restart_cycle" && p.json?.kind !== undefined && p.json.kind !== "freshness"
+    ? STOPPED_CYCLE_QUOTA_KEY : step;
+}
 
 export const REVIEW_POSTED_RETAINED_ROWS = 140; // W1-T5517 PRIMARY CONTROL: 200 x the 70% of rows newest for their task
 export const SWEEP_DISPOSED_RECENT_WINDOW_MS = 24 * 3_600_000; // W1-T5517: every sweep.disposed row inside it carries
@@ -2319,7 +2332,7 @@ function rotateLedgerLocked(
   // sweep.disposed and the health, deploy and render steps carry their own bound. ──────────────
   const byStep = new Map<string, ParsedLedgerLine[]>();
   for (const p of candidates) {
-    const key = p.step ?? "";
+    const key = restartCycleQuotaKey(p);
     const group = byStep.get(key) ?? [];
     group.push(p);
     byStep.set(key, group);
@@ -2337,7 +2350,8 @@ function rotateLedgerLocked(
   // W1-T14203: each PR with a kept sweep.disposed row keeps its first review_eligible row (re-entry key).
   const disposedPrs = new Set((byStep.get("sweep.disposed") ?? []).flatMap((p) =>
     (typeof p.json?.pr_number === "number" ? [String(p.json.pr_number)] : [])));
-  for (const [step, group] of byStep.entries()) {
+  for (const [key, group] of byStep.entries()) {
+    const step = key === STOPPED_CYCLE_QUOTA_KEY ? "daemon.restart_cycle" : key;
     if (
       step === "sweep.disposed" ||
       step === OPS_CATALOG_HOLD_STEP ||
