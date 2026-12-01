@@ -403,7 +403,8 @@ import type { SelectorShadowMainFailures } from "./lib/selector-shadow-gardener.
 import { issueRevalidationJudgeText, issueTaskId, loadIssueRevalidationPolicy, productionIssueRevalidationPorts, type IssueRevalidationPorts, type RevalidationVerdict } from "./lib/issue-revalidation-garden.js";
 import { reconcileManagedImprovementEffects } from "./lib/opportunity-outcomes.js";
 import { classifyGardenerStep, productionGardenerOverseerPorts, runGardenerOverseer } from "./lib/gardener-overseer.js";
-import { assertOpsCheckoutAtPin, opsPlanLandingPreflight, planGardenSpec, productionPlanGardenOps } from "./lib/plan-gardener.js";
+import { assertOpsCheckoutAtPin, landOpsPlanTaskFiles, opsPlanLandingPreflight, planGardenSpec, productionPlanGardenOps, type ProductionPlanGardenOpsOptions } from "./lib/plan-gardener.js";
+import { readOpsCheckoutAtMain, readOpsCheckoutAtMainSync } from "./lib/ops-checkout-at-main.js";
 import { backlogGardenSpec } from "./lib/backlog-gardener.js";
 import { queueJudgeGardenSpec, queueJudgeRouteWindow, type QueueJudgeSources } from "./lib/queue-judge-gardener.js";
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
@@ -1313,6 +1314,7 @@ import {
   validateProofAmendmentProposal,
   requestProofAmendment,
   requestScopeAmendment,
+  requestScopeAmendmentAtMain,
   isUngrantableInstrumentPath,
   readBuildScopeRecovery,
   saveBuildScopeRecovery,
@@ -1321,6 +1323,7 @@ import {
   restoreScopeAmendmentWork,
   type ScopeAmendmentOutcome,
   type ScopeAmendmentRequest,
+  type OpsScopeAmendmentIo,
   type ProofAmendmentOutcome,
   type ProofAmendmentRecord,
   type ProofAmendmentWritePorts,
@@ -9156,34 +9159,67 @@ export function buildProofAmendmentGitOps(git: (worktreePath: string, args: stri
   };
 }
 
-function requestFixScopeAmendment(
+async function readPublicScopeShard(repoDir: string, taskId: string, worktreeAddInjected: boolean) {
+  const git = (args: string[]) => hostWorktreeGitAsync(repoDir, args, { maxBuffer: 1 << 26 });
+  const overridePath = ".remudero/layout.json";
+  const query = { paths: [overridePath] };
+  // A local worktree fixture can supply the tracking ref without a remote for the real fetch.
+  const localOnly = worktreeAddInjected && !(await git(["remote"])).trim().split("\n").includes("origin");
+  const { sha, files } = localOnly ? readOpsCheckoutAtMainSync(repoDir, query) : await readOpsCheckoutAtMain(repoDir, query, git);
+  const layout = resolveRepoLayout(repoDir, () => files.get(overridePath)?.text);
+  const shardDir = relative(repoDir, join(layout.planDir, "tasks.d")).split(sep).join("/");
+  const monolith = relative(repoDir, layout.planMonolith).split(sep).join("/");
+  const listed = (await git(["ls-tree", "-z", "--name-only", sha, "--", `${shardDir}/`, monolith])).split("\0");
+  const shard = listed.find((path) => dirname(path) === shardDir && isTaskShardName(basename(path), taskId) && /\.ya?ml$/.test(path));
+  if (shard) return { path: shard, text: await git(["show", `${sha}:${shard}`]) };
+  if (listed.includes(monolith)) {
+    const text = await git(["show", `${sha}:${monolith}`]);
+    if (text.includes(`id: ${taskId}\n`)) return { path: monolith, text };
+  }
+  return undefined;
+}
+
+async function requestFixScopeAmendment(
   request: ScopeAmendmentRequest,
   ...[params, io]: Parameters<typeof buildProofAmendmentWritePorts>
-): ScopeAmendmentOutcome {
+): Promise<ScopeAmendmentOutcome> {
   const ports = buildProofAmendmentWritePorts(params, io);
   if (io?.findShardFn || /^PR-\d+$/.test(request.taskId)) return requestScopeAmendment(request, ports);
 
   const checkout = `${ports.worktreePathFor(request.taskId, request.prNumber)}-${randomUUID()}`;
   try {
-    return requestScopeAmendment(request, {
-      ...ports,
-      // The writer probes after validating the ask and checking its ledger identity.
-      // Cut the tree here so the shard read sees the main revision worktreeAdd just fetched.
-      probeExisting: (branch) => {
-        const existing = ports.probeExisting(branch);
-        if (existing) return existing;
-        ports.worktreeAdd(ports.repoDir, checkout, branch);
-        return undefined;
-      },
-      findShard: (_dir, id) => ports.findShard(checkout, id),
-      worktreePathFor: () => checkout,
-      worktreeAdd: () => {},
-      worktreeRemove: () => {},
-    });
+    // Read public main before allocating a worktree. The writer still checks its fresh checkout against these bytes.
+    return await requestScopeAmendmentAtMain(request, { ...ports, worktreePathFor: () => checkout, worktreeRemove: () => {} },
+      () => readPublicScopeShard(ports.repoDir, request.taskId, io?.worktreeAddFn !== undefined));
   } finally {
     // A shard can be refused before the writer reaches its own cleanup block.
     if (existsSync(checkout)) ports.worktreeRemove(ports.repoDir, checkout);
   }
+}
+
+function buildOpsScopeAmendmentIo(
+  config: Config, publicRepo: { owner: string; repo: string }, log: (step: string, extra?: Record<string, unknown>) => void,
+  io: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight"> = {},
+): OpsScopeAmendmentIo {
+  return {
+    destination: () => {
+      const at = planDestinationRepository(join(config.root, "state"));
+      if (at.outcome === "named" && at.owner.toLowerCase() === publicRepo.owner.toLowerCase() &&
+          at.repo.toLowerCase() === publicRepo.repo.toLowerCase()) {
+        return { outcome: "unreadable", reason: "the plan destination names the implementation repository" };
+      }
+      return at;
+    },
+    readRecord: async (at, sourcePath) => {
+      if (!sourcePath || !/^(?:tasks\.yaml|tasks\.d\/[^/]+\.ya?ml)$/.test(sourcePath)) return undefined;
+      const path = `plan/${sourcePath}`;
+      const { sha, files } = await readOpsCheckoutAtMain(at.checkoutDir, { paths: [path] },
+        (args) => hostWorktreeGitAsync(at.checkoutDir, args, { maxBuffer: 1 << 26 }));
+      const file = files.get(path);
+      return file && { path, text: file.text, pin: sha };
+    },
+    land: (at, input, pin) => landOpsPlanTaskFiles({ repoRoot, stateRoot: config.root, log, ...io }, at, [input], pin),
+  };
 }
 
 /**
@@ -47185,6 +47221,7 @@ export function fixCommandHost(): FixCommandHost {
     get buildImportClosureRead() { return buildImportClosureRead; },
     get buildProofAmendmentGitOps() { return buildProofAmendmentGitOps; },
     get buildProofAmendmentWritePorts() { return buildProofAmendmentWritePorts; },
+    get buildOpsScopeAmendmentIo() { return buildOpsScopeAmendmentIo; },
     get requestFixScopeAmendment() { return requestFixScopeAmendment; },
     get buildSweepEffects() { return buildSweepEffects; },
     get checkFixCensusSnapshotAsync() { return checkFixCensusSnapshotAsync; },
