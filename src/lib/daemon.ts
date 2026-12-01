@@ -913,6 +913,8 @@ export function staleBodyFindingsForTick(
 export function withheldReviewsSince(
   readLedgerLines: () => readonly string[],
   sinceMs: number,
+  /** W1-T15462: handed the lines this one read, so a second reader of the same decision scans nothing again. */
+  onRead?: (lines: readonly string[]) => void,
 ): { kind: "counted"; withheld: number; unreadable: number; unparseable: number } | { kind: "unreadable"; error: string } {
   let rawLedgerLines: readonly string[];
   try {
@@ -920,6 +922,7 @@ export function withheldReviewsSince(
   } catch (error) {
     return { kind: "unreadable", error: String((error as Error)?.message ?? error) };
   }
+  onRead?.(rawLedgerLines);
   let withheld = 0;
   let unreadable = 0;
   let unparseable = 0;
@@ -6555,7 +6558,10 @@ export async function runDaemon(
     };
     // W1-T5476: a review withheld for stale reviewer code is the lag itself stalling the review lane. An
     // unreadable ledger is named on the row and leaves the count absent: unknown, never a zero.
-    const withheld = deps.readLedgerLines ? withheldReviewsSince(deps.readLedgerLines, staleAtMs) : undefined;
+    let ledgerLines: readonly string[] | undefined;
+    const withheld = deps.readLedgerLines ? withheldReviewsSince(deps.readLedgerLines, staleAtMs, (lines) => { ledgerLines = lines; }) : undefined;
+    // W1-T15462: the same read, for the blocked-on-loaded-code rows; unread is the withheld count's own error.
+    const ledgerRead = ledgerLines !== undefined ? { lines: ledgerLines } : withheld?.kind === "unreadable" ? { error: withheld.error } : undefined;
     const withheldReviews = withheld?.kind === "counted" ? withheld.withheld : undefined;
     const withheldEvidence =
       withheld === undefined
@@ -6579,7 +6585,7 @@ export async function runDaemon(
       threshold: bounds.threshold, ageHorizonMs: bounds.stalenessHorizonMs,
       loopOnlyHorizonMs: bounds.loopOnlyHorizonMs ?? bounds.stalenessHorizonMs, classSinceMs, stallShare });
     freshnessPressure = decision.state;
-    return { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds };
+    return { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds, ledgerRead };
   };
 
   const measureLoopStalls = (nowMs: number) => {
@@ -6598,23 +6604,20 @@ export async function runDaemon(
   // W1-T15462: each recurrence, while stale, of an incident a pending fix declares it ends; written once per lifetime.
   const blockedRecurrencesWritten = new Set<string>();
   const blockedReadErrorsWritten = new Set<string>();
-  const noteBlockedOnLoadedCode = (freshness: Extract<DaemonFreshness, { stale: true }>): void => {
-    if (!deps.taskEndsIncidents || !deps.readLedgerLines) return;
+  const noteBlockedOnLoadedCode = (freshness: Extract<DaemonFreshness, { stale: true }>,
+    read: { lines: readonly string[] } | { error: string } | undefined): void => {
+    if (!deps.taskEndsIncidents || read === undefined) return;
     const fixes = pendingIncidentFixes(freshness.changes, deps.taskEndsIncidents);
     if (fixes.length === 0) return;
-    let lines: readonly string[];
-    try {
-      lines = deps.readLedgerLines();
-    } catch (error) {
+    if ("error" in read) {
       // Unread is not "no recurrence": name it, once per distinct error, rather than write nothing.
-      const message = String((error as Error)?.message ?? error);
-      if (!blockedReadErrorsWritten.has(message)) {
-        blockedReadErrorsWritten.add(message);
-        log("daemon.blocked_on_loaded_code_unreadable", { error: message, fix_task_ids: [...new Set(fixes.map((fix) => fix.taskId))] });
+      if (!blockedReadErrorsWritten.has(read.error)) {
+        blockedReadErrorsWritten.add(read.error);
+        log("daemon.blocked_on_loaded_code_unreadable", { error: read.error, fix_task_ids: [...new Set(fixes.map((fix) => fix.taskId))] });
       }
       return;
     }
-    for (const row of blockedOnLoadedCodeRows(lines, fixes, (sha) => changeFirstReadMs.get(sha))) {
+    for (const row of blockedOnLoadedCodeRows(read.lines, fixes, (sha) => changeFirstReadMs.get(sha))) {
       const key = `${row.fingerprint}\u0000${row.until_ms}`;
       if (blockedRecurrencesWritten.has(key)) continue;
       blockedRecurrencesWritten.add(key);
@@ -6624,10 +6627,10 @@ export async function runDaemon(
   const decideFreshness = (freshness: Extract<DaemonFreshness, { stale: true }>, lanes: readonly (string | undefined)[] = []): "restart" | "defer" => {
     const nowMs = daemonClock.now();
     observeFreshnessAdvance(freshness.newSha, nowMs, freshness.staleSinceMs, freshness.changes);
-    noteBlockedOnLoadedCode(freshness);
     const staleAtMs = staleSinceMs!;
     const stall = measureLoopStalls(nowMs);
-    const { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds } = scoreFreshness(freshness.changes, nowMs, lanes, stall.share);
+    const { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds, ledgerRead } = scoreFreshness(freshness.changes, nowMs, lanes, stall.share);
+    noteBlockedOnLoadedCode(freshness, ledgerRead);
     freshnessOutlook = { weight: decision.weight, staleSinceMs: staleAtMs };
     const expedite = deps.taskExpedite ? pendingExpedite(freshness.changes, deps.taskExpedite) : undefined;
     const coalesced = coalesceFreshnessRestart({
