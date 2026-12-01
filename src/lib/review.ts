@@ -42,7 +42,7 @@ import { readLedgerUnionRawLinesAsync, readLedgerUnionRecords, readLedgerUnionRe
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { GIT_FETCH_KILL_GRACE_MS } from "./git-fetch-retry.js";
 import { isFullReviewerCodeSha, probeReviewerCodeFreshnessAsync } from "./self-sync.js";
-import { formatTail } from "./proofExecutor.js";
+import { formatTail, redactProofOutput } from "./proofExecutor.js";
 import { playwrightCacheRoot } from "./worker-home.js";
 import { makeTempDir } from "./tmp.js";
 import { createProofCache, ProofCacheUnavailableError, type ProofCache, type ProofCacheRelease } from "./proof-cache.js";
@@ -606,6 +606,39 @@ export function sampleHostLoad(read: (path: string) => string = (path) => readFi
     unreadable.push(`${path}: malformed`);
   }
   return unreadable.length > 0 ? { ...sample, unreadable } : sample;
+}
+
+/** W1-T15626: the elapsed ms and the applied limit of the run that threw, set by {@link timedProofChild}. */
+interface ProofRunEndCarrier { proofRunEnd?: { elapsedMs: number; limitMs: number } }
+
+/** Bytes of a run's stderr an interrupted proof's reason keeps (W1-T15626). */
+export const PROOF_RUN_END_STDERR_BYTES = 500;
+
+/** W1-T15626: the cause text of a test proof that a timeout, a signal or a spawn error ended — its first message line,
+ *  how it ended (ETIMEDOUT, the signal, the error code), its elapsed ms against the limit, and the redacted last
+ *  {@link PROOF_RUN_END_STDERR_BYTES} bytes of its stderr. Reason text only: the outcome is classified elsewhere. */
+export function proofRunEndCause(e: unknown, proof: Pick<WhitelistedProof, "executionDurationMs">, fixedLimitMs: number): string {
+  if (e === null || typeof e !== "object") return "exec error";
+  const err = e as { message?: unknown; code?: unknown; signal?: unknown; killed?: unknown; stderr?: unknown } & ProofRunEndCarrier;
+  const first = typeof err.message === "string" ? err.message.split("\n")[0].slice(0, 120) : "exec error";
+  const elapsedMs = err.proofRunEnd?.elapsedMs ?? proof.executionDurationMs;
+  const limitMs = err.proofRunEnd?.limitMs ?? fixedLimitMs;
+  const signal = typeof err.signal === "string" && err.signal !== "" ? err.signal : undefined;
+  // An async execFile timeout carries no code, only `killed` and its kill signal; a run killed at its limit timed out.
+  const timedOut = err.code === "ETIMEDOUT" || (err.killed === true && elapsedMs !== undefined && elapsedMs >= limitMs);
+  const ended = [
+    timedOut ? "ETIMEDOUT (its time limit)" : undefined,
+    typeof err.code === "string" && err.code !== "ETIMEDOUT" ? `error code ${err.code}` : undefined,
+    signal === undefined ? undefined : `signal ${signal}`,
+  ].filter((part): part is string => part !== undefined);
+  const raw = typeof err.stderr === "string" ? err.stderr : Buffer.isBuffer(err.stderr) ? err.stderr.toString("utf8") : "";
+  const bytes = Buffer.from(redactProofOutput(raw).trimEnd(), "utf8");
+  const tail = bytes.length > PROOF_RUN_END_STDERR_BYTES
+    ? `…${bytes.subarray(bytes.length - PROOF_RUN_END_STDERR_BYTES).toString("utf8")}`
+    : bytes.toString("utf8");
+  return `${first}; ended by ${ended.join(", ") || "an unmarked error"}; ` +
+    `${elapsedMs === undefined ? "elapsed ms unrecorded" : `ran ${elapsedMs} ms`} of the ${limitMs} ms limit; ` +
+    `stderr tail: ${tail === "" ? "(empty)" : tail}`;
 }
 
 /** Interrupted-run markers: timeout (ETIMEDOUT, checked first by {@link execWhitelistedProof}), kill signal,
@@ -4349,6 +4382,12 @@ function timedProofChild(proof: WhitelistedProof, fixedMs: number): TimedProofCh
     try {
       if (limit <= 0) throw Object.assign(new Error("review proof time budget exhausted"), { code: "ETIMEDOUT" });
       return await spawn(limit);
+    } catch (e) {
+      // W1-T15626: the run's own end facts ride the error, so a replayed throw still names them.
+      if (e !== null && typeof e === "object") {
+        (e as ProofRunEndCarrier).proofRunEnd = { elapsedMs: Math.round(performance.now() - startedMs), limitMs: limit };
+      }
+      throw e;
     } finally {
       if (limit > 0) proof.executionDurationMs = Math.round(performance.now() - startedMs);
       proof.executionLoad = { start, end: timing.sample() };
@@ -5377,7 +5416,7 @@ export function judgeCriterion(
             // A timeout, a signal or a sandbox exec_error ended the run: it reached no verdict about the criterion.
             const ranAt = whitelisted.executionLoad?.start.load1;
             const priorStart = execCtx.priorInconclusiveStartLoad1;
-            const cause = e instanceof Error ? e.message.split("\n")[0].slice(0, 120) : "exec error";
+            const cause = proofRunEndCause(e, whitelisted, defaultProofTimeoutMs());
             if (priorStart !== undefined && typeof ranAt === "number" && ranAt <= priorStart) {
               // W1-T13945 rung 3: a second attempt that started at or below the prior attempt's load and still could not
               // complete is not load-attributed again — the proof itself is slow or broken, so the review fails.
