@@ -102,6 +102,9 @@ export interface RedesignCandidate {
   /** W1-T15384: a held PR with no task trailer, keyed `PR-<n>`: no shard, so the Architect's answer is a recorded
    *  verdict (its threat model in the reason), never a landing. Present only when true. */
   trailerless?: true;
+  /** W1-T15489: the held PR and head a trailerless candidate was asked about, recorded on its verdict row so the sweep
+   *  reads the Architect's answer against that exact head. Present only with `trailerless`. */
+  held?: { prNumber: number; prUrl?: string; headSha: string };
 }
 
 export interface RedesignInventory {
@@ -253,6 +256,12 @@ export function redesignOpsHeld(rows: readonly Row[], now: number): string[] {
  *  NEW_FINDINGS_REDESIGN_REASON, which this module does not import: that module reaches sweep.ts's dependents). */
 const NEW_FINDINGS_MARKER = "(new findings each round)";
 
+/** W1-T15489: where the sweep's hold row appends what the Architect answered for a trailerless PR (sweep.ts
+ *  REDESIGN_ANSWER_MARKER, which this module does not import). The hold is the evidence; the answer is not new evidence,
+ *  so it is cut before the evidence line is signed and the Architect is not asked again about its own answer. */
+const REDESIGN_ANSWER_MARKER = " — redesign answer (W1-T15489): ";
+const holdEvidence = (reason: string) => reason.split(REDESIGN_ANSWER_MARKER)[0]!;
+
 /** W1-T15384: the identity a PR with no Remudero-Task trailer is held under. The sweep writes such a PR's hold under
  *  task "SWEEP", which names no record, so the gardener keys it by the PR itself, as the review and fix lanes do. */
 const PR_KEY = /^PR-\d+$/;
@@ -273,7 +282,7 @@ export function redesignCandidates(sources: RedesignSources): RedesignCandidate[
   const plan = sources.plan();
   const open = new Map(plan.open.map((t) => [t.id, t]));
   const evidence = new Map<string, string[]>();
-  const trailerless = new Map<string, string | undefined>();
+  const trailerless = new Map<string, NonNullable<RedesignCandidate["held"]>>();
   const add = (id: string, line: string) => {
     if (!(open.has(id) && plan.shards.has(id) || trailerless.has(id))) return;
     const list = evidence.get(id) ?? [];
@@ -313,9 +322,10 @@ export function redesignCandidates(sources: RedesignSources): RedesignCandidate[
     if (now - heldSince < REDESIGN_AFTER_MS) continue;
     waiting.delete(`${holdId}#${row.pr_number}`);
     if (PR_KEY.test(holdId) && !open.has(holdId) && row.reason.includes(NEW_FINDINGS_MARKER)) {
-      trailerless.set(holdId, typeof row.pr_url === "string" ? row.pr_url : undefined);
+      trailerless.set(holdId, { prNumber: row.pr_number as number, headSha: String(row.head_sha),
+        ...(typeof row.pr_url === "string" ? { prUrl: row.pr_url } : {}) });
     }
-    add(holdId, `PR #${row.pr_number} at head ${String(row.head_sha).slice(0, 7)} is held: ${row.reason.slice(0, 1500)}`);
+    add(holdId, `PR #${row.pr_number} at head ${String(row.head_sha).slice(0, 7)} is held: ${holdEvidence(row.reason).slice(0, 1500)}`);
   }
   for (const [id] of open) {
     const rel = plan.shards.get(id);
@@ -341,14 +351,15 @@ export function redesignCandidates(sources: RedesignSources): RedesignCandidate[
   for (const [id, unordered] of evidence) {
     const pr = trailerless.has(id);
     const shard = pr ? "" : plan.shards.get(id)!;
-    const text = pr ? trailerlessText(id, trailerless.get(id)) : sources.readShard(shard, id);
+    const held = trailerless.get(id);
+    const text = pr ? trailerlessText(id, held?.prUrl) : sources.readShard(shard, id);
     const lines = [...unordered].sort();
     const signature = signatureOf(id, lines);
     const keys = lines.map((line) => signatureOf(id, [line]));
     const marked = text.split("\n").some((line) => REDESIGN_MARKER_RE.exec(line)?.[1] === signature);
     const known = (key: string) => judged.has(key) || settled.has(key);
     if (!marked && !known(signature) && !keys.every(known)) {
-      out.push({ id, shard, text, evidence: lines, signature, keys, ...(pr ? { trailerless: true as const } : {}) });
+      out.push({ id, shard, text, evidence: lines, signature, keys, ...(pr ? { trailerless: true as const, held: held! } : {}) });
     }
   }
   return out.sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
@@ -574,7 +585,13 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
     }
     outcomes.push(outcome);
     // A judged signature is never asked again: new evidence (a new hold, a new pointer) is a new signature.
-    if (outcome.outcome !== "amend" && outcome.outcome !== "retire") deps.log(REDESIGN_JUDGED_STEP, { ...outcome, signature: candidate.signature, evidence_keys: candidate.keys });
+    // W1-T15489: a trailerless PR's verdict names the PR and head it answers, so the sweep consumes a GRILL at that head
+    // only, and a superseded head's answer changes nothing.
+    const held = candidate.held === undefined ? {} : { pr_number: candidate.held.prNumber, head_sha: candidate.held.headSha,
+      ...(candidate.held.prUrl === undefined ? {} : { pr_url: candidate.held.prUrl }) };
+    if (outcome.outcome !== "amend" && outcome.outcome !== "retire") {
+      deps.log(REDESIGN_JUDGED_STEP, { ...outcome, ...held, signature: candidate.signature, evidence_keys: candidate.keys });
+    }
   }
   return { candidates: candidates.length, actions, outcomes };
 }

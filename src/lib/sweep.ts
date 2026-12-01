@@ -21590,6 +21590,25 @@ export async function readOpenEscalationHistory(ledgerPath: string, taskId: stri
 /** Operator ruling 2026-10-30: how long a PR may wait on an unanswered fix-lane escalation before the ladder acts. */
 export const HELD_ESCALATION_SLO_MS = 6 * 60 * 60_000;
 
+/** W1-T15489: where a trailerless PR's redesign hold row names the Architect's answer. The hold before it is the
+ *  gardener's evidence (redesign-gardener.ts cuts the row's reason here), so the answer never re-asks the Architect. */
+export const REDESIGN_ANSWER_MARKER = " — redesign answer (W1-T15489): ";
+export const REDESIGN_GRILL_ESCALATION_FIELD = "redesign_grill_escalation";
+const redesignHoldBase = (hold: string) => hold.split(REDESIGN_ANSWER_MARKER)[0]!;
+
+/** W1-T15489: the redesign Architect's verdict for a trailerless PR at its current head (the gardener's
+ *  `redesign.judged` row, keyed `PR-<n>` and carrying the PR and head it was asked about). A GRILL outranks any other
+ *  verdict at the head; otherwise the newest verdict is named. A verdict for a head the PR has moved off is not read. */
+export function redesignAnswerAtHead(rows: readonly Record<string, unknown>[], pr: Pick<OpenPrView, "prNumber" | "headSha">):
+  { outcome: string; reason: string; signature?: string; at?: string } | undefined {
+  const answers = rows.filter(row => row.step === "redesign.judged" && row.task_id === `PR-${pr.prNumber}` &&
+    row.pr_number === pr.prNumber && row.head_sha === pr.headSha && typeof row.outcome === "string");
+  const row = answers.findLast(answer => answer.outcome === "grill") ?? answers.at(-1);
+  if (row === undefined) return undefined;
+  return { outcome: String(row.outcome), reason: typeof row.reason === "string" ? row.reason : "no reason recorded",
+    ...(typeof row.signature === "string" ? { signature: row.signature } : {}), ...(typeof row.ts === "string" ? { at: row.ts } : {}) };
+}
+
 /** W1-T9999 — the ledger row a pass writes when it settles an orphaned fix seed. */
 export const FIX_SEED_ORPHANED_STEP = "sweep.fix.seed_orphaned";
 
@@ -28024,12 +28043,68 @@ async function runSweepPinned(
       deriveDisposition(dispositionView, policy, actNowMs, dispositionFacts);
     ruleBlockerByIndex.set(prIndex, derived.blocker);
     let { disposition, reason } = derived;
-    const redesignHold = judgedRedesign.get(lightPassHeadKey(pr));
+    const judgedHold = judgedRedesign.get(lightPassHeadKey(pr));
+    const redesignHold = judgedHold === undefined ? undefined : redesignHoldBase(judgedHold);
     const recordRedesignHold = async (hold: string) => {
       ruleBlockerByIndex.set(prIndex, "escalated");
       byDisposition["refused-escalate"]++;
-      await finalizeDisposition(prIndex, pr, "refused-escalate", hold, undefined, false, false, undefined,
-        hold, undefined, undefined, false);
+      // W1-T15489, invariant:no-silent-hold: a trailerless PR's hold names the Architect's answer at this head, and a
+      // GRILL moves it onto the held-escalation ladder: one needs-human escalation per head, then the SLO ladder. A
+      // task-backed hold has a record to amend and keeps its routing.
+      const answer = pr.taskId === undefined ? redesignAnswerAtHead(ledgerLines, pr) : undefined;
+      if (answer === undefined) {
+        await finalizeDisposition(prIndex, pr, "refused-escalate", hold, undefined, false, false, undefined,
+          hold, undefined, undefined, false);
+        return;
+      }
+      const short = pr.headSha.slice(0, 7);
+      const answerFields = { redesign_answer_outcome: answer.outcome, redesign_answer_reason: answer.reason,
+        ...(answer.signature === undefined ? {} : { redesign_answer_signature: answer.signature }),
+        ...(answer.at === undefined ? {} : { redesign_answer_at: answer.at }) };
+      if (answer.outcome !== "grill") {
+        const kept = `${hold}${REDESIGN_ANSWER_MARKER}the redesign Architect's answer for PR #${pr.prNumber} at head ${short} ` +
+          `was ${answer.outcome === "unparseable" ? "unparseable" : `"${answer.outcome}"`} (${answer.reason}), not a GRILL, ` +
+          "so the hold stays and no escalation is opened";
+        await finalizeDisposition(prIndex, pr, "refused-escalate", kept, undefined, false, false, undefined,
+          kept, undefined, undefined, false, undefined, answerFields);
+        return;
+      }
+      const grilled = `${hold}${REDESIGN_ANSWER_MARKER}the redesign Architect answered GRILL for PR #${pr.prNumber} ` +
+        `(${pr.prUrl}) at head ${short}${answer.at === undefined ? "" : ` at ${answer.at}`}: it has no task record to amend, ` +
+        `so a person rebuilds or re-scopes it against this threat model: ${answer.reason}`;
+      const delivered = ledgerLines.find(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber &&
+        row.head_sha === pr.headSha && row[REDESIGN_GRILL_ESCALATION_FIELD] === "delivered");
+      if (delivered !== undefined) {
+        // Escalated once for this head: the ladder reads the escalation's own row for its age, never a second issue.
+        const since = typeof delivered.ts === "string" ? delivered.ts : answer.at;
+        const ageMs = since === undefined ? NaN : now - Date.parse(since);
+        const ladder = deps.strikeLadder !== undefined && !deps.dryRun && Number.isFinite(ageMs) && ageMs >= HELD_ESCALATION_SLO_MS
+          ? await applyStrikeLadder(pr, { blocker: "escalated", owner: "NONE", ageMs, noOp: true, strikeOwned: false, held: grilled })
+          : undefined;
+        const standDown = ladder !== undefined && ladderActedPrs.has(pr.prNumber) ? ladder
+          : `${grilled} — escalated once for this head (${short})${since === undefined ? "" : ` at ${since}`}; no second ` +
+            `needs-human issue${ladder === undefined ? "" : `; ladder: ${ladder}`}`;
+        await finalizeDisposition(prIndex, pr, "refused-escalate", grilled, undefined, false, true, undefined,
+          standDown, undefined, undefined, false, undefined,
+          { ...answerFields, [REDESIGN_GRILL_ESCALATION_FIELD]: "deduped", ...(ladder === undefined ? {} : { held_escalation_ladder: ladder }) });
+        return;
+      }
+      if (deps.dryRun || !(deps.actionable?.("refused-escalate") ?? true)) {
+        await finalizeDisposition(prIndex, pr, "refused-escalate", grilled, undefined, false, false, undefined,
+          `${grilled} — this pass may not escalate; a full pass opens the needs-human escalation`, undefined, undefined, false,
+          undefined, { ...answerFields, [REDESIGN_GRILL_ESCALATION_FIELD]: "awaiting-full-pass" });
+        return;
+      }
+      const question = renderClarificationQuestion(pr, grilled, pr.strikeHistory ?? []);
+      try {
+        await deps.escalate(pr, grilled, question);
+      } catch (error) {
+        await finalizeDisposition(prIndex, pr, "refused-escalate", grilled, question, false, false, String(error),
+          undefined, undefined, undefined, false, undefined, { ...answerFields, [REDESIGN_GRILL_ESCALATION_FIELD]: "failed" });
+        return;
+      }
+      await finalizeDisposition(prIndex, pr, "refused-escalate", grilled, question, true, false, undefined,
+        undefined, undefined, undefined, false, undefined, { ...answerFields, [REDESIGN_GRILL_ESCALATION_FIELD]: "delivered" });
     };
     if (redesignHold !== undefined && (disposition === "blocked-fixable" || disposition === "conflicted")) {
       await recordRedesignHold(redesignHold);
