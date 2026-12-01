@@ -28099,6 +28099,7 @@ async function runSweepPinned(
       try {
         await deps.escalate(pr, grilled, question);
       } catch (error) {
+        // Recorded, not erased: the failure is this row's action_error, and no delivered row exists, so the next pass retries.
         await finalizeDisposition(prIndex, pr, "refused-escalate", grilled, question, false, false, String(error),
           undefined, undefined, undefined, false, undefined, { ...answerFields, [REDESIGN_GRILL_ESCALATION_FIELD]: "failed" });
         return;
