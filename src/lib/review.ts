@@ -4,7 +4,7 @@ import { execFileRouted } from "./spawn-helper.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { classifyGhLimitFailure, defaultGhRetryAfterSeconds, ghExec, ghJson, ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { ensureHeldTokenFresh, HELD_TOKEN_READ_MARGIN_MS, refreshInstallationToken, type RefreshOptions } from "./github-app.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 import { promisedFollowUps, unreportedFollowUps, followUpPlanRecords, parseHarvestableFollowUps, type HarvestableFollowUp, type PromisedFollowUp, type FollowUpPlanRecord } from "./promised-follow-ups.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
@@ -14,7 +14,7 @@ import { classifyGrepZeroHit } from "./grep-zero-cause.js";
 export { resolveTestPath };
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
-import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statfsSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, copyFileSync, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statfsSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, isAbsolute, join, resolve, sep as pathSep } from "node:path";
@@ -25,7 +25,7 @@ import { classifyFailure } from "./classify.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { sameHost } from "./host-identity.js";
 import { childIdentity, realRunChildProbe, type RunChildIdentity, type RunChildProbe } from "./run-child-contract.js";
-import { isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic, type IsHolderStaleOpts } from "./fs-race-safe.js";
+import { isHolderStale, readFileIfExists, realWriteAtomicIo, reclaimStaleLock, writeAtomic, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { observeProofFileInside, type ProofFileObservation } from "./proof-file-read.js";
 import { appendLedger } from "./ledger.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
@@ -13356,46 +13356,81 @@ export interface ReviewHeadHoldRecord {
 export interface ReviewHeadHoldScope { ledgerPath: string; runId: string }
 
 const reviewHeadHoldKey = (prUrl: string, headSha: string): string => `${prUrl}\u0000${headSha}`;
-const reviewHeadHoldPath = (prUrl: string, headSha: string, scope: ReviewHeadHoldScope): string => {
+const sharedReviewHeadKey = (prUrl: string, headSha: string, scope: ReviewHeadHoldScope): string => {
   const key = createHash("sha256").update(JSON.stringify([prUrl, headSha, scope.runId])).digest("hex");
-  return join(reviewHeadHoldDir(scope.ledgerPath), `${key}.${process.pid}.json`);
+  return join(reviewHeadHoldDir(scope.ledgerPath), `${key}.${process.pid}`);
 };
 
 const localReviewHeadHolds = new Map<string, number>();
-const sharedReviewHeadHolds = new Map<string, number>();
+const sharedReviewHeadHolds = new Map<string, { count: number; remove: () => void }>();
+
+function publishReviewHeadHold(key: string, record: ReviewHeadHoldRecord): () => void {
+  // A cleanup retry belongs to this acquisition, even if the same run has since taken another hold.
+  const path = `${key}.${randomUUID()}.json`;
+  let fd: number | undefined;
+  const close = () => {
+    if (fd === undefined) return;
+    closeSync(fd);
+    fd = undefined;
+  };
+  try {
+    writeAtomic(path, JSON.stringify(record), { io: { ...realWriteAtomicIo, renameSync: (stage, destination) => {
+      fd = openSync(stage, "r+");
+      renameSync(stage, destination);
+    } } });
+  } catch (error) {
+    close();
+    throw error;
+  }
+  return () => {
+    try {
+      rmSync(path, { force: true });
+    } catch (error) {
+      // The open descriptor can invalidate the record even when permissions prevent unlinking it.
+      if (fd !== undefined) ftruncateSync(fd, 0);
+      close();
+      throw error;
+    }
+    close();
+  };
+}
 
 /** Record the hold before pending publication, and release it when the review exits. The command and
  * its inner review can hold the same run independently. A failure to create the file stops acquisition. */
 export function holdReviewHead(pr: { prUrl: string; headSha: string }, scope?: ReviewHeadHoldScope): () => void {
   const key = reviewHeadHoldKey(pr.prUrl, pr.headSha);
-  const path = scope === undefined ? undefined : reviewHeadHoldPath(pr.prUrl, pr.headSha, scope);
-  if (scope !== undefined && path !== undefined) {
-    const prior = sharedReviewHeadHolds.get(path) ?? 0;
-    if (prior === 0) {
+  const sharedKey = scope === undefined ? undefined : sharedReviewHeadKey(pr.prUrl, pr.headSha, scope);
+  if (scope !== undefined && sharedKey !== undefined) {
+    const prior = sharedReviewHeadHolds.get(sharedKey);
+    if (prior !== undefined) prior.count++;
+    else {
       const holder = childIdentity(process.pid);
       if (holder === undefined || holder.containerGeneration.initStart === "unknown") {
         throw new Error(`review head hold could not identify the holder for run ${scope.runId}`);
       }
       const record: ReviewHeadHoldRecord = { holder, pr_url: pr.prUrl, head_sha: pr.headSha, run_id: scope.runId };
-      writeAtomic(path, JSON.stringify(record));
+      sharedReviewHeadHolds.set(sharedKey, { count: 1, remove: publishReviewHeadHold(sharedKey, record) });
     }
-    sharedReviewHeadHolds.set(path, prior + 1);
   }
   localReviewHeadHolds.set(key, (localReviewHeadHolds.get(key) ?? 0) + 1);
   let released = false;
+  let cleanup: (() => void) | undefined;
   return () => {
-    if (released) return;
-    released = true;
-    const remaining = localReviewHeadHolds.get(key)! - 1;
-    if (remaining > 0) localReviewHeadHolds.set(key, remaining);
-    else localReviewHeadHolds.delete(key);
-    if (path === undefined) return;
-    const sharedRemaining = sharedReviewHeadHolds.get(path)! - 1;
-    if (sharedRemaining > 0) sharedReviewHeadHolds.set(path, sharedRemaining);
-    else {
-      sharedReviewHeadHolds.delete(path);
-      rmSync(path, { force: true });
+    if (!released) {
+      released = true;
+      const remaining = localReviewHeadHolds.get(key)! - 1;
+      if (remaining > 0) localReviewHeadHolds.set(key, remaining);
+      else localReviewHeadHolds.delete(key);
+      if (sharedKey !== undefined) {
+        const shared = sharedReviewHeadHolds.get(sharedKey)!;
+        if (--shared.count === 0) {
+          sharedReviewHeadHolds.delete(sharedKey);
+          cleanup = shared.remove;
+        }
+      }
     }
+    cleanup?.();
+    cleanup = undefined;
   };
 }
 
@@ -13411,7 +13446,7 @@ export interface LiveReviewHeadHoldersOpts {
 }
 
 /** A matching record is live while the same process generation and start identity are present.
- * A released hold has no file. A dead holder leaves a file that cannot match a live process. */
+ * A released hold leaves no record, even if unlinking the empty file must be retried. */
 export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts: LiveReviewHeadHoldersOpts = {}): ReviewHeadHoldRecord[] {
   const dir = reviewHeadHoldDir(ledgerPath);
   let names: string[];
@@ -13428,7 +13463,7 @@ export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts:
     if (!name.endsWith(".json")) continue;
     const path = join(dir, name);
     const serialized = (opts.readFile ?? readFileIfExists)(path);
-    if (serialized === undefined) continue;
+    if (serialized === undefined || serialized === "") continue;
     let record: Partial<ReviewHeadHoldRecord> | null;
     try {
       record = JSON.parse(serialized) as Partial<ReviewHeadHoldRecord> | null;
@@ -15174,7 +15209,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
   });
   if (result.posted) {
     const headHoldAnchored = opts.prUrl !== undefined &&
-      sharedReviewHeadHolds.has(reviewHeadHoldPath(opts.prUrl, opts.sha, opts));
+      sharedReviewHeadHolds.has(sharedReviewHeadKey(opts.prUrl, opts.sha, opts));
     appendLedger(opts.ledgerPath, {
       run_id: opts.runId,
       task_id: opts.taskId,

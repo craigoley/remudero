@@ -401,6 +401,7 @@ import {
   runsForHeadRestArgs,
   fetchWorkflowRunObservations,
   fetchBoardPrsRestAsync,
+  hydrateMergeConflictEvidenceSteps,
   GhPaceFloorStandDownError,
   isHumanHoldCandidate,
   isScannerBlockerCandidate,
@@ -23210,6 +23211,7 @@ export function readFixDispatchEnvelope(raw: unknown): FixDispatchEnvelope | und
 export interface FixDispatchChildPorts {
   /** The PR now, or `undefined` when it cannot be read. */
   readLivePr: (prUrl: string) => Promise<{ state: string; merged?: boolean; headSha?: string } | undefined>;
+  reviewLedgerPath?: () => string;
   /** The canonical plan's task now: `found: false` when the plan has no such task; a plan that cannot be read throws. */
   readTask: (taskId: string) => { found: false } | { found: true; merged: boolean; retired: boolean; contextDigest?: string };
   /** The fleet hold on worker admission now (STOP, PAUSE), or `undefined` when none holds. */
@@ -23222,6 +23224,7 @@ export interface FixDispatchChildPorts {
   onPhase?: (phase: string) => void;
   /** W1-T12545: merge facts with their response's head SHA. Absent, the child reads fresh REST facts. */
   readMergeFacts?: (prUrl: string) => Promise<{ mergeable?: string; headSha?: string }>;
+  readOwnedConflictSnapshot?: (pr: OpenPrView) => Promise<{ baseSha: string; mergeConflict: MergeConflictEvidence }>;
   /** W1-T13427: the clock each step's elapsed_ms is read from; absent, performance.now. */
   stageClock?: () => number;
 }
@@ -23264,17 +23267,37 @@ export async function conflictedChildHeadAdoption(
 export async function childMergeFacts(
   prUrl: string,
   readJson: typeof ghJsonAsync = ghJsonAsync,
-): Promise<{ mergeable?: string; headSha?: string }> {
+): Promise<{ mergeable?: string; headSha?: string; baseSha?: string }> {
   const target = mergeTargetFromPrUrl(prUrl);
   if (!target) return {};
   const pr = await readJson(["api", `repos/${target.owner}/${target.repo}/pulls/${target.prNumber}`], undefined, undefined, { fresh: true }) as {
-    head?: { sha?: unknown }; mergeable?: unknown; mergeable_state?: unknown;
+    head?: { sha?: unknown }; base?: { sha?: unknown }; mergeable?: unknown; mergeable_state?: unknown;
   } | undefined;
   return {
     headSha: typeof pr?.head?.sha === "string" ? pr.head.sha : undefined,
+    ...(typeof pr?.base?.sha === "string" ? { baseSha: pr.base.sha } : {}),
     mergeable: pr?.mergeable === false || pr?.mergeable_state === "dirty" ? "CONFLICTING" :
       pr?.mergeable === true ? "MERGEABLE" : "UNKNOWN",
   };
+}
+
+export async function childOwnedConflictSnapshot(
+  pr: OpenPrView, readJson: typeof ghJsonAsync = ghJsonAsync,
+): Promise<{ baseSha: string; mergeConflict: MergeConflictEvidence }> {
+  const target = mergeTargetFromPrUrl(pr.prUrl);
+  if (!target) throw new Error("the owned-conflict PR target is unreadable");
+  const { mergeable, headSha, baseSha } = await childMergeFacts(pr.prUrl, readJson);
+  if (mergeable !== "CONFLICTING" || headSha !== pr.headSha || !baseSha) {
+    throw new Error("fresh conflict facts no longer identify the adopted head and its base");
+  }
+  const gaps = new Map<number, string>();
+  const evidence = await runStepsAsync(hydrateMergeConflictEvidenceSteps(target.owner, target.repo, baseSha,
+    [{ number: target.prNumber, headRefOid: headSha }], (args) => readJson(args), 1, gaps));
+  const mergeConflict = evidence.get(target.prNumber);
+  if (!mergeConflict || !hasCapturedMergeConflictEvidence(mergeConflict)) {
+    throw new Error(gaps.get(target.prNumber) ?? "the adopted head has no readable conflict paths");
+  }
+  return { baseSha, mergeConflict };
 }
 
 /**
@@ -23284,19 +23307,30 @@ export async function childMergeFacts(
  */
 export async function recheckFixDispatch(
   envelope: FixDispatchEnvelope, ports: FixDispatchRecheckPorts,
-): Promise<{ ok: true; adopted?: FixDispatchEnvelope } | { ok: false; reason: string }> {
-  const refuse = (reason: string) => ({ ok: false as const, reason });
+): Promise<{ ok: true; adopted?: FixDispatchEnvelope } | { ok: false; reason: string; unreadableHead?: string }> {
+  let unreadableHead: string | undefined;
+  const refuse = (reason: string) => ({ ok: false as const, reason,
+    ...(unreadableHead === undefined ? {} : { unreadableHead }) });
+  const readLive = async (pr: OpenPrView) => {
+    unreadableHead = pr.headSha;
+    const live = await ports.readLivePr(pr.prUrl);
+    if (live !== undefined && (live.headSha || live.merged === true || live.state.toLowerCase() !== "open")) unreadableHead = undefined;
+    return live;
+  };
   const timed = <T>(stage: string, run: () => T): T => timedFixStage(ports.log, ports.stageClock, envelope.pr, stage, run);
   try {
     const hold = timed("child-hold", () => ports.hold());
     if (hold !== undefined) return refuse(`worker admission is held: ${hold}`);
-    const live = await timed("child-live-pr", () => ports.readLivePr(envelope.pr.prUrl));
+    const live = await timed("child-live-pr", () => readLive(envelope.pr));
     if (live === undefined) return refuse("the PR's live state could not be read");
     if (live.merged === true || live.state.toLowerCase() !== "open") return refuse(`the PR is no longer open (${live.merged === true ? "merged" : live.state})`);
     let adopted: FixDispatchEnvelope | undefined;
     if (live.headSha !== envelope.pr.headSha) {
       if (!envelope.evidence.resumeCi) adopted = await conflictedChildHeadAdoption(envelope, live, ports.readMergeFacts ?? childMergeFacts);
-      if (adopted !== undefined && (await ports.readLivePr(envelope.pr.prUrl))?.headSha !== adopted.pr.headSha) adopted = undefined;
+      if (adopted !== undefined) {
+        const confirmed = await readLive(adopted.pr);
+        if (confirmed?.headSha !== adopted.pr.headSha || confirmed.merged === true || confirmed.state.toLowerCase() !== "open") adopted = undefined;
+      }
       if (adopted === undefined) return refuse(`the PR head moved from ${envelope.pr.headSha} to ${live.headSha ?? "an unreadable head"}`);
     }
     const taskId = envelope.pr.taskId;
@@ -23331,16 +23365,47 @@ export async function runFixDispatchChild(inputs: Record<string, unknown>, deps:
 
 async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefined, deps: FixDispatchChildPorts): Promise<void> {
   if (decided === undefined) throw new Error("fix dispatch refused: the spec carries no readable decision envelope");
+  const deferForReview = (headSha: string): boolean => {
+    if (deps.reviewLedgerPath === undefined) return false;
+    const reviewRun = sharedReviewRun({ prUrl: decided.pr.prUrl, headSha }, deps.reviewLedgerPath());
+    if (reviewRun === undefined) return false;
+    const dedupeKey = decided.dedupeKey ?? decided.evidence.codeqlDedupeKey;
+    deps.log(FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, { pr_number: decided.pr.prNumber, head: headSha, head_sha: headSha,
+      review_run: reviewRun, ...(dedupeKey === undefined ? {} : { dedupe_key: dedupeKey }) });
+    return true;
+  };
   const rechecked = await recheckFixDispatch(decided, deps);
+  const refuse = (reason: string, headSha = decided.pr.headSha): never => {
+    deps.log("sweep.fix.child_refused", { pr_number: decided.pr.prNumber, head_sha: headSha, reason });
+    throw new Error(`fix dispatch refused: ${reason}`);
+  };
   if (!rechecked.ok) {
-    deps.log("sweep.fix.child_refused", { pr_number: decided.pr.prNumber, head_sha: decided.pr.headSha, reason: rechecked.reason });
-    throw new Error(`fix dispatch refused: ${rechecked.reason}`);
+    if (rechecked.unreadableHead !== undefined && deferForReview(rechecked.unreadableHead)) return;
+    return refuse(rechecked.reason);
   }
-  const envelope = rechecked.adopted ?? decided;
+  let envelope = rechecked.adopted ?? decided;
   if (rechecked.adopted) {
     deps.log("sweep.fix.child_head_adopted", { pr_number: decided.pr.prNumber, from_head: decided.pr.headSha, to_head: envelope.pr.headSha });
-    childAdoptedFixHeads.add(envelope.pr);
   }
+  if (deferForReview(envelope.pr.headSha)) return;
+  if (rechecked.adopted && envelope.evidence.ownedConflictRound !== undefined) {
+    try {
+      const { baseSha, mergeConflict } = await (deps.readOwnedConflictSnapshot ?? childOwnedConflictSnapshot)(envelope.pr);
+      envelope = {
+        ...envelope,
+        pr: { ...envelope.pr, mergeConflict, mergeConflictSource: "compare" },
+        evidence: { ...envelope.evidence, baseSha, mergeConflict, ownedConflictRound: {
+          ...envelope.evidence.ownedConflictRound, main_sha: baseSha, paths: mergeConflict.files.map((file) => file.path),
+        } },
+      };
+    } catch (error) {
+      if (deferForReview(envelope.pr.headSha)) return;
+      const reason = `the adopted head's conflict snapshot could not be read (${String((error as Error)?.message ?? error)})`;
+      return refuse(reason, envelope.pr.headSha);
+    }
+    if (deferForReview(envelope.pr.headSha)) return;
+  }
+  if (rechecked.adopted) childAdoptedFixHeads.add(envelope.pr);
   const refuseOnHold = (step: string): void => {
     let hold: string | undefined;
     try {

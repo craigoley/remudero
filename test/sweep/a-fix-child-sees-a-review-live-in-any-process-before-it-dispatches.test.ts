@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -68,7 +68,13 @@ async function hostedChild(d: ReturnType<typeof dispatcher>, evidence: FixDispat
   return childRows;
 }
 
-interface Reviewer { child: ChildProcess; runId: string; release: () => Promise<void>; kill: () => Promise<void> }
+interface Reviewer {
+  child: ChildProcess;
+  runId: string;
+  release: () => Promise<unknown>;
+  reacquire: () => Promise<unknown>;
+  kill: () => Promise<void>;
+}
 
 /** A review in ANOTHER process: the real holdReviewOfHead, then the real postReviewPending (its GitHub post faked) on
  *  `ledgerPath`. It stays alive until killed; `release` ends its hold (the review ended) while the process lives on, as
@@ -79,11 +85,17 @@ async function otherProcessReview(t: TestContext, ledgerPath: string, head = HEA
     import { holdReviewOfHead } from "#src/lib/sweep.js";
     import { postReviewPending } from "#src/lib/review.js";
     const [ledgerPath, sha, taskId, runId, prUrl, publish, takeHold] = process.argv.slice(1);
-    const release = takeHold === "true" ? holdReviewOfHead({ prUrl, headSha: sha }, { ledgerPath, runId }) : () => {};
+    const hold = () => holdReviewOfHead({ prUrl, headSha: sha }, { ledgerPath, runId });
+    const release = takeHold === "true" ? hold() : () => {};
     const result = publish === "true" && await postReviewPending({ owner: "o", repo: "fixture", ledgerPath, sha, taskId, runId, prUrl,
       reviewInputDigest: "t15111-input",
       fetchLifecycle: () => ({ merged: false, closed: false }), fetchStatus: () => ({ statuses: [] }), post: () => {} });
-    process.on("message", (m) => { if (m === "release") { release(); process.send("released"); } });
+    process.on("message", (m) => {
+      if (m === "reacquire") { hold(); process.send("held"); }
+      if (m !== "release") return;
+      try { release(); process.send("released"); }
+      catch (error) { process.send({ code: error.code, message: error.message }); }
+    });
     process.send({ posted: result !== false && result.posted });
     setInterval(() => {}, 1 << 30);
   `, ledgerPath, head, TASK, runId, PR_URL, String(publish), String(takeHold)], { cwd: REPO_ROOT, stdio: ["ignore", "ignore", "inherit", "ipc"] });
@@ -93,12 +105,13 @@ async function otherProcessReview(t: TestContext, ledgerPath: string, head = HEA
   const posted = await Promise.race([once(child, "message").then(([m]) => m),
     exited.then(([code]) => assert.fail(`the review exited before posting its claim (${String(code)})`))]);
   assert.deepEqual(posted, { posted: publish });
-  const release = async () => {
+  const request = async (message: string) => {
     const done = once(child, "message");
-    child.send("release");
-    assert.equal((await done)[0], "released");
+    child.send(message);
+    return Promise.race([done.then(([reply]) => reply),
+      exited.then(([code]) => assert.fail(`the review exited before replying to ${message} (${String(code)})`))]);
   };
-  return { child, runId, release, kill };
+  return { child, runId, release: () => request("release"), reacquire: () => request("reacquire"), kill };
 }
 
 test("W1-T15111 criterion 1: a fix child defers on a review live in another process", async (t) => {
@@ -126,6 +139,52 @@ test("W1-T15111 criterion 1: a fix child defers on a review live in another proc
   assert.deepEqual(deferrals(unpublished.rows).map((row) => row.review_run), [activeRun],
     "a review that starts during the child recheck is visible before it publishes pending");
   assert.equal(unpublished.seen.claimKeys, 0);
+
+  for (const failedRead of [async () => { throw new Error("GitHub PR-state read timed out"); }, async () => undefined]) {
+    const late = dispatcher(t);
+    let lateReview: Reviewer | undefined;
+    const envelope = sweep.buildFixDispatchEnvelope(late.pr, decidedEvidence(), {
+      fixKey: `${TASK}@${HEAD}`, decidedAtMs: 1, dedupeKey: "timeout-key",
+    });
+    const run = () => runDetachedWork({ kind: "fix-dispatch", inputs: { envelope } }, { runId: "fixture-fix", taskId: TASK }, {
+      config: { root: late.root } as Config,
+      hold: () => undefined,
+      readPr: async () => { lateReview ??= await otherProcessReview(t, late.ledgerPath, HEAD, false); return failedRead(); },
+      claimFixAdmission: () => assert.fail("unreadable PR state cannot admit a fix"),
+      dispatcher: () => assert.fail("unreadable PR state cannot dispatch a fix"),
+    });
+    await withLiveWritesAllowed(run);
+    assert.ok(lateReview, "the review started while the production PR-state read was in flight");
+    const rows = readLedgerLines(late.ledgerPath) as Row[];
+    assert.deepEqual(deferrals(rows).map((row) => [row.head_sha, row.review_run, row.dedupe_key]), [[HEAD, lateReview.runId, "timeout-key"]]);
+    assert.equal(rows.some((row) => row.step === "sweep.fix.child_refused"), false);
+    assert.equal(await lateReview.release(), "released");
+    await assert.rejects(() => withLiveWritesAllowed(run), /fix dispatch refused/);
+    assert.equal(deferrals(readLedgerLines(late.ledgerPath) as Row[]).length, 1, "the same read failure without a hold still refuses");
+  }
+
+  const moved = dispatcher(t, MOVED);
+  const movedEnvelope = sweep.buildFixDispatchEnvelope({ ...moved.pr, headSha: HEAD }, {
+    ...decidedEvidence(), mergeConflict: { files: [], oursLog: "", theirsLog: "" },
+  }, { fixKey: `${TASK}@${HEAD}`, decidedAtMs: 1 });
+  let confirmingReview: Reviewer | undefined;
+  await withLiveWritesAllowed(() => runDetachedWork({ kind: "fix-dispatch", inputs: { envelope: movedEnvelope } },
+    { runId: "fixture-confirming-head", taskId: TASK }, {
+      config: { root: moved.root } as Config, hold: () => undefined,
+      readPr: async ([verb]) => {
+        if (verb === "api") {
+          confirmingReview = await otherProcessReview(t, moved.ledgerPath, MOVED, false);
+          return { mergeable: false, head: { sha: MOVED } };
+        }
+        if (confirmingReview === undefined) return { state: "OPEN", headRefOid: MOVED };
+        throw new Error("GitHub adopted-head confirmation timed out");
+      },
+      claimFixAdmission: () => assert.fail("unconfirmed head cannot admit a fix"),
+      dispatcher: () => assert.fail("unconfirmed head cannot dispatch a fix"),
+    }));
+  assert.ok(confirmingReview);
+  assert.deepEqual(deferrals(readLedgerLines(moved.ledgerPath) as Row[]).map((row) => [row.head_sha, row.review_run]),
+    [[MOVED, confirmingReview.runId]], "failed confirmation checks the review of the head the child was adopting");
 });
 
 test("W1-T15111 criterion 1: a fix child defers on a review live in another process during daemon review startup", async (t) => {
@@ -307,11 +366,33 @@ test("W1-T15111 criterion 2: liveness comes from the holder with no time bound",
   // with no ending row, and its owner pid is alive: the pid proves nothing, so the round dispatches.
   const ended = dispatcher(t);
   const review = await otherProcessReview(t, ended.ledgerPath);
-  await review.release();
+  assert.equal(await review.release(), "released");
   assert.equal(review.child.exitCode, null, "the review's process is still alive");
   await hostedChild(ended, decidedEvidence());
   assert.equal(deferrals(ended.rows).length, 0, "THE CLAIM: a released holder never defers a round, though its pid is alive");
   assert.equal(ended.seen.claimKeys, 1, "the round takes its branch claim as today");
+
+  const denied = dispatcher(t);
+  const interrupted = await otherProcessReview(t, denied.ledgerPath);
+  const dir = reviewHeadHoldDir(denied.ledgerPath);
+  const [recordName] = readdirSync(dir);
+  chmodSync(join(dir, recordName!), 0o400);
+  chmodSync(dir, 0o500);
+  try {
+    assert.throws(() => sweep.holdReviewOfHead(denied.pr, { ledgerPath: denied.ledgerPath, runId: "denied-acquire" }), /EACCES|EPERM/);
+    assert.match(JSON.stringify(await interrupted.release()), /EACCES|EPERM/, "the kernel denied record removal");
+    assert.equal(readdirSync(dir).length, 1, "the record could not be unlinked");
+    assert.equal(interrupted.child.exitCode, null);
+    await hostedChild(denied, decidedEvidence());
+    assert.deepEqual(deferrals(denied.rows), [], "the surviving record cannot defer an ended review");
+    assert.equal(denied.seen.claimKeys, 1);
+  } finally {
+    chmodSync(dir, 0o700);
+  }
+  assert.equal(await interrupted.reacquire(), "held");
+  assert.equal(await interrupted.release(), "released");
+  assert.equal(readdirSync(dir).length, 1, "retry removes only the released record");
+  assert.equal(liveReviewHeadHolders(denied.ledgerPath, HEAD).length, 1, "the same run can hold the head again");
 
   // (b) The review's process dies holding the head (SIGKILL: no finally ran). Its record stays on disk, its holder is dead.
   const killed = dispatcher(t);
@@ -447,9 +528,19 @@ test("W1-T15111 criterion 3: the hosted conflicted path records its owned-confli
   assert.equal(moved.childRounds.length, 1, "a moved-head deferral is recorded, as in process");
 
   const adoptedRounds: Row[] = [];
+  const baseSha = "e".repeat(40);
+  const conflict = { files: [
+    { path: "test/fixtures/review-replay/new.ndjson", oursDeleted: 2, theirsDeleted: 3 },
+    { path: "test/fixtures/review-replay/other.ndjson", oursDeleted: 0, theirsDeleted: 1 },
+  ], oursLog: "h2", theirsLog: "m2" };
+  const readOwnedConflictSnapshot = async (pr: OpenPrView) => {
+    assert.equal(pr.headSha, MOVED);
+    return { baseSha, mergeConflict: conflict };
+  };
   await sweep.runFixDispatchChild({ envelope: claimed.savedEnvelope }, {
     readLivePr: async () => ({ state: "OPEN", headSha: MOVED }),
     readMergeFacts: async () => ({ mergeable: "CONFLICTING", headSha: MOVED }),
+    readOwnedConflictSnapshot,
     readTask: () => ({ found: false }), hold: () => undefined, claimFixAdmission: () => ({ admitted: true }),
     dispatcher: () => ({ dispatchFix: async (pr, _evidence, _phase, control) => {
       assert.equal(pr.headSha, MOVED);
@@ -460,5 +551,50 @@ test("W1-T15111 criterion 3: the hosted conflicted path records its owned-confli
       if (step === sweep.OWNED_CONFLICT_ROUND_STEP) adoptedRounds.push({ step, ...extra });
     },
   });
-  assert.deepEqual(adoptedRounds.map((row) => row.head_sha), [MOVED], "the attempt is recorded against the adopted head");
+  assert.deepEqual(adoptedRounds.map((row) => [row.head_sha, row.main_sha, row.paths]),
+    [[MOVED, baseSha, conflict.files.map((file) => file.path)]], "the adopted head records its own conflict paths and base");
+
+  const mergeBase = "f".repeat(40);
+  for (const available of [true, false]) {
+    writeFileSync(ledgerPath, "");
+    let dispatches = 0;
+    const compareReads: string[] = [];
+    const run = () => runDetachedWork({ kind: "fix-dispatch", inputs: { envelope: claimed.savedEnvelope } },
+      { runId: "fixture-moved-conflict", taskId: "PR-15112" }, {
+        config: { root } as Config, planPath, planSnapshot: () => ({ plan: loadPlan(planPath), staleDispatch: false }),
+        hold: () => undefined, claimFixAdmission: () => ({ admitted: true }),
+        readPr: async ([verb, path]) => {
+          if (verb === "pr") return { state: "OPEN", headRefOid: MOVED };
+          if (path === "repos/example/fixture/pulls/15112") {
+            return { mergeable: false, head: { sha: MOVED }, base: { sha: baseSha } };
+          }
+          assert.ok(path);
+          if (path.includes("/contents/")) return { encoding: "base64", content: Buffer.from(path).toString("base64") };
+          compareReads.push(path);
+          if (!available) throw new Error("compare unavailable");
+          if (path.endsWith(`${baseSha}...${MOVED}`)) return { merge_base_commit: { sha: mergeBase }, files:
+            conflict.files.map((file) => ({ filename: file.path, deletions: file.oursDeleted })) };
+          assert.equal(path, `repos/example/fixture/compare/${mergeBase}...${baseSha}`);
+          return { files: conflict.files.map((file) => ({ filename: file.path, deletions: file.theirsDeleted })) };
+        },
+        dispatcher: () => ({ dispatchFix: (pr, evidence, _phase, control) => {
+          dispatches++;
+          assert.equal(pr.headSha, MOVED);
+          assert.equal(evidence.baseSha, baseSha);
+          assert.deepEqual(evidence.mergeConflict?.files, conflict.files);
+          control?.onBranchClaim?.();
+          return true;
+        } }),
+      });
+    if (available) await withLiveWritesAllowed(run);
+    else await assert.rejects(() => withLiveWritesAllowed(run), /conflict snapshot could not be read.*compare unavailable/);
+    assert.equal(dispatches, Number(available));
+    assert.deepEqual(compareReads, [
+      `repos/example/fixture/compare/${baseSha}...${MOVED}`,
+      ...(available ? [`repos/example/fixture/compare/${mergeBase}...${baseSha}`] : []),
+    ]);
+    const workerRounds = readLedgerLines(ledgerPath).filter((row) => row.step === sweep.OWNED_CONFLICT_ROUND_STEP);
+    assert.deepEqual(workerRounds.map((row) => [row.head_sha, row.main_sha, row.paths]),
+      available ? [[MOVED, baseSha, conflict.files.map((file) => file.path)]] : []);
+  }
 });
