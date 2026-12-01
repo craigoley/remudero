@@ -481,7 +481,7 @@ test("W1-T321: drainCommand's WIRED checkQueueGovernor reads the REAL open-PR co
     const result = deps.checkQueueGovernor!();
     assert.ok(result, "the REAL wiring — not a hand-built fixture — must defer once the live open-PR count reaches wipLimit");
     assert.equal(result!.observedOpenCount, DEFAULT_SWEEP_POLICY.wipLimit);
-    // The real caller reads host headroom. The nominal policy is stable; the effective
+    // The real caller reads daemon cgroup headroom with a host fallback. The nominal policy is stable; the effective
     // bound is deliberately adaptive and may be lower on a busy Linux host.
     assert.equal(result!.baseWipLimit, DEFAULT_SWEEP_POLICY.wipLimit);
     assert.equal(result!.trailingMergedCount, 0);
@@ -504,17 +504,24 @@ test("W1-T321: drainCommand's WIRED checkQueueGovernor reads the REAL open-PR co
   }
 });
 
-/** Run `body` with ONLY `/proc/meminfo` replaced at the built-in fs reader — the very default reader
- *  the real wiring (`readMemoryHeadroomFraction()`) calls. Every other path stays real. Returns how
- *  many times the replaced reader was consulted, so a case can prove the wiring actually reached it.
- *  In-process on purpose: a failure surfaces here as a named assertion rather than a bare child exit. */
-async function withControlledMeminfo(
-  mode: "low" | "healthy" | "unread",
+/** Supply a private cgroup v2 namespace and host memory to the production readers. Returns the
+ *  number of meminfo reads so the fallback cases can verify they reached the host reader. */
+async function withControlledHeadroom(
+  mode: "cgroup" | "low" | "healthy" | "unread",
   body: () => Promise<void>,
 ): Promise<number> {
   const original = fs.readFileSync;
   let reads = 0;
+  const mib = 1024 * 1024;
+  const cgroupFiles = new Map([
+    ["/proc/self/cgroup", "0::/\n"],
+    ["/sys/fs/cgroup/memory.high", mode === "cgroup" ? `${1024 * mib}\n` : "max\n"],
+    ["/sys/fs/cgroup/memory.current", `${1008 * mib}\n`],
+    ["/sys/fs/cgroup/memory.stat", `inactive_file ${16 * mib}\n`],
+  ]);
   fs.readFileSync = ((path: unknown, ...args: unknown[]) => {
+    const cgroup = typeof path === "string" ? cgroupFiles.get(path) : undefined;
+    if (cgroup !== undefined) return cgroup;
     if (path !== "/proc/meminfo") return (original as (...a: unknown[]) => unknown)(path, ...args);
     reads += 1;
     if (mode === "unread") throw Object.assign(new Error("controlled meminfo unavailable"), { code: "ENOENT" });
@@ -532,24 +539,25 @@ async function withControlledMeminfo(
   return reads;
 }
 
-test("queue governor wiring preserves its base limit while host headroom adjusts the effective bound", async () => {
+test("W1-T15395 criterion 3: queue governor wiring preserves its base limit while cgroup or fallback host headroom adjusts the effective bound", async () => {
   const cases = [
-    { mode: "low", headroom: 0.27, effective: 9 },
-    { mode: "healthy", headroom: 0.6, effective: 10 },
-    { mode: "unread", headroom: undefined, effective: 10 },
+    { mode: "cgroup", headroom: 32 / 1024, effective: 2, source: "cgroup" },
+    { mode: "low", headroom: 0.27, effective: 9, source: "host" },
+    { mode: "healthy", headroom: 0.6, effective: 10, source: "host" },
+    { mode: "unread", headroom: undefined, effective: 10, source: null },
   ] as const;
-  for (const { mode, headroom, effective } of cases) {
+  for (const { mode, headroom, effective, source } of cases) {
     const config = queueGovernorFixtureConfig();
     try {
       const ledgerPath = join(config.root, "state", "ledger.ndjson");
       const planPath = planWithOpenPrs(DEFAULT_SWEEP_POLICY.wipLimit);
       const seen: { result?: QueueGovernorResult } = {};
-      const reads = await withControlledMeminfo(mode, async () => {
+      const reads = await withControlledHeadroom(mode, async () => {
         const deps = await captureDrainDepsWithLiveProjection(config, planPath, OPEN_GITHUB);
         seen.result = deps.checkQueueGovernor!();
       });
       const result = seen.result;
-      assert.ok(reads > 0, `${mode}: the real wiring read the controlled default meminfo reader`);
+      if (mode !== "cgroup") assert.ok(reads > 0, `${mode}: the real wiring read the controlled default meminfo reader`);
       assert.ok(result, `${mode}: ${DEFAULT_SWEEP_POLICY.wipLimit} open PRs reach the effective bound and defer`);
       assert.equal(result.baseWipLimit, DEFAULT_SWEEP_POLICY.wipLimit, `${mode}: the nominal base limit is preserved`);
       assert.equal(result.observedOpenCount, DEFAULT_SWEEP_POLICY.wipLimit);
@@ -559,7 +567,11 @@ test("queue governor wiring preserves its base limit while host headroom adjusts
       assert.equal(result.wipLimit, adaptiveWipBound({
         baseLimit: DEFAULT_SWEEP_POLICY.wipLimit, trailingMergedCount: 0, headroomFraction: result.headroomFraction,
       }));
-      const deferLine = readLedgerLines(ledgerPath).find((l) => l.step === "dispatch_deferred_wip");
+      const rows = readLedgerLines(ledgerPath);
+      const observed = rows.find((row) => row.step === "dispatch_wip_observed");
+      assert.equal(observed?.headroom_source, source, `${mode}: the ledger identifies the pool`);
+      if (source === "host") assert.equal(observed?.headroom_fallback, "daemon cgroup memory.high reads max");
+      const deferLine = rows.find((row) => row.step === "dispatch_deferred_wip");
       assert.ok(deferLine, `${mode}: the call site ledgers the deferral`);
       assert.equal(deferLine.base_wip_limit, DEFAULT_SWEEP_POLICY.wipLimit);
       assert.equal(deferLine.wip_limit, effective);
