@@ -1148,14 +1148,21 @@ const REVIEW_COMMAND = "src/cli/commands/review.ts";
 const REVIEW_RUN_TASK = "src/run-task.ts";
 const REQUIRED_SEMANTIC_POLICY = "src/lib/required-semantic-review.ts";
 
-function emitsReviewSignature(source: string, signature: readonly string[], kind: "literal" | "template" | "either" = "either"): boolean {
+type ReviewSignatureKind = "literal" | "template" | "either";
+
+function textEmitsReviewSignature(source: string, signature: readonly string[], kind: ReviewSignatureKind): boolean {
   // The policy uses literal reasons, named constants and a template for reviewer outcomes.
   for (const [, , value] of source.matchAll(/(?:\breason\s*:|\breturn\b|\bconst\s+\w+(?:\s*:[^=\r\n]+)?\s*=|=>)[ \t]*(?:\([ \t]*)*(["'`])([^"'`\r\n]+)\1/g)) {
     const prefix = /^([\w-]+)\$\{[\w.]+\}$/.exec(value)?.[1];
     if ((kind !== "template" && signature.includes(value)) || (kind !== "literal" && prefix !== undefined &&
         signature.some((reason) => reason.startsWith(prefix) && reason.length > prefix.length))) return true;
   }
-  return wrappedReviewReturnSpans(source, signature, { expandGuard: false, kind }).length > 0;
+  return false;
+}
+
+function emitsReviewSignature(source: string, signature: readonly string[], kind: ReviewSignatureKind = "either"): boolean {
+  return textEmitsReviewSignature(source, signature, kind) ||
+    reviewReturnSpans(source, signature, { expandGuard: false, kind }).length > 0;
 }
 
 type ReviewSourceSpan = { start: number; end: number };
@@ -1164,7 +1171,7 @@ type SemanticClassifierScope = "outcome" | "verdicts";
 /** Find the reason and its immediate guard. The review command is large enough that even
  * another change in the same function can belong to a completely different review stage. */
 function reviewSignatureSpans(
-  source: string, signature: readonly string[], expandGuard = true, kind: "literal" | "template" | "either" = "either",
+  source: string, signature: readonly string[], expandGuard = true, kind: ReviewSignatureKind = "either",
 ): ReviewSourceSpan[] {
   const clean = stripComments(source, { keepLines: true });
   const lines = clean.split("\n");
@@ -1176,7 +1183,7 @@ function reviewSignatureSpans(
   for (const [index, line] of lines.entries()) {
     const named = constants.size === 0 || kind === "template" ? undefined
       : /(?:\breason\s*:|\breturn\b)[ \t]*(?:\([ \t]*)*([A-Za-z_$][\w$]*)\s*(?=[;,)\s}]|$)/.exec(maskLiterals(line))?.[1];
-    if (!emitsReviewSignature(line, signature, kind) && (named === undefined || !constants.has(named))) continue;
+    if (!textEmitsReviewSignature(line, signature, kind) && (named === undefined || !constants.has(named))) continue;
     const record = records.find(({ start, end }) => start <= index + 1 && index + 1 <= end);
     let start = (record?.start ?? index + 1) - 1;
     let end = (record?.end ?? index + 1) - 1;
@@ -1195,7 +1202,7 @@ function reviewSignatureSpans(
     }
     spans.push({ start: start + 1, end: end + 1 });
   }
-  spans.push(...wrappedReviewReturnSpans(clean, signature, { expandGuard, constants, kind }));
+  spans.push(...reviewReturnSpans(clean, signature, { expandGuard, constants, kind }));
   return spans.sort((left, right) => left.end - right.end || left.start - right.start);
 }
 
@@ -1289,18 +1296,18 @@ function recordedReviewReasonSpans(source: string): ReviewSourceSpan[] {
   return spans;
 }
 
-/** Resolve grouped returns whose expression starts on a later line. Acorn keeps a
- *  newline after an unparenthesized return separate by JavaScript's ASI rules. */
-function wrappedReviewReturnSpans(
+/** Find every return that can produce the reason, including grouped expressions
+ *  and static string concatenations. */
+function reviewReturnSpans(
   source: string,
   signature: readonly string[],
   { expandGuard, constants, kind = "either" }: {
     expandGuard: boolean;
     constants?: ReadonlySet<string>;
-    kind?: "literal" | "template" | "either";
+    kind?: ReviewSignatureKind;
   },
 ): ReviewSourceSpan[] {
-  if (!/\breturn[ \t]*\([\s(]*[\r\n]/.test(source)) return [];
+  if (!/\breturn\b/.test(source)) return [];
   const parsed = parseMappedReview(source);
   if (parsed === undefined) return [];
   const spans: ReviewSourceSpan[] = [];
@@ -1330,10 +1337,16 @@ function wrappedReviewReturnSpans(
   return spans;
 }
 
+/** An expression statement discards its result either way. Keep the operand's effects. */
+function discardedReviewExpression(expression: Expression): Expression {
+  while (expression.type === "UnaryExpression" && expression.operator === "void") expression = expression.argument;
+  return expression;
+}
+
 /** A static console message has no value or control-flow effect on the recorded refusal. */
 function staticConsoleStatement(value: unknown): boolean {
   if (value === null || typeof value !== "object" || !("type" in value) || value.type !== "ExpressionStatement") return false;
-  const { expression } = value as ExpressionStatement;
+  const expression = discardedReviewExpression((value as ExpressionStatement).expression);
   if (expression.type !== "CallExpression" || expression.callee.type !== "MemberExpression") return false;
   const { object, property, computed } = expression.callee;
   const [message] = expression.arguments;
@@ -1362,6 +1375,7 @@ function runtimeReviewShape(source: string, spans: ReviewSourceSpan[]): string |
   for (const node of parsed.tree.body) visit(node);
   return JSON.stringify(nodes, function (key, value: unknown) {
     if (key === "start" || key === "end" || key === "loc" || (key === "raw" && this.type === "Literal")) return undefined;
+    if (key === "expression" && this.type === "ExpressionStatement") return discardedReviewExpression(value as Expression);
     if (Array.isArray(value)) return value.filter((item) => !staticConsoleStatement(item));
     if (staticConsoleStatement(value)) return { type: "EmptyStatement" };
     return typeof value === "bigint" ? { bigint: value.toString() } : value;
@@ -1425,7 +1439,7 @@ function setupSignatureAttempts(source: string, signature: readonly string[]) {
   const lines = stripComments(source, { keepLines: true }).split("\n");
   const contexts = new Map<number, { start: number; catchStart: number; end: number }>();
   for (const [index, line] of lines.entries()) {
-    if (!emitsReviewSignature(line, signature)) continue;
+    if (!textEmitsReviewSignature(line, signature, "either")) continue;
     let start = -1;
     for (let before = index - 1; before >= 0; before--) {
       if (/^\s*try\s*\{\s*$/.test(lines[before]!)) { start = before; break; }

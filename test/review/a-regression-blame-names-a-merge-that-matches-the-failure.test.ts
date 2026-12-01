@@ -314,6 +314,13 @@ test("W1-T15039 criterion 1 class: a multiline grouped refusal includes its chan
   commit(repo, "change an unrelated declaration (#218)", { [emitter]: modulePolicy(2, "console") });
   const raised = commit(repo, "raise the guard through a module-level alias (#219)", { [emitter]: modulePolicy(3, "console") });
   assert.equal((await findOffendingMerge(git, moduleHealthy, raised, [signature]))?.sha, raised);
+
+  const prefix = "required-semantic-";
+  const fallback = commit(repo, "return the same refusal for otherwise complete verdicts (#220)", {
+    [emitter]: modulePolicy(3, "console")
+      .replace("return undefined;", `return "${prefix}" + "${signature.slice(prefix.length)}";`),
+  });
+  assert.equal((await findOffendingMerge(git, raised, fallback, [signature]))?.sha, fallback);
 });
 
 test("W1-T15039 criterion 1 class: a classifier-table setup refusal emitted by run-task remains attributable", async (t) => {
@@ -522,6 +529,7 @@ test("W1-T15039 criterion 1 class: incomplete verdicts reach the command's recor
     "    criteria_count: criteria.length, reviewer_outcome: input.outcome,",
     `    verdict_lines: recordedReviewVerdictLines(text, ${limit}) };`,
     "  const completion = classifyReviewOutcome(replayInput);",
+    "  recordReplay(completion);",
     '  if (completion.class !== "posted") log("review.semantic_incomplete", { reason: completion.reason });',
     "}",
   ].join("\n");
@@ -537,10 +545,15 @@ test("W1-T15039 criterion 1 class: incomplete verdicts reach the command's recor
     [command]: commandSource("criteria.length"),
   });
   commit(repo, "add an unrelated reviewer registry entry (#172)", { [review]: reviewerLibrary(["core", "console"]) });
+  const discardReplayResult = (source: string) => source.replace("recordReplay(completion);", "void recordReplay(completion);");
+  const formatting = commit(repo, "discard the replay result explicitly (#221)", {
+    [command]: discardReplayResult(commandSource("criteria.length")),
+  });
   const regressed = commit(repo, "pass a smaller count to the command recorder (#173)", {
-    [command]: commandSource("criteria.length - 1"),
+    [command]: discardReplayResult(commandSource("criteria.length - 1")),
   });
   const git = async (args: string[]) => repo.git(...args);
+  assert.equal(await findOffendingMerge(git, healthy, formatting, [signature]), undefined);
   assert.equal((await findOffendingMerge(git, healthy, regressed, [signature]))?.sha, regressed);
   assert.equal(await findOffendingMerge(git, healthy, regressed, ["required-semantic-spawn_error"]), undefined);
 });
