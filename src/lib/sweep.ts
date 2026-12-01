@@ -2980,7 +2980,11 @@ const primaryShadowEpisodeMemo = createLedgerRotationMemo(rows => rows.filter(is
 /** W1-T15447 C5 — the sticky reviewer's history: every `review.posted` and `review.reviewer` row in the rotated union, cut to
  *  the fields the sticky reader reads. Rotation keeps only a task's newest review input (`dropSupersededReviews`), so a
  *  verdict on the same head under an earlier input lives only in an archive; a live-only read would miss its judge. */
-const STICKY_HISTORY_LINE = /"step":"review\.(posted|reviewer)"/;
+// C5: a row torn before its step is complete names no step, so the step pattern alone would drop it unparsed, before the
+// torn-row check could see it. Every ledger row writes `step` among its first fields (appendLedger), so a line with no
+// complete `"step":"..."` field is admitted too: parsed whole it is no history row (`where` drops it), torn it reaches
+// `onTorn`. A torn line whose complete step is another step's is no review history, and stays dropped.
+const STICKY_HISTORY_LINE = /"step":"review\.(?:posted|reviewer)"|^(?!.*"step":"[^"]*")/;
 const isStickyHistoryRow = (row: Record<string, unknown>): boolean => row.step === "review.posted" || row.step === "review.reviewer";
 const stickyHistoryFields = (row: Record<string, unknown>): Record<string, unknown> => {
   const provenance = row.evaluator_provenance as { provider?: unknown; sessionId?: unknown; servedModel?: unknown } | undefined;
@@ -2993,7 +2997,7 @@ const stickyHistoryFields = (row: Record<string, unknown>): Record<string, unkno
   };
 };
 const stickyReviewerHistoryMemo = createLedgerRotationMemo(rows => rows.filter(isStickyHistoryRow).map(stickyHistoryFields), {
-  holder: "sweep-sticky-reviewer-history", durableDigest: { reducerVersion: "sticky-reviewer-history-v2" },
+  holder: "sweep-sticky-reviewer-history", durableDigest: { reducerVersion: "sticky-reviewer-history-v3" },
   pattern: STICKY_HISTORY_LINE, requireObjects: true,
 });
 /** The rotated union's sticky history and its torn history lines, or undefined when a file of it is unread: an unread
@@ -3007,6 +3011,11 @@ async function readStickyReviewerHistory(ledgerPath: string): Promise<{ rows: Ar
   // A torn count the replayed lines do not account for is torn history this read cannot attribute to any PR.
   return { rows: read.rows.map(stickyHistoryFields), torn: read.torn > torn.size ? [...torn, ""] : [...torn] };
 }
+
+/** W1-T15447 C4: the attempts whose `review.sweep.sticky_reviewer` row each dispatch row has written, keyed on that row: a
+ *  pacer-gap retry re-enters the review effect with the same dispatch and attempt id. Weak, so a settled dispatch's entry goes
+ *  with it. */
+const stickyReviewerRowsWritten = new WeakMap<LedgerLine, Set<string | undefined>>();
 
 export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   SweepDeps,
@@ -4201,11 +4210,27 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       // (a hosted child, `rmd review`, or the reuse runner). Every runner carries `pr.excludeProviders` into any full review it
       // starts, a reuse or restore that falls back included (src/cli/commands/sweep.ts), so the row does not depend on the
       // requested mode: a fallback's exclusion always has its row.
-      const writeStickyReviewerRow = (started: ReviewDispatchPr, attemptId: string | undefined): void => {
-        if (started.stickyReviewerRow === undefined) return;
-        appendLedger(ledgerPath, { ...started.stickyReviewerRow, review_mode: mode.kind,
-          ...(attemptId === undefined ? {} : { review_attempt_id: attemptId }) });
+      // C4: a pacer-gap retry (postReviewPastPacerGaps) calls this effect again with the same dispatch and attempt id, so the
+      // row is keyed by that attempt and written once. C3: the receipt never blocks the review it records. A failed append
+      // returns its error, which the attempt's child or done/failed row names as `sticky_row_unwritten`; it is not marked
+      // written, so a retry of the same attempt tries it again.
+      const writeStickyReviewerRow = (started: ReviewDispatchPr, attemptId: string | undefined): string | undefined => {
+        const row = started.stickyReviewerRow;
+        if (row === undefined) return undefined;
+        const written = stickyReviewerRowsWritten.get(row) ?? new Set<string | undefined>();
+        if (written.has(attemptId)) return undefined;
+        try {
+          appendLedger(ledgerPath, { ...row, review_mode: mode.kind, ...(attemptId === undefined ? {} : { review_attempt_id: attemptId }) });
+        } catch (e) {
+          return String((e as Error)?.message ?? e);
+        }
+        written.add(attemptId);
+        stickyReviewerRowsWritten.set(row, written);
+        return undefined;
       };
+      let stickyRowUnwritten: string | undefined;
+      const stickyUnwrittenField = (): Record<string, unknown> =>
+        stickyRowUnwritten === undefined ? {} : { sticky_row_unwritten: stickyRowUnwritten };
       let postedAtMs: number | undefined;
       const phase = (value: string): void => {
         if (value === "posted" && postedAtMs === undefined) postedAtMs = systemClock.now();
@@ -4233,7 +4258,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const hosted = mode.kind === "full-review"
           ? await installedWorkHost?.spawnReview({ pr, reviewKey, reviewAttemptId }) : undefined;
         if (hosted !== undefined) {
-          writeStickyReviewerRow(pr, reviewAttemptId);
+          stickyRowUnwritten = writeStickyReviewerRow(pr, reviewAttemptId);
           // W1-T15116: the launched child's pid (run-child.ts spawnReview), so memory.high admission reads its own live RSS.
           void adoptChildWork({
             runId: hosted.runId, taskId: pr.taskId ?? `PR-${pr.prNumber}`, pid: hosted.pid,
@@ -4241,7 +4266,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             settled: hosted.settled, readPhase: hosted.readPhase,
             ...(hosted.acknowledge === undefined ? {} : { acknowledge: hosted.acknowledge }),
           }, log);
-          log("sweep.post_review.child", { pr_number: pr.prNumber, head_sha: pr.headSha, review_key: reviewKey, child_run_id: hosted.runId });
+          log("sweep.post_review.child", { pr_number: pr.prNumber, head_sha: pr.headSha, review_key: reviewKey, child_run_id: hosted.runId,
+            ...stickyUnwrittenField() });
           return;
         }
         // A child withheld because the release landed during its admission wait never falls back to an in-process review.
@@ -4254,7 +4280,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           log("sweep.post_review.restore_unwired", { pr_number: pr.prNumber, head_sha: pr.headSha });
           return;
         }
-        writeStickyReviewerRow(pr, reviewAttemptId);
+        stickyRowUnwritten = writeStickyReviewerRow(pr, reviewAttemptId);
         const exit = await reviewPhaseObserver.run(phase, async () =>
           mode.kind === "full-review" || !deps.reviewReuseRunner
             ? await reviewRunner(pr.prNumber, pr.isPlanFiling, reviewAttemptId, phase, pr.excludeProviders)
@@ -4265,6 +4291,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           head_sha: pr.headSha,
           exit,
           review_mode: mode.kind,
+          ...stickyUnwrittenField(),
         });
       } catch (e) {
         log("sweep.post_review.failed", {
@@ -4273,6 +4300,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           head_sha: pr.headSha,
           review_mode: mode.kind,
           error: String((e as Error)?.message ?? e),
+          ...stickyUnwrittenField(),
         });
         // A REPEATED failure escalates; a single one does not. Read back AFTER the log above so the
         // failure just recorded is counted — 91 identical failures produced no signal precisely

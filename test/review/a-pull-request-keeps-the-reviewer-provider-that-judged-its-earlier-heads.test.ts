@@ -13,7 +13,8 @@ import { STICKY_REVIEWER_STEP, stickyReviewerExclusion } from "#src/lib/review-s
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { ProviderCapacity } from "#src/lib/worker-provider.js";
 import { selectWorkerProviderWithExclusions } from "#src/lib/worker.js";
-import { buildSweepEffects, REVIEW_REQUEUED_STEP, reviewWithheldLadder, type BuildSweepEffectsDeps } from "#src/lib/sweep.js";
+import { GhPaceWouldBlockError } from "#src/lib/github-transport.js";
+import { buildSweepEffects, postReviewPastPacerGaps, REVIEW_REQUEUED_STEP, reviewWithheldLadder, type BuildSweepEffectsDeps } from "#src/lib/sweep.js";
 import { runInWorkerSpawnScope } from "#src/lib/worker.js";
 import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type ReviewDispatchPr, type SweepDeps } from "#test/helpers/sweep-test.js";
 
@@ -311,7 +312,7 @@ test("W1-T15447 one dispatch writes exactly one sticky row under the production 
 });
 
 /** The production review effect, with a recording in-process review runner in place of `rmd review`. */
-function productionPostReview(withReuseRunner = false): {
+function productionPostReview(withReuseRunner = false, runner?: (attemptId: string | undefined) => Promise<number>): {
   postReview: NonNullable<ReturnType<typeof buildSweepEffects>["postReview"]>; ledgerPath: string; ran: string[]; logged: Row[];
 } {
   const root = join(tmp, `effects-${ledgerSeq++}`);
@@ -324,7 +325,7 @@ function productionPostReview(withReuseRunner = false): {
     plan: { tasks: [], byId: new Map() } as unknown as Plan, log: (step: string, extra: Row = {}) => { logged.push({ step, ...extra }); },
     policy: DEFAULT_SWEEP_POLICY,
     contributorAdmissionImpl: async () => {},
-    reviewRunner: async (_n: number, _plan: boolean, attemptId?: string) => { ran.push(String(attemptId)); return 0; },
+    reviewRunner: async (_n: number, _plan: boolean, attemptId?: string) => { ran.push(String(attemptId)); return runner ? runner(attemptId) : 0; },
     // The CLI's reuse runner (src/cli/commands/sweep.ts) falls back to a full review carrying `pr.excludeProviders`.
     ...(withReuseRunner ? { reviewReuseRunner: async (p: ReviewDispatchPr, m: { kind: string }, attemptId?: string) => {
       ran.push(`${m.kind}->full:${String(attemptId)}:${(p.excludeProviders ?? []).join(",")}`); return 0;
@@ -427,3 +428,69 @@ async function tornSecondJudgeAddsNoExclusion(): Promise<void> {
   assert.deepEqual((await withTorn(otherPr(beforeUrl))).pr?.excludeProviders, ["codex"]);
   assert.equal((await withTorn(beforeUrl)).pr?.excludeProviders, undefined);
 }
+
+const stickyRowFor = (): Row => ({ run_id: "SWEEP-1", task_id: "W1-T15342", step: STICKY_REVIEWER_STEP, pr_number: 21342, head_sha: HEAD,
+  provider: "claude", judged_head_sha: OLD, exclude_providers: ["codex"], reason: "keeps claude" });
+
+test("W1-T15447 a failed sticky row write never blocks the review start and the attempt names it", async () => {
+  // C3: an ENOSPC (here EISDIR: the ledger path is a directory) on the sticky receipt's append must not throw through the
+  // review effect before its runner starts. The swallowed failure is named on the attempt's done row, never dropped.
+  const effect = productionPostReview();
+  mkdirSync(effect.ledgerPath, { recursive: true });
+  const pr = { ...viewFor(), excludeProviders: ["codex"], stickyReviewerRow: stickyRowFor() } as unknown as ReviewDispatchPr;
+  await effect.postReview(pr, { kind: "full-review" }, "attempt-enospc");
+  assert.deepEqual(effect.ran, ["attempt-enospc"], "the reviewer starts although its sticky receipt could not be written");
+  const done = effect.logged.find((r) => r.step === "sweep.post_review.done");
+  assert.ok(done !== undefined, `the attempt settles: ${JSON.stringify(effect.logged.map((r) => r.step))}`);
+  assert.match(String(done.sticky_row_unwritten), /EISDIR|illegal operation on a directory/, "the done row names the lost receipt");
+  // Positive control: a written receipt leaves the done row without the field.
+  const ok = productionPostReview();
+  await ok.postReview(pr, { kind: "full-review" }, "attempt-ok");
+  assert.equal(ok.logged.find((r) => r.step === "sweep.post_review.done")?.sticky_row_unwritten, undefined);
+});
+
+test("W1-T15447 a pacer gap retry of one attempt writes its sticky row once", async () => {
+  // C4: a GhPaceWouldBlockError before any review phase makes the sweep re-run the same attempt (postReviewPastPacerGaps). The
+  // sticky receipt is keyed by that attempt id, so the retried dispatch writes exactly one row.
+  let calls = 0;
+  const effect = productionPostReview(false, async () => {
+    calls += 1;
+    if (calls === 1) throw new GhPaceWouldBlockError(25);
+    return 0;
+  });
+  const pr = { ...viewFor(), excludeProviders: ["codex"], stickyReviewerRow: stickyRowFor() } as unknown as ReviewDispatchPr;
+  await postReviewPastPacerGaps((phase) => effect.postReview(pr, { kind: "full-review" }, "attempt-gap", phase), { sleep: async () => {} });
+  assert.deepEqual(effect.ran, ["attempt-gap", "attempt-gap"], "positive control: the same attempt ran twice across the gap");
+  const rows = rowsAt(effect.ledgerPath).filter((r) => r.step === STICKY_REVIEWER_STEP);
+  assert.equal(rows.length, 1, `one sticky row per attempt: ${JSON.stringify(rows)}`);
+  assert.equal(rows[0]?.review_attempt_id, "attempt-gap");
+  // A different attempt of the same dispatch is its own receipt.
+  await effect.postReview(pr, { kind: "full-review" }, "attempt-next");
+  assert.equal(rowsAt(effect.ledgerPath).filter((r) => r.step === STICKY_REVIEWER_STEP).length, 2);
+});
+
+test("W1-T15447 a verdict torn before its step is unreadable history", async () => {
+  // C5: a short write can tear a review.posted row before its step is complete. The step pattern must not drop it unparsed:
+  // the torn row may be this PR's second judge, so the history is unread, no exclusion is added, and the row says so.
+  const codexPosted = JSON.stringify({ ts: new Date(NOW - 10 * 60_000).toISOString(), host: "h", actor_pid: 1, ...judged(2, "codex")[1] });
+  const torn = codexPosted.slice(0, codexPosted.indexOf('"step"') + 5);
+  assert.throws(() => JSON.parse(torn), "setup sanity: the line is torn");
+  assert.ok(!/"step":"[^"]*"/.test(torn), "setup sanity: the torn line names no complete step");
+  const withTorn = async (line: string): Promise<{ pr: ReviewDispatchPr | undefined; reason: unknown }> => {
+    const d = sweepDeps(judged(1, "claude"));
+    writeFileSync(d.ledgerPath, line + "\n", { flag: "a" });
+    await runSweep([viewFor()], d, DEFAULT_SWEEP_POLICY);
+    return { pr: d.reviewed[0], reason: d.reviewed[0]?.stickyReviewerRow?.reason };
+  };
+  const mine = await withTorn(torn);
+  assert.ok(mine.pr !== undefined, "the review is dispatched");
+  assert.equal(mine.pr.excludeProviders, undefined, "a verdict torn before its step adds no exclusion");
+  assert.equal(mine.reason, "a reviewer history row of this pull request is torn");
+  // Positive control: the same tear on another pull request's run keeps claude.
+  const other = await withTorn(torn.replaceAll("review-PR21342-", "review-PR29999-").replaceAll("W1-T15342", "W1-T29999"));
+  assert.deepEqual(other.pr?.excludeProviders, ["codex"], "another PR's torn row keeps claude");
+  // A torn row whose complete step is not review history is no judge, and keeps claude.
+  const polling = JSON.stringify({ ts: new Date(NOW - 60_000).toISOString(), run_id: "review-PR21342-9", task_id: "W1-T15342",
+    step: "ci.polling", detail: "xxxxxxxx" });
+  assert.deepEqual((await withTorn(polling.slice(0, -6))).pr?.excludeProviders, ["codex"]);
+});
