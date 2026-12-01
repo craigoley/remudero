@@ -1,6 +1,6 @@
 import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementAction, type ImprovementPlanReceipt } from "./lib/improvement-thread.js";
 import { fileEligibleFollowups, followupFilingPresentation, type FollowupFinalizer } from "./lib/followup-filing.js";
-import { compositionHoldEdge, findTaskInCatalogs, catalogTaskContract, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
+import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
 import type { OpsCatalogApi } from "./lib/ops-catalog-source.js";
 import { operatorReleaseContractChanged, operatorReleasePin, qualifyReleaseEvidence, readReleaseLedgerLines, releaseContractPins, type ReleaseEvidence } from "./lib/operator-release.js";
 import {
@@ -726,6 +726,8 @@ import {
   realEscalationJudge,
   configureEscalationTriage,
   triageExistingEscalation,
+  pendingAutoResolveHandoffs,
+  retryAutoResolveHandoff,
   applyDefaultAnswer,
   shouldApplyDefault,
   defaultAnswerWindowMs,
@@ -3126,7 +3128,7 @@ export function retroErrorLedgerFields(error: unknown): Record<string, unknown> 
 // W1-T2627/W1-T2888: `readWorktreeBase`'s only reader (doctorCommand) moved to
 // src/lib/report-commands.ts, which imports it directly from lib/worker.js.
 import { LiveSpawnBlockedError } from "./lib/spawn-guard.js";
-import { defaultInstance, memoryStoreReadFailure, readMemoryLedger } from "./lib/host-memory-ledger.js";
+import { defaultInstance, flowWorkerLaunchHold, memoryStoreReadFailure, readMemoryLedger } from "./lib/host-memory-ledger.js";
 import { claimDrainAdvice } from "./lib/flow-allocation.js";
 import { createMemoryReadTracker, type DispatchGovernorDeps, type MemoryReadHold, type MemoryReadSource, type MemoryReadTracker } from "./lib/dispatch-governor.js";
 import { captureHeavyNewBuildStartupGate } from "./lib/heavy-ready-startup.js";
@@ -3312,7 +3314,7 @@ export function buildEscalationTriageRuntime(
   };
   return Object.assign((deps: EscalateDeps<AsyncIssueGateway>): EscalateTriageSettings => {
     const policy = parseEscalationTriagePolicy((io.readPolicy ?? (() => readEscalationTriagePolicySource(root)))());
-    pass ??= newTriagePass(policy.maxAutoResolvesPerPass);
+    pass ??= newTriagePass();
     const receipts = new Map<string, string>();
     return {
       mode: policy.mode, pass, asyncExecutors: true,
@@ -30135,29 +30137,34 @@ export function tickReadReverificationDeps(tickRead: Pick<TickReadFacts, "merged
 
 export function buildDaemonReadRefresher(options: {
   read: (input: { plan: Plan; previousProjection?: Array<[string, StatusProjection]> }) => Promise<ReadGeneration<TickReadFacts>>;
+  readForCatalogReselection?: (input: { plan: Plan; previousProjection?: Array<[string, StatusProjection]> }) => Promise<ReadGeneration<TickReadFacts>>;
   plan: () => Plan;
   previous: () => Map<string, StatusProjection> | undefined;
   invalidate: () => void;
-  publish: (snapshot: ReadGeneration<TickReadFacts>) => void;
+  publish: (snapshot: ReadGeneration<TickReadFacts>, purpose?: "catalog-reselection") => void;
   ledgerPath: string;
   statusPath: string;
   log: (step: string, extra?: Record<string, unknown>) => void;
   /** W1-T14644: told where this read's projection spent its time; a read that measured nothing tells nothing. */
   observePhases?: (phases: ProjectPlanPhases) => void;
-}): (plan?: Plan) => Promise<MergedSet> {
-  return async (plan = options.plan()) => {
-    options.invalidate();
+}): (plan?: Plan, purpose?: "catalog-reselection") => Promise<MergedSet> {
+  return async (plan = options.plan(), purpose) => {
+    if (purpose !== "catalog-reselection") options.invalidate();
     const previous = options.previous();
-    const snapshot = await options.read({ plan, previousProjection: previous ? [...previous] : undefined });
+    const read = purpose === "catalog-reselection" ? options.readForCatalogReselection ?? options.read : options.read;
+    const snapshot = await read({ plan, previousProjection: previous ? [...previous] : undefined });
     if (snapshot.facts.projectionPhases) options.observePhases?.(snapshot.facts.projectionPhases);
-    applyTickCreditUpdates(snapshot.facts, options.ledgerPath, options.log);
-    const stage = `${options.statusPath}.${process.pid}.tmp`;
-    mkdirSync(dirname(options.statusPath), { recursive: true });
-    writeFileSync(stage, JSON.stringify({ generated_at: new Date().toISOString(),
-      note: "Machine-owned projection derived from GitHub. tasks.yaml is never rewritten.",
-      tasks: Object.fromEntries(snapshot.facts.projection) }) + "\n");
-    renameSync(stage, options.statusPath);
-    options.publish(snapshot);
+    // A speculative catalog read supplies eligibility for this selection, without publishing durable status or credit.
+    if (purpose !== "catalog-reselection") {
+      applyTickCreditUpdates(snapshot.facts, options.ledgerPath, options.log);
+      const stage = `${options.statusPath}.${process.pid}.tmp`;
+      mkdirSync(dirname(options.statusPath), { recursive: true });
+      writeFileSync(stage, JSON.stringify({ generated_at: new Date().toISOString(),
+        note: "Machine-owned projection derived from GitHub. tasks.yaml is never rewritten.",
+        tasks: Object.fromEntries(snapshot.facts.projection) }) + "\n");
+      renameSync(stage, options.statusPath);
+    }
+    options.publish(snapshot, purpose);
     const merged = new Set(snapshot.facts.projection.filter(([, projection]) => projection.merged).map(([id]) => id));
     return (id) => merged.has(id);
   };
@@ -30267,13 +30274,18 @@ async function runInChildWithIntent(
   seams: { readMode?: () => RunChildMode; evidence?: () => RunChildModeEvidence; spawn?: typeof spawnRunChild; ports?: SpawnRunChildPorts },
 ): Promise<RunChildHandle | undefined> {
   const mode = runChildModeIsOn(seams.readMode, seams.evidence);
-  const inProcess = (reason: string): undefined => {
-    if (input.mayRunInProcess?.(reason) === false) {
-      throw new TaskAdmissionError(`restart decided: task ${input.taskId} was admitted to run as a child, and cannot run in-process (${reason})`);
-    }
-    return undefined;
+  const inProcess = (reason: string): Promise<undefined> | undefined => {
+    const finish = (flowHold: string | undefined): undefined => {
+      if (flowHold !== undefined) throw new TaskAdmissionError(flowHold);
+      if (input.mayRunInProcess?.(reason) === false) {
+        throw new TaskAdmissionError(`restart decided: task ${input.taskId} was admitted to run as a child, and cannot run in-process (${reason})`);
+      }
+      return undefined;
+    };
+    const flowHold = flowWorkerLaunchHold("implement");
+    return typeof flowHold === "object" ? flowHold.then(finish) : finish(flowHold);
   };
-  const fallback = (reason: string): undefined => {
+  const fallback = (reason: string): Promise<undefined> | undefined => {
     input.log(RUN_CHILD_FALLBACK_STEP, { task_id: input.taskId, reason });
     return inProcess(reason);
   };
@@ -34233,6 +34245,11 @@ export async function sweepEscalationTriage(
     const issues = io.issues ?? ghIssueGatewayAsync(owner, repo, { exec: (args) => ghTextAsync(args, {}, io.execAsync) });
     const open = await listRetirableEscalationIssuesAsync(issues);
     const { births, judgedStateKeys } = indexEscalationTriageHistory(history);
+    // The issue body is operator-editable and participates in `stateKey` below. Keep a separate,
+    // stable per-issue receipt so a body edit cannot make a successful auto-resolve run again.
+    const autoResolvedIssueUrls = new Set(history
+      .filter((row) => row.step === "escalation.auto_resolve_started" && typeof row.issue_url === "string")
+      .map((row) => row.issue_url as string));
     const nowMs = (io.clock ?? systemClock).now();
     const runtime = io.runtime ?? buildEscalationTriageRuntime(context);
     // W1-T9406: the evidence slice is refreshed off the loop before any candidate's evidence is read.
@@ -34246,8 +34263,15 @@ export async function sweepEscalationTriage(
       await ghTextAsync(["issue", "edit", url, "--repo", issueUrlRepository(url) ?? `${owner}/${repo}`, "--add-label", label,
         "--remove-label", label === "needs-human" ? "fleet-notice" : "needs-human"], {}, io.execAsync);
     });
+    // W1-T15408: an issue whose undo handoff GitHub refused is owed that handoff, never a second action.
+    for (const owed of pendingAutoResolveHandoffs(history)) {
+      if (io.dryRun || !open.some((issue) => issue.url === owed.issueUrl)) continue;
+      await retryAutoResolveHandoff(owed, { ledgerPath, runId, issues }, relabel, cfg.mode)
+        .catch((err: unknown) => log("sweep.escalation_triage.handoff_retry_failed", { issue_url: owed.issueUrl, reason: String(err) }));
+    }
     const candidates: StaleEscalationRejudgeCandidate[] = [];
     for (const issue of open) {
+      if (autoResolvedIssueUrls.has(issue.url)) continue;
       const birth = births.get(issue.url);
       if (!birth || typeof birth.ts !== "string" || !Number.isFinite(Date.parse(birth.ts))) continue;
       const subject = birth.triage_subject as Escalation;
@@ -46902,6 +46926,7 @@ type DetachedFixRuntimePorts = Partial<Pick<FixDispatchChildPorts, "hold" | "log
   readFixPressure?: SweepDeps["readFixPressure"];
   planPath?: string;
   planSnapshot?: (options: { allowStale?: boolean }) => SyncedPlan;
+  taskLookup?: TaskLookupOptions;
   config?: Config;
   github?: GitHub;
   readPr?: (args: string[]) => Promise<unknown>;
@@ -47014,17 +47039,25 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
       return { state: live.state, merged: typeof live.mergedAt === "string" && live.mergedAt !== "",
         ...(typeof live.headRefOid === "string" ? { headSha: live.headRefOid } : {}) };
     },
-    readTask: (taskId) => {
-      const plan = planNow();
-      const task = plan.byId.get(taskId);
-      if (task === undefined) return { found: false };
+    readTask: async (taskId) => {
+      const catalog = await timed("child-task-catalog", () => findReleasePlanInCatalogs(taskId, planNow(), {
+        stateDir: dirname(ledgerPath()), ...ports.taskLookup,
+      }, "fix-dispatch"));
+      if (catalog.outcome === "absent") return { found: false };
+      if (catalog.outcome === "unreadable") throw new Error("task catalog is unreadable (" + catalog.reason + ")");
+      if (catalog.outcome === "held") throw new Error("task catalog holds this task");
+      const plan = planMemo = catalog.plan;
+      const task = plan.byId.get(taskId)!;
       const projection = projections.get(taskId) ?? timed("child-plan-projection", () => projectTask(plan, taskId, { ledgerPath: ledgerPath(), github: ports.github ?? buildBatchedGithub(ownerName(), repoName()) }));
       projections.set(taskId, projection);
       const status = projection.get(taskId);
       if (!status || status.indeterminate) throw new Error(`task ${taskId}'s merge projection is unreadable`);
-      const digest = timed("child-context-digest", () => riskJudgePlanContextDigestFor(plan)({ taskId }));
+      const digest = timed("child-context-digest", () => catalog.catalog === "ops"
+        ? opsFixTaskContextDigest(task) : riskJudgePlanContextDigestFor(plan)({ taskId }));
       return { found: true, merged: status.merged,
-        retired: task.status === "blocked" && task.retirement !== undefined, ...(digest === undefined ? {} : { contextDigest: digest }) };
+        retired: task.status === "blocked" && task.retirement !== undefined,
+        ...(catalog.catalog === "ops" ? { requiresContextDigest: true as const } : {}),
+        ...(digest === undefined ? {} : { contextDigest: digest }) };
     },
     dispatcher: () => ports.dispatcher ? ports.dispatcher(planNow()) : (ports.buildEffects ?? buildSweepEffects)({ productionProgressJudge: true,
         owner: ownerName(), repo: repoName(), config: cfg(), ledgerPath: ledgerPath(), runId: ctx.runId,

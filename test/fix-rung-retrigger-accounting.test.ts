@@ -210,6 +210,7 @@ test("W1-T2403: a retrigger-shaped round is logged fix.retrigger (never fix.disp
   const retriggerLines = lines.filter((l) => l.step === "fix.retrigger");
   const dispatchLines = lines.filter((l) => l.step === "fix.dispatch");
   assert.equal(retriggerLines.length, 1, "exactly one fix.retrigger line — the empty/retrigger-named commit round");
+  assert.deepEqual(retriggerLines[0]?.dispatch_red, ["review:criterion A merges cleanly"]);
   assert.equal(dispatchLines.length, 1, "exactly one fix.dispatch line — the real-repair round");
   assert.equal(dispatchLines[0]?.strike, 1, "the real repair is strike 1, not strike 2 — the retrigger never advanced the count");
   assert.equal(issueCalls.length, 0, "the rung resolved — nothing escalated");
