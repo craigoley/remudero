@@ -21,7 +21,6 @@ import { join } from "node:path";
 
 import { systemClock } from "./clock.js";
 import type { AsyncGitRunner } from "./git-fetch-retry.js";
-import type { PreopenGateOptions } from "./preopen-gate.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 export const PRODUCER_AUDIT_METHOD = "git-grep-v1";
@@ -149,15 +148,15 @@ async function grepOrEmpty(git: AsyncGitRunner, args: string[]): Promise<string>
 }
 
 /**
- * Audit the build in `cwd` against origin/main: its committed, uncommitted and untracked changes. Never throws. Its seams
- * reuse the gate's own `readFile` and `clock`, plus an {@link AsyncGitRunner} run in the worktree (default {@link hostWorktreeGitAsync}: the gate runs on the
- * daemon loop, so it never blocks it on a synchronous git child).
+ * Audit the build in `cwd` against origin/main: its committed, uncommitted and untracked changes. Never throws. Its one
+ * seam is the {@link AsyncGitRunner} run in the worktree (default {@link hostWorktreeGitAsync}: the gate runs on the daemon
+ * loop, so it never blocks it on a synchronous git child).
  */
-export async function producerAudit(cwd: string, deps: Pick<PreopenGateOptions, "readFile" | "clock"> & { git?: AsyncGitRunner } = {}): Promise<ProducerAudit> {
-  const clock = deps.clock ?? systemClock;
+export async function producerAudit(cwd: string, gitRunner?: AsyncGitRunner): Promise<ProducerAudit> {
+  const clock = systemClock;
   const startedAt = clock.now();
-  const git: AsyncGitRunner = deps.git ?? ((args) => hostWorktreeGitAsync(cwd, args, { timeout: 20_000, maxBuffer: GREP_MAX_BUFFER }));
-  const readFile = deps.readFile ?? ((path: string) => readFileSync(join(cwd, path), "utf8"));
+  const git: AsyncGitRunner = gitRunner ?? ((args) => hostWorktreeGitAsync(cwd, args, { timeout: 20_000, maxBuffer: GREP_MAX_BUFFER }));
+  const readFile = (path: string) => readFileSync(join(cwd, path), "utf8");
   const done = (fields: { inputs: AuditedInput[] } | { reason: string }): ProducerAudit => {
     const durationMs = clock.now() - startedAt;
     return "inputs" in fields

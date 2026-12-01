@@ -31,8 +31,6 @@ function build(t: TestContext) {
   return repo;
 }
 
-const fixedClock = () => { let t = 1_000; return { now: () => (t += 5), date: () => new Date(t), iso: () => new Date(t).toISOString() } as never; };
-
 test("W1-T11257 criterion 1: the audit names a test-injected optional input with no production producer, and the one a production line supplies", async (t) => {
   const repo = build(t);
   // Committed: a new optional field that only the test supplies (the #16412 shape).
@@ -41,7 +39,7 @@ test("W1-T11257 criterion 1: the audit names a test-injected optional input with
   // Uncommitted: a production caller supplies onPhase. Untracked: the test that injects both.
   write(repo.dir, "src/lib/caller.ts", "import { widget } from \"./widget.js\";\nexport const run = () => widget({ size: 1, onPhase: (p) => console.log(p) });\n");
   write(repo.dir, "test/widget.test.ts", "widget({ size: 1, reviewLoad: 3, onPhase: () => {} });\n");
-  const audit = await producerAudit(repo.dir, { clock: fixedClock() });
+  const audit = await producerAudit(repo.dir);
   assert.equal(audit.audited, true, JSON.stringify(audit));
   assert.ok(audit.audited);
   assert.deepEqual(audit.inputs, [
@@ -77,23 +75,23 @@ test("W1-T11257 criterion 1: an unreadable change or a failed grep is unaudited 
     throw Object.assign(new Error("fatal: grep broke\nmore"), { code: 128, stderr: "fatal: grep broke" });
   };
   const fail = (error: unknown) => async (): Promise<string> => { throw error; };
-  const failed = await producerAudit("/nowhere", { git });
+  const failed = await producerAudit("/nowhere", git);
   assert.deepEqual(!failed.audited && failed.reason, "the producer grep failed: fatal: grep broke");
   // Exit 1 with no stderr is git grep's "no match": the input is audited and unproduced.
-  const none = await producerAudit("/nowhere", { git: (a) => a[0] === "grep" ? fail(Object.assign(new Error("exit 1"), { status: 1, stderr: "" }))() : git(a) });
+  const none = await producerAudit("/nowhere", (a) => a[0] === "grep" ? fail(Object.assign(new Error("exit 1"), { status: 1, stderr: "" }))() : git(a));
   assert.deepEqual(none.audited && none.inputs, [{ name: "x", declaredAt: "src/lib/a.ts:1", producer: null }]);
   // The importer grep (-o) failing is its own unaudited reason; a producer outside the declaring module's reach is not one.
   const firstGrep = (a: string[]) => a[0] === "grep" && !a.includes("-o") ? Promise.resolve("src/lib/a.ts:9:  f({ x: 1 });\nsrc/far.ts:3:  g({ x: 2 });\n") : git(a);
-  const importerFailed = await producerAudit("/nowhere", { git: (a) => a.includes("-o") ? fail(new Error("fatal: importer"))() : firstGrep(a) });
+  const importerFailed = await producerAudit("/nowhere", (a) => a.includes("-o") ? fail(new Error("fatal: importer"))() : firstGrep(a));
   assert.deepEqual(!importerFailed.audited && importerFailed.reason, "the importer grep failed: fatal: importer");
-  const reached = await producerAudit("/nowhere", { git: (a) => a.includes("-o") ? Promise.resolve("src/near.ts:/a.js\n:junk\n") : firstGrep(a) });
+  const reached = await producerAudit("/nowhere", (a) => a.includes("-o") ? Promise.resolve("src/near.ts:/a.js\n:junk\n") : firstGrep(a));
   assert.deepEqual(reached.audited && reached.inputs, [{ name: "x", declaredAt: "src/lib/a.ts:1", producer: "src/lib/a.ts:9" }]);
-  const unreached = await producerAudit("/nowhere", { git: (a) => a.includes("-o") ? Promise.resolve("") : a[0] === "grep" ? Promise.resolve("src/far.ts:3:  g({ x: 2 });\n") : git(a) });
+  const unreached = await producerAudit("/nowhere", (a) => a.includes("-o") ? Promise.resolve("") : a[0] === "grep" ? Promise.resolve("src/far.ts:3:  g({ x: 2 });\n") : git(a));
   assert.deepEqual(unreached.audited && unreached.inputs, [{ name: "x", declaredAt: "src/lib/a.ts:1", producer: null }]);
   // A throw that is not an Error still yields a reason.
-  const odd = await producerAudit("/nowhere", { git: fail("boom") });
+  const odd = await producerAudit("/nowhere", fail("boom"));
   assert.deepEqual(!odd.audited && odd.reason, "the build's change is unreadable: boom");
-  const oddGrep = await producerAudit("/nowhere", { git: (a) => a[0] === "grep" ? fail("grep boom")() : git(a) });
+  const oddGrep = await producerAudit("/nowhere", (a) => a[0] === "grep" ? fail("grep boom")() : git(a));
   assert.deepEqual(!oddGrep.audited && oddGrep.reason, "the producer grep failed: grep boom");
 });
 
