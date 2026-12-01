@@ -10,7 +10,7 @@ import { homedir } from "node:os";
 import { checksStateFromRollup, currentReviewSignal, reportReviewPhase, withheldReviewRefusalRow, readHostedFixProofResults, type HostedFixProofReader } from "../../lib/sweep.js";
 import { MOVER_BRANCH_PREFIX, movedFromCommit, parseMoverReceipts, verifyMoverRemoval, type MoverOpsRead, verifyMoverRemovalPublic, type MoverRemovalVerdict, parseReviewerHistoryEvidence, parseWhitelistedProof, reviewRowNamesPr, resolveProofTestPath, resolveNameFilteredCandidatesAsync, publicTaskHoldDescription, taskHoldRefusal, type TaskHoldReading } from "../../lib/review.js";
 import { extractReviewFindings, recordReviewFindings, type FindingCapture } from "../../lib/review-findings.js";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isWorkerProviderId, loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
@@ -28,7 +28,7 @@ import { resolveInstallRoot } from "../../lib/install-root.js";
 import { escalate, ghIssueGatewayAsync, tryEscalateAsync, type AsyncIssueGateway } from "../../lib/escalate.js";
 import { combinedStatusRestArgs, compareRestArgs, mapRestPr, rollupForAsync, tryFetchReviewReuseFacts, type ReviewReuseFacts, type RestPullRow } from "../../lib/open-prs-rest.js";
 import { ghJsonAsync, ghLinesAsync, ghTextAsync } from "../../lib/github-transport.js";
-import { appendLedger, REVIEW_LANE_ABORTED_STEP } from "../../lib/ledger.js";
+import { appendLedger, ledgerRotationLockPath, REVIEW_LANE_ABORTED_STEP, tryAcquireRotationLock } from "../../lib/ledger.js";
 import { NO_CRITERIA_FAIL_SUMMARY, NO_CRITERIA_REVIEWER_OUTCOME, requiredSemanticDecisionDigest } from "../../lib/required-semantic-review.js";
 import { deriveTaskClass } from "../../lib/task-class.js";
 import { withReceiptWork } from "../../lib/benchmark-run.js";
@@ -36,7 +36,7 @@ import { classifyReviewOutcome, DOWNGRADE_UNCLASSIFIED, recordedReviewVerdictLin
 import { type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
 import { observeAdmissionDisposition } from "../../lib/action-executor.js";
-import { ledgerRowsFor, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords } from "../../lib/ledger-union.js";
+import { ledgerLivePath, ledgerRowsFor, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords } from "../../lib/ledger-union.js";
 import { defaultGitRunnerAsync, visibleCriteria, type AcceptanceCriterion, DEFAULT_RISK, type TaskRisk } from "../../lib/plan.js";
 import { planDestinationRepository } from "../../lib/plan-destination.js";
 import { landReviewFindingsAsync, reviewFindingsRelPath, type LandFeedbackResult } from "../../lib/feedback-landing.js";
@@ -675,6 +675,32 @@ export async function unclassifiedHoldRecorded(ledgerPath: string | undefined, h
     if (rotations.length === read.archiveFiles.length && rotations.every((entry, i) => entry.path === read.archiveFiles[i])) return false;
   }
   return true; // Repeated rotation leaves history uncertain, just like an unreadable ledger.
+}
+
+async function readVerdictFlipHistory(
+  stateDir: string, query: Parameters<typeof ledgerRowsFor>[1], signal?: AbortSignal,
+): Promise<{ rows: Record<string, unknown>[] } | { reason: string }> {
+  const livePath = ledgerLivePath(stateDir);
+  const lockPath = ledgerRotationLockPath(livePath);
+  const liveIdentity = () => {
+    const stat = statSync(livePath, { bigint: true, throwIfNoEntry: false });
+    return stat && `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    // Take the identity after any previous rotation has drained late appends from the old inode.
+    // Release before scanning archives so concurrent appends can still trigger rotation.
+    const release = tryAcquireRotationLock(lockPath);
+    if (!release) return { reason: "the review ledger is being rotated or compacted" };
+    let before: ReturnType<typeof liveIdentity>;
+    try { before = liveIdentity(); } finally { release(); }
+    const history = await ledgerRowsFor(stateDir, query, { refuseIncomplete: true, signal });
+    // A swap after the archive listing can hide rows from both reads. Retry the entire union,
+    // including the manifest selection and dedupe, if the live inode was replaced.
+    if (before !== liveIdentity()) continue;
+    if (history.ok) return { rows: history.rows };
+    return { reason: `review ledger history is unreadable: ${history.unread.join(", ")}` };
+  }
+  return { reason: "the review ledger changed during both reads" };
 }
 
 /**
@@ -1887,10 +1913,22 @@ export async function runReview(host: ReviewCommandHost, args: {
   // digest so the next run judges a fresh sample even after rotation removes that tie from the live file.
   const flipPrNumber = reviewPrNumber(prUrl);
   const flipHoldStep = reviewerShadowStep("review.semantic_incomplete", args.shadow === true);
-  const priorVerdictFlipRows = inputDigest === undefined ? [] : (await ledgerRowsFor(dirname(args.ledgerPath), {
+  const flipHistory = inputDigest === undefined ? { rows: [] } : await readVerdictFlipHistory(dirname(args.ledgerPath), {
     prNumbers: flipPrNumber === undefined ? undefined : [flipPrNumber],
     steps: args.shadow ? [flipHoldStep] : ["review.posted", flipHoldStep],
-  })).rows.filter(row => row.pr_url === prUrl && row.head_sha === headSha && row.review_input_digest === inputDigest);
+  }, signal);
+  if ("reason" in flipHistory) {
+    log("review.stood_down", { context: REVIEW_CONTEXT, state: "pending", head_sha: headSha, pr_url: prUrl, reason: flipHistory.reason });
+    say(`remudero-review: verdict WITHHELD for ${headSha.slice(0, 7)} — ${flipHistory.reason}`);
+    reportPhase("posted");
+    return {
+      state: "pending", criteria: [], testTheater: false, summary: `review stood down: ${flipHistory.reason}`,
+      floorDegraded: false, capped: false, keywordOnly: false, planOnly: false,
+      headSha, reviewerOutcome: "not_attempted_verdict_history_unreadable", verdictWithheld: flipHistory.reason,
+    };
+  }
+  const priorVerdictFlipRows = flipHistory.rows.filter(row =>
+    row.pr_url === prUrl && row.head_sha === headSha && row.review_input_digest === inputDigest);
   const tiebreaks = priorVerdictFlipRows.filter(row => row.step === flipHoldStep && row.reason === VERDICT_FLIP_TIEBREAK &&
     row.review_contract_digest === contractDigest).length;
   if (tiebreaks > 0) decisionDigest = `v2:${createHash("sha256").update(`${decisionDigest}\0verdict-flip-tiebreak:${tiebreaks}`, "utf8").digest("hex")}`;
@@ -3008,10 +3046,15 @@ export async function runReview(host: ReviewCommandHost, args: {
     ? opsReviewCommentBody(verdict.state, task.acceptance ?? [], verdict.criteria)
     : parts.join("\n\n---\n\n");
   // Ops comments keep the acceptance-only body. Older marked ops comments compare by that same text.
-  const body = opsComment ? comment : `${comment}\n\n${reviewWriterMarker(args.runId, inputDigest, codeSha)}`;
-  postReviewCommentGuarded(prUrl, body, { commitSha: headSha, ...(opsComment ? {
-    compareBody: value => REVIEW_WRITER_MARKER.test(value) ? value.replace(REVIEW_WRITER_MARKER, "").trimEnd() : value,
-  } : {}) });
+  if (opsComment) {
+    postReviewCommentGuarded(prUrl, comment, {
+      commitSha: headSha,
+      compareBody: value => REVIEW_WRITER_MARKER.test(value) ? value.replace(REVIEW_WRITER_MARKER, "").trimEnd() : value,
+    });
+  } else {
+    const body = `${comment}\n\n${reviewWriterMarker(args.runId, inputDigest, codeSha)}`;
+    postReviewCommentGuarded(prUrl, body, { commitSha: headSha });
+  }
   // W1-T63/P10-a: the console summary distinguishes a completed review from a
   // floor-only one (reviewer never attempted, or attempted but walled/failed).
   // W1-T65/P15: and now names how many criteria the FLOOR itself OBSERVED

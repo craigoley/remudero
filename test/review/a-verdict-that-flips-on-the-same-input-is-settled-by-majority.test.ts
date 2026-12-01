@@ -5,11 +5,12 @@
  * across 560 multi-verdict (PR, head, input) groups in the core ledger union. Operator card, 2026-11-30 14:51Z.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import * as reviewCommand from "#src/cli/commands/review.js";
-import { appendLedger, MAX_RETAINED_LINES_PER_STEP, REVIEW_POSTED_RETAINED_ROWS, rotateLedger } from "#src/lib/ledger.js";
+import { appendLedger, ledgerRotationLockPath, MAX_RETAINED_LINES_PER_STEP, REVIEW_POSTED_RETAINED_ROWS, rotateLedger, tryAcquireRotationLock } from "#src/lib/ledger.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { classifyReviewOutcome, reviewReplayInputDigest, type ReviewReplayInput } from "#src/lib/review-outcome-class.js";
 import * as review from "#src/lib/review.js";
@@ -69,6 +70,7 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
   repo.git("commit", "-qm", "fixture proof");
   const head = repo.git("rev-parse", "HEAD");
   const prUrl = "https://github.com/acme/remudero/pull/1";
+  const createdAt = new Date().toISOString();
   const shim = ghShim([
     { when: "pulls/1/reviews", stdout: "[]" },
     ...[1, 2].map(number => ({ when: `pulls/${number}`,
@@ -136,7 +138,10 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
       reviewerClockBoundMs: 120_000, headCheckoutDir: repo.dir, ledgerPath, runId,
       disarm: () => "not-armed", arm: () => ({ armed: false, reason: "fixture" }),
     } as never);
-    const verdict = opts.catalog === "ops" ? await withLiveWritesAllowed(run) : await run();
+    // The admitting lane supplies the PR's creation time. Earlier live-first lookups already
+    // read live synchronously and can bound their archive scan without opening live again.
+    const inReviewLane = () => review.reviewLanePr.run({ prUrl: subject, createdAt }, run);
+    const verdict = opts.catalog === "ops" ? await withLiveWritesAllowed(inReviewLane) : await inReviewLane();
     const rows = readLedgerLines(ledgerPath);
     const failure = posted(rows).findLast(row => row.run_id === runId && row.state === "failure" && row.pr_url === subject);
     if (failure) failuresByPr.set(subject, failure);
@@ -157,18 +162,34 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
 const posted = (rows: Record<string, unknown>[]) => rows.filter(row => row.step === "review.posted");
 const held = (rows: Record<string, unknown>[]) => rows.filter(row => row.step === "review.semantic_incomplete" && row.reason === review.VERDICT_FLIP_TIEBREAK);
 
-function rotatePastReviewCap(ledgerPath: string, step: "review.posted" | "review.semantic_incomplete", plain = false): void {
+function fillReviewCap(ledgerPath: string, step: "review.posted" | "review.semantic_incomplete"): void {
   const cap = step === "review.posted" ? REVIEW_POSTED_RETAINED_ROWS : MAX_RETAINED_LINES_PER_STEP;
   for (let index = 0; index < cap; index++) {
     appendLedger(ledgerPath, { run_id: `rotation-noise-${index}`, task_id: "rotation-noise", step,
       state: "failure", pr_url: `https://github.com/acme/remudero/pull/${index + 10}`, head_sha: "noise" });
   }
-  const rotation = rotateLedger(ledgerPath, {
-    ceilingBytes: statSync(ledgerPath).size - 1, smoothingWindowMs: 0,
-    ...(plain ? { archiveFsDeps: { gzipSync: () => { throw new Error("fixture compression failure"); } } } : {}),
+}
+
+async function rotateAtLiveOpen<T>(t: TestContext, ledgerPath: string, rotate: () => void, review: () => Promise<T>, count = 1): Promise<T> {
+  const open = fs.createReadStream;
+  let rotations = 0;
+  const intercept = t.mock.method(fs, "createReadStream", (...args: Parameters<typeof open>) => {
+    // The real keyed reader has selected archives by the time it opens the live stream.
+    if (args[0] === ledgerPath && rotations < count) {
+      rotate();
+      rotations++;
+    }
+    return open(...args);
   });
-  assert.equal(rotation.rotated, true);
-  assert.match(rotation.archivePath!, plain ? /\.ndjson$/ : /\.ndjson\.gz$/);
+  syncBuiltinESMExports();
+  try {
+    const result = await review();
+    assert.equal(rotations, count, "production rotation ran between archive selection and opening live");
+    return result;
+  } finally {
+    intercept.mock.restore();
+    syncBuiltinESMExports();
+  }
 }
 
 test("W1-T15409 criterion 1: a re-review that flips a verdict on the same input is withheld, and the majority of three is posted", async (t) => {
@@ -184,19 +205,29 @@ test("W1-T15409 criterion 1: a re-review that flips a verdict on the same input 
   appendLedger(ledgerPath, { ...original, run_id: "recovered", status_recovered: true });
   appendLedger(ledgerPath, original);
   assert.equal(posted(readLedgerLines(ledgerPath)).length, 4, "the ledger contains the original and three replayed or re-appended rows");
-  rotatePastReviewCap(ledgerPath, "review.posted");
-  const livePosts = posted(readLedgerLines(ledgerPath));
-  assert.ok(livePosts.every(row => row.pr_url !== firstPost.pr_url), "production rotation moved all four rows out of live history");
-  const preTiePosts = livePosts.length;
-  const second = await drive(PASS, { ...opts, report: "\nnew decision" });
+  fillReviewCap(ledgerPath, "review.posted");
+  const second = await rotateAtLiveOpen(t, ledgerPath, () => {
+    appendLedger(ledgerPath, { run_id: "rotation-trigger", task_id: "rotation-noise", step: "noise" },
+      { ceilingBytes: statSync(ledgerPath).size });
+  }, () => drive(PASS, { ...opts, report: "\nnew decision" }));
+  assert.ok(fs.readdirSync(dirname(ledgerPath)).some(name => name.endsWith(".ndjson.gz")));
   assert.equal(second.verdict.verdictWithheld, review.VERDICT_FLIP_TIEBREAK, "the archived FAIL ties the new PASS");
-  assert.equal(posted(second.rows).length, preTiePosts, "the flipped sample posts nothing");
-  assert.deepEqual(held(second.rows).map(row => row.flip_met), [[true]], "the withheld sample is kept for the next review");
-  rotatePastReviewCap(ledgerPath, "review.semantic_incomplete", true);
-  assert.equal(held(readLedgerLines(ledgerPath)).length, 0, "production rotation moved the tie to a plain archive");
-  const third = await drive(PASS, opts);
-  assert.equal(third.verdict.decisionDisposition, "computed");
+  assert.ok(posted(second.rows).every(row => row.pr_url !== firstPost.pr_url),
+    "rotation moved all four rows out of live history and the flipped sample posts nothing");
+  const preTiePosts = posted(second.rows).length;
+  const ties = held(second.rows);
+  assert.deepEqual(ties.map(row => row.flip_met), [[true]], "the withheld sample is kept for the next review");
+  fillReviewCap(ledgerPath, "review.semantic_incomplete");
+  const third = await rotateAtLiveOpen(t, ledgerPath, () => {
+    rotateLedger(ledgerPath, {
+      ceilingBytes: statSync(ledgerPath).size - 1, smoothingWindowMs: 0,
+      archiveFsDeps: { gzipSync: () => { throw new Error("fixture compression failure"); } },
+    });
+  }, () => drive(PASS, opts));
+  assert.ok(fs.readdirSync(dirname(ledgerPath)).some(name => name !== "ledger.ndjson" && /^ledger\..+\.ndjson$/.test(name)));
+  assert.ok(held(third.rows).every(row => row.run_id !== ties[0]!.run_id), "production rotation moved the tie to a plain archive");
   assert.notEqual(third.verdict.reviewDecisionDigest, first.verdict.reviewDecisionDigest, "the archived tie changes the replay key");
+  assert.equal(third.verdict.decisionDisposition, "computed");
   assert.equal(prompts.length, 3);
   assert.equal(third.verdict.verdictWithheld, undefined);
   assert.equal(third.verdict.state, "success", "two of three samples read met");
@@ -216,6 +247,36 @@ test("W1-T15409 criterion 1: the majority also holds a flipped pass to failure, 
   assert.equal(third.verdict.state, "failure", "two of three samples read unmet");
   const fourth = await drive(PASS);
   assert.equal(fourth.verdict.verdictWithheld, review.VERDICT_FLIP_TIEBREAK, "four samples tie again: one more review, never a coin flip");
+});
+
+test("an incomplete verdict history leaves the review pending", async (t) => {
+  const { drive, ledgerPath, prompts } = reviewFixture(t, CRITERION);
+  const release = tryAcquireRotationLock(ledgerRotationLockPath(ledgerPath));
+  assert.ok(release);
+  try {
+    const busy = await drive(PASS);
+    assert.equal(busy.verdict.state, "pending");
+    assert.match(busy.verdict.verdictWithheld!, /ledger is being rotated or compacted/);
+  } finally {
+    release();
+  }
+
+  const corrupt = join(dirname(ledgerPath), "ledger.corrupt.ndjson.gz");
+  writeFileSync(corrupt, "not a gzip archive");
+  const unreadable = await drive(PASS);
+  assert.equal(unreadable.verdict.state, "pending");
+  assert.match(unreadable.verdict.verdictWithheld!, /ledger history is unreadable/);
+  unlinkSync(corrupt);
+
+  const unstable = await rotateAtLiveOpen(t, ledgerPath, () => {
+    appendLedger(ledgerPath, { run_id: "concurrent-rotation", task_id: "rotation-noise", step: "noise" });
+    const rotation = rotateLedger(ledgerPath, { ceilingBytes: statSync(ledgerPath).size - 1, smoothingWindowMs: 0 });
+    assert.equal(rotation.rotated, true);
+  }, () => drive(PASS), 2);
+  assert.equal(unstable.verdict.state, "pending");
+  assert.match(unstable.verdict.verdictWithheld!, /ledger changed during both reads/);
+  assert.equal(prompts.length, 0);
+  assert.equal(posted(unstable.rows).length, 0);
 });
 
 test("W1-T15409 criterion 2: a re-review that agrees, or a first review, posts exactly as before", async (t) => {
