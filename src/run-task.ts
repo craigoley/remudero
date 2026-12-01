@@ -1389,6 +1389,7 @@ import { cashInvoiceAccounts, costExportDigest, newestCostExportAsync, readCashI
   recordCashInvoiceVerdicts, type CashInvoiceReconciliation, type CostExportSource } from "./lib/cash-invoice-reconcile.js";
 import { askDecisionModel, decisionsCommand } from "./lib/decision-model.js";
 import { judgeReplayCommand, parseJudgeReplayLane, replayJudgeCorpus } from "./lib/judge-replay-batch.js";
+import { growPrivateRiskReplayAtMeasurement } from "./lib/judge-calibration.js";
 import { printedReviewTriageScores, reviewTriageCandidates, triagePullRequest } from "./lib/review-triage.js";
 import {
   PROGRESS_WATCHDOG_READ_STEPS,
@@ -23390,6 +23391,7 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       });
       // W1-T9695: the plan-reconcile landing the report started; a refused one throws and the cadence records it.
       await planReconcile?.settled();
+      await growPrivateRiskReplayAtMeasurement(config, cadenceClock, repoRoot);
       // W1-T12145: the reviewer scored against known answers, after the report wrote this fire's outcome rows. It refuses
       // with a row rather than spend outside the idle gate or the evaluator cap; a shadow case review publishes nothing.
       await scoreReviewersAgainstKnownAnswers((deps.reviewerCalibration ?? buildReviewerCalibrationPorts)(config, cadenceClock));
