@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { lightPassFixAdmitted, runDaemon, type DaemonDeps, type LightPassScope, type ReviewAdmissionGate, type SignalDrain } from "#src/lib/daemon.js";
-import { loadPlan, type Plan } from "#src/lib/plan.js";
+import { loadPlan, loadPlanFromYaml, type Plan } from "#src/lib/plan.js";
 import { stoppedCycleRow } from "#src/lib/restart-cycle.js";
 import { currentReviewSignal, detachSweepAction, drainDetachedSweepActions, trackInFlightReview } from "#src/lib/sweep.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
@@ -152,6 +152,127 @@ test("W1-T15427 criterion 1: a SIGTERM drains the in-flight review on a bound de
     await drainDetachedSweepActions();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/** Three independent build tasks, `files:`-disjoint, so two lanes run A and B together and C is the refill's pick. */
+const threeTasks = (): Plan => loadPlanFromYaml(["A", "B", "C"].map(id =>
+  `- id: ${id}\n  title: ${id}\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n  files: [src/${id}.ts]\n`).join(""),
+"fixture");
+const failed = (id: string) => ({ taskId: id, runId: `${id}-run`, merged: false, verdict: "failed" as const, costUsd: 0 });
+const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+/** The daemon deps every build-lane case shares: the real loop and lane pool, with the signal handed in by the test. */
+function signalLaneDeps(rows: Row[], prior: Row[], onDrain: (drain: SignalDrain) => void): Partial<DaemonDeps> {
+  return {
+    ...hostIndependentDaemonDeps(),
+    now: () => new Date(),
+    readLedgerLines: () => [...prior, ...rows].map(r => JSON.stringify(r)),
+    refreshMerged: () => () => false,
+    checkStop: () => undefined,
+    registerSignalDrain: (registered) => { onDrain(registered); return () => {}; },
+    log: (step, fields = {}) => { rows.push({ ts: iso(Date.now()), step, ...fields }); },
+    sleep: async () => { await pause(1); },
+    sleepUntilSweepWake: async () => { await pause(1); return "timeout"; },
+  };
+}
+
+test("W1-T15427 criterion 1: a SIGTERM drains the in-flight review on a bound derived from measured work, and refills no build lane past the signal", async () => {
+  // #21395 review: two lanes run A and B; the signal comes; A ends while the drain still waits on its review. Before
+  // the fix the freed lane refilled with C (dispatch.lane_refilled), a run the exit after the drain then killed.
+  const bootMs = Date.now() - 60_000;
+  const prior: Row[] = [{ ts: iso(bootMs), step: "daemon.boot", run_id: "DAEMON-old" }, ...measuredReviews(bootMs)];
+  const rows: Row[] = [];
+  let drain: SignalDrain | undefined;
+  let settledDrain = false;
+  let finishReview!: () => void;
+  const review = trackInFlightReview(() => new Promise<void>(resolve => { finishReview = resolve; }),
+    { prNumber: 44, kind: "review", admittedAtMs: Date.now() });
+  const started: string[] = [];
+  try {
+    const result = await runDaemon(threeTasks(), {
+      ...signalLaneDeps(rows, prior, (registered) => { drain = registered; }),
+      runOne: async (id) => {
+        started.push(id);
+        if (id === "A") {
+          await pause(5); // B is running beside A before the signal.
+          rows.push({ ts: iso(Date.now()), step: "daemon.signal_exit", signal: "SIGTERM", drain: "begun" });
+          void drain!("SIGTERM").then(() => { settledDrain = true; });
+          setTimeout(finishReview, 100);
+          await pause(10); // A ends while the drain still waits on the review.
+        } else await pause(200);
+        return failed(id);
+      },
+    } as DaemonDeps, { pollIntervalMs: 1, freshnessMaxDrainWaitMs: 1, laneCount: 2 });
+    assert.deepEqual(started, ["A", "B"], "the lane A freed starts nothing during the drain");
+    assert.deepEqual(rows.filter(r => r.step === "dispatch.lane_refilled" || r.step === "dispatch.lane_grow"), []);
+    const heldA = rows.find(r => r.step === "dispatch.lane_refill_held" && r.finished_task === "A");
+    assert.match(String(heldA?.reason), /^signal drain: SIGTERM received/, "the held row names the signal drain");
+    assert.ok(rows.some(r => r.step === "daemon.signal_drain.completed"));
+    assert.ok(settledDrain, "the drain settled before the loop returned");
+    assert.equal(result.stopReason, "stopped");
+    assert.match(result.stopDetail ?? "", /SIGTERM received; drained/);
+  } finally {
+    finishReview();
+    await review;
+  }
+});
+
+test("W1-T15427 criterion 1: a SIGTERM drains the in-flight review on a bound derived from measured work, and a tick past its loop-head check starts no lane", async () => {
+  // #21395 review: a signal during the tick's merged-set read, after the loop head's signal check, started A, B and C.
+  const rows: Row[] = [];
+  let drain: SignalDrain | undefined;
+  let signalled = false;
+  const started: string[] = [];
+  const result = await runDaemon(threeTasks(), {
+    ...signalLaneDeps(rows, [{ ts: iso(Date.now() - 60_000), step: "daemon.boot", run_id: "DAEMON-old" }],
+      (registered) => { drain = registered; }),
+    refreshMergedAsync: async () => {
+      if (drain && !signalled) {
+        signalled = true;
+        rows.push({ ts: iso(Date.now()), step: "daemon.signal_exit", signal: "SIGTERM", drain: "begun" });
+        void drain("SIGTERM");
+      }
+      return () => false;
+    },
+    runOne: async (id) => { started.push(id); return failed(id); },
+  } as DaemonDeps, { pollIntervalMs: 1, laneCount: 3 });
+  assert.ok(signalled, "the signal came during the tick's merged-set read");
+  assert.deepEqual(started, [], "no build lane starts once the signal is in");
+  assert.ok(rows.some(r => r.step === "daemon.admission_held" && r.surface === "dispatch" && r.control === "SIGNAL"),
+    "the dispatch gate names the signal drain as its hold");
+  assert.equal(result.stopReason, "stopped");
+  assert.match(result.stopDetail ?? "", /SIGTERM received; drained/);
+});
+
+test("W1-T15427 criterion 1: a SIGTERM drains the in-flight review on a bound derived from measured work, and a refill read in flight at the signal starts nothing", async () => {
+  // The refill's own reads are awaited: a signal that lands inside them still holds the lane it was choosing for.
+  const rows: Row[] = [];
+  let drain: SignalDrain | undefined;
+  let aEnded = false;
+  let signalled = false;
+  const started: string[] = [];
+  const result = await runDaemon(threeTasks(), {
+    ...signalLaneDeps(rows, [{ ts: iso(Date.now() - 60_000), step: "daemon.boot", run_id: "DAEMON-old" }],
+      (registered) => { drain = registered; }),
+    refreshMergedAsync: async () => {
+      if (aEnded && !signalled) {
+        signalled = true;
+        rows.push({ ts: iso(Date.now()), step: "daemon.signal_exit", signal: "SIGTERM", drain: "begun" });
+        void drain!("SIGTERM");
+      }
+      return () => false;
+    },
+    runOne: async (id) => {
+      started.push(id);
+      if (id === "A") { await pause(5); aEnded = true; } else await pause(100);
+      return failed(id);
+    },
+  } as DaemonDeps, { pollIntervalMs: 1, laneCount: 2 });
+  assert.ok(signalled, "the signal came while the lane A freed was reading for its refill");
+  assert.deepEqual(started, ["A", "B"], "the refill chosen across the signal never starts");
+  const heldA = rows.find(r => r.step === "dispatch.lane_refill_held" && r.finished_task === "A");
+  assert.match(String(heldA?.reason), /signal drain: SIGTERM received/);
+  assert.equal(result.stopReason, "stopped");
 });
 
 /** A review that settles only when its drain aborts it, beside a detached fix that settles on its own abort. */
