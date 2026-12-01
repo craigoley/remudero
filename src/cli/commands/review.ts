@@ -748,8 +748,9 @@ export function standingReviewFailureFromHistory(statuses: readonly unknown[], r
   const marker = REVIEW_WRITER_MARKER.exec(body);
   const named = (value: string | undefined): string | undefined => value === undefined || value === "none" ? undefined : value;
   const unmet: { claim: string; reason: string }[] = [];
+  const opsComment = body.startsWith("**remudero-review=failure** — detailed evidence retained on host");
   for (const line of body.split(/\r?\n---\s*(?:\r?\n|$)/)[0]!.split(/\r?\n/)) {
-    const item = /^(?:\d+\.|-)\s+(.+)$/.exec(line);
+    const item = (opsComment ? /^- (?:FAIL|UNDETERMINED): (.+)$/ : /^(?:\d+\.|-)\s+(.+)$/).exec(line);
     if (item) unmet.push({ claim: item[1]!.trim(), reason: "" });
     else if (unmet.length > 0 && /^\s+\S/.test(line)) unmet.at(-1)!.reason += `${line.trim().replace(/^- /, "")}\n`;
   }
@@ -1710,6 +1711,14 @@ export async function runReview(host: ReviewCommandHost, args: {
   // eligible for retry and withhold terminal publication.
   const inputBody = args.reviewInputBody ?? (args.reportIsSubstitute ? undefined : report);
   const inputDigest = inputBody === undefined ? undefined : reviewInputDigest(headSha, inputBody);
+  const contractDigest = reviewContractDigest({
+    taskId: task.id,
+    acceptance: task.acceptance ?? [],
+    declaredFiles: task.files,
+    risk: task.risk,
+    budgetUsd: task.budget_usd ?? args.budgetUsd,
+    ...narrative,
+  });
   // W1-T15005: daemon task reviews call runReview directly, without reviewCommand's claim hook, and their pending claim
   // names this process's pid, which the sweep sharing this process cannot judge. Hold the exact head from before that
   // claim until every return or throw from this attempt has settled. Holds are counted, so the hold an enclosing
@@ -1878,7 +1887,8 @@ export async function runReview(host: ReviewCommandHost, args: {
       keep: (line) => line.includes(headSha) && line.includes(VERDICT_FLIP_TIEBREAK) })).rawLines.filter((line) => {
       // The union's exact step filter already verified each line as a JSON object.
       const row = JSON.parse(line) as Record<string, unknown>;
-      return row.reason === VERDICT_FLIP_TIEBREAK && row.head_sha === headSha && row.review_input_digest === inputDigest;
+      return row.reason === VERDICT_FLIP_TIEBREAK && row.pr_url === prUrl && row.head_sha === headSha &&
+        row.review_input_digest === inputDigest && row.review_contract_digest === contractDigest;
     }).length;
     if (tiebreaks > 0) decisionDigest = `v2:${createHash("sha256").update(`${decisionDigest}\0verdict-flip-tiebreak:${tiebreaks}`, "utf8").digest("hex")}`;
   }
@@ -2424,14 +2434,6 @@ export async function runReview(host: ReviewCommandHost, args: {
   // A changed engine or task narrative is new information, not an unchanged review.
   // Missing recorded identity cannot certify that the prior verdict judged these inputs.
   // The stability rule remains asymmetric; an improved verdict always proceeds.
-  const contractDigest = reviewContractDigest({
-    taskId: task.id,
-    acceptance: task.acceptance ?? [],
-    declaredFiles: task.files,
-    risk: task.risk,
-    budgetUsd: task.budget_usd ?? args.budgetUsd,
-    ...narrative,
-  });
   const prior = args.ledgerPath && inputDigest !== undefined
     ? priorReviewVerdictFromLedger(priorReviewRows().filter((line) => line.review_input_digest === inputDigest), task.id, args.prUrl)
     : undefined;
@@ -2998,9 +3000,10 @@ export async function runReview(host: ReviewCommandHost, args: {
   const followUpSection = followUpFindingsSection(followUps.filter((f) => verdict.criteria[f.criterion - 1]?.holdout !== true));
   if (followUpSection) parts.push(followUpSection);
   // Ops publication permits only acceptance text; derived reasons, proof output and scope stay local.
-  const body = task.catalog === "ops"
+  const comment = task.catalog === "ops"
     ? opsReviewCommentBody(verdict.state, task.acceptance ?? [], verdict.criteria)
-    : `${parts.join("\n\n---\n\n")}\n\n${reviewWriterMarker(args.runId, inputDigest, codeSha)}`;
+    : parts.join("\n\n---\n\n");
+  const body = `${comment}\n\n${reviewWriterMarker(args.runId, inputDigest, codeSha)}`;
   postReviewCommentGuarded(prUrl, body, { commitSha: headSha });
   // W1-T63/P10-a: the console summary distinguishes a completed review from a
   // floor-only one (reviewer never attempted, or attempted but walled/failed).

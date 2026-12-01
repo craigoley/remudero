@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import * as reviewCommand from "#src/cli/commands/review.js";
 import { appendLedger } from "#src/lib/ledger.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { classifyReviewOutcome, reviewReplayInputDigest, type ReviewReplayInput } from "#src/lib/review-outcome-class.js";
 import * as review from "#src/lib/review.js";
 import * as health from "#src/lib/reviewer-health.js";
@@ -70,7 +71,8 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
   const prUrl = "https://github.com/acme/remudero/pull/1";
   const shim = ghShim([
     { when: "pulls/1/reviews", stdout: "[]" },
-    { when: "pulls/1", stdout: JSON.stringify({ number: 1, html_url: prUrl, state: "open", merged_at: null, head: { ref: "b", sha: head } }) },
+    ...[1, 2].map(number => ({ when: `pulls/${number}`,
+      stdout: JSON.stringify({ number, html_url: prUrl.replace(/1$/, String(number)), state: "open", merged_at: null, head: { ref: "b", sha: head } }) })),
     { when: "pr diff", stdout: CODE_DIFF(target) },
     { when: "pr view", stdout: '{"state":"OPEN"}' },
     { when: "/status", stdout: '{"statuses":[]}' },
@@ -83,14 +85,15 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
   let rounds = 0;
   const drive = async (transcript: string, opts: {
     mount?: keyof typeof MOUNTS; ledger?: string; headRefName?: string; shadow?: boolean; inputBody?: string;
-    readReviewStatusHistory?: review.ReviewStatusHistoryReader; report?: string;
+    readReviewStatusHistory?: review.ReviewStatusHistoryReader; report?: string; pr?: number; catalog?: "ops";
   } = {}) => {
     const mount = MOUNTS[opts.mount ?? "sol"];
     const ledgerPath = join(repo.dir, opts.ledger ?? "ledger.ndjson");
     const runId = `verdict-flip-${prompts.length}`;
-    const verdict = await reviewCommand.runReview(reviewFixtureHost(head), {
-      owner: "acme", repo: "remudero", prUrl, ...(opts.headRefName ? { headRefName: opts.headRefName } : {}),
-      task: { id: "W1-T15409", files: [target], acceptance: criteria },
+    const subject = prUrl.replace(/1$/, String(opts.pr ?? 1));
+    const run = () => reviewCommand.runReview(reviewFixtureHost(head), {
+      owner: "acme", repo: "remudero", prUrl: subject, ...(opts.headRefName ? { headRefName: opts.headRefName } : {}),
+      task: { id: "W1-T15409", files: [target], acceptance: criteria, catalog: opts.catalog },
       // A different implementation report is a new review decision on the SAME review input: a re-review sample.
       report: criteria.map(c => `${c.claim}\n${c.proof}`).join("\n") + (opts.report ?? `\nround ${++rounds}`),
       reviewInputBody: opts.inputBody ?? "the PR body the reviewer judges", shadow: opts.shadow, settingsFile: join(repo.dir, "settings.json"),
@@ -99,14 +102,17 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
         run_id: runId, task_id: "W1-T15409", step: health.reviewerShadowStep(step, opts.shadow === true), ...extra,
       }),
       say: () => {}, account: (worker: unknown) => worker, spawnReviewer: true, readReviewReuseFacts: () => undefined,
+      landReviewFindings: async () => ({ landed: false, reason: "fixture" }),
       // Model the real status plus review comment posted by an earlier run. In particular, the first FAIL is
       // presented to the third-run majority PASS as a standing failure for this same head, input and reviewer code.
       readReviewStatusHistory: opts.readReviewStatusHistory ?? (async () => {
-        const priorFailure = posted(readLedgerLines(ledgerPath)).findLast(row => row.state === "failure");
+        const priorFailure = posted(readLedgerLines(ledgerPath)).findLast(row => row.state === "failure" && row.pr_url === subject);
         if (!priorFailure) return { kind: "readable", failures: [] };
         const prior = priorFailure.decision_verdict as review.ReviewVerdict;
         const status = { context: "remudero-review", state: "failure", description: prior.summary };
-        const body = `**remudero-review=failure**\n${prior.criteria.filter(c => !c.met)
+        const body = opts.catalog === "ops"
+          ? opsFailureComment()
+          : `**remudero-review=failure**\n${prior.criteria.filter(c => !c.met)
           .map(c => `1. ${c.claim}\n   ${c.reason}`).join("\n")}\n` +
           reviewCommand.reviewWriterMarker(String(priorFailure.run_id), String(priorFailure.review_input_digest),
             typeof priorFailure.reviewer_code_sha === "string" ? priorFailure.reviewer_code_sha : undefined);
@@ -129,9 +135,16 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
       reviewerClockBoundMs: 120_000, headCheckoutDir: repo.dir, ledgerPath, runId,
       disarm: () => "not-armed", arm: () => ({ armed: false, reason: "fixture" }),
     } as never);
+    const verdict = opts.catalog === "ops" ? await withLiveWritesAllowed(run) : await run();
     return { verdict, rows: readLedgerLines(ledgerPath) };
   };
-  return { drive, prompts, shim, head, ledgerPath: join(repo.dir, "ledger.ndjson") };
+  const opsFailureComment = () => {
+    const comments = [...shim.calls().join("\n").matchAll(/api -X POST [^\n]*\/reviews -f body=([\s\S]*?) -f event=COMMENT/g)];
+    const failure = comments.findLast(match => match[1]?.startsWith("**remudero-review=failure**"));
+    assert.ok(failure, "the ops review published its failure comment through the real writer");
+    return failure[1]!;
+  };
+  return { drive, prompts, shim, head, opsFailureComment, ledgerPath: join(repo.dir, "ledger.ndjson") };
 }
 
 
@@ -139,21 +152,24 @@ const posted = (rows: Record<string, unknown>[]) => rows.filter(row => row.step 
 const held = (rows: Record<string, unknown>[]) => rows.filter(row => row.step === "review.semantic_incomplete" && row.reason === review.VERDICT_FLIP_TIEBREAK);
 
 test("W1-T15409 criterion 1: a re-review that flips a verdict on the same input is withheld, and the majority of three is posted", async (t) => {
-  const { drive } = reviewFixture(t, CRITERION);
-  const first = await drive(FAIL);
+  const { drive, opsFailureComment, shim } = reviewFixture(t, CRITERION);
+  const opts = { catalog: "ops" } as const;
+  const first = await drive(FAIL, opts);
   assert.equal(first.verdict.state, "failure");
   assert.equal(posted(first.rows).length, 1);
-  const second = await drive(PASS);
+  assert.ok(opsFailureComment().includes(`- FAIL: ${CRITERION.claim}`));
+  const second = await drive(PASS, opts);
   assert.equal(second.verdict.verdictWithheld, review.VERDICT_FLIP_TIEBREAK, "a flip with a tie is withheld");
   assert.equal(posted(second.rows).length, 1, "the flipped sample posts nothing");
   assert.deepEqual(held(second.rows).map(row => row.flip_met), [[true]], "the withheld sample is kept for the next review");
-  const third = await drive(PASS);
+  const third = await drive(PASS, opts);
   assert.equal(third.verdict.verdictWithheld, undefined);
   assert.equal(third.verdict.state, "success", "two of three samples read met");
   assert.equal(third.verdict.criteria[0]!.met, true);
   assert.deepEqual((posted(third.rows).at(-1)!.decision_verdict as review.ReviewVerdict).verdictFlipMajority,
     { rawMet: [true], met: [true], samples: 3 }, "the ledger retains the raw reading and the settled majority");
   assert.equal(posted(third.rows).length, 2);
+  assert.ok(shim.calls().some(call => call.includes("state=success")), "the settled ops PASS reaches GitHub");
 });
 
 test("W1-T15409 criterion 1: the majority also holds a flipped pass to failure, and a third tie-break never runs", async (t) => {
@@ -183,6 +199,18 @@ test("W1-T15409 criterion 2: a re-review that agrees, or a first review, posts e
   const downgrade = await other.drive(FAIL);
   assert.equal(downgrade.verdict.verdictWithheld, undefined);
   assert.equal(downgrade.verdict.state, "success");
+
+  const shared = reviewFixture(t, CRITERION);
+  const report = "\nsame decision";
+  const original = await shared.drive(PASS, { pr: 1, report });
+  await shared.drive(FAIL, { pr: 2, report });
+  assert.equal((await shared.drive(PASS, { pr: 2, report: "\nnew decision" })).verdict.verdictWithheld,
+    review.VERDICT_FLIP_TIEBREAK, "PR 2 records a tie with the same head, body and contract");
+  const before = shared.prompts.length;
+  const repeated = await shared.drive(PASS, { pr: 1, report });
+  assert.equal(repeated.verdict.reviewDecisionDigest, original.verdict.reviewDecisionDigest);
+  assert.equal(repeated.verdict.decisionDisposition, "replayed", "PR 1 still reuses its exact decision");
+  assert.equal(shared.prompts.length, before, "PR 2's tie does not spawn another reviewer for PR 1");
 });
 
 test("W1-T15409 criterion 2: samples count only the same PR, head, input and contract, and the decision is pure", () => {
