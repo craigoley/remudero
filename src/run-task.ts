@@ -3155,7 +3155,7 @@ import {
   type PushRunBranchAsyncOpts,
   type Steps,
 } from "./lib/git-push.js";
-import { materializeWorkerHome, perRunWorkerHomeDir, sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync, workerKeychainPaths, type ClaudeCredentialSeedEvent } from "./lib/worker-home.js";
+import { materializeWorkerHome, perRunWorkerHomeDir, sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync, workerClaudeStoreEnv, workerKeychainPaths, type ClaudeCredentialSeedEvent } from "./lib/worker-home.js";
 import { FIX_CASH_TOOLS, FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "./lib/fix-fence.js";
 import { acquireDrainLock, defaultIsPidAlive, DrainLockError, readDrainLock, type DrainLockHandle } from "./lib/drain-lock.js";
 import { asyncGit, checkCliFreshness, checkReviewerCodeFreshnessAsync, checkServiceFreshness, checkServiceFreshnessAsync, daemonFreshnessFromService, reviewerGit, testRunnerOnItsOwnCheckout, type ReviewerCodeFreshness, type SelfSyncDeps } from "./lib/self-sync.js";
@@ -25786,11 +25786,15 @@ function prepareUsageProbeEnv(config: Config, onUnreadable: UsageProbeFailureSin
     else if (g.state === "displaced") onUnreadable("grant", `${g.relFrom}: real directory displaced to ${g.displacedTo}`);
   }
 
-  return buildWorkerEnv({}, process.env, {
-    zdotdir: workerZdotdir(config),
-    shell: workerShell(config),
-    home: workerHome,
-  });
+  return {
+    ...buildWorkerEnv({}, process.env, {
+      zdotdir: workerZdotdir(config),
+      shell: workerShell(config),
+      home: workerHome,
+    }),
+    // W1-T15510: the probe's `.claude` is private off darwin; its credential stays in the shared store.
+    ...workerClaudeStoreEnv(home),
+  };
 }
 
 export function readUsageSnapshot(
