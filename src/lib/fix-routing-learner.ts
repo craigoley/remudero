@@ -73,7 +73,7 @@ export interface FixRoutingContext {
   taskId?: string;
   prUrl?: string;
   kind: FixRedKind;
-  /** For `ci`, the failing check names with shard indexes folded, lower-cased and sorted; otherwise "". */
+  /** For `ci`, the failing check names with shard indexes folded, lower-cased, sorted and JSON-encoded; otherwise "". */
   family: string;
   roundBucket: 1 | 2 | 3;
 }
@@ -88,7 +88,8 @@ export type FixContextLevel = (typeof FIX_CONTEXT_LEVELS)[number];
 export type FixContextEvidence = Partial<Record<FixContextLevel | "lifted", FixLevelStats>>;
 
 const SHARD_INDEX = /\s*\(?\b\d+\s*(?:\/|of)\s*\d+\)?/g;
-const CODEQL = "codeql";
+/** The CodeQL results check, and the per-alert red the sweep names `CodeQL alert #<n> (<rule>)` for the same scanner. */
+const isCodeqlCheck = (folded: string) => folded === "codeql" || /^codeql alert #\d+ \(.+\)$/.test(folded);
 
 function checkNames(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
@@ -109,8 +110,9 @@ export function fixRedKindOf(fields: { mode?: unknown; ci_failures?: unknown; un
   // Check details can survive from an earlier CI round after the rung moves on to review.
   if (fields.mode === "ci-log" || fields.mode === undefined) {
     const checks = [...new Set(checkNames(fields.ci_failures))].sort();
-    if (checks.includes(CODEQL)) return { kind: "codeql", family: "" };
-    if (fields.mode === "ci-log" || checks.length > 0) return { kind: "ci", family: checks.join("+") };
+    if (checks.some(isCodeqlCheck)) return { kind: "codeql", family: "" };
+    // JSON keeps `Lint+Test` one check, distinct from the pair `Lint` and `Test`.
+    if (fields.mode === "ci-log" || checks.length > 0) return { kind: "ci", family: checks.length > 0 ? JSON.stringify(checks) : "" };
   }
   if (Array.isArray(fields.reviewer_proof_failures) && fields.reviewer_proof_failures.length > 0) return { kind: "review-proof", family: "" };
   if (Array.isArray(fields.unmet_claims) && fields.unmet_claims.length > 0) return { kind: "review-semantic", family: "" };
@@ -119,12 +121,27 @@ export function fixRedKindOf(fields: { mode?: unknown; ci_failures?: unknown; un
 
 const bucketOf = (index: number): 1 | 2 | 3 => (index <= 1 ? 1 : index === 2 ? 2 : 3);
 
-// The repair URL is the ledger's PR identity. Older filed rows can fall back to their task;
-// unfiled is shared by several PRs and cannot identify a PR on its own.
+/** `unfiled` and the taskless `PR-<n>` keys are shared by PRs in several repositories, so they name no task. */
+const filedTask = (taskId: string | undefined): string | undefined =>
+  taskId === undefined || taskId === "unfiled" || /^PR-\d+$/.test(taskId) ? undefined : taskId;
+
+// The repair URL is the ledger's PR identity. Older filed rows can fall back to their task.
 function routingSubject(taskId: string | undefined, prUrl: unknown): string | undefined {
   const pr = prUrlKey(prUrl)?.toLowerCase();
   if (pr !== undefined) return pr;
-  return taskId === "unfiled" ? undefined : taskId;
+  const task = filedTask(taskId);
+  return task === undefined ? undefined : `task:${task}`;
+}
+
+/**
+ * The round bucket counts a FILED TASK's dispatches, whatever PR carried them: a new run of the task cuts a new branch
+ * and so a new PR, and its rounds are still the task's later rounds. An unfiled or taskless PR counts its own.
+ */
+function bucketSubject(taskId: string | undefined, prUrl: unknown): string | undefined {
+  const task = filedTask(taskId);
+  if (task !== undefined) return `task:${task}`;
+  const pr = prUrlKey(prUrl)?.toLowerCase();
+  return pr === undefined ? undefined : pr;
 }
 
 /**
@@ -173,15 +190,16 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
       if (dispatched.has(id)) continue;
       const { kind, family } = typeof row.red_kind === "string"
         ? { kind: row.red_kind as FixRedKind, family: text(row.red_family) ?? "" } : fixRedKindOf(row);
-      const subject = routingSubject(text(row.task_id), row.repair_pr_url ?? row.pr_url);
-      const counter = `${subject ?? ""}\u0000${kind}`;
-      const index = subject === undefined ? 1 : (seenPerSubjectKind.get(counter) ?? 0) + 1;
-      if (subject !== undefined) seenPerSubjectKind.set(counter, index);
+      const prUrl = row.repair_pr_url ?? row.pr_url;
+      const subject = routingSubject(text(row.task_id), prUrl);
+      const counted = bucketSubject(text(row.task_id), prUrl);
+      const counter = `${counted ?? ""}\u0000${kind}`;
+      const index = counted === undefined ? 1 : (seenPerSubjectKind.get(counter) ?? 0) + 1;
+      if (counted !== undefined) seenPerSubjectKind.set(counter, index);
       dispatched.set(id, { kind, family, bucket: bucketOf(index), ...(subject === undefined ? {} : { subject }) });
     }
-    // A filed task can also have historical dispatches written before the repair URL was recorded.
-    const earlier = (subject: string | undefined) => seenPerSubjectKind.get(`${subject ?? ""}\u0000${round.kind}`) ?? 0;
-    const before = earlier(target) + (target === legacyTask ? 0 : earlier(legacyTask));
+    const counted = bucketSubject(round.taskId, round.prUrl);
+    const before = counted === undefined ? 0 : seenPerSubjectKind.get(`${counted}\u0000${round.kind}`) ?? 0;
     routed = { ...round, roundBucket: bucketOf(before + 1) };
   }
   const foldContext = (key: string, row: Row, weight: number, reward: number) => {
@@ -432,6 +450,12 @@ export interface FixProviderProbability {
   final: number;
 }
 
+/** W1-T15387: the routed context as a `fix.routing_decision` row names it, applied or stood aside. */
+export function fixRoutingContextFields(context: FixRoutingContext): Record<string, unknown> {
+  return { kind: context.kind, family: context.family, round_bucket: context.roundBucket,
+    ...(context.taskId ? { task_id: context.taskId } : {}), ...(context.prUrl ? { pr_url: context.prUrl } : {}) };
+}
+
 /** The `fix.routing_decision` ledger fields. `applied: false` names why the learner stood aside. */
 export function fixRoutingDecisionFields(input: {
   weights: FixRoutingWeights;
@@ -467,9 +491,7 @@ export function fixRoutingDecisionFields(input: {
         ...(arm.levels ? { context_levels: arm.levels } : {}),
       };
     }),
-    ...(weights.context ? { context: { kind: weights.context.kind, family: weights.context.family,
-      round_bucket: weights.context.roundBucket, ...(weights.context.taskId ? { task_id: weights.context.taskId } : {}),
-      ...(weights.context.prUrl ? { pr_url: weights.context.prUrl } : {}) } } : {}),
+    ...(weights.context ? { context: fixRoutingContextFields(weights.context) } : {}),
     selected_provider: selected.provider,
     ...(selected.model ? { selected_model: selected.model } : {}),
   };
@@ -517,12 +539,14 @@ function projectEvidenceLine(row: Row, line: string): Row {
   return { ...projectEvidence(row), fingerprint: fingerprintLedgerLine(line) };
 }
 
+const evidenceMemo = () => createLedgerRotationMemo(
+  (rows) => rows.filter((row) => typeof row.step === "string" && EVIDENCE_STEPS.includes(row.step)),
+  { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "3" },
+    pattern: EVIDENCE_PATTERN, projectLine: projectEvidenceLine },
+);
+
 async function readEvidence(stateDir: string, since: string, stats?: FixRoutingReadStats): Promise<Row[]> {
-  const memo = createLedgerRotationMemo(
-    (rows) => rows.filter((row) => typeof row.step === "string" && EVIDENCE_STEPS.includes(row.step)),
-    { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "3" },
-      pattern: EVIDENCE_PATTERN, projectLine: projectEvidenceLine },
-  );
+  const memo = evidenceMemo();
   const live: Row[] = [];
   // Stream the live file once. The memoized union can make several passes while loading digests.
   for await (const row of openLedgerUnion(stateDir, {
@@ -554,6 +578,25 @@ async function readEvidence(stateDir: string, since: string, stats?: FixRoutingR
   }
 }
 
+/**
+ * W1-T15387: the round bucket counts a task's earlier dispatches however old they are, so the dispatch rows that fell
+ * out of the evidence window are read back on their own: only their projection (red kind, family, PR, task, round id).
+ */
+async function readDispatchHistory(stateDir: string, before: string): Promise<Row[]> {
+  // The evidence read's own digests: a rotation inside the window was digested by that read and is not opened again.
+  const { rows } = await readLedgerUnionRecordsMemoized(stateDir, evidenceMemo(), {
+    step: ["fix.dispatch"], pattern: EVIDENCE_PATTERN, dedupe: false, projectRotationLine: projectEvidenceLine,
+  });
+  const seen = new Set<unknown>();
+  const history: Row[] = [];
+  for (const { fingerprint, ...row } of rows) {
+    if (seen.has(fingerprint) || typeof row.ts !== "string" || row.ts >= before) continue;
+    seen.add(fingerprint);
+    history.push(row);
+  }
+  return history;
+}
+
 /** Invalidate the snapshot after the rung writes new evidence. */
 export function invalidateFixRoutingEvidence(stateDir: string): void {
   evidenceCache.delete(stateDir);
@@ -577,7 +620,8 @@ export async function readFixRoutingRows(
   const cached = evidenceCache.get(stateDir);
   if (cached && nowMs - cached.at < EVIDENCE_TTL_MS) return cached.rows;
   const since = fixedClock(nowMs - FIX_ROUTING_READ_WINDOW_MS).iso();
-  const rows = read ? read(stateDir, since).then((rows) => rows.map(projectEvidence)) : readEvidence(stateDir, since, stats);
+  const rows = read ? read(stateDir, since).then((rows) => rows.map(projectEvidence))
+    : readEvidence(stateDir, since, stats).then(async (recent) => [...await readDispatchHistory(stateDir, since), ...recent]);
   evidenceCache.set(stateDir, { at: nowMs, rows });
   try {
     return await rows;
