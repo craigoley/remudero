@@ -203,14 +203,14 @@ test("W1-T15039 criterion 1 class: setup refusals reach the validation call's ar
   assert.equal((await findOffendingMerge(git, healthy, regressed, [reason]))?.sha, regressed);
 });
 
-test("W1-T15039 criterion 2 class: console wording does not change a recorded metadata refusal", async (t) => {
+test("W1-T15039 criterion 2 class: console wording and layout do not change a recorded metadata refusal", async (t) => {
   const reason = "head-task-metadata-unavailable";
   const repo = gitRepo({ scope: t });
-  const reviewer = (message: string) => [
+  const reviewer = (message: string, wrap = false) => [
     "export function review(input) {",
     "  if (!input.metadata) {",
     `    log("review.semantic_setup_refused", { reason: "${reason}" });`,
-    `    console.error(${JSON.stringify(message)});`,
+    wrap ? `    console.error(\n      ${JSON.stringify(message)},\n    );` : `    console.error(${JSON.stringify(message)});`,
     "    return 2;",
     "  }",
     "}",
@@ -220,7 +220,10 @@ test("W1-T15039 criterion 2 class: console wording does not change a recorded me
     [command]: reviewer("Metadata is unavailable; review did not run."),
   });
   const wording = commit(repo, "clarify the console message (#194)", { [command]: reviewer("Review needs the task metadata; see the ledger.") });
-  assert.equal(await findOffendingMerge(async (args) => repo.git(...args), healthy, wording, [reason]), undefined);
+  const formatting = commit(repo, "wrap the console message (#206)", { [command]: reviewer("Review needs the task metadata; see the ledger.", true) });
+  const git = async (args: string[]) => repo.git(...args);
+  assert.equal(await findOffendingMerge(git, healthy, wording, [reason]), undefined);
+  assert.equal(await findOffendingMerge(git, wording, formatting, [reason]), undefined);
 });
 
 test("W1-T15039 criterion 1 class: an earlier assignment can change the semantic refusal guard", async (t) => {
@@ -229,7 +232,8 @@ test("W1-T15039 criterion 1 class: an earlier assignment can change the semantic
     "export function refusal(input) {",
     `  const verdicts = ${verdicts};`,
     "  if (verdicts.length !== input.expected) {",
-    `    return "${signature}";`,
+    `    const reason: string = "${signature}";`,
+    "    return reason;",
     "  }",
     "  return undefined;",
     "}",

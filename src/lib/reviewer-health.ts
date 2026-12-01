@@ -51,7 +51,7 @@ import { closeSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync
 import { createRequire, SourceMap, stripTypeScriptTypes } from "node:module";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parse, tokenizer, type Node } from "acorn";
+import { parse, tokenizer, type ExpressionStatement, type Node } from "acorn";
 import type { Clock } from "./clock.js";
 import { escalationTaskId, NEEDS_HUMAN_LABEL, renderIssueBody, tryEscalateAsync, type AsyncIssueGateway, type EscalateDeps, type Escalation, type OpenIssue } from "./escalate.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -1150,7 +1150,7 @@ const REQUIRED_SEMANTIC_POLICY = "src/lib/required-semantic-review.ts";
 
 function emitsReviewSignature(source: string, signature: readonly string[], kind: "literal" | "template" | "either" = "either"): boolean {
   // The policy uses literal reasons, named constants and a template for reviewer outcomes.
-  for (const [, , value] of source.matchAll(/(?:\breason\s*:|\breturn\s+|\bconst\s+\w+\s*=|=>)\s*(["'`])([^"'`\r\n]+)\1/g)) {
+  for (const [, , value] of source.matchAll(/(?:\breason\s*:|\breturn\s+|\bconst\s+\w+(?:\s*:[^=\r\n]+)?\s*=|=>)\s*(["'`])([^"'`\r\n]+)\1/g)) {
     const prefix = /^([\w-]+)\$\{[\w.]+\}$/.exec(value)?.[1];
     if ((kind !== "template" && signature.includes(value)) || (kind !== "literal" && prefix !== undefined &&
         signature.some((reason) => reason.startsWith(prefix) && reason.length > prefix.length))) return true;
@@ -1165,7 +1165,7 @@ type SemanticClassifierScope = "outcome" | "verdicts";
  * another change in the same function can belong to a completely different review stage. */
 function reviewSignatureSpans(source: string, signature: readonly string[], expandGuard = true): ReviewSourceSpan[] {
   const lines = stripComments(source, { keepLines: true }).split("\n");
-  const constants = new Set([...lines.join("\n").matchAll(/^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*["']([\w-]+)["']/gm)]
+  const constants = new Set([...lines.join("\n").matchAll(/^[ \t]*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)(?:\s*:[^=\r\n]+)?\s*=\s*["']([\w-]+)["']/gm)]
     .filter((match) => signature.includes(match[2])).map((match) => match[1]));
   const indentation = (line: string) => line.length - line.trimStart().length;
   const spans: ReviewSourceSpan[] = [];
@@ -1187,11 +1187,7 @@ function reviewSignatureSpans(source: string, signature: readonly string[], expa
       }
       break;
     }
-    // Console presentation in the same branch does not determine the recorded reason.
-    for (let at = start; at <= end; at++) {
-      if (at !== index && /^\s*console\.(?:error|warn|info|log|debug)\(\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\s*\);\s*$/.test(lines[at]!)) continue;
-      spans.push({ start: at + 1, end: at + 1 });
-    }
+    spans.push({ start: start + 1, end: end + 1 });
   }
   return spans;
 }
@@ -1250,6 +1246,18 @@ function mappedReviewSpan(map: SourceMap, node: Node): ReviewSourceSpan | undefi
   return { start: first.originalLine + 1, end: last.originalLine + 1 };
 }
 
+/** A static console message has no value or control-flow effect on the recorded refusal. */
+function staticConsoleStatement(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || !("type" in value) || value.type !== "ExpressionStatement") return false;
+  const { expression } = value as ExpressionStatement;
+  if (expression.type !== "CallExpression" || expression.callee.type !== "MemberExpression") return false;
+  const { object, property, computed } = expression.callee;
+  const [message] = expression.arguments;
+  return !computed && object.type === "Identifier" && object.name === "console" && property.type === "Identifier" &&
+    /^(?:error|warn|info|log|debug)$/.test(property.name) && expression.arguments.length === 1 &&
+    message?.type === "Literal" && typeof message.value === "string";
+}
+
 /** Compare the AST nodes inside the evidence spans. Parsing makes optional punctuation
  *  invisible, while projecting the spans keeps edits elsewhere in the file out. */
 function runtimeReviewShape(source: string, spans: ReviewSourceSpan[]): string | undefined {
@@ -1259,6 +1267,7 @@ function runtimeReviewShape(source: string, spans: ReviewSourceSpan[]): string |
   for (const { start, end } of spans) for (let line = start; line <= end; line++) selected.add(line);
   const nodes: Node[] = [];
   const visit = (node: Node) => {
+    if (staticConsoleStatement(node)) return;
     const span = mappedReviewSpan(parsed.map, node);
     if (span === undefined || !spans.some(({ start, end }) => span.start <= end && start <= span.end)) return;
     let covered = true;
@@ -1273,6 +1282,8 @@ function runtimeReviewShape(source: string, spans: ReviewSourceSpan[]): string |
   for (const node of parsed.tree.body) visit(node);
   return JSON.stringify(nodes, function (key, value: unknown) {
     if (key === "start" || key === "end" || key === "loc" || (key === "raw" && this.type === "Literal")) return undefined;
+    if (Array.isArray(value)) return value.filter((item) => !staticConsoleStatement(item));
+    if (staticConsoleStatement(value)) return { type: "EmptyStatement" };
     return typeof value === "bigint" ? { bigint: value.toString() } : value;
   });
 }
