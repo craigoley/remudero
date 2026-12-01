@@ -222,7 +222,7 @@ test("W1-T15465 criterion 3: invariant:mirror-changes-nothing — no status, com
   });
 
   await t.test("the live ports send only to the state dir's named destination and write through the daemon's own log", async () => {
-    const dir = mkdtempSync(join(tmpdir(), RMD_TMP_PREFIX));
+    const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}review-reasons-live-`));
     try {
       const calls: string[][] = [];
       const daemonLog: Array<[string, Row]> = [];
