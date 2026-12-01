@@ -680,6 +680,8 @@ export interface SpawnRunChildInput {
   work?: DetachedWorkSpec;
   /** Rechecks a fix's exact-head review claim after memory admission and before any run spec or child exists. */
   reviewInFlight?: () => string | undefined;
+  /** Synchronous final flow check after memory admission and engine pinning. */
+  beforeLaunch?: (reservationPublished: boolean) => string | undefined;
 }
 
 /** A run waiting for its child's memory admission. `abort` abandons the wait; it resolves once the wait has ended. */
@@ -1063,12 +1065,14 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
     // W1-T14916: the pin and share waits can outlast the caller's drain release too, so the mark is read again at the
     // spawn itself. The abandoned path removes the prepared run directory (its spec and stderr name a run that never ran).
     const retiredAtSpawn = workerSpawnRetiredBy();
-    if (retiredAtSpawn !== undefined) {
+    const spawnHold = retiredAtSpawn !== undefined ? `retired: ${retiredAtSpawn}`
+      : input.beforeLaunch?.(reservation.published === true);
+    if (spawnHold !== undefined) {
       inFlightRunDirs.delete(dir);
       rmSync(dir, { recursive: true, force: true });
       reservation.releaseOccupancy();
       reservation = undefined;
-      log(RUN_CHILD_SPAWN_WITHHELD_STEP, { task_id: input.taskId, run_id: runId, hold: `retired: ${retiredAtSpawn}` });
+      log(RUN_CHILD_SPAWN_WITHHELD_STEP, { task_id: input.taskId, run_id: runId, hold: spawnHold });
       return { started: false, abandoned: true, reason: "admission-abandoned", runId, waitedMs: 0 };
     }
     stderrFd = openSync(join(dir, RUN_CHILD_STDERR_FILE), "a");
@@ -1463,6 +1467,7 @@ export interface DetachedWorkChildHost {
     pr: { prNumber: number; headSha: string; taskId?: string; isPlanFiling?: boolean; excludeProviders?: readonly WorkerProviderId[] };
     reviewKey: string;
     reviewAttemptId: string | undefined;
+    beforeLaunch?: SpawnRunChildInput["beforeLaunch"];
   }) => Promise<{ runId: string; pid?: number; settled: Promise<unknown>; readPhase?: () => string | undefined; acknowledge?: (outcome: PromiseSettledResult<never>) => void } | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` when it stays in process. */
   spawnFix: (input: {
@@ -1931,7 +1936,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
   return {
     hosts: HOSTED_DETACHED_WORK_KINDS,
     mode,
-    async spawnReview({ pr, reviewKey, reviewAttemptId }) {
+    async spawnReview({ pr, reviewKey, reviewAttemptId, beforeLaunch }) {
       // W1-T11162: a plan-only filing is lint and grep proofs, so it never pays for a run child's start.
       if (pr.isPlanFiling === true) {
         log("review.placement", { pr_number: pr.prNumber, head_sha: pr.headSha, placement: "in-process", reason: "plan-only-filing" });
@@ -1959,7 +1964,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
       if (placement.placement !== "child") return undefined;
       const launch = await (input.spawn ?? spawnRunChild)({
         taskId: pr.taskId ?? `PR-${pr.prNumber}`, lane: "review", stateRoot: input.stateRoot, repoDir: input.repoDir, root: input.root,
-        plan: async () => ({ plan: { tasks: [] } }), options: options(), log, work,
+        plan: async () => ({ plan: { tasks: [] } }), options: options(), log, work, beforeLaunch,
       });
       if (!launch.started) return undefined;
       // W1-T15116: the launched child's pid, so the sweep's memory.high admission reads that child's own tree RSS.

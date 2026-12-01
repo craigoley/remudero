@@ -4184,8 +4184,12 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         // W1-T9114: a full review the installed host starts as a run child is not run (or waited for) here. The registry holds its
         // mutex key until settlement; its slot ends at the observed posted phase (W1-T11151). A restart adopts it.
         const reviewKey = reviewOutcomeKeyForPr(pr);
+        const beforeLaunch = reviewFlowLaunchCheck.getStore();
+        let launchHold: string | undefined;
         const hosted = mode.kind === "full-review"
-          ? await installedWorkHost?.spawnReview({ pr, reviewKey, reviewAttemptId }) : undefined;
+          ? await installedWorkHost?.spawnReview({ pr, reviewKey, reviewAttemptId,
+            beforeLaunch: beforeLaunch && (published => launchHold = beforeLaunch(published)),
+          }) : undefined;
         if (hosted !== undefined) {
           // W1-T15116: the launched child's pid (run-child.ts spawnReview), so memory.high admission reads its own live RSS.
           void adoptChildWork({
@@ -4207,6 +4211,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           log("sweep.post_review.restore_unwired", { pr_number: pr.prNumber, head_sha: pr.headSha });
           return;
         }
+        const hold = launchHold ?? beforeLaunch?.();
+        if (hold !== undefined) throw new SweepFlowReviewHeld(hold);
         const exit = await reviewPhaseObserver.run(phase, async () =>
           mode.kind === "full-review" || !deps.reviewReuseRunner
             ? await reviewRunner(pr.prNumber, pr.isPlanFiling, reviewAttemptId, phase, pr.excludeProviders)
@@ -4219,6 +4225,11 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           review_mode: mode.kind,
         });
       } catch (e) {
+        if (e instanceof SweepFlowReviewHeld) {
+          log("sweep.post_review.done", { pr_number: pr.prNumber, head_sha: pr.headSha, review_mode: mode.kind,
+            exit: "flow-held", reason: e.message });
+          throw e;
+        }
         log("sweep.post_review.failed", {
           ...(postedAtMs === undefined ? {} : { post_to_settle_ms: Math.max(0, systemClock.now() - postedAtMs) }),
           pr_number: pr.prNumber,
@@ -23146,6 +23157,7 @@ export interface DetachedWorkHost {
     pr: { prNumber: number; headSha: string; taskId?: string; isPlanFiling?: boolean; excludeProviders?: readonly WorkerProviderId[] };
     reviewKey: string;
     reviewAttemptId: string | undefined;
+    beforeLaunch?: (reservationPublished: boolean) => string | undefined;
   }) => Promise<ReviewChildLaunch | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` to stay in process. Absent: stay in process. */
   spawnFix?: (input: {
@@ -24152,9 +24164,13 @@ function sweepFlowIdentity(deps: SweepDeps) {
   return { location, instance: (snapshot?.instance ?? defaultInstance)(root).name };
 }
 
-function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number, readOnly = deps.dryRun) {
-  const mode = deps.flowAllocationPolicyPath === undefined ? (sweepFlowMode ??= readFlowAllocationMode().mode)
+function sweepFlowAllocationMode(deps: SweepDeps) {
+  return deps.flowAllocationPolicyPath === undefined ? (sweepFlowMode ??= readFlowAllocationMode().mode)
     : readFlowAllocationMode(deps.flowAllocationPolicyPath).mode;
+}
+
+function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number, readOnly = deps.dryRun) {
+  const mode = sweepFlowAllocationMode(deps);
   if (mode !== "enforce") return undefined;
   const now = at ?? deps.now?.() ?? systemClock.now();
   const { location, instance } = sweepFlowIdentity(deps);
@@ -24201,27 +24217,50 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number, 
 /** Bridge the interval before a hosted review registers, and count in-process reviews across sweep processes.
  *  After a hosted launch returns, the host reservation already accounts for the child. */
 function claimSweepFlowReview(deps: SweepDeps, policy: SweepPolicy):
-  { claim?: SweepFlowWorkerClaim; reason?: string } {
-  const clock = clockFromMillisFn(deps.now);
-  if (deps.dryRun) return {};
+  { claim?: SweepFlowWorkerClaim; governed?: boolean; reason?: string } {
+  if (deps.dryRun || sweepFlowAllocationMode(deps) !== "enforce") return {};
   try {
-    if (readSweepFlowShares(deps, policy, clock.now(), true) === undefined) return {};
     const { location, instance } = sweepFlowIdentity(deps);
+    mkdirSync(location.dir, { recursive: true });
     return withMemoryAdmissionLock(() => {
-      const current = readSweepFlowShares(deps, policy, clock.now(), true);
-      if (current === undefined) return {};
-      if (current.occupancyError !== undefined) {
+      const current = readSweepFlowShares(deps, policy, undefined, true);
+      if (current?.occupancyError !== undefined) {
         return { reason: `flow allocation occupancy unreadable (${current.occupancyError}) — review remains queued` };
       }
-      if (current.pendingReviews + current.runningReviews >= current.review) {
+      if (current !== undefined && current.pendingReviews + current.runningReviews >= current.review) {
         return { reason: `flow allocation review share ${current.review} exhausted — review remains queued` };
       }
+      // An ordinary admission still needs a marker so an allocation published during its wait sees it.
       const claim = publishPendingSweepFlowWorker(location, instance, "review");
-      return claim === undefined ? { reason: "flow allocation review slot publication lost" } : { claim };
+      return claim === undefined ? { reason: "flow allocation review slot publication lost" }
+        : { claim, governed: current !== undefined };
     }, location);
   } catch (error) {
     return { reason: `flow allocation review admission failed closed (${String(error)}) — review remains queued` };
   }
+}
+
+class SweepFlowReviewHeld extends Error {}
+
+const reviewFlowLaunchCheck = new AsyncLocalStorage<(reservationPublished?: boolean) => string | undefined>();
+
+function sweepFlowReviewLaunchHold(deps: SweepDeps, policy: SweepPolicy, reservationPublished?: boolean): string | undefined {
+  try {
+    const current = readSweepFlowShares(deps, policy, undefined, true);
+    if (current === undefined) return undefined;
+    if (current.occupancyError !== undefined) {
+      return `flow allocation occupancy unreadable (${current.occupancyError}) — review remains queued`;
+    }
+    if (reservationPublished === false) return "flow allocation review reservation unpublished — review remains queued";
+    // The slot already appears in this census, first as pending and then as its registered reservation.
+    if (current.runningReviews + current.pendingReviews > current.review) {
+      return `flow allocation review share ${current.review} exhausted — review remains queued`;
+    }
+  } catch (error) {
+    const reason = `flow allocation review admission failed closed (${String(error)}) — review remains queued`;
+    return reason;
+  }
+  return undefined;
 }
 
 // A detached or hosted fix keeps its slot across overlapping passes until the claim releases. The
@@ -32449,7 +32488,7 @@ async function runSweepPinned(
     const flowSlot = reviewMode.kind === "restore" ? {} :
       claimSweepFlowReview(deps, policy);
     const startHold = flowSlot.reason ?? (reviewMode.kind === "restore" ? undefined :
-      beforeStart?.(job.pr, flowSlot.claim !== undefined));
+      beforeStart?.(job.pr, flowSlot.governed === true));
     if (startHold !== undefined) {
       flowSlot.claim?.release();
       claim.release();
@@ -32516,7 +32555,8 @@ async function runSweepPinned(
               wait_ms: gap.waitMs, attempt: gap.attempt, ...(gap.site === undefined ? {} : { site: gap.site }),
             }),
           });
-          await (flowSlot.claim === undefined ? post() : flowSlot.claim.run(post));
+          await (flowSlot.claim === undefined ? post() : flowSlot.claim.run(() =>
+            reviewFlowLaunchCheck.run(published => sweepFlowReviewLaunchHold(deps, policy, published), post)));
           noteReviewDuration(performance.now() - reviewStartedAtMs);
           // W1-T11929: the restore row is written only after the status post succeeded, so it alone earns the settled row.
           if (reviewMode.kind === "restore") {
@@ -32539,7 +32579,9 @@ async function runSweepPinned(
             // unchanged input. THE REPEAT IS STILL BOUNDED, just not by a key: the pacer CONSUMES
             // its trip on the call it refuses.
             const floorStandDown = budgetFloorStandDown(e, jobDisposition);
-            if (floorStandDown !== undefined) {
+            if (e instanceof SweepFlowReviewHeld) {
+              standDownReason = e.message;
+            } else if (floorStandDown !== undefined) {
               standDownReason = floorStandDown;
               // W1-T2584: capacity is provider/account-wide, not a verdict about this PR. Once
               // one worker observes the floor, no worker may pull a later head from this same

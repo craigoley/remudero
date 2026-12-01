@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import fs, { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -10,6 +10,7 @@ import { openMemoryReservation } from "#src/lib/host-memory-ledger.js";
 import { FLOW_SNAPSHOT_SUBDIR, type FlowSnapshot } from "#src/lib/flow-snapshot.js";
 import { initialReviewCapacityState, selectAdaptiveReviewWidth, selectRuntimeReviewWidth } from "#src/lib/review-capacity.js";
 import { writeProviderRoutingStatus } from "#src/lib/provider-routing-status.js";
+import { createDetachedWorkHost, spawnRunChild } from "#src/lib/run-child.js";
 import * as sweepModule from "#src/lib/sweep.js";
 import { buildSweepEffects, createSweepFixAdmissionController, DEFAULT_SWEEP_POLICY, fleetWithheldStageMs,
   resetReviewProviderBound, reviewProviderBound, runSweep, runSweepLightPass, withFullSweepRepairAdmission,
@@ -733,6 +734,123 @@ test("a full sweep holds a review when its GitHub owner recheck crosses plan exp
     await pass;
   }
 });
+
+const hostedLaunchCases = {
+  "zero-slot plan": /review share 0 exhausted/,
+  "unreadable occupancy": /occupancy unreadable/,
+  "unpublished reservation": /reservation unpublished/,
+  "failed flow read": /admission failed closed/,
+  "plan with room": undefined,
+  "no fresh plan": undefined,
+} as const;
+
+for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
+  test(`a hosted review waiting for memory rechecks flow at launch with ${scenario}`, { timeout: 15_000 }, async t => {
+    const { dir, mode, publish, sweep, dispositions } = fixture(t);
+    mode("enforce");
+    const stateRoot = join(dir, "state");
+    const sha = "a".repeat(40);
+    const sourceHash = "b".repeat(64);
+    const engineDir = join(stateRoot, "engines", sourceHash);
+    const entry = join(engineDir, "entry.mjs");
+    mkdirSync(engineDir, { recursive: true });
+    writeFileSync(join(engineDir, "engine.json"), JSON.stringify({ sha, sourceHash, builtAt: 1 }));
+    writeFileSync(entry, "console.log('detached-work-v1:review');");
+    const rows: Array<Record<string, unknown>> = [];
+    const log = (step: string, fields?: Record<string, unknown>) => { rows.push({ step, ...fields }); };
+    let spawned = 0;
+    let fallback = 0;
+    let releases = 0;
+    let waits = 0;
+    let failClock = false;
+    let reachedMemory!: () => void;
+    const waiting = new Promise<void>(resolve => { reachedMemory = resolve; });
+    let giveMemory!: () => void;
+    const admitted = new Promise<void>(resolve => { giveMemory = resolve; });
+    const previousHost = sweepModule.installedDetachedWorkHost();
+    t.after(() => sweepModule.installDetachedWorkHost(previousHost));
+    sweepModule.installDetachedWorkHost(createDetachedWorkHost({
+      root: dir, stateRoot, repoDir: dir, repo: "r", log, readMode: () => "on",
+      readLedger: () => [{ step: "daemon.freshness_drain.completed", duration_ms: 9_000,
+        in_flight_reviews: 1, waited_on: [{ what: "review", kind: "review", settled_after_ms: 4_000 }] }],
+      spawn: input => spawnRunChild(input, {
+        mainSha: async () => sha, engine: { isCurrent: () => true, git: async () => "" },
+        launch: () => ({ argv: [entry], kind: "bundle", reason: "fixture-entry", cwd: engineDir, engineRoot: engineDir }),
+        workerAdmissionHold: () => undefined,
+        reserve: async () => {
+          waits++;
+          reachedMemory();
+          await admitted;
+          const hold = openMemoryReservation({ workerClass: "review" }, {
+            location: () => ({ dir, scope: "local" }), instance: () => ({ name: "core", hostUnique: true }),
+          });
+          failClock = scenario === "failed flow read";
+          return { ...hold, published: scenario !== "unpublished reservation" && hold.published,
+            workerClass: "review", estimateMib: 1, estimateSource: { kind: "default-unmeasured" },
+            releaseOccupancy() { releases++; hold.releaseOccupancy(); } };
+        },
+        spawn: () => { spawned++; throw new Error("fixture does not create a child process"); },
+      }),
+    }));
+    const postReview = buildSweepEffects({
+      owner: "o", repo: "r", config: { root: dir } as never, ledgerPath: join(stateRoot, "ledger.ndjson"),
+      runId: "flow-late-hosted-review", plan: { tasks: [], byId: new Map() }, policy, log,
+      contributorAdmissionImpl: async () => {},
+      reviewRunner: async () => { fallback++; return 0; },
+      stallNotice: () => {},
+    }).postReview;
+    assert.ok(postReview);
+
+    const at = NOW + MINUTE;
+    const pending = sweep(at, "core", "full", [pr(1)], { postReview, readClock: () => {
+      if (failClock) {
+        failClock = false;
+        throw new Error("fixture could not read the clock");
+      }
+      return at;
+    } });
+    try {
+      await Promise.race([waiting, pending.then(() => assert.fail("the review did not reach memory admission"))]);
+      const location = { dir, scope: "local" as const };
+      const claims = sweepModule.readPendingSweepFlowClaims(location);
+      assert.equal(claims.length, 1, "the waiting review is visible before any reservation exists");
+      if (scenario !== "no fresh plan") {
+        const hostWorkerBudget = policy.reviewCapacity.hostWorkerBudget;
+        if (scenario === "zero-slot plan") {
+          writeFileSync(join(dir, ".ledger-id"), "flow-fixture\n");
+          for (let i = 0; i < hostWorkerBudget; i++) {
+            const id = `peer-build-${i}`;
+            writeFileSync(join(dir, `${id}.json`), JSON.stringify({ schema: 1, id, instance: "peer", workerClass: "implement" }));
+          }
+        }
+        const readSnapshots = createFlowAllocationReader({ dir });
+        const publishPlan = (now: number) => {
+          publish(now);
+          return sweepModule.readSweepFlowPlan({ now, snapshots: readSnapshots(now).snapshots,
+            hostWorkerBudget, wipLimit: policy.wipLimit, location, readOccupancy: () => readSnapshots(now) });
+        };
+        assert.equal(publishPlan(NOW), undefined);
+        const reviews = publishPlan(at)?.instances.find(row => row.instance === "core")?.shares.review;
+        if (scenario === "zero-slot plan") assert.equal(reviews, 0);
+        else assert.ok(reviews !== undefined && reviews > 0);
+        if (scenario === "unreadable occupancy") writeFileSync(join(dir, "broken.json"), "!");
+      }
+    } finally {
+      giveMemory();
+      await pending;
+    }
+    assert.equal(waits, 1);
+    assert.equal(spawned, standDown === undefined ? 1 : 0);
+    assert.equal(fallback, standDown === undefined ? 1 : 0, "a flow-held child cannot fall back in-process");
+    assert.equal(releases, 1);
+    assert.deepEqual(sweepModule.readPendingSweepFlowClaims({ dir, scope: "local" }), []);
+    if (standDown !== undefined) {
+      assert.deepEqual(readdirSync(join(stateRoot, "runs")), []);
+      assert.ok(rows.some(row => row.step === "run_child.spawn_withheld" && standDown.test(String(row.hold))));
+      assert.ok(dispositions().some(row => standDown.test(String(row.stand_down_reason))));
+    }
+  });
+}
 
 test("a peer's running workers above its plan reduce the room left on the host", async t => {
   const { dir, mode, publish, sweep } = fixture(t);
