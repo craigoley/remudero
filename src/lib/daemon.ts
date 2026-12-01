@@ -5858,18 +5858,15 @@ export async function runDaemon(
   const laneCount = Math.max(1, opts.laneCount ?? 1);
   // W1-T9097 (ADR 0007 C): the lane target, re-read at most once per poll interval and ledgered on each reading.
   // Shadow changes nothing; enforce caps NEW admissions only, so a running lane is never stopped by a lower target.
-  // Read the governor even when shadow dispatch is configured at one lane: enforce mode uses the
-  // governor-sized pool, so dispatchLanes must not disable the governor before its mode is known.
+  // Resolve the mode before applying shadow's legacy single-lane guard.
   const resolvedLaneGovernorPorts = deps.laneGovernor ?? (deps.fleetLane ? defaultLaneGovernorPorts(deps.fleetLane.stateDir) : undefined);
   let laneGovernorMode: LaneGovernorMode = "shadow";
   try { if (resolvedLaneGovernorPorts) laneGovernorMode = resolvedLaneGovernorPorts.mode(); }
   catch (error) {
-    // An unreadable mode never enforces: the governor stays in shadow and the row names why.
-    log(LANE_TARGET_STEP, { mode: "shadow", mode_unread: error instanceof Error ? error.message : String(error) });
+    // Wide shadow pools report why mode could not be read, as before.
+    if (laneCount >= 2) log(LANE_TARGET_STEP, { mode: "shadow", mode_unread: error instanceof Error ? error.message : String(error) });
   }
-  // Preserve the legacy one-lane shadow path: it did not read or publish the governor projection.
-  // Enforce still resolves mode first, so dispatchLanes: 1 cannot disable governor sizing.
-  const laneGovernorPorts = laneCount === 1 && laneGovernorMode === "shadow" ? undefined : resolvedLaneGovernorPorts;
+  const laneGovernorPorts = laneCount < 2 && laneGovernorMode === "shadow" ? undefined : resolvedLaneGovernorPorts;
   // W1-T15381 (W1-T9097 design step 4): under enforce the build lane pool follows the governor, not the fixed
   // sweep.dispatchLanes. The pool is as wide as the CPU count (floored at the two lanes the governor needs to exist at
   // all), and the target (memory, WIP and CPU) decides how many of those lanes new admissions may fill. Shadow keeps
@@ -9755,7 +9752,9 @@ export async function runDaemon(
     expeditedPicks.clear();
     const tickMerged = isMerged;
     if (forcedNext) {
-      const forcedTarget = enforcedLaneTarget(occupiedTasks.length, tickQueueAdmission?.wipLimit);
+      const forcedTarget = laneGovernorMode === "enforce"
+        ? enforcedLaneTarget(occupiedTasks.length, tickQueueAdmission?.wipLimit)
+        : Infinity;
       dispatchSet = hasChildTask(forcedNext.id) || occupiedTasks.length >= poolLanes || forcedTarget <= occupiedTasks.length
         ? [] : [forcedNext];
       tickEligible = [...dispatchSet];

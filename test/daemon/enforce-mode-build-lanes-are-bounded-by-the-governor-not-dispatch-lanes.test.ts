@@ -45,7 +45,18 @@ function deferred<T>() {
 
 const settle = async (): Promise<void> => { for (let i = 0; i < 40; i++) await drainMicrotasks(); };
 
-async function harness(o: { mode: "shadow" | "enforce"; fits: number; cpus?: number; tasks?: number; dispatchLanes?: number; kick?: boolean; noStart?: boolean; pressure?: boolean }) {
+async function harness(o: {
+  mode: "shadow" | "enforce" | Error;
+  fits: number;
+  cpus?: number;
+  tasks?: number;
+  dispatchLanes?: number;
+  wipLimit?: number;
+  kick?: boolean;
+  noStart?: boolean;
+  pressure?: boolean;
+  reserveBuilds?: boolean;
+}) {
   const ids = Array.from({ length: o.tasks ?? 8 }, (_, i) => String.fromCharCode(65 + i));
   const dir = mkdtempSync(join(tmpdir(), "rmd-enforce-pool-"));
   const planFile = join(dir, "tasks.yaml");
@@ -57,7 +68,10 @@ async function harness(o: { mode: "shadow" | "enforce"; fits: number; cpus?: num
   const gates = new Map<string, ReturnType<typeof deferred<RunResult>>>();
   const merged = new Set<string>();
   const clock = { ms: Date.parse("2026-11-30T09:00:00Z") };
-  const state = { fits: o.fits, pressed: o.pressure ?? false, stop: undefined as string | undefined };
+  const state = {
+    fits: o.fits, pressed: o.pressure ?? false, highEvents: 10, reserveBuilds: o.reserveBuilds ?? false,
+    stop: undefined as string | undefined,
+  };
   const sleepers: Array<() => void> = [];
   const firstStarted = deferred<void>();
   let governorReads = 0;
@@ -75,7 +89,15 @@ async function harness(o: { mode: "shadow" | "enforce"; fits: number; cpus?: num
     gates.get(id)!.resolve(result(id));
   };
   const laneGovernor: LaneGovernorPorts = {
-    mode: () => o.mode, read: () => { governorReads++; return reading(state.fits, running.size, state.pressed); }, cpuCount: () => o.cpus ?? 8,
+    mode: () => {
+      if (o.mode instanceof Error) throw o.mode;
+      return o.mode;
+    },
+    read: () => {
+      governorReads++;
+      return { ...reading(state.fits, running.size, state.pressed), highEvents: state.highEvents };
+    },
+    cpuCount: () => o.cpus ?? 8,
   };
   const run = runDaemon(
     loadPlan(planFile),
@@ -89,6 +111,10 @@ async function harness(o: { mode: "shadow" | "enforce"; fits: number; cpus?: num
       now: () => new Date(clock.ms),
       checkFreshness: () => ({ stale: false }),
       checkStop: () => state.stop,
+      readQueueAdmission: () => o.wipLimit === undefined ? undefined : { wipLimit: o.wipLimit, observedOpenCount: 0 },
+      checkHeavyNewBuild: () => state.reserveBuilds
+        ? { deferred: true, requestId: "fixture", readyAtMs: clock.ms, expiresAtMs: clock.ms + POLL_MS, detail: "fixture reservation" }
+        : undefined,
       laneGovernor,
       ...(o.kick ? { pendingKicks: () => [{ taskId: "A", origin: "console" }], clearKick: () => {} } : {}),
     } as unknown as DaemonDeps,
@@ -114,29 +140,22 @@ async function harness(o: { mode: "shadow" | "enforce"; fits: number; cpus?: num
 const targetRows = (steps: Line[]) => steps.filter((l) => l.step === "dispatch.lane_target").map((l) => l.extra!);
 
 test("W1-T15381 criterion 1: enforce starts as many lanes as the governor fits past dispatchLanes", async () => {
-  // The host fits five lanes, the CPU count eight, and sweep.dispatchLanes is three: the first wave is five builds.
-  const h = await harness({ mode: "enforce", fits: 5 });
-  try {
-    assert.deepEqual(h.started, ["A", "B", "C", "D", "E"], "five builds start, past the three dispatchLanes names");
-    const rows = targetRows(h.steps);
-    assert.deepEqual(rows.map((r) => [r.target, r.binding]), [[5, "host"]]);
-    assert.equal(rows.some((r) => r.binding === "fixed"), false, "no reading names the binding fixed");
-    assert.equal("fixed" in rows[0]!, false, "an enforcing row names no fixed lane count it is held to");
-  } finally {
-    await h.end();
-  }
-});
-
-test("W1-T15381 criterion 1: enforce reads the governor when dispatchLanes is one", async () => {
-  // One is a supported shadow width, but it must not short-circuit reading enforce mode.
-  const h = await harness({ mode: "enforce", fits: 5, dispatchLanes: 1 });
-  try {
-    assert.deepEqual(h.started, ["A", "B", "C", "D", "E"], "the governor admits five builds despite the legacy one-lane width");
-    const rows = targetRows(h.steps);
-    assert.deepEqual(rows.map((r) => [r.mode, r.target, r.binding]), [["enforce", 5, "host"]]);
-    assert.equal("fixed" in rows[0]!, false, "the enforce row names no dispatchLanes bound");
-  } finally {
-    await h.end();
+  for (const { binding, ...inputs } of [
+    { dispatchLanes: 1, fits: 5, cpus: 8, wipLimit: 7, binding: "host" },
+    { dispatchLanes: 2, fits: 6, cpus: 5, wipLimit: 7, binding: "cpu" },
+    { dispatchLanes: 3, fits: 5, cpus: 8, wipLimit: 7, binding: "host" },
+    { dispatchLanes: 4, fits: 6, cpus: 8, wipLimit: 5, binding: "wip" },
+  ]) {
+    const h = await harness({ mode: "enforce", ...inputs });
+    try {
+      const label = `dispatchLanes=${inputs.dispatchLanes}`;
+      const rows = targetRows(h.steps);
+      assert.deepEqual({ started: h.started, rows: rows.map((r) => [r.mode, r.target, r.binding]) },
+        { started: ["A", "B", "C", "D", "E"], rows: [["enforce", 5, binding]] }, label);
+      assert.equal("fixed" in rows[0]!, false, label);
+    } finally {
+      await h.end();
+    }
   }
 });
 
@@ -155,7 +174,7 @@ test("W1-T15381 criterion 1: enforce starts as many lanes as the governor fits p
   }
 });
 
-test("W1-T15381 criterion 2: a pressure shed bites at once after the target outgrew the running lanes", () => {
+test("W1-T15381 criterion 2: a pressure shed bites at once after the target outgrew the running lanes", async () => {
   // Two builds run while quiet readings climb the target, with no fixed pool bound under it, to the CPU count's eight.
   const roomy: LaneMemoryReading = { ...reading(50, 2), containerPressed: false };
   let previous: LaneTargetPrevious | undefined;
@@ -173,19 +192,34 @@ test("W1-T15381 criterion 2: a pressure shed bites at once after the target outg
   // A prior target already under the lanes in flight sheds from that target.
   const low = laneTarget({ previous: { target: 2, highEvents: 10 }, inFlight: 4, cpuCount: 8, memory: { ...roomy, containerPressed: true } });
   assert.deepEqual([low.target, low.binding], [1, "pressure"]);
-  // A kernel memory.events high increment can be the pressure signal even without PSI. At an
-  // empty pool the first such reading must produce zero admission, not the ordinary floor of one.
-  const emptyPressure = laneTarget({
-    previous: { target: 8, highEvents: 10 }, inFlight: 0, cpuCount: 8,
-    memory: { ...roomy, containerPressed: false, highEvents: 11 },
-  });
-  assert.deepEqual([emptyPressure.target, emptyPressure.binding, emptyPressure.pressed], [0, "pressure", true]);
 
-  const oneRunningPressure = laneTarget({
-    previous: { target: 8, highEvents: 10 }, inFlight: 1, cpuCount: 8,
-    memory: { ...roomy, containerPressed: false, highEvents: 11 },
-  });
-  assert.deepEqual([oneRunningPressure.target, oneRunningPressure.binding, oneRunningPressure.pressed], [0, "pressure", true]);
+  // A heavy-build reservation lets the quiet reading set a target of five while leaving the pool empty.
+  const h = await harness({ mode: "enforce", fits: 5, reserveBuilds: true, noStart: true });
+  try {
+    const readings = () => targetRows(h.steps).map((r) => [r.target, r.binding, r.in_flight, r.pressed]);
+    assert.deepEqual(readings(), [[5, "host", 0, false]]);
+    assert.deepEqual(h.started, []);
+    h.state.reserveBuilds = false;
+    h.state.highEvents++;
+    await h.poll();
+    assert.deepEqual({ started: h.started, reading: readings().at(-1) },
+      { started: [], reading: [0, "pressure", 0, true] }, "the first cgroup high increment closes admission");
+
+    await h.poll();
+    assert.deepEqual(readings().at(-1), [1, "growth", 0, false]);
+    assert.deepEqual(h.started, ["A"], "the next quiet reading reopens one lane");
+  } finally {
+    await h.end();
+  }
+
+  for (const inFlight of [0, 1]) {
+    for (const memory of [{ ...roomy, containerPressed: true }, { ...roomy, highEvents: 11 }]) {
+      const blocked = laneTarget({ previous, inFlight, cpuCount: 8, memory });
+      assert.deepEqual([blocked.target, blocked.binding, blocked.pressed], [0, "pressure", true]);
+      const unread = laneTarget({ previous: blocked.next, inFlight, cpuCount: 8, memory: { unread: "EACCES" } });
+      assert.deepEqual([unread.target, unread.binding], [0, "unread"], "an unread reading holds the previous target");
+    }
+  }
 });
 
 test("W1-T15381 criterion 2: an enforced console kick waits when pressure closes admission", async () => {
@@ -222,13 +256,15 @@ test("W1-T15381 criterion 3: shadow mode keeps the dispatchLanes width", async (
   }
 });
 
-test("W1-T15381 criterion 3: one-lane shadow keeps the legacy path without governor reads", async () => {
-  const h = await harness({ mode: "shadow", fits: 5, tasks: 3, dispatchLanes: 1 });
-  try {
-    assert.deepEqual(h.started, ["A"], "one-lane shadow stays bounded by dispatchLanes");
-    assert.equal(h.governorReads(), 0, "one-lane shadow does not read or publish a governor projection");
-    assert.equal(targetRows(h.steps).length, 0, "one-lane shadow keeps the legacy no-target-row behavior");
-  } finally {
-    await h.end();
+test("W1-T15381 criterion 3: one-lane shadow keeps the legacy path without governor samples", async () => {
+  for (const mode of ["shadow", new Error("mode unreadable")] as const) {
+    const h = await harness({ mode, fits: 5, tasks: 3, dispatchLanes: 1 });
+    try {
+      assert.deepEqual(h.started, ["A"], "one-lane shadow stays bounded by dispatchLanes");
+      assert.equal(h.governorReads(), 0, "one-lane shadow skips governor sampling");
+      assert.equal(targetRows(h.steps).length, 0, "one-lane shadow keeps the legacy no-target-row behavior");
+    } finally {
+      await h.end();
+    }
   }
 });

@@ -188,19 +188,21 @@ test("W1-T9097: enforce caps refill and never stops a running lane", async () =>
   // The tick's reading admitted both lanes (bound by the CPU count, two).
   assert.deepEqual(laneTargetRows(h.steps).map((r) => [r.mode, r.target, r.binding]), [["enforce", 2, "cpu"]]);
 
-  // The container is pressed by the next reading: the target drops to one while A and B both run.
+  // B finishes on a pressed reading, so the target drops to zero while A runs.
   state.reading = quiet({ containerPressed: true });
   h.clock.ms += 1000;
   h.release.B.resolve(okResult("B"));
   await drainMicrotasks();
-  assert.deepEqual(h.startedWhileARan, ["B"], "B's freed lane is not refilled while A alone fills the target");
+  assert.deepEqual(h.startedWhileARan, ["B"], "B's freed lane stays parked under pressure");
   // W1-T12292: the lane parks, so a later reading decides it again; it is not held for the rest of the phase.
   const parked = h.steps.filter((l) => l.step === "dispatch.lane_parked").map((l) => [l.extra?.lane, l.extra?.finished_task, l.extra?.reason]);
   assert.deepEqual(parked, [[1, "B", "lane target"]]);
   assert.equal(h.steps.some((l) => l.step === "dispatch.lane_refill_held" && l.extra?.reason === "lane target"), false);
-  assert.deepEqual(laneTargetRows(h.steps).map((r) => [r.target, r.binding, r.in_flight]), [[2, "cpu", 0], [1, "pressure", 1]]);
+  assert.deepEqual(laneTargetRows(h.steps).map((r) => [r.target, r.binding, r.in_flight]), [[2, "cpu", 0], [0, "pressure", 1]]);
 
-  // A ran on above the target and settled on its own; A's own lane admits C within the one-lane target.
+  // A ran on above the target and settled on its own. A quiet reading allows its lane to admit C.
+  state.reading = quiet();
+  h.clock.ms += 1000;
   h.settleA();
   const summary = await h.run;
   assert.equal(summary.stopReason, "max_reached");

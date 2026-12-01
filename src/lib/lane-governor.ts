@@ -184,7 +184,7 @@ export function laneTarget(inputs: LaneTargetInputs): LaneTarget {
     if (memory.highEvents !== undefined) highEvents = memory.highEvents;
     // W1-T15381: a shed is one lane under the lower of the previous target and the lanes in flight, so a target that
     // climbed past the running lanes on quiet readings admits nothing on the first pressed one.
-    if (pressed) bounds.push([Math.max(0, Math.min(prior ?? inFlight, inFlight) - 1), "pressure"]);
+    if (pressed) bounds.push([Math.min(prior ?? inFlight, inFlight) - 1, "pressure"]);
     if (memory.containerBaseMib !== null && memory.containerOnsetMib !== null) {
       projectionBase = memory.containerBaseMib;
       onsetMib = memory.containerOnsetMib;
@@ -198,10 +198,9 @@ export function laneTarget(inputs: LaneTargetInputs): LaneTarget {
   if (inputs.maxLanes !== undefined && Number.isFinite(inputs.maxLanes)) bounds.push([Math.max(1, Math.floor(inputs.maxLanes)), "fixed"]);
   let [target, binding] = bounds[0]!;
   for (const [n, name] of bounds) if (n < target) [target, binding] = [n, name];
-  // Enforce mode is identified by the absence of maxLanes (shadow's configured width). The
-  // pressure bound may be zero at one lane in flight or at an empty pool; don't let the ordinary
-  // one-lane floor turn a first pressure reading into permission to admit or replace a build.
-  target = Math.max(pressed && inputs.maxLanes === undefined ? 0 : 1, target);
+  // Enforce can close admissions under pressure. An unread reading preserves that hold until a quiet reading.
+  const allowZero = inputs.maxLanes === undefined && (pressed || (unread !== undefined && prior === 0));
+  target = Math.max(allowZero ? 0 : 1, target);
   const added = Math.max(0, target - inFlight);
   return {
     target,
