@@ -57,7 +57,7 @@ function writeHolder(path: string, held: TestSlotHolder): void {
 }
 
 type Entry = { start: number; environ?: string | Error; cgroup?: string | Error };
-type ScopeFixture = { pidNamespace?: string; pinnedDirectory?: string };
+type ScopeFixture = { pidNamespace?: string; pinnedDirectory?: string; isPidAlive?: TestSlotOptions["isPidAlive"] };
 const NESTED_PID_NAMESPACE = "pid:[4026533000]";
 
 /** A /proc table for the REAL probeReservedTree; the dead owner is absent. */
@@ -113,7 +113,7 @@ function attempt(dir: string, time: ReturnType<typeof fakeTime>, table: Record<s
   const lines: string[] = [];
   let probes = 0;
   const options: TestSlotOptions = { dir, slots: 1, load: IDLE, hostname, bootId: () => "boot-1",
-    pidNamespace: () => fixture.pidNamespace ?? INITIAL_PID_NAMESPACE,
+    pidNamespace: () => fixture.pidNamespace ?? INITIAL_PID_NAMESPACE, isPidAlive: fixture.isPidAlive,
     platform: "linux", waitBoundMs: 0, clock: time.clock, sleep: time.sleep, queue: false,
     treeProbe: record => {
       probes += 1;
@@ -125,13 +125,14 @@ function attempt(dir: string, time: ReturnType<typeof fakeTime>, table: Record<s
 }
 
 test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed when the tree probe is unknown", async t => {
-  for (const [cgroupScope, scopeCount, pidNamespace] of [
+  for (const [cgroupScope, scopeCount, pidNamespace, readableThreads] of [
     [undefined, "0\n"], [DEDICATED_SCOPE, "0\n"], [DEDICATED_SCOPE, failure("EACCES")],
-    [DEDICATED_SCOPE, failure("EACCES"), NESTED_PID_NAMESPACE],
+    [DEDICATED_SCOPE, failure("EACCES"), NESTED_PID_NAMESPACE, true],
+    [DEDICATED_SCOPE, failure("EACCES"), NESTED_PID_NAMESPACE, false],
   ] as const) {
     const dir = slotDir(t), path = join(dir, "slot-1.json");
     const fixture: ScopeFixture = { pidNamespace };
-    if (pidNamespace === NESTED_PID_NAMESPACE) {
+    if (readableThreads) {
       fixture.pinnedDirectory = join(dir, "pinned");
       mkdirSync(join(fixture.pinnedDirectory, "child"), { recursive: true });
       writeFileSync(join(fixture.pinnedDirectory, "cgroup.threads"), "");
@@ -168,12 +169,15 @@ test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed w
     owner.stdin.end();
     assert.deepEqual(await exited, [0, null]);
     assert.throws(() => process.kill(held.pid, 0), { code: "ESRCH" });
+    assert.equal(testSlotProcessFacts(held.pid), undefined);
 
     // The real Linux probe reads a controlled process table and reports a complete scan, but still answers unknown.
     const observed = probeReservedTree(held, procHost(quietTable, scopeCount, fixture));
     assert.equal(observed.state, "unknown");
-    assert.ok(observed.quiescentScan, "the process scan is complete and quiet");
+    assert.ok(observed.quiescentScan, observed.reason);
     assert.equal(Boolean(observed.quiescentScan?.emptyScope), Boolean(cgroupScope));
+    const limited = pidNamespace === NESTED_PID_NAMESPACE && !readableThreads;
+    assert.equal(observed.quiescentScan.scopePidNs, limited ? pidNamespace : undefined);
     const scanPath = `${path}.quiescent-scan.json`;
     assert.equal(attempt(dir, time, quietTable, scopeCount, fixture).lease.outcome, "wait_bound_exceeded", "a fresh withdrawal is kept");
     assert.equal(existsSync(scanPath), false);
@@ -194,6 +198,9 @@ test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed w
     assert.equal(second.reclaimed[0]!.ownerNonce, held.ownerNonce);
     assert.equal(second.reclaimed[0]!.scans, 2);
     assert.equal(second.reclaimed[0]!.spacing_ms, SPACING);
+    if (limited) {
+      assert.match(String(second.reclaimed[0]!.reason), /no tasks visible in pid namespace pid:\[4026533000\] on either scan/);
+    }
   }
 });
 
@@ -260,6 +267,37 @@ test("W1-T15110: dedicated scope work or an unproven scope population voids a qu
   assert.match(unpinnedScope.reason, /pinned scope identity unreadable/);
 });
 
+test("W1-T15110: denied scope reads still require complete quiet scans in the shared PID namespace", t => {
+  const dir = slotDir(t), path = join(dir, "slot-1.json"), scanPath = `${path}.quiescent-scan.json`;
+  const time = fakeTime(Date.now());
+  const fixture = { pidNamespace: NESTED_PID_NAMESPACE };
+  const denied = failure("EACCES");
+  const held = withdrawn(time.clock.now(), { cgroupScope: DEDICATED_SCOPE, pidNs: fixture.pidNamespace });
+  writeHolder(path, held);
+  const outside = { ...QUIET, 1: { start: 1 } };
+  for (const table of [
+    QUIET, // The namespace's init is missing from the process table.
+    { ...outside, 1: { start: 1, cgroup: `0::${DEDICATED_SCOPE.path}/child\n` } },
+    { ...outside, 1: { start: 1, cgroup: denied } },
+    { ...outside, 600: { start: 600, environ: denied } },
+    { ...outside, 600: { start: 600, environ: marker(held) } },
+  ]) {
+    assert.equal(attempt(dir, time, outside, denied, fixture).lease.outcome, "wait_bound_exceeded");
+    assert.equal(existsSync(scanPath), true);
+    time.advance(SPACING);
+    const incomplete = attempt(dir, time, table, denied, fixture);
+    assert.equal(incomplete.lease.outcome, "wait_bound_exceeded", incomplete.lease.note);
+    assert.equal(existsSync(scanPath), false, "an incomplete or populated scan clears the first scan");
+  }
+  assert.equal(attempt(dir, time, outside, denied, fixture).lease.outcome, "wait_bound_exceeded");
+  time.advance(SPACING);
+  const recovered = attempt(dir, time, outside, "0\n", fixture);
+  assert.equal(recovered.lease.outcome, "acquired", recovered.lease.note);
+  recovered.lease.release();
+  assert.equal(recovered.reclaimed.length, 1);
+  assert.match(String(recovered.reclaimed[0]!.reason), /no tasks visible in pid namespace/);
+});
+
 test("W1-T15110: a task outside the waiter's PID namespace still holds the dedicated scope", t => {
   const dir = slotDir(t), path = join(dir, "slot-1.json");
   const pinnedDirectory = join(dir, "pinned");
@@ -317,6 +355,16 @@ test("W1-T15110 criterion 2: a live holder is never reclaimed", t => {
     assert.equal(run.probes, 0, "a live owner is kept before any tree probe");
     time.advance(SPACING * 10);
   }
+  // Even if the liveness check and scan miss the live PID, the real process facts still withhold reclamation.
+  const fixture = { pidNamespace: NESTED_PID_NAMESPACE, isPidAlive: () => false };
+  writeHolder(path, withdrawn(time.clock.now(), {
+    pid: live.pid!, processStart: start.startsWith("proc:") ? start : "proc:500",
+    cgroupScope: DEDICATED_SCOPE, pidNs: fixture.pidNamespace,
+  }));
+  const disagreed = attempt(dir, time, { ...QUIET, 1: { start: 1 } }, failure("EACCES"), fixture);
+  assert.equal(disagreed.probes, 1);
+  assert.equal(disagreed.lease.outcome, "wait_bound_exceeded");
+  assert.equal(existsSync(`${path}.quiescent-scan.json`), false, "process facts disagree with liveness");
   // A reused PID also answers the real liveness probe. The general stale-holder predicate sees its later
   // process start, so this case exercises the extra liveness guard on the withdrawn-cadence fallback.
   const reused = withdrawn(time.clock.now(), {
