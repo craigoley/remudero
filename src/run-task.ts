@@ -37118,8 +37118,7 @@ async function triageCommandLocked(
     // any push, with the duplicate named. See lib/triage.ts's assertProposedPlanLoads.
     if (decision.action === "propose") {
       // W1-T15471: a fix filed for an incident declares it, so the daemon sees it recur before the fix loads.
-      const endsIncident = stampTriagedIncidentFixes(worktreePath, changedFiles, entry);
-      if (endsIncident.length > 0) log("triage.ends_incidents", { task_ids: endsIncident, origin: entry.origin });
+      stampTriagedIncidentFixes(worktreePath, changedFiles, entry);
       try {
         assertProposedPlanLoads(worktreePath);
       } catch (e) {

@@ -22,6 +22,8 @@ import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { originWithClone } from "#test/helpers/git-repo.js";
+import { withGhShim } from "#test/helpers/gh-shim.js";
 
 const FINGERPRINT = "0123456789abcdef".repeat(4);
 const FEEDBACK_ID = `incident-${FINGERPRINT.slice(0, 16)}`;
@@ -80,79 +82,57 @@ test("W1-T15471 criterion 1: a record triaged from an incident entry gains ends_
   }
 });
 
-const GIT_ENV = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
-
-function git(dir: string, ...args: string[]): string {
-  return execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", env: GIT_ENV });
-}
-
 function fakeWorker(text: string): WorkerResult {
   return { sessionId: "S", costUsd: 0, numTurns: 1, text, blocks: [text], stderr: "", subtype: "success", isError: false,
     apiError: false, effort: "high", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, totalCostUsd: 0,
     billingMode: "subscription", verdict: "success", qualitySuspect: false, compactionEvents: [], childEnvKeys: [] } as unknown as WorkerResult;
 }
 
-test("W1-T15471 criterion 2: rmd triage of an incident entry pushes the proposed task declaring the incident it ends", async () => {
-  const tmp = (name: string) => mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1t15471-${name}-`));
-  const bare = tmp("origin");
-  const seed = tmp("seed");
-  const home = tmp("home");
-  const configRoot = tmp("root");
-  const shimDir = tmp("gh");
+test("W1-T15471 criterion 2: rmd triage of an incident entry pushes the proposed task declaring the incident it ends", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1t15471-home-`));
+  const configRoot = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1t15471-root-`));
   const savedHome = process.env.HOME;
-  const savedPath = process.env.PATH;
   try {
-    execFileSync("git", ["init", "--quiet", "--bare", "-b", "main", bare], { env: GIT_ENV });
-    execFileSync("git", ["init", "--quiet", "-b", "main", seed], { env: GIT_ENV });
-    mkdirSync(join(seed, "plan", "tasks.d"), { recursive: true });
-    mkdirSync(join(seed, "plan", "feedback"), { recursive: true });
-    const fields = ["  repo: remudero", "  depends_on: []", "  type: implement", "  design: |", "    NO-INVARIANTS: synthetic fixture",
-      "  verify: auto", "  status: queued", "  attempts: 0"].join("\n");
-    writeFileSync(join(seed, "plan", "tasks.yaml"), `- id: W1-T4\n  title: "a"\n${fields}\n`);
-    writeFileSync(join(seed, "plan", "feedback", `${FEEDBACK_ID}.yaml`), [`id: ${FEEDBACK_ID}`, "ts: '2026-12-01T00:00:00.000Z'",
-      "raw: an incident fired", "attachments: []", `origin: incident#${FINGERPRINT}`, "status: new", "proposal_pr: null", ""].join("\n"));
-    git(seed, "add", "-A");
-    git(seed, "commit", "--quiet", "-m", "chore: seed plan");
-    git(seed, "remote", "add", "origin", bare);
-    git(seed, "push", "--quiet", "origin", "main");
-
     mkdirSync(join(home, ".config", "remudero"), { recursive: true });
     writeFileSync(join(home, ".config", "remudero", "config.json"),
       JSON.stringify({ claudeBin: "/usr/bin/true", root: configRoot, installRoot: REPO_ROOT }, null, 2));
     process.env.HOME = home;
+    // The checkout triageCommand worktrees from, at the path it resolves from this repository's own origin url.
     const originUrl = execFileSync("git", ["-C", REPO_ROOT, "config", "--get", "remote.origin.url"], { encoding: "utf8" }).trim();
     const repoDir = join(configRoot, "repos", originUrl.match(/[/:]([^/:]+)\/([^/]+?)(?:\.git)?$/)![2]!);
     mkdirSync(dirname(repoDir), { recursive: true });
-    execFileSync("git", ["clone", "--quiet", bare, repoDir], { env: GIT_ENV });
-    git(repoDir, "config", "user.name", "remudero-test");
-    git(repoDir, "config", "user.email", "test@remudero.invalid");
-    writeFileSync(join(shimDir, "gh"), ["#!/bin/sh", 'case "$*" in', "  *\"pulls?state=open\"*) echo '[]' ;;",
-      '  *"pr create"*) echo "https://github.com/craigoley/remudero/pull/999" ;;', "  *\"--json body\"*) echo '{\"body\":\"\"}' ;;",
-      '  *"pr diff"*) echo "" ;;', "  *) exit 1 ;;", "esac", ""].join("\n"), { mode: 0o755 });
-    process.env.PATH = `${shimDir}:${savedPath}`;
+    const fields = ["  repo: remudero", "  depends_on: []", "  type: implement", "  design: |", "    NO-INVARIANTS: synthetic fixture",
+      "  verify: auto", "  status: queued", "  attempts: 0"].join("\n");
+    const made = originWithClone(repoDir, { scope: t, seed: {
+      "plan/tasks.yaml": `- id: W1-T4\n  title: "a"\n${fields}\n`,
+      [`plan/feedback/${FEEDBACK_ID}.yaml`]: [`id: ${FEEDBACK_ID}`, "ts: '2026-12-01T00:00:00.000Z'", "raw: an incident fired",
+        "attachments: []", `origin: incident#${FINGERPRINT}`, "status: new", "proposal_pr: null", ""].join("\n"),
+    } });
+    const origin = made.origin;
+    made.clone.git("config", "user.name", "remudero-test");
+    made.clone.git("config", "user.email", "test@remudero.invalid");
 
     let filed = "";
-    await withLiveWritesAllowed(() => triageCommand([FEEDBACK_ID], {
-      spawn: async (args: { cwd: string; prompt: string; tools?: string[] }) => {
-        if ((args.tools ?? []).length === 0) return fakeWorker("{}");
-        filed = /USE EXACTLY `(W\d+-T\d+)`/.exec(args.prompt)![1]!;
-        mkdirSync(join(args.cwd, "plan", "tasks.d"), { recursive: true });
-        writeFileSync(join(args.cwd, "plan", "tasks.d", `${filed}-fix.yaml`), record(filed, `feedback#${FEEDBACK_ID}`).replace("test/x.test.ts", "test/triage/a-triaged-incident-fix-declares-the-incident-it-ends.test.ts"));
-        return fakeWorker(`PROPOSED: file ${filed} for feedback#${FEEDBACK_ID}`);
-      },
-    })).catch(() => undefined); // the PR steps after the push have no real backend here
+    await withGhShim([{ when: "pulls?state=open", stdout: "[]" }, { when: "--method POST", exit: 1 }], () =>
+      withLiveWritesAllowed(() => triageCommand([FEEDBACK_ID], {
+        spawn: async (args: { cwd: string; prompt: string; tools?: string[] }) => {
+          if ((args.tools ?? []).length === 0) return fakeWorker("{}");
+          filed = /USE EXACTLY `(W\d+-T\d+)`/.exec(args.prompt)![1]!;
+          mkdirSync(join(args.cwd, "plan", "tasks.d"), { recursive: true });
+          writeFileSync(join(args.cwd, "plan", "tasks.d", `${filed}-fix.yaml`), record(filed, `feedback#${FEEDBACK_ID}`)
+            .replace("test/x.test.ts", "test/triage/a-triaged-incident-fix-declares-the-incident-it-ends.test.ts"));
+          return fakeWorker(`PROPOSED: file ${filed} for feedback#${FEEDBACK_ID}`);
+        },
+      })).catch(() => undefined)); // the PR steps after the push have no real backend here
 
     assert.match(filed, /^W\d+-T\d+$/, "the worker was asked to file");
-    const branch = git(bare, "for-each-ref", "--format=%(refname:short)", "refs/heads/run-*").trim();
+    const branch = origin.git("for-each-ref", "--format=%(refname:short)", "refs/heads/run-*");
     assert.notEqual(branch, "", "the triage pushed its run branch");
-    const pushed = git(bare, "show", `${branch}:plan/tasks.d/${filed}-fix.yaml`);
+    const pushed = origin.git("show", `${branch}:plan/tasks.d/${filed}-fix.yaml`);
     assert.deepEqual(loadPlanFromYaml(pushed, "pushed.yaml").byId.get(filed)?.ends_incidents, [FINGERPRINT]);
-    const rows = readFileSync(join(configRoot, "state", "ledger.ndjson"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
-    assert.deepEqual(rows.filter((r) => r.step === "triage.ends_incidents").map((r) => r.task_ids), [[filed]]);
   } finally {
-    process.env.PATH = savedPath;
     if (savedHome === undefined) delete process.env.HOME;
     else process.env.HOME = savedHome;
-    for (const dir of [shimDir, home, configRoot, bare, seed]) rmSync(dir, { recursive: true, force: true });
+    for (const dir of [home, configRoot]) rmSync(dir, { recursive: true, force: true });
   }
 });
