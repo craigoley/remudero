@@ -41,7 +41,7 @@ function history(t: TestContext) {
       fixtureImport("parseReviewerVerdicts", "review.js"),
       "export const classifyReviewOutcome = (input) => ({ reason: refusal(input, parseReviewerVerdicts(input.lines, input.count)) });",
     ].join("\n"),
-    [emitter]: `export function refusal(input) { if (input.required && !input.complete) return "${signature}"; }`,
+    [emitter]: `export function refusal(input) { if (input.required && !input.complete) return ("${signature}"); }`,
     [review]: reviewerLibrary(["core"]),
   });
   const registry = commit(repo, "add a review registry entry (#101)", {
@@ -108,7 +108,7 @@ async function regress(repo: GitRepo, healthy: string, regressed: string, reason
 test("W1-T15039 criterion 1: an earlier registry edit is skipped for the merge that touches the signature emitter", async (t) => {
   const { repo, healthy } = history(t);
   const later = commit(repo, "withhold complete semantic reviews (#102)", {
-    [emitter]: `export function refusal(input) { if (input.required) return "${signature}"; }`,
+    [emitter]: `export function refusal(input) { if (input.required) return ("${signature}"); }`,
   });
   const { incident, reverts } = await regress(repo, healthy, later);
   assert.equal(incident.offending?.sha, later);
@@ -221,9 +221,14 @@ test("W1-T15039 criterion 2 class: console wording and layout do not change a re
   });
   const wording = commit(repo, "clarify the console message (#194)", { [command]: reviewer("Review needs the task metadata; see the ledger.") });
   const formatting = commit(repo, "wrap the console message (#206)", { [command]: reviewer("Review needs the task metadata; see the ledger.", true) });
+  const quoting = commit(repo, "swap to a static template literal (#209)", {
+    [command]: reviewer("Review needs the task metadata; see the ledger.", true)
+      .replace('"Review needs the task metadata; see the ledger."', '`Review needs the task metadata; see the ledger.`'),
+  });
   const git = async (args: string[]) => repo.git(...args);
   assert.equal(await findOffendingMerge(git, healthy, wording, [reason]), undefined);
   assert.equal(await findOffendingMerge(git, wording, formatting, [reason]), undefined);
+  assert.equal(await findOffendingMerge(git, formatting, quoting, [reason]), undefined);
 });
 
 test("W1-T15039 criterion 1 class: an earlier assignment can change the semantic refusal guard", async (t) => {
@@ -233,7 +238,7 @@ test("W1-T15039 criterion 1 class: an earlier assignment can change the semantic
     `  const verdicts = ${verdicts};`,
     "  if (verdicts.length !== input.expected) {",
     `    const reason: string = "${signature}";`,
-    "    return reason;",
+    "    return (reason);",
     "  }",
     "  return undefined;",
     "}",

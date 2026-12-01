@@ -1150,7 +1150,7 @@ const REQUIRED_SEMANTIC_POLICY = "src/lib/required-semantic-review.ts";
 
 function emitsReviewSignature(source: string, signature: readonly string[], kind: "literal" | "template" | "either" = "either"): boolean {
   // The policy uses literal reasons, named constants and a template for reviewer outcomes.
-  for (const [, , value] of source.matchAll(/(?:\breason\s*:|\breturn\s+|\bconst\s+\w+(?:\s*:[^=\r\n]+)?\s*=|=>)\s*(["'`])([^"'`\r\n]+)\1/g)) {
+  for (const [, , value] of source.matchAll(/(?:\breason\s*:|\breturn\b|\bconst\s+\w+(?:\s*:[^=\r\n]+)?\s*=|=>)[ \t]*(?:\([ \t]*)*(["'`])([^"'`\r\n]+)\1/g)) {
     const prefix = /^([\w-]+)\$\{[\w.]+\}$/.exec(value)?.[1];
     if ((kind !== "template" && signature.includes(value)) || (kind !== "literal" && prefix !== undefined &&
         signature.some((reason) => reason.startsWith(prefix) && reason.length > prefix.length))) return true;
@@ -1165,13 +1165,13 @@ type SemanticClassifierScope = "outcome" | "verdicts";
  * another change in the same function can belong to a completely different review stage. */
 function reviewSignatureSpans(source: string, signature: readonly string[], expandGuard = true): ReviewSourceSpan[] {
   const lines = stripComments(source, { keepLines: true }).split("\n");
-  const constants = new Set([...lines.join("\n").matchAll(/^[ \t]*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)(?:\s*:[^=\r\n]+)?\s*=\s*["']([\w-]+)["']/gm)]
+  const constants = new Set([...lines.join("\n").matchAll(/^[ \t]*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)(?:\s*:[^=\r\n]+)?\s*=[ \t]*(?:\([ \t]*)*["']([\w-]+)["']/gm)]
     .filter((match) => signature.includes(match[2])).map((match) => match[1]));
   const indentation = (line: string) => line.length - line.trimStart().length;
   const spans: ReviewSourceSpan[] = [];
   for (const [index, line] of lines.entries()) {
     const named = constants.size === 0 ? undefined
-      : /(?:\breason\s*:|\breturn\s+)\s*([A-Za-z_$][\w$]*)\s*(?=[;,}\s]|$)/.exec(maskLiterals(line))?.[1];
+      : /(?:\breason\s*:|\breturn\b)[ \t]*(?:\([ \t]*)*([A-Za-z_$][\w$]*)\s*(?=[;,)\s}]|$)/.exec(maskLiterals(line))?.[1];
     if (!emitsReviewSignature(line, signature) && (named === undefined || !constants.has(named))) continue;
     let start = index;
     let end = index;
@@ -1255,7 +1255,8 @@ function staticConsoleStatement(value: unknown): boolean {
   const [message] = expression.arguments;
   return !computed && object.type === "Identifier" && object.name === "console" && property.type === "Identifier" &&
     /^(?:error|warn|info|log|debug)$/.test(property.name) && expression.arguments.length === 1 &&
-    message?.type === "Literal" && typeof message.value === "string";
+    ((message?.type === "Literal" && typeof message.value === "string") ||
+      (message?.type === "TemplateLiteral" && message.expressions.length === 0));
 }
 
 /** Compare the AST nodes inside the evidence spans. Parsing makes optional punctuation
