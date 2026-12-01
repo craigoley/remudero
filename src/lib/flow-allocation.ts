@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 
@@ -33,6 +33,55 @@ interface Demand {
   allocation: InstanceAllocation;
   lane: FlowLane;
   hoursToDrain: number;
+}
+
+interface ClaimObservation {
+  published_at_ms: number;
+  fresh_until_ms: number;
+  review_backlog: number;
+}
+
+interface ClaimDrainCounts {
+  open_pull_requests: number;
+  in_flight_target: number;
+  review_backlog: number;
+}
+
+type ClaimDrainAdvice =
+  | { action: "proceed"; counts?: ClaimDrainCounts; override?: ClaimDrainCounts & {
+      step: "claim.drain_override"; instance: string; reason: string;
+    } }
+  | { action: "defer"; counts: ClaimDrainCounts };
+
+/** Decide from the daemon's allocation at claim time, using the snapshot's original freshness window. */
+export function claimDrainAdvice(input: {
+  allocation?: Readonly<Record<string, unknown>> | undefined;
+  instance: string;
+  now: number;
+  notBefore?: number;
+  operatorOverrideReason?: string | undefined;
+}): ClaimDrainAdvice {
+  const { allocation, instance, now } = input;
+  const mode = allocation?.mode;
+  if (mode !== "shadow" && mode !== "enforce") return { action: "proceed" };
+  const observation = (allocation?.claim_observations as Record<string, Partial<ClaimObservation>> | undefined)?.[instance];
+  if (observation == null || !nonnegative(observation.published_at_ms) || !nonnegative(observation.fresh_until_ms) ||
+      observation.published_at_ms < (input.notBefore ?? 0) || now < observation.published_at_ms ||
+      now > observation.fresh_until_ms || !nonnegative(observation.review_backlog)) return { action: "proceed" };
+
+  const allocations = allocation?.instances;
+  const share = Array.isArray(allocations)
+    ? (allocations as Array<InstanceAllocation | null>).find(row => row?.instance === instance)
+    : undefined;
+  if (share?.shares?.build !== 0 || !nonnegative(share.open_pull_requests) || !nonnegative(share.in_flight_target)) {
+    return { action: "proceed" };
+  }
+  const counts = { open_pull_requests: share.open_pull_requests, in_flight_target: share.in_flight_target,
+    review_backlog: observation.review_backlog };
+  if (mode === "shadow") return { action: "proceed", counts };
+  const reason = input.operatorOverrideReason?.trim();
+  if (!reason) return { action: "defer", counts };
+  return { action: "proceed", counts, override: { step: "claim.drain_override", instance, reason, ...counts } };
 }
 
 function allocate(demands: Demand[], budget: number): number {
@@ -78,12 +127,14 @@ export function computeFlowAllocation(input: {
   mode?: FlowAllocationMode;
 }) {
   const instances: InstanceAllocation[] = [];
+  const claimObservations: Array<[string, ClaimObservation]> = [];
   const ignored: string[] = [];
   const demand: Array<Omit<Demand, "hoursToDrain"> & { backlog: number; rate: number }> = [];
   const rates: Record<FlowLane, number[]> = { build: [], review: [], fix: [] };
   const ordered = [...input.snapshots].sort((a, b) => a.snapshot.instance.localeCompare(b.snapshot.instance));
   for (const { snapshot, passIntervalMs, inFlight, averageOccupiedLanes } of ordered) {
-    const age = input.now - Date.parse(snapshot.publishedAt);
+    const publishedAt = Date.parse(snapshot.publishedAt); // expiring-fixture: exempt -- freshness is 2x the measured pass interval, no fixed threshold; tests stamp from a fixed NOW.
+    const age = input.now - publishedAt;
     if (!nonnegative(age) || !positive(passIntervalMs) || age > 2 * passIntervalMs) {
       ignored.push(snapshot.instance);
       continue;
@@ -98,6 +149,8 @@ export function computeFlowAllocation(input: {
     const { fleet, operator } = snapshot.stages;
     const backlogs = { build: buildHeld ? 0 : snapshot.runnableTasks ?? 0,
       review: fleet.awaiting_review + operator.awaiting_review, fix: fleet.failing + operator.failing };
+    claimObservations.push([snapshot.instance, { published_at_ms: publishedAt,
+      fresh_until_ms: publishedAt + 2 * passIntervalMs, review_backlog: backlogs.review }]);
     for (const lane of LANES) {
       const width = averageOccupiedLanes?.[lane];
       const laneHours = snapshot.completions.windowHours * (positive(width) ? width : 1);
@@ -113,7 +166,62 @@ export function computeFlowAllocation(input: {
     allocation, lane, hoursToDrain: backlog / (positive(rate) ? rate : mean(rates[lane]) || commonRate),
   }));
   const unallocated = allocate(demands, input.hostWorkerBudget);
-  return { mode: input.mode ?? "shadow", host_worker_budget: input.hostWorkerBudget, instances, ignored_instances: ignored, unallocated };
+  return { mode: input.mode ?? "shadow", host_worker_budget: input.hostWorkerBudget, instances, ignored_instances: ignored,
+    unallocated, claim_observations: Object.fromEntries(claimObservations) };
+}
+
+/** Reserve live work first, then pending launches and finally unused desired capacity.
+ * A plan cannot represent inherited live work above the host budget. */
+export function preserveOccupiedFlowSlots(instances: InstanceAllocation[], running: ReadonlyMap<string, Record<FlowLane, number>>,
+  hostWorkerBudget: number, wipLimit: number, pending: ReadonlyMap<string, Record<FlowLane, number>> = new Map()): boolean {
+  let runningTotal = 0;
+  for (const counts of running.values()) for (const lane of LANES) runningTotal += counts[lane];
+  if (runningTotal > hostWorkerBudget) return false;
+
+  const represented = new Set(instances.map(row => row.instance));
+  for (const instance of new Set([...running.keys(), ...pending.keys()])) {
+    if (represented.has(instance) || LANES.every(lane => (running.get(instance)?.[lane] ?? 0) + (pending.get(instance)?.[lane] ?? 0) === 0)) continue;
+    instances.push({
+      instance, shares: laneCounts(), in_flight: null, open_pull_requests: 0, in_flight_target: wipLimit, build_held: true,
+    });
+  }
+  const lanes: Array<{ row: InstanceAllocation; lane: FlowLane; live: number; requested: number }> = [];
+  let reserved = 0;
+  for (const row of instances) {
+    const live = running.get(row.instance);
+    const starting = pending.get(row.instance);
+    const local = LANES.map(lane => ({ row, lane, live: live?.[lane] ?? 0, requested: (live?.[lane] ?? 0) + (starting?.[lane] ?? 0) }));
+    if (live !== undefined || starting !== undefined) {
+      const counts = laneCounts();
+      for (const { lane, requested } of local) counts[lane] = requested;
+      row.in_flight = counts;
+    }
+    let increase = 0;
+    for (const { lane, requested } of local) {
+      increase += Math.max(0, requested - row.shares[lane]);
+      row.shares[lane] = Math.max(row.shares[lane], requested);
+    }
+    // Move spare slots within each instance before taking idle capacity from its peers.
+    local.sort((a, b) => (row.shares[b.lane] - b.requested) - (row.shares[a.lane] - a.requested));
+    for (const { lane, requested } of local) {
+      const move = Math.min(row.shares[lane] - requested, increase);
+      row.shares[lane] -= move;
+      increase -= move;
+      reserved += row.shares[lane];
+    }
+    lanes.push(...local);
+  }
+  for (const floor of ["requested", "live"] as const) {
+    const surplus = lanes.map(entry => ({ ...entry, free: entry.row.shares[entry.lane] - entry[floor] }));
+    surplus.sort((a, b) => b.free - a.free);
+    for (const { row, lane, free } of surplus) {
+      if (reserved <= hostWorkerBudget) return true;
+      const relinquished = Math.min(free, reserved - hostWorkerBudget);
+      row.shares[lane] -= relinquished;
+      reserved -= relinquished;
+    }
+  }
+  return true;
 }
 
 /** The mode is an optional policy row, in the same value/origin form as sweep.laneGovernor.mode. */
@@ -149,29 +257,58 @@ function parsedSnapshot(text: string, name: string): FlowSnapshot | undefined {
 
 const RESERVATION_LANE = new Map<WorkerClass, FlowLane>([["implement", "build"], ["review", "review"], ["fix", "fix"]]);
 
+type ReviewReservation = { instance: string; flowClaimId?: string };
+
+type OccupancyReading =
+  | {
+    occupied: Map<string, Record<FlowLane, number>>;
+    registeredFlowClaims: ReadonlySet<string>;
+    registeredReviews: ReadonlyMap<string, ReviewReservation>;
+  }
+  | { error?: string };
+
 /** Read the reservation files without updating the memory admission reader's reset tracking. */
-function readOccupiedLanes(dir: string): Map<string, Record<FlowLane, number>> | undefined {
+function readOccupiedLanes(dir: string): OccupancyReading {
+  const identityPath = join(dir, ".ledger-id");
   try {
-    const identityPath = join(dir, ".ledger-id");
-    const identity = readFileSync(identityPath, "utf8").trim();
-    if (!identity) return undefined;
+    const reservationFiles = () => readdirSync(dir, { withFileTypes: true }).filter(file => file.isFile() && file.name.endsWith(".json"));
+    let identity: string;
+    try {
+      identity = readFileSync(identityPath, "utf8").trim();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT" && reservationFiles().length === 0 && !existsSync(identityPath)) return {};
+      throw error;
+    }
+    if (!identity) return { error: "reservation ledger identity is empty" };
     const occupied = new Map<string, Record<FlowLane, number>>();
-    const files = readdirSync(dir, { withFileTypes: true });
-    for (const file of files) {
-      if (!file.isFile() || !file.name.endsWith(".json")) continue;
-      const entry = JSON.parse(readFileSync(join(dir, file.name), "utf8")) as Partial<MemoryReservationEntry> | null;
+    const registeredFlowClaims = new Set<string>();
+    const registeredReviews = new Map<string, ReviewReservation>();
+    for (const file of reservationFiles()) {
+      let raw: string;
+      try {
+        raw = readFileSync(join(dir, file.name), "utf8");
+      } catch (error) {
+        // A settled worker can be removed after the listing. It no longer holds a slot.
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      const entry = JSON.parse(raw) as Partial<MemoryReservationEntry> | null;
       if (entry?.schema !== 1 || typeof entry.id !== "string" || `${entry.id}.json` !== file.name ||
-        typeof entry.instance !== "string" || typeof entry.workerClass !== "string") return undefined;
+        typeof entry.instance !== "string" || typeof entry.workerClass !== "string") {
+        return { error: `unrecognized reservation entry ${file.name}` };
+      }
       const lane = RESERVATION_LANE.get(entry.workerClass);
       if (!lane || entry.occupancyReleasedAt !== undefined) continue;
       const counts = occupied.get(entry.instance) ?? laneCounts();
       counts[lane]++;
       occupied.set(entry.instance, counts);
+      if (typeof entry.flowClaimId === "string") registeredFlowClaims.add(entry.flowClaimId);
+      if (lane === "review") registeredReviews.set(entry.id, { instance: entry.instance, flowClaimId: entry.flowClaimId });
     }
-    return readFileSync(identityPath, "utf8").trim() === identity ? occupied : undefined;
+    return readFileSync(identityPath, "utf8").trim() === identity ? { occupied, registeredFlowClaims, registeredReviews }
+      : { error: "reservation ledger identity changed during the scan" };
   } catch (error) {
-    void error; // Missing, replaced or unreadable reservation storage leaves occupancy unknown on this tick.
-    return undefined;
+    return { error: (error as NodeJS.ErrnoException).code ?? String(error) };
   }
 }
 
@@ -204,6 +341,10 @@ function sampleOccupiedLanes(observed: Observation, now: number, windowHours: nu
 
 export interface FlowAllocationReading {
   snapshots: ObservedFlowSnapshot[];
+  registeredFlowClaims?: ReadonlySet<string>;
+  registeredReviews?: ReadonlyMap<string, ReviewReservation>;
+  occupiedByInstance?: ReadonlyMap<string, Record<FlowLane, number>>;
+  occupancy_read_error?: string;
   unreadable_snapshots: number;
   snapshot_read_error?: string;
 }
@@ -223,9 +364,11 @@ export function createFlowAllocationReader(options: { dir?: string } = {}): (now
       files = readdirSync(dir).filter(name => name.endsWith(".json"));
     } catch (error) {
       // Distinguish a failed directory read from a readable directory with no snapshots yet.
-      return { snapshots, unreadable_snapshots, snapshot_read_error: (error as NodeJS.ErrnoException)?.code ?? String(error) };
+      const reason = (error as NodeJS.ErrnoException)?.code ?? String(error);
+      return { snapshots, unreadable_snapshots, snapshot_read_error: reason, occupancy_read_error: reason };
     }
-    const occupied = files.length > 0 ? readOccupiedLanes(hostDir) : undefined;
+    const occupancy = readOccupiedLanes(hostDir);
+    const occupied = "occupied" in occupancy ? occupancy.occupied : undefined;
     const seen = new Set<string>();
     for (const name of files) {
       let snapshot: FlowSnapshot | undefined;
@@ -258,6 +401,9 @@ export function createFlowAllocationReader(options: { dir?: string } = {}): (now
       snapshots.push({ snapshot, passIntervalMs, inFlight, ...(averageOccupiedLanes ? { averageOccupiedLanes } : {}) });
     }
     for (const instance of prior.keys()) if (!seen.has(instance)) prior.delete(instance);
-    return { snapshots, unreadable_snapshots };
+    return { snapshots, unreadable_snapshots, ...("occupied" in occupancy ? {
+      registeredFlowClaims: occupancy.registeredFlowClaims, registeredReviews: occupancy.registeredReviews,
+      occupiedByInstance: occupancy.occupied,
+    } : occupancy.error === undefined ? {} : { occupancy_read_error: occupancy.error }) };
   };
 }

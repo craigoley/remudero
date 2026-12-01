@@ -69,6 +69,7 @@ function appendOutcome(
     pr_url: pr.prUrl,
     head_sha: pr.headSha,
     review_input_digest: pr.reviewInputDigest,
+    ...(step === "review.posted" ? { state: "success" } : {}),
     reason,
   });
 }

@@ -17,6 +17,10 @@
  * W1-T15456 (operator 2026-11-30 20:55Z: "slow builders to create more room for reviewers and fixers"): a green head
  * past one cadence now holds a new build however long the build has waited, so reviews always go before builds. Fix
  * rounds and builds still take turns by wait (the fix-side mirror above), so neither starves the other.
+ *
+ * W1-T15455: a hosted fix round waits for the work host's memory admission and then starts a run child whose own claim
+ * never sees the review queue, so a round the pass had not claimed started past waiting reviews. The work host asks
+ * {@link fixChildPrecedenceHold} after that admission and before the child starts; a yield keeps the round queued.
  */
 import { fixedClock } from "./clock.js";
 import { priorBlockersFromLedger } from "./pr-blocker.js";
@@ -81,6 +85,16 @@ let latestReading: PrecedenceReading | undefined;
 const heldSpells = new Set<PrecedenceLane>();
 // W1-T15291: when the daemon's build demand began; the fix-side mirror reads it in the same process.
 let buildDemandSinceMs: number | undefined;
+// W1-T15455: the daemon's configured cadence (its --poll-ms); the child-admission check uses it, never a fixed 60 s.
+let daemonCadenceMs: number | undefined;
+// W1-T15455: the newest pass's reading for the child-admission check alone. The claim gate and the build dispatch keep
+// deciding on `latestReading`, unchanged; only the new check reads this one.
+let childAdmissionReading: PrecedenceReading | undefined;
+
+/** W1-T15455: the daemon records its configured cadence at start, before its first sweep; `undefined` clears it. */
+export function recordDaemonPrecedenceCadence(cadenceMs: number | undefined): void {
+  daemonCadenceMs = cadenceMs !== undefined && cadenceMs > 0 ? cadenceMs : undefined;
+}
 
 /** W1-T15291: the daemon records when its build demand was stamped, or `undefined` when none is. */
 export function recordBuildDemandSince(sinceMs: number | undefined): void {
@@ -116,6 +130,40 @@ const waitingText = (waiting: readonly WaitingGreenHead[]): string =>
 
 const buildWaitText = (sinceMs: number, nowMs: number): string =>
   `build demand has waited ${Math.max(0, Math.floor((nowMs - sinceMs) / 60_000))} min (since ${fixedClock(sinceMs).iso()})`;
+
+/** W1-T15455: the work host's question after a fix child's memory admission: the reason it waits, or `undefined` to start.
+ *  It answers on the newest sweep reading, as the build dispatch does; a reading two cadences old or older, or none yet,
+ *  holds nothing (no evidence that a review waits). The round's own pull request never holds it. The cadence defaults to the
+ *  daemon's configured one ({@link recordDaemonPrecedenceCadence}, its --poll-ms); with none recorded it holds nothing. */
+export function fixChildPrecedenceHold(prNumber: number, nowMs: number, cadenceMs: number | undefined = daemonCadenceMs,
+  log?: Log): string | undefined {
+  // No known cadence is no evidence of a wait. Strictly under two cadences old: a reading exactly two cadences old holds nothing.
+  const reading = childAdmissionReading;
+  if (reading === undefined || cadenceMs === undefined || !(cadenceMs > 0) || nowMs - reading.atMs >= 2 * cadenceMs) {
+    return undefined;
+  }
+  const precedence = decideReviewPrecedence("fix", "child-admission", reading, nowMs, cadenceMs, log, prNumber);
+  if (precedence.decision === "proceed") return undefined;
+  return `review precedence: ${waitingText(precedence.waiting)} — the fix round stays queued and will be re-derived next pass`;
+}
+
+/** W1-T15455: the review width decision the pass itself made. Its `reason` is undefined when the pass's width selector
+ *  failed and fell back to the base width: no host-worker-budget decision, so nothing yields. Absent (a pass with no
+ *  adaptive selector), the newest `review.capacity` row in the pass's ledger read decides. */
+export interface PassWidthDecision { reason: string | undefined }
+
+/** W1-T15455: a sweep pass records the reading the child-admission check decides on: `waiting`, the heads eligible for
+ *  review across the whole open set, less `admitted` (those holding a review lane), under the pass's own width decision.
+ *  It changes no claim-time or build decision: those read the claim's own reading, as before. */
+export function recordChildAdmissionReading(nowMs: number, lines: readonly Row[], waiting: readonly HeadView[],
+  admitted: readonly { prNumber: number }[] = [], decidedWidth?: PassWidthDecision): void {
+  const lanes = new Set(admitted.map((pr) => pr.prNumber));
+  childAdmissionReading = {
+    atMs: nowMs,
+    heads: waitingGreenHeadsFromLedger(lines, waiting.filter((pr) => !lanes.has(pr.prNumber))),
+    widthReason: decidedWidth === undefined ? lastWidthReasonFromLedger(lines) : decidedWidth.reason,
+  };
+}
 
 type FixClaim<P> = (pr: P) => { admitted: true; release?: () => void } | { admitted: false; reason: string };
 

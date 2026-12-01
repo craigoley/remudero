@@ -99,7 +99,7 @@ function priorDisposal(disposition: string, extra: Record<string, unknown> = {})
 // pass was a dry run. The sentence must separate them, and it must say WHICH set matched.
 
 test("a dedup that suppresses a post-review dispatch names itself on the row it already writes", async () => {
-  const delivered = { step: "review.posted", task_id: TASK, head_sha: HEAD };
+  const delivered = { step: "review.posted", task_id: TASK, head_sha: HEAD, state: "success" };
   const { row } = await disposeOne(pr(), [delivered], { postReview: async () => {} });
 
   assert.equal(row.disposition, "post-review");
@@ -218,7 +218,7 @@ test("the sibling arms that already name themselves keep the exact sentences the
 // ── Acceptance 7: no new step, no second reason field ─────────────────────────────────────────
 
 test("no new ledger step is emitted and the disposed row gains no second reason field", async () => {
-  const delivered = { step: "review.posted", task_id: TASK, head_sha: HEAD };
+  const delivered = { step: "review.posted", task_id: TASK, head_sha: HEAD, state: "success" };
   const { row, all } = await disposeOne(pr(), [delivered], { postReview: async () => {} });
 
   const steps = [...new Set(all.map((l) => String(l.step)))].sort();
@@ -236,7 +236,7 @@ test("no new ledger step is emitted and the disposed row gains no second reason 
 
 test("no disposition and no acted value changes: every fixture's tuple is what it was before", async () => {
   const cases: Array<[string, OpenPrView, Array<Record<string, unknown>>, Partial<SweepDeps>, string, boolean]> = [
-    ["post-review deduped", pr(), [{ step: "review.posted", task_id: TASK, head_sha: HEAD }], { postReview: async () => {} }, "post-review", false],
+    ["post-review deduped", pr(), [{ step: "review.posted", task_id: TASK, head_sha: HEAD, state: "success" }], { postReview: async () => {} }, "post-review", false],
     ["post-review fresh", pr(), [], { postReview: async () => {} }, "post-review", true],
     ["escalation deduped", pr({ reviewState: "failure" }), [priorDisposal("blocked-ambiguous")], {}, "blocked-ambiguous", false],
     ["dep-review deduped", pr({ isDependabot: true }), [priorDisposal("dep-review", { dep_review_outcome: "escalate", dep_review_engine_revision: DEP_REVIEW_ENGINE_REVISION })], { depReview: async () => "escalate" }, "dep-review", false],
