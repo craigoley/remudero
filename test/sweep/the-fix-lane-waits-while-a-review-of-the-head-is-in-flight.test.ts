@@ -23,8 +23,9 @@ import { createDetachedWorkHost, readWorkSpec, spawnRunChild } from "#src/lib/ru
 import type { LearnedReservation } from "#src/lib/host-memory-learning.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { acquireInflightLock } from "#src/lib/inflight-lock.js";
-import { rotateLedger } from "#src/lib/ledger.js";
+import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
 import { fixChildPrecedenceHold, recordDaemonPrecedenceCadence, yieldingFixClaim } from "#src/lib/review-precedence.js";
+import { selectRuntimeReviewWidth } from "#src/lib/review-capacity.js";
 import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "#src/lib/poll-interval.js";
@@ -1589,8 +1590,10 @@ function recordPrecedenceReading(nowMs: number, waiting: Array<{ prNumber: numbe
 
 /** W1-T15455: the sweep's real hosted fix path into the real work host and `spawnRunChild`, with memory admission granted at
  *  once and the child spawn counted (the fixture stops there). */
-async function admittedHostedPass(t: TestContext) {
-  const d = dispatcher(t, [], { reviewState: "none" }, false);
+async function admittedHostedPass(t: TestContext, view: Partial<OpenPrView> = { reviewState: "none" }, seed: Row[] = [],
+  patch: Partial<OpenPrView> = {}) {
+  const d = dispatcher(t, [], view, false);
+  Object.assign(d.pr, patch);
   const stateRoot = dirname(d.ledgerPath);
   const engineHash = "d".repeat(64);
   const engine = join(stateRoot, "engines", engineHash);
@@ -1598,7 +1601,7 @@ async function admittedHostedPass(t: TestContext) {
   writeFileSync(join(engine, "engine.json"), JSON.stringify({ sha: HEAD, sourceHash: engineHash, builtAt: Date.now() }));
   const entry = join(engine, "entry.cjs");
   writeFileSync(entry, 'process.stdout.write("detached-work-v1:" + process.argv[3]);\n');
-  const rows: Row[] = [];
+  const rows: Row[] = [...seed];
   const log = (step: string, extra?: Record<string, unknown>) => { rows.push({ step, ...extra }); };
   const seen = { spawns: 0, inProcess: 0, releases: 0 };
   const reservation = { id: "fix-memory", releaseOccupancy: () => { seen.releases++; } } as LearnedReservation;
@@ -1709,4 +1712,197 @@ test("W1-T15455 criterion 1: a code-scanning round the work host held for review
   assert.equal(sweep.codeScanningHeadSettled([preparing, yielded("child-admission"),
     { step: "fix.dispatch", run_id: DAEMON_RUN, task_id: TASK, head_sha: HEAD }], 15005, HEAD), true,
   "a round that then started holds the head again");
+});
+
+test("W1-T15455 criterion 1: a CodeQL round the work host held for review precedence voids its dedup key, so the next pass retries it", async (t) => {
+  // Review of b7b4bee10: the CodeQL route writes its dedup key row before the hosted dispatch, and a child-admission yield left
+  // it standing, so the next pass read the unchanged head as dispatched and never retried it once review pressure cleared.
+  recordDaemonPrecedenceCadence(DEFAULT_POLL_INTERVAL_MS);
+  t.after(() => recordDaemonPrecedenceCadence(undefined));
+  const view: Partial<OpenPrView> = { checksState: "green", reviewState: "success", mergeable: true, mergeableState: "blocked",
+    autoMergeArmed: true };
+  const patch = { scannerBlocker: { kind: "codeql-singleton", headSha: HEAD, mergeCommitSha: "b".repeat(40),
+    alert: { alertNumber: 915455, ruleId: "js/test-rule", path: "src/example.ts", line: 15, message: "finding" } } } as Partial<OpenPrView>;
+  const key = `15005@${HEAD}#915455`;
+  recordPrecedenceReading(Date.now(), [{ prNumber: 15006, sinceMs: Date.now() - 10 * DEFAULT_POLL_INTERVAL_MS }]);
+  const held = await admittedHostedPass(t, view, [], patch);
+  assert.equal(held.seen.spawns, 0, "the CodeQL round starts no child while a review waits");
+  assert.equal(held.rows.filter((row) => row.step === sweep.CODEQL_BLOCKER_DISPATCH_STEP && row.dedupe_key === key).length, 1,
+    "the route wrote its dedup key row before the hosted dispatch");
+  assert.deepEqual(held.rows.filter((row) => row.step === sweep.FIX_CLAIM_YIELDED_STEP).map((row) => [row.surface, row.dedupe_key]),
+    [["child-admission", key]], "the yield row names the key it voids");
+
+  // Review pressure clears: the next pass over the same ledger retries the unchanged head.
+  recordPrecedenceReading(Date.now(), []);
+  const retried = await admittedHostedPass(t, view, held.rows, patch);
+  assert.equal(retried.seen.spawns, 1, "THE CLAIM: the unchanged head is retried, not read as dispatched");
+  const deduped = (rows: Row[]) => rows.some((row) => row.step === "sweep.disposed" &&
+    /CodeQL blocker repair already dispatched/.test(String(row.stand_down_reason)));
+  assert.equal(deduped(retried.rows), false);
+
+  // Control: the same key row with no yield after it still dedups the head, as before.
+  const keyRow = held.rows.find((row) => row.step === sweep.CODEQL_BLOCKER_DISPATCH_STEP)!;
+  const control = await admittedHostedPass(t, view, [keyRow], patch);
+  assert.equal(control.seen.spawns, 0, "control: a dispatched key with no yield starts no second child");
+  assert.equal(deduped(control.rows), true, "control: the head reads as dispatched");
+});
+
+const T15455 = Date.UTC(2026, 11, 1, 12, 0, 0);
+const isoAt = (ms: number) => new Date(ms).toISOString();
+const ONE_LANE = { ...sweep.DEFAULT_SWEEP_POLICY, reviewLanes: 1, reviewLaneMin: 1, reviewLaneMax: 1 };
+
+function greenHead(prNumber: number): OpenPrView {
+  return { prNumber, prUrl: `https://github.com/o/r/pull/${prNumber}`, taskId: `W1-T${prNumber}`, headSha: `green-${prNumber}`,
+    checksState: "green", reviewState: "none", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
+    lastActivityAt: isoAt(T15455 - 600_000), createdAt: isoAt(T15455 - 900_000) };
+}
+
+function redHead(prNumber: number): OpenPrView {
+  return { prNumber, prUrl: `https://github.com/o/r/pull/${prNumber}`, taskId: `W1-T${prNumber}`, headSha: `red-${prNumber}`,
+    checksState: "red", reviewState: "pending", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
+    lastActivityAt: isoAt(T15455), redRequiredChecks: ["ci"], ciFailures: [{ name: "ci", logTail: "assertion failed in this diff" }] };
+}
+
+/** W1-T15455: the real light pass, with the production fix admission controller, over a ledger the test writes. */
+function lightPass(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15455-light-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dispatched: number[] = [];
+  const deps: sweep.SweepDeps = {
+    ledgerPath: join(dir, "ledger.ndjson"), runId: "SWEEP-T15455", now: () => T15455,
+    readActiveWorkerCount: () => 0, readFixPressure: () => ({ availableMib: 65_536, floorMib: 1_024 }),
+    actionable: (disposition) => disposition === "post-review" || disposition === "blocked-fixable",
+    arm: () => { assert.fail("nothing here arms"); }, close: () => { assert.fail("nothing here closes"); },
+    escalate: () => { assert.fail("nothing here escalates"); },
+    dispatchFix: (pr) => { dispatched.push(pr.prNumber); }, postReview: async () => {},
+  };
+  deps.log = (step, extra = {}) => appendLedger(deps.ledgerPath, { run_id: "SWEEP-T15455", task_id: "SWEEP", step, ...extra });
+  const rows = () => readLedgerLines(deps.ledgerPath);
+  const width = (reason: string) => appendLedger(deps.ledgerPath, { run_id: "SWEEP", task_id: "SWEEP", step: "review.capacity", reason });
+  const waiting = (pr: OpenPrView, sinceMs: number) => appendLedger(deps.ledgerPath, {
+    run_id: "SWEEP", task_id: pr.taskId!, step: "sweep.disposed", pr_number: pr.prNumber, disposition: "post-review",
+    blocker: "awaiting-review", blocker_since: isoAt(sinceMs), head_sha: pr.headSha,
+  });
+  const standDown = (prNumber: number) =>
+    String(rows().filter((row) => row.step === "sweep.disposed" && row.pr_number === prNumber).at(-1)?.stand_down_reason ?? "");
+  const pass = async (prs: OpenPrView[], over: Partial<sweep.SweepDeps> = {}) => {
+    await sweep.runSweepLightPass(prs, { ...deps, ...over }, ONE_LANE);
+    await sweep.drainInFlightReviews({ boundMs: 1_000 });
+    await sweep.drainDetachedSweepActions();
+  };
+  return { deps, dispatched, rows, width, waiting, standDown, pass };
+}
+
+/** Ends a held spell an earlier test left in this process, through the public entry point. */
+const endFixSpell = () => yieldingFixClaim("light", () => ({ admitted: true }), [], T15455, undefined, [])({ prNumber: 1 });
+
+test("W1-T15455 criterion 1: a fix-only light batch holds a new fix round for a green head another batch of the pass leaves waiting", async (t) => {
+  // Review of b7b4bee10: the CLI splits review heads from fixes into separate light batches, so a fix-only batch's own
+  // list held no green head and its reading erased the wait, while the head still waited under host-worker-budget.
+  endFixSpell();
+  const f = lightPass(t);
+  const [waits, red] = [greenHead(15460), redHead(15461)];
+  f.width("host-worker-budget");
+  f.waiting(waits, T15455 - 600_000);
+  await f.pass([red]);
+  assert.deepEqual(f.dispatched, [red.prNumber], "positive control: with no snapshot the batch sees no waiting head and dispatches");
+  f.dispatched.length = 0;
+  endFixSpell();
+  await f.pass([red], { snapshotOpenPrs: [waits, red] });
+  assert.deepEqual(f.dispatched, [], "THE CLAIM: the fix-only batch starts no fix round while the snapshot's head waits");
+  assert.match(f.standDown(red.prNumber), /^review precedence: 1 green head\(s\) wait for review .*#15460/);
+  assert.match(fixChildPrecedenceHold(red.prNumber, T15455, DEFAULT_POLL_INTERVAL_MS) ?? "", /#15460/,
+    "the pass's reading, which the child-admission check reads, names the head too");
+});
+
+test("W1-T15455 criterion 2: a head a light pass already holds a review lane for does not hold a fix-only batch", async (t) => {
+  endFixSpell();
+  const f = lightPass(t);
+  const [reviewing, red] = [greenHead(15462), redHead(15463)];
+  f.width("host-worker-budget");
+  f.waiting(reviewing, T15455 - 600_000);
+  let finish!: () => void;
+  const running = new Promise<void>((resolve) => { finish = resolve; });
+  const started: number[] = [];
+  // The review batch admits the head and its review stays in flight while the fix-only batch runs.
+  await sweep.runSweepLightPass([reviewing], { ...f.deps, postReview: async (pr) => { started.push(pr.prNumber); await running; } }, ONE_LANE);
+  assert.deepEqual(started, [reviewing.prNumber], "the review batch holds the head's lane");
+  try {
+    await f.pass([red], { snapshotOpenPrs: [reviewing, red] });
+    assert.deepEqual(f.dispatched, [red.prNumber], "THE CLAIM: a head in review is not a waiting head");
+  } finally {
+    finish();
+    await sweep.drainInFlightReviews({ boundMs: 1_000 });
+    await sweep.drainDetachedSweepActions();
+  }
+});
+
+test("W1-T15455 criterion 2: the light pass decides precedence on its own width decision, not the ledger's earlier row", async (t) => {
+  // Review of b7b4bee10: the pass read the ledger before its width decision wrote this pass's review.capacity row, so a
+  // memory-pressure cut was published as host-worker-budget (and the reverse).
+  const decides = (reason: string | Error): Partial<sweep.SweepDeps> => ({
+    selectAdaptiveReviewWidth: ({ onWidthReason }) => {
+      if (reason instanceof Error) throw reason;
+      onWidthReason?.(reason);
+      return 1;
+    },
+  });
+  const run = async (ledgerReason: string, over: Partial<sweep.SweepDeps>) => {
+    endFixSpell();
+    const f = lightPass(t);
+    const [admitted, waits, red] = [greenHead(15464), greenHead(15465), redHead(15466)];
+    f.width(ledgerReason);
+    f.waiting(admitted, T15455 - 900_000);
+    f.waiting(waits, T15455 - 600_000);
+    await f.pass([admitted, waits, red], over);
+    return { dispatched: [...f.dispatched], reason: f.standDown(red.prNumber),
+      child: fixChildPrecedenceHold(red.prNumber, T15455, DEFAULT_POLL_INTERVAL_MS) };
+  };
+  const held = await run("memory-pressure", decides("host-worker-budget"));
+  assert.deepEqual(held.dispatched, [], "THE CLAIM: this pass's host-worker-budget decision holds the fix round");
+  assert.match(held.reason, /^review precedence: .*#15465/);
+  assert.match(held.child ?? "", /#15465/, "the child-admission check reads the same decision");
+  const freed = await run("host-worker-budget", decides("memory-pressure"));
+  assert.deepEqual(freed.dispatched, [15466], "THE CLAIM: this pass's memory-pressure decision holds nothing");
+  assert.equal(freed.child, undefined);
+  const failed = await run("host-worker-budget", decides(new Error("selector fixture failure")));
+  assert.deepEqual(failed.dispatched, [15466], "a failed width decision falls back to the base width and holds nothing");
+  const ledger = await run("host-worker-budget", {});
+  assert.deepEqual(ledger.dispatched, [], "with no adaptive selector the ledger's row still decides, as before");
+
+  // The full pass reads its ledger before its own width decision too, and decides on that decision the same way.
+  const full = async (ledgerReason: string, reason: string) => {
+    endFixSpell();
+    const f = lightPass(t);
+    const [admitted, waits, red] = [greenHead(15464), greenHead(15465), redHead(15466)];
+    f.width(ledgerReason);
+    f.waiting(admitted, T15455 - 900_000);
+    f.waiting(waits, T15455 - 600_000);
+    await sweep.runSweep([admitted, waits, red], { ...f.deps, repairAdmissionSurface: "full", ...decides(reason) }, ONE_LANE);
+    await sweep.drainInFlightReviews({ boundMs: 1_000 });
+    await sweep.drainDetachedSweepActions();
+    return { dispatched: [...f.dispatched], reason: f.standDown(red.prNumber) };
+  };
+  const fullHeld = await full("memory-pressure", "host-worker-budget");
+  assert.deepEqual(fullHeld.dispatched, [], "THE CLAIM: the full pass's own host-worker-budget decision holds the fix round");
+  assert.match(fullHeld.reason, /^review precedence: .*#15465/);
+  assert.deepEqual((await full("host-worker-budget", "memory-pressure")).dispatched, [15466],
+    "THE CLAIM: the full pass's own memory-pressure decision holds nothing");
+});
+
+test("W1-T15455 criterion 2: the runtime width hands every decision's reason to its caller, logged or not", (t) => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15455-width-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const reasons: string[] = [];
+  const logged: string[] = [];
+  const decide = (nowMs: number) => selectRuntimeReviewWidth({
+    root, queueDepth: 3, activeWorkers: 0, nowMs, ledgerLines: [], policy: sweep.DEFAULT_SWEEP_POLICY.reviewCapacity,
+    baseWidth: 2, minWidth: 1, maxWidth: 4, log: (step, extra) => { if (step === "review.capacity") logged.push(String(extra?.reason)); },
+    onDecision: (reason) => reasons.push(reason),
+  });
+  decide(T15455);
+  decide(T15455 + 1_000);
+  assert.equal(reasons.length, 2, "THE CLAIM: each decision's reason reaches the caller");
+  assert.equal(logged.length, 1, "while only the first of two identical decisions writes its row");
+  assert.equal(reasons[0], logged[0]);
 });

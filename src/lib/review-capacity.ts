@@ -998,6 +998,9 @@ export interface RuntimeReviewCapacityInput extends ReviewCapacityBounds {
   /** W1-T14903 — the lane's CURRENT host readings, its own MemAvailable included: the legacy ceiling's input, read
    *  every call. Absent: {@link readReviewHostObservation} reads the host files, /proc/meminfo included. */
   readHostObservation?: () => ReturnType<typeof readReviewHostObservation>;
+  /** W1-T15455 — handed this decision's reason on every call, logged or not, so the pass that cut the width decides review
+   *  precedence on its own reason rather than on the ledger row an earlier decision wrote. */
+  onDecision?: (reason: string) => void;
 }
 
 /** Production adapter. It reads only local host files and the age-bounded provider snapshot. */
@@ -1041,6 +1044,7 @@ export function selectRuntimeReviewWidth(input: RuntimeReviewCapacityInput): num
   const result = sharedCut.decision.effectiveWidth < own.decision.effectiveWidth ? sharedCut : own;
   runtimeStates.set(input.root, result.state);
   legacyCeilingStates.set(input.root, own.state);
+  input.onDecision?.(result.decision.reason);
   const phaseSplit = input.observeReviewPhases?.(observation.provider, result.decision.effectiveWidth);
   if (shared !== undefined && input.memoryPass !== undefined) {
     const yieldedWidth = result === sharedCut && sharedCut.decision.effectiveWidth < own.decision.effectiveWidth;

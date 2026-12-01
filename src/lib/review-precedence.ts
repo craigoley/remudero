@@ -143,28 +143,35 @@ export function fixChildPrecedenceHold(prNumber: number, nowMs: number, cadenceM
   return `review precedence: ${waitingText(precedence.waiting)} — the fix round stays queued and will be re-derived next pass`;
 }
 
+/** W1-T15455: the review width decision the pass itself made. Its `reason` is undefined when the pass's width selector
+ *  failed and fell back to the base width: no host-worker-budget decision, so nothing yields. Absent (a pass with no
+ *  adaptive selector), the newest `review.capacity` row in the pass's ledger read decides, as before. */
+export interface PassWidthDecision { reason: string | undefined }
+
 type FixClaim<P> = (pr: P) => { admitted: true; release?: () => void } | { admitted: false; reason: string };
 
 /**
  * The sweep's fix admission with review precedence in front of it. `waiting` is the pass's review queue (the heads
- * eligible for review); `admitted` are those this pass already gave a review lane, so they do not wait. Each call
+ * eligible for review); `admitted` are those this pass already gave a review lane, so they do not wait. `decidedWidth`
+ * is the pass's own width decision (W1-T15455); its reason, not an earlier ledger row's, is the reading's. Each call
  * records the pass's reading for the build dispatch. A yield refuses only the NEW round: the claim is not consulted,
  * so a reservation already granted is never touched, and the repair re-derives next pass. No claim: no change.
  */
 export function yieldingFixClaim<P extends { prNumber: number }>(surface: string, claim: FixClaim<P>, lines: readonly Row[],
-  nowMs: number, log: Log | undefined, waiting: readonly HeadView[], admitted?: readonly { prNumber: number }[]): FixClaim<P>;
+  nowMs: number, log: Log | undefined, waiting: readonly HeadView[], admitted?: readonly { prNumber: number }[],
+  decidedWidth?: PassWidthDecision): FixClaim<P>;
 export function yieldingFixClaim<P extends { prNumber: number }>(surface: string, claim: FixClaim<P> | undefined,
   lines: readonly Row[], nowMs: number, log: Log | undefined, waiting: readonly HeadView[],
-  admitted?: readonly { prNumber: number }[]): FixClaim<P> | undefined;
+  admitted?: readonly { prNumber: number }[], decidedWidth?: PassWidthDecision): FixClaim<P> | undefined;
 export function yieldingFixClaim<P extends { prNumber: number }>(surface: string, claim: FixClaim<P> | undefined,
   lines: readonly Row[], nowMs: number, log: Log | undefined, waiting: readonly HeadView[],
-  admitted: readonly { prNumber: number }[] = []): FixClaim<P> | undefined {
+  admitted: readonly { prNumber: number }[] = [], decidedWidth?: PassWidthDecision): FixClaim<P> | undefined {
   if (claim === undefined) return undefined;
   const lanes = new Set(admitted.map((pr) => pr.prNumber));
   const reading: PrecedenceReading = {
     atMs: nowMs,
     heads: waitingGreenHeadsFromLedger(lines, waiting.filter((pr) => !lanes.has(pr.prNumber))),
-    widthReason: lastWidthReasonFromLedger(lines),
+    widthReason: decidedWidth === undefined ? lastWidthReasonFromLedger(lines) : decidedWidth.reason,
   };
   latestReading = reading;
   let prior: ReturnType<typeof priorBlockersFromLedger> | undefined;
