@@ -34,6 +34,8 @@ export function recordValidationShadow(
       estimateMib: reservation.estimateMib,
       estimateSource: reservation.estimateSource,
       root: root(),
+      // The verdict row only: no deferral count and no capacity decision, which the sweep would drain into an escalation.
+      evidenceOnly: true,
     }, {
       ...ports,
       // Validation starts contribute only the per-start verdict. The general recorder also emits summaries,

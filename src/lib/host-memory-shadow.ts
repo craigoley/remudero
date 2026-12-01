@@ -1155,6 +1155,9 @@ export interface ShadowStart {
   estimateSource?: EstimateSource;
   /** The state root: the ledger names its instance (see `instance`), and its ledger holds daemon.alive and serve rows. */
   root: string;
+  /** W1-T15396: write the verdict row only. No summary tally, deferral count or capacity decision is touched, so an
+   *  observer that is only collecting evidence (a proof check, a push gate) can never reach the operator escalation path. */
+  evidenceOnly?: boolean;
 }
 
 export interface ShadowMemoryPorts {
@@ -2617,6 +2620,7 @@ export function recordShadowMemoryVerdict(start: ShadowStart, overrides: Partial
       const reason = `write:${reasonOf(error)}`;
       logShadowError(ports, start, ledgerPath, reason);
     }
+    if (start.evidenceOnly) return { kind: "recorded", verdict, written };
     tally[verdict.scenario].samples += 1;
     tally[verdict.scenario][verdict.wouldAdmit ? "admit" : "defer"] += 1;
     const trigger = !lastState ? "first" : lastState.scenario !== verdict.scenario

@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { withSyncChildReservation, type LearnedReservation } from "#src/lib/host-memory-learning.js";
-import { loadHostMemoryBudgetPolicy } from "#src/lib/host-memory-shadow.js";
+import { takeCapacityDecisions } from "#src/lib/host-memory-priority.js";
+import { loadHostMemoryBudgetPolicy, resetShadowMemoryStateForTests, shadowDeferralReport } from "#src/lib/host-memory-shadow.js";
 import type { LedgerLine } from "#src/lib/ledger.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { recordValidationShadow } from "#src/lib/validation-memory-shadow.js";
@@ -99,4 +100,25 @@ test("W1-T15396 criterion 2: a failed shadow verdict never stops or changes the 
   }
   assert.equal(withSyncChildReservation("push-gate", () => 8, { enabled: () => false, onOpened: () => { throw new Error("never"); } }), 8,
     "no reservation, no observer call");
+});
+
+test("W1-T15396 criterion 2: a deferring validation verdict queues no capacity decision and counts no deferral", () => {
+  resetShadowMemoryStateForTests();
+  takeCapacityDecisions();
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}validation-shadow-`));
+  try {
+    // A reserve no host can hold: every verdict is would_admit false, the case the sweep would escalate for a build.
+    const policy = () => ({ ...loadHostMemoryBudgetPolicy(), mode: "shadow" as const, classModes: {}, hostReserveMib: 1e12 });
+    for (const workerClass of ["check-proof", "push-gate"] as const) {
+      for (let i = 0; i < 3; i += 1) recordValidationShadow(workerClass, RESERVATION, { policy }, () => root);
+    }
+    const rows = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line) as LedgerLine);
+    assert.equal(rows.length, 6);
+    assert.ok(rows.every(row => row.step === "memory_budget.shadow" && row.would_admit === false), JSON.stringify(rows.map(row => row.reasons)));
+    assert.deepEqual(shadowDeferralReport(), [], "no would-be wait of a validation start reaches the deferral diagnostics");
+    assert.deepEqual(takeCapacityDecisions(), [], "no capacity decision is queued for the sweep's escalation path");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    resetShadowMemoryStateForTests();
+  }
 });
