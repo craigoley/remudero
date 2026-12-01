@@ -2579,15 +2579,41 @@ interface ScopeMergeRecovery {
   restoredPaths: readonly string[];
 }
 
+type ScopeStatusHost = Pick<FixCommandHost, "GIT_UNTRACKED_FILES_ALL" | "hostWorktreeGitResult" | "workerChangedPaths">;
+
+function scopeWorktreeStatus(worktreePath: string, host: ScopeStatusHost) {
+  return host.hostWorktreeGitResult(worktreePath, ["status", "--porcelain", "-z", "--no-renames", host.GIT_UNTRACKED_FILES_ALL]);
+}
+
+function protectedPathsStagedFromMain(
+  worktreePath: string, status: string, main: string, protectedPath: (path: string) => boolean, host: ScopeStatusHost,
+): ReadonlySet<string> {
+  const entries = status.split("\0").filter(entry => protectedPath(entry.slice(3)));
+  const paths = entries.filter(entry => /^[AMDT] /.test(entry)).map(entry => entry.slice(3));
+  if (paths.length === 0) return new Set();
+  const mergeHead = host.hostWorktreeGitResult(worktreePath, ["rev-parse", "--verify", "MERGE_HEAD"]);
+  if (mergeHead.status !== 0 || mergeHead.stdout.trim() !== main) return new Set();
+  const index = host.hostWorktreeGitResult(worktreePath, ["diff", "--cached", "--name-only", "-z", "--no-renames",
+    main, "--", ...paths.map(path => `:(literal)${path}`)]);
+  if (index.status !== 0) return new Set();
+  const otherEdits = new Set([...index.stdout.split("\0"), ...entries.filter(entry => !/^[AMDT] /.test(entry)).map(entry => entry.slice(3))]);
+  return new Set(paths.filter(path => !otherEdits.has(path)));
+}
+
 function savedScopePathsAreCommitEligible(
   worktreePath: string, paths: readonly string[], protectedPath: (path: string) => boolean,
-  host: Pick<FixCommandHost, "GIT_UNTRACKED_FILES_ALL" | "hostWorktreeGitResult" | "workerChangedPaths">,
-  scopeRecovery?: ScopeMergeRecovery,
+  host: ScopeStatusHost, scopeRecovery?: ScopeMergeRecovery,
+  protectedMerge?: { main: string; paths: ReadonlySet<string> },
 ): boolean {
-  const status = host.hostWorktreeGitResult(worktreePath, ["status", "--porcelain", "-z", "--no-renames", host.GIT_UNTRACKED_FILES_ALL]);
+  const status = scopeWorktreeStatus(worktreePath, host);
   if (status.status !== 0) return false;
   const changed = host.workerChangedPaths(status.stdout);
-  if (changed.some(protectedPath)) return false;
+  const protectedEdits = changed.filter(protectedPath);
+  if (protectedEdits.length > 0) {
+    if (!protectedMerge || !protectedEdits.every(path => protectedMerge.paths.has(path))) return false;
+    const inherited = protectedPathsStagedFromMain(worktreePath, status.stdout, protectedMerge.main, protectedPath, host);
+    if (!protectedEdits.every(path => inherited.has(path))) return false;
+  }
   const clean = paths.filter(path => !changed.includes(path));
   if (clean.length === 0) return true;
   if (clean.length === paths.length || !scopeRecovery || !clean.every(path => scopeRecovery.restoredPaths.includes(path))) return false;
@@ -5158,6 +5184,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
     }
 
+    const protectedScopePath = (path: string) => isWorkflowPath(path) || isUngrantableInstrumentPath(path);
+    let protectedScopeMerge: { main: string; paths: ReadonlySet<string> } | undefined;
+    if (conflictRepairMainSha !== undefined && merged?.started) {
+      const status = scopeWorktreeStatus(opts.worktreePath, host);
+      if (status.status === 0) protectedScopeMerge = { main: conflictRepairMainSha,
+        paths: protectedPathsStagedFromMain(opts.worktreePath, status.stdout, conflictRepairMainSha, protectedScopePath, host) };
+    }
     const workerHeadReflogBefore = host.readWorktreeHeadReflog(opts.worktreePath);
     // W1-T4458 (ii): this round's own starting head; whatever lands ahead of it is this round's work.
     let roundStartSha: string | undefined;
@@ -5435,7 +5468,6 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     ownRows = fixHarnessOwnsGit && !proofRepairRound ? await ownVerbRows() : [];
     let fixAction = admitUnfiledOwnDiff(admitOwnVerbRows(decideFixOutcomeAction(fixOutcome, { admitTests: admitFixTests, attribution: await attributeRed(fixOutcome) })));
-    const protectedScopePath = (path: string) => isWorkflowPath(path) || isUngrantableInstrumentPath(path);
     // Attribution gets first say. Only a scope request that still needs action can use saved edits
     // the commit path already permits. Each other path needs an exact grant in the verified amendment.
     const admittedSavedScope = fixAction.kind === "scope-needed" && fixHarnessOwnsGit && !fixResult.isError &&
@@ -5443,7 +5475,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       baselineDiffFiles !== undefined && baselineDiffFiles.length > 0 && fixScopeRegime(opts.task.files, baselineDiffFiles) === "files" &&
       fixAction.paths.every(path => !protectedScopePath(path) && (Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path) ||
         verifiedScopePaths.includes(path))) &&
-      savedScopePathsAreCommitEligible(opts.worktreePath, fixAction.paths, protectedScopePath, host, scopeMergeRecovery);
+      savedScopePathsAreCommitEligible(opts.worktreePath, fixAction.paths, protectedScopePath, host, scopeMergeRecovery, protectedScopeMerge);
     if (admittedSavedScope && fixAction.kind === "scope-needed") {
       deps.log("fix.scope_amendment", {
         outcome: fixAction.paths.some(path => verifiedScopePaths.includes(path)) ? "merged-scope-admitted" : "regenerable-admitted",

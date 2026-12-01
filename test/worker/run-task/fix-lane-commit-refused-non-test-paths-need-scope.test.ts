@@ -33,7 +33,7 @@ const unrelated = posix.join(generatedDir, "unregistered.json");
 const mount = { model: "sonnet", effort: "medium" as const, maxTurns: 20, contextBudget: 120000 };
 
 async function runRound(t: TestContext, requested: string[], edits: string[], declared = "README.md",
-  { mergedScope = false, unreachableRed = false, mainHasManifest = false, scopeConflict = false, replayConflict = false } = {}) {
+  { mergedScope = false, unreachableRed = false, mainHasManifest = false, scopeConflict = false, replayConflict = false, mainUpdatesInstrument = false, workerStagesInstrument = false } = {}) {
   const repo = gitRepo({ scope: t, kind: "fix-generated-scope" });
   repo.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
   repo.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
@@ -95,6 +95,10 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
       writeFileSync(join(repo.dir, trackedCompanion), companionMain);
       repo.git("add", "--", trackedCompanion);
     }
+    if (mainUpdatesInstrument) {
+      writeFileSync(join(repo.dir, instrument), '{"fromMain":true}\n');
+      repo.git("add", "--", instrument);
+    }
     repo.git("commit", "-qm", "merge scope amendment for missing source");
     repo.git("push", "-q", "origin", "main");
     repo.git("switch", "-q", branch);
@@ -152,6 +156,10 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
         if (replayConflict) {
           assert.equal(readFileSync(join(repo.dir, trackedCompanion), "utf8"), companionMain);
           writeFileSync(join(repo.dir, trackedCompanion), companionResolved);
+        }
+        if (workerStagesInstrument) {
+          writeFileSync(join(repo.dir, instrument), '{"changedByWorker":true}\n');
+          repo.git("add", "--", instrument);
         }
         for (const path of edits) {
           mkdirSync(join(repo.dir, dirname(path)), { recursive: true });
@@ -326,6 +334,24 @@ test("W1-T10598 criterion 1: partial replay retains the clean companion while th
   assert.equal(repo.git("show", `HEAD:${trackedCompanion}`), companionResolved.trim());
   assert.deepEqual(pushes, [repo.git("rev-parse", "HEAD")]);
   assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], pushes[0]);
+});
+
+test("W1-T10598 criterion 1: the scope merge can carry an unchanged protected path from main", async t => {
+  const { result, repo, headSha, rows, pushes } = await runRound(t, [missingSource], [], importer,
+    { mergedScope: true, scopeConflict: true, mainUpdatesInstrument: true });
+  assert.equal(result.outcome, "fixed", result.reason);
+  assert.equal(repo.git("rev-parse", "HEAD^1"), headSha);
+  assert.equal(repo.git("show", `HEAD:${instrument}`), repo.git("show", `origin/main:${instrument}`));
+  assert.equal(repo.git("show", `HEAD:${missingSource}`), sourceContent.trim());
+  assert.deepEqual(rows.find(row => row.outcome === "merged-scope-admitted")?.paths, [missingSource]);
+  assert.deepEqual(pushes, [repo.git("rev-parse", "HEAD")]);
+
+  const changed = await runRound(t, [missingSource], [], importer,
+    { mergedScope: true, scopeConflict: true, mainUpdatesInstrument: true, workerStagesInstrument: true });
+  assert.equal(changed.result.outcome, "stood_down");
+  assert.equal(changed.repo.git("rev-parse", "HEAD"), changed.headSha);
+  assert.deepEqual(changed.pushes, []);
+  assert.equal(changed.rows.some(row => row.outcome === "merged-scope-admitted"), false);
 });
 
 test("W1-T10598 criterion 1: an unrelated red still reruns on the same head when the worker saves a generated repair", async t => {
