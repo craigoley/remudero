@@ -64,6 +64,7 @@ type ScopeFixture = {
   directoryError?: Error;
   pinnedIdentity?: { dev: number; ino: number };
   pinnedEvents?: string;
+  scopeFileError?: Error;
   unpinnedPathMissing?: boolean;
   isPidAlive?: TestSlotOptions["isPidAlive"];
 };
@@ -90,7 +91,7 @@ function procHost(table: Record<string, Entry>, scopeCount: string | Error, fixt
       }
       if (path === `/sys/fs/cgroup${DEDICATED_SCOPE.path}/cgroup.events`) throw failure("EACCES");
       if (path === pinned + "/cgroup.events") {
-        if (fixture.pinnedEvents === undefined) throw failure("EACCES");
+        if (fixture.pinnedEvents === undefined) throw fixture.scopeFileError ?? failure("EACCES");
         return fixture.pinnedEvents;
       }
       if (path === pinned + "/pids.current") {
@@ -98,7 +99,7 @@ function procHost(table: Record<string, Entry>, scopeCount: string | Error, fixt
         return scopeCount;
       }
       assert.ok(path.startsWith(pinned + "/") && path.endsWith("/cgroup.threads"), path);
-      if (fixture.pinnedDirectory === undefined) throw failure("EACCES");
+      if (fixture.pinnedDirectory === undefined) throw fixture.scopeFileError ?? failure("EACCES");
       return readFileSync(path, "utf8");
     },
     read: (path: string): string => {
@@ -146,7 +147,7 @@ function attempt(dir: string, time: ReturnType<typeof fakeTime>, table: Record<s
 }
 
 test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed when the tree probe is unknown", async t => {
-  for (const [cgroupScope, scopeCount, pidNamespace, readableThreads, directoryError, cgroupNamespace] of [
+  for (const [cgroupScope, scopeCount, pidNamespace, readableThreads, directoryError, cgroupNamespace, scopeFileError] of [
     [undefined, "0\n"], [DEDICATED_SCOPE, "0\n"], [DEDICATED_SCOPE, failure("EACCES")],
     [DEDICATED_SCOPE, failure("EACCES"), NESTED_PID_NAMESPACE, true],
     [DEDICATED_SCOPE, failure("EACCES"), NESTED_PID_NAMESPACE, false],
@@ -154,12 +155,15 @@ test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed w
     [DEDICATED_SCOPE, failure("EACCES"), NESTED_PID_NAMESPACE, false, failure("EPERM")],
     [DEDICATED_SCOPE, failure("EACCES"), NESTED_PID_NAMESPACE, false, undefined, OTHER_CGROUP_NAMESPACE],
     [DEDICATED_SCOPE, failure("EACCES"), NESTED_PID_NAMESPACE, false, failure("EPERM"), OTHER_CGROUP_NAMESPACE],
+    [DEDICATED_SCOPE, failure("ENOENT"), NESTED_PID_NAMESPACE, false, failure("ENOENT"), OTHER_CGROUP_NAMESPACE],
+    [DEDICATED_SCOPE, failure("ENOENT"), NESTED_PID_NAMESPACE, false, failure("ENOENT"), null],
     [DEDICATED_SCOPE, failure("ENOENT"), NESTED_PID_NAMESPACE, false, undefined, OTHER_CGROUP_NAMESPACE],
+    [DEDICATED_SCOPE, failure("ENOENT"), NESTED_PID_NAMESPACE, false, undefined, OTHER_CGROUP_NAMESPACE, failure("ENOENT")],
     [DEDICATED_SCOPE, "0\n", NESTED_PID_NAMESPACE, false, undefined, OTHER_CGROUP_NAMESPACE],
     [DEDICATED_SCOPE, failure("EACCES"), NESTED_PID_NAMESPACE, false, undefined, null],
   ] as const) {
     const dir = slotDir(t), path = join(dir, "slot-1.json");
-    const fixture: ScopeFixture = { pidNamespace, directoryError, cgroupNamespace };
+    const fixture: ScopeFixture = { pidNamespace, directoryError, cgroupNamespace, scopeFileError };
     if (readableThreads) {
       fixture.pinnedDirectory = join(dir, "pinned");
       mkdirSync(join(fixture.pinnedDirectory, "child"), { recursive: true });
@@ -213,7 +217,7 @@ test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed w
     time.advance(1);
     const first = attempt(dir, time, quietTable, scopeCount, fixture);
     assert.equal(first.lease.outcome, "wait_bound_exceeded", "one scan never frees it");
-    assert.equal(existsSync(scanPath), true, `the first quiescent scan is kept (cgroup namespace ${String(cgroupNamespace)})`);
+    assert.equal(existsSync(scanPath), true, `the first quiescent scan is kept: ${first.observations[0]?.reason}`);
     assert.equal(JSON.parse(readFileSync(scanPath, "utf8")).firstScanAt, time.clock.iso());
     assert.ok(observed.quiescentScan, observed.reason);
     assert.equal(Boolean(observed.quiescentScan.emptyScope), Boolean(cgroupScope) && !scopeUnobserved);
@@ -238,7 +242,8 @@ test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed w
       assert.match(String(second.reclaimed[0]!.reason), /no tasks visible in pid namespace pid:\[4026533000\] on either scan/);
     }
     if (scopeUnobserved) {
-      assert.match(String(second.reclaimed[0]!.reason), /access denied.*cgroup namespace equality unproven.*scope population unproven/);
+      assert.match(String(second.reclaimed[0]!.reason),
+        /cgroup namespace equality unproven.*denied or missing scope path.*scope population unproven/);
       for (const run of [first, second]) {
         assert.equal(run.probes, 1);
         const evidence = run.observations[0]!;
@@ -246,9 +251,12 @@ test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed w
         assert.equal(evidence.quiescentScan?.scanned, 1, evidence.reason);
         assert.ok(evidence.quiescentScan?.unobservedScope, evidence.reason);
         if (directoryError === undefined) {
-          assert.match(evidence.reason, /task count unreadable.*thread scan unreadable: Error: EACCES.*population unreadable: Error: EACCES/);
+          const fileError = scopeFileError ?? failure("EACCES");
+          assert.ok(evidence.reason.includes(`task count unreadable: ${scopeCount}`), evidence.reason);
+          assert.ok(evidence.reason.includes(`thread scan unreadable: ${fileError}`), evidence.reason);
+          assert.ok(evidence.reason.includes(`population unreadable: ${fileError}`), evidence.reason);
         } else {
-          assert.match(evidence.reason, /pinned scope identity unreadable: Error: EPERM/);
+          assert.ok(evidence.reason.includes(`pinned scope identity unreadable: ${directoryError}`), evidence.reason);
         }
       }
     }
@@ -366,12 +374,14 @@ test("W1-T15110: across cgroup namespaces only complete PID scans and verified s
   writeHolder(path, held);
   // A waiter-relative path with the same text is insufficient to infer scope membership.
   const quiet = { ...QUIET, 1: { start: 1, cgroup: `0::${DEDICATED_SCOPE.path}/child\n` } };
+  const missing = { ...fixture, directoryError: failure("ENOENT") };
   for (const [table, scopeCount, scopeFixture] of [
     [QUIET, denied, fixture],
     [{ ...quiet, 600: { start: 600, environ: denied } }, denied, fixture],
-    [{ ...quiet, 600: { start: 600, environ: marker(held) } }, denied, fixture],
+    [{ ...quiet, 600: { start: 600, environ: marker(held) } }, denied, missing],
     [quiet, "2\n", fixture],
     [quiet, failure("EIO"), fixture],
+    [quiet, denied, { ...fixture, directoryError: failure("EIO") }],
     [quiet, denied, { ...fixture, pinnedEvents: "populated 1\n" }],
     [quiet, denied, { ...fixture, pinnedEvents: "populated 0\npopulated 1\n" }],
     [quiet, denied, { ...fixture, pinnedIdentity: { ...DEDICATED_SCOPE, ino: DEDICATED_SCOPE.ino + 1 } }],

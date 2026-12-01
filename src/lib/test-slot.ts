@@ -541,7 +541,7 @@ export interface ReservedTreeEvidence {
   /** W1-T14253: this ONE scan was complete and quiescent: no process started since the owner carried its marker and
    *  none was unreadable. emptyScope identifies the recorded dedicated scope with no observed tasks. If scopePidNs is
    *  set, that observation covers only the reservation's PID namespace and its descendants. unobservedScope
-   *  identifies a permission-denied scope when the waiter cannot establish a shared cgroup namespace.
+   *  identifies a scope the waiter could neither inspect nor compare against process memberships.
    *  This describes one scan only ({@link quiescentScanEvidence}). */
   quiescentScan?: { scanned: number; emptyScope?: string; scopePidNs?: string; unobservedScope?: string };
   /** W1-T14253: the kept first quiescent scan a `proc-scan-quiescent` release still waits on. */
@@ -627,7 +627,7 @@ function clearQuiescentScan(path: string): void {
  * beside the slot record ({@link quiescentScanPath}), keyed by the
  * exact reservation identity, and any scan that is not quiescent voids it. The owner pid, boot, namespace and uid
  * checks stay with the callers. After withdrawal, both scans also check the recorded scope for visible tasks.
- * If a scope is permission-denied and cgroup namespace equality is unproven, the result rests on the process scans.
+ * If a scope is denied or missing and cgroup namespace equality is unproven, the result rests on the process scans.
  */
 function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence: ReservedTreeEvidence, clock: Clock,
   isPidAlive: (pid: number) => boolean): ReservedTreeEvidence {
@@ -662,8 +662,8 @@ function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence:
       reservation: identity, scans: 2, spacingMs,
       reason: `two complete scans ${spacingMs}ms apart, at least one ${interval} (${cadence}ms), found no process ` +
         `carrying the reservation marker and none unreadable (${kept.scanned} then ${scan.scanned} scanned)` +
-        (scopeUnobserved ? `; access denied and cgroup namespace equality unproven on at least one scan: scope population unproven, ` +
-          `process scans in pid namespace ${held.pidNs}` :
+        (scopeUnobserved ? `; cgroup namespace equality unproven on at least one scan with a denied or missing scope path: ` +
+          `scope population unproven, process scans in pid namespace ${held.pidNs}` :
           scoped ? `; the recorded scope and its descendants ${scopeReason} on either scan` : "") };
   }
   const firstScanAt = clock.iso();
@@ -938,7 +938,7 @@ function probeCgroupScope(held: TestSlotHolder, ownerStart: number, read: (path:
   return { state: "ended", complete: true, coverage: "cgroup-scope", reason, reservation: testSlotReservationIdentity(held) };
 }
 
-type ScopePopulation = { state: "live" | "empty" } | { state: "unreadable"; reason: string; accessDenied?: boolean };
+type ScopePopulation = { state: "live" | "empty" } | { state: "unreadable"; reason: string; error?: unknown };
 
 function scopeAccessDenied(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -959,7 +959,7 @@ function scanScopeThreads(root: string, read: (path: string) => string, deadline
     }
     return { state: "empty" };
   } catch (error) {
-    return { state: "unreadable", reason: `scope thread scan unreadable: ${String(error)}`, accessDenied: scopeAccessDenied(error) };
+    return { state: "unreadable", reason: `scope thread scan unreadable: ${String(error)}`, error };
   }
 }
 
@@ -1001,6 +1001,8 @@ function scanWithdrawnScope(held: TestSlotHolder, host: ReservedTreeProbeHost, p
       !Number.isSafeInteger(scope.dev) || scope.dev! < 0 || !Number.isSafeInteger(scope.ino) || scope.ino! < 0 ||
       !scope.cgroupNs) return undefined;
   const sameCgroupNamespace = cgroupNs === scope.cgroupNs;
+  const missingPath = (error: unknown): boolean => (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+  const scopeUnavailable = (error: unknown): boolean => scopeAccessDenied(error) || (!sameCgroupNamespace && missingPath(error));
   const readCgroup = host.readCgroup ?? read;
   const scopeIdentity = JSON.stringify([scope.path, scope.cgroupNs, scope.dev, scope.ino]);
   const scanMembership = (reason: string) => {
@@ -1015,16 +1017,16 @@ function scanWithdrawnScope(held: TestSlotHolder, host: ReservedTreeProbeHost, p
   try {
     return withCgroupDirectory(scope.path, host, (pinnedPath, identity) => {
       if (identity.dev !== scope.dev || identity.ino !== scope.ino) return undefined;
-      let eventsProblem: { reason: string; accessDenied: boolean } | undefined;
+      let eventsProblem: { reason: string; error?: unknown } | undefined;
       if (!sameCgroupNamespace) {
         try {
           const populations = [...readCgroup(pinnedPath + "/cgroup.events").matchAll(/^populated ([01])$/gm)];
           const populated = populations.length === 1 ? populations[0]![1] : undefined;
           if (populated === "1") return { state: "live" };
           if (populated === "0") return { state: "empty", identity: scopeIdentity };
-          eventsProblem = { reason: "pinned scope population is unparsable", accessDenied: false };
+          eventsProblem = { reason: "pinned scope population is unparsable" };
         } catch (error) {
-          eventsProblem = { reason: `pinned scope population unreadable: ${String(error)}`, accessDenied: scopeAccessDenied(error) };
+          eventsProblem = { reason: `pinned scope population unreadable: ${String(error)}`, error };
         }
       }
       let count: string;
@@ -1036,9 +1038,7 @@ function scanWithdrawnScope(held: TestSlotHolder, host: ReservedTreeProbeHost, p
         }
         const reason = `pinned scope task count unreadable: ${String(error)}; ${threads.reason}` +
           (eventsProblem ? `; ${eventsProblem.reason}` : "");
-        // pids.current is optional. Other read errors do not qualify as permission-limited evidence.
-        const countMissing = (error as NodeJS.ErrnoException)?.code === "ENOENT";
-        if (eventsProblem && (!eventsProblem.accessDenied || !threads.accessDenied || (!countMissing && !scopeAccessDenied(error)))) {
+        if (eventsProblem && ![eventsProblem.error, threads.error, error].every(scopeUnavailable)) {
           return { state: "unreadable", reason };
         }
         return scanMembership(reason);
@@ -1049,7 +1049,8 @@ function scanWithdrawnScope(held: TestSlotHolder, host: ReservedTreeProbeHost, p
     });
   } catch (error) {
     const reason = `pinned scope identity unreadable: ${String(error)}`;
-    if (scopeAccessDenied(error)) return scanMembership(reason);
+    // A missing path from another cgroup namespace says nothing about the recorded scope's population.
+    if (scopeUnavailable(error)) return scanMembership(reason);
     return { state: "unreadable", reason };
   }
 }
