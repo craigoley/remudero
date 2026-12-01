@@ -1918,7 +1918,7 @@ function deriveInbox(
   readProposalRegistry: () => Proposal[],
   readDraftCache: () => DraftCache,
   grepAnchorTrue: (a: EvidenceAnchor) => boolean,
-  opsPlan?: Plan,
+  opsCatalog?: { plan: Plan; projections: Map<string, StatusProjection> },
 ): InboxSection {
   if (!plan || !projections || ghUnknownReason) {
     const section: InboxSection = { readyCount: 0, notReadyCount: 0, unknownReason: ghUnknownReason ?? "plan/tasks.yaml is unreadable" };
@@ -1928,13 +1928,14 @@ function deriveInbox(
   const proposals = readProposalRegistry();
   const drafts = readDraftCache();
   // W1-T15492: an ask for an ops-catalog task is judged on that task, as serve's Inbox judges it.
-  const askPlan = askTaskPlan(plan, proposals, () => opsPlan);
-  // W1-T510: `projections` carries one entry per `plan.tasks` — the SAME `plan` — so an id absent from it is absent
-  // from `plan.byId`, which fails via `unmetDependencies`'s `!d` branch first. `=== true` is never an
+  const askPlan = askTaskPlan(plan, proposals, () => opsCatalog?.plan);
+  const askProjections = opsCatalog?.projections ?? projections;
+  // W1-T510: `askProjections` carries one entry per task of the plan it projects, so an id absent from it is absent
+  // from `askPlan.byId`, which fails via `unmetDependencies`'s `!d` branch first. `=== true` is never an
   // absent-as-unmerged conflation.
-  const isMerged: MergedResolver = (t) => projections.get(t.id)?.merged === true;
+  const isMerged: MergedResolver = (t) => askProjections.get(t.id)?.merged === true;
   const depsUnobservable = (taskId: string): GhFailureReason | undefined => {
-    const p = projections.get(taskId);
+    const p = askProjections.get(taskId);
     return p?.indeterminate === true ? (p.unavailableReason ?? "unknown") : undefined;
   };
   const ctx: ReadinessContext = {
@@ -2580,7 +2581,7 @@ export function buildStatusBoard(root: string, ledgerPath: string, deps: StatusB
     deps.readProposalRegistry ?? (() => parseProposalRegistry(readTextFileIfExists(join(root, "state", "inbox-proposals.json"))));
   const readDraftCache = deps.readDraftCache ?? (() => parseDraftCache(readTextFileIfExists(join(root, "state", "inbox-drafts.json"))));
   const inbox = deriveInbox(plan, lines, projections, ghUnknownReason, readProposalRegistry, readDraftCache, grepAnchorTrue,
-    deps.opsBoardCatalog?.outcome === "ok" ? deps.opsBoardCatalog.plan : undefined);
+    catalog?.outcome === "ok" && catalog.plan && catalogProjections ? { plan: catalog.plan, projections: catalogProjections } : undefined);
   const headroom = deriveHeadroom(lines, nowMs, (deps.resolveHeadroomEnabled ?? (() => true))());
 
   // W1-T929: CACHE HIT folds the shared lines window, without another ledger read.

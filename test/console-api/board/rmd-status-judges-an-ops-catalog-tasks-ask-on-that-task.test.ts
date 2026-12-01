@@ -18,13 +18,17 @@ const task = (id: string): Task => ({ id, title: `Task ${id}`, repo: "remudero",
 const plan = (...tasks: Task[]): Plan => ({ tasks, byId: new Map(tasks.map(t => [t.id, t])) });
 const publicPlan = plan(task(PUBLIC));
 const ask = (id: string): Proposal => ({ id: `verify-human:${id}`, summary: `Release ${id}`, evidenceAnchors: [] });
-const github: GitHub = { prByRef: () => null, findMergedByTrailer: () => null, headRefName: () => undefined,
-  prBody: () => undefined, readFailed: () => false };
+const githubMerging = (...merged: string[]): GitHub => ({ prByRef: () => null,
+  findMergedByTrailer: (id) => merged.includes(id)
+    ? { number: 9, url: `https://github.com/o/r/pull/${id}`, state: "MERGED", mergedAt: "2026-12-01T10:00:00.000Z" } : null,
+  headRefName: (url) => `run-${url.split("/").pop()}-1`, prBody: (url) => `Remudero-Task: ${url.split("/").pop()}`,
+  readFailed: () => false });
 const catalog = (combined?: Plan): BoardCatalogContext => (combined
   ? Object.assign({ outcome: "ok" as const, observedAt: "2026-12-01T12:00:00.000Z", taskCount: 1 }, { plan: combined, opsIds: new Set([OPS]) })
   : Object.assign({ outcome: "unreadable" as const, observedAt: "2026-12-01T12:00:00.000Z", reason: "fixture" }, { opsIds: new Set<string>() }));
 
-function board(t: TestContext, proposals: Proposal[], opsBoardCatalog?: BoardCatalogContext, ledger: object[] = []) {
+function board(t: TestContext, proposals: Proposal[], opsBoardCatalog?: BoardCatalogContext, ledger: object[] = [],
+  github = githubMerging()) {
   const root = mkdtempSync(join(tmpdir(), "rmd-status-ops-ask-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "state"));
@@ -44,6 +48,8 @@ test("W1-T15492 criterion 1: rmd status's Inbox section judges an ops-catalog ta
   const released = board(t, [ask(OPS)], catalog(plan(task(PUBLIC), task(OPS))),
     [{ run_id: "RELEASE-9", task_id: OPS, step: "ratify.approved", released: "verify-human", ts: "2026-12-01T11:00:00.000Z" }]);
   assert.equal(released.readyCount, 0, "a released ops task's ask is not offered again");
+  const merged = board(t, [ask(OPS)], catalog(plan(task(PUBLIC), task(OPS))), [], githubMerging(OPS));
+  assert.equal(merged.readyCount, 0, "a merged ops task's ask is judged merged on the catalog's projection, not ready");
 });
 
 test("W1-T15492 criterion 2: invariant:public-plan-otherwise — no ok catalog, or an ask naming a public task, is counted as before", (t) => {
