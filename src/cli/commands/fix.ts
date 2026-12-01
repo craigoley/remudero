@@ -1,5 +1,5 @@
 /** The fix verb and its exclusive helpers, moved from the entrypoint (W1-T9337). */
-import { findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult, type CatalogTaskContract } from "../../lib/task-lookup.js";
+import { catalogTaskContract, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult, type CatalogTaskContract } from "../../lib/task-lookup.js";
 import { planDestinationRepository } from "../../lib/plan-destination.js";
 import type { RunTaskCommandHost, GitRunner, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, CensusPushRefusal, FixRoundPushReceipt } from "./run-task-verb.js";
 import { buildBaseProofDir, buildBaseProofDirAsync, releaseBaseProofDir, resolveProofPathsAtTree, type BaseProofDir } from "../../lib/check-proof.js";
@@ -38,7 +38,8 @@ import { remedyFilesForFailingChecks, type RemedyFileForGate } from "../../lib/c
 import { isInPlanScope } from "../../lib/plan-architect.js";
 import { planFilingFixRoundRefusal, readPlanFilingFixRoundInput } from "../../lib/plan-filing-fix-guard.js";
 import { createPlanPrRest, probeExistingPlanPr, renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
-import { findTaskShard, parseProofAmendmentProposal, requestProofAmendment, requestScopeAmendment, isUngrantableInstrumentPath, SCOPE_AMENDMENT_RETRYABLE_REFUSALS, saveScopeAmendmentWork, restoreScopeAmendmentWork, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentOutcome } from "../../lib/proof-amendment.js";
+import { findTaskShard, parseProofAmendmentProposal, requestProofAmendment, requestOpsScopeAmendment, requestScopeAmendment, isUngrantableInstrumentPath, SCOPE_AMENDMENT_RETRYABLE_REFUSALS, saveScopeAmendmentWork, restoreScopeAmendmentWork, ScopeRecoveryConflictError, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentOutcome } from "../../lib/proof-amendment.js";
+import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { appendLedger, isSpawnInfraBlockedError, LEDGER_COST_TAG_INFRA } from "../../lib/ledger.js";
 import { prUrlKey } from "../../lib/ledger-carry.js";
 import { setDanglingRefRepairLog } from "../../lib/git-fetch-retry.js";
@@ -61,7 +62,7 @@ import { recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockReg
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
 import { recordHeadProviderAfterPush } from "../../lib/review-provider-provenance.js";
 import { ghRequiredStatusCheckContexts, readLedgerLines, taskIdFromRunBranch } from "../../lib/status.js";
-import { withCodeqlAlertEvidence, CODE_SCANNING_FALSE_POSITIVE_STEP, DEFAULT_SWEEP_POLICY, decideRedBaseRefresh, isCiHarnessPath, actionableGateFailuresFromReasons, dispatchFixSpent, fixRoundNotRunReason, checksStateFromRollup, earlyRedEvidenceRollup, checksPendingSinceFromRollup, deriveDisposition, fixRoundTally, buildFixProgressInput, flakeClaimsForHead, isBlockedCi, renderClarificationQuestion, redQualityGateNames, stillRedRequiredNames, terminalStateReason, type ActionableGateFailure, type CiFailure, type LiveStateResult, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type SweepDeps, type SweepPolicy, proofDiscriminationEvidenceFromCriteria, ADDITIVE_REGISTRATION_SURFACES, type RegistrationChange, hasCapturedMergeConflictEvidence, clearedConflictEscalationCause, withPrAddedVerbs, isVerbRegistrationPath, ownVerbRegistrationPaths, VERB_REGISTRATION_PATHS, COMMAND_REGISTRY, commandVerbsAddedByDiff } from "../../lib/sweep.js";
+import { withCodeqlAlertEvidence, CODE_SCANNING_FALSE_POSITIVE_STEP, DEFAULT_SWEEP_POLICY, decideRedBaseRefresh, isCiHarnessPath, actionableGateFailuresFromReasons, dispatchFixSpent, fixRoundNotRunReason, checksStateFromRollup, earlyRedEvidenceRollup, checksPendingSinceFromRollup, deriveDisposition, fixRoundTally, buildFixProgressInput, flakeClaimsForHead, isBlockedCi, renderClarificationQuestion, redQualityGateNames, stillRedRequiredNames, terminalStateReason, type ActionableGateFailure, type CiFailure, type LiveStateResult, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type SweepDeps, type SweepPolicy, proofDiscriminationEvidenceFromCriteria, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, type RegistrationChange, hasCapturedMergeConflictEvidence, clearedConflictEscalationCause, withPrAddedVerbs, isVerbRegistrationPath, ownVerbRegistrationPaths, VERB_REGISTRATION_PATHS, COMMAND_REGISTRY, commandVerbsAddedByDiff } from "../../lib/sweep.js";
 import { forcedRefreshFields, REFRESH_DECIDED_STEP } from "../../lib/refresh-value.js";
 import { detectReviewFalseBlock, detectCiLogVerdictUnchanged, shouldSelfHealNothingChanged } from "../../lib/fix-rung-classify.js";
 import { readCiGateRequiredNames, resolveCiGateRequiredSource } from "../../lib/ci-gate-required.js";
@@ -110,10 +111,12 @@ export interface FixCommandHost {
   readonly buildImportClosureRead: HostFn;
   readonly buildProofAmendmentGitOps: RunTaskCommandHost["buildProofAmendmentGitOps"];
   readonly buildProofAmendmentWritePorts: RunTaskCommandHost["buildProofAmendmentWritePorts"];
+  readonly buildOpsScopeAmendmentIo: (config: Config, publicRepo: { owner: string; repo: string }, log: FixRungOptions["deps"]["log"],
+    io?: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight">) => OpsScopeAmendmentIo;
   readonly requestFixScopeAmendment: (
     request: ScopeAmendmentRequest,
     ...args: Parameters<RunTaskCommandHost["buildProofAmendmentWritePorts"]>
-  ) => ScopeAmendmentOutcome;
+  ) => Promise<ScopeAmendmentOutcome>;
   readonly buildSweepEffects: HostFn;
   readonly preserveInheritedCensusWork: RunTaskCommandHost["preserveInheritedCensusWork"];
   readonly readInheritedCensusContextAsync: RunTaskCommandHost["readInheritedCensusContextAsync"];
@@ -1848,6 +1851,7 @@ function fixRoundLandingFields(landing: FixRoundLanding | undefined, workerSubty
 
 const isWorkflowPath = (path: string): boolean => path.startsWith(".github/workflows/");
 
+
 /** The candidate tree with only refused scope paths as the worktree holds them — written through a private index,
  *  so unrelated worker edits cannot mask a stripped-tree typecheck failure. */
 async function workerEditTree(worktree: string, scratch: string, candidateTree: string, scopePaths: readonly string[]): Promise<string> {
@@ -2477,6 +2481,10 @@ export function withoutOpsCatalogSource<T extends object>(task: T): T {
 }
 
 export type FixRungOptions = Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
+  deps: { opsScopeAmendment?: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight"> & {
+    catalogLookup?: Omit<TaskLookupOptions, "stateDir">;
+    io?: Partial<OpsScopeAmendmentIo>;
+  } };
   handOffCiWait?: boolean;
   resumeCi?: FixDispatchEvidence["resumeCi"];
   /** Verify and consume the handoff under the branch claim, after the rung's preflight. */
@@ -2571,6 +2579,61 @@ export function fixPromptTemplate(evidence: FixEvidence, harnessCommits: boolean
   const placeholder = FIX_TEMPLATE_EVIDENCE[deriveFixMode(evidence)];
   return placeholder === undefined ? undefined : renderFixPrompt({ harnessCommits, round: 1, branch: "${BRANCH}",
     task: { id: "${TASK_ID}", title: "${TASK_TITLE}", files: ["${TASK_FILE}"] }, evidence: placeholder });
+}
+
+interface ScopeMergeRecovery {
+  before: string;
+  after: string;
+  restoredPaths: readonly string[];
+}
+
+type ScopeStatusHost = Pick<FixCommandHost, "GIT_UNTRACKED_FILES_ALL" | "hostWorktreeGitResult" | "workerChangedPaths">;
+
+function scopeWorktreeStatus(worktreePath: string, host: ScopeStatusHost) {
+  return host.hostWorktreeGitResult(worktreePath, ["status", "--porcelain", "-z", "--no-renames", host.GIT_UNTRACKED_FILES_ALL]);
+}
+
+function protectedPathsStagedFromMain(
+  worktreePath: string, status: string, main: string, protectedPath: (path: string) => boolean, host: ScopeStatusHost,
+): ReadonlySet<string> {
+  const entries = status.split("\0").filter(entry => protectedPath(entry.slice(3)));
+  const paths = entries.filter(entry => /^[AMDT] /.test(entry)).map(entry => entry.slice(3));
+  if (paths.length === 0) return new Set();
+  const mergeHead = host.hostWorktreeGitResult(worktreePath, ["rev-parse", "--verify", "MERGE_HEAD"]);
+  if (mergeHead.status !== 0 || mergeHead.stdout.trim() !== main) return new Set();
+  const index = host.hostWorktreeGitResult(worktreePath, ["diff", "--cached", "--name-only", "-z", "--no-renames",
+    main, "--", ...paths.map(path => `:(literal)${path}`)]);
+  if (index.status !== 0) return new Set();
+  const otherEdits = new Set([...index.stdout.split("\0"), ...entries.filter(entry => !/^[AMDT] /.test(entry)).map(entry => entry.slice(3))]);
+  return new Set(paths.filter(path => !otherEdits.has(path)));
+}
+
+function resolvedScopeRepair(
+  worktreePath: string, paths: readonly string[], protectedPath: (path: string) => boolean,
+  host: ScopeStatusHost, scopeRecovery?: ScopeMergeRecovery,
+  protectedMerge?: { main: string; paths: ReadonlySet<string> },
+): { kind: "commit" } | { kind: "push-merge"; head: string } | undefined {
+  const status = scopeWorktreeStatus(worktreePath, host);
+  if (status.status !== 0) return undefined;
+  const changed = host.workerChangedPaths(status.stdout);
+  const protectedEdits = changed.filter(protectedPath);
+  if (protectedEdits.length > 0) {
+    if (!protectedMerge || !protectedEdits.every(path => protectedMerge.paths.has(path))) return undefined;
+    const inherited = protectedPathsStagedFromMain(worktreePath, status.stdout, protectedMerge.main, protectedPath, host);
+    if (!protectedEdits.every(path => inherited.has(path))) return undefined;
+  }
+  const clean = paths.filter(path => !changed.includes(path));
+  if (clean.length === 0) return { kind: "commit" };
+  if (!scopeRecovery || !clean.every(path => scopeRecovery.restoredPaths.includes(path))) return undefined;
+  // Recovery has verified the saved edits. A requested path can be clean when the local merge already supplied it.
+  const merged = host.hostWorktreeGitResult(worktreePath, ["diff", "--name-only", "-z", "--no-renames",
+    scopeRecovery.before, scopeRecovery.after, "--", ...clean.map(path => `:(literal)${path}`)]);
+  if (merged.status !== 0 || !clean.every(path => merged.stdout.split("\0").includes(path))) return undefined;
+  if (clean.length < paths.length) return { kind: "commit" };
+  if (changed.length > 0) return undefined;
+  const head = host.hostWorktreeGitResult(worktreePath, ["rev-parse", "--verify", "HEAD"]);
+  return head.status === 0 && head.stdout.trim() === scopeRecovery.after
+    ? { kind: "push-merge", head: scopeRecovery.after } : undefined;
 }
 
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
@@ -2890,21 +2953,60 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   const unfiledScope = opts.taskId === `PR-${prNumber}` && (branchTaskId === undefined || branchTaskId === UNFILED_RUN_SENTINEL);
   const unfiledGrantNow = async () => unfiledScope && prNumber !== undefined
     ? unfiledScopeGrant(deps.ledgerLines ? deps.ledgerLines() : await readFixScopeHistory(deps.ledgerPath, prNumber), { prNumber }) : undefined;
-  const amendScope = async (paths: string[], changedPaths: string[], headSha: string, saveWork = false, extra: { retry?: 1; dropped_paths?: string[] } = {}): Promise<ScopeAmendmentOutcome> => {
+  const readScopeCatalog = async (): Promise<TaskLookupResult> => {
+    try {
+      // The public writer has already proved a miss, or the ledger identifies a pending ops landing.
+      const found = await findTaskInCatalogs(opts.taskId, { ...deps.opsScopeAmendment?.catalogLookup,
+        stateDir: join(opts.config.root, "state"), byId: new Map() });
+      return found.outcome === "found" && found.lastGood
+        ? { outcome: "unreadable", reason: found.lastGood.refusal } : found;
+    } catch (error) {
+      return { outcome: "unreadable", reason: String(error) };
+    }
+  };
+  const amendScope = async (paths: string[], changedPaths: string[], headSha: string, saveWork = false,
+    extra: { retry?: 1; dropped_paths?: string[] } = {}, pendingCatalog?: "ops",
+  ): Promise<ScopeAmendmentOutcome> => {
     let outcome: ScopeAmendmentOutcome;
+    let catalog = pendingCatalog;
     try {
       const body = await (deps.fetchPrBody ?? host.fetchPrBodyViaGh)(opts.prUrl);
       const trailers = [...body.matchAll(/^Remudero-Task:[ \t]*(\S+)[ \t]*$/gm)];
       const request: ScopeAmendmentRequest = { taskId: opts.taskId, prNumber: prNumber!, prUrl: opts.prUrl,
         headSha, paths, changedPaths, trailerTaskId: trailers.length === 1 ? trailers[0][1] : undefined,
         headRef: opts.branch };
-      outcome = deps.scopeAmendmentWritePorts ? requestScopeAmendment(request, deps.scopeAmendmentWritePorts)
-        : host.requestFixScopeAmendment(request, {
-          taskId: opts.taskId, worktreePath: opts.worktreePath, config: opts.config,
-          owner: opts.reviewBase.owner, repo: opts.reviewBase.repo, prNumber: prNumber!,
-          ledgerLinesNow: (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(), log: deps.log,
-          gitOps: host.buildProofAmendmentGitOps(), amendmentKind: "scope_amendment",
+      const params = {
+        taskId: opts.taskId, worktreePath: opts.worktreePath, config: opts.config,
+        owner: opts.reviewBase.owner, repo: opts.reviewBase.repo, prNumber: prNumber!,
+        ledgerLinesNow: (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(), log: deps.log,
+        gitOps: host.buildProofAmendmentGitOps(), amendmentKind: "scope_amendment" as const,
+      };
+      const askOps = (sourcePath?: string) => {
+        const { lookupIdentity, recordIdentity } = deps.scopeAmendmentWritePorts ?? host.buildProofAmendmentWritePorts({
+          ...params, log: (step, fields) => deps.log(step, { ...fields, catalog: "ops" }),
         }, deps.scopeAmendmentPortsIo);
+        return requestOpsScopeAmendment(request, sourcePath, {
+          ...host.buildOpsScopeAmendmentIo(opts.config, opts.reviewBase, deps.log, deps.opsScopeAmendment),
+          ...deps.opsScopeAmendment?.io, lookupIdentity, recordIdentity,
+        });
+      };
+      if (catalog === "ops") {
+        outcome = await askOps();
+      } else {
+        outcome = deps.scopeAmendmentWritePorts ? requestScopeAmendment(request, deps.scopeAmendmentWritePorts)
+          : await host.requestFixScopeAmendment(request, params, deps.scopeAmendmentPortsIo);
+        if (outcome.kind === "refused" && outcome.reason === "shard-not-found") {
+          const found = await readScopeCatalog();
+          if (found.outcome === "found" && found.catalog === "ops") {
+            catalog = "ops";
+            outcome = await askOps(found.task.sourcePath);
+          } else if (found.outcome === "unreadable") {
+            catalog = "ops";
+            const reason = found.reason === "destination-unreadable" ? "ops-destination-unreadable" : "ops-catalog-unreadable";
+            outcome = { kind: "refused", reason, detail: found.reason };
+          }
+        }
+      }
     } catch (error) {
       outcome = { kind: "refused", reason: "scope-amendment-error", detail: String(error) };
     }
@@ -2919,7 +3021,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
     }
     if (outcome.kind !== "amendment_merged") deps.log("fix.scope_amendment", { outcome: outcome.kind, ...outcome, paths, head_sha: headSha,
-      pr_number: prNumber, amendment_url: "amendmentUrl" in outcome ? outcome.amendmentUrl : undefined, ...recovery, ...extra });
+      pr_number: prNumber, amendment_url: "amendmentUrl" in outcome ? outcome.amendmentUrl : undefined, ...recovery, ...extra,
+      ...(catalog === "ops" ? { catalog, task_id: opts.taskId } : {}) });
     return outcome;
   };
   // W1-T13378: the verbs a verb registration may name come from the PR's committed COMMANDS diff, read here off the loop
@@ -4708,13 +4811,16 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       row.task_id === opts.taskId && row.pr_number === prNumber && row.head_sha === priorHeadSha &&
       ["created", "resumed", "branch_update_requested"].includes(String(row.outcome)));
     let scopeMergeStartSha: string | undefined;
+    let verifiedScopePaths: readonly string[] = [];
+    let scopeMergeRecovery: ScopeMergeRecovery | undefined;
     let scopeRecoveryEvidence: string | undefined;
     let conflictRepairMainSha: string | undefined;
     if (pendingScope && Array.isArray(pendingScope.paths)) {
       const paths = pendingScope.paths as string[];
-      const resumed = await amendScope(paths, paths, priorHeadSha);
+      const opsScope = pendingScope.catalog === "ops";
+      const resumed = await amendScope(paths, paths, priorHeadSha, false, {}, opsScope ? "ops" : undefined);
       if (resumed.kind === "refused") deps.log("fix.commit_refused", { head_sha: priorHeadSha,
-        reason: resumed.detail, scope_amendment_detail: `NEEDS_SCOPE ${paths.join(",")}` });
+        reason: opsScope ? `${resumed.reason}: ${resumed.detail}` : resumed.detail, scope_amendment_detail: `NEEDS_SCOPE ${paths.join(",")}` });
       if (resumed.kind !== "amendment_merged") {
         return { outcome: "stood_down", review, strikes, retriggers, reason: "awaiting scope amendment branch update" };
       }
@@ -4722,7 +4828,20 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, args, { input, maxBuffer: 1 << 26 });
       let mergeSha: string | undefined;
       let mergeAttempted = false;
-      try {
+      if (opsScope) {
+        const found = await readScopeCatalog();
+        const contract = found.outcome === "found" && found.catalog === "ops" ? catalogTaskContract(found) : undefined;
+        const declaredFiles = contract?.taskDeclaredFiles;
+        if (!contract || !declaredFiles || !paths.every((path) => declaredFiles.includes(path))) {
+          deps.log("fix.scope_amendment", { outcome: "ops_catalog_pending", catalog: "ops",
+            reason: found.outcome === "unreadable" ? found.reason : "catalog does not yet admit the amended paths",
+            task_id: opts.taskId, paths, head_sha: priorHeadSha, pr_number: prNumber, amendment_number: resumed.amendmentNumber });
+          return { outcome: "stood_down", review, strikes, retriggers, reason: "ops_catalog_pending" };
+        }
+        opts.task = { ...opts.task, files: declaredFiles, acceptance: contract.criteria };
+        verifiedScopePaths = paths;
+        currentContractRevision = taskContractRevision(opts.task);
+      } else try {
         if ((await git(["status", "--porcelain", "-z", host.GIT_UNTRACKED_FILES_ALL])).trim()) {
           throw new Error("local scope merge requires a clean worktree");
         }
@@ -4738,6 +4857,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           throw new Error(`the locally merged task contract does not admit the amendment paths: ${contract.divergence?.reason ?? JSON.stringify(contract.taskDeclaredFiles)}`);
         }
         opts.task = { ...opts.task, files: contract.taskDeclaredFiles, acceptance: contract.criteria };
+        verifiedScopePaths = paths;
         currentContractRevision = taskContractRevision(opts.task);
       } catch (error) {
         let reason = `${String(error)}\n${String((error as { stdout?: unknown }).stdout ?? "")}\n${String((error as { stderr?: unknown }).stderr ?? "")}`;
@@ -4788,6 +4908,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             throw new Error(`the amended task contract on main does not admit the amendment paths: ${contract.divergence?.reason ?? JSON.stringify(declaredFiles)}`);
           }
           opts.task = { ...opts.task, files: declaredFiles, acceptance: contract.criteria };
+          verifiedScopePaths = paths;
           currentContractRevision = taskContractRevision(opts.task);
           admitted = mainSha;
         } catch (proofError) {
@@ -4801,17 +4922,28 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         conflictRepairMainSha = admitted;
       }
       let recovery: Record<string, unknown>;
+      let restored: readonly string[] | undefined;
       try {
-        const restored = await restoreScopeAmendmentWork(scopeWork(paths, resumed.amendmentNumber));
+        restored = await restoreScopeAmendmentWork(scopeWork(paths, resumed.amendmentNumber));
         recovery = { recovery_status: "restored", restored_paths: restored };
         scopeRecoveryEvidence = `Scope amendment #${resumed.amendmentNumber}: ${restored.join(", ")} restored from the round that asked for scope.`;
       } catch (error) {
-        const reason = String(error);
-        recovery = { recovery_status: "unavailable", recovery_reason: reason };
-        scopeRecoveryEvidence = `Scope amendment #${resumed.amendmentNumber} admitted ${paths.join(", ")}. Saved work unavailable: ${reason}. Repair these admitted paths against the red below.`;
+        if (error instanceof ScopeRecoveryConflictError) {
+          restored = error.replayedPaths;
+          recovery = { recovery_status: "partial", restored_paths: restored, conflicted_paths: error.conflictedPaths,
+            recovery_reason: error.message };
+          scopeRecoveryEvidence = `Scope amendment #${resumed.amendmentNumber}: ${error.message}`;
+        } else {
+          const reason = String(error);
+          recovery = { recovery_status: "unavailable", recovery_reason: reason };
+          scopeRecoveryEvidence = `Scope amendment #${resumed.amendmentNumber} admitted ${paths.join(", ")}. Saved work unavailable: ${reason}. Repair these admitted paths against the red below.`;
+        }
+      }
+      if (restored !== undefined && scopeMergeStartSha !== undefined && mergeSha !== undefined) {
+        scopeMergeRecovery = { before: scopeMergeStartSha, after: mergeSha, restoredPaths: restored };
       }
       deps.log("fix.scope_amendment", conflictRepairMainSha === undefined
-        ? { outcome: "amendment_merged", merged_locally: true, merge_sha: mergeSha,
+        ? { outcome: "amendment_merged", merged_locally: !opsScope, ...(opsScope ? { catalog: "ops", task_id: opts.taskId } : { merge_sha: mergeSha }),
           amendment_number: resumed.amendmentNumber, paths, head_sha: priorHeadSha, pr_number: prNumber, ...recovery }
         : { outcome: "conflict_repair_resumed", merged_locally: false, main_sha: conflictRepairMainSha,
           conflicted_files: conflictedFilePaths(currentMergeConflict), amendment_number: resumed.amendmentNumber,
@@ -4876,8 +5008,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         : evidenceBase;
     const fixMode = deriveFixMode(evidence, PROOF_REPAIR_FIX_MODE_RULES);
     const priorReproduction = pendingReproduction?.reviewedHead === priorHeadSha ? pendingReproduction : undefined;
-    const reproduction = fixMode === "reviewer-unmet" ? priorReproduction?.criteria ??
-      await reproductionCriteria(await resolveProofPathsAtTree(rawUnmet, opts.worktreePath, priorHeadSha), opts.task.acceptance ?? [],
+    // An amended scope round may target a conflict or CI failure while this head still has a review to reproduce.
+    const reproductionUnmet = fixMode === "reviewer-unmet" ? rawUnmet
+      : verifiedScopePaths.length === 0 ? []
+      : review.headSha === priorHeadSha && review.state === "failure" ? rawUnmet
+      : sameHeadReviewUnmet(roundLedger, opts.prUrl, priorHeadSha, opts.task.acceptance);
+    const reproduction = fixMode === "reviewer-unmet" || reproductionUnmet.length > 0 ? priorReproduction?.criteria ??
+      await reproductionCriteria(await resolveProofPathsAtTree(reproductionUnmet, opts.worktreePath, priorHeadSha), opts.task.acceptance ?? [],
         (title) => resolveNameFilteredCandidatesAsync(opts.worktreePath, title), async (file) => {
           try {
             return await hostWorktreeGitAsync(opts.worktreePath, ["show", `${priorHeadSha}:${file}`], { maxBuffer: 1 << 26 });
@@ -4886,6 +5023,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             return undefined;
           }
         }) : undefined;
+    const reproductionReview = evidence.review ?? (reproduction && {
+      unmetCriteria: visibleCriteria(reproductionUnmet),
+      summary: reviewSummaryFromLedger(roundLedger, opts.taskId, opts.prUrl, priorHeadSha) ?? review.summary,
+      findings: verifiedReviewFindingsForFix(roundLedger, opts.taskId, opts.prUrl, priorHeadSha),
+    });
     if (evidence.review && reproduction) {
       evidence.review.reproductionCriteria = reproduction.selected;
     }
@@ -4955,8 +5097,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             "still follows its rule."]
         : []),
       ...(scopeRecoveryEvidence ? [scopeRecoveryEvidence] : []),
-      ...(evidence.review && reproduction && priorReproduction
-        ? [renderFixReproductionRequired(priorReproduction.decision, evidence.review)] : []),
+      ...(reproductionReview && reproduction && priorReproduction
+        ? [renderFixReproductionRequired(priorReproduction.decision, reproductionReview)] : []),
       ...(refutedFlake ? [`this red reproduced on a rerun at ${priorHeadSha}; it is not a flake. Make a real fix; another FLAKE outcome will be recorded as a no-op without a rerun.`] : []),
       ...(proofRepairRound && proofDiscriminationNow
         ? proofRepairPromptLines({ proofs: proofDiscriminationNow.proofs, stageable: proofRepairStageable })
@@ -5120,6 +5262,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
     }
 
+    const protectedScopePath = (path: string) => isWorkflowPath(path) || isUngrantableInstrumentPath(path);
+    let protectedScopeMerge: { main: string; paths: ReadonlySet<string> } | undefined;
+    if (conflictRepairMainSha !== undefined && merged?.started) {
+      const status = scopeWorktreeStatus(opts.worktreePath, host);
+      if (status.status === 0) protectedScopeMerge = { main: conflictRepairMainSha,
+        paths: protectedPathsStagedFromMain(opts.worktreePath, status.stdout, conflictRepairMainSha, protectedScopePath, host) };
+    }
     const workerHeadReflogBefore = host.readWorktreeHeadReflog(opts.worktreePath);
     // W1-T4458 (ii): this round's own starting head; whatever lands ahead of it is this round's work.
     let roundStartSha: string | undefined;
@@ -5397,6 +5546,25 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     ownRows = fixHarnessOwnsGit && !proofRepairRound ? await ownVerbRows() : [];
     let fixAction = admitUnfiledOwnDiff(admitOwnVerbRows(decideFixOutcomeAction(fixOutcome, { admitTests: admitFixTests, attribution: await attributeRed(fixOutcome) })));
+    // Attribution gets first say. Only a scope request that still needs action can use saved edits
+    // the commit path already permits. Each other path needs an exact grant in the verified amendment.
+    const scopeRepair = fixAction.kind === "scope-needed" && fixHarnessOwnsGit && !fixResult.isError &&
+      !unfiledScope && !proofRepairRound && (currentMergeConflict === undefined || conflictRepairMainSha !== undefined) &&
+      baselineDiffFiles !== undefined && baselineDiffFiles.length > 0 && fixScopeRegime(opts.task.files, baselineDiffFiles) === "files" &&
+      fixAction.paths.every(path => !protectedScopePath(path) && (Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path) ||
+        verifiedScopePaths.includes(path)))
+      ? resolvedScopeRepair(opts.worktreePath, fixAction.paths, protectedScopePath, host, scopeMergeRecovery, protectedScopeMerge)
+      : undefined;
+    if (scopeRepair && fixAction.kind === "scope-needed") {
+      deps.log("fix.scope_amendment", {
+        outcome: fixAction.paths.some(path => verifiedScopePaths.includes(path)) ? "merged-scope-admitted" : "regenerable-admitted",
+        paths: fixAction.paths, head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId,
+        attribution: fixAction.attribution?.kind, attribution_reason: fixAction.attribution?.reason,
+        ...(scopeRepair.kind === "push-merge" ? { merge_sha: scopeRepair.head, supplied_by_merge: true } : {}),
+      });
+      fixAction = { kind: "commit" };
+      fixOutcome = { kind: "FIXED" };
+    }
     // W1-T8524: one derived subject for every round that left edits; the task title is the last source.
     const roundDerivedCommit = () => derivedFixCommit([priorCiFailures?.[0]?.name, unmet[0]?.claim, gateFailuresNow?.[0]?.reason, opts.task.title]
       .find((source) => source !== undefined && source.trim().length > 0), opts.prUrl);
@@ -5412,7 +5580,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const derivedFirst = fixHarnessOwnsGit && (fixResult.provider ?? fixArgs.mountProvider) !== undefined && fixLeftEdits()
       ? roundDerivedCommit()
       : undefined;
-    const requiresCommit = fixAction.kind === "legacy" || fixAction.kind === "commit";
+    // A clean, verified merge already supplies the fix. Keep the census and rename refusals active.
+    const requiresCommit = (fixAction.kind === "legacy" || fixAction.kind === "commit") &&
+      (scopeRepair?.kind !== "push-merge" || censusCheck?.refusal !== undefined || renameRefusal !== undefined);
     const firstOptions = outcomeCommitOptions();
     let harnessCommitCount = requiresCommit ? harnessCommit(fixReport, {
       ...firstOptions, derivedCommit: firstOptions.derivedCommit ?? derivedFirst,
@@ -5506,7 +5676,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // `gitPushRunBranch`'s post-condition re-reads HEAD immediately before pushing and raises
     // if it no longer matches this snapshot, instead of silently pushing zero refs. A plan filing
     // refuses an unreadable result head below, because its commits and criteria must be verified.
-    let expectedHeadShaForPush = harnessCommittedSha;
+    let expectedHeadShaForPush = harnessCommittedSha ?? (scopeRepair?.kind === "push-merge" ? scopeRepair.head : undefined);
     try {
       expectedHeadShaForPush ??= hostWorktreeGit(opts.worktreePath, ["rev-parse", "HEAD"]).trim();
     } catch {
@@ -5665,6 +5835,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...(fixWorkerEndedBySignal(fixResult)
         ? { worker_exit: "signal", worker_exit_signal: fixResult.exit.signal } : {}),
       ...fixRoundLandingFields(landing, fixResult.subtype, fixOutcome?.kind ?? "unstated"),
+      ...(scopeRepair ? { worker_fix_outcome: "NEEDS_SCOPE" } : {}),
       cost_usd: additionalFixCostUsd > 0 ? (fixResult.costUsd ?? 0) + additionalFixCostUsd : fixResult.costUsd,
       billing_mode: billingMode(fixResult.childEnvKeys),
       account_label: fixResult.accountLabel,
@@ -6032,7 +6203,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           // W1-T15206: this push is gated as the strike push is, so a commit that did not reproduce (this strike's,
           // or one an earlier strike held back beneath it) stays local instead of reaching the PR.
           const candidate: string = partialHead;
-          if (reproduction && evidence.review && candidate !== priorHeadSha &&
+          if (reproduction && reproductionReview && candidate !== priorHeadSha &&
               (await checkReproduction(reproduction, candidate, 0, "scope-repair")).state === "not-reproduced") {
             deps.say(`fix rung: scope repair ${candidate.slice(0, 12)} not pushed: its proof-named tests did not reproduce the review`);
             return undefined;
@@ -6253,8 +6424,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
 
     let roundPush: FixRungOutcome | "refused" | undefined;
     await selfCheckBeforePush();
-    if (!renameRefusal && reproduction && evidence.review && expectedHeadShaForPush !== undefined && expectedHeadShaForPush !== priorHeadSha &&
-        (expectedHeadShaForPush !== roundStartSha || priorReproduction)) {
+    // A verified scope merge can already be the round-start tree while still being new to the PR.
+    if (!renameRefusal && reproduction && reproductionReview && expectedHeadShaForPush !== undefined && expectedHeadShaForPush !== priorHeadSha &&
+        (expectedHeadShaForPush !== roundStartSha || scopeRepair?.kind === "push-merge" || priorReproduction)) {
       let previousReproduced: ReadonlySet<number> | undefined;
       let previousTurn = fixResult;
       let turn = 0;
@@ -6267,7 +6439,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         if (previousReproduced && (reproduced.size <= previousReproduced.size ||
             [...previousReproduced].some((index) => !reproduced.has(index)))) break;
         previousReproduced = reproduced;
-        const followupPrompt = [prompt, renderFixReproductionRequired(decision, evidence.review)].join("\n\n");
+        const followupPrompt = [prompt, renderFixReproductionRequired(decision, reproductionReview)].join("\n\n");
         try {
           const turnReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}-reproduction`,
             systemClock.now()), fixLaneBenchmarkWork(opts.task, deps.ledgerPath), { prUrl: opts.prUrl, roundId });
