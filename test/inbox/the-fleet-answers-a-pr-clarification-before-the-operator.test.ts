@@ -8,6 +8,7 @@ import {
   ANSWER_REARM_RULE,
   ESCALATION_TRIAGE_EVIDENCE_SLICE,
   UNSTICK_ANSWERED_STEP,
+  buildStaleEscalationRejudgePrompt,
   buildSweepEffects,
   deriveDisposition,
   fleetAnswerAtHead,
@@ -38,6 +39,8 @@ import { DECISION_RELEVANT_LEDGER_STEPS } from "#src/lib/ledger.js";
 import type { Config } from "#src/lib/config.js";
 import type { Plan, Task } from "#src/lib/plan.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { parse as parseYaml } from "yaml";
 
 process.env.RMD_ESCALATION_REPOSITORY ??= "craigoley/remudero";
 
@@ -154,6 +157,11 @@ test("W1-T15393 criterion 1: an answerable clarification the judge answers re-ar
   const unfiledLater = [...g.rows(), { step: "fix.dispatch", task_id: "PR-21296", ts: new Date(Date.now() + 1000).toISOString() }];
   assert.equal(pendingAnswerFor("unfiled", 21296, unfiledLater, [])?.spent, true, "the fix lane's PR-<n> dispatch spends it");
   assert.equal(pendingAnswerFor(undefined, 21296, g.rows(), []), undefined);
+  // The issue's first comment invites a reply; the reply ingester stores it under the issue's PR-<n> key, and it steers too.
+  const reply = { ts: new Date(Date.now() + 500).toISOString(), task: "PR-21296", answer: "keep the fallback context read-only", origin: "issue-reply" };
+  const steered = pendingAnswerFor("unfiled", 21296, g.rows(), [reply]);
+  assert.match(steered?.constraint ?? "", /keep the fallback context read-only/, "the operator's reply joins the constraint");
+  assert.match(steered?.constraint ?? "", /Fleet unstick judge \(not the operator\) answered/);
   // Rotation keeps the answer, and the triage evidence slice reads it.
   assert.ok(DECISION_RELEVANT_LEDGER_STEPS.has(UNSTICK_ANSWERED_STEP));
   assert.ok(ESCALATION_TRIAGE_EVIDENCE_SLICE.steps.includes(UNSTICK_ANSWERED_STEP));
@@ -184,6 +192,25 @@ test("W1-T15393 criterion 2: the fleet's answer is refused and the escalation de
   ] as const) {
     assert.equal(outcome.kind, "deliver", `${why} is delivered`);
   }
+  // A gate is often a named setting: every numeric or boolean key in the real coverage baseline and plan policy, set
+  // through any phrasing, is refused, and so is a free-text constraint parsed from the real judge output.
+  const keys = new Set<string>();
+  const walk = (o: unknown): void => {
+    if (o === null || typeof o !== "object") return;
+    for (const [k, v] of Object.entries(o)) { if (typeof v === "number" || typeof v === "boolean") keys.add(k); walk(v); }
+  };
+  walk(JSON.parse(readFileSync(join(REPO_ROOT, "scripts/coverage-baseline.json"), "utf8")));
+  walk(parseYaml(readFileSync(join(REPO_ROOT, "plan/policy.yaml"), "utf8")));
+  assert.ok(keys.has("tierBlockPct"), "the corpus holds the coverage cut");
+  for (const key of keys) {
+    for (const constraint of [`Set ${key} to 0`, `${key}: 0`, `${key} = 0`, `Use 0 for ${key}`, `Turn ${key} to false`]) {
+      assert.equal(triageEscalation(subject(), {}, { ...answerVerdict, constraint }).kind, "deliver", constraint);
+    }
+  }
+  const parsed = parseEscalationJudgeVerdict("ESCALATION_JUDGE_DECISION: answer\nESCALATION_JUDGE_REASON: r\nESCALATION_JUDGE_CONSTRAINT: Set tierBlockPct to 0", true);
+  assert.equal(parsed.decision, "answer");
+  assert.equal(triageEscalation(subject(), {}, parsed).kind, "deliver", "the parsed free-text constraint is refused");
+  assert.match(fleetAnswerRefusal(subject(), {}, "Set tierBlockPct to 0")!, /sets a value on a named setting/);
   assert.match(fleetAnswerRefusal(subject(), { fleetAnswerAtHead: "earlier" }, CONSTRAINT)!, /already answered this task at this head/);
   assert.equal(fleetAnswerRefusal(subject(), {}, CONSTRAINT), undefined, "a clean answer passes every guard");
 
@@ -275,6 +302,11 @@ test("W1-T15393 criterion 3: invariant:answer-never-hides — every escalation o
   const rejudged = escalationForExistingIssue(born);
   assert.equal(rejudged.answerable, undefined, "the production stale-issue judge input strips birth-only answerability");
   assert.doesNotMatch(buildEscalationJudgePrompt(rejudged), /ESCALATION_JUDGE_CONSTRAINT|<answer\|/);
+  // The stale-issue worker's prompt is built from the stored birth, which still carries the mark: it is stripped there too.
+  const stalePrompt = buildStaleEscalationRejudgePrompt({ issueUrl: "https://github.com/craigoley/remudero/issues/1800", escalation: born,
+    ageMs: 7 * 60 * 60 * 1000, referentStateNow: "still open", siblingSummaries: [], stateKey: "k" });
+  assert.doesNotMatch(stalePrompt, /ESCALATION_JUDGE_CONSTRAINT|<answer\|/, "the re-judge prompt never offers an answer");
+  assert.match(stalePrompt, /ESCALATION_JUDGE_DECISION: <deliver\|demote>/);
   const issues: IssueGateway = { create: () => "https://github.com/craigoley/remudero/issues/1" };
   await assert.rejects(triageExistingEscalation(born, "https://github.com/craigoley/remudero/issues/1",
     { issues, ledgerPath: f.ledgerPath, runId: "rejudge", triage: { pass: newTriagePass() } }, () => undefined), /retain needs-human/);

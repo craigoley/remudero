@@ -34180,7 +34180,7 @@ export async function sweepEscalationTriage(
       const siblingSummaries = open.filter((sibling) => sibling.url !== issue.url &&
         sibling.body?.includes(`**Task:** ${subject.taskId}\n`)).map((sibling) => sibling.title ?? sibling.url).sort();
       const stateKey = createHash("sha256").update(JSON.stringify([issue.url, issue.body, referentStateNow, siblingSummaries, cfg.mode])).digest("hex");
-      candidates.push({ issueUrl: issue.url, issueNumber: issue.number, escalation: subject,
+      candidates.push({ issueUrl: issue.url, issueNumber: issue.number, escalation: escalationForExistingIssue(subject),
         ageMs: nowMs - Date.parse(birth.ts), referentStateNow, siblingSummaries, stateKey });
     }
     await runStaleEscalationRejudge(candidates, {

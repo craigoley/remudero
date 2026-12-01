@@ -17245,8 +17245,8 @@ export async function recordFleetAnswer(e: Escalation, constraint: string | unde
     "or relabel it needs-human";
 }
 
-/** W1-T15393: a PR's pendingAnswer, reading the fleet's answer under the key its writer used: an unfiled PR's
- *  escalation, answer and fix rows are all `PR-<n>` while its branch yields the literal `unfiled`. */
+/** W1-T15393: a PR's pendingAnswer, read under the key its writers used: an unfiled PR's escalation replies, fleet
+ *  answer and fix rows are all `PR-<n>` while its branch yields the literal `unfiled`. */
 export function pendingAnswerFor(taskId: string | undefined, prNumber: number, ledgerLines: ReadonlyArray<Record<string, unknown>>,
   questionLines: ReadonlyArray<Record<string, unknown>>): OpenPrView["pendingAnswer"] {
   return taskId ? operatorVerdictEvidence(taskId, ledgerLines, questionLines, reviewLedgerKeyFor(taskId, prNumber)) : undefined;
@@ -17260,9 +17260,11 @@ export function operatorVerdictEvidence(
   taskId: string,
   ledgerLines: ReadonlyArray<Record<string, unknown>>,
   questionLines: ReadonlyArray<Record<string, unknown>>,
-  /** W1-T15393: the key the fleet's answer and the fix lane's dispatch rows carry (`PR-<n>` for an unfiled PR). */
-  answerKey: string = taskId,
+  /** W1-T15393: the PR's own key (`PR-<n>` for an unfiled PR), under which its escalation's replies, the fleet's answer and
+   *  the fix lane's dispatches are written. Every row is read under either key. */
+  prKey: string = taskId,
 ): NonNullable<OpenPrView["pendingAnswer"]> | undefined {
+  const ours = (key: unknown): boolean => key === taskId || key === prKey;
   const parts: string[] = [];
   const evidenceTimes: string[] = [];
   const contributions: unknown[] = [];
@@ -17272,7 +17274,7 @@ export function operatorVerdictEvidence(
     catch { contributions.push({ kind: "unresolved", reason: "lineage-unreadable" }); }
   };
 
-  const feedback = lastMatching(ledgerLines, (l) => l.step === "operator_feedback" && l.task_id === taskId);
+  const feedback = lastMatching(ledgerLines, (l) => l.step === "operator_feedback" && ours(l.task_id));
   const verdict = typeof feedback?.verdict === "string" ? feedback.verdict : undefined;
   const note = typeof feedback?.note === "string" ? feedback.note : undefined;
   if ((verdict === "wrong" || verdict === "needs-follow-up") && note && note.trim() !== "") {
@@ -17281,7 +17283,7 @@ export function operatorVerdictEvidence(
     preserve(feedback!);
   }
 
-  const answerLines = questionLines.filter((l) => l.task === taskId && typeof l.answer === "string" && l.answer.trim() !== "");
+  const answerLines = questionLines.filter((l) => ours(l.task) && typeof l.answer === "string" && l.answer.trim() !== "");
   const answers = [...new Set(answerLines.map((l) => (l.answer as string).trim()))];
   if (answers.length === 1) parts.push(answers[0]!);
   else answers.forEach((a, i) => parts.push(`Operator answer ${i + 1} of ${answers.length}: ${a}`));
@@ -17291,7 +17293,7 @@ export function operatorVerdictEvidence(
   }
 
   // W1-T15393: the fleet's own answer, labelled as the fleet's so no reader takes it for the operator's.
-  const fleet = lastMatching(ledgerLines, (l) => l.step === UNSTICK_ANSWERED_STEP && l.task_id === answerKey &&
+  const fleet = lastMatching(ledgerLines, (l) => l.step === UNSTICK_ANSWERED_STEP && ours(l.task_id) &&
     typeof l.constraint === "string" && l.constraint.trim() !== "");
   if (fleet) {
     parts.push(`Fleet unstick judge (not the operator) answered: ${(fleet.constraint as string).trim()}`);
@@ -17301,7 +17303,7 @@ export function operatorVerdictEvidence(
   if (parts.length === 0) return undefined;
   // A fix round dispatched after the newest answer already carried it; the answer still steers later rounds as
   // their constraint, but it must not re-arm the rung on every pass forever.
-  const lastDispatch = lastMatching(ledgerLines, (l) => l.step === "fix.dispatch" && (l.task_id === taskId || l.task_id === answerKey));
+  const lastDispatch = lastMatching(ledgerLines, (l) => l.step === "fix.dispatch" && ours(l.task_id));
   const newestEvidence = evidenceTimes.reduce((a, b) => (b > a ? b : a), "");
   const spent = typeof lastDispatch?.ts === "string" && newestEvidence !== "" && lastDispatch.ts > newestEvidence;
   const fleetNewest = fleet !== undefined && typeof fleet.ts === "string" && fleet.ts === newestEvidence;
@@ -36578,6 +36580,12 @@ export interface StaleEscalationRejudgeSummary {
  *  and any sibling escalations naming the same condition. Without these three the re-judge knows
  *  no more than the birth judge did and is pure cost; WITH them it can catch exactly the case the
  *  birth judge structurally cannot: what SIX HOURS revealed that one moment could not. */
+/** W1-T15393: an answer is offered at birth only, so a re-judged issue's subject never carries the mark. */
+function staleSubject(e: StaleEscalationRejudgeCandidate["escalation"]): StaleEscalationRejudgeCandidate["escalation"] {
+  const { answerable: _offeredAtBirthOnly, ...existing } = e;
+  return existing;
+}
+
 export function buildStaleEscalationRejudgePrompt(c: StaleEscalationRejudgeCandidate): string {
   const openForHours = Math.round((c.ageMs / (60 * 60 * 1000)) * 10) / 10;
   const siblings =
@@ -36585,7 +36593,7 @@ export function buildStaleEscalationRejudgePrompt(c: StaleEscalationRejudgeCandi
       ? c.siblingSummaries.map((s) => `  - ${s}`).join("\n")
       : "  (none — this is the only open escalation naming this referent)";
   return [
-    buildEscalationJudgePrompt(c.escalation),
+    buildEscalationJudgePrompt(staleSubject(c.escalation)),
     ``,
     `── RE-JUDGE EVIDENCE (W1-T3167) ──────────────────────────────────────────────────────`,
     `This escalation has been open a while. Below is everything that has changed since it was`,

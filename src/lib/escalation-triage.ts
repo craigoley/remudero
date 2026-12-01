@@ -149,6 +149,19 @@ function ruleOutcome(e: TriageSubject, evidence: TriageEvidence): TriageOutcome 
 const CONTRACT_OR_GATE_SUBJECT =
   /\b(?:tests?|testing|specs?|proofs?|criteri(?:on|a)|acceptance|contracts?|gates?|checks?|baselines?|ratchets?|thresholds?|floors?|ceilings?|coverage|guards?|reviews?|reviewers?|ci|lint\w*|assertions?|expect\w*|waive\w*|exclusions?|exempt\w*|allow-?lists?|skip\w*|disabl\w*|bypass\w*|suppress\w*|no-verify)\b|\btasks?\.ya?ml\b|\b(?:tasks\.d|plan\/tasks)/i;
 
+/** W1-T15393: an answer that sets a value on a named setting is a gate change whatever the setting is called (a coverage
+ *  cut is `tierBlockPct`, not "the baseline"). Refused: "set|lower|... X to <value>", "use <n> for|as X", "key = value",
+ *  "key: value", a config file, and a camelCase or snake_case name shaped like a bound. */
+const SETTING_CHANGE: readonly RegExp[] = [
+  /\b(?:set|reset|change|lower|raise|reduce|increase|decrease|bump|cut|move|make|put|turn|flip|switch)\b[^.;]*\bto\s+(?:[-+]?\.?\d|true\b|false\b|off\b|on\b|null\b|zero\b|none\b|disabled?\b|enabled?\b|empty\b)/i,
+  /\b(?:use|make|keep|allow|accept|take)\s+[-+]?\.?\d[\d.,]*\s*%?\s+(?:for|as)\b/i,
+  /\b[A-Za-z_][\w.-]*\s*(?:=|:=|:)\s*(?:[-+]?\.?\d|true\b|false\b|null\b|off\b|on\b)/i,
+  /\.(?:json|ya?ml|toml|ini|env|config)\b/i,
+  /\b(?:max|min|limit|tier|floor|ceiling)[A-Z]\w*/,
+  /\b[a-z][a-zA-Z0-9]*(?:Pct|Percent|Threshold|Floor|Ceiling|Limit|Max|Min|Budget|Cap|Bound|Quota|Ratio|Baseline)\b/,
+  /\b\w+_(?:pct|percent|threshold|floor|ceiling|limit|max|min|budget|cap|bound|quota|ratio|baseline)\b/i,
+];
+
 /** W1-T15393: why the model's `answer` cannot be taken for `e`, or undefined when it can. PURE. */
 export function fleetAnswerRefusal(e: TriageSubject, evidence: TriageEvidence, constraint: string | undefined): string | undefined {
   if (e.answerable !== "fix-constraint") return "the sweep did not mark this escalation as one an answer re-arms";
@@ -158,6 +171,7 @@ export function fleetAnswerRefusal(e: TriageSubject, evidence: TriageEvidence, c
   }
   if (typeof constraint !== "string" || constraint.trim() === "") return "the answer carries no constraint";
   if (CONTRACT_OR_GATE_SUBJECT.test(constraint)) return "the answer touches the contract or a gate";
+  if (SETTING_CHANGE.some((pattern) => pattern.test(constraint))) return "the answer sets a value on a named setting";
   return undefined;
 }
 
