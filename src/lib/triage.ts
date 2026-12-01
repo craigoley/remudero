@@ -1,7 +1,7 @@
 import type { Escalation, EscalationOption } from "./escalate.js";
-import { parse as parseYaml } from "yaml";
+import { isMap, isScalar, isSeq, parse as parseYaml, parseDocument } from "yaml";
 import { grillChoiceError, parseGrillOptions, parseGrillRecommendation } from "./grill-choices.js";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { shapeCommitMessage } from "./commit-message.js";
 import { loadPlan } from "./plan.js";
@@ -539,6 +539,47 @@ export async function runTriageWithRetry(
 // Why: docs/forensics/triage.md#assertproposedplanloads (the 2026-07-22 triple-mint, W1-T236).
 export function assertProposedPlanLoads(worktreeRoot: string): void {
   loadPlan(join(worktreeRoot, "plan", "tasks.yaml"));
+}
+
+/** W1-T15471: the fingerprint an SRE-lane entry's origin names (`incident#<sha256 hex>`, sre-lane.ts), else undefined. */
+export function feedbackIncidentFingerprint(origin: string): string | undefined {
+  return /^incident#([0-9a-f]{64})$/.exec(origin)?.[1];
+}
+
+/**
+ * W1-T15471: `text` with `ends_incidents: ["<fingerprint>"]` on each record whose origin is `feedback#<feedbackId>`, one
+ * line under its `origin:` line, so no other byte moves. A record that already declares the field, or is written in flow
+ * style, is left as written. `stamped` names the records changed.
+ */
+export function stampIncidentFix(text: string, feedbackId: string, fingerprint: string): { text: string; stamped: string[] } {
+  const doc = parseDocument(text);
+  const inserts: { at: number; line: string; id: string }[] = [];
+  for (const item of isSeq(doc.contents) && doc.errors.length === 0 ? doc.contents.items : []) {
+    if (!isMap(item) || item.flow || item.has("ends_incidents") || (item.get("origin") as unknown) !== `feedback#${feedbackId}`) continue;
+    const pair = item.items.find((p) => isScalar(p.key) && p.key.value === "origin")!;
+    const keyStart = (pair.key as { range: [number, number, number] }).range[0];
+    const valueEnd = (pair.value as { range: [number, number, number] }).range[1];
+    const eol = text.indexOf("\n", valueEnd - 1);
+    const indent = " ".repeat(keyStart - (text.lastIndexOf("\n", keyStart - 1) + 1));
+    inserts.push({ at: eol === -1 ? text.length : eol + 1, line: `${eol === -1 ? "\n" : ""}${indent}ends_incidents: [${JSON.stringify(fingerprint)}]\n`, id: String(item.get("id")) });
+  }
+  let out = text;
+  for (const { at, line } of [...inserts].sort((a, b) => b.at - a.at)) out = out.slice(0, at) + line + out.slice(at);
+  return { text: out, stamped: inserts.map((i) => i.id) };
+}
+
+/** W1-T15471: stamp each changed task shard a triage of an incident entry proposes; returns the task ids stamped. */
+export function stampTriagedIncidentFixes(worktreeRoot: string, changedFiles: readonly string[], entry: Pick<FeedbackEntry, "id" | "origin">): string[] {
+  const fingerprint = feedbackIncidentFingerprint(entry.origin);
+  const stamped: string[] = [];
+  for (const rel of fingerprint === undefined ? [] : changedFiles) {
+    const path = join(worktreeRoot, rel);
+    if (!/^plan\/tasks\.d\/[^/]+\.yaml$/.test(rel) || !existsSync(path)) continue;
+    const out = stampIncidentFix(readFileSync(path, "utf8"), entry.id, fingerprint!);
+    if (out.stamped.length > 0) writeFileSync(path, out.text);
+    stamped.push(...out.stamped);
+  }
+  return stamped;
 }
 
 /** Files OUTSIDE `plan/` touched by a unified diff — the same fail-closed guard `lib/retro.ts`'s

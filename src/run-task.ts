@@ -989,6 +989,7 @@ import {
 import { consoleProjectionWorker } from "./lib/console-snapshot-cache.js";
 import { runRelayClient } from "./lib/relay-client.js";
 import { assertProposedPlanLoads,
+  stampTriagedIncidentFixes,
   buildGrillEscalation,
   decideTriage,
   diffCitesFeedback,
@@ -37116,6 +37117,9 @@ async function triageCommandLocked(
     // (monolith + tasks.d shards) does not load — e.g. a minted id a shard already owns — BEFORE
     // any push, with the duplicate named. See lib/triage.ts's assertProposedPlanLoads.
     if (decision.action === "propose") {
+      // W1-T15471: a fix filed for an incident declares it, so the daemon sees it recur before the fix loads.
+      const endsIncident = stampTriagedIncidentFixes(worktreePath, changedFiles, entry);
+      if (endsIncident.length > 0) log("triage.ends_incidents", { task_ids: endsIncident, origin: entry.origin });
       try {
         assertProposedPlanLoads(worktreePath);
       } catch (e) {
