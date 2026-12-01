@@ -22,6 +22,10 @@ export interface GardenerRuntimeEvent {
   /** W1-T9975: on a finished pass, how long the garden went from its previous completion to the first ask of this
    *  pass's due period. Admission and pass-pool wait are not in it. Absent when the loop had no earlier completion. */
   dueIntervalMs?: number;
+  /** W1-T15616: on a finished pass, the CPU its child reported, in milliseconds: its own and its waited-for descendants'
+   *  (null where those could not be read). Absent when the child reported none. The runtime card does not carry them: parseGardenerRuntime forwards only its own fields. */
+  cpuMs?: number;
+  descendantCpuMs?: number | null;
 }
 export interface GardenerRuntimeEntry extends GardenerRuntimeEvent {
   enabled: boolean;
