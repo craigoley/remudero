@@ -1841,6 +1841,11 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
       const { inputs } = commandPolicyEvidence(command, classifierScope);
       for (const imported of reviewImportedBindings(REVIEW_COMMAND, command, inputs)) addDependency(imported);
     }
+    if (command !== undefined) {
+      const { spans, inputs } = commandFailureEvidence(command, signature);
+      if (spans.length > 0) emitters.add(REVIEW_COMMAND);
+      for (const imported of reviewImportedBindings(REVIEW_COMMAND, command, inputs)) addDependency(imported);
+    }
     if (command !== undefined && emitsReviewSignature(stripComments(command), signature)) {
       emitters.add(REVIEW_COMMAND);
       for (const imported of setupSignatureImports(REVIEW_COMMAND, command, signature)) addDependency(imported);
@@ -1915,6 +1920,99 @@ function classifierPolicySpans(source: string, scope: SemanticClassifierScope): 
     const at = classifier.start + first + offset;
     return [{ start: at, end: at }];
   })];
+}
+
+type CommandFailureEvidence = { spans: ReviewSourceSpan[]; inputs: Set<string> };
+
+function reviewExpressionNames(source: string, node: Node): string[] {
+  return maskLiterals(source.slice(node.start, node.end)).match(/(?<![\w$.])[A-Za-z_$][\w$]*/g) ?? [];
+}
+
+function reviewCommandMetadataEvidence(
+  parsed: NonNullable<ReturnType<typeof parseMappedReview>>, evidence: CommandFailureEvidence, reason: string,
+): void {
+  const refusal = reviewLogStatements(parsed.tree, parsed.map).find(({ node, event }) => event === SETUP_REFUSAL_EVENT &&
+    textEmitsReviewSignature(parsed.code.slice(node.start, node.end), [reason], "literal"));
+  if (refusal === undefined) return;
+  const owner = parsed.tree.body.find((node) => node.start <= refusal.node.start && node.end >= refusal.node.end);
+  if (owner === undefined) return;
+  const assignments = new Map<string, { node: Node; value: Node }[]>();
+  const record = (name: string, node: Node, value: Node) => {
+    const writes = assignments.get(name) ?? [];
+    writes.push({ node, value });
+    assignments.set(name, writes);
+  };
+  const visit = (node: AnyNode) => {
+    if (node.start >= refusal.node.start) return;
+    if (node.type === "VariableDeclarator" && node.id.type === "Identifier" && node.init != null) {
+      record(node.id.name, node, node.init);
+    }
+    if (node.type === "AssignmentExpression" && node.left.type === "Identifier") record(node.left.name, node, node.right);
+    for (const child of reviewAstChildren(node)) visit(child);
+  };
+  visit(owner);
+  // Resolution initializes the risk and budget and decides whether the defaults may fill them.
+  // Trace writes before the counted refusal, through the aliases used by those writes.
+  const needed = new Set(["taskRisk", "taskBudgetUsd", "headTaskResolved", "resolverDivergence"]);
+  for (const name of needed) {
+    for (const { node, value } of assignments.get(name) ?? []) {
+      const span = mappedReviewSpan(parsed.map, node);
+      if (span !== undefined) evidence.spans.push(span);
+      for (const binding of reviewExpressionNames(parsed.code, value)) {
+        needed.add(binding);
+        evidence.inputs.add(binding);
+      }
+    }
+  }
+}
+
+function reviewCommandSpawnEvidence(
+  parsed: NonNullable<ReturnType<typeof parseMappedReview>>, evidence: CommandFailureEvidence,
+): void {
+  const marksSpawnFailure = (node: AnyNode): boolean =>
+    (node.type === "AssignmentExpression" && node.left.type === "Identifier" && node.left.name === "reviewerSpawnFailed") ||
+    (!reviewFunction(node) && reviewAstChildren(node).some(marksSpawnFailure));
+  // Verdict parsing runs after a worker starts. Inspect the acquisition calls so
+  // changing how the completed worker's text is interpreted cannot explain a spawn error.
+  const acquisitionCalls = new Set(["withTempDir", "materializeReviewerSnapshot", "reviewerSpawnWorker", "spawnWorker", "assertReviewerSnapshotIntegrity"]);
+  const collectCalls = (node: AnyNode) => {
+    if (node.type === "CallExpression" && node.callee.type === "Identifier" && acquisitionCalls.has(node.callee.name)) {
+      evidence.inputs.add(node.callee.name);
+      const affected = node.callee.name === "withTempDir"
+        ? [node.callee, ...node.arguments.filter((argument) => !reviewFunction(argument))]
+        : [node];
+      for (const part of affected) {
+        const span = mappedReviewSpan(parsed.map, part);
+        if (span !== undefined) evidence.spans.push(span);
+      }
+    }
+    for (const child of reviewAstChildren(node)) collectCalls(child);
+  };
+  const visit = (node: AnyNode) => {
+    if (node.type === "TryStatement" && node.handler != null && marksSpawnFailure(node.handler.body)) collectCalls(node.block);
+    for (const child of reviewAstChildren(node)) visit(child);
+  };
+  visit(parsed.tree);
+}
+
+function commandFailureEvidence(source: string, signature: readonly string[]): CommandFailureEvidence {
+  const metadataReason = "head-task-metadata-unavailable";
+  const metadata = signature.includes(metadataReason);
+  const spawn = signature.includes("required-semantic-spawn_error");
+  const evidence: CommandFailureEvidence = { spans: [], inputs: new Set() };
+  if (!metadata && !spawn) return evidence;
+  const parsed = parseMappedReview(source);
+  if (parsed === undefined) return evidence;
+  if (metadata) reviewCommandMetadataEvidence(parsed, evidence, metadataReason);
+  if (spawn) reviewCommandSpawnEvidence(parsed, evidence);
+  if (evidence.spans.length === 0) return evidence;
+  const declarations = (topLevelUnits(source) ?? mappedReviewUnits(source))
+    .filter((unit) => !unit.imports && unit.names?.some((name) => evidence.inputs.has(name)));
+  for (const unit of declarations) {
+    evidence.spans.push(unit);
+    for (const reference of unit.refs) evidence.inputs.add(reference);
+  }
+  return evidence;
 }
 
 /** The command records the classifier's dynamic reason after enriching the worker input. */
@@ -2067,6 +2165,7 @@ function directReviewEmitterSpans(path: string, source: string, signature: reado
   if (path === REQUIRED_SEMANTIC_POLICY) return semanticPolicyEmitterSpans(source, signature);
   const spans = reviewSignatureSpans(source, signature, path !== REVIEW_HELPERS);
   if (path === REVIEW_COMMAND) {
+    spans.push(...commandFailureEvidence(source, signature).spans);
     for (const { start, catchStart } of setupSignatureAttempts(source, signature)) spans.push({ start, end: catchStart - 1 });
   }
   return spans;

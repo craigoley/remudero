@@ -655,6 +655,80 @@ test("W1-T15039 criterion 2: a registry-only range escalates with blame unavaila
   assert.equal(decision.route, "normal");
 });
 
+test("W1-T15039 criterion 1 class: a metadata refusal follows the path into plan resolution", async (t) => {
+  const reason = "head-task-metadata-unavailable";
+  const repo = gitRepo({ scope: t });
+  const commandSource = (path: string) => [
+    fixtureImport("resolvePlanCriteriaAtHeadAsync", "review.js", "../../lib"),
+    "export async function runReview() {",
+    "  let taskRisk, taskBudgetUsd, headTaskResolved, resolverDivergence;",
+    `  const resolved = await resolvePlanCriteriaAtHeadAsync("${path}");`,
+    "  taskRisk = resolved.taskRisk;",
+    "  taskBudgetUsd = resolved.taskBudgetUsd;",
+    "  headTaskResolved = resolved.divergence === undefined;",
+    "  resolverDivergence = resolved.divergence;",
+    "  if (headTaskResolved && resolverDivergence === undefined) return;",
+    "  if (taskRisk === undefined || taskBudgetUsd === undefined) {",
+    `    log("review.semantic_setup_refused", { reason: "${reason}" });`,
+    "  }",
+    "}",
+  ].join("\n");
+  const library = (registries: string[], path: string) => reviewerLibrary(registries) +
+    `export async function resolvePlanCriteriaAtHeadAsync(path) { return loadPlanAtRefAsync(${path}); }\n`;
+  const healthy = commit(repo, "resolve the head task plan (#257)", {
+    [classifier]: `export const classifyReviewOutcome = () => ({ reason: "${reason}" });`,
+    [review]: library(["core"], "path"),
+    [command]: commandSource("plan/tasks.yaml"),
+  });
+  const registry = commit(repo, "add an unrelated reviewer registry (#258)", { [review]: library(["core", "console"], "path") });
+  const resolver = commit(repo, "read the wrong file inside the resolver (#259)", { [review]: library(["core", "console"], 'path + ".x"') });
+  const caller = commit(repo, "pass the wrong file into the resolver (#260)", { [command]: commandSource("plan/tasks.yml") });
+  const git = async (args: string[]) => repo.git(...args);
+  assert.equal(await findOffendingMerge(git, healthy, registry, [reason]), undefined);
+  assert.equal((await findOffendingMerge(git, healthy, resolver, [reason]))?.sha, resolver);
+  assert.equal((await findOffendingMerge(git, resolver, caller, [reason]))?.sha, caller);
+});
+
+test("W1-T15039 criterion 1 class: a spawn failure follows snapshot creation inside its try block", async (t) => {
+  const reason = "required-semantic-spawn_error";
+  const repo = gitRepo({ scope: t });
+  const commandSource = (path: string, parseVerdicts = "parseReviewerVerdicts") => [
+    "function materializeReviewerSnapshot(source) {",
+    `  return cloneCheckout(${path});`,
+    "}",
+    "export async function runReview() {",
+    "  let reviewerSpawnFailed = false;",
+    "  try {",
+    '    await withTempDir("review", async () => {',
+    "      const snapshot = materializeReviewerSnapshot(source);",
+    "      const reviewer = await spawnWorker(snapshot);",
+    `      ${parseVerdicts}(reviewer);`,
+    "    });",
+    "  } catch (error) {",
+    "    reviewerSpawnFailed = true;",
+    "  }",
+    "  return reviewerOutcome({ spawnError: reviewerSpawnFailed });",
+    "}",
+  ].join("\n");
+  const healthy = commit(repo, "materialize a usable reviewer checkout (#261)", {
+    [classifier]: fixtureImport("requiredSemanticRefusal", "required-semantic-review.js"),
+    [emitter]: 'export function requiredSemanticRefusal(input) { return `required-semantic-${input.outcome}`; }',
+    [review]: reviewerLibrary(["core"]),
+    [command]: commandSource("source"),
+  });
+  const registry = commit(repo, "add a registry unrelated to cloning (#262)", { [review]: reviewerLibrary(["core", "console"]) });
+  const parsed = commit(repo, "parse the already-started reviewer's verdicts differently (#264)", {
+    [command]: commandSource("source", "parseReviewerUnable"),
+  });
+  const snapshot = commit(repo, "clone a missing source path (#263)", {
+    [command]: commandSource('source + ".missing"', "parseReviewerUnable"),
+  });
+  const git = async (args: string[]) => repo.git(...args);
+  assert.equal(await findOffendingMerge(git, healthy, registry, [reason]), undefined);
+  assert.equal(await findOffendingMerge(git, healthy, parsed, [reason]), undefined);
+  assert.equal((await findOffendingMerge(git, healthy, snapshot, [reason]))?.sha, snapshot);
+});
+
 test("W1-T15039 criterion 1 class: a templated spawn refusal follows the reviewer outcome producer", async (t) => {
   const reason = "required-semantic-spawn_error";
   const repo = gitRepo({ scope: t });
