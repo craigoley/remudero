@@ -24,6 +24,7 @@ export { publicTaskHoldDescription, taskHoldReading, taskHoldRefusal, type TaskH
 import { classifyFailure } from "./classify.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { sameHost } from "./host-identity.js";
+import { childIdentity, realRunChildProbe, type RunChildIdentity, type RunChildProbe } from "./run-child-contract.js";
 import { isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { observeProofFileInside, type ProofFileObservation } from "./proof-file-read.js";
 import { BYTE_GREP_DIALECT, decodeFileStatePath, executeFileStateCheckAsync, FILE_STATE_DIALECT, parseByteGrep, parseFileStateCheck, type FileStateCheck, type TrackedGrep } from "./file-state-proof.js";
@@ -8832,20 +8833,45 @@ export function automergeHoldFromLedger(
   lines: ReadonlyArray<Record<string, unknown>>,
   prNumber: number,
 ): AutomergeHold | undefined {
+  return standingHoldFromLedger(lines, prNumber, "automerge.hold_engaged", "automerge.hold_released", true);
+}
+
+/** W1-T15461 — the steps of the PER-PR FIX HOLD, a fix scope beside the merge hold: while it stands the sweep starts no
+ *  fix round on that PR. It never blocks review, arm or merge. */
+export const FIX_HOLD_ENGAGED_STEP = "fix.hold_engaged";
+export const FIX_HOLD_RELEASED_STEP = "fix.hold_released";
+
+/** W1-T15461 — the current per-PR fix hold for `prNumber`: the same confirmed-authority rule and last-row-wins scan as
+ *  {@link automergeHoldFromLedger}, over `fix.hold_engaged`/`fix.hold_released`. PR-SCOPED ONLY: a row with no
+ *  `pr_number` holds nothing (the fleet-wide pause ref is the fleet's hold). An `agent-cli` row is audit-only. */
+export function fixHoldFromLedger(
+  lines: ReadonlyArray<Record<string, unknown>>,
+  prNumber: number,
+): AutomergeHold | undefined {
+  return standingHoldFromLedger(lines, prNumber, FIX_HOLD_ENGAGED_STEP, FIX_HOLD_RELEASED_STEP, false);
+}
+
+function standingHoldFromLedger(
+  lines: ReadonlyArray<Record<string, unknown>>,
+  prNumber: number,
+  engagedStep: string,
+  releasedStep: string,
+  fleetRowsApply: boolean,
+): AutomergeHold | undefined {
   const isConfirmedHumanAuthority = (line: Record<string, unknown>) =>
     line.authority === "interactive-cli" || line.authority === "console-confirmed";
   let held: AutomergeHold | undefined;
   for (const line of lines) {
-    const scopedToThisPr = typeof line.pr_number !== "number" || line.pr_number === prNumber;
+    const scopedToThisPr = typeof line.pr_number !== "number" ? fleetRowsApply : line.pr_number === prNumber;
     if (!scopedToThisPr) continue;
-    if (line.step === "automerge.hold_engaged" && isConfirmedHumanAuthority(line)) {
+    if (line.step === engagedStep && isConfirmedHumanAuthority(line)) {
       if (typeof line.by === "string" && typeof line.reason === "string" && line.by && line.reason) {
         const actor = readMergeHoldActor(line.hold_actor);
         held = { by: line.by, reason: line.reason, ...(actor ? { actor } : {}) };
       }
       continue;
     }
-    if (line.step === "automerge.hold_released" && isConfirmedHumanAuthority(line)) {
+    if (line.step === releasedStep && isConfirmedHumanAuthority(line)) {
       held = undefined;
     }
   }
@@ -9197,6 +9223,24 @@ export interface ReviewPromptInput {
   proofEvidencePath?: string;
 }
 
+/** W1-T15530: review step 5, the producer trace. Shared with the implement prompt's reviewer_rubric part, so the
+ *  builder reads the same bar the reviewer applies. */
+export const REVIEW_PRODUCER_TRACE_LINES: readonly string[] = [
+  `When an implementation introduces a new input, field, option, or configuration`,
+  `value, trace each new input backwards through the production caller to the`,
+  `material producer that supplies its runtime value. Test fixtures that inject the`,
+  `value while no production producer supplies it = FAILURE. A production path that`,
+  `always takes a fallback instead of the claimed behavior = FAILURE. A grep proving`,
+  `that a call site names the new function is not proof that its runtime value can`,
+  `reach that function; verify the data path, not only symbol reachability.`,
+];
+
+/** W1-T15530: the review's (c) class, the preservation bar. Shared with the implement prompt's reviewer_rubric part. */
+export const REVIEW_PRESERVATION_LINES: readonly string[] = [
+  `(c): the change breaks behaviour outside the claim: a previously passing test, a`,
+  `preservation constraint, a production path. Name that behaviour and where it breaks.`,
+];
+
 /** W1-T14161: when a counterexample's input can (a)/(c) FAIL a criterion. Rendered in step 4 and the verdict contract. */
 export const COUNTEREXAMPLE_PRODUCER_RULE =
   `A FAIL (a) or (c) that rests on a counterexample must name the production producer that can emit its input at ` +
@@ -9204,6 +9248,17 @@ export const COUNTEREXAMPLE_PRODUCER_RULE =
   `surface). A counterexample whose input only a test seam, an injected fixture or hand-forged bytes can produce, ` +
   `and that no production producer emits, is (b): emit PASS and a REVIEW_FOLLOW_UP line. A preservation invariant ` +
   `"exactly as on origin/main" is judged on the inputs production can produce.`;
+
+/** Craig's 2026-12-01 ruling (likelihood bar): a contrived edge case is a follow-up, not a FAIL. Rendered beside
+ *  {@link COUNTEREXAMPLE_PRODUCER_RULE} in step 4 and the verdict contract. */
+export const LIKELIHOOD_BAR_RULE =
+  `A FAIL (a) or (c) on a counterexample must also say why its input occurs in ordinary operation: a path ` +
+  `production takes on its normal inputs, a GitHub or OS state routine use produces, or an action the product ` +
+  `invites. An input that needs a contrived combination (an injected I/O fault such as a short write, ENOSPC or a ` +
+  `refused unlink; a hand edit of a state file the product never asks for; a rare interleaving; corrupted or ` +
+  `adversarial state; a pathological size; or two independent failures at once) is (b): emit ` +
+  `PASS and a REVIEW_FOLLOW_UP line. An absolute claim ("never", "exactly as on origin/main") is judged on those ` +
+  `ordinary inputs.`;
 
 /** Render the prompt for a FRESH-context REVIEW worker (acceptance #1/#3). The worker is read-only plus gh: it reads
  * the diff, the criteria and the implement REPORT, and verdicts each criterion against its proof. It does NOT post the
@@ -9311,13 +9366,9 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
       `   explicit instead of changing the proof or treating EPERM as a failed assertion.`,
     ]),
     `   ${COUNTEREXAMPLE_PRODUCER_RULE}`,
-    `5. When an implementation introduces a new input, field, option, or configuration`,
-    `   value, trace each new input backwards through the production caller to the`,
-    `   material producer that supplies its runtime value. Test fixtures that inject the`,
-    `   value while no production producer supplies it = FAILURE. A production path that`,
-    `   always takes a fallback instead of the claimed behavior = FAILURE. A grep proving`,
-    `   that a call site names the new function is not proof that its runtime value can`,
-    `   reach that function; verify the data path, not only symbol reachability.`,
+    `   ${LIKELIHOOD_BAR_RULE}`,
+    `5. ${REVIEW_PRODUCER_TRACE_LINES[0]}`,
+    ...REVIEW_PRODUCER_TRACE_LINES.slice(1).map((line) => `   ${line}`),
     `6. Inspect the WIDENED PATHS closely for harmful behavior that makes a claim false:`,
     `   unsafe or dead code, hidden coupling, unrelated regressions, or code that is not`,
     `   actually wired into production. Scope expansion alone must NEVER cause FAILURE.`,
@@ -9357,14 +9408,14 @@ export function reviewerVerdictContract(count: number): string {
     ``,
     `(a): on an input the claim itself names, the change does not do what the claim says,`,
     `or the proof never exercises that input. Name the input and what happens to it.`,
-    `(c): the change breaks behaviour outside the claim: a previously passing test, a`,
-    `preservation constraint, a production path. Name that behaviour and where it breaks.`,
+    ...REVIEW_PRESERVATION_LINES,
     `(b): a counterexample on an input outside the claim that exposes no regression`,
     `or preservation violation. Use at most one follow-up line per criterion:`,
     `  REVIEW_FOLLOW_UP <n>: <the input and the result>`,
     `Emit PASS if (b) is the only finding. Emit the appropriate FAIL for a separate`,
     `(a) or (c) finding on the same criterion, alongside the follow-up line.`,
     COUNTEREXAMPLE_PRODUCER_RULE,
+    LIKELIHOOD_BAR_RULE,
     ``,
     `ON A FAIL, THE TEXT AFTER THE TOKEN IS THE WHOLE POINT. It is recorded verbatim`,
     `on that criterion's row and is the ONLY thing an author or operator ever sees`,
@@ -13464,6 +13515,146 @@ export function assessPendingReviewOwner(
   return record.ownerHost === currentHost ? "active" : "unknown";
 }
 
+/** W1-T15111: the directory, beside a ledger, where a review that holds a PR head records that hold for every process
+ *  reading that ledger. One file per (process, PR URL, head, run); see {@link holdReviewHead}. */
+export const REVIEW_HEAD_HOLD_DIR = "review-heads";
+
+export function reviewHeadHoldDir(ledgerPath: string): string {
+  return join(dirname(ledgerPath), "inflight", REVIEW_HEAD_HOLD_DIR);
+}
+
+export interface ReviewHeadHoldRecord {
+  holder: RunChildIdentity;
+  pr_url: string;
+  head_sha: string;
+  run_id: string;
+}
+
+export interface ReviewHeadHoldScope { ledgerPath: string; runId: string }
+
+const reviewHeadHoldKey = (prUrl: string, headSha: string): string => `${prUrl}\u0000${headSha}`;
+const reviewHeadHoldPath = (prUrl: string, headSha: string, scope: ReviewHeadHoldScope): string => {
+  const key = createHash("sha256").update(JSON.stringify([prUrl, headSha, scope.runId])).digest("hex");
+  return join(reviewHeadHoldDir(scope.ledgerPath), `${key}.${process.pid}.json`);
+};
+
+const localReviewHeadHolds = new Map<string, number>();
+const sharedReviewHeadHolds = new Map<string, number>();
+
+/** Record the hold before pending publication, and release it when the review exits. The command and
+ * its inner review can hold the same run independently. A failure to create the file stops acquisition. */
+export interface ReviewHeadHoldIo {
+  /** Removes an ended record; absent, `rmSync(path, { force: true })`. */
+  remove?: (path: string) => void;
+}
+
+export function holdReviewHead(pr: { prUrl: string; headSha: string }, scope?: ReviewHeadHoldScope, io: ReviewHeadHoldIo = {}): () => void {
+  const key = reviewHeadHoldKey(pr.prUrl, pr.headSha);
+  const path = scope === undefined ? undefined : reviewHeadHoldPath(pr.prUrl, pr.headSha, scope);
+  if (scope !== undefined && path !== undefined) {
+    const prior = sharedReviewHeadHolds.get(path) ?? 0;
+    if (prior === 0) {
+      const holder = childIdentity(process.pid);
+      if (holder === undefined || holder.containerGeneration.initStart === "unknown") {
+        throw new Error(`review head hold could not identify the holder for run ${scope.runId}`);
+      }
+      const record: ReviewHeadHoldRecord = { holder, pr_url: pr.prUrl, head_sha: pr.headSha, run_id: scope.runId };
+      writeAtomic(path, JSON.stringify(record));
+    }
+    sharedReviewHeadHolds.set(path, prior + 1);
+  }
+  localReviewHeadHolds.set(key, (localReviewHeadHolds.get(key) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    // The record ends before it is removed. Production releases once (the settlement callback never retries), so a
+    // record whose unlink the kernel denies must already read as ended: the file is rewritten in place (no directory
+    // write needed), and a reader skips an ended or half-written record. Only when neither step lands does the release
+    // throw, with this hold and its bookkeeping left in place.
+    const sharedRemaining = path === undefined ? undefined : sharedReviewHeadHolds.get(path)! - 1;
+    if (path !== undefined && sharedRemaining === 0) endReviewHeadHoldRecord(path, io);
+    released = true;
+    const remaining = localReviewHeadHolds.get(key)! - 1;
+    if (remaining > 0) localReviewHeadHolds.set(key, remaining);
+    else localReviewHeadHolds.delete(key);
+    if (path === undefined || sharedRemaining === undefined) return;
+    if (sharedRemaining > 0) sharedReviewHeadHolds.set(path, sharedRemaining);
+    else sharedReviewHeadHolds.delete(path);
+  };
+}
+
+/** An ended record carries no data beyond the marker: a reader needs nothing else to skip it. */
+const ENDED_REVIEW_HEAD_HOLD = "{\"ended\":true}";
+
+function endReviewHeadHoldRecord(path: string, io: ReviewHeadHoldIo): void {
+  let ended = false;
+  try {
+    writeFileSync(path, ENDED_REVIEW_HEAD_HOLD);
+    ended = true;
+  } catch {
+    // The removal below still ends the hold; if it fails too, its error reaches the caller.
+  }
+  try {
+    (io.remove ?? ((target: string) => rmSync(target, { force: true })))(path);
+  } catch (error) {
+    if (!ended) throw error;
+  }
+}
+
+export function reviewHeadHeldHere(prUrl: string, headSha: string): boolean {
+  return localReviewHeadHolds.has(reviewHeadHoldKey(prUrl, headSha));
+}
+
+export interface LiveReviewHeadHoldersOpts {
+  prUrl?: string;
+  probe?: RunChildProbe;
+  readDir?: (dir: string) => string[];
+  readFile?: (path: string) => string;
+}
+
+/** A matching record is live while the same process generation and start identity are present.
+ * A released hold has no file. A dead holder leaves a file that cannot match a live process. */
+export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts: LiveReviewHeadHoldersOpts = {}): ReviewHeadHoldRecord[] {
+  const dir = reviewHeadHoldDir(ledgerPath);
+  let names: string[];
+  try {
+    names = (opts.readDir ?? ((d: string) => readdirSync(d)))(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  const probe = opts.probe ?? realRunChildProbe;
+  let localGeneration: ReturnType<RunChildProbe["generation"]> | undefined;
+  const out: ReviewHeadHoldRecord[] = [];
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    const path = join(dir, name);
+    const serialized = (opts.readFile ?? readFileIfExists)(path);
+    if (serialized === undefined) continue;
+    let record: Partial<ReviewHeadHoldRecord> | null;
+    try {
+      record = JSON.parse(serialized) as Partial<ReviewHeadHoldRecord> | null;
+    } catch {
+      // A malformed record carries no process identity.
+      continue;
+    }
+    if (!record || (record as { ended?: unknown }).ended === true || record.head_sha !== headSha || typeof record.pr_url !== "string" ||
+        (opts.prUrl !== undefined && record.pr_url.toLowerCase() !== opts.prUrl.toLowerCase())) continue;
+    const holder = record.holder;
+    if (typeof record.run_id !== "string" || record.run_id.length === 0 || !holder || !Number.isSafeInteger(holder.pid) ||
+        holder.pid < 1 || typeof holder.startTicks !== "string" || !holder.containerGeneration) continue;
+    const generation = localGeneration ??= probe.generation();
+    if (generation.containerId !== holder.containerGeneration.containerId) continue;
+    if (generation.initStart === "unknown") throw new Error("review head hold could not identify this process generation");
+    if (generation.initStart !== holder.containerGeneration.initStart) continue;
+    const current = probe.process(holder.pid);
+    if (current.state === "unknown") throw new Error(`review head hold could not identify pid ${holder.pid}: ${current.reason}`);
+    if (current.state === "gone" || current.start !== holder.startTicks) continue;
+    out.push(record as ReviewHeadHoldRecord);
+  }
+  return out;
+}
+
 /** The CURRENT PR lifecycle {@link decideReviewStatusPost}'s LIFECYCLE rule checks against — fetched
  * FRESH by {@link postReviewStatusGuarded}, never a snapshot taken before ci or the reviewer ran. */
 export interface PrLifecycleState {
@@ -14982,6 +15173,8 @@ export interface PostReviewPendingOpts {
   commentDeps?: PostReviewCommentDeps;
   lockOpts?: AcquireReviewStatusLockOpts;
   judgeReviewerCode?: DrainReviewOutboxOpts["judgeReviewerCode"];
+  /** This post announces a queued re-review before it has a worker. */
+  requeueOnly?: true;
   /** Injectable only so the durable owner record is deterministic in tests. */
   ownerIdentity?: { pid: number; startedAt: string };
   /** Only proof of death overrides a readable young claim's TTL (W1-T8088). */
@@ -15182,6 +15375,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     lockOpts: opts.lockOpts,
   });
   if (result.posted) {
+    const headHoldAnchored = opts.prUrl !== undefined &&
+      sharedReviewHeadHolds.has(reviewHeadHoldPath(opts.prUrl, opts.sha, opts));
     appendLedger(opts.ledgerPath, {
       run_id: opts.runId,
       task_id: opts.taskId,
@@ -15189,6 +15384,9 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       head_sha: opts.sha,
       owner_pid: ownerIdentity.pid,
       owner_started_at: ownerIdentity.startedAt,
+      // W1-T15111: marked only when this process holds the head and its record now sits beside this ledger. A marked
+      // claim is live exactly while a live record exists; an unmarked one keeps W1-T15005's owner-pid rule.
+      ...(headHoldAnchored ? { head_hold: true } : opts.requeueOnly ? { head_hold: false } : {}),
       ...(opts.prUrl !== undefined ? { pr_url: opts.prUrl } : {}),
       ...(opts.reviewInputDigest !== undefined ? { review_input_digest: opts.reviewInputDigest } : {}),
       ...(opts.reviewEngineRevision !== undefined ? { review_engine_revision: opts.reviewEngineRevision } : {}),

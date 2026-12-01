@@ -38,12 +38,21 @@ const withheld = (sha: string, pr: number): Row =>
 const FROZEN = { k: 0, n: 5267, shas: 1475 };
 const HEALTHY = fake("healthy-before-the-storm");
 const OFFENDING = fake("the-offending-merge");
+const CLASSIFIER = "src/lib/review-outcome-class.ts";
 
-/** git over one review-material merge between the healthy sha and the regression: it is blamed. */
+/** The merge adds both refusal outcomes that the outage fixtures record. */
 const git: health.GitText = async (args) => {
   if (args[0] === "merge-base") return "";
   if (args[0] === "rev-list") return `${OFFENDING}\n`;
-  if (args[0] === "diff") return "src/lib/review.ts\n";
+  if (args[0] === "diff") return args[1] === "-U0" ? "@@ -0,0 +1,4 @@\n" : `${CLASSIFIER}\n`;
+  if (args[0] === "show" && args[1]?.endsWith(`:${CLASSIFIER}`) && args[1] !== `${OFFENDING}^1:${CLASSIFIER}`) {
+    return [
+      "export function classifyReviewOutcome(input) {",
+      '  if (input.missing) return { reason: "head-task-metadata-unavailable" };',
+      '  return { reason: "required-semantic-incomplete-verdicts" };',
+      "}",
+    ].join("\n");
+  }
   if (args[0] === "log") return "fix(review): refuse incomplete required semantic evaluation (#102)\n";
   throw new Error(`git ${args.join(" ")} is not in this fixture`);
 };
