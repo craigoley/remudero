@@ -1173,7 +1173,6 @@
     "sweep.plan_round.dispatched",
     "sweep.plan_round.error",
     "sweep.plan_round.merged",
-    "sweep.plan_round.worker",
     "sweep.post_fix_ancestry_unavailable",
     "sweep.post_fix_held",
     "sweep.post_fix_redrive_failed",
