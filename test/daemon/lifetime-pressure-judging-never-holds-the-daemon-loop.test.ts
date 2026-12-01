@@ -20,8 +20,9 @@ after(() => { for (const dir of scratch) rmSync(dir, { recursive: true, force: t
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 const result = (id: string): RunResult => ({ taskId: id, runId: id, merged: false, verdict: "no_pr", costUsd: 0 });
 
@@ -63,12 +64,13 @@ function harness(opts: { pressured: Set<string>; ids?: readonly string[]; expedi
   const keepAlive = setInterval(() => {}, 1_000);
   void run.finally(() => clearInterval(keepAlive)).catch(() => {});
   const ticks = () => rows.filter((row) => row.step === "daemon.tick").length;
+  const stop = (): void => { state.stop = true; };
   const finish = async (): Promise<void> => {
-    state.stop = true;
+    stop();
     for (const judging of judgings) judging.done.resolve();
     await run;
   };
-  return { rows, judgings, ticks, finish, run };
+  return { rows, judgings, ticks, stop, finish, run };
 }
 
 const waitFor = async (done: () => boolean): Promise<void> => { for (let i = 0; i < 2000 && !done(); i++) await delay(2); };
@@ -255,6 +257,27 @@ test("W1-T15435 a detached lifetime-pressure judge that throws still writes its 
     const outlivedRows = outlived.rows.filter((row) => row.step === "dispatch.lifetime_pressure.failed");
     assert.deepEqual(outlivedRows.map((row) => [row.tasks, row.error]), [[["A"], "still judging at the 20 ms stop bound; left unjudged"]],
       `${end}: exactly one failed row for one judge invocation`);
+  }
+});
+
+test("W1-T15435 a detached lifetime-pressure judge that throws during STOP drain still writes its failed row", async () => {
+  const pending = deferred<void>();
+  const h = harness({ pressured: new Set(["A", "B"]), judge: () => pending.promise });
+  try {
+    await waitFor(() => h.judgings.length > 0);
+    assert.equal(h.judgings.length, 1, "positive control: one detached judge is pending");
+    h.stop();
+    await waitFor(() => h.rows.some((row) => row.step === "daemon.stop"));
+    assert.equal(h.rows.some((row) => row.step === "dispatch.lifetime_pressure.failed"), false);
+    pending.reject(new Error("judge refused during STOP drain"));
+    const summary = await h.run;
+    assert.equal(summary.stopReason, "stopped", "the daemon completes its STOP path");
+    const failed = h.rows.filter((row) => row.step === "dispatch.lifetime_pressure.failed");
+    assert.equal(failed.length, 1, "the throwing detached judge writes exactly one failed row");
+    assert.deepEqual([...(failed[0]!.tasks as string[])].sort(), ["A", "B"], "the row names every judged task");
+    assert.equal(failed[0]!.error, "judge refused during STOP drain");
+  } finally {
+    await h.finish();
   }
 });
 

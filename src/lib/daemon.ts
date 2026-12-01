@@ -6061,15 +6061,25 @@ export async function runDaemon(
         tasks, error: `still judging at the ${sweepWallClockBoundMs} ms stop bound; left unjudged`,
       });
     };
+    let abandonedInFlightReviews = 0;
     try { await closeOwnedServices(report); }
-    finally { await awaitDetachedJudging(); }
+    finally {
+      // STOP must close light-pass refills before the detached-judge wait. A review settling during that wait could
+      // otherwise admit another review after the stop has begun.
+      try {
+        if (stopReason === "stopped") {
+          abandonedInFlightReviews = await drainInFlightReviews({ boundMs: sweepWallClockBoundMs });
+        }
+      } finally {
+        await awaitDetachedJudging();
+      }
+    }
     if (stopReason === "stopped") {
       if (backgroundSweep) await backgroundSweep;
       // The pump is stopped above, so no new handoff starts; the active one finishes within the review bound.
       // A full pass leaves its inbox draft batch running past the pass, so a stop waits for it too, within the same bound.
-      const [abandonedPass, abandonedReviews] = await Promise.all([
+      const [abandonedPass] = await Promise.all([
         drainImprovementActionHandoff(improvementActionPumpRef, sweepWallClockBoundMs),
-        drainInFlightReviews({ boundMs: sweepWallClockBoundMs }),
         drainInboxDraftBatches(sweepWallClockBoundMs, () => {}),
       ]);
       const abandonedDraftBatches = inboxDraftBatchesInFlight();
@@ -6079,8 +6089,8 @@ export async function runDaemon(
         const what = abandonedPass.operation_id === null ? "saved-action queue read" : `handoff ${abandonedPass.operation_id}`;
         stopDetail = [stopDetail, `improvement ${what} still running at the ${sweepWallClockBoundMs} ms stop bound`].filter(Boolean).join("; ");
       }
-      if (abandonedReviews > 0 || abandonedPass || abandonedDraftBatches > 0) report("daemon.stop_drain.completed", {
-        abandoned_in_flight_reviews: abandonedReviews, bound_ms: sweepWallClockBoundMs,
+      if (abandonedInFlightReviews > 0 || abandonedPass || abandonedDraftBatches > 0) report("daemon.stop_drain.completed", {
+        abandoned_in_flight_reviews: abandonedInFlightReviews, bound_ms: sweepWallClockBoundMs,
         ...(abandonedPass ? { abandoned_improvement_pass: abandonedPass } : {}),
         ...(abandonedDraftBatches > 0 ? { abandoned_inbox_draft_batches: abandonedDraftBatches } : {}),
       });
