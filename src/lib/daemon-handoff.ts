@@ -80,7 +80,7 @@ export interface HandoffAttempt {
 /** What `runDaemon` holds: whether the switch is on, and how to start one handoff. */
 export interface DaemonHandoff {
   enabled(): boolean;
-  /** W1-T15401: `begin`'s memory check, read without starting anything, so a busy daemon can ask whether it could hand over. */
+  /** Enables busy-handover decisions using `begin`'s memory check without starting a standby. */
   headroom?(): { ok: boolean; detail: string };
   /** Never rejects: a refused criterion is logged as daemon.handoff_aborted and resolves undefined. */
   begin(newSha: string): Promise<HandoffAttempt | undefined>;

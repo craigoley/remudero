@@ -66,6 +66,7 @@ async function busyDaemon(input: {
   settle?: (rows: Row[], begun: string[]) => boolean;
   restartRequest?: { origin: string; codeSha: string };
   scoreLimit?: number;
+  reviewAgeMs?: number;
 }): Promise<HandoverObservations & { beforeAdvance?: HandoverObservations }> {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15401-`));
   scratch.push(root);
@@ -82,9 +83,12 @@ async function busyDaemon(input: {
   let stop = false;
   let requestAvailable = input.restartRequest !== undefined;
   const review = deferred<void>();
-  void trackInFlightReview(review.promise, { taskId: "A", prNumber: 15401 });
+  const nowMs = Date.now();
+  void trackInFlightReview(review.promise, { taskId: "A", prNumber: 15401,
+    ...(input.reviewAgeMs === undefined ? {} : { admittedAtMs: nowMs - input.reviewAgeMs }) });
   const run = runDaemon(loadPlan(path), {
     ...hostIndependentDaemonDeps(),
+    ...(input.reviewAgeMs === undefined ? {} : { now: () => new Date(nowMs) }),
     refreshMerged: () => () => false,
     checkStop: () => stop ? "cleanup" : undefined,
     checkFreshness: () => {
@@ -143,6 +147,7 @@ async function cycleTopDaemon(input: {
   reviewerStale?: boolean;
   switchOn?: boolean;
   detachedFix?: boolean;
+  activeSweep?: boolean;
 }) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15401-cycle-`));
   scratch.push(root);
@@ -151,15 +156,17 @@ async function cycleTopDaemon(input: {
   const rows: Row[] = [];
   const begun: string[] = [];
   const fix = deferred<void>();
+  const sweep = deferred<void>();
   const yielded: string[] = [];
   let sweeps = 0;
   let stop = false;
+  const measuredFixMs = input.activeSweep ? 5_000 : 900_000;
   const fixHistory = [1, 2, 3].flatMap((round) => {
     const start = Date.UTC(2026, 10, 29, 2, round);
     const round_id = String(round);
     return [
       JSON.stringify({ ts: new Date(start).toISOString(), step: "fix.dispatch", round_id }),
-      JSON.stringify({ ts: new Date(start + 900_000).toISOString(), step: "fix.done", round_id }),
+      JSON.stringify({ ts: new Date(start + measuredFixMs).toISOString(), step: "fix.done", round_id }),
     ];
   });
   if (input.detachedFix) detachSweepAction(fix.promise, { actionKind: "fix-dispatch", taskId: "W1-FIX" });
@@ -168,13 +175,14 @@ async function cycleTopDaemon(input: {
     loadedCodeSha: input.loadedCodeSha,
     refreshMerged: () => () => false,
     checkStop: () => stop ? "cleanup" : undefined,
-    checkFreshness: () => input.freshness,
+    checkFreshness: () => input.activeSweep && sweeps === 0 ? { stale: false } : input.freshness,
     sleep: async () => { await delay(1); },
     readLedgerLines: () => fixHistory,
     runOne: async () => assert.fail("the empty plan cannot dispatch"),
-    ...(input.reviewerStale ? { sweep: async () => {
+    ...(input.reviewerStale || input.activeSweep ? { sweep: async () => {
       sweeps++;
-      return { reviewerCodeStale: { oldSha: STALE.oldSha, newSha: STALE.newSha } };
+      if (input.activeSweep) await sweep.promise;
+      if (input.reviewerStale) return { reviewerCodeStale: { oldSha: STALE.oldSha, newSha: STALE.newSha } };
     } } : {}),
     handoff: {
       enabled: () => input.switchOn ?? true,
@@ -190,9 +198,10 @@ async function cycleTopDaemon(input: {
       },
     },
     log: (step, extra) => { rows.push({ step, ...extra }); },
-  }, { pollIntervalMs: 5, freshnessMinLifetimeMs: 0, sweepWallClockBoundMs: 50, freshnessMaxDrainWaitMs: 1_800_000 });
-  return { rows, begun, yielded, sweeps: () => sweeps, finishFix: () => fix.resolve(), run,
-    cleanup: async () => { stop = true; fix.resolve(); await run; } };
+  }, { pollIntervalMs: 5, freshnessMinLifetimeMs: 0, sweepWallClockBoundMs: input.activeSweep ? 9_000 : 50,
+    freshnessMaxDrainWaitMs: input.activeSweep ? 10_000 : 1_800_000 });
+  return { rows, begun, yielded, sweeps: () => sweeps, finishFix: () => fix.resolve(), finishSweep: () => sweep.resolve(), run,
+    cleanup: async () => { stop = true; fix.resolve(); sweep.resolve(); await run; } };
 }
 
 test("W1-T15401 criterion 1: a stale busy daemon hands over once a safe handover is available", async () => {
@@ -231,6 +240,20 @@ test("W1-T15401 criterion 1: a stale busy daemon hands over once a safe handover
     assert.deepEqual(cycle.yielded, [STALE.newSha], "the standby takes over after the fix settles");
   } finally {
     await cycle.cleanup();
+  }
+
+  const withSweep = await cycleTopDaemon({ freshness: STALE, loadedCodeSha: STALE.oldSha, detachedFix: true, activeSweep: true });
+  try {
+    await until(() => withSweep.begun.length > 0, "cycle-top handover starts alongside the sweep");
+    withSweep.finishFix();
+    await delay(5_100);
+    assert.equal(withSweep.rows.some((row) => row.step === "daemon.freshness_pre_exit_pass_abandoned"), false,
+      "a ready standby does not cut the cycle-top sweep short at the fix's five-second deadline");
+    assert.deepEqual(withSweep.yielded, []);
+    withSweep.finishSweep();
+    assert.equal((await withSweep.run).handedOff, true);
+  } finally {
+    await withSweep.cleanup();
   }
 });
 
@@ -273,6 +296,12 @@ test("W1-T15401 criterion 2: a stale daemon with no safe handover keeps running 
   assert.equal(firstDecision(tight.rows).action, "defer");
   assert.match(String(firstDecision(tight.rows).reason), /; no safe handover: no memory headroom for the standby: fixture: 1 byte free$/);
   assert.deepEqual(tight.begun, []);
+
+  const tooOld = await busyDaemon({ freshness: STALE, history: REVIEW_HISTORY, reviewAgeMs: 60_900 });
+  const ageDecision = firstDecision(tooOld.rows);
+  assert.equal(ageDecision.action, "defer", "a 60.9-second review exceeds the longest 60-second sample");
+  assert.match(String(ageDecision.reason), /no measured length covers the review in flight$/);
+  assert.deepEqual(tooOld.begun, []);
 
   const off = await busyDaemon({ freshness: STALE, history: REVIEW_HISTORY, switchOn: false });
   assert.equal(firstDecision(off.rows).action, "defer");
