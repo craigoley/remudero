@@ -23,6 +23,39 @@ if [ "${1:-}" = "--main-entry-source" ]; then
   shift 2
 fi
 
+unset RMD_REVIEW_START_SHA RMD_REVIEW_START_ROOT RMD_REVIEW_START_SYNC
+# Mirror the CLI's removal of the global root pair when identifying the verb, while retaining
+# the original argv for dispatch. Provenance belongs to the install tree that supplies the code.
+review_argv=()
+review_skip_root=0
+review_saw_root=0
+for arg in "$@"; do
+  if [ "$review_skip_root" = 1 ]; then
+    review_skip_root=0
+  elif [ "$review_saw_root" = 0 ] && [ "$arg" = "--repo-root" ]; then
+    review_saw_root=1
+    review_skip_root=1
+  else
+    review_argv+=("$arg")
+  fi
+done
+if [ "${review_argv[0]:-}" = "review" ]; then
+  for arg in "${review_argv[@]:2}"; do
+    if [ "$arg" = "--record-only" ]; then
+      if review_head="$(git -C "$DIR" rev-parse --verify HEAD 2>/dev/null)" &&
+         review_edits="$(git --no-optional-locks -C "$DIR" status --porcelain --untracked-files=no 2>/dev/null)" &&
+         [ -z "$review_edits" ]; then
+        export RMD_REVIEW_START_SHA="$review_head"
+        export RMD_REVIEW_START_ROOT="$DIR"
+        export RMD_REVIEW_START_SYNC="${RMD_SELF_SYNC_DONE:-}"
+      fi
+      unset review_head review_edits
+      break
+    fi
+  done
+fi
+unset review_argv review_skip_root review_saw_root arg
+
 # R-49 (docs/audits/recon-2026-09-05.md): `.nvmrc`, package.json#engines and deploy/Dockerfile all
 # pin an exact Node version, but `npm ci` only WARNS (EBADENGINE) on a mismatch and lets a stale
 # install through — the only thing that actually refuses today is a random test failure

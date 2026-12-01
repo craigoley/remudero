@@ -1492,6 +1492,17 @@ export function reviewViewArgs(owner: string, repo: string, prArg: string): stri
   return ["pr", "view", prArg, "--repo", `${owner}/${repo}`, "--json", "headRefOid,headRefName,body,url,number"];
 }
 
+/** Pinned reviews use branch lookup only to identify the PR. Read the body and both SHAs in one REST snapshot. */
+export async function resolvePinnedReviewPr(owner: string, repo: string, prArg: string,
+  fetch: (args: string[]) => unknown): Promise<string> {
+  const number = reviewPrNumber(prArg) ??
+    (await fetch(reviewViewArgs(owner, repo, prArg)) as { number?: unknown } | null)?.number;
+  if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) {
+    throw new Error(`No valid pull request number for selector ${prArg}`);
+  }
+  return String(number);
+}
+
 /** Seams for {@link receiptCommand} — defaulted to the real gateways; a test injects fakes so
  *  the command's own PR/task-id resolution + print path is exercisable with zero network. */
 export interface ReceiptCommandDeps extends ReportRepoContext {

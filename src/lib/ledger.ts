@@ -347,7 +347,7 @@ function withdrawAppendedRow(path: string, appendFd: number, offset: bigint, len
 }
 
 export function appendLedger(path: string, line: LedgerLine, opts: AppendLedgerOptions = {}): void {
-  appendLedgerWhole(path, line, opts);
+  appendLedgerRow(path, line, opts, false);
 }
 
 export interface AppendLedgerOptions {
@@ -362,10 +362,13 @@ export interface AppendLedgerOptions {
   writeSync?: (fd: number, buffer: Buffer, offset: number, length: number) => number;
 }
 
-/** W1-T15438: {@link appendLedger}, answering from the row's own write whether its bytes landed whole. A caller whose
- *  row is evidence (the review decision record) needs that answer, and a re-read cannot give it: the same append may
- *  rotate the live ledger and move the row into an archive. A failed open or write still throws. */
+/** W1-T15438: append a complete, independently delimited row in one write. Its byte count gives the caller an
+ *  answer even if this append rotates the row into an archive. A failed open or write still throws. */
 export function appendLedgerWhole(path: string, line: LedgerLine, opts: AppendLedgerOptions = {}): boolean {
+  return appendLedgerRow(path, line, opts, true);
+}
+
+function appendLedgerRow(path: string, line: LedgerLine, opts: AppendLedgerOptions, independent: boolean): boolean {
   const actor = (opts.actor ?? deriveLedgerActor)();
   if (deriveLedgerActor() === "test" || actor === "test") {
     const outside = (rel: string) => rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
@@ -390,7 +393,10 @@ export function appendLedgerWhole(path: string, line: LedgerLine, opts: AppendLe
     gardener_origin: readGardenerOrigin(),
     actor,
   };
-  const buf = Buffer.from(JSON.stringify(record) + "\n", "utf8");
+  // Include both delimiters in the checked write so even a concurrent torn append leaves this row readable.
+  // The version-checked path already verifies the boundary and must keep its withdrawal logic's row format.
+  const rowStart = independent && opts.expectedLiveVersion === undefined ? "\n" : "";
+  const buf = Buffer.from(rowStart + JSON.stringify(record) + "\n", "utf8");
   const rows = [buf];
   let behind: Buffer[];
   let whole = false;
@@ -415,14 +421,14 @@ export function appendLedgerWhole(path: string, line: LedgerLine, opts: AppendLe
       console.error(`ledger: could not stat ${path} to check the row's ts for future skew: ${String(err)}`);
     }
     if (flag) {
-      rows.push(Buffer.from(JSON.stringify(flag) + "\n", "utf8"));
+      rows.push(Buffer.from(rowStart + JSON.stringify(flag) + "\n", "utf8"));
       writeSync(fd, rows[1]!, 0, rows[1]!.length);
     }
     behind = rowsBehindRotationSeal(fd, rows);
   } finally {
     closeSync(fd);
   }
-  if (behind.length > 0) reappendBehindSeal(path, behind);
+  if (behind.length > 0 && !reappendBehindSeal(path, behind) && independent) whole = false;
   // W1-T209: check growth here via stat/sidecar; read and rewrite only above the effective ceiling.
   // W1-T13236: a backstop-only process (serve) rotates only past the backstop; below it the daemon rotates.
   const due = rotationRole === "backstop-only"
@@ -1453,16 +1459,18 @@ function rowsBehindRotationSeal(fd: number, rows: Buffer[]): Buffer[] {
   return sealAt < 0 ? [] : rows.filter((row) => all.lastIndexOf(row) > sealAt);
 }
 
-function reappendBehindSeal(path: string, rows: Buffer[]): void {
+function reappendBehindSeal(path: string, rows: Buffer[]): boolean {
   for (let behind: Buffer[] = [Buffer.concat(rows)]; behind.length > 0; ) {
     const fd = openSync(path, "a+");
     try {
-      writeSync(fd, behind[0]!, 0, behind[0]!.length);
+      const row = behind[0]!;
+      if (writeSync(fd, row, 0, row.length) !== row.length) return false;
       behind = rowsBehindRotationSeal(fd, behind);
     } finally {
       closeSync(fd);
     }
   }
+  return true;
 }
 
 /** The rotation's atomic write — the shared primitive since W1-T2899. `content` accepts a

@@ -650,6 +650,7 @@ import { holdReviewWorktree, releaseReviewWorktree } from "./lib/review-worktree
 import { ReviewerWorktreeLeasedError, withReviewerWorktreeLease } from "./lib/reviewer-worktree-lease.js";
 import { reviewerTreeCutRoot } from "./lib/reviewer-tree-reaper.js";
 import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, buildHealedReviewerTree, claimHealedDeathEscalation, evaluateReviewerHealth, gitIn, healedChildDiedBeforeJudging, healedChildLedgerMark, healedChildStartedJudging, noteHealedTreeOutcome, readReviewerHealthRows, reviewerHealedChildDiedEscalation, reviewerHealedTreeUnavailableFields, reviewerHealthRowFields, reviewerHealthStatePath, reviewerShadowStep, type ReviewerIncident } from "./lib/reviewer-health.js";
+import { reviewLaunchRevision } from "./lib/review-record.js";
 import {
   REVIEW_CALIBRATION_CASE_STEP, REVIEW_CALIBRATION_RESULT_STEP, calibrationPorts, scoreReviewersAgainstKnownAnswers, type ReviewerCalibrationPorts,
 } from "./lib/reviewer-calibration.js";
@@ -46182,9 +46183,13 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
         console.error(USAGE);
         return 2;
       }
+      const launch = reviewLaunchRevision();
       /* c8 ignore next 2 -- dispatch glue enters GitHub-backed reviewCommand; reviewCommand has injectable tests */
       await loadHeavyVerb("review");
-      return await withGhTransportFloor(() => reviewCommand(arg, operatorReviewArgs(rest.slice(1))));
+      return await withGhTransportFloor(() => reviewCommand(arg, operatorReviewArgs(rest.slice(1)), {
+        loadedCodeSha: () => launch?.sha ?? null,
+        ...(launch === undefined ? {} : { reviewerCodeFreshness: () => checkReviewerCodeFreshnessAsync(launch.root, process.env) }),
+      }));
     },
   ],
   ["merge-hold", (rest) => mergeHoldCommand(rest)],

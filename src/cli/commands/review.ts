@@ -20,7 +20,7 @@ import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/compo
 import { writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
 import { SPECIALIST_TOOLS } from "../../lib/specialist-panel.js";
 import { REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, SHADOW_NO_PUBLICATION, reviewDecisionRecord, writeReviewDecisionRecord, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
-import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, loadedReviewerCodeSha, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
+import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
 import { isCalibrationCaseOf, reviewerModelPin } from "../../lib/reviewer-calibration.js";
 import { withTempDir } from "../../lib/tmp.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
@@ -65,14 +65,15 @@ import { releaseReviewWorktree } from "../../lib/review-worktree-reclaim.js";
 import { step } from "../../lib/git-push.js";
 import { acquireDrainLock, type DrainLockHandle } from "../../lib/drain-lock.js";
 import { taskTargetsRepo } from "../../lib/drain.js";
-import { checkReviewerCodeFreshnessAsync, type ReviewerCodeFreshness } from "../../lib/self-sync.js";
+import { asyncGit, checkReviewerCodeFreshnessAsync, type ReviewerCodeFreshness } from "../../lib/self-sync.js";
+import { boundGitCall, type AsyncGitRunner } from "../../lib/git-fetch-retry.js";
 import { acquireInflightLock, sweepStaleInflightLocks } from "../../lib/inflight-lock.js";
 import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
 import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
-import { fetchPrDiff, localPrDiffAsync, PR_DIFF_READ_TIMEOUT_MS, prDiffSourceAsync, type PrDiffSource } from "../../lib/pr-diff.js";
+import { fetchPrDiff, PR_DIFF_READ_TIMEOUT_MS, prDiffSourceAsync, type PrDiffSource } from "../../lib/pr-diff.js";
 import { asOwnerRepoUnresolvable } from "../../lib/owner-repo.js";
 import { flagValue } from "../../lib/cli-args.js";
-import { resolveReviewTarget, reviewTaskIdFromBody, reviewPrNumber, reviewViewArgs } from "../../lib/report-commands.js";
+import { resolvePinnedReviewPr, resolveReviewTarget, reviewTaskIdFromBody, reviewPrNumber, reviewViewArgs } from "../../lib/report-commands.js";
 import { managedCheckoutInstallEscalation, stagedInstall, type StagedInstallFailure } from "../../lib/staged-install.js";
 import { UNTASKED_REVIEW_BUDGET_USD, isPlanOnlyFilingPr, resolveReviewTaskId, reviewStateFromRollup, reviewStatusHistoryFromRest, usesUntaskedReviewMetadata } from "../../lib/tick-read-worker.js";
 import { freshPullRowRead, resolvePullRequestTaskSubject, type PullRequestTaskSubject } from "../../lib/task-dispatch-hold.js";
@@ -1474,6 +1475,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   prUrl: string;
   /** W1-T15438 C2: a diff source pinned to the head the review input was hashed over (a record-only review). */
   diffSource?: PrDiffSource;
+  readPinnedReuseFacts?: () => Promise<ReviewReuseFacts | undefined>;
   onPhase?: (phase: string) => void;
   /** W1-T10269: judge, then stop before any arm, status or comment — the reviewer-health shadow. */
   shadow?: boolean;
@@ -2448,7 +2450,9 @@ export async function runReview(host: ReviewCommandHost, args: {
   // BEST-EFFORT, AND ITS FAILURE DIRECTION IS THE SAFE ONE: an unreadable compare leaves both
   // fields absent, the ledger line omits them, and every reader treats absence as "re-review in
   // full". The reuse path can only ever be *skipped* by a failure here, never wrongly taken.
-  const reuseFacts = retryReuseFacts ?? (args.readReviewReuseFacts ?? (() => tryFetchReviewReuseFacts(owner, repo, "main", headSha, ghJson)))();
+  const reuseFacts = retryReuseFacts ?? (args.readPinnedReuseFacts === undefined
+    ? (args.readReviewReuseFacts ?? (() => tryFetchReviewReuseFacts(owner, repo, "main", headSha, ghJson)))()
+    : await args.readPinnedReuseFacts());
   if (reuseFacts) verdict = { ...verdict, ...reuseFacts };
 
   let decisionDisposition: "computed" | "conflict" = "computed";
@@ -3195,8 +3199,7 @@ export interface ReviewCommandDeps {
   startPhasesLedgerPath?: string;
   contributorAdmission?: AdmissionObserver;
   fetchView?: (args: string[]) => unknown;
-  /** W1-T15438: the record-only path's code-sha read (called once, first), post-judge head read, record-row append and
-   *  pinned diff read; injectable so tests stay offline. */
+  /** W1-T15438: launch revision supplied before judge loading, post-judge head read, record-row append and pinned diff. */
   loadedCodeSha?: () => string | null;
   rereadHeadSha?: (prUrl: string) => string | Promise<string>;
   appendLedgerWhole?: typeof appendLedgerWhole;
@@ -3380,13 +3383,12 @@ export function planTreeIsBehindMain(host: ReviewCommandHost, source: string, re
   }
 }
 
-/** W1-T15438: removes the record at `path`, so a failed run leaves no file there. A removal that fails is named on
- *  stderr: the run exits 1 regardless. */
-function removeRecord(path: string): void {
+function removeRecord(path: string): string | undefined {
   try {
     rmSync(path, { force: true });
   } catch (error) {
-    console.error(`rmd review: the record at ${path} could not be removed (${String((error as Error)?.message ?? error)})`);
+    const reason = `the record at ${path} could not be removed (${String((error as Error)?.message ?? error)})`;
+    return reason;
   }
 }
 
@@ -3394,15 +3396,22 @@ function removeRecord(path: string): void {
  *  the review input was hashed over. `gh pr diff` reads whatever the head is when it runs, so a push and a force-push
  *  back between the head reads could give the judge another head's diff. No base sha, no unpinned fallback: refused. */
 export function pinnedPrDiffSource(input: { owner: string; repo: string; baseSha: string | undefined; headSha: string;
-  repoRoot: string; exec?: GhAsyncExecutor }): PrDiffSource {
+  repoRoot: string; exec?: GhAsyncExecutor; git?: AsyncGitRunner }): PrDiffSource {
+  const { baseSha, headSha } = input;
+  const comparison = () => {
+    if (baseSha === undefined || !/^[0-9a-f]{40}$/.test(baseSha) || !/^[0-9a-f]{40}$/.test(headSha)) {
+      throw new Error("the PR read named no full base and head SHAs for a pinned diff");
+    }
+    return `${baseSha}...${headSha}`;
+  };
   return {
     api: async () => {
-      if (input.baseSha === undefined) throw new Error("the PR read named no base sha, so no pinned diff can be read");
       return await ghTextAsync(["api", "-H", "Accept: application/vnd.github.diff",
-        `repos/${input.owner}/${input.repo}/compare/${input.baseSha}...${input.headSha}`],
+        `repos/${input.owner}/${input.repo}/compare/${comparison()}`],
       { maxBuffer: 1 << 26, timeout: PR_DIFF_READ_TIMEOUT_MS }, input.exec);
     },
-    local: () => localPrDiffAsync(input.repoRoot, input.headSha),
+    local: async () => await boundGitCall(input.git ?? asyncGit(input.repoRoot, { maxBuffer: 1 << 26 }),
+      ["diff", comparison()], PR_DIFF_READ_TIMEOUT_MS),
   };
 }
 
@@ -3460,33 +3469,38 @@ export async function writeRecordOnlyReview(args: {
     // A replayed decision was judged by an earlier run, whose code this process cannot vouch for.
     if (disposition === "replayed") throw new Error("replayed an earlier decision; this process did not judge it");
     const read = await args.freshness();
-    const loaded = (args.loadedCodeSha ?? loadedReviewerCodeSha)();
-    // The freshness read sees the checkout's live HEAD; only the code this process loaded judged the verdict.
-    reviewerCode = read.status === "fresh" && loaded === null
-      ? { status: "unreadable", reason: "the sha of the code this process loaded is unreadable" }
-      : read.status === "fresh" && read.codeSha !== loaded
-        ? { status: "stale", codeSha: loaded!, reason: `this process judged with ${loaded!.slice(0, 12)}; the checkout moved to ${read.codeSha.slice(0, 12)}` }
-      : read.status === "fresh" ? { status: "fresh", codeSha: read.codeSha }
-      : read.status === "stale" ? { status: "stale", codeSha: read.codeSha, reason: `origin/main is ${read.originMainSha}` }
-      : { status: "unreadable", reason: read.reason };
+    const loaded = args.loadedCodeSha?.();
+    if (read.status === "unreadable") reviewerCode = { status: "unreadable", reason: read.reason };
+    else if (loaded == null || !/^[0-9a-f]{40}$/.test(loaded)) {
+      reviewerCode = { status: "unreadable", reason: "the launch revision of the judging code is unavailable" };
+    } else if (read.codeSha !== loaded) {
+      reviewerCode = { status: "stale", codeSha: loaded,
+        reason: `this process judged with ${loaded.slice(0, 12)}; the checkout moved to ${read.codeSha.slice(0, 12)}` };
+    } else {
+      reviewerCode = read.status === "fresh" ? { status: "fresh", codeSha: loaded }
+        : { status: "stale", codeSha: loaded, reason: `origin/main is ${read.originMainSha}` };
+    }
   } catch (error) {
     reviewerCode = { status: "unreadable", reason: String((error as Error)?.message ?? error) };
   }
   const record = reviewDecisionRecord({ result, prUrl: args.prUrl, owner: args.owner, repo: args.repo,
     prNumber: args.prNumber, taskId: args.taskId, inputDigest: args.inputDigest, reviewerCode, now: (args.clock ?? systemClock).date() });
   const fields = { pr_url: args.prUrl, head_sha: record.head_sha, state: record.verdict.state, withheld: record.withheld,
-    reviewer_code_status: reviewerCode.status, review_decision_digest: record.review_decision_digest, record_path: args.path };
+    reviewer_code_status: reviewerCode.status, review_input_digest: record.review_input_digest,
+    review_decision_digest: record.review_decision_digest, record_path: args.path };
   try {
     (args.write ?? writeReviewDecisionRecord)(args.path, record);
   } catch (error) {
     args.exit.as("record-unwritten");
-    // W1-T15438 C5: no file at the path, so a retry's earlier record never stands in for this run's unwritten one.
-    removeRecord(args.path);
+    const cleanupError = removeRecord(args.path);
+    const writeError = String((error as Error)?.message ?? error);
+    const reason = cleanupError === undefined ? writeError : `${writeError}. ${cleanupError}; an earlier record may remain`;
+    if (cleanupError !== undefined) console.error(`rmd review: ${reason}`);
     // ENOSPC can refuse the ledger append too (one filesystem): the command still exits 1, naming both on stderr.
     try {
-      args.log(REVIEW_RECORDED_STEP, { ...fields, written: false, error: String((error as Error)?.message ?? error) });
+      args.log(REVIEW_RECORDED_STEP, { ...fields, written: false, error: reason });
     } catch (logError) {
-      console.error(`rmd review: the record was not written (${String((error as Error)?.message ?? error)}) and its ` +
+      console.error(`rmd review: the record was not written (${reason}) and its ` +
         `${REVIEW_RECORDED_STEP} row was refused too (${String((logError as Error)?.message ?? logError)})`);
     }
     return 1;
@@ -3496,9 +3510,9 @@ export async function writeRecordOnlyReview(args: {
   } catch (logError) {
     // A record without its row is evidence the posting host cannot vouch for: neither stays, and the command exits 1.
     args.exit.as("record-unwritten");
-    removeRecord(args.path);
+    const cleanupError = removeRecord(args.path);
     console.error(`rmd review: the record's ${REVIEW_RECORDED_STEP} row was refused ` +
-      `(${String((logError as Error)?.message ?? logError)}); the record at ${args.path} was removed`);
+      `(${String((logError as Error)?.message ?? logError)}). ${cleanupError ?? `Removed ${args.path}`}`);
     return 1;
   }
   if (record.withheld !== null) { args.exit.as("record-withheld"); return 2; }
@@ -3542,17 +3556,14 @@ export async function withMaterializedWorktree<T>(
 }
 
 export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest: string[] = [], deps: ReviewCommandDeps = {}, exit?: ReviewExit): Promise<number> {
-  // W1-T15438 C4: a record-only review reads the sha of the code this process loaded FIRST, before any await, and
-  // carries the value: a checkout fast-forwarded during any later read is then recorded as moved, never as the judge.
-  if (exit === undefined && flagValue(rest, REVIEW_RECORD_ONLY_FLAG) !== undefined) {
-    const loaded = (deps.loadedCodeSha ?? loadedReviewerCodeSha)();
-    deps = { ...deps, loadedCodeSha: () => loaded };
-  }
+  const recordOnlyPath = flagValue(rest, REVIEW_RECORD_ONLY_FLAG);
   if (exit === undefined) {
     let releaseReview: (() => void) | undefined;
+    const loadedAtStart = recordOnlyPath === undefined ? null : deps.loadedCodeSha?.() ?? null;
     try {
       return await reportingReviewExit(rest, (opened) => reviewCommand(host, prArg, rest,
-        { ...deps, onReviewClaim: (release) => { releaseReview = release; deps.onReviewClaim?.(release); } }, opened));
+        { ...deps, loadedCodeSha: () => loadedAtStart,
+          onReviewClaim: (release) => { releaseReview = release; deps.onReviewClaim?.(release); } }, opened));
     } finally {
       releaseReview?.();
     }
@@ -3617,17 +3628,17 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   }
   const selfTarget = defaults ?? { owner: "", repo: "" };
   const { owner, repo } = resolveReviewTarget(selfTarget, rest);
-  // W1-T265's REST transport, applied to this read — see reviewViewArgs for the 87 measured
-  // failures this closes. The REST arm returns a raw pull row and is normalised by that task's
-  // own `mapRestPr`; the `gh pr view` arm (a bare branch name, which REST cannot address) already
-  // returns the `gh --json` shape and passes through untouched. Both arms yield the SAME five
-  // fields, so nothing downstream of `body` can tell which transport served it.
-  const args = reviewViewArgs(owner, repo, prArg);
+  // Resolve a branch to a number for record-only so the body and both endpoint SHAs come from one REST read.
   // W1-T15037: the own-start reading comes before the first gh read, whose read-cadence lock can wait for many
   // minutes; main moving during that wait is the same case as the W1-T9727 admission wait, not stale code.
   const ownStartReading = deps.reviewStartFreshness ??
     (deps.judgeAtOwnStart === true ? await ownStartFreshness(reviewerCodeFreshnessDep) : undefined);
-  const raw = await (deps.fetchView ?? ghJsonAsync)(args);
+  const readView = deps.fetchView ?? ghJsonAsync;
+  if (recordOnlyPath !== undefined) prArg = await resolvePinnedReviewPr(owner, repo, prArg, readView);
+  const args = reviewViewArgs(owner, repo, prArg);
+  const raw = await readView(args);
+  const base = (raw as { base?: { sha?: unknown } } | null)?.base?.sha;
+  const baseSha = typeof base === "string" ? base : undefined;
   exit.step = "setup";
   // The sweep's open-PR snapshot can age while earlier reviews run. The numeric arm already
   // fetched the live REST row, so decline a closed PR before fetching its head or building a
@@ -3663,11 +3674,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   exit.release = holdReviewRunLive(runId);
   const reviewAttemptId = acceptedReviewAttemptId(deps.reviewAttemptId, view.number);
   // W1-T15438: a record-only review judges as the shadow does and writes the decision for another host to post.
-  const recordOnlyPath = flagValue(rest, REVIEW_RECORD_ONLY_FLAG);
   const shadow = rest.includes(REVIEWER_SHADOW_FLAG) || recordOnlyPath !== undefined;
-  // W1-T15438 C4: the code sha is captured here, before anything judges, so a checkout moved during the review is
-  // recorded as the code that judged, never as the moved HEAD a later first read would cache.
-  const loadedAtStart = recordOnlyPath !== undefined ? (deps.loadedCodeSha ?? loadedReviewerCodeSha)() : null;
   const startPhasesStep = reviewerShadowStep("review.start_phases", shadow);
   const inputDigest = reviewInputDigest(view.headRefOid, body);
   const fallbackStartPhasesLedgerPath = deps.startPhasesLedgerPath ?? ledgerPathFor({ root: join(homedir(), "Remudero") });
@@ -3736,11 +3743,13 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     // W1-T15438 C1: the record row is the posting host's evidence, so its own append answers whether it landed whole
     // (appendLedger only logs a short write). A short write is a failure the caller sees; no re-read, which an archive
     // rotation by the same append would defeat.
-    const whole = (step === REVIEW_RECORDED_STEP ? deps.appendLedgerWhole ?? appendLedgerWhole : appendLedgerWhole)(ledgerPath, {
+    const row = {
       run_id: runId, task_id: reviewKey, step: step === REVIEW_RECORDED_STEP ? step : reviewerShadowStep(step, shadow), lane: "review",
       ...(reviewAttemptId === undefined ? {} : { review_attempt_id: reviewAttemptId, review_input_digest: inputDigest }), ...extra,
-      ...reviewerHealthRowFields(step, flagValue(rest, REVIEWER_INCIDENT_FLAG)) });
-    if (step === REVIEW_RECORDED_STEP && !whole) {
+      ...reviewerHealthRowFields(step, flagValue(rest, REVIEWER_INCIDENT_FLAG), recordOnlyPath === undefined ? undefined : deps.loadedCodeSha),
+    };
+    if (step !== REVIEW_RECORDED_STEP) appendLedger(ledgerPath, row);
+    else if (!(deps.appendLedgerWhole ?? appendLedgerWhole)(ledgerPath, row)) {
       throw new Error(`the ${REVIEW_RECORDED_STEP} row was written short to ${ledgerPath}; it may be torn`);
     }
   };
@@ -4281,9 +4290,20 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
             openTaskIds,
             ...(moverRemoval === undefined ? {} : { moverRemoval }),
             ...(shadow ? { shadow: true } : {}),
-            ...(recordOnlyPath === undefined ? {} : { diffSource: pinnedPrDiffSource({ owner, repo,
-              baseSha: (raw as { base?: { sha?: unknown } }).base?.sha as string | undefined, headSha: view.headRefOid,
-              repoRoot, ...(deps.pinnedDiffExec === undefined ? {} : { exec: deps.pinnedDiffExec }) }) }),
+            ...(recordOnlyPath === undefined ? {} : {
+              diffSource: pinnedPrDiffSource({ owner, repo, baseSha, headSha: view.headRefOid,
+                repoRoot: subjectRepoDir, ...(deps.pinnedDiffExec === undefined ? {} : { exec: deps.pinnedDiffExec }) }),
+              readPinnedReuseFacts: async () => {
+                if (baseSha === undefined) return undefined;
+                try {
+                  const compare = await readView(compareRestArgs(owner, repo, baseSha, view.headRefOid));
+                  return tryFetchReviewReuseFacts(owner, repo, baseSha, view.headRefOid, () => compare);
+                } catch (error) {
+                  console.error(`rmd review: could not read reuse evidence for the pinned diff: ${String(error)}`);
+                  return undefined;
+                }
+              },
+            }),
             ...(calibrationCase ? { calibrationCase: true } : {}),
           }), join(config.root, "state", "inflight")),
         ),
@@ -4293,8 +4313,8 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     exit.step = "publish";
     if (recordOnlyPath !== undefined) {
       return await writeRecordOnlyReview({ path: recordOnlyPath, result: verdict, prUrl: view.url, owner, repo,
-        prNumber: view.number, taskId: reviewKey, inputDigest, hashedHeadSha: view.headRefOid, freshness: publicationFreshness, log, exit,
-        loadedCodeSha: () => loadedAtStart, rereadHeadSha: () => deps.rereadHeadSha !== undefined ? deps.rereadHeadSha(view.url) : host.readHeadShaRest(view.url) });
+        prNumber: view.number, taskId: reviewKey, inputDigest, hashedHeadSha: view.headRefOid, freshness: reviewerCodeFreshnessDep, log, exit,
+        loadedCodeSha: deps.loadedCodeSha, rereadHeadSha: () => deps.rereadHeadSha !== undefined ? deps.rereadHeadSha(view.url) : host.readHeadShaRest(view.url) });
     }
     if (shadow && verdict.verdictWithheld) exit.as("shadow-verdict-withheld");
     if (shadow) return verdict.verdictWithheld ? 2 : 0;
