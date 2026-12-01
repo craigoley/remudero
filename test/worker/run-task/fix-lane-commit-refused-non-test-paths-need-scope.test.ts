@@ -33,7 +33,7 @@ const unrelated = posix.join(generatedDir, "unregistered.json");
 const mount = { model: "sonnet", effort: "medium" as const, maxTurns: 20, contextBudget: 120000 };
 
 async function runRound(t: TestContext, requested: string[], edits: string[], declared = "README.md",
-  { mergedScope = false, unreachableRed = false, mainHasManifest = false, scopeConflict = false, replayConflict = false, mainUpdatesInstrument = false, workerStagesInstrument = false } = {}) {
+  { mergedScope = false, unreachableRed = false, mainHasManifest = false, scopeConflict = false, replayConflict = false, mainUpdatesInstrument = false, workerStagesInstrument = false, mainHasSource = false } = {}) {
   const repo = gitRepo({ scope: t, kind: "fix-generated-scope" });
   repo.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
   repo.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
@@ -98,6 +98,11 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
     if (mainUpdatesInstrument) {
       writeFileSync(join(repo.dir, instrument), '{"fromMain":true}\n');
       repo.git("add", "--", instrument);
+    }
+    if (mainHasSource) {
+      mkdirSync(join(repo.dir, dirname(missingSource)), { recursive: true });
+      writeFileSync(join(repo.dir, missingSource), sourceContent);
+      repo.git("add", "--", missingSource);
     }
     repo.git("commit", "-qm", "merge scope amendment for missing source");
     repo.git("push", "-q", "origin", "main");
@@ -352,6 +357,24 @@ test("W1-T10598 criterion 1: the scope merge can carry an unchanged protected pa
   assert.equal(changed.repo.git("rev-parse", "HEAD"), changed.headSha);
   assert.deepEqual(changed.pushes, []);
   assert.equal(changed.rows.some(row => row.outcome === "merged-scope-admitted"), false);
+});
+
+test("W1-T10598 criterion 1: a clean verified merge is pushed when main supplied the requested source", async t => {
+  const scope = { mergedScope: true, mainHasSource: true };
+  const { result, repo, headSha, rows, pushes } = await runRound(t, [missingSource], [], importer, scope);
+  assert.equal(result.outcome, "fixed", result.reason);
+  assert.equal(repo.git("ls-tree", headSha, "--", missingSource), "");
+  assert.equal(repo.git("rev-parse", "HEAD^1"), headSha);
+  assert.equal(repo.git("rev-parse", "HEAD^2"), repo.git("rev-parse", "origin/main"));
+  assert.equal(repo.git("show", `HEAD:${missingSource}`), sourceContent.trim());
+  assert.equal(rows.find(row => row.outcome === "merged-scope-admitted")?.supplied_by_merge, true);
+  assert.equal(rows.some(row => row.step === "implement.harness_commit"), false);
+  assert.deepEqual(pushes, [repo.git("rev-parse", "HEAD")]);
+  assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], pushes[0]);
+
+  const dirty = await runRound(t, [missingSource], [unrelated], importer, scope);
+  assert.equal(dirty.result.outcome, "stood_down");
+  assert.deepEqual(dirty.pushes, []);
 });
 
 test("W1-T10598 criterion 1: an unrelated red still reruns on the same head when the worker saves a generated repair", async t => {

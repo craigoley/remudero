@@ -2600,27 +2600,32 @@ function protectedPathsStagedFromMain(
   return new Set(paths.filter(path => !otherEdits.has(path)));
 }
 
-function savedScopePathsAreCommitEligible(
+function resolvedScopeRepair(
   worktreePath: string, paths: readonly string[], protectedPath: (path: string) => boolean,
   host: ScopeStatusHost, scopeRecovery?: ScopeMergeRecovery,
   protectedMerge?: { main: string; paths: ReadonlySet<string> },
-): boolean {
+): { kind: "commit" } | { kind: "push-merge"; head: string } | undefined {
   const status = scopeWorktreeStatus(worktreePath, host);
-  if (status.status !== 0) return false;
+  if (status.status !== 0) return undefined;
   const changed = host.workerChangedPaths(status.stdout);
   const protectedEdits = changed.filter(protectedPath);
   if (protectedEdits.length > 0) {
-    if (!protectedMerge || !protectedEdits.every(path => protectedMerge.paths.has(path))) return false;
+    if (!protectedMerge || !protectedEdits.every(path => protectedMerge.paths.has(path))) return undefined;
     const inherited = protectedPathsStagedFromMain(worktreePath, status.stdout, protectedMerge.main, protectedPath, host);
-    if (!protectedEdits.every(path => inherited.has(path))) return false;
+    if (!protectedEdits.every(path => inherited.has(path))) return undefined;
   }
   const clean = paths.filter(path => !changed.includes(path));
-  if (clean.length === 0) return true;
-  if (clean.length === paths.length || !scopeRecovery || !clean.every(path => scopeRecovery.restoredPaths.includes(path))) return false;
+  if (clean.length === 0) return { kind: "commit" };
+  if (!scopeRecovery || !clean.every(path => scopeRecovery.restoredPaths.includes(path))) return undefined;
   // Recovery has verified the saved edits. A requested path can be clean when the local merge already supplied it.
   const merged = host.hostWorktreeGitResult(worktreePath, ["diff", "--name-only", "-z", "--no-renames",
     scopeRecovery.before, scopeRecovery.after, "--", ...clean.map(path => `:(literal)${path}`)]);
-  return merged.status === 0 && clean.every(path => merged.stdout.split("\0").includes(path));
+  if (merged.status !== 0 || !clean.every(path => merged.stdout.split("\0").includes(path))) return undefined;
+  if (clean.length < paths.length) return { kind: "commit" };
+  if (changed.length > 0) return undefined;
+  const head = host.hostWorktreeGitResult(worktreePath, ["rev-parse", "--verify", "HEAD"]);
+  return head.status === 0 && head.stdout.trim() === scopeRecovery.after
+    ? { kind: "push-merge", head: scopeRecovery.after } : undefined;
 }
 
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
@@ -5470,17 +5475,19 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let fixAction = admitUnfiledOwnDiff(admitOwnVerbRows(decideFixOutcomeAction(fixOutcome, { admitTests: admitFixTests, attribution: await attributeRed(fixOutcome) })));
     // Attribution gets first say. Only a scope request that still needs action can use saved edits
     // the commit path already permits. Each other path needs an exact grant in the verified amendment.
-    const admittedSavedScope = fixAction.kind === "scope-needed" && fixHarnessOwnsGit && !fixResult.isError &&
+    const scopeRepair = fixAction.kind === "scope-needed" && fixHarnessOwnsGit && !fixResult.isError &&
       !unfiledScope && !proofRepairRound && (currentMergeConflict === undefined || conflictRepairMainSha !== undefined) &&
       baselineDiffFiles !== undefined && baselineDiffFiles.length > 0 && fixScopeRegime(opts.task.files, baselineDiffFiles) === "files" &&
       fixAction.paths.every(path => !protectedScopePath(path) && (Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path) ||
-        verifiedScopePaths.includes(path))) &&
-      savedScopePathsAreCommitEligible(opts.worktreePath, fixAction.paths, protectedScopePath, host, scopeMergeRecovery, protectedScopeMerge);
-    if (admittedSavedScope && fixAction.kind === "scope-needed") {
+        verifiedScopePaths.includes(path)))
+      ? resolvedScopeRepair(opts.worktreePath, fixAction.paths, protectedScopePath, host, scopeMergeRecovery, protectedScopeMerge)
+      : undefined;
+    if (scopeRepair && fixAction.kind === "scope-needed") {
       deps.log("fix.scope_amendment", {
         outcome: fixAction.paths.some(path => verifiedScopePaths.includes(path)) ? "merged-scope-admitted" : "regenerable-admitted",
         paths: fixAction.paths, head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId,
         attribution: fixAction.attribution?.kind, attribution_reason: fixAction.attribution?.reason,
+        ...(scopeRepair.kind === "push-merge" ? { merge_sha: scopeRepair.head, supplied_by_merge: true } : {}),
       });
       fixAction = { kind: "commit" };
       fixOutcome = { kind: "FIXED" };
@@ -5500,7 +5507,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const derivedFirst = fixHarnessOwnsGit && (fixResult.provider ?? fixArgs.mountProvider) !== undefined && fixLeftEdits()
       ? roundDerivedCommit()
       : undefined;
-    const requiresCommit = fixAction.kind === "legacy" || fixAction.kind === "commit";
+    // A clean, verified merge already supplies the fix. Keep the census and rename refusals active.
+    const requiresCommit = (fixAction.kind === "legacy" || fixAction.kind === "commit") &&
+      (scopeRepair?.kind !== "push-merge" || censusCheck?.refusal !== undefined || renameRefusal !== undefined);
     const firstOptions = outcomeCommitOptions();
     let harnessCommitCount = requiresCommit ? harnessCommit(fixReport, {
       ...firstOptions, derivedCommit: firstOptions.derivedCommit ?? derivedFirst,
@@ -5594,7 +5603,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // `gitPushRunBranch`'s post-condition re-reads HEAD immediately before pushing and raises
     // if it no longer matches this snapshot, instead of silently pushing zero refs. A plan filing
     // refuses an unreadable result head below, because its commits and criteria must be verified.
-    let expectedHeadShaForPush = harnessCommittedSha;
+    let expectedHeadShaForPush = harnessCommittedSha ?? (scopeRepair?.kind === "push-merge" ? scopeRepair.head : undefined);
     try {
       expectedHeadShaForPush ??= hostWorktreeGit(opts.worktreePath, ["rev-parse", "HEAD"]).trim();
     } catch {
@@ -5753,7 +5762,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...(fixWorkerEndedBySignal(fixResult)
         ? { worker_exit: "signal", worker_exit_signal: fixResult.exit.signal } : {}),
       ...fixRoundLandingFields(landing, fixResult.subtype, fixOutcome?.kind ?? "unstated"),
-      ...(admittedSavedScope ? { worker_fix_outcome: "NEEDS_SCOPE" } : {}),
+      ...(scopeRepair ? { worker_fix_outcome: "NEEDS_SCOPE" } : {}),
       cost_usd: additionalFixCostUsd > 0 ? (fixResult.costUsd ?? 0) + additionalFixCostUsd : fixResult.costUsd,
       billing_mode: billingMode(fixResult.childEnvKeys),
       account_label: fixResult.accountLabel,
