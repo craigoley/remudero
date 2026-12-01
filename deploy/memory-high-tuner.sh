@@ -276,20 +276,26 @@ mht_peer_order() {
 
 mht_json_escape() { printf '%s' "$1" | tr -d '"\\' | tr '\n\t' '  '; }
 
-# Resolve the primary's configured container name before looking up its live state.
-mht_cpu_primary_name() {
-  local registry="${RMD_INSTANCE_REGISTRY-${RMD_RESOURCE_POLICY_REGISTRY:-}}" name=""
-  if [ -n "${registry}" ] && [ -r "${registry}" ]; then
-    name="$(awk '
-      function flush() { if (primary && !retired && name != "") { print name; exit } }
-      /^[^ ]/ || /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { flush(); primary = retired = 0; name = "" }
-      /^    primary:[[:space:]]*true([[:space:]]|$)/ { primary = 1 }
-      /^    retired:[[:space:]]*true([[:space:]]|$)/ { retired = 1 }
-      /^    container_name:/ { name = $2; gsub(/"/, "", name) }
-      END { flush() }
-    ' "${registry}" | head -n 1)"
-  fi
-  printf '%s' "${name:-${RMD_DAEMON_CONTAINER:-remudero-daemon}}"
+# Read container identities even when a registry's state mount has moved. Live Docker
+# inspection supplies the mount paths separately.
+mht_cpu_registry_rows() {
+  local registry="${RMD_INSTANCE_REGISTRY-${RMD_RESOURCE_POLICY_REGISTRY:-}}"
+  [ -n "${registry}" ] && [ -r "${registry}" ] || return 0
+  awk '
+    function flush() {
+      if (!retired && name ~ /^[A-Za-z0-9_.-]+$/) print (primary ? "primary" : "daemon"), name
+    }
+    /^[^ ]/ || /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { flush(); primary = retired = 0; name = "" }
+    /^    primary:[[:space:]]*true([[:space:]]|$)/ { primary = 1 }
+    /^    retired:[[:space:]]*true([[:space:]]|$)/ { retired = 1 }
+    /^    container_name:/ { name = $2; gsub(/"/, "", name) }
+    END { flush() }
+  ' "${registry}"
+}
+
+mht_cpu_is_daemon() {
+  case "$1" in remudero-*daemon) return 0 ;; esac
+  [[ "$2" = *$'\n'"$1"$'\n'* ]]
 }
 
 # Legacy watchdogs don't receive one another's launch environment. Identify the unique
@@ -526,17 +532,24 @@ PY
 # one then ages out (previous_updated_at_s is the write interval the reader judges staleness by).
 # applied_weights lists the daemon targets confirmed live by this tick.
 mht_record_cpu_weights() {
-  local container="$1" id="$2" state="$3" cg="$4" primary primary_name ledger=""
+  local container="$1" id="$2" state="$3" cg="$4" primary role registered ledger=""
+  local primary_name="${RMD_DAEMON_CONTAINER:-remudero-daemon}" daemon_names=$'\n'
   local serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}"
   local host_state="${XDG_STATE_HOME:-${HOME}/.local/state}/remudero" ownership
-  case "${container}" in "${serve}") return 0 ;; remudero-*daemon) : ;; *) return 0 ;; esac
+  [ "${container}" != "${serve}" ] || return 0
+  while read -r role registered; do
+    [ -n "${registered}" ] || continue
+    daemon_names="${daemon_names}${registered}"$'\n'
+    [ "${role}" != primary ] || primary_name="${registered}"
+  done <<< "$(mht_cpu_registry_rows)"
+  daemon_names="${daemon_names}${primary_name}"$'\n'
+  mht_cpu_is_daemon "${container}" "${daemon_names}" || return 0
   mht_fleet_list || return 1
   [ -r "${cg}/cpu.weight" ] || return 1
   if ! command -v python3 >/dev/null || ! command -v flock >/dev/null; then
-    mht_cpu_snapshot "${container}" "${id}" "${state}" "" ""
+    mht_cpu_snapshot "${container}" "${id}" "${state}" "" "" "${daemon_names}"
     return
   fi
-  primary_name="$(mht_cpu_primary_name)"
   if primary="$(mht_cpu_bind_state "${primary_name}")"; then
     ledger="${primary}/ledger.ndjson"
   elif [ -z "${RMD_INSTANCE_REGISTRY:-}${RMD_RESOURCE_POLICY_REGISTRY:-}${RMD_DAEMON_CONTAINER:-}" ] &&
@@ -546,7 +559,7 @@ mht_record_cpu_weights() {
   fi
   ownership="${host_state}/cpu-weight-ownership.json"
   if [ -z "${ledger}" ] && [ ! -e "${ownership}" ]; then
-    mht_cpu_snapshot "${container}" "${id}" "${state}" "" ""
+    mht_cpu_snapshot "${container}" "${id}" "${state}" "" "" "${daemon_names}"
     return
   fi
   # Lock and ownership are tied to the host account. A primary recycle can move the ledger
@@ -554,17 +567,17 @@ mht_record_cpu_weights() {
   (umask 077; mkdir -p "${host_state}") || return 1
   (
     flock -x 9 || exit 1
-    mht_cpu_snapshot "${container}" "${id}" "${state}" "${ledger}" "${ownership}"
+    mht_cpu_snapshot "${container}" "${id}" "${state}" "${ledger}" "${ownership}" "${daemon_names}"
   ) 9>>"${host_state}/cpu-weights.lock"
 }
 
 mht_cpu_snapshot() {
-  local container="$1" id="$2" state="$3" ledger="$4" ownership="$5" file="${3}/cpu-weights.json"
+  local container="$1" id="$2" state="$3" ledger="$4" ownership="$5" daemon_names="$6" file="${3}/cpu-weights.json"
   local name oid extra ocg w stamp instance seen=0 observed=1 now prev tmp i j k targets weights="" applied=""
   local serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}"
   local names=() paths=() live=() stamps=() daemons=() fleet=() target=()
   while read -r name oid extra; do
-    case "${name}" in remudero-*daemon|"${serve}") : ;; *) continue ;; esac
+    [ "${name}" = "${serve}" ] || mht_cpu_is_daemon "${name}" "${daemon_names}" || continue
     if [ "${#oid}" -ne 64 ] || [[ "${oid}" = *[!0-9a-f]* || "${name}" = *[!a-zA-Z0-9_.-]* ]] || [ -n "${extra}" ]; then return 1; fi
     if [ "${name}" = "${container}" ]; then
       [ "${oid}" = "${id}" ] && [ "${seen}" -eq 0 ] || return 1

@@ -30,7 +30,11 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   const roots = { [CORE]: join(dir, "rmd-state2"), [CONSOLE]: join(dir, "remudero-console-state") };
   let ledger = join(roots[CORE], "state", "ledger.ndjson");
   let coreContainer = CORE;
-  const dockerName = (name: string) => name === CORE ? coreContainer : name;
+  let consoleContainer = CONSOLE;
+  const dockerName = (name: string) => {
+    if (name === CORE) return coreContainer;
+    return name === CONSOLE ? consoleContainer : name;
+  };
   mkdirSync(bin);
   for (const root of Object.values(roots)) mkdirSync(join(root, "state"), { recursive: true });
   const fleet = [
@@ -113,7 +117,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   function writeRegistry(core: string, console: string) {
     writeFileSync(registry, [
       "instances:", "  core:", "    primary: true", `    container_name: ${coreContainer}`, `    state_dir: ${core}`,
-      "  console:", `    container_name: ${CONSOLE}`, `    state_dir: ${console}`, "",
+      "  console:", `    container_name: ${consoleContainer}`, `    state_dir: ${console}`, "",
     ].join("\n"));
   }
   writeRegistry(roots[CORE], roots[CONSOLE]);
@@ -124,6 +128,11 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   }
   function renamePrimary(name: string) {
     coreContainer = name;
+    writeRegistry(roots[CORE], roots[CONSOLE]);
+    updateDocker();
+  }
+  function renameConsole(name: string) {
+    consoleContainer = name;
     writeRegistry(roots[CORE], roots[CONSOLE]);
     updateDocker();
   }
@@ -204,7 +213,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   }
   return {
     allocation, get ledger() { return ledger; }, refuseIncrease, recycleConsole, recyclePrimaryIntoNewMount,
-    renamePrimary, setOperatorWeight, staleRegistry, tick, weights, writeRawWeight,
+    renameConsole, renamePrimary, setOperatorWeight, staleRegistry, tick, weights, writeRawWeight,
   };
 }
 
@@ -350,6 +359,15 @@ test("a custom primary container name works for registered and legacy watchdogs"
   }
 });
 
+test("a registered console participates even when its container name lacks the daemon suffix", async (t) => {
+  const h = host(t);
+  const alias = "remudero-console-worker";
+  h.renameConsole(alias);
+  await h.allocation("enforce");
+  assert.deepEqual(h.tick(CONSOLE).weights, { [CORE]: 101, [alias]: 17, [SERVE]: 303 });
+  assert.deepEqual(h.weights(), PROPORTIONAL);
+});
+
 test("a primary state-root move still restores a surviving peer's tuner-owned weight", async (t) => {
   const h = host(t);
   await h.allocation("enforce");
@@ -406,18 +424,20 @@ test("a failed CPU weight readback restores the weight already given back and le
   assert.deepEqual(h.tick().weights, PROPORTIONAL);
 });
 
-test("the resident observer distinguishes its own writes, other writers, and lost events", (t) => {
+test("the resident observer distinguishes writers and recovers only complete event state", (t) => {
   const { dir } = ownedFixtureDir(t, "cpu-weight-observer-events");
   const source = join(REPO_ROOT, "deploy", "cpu-weight-observer.py");
   const file = join(dir, "cpu.weight");
   writeFileSync(file, "101\n");
   execFileSync("python3", ["-I", "-B", "-c", [
     "import importlib.util, os, sys",
+    "from pathlib import Path",
     'spec = importlib.util.spec_from_file_location("observer", sys.argv[1])',
     "module = importlib.util.module_from_spec(spec)",
     "spec.loader.exec_module(module)",
     "observer = module.Observer.__new__(module.Observer)",
     "observer.pid = os.getpid()",
+    "observer.state_path = None",
     "observer.fd, put = os.pipe()",
     "os.set_blocking(observer.fd, False)",
     "key = module.inode(os.stat(sys.argv[2]))",
@@ -433,6 +453,19 @@ test("the resident observer distinguishes its own writes, other writers, and los
     "external = observer.revisions[key]",
     "event(0, module.FAN_Q_OVERFLOW)",
     "assert observer.revisions[key] != external",
+    'path = Path("/sys/fs/cgroup/docker") / ("a" * 64) / "cpu.weight"',
+    "observer.watches = {path: key}",
+    'observer.state_path = Path(sys.argv[2]).with_name("watches.json")',
+    "observer.persist()",
+    "restarted = module.Observer.__new__(module.Observer)",
+    "restarted.state_path = observer.state_path",
+    "restarted.watches, restarted.revisions = {}, {}",
+    "restarted.restore()",
+    "assert restarted.watches == observer.watches",
+    "assert restarted.revisions == observer.revisions",
+    "observer.persist(complete=False)",
+    "restarted.restore()",
+    "assert restarted.revisions[key] != observer.revisions[key]",
     "os.close(put)",
     "os.close(observer.fd)",
   ].join("\n"), source, file], { encoding: "utf8" });

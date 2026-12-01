@@ -5,11 +5,12 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import socket
 import struct
 import subprocess
 import sys
-import time
+import tempfile
 import uuid
 
 
@@ -17,7 +18,7 @@ CGROUP_WEIGHT = re.compile(
     r"/sys/fs/cgroup/(?:system[.]slice/docker-[a-f0-9]{64}[.]scope|docker/[a-f0-9]{64})/cpu[.]weight"
 )
 EVENT = struct.Struct("=IBBHQii")
-CREDENTIALS = struct.Struct("=iii")
+CREDENTIALS = struct.Struct("=iII")
 FAN_MODIFY = 0x00000002
 FAN_Q_OVERFLOW = 0x00004000
 FANOTIFY_METADATA_VERSION = 3
@@ -33,28 +34,80 @@ def inode(stat):
     return stat.st_dev, stat.st_ino
 
 
+def notify(message, fd=None):
+    systemd = ctypes.CDLL("libsystemd.so.0")
+    if fd is None:
+        result = systemd.sd_notify(0, message)
+    else:
+        result = systemd.sd_pid_notify_with_fds(0, 0, message, (ctypes.c_int * 1)(fd), 1)
+    if result <= 0 or systemd.sd_notify_barrier(0, ctypes.c_uint64(1000000)) <= 0:
+        raise OSError("systemd did not acknowledge CPU observer readiness or descriptor storage")
+
+
 class Observer:
-    def __init__(self):
+    def __init__(self, state_path):
+        self.state_path = state_path
         self.libc = ctypes.CDLL(None, use_errno=True)
         self.libc.fanotify_mark.argtypes = [
             ctypes.c_int, ctypes.c_uint, ctypes.c_uint64, ctypes.c_int, ctypes.c_char_p,
         ]
-        self.fd = self.libc.fanotify_init(3, os.O_RDONLY | os.O_CLOEXEC)  # FAN_CLOEXEC | FAN_NONBLOCK
-        if self.fd < 0:
-            raise OSError(ctypes.get_errno(), "fanotify_init")
         self.watches = {}
         self.revisions = {}
         self.pid = os.getpid()
+        inherited = (os.environ.get("LISTEN_PID") == str(self.pid)
+                     and os.environ.get("LISTEN_FDS") == "1"
+                     and os.environ.get("LISTEN_FDNAMES") == "cpu-weights")
+        if inherited:
+            self.fd = 3
+            os.set_inheritable(self.fd, False)
+            self.restore()
+        else:
+            self.fd = self.libc.fanotify_init(3, os.O_RDONLY | os.O_CLOEXEC)  # FAN_CLOEXEC | FAN_NONBLOCK
+            if self.fd < 0:
+                raise OSError(ctypes.get_errno(), "fanotify_init")
+            # The manager holds the live queue even while this process is stopped.
+            notify(b"FDSTORE=1\nFDNAME=cpu-weights", self.fd)
+        self.persist()
+
+    def restore(self):
+        try:
+            saved = json.loads(self.state_path.read_text())
+        except FileNotFoundError:
+            return
+        for path, device, number, revision in saved["watches"]:
+            key = (device, number)
+            self.watches[checked_path(path)] = key
+            self.revisions[key] = revision if saved["complete"] else uuid.uuid4().hex
+
+    def persist(self, complete=True):
+        if self.state_path is None:
+            return
+        data = {
+            "complete": complete,
+            "watches": [[str(path), *key, self.revisions[key]] for path, key in self.watches.items()],
+        }
+        with tempfile.NamedTemporaryFile(mode="w", dir=self.state_path.parent, delete=False) as tmp:
+            try:
+                json.dump(data, tmp)
+                tmp.flush()
+                os.replace(tmp.name, self.state_path)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
 
     def invalidate(self):
         for key in self.revisions:
             self.revisions[key] = uuid.uuid4().hex
 
     def drain(self):
+        if not select.select([self.fd], [], [], 0)[0]:
+            return
+        # A crash after consuming an event must never make older attribution look current.
+        self.persist(complete=False)
         while True:
             try:
                 events = os.read(self.fd, 65536)
             except BlockingIOError:
+                self.persist()
                 return
             offset = 0
             while offset < len(events):
@@ -87,6 +140,7 @@ class Observer:
                 raise OSError(ctypes.get_errno(), "fanotify_mark")
             self.watches[path] = key
             self.revisions[key] = uuid.uuid4().hex
+            self.persist()
         self.drain()
         return self.revisions[key]
 
@@ -107,13 +161,15 @@ def endpoint(uid):
 
 
 def serve(uid):
-    observer = Observer()
-    path = endpoint(uid)
+    path = Path(endpoint(uid))
+    observer = Observer(path.with_name("watches.json"))
+    path.unlink(missing_ok=True)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
-        server.bind(path)
+        server.bind(str(path))
         os.chmod(path, 0o600)
         os.chown(path, uid, -1)
         server.listen()
+        notify(b"READY=1")
         while True:
             connection, _ = server.accept()
             with connection:
@@ -153,14 +209,40 @@ def request(path, message):
 
 def start(uid):
     unit = f"remudero-cpu-weight-observer-{uid}"
-    subprocess.run(
-        ["sudo", "-n", "systemd-run", "--quiet", "--collect", f"--unit={unit}",
-         "--service-type=exec", f"--property=RuntimeDirectory={unit}",
-         "--property=NoNewPrivileges=yes", "--property=RestrictAddressFamilies=AF_UNIX",
-         "--property=CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE",
-         sys.executable, "-I", str(Path(__file__).resolve()), "serve", str(uid)],
-        check=True, timeout=5,
+    result = subprocess.run(
+        ["systemctl", "show", "-p", "LoadState", "--value", f"{unit}.service"],
+        capture_output=True, text=True, check=True, timeout=5,
     )
+    if result.stdout.strip() == "loaded":
+        command = ["systemctl", "start", f"{unit}.service"]
+    else:
+        command = [
+            "systemd-run", "--quiet", f"--unit={unit}", "--service-type=notify",
+            f"--property=RuntimeDirectory={unit}", "--property=RuntimeDirectoryPreserve=yes",
+            "--property=FileDescriptorStoreMax=1", "--property=FileDescriptorStorePreserve=yes",
+            "--property=NotifyAccess=main", "--property=NoNewPrivileges=yes",
+            "--property=RestrictAddressFamilies=AF_UNIX",
+            "--property=CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE",
+            sys.executable, "-I", str(Path(__file__).resolve()), "serve", str(uid),
+        ]
+    subprocess.run(["sudo", "-n", *command], check=True, timeout=5)
+
+
+def retain_descriptor_store(uid):
+    observer_unit = f"remudero-cpu-weight-observer-{uid}.service"
+    reference_unit = f"remudero-cpu-weight-observer-{uid}-store.service"
+    result = subprocess.run(
+        ["systemctl", "is-active", "--quiet", reference_unit], check=False, timeout=5,
+    )
+    if result.returncode != 0:
+        # Keep a dependency reference even when the observer is explicitly stopped.
+        # A transient service with no references would be unloaded along with its queue.
+        subprocess.run(
+            ["sudo", "-n", "systemd-run", "--quiet", "--collect", f"--unit={reference_unit}",
+             "--remain-after-exit", "--service-type=oneshot", f"--property=Wants={observer_unit}",
+             "/usr/bin/true"],
+            check=True, timeout=5,
+        )
 
 
 def client(op, path, *arguments):
@@ -169,17 +251,15 @@ def client(op, path, *arguments):
     address = endpoint(uid)
     message = [op, path, *arguments]
     try:
-        return request(address, message)
+        result = request(address, message)
     except (FileNotFoundError, ConnectionRefusedError):
         if op != "observe":
             raise
-    start(uid)
-    for _ in range(20):
-        try:
-            return request(address, message)
-        except (FileNotFoundError, ConnectionRefusedError):
-            time.sleep(0.05)
-    raise OSError("CPU-weight observer socket did not become ready")
+        start(uid)
+        result = request(address, message)
+    if op == "observe" and isinstance(result, str):
+        retain_descriptor_store(uid)
+    return result
 
 
 def main(args):
