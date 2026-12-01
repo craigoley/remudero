@@ -1,5 +1,6 @@
 """Keep CPU-weight write attribution across host watchdog invocations."""
 
+from contextlib import contextmanager
 import ctypes
 import json
 import os
@@ -11,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 
@@ -19,9 +21,15 @@ CGROUP_WEIGHT = re.compile(
 )
 EVENT = struct.Struct("=IBBHQii")
 CREDENTIALS = struct.Struct("=iII")
+FAN_CLOEXEC = 0x00000001
+FAN_NONBLOCK = 0x00000002
+FAN_CLASS_CONTENT = 0x00000004
+FAN_UNLIMITED_QUEUE = 0x00000010
 FAN_MODIFY = 0x00000002
+FAN_OPEN_PERM = 0x00010000
 FAN_Q_OVERFLOW = 0x00004000
 FANOTIFY_METADATA_VERSION = 3
+REQUEST_TIMEOUT = 1
 
 
 def checked_path(path):
@@ -62,7 +70,7 @@ class Observer:
             os.set_inheritable(self.fd, False)
             self.restore()
         else:
-            self.fd = self.libc.fanotify_init(3, os.O_RDONLY | os.O_CLOEXEC)  # FAN_CLOEXEC | FAN_NONBLOCK
+            self.fd = self.libc.fanotify_init(FAN_CLOEXEC | FAN_NONBLOCK, os.O_RDONLY | os.O_CLOEXEC)
             if self.fd < 0:
                 raise OSError(ctypes.get_errno(), "fanotify_init")
             # The manager holds the live queue even while this process is stopped.
@@ -144,16 +152,65 @@ class Observer:
         self.drain()
         return self.revisions[key]
 
+    @contextmanager
+    def guard_opens(self, path):
+        # Keep permission requests queued only for this file and this transaction.
+        # Closing the separate group allows the queued opens, including on failure.
+        flags = FAN_CLOEXEC | FAN_NONBLOCK | FAN_CLASS_CONTENT | FAN_UNLIMITED_QUEUE
+        guard = self.libc.fanotify_init(flags, os.O_RDONLY | os.O_CLOEXEC)
+        if guard < 0:
+            raise OSError(ctypes.get_errno(), "fanotify_init for CPU-weight writes")
+        try:
+            if self.libc.fanotify_mark(guard, 1, FAN_OPEN_PERM, -100, os.fsencode(path)) < 0:
+                raise OSError(ctypes.get_errno(), "fanotify_mark for CPU-weight writes")
+            yield
+        finally:
+            os.close(guard)
+
+    def external_writer_open(self, key, deadline):
+        # A file already open for writing predates the permission gate. Compare inode
+        # identities so a descriptor opened through a bind mount also counts.
+        with os.scandir("/proc") as processes:
+            for process in processes:
+                if not process.name.isdecimal() or int(process.name) == self.pid:
+                    continue
+                try:
+                    with os.scandir(f"{process.path}/fd") as descriptors:
+                        for descriptor in descriptors:
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError("CPU-weight writer census timed out")
+                            try:
+                                if inode(descriptor.stat()) != key:
+                                    continue
+                                with open(f"{process.path}/fdinfo/{descriptor.name}", encoding="ascii") as info:
+                                    flags = next((line.split()[1] for line in info if line.startswith("flags:")), None)
+                                if flags is None:
+                                    raise OSError("open CPU-weight descriptor has no readable access mode")
+                                if (int(flags, 8) & os.O_ACCMODE) != os.O_RDONLY:
+                                    return True
+                            except (FileNotFoundError, ProcessLookupError):
+                                continue
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+        return False
+
     def write(self, path, revision, expected, target):
         if not all(type(value) is int and 1 <= value <= 10000 for value in (expected, target)):
             raise ValueError("invalid CPU weight")
-        if self.observe(path) != revision or int(path.read_text()) != expected:
-            raise ValueError("CPU weight changed before write")
-        with path.open("w", encoding="ascii") as output:
-            # The observer is the sole tuner writer, so its PID is known to fanotify.
-            output.write(f"{target}\n")
-        if self.observe(path) != revision or int(path.read_text()) != target:
-            raise ValueError("CPU weight changed during write")
+        deadline = time.monotonic() + REQUEST_TIMEOUT
+        # Open our own handle first. Read, validate and write through that same handle
+        # while new external opens are queued. A pre-existing writer makes us defer.
+        with path.open("r+b", buffering=0) as weight, self.guard_opens(path):
+            key = inode(os.fstat(weight.fileno()))
+            if inode(path.stat()) != key or self.external_writer_open(key, deadline):
+                raise ValueError("CPU weight has another writer or was replaced")
+            if self.observe(path) != revision or int(weight.read()) != expected:
+                raise ValueError("CPU weight changed before write")
+            weight.seek(0)
+            weight.write(f"{target}\n".encode("ascii"))
+            weight.seek(0)
+            if self.observe(path) != revision or int(weight.read()) != target:
+                raise ValueError("CPU weight changed during write")
 
 
 def endpoint(uid):
@@ -173,7 +230,7 @@ def serve(uid):
         while True:
             connection, _ = server.accept()
             with connection:
-                connection.settimeout(1)
+                connection.settimeout(REQUEST_TIMEOUT)
                 _, peer_uid, _ = CREDENTIALS.unpack(
                     connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, CREDENTIALS.size)
                 )
@@ -200,7 +257,7 @@ def serve(uid):
 
 def request(path, message):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(1)
+        connection.settimeout(REQUEST_TIMEOUT)
         connection.connect(path)
         connection.sendall(json.dumps(message).encode() + b"\n")
         with connection.makefile("rb") as response:
@@ -222,7 +279,7 @@ def start(uid):
             "--property=FileDescriptorStoreMax=1", "--property=FileDescriptorStorePreserve=yes",
             "--property=NotifyAccess=main", "--property=NoNewPrivileges=yes",
             "--property=RestrictAddressFamilies=AF_UNIX",
-            "--property=CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE",
+            "--property=CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_CHOWN CAP_DAC_OVERRIDE",
             sys.executable, "-I", str(Path(__file__).resolve()), "serve", str(uid),
         ]
     subprocess.run(["sudo", "-n", *command], check=True, timeout=5)

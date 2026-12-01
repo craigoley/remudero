@@ -285,6 +285,7 @@ mht_cpu_registry_rows() {
     function flush() {
       if (!retired && name ~ /^[A-Za-z0-9_.-]+$/) print (primary ? "primary" : "daemon"), name
     }
+    { sub(/[[:space:]]+#.*/, "") }
     /^[^ ]/ || /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { flush(); primary = retired = 0; name = "" }
     /^    primary:[[:space:]]*true([[:space:]]|$)/ { primary = 1 }
     /^    retired:[[:space:]]*true([[:space:]]|$)/ { retired = 1 }

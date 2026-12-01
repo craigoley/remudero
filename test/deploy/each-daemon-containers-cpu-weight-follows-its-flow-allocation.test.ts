@@ -121,6 +121,9 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     ].join("\n"));
   }
   writeRegistry(roots[CORE], roots[CONSOLE]);
+  function commentOnConsoleHeading() {
+    writeFileSync(registry, readFileSync(registry, "utf8").replace("  console:", "  console: # operator note"));
+  }
   function staleRegistry() {
     const oldRoots = [join(dir, "old-core"), join(dir, "old-console")] as const;
     for (const root of oldRoots) mkdirSync(join(root, "state"), { recursive: true });
@@ -212,7 +215,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     };
   }
   return {
-    allocation, get ledger() { return ledger; }, refuseIncrease, recycleConsole, recyclePrimaryIntoNewMount,
+    allocation, commentOnConsoleHeading, get ledger() { return ledger; }, refuseIncrease, recycleConsole, recyclePrimaryIntoNewMount,
     renameConsole, renamePrimary, setOperatorWeight, staleRegistry, tick, weights, writeRawWeight,
   };
 }
@@ -368,6 +371,14 @@ test("a registered console participates even when its container name lacks the d
   assert.deepEqual(h.weights(), PROPORTIONAL);
 });
 
+test("inline registry comments cannot turn a console shadow allocation into the primary decision", async (t) => {
+  const h = host(t);
+  h.commentOnConsoleHeading();
+  await h.allocation("enforce");
+  await h.allocation("shadow", 1, 0, 0, CONSOLE);
+  assert.deepEqual(h.tick(CONSOLE).weights, PROPORTIONAL);
+});
+
 test("a primary state-root move still restores a surviving peer's tuner-owned weight", async (t) => {
   const h = host(t);
   await h.allocation("enforce");
@@ -431,6 +442,7 @@ test("the resident observer distinguishes writers and recovers only complete eve
   writeFileSync(file, "101\n");
   execFileSync("python3", ["-I", "-B", "-c", [
     "import importlib.util, os, sys",
+    "from contextlib import contextmanager",
     "from pathlib import Path",
     'spec = importlib.util.spec_from_file_location("observer", sys.argv[1])',
     "module = importlib.util.module_from_spec(spec)",
@@ -468,5 +480,31 @@ test("the resident observer distinguishes writers and recovers only complete eve
     "assert restarted.revisions[key] != observer.revisions[key]",
     "os.close(put)",
     "os.close(observer.fd)",
+    "guard_active = False",
+    "@contextmanager",
+    "def guard(path):",
+    "    global guard_active",
+    "    guard_active = True",
+    "    try:",
+    "        yield",
+    "    finally:",
+    "        guard_active = False",
+    "def revision(path):",
+    "    assert guard_active",
+    "    return 'expected'",
+    "observer.guard_opens = guard",
+    "observer.observe = revision",
+    "observer.external_writer_open = lambda key, deadline: True",
+    "weight = Path(sys.argv[2])",
+    "try:",
+    "    observer.write(weight, 'expected', 101, 200)",
+    "except ValueError as error:",
+    "    assert 'another writer' in str(error)",
+    "else:",
+    "    raise AssertionError('wrote while another writer had an open descriptor')",
+    "assert weight.read_text().strip() == '101' and not guard_active",
+    "observer.external_writer_open = lambda key, deadline: False",
+    "observer.write(weight, 'expected', 101, 200)",
+    "assert weight.read_text().strip() == '200' and not guard_active",
   ].join("\n"), source, file], { encoding: "utf8" });
 });
