@@ -11,7 +11,7 @@ export const REVIEW_FIX_CI_FAILURES = [{ name: "ci", logTail: "red at the head" 
 
 /** Run the production dispatcher with fixture reads and a branch-claim counter. */
 export function reviewFixDispatchFixture(root: string, head: string, taskId: string, prUrl: string,
-  reviewRunner = async (): Promise<number> => 0) {
+  reviewRunner = async (): Promise<number> => 0, headLookup?: () => unknown) {
   const ledgerPath = join(root, "state", "ledger.ndjson");
   const rows: Row[] = [];
   const seen = { claimKeys: 0 };
@@ -34,7 +34,7 @@ export function reviewFixDispatchFixture(root: string, head: string, taskId: str
     captureWorktreeSnapshotImpl: () => ({ headSha: head }),
     buildFixRungDispatchArgsImpl: () => ({}),
     openTaskIdsFromPlanImpl: () => new Set([task.id]), readPackageScriptsImpl: () => ({}), worktreeRemoveImpl: () => {},
-    ghJsonImpl: (args: string[]) => args[0] === "pr" ? { headRefName: branch, headRefOid: head, body: "", files: [] }
+    ghJsonImpl: (args: string[]) => args[0] === "pr" ? (headLookup ?? (() => ({ headRefName: branch, headRefOid: head, body: "", files: [] })))()
       : { state: "open", head: { sha: head }, mergeable_state: "clean" },
     restRollupForImpl: async () => RED,
     readRequiredContextsImpl: () => ["ci"],

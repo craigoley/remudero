@@ -36,12 +36,12 @@ type Row = { step: string } & Record<string, unknown>;
 const reviewHeadHoldDir = (ledgerPath: string): string => join(dirname(ledgerPath), "inflight", "review-heads");
 const deferrals = (rows: Row[]) => rows.filter((row) => row.step === sweep.FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP);
 
-function dispatcher(t: TestContext, head = HEAD, reviewRunner?: () => Promise<number>) {
+function dispatcher(t: TestContext, head = HEAD, reviewRunner?: () => Promise<number>, headLookup?: () => unknown) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15111-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   for (const dir of ["state/inflight", "repos/fixture", "tmp"]) mkdirSync(join(root, dir), { recursive: true });
   writeFileSync(join(root, "state", "ledger.ndjson"), "");
-  return reviewFixDispatchFixture(root, head, TASK, PR_URL, reviewRunner);
+  return reviewFixDispatchFixture(root, head, TASK, PR_URL, reviewRunner, headLookup);
 }
 
 /** The sweep's decision as a fix child receives it: no review of `decidedHead` was in flight when the sweep checked. */
@@ -221,6 +221,37 @@ test("W1-T15111 criterion 1: a fix child defers on a review live in another proc
   const failed = dispatcher(t, HEAD, async () => { throw new Error("in-process review failed"); });
   await assert.rejects(async () => failed.effects.postReview!(failed.pr, { kind: "full-review" }, attempt), /in-process review failed/);
   assert.deepEqual(liveReviewHeadHolders(failed.ledgerPath, HEAD), [], "an in-process throw also releases the hold");
+});
+
+test("W1-T15111 criterion 1: a fix child defers on a live review when its GitHub head lookup fails", async (t) => {
+  // The production head lookup can time out. A review that took its hold after the spawn must still defer the round.
+  const timedOut = () => { throw new Error("gh pr view timed out"); };
+  const d = dispatcher(t, HEAD, undefined, timedOut);
+  const review = await otherProcessReview(t, d.ledgerPath, HEAD, false);
+  await hostedChild(d, decidedEvidence());
+  assert.deepEqual(deferrals(d.rows).map((row) => [row.head_sha, row.review_run]), [[HEAD, review.runId]],
+    "THE CLAIM: the hold is read before the head lookup, so a failed lookup never hides it");
+  assert.equal(d.rows.some((row) => row.step === "sweep.fix.error"), false, "a live review is a deferral, not a fix error");
+  assert.equal(d.seen.claimKeys, 0);
+
+  // The review takes its hold while the lookup is in flight; the lookup then fails.
+  const lateRun = "review-PR15111-late";
+  let releaseLate: (() => void) | undefined;
+  const late = dispatcher(t, HEAD, undefined, () => {
+    releaseLate = sweep.holdReviewOfHead({ prUrl: PR_URL, headSha: HEAD }, { ledgerPath: late.ledgerPath, runId: lateRun });
+    throw new Error("gh pr view timed out");
+  });
+  t.after(() => releaseLate?.());
+  await hostedChild(late, decidedEvidence());
+  assert.deepEqual(deferrals(late.rows).map((row) => row.review_run), [lateRun],
+    "a hold taken during the failed lookup is read on the failure path");
+  assert.equal(late.rows.some((row) => row.step === "sweep.fix.error"), false);
+
+  // With no review, the failed lookup still surfaces as before.
+  const quiet = dispatcher(t, HEAD, undefined, timedOut);
+  await assert.rejects(hostedChild(quiet, decidedEvidence()), /gh pr view timed out/);
+  assert.ok(quiet.rows.some((row) => row.step === "sweep.fix.error"), "the failed lookup is still a fix error");
+  assert.deepEqual(deferrals(quiet.rows), [], "no review, no deferral");
 });
 
 test("W1-T15111 criterion 1: a fix child that adopts a moved head defers on a review of the new head", async (t) => {

@@ -5109,15 +5109,31 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         // why a hardcoded `[]` here made a `blocked_review` synthetic dispatch
         // permanently unjudgeable. `files` rides the SAME call for the SAME reason
         // (W1-T4460): the synthetic task's own commit surface.
-        const headReadStarted = performance.now();
-        const headRef = await (deps.ghJsonImpl
-          ? Promise.resolve(ghJsonForBuild(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"]))
-          : readJsonImpl(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"])) as {
-          headRefName?: string;
-          headRefOid?: string;
-          body?: string;
-          files?: { path: string }[];
+        const deferForLiveReview = (): boolean => {
+          const checked = evidence.reviewInFlight;
+          const reviewRun = control?.hosted === true ? sharedReviewRun(pr, ledgerPath)
+            : reviewInFlightAtDispatch(pr, ledgerPath, checked?.headSha === pr.headSha ? checked.inactiveLocalClaims : undefined);
+          if (reviewRun === undefined) return false;
+          log(FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, { pr_number: pr.prNumber, head: pr.headSha, head_sha: pr.headSha,
+            review_run: reviewRun, ...(evidence.codeqlDedupeKey === undefined ? {} : { dedupe_key: evidence.codeqlDedupeKey }) });
+          return true;
         };
+        // Keep active reviews clear of registered worktree recovery as well as the fix round.
+        const reviewHoldApplies = (): boolean => control?.hosted === true || evidence.reviewInFlight?.headSha !== pr.headSha ||
+          evidence.reviewInFlight.reviewRun !== undefined;
+        // W1-T15111: a review can take its hold after this child spawned. Read the hold before the head lookup, and again
+        // when the lookup fails, so a slow or failed GitHub read never turns a live review into a fix error.
+        if (reviewHoldApplies() && deferForLiveReview()) return false;
+        const headReadStarted = performance.now();
+        let headRef: { headRefName?: string; headRefOid?: string; body?: string; files?: { path: string }[] };
+        try {
+          headRef = await (deps.ghJsonImpl
+            ? Promise.resolve(ghJsonForBuild(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"]))
+            : readJsonImpl(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"])) as typeof headRef;
+        } catch (error) {
+          if (reviewHoldApplies() && deferForLiveReview()) return false;
+          throw error;
+        }
         log("sweep.fix.prepare_timing", { pr_number: pr.prNumber, stage: "head-lookup",
           elapsed_ms: performance.now() - headReadStarted, asynchronous: deps.ghJsonImpl === undefined });
         const headLookupHistoryHold = terminalHistoryHold(true);
@@ -5155,18 +5171,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             return { roundNotRun: true, reason: held.reason };
           }
         }
-        const deferForLiveReview = (): boolean => {
-          const checked = evidence.reviewInFlight;
-          const reviewRun = control?.hosted === true ? sharedReviewRun(pr, ledgerPath)
-            : reviewInFlightAtDispatch(pr, ledgerPath, checked?.headSha === pr.headSha ? checked.inactiveLocalClaims : undefined);
-          if (reviewRun === undefined) return false;
-          log(FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, { pr_number: pr.prNumber, head: pr.headSha, head_sha: pr.headSha,
-            review_run: reviewRun, ...(evidence.codeqlDedupeKey === undefined ? {} : { dedupe_key: evidence.codeqlDedupeKey }) });
-          return true;
-        };
-        // Keep active reviews clear of registered worktree recovery as well as the fix round.
-        if ((control?.hosted === true || evidence.reviewInFlight?.headSha !== pr.headSha || evidence.reviewInFlight.reviewRun !== undefined) &&
-            deferForLiveReview()) return false;
+        if (reviewHoldApplies() && deferForLiveReview()) return false;
         const realBranch = headRef.headRefName;
         const changedPaths = (headRef.files ?? []).map((f) => f.path);
         // impl-FY: a PR with no plan task is STILL repairable — see fixRungTaskFor. The rung used to
