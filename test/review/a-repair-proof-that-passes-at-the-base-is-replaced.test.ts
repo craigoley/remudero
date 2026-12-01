@@ -8,14 +8,14 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { type BaseProofGrade, mainRepairAcceptanceFor, mainRepairRevertCriteria, withoutStaleRepairProofs } from "#src/lib/main-repair-acceptance.js";
 import { CHECK_PROOF_EXIT } from "#src/lib/check-proof.js";
 import { checkProofBaseGrader, gradeFromCheckProofExit, runCheckProofChild } from "#src/lib/repair-proof-grader.js";
-import { execWhitelistedProofAsync, judgeCriterion, memoizeAsyncProofExecutor, parseAcceptanceBlock, parseWhitelistedProof, resolveProofTestPath } from "#src/lib/review.js";
+import { execWhitelistedProof, execWhitelistedProofAsync, judgeCriterion, memoizeAsyncProofExecutor, parseAcceptanceBlock, parseWhitelistedProof, resolveProofTestPath } from "#src/lib/review.js";
 import { fileLineCount, fileStateProofText, readRevertProofText, readRevertTreeChecks } from "#src/lib/file-state-proof.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { makeRuntimeFixture } from "#test/helpers/native-runtime-fixture.js";
@@ -407,6 +407,35 @@ test("W1-T15040 criterion 2: a reported suite containing a path-title separator 
   repo.git("commit", "-qm", "move the literal suite filename");
   const resolved = resolveProofTestPath(criteria[0]!.proof, repo.dir);
   assert.equal(parseWhitelistedProof(resolved.proof)?.label, moved);
+});
+
+test("W1-T15040 criterion 2: a reported suite with brackets runs exactly that file", async (t) => {
+  const repo = makeRuntimeFixture();
+  t.after(() => repo.cleanup());
+  const suite = "test/rules/case[1].test.ts";
+  const lookalike = "test/rules/case1.test.ts";
+  mkdirSync(join(repo.dir, "test", "rules"));
+  const cleanTest = 'import {test} from "node:test"; test("literal suite filename", () => {});\n';
+  writeFileSync(join(repo.dir, suite), cleanTest);
+  writeFileSync(join(repo.dir, lookalike), 'throw new Error("this other suite must not run");\n');
+  const expected = `unit test: file encoded:${Buffer.from(suite).toString("base64url")}`;
+  const { criteria } = await mainRepairRevertCriteria({ offendingSha: "abc123" }, { testFiles: [suite, SUITE] }, async (text) => {
+    const proof = parseWhitelistedProof(text);
+    assert.ok(proof);
+    if (proof.label !== suite) return "discriminates";
+    assert.equal(text, expected);
+    assert.equal(execWhitelistedProof(proof, repo.dir), "pass");
+    assert.equal(await execWhitelistedProofAsync(proof, repo.dir), "pass");
+    return "unknown";
+  });
+  assert.deepEqual(criteria.map(({ proof }) => proof), [expected, `unit test: ${SUITE}`]);
+
+  unlinkSync(join(repo.dir, suite));
+  writeFileSync(join(repo.dir, lookalike), cleanTest);
+  assert.equal(await execWhitelistedProofAsync(parseWhitelistedProof(expected)!, repo.dir), "fail", "a missing literal cannot be certified by a glob match");
+  const vitest = "tests/case[1].test.ts";
+  const target = { owner: "craigoley", repo: "remudero-console" };
+  assert.equal(parseWhitelistedProof(`unit test: file encoded:${Buffer.from(vitest).toString("base64url")}`, target), null);
 });
 
 test("W1-T15040 criterion 2: a discriminating restored-line anchor keeps even a sole failed reported suite", async () => {

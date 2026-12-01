@@ -1187,6 +1187,7 @@ export interface WhitelistedProof {
   kind: "test" | "grep" | "file-state";
   fileState?: FileStateCheck;
   requiredGrep?: WhitelistedProof;
+  encodedTestFile?: true;
   /** argv[0] — passed to execFile, never a shell. */
   command: string;
   /** argv[1..] — proof text is never concatenated into a shell string. */
@@ -1293,6 +1294,7 @@ const TEST_PATH_EXACT_RE = /^(?:test|apps\/dashboard\/src)\/[\w./-]+\.(?:test|sp
 const TEST_PATH_SHAPED_RE = /^[\w./-]+\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
 const TEST_FILE_SUFFIX_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 const ENCODED_TEST_FILE_PREFIX = "file encoded:";
+const NODE_TEST_GLOB_META = /[\[\]*?()]/;
 
 /** The suite roots a TARGET repo has registered, or `undefined` when it carries none (W1-T3525: an
  *  UNREGISTERED target refuses rather than inheriting another repo's runner). No `target` at all
@@ -1879,10 +1881,11 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget): Whiteliste
   const roots = suiteRootsFor(target);
   if (!roots) return null; // W1-T3525: target repo carries no registry entry at all — refuse, never inherit
   let suitePath: string | undefined;
-  if (trimmed.startsWith(ENCODED_TEST_FILE_PREFIX)) {
+  const encoded = trimmed.startsWith(ENCODED_TEST_FILE_PREFIX);
+  if (encoded) {
     const literal = decodeFileStatePath(trimmed.slice("file ".length));
     if (!literal || literal.rawPath !== undefined || !parseFileStateCheck("absent", literal)) return null;
-    if (!TEST_FILE_SUFFIX_RE.test(literal.path) || /[\r\n\u2028\u2029\[\]*?{}]/.test(literal.path)) return null;
+    if (!TEST_FILE_SUFFIX_RE.test(literal.path) || /[\r\n\u2028\u2029\\{}]/.test(literal.path)) return null;
     suitePath = literal.path;
   } else if (suiteExactReFor(roots).test(trimmed)) {
     suitePath = trimmed;
@@ -1892,6 +1895,7 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget): Whiteliste
     const suite = suiteRootFor(suitePath, roots);
     if (!suite) return null; // unreachable while the regex and roots agree; fail closed if not
     if (suite.runner === "vitest") {
+      if (NODE_TEST_GLOB_META.test(suitePath)) return null;
       // The FULL repo-relative path stays in argv: `purePathTestFiles` reads the args back for the
       // not_yet_built carve-out and base discrimination, and a package-relative path hides it.
       const args = [pinnedVitestCli(process.cwd()), "run"];
@@ -1899,11 +1903,14 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget): Whiteliste
       args.push(suitePath);
       return { kind: "test", command: "node", args, label: suitePath, runner: "vitest" };
     }
+    // Node expands positional test paths as globs, even when passed directly without a shell.
+    const literalArg = suitePath.replace(/[\[\]*?()]/g, (character) => `[${character}]`);
     return {
       kind: "test",
       command: "node",
-      args: ["--test", "--test-reporter=tap", "--import", "tsx", "--import", TMP_HYGIENE_IMPORT, suitePath],
+      args: ["--test", "--test-reporter=tap", "--import", "tsx", "--import", TMP_HYGIENE_IMPORT, literalArg],
       label: suitePath,
+      ...(encoded ? { encodedTestFile: true as const } : {}),
     };
   }
   // A path SHAPED like a suite file but under no declared root (for this target) is an authoring
@@ -4024,11 +4031,11 @@ function splitProofOutput(args: readonly string[], raw: string): { stdout: strin
 
 /** The judge's line for an exit-0 proof run that did not finish every file it named; `undefined` when it did, or
  *  when the run is one this judge does not read (see the block comment above). */
-function unfinishedProofRun(args: readonly string[], cwd: string, tallyText: string): string | undefined {
+function unfinishedProofRun(args: readonly string[], cwd: string, tallyText: string, expectedFiles?: readonly string[]): string | undefined {
   const judge = loadProofJudge();
   if (!judge.hasInlineJudge(args) || args.includes(TEST_GLOB)) return undefined;
   const at = args.indexOf("--test-name-pattern");
-  const files = judge.testFilesInArgv(at < 0 ? args : [...args.slice(0, at), ...args.slice(at + 2)], cwd);
+  const files = expectedFiles ?? judge.testFilesInArgv(at < 0 ? args : [...args.slice(0, at), ...args.slice(at + 2)], cwd);
   const verdict = judge.judgeRun(files, { status: 0, pool: false, root: cwd, tallyText });
   return verdict.complete ? undefined : judge.describeJudgedRun("proof", verdict, { prefix: "test-judge" });
 }
@@ -4114,7 +4121,9 @@ export function execWhitelistedProof(
   try {
     const { stdout, tallyText } = splitProofOutput(args, runChild());
     // Read before every verdict: an unfinished file can hide the very failure, or the very title, the verdict reads.
-    const unfinished = whitelisted.kind === "test" ? unfinishedProofRun(args, cwd, tallyText) : undefined;
+    const unfinished = whitelisted.kind === "test"
+      ? unfinishedProofRun(args, cwd, tallyText, whitelisted.encodedTestFile ? preflightFiles : undefined)
+      : undefined;
     if (whitelisted.nameFiltered) {
       const outcome = vitestNameFiltered ? vitestNameFilteredOutcome(stdout) : nameFilteredOutcome(stdout);
       if (unfinished !== undefined && (outcome === "pass" || outcome === "no-match")) return recordFailure(0, `${stdout}\n${unfinished}`);
