@@ -2161,7 +2161,8 @@ test("operator scanner repair asks the existing progress judge after prior strik
   let judged = 0, dispatched = 0;
   const result = await routeFix("OPEN", view, { ledgerLines: () => [], dispatchFix: () => { dispatched++; }, escalate: () => {},
     fixProgressJudge: async input => { judged++; assert.ok(input.currentRed.some(red => red.includes("909"))); return undefined; } });
-  assert.equal(judged, 1);
+  // W1-T15386: a refused answer is re-asked once in the same pass before the repair is refused.
+  assert.equal(judged, 2);
   assert.equal(dispatched, 0);
   assert.equal(result.outcome, "refused");
   assert.match(result.reason, /progress judge unavailable/);

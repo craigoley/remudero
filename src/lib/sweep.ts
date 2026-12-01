@@ -3197,6 +3197,11 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
 
   const repoDir = repo === localRepoName ? entrypointRepoRoot : join(config.root, "repos", repo);
+  // W1-T15157: task ids are one global sequence, minted and reserved in the public repository. The daemon starts in the
+  // public checkout even when --repo selects a separate target checkout (remudero-ops), so that checkout is the id
+  // authority: the reservation is minted from its plan, pushed to its origin, read back there and released there.
+  // On the public instance it is repoDir itself, so the reservation runs exactly as before.
+  const taskIdAuthority = { owner, repo: localRepoName, checkoutDir: entrypointRepoRoot } as const;
   const publicTaskRepository = { owner, repo, checkoutDir: repoDir };
   const taskFileRepository = async (taskId: string, byId = plan.byId) => {
     const found = await findTaskInCatalogs(taskId, {
@@ -3795,9 +3800,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       ...pr, ...(target.checkoutDir === repoDir ? {} : { codeRoot: repoDir, bodyProofRoot: "plan" as const }),
     }, { log }),
     ...(deps.planRepairGitImpl ? { git: (args: string[]) => planRepairGit("git", ["-C", target.checkoutDir, ...args]) } : {}),
-    // W1-T13169: task ids are reserved in the public repository, so a landing into the plan destination releases one there.
-    ...(target.checkoutDir === repoDir ? {} : {
-      reservationGitAsync: planRepairGitAsync(repoDir),
+    // W1-T13169: task ids are reserved in the public repository, so a landing into any other checkout releases one there.
+    // W1-T15157: that is the id authority's checkout, not repoDir: an ops instance's own landing reserved its id publicly.
+    ...(target.checkoutDir === taskIdAuthority.checkoutDir ? {} : {
+      reservationGitAsync: planRepairGitAsync(taskIdAuthority.checkoutDir),
     }),
     // W1-T14748: a landing held on an unread destination-gate log asks the operator once for that head.
     escalateGateFindingsUnread: gateFindingsUnreadEscalation({ issues, ledgerPath, runId }),
@@ -5933,7 +5939,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           if (live?.state !== "open" || live.head?.sha !== pr.headSha)
             return "CI handoff head is no longer current";
           if (live.mergeable === false) return "CI handoff head is now conflicted";
-          if (birthWorktreeSnapshot.headSha !== resumeCi.handoff.headSha)
+          let checkoutHead: string;
+          try {
+            checkoutHead = (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "--verify", "HEAD"])).trim();
+          } catch {
+            // Leave the handoff pending when Git cannot establish the claimed checkout's identity.
+            return "CI handoff checkout HEAD could not be read";
+          }
+          if (checkoutHead !== resumeCi.handoff.headSha)
             return "CI handoff checkout does not contain the handed-off head";
           const [rollup, protection] = await Promise.all([
             readCiGateRollup(pr, args => readJsonImpl(args, { fresh: true })),
@@ -6378,13 +6391,13 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       // W1-T13944: `beforePush` records each reservation push in the split's claim before it is made.
       reserveTaskId: (target, beforePush) => {
         const branch = landingIdentity({ family: "task-files", targetRepository: { owner: target.owner, repo: target.repo },
-          sourceRepository: { owner, repo } }).branch;
-        return deps.planRepairReserveIdImpl ? deps.planRepairReserveIdImpl(repoDir, branch, beforePush)
-          : reservePlanRepairTaskIdAsync(repoDir, branch, undefined, log, beforePush);
+          sourceRepository: { owner: taskIdAuthority.owner, repo: taskIdAuthority.repo } }).branch;
+        return deps.planRepairReserveIdImpl ? deps.planRepairReserveIdImpl(taskIdAuthority.checkoutDir, branch, beforePush)
+          : reservePlanRepairTaskIdAsync(taskIdAuthority.checkoutDir, branch, undefined, log, beforePush);
       },
       // W1-T13944: the id is minted in the public repository, so its reservation ref is read there.
       reservationHeld: async (taskId, anchor) => {
-        const listed = await planRepairGitRunAsync(repoDir)(["ls-remote", "origin", taskIdReservationRef(taskId)]);
+        const listed = await planRepairGitRunAsync(taskIdAuthority.checkoutDir)(["ls-remote", "origin", taskIdReservationRef(taskId)]);
         // A failed listing says nothing about the ref: the split is refused and keeps the pending push for the next pass,
         // rather than reserve a second id beside one that may be held.
         if (listed.status !== 0) {
@@ -31950,7 +31963,10 @@ async function runSweepPinned(
 
   const takeNextReview = (lane: ReviewLane, index = lane.next): (typeof orderedReviews)[number] | undefined => {
     if (admissionStopReason !== undefined || lane.stop !== undefined) return undefined;
-    const workerHold = workerAdmissionHoldReason(deps, "review");
+    // W1-T15425: a pass of any surface still running when its daemon retired admits no review; a light pass carries no
+    // worker admission hold, so the retirement's spawn scope is read here, and each unstarted job's row names it.
+    const retiredBy = workerSpawnRetiredBy();
+    const workerHold = retiredBy !== undefined ? `retired: ${retiredBy}` : workerAdmissionHoldReason(deps, "review");
     if (workerHold) {
       closeAdmissions(workerHold);
       return undefined;
@@ -34182,6 +34198,20 @@ async function runSweepLightPassCore(
     }
     return true;
   };
+  let retiredRefillHeld = false;
+  const refillHeldForRetirement = (): boolean => {
+    // W1-T15425: a pass still running when its daemon retired (drain lock released) refills no review; the
+    // successor owns the queue. Read from the retirement's spawn scope, never an `admit`, so an unlatched pass
+    // keeps its closed-refill behavior.
+    const retiredBy = workerSpawnRetiredBy();
+    if (retiredBy === undefined) return false;
+    if (!retiredRefillHeld && !deps.dryRun) {
+      append(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", step: "sweep.review_refill_held",
+        reason: "retired", detail: retiredBy });
+      retiredRefillHeld = true;
+    }
+    return true;
+  };
   let boundZeroHeld = false;
   let boundZeroWaiting = false;
   let boundZeroEpoch = lightPassRefillEpoch;
@@ -34210,7 +34240,7 @@ async function runSweepLightPassCore(
     const refillsClosed = (): boolean => lightPassRefillsClosed || epoch !== lightPassRefillEpoch;
     const askedAtAdmit = deps.restartAdmission?.recycleWait === true && recycleRefillDetail() !== undefined;
     if (providerFloorMet || (!askedAtAdmit && deps.restartAdmission?.("review", "light-refill") === false)) return false;
-    if (refillHeldForRecycle()) return false;
+    if (refillHeldForRetirement() || refillHeldForRecycle()) return false;
     // Read the queue only when a lane is actually free, so a refill that admits nothing reads nothing.
     const freeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
     const freeWidth = effectiveReviewWidth(deps, policy, Math.max(1, refillTail.length), deps.now ? deps.now() : systemClock.now(),
@@ -34218,7 +34248,7 @@ async function runSweepLightPassCore(
     const free = reviewAdmissionBound(freeWidth);
     if (free.bound === 0) return holdAtBoundZero(freeWidth, free.inFlight, freeWorkers);
     await refreshRefillTail();
-    if (refillsClosed() || refillHeldForRecycle()) return false;
+    if (refillsClosed() || refillHeldForRetirement() || refillHeldForRecycle()) return false;
     if (refillTail.length === 0) return false;
     const nowMs = deps.now ? deps.now() : systemClock.now();
     const activeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
@@ -34277,7 +34307,7 @@ async function runSweepLightPassCore(
     }
     try {
       if (released) return true;
-      if (refillsClosed() || refillHeldForRecycle(true)) {
+      if (refillsClosed() || refillHeldForRetirement() || refillHeldForRecycle(true)) {
         unreserve();
         refilledHeads.delete(key);
         refillTail.splice(index, 0, next);

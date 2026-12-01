@@ -50,12 +50,20 @@ test("low host headroom tightens the WIP bound continuously", async () => {
   assert.equal(held.deferred, true, "8 open PRs exceed the tightened bound under memory pressure");
 });
 
-test("high merge throughput loosens the WIP bound up to its backstop", async () => {
-  const { adaptiveWipBound, WIP_BOUND_BACKSTOP_MULTIPLE } = await adaptive();
+test("W1-T15399 criterion 1: high merge throughput loosens the WIP bound with no count cap", async () => {
+  const { adaptiveWipBound } = await adaptive();
   const loosened = adaptiveWipBound({ baseLimit: 10, trailingMergedCount: 6, headroomFraction: 0.6 });
   assert.equal(loosened, 16);
   assert.equal(sweep.checkQueueGovernor(12, BASE, { adaptiveBound: loosened, trailingMergedCount: 6 }).deferred, false);
-  assert.equal(adaptiveWipBound({ baseLimit: 10, trailingMergedCount: 500 }), 10 * WIP_BOUND_BACKSTOP_MULTIPLE);
+  // 500 trailing merges admit 510, where the retired 3x backstop held 30.
+  assert.equal(adaptiveWipBound({ baseLimit: 10, trailingMergedCount: 500 }), 510);
+});
+
+test("W1-T15399 criterion 2: low headroom still scales an uncapped bound down", async () => {
+  const { adaptiveWipBound } = await adaptive();
+  // 7.5% headroom is a quarter of the 30% comfort line: 510 * 0.25 = 127.
+  assert.equal(adaptiveWipBound({ baseLimit: 10, trailingMergedCount: 500, headroomFraction: 0.075 }), 127);
+  assert.equal(adaptiveWipBound({ baseLimit: 10, trailingMergedCount: 500, headroomFraction: 0.6 }), 510);
 });
 
 test("an unreadable headroom reading leaves the bound unscaled and says so", async () => {
