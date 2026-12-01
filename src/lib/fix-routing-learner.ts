@@ -211,7 +211,9 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
     const seenPerSubjectKind = new Map<string, number>();
     // Every dispatch is a strike spent against its kind of red, so every one counts toward the bucket: a body-only
     // repair writes its fix.dispatch with no round_id, and is counted under its own position instead.
-    const dispatches = rows.flatMap((row, position) => row.step === "fix.dispatch" ? [{ row, position }] : [])
+    // A proof amendment's dispatch is an idempotency identity (W1-T5032): no repair round, so no strike against a red.
+    const dispatches = rows.flatMap((row, position) => row.step === "fix.dispatch" && row.kind !== "proof_amendment"
+      ? [{ row, position }] : [])
       .map(({ row, position }) => ({ row, position, ts: typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN }))
       .filter(d => !Number.isNaN(d.ts)).sort((a, b) => a.ts - b.ts);
     for (const { row, position } of dispatches) {
@@ -618,6 +620,7 @@ function projectEvidence(row: Row): Row {
   if (row.step === "fix.dispatch") {
     const prUrl = text(row.repair_pr_url) ?? text(row.pr_url);
     if (prUrl !== undefined) projected.repair_pr_url = prUrl;
+    if (row.kind === "proof_amendment") projected.kind = "proof_amendment";
     const { kind, family } = typeof row.red_kind === "string" ? { kind: row.red_kind, family: text(row.red_family) ?? "" } : fixRedKindOf(row);
     projected.red_kind = kind;
     projected.red_family = family;

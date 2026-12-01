@@ -2600,16 +2600,16 @@ type NamedFixMode = FixMode extends infer M ? M extends string ? string extends 
 FIX_MODE_RED_SOURCE satisfies Record<NamedFixMode | "plan-conflict" | "body-repair", "conflict" | "checks" | "fields">;
 
 /**
- * W1-T15387: the arm that served a fix round. The model the provider reports serving wins over the one the assignment
- * selected: a server reroute (worker-provider.ts) serves another model than the one drawn.
+ * W1-T15387: the arm that served a fix round: the model the provider reports serving, never the one the assignment
+ * selected, since a server reroute (worker-provider.ts) serves another model than the one drawn.
  */
 export function fixServedArm(receipt: Record<string, unknown>, result: { provider?: string; servedModel?: string | null; notStarted?: string }):
   { provider?: string; model?: string } | undefined {
-  // An abandoned admission returns after the assignment with no worker launched: no arm served the round.
-  if (result.notStarted !== undefined) return undefined;
-  const selected = typeof receipt.selected_model === "string" ? receipt.selected_model : undefined;
-  return { provider: typeof receipt.provider === "string" ? receipt.provider : result.provider,
-    model: result.servedModel ?? selected };
+  // An abandoned admission returns after the assignment with no worker launched, and a provider that reports no
+  // served model (worker-provider.ts keeps it null) names none: either way no arm is known to have served the round,
+  // so the assigned model's history is never attached as serving-arm evidence.
+  if (result.notStarted !== undefined || typeof result.servedModel !== "string") return undefined;
+  return { provider: typeof receipt.provider === "string" ? receipt.provider : result.provider, model: result.servedModel };
 }
 
 /** W1-T15387: a `fix.dispatch` row's fields: the PR it was dispatched on, then the writer's own. */

@@ -387,9 +387,11 @@ test("W1-T15387 criterion 4: a body-only repair's dispatch, written with no roun
 test("W1-T15387 criterion 6: a server reroute names the model that served, not the one the assignment drew", () => {
   assert.deepEqual(fixServedArm({ provider: "codex", selected_model: "gpt-6.2-sol" }, { servedModel: "gpt-6.2-luna" }),
     { provider: "codex", model: "gpt-6.2-luna" });
-  assert.deepEqual(fixServedArm({ provider: "codex", selected_model: "gpt-6.2-sol" }, { servedModel: null }),
-    { provider: "codex", model: "gpt-6.2-sol" });
-  assert.deepEqual(fixServedArm({}, { provider: "claude" }), { provider: "claude", model: undefined });
+  // OBSERVED 2026-12-01 review of 8c43c2f00: a provider reporting no served model (null) was read as the assigned Sol,
+  // and the stood-aside row attached Sol's history as serving-arm evidence.
+  assert.equal(fixServedArm({ provider: "codex", selected_model: "gpt-6.2-sol" }, { servedModel: null }), undefined,
+    "no reported served model names no serving arm");
+  assert.equal(fixServedArm({}, { provider: "claude" }), undefined);
 });
 
 // OBSERVED 2026-12-01 review of 37e0059fd: run-task's plan conflict round writes `mode: "plan-conflict"`, which read as
@@ -410,4 +412,19 @@ test("W1-T15387 criterion 4: a plan conflict round's dispatch counts toward the 
 // and the stood-aside row named the assigned model as served.
 test("W1-T15387 criterion 6: an abandoned admission names no served arm", () => {
   assert.equal(fixServedArm({ provider: "codex", selected_model: "gpt-6.2-luna" }, { notStarted: "admission-abandoned" }), undefined);
+});
+
+// OBSERVED 2026-12-01 review of 8c43c2f00: run-task's proof-amendment writer logs a fix.dispatch identity record
+// (kind proof_amendment, no round, no red) that advanced the task's next bucket as an earlier other-red round.
+test("W1-T15387 criterion 4: a proof amendment's identity dispatch is no earlier round of the task", async t => {
+  const at = (s: number) => new Date(NOW - s * 1000).toISOString();
+  const identity = { ts: at(30), step: "fix.dispatch", kind: "proof_amendment", task_id: "W1-T73", pr_number: 73,
+    identity_key: "k", amendment_url: "https://github.com/o/ops/pull/9", amendment_number: 9 };
+  const routed = { taskId: "W1-T73", kind: "other", family: "" } as const;
+  assert.equal(fixArmEvidence([identity], NOW, routed).context!.routed.roundBucket, 1);
+  const { dir } = writeLedger([identity], { scope: t });
+  assert.equal(fixArmEvidence(await readFixRoutingRows(dir, NOW), NOW, routed).context!.routed.roundBucket, 1,
+    "the production reader keeps the identity mark through its projection");
+  const body = { ts: at(20), step: "fix.dispatch", task_id: "W1-T73", mode: "body-repair", head_sha: "h" };
+  assert.equal(fixArmEvidence([identity, body], NOW, routed).context!.routed.roundBucket, 2, "a real dispatch still counts");
 });
