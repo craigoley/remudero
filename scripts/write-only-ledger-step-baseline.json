@@ -696,7 +696,6 @@
     "memory_budget.enforce_error",
     "memory_budget.enforce_queue",
     "memory_budget.enforce_wait",
-    "memory_budget.shadow",
     "memory_budget.shadow_error",
     "memory_budget.shadow_summary",
     "memory_budget.starvation_admit",
