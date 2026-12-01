@@ -70,6 +70,8 @@ export interface SettledSemantic extends SemanticSample {
   settledVotes: SemanticVote[];
   /** History evidence selected from the first sample that supplied each criterion's majority. */
   historyEvidence: ReviewerHistoryEvidence;
+  /** True when no vote has a majority on at least one criterion. */
+  hasUnresolvedSplit: boolean;
   /** True when any criterion's votes disagreed. */
   flip: boolean;
 }
@@ -83,11 +85,12 @@ export function settleSemanticSamples(samples: readonly SemanticSample[]): Settl
   const historyPassClauses = new Map<number, string>();
   const historyAcknowledgements: { criterion: number; id: string }[] = [];
   const settled: SettledSemantic = { semantic: [], clauses: [], unable: [], lines: [], votes: [], settledVotes: [],
-    historyEvidence: { passClauses: historyPassClauses, acknowledgements: historyAcknowledgements }, flip: false };
+    historyEvidence: { passClauses: historyPassClauses, acknowledgements: historyAcknowledgements }, hasUnresolvedSplit: false, flip: false };
   for (let i = 0; i < count; i++) {
     const votes = samples.map((sample) => vote(sample, i));
     if (votes.some((v) => v !== votes[0])) settled.flip = true;
     const majority = votes.find((v) => votes.filter((w) => w === v).length * 2 > votes.length);
+    if (majority === undefined) settled.hasUnresolvedSplit = true;
     const from = majority === undefined ? undefined : samples[votes.indexOf(majority)]!;
     settled.votes.push(votes);
     settled.settledVotes.push(majority ?? "none");

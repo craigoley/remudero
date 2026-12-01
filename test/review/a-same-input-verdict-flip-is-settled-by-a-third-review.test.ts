@@ -138,6 +138,19 @@ test("W1-T15413 criterion 2: a flipped criterion takes a third sample and the ma
   assert.deepEqual(advisoryNoMajority.settled[0]!.settled, ["pass", "none", "pass"]);
   assert.equal(advisoryNoMajority.posted.length, 0, "advisory mode cannot let the proof floor post a no-majority PASS");
   assert.equal(advisoryNoMajority.verdict.verdictWithheld, "required-semantic-incomplete-verdicts");
+
+  const unclassifiedFailure = "REVIEW_VERDICT 1: FAIL";
+  const splitWithPeerFailure = await review(t, [
+    [unclassifiedFailure, fail(2), pass(3)].join("\n"),
+    { subtype: "error_max_turns" },
+    [unclassifiedFailure, pass(2), pass(3)].join("\n"),
+  ], false);
+  assert.deepEqual(splitWithPeerFailure.settled[0]!.votes, [
+    ["fail", "none", "fail"], ["fail", "none", "pass"], ["pass", "none", "pass"],
+  ]);
+  assert.deepEqual(splitWithPeerFailure.settled[0]!.settled, ["fail", "none", "pass"]);
+  assert.equal(splitWithPeerFailure.posted.length, 0, "a peer FAIL cannot let the proof floor publish a split criterion");
+  assert.equal(splitWithPeerFailure.verdict.verdictWithheld, "required-semantic-incomplete-verdicts");
 });
 
 test("W1-T15413: each settled criterion carries history evidence from its majority supplier", () => {

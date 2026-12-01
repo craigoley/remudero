@@ -2065,8 +2065,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   // W1-T15413: the settled verdict's own lines, when a failing first sample was sampled again.
   let settledVerdictLines: string[] | undefined;
   let settledHistoryEvidence: ReturnType<typeof semanticSample>["historyEvidence"] | undefined;
-  let settledNoMajority = false;
-  let settledFailure = false;
+  let settledRequiresCompleteVerdicts = false;
   if (planOnlySkip) {
     // The ledger must say WHICH PATH RAN. Without this row a skipped review and a completed one
     // differ only by the ABSENCE of `review.reviewer`, which is not something a query can count.
@@ -2316,8 +2315,9 @@ export async function runReview(host: ReviewCommandHost, args: {
           reviewerUnable = settled.unable;
           settledVerdictLines = settled.lines.flat();
           settledHistoryEvidence = settled.historyEvidence;
-          settledNoMajority = settled.settledVotes.some((vote) => vote === "none");
-          settledFailure = settled.semantic.some((vote) => vote === false);
+          // A split always needs another review. Agreeing omissions can accompany a settled FAIL.
+          settledRequiresCompleteVerdicts = settled.hasUnresolvedSplit ||
+            (settled.settledVotes.includes("none") && !settled.semantic.includes(false));
         }
         // The reviewer is fresh (no resume) — reap its SDK scratchpad now, before
         // withTempDir removes reviewCwd. Best-effort, guarded (lib/worker-scratch).
@@ -2363,11 +2363,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     deterministicMode: args.spawnReviewer === false && criteria.length > 0,
   });
   replayInput = { ...replayInput, stage: "semantic", plan_only: planOnlySkip,
-    // A settled criterion with no majority is incomplete even in advisory mode: otherwise the proof floor could
-    // turn a first-sample FAIL followed by errored/split samples into a success nobody voted for.
-    // Missing majority votes must never let the proof floor post a success. A separate, settled FAIL remains
-    // decisive, though: withholding the whole review would erase a failure that the samples agreed on.
-    required_semantic: args.requireSemanticReview === true || (settledNoMajority && !settledFailure),
+    required_semantic: args.requireSemanticReview === true || settledRequiresCompleteVerdicts,
     criteria_count: criteria.length, reviewer_outcome: outcome,
     verdict_lines: settledVerdictLines ?? recordedReviewVerdictLines(reviewerFindingText ?? "", criteria.length) };
   const completionDecision = classifyReviewOutcome(replayInput);
