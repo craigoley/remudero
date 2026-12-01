@@ -19,6 +19,7 @@ import {
   statSync,
   writeFileSync,
   writeSync,
+  writeSync as fsWriteSync,
   type BigIntStats,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
@@ -393,10 +394,12 @@ export function appendLedgerWhole(path: string, line: LedgerLine, opts: AppendLe
   const rows = [buf];
   let behind: Buffer[];
   let whole = false;
+  // The row's own write, through the seam when a test supplies one; named as the import so the call reads as on main.
+  const writeSync = opts.writeSync ?? fsWriteSync;
   const fd = openLedgerForAppend(path, opts.expectedLiveVersion);
   try {
     const checkedSize = opts.expectedLiveVersion === undefined ? undefined : verifyLedgerBeforeAppend(fd, opts.expectedLiveVersion);
-    const written = (opts.writeSync ?? writeSync)(fd, buf, 0, buf.length);
+    const written = writeSync(fd, buf, 0, buf.length);
     whole = written === buf.length;
     if (checkedSize !== undefined && written === buf.length) verifyAppendAtCheckedSize(path, fd, checkedSize, buf);
     if (written !== buf.length) {
