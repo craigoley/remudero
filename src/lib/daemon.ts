@@ -1361,7 +1361,7 @@ export interface TargetJobStallInfo {
   origin: string;
   repo: string;
   deferredForMs: number;
-  reason: "no free lane" | "lane target" | "wip budget" | "lane reserved by another job";
+  reason: "no free lane" | "lane target" | "wip budget" | "lane reserved by another job" | "flow allocation";
   inFlight: number;
   /** The enforced lane target the deferral read; `null` when no lane governor enforces one. */
   laneTarget: number | null;
@@ -5842,6 +5842,25 @@ export async function runDaemon(
       reviewBacklog: stages ? stages.fleet.awaiting_review + stages.operator.awaiting_review : 0,
     } });
   };
+  const claimBuildFlow = (buildsInFlight: number): { slot?: SweepFlowWorkerClaim; reason?: string } => {
+    if (!flowLocation || !readFlowAllocation || flowInstance === undefined) {
+      return enforceBuildShare(1, buildsInFlight).budget === 0 ? { reason: "flow allocation" } : {};
+    }
+    const observed = observeFlow(readFlowAllocation);
+    if (observed.allocation.instances.length === 0) return {};
+    try {
+      return withMemoryAdmissionLock(() => {
+        const current = observeFlow(readFlowAllocation, true);
+        if (current.allocation.instances.length === 0 || enforceBuildShare(1, buildsInFlight, current).budget === 0) {
+          return { reason: "flow allocation" };
+        }
+        const slot = publishPendingSweepFlowWorker(flowLocation, flowInstance, "build");
+        return slot === undefined ? { reason: "flow allocation" } : { slot };
+      }, flowLocation);
+    } catch (error) {
+      return { reason: reportingFaultDetail(error) };
+    }
+  };
   // W1-T8883: the heap-ceiling shadow learns from live heap samples kept across boots (7 days) and ledgers the ceiling
   // it would propose, at start and hourly. REPORT ONLY: the ceiling in force is unchanged. Needs the state directory.
   const heapShadowStateDir = deps.fleetLane?.stateDir ?? deps.plainBackfill?.stateDir;
@@ -9550,26 +9569,35 @@ export async function runDaemon(
           // A lane core may use is never held for a job the lane target or the WIP budget defers.
           if (reason === "no free lane") reservedForTargetJob = { origin: job.origin };
           await deferJob(job, reason);
+        } else if (enforceBuildShare(1, inFlight).flowHold) {
+          await deferJob(job, "flow allocation");
         } else {
           for (const other of waiting) await deferJob(other, "lane reserved by another job");
-          targetJobDeferrals.delete(job.origin);
-          targetJobStallPaged.delete(job.origin);
-          let closed = false;
-          let charged = false;
-          try { closed = ["ended", "refused"].includes((await deps.runTargetJob(job, deps, () => {
-            if (charged) throw new Error("target job already charged");
-            charged = true;
-            attempted.push(job.taskId);
-            noteTaskStart(job.taskId);
-          })).state); }
-          catch (e) { log("target_job.error", { task: job.taskId, origin: job.origin, repo: job.repo, error: String((e as Error)?.message ?? e) }); }
-          if (closed) continue;
-          // Dispatched and still open: the job spent this tick's lane, and the loop paces itself rather than re-reading
-          // the marker at once. Held or resumed without a dispatch, it spent nothing, and core selection runs below.
-          if (charged) {
-            ticks++;
-            await sleepUntilSweepWake(pollIntervalMs);
-            continue;
+          const flow = claimBuildFlow(inFlight);
+          if (flow.reason !== undefined) {
+            await deferJob(job, "flow allocation");
+          } else {
+            targetJobDeferrals.delete(job.origin);
+            targetJobStallPaged.delete(job.origin);
+            let closed = false;
+            let charged = false;
+            const runJob = () => deps.runTargetJob!(job, deps, () => {
+              if (charged) throw new Error("target job already charged");
+              charged = true;
+              attempted.push(job.taskId);
+              noteTaskStart(job.taskId);
+            });
+            try { closed = ["ended", "refused"].includes((await (flow.slot ? flow.slot.run(runJob) : runJob())).state); }
+            catch (e) { log("target_job.error", { task: job.taskId, origin: job.origin, repo: job.repo, error: String((e as Error)?.message ?? e) }); }
+            finally { flow.slot?.release(); }
+            if (closed) continue;
+            // Dispatched and still open: the job spent this tick's lane, and the loop paces itself rather than re-reading
+            // the marker at once. Held or resumed without a dispatch, it spent nothing, and core selection runs below.
+            if (charged) {
+              ticks++;
+              await sleepUntilSweepWake(pollIntervalMs);
+              continue;
+            }
           }
         }
       }
@@ -9793,7 +9821,12 @@ export async function runDaemon(
     expeditedPicks.clear();
     const tickMerged = isMerged;
     if (forcedNext) {
-      dispatchSet = hasChildTask(forcedNext.id) || occupiedTasks.length >= laneCount ? [] : [forcedNext];
+      const { flowHold } = enforceBuildShare(1, occupiedTasks.length);
+      if (flowHold && forcedKick) {
+        log("console.kick_held", { task: forcedNext.id, origin: forcedKick.origin, ...flowHold, ...kickRepoField(forcedKick) });
+        idleLaneTickHold = { reason: flowHold.reason };
+      }
+      dispatchSet = flowHold || hasChildTask(forcedNext.id) || occupiedTasks.length >= laneCount ? [] : [forcedNext];
       tickEligible = [...dispatchSet];
     } else {
       const wipBudget = laneCount <= 1
@@ -10809,32 +10842,14 @@ export async function runDaemon(
         if (isRefill) sampleLaneChange();
         return false;
       }
-      if (flowLocation && readFlowAllocation && flowInstance !== undefined && !forcedNext) {
-        const observed = observeFlow(readFlowAllocation);
-        if (observed.allocation.instances.length > 0) {
-          let slot: SweepFlowWorkerClaim | undefined;
-          try {
-            slot = withMemoryAdmissionLock(() => {
-              const current = observeFlow(readFlowAllocation, true);
-              if (current.allocation.instances.length === 0) return undefined;
-              if (enforceBuildShare(1, inFlightTasks.size, current).budget === 0) return undefined;
-              return publishPendingSweepFlowWorker(flowLocation, flowInstance, "build");
-            }, flowLocation);
-          } catch (error) {
-            log(isRefill ? "dispatch.lane_refill_held" : "daemon.admission_held", {
-              task: task.id, lane, reason: reportingFaultDetail(error), surface: "dispatch",
-            });
-            return false;
-          }
-          if (slot === undefined) {
-            log(isRefill ? "dispatch.lane_refill_held" : "daemon.admission_held", {
-              task: task.id, lane, reason: "flow allocation", surface: "dispatch",
-            });
-            return false;
-          }
-          pendingFlowBuilds.set(task.id, slot);
-        }
+      const flow = claimBuildFlow(inFlightTasks.size);
+      if (flow.reason !== undefined) {
+        log(isRefill ? "dispatch.lane_refill_held" : "daemon.admission_held", {
+          task: task.id, lane, reason: flow.reason, surface: "dispatch",
+        });
+        return false;
       }
+      if (flow.slot !== undefined) pendingFlowBuilds.set(task.id, flow.slot);
       preparedStartTimes.set(task.id, startedAtMs);
       if (refillGovernor) expeditePastWip = { task, governor: refillGovernor };
       return true;

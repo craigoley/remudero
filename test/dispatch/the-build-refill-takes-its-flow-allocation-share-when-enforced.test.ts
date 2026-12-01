@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
 
@@ -278,5 +279,114 @@ test("W1-T15011 criterion 1: the daemon rechecks the live build share when concu
       for (const id of running.keys()) finish(id);
       await run;
     }
+  }
+});
+
+test("console builds wait for a flow slot without consuming the request", async t => {
+  for (const surface of ["core", "managed target", "late occupancy", "busy lock"] as const) {
+    const managed = surface === "managed target";
+    const taskId = "W1-T15011";
+    const plan = managed ? loadPlanFromYaml("[]", "managed kick fixture") : fixturePlan([taskId]);
+    const { dir } = ownedFixtureDir(t, "kick-flow-slot");
+    const location = { dir, scope: "local" as const };
+    const policyPath = join(dir, "policy.yaml");
+    writeFileSync(policyPath, "sweep: { flowAllocation: { mode: { value: enforce, origin: proposal } } }\n");
+    let flowNow = now;
+    let pending = true;
+    let stopped = false;
+    let held = false;
+    let injected = false;
+    let refusedAtStart = false;
+    let busyLock: DatabaseSync | undefined;
+    t.after(() => busyLock?.close());
+    const started: string[] = [];
+    const kick = { taskId, origin: "console-flow-slot", repo: "r" };
+    let snapshot: ObservedFlowSnapshot = {
+      ...observed,
+      snapshot: {
+        ...observed.snapshot, open: { fleet: 25, operator: 0, total: 25 },
+        stages: { ...observed.snapshot.stages, fleet: { ...observed.snapshot.stages.fleet, failing: 0 } },
+      },
+      inFlight: { build: 0, review: 8, fix: 0 },
+    };
+    const hostWorkerBudget = DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget;
+    const first = now - minute;
+    readSweepFlowPlan({ location, now: first, hostWorkerBudget, wipLimit: base.wipLimit,
+      snapshots: [{ ...snapshot, snapshot: { ...snapshot.snapshot, publishedAt: new Date(first).toISOString() } }] });
+    const pinned = readSweepFlowPlan({ location, now, hostWorkerBudget, wipLimit: base.wipLimit, snapshots: [snapshot] });
+    assert.deepEqual(pinned?.instances[0]?.shares, { build: 0, review: 8, fix: 0 });
+    assert.ok(pinned);
+
+    const start = (id: string) => {
+      assert.ok(held, `${surface} must wait for a slot`);
+      started.push(id);
+      stopped = true;
+    };
+    let waits = 0;
+    await runDaemon(plan, {
+      ...hostIndependentDaemonDeps(),
+      now: () => new Date(flowNow),
+      readFlowAllocation: () => ({ snapshots: [snapshot], unreadable_snapshots: 0 }),
+      flowAllocationInstance: "core", flowAllocationLocation: location, flowAllocationPolicyPath: policyPath,
+      openPrCount: () => base.openPrCount,
+      checkHeavyNewBuild: () => {
+        if (injected || flowNow === now) return undefined;
+        if (surface === "late occupancy" || surface === "busy lock") injected = true;
+        if (surface === "late occupancy") snapshot = { ...snapshot, inFlight: { build: 8, review: 0, fix: 0 } };
+        if (surface === "busy lock") {
+          busyLock = new DatabaseSync(join(dir, ".admission-lock.sqlite"));
+          busyLock.exec("BEGIN IMMEDIATE");
+        }
+        return undefined;
+      },
+      refreshMerged: () => () => false,
+      checkStop: () => stopped || waits > 10 ? "fixture finished" : undefined,
+      sleep: async () => {
+        waits++;
+        if (held) {
+          flowNow = pinned.expiresAt + 1;
+          snapshot = {
+            ...observed,
+            snapshot: { ...observed.snapshot, publishedAt: new Date(pinned.expiresAt).toISOString(), runnableTasks: 100 },
+          };
+        }
+      },
+      log: (step, fields) => {
+        if ((step === "console.kick_held" || step === "target_job.capacity_deferred") && fields?.reason === "flow allocation") {
+          assert.equal(pending, true);
+          assert.deepEqual(started, []);
+          held = true;
+        }
+        if (step === "daemon.admission_held" && fields?.task === taskId && injected) {
+          assert.equal(pending, true);
+          assert.match(String(fields.reason), surface === "busy lock" ? /admission-lock-held/ : /flow allocation/);
+          refusedAtStart = true;
+          busyLock?.close();
+          busyLock = undefined;
+          snapshot = { ...snapshot, inFlight: { build: 0, review: 0, fix: 0 } };
+        }
+      },
+      runOne: async id => {
+        assert.equal(managed, false);
+        start(id);
+        return { taskId: id, runId: id, verdict: "merged", merged: true, costUsd: 0 };
+      },
+      ...(!managed ? {
+        pendingKicks: () => pending ? [kick] : [],
+        clearKick: () => { pending = false; },
+      } : {
+        pendingTargetJobs: () => pending ? [kick] : [],
+        runTargetJob: async (_kick, _deps, onDispatch) => {
+          onDispatch?.();
+          start(taskId);
+          pending = false;
+          return { state: "ended" as const };
+        },
+      }),
+    }, { ...base, max: 1 });
+    assert.equal(held, true);
+    if (surface === "late occupancy" || surface === "busy lock") assert.equal(refusedAtStart, true, surface);
+    assert.deepEqual(started, [taskId]);
+    assert.equal(pending, false, "only the accepted start consumes the request");
   }
 });
