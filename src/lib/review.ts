@@ -29,6 +29,7 @@ import { observeProofFileInside, type ProofFileObservation } from "./proof-file-
 import { BYTE_GREP_DIALECT, decodeFileStatePath, executeFileStateCheckAsync, FILE_STATE_DIALECT, parseByteGrep, parseFileStateCheck, type FileStateCheck, type TrackedGrep } from "./file-state-proof.js";
 import { appendLedger } from "./ledger.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
+import { classifyPreflightOutput } from "./retro-preflight.js";
 import { combinedStatusRestArgs, prStateFromRest, singlePrRestArgs, type GhApiFetcher, type RestPullRow } from "./open-prs-rest.js";
 // W1-T2895: review.ts imports "src/lib/plan-scope" through the leaf module below.
 import { isInPlanScope } from "./plan-scope.js";
@@ -1219,6 +1220,9 @@ export interface WhitelistedProof {
   failureOutput?: string;
   /** Just the output tail of a run graded `"fail"` (no argv/exit header) — {@link recordFailureTail} writes it. */
   failureTail?: string;
+  /** W1-T15302: true when a node:test run graded `"fail"` printed a complete summary naming no failing test and at
+   *  least one cancelled one (a timeout or abort), read from its full output by {@link classifyPreflightOutput}. */
+  cancellationOnly?: boolean;
   /** Actual executor readings, retained when its result or error is replayed. */
   executionLoad?: ProofLoadRecord;
   proofText?: string;
@@ -3706,6 +3710,14 @@ function purePathTestFiles(whitelisted: WhitelistedProof): string[] {
   return [whitelisted.label];
 }
 
+/** W1-T15302: both load1 and CPU pressure were read at start and end, and both are higher at the end. */
+function loadRoseDuring(load: ProofLoadRecord | undefined): boolean {
+  const { start, end } = load ?? { start: {}, end: {} };
+  return start.load1 !== undefined && end.load1 !== undefined && end.load1 > start.load1 &&
+    start.cpuPsiSomeAvg10Pct !== undefined && end.cpuPsiSomeAvg10Pct !== undefined &&
+    end.cpuPsiSomeAvg10Pct > start.cpuPsiSomeAvg10Pct;
+}
+
 /** Hosted CI must cover every file a named proof can run; a title is never a CI file key. */
 function hostedCiPassedProofFiles(
   proof: WhitelistedProof, cwd: string, hosted: ReviewEvidence["hostedCiFilePassed"],
@@ -4168,6 +4180,7 @@ export function execWhitelistedProof(
   args = withProofJudge(whitelisted, args, cwd, preflightFiles);
   delete whitelisted.failureOutput;
   delete whitelisted.failureTail;
+  delete whitelisted.cancellationOnly;
   // A replayed (async) run was already spawned with its own owned cache, released and recorded by that caller.
   if (!deps.cacheSettled) delete whitelisted.proofCacheRelease;
   const cache = deps.cacheSettled ? undefined : ownedVitestCache(whitelisted, cwd, args);
@@ -4176,8 +4189,11 @@ export function execWhitelistedProof(
     try { return spawn(whitelisted.command, args, cwd, timeoutMs); }
     finally { releaseOwnedCache(whitelisted, cache); }
   };
-  const recordFailure = (status: number, stdout: string, stderr = ""): "fail" => {
+  const recordFailure = (status: number, stdout: string, stderr = "", complete = true): "fail" => {
     recordFailureTail(whitelisted, shownArgs, status, stdout, stderr);
+    if (complete && whitelisted.kind === "test" && whitelisted.runner !== "vitest" && nodeTestRunCancellationOnly(`${stdout}\n${stderr}`)) {
+      whitelisted.cancellationOnly = true;
+    }
     return "fail";
   };
   try {
@@ -4188,7 +4204,7 @@ export function execWhitelistedProof(
       : undefined;
     if (whitelisted.nameFiltered) {
       const outcome = vitestNameFiltered ? vitestNameFilteredOutcome(stdout) : nameFilteredOutcome(stdout);
-      if (unfinished !== undefined && (outcome === "pass" || outcome === "no-match")) return recordFailure(0, `${stdout}\n${unfinished}`);
+      if (unfinished !== undefined && (outcome === "pass" || outcome === "no-match")) return recordFailure(0, `${stdout}\n${unfinished}`, "", false);
       if (outcome === "fail") return recordFailure(0, stdout);
       if (outcome === "cannot-load" && !deps.loadRetried) {
         recordLoadError(whitelisted, stdout);
@@ -4201,7 +4217,7 @@ export function execWhitelistedProof(
       }
       return cacheAwareProofResult(whitelisted, outcome);
     }
-    if (unfinished !== undefined) return recordFailure(0, `${stdout}\n${unfinished}`);
+    if (unfinished !== undefined) return recordFailure(0, `${stdout}\n${unfinished}`, "", false);
     // W1-T3208: a dialect grep's own compiled pattern/path names the exact self-declaration text to
     // exclude. `dialectGrepTargetPath` returning a path
     // confirms both the dialect shape (not the legacy fenced, author-selected argv) AND that
@@ -4279,6 +4295,14 @@ export const PROOF_FAILURE_EXCERPT_CHARS = 3000;
  *  the run printed nothing. */
 export function proofFailureTail(stdout: string, stderr = ""): string {
   return formatTail(stdout, stderr, PROOF_FAILURE_EXCERPT_LINES, PROOF_FAILURE_EXCERPT_CHARS);
+}
+
+/** W1-T15302: a node:test run that FINISHED (printed `# tests N`), with no failing test, `# fail 0` where printed, and
+ *  at least one cancelled test — it timed out or was aborted, it never asserted and failed. */
+export function nodeTestRunCancellationOnly(output: string): boolean {
+  const run = classifyPreflightOutput(output);
+  return run.hasSummary && run.failingTests.length === 0 && !/^# fail [1-9]\d*$/m.test(output) &&
+    (run.cancelledTests.length > 0 || (run.cancelledCount ?? 0) > 0);
 }
 
 /** Record a graded-`"fail"` run's own output on the proof: the full excerpt as `failureOutput` and the bare output
@@ -5265,6 +5289,14 @@ export function judgeCriterion(
             proofExec = "not_yet_built";
             proofSkip = "forward-reference";
             reason = filingForwardReason(reason, whitelisted, filingTarget);
+          } else if (
+            hostedCiPassedProofFiles(whitelisted, execCtx.cwd, execCtx.hostedCiFilePassed) &&
+            whitelisted.cancellationOnly === true && loadRoseDuring(proofLoad)
+          ) {
+            // W1-T15302: a run that only TIMED OUT while load and CPU pressure both rose concluded nothing, however low it
+            // started; an assertion failure still falls to the arm below.
+            inconclusiveUnderLoad("timed out while host load rose (load1 and CPU pressure both higher at its end); hosted CI " +
+              "passed the same file at this head");
           } else if (
             hostedCiPassedProofFiles(whitelisted, execCtx.cwd, execCtx.hostedCiFilePassed) &&
             // A failure that REPRODUCES with the proof starting below the load the prior review recorded is conclusive.
@@ -6586,7 +6618,8 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
   // Two maps rather than one sentinel-bearing map: a cached THROW and a cached "no-match" must not be distinguishable
   // only by a value that could itself be a legitimate result.
   const returned = new Map<string, {
-    outcome: ReturnType<ProofExecutor>; failureOutput?: string; failureTail?: string; load: ProofLoadRecord;
+    outcome: ReturnType<ProofExecutor>; failureOutput?: string; failureTail?: string; cancellationOnly?: boolean;
+    load: ProofLoadRecord;
   }>();
   const thrown = new Map<string, { error: unknown; load: ProofLoadRecord }>();
   let uniqueRuns = 0;
@@ -6608,6 +6641,7 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
         const prior = returned.get(key)!;
         whitelisted.failureOutput = prior.failureOutput;
         whitelisted.failureTail = prior.failureTail;
+        whitelisted.cancellationOnly = prior.cancellationOnly;
         whitelisted.executionLoad = prior.load;
         return prior.outcome;
       }
@@ -6618,7 +6652,8 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
         const outcome = exec(whitelisted, cwd);
         const load = whitelisted.executionLoad ?? { start, end: sample() };
         whitelisted.executionLoad = load;
-        returned.set(key, { outcome, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail, load });
+        returned.set(key, { outcome, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail,
+          cancellationOnly: whitelisted.cancellationOnly, load });
         return outcome;
       } catch (e) {
         const load = whitelisted.executionLoad ?? { start, end: sample() };
@@ -6643,7 +6678,8 @@ interface AsyncProofExecutionObservation {
 export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () => HostLoadSample = sampleHostLoad): AsyncProofExecutor &
   Pick<ProofExecutionMemo, "uniqueRuns" | "reuses"> & { observations: () => readonly AsyncProofExecutionObservation[] } {
   type Observation = ({ outcome: ReturnType<ProofExecutor>; matchedLines?: string[];
-    loadError?: string; failureOutput?: string; failureTail?: string } | { error: unknown }) & { load: ProofLoadRecord };
+    loadError?: string; failureOutput?: string; failureTail?: string; cancellationOnly?: boolean } | { error: unknown }) &
+    { load: ProofLoadRecord };
   const observations = new Map<string, Promise<Observation>>();
   const records: AsyncProofExecutionObservation[] = [];
   let uniqueRuns = 0, reuses = 0;
@@ -6658,7 +6694,8 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
         record.outcome = outcome;
         record.load = whitelisted.executionLoad ?? { start, end: sample() };
         return { outcome, matchedLines: whitelisted.matchedLines?.slice(), loadError: whitelisted.loadError,
-          failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail, load: record.load };
+          failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail,
+          cancellationOnly: whitelisted.cancellationOnly, load: record.load };
       } catch (error) {
         record.error = String((error as Error)?.message ?? error).slice(0, STATUS_DESC_MAX);
         record.load = whitelisted.executionLoad ?? { start, end: sample() };
@@ -6692,6 +6729,7 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
     whitelisted.loadError = prior.loadError;
     whitelisted.failureOutput = prior.failureOutput;
     whitelisted.failureTail = prior.failureTail;
+    whitelisted.cancellationOnly = prior.cancellationOnly;
     return prior.outcome;
   };
   return Object.assign(memo, { uniqueRuns: () => uniqueRuns, reuses: () => reuses,
@@ -7167,7 +7205,8 @@ function proofRecordMark(): ProofRecordMark {
 }
 
 export type ProofObservation =
-  | { outcome: ReturnType<ProofExecutor>; matchedLines?: string[]; loadError?: string; failureOutput?: string; failureTail?: string; load?: ProofLoadRecord }
+  | { outcome: ReturnType<ProofExecutor>; matchedLines?: string[]; loadError?: string; failureOutput?: string; failureTail?: string;
+      cancellationOnly?: boolean; load?: ProofLoadRecord }
   | { error: unknown; load?: ProofLoadRecord };
 
 /** One settled execution of a fold: what the fold stores under its key, its run time and its install wait. */
@@ -7194,6 +7233,7 @@ export async function runPendingProofExecutions(
         observation = {
           outcome, matchedLines: whitelisted.matchedLines, loadError: whitelisted.loadError, failureOutput: whitelisted.failureOutput,
           failureTail: whitelisted.failureTail, load: whitelisted.executionLoad,
+          ...(whitelisted.cancellationOnly ? { cancellationOnly: true } : {}),
         };
       } catch (error) {
         // Preserve this exact proof error for the next deterministic verdict fold.
@@ -7350,6 +7390,7 @@ export async function judgeReviewAsync(
         whitelisted.loadError = prior.loadError;
         whitelisted.failureOutput = prior.failureOutput;
         whitelisted.failureTail = prior.failureTail;
+        whitelisted.cancellationOnly = prior.cancellationOnly;
         return prior.outcome;
       }
       pending.set(key, { whitelisted, cwd });
