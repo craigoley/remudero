@@ -34629,6 +34629,8 @@ function planLaneBoundForPass(deps: SweepDeps, policy: SweepPolicy, eligible: nu
   return derived;
 }
 const planOnlyHeadDiffs = new Map<number, { headSha: string; planOnly: boolean | undefined }>();
+const planOnlyHeadDiffReads = new Map<string, Promise<void>>();
+const unreadPlanDiffFailuresInRun = new Set<string>();
 
 function rememberPlanLaneEvidence(prNumber: number, headSha: string): void {
   const previous = planOnlyHeadDiffs.get(prNumber);
@@ -34649,31 +34651,49 @@ function planLaneNeedsHeadDiff(pr: Pick<OpenPrView, "planFilingSource">): boolea
 
 /** Coalesces reads for an unverified head. Failed or timed-out reads leave the next pass free to retry. */
 export async function resolveUnreadPlanLanes(
-  openPrs: readonly OpenPrView[], deps: Pick<SweepDeps, "readPrHeadDiff">, policy: SweepPolicy, now: number,
+  openPrs: readonly OpenPrView[], deps: Pick<SweepDeps, "readPrHeadDiff"> & Partial<Pick<SweepDeps, "runId">>, policy: SweepPolicy, now: number,
 ): Promise<void> {
   const readDiff = deps.readPrHeadDiff;
   if (readDiff === undefined) return;
-  const unread = openPrs.filter((pr) => planLaneNeedsHeadDiff(pr) &&
-    planOnlyHeadDiffs.get(pr.prNumber)?.headSha !== pr.headSha &&
-    isReviewLaneDisposition(deriveDisposition(pr, policy, now).disposition));
+  const unreadByHead = new Map<string, OpenPrView>();
+  for (const pr of openPrs) {
+    const runHeadKey = typeof deps.runId === "string" ? `${deps.runId}:${pr.prNumber}:${pr.headSha}` : undefined;
+    if (!planLaneNeedsHeadDiff(pr) || planOnlyHeadDiffs.get(pr.prNumber)?.headSha === pr.headSha ||
+        (runHeadKey !== undefined && unreadPlanDiffFailuresInRun.has(runHeadKey)) ||
+        !isReviewLaneDisposition(deriveDisposition(pr, policy, now).disposition)) continue;
+    const key = `${pr.prNumber}:${pr.headSha}`;
+    if (!unreadByHead.has(key)) unreadByHead.set(key, pr);
+  }
+  const unread = [...unreadByHead.values()];
   const reads = unread.map(pr => {
+    const key = `${pr.prNumber}:${pr.headSha}`;
+    const runHeadKey = typeof deps.runId === "string" ? `${deps.runId}:${pr.prNumber}:${pr.headSha}` : undefined;
+    const existing = planOnlyHeadDiffReads.get(key);
+    if (existing !== undefined) return existing;
     const pending = { headSha: pr.headSha, planOnly: undefined };
     planOnlyHeadDiffs.set(pr.prNumber, pending);
-    return { pr, pending };
+    const work = (async (): Promise<void> => {
+      try {
+        const planOnly = planOnlyDiff(await readDiff(pr));
+        if (planOnlyHeadDiffs.get(pr.prNumber) === pending) planOnlyHeadDiffs.set(pr.prNumber, { headSha: pr.headSha, planOnly });
+      } catch {
+        // An unread diff decides nothing. Keep a newer head or the reviewer's own exact classification.
+        if (runHeadKey !== undefined) unreadPlanDiffFailuresInRun.add(runHeadKey);
+        if (planOnlyHeadDiffs.get(pr.prNumber) === pending) planOnlyHeadDiffs.delete(pr.prNumber);
+      } finally {
+        if (planOnlyHeadDiffReads.get(key) === work) planOnlyHeadDiffReads.delete(key);
+      }
+    })();
+    planOnlyHeadDiffReads.set(key, work);
+    return work;
   });
-  await Promise.all(reads.map(async ({ pr, pending }) => {
-    try {
-      const planOnly = planOnlyDiff(await readDiff(pr));
-      if (planOnlyHeadDiffs.get(pr.prNumber) === pending) planOnlyHeadDiffs.set(pr.prNumber, { headSha: pr.headSha, planOnly });
-    } catch {
-      // An unread diff decides nothing. Keep a newer head or the reviewer's own exact classification.
-      if (planOnlyHeadDiffs.get(pr.prNumber) === pending) planOnlyHeadDiffs.delete(pr.prNumber);
-    }
-  }));
+  await Promise.all(reads);
 }
 
 export function resetPlanLaneHeadDiffs(): void {
   planOnlyHeadDiffs.clear();
+  planOnlyHeadDiffReads.clear();
+  unreadPlanDiffFailuresInRun.clear();
 }
 
 /** W1-T14903 — a review of a head that already carries a review verdict (a re-review, not a first judgment): a

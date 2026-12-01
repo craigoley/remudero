@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { judgeReview, unmetReviewCriteria, type ReviewEvidence } from "#src/lib/review.js";
+import { judgeReview, planOnlyDiff, unmetReviewCriteria, type ReviewEvidence } from "#src/lib/review.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const FILE = "test/review/the-future-filing-proof.test.ts";
@@ -23,6 +23,21 @@ const CRITERIA = [{
   claim: "Reconcile the stabilized production cache entries and verify transaction ordering.",
   proof: "unit test: " + FILE,
 }];
+
+test("plan-only classification reads paths with a space and metadata-only changes", () => {
+  const path = "plan/future b/W1-T900331.yaml";
+  const contentDiff = [
+    `diff --git a/${path} b/${path}`,
+    "--- /dev/null", `+++ b/${path}`, "@@ -0,0 +1 @@", "+- id: W1-T900331",
+  ].join("\n");
+  const modeOnlyDiff = [
+    `diff --git a/${path} b/${path}`,
+    "old mode 100644", "new mode 100755",
+  ].join("\n");
+  assert.equal(planOnlyDiff(contentDiff), true);
+  assert.equal(planOnlyDiff(modeOnlyDiff), true);
+  assert.equal(planOnlyDiff(modeOnlyDiff.replaceAll("plan/future b/", "src/future b/")), false);
+});
 
 function reviewEvidence(t: TestContext): ReviewEvidence {
   const headCheckoutDir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}plan-filing-review-`));
@@ -53,11 +68,14 @@ test("a clean filing is judged on its record while its build proof is still abse
 
 test("W1-T15331 criterion 2: a plan lint refusal still supplies the filing verdict", (t) => {
   const verdict = judgeReview(CRITERIA, { ...reviewEvidence(t),
+    criteriaFromTaskRecord: false,
     planLint: { ran: true, label: "fixture plan lint", checked: 1, violations: ["the task record has no allowed priority"] },
+    execProof: () => "fail",
   });
   assert.equal(verdict.state, "failure");
   assert.equal(verdict.floorState, "failure");
   assert.match(verdict.summary, /^remudero-review: FAIL .*lint-plan: the task record has no allowed priority/);
+  assert.match(verdict.summary, /unmet:/);
 });
 
 test("a mixed change must still prove the work at its own head", (t) => {
