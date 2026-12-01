@@ -249,6 +249,7 @@ import {
   judgeReviewAsync,
   parseAcceptanceBlock,
   parseWhitelistedProof,
+  resolveProofTestPath,
   planOnlyDiff,
   proofChildEnv,
   proofSandboxArgv,
@@ -14327,7 +14328,11 @@ export interface ReviewReuseReach {
 export function mainDeltaReachingReview(reach: ReviewReuseReach): { counted: string[]; complete: boolean } {
   const reached = new Set([...reach.prFiles, ...reach.proofTargetPaths, ...reach.proofTestFiles]);
   for (const file of reach.proofTestFiles) for (const dep of reach.closure?.get(file) ?? []) reached.add(dep);
-  const counted = reach.mainChangedFiles.filter((path) => reached.has(path));
+  // A proof may grep a directory: every changed path under a proof target is reached too.
+  const dirs = reach.proofTargetPaths.map((path) => path.replace(/\/+$/, ""));
+  const wholeTree = dirs.some((dir) => dir === "" || dir === ".");
+  const counted = reach.mainChangedFiles.filter((path) =>
+    wholeTree || reached.has(path) || dirs.some((dir) => path.startsWith(`${dir}/`)));
   const complete = reach.proofTestsComplete !== false && reach.mainChangedFiles.length < GITHUB_COMPARE_FILES_LISTED &&
     reach.proofTestFiles.every((file) => reach.closure?.has(file) === true);
   return { counted, complete };
@@ -14389,11 +14394,37 @@ export function reviewReuseReachReader(input: {
     const proofTitleFiles: string[] = [];
     let proofTestsComplete = true;
     for (const criterion of task.acceptance ?? []) {
-      const parsed = parseWhitelistedProof(criterion.proof ?? "");
+      const proof = criterion.proof ?? "";
+      // The review resolves a cited test path that moved (basename fallback) in the tree it judges: the new merge base,
+      // and this checkout. Every path either side can run counts, the cited one too; an unresolved citation is incomplete.
+      let resolvedProof = proof;
+      let cited: string | undefined;
+      let resolvedSomewhere = false;
+      for (const tree of [currentMergeBaseSha, undefined]) {
+        let resolved: ReturnType<typeof resolveProofTestPath>;
+        try {
+          resolved = resolveProofTestPath(proof, input.repoRoot, tree === undefined ? {} : { tree });
+        } catch {
+          // An unreadable tree resolves nothing there; the other tree, or the PR's own files, may still.
+          continue;
+        }
+        if (resolved.cited === undefined) break;
+        cited = repoPath(resolved.cited);
+        proofTargetSet.add(cited);
+        if (resolved.resolution === undefined || !("path" in resolved.resolution)) continue;
+        resolvedSomewhere = true;
+        proofTargetSet.add(repoPath(resolved.resolution.path));
+        if (resolved.proof !== proof) resolvedProof = resolved.proof;
+      }
+      // A citation that neither tree nor the PR's own files resolve leaves the reach incomplete, never complete.
+      if (cited !== undefined && !resolvedSomewhere && !facts.prFiles.includes(cited)) proofTestsComplete = false;
+      const parsed = parseWhitelistedProof(resolvedProof);
       if (parsed === null) continue;
       if (parsed.kind === "grep") {
-        const target = parsed.args.at(-1);
-        if (target !== undefined && target !== "--") proofTargetSet.add(repoPath(target));
+        // A house `grep:` proof names one target. A fenced argv may name several files (or directories): every
+        // operand that is not an option counts. The pattern operand rides along; a path main never changes costs nothing.
+        const operands = parsed.authorSelectedArgv === true ? parsed.args.filter((arg) => !arg.startsWith("-")) : [parsed.args.at(-1)];
+        for (const operand of operands) if (operand !== undefined && operand !== "--") proofTargetSet.add(repoPath(operand));
         continue;
       }
       if (parsed.nameFiltered !== true) {

@@ -130,6 +130,49 @@ test("W1-T15392 criterion 1: a judged path main reached keeps the passed verdict
     "every proof target compares in the repo-relative form GitHub compare uses");
   assert.deepEqual(mainDeltaReachingReview(dottedBuilt!), { counted: ["src/lib/review.ts", "src/lib/target.ts"], complete: true },
     "THE CLAIM: a ./-prefixed grep target main changed is a reach, never counted_paths=[]");
+
+  // Every operand the review's own parser resolves counts: a cited suite that moved (the review's basename fallback
+  // runs the moved file), each file of a fenced multi-file grep, and every path under a grepped directory.
+  const movedSuite = "test/an-old-home/a-reviewer-that-cannot-see-the-repo-posts-no-verdict.test.ts";
+  const operandsBody = [
+    "## Acceptance",
+    "- claim: \"a grep citing a suite that moved\"",
+    `  proof: "grep: needle in ${movedSuite}"`,
+    "- claim: \"a fenced grep over two files\"",
+    "  proof: \"`grep -n needle src/lib/review.ts src/lib/sweep.ts`\"",
+    "- claim: \"a fenced grep over a directory\"",
+    "  proof: \"`grep -rn needle src/cli/`\"",
+  ].join("\n");
+  const operandReach = (mainChangedFiles: string[]) => reviewReuseReachReader({
+    plan: { tasks: [] } as unknown as Plan,
+    repoRoot: process.cwd(),
+    readFacts: () => ({ mainChangedFiles, prFiles: ["src/lib/feature.ts"], blobFallbackPaths: [] }),
+    readTestImportClosure: async (_pr, files) => new Map(files.map((file) => [file, new Set([file])])),
+  })({ ...refreshed, body: operandsBody } as OpenPrView, "b".repeat(40), "c".repeat(40));
+  for (const changed of [suite, "src/lib/sweep.ts", "src/lib/review.ts", "src/cli/commands/sweep.ts"]) {
+    const built = await operandReach([changed, "docs/unrelated.md"]);
+    assert.deepEqual(mainDeltaReachingReview(built!), { counted: [changed], complete: true },
+      `THE CLAIM: main changing ${changed} reaches a proof operand, so the proofs re-run`);
+  }
+  assert.ok((await operandReach([]))!.proofTargetPaths.includes(movedSuite), "the cited path counts beside the resolved one");
+  const unresolved = await reviewReuseReachReader({
+    plan: { tasks: [] } as unknown as Plan,
+    repoRoot: process.cwd(),
+    readFacts: () => ({ mainChangedFiles: ["docs/unrelated.md"], prFiles: [], blobFallbackPaths: [] }),
+    readTestImportClosure: async (_pr, files) => new Map(files.map((file) => [file, new Set([file])])),
+  })({ ...refreshed, body: "## Acceptance\n- claim: \"a suite nowhere\"\n  proof: \"grep: needle in test/nowhere/no-such-suite.test.ts\"" } as OpenPrView,
+    "b".repeat(40), "c".repeat(40));
+  assert.deepEqual(mainDeltaReachingReview(unresolved!), { counted: [], complete: false },
+    "a citation no tree resolves is incomplete, so the proofs still re-run");
+  const ownSuite = await reviewReuseReachReader({
+    plan: { tasks: [] } as unknown as Plan,
+    repoRoot: process.cwd(),
+    readFacts: () => ({ mainChangedFiles: ["docs/unrelated.md"], prFiles: ["test/nowhere/no-such-suite.test.ts"], blobFallbackPaths: [] }),
+    readTestImportClosure: async (_pr, files) => new Map(files.map((file) => [file, new Set([file])])),
+  })({ ...refreshed, body: "## Acceptance\n- claim: \"the PR's own new suite\"\n  proof: \"grep: needle in test/nowhere/no-such-suite.test.ts\"" } as OpenPrView,
+    "b".repeat(40), "c".repeat(40));
+  assert.deepEqual(mainDeltaReachingReview(ownSuite!), { counted: [], complete: true },
+    "a suite the PR itself adds resolves in the PR, so an unreached main delta still reuses the verdict");
 });
 
 test("W1-T15392 criterion 2: an own-diff change still gets a full review", () => {
