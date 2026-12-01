@@ -1,7 +1,7 @@
 import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from "./dependency-main-identity.js";
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
 import { registerProcessExitLatch } from "./process-exit-latches.js";
-import { findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
+import { composeSecondaryPlan, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
 import type { OpsCatalogShadowInput } from "./ops-catalog-source.js";
 import { clearanceBound, fixDispatchCauseProbe, fixDispatchRefusalClass } from "./stuck-state-gardener.js";
 import { planDestinationRepository, resolvePlanDestination, type PlanDestinationRepository } from "./plan-destination.js";
@@ -2949,6 +2949,18 @@ export function withSweepTaskReaders<Args extends unknown[], Result>(
     };
     return sweepTaskReaders.run({ ...readers, reviewExpedite }, sweep, ...args);
   };
+}
+
+/** Use the daemon's selected catalog snapshot for the actual judge input and the child envelope's digest. */
+export function sweepPlanContext(publicPlan: Plan, stateDir: string): Plan {
+  const ops = sweepTaskReaders.getStore()?.opsCatalogForContract;
+  if (ops === undefined) return publicPlan;
+  const destination = planDestinationRepository(stateDir);
+  if (destination.outcome !== "named" || ops.repository !== `${destination.owner}/${destination.repo}`) return publicPlan;
+  const snapshot = ops.current();
+  if (snapshot?.outcome !== "ok" || snapshot.plan === undefined || snapshot.lastGood !== undefined) return publicPlan;
+  const composition = composeSecondaryPlan(publicPlan, snapshot.plan);
+  return composition.outcome === "ok" ? composition.plan : publicPlan;
 }
 
 function reviewExpediteReason(pr: OpenPrView): string | undefined {
@@ -18852,6 +18864,8 @@ export interface SweepDeps {
    *  Production wires {@link riskJudgeHandedOffHead}; omitted, such a head is held, never armed. */
   judgeHandedOffHead?: (pr: OpenPrView, signal?: AbortSignal) => Promise<HandedOffHeadJudgment>;
   planContextDigestFor?: (pr: OpenPrView) => string | undefined;
+  /** Ops fix envelopes bind to the entire task record, while the risk judge keeps its text-only key. */
+  fixTaskContextDigestFor?: (pr: OpenPrView) => string | undefined;
   /** W1-T5523 — where that judgment runs: off the pass, capped and bounded. Omitted, the process-wide
    *  pool, so the dedup and the cap span every pass and both sweep entrypoints. */
   handedOffHeadJudgments?: HandedOffHeadJudgmentPool;
@@ -23244,7 +23258,7 @@ export interface FixDispatchEnvelope {
   fixAdmissionLockDir?: string;
   /** W1-T13991: the dispatching sweep's holder of the PR's admission lock, which the child adopts in place. */
   fixAdmissionOwner?: InflightLockInfo;
-  /** The canonical task context the sweep saw (`planContextDigestFor`); a child that reads another one refuses. */
+  /** The task context the sweep saw; a child that reads another one refuses. */
   planContextDigest?: string;
   dedupeKey?: string;
 }
@@ -23276,12 +23290,16 @@ export function readFixDispatchEnvelope(raw: unknown): FixDispatchEnvelope | und
   return e as FixDispatchEnvelope;
 }
 
+type FixDispatchTask = { found: false } | {
+  found: true; merged: boolean; retired: boolean; contextDigest?: string; requiresContextDigest?: true;
+};
+
 /** What the fix-dispatch child reads live and rebuilds; a port that cannot answer makes the recheck refuse. */
 export interface FixDispatchChildPorts {
   /** The PR now, or `undefined` when it cannot be read. */
   readLivePr: (prUrl: string) => Promise<{ state: string; merged?: boolean; headSha?: string } | undefined>;
   /** The canonical plan's task now: `found: false` when the plan has no such task; a plan that cannot be read throws. */
-  readTask: (taskId: string) => { found: false } | { found: true; merged: boolean; retired: boolean; contextDigest?: string };
+  readTask: (taskId: string) => FixDispatchTask | Promise<FixDispatchTask>;
   /** The fleet hold on worker admission now (STOP, PAUSE), or `undefined` when none holds. */
   hold: () => string | undefined;
   claimFixAdmission: NonNullable<SweepDeps["claimFixAdmission"]>;
@@ -23371,9 +23389,12 @@ export async function recheckFixDispatch(
     }
     const taskId = envelope.pr.taskId;
     if (taskId !== undefined) {
-      const task = timed("child-task", () => ports.readTask(taskId));
+      const task = await timed("child-task", () => ports.readTask(taskId));
       if (task.found && task.merged) return refuse(`task ${taskId} is already merged`);
       if (task.found && task.retired) return refuse(`task ${taskId} is retired`);
+      if (task.found && task.requiresContextDigest && envelope.planContextDigest === undefined) {
+        return refuse(`task ${taskId}'s canonical context was unavailable when the sweep decided`);
+      }
       if (envelope.planContextDigest !== undefined && (!task.found || task.contextDigest !== envelope.planContextDigest)) {
         return refuse(`task ${taskId}'s canonical context changed since the sweep decided`);
       }
@@ -27225,7 +27246,7 @@ async function runSweepPinned(
       envelope = buildFixDispatchEnvelope(pr, withDispatchCauseProgress(pr, evidence), { fixKey: claim.fixKey, decidedAtMs: deps.now?.() ?? systemClock.now(),
         admissionSinceMs: claim.control.admissionSinceMs, fixAdmissionLockDir: deps.fixAdmissionLockDir,
         ...(heldAdmission === undefined ? {} : { fixAdmissionOwner: heldAdmission.lock.owner }),
-        planContextDigest: deps.planContextDigestFor?.(pr), dedupeKey });
+        planContextDigest: (deps.fixTaskContextDigestFor ?? deps.planContextDigestFor)?.(pr), dedupeKey });
     } catch (error) {
       log("sweep.fix.child_envelope_refused", { pr_number: pr.prNumber, head_sha: pr.headSha, error: String((error as Error)?.message ?? error) });
       return false;
