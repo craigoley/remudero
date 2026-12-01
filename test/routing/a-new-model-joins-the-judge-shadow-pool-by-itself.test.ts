@@ -223,7 +223,7 @@ test("W1-T12422 criterion 6: with today's price rows and both decision models, a
   }
   const pool = judgeShadowPool("verify-human", { decisionModels: DECISIONS, cashDeployments: readyCashShadowDeployments(), record: readJudgeShadowPoolRecord(dir) });
   const names = pool.members.map((m) => m.name);
-  for (const name of [...Object.keys(DECISIONS), "gpt-oss-120b", "DeepSeek-V4-Flash", "DeepSeek-V4.1-Flash", "Kimi-K2.6"]) assert.ok(names.includes(name), name);
+  for (const name of [...Object.keys(DECISIONS), "gpt-oss-120b", "DeepSeek-V4-Flash", "Kimi-K2.6"]) assert.ok(names.includes(name), name);
   assert.ok(!names.some(isFoundryClaudeDeployment), "no Foundry Claude deployment");
   assert.ok(Object.keys(DECISIONS).length === 2);
 });

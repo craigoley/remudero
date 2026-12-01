@@ -146,7 +146,8 @@ test("implementPromptParts feeds the SAME five named context parts renderImpleme
   // used/refused earlier in the run, not injected knowledge. This list is the manifest's
   // contract, so a new part MUST be added here or the fingerprint stops describing what the
   // worker received; W1-T2761's edit above set that precedent.
-  assert.deepEqual(names, ["doctrine", "rule_headlines", "task_claims", "recon", "operator_notes", "matched_learnings", "skills", "capability_context", "admitted_outside_files", "task_body"]);
+  // W1-T15530 adds `reviewer_rubric` after `rule_headlines`: stable text that changes only with the review rubric.
+  assert.deepEqual(names, ["doctrine", "rule_headlines", "reviewer_rubric", "task_claims", "recon", "operator_notes", "matched_learnings", "skills", "capability_context", "admitted_outside_files", "task_body"]);
 
   const manifest = buildPromptManifest(parts);
   assert.equal(manifest.find((r) => r.name === "recon")?.present, true);
