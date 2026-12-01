@@ -2612,6 +2612,25 @@ export function fixServedArm(receipt: Record<string, unknown>, result: { provide
   return { provider: typeof receipt.provider === "string" ? receipt.provider : result.provider, model: result.servedModel };
 }
 
+/**
+ * W1-T15387: one follow-up spawn that reuses the round's learned arms (the commit-line re-ask, a self-check turn, a
+ * reproduction turn). Each such spawn draws its own decision, and one the learner stood aside for waits in `pending`
+ * for the arm that served, so every spawn settles it: with the served arm when it spawned, with none when it did not
+ * or threw. Without this only the round's first spawn wrote its fix.routing_decision row.
+ */
+export async function settledFollowUpSpawn<T extends { kind: string }>(learned: FixLearnedArms | undefined,
+  receipt: { ledgerFields: (result: WorkerResult) => Record<string, unknown> }, spawn: Promise<T>): Promise<T> {
+  let served: ReturnType<typeof fixServedArm>;
+  try {
+    const outcome = await spawn;
+    const result = outcome.kind === "spawned" ? (outcome as unknown as { result: WorkerResult }).result : undefined;
+    if (result !== undefined) served = fixServedArm(receipt.ledgerFields(result), result);
+    return outcome;
+  } finally {
+    learned?.settle?.(served);
+  }
+}
+
 /** W1-T15387: a `fix.dispatch` row's fields: the PR it was dispatched on, then the writer's own. */
 export function fixDispatchFields(prUrl: string, fields: Record<string, unknown>): Record<string, unknown> {
   return { repair_pr_url: prUrl, ...fields };
@@ -5482,7 +5501,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.say("fix rung: no COMMIT_MESSAGE line in the report — resuming the worker's session once to ask for it");
       const askReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}-ask`, systemClock.now()), fixLaneBenchmarkWork(opts.task, deps.ledgerPath),
         { prUrl: opts.prUrl, roundId });
-      const asked = await host.spawnFixWorkerBounded(
+      const asked = await settledFollowUpSpawn(learnedArms, askReceipt, host.spawnFixWorkerBounded(
         { ...deps, spawn: askReceipt.spawn },
         {
           ...fixArgs,
@@ -5500,7 +5519,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           continuation: workerContinuation(fixResult, prompt, opts.worktreePath),
         },
         { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: (priorCiFailures ?? []).map((f) => f.name) } },
-      );
+      ));
       const answer = asked.kind === "spawned" ? deps.account(asked.result) : undefined;
       deps.log("fix.commit_line_answered", {
         strike: attempt,
@@ -5834,10 +5853,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         try {
           const turnReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}-self-check`,
             systemClock.now()), fixLaneBenchmarkWork(opts.task, deps.ledgerPath), { prUrl: opts.prUrl, roundId });
-          const turn = await host.spawnFixWorkerBounded({ ...deps, spawn: turnReceipt.spawn }, {
+          const turn = await settledFollowUpSpawn(learnedArms, turnReceipt, host.spawnFixWorkerBounded({ ...deps, spawn: turnReceipt.spawn }, {
             ...fixArgs, prompt: [prompt, ...fixSelfCheckUnclearedLines(commitSha, decision.workerItems)].join("\n"),
             resumeSessionId: fixResult.sessionId, continuation: workerContinuation(fixResult, prompt, opts.worktreePath),
-          }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } });
+          }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } }));
           if (turn.kind !== "spawned") return;
           const turnResult = deps.account(turn.result);
           additionalFixCostUsd += turnResult.costUsd ?? 0;
@@ -6331,10 +6350,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         try {
           const turnReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}-reproduction`,
             systemClock.now()), fixLaneBenchmarkWork(opts.task, deps.ledgerPath), { prUrl: opts.prUrl, roundId });
-          const next = await host.spawnFixWorkerBounded({ ...deps, spawn: turnReceipt.spawn }, {
+          const next = await settledFollowUpSpawn(learnedArms, turnReceipt, host.spawnFixWorkerBounded({ ...deps, spawn: turnReceipt.spawn }, {
             ...fixArgs, prompt: followupPrompt, resumeSessionId: previousTurn.sessionId,
             continuation: workerContinuation(previousTurn, followupPrompt, opts.worktreePath),
-          }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } });
+          }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } }));
           if (next.kind !== "spawned") break;
           const result = deps.account(next.result);
           additionalFixCostUsd += result.costUsd ?? 0;

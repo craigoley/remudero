@@ -3,7 +3,7 @@ import { appendFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
-import { fixCommandHelpers, fixDispatchFields, fixServedArm, type FixCommandHost } from "#src/cli/commands/fix.js";
+import { fixCommandHelpers, fixDispatchFields, fixServedArm, settledFollowUpSpawn, type FixCommandHost } from "#src/cli/commands/fix.js";
 import {
   contextualPosterior,
   fixArmEvidence,
@@ -427,4 +427,41 @@ test("W1-T15387 criterion 4: a proof amendment's identity dispatch is no earlier
     "the production reader keeps the identity mark through its projection");
   const body = { ts: at(20), step: "fix.dispatch", task_id: "W1-T73", mode: "body-repair", head_sha: "h" };
   assert.equal(fixArmEvidence([identity, body], NOW, routed).context!.routed.roundBucket, 2, "a real dispatch still counts");
+});
+
+// OBSERVED 2026-12-01 review of cbf46f4c7: the commit-line re-ask, self-check and reproduction turns reuse the round's
+// learned arms, but only the first spawn settled its stood-aside decision: 2 spawns, 1 fix.routing_decision row.
+test("W1-T15387 criterion 6: every spawn that takes the learned arms writes its own fix.routing_decision row", async t => {
+  clearFixRoutingEvidenceCache();
+  t.after(clearFixRoutingEvidenceCache);
+  const { path } = writeLedger(round(CODEX, "W1-T7", REVIEW, "commit_refused"), { scope: t });
+  const logged: Record<string, unknown>[] = [];
+  const ledger = { ledgerPath: path, log: (step: string, fields?: Record<string, unknown>) => {
+    if (step === "fix.routing_decision") logged.push(fields ?? {});
+  } };
+  const learned = await fixCommandHelpers(NO_HOST).fixLearnedArmsFor(ledger, { strike: 1, round: "reviewer-unmet" },
+    { taskId: "W1-T7", kind: "review-semantic", family: "" });
+  const receipt = { ledgerFields: () => ({ provider: "codex", selected_model: CODEX.model }) };
+  const stoodAside = { learner: "fix-routing", applied: false, reason: "fix-economy-first" };
+  // The round's first spawn, settled by the rung itself.
+  learned!.onDecision!(stoodAside);
+  learned!.settle!({ provider: "codex", model: CODEX.model });
+  // The commit-line re-ask: a second spawn with the same learned arms.
+  await settledFollowUpSpawn(learned, receipt, (async () => {
+    learned!.onDecision!(stoodAside);
+    return { kind: "spawned", result: { servedModel: CODEX.model } as never };
+  })());
+  assert.equal(logged.length, 2, "two spawns, two rows");
+  assert.equal(logged[1]!.served_model, CODEX.model);
+  // A follow-up that throws after its decision still writes the row, naming no served arm.
+  await assert.rejects(settledFollowUpSpawn(learned, receipt, (async () => {
+    learned!.onDecision!(stoodAside);
+    throw new Error("spawn failed");
+  })()));
+  assert.equal(logged.length, 3);
+  assert.equal(logged[2]!.served_model, null);
+  // A follow-up that did not spawn names no served arm either.
+  await settledFollowUpSpawn(learned, receipt, (async () => { learned!.onDecision!(stoodAside); return { kind: "abandoned" }; })());
+  assert.equal(logged.length, 4);
+  assert.equal(logged[3]!.served_model, null);
 });
