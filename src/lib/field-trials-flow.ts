@@ -48,7 +48,6 @@ import { ingestFieldTrialsGithub, pacedGhApiFetch, observedCurrentHeadGreen, par
 import { fingerprintLedgerLine, ledgerLivePath, ledgerRotationEntries, openLedgerUnion, readLedgerUnionRecords } from "./ledger-union.js";
 import { deriveLearningChain, reviewFindingClassKey, type LearningChainPull, type LearningChainReport, type LearningChainRow,
   type LearningChainTask } from "./learning-chain.js";
-import { handFixClassKey } from "./measurement-cadence.js";
 import { interventionFromLedgerRow, mostChangedFile, OPERATOR_INTERVENTION_STEP } from "./operator-interventions.js";
 import { loadPlanForLayout } from "./plan.js";
 import { planDestinationRepository } from "./plan-destination.js";
@@ -191,7 +190,7 @@ function projectHandFix(row: Record<string, unknown>): FlowRow["handFix"] {
   const file = mostChangedFile(intervention);
   const prNumber = Number(/^pr#(\d+)/.exec(intervention.target)?.[1]);
   return file && Number.isSafeInteger(prNumber) && prNumber > 0
-    ? { prNumber, classKey: handFixClassKey(intervention.cause_class, file) } : undefined;
+    ? { prNumber, classKey: `${intervention.cause_class}@${file}` } : undefined;
 }
 
 function projectLessonChecks(value: unknown[]): NonNullable<FlowRow["lessonChecks"]> {

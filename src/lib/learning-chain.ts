@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import { ciLearningGateOf } from "./ci-lesson-recurrence.js";
-import { HAND_FIX_ORIGIN_PREFIX, handFixClassOfOrigin } from "./measurement-cadence.js";
 import { PR_PENDING_PLACEHOLDER, usesUntaskedReviewMetadata } from "./untasked-review.js";
 
 /**
@@ -121,10 +120,9 @@ export function lessonClassOf(origin: string | undefined): { class: string; kind
   if (typeof origin !== "string") return undefined;
   const gate = ciLearningGateOf(origin);
   if (gate !== undefined) return { class: `ci:${gate}`, kind: "ci", key: gate };
-  if (origin.startsWith(HAND_FIX_ORIGIN_PREFIX)) {
-    const key = handFixClassOfOrigin(origin);
-    if (key) return { class: `hand-fix:${key}`, kind: "hand-fix", key };
-  }
+  // The cadence's hand-fix origin appends a draft count to the stable cause@path key.
+  const handFix = /^ci-learning:hand-fix:(.+@.+?)(?:#\d+)?$/.exec(origin);
+  if (handFix) return { class: `hand-fix:${handFix[1]}`, kind: "hand-fix", key: handFix[1]! };
   const review = /^review-finding:([0-9a-f]{64})$/.exec(origin);
   return review ? { class: `review:${review[1]}`, kind: "review", key: review[1]! } : undefined;
 }
@@ -160,8 +158,8 @@ export function deriveLearningChain(input: LearningChainInput): LearningChainRep
     if (row.step !== "review.finding" || !row.findingClassKey) continue;
     recordOn(raisedOn, `review:${row.findingClassKey}`, ref);
     reviewKeys.add(row.findingClassKey);
-    if (row.taskId !== null && row.taskId !== PR_PENDING_PLACEHOLDER.taskId
-      && !usesUntaskedReviewMetadata(row.taskId, pullsByRef.get(ref)?.headRef ?? "")) {
+    const headRef = pullsByRef.get(ref)?.headRef ?? "";
+    if (row.taskId !== null && row.taskId !== PR_PENDING_PLACEHOLDER.taskId && !usesUntaskedReviewMetadata(row.taskId, headRef)) {
       const tasks = tasksByPr.get(ref);
       if (tasks) tasks.add(row.taskId); else tasksByPr.set(ref, new Set([row.taskId]));
     }
