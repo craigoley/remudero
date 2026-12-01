@@ -422,6 +422,17 @@ export function appendLedger(
 }
 
 /**
+ * W1-T15455: a hosted fix round the work host held for review precedence voids the CodeQL dedupe key its route wrote
+ * before admission (codeqlBlockerDispatched in sweep.ts). The key row (`sweep.codeql_blocker.dispatch`) is retained, so the
+ * yield that voids it must be too, or a rotation between them leaves the unchanged head read as dispatched. Only a yield
+ * carrying a `dedupe_key` is kept: the claim-time yields, which carry none, archive as before.
+ */
+function isKeyedChildAdmissionYield(parsed: ParsedLedgerLine): boolean {
+  return parsed.step === "sweep.fix.claim_yielded" && parsed.json?.surface === "child-admission" &&
+    typeof parsed.json?.dedupe_key === "string";
+}
+
+/**
  * W1-T13236: which appends in this process may rotate the live ledger. "rotator" (the default) rotates at the
  * effective ceiling, as before. "backstop-only" rotates only once the live file is past ceiling x
  * {@link LEDGER_ROTATION_BACKSTOP_MULTIPLIER}: serve takes it, because a rotation reads, filters and gzips the live
@@ -2148,6 +2159,7 @@ function rotateLedgerLocked(
       (parsed.step !== DISPATCH_PICK_SCORED_STEP ||
         (parsed.tsMs !== undefined && isDispatchPickWait(parsed.json?.ready_wait_ms))) &&
       (retention.retained.has(parsed.step) ||
+        isKeyedChildAdmissionYield(parsed) ||
         isModelAttributionStep(parsed.step) ||
         isHealthOrDeployStep(parsed.step) ||
         isRenderRelevantStep(parsed.step))

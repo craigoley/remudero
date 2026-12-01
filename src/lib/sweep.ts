@@ -296,7 +296,7 @@ import {
 import {
   flushLateSharedHostMemoryPass, flushSharedHostMemoryPass, openSharedHostMemoryPass, type SharedHostMemoryPass,
 } from "./lane-governor.js";
-import { fixChildPrecedenceHold, yieldingFixClaim, type PassWidthDecision } from "./review-precedence.js";
+import { fixChildPrecedenceHold, recordChildAdmissionReading, yieldingFixClaim, type PassWidthDecision } from "./review-precedence.js";
 import {
   capacityDecisionText,
   publishReviewDemand,
@@ -23476,11 +23476,10 @@ export { FIX_CLAIM_YIELDED_STEP };
 export function countedYieldingFixClaim<P extends { prNumber: number; headSha?: string }>(
   ...args: Parameters<typeof yieldingFixClaim<P>>
 ): ReturnType<typeof yieldingFixClaim<P>> {
-  const [surface, inner, lines, nowMs, log, waiting, admitted, decidedWidth] = args;
+  const [surface, inner, lines, nowMs, log, waiting, admitted] = args;
   if (inner === undefined) return undefined;
   let consulted = false;
-  const yielded = yieldingFixClaim<P>(surface, (pr) => { consulted = true; return inner(pr); }, lines, nowMs, log, waiting, admitted,
-    decidedWidth);
+  const yielded = yieldingFixClaim<P>(surface, (pr) => { consulted = true; return inner(pr); }, lines, nowMs, log, waiting, admitted);
   return (pr) => {
     consulted = false;
     const grant = yielded(pr);
@@ -26093,7 +26092,7 @@ async function runSweepPinned(
     : undefined;
   const fullReviewQueueDepth = fullReviewCandidates?.length;
   if (fullReviewQueueDepth !== undefined) noteIdleReviewDemand(fullReviewQueueDepth, openPrs.length, now);
-  // W1-T15455: as in the light pass, review precedence reads this pass's own width decision, not the ledger's earlier row.
+  // W1-T15455: as in the light pass, the child-admission check reads this pass's own width decision, not the ledger's row.
   let fullPassWidth: PassWidthDecision | undefined = fullReviewQueueDepth === undefined || deps.selectAdaptiveReviewWidth === undefined
     ? undefined : { reason: undefined };
   const fullReviewLanes = fullReviewQueueDepth === undefined
@@ -26147,8 +26146,8 @@ async function runSweepPinned(
   // W1-T13991: the per-PR admission lock each held charge carries, handed to a hosted child in place.
   const fixAdmissionLocks = new Map<string, { lock: FixAdmissionLock; releaseCharge?: () => void; handOffCharge?: () => void }>();
   const fixCapacityKey = (pr: OpenPrView) => `${pr.prNumber}@${pr.headSha}`;
-  const capacityClaim = deps.claimFixAdmission ?? countedYieldingFixClaim("full", fullRepairAdmission?.claim, ledgerLines, now, log, fullReviewCandidates ?? [], fullReviewQueue,
-    fullPassWidth);
+  const capacityClaim = deps.claimFixAdmission ?? countedYieldingFixClaim("full", fullRepairAdmission?.claim, ledgerLines, now, log, fullReviewCandidates ?? [], fullReviewQueue);
+  if (fullRepairAdmission !== undefined) recordChildAdmissionReading(now, ledgerLines, fullReviewCandidates ?? [], fullReviewQueue, fullPassWidth);
   const claimFixAdmission = capacityClaim ? (pr: OpenPrView) => {
     try {
       // W1-T13991: a head moved under a round that no longer holds the branch replaces that round's spent charge.
@@ -33723,9 +33722,9 @@ async function runSweepLightPassCore(
     openPrs.filter((pr) => lightPassReservedHeads.has(lightPassHeadKey(pr))).map(lightPassHeadKey),
   );
   const activeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
-  // W1-T15455: review precedence decides on THIS pass's width decision. Its review.capacity row is written after the
-  // selection read above, so the newest row in that read is an earlier decision's (a memory-pressure cut read as
-  // host-worker-budget, or the reverse). With no adaptive selector, the ledger's row still decides.
+  // W1-T15455: the child-admission check decides on THIS pass's width decision. Its review.capacity row is written after
+  // the selection read above, so the newest row in that read is an earlier decision's (a memory-pressure cut read as
+  // host-worker-budget, or the reverse). With no adaptive selector, the ledger's row decides. The claim gate is unchanged.
   let passWidth: PassWidthDecision | undefined = deps.selectAdaptiveReviewWidth === undefined ? undefined : { reason: undefined };
   const policySemanticBound = effectiveReviewWidth(deps, policy, queueDepth, now, selectionLedgerLines, activeWorkers, memoryPass,
     (reason) => { passWidth = { reason }; });
@@ -33909,15 +33908,16 @@ async function runSweepLightPassCore(
     readReviewReservations: () => unsettledSpawning,
     log: deps.log,
   });
-  // W1-T15455: the heads that wait are the whole open set's (the CLI batches split review heads from fixes, so a fix-only
-  // batch's own list holds none), less every head a light pass holds a review lane for, this one's admissions included.
+  // W1-T15455: for the child-admission check, the heads that wait are the whole open set's (the CLI batches split review
+  // heads from fixes, so a fix-only batch's own list holds none), less every head a light pass holds a review lane for,
+  // this one's admissions included. The claim gate below still reads its own batch, as before.
   const precedenceWaiting = selectReviewAdmissions(
     queuePrs.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr))),
     policy, now, outcomes, queuePrs.length, undefined, needsPerson, queuedAt, yieldReReviews, selectionLedgerLines,
     reviewIsExpedited, Infinity,
   ).spawning;
-  const claimFixAdmission = countedYieldingFixClaim("light", deps.claimFixAdmission ?? repairAdmission.claim, selectionLedgerLines, now,
-    deps.log, precedenceWaiting, undefined, passWidth);
+  recordChildAdmissionReading(now, selectionLedgerLines, precedenceWaiting, [], passWidth);
+  const claimFixAdmission = countedYieldingFixClaim("light", deps.claimFixAdmission ?? repairAdmission.claim, selectionLedgerLines, now, deps.log, refillTail);
   const selectedNumbers = new Set<number>([
     ...spawning.map((p) => p.prNumber),
     ...planFilings.map((p) => p.prNumber),

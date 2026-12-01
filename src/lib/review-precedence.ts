@@ -87,6 +87,9 @@ const heldSpells = new Set<PrecedenceLane>();
 let buildDemandSinceMs: number | undefined;
 // W1-T15455: the daemon's configured cadence (its --poll-ms); the child-admission check uses it, never a fixed 60 s.
 let daemonCadenceMs: number | undefined;
+// W1-T15455: the newest pass's reading for the child-admission check alone. The claim gate and the build dispatch keep
+// deciding on `latestReading`, unchanged; only the new check reads this one.
+let childAdmissionReading: PrecedenceReading | undefined;
 
 /** W1-T15455: the daemon records its configured cadence at start, before its first sweep; `undefined` clears it. */
 export function recordDaemonPrecedenceCadence(cadenceMs: number | undefined): void {
@@ -135,43 +138,55 @@ const buildWaitText = (sinceMs: number, nowMs: number): string =>
 export function fixChildPrecedenceHold(prNumber: number, nowMs: number, cadenceMs: number | undefined = daemonCadenceMs,
   log?: Log): string | undefined {
   // No known cadence is no evidence of a wait. Strictly under two cadences old: a reading exactly two cadences old holds nothing.
-  if (latestReading === undefined || cadenceMs === undefined || !(cadenceMs > 0) || nowMs - latestReading.atMs >= 2 * cadenceMs) {
+  const reading = childAdmissionReading;
+  if (reading === undefined || cadenceMs === undefined || !(cadenceMs > 0) || nowMs - reading.atMs >= 2 * cadenceMs) {
     return undefined;
   }
-  const precedence = decideReviewPrecedence("fix", "child-admission", latestReading, nowMs, cadenceMs, log, prNumber);
+  const precedence = decideReviewPrecedence("fix", "child-admission", reading, nowMs, cadenceMs, log, prNumber);
   if (precedence.decision === "proceed") return undefined;
   return `review precedence: ${waitingText(precedence.waiting)} — the fix round stays queued and will be re-derived next pass`;
 }
 
 /** W1-T15455: the review width decision the pass itself made. Its `reason` is undefined when the pass's width selector
  *  failed and fell back to the base width: no host-worker-budget decision, so nothing yields. Absent (a pass with no
- *  adaptive selector), the newest `review.capacity` row in the pass's ledger read decides, as before. */
+ *  adaptive selector), the newest `review.capacity` row in the pass's ledger read decides. */
 export interface PassWidthDecision { reason: string | undefined }
+
+/** W1-T15455: a sweep pass records the reading the child-admission check decides on: `waiting`, the heads eligible for
+ *  review across the whole open set, less `admitted` (those holding a review lane), under the pass's own width decision.
+ *  It changes no claim-time or build decision: those read the claim's own reading, as before. */
+export function recordChildAdmissionReading(nowMs: number, lines: readonly Row[], waiting: readonly HeadView[],
+  admitted: readonly { prNumber: number }[] = [], decidedWidth?: PassWidthDecision): void {
+  const lanes = new Set(admitted.map((pr) => pr.prNumber));
+  childAdmissionReading = {
+    atMs: nowMs,
+    heads: waitingGreenHeadsFromLedger(lines, waiting.filter((pr) => !lanes.has(pr.prNumber))),
+    widthReason: decidedWidth === undefined ? lastWidthReasonFromLedger(lines) : decidedWidth.reason,
+  };
+}
 
 type FixClaim<P> = (pr: P) => { admitted: true; release?: () => void } | { admitted: false; reason: string };
 
 /**
  * The sweep's fix admission with review precedence in front of it. `waiting` is the pass's review queue (the heads
- * eligible for review); `admitted` are those this pass already gave a review lane, so they do not wait. `decidedWidth`
- * is the pass's own width decision (W1-T15455); its reason, not an earlier ledger row's, is the reading's. Each call
+ * eligible for review); `admitted` are those this pass already gave a review lane, so they do not wait. Each call
  * records the pass's reading for the build dispatch. A yield refuses only the NEW round: the claim is not consulted,
  * so a reservation already granted is never touched, and the repair re-derives next pass. No claim: no change.
  */
 export function yieldingFixClaim<P extends { prNumber: number }>(surface: string, claim: FixClaim<P>, lines: readonly Row[],
-  nowMs: number, log: Log | undefined, waiting: readonly HeadView[], admitted?: readonly { prNumber: number }[],
-  decidedWidth?: PassWidthDecision): FixClaim<P>;
+  nowMs: number, log: Log | undefined, waiting: readonly HeadView[], admitted?: readonly { prNumber: number }[]): FixClaim<P>;
 export function yieldingFixClaim<P extends { prNumber: number }>(surface: string, claim: FixClaim<P> | undefined,
   lines: readonly Row[], nowMs: number, log: Log | undefined, waiting: readonly HeadView[],
-  admitted?: readonly { prNumber: number }[], decidedWidth?: PassWidthDecision): FixClaim<P> | undefined;
+  admitted?: readonly { prNumber: number }[]): FixClaim<P> | undefined;
 export function yieldingFixClaim<P extends { prNumber: number }>(surface: string, claim: FixClaim<P> | undefined,
   lines: readonly Row[], nowMs: number, log: Log | undefined, waiting: readonly HeadView[],
-  admitted: readonly { prNumber: number }[] = [], decidedWidth?: PassWidthDecision): FixClaim<P> | undefined {
+  admitted: readonly { prNumber: number }[] = []): FixClaim<P> | undefined {
   if (claim === undefined) return undefined;
   const lanes = new Set(admitted.map((pr) => pr.prNumber));
   const reading: PrecedenceReading = {
     atMs: nowMs,
     heads: waitingGreenHeadsFromLedger(lines, waiting.filter((pr) => !lanes.has(pr.prNumber))),
-    widthReason: decidedWidth === undefined ? lastWidthReasonFromLedger(lines) : decidedWidth.reason,
+    widthReason: lastWidthReasonFromLedger(lines),
   };
   latestReading = reading;
   let prior: ReturnType<typeof priorBlockersFromLedger> | undefined;
