@@ -255,12 +255,19 @@ function* revertProofGroups(
       criteria: testFiles.map((path) => ({ claim: `${path} passes again with ${sha} reverted`, proof: testFileProofText(path) })),
     };
   }
+  const restoredEntries = new Map(
+    (evidence.treeChecks ?? []).filter((check) => check.kind === "entry" && check.rawPath === undefined).map((check) => [check.path, check]),
+  );
   for (const anchor of diffAnchorCandidates(evidence.revertDiff, readFile)) {
     const claim = `reverting ${sha} restores its parent's ${anchor.path}`;
     yield { kind: "diff-anchor", criteria: [{ claim, proof: anchor.proof }] };
     const criterion = lineCountCriterion(anchor.path, anchor.literal, readFile(anchor.path));
     // A restored duplicate can leave the grep true on both trees. Keep executing it and require the restored count too.
     if (criterion) yield { kind: "diff-anchor", criteria: [{ claim, proof: `${criterion.proof} and ${anchor.proof}` }] };
+    // The entry pins the entire restored blob when it is too large to count or the count cannot be graded.
+    const entry = restoredEntries.get(anchor.path);
+    const entryProof = entry && fileStateProofText(entry);
+    if (entryProof) yield { kind: "diff-anchor", criteria: [{ claim, proof: `${entryProof} and ${anchor.proof}` }] };
   }
   const suites = revertDiffTestCriteria(evidence.revertDiff);
   if (suites.length > 0) yield { kind: "diff-suites", criteria: suites };

@@ -456,17 +456,28 @@ test("W1-T15040 criterion 1: a source-only addition opens with an executable abs
   }
 });
 
-test("W1-T15040 criterion 2: restoring a duplicate keeps the executable grep and requires the changed count", async () => {
-  const git = gitFixture({ duplicate: true });
-  try {
-    assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
-    const proof = parseAcceptanceBlock(git.prs[0]!.body!)[0]?.proof;
-    assert.match(proof ?? "", /^file state: line-count 2 b[A-Za-z0-9_-]+ in census\.txt and grep: recorded 33\/53 in census\.txt$/);
-    assert.equal(parseAcceptanceBlock(git.prs[0]!.body!).length, 1);
-    const [opened] = rowsOf(join(git.root, "ledger.ndjson"), "main-repair.revert_pr_opened");
-    assert.deepEqual(opened?.stale_proofs, ["grep: recorded 33/53 in census.txt"]);
-  } finally {
-    git.cleanup();
+test("W1-T15040 criterion 2: restoring a duplicate keeps the executable grep and requires the changed count", async (t) => {
+  const cases = [
+    { name: "small tracked file", paddingBytes: 0, stateProof: /^file state: line-count 2 b[A-Za-z0-9_-]+$/ },
+    { name: "tracked file above 4 MiB", paddingBytes: 5 << 20, stateProof: /^file state: line-count 2 b[A-Za-z0-9_-]+$/ },
+    { name: "tracked file above the blob read limit", paddingBytes: 9 << 20, stateProof: /^file state: entry 100644 [a-f0-9]{40}$/ },
+  ];
+  for (const { name, paddingBytes, stateProof } of cases) {
+    await t.test(name, async () => {
+      const git = gitFixture({ duplicate: true, paddingBytes });
+      try {
+        assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+        const criteria = parseAcceptanceBlock(git.prs[0]!.body!);
+        assert.equal(criteria.length, 1);
+        const [state, grep] = criteria[0]!.proof.split(" in census.txt and ");
+        assert.match(state, stateProof);
+        assert.equal(grep, "grep: recorded 33/53 in census.txt");
+        const [opened] = rowsOf(join(git.root, "ledger.ndjson"), "main-repair.revert_pr_opened");
+        assert.deepEqual(opened?.stale_proofs, ["grep: recorded 33/53 in census.txt"]);
+      } finally {
+        git.cleanup();
+      }
+    });
   }
 });
 
@@ -811,7 +822,7 @@ function revertRequest(offendingSha: string): MainRepairRevertRequest {
 }
 
 /** A real origin + clone: a green commit, the offending merge, and (for a conflict) a later edit. */
-function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file" | "line" | "blank-line" | "long-line" | "large-file-line"; duplicate?: boolean; path?: string; modeOnly?: boolean } = {}) {
+function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file" | "line" | "blank-line" | "long-line" | "large-file-line"; duplicate?: boolean; paddingBytes?: number; path?: string; modeOnly?: boolean } = {}) {
   const root = tmpRoot();
   const originFixture = gitRepo({ bare: true, kind: "t6403-origin" });
   const origin = originFixture.dir;
@@ -830,7 +841,8 @@ function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file"
   renameSync(checkout.dir, repoDir);
   run(repoDir, "remote", "add", "origin", origin);
   const marker = "recorded 33/53\n";
-  const clean = opts.addition === "large-file-line" ? marker.repeat(320_000) : marker.repeat(opts.duplicate ? 2 : 1);
+  const padding = ("unrelated line of padding ".repeat(40) + "\n").repeat(Math.ceil((opts.paddingBytes ?? 0) / 1024));
+  const clean = opts.addition === "large-file-line" ? marker.repeat(640_000) : padding + marker.repeat(opts.duplicate ? 2 : 1);
   const censusFile = join(repoDir, opts.addition === "line" ? opts.path ?? "census.txt" : "census.txt");
   if (opts.path) mkdirSync(dirname(join(repoDir, opts.path)), { recursive: true });
   writeFileSync(censusFile, clean);
@@ -843,7 +855,7 @@ function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file"
   else if (opts.addition === "blank-line") writeFileSync(join(repoDir, "census.txt"), `${clean}\n`);
   else if (opts.addition === "long-line") writeFileSync(join(repoDir, "census.txt"), `${clean}${"x".repeat(4097)}\n`);
   else if (opts.addition === "large-file-line") writeFileSync(join(repoDir, "census.txt"), `${clean}extra line in a large file\n`);
-  else writeFileSync(join(repoDir, "census.txt"), opts.duplicate ? "recorded 33/53\n" : "recorded 32/52 by #10092\n");
+  else writeFileSync(join(repoDir, "census.txt"), opts.duplicate ? padding + marker : "recorded 32/52 by #10092\n");
   run(repoDir, "add", ".");
   run(repoDir, "commit", "--quiet", "-am", "test(review): witness timer progress (#10092)");
   const offending = run(repoDir, "rev-parse", "HEAD");

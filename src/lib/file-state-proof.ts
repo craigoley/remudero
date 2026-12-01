@@ -20,6 +20,8 @@ const ENTRY = /^entry (100644|100755|120000|160000) ([a-f0-9]{40}|[a-f0-9]{64})$
 const PLAIN_PATH = /^[\w.@+/-]+$/;
 const ENCODED_PATH = /^encoded:([A-Za-z0-9_-]+)$/;
 const GIT_OPTIONS = { env: { GIT_LITERAL_PATHSPECS: "1" }, maxBuffer: 4 * 1024 * 1024, timeout: 5_000 };
+// Keep the text read bounded. A larger blob can still be verified by its Git entry.
+const BLOB_OPTIONS = { ...GIT_OPTIONS, maxBuffer: 8 * 1024 * 1024 };
 const TREE_OPTIONS = { ...GIT_OPTIONS, encoding: "latin1" as const, maxBuffer: 64 * 1024 * 1024 };
 
 function fileStatePathFromBytes(rawPath: string): FileStatePath {
@@ -122,7 +124,7 @@ export async function readRevertProofText(cwd: string, path: string): Promise<st
     const tree = await hostWorktreeGitAsync(cwd, fileStateTreeArgs(target), TREE_OPTIONS);
     const entry = matchingTreeEntry(tree, target);
     if (entry?.mode !== "100644" && entry?.mode !== "100755") return;
-    return await hostWorktreeGitAsync(cwd, ["cat-file", "blob", entry.oid], GIT_OPTIONS);
+    return await hostWorktreeGitAsync(cwd, ["cat-file", "blob", entry.oid], BLOB_OPTIONS);
   } catch {
     // Deliberate: an unreadable tracked file leaves this candidate unavailable. The selector can try other proofs.
     return undefined;
@@ -162,7 +164,7 @@ export function executeFileStateCheckCli(check: FileStateCheck, cwd: string): "p
   if (check.kind === "absent") return entry === undefined ? "pass" : "fail";
   if (check.kind === "entry") return entry?.mode === check.mode && entry.oid === check.oid ? "pass" : "fail";
   if (entry?.mode !== "100644" && entry?.mode !== "100755") throw new Error(`Expected a regular tracked file at ${check.path}`);
-  const text = hostWorktreeGit(cwd, ["cat-file", "blob", entry.oid], GIT_OPTIONS);
+  const text = hostWorktreeGit(cwd, ["cat-file", "blob", entry.oid], BLOB_OPTIONS);
   return matchingLines(check, text) === check.expected ? "pass" : "fail";
 }
 
@@ -172,6 +174,6 @@ export async function executeFileStateCheckAsync(check: FileStateCheck, cwd: str
   if (check.kind === "absent") return entry === undefined ? "pass" : "fail";
   if (check.kind === "entry") return entry?.mode === check.mode && entry.oid === check.oid ? "pass" : "fail";
   if (entry?.mode !== "100644" && entry?.mode !== "100755") throw new Error(`Expected a regular tracked file at ${check.path}`);
-  const text = await hostWorktreeGitAsync(cwd, ["cat-file", "blob", entry.oid], GIT_OPTIONS);
+  const text = await hostWorktreeGitAsync(cwd, ["cat-file", "blob", entry.oid], BLOB_OPTIONS);
   return matchingLines(check, text) === check.expected ? "pass" : "fail";
 }
