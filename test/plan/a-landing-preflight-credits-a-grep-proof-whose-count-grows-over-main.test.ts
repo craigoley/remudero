@@ -115,4 +115,13 @@ test("W1-T15402 criterion 2: a grep proof whose count does not grow still reads 
   assert.ok(lines(unitSync).includes(stale(unitProof)), `non-grep exit 5: sync ${lines(unitSync).join("\n")}`);
   const unitAsync = await planPrPreflightAtCommitAsync(unitRepo.dir, unitHead, unitPr, asyncExitFive);
   assert.ok(lines(unitAsync).includes(stale(unitProof)), `non-grep exit 5: async ${lines(unitAsync).join("\n")}`);
+
+  // Legacy fenced commands stay stale on growth, even when their argv matches the dialect's.
+  const legacyRepo = baseAndHead(t, ONE, TWO);
+  for (const proof of [`\`grep -arn -- counted-marker ${REL}\``, `run \`grep -n "counted-marker" ${REL}\``]) {
+    const pr = { title: TITLE, body: body(proof), codeRoot: REPO_ROOT, bodyProofRoot: "plan" as const };
+    const sync = planPrPreflightAtCommit(legacyRepo.dir, legacyRepo.head, pr, SYNC_OTHERS);
+    const awaited = await planPrPreflightAtCommitAsync(legacyRepo.dir, legacyRepo.head, pr, ASYNC_OTHERS);
+    assert.deepEqual([lines(sync), lines(awaited)], [[stale(proof)], [stale(proof)]]);
+  }
 });

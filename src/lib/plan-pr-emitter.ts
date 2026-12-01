@@ -46,6 +46,7 @@ import { RMD_TMP_PREFIX } from "./tmp.js";
 import { RmdError } from "./errors.js";
 import { isTaskShardName } from "./task-shard-name.js";
 import { budgetedSpawn, inTreeCheckBudgetMs, killBudgetLeftovers, waitForProcessGroupExit } from "./in-tree-budget.js";
+import { isDialectGrepProof } from "./proof-base-stale.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 import { lowPriorityCommand, testRunArgv } from "./test-slot.js";
 
@@ -904,9 +905,7 @@ async function runInTreeAsync(cwd: string, relPath: string, argv: string[], budg
  *  change, so it discriminates by count, as scripts/proof-discrimination-gate.mjs's `countDiscriminated` credits it
  *  in CI. Reads check-proof's own `hits:` and `base hits:` lines; a missing or unequal-shaped count is not grown. */
 export function grepCountGrew(proof: string, output: string): boolean {
-  // `parseWhitelistedProof` treats a Markdown code span around a dialect proof as the same proof;
-  // the landing preflight must make the same distinction when check-proof reports exit 5.
-  if (parseWhitelistedProof(proof)?.kind !== "grep") return false;
+  if (!isDialectGrepProof(proof)) return false;
   // check-proof prints the head count before its matched-line preview, then the base count
   // after it. A matched line can contain U+2028/U+2029 and count-shaped text, so do not use
   // multiline anchors (which treat those characters as line breaks) or accept preview counts.
