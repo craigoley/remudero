@@ -1402,6 +1402,7 @@
     "worktree_retire.would_retire"
   ],
   "recordOnly": {
+    "test_slot.static_exceeds_host": "W1-T15479: one evidence row when a static stage whose own peak exceeds the host's MemTotal runs at once; the returned outcome exceeds_host_memory is what the caller decides on, so nothing re-reads the row.",
     "sweep.escalation_triage.handoff_retry_failed": "W1-T15408: one evidence row when a retried undo handoff (relabel, comment) is refused again; the owed started receipt stays without a handed_off row, so the next pass retries from the ledger and nothing re-reads this row.",
     "sweep.base_delta_local": "W1-T15390: one evidence row per cut compare list the sweep re-reads from its local checkout (outcome, main, merge base, file count); the replaced list itself feeds the refresh decision, so nothing re-reads the row.",
     "inbox.draft_outbox_flush_deferred": "2026-11-29: the draft rung met a busy registry lock while flushing an earlier pass's receipts; they stay in the outbox for the next pass, so nothing re-reads the row.",
