@@ -58,7 +58,7 @@ import {
   type RemoteReserveAsyncInput, type RemoteReserveDeps,
 } from "./task-id-reservation.js";
 import { resolveRepoLayout } from "./repo-layout.js";
-import { basename, dirname, join, relative, resolve as resolvePath, sep } from "node:path";
+import { basename, dirname, join, posix, relative, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { recyclePauseDetail } from "./recycle-yield.js";
@@ -14380,7 +14380,12 @@ export function reviewReuseReachReader(input: {
     const { task } = fixRungTaskFor(input.plan, pr, pr.body);
     // W1-T15392: every proof is read through the review's own parser, so a code-span-wrapped proof, a whole-file
     // `unit test:` path, a name-filtered title and a `grep:` target resolve exactly as the review executes them.
-    const proofTargetSet = new Set<string>(proofTargetPaths(task as never));
+    // A proof may name `./src/x.ts`; GitHub compare names `src/x.ts`. Both sides compare in one repo-relative posix form.
+    const repoPath = (path: string): string => {
+      const normalized = posix.normalize(path.replaceAll("\\", "/"));
+      return normalized.startsWith("./") ? normalized.slice(2) : normalized;
+    };
+    const proofTargetSet = new Set<string>(proofTargetPaths(task as never).map(repoPath));
     const proofTitleFiles: string[] = [];
     let proofTestsComplete = true;
     for (const criterion of task.acceptance ?? []) {
@@ -14388,11 +14393,11 @@ export function reviewReuseReachReader(input: {
       if (parsed === null) continue;
       if (parsed.kind === "grep") {
         const target = parsed.args.at(-1);
-        if (target !== undefined && target !== "--") proofTargetSet.add(target);
+        if (target !== undefined && target !== "--") proofTargetSet.add(repoPath(target));
         continue;
       }
       if (parsed.nameFiltered !== true) {
-        proofTargetSet.add(parsed.label);
+        proofTargetSet.add(repoPath(parsed.label));
         continue;
       }
       const resolution = await resolveNameFilteredCandidatesAsync(input.repoRoot, parsed.label);

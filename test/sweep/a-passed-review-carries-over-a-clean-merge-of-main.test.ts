@@ -107,6 +107,29 @@ test("W1-T15392 criterion 1: a judged path main reached keeps the passed verdict
   assert.deepEqual(viaReader, ["discriminate-only"]);
   const [readerRow] = readLedgerLines(readerLedger.path).filter((line) => line.step === "sweep.review_reuse_reach");
   assert.deepEqual(readerRow?.counted_paths, ["src/lib/review.ts"]);
+
+  // A proof may name its target `./src/...`; GitHub compare names `src/...`. A dot-prefixed grep target and suite path
+  // still reach, so the proofs re-run instead of a plain reuse that skips them.
+  const dotted = reviewReuseReachReader({
+    plan: { tasks: [] } as unknown as Plan,
+    repoRoot: process.cwd(),
+    readFacts: () => ({ mainChangedFiles: ["src/lib/review.ts", "src/lib/target.ts"], prFiles: ["src/lib/feature.ts"], blobFallbackPaths: [] }),
+    readTestImportClosure: async (_pr, files) => new Map(files.map((file) => [file, new Set([file])])),
+  });
+  const dottedBody = [
+    "## Acceptance",
+    "- claim: \"a dot-prefixed grep target\"",
+    "  proof: \"grep: needle in ./src/lib/review.ts\"",
+    "- claim: \"a dot-prefixed suite\"",
+    `  proof: "unit test: ./${suite}"`,
+    "- claim: \"a redundant segment\"",
+    "  proof: \"grep: needle in src/lib/../lib/target.ts\"",
+  ].join("\n");
+  const dottedBuilt = await dotted({ ...refreshed, body: dottedBody } as OpenPrView, "b".repeat(40), "c".repeat(40));
+  assert.deepEqual(dottedBuilt?.proofTargetPaths, ["src/lib/review.ts", "src/lib/target.ts", suite].sort(),
+    "every proof target compares in the repo-relative form GitHub compare uses");
+  assert.deepEqual(mainDeltaReachingReview(dottedBuilt!), { counted: ["src/lib/review.ts", "src/lib/target.ts"], complete: true },
+    "THE CLAIM: a ./-prefixed grep target main changed is a reach, never counted_paths=[]");
 });
 
 test("W1-T15392 criterion 2: an own-diff change still gets a full review", () => {
