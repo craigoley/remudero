@@ -39,7 +39,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   buildProofAmendmentWritePorts: 2,
   buildRegisteredGarden: 3,
   buildSweepEffects: 5, // Armed-idle direct merge now awaits its transport and security observation.
-  buildWipeTestCadenceDaemonHooks: 1,
   changeView: 1,
   changedShardProofs: 2,
   checkCliFreshness: 1,
@@ -245,7 +244,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   runReview: 1,
   runSuiteShifted: 1,
   runTaskBody: 2,
-  runWipeTestPair: 1,
   serviceGit: 1,
   sleepSync: 3,
   sourceRepositoryFromCwd: 1,
@@ -348,7 +346,6 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   runFixRung: 12,
   runReview: 1,
   runTaskBody: 2,
-  runWipeTestPair: 2,
   runWorkerStallDetectorRung: 1,
   stageSkillLifecycleForAction: 1,
   staleBodyFindingsForTick: 1,

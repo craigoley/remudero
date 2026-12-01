@@ -123,27 +123,64 @@ export interface StackPrerequisiteCheck {
   detail?: string;
 }
 
+/** One declared stack parent. A bare `#N` names the child's own repository. */
+interface StackParentRef {
+  owner: string;
+  repo: string;
+  number: number;
+}
+
+/** One parent reference in a `Stacked on` chain: `#N`, `owner/repo#N` (W1-T15385), or a full
+ *  pull-request URL. Owner and repo segments are GitHub's name characters; anything else fails the
+ *  whole declaration closed. */
+const STACK_PARENT_REF =
+  String.raw`(?:(?:https?:\/\/[^/\s]+\/)?[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+\/pull\/\d+|(?:[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+)?#\d+)`;
+const STACK_PARENT_REF_PARTS =
+  /(?:(?:https?:\/\/[^/\s]+\/)?([A-Za-z0-9][A-Za-z0-9-]*)\/([A-Za-z0-9._-]+)\/pull\/(\d+)|(?:([A-Za-z0-9][A-Za-z0-9-]*)\/([A-Za-z0-9._-]+))?#(\d+))/g;
+const STACK_CHAIN = new RegExp(
+  String.raw`^\s*(?:[-*]\s+)?(?:\*\*)?Stacked on\s+(${STACK_PARENT_REF}(?:(?:\s*→\s*|\s*->\s*)${STACK_PARENT_REF})*)`,
+  "i",
+);
+
+/** How a parent is named in a detail: `#N` in the child's own repository, `owner/repo#N` elsewhere. */
+function stackParentLabel(parent: StackParentRef, child: { owner: string; repo: string }): string {
+  return parent.owner === child.owner && parent.repo === child.repo ? `#${parent.number}` : `${parent.owner}/${parent.repo}#${parent.number}`;
+}
+
 /** Parse only the explicit first-line `Stacked on #N → #M` convention used by PR descriptions.
- *  `declared: false` means no stack marker; a malformed marker is distinct and must fail closed. */
+ *  `declared: false` means no stack marker; a malformed marker is distinct and must fail closed.
+ *  A parent with no owner/repo defaults to the child's (`child`) repository. */
 function stackedParentNumbersFromBody(
   body: string,
-): { declared: false; parentNumbers: [] } | { declared: true; parentNumbers: number[]; error?: string } {
+  child: { owner: string; repo: string },
+): { declared: false; parents: [] } | { declared: true; parents: StackParentRef[]; error?: string } {
   const line = body.split(/\r?\n/).find((candidate) => /^\s*(?:[-*]\s+)?(?:\*\*)?Stacked on\b/i.test(candidate));
-  if (!line) return { declared: false, parentNumbers: [] };
-  const match = /^\s*(?:[-*]\s+)?(?:\*\*)?Stacked on\s+(#\d+(?:(?:\s*→\s*|\s*->\s*)#\d+)*)/i.exec(line);
-  if (!match) return { declared: true, parentNumbers: [], error: "the Stacked on declaration has no valid parent chain" };
+  if (!line) return { declared: false, parents: [] };
+  const match = STACK_CHAIN.exec(line);
+  if (!match) return { declared: true, parents: [], error: "the Stacked on declaration has no valid parent chain" };
   const remainder = line.slice(match[0].length).trimStart();
   if (/^(?:→|->)/.test(remainder)) {
-    return { declared: true, parentNumbers: [], error: "the Stacked on parent chain is malformed" };
+    return { declared: true, parents: [], error: "the Stacked on parent chain is malformed" };
   }
-  const parentNumbers = [...match[1].matchAll(/#(\d+)/g)].map((entry) => Number(entry[1]));
-  if (parentNumbers.length === 0 || parentNumbers.some((number) => !Number.isSafeInteger(number) || number < 1)) {
-    return { declared: true, parentNumbers: [], error: "the Stacked on parent chain contains an invalid PR number" };
+  const refs: StackParentRef[] = [...match[1].matchAll(STACK_PARENT_REF_PARTS)].map((entry) =>
+    entry[3] !== undefined
+      ? { owner: entry[1], repo: entry[2], number: Number(entry[3]) }
+      : { owner: entry[4] ?? child.owner, repo: entry[5] ?? child.repo, number: Number(entry[6]) },
+  );
+  if (refs.length === 0 || refs.some((ref) => !Number.isSafeInteger(ref.number) || ref.number < 1)) {
+    return { declared: true, parents: [], error: "the Stacked on parent chain contains an invalid PR number" };
   }
-  if (parentNumbers.length > 20) {
-    return { declared: true, parentNumbers: [], error: "the Stacked on parent chain exceeds the 20-parent safety bound" };
+  if (refs.length > 20) {
+    return { declared: true, parents: [], error: "the Stacked on parent chain exceeds the 20-parent safety bound" };
   }
-  return { declared: true, parentNumbers: [...new Set(parentNumbers)] };
+  const seen = new Set<string>();
+  const parents = refs.filter((ref) => {
+    const key = `${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}#${ref.number}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return { declared: true, parents };
 }
 
 /**
@@ -184,48 +221,55 @@ function* stackPrerequisiteSteps(prUrl: string, fetch: RestReader, listedBody?: 
   if (typeof body !== "string") {
     return { state: "unreadable", parentNumbers: [], detail: "the PR REST body was not readable text" };
   }
-  const declaration = stackedParentNumbersFromBody(body);
+  const declaration = stackedParentNumbersFromBody(body, target);
   if (!declaration.declared) return { state: "unstacked", parentNumbers: [] };
-  const parentNumbers = declaration.parentNumbers;
+  const parents = declaration.parents;
+  const parentNumbers = parents.map((parent) => parent.number);
   if (declaration.error) return { state: "unreadable", parentNumbers, detail: declaration.error };
-  if (parentNumbers.includes(target.number)) {
+  const isChild = (parent: StackParentRef): boolean =>
+    parent.number === target.number &&
+    parent.owner.toLowerCase() === target.owner.toLowerCase() &&
+    parent.repo.toLowerCase() === target.repo.toLowerCase();
+  if (parents.some(isChild)) {
     return { state: "unreadable", parentNumbers, detail: "the PR declares itself as a stack parent" };
   }
 
-  const pendingParentNumbers: number[] = [];
+  const pendingParents: StackParentRef[] = [];
   const openParentNumbers: number[] = [];
-  for (const parentNumber of parentNumbers) {
+  for (const parent of parents) {
+    const label = stackParentLabel(parent, target);
     let parentState: string;
     try {
-      const row = yield* step(() => fetch(singlePrRestArgs(target.owner, target.repo, parentNumber)));
+      // W1-T15385: each parent is read from its own repository — `owner/repo#N` names another one.
+      const row = yield* step(() => fetch(singlePrRestArgs(parent.owner, parent.repo, parent.number)));
       parentState = prStateFromRest(row as RestPullRow);
     } catch (e) {
       // A failed parent lookup must remain distinct from MERGED or CLOSED, so callers fail closed.
       return {
         state: "unreadable",
         parentNumbers,
-        detail: `could not read declared parent #${parentNumber}: ${String((e as Error)?.message ?? e)}`,
+        detail: `could not read declared parent ${label}: ${String((e as Error)?.message ?? e)}`,
       };
     }
     if (parentState === "MERGED") continue;
     if (parentState === "OPEN" || parentState === "CLOSED") {
-      pendingParentNumbers.push(parentNumber);
-      if (parentState === "OPEN") openParentNumbers.push(parentNumber);
+      pendingParents.push(parent);
+      if (parentState === "OPEN") openParentNumbers.push(parent.number);
       continue;
     }
     return {
       state: "unreadable",
       parentNumbers,
-      detail: `declared parent #${parentNumber} returned an unknown state (${parentState})`,
+      detail: `declared parent ${label} returned an unknown state (${parentState})`,
     };
   }
-  return pendingParentNumbers.length > 0
+  return pendingParents.length > 0
     ? {
         state: "blocked",
         parentNumbers,
-        pendingParentNumbers,
+        pendingParentNumbers: pendingParents.map((parent) => parent.number),
         openParentNumbers,
-        detail: `declared parent(s) ${pendingParentNumbers.map((number) => `#${number}`).join(", ")} are not merged`,
+        detail: `declared parent(s) ${pendingParents.map((parent) => stackParentLabel(parent, target)).join(", ")} are not merged`,
       }
     : { state: "ready", parentNumbers };
 }

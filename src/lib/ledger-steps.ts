@@ -459,12 +459,13 @@ const SEED_ROWS: readonly SeedRow[] = [
       "count; runs that gave no verdict; cost and duration per case; the incumbent's re-run agreement as the " +
       "noise floor; and every model pair the always-valid sequential test read decided, with the metric, " +
       "decision, p-value and cases spent. A decided pair gets no more cases of that metric this epoch, and the " +
-      "next pass reads these pairs back. refused: a case refused before any request, with the reason: the " +
+      "next pass reads these pairs back. no-cases: the same fields, written when the pass started no case " +
+      "(W1-T15450), so it is never read as a score. refused: a case refused before any request, with the reason: the " +
       "fleet was not idle or a measured usage window was at or above 80% (subscription), the $25 per 7 days " +
       "evaluator cap would be exceeded (cash), no epoch had 20 escaped defects, or the frozen epoch could not " +
       "be read. W1-T14043 reads the scored rows to choose the live reviewer.",
     writer: ["scoreReviewersAgainstKnownAnswers"],
-    outcomes: ["scored", "refused"],
+    outcomes: ["scored", "no-cases", "refused"],
   },
   {
     // W1-T12546: a fix dispatch whose head moved before the checkout claim.
