@@ -158,6 +158,7 @@ function wiringFor(root: string, over: Partial<cal.CalibrationWiring> = {}): cal
 }
 const epochFiles = (stateDir: string): string[] => readdirSync(cal.calibrationEpochDir(stateDir)).sort();
 const scored = (rows: Row[]): Row[] => rows.filter((r) => r.step === cal.REVIEW_CALIBRATION_RESULT_STEP && r.outcome === "scored");
+const noCases = (rows: Row[]): Row[] => rows.filter((r) => r.step === cal.REVIEW_CALIBRATION_RESULT_STEP && r.outcome === "no-cases");
 const refusals = (rows: Row[]): Row[] => rows.filter((r) => r.step === cal.REVIEW_CALIBRATION_RESULT_STEP && r.outcome === "refused");
 
 /** Freeze epoch 1 over `h` with a first pass, then move the clock an hour, as the next cadence fire would. */
@@ -286,7 +287,9 @@ test("W1-T12145 criterion 3 one review.calibration.result row per model: false-F
   };
   const fake = await frozenEpoch(t, h, [SONNET, SOL], { result });
   const before = scored(fake.rows).length;
-  assert.equal(before, 2, "the freezing pass writes one scored row per model too");
+  // W1-T15450: the freezing pass starts no case, so its per-model rows are no-cases, never scored.
+  assert.equal(before, 0, "the freezing pass writes no scored row");
+  assert.equal(noCases(fake.rows).length, 2, "the freezing pass writes one no-cases row per model");
   const pass = await cal.scoreReviewersAgainstKnownAnswers(fake.ports);
   assert.equal(pass.ran, 80);
   assert.deepEqual(pass.decisions.filter((d) => d.decided), [], "no pair decided, so every case ran");
@@ -681,4 +684,44 @@ test("W1-T12145: a calibration case review starts no shadow judge", async (t) =>
   assert.deepEqual(calibration.rows.filter((step) => step.startsWith("shadow_judge.")), [], "a calibration case starts no shadow judge");
   assert.equal(calibration.spawns, 1, "only the reviewer under test is spawned");
   assert.ok(calibration.rows.includes("review.reviewer"), "and the reviewer under test did run");
+});
+
+test("W1-T15450 a pass that ran no cases writes outcome no-cases", async (t) => {
+  const h = history(20, 20);
+  const fake = await frozenEpoch(t, h, [SONNET, SOL]);
+  const rows = noCases(fake.rows);
+  assert.deepEqual(rows.map((r) => `${r.provider}:${r.model}`), ["claude:claude-sonnet-5-5", "codex:gpt-6.1-sol"]);
+  assert.deepEqual(scored(fake.rows), []);
+  // The same fields a scored row carries: nothing is dropped, only the label says no case ran.
+  for (const row of rows) {
+    assert.equal(row.ran_this_pass, 0);
+    for (const field of ["epoch", "control_false_fail", "escaped_detection", "unmeasured", "cost_usd", "duration_ms", "incumbent_rerun", "stopped"]) {
+      assert.ok(field in row, `${field} is on the no-cases row`);
+    }
+  }
+  // A later pass refused before any case (the fleet is not idle) is no-cases too, never scored.
+  const busy = fakePorts({ ...h, models: [SONNET, SOL], stateDir: fake.ports.stateDir, rows: fake.rows, nowMs: T0 + DAY,
+    idle: () => ({ ...IDLE, liveness: { state: "up" as const } }) });
+  const pass = await cal.scoreReviewersAgainstKnownAnswers(busy.ports);
+  assert.equal(pass.ran, 0);
+  assert.deepEqual(scored(busy.rows), []);
+  assert.equal(noCases(busy.rows).length, 4);
+});
+
+test("W1-T15450 a pass that ran a case still writes outcome scored", async (t) => {
+  const fake = await frozenEpoch(t, history(20, 20), [SONNET, SOL]);
+  const pass = await cal.scoreReviewersAgainstKnownAnswers(fake.ports);
+  assert.ok(pass.ran > 0);
+  assert.deepEqual(scored(fake.rows).map((r) => r.ran_this_pass), [pass.ran, pass.ran]);
+});
+
+test("W1-T15450 a no-cases pass keeps earlier decided pairs readable", () => {
+  const stopped = [{ pair: ["claude:a", "codex:b"], metric: "control-false-fail", decision: "decided: claude:a is right more often", p_value: 0.01, cases_spent: 12 }];
+  const rows = [
+    { outcome: "scored", epoch: 1, stopped },
+    { outcome: "no-cases", epoch: 1, stopped: [] },
+  ];
+  assert.deepEqual(cal.decidedFromResultRows(rows, 1), cal.decidedFromResultRows(rows.slice(0, 1), 1));
+  assert.equal(cal.decidedFromResultRows(rows, 1).size, 1);
+  assert.equal(cal.decidedFromResultRows([{ outcome: "no-cases", epoch: 1, stopped }], 1).size, 0, "a no-cases row is never read as a decision");
 });
