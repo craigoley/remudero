@@ -1311,18 +1311,25 @@ function reviewReturnSpans(
   const parsed = parseMappedReview(source);
   if (parsed === undefined) return [];
   const spans: ReviewSourceSpan[] = [];
+  const matches = (expression: Expression | null | undefined): boolean => {
+    if (expression?.type === "ConditionalExpression") {
+      const { test, consequent, alternate } = expression;
+      if (test.type === "Literal" && typeof test.value === "boolean") return matches(test.value ? consequent : alternate);
+      return matches(consequent) || matches(alternate);
+    }
+    const value = staticReviewString(expression);
+    const literal = value !== undefined && signature.includes(value);
+    const named = expression?.type === "Identifier" && constants?.has(expression.name);
+    const template = expression?.type === "TemplateLiteral" && expression.expressions.length === 1
+      ? /^([\w-]+)\$\{[\w.]+\}$/.exec(parsed.code.slice(expression.start + 1, expression.end - 1))?.[1]
+      : undefined;
+    const matchesTemplate = template !== undefined &&
+      signature.some((reason) => reason.startsWith(template) && reason.length > template.length);
+    return (kind !== "template" && (literal || named === true)) || (kind !== "literal" && matchesTemplate);
+  };
   const visit = (node: Node, guard?: Node) => {
     if (node.type === "ReturnStatement") {
-      const { argument } = node as ReturnStatement;
-      const value = staticReviewString(argument);
-      const literal = value !== undefined && signature.includes(value);
-      const named = argument?.type === "Identifier" && constants?.has(argument.name);
-      const template = argument?.type === "TemplateLiteral" && argument.expressions.length === 1
-        ? /^([\w-]+)\$\{[\w.]+\}$/.exec(parsed.code.slice(argument.start + 1, argument.end - 1))?.[1]
-        : undefined;
-      const matchesTemplate = template !== undefined &&
-        signature.some((reason) => reason.startsWith(template) && reason.length > template.length);
-      if ((kind !== "template" && (literal || named)) || (kind !== "literal" && matchesTemplate)) {
+      if (matches((node as ReturnStatement).argument)) {
         const span = mappedReviewSpan(parsed.map, node);
         const guardSpan = expandGuard && guard !== undefined ? mappedReviewSpan(parsed.map, guard) : undefined;
         if (span !== undefined) spans.push({ start: guardSpan?.start ?? span.start, end: span.end });
@@ -1343,11 +1350,27 @@ function discardedReviewExpression(expression: Expression): Expression {
   return expression;
 }
 
-/** A static console message has no value or control-flow effect on the recorded refusal. */
-function staticConsoleStatement(value: unknown): boolean {
+/** A replay-only edit can change the audit record without changing the refusal.
+ *  Preserve argument evaluation that could call into the policy or mutate its inputs. */
+function replayOnlyArgument(argument: Expression | SpreadElement): boolean {
+  if (argument.type === "Identifier" || argument.type === "Literal") return true;
+  return argument.type === "ObjectExpression" && argument.properties.every((property) => {
+    if (property.type === "SpreadElement") {
+      return property.argument.type === "Identifier" && /^(?:setupDecision|decision|replayInput|replaySetupInput)$/.test(property.argument.name);
+    }
+    return !property.computed && property.kind === "init" &&
+      (property.value.type === "Identifier" || property.value.type === "Literal");
+  });
+}
+
+function nonPolicyReviewStatement(value: unknown): boolean {
   if (value === null || typeof value !== "object" || !("type" in value) || value.type !== "ExpressionStatement") return false;
   const expression = discardedReviewExpression((value as ExpressionStatement).expression);
-  if (expression.type !== "CallExpression" || expression.callee.type !== "MemberExpression") return false;
+  if (expression.type !== "CallExpression") return false;
+  if (expression.callee.type === "Identifier" && /^(?:recordReplay|recordSetupReplay)$/.test(expression.callee.name)) {
+    return expression.arguments.every(replayOnlyArgument);
+  }
+  if (expression.callee.type !== "MemberExpression") return false;
   const { object, property, computed } = expression.callee;
   const [message] = expression.arguments;
   return !computed && object.type === "Identifier" && object.name === "console" && property.type === "Identifier" &&
@@ -1364,7 +1387,7 @@ function runtimeReviewShape(source: string, spans: ReviewSourceSpan[]): string |
   for (const { start, end } of spans) for (let line = start; line <= end; line++) selected.add(line);
   const nodes: Node[] = [];
   const visit = (node: Node) => {
-    if (staticConsoleStatement(node)) return;
+    if (nonPolicyReviewStatement(node)) return;
     const span = mappedReviewSpan(parsed.map, node);
     if (span === undefined || !spans.some(({ start, end }) => span.start <= end && start <= span.end)) return;
     let covered = true;
@@ -1376,8 +1399,8 @@ function runtimeReviewShape(source: string, spans: ReviewSourceSpan[]): string |
   return JSON.stringify(nodes, function (key, value: unknown) {
     if (key === "start" || key === "end" || key === "loc" || (key === "raw" && this.type === "Literal")) return undefined;
     if (key === "expression" && this.type === "ExpressionStatement") return discardedReviewExpression(value as Expression);
-    if (Array.isArray(value)) return value.filter((item) => !staticConsoleStatement(item));
-    if (staticConsoleStatement(value)) return { type: "EmptyStatement" };
+    if (Array.isArray(value)) return value.filter((item) => !nonPolicyReviewStatement(item));
+    if (nonPolicyReviewStatement(value)) return { type: "EmptyStatement" };
     return typeof value === "bigint" ? { bigint: value.toString() } : value;
   });
 }

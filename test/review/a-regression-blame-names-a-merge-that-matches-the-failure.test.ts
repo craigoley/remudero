@@ -210,6 +210,7 @@ test("W1-T15039 criterion 2 class: console wording and layout do not change a re
     "export function review(input) {",
     "  if (!input.metadata) {",
     wrap ? `    console.error(\n      ${JSON.stringify(message)},\n    );` : `    console.error(${JSON.stringify(message)});`,
+    "    recordSetupReplay(replaySetupInput, setupDecision);",
     '    log("review.semantic_setup_refused", {',
     `      reason: "${reason}",`,
     "    });",
@@ -242,11 +243,19 @@ test("W1-T15039 criterion 2 class: console wording and layout do not change a re
   assert.equal(await findOffendingMerge(git, formatting, quoting, [reason]), undefined);
   assert.equal(await findOffendingMerge(git, quoting, concatenated, [reason]), undefined);
   assert.equal((await findOffendingMerge(git, concatenated, dynamic, [reason]))?.sha, dynamic);
-  const pending = commit(repo, "reword the pending status after recording refusal (#216)", {
-    [command]: reviewer("Review needs the task metadata; see the ledger.", true, "Load the task definition to continue.")
-      .replace('"Review needs the task metadata; see the ledger."', '"Review needs the task metadata; " + prepareRefusal()'),
-  });
+  const pendingWithDynamicArgument = reviewer("Review needs the task metadata; see the ledger.", true, "Load the task definition to continue.")
+    .replace('"Review needs the task metadata; see the ledger."', '"Review needs the task metadata; " + prepareRefusal()');
+  const pending = commit(repo, "reword the pending status after recording refusal (#216)", { [command]: pendingWithDynamicArgument });
   assert.equal(await findOffendingMerge(git, dynamic, pending, [reason]), undefined);
+  const replayCall = "recordSetupReplay(replaySetupInput, setupDecision);";
+  const replayProjection = commit(repo, "change only the data sent to replay telemetry (#222)", {
+    [command]: pendingWithDynamicArgument.replace(replayCall, 'recordSetupReplay(replaySetupInput, { ...setupDecision, message: "replay only" });'),
+  });
+  assert.equal(await findOffendingMerge(git, pending, replayProjection, [reason]), undefined);
+  const replayEffect = commit(repo, "invoke policy input handling before logging the refusal (#223)", {
+    [command]: pendingWithDynamicArgument.replace(replayCall, "recordSetupReplay(replaySetupInput, changeReviewInputs(setupDecision));"),
+  });
+  assert.equal((await findOffendingMerge(git, replayProjection, replayEffect, [reason]))?.sha, replayEffect);
 });
 
 test("W1-T15039 criterion 1 class: an earlier assignment can change the semantic refusal guard", async (t) => {
@@ -315,12 +324,21 @@ test("W1-T15039 criterion 1 class: a multiline grouped refusal includes its chan
   const raised = commit(repo, "raise the guard through a module-level alias (#219)", { [emitter]: modulePolicy(3, "console") });
   assert.equal((await findOffendingMerge(git, moduleHealthy, raised, [signature]))?.sha, raised);
 
+  const withFallback = (expression: string) =>
+    modulePolicy(3, "console").replace("return undefined;", `return ${expression};`);
+  const unreachable = commit(repo, "leave a refusal in an unreachable branch (#224)", {
+    [emitter]: withFallback(`false ? "${signature}" : undefined`),
+  });
+  assert.equal(await findOffendingMerge(git, raised, unreachable, [signature]), undefined);
+  const conditional = commit(repo, "also refuse selected complete verdicts (#225)", {
+    [emitter]: withFallback(`input.criteriaCount === 4 ? "${signature}" : undefined`),
+  });
+  assert.equal((await findOffendingMerge(git, unreachable, conditional, [signature]))?.sha, conditional);
   const prefix = "required-semantic-";
   const fallback = commit(repo, "return the same refusal for otherwise complete verdicts (#220)", {
-    [emitter]: modulePolicy(3, "console")
-      .replace("return undefined;", `return "${prefix}" + "${signature.slice(prefix.length)}";`),
+    [emitter]: withFallback(`"${prefix}" + "${signature.slice(prefix.length)}"`),
   });
-  assert.equal((await findOffendingMerge(git, raised, fallback, [signature]))?.sha, fallback);
+  assert.equal((await findOffendingMerge(git, conditional, fallback, [signature]))?.sha, fallback);
 });
 
 test("W1-T15039 criterion 1 class: a classifier-table setup refusal emitted by run-task remains attributable", async (t) => {
