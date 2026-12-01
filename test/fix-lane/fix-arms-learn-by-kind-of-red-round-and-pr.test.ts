@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { appendFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { fixCommandHelpers, fixDispatchFields, type FixCommandHost } from "#src/cli/commands/fix.js";
@@ -186,10 +188,15 @@ test("W1-T15387 criterion 6: a decision row where the learner stood aside names 
   const learned = await fixCommandHelpers(NO_HOST).fixLearnedArmsFor(ledger, { strike: 2, round: "reviewer-unmet" },
     { taskId: "W1-T7", kind: "review-semantic", family: "" });
   learned!.onDecision!({ learner: "fix-routing", applied: false, reason: "fix-economy-first" });
-  assert.equal(logged.length, 1);
+  assert.equal(logged.length, 0, "a stood-aside decision waits for the arm that served");
+  learned!.settle!({ provider: "codex", model: CODEX.model });
+  learned!.settle!(undefined);
+  assert.equal(logged.length, 1, "written once");
   const row = logged[0]!;
-  assert.deepEqual({ ...row, context_levels: undefined }, { strike: 2, round: "reviewer-unmet", learner: "fix-routing", applied: false,
-    reason: "fix-economy-first", context: { kind: "review-semantic", family: "", round_bucket: 2, task_id: "W1-T7" }, context_levels: undefined });
+  assert.deepEqual({ ...row, context_levels: undefined, served_context_levels: undefined }, { strike: 2, round: "reviewer-unmet",
+    learner: "fix-routing", applied: false, reason: "fix-economy-first", served_provider: "codex", served_model: CODEX.model,
+    context: { kind: "review-semantic", family: "", round_bucket: 2, task_id: "W1-T7" }, context_levels: undefined, served_context_levels: undefined });
+  assert.deepEqual(row.served_context_levels, (row.context_levels as Record<string, unknown>)[`codex/${CODEX.model}`]);
   const levels = row.context_levels as Record<string, Record<string, { rounds: number }>>;
   assert.deepEqual(Object.keys(levels), [`codex/${CODEX.model}`], "the stood-aside row keeps each arm's recorded levels");
   assert.equal(levels[`codex/${CODEX.model}`]!.local!.rounds, 1);
@@ -209,13 +216,15 @@ test("W1-T15387 criterion 2: a 1-of-3 review record ranks below a 2-of-3 one how
   assert.ok(mean(armOf(ci, CODEX)) > mean(armOf(ci, CLAUDE)), "codex keeps its lead on a CI round");
 });
 
-test("W1-T15387 criterion 3: one more refusal on this PR lowers the arm's posterior here at least as much as on another PR", () => {
+test("W1-T15387 criterion 3: one more refusal on this PR lowers the arm's posterior here more than on another PR", () => {
   const LINT = { mode: "ci-log", ci_failures: ["Lint"] };
-  const codexMean = (rows: Record<string, unknown>[], task: string) =>
-    mean(armOf(fixRoutingWeights(fixArmEvidence(rows, NOW, { taskId: task, kind: "review-semantic", family: "" }), CANDIDATES, "s"), CODEX));
-  const drops = (ledger: (flip: boolean) => Record<string, unknown>[]) => {
+  const routes = { review: { kind: "review-semantic" as const, family: "" }, ci: { kind: "ci" as const, family: JSON.stringify(["Lint"]) } };
+  const codexMean = (rows: Record<string, unknown>[], task: string, route: keyof typeof routes) =>
+    mean(armOf(fixRoutingWeights(fixArmEvidence(rows, NOW, { taskId: task, ...routes[route] }), CANDIDATES, "s"), CODEX));
+  const drops = (ledger: (flip: boolean) => Record<string, unknown>[], route: keyof typeof routes = "review") => {
     const [kept, flipped] = [ledger(false), ledger(true)];
-    return { own: codexMean(kept, "W1-T7") - codexMean(flipped, "W1-T7"), other: codexMean(kept, "W1-T8") - codexMean(flipped, "W1-T8") };
+    return { own: codexMean(kept, "W1-T7", route) - codexMean(flipped, "W1-T7", route),
+      other: codexMean(kept, "W1-T8", route) - codexMean(flipped, "W1-T8", route) };
   };
   // OBSERVED 2026-12-01 at 26c0bcb67: on this ledger the flip lowered W1-T8's posterior by more than W1-T7's own.
   const observed = drops(flip => { n = 0; return [
@@ -225,18 +234,27 @@ test("W1-T15387 criterion 3: one more refusal on this PR lowers the arm's poster
     ...round(CODEX, "W1-T9", REVIEW, "commit_refused"), ...round(CLAUDE, "W1-T8", LINT, "commit_refused"),
     ...round(CLAUDE, "W1-T8", LINT, "success"), ...round(CLAUDE, "W1-T8", REVIEW, "success"),
     ...round(CODEX, "W1-T7", REVIEW, flip ? "commit_refused" : "success")]; });
-  assert.ok(observed.other > 0 && observed.own >= observed.other, `own ${observed.own} vs other ${observed.other}`);
-  // And on every one of a seeded sweep of small ledgers, the tiny-pool case where a shared prior could tip it.
+  assert.ok(observed.other > 0 && observed.own > observed.other, `own ${observed.own} vs other ${observed.other}`);
+  // OBSERVED 2026-12-01 at 289301829: the second of three acceptances on this PR, flipped, matched the other PR's
+  // round bucket (2) and so its family level, and moved that PR more.
+  const bucketed = drops(flip => { n = 0; return [
+    ...round(CLAUDE, "W1-T8", REVIEW, "success"),
+    ...round(CODEX, "W1-T7", REVIEW, "success"), ...round(CODEX, "W1-T7", REVIEW, flip ? "commit_refused" : "success"),
+    ...round(CODEX, "W1-T7", REVIEW, "success")]; });
+  assert.ok(bucketed.other > 0 && bucketed.own > bucketed.other, `own ${bucketed.own} vs other ${bucketed.other}`);
+  // And on every one of a seeded sweep of small ledgers, over both kinds, every round bucket and every position.
   let state = 7;
   const rnd = () => (state = (state * 1103515245 + 12345) % 2147483648) / 2147483648;
   const reds = [REVIEW, LINT, { mode: "ci-log", ci_failures: ["Test"] }];
-  for (let trial = 0; trial < 300; trial++) {
-    const spec = Array.from({ length: 2 + Math.floor(rnd() * 10) }, () => ({ arm: rnd() < 0.5 ? CODEX : CLAUDE,
+  for (let trial = 0; trial < 600; trial++) {
+    const route = trial % 2 === 0 ? "review" : "ci";
+    const spec = Array.from({ length: 2 + Math.floor(rnd() * 12) }, () => ({ arm: rnd() < 0.5 ? CODEX : CLAUDE,
       task: ["W1-T7", "W1-T8", "W1-T9"][Math.floor(rnd() * 3)]!, red: reds[Math.floor(rnd() * 3)]!, ok: rnd() < 0.5 }));
-    spec.push({ arm: CODEX, task: "W1-T7", red: REVIEW, ok: true });
+    const at = Math.floor(rnd() * (spec.length + 1));
+    spec.splice(at, 0, { arm: CODEX, task: "W1-T7", red: route === "review" ? REVIEW : LINT, ok: true });
     const d = drops(flip => { n = 0; return spec.flatMap((r, i) =>
-      round(r.arm, r.task, r.red, (flip && i === spec.length - 1) || !r.ok ? "commit_refused" : "success")); });
-    assert.ok(d.own >= d.other - 1e-12, `trial ${trial}: own ${d.own} < other ${d.other}`);
+      round(r.arm, r.task, r.red, (flip && i === at) || !r.ok ? "commit_refused" : "success")); }, route);
+    assert.ok(d.own > d.other, `trial ${trial} (${route}, flipped #${at}): own ${d.own} <= other ${d.other}`);
   }
 });
 
@@ -272,4 +290,50 @@ test("W1-T15387 criterion 6: an arm its provider did not serve still shows its c
   assert.deepEqual({ alpha: older.alpha, beta: older.beta }, contextualPosterior(evidence.priorWeight * evidence.priorMean + stats.acceptedWeight,
     evidence.priorWeight * (1 - evidence.priorMean) + stats.refusedWeight, evidence.context!.levels.get(`codex\u0000gpt-older`),
     evidence.priorWeight, evidence.context!.pool));
+});
+
+test("W1-T15387 criterion 6: a stood-aside row names the serving arm even when only its rival holds history", async t => {
+  clearFixRoutingEvidenceCache();
+  t.after(clearFixRoutingEvidenceCache);
+  const { path } = writeLedger(round(CLAUDE, "W1-T7", REVIEW, "success"), { scope: t });
+  const logged: Record<string, unknown>[] = [];
+  const ledger = { ledgerPath: path, log: (step: string, fields?: Record<string, unknown>) => {
+    if (step === "fix.routing_decision") logged.push(fields ?? {});
+  } };
+  const learned = await fixCommandHelpers(NO_HOST).fixLearnedArmsFor(ledger, { strike: 1, round: "fresh" },
+    { taskId: "W1-T7", kind: "review-semantic", family: "" });
+  learned!.onDecision!({ learner: "fix-routing", applied: false, reason: "operator-preference" });
+  learned!.settle!({ provider: "codex", model: CODEX.model });
+  assert.equal(logged[0]!.served_provider, "codex");
+  assert.deepEqual(logged[0]!.served_context_levels, {}, "the serving arm holds no round of this context");
+  // A spawn that returned no result names no serving arm.
+  const unserved = await fixCommandHelpers(NO_HOST).fixLearnedArmsFor(ledger, { strike: 2, round: "fresh" },
+    { taskId: "W1-T7", kind: "review-semantic", family: "" });
+  unserved!.onDecision!({ learner: "fix-routing", applied: false, reason: "operator-preference" });
+  unserved!.settle!(undefined);
+  assert.deepEqual([logged[1]!.served_provider, logged[1]!.served_context_levels], [null, null]);
+  // An applied decision is written at once, as before.
+  unserved!.onDecision!({ learner: "fix-routing", applied: true });
+  assert.equal(logged.length, 3);
+});
+
+test("W1-T15387 criterion 4: a dispatch another process appends is read on the next round, not served from the snapshot", async t => {
+  clearFixRoutingEvidenceCache();
+  t.after(clearFixRoutingEvidenceCache);
+  const url = "https://github.com/o/r/pull/51";
+  const dispatch = (id: string) => ({ ts: new Date(NOW - 60_000).toISOString(), step: "fix.dispatch", task_id: "W1-T51", round_id: id,
+    repair_pr_url: url, ...CI });
+  const { path } = writeLedger([dispatch("a")], { scope: t });
+  const bucket = async () => fixArmEvidence(await readFixRoutingRows(dirname(path), NOW), NOW,
+    { taskId: "W1-T51", prUrl: url, kind: "ci", family: SHARD }).context!.routed.roundBucket;
+  assert.equal(await bucket(), 2);
+  appendFileSync(path, `${JSON.stringify(dispatch("b"))}\n`);
+  assert.equal(await bucket(), 3, "the warm snapshot sees the other process's append");
+  // A ledger whose stat cannot be read is never served from a snapshot.
+  let reads = 0;
+  const read = async () => { reads += 1; return [dispatch("c")]; };
+  const notADir = join(path, "nested");
+  await readFixRoutingRows(notADir, NOW, read);
+  await readFixRoutingRows(notADir, NOW, read);
+  assert.equal(reads, 2);
 });

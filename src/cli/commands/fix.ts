@@ -1644,12 +1644,24 @@ async function fixLearnedArmsFor(
       rows: rows?.length ?? 0, ...(readError === undefined ? {} : { error: readError }) });
   }
   const evidence = fixArmEvidence(rows, nowMs, context);
+  let pending: Record<string, unknown> | undefined;
   return {
     evidence,
     weigh: (candidates, seed) => fixRoutingWeights(evidence, candidates, seed),
-    // W1-T15387: a row where the learner stood aside names the routed context too.
-    onDecision: (fields) => ledger.log("fix.routing_decision", { ...strike,
-      ...(evidence.context ? fixStoodAsideContextFields(evidence.context) : {}), ...fields }),
+    onDecision: (fields) => {
+      if (fields.applied === false && evidence.context) {
+        // W1-T15387: the learner stood aside before selection; the row waits for the arm that served (settle).
+        pending = fields;
+        return;
+      }
+      ledger.log("fix.routing_decision", { ...strike, ...fields });
+    },
+    settle: (served) => {
+      if (pending === undefined || !evidence.context) return;
+      const fields = pending;
+      pending = undefined;
+      ledger.log("fix.routing_decision", { ...strike, ...fixStoodAsideContextFields(evidence.context, served), ...fields });
+    },
   };
 }
 
@@ -5265,6 +5277,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
       spawnElapsedMs = spawnOutcome.elapsedMs;
       fixResult = deps.account(spawnOutcome.result);
+      const servedFields = fixReceipt.ledgerFields(fixResult);
+      learnedArms?.settle?.({ provider: typeof servedFields.provider === "string" ? servedFields.provider : fixResult.provider,
+        model: typeof servedFields.selected_model === "string" ? servedFields.selected_model : undefined });
       if (fixResult.notStarted === "admission-abandoned") {
         if (recheck) await recheck.refresh(roundId);
         deps.log("fix.done", { ...fixReceipt.joinFields(), round_id: roundId, head_sha: priorHeadSha,
@@ -5301,6 +5316,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           `strike: ${e.message}`,
       );
       throw e;
+    } finally {
+      // A spawn that never returned a result names no serving arm; a settled decision is not written twice.
+      learnedArms?.settle?.(undefined);
     }
 
     // W1-T5999: a worker KILLED BY A SIGNAL that left NO work (no edits, no commits) is not a refusal: no

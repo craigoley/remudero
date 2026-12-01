@@ -1,6 +1,7 @@
 import { fixedClock } from "./clock.js";
 import { prUrlKey } from "./ledger-carry.js";
-import { createLedgerRotationMemo, fingerprintLedgerLine, openLedgerUnion, readLedgerUnionRecordsMemoized } from "./ledger-union.js";
+import { statSync } from "node:fs";
+import { createLedgerRotationMemo, fingerprintLedgerLine, ledgerLivePath, openLedgerUnion, readLedgerUnionRecordsMemoized } from "./ledger-union.js";
 import { betaDraw, DISPATCH_VALUE_PRIOR_WEIGHT } from "./dispatch-value.js";
 
 /**
@@ -222,11 +223,11 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
       stats.rounds += 1;
       entry[level] = stats;
     };
-    // Every round of the kind counts at its family (same family and round bucket) or kind level, on every PR alike;
-    // this PR's own rounds ALSO count at `local`, in full and undecayed, so this PR's posterior is any other PR's plus
+    // Every round of the kind counts once at its family (same family and round bucket) or kind level, on every PR
+    // alike; this PR's own rounds ALSO count at `local`, decayed alike, so this PR's posterior is any other PR's plus
     // its own record: an arm that keeps failing HERE loses more of its share HERE. `lifted` is the decayed weight each
     // takes out of the arm's base, so the base is the arm's record on everything else.
-    if (round.subject !== undefined && (round.subject === target || round.subject === legacyTask)) add("local", 1);
+    if (round.subject !== undefined && (round.subject === target || round.subject === legacyTask)) add("local", weight);
     add(round.family === routed.family && round.bucket === routed.roundBucket ? "family" : "kind", weight);
     add("lifted", weight);
     levels.set(key, entry);
@@ -292,13 +293,14 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
 }
 
 /**
- * W1-T15387: how much one round at each context level counts toward an arm's posterior in that context. This PR's own
- * rounds count twice and undecayed; rounds at the same family and round bucket count once, decayed; the rest of the
- * kind counts half. Own rounds count at `local` ON TOP of their family or kind level. One prior and one sum, never a
- * level-by-level reset (OBSERVED 2026-12-01 review of 26c0bcb67: a chained reset let one isolated family round outweigh
- * a PR's own rounds).
+ * W1-T15387: how much one round at each context level counts toward an arm's posterior in that context, times its
+ * decay. Every round of the kind counts once, alike at family or kind level; this PR's own rounds count twice more, at
+ * `local`, on top. Uniform weights make a PR's posterior any other PR's plus its own record, so one more refusal here
+ * lowers it here more than anywhere else whatever either PR holds: that drop is (1 + local) / (prior + C + local * C_own)
+ * against at most 1 / (prior + C), and prior + C > C_own. OBSERVED 2026-12-01 review of 289301829: a family weight above
+ * the kind weight gave a round more effect on the PR whose round bucket it matched than on its own PR.
  */
-export const FIX_CONTEXT_LEVEL_WEIGHT: Record<FixContextLevel, number> = { local: 2, family: 1, kind: 0.5 };
+export const FIX_CONTEXT_LEVEL_WEIGHT: Record<FixContextLevel, number> = { local: 2, family: 1, kind: 1 };
 
 /**
  * W1-T15387: an arm's posterior in the routed context. An arm with no round of this kind of red keeps its context-free
@@ -489,10 +491,15 @@ export function fixRoutingContextFields(context: FixRoutingContext): Record<stri
  * W1-T15387: a decision where the learner stood aside (economy-first, operator preference) names no arms, so its
  * row carries the routed context and every arm's recorded levels, keyed `provider/model`.
  */
-export function fixStoodAsideContextFields(context: NonNullable<FixArmEvidence["context"]>): Record<string, unknown> {
+export function fixStoodAsideContextFields(context: NonNullable<FixArmEvidence["context"]>,
+  served?: { provider?: string; model?: string }): Record<string, unknown> {
   const levels: Record<string, FixContextEvidence> = {};
   for (const [key, entry] of context.levels) levels[key.replace("\u0000", "/")] = entry;
-  return { context: fixRoutingContextFields(context.routed), ...(context.levels.size > 0 ? { context_levels: levels } : {}) };
+  const servedKey = served?.provider === undefined ? undefined : `${served.provider}/${served.model ?? ""}`;
+  return { context: fixRoutingContextFields(context.routed), ...(context.levels.size > 0 ? { context_levels: levels } : {}),
+    // The arm that served: its levels, empty when it holds no round of this context; null when nothing served.
+    served_provider: served?.provider ?? null, served_model: served?.model ?? null,
+    served_context_levels: servedKey === undefined ? null : levels[servedKey] ?? {} };
 }
 
 /** The `fix.routing_decision` ledger fields. `applied: false` names why the learner stood aside. */
@@ -542,10 +549,30 @@ export interface FixLearnedArms {
   weigh: (candidates: readonly FixRoutingCandidate[], seed: string) => FixRoutingWeights;
   /** Called once per spawn with the `fix.routing_decision` fields (the rung owns the ledger row). */
   onDecision?: (fields: Record<string, unknown>) => void;
+  /**
+   * W1-T15387: called once the spawn has returned (or failed) with the arm that served it. A decision where the learner
+   * stood aside is decided before selection, so its row is written here, naming the serving arm and its levels.
+   */
+  settle?: (served: { provider?: string; model?: string } | undefined) => void;
 }
 
 const EVIDENCE_TTL_MS = 5 * 60_000;
-const evidenceCache = new Map<string, { at: number; rows: Promise<Row[]> }>();
+const evidenceCache = new Map<string, { at: number; ledger: string | undefined; rows: Promise<Row[]> }>();
+
+/**
+ * W1-T15387: the live ledger's size and mtime. Another `rmd fix` process appends its dispatches to the same file, so a
+ * snapshot is reused only while the file it was read from is unchanged; a rotation changes it too.
+ */
+function liveLedgerSignature(stateDir: string): string | undefined {
+  try {
+    const { size, mtimeMs } = statSync(ledgerLivePath(stateDir));
+    return `${size}:${mtimeMs}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+    // An unreadable stat says nothing about freshness: no snapshot is reused.
+    return undefined;
+  }
+}
 const EVIDENCE_STEPS = ["fix.done", "fix.ci_not_green", "worker.attempt", "fix.dispatch"];
 const EVIDENCE_PATTERN = /"fix\.done"|"fix\.ci_not_green"|"worker\.attempt"|"fix\.dispatch"/;
 const EVIDENCE_FIELDS = [
@@ -657,11 +684,12 @@ export async function readFixRoutingRows(
   stats?: FixRoutingReadStats,
 ): Promise<Row[]> {
   const cached = evidenceCache.get(stateDir);
-  if (cached && nowMs - cached.at < EVIDENCE_TTL_MS) return cached.rows;
+  const ledger = liveLedgerSignature(stateDir);
+  if (cached && ledger !== undefined && cached.ledger === ledger && nowMs - cached.at < EVIDENCE_TTL_MS) return cached.rows;
   const since = fixedClock(nowMs - FIX_ROUTING_READ_WINDOW_MS).iso();
   const rows = read ? read(stateDir, since).then((rows) => rows.map(projectEvidence))
     : readEvidence(stateDir, since, stats).then(async (recent) => [...await readDispatchHistory(stateDir, since), ...recent]);
-  evidenceCache.set(stateDir, { at: nowMs, rows });
+  evidenceCache.set(stateDir, { at: nowMs, ledger, rows });
   try {
     return await rows;
   } catch (error) {
