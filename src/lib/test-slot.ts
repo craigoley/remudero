@@ -733,9 +733,9 @@ export type ReservationMarkerScan = { complete: true; scanned: number; carriers:
 /**
  * W1-T15114: every process on this boot started at or after the owner, read from the initial pid namespace (the only
  * one that sees every namespace's members), checked for this reservation's marker. Complete only when the waiter is
- * in the initial namespace, /proc lists pid 1, and every such process's stat and environment was read or gone
- * mid-scan; any unreadable, vanished, or malformed listed entry leaves it incomplete. A vanished process may have
- * forked a marker-inheriting child after the listing, so treating it as gone would not prove the marker absent.
+ * in the initial namespace, /proc lists pid 1, and every such process's stat and environment was read.
+ * A process may fork a marker-inheriting child after the listing, so a vanished entry or a newly listed PID
+ * leaves the scan incomplete.
  * Carriers are the pids still holding the marker.
  */
 export function scanReservationMarkers(held: TestSlotHolder, host: ReservedTreeProbeHost = {}): ReservationMarkerScan {
@@ -749,11 +749,14 @@ export function scanReservationMarkers(held: TestSlotHolder, host: ReservedTreeP
     if (read("/proc/self/ns/pid") !== INITIAL_PID_NAMESPACE || nsPids(read("/proc/self/status"))?.length !== 1) {
       return unknown("waiter is not in the initial pid namespace");
     }
-    const pids = (host.list ?? (() => readdirSync("/proc")))().filter(name => /^[0-9]+$/.test(name));
-    if (!pids.includes("1")) return unknown("incomplete: /proc lists no pid 1");
+    const listPids = () => (host.list ?? (() => readdirSync("/proc")))().filter(name => /^[0-9]+$/.test(name));
+    const pids = new Set(listPids());
+    if (!pids.has("1")) return unknown("incomplete: /proc lists no pid 1");
+    const deadline = performance.now() + 2_000;
     const carriers: string[] = [];
     let scanned = 0;
     for (const pid of pids) {
+      if (performance.now() >= deadline) return unknown("incomplete: reservation marker scan exceeded its bound");
       let start: string | undefined;
       let environ: string;
       try {
@@ -779,6 +782,7 @@ export function scanReservationMarkers(held: TestSlotHolder, host: ReservedTreeP
       catch (error) { /* an unparseable marker may be this reservation's: incomplete */ return unknown(`incomplete: /proc/${pid} carries a malformed reservation marker (${String(error)})`); }
       if (claim?.nonce === held.ownerNonce && claim.pid === held.pid && claim.start === held.processStart) carriers.push(pid);
     }
+    if (listPids().some(pid => !pids.has(pid))) return unknown("incomplete: process table grew during reservation marker scan");
     return { complete: true, scanned, carriers };
   } catch (error) {
     // The waiter's own namespace or the process table could not be read: the scan proves nothing.
@@ -818,7 +822,9 @@ export function scanRecordedOwner(held: TestSlotHolder, host: ReservedTreeProbeH
       if (`proc:${start}` !== ownerStart) continue;
       try {
         if (read(`/proc/${pid}/ns/pid`) !== held.pidNs) continue;
-        if (nsPids(read(`/proc/${pid}/status`))?.at(-1) === String(held.pid)) return { complete: true, live: true };
+        const ids = nsPids(read(`/proc/${pid}/status`));
+        if (ids === undefined) return unknown(`incomplete: /proc/${pid}/status has no readable namespace PID`);
+        if (ids.at(-1) === String(held.pid)) return { complete: true, live: true };
       } catch (error) {
         if (goneProcess(error)) continue;
         return unknown(`incomplete: /proc/${pid} owner identity unreadable: ${String(error)}`);
@@ -1528,7 +1534,7 @@ export interface TestSlotOptions {
   processStartScan?: () => ProcessStartScan;
   /** Resolves equal kernel start ticks to the recorded namespace-local PID; default {@link scanRecordedOwner}. */
   recordedOwnerScan?: (held: TestSlotHolder) => RecordedOwnerScan;
-  /** W1-T15114: the processes carrying an aged hold's marker, when its owner's namespace is live; default {@link scanReservationMarkers}. */
+  /** W1-T15114: the processes carrying an aged hold's marker; default {@link scanReservationMarkers}. */
   reservationMarkerScan?: (held: TestSlotHolder) => ReservationMarkerScan;
   /** This waiter's cgroup namespace, named in an aged hold's diagnostic; default {@link readCgroupNamespace}. */
   cgroupNamespace?: () => string | undefined;
@@ -2447,7 +2453,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
             catch (error) { evidence = { state: "unknown", coverage: "pid-namespace-ended", reason: `pid namespace probe failed: ${String(error)}` }; }
             if (evidence.state === "ended") { quiescent = { held, evidence }; return true; }
             if (!/^proc:[0-9]+$/.test(held.processStart ?? "")) return retainUnknown(held, probeReason, evidence.reason);
-            // W1-T12825: one kernel clock spans every pid namespace on a boot, so a complete scan lacking the start proves it ended.
+            // W1-T12825: one kernel clock spans every pid namespace on a boot, so a missing start rules out the owner.
             let scan: ProcessStartScan;
             try {
               // The default scan reads THIS kernel: it speaks only for a record of this kernel's own boot id.
@@ -2464,25 +2470,20 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
               if (owner.live) return retainUnknown(held, probeReason,
                 `${evidence.reason}; process start scan: a process started at ${held.processStart} is live in the recorded namespace and pid`);
             }
-            if (evidence.state === "live") {
-              // W1-T15114: a live namespace can still hold a reparented descendant of a dead owner, so the owner's
-              // absence speaks only beside a complete marker scan from the initial namespace that finds no carrier.
-              let markers: ReservationMarkerScan;
-              try {
-                markers = opts.reservationMarkerScan?.(structuredClone(held)) ?? (held.bootId === readBootId() ? scanReservationMarkers(held)
-                  : { complete: false, reason: "record boot id is not this kernel's" });
-              } catch (error) { markers = { complete: false, reason: `reservation marker scan failed: ${String(error)}` }; }
-              if (markers.complete && markers.carriers.length === 0) {
-                quiescent = { held, evidence: { state: "ended", complete: true, coverage: "boot-start-and-marker-scan",
-                  reason: `no process on boot ${held.bootId} started at ${held.processStart} and none of ${markers.scanned} later process(es) carries its marker`,
-                  reservation: testSlotReservationIdentity(held) } };
-                return true;
-              }
-              return retainUnknown(held, probeReason, `${evidence.reason}; process start scan: no process started at ${held.processStart}; ` +
+            // A reparented descendant can outlive the owner even when the namespace probe is inconclusive.
+            let markers: ReservationMarkerScan;
+            try {
+              markers = opts.reservationMarkerScan?.(structuredClone(held)) ?? (held.bootId === readBootId() ? scanReservationMarkers(held)
+                : { complete: false, reason: "record boot id is not this kernel's" });
+            } catch (error) { markers = { complete: false, reason: `reservation marker scan failed: ${String(error)}` }; }
+            if (!markers.complete || markers.carriers.length > 0) {
+              return retainUnknown(held, probeReason, `${evidence.reason}; process start scan: no live owner with recorded start ${held.processStart}; ` +
                 `reservation marker scan: ${markers.complete ? `pid ${markers.carriers.join(",")} carries the marker` : markers.reason}`);
             }
-            quiescent = { held, evidence: { state: "ended", complete: true, coverage: "boot-start-scan",
-              reason: `no process on boot ${held.bootId} started at ${held.processStart}`, reservation: testSlotReservationIdentity(held) } };
+            quiescent = { held, evidence: { state: "ended", complete: true,
+              coverage: evidence.state === "live" ? "boot-start-and-marker-scan" : "boot-start-scan",
+              reason: `no live owner on boot ${held.bootId} with recorded start ${held.processStart} and none of ${markers.scanned} checked process(es) carries its marker`,
+              reservation: testSlotReservationIdentity(held) } };
             return true;
           };
           const reclaim = reclaimStaleLock(path, {

@@ -107,7 +107,7 @@ test("W1-T15114 criterion 1: an initial-namespace waiter frees a dead owner's ag
   const reclaimed = stepRows(fixture, "test_slot.reclaimed_quiescent");
   assert.equal(reclaimed.length, 1, "one reclaimed_quiescent line");
   assert.equal(reclaimed[0]!.coverage, "boot-start-and-marker-scan");
-  assert.equal(reclaimed[0]!.reason, "no process on boot boot started at proc:155563263 and none of 1 later process(es) carries its marker");
+  assert.equal(reclaimed[0]!.reason, "no live owner on boot boot with recorded start proc:155563263 and none of 1 checked process(es) carries its marker");
   assert.equal(reclaimed[0]!.ownerNonce, "dead-owner");
   assert.equal(stepRows(fixture, "test_slot.owner_aged").length, 0);
   assert.equal(JSON.parse(readFileSync(fixture.path, "utf8")).label, "initial-namespace waiter");
@@ -133,8 +133,14 @@ test("W1-T15114 criterion 2: a live owner or a marked live descendant keeps the 
     { name: "the owner is alive with its recorded start", host: fakeHost({ "/proc/43/stat": stat("155563263"),
       "/proc/43/status": "NSpid:\t43\t18\n" }),
       reason: /process start scan: a process started at proc:155563263 is live in the recorded namespace and pid/ },
+    { name: "the owner candidate's namespace PID cannot be read", host: fakeHost({ "/proc/43/stat": stat("155563263"),
+      "/proc/43/status": "Name:\towner\n" }),
+      reason: /recorded owner scan: incomplete: \/proc\/43\/status has no readable namespace PID/ },
     { name: "a live descendant carries the owner's marker", host: fakeHost({ "/proc/43/environ": marker() }),
       reason: /reservation marker scan: pid 43 carries the marker/ },
+    { name: "a marked descendant survives an inconclusive namespace probe",
+      host: fakeHost({ "/proc/42/ns/pid": failure("EACCES"), "/proc/43/environ": marker() }),
+      reason: /pid namespace probe: incomplete: .*EACCES.*reservation marker scan: pid 43 carries the marker/ },
     { name: "a descendant's environment is unreadable", host: fakeHost({ "/proc/43/environ": failure("EACCES") }),
       reason: /reservation marker scan: incomplete: \/proc\/43 unreadable: .*EACCES/ },
     { name: "the waiter is not in the initial pid namespace", host: fakeHost({ "/proc/self/ns/pid": "pid:[4026532999]" }),
@@ -151,7 +157,7 @@ test("W1-T15114 criterion 2: a live owner or a marked live descendant keeps the 
   }
 });
 
-test("W1-T15114 criterion 2: the marker scan is complete only when it read every later process", () => {
+test("W1-T15114 criterion 2: the marker scan is complete only when it read every later process", t => {
   const held = holder();
   assert.deepEqual(scanReservationMarkers(held, fakeHost()), { complete: true, scanned: 1, carriers: [] });
   assert.deepEqual(scanReservationMarkers(held, fakeHost({ "/proc/43/environ": marker() })), { complete: true, scanned: 1, carriers: ["43"] });
@@ -166,6 +172,18 @@ test("W1-T15114 criterion 2: the marker scan is complete only when it read every
   } };
   assert.deepEqual(scanReservationMarkers(held, changedDuringRead),
     { complete: false, reason: "incomplete: /proc/43 changed during marker scan" });
+  let listings = 0;
+  const childAppears = fakeHost({}, { list: () => ++listings === 1 ? ["1", "42", "43"] : ["1", "42", "43", "44"] });
+  assert.deepEqual(scanReservationMarkers(held, childAppears),
+    { complete: false, reason: "incomplete: process table grew during reservation marker scan" });
+  let clockReads = 0;
+  const clock = t.mock.method(performance, "now", () => clockReads++ === 0 ? 0 : 2_001);
+  try {
+    assert.deepEqual(scanReservationMarkers(held, fakeHost()),
+      { complete: false, reason: "incomplete: reservation marker scan exceeded its bound" });
+  } finally {
+    clock.mock.restore();
+  }
   const incomplete: Array<[string, ReturnType<typeof fakeHost>, RegExp, TestSlotHolder?]> = [
     ["not linux", fakeHost({}, { platform: "darwin" }), /requires linux/],
     ["no recorded start", fakeHost(), /recorded kernel process start missing or invalid/, holder({ processStart: undefined })],
