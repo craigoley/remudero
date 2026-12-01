@@ -369,7 +369,10 @@ export type ClaudeFleetEarlyRefresh =
   | { kind: "fresh"; expiresAtMs: number }
   | { kind: "busy" }
   | { kind: "refreshed"; expiresAtMs: number }
-  | { kind: "refused"; reasonClass: string };
+  /** The store gained a newer usable credential during the renewal; the rotated copy is kept at `retainedCopy`. */
+  | { kind: "kept-newer-store"; expiresAtMs: number; retainedCopy: string }
+  /** `retainedCopy` is set when a rotated credential could not be published and was kept beside the store. */
+  | { kind: "refused"; reasonClass: string; retainedCopy?: string };
 
 type StoreCredentialRead =
   | { kind: "usable"; bytes: Buffer; accessToken: string; refreshable: boolean; expiresAtMs?: number }
@@ -395,7 +398,8 @@ function readStoreCredential(file: string): StoreCredentialRead {
 /** W1-T15578: the fleet's ONE Claude OAuth refresher. Workers refresh the shared store only inside the CLI's
  * five-minute window, so renewing an hour early leaves them nothing to refresh. Under BOTH CLI refresh locks,
  * touched every 2 s so no CLI waiter takes them over, `renew` runs the CLI's own refresh on a private copy whose
- * expiry reads as now. The result is published only when it is `usable`, newer and the store is unchanged.
+ * expiry reads as now, in a directory beside the store. A copy the CLI rotated is renamed over the store unless the
+ * store meanwhile gained a newer usable credential; a rotated copy is never deleted, only published or retained.
  * Never writes an unusable credential, never logs one, and returns `busy` when a peer holds a lock. */
 export async function refreshClaudeFleetCredentialEarly(opts: {
   realHome: string;
@@ -447,33 +451,38 @@ export async function refreshClaudeFleetCredentialEarly(opts: {
     if (existsSync(join(store, CLAUDE_CONFIG_REL))) {
       writeFileSync(join(staging, CLAUDE_CONFIG_REL), readFileSync(join(store, CLAUDE_CONFIG_REL)), { mode: 0o600, flag: "wx" });
     }
+    let renewalThrew = false;
     try {
       await opts.renew(staging);
     } catch {
-      return { kind: "refused", reasonClass: "renewal-failed" };
+      // The CLI may still have rotated the token and written the copy before the throw, so the copy is judged below.
+      renewalThrew = true;
     }
-    const after = readStoreCredential(join(staging, ".credentials.json"));
-    if (after.kind !== "usable") return { kind: "refused", reasonClass: after.reasonClass };
-    if (!after.refreshable || after.accessToken === before.accessToken || after.expiresAtMs === undefined ||
-        after.expiresAtMs <= (before.expiresAtMs ?? 0) || after.expiresAtMs <= clock.now() + DEFAULT_CREDENTIAL_EXPIRY_SKEW_MS) {
-      return { kind: "refused", reasonClass: "renewal-did-not-refresh" };
+    const copyFile = join(staging, ".credentials.json");
+    const after = readStoreCredential(copyFile);
+    // ROTATED: the copy holds a new access token, so the server has rotated the refresh token and the copy may hold the
+    // ONLY live one. From here a rotated copy is published or retained beside the store, never removed.
+    if (after.kind !== "usable" || !after.refreshable || after.accessToken === before.accessToken) {
+      if (renewalThrew) return { kind: "refused", reasonClass: "renewal-failed" };
+      return { kind: "refused", reasonClass: after.kind === "usable" ? "renewal-did-not-refresh" : after.reasonClass };
     }
-    let current: Buffer;
+    const current = readStoreCredential(file);
+    if (current.kind === "usable" && !current.bytes.equals(before.bytes) && current.refreshable &&
+        (current.expiresAtMs ?? 0) > (after.expiresAtMs ?? 0)) {
+      const retainedCopy = staging;
+      staging = undefined;
+      return { kind: "kept-newer-store", expiresAtMs: current.expiresAtMs!, retainedCopy };
+    }
     try {
-      current = readFileSync(file);
+      chmodSync(copyFile, 0o600);
+      // Same filesystem (the copy sits beside the store), so the swap is atomic and a crash before it leaves the copy.
+      renameSync(copyFile, file);
     } catch {
-      return { kind: "refused", reasonClass: "store-changed-during-renewal" };
+      const retainedCopy = staging;
+      staging = undefined;
+      return { kind: "refused", reasonClass: "publish-failed", retainedCopy };
     }
-    if (!current.equals(before.bytes)) return { kind: "refused", reasonClass: "store-changed-during-renewal" };
-    const temp = join(store, `.credentials.json.refresh-${randomUUID()}`);
-    try {
-      writeFileSync(temp, after.bytes, { mode: 0o600, flag: "wx" });
-      chmodSync(temp, 0o600);
-      renameSync(temp, file);
-    } finally {
-      rmSync(temp, { force: true });
-    }
-    return { kind: "refreshed", expiresAtMs: after.expiresAtMs };
+    return { kind: "refreshed", expiresAtMs: after.expiresAtMs ?? 0 };
   } finally {
     clearInterval(heartbeat);
     if (staging !== undefined) rmSync(staging, { recursive: true, force: true });

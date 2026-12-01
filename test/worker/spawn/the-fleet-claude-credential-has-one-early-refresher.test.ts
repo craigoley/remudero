@@ -127,19 +127,58 @@ test("W1-T15578: the early refresher touches its locks faster than the CLI's dea
   }
 });
 
-test("W1-T15578: a store rewritten during renewal is not overwritten by the early refresher", async () => {
+test("W1-T15578: a store that gained a newer credential during renewal is kept and the rotated copy is retained", async () => {
   const f = fixture(credential("a-old", "r-old", Date.now() + 10 * 60 * 1000));
-  const other = credential("a-other", "r-other", Date.now() + 8 * HOUR);
+  const newer = credential("a-other", "r-other", Date.now() + 9 * HOUR);
   try {
     const result = await refreshClaudeFleetCredentialEarly({
       realHome: f.realHome,
       renew: async (stagingDir) => {
-        writeFileSync(f.file, other);
+        writeFileSync(f.file, newer);
         writeFileSync(join(stagingDir, ".credentials.json"), credential("a-new", "r-new", Date.now() + 8 * HOUR));
       },
     });
-    assert.deepEqual(result, { kind: "refused", reasonClass: "store-changed-during-renewal" });
-    assert.equal(readFileSync(f.file, "utf8"), other);
+    assert.equal(result.kind, "kept-newer-store");
+    assert.equal(readFileSync(f.file, "utf8"), newer, "the newer store is never overwritten");
+    const retained = (result as Extract<ClaudeFleetEarlyRefresh, { kind: "kept-newer-store" }>).retainedCopy;
+    assert.equal(dirname(retained), dirname(f.store), "the rotated copy is kept beside the store");
+    assert.equal(JSON.parse(readFileSync(join(retained, ".credentials.json"), "utf8")).claudeAiOauth.refreshToken, "r-new");
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T15578: a rotated credential is published even when the store changed under the renewal", async () => {
+  for (const changed of [EMPTIED, credential("a-older", "r-older", Date.now() + 20 * 60 * 1000)]) {
+    const f = fixture(credential("a-old", "r-old", Date.now() + 10 * 60 * 1000));
+    try {
+      const result = await refreshClaudeFleetCredentialEarly({
+        realHome: f.realHome,
+        renew: async (stagingDir) => {
+          writeFileSync(f.file, changed);
+          writeFileSync(join(stagingDir, ".credentials.json"), credential("a-new", "r-new", Date.now() + 8 * HOUR));
+        },
+      });
+      assert.equal(result.kind, "refreshed");
+      assert.equal(JSON.parse(readFileSync(f.file, "utf8")).claudeAiOauth.refreshToken, "r-new", "the rotated token is never lost");
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("W1-T15578: a renewal that throws after rotating the copy still publishes the rotated credential", async () => {
+  const f = fixture(credential("a-old", "r-old", Date.now() + 10 * 60 * 1000));
+  try {
+    const result = await refreshClaudeFleetCredentialEarly({
+      realHome: f.realHome,
+      renew: async (stagingDir) => {
+        writeFileSync(join(stagingDir, ".credentials.json"), credential("a-new", "r-new", Date.now() + 8 * HOUR));
+        throw new Error("the session failed after the CLI saved");
+      },
+    });
+    assert.equal(result.kind, "refreshed");
+    assert.equal(JSON.parse(readFileSync(f.file, "utf8")).claudeAiOauth.refreshToken, "r-new");
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }
