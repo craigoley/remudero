@@ -3661,7 +3661,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         if (economics) deps.log("fix.round_economics", { pr_number: prNumber, head_sha: headSha, site,
           ...judgmentLink, ...roundEconomicsFields(economics, decision.verdict) });
       } catch (error) {
-        deps.say(`fix rung: could not record shadow economics for ${opts.prUrl}: ${String(error)}`);
+        // Shadow accounting is optional: even a broken stdout sink must not replace the judge's outcome.
+        try {
+          deps.say(`fix rung: could not record shadow economics for ${opts.prUrl}: ${String(error)}`);
+        } catch (diagnosticError) {
+          // The ledger append and its diagnostic both failed; preserve the existing rung decision.
+          void diagnosticError;
+        }
       }
       if (decision.verdict === "unavailable") return { outcome: "handed_off", review, strikes, retriggers, reason: decision.reason };
       if (decision.verdict === "escalate") {
@@ -4894,6 +4900,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ? { ...evidenceBase, priorPartialWork: opts.priorPartialWork }
         : evidenceBase;
     const fixMode = deriveFixMode(evidence, PROOF_REPAIR_FIX_MODE_RULES);
+    const dispatchedRed = economicsRedSet({ mode: fixMode,
+      conflicted_files: conflictedFilePaths(currentMergeConflict),
+      ci_failures: (currentCiFailures ?? []).map(failure => failure.name),
+      unmet_claims: unmet.map(criterion => criterion.claim) });
     const priorReproduction = pendingReproduction?.reviewedHead === priorHeadSha ? pendingReproduction : undefined;
     const reproduction = fixMode === "reviewer-unmet" ? priorReproduction?.criteria ??
       await reproductionCriteria(await resolveProofPathsAtTree(rawUnmet, opts.worktreePath, priorHeadSha), opts.task.acceptance ?? [],
@@ -5581,12 +5591,14 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ...roundDiffEvidence,
         ...startFields(),
         round_id: roundId,
+        pr_number: prNumber,
         head_sha: priorHeadSha,
         retrigger: retriggers,
         former_retrigger_cap: opts.retriggerCap ?? DEFAULT_FIX_RETRIGGER_CAP,
         strike: strikes,
         round,
         mode: fixMode,
+        dispatched_red: dispatchedRed,
         commits: roundCommits.map((c) => ({ subject: c.subject, changed_files: c.changedFiles })),
         // W1-T1219: mirrors `fix.dispatch`'s own elapsed-ms field — see its doc, above.
         elapsed_ms: spawnElapsedMs,

@@ -19,8 +19,9 @@
  * SHADOW ONLY in W1-T15388: the caller records the row and acts on nothing.
  */
 import { redSet, rowPrNumber, type FixProgressResult } from "./fix-progress-judge.js";
-import { isMergedLedgerRow, PR_TERMINAL_STEP } from "./ledger-carry.js";
+import { PR_TERMINAL_STEP, prUrlKey } from "./ledger-carry.js";
 import { isQueueDispatchRunStart } from "./ledger.js";
+import { isMergeCreditLine } from "./status.js";
 
 type Row = Record<string, unknown>;
 
@@ -62,8 +63,13 @@ const sameRed = (a: readonly string[], b: readonly string[]) => a.length === b.l
 
 /** Ledger rows can carry evidence from another gate. Compare only the red the round was dispatched to fix. */
 export function economicsRedSet(row: Row): string[] {
+  if (Array.isArray(row.dispatched_red) && row.dispatched_red.every(value => typeof value === "string"))
+    return [...new Set(row.dispatched_red as string[])].sort();
   switch (row.mode) {
-    case "ci-log": return redSet({ ci_failures: row.ci_failures });
+    case "ci-log": {
+      const checks = redSet({ ci_failures: row.ci_failures });
+      return checks.length > 1 ? checks.filter(check => check !== "ci") : checks;
+    }
     case "reviewer-unmet":
     case "body-coverage":
     case "gate-fix":
@@ -94,6 +100,7 @@ export function stallDepths(reds: readonly (readonly string[] | undefined)[]): n
 /** The stall depth of the round about to run: completed rounds in a row, newest first, dispatched against `currentRed`. */
 export function currentStallDepth(rounds: readonly { redBefore: readonly string[]; completed: boolean }[], currentRed: readonly string[]): number {
   const red = [...new Set(currentRed)].sort();
+  if (red.length === 0) return 0;
   let depth = 0;
   for (let i = rounds.length - 1; i >= 0 && rounds[i]!.completed && sameRed(rounds[i]!.redBefore, red); i -= 1) depth += 1;
   return depth;
@@ -127,11 +134,16 @@ function prRounds(rows: readonly Row[]): Map<number, PrRoundHistory> {
       if (entry.ids.has(id)) continue;
       if (retrigger && done?.get(pr) !== true) continue;
       entry.ids.add(id);
-      // Retriggers spend worker time but their receipts lack the dispatch red needed for a hazard observation.
-      entry.reds.push(retrigger ? undefined : economicsRedSet(row));
+      // Older retrigger receipts lack a red; newer ones carry the exact red they were dispatched against.
+      entry.reds.push(retrigger && !Array.isArray(row.dispatched_red) ? undefined : economicsRedSet(row));
       if (entry.state === "closed") delete entry.state;
     } else if (row.step === PR_TERMINAL_STEP && (row.state === "merged" || row.state === "closed")) {
       entry.state = row.state;
+    } else if (row.step === "sweep.disposed" && row.dry_run !== true && entry.state !== "merged") {
+      // The sweep enumerates open PRs, including ones it closes or directly merges during the pass.
+      if (row.arm_outcome === "direct-merged") entry.state = "merged";
+      else if (row.disposition === "stale" && row.acted === true) entry.state = "closed";
+      else delete entry.state;
     } else if (entry.state === "closed" && (row.step === "sweep.resequence_close_reversed" ||
       (row.step === "sweep.resequence_close.dropped" && row.reason === "the pull request is open"))) {
       delete entry.state;
@@ -187,12 +199,25 @@ function meanMergedRounds(prs: Iterable<PrRoundHistory>): number | undefined {
   return merged.length > 0 ? merged.reduce((sum, pr) => sum + pr.reds.length, 0) / merged.length : undefined;
 }
 
+function receiptRepository(row: Row): string | undefined {
+  const key = prUrlKey(row.pr_url);
+  return key?.slice(0, key.lastIndexOf("#")).toLowerCase();
+}
+
+function repositoryName(row: Row): string | undefined {
+  return text(row.repo)?.replace(/^https?:\/\/[^/]+\//i, "").replace(/\.git$/i, "").toLowerCase();
+}
+
 /** The medians of worker time per fix round, per review, and per build run, and the share of build runs that merged. */
 export function laneCosts(rows: readonly Row[]): { roundMs?: number; reviewMs?: number; buildMs?: number; buildMergeRate?: number } {
   const fix: number[] = [], review: number[] = [];
   const builds = new Map<string, string>();
+  const buildRepos = new Map<string, string>();
   const verdictDurations = new Map<string, number>();
+  const verdictRepos = new Map<string, { taskId: string; repo: string }>();
+  const creditRows: Row[] = [];
   const merged = new Set<string>();
+  const repoTask = (repo: string | undefined, taskId: string) => JSON.stringify([repo, taskId]);
   for (const row of rows) {
     const ms = num(row.worker_duration_ms);
     const runId = text(row.run_id);
@@ -200,16 +225,39 @@ export function laneCosts(rows: readonly Row[]): { roundMs?: number; reviewMs?: 
     if (row.step === "fix.done" && ms !== undefined) fix.push(ms);
     else if (row.step === "review.reviewer" && ms !== undefined) review.push(ms);
     // The lane also runs review tasks. The queue predicate distinguishes them from builds.
-    else if (runId && taskId && (row.lane === "run-task" || row.lane === undefined) && isQueueDispatchRunStart(row)) builds.set(runId, taskId);
-    if (row.step === "verdict" && runId && ms !== undefined) verdictDurations.set(runId, ms);
-    if (taskId && isMergedLedgerRow(row)) merged.add(taskId);
+    else if (runId && taskId && (row.lane === "run-task" || row.lane === undefined) && isQueueDispatchRunStart(row)) {
+      builds.set(runId, taskId);
+      const repo = repositoryName(row);
+      if (repo !== undefined) buildRepos.set(runId, repo);
+    }
+    if (row.step === "verdict" && runId) {
+      if (ms !== undefined) verdictDurations.set(runId, ms);
+      const repo = receiptRepository(row);
+      if (taskId && repo) verdictRepos.set(runId, { taskId, repo });
+    }
+    if (isMergeCreditLine(row)) creditRows.push(row);
+  }
+  const buildRepository = (runId: string, taskId: string): string | undefined => {
+    const repo = buildRepos.get(runId);
+    const verdict = verdictRepos.get(runId);
+    // Run-task names the bare repository on start and the qualified repository in the PR URL.
+    if (verdict?.taskId === taskId && (repo === undefined || verdict.repo.endsWith(`/${repo}`))) return verdict.repo;
+    return repo;
+  };
+  for (const row of creditRows) {
+    const taskId = text(row.task_id);
+    if (taskId === undefined) continue;
+    const runId = text(row.run_id);
+    const repo = receiptRepository(row) ?? repositoryName(row) ??
+      (row.step === "verdict" && runId !== undefined && builds.get(runId) === taskId ? buildRepository(runId, taskId) : undefined);
+    merged.add(repoTask(repo, taskId));
   }
   const build: number[] = [];
   let mergedAttempts = 0;
   for (const [runId, taskId] of builds) {
     const duration = verdictDurations.get(runId);
     if (duration !== undefined) build.push(duration);
-    if (merged.has(taskId)) mergedAttempts += 1;
+    if (merged.has(repoTask(buildRepository(runId, taskId), taskId))) mergedAttempts += 1;
   }
   return {
     roundMs: median(fix), reviewMs: median(review), buildMs: median(build),

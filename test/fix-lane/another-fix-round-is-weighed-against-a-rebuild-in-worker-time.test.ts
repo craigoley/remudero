@@ -4,6 +4,7 @@ import { describe, test } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import { currentStallDepth, fixRoundEconomics, fixRoundHazard, hazardAt, laneCosts, roundEconomicsFields, roundsPerMergedPr, stallDepths } from "#src/lib/fix-round-economics.js";
 import { withTempDir } from "#src/lib/tmp.js";
+import type { WorkerResult } from "#src/lib/worker.js";
 import { runFixRung } from "#test/helpers/run-task-test.js";
 
 // W1-T15388 (stuck-PR plan WP7c): another fix round is weighed, in worker time, against rebuilding the task.
@@ -52,6 +53,16 @@ test("W1-T15388 criterion 1: the hazard table is keyed on stall depth, counts a 
   assert.deepEqual(fixRoundHazard([...closed, reopened, { step: "pr.terminal", pr_number: 6, state: "closed" }]), [
     { stall: 0, merged: 0, failed: 1 }, { stall: 1, merged: 0, failed: 1 },
   ]);
+  const sweep = { step: "sweep.disposed", pr_number: 6, pr_url: "https://github.com/acme/remudero/pull/6",
+    disposition: "blocked-fixable", acted: false, head_sha: "reopened-head" };
+  assert.deepEqual(fixRoundHazard([...closed, sweep]), [],
+    "a later sweep enumeration observes the reopened PR as open and censors its former final round");
+  const failure = [{ stall: 0, merged: 0, failed: 1 }];
+  assert.deepEqual(fixRoundHazard([...closed, { ...sweep, dry_run: true }]), failure);
+  assert.deepEqual(fixRoundHazard([...closed, sweep, { ...sweep, disposition: "stale", acted: true }]), failure);
+  assert.deepEqual(fixRoundHazard([...closed, sweep, { ...sweep, arm_outcome: "direct-merged" }]),
+    [{ stall: 0, merged: 1, failed: 0 }]);
+  assert.deepEqual(fixRoundHazard([...pr(6, ["a"], "merged"), sweep]), [{ stall: 0, merged: 1, failed: 0 }]);
 });
 
 test("W1-T15388 criterion 2: a stall depth's hazard shrinks its own cell toward the lane hazard, and a depth past the deepest observed reads the deepest cell", () => {
@@ -65,6 +76,7 @@ test("W1-T15388 criterion 2: a stall depth's hazard shrinks its own cell toward 
   assert.equal(currentStallDepth(rounds, ["b", "a"]), 2);
   assert.equal(currentStallDepth(rounds, ["c"]), 0);
   assert.equal(currentStallDepth([...rounds, { redBefore: ["a", "b"], completed: false }], ["a", "b"]), 0, "an incomplete newest round breaks the run");
+  assert.equal(currentStallDepth([{ redBefore: [], completed: true }], []), 0, "a missing red cannot prove a streak");
 });
 
 test("W1-T15388 criterion 3: worker time is the cost unit — medians of fix.done, review.reviewer and build verdict durations, the build merge share, and fix rounds per merged PR", () => {
@@ -86,6 +98,23 @@ test("W1-T15388 criterion 3: worker time is the cost unit — medians of fix.don
     { step: "verdict", lane: "run-task", run_id: "review-task", task_id: "W1-T4", worker_duration_ms: 300 * MIN },
   ]);
   assert.deepEqual(costs, { roundMs: 4 * MIN, reviewMs: 10 * MIN, buildMs: 40 * MIN, buildMergeRate: 2 / 3 });
+  assert.equal(laneCosts([
+    { step: "run.start", lane: "run-task", run_id: "same-id-one", task_id: "W1-T99", repo: "one", type: "implement" },
+    { step: "verdict", run_id: "same-id-one", task_id: "W1-T99", verdict: "awaiting_merge",
+      pr_url: "https://github.com/acme/one/pull/9", worker_duration_ms: 30 * MIN },
+    { step: "run.start", lane: "run-task", run_id: "same-id-two", task_id: "W1-T99", repo: "two", type: "implement" },
+    { step: "verdict", run_id: "same-id-two", task_id: "W1-T99", worker_duration_ms: 50 * MIN },
+    { step: "verdict.merged", run_id: "sweep", task_id: "W1-T99", pr_url: "https://github.com/acme/one/pull/9",
+      source: "sweep.credit_backfill", verdict: "merged" },
+  ]).buildMergeRate, 0.5, "backfilled merge credit is scoped to repository plus task, not task alone");
+  assert.equal(laneCosts([
+    { step: "run.start", run_id: "own-merge", task_id: "W1-T99", repo: "one" },
+    { step: "verdict", run_id: "own-merge", task_id: "W1-T99", verdict: "merged",
+      pr_url: "https://github.com/acme/one/pull/9", worker_duration_ms: 30 * MIN },
+    { step: "run.start", run_id: "other-owner", task_id: "W1-T99", repo: "one" },
+    { step: "verdict", run_id: "other-owner", task_id: "W1-T99", verdict: "blocked_ci",
+      pr_url: "https://github.com/other/one/pull/9", worker_duration_ms: 50 * MIN },
+  ]).buildMergeRate, 0.5, "a direct merge credits only builds in the repository that produced it");
   const merged0 = { ts: ts(), step: "pr.terminal", pr_number: 9, state: "merged" };
   assert.equal(roundsPerMergedPr([...pr(1, same(3), "merged"), ...pr(2, same(4), "closed"), merged0]), 1.5, "a merged PR with no round counts 0");
   assert.equal(roundsPerMergedPr(pr(2, same(4), "closed")), undefined);
@@ -96,6 +125,11 @@ test("W1-T15388 criterion 3: worker time is the cost unit — medians of fix.don
   assert.equal(roundsPerMergedPr([dispatch!, done!, { ...retrigger, pr_number: 1 }, retriggerDone, merged!]), 2);
   assert.equal(roundsPerMergedPr([dispatch!, done!, retrigger, merged!]), 1, "an unfinished retrigger adds no worker round");
   assert.deepEqual(fixRoundHazard([dispatch!, done!, retrigger, retriggerDone, merged!]), [{ stall: 0, merged: 0, failed: 1 }]);
+  const retryDispatch = { ...retrigger, round_id: "retry-2", pr_number: 1, mode: "ci-log", dispatched_red: ["a"] };
+  const retryDone = { ...retriggerDone, round_id: "retry-2", pr_number: 1 };
+  assert.deepEqual(fixRoundHazard([dispatch!, done!, retryDispatch, retryDone, merged!]), [
+    { stall: 0, merged: 0, failed: 1 }, { stall: 1, merged: 1, failed: 0 },
+  ], "a retrigger receipt preserves its dispatched red so the same shard advances the stall depth");
 });
 
 test("W1-T15388 criterion 4: a deep stall whose expected cost exceeds a rebuild plus its fresh fix rounds decides restructure; a PR whose red keeps changing decides continue at the same round", () => {
@@ -123,6 +157,13 @@ test("W1-T15388 criterion 5: invariant:no-measure-no-row — with no fix round, 
   assert.equal(fixRoundEconomics(pr(1, same(2), "merged"), at), undefined);
   assert.equal(fixRoundEconomics([...pr(1, same(2), "merged").map(r => ({ ...r, worker_duration_ms: undefined })), ...builds(2, 1)], at), undefined);
   assert.equal(fixRoundEconomics([...pr(1, same(2), "merged"), ...builds(2, 0)], at), undefined, "a zero merge rate prices a rebuild at nothing measurable");
+  assert.equal(fixRoundEconomics([
+    ...pr(1, ["a"], "merged"),
+    { step: "run.start", lane: "run-task", run_id: "failed", task_id: "W1-T99", repo: "two", type: "implement" },
+    { step: "verdict", run_id: "failed", task_id: "W1-T99", verdict: "failed", worker_duration_ms: MIN },
+    { step: "verdict.merged", run_id: "sweep", task_id: "W1-T99", verdict: "merged",
+      pr_url: "https://github.com/acme/one/pull/9", source: "sweep.credit_backfill" },
+  ], at), undefined, "same-ID backfill from another repository cannot make a decision measurable");
   const unmerged = fixRoundEconomics([...pr(1, same(2), "closed"), ...builds(2, 1)], at)!;
   assert.ok(unmerged.substitutions.includes("rounds-per-merged-pr-unmeasured:1/lane-hazard"), "no merged PR prices fresh rounds at the lane hazard and says so");
   assert.equal(unmerged.laneHazard, 1 / 4, "one virtual success and one virtual failure regularize two observed failures");
@@ -174,7 +215,7 @@ describe("W1-T15388 criteria 2 and 7: strike paths record their own red and iden
         ...pr(10, ["a"], "merged"),
         ...["r1", "r2"].flatMap(round_id => [
           { step: "fix.dispatch", task_id: taskId, pr_number: prNumber, round_id, head_sha: headSha,
-            mode, ci_failures: [{ check: mode === "ci-log" ? shard : "stale CI red" }],
+            mode, ci_failures: [{ check: "ci" }, { check: mode === "ci-log" ? shard : "stale CI red" }],
             unmet_claims: [claim], conflicted_files: ["conflict.txt"] },
           { step: "fix.done", task_id: taskId, pr_number: prNumber, round_id, head_sha: headSha, worker_duration_ms: MIN },
         ]),
@@ -226,6 +267,36 @@ describe("W1-T15388 criteria 2 and 7: strike paths record their own red and iden
       if (mode === "ci-log") {
         assert.ok(judgeReds.length > 0);
         for (const red of judgeReds) assert.deepEqual(red, ["ci", shard]);
+        rows.length = 0;
+        let consultations = 0;
+        options.deps.fixProgressJudge = async () => ++consultations === 1
+          ? { verdict: "continue", reason: "try a retrigger" } : undefined;
+        options.deps.spawn = async () => ({
+          sessionId: "retry", costUsd: 0, numTurns: 1, text: "", blocks: [], stderr: "",
+          subtype: "success", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],
+          model: "default", effort: "default", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
+          modelUsage: {}, compactionEvents: [], qualitySuspect: false,
+        } satisfies WorkerResult);
+        options.deps.readRoundCommits = async () => [{ subject: "chore(ci): retrigger checks", changedFiles: 0 }];
+        options.deps.fetchPrDiffFiles = async () => ["conflict.txt"];
+        options.deps.push = () => {};
+        options.deps.waitForCiGreen = async () => "red";
+        options.deps.fetchCiFailures = async () => options.ciFailures ?? [];
+        options.deps.log = (step, fields) => {
+          rows.push({ step, ...fields });
+          if (step === "fix.round_economics" && fields?.judged_verdict === "unavailable") throw new Error("ENOSPC");
+        };
+        options.deps.say = line => {
+          if (line.includes("could not record shadow economics")) throw new Error("stdout full");
+        };
+        const retriggerOutcome = await runFixRung(options);
+        const receipt = rows.find(row => row.step === "fix.retrigger");
+        assert.deepEqual(receipt?.dispatched_red, [shard]);
+        assert.ok(rows.some(row => row.step === "fix.done" && row.round_id === receipt?.round_id));
+        const retriggerShadow = rows.findLast(row => row.step === "fix.round_economics");
+        assert.equal(retriggerShadow?.stall_depth, 3);
+        assert.equal(retriggerShadow?.next_round, 4);
+        assert.equal(retriggerOutcome.outcome, "handed_off");
       }
       if (mode === "merge-conflict") {
         assert.equal(judged.step, "fix.progress_judged");
@@ -268,6 +339,11 @@ describe("W1-T15388 criteria 2 and 7: strike paths record their own red and iden
         assert.equal(replayed.input_key, original.input_key);
         assert.equal(replayed.judged_at, judgedAt);
         assert.ok(messages.some(line => line.includes("ENOSPC")));
+        options.deps.say = line => {
+          if (line.includes("could not record shadow economics")) throw new Error("stdout full");
+        };
+        const { shadow: diagnosticFailure } = await runUntilShadow();
+        assert.equal(diagnosticFailure.step, "fix.round_economics");
       }
     }));
   }
