@@ -3739,7 +3739,14 @@ export function sreLanePageHandoff(): {
   let successor = false;
   let provers: Array<() => boolean> = [];
   const follows = (): boolean => {
-    if (!successor) successor = provers.some((proven) => { try { return proven(); } catch { return false; } });
+    if (!successor) {
+      successor = provers.some((proven) => {
+        try { return proven(); } catch {
+          // A prover that throws has proven nothing: the page stays on this run, the fail-closed default.
+          return false;
+        }
+      });
+    }
     return successor;
   };
   return {
