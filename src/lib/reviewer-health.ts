@@ -2080,6 +2080,55 @@ function commandFailureEvidence(source: string, signature: readonly string[]): C
   return evidence;
 }
 
+/** A verdict depends on the prompt passed to the worker that produced its transcript. */
+function commandVerdictPromptEvidence(source: string, evidence: CommandFailureEvidence): void {
+  const parsed = parseMappedReview(source);
+  if (parsed === undefined) return;
+  const { tree, map } = parsed;
+  const reached = [...evidence.spans];
+  const root: ReviewReturnScope = { bindings: new Map() };
+  const seen = new Set<Node>();
+  const trace = (node: AnyNode, scope: ReviewReturnScope): void => {
+    if (seen.has(node)) return;
+    seen.add(node);
+    if (node.type === "Identifier") {
+      const binding = reviewReturnBinding(scope, node.name);
+      if (binding === undefined) {
+        const owner = reviewBindingOwner(scope, node.name);
+        if (owner?.parent === root) evidence.inputs.add(node.name);
+        return;
+      }
+      const span = mappedReviewSpan(map, binding.value);
+      if (span !== undefined) evidence.spans.push(span);
+      trace(binding.value, binding.owner);
+      return;
+    }
+    // The prompt expression covers the arguments at the call site. Follow the
+    // builder itself without treating its entire input object as imported roots.
+    if (node.type === "CallExpression") {
+      trace(node.callee, scope);
+      return;
+    }
+    for (const child of reviewAstChildren(node)) trace(child, scope);
+  };
+  const visit = (node: AnyNode, scope: ReviewReturnScope): void => {
+    const nested = reviewReturnScope(node, scope);
+    if (node.type === "CallExpression" && node.callee.type === "Identifier" &&
+        /^(?:reviewerSpawnWorker|spawnWorker)$/.test(node.callee.name) && node.arguments[0]?.type === "ObjectExpression") {
+      const span = mappedReviewSpan(map, node.callee);
+      if (span !== undefined && reached.some(({ start, end }) => start <= span.start && span.start <= end)) {
+        for (const property of node.arguments[0].properties) {
+          if (property.type === "Property" && reviewPropertyKey(property.key, property.computed, nested) === "prompt") {
+            trace(property.value, nested);
+          }
+        }
+      }
+    }
+    for (const child of reviewAstChildren(node)) visit(child, nested);
+  };
+  visit(tree, root);
+}
+
 /** The command records the classifier's dynamic reason after enriching the worker input. */
 function commandPolicyEvidence(source: string, scope: SemanticClassifierScope): { spans: ReviewSourceSpan[]; inputs: Set<string> } {
   const lines = stripComments(source, { keepLines: true }).split("\n");
@@ -2131,7 +2180,9 @@ function commandPolicyEvidence(source: string, scope: SemanticClassifierScope): 
     for (const word of input.match(/[A-Za-z_$][\w$]*/g) ?? []) used.add(word);
     spans.push({ start: owner.start + first, end: owner.start + Math.min(end, code.length - 1) });
   }
-  return { spans, inputs: importedInputs };
+  const evidence = { spans, inputs: importedInputs };
+  if (scope === "verdicts") commandVerdictPromptEvidence(source, evidence);
+  return evidence;
 }
 
 /** A fixed return for another outcome still controls reachability. Its predicate matters,

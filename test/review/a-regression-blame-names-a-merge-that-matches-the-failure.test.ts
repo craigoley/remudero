@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { classifyReviewerHealthRow, evaluateReviewerHealthNow, findOffendingMerge, loadReviewerHealthState } from "#src/lib/reviewer-health.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const signature = "required-semantic-incomplete-verdicts";
 const issueUrl = "https://github.com/acme/remudero/issues/1";
@@ -1009,6 +1010,29 @@ test("W1-T15039 criterion 1 class: a transcript input follows its imported produ
   assert.equal((await findOffendingMerge(git, healthy, regressed, [signature]))?.sha, regressed);
   const unreadable = commit(repo, "break the transcript declaration syntax (#201)", { [worker]: workerSource("/", 2) });
   assert.equal((await findOffendingMerge(git, regressed, unreadable, [signature]))?.sha, unreadable);
+});
+
+test("W1-T15039 criterion 1 class: the review command traces its multiline prompt and verdict contract", async (t) => {
+  const repo = gitRepo({ scope: t });
+  const paths = [classifier, emitter, command, review, "src/lib/worker.ts", "src/lib/settings.ts"];
+  const sources = Object.fromEntries(paths.map((path) => [path, readFileSync(join(REPO_ROOT, path), "utf8")]));
+  const healthy = commit(repo, "record the production reviewer sources (#269)", sources);
+  const registry = commit(repo, "register another reviewer without changing the prompt (#270)", {
+    [review]: sources[review] + '\nexport const promptReplayRegistry = ["core", "console"];\n',
+  });
+  const changedContract = sources[review].replace("  REVIEW_VERDICT <n>: PASS", "  VERDICT <n>: PASS");
+  const changedCommand = sources[command].replace("reviewerVerdictContract(criteria.length);", '"";');
+  assert.notEqual(changedContract, sources[review]);
+  assert.notEqual(changedCommand, sources[command]);
+  const contract = commit(repo, "request the wrong verdict marker (#271)", {
+    [review]: changedContract + '\nexport const promptReplayRegistry = ["core", "console"];\n',
+  });
+  repo.git("checkout", "--detach", registry);
+  const composition = commit(repo, "drop the verdict contract from the review prompt (#272)", { [command]: changedCommand });
+  const git = async (args: string[]) => repo.git(...args);
+  assert.equal(await findOffendingMerge(git, healthy, registry, [signature]), undefined);
+  assert.equal((await findOffendingMerge(git, healthy, contract, [signature]))?.sha, contract);
+  assert.equal((await findOffendingMerge(git, healthy, composition, [signature]))?.sha, composition);
 });
 
 test("W1-T15039 criterion 1 class: a named refusal includes the guard that returns it", async (t) => {
