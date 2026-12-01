@@ -29,6 +29,7 @@ const holder = (extra: Partial<TestSlotHolder> = {}): TestSlotHolder => ({
   cgroupScope: { path: "/docker/remudero-daemon", dedicated: false, reason: "not a dedicated cgroup v2 scope" }, ...extra,
 });
 const stat = (start: string) => `42 (proc with ) spaces) S ${Array(18).fill("0").join(" ")} ${start}\n`;
+const zombie = (start: string) => stat(start).replace(") S ", ") Z ");
 const marker = (claim: Record<string, unknown> = { nonce: "dead-owner", pid: 18, start: OWNER_START }) =>
   `PATH=/bin\0${TEST_SLOT_RUN_ENV}=${JSON.stringify(claim)}\0`;
 
@@ -137,6 +138,9 @@ test("W1-T15114 criterion 2: a live owner or a marked live descendant keeps the 
       reason: /reservation marker scan: pid 43 carries the marker/ },
     { name: "a descendant's environment is unreadable", host: fakeHost({ "/proc/43/environ": failure("EACCES") }),
       reason: /reservation marker scan: incomplete: \/proc\/43 unreadable: .*EACCES/ },
+    { name: "a marked runner exited unreaped after forking past the listing",
+      host: fakeHost({ "/proc/43/stat": zombie("155563300"), "/proc/43/environ": "" }),
+      reason: /reservation marker scan: incomplete: \/proc\/43 is a zombie whose environment cannot be read/ },
     { name: "the waiter is not in the initial pid namespace", host: fakeHost({ "/proc/self/ns/pid": "pid:[4026532999]" }),
       reason: /waiter is not in the initial pid namespace/ },
     { name: "the injected marker scan throws", waiter: { reservationMarkerScan: () => { throw failure("EIO"); } },
@@ -174,6 +178,8 @@ test("W1-T15114 criterion 2: the marker scan is complete only when it read every
     ["an unparseable stat", fakeHost({ "/proc/43/stat": "malformed" }), /\/proc\/43\/stat unparseable/],
     ["an unreadable stat", fakeHost({ "/proc/43/stat": failure("EACCES") }), /\/proc\/43 unreadable: .*EACCES/],
     ["a malformed marker", fakeHost({ "/proc/43/environ": `${TEST_SLOT_RUN_ENV}={not json\0` }), /malformed reservation marker/],
+    // A marked runner that exited unreaped reads an empty environment; its post-listing child may still carry the marker.
+    ["an unreaped marked runner", fakeHost({ "/proc/43/stat": zombie("155563300"), "/proc/43/environ": "" }), /\/proc\/43 is a zombie whose environment cannot be read/],
     ["an unreadable process table", fakeHost({}, { list: () => { throw failure("EACCES"); } }), /reservation marker scan unreadable: .*EACCES/],
   ];
   for (const [name, host, reason, record] of incomplete) {
