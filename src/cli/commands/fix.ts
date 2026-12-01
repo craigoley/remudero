@@ -2204,7 +2204,8 @@ async function routeFix(
         : pr.unmetCriteria.filter((c) => !c.met).map((c) => `review:${c.claim}`),
       ledger: [...(deps.ledgerLines?.() ?? [])], formerCeiling: policy.strikeCap,
       parkedReason: "fix-strike: another operator-requested repair after prior rounds" }, deps.readHostedProofResults);
-    const decision = await judgeFixProgress(input, judge);
+    // W1-T15386: a refused answer is asked again now, not deferred to the next pass.
+    const decision = await judgeFixProgress(input, judge, { reaskThenHold: true });
     log("fix.progress_judged", { pr_number: pr.prNumber, head_sha: pr.headSha, prior_strikes: pr.priorStrikes,
       site: "fix-strike", parked_reason: input.parkedReason, former_ceiling: input.formerCeiling, ...decision });
     if (decision.verdict === "unavailable") {
@@ -3641,9 +3642,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           operatorAnswer: opts.constraint, formerCeiling: retriggers >= retriggerCap ? retriggerCap : opts.strikeCap,
           parkedReason: consecutiveMergeRefusalReasons.length > 0
             ? `Consecutive merge refusals:\n${consecutiveMergeRefusalReasons.join("\n")}` : progressRoundReason }, readHostedProofs);
+        // W1-T15386: a refused answer is asked again in this pass instead of handing the round off until the next one.
         const judged = await resolveFixProgress(input, persisted,
           { judge: progressJudge, firstRound: true, reviewInputDigest: progressReviewInputDigest,
-            contractRevision: currentContractRevision });
+            contractRevision: currentContractRevision, reaskThenHold: true });
         decision = judged.decision;
         const { input_key, judged_at } = judged.receipt;
         judgmentLink = { input_key, ...(judged_at === undefined ? {} : { judged_at }) };

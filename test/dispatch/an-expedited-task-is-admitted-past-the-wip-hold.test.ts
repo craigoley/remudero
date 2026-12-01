@@ -528,10 +528,18 @@ test("W1-T15171 criterion 3: an empty expedited refill preserves ordinary build 
       finish("SECOND");
       assert.match(String(await secondHeld.promise), /^review precedence hold:/);
       assert.equal(historyReads > 0, historyWired);
-      // Once WIP clears, ORDINARY outranks a review that started waiting after that build did.
+      // The stamp the first refill wrote (epoch + 10 s) survived the second: a fix round that began waiting after it yields to it.
+      // (W1-T15456: a waiting review now holds the build however long it waited, so the stamp is read on the fix side.)
       now = epoch + 16_000;
       wipHeld = false;
-      recordWait(13, epoch + 13_000);
+      const fixRound = yieldingFixClaim("light", () => ({ admitted: true as const }), [
+        { step: "review.capacity", reason: PRECEDENCE_WIDTH_REASON },
+        { step: "sweep.disposed", pr_number: 14, head_sha: "head-14", blocker: "own-red", blocker_since: new Date(epoch + 13_000).toISOString() },
+      ], now, undefined, [])({ prNumber: 14 });
+      assert.equal(fixRound.admitted, false, `history wired: ${historyWired}`);
+      assert.match((fixRound as { reason: string }).reason, new RegExp(`since ${new Date(epoch + 10_000).toISOString().replace(/\./g, "\\.")}`));
+      // With no review waiting, ORDINARY takes the next freed lane.
+      yieldingFixClaim("light", () => ({ admitted: true }), [], now, undefined, []);
       finish("SIBLING");
       await daemon;
       assert.deepEqual(starts, [...workers, "ORDINARY"], `history wired: ${historyWired}`);
