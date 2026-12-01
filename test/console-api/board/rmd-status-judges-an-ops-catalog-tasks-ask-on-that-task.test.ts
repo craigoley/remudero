@@ -50,5 +50,7 @@ test("W1-T15492 criterion 2: invariant:public-plan-otherwise — no ok catalog, 
   assert.equal(board(t, [ask(OPS)]).readyCount, 0, "no catalog: the task is unknown, so its ask is not ready");
   assert.equal(board(t, [ask(OPS)], catalog()).readyCount, 0, "an unreadable catalog changes nothing");
   assert.equal(board(t, [ask(PUBLIC)]).readyCount, 1, "a public task's ask is judged on the public plan");
+  const both = board(t, [ask(PUBLIC), ask(OPS)], catalog(plan(task(PUBLIC), task(OPS))));
+  assert.equal(both.readyCount, 2, "beside an ops ask judged on its task, the public task's ask still counts once");
   assert.equal(board(t, [ask(PUBLIC)], catalog(plan(task(PUBLIC), task(OPS)))).readyCount, 1);
 });
