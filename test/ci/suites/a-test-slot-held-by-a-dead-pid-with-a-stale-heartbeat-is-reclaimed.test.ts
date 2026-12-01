@@ -57,7 +57,7 @@ function writeHolder(path: string, held: TestSlotHolder): void {
 }
 
 type Entry = { start: number; environ?: string | Error; cgroup?: string | Error };
-type ScopeFixture = { pidNamespace?: string; pinnedDirectory?: string };
+type ScopeFixture = { pidNamespace?: string; pinnedDirectory?: string; directoryError?: Error; procsError?: Error; threadsError?: Error };
 const NESTED_PID_NAMESPACE = "pid:[4026533000]";
 
 /** A /proc table for the REAL probeReservedTree; the dead owner is absent. */
@@ -69,16 +69,21 @@ function procHost(table: Record<string, Entry>, scopeCount: string | Error, fixt
     cgroupNamespace: DEDICATED_SCOPE.cgroupNs,
     withCgroupDirectory: <T>(path: string, use: (pinned: string, identity: { dev: number; ino: number }) => T) => {
       assert.equal(path, DEDICATED_SCOPE.path);
+      if (fixture.directoryError) throw fixture.directoryError;
       return use(pinned, DEDICATED_SCOPE);
     },
     readCgroup: (path: string): string => {
-      if (path === `/sys/fs/cgroup${DEDICATED_SCOPE.path}/cgroup.procs`) return "";
+      if (path === `/sys/fs/cgroup${DEDICATED_SCOPE.path}/cgroup.procs`) {
+        if (fixture.procsError) throw fixture.procsError;
+        return "";
+      }
       if (path === `/sys/fs/cgroup${DEDICATED_SCOPE.path}/cgroup.events`) throw failure("EACCES");
       if (path === pinned + "/pids.current") {
         if (scopeCount instanceof Error) throw scopeCount;
         return scopeCount;
       }
       assert.ok(path.startsWith(pinned + "/") && path.endsWith("/cgroup.threads"), path);
+      if (fixture.threadsError) throw fixture.threadsError;
       if (fixture.pinnedDirectory === undefined) throw failure("EACCES");
       return readFileSync(path, "utf8");
     },
@@ -125,15 +130,20 @@ function attempt(dir: string, time: ReturnType<typeof fakeTime>, table: Record<s
 }
 
 test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed when the tree probe is unknown", async t => {
-  for (const [cgroupScope, scopeCount, pidNamespace, readableThreads] of [
+  const nested = { pidNamespace: NESTED_PID_NAMESPACE };
+  for (const [cgroupScope, scopeCount, hostFixture, unavailableReason, readableThreads] of [
+    [DEDICATED_SCOPE, failure("EACCES"), nested, /scope thread scan unreadable/],
+    [DEDICATED_SCOPE, failure("EPERM"), { ...nested, threadsError: failure("EPERM") }, /scope thread scan unreadable.*EPERM/, true],
+    [DEDICATED_SCOPE, "0\n", { ...nested, directoryError: failure("EACCES") }, /pinned scope identity unreadable.*EACCES/],
+    [DEDICATED_SCOPE, "0\n", { ...nested, directoryError: failure("EPERM"), procsError: failure("EACCES") }, /pinned scope identity unreadable.*EPERM/],
+    [DEDICATED_SCOPE, "0\n", { directoryError: failure("ENOENT") }, /pinned scope identity unreadable.*ENOENT/],
     [undefined, "0\n"], [DEDICATED_SCOPE, "0\n"], [DEDICATED_SCOPE, failure("EACCES")],
-    [DEDICATED_SCOPE, failure("EACCES"), NESTED_PID_NAMESPACE, true],
-    [DEDICATED_SCOPE, failure("EACCES"), NESTED_PID_NAMESPACE, false],
-    [DEDICATED_SCOPE, failure("EPERM"), NESTED_PID_NAMESPACE, false],
-    [DEDICATED_SCOPE, failure("ENOENT"), NESTED_PID_NAMESPACE, false],
+    [DEDICATED_SCOPE, failure("EACCES"), nested, undefined, true],
+    [DEDICATED_SCOPE, failure("ENOENT"), nested, /scope thread scan unreadable/],
+    [DEDICATED_SCOPE, "invalid", nested, /pinned scope task count is unparsable/],
   ] as const) {
     const dir = slotDir(t), path = join(dir, "slot-1.json");
-    const fixture: ScopeFixture = { pidNamespace };
+    const fixture: ScopeFixture = { ...hostFixture };
     if (readableThreads) {
       fixture.pinnedDirectory = join(dir, "pinned");
       mkdirSync(join(fixture.pinnedDirectory, "child"), { recursive: true });
@@ -156,7 +166,7 @@ test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed w
       [subsequentPid]: { start: Number(processStart.slice("proc:".length)) + 1 },
     };
     const recorded = withdrawn(time.clock.now(), {
-      pid: owner.pid!, processStart, cgroupScope, pidNs: pidNamespace ?? INITIAL_PID_NAMESPACE, startedAt: time.clock.iso(), heartbeatIntervalMs: TEST_SLOT_HEARTBEAT_MS,
+      pid: owner.pid!, processStart, cgroupScope, pidNs: fixture.pidNamespace ?? INITIAL_PID_NAMESPACE, startedAt: time.clock.iso(), heartbeatIntervalMs: TEST_SLOT_HEARTBEAT_MS,
     });
     writeHolder(path, recorded);
     assert.equal(beatTestSlot({
@@ -174,9 +184,15 @@ test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed w
     assert.throws(() => process.kill(held.pid, 0), { code: "ESRCH" });
 
     // The real Linux probe reads a controlled process table and reports a complete scan, but still answers unknown.
-    const observed = probeReservedTree(held, procHost(quietTable, scopeCount, fixture));
+    const host = procHost(quietTable, scopeCount, fixture);
+    const reads: string[] = [];
+    const observed = probeReservedTree(held, {
+      ...host,
+      read: path => { reads.push(path); return host.read(path); },
+      readCgroup: path => { reads.push(path); return host.readCgroup(path); },
+    });
     assert.equal(observed.state, "unknown");
-    const populationUnavailable = readableThreads === false;
+    const populationUnavailable = unavailableReason !== undefined;
     const emptyScope = cgroupScope !== undefined && !populationUnavailable;
     const scanPath = `${path}.quiescent-scan.json`;
     assert.equal(attempt(dir, time, quietTable, scopeCount, fixture).lease.outcome, "wait_bound_exceeded", "a fresh withdrawal is kept");
@@ -189,16 +205,22 @@ test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed w
     assert.equal(first.lease.outcome, "wait_bound_exceeded", "one scan never frees it");
     assert.equal(existsSync(scanPath), true, "the first quiescent scan is kept");
     assert.match(first.withheld.join("\n"), /first quiescent scan/);
+    if (cgroupScope && !fixture.directoryError && scopeCount instanceof Error && fixture.pidNamespace === NESTED_PID_NAMESPACE) {
+      const pinned = fixture.pinnedDirectory ?? "/proc/self/fd/19";
+      assert.ok(reads.includes(`/sys/fs/cgroup${cgroupScope.path}/cgroup.events`));
+      assert.ok(reads.includes(`${pinned}/pids.current`));
+      assert.ok(reads.includes(`${pinned}/cgroup.threads`));
+      if (!readableThreads || fixture.threadsError) {
+        assert.ok(reads.includes(`/proc/${subsequentPid}/cgroup`), "after all three population reads fail, /proc membership is checked");
+      }
+    }
     assert.ok(observed.quiescentScan, "the process scan is complete and quiet");
     assert.equal(Boolean(observed.quiescentScan.emptyScope), emptyScope);
     assert.equal(Boolean(observed.quiescentScan.scopePopulationUnavailable), populationUnavailable);
-    if (populationUnavailable) assert.match(observed.reason, /scope thread scan unreadable/);
-    if (populationUnavailable) time.advance(SPACING);
-    else {
-      time.advance(SPACING - 1);
-      assert.equal(attempt(dir, time, quietTable, scopeCount, fixture).lease.outcome, "wait_bound_exceeded", "a scan inside one poll interval is too early");
-      time.advance(1);
-    }
+    if (unavailableReason) assert.match(observed.reason, unavailableReason);
+    time.advance(SPACING - 1);
+    assert.equal(attempt(dir, time, quietTable, scopeCount, fixture).lease.outcome, "wait_bound_exceeded", "a scan inside one poll interval is too early");
+    time.advance(1);
     const second = attempt(dir, time, quietTable, scopeCount, fixture);
     assert.equal(second.lease.outcome, "acquired", second.lease.note);
     second.lease.release?.();
@@ -248,7 +270,7 @@ test("W1-T15110: dedicated scope work or an unproven scope population voids a qu
   const populated: Record<string, Entry> = { ...outside, 600: { start: 600, cgroup: `0::${DEDICATED_SCOPE.path}/child\n` } };
   for (const [table, scopeCount] of [
     [outside, "2\n"], [unproven, failure("EACCES")], [malformed, failure("EACCES")], [populated, failure("EACCES")],
-    [QUIET, failure("EACCES")], [outside, "invalid"],
+    [QUIET, failure("EACCES")], [unproven, "invalid"],
   ] as const) {
     assert.equal(attempt(dir, time, outside).lease.outcome, "wait_bound_exceeded");
     assert.equal(existsSync(`${path}.quiescent-scan.json`), true);
@@ -267,12 +289,6 @@ test("W1-T15110: dedicated scope work or an unproven scope population voids a qu
   });
   assert.equal(unprovenProc.quiescentScan, undefined);
   assert.match(unprovenProc.reason, /process table visibility unproven/);
-  const unpinnedScope = probeReservedTree(held, {
-    ...host,
-    withCgroupDirectory: () => { throw failure("EACCES"); },
-  });
-  assert.equal(unpinnedScope.quiescentScan, undefined);
-  assert.match(unpinnedScope.reason, /pinned scope identity unreadable/);
 });
 
 test("W1-T15110: a task outside the waiter's PID namespace still holds the dedicated scope", t => {
@@ -299,22 +315,25 @@ test("W1-T15110: a visible cgroup member or an incomplete process scan voids the
   const time = fakeTime(Date.now());
   const held = withdrawn(time.clock.now(), { cgroupScope: DEDICATED_SCOPE, pidNs: NESTED_PID_NAMESPACE });
   writeHolder(path, held);
-  const fixture = { pidNamespace: NESTED_PID_NAMESPACE }, denied = failure("EACCES");
+  const denied = failure("EACCES");
   const scanPath = `${path}.quiescent-scan.json`;
   const quietTable = { 1: { start: 1 }, 600: { start: 600 } };
-  for (const process of [
-    { start: 600, cgroup: `0::${DEDICATED_SCOPE.path}/child\n` },
-    { start: 600, cgroup: denied },
-    { start: 600, environ: denied },
-    { start: 600, environ: marker(held) },
-  ]) {
-    assert.equal(attempt(dir, time, quietTable, denied, fixture).lease.outcome, "wait_bound_exceeded");
-    assert.equal(existsSync(scanPath), true);
-    time.advance(SPACING);
-    const interrupted = attempt(dir, time, { ...quietTable, 600: process }, denied, fixture);
-    assert.equal(interrupted.lease.outcome, "wait_bound_exceeded");
-    assert.equal(existsSync(scanPath), false);
-    time.advance(SPACING);
+  for (const directoryError of [undefined, denied]) {
+    const fixture = { pidNamespace: NESTED_PID_NAMESPACE, directoryError };
+    for (const process of [
+      { start: 600, cgroup: `0::${DEDICATED_SCOPE.path}/child\n` },
+      { start: 600, cgroup: denied },
+      { start: 600, environ: denied },
+      { start: 600, environ: marker(held) },
+    ]) {
+      assert.equal(attempt(dir, time, quietTable, denied, fixture).lease.outcome, "wait_bound_exceeded");
+      assert.equal(existsSync(scanPath), true);
+      time.advance(SPACING);
+      const interrupted = attempt(dir, time, { ...quietTable, 600: process }, denied, fixture);
+      assert.equal(interrupted.lease.outcome, "wait_bound_exceeded");
+      assert.equal(existsSync(scanPath), false);
+      time.advance(SPACING);
+    }
   }
   assert.equal(JSON.parse(readFileSync(path, "utf8")).ownerNonce, held.ownerNonce);
 });

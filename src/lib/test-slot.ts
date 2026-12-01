@@ -540,7 +540,7 @@ export interface ReservedTreeEvidence {
   reservation?: TestSlotReservationIdentity;
   /** W1-T14253: this ONE scan was complete and quiescent: no process started since the owner carried its marker and
    *  none was unreadable. emptyScope identifies a pinned dedicated scope whose recursive task count was zero.
-   *  scopePopulationUnavailable means only the visible members of the pinned scope could be checked.
+   *  scopePopulationUnavailable means only visible members could be checked against the recorded scope path.
    *  This describes one scan only ({@link quiescentScanEvidence}). */
   quiescentScan?: { scanned: number; emptyScope?: string; scopePopulationUnavailable?: true };
   /** W1-T14253: the kept first quiescent scan a `proc-scan-quiescent` release still waits on. */
@@ -623,8 +623,8 @@ function clearQuiescentScan(path: string): void {
  * interval, or by the default poll interval after a withdrawn heartbeat becomes stale. The first scan is kept
  * beside the slot record ({@link quiescentScanPath}), keyed by the
  * exact reservation identity, and any scan that is not quiescent voids it. The owner pid, boot, namespace and uid
- * checks stay with the callers. A dedicated scope requires an empty pinned scope on both scans after withdrawal,
- * or two complete quiet scans in the owner's nested PID namespace when population is unavailable and the PID is dead.
+ * checks stay with the callers. After withdrawal, a dedicated scope needs two empty pinned-scope scans or, when
+ * pinned population evidence is unavailable, two complete quiet scans that also find no visible scope members.
  */
 function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence: ReservedTreeEvidence, clock: Clock,
   isPidAlive: (pid: number) => boolean): ReservedTreeEvidence {
@@ -655,7 +655,7 @@ function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence:
       reason: `two complete scans ${spacingMs}ms apart, at least one ${interval} (${cadence}ms), found no process ` +
         `carrying the reservation marker and none unreadable (${kept.scanned} then ${scan.scanned} scanned)` +
         (scoped ? (scan.emptyScope !== undefined ? "; the pinned scope and its descendants had no tasks on either scan" :
-          "; the dedicated cgroup population was unreadable, and the recorded owner PID was confirmed dead after its withdrawn beat became stale") : "") };
+          "; the dedicated cgroup population was unreadable, neither scan found a visible scope member, and the recorded owner PID was confirmed dead after its withdrawn beat became stale") : "") };
   }
   const firstScanAt = clock.iso();
   if (!keepQuiescentScan(keptPath, { reservation: identity, firstScanAt, scanned: scan.scanned, emptyScope: scan.emptyScope })) {
@@ -670,9 +670,8 @@ function withdrawnScanSpacing(held: TestSlotHolder, nowMs: number, isPidAlive: (
   const heartbeat = held.withdrawnHeartbeatIntervalMs ?? TEST_SLOT_HEARTBEAT_MS;
   if (!Number.isSafeInteger(heartbeat) || heartbeat < 1 ||
       !(nowMs - Date.parse(held.heartbeatAt) > TEST_SLOT_SILENT_BEATS * heartbeat)) return undefined;
-  // PID reuse can satisfy the general stale-holder predicate. Require both process facts and liveness to
-  // agree that the recorded generation is gone before quiet scans can stand in for an unreadable scope.
-  if (testSlotProcessFacts(held.pid)?.start === held.processStart || isPidAlive(held.pid)) return undefined;
+  // PID reuse can satisfy the general stale-holder predicate. Both probes must agree the PID is gone.
+  if (testSlotProcessFacts(held.pid) !== undefined || isPidAlive(held.pid)) return undefined;
   return TEST_SLOT_POLL_MS;
 }
 
@@ -956,7 +955,7 @@ function scanScopeMembers(path: string, pidNs: string, read: (path: string) => s
   pids: string[], deadline: number): ScopePopulation | VisibleScopePopulation {
   try {
     if (!pids.includes("1") || nsPids(read("/proc/self/status"))?.length !== 1) {
-      return { state: "unreadable", reason: "process table does not cover all PID namespaces" };
+      return { state: "unreadable", reason: "process table visibility within the recorded PID namespace is unproven" };
     }
     for (const pid of pids) {
       if (performance.now() >= deadline) return { state: "unreadable", reason: "scope membership scan exceeded its bound" };
@@ -978,7 +977,7 @@ function scanScopeMembers(path: string, pidNs: string, read: (path: string) => s
   }
 }
 
-/** When cgroup.events is unavailable, verify the pinned scope by its recursive count or a complete membership scan. */
+/** Use pinned population evidence when available, falling back to visible /proc membership in the recorded cgroup namespace. */
 function scanWithdrawnScope(held: TestSlotHolder, host: ReservedTreeProbeHost, pidNs: string,
   read: (path: string) => string, pids: string[], deadline: number): { state: "live" } |
   { state: "empty"; identity: string } | { state: "unreadable"; reason: string } | VisibleScopePopulation | undefined {
@@ -988,28 +987,33 @@ function scanWithdrawnScope(held: TestSlotHolder, host: ReservedTreeProbeHost, p
       !Number.isSafeInteger(scope.dev) || !Number.isSafeInteger(scope.ino) ||
       !scope.cgroupNs || scope.cgroupNs !== (host.cgroupNamespace ?? readCgroupNamespace())) return undefined;
   const readCgroup = host.readCgroup ?? read;
+  const scanMembers = (reason: string, emptyScope?: string) => {
+    const members = scanScopeMembers(scope.path, pidNs, read, pids, deadline);
+    if (members.state === "live") return { state: "live" } as const;
+    if (members.state === "empty" && emptyScope !== undefined) return { state: "empty", identity: emptyScope } as const;
+    if ("reason" in members) reason += `; ${members.reason}`;
+    return { state: members.state === "unreadable" ? "unreadable" : "visible-empty", reason } as const;
+  };
   try {
     return withCgroupDirectory(scope.path, host, (pinnedPath, identity) => {
       if (identity.dev !== scope.dev || identity.ino !== scope.ino) return undefined;
+      const emptyScope = JSON.stringify([scope.path, scope.cgroupNs, scope.dev, scope.ino]);
       let count: string;
-      try { count = readCgroup(pinnedPath + "/pids.current").trim(); }
-      catch (error) {
-        const threads = scanScopeThreads(pinnedPath, readCgroup, deadline);
-        const observed = threads.state === "unreadable" ? scanScopeMembers(scope.path, pidNs, read, pids, deadline) : threads;
-        if (observed.state === "live") return { state: "live" };
-        if (observed.state === "unreadable" || observed.state === "visible-empty") {
-          const reasons = [`pinned scope task count unreadable: ${String(error)}`, observed.reason];
-          if (threads.state === "unreadable") reasons.push(threads.reason);
-          return { state: observed.state, reason: reasons.join("; ") };
-        }
-        count = "0";
+      let reason: string;
+      try {
+        count = readCgroup(pinnedPath + "/pids.current").trim();
+        if (count === "0") return { state: "empty", identity: emptyScope };
+        if (/^[1-9][0-9]*$/.test(count)) return { state: "live" };
+        reason = "pinned scope task count is unparsable";
+      } catch (error) {
+        reason = `pinned scope task count unreadable: ${String(error)}`;
       }
-      if (count === "0") return { state: "empty", identity: JSON.stringify([scope.path, scope.cgroupNs, scope.dev, scope.ino]) };
-      if (/^[1-9][0-9]*$/.test(count)) return { state: "live" };
-      return undefined;
+      const threads = scanScopeThreads(pinnedPath, readCgroup, deadline);
+      if (threads.state === "unreadable") return scanMembers(`${reason}; ${threads.reason}`, emptyScope);
+      return threads.state === "live" ? { state: "live" } : { state: "empty", identity: emptyScope };
     });
   } catch (error) {
-    return { state: "unreadable", reason: `pinned scope identity unreadable: ${String(error)}` };
+    return scanMembers(`pinned scope identity unreadable: ${String(error)}`);
   }
 }
 
