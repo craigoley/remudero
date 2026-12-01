@@ -35,6 +35,55 @@ interface Demand {
   hoursToDrain: number;
 }
 
+interface ClaimObservation {
+  published_at_ms: number;
+  fresh_until_ms: number;
+  review_backlog: number;
+}
+
+interface ClaimDrainCounts {
+  open_pull_requests: number;
+  in_flight_target: number;
+  review_backlog: number;
+}
+
+type ClaimDrainAdvice =
+  | { action: "proceed"; counts?: ClaimDrainCounts; override?: ClaimDrainCounts & {
+      step: "claim.drain_override"; instance: string; reason: string;
+    } }
+  | { action: "defer"; counts: ClaimDrainCounts };
+
+/** Decide from the daemon's allocation at claim time, using the snapshot's original freshness window. */
+export function claimDrainAdvice(input: {
+  allocation?: Readonly<Record<string, unknown>> | undefined;
+  instance: string;
+  now: number;
+  notBefore?: number;
+  operatorOverrideReason?: string | undefined;
+}): ClaimDrainAdvice {
+  const { allocation, instance, now } = input;
+  const mode = allocation?.mode;
+  if (mode !== "shadow" && mode !== "enforce") return { action: "proceed" };
+  const observation = (allocation?.claim_observations as Record<string, Partial<ClaimObservation>> | undefined)?.[instance];
+  if (observation == null || !nonnegative(observation.published_at_ms) || !nonnegative(observation.fresh_until_ms) ||
+      observation.published_at_ms < (input.notBefore ?? 0) || now < observation.published_at_ms ||
+      now > observation.fresh_until_ms || !nonnegative(observation.review_backlog)) return { action: "proceed" };
+
+  const allocations = allocation?.instances;
+  const share = Array.isArray(allocations)
+    ? (allocations as Array<InstanceAllocation | null>).find(row => row?.instance === instance)
+    : undefined;
+  if (share?.shares?.build !== 0 || !nonnegative(share.open_pull_requests) || !nonnegative(share.in_flight_target)) {
+    return { action: "proceed" };
+  }
+  const counts = { open_pull_requests: share.open_pull_requests, in_flight_target: share.in_flight_target,
+    review_backlog: observation.review_backlog };
+  if (mode === "shadow") return { action: "proceed", counts };
+  const reason = input.operatorOverrideReason?.trim();
+  if (!reason) return { action: "defer", counts };
+  return { action: "proceed", counts, override: { step: "claim.drain_override", instance, reason, ...counts } };
+}
+
 function allocate(demands: Demand[], budget: number): number {
   demands.sort((a, b) => b.hoursToDrain - a.hoursToDrain);
   if (budget <= demands.length) {
@@ -78,12 +127,14 @@ export function computeFlowAllocation(input: {
   mode?: FlowAllocationMode;
 }) {
   const instances: InstanceAllocation[] = [];
+  const claimObservations: Array<[string, ClaimObservation]> = [];
   const ignored: string[] = [];
   const demand: Array<Omit<Demand, "hoursToDrain"> & { backlog: number; rate: number }> = [];
   const rates: Record<FlowLane, number[]> = { build: [], review: [], fix: [] };
   const ordered = [...input.snapshots].sort((a, b) => a.snapshot.instance.localeCompare(b.snapshot.instance));
   for (const { snapshot, passIntervalMs, inFlight, averageOccupiedLanes } of ordered) {
-    const age = input.now - Date.parse(snapshot.publishedAt);
+    const publishedAt = Date.parse(snapshot.publishedAt);
+    const age = input.now - publishedAt;
     if (!nonnegative(age) || !positive(passIntervalMs) || age > 2 * passIntervalMs) {
       ignored.push(snapshot.instance);
       continue;
@@ -98,6 +149,8 @@ export function computeFlowAllocation(input: {
     const { fleet, operator } = snapshot.stages;
     const backlogs = { build: buildHeld ? 0 : snapshot.runnableTasks ?? 0,
       review: fleet.awaiting_review + operator.awaiting_review, fix: fleet.failing + operator.failing };
+    claimObservations.push([snapshot.instance, { published_at_ms: publishedAt,
+      fresh_until_ms: publishedAt + 2 * passIntervalMs, review_backlog: backlogs.review }]);
     for (const lane of LANES) {
       const width = averageOccupiedLanes?.[lane];
       const laneHours = snapshot.completions.windowHours * (positive(width) ? width : 1);
@@ -113,7 +166,8 @@ export function computeFlowAllocation(input: {
     allocation, lane, hoursToDrain: backlog / (positive(rate) ? rate : mean(rates[lane]) || commonRate),
   }));
   const unallocated = allocate(demands, input.hostWorkerBudget);
-  return { mode: input.mode ?? "shadow", host_worker_budget: input.hostWorkerBudget, instances, ignored_instances: ignored, unallocated };
+  return { mode: input.mode ?? "shadow", host_worker_budget: input.hostWorkerBudget, instances, ignored_instances: ignored,
+    unallocated, claim_observations: Object.fromEntries(claimObservations) };
 }
 
 /** The mode is an optional policy row, in the same value/origin form as sweep.laneGovernor.mode. */
