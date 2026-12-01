@@ -40,13 +40,14 @@ test("test/sweep/a-looping-pr-is-routed-push-through-rebuild-or-split-in-shadow.
     assert.equal(decideLoopOutcome(input([review(), round()[0], review(), round()[1]])), undefined, "review before completion is not a repeat after repair");
     assert.equal(decideLoopOutcome({ ...facts, reviewState: "success" }), undefined);
   });
-  await t.test("scope, design, six completed rounds and two same-class judgements trigger", () => {
+  await t.test("scope, design and two same-class judgements trigger; six rounds alone do not (W1-T15403)", () => {
     for (const outcome of ["NEEDS_SCOPE", "NEEDS_DESIGN"]) {
       assert.equal(decideLoopOutcome(input([review(), ...round("r", outcome)]))?.trigger, "needs-scope-or-design");
     }
     const six = Array.from({ length: 6 }, (_, i) => round(`round-${i}`)).flat();
     assert.equal(decideLoopOutcome(input([review(), ...six.slice(0, -2)])), undefined);
-    assert.equal(decideLoopOutcome(input([review(), ...six]))?.trigger, "six-fix-rounds");
+    // W1-T15403: a round count is not a trigger; with no measured costs in the ledger, nothing is decided.
+    assert.equal(decideLoopOutcome(input([review(), ...six])), undefined);
     const judge = (red_class: string) => row("fix.progress_judged", { verdict: "change-approach", red_class });
     assert.equal(decideLoopOutcome(input([review(), judge("ci"), judge("review") ])), undefined);
     assert.equal(decideLoopOutcome(input([review(), judge("ci"), judge("ci") ]))?.trigger, "repeated-change-approach");

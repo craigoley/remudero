@@ -116,6 +116,7 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
   const drive = async (transcript: string, opts: {
     mount?: keyof typeof MOUNTS; ledger?: string; headRefName?: string; shadow?: boolean; inputBody?: string;
     readReviewStatusHistory?: review.ReviewStatusHistoryReader;
+    fileReviewFollowUps?: reviewCommand.ReviewFollowUpFiler;
   } = {}) => {
     const mount = MOUNTS[opts.mount ?? "sol"];
     const ledgerPath = join(repo.dir, opts.ledger ?? "ledger.ndjson");
@@ -131,6 +132,7 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
       }),
       say: () => {}, account: (worker: unknown) => worker, spawnReviewer: true, readReviewReuseFacts: () => undefined,
       readReviewStatusHistory: opts.readReviewStatusHistory,
+      ...(opts.fileReviewFollowUps ? { fileReviewFollowUps: opts.fileReviewFollowUps } : {}),
       runtimeImageSha: null,
       reviewerSpawnWorker: async (args: { prompt: string }) => {
         prompts.push(args.prompt);
@@ -179,6 +181,25 @@ test("W1-T13849 criterion 1: a (b) FAIL beyond the claim leaves an executed_pass
   const body = reviewBodies(shim);
   assert.match(body, /Follow-up findings/);
   assert.ok(body.includes("16 KiB of spaces"), body);
+});
+
+test("W1-T15491 criterion 3: through the production review the follow-up filer runs after the post, and its failure leaves the verdict as posted", async (t) => {
+  const { drive, ledgerPath } = reviewFixture(t, W1_T12176);
+  const seen: Array<{ input: unknown; postedFirst: boolean }> = [];
+  const { verdict, rows } = await drive(`REVIEW_VERDICT 1: FAIL (b) ${W1_T12176_CLAUSE}`, {
+    fileReviewFollowUps: async (input) => {
+      seen.push({ input, postedFirst: readFileSync(ledgerPath, "utf8").includes('"step":"review.posted"') });
+      throw new Error("landing queue refused");
+    },
+  });
+  assert.equal(seen.length, 1);
+  assert.deepEqual(seen[0]!.input, { owner: "acme", repo: "remudero", prNumber: 1, headSha: verdict.headSha, provider: "codex",
+    model: "gpt-6.2-sol", followUps: [{ criterion: 1, clause: W1_T12176_CLAUSE, source: "fail-b" }] });
+  assert.equal(seen[0]!.postedFirst, true, "the status posted before the filer ran");
+  assert.equal(verdict.state, "success", "a failed filing changes no verdict");
+  assert.equal(rows.find(row => row.step === "review.posted")?.state, "success");
+  const failed = rows.filter(row => row.step === reviewCommand.REVIEW_FOLLOW_UP_FILING_FAILED_STEP);
+  assert.deepEqual(failed.map(row => row.error), ["landing queue refused"]);
 });
 
 test("W1-T13849 criterion 1: a REVIEW_FOLLOW_UP line beside a PASS is recorded and listed, and changes no verdict", async (t) => {
