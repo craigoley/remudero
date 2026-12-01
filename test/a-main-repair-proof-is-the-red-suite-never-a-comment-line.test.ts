@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { diffAnchor, mainRepairAcceptanceFor } from "#src/lib/main-repair-acceptance.js";
+import { diffAnchor, mainRepairAcceptanceFor, mainRepairRevertCriteria, revertDiffTestCriteria } from "#src/lib/main-repair-acceptance.js";
 import { grepProofCanOnlyCertifyComments, parseAcceptanceBlock, parseWhitelistedProof } from "#src/lib/review.js";
 
 const RED_SUITE = "test/gardeners/a-comment-compression-pin-never-freezes-its-module.test.ts";
@@ -80,4 +80,23 @@ test("W1-T11291 criterion 2: diffAnchor reads a # line as a comment in a YAML fi
   const anchor = diffAnchor(diffOf("plan/x.yaml", ["# a long explanatory comment line", "title: a real key of the file"]));
   assert.ok(anchor.kind === "anchored" && anchor.line === "title: a real key of the file", JSON.stringify(anchor));
   assert.deepEqual(diffAnchor(diffOf("src/x.ts", [COMMENT])), { kind: "unavailable", reason: "no-safe-candidate" });
+});
+
+test("the revert considers only executable suite paths present before and after the change", () => {
+  const diff = [
+    `--- a/${RED_SUITE}\n+++ b/${RED_SUITE}\n@@ -1 +0,0 @@\n-assert.fail();`,
+    "--- a/test/deleted.test.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-assert.fail();",
+    "--- /dev/null\n+++ b/test/restored.test.ts\n@@ -0,0 +1 @@\n+checkRestoredBehavior();",
+    "--- a/src/helper.ts\n+++ b/src/helper.ts\n@@ -1 +0,0 @@\n-export const helper = 1;",
+  ].join("\n");
+  assert.deepEqual(revertDiffTestCriteria(diff).map((criterion) => criterion.proof), [`unit test: ${RED_SUITE}`]);
+});
+
+test("the revert tries the next added line when the first anchor already matches at base", async () => {
+  const staleLine = "const alreadyPresent = 1;";
+  const evidence = { revertDiff: diffOf(CENSUS_FILE, [COMMENT, staleLine, CODE]) };
+  const stale = `grep: ${staleLine} in ${CENSUS_FILE}`;
+  const verdict = await mainRepairRevertCriteria({ offendingSha: "abc123" }, evidence, async (proof) => proof === stale ? "stale" : "discriminates");
+  assert.deepEqual(verdict.stale, [stale]);
+  assert.deepEqual(verdict.criteria.map(({ proof }) => proof), [`grep: ${CODE} in ${CENSUS_FILE}`]);
 });
