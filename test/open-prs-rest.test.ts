@@ -1171,7 +1171,7 @@ test("W1-T529: a budget floor stand-down leaves no refusal key so the head recov
     // the call would make pass 3 look like a storm this code did not cause.
     postReview: (p) => {
       attempts2.push(p);
-      appendFileSync(lp, `${JSON.stringify({ run_id: "SWEEP-2", task_id: p.taskId ?? "", step: "review.posted", head_sha: p.headSha })}\n`);
+      appendFileSync(lp, `${JSON.stringify({ run_id: "SWEEP-2", task_id: p.taskId ?? "", step: "review.posted", state: "success", head_sha: p.headSha })}\n`);
     },
   };
   await runSweep([ungatedGreen], deps2, DEFAULT_SWEEP_POLICY);
@@ -2161,7 +2161,8 @@ test("operator scanner repair asks the existing progress judge after prior strik
   let judged = 0, dispatched = 0;
   const result = await routeFix("OPEN", view, { ledgerLines: () => [], dispatchFix: () => { dispatched++; }, escalate: () => {},
     fixProgressJudge: async input => { judged++; assert.ok(input.currentRed.some(red => red.includes("909"))); return undefined; } });
-  assert.equal(judged, 1);
+  // W1-T15386: a refused answer is re-asked once in the same pass before the repair is refused.
+  assert.equal(judged, 2);
   assert.equal(dispatched, 0);
   assert.equal(result.outcome, "refused");
   assert.match(result.reason, /progress judge unavailable/);

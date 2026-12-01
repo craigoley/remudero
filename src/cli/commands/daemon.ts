@@ -8,7 +8,7 @@ import type { RatifyCliGateway } from "../../lib/panel-graph.js";
  * (never an import — `cli-no-run-task`), and `src/run-task.ts` keeps a same-named function that builds the host
  * and delegates here, so HANDLERS and every caller are unchanged.
  */
-import type { tickReadProducer, TickReadFacts, TickReadRequest } from "../../lib/tick-read-worker.js";
+import type { tickReadProducer, TickReadFacts, TickReadInput, TickReadRequest } from "../../lib/tick-read-worker.js";
 import { registeredGardenEnabled, registeredGardenTargetArgs } from "../../lib/garden-registry.js";
 import { startReadPlane, startReadPlaneTelemetry, onePassPerGeneration, freshReadGeneration, joinableRead, keepLastServe, type ReadGeneration } from "../../lib/read-plane.js";
 import { remeasureSettledGoals, withGoalRemeasurement } from "../../lib/goals.js";
@@ -1130,6 +1130,21 @@ export function catalogTaskExpedite(
   };
 }
 
+/**
+ * W1-T15462: a task's declared `ends_incidents`, read like {@link catalogTaskExpedite}: the public plan first, then the
+ * ops catalog only when its snapshot is ok. A task in neither declares none.
+ */
+export function catalogTaskEndsIncidents(
+  publicPlan: () => Plan | undefined, ops: () => OpsCatalogShadowInput | undefined,
+): (taskId: string) => readonly string[] | undefined {
+  return (taskId) => {
+    const declared = publicPlan()?.byId.get(taskId)?.ends_incidents;
+    if (declared?.length) return declared;
+    const snapshot = ops();
+    return snapshot?.outcome === "ok" ? snapshot.plan?.byId.get(taskId)?.ends_incidents : undefined;
+  };
+}
+
 /** W1-T14360: the freshness reading, with each pending commit tagged with the tasks its own Remudero-Task lines name. */
 export function withPendingCommitTasks(
   read: () => Promise<DaemonFreshness>, git: (args: string[]) => Promise<string>,
@@ -1866,6 +1881,7 @@ export async function daemonCommand(
   // `refreshMerged`, below) buys that property directly and per tick, without discarding the
   // delta cache alongside it — see that method's own doc for why a failed half's EMPTY rows are
   // dropped WITH its verdict rather than left behind under a healthy label.
+  let lastReviewProjection: Map<string, StatusProjection> | undefined;
   const activePlanRef: { current: Plan } = { current: plan };
   const projectionGithub = githubFactory(target.owner, target.repo);
   const boardOpenPrCount = createOpenPrCountObservation();
@@ -1890,6 +1906,7 @@ export async function daemonCommand(
       statusPath,
     );
     lastProj = proj;
+    lastReviewProjection = proj;
     return (id: string) => proj.get(id)?.merged ?? false;
   };
   const isOpenPr: OpenPrCheck = (id) => {
@@ -1988,7 +2005,8 @@ export async function daemonCommand(
   let readPlaneStopped: Promise<void> | undefined;
   const stopReadPlane = (): Promise<void> => (readPlaneStopped ??= readPlane?.stop() ?? Promise.resolve());
   // W1-T12754: a full pass that misses the published generation joins the tick's read in flight.
-  const readTick = readPlane && joinableRead(planReaders.tickRead(readPlane.read), clockFromMillisFn(deps.now));
+  const readTickFacts = readPlane && planReaders.tickRead(readPlane.read);
+  const readTick = readTickFacts && joinableRead(readTickFacts, clockFromMillisFn(deps.now));
   const checkStop = deps.checkStop ?? (() => stopDetail(config.root));
   // A loop that ends before its first read (max 0, or STOP at the start) gets no early read.
   const earlyRead = readTick !== undefined && opts.max !== 0 && !checkStop();
@@ -2719,23 +2737,38 @@ export async function daemonCommand(
     let pendingTickReadStages: Readonly<Record<string, number>> | undefined;
     // W1-T14893: the last published tick read, which `invalidate` does not clear, and the refill reader that may reuse it.
     let lastPublishedRead: { atMs: number; merged: ReadonlySet<string> } | undefined;
+    const publishDispatchProjection = (snapshot: ReadGeneration<TickReadFacts>, projection: Map<string, StatusProjection>): void => {
+      lastProj = projection;
+      boardOpenPrCount.reset();
+      lastOpenRows = snapshot.facts.openBranches;
+      boardOpenPrCount.observe(lastOpenRows);
+      lastPublishedRead = { atMs: snapshot.publishedAtMs,
+        merged: new Set(snapshot.facts.projection.filter(([, value]) => value.merged).map(([id]) => id)) };
+    };
+    const restorePublicDispatchProjection = (): MergedSet | undefined => {
+      const projection = lastReviewProjection;
+      if (!lastRepairSnapshotGeneration || !projection) return undefined;
+      if (lastProj !== projection) publishDispatchProjection(lastRepairSnapshotGeneration, projection);
+      return id => projection.get(id)?.merged ?? false;
+    };
     const wakeMarkerPath = sweepWakeMarkerPath(config.root);
     const tickRefresher = firstTickRead ? buildDaemonReadRefresher({
-      read: firstTickRead, plan: () => activePlanRef.current, previous: () => lastProj,
+      read: firstTickRead,
+      readForCatalogReselection: readTickFacts && ((input: TickReadInput) => readTickFacts({ ...input, purpose: "catalog-reselection" })),
+      plan: () => activePlanRef.current, previous: () => lastProj,
       observePhases: (phases: ProjectPlanPhases) => { pendingRefreshMergedPhases = phases; },
       invalidate: () => { tickReadGeneration = undefined; tickReadStartedAtMs = tickReadClock.now(); },
-      publish: (snapshot: ReadGeneration<TickReadFacts>) => {
-        tickReadGeneration = snapshot;
+      publish: (snapshot: ReadGeneration<TickReadFacts>, purpose?: "catalog-reselection") => {
+        const projection = new Map(snapshot.facts.projection);
+        publishDispatchProjection(snapshot, projection);
+        // The supplemental dispatch projection does not replace the generation served to review and repair.
+        if (purpose !== "catalog-reselection") {
+          tickReadGeneration = snapshot;
+          lastRepairSnapshotGeneration = snapshot;
+          lastReviewProjection = projection;
+          refillReader?.observeRead(snapshot.settledAtMs ?? tickReadClock.now());
+        }
         pendingTickReadStages = snapshot.facts.readStageMs;
-        lastRepairSnapshotGeneration = snapshot;
-        lastProj = new Map(snapshot.facts.projection);
-        boardOpenPrCount.reset();
-        // The same open rows the synchronous `refreshMerged` keeps: production ticks take this path.
-        lastOpenRows = snapshot.facts.openBranches;
-        boardOpenPrCount.observe(snapshot.facts.openBranches);
-        lastPublishedRead = { atMs: snapshot.publishedAtMs,
-          merged: new Set(snapshot.facts.projection.filter(([, projection]) => projection.merged).map(([id]) => id)) };
-        refillReader?.observeRead(snapshot.settledAtMs ?? tickReadClock.now());
       },
       ledgerPath, statusPath, log,
     }) : undefined;
@@ -2761,6 +2794,7 @@ export async function daemonCommand(
         bootPhases,
         refreshMerged,
         refreshMergedAsync: tickRefresher,
+        restorePublicDispatchProjection,
         // W1-T14893: the refill reuses the published tick read unless it is stale or a merge or push wake came since.
         refreshMergedForRefill: refillReader ? (plan) => refillReader.refill(plan) : undefined,
         takeRefreshMergedPhases: () => { const taken = pendingRefreshMergedPhases; pendingRefreshMergedPhases = undefined; return taken; },
@@ -3115,6 +3149,7 @@ export async function daemonCommand(
           ? withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot))
           : withEscalationSpoolDrain(withLiveEditLadders(withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot)), { ...liveEditLadderWiring(config), ...freshnessRestartLadder(policy.values.freshnessRestart) }), escalationSpoolDrainWiring(config)),
         taskExpedite: catalogTaskExpedite(() => activePlanRef.current, currentOpsCatalog),
+        taskEndsIncidents: catalogTaskEndsIncidents(() => activePlanRef.current, currentOpsCatalog),
         // W1-T10919: read main's tree directly; a config-only fetch need not reset the consumer checkout.
         readTerminalPreDispatchRefusalRevisions: () => terminalPreDispatchRefusalRevisions(join(config.root, "state"), () => runnerConfigDigest(targetCheckoutRoot, "origin/main")),
         categorizedRefusalRejoinFor: (id) => lastProj?.get(id)?.categorizedRefusalRejoin,
@@ -3340,12 +3375,9 @@ export async function daemonCommand(
           mainHealthRung,
           boardSnapshotFor(target.owner, target.repo),
           reviewerCodeRecovery,
-          // W1-T3585 — the SAME `lastProj` snapshot `isOpenPr`/`isCreditIndeterminate` above already
-          // read, never a second GitHub walk: `refreshMerged()` runs once at the top of THIS tick
-          // (runDaemon's loop body, lib/daemon.ts) and this hook's own closure runs later in the
-          // same tick, so by the time it calls `buildOpenPrViews`, `lastProj` is already this tick's
-          // fresh dispatch projection.
-          resequenceMergedResolver(() => lastProj),
+          // W1-T3585 — the full and light sweeps use the same regular projection. Supplemental
+          // catalog reselection updates dispatch eligibility independently.
+          resequenceMergedResolver(() => lastReviewProjection),
           undefined,
           targetCheckoutRoot,
           () => activePlanRef.current,
@@ -3360,7 +3392,7 @@ export async function daemonCommand(
           })(),
           gitCredentialSocket?.socketPath,
           keepLastServe(onePassPerGeneration(() => tickReadGeneration, readTick,
-            () => ({ plan: activePlanRef.current, previousProjection: lastProj ? [...lastProj] : undefined }), { log }),
+            () => ({ plan: activePlanRef.current, previousProjection: lastReviewProjection ? [...lastReviewProjection] : undefined }), { log }),
             (fullPass) => servedTickRead(fullPass, () => tickReadGeneration)),
           target.isSelf ? { root: repoRoot, inboxRoot: config.root, feedbackLand: {} } : undefined,
         ),
@@ -3377,10 +3409,8 @@ export async function daemonCommand(
           plan,
           log,
           reviewerCodeRecovery,
-          // W1-T3585 — the SAME accessor `sweep:` above threads, off the SAME `lastProj` tick
-          // snapshot: both daemon sweep paths must reconcile the identical current-plan
-          // eligibility predicate, never two independently-derived ones.
-          resequenceMergedResolver(() => lastProj),
+          // W1-T3585 — the same projection accessor as the full sweep.
+          resequenceMergedResolver(() => lastReviewProjection),
           undefined,
           () => activePlanRef.current,
           // A run in flight starves the full sweep, so the light pass also watches main.
