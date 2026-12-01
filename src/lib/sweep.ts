@@ -1,7 +1,7 @@
 import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from "./dependency-main-identity.js";
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
 import { registerProcessExitLatch } from "./process-exit-latches.js";
-import { findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
+import { composeSecondaryPlan, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
 import type { OpsCatalogShadowInput } from "./ops-catalog-source.js";
 import { clearanceBound, fixDispatchCauseProbe, fixDispatchRefusalClass } from "./stuck-state-gardener.js";
 import { planDestinationRepository, resolvePlanDestination, type PlanDestinationRepository } from "./plan-destination.js";
@@ -2947,6 +2947,18 @@ export function withSweepTaskReaders<Args extends unknown[], Result>(
     };
     return sweepTaskReaders.run({ ...readers, reviewExpedite }, sweep, ...args);
   };
+}
+
+/** Use the daemon's selected catalog snapshot for the actual judge input and the child envelope's digest. */
+export function sweepPlanContext(publicPlan: Plan, stateDir: string): Plan {
+  const ops = sweepTaskReaders.getStore()?.opsCatalogForContract;
+  if (ops === undefined) return publicPlan;
+  const destination = planDestinationRepository(stateDir);
+  if (destination.outcome !== "named" || ops.repository !== `${destination.owner}/${destination.repo}`) return publicPlan;
+  const snapshot = ops.current();
+  if (snapshot?.outcome !== "ok" || snapshot.plan === undefined || snapshot.lastGood !== undefined) return publicPlan;
+  const composition = composeSecondaryPlan(publicPlan, snapshot.plan);
+  return composition.outcome === "ok" ? composition.plan : publicPlan;
 }
 
 function reviewExpediteReason(pr: OpenPrView): string | undefined {
@@ -23165,7 +23177,9 @@ export function readFixDispatchEnvelope(raw: unknown): FixDispatchEnvelope | und
   return e as FixDispatchEnvelope;
 }
 
-type FixDispatchTask = { found: false } | { found: true; merged: boolean; retired: boolean; contextDigest?: string };
+type FixDispatchTask = { found: false } | {
+  found: true; merged: boolean; retired: boolean; contextDigest?: string; requiresContextDigest?: true;
+};
 
 /** What the fix-dispatch child reads live and rebuilds; a port that cannot answer makes the recheck refuse. */
 export interface FixDispatchChildPorts {
@@ -23265,6 +23279,9 @@ export async function recheckFixDispatch(
       const task = await timed("child-task", () => ports.readTask(taskId));
       if (task.found && task.merged) return refuse(`task ${taskId} is already merged`);
       if (task.found && task.retired) return refuse(`task ${taskId} is retired`);
+      if (task.found && task.requiresContextDigest && envelope.planContextDigest === undefined) {
+        return refuse(`task ${taskId}'s canonical context was unavailable when the sweep decided`);
+      }
       if (envelope.planContextDigest !== undefined && (!task.found || task.contextDigest !== envelope.planContextDigest)) {
         return refuse(`task ${taskId}'s canonical context changed since the sweep decided`);
       }

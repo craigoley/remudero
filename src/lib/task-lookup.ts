@@ -250,11 +250,16 @@ export type TaskReleasePlan =
  * malformed composition keeps the public plan. Approve selects the checkout with the strict loader, then checks
  * the public catalog view for holds before falling back to a strictly valid view of that checkout for a release.
  */
-export async function findReleasePlanInCatalogs(taskId: string, publicPlan: Plan, sources: TaskLookupOptions = {}): Promise<TaskReleasePlan> {
+export async function findReleasePlanInCatalogs(
+  taskId: string, publicPlan: Plan, sources: TaskLookupOptions = {}, mode: "release" | "fix-dispatch" = "release",
+): Promise<TaskReleasePlan> {
   const lookup = await findTaskInCatalogs(taskId, { ...sources, byId: publicPlan.byId });
   if (lookup.outcome !== "found") return lookup;
   if (lookup.catalog === "public") {
     const composition = await readReleaseComposition(publicPlan, sources);
+    if (mode === "fix-dispatch" && composition?.outcome === "ok" && composition.pendingMoveIds.has(taskId)) {
+      return { outcome: "unreadable", reason: "pending-catalog-move" };
+    }
     const hold = composition?.outcome === "ok" ? composition.held.get(taskId) : undefined;
     return hold === undefined ? { outcome: "found", catalog: "public", plan: publicPlan } : { outcome: "held", hold };
   }

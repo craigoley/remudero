@@ -46873,7 +46873,7 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
     readTask: async (taskId) => {
       const catalog = await timed("child-task-catalog", () => findReleasePlanInCatalogs(taskId, planNow(), {
         stateDir: dirname(ledgerPath()), ...ports.taskLookup,
-      }));
+      }, "fix-dispatch"));
       if (catalog.outcome === "absent") return { found: false };
       if (catalog.outcome === "unreadable") throw new Error("task catalog is unreadable (" + catalog.reason + ")");
       if (catalog.outcome === "held") throw new Error("task catalog holds this task");
@@ -46885,7 +46885,9 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
       if (!status || status.indeterminate) throw new Error(`task ${taskId}'s merge projection is unreadable`);
       const digest = timed("child-context-digest", () => riskJudgePlanContextDigestFor(plan)({ taskId }));
       return { found: true, merged: status.merged,
-        retired: task.status === "blocked" && task.retirement !== undefined, ...(digest === undefined ? {} : { contextDigest: digest }) };
+        retired: task.status === "blocked" && task.retirement !== undefined,
+        ...(catalog.catalog === "ops" ? { requiresContextDigest: true as const } : {}),
+        ...(digest === undefined ? {} : { contextDigest: digest }) };
     },
     dispatcher: () => ports.dispatcher ? ports.dispatcher(planNow()) : (ports.buildEffects ?? buildSweepEffects)({ productionProgressJudge: true,
         owner: ownerName(), repo: repoName(), config: cfg(), ledgerPath: ledgerPath(), runId: ctx.runId,
