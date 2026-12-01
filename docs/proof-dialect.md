@@ -38,7 +38,7 @@ A long line can use `h<SHA-256 of the original line bytes>` instead of its liter
 Append ` and grep: <pattern> in <same-path>` or ` and byte grep: <base64url bytes> in <same-path>` to require both checks in one criterion.
 `byte grep: <base64url bytes> in <path>` finds a literal byte sequence in the committed file.
 For a path with spaces or other punctuation, use `encoded:<base64url of the original Git path bytes>` as the path token.
-`unit test: file encoded:<base64url UTF-8 path>` runs a literal suite filename that would be ambiguous as plain text.
+`unit test file: encoded:<base64url UTF-8 path>` runs a literal suite filename that would be ambiguous as plain text.
 
 ## Acceptance header (`ACCEPTANCE_HEADER_RE`)
 

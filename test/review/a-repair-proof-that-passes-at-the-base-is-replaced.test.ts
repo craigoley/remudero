@@ -404,6 +404,23 @@ test("W1-T15040 criterion 2: a reported filename with adjacent dots stays a lite
   assert.equal(parseWhitelistedProof("unit test: test/../api.test.ts"), null);
 });
 
+test("W1-T15040 criterion 2: an ordinary repair keeps a unit-test title that starts with file encoded", async (t) => {
+  const title = "file encoded: restores the startup configuration";
+  const proof = `unit test: ${title}`;
+  const body = `Acceptance:\n\n- the startup configuration is restored | ${proof}\n`;
+  assert.deepEqual(mainRepairAcceptanceFor({ body, diffText: diffOf("src/helper.ts", [CODE]) }), { body });
+  const parsed = parseWhitelistedProof(proof);
+  assert.equal(parsed?.label, title);
+  assert.equal(parsed?.nameFiltered, true);
+  assert.equal(parseWhitelistedProof("unit test file: test/api.test.ts"), null);
+
+  const repo = makeRuntimeFixture();
+  t.after(() => repo.cleanup());
+  const file = join(repo.dir, "test", "literal-title.test.ts");
+  writeFileSync(file, `import {test} from "node:test"; test(${JSON.stringify(title)}, () => {});\n`);
+  assert.equal(await execWhitelistedProofAsync(parsed!, repo.dir), "pass");
+});
+
 test("W1-T15040 criterion 2: a reported suite containing a path-title separator still runs as a file", async (t) => {
   const repo = makeRuntimeFixture();
   t.after(() => repo.cleanup());
@@ -421,13 +438,13 @@ test("W1-T15040 criterion 2: a reported suite containing a path-title separator 
     return "unknown";
   });
   assert.deepEqual(criteria.map(({ proof }) => proof), [
-    `unit test: file encoded:${Buffer.from(suite).toString("base64url")}`,
+    `unit test file: encoded:${Buffer.from(suite).toString("base64url")}`,
     `unit test: ${SUITE}`,
   ]);
   assert.deepEqual(criteria.map(({ proof }) => proof), attempted);
   assert.equal(parseWhitelistedProof(`unit test: ${suite}`), null, "the ordinary path/title syntax remains ambiguous");
   const unsafe = "test/../outside.test.ts";
-  assert.equal(parseWhitelistedProof(`unit test: file encoded:${Buffer.from(unsafe).toString("base64url")}`), null);
+  assert.equal(parseWhitelistedProof(`unit test file: encoded:${Buffer.from(unsafe).toString("base64url")}`), null);
   const moved = "test/a.test.ts::b.test.ts";
   repo.git("add", "--", suite);
   repo.git("mv", "--", suite, moved);
@@ -445,7 +462,7 @@ test("W1-T15040 criterion 2: a reported suite with brackets runs exactly that fi
   const cleanTest = 'import {test} from "node:test"; test("literal suite filename", () => {});\n';
   writeFileSync(join(repo.dir, suite), cleanTest);
   writeFileSync(join(repo.dir, lookalike), 'throw new Error("this other suite must not run");\n');
-  const expected = `unit test: file encoded:${Buffer.from(suite).toString("base64url")}`;
+  const expected = `unit test file: encoded:${Buffer.from(suite).toString("base64url")}`;
   const { criteria } = await mainRepairRevertCriteria({ offendingSha: "abc123" }, { testFiles: [suite, SUITE] }, async (text) => {
     const proof = parseWhitelistedProof(text);
     assert.ok(proof);
@@ -462,7 +479,7 @@ test("W1-T15040 criterion 2: a reported suite with brackets runs exactly that fi
   assert.equal(await execWhitelistedProofAsync(parseWhitelistedProof(expected)!, repo.dir), "fail", "a missing literal cannot be certified by a glob match");
   const vitest = "tests/case[1].test.ts";
   const target = { owner: "craigoley", repo: "remudero-console" };
-  assert.equal(parseWhitelistedProof(`unit test: file encoded:${Buffer.from(vitest).toString("base64url")}`, target), null);
+  assert.equal(parseWhitelistedProof(`unit test file: encoded:${Buffer.from(vitest).toString("base64url")}`, target), null);
 });
 
 test("W1-T15040 criterion 2: reported braces and other literal suite punctuation survive grading", async (t) => {

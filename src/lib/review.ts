@@ -1292,7 +1292,6 @@ const TEST_PATH_EXACT_RE = /^(?:test|apps\/dashboard\/src)\/[\w./-]+\.(?:test|sp
  *  removed for `::`. Root-independent, so it needs no target awareness. */
 const TEST_PATH_SHAPED_RE = /^[\w./-]+\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
 const TEST_FILE_SUFFIX_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
-const ENCODED_TEST_FILE_PREFIX = "file encoded:";
 const LITERAL_NODE_TEST_ARG = "--rmd-literal-node-test";
 const VITEST_PATH_META = /[\[\]*?(){}\\]/;
 
@@ -1342,6 +1341,7 @@ const UNSAFE_FENCE_CHARS_RE = /[;&`$<>\n]/;
  *  against the proof's leading text only: a dialect label is how a proof STARTS, never a mid-sentence mention. */
 const DIALECT_GREP_RE = /^grep:\s*(.+)$/i;
 const DIALECT_TEST_RE = /^unit test:\s*(.+)$/i;
+const DIALECT_TEST_FILE_RE = /^unit test file:\s*(.*)$/i;
 /** The third house dialect (W1-T277) — `demonstration: <what the operator must do>` — is the honest OPPOSITE of
  *  `grep:`/`unit test:`: it names a proof the harness DECLINES to check, on the record. {@link parseWhitelistedProof}
  *  always refuses it; its `verify:human`-only legality is task-linter.ts's, review.ts having no opinion on `verify`. */
@@ -1360,7 +1360,8 @@ function stripCodeSpan(s: string): string {
 
 /** Does this text already lead with a dialect label? Used to keep the bare form on its fast path. */
 function matchesDialectPrefix(s: string): boolean {
-  return DIALECT_TEST_RE.test(s) || DIALECT_GREP_RE.test(s) || BYTE_GREP_DIALECT.test(s) || FILE_STATE_DIALECT.test(s) || DIALECT_DEMO_RE.test(s);
+  return DIALECT_TEST_RE.test(s) || DIALECT_TEST_FILE_RE.test(s) || DIALECT_GREP_RE.test(s) ||
+    BYTE_GREP_DIALECT.test(s) || FILE_STATE_DIALECT.test(s) || DIALECT_DEMO_RE.test(s);
 }
 /** The project's own `test` script glob (package.json) — reused verbatim so a
  * name-filtered run scopes to exactly the suite `npm test` would run. */
@@ -1872,7 +1873,7 @@ function matchedLineCommentContext(w: WhitelistedProof, cwd: string): MatchedLin
  *  default (this repo, `craigoley/remudero`) and reproduces the pre-registry parse byte-for-byte;
  *  an explicit `target` absent from {@link SUITE_REGISTRY} refuses rather than inheriting either of
  *  this repo's own arms. */
-function parseTestTarget(body: string, target?: SuiteRegistryTarget): WhitelistedProof | null {
+function parseTestTarget(body: string, target?: SuiteRegistryTarget, encodedFile = false): WhitelistedProof | null {
   const trimmed = body.trim();
   if (!trimmed) return null;
   // Refused BEFORE either supported arm: falling through to the bare-title arm is precisely the
@@ -1881,9 +1882,9 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget): Whiteliste
   const roots = suiteRootsFor(target);
   if (!roots) return null; // W1-T3525: target repo carries no registry entry at all — refuse, never inherit
   let suitePath: string | undefined;
-  const encoded = trimmed.startsWith(ENCODED_TEST_FILE_PREFIX);
-  if (encoded) {
-    const literal = decodeFileStatePath(trimmed.slice("file ".length));
+  if (encodedFile) {
+    if (!trimmed.startsWith("encoded:")) return null;
+    const literal = decodeFileStatePath(trimmed);
     if (!literal || literal.rawPath !== undefined || !parseFileStateCheck("absent", literal)) return null;
     if (!TEST_FILE_SUFFIX_RE.test(literal.path) || /[\r\n\u2028\u2029]/.test(literal.path)) return null;
     suitePath = literal.path;
@@ -1906,7 +1907,7 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget): Whiteliste
     return {
       kind: "test",
       command: "node",
-      args: [...(encoded ? [LITERAL_NODE_TEST_ARG] : []), "--test", "--test-reporter=tap", "--import", "tsx", "--import", TMP_HYGIENE_IMPORT, suitePath],
+      args: [...(encodedFile ? [LITERAL_NODE_TEST_ARG] : []), "--test", "--test-reporter=tap", "--import", "tsx", "--import", TMP_HYGIENE_IMPORT, suitePath],
       label: suitePath,
     };
   }
@@ -1961,7 +1962,7 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget): Whiteliste
 }
 
 function encodedTestFileProof(path: string): string {
-  return `unit test: ${ENCODED_TEST_FILE_PREFIX}${Buffer.from(path, "utf8").toString("base64url")}`;
+  return `unit test file: encoded:${Buffer.from(path, "utf8").toString("base64url")}`;
 }
 
 /** Render a reported suite as an exact file, including a filename that resembles the path/title separator. */
@@ -2094,6 +2095,8 @@ export function parseWhitelistedProof(proof: string, target?: SuiteRegistryTarge
   const dialectSource = matchesDialectPrefix(trimmed) ? trimmed : stripCodeSpan(trimmed);
   const dialectTest = dialectSource.match(DIALECT_TEST_RE);
   if (dialectTest) return parseTestTarget(dialectTest[1], target);
+  const testFile = dialectSource.match(DIALECT_TEST_FILE_RE);
+  if (testFile) return parseTestTarget(testFile[1], target, true);
   const dialectGrep = dialectSource.match(DIALECT_GREP_RE);
   if (dialectGrep) return parseDialectGrep(dialectGrep[1]);
   const byteGrep = dialectSource.match(BYTE_GREP_DIALECT);
