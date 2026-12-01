@@ -45,7 +45,7 @@ function deferred<T>() {
 
 const settle = async (): Promise<void> => { for (let i = 0; i < 40; i++) await drainMicrotasks(); };
 
-async function harness(o: { mode: "shadow" | "enforce"; fits: number; cpus?: number; tasks?: number; dispatchLanes?: number }) {
+async function harness(o: { mode: "shadow" | "enforce"; fits: number; cpus?: number; tasks?: number; dispatchLanes?: number; kick?: boolean; noStart?: boolean; pressure?: boolean }) {
   const ids = Array.from({ length: o.tasks ?? 8 }, (_, i) => String.fromCharCode(65 + i));
   const dir = mkdtempSync(join(tmpdir(), "rmd-enforce-pool-"));
   const planFile = join(dir, "tasks.yaml");
@@ -57,9 +57,10 @@ async function harness(o: { mode: "shadow" | "enforce"; fits: number; cpus?: num
   const gates = new Map<string, ReturnType<typeof deferred<RunResult>>>();
   const merged = new Set<string>();
   const clock = { ms: Date.parse("2026-11-30T09:00:00Z") };
-  const state = { fits: o.fits, pressed: false, stop: undefined as string | undefined };
+  const state = { fits: o.fits, pressed: o.pressure ?? false, stop: undefined as string | undefined };
   const sleepers: Array<() => void> = [];
   const firstStarted = deferred<void>();
+  let governorReads = 0;
   const log = (step: string, extra?: Record<string, unknown>) => { steps.push({ step, extra }); };
   const runOne = (id: string): Promise<RunResult> => {
     started.push(id);
@@ -74,7 +75,7 @@ async function harness(o: { mode: "shadow" | "enforce"; fits: number; cpus?: num
     gates.get(id)!.resolve(result(id));
   };
   const laneGovernor: LaneGovernorPorts = {
-    mode: () => o.mode, read: () => reading(state.fits, running.size, state.pressed), cpuCount: () => o.cpus ?? 8,
+    mode: () => o.mode, read: () => { governorReads++; return reading(state.fits, running.size, state.pressed); }, cpuCount: () => o.cpus ?? 8,
   };
   const run = runDaemon(
     loadPlan(planFile),
@@ -89,6 +90,7 @@ async function harness(o: { mode: "shadow" | "enforce"; fits: number; cpus?: num
       checkFreshness: () => ({ stale: false }),
       checkStop: () => state.stop,
       laneGovernor,
+      ...(o.kick ? { pendingKicks: () => [{ taskId: "A", origin: "console" }], clearKick: () => {} } : {}),
     } as unknown as DaemonDeps,
     { laneCount: o.dispatchLanes ?? DISPATCH_LANES, pollIntervalMs: POLL_MS },
   );
@@ -96,8 +98,8 @@ async function harness(o: { mode: "shadow" | "enforce"; fits: number; cpus?: num
     for (const wake of sleepers.splice(0)) wake();
     await settle();
   };
-  await firstStarted.promise;
-  await settle();
+  if (o.noStart) await settle();
+  else { await firstStarted.promise; await settle(); }
   const end = async () => {
     state.stop = "test over";
     for (const id of [...running]) release(id);
@@ -106,7 +108,7 @@ async function harness(o: { mode: "shadow" | "enforce"; fits: number; cpus?: num
     rmSync(dir, { recursive: true, force: true });
     return summary;
   };
-  return { steps, started, running, state, poll, release, end };
+  return { steps, started, running, state, poll, release, end, governorReads: () => governorReads };
 }
 
 const targetRows = (steps: Line[]) => steps.filter((l) => l.step === "dispatch.lane_target").map((l) => l.extra!);
@@ -178,6 +180,22 @@ test("W1-T15381 criterion 2: a pressure shed bites at once after the target outg
     memory: { ...roomy, containerPressed: false, highEvents: 11 },
   });
   assert.deepEqual([emptyPressure.target, emptyPressure.binding, emptyPressure.pressed], [0, "pressure", true]);
+
+  const oneRunningPressure = laneTarget({
+    previous: { target: 8, highEvents: 10 }, inFlight: 1, cpuCount: 8,
+    memory: { ...roomy, containerPressed: false, highEvents: 11 },
+  });
+  assert.deepEqual([oneRunningPressure.target, oneRunningPressure.binding, oneRunningPressure.pressed], [0, "pressure", true]);
+});
+
+test("W1-T15381 criterion 2: an enforced console kick waits when pressure closes admission", async () => {
+  const h = await harness({ mode: "enforce", fits: 5, kick: true, noStart: true, pressure: true });
+  try {
+    assert.deepEqual(h.started, [], "a queued console Run marker does not bypass a zero enforce target");
+    assert.deepEqual(targetRows(h.steps).map((r) => [r.target, r.binding, r.in_flight]), [[0, "pressure", 0]]);
+  } finally {
+    await h.end();
+  }
 });
 
 test("W1-T15381 criterion 3: shadow mode keeps the dispatchLanes width", async () => {
@@ -199,6 +217,17 @@ test("W1-T15381 criterion 3: shadow mode keeps the dispatchLanes width", async (
     assert.deepEqual(h.started, ["A", "B", "C", "D"], "A's freed lane refills with D: shadow changes nothing");
     assert.deepEqual([...h.running], ["B", "C", "D"], "every running lane runs on under the lower target");
     assert.equal(h.steps.some((l) => l.step === "dispatch.lane_target_held"), false);
+  } finally {
+    await h.end();
+  }
+});
+
+test("W1-T15381 criterion 3: one-lane shadow keeps the legacy path without governor reads", async () => {
+  const h = await harness({ mode: "shadow", fits: 5, tasks: 3, dispatchLanes: 1 });
+  try {
+    assert.deepEqual(h.started, ["A"], "one-lane shadow stays bounded by dispatchLanes");
+    assert.equal(h.governorReads(), 0, "one-lane shadow does not read or publish a governor projection");
+    assert.equal(targetRows(h.steps).length, 0, "one-lane shadow keeps the legacy no-target-row behavior");
   } finally {
     await h.end();
   }
