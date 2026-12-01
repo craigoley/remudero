@@ -48,9 +48,10 @@
  */
 import { createHash } from "node:crypto";
 import { closeSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
-import { createRequire } from "node:module";
+import { createRequire, stripTypeScriptTypes } from "node:module";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { tokenizer } from "acorn";
 import type { Clock } from "./clock.js";
 import { escalationTaskId, NEEDS_HUMAN_LABEL, renderIssueBody, tryEscalateAsync, type AsyncIssueGateway, type EscalateDeps, type Escalation, type OpenIssue } from "./escalate.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -1187,9 +1188,28 @@ function reviewSignatureSpans(source: string, signature: readonly string[], expa
   return spans;
 }
 
+/** Keep runtime tokens on their original source lines. Types and comments occupy no tokens. */
+function runtimeReviewLines(source: string): string[] {
+  try {
+    const erased = stripTypeScriptTypes(source, { mode: "strip" });
+    const lines: string[][] = erased.split("\n").map(() => []);
+    for (const token of tokenizer(erased, { ecmaVersion: "latest", sourceType: "module", locations: true })) {
+      const line = token.loc!.start.line - 1;
+      for (const [offset, part] of erased.slice(token.start, token.end).split("\n").entries()) {
+        lines[line + offset]!.push(part);
+      }
+    }
+    return lines.map((tokens) => tokens.length === 0 ? "" : JSON.stringify(tokens));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (!(error instanceof SyntaxError) && code !== "ERR_INVALID_TYPESCRIPT_SYNTAX" && code !== "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") throw error;
+    return stripComments(source, { keepLines: true }).split("\n");
+  }
+}
+
 function changedReviewSpans(diff: string, before: string, after: string, spans: (source: string) => ReviewSourceSpan[]): boolean {
-  const oldLines = stripComments(before, { keepLines: true }).split("\n");
-  const newLines = stripComments(after, { keepLines: true }).split("\n");
+  const oldLines = runtimeReviewLines(before);
+  const newLines = runtimeReviewLines(after);
   const oldSpans = spans(before);
   const newSpans = spans(after);
   const inHunk = (lines: string[], selected: ReviewSourceSpan[], start: number, count: number) =>
@@ -1339,6 +1359,7 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
     // setup admission or verdict parsing. Require evidence at the actual call or emitting site.
     paths.delete(REVIEW_HELPERS);
     const command = await reviewerSourceAt(git, sha, REVIEW_COMMAND);
+    if (command !== undefined && classifierScope !== undefined) emitters.add(REVIEW_COMMAND);
     if (command !== undefined && emitsReviewSignature(stripComments(command), signature)) {
       emitters.add(REVIEW_COMMAND);
       for (const imported of setupSignatureImports(REVIEW_COMMAND, command, signature)) addDependency(imported);
@@ -1400,6 +1421,22 @@ function classifierPolicySpans(source: string, scope: SemanticClassifierScope): 
     const at = classifier.start + first + offset;
     return [{ start: at, end: at }];
   })];
+}
+
+/** The command records the classifier's dynamic reason after enriching the worker input. */
+function commandPolicySpans(source: string, scope: SemanticClassifierScope): ReviewSourceSpan[] {
+  const lines = stripComments(source, { keepLines: true }).split("\n");
+  const inputs = lines.findIndex((line) => /\breplayInput\s*=\s*\{.*\bstage:\s*["']semantic["']/.test(line));
+  if (inputs < 0) return [];
+  const classifier = lines.findIndex((line, index) => index > inputs && /\bclassifyReviewOutcome\s*\(\s*replayInput\s*\)/.test(line));
+  if (classifier < 0) return [];
+  const recorded = lines.findIndex((line, index) => index > classifier && /\blog\s*\(\s*["']review\.semantic_incomplete["']/.test(line));
+  if (recorded < 0) return [];
+  return lines.slice(inputs, recorded + 1).flatMap((line, offset) => {
+    if (scope === "outcome" && /^\s*verdict_lines:/.test(line)) return [];
+    const at = inputs + offset + 1;
+    return [{ start: at, end: at }];
+  });
 }
 
 /** A fixed return for another outcome still controls reachability. Its predicate matters,
@@ -1530,6 +1567,9 @@ export async function findOffendingMerge(
         const direct = emitters.has(path) ? directReviewEmitterSpans(path, source, signature) : [];
         if (path === REVIEW_OUTCOME_CLASSIFIER && classifierScope !== undefined) {
           direct.push(...classifierPolicySpans(source, classifierScope));
+        }
+        if (path === REVIEW_COMMAND && classifierScope !== undefined) {
+          direct.push(...commandPolicySpans(source, classifierScope));
         }
         return roots.size === 0 ? direct : [...direct, ...reviewDeclarationUnits(source, roots)];
       };

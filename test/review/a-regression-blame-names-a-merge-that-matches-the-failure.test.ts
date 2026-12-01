@@ -149,8 +149,16 @@ test("W1-T15039 criterion 1 class: setup refusal follows the failing module impo
     "src/lib/mounts.ts": "export function resolveMount() {\n  // Select the reviewer mount.\n  return true; // The fixture mount is ready.\n}\n",
   });
   assert.equal(await findOffendingMerge(async (args) => repo.git(...args), commentOnly, explain, [reason]), undefined);
+  const annotated = commit(repo, "document the reviewer mount's return type (#170)", {
+    "src/lib/mounts.ts": "export function resolveMount(): boolean {\n  // Select the reviewer mount.\n  return true; // The fixture mount is ready.\n}\n",
+  });
+  assert.equal(await findOffendingMerge(async (args) => repo.git(...args), explain, annotated, [reason]), undefined);
   const mountChange = commit(repo, "change reviewer mount setup (#132)", {
-    "src/lib/mounts.ts": "export function resolveMount() { throw new Error('mount unavailable'); }\n",
+    "src/lib/mounts.ts": [
+      "enum MountState { Ready, Unavailable }",
+      "export function resolveMount() { throw new Error(String(MountState.Unavailable)); }",
+      "",
+    ].join("\n"),
   });
   const { incident, reverts } = await regress(repo, healthy, mountChange, reason);
   assert.equal(incident.offending?.sha, mountChange);
@@ -381,6 +389,38 @@ test("W1-T15039 criterion 1 class: incomplete verdicts reach the transcript reco
   const { incident, reverts } = await regress(repo, healthy, regressed);
   assert.equal(incident.offending?.sha, regressed);
   assert.deepEqual(reverts, [regressed]);
+});
+
+test("W1-T15039 criterion 1 class: incomplete verdicts reach the command's recorder arguments", async (t) => {
+  const repo = gitRepo({ scope: t });
+  const commandSource = (limit: string) => [
+    "export function runReview(replayInput, criteria, text) {",
+    '  if (input.failedBeforeDispatch) return recordReplay(classifyReviewOutcome(replayInput));',
+    '  replayInput = { ...replayInput, stage: "semantic",',
+    "    criteria_count: criteria.length, reviewer_outcome: input.outcome,",
+    `    verdict_lines: recordedReviewVerdictLines(text, ${limit}) };`,
+    "  const completion = classifyReviewOutcome(replayInput);",
+    '  if (completion.class !== "posted") log("review.semantic_incomplete", { reason: completion.reason });',
+    "}",
+  ].join("\n");
+  const healthy = commit(repo, "record verdicts for all criteria (#171)", {
+    [classifier]: fixtureImport("requiredSemanticRefusal", "required-semantic-review.js"),
+    [emitter]: [
+      "export function requiredSemanticRefusal(input) {",
+      '  if (input.outcome !== "success") return `required-semantic-${input.outcome}`;',
+      `  if (input.verdicts.length === 0) return "${signature}";`,
+      "}",
+    ].join("\n"),
+    [review]: reviewerLibrary(["core"]),
+    [command]: commandSource("criteria.length"),
+  });
+  commit(repo, "add an unrelated reviewer registry entry (#172)", { [review]: reviewerLibrary(["core", "console"]) });
+  const regressed = commit(repo, "pass a smaller count to the command recorder (#173)", {
+    [command]: commandSource("criteria.length - 1"),
+  });
+  const git = async (args: string[]) => repo.git(...args);
+  assert.equal((await findOffendingMerge(git, healthy, regressed, [signature]))?.sha, regressed);
+  assert.equal(await findOffendingMerge(git, healthy, regressed, ["required-semantic-spawn_error"]), undefined);
 });
 
 test("W1-T15039 criterion 2 class: a zero-criteria bypass only reaches its own outcome", async (t) => {
