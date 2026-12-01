@@ -5,12 +5,11 @@
  * across 560 multi-verdict (PR, head, input) groups in the core ledger union. Operator card, 2026-11-30 14:51Z.
  */
 import assert from "node:assert/strict";
-import { gzipSync } from "node:zlib";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import * as reviewCommand from "#src/cli/commands/review.js";
-import { appendLedger } from "#src/lib/ledger.js";
+import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { classifyReviewOutcome, reviewReplayInputDigest, type ReviewReplayInput } from "#src/lib/review-outcome-class.js";
 import * as review from "#src/lib/review.js";
@@ -196,9 +195,17 @@ test("W1-T15409 criterion 1: the majority also holds a flipped pass to failure, 
 test("W1-T15409 criterion 1: samples retained by ledger rotation still force a tie-break", async (t) => {
   const { drive, ledgerPath } = reviewFixture(t, CRITERION);
   assert.equal((await drive(FAIL)).verdict.state, "failure");
-  const firstLedger = readFileSync(ledgerPath);
-  writeFileSync(join(dirname(ledgerPath), "ledger.2026-11-30T00-00-00-000Z.ndjson.gz"), gzipSync(firstLedger));
-  writeFileSync(ledgerPath, "");
+  const firstPosted = posted(readLedgerLines(ledgerPath))[0]!;
+  // Exercise the production rotation producer: review.posted retains 140 rows, so the oldest vote
+  // moves out of the live file when the 141st row is rotated.
+  for (let index = 0; index < 140; index++) {
+    appendLedger(ledgerPath, { run_id: `rotation-noise-${index}`, task_id: "rotation-noise", step: "review.posted",
+      state: "failure", pr_url: `https://github.com/acme/remudero/pull/${index + 10}`, head_sha: "noise" });
+  }
+  const rotation = rotateLedger(ledgerPath, { ceilingBytes: 1, smoothingWindowMs: 0 });
+  assert.equal(rotation.rotated, true, "the real ledger rotator archives the over-cap review history");
+  assert.equal(readLedgerLines(ledgerPath).some(row => row.run_id === firstPosted!.run_id), false,
+    "the original vote is no longer in the live ledger");
 
   const flipped = await drive(PASS);
   assert.equal(flipped.verdict.verdictWithheld, review.VERDICT_FLIP_TIEBREAK,
@@ -208,9 +215,12 @@ test("W1-T15409 criterion 1: samples retained by ledger rotation still force a t
   const replay = reviewFixture(t, CRITERION);
   assert.equal((await replay.drive(FAIL, { report: "\nsame" })).verdict.state, "failure");
   assert.equal((await replay.drive(PASS, { report: "\nother" })).verdict.verdictWithheld, review.VERDICT_FLIP_TIEBREAK);
-  const tieLedger = readFileSync(replay.ledgerPath);
-  writeFileSync(join(dirname(replay.ledgerPath), "ledger.2026-11-30T00-00-00-000Z.ndjson.gz"), gzipSync(tieLedger));
-  writeFileSync(replay.ledgerPath, "");
+  for (let index = 0; index < 140; index++) {
+    appendLedger(replay.ledgerPath, { run_id: `rotation-noise-${index}`, task_id: "rotation-noise", step: "review.posted",
+      state: "failure", pr_url: `https://github.com/acme/remudero/pull/${index + 10}`, head_sha: "noise" });
+  }
+  const tieRotation = rotateLedger(replay.ledgerPath, { ceilingBytes: 1, smoothingWindowMs: 0 });
+  assert.equal(tieRotation.rotated, true);
   const fresh = await replay.drive(FAIL, { report: "\nsame" });
   assert.equal(fresh.verdict.state, "failure");
   assert.equal(fresh.verdict.decisionDisposition, "computed",
