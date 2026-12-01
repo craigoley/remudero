@@ -353,6 +353,8 @@ export async function askDecisionModel(config: Config, request: {
   fetchImpl?: typeof fetch; clock?: Pick<Clock, "now" | "iso">; requestTimeoutMs?: number; signal?: AbortSignal;
   /** W1-T12417: a judge's shadow passes the head it judged and, where there is one, the pull request. */
   headSha?: string; prUrl?: string;
+  /** Settled replay keeps provider-controlled text out of the decision receipt. */
+  includeProviderDiagnostics?: boolean;
   /** W1-T14842: a review triage's pull request changes, recorded with the head. */
   prChanges?: PullRequestChanges;
 }): Promise<DecisionAnsweredRow> {
@@ -389,10 +391,15 @@ export async function askDecisionModel(config: Config, request: {
     ...(request.signal ? { signal: request.signal } : {}),
   });
   Object.assign(row, { latency_ms: sent.latencyMs, reserved_usd: sent.reservedUsd, settled_usd: sent.settledUsd, held_usd: sent.heldUsd });
-  if (!sent.ok) return finish({ outcome: "failed", reason: sent.reason, detail: sent.detail,
+  const includeProviderDiagnostics = request.includeProviderDiagnostics !== false;
+  if (!sent.ok) return finish({ outcome: "failed", reason: sent.reason,
+    ...(includeProviderDiagnostics ? { detail: sent.detail } : {}),
     ...(sent.status === undefined ? {} : { status: sent.status }) });
-  return finish({ outcome: "answered", served_model: sent.servedModel ?? null, usage: replyUsage(sent.envelope),
-    answers: readDecisionAnswers(candidate.shape, checked.value, sent.envelope) });
+  const answers = readDecisionAnswers(candidate.shape, checked.value, sent.envelope);
+  return finish({ outcome: "answered", served_model: includeProviderDiagnostics ? sent.servedModel ?? null : null,
+    usage: replyUsage(sent.envelope),
+    answers: includeProviderDiagnostics ? answers : answers.map(answer => answer.outcome === "rejected"
+      ? rejected(answer.name, "provider answer did not match the declared question") : answer) });
 }
 
 const PROBE_USAGE = "usage: rmd decisions probe --candidate <name> --input-file <file> --questions-file <file> [--role <role>]";
