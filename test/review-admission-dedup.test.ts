@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -222,8 +222,31 @@ test("W1-T2583/W1-T2771: selection reads once, per-PR guards re-read, and an adm
   assert.deepEqual(posted, [20]);
 });
 
-test("W1-T2583: the action-time review dedup remains the race-safe boundary", () => {
-  const source = readFileSync(new URL("../src/lib/sweep.ts", import.meta.url), "utf8");
-  assert.match(source, /prior\.reviewDelivered\.has\(reviewKey\)/);
-  assert.match(source, /prior\.reviewRefused\.has\(reviewKey\)/);
+// W1-T15330: the delivered and refused dedups are asserted by behaviour, not by reading sweep.ts. Only a success or
+// failure post is a delivered verdict. A pending post is a claim, so its head is still reviewed.
+test("W1-T2583/W1-T15330: the review dedup stands down on a delivered verdict or a refusal, never on a pending claim post", async () => {
+  const path = ledgerPath();
+  const success = reviewPr(10, "2026-08-25T00:00:00Z");
+  const failure = reviewPr(20, "2026-08-26T00:00:00Z");
+  const refused = reviewPr(30, "2026-08-27T00:00:00Z");
+  const claimed = reviewPr(40, "2026-08-28T00:00:00Z");
+  for (const [pr, state] of [[success, "success"], [failure, "failure"], [claimed, "pending"]] as const) {
+    appendLedger(path, {
+      run_id: `REVIEW-${pr.prNumber}`, task_id: pr.taskId ?? "", step: "review.posted", head_sha: pr.headSha, state,
+    });
+  }
+  appendLedger(path, {
+    run_id: "REVIEW-30", task_id: refused.taskId ?? "", step: "review.post_refused", head_sha: refused.headSha,
+    reason: "ordinary refusal",
+  });
+
+  const posted: number[] = [];
+  await runSweepLightPass([success, failure, refused, claimed], deps(path, posted));
+
+  assert.deepEqual(posted, [40], "the pending claim post delivered no verdict, so only its head is reviewed");
+  const reason = (n: number): string => String(readLedgerLines(path)
+    .find((line) => line.step === "sweep.disposed" && line.pr_number === n)?.stand_down_reason);
+  assert.match(reason(10), /verdict was already DELIVERED/);
+  assert.match(reason(20), /verdict was already DELIVERED/);
+  assert.match(reason(30), /review post was already REFUSED/);
 });

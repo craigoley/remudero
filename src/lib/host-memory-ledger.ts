@@ -25,6 +25,7 @@
  * diagnostic. A ledger failure never fails, delays or alters a worker start.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
@@ -81,6 +82,7 @@ export interface MemoryReservationEntry {
   /** The process holding the occupancy. Its verified exit ends the occupancy (a crashed worker). */
   owner: ProcessIdentity;
   workerClass: WorkerClass;
+  flowClaimId?: string;
   entry_kind?: "bundle" | "tsx";
   estimateMib: number;
   estimateSource: EstimateSource;
@@ -542,6 +544,27 @@ function mergeAndPersist(ctx: Context, entry: MemoryReservationEntry, deps: Host
   } : entry);
 }
 
+export type FlowWorkerLaunchCheck = (reservationPublished?: boolean) => string | undefined | Promise<string | undefined>;
+
+interface FlowWorkerClaimContext {
+  id?: string;
+  instance: string;
+  dir: string;
+  workerClass: WorkerClass;
+  beforeLaunch?: FlowWorkerLaunchCheck;
+}
+
+const flowWorkerClaim = new AsyncLocalStorage<FlowWorkerClaimContext>();
+
+export function withFlowWorkerClaim<T>(claim: NonNullable<ReturnType<typeof flowWorkerClaim.getStore>>, operation: () => T): T {
+  return flowWorkerClaim.run(claim, operation);
+}
+
+export function flowWorkerLaunchHold(workerClass: WorkerClass, reservationPublished?: boolean): ReturnType<FlowWorkerLaunchCheck> {
+  const claim = flowWorkerClaim.getStore();
+  return claim?.workerClass === workerClass ? claim.beforeLaunch?.(reservationPublished) : undefined;
+}
+
 const NOOP_HANDLE: MemoryReservationHandle = { id: undefined, published: false, bindRoot: () => undefined, releaseOccupancy: () => undefined };
 
 /**
@@ -576,6 +599,10 @@ export function openMemoryReservation(input: OpenReservationInput, deps: HostMem
       roots: [],
       tree: [],
     };
+    const claim = flowWorkerClaim.getStore();
+    if (claim?.id !== undefined && claim.workerClass === input.workerClass && claim.instance === ctx.instance.name && claim.dir === ctx.dir) {
+      entry.flowClaimId = claim.id;
+    }
     rememberOwn(ctx, entry);
   } catch (error) {
     recordError(deps, "open", error);
@@ -766,7 +793,10 @@ function judgeOwned(ctx: Context, entry: MemoryReservationEntry, listing: Proces
   return { keep: walked };
 }
 
-function generationEnded(ctx: Context, entry: MemoryReservationEntry): boolean {
+export function memoryLedgerGenerationEnded(
+  ctx: { instance: LedgerInstance; generation: ContainerGeneration },
+  entry: Pick<MemoryReservationEntry, "instance" | "instanceHostUnique" | "generation">,
+): boolean {
   if (entry.generation.containerId === ctx.generation.containerId) return entry.generation.initStart !== ctx.generation.initStart;
   // A NEW container id is this instance's own recycle only when both names are host-unique; otherwise
   // a sibling container sharing a basename could be mistaken for a previous generation.
@@ -936,7 +966,7 @@ function sweepWith(ctx: Context, deps: HostMemoryLedgerOptions): SweepResult {
     const { entry, path } = item;
     try {
       if (!sameGeneration(entry.generation, ctx.generation)) {
-        if (mayRelease && generationEnded(ctx, entry)) {
+        if (mayRelease && memoryLedgerGenerationEnded(ctx, entry)) {
           ctx.remove(path);
           forgetOwn(ctx, entry);
           released.push({ id: entry.id, rule: "generation-ended" });
