@@ -409,7 +409,7 @@ async function tornSecondJudgeAddsNoExclusion(): Promise<void> {
   const torn = codexPosted.slice(0, codexPosted.indexOf('"head_sha"') + 14);
   const withTorn = async (line: string): Promise<{ pr: ReviewDispatchPr | undefined; reason: unknown }> => {
     const d = sweepDeps(judged(1, "claude"));
-    // A short write leaves no newline (src/lib/ledger.ts appendLedger): the sweep's own next append joins the torn row.
+    // A short write leaves no newline (src/lib/ledger.ts appendLedger); the next append terminates it (W1-T15438 C2).
     writeFileSync(d.ledgerPath, line, { flag: "a" });
     await runSweep([viewFor()], d, DEFAULT_SWEEP_POLICY);
     return { pr: d.reviewed[0], reason: d.reviewed[0]?.stickyReviewerRow?.reason };
@@ -479,7 +479,7 @@ test("W1-T15447 a verdict torn before its step is unreadable history", async () 
   assert.ok(!/"step":"[^"]*"/.test(torn), "setup sanity: the torn line names no complete step");
   const withTorn = async (line: string): Promise<{ pr: ReviewDispatchPr | undefined; reason: unknown }> => {
     const d = sweepDeps(judged(1, "claude"));
-    // A short write leaves no newline (src/lib/ledger.ts appendLedger): the sweep's own next append joins the torn row.
+    // A short write leaves no newline (src/lib/ledger.ts appendLedger); the next append terminates it (W1-T15438 C2).
     writeFileSync(d.ledgerPath, line, { flag: "a" });
     await runSweep([viewFor()], d, DEFAULT_SWEEP_POLICY);
     return { pr: d.reviewed[0], reason: d.reviewed[0]?.stickyReviewerRow?.reason };
@@ -495,17 +495,16 @@ test("W1-T15447 a verdict torn before its step is unreadable history", async () 
   const polling = JSON.stringify({ ts: new Date(NOW - 60_000).toISOString(), run_id: "review-PR21342-9", task_id: "W1-T15342",
     step: "ci.polling", detail: "xxxxxxxx" });
   assert.deepEqual((await withTorn(polling.slice(0, -6))).pr?.excludeProviders, ["codex"]);
-  // The join is real: the torn prefix and the next row share one line of the ledger.
+  // The tear stands alone: since W1-T15438 C2 the sweep's own next append opens with the missing newline.
   const d = sweepDeps(judged(1, "claude"));
   writeFileSync(d.ledgerPath, torn, { flag: "a" });
   await runSweep([viewFor()], d, DEFAULT_SWEEP_POLICY);
-  const joined = readFileSync(d.ledgerPath, "utf8").split("\n").find((l) => l.startsWith(torn));
-  assert.ok(joined !== undefined && joined.length > torn.length && joined.slice(torn.length).startsWith('{"ts":"'),
-    `setup sanity: the next append joins the torn row: ${joined}`);
+  const alone = readFileSync(d.ledgerPath, "utf8").split("\n").find((l) => l.startsWith(torn));
+  assert.equal(alone, torn, "setup sanity: the torn row is its own line");
 });
 
 test("W1-T15447 a complete row appended onto a torn verdict leaves the history unread", async () => {
-  // C5: a short write tears this PR's Codex verdict before its step and leaves no newline; the next append is a complete
+  // C5: a short write tore this PR's Codex verdict before its step and, before W1-T15438 C2, the next append joined a complete
   // review row of ANOTHER pull request. The joined line has that row's complete step and pr_url, so neither may hide the tear:
   // the torn prefix is this PR's possible second judge, so no exclusion is added and the row says the history is unread.
   const codexPosted = JSON.stringify({ ts: new Date(NOW - 10 * 60_000).toISOString(), host: "h", actor_pid: 1, ...judged(2, "codex")[1] });
@@ -514,8 +513,9 @@ test("W1-T15447 a complete row appended onto a torn verdict leaves the history u
     pr_url: "https://github.com/o/r/pull/29999" };
   const withJoined = async (prefix: string): Promise<{ pr: ReviewDispatchPr | undefined; reason: unknown; line: string | undefined }> => {
     const d = sweepDeps(judged(1, "claude"));
-    writeFileSync(d.ledgerPath, prefix, { flag: "a" });
-    appendLedger(d.ledgerPath, otherVerdict as never);
+    // A join written before W1-T15438 C2 (appendLedger now terminates a torn tail first) stays in the ledger's history.
+    const complete = JSON.stringify({ ts: new Date(NOW - 5 * 60_000).toISOString(), host: "h", actor_pid: 1, ...otherVerdict });
+    writeFileSync(d.ledgerPath, `${prefix}${complete}\n`, { flag: "a" });
     const line = readFileSync(d.ledgerPath, "utf8").split("\n").find((l) => l.startsWith(prefix));
     await runSweep([viewFor()], d, DEFAULT_SWEEP_POLICY);
     return { pr: d.reviewed[0], reason: d.reviewed[0]?.stickyReviewerRow?.reason, line };
