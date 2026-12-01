@@ -3411,7 +3411,10 @@ export async function writeRecordOnlyReview(args: {
   let after: string | undefined;
   let afterError: string | undefined;
   if (postable && args.rereadHeadSha !== undefined) {
-    try { after = await args.rereadHeadSha(); } catch (error) { afterError = String((error as Error)?.message ?? error); }
+    try { after = await args.rereadHeadSha(); } catch (error) {
+      // Carried, not erased: a failed reread withholds the verdict below, naming this reason.
+      afterError = String((error as Error)?.message ?? error);
+    }
   }
   const result = disposition === "in_flight" && postable ? { ...args.result, verdictWithheld: args.result.summary }
     : args.result.headSha !== args.hashedHeadSha && postable

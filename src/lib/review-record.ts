@@ -189,7 +189,10 @@ export function recordRowLanded(ledgerPath: string, rowId: string, tailBytes = 1
     readSync(fd, buf, 0, length, size - length);
     return buf.toString("utf8").split("\n").some((line) => {
       if (!line.includes(rowId)) return false;
-      try { return (JSON.parse(line) as { record_row_id?: unknown }).record_row_id === rowId; } catch { return false; }
+      try { return (JSON.parse(line) as { record_row_id?: unknown }).record_row_id === rowId; } catch {
+        // A line that does not parse (a torn tail, or the cut at the window's start) cannot be the row: this one is not it.
+        return false;
+      }
     });
   } finally {
     closeSync(fd);
