@@ -4,7 +4,8 @@
 // once, so its rows for the read's steps are digested on disk, and a later pass decompresses only a rotation it has
 // not seen.
 import assert from "node:assert/strict";
-import { rmSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fixedClock } from "#src/lib/clock.js";
 import {
@@ -61,13 +62,30 @@ test("W1-T15509 criterion 1: a second knowledge garden read decompresses no arch
   assert.equal(third.counts.gunzips, 1, "only the new rotation is decompressed");
 });
 
+// A measured row as the knowledge garden writes it: the newest by `ts` is the one whose learnings act.
+const measured = (hoursAgo: number, verdict: string) => ({ ts: iso(hoursAgo), step: KNOWLEDGE_MEASURED_STEP, status: "measured",
+  outcomes: { learnings: [{ id: "L-1", contentId: "lc1:0000000000000001", injected: 4, dropped: 4, verdict }] } });
+
 test("W1-T15509 criterion 2: readMeasuredLearningOutcomes' default read writes the digest the next pass reads, with the same outcomes", (t) => {
-  const fixture = writeLedger(rows(1, "live"), { rotations: [{ at: iso(5), gz: true, rows: rows(6, "d") }] });
+  // The newest measurement is in the ARCHIVE, so the answer depends on how the archive is read.
+  const fixture = writeLedger([measured(9, "no-detectable-effect")], { rotations: [{ at: iso(5), gz: true, rows: [measured(6, "hurts"), ...rows(7, "d")] }] });
   t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
   const undigested = readMeasuredLearningOutcomes(fixture.dir, readLedgerUnionRecordsSync, null);
   assert.ok("outcomes" in undigested, JSON.stringify(undigested));
+  assert.deepEqual(undigested.outcomes.map((o) => o.verdict), ["hurts"], "positive control: the archived newest measurement is the answer");
   assert.deepEqual(readMeasuredLearningOutcomes(fixture.dir), undigested, "the production default returns the same outcomes");
   const next = countingFs();
   assert.deepEqual(readMeasuredLearningOutcomes(fixture.dir, readLedgerUnionRecordsSync, digests(fixture.dir, next.fs)), undigested);
   assert.equal(next.counts.gunzips, 0, "the default read wrote the digest the next pass reads");
+
+  // The default READS the digest too: a digest whose rows name another verdict changes the default's answer.
+  const holderDir = join(fixture.dir, "cache", "rotation-digests", encodeURIComponent(KNOWLEDGE_MEASURED_DIGEST_HOLDER).replaceAll(".", "%2E"));
+  const [digestFile] = readdirSync(holderDir).filter((name) => name.endsWith(".json"));
+  assert.ok(digestFile, "the default read left a digest");
+  const digest = JSON.parse(readFileSync(join(holderDir, digestFile), "utf8"));
+  digest.read.rows = [measured(6, "helps")];
+  writeFileSync(join(holderDir, digestFile), JSON.stringify(digest));
+  const fromDigest = readMeasuredLearningOutcomes(fixture.dir);
+  assert.ok("outcomes" in fromDigest, JSON.stringify(fromDigest));
+  assert.deepEqual(fromDigest.outcomes.map((o) => o.verdict), ["helps"], "the default answered from the digest, not the archive");
 });
