@@ -5852,8 +5852,9 @@ export async function runDaemon(
     // The selection read may publish a fresh plan. Under the lock, a no-plan admission still publishes its pending slot.
     observeFlow(readFlowAllocation);
     try {
-      return withSweepFlowAdmissionLock(() => {
+      const publish = (onlyBeforePlan = false) => {
         const current = observeFlow(readFlowAllocation, true);
+        if (onlyBeforePlan && current.allocation.instances.length > 0) return { reason: "admission-lock-held" };
         if (enforceBuildShare(1, buildsInFlight, current).budget === 0) return { reason: "flow allocation" };
         const slot = publishPendingSweepFlowWorker(flowLocation, flowInstance, "build", reservationPublished => {
           const latest = observeFlow(readFlowAllocation, true);
@@ -5862,7 +5863,8 @@ export async function runDaemon(
             ? "flow allocation build share exhausted — build remains queued" : undefined;
         });
         return slot === undefined ? { reason: "flow allocation" } : { slot };
-      }, flowLocation);
+      };
+      return withSweepFlowAdmissionLock(publish, flowLocation, () => publish(true));
     } catch (error) {
       return { reason: reportingFaultDetail(error) };
     }
@@ -9580,7 +9582,7 @@ export async function runDaemon(
         } else {
           for (const other of waiting) await deferJob(other, "lane reserved by another job");
           const flow = claimBuildFlow(inFlight);
-          const hold = flow.reason ?? flow.slot?.run(() => flowWorkerLaunchHold("implement"));
+          const hold = flow.reason ?? (flow.slot === undefined ? undefined : await flow.slot.run(() => flowWorkerLaunchHold("implement")));
           if (hold !== undefined) {
             flow.slot?.release();
             await deferJob(job, "flow allocation");

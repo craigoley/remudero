@@ -292,7 +292,7 @@ test("W1-T15011 criterion 1: the daemon rechecks the live build share when concu
 });
 
 test("console builds wait for a flow slot without consuming the request", async t => {
-  for (const surface of ["core", "managed target", "late occupancy", "busy lock"] as const) {
+  for (const surface of ["core", "managed target", "late occupancy", "busy lock", "unreadable lock"] as const) {
     const managed = surface === "managed target";
     const taskId = "W1-T15011";
     const plan = managed ? loadPlanFromYaml("[]", "managed kick fixture") : fixturePlan([taskId]);
@@ -340,12 +340,13 @@ test("console builds wait for a flow slot without consuming the request", async 
       openPrCount: () => base.openPrCount,
       checkHeavyNewBuild: () => {
         if (injected || flowNow === now) return undefined;
-        if (surface === "late occupancy" || surface === "busy lock") injected = true;
+        if (surface === "late occupancy" || surface === "busy lock" || surface === "unreadable lock") injected = true;
         if (surface === "late occupancy") snapshot = { ...snapshot, inFlight: { build: 8, review: 0, fix: 0 } };
         if (surface === "busy lock") {
           busyLock = new DatabaseSync(join(dir, ".admission-lock.sqlite"));
           busyLock.exec("BEGIN IMMEDIATE");
         }
+        if (surface === "unreadable lock") writeFileSync(join(dir, ".admission-lock.sqlite"), "fixture corrupt database");
         return undefined;
       },
       refreshMerged: () => () => false,
@@ -368,10 +369,13 @@ test("console builds wait for a flow slot without consuming the request", async 
         }
         if (step === "daemon.admission_held" && fields?.task === taskId && injected) {
           assert.equal(pending, true);
-          assert.match(String(fields.reason), surface === "busy lock" ? /admission-lock-held/ : /flow allocation/);
+          const why = surface === "busy lock" ? /admission-lock-held/
+            : surface === "unreadable lock" ? /admission-lock-unavailable/ : /flow allocation/;
+          assert.match(String(fields.reason), why);
           refusedAtStart = true;
           busyLock?.close();
           busyLock = undefined;
+          if (surface === "unreadable lock") unlinkSync(join(dir, ".admission-lock.sqlite"));
           snapshot = { ...snapshot, inFlight: { build: 0, review: 0, fix: 0 } };
         }
       },
@@ -394,14 +398,14 @@ test("console builds wait for a flow slot without consuming the request", async 
       }),
     }, { ...base, max: 1 });
     assert.equal(held, true);
-    if (surface === "late occupancy" || surface === "busy lock") assert.equal(refusedAtStart, true, surface);
+    if (injected) assert.equal(refusedAtStart, true, surface);
     assert.deepEqual(started, [taskId]);
     assert.equal(pending, false, "only the accepted start consumes the request");
   }
 });
 
 test("builds waiting for a child honor the first published flow plan", async t => {
-  for (const surface of ["hosted", "hosted with room", "hosted without a plan"] as const) {
+  for (const surface of ["hosted", "hosted with room", "hosted without a plan", "hosted under a busy lock"] as const) {
     const { dir } = ownedFixtureDir(t, "build-flow-launch");
     const location = { dir, scope: "local" as const };
     const policyPath = join(dir, "policy.yaml");
@@ -418,6 +422,12 @@ test("builds waiting for a child honor the first published flow plan", async t =
     let snaps: ObservedFlowSnapshot[] = [];
     const hostWorkerBudget = DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget;
     const withheld = surface === "hosted";
+    let holder: DatabaseSync | undefined;
+    if (surface === "hosted under a busy lock") {
+      holder = new DatabaseSync(join(dir, ".admission-lock.sqlite"));
+      holder.exec("BEGIN IMMEDIATE");
+      t.after(() => holder?.close());
+    }
     const occupiedByInstance = new Map(withheld ? [["peer", { build: 0, fix: 0, review: hostWorkerBudget }]] : []);
     const reading = () => ({ snapshots: snaps, occupiedByInstance, unreadable_snapshots: 0 });
     const publish = () => {
@@ -456,7 +466,9 @@ test("builds waiting for a child honor the first published flow plan", async t =
           workerAdmissionHold: () => undefined,
           reserve: async () => {
             await setImmediate();
-            if (surface !== "hosted without a plan") publish();
+            holder?.close();
+            holder = undefined;
+            if (surface === "hosted" || surface === "hosted with room") publish();
             const memory = openMemoryReservation({ workerClass: "implement" }, {
               location: () => location, instance: () => ({ name: "core", hostUnique: true }),
             });

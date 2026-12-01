@@ -544,16 +544,23 @@ function mergeAndPersist(ctx: Context, entry: MemoryReservationEntry, deps: Host
   } : entry);
 }
 
-const flowWorkerClaim = new AsyncLocalStorage<{
-  id: string; instance: string; dir: string; workerClass: WorkerClass;
-  beforeLaunch?: (reservationPublished?: boolean) => string | undefined;
-}>();
+export type FlowWorkerLaunchCheck = (reservationPublished?: boolean) => string | undefined | Promise<string | undefined>;
+
+interface FlowWorkerClaimContext {
+  id: string;
+  instance: string;
+  dir: string;
+  workerClass: WorkerClass;
+  beforeLaunch?: FlowWorkerLaunchCheck;
+}
+
+const flowWorkerClaim = new AsyncLocalStorage<FlowWorkerClaimContext>();
 
 export function withFlowWorkerClaim<T>(claim: NonNullable<ReturnType<typeof flowWorkerClaim.getStore>>, operation: () => T): T {
   return flowWorkerClaim.run(claim, operation);
 }
 
-export function flowWorkerLaunchHold(workerClass: WorkerClass, reservationPublished?: boolean): string | undefined {
+export function flowWorkerLaunchHold(workerClass: WorkerClass, reservationPublished?: boolean): ReturnType<FlowWorkerLaunchCheck> {
   const claim = flowWorkerClaim.getStore();
   return claim?.workerClass === workerClass ? claim.beforeLaunch?.(reservationPublished) : undefined;
 }

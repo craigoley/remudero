@@ -30216,15 +30216,18 @@ async function runInChildWithIntent(
   seams: { readMode?: () => RunChildMode; evidence?: () => RunChildModeEvidence; spawn?: typeof spawnRunChild; ports?: SpawnRunChildPorts },
 ): Promise<RunChildHandle | undefined> {
   const mode = runChildModeIsOn(seams.readMode, seams.evidence);
-  const inProcess = (reason: string): undefined => {
+  const inProcess = (reason: string): Promise<undefined> | undefined => {
+    const finish = (flowHold: string | undefined): undefined => {
+      if (flowHold !== undefined) throw new TaskAdmissionError(flowHold);
+      if (input.mayRunInProcess?.(reason) === false) {
+        throw new TaskAdmissionError(`restart decided: task ${input.taskId} was admitted to run as a child, and cannot run in-process (${reason})`);
+      }
+      return undefined;
+    };
     const flowHold = flowWorkerLaunchHold("implement");
-    if (flowHold !== undefined) throw new TaskAdmissionError(flowHold);
-    if (input.mayRunInProcess?.(reason) === false) {
-      throw new TaskAdmissionError(`restart decided: task ${input.taskId} was admitted to run as a child, and cannot run in-process (${reason})`);
-    }
-    return undefined;
+    return typeof flowHold === "object" ? flowHold.then(finish) : finish(flowHold);
   };
-  const fallback = (reason: string): undefined => {
+  const fallback = (reason: string): Promise<undefined> | undefined => {
     input.log(RUN_CHILD_FALLBACK_STEP, { task_id: input.taskId, reason });
     return inProcess(reason);
   };

@@ -19,7 +19,7 @@ import { GARDEN_CHILD_NICENESS } from "./garden-registry.js";
 import { childHeapPolicyArgs } from "./daemon-memory-policy.js";
 import { type EnginePinOptions, type EngineRef, type EngineRefreshLag, listEngines, newestCurrentEngine, type NewestEngineOptions, pinEngineForRun, refreshEngineFromCodeTree } from "./engine-tree.js";
 import { childEntryStoreRoot } from "./child-entry-store.js";
-import { defaultInstance, flowWorkerLaunchHold, type HostMemoryLedgerOptions } from "./host-memory-ledger.js";
+import { defaultInstance, flowWorkerLaunchHold, type FlowWorkerLaunchCheck, type HostMemoryLedgerOptions } from "./host-memory-ledger.js";
 import {
   createTreePeakSampler, daemonOwnedProcess, openLearnedReservation, type LearnedReservation, type PeakStoreOptions, type TreePeakSampler,
 } from "./host-memory-learning.js";
@@ -681,7 +681,7 @@ export interface SpawnRunChildInput {
   /** Rechecks a fix's exact-head review claim after memory admission and before any run spec or child exists. */
   reviewInFlight?: () => string | undefined;
   /** Synchronous final flow check after memory admission and engine pinning. */
-  beforeLaunch?: (reservationPublished: boolean) => string | undefined;
+  beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
 }
 
 /** A run waiting for its child's memory admission. `abort` abandons the wait; it resolves once the wait has ended. */
@@ -1064,11 +1064,13 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
     const shareDivisor = await runChildInstallationShareDivisor();
     // W1-T14916: the pin and share waits can outlast the caller's drain release too, so the mark is read again at the
     // spawn itself. The abandoned path removes the prepared run directory (its spec and stderr name a run that never ran).
-    const retiredAtSpawn = workerSpawnRetiredBy();
+    let retiredAtSpawn = workerSpawnRetiredBy();
     const reservationPublished = reservation.published === true;
-    const spawnHold = retiredAtSpawn !== undefined ? `retired: ${retiredAtSpawn}`
-      : input.work === undefined ? flowWorkerLaunchHold("implement", reservationPublished)
-        : input.beforeLaunch?.(reservationPublished);
+    const flowCheck = retiredAtSpawn !== undefined ? undefined : input.work === undefined
+      ? flowWorkerLaunchHold("implement", reservationPublished) : input.beforeLaunch?.(reservationPublished);
+    const flowHold = typeof flowCheck === "object" ? await flowCheck : flowCheck;
+    if (typeof flowCheck === "object") retiredAtSpawn = workerSpawnRetiredBy();
+    const spawnHold = retiredAtSpawn === undefined ? flowHold : `retired: ${retiredAtSpawn}`;
     if (spawnHold !== undefined) {
       inFlightRunDirs.delete(dir);
       rmSync(dir, { recursive: true, force: true });

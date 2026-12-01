@@ -4,6 +4,7 @@ import fs, { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, write
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { DatabaseSync } from "node:sqlite";
 
 import { createFlowAllocationReader } from "#src/lib/flow-allocation.js";
 import { openMemoryReservation } from "#src/lib/host-memory-ledger.js";
@@ -348,7 +349,7 @@ test("a settled entry removed during occupancy scanning cannot hide live reviews
   assert.equal((await sweep(at, "core", "full", [pr(104)])).started, 0, "an unreadable registry cannot open another slot");
 });
 
-test("first flow publication trims queued claims before live and committed reviews", t => {
+test("first flow publication trims queued claims before live and committed reviews", async t => {
   const { dir, publish } = fixture(t);
   const location = { dir, scope: "local" as const };
   const budget = policy.reviewCapacity.hostWorkerBudget;
@@ -367,8 +368,8 @@ test("first flow publication trims queued claims before live and committed revie
   assert.ok(committed && waiting);
   t.after(committed.release);
   t.after(waiting.release);
-  assert.equal(committed.start(() => undefined), undefined);
-  assert.equal(committed.start(() => assert.fail("an existing commitment needs no second decision")), undefined);
+  assert.equal(await committed.start(() => undefined), undefined);
+  assert.equal(await committed.start(() => assert.fail("an existing commitment needs no second decision")), undefined);
 
   publish(NOW);
   assert.equal(pin(NOW), undefined);
@@ -379,7 +380,9 @@ test("first flow publication trims queued claims before live and committed revie
   const reviews = (alloc: NonNullable<ReturnType<typeof pin>>) => alloc.instances.map(row => [row.instance, row.shares.review]);
   assert.deepEqual(reviews(allocation), [["core", 3], ["peer", 5], ["late", 0]]);
   assert.equal(sweepModule.readPendingSweepFlowClaims(location).find(claim => claim.instance === "peer")?.committed, true);
-  assert.equal(waiting.start(() => "no review room"), "no review room");
+  assert.equal(await waiting.start(() => "no review room"), "no review room");
+  const failedRead = await waiting.start(() => { throw new Error("fixture occupancy unreadable"); });
+  assert.match(String(failedRead), /fixture occupancy unreadable/);
   assert.equal(sweepModule.readPendingSweepFlowClaims(location).find(claim => claim.instance === "late")?.committed, undefined);
 
   const extra = openMemoryReservation({ workerClass: "review" }, {
@@ -399,11 +402,14 @@ test("first flow publication trims queued claims before live and committed revie
   assert.deepEqual(reviews(recovered), [["core", 3], ["peer", 5], ["late", 0]]);
 
   waiting.release();
-  assert.match(String(waiting.start(() => undefined)), /slot disappeared/);
+  assert.match(String(await waiting.start(() => undefined)), /slot disappeared/);
   const blocked = sweepModule.publishPendingSweepFlowWorker(location, "late", "review");
   assert.ok(blocked);
   t.after(blocked.release);
-  assert.match(String(sweepModule.withSweepFlowAdmissionLock(() => blocked.start(() => undefined), location)), /admission-lock-held/);
+  const retry = sweepModule.withSweepFlowAdmissionLock(() => blocked.start(() => undefined), location);
+  assert.equal(sweepModule.readPendingSweepFlowClaims(location).find(claim => claim.instance === "late")?.committed, undefined);
+  assert.equal(await retry, undefined, "a launch retries a busy host lock without losing its queued claim");
+  assert.equal(sweepModule.readPendingSweepFlowClaims(location).find(claim => claim.instance === "late")?.committed, true);
 });
 
 test("a pending flow slot and its registered worker count once through handoff", t => {
@@ -805,11 +811,16 @@ const hostedLaunchCases = {
   "expired full plan": /semantic post-review admission bound 0/,
   "expired light plan": /semantic post-review admission bound 0/,
   "expired plan with ordinary room": undefined,
+  "busy lock before a full review plan": undefined,
+  "busy lock before a light review plan": undefined,
+  "busy lock before a full fix plan": undefined,
+  "busy lock before a light fix plan": undefined,
 } as const;
 
 for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
-  const lane = scenario === "zero-slot fix plan" ? "fix" : "review";
-  const noSlot = scenario === "zero-slot plan" || lane === "fix";
+  const lane = scenario.includes("fix") ? "fix" : "review";
+  const noSlot = scenario.startsWith("zero-slot");
+  const busy = scenario.startsWith("busy");
   const expiresWhileWaiting = scenario.startsWith("expired");
   const ordinaryUsers = expiresWhileWaiting && standDown !== undefined ? 2 : 0;
   test(`a hosted ${lane} waiting for memory rechecks flow at launch with ${scenario}`, { timeout: 15_000 }, async t => {
@@ -903,7 +914,12 @@ for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
     const candidate: OpenPrView = lane === "review" ? pr(ordinaryUsers + 1) : { ...pr(1), taskId: "W1-T1", reviewState: "failure",
       unmetCriteria: [{ claim: "A criterion", proof: "unit test: x", met: false, reason: "failed", proof_exec: "not_executable" }] };
     const board = [...Array.from({ length: ordinaryUsers }, (_, index) => pr(index + 1)), candidate];
-    const surface = scenario === "expired light plan" ? "light" : "full";
+    const surface = scenario.includes("light") ? "light" : "full";
+    let holder: DatabaseSync | undefined;
+    if (busy) {
+      holder = new DatabaseSync(join(dir, ".admission-lock.sqlite"));
+      holder.exec("BEGIN IMMEDIATE");
+    }
     const pending = sweep(at, "core", surface, board, { postReview, hostedFix: lane === "fix",
       dispatchFix: () => { fallback++; }, readClock: () => {
       if (failClock) {
@@ -920,7 +936,7 @@ for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
         "the waiting worker is visible before any reservation exists");
       assert.equal(oldReviews, ordinaryUsers);
       if (expiresWhileWaiting) clock = at + 2 * MINUTE + 1;
-      else if (scenario !== "no fresh plan") {
+      else if (!busy && scenario !== "no fresh plan") {
         if (noSlot) {
           writeFileSync(join(dir, ".ledger-id"), "flow-fixture\n");
           for (let i = 0; i < hostWorkerBudget; i++) {
@@ -934,9 +950,12 @@ for (const [scenario, standDown] of Object.entries(hostedLaunchCases)) {
         else assert.ok(share !== undefined && share > 0);
         if (scenario === "unreadable occupancy") writeFileSync(join(dir, "broken.json"), "!");
       }
+      holder?.close();
+      holder = undefined;
       giveMemory();
       await lateDecision;
     } finally {
+      holder?.close();
       giveMemory();
       finishOldReviews();
       await pending;
