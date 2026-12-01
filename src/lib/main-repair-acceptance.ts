@@ -10,7 +10,7 @@
  * {@link diffAnchor} never anchors on a line the reviewer's own comment classifier reads as a comment.
  */
 import { breMetacharsIn } from "./bre-metachars.js";
-import { fileLineCount, fileStateProofText, type FileStateCheck } from "./file-state-proof.js";
+import { byteGrepPattern, byteStringLineCount, byteStringLineDigest, fileLineCount, fileStateProofText, type FileStateCheck } from "./file-state-proof.js";
 import type { AcceptanceCriterion } from "./plan.js";
 import { renderAcceptanceBlock } from "./plan-pr-emitter.js";
 import { inertAcceptanceProofs } from "./proof-grammar.js";
@@ -64,15 +64,18 @@ export function diffAnchor(diffText: string | undefined, readFile?: DiffAnchorFi
 export function* diffAnchorCandidates(
   diffText: string | undefined,
   readFile?: DiffAnchorFileReader,
-): Generator<AnchoredDiffLine & { literal: string }, DiffAnchorUnavailableReason> {
+  diffBytes?: string,
+): Generator<AnchoredDiffLine & { literal: string; byteLine?: string }, DiffAnchorUnavailableReason> {
   if (diffText === undefined || diffText.trim() === "") return "no-diff";
-  const added: Array<{ path: string; literal: string; lineNumber: number | undefined }> = [];
+  const added: Array<{ path: string; literal: string; lineNumber: number | undefined; byteLine?: string }> = [];
+  const byteLines = diffBytes?.split("\n");
   const removed = new Set<string>();
   let file: string | undefined;
   let sawHeader = false;
   let newLine: number | undefined;
   const hunkHeader = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
-  for (const raw of diffText.split("\n").map((l) => l.replace(/\r$/, ""))) {
+  for (const [index, row] of diffText.split("\n").entries()) {
+    const raw = row.replace(/\r$/, "");
     if (raw.startsWith("diff --git ")) {
       file = undefined;
       newLine = undefined;
@@ -90,9 +93,15 @@ export function* diffAnchorCandidates(
       newLine = Number(hunk[1]);
       continue;
     }
-    if (raw.startsWith("-")) removed.add(raw.slice(1).trim());
-    else if (raw.startsWith("+")) {
-      if (file) added.push({ path: file, literal: raw.slice(1), lineNumber: newLine });
+    if (raw.startsWith("-") || raw.startsWith("+")) {
+      const literal = raw.slice(1);
+      const bytes = byteLines?.[index]?.slice(1).replace(/\r$/, "");
+      const byteLine = bytes !== undefined && bytes !== Buffer.from(literal, "utf8").toString("latin1") ? bytes : undefined;
+      if (raw.startsWith("-")) {
+        removed.add(byteLine === undefined ? literal.trim() : `\0${byteLine}`);
+        continue;
+      }
+      if (file) added.push({ path: file, literal, lineNumber: newLine, byteLine });
       if (newLine !== undefined) newLine += 1;
     } else if (raw.startsWith(" ") && newLine !== undefined) newLine += 1;
   }
@@ -102,19 +111,20 @@ export function* diffAnchorCandidates(
     if (!texts.has(path)) texts.set(path, readFile?.(path));
     return texts.get(path);
   };
-  for (const { path, literal, lineNumber } of added) {
+  for (const { path, literal, lineNumber, byteLine } of added) {
     const line = literal.trim();
-    if (line.length < DIFF_ANCHOR_MIN_LENGTH || removed.has(line) || /\sin\s/i.test(line)) continue;
+    if (line.length < DIFF_ANCHOR_MIN_LENGTH || removed.has(byteLine === undefined ? line : `\0${byteLine}`)) continue;
+    if (byteLine === undefined && /\sin\s/i.test(line)) continue;
     if (!/\.[^/]+$/.test(path) || /\s/.test(path) || path.includes("..")) continue;
     if (addedLineIsComment(path, line, lineNumber, textAt(path))) continue;
-    const pattern = escapeGrepLiteral(line);
+    const pattern = byteLine === undefined ? escapeGrepLiteral(line) : byteGrepPattern(byteLine);
     const proof = `grep: ${pattern} in ${path}`;
     if (parseWhitelistedProof(proof) === null || breMetacharsIn(pattern).blocking.length > 0) continue;
     if (wrappedGrepPattern(proof) !== undefined) continue;
     // The proof must survive the block it is written into, verbatim.
     const roundTrip = parseAcceptanceBlock(renderAcceptanceBlock([{ claim: "anchor", proof }]));
     if (roundTrip.length !== 1 || roundTrip[0].proof !== proof) continue;
-    yield { kind: "anchored", path, line, proof, literal };
+    yield { kind: "anchored", path, line, proof, literal, byteLine };
   }
   return "no-safe-candidate";
 }
@@ -194,7 +204,9 @@ export function revertDiffTestCriteria(diffText: string | undefined): Acceptance
 export interface MainRepairRevertEvidence {
   testFiles?: readonly string[];
   revertDiff?: string;
+  revertDiffBytes?: string;
   readFile?: DiffAnchorFileReader;
+  readFileBytes?: DiffAnchorFileReader;
   treeChecks?: readonly FileStateCheck[];
 }
 
@@ -211,6 +223,14 @@ function lineCountCriterion(path: string, line: string, text: string | undefined
   if (text === undefined || /[\0\uFFFD]/.test(text)) return;
   const expected = fileLineCount(text, line);
   const proof = fileStateProofText({ kind: "line-count", path, line, expected });
+  if (proof) return { claim: `the revert leaves ${expected} exact match(es) for the changed line in ${displayRevertPath(path)}`, proof };
+}
+
+function byteLineCountCriterion(path: string, line: string, text: string | undefined): AcceptanceCriterion | undefined {
+  if (text === undefined) return;
+  const digest = byteStringLineDigest(line);
+  const expected = byteStringLineCount(text, digest);
+  const proof = fileStateProofText({ kind: "line-hash-count", path, digest, expected });
   if (proof) return { claim: `the revert leaves ${expected} exact match(es) for the changed line in ${displayRevertPath(path)}`, proof };
 }
 
@@ -258,10 +278,12 @@ function* revertProofGroups(
   const restoredEntries = new Map(
     (evidence.treeChecks ?? []).filter((check) => check.kind === "entry" && check.rawPath === undefined).map((check) => [check.path, check]),
   );
-  for (const anchor of diffAnchorCandidates(evidence.revertDiff, readFile)) {
+  for (const anchor of diffAnchorCandidates(evidence.revertDiff, readFile, evidence.revertDiffBytes)) {
     const claim = `reverting ${sha} restores its parent's ${anchor.path}`;
     yield { kind: "diff-anchor", criteria: [{ claim, proof: anchor.proof }] };
-    const criterion = lineCountCriterion(anchor.path, anchor.literal, readFile(anchor.path));
+    const criterion = anchor.byteLine === undefined
+      ? lineCountCriterion(anchor.path, anchor.literal, readFile(anchor.path))
+      : byteLineCountCriterion(anchor.path, anchor.byteLine, evidence.readFileBytes?.(anchor.path));
     // A restored duplicate can leave the grep true on both trees. Keep executing it and require the restored count too.
     if (criterion) yield { kind: "diff-anchor", criteria: [{ claim, proof: `${criterion.proof} and ${anchor.proof}` }] };
     // The entry pins the entire restored blob when it is too large to count or the count cannot be graded.

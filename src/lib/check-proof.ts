@@ -29,7 +29,7 @@ export const MISSING_EXPORT_OBSERVATION_FLAG = "--observe-missing-exports";
 function executeCliProof(proof: WhitelistedProof, cwd: string, spawn: ProofSpawner): ReturnType<typeof execWhitelistedProof> {
   const timeout = checkProofTimeoutMs();
   if (proof.fileState === undefined) return execWhitelistedProof(proof, cwd, timeout, spawn);
-  if (proof.requiredGrep && execWhitelistedProof(proof.requiredGrep, cwd, timeout, spawn) !== "pass") return "fail";
+  if (proof.requiredGrep && executeCliProof(proof.requiredGrep, cwd, spawn) !== "pass") return "fail";
   return executeFileStateCheckCli(proof.fileState, cwd);
 }
 

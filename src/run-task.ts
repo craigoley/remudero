@@ -6192,9 +6192,9 @@ export function bodyRepairFallback(
 
 /** The checkout's own diff since its merge base with origin/main, `undefined` when git cannot read it. Three dots,
  *  so a main that moved since the branch point never shows main's own changes as this branch's additions. */
-export function diffSinceMergeBase(cwd: string, head = "HEAD"): string | undefined {
+export function diffSinceMergeBase(cwd: string, head = "HEAD", encoding: "utf8" | "latin1" = "utf8"): string | undefined {
   try {
-    return hostWorktreeGitAtTopLevel(cwd, ["diff", "--no-color", "--no-ext-diff", "-U0", `origin/main...${head}`], { maxBuffer: 1 << 26 });
+    return hostWorktreeGitAtTopLevel(cwd, ["diff", "--no-color", "--no-ext-diff", "-U0", `origin/main...${head}`], { maxBuffer: 1 << 26, encoding });
   } catch (e) {
     void e; // an unreadable diff is the `no-diff` reason the caller ledgers
     return undefined;
@@ -42773,13 +42773,16 @@ export async function openMainRepairRevertPr(
     const grade = repairProofGrader
       ? repairProofGrader(worktreePath)
       : repairProofGraderFor(worktreePath, isSelf ? worktreePath : repoRoot);
-    const revertDiff = diffSinceMergeBase(worktreePath);
+    const revertDiffBytes = diffSinceMergeBase(worktreePath, "HEAD", "latin1");
+    const decode = (bytes: string | undefined) => bytes === undefined ? undefined : Buffer.from(bytes, "latin1").toString("utf8");
+    const revertDiff = decode(revertDiffBytes);
     const treeChecks = await readRevertTreeChecks(worktreePath);
     const changedPaths = new Set(treeChecks.filter((check) => check.kind === "entry" && check.rawPath === undefined).map((check) => check.path));
     for (const match of (revertDiff ?? "").matchAll(/^\+\+\+ b\/(\S+)\r?$/gm)) changedPaths.add(match[1]);
     const trackedTexts = new Map<string, string | undefined>();
-    for (const path of changedPaths) trackedTexts.set(path, await readRevertProofText(worktreePath, path));
-    const evidence = { testFiles, revertDiff, readFile: (path: string) => trackedTexts.get(path), treeChecks };
+    for (const path of changedPaths) trackedTexts.set(path, await readRevertProofText(worktreePath, path, "latin1"));
+    const readFileBytes = (path: string) => trackedTexts.get(path);
+    const evidence = { testFiles, revertDiff, revertDiffBytes, readFile: (path: string) => decode(readFileBytes(path)), readFileBytes, treeChecks };
     const { criteria, stale } = await mainRepairRevertCriteria(request, evidence, grade);
     const staleProofEvidence = stale.length > 0 ? { stale_proofs: stale } : {};
     if (criteria.length === 0 && grade !== undefined) {

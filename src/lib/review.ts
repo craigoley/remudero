@@ -26,7 +26,7 @@ import { defaultIsPidAlive } from "./drain-lock.js";
 import { sameHost } from "./host-identity.js";
 import { isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { observeProofFileInside, type ProofFileObservation } from "./proof-file-read.js";
-import { decodeFileStatePath, executeFileStateCheckAsync, FILE_STATE_DIALECT, parseFileStateCheck, type FileStateCheck } from "./file-state-proof.js";
+import { decodeFileStatePath, executeFileStateCheckAsync, FILE_STATE_DIALECT, parseByteGrep, parseFileStateCheck, type FileStateCheck } from "./file-state-proof.js";
 import { appendLedger } from "./ledger.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { combinedStatusRestArgs, prStateFromRest, singlePrRestArgs, type GhApiFetcher, type RestPullRow } from "./open-prs-rest.js";
@@ -1554,7 +1554,8 @@ function parseDialectGrep(body: string): WhitelistedProof | null {
   // INDEPENDENT OF THE HOST'S GREP and can only widen. TRAP: without `-a` a NUL byte makes BSD grep exit 0 with
   // "Binary file … matches" where ugrep exits 1, which `grep: export function callSiteViolations in
   // src/lib/task-linter.ts` (#1071) hit — that file being one of the two source files carrying a NUL byte.
-  return { kind: "grep", command: "grep", args: ["-arn", "--", pattern, path], label: `${pattern} in ${path}` };
+  const raw = parseByteGrep(pattern, { path });
+  return { kind: "grep", command: "grep", args: ["-arn", "--", pattern, path], label: `${pattern} in ${path}`, ...(raw ? { fileState: raw } : {}) };
 }
 
 /** The TARGET PATH of a HOUSE-dialect `grep:` proof, or `undefined` for any other shape (W1-T2737). {@link

@@ -16,7 +16,7 @@ import { type BaseProofGrade, mainRepairAcceptanceFor, mainRepairRevertCriteria,
 import { CHECK_PROOF_EXIT } from "#src/lib/check-proof.js";
 import { checkProofBaseGrader, gradeFromCheckProofExit, runCheckProofChild } from "#src/lib/repair-proof-grader.js";
 import { execWhitelistedProof, execWhitelistedProofAsync, judgeCriterion, memoizeAsyncProofExecutor, parseAcceptanceBlock, parseWhitelistedProof, resolveProofTestPath } from "#src/lib/review.js";
-import { fileLineCount, fileStateProofText, readRevertProofText, readRevertTreeChecks } from "#src/lib/file-state-proof.js";
+import { executeFileStateCheckCli, fileLineCount, fileStateProofText, readRevertProofText, readRevertTreeChecks } from "#src/lib/file-state-proof.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { makeRuntimeFixture } from "#test/helpers/native-runtime-fixture.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -113,6 +113,30 @@ test("tracked-file proofs compare exact committed lines and literal paths", asyn
   assert.ok(parsedLong?.fileState);
   assert.equal(fileStateProofText(parsedLong.fileState), longCheck);
   assert.deepEqual(await readRevertTreeChecks(repo.dir), [], "a checkout with no origin/main has no tree comparison");
+});
+
+test("byte grep distinguishes the original Git bytes from decoded replacement characters", async (t) => {
+  const repo = gitRepo({ scope: t });
+  const path = "text.txt";
+  const miss = "const marker = 'caf�';\n";
+  const literal = Buffer.from("const marker = 'café';", "latin1");
+  const grep = fileStateProofText({ kind: "byte-grep", path, literal: literal.toString("latin1") })!;
+  const parsed = parseWhitelistedProof(grep)!;
+  assert.equal(parsed.fileState?.kind, "byte-grep");
+  assert.equal(executeFileStateCheckCli(parsed.fileState!, repo.dir), "fail");
+  assert.equal(await execWhitelistedProofAsync(parsed, repo.dir), "fail");
+  writeFileSync(join(repo.dir, path), miss);
+  repo.git("add", path);
+  repo.git("commit", "-qm", "unrelated valid UTF-8 sequence");
+  assert.equal(await execWhitelistedProofAsync(parsed, repo.dir), "fail");
+  writeFileSync(join(repo.dir, path), Buffer.concat([Buffer.from(miss), literal, Buffer.from("\r\n")]));
+  repo.git("commit", "-qam", "restore the literal bytes");
+  assert.equal(await execWhitelistedProofAsync(parsed, repo.dir), "pass");
+  assert.equal(fileStateProofText({ kind: "byte-grep", path, literal: "two\nlines" }), undefined);
+  const object = repo.git("rev-parse", `HEAD:${path}`);
+  const objectPath = repo.git("rev-parse", "--git-path", `objects/${object.slice(0, 2)}/${object.slice(2)}`);
+  unlinkSync(join(repo.dir, objectPath));
+  await assert.rejects(execWhitelistedProofAsync(parsed, repo.dir), /unable to read|could not read|bad object/i);
 });
 
 test("W1-T13351 criterion 1: #19011's stale unit test proofs are replaced by a grep of the line the repair adds", async () => {

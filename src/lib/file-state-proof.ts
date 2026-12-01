@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { makeTempDir } from "./tmp.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 
 interface FileStatePath {
@@ -10,12 +13,14 @@ interface FileStatePath {
 export type FileStateCheck = FileStatePath & (
   | { kind: "absent" }
   | { kind: "entry"; mode: string; oid: string }
+  | { kind: "byte-grep"; literal: string }
   | { kind: "line-count"; expected: number; line: string }
   | { kind: "line-hash-count"; expected: number; digest: string }
 );
 
 export const FILE_STATE_DIALECT = /^file state:\s*(.*)$/i;
 const LINE_COUNT = /^line-count (0|[1-9]\d*) (b[A-Za-z0-9_-]{0,5462}|h[a-f0-9]{64})$/;
+const BYTE_GREP = /^bytes-base64url:([A-Za-z0-9_-]{2,5462})$/;
 const ENTRY = /^entry (100644|100755|120000|160000) ([a-f0-9]{40}|[a-f0-9]{64})$/;
 const PLAIN_PATH = /^[\w.@+/-]+$/;
 const ENCODED_PATH = /^encoded:([A-Za-z0-9_-]+)$/;
@@ -59,16 +64,35 @@ export function parseFileStateCheck(pattern: string, target: FileStatePath): Fil
   return { kind: "line-count", ...filePath, expected, line };
 }
 
+/** The encoded grep argument is one literal byte pattern, never a user-supplied regex or argv. */
+export function parseByteGrep(pattern: string, target: FileStatePath): FileStateCheck | undefined {
+  const match = BYTE_GREP.exec(pattern);
+  if (!match || target.rawPath !== undefined || !parseFileStateCheck("absent", target)) return;
+  const bytes = Buffer.from(match[1], "base64url");
+  const literal = bytes.toString("latin1");
+  if (/[\0\n]/.test(literal) || bytes.toString("base64url") !== match[1]) return;
+  return { kind: "byte-grep", ...target, literal };
+}
+
+export function byteGrepPattern(literal: string): string {
+  return `bytes-base64url:${Buffer.from(literal.slice(0, 4096), "latin1").toString("base64url")}`;
+}
+
 export function fileStateProofText(check: FileStateCheck): string | undefined {
   let pattern: string;
   switch (check.kind) {
+    case "byte-grep": {
+      const pattern = byteGrepPattern(check.literal);
+      if (parseByteGrep(pattern, check)) return `grep: ${pattern} in ${check.path}`;
+      return undefined;
+    }
     case "absent": pattern = "absent"; break;
     case "entry": pattern = `entry ${check.mode} ${check.oid}`; break;
     case "line-hash-count": pattern = `line-count ${check.expected} h${check.digest}`; break;
     case "line-count": {
       if (/[\r\n\0\uFFFD]/.test(check.line)) return;
       const bytes = Buffer.from(check.line, "utf8");
-      pattern = `line-count ${check.expected} ${bytes.length > 4096 ? `h${lineDigest(check.line)}` : `b${bytes.toString("base64url")}`}`;
+      pattern = `line-count ${check.expected} ${bytes.length > 4096 ? `h${byteStringLineDigest(bytes.toString("latin1"))}` : `b${bytes.toString("base64url")}`}`;
       break;
     }
   }
@@ -102,29 +126,34 @@ function matchingTreeEntry(tree: string, target: FileStatePath): { mode: string;
   return undefined;
 }
 
-function lineDigest(line: string): string {
-  return createHash("sha256").update(line, "utf8").digest("hex");
+export function byteStringLineDigest(line: string): string {
+  return createHash("sha256").update(line, "latin1").digest("hex");
 }
 
-export function fileLineCount(text: string, line: string, digest?: string): number {
-  if (/[\0\uFFFD]/.test(text)) throw new Error("Line-count proof requires UTF-8 text");
+function countPhysicalLines(text: string, matches: (line: string) => boolean): number {
   if (text === "") return 0;
   const lines = text.split("\n");
   if (text.endsWith("\n")) lines.pop();
-  return lines.filter((value) => {
-    const physicalLine = value.replace(/\r$/, "");
-    return digest === undefined ? physicalLine === line : lineDigest(physicalLine) === digest;
-  }).length;
+  return lines.filter((line) => matches(line.replace(/\r$/, ""))).length;
 }
 
-export async function readRevertProofText(cwd: string, path: string): Promise<string | undefined> {
+export function fileLineCount(text: string, line: string): number {
+  if (/[\0\uFFFD]/.test(text)) throw new Error("Line-count proof requires UTF-8 text");
+  return countPhysicalLines(text, (value) => value === line);
+}
+
+export function byteStringLineCount(text: string, digest: string): number {
+  return countPhysicalLines(text, (line) => byteStringLineDigest(line) === digest);
+}
+
+export async function readRevertProofText(cwd: string, path: string, encoding: "utf8" | "latin1" = "utf8"): Promise<string | undefined> {
   const target = { path };
   if (!parseFileStateCheck("absent", target)) return;
   try {
     const tree = await hostWorktreeGitAsync(cwd, fileStateTreeArgs(target), TREE_OPTIONS);
     const entry = matchingTreeEntry(tree, target);
     if (entry?.mode !== "100644" && entry?.mode !== "100755") return;
-    return await hostWorktreeGitAsync(cwd, ["cat-file", "blob", entry.oid], BLOB_OPTIONS);
+    return await hostWorktreeGitAsync(cwd, ["cat-file", "blob", entry.oid], { ...BLOB_OPTIONS, encoding });
   } catch {
     // Deliberate: an unreadable tracked file leaves this candidate unavailable. The selector can try other proofs.
     return undefined;
@@ -154,8 +183,23 @@ export async function readRevertTreeChecks(cwd: string): Promise<FileStateCheck[
 }
 
 function matchingLines(check: Extract<FileStateCheck, { expected: number }>, text: string): number {
-  return check.kind === "line-count" ? fileLineCount(text, check.line) : fileLineCount(text, "", check.digest);
+  return check.kind === "line-count" ? fileLineCount(text, check.line) : byteStringLineCount(text, check.digest);
 }
+
+function byteGrepArgs(dir: string, literal: string, path: string): string[] {
+  const patternFile = join(dir, "pattern");
+  writeFileSync(patternFile, Buffer.from(`${literal}\n`, "latin1"), { flag: "wx", mode: 0o600 });
+  return ["grep", "--no-textconv", "-a", "-F", "-q", "-f", patternFile, "HEAD", "--", path];
+}
+
+function byteGrepFailure(error: unknown): "fail" {
+  const exit = error as { status?: number; code?: number; stderr?: string | Buffer };
+  // Git can use exit 1 for an unreadable blob too. Only a silent miss is evidence.
+  if ((exit.status === 1 || exit.code === 1) && !exit.stderr?.toString().trim()) return "fail";
+  throw error;
+}
+
+const BYTE_GREP_OPTIONS = { ...GIT_OPTIONS, env: { ...GIT_OPTIONS.env, LC_ALL: "C" } };
 
 /** Synchronous entry used by the standalone check-proof command. */
 export function executeFileStateCheckCli(check: FileStateCheck, cwd: string): "pass" | "fail" {
@@ -163,8 +207,21 @@ export function executeFileStateCheckCli(check: FileStateCheck, cwd: string): "p
   const entry = matchingTreeEntry(tree, check);
   if (check.kind === "absent") return entry === undefined ? "pass" : "fail";
   if (check.kind === "entry") return entry?.mode === check.mode && entry.oid === check.oid ? "pass" : "fail";
+  if (check.kind === "byte-grep") {
+    if (entry?.mode !== "100644" && entry?.mode !== "100755") return "fail";
+    const dir = makeTempDir("proof-grep-bytes");
+    try {
+      hostWorktreeGit(cwd, byteGrepArgs(dir, check.literal, check.path), BYTE_GREP_OPTIONS);
+      return "pass";
+    } catch (error) {
+      return byteGrepFailure(error);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
   if (entry?.mode !== "100644" && entry?.mode !== "100755") throw new Error(`Expected a regular tracked file at ${check.path}`);
-  const text = hostWorktreeGit(cwd, ["cat-file", "blob", entry.oid], BLOB_OPTIONS);
+  const encoding = check.kind === "line-hash-count" ? "latin1" : "utf8";
+  const text = hostWorktreeGit(cwd, ["cat-file", "blob", entry.oid], { ...BLOB_OPTIONS, encoding });
   return matchingLines(check, text) === check.expected ? "pass" : "fail";
 }
 
@@ -173,7 +230,20 @@ export async function executeFileStateCheckAsync(check: FileStateCheck, cwd: str
   const entry = matchingTreeEntry(tree, check);
   if (check.kind === "absent") return entry === undefined ? "pass" : "fail";
   if (check.kind === "entry") return entry?.mode === check.mode && entry.oid === check.oid ? "pass" : "fail";
+  if (check.kind === "byte-grep") {
+    if (entry?.mode !== "100644" && entry?.mode !== "100755") return "fail";
+    const dir = makeTempDir("proof-grep-bytes");
+    try {
+      await hostWorktreeGitAsync(cwd, byteGrepArgs(dir, check.literal, check.path), BYTE_GREP_OPTIONS);
+      return "pass";
+    } catch (error) {
+      return byteGrepFailure(error);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
   if (entry?.mode !== "100644" && entry?.mode !== "100755") throw new Error(`Expected a regular tracked file at ${check.path}`);
-  const text = await hostWorktreeGitAsync(cwd, ["cat-file", "blob", entry.oid], BLOB_OPTIONS);
+  const encoding = check.kind === "line-hash-count" ? "latin1" : "utf8";
+  const text = await hostWorktreeGitAsync(cwd, ["cat-file", "blob", entry.oid], { ...BLOB_OPTIONS, encoding });
   return matchingLines(check, text) === check.expected ? "pass" : "fail";
 }
