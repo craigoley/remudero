@@ -674,6 +674,10 @@ const kernelStartOf = (raw: string): string | undefined => {
   return raw.includes(")") && /^[0-9]+$/.test(start ?? "") ? start : undefined;
 };
 
+/** Field 3 of a /proc/<pid>/stat line: the process state letter (R, S, D, Z, ...). */
+const kernelStateOf = (raw: string): string | undefined =>
+  raw.includes(")") ? raw.slice(raw.lastIndexOf(")") + 1).trim().split(/\s+/)[0] : undefined;
+
 /** Namespace-id reuse or complete absence proves the old namespace's whole tree ended (W1-T12504). */
 export function probeRecordedPidNamespace(held: TestSlotHolder, host: ReservedTreeProbeHost = {}): ReservedTreeEvidence {
   const evidence = (state: ReservedTreeEvidence["state"], reason: string): ReservedTreeEvidence => ({
@@ -769,6 +773,11 @@ export function scanReservationMarkers(held: TestSlotHolder, host: ReservedTreeP
         const afterStart = kernelStartOf(read(`/proc/${pid}/stat`));
         if (afterStart === undefined) return unknown(`incomplete: /proc/${pid}/stat unparseable after environment read`);
         if (afterStart !== start) return unknown(`incomplete: /proc/${pid} changed during marker scan`);
+        // An exited, unreaped process has no memory left, so its environment reads empty whatever it carried, and a
+        // child it forked after the listing may still hold the marker: an unreadable environment proves nothing.
+        if (kernelStateOf(read(`/proc/${pid}/stat`)) === "Z" && environ === "") {
+          return unknown(`incomplete: /proc/${pid} is a zombie whose environment cannot be read`);
+        }
       } catch (error) {
         // A listed process may have forked a marker-inheriting child before it vanished; absence is not complete.
         if (goneProcess(error)) return unknown(`incomplete: /proc/${pid} vanished during marker scan`);
