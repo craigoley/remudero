@@ -449,6 +449,17 @@ export function appendLedgerWhole(path: string, line: LedgerLine, opts: AppendLe
 }
 
 /**
+ * W1-T15455: a hosted fix round the work host held for review precedence voids the dispatch record its route wrote before
+ * admission: the CodeQL dedupe key (codeqlBlockerDispatched in sweep.ts) and the code-scanning `preparing` intent
+ * (codeScanningDispatchRead). Both records are retained, so the yield that voids them must be too, or a rotation between
+ * them leaves the unchanged head read as dispatched. Every child-admission yield is kept, keyed or not; the claim-time
+ * yields (any other surface), which void nothing, archive as before.
+ */
+function isChildAdmissionYield(parsed: ParsedLedgerLine): boolean {
+  return parsed.step === "sweep.fix.claim_yielded" && parsed.json?.surface === "child-admission";
+}
+
+/**
  * W1-T13236: which appends in this process may rotate the live ledger. "rotator" (the default) rotates at the
  * effective ceiling, as before. "backstop-only" rotates only once the live file is past ceiling x
  * {@link LEDGER_ROTATION_BACKSTOP_MULTIPLIER}: serve takes it, because a rotation reads, filters and gzips the live
@@ -1120,6 +1131,10 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // believes still stands; dropping "hold_released" re-freezes a PR they already released.
   "automerge.hold_engaged",
   "automerge.hold_released",
+  // W1-T15461: review.ts's `fixHoldFromLedger` reads the per-PR fix hold back the same way, last one wins and never
+  // sha-bound, before the sweep claims a fix round. Dropping either row lifts or re-imposes a hold nobody changed.
+  "fix.hold_engaged",
+  "fix.hold_released",
   // W1-T1215: `armRunIdFromLedger` (run-task.ts) reads these rows to name WHICH lane armed a PR
   // that merged behind a refused verdict; dropping them turns that attribution into "unattributed".
   "automerge.armed",
@@ -2201,6 +2216,7 @@ function rotateLedgerLocked(
       (parsed.step !== DISPATCH_PICK_SCORED_STEP ||
         (parsed.tsMs !== undefined && isDispatchPickWait(parsed.json?.ready_wait_ms))) &&
       (retention.retained.has(parsed.step) ||
+        isChildAdmissionYield(parsed) ||
         isModelAttributionStep(parsed.step) ||
         isHealthOrDeployStep(parsed.step) ||
         isRenderRelevantStep(parsed.step))

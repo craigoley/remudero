@@ -133,19 +133,24 @@ test("W1-T15041 criterion 2: named reverts, other task trailers and non-fleet PR
 test("W1-T15041 criterion 3: live and seeded revert opens both record the incident and PR URL", async (t) => {
   const baselineSha = "1".repeat(40);
   const healthySha = "2".repeat(40);
+  const reason = "head-task-metadata-unavailable";
+  const classifierPath = "src/lib/review-outcome-class.ts";
   const posted = (sha: string, start: number) => Array.from({ length: 32 }, (_, i) => ({
     ts: at, step: "review.posted", reviewer_code_sha: sha, pr_url: pullUrl(start + i), head_sha: sha,
   }));
   const failures = Array.from({ length: 12 }, (_, i) => ({
-    ts: at, step: "review.semantic_setup_refused", reason: "example failure",
+    ts: at, step: "review.semantic_setup_refused", reason,
     reviewer_code_sha: regressedSha, pr_url: pullUrl(200 + i), head_sha: regressedSha,
   }));
   const history = [...posted(baselineSha, 1), ...posted(healthySha, 40)];
-  const git: GitText = async ([command]) => {
+  const git: GitText = async ([command, revision]) => {
     switch (command) {
-      case "merge-base": case "show": return "";
+      case "merge-base": return "";
+      case "show": return revision === `${regressedSha}:${classifierPath}` || revision === `${offendingSha}:${classifierPath}`
+        ? `export const classifyReviewOutcome = () => ({ reason: "${reason}" });`
+        : "";
       case "rev-list": return offendingSha;
-      case "diff": return "src/lib/review.ts";
+      case "diff": return revision === "-U0" ? "@@ -0,0 +1 @@" : classifierPath;
       case "log": return "fix(review): example (#42)";
       default: throw new Error(`unexpected git read ${command}`);
     }

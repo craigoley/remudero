@@ -8833,20 +8833,45 @@ export function automergeHoldFromLedger(
   lines: ReadonlyArray<Record<string, unknown>>,
   prNumber: number,
 ): AutomergeHold | undefined {
+  return standingHoldFromLedger(lines, prNumber, "automerge.hold_engaged", "automerge.hold_released", true);
+}
+
+/** W1-T15461 — the steps of the PER-PR FIX HOLD, a fix scope beside the merge hold: while it stands the sweep starts no
+ *  fix round on that PR. It never blocks review, arm or merge. */
+export const FIX_HOLD_ENGAGED_STEP = "fix.hold_engaged";
+export const FIX_HOLD_RELEASED_STEP = "fix.hold_released";
+
+/** W1-T15461 — the current per-PR fix hold for `prNumber`: the same confirmed-authority rule and last-row-wins scan as
+ *  {@link automergeHoldFromLedger}, over `fix.hold_engaged`/`fix.hold_released`. PR-SCOPED ONLY: a row with no
+ *  `pr_number` holds nothing (the fleet-wide pause ref is the fleet's hold). An `agent-cli` row is audit-only. */
+export function fixHoldFromLedger(
+  lines: ReadonlyArray<Record<string, unknown>>,
+  prNumber: number,
+): AutomergeHold | undefined {
+  return standingHoldFromLedger(lines, prNumber, FIX_HOLD_ENGAGED_STEP, FIX_HOLD_RELEASED_STEP, false);
+}
+
+function standingHoldFromLedger(
+  lines: ReadonlyArray<Record<string, unknown>>,
+  prNumber: number,
+  engagedStep: string,
+  releasedStep: string,
+  fleetRowsApply: boolean,
+): AutomergeHold | undefined {
   const isConfirmedHumanAuthority = (line: Record<string, unknown>) =>
     line.authority === "interactive-cli" || line.authority === "console-confirmed";
   let held: AutomergeHold | undefined;
   for (const line of lines) {
-    const scopedToThisPr = typeof line.pr_number !== "number" || line.pr_number === prNumber;
+    const scopedToThisPr = typeof line.pr_number !== "number" ? fleetRowsApply : line.pr_number === prNumber;
     if (!scopedToThisPr) continue;
-    if (line.step === "automerge.hold_engaged" && isConfirmedHumanAuthority(line)) {
+    if (line.step === engagedStep && isConfirmedHumanAuthority(line)) {
       if (typeof line.by === "string" && typeof line.reason === "string" && line.by && line.reason) {
         const actor = readMergeHoldActor(line.hold_actor);
         held = { by: line.by, reason: line.reason, ...(actor ? { actor } : {}) };
       }
       continue;
     }
-    if (line.step === "automerge.hold_released" && isConfirmedHumanAuthority(line)) {
+    if (line.step === releasedStep && isConfirmedHumanAuthority(line)) {
       held = undefined;
     }
   }
