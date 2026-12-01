@@ -1155,6 +1155,9 @@ export interface ShadowStart {
   estimateSource?: EstimateSource;
   /** The state root: the ledger names its instance (see `instance`), and its ledger holds daemon.alive and serve rows. */
   root: string;
+  /** W1-T15396: write the verdict row only. No summary tally, deferral count or capacity decision is touched, so an
+   *  observer that is only collecting evidence (a proof check, a push gate) can never reach the operator escalation path. */
+  evidenceOnly?: boolean;
 }
 
 export interface ShadowMemoryPorts {
@@ -1900,17 +1903,31 @@ interface TailRow { step: string; at: number; bytes?: number; pid?: number }
 /** The daemon's memory samples: `daemon.alive` while it works, `daemon.tick` while idle (W1-T7126), the same reading. */
 const DAEMON_SAMPLE_STEPS = new Set(["daemon.alive", "daemon.tick"]);
 
-function readTailRows(ports: ShadowMemoryPorts, root: string): { rows: TailRow[]; earliestMs?: number } | { unread: string } {
-  let text: string;
+/**
+ * W1-T15397 (review of deb53e16d): the tail is read back until it covers the last hour, the window every daemon series
+ * reads ({@link daemonGrowthOf}), or holds the whole file. A fixed byte tail let any append push an in-window sample out,
+ * so one more ledger row could turn a fit into an unrealized-reservations hold. Where the first read already covers the
+ * hour (the usual case), it is the only read.
+ */
+function readTailRows(ports: ShadowMemoryPorts, root: string, now: number): { rows: TailRow[]; earliestMs?: number } | { unread: string } {
+  let text = "";
+  let earliestMs: number | undefined;
   try {
-    text = ports.readTail(join(root, "state", LEDGER_FILENAME), LEDGER_TAIL_BYTES);
+    const path = join(root, "state", LEDGER_FILENAME);
+    for (let bytes = LEDGER_TAIL_BYTES, priorLength = -1; ; bytes *= 2) {
+      text = ports.readTail(path, bytes);
+      const grew = text.length > priorLength;
+      priorLength = text.length;
+      const first = /^\{"ts":"([^"]+)"/m.exec(text)?.[1];
+      earliestMs = first === undefined ? undefined : Date.parse(first);
+      // Covered: the first row is at or before the hour's start. A read that did not grow has reached the file's start.
+      if (!grew || earliestMs === undefined || !Number.isFinite(earliestMs) || now - earliestMs >= HOUR_MS) break;
+    }
   } catch (error) {
     const reason = reasonOf(error);
     return { unread: reason };
   }
   const rows: TailRow[] = [];
-  const first = /^\{"ts":"([^"]+)"/m.exec(text)?.[1];
-  const earliestMs = first === undefined ? undefined : Date.parse(first);
   for (const line of text.split("\n")) {
     if (!line.includes("\"daemon.alive\"") && !line.includes("\"daemon.tick\"") && !line.includes("\"serve.")) continue;
     try {
@@ -1925,7 +1942,7 @@ function readTailRows(ports: ShadowMemoryPorts, root: string): { rows: TailRow[]
       void error; // A torn tail line: skipped, it is one heartbeat among many.
     }
   }
-  return { rows: rows.sort((a, b) => a.at - b.at), ...(Number.isFinite(earliestMs) ? { earliestMs } : {}) };
+  return { rows: rows.sort((a, b) => a.at - b.at), ...(earliestMs !== undefined && Number.isFinite(earliestMs) ? { earliestMs } : {}) };
 }
 
 const ROTATION_STAMP = /^ledger\.(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z\.ndjson(?:\.gz)?$/;
@@ -2196,7 +2213,7 @@ export function gatherShadowInputs(start: ShadowStart, ports: ShadowMemoryPorts,
       ? { survival: survivalOf(ports, entry.workerClass, entry.ageMs) } : {}),
   }));
   const instance = instanceOf(ports, start.root);
-  const tail = readTailRows(ports, start.root);
+  const tail = readTailRows(ports, start.root, now);
   const own = { ...ownDaemonGrowth(ports, tail, now, policy, start.root), instance, own: true };
   // Another instance's heartbeats live in its own ledger, out of reach from here: named, never assumed flat.
   const others = [...new Set(entries.map((e) => e.owner.split("@")[0]!))].filter((name) => name !== instance)
@@ -2617,6 +2634,7 @@ export function recordShadowMemoryVerdict(start: ShadowStart, overrides: Partial
       const reason = `write:${reasonOf(error)}`;
       logShadowError(ports, start, ledgerPath, reason);
     }
+    if (start.evidenceOnly) return { kind: "recorded", verdict, written };
     tally[verdict.scenario].samples += 1;
     tally[verdict.scenario][verdict.wouldAdmit ? "admit" : "defer"] += 1;
     const trigger = !lastState ? "first" : lastState.scenario !== verdict.scenario

@@ -251,17 +251,20 @@ test("W1-T13858 criterion 3: an unterminated decline cannot close a draft and th
     const before = readFileSync(f.registryPath, "utf8");
     stageSkillDrafts(f.registryPath, [draft], allowlist, reachability, (step, extra) => {
       if (step === "panel.proposal_declined") {
-        appendFileSync(f.ledgerPath, JSON.stringify({ step, ...extra }));
+        // A short write: the decline row lands torn, without its last bytes or its newline.
+        appendFileSync(f.ledgerPath, JSON.stringify({ step, ...extra }).slice(0, -1));
       } else {
         f.log(step, extra);
       }
     });
 
     assert.equal(readFileSync(f.registryPath, "utf8"), before);
-    assert.deepEqual(f.rows(), [], "the short decline and the next append did not form a readable row");
+    // W1-T15438 C2: the torn decline is dropped, and the next append no longer joins it: that row is read whole.
+    assert.deepEqual(f.rows().map((row) => row.step), ["skill.stage_failed"], "the torn decline is no readable row");
+    assert.match(String(f.rows()[0]!.error), /could not confirm the workshop decline/);
     stageSkillDrafts(f.registryPath, [draft], allowlist, reachability, f.log);
     const rows = f.rows();
-    assert.deepEqual(rows.map((row) => row.step), ["panel.proposal_declined", "skill.staged"]);
+    assert.deepEqual(rows.map((row) => row.step), ["skill.stage_failed", "panel.proposal_declined", "skill.staged"]);
     assert.equal(declines(rows, id).length, 1);
     assert.match(loadProposalRegistry(f.registryPath).find((p) => p.id === id)?.skillDraftClose?.reason ?? "", /^withdrawn:/);
   } finally { f.done(); }
