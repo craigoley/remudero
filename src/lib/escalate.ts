@@ -29,6 +29,7 @@ import { resolveRiskJudgeMount } from "./risk-judge.js";
 import { inferOperatorPresence, learnLeaseMs, replyLatenciesMs } from "./presence.js";
 import type { WriteTier } from "./service.js";
 import {
+  FLEET_ANSWER_DIRECTIVES,
   takeAutoResolve,
   triageEscalation,
   type EscalationTriageMode,
@@ -871,10 +872,8 @@ export const ESCALATION_TRIAGED_STEP = "escalation.triaged";
 export interface EscalationJudgeVerdict {
   decision: EscalationJudgeDecision;
   reason: string;
-  /** W1-T15393: the one-line constraint the next fix round carries; present only on `answer`. */
-  constraint?: string;
-  /** W1-T15393: the constraint's declared kind; present only on `answer`. */
-  constraintKind?: string;
+  /** W1-T15393: the fleet directive id; present only on `answer`. */
+  directive?: string;
 }
 
 /** Classes exempt from judgement ENTIRELY — MANUAL and GRILL are operator-owned by rule. Anything
@@ -933,17 +932,17 @@ const DELIVER_OR_DEMOTE_PROMPT: readonly string[] = [
   `    on the issue if demoted>`,
 ];
 
-/** W1-T15393: `answer` re-arms the fix rung with the constraint, as the operator's reply would. */
+/** W1-T15393: `answer` re-arms the fix rung with a fleet directive, as the operator's reply would. */
 const FLEET_ANSWER_PROMPT: readonly string[] = [
   `This is a pull request's clarification question, and an answer re-arms its fix round. You may`,
-  `ANSWER it yourself when the evidence above already says what the next fix round must do.`,
-  `Answer ONLY with a concrete instruction for the next fix round inside the task's own files and`,
-  `contract. Never answer when the right move changes the acceptance criteria, a proof, a test's`,
-  `expectations, a baseline or any gate, touches security, changes an operator ruling, or needs a`,
-  `product decision: deliver those. If the evidence does not say what to do, deliver.`,
+  `ANSWER it yourself when the evidence above shows the next fix round only needs one of the`,
+  `directives below, which keep the contract exactly as written. Never answer when the right move`,
+  `changes the acceptance criteria, a proof, a test or its expectations, a baseline, a bound or any`,
+  `gate, touches security, changes an operator ruling, or needs a product decision: deliver those.`,
+  `If the evidence does not say what to do, deliver. You write no instruction of your own.`,
   ``,
   `Decide — exactly one of:`,
-  `  answer   — the next fix round runs with your constraint; the issue opens as a fleet notice`,
+  `  answer   — the next fix round runs with your directive; the issue opens as a fleet notice`,
   `  deliver  — this needs the operator's real-time attention now`,
   `  demote   — this can wait; file it as a fleet notice instead`,
   ``,
@@ -952,13 +951,9 @@ const FLEET_ANSWER_PROMPT: readonly string[] = [
   `  ESCALATION_JUDGE_DECISION: <answer|deliver|demote>`,
   `  ESCALATION_JUDGE_REASON: <one concrete, specific reason — this becomes the first comment`,
   `    on the issue unless delivered>`,
-  `  ESCALATION_JUDGE_CONSTRAINT: <for answer only: one plain-prose line the next fix round must follow; name no`,
-  `    function, variable, file path, setting, label or bound>`,
-  `  ESCALATION_JUDGE_CONSTRAINT_KIND: <for answer only: scope|approach|ordering>`,
-  `    scope    — which part of the task's own work the round changes`,
-  `    approach — how the round meets the criteria it already has`,
-  `    ordering — what the round does first`,
-  `  Any other kind of answer is the operator's: deliver it.`,
+  `  ESCALATION_JUDGE_DIRECTIVE: <for answer only: ${Object.keys(FLEET_ANSWER_DIRECTIVES).join("|")}>`,
+  ...Object.entries(FLEET_ANSWER_DIRECTIVES).map(([id, text]) => `    ${id} — ${text}`),
+  `  Any other answer is the operator's: deliver it.`,
 ];
 
 const VALID_JUDGE_DECISIONS = new Set<EscalationJudgeDecision>(["demote", "deliver"]);
@@ -1003,20 +998,18 @@ export function parseEscalationJudgeVerdict(text: string, answerOffered = false)
   return parseEscalationJudgeOutput(text, answerOffered).verdict;
 }
 
-/** W1-T15393: `answer` parses only when offered and with a constraint; else it fails open to deliver. */
+/** W1-T15393: `answer` parses only when offered and with a directive; else it fails open to deliver. */
 function parseEscalationJudgeOutput(text: string, answerOffered = false): { verdict: EscalationJudgeVerdict; state: EscalationJudgeOutputState } {
   const decisionMatch = text.match(/ESCALATION_JUDGE_DECISION:\s*(\w+)/i);
   const decision = decisionMatch?.[1]?.toLowerCase() as EscalationJudgeDecision | undefined;
-  const constraint = text.match(/ESCALATION_JUDGE_CONSTRAINT:[ \t]*(.+)/i)?.[1]?.trim();
-  const constraintKind = text.match(/ESCALATION_JUDGE_CONSTRAINT_KIND:[ \t]*(\S+)/i)?.[1]?.trim().toLowerCase();
-  const answered = answerOffered && decision === "answer" && constraint !== undefined && constraint !== "";
+  const directive = text.match(/ESCALATION_JUDGE_DIRECTIVE:[ \t]*(\S+)/i)?.[1]?.toLowerCase();
+  const answered = answerOffered && decision === "answer" && directive !== undefined;
   if (!decision || (!VALID_JUDGE_DECISIONS.has(decision) && !answered)) {
     return { verdict: { ...FAIL_OPEN_JUDGE_VERDICT }, state: "unparseable" };
   }
   const reasonMatch = text.match(/ESCALATION_JUDGE_REASON:\s*(.+)/i);
   const reason = reasonMatch?.[1]?.trim() || "(no reason stated)";
-  return { verdict: answered ? { decision, reason, constraint, ...(constraintKind ? { constraintKind } : {}) } : { decision, reason },
-    state: "accepted" };
+  return { verdict: answered ? { decision, reason, directive } : { decision, reason }, state: "accepted" };
 }
 
 /** Injectable judge dependency — real callers wire this to {@link realEscalationJudge}; tests
@@ -1037,7 +1030,7 @@ export async function judgeEscalation(e: Escalation, deps: EscalationJudgeDeps):
   try {
     const verdict = await deps.judge(e);
     const answered = verdict?.decision === "answer" && e.answerable === "fix-constraint" &&
-      typeof verdict.constraint === "string" && verdict.constraint.trim() !== "";
+      typeof verdict.directive === "string" && verdict.directive !== "";
     if (!verdict || (!VALID_JUDGE_DECISIONS.has(verdict.decision) && !answered) || typeof verdict.reason !== "string") {
       return { ...FAIL_OPEN_JUDGE_VERDICT };
     }
@@ -1666,10 +1659,10 @@ export function openEscalationStandDownReason(
   currentContractRevision?: string,
   current?: { conflictEvidenceCaptured: boolean; baseSha?: string; conflictRound?: true },
   redCheckNames?: readonly string[],
-  pendingAnswer?: { spent?: true; fleetOnly?: true },
+  pendingAnswer?: { spent?: true; fleetAnswered?: true },
 ): { reason: string } | undefined {
-  // W1-T15393: a fleet-only answer never releases needs-human; that label is the operator's override.
-  if (pendingAnswer && !pendingAnswer.spent && !pendingAnswer.fleetOnly) return undefined;
+  // W1-T15393: a fleet answer never releases needs-human; that label is the operator's override.
+  if (pendingAnswer && !pendingAnswer.spent && !pendingAnswer.fleetAnswered) return undefined;
   if (!candidate) return undefined; // nothing open on this key — the ordinary path
   // The sweep writes the question immediately after its clarification context paragraph.
   const body = escalationBodyInLegacyOrder(candidate.body ?? "");
@@ -2153,8 +2146,7 @@ function* triageRoute(
       appendLedger(deps.ledgerPath, {
         run_id: deps.runId, task_id: e.taskId, step: ESCALATION_JUDGED_STEP,
         class: e.class, judge_decision: verdict.decision, judge_reason: verdict.reason,
-        ...(verdict.constraint === undefined ? {} : { judge_constraint: verdict.constraint }),
-        ...(verdict.constraintKind === undefined ? {} : { judge_constraint_kind: verdict.constraintKind }),
+        ...(verdict.directive === undefined ? {} : { judge_directive: verdict.directive }),
         ...escalationJudgeReceiptFields(verdict),
       });
       outcome = triageEscalation(e, evidence, verdict);

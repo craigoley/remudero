@@ -477,8 +477,8 @@ function remedyInputDigest(remedy: ParkedPrRemedy, pr: ParkedPrSubject, shard: P
  * R4: the answer the fix lane passes to openEscalationStandDownReason. An operator's answer, or else a fix-on-pr row for
  * this pull request and head, releases the open-escalation stand-down; for any other pull request or head it stands.
  */
-export function openEscalationRelease(pendingAnswer: { spent?: true; fleetOnly?: true } | undefined, ledger: readonly Record<string, unknown>[],
-  prNumber: number | undefined, headSha: string): { spent?: true; fleetOnly?: true } | undefined {
+export function openEscalationRelease(pendingAnswer: { spent?: true; fleetAnswered?: true } | undefined, ledger: readonly Record<string, unknown>[],
+  prNumber: number | undefined, headSha: string): { spent?: true; fleetAnswered?: true } | undefined {
   if (pendingAnswer !== undefined) return pendingAnswer;
   return prNumber !== undefined && ledger.some(row => row.step === PARKED_PR_REMEDY_STEP && row.pr_number === prNumber &&
     row.head_sha === headSha && row.remedy === "fix-on-pr" && row.outcome === "taken") ? {} : undefined;

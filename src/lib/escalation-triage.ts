@@ -45,13 +45,12 @@ export interface TriageSubject {
   readonly answerable?: "fix-constraint";
 }
 
-/** The model judge's verdict, as `escalate.ts` already types it. `constraint` is read only for `answer`. */
+/** The model judge's verdict, as `escalate.ts` already types it. `directive` is read only for `answer`. */
 export interface TriageModelVerdict {
   readonly decision: "demote" | "deliver" | "answer";
   readonly reason: string;
-  readonly constraint?: string;
-  /** W1-T15393: the kind the judge declares its constraint to be; only a {@link FLEET_ANSWER_KINDS} kind is acted on. */
-  readonly constraintKind?: string;
+  /** W1-T15393: the {@link FLEET_ANSWER_DIRECTIVES} id the judge picked; the model writes no constraint text. */
+  readonly directive?: string;
 }
 
 /** What the caller knows that the escalation text does not. Every field is optional: an absent field
@@ -144,73 +143,29 @@ function ruleOutcome(e: TriageSubject, evidence: TriageEvidence): TriageOutcome 
   return undefined;
 }
 
-/** W1-T15393: an answer that touches the contract or a gate is a question for the operator, never a fix round's
- *  constraint. Matched on the SUBJECT, whatever the verb: any constraint naming a test, proof, criterion, gate,
- *  check, baseline, threshold or coverage is refused, because a verb list can always be phrased around. A refusal
- *  only delivers the issue to the operator, so a false match costs nothing. */
-const CONTRACT_OR_GATE_SUBJECT =
-  /\b(?:tests?|testing|specs?|proofs?|criteri(?:on|a)|acceptance|contracts?|gates?|checks?|baselines?|ratchets?|thresholds?|floors?|ceilings?|coverage|guards?|reviews?|reviewers?|ci|lint\w*|assertions?|expect\w*|waive\w*|exclusions?|exempt\w*|allow-?lists?|skip\w*|disabl\w*|bypass\w*|suppress\w*|no-verify)\b|\btasks?\.ya?ml\b|\b(?:tasks\.d|plan\/tasks)/i;
-
-/** W1-T15393: an answer that sets a value on a named setting is a gate change whatever the setting is called (a coverage
- *  cut is `tierBlockPct`, not "the baseline"). Refused: "set|lower|... X to <value>", "use <n> for|as X", "key = value",
- *  "key: value", a config file, and a camelCase or snake_case name shaped like a bound. */
-const SETTING_CHANGE: readonly RegExp[] = [
-  /\b(?:set|reset|change|lower|raise|reduce|increase|decrease|bump|cut|move|make|put|turn|flip|switch)\b[^.;]*\bto\s+(?:[-+]?\.?\d|true\b|false\b|off\b|on\b|null\b|zero\b|none\b|disabled?\b|enabled?\b|empty\b)/i,
-  /\b(?:use|make|keep|allow|accept|take)\s+[-+]?\.?\d[\d.,]*\s*%?\s+(?:for|as)\b/i,
-  /\b[A-Za-z_][\w.-]*\s*(?:=|:=|:)\s*(?:[-+]?\.?\d|true\b|false\b|null\b|off\b|on\b)/i,
-  /\.(?:json|ya?ml|toml|ini|env|config)\b/i,
-  /\b(?:max|min|limit|tier|floor|ceiling)[A-Z]\w*/,
-  /\b[a-z][a-zA-Z0-9]*(?:Pct|Percent|Threshold|Floor|Ceiling|Limit|Max|Min|Budget|Cap|Bound|Quota|Ratio|Baseline)\b/,
-  /\b\w+_(?:pct|percent|threshold|floor|ceiling|limit|max|min|budget|cap|bound|quota|ratio|baseline)\b/i,
-];
-
-/** W1-T15393: the only kinds of constraint the fleet acts on. Each steers HOW the next fix round meets the contract it
- *  already has, inside the task's own files: never what is checked, never whether a check runs. Every other kind, and a
- *  missing one, is the operator's question. An allow-list, because every deny-list round was phrased around. */
-export const FLEET_ANSWER_KINDS: ReadonlySet<string> = new Set(["scope", "approach", "ordering"]);
-
-/** W1-T15393: the stems of the fleet's own bounds and gates. A constraint naming one, in prose or inside a code
- *  identifier (`isFixStrikeExhausted`, `max_auto_resolves`), can change what that bound decides, so it is the
- *  operator's. A false match only delivers the issue. */
-const BOUND_STEMS = ["strike", "exhaust", "bound", "cap", "limit", "budget", "quota", "retry", "retries", "attempt", "timeout",
-  "rung", "hold", "standdown", "escalat", "needshuman", "fleetnotice", "label", "flag", "policy", "policies", "setting",
-  "config", "gate", "guard", "check", "threshold", "floor", "ceiling", "max", "min", "pct", "percent", "skip", "disable",
-  "bypass", "allow", "block", "ratchet", "baseline", "coverage", "lint", "review", "verify", "proof", "test", "spec",
-  "assert", "expect", "waive", "exempt", "suppress", "ignore", "override", "admit", "refus", "deny", "veto", "kill"];
-
-/** The words of an identifier: `isFixStrikeExhausted` → is fix strike exhausted; `max_auto` → max auto. */
-function identifierWords(token: string): string[] {
-  return token.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z])([A-Z][a-z])/g, "$1 $2").split(/[\s_\-.]+/)
-    .map((word) => word.toLowerCase()).filter((word) => word !== "");
-}
-
-/** W1-T15393: does `constraint` name one of the fleet's bounds, in prose or in an identifier, or force a result? */
-function namesABoundOrForcesAResult(constraint: string): boolean {
-  if (/\b(?:always|never)\s+(?:return|pass|succeed|fail|resolve|reject|be\s+(?:true|false))\b|\breturns?\s+(?:true|false|null|undefined|zero|0)\b/i
-    .test(constraint)) return true;
-  const squashed = constraint.toLowerCase().replace(/[\s_-]+/g, "");
-  if (squashed.includes("standdown") || squashed.includes("needshuman") || squashed.includes("fleetnotice")) return true;
-  return (constraint.match(/[A-Za-z][A-Za-z0-9_-]*/g) ?? []).some((token) =>
-    identifierWords(token).some((word) => BOUND_STEMS.some((stem) => word === stem || word.startsWith(stem) && stem.length >= 4 ||
-      word === `${stem}s` || word === `${stem}ed` || word === `${stem}ped` || word === `${stem}ping`)));
-}
+/** W1-T15393: the whole of what a fleet answer can say. The judge picks one id; the next fix round's constraint is this
+ *  code-owned text, never the model's words, so no answer can ask for a contract, test, proof, gate, baseline or bound
+ *  change. Each keeps the contract as written. Free-text rounds of a deny-list were phrased around three times. */
+export const FLEET_ANSWER_DIRECTIVES: Readonly<Record<string, string>> = Object.freeze({
+  "follow-review": "Meet the unmet criteria and red required checks exactly as written, changing only this task's own files. " +
+    "Change no acceptance criterion, proof, test or test expectation, gate, baseline or bound; if the criteria cannot be met " +
+    "that way, stop and say so.",
+  "rebase-first": "First bring the branch up to date with main and resolve its conflict, then meet the unmet criteria exactly " +
+    "as written. Change no acceptance criterion, proof, test or test expectation, gate, baseline or bound.",
+  "checks-first": "First make the red required checks pass by fixing the code they exercise, then meet the unmet criteria " +
+    "exactly as written. Change no acceptance criterion, proof, test or test expectation, gate, baseline or bound.",
+});
 
 /** W1-T15393: why the model's `answer` cannot be taken for `e`, or undefined when it can. PURE. */
-export function fleetAnswerRefusal(e: TriageSubject, evidence: TriageEvidence, constraint: string | undefined,
-  constraintKind?: string): string | undefined {
+export function fleetAnswerRefusal(e: TriageSubject, evidence: TriageEvidence, directive: string | undefined): string | undefined {
   if (e.answerable !== "fix-constraint") return "the sweep did not mark this escalation as one an answer re-arms";
   if (e.class !== "BLOCKED") return `${e.class} is never answered by the fleet`;
   if (evidence.fleetAnswerAtHead !== undefined) {
     return `the fleet already answered this task at this head ("${evidence.fleetAnswerAtHead}") and it is held again`;
   }
-  if (typeof constraint !== "string" || constraint.trim() === "") return "the answer carries no constraint";
-  if (typeof constraintKind !== "string" || !FLEET_ANSWER_KINDS.has(constraintKind.trim().toLowerCase())) {
-    return `the answer's kind (${typeof constraintKind === "string" && constraintKind.trim() !== "" ? constraintKind.trim().slice(0, 40) : "none"}) ` +
-      `is not one the fleet acts on (${[...FLEET_ANSWER_KINDS].join(", ")})`;
+  if (typeof directive !== "string" || !Object.hasOwn(FLEET_ANSWER_DIRECTIVES, directive)) {
+    return `the answer names no directive the fleet acts on (${Object.keys(FLEET_ANSWER_DIRECTIVES).join(", ")})`;
   }
-  if (CONTRACT_OR_GATE_SUBJECT.test(constraint)) return "the answer touches the contract or a gate";
-  if (SETTING_CHANGE.some((pattern) => pattern.test(constraint))) return "the answer sets a value on a named setting";
-  if (namesABoundOrForcesAResult(constraint)) return "the answer names one of the fleet's bounds or gates, or forces a result";
   return undefined;
 }
 
@@ -246,10 +201,10 @@ export function triageEscalation(
     const byRule = ruleOutcome(e, evidence);
     if (byRule) return byRule;
     if (modelVerdict?.decision === "answer" && typeof modelVerdict.reason === "string") {
-      const refused = fleetAnswerRefusal(e, evidence, modelVerdict.constraint, modelVerdict.constraintKind);
+      const refused = fleetAnswerRefusal(e, evidence, modelVerdict.directive);
       if (refused !== undefined) return { kind: "deliver", decidedBy: "rule", reason: `fleet answer refused: ${refused}` };
       return { kind: "auto_resolve", action: "fleet_answer", decidedBy: "model", reason: modelVerdict.reason,
-        constraint: modelVerdict.constraint!.trim() };
+        constraint: FLEET_ANSWER_DIRECTIVES[modelVerdict.directive!]! };
     }
     if (modelVerdict?.decision === "demote" && typeof modelVerdict.reason === "string") {
       return { kind: "digest", decidedBy: "model", reason: modelVerdict.reason };
