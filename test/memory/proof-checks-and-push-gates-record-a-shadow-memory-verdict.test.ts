@@ -58,12 +58,42 @@ test("W1-T15396 criterion 2: a failed shadow verdict never stops or changes the 
   assert.doesNotThrow(() => recordValidationShadow("check-proof", RESERVATION, { policy: () => ({ ...loadHostMemoryBudgetPolicy(), mode: "off", classModes: {} }) }));
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}validation-shadow-`));
   try {
-    const ran = withSyncChildReservation("push-gate", () => 7, {
-      enabled: () => true, store: { list: () => [] },
-      ledger: { root, location: () => ({ dir: join(root, "host-memory"), scope: "host" }) },
-      onOpened: (_reservation: LearnedReservation) => { throw new Error("observer died"); },
-    });
-    assert.equal(ran, 7, "an observer that throws leaves the work's result unchanged");
+    for (const workerClass of ["check-proof", "push-gate"] as const) {
+      const ran = withSyncChildReservation(workerClass, () => "work completed", {
+        enabled: () => true, store: { list: () => [] },
+        ledger: { root, location: () => ({ dir: join(root, "host-memory"), scope: "host" }) },
+        onOpened: reservation => recordValidationShadow(workerClass, reservation, {}, () => root),
+      });
+      assert.equal(ran, "work completed", `${workerClass} work completes after its shadow observer`);
+    }
+    const ledger = join(root, "state", "ledger.ndjson");
+    const allRows = readFileSync(ledger, "utf8").trim().split("\n").map(line => JSON.parse(line) as LedgerLine);
+    assert.deepEqual(allRows.map(row => row.step), ["memory_budget.shadow", "memory_budget.shadow"],
+      "the real recorder reached through each reservation observer writes only verdict rows");
+    assert.deepEqual(allRows.map(row => row.worker_class), ["check-proof", "push-gate"]);
+    assert.equal(existsSync(join(root, "state", "container-pressure.json")), false,
+      "the observer does not update container-pressure state");
+    assert.equal(existsSync(join(root, "state", "memory-calibration")), false,
+      "the observer does not publish calibration state");
+
+    for (const workerClass of ["check-proof", "push-gate"] as const) {
+      for (const failShadow of [
+        (reservation: LearnedReservation) => recordValidationShadow(workerClass, reservation,
+          { write: () => { throw new Error("ledger full"); } }, () => root),
+        (reservation: LearnedReservation) => recordValidationShadow(workerClass, reservation, {},
+          () => { throw new Error("no config"); }),
+      ]) {
+        const ran = withSyncChildReservation(workerClass, () => 7, {
+          enabled: () => true, store: { list: () => [] },
+          ledger: { root, location: () => ({ dir: join(root, "host-memory"), scope: "host" }) },
+          onOpened: reservation => {
+            failShadow(reservation);
+            throw new Error("observer died");
+          },
+        });
+        assert.equal(ran, 7, `${workerClass} result is unchanged when its observer and shadow write fail`);
+      }
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
