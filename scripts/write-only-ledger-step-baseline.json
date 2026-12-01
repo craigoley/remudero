@@ -1407,6 +1407,7 @@
     "worktree_retire.would_retire"
   ],
   "recordOnly": {
+    "sweep.base_delta_local": "W1-T15390: one evidence row per cut compare list the sweep re-reads from its local checkout (outcome, main, merge base, file count); the replaced list itself feeds the refresh decision, so nothing re-reads the row.",
     "fix.reproduction_check": "W1-T15206 records the proof-named test outcomes on the round, reviewed and base trees. The round_id joins the check to its fix dispatch for comparison with the next review verdict.",
     "inbox.draft_outbox_flush_deferred": "2026-11-29: the draft rung met a busy registry lock while flushing an earlier pass's receipts; they stay in the outbox for the next pass, so nothing re-reads the row.",
     "flow.snapshot": "W1-T15009: an observation row carrying the numbers of this instance's flow snapshot file, once per pass; the flow allocation (W1-T15010) reads the snapshot files, so nothing re-reads the row yet.",

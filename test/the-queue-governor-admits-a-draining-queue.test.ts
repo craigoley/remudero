@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { test, type TestContext } from "node:test";
+import fs, { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -237,12 +238,34 @@ async function captureDrainDepsWithLiveProjection(config: Config, planPath: stri
   return captured;
 }
 
-test("W1-T4465: drainCommand's WIRED checkQueueGovernor admits dispatch when the excess over wipLimit is run-unfiled-* PRs the fleet did not author", async () => {
+function mockAmpleHeadroom(t: TestContext): void {
+  const files = new Map([
+    ["/proc/self/cgroup", "0::/\n"],
+    ["/sys/fs/cgroup/memory.high", "max\n"],
+    ["/sys/fs/cgroup/memory.current", "1073741824\n"],
+    ["/proc/meminfo", "MemTotal: 1000000 kB\nMemAvailable: 600000 kB\n"],
+  ]);
+  const original = fs.readFileSync;
+  const read = t.mock.method(fs, "readFileSync", (...args: Parameters<typeof original>) => {
+    const [path, options] = args;
+    const text = typeof path === "string" ? files.get(path) : undefined;
+    if (text === undefined) return original(...args);
+    return typeof options === "string" || options?.encoding ? text : Buffer.from(text);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    read.mock.restore();
+    syncBuiltinESMExports();
+  });
+}
+
+test("W1-T4465: drainCommand's WIRED checkQueueGovernor admits dispatch when the excess over wipLimit is run-unfiled-* PRs the fleet did not author", async (t) => {
   const config = queueGovernorFixtureConfig();
   try {
     const planPath = onePlanWithOpenPr();
     const github = boardWithMostlyForeignOpenPrs(DEFAULT_SWEEP_POLICY.wipLimit);
     const deps = await captureDrainDepsWithLiveProjection(config, planPath, github);
+    mockAmpleHeadroom(t);
     const result = deps.checkQueueGovernor!();
     assert.equal(
       result,
@@ -265,7 +288,7 @@ function daemonFixtureHome(): { home: string; root: string; planPath: string } {
   return { home, root, planPath };
 }
 
-test("W1-T4465: daemonCommand's WIRED checkQueueGovernor also admits by ownership, not a bare board total", async () => {
+test("W1-T4465: daemonCommand's WIRED checkQueueGovernor also admits by ownership, not a bare board total", async (t) => {
   const { home, root } = daemonFixtureHome();
   const oldHome = process.env.HOME;
   process.env.HOME = home;
@@ -284,6 +307,7 @@ test("W1-T4465: daemonCommand's WIRED checkQueueGovernor also admits by ownershi
     });
     assert.equal(code, 0);
     assert.ok(captured);
+    mockAmpleHeadroom(t);
     const result = captured!.checkQueueGovernor!();
     assert.equal(result, undefined, "the daemon's real wiring must also admit — only 2 of the board's PRs are fleet-owned");
   } finally {

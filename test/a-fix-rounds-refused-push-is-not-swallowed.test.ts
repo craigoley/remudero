@@ -332,13 +332,17 @@ test("W1-T4693: pushFixRound — a head the remote already holds is a silent no-
   }
 });
 
-test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its refusal surfaces too", async () => {
+test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its refusal surfaces too. W1-T15458 verifies the real checkout before consuming a CI handoff", async (t) => {
   const fx = buildFixture();
+  const headRepo = gitRepo({ scope: t, kind: "fix-resume-head" });
+  const priorHeadSha = headRepo.git("rev-parse", "HEAD");
+  headRepo.git("commit", "--allow-empty", "-qm", "handed off fix");
+  const headSha = headRepo.git("rev-parse", "HEAD");
   const shim = ghShim(
     [
       {
         when: "pr view https://github.com/craigoley/remudero/pull/2890 --json headRefName,headRefOid,body,files",
-        stdout: JSON.stringify({ headRefName: "run-W1-T2890-1789022939729", headRefOid: "remote123456789", body: "" }),
+        stdout: JSON.stringify({ headRefName: "run-W1-T2890-1789022939729", headRefOid: headSha, body: "" }),
       },
     ],
     { kind: "w1-t4693-sweep-gh" },
@@ -351,15 +355,15 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
     const task = { id: "W1-T2890", title: "sweep push", risk: "low", acceptance: [], verify: "auto", files: [], status: "queued" };
     let surfaced: unknown;
     let ownerReads = 0;
-    const headSha = "remote123456789";
     const prUrl = "https://github.com/craigoley/remudero/pull/2890";
     const ledgerPath = join(fx.root, "state", "ledger.ndjson");
-    const handedOff = { headSha, priorHeadSha: "previous123", roundId: "hosted-round", strikes: 1, retriggers: 0, mode: "ci-log" };
+    const handedOff = { headSha, priorHeadSha, roundId: "hosted-round", strikes: 1, retriggers: 0, mode: "ci-log" };
     let liveHead = headSha;
-    let checkoutHead = "birth123";
+    let checkoutHead: string | undefined = priorHeadSha;
     let mergeable = true;
     let corruptArchive = false;
     let securityState = "PENDING";
+    let ciConclusion = "FAILURE";
     let moveDuringCheckRead = false;
     let retargetDuringCheckRead = false;
     let baseRef = "release";
@@ -368,7 +372,7 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
     let resumed = 0;
     const knownFailures = [{ name: "ci-gate", logTail: "still red" }];
     // The PRODUCTION adapter, with no push injected: what reaches runFixRung is the entrypoint's own wiring.
-    const effects = buildSweepEffects({
+    const fixtureEffects = {
       owner: "craigoley",
       repo: "remudero-fixture",
       repoRoot: process.cwd(),
@@ -378,7 +382,9 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
       runId: "SWEEP-W1-T4693",
       plan: { tasks: [task], byId: new Map([[task.id, task]]) } as unknown as Plan,
       log: (step: string, fields?: Record<string, unknown>) => {
-        if (step === "fix.live_round_resumed") appendLedger(ledgerPath, { step, run_id: "fixture-sweep", task_id: task.id, ...fields });
+        if (step === "fix.live_round_resumed" || step === "fix.review") {
+          appendLedger(ledgerPath, { step, run_id: "fixture-sweep", task_id: task.id, ...fields });
+        }
       },
       policy: DEFAULT_SWEEP_POLICY,
       reviewRunner: async () => 0,
@@ -403,7 +409,7 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
         assert.equal(sha, headSha);
         if (moveDuringCheckRead) liveHead = "another-head";
         if (retargetDuringCheckRead) baseRef = "another-base";
-        return [{ name: "ci-gate", conclusion: "FAILURE" }, { context: "security-merge-policy", state: securityState }];
+        return [{ name: "ci-gate", conclusion: ciConclusion }, { context: "security-merge-policy", state: securityState }];
       },
       fetchCiFailuresImpl: async () => knownFailures,
       registeredWorktreeOwnerImpl: () => (++ownerReads === 1 ? join(fx.root, "worktrees", "owner") : undefined),
@@ -411,7 +417,7 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
         capture: () => ({
           path: join(fx.root, "worktrees", "owner"),
           localSha: "local123456789",
-          remoteSha: "remote123456789",
+          remoteSha: headSha,
           ageMs: 10,
           pathState: "managed",
           attachmentState: "exact",
@@ -426,13 +432,18 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
       },
       decideRegisteredFixOwnerRecoveryImpl: () => ({ kind: "publish-ahead" }),
       dispatchFixPreflightStandDownImpl: async () => undefined,
-      // W1-T4073: the fixture's head is no real commit; an empty head contract keeps the task as resolved.
       resolveTaskContractAtHeadImpl: () => ({ criteria: [] }),
       fixBranchClaimKeyImpl: () => "claim-key",
-      createFixRungWorktreeImpl: () => undefined,
-      captureWorktreeSnapshotImpl: () => ({ headSha: checkoutHead }),
-      buildFixRungDispatchArgsImpl: () => ({}),
+      createFixRungWorktreeImpl: (_repo: string, worktree: string) => {
+        if (checkoutHead === undefined) return;
+        execFileSync("git", ["clone", "--quiet", "--local", "--no-checkout", headRepo.dir, worktree]);
+        execFileSync("git", ["-C", worktree, "checkout", "--quiet", "--detach", checkoutHead]);
+      },
       openTaskIdsFromPlanImpl: () => new Set(["W1-T2890"]),
+    } as unknown as Parameters<typeof buildSweepEffects>[0];
+    const effects = buildSweepEffects({
+      ...fixtureEffects,
+      buildFixRungDispatchArgsImpl: () => ({}),
       runFixRungImpl: async (args: { resumeCi?: unknown; beginCiWaitResume?: () => Promise<string | undefined>; deps: {
         push: (wt: string, branch: string, sha: string) => Promise<void>;
         fetchCiFailures: (url: string, head: string) => Promise<unknown>;
@@ -453,14 +464,14 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
         return { outcome: "stood_down", strikes: 0, retriggers: 0, reason: "test" };
       },
       spawnImpl: async () => ({ sessionId: "new-session" }) as never,
-    } as unknown as Parameters<typeof buildSweepEffects>[0]);
+    });
 
     await withLiveWritesAllowed(() =>
       effects.dispatchFix!(
         {
           prNumber: 2890,
           prUrl: "https://github.com/craigoley/remudero/pull/2890",
-          headSha: "remote123456789",
+          headSha,
           taskId: "W1-T2890",
           priorStrikes: 0,
           mergeState: "clean",
@@ -480,8 +491,8 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
     };
     const resume = () => withLiveWritesAllowed(() =>
       effects.dispatchFix!(view, { unmetCriteria: [], resumeCi: { handoff: handedOff, state: "red" } }));
-    const runProductionSweep = (pr: OpenPrView) => withLiveWritesAllowed(() => runSweep([pr], {
-      runId: "sweep-resume-test", ledgerPath, dispatchFix: effects.dispatchFix,
+    const runProductionSweep = (pr: OpenPrView, activeEffects = effects) => withLiveWritesAllowed(() => runSweep([pr], {
+      runId: "sweep-resume-test", ledgerPath, dispatchFix: activeEffects.dispatchFix,
       arm: () => {}, close: () => {}, escalate: () => {}, appendLine: appendLedger,
     }));
     const handoffRow = { step: "fix.ci_wait_handoff", run_id: "fixture-child", task_id: task.id,
@@ -498,6 +509,10 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
     checkoutHead = headSha;
     assert.match(JSON.stringify(await resume()), /handoff checks changed/);
     assert.equal(resumed, 0);
+    checkoutHead = undefined;
+    assert.match(JSON.stringify(await resume()), /checkout HEAD could not be read/);
+    assert.equal(resumed, 0);
+    checkoutHead = headSha;
     securityState = "SUCCESS";
     corruptArchive = true;
     assert.match(JSON.stringify(await resume()), /CI handoff history could not be read/);
@@ -518,6 +533,44 @@ test("W1-T4693: the sweep's fix dispatch hands runFixRung the same push, so its 
     assert.equal(resumed, 1);
     assert.match(JSON.stringify(await resume()), /already consumed or replaced/);
     assert.equal(resumed, 1);
+    const resumedRows = readFileSync(ledgerPath, "utf8").trim().split("\n").map(line => JSON.parse(line))
+      .filter(row => row.step === "fix.live_round_resumed");
+    assert.deepEqual(resumedRows.map(row => row.round_id), [handedOff.roundId]);
+
+    await t.test("a green handoff reviews the exact checkout once through the installed rung", async () => {
+      writeFileSync(ledgerPath, "");
+      ciConclusion = "SUCCESS";
+      const checkoutHeadsReviewed: string[] = [];
+      const installedEffects = buildSweepEffects({
+        ...fixtureEffects,
+        fetchPrDiffFilesImpl: async () => [],
+        fetchPrBodyImpl: async () => "Current PR body",
+        ghLiveStateImpl: async () => ({ ok: true, state: "OPEN" }),
+        spawnImpl: async () => assert.fail("the recorded green round must not start another worker"),
+        runReviewImpl: async (input: { prUrl: string; headCheckoutDir: string; report: string; task: { id: string } }) => {
+          assert.equal(input.prUrl, prUrl);
+          assert.equal(input.task.id, task.id);
+          assert.equal(input.report, "Current PR body");
+          checkoutHeadsReviewed.push(execFileSync("git", ["-C", input.headCheckoutDir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim());
+          return { state: "success", criteria: [], headSha, summary: "fixture review passed", reviewerOutcome: "success" };
+        },
+      });
+      const green = { ...view, checksState: "green" as const };
+      checkoutHead = priorHeadSha;
+      await runProductionSweep(green, installedEffects);
+      assert.deepEqual(checkoutHeadsReviewed, []);
+      assert.equal(readFileSync(ledgerPath, "utf8").includes("fix.live_round_resumed"), false);
+
+      checkoutHead = headSha;
+      await runProductionSweep(green, installedEffects);
+      await runProductionSweep(green, installedEffects);
+      const rows = readFileSync(ledgerPath, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      assert.deepEqual(checkoutHeadsReviewed, [headSha]);
+      assert.deepEqual(rows.filter(row => row.step === "fix.live_round_resumed").map(row => [
+        row.round_id, row.head_sha, row.ci,
+      ]), [[handedOff.roundId, headSha, "green"]]);
+      assert.deepEqual(rows.filter(row => row.step === "fix.review").map(row => row.round_id), [handedOff.roundId]);
+    });
   } finally {
     process.env.PATH = oldPath;
     rmSync(shim.dir, { recursive: true, force: true });
