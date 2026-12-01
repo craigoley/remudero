@@ -207,7 +207,8 @@ describe("test/a-progress-judge-decides-the-next-fix-round.test.ts", () => {
     const f = await runRungFixture("unavailable");
     assert.equal(f.outcome.outcome, "handed_off");
     assert.equal(f.workers, 1);
-    assert.equal(f.judgments, 1);
+    // W1-T15386: a refused answer is re-asked once in the same pass; two refusals hand off.
+    assert.equal(f.judgments, 2);
     assert.match(f.outcome.reason, /absent or unparseable/);
     assert.deepEqual(f.issueBodies, []);
   });

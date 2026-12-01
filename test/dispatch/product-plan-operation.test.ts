@@ -7,9 +7,9 @@ import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { acquireInflightLock } from "#src/lib/inflight-lock.js";
 import { createHash } from "node:crypto";
-import { repoRoot } from "#test/helpers/repo-root.js";
+import { REPO_ROOT, repoRoot } from "#test/helpers/repo-root.js";
 import { test, type TestContext } from "node:test";
-import { fixedClock } from "#src/lib/clock.js";
+import { fixedClock, systemClock } from "#src/lib/clock.js";
 import { compactRotations } from "#src/lib/ledger.js";
 import { readLedgerKeyManifest } from "#src/lib/ledger-key-manifest.js";
 import { ProductIntentStore } from "#src/lib/product-intent-store.js";
@@ -28,11 +28,18 @@ const actor = "clerk:alice";
 const HEAD = "a".repeat(40);
 const MOVED = "b".repeat(40);
 const ID = 1432832754;
-const identity = { provider: "github", id: ID, owner: "craigoley", name: "wreckterra", defaultBranch: "main", visibility: "public", verifiedAt: "2026-10-26T00:00:00.000Z" } as const;
+const REQUESTED = systemClock.iso();
+const identity = { provider: "github", id: ID, owner: "craigoley", name: "wreckterra", defaultBranch: "main", visibility: "public", verifiedAt: REQUESTED } as const;
 const envelope = { budgetUsd: 30, maxConcurrentBuilds: 1, existingSetupOnly: true };
 const brief = { idea: "private original mobile combat idea", name: "Wreckterra", constraints: ["mobile first"], resourceEnvelope: envelope };
-const REQUESTED = "2026-10-26T01:00:00.000Z";
 const PR_URL = "https://github.com/craigoley/wreckterra/pull/42";
+// The planner and ledger-reader children this suite spawns stamp and stat on the same wall clock as the gateway in
+// production. Under a shifted test clock they take the same shift, so neither side of a comparison sits a shift
+// away from the other (W1-T14786). Unshifted, this adds nothing.
+if (process.env.FK_SHIFT_DAYS) {
+  process.env.NODE_OPTIONS = [process.env.NODE_OPTIONS, `--import=${pathToFileURL(join(REPO_ROOT, "scripts", "clock-shift.mjs")).href}`]
+    .filter(Boolean).join(" ");
+}
 
 /** The fake checkout carries no git tree: these suites assume a present table (W1-T11195 tests the reader itself). */
 const runnerConfig = async (_checkout: string, head: string) => ({ state: "present" as const, head, path: ".remudero/mounts.yaml", digest: "0".repeat(64) });
@@ -1482,7 +1489,7 @@ test("W1-T13875 criterion 3: a view taken while rotation drains the replaced liv
   // the rotation's drain has yet to copy across. The rotation lock is held throughout.
   writeFileSync(f.ledgerPath, `${exit}\n`);
   const lock = `${f.ledgerPath}.rotate.lock`;
-  writeFileSync(lock, JSON.stringify({ pid: process.pid, host: "fixture", startedAt: new Date().toISOString() }));
+  writeFileSync(lock, JSON.stringify({ pid: process.pid, host: "fixture", startedAt: systemClock.iso() }));
   // The drain finishes, and the lock is released, shortly after the reader first looks at the lock or the live file.
   preloadChildModule(t, f, `
     import fs from "node:fs";

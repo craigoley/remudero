@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import type { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -17,6 +17,9 @@ import {
 import { appendLedger } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { readLedgerLines } from "./status.js";
+import { LoopBoundedChildTimeout } from "./loop-bounded-child.js";
+import { execFileRouted } from "./spawn-helper.js";
+import { hostWorktreeGitAsync } from "./worktree-git.js";
 import type { Config } from "./config.js";
 import type { LayeredLearningsHomes, SelectedLearningHandle, LearningsIndex, LearningsSelectionContext, LearningMatchCounts } from "./learnings.js";
 import type { RunResult } from "./run-result.js";
@@ -611,6 +614,13 @@ export interface WipeTestRunTaskOptions {
 
 export type WipeTestRunTask = (taskId: string, opts: WipeTestRunTaskOptions) => Promise<RunResult>;
 
+interface WipeTestSandboxGitBound {
+  boundMs: number;
+  basis: string;
+  samples: number;
+  childRunId: string;
+}
+
 export interface WipeTestPairRunDeps {
   config: Config;
   repoRoot: string;
@@ -619,6 +629,7 @@ export interface WipeTestPairRunDeps {
   targetArgs?: string[];
   runTaskFn: WipeTestRunTask;
   execFileSyncFn?: typeof execFileSync;
+  sandboxGitBound?: WipeTestSandboxGitBound;
   ledgerPath?: string;
   runId?: string;
   pairIndex?: number;
@@ -674,6 +685,46 @@ function materializeGeneratedSubject(planPath: string, subject: WipeTestPairSubj
   writeFileSync(join(shardDir, `${subject.id}.yaml`), renderGeneratedSubjectTask(subject, repo), "utf8");
 }
 
+async function prepareWipeTestSandbox(
+  repoDir: string, repo: string, taskId: string, ledgerPath: string, deps: WipeTestPairRunDeps,
+): Promise<string | undefined> {
+  const { execFileSyncFn, sandboxGitBound } = deps;
+  if (!existsSync(repoDir)) {
+    mkdirSync(dirname(repoDir), { recursive: true });
+    const args = ["repo", "clone", `${deps.owner}/${repo}`, repoDir];
+    if (execFileSyncFn) execFileSyncFn("gh", args, { stdio: "inherit" });
+    else await execFileRouted("gh", args, { encoding: "utf8" });
+    return;
+  }
+
+  const timeout = sandboxGitBound?.boundMs;
+  const options = { timeout, configReadTimeoutMs: timeout, killSignal: "SIGKILL" as const, processGroup: timeout !== undefined };
+  let operation = "fetch";
+  try {
+    if (execFileSyncFn) {
+      execFileSyncFn("git", ["-C", repoDir, "fetch", "--quiet", "origin"], { stdio: "pipe" });
+      execFileSyncFn("git", ["-C", repoDir, "reset", "--hard", "--quiet", "origin/main"], { stdio: "pipe" });
+      return;
+    }
+    const started = performance.now();
+    await hostWorktreeGitAsync(repoDir, ["fetch", "--quiet", "origin"], options);
+    if (sandboxGitBound) {
+      const { boundMs, basis, samples, childRunId } = sandboxGitBound;
+      appendLedger(ledgerPath, {
+        step: "wipetest.child", run_id: childRunId, task_id: taskId, outcome: "fetch_settled",
+        fetch_elapsed_ms: Math.ceil(performance.now() - started),
+        bound_ms: boundMs, bound_basis: basis, bound_samples: samples,
+      });
+    }
+    operation = "reset";
+    await hostWorktreeGitAsync(repoDir, ["reset", "--hard", "--quiet", "origin/main"], options);
+  } catch (e) {
+    if (!(e instanceof LoopBoundedChildTimeout) || !sandboxGitBound) throw e;
+    const { boundMs, basis, samples } = sandboxGitBound;
+    return `wipe-test sandbox ${operation} exceeded its ${boundMs} ms bound (${basis}, ${samples} samples)`;
+  }
+}
+
 /** Run one wipe-test pair. This is the shared core behind the operator CLI verb and the cadence
  *  rung: both paths resolve the target, prepare the sandbox checkout, preflight the subject, run
  *  the two isolated arms, and ledger through {@link ledgerWipeTestPair}. */
@@ -687,21 +738,14 @@ export async function runWipeTestPair(
   if ("error" in resolved) return { status: "refused", reason: resolved.error };
   const { repo } = resolved.target;
 
-  const execFileSyncFn = deps.execFileSyncFn ?? execFileSync;
   const ledgerPath = deps.ledgerPath ?? ledgerPathForRoot(deps.config.root);
   const isSelf = repo === deps.selfRepo;
   const reposDir = join(deps.config.root, "repos");
   const planPath = isSelf ? join(deps.repoRoot, "plan", "tasks.yaml") : join(reposDir, repo, "plan", "tasks.yaml");
 
   if (!isSelf) {
-    const repoDir = join(reposDir, repo);
-    if (!existsSync(repoDir)) {
-      mkdirSync(dirname(repoDir), { recursive: true });
-      execFileSyncFn("gh", ["repo", "clone", `${deps.owner}/${repo}`, repoDir], { stdio: "inherit" });
-    } else {
-      execFileSyncFn("git", ["-C", repoDir, "fetch", "--quiet", "origin"], { stdio: "pipe" });
-      execFileSyncFn("git", ["-C", repoDir, "reset", "--hard", "--quiet", "origin/main"], { stdio: "pipe" });
-    }
+    const reason = await prepareWipeTestSandbox(join(reposDir, repo), repo, subject.id, ledgerPath, deps);
+    if (reason) return { status: "refused", reason, target: resolved.target, planPath };
   }
   materializeGeneratedSubject(planPath, subject, repo);
 

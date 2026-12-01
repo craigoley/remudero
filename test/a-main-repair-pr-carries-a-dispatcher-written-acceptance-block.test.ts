@@ -395,9 +395,8 @@ test("W1-T8572: the revert body proves the revert with executable proofs", () =>
     "+recorded 33/53 before it",
   ].join("\n");
   const bodies = {
-    withTests: mainRepairRevertBody(revert, { testFiles: [SPENT_CHECK_TEST] }),
+    withTests: mainRepairRevertBody(revert, { testFiles: [SPENT_CHECK_TEST, "test/b.test.ts"], revertDiff }),
     withDiff: mainRepairRevertBody(revert, { revertDiff }),
-    withNothing: mainRepairRevertBody(revert),
   };
   for (const [name, body] of Object.entries(bodies)) {
     assert.ok(!/\|\s*ci:/.test(body), `${name}: no ci: proof`);
@@ -406,8 +405,9 @@ test("W1-T8572: the revert body proves the revert with executable proofs", () =>
     for (const proof of proofs) assert.ok(proof.startsWith("unit test:") || proof.startsWith("grep:"), `${name}: ${proof}`);
     assert.deepEqual(inertAcceptanceProofs(body), [], `${name}: every proof executes`);
   }
-  assert.deepEqual(parseAcceptanceBlock(bodies.withTests).map((c) => c.proof), [`unit test: ${SPENT_CHECK_TEST}`]);
+  assert.deepEqual(parseAcceptanceBlock(bodies.withTests).map((c) => c.proof), [`unit test: ${SPENT_CHECK_TEST}`, "unit test: test/b.test.ts"]);
   assert.deepEqual(parseAcceptanceBlock(bodies.withDiff).map((c) => c.proof), ["grep: recorded 33/53 before it in census.txt"]);
+  assert.deepEqual(parseAcceptanceBlock(mainRepairRevertBody(revert)), []);
 });
 
 test("W1-T13351: a worker proof the gate would grade stale at the base is replaced by a grep of the repair before the PR opens", async () => {

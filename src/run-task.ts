@@ -145,7 +145,7 @@ export { IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_WAIT_TARGET_CONTRACT, RUN_
 export type { WorkerStateSensor, SyncedPlan, BoundaryCheckpointRestore, AddedTestsAtHead, PrHeadGateway, OwnershipVerdict, RemotePresenceProbeFailure, FallbackPushCause, PollDeps, PrOpenHandoffDeclineReason, ExternalWaitFreshness, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, ReadFixRoundCommits, WorkerErrorVerdict, NoPrVerdict, AlreadySatisfiedClaim, AlreadySatisfiedRefusal, AlreadySatisfiedResolution, AlreadySatisfiedVerdict, ReconArtifact, ProbeKeyInputs, ProbeProof, ProbeVerdictCache, RunTaskContext, ManagedCheckoutRefresh, SourceSizeGatePostureResult, RunErrorCause, CensusPushRefusal, CensusChildResult, CensusChildRunner, FixRoundPushReceipt, CoveragePrecheck, CoverageRunResult, CoveragePrecheckPorts, CensusPushRungOutcome, MaterializationErrorClass, MaterializationFailure, WorkerEditCommit, RequiredCompanion, PublishAbandonedFixOwnerAheadDeps };
 import { newPublicTaskRecords, readCatalogNewTasksRow } from "./cli/commands/lint-plan.js";
 import { daemonCommand as daemonCommandFromModule, daemonTargetCheckoutRoot, readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync, type DaemonCommandHost, type GardenBuildContext } from "./cli/commands/daemon.js";
-import { daemonBoot, GH_CHECK_IDENTITY_UNREADABLE } from "./lib/daemon.js";
+import { daemonBoot, GH_CHECK_IDENTITY_UNREADABLE, learnedSweepBound, SWEEP_BOUND_WINDOW } from "./lib/daemon.js";
 import { describeProcessCwdProbe, pathIsAtOrBelow, readBoundedProcessCwdCensus as readProcessCwdCensus, type ProcessCwdCensus, type ProcessCwdCensusDeps, type UnreadableCwdDetail } from "./lib/process-cwd-census.js";
 export type { ProcessCwdCensus, ProcessCwdCensusDeps } from "./lib/process-cwd-census.js";
 import { settleRunChildBacklog } from "./lib/run-child.js";
@@ -238,7 +238,7 @@ import { StringDecoder } from "node:string_decoder";
 import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync } from "node:fs/promises";
 import { BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason, baseReproductionFiles, decideBaseReproduction, probeCacheFromLedger, probeCacheKey, type BaseProbeFile, type BaseProbeResult } from "./lib/base-reproduction.js";
 import { assessRefreshClearance, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger, type ImportClosureRead } from "./lib/base-reproduction.js";
-import { assembleAdaptiveQueueFlow, createFixRoundUnionReader, readMemoryHeadroomFraction, type FixRoundReader } from "./lib/adaptive-wip.js";
+import { assembleAdaptiveQueueFlow, createFixRoundUnionReader, readDaemonHeadroomFraction, type FixRoundReader } from "./lib/adaptive-wip.js";
 import { RUN_AGENT_WAIT_HEAP_STEP, type AgentWaitHeap } from "./lib/agent-wait-heap.js";
 import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome } from "./lib/fix-outcome.js";
 import { fixRoundBaseHead } from "./lib/fix-round-base.js";
@@ -388,7 +388,7 @@ export {
 };
 export type { ArmDeps, ArmOutcome, ArmAttemptResult, DirectMergePreflightEvidence, DisarmOutcome, ArmLane };
 import { resolveProviderRoutingPolicy } from "./lib/provider-routing-policy.js";
-import { selectRuntimeReviewWidth } from "./lib/review-capacity.js";
+import { readDaemonCgroupMemory } from "./lib/review-capacity.js";
 import { createBoardSnapshotCache, readOpenBoardSnapshot, type BoardSnapshotCache } from "./lib/board-snapshot-cache.js";
 import { createChangedFilesCache, type ChangedFilesCache } from "./lib/changed-files-cache.js";
 import { isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic } from "./lib/fs-race-safe.js";
@@ -989,6 +989,7 @@ import {
 import { consoleProjectionWorker } from "./lib/console-snapshot-cache.js";
 import { runRelayClient } from "./lib/relay-client.js";
 import { assertProposedPlanLoads,
+  stampTriagedIncidentFixes,
   buildGrillEscalation,
   decideTriage,
   diffCitesFeedback,
@@ -1472,7 +1473,7 @@ import {
 } from "./lib/coverage-improvement.js";
 import { mineVerdictRows, verdictCalibrationReport, VERDICT_OUTCOME_STEP, type UnmeasurableCause } from "./lib/verdict-calibration.js";
 import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./lib/autonomy.js";
-import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type PlanReconcileShardRecord, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
+import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type PlanReconcileShardRecord, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
 import {
   routedModelIdsFromCheckout,
   watchSuccessorModels,
@@ -1747,6 +1748,7 @@ import {
   resolveWipeTestFactor,
   resolveWipeTestTarget,
   runWipeTestPair,
+  type WipeTestRunTask,
   WIPE_TEST_SANDBOX_DEFAULT,
   type WipeTestMergedState,
   type WipeTestPairSubject,
@@ -1869,7 +1871,8 @@ import { prBodyDigest } from "./lib/sweep.js";
 import { diagnoseBodyDefects, rewriteCriterionProofs } from "./lib/body-repair.js";
 import { criterionFieldTampered, filingSelfCreditCheck, missingReviewReuseFact, priorPostedReviewRow, proofChildEnv, proofSandboxArgv, proofSandboxStatus, ProofSandboxUnavailableError } from "./lib/review.js";
 import { inertAcceptanceProofs, PR_BODY_ACCEPTANCE_GRAMMAR } from "./lib/proof-grammar.js";
-import { type BaseProofGrader, diffAnchor, mainRepairAcceptanceFor, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
+import { type BaseProofGrader, diffAnchor, draftMainRepairRevertCriteria, mainRepairAcceptanceFor, mainRepairRevertCriteria, type MainRepairRevertEvidence, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
+import { readRevertProofText, readRevertTreeChecks } from "./lib/file-state-proof.js";
 import { checkProofBaseGrader } from "./lib/repair-proof-grader.js";
 export { diffAnchor };
 export type { DiffAnchor, DiffAnchorUnavailableReason } from "./lib/main-repair-acceptance.js";
@@ -6191,9 +6194,9 @@ export function bodyRepairFallback(
 
 /** The checkout's own diff since its merge base with origin/main, `undefined` when git cannot read it. Three dots,
  *  so a main that moved since the branch point never shows main's own changes as this branch's additions. */
-export function diffSinceMergeBase(cwd: string, head = "HEAD"): string | undefined {
+export function diffSinceMergeBase(cwd: string, head = "HEAD", encoding: "utf8" | "latin1" = "utf8"): string | undefined {
   try {
-    return hostWorktreeGitAtTopLevel(cwd, ["diff", "--no-color", "--no-ext-diff", "-U0", `origin/main...${head}`], { maxBuffer: 1 << 26 });
+    return hostWorktreeGitAtTopLevel(cwd, ["diff", "--no-color", "--no-ext-diff", "-U0", `origin/main...${head}`], { maxBuffer: 1 << 26, encoding });
   } catch (e) {
     void e; // an unreadable diff is the `no-diff` reason the caller ledgers
     return undefined;
@@ -23967,7 +23970,7 @@ export function buildBoardReviewDaemonHooks(deps: {
  *  `renderGeneratedSubjectTask`); W1-T4092's scheduler refuses anything else. */
 const WIPE_TEST_SANDBOX_SUBJECT_RISK = "low" as const;
 
-export function buildWipeTestCadenceDaemonHooks(deps: {
+interface WipeTestCadenceHookOptions {
   check?: () => WipeTestCadenceDecision;
   run?: (decision: Extract<WipeTestCadenceDecision, { fire: true }>) => Promise<WipeTestCadenceRunResult>;
   config?: Config;
@@ -23977,17 +23980,23 @@ export function buildWipeTestCadenceDaemonHooks(deps: {
   /** The evidence read; production builds one {@link createWipeTestEvidenceReader} per hooks build, so its
    *  incremental union lives as long as the daemon. */
   readEvidence?: ReturnType<typeof createWipeTestEvidenceReader>;
-  runTaskFn?: typeof runTask;
-  execFileSyncFn?: typeof execFileSync;
+  runTaskFn?: WipeTestRunTask;
+  childRunId?: string;
+  recovering?: boolean;
   targetArgs?: string[];
   resolveMergedState?: (taskId: string, planPath: string, config: Config) => WipeTestMergedState;
   draw?: () => number;
-} = {}): {
-  checkWipeTestCadence: () => WipeTestCadenceDecision;
-  runWipeTestCadence: (decision: Extract<WipeTestCadenceDecision, { fire: true }>) => Promise<WipeTestCadenceRunResult>;
-} {
+}
+
+function wipeTestCadencePolicy(deps: Pick<WipeTestCadenceHookOptions, "policy">): WipeTestCadencePolicy {
+  const policy = deps.policy ?? loadPolicy(policyPath(repoRoot));
+  return policy.values.wipeTestCadence;
+}
+
+export function buildWipeTestCadenceCheck(
+  deps: Pick<WipeTestCadenceHookOptions, "check" | "config" | "now" | "policy" | "learningsIndex" | "readEvidence" | "draw"> = {},
+): () => WipeTestCadenceDecision {
   const configFor = () => deps.config ?? loadConfig();
-  const policyFor = () => deps.policy ?? loadPolicy(policyPath(repoRoot));
   const readEvidence = deps.readEvidence ?? createWipeTestEvidenceReader();
   const learningsIndexFor =
     deps.learningsIndex ?? (() => loadLearningsIndex(join(projectLearningsHome(repoRoot), "index.json")));
@@ -23995,11 +24004,10 @@ export function buildWipeTestCadenceDaemonHooks(deps: {
   // per slot, so re-deriving it (index load, subject generation, the marker re-read) on every pulse of an
   // unablated slot reaches the same skip. A slot that fires is never reused; it records its fire instead.
   let slotSkip: { key: string; reason: string } | undefined;
-  const check =
-    deps.check ??
+  return deps.check ??
     (() => {
       const config = configFor();
-      const policy: WipeTestCadencePolicy = policyFor().values.wipeTestCadence;
+      const policy = wipeTestCadencePolicy(deps);
       const now = clockFromDateFn(deps.now).date();
       const paced = wipeTestCadenceCheck({ root: config.root, policy, now });
       if (!paced.fire) return paced;
@@ -24049,13 +24057,28 @@ export function buildWipeTestCadenceDaemonHooks(deps: {
         evidence,
       };
     });
+}
+
+export function buildWipeTestCadenceDaemonHooks(deps: WipeTestCadenceHookOptions = {}): {
+  checkWipeTestCadence: () => WipeTestCadenceDecision;
+  runWipeTestCadence: (decision: Extract<WipeTestCadenceDecision, { fire: true }>) => Promise<WipeTestCadenceRunResult>;
+} {
+  const configFor = () => deps.config ?? loadConfig();
   const run =
     deps.run ??
     (async (decision) => {
       const config = configFor();
       const now = deps.now?.() ?? new Date();
-      recordWipeTestCadenceFire(config.root, now);
-      const self = resolveOwnerRepo();
+      const marker = deps.recovering ? readMeasurementCadenceMarker(wipeTestCadenceMarkerPath(config.root)) : undefined;
+      if (marker?.kind !== "ok" || !marker.marker.fires.includes(now.toISOString())) {
+        recordWipeTestCadenceFire(config.root, now);
+      }
+      const self = await resolveOwnerRepoAtAsync(repoRoot);
+      const ledgerPath = ledgerPathFor(config);
+      const bound = learnedSweepBound({
+        fallbackMs: wipeTestCadencePolicy(deps).minIntervalMinutes * 60_000,
+        settledMs: wipeTestSandboxFetchDurations(dirname(ledgerPath)),
+      });
       const result = await runWipeTestPair(decision.subject, decision.factor, {
         config,
         repoRoot,
@@ -24063,8 +24086,8 @@ export function buildWipeTestCadenceDaemonHooks(deps: {
         selfRepo: self.repo,
         targetArgs: deps.targetArgs ?? [],
         runTaskFn: deps.runTaskFn ?? runTask,
-        execFileSyncFn: deps.execFileSyncFn ?? execFileSync,
-        ledgerPath: ledgerPathFor(config),
+        sandboxGitBound: { ...bound, childRunId: deps.childRunId ?? `WIPETEST-${now.getTime()}` },
+        ledgerPath,
         pairIndex: decision.seq - 1,
         resolveMergedState:
           deps.resolveMergedState ?? ((taskId, planPath, cfg) => defaultWipeTestMergedState(taskId, planPath, cfg, self.owner)),
@@ -24078,7 +24101,19 @@ export function buildWipeTestCadenceDaemonHooks(deps: {
         factor: decision.factor,
       };
     });
-  return { checkWipeTestCadence: check, runWipeTestCadence: run };
+  return { checkWipeTestCadence: buildWipeTestCadenceCheck(deps), runWipeTestCadence: run };
+}
+
+function wipeTestSandboxFetchDurations(stateDir: string): number[] {
+  let samples = 0;
+  const { rows } = readLedgerUnionRecordsSync(stateDir, {
+    step: "wipetest.child", liveFirst: true, order: "newest-first",
+    where: (row) => typeof row.fetch_elapsed_ms === "number" && Number.isFinite(row.fetch_elapsed_ms) && row.fetch_elapsed_ms > 0,
+    onRecord: () => { samples++; },
+    satisfied: () => samples >= SWEEP_BOUND_WINDOW,
+  });
+  return rows.sort((a, b) => String(a.ts).localeCompare(String(b.ts)))
+    .slice(-SWEEP_BOUND_WINDOW).map((row) => row.fetch_elapsed_ms as number);
 }
 
 /**
@@ -26521,7 +26556,9 @@ function queueGovernorGateFor(
     const flow = deriveQueueGovernorTrailingFlow(lines, nowMs, policy);
     const adaptive = assembleAdaptiveQueueFlow({
       lines, ownedPrNumbers, nowMs, baseLimit: policy.wipLimit,
-      trailingMergedCount: flow.trailingMergedCount, readHeadroom: () => readMemoryHeadroomFraction(),
+      trailingMergedCount: flow.trailingMergedCount,
+      // W1-T15395: the daemon cgroup's memory.high headroom; host MemAvailable only when the cgroup is unbounded or unread.
+      readHeadroom: () => readDaemonHeadroomFraction(() => readDaemonCgroupMemory()),
     });
     const result = checkQueueGovernor(owned, policy, {
       pressure: readQueuePressure(policy.memoryFloorMib, ledgerPath),
@@ -26540,6 +26577,8 @@ function queueGovernorGateFor(
       pressure_reason: result.pressure?.reason, pressure_binding: result.pressure?.binding, pressure_tier: result.pressure?.tier,
       pressure_host_available_mib: result.pressure?.hostAvailableMib,
       ...reclaimLedgerFields(result.pressure?.reclaim),
+      headroom_fraction: adaptive.headroomFraction ?? null, headroom_source: adaptive.headroomSource ?? null,
+      ...(adaptive.headroomFallback !== undefined ? { headroom_fallback: adaptive.headroomFallback } : {}),
       tier: result.tier, deferred: result.deferred });
     if (!result.deferred) {
       admission = result;
@@ -26548,6 +26587,8 @@ function queueGovernorGateFor(
           run_id: runId, task_id: "GOVERNOR", step: "dispatch_admitted_adaptive_wip",
           observed_open_count: owned, base_wip_limit: policy.wipLimit, wip_limit: result.wipLimit,
           stuck_owned_count: result.stuckOwnedCount ?? 0, headroom_fraction: result.headroomFraction ?? null,
+          headroom_source: adaptive.headroomSource ?? null,
+          ...(adaptive.headroomFallback !== undefined ? { headroom_fallback: adaptive.headroomFallback } : {}),
           headroom_unread: adaptive.headroomUnread, headroom_error: adaptive.headroomError ?? null, trailing_merged_count: flow.trailingMergedCount,
           trailing_opened_count: flow.trailingOpenedCount, tier: result.tier,
         });
@@ -30279,7 +30320,7 @@ function daemonCommandHost(): DaemonCommandHost {
     buildRetroDaemonHooks,
     buildSweepHook,
     buildSweepLightHook,
-    buildWipeTestCadenceDaemonHooks,
+    buildWipeTestCadenceCheck,
     costGovernorGateFor,
     createDaemonGatewayFactory,
     createOpenPrCountObservation,
@@ -37095,6 +37136,8 @@ async function triageCommandLocked(
     // (monolith + tasks.d shards) does not load — e.g. a minted id a shard already owns — BEFORE
     // any push, with the duplicate named. See lib/triage.ts's assertProposedPlanLoads.
     if (decision.action === "propose") {
+      // W1-T15471: a fix filed for an incident declares it, so the daemon sees it recur before the fix loads.
+      stampTriagedIncidentFixes(worktreePath, changedFiles, entry);
       try {
         assertProposedPlanLoads(worktreePath);
       } catch (e) {
@@ -42213,10 +42256,26 @@ export interface AlertFixDispatchDeps {
 
 /** W1-T13351 — the real repair-proof grader: check-proof from the repair worktree against its merge base with
  *  origin/main, `undefined` when git cannot name that merge base. */
-export function repairProofGraderFor(worktreePath: string): BaseProofGrader | undefined {
+export function repairProofGraderFor(worktreePath: string, revertExecutorRoot?: string): BaseProofGrader | undefined {
   try {
     const mergeBase = hostWorktreeGitAtTopLevel(worktreePath, ["merge-base", "origin/main", "HEAD"]).trim();
-    return mergeBase === "" ? undefined : checkProofBaseGrader(worktreePath, mergeBase);
+    if (mergeBase === "") return undefined;
+    if (revertExecutorRoot === undefined) return checkProofBaseGrader(worktreePath, mergeBase);
+    return checkProofBaseGrader(revertExecutorRoot, mergeBase, async (argv, { timeoutMs }) => {
+      try {
+        const { stdout } = await execFileRouted(process.execPath, argv, {
+          cwd: worktreePath, encoding: "utf8", timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024,
+          env: { ...process.env, RMD_SELF_SYNC_DONE: "1" },
+        });
+        // check-proof also exits zero when head passes and the base comparison is inconclusive.
+        return stdout.trimEnd().split("\n").at(-1)?.startsWith("discrimination: discriminates — ") ? CHECK_PROOF_EXIT.pass : null;
+      } catch (error) {
+        const { code, stdout } = error as { code?: unknown; stdout?: string };
+        // The Node entry can also exit 1 before running check-proof. Only a recorded verdict proves head failure.
+        if (code === CHECK_PROOF_EXIT.fail && (stdout === undefined || !/^verdict:\s+fail$/m.test(stdout))) return null;
+        return typeof code === "number" ? code : null;
+      }
+    });
   } catch (error) {
     void error; // the caller ledgers an ungraded body as `proofs_ungraded`
     return undefined;
@@ -42702,28 +42761,20 @@ async function openCheckedRepairPr(
   }
 }
 
-/** W1-T8572 — the revert PR's criteria, executable only: `unit test:` per failing test file the fix request had; with
- *  none, a `grep:` of a line the revert's own diff restores ({@link diffAnchor}); with neither, the dialected
- *  PR-open-time fallback. Never `ci:`, which no reviewer executes. */
-export function mainRepairRevertCriteria(
-  request: MainRepairRevertRequest,
-  evidence: { testFiles?: readonly string[]; revertDiff?: string } = {},
-): AcceptanceCriterion[] {
-  const sha = request.offendingSha.slice(0, 12);
-  const testFiles = evidence.testFiles ?? [];
-  if (testFiles.length > 0) return testFiles.map((path) => ({ claim: `${path} passes again with ${sha} reverted`, proof: `unit test: ${path}` }));
-  const anchor = diffAnchor(evidence.revertDiff);
-  if (anchor.kind === "anchored") return [{ claim: `reverting ${sha} restores its parent's ${anchor.path}`, proof: anchor.proof }];
-  return PR_OPEN_TIME_ACCEPTANCE_FALLBACK;
-}
+export { mainRepairRevertCriteria };
 
 /** The revert PR body: the failing check, the fix PR, and why that fix was not enough. */
-export function mainRepairRevertBody(request: MainRepairRevertRequest, evidence: { testFiles?: readonly string[]; revertDiff?: string } = {}): string {
+export function mainRepairRevertBody(request: MainRepairRevertRequest, evidence: MainRepairRevertEvidence = {}): string {
+  return renderMainRepairRevertBody(request, draftMainRepairRevertCriteria(request, evidence));
+}
+
+function renderMainRepairRevertBody(request: MainRepairRevertRequest, criteria: AcceptanceCriterion[]): string {
   const taskId = mainRepairRevertTaskId(request.offendingSha);
   const pr = request.offendingPr !== undefined ? `#${request.offendingPr}` : "an unnamed PR";
+  const acceptance = criteria.length === 0 ? [] : [renderAcceptanceBlock(criteria), ""];
   // W1-T10269: a reviewer regression names its outcome-mix evidence, not failing checks.
   const regression = reviewerRegressionRevertText(request);
-  if (regression) return [...regression.lead, "", renderAcceptanceBlock(mainRepairRevertCriteria(request, evidence)), "", `Remudero-Task: ${taskId}`].join("\n");
+  if (regression) return [...regression.lead, "", ...acceptance, `Remudero-Task: ${taskId}`].join("\n");
   return [
     `Reverts \`${request.offendingSha}\` (${pr}), the first red merge on \`${request.branch}\`.`,
     "",
@@ -42733,8 +42784,7 @@ export function mainRepairRevertBody(request: MainRepairRevertRequest, evidence:
     "Opened by the red-main repair lane (W1-T6403) as an ordinary PR: review, CI and branch protection",
     "judge it like any other. It is closed automatically if main turns green on its own head first.",
     "",
-    renderAcceptanceBlock(mainRepairRevertCriteria(request, evidence)),
-    "",
+    ...acceptance,
     `Remudero-Task: ${taskId}`,
   ].join("\n");
 }
@@ -42742,8 +42792,7 @@ export function mainRepairRevertBody(request: MainRepairRevertRequest, evidence:
  * W1-T6403 — ONE revert PR of the offending merge: `git revert --no-edit <sha>` on a fresh branch off
  * origin/main, the branch pushed (never forced, never to main) and the PR opened over REST through
  * `fetch`. A revert that does not apply cleanly is aborted and refused with its conflicting paths.
- * W1-T8572: its body proves the revert with `unit test:` per failing test file the fix request had (`testFiles`)
- * or a `grep:` of a line the revert restores, read from its own diff before the push ({@link mainRepairRevertCriteria}).
+ * An available grader requires a surviving proof candidate before the branch is pushed. Inconclusive proofs retain their criteria.
  */
 export async function openMainRepairRevertPr(
   owner: string,
@@ -42754,12 +42803,13 @@ export async function openMainRepairRevertPr(
   runId: string,
   fetch: GhApiFetcher = (args) => ghJsonAsync(args),
   testFiles: readonly string[] = [],
-  repairProofGrader: (worktreePath: string) => BaseProofGrader | undefined = repairProofGraderFor,
+  repairProofGrader?: (worktreePath: string) => BaseProofGrader | undefined,
 ): Promise<MainRepairRevertOutcome> {
   const taskId = mainRepairTaskId(request.offendingSha);
   const log = (step: string, extra: Record<string, unknown> = {}) =>
     appendLedger(ledgerPath, { run_id: runId, task_id: taskId, step, lane: "main-repair", ...extra });
-  const repoDir = repo === resolveOwnerRepo().repo ? repoRoot : join(config.root, "repos", repo);
+  const isSelf = repo === resolveOwnerRepo().repo;
+  const repoDir = isSelf ? repoRoot : join(config.root, "repos", repo);
   const branch = `run-${mainRepairRevertTaskId(request.offendingSha)}-${systemClock.now()}`;
   const worktreePath = join(worktreesDir(config), branch);
   try {
@@ -42780,13 +42830,27 @@ export async function openMainRepairRevertPr(
         conflictPaths,
       };
     }
-    const revertDiff = testFiles.length > 0 ? undefined : diffSinceMergeBase(worktreePath);
-    const evidence = { testFiles, ...(revertDiff === undefined ? {} : { revertDiff }) };
-    const anchor = testFiles.length > 0 ? undefined : diffAnchor(revertDiff);
-    if (anchor?.kind === "unavailable") log("main-repair.revert_anchor_unavailable", { offending_sha: request.offendingSha, reason: anchor.reason });
-    // W1-T13351: a failing suite can pass at the base under the proof executor; grade before the body is opened.
-    const body = await withGradedRepairProofs("main-repair.revert", mainRepairRevertBody(request, evidence), worktreePath,
-      revertDiff ?? diffSinceMergeBase(worktreePath), undefined, repairProofGrader, log);
+    const grade = repairProofGrader
+      ? repairProofGrader(worktreePath)
+      : repairProofGraderFor(worktreePath, isSelf ? worktreePath : repoRoot);
+    const revertDiffBytes = diffSinceMergeBase(worktreePath, "HEAD", "latin1");
+    const decode = (bytes: string | undefined) => bytes === undefined ? undefined : Buffer.from(bytes, "latin1").toString("utf8");
+    const revertDiff = decode(revertDiffBytes);
+    const treeChecks = await readRevertTreeChecks(worktreePath);
+    const changedPaths = new Set(treeChecks.filter((check) => check.kind === "entry" && check.rawPath === undefined).map((check) => check.path));
+    for (const match of (revertDiff ?? "").matchAll(/^\+\+\+ b\/(\S+)\r?$/gm)) changedPaths.add(match[1]);
+    const trackedTexts = new Map<string, string | undefined>();
+    for (const path of changedPaths) trackedTexts.set(path, await readRevertProofText(worktreePath, path, "latin1"));
+    const readFileBytes = (path: string) => trackedTexts.get(path);
+    const evidence = { testFiles, revertDiff, revertDiffBytes, readFile: (path: string) => decode(readFileBytes(path)), readFileBytes, treeChecks };
+    const { criteria, stale } = await mainRepairRevertCriteria(request, evidence, grade);
+    const staleProofEvidence = stale.length > 0 ? { stale_proofs: stale } : {};
+    if (criteria.length === 0 && grade !== undefined) {
+      const reason = "no-discriminating-proof";
+      log("main-repair.revert_refused", { branch, offending_sha: request.offendingSha, reason, ...staleProofEvidence });
+      return { refused: reason };
+    }
+    const body = renderMainRepairRevertBody(request, criteria.length > 0 ? criteria : PR_OPEN_TIME_ACCEPTANCE_FALLBACK);
     await gitPushRunBranchAsync(worktreePath, { stdio: "ignore" });
     const subject = request.offendingPr !== undefined ? `revert #${request.offendingPr}` : `revert ${request.offendingSha.slice(0, 12)}`;
     const created = (await fetch(
@@ -42799,7 +42863,9 @@ export async function openMainRepairRevertPr(
     )) as { html_url?: unknown };
     if (typeof created?.html_url !== "string") throw new Error(`GitHub's PR create for ${branch} returned no html_url`);
     const prUrl = created.html_url;
-    log("main-repair.revert_pr_opened", { pr_url: prUrl, branch, offending_sha: request.offendingSha });
+    log("main-repair.revert_pr_opened", {
+      pr_url: prUrl, branch, offending_sha: request.offendingSha, proofs_ungraded: grade === undefined, ...staleProofEvidence,
+    });
     return { prUrl };
   } finally {
     try {
