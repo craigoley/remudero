@@ -137,10 +137,14 @@ export type MainRepairAcceptanceVerdict =
 
 /** One `unit test:` criterion per red suite the repair was dispatched for, skipping a proof already in `taken`. A red
  *  suite fails at the base by definition, so this proof discriminates by construction. */
-function redSuiteCriteria(redTestFiles: readonly string[], taken: ReadonlySet<string>): AcceptanceCriterion[] {
+function redSuiteCriteria(
+  redTestFiles: readonly string[],
+  taken: ReadonlySet<string>,
+  proofFor = (path: string) => `unit test: ${path}`,
+): AcceptanceCriterion[] {
   const out: AcceptanceCriterion[] = [];
   for (const path of new Set(redTestFiles)) {
-    const proof = `unit test: ${path}`;
+    const proof = proofFor(path);
     if (taken.has(proof) || parseWhitelistedProof(proof) === null) continue;
     out.push({ claim: `${path} passes again on the repaired head`, proof });
   }
@@ -196,7 +200,7 @@ export function revertDiffTestCriteria(diffText: string | undefined): Acceptance
   for (const [, path] of (diffText ?? "").matchAll(/^--- a\/[^\r\n]+\r?\n\+\+\+ b\/(\S+)\r?$/gm)) {
     paths.add(path!);
   }
-  return redSuiteCriteria([...paths], new Set()).filter(({ proof }) => {
+  return redSuiteCriteria([...paths], new Set(), testFileProofText).filter(({ proof }) => {
     const parsed = parseWhitelistedProof(proof);
     return parsed?.kind === "test" && !parsed.nameFiltered;
   });

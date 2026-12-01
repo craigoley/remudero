@@ -1894,10 +1894,10 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget, encodedFile
     if (!TEST_FILE_SUFFIX_RE.test(literal.path) || /[\r\n\u2028\u2029]/.test(literal.path)) return null;
     suitePath = literal.path;
   } else if (suiteExactReFor(roots).test(trimmed)) {
+    if (trimmed.includes("..")) return null; // preserve the ordinary whole-file proof syntax
     suitePath = trimmed;
   }
   if (suitePath !== undefined) {
-    if (suitePath.split("/").includes("..")) return null; // no path traversal out of the checkout — every root
     const suite = suiteRootFor(suitePath, roots);
     if (!suite) return null; // unreachable while the regex and roots agree; fail closed if not
     if (suite.runner === "vitest") {
@@ -2138,7 +2138,7 @@ export function parseWhitelistedProof(proof: string, target?: SuiteRegistryTarge
   const testMatch = proof.match(TEST_PATH_RE);
   if (testMatch) {
     const path = testMatch[0];
-    if (path.split("/").includes("..")) return null; // no path traversal out of the checkout
+    if (path.includes("..")) return null; // no path traversal out of the checkout
     return {
       kind: "test",
       command: "node",

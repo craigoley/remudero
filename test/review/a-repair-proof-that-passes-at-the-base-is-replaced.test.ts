@@ -252,7 +252,7 @@ test("W1-T15040 criterion 1: an add-only merge yields a surviving test proof tha
     assert.match(run(repo.dir), /ok \d+ - passing test/);
     return "discriminates";
   });
-  assert.deepEqual(criteria.map(({ proof }) => proof), [`unit test: ${path}`]);
+  assert.deepEqual(criteria.map(({ proof }) => proof), [`unit test file: encoded:${Buffer.from(path).toString("base64url")}`]);
 });
 
 test("W1-T15040 criterion 1: reverting a blank line yields a count that fails at base and passes at head", async (t) => {
@@ -429,18 +429,26 @@ test("W1-T15040 criterion 2: a discriminating reported suite keeps its still-fai
   assert.deepEqual(allFailed, { criteria: [], stale: [] });
 });
 
-test("W1-T15040 criterion 2: a reported filename with adjacent dots stays a literal suite path", async () => {
+test("W1-T15040 criterion 2: adjacent dots work in reported suite filenames without changing ordinary repair", async (t) => {
   const suite = "test/api..v2.test.ts";
-  const suiteProof = `unit test: ${suite}`;
-  const attempted: string[] = [];
-  const { criteria } = await mainRepairRevertCriteria({ offendingSha: "abc123" }, { testFiles: [suite, SUITE] }, async (proof) => {
-    attempted.push(proof);
+  const ordinary = `unit test: ${suite}`;
+  assert.equal(parseWhitelistedProof(ordinary), null);
+  assert.equal(parseWhitelistedProof(`run \`${suite}\``), null);
+
+  const body = `Acceptance:\n- verify the fix | ${ordinary}\n`;
+  const fix = mainRepairAcceptanceFor({ body, diffText: diffOf("src/helper.ts", [CODE]) });
+  assert.ok("defect" in fix && fix.resolution === "rewritten");
+  assert.deepEqual(parseAcceptanceBlock(fix.body).map(({ proof }) => proof), [`grep: ${CODE} in src/helper.ts`]);
+
+  const repo = makeRuntimeFixture();
+  t.after(() => repo.cleanup());
+  writeFileSync(join(repo.dir, suite), 'import {test} from "node:test"; test("literal adjacent dots", () => {});\n');
+  const literal = `unit test file: encoded:${Buffer.from(suite).toString("base64url")}`;
+  const { criteria } = await mainRepairRevertCriteria({ offendingSha: "abc123" }, { testFiles: [suite, SUITE] }, async (text) => {
+    if (text === literal) assert.equal(await execWhitelistedProofAsync(parseWhitelistedProof(text)!, repo.dir), "pass");
     return "discriminates";
   });
-  assert.deepEqual(attempted, [suiteProof, `unit test: ${SUITE}`]);
-  assert.deepEqual(criteria.map(({ proof }) => proof), attempted);
-  assert.equal(parseWhitelistedProof(suiteProof)?.args.at(-1), suite);
-  assert.equal(parseWhitelistedProof(`run \`${suite}\``)?.args.at(-1), suite);
+  assert.deepEqual(criteria.map(({ proof }) => proof), [literal, `unit test: ${SUITE}`]);
   assert.equal(parseWhitelistedProof("unit test: test/../api.test.ts"), null);
 });
 

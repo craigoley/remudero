@@ -121,12 +121,14 @@ const traversalProof = fc
   .map(([head, mid, tail]) => `${head}${mid}${tail}`);
 
 test("PROPERTY parseWhitelistedProof: no parsed proof argument ever contains a path traversal", () => {
-  // A parent-directory segment can escape the checkout. Adjacent dots in a filename stay literal.
+  // The parser refuses `..` at four sites (review.ts:706, :822, and the grep path guard). This is
+  // the invariant those guards exist FOR: a proof is attacker-adjacent text (it comes from a PR
+  // body), and a traversing path would read outside the materialised checkout.
   fc.assert(
     fc.property(fc.oneof(hazardText, traversalProof), (s) => {
       const w = parseWhitelistedProof(s);
       if (!w) return;
-      for (const a of w.args) assert.equal(String(a).split("/").includes(".."), false, `traversal in ${JSON.stringify(w.args)}`);
+      for (const a of w.args) assert.equal(String(a).includes(".."), false, `traversal in ${JSON.stringify(w.args)}`);
     }),
     CFG,
   );
