@@ -176,8 +176,8 @@ export function buildImplementSelfCheckPrompt(input: {
   ].join("\n");
 }
 
-/** One reviewer check of the local change: its transcript, or a throw when the check could not run. */
-export type ImplementSelfCheckRun = (attempt: number) => Promise<string>;
+/** One reviewer check of the local change at `headSha`: its transcript, or a throw when the check could not run. */
+export type ImplementSelfCheckRun = (attempt: number, headSha: string) => Promise<string>;
 /** One builder continuation handed the uncleared lines; false when no turn could be spawned. */
 export type ImplementSelfCheckContinue = (lines: readonly string[]) => Promise<boolean>;
 
@@ -194,7 +194,8 @@ export interface ImplementSelfCheckOutcome {
  */
 export async function runImplementSelfCheck(input: {
   criteria: readonly AcceptanceCriterion[];
-  headSha: () => string;
+  /** Read once per check; the daemon loop wants it asynchronous (W1-T12952). */
+  headSha: () => string | Promise<string>;
   check: ImplementSelfCheckRun;
   continueWorker: ImplementSelfCheckContinue;
   log: (step: string, row: Record<string, unknown>) => void;
@@ -205,12 +206,12 @@ export async function runImplementSelfCheck(input: {
   let previousUncleared = Number.POSITIVE_INFINITY;
   let continuations = 0;
   for (let attempt = 1; ; attempt++) {
-    const headSha = input.headSha();
+    const headSha = await input.headSha();
     const startedMs = now();
     const row = { attempt, head_sha: headSha, criteria_total: input.criteria.length };
     let decision: FixSelfCheckDecision;
     try {
-      decision = decideFixSelfCheck(await input.check(attempt), input.criteria);
+      decision = decideFixSelfCheck(await input.check(attempt, headSha), input.criteria);
     } catch (error) {
       input.log("implement.self_check", { ...row, state: "unavailable",
         reason: String((error as Error)?.message ?? error).slice(0, 500), duration_ms: now() - startedMs });

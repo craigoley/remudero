@@ -7458,7 +7458,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       runner: opts.implementSelfCheck ?? host.runImplementSelfCheck, gateRan: preopenGate !== undefined, workerOpenedPr: parseReport(fullText(impl))?.prUrl !== undefined,
       task: { ...task, acceptance: [...((opsCriteriaAtOpen ?? coreCriteriaAtOpen)?.criteria ?? task.acceptance ?? [])] },
       owner, repo: task.repo, worktreePath, reviewerMount, settingsFile, config: implementConfig, budgetUsd, runId, taskId, log,
-      headSha: () => hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim(),
+      headSha: async () => (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim(),
       continueWorker: async (lines) => {
         const next = account(await spawn({
           cwd: worktreePath, permissionMode: "bypassPermissions", settingsFile, resumeSessionId: impl.sessionId,
@@ -8953,7 +8953,7 @@ export async function maybeRunImplementSelfCheck(input: {
   budgetUsd?: number;
   runId: string;
   taskId: string;
-  headSha: () => string;
+  headSha: () => string | Promise<string>;
   continueWorker: ImplementSelfCheckContinue;
   log: (step: string, row: Record<string, unknown>) => void;
   timeoutMs?: number;
@@ -8964,8 +8964,7 @@ export async function maybeRunImplementSelfCheck(input: {
   const timeoutMs = input.timeoutMs ?? FIX_SELF_CHECK_TIMEOUT_MS;
   return runImplementSelfCheck({
     criteria, headSha: input.headSha, continueWorker: input.continueWorker, log: input.log,
-    check: async () => {
-      const commitSha = input.headSha();
+    check: async (_attempt, commitSha) => {
       const bound = new AbortController();
       const result = await runBoundedFixSelfCheck(runner({ worktreePath: input.worktreePath, commitSha,
         prompt: buildImplementSelfCheckPrompt({ task: input.task, owner: input.owner, repo: input.repo, headSha: commitSha }),
