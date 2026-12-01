@@ -1,5 +1,6 @@
 import { INBOX_VERBS, validatedInboxAction, type InboxVerbActions, type InboxVerbActor, type InboxVerbName, type InboxVerbRespond } from "./inbox-verdict-command.js";
 import { expiredSnoozeDetail, INBOX_TERMINAL_VERDICT_HEADER } from "./inbox-cli-serve.js";
+import { withSettledDraftFailure } from "./inbox-draft-settled.js";
 import { readInboxGardenerStore, inboxGardenerPath, inboxRetirementFor, inboxOperatorIntent, mechanicalAskPurpose } from "./inbox-retirement.js";
 /** Control-panel plan→task→PR routes (MASTER-PLAN §7B, api-client §7A).
  * Reuse feedback/trace/drain; only the daemon writes durably. `replyTo` files fresh feedback;
@@ -146,6 +147,7 @@ import {
   readOriginMainSha,
   parseDraftCache,
   parseDraftInFlightCache,
+  parseDraftAttemptCache,
   parseProposalRegistry,
   parseProposalRegistryResult,
   applyProposalVerdict,
@@ -161,6 +163,8 @@ import {
   type Proposal,
   releasedHumanTaskIds,
   deriveTaskReferent,
+  askTaskPlan,
+  missingAskTasks,
 } from "./inbox.js";
 import { skillEvalInboxStatus } from "./skill-eval-gate.js";
 
@@ -2021,14 +2025,16 @@ function listDirOrUndefined(path: string): string[] | undefined {
   }
 }
 
-/** Where the four inbox state files live, derived once so the reader and the memo's stamps never disagree. */
-function inboxInputPaths(deps: PanelGraphDeps): { registryPath: string; draftsPath: string; inflightPath: string; adoptionPath: string } {
+/** Where the five inbox state files live, derived once so the reader and the memo's stamps never disagree. */
+function inboxInputPaths(deps: PanelGraphDeps): { registryPath: string; draftsPath: string; inflightPath: string; adoptionPath: string;
+  attemptsPath: string } {
   const stateDir = join(deps.inboxRoot, "state");
   return {
     registryPath: join(stateDir, "inbox-proposals.json"),
     draftsPath: join(stateDir, "inbox-drafts.json"),
     inflightPath: join(stateDir, "inbox-draft-inflight.json"),
     adoptionPath: adoptionLatestPath(stateDir),
+    attemptsPath: join(stateDir, "inbox-draft-attempts.json"),
   };
 }
 
@@ -2121,9 +2127,10 @@ function prepareInboxPass(
   // W1-T15105: a decline lapses only on the public plan, so an ops task's declined ask holds exactly as on main.
   lapsePlan: Plan = plan,
 ): InboxPass {
-  const { registryPath, draftsPath, inflightPath, adoptionPath } = inboxInputPaths(deps);
+  const { registryPath, draftsPath, inflightPath, adoptionPath, attemptsPath } = inboxInputPaths(deps);
   const drafts: DraftCache = parseDraftCache(readFileIfExists(draftsPath));
   const inflight = parseDraftInFlightCache(readFileIfExists(inflightPath));
+  const attempts = parseDraftAttemptCache(readFileIfExists(attemptsPath));
   // `?? false` is dead code on a present entry, not an absent-as-unmerged conflation (W1-T510):
   // `projection` derives one entry per `plan.tasks`, the same `plan` this projection comes from.
   const isMerged: MergedResolver = (t) => projection.get(t.id)?.merged ?? false;
@@ -2170,7 +2177,7 @@ function prepareInboxPass(
     return lapse ? { ...classifyWith(proposal, () => undefined), reopenedBecause: lapse.because } as InboxClassification : classified;
   };
   const classifyWith = (proposal: Proposal, isDeclined: (id: string) => string | undefined): InboxClassification => {
-    const classification = classifyProposal(proposal, drafts[proposal.id], {
+    const classification = withSettledDraftFailure(classifyProposal(proposal, drafts[proposal.id], {
       retirement: p => lifecycle.state !== "absent" && (!lifecycleScope || lifecycleThreads?.status !== "ok")
         ? { unknown: "owned lifecycle or current operator thread evidence unavailable" }
         : inboxRetirementFor(lifecycle, p, inboxOperatorIntent(lifecycleThreads?.status === "ok" ? lifecycleThreads.threads.get(inboxThreadId(p.id)) ?? [] : [])),
@@ -2193,7 +2200,7 @@ function prepareInboxPass(
       adoptionFindingGone: (id) => adoptionFindingGone(id, adoptionLatest),
       draftSpawnedAt: (id) => inflight[id],
       fragmentMemo,
-    });
+    }), proposal, attempts);
     const taskId = /^(?:verify-human|machine-judge):([A-Za-z0-9-]+)$/.exec(proposal.id)?.[1];
     const receipt = taskId && !releasedHumanTasks.has(taskId) ? archiveReleases.get(taskId) : undefined;
     return receipt && classification.state === "retired" && classification.retiredReason?.includes("was released to the fleet")
@@ -2238,36 +2245,7 @@ function opsAskTasks(deps: Pick<PanelGraphDeps, "inboxReferentPlan">, plan: Plan
   return { askPlan, askProjection: new Map([...projection, ...rows]) };
 }
 
-function missingAskTasks(plan: Plan, proposals: readonly Proposal[]): Set<string> {
-  const named = new Set<string>();
-  for (const proposal of proposals) {
-    const id = deriveTaskReferent(proposal.id) ?? mechanicalAskPurpose(proposal)?.taskId;
-    if (id !== undefined && !plan.byId.has(id)) named.add(id);
-  }
-  return named;
-}
-
-/** Compose the public plan with only ops tasks named in the full proposal registry. */
-export function askTaskPlan(plan: Plan, proposals: readonly Proposal[], readCombined: () => Plan | undefined): Plan {
-  const named = missingAskTasks(plan, proposals);
-  if (named.size === 0) return plan;
-  const combined = readCombined();
-  const tasks = combined && combined !== plan ? [...named].sort().flatMap(id => combined.byId.get(id) ?? []) : [];
-  if (tasks.length === 0) return plan;
-  const ids = [...new Set(tasks.map(task => task.id))].sort().join("\0");
-  let byCombined = askTaskPlanMemo.get(plan);
-  if (!byCombined) askTaskPlanMemo.set(plan, byCombined = new WeakMap());
-  let byIds = byCombined.get(combined!);
-  if (!byIds) byCombined.set(combined!, byIds = new Map());
-  const cached = byIds.get(ids);
-  if (cached) return cached;
-  const composed = { tasks: [...plan.tasks, ...tasks], byId: new Map([...plan.byId, ...tasks.map(task => [task.id, task] as const)]) };
-  byIds.set(ids, composed);
-  return composed;
-}
-
-// FragmentMemo keys parsed drafts by Plan identity. Keep the composed identity while every source input is stable.
-const askTaskPlanMemo = new WeakMap<Plan, WeakMap<Plan, Map<string, Plan>>>();
+export { askTaskPlan };
 
 /** Read the catalog only when a classified ask names a task absent from the public plan. */
 export async function readAskTaskPlan(plan: Plan, proposals: readonly Proposal[], stateDir: string,
@@ -2424,8 +2402,8 @@ interface InboxFingerprint {
 function stampInboxInputs(deps: PanelGraphDeps) {
   const stat = deps.inboxStatFile ?? statStamp;
   const stateDir = join(deps.inboxRoot, "state");
-  const { registryPath, draftsPath, inflightPath, adoptionPath } = inboxInputPaths(deps);
-  const stamps = [registryPath, draftsPath, inflightPath, adoptionPath, inboxGardenerPath(stateDir), inboxThreadStorePath(deps.inboxRoot)].map(p => stat(p) ?? null);
+  const { registryPath, draftsPath, inflightPath, adoptionPath, attemptsPath } = inboxInputPaths(deps);
+  const stamps = [registryPath, draftsPath, inflightPath, adoptionPath, attemptsPath, inboxGardenerPath(stateDir), inboxThreadStorePath(deps.inboxRoot)].map(p => stat(p) ?? null);
   return { stamps, sha: (deps.inboxMainSha ?? readOriginMainSha)(deps.root), ledgerStamp: stat(deps.ledgerPath) ?? null,
     receiptsStamp: stat(inboxVerdictReceiptsPath(stateDir)) ?? null };
 }

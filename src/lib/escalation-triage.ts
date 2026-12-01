@@ -180,51 +180,39 @@ export function triageEscalation(
 
 // ── Policy (plan/policy.yaml `escalationTriage:`) ──────────────────────────────────────────
 
-/** BACKSTOP: at most this many auto-resolves per pass — the design guardrail; the parser clamps any policy value to it. */
-export const DEFAULT_MAX_AUTO_RESOLVES_PER_PASS = 5;
-
 export interface EscalationTriagePolicy {
   readonly mode: EscalationTriageMode;
-  readonly maxAutoResolvesPerPass: number;
 }
 
-export const DEFAULT_ESCALATION_TRIAGE_POLICY: EscalationTriagePolicy = {
-  mode: "shadow",
-  maxAutoResolvesPerPass: DEFAULT_MAX_AUTO_RESOLVES_PER_PASS,
-};
+export const DEFAULT_ESCALATION_TRIAGE_POLICY: EscalationTriagePolicy = { mode: "shadow" };
 
 /** Parse an already-yaml-parsed `plan/policy.yaml` mapping's OPTIONAL `escalationTriage:` block. Pure.
- *  Absent → shadow. A present block that is unreadable also yields shadow (never `act` by accident). */
+ *  Absent → shadow. A present block that is unreadable also yields shadow (never `act` by accident).
+ *  W1-T15408: no count bounds the auto-resolves; a leftover `maxAutoResolvesPerPass` value is read as nothing. */
 export function parseEscalationTriagePolicy(root: unknown): EscalationTriagePolicy {
   const block = (root as { escalationTriage?: unknown } | null | undefined)?.escalationTriage;
   if (block === null || typeof block !== "object") return DEFAULT_ESCALATION_TRIAGE_POLICY;
-  const { mode, maxAutoResolvesPerPass } = block as Record<string, unknown>;
+  const { mode, maxAutoResolvesPerPass: legacy } = block as Record<string, unknown>;
+  // The legacy key's value bounds nothing, but a malformed one still marks the block unreadable.
   if ((mode !== undefined && mode !== "act" && mode !== "shadow") ||
-      (maxAutoResolvesPerPass !== undefined && (typeof maxAutoResolvesPerPass !== "number" ||
-        !Number.isInteger(maxAutoResolvesPerPass) || maxAutoResolvesPerPass < 0))) {
+      (legacy !== undefined && (typeof legacy !== "number" || !Number.isInteger(legacy) || legacy < 0))) {
     return DEFAULT_ESCALATION_TRIAGE_POLICY;
   }
-  const cap =
-    typeof maxAutoResolvesPerPass === "number" && Number.isInteger(maxAutoResolvesPerPass) && maxAutoResolvesPerPass >= 0
-      ? Math.min(maxAutoResolvesPerPass, DEFAULT_MAX_AUTO_RESOLVES_PER_PASS)
-      : DEFAULT_MAX_AUTO_RESOLVES_PER_PASS;
-  return { mode: mode === "act" ? "act" : "shadow", maxAutoResolvesPerPass: cap };
+  return { mode: mode === "act" ? "act" : "shadow" };
 }
 
-/** One pass's auto-resolve allowance. Mutable by design: a pass shares ONE of these. */
+/** One pass's auto-resolve tally. Mutable by design: a pass shares ONE of these. Its presence arms auto-resolve;
+ *  W1-T15408 removed its count bound, so `used` only counts: an escalation key is raised once (escalateOncePerKey),
+ *  so each auto-resolve answers its own escalation. */
 export interface TriagePass {
-  readonly max: number;
   used: number;
 }
 
-export function newTriagePass(max: number = DEFAULT_MAX_AUTO_RESOLVES_PER_PASS): TriagePass {
-  return { max: Number.isInteger(max) && max >= 0 ? Math.min(max, DEFAULT_MAX_AUTO_RESOLVES_PER_PASS) : 0, used: 0 };
+export function newTriagePass(): TriagePass {
+  return { used: 0 };
 }
 
-/** Take one auto-resolve from the pass; false once the cap is spent. */
-export function takeAutoResolve(pass: TriagePass): boolean {
-  if (!Number.isInteger(pass.used) || pass.used < 0 || !Number.isInteger(pass.max) ||
-      pass.used >= Math.min(pass.max, DEFAULT_MAX_AUTO_RESOLVES_PER_PASS)) return false;
+/** Count one auto-resolve against the pass. */
+export function takeAutoResolve(pass: TriagePass): void {
   pass.used += 1;
-  return true;
 }
