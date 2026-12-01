@@ -46,6 +46,14 @@ export interface AddedFile { path: string; lines: Array<{ line: number; text: st
 const IDENT = "[A-Za-z_$][\\w$]*";
 const OPTIONAL_DECL = new RegExp(`^\\s*(?:readonly\\s+)?(${IDENT})\\?\\s*:`);
 
+/** Every regex metacharacter made literal, backslash included (CodeQL js/incomplete-sanitization). */
+function escapeRegExp(text: string): string {
+  return text.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
+}
+
+/** `name` as a whole identifier: no identifier character on either side. */
+const identifierPattern = (name: string) => new RegExp(`(?<![\\w$])${escapeRegExp(name)}(?![\\w$])`);
+
 const isTestPath = (path: string) => path.startsWith("test/") || /\.test\.[cm]?[jt]s$/.test(path);
 const isProductionSource = (path: string) => path.startsWith("src/") && /\.[cm]?ts$/.test(path) && !isTestPath(path) && !path.endsWith(".d.ts");
 
@@ -82,7 +90,7 @@ export function auditCandidates(files: readonly AddedFile[]): Array<{ name: stri
     for (const { line, text } of f.lines) {
       const name = OPTIONAL_DECL.exec(text)?.[1];
       if (!name || out.has(name)) continue;
-      if (new RegExp(`(?<![\\w$])${name.replace(/\$/g, "\\$")}(?![\\w$])`).test(testText)) out.set(name, `${f.path}:${line}`);
+      if (identifierPattern(name).test(testText)) out.set(name, `${f.path}:${line}`);
     }
   }
   return [...out].map(([name, declaredAt]) => ({ name, declaredAt }));
@@ -94,7 +102,7 @@ export function auditCandidates(files: readonly AddedFile[]): Array<{ name: stri
  * are not. Pure; a heuristic whose error rate the shadow score measures.
  */
 export function isProducerLine(text: string, name: string): boolean {
-  const n = name.replace(/\$/g, "\\$");
+  const n = escapeRegExp(name);
   const code = text.replace(/\/\/.*$/, "");
   if (new RegExp(`(?<![\\w$])${n}\\?\\s*:`).test(code)) return false;
   if (new RegExp(`^\\s*(?:readonly\\s+)?${n}\\s*:(?:[^=]|=>)*;\\s*$`).test(code)) return false;
@@ -245,7 +253,7 @@ export function scoreProducerAudits(rows: readonly Record<string, unknown>[]): P
     if (!NO_PRODUCER_MECHANISM.test(mechanism)) continue;
     const earlier = audits.filter((a) => a.task === row.task_id && a.ts <= (row.ts as string));
     if (earlier.length === 0) continue;
-    const named = earlier.flatMap((a) => a.flagged).filter((n) => new RegExp(`(?<![\\w$])${n.replace(/\$/g, "\\$")}(?![\\w$])`).test(mechanism));
+    const named = earlier.flatMap((a) => a.flagged).filter((n) => identifierPattern(n).test(mechanism));
     if (named.length > 0) { hits++; for (const n of named) confirmed.add(`${row.task_id}\u0000${n}`); } else misses++;
   }
   const flagged = new Set(audits.flatMap((a) => a.flagged.map((n) => `${a.task}\u0000${n}`)));

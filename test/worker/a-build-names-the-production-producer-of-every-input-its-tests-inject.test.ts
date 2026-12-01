@@ -116,6 +116,10 @@ test("W1-T11257 criterion 1: the diff reader and the write-shape classifier", ()
   const reads = ["  onPhase?: (p: string) => void;", "  onPhase: (p: string) => void;", "const { onPhase } = opts;", "if (o.onPhase === cb) x();",
     "const f = ({ onPhase }) => onPhase();", "function g({ onPhase }: Opts) {}", "x = ready ? onPhase : other;", "o.onPhase?.(p);", "  // onPhase: cb,", "import { onPhase, other } from \"./x.js\";", "export { onPhase };", "function h(onPhase: Cb) {}"];
   for (const line of reads) assert.equal(isProducerLine(line, "onPhase"), false, line);
+  // A name is matched literally: `$` and a backslash are escaped, so neither widens the pattern.
+  assert.equal(isProducerLine("o.$cb = f;", "$cb"), true);
+  assert.equal(isProducerLine("o.xcb = f;", "$cb"), false);
+  assert.equal(isProducerLine("o.a\\b = f;", "a\\b"), true);
 });
 
 const pass: GateRun = { exitCode: 0 };
@@ -173,4 +177,7 @@ test("W1-T11257 criterion 2: the score joins each audit to the same task's later
     { step: "review.finding", task_id: "A", mechanism: "no production producer" },
   ]);
   assert.deepEqual(score, { audits: 3, hits: 1, misses: 1, unconfirmed: 1 });
+  // A flagged name with a metacharacter only matches itself in a mechanism.
+  const literal = scoreProducerAudits([gate("F", "2026-12-01T10:00:00Z", ["a.b"]), finding("F", "2026-12-01T11:00:00Z", "aXb is never written")]);
+  assert.deepEqual(literal, { audits: 1, hits: 0, misses: 1, unconfirmed: 1 });
 });
