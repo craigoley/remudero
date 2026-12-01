@@ -29133,7 +29133,7 @@ async function runSweepPinned(
         const since = typeof delivered.ts === "string" ? delivered.ts : answer.at;
         const ageMs = since === undefined ? NaN : now - Date.parse(since);
         const ladder = deps.strikeLadder !== undefined && !deps.dryRun && Number.isFinite(ageMs) && ageMs >= HELD_ESCALATION_SLO_MS
-          ? await applyStrikeLadder(pr, { blocker: "escalated", owner: "NONE", ageMs, noOp: true, strikeOwned: false, held: grilled })
+          ? await applyStrikeLadder(pr, { blocker: "escalated", owner: "NONE", ageMs, deadlineMs: undefined, noOp: true, strikeOwned: false, held: grilled })
           : undefined;
         const standDown = ladder !== undefined && ladderActedPrs.has(pr.prNumber) ? ladder
           : `${grilled} — escalated once for this head (${short})${since === undefined ? "" : ` at ${since}`}; no second ` +
