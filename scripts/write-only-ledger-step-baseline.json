@@ -1415,6 +1415,7 @@
     "queue_judge.escalation_close_failed": "W1-T14651: a diagnostic for a failed close of a floor escalation; it records the error and the next pass retries the close, so nothing re-reads the row.",
     "dispatch.expedited": "W1-T14654: the expedited start and its lane share; the start marker also supports reading legacy turn history.",
     "dispatch.expedite_yielded": "W1-T15196: the one-lane turn decision and both queue heads' measured waits, recorded for the operator.",
+    "sweep.plan_lane_diff_unread": "W1-T15331: the evidence that a head diff read failed (a timeout or refusal) and whether admission waited for filing evidence or retained the ordinary review lane; the in-memory reading decides, nothing reads the row.",
     "sweep.review_expedited": "W1-T15195: an audit row for each expedited review admission, recording its reason and share of the live review width.",
     "memory.shed": "W1-T15181: an audit row for the operator, one per child the container-shed rung ended, with its outcome; the rung decides from its in-memory episode, so nothing re-reads the row.",
     "memory.shed_held": "W1-T15181: an audit row for the operator, at most one per shed episode, naming the condition missing; nothing decides on it.",
@@ -1480,7 +1481,6 @@
     "sweep.full_tail": "2026-11-29: per-step timings of a full pass from runSweep to the inbox draft rung, for an operator's read of where the pass's end spends its time; no code decides on it.",
     "inbox.drafts_prune_deferred": "2026-11-28: the receipt that the draft rung's orphan prune met a busy proposal registry lock and left the prune to the next pass; the rung goes on drafting, so nothing decides on the row.",
     "wipetest.child_priority_degraded": "The daemon writes this stderr diagnostic when lowering the wipe-test child priority fails. The child still starts, and no controller reads the warning.",
-    "memory_budget.distance_rank_shadow": "W1-T15397: a shadow row naming where the distance-to-merge order would have put a different start at the head of a process's memory admission queue; nothing decides on it until 24 h of rows are compared (W1-T15398).",
-    "sweep.plan_lane_diff_unread": "W1-T15331: the evidence that a plan-lane head diff read failed (a timeout or refusal) and which lane the PR kept, so a filing is never charged a full review on an unread diff; the in-memory reading decides, nothing reads the row."
+    "memory_budget.distance_rank_shadow": "W1-T15397: a shadow row naming where the distance-to-merge order would have put a different start at the head of a process's memory admission queue; nothing decides on it until 24 h of rows are compared (W1-T15398)."
   }
 }

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { judgeReview, planOnlyDiff, unmetReviewCriteria, type ReviewEvidence } from "#src/lib/review.js";
+import { judgeReview, judgeReviewAsync, planOnlyDiff, unmetReviewCriteria, type ReviewEvidence } from "#src/lib/review.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const FILE = "test/review/the-future-filing-proof.test.ts";
@@ -190,4 +190,39 @@ test("an unreserved filing id and its plan lint refusal are both reported", (t) 
   assert.match(verdict.summary, /^remudero-review: FAIL — lint-plan: verify: auto needs a files: list — /);
   assert.match(verdict.summary, /id W1-T900331 is not reserved/);
   assert.ok(verdict.summary.length <= 140, verdict.summary);
+});
+
+test("a Console title proof waits for its build PR when the filing checkout is core", async (t) => {
+  const criteria = [{ claim: "A delayed Core response replays in the Console.",
+    proof: "unit test: a delayed Core response replays queued Console changes" }];
+  let executions = 0;
+  const evidence: ReviewEvidence = {
+    ...reviewEvidence(t),
+    target: { owner: "craigoley", repo: "remudero" },
+    filingTaskRepo: "remudero-console",
+    criteriaFromTaskRecord: true,
+    asyncExecProof: async () => {
+      executions++;
+      throw new Error("the Console test runner is absent from the core filing checkout");
+    },
+  };
+
+  const filing = await judgeReviewAsync(criteria, evidence);
+  assert.equal(executions, 0);
+  assert.equal(filing.state, "success");
+  assert.equal(filing.criteria[0]?.notApplicableToFiling, true);
+
+  const build = await judgeReviewAsync(criteria, {
+    ...evidence,
+    diff: PLAN_DIFF + "\n" + CODE_DIFF,
+    target: { owner: "craigoley", repo: "remudero-console" },
+    asyncExecProof: async (proof) => {
+      executions++;
+      assert.equal(proof.runner, "vitest");
+      return "fail";
+    },
+  });
+  assert.equal(executions, 1);
+  assert.equal(build.state, "failure");
+  assert.equal(build.criteria[0]?.proof_exec, "executed_fail");
 });

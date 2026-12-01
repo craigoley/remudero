@@ -26230,7 +26230,7 @@ async function runSweepPinned(
     pendingProofHolds: prior.reviewPendingProofHolds,
     retryableThrowCounts: prior.reviewRetryableThrowCounts,
   };
-  if (deps.repairAdmissionSurface === "full") {
+  if (deps.repairAdmissionSurface !== "light") {
     await resolveUnreadPlanLanes(openPrs.filter((pr) => !reviewAdmissionOutcomeKnown(pr, fullOutcomes, policy, now)), deps, policy, now);
   }
   const fullReviewCandidates = deps.repairAdmissionSurface === "full"
@@ -31892,7 +31892,10 @@ async function runSweepPinned(
             case "post-review":
             case "review-reused":
             case "discriminate-only":
-              if (deps.postReview) {
+              if (planLaneEvidencePending(pr)) {
+                acted = false;
+                standDownReason = PLAN_LANE_EVIDENCE_WAIT;
+              } else if (deps.postReview) {
                 // W1-T473: NEVER await inline — that is exactly the one-at-a-time shape this
                 // removes. The key is claimed and the PR queued immediately below, still inside
                 // this synchronous switch before any `await` in this iteration.
@@ -34192,6 +34195,8 @@ async function runSweepLightPassCore(
                       : heldElsewhere.has(lightPassHeadKey(pr))
                       // W1-T7955: the review is running, admitted by an overlapping pass — not a lost admission.
                       ? "review already in flight for this head (admitted by an overlapping light pass)"
+                      : planLaneEvidencePending(pr)
+                      ? PLAN_LANE_EVIDENCE_WAIT
                       : reviewsInPlanLane(pr)
                       ? `not admitted this pass: plan-lane bound ${planBound.bound}, in-flight ${planBound.inFlight}`
                       : `not admitted this pass: semantic post-review admission bound ${semanticBound}` +
@@ -34693,6 +34698,7 @@ export function publishLightPassReviewDemand(
   if (deps.dryRun) return;
   const eligible = candidates.filter((pr) =>
     !reviewsInPlanLane(pr) &&
+    !planLaneEvidencePending(pr) &&
     isReviewLaneDisposition(deriveDisposition(pr, policy, now).disposition) &&
     !reviewAdmissionOutcomeKnown(pr, outcomes, policy, now));
   const root = dirname(dirname(deps.ledgerPath));
@@ -34876,11 +34882,7 @@ function rememberPlanLaneEvidence(prNumber: number, headSha: string): void {
 /** Wide review admission requires head-specific filing evidence when GitHub file classification is absent. */
 export function reviewsInPlanLane(pr: Pick<OpenPrView, "prNumber" | "headSha" | "isPlanFiling" | "planFilingSource">): boolean {
   if (!planLaneNeedsHeadDiff(pr)) return pr.isPlanFiling === true;
-  const reading = planLaneHeadDiffReading(pr);
-  // W1-T15331 C3: an unread diff is not a code diff. The emitter's receipt keeps the lane origin/main gave it, so a
-  // timed-out read never registers a filing as a full review; a PR with no positive receipt keeps the code lane.
-  if (reading === "unread") return pr.planFilingSource === "emitter-ledger" && pr.isPlanFiling === true;
-  return reading === "plan";
+  return planLaneHeadDiffReading(pr) === "plan";
 }
 
 /** The head diff's answer for this exact head: `plan`, `code`, `unread` (the read failed, so the diff decided
@@ -34895,7 +34897,19 @@ function planLaneNeedsHeadDiff(pr: Pick<OpenPrView, "planFilingSource">): boolea
   return pr.planFilingSource === "unreadable" || pr.planFilingSource === "emitter-ledger";
 }
 
-/** Coalesces reads for an unverified head. Failed or timed-out reads leave the next pass free to retry. */
+const PLAN_LANE_EVIDENCE_WAIT = "waiting for the current head's file classification before admitting a likely plan filing";
+
+function likelyPlanFilingNeedsHeadDiff(pr: OpenPrView): boolean {
+  return planLaneNeedsHeadDiff(pr) && (pr.isPlanFiling === true || isMachineLanePlanHead(pr.headRefName));
+}
+
+function planLaneEvidencePending(pr: OpenPrView): boolean {
+  const read = planOnlyHeadDiffs.get(pr.prNumber);
+  return likelyPlanFilingNeedsHeadDiff(pr) && read?.headSha === pr.headSha &&
+    (read.planOnly === undefined || read.planOnly === "unread");
+}
+
+/** Likely filings retry missing head evidence on a later pass. Ordinary code retains its one-read budget. */
 export async function resolveUnreadPlanLanes(
   openPrs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "readPrHeadDiff"> & Partial<Pick<SweepDeps, "runId" | "ledgerPath" | "appendLine" | "dryRun">>,
@@ -34903,20 +34917,19 @@ export async function resolveUnreadPlanLanes(
 ): Promise<void> {
   const readDiff = deps.readPrHeadDiff;
   if (readDiff === undefined) return;
-  const unreadByHead = new Map<string, OpenPrView>();
+  const unreadByHead = new Map<string, { pr: OpenPrView; runHeadKey?: string }>();
   for (const pr of openPrs) {
-    const runHeadKey = typeof deps.runId === "string" ? `${deps.runId}:${pr.prNumber}:${pr.headSha}` : undefined;
     const known = planOnlyHeadDiffs.get(pr.prNumber);
     if (!planLaneNeedsHeadDiff(pr) || (known?.headSha === pr.headSha && known.planOnly !== "unread") ||
-        (runHeadKey !== undefined && unreadPlanDiffFailuresInRun.has(runHeadKey)) ||
         !isReviewLaneDisposition(deriveDisposition(pr, policy, now).disposition)) continue;
     const key = `${pr.prNumber}:${pr.headSha}`;
-    if (!unreadByHead.has(key)) unreadByHead.set(key, pr);
+    const runHeadKey = typeof deps.runId === "string" && !likelyPlanFilingNeedsHeadDiff(pr)
+      ? `${deps.runId}:${key}`
+      : undefined;
+    if (runHeadKey !== undefined && unreadPlanDiffFailuresInRun.has(runHeadKey)) continue;
+    if (!unreadByHead.has(key)) unreadByHead.set(key, { pr, runHeadKey });
   }
-  const unread = [...unreadByHead.values()];
-  const reads = unread.map(pr => {
-    const key = `${pr.prNumber}:${pr.headSha}`;
-    const runHeadKey = typeof deps.runId === "string" ? `${deps.runId}:${pr.prNumber}:${pr.headSha}` : undefined;
+  const reads = [...unreadByHead].map(([key, { pr, runHeadKey }]) => {
     const existing = planOnlyHeadDiffReads.get(key);
     if (existing !== undefined) return existing;
     // A retry of an unread head keeps its unread reading until the retry answers, so the lane holds meanwhile.
@@ -34955,7 +34968,7 @@ function recordUnreadPlanLaneDiff(
   (deps.appendLine ?? appendLedger)(deps.ledgerPath, {
     run_id: deps.runId ?? "SWEEP", task_id: pr.taskId ?? `PR-${pr.prNumber}`, step: "sweep.plan_lane_diff_unread",
     pr_number: pr.prNumber, head_sha: pr.headSha, plan_filing_source: pr.planFilingSource ?? null,
-    lane: reviewsInPlanLane(pr) ? "plan-review" : "review", reason,
+    lane: planLaneEvidencePending(pr) ? "awaiting-head-diff" : "review", reason,
   });
 }
 
@@ -34985,7 +34998,7 @@ export const RE_REVIEW_HELD_FOR_BUILD_REASON =
   "re-review held for a build: the pass's shared host-memory snapshot has no room for a build and this review — re-derived next pass";
 
 /** W1-T2439 — TWO LANES, keyed before the outcome exists: code PRs at the review width, plan-lane PRs at
- *  {@link derivePlanLaneBound}'s width (W1-T11148). FAIL-OPEN: an unresolved classification is SPAWNING. */
+ *  {@link derivePlanLaneBound}'s width (W1-T11148). A likely filing waits for its own head evidence. */
 export function selectReviewAdmissions(
   openPrs: readonly OpenPrView[],
   policy: SweepPolicy,
@@ -35012,7 +35025,8 @@ export function selectReviewAdmissions(
   const filings = eligible.filter(reviewsInPlanLane);
   // W1-T14903: when host memory is short, a re-review of a head that already has a verdict waits, so a build is
   // admitted before it; a first review of a head never waits on memory here.
-  const rest = eligible.filter((pr) => !reviewsInPlanLane(pr) && !(yieldReReviews && reReviewYieldsForBuild(pr, ledgerLines)));
+  const rest = eligible.filter((pr) => !reviewsInPlanLane(pr) && !planLaneEvidencePending(pr) &&
+    !(yieldReReviews && reReviewYieldsForBuild(pr, ledgerLines)));
 
   const oldestFirst = (a: OpenPrView, b: OpenPrView): number => {
     const ka = Date.parse(queuedAt?.(a) ?? reviewAdmissionKey(a));
@@ -35215,6 +35229,7 @@ function reviewAdmissionCandidates(openPrs: readonly OpenPrView[], policy: Sweep
   outcomes: ReviewAdmissionOutcomes): OpenPrView[] { // W1-T9582: the spawning review candidates themselves.
   return openPrs.filter((pr) =>
     !reviewsInPlanLane(pr) &&
+    !planLaneEvidencePending(pr) &&
     isReviewLaneDisposition(deriveDisposition(pr, policy, now).disposition) &&
     !reviewAdmissionOutcomeKnown(pr, outcomes, policy, now)
   );

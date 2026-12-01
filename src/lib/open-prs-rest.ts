@@ -1836,6 +1836,7 @@ interface RestPrFile {
   filename?: string;
   /** A renamed file's source path (W1-T15331 C4). */
   previous_filename?: unknown;
+  status?: unknown;
   additions?: number;
   deletions?: number;
   patch?: string;
@@ -2085,14 +2086,13 @@ export function* hydratePlanFilingFilesSteps(
       typeof path === "string" && path.length > 0 && path.length <= 1_024 && !/[\0\r\n]/.test(path);
     for (const value of raw) {
       const file = value && typeof value === "object" ? (value as RestPrFile) : undefined;
-      // W1-T15331 C4: a rename's source path is part of what the PR changes, so a source file renamed into plan/
-      // is never read as a plan-only filing. An absent `previous_filename` is the ordinary case.
+      // Both sides of a rename belong to the review scope. A reported rename without its source is unreadable.
       if (file === undefined || !wellFormed(file.filename)) {
         malformed = true;
         break;
       }
       const previous = file.previous_filename;
-      if (previous !== undefined && !wellFormed(previous)) {
+      if ((file.status === "renamed" || previous !== undefined) && !wellFormed(previous)) {
         malformed = true;
         break;
       }

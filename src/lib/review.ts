@@ -4689,6 +4689,8 @@ export interface ProofExecContext {
   forwardReferenceFiles?: ReadonlySet<string>;
   /** Omit absent exact-path unit tests that belong to the resolved filing's build. */
   filingBuildCriteria?: boolean;
+  /** Build tests belong to a repository outside this filing checkout. */
+  filingBuildRepositoryDiffers?: boolean;
   /** True when THIS diff changes only plan/docs — a FILING PR (W1-T2737), supplied from the same `planOnly` {@link
    *  judgeReview} computes. WHY THE GREP CARVE-OUT NEEDS IT AND THE `unit test:` ONE DOES NOT: on the BUILD PR the
    *  same paths are declared either way, but the `unit test:` arm is filing-scoped by its `!existsSync` half, while a
@@ -5128,6 +5130,7 @@ export function judgeCriterion(
       // declared-but-unwritten in the same diff."
       const filingScopeHead = execCtx.planOnlyDiff === true;
       const declaredProofTarget = execCtx.forwardReferenceFiles?.has(whitelisted.label) === true;
+      const foreignBuildTest = whitelisted.kind === "test" && execCtx.filingBuildRepositoryDiffers === true;
       const forwardReference =
         filingScopeHead &&
         whitelisted.kind === "test" &&
@@ -5142,14 +5145,14 @@ export function judgeCriterion(
         filingScopeHead && grepTarget !== undefined && execCtx.forwardReferenceFiles?.has(grepTarget) === true
           ? grepTarget
           : undefined;
-      if (forwardReference) {
+      if (foreignBuildTest || forwardReference) {
         proofExec = "not_yet_built";
         proofSkip = "forward-reference";
-        reason = declaredProofTarget
+        reason = declaredProofTarget && !foreignBuildTest
           ? `${reason} — NOTE: proof names ${whitelisted.label}, absent on the PR head but declared in ` +
             `this diff's own plan shard \`files:\` — a forward reference to work not yet built, not a ` +
             `failure; not executed, keyword floor applied`
-          : filingForwardReason(reason, whitelisted, whitelisted.label);
+          : filingForwardReason(reason, whitelisted, foreignBuildTest ? "a test in the task repository" : whitelisted.label);
       } else {
         const rawExec = execCtx.exec ?? execWhitelistedProof;
         const exec = execCtx.executionLoadsRecorded ? rawExec : memoizeProofExecutor(rawExec, execCtx.sampleLoad).exec;
@@ -6935,6 +6938,9 @@ export function judgeReview(
         addedTestFiles: evidence.addedTestFiles,
         forwardReferenceFiles,
         filingBuildCriteria: filingUsesBuildCriteria,
+        filingBuildRepositoryDiffers: proofTarget !== undefined && evidence.target !== undefined &&
+          (proofTarget.owner.toLowerCase() !== evidence.target.owner.toLowerCase() ||
+            proofTarget.repo.toLowerCase() !== evidence.target.repo.toLowerCase()),
         // W1-T2737: the SAME `planOnly` computed above — one derivation, so the reviewer's
         // scope judgement and the forward-reference carve-out can never disagree.
         planOnlyDiff: planOnly,

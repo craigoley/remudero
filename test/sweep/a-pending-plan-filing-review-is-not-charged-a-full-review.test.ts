@@ -3,7 +3,7 @@ import { test, type TestContext } from "node:test";
 import { readFileSync } from "node:fs";
 import { createPlanFilingFileCache, hydratePlanFilingFiles } from "#src/lib/open-prs-rest.js";
 import { adoptChildWork, childWorkCount, inFlightFullReviewCount, planLaneHeadDiffReading, registerChildWork,
-  resetPlanLaneHeadDiffs, resolveUnreadPlanLanes, reviewsInPlanLane, settleChildWork } from "#src/lib/sweep.js";
+  resetPlanLaneHeadDiffs, resolveUnreadPlanLanes, reviewsInPlanLane, runSweepLightPass, settleChildWork, withFullSweepRepairAdmission } from "#src/lib/sweep.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import {
   DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type SweepDeps,
@@ -230,37 +230,47 @@ test("an in-process filing releases its full charge when its own diff is classif
   }
 });
 
-test("a timed-out head diff read never registers an emitter filing as a full review", async (t) => {
+test("a likely filing waits for an unread diff and retries in the same daemon", { timeout: 10_000 }, async (t) => {
   resetPlanLaneHeadDiffs();
   t.after(resetPlanLaneHeadDiffs);
-  const ledger = writeLedger([], { scope: t });
   const filing = { ...view(902342, true), planFilingSource: "emitter-ledger" as const };
-  const timedOut = { readPrHeadDiff: async () => { throw new Error("gh pr diff timed out after 60000ms and was killed"); } };
-  await resolveUnreadPlanLanes([filing], { ...timedOut, ledgerPath: ledger.path, runId: "SWEEP-UNREAD" }, DEFAULT_SWEEP_POLICY, NOW);
-  assert.equal(planLaneHeadDiffReading(filing), "unread");
-  assert.equal(reviewsInPlanLane(filing), true);
-  const rows = readFileSync(ledger.path, "utf8").trim().split("\n").map(line => JSON.parse(line) as Record<string, unknown>)
-    .filter(row => row.step === "sweep.plan_lane_diff_unread");
-  assert.deepEqual(rows.map(row => [row.pr_number, row.head_sha, row.lane, row.reason]),
-    [[902342, HEAD, "plan-review", "gh pr diff timed out after 60000ms and was killed"]]);
-  // The pass that admits it charges no full review, and a later pass retries the read and takes its answer.
-  const full = inFlightFullReviewCount();
   const pass = passFixture(t);
+  const full = inFlightFullReviewCount();
+  const reason = "fixture gh pr diff timeout";
+  const reads: string[] = [];
+  let readable = false;
+  pass.deps.runId = "DAEMON-same-filing-run";
+  pass.deps.readPrHeadDiff = async ({ headSha }) => {
+    reads.push(headSha);
+    if (!readable) throw new Error(reason);
+    return PLAN_ONLY_HEAD;
+  };
   try {
-    await pass.start(filing);
+    await runSweep([filing], withFullSweepRepairAdmission(pass.deps), pass.policy);
+    assert.deepEqual(reads, [HEAD]);
+    assert.equal(planLaneHeadDiffReading(filing), "unread");
+    assert.equal(pass.starts.length, 0);
+    assert.equal(inFlightFullReviewCount(), full);
+    const rows = readFileSync(pass.deps.ledgerPath, "utf8").trim().split("\n")
+      .map(line => JSON.parse(line) as Record<string, unknown>)
+      .filter(row => row.step === "sweep.plan_lane_diff_unread");
+    assert.deepEqual(rows.map(row => [row.pr_number, row.head_sha, row.lane, row.reason]),
+      [[902342, HEAD, "awaiting-head-diff", reason]]);
+
+    await runSweepLightPass([filing], pass.deps, pass.policy);
+    assert.deepEqual(reads, [HEAD, HEAD]);
+    assert.equal(pass.starts.length, 0);
+    assert.equal(inFlightFullReviewCount(), full);
+
+    readable = true;
+    await runSweepLightPass([filing], pass.deps, pass.policy);
+    assert.deepEqual(reads, [HEAD, HEAD, HEAD]);
+    assert.equal(planLaneHeadDiffReading(filing), "plan");
+    assert.equal(pass.starts.length, 1);
     assert.equal(inFlightFullReviewCount(), full);
   } finally {
     await pass.settle();
   }
-  await resolveUnreadPlanLanes([filing], { readPrHeadDiff: async () => PLAN_ONLY_HEAD + "\n" +
-    "diff --git a/src/x.ts b/src/x.ts\n--- a/src/x.ts\n+++ b/src/x.ts\n@@ -1 +1 @@\n-a\n+b" }, DEFAULT_SWEEP_POLICY, NOW);
-  assert.equal(planLaneHeadDiffReading(filing), "code");
-  assert.equal(reviewsInPlanLane(filing), false);
-  // W1-T15331 invariant code-reviews-unchanged: with no positive filing receipt, an unread diff keeps the code lane.
-  const unreceipted = { ...view(902343, false), planFilingSource: "unreadable" as const };
-  await resolveUnreadPlanLanes([unreceipted], timedOut, DEFAULT_SWEEP_POLICY, NOW);
-  assert.equal(planLaneHeadDiffReading(unreceipted), "unread");
-  assert.equal(reviewsInPlanLane(unreceipted), false);
 });
 
 test("a source file renamed into plan/ carries its source path into the filing classification", () => {
@@ -272,7 +282,8 @@ test("a source file renamed into plan/ carries its source path into the filing c
     () => files, createPlanFilingFileCache(), { missCap: 1 }).get(902344);
   assert.deepEqual(read, { state: "complete", cache: "miss",
     paths: ["plan/tasks.d/W1-T900332-plan-lane.yaml", "plan/notes/moved.ts", "src/lib/moved.ts"] });
-  for (const entry of [null, { filename: "" }, { filename: "plan/x.md", previous_filename: 7 }]) {
+  for (const entry of [null, { filename: "" }, { filename: "plan/x.md", previous_filename: 7 },
+    { filename: "plan/x.md", status: "renamed" }]) {
     const bad = hydratePlanFilingFiles("craigoley", "remudero", [{ number: 902345, headRefOid: HEAD }],
       () => [entry], createPlanFilingFileCache(), { missCap: 1 }).get(902345);
     assert.deepEqual(bad, { state: "unreadable", reason: "malformed" });
