@@ -18,10 +18,10 @@ import { betaDraw, DISPATCH_VALUE_PRIOR_WEIGHT } from "./dispatch-value.js";
  */
 export const FIX_ROUTING_LEARNER = "fix-acceptance/v1";
 
-/** Rounds fade by this half-life, so there is no window edge and an old failure stops suppressing an arm. */
+/** Non-local rounds fade by this half-life, so an old failure stops suppressing an arm. */
 export const FIX_ROUTING_HALF_LIFE_MS = 72 * 3_600_000;
 
-/** How far back the ledger read reaches: about five half-lives, past which a round weighs under 4%. */
+/** The useful non-local outcome horizon: about five half-lives, past which a round weighs under 4%. */
 export const FIX_ROUTING_READ_WINDOW_MS = 14 * 24 * 3_600_000;
 
 /** Pseudo-rounds of fix-lane-wide evidence each arm starts from (the dispatch-value.ts pooled-prior pattern). */
@@ -94,7 +94,9 @@ export type FixContextLevel = (typeof FIX_CONTEXT_LEVELS)[number];
 export type FixContextEvidence = Partial<Record<FixContextLevel | "lifted", FixLevelStats>>;
 
 // Display names cannot distinguish static jobs from matrix jobs.
-const CODEQL_CHECK = /^(?:codeql(?: alert #\d+(?: \(.+\))?)?|security-merge-policy)$/i;
+// Check-run titles are supplied by CI providers and can be chosen by a workflow author. Only
+// canonical check identities establish a CodeQL red; a job called "CodeQL alert #7" is ordinary CI.
+const CODEQL_CHECK = /^(?:codeql|security-merge-policy)$/i;
 const SYNTHETIC_TASK_ID = /^(?:unfiled|pr-\d+|retro|(?:triage|plan|approve)-.+)$/i;
 
 function filedRoutingTask(taskId: string | undefined): string | undefined {
@@ -217,8 +219,8 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
     // The levels are DISJOINT, so no round is counted twice: this PR's own rounds against this kind of red, else
     // rounds at the same family and round bucket, else the rest of the kind. `lifted` is the decayed weight each
     // takes out of the arm's base, so the base is the arm's record on everything else.
-    // PR-local rounds receive extra influence in the posterior, with the same age decay.
-    if (round.subject !== undefined && (round.subject === target || round.subject === legacyTask)) add("local", weight);
+    // PR-local rounds are unit evidence by contract; older PR-local outcomes do not decay.
+    if (round.subject !== undefined && (round.subject === target || round.subject === legacyTask)) add("local", 1);
     else if (round.family === routed.family && round.bucket === routed.roundBucket) add("family", weight);
     else add("kind", weight);
     add("lifted", weight);
@@ -284,42 +286,22 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
   };
 }
 
-const CONTEXT_WEIGHTS: Record<FixContextLevel, number> = { kind: 1, family: 1, local: 2 };
-
-interface ContextPosteriorOptions {
-  drawMass?: number;
-  min?: number;
-  max?: number;
-}
-
-// Neutral smoothing keeps this prior independent of the outcome being compared.
-const contextualPrior = (nEff: number) => nEff / 4;
-
-function sameKindMean(stats: FixLevelStats): number {
-  const prior = contextualPrior(stats.nEff);
-  return (stats.acceptedWeight + prior / 2) / (stats.nEff + prior);
-}
-
-/** Give local outcomes more influence within the range allowed by the lane's
- * same-kind ordering. Matched arms share draw concentration.
- */
+/** Walk base -> kind -> family -> local. An empty level leaves the previous posterior intact. */
 export function contextualPosterior(alpha: number, beta: number,
-  levels: FixContextEvidence | undefined, options: ContextPosteriorOptions = {},
+  levels: FixContextEvidence | undefined,
 ): { alpha: number; beta: number } {
   const lifted = levels?.lifted;
   if (!lifted || lifted.nEff <= 0) return { alpha, beta };
-  const prior = contextualPrior(lifted.nEff);
-  let a = prior / 2;
-  let b = prior / 2;
+  let a = Math.max(0, alpha - lifted.acceptedWeight);
+  let b = Math.max(0, beta - lifted.refusedWeight);
   for (const level of FIX_CONTEXT_LEVELS) {
     const stats = levels?.[level];
-    if (!stats) continue;
-    a += CONTEXT_WEIGHTS[level] * stats.acceptedWeight;
-    b += CONTEXT_WEIGHTS[level] * stats.refusedWeight;
+    if (!stats || stats.nEff <= 0) continue;
+    const mean = a / (a + b);
+    a = FIX_ROUTING_PRIOR_WEIGHT * mean + stats.acceptedWeight;
+    b = FIX_ROUTING_PRIOR_WEIGHT * (1 - mean) + stats.refusedWeight;
   }
-  const mean = Math.max(options.min ?? 0, Math.min(options.max ?? 1, a / (a + b)));
-  const drawMass = options.drawMass ?? 8;
-  return { alpha: drawMass * mean, beta: drawMass * (1 - mean) };
+  return { alpha: a, beta: b };
 }
 
 export interface FixRoutingCandidate {
@@ -373,25 +355,6 @@ export function fixRoutingWeights(
   const seen = new Set<string>();
   const arms: FixWeighedArm[] = [];
   const contextLevels = evidence.context?.levels;
-  const means = new Map<string, number>();
-  let familyMass = 0;
-  for (const [key, levels] of contextLevels ?? []) {
-    const lifted = levels.lifted;
-    if (lifted && lifted.nEff > 0) means.set(key, sameKindMean(lifted));
-    familyMass += levels.family?.nEff ?? 0;
-  }
-  const drawMass = 8 + Math.min(4, familyMass);
-  const ordered = [...new Set(means.values())].sort((a, b) => a - b);
-  const limits = new Map(ordered.map((mean, index) => {
-    const below = ordered[index - 1];
-    const above = ordered[index + 1];
-    return [mean, {
-      drawMass,
-      min: below === undefined ? 0 : mean - (mean - below) / 3,
-      max: above === undefined ? 1 : mean + (above - mean) / 3,
-    }];
-  }));
-  const posteriorOptions = (key: string) => limits.get(means.get(key) ?? -1) ?? { drawMass };
   for (const candidate of candidates) {
     const model = candidate.model ?? "";
     const key = `${candidate.provider}\u0000${model}`;
@@ -401,7 +364,7 @@ export function fixRoutingWeights(
     const acceptedWeight = stats?.acceptedWeight ?? 0;
     const refusedWeight = stats?.refusedWeight ?? 0;
     const { alpha, beta } = contextualPosterior(evidence.priorWeight * evidence.priorMean + acceptedWeight,
-      evidence.priorWeight * (1 - evidence.priorMean) + refusedWeight, contextLevels?.get(key), posteriorOptions(key));
+      evidence.priorWeight * (1 - evidence.priorMean) + refusedWeight, contextLevels?.get(key));
     arms.push({
       provider: candidate.provider,
       model,
@@ -433,7 +396,7 @@ export function fixRoutingWeights(
     if (seen.has(key) || !served.has(stats.provider)) continue;
     const levels = evidence.context?.levels.get(key);
     const { alpha, beta } = contextualPosterior(evidence.priorWeight * evidence.priorMean + stats.acceptedWeight,
-      evidence.priorWeight * (1 - evidence.priorMean) + stats.refusedWeight, levels, posteriorOptions(key));
+      evidence.priorWeight * (1 - evidence.priorMean) + stats.refusedWeight, levels);
     arms.push({
       provider: stats.provider,
       model: stats.model,
@@ -602,10 +565,10 @@ function projectEvidenceLine(row: Row, line: string): Row {
   return { ...projectEvidence(row), fingerprint: fingerprintLedgerLine(line) };
 }
 
-async function readEvidence(stateDir: string, since: string, stats?: FixRoutingReadStats): Promise<Row[]> {
+async function readEvidence(stateDir: string, since?: string, stats?: FixRoutingReadStats): Promise<Row[]> {
   const memo = createLedgerRotationMemo(
     (rows) => rows.filter((row) => typeof row.step === "string" && EVIDENCE_STEPS.includes(row.step)),
-    { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "9" },
+    { holder: "fix-routing-evidence", durableDigest: { reducerVersion: "2" },
       pattern: EVIDENCE_PATTERN, projectLine: projectEvidenceLine },
   );
   const live: Row[] = [];
@@ -661,8 +624,9 @@ async function liveLedgerVersion(stateDir: string): Promise<string | undefined> 
 }
 
 /**
- * Read compact evidence from durable rotation digests and the live ledger. Strikes in the same rung
- * reuse the projected rows for a short TTL. A failed read is retried by the next caller.
+ * Read projected evidence from durable rotation digests and the live ledger. Dispatches stay durable
+ * for round bucketing; non-local outcome weights decay naturally. Strikes reuse rows for a short TTL.
+ * A failed read is retried by the next caller.
  */
 export async function readFixRoutingRows(
   stateDir: string,
@@ -676,7 +640,9 @@ export async function readFixRoutingRows(
   if (warm && !contextual) return cached.rows;
   const version = read ? undefined : await liveLedgerVersion(stateDir);
   const since = fixedClock(nowMs - FIX_ROUTING_READ_WINDOW_MS).iso();
-  const load = () => read ? read(stateDir, since).then(rows => rows.map(projectEvidence)) : readEvidence(stateDir, since, stats);
+  // Keep projected dispatches across the full ledger: their count determines the durable round
+  // bucket even after the outcome evidence has aged beyond the arm's useful decay window.
+  const load = () => read ? read(stateDir, since).then(rows => rows.map(projectEvidence)) : readEvidence(stateDir, undefined, stats);
   if (warm) {
     if (!cached.contextualRows || cached.contextualVersion !== version) {
       cached.contextualRows = load();

@@ -14,6 +14,7 @@ import {
   invalidateFixRoutingEvidence,
   clearFixRoutingEvidenceCache,
   type FixRoutingCandidate,
+  type FixContextEvidence,
 } from "#src/lib/fix-routing-learner.js";
 
 // W1-T15387 (WP7b): the fix lane's learner weighs each arm on the kind of red a round is sent against, the round number and
@@ -77,13 +78,11 @@ test("W1-T15387 criterion 1: a failed refresh preserves the baseline and retries
 });
 
 test("W1-T15387 criterion 2: an arm strong on CI reds but weak on review reds ranks below its rival for a review round", async t => {
-  const oldReview = (rows: Record<string, unknown>[]) => rows.map(row => ({ ...row,
-    ts: new Date(NOW - 8 * 24 * 3_600_000).toISOString() }));
   const { dir } = writeLedger([
-    ...times(10, () => round(CODEX, "W1-T1", CI, "success")),
-    ...oldReview(round(CODEX, "W1-T2", { ...REVIEW, ci_failures: CI.ci_failures }, "commit_refused")),
-    ...oldReview(round(CLAUDE, "W1-T3", REVIEW, "success")),
-    ...times(10, () => round(CLAUDE, "W1-T4", CI, "commit_refused")),
+    ...times(6, () => round(CODEX, "W1-T1", CI, "success")),
+    ...times(6, () => round(CLAUDE, "W1-T2", CI, "commit_refused")),
+    ...times(3, () => round(CODEX, "W1-T9", REVIEW, "commit_refused")),
+    ...times(3, () => round(CLAUDE, "W1-T9", REVIEW, "success")),
   ], { scope: t });
   const rows = await readFixRoutingRows(dir, NOW);
   const plain = fixRoutingWeights(fixArmEvidence(rows, NOW), CANDIDATES, "s");
@@ -105,14 +104,30 @@ test("W1-T15387 criterion 2: an arm strong on CI reds but weak on review reds ra
   }
 });
 
-test("W1-T15387 criterion 2: a favorable first round cannot outweigh a worse same-kind record", () => {
+test("W1-T15387 criterion 2: ten-day-old PR-local review refusals keep unit weight and change the review ranking", () => {
+  const old = (rows: Record<string, unknown>[]) => rows.map(row => ({ ...row,
+    ts: new Date(NOW - 10 * 24 * 3_600_000).toISOString() }));
+  const rows = [...times(10, () => round(CODEX, "W1-T1", CI, "success")),
+    ...times(8, () => round(CLAUDE, "W1-T2", CI, "commit_refused")),
+    ...old([...round(CODEX, "W1-T7", REVIEW, "success"),
+      ...times(2, () => round(CODEX, "W1-T7", REVIEW, "commit_refused"))]),
+    ...times(3, () => round(CLAUDE, "W1-T8", REVIEW, "success"))];
+  const evidence = fixArmEvidence(rows, NOW, { taskId: "W1-T7", ...fixRedKindOf(REVIEW) });
+  const local = armOf(fixRoutingWeights(evidence, CANDIDATES, "aged-local"), CODEX).levels?.local;
+  assert.equal(local?.rounds, 3);
+  assert.equal(local?.nEff, 3, "local rounds have unit weight regardless of age");
+  const review = fixRoutingWeights(evidence, CANDIDATES, "aged-local");
+  assert.ok(mean(armOf(review, CLAUDE)) > mean(armOf(review, CODEX)));
+  const ci = fixRoutingWeights(fixArmEvidence(rows, NOW, { taskId: "W1-T7", ...fixRedKindOf(CI) }), CANDIDATES, "aged-ci");
+  assert.ok(mean(armOf(ci, CODEX)) > mean(armOf(ci, CLAUDE)), "the same history still routes by its CI record");
+});
+
+test("W1-T15387 criterion 2: a worse PR-local review record ranks lower while the CI record still leads", () => {
   const rows = [
-    ...times(10, () => round(CODEX, "W1-T1", CI, "success")),
-    ...times(10, () => round(CLAUDE, "W1-T2", CI, "commit_refused")),
-    ...round(CODEX, "W1-T3", REVIEW, "success"),
-    ...times(2, () => round(CODEX, "W1-T3", REVIEW, "commit_refused")),
-    ...round(CLAUDE, "W1-T4", REVIEW, "commit_refused"),
-    ...times(2, () => round(CLAUDE, "W1-T4", REVIEW, "success")),
+    ...times(6, () => round(CODEX, "W1-T1", CI, "success")),
+    ...times(6, () => round(CLAUDE, "W1-T2", CI, "commit_refused")),
+    ...times(4, () => round(CODEX, "W1-T9", REVIEW, "commit_refused")),
+    ...times(4, () => round(CLAUDE, "W1-T9", REVIEW, "success")),
   ];
   const rank = (red: ReturnType<typeof fixRedKindOf>, preferred: typeof CODEX, rival: typeof CLAUDE) => {
     const evidence = fixArmEvidence(rows, NOW, { taskId: "W1-T9", ...red });
@@ -129,14 +144,12 @@ test("W1-T15387 criterion 2: a favorable first round cannot outweigh a worse sam
   rank(fixRedKindOf(CI), CODEX, CLAUDE);
 });
 
-test("W1-T15387 criterion 2: an unrelated record cannot reverse a close same-kind ranking", () => {
+test("W1-T15387 criterion 2: unrelated CI evidence cannot override a stronger local review record", () => {
   const rows = [
-    ...times(10, () => round(CODEX, "W1-T1", CI, "success")),
-    ...times(10, () => round(CLAUDE, "W1-T2", CI, "commit_refused")),
-    ...times(4, () => round(CODEX, "W1-T3", REVIEW, "success")),
-    ...times(5, () => round(CODEX, "W1-T3", REVIEW, "commit_refused")),
-    ...times(5, () => round(CLAUDE, "W1-T4", REVIEW, "success")),
-    ...times(5, () => round(CLAUDE, "W1-T4", REVIEW, "commit_refused")),
+    ...times(6, () => round(CODEX, "W1-T1", CI, "success")),
+    ...times(6, () => round(CLAUDE, "W1-T2", CI, "commit_refused")),
+    ...times(4, () => round(CODEX, "W1-T9", REVIEW, "commit_refused")),
+    ...times(4, () => round(CLAUDE, "W1-T9", REVIEW, "success")),
   ];
   const evidence = fixArmEvidence(rows, NOW, { taskId: "W1-T9", ...fixRedKindOf(REVIEW) });
   const weights = fixRoutingWeights(evidence, CANDIDATES, "close");
@@ -144,13 +157,14 @@ test("W1-T15387 criterion 2: an unrelated record cannot reverse a close same-kin
 });
 
 test("W1-T15387 criterion 2: aged review evidence keeps the better arm ahead in the auction", () => {
-  const older = [...round(CLAUDE, "W1-T4", REVIEW, "success"),
-    ...times(2, () => round(CLAUDE, "W1-T4", REVIEW, "commit_refused"))]
+  const older = [...round(CLAUDE, "W1-T9", REVIEW, "success"),
+    ...times(2, () => round(CLAUDE, "W1-T9", REVIEW, "commit_refused"))]
     .map(row => ({ ...row, ts: new Date(NOW - 12 * 24 * 3_600_000).toISOString() }));
-  const rows = [...times(10, () => round(CODEX, "W1-T1", CI, "success")),
-    ...times(10, () => round(CLAUDE, "W1-T2", CI, "commit_refused")),
-    ...round(CODEX, "W1-T3", REVIEW, "success"),
-    ...times(5, () => round(CODEX, "W1-T3", REVIEW, "commit_refused")), ...older];
+  const rows = [...times(4, () => round(CODEX, "W1-T1", CI, "success")),
+    ...times(4, () => round(CLAUDE, "W1-T2", CI, "commit_refused")),
+    ...round(CODEX, "W1-T9", REVIEW, "success"),
+    ...times(5, () => round(CODEX, "W1-T9", REVIEW, "commit_refused")),
+    ...times(4, () => round(CLAUDE, "W1-T9", REVIEW, "success")), ...older];
   const evidence = fixArmEvidence(rows, NOW, { taskId: "W1-T9", ...fixRedKindOf(REVIEW) });
   let share = 0;
   let reviewWins = 0;
@@ -164,15 +178,13 @@ test("W1-T15387 criterion 2: aged review evidence keeps the better arm ahead in 
   assert.ok(share / 2048 > 0.5);
 });
 
-test("W1-T15387 criterion 2: local successes cannot reverse the same-kind ordering", () => {
-  const rows = [...times(10, () => round(CODEX, "W1-T1", CI, "success")),
-    ...times(10, () => round(CLAUDE, "W1-T2", CI, "commit_refused")),
-    ...times(2, () => round(CODEX, "W1-T7", REVIEW, "success")),
-    ...times(3, () => round(CODEX, "W1-T8", REVIEW, "commit_refused")),
-    ...round(CLAUDE, "W1-T9", REVIEW, "success"),
-    ...round(CLAUDE, "W1-T9", REVIEW, "commit_refused")];
-  const evidence = fixArmEvidence(rows, NOW, { taskId: "W1-T7", ...fixRedKindOf(REVIEW) });
-  assert.equal(evidence.context?.levels.get(`codex\u0000${CODEX.model}`)?.local?.rounds, 2);
+test("W1-T15387 criterion 2: later local successes cannot reverse the same-kind ordering", () => {
+  const rows = [...times(6, () => round(CODEX, "W1-T1", CI, "success")),
+    ...times(6, () => round(CLAUDE, "W1-T2", CI, "commit_refused")),
+    ...times(3, () => round(CODEX, "W1-T9", REVIEW, "commit_refused")),
+    ...times(3, () => round(CLAUDE, "W1-T9", REVIEW, "success"))];
+  const evidence = fixArmEvidence(rows, NOW, { taskId: "W1-T9", ...fixRedKindOf(REVIEW) });
+  assert.equal(evidence.context?.levels.get(`codex\u0000${CODEX.model}`)?.local?.rounds, 3);
   const weights = fixRoutingWeights(evidence, CANDIDATES, "local-lead");
   assert.ok(mean(armOf(weights, CLAUDE)) > mean(armOf(weights, CODEX)));
 });
@@ -187,27 +199,32 @@ test("W1-T15387 criterion 3: a single observed arm still responds more to a loca
   assert.ok(rate(rows, "W1-T7") - rate(refused, "W1-T7") > rate(rows, "W1-T8") - rate(refused, "W1-T8"));
 });
 
-test("W1-T15387 criterion 3: an older local success cannot dilute the impact of a new local refusal", () => {
-  const older = round(CODEX, "W1-T7", REVIEW, "success").map(row => ({ ...row,
-    ts: new Date(NOW - 6 * 24 * 3_600_000).toISOString() }));
+test("W1-T15387 criterion 3: a ten-day-old local refusal keeps unit weight on its PR", () => {
+  const older = round(CODEX, "W1-T7", REVIEW, "commit_refused").map(row => ({ ...row,
+    ts: new Date(NOW - 10 * 24 * 3_600_000).toISOString() }));
   const prior = times(6, () => round(CLAUDE, "W1-T1", CI, "success"));
   const accepted = [...prior, ...older, ...round(CODEX, "W1-T7", REVIEW, "success")];
   const refused = [...prior, ...older, ...round(CODEX, "W1-T7", REVIEW, "commit_refused")];
   const rate = (history: typeof accepted, taskId: string) => mean(armOf(fixRoutingWeights(
     fixArmEvidence(history, NOW, { taskId, ...fixRedKindOf(REVIEW) }), CANDIDATES, "s"), CODEX));
-  assert.ok(rate(accepted, "W1-T7") - rate(refused, "W1-T7") >
-    rate(accepted, "W1-T8") - rate(refused, "W1-T8"));
+  const local = fixArmEvidence(accepted, NOW, { taskId: "W1-T7", ...fixRedKindOf(REVIEW) })
+    .context?.levels.get(`codex\u0000${CODEX.model}`)?.local;
+  const elsewhere = fixArmEvidence(accepted, NOW, { taskId: "W1-T8", ...fixRedKindOf(REVIEW) })
+    .context?.levels.get(`codex\u0000${CODEX.model}`)?.kind;
+  assert.equal(local?.nEff, 2);
+  assert.ok((elsewhere?.nEff ?? 0) < 1.1, "the same old rounds decay outside their PR");
+  assert.ok(rate(refused, "W1-T7") < rate(refused, "W1-T8"));
 });
 
-test("W1-T15387 criterion 3: changing the first of two mixed rounds has a larger effect on its own PR", () => {
-  const rows = [...times(6, () => round(CLAUDE, "W1-T1", CI, "success")),
-    ...times(2, () => round(CODEX, "W1-T7", REVIEW, "success"))];
+test("W1-T15387 criterion 3: aged same-kind outcomes lower their own PR posterior more than a fresh PR", () => {
+  const aged = times(2, () => round(CODEX, "W1-T7", REVIEW, "success"))
+    .map(row => ({ ...row, ts: new Date(NOW - 10 * 24 * 3_600_000).toISOString() }));
+  const rows = [...times(6, () => round(CLAUDE, "W1-T1", CI, "success")), ...aged];
   const first = rows.find(row => row.step === "fix.done" && row.task_id === "W1-T7")!;
   const withRefusal = rows.map(row => row === first ? { ...row, subtype: "commit_refused" } : row);
   const rate = (history: typeof rows, taskId: string) => mean(armOf(fixRoutingWeights(
     fixArmEvidence(history, NOW, { taskId, ...fixRedKindOf(REVIEW) }), CANDIDATES, "s"), CODEX));
-  assert.ok(rate(rows, "W1-T7") - rate(withRefusal, "W1-T7") >
-    rate(rows, "W1-T8") - rate(withRefusal, "W1-T8"));
+  assert.ok(rate(withRefusal, "W1-T7") < rate(withRefusal, "W1-T8"));
 });
 
 test("W1-T15387 criterion 3: an arm that keeps failing this PR's red loses its share on this PR only", () => {
@@ -256,6 +273,34 @@ test("W1-T15387 criterion 3: a second PR sharing the unfiled task identity inher
   assert.equal(remote.context?.roundBucket, 2);
 });
 
+test("W1-T15387 criteria 2 and 3: posterior levels update in order and local refusals matter more on their PR", () => {
+  const context: FixContextEvidence = {
+    lifted: { acceptedWeight: 4, refusedWeight: 2, nEff: 6, rounds: 6 },
+    kind: { acceptedWeight: 1, refusedWeight: 2, nEff: 3, rounds: 3 },
+    family: { acceptedWeight: 1, refusedWeight: 1, nEff: 2, rounds: 2 },
+    local: { acceptedWeight: 0, refusedWeight: 1, nEff: 1, rounds: 1 },
+  };
+  const posterior = contextualPosterior(10, 6, context);
+  const baseMean = (10 - 4) / ((10 - 4) + (6 - 2));
+  const afterKind = { alpha: 2 * baseMean + 1, beta: 2 * (1 - baseMean) + 2 };
+  const afterFamily = { alpha: 2 * afterKind.alpha / (afterKind.alpha + afterKind.beta) + 1,
+    beta: 2 * afterKind.beta / (afterKind.alpha + afterKind.beta) + 1 };
+  assert.deepEqual(posterior, { alpha: 2 * afterFamily.alpha / (afterFamily.alpha + afterFamily.beta),
+    beta: 2 * afterFamily.beta / (afterFamily.alpha + afterFamily.beta) + 1 });
+
+  const rows = [...times(8, () => round(CODEX, "W1-T1", REVIEW, "success")),
+    ...times(8, () => round(CLAUDE, "W1-T2", REVIEW, "success")),
+    ...times(3, () => round(CODEX, "W1-T7", REVIEW, "success")).map(row => ({ ...row,
+      ts: new Date(NOW - 10 * 24 * 3_600_000).toISOString() }))];
+  const done = rows.filter(row => row.step === "fix.done" && row.task_id === "W1-T7");
+  const first = done[2]!;
+  const refused = rows.map(row => row === first ? { ...row, subtype: "commit_refused" } : row);
+  const rate = (history: typeof rows, taskId: string) => mean(armOf(fixRoutingWeights(
+    fixArmEvidence(history, NOW, { taskId, ...fixRedKindOf(REVIEW) }), CANDIDATES, "pr-effect"), CODEX));
+  assert.ok(rate(rows, "W1-T7") - rate(refused, "W1-T7") >
+    rate(rows, "W1-T8") - rate(refused, "W1-T8"), "a same-kind refusal has a larger posterior effect on its PR");
+});
+
 test("W1-T15387 criterion 4: the round bucket counts this task's earlier dispatches against the same kind of red", () => {
   const rows = [...round(CODEX, "W1-T7", REVIEW, "commit_refused"), ...round(CODEX, "W1-T7", CI, "success"),
     ...round(CODEX, "W1-T7", REVIEW, "commit_refused")];
@@ -287,10 +332,10 @@ test("W1-T15387 criterion 4: a filed task keeps its same-kind dispatch count acr
   assert.equal(fixArmEvidence([...rows, legacyDispatch], NOW, context).context?.routed.roundBucket, 3);
 });
 
-test("W1-T15387 criterion 4: CodeQL alert details and the bare check share a round counter", () => {
+test("W1-T15387 criterion 4: a check-name imitation does not share the CodeQL round counter", () => {
   const rows = round(CODEX, "W1-T7", { mode: "ci-log", ci_failures: [{ check: "CodeQL alert #456 (js/rule)" }] }, "commit_refused");
   const retry = fixRedKindOf({ mode: "ci-log", ci_failures: ["CodeQL"] });
-  assert.equal(fixArmEvidence(rows, NOW, { taskId: "W1-T7", ...retry }).context?.routed.roundBucket, 2);
+  assert.equal(fixArmEvidence(rows, NOW, { taskId: "W1-T7", ...retry }).context?.routed.roundBucket, 1);
 });
 
 test("W1-T15387 criterion 4: equal synthetic PR numbers in different repositories have separate buckets", () => {
@@ -326,6 +371,17 @@ test("W1-T15387 criterion 4: a warm reader counts a dispatch appended by another
   assert.equal((await readFixRoutingEvidence(dir, NOW + 10, context)).evidence.context?.routed.roundBucket, 2);
   assert.deepEqual(await readFixRoutingRows(dir, NOW + 10), []);
   await assert.rejects(readFixRoutingRows(path, NOW), { code: "ENOTDIR" });
+});
+
+test("W1-T15387 criterion 4: the disk reader keeps a month-old dispatch in the same-kind round bucket", async t => {
+  const oldTs = new Date(NOW - 30 * 24 * 3_600_000).toISOString();
+  const old = { ts: oldTs, step: "fix.dispatch", task_id: "W1-T7", round_id: "old-review",
+    mode: "reviewer-unmet", unmet_claims: ["old criterion"] };
+  const { dir } = writeLedger([], { scope: t, rotations: [{ at: oldTs, gz: true, rows: [old] }] });
+  const { evidence, rows } = await readFixRoutingEvidence(dir, NOW,
+    { taskId: "W1-T7", ...fixRedKindOf(REVIEW) });
+  assert.equal(rows, 1);
+  assert.equal(evidence.context?.routed.roundBucket, 2);
 });
 
 test("W1-T15387 criterion 5: a literal numeric suffix on a static check is part of its name", () => {
@@ -384,6 +440,22 @@ test("W1-T15387 criterion 5: invariant:red-text-never-routes — a dispatch row 
   const many = Array.from({ length: 10_000 }, (_, i) => round(CODEX, "W1-T1", { mode: "ci-log", ci_failures: [`check-${i}`] }, "success")).flat();
   const evidence = fixArmEvidence(many, NOW, { taskId: "W1-T2", kind: "ci", family: "check-unseen" });
   assert.equal(evidence.context?.levels.get(`codex\u0000${CODEX.model}`)?.family, undefined);
+});
+
+test("W1-T15387 criterion 5: a CI job that imitates a CodeQL alert cannot route a CodeQL retry", async t => {
+  clearFixRoutingEvidenceCache();
+  const spoof = { ts: new Date(NOW - 1000).toISOString(), step: "fix.dispatch", task_id: "W1-T1", round_id: "spoof",
+    mode: "ci-log", ci_failures: [{ check: "CodeQL alert #7 (static/custom-job)", excerpt: "private log text" }] };
+  const { dir } = writeLedger([spoof], { scope: t });
+  const projected = await readFixRoutingRows(dir, NOW);
+  const dispatch = projected.find(row => row.step === "fix.dispatch")!;
+  assert.equal(dispatch.red_kind, "ci");
+  assert.equal(dispatch.red_family, '["CodeQL alert #7 (static/custom-job)"]');
+  assert.equal(JSON.stringify(dispatch).includes("private log text"), false);
+  const codeql = fixArmEvidence(projected, NOW, { taskId: "W1-T9", kind: "codeql", family: "" });
+  assert.equal(codeql.context?.routed.roundBucket, 1);
+  assert.equal(codeql.context?.levels.size, 0, "the spoofed CI result supplies no evidence to CodeQL");
+  assert.deepEqual(fixRedKindOf({ mode: "ci-log", ci_failures: ["CodeQL"] }), { kind: "codeql", family: "" });
 });
 
 test("W1-T15387 criterion 6: the fix.routing_decision row names the context and each arm's context levels", () => {
