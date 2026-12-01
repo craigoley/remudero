@@ -1101,22 +1101,23 @@ test("W1-T15005 criterion 2: a fix round deferred by an `rmd review` claimed dur
     sweep.installDetachedWorkHost(undefined);
     sweep.resetChildWork();
 
-    const { owner } = await otherProcessOwner(t);
     const run = `review-PR15005-rmd-review-${hosted ? "child" : "sweep"}`;
-    let claimed = false;
+    let releaseReview: (() => void) | undefined;
+    t.after(() => releaseReview?.());
     const d = dispatcher(t, prior, { reviewState: "none" }, false, (ledgerPath) => {
-      if (claimed) return;
-      claimed = true;
-      appendFileSync(ledgerPath, `${JSON.stringify(claim(run, HEAD, owner))}\n`);
+      if (releaseReview) return;
+      releaseReview = sweep.holdReviewOfHead({ prUrl: PR_URL, headSha: HEAD }, { ledgerPath, runId: run });
+      appendFileSync(ledgerPath, `${JSON.stringify({ ...claim(run, HEAD), head_hold: true })}\n`);
     }, { logToLedger: true, onRound: startedRound });
     const pass = daemonPasses(t, d, hosted);
     await pass();
-    assert.equal(claimed, true, `${where}: the review claims the head during dispatch preparation`);
+    assert.ok(releaseReview, `${where}: the review claims the head during dispatch preparation`);
     assert.equal(d.seen.claimKeys, 0, `${where}: criterion 1 holds: the round waits for the live review`);
     const waits = readLedgerLines(d.ledgerPath).filter((row) => row.step === sweep.FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP);
     assert.deepEqual(waits.map((row) => row.review_run), [run], `${where}: the wait is ledgered`);
 
     appendFileSync(d.ledgerPath, `${JSON.stringify({ ...settled(run), ts: "2026-11-29T04:30:00.000Z" })}\n`);
+    releaseReview();
     for (let after = 0; after < 3; after++) await pass();
     assert.equal(d.seen.claimKeys, 1,
       `${where}: THE CLAIM: once the review posts, the fix round dispatches as today: one round, as the control dispatched`);
@@ -1183,22 +1184,23 @@ test("W1-T15005 criterion 2: a code-scanning fix deferred by an `rmd review` cla
     sweep.installDetachedWorkHost(undefined);
     sweep.resetChildWork();
 
-    const { owner } = await otherProcessOwner(t);
     const run = `review-PR15005-scanner-${hosted ? "child" : "sweep"}`;
-    let claimed = false;
+    let releaseReview: (() => void) | undefined;
+    t.after(() => releaseReview?.());
     const d = dispatcher(t, reviewed, view, false, (ledgerPath) => {
-      if (claimed) return;
-      claimed = true;
-      appendFileSync(ledgerPath, `${JSON.stringify(claim(run, HEAD, owner))}\n`);
+      if (releaseReview) return;
+      releaseReview = sweep.holdReviewOfHead({ prUrl: PR_URL, headSha: HEAD }, { ledgerPath, runId: run });
+      appendFileSync(ledgerPath, `${JSON.stringify({ ...claim(run, HEAD), head_hold: true })}\n`);
     }, { logToLedger: true });
     const pass = daemonPasses(t, d, hosted);
     await pass();
-    assert.equal(claimed, true, `${where}: the review claims the head during dispatch preparation`);
+    assert.ok(releaseReview, `${where}: the review claims the head during dispatch preparation`);
     assert.equal(d.seen.claimKeys, 0, `${where}: criterion 1 holds: the scanner fix waits for the live review`);
     const waits = readLedgerLines(d.ledgerPath).filter((row) => row.step === sweep.FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP);
     assert.deepEqual(waits.map((row) => row.review_run), [run], `${where}: the wait is ledgered`);
 
     appendFileSync(d.ledgerPath, `${JSON.stringify(verdict(run, "2026-11-29T10:40:00.000Z"))}\n`);
+    releaseReview();
     for (let after = 0; after < 3; after++) await pass();
     assert.equal(d.seen.claimKeys, 1,
       `${where}: THE CLAIM: once the review posts, the scanner fix dispatches as today: one round, as the control dispatched`);

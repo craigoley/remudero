@@ -5151,14 +5151,15 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         }
         const deferForLiveReview = (): boolean => {
           const checked = evidence.reviewInFlight;
-          const reviewRun = reviewInFlightAtDispatch(pr, ledgerPath, checked?.headSha === pr.headSha ? checked.inactiveLocalClaims : undefined);
+          const reviewRun = control?.hosted === true ? sharedReviewRun(pr, ledgerPath)
+            : reviewInFlightAtDispatch(pr, ledgerPath, checked?.headSha === pr.headSha ? checked.inactiveLocalClaims : undefined);
           if (reviewRun === undefined) return false;
           log(FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, { pr_number: pr.prNumber, head: pr.headSha, head_sha: pr.headSha,
             review_run: reviewRun, ...(evidence.codeqlDedupeKey === undefined ? {} : { dedupe_key: evidence.codeqlDedupeKey }) });
           return true;
         };
         // Keep active reviews clear of registered worktree recovery as well as the fix round.
-        if ((evidence.reviewInFlight?.headSha !== pr.headSha || evidence.reviewInFlight.reviewRun !== undefined) &&
+        if ((control?.hosted === true || evidence.reviewInFlight?.headSha !== pr.headSha || evidence.reviewInFlight.reviewRun !== undefined) &&
             deferForLiveReview()) return false;
         const realBranch = headRef.headRefName;
         const changedPaths = (headRef.files ?? []).map((f) => f.path);
@@ -7828,6 +7829,10 @@ export function reviewInFlightAtDispatch(
   return readReviewAtFixDispatch(pr, ledgerPath, inactiveLocalClaims).reviewRun;
 }
 
+function sharedReviewRun(pr: Pick<OpenPrView, "headSha" | "prUrl">, ledgerPath: string): string | undefined {
+  return liveReviewHeadHolders(ledgerPath, pr.headSha, { prUrl: pr.prUrl })[0]?.run_id;
+}
+
 function readReviewAtFixDispatch(
   pr: Parameters<typeof reviewInFlightOnHead>[0],
   ledgerPath: string,
@@ -7841,14 +7846,14 @@ function readReviewAtFixDispatch(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") text = "";
     else throw error;
   }
-  const holder = liveReviewHeadHolders(ledgerPath, pr.headSha, { prUrl: pr.prUrl })[0];
-  if (holder !== undefined) return { headSha: pr.headSha, checked: true, reviewRun: holder.run_id };
+  const heldRun = sharedReviewRun(pr, ledgerPath);
+  if (heldRun !== undefined) return { headSha: pr.headSha, checked: true, reviewRun: heldRun };
   const claims = outstandingReviewClaimsOnHead(pr, parseLedger(text));
   const runningHere = reviewOfHeadRunningHere(pr);
-  // Claims from reviews that publish a shared hold expire with that hold. Keep the PID
-  // fallback for claims written by older processes.
+  // Status announcements and ended shared holds carry no live review. The in-process lane
+  // retains its pending-owner check for older rows; hosted children use sharedReviewRun directly.
   for (const [run, claim] of claims) {
-    if (claim.head_hold === true) claims.delete(run);
+    if (typeof claim.head_hold === "boolean") claims.delete(run);
   }
   const reviewRun = liveReviewClaim(pr, claims, () => runningHere,
     (claim) => inactiveLocalClaims?.includes(reviewClaimIdentity(claim)) !== true && reviewClaimOwnerLiveElsewhere(claim));
@@ -22430,6 +22435,8 @@ export type DetachedFixPhase = "admission" | "worker" | "ci-wait";
 export type DetachedFixPhaseObserver = (phase: DetachedFixPhase, wait?: { sinceMs: number; attempts: number }) => void;
 export interface DetachedFixControl {
   signal: AbortSignal; admissionSinceMs?: number; handOffCiWait?: true; onBranchClaim?: () => void;
+  /** The hosted child's review decision is based on the shared holder alone. */
+  hosted?: true;
   /** W1-T15005: told when the dispatch defers on a moved head, the one other `false` answer beside a review yield. */
   onHeadMovedDeferred?: () => void;
 }
@@ -23382,7 +23389,7 @@ async function runAdmittedFixDispatchChild(decided: FixDispatchEnvelope | undefi
         deps.onPhase?.(phase);
         deps.log("sweep.fix.child_phase", { pr_number: envelope.pr.prNumber, head_sha: envelope.pr.headSha, phase });
       },
-      { signal: new AbortController().signal, admissionSinceMs: envelope.admissionSinceMs, handOffCiWait: true, ...recording },
+      { signal: new AbortController().signal, admissionSinceMs: envelope.admissionSinceMs, handOffCiWait: true, hosted: true, ...recording },
     );
     const outcome = ownedRound === undefined ? await dispatch()
       : await dispatchRecordingOwnedRound(dispatch, () => deps.log(OWNED_CONFLICT_ROUND_STEP, {

@@ -24,6 +24,7 @@ export { publicTaskHoldDescription, taskHoldReading, taskHoldRefusal, type TaskH
 import { classifyFailure } from "./classify.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { sameHost } from "./host-identity.js";
+import { childIdentity, realRunChildProbe, type RunChildIdentity, type RunChildProbe } from "./run-child-contract.js";
 import { isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { observeProofFileInside, type ProofFileObservation } from "./proof-file-read.js";
 import { appendLedger } from "./ledger.js";
@@ -13346,9 +13347,7 @@ export function reviewHeadHoldDir(ledgerPath: string): string {
 }
 
 export interface ReviewHeadHoldRecord {
-  pid: number;
-  host: string;
-  startedAt: string;
+  holder: RunChildIdentity;
   pr_url: string;
   head_sha: string;
   run_id: string;
@@ -13373,8 +13372,11 @@ export function holdReviewHead(pr: { prUrl: string; headSha: string }, scope?: R
   if (scope !== undefined && path !== undefined) {
     const prior = sharedReviewHeadHolds.get(path) ?? 0;
     if (prior === 0) {
-      const record: ReviewHeadHoldRecord = { pid: process.pid, host: hostname(), startedAt: systemClock.iso(),
-        pr_url: pr.prUrl, head_sha: pr.headSha, run_id: scope.runId };
+      const holder = childIdentity(process.pid);
+      if (holder === undefined || holder.containerGeneration.initStart === "unknown") {
+        throw new Error(`review head hold could not identify the holder for run ${scope.runId}`);
+      }
+      const record: ReviewHeadHoldRecord = { holder, pr_url: pr.prUrl, head_sha: pr.headSha, run_id: scope.runId };
       writeAtomic(path, JSON.stringify(record));
     }
     sharedReviewHeadHolds.set(path, prior + 1);
@@ -13401,20 +13403,15 @@ export function reviewHeadHeldHere(prUrl: string, headSha: string): boolean {
   return localReviewHeadHolds.has(reviewHeadHoldKey(prUrl, headSha));
 }
 
-export interface LiveReviewHeadHoldersOpts extends Partial<IsHolderStaleOpts> {
-  /** Restrict to one PR; absent matches the head on any PR. */
+export interface LiveReviewHeadHoldersOpts {
   prUrl?: string;
-  /** Injected directory listing (tests); defaults to the real one. */
+  probe?: RunChildProbe;
   readDir?: (dir: string) => string[];
   readFile?: (path: string) => string;
 }
 
-/** W1-T15111: the holders whose record beside `ledgerPath` names `headSha` (and `prUrl`, when given) and whose holder is
- *  live by {@link isHolderStale}: same host, pid alive, process not newer than its record, record not older than this
- *  container's boot. Positive liveness only: no age or time bound decides; a released hold has no record and a dead
- *  holder's record does not count. A record from another host proves nothing here, so it is not live (W1-T15005's rule
- *  for a foreign claim). A missing directory holds nothing; any other unreadable listing THROWS, because an unread
- *  directory is not evidence that no review is running. A garbage or half-written file is skipped. */
+/** A matching record is live while the same process generation and start identity are present.
+ * A released hold has no file. A dead holder leaves a file that cannot match a live process. */
 export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts: LiveReviewHeadHoldersOpts = {}): ReviewHeadHoldRecord[] {
   const dir = reviewHeadHoldDir(ledgerPath);
   let names: string[];
@@ -13424,25 +13421,33 @@ export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts:
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
   }
-  const myHost = (opts.hostname ?? hostname)();
+  const probe = opts.probe ?? realRunChildProbe;
+  let localGeneration: ReturnType<RunChildProbe["generation"]> | undefined;
   const out: ReviewHeadHoldRecord[] = [];
   for (const name of names) {
     if (!name.endsWith(".json")) continue;
-    let record: Partial<ReviewHeadHoldRecord>;
+    const path = join(dir, name);
+    const serialized = (opts.readFile ?? readFileIfExists)(path);
+    if (serialized === undefined) continue;
+    let record: Partial<ReviewHeadHoldRecord> | null;
     try {
-      record = JSON.parse((opts.readFile ?? ((p: string) => readFileSync(p, "utf8")))(join(dir, name))) as Partial<ReviewHeadHoldRecord>;
+      record = JSON.parse(serialized) as Partial<ReviewHeadHoldRecord> | null;
     } catch {
-      // Deliberate skip: a torn or vanished record names no holder, so it holds nothing (a listing error throws above).
+      // A malformed record carries no process identity.
       continue;
     }
     if (!record || record.head_sha !== headSha || typeof record.pr_url !== "string" ||
         (opts.prUrl !== undefined && record.pr_url.toLowerCase() !== opts.prUrl.toLowerCase())) continue;
-    if (typeof record.run_id !== "string" || record.run_id.length === 0 || typeof record.pid !== "number" ||
-        !Number.isSafeInteger(record.pid) || record.pid < 1 || typeof record.host !== "string" ||
-        typeof record.startedAt !== "string" || !Number.isFinite(Date.parse(record.startedAt))) continue;
-    if (!sameHost(record.host, myHost)) continue;
-    const holder = { pid: record.pid, host: record.host, startedAt: record.startedAt };
-    if (isHolderStale(holder, { ...opts, isPidAlive: opts.isPidAlive ?? defaultIsPidAlive })) continue;
+    const holder = record.holder;
+    if (typeof record.run_id !== "string" || record.run_id.length === 0 || !holder || !Number.isSafeInteger(holder.pid) ||
+        holder.pid < 1 || typeof holder.startTicks !== "string" || !holder.containerGeneration) continue;
+    const generation = localGeneration ??= probe.generation();
+    if (generation.containerId !== holder.containerGeneration.containerId) continue;
+    if (generation.initStart === "unknown") throw new Error("review head hold could not identify this process generation");
+    if (generation.initStart !== holder.containerGeneration.initStart) continue;
+    const current = probe.process(holder.pid);
+    if (current.state === "unknown") throw new Error(`review head hold could not identify pid ${holder.pid}: ${current.reason}`);
+    if (current.state === "gone" || current.start !== holder.startTicks) continue;
     out.push(record as ReviewHeadHoldRecord);
   }
   return out;
@@ -14966,6 +14971,8 @@ export interface PostReviewPendingOpts {
   commentDeps?: PostReviewCommentDeps;
   lockOpts?: AcquireReviewStatusLockOpts;
   judgeReviewerCode?: DrainReviewOutboxOpts["judgeReviewerCode"];
+  /** This post announces a queued re-review before it has a worker. */
+  requeueOnly?: true;
   /** Injectable only so the durable owner record is deterministic in tests. */
   ownerIdentity?: { pid: number; startedAt: string };
   /** Only proof of death overrides a readable young claim's TTL (W1-T8088). */
@@ -15177,7 +15184,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       owner_started_at: ownerIdentity.startedAt,
       // W1-T15111: marked only when this process holds the head and its record now sits beside this ledger. A marked
       // claim is live exactly while a live record exists; an unmarked one keeps W1-T15005's owner-pid rule.
-      ...(headHoldAnchored ? { head_hold: true } : {}),
+      ...(headHoldAnchored ? { head_hold: true } : opts.requeueOnly ? { head_hold: false } : {}),
       ...(opts.prUrl !== undefined ? { pr_url: opts.prUrl } : {}),
       ...(opts.reviewInputDigest !== undefined ? { review_input_digest: opts.reviewInputDigest } : {}),
       ...(opts.reviewEngineRevision !== undefined ? { review_engine_revision: opts.reviewEngineRevision } : {}),

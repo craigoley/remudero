@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { hostname, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
@@ -105,20 +105,20 @@ interface Reviewer { child: ChildProcess; runId: string; release: () => Promise<
 /** A review in ANOTHER process: the real holdReviewOfHead, then the real postReviewPending (its GitHub post faked) on
  *  `ledgerPath`. It stays alive until killed; `release` ends its hold (the review ended) while the process lives on, as
  *  the daemon's process outlives the review it ran. */
-async function otherProcessReview(t: TestContext, ledgerPath: string, head = HEAD, publish = true): Promise<Reviewer> {
+async function otherProcessReview(t: TestContext, ledgerPath: string, head = HEAD, publish = true, takeHold = true): Promise<Reviewer> {
   const runId = `review-PR15111-${head.slice(0, 4)}-${Date.now()}`;
   const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
     import { holdReviewOfHead } from "#src/lib/sweep.js";
     import { postReviewPending } from "#src/lib/review.js";
-    const [ledgerPath, sha, taskId, runId, prUrl, publish] = process.argv.slice(1);
-    const release = holdReviewOfHead({ prUrl, headSha: sha }, { ledgerPath, runId });
+    const [ledgerPath, sha, taskId, runId, prUrl, publish, takeHold] = process.argv.slice(1);
+    const release = takeHold === "true" ? holdReviewOfHead({ prUrl, headSha: sha }, { ledgerPath, runId }) : () => {};
     const result = publish === "true" && await postReviewPending({ owner: "o", repo: "fixture", ledgerPath, sha, taskId, runId, prUrl,
       reviewInputDigest: "t15111-input",
       fetchLifecycle: () => ({ merged: false, closed: false }), fetchStatus: () => ({ statuses: [] }), post: () => {} });
     process.on("message", (m) => { if (m === "release") { release(); process.send("released"); } });
     process.send({ posted: result !== false && result.posted });
     setInterval(() => {}, 1 << 30);
-  `, ledgerPath, head, TASK, runId, PR_URL, String(publish)], { cwd: REPO_ROOT, stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  `, ledgerPath, head, TASK, runId, PR_URL, String(publish), String(takeHold)], { cwd: REPO_ROOT, stdio: ["ignore", "ignore", "inherit", "ipc"] });
   const exited = once(child, "exit");
   const kill = async () => { if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await exited; } };
   t.after(kill);
@@ -172,13 +172,13 @@ test("W1-T15111 criterion 1: a fix child that adopts a moved head defers on a re
   assert.equal(d.seen.claimKeys, 0);
 });
 
-test("W1-T15111 criterion 1: a review held in this process marks its claim, and one it does not hold leaves it unmarked", async (t) => {
+test("W1-T15111 criterion 1: a held review and a requeue write different claim markers", async (t) => {
   const d = dispatcher(t);
-  const post = (runId: string) => postReviewPending({ owner: "o", repo: "fixture", ledgerPath: d.ledgerPath, sha: HEAD, taskId: TASK,
-    runId, prUrl: PR_URL, reviewInputDigest: `t15111-${runId}`,
+  const post = (runId: string, requeueOnly?: true) => postReviewPending({ owner: "o", repo: "fixture", ledgerPath: d.ledgerPath, sha: HEAD, taskId: TASK,
+    runId, prUrl: PR_URL, reviewInputDigest: `t15111-${runId}`, requeueOnly,
     fetchLifecycle: () => ({ merged: false, closed: false }), fetchStatus: () => ({ statuses: [] }), post: () => {} });
-  // The sweep's reviewer-code requeue posts pending with no review running: no hold, no record, no mark.
-  await withLiveWritesAllowed(() => post("requeue-1"));
+  // The sweep's reviewer-code requeue is an announcement until a worker holds the head.
+  await withLiveWritesAllowed(() => post("requeue-1", true));
   const prHead = { prUrl: PR_URL, headSha: HEAD };
   const scope = { ledgerPath: d.ledgerPath, runId: "review-1" };
   const release = sweep.holdReviewOfHead(prHead, scope);
@@ -188,7 +188,7 @@ test("W1-T15111 criterion 1: a review held in this process marks its claim, and 
   await withLiveWritesAllowed(() => post("review-1"));
   const marks = readLedgerLines(d.ledgerPath).filter((row) => row.step === "review.pending_posted")
     .map((row) => [row.run_id, row.head_hold ?? null]);
-  assert.deepEqual(marks, [["requeue-1", null], ["review-1", true]]);
+  assert.deepEqual(marks, [["requeue-1", false], ["review-1", true]]);
   assert.equal(readdirSync(reviewHeadHoldDir(d.ledgerPath)).length, 1, "only the held review wrote a record");
   assert.equal(liveReviewHeadHolders(d.ledgerPath, HEAD).length > 0, true, "this process's record is live");
   releaseNested();
@@ -218,19 +218,36 @@ test("W1-T15111 criterion 2: liveness comes from the holder with no time bound",
   assert.equal(deferrals(killed.rows).length, 0, "THE CLAIM: a dead holder never defers a round");
   assert.equal(killed.seen.claimKeys, 1);
 
-  // (c) No age decides: a live holder whose record is two days old is live; the same record with its holder gone is not.
-  const dir = reviewHeadHoldDir(killed.ledgerPath);
-  const recordStart = Date.parse("2026-11-28T00:00:00.000Z");
-  const record = { pid: 424242, host: hostname(), startedAt: new Date(recordStart).toISOString(), pr_url: PR_URL, head_sha: HEAD, run_id: "old-review" };
+  // (c) A pending row written by a still-running process is insufficient evidence in the hosted child.
+  const pendingOnly = dispatcher(t);
+  const legacy = await otherProcessReview(t, pendingOnly.ledgerPath, HEAD, true, false);
+  assert.equal(legacy.child.exitCode, null);
+  assert.equal(sweep.reviewInFlightAtDispatch(pendingOnly.pr, pendingOnly.ledgerPath), legacy.runId);
+  await hostedChild(pendingOnly, decidedEvidence());
+  assert.deepEqual(deferrals(pendingOnly.rows), []);
+  assert.equal(pendingOnly.seen.claimKeys, 1);
+
+  // (d) A record carries the identity of the process that acquired it. The identity is opaque to this check.
+  const pid = 424242;
+  const containerGeneration = { containerId: "fixture-container", initStart: "proc:1" };
+  const holder = { pid, startTicks: "proc:7", containerGeneration };
+  const record = { holder, pr_url: PR_URL, head_sha: HEAD, run_id: "old-review" };
   const read = { readDir: () => ["old.json"], readFile: () => JSON.stringify(record) };
-  const clock = (alive: boolean) => ({ ...read, isPidAlive: () => alive,
-    getProcessStartTime: (pid: number) => pid === 1 ? recordStart - 86_400_000 : recordStart - 1_000 });
-  assert.equal(liveReviewHeadHolders(join(dir, "..", "..", "ledger.ndjson"), HEAD, clock(true)).length, 1,
-    "THE CLAIM: a two-day-old record of a live holder is live");
-  assert.equal(liveReviewHeadHolders(join(dir, "..", "..", "ledger.ndjson"), HEAD, clock(false)).length, 0);
-  assert.equal(liveReviewHeadHolders(join(dir, "..", "..", "ledger.ndjson"), HEAD, { ...read, isPidAlive: () => true,
-    getProcessStartTime: (pid: number) => pid === 1 ? recordStart - 86_400_000 : recordStart + 60_000 }).length, 0,
-  "a reused pid (its process started after the record) is not the holder");
+  const processIdentity = (start: string) => () => ({ state: "alive" as const, start });
+  const probe = { generation: () => containerGeneration, process: processIdentity(holder.startTicks) };
+  assert.equal(liveReviewHeadHolders(killed.ledgerPath, HEAD, { ...read, probe }).length, 1);
+  assert.equal(liveReviewHeadHolders(killed.ledgerPath, HEAD, { ...read, probe: {
+    ...probe, process: processIdentity("proc:8"),
+  } }).length, 0, "one start tick of difference proves this is a reused PID");
+  assert.equal(liveReviewHeadHolders(killed.ledgerPath, HEAD, { ...read, probe: {
+    ...probe, generation: () => ({ ...containerGeneration, initStart: "proc:9" }),
+  } }).length, 0, "a different process generation cannot hold this record");
+  assert.throws(() => liveReviewHeadHolders(killed.ledgerPath, HEAD, { ...read, probe: {
+    ...probe, process: () => ({ state: "unknown", reason: "fixture denied process read" }),
+  } }), /fixture denied process read/);
+  assert.throws(() => liveReviewHeadHolders(killed.ledgerPath, HEAD, { ...read, probe: {
+    ...probe, generation: () => ({ ...containerGeneration, initStart: "unknown" }),
+  } }), /could not identify this process generation/);
 });
 
 test("W1-T15111 criterion 2: an unreadable record directory refuses the round instead of reading as no review", async (t) => {
