@@ -1,6 +1,9 @@
 import { fixedClock } from "./clock.js";
 import { judgeFixProgress, type FixProgressInput, type FixProgressJudge, type FixProgressResult } from "./fix-progress-judge.js";
-import { PR_TERMINAL_STEP } from "./ledger-carry.js";
+import {
+  BLOCKER_CLEARED_STEP, blockerClearedRow as ledgerBlockerClearedRow, blockerEpisodeKey, blockerEpisodes as ledgerBlockerEpisodes,
+  type BlockerEpisode as LedgerBlockerEpisode, type BlockerEpisodes,
+} from "./ledger.js";
 import { quantile } from "./model-canary-metrics.js";
 
 export const PR_BLOCKERS = [
@@ -192,89 +195,16 @@ export const BLOCKER_DEADLINE_MIN_EPISODES = Math.ceil(1 / (1 - BLOCKER_DEADLINE
 /** Each blocker class's cleared dwell episodes (ms), read off the `sweep.disposed` rows already in hand. */
 export type BlockerDwell = ReadonlyMap<PrBlocker, readonly number[]>;
 
-/** W1-T15382 — the durable record of one cleared dwell episode, written by the sweep the moment a PR's blocker class
- *  changes or its end is recorded, and retained through rotation (ledger.ts DECISION_RELEVANT_LEDGER_STEPS). Rotation
- *  keeps one `sweep.disposed` row per PR and head and carry prunes a merged PR's rows, so the polls an episode was
- *  derived from do not survive: this row does. */
-export const BLOCKER_CLEARED_STEP = "sweep.blocker_cleared";
-
-/** One dwell episode: a PR held by one blocker class from `startMs` until `endMs` (absent while it is still open). */
-export interface BlockerEpisode {
-  pr: number;
-  blocker: PrBlocker;
-  startMs: number;
-  endMs?: number;
-  /** What ended it: another blocker's row, the PR's terminal row, or a {@link BLOCKER_CLEARED_STEP} summary. */
-  endedBy?: "blocker" | "terminal" | "summary";
+/** W1-T15382 — the episode reader lives in ledger.ts so rotation can summarize episodes without importing this module's
+ *  judges into the baked supervisor's closure; here it is narrowed to {@link PR_BLOCKERS}. */
+export { BLOCKER_CLEARED_STEP, blockerEpisodeKey };
+export type BlockerEpisode = LedgerBlockerEpisode<PrBlocker>;
+const isPrBlocker = (value: unknown): value is PrBlocker => PR_BLOCKERS.includes(value as PrBlocker);
+export function blockerEpisodes(lines: readonly Record<string, unknown>[]): BlockerEpisodes<PrBlocker> {
+  return ledgerBlockerEpisodes(lines, isPrBlocker);
 }
-
-/** The identity of an episode, shared by a summary row and the episode derived from polls, so neither counts twice. */
-export const blockerEpisodeKey = (episode: Pick<BlockerEpisode, "pr" | "blocker" | "startMs">): string =>
-  `${episode.pr}\u0000${episode.blocker}\u0000${episode.startMs}`;
-
-const parsedMs = (value: unknown): number => (typeof value === "string" ? Date.parse(value) : NaN);
-
-/** W1-T15382 — every PR's dwell episodes in `lines`. An episode runs from its blocker's first row (its `blocker_since`
- *  when recorded) until a row names another blocker or the PR ends; a head change can restart a PR's age clock without
- *  clearing its class. A row naming another blocker ends the episode at THAT blocker's `blocker_since` (when it began),
- *  never at the poll that happens to survive a rotation. {@link BLOCKER_CLEARED_STEP} rows are cleared episodes as
- *  written; a derived episode with the same key is the same episode. `open` holds each PR's episode still running. */
-export function blockerEpisodes(lines: readonly Record<string, unknown>[]): {
-  cleared: Map<string, BlockerEpisode>; open: Map<number, BlockerEpisode>; summarized: Set<string>;
-} {
-  const cleared = new Map<string, BlockerEpisode>();
-  const summarized = new Set<string>();
-  const open = new Map<number, BlockerEpisode>();
-  const clear = (pr: number, endMs: number, endedBy: "blocker" | "terminal") => {
-    const episode = open.get(pr);
-    open.delete(pr);
-    if (!episode || !(endMs >= episode.startMs)) return;
-    const key = blockerEpisodeKey(episode);
-    if (!summarized.has(key)) cleared.set(key, { ...episode, endMs, endedBy });
-  };
-  for (const row of lines) {
-    if (typeof row.pr_number !== "number") continue;
-    if (row.step === BLOCKER_CLEARED_STEP) {
-      const startMs = parsedMs(row.blocker_since);
-      const endMs = parsedMs(row.cleared_at);
-      if (!PR_BLOCKERS.includes(row.blocker as PrBlocker) || !(endMs >= startMs)) continue;
-      const episode: BlockerEpisode = { pr: row.pr_number, blocker: row.blocker as PrBlocker, startMs, endMs, endedBy: "summary" };
-      summarized.add(blockerEpisodeKey(episode));
-      cleared.set(blockerEpisodeKey(episode), episode);
-      continue;
-    }
-    const atMs = parsedMs(row.ts);
-    if (!Number.isFinite(atMs)) continue;
-    if (row.step === PR_TERMINAL_STEP) {
-      const endedAt = parsedMs(row.state === "merged" ? row.merged_at : row.closed_at);
-      clear(row.pr_number, Number.isFinite(endedAt) && endedAt <= atMs ? endedAt : atMs, "terminal");
-      continue;
-    }
-    if (row.step !== "sweep.disposed" || !PR_BLOCKERS.includes(row.blocker as PrBlocker)) continue;
-    const blocker = row.blocker as PrBlocker;
-    const current = open.get(row.pr_number);
-    if (current?.blocker === blocker) continue;
-    const since = parsedMs(row.blocker_since);
-    const startMs = Number.isFinite(since) ? Math.min(atMs, since) : atMs;
-    // The next blocker began when its own clock says; a later surviving poll is not when the earlier one cleared.
-    if (current) clear(row.pr_number, startMs >= current.startMs ? startMs : atMs, "blocker");
-    open.set(row.pr_number, { pr: row.pr_number, blocker, startMs });
-  }
-  for (const key of summarized) {
-    const episode = cleared.get(key)!;
-    if (open.get(episode.pr) !== undefined && blockerEpisodeKey(open.get(episode.pr)!) === key) open.delete(episode.pr);
-  }
-  return { cleared, open, summarized };
-}
-
-/** The {@link BLOCKER_CLEARED_STEP} row for a cleared episode (no `pr_url`: the row is evidence, not a priced step). */
-export function blockerClearedRow(episode: BlockerEpisode & { endMs: number }): { step: string } & Record<string, unknown> {
-  return {
-    step: BLOCKER_CLEARED_STEP, pr_number: episode.pr, blocker: episode.blocker,
-    blocker_since: fixedClock(episode.startMs).iso(), cleared_at: fixedClock(episode.endMs).iso(),
-    dwell_ms: episode.endMs - episode.startMs,
-  };
-}
+export const blockerClearedRow = (episode: BlockerEpisode & { endMs: number }): { step: string } & Record<string, unknown> =>
+  ledgerBlockerClearedRow(episode);
 
 /** W1-T15382 — each blocker class's cleared dwell durations (ms): {@link blockerEpisodes}' cleared episodes. */
 export function blockerDwellFromLedger(lines: readonly Record<string, unknown>[],
