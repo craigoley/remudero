@@ -880,7 +880,7 @@ export function probeCgroupIdentity(held: TestSlotHolder, host: ReservedTreeProb
 }
 
 function probeCgroupScope(held: TestSlotHolder, ownerStart: number, read: (path: string) => string,
-  readCgroup: (path: string) => string): ReservedTreeEvidence | undefined {
+  readCgroup: (path: string) => string, pinnedHost?: ReservedTreeProbeHost): ReservedTreeEvidence | undefined {
   if (held.cgroupScope?.dedicated !== true || !dedicatedScopePath(held.cgroupScope.path) ||
       loginSessionScopePath(held.cgroupScope.path)) return undefined;
   const unknown = (reason: string): ReservedTreeEvidence => ({ state: "unknown", coverage: "cgroup-scope", reason });
@@ -889,9 +889,28 @@ function probeCgroupScope(held: TestSlotHolder, ownerStart: number, read: (path:
     const start = raw.slice(raw.lastIndexOf(") ") + 2).trim().split(/\s+/)[19];
     if (!raw.includes(") ") || !/^[1-9][0-9]*$/.test(start ?? "")) return unknown("owner process start unreadable");
     if (Number(start) === ownerStart) return { state: "live", coverage: "cgroup-scope", reason: "recorded owner is alive" };
+    if (pinnedHost) return { state: "live", coverage: "cgroup-scope", reason: "recorded PID is still in use" };
   } catch (error) {
     if (!goneProcess(error)) {
       const reason = `owner death unproven: ${String(error)}`;
+      return unknown(reason);
+    }
+  }
+  if (pinnedHost) {
+    const scope = held.cgroupScope;
+    try {
+      return withCgroupDirectory(scope.path, pinnedHost, (pinnedPath, identity) => {
+        if (identity.dev !== scope.dev || identity.ino !== scope.ino) return unknown("cgroup directory dev/ino changed");
+        const entries = [...readCgroup(pinnedPath + "/cgroup.events").matchAll(/^populated ([01])$/gm)];
+        if (entries.length !== 1) return unknown("pinned scope population is unparsable");
+        if (entries[0]![1] === "1") {
+          return { state: "live", coverage: "cgroup-identity", reason: "pinned cgroup reports populated 1" };
+        }
+        return { state: "ended", complete: true, coverage: "cgroup-identity", reason: "pinned cgroup reports populated 0",
+          reservation: testSlotReservationIdentity(held) };
+      });
+    } catch (error) {
+      const reason = `pinned scope quiescence unproven: ${String(error)}`;
       return unknown(reason);
     }
   }
@@ -937,7 +956,13 @@ export function probeReservedTree(held: TestSlotHolder, host: ReservedTreeProbeH
   const ownerStart = Number(held.processStart!.slice("proc:".length));
   if (!Number.isSafeInteger(ownerStart) || ownerStart < 1) return unknown("invalid kernel process start");
   const read = host.read ?? ((path: string) => readFileSync(path, "utf8"));
-  const scopeEvidence = probeCgroupScope(held, ownerStart, read, host.readCgroup ?? read);
+  const recordedScope = held.cgroupScope;
+  const recordedCgroupNs = recordedScope?.dedicated === true && held.heartbeatIntervalMs === undefined &&
+    held.workIdentity === "reservation-marker-v1" ? recordedScope.cgroupNs : undefined;
+  const cgroupNs = recordedCgroupNs ? ("cgroupNamespace" in host ? host.cgroupNamespace : readCgroupNamespace()) : undefined;
+  // A waiter-relative missing path cannot end a scope from another namespace.
+  const pinnedHost = recordedCgroupNs && cgroupNs !== recordedCgroupNs ? host : undefined;
+  const scopeEvidence = probeCgroupScope(held, ownerStart, read, host.readCgroup ?? read, pinnedHost);
   if (scopeEvidence && scopeEvidence.state !== "unknown") return scopeEvidence;
   let pids: string[];
   try { pids = (host.list ?? (() => readdirSync("/proc")))().filter(name => /^[0-9]+$/.test(name)); }

@@ -59,13 +59,29 @@ function writeHolder(path: string, held: TestSlotHolder): void {
 
 type Entry = { start: number; environ?: string | Error };
 
-/** A /proc table for the REAL probeReservedTree; the dead owner is absent. */
-/** `denyScope` denies every read of the recorded cgroup scope, from a waiter in another cgroup namespace. */
-function procHost(table: Record<string, Entry>, denyScope = false, pidNs = "ns-1") {
-  const denied = () => { throw failure("EACCES"); };
+const DEDICATED_SCOPE = { path: "/user.slice/user-1000.slice/run-t15110.scope", dedicated: true, dev: 1, ino: 2, cgroupNs: "cgroup:[1]" };
+type ScopeFixture = "denied" | "missing" | "mismatched" | "empty" | "populated" | "malformed";
+
+/** A proc table for the real probe plus an optional scope read from another cgroup namespace. */
+function procHost(table: Record<string, Entry>, scope?: ScopeFixture, pidNs = "ns-1") {
+  const pinned = "/proc/self/fd/19";
   return {
     platform: "linux" as const, hostname, bootId: "boot-1", pidNs, list: () => Object.keys(table),
-    ...(denyScope ? { readCgroup: denied, withCgroupDirectory: denied, cgroupNamespace: "cgroup:[2]" } : {}),
+    ...(scope ? {
+      cgroupNamespace: "cgroup:[2]",
+      withCgroupDirectory: <T>(path: string, use: (directory: string, identity: { dev: number; ino: number }) => T) => {
+        assert.equal(path, DEDICATED_SCOPE.path);
+        if (scope === "denied" || scope === "missing") throw failure(scope === "denied" ? "EACCES" : "ENOENT");
+        return use(pinned, scope === "mismatched" ? { ...DEDICATED_SCOPE, ino: 3 } : DEDICATED_SCOPE);
+      },
+      readCgroup: (path: string): string => {
+        if (scope === "denied") throw failure("EACCES");
+        if (path !== pinned + "/cgroup.events") throw failure("ENOENT");
+        if (scope === "populated") return "populated 1\n";
+        if (scope === "malformed") return "populated 0\npopulated 1\n";
+        return "populated 0\n";
+      },
+    } : {}),
     read: (path: string): string => {
       if (path === "/proc/self/status") return "NSpid:\t4242\n";
       const [, , pid, file] = path.split("/");
@@ -88,7 +104,7 @@ function fakeTime(start: number) {
 }
 
 /** One waiter poll through the REAL reclaim path, the real tree probe reading `table`. */
-function attempt(dir: string, time: ReturnType<typeof fakeTime>, table: Record<string, Entry>, denyScope = false,
+function attempt(dir: string, time: ReturnType<typeof fakeTime>, table: Record<string, Entry>, scope?: ScopeFixture,
   pidNs = "ns-1") {
   const lines: string[] = [];
   let probes = 0;
@@ -96,7 +112,7 @@ function attempt(dir: string, time: ReturnType<typeof fakeTime>, table: Record<s
     platform: "linux", waitBoundMs: 0, clock: time.clock, sleep: time.sleep, queue: false,
     treeProbe: record => {
       probes += 1;
-      return probeReservedTree(record, procHost(table, denyScope, pidNs));
+      return probeReservedTree(record, procHost(table, scope, pidNs));
     }, log: line => lines.push(line) };
   const lease = acquireTestSlot("waiter", options);
   const rows = (step: string) => lines.map(line => JSON.parse(line) as Record<string, unknown>).filter(row => row.step === step);
@@ -144,6 +160,12 @@ test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed w
   assert.equal(attempt(dir, time, quietTable).lease.outcome, "wait_bound_exceeded");
   assert.equal(existsSync(scanPath), false, "at the silence threshold the beat is still fresh");
   time.advance(1);
+  const laterStart = Number(processStart.slice("proc:".length)) + 1;
+  for (const environ of [failure("EACCES"), marker(held)]) {
+    const unsafe = attempt(dir, time, { [subsequentPid]: { start: laterStart, environ } });
+    assert.equal(unsafe.lease.outcome, "wait_bound_exceeded");
+    assert.equal(existsSync(scanPath), false, "an unreadable process or reservation marker invalidates a scan");
+  }
   assert.equal(attempt(dir, time, quietTable).lease.outcome, "wait_bound_exceeded", "one scan never frees it");
   assert.equal(existsSync(scanPath), true, "the first quiescent scan is kept");
   time.advance(SPACING - 1);
@@ -248,17 +270,26 @@ test("W1-T15110 criterion 3: a withdrawn lease that records a dedicated scope is
   // The waiter shares the initial pid namespace and a day has passed since the last beat, so staleness is beyond doubt.
   const dayAgo = new Date(time.clock.now() - 86_400_000).toISOString();
   const held = withdrawn(time.clock.now(), { pidNs: INITIAL_PID_NAMESPACE, heartbeatAt: dayAgo, startedAt: dayAgo,
-    cgroupScope: { path: "/user.slice/user-1000.slice/run-t15110.scope", dedicated: true, dev: 1, ino: 2, cgroupNs: "cgroup:[1]" },
+    cgroupScope: DEDICATED_SCOPE,
   });
   writeHolder(path, held);
   // pid 1 started before the owner, so the scans stay quiet and complete.
   const table = { ...QUIET, 1: { start: 1 } };
-  for (let i = 0; i < 4; i += 1) {
-    const run = attempt(dir, time, table, true, INITIAL_PID_NAMESPACE);
-    assert.equal(run.lease.outcome, "wait_bound_exceeded", `poll ${i}: ${run.lease.note}`);
-    assert.equal(run.reclaimed.length, 0, `poll ${i}`);
-    time.advance(SPACING);
+  for (const scope of ["denied", "missing", "mismatched", "populated", "malformed"] as const) {
+    for (let i = 0; i < 2; i += 1) {
+      const run = attempt(dir, time, table, scope, INITIAL_PID_NAMESPACE);
+      assert.equal(run.lease.outcome, "wait_bound_exceeded", `${scope} poll ${i}: ${run.lease.note}`);
+      assert.equal(run.reclaimed.length, 0, scope);
+      time.advance(SPACING);
+    }
   }
   assert.equal(existsSync(`${path}.quiescent-scan.json`), false, "no first scan is kept where a dedicated scope is recorded");
   assert.equal(JSON.parse(readFileSync(path, "utf8")).ownerNonce, "nonce-w");
+  const unrelated = { ...table, 600: { start: 600, environ: failure("EACCES") } };
+  const reusedPid = { ...unrelated, [held.pid]: { start: 900 } };
+  assert.equal(attempt(dir, time, reusedPid, "empty", INITIAL_PID_NAMESPACE).lease.outcome, "wait_bound_exceeded");
+  const recovered = attempt(dir, time, unrelated, "empty", INITIAL_PID_NAMESPACE);
+  assert.equal(recovered.lease.outcome, "acquired", recovered.lease.note);
+  recovered.lease.release?.();
+  assert.deepEqual(recovered.reclaimed.map(row => row.coverage), ["cgroup-identity"]);
 });
