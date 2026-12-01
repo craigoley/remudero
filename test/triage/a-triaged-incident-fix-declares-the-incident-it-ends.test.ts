@@ -17,7 +17,8 @@ import { test } from "node:test";
 // file at load, which reads as "never ran" rather than as a red.
 import * as triage from "#src/lib/triage.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
-import { triageCommand } from "#src/run-task.js";
+// Through the run-task test surface, so this suite adds no DIRECT src/run-task.ts importer to the reach ratchet.
+import { triageCommand } from "#test/helpers/run-task-test.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { WorkerResult } from "#src/lib/worker.js";
@@ -77,6 +78,9 @@ test("W1-T15471 criterion 1: a record triaged from an incident entry gains ends_
     assert.match(readFileSync(join(root, "plan", "tasks.d", "W1-T1-fix.yaml"), "utf8"), new RegExp(`ends_incidents: \\["${FINGERPRINT}"\\]`));
     assert.equal(readFileSync(join(root, "plan", "tasks.d", "W1-T2-other.yaml"), "utf8"), other);
     assert.equal(readFileSync(join(root, "plan", "feedback", `${FEEDBACK_ID}.yaml`), "utf8"), `origin: feedback#${FEEDBACK_ID}\n`, "a feedback file is not a task shard");
+    // A missing shard is skipped; any other open failure is not swallowed.
+    mkdirSync(join(root, "plan", "tasks.d", "W1-T8-dir.yaml"));
+    assert.throws(() => triage.stampTriagedIncidentFixes(root, ["plan/tasks.d/W1-T8-dir.yaml"], { id: FEEDBACK_ID, origin: `incident#${FINGERPRINT}` }), { code: "EISDIR" });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

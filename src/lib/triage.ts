@@ -1,7 +1,7 @@
 import type { Escalation, EscalationOption } from "./escalate.js";
 import { isMap, isScalar, isSeq, parse as parseYaml, parseDocument } from "yaml";
 import { grillChoiceError, parseGrillOptions, parseGrillRecommendation } from "./grill-choices.js";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, ftruncateSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { shapeCommitMessage } from "./commit-message.js";
 import { loadPlan } from "./plan.js";
@@ -573,11 +573,26 @@ export function stampTriagedIncidentFixes(worktreeRoot: string, changedFiles: re
   const fingerprint = feedbackIncidentFingerprint(entry.origin);
   const stamped: string[] = [];
   for (const rel of fingerprint === undefined ? [] : changedFiles) {
-    const path = join(worktreeRoot, rel);
-    if (!/^plan\/tasks\.d\/[^/]+\.yaml$/.test(rel) || !existsSync(path)) continue;
-    const out = stampIncidentFix(readFileSync(path, "utf8"), entry.id, fingerprint!);
-    if (out.stamped.length > 0) writeFileSync(path, out.text);
-    stamped.push(...out.stamped);
+    if (!/^plan\/tasks\.d\/[^/]+\.yaml$/.test(rel)) continue;
+    // One descriptor for the read and the write, so the bytes decided on are the bytes replaced; a changed shard the
+    // proposal deleted is no record to stamp.
+    let fd: number;
+    try {
+      fd = openSync(join(worktreeRoot, rel), "r+");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    try {
+      const out = stampIncidentFix(readFileSync(fd, "utf8"), entry.id, fingerprint!);
+      if (out.stamped.length > 0) {
+        ftruncateSync(fd, 0);
+        writeSync(fd, out.text, 0, "utf8");
+      }
+      stamped.push(...out.stamped);
+    } finally {
+      closeSync(fd);
+    }
   }
   return stamped;
 }
