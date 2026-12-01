@@ -12,7 +12,7 @@ import { runDaemon } from "#src/lib/daemon.js";
 import { requestStop, stopDetail } from "#src/lib/fleet-control.js";
 import { loadPlan } from "#src/lib/plan.js";
 import {
-  ghMirrorApi, mirroredReviewsOf, mirrorReviewReasons, renderHeadRecord, REVIEW_REASONS_BRANCH, REVIEW_REASONS_MIRROR_FAILED_STEP,
+  ghMirrorApi, liveReviewReasonsMirrorPorts, mirroredReviewsOf, mirrorReviewReasons, renderHeadRecord, REVIEW_REASONS_BRANCH, REVIEW_REASONS_MIRROR_FAILED_STEP,
   REVIEW_REASONS_MIRRORED_STEP, reviewReasonsPath, type MirrorApi, type ReviewReasonsMirrorPorts,
 } from "#src/lib/review-reasons-mirror.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -219,6 +219,30 @@ test("W1-T15465 criterion 3: invariant:mirror-changes-nothing — no status, com
     const { ports: p, logged } = ports([posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a1" })], gh.api, { off: "no private plan destination is named" });
     assert.deepEqual(await mirrorReviewReasons(p), { state: "off", reason: "no private plan destination is named" });
     assert.deepEqual([gh.calls.length, logged.length], [0, 0]);
+  });
+
+  await t.test("the live ports send only to the state dir's named destination and write through the daemon's own log", async () => {
+    const dir = mkdtempSync(join(tmpdir(), RMD_TMP_PREFIX));
+    try {
+      const calls: string[][] = [];
+      const daemonLog: Array<[string, Row]> = [];
+      const live = liveReviewReasonsMirrorPorts(dir, {
+        gh: async (args) => { calls.push(args); return { private: true }; },
+        clock: fixedClock(Date.parse("2026-12-01T10:00:00Z")), log: (step, extra) => daemonLog.push([step, extra]),
+      });
+      assert.deepEqual(live.destination(), { off: "no private plan destination is named" });
+      writeFileSync(join(dir, "plan-destination.json"), "{not json");
+      assert.deepEqual(live.destination(), { off: `${join(dir, "plan-destination.json")}: not valid JSON` });
+      writeFileSync(join(dir, "plan-destination.json"), JSON.stringify({ repository: "acme/remudero-ops", kinds: ["task"] }));
+      assert.deepEqual(live.destination(), { owner: "acme", repo: "remudero-ops" });
+      assert.deepEqual(await live.api(["api", "repos/acme/remudero-ops"]), { private: true });
+      assert.deepEqual(calls, [["api", "repos/acme/remudero-ops"]]);
+      live.log({ step: REVIEW_REASONS_MIRRORED_STEP, pr_number: 41, at: "2026-12-01T10:00:00.000Z" });
+      assert.deepEqual(daemonLog, [[REVIEW_REASONS_MIRRORED_STEP, { pr_number: 41, at: "2026-12-01T10:00:00.000Z" }]]);
+      assert.equal(live.clock.now(), Date.parse("2026-12-01T10:00:00Z"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   await t.test("the daemon runs the mirror beside its tick, and a mirror that throws, or none, leaves the loop as it was", async () => {
