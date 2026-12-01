@@ -3709,11 +3709,16 @@ function recycleWaitPassAdmission(
 function heapHeldLightPass<S extends LightPassScope | undefined>(
   deps: DaemonDeps, log: (step: string, extra?: Record<string, unknown>) => void, scope: S,
 ): S | LightPassScope {
-  const signalHold = signalAdmissionHolds.get(deps);
-  if (signalHold) return { ...(scope ?? { reviewOnly: false }), admit: signalHold };
   const hold = heapHoldWhileLatched(deps, "light-pass", log);
-  if (!hold) return scope;
-  const admit: RestartAdmission = Object.assign(() => false, { heldBy: hold.reason });
+  const prior = hold ? Object.assign(() => false, { heldBy: hold.reason }) : scope?.admit;
+  if (!deps.registerSignalDrain) return hold ? { ...(scope ?? { reviewOnly: false }), admit: prior } : scope;
+  // A pass can be awaiting GitHub when SIGTERM arrives. Its captured callback must read the live hold.
+  const current = () => signalAdmissionHolds.get(deps) ?? prior;
+  const admit: RestartAdmission = Object.assign(
+    (...args: Parameters<RestartAdmission>) => current()?.(...args) !== false,
+    { recycleWait: scope?.admit?.recycleWait },
+  );
+  Object.defineProperty(admit, "heldBy", { get: () => current()?.heldBy });
   return { ...(scope ?? { reviewOnly: false }), admit };
 }
 
@@ -6030,10 +6035,19 @@ export async function runDaemon(
     for (const child of children.values()) child.detach?.();
     if (failures.length) throw new AggregateError(failures, "owned daemon cleanup failed");
   };
+  let signalStop: { signal: NodeJS.Signals; drained: Promise<void> } | undefined;
+  const waitForSignalDrain = (drained: Promise<void>): Promise<void> =>
+    drained.catch(() => { /* daemonCommand records the drain failure before re-raising the signal. */ });
   const summary = async (stopReason: DaemonStopReason, stopDetail?: string, reporting: SettlementReporting = createSettlementReporting()): Promise<DaemonSummary> => {
     const report = reporting.report;
+    const stoppingForSignal = signalStop;
+    if (stoppingForSignal) {
+      await waitForSignalDrain(stoppingForSignal.drained);
+      stopReason = "stopped";
+      stopDetail = `${stoppingForSignal.signal} received; drained`;
+    }
     await closeOwnedServices(report);
-    if (stopReason === "stopped") {
+    if (stopReason === "stopped" && !stoppingForSignal) {
       if (backgroundSweep) await backgroundSweep;
       // The pump is stopped above, so no new handoff starts; the active one finishes within the review bound.
       // A full pass leaves its inbox draft batch running past the pass, so a stop waits for it too, within the same bound.
@@ -6804,7 +6818,7 @@ export async function runDaemon(
     lanes: ReadonlyArray<{ run_id: string; age_s: number; remaining_s?: number; basis?: string }> };
   type DrainDeadline = { deadlineMs: number; source: "derived" | "no_history" | "limit"; derivedWaitMs: number;
     predictions: DrainPrediction[]; ledgerUnreadable?: string; uncapped?: true };
-  const deriveLatchDrainDeadline = (latchAtMs: number): DrainDeadline => {
+  const deriveLatchDrainDeadline = (latchAtMs: number, maxDrainWaitMs?: number): DrainDeadline => {
     let lines: readonly string[] = [];
     let ledgerUnreadable: string | undefined;
     try {
@@ -6828,9 +6842,11 @@ export async function runDaemon(
       return { kind, wait_ms: derived.waitS * 1000, source: derived.source, samples: derived.samples, lanes: derived.lanes };
     });
     const derivedWaitMs = Math.max(0, ...predictions.map((prediction) => prediction.wait_ms));
-    const source = derivedWaitMs > freshnessMaxDrainWaitMs ? "limit"
+    const source = maxDrainWaitMs !== undefined && derivedWaitMs > maxDrainWaitMs ? "limit"
       : predictions.some((prediction) => prediction.source === "no_history") ? "no_history" : "derived";
-    return { deadlineMs: latchAtMs + Math.min(derivedWaitMs, freshnessMaxDrainWaitMs), source, derivedWaitMs, predictions,
+    const waitMs = maxDrainWaitMs === undefined ? derivedWaitMs : Math.min(derivedWaitMs, maxDrainWaitMs);
+    return { deadlineMs: latchAtMs + waitMs, source, derivedWaitMs, predictions,
+      ...(maxDrainWaitMs === undefined ? { uncapped: true as const } : {}),
       ...(ledgerUnreadable === undefined ? {} : { ledgerUnreadable }) };
   };
   const drainDeadlineFields = (deadline: DrainDeadline, withPredictions: boolean): Record<string, unknown> => ({
@@ -6848,7 +6864,6 @@ export async function runDaemon(
     latchAtMs: number; holdEnded?: true; exitDrainBegun?: true };
   let restartWindow: RestartWindow | undefined;
   // W1-T15427 (#21395 review): a signal drain admits nothing new, whatever fits its window or has no measured length.
-  let signalDrainBegun = false;
   const signalAdmission: RestartAdmission = Object.assign((kind: Parameters<RestartAdmission>[0], surface?: Parameters<RestartAdmission>[1]) => {
     if (surface !== undefined) log("daemon.admission_held", { surface, kind, reason: "signal drain" });
     return false;
@@ -6908,7 +6923,7 @@ export async function runDaemon(
     (...args: Parameters<RestartAdmission>) => restartAdmission(...args),
     { heldBy: "restart likely, and the work would outlast the predicted restart and its drain" });
   const latchedAdmission = (): RestartAdmission | undefined =>
-    signalDrainBegun ? signalAdmission : restartWindow ? restartAdmission : restartLikely() ? likelyAdmission : undefined;
+    signalAdmissionHolds.get(deps) ?? (restartWindow ? restartAdmission : restartLikely() ? likelyAdmission : undefined);
   let sweepEndedEarly = false;
   const sweepStopsForRestart = (): boolean => {
     const stop = restartWindow !== undefined || preparedFreshnessExit !== undefined;
@@ -6919,7 +6934,7 @@ export async function runDaemon(
     if (latchDrain?.latchAtMs === latchAtMs) return;
     closeDirectMergeAdmissions("freshness_latch");
     const lengths = measuredReviewLength();
-    const deadline = deriveLatchDrainDeadline(latchAtMs);
+    const deadline = deriveLatchDrainDeadline(latchAtMs, freshnessMaxDrainWaitMs);
     // Work admitted after the decision is drained on the exit's own bound, so its window keeps today's limit at least.
     const windowDeadlineMs = Math.max(deadline.deadlineMs, latchAtMs + Math.min(sweepWallClockBoundMs, freshnessMaxDrainWaitMs));
     restartWindow = { deadlineMs: windowDeadlineMs, held: 0, latchAtMs,
@@ -7182,20 +7197,12 @@ export async function runDaemon(
   // the signal (deriveLatchDrainDeadline), never capped by maxDrainWaitMs, so measured work alone sets the wait. Its
   // started row is written before the first await, so a kill mid-drain still leaves the inventory. Admission closes
   // to every new review and fix at the signal (signalAdmission); the loop's next tick waits for the drain and stops.
-  let signalStop: { signal: NodeJS.Signals; drained: Promise<void> } | undefined;
   const drainForSignal: SignalDrain = (signal) => {
     if (signalStop) return signalStop.drained;
-    signalDrainBegun = true;
     signalAdmissionHolds.set(deps, signalAdmission);
     closeDirectMergeAdmissions("signal_exit");
     const startedAtMs = daemonClock.now();
-    const derived = deriveLatchDrainDeadline(startedAtMs);
-    const deadline: DrainDeadline = { ...derived, deadlineMs: startedAtMs + derived.derivedWaitMs, uncapped: true,
-      source: derived.predictions.some((prediction) => prediction.source === "no_history") ? "no_history" : "derived" };
-    const lengths = measuredReviewLength();
-    restartWindow = { latchAtMs: startedAtMs, ...restartWindow, exitDrainBegun: true, deadlineMs: deadline.deadlineMs,
-      held: restartWindow?.held ?? 0, lengths: { review: lengths.codeMs ?? lengths.ms, "plan-review": lengths.planMs ?? lengths.ms,
-        "fix-dispatch": lengths.fixMs } };
+    const deadline = deriveLatchDrainDeadline(startedAtMs);
     const drained = drainBeforeRestart("daemon.signal_drain", undefined, undefined, deadline.deadlineMs, deadline);
     signalStop = { signal, drained };
     return drained;
@@ -7613,6 +7620,7 @@ export async function runDaemon(
         return { kind: "continue" };
       }
       if (disposition.kind === "fixable_blocker" && deps.dispatchFix) {
+        if (signalStop) return { kind: "continue" };
         // Drain and reconciler parity: the same evidence the reconciler routes to the fix rung gets a
         // bounded fix attempt here too, before halting. Strike-capped by the same primitive every strike in
         // this module uses, never a separate unbounded loop — exhausting the bound falls through to a
@@ -8628,17 +8636,13 @@ export async function runDaemon(
     spendGatesOpen = false;
     reservedForTargetJob = undefined;
 
+    if (signalStop) return summary("stopped");
     if (opts.max !== undefined && attempted.length >= opts.max) {
       return summary("max_reached", `${opts.max} task(s)`);
     }
 
     // Fleet control: checked first, every tick, so a hard STOP wins any race against PAUSE and against
     // picking up the next task. Neither check can interrupt a task already running (W1-T11).
-    // W1-T15427: a signal drain in progress admits nothing more; the caller exits once it settles.
-    if (signalStop) {
-      await signalStop.drained.catch(() => { /* the loop only waits: onSignal (daemonCommand) records a rejected drain as daemon.signal_drain.failed */ });
-      return summary("stopped", `${signalStop.signal} received; drained`);
-    }
     const stopped = deps.checkStop?.();
     if (stopped) {
       log("daemon.stop", { detail: stopped });
@@ -10197,6 +10201,10 @@ export async function runDaemon(
       await sleepUntilSweepWake(pollIntervalMs);
       continue;
     }
+    if (signalStop) {
+      await stopInterphaseReviewClock();
+      return summary("stopped");
+    }
     const restopped = deps.checkStop?.();
     if (restopped) {
       await stopInterphaseReviewClock();
@@ -10792,6 +10800,7 @@ export async function runDaemon(
     sweepRetrigger.lanesInFlight = () => lanes.inFlight;
     const stopTicker = startInFlightTicker(deps, pollIntervalMs, log, "dispatch", diskHeadroomLatch, sweepRetrigger, headroomSampler).stop;
     const admitAtStart = (task: Task, lane: number, isRefill: boolean): boolean => {
+      if (signalStop) return false;
       const refill = isRefill ? refillAdmissions.get(task) : undefined;
       let refillGovernor: QueueGovernorResult | undefined;
       if (isRefill) {
@@ -11269,6 +11278,10 @@ export async function runDaemon(
       return summary("blocked", blockedDetail, reporting);
     }
 
+    if (signalStop) {
+      await stopInterphaseReviewClock();
+      return summary("stopped", undefined, reporting);
+    }
     if (restartDecided && !deps.checkStop?.() && !deps.checkPause?.()) {
       await stopInterphaseReviewClock();
       markSettle("interphase_stop");

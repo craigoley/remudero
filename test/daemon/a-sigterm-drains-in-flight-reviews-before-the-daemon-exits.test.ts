@@ -109,6 +109,9 @@ test("W1-T15427 criterion 1: a SIGTERM drains the in-flight review on a bound de
   const lane = new Promise<void>(resolve => { finishLane = resolve; });
   const during: Array<{ review: boolean; fix: boolean; scope: string | undefined }> = [];
   let fullGate: ReviewAdmissionGate | undefined;
+  let captureLightAdmission!: (admit: LightPassScope["admit"]) => void;
+  const lightAdmission = new Promise<LightPassScope["admit"]>(resolve => { captureLightAdmission = resolve; });
+  let lightAtSignal: Array<boolean | undefined> | undefined;
   let fullAtSignal: { review: boolean; hold: string | undefined } | undefined;
   try {
     const result = await runDaemon(loadPlan(planPath), {
@@ -120,9 +123,11 @@ test("W1-T15427 criterion 1: a SIGTERM drains the in-flight review on a bound de
       registerSignalDrain: (registered) => { drain = registered; return () => {}; },
       log: (step, fields = {}) => { rows.push({ ts: iso(Date.now()), step, ...fields }); },
       runOne: async (id) => {
+        const admit = await lightAdmission;
         assert.ok(drain);
         rows.push({ ts: iso(Date.now()), step: "daemon.signal_exit", signal: "SIGTERM", drain: "begun" });
         drained = drain("SIGTERM");
+        lightAtSignal = [admit?.("review", "light"), admit?.("fix-dispatch", "light")];
         void drained.then(() => { settledDrain = true; finishLane(); });
         setTimeout(() => { finishReview(); finishFix(); }, 150);
         await lane;
@@ -132,13 +137,15 @@ test("W1-T15427 criterion 1: a SIGTERM drains the in-flight review on a bound de
       sleepUntilSweepWake: async () => { await new Promise(resolve => setTimeout(resolve, 1)); return "timeout"; },
       sweep: async (gate?: ReviewAdmissionGate) => { fullGate ??= gate; },
       sweepLight: async (scope?: LightPassScope) => {
+        if (drained === undefined) captureLightAdmission(scope?.admit);
         if (drained === undefined || settledDrain) return;
         // A full pass still running asks its gate per review and per fix: closed from the signal on.
         if (fullGate) fullAtSignal ??= { review: fullGate(), hold: fullGate.workerAdmissionHold?.() };
         during.push({ review: scope?.admit?.("review", "light") !== false, fix: lightPassFixAdmitted(scope), scope: scope?.scope });
       },
-    } as DaemonDeps, { pollIntervalMs: 1, freshnessMaxDrainWaitMs: 1, laneCount: 1 });
+    } as DaemonDeps, { pollIntervalMs: 1, freshnessMaxDrainWaitMs: 1, laneCount: 1, max: 1 });
     assert.ok(settledDrain, "the drain settled before the loop returned");
+    assert.deepEqual(lightAtSignal, [false, false], "SIGTERM closes the callback captured by an existing light pass");
     assert.ok(during.length > 0, "a light pass ran beside the drain, so the gate was asked");
     assert.deepEqual(during.filter(pass => pass.review || pass.fix), [], "no light pass beside a signal drain admits a review or a fix");
     assert.deepEqual(during.filter(pass => pass.scope === "drain"), [], "a signal drain runs no review clock of its own");
