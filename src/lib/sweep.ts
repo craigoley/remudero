@@ -1860,6 +1860,10 @@ export type ReviewDispatchMode =
 
 /** Options derived when admitting this review, rather than facts read by the PR-view producer. */
 export interface ReviewDispatchPr extends OpenPrView {
+  /** W1-T15447 C4: the dispatch's `review.sweep.sticky_reviewer` row. The review effect appends it at the point a reviewer
+   *  actually starts (a hosted child spawned, or the in-process runner about to run), so a review refused before it
+   *  starts (a retired daemon, a recovered verdict, a restore) leaves no sticky row. Evidence only: nothing decides on it. */
+  stickyReviewerRow?: LedgerLine;
   excludeProviders?: readonly WorkerProviderId[];
 }
 
@@ -2969,6 +2973,31 @@ const primaryShadowEpisodeMemo = createLedgerRotationMemo(rows => rows.filter(is
   holder: "sweep-primary-shadow-episodes", durableDigest: { reducerVersion: "primary-shadow-episodes-v2" },
   pattern: PRIMARY_SHADOW_EPISODE_LINE, requireObjects: true,
 });
+
+/** W1-T15447 C5 — the sticky reviewer's history: every `review.posted` and `review.reviewer` row in the rotated union, cut to
+ *  the fields the sticky reader reads. Rotation keeps only a task's newest review input (`dropSupersededReviews`), so a
+ *  verdict on the same head under an earlier input lives only in an archive; a live-only read would miss its judge. */
+const STICKY_HISTORY_LINE = /"step":"review\.(posted|reviewer)"/;
+const isStickyHistoryRow = (row: Record<string, unknown>): boolean => row.step === "review.posted" || row.step === "review.reviewer";
+const stickyHistoryFields = (row: Record<string, unknown>): Record<string, unknown> => {
+  const provenance = row.evaluator_provenance as { provider?: unknown } | undefined;
+  return {
+    ts: row.ts, step: row.step, run_id: row.run_id, pr_url: row.pr_url, head_sha: row.head_sha, state: row.state, provider: row.provider,
+    review_reused: row.review_reused, review_discriminated: row.review_discriminated,
+    ...(provenance === undefined || provenance === null ? {} : { evaluator_provenance: { provider: provenance.provider } }),
+  };
+};
+const stickyReviewerHistoryMemo = createLedgerRotationMemo(rows => rows.filter(isStickyHistoryRow).map(stickyHistoryFields), {
+  holder: "sweep-sticky-reviewer-history", durableDigest: { reducerVersion: "sticky-reviewer-history-v1" },
+  pattern: STICKY_HISTORY_LINE, requireObjects: true,
+});
+/** The rotated union's sticky history, or undefined when any part of it is unread: an unread history adds no exclusion. */
+async function readStickyReviewerHistory(ledgerPath: string): Promise<Array<Record<string, unknown>> | undefined> {
+  const read = await readLedgerUnionRecordsMemoized(dirname(ledgerPath), stickyReviewerHistoryMemo, {
+    refuseIncomplete: true, where: isStickyHistoryRow, pattern: STICKY_HISTORY_LINE, liveFirst: true,
+  });
+  return read.ok && read.unclassified.length === 0 ? read.rows.map(stickyHistoryFields) : undefined;
+}
 
 export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   SweepDeps,
@@ -4159,6 +4188,11 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // `sweep.disposed` line — this is a MORE SPECIFIC sibling record, not a
     // replacement for it.
     postReview: async (pr, mode = { kind: "full-review" }, reviewAttemptId, onPhase) => {
+      // W1-T15447 C4: the sticky row lands only where a reviewer starts, once, naming the attempt it started.
+      const writeStickyReviewerRow = (started: ReviewDispatchPr, attemptId: string | undefined): void => {
+        if (started.stickyReviewerRow === undefined || mode.kind === "restore") return;
+        appendLedger(ledgerPath, { ...started.stickyReviewerRow, ...(attemptId === undefined ? {} : { review_attempt_id: attemptId }) });
+      };
       let postedAtMs: number | undefined;
       const phase = (value: string): void => {
         if (value === "posted" && postedAtMs === undefined) postedAtMs = systemClock.now();
@@ -4185,6 +4219,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const hosted = mode.kind === "full-review"
           ? await installedWorkHost?.spawnReview({ pr, reviewKey, reviewAttemptId }) : undefined;
         if (hosted !== undefined) {
+          writeStickyReviewerRow(pr, reviewAttemptId);
           // W1-T15116: the launched child's pid (run-child.ts spawnReview), so memory.high admission reads its own live RSS.
           void adoptChildWork({
             runId: hosted.runId, taskId: pr.taskId ?? `PR-${pr.prNumber}`, pid: hosted.pid,
@@ -4205,6 +4240,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           log("sweep.post_review.restore_unwired", { pr_number: pr.prNumber, head_sha: pr.headSha });
           return;
         }
+        if (mode.kind === "full-review" || !deps.reviewReuseRunner) writeStickyReviewerRow(pr, reviewAttemptId);
         const exit = await reviewPhaseObserver.run(phase, async () =>
           mode.kind === "full-review" || !deps.reviewReuseRunner
             ? await reviewRunner(pr.prNumber, pr.isPlanFiling, reviewAttemptId, phase, pr.excludeProviders)
@@ -19405,7 +19441,7 @@ function withheldAttemptText(attempt: WithheldAttempt, ordinal: number): string 
  *  writes one first. The evaluator is read from the `review.semantic_incomplete` row, else from the same run's
  *  `review.reviewer` row (rows written before the evaluator rode on the first). Start failures are W1-T13380's. */
 export function withheldEvaluatorsForInput(
-  pr: Pick<OpenPrView, "prUrl" | "headSha" | "reviewInputDigest"> & { prNumber?: number },
+  pr: Pick<OpenPrView, "prUrl" | "headSha" | "reviewInputDigest">,
   lines: ReadonlyArray<Record<string, unknown>>,
 ): WithheldEvaluators {
   let rows: Array<Record<string, unknown>> = [];
@@ -19441,28 +19477,7 @@ export function withheldEvaluatorsForInput(
         isWorkerProviderId((entry as { provider?: unknown }).provider)).map((entry) => entry.provider))]
     : [];
   return { attempts, eligible: eligible.length > 0 ? eligible : undefined,
-    exclusionUnhonoured: latestReviewer?.exclusion_unhonoured !== undefined && latestReviewer.exclusion_unhonoured !== null &&
-      !stickyDispatchedLatest(pr, rows, lines) };
-}
-
-/** W1-T15447 — whether the sweep's sticky-reviewer exclusion, not this ladder's, dispatched the latest withheld attempt:
- *  a `review.sweep.sticky_reviewer` row with an exclusion names that attempt's own `review_attempt_id`, for this pull
- *  request and head. An attempt with no attempt id (a manual `rmd review --exclude-provider`) is never one, so its
- *  genuine unhonoured exclusion stands. A sticky exclusion that found its provider ineligible says nothing about which
- *  evaluators are left. */
-function stickyDispatchedLatest(
-  pr: Pick<OpenPrView, "headSha"> & { prNumber?: number }, attempts: ReadonlyArray<Record<string, unknown>>,
-  lines: ReadonlyArray<Record<string, unknown>>,
-): boolean {
-  const latest = attempts.at(-1);
-  if (latest === undefined || pr.prNumber === undefined) return false;
-  const reviewer = lines.findLast((row) => row.step === "review.reviewer" && row.run_id === latest.run_id);
-  const attemptId = typeof latest.review_attempt_id === "string" ? latest.review_attempt_id
-    : typeof reviewer?.review_attempt_id === "string" ? reviewer.review_attempt_id : undefined;
-  if (attemptId === undefined) return false;
-  const sticky = lines.findLast((row) => row.step === STICKY_REVIEWER_STEP && row.review_attempt_id === attemptId &&
-    row.pr_number === pr.prNumber && row.head_sha === pr.headSha);
-  return Array.isArray(sticky?.exclude_providers) && sticky.exclude_providers.length > 0;
+    exclusionUnhonoured: latestReviewer?.exclusion_unhonoured !== undefined && latestReviewer.exclusion_unhonoured !== null };
 }
 
 /** W1-T13945 — where a repeated withheld verdict at this input stands. One attempt is rung 1 (undefined here: re-admitted
@@ -19470,7 +19485,7 @@ function stickyDispatchedLatest(
  *  left: every provider the latest routing found eligible has withheld, or the latest attempt's exclusion found no
  *  alternative (rung 4, a hold). An unknown eligible set never holds on its own. No fixed attempt count decides. */
 export function reviewWithheldLadder(
-  pr: Pick<OpenPrView, "prUrl" | "headSha" | "reviewInputDigest"> & { prNumber?: number },
+  pr: Pick<OpenPrView, "prUrl" | "headSha" | "reviewInputDigest">,
   lines: ReadonlyArray<Record<string, unknown>>,
 ): ReviewWithheldLadder | undefined {
   const withheld = withheldEvaluatorsForInput(pr, lines);
@@ -27495,9 +27510,8 @@ async function runSweepPinned(
     // recomputing it from `pr` would work, but carrying it removes any chance of drift.
     reviewKey: string;
     mode: ReviewDispatchMode;
-    /** W1-T15447: the dispatch's one `review.sweep.sticky_reviewer` row, appended once the action-time claim is won. */
-    stickyLine?: LedgerLine;
   }> = [];
+  let stickyHistoryRead: Promise<Array<Record<string, unknown>> | undefined> | undefined;
   const hostGapReviews = new Map<string, readonly string[]>();
   /** W1-T9047 — decides a `discriminate-only` mode by main's reach and ledgers one
    *  `sweep.review_reuse_reach` row per decision, a failed read's reason included. */
@@ -31817,7 +31831,11 @@ async function runSweepPinned(
         ...(withheldLadder?.rung === 2 ? withheldLadder.excludeProviders : [])])];
       // W1-T15447: with no exclusion of its own, the review keeps the provider that judged this PR's newest earlier head.
       // A run that names an exclusion keeps exactly that one; its row still records the history the sticky reader saw.
-      const sticky = stickyReviewerExclusion(pr, ledgerLines);
+      // C5: the rotated union, read once a pass; when part of it is unread the review keeps no provider and the row says so.
+      const history = await (stickyHistoryRead ??= readStickyReviewerHistory(deps.ledgerPath));
+      const sticky = history === undefined
+        ? { reason: "the reviewer history across ledger rotations is unread" } as ReturnType<typeof stickyReviewerExclusion>
+        : stickyReviewerExclusion(pr, history);
       const runExclusion = [...excludedProviders];
       if (runExclusion.length === 0) excludedProviders.push(...(sticky.excludeProviders ?? []));
       const stickyLine: LedgerLine = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: STICKY_REVIEWER_STEP,
@@ -31826,7 +31844,8 @@ async function runSweepPinned(
         exclude_providers: runExclusion.length === 0 ? sticky.excludeProviders ?? [] : [],
         ...(runExclusion.length === 0 ? {} : { run_exclusion: runExclusion }),
         reason: runExclusion.length === 0 ? sticky.reason : `keeps the run's own exclusion (${runExclusion.join(", ")}); ${sticky.reason}` };
-      const dispatchPr: ReviewDispatchPr = excludedProviders.length ? { ...pr, excludeProviders: excludedProviders } : pr;
+      const dispatchPr: ReviewDispatchPr = { ...(excludedProviders.length ? { ...pr, excludeProviders: excludedProviders } : pr),
+        ...(deps.dryRun ? {} : { stickyReviewerRow: stickyLine }) };
       // W1-T9047: discriminate-only is then decided by main's reach.
       const requested = reviewDispatchModeFor(pr, disposition);
       const mode = await reviewModeWithReach(dispatchPr, requested);
@@ -31834,7 +31853,7 @@ async function runSweepPinned(
         ? reason
         : `${reason} — the head only took main since the verdict on ${mode.judgedHeadSha.slice(0, 7)}; ` +
           `${mode.kind === "reuse" ? "reusing that verdict" : "re-running discrimination alone"} (W1-T9047)`;
-      pendingReviews.push({ index: prIndex, pr: dispatchPr, reason: jobReason, question, reviewKey, mode, stickyLine });
+      pendingReviews.push({ index: prIndex, pr: dispatchPr, reason: jobReason, question, reviewKey, mode });
       continue;
     }
 
@@ -32058,13 +32077,6 @@ async function runSweepPinned(
       surface: deps.repairAdmissionSurface ?? "full",
       observation_version: 1,
     });
-    // W1-T15447 C4: one sticky row per dispatch, written only once this run won the claim and passed every return
-    // before the review starts (the GitHub comment recovery above included), and naming the attempt it dispatched.
-    // A restore re-posts a delivered verdict: no reviewer is dispatched, so it writes none. Written here alone: the
-    // production `log` appends to the ledger too.
-    if (job.stickyLine !== undefined && reviewMode.kind !== "restore" && !deps.dryRun) {
-      appendLine(deps.ledgerPath, { ...job.stickyLine, review_attempt_id: reviewAttemptId });
-    }
     if (deps.detachReviewWait) {
       await finalizeDisposition(job.index, job.pr, jobDisposition, job.reason, job.question,
         true, false, undefined, undefined, undefined, undefined, undefined);
