@@ -40,8 +40,10 @@ exit 1
   const r = spawnSync("bash", [join(REPO_ROOT, "deploy", "serve-container.sh"), "--dry-run", ...(opts.args ?? [])], {
     cwd: REPO_ROOT,
     encoding: "utf8",
+    timeout: 60000,
+    // A minimal env, never ...process.env: a reviewer's proof env carries the daemon's own names
+    // (RMD_INSTANCE_REGISTRY*, serve waits), which turn on paths this dry run is not about.
     env: {
-      ...process.env,
       PATH: `${bin}:${process.env.PATH ?? ""}`,
       HOME: root,
       GH_TOKEN: "test-token",
