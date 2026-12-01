@@ -58,7 +58,7 @@ import {
   type RemoteReserveAsyncInput, type RemoteReserveDeps,
 } from "./task-id-reservation.js";
 import { resolveRepoLayout } from "./repo-layout.js";
-import { basename, dirname, join, relative, resolve as resolvePath, sep } from "node:path";
+import { basename, dirname, join, posix, relative, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { recyclePauseDetail } from "./recycle-yield.js";
@@ -249,6 +249,7 @@ import {
   judgeReviewAsync,
   parseAcceptanceBlock,
   parseWhitelistedProof,
+  resolveProofTestPath,
   planOnlyDiff,
   proofChildEnv,
   proofSandboxArgv,
@@ -269,6 +270,7 @@ import {
   UNFILED_RUN_SENTINEL,
   unknownReservationReads,
   proofConcludedNothing,
+  resolveNameFilteredCandidatesAsync,
 } from "./review.js";
 import { withTempDir } from "./tmp.js";
 import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
@@ -1726,7 +1728,7 @@ export interface BuildSweepEffectsDeps {
   ) => void;
   armImpl?: (prUrl: string, taskId: string | undefined, deps?: ArmDeps<true>, isDraft?: boolean) => ArmOutcome | ArmAttemptResult | Promise<ArmOutcome | ArmAttemptResult>;
   armSessionPrsOverride?: boolean;
-  updateBranchImpl?: (pr: ArmedStalledPr) => Promise<UpdateBranchOutcome>;
+  updateBranchImpl?: (pr: ArmedStalledPr, onFailure?: (error: string) => void) => Promise<UpdateBranchOutcome>;
   rebaseDirtyFleetBranchImpl?: (pr: OpenPrView) => DirtyFleetRebaseOutcome | Promise<DirtyFleetRebaseOutcome>;
   captureRepairFeedbackImpl?: (filing: RepairFilingCapture) => void | Promise<void>;
   ghRunImpl?: (file: string, args: readonly string[]) => void;
@@ -6226,8 +6228,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // W1-T177 SITE (iii): consulted by `runSweep` immediately before a
     // blocked-fixable disposition actually spends a fix-rung strike — see
     // `SweepDeps.readLiveState`'s own doc for the fail-open contract.
-    readLiveState: async (pr) => {
-      const observed = await ghLiveState(pr.prUrl);
+    readLiveState: async (pr, fresh) => {
+      const observed = await ghLiveState(pr.prUrl, fresh);
       if (observed.ok && observed.state?.toUpperCase() === "MERGED") {
         await maintainPrimaryShadowAlert(() => primaryShadowAlerts.resolved(pr)).catch(primaryShadowAlertFailed);
       }
@@ -6267,6 +6269,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // W1-T9047 — two paced compares plus the proof tests' import closure.
     readReviewReuseReach: reviewReuseReachReader({
       plan,
+      repoRoot,
       readFacts: (reviewedMergeBaseSha, currentMergeBaseSha, headSha) =>
         paceGhEntry(pacer, isGhRateLimitError, () =>
           fetchReviewReuseReachFacts(owner, repo, reviewedMergeBaseSha, currentMergeBaseSha, headSha, ghJsonForBuild)),
@@ -6300,7 +6303,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           ),
 
     // W1-T528 — the action half of W1-T520; see `SweepDeps.updateBranch`'s own doc.
-    updateBranch: (pr) => updateBranchImpl(pr),
+    updateBranch: (pr, onFailure) => updateBranchImpl(pr, onFailure),
     readMergedRatchets: (pr) => readMergedRatchetsAsync(pr.prUrl, () => config),
     readMainChangedPaths: () => mainChangedPathsReader(() => config),
 
@@ -14321,6 +14324,8 @@ export interface ReviewReuseReach {
   proofTestFiles: readonly string[];
   /** Each proof test file's import closure, itself included. A file with no entry is unknown. */
   closure: ReadonlyMap<string, ReadonlySet<string>> | undefined;
+  /** False when a title-based acceptance proof could not be mapped to candidate test files. */
+  proofTestsComplete?: boolean;
   /** PR files whose digest part fell back to a blob sha (GitHub sent no patch). */
   blobFallbackPaths?: readonly string[];
 }
@@ -14330,14 +14335,21 @@ export interface ReviewReuseReach {
 export function mainDeltaReachingReview(reach: ReviewReuseReach): { counted: string[]; complete: boolean } {
   const reached = new Set([...reach.prFiles, ...reach.proofTargetPaths, ...reach.proofTestFiles]);
   for (const file of reach.proofTestFiles) for (const dep of reach.closure?.get(file) ?? []) reached.add(dep);
-  const counted = reach.mainChangedFiles.filter((path) => reached.has(path));
-  const complete = reach.mainChangedFiles.length < GITHUB_COMPARE_FILES_LISTED &&
+  // A proof may grep a directory: every changed path under a proof target is reached too.
+  const dirs = reach.proofTargetPaths.map((path) => path.replace(/\/+$/, ""));
+  const wholeTree = dirs.some((dir) => dir === "" || dir === ".");
+  const counted = reach.mainChangedFiles.filter((path) =>
+    wholeTree || reached.has(path) || dirs.some((dir) => path.startsWith(`${dir}/`)));
+  const complete = reach.proofTestsComplete !== false && reach.mainChangedFiles.length < GITHUB_COMPARE_FILES_LISTED &&
     reach.proofTestFiles.every((file) => reach.closure?.has(file) === true);
   return { counted, complete };
 }
 
-/** W1-T9047 — operator ruling 2026-10-13: any overlap forces a full review; none, with complete
- *  evidence, reuses the verdict; unread or incomplete keeps `discriminate-only`. */
+/** W1-T9047 — none, with complete evidence, reuses the verdict; unread or incomplete keeps `discriminate-only`.
+ *  W1-T15392 — operator ruling 2026-11-30 (the stuck-PR plan's WP5 card, superseding 2026-10-13's "any overlap forces a
+ *  full review"): a clean merge of main that leaves the PR's own diff unchanged keeps the passed semantic verdict, and
+ *  every proof and CI still re-run on the new head. So a reached judged path keeps `discriminate-only`. An own diff or
+ *  contract change never reaches here: {@link reviewReuseVerdict} already made it a full review. */
 export function reviewModeAfterReach(
   mode: ReviewDispatchMode,
   reach: { counted: string[]; complete: boolean } | undefined,
@@ -14346,8 +14358,9 @@ export function reviewModeAfterReach(
   if (reach === undefined) return { mode, reason: "main's delta since the reviewed merge base is unread" };
   if (reach.counted.length > 0) {
     return {
-      mode: { kind: "full-review" },
-      reason: `main changed ${reach.counted.length} path(s) the review judged (${reach.counted.slice(0, 5).join(", ")}) — a full review`,
+      mode,
+      reason: `main changed ${reach.counted.length} path(s) the review judged (${reach.counted.slice(0, 5).join(", ")}) — ` +
+        "the own diff is unchanged, so the verdict is kept and every proof re-runs (2026-11-30 ruling, W1-T15392)",
     };
   }
   if (!reach.complete) {
@@ -14370,14 +14383,67 @@ export function reviewProofTestFiles(proofTargets: readonly string[], prFiles: r
  *  {@link fixRungTaskFor}; with no proof test, the empty closure is complete. */
 export function reviewReuseReachReader(input: {
   plan: Plan;
+  repoRoot: string;
   readFacts: (reviewedMergeBaseSha: string, currentMergeBaseSha: string, headSha: string) => ReviewReuseReachFacts;
   readTestImportClosure: ImportClosureRead | undefined;
 }): NonNullable<SweepDeps["readReviewReuseReach"]> {
   return async (pr, reviewedMergeBaseSha, currentMergeBaseSha) => {
     const facts = input.readFacts(reviewedMergeBaseSha, currentMergeBaseSha, pr.headSha);
     const { task } = fixRungTaskFor(input.plan, pr, pr.body);
-    const proofTargets = proofTargetPaths(task as never);
-    const proofTestFiles = reviewProofTestFiles(proofTargets, facts.prFiles);
+    // W1-T15392: every proof is read through the review's own parser, so a code-span-wrapped proof, a whole-file
+    // `unit test:` path, a name-filtered title and a `grep:` target resolve exactly as the review executes them.
+    // A proof may name `./src/x.ts`; GitHub compare names `src/x.ts`. Both sides compare in one repo-relative posix form.
+    const repoPath = (path: string): string => {
+      const normalized = posix.normalize(path.replaceAll("\\", "/"));
+      return normalized.startsWith("./") ? normalized.slice(2) : normalized;
+    };
+    const proofTargetSet = new Set<string>(proofTargetPaths(task as never).map(repoPath));
+    const proofTitleFiles: string[] = [];
+    let proofTestsComplete = true;
+    for (const criterion of task.acceptance ?? []) {
+      const proof = criterion.proof ?? "";
+      // The review resolves a cited test path that moved (basename fallback) in the tree it judges: the new merge base,
+      // and this checkout. Every path either side can run counts, the cited one too; an unresolved citation is incomplete.
+      let resolvedProof = proof;
+      let cited: string | undefined;
+      let resolvedSomewhere = false;
+      for (const tree of [currentMergeBaseSha, undefined]) {
+        let resolved: ReturnType<typeof resolveProofTestPath>;
+        try {
+          resolved = resolveProofTestPath(proof, input.repoRoot, tree === undefined ? {} : { tree });
+        } catch {
+          // An unreadable tree resolves nothing there; the other tree, or the PR's own files, may still.
+          continue;
+        }
+        if (resolved.cited === undefined) break;
+        cited = repoPath(resolved.cited);
+        proofTargetSet.add(cited);
+        if (resolved.resolution === undefined || !("path" in resolved.resolution)) continue;
+        resolvedSomewhere = true;
+        proofTargetSet.add(repoPath(resolved.resolution.path));
+        if (resolved.proof !== proof) resolvedProof = resolved.proof;
+      }
+      // A citation that neither tree nor the PR's own files resolve leaves the reach incomplete, never complete.
+      if (cited !== undefined && !resolvedSomewhere && !facts.prFiles.includes(cited)) proofTestsComplete = false;
+      const parsed = parseWhitelistedProof(resolvedProof);
+      if (parsed === null) continue;
+      if (parsed.kind === "grep") {
+        // A house `grep:` proof names one target. A fenced argv may name several files (or directories): every
+        // operand that is not an option counts. The pattern operand rides along; a path main never changes costs nothing.
+        const operands = parsed.authorSelectedArgv === true ? parsed.args.filter((arg) => !arg.startsWith("-")) : [parsed.args.at(-1)];
+        for (const operand of operands) if (operand !== undefined && operand !== "--") proofTargetSet.add(repoPath(operand));
+        continue;
+      }
+      if (parsed.nameFiltered !== true) {
+        proofTargetSet.add(repoPath(parsed.label));
+        continue;
+      }
+      const resolution = await resolveNameFilteredCandidatesAsync(input.repoRoot, parsed.label);
+      if (resolution.status === "resolved") proofTitleFiles.push(...resolution.files);
+      else proofTestsComplete = false;
+    }
+    const proofTargets = [...proofTargetSet].sort();
+    const proofTestFiles = reviewProofTestFiles([...proofTargets, ...proofTitleFiles], facts.prFiles);
     const closure = proofTestFiles.length === 0
       ? new Map<string, ReadonlySet<string>>()
       : await input.readTestImportClosure?.(pr, proofTestFiles, currentMergeBaseSha);
@@ -14387,6 +14453,7 @@ export function reviewReuseReachReader(input: {
       proofTargetPaths: proofTargets,
       proofTestFiles,
       closure,
+      proofTestsComplete,
       blobFallbackPaths: facts.blobFallbackPaths,
     };
   };
@@ -19007,8 +19074,9 @@ export interface SweepDeps {
   /** W1-T177 — an OPTIONAL fresh re-read of ONE PR's live state, consulted immediately before a
    *  blocked-fixable disposition SPENDS a strike, never the snapshot this pass started from (#388:
    *  merged mid-sweep, dispatched anyway). Omitted, or a failed read, behaves exactly as before —
-   *  standing down fires ONLY on a positive, freshly observed terminal reading. */
-  readLiveState?: (pr: OpenPrView) => LiveStateResult | Promise<LiveStateResult>;
+   *  standing down fires ONLY on a positive, freshly observed terminal reading. Refresh slots request
+   *  a broker revalidation before acting. */
+  readLiveState?: (pr: OpenPrView, fresh?: true) => LiveStateResult | Promise<LiveStateResult>;
   /** W1-T15162 — a commit's parent shas in order, from GitHub's own commit record (`git/commits/{sha}`), never
    *  guessed from the head sha. `undefined` is unreadable. Omitted, no update-branch head is ever confirmed. */
   readCommitParents?: (pr: OpenPrView, sha: string) => readonly string[] | undefined | Promise<readonly string[] | undefined>;
@@ -19094,8 +19162,9 @@ export interface SweepDeps {
    *  ordinary escalation runs — the stand-down is named on the disposed line, never silent. */
   repushAbsent?: (pr: OpenPrView) => Promise<string | undefined>;
   /** W1-T528 — press update-branch: once per pass for {@link selectUpdateBranchTarget}'s one PR, and once per head
-   *  W1-T9595's refresh admission admits. A `"conflict"` outcome is REPORTED and never retried by this call. */
-  updateBranch?: (pr: ArmedStalledPr) => UpdateBranchOutcome | Promise<UpdateBranchOutcome>;
+   *  W1-T9595's refresh admission admits. A `"conflict"` outcome is REPORTED and never retried by this call.
+   *  The refresh slot can also receive the GitHub refusal text through `onFailure`. */
+  updateBranch?: (pr: ArmedStalledPr, onFailure?: (error: string) => void) => UpdateBranchOutcome | Promise<UpdateBranchOutcome>;
   /** W1-T9962 — the ratchet verdict on the merge of this PR's head into main's tip, for the armed re-judge. */
   readMergedRatchets?: (pr: OpenPrView) => Promise<MergedRatchetJudgement>;
   readMainChangedPaths?: () => (prUrl: string, fromSha: string, toSha: string) => Promise<string[] | undefined>;
@@ -32447,45 +32516,68 @@ async function runSweepPinned(
         ...(target.updateReason === undefined ? {} : { update_reason: target.updateReason }),
         ...(target.matchingBaseFiles === undefined ? {} : { matching_base_files: target.matchingBaseFiles }),
       };
-      appendLine(deps.ledgerPath, {
-        run_id: deps.runId,
-        task_id: target.taskId ?? "SWEEP",
-        step: "sweep.update_branch.attempted",
-        pr_number: target.prNumber,
-        pr_url: target.prUrl,
-        head_sha: target.headSha,
-        ...staleWorkflowFields,
-        ...behindFields,
-        ...updateReasonFields,
-      });
-      try {
-        const outcome = await deps.updateBranch(target);
-        const updatedHead = outcome === "updated" ? await confirmedUpdateHead(deps, viewOf(target), target.headSha) : {};
+      // W1-T15400: the same live re-read the light pass makes, before the attempted row. A merged,
+      // closed or moved target stands down; an unreadable read refreshes as before.
+      const live = await readLiveBeforeRefresh(deps.readLiveState, viewOf(target));
+      const notOpen = refreshNotOpenReason(live, target.headSha);
+      if (notOpen !== undefined) {
         appendLine(deps.ledgerPath, {
           run_id: deps.runId,
           task_id: target.taskId ?? "SWEEP",
-          step: `sweep.update_branch.${outcome}`,
+          step: "sweep.update_branch.skipped_not_open",
           pr_number: target.prNumber,
           pr_url: target.prUrl,
           head_sha: target.headSha,
-          ...updatedHead,
+          reason: notOpen,
+          ...notOpenLiveFields(live),
           ...staleWorkflowFields,
           ...behindFields,
           ...updateReasonFields,
         });
-      } catch (e) {
+      } else {
         appendLine(deps.ledgerPath, {
           run_id: deps.runId,
           task_id: target.taskId ?? "SWEEP",
-          step: "sweep.update_branch.error",
+          step: "sweep.update_branch.attempted",
           pr_number: target.prNumber,
           pr_url: target.prUrl,
           head_sha: target.headSha,
-          error: String((e as Error)?.message ?? e),
           ...staleWorkflowFields,
           ...behindFields,
           ...updateReasonFields,
         });
+        try {
+          let error: string | undefined;
+          const outcome = await deps.updateBranch(target, (text) => { error = text; });
+          const updatedHead = outcome === "updated" ? await confirmedUpdateHead(deps, viewOf(target), target.headSha) : {};
+          appendLine(deps.ledgerPath, {
+            run_id: deps.runId,
+            task_id: target.taskId ?? "SWEEP",
+            step: `sweep.update_branch.${outcome}`,
+            ...refreshRefusalFields(error),
+            pr_number: target.prNumber,
+            pr_url: target.prUrl,
+            head_sha: target.headSha,
+            ...updatedHead,
+            ...staleWorkflowFields,
+            ...behindFields,
+            ...updateReasonFields,
+          });
+        } catch (e) {
+          const error = updateBranchErrorText(e);
+          appendLine(deps.ledgerPath, {
+            run_id: deps.runId,
+            task_id: target.taskId ?? "SWEEP",
+            step: "sweep.update_branch.error",
+            ...refreshRefusalFields(error),
+            pr_number: target.prNumber,
+            pr_url: target.prUrl,
+            head_sha: target.headSha,
+            ...staleWorkflowFields,
+            ...behindFields,
+            ...updateReasonFields,
+          });
+        }
       }
     }
   }
@@ -32817,6 +32909,50 @@ export function selectLightPassReadyOverlap(
     waiting: refreshAdmissionWaiters(lines) };
 }
 
+/** W1-T14315/W1-T15400 — the ONE live re-read every refresh slot makes immediately before its
+ *  update-branch write: the open-PR snapshot predates the base facts, so a PR that merged, closed
+ *  or was pushed since must stand down rather than be written. A thrown or rejected read is an
+ *  unread one (`ok: false`), and an unread one refreshes as before (fail-open). */
+function readLiveBeforeRefresh(
+  readLiveState: SweepDeps["readLiveState"], pr: OpenPrView,
+): Promise<LiveStateResult | undefined> {
+  return Promise.resolve().then(() => readLiveState?.(pr, true)).catch((): LiveStateResult => ({ ok: false }));
+}
+
+/** W1-T14315/W1-T15400 — why a refresh target read live is no longer the open PR at the selected
+ *  head, or `undefined` when it is (or the read failed, which never stands a refresh down). */
+function refreshNotOpenReason(live: LiveStateResult | undefined, selectedHeadSha: string): string | undefined {
+  if (live?.ok !== true) return undefined;
+  return terminalStateReason(live.state) ??
+    (live.headSha !== undefined && live.headSha !== selectedHeadSha
+      ? `head moved from ${selectedHeadSha} to ${live.headSha}` : undefined);
+}
+
+/** The live facts a `sweep.update_branch.skipped_not_open` row carries beside its reason. */
+function notOpenLiveFields(live: LiveStateResult | undefined): Record<string, string> {
+  return {
+    ...(live?.state === undefined ? {} : { live_state: live.state }),
+    ...(live?.headSha === undefined ? {} : { live_head_sha: live.headSha }),
+  };
+}
+
+/** GitHub's 422 refusal of an update-branch on a PR whose head branch is gone ("head ref does not exist"). */
+const HEAD_REF_GONE = /\bhead ref does not exist\b/i;
+
+/** The raw text of a failed update-branch call. */
+function updateBranchErrorText(e: unknown): string {
+  return String((e as Error)?.message ?? e);
+}
+
+/** W1-T15400 — retain the GitHub refusal and record a deleted branch as a stand-down. */
+function refreshRefusalFields(error: string | undefined) {
+  if (error === undefined) return {};
+  if (HEAD_REF_GONE.test(error)) {
+    return { step: "sweep.update_branch.skipped_not_open", reason: "head ref deleted", error };
+  }
+  return { error };
+}
+
 export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-overlap refresh, once per light pass
   openPrs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "ledgerPath" | "runId" | "updateBranch" | "mergeQueue" | "readActionsStatusSummary" |
@@ -32879,9 +33015,7 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
       ...(c.matchingBaseFiles === undefined ? {} : { matching_base_files: c.matchingBaseFiles }),
       source: "light_pass",
     });
-    const readLive = (selected: ArmedStalledPr) => Promise.resolve()
-      .then(() => deps.readLiveState?.(byNumber.get(selected.prNumber)!))
-      .catch((): LiveStateResult => ({ ok: false }));
+    const readLive = (selected: ArmedStalledPr) => readLiveBeforeRefresh(deps.readLiveState, byNumber.get(selected.prNumber)!);
     // W1-T14315: the snapshot predates the base facts, so a PR that merged since reads its own files as main
     // moving under it. Each selected PR is read live before its write; a merged, closed or moved one stands
     // down and the slot passes to the next eligible candidate. An unreadable read refreshes as before.
@@ -32893,13 +33027,10 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
       if (!target) return undefined;
       const selected = target;
       const live = await (timing ? timing.measure("ready_update", () => readLive(selected)) : readLive(selected));
-      const notOpen = live?.ok !== true ? undefined : terminalStateReason(live.state) ??
-        (live.headSha !== undefined && live.headSha !== selected.headSha
-          ? `head moved from ${selected.headSha} to ${live.headSha}` : undefined);
+      const notOpen = refreshNotOpenReason(live, selected.headSha);
       if (notOpen === undefined) break;
       appendLine(deps.ledgerPath, { ...rowFor(selected), step: "sweep.update_branch.skipped_not_open", reason: notOpen,
-        ...(live?.state === undefined ? {} : { live_state: live.state }),
-        ...(live?.headSha === undefined ? {} : { live_head_sha: live.headSha }) });
+        ...notOpenLiveFields(live) });
       pool = pool.filter((c) => c !== selected);
     }
     const chosen = target;
@@ -32908,11 +33039,13 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
     const row = rowFor(chosen);
     appendLine(deps.ledgerPath, { ...row, step: "sweep.update_branch.attempted" });
     try {
-      const update = () => updateBranch(chosen);
+      let error: string | undefined;
+      const update = () => updateBranch(chosen, (text) => { error = text; });
       const outcome = await (timing ? timing.measure("ready_update", update) : update());
-      appendLine(deps.ledgerPath, { ...row, step: `sweep.update_branch.${outcome}` });
+      appendLine(deps.ledgerPath, { ...row, step: `sweep.update_branch.${outcome}`, ...refreshRefusalFields(error) });
     } catch (e) {
-      appendLine(deps.ledgerPath, { ...row, step: "sweep.update_branch.error", error: String((e as Error)?.message ?? e) });
+      const error = updateBranchErrorText(e);
+      appendLine(deps.ledgerPath, { ...row, step: "sweep.update_branch.error", ...refreshRefusalFields(error) });
     }
     return target.prNumber;
   } finally {

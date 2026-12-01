@@ -11,6 +11,7 @@ import { PUSH_AUTH_REFUSAL_RE } from "./non-worker-verdict.js";
 import { appendLedger } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { daemonOwnedProcess, openLearnedReservation } from "./host-memory-learning.js";
+import { recordValidationShadow } from "./validation-memory-shadow.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { assertLiveWriteAllowed } from "./live-write-guard.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
@@ -556,6 +557,7 @@ export function createPrePushSandboxRunner(cwd: string, {
 function withGateHome<T>(gate: PrePushGate, run: (env: NodeJS.ProcessEnv) => T): T {
   const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}prepush-home-`));
   const reservation = daemonOwnedProcess() ? openLearnedReservation({ workerClass: "push-gate" }) : undefined;
+  recordValidationShadow("push-gate", reservation);
   const cleanup = () => {
     rmSync(home, { recursive: true, force: true });
     reservation?.releaseOccupancy();
