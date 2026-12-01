@@ -12,7 +12,6 @@ import { runDaemon } from "#src/lib/daemon.js";
 import { computeFlowAllocation, type ObservedFlowSnapshot } from "#src/lib/flow-allocation.js";
 import { openMemoryReservation } from "#src/lib/host-memory-ledger.js";
 import { spawnRunChild } from "#src/lib/run-child.js";
-import { runInChildWhenOn } from "#src/run-task.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
 import { claimFixAdmissionForPr, countPendingSweepFlowWorkers, DEFAULT_SWEEP_POLICY, readPendingSweepFlowClaims, readSweepFlowPlan } from "#src/lib/sweep.js";
@@ -401,8 +400,8 @@ test("console builds wait for a flow slot without consuming the request", async 
   }
 });
 
-test("builds waiting for a child or falling back in-process honor the first published flow plan", async t => {
-  for (const surface of ["hosted", "in-process", "hosted with room", "hosted without a plan"] as const) {
+test("builds waiting for a child honor the first published flow plan", async t => {
+  for (const surface of ["hosted", "hosted with room", "hosted without a plan"] as const) {
     const { dir } = ownedFixtureDir(t, "build-flow-launch");
     const location = { dir, scope: "local" as const };
     const policyPath = join(dir, "policy.yaml");
@@ -418,7 +417,7 @@ test("builds waiting for a child or falling back in-process honor the first publ
     let released = 0;
     let snaps: ObservedFlowSnapshot[] = [];
     const hostWorkerBudget = DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget;
-    const withheld = surface === "hosted" || surface === "in-process";
+    const withheld = surface === "hosted";
     const occupiedByInstance = new Map(withheld ? [["peer", { build: 0, fix: 0, review: hostWorkerBudget }]] : []);
     const reading = () => ({ snapshots: snaps, occupiedByInstance, unreadable_snapshots: 0 });
     const publish = () => {
@@ -445,39 +444,35 @@ test("builds waiting for a child or falling back in-process honor the first publ
       sleep: async () => { await setImmediate(); },
       runOne: async id => {
         assert.deepEqual(readPendingSweepFlowClaims(location).map(claim => claim.lane), ["build"]);
-        if (surface === "in-process") publish();
-        const run = runInChildWhenOn({
-          taskId: id, config: { root: dir } as never, repoDir: dir, allowStale: true,
-          options: { selectedRegistryIntent: undefined }, planSync: async () => ({ plan: { tasks: [] } }) as never,
+        const run = await spawnRunChild({
+          taskId: id, stateRoot, root: dir, repoDir: dir,
+          options: { selectedRegistryIntent: undefined }, plan: async () => ({ plan: { tasks: [] } }),
           log: (step, fields) => {
             if (step === "run_child.spawn_withheld") holds.push(String(fields?.hold));
           },
         }, {
-          readMode: () => surface === "in-process" ? "off" : "on",
-          spawn: (input, ports) => spawnRunChild(input, { ...ports,
-            mainSha: async () => sha, engine: { isCurrent: () => true, git: async () => "" },
-            launch: () => ({ argv: [], kind: "bundle", reason: "fixture-entry", cwd: engine, engineRoot: engine }),
-            workerAdmissionHold: () => undefined,
-            reserve: async () => {
-              await setImmediate();
-              if (surface !== "hosted without a plan") publish();
-              const memory = openMemoryReservation({ workerClass: "implement" }, {
-                location: () => location, instance: () => ({ name: "core", hostUnique: true }),
-              });
-              return { ...memory, workerClass: "implement", estimateMib: 1, estimateSource: { kind: "default-unmeasured" },
-                releaseOccupancy() { released++; memory.releaseOccupancy(); } };
-            },
-            spawn: () => { starts++; throw new Error("fixture does not create a child process"); },
-          }),
+          mainSha: async () => sha, engine: { isCurrent: () => true, git: async () => "" },
+          launch: () => ({ argv: [], kind: "bundle", reason: "fixture-entry", cwd: engine, engineRoot: engine }),
+          workerAdmissionHold: () => undefined,
+          reserve: async () => {
+            await setImmediate();
+            if (surface !== "hosted without a plan") publish();
+            const memory = openMemoryReservation({ workerClass: "implement" }, {
+              location: () => location, instance: () => ({ name: "core", hostUnique: true }),
+            });
+            return { ...memory, workerClass: "implement", estimateMib: 1, estimateSource: { kind: "default-unmeasured" },
+              releaseOccupancy() { released++; memory.releaseOccupancy(); } };
+          },
+          spawn: () => { starts++; throw new Error("fixture does not create a child process"); },
         });
-        if (withheld) await assert.rejects(run, surface === "hosted" ? /run child was abandoned/ : /build remains queued/);
-        else assert.equal(await run, undefined);
+        assert.equal(run.started, false);
+        assert.equal(!run.started && run.abandoned === true, withheld);
         return { taskId: id, runId: id, verdict: "no_pr", merged: false, costUsd: 0 };
       },
     }, { ...base, max: 1 });
 
     assert.equal(starts, withheld ? 0 : 1);
-    assert.equal(released, surface === "in-process" ? 0 : 1);
+    assert.equal(released, 1);
     if (surface === "hosted") assert.deepEqual(holds, ["flow allocation build share exhausted — build remains queued"]);
     assert.deepEqual(readPendingSweepFlowClaims(location), []);
   }

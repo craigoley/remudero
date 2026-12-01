@@ -27880,8 +27880,7 @@ async function runSweepPinned(
       release,
       run: async (fn) => {
         try {
-          const slot = fixAdmissionLocks.get(fixCapacityKey(pr))?.flowSlot;
-          return await (slot === undefined ? fn() : slot.run(fn));
+          return await fn();
         } finally {
           release();
         }
