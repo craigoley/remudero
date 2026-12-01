@@ -2083,7 +2083,7 @@ export function parseWhitelistedProof(proof: string, target?: SuiteRegistryTarge
     const proof: WhitelistedProof = { kind: "file-state", command: "file state", args: [body, check.path], label: body, fileState: check };
     if (match[3] === undefined) return proof;
     const requiredGrep = parseDialectGrep(match[3]);
-    if (check.kind === "absent" || !requiredGrep || dialectGrepTargetPath(requiredGrep) !== check.path) return null;
+    if (check.kind === "absent" || check.rawPath !== undefined || !requiredGrep || dialectGrepTargetPath(requiredGrep) !== check.path) return null;
     return { ...proof, kind: "grep", requiredGrep };
   }
   // `demonstration:` is never executable by construction (W1-T277) — it names an operator action, not an artifact this

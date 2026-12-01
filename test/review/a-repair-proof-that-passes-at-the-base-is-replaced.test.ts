@@ -253,6 +253,34 @@ test("W1-T15040 criterion 1: reverting a blank line yields a count that fails at
   assert.equal(fileLineCount("\n", ""), 1);
 });
 
+test("W1-T15040 criterion 1: an absence proof compares original non-UTF-8 Git path bytes", async (t) => {
+  const repo = gitRepo({ scope: t });
+  const bytes = Buffer.concat([Buffer.from("script-"), Buffer.from([0xff]), Buffer.from(".sh")]);
+  const replacementName = "script-\uFFFD.sh";
+  const git = (args: string[], input: string | Buffer) => execFileSync("git", args, { cwd: repo.dir, input, encoding: "utf8" }).trim();
+  const blob = git(["hash-object", "-w", "--stdin"], "exit 1\n");
+  const prefix = Buffer.from(`100644 blob ${blob}\t`);
+  const valid = Buffer.concat([prefix, Buffer.from(`${replacementName}\0`)]);
+  const invalid = Buffer.concat([prefix, bytes, Buffer.from([0])]);
+  const baseTree = git(["mktree", "-z"], Buffer.concat([valid, invalid]));
+  const headTree = git(["mktree", "-z"], valid);
+  const base = repo.git("commit-tree", baseTree, "-p", "HEAD", "-m", "add the non-UTF-8 path");
+  const head = repo.git("commit-tree", headTree, "-p", base, "-m", "revert the non-UTF-8 path");
+  const baseDir = join(repo.dir, "proof-base");
+  repo.git("worktree", "add", "--no-checkout", "--detach", baseDir, base);
+  repo.git("update-ref", "refs/remotes/origin/main", base);
+  repo.git("update-ref", "HEAD", head);
+  const treeChecks = await readRevertTreeChecks(repo.dir);
+  const { criteria } = await mainRepairRevertCriteria({ offendingSha: base }, { treeChecks }, async (text) => {
+    const proof = parseWhitelistedProof(text);
+    assert.ok(proof?.fileState);
+    assert.equal(await execWhitelistedProofAsync(proof, baseDir), "fail");
+    assert.equal(await execWhitelistedProofAsync(proof, repo.dir), "pass");
+    return "discriminates";
+  });
+  assert.deepEqual(criteria.map(({ proof }) => proof), [`file state: absent in encoded:${bytes.toString("base64url")}`]);
+});
+
 test("W1-T15040 criterion 1: a failing inferred suite cannot displace a working line-removal proof", async (t) => {
   const repo = makeRuntimeFixture(true);
   t.after(() => repo.cleanup());

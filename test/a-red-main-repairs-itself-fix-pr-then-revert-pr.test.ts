@@ -10,7 +10,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -439,7 +439,7 @@ test("W1-T15040 criterion 1: a source-only addition opens with an executable abs
     { addition: "line", pattern: /^file state: line-count 0 b[A-Za-z0-9_-]+ in census\.txt$/ },
     { addition: "blank-line", pattern: /^file state: line-count 0 b in census\.txt$/ },
     { addition: "long-line", pattern: /^file state: line-count 0 h[a-f0-9]{64} in census\.txt$/ },
-    { addition: "large-file-line", pattern: /^file state: blob [a-f0-9]{40} in census\.txt$/ },
+    { addition: "large-file-line", pattern: /^file state: entry 100644 [a-f0-9]{40} in census\.txt$/ },
   ] as const;
   for (const { addition, pattern } of checks) {
     await t.test(addition, async () => {
@@ -495,7 +495,7 @@ test("W1-T15040 criterion 1: a revert proves the restored blob for a literal bac
   try {
     assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
     const proof = parseAcceptanceBlock(git.prs[0]!.body!)[0]?.proof;
-    assert.match(proof ?? "", /^file state: blob [a-f0-9]{40} in encoded:[A-Za-z0-9_-]+$/);
+    assert.match(proof ?? "", /^file state: entry 100644 [a-f0-9]{40} in encoded:[A-Za-z0-9_-]+$/);
     assert.equal(parseWhitelistedProof(proof!)?.fileState?.path, path);
   } finally {
     git.cleanup();
@@ -510,6 +510,26 @@ test("W1-T15040 criterion 1: a revert's acceptance claim safely renders Unicode 
     const [criterion] = parseAcceptanceBlock(git.prs[0]!.body!);
     assert.match(criterion?.claim ?? "", /build\\u2028and\\u2029test\.sh/);
     assert.equal(parseWhitelistedProof(criterion!.proof)?.fileState?.path, path);
+  } finally {
+    git.cleanup();
+  }
+});
+
+test("W1-T15040 criterion 2: a mode-only revert keeps the reported suite and verifies the restored mode", async () => {
+  const git = gitFixture({ modeOnly: true });
+  const suite = "test/repair.test.ts";
+  const suiteProof = `unit test: ${suite}`;
+  try {
+    const opened = await git.revert(revertRequest(git.offending), [suite], (worktree) => {
+      const grade = repairProofGraderFor(worktree, REPO_ROOT);
+      assert.ok(grade);
+      return async (proof) => proof === suiteProof ? "head-failed" : grade(proof);
+    });
+    assert.deepEqual(opened, { prUrl: REVERT_PR });
+    const proofs = parseAcceptanceBlock(git.prs[0]!.body!).map(({ proof }) => proof);
+    assert.equal(proofs.length, 2);
+    assert.equal(proofs[0], suiteProof);
+    assert.match(proofs[1]!, /^file state: entry 100644 [a-f0-9]{40} in census\.txt$/);
   } finally {
     git.cleanup();
   }
@@ -791,7 +811,7 @@ function revertRequest(offendingSha: string): MainRepairRevertRequest {
 }
 
 /** A real origin + clone: a green commit, the offending merge, and (for a conflict) a later edit. */
-function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file" | "line" | "blank-line" | "long-line" | "large-file-line"; duplicate?: boolean; path?: string } = {}) {
+function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file" | "line" | "blank-line" | "long-line" | "large-file-line"; duplicate?: boolean; path?: string; modeOnly?: boolean } = {}) {
   const root = tmpRoot();
   const originFixture = gitRepo({ bare: true, kind: "t6403-origin" });
   const origin = originFixture.dir;
@@ -816,7 +836,8 @@ function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file"
   writeFileSync(censusFile, clean);
   run(repoDir, "add", ".");
   run(repoDir, "commit", "--quiet", "-m", "green");
-  if (opts.addition === "file" || opts.addition === "empty-file") {
+  if (opts.modeOnly) chmodSync(censusFile, 0o755);
+  else if (opts.addition === "file" || opts.addition === "empty-file") {
     writeFileSync(join(repoDir, opts.path ?? "added.txt"), opts.addition === "file" ? "introduced by #10092\n" : "");
   } else if (opts.addition === "line") writeFileSync(censusFile, "recorded 33/53\nintroduced by #10092\n");
   else if (opts.addition === "blank-line") writeFileSync(join(repoDir, "census.txt"), `${clean}\n`);
