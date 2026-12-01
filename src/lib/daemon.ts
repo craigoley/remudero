@@ -8562,7 +8562,7 @@ export async function runDaemon(
     // picking up the next task. Neither check can interrupt a task already running (W1-T11).
     // W1-T15427: a signal drain in progress admits nothing more; the caller exits once it settles.
     if (signalStop) {
-      await signalStop.drained.catch(() => {});
+      await signalStop.drained.catch(() => { /* the loop only waits: onSignal (daemonCommand) records a rejected drain as daemon.signal_drain.failed */ });
       return summary("stopped", `${signalStop.signal} received; drained`);
     }
     const stopped = deps.checkStop?.();
