@@ -5606,3 +5606,32 @@ export function renderRatifyTelemetry(t: RatifyTelemetry): string {
     `Approved: ${t.approved} · Reframed: ${t.reframed} · Approval rate: ${pct}%${activity}`,
   ].join("\n");
 }
+
+export function missingAskTasks(plan: Plan, proposals: readonly Proposal[]): Set<string> {
+  const named = new Set<string>();
+  for (const proposal of proposals) {
+    const id = deriveTaskReferent(proposal.id) ?? mechanicalAskPurpose(proposal)?.taskId;
+    if (id !== undefined && !plan.byId.has(id)) named.add(id);
+  }
+  return named;
+}
+
+export function askTaskPlan(plan: Plan, proposals: readonly Proposal[], readCombined: () => Plan | undefined): Plan {
+  const named = missingAskTasks(plan, proposals);
+  if (named.size === 0) return plan;
+  const combined = readCombined();
+  const tasks = combined && combined !== plan ? [...named].sort().flatMap(id => combined.byId.get(id) ?? []) : [];
+  if (tasks.length === 0) return plan;
+  const ids = [...new Set(tasks.map(task => task.id))].sort().join("\0");
+  let byCombined = askTaskPlanMemo.get(plan);
+  if (!byCombined) askTaskPlanMemo.set(plan, byCombined = new WeakMap());
+  let byIds = byCombined.get(combined!);
+  if (!byIds) byCombined.set(combined!, byIds = new Map());
+  const cached = byIds.get(ids);
+  if (cached) return cached;
+  const composed = { tasks: [...plan.tasks, ...tasks], byId: new Map([...plan.byId, ...tasks.map(task => [task.id, task] as const)]) };
+  byIds.set(ids, composed);
+  return composed;
+}
+
+const askTaskPlanMemo = new WeakMap<Plan, WeakMap<Plan, Map<string, Plan>>>(); // FragmentMemo keys drafts by Plan identity
