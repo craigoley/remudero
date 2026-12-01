@@ -44,7 +44,7 @@ import { appendLedger, isSpawnInfraBlockedError, LEDGER_COST_TAG_INFRA } from ".
 import { prUrlKey } from "../../lib/ledger-carry.js";
 import { setDanglingRefRepairLog } from "../../lib/git-fetch-retry.js";
 import { systemClock } from "../../lib/clock.js";
-import { FIX_SELF_CHECK_EXTRA_TURNS, FIX_SELF_CHECK_TIMEOUT_MS, buildFixSelfCheckPrompt, decideFixSelfCheck, fixSelfCheckUnclearedLines, metCriteriaForFix, runBoundedFixSelfCheck, type FixSelfCheckDecision, type FixSelfCheckRunArgs, type FixSelfCheckRunResult } from "../../lib/fix-self-check.js";
+import { buildFixSelfCheckPrompt, decideFixSelfCheck, fixSelfCheckUnclearedLines, metCriteriaForFix, readSelfCheckBound, runBoundedFixSelfCheck, selfCheckBoundFields, selfCheckStalled, type FixSelfCheckDecision, type FixSelfCheckRunArgs, type FixSelfCheckRunResult } from "../../lib/fix-self-check.js";
 import { observeFeedbackInputs, type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
 import { observeAdmissionDisposition } from "../../lib/action-executor.js";
@@ -6062,19 +6062,24 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (!host.runFixSelfCheck || fixMode !== "reviewer-unmet" || acceptance.length === 0 || expectedHeadShaForPush === undefined ||
         expectedHeadShaForPush === (roundStartSha ?? priorHeadSha)) return;
       const priorReasons = visibleCriteria(judgedCriteria).map((c) => ({ criterionIndex: c.criterionIndex, met: c.met, reason: c.reason }));
+      // W1-T15529: the bound is measured from the fleet's completed checks, and the loop runs while the uncleared count falls.
+      const checkBound = readSelfCheckBound(dirname(deps.ledgerPath));
+      const timeoutMs = checkBound.boundMs;
+      let previousUncleared = Number.POSITIVE_INFINITY;
       for (let check = 1; ; check++) {
         const commitSha: string = expectedHeadShaForPush;
         const startedMs = systemClock.now();
-        const row = { round_id: roundId, pr_url: opts.prUrl, strike: attempt, head_sha: commitSha, attempt: check };
+        const row = { round_id: roundId, pr_url: opts.prUrl, strike: attempt, head_sha: commitSha, attempt: check,
+          ...selfCheckBoundFields(checkBound) };
         let decision: FixSelfCheckDecision;
         try {
           const checkPrompt = buildFixSelfCheckPrompt({ task: opts.task, prUrl: opts.prUrl, owner: opts.reviewBase.owner,
             repo: opts.reviewBase.repo, commitSha, priorReasons });
           const bound = new AbortController();
           const result = await runBoundedFixSelfCheck(host.runFixSelfCheck({ worktreePath: opts.worktreePath, commitSha,
-            prompt: checkPrompt, timeoutMs: FIX_SELF_CHECK_TIMEOUT_MS, signal: bound.signal, mount: opts.reviewBase.reviewerMount,
+            prompt: checkPrompt, timeoutMs, signal: bound.signal, mount: opts.reviewBase.reviewerMount,
             settingsFile: opts.settingsFile, config: opts.config, budgetUsd: opts.budgetUsd, runId: opts.runId, taskId: opts.taskId,
-          }), bound, FIX_SELF_CHECK_TIMEOUT_MS);
+          }), bound, timeoutMs);
           if (result.worker) additionalFixCostUsd += deps.account(result.worker).costUsd ?? 0;
           const headAfter = (await hostWorktreeGitAsync(opts.worktreePath, ["rev-parse", "HEAD"])).trim();
           if (headAfter !== commitSha) throw new Error(`the self-check moved the worktree head to ${headAfter}`);
@@ -6084,10 +6089,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             reason: String((error as Error)?.message ?? error).slice(0, 500), duration_ms: systemClock.now() - startedMs });
           return;
         }
+        const stalled = selfCheckStalled(decision, previousUncleared);
         deps.log("fix.self_check", { ...row, state: decision.state, criteria_total: decision.criteriaTotal,
           cleared_count: decision.clearedCount, uncleared_count: decision.unclearedIndices.length,
-          uncleared_indices: decision.unclearedIndices, duration_ms: systemClock.now() - startedMs });
-        if (decision.state === "clear" || check > FIX_SELF_CHECK_EXTRA_TURNS) return;
+          uncleared_indices: decision.unclearedIndices, duration_ms: systemClock.now() - startedMs,
+          ...(stalled ? { stopped: "no-progress" } : {}) });
+        if (decision.state === "clear" || stalled) return;
+        previousUncleared = decision.unclearedIndices.length;
         try {
           const turnReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}-self-check`,
             systemClock.now()), fixLaneBenchmarkWork(opts.task, deps.ledgerPath), { prUrl: opts.prUrl, roundId });
