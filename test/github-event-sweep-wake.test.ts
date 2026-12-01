@@ -970,9 +970,6 @@ async function withSignalDrainHome(body: (paths: { root: string; planPath: strin
   }
 }
 
-const signalLedgerRows = (root: string): SignalRow[] =>
-  readFileSync(join(root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line) as SignalRow);
-
 test("W1-T15427 criterion 1: a SIGTERM ledgers its exit, then holds the lock and the exit until the drain settles", async () => {
   await withSignalDrainHome(async ({ root, planPath }) => {
     const reRaised: NodeJS.Signals[] = [];
@@ -985,7 +982,8 @@ test("W1-T15427 criterion 1: a SIGTERM ledgers its exit, then holds the lock and
         const withdraw = deps.registerSignalDrain!(drain);
         (process as EventEmitter).emit("SIGTERM", "SIGTERM");
         assert.deepEqual(drainedWith, ["SIGTERM"]);
-        const exit = signalLedgerRows(root).find(r => r.step === "daemon.signal_exit");
+        const exit = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").trim().split("\n")
+          .map(line => JSON.parse(line) as SignalRow).find(r => r.step === "daemon.signal_exit");
         assert.equal(exit?.drain, "begun", "the exit row is ledgered before the drain, as a kill may end it");
         assert.deepEqual(reRaised, [], "the signal is not re-raised while the drain runs");
         assert.ok(existsSync(join(root, "state", "drain.lock")), "the drain lock is held through the drain");
