@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runSuitesShifted } from "#src/lib/gate-gardener.js";
@@ -56,48 +56,57 @@ const LISTED = [
   "test/the-sweeps-arm-decision-reads-no-ledger-union-on-the-loop.test.ts",
 ] as const;
 
-/** The listed suites in four groups, each about 49 s of serial run time in scripts/test-tier-manifest.json (the two
- *  44 s suites in different groups), so each group proof runs well inside the reviewer's 180 s per-proof bound and
- *  proof-discrimination's head and merge-base runs of every proof fit its job. Together they are exactly LISTED. */
+/** The listed suites in eight groups by serial run time in scripts/test-tier-manifest.json: each 44 s suite alone, the
+ *  rest about 18 s per group. OBSERVED 2026-12-01 (#21416): four groups run side by side, as proof-discrimination runs
+ *  its proofs, took up to 160 s each on 4 cores, too near the reviewer's 180 s per-proof bound. Together they are
+ *  exactly LISTED. */
 const GROUPS: readonly (readonly (typeof LISTED)[number][])[] = [
   [
-    "test/a-clean-pr-keeps-its-merge-facts-when-a-pass-reads-no-main-or-no-rollup.test.ts",
-    "test/inbox/an-open-prs-escalation-counts-on-its-own-task-row.test.ts",
-    "test/inbox/the-escalation-answer-walk-reads-only-issues-with-a-new-or-edited-comment.test.ts",
-    "test/sweep/a-dependency-hold-on-unchanged-inputs-is-not-judged-again.test.ts",
     "test/sweep/a-held-id-whose-holder-branch-is-gone-gets-the-gates-hand-off-line.test.ts",
   ],
   [
-    "test/a-board-commit-carries-the-lines-it-already-holds.test.ts",
-    "test/a-review-setup-refused-at-the-same-input-is-not-re-admitted-every-pass.test.ts",
     "test/sweep/a-light-pass-with-no-scope-decides-from-the-tick-reads-open-pr-views.test.ts",
+  ],
+  [
+    "test/sweep/the-open-pr-views-phase-finishes-in-under-a-minute.test.ts",
+  ],
+  [
+    "test/sweep/a-light-pass-decides-from-its-last-good-open-pr-list-when-the-read-fails.test.ts",
+    "test/sweep/scout-sweep-fix-child-refused.test.ts",
+    "test/the-sweeps-arm-decision-reads-no-ledger-union-on-the-loop.test.ts",
+  ],
+  [
+    "test/a-board-commit-carries-the-lines-it-already-holds.test.ts",
+    "test/fix-lane/a-harness-verdict-without-off-host-proof-never-holds-a-pull-request.test.ts",
+    "test/gardeners/a-re-observed-escalation-updates-one-rolling-observation-comment.test.ts",
+    "test/inbox/an-escalation-opens-with-what-is-needed-in-plain-words.test.ts",
+    "test/the-merge-time-judge-counts-off-the-daemon-loop.test.ts",
+  ],
+  [
+    "test/an-aborted-review-posts-no-binding-verdict.test.ts",
+    "test/console-api/the-inbox-list-shape-carries-list-fields-only.test.ts",
+    "test/fix-lane/a-fix-child-writes-how-long-each-step-before-its-admission-took.test.ts",
+    "test/inbox/the-escalation-answer-walk-reads-only-issues-with-a-new-or-edited-comment.test.ts",
     "test/sweep/a-queued-host-fix-dispatch-never-holds-its-key-unexplained.test.ts",
     "test/sweep/a-reviewer-code-requeue-posts-pending-only-on-a-pass-that-admits-its-review.test.ts",
   ],
   [
+    "test/a-clean-pr-keeps-its-merge-facts-when-a-pass-reads-no-main-or-no-rollup.test.ts",
     "test/a-refused-dependabot-pr-gets-a-full-review.test.ts",
-    "test/an-aborted-review-posts-no-binding-verdict.test.ts",
-    "test/console-api/the-inbox-list-shape-carries-list-fields-only.test.ts",
-    "test/gardeners/a-re-observed-escalation-updates-one-rolling-observation-comment.test.ts",
-    "test/inbox/an-escalation-opens-with-what-is-needed-in-plain-words.test.ts",
+    "test/gardeners/an-update-that-cannot-cure-a-crossing-is-never-repeated.test.ts",
     "test/review/a-review-s-pending-post-reads-its-pr-lifecycle-off-the-loop.test.ts",
-    "test/sweep/an-armed-re-judge-carries-a-clean-verdict-across-a-main-move-no-gate-reads.test.ts",
+    "test/sweep/a-dependency-hold-on-unchanged-inputs-is-not-judged-again.test.ts",
     "test/sweep/an-idle-light-pass-decides-from-the-tick-reads-open-pr-views.test.ts",
-    "test/sweep/scout-sweep-fix-child-refused.test.ts",
-    "test/sweep/the-open-pr-views-phase-finishes-in-under-a-minute.test.ts",
   ],
   [
+    "test/a-review-setup-refused-at-the-same-input-is-not-re-admitted-every-pass.test.ts",
     "test/fix-lane/a-fix-child-derives-only-its-own-task.test.ts",
     "test/fix-lane/a-fix-child-rereads-the-fleet-hold-at-its-claim-and-its-worker-start.test.ts",
-    "test/fix-lane/a-fix-child-writes-how-long-each-step-before-its-admission-took.test.ts",
-    "test/fix-lane/a-harness-verdict-without-off-host-proof-never-holds-a-pull-request.test.ts",
-    "test/gardeners/an-update-that-cannot-cure-a-crossing-is-never-repeated.test.ts",
     "test/github/a-codeql-configuration-not-found-warning-is-captured-and-re-observed-not-fixed.test.ts",
+    "test/inbox/an-open-prs-escalation-counts-on-its-own-task-row.test.ts",
     "test/review/a-setup-refusal-from-a-healed-tree-holds-the-review.test.ts",
     "test/review/the-daemon-accepts-a-hand-run-review-that-left-a-verifiable-record.test.ts",
-    "test/sweep/a-light-pass-decides-from-its-last-good-open-pr-list-when-the-read-fails.test.ts",
-    "test/the-merge-time-judge-counts-off-the-daemon-loop.test.ts",
-    "test/the-sweeps-arm-decision-reads-no-ledger-union-on-the-loop.test.ts",
+    "test/sweep/an-armed-re-judge-carries-a-clean-verdict-across-a-main-move-no-gate-reads.test.ts",
   ],
 ];
 
@@ -120,8 +129,15 @@ test("W1-T15072 criterion 1: the suites the census listed hold no counted stamp"
   assert.equal(control.population, 1);
 });
 
+/** Workers per leg: the host's cores, or the group when smaller. OBSERVED 2026-12-01 (#21416): one worker per suite on
+ *  both legs ran 22 processes for an 11-suite group (about 6.7 GB), and the proof-discrimination gate runs its proofs
+ *  side by side, so two groups at once took the 16 GB hosted runner down. More workers than cores add memory, not speed. */
+function workersFor(suites: readonly string[]): number {
+  return Math.max(1, Math.min(suites.length, availableParallelism()));
+}
+
 /** runSuitesShifted's own child (its batch, clock shift, judge and reporters), started at this test's priority with
- *  one worker per suite. OBSERVED 2026-11-27 (W1-T15078, #21093): the gardener's own run is niced and gets one worker
+ *  {@link workersFor} workers. OBSERVED 2026-11-27 (W1-T15078, #21093): the gardener's own run is niced and gets one worker
  *  on a loaded host, so a batch of suites ran one after another and outlasted the reviewer's proof bound. */
 const atTestPriority = (workers: number): NonNullable<NonNullable<Parameters<typeof runSuitesShifted>[3]>["execFile"]> => (command, args, options) => {
   const child = unwrapLowPriority(command, args);
@@ -129,7 +145,7 @@ const atTestPriority = (workers: number): NonNullable<NonNullable<Parameters<typ
 };
 
 /** The listed suites at the real clock, in a child started BEFORE the shifted batch and written to a file (never a
- *  pipe the blocked event loop would leave full), one worker per suite like the shifted batch. */
+ *  pipe the blocked event loop would leave full), with the shifted batch's worker count. */
 function realClockRun(suites: readonly string[]): Promise<{ code: number | null; tap: string }> {
   const dir = mkdtempSync(join(tmpdir(), "rmd-w1-t15072-"));
   const out = join(dir, "real-clock.tap"), fd = openSync(out, "w");
@@ -138,7 +154,7 @@ function realClockRun(suites: readonly string[]): Promise<{ code: number | null;
   // As the shifted child does: this run is not part of an enclosing coverage measurement.
   env.NODE_OPTIONS = (env.NODE_OPTIONS ?? "").replace(/(^|\s)--experimental-test-coverage(?=\s|$)/g, "$1").trim();
   if (!env.NODE_OPTIONS) delete env.NODE_OPTIONS;
-  const child = spawn(process.execPath, ["--test", `--test-concurrency=${suites.length}`, "--test-reporter=tap", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", ...suites],
+  const child = spawn(process.execPath, ["--test", `--test-concurrency=${workersFor(suites)}`, "--test-reporter=tap", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", ...suites],
     { cwd: REPO_ROOT, env, stdio: ["ignore", fd, fd] });
   closeSync(fd);
   return new Promise((done, fail) => {
@@ -151,7 +167,7 @@ function realClockRun(suites: readonly string[]): Promise<{ code: number | null;
 
 /** Each run names its measured peak in a static admission over a directory every copy on the host shares, so a flake
  *  screen's parallel copies wait for memory instead of starting together; the run itself is unchanged. */
-const RUN_PEAK_BYTES = 7 * 1024 ** 3; // MEASURED 2026-12-01: the largest group peaked near 6.7 GB over a 2 GB idle host
+const RUN_PEAK_BYTES = 3 * 1024 ** 3; // MEASURED 2026-12-01 on 4 cores: one group alone peaked at 2.5 GB over the idle host
 const ADMISSION_DIR = join(tmpdir(), "rmd-w1-t15072-shifted-suite-admission");
 
 /** One group, both legs at once: the real-clock child and runSuitesShifted's +7-day batch. */
@@ -162,7 +178,7 @@ async function assertGroupPassesNowAndInSevenDays(group: readonly (typeof LISTED
   let results: ReturnType<typeof runSuitesShifted>;
   try {
     const running = realClockRun(group);
-    results = runSuitesShifted(REPO_ROOT, group, 7, { execFile: atTestPriority(group.length) });
+    results = runSuitesShifted(REPO_ROOT, group, 7, { execFile: atTestPriority(workersFor(group)) });
     real = await running;
   } finally {
     admission.release();
@@ -177,14 +193,18 @@ async function assertGroupPassesNowAndInSevenDays(group: readonly (typeof LISTED
   assert.deepEqual([code, count("fail"), count("cancelled")], [0, 0, 0], `every suite passes at the real clock:\n${tap.slice(-2000)}`);
 }
 
-test("W1-T15072 criterion 6: the four groups are exactly the listed suites", () => {
+test("W1-T15072 criterion 10: the eight groups are exactly the listed suites", () => {
   const flat = GROUPS.flat();
-  assert.equal(GROUPS.length, 4);
+  assert.equal(GROUPS.length, 8);
   assert.equal(flat.length, new Set(flat).size, "no suite sits in two groups");
   assert.deepEqual([...flat].sort(), [...LISTED].sort());
 });
 
-test("W1-T15072 criterion 2: the listed suites of group 1 of 4 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[0]!, 1));
-test("W1-T15072 criterion 3: the listed suites of group 2 of 4 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[1]!, 2));
-test("W1-T15072 criterion 4: the listed suites of group 3 of 4 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[2]!, 3));
-test("W1-T15072 criterion 5: the listed suites of group 4 of 4 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[3]!, 4));
+test("W1-T15072 criterion 2: the listed suites of group 1 of 8 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[0]!, 1));
+test("W1-T15072 criterion 3: the listed suites of group 2 of 8 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[1]!, 2));
+test("W1-T15072 criterion 4: the listed suites of group 3 of 8 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[2]!, 3));
+test("W1-T15072 criterion 5: the listed suites of group 4 of 8 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[3]!, 4));
+test("W1-T15072 criterion 6: the listed suites of group 5 of 8 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[4]!, 5));
+test("W1-T15072 criterion 7: the listed suites of group 6 of 8 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[5]!, 6));
+test("W1-T15072 criterion 8: the listed suites of group 7 of 8 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[6]!, 7));
+test("W1-T15072 criterion 9: the listed suites of group 8 of 8 pass now and seven days from now", { timeout: 600_000 }, () => assertGroupPassesNowAndInSevenDays(GROUPS[7]!, 8));
