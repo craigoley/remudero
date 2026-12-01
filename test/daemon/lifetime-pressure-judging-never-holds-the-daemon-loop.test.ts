@@ -26,14 +26,16 @@ function deferred<T>() {
 const result = (id: string): RunResult => ({ taskId: id, runId: id, merged: false, verdict: "no_pr", costUsd: 0 });
 
 /** A daemon whose pressured tasks' judgings each wait on their own deferred; `pressured` names who is signaled. */
-function harness(opts: { pressured: Set<string>; judge?: (ids: string[]) => Promise<void>; extra?: () => Partial<DaemonDeps>; laneCount?: number; max?: number; boundMs?: number }) {
+function harness(opts: { pressured: Set<string>; ids?: readonly string[]; expedite?: boolean; judge?: (ids: string[]) => Promise<void>;
+  extra?: (rows: ReadonlyArray<Record<string, unknown>>) => Partial<DaemonDeps>; laneCount?: number; max?: number; boundMs?: number }) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15435-`));
   scratch.push(root);
   const planPath = join(root, "tasks.yaml");
-  writeFileSync(planPath, ["A", "B"].map((id) =>
-    `- id: ${id}\n  title: ${id}\n  repo: remudero\n  type: implement\n  verify: auto\n  depends_on: []\n  status: queued\n  files: [src/${id}.ts]\n`).join(""));
+  writeFileSync(planPath, (opts.ids ?? ["A", "B"]).map((id) =>
+    `- id: ${id}\n  title: ${id}\n  repo: remudero\n  type: implement\n  verify: auto\n  depends_on: []\n  status: queued\n  files: [src/${id}.ts]\n` +
+    (opts.expedite && opts.pressured.has(id) ? "  expedite: an operator ruling\n" : "")).join(""));
   const rows: Array<Record<string, unknown>> = [];
-  const judgings: Array<{ ids: string[]; done: ReturnType<typeof deferred<void>> }> = [];
+  const judgings: Array<{ ids: string[]; done: ReturnType<typeof deferred<void>>; atRow: number }> = [];
   const state = { stop: false, now: Date.now() };
   const deps: DaemonDeps = {
     ...hostIndependentDaemonDeps(),
@@ -44,7 +46,7 @@ function harness(opts: { pressured: Set<string>; judge?: (ids: string[]) => Prom
     onLifetimePressure: async (tasks) => {
       const ids = tasks.map((task) => task.id).sort();
       const done = deferred<void>();
-      judgings.push({ ids, done });
+      judgings.push({ ids, done, atRow: rows.length });
       if (opts.judge) return opts.judge(ids);
       await done.promise;
     },
@@ -52,10 +54,14 @@ function harness(opts: { pressured: Set<string>; judge?: (ids: string[]) => Prom
     sleep: async () => { state.now += 60_000; await delay(1); },
     runOne: async (id) => result(id),
     log: (step, extra) => { rows.push({ step, ...extra }); },
-    ...opts.extra?.(),
+    ...opts.extra?.(rows),
   };
   const run = runDaemon(loadPlan(planPath), deps, { laneCount: opts.laneCount ?? 2, pollIntervalMs: 5, ...(opts.max === undefined ? {} : { max: opts.max }),
     ...(opts.boundMs === undefined ? {} : { sweepWallClockBoundMs: opts.boundMs }) });
+  // The stop bound's timer is unref'd and a judge here waits on a bare promise, so nothing else holds the event loop
+  // open while a run waits on its judging: this handle does, until the run returns.
+  const keepAlive = setInterval(() => {}, 1_000);
+  void run.finally(() => clearInterval(keepAlive)).catch(() => {});
   const ticks = () => rows.filter((row) => row.step === "daemon.tick").length;
   const finish = async (): Promise<void> => {
     state.stop = true;
@@ -69,8 +75,8 @@ const waitFor = async (done: () => boolean): Promise<void> => { for (let i = 0; 
 
 test("W1-T15435 a tick does not wait for a running lifetime-pressure judge", async () => {
   // Every flush site calls the loop's one flush, which starts the judging and returns void: no site can await the
-  // judge through it. The settle, idle and governor-deferred selection flushes are driven here and in the next two
-  // tests; the target-job reservation flush (W1-T14600) calls the same void flush.
+  // judge through it. The settle flush and the target-job reservation flush are driven here; the idle and the
+  // governor-deferred selection flushes in the two tests after it, whose titles extend this one.
   const h = harness({ pressured: new Set(["A", "B"]) });
   try {
     await waitFor(() => h.judgings.length > 0);
@@ -80,6 +86,51 @@ test("W1-T15435 a tick does not wait for a running lifetime-pressure judge", asy
     assert.ok(h.ticks() >= ticksAtJudging + 3, `the loop keeps ticking while the judging runs (${ticksAtJudging} -> ${h.ticks()})`);
   } finally {
     await h.finish();
+  }
+  // The target-job reservation flush (W1-T14600). Two run children that never settle hold two of three lanes. A
+  // reservation tick admits no core task (its budget leaves the job's lane free), so it selects nothing and signals no
+  // pressure itself: what its flush judges was signaled by an earlier tick that did not flush. Tick 1 is such a tick: a
+  // WIP-only hold opens it to the expedited tasks A and B, both signaled and both skipped for their open PRs, and an
+  // empty expedite-only selection paces with no flush. From tick 2 a native target job is pending and the WIP limit is
+  // 2, so each tick reserves the last lane for the job and flushes before it paces: the first one starts the judging of
+  // A and B, which never settles, and the loop must keep reserving and pacing while it runs.
+  const job = { taskId: "WRECK-T1", origin: "product:prd_w1t15435/pbuild_reserve", repo: "wreckterra" };
+  const childrenRun = deferred<RunResult>();
+  const child = (id: string) => ({ started: true, runId: `${id}-child`, taskId: id, dir: "/nonexistent", pid: 0, settled: childrenRun.promise,
+    abort: async () => ({}), acknowledge: () => {} });
+  const reserved = harness({ pressured: new Set(["A", "B"]), ids: ["A", "B", "CORE-A", "CORE-B"], expedite: true, laneCount: 3, extra: (rows) => {
+    const firstTick = () => rows.filter((row) => row.step === "daemon.tick").length <= 1;
+    return {
+      adoptRunChildren: () => [child("CORE-A"), child("CORE-B")] as unknown as ReturnType<NonNullable<DaemonDeps["adoptRunChildren"]>>,
+      isOpenPr: (id: string) => (id === "A" || id === "B" ? 7 : undefined),
+      readExpeditePastWipHistory: async () => [],
+      checkQueueGovernor: () => (firstTick()
+        ? { deferred: true, tier: "growing", pressureHeld: false, measuredBound: 3, observedOpenCount: 3, wipLimit: 3 } : undefined),
+      readQueueAdmission: () => ({ wipLimit: firstTick() ? 3 : 2, observedOpenCount: 0 }),
+      pendingTargetJobs: () => (firstTick() ? [] : [job]),
+      runTargetJob: async () => { throw new Error("no lane is free for the job"); },
+      runOne: async () => { throw new Error("no core task is admitted"); },
+    };
+  } });
+  const holds = () => reserved.rows.filter((row) => row.reserved_for_target_job === job.origin).length;
+  try {
+    await waitFor(() => reserved.judgings.length > 0);
+    assert.deepEqual(reserved.judgings[0]?.ids, ["A", "B"], "reservation flush: it hands both pressured tasks to the judging");
+    const startedAt = reserved.judgings[0]!.atRow;
+    const tickHead = reserved.rows.slice(0, startedAt).map((row) => row.step).lastIndexOf("daemon.tick");
+    const startingTick = reserved.rows.slice(tickHead, startedAt);
+    assert.ok(startingTick.some((row) => row.step === "target_job.capacity_deferred" && row.reason === "no free lane")
+      && startingTick.some((row) => row.reserved_for_target_job === job.origin),
+      `positive control: the tick that started the judging reserved a lane for the job: ${JSON.stringify(startingTick.map((row) => row.step))}`);
+    assert.ok(!startingTick.some((row) => row.step === "daemon.idle" || row.step === "dispatch.lifetime_pressure"),
+      "positive control: that tick signaled no pressure and took no idle flush; the reservation flush started the judging");
+    const at = holds();
+    await waitFor(() => holds() >= at + 3);
+    assert.ok(holds() >= at + 3, `reservation flush: the loop keeps reserving and pacing while the judging runs (${at} -> ${holds()})`);
+    assert.equal(reserved.judgings.length, 1, "reservation flush: the running judging is not started again");
+  } finally {
+    childrenRun.resolve(result("CORE"));
+    await reserved.finish();
   }
 });
 
@@ -97,13 +148,13 @@ async function keepsTicking(h: ReturnType<typeof harness>, progress: () => numbe
   }
 }
 
-test("W1-T15435 a judging started at the idle selection flush never holds the next tick", async () => {
+test("W1-T15435 a tick does not wait for a running lifetime-pressure judge started at the idle selection flush", async () => {
   // Every task has an open PR: nothing is dispatched, so the nothing-runnable flush starts the judging.
   const h = harness({ pressured: new Set(["A", "B"]), extra: () => ({ isOpenPr: () => 7, runOne: async () => { throw new Error("nothing is dispatched"); } }) });
   await keepsTicking(h, () => h.rows.filter((row) => row.step === "dispatch.skipped" && row.reason === "open-pr").length, "idle flush");
 });
 
-test("W1-T15435 a judging started at the governor-deferred selection flush never holds the next tick", async () => {
+test("W1-T15435 a tick does not wait for a running lifetime-pressure judge started at the governor-deferred selection flush", async () => {
   // The tick's gate reading admits, and the fresh per-candidate reading defers: no candidate is admitted.
   let reads = 0;
   const h = harness({ pressured: new Set(["A", "B"]), extra: () => ({
@@ -183,6 +234,28 @@ test("W1-T15435 a detached lifetime-pressure judge that throws still writes its 
   assert.ok(rejected, "runDaemon returned only after the late judge settled");
   assert.deepEqual(bounded.rows.filter((row) => row.step === "dispatch.lifetime_pressure.failed").map((row) => [row.tasks, row.error]),
     [[["A"], "judge refused late"]], "the late failure is reported before the run returns");
+  // A judge that outlives the stop bound and rejects afterwards, while the process lives on (the review drain keeps it
+  // up after STOP): the bound names that invocation once, and its own late rejection writes no second row. Driven for a
+  // bounded run and for an operator STOP.
+  for (const end of ["max", "stop"] as const) {
+    const late = deferred<void>();
+    let lateRejected = false;
+    const outlived = harness({ pressured: new Set(["A"]), boundMs: 20, ...(end === "max" ? { max: 1 } : {}),
+      judge: () => late.promise.then(() => { lateRejected = true; throw new Error("judge refused after the bound"); }) });
+    if (end === "stop") {
+      await waitFor(() => outlived.judgings.length > 0);
+      await outlived.finish();
+    }
+    assert.equal((await outlived.run).stopReason, end === "max" ? "max_reached" : "stopped", `${end}: positive control: the run ended`);
+    assert.equal(outlived.judgings.length, 1, `${end}: positive control: one judge invocation`);
+    late.resolve();
+    await waitFor(() => lateRejected);
+    await delay(20);
+    assert.ok(lateRejected, `${end}: positive control: the judge rejected after the run returned`);
+    const outlivedRows = outlived.rows.filter((row) => row.step === "dispatch.lifetime_pressure.failed");
+    assert.deepEqual(outlivedRows.map((row) => [row.tasks, row.error]), [[["A"], "still judging at the 20 ms stop bound; left unjudged"]],
+      `${end}: exactly one failed row for one judge invocation`);
+  }
 });
 
 test("W1-T15435 a bounded run waits for a detached judge that rejects after the loop returns", async () => {

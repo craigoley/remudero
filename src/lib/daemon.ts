@@ -5064,18 +5064,26 @@ export function createDetachedLifetimePressure(
   flush: (pending: Map<string, Task>) => Promise<void> | undefined;
   /** Settles once every judging started so far has settled (and reported its failure, if it threw). */
   settled: () => Promise<void>;
+  /** Claims the one failed row of each judging still running and returns their task lists, one per invocation, for the
+   *  stop bound to name; a judging claimed here writes no row of its own when it later rejects. */
+  abandon: () => string[][];
 } {
   const judging = new Set<string>();
-  const running = new Set<Promise<void>>();
+  // W1-T15435 C4: one judging invocation writes at most one failed row. Its entry is the claim on that row, taken by
+  // whichever comes first: its own rejection, or the stop bound naming it while it still runs.
+  const running = new Map<Promise<void>, { tasks: readonly Task[]; reported: boolean; done: boolean }>();
   const flush = (pending: Map<string, Task>): Promise<void> | undefined => {
     if (pending.size === 0 || hook === undefined) return undefined;
     const tasks = [...pending.values()].filter((task) => !judging.has(task.id));
     if (tasks.length === 0) return undefined;
     for (const task of tasks) { pending.delete(task.id); judging.add(task.id); }
+    const invocation = { tasks, reported: false, done: false };
     const run = (async () => {
       try {
         await hook(tasks);
       } catch (error) {
+        if (invocation.reported) return;
+        invocation.reported = true;
         try {
           log("dispatch.lifetime_pressure.failed", {
             tasks: tasks.map((task) => task.id),
@@ -5085,15 +5093,25 @@ export function createDetachedLifetimePressure(
           // A failed report cannot reach the loop: the judging is detached and its tasks are signaled again.
         }
       } finally {
+        invocation.done = true;
         for (const task of tasks) judging.delete(task.id);
       }
     })();
-    running.add(run);
+    running.set(run, invocation);
     void run.finally(() => running.delete(run));
     return run;
   };
-  const settled = async (): Promise<void> => { while (running.size > 0) await Promise.all([...running]); };
-  return { judging, flush, settled };
+  const settled = async (): Promise<void> => { while (running.size > 0) await Promise.all([...running.keys()]); };
+  const abandon = (): string[][] => {
+    const named: string[][] = [];
+    for (const invocation of running.values()) {
+      if (invocation.reported || invocation.done) continue;
+      invocation.reported = true;
+      named.push(invocation.tasks.map((task) => task.id));
+    }
+    return named;
+  };
+  return { judging, flush, settled, abandon };
 }
 
 /** W1-T12057: appends one `github.pace.loop_wait` row for each wait the gh pacer or the read cadence
@@ -6035,8 +6053,9 @@ export async function runDaemon(
         new Promise<boolean>((resolve) => { bound = setTimeout(() => resolve(true), sweepWallClockBoundMs); bound.unref?.(); }),
       ]);
       clearTimeout(bound);
-      if (outlived) report("dispatch.lifetime_pressure.failed", {
-        tasks: [...lifetimePressure.judging], error: `still judging at the ${sweepWallClockBoundMs} ms stop bound; left unjudged`,
+      // One row per judging still running, and that judging's own later rejection adds none (W1-T15435 C4).
+      if (outlived) for (const tasks of lifetimePressure.abandon()) report("dispatch.lifetime_pressure.failed", {
+        tasks, error: `still judging at the ${sweepWallClockBoundMs} ms stop bound; left unjudged`,
       });
     }
     await closeOwnedServices(report);
