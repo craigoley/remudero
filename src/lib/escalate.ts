@@ -873,7 +873,7 @@ export interface EscalationJudgeVerdict {
   reason: string;
   /** W1-T15393: the one-line constraint the next fix round carries; present only on `answer`. */
   constraint?: string;
-  /** W1-T15393: the constraint's declared kind (escalation-triage.ts `FLEET_ANSWER_KINDS`); present only on `answer`. */
+  /** W1-T15393: the constraint's declared kind; present only on `answer`. */
   constraintKind?: string;
 }
 
@@ -1668,8 +1668,7 @@ export function openEscalationStandDownReason(
   redCheckNames?: readonly string[],
   pendingAnswer?: { spent?: true; fleetOnly?: true },
 ): { reason: string } | undefined {
-  // W1-T15393: only an operator's answer releases an open needs-human question. A fleet answer opens its issue as a
-  // fleet notice, so a needs-human issue here is the operator's relabel: the advertised override, which revokes it.
+  // W1-T15393: a fleet-only answer never releases needs-human; that label is the operator's override.
   if (pendingAnswer && !pendingAnswer.spent && !pendingAnswer.fleetOnly) return undefined;
   if (!candidate) return undefined; // nothing open on this key — the ordinary path
   // The sweep writes the question immediately after its clarification context paragraph.
@@ -2404,8 +2403,7 @@ export async function triageExistingEscalation(
   });
 }
 
-/** W1-T15393: answerability is birth-only metadata. Stale-issue rejudging must not offer a second
- *  answer after the issue already exists in front of the operator. */
+/** W1-T15393: answerability is birth-only; a stale rejudge never offers a second answer. */
 export function escalationForExistingIssue(e: Escalation): Escalation {
   const { answerable: _offeredAtBirthOnly, ...existing } = e;
   return existing;
