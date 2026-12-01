@@ -1187,7 +1187,11 @@ function reviewSignatureSpans(source: string, signature: readonly string[], expa
       }
       break;
     }
-    spans.push({ start: start + 1, end: end + 1 });
+    // Console presentation in the same branch does not determine the recorded reason.
+    for (let at = start; at <= end; at++) {
+      if (at !== index && /^\s*console\.(?:error|warn|info|log|debug)\(\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\s*\);\s*$/.test(lines[at]!)) continue;
+      spans.push({ start: at + 1, end: at + 1 });
+    }
   }
   return spans;
 }
@@ -1290,12 +1294,10 @@ function signatureImports(path: string, source: string, signature: readonly stri
   return reviewImportedBindings(path, source, reasonWords);
 }
 
-/** Imports used to reach a setup refusal include the failing setup attempt in its try/catch,
- *  while the reason itself is logged in the catch. Keep the dependency slice bounded to that
- *  branch so unrelated imports in the large review command do not become blame candidates. */
-function setupSignatureImports(path: string, source: string, signature: readonly string[]): ReviewDependency[] {
-  const lines = source.split("\n");
-  const contexts: string[] = [];
+/** A setup refusal is logged in the catch, while the failing calls are in the try. */
+function setupSignatureAttempts(source: string, signature: readonly string[]) {
+  const lines = stripComments(source, { keepLines: true }).split("\n");
+  const contexts = new Map<number, { start: number; catchStart: number; end: number }>();
   for (const [index, line] of lines.entries()) {
     if (!emitsReviewSignature(line, signature)) continue;
     let start = -1;
@@ -1312,8 +1314,14 @@ function setupSignatureImports(path: string, source: string, signature: readonly
       end = after;
       if (lines[after]!.trim() === "}" && lines[after]!.length - lines[after]!.trimStart().length === catchIndent) break;
     }
-    if (index >= catchIndex && index <= end) contexts.push(lines.slice(start, end + 1).join("\n"));
+    if (index >= catchIndex && index <= end) contexts.set(start, { start: start + 1, catchStart: catchIndex + 1, end: end + 1 });
   }
+  return [...contexts.values()];
+}
+
+function setupSignatureImports(path: string, source: string, signature: readonly string[]): ReviewDependency[] {
+  const lines = source.split("\n");
+  const contexts = setupSignatureAttempts(source, signature).map(({ start, end }) => lines.slice(start - 1, end).join("\n"));
   const words = new Set(maskLiterals(stripComments(contexts.join("\n"))).match(/[A-Za-z_$][\w$]*/g) ?? []);
   return reviewImportedBindings(path, source, words);
 }
@@ -1572,7 +1580,11 @@ function directReviewEmitterSpans(path: string, source: string, signature: reado
     ...runTaskLiteralEmitterSpans(source, signature),
   ];
   if (path === REQUIRED_SEMANTIC_POLICY) return semanticPolicyEmitterSpans(source, signature);
-  return reviewSignatureSpans(source, signature, path !== REVIEW_HELPERS);
+  const spans = reviewSignatureSpans(source, signature, path !== REVIEW_HELPERS);
+  if (path === REVIEW_COMMAND) {
+    for (const { start, catchStart } of setupSignatureAttempts(source, signature)) spans.push({ start, end: catchStart - 1 });
+  }
+  return spans;
 }
 
 /** A legacy run-task refusal can be emitted directly from a guard over metadata defaults. Include

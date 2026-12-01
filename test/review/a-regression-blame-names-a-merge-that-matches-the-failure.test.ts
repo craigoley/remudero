@@ -173,6 +173,49 @@ test("W1-T15039 criterion 1 class: setup refusal follows the failing module impo
   assert.deepEqual(reverts, [mountChange]);
 });
 
+test("W1-T15039 criterion 1 class: setup refusals reach the validation call's arguments", async (t) => {
+  const reason = "semantic-setup-unavailable";
+  const repo = gitRepo({ scope: t });
+  const reviewer = (path: string) => [
+    fixtureImport("validateWorkerSettingsFile", "settings.js", ["..", "..", "lib"].join("/")),
+    "export function review(settingsFile) {",
+    "  try {",
+    `    validateWorkerSettingsFile(${path});`,
+    "  } catch (error) {",
+    `    log("review.semantic_setup_refused", { reason: "${reason}" });`,
+    "  }",
+    "}",
+  ].join("\n");
+  const healthy = commit(repo, "validate the generated settings file (#190)", {
+    [classifier]: `export function classify(input) { return input.setupFailed ? { reason: "${reason}" } : {}; }`,
+    [command]: reviewer("settingsFile"),
+    [review]: reviewerLibrary(["core"]),
+  });
+  commit(repo, "edit a registry unrelated to setup (#191)", { [review]: reviewerLibrary(["core", "console"]) });
+  const regressed = commit(repo, "validate an empty path instead (#192)", { [command]: reviewer('""') });
+  assert.equal((await findOffendingMerge(async (args) => repo.git(...args), healthy, regressed, [reason]))?.sha, regressed);
+});
+
+test("W1-T15039 criterion 2 class: console wording does not change a recorded metadata refusal", async (t) => {
+  const reason = "head-task-metadata-unavailable";
+  const repo = gitRepo({ scope: t });
+  const reviewer = (message: string) => [
+    "export function review(input) {",
+    "  if (!input.metadata) {",
+    `    log("review.semantic_setup_refused", { reason: "${reason}" });`,
+    `    console.error(${JSON.stringify(message)});`,
+    "    return 2;",
+    "  }",
+    "}",
+  ].join("\n");
+  const healthy = commit(repo, "record missing metadata separately from console wording (#193)", {
+    [classifier]: `export function classify(input) { return input.missing ? { reason: "${reason}" } : {}; }`,
+    [command]: reviewer("Metadata is unavailable; review did not run."),
+  });
+  const wording = commit(repo, "clarify the console message (#194)", { [command]: reviewer("Review needs the task metadata; see the ledger.") });
+  assert.equal(await findOffendingMerge(async (args) => repo.git(...args), healthy, wording, [reason]), undefined);
+});
+
 test("W1-T15039 criterion 1 class: an earlier assignment can change the semantic refusal guard", async (t) => {
   const repo = gitRepo({ scope: t });
   const policy = (verdicts: string) => [
