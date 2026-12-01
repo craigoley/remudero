@@ -2,11 +2,11 @@
 // reviewer-health shadow does (no claim, status, comment or arm) and writes a decision record. The App key never leaves
 // the posting host, whose `--post-record` (W1-T15439) re-checks the head and reviewer code before it posts.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, writeSync as fsWriteSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, writeSync as fsWriteSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 
-import { pinnedPrDiffSource, REVIEW_CODE_SHA_AT_LOAD, reviewCommand, writeRecordOnlyReview } from "#src/cli/commands/review.js";
+import { hostedProofDecisionDigest, pinnedPrDiffSource, REVIEW_CODE_SHA_AT_LOAD, reviewCommand, writeRecordOnlyReview } from "#src/cli/commands/review.js";
 import { appendLedgerWhole } from "#src/lib/ledger.js";
 import { fetchPrDiff, type PrDiffSource } from "#src/lib/pr-diff.js";
 import { reviewInputDigest } from "#src/lib/review.js";
@@ -24,6 +24,9 @@ import {
 } from "#src/lib/review-record.js";
 import { fixedClock } from "#src/lib/clock.js";
 import { makeTempDir } from "#src/lib/tmp.js";
+import { runReview } from "#src/run-task.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const HEAD = "c".repeat(40);
@@ -137,6 +140,72 @@ test("W1-T15438 a record-only review whose judge withheld the verdict exits 2 an
   assert.ok(heldRead.ok);
   assert.equal(heldRead.record.withheld, "identical review decision is already in flight");
   assert.deepEqual(held.causes, ["record-withheld"]);
+});
+
+// Finding A (hand review of 016d60c0a): judgeReview withholds a verdict whose only defect is an unreadable task-id
+// reservation (taskIdOwnershipWithheld). The shadow stops before the hold that honours it, so the record-only path must
+// carry it: a real git read that fails, a real judge, the real shadow return, then the record. Never a postable failure.
+test("W1-T15438 a record-only review whose judge withheld the verdict exits 2 and records why: an unreadable reservation", async (t) => {
+  const origin = gitRepo({ bare: true, kind: "t15438-origin" });
+  const work = gitRepo({ kind: "t15438-work" });
+  t.after(() => { origin.cleanup(); work.cleanup(); });
+  writeFileSync(join(work.dir, "README"), "fixture\n");
+  work.git("add", ".");
+  work.git("commit", "-qm", "c0");
+  work.git("remote", "add", "origin", origin.dir);
+  work.git("push", "-q", "origin", "HEAD:main");
+  work.git("fetch", "-q", "origin");
+  const branch = "run-W1-T99001-1";
+  work.git("checkout", "-qb", branch);
+  const shard = "plan/tasks.d/W1-T99001-a-fixture.yaml";
+  mkdirSync(join(work.dir, "plan", "tasks.d"), { recursive: true });
+  writeFileSync(join(work.dir, shard), '- id: W1-T99001\n  title: "t"\n');
+  writeFileSync(join(work.dir, "changed.ts"), "export const changed = true;\n");
+  work.git("add", ".");
+  work.git("commit", "-qm", "c1");
+  // The reservation's remote is gone: its ls-remote fails, so the id's ownership reads unknown.
+  work.git("remote", "set-url", "origin", join(work.dir, "gone"));
+  const headSha = work.git("rev-parse", "HEAD");
+  const prUrl = "https://github.com/acme/remudero/pull/1";
+  const diff = [`diff --git a/${shard} b/${shard}`, "new file mode 100644", "--- /dev/null", `+++ b/${shard}`, "@@ -0,0 +1,2 @@",
+    "+- id: W1-T99001", '+  title: "t"', "diff --git a/changed.ts b/changed.ts", "new file mode 100644", "--- /dev/null",
+    "+++ b/changed.ts", "@@ -0,0 +1 @@", "+export const changed = true;", ""].join("\n");
+  const shim = ghShim([
+    { when: "pulls/", stdout: JSON.stringify({ number: 1, html_url: prUrl, updated_at: "t", body: "changed", state: "open", head: { ref: branch, sha: headSha } }) },
+    { when: "pr diff", stdout: diff },
+    { when: "pr view", stdout: '{"state":"OPEN"}' },
+    { when: "api ", stdout: "{}" },
+  ], { kind: "t15438-gh" });
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${shim.dir}:${oldPath}`;
+  t.after(() => { process.env.PATH = oldPath; rmSync(shim.dir, { recursive: true, force: true }); });
+  const steps: string[] = [];
+  const result = await runReview({
+    owner: "acme", repo: "remudero", prUrl, shadow: true, headRefName: branch,
+    task: { id: "W1-T99001", files: [shard, "changed.ts"], acceptance: [{ claim: "the shard exists", proof: `grep: W1-T99001 in ${shard}` }] },
+    report: "changed", settingsFile: join(work.dir, "settings.json"), config: { root: work.dir, claudeBin: "/unused" } as never,
+    log: (step: string) => { steps.push(step); }, say: () => {}, account: (worker: unknown) => worker,
+    spawnReviewer: false, headCheckoutDir: work.dir, ledgerPath: join(work.dir, "ledger.ndjson"), runId: "t15438-shadow",
+    disarm: () => "not-armed" as const, arm: () => ({ armed: false, reason: "test" }),
+  } as never) as ShadowReviewResult;
+  // Positive control: the judge withheld for the unreadable reservation alone, and the shadow judged and stopped.
+  assert.match(String(result.taskIdOwnershipWithheld), /reservation unreadable \(UNKNOWN\): ls-remote failed — verdict withheld/,
+    JSON.stringify({ summary: result.summary, ownership: result.taskIdOwnership }));
+  assert.ok(steps.includes("review.shadow_verdict") && !steps.includes("review.post_refused"), JSON.stringify(steps));
+  assert.equal(result.verdictWithheld, result.taskIdOwnershipWithheld, "the shadow's return keeps the judge's withhold");
+  const r = recordRun({ result, hashedHeadSha: headSha, rereadHeadSha: () => headSha });
+  assert.equal(await r.run, 2);
+  assert.deepEqual(r.causes, ["record-withheld"]);
+  const read = readReviewDecisionRecord(r.path, requestFor(headSha));
+  assert.ok(read.ok, JSON.stringify(read));
+  assert.equal(read.record.withheld, result.taskIdOwnershipWithheld);
+  assert.deepEqual(r.rows.map((row) => [row.step, row.written, row.withheld]), [[REVIEW_RECORDED_STEP, true, result.taskIdOwnershipWithheld]]);
+  // The no-publication label never masks the judge's withhold, whoever hands the record a result.
+  const labelled = recordRun({ result: shadowResult({ state: "failure", taskIdOwnershipWithheld: "id W1-T1 reservation unreadable",
+    verdictWithheld: SHADOW_NO_PUBLICATION }) });
+  assert.equal(await labelled.run, 2);
+  const labelledRead = readReviewDecisionRecord(labelled.path, REQUEST);
+  assert.ok(labelledRead.ok && labelledRead.record.withheld === "id W1-T1 reservation unreadable", JSON.stringify(labelledRead));
 });
 
 test("W1-T15438 a record-only review records stale reviewer code so the posting host can refuse it", async () => {
@@ -321,6 +390,27 @@ test("W1-T15438 a decision record with a missing or malformed field is refused, 
   const nulls = structuredClone(good);
   nulls.evaluator_provenance = null;
   assert.ok(parseReviewDecisionRecord(JSON.stringify(nulls), REQUEST).ok, "a record with no provenance at all says so with null");
+});
+
+// Finding B (hand review of 016d60c0a): a hosted-proof receipt binds the decision digest as bare sha-256 hex. The record
+// a record-only run writes with it is valid and parses; any other unversioned or malformed digest is still refused.
+test("W1-T15438 a decision record with a missing or malformed field is refused, naming it: a hosted-proof digest is bare hex", async () => {
+  const hosted = hostedProofDecisionDigest(DECISION, { generation: 1, files: ["test/x.test.ts"] });
+  assert.match(hosted, /^[0-9a-f]{64}$/, "positive control: the hosted-proof digest is bare hex");
+  const r = recordRun({ result: shadowResult({ reviewDecisionDigest: hosted }) });
+  assert.equal(await r.run, 0);
+  const read = readReviewDecisionRecord(r.path, REQUEST);
+  assert.ok(read.ok, JSON.stringify(read));
+  assert.equal(read.record.review_decision_digest, hosted);
+  const good = JSON.parse(readFileSync(r.path, "utf8")) as Row;
+  for (const bad of [hosted.slice(1), hosted.toUpperCase(), `${hosted}0`, `:${hosted}`, `v2:${hosted.slice(1)}`, ` ${hosted}`]) {
+    const read = parseReviewDecisionRecord(JSON.stringify({ ...good, review_decision_digest: bad }), REQUEST);
+    assert.equal(read.ok, false, bad);
+    assert.match(read.ok ? "" : read.reason, /review_decision_digest is neither null nor a digest/, bad);
+  }
+  // The input digest stays versioned: a bare one is refused.
+  const input = parseReviewDecisionRecord(JSON.stringify({ ...good, review_input_digest: hosted }), REQUEST);
+  assert.match(input.ok ? "" : input.reason, /review_input_digest is not a sha-256 hex digest/);
 });
 
 let fixturePath: string | undefined;

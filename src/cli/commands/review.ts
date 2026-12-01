@@ -19,7 +19,7 @@ import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmD
 import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/composition-root.js";
 import { writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
 import { SPECIALIST_TOOLS } from "../../lib/specialist-panel.js";
-import { REVIEW_POST_RECORD_FLAG, REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, SHADOW_NO_PUBLICATION, readReviewDecisionRecord, recordedDecisionRefusal, recordedReviewerCodeRefusal, reviewDecisionRecord, writeReviewDecisionRecord, type ReviewDecisionRecord, type ReviewDecisionRequest, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
+import { REVIEW_POST_RECORD_FLAG, REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, readReviewDecisionRecord, recordWithheldReason, recordedDecisionRefusal, recordedReviewerCodeRefusal, reviewDecisionRecord, shadowVerdictWithheld, writeReviewDecisionRecord, type ReviewDecisionRecord, type ReviewDecisionRequest, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
 import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, loadedReviewerCodeSha, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
 import { isCalibrationCaseOf, reviewerModelPin } from "../../lib/reviewer-calibration.js";
 import { withTempDir } from "../../lib/tmp.js";
@@ -1885,11 +1885,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   });
   let decisionDigest = reviewerImageDecisionDigest(requiredSemanticDecisionDigest(preparedDecision.decisionDigest,
     args.requireSemanticReview === true), { headSha, runtimeImageSha, requeues });
-  if (hostedProofs?.receipt !== undefined) {
-    decisionDigest = createHash("sha256").update(JSON.stringify({
-      decisionDigest, hostedProofReceipt: hostedProofs.receipt,
-    })).digest("hex");
-  }
+  if (hostedProofs?.receipt !== undefined) decisionDigest = hostedProofDecisionDigest(decisionDigest, hostedProofs.receipt);
   let planLintRetry: Parameters<typeof claimReviewDecision>[0]["planLintRetry"];
   let retryReuseFacts: ReviewReuseFacts | undefined;
   if (args.planLintRetryHead !== undefined && !args.shadow) {
@@ -2482,7 +2478,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   if (args.shadow) {
     log(REVIEWER_SHADOW_VERDICT_STEP, { state: verdict.state, head_sha: headSha, pr_url: prUrl, reviewer_outcome: outcome,
       review_decision_digest: decisionDigest });
-    return { ...verdict, headSha, reviewerOutcome: outcome, verdictWithheld: "reviewer-health shadow: no publication",
+    // W1-T15438 A: the shadow stops before the task-id hold below, so an unreadable reservation's withhold rides along.
+    return { ...verdict, headSha, reviewerOutcome: outcome, verdictWithheld: shadowVerdictWithheld(verdict),
       reviewDecisionDigest: decisionDigest, decisionDisposition, evaluatorProvenance,
       ...(reviewerFindingText !== undefined ? { reviewerFindingText } : {}) };
   }
@@ -3472,6 +3469,11 @@ export function recordOnlyViewArgs(args: string[]): string[] {
     : [...args.slice(0, at + 1), [...fields, "baseRefOid"].join(","), ...args.slice(at + 2)];
 }
 
+/** A decision digest bound to a hosted-proof receipt: the bare sha-256 hex a record carries (W1-T15438 B). */
+export function hostedProofDecisionDigest(decisionDigest: string, hostedProofReceipt: unknown): string {
+  return createHash("sha256").update(JSON.stringify({ decisionDigest, hostedProofReceipt })).digest("hex");
+}
+
 /** W1-T15438 C2: a record-only review's diff, pinned at both ends: GitHub's compare of the PR's base sha with the head
  *  the review input was hashed over. `gh pr diff` reads whatever the head is when it runs, so a push and a force-push
  *  back between the head reads could give the judge another head's diff. No base sha, no unpinned fallback: refused. */
@@ -3519,7 +3521,7 @@ export async function writeRecordOnlyReview(args: {
 }): Promise<number> {
   let reviewerCode: ReviewerCodeReading;
   const disposition = (args.result as { decisionDisposition?: unknown }).decisionDisposition;
-  const postable = args.result.verdictWithheld === undefined || args.result.verdictWithheld === SHADOW_NO_PUBLICATION;
+  const postable = recordWithheldReason(args.result) === null;
   // An identical decision in flight elsewhere judged nothing here: the record withholds, naming why. A head that moved
   // between the input digest and the judge's own read pairs one head's digest with another's verdict: withheld too.
   let after: string | undefined;
