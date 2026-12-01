@@ -1,5 +1,5 @@
 import { settledSpansByClass } from "./cost-anomaly.js";
-import { restartCycleLedgerRows, restartCycleRow } from "./restart-cycle.js";
+import { BLOCKED_ON_LOADED_CODE_STEP, blockedOnLoadedCodeRows, pendingIncidentFixes, restartCycleLedgerRows, restartCycleRow } from "./restart-cycle.js";
 import { createHash } from "node:crypto";
 import { GH_CHECK_IDENTITY_UNREADABLE } from "./poll-read-retry.js";
 import { computeFlowAllocation, createFlowAllocationReader, readFlowAllocationMode, type FlowAllocationReading } from "./flow-allocation.js";
@@ -1978,6 +1978,9 @@ export interface DaemonDeps {
   /** W1-T14360: a task's declared `expedite` reason from the catalogs the daemon already holds, or undefined. Asked only
    *  for the tasks a pending commit's own Remudero-Task line names (`DeployWorthChange.tasks`); absent, no expedite. */
   taskExpedite?: (taskId: string) => string | undefined;
+  /** W1-T15462: the incident fingerprints a task's record declares it ends (`ends_incidents`), from the same catalogs as
+   *  {@link DaemonDeps.taskExpedite}. Asked only for a pending commit's tasks; absent, no blocked row is written. */
+  taskEndsIncidents?: (taskId: string) => readonly string[] | undefined;
   /** W1-T9631: the sha the boot checkout could not reach; defaults to the entrypoint's RMD_BOOT_CHECKOUT_BLOCKED. */
   bootCheckoutBlocked?: string;
   /** Consulted only when freshness reports an install is needed. Runs before the loop stops for
@@ -6592,9 +6595,36 @@ export async function runDaemon(
   let freshnessOutlook: { weight: number; staleSinceMs: number } | undefined;
   const freshnessPhases: { decision_to_latch?: number; lanes?: number; pre_exit_pass?: number; drain?: number;
     settle?: Record<string, number | Record<string, number>> } = {};
+  // W1-T15462: each recurrence, while stale, of an incident a pending fix declares it ends; written once per lifetime.
+  const blockedRecurrencesWritten = new Set<string>();
+  const blockedReadErrorsWritten = new Set<string>();
+  const noteBlockedOnLoadedCode = (freshness: Extract<DaemonFreshness, { stale: true }>): void => {
+    if (!deps.taskEndsIncidents || !deps.readLedgerLines) return;
+    const fixes = pendingIncidentFixes(freshness.changes, deps.taskEndsIncidents);
+    if (fixes.length === 0) return;
+    let lines: readonly string[];
+    try {
+      lines = deps.readLedgerLines();
+    } catch (error) {
+      // Unread is not "no recurrence": name it, once per distinct error, rather than write nothing.
+      const message = String((error as Error)?.message ?? error);
+      if (!blockedReadErrorsWritten.has(message)) {
+        blockedReadErrorsWritten.add(message);
+        log("daemon.blocked_on_loaded_code_unreadable", { error: message, fix_task_ids: [...new Set(fixes.map((fix) => fix.taskId))] });
+      }
+      return;
+    }
+    for (const row of blockedOnLoadedCodeRows(lines, fixes, (sha) => changeFirstReadMs.get(sha))) {
+      const key = `${row.fingerprint}\u0000${row.until_ms}`;
+      if (blockedRecurrencesWritten.has(key)) continue;
+      blockedRecurrencesWritten.add(key);
+      log(BLOCKED_ON_LOADED_CODE_STEP, { ...row, code_sha: freshness.oldSha, origin_sha: freshness.newSha });
+    }
+  };
   const decideFreshness = (freshness: Extract<DaemonFreshness, { stale: true }>, lanes: readonly (string | undefined)[] = []): "restart" | "defer" => {
     const nowMs = daemonClock.now();
     observeFreshnessAdvance(freshness.newSha, nowMs, freshness.staleSinceMs, freshness.changes);
+    noteBlockedOnLoadedCode(freshness);
     const staleAtMs = staleSinceMs!;
     const stall = measureLoopStalls(nowMs);
     const { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds } = scoreFreshness(freshness.changes, nowMs, lanes, stall.share);
