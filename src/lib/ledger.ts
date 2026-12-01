@@ -2427,9 +2427,12 @@ function rotateLedgerLocked(
     // W1-T15382: the newest poll is the PR's current blocker clock, the one the sweep's SLO rung judged and recorded and
     // the WIP governor reads back. When an earlier acted row is the one kept and the newest poll records another clock
     // (a dirty PR that turned base-red after its acted conflict poll), the newest is kept beside it, so neither reader
-    // falls back to the stale class or restarts the current one's age.
+    // falls back to the stale class or restarts the current one's age. The acted row is always kept; the newest is kept
+    // IN ADDITION, and only when the acted row records a blocker class of its own: a legacy acted row with no blocker
+    // gives neither reader a class to misread, so it stays the group's one row.
     const newestPoll = group[group.length - 1]!;
-    if (newestPoll !== selected && recordedClockKey(newestPoll.json) !== recordedClockKey(selected.json)) keep.add(newestPoll);
+    if (newestPoll !== selected && typeof selected.json?.blocker === "string" &&
+        recordedClockKey(newestPoll.json) !== recordedClockKey(selected.json)) keep.add(newestPoll);
     const marker = group.findLast((p) => p.json?.repeat_escalated === true);
     const prKey = key.slice(0, key.indexOf("@"));
     const head = typeof selected.json?.head_sha === "string" ? selected.json.head_sha : "";

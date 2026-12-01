@@ -400,6 +400,17 @@ test("W1-T15382 criterion 3: adaptive WIP and the sweep rung read one dwell dead
   assert.equal(blockers.recordedSloClock(old), undefined, "an old row records no clock");
   assert.equal(wip.deriveStuckOwnedCount([...history, old], [990], now), 1, "fallback: 5 minutes at the row plus 5 since, past 5");
   assert.equal(wip.deriveStuckOwnedCount([old], [990], now), 0, "fallback: with no cleared episode the derived deadline is unmeasured");
+  // A malformed recorded clock is no clock: the governor falls back rather than trusting it.
+  for (const bad of [{ slo_deadline_ms: "5" }, { slo_deadline_ms: Number.NaN }, { slo_blocker: "not-a-blocker" }, { slo_blocker_since: "never" }]) {
+    assert.equal(blockers.recordedSloClock({ ...newest, ...bad }), undefined, JSON.stringify(bad));
+  }
+  // The acted row is always kept; the newest poll rides beside it only when the acted row records a class of its own.
+  const legacy: Row[] = [
+    { ts: iso(conflictAt), step: "sweep.disposed", ...extra, pr_number: 991, acted: true },
+    ...rows.slice(1).map(r => ({ ...r, pr_number: 991 })),
+  ];
+  const legacyLive = rotated(legacy).filter(r => r.step === "sweep.disposed" && r.pr_number === 991);
+  assert.deepEqual(legacyLive.map(r => r.acted), [true], "a legacy acted row with no blocker stays the group's one row");
 });
 
 test("W1-T15382 criterion 3: adaptive WIP and the sweep rung read one dwell deadline", () => {
