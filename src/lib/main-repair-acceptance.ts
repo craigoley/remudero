@@ -10,6 +10,7 @@
  * {@link diffAnchor} never anchors on a line the reviewer's own comment classifier reads as a comment.
  */
 import { breMetacharsIn } from "./bre-metachars.js";
+import { byteGrepPattern, byteStringLineCount, byteStringLineDigest, fileLineCount, fileStateProofText, type FileStateCheck } from "./file-state-proof.js";
 import type { AcceptanceCriterion } from "./plan.js";
 import { renderAcceptanceBlock } from "./plan-pr-emitter.js";
 import { inertAcceptanceProofs } from "./proof-grammar.js";
@@ -18,11 +19,13 @@ import {
   matchedLinesAreAllComments,
   parseAcceptanceBlock,
   parseWhitelistedProof,
+  testFileProofText,
   wrappedGrepPattern,
 } from "./review.js";
 
 export type DiffAnchorUnavailableReason = "no-diff" | "unparseable" | "no-safe-candidate";
-export type DiffAnchor = { kind: "anchored"; path: string; line: string; proof: string } | { kind: "unavailable"; reason: DiffAnchorUnavailableReason };
+type AnchoredDiffLine = { kind: "anchored"; path: string; line: string; proof: string };
+export type DiffAnchor = AnchoredDiffLine | { kind: "unavailable"; reason: DiffAnchorUnavailableReason };
 const DIFF_ANCHOR_MIN_LENGTH = 8;
 
 function escapeGrepLiteral(line: string): string {
@@ -49,18 +52,30 @@ function addedLineIsComment(path: string, line: string, lineNumber: number | und
   return matchedLinesAreAllComments([`0:${line}`], { pattern: line, fileText: "", path });
 }
 
-/** The first ADDED line of a unified diff (`git diff` or `gh pr diff`) that yields a grep proof the reviewer can run
- *  and that cannot already match at the merge base. A line the same diff also REMOVES is a move, so it is skipped,
- *  and so is a line the reviewer would read as a comment (W1-T11291: such a grep grades `executed_stale`). */
+/** The first added line eligible to anchor a grep proof. */
 export function diffAnchor(diffText: string | undefined, readFile?: DiffAnchorFileReader): DiffAnchor {
-  if (diffText === undefined || diffText.trim() === "") return { kind: "unavailable", reason: "no-diff" };
-  const added: Array<{ path: string; line: string; lineNumber: number | undefined }> = [];
+  const first = diffAnchorCandidates(diffText, readFile).next();
+  if (first.done) return { kind: "unavailable", reason: first.value };
+  const { kind, path, line, proof } = first.value;
+  return { kind, path, line, proof };
+}
+
+/** Added lines eligible for grep, skipping moves and comment-only matches. A candidate may still match at base. */
+export function* diffAnchorCandidates(
+  diffText: string | undefined,
+  readFile?: DiffAnchorFileReader,
+  diffBytes?: string,
+): Generator<AnchoredDiffLine & { literal: string; byteLine?: string }, DiffAnchorUnavailableReason> {
+  if (diffText === undefined || diffText.trim() === "") return "no-diff";
+  const added: Array<{ path: string; literal: string; lineNumber: number | undefined; byteLine?: string }> = [];
+  const byteLines = diffBytes?.split("\n");
   const removed = new Set<string>();
   let file: string | undefined;
   let sawHeader = false;
   let newLine: number | undefined;
   const hunkHeader = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
-  for (const raw of diffText.split("\n").map((l) => l.replace(/\r$/, ""))) {
+  for (const [index, row] of diffText.split("\n").entries()) {
+    const raw = row.replace(/\r$/, "");
     if (raw.startsWith("diff --git ")) {
       file = undefined;
       newLine = undefined;
@@ -78,32 +93,41 @@ export function diffAnchor(diffText: string | undefined, readFile?: DiffAnchorFi
       newLine = Number(hunk[1]);
       continue;
     }
-    if (raw.startsWith("-")) removed.add(raw.slice(1).trim());
-    else if (raw.startsWith("+")) {
-      if (file) added.push({ path: file, line: raw.slice(1).trim(), lineNumber: newLine });
+    if (raw.startsWith("-") || raw.startsWith("+")) {
+      const literal = raw.slice(1);
+      const bytes = byteLines?.[index]?.slice(1).replace(/\r$/, "");
+      const byteLine = bytes !== undefined && bytes !== Buffer.from(literal, "utf8").toString("latin1") ? bytes : undefined;
+      if (raw.startsWith("-")) {
+        removed.add(byteLine === undefined ? literal.trim() : `\0${byteLine}`);
+        continue;
+      }
+      if (file) added.push({ path: file, literal, lineNumber: newLine, byteLine });
       if (newLine !== undefined) newLine += 1;
     } else if (raw.startsWith(" ") && newLine !== undefined) newLine += 1;
   }
-  if (!sawHeader) return { kind: "unavailable", reason: "unparseable" };
+  if (!sawHeader) return "unparseable";
   const texts = new Map<string, string | undefined>();
   const textAt = (path: string): string | undefined => {
     if (!texts.has(path)) texts.set(path, readFile?.(path));
     return texts.get(path);
   };
-  for (const { path, line, lineNumber } of added) {
-    if (line.length < DIFF_ANCHOR_MIN_LENGTH || removed.has(line) || /\sin\s/i.test(line)) continue;
+  for (const { path, literal, lineNumber, byteLine } of added) {
+    const line = literal.trim();
+    if (line.length < DIFF_ANCHOR_MIN_LENGTH || removed.has(byteLine === undefined ? line : `\0${byteLine}`)) continue;
+    if (byteLine === undefined && /\sin\s/i.test(line)) continue;
     if (!/\.[^/]+$/.test(path) || /\s/.test(path) || path.includes("..")) continue;
     if (addedLineIsComment(path, line, lineNumber, textAt(path))) continue;
-    const pattern = escapeGrepLiteral(line);
-    const proof = `grep: ${pattern} in ${path}`;
+    const pattern = byteLine === undefined ? escapeGrepLiteral(line) : byteGrepPattern(byteLine);
+    const dialect = byteLine === undefined ? "grep" : "byte grep";
+    const proof = `${dialect}: ${pattern} in ${path}`;
     if (parseWhitelistedProof(proof) === null || breMetacharsIn(pattern).blocking.length > 0) continue;
     if (wrappedGrepPattern(proof) !== undefined) continue;
     // The proof must survive the block it is written into, verbatim.
     const roundTrip = parseAcceptanceBlock(renderAcceptanceBlock([{ claim: "anchor", proof }]));
     if (roundTrip.length !== 1 || roundTrip[0].proof !== proof) continue;
-    return { kind: "anchored", path, line, proof };
+    yield { kind: "anchored", path, line, proof, literal, byteLine };
   }
-  return { kind: "unavailable", reason: "no-safe-candidate" };
+  return "no-safe-candidate";
 }
 
 export type MainRepairAcceptanceVerdict =
@@ -113,10 +137,14 @@ export type MainRepairAcceptanceVerdict =
 
 /** One `unit test:` criterion per red suite the repair was dispatched for, skipping a proof already in `taken`. A red
  *  suite fails at the base by definition, so this proof discriminates by construction. */
-function redSuiteCriteria(redTestFiles: readonly string[], taken: ReadonlySet<string>): AcceptanceCriterion[] {
+function redSuiteCriteria(
+  redTestFiles: readonly string[],
+  taken: ReadonlySet<string>,
+  proofFor = (path: string) => `unit test: ${path}`,
+): AcceptanceCriterion[] {
   const out: AcceptanceCriterion[] = [];
   for (const path of new Set(redTestFiles)) {
-    const proof = `unit test: ${path}`;
+    const proof = proofFor(path);
     if (taken.has(proof) || parseWhitelistedProof(proof) === null) continue;
     out.push({ claim: `${path} passes again on the repaired head`, proof });
   }
@@ -162,10 +190,188 @@ function withAcceptanceCriteria(body: string, criteria: AcceptanceCriterion[]): 
     : [...lines.slice(0, region.headerLine), block, ...lines.slice(region.endLine)].join("\n");
 }
 
-/** How the proof-discrimination gate's own executor grades one proof at the merge base: `stale` when it also passes
- *  there (`rmd check-proof --base` exit 5), `discriminates` when head and base disagree, `unknown` for anything else. */
-export type BaseProofGrade = "discriminates" | "stale" | "unknown";
+/** The proof executor distinguishes a passing head, a failing head, and an incomplete comparison. */
+export type BaseProofGrade = "discriminates" | "stale" | "head-failed" | "unknown";
 export type BaseProofGrader = (proof: string) => Promise<BaseProofGrade>;
+
+/** The grep dialect requires a match. For a removal-only revert, a changed suite present on both sides can prove it. */
+export function revertDiffTestCriteria(diffText: string | undefined): AcceptanceCriterion[] {
+  const paths = new Set<string>();
+  for (const [, path] of (diffText ?? "").matchAll(/^--- a\/[^\r\n]+\r?\n\+\+\+ b\/(\S+)\r?$/gm)) {
+    paths.add(path!);
+  }
+  return redSuiteCriteria([...paths], new Set(), testFileProofText).filter(({ proof }) => {
+    const parsed = parseWhitelistedProof(proof);
+    return parsed?.kind === "test" && !parsed.nameFiltered;
+  });
+}
+
+export interface MainRepairRevertEvidence {
+  testFiles?: readonly string[];
+  revertDiff?: string;
+  revertDiffBytes?: string;
+  readFile?: DiffAnchorFileReader;
+  readFileBytes?: DiffAnchorFileReader;
+  treeChecks?: readonly FileStateCheck[];
+}
+
+interface RevertProofGroup {
+  kind: "reported-suites" | "diff-anchor" | "diff-suites" | "diff-removal";
+  criteria: AcceptanceCriterion[];
+}
+
+function displayRevertPath(path: string): string {
+  return JSON.stringify(path).replaceAll("\u2028", "\\u2028").replaceAll("\u2029", "\\u2029");
+}
+
+function lineCountCriterion(path: string, line: string, text: string | undefined): AcceptanceCriterion | undefined {
+  if (text === undefined || /[\0\uFFFD]/.test(text)) return;
+  const expected = fileLineCount(text, line);
+  const proof = fileStateProofText({ kind: "line-count", path, line, expected });
+  if (proof) return { claim: `the revert leaves ${expected} exact match(es) for the changed line in ${displayRevertPath(path)}`, proof };
+}
+
+function byteLineCountCriterion(path: string, line: string, text: string | undefined): AcceptanceCriterion | undefined {
+  if (text === undefined) return;
+  const digest = byteStringLineDigest(line);
+  const expected = byteStringLineCount(text, digest);
+  const proof = fileStateProofText({ kind: "line-hash-count", path, digest, expected });
+  if (proof) return { claim: `the revert leaves ${expected} exact match(es) for the changed line in ${displayRevertPath(path)}`, proof };
+}
+
+function* removedDiffCriteria(diff: string | undefined, readFile: DiffAnchorFileReader): Generator<AcceptanceCriterion> {
+  let diffPath: string | undefined;
+  let path: string | undefined;
+  let inHunk = false;
+  for (const raw of (diff ?? "").split("\n").map((line) => line.replace(/\r$/, ""))) {
+    if (raw.startsWith("diff --git ")) {
+      diffPath = /^diff --git a\/(\S+) b\/\1$/.exec(raw)?.[1];
+      path = undefined;
+      inHunk = false;
+    } else if (!inHunk && raw.startsWith("deleted file mode ") && diffPath) {
+      const proof = fileStateProofText({ kind: "absent", path: diffPath });
+      if (proof) yield { claim: `the revert removes ${displayRevertPath(diffPath)}`, proof };
+    } else if (!inHunk && raw.startsWith("+++ b/")) {
+      path = raw.slice(6).replace(/\t$/, "");
+    } else if (raw.startsWith("@@ ")) {
+      inHunk = true;
+    } else if (inHunk && path && raw.startsWith("-")) {
+      const criterion = lineCountCriterion(path, raw.slice(1), readFile(path));
+      if (criterion) yield criterion;
+    }
+  }
+}
+
+/** Prefer reported suites, then restored lines, surviving changed suites and proof of removal. */
+function* revertProofGroups(
+  request: { offendingSha: string },
+  evidence: MainRepairRevertEvidence,
+): Generator<RevertProofGroup, void> {
+  const sha = request.offendingSha.slice(0, 12);
+  const testFiles = evidence.testFiles ?? [];
+  const texts = new Map<string, string | undefined>();
+  const readFile = (path: string): string | undefined => {
+    if (!texts.has(path)) texts.set(path, evidence.readFile?.(path));
+    return texts.get(path);
+  };
+  if (testFiles.length > 0) {
+    yield {
+      kind: "reported-suites",
+      criteria: testFiles.map((path) => ({ claim: `${path} passes again with ${sha} reverted`, proof: testFileProofText(path) })),
+    };
+  }
+  const restoredEntries = new Map(
+    (evidence.treeChecks ?? []).flatMap((check) =>
+      check.kind === "entry" && check.rawPath === undefined ? [[check.path, check] as const] : []),
+  );
+  // Reverts use the diff line's own comment shape, as the original revert opener did.
+  // The whole-file heuristic can mistake regex literals for open block comments.
+  for (const anchor of diffAnchorCandidates(evidence.revertDiff, undefined, evidence.revertDiffBytes)) {
+    const claim = `reverting ${sha} restores its parent's ${anchor.path}`;
+    const entry = restoredEntries.get(anchor.path);
+    const entryProof = entry && fileStateProofText(entry);
+    // The diff shows a symlink's recorded target. Search that Git blob without dereferencing the link.
+    if (entry?.mode === "120000" && entryProof) {
+      yield { kind: "diff-anchor", criteria: [{ claim, proof: `${entryProof} and ${anchor.proof}` }] };
+      continue;
+    }
+    yield { kind: "diff-anchor", criteria: [{ claim, proof: anchor.proof }] };
+    const criterion = anchor.byteLine === undefined
+      ? lineCountCriterion(anchor.path, anchor.literal, readFile(anchor.path))
+      : byteLineCountCriterion(anchor.path, anchor.byteLine, evidence.readFileBytes?.(anchor.path));
+    // A restored duplicate can leave the grep true on both trees. Keep executing it and require the restored count too.
+    if (criterion) yield { kind: "diff-anchor", criteria: [{ claim, proof: `${criterion.proof} and ${anchor.proof}` }] };
+    // The entry pins the entire restored blob when it is too large to count or the count cannot be graded.
+    if (entryProof) yield { kind: "diff-anchor", criteria: [{ claim, proof: `${entryProof} and ${anchor.proof}` }] };
+  }
+  const suites = revertDiffTestCriteria(evidence.revertDiff);
+  if (suites.length > 0) yield { kind: "diff-suites", criteria: suites };
+  for (const criterion of removedDiffCriteria(evidence.revertDiff, readFile)) {
+    yield { kind: "diff-removal", criteria: [criterion] };
+  }
+  for (const check of evidence.treeChecks ?? []) {
+    const proof = fileStateProofText(check);
+    if (proof) yield { kind: "diff-removal", criteria: [{ claim: `reverting ${sha} changes the tracked state of ${displayRevertPath(check.path)}`, proof }] };
+  }
+}
+
+/** Candidate criteria for a body preview, before a proof runner has compared the two trees. */
+export function draftMainRepairRevertCriteria(
+  request: { offendingSha: string },
+  evidence: MainRepairRevertEvidence = {},
+): AcceptanceCriterion[] {
+  return revertProofGroups(request, evidence).next().value?.criteria ?? [];
+}
+
+/** Choose the criteria for publication. When a reported suite is stale, keep its peers and try a replacement anchor. */
+export async function mainRepairRevertCriteria(
+  request: { offendingSha: string },
+  evidence: MainRepairRevertEvidence,
+  grade: BaseProofGrader | undefined,
+): Promise<{ criteria: AcceptanceCriterion[]; stale: string[] }> {
+  const seen = new Set<string>();
+  const stale: string[] = [];
+  let reportedCandidates: AcceptanceCriterion[] = [];
+  let reportedSurvivors: AcceptanceCriterion[] = [];
+  let provisional: AcceptanceCriterion[] | undefined;
+  for (const group of revertProofGroups(request, evidence)) {
+    if (reportedSurvivors.length > 0 && reportedSurvivors.length === reportedCandidates.length && group.kind !== "diff-anchor") break;
+    const candidates: Array<{ criterion: AcceptanceCriterion; headFailed: boolean }> = [];
+    let discriminates = false;
+    for (const criterion of group.criteria) {
+      const { proof } = criterion;
+      if (seen.has(proof)) continue;
+      seen.add(proof);
+      const parsed = parseWhitelistedProof(proof);
+      if (parsed === null) continue;
+      const result = grade ? await grade(proof) : "unknown";
+      if (result === "stale") stale.push(proof);
+      else if (result === "discriminates" || !grade) {
+        candidates.push({ criterion, headFailed: false });
+        discriminates ||= result === "discriminates";
+      }
+      else if (result === "head-failed" && group.kind === "reported-suites") candidates.push({ criterion, headFailed: true });
+      // A suite inferred from a diff has no prior failure report to support it. Require a completed comparison.
+      else if (result === "unknown" && parsed.fileState === undefined && group.kind !== "diff-suites") candidates.push({ criterion, headFailed: false });
+    }
+    const criteria = candidates.filter(({ headFailed }) => !headFailed).map(({ criterion }) => criterion);
+    if (group.kind === "reported-suites") {
+      // Preserve the reports when this group or a later group supplies a discriminator.
+      reportedCandidates = candidates.map(({ criterion }) => criterion);
+      reportedSurvivors = discriminates ? reportedCandidates : criteria;
+      if (criteria.length > 0 && stale.length === 0 && reportedSurvivors.length === reportedCandidates.length) {
+        return { criteria: reportedSurvivors, stale };
+      }
+      continue;
+    }
+    if (criteria.length === 0) continue;
+    if (discriminates) return { criteria: [...reportedCandidates, ...criteria], stale };
+    const available = [...reportedSurvivors, ...criteria];
+    if (reportedSurvivors.length === reportedCandidates.length) return { criteria: available, stale };
+    provisional ??= available;
+  }
+  return { criteria: provisional ?? reportedSurvivors, stale };
+}
 
 export type StaleRepairProofVerdict =
   | { body: string; stale: []; resolution: "kept" }
