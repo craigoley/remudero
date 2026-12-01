@@ -1,16 +1,15 @@
 /**
  * lib/lane-governor.ts — W1-T9097 (ADR 0007 decision C, "Parallelism adapts"): THE BUILD LANE COUNT FOLLOWS THE
- * MEMORY GOVERNOR, NOT A FIXED NUMBER. `sweep.dispatchLanes` is a fixed 3 that only a plan PR and a restart can change,
- * while ADR 0007 makes each lane cost a whole Node process more. Operator 2026-10-13: "Reduce parallelism if we need
- * to"; standing rule: no hard fixed thresholds.
+ * MEMORY GOVERNOR, NOT A FIXED NUMBER. `sweep.dispatchLanes` sets the shadow pool width. ADR 0007 makes each lane cost
+ * a whole Node process more. Operator 2026-10-13: "Reduce parallelism if we need to".
  *
- * {@link laneTarget} is the largest lane count n >= 1 whose projection stays under the onset the shadow budget judges
+ * {@link laneTarget} bounds admissions by the projected lane count under the onset the shadow budget judges
  * against (memory.high, through W1-T8472's lift-gated container basis), with the host arm likewise. The projection is
  * the shadow budget's own (host-memory-shadow.ts): the container's working set, the daemon's measured growth, every
  * in-flight tree's learned remaining claim, plus one more run tree at the learned class tail of the next build per new
  * lane. Under container pressure (its own PSI or swap-in past the thresholds, or memory.events `high` rising since the
  * previous reading) it shrinks at once; with none it grows by at most one lane per reading. Its only upper bounds are
- * the adaptive WIP bound and the CPU count: no fixed lane number.
+ * the adaptive WIP bound, the CPU bound, and the configured width in shadow.
  *
  * `sweep.laneGovernor.mode` (plan/policy.yaml) is `shadow` (shipped) or `enforce`. The daemon ledgers
  * `dispatch.lane_target` once per reading in both; only `enforce` lets it cap NEW admissions (a tick's dispatch set
