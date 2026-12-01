@@ -7254,7 +7254,8 @@ export async function refreshStaleRollupAfterRefusal(
   // updateBranchViaGh catches transport failures and returns bare "error". Neither that result
   // nor a transient thrown exception confirms a new head; give either one later guarded retry.
   // Two failures spend the allowance so a persistent transport problem cannot loop forever.
-  const refreshRows = ledgerLines.filter((l) => l.step === STALE_ROLLUP_REFRESHED_STEP && l.pr_number === pr.prNumber);
+  // W1-T15389: a refresh a live review held made no call, so it spends nothing.
+  const refreshRows = ledgerLines.filter((l) => l.step === STALE_ROLLUP_REFRESHED_STEP && l.pr_number === pr.prNumber && !refreshHeldByReview(l));
   const unconfirmed = (l: Record<string, unknown>) => l.outcome === "error" ||
     (typeof l.outcome === "string" && l.outcome.startsWith("error:") && armFailureAction(l.outcome) === "transient");
   const priorRefresh = refreshRows.filter((l) => !unconfirmed(l));
@@ -8516,13 +8517,16 @@ export function ciTimeoutRefreshDecision(
     } else if (l.step === "sweep.ci_timeout_refresh.attempted") {
       count += 1;
       attempted ||= here;
+    } else if (l.step === "sweep.ci_timeout_refresh.outcome" && refreshHeldByReview(l)) {
+      count = Math.max(0, count - 1); // W1-T15389: a refresh a live review held made no call and spends no BACKSTOP
+      if (here) outcome = l.outcome;
     } else if (l.step === "sweep.ci_timeout_refresh.outcome" && here) {
       outcome = l.outcome;
     }
   }
   if (escalated) return { kind: "escalated" };
   // W1-T5933: a moved head or nothing to merge is no verdict on the refresh; retry under the BACKSTOP.
-  if (attempted && outcome !== "head-moved" && outcome !== "up-to-date") {
+  if (attempted && outcome !== "head-moved" && outcome !== "up-to-date" && outcome !== UPDATE_BRANCH_HELD_BY_REVIEW) {
     return outcome === "updated"
       ? { kind: "await" }
       : { kind: "escalate", why: `its refresh at this head returned ${String(outcome ?? "no outcome")}` };
@@ -8585,6 +8589,7 @@ async function applyCiTimeoutRefresh(
   appendLine(deps.ledgerPath, { ...row, step: "sweep.ci_timeout_refresh.outcome", ...result });
   if (result.outcome === "head-moved") return `${head}; update-branch says the head moved — re-read next pass, no requeue or fix strike`;
   if (result.outcome === "up-to-date") return `${head}; update-branch had nothing to merge — no refresh needed, no requeue or fix strike`;
+  if (result.outcome === UPDATE_BRANCH_HELD_BY_REVIEW) return `${head}; a live review holds this head — the refresh waits for its verdict, no requeue or fix strike`;
   if (result.outcome !== "updated") return escalate(`update-branch returned ${result.outcome}${result.error ? ` (${result.error})` : ""}`);
   return `${head}; base refresh requested, a new head re-runs them — no requeue or fix strike`;
 }
@@ -12648,7 +12653,7 @@ export function baseRedHistoryFromLedger(lines: readonly Record<string, unknown>
     if (line.step === BASE_RED_STOOD_DOWN_STEP && typeof line.check_name === "string") stoodDown.set(key, line.check_name);
     const at = line.step === BASE_RED_STOOD_DOWN_STEP ? Date.parse(String(line.ts)) : NaN;
     if (Number.isFinite(at)) heldSince.set(key, Math.min(at, heldSince.get(key) ?? Infinity));
-    if (line.step === BASE_RED_REFRESH_STEP || line.step === BASE_FIXED_REFRESH_STEP) refreshed.add(key);
+    if ((line.step === BASE_RED_REFRESH_STEP || line.step === BASE_FIXED_REFRESH_STEP) && !refreshHeldByReview(line)) refreshed.add(key);
     if (line.step === "sweep.base_reproduction" && line.verdict === "reproduced") reproduced.add(key);
   }
   return { stoodDown, refreshed, reproducedBeforeGreen, mainRepairPrUrls: mainRepairPrUrlsFromLedger(lines), heldSince };
@@ -15796,7 +15801,25 @@ function readyRefreshCause(
  *  conflict, or a diverged head — reported and never retried by this call. W1-T5933: `"head-moved"`
  *  (the expected_head_sha lease no longer matches — re-read next pass) and `"up-to-date"` (nothing to
  *  merge — no refresh needed) are 422s that are NOT conflicts. `"error"`: any other failure. */
-export type UpdateBranchOutcome = "updated" | "conflict" | "head-moved" | "up-to-date" | "error";
+export type UpdateBranchOutcome = "updated" | "conflict" | "head-moved" | "up-to-date" | "error" | typeof UPDATE_BRANCH_HELD_BY_REVIEW;
+/** W1-T15389: the update-branch writer made no GitHub call because a live review holds the head it would replace. It is
+ *  "not acted this pass": never an error, strike or escalation, and it spends no once-per-head refresh. */
+export const UPDATE_BRANCH_HELD_BY_REVIEW = "held-by-review";
+/** W1-T15389: the `<pr>@<head>` refresh attempts a live review held, so they spent nothing (see {@link refreshSpentHeads}). */
+export function refreshHeldByReview(line: Record<string, unknown>): boolean {
+  return line.outcome === UPDATE_BRANCH_HELD_BY_REVIEW || line.step === `sweep.update_branch.${UPDATE_BRANCH_HELD_BY_REVIEW}`;
+}
+/** The `<pr>@<head>` keys whose once-per-head refresh is spent: an attempt row, unless its outcome was held by a review. */
+export function refreshSpentHeads(lines: Iterable<Record<string, unknown>>): Set<string> {
+  const spent = new Set<string>();
+  for (const line of lines) {
+    const key = `${String(line.pr_number)}@${String(line.head_sha)}`;
+    if (line.step === "sweep.update_branch.attempted" || line.step === "sweep.ci_timeout_refresh.attempted") spent.add(key);
+    else if ((line.step === "sweep.ci_timeout_refresh.outcome" || line.step === `sweep.update_branch.${UPDATE_BRANCH_HELD_BY_REVIEW}`) &&
+      refreshHeldByReview(line)) spent.delete(key);
+  }
+  return spent;
+}
 
 /** W1-T520 — ARMED AND BEHIND, THE TWO FACTS NOTHING JOINED. Separately unremarkable; together they
  *  describe a PR that has done everything it can and stopped. WHY THE DETECTOR AND NOT THE FIX:
@@ -25736,6 +25759,7 @@ function claimArmEvidence(ledgerPath: string, pr: OpenPrView, facts: ArmReprobeF
 
 /** W1-T9232: the review cause for a build head cut before its own shard merged. */
 export const OWN_TASK_RECORD_MISSING_CAUSE = "own-task-record-missing-at-head";
+export const OWN_TASK_RECORD_HELD_BY_REVIEW = "a live review holds this head — the base refresh waits for its verdict";
 export const OWN_TASK_RECORD_REFRESH_STEP = "sweep.own_task_record.refresh";
 interface TaskRecordRead { criteria: readonly unknown[]; taskRisk?: unknown; taskBudgetUsd?: unknown; divergence?: unknown }
 
@@ -26599,7 +26623,7 @@ async function runSweepPinned(
         if (clearance.refresh && refreshAdmission.hold(admit) !== undefined) return;
         if (clearance.refresh) {
           await refreshAdmission.enter({ ...admit, settle: (verdict) => { if ("outcome" in verdict && (verdict.outcome === "updated" || verdict.outcome === "head-moved")) refreshed(verdict.outcome); },
-            refresh: () => pressRefresh(pr, admit.row, (done) => { baseRedHistory.refreshed.add(refreshKey); recordRefresh(pr, checks, fixedFiles, done); }) });
+            refresh: () => pressRefresh(pr, admit.row, (done) => { if (done !== UPDATE_BRANCH_HELD_BY_REVIEW) baseRedHistory.refreshed.add(refreshKey); recordRefresh(pr, checks, fixedFiles, done); }) });
           return;
         }
         refreshAdmission.refuse(admit, clearance.evidence);
@@ -29001,10 +29025,11 @@ async function runSweepPinned(
         row.pr_number === pr.prNumber && row.head_sha === pr.headSha) : undefined;
       if (lightPress !== undefined) {
         const took = lightPress.outcome === "updated";
-        disposition = took ? "wait" : "blocked-ambiguous";
-        reason = took ? `${named} (updated) — re-reviewing the refreshed head`
+        const held = lightPress.outcome === UPDATE_BRANCH_HELD_BY_REVIEW;
+        disposition = took || held ? "wait" : "blocked-ambiguous";
+        reason = held ? `${named}: ${OWN_TASK_RECORD_HELD_BY_REVIEW}` : took ? `${named} (updated) — re-reviewing the refreshed head`
           : `${OWN_TASK_RECORD_MISSING_CAUSE}: base refresh did not take (${String(lightPress.outcome)}) — escalating`;
-      } else if (ledgerLines.some((row) => row.step === OWN_TASK_RECORD_REFRESH_STEP && row.pr_number === pr.prNumber)) {
+      } else if (ledgerLines.some((row) => row.step === OWN_TASK_RECORD_REFRESH_STEP && row.pr_number === pr.prNumber && !refreshHeldByReview(row))) {
         disposition = "blocked-ambiguous";
         reason = `${OWN_TASK_RECORD_MISSING_CAUSE} persists after a base refresh — escalating`;
       } else if (deps.dryRun) {
@@ -29025,6 +29050,9 @@ async function runSweepPinned(
         if (outcome === "updated") {
           disposition = "wait";
           reason = `${named} (updated) — re-reviewing the refreshed head`;
+        } else if (outcome === UPDATE_BRANCH_HELD_BY_REVIEW) {
+          disposition = "wait";
+          reason = `${named}: ${OWN_TASK_RECORD_HELD_BY_REVIEW}`;
         } else {
           disposition = "blocked-ambiguous";
           reason = `${OWN_TASK_RECORD_MISSING_CAUSE}: base refresh did not take (${outcome}) — escalating`;
@@ -30492,7 +30520,7 @@ async function runSweepPinned(
       if (semantic !== undefined && ledgerLines.some(row => row.step === CONTRACT_AMENDED_REFRESH_STEP &&
           row.task_id === fixLedgerTaskIdFor(pr) && row.pr_number === pr.prNumber && row.head_sha === pr.headSha &&
           row.escalated_under_semantic === semantic.standingOn && row.task_semantic_revision === currentSemantic &&
-          row.contract_revision === current && row.outcome !== "updated" && row.outcome !== "head-moved")) {
+          row.contract_revision === current && row.outcome !== "updated" && row.outcome !== "head-moved" && !refreshHeldByReview(row))) {
         return "amendment refresh failed; awaiting new evidence/operator answer — no repeat update or fix admitted";
       }
       if (!updateBranch) {
@@ -30507,6 +30535,9 @@ async function runSweepPinned(
         escalated_under: standingOn, contract_revision: current, outcome,
         ...(semantic === undefined ? {} : { escalated_under_semantic: semantic.standingOn, task_semantic_revision: currentSemantic }) });
       record(current);
+      if (outcome === UPDATE_BRANCH_HELD_BY_REVIEW) {
+        return "task contract amended since this head was escalated — a live review holds this head; the refresh waits for its verdict";
+      }
       if (outcome === "updated" || outcome === "head-moved") {
         if (semantic !== undefined) extraDisposedFields = { ...extraDisposedFields, progress_task_semantic_revision: currentSemantic };
         acted = true;
@@ -30918,6 +30949,8 @@ async function runSweepPinned(
                 spent = false;
                 standDownReason = acted
                   ? `design hold at a head behind main — took main into the branch (${outcome}), so the next round works on main`
+                  : outcome === UPDATE_BRANCH_HELD_BY_REVIEW
+                  ? "design hold at a head behind main — a live review holds this head; the refresh waits for its verdict"
                   : `design hold at a head behind main — branch refresh ${outcome}; the next pass escalates the design question`;
                 break;
               }
@@ -31808,7 +31841,7 @@ async function runSweepPinned(
                   const held = handOff ? LIGHT_REFRESH_HANDOFF_HOLD : clearance === undefined ? refreshUnwired : refreshAdmission.hold(admit);
                   if (held === undefined) {
                     await refreshAdmission.enter({ ...admit,
-                      refresh: () => pressRefresh(pr, admit.row, (outcome) => { baseRedHistory.refreshed.add(key); recordRefresh(pr, refreshChecks, reproductionFiles, outcome); }),
+                      refresh: () => pressRefresh(pr, admit.row, (outcome) => { if (outcome !== UPDATE_BRANCH_HELD_BY_REVIEW) baseRedHistory.refreshed.add(key); recordRefresh(pr, refreshChecks, reproductionFiles, outcome); }),
                       settle: (verdict) => admissionReasons.set(pr.prNumber, "outcome" in verdict
                         ? `${clearText}; branch refresh requested (${verdict.outcome}) — no fix dispatched${fixedOnMain ? " or strike spent" : ""}`
                         : `${clearText}; ${verdict.hold} — no fix dispatched`) });
@@ -32638,6 +32671,11 @@ async function runSweepPinned(
                       standDownReason = "stale-base release refused: update-branch says the head moved — re-read next pass";
                       break;
                     }
+                    if (outcome === UPDATE_BRANCH_HELD_BY_REVIEW) {
+                      acted = false;
+                      standDownReason = "stale-base release waits: a live review holds this head — re-read next pass, no strike spent";
+                      break;
+                    }
                   } catch (error) {
                     appendLine(deps.ledgerPath, {
                       run_id: deps.runId,
@@ -33450,11 +33488,10 @@ async function runSweepPinned(
       return behindBy > 0 && behindBy <= policy.reviewWaitingBranchRefreshThreshold && pr.isDraft !== true &&
         checksGreenReviewSuccess(pr);
     });
-    const spentRefreshHeads = new Set<string>(), recordedPendingGuards = new Set<string>();
+    const spentRefreshHeads = refreshSpentHeads(ledgerLines), recordedPendingGuards = new Set<string>();
     // Reuse the existing history traversal; observation adds no ledger read or GitHub request.
     for (const line of ledgerLines) {
       const key = `${String(line.pr_number)}@${String(line.head_sha)}`;
-      if (line.step === "sweep.update_branch.attempted" || line.step === "sweep.ci_timeout_refresh.attempted") spentRefreshHeads.add(key);
       if (line.step === "sweep.update_branch.pending_guard" && line.guard_version === CI_REFRESH_GUARD_VERSION
         && line.outcome === "guarded" && line.counterfactual_selected_without_pending_guard === true)
         recordedPendingGuards.add(JSON.stringify([line.pr_url, line.pr_number, line.head_sha]));
@@ -33921,12 +33958,7 @@ function readyOverlapCandidates(
   deps: Pick<SweepDeps, "behindMainByPr" | "baseChangedFilesByPr" | "readPrFileSource">,
   policy: SweepPolicy,
 ): ArmedStalledPr[] {
-  const spentHeads = new Set<string>();
-  for (const l of ledgerLines) {
-    if (l.step === "sweep.update_branch.attempted" || l.step === "sweep.ci_timeout_refresh.attempted") {
-      spentHeads.add(`${String(l.pr_number)}@${String(l.head_sha)}`);
-    }
-  }
+  const spentHeads = refreshSpentHeads(ledgerLines);
   const facts: ReadyRefreshFacts = { spentHeads, readSource: deps.readPrFileSource };
   return openPrsBehindMain(openPrs, deps.behindMainByPr ?? new Map<number, number>(), policy, new Set(),
     deps.baseChangedFilesByPr, facts).filter((c) => c.updateReason === "ready-overlap");

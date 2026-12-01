@@ -13590,6 +13590,13 @@ export interface LiveReviewHeadHoldersOpts {
 /** A matching record is live while the same process generation and start identity are present.
  * A released hold has no file. A dead holder leaves a file that cannot match a live process. */
 export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts: LiveReviewHeadHoldersOpts = {}): ReviewHeadHoldRecord[] {
+  return liveReviewHeadHolds(ledgerPath, opts).filter((record) => record.head_sha === headSha);
+}
+
+/** W1-T15389: every live review head hold record, whatever its head, so a writer that knows only the PR it would update
+ *  (the arm preflight) or only the remote tip it would replace (the push leaf) can match it. Same liveness and same
+ *  refusal as {@link liveReviewHeadHolders}: an unreadable directory throws rather than reading as no review. */
+export function liveReviewHeadHolds(ledgerPath: string, opts: LiveReviewHeadHoldersOpts = {}): ReviewHeadHoldRecord[] {
   const dir = reviewHeadHoldDir(ledgerPath);
   let names: string[];
   try {
@@ -13613,7 +13620,7 @@ export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts:
       // A malformed record carries no process identity.
       continue;
     }
-    if (!record || (record as { ended?: unknown }).ended === true || record.head_sha !== headSha || typeof record.pr_url !== "string" ||
+    if (!record || (record as { ended?: unknown }).ended === true || typeof record.head_sha !== "string" || typeof record.pr_url !== "string" ||
         (opts.prUrl !== undefined && record.pr_url.toLowerCase() !== opts.prUrl.toLowerCase())) continue;
     const holder = record.holder;
     if (typeof record.run_id !== "string" || record.run_id.length === 0 || !holder || !Number.isSafeInteger(holder.pid) ||

@@ -38,7 +38,7 @@ import { parse as parseYaml } from "yaml";
 import { loadConfig, type Config } from "./config.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
 import { ledgerPathFor } from "./ledger-path.js";
-import { recordBranchUpdate, type BranchUpdateRecorder } from "./branch-update.js";
+import { headWriteHeldByReview, headWriteHoldMessage, recordBranchUpdate, type BranchUpdateRecorder } from "./branch-update.js";
 import {
   decidePlanPrMergeSafety,
   mainChangedOwnFiles,
@@ -421,13 +421,16 @@ export function ghUpdateBranch(
   prNumber: number,
   exec: typeof execFileSync = execFileSync,
   record?: BranchUpdateRecorder,
-): { ok: boolean; error?: string } {
+): { ok: boolean; error?: string; heldByReview?: true } {
   return runStepsSync(updateBranchSteps(owner, repo, prNumber, (args) => exec("gh", args, { stdio: "pipe" }), record));
 }
 
-function* updateBranchSteps(owner: string, repo: string, prNumber: number, exec: RestReader, record?: BranchUpdateRecorder): Steps<{ ok: boolean; error?: string }> {
+function* updateBranchSteps(owner: string, repo: string, prNumber: number, exec: RestReader, record?: BranchUpdateRecorder): Steps<{ ok: boolean; error?: string; heldByReview?: true }> {
   assertLiveWriteAllowed("gh-pr-update-branch", `updating the base of ${owner}/${repo}#${prNumber}`);
   const fields = { repo: `${owner}/${repo}`, prNumber, via: "arm-direct-merge-preflight" };
+  // W1-T15389: the preflight knows only the PR, so any live review hold on it makes the update wait, with no GitHub call.
+  const held = headWriteHeldByReview({ owner, repo, prNumber }, { via: fields.via, record, fields: { repo: fields.repo, pr_number: prNumber } });
+  if (held) return { ok: false, heldByReview: true, error: headWriteHoldMessage(held) };
   try {
     yield* step(() => exec(ghUpdateBranchArgv(owner, repo, prNumber)));
     recordBranchUpdate({ ...fields, outcome: "updated" }, record);

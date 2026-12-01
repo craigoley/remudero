@@ -67,7 +67,9 @@ import { step } from "../../lib/git-push.js";
 import { acquireDrainLock, type DrainLockHandle } from "../../lib/drain-lock.js";
 import { taskTargetsRepo } from "../../lib/drain.js";
 import { checkReviewerCodeFreshnessAsync, type ReviewerCodeFreshness } from "../../lib/self-sync.js";
-import { acquireInflightLock, sweepStaleInflightLocks } from "../../lib/inflight-lock.js";
+import { acquireInflightLock, readInflightLock, sweepStaleInflightLocks } from "../../lib/inflight-lock.js";
+import { defaultIsPidAlive } from "../../lib/drain-lock.js";
+import { isHolderStale } from "../../lib/fs-race-safe.js";
 import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
 import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
 import { fetchPrDiff, localPrDiffAsync, PR_DIFF_READ_TIMEOUT_MS, prDiffSourceAsync, type PrDiffSource } from "../../lib/pr-diff.js";
@@ -103,6 +105,40 @@ export interface ReviewCommandHost {
   reviewSubjectGit(repoDir: string, argv: string[]): string;
   /** W1-T12419: the shadow decision-model triage of a pull request before its review. Absent ⇒ no triage. */
   triagePullRequest?(config: Config, pr: ReviewTriagePullRequest): Promise<unknown>;
+  /** W1-T15389: the fix round's branch claim key (run-task's fixBranchClaimKey). Absent ⇒ no fix claim is read. */
+  fixBranchClaimKey?(owner: string, repo: string, branch: string): string;
+}
+
+/** W1-T15389: the stand-down reason when a write to this PR's head is in flight as the review takes its hold. */
+export const HEAD_WRITE_IN_FLIGHT = "head-write-in-flight";
+
+/**
+ * W1-T15389 — after a review takes its head hold, and before its claim, a head write already in flight would void it: a
+ * fix round holding the PR's head branch, or a head that moved since the review read it. Holder first, check second on
+ * both sides (the push leaf lists holds before it writes), so of a racing write and review at least one sees the other.
+ * A fix claim is live by its holder (isHolderStale), never by a time bound. An unreadable re-read proceeds as today:
+ * the claim's own lifecycle read still refuses a changed subject.
+ */
+export async function headWriteInFlight(opts: {
+  inflightDir: string; owner: string; repo: string; headRefName: string; headSha: string;
+  claimKey?: (owner: string, repo: string, branch: string) => string;
+  readHead: () => Promise<string | undefined>;
+  isPidAlive?: (pid: number) => boolean;
+}): Promise<string | undefined> {
+  const key = opts.claimKey?.(opts.owner, opts.repo, opts.headRefName);
+  const claim = key === undefined ? null : readInflightLock(opts.inflightDir, key);
+  if (claim !== null && !isHolderStale(claim, { isPidAlive: opts.isPidAlive ?? defaultIsPidAlive })) {
+    return `fix round ${claim.run_id} (pid ${claim.pid}) holds ${opts.headRefName}`;
+  }
+  let live: string | undefined;
+  try {
+    live = await opts.readHead();
+  } catch {
+    // Deliberate: an unread re-read is no evidence of a moved head; the claim's own lifecycle read still refuses one.
+    return undefined;
+  }
+  // Only a readable sha is evidence the head moved; a row with no head reads as unread, as above.
+  return typeof live === "string" && /^[0-9a-f]{40}$/i.test(live) && live !== opts.headSha ? `the head moved from ${opts.headSha} to ${live}` : undefined;
 }
 
 export const PLAN_LINT_RETRY_FLAG = "--plan-lint-retry";
@@ -4182,6 +4218,16 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     // W1-T15005: held from before the claim is posted, so no read of the ledger ever finds this claim unheld; released
     // in the outer command's finally, after materialization and the review.
     if (!shadow) deps.onReviewClaim?.(holdReviewOfHead({ headSha: view.headRefOid, prUrl: view.url }, { ledgerPath, runId }));
+    const headWrite = shadow || reviewPrNumber(String(view.number)) === undefined ? undefined : await headWriteInFlight({ inflightDir: join(config.root, "state", "inflight"), owner, repo,
+        headRefName: view.headRefName, headSha: view.headRefOid, claimKey: "fixBranchClaimKey" in host ? host.fixBranchClaimKey?.bind(host) : undefined,
+        readHead: async () => mapRestPr(await (deps.fetchView ?? ghJsonAsync)(reviewViewArgs(owner, repo, String(view.number))) as RestPullRow).headRefOid });
+    if (headWrite !== undefined) {
+      log("review.stood_down", { pr_url: view.url, head_sha: view.headRefOid, review_input_digest: inputDigest, reason: HEAD_WRITE_IN_FLIGHT,
+        detail: headWrite });
+      console.log(`rmd review: PR #${view.number} not reviewed — ${headWrite}`);
+      exit.as("review-claim-held");
+      return 2;
+    }
     if (!shadow) try {
       const claimLedger = await readLedgerUnionRecords(dirname(ledgerPath), {
         selectRotation: () => false,
