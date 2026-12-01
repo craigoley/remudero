@@ -54,7 +54,8 @@ import { isVerdictOutcomeKind, VERDICT_OUTCOME_STEP, type VerdictOutcomeKind } f
 
 /** One case review's outcome, per model under test. Written by the pass; the cadence reads them back. */
 export const REVIEW_CALIBRATION_CASE_STEP = "review.calibration.case" as const;
-/** One model's score over its epoch's cases (`outcome: "scored"`, one row per model per pass), or a refusal
+/** One model's score over its epoch's cases (`outcome: "scored"`, one row per model per pass; `"no-cases"` when the pass
+ *  started none, W1-T15450), or a refusal
  *  before spending (`outcome: "refused"`, with its reason). The next pass reads the scored rows' decided pairs
  *  back, so an epoch never spends again on a pair it already decided. */
 export const REVIEW_CALIBRATION_RESULT_STEP = "review.calibration.result" as const;
@@ -702,7 +703,8 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
   for (const score of scores) {
     const key = `${score.provider}:${score.model}`;
     deps.log({
-      step: REVIEW_CALIBRATION_RESULT_STEP, outcome: "scored", epoch: current.epoch, provider: score.provider, model: score.model,
+      // W1-T15450: a pass that started no case scored nothing; a success-shaped row over it hid that calibration never ran.
+      step: REVIEW_CALIBRATION_RESULT_STEP, outcome: ran === 0 ? "no-cases" : "scored", epoch: current.epoch, provider: score.provider, model: score.model,
       control_false_fail: score.controlFalseFail, escaped_detection: score.escapedDetection, unmeasured: score.unmeasured,
       cost_usd: score.costUsd, duration_ms: score.durationMs, incumbent_rerun: score.incumbentRerun, ran_this_pass: ran,
       stopped: decisions.filter((d) => d.decided && d.pair.includes(key)).map((d) => ({
