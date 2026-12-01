@@ -142,11 +142,12 @@ function ruleOutcome(e: TriageSubject, evidence: TriageEvidence): TriageOutcome 
   return undefined;
 }
 
-/** W1-T15393: an answer that would change the contract or a gate is a question for the operator, never a fix
- *  round's constraint. Matched on the constraint text the judge wrote; the fix round's own scope guard and rule 15
- *  stand behind it. */
-const CONTRACT_OR_GATE_CHANGE =
-  /\b(?:skip|waive|disable|loosen|weaken|relax|narrow|drop|delete|remove|bypass|ignore|exempt)\b[^.;]*\b(?:tests?|proofs?|criteri(?:on|a)|acceptance|gates?|checks?|baselines?|ratchets?|guards?|review|thresholds?)\b|\b(?:amend|revise|edit|change|rewrite|modify|update|adjust|set|lower|raise|increase|decrease|replace)\b[^.;]*\b(?:acceptance|criteri(?:on|a)|proofs?|contract|tasks?\.ya?ml|tests?|test expectations?|expected values?|assertions?|gates?|checks?|baselines?|ratchets?|thresholds?|coverage|ci)\b|\b(?:tasks\.d|plan\/tasks)/i;
+/** W1-T15393: an answer that touches the contract or a gate is a question for the operator, never a fix round's
+ *  constraint. Matched on the SUBJECT, whatever the verb: any constraint naming a test, proof, criterion, gate,
+ *  check, baseline, threshold or coverage is refused, because a verb list can always be phrased around. A refusal
+ *  only delivers the issue to the operator, so a false match costs nothing. */
+const CONTRACT_OR_GATE_SUBJECT =
+  /\b(?:tests?|testing|specs?|proofs?|criteri(?:on|a)|acceptance|contracts?|gates?|checks?|baselines?|ratchets?|thresholds?|floors?|ceilings?|coverage|guards?|reviews?|reviewers?|ci|lint\w*|assertions?|expect\w*|waive\w*|exclusions?|exempt\w*|allow-?lists?|skip\w*|disabl\w*|bypass\w*|suppress\w*|no-verify)\b|\btasks?\.ya?ml\b|\b(?:tasks\.d|plan\/tasks)/i;
 
 /** W1-T15393: why the model's `answer` cannot be taken for `e`, or undefined when it can. PURE. */
 export function fleetAnswerRefusal(e: TriageSubject, evidence: TriageEvidence, constraint: string | undefined): string | undefined {
@@ -156,7 +157,7 @@ export function fleetAnswerRefusal(e: TriageSubject, evidence: TriageEvidence, c
     return `the fleet already answered this task at this head ("${evidence.fleetAnswerAtHead}") and it is held again`;
   }
   if (typeof constraint !== "string" || constraint.trim() === "") return "the answer carries no constraint";
-  if (CONTRACT_OR_GATE_CHANGE.test(constraint)) return "the answer asks to change the contract or a gate";
+  if (CONTRACT_OR_GATE_SUBJECT.test(constraint)) return "the answer touches the contract or a gate";
   return undefined;
 }
 

@@ -17245,6 +17245,13 @@ export async function recordFleetAnswer(e: Escalation, constraint: string | unde
     "or relabel it needs-human";
 }
 
+/** W1-T15393: a PR's pendingAnswer, reading the fleet's answer under the key its writer used: an unfiled PR's
+ *  escalation, answer and fix rows are all `PR-<n>` while its branch yields the literal `unfiled`. */
+export function pendingAnswerFor(taskId: string | undefined, prNumber: number, ledgerLines: ReadonlyArray<Record<string, unknown>>,
+  questionLines: ReadonlyArray<Record<string, unknown>>): OpenPrView["pendingAnswer"] {
+  return taskId ? operatorVerdictEvidence(taskId, ledgerLines, questionLines, reviewLedgerKeyFor(taskId, prNumber)) : undefined;
+}
+
 /** W1-T435 — the fix rung's OPERATOR-STEERED re-arm, producing the SAME
  *  {@link OpenPrView.pendingAnswer} shape W1-T78 wired but never had a producer for, routed through
  *  the identical row and ceiling. ONE pass over TWO local sources: a one-tap verdict carrying a
@@ -17253,6 +17260,8 @@ export function operatorVerdictEvidence(
   taskId: string,
   ledgerLines: ReadonlyArray<Record<string, unknown>>,
   questionLines: ReadonlyArray<Record<string, unknown>>,
+  /** W1-T15393: the key the fleet's answer and the fix lane's dispatch rows carry (`PR-<n>` for an unfiled PR). */
+  answerKey: string = taskId,
 ): NonNullable<OpenPrView["pendingAnswer"]> | undefined {
   const parts: string[] = [];
   const evidenceTimes: string[] = [];
@@ -17282,7 +17291,7 @@ export function operatorVerdictEvidence(
   }
 
   // W1-T15393: the fleet's own answer, labelled as the fleet's so no reader takes it for the operator's.
-  const fleet = lastMatching(ledgerLines, (l) => l.step === UNSTICK_ANSWERED_STEP && l.task_id === taskId &&
+  const fleet = lastMatching(ledgerLines, (l) => l.step === UNSTICK_ANSWERED_STEP && l.task_id === answerKey &&
     typeof l.constraint === "string" && l.constraint.trim() !== "");
   if (fleet) {
     parts.push(`Fleet unstick judge (not the operator) answered: ${(fleet.constraint as string).trim()}`);
@@ -17292,7 +17301,7 @@ export function operatorVerdictEvidence(
   if (parts.length === 0) return undefined;
   // A fix round dispatched after the newest answer already carried it; the answer still steers later rounds as
   // their constraint, but it must not re-arm the rung on every pass forever.
-  const lastDispatch = lastMatching(ledgerLines, (l) => l.step === "fix.dispatch" && l.task_id === taskId);
+  const lastDispatch = lastMatching(ledgerLines, (l) => l.step === "fix.dispatch" && (l.task_id === taskId || l.task_id === answerKey));
   const newestEvidence = evidenceTimes.reduce((a, b) => (b > a ? b : a), "");
   const spent = typeof lastDispatch?.ts === "string" && newestEvidence !== "" && lastDispatch.ts > newestEvidence;
   const fleetNewest = fleet !== undefined && typeof fleet.ts === "string" && fleet.ts === newestEvidence;

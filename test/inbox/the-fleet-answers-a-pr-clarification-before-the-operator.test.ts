@@ -13,6 +13,7 @@ import {
   fleetAnswerAtHead,
   fleetAnswerWouldRearm,
   operatorVerdictEvidence,
+  pendingAnswerFor,
   recordFleetAnswer,
   renderClarificationQuestion,
   DEFAULT_SWEEP_POLICY,
@@ -140,6 +141,19 @@ test("W1-T15393 criterion 1: an answerable clarification the judge answers re-ar
   // A fix round dispatched after the answer spends it, exactly as an operator's answer is spent.
   const later = [...f.rows(), { step: "fix.dispatch", task_id: "W1-T15198", ts: new Date(Date.now() + 1000).toISOString() }];
   assert.equal(operatorVerdictEvidence("W1-T15198", later, [])?.spent, true);
+  // An unfiled PR: its branch yields the literal `unfiled`, but its escalation, answer and fix rows are `PR-<n>`.
+  const g = fixture(t, answer);
+  const unfiled = reviewRedPr({ taskId: "unfiled", headRefName: "run-unfiled-1796000000000", prNumber: 21296,
+    prUrl: "https://github.com/craigoley/remudero/pull/21296" });
+  await g.escalate(unfiled);
+  const unfiledRow = g.rows().find((r) => r.step === UNSTICK_ANSWERED_STEP);
+  assert.equal(unfiledRow?.task_id, "PR-21296", "the answer is written under the PR's own key");
+  const unfiledAnswer = pendingAnswerFor("unfiled", 21296, g.rows(), []);
+  assert.equal(unfiledAnswer?.constraint, `Fleet unstick judge (not the operator) answered: ${CONSTRAINT}`, "the next pass reads it back");
+  assert.equal(deriveDisposition({ ...unfiled, pendingAnswer: unfiledAnswer }, DEFAULT_SWEEP_POLICY).disposition, ANSWER_REARM_RULE.disposition);
+  const unfiledLater = [...g.rows(), { step: "fix.dispatch", task_id: "PR-21296", ts: new Date(Date.now() + 1000).toISOString() }];
+  assert.equal(pendingAnswerFor("unfiled", 21296, unfiledLater, [])?.spent, true, "the fix lane's PR-<n> dispatch spends it");
+  assert.equal(pendingAnswerFor(undefined, 21296, g.rows(), []), undefined);
   // Rotation keeps the answer, and the triage evidence slice reads it.
   assert.ok(DECISION_RELEVANT_LEDGER_STEPS.has(UNSTICK_ANSWERED_STEP));
   assert.ok(ESCALATION_TRIAGE_EVIDENCE_SLICE.steps.includes(UNSTICK_ANSWERED_STEP));
@@ -162,6 +176,11 @@ test("W1-T15393 criterion 2: the fleet's answer is refused and the escalation de
     ["plain baseline change", refused(subject(), {}, { ...answerVerdict, constraint: "Change the coverage baseline from 90% to 85%" })],
     ["CI threshold change", refused(subject(), {}, { ...answerVerdict, constraint: "Lower the CI threshold from 90% to 85%" })],
     ["test expectation change", refused(subject(), {}, { ...answerVerdict, constraint: "Update the test expected value to 0" })],
+    // Matched on the subject, not the verb: no verb list can be phrased around.
+    ["coverage floor, no verb", refused(subject(), {}, { ...answerVerdict, constraint: "Use 85% as the coverage floor for run-task.ts" })],
+    ["ratchet, no verb", refused(subject(), {}, { ...answerVerdict, constraint: "Let the ratchet accept 1011 importers" })],
+    ["proof, no verb", refused(subject(), {}, { ...answerVerdict, constraint: "The proof should grep for the renamed symbol" })],
+    ["gate, no verb", refused(subject(), {}, { ...answerVerdict, constraint: "Treat the ci-gate red as advisory" })],
   ] as const) {
     assert.equal(outcome.kind, "deliver", `${why} is delivered`);
   }
