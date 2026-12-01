@@ -153,6 +153,31 @@ test("W1-T15413 criterion 2: a flipped criterion takes a third sample and the ma
   assert.equal(splitWithPeerFailure.verdict.verdictWithheld, "required-semantic-incomplete-verdicts");
 });
 
+// Review of 0577afb88: on the ADVISORY path a sample can carry no verdict for a disputed criterion (an SDK
+// error_max_turns, or a transcript that omits it). A peer criterion's settled FAIL must not let the proof floor mark
+// the disputed criterion met: [fail,none,none], [fail,none,pass] and [fail,pass,none] all withhold (design item 3).
+test("W1-T15413 criterion 2: a flipped criterion takes a third sample and the majority stands, and an advisory disputed criterion with no vote never posts", async (t) => {
+  const bareFailure = "REVIEW_VERDICT 1: FAIL";
+  const cases: { name: string; samples: Sample[]; c2: string[] }[] = [
+    { name: "[fail,none,none]", c2: ["fail", "none", "none"], samples: [
+      [bareFailure, fail(2), pass(3)].join("\n"), { subtype: "error_max_turns" }, [bareFailure, pass(3)].join("\n")] },
+    { name: "[fail,none,pass]", c2: ["fail", "none", "pass"], samples: [
+      [bareFailure, fail(2), pass(3)].join("\n"), { subtype: "error_max_turns" }, [bareFailure, pass(2), pass(3)].join("\n")] },
+    { name: "[fail,pass,none]", c2: ["fail", "pass", "none"], samples: [
+      [bareFailure, fail(2), pass(3)].join("\n"), [bareFailure, pass(2), pass(3)].join("\n"), [bareFailure, pass(3)].join("\n")] },
+  ];
+  for (const { name, samples, c2 } of cases) {
+    const r = await review(t, samples, false);
+    assert.equal(r.spawns.length, 3, `${name}: a disagreement takes a third sample`);
+    assert.deepEqual((r.settled[0]!.votes as string[][])[1], c2, `${name}: criterion 2's votes`);
+    assert.equal((r.settled[0]!.votes as string[][])[0]!.filter((v) => v === "fail").length >= 2, true, `${name}: a peer FAIL settles`);
+    assert.equal((r.settled[0]!.settled as string[])[1], "none", `${name}: criterion 2 has no majority verdict`);
+    assert.equal(r.posted.length, 0, `${name}: nothing posts`);
+    assert.notEqual(r.verdict.state, "success", `${name}: the proof floor never marks the disputed criterion met`);
+    assert.equal(r.verdict.verdictWithheld, "required-semantic-incomplete-verdicts", `${name}: withheld per design item 3`);
+  }
+});
+
 test("W1-T15413: each settled criterion carries history evidence from its majority supplier", () => {
   const a = "a".repeat(64), b = "b".repeat(64), c = "c".repeat(64), d = "d".repeat(64);
   const settled = settleSemanticSamples([

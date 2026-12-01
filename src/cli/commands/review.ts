@@ -32,7 +32,8 @@ import { appendLedger, REVIEW_LANE_ABORTED_STEP } from "../../lib/ledger.js";
 import { NO_CRITERIA_FAIL_SUMMARY, NO_CRITERIA_REVIEWER_OUTCOME, requiredSemanticDecisionDigest } from "../../lib/required-semantic-review.js";
 import { deriveTaskClass } from "../../lib/task-class.js";
 import { withReceiptWork } from "../../lib/benchmark-run.js";
-import { REVIEW_VERDICT_SETTLED_STEP, sampleFails, samplesAgree, semanticSample, settleSemanticSamples } from "../../lib/review-verdict-settle.js";
+import { REVIEW_VERDICT_SETTLED_STEP, sampleFails, samplesAgree, semanticSample, settledRequiresCompleteVerdicts as settledRequiresCompleteVerdictsOf,
+  settleSemanticSamples } from "../../lib/review-verdict-settle.js";
 import { classifyReviewOutcome, DOWNGRADE_UNCLASSIFIED, recordedReviewVerdictLines, reviewReplayLedgerFields, unclassifiedDowngrades, type ReviewReplayInput, type ReviewOutcomeDecision } from "../../lib/review-outcome-class.js";
 import { type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
@@ -2315,9 +2316,8 @@ export async function runReview(host: ReviewCommandHost, args: {
           reviewerUnable = settled.unable;
           settledVerdictLines = settled.lines.flat();
           settledHistoryEvidence = settled.historyEvidence;
-          // A split always needs another review. Agreeing omissions can accompany a settled FAIL.
-          settledRequiresCompleteVerdicts = settled.hasUnresolvedSplit ||
-            (settled.settledVotes.includes("none") && !settled.semantic.includes(false));
+          // A disputed criterion with no majority verdict always needs another review, beside a peer FAIL too.
+          settledRequiresCompleteVerdicts = settledRequiresCompleteVerdictsOf(settled);
         }
         // The reviewer is fresh (no resume) — reap its SDK scratchpad now, before
         // withTempDir removes reviewCwd. Best-effort, guarded (lib/worker-scratch).

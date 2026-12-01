@@ -72,6 +72,9 @@ export interface SettledSemantic extends SemanticSample {
   historyEvidence: ReviewerHistoryEvidence;
   /** True when no vote has a majority on at least one criterion. */
   hasUnresolvedSplit: boolean;
+  /** True when a criterion the samples disagreed on settles with no verdict: no majority, or a `none` majority
+   *  beside a cast vote (fail, none, none after an errored sample and an omission). */
+  disputedWithoutVerdict: boolean;
   /** True when any criterion's votes disagreed. */
   flip: boolean;
 }
@@ -85,12 +88,13 @@ export function settleSemanticSamples(samples: readonly SemanticSample[]): Settl
   const historyPassClauses = new Map<number, string>();
   const historyAcknowledgements: { criterion: number; id: string }[] = [];
   const settled: SettledSemantic = { semantic: [], clauses: [], unable: [], lines: [], votes: [], settledVotes: [],
-    historyEvidence: { passClauses: historyPassClauses, acknowledgements: historyAcknowledgements }, hasUnresolvedSplit: false, flip: false };
+    historyEvidence: { passClauses: historyPassClauses, acknowledgements: historyAcknowledgements }, hasUnresolvedSplit: false, disputedWithoutVerdict: false, flip: false };
   for (let i = 0; i < count; i++) {
     const votes = samples.map((sample) => vote(sample, i));
     if (votes.some((v) => v !== votes[0])) settled.flip = true;
     const majority = votes.find((v) => votes.filter((w) => w === v).length * 2 > votes.length);
     if (majority === undefined) settled.hasUnresolvedSplit = true;
+    if ((majority ?? "none") === "none" && votes.some((v) => v !== "none")) settled.disputedWithoutVerdict = true;
     const from = majority === undefined ? undefined : samples[votes.indexOf(majority)]!;
     settled.votes.push(votes);
     settled.settledVotes.push(majority ?? "none");
@@ -104,4 +108,13 @@ export function settleSemanticSamples(samples: readonly SemanticSample[]): Settl
     historyAcknowledgements.push(...(from?.historyEvidence.acknowledgements.filter((item) => item.criterion === criterion) ?? []));
   }
   return settled;
+}
+
+/** Design item 3 on EVERY path, advisory included: a criterion the samples disputed and no majority judged must not
+ *  reach `judgeCriterion`, where the proof floor would mark it met. So the settle asks the required-semantic gate to
+ *  withhold it, even beside a peer criterion's settled FAIL (review of #21363 at 0577afb88). Agreeing omissions are
+ *  not a dispute: they post beside a settled FAIL, and are withheld only when nothing failed. */
+export function settledRequiresCompleteVerdicts(settled: SettledSemantic): boolean {
+  return settled.hasUnresolvedSplit || settled.disputedWithoutVerdict ||
+    (settled.settledVotes.includes("none") && !settled.semantic.includes(false));
 }
