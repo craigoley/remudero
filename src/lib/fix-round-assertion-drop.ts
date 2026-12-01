@@ -10,9 +10,8 @@
  * origin/main hold in a test file never commits or pushes; the refusal names the file and the statement.
  * INVARIANT new-assertions-land: a round that only adds assertions, edits a test the PR itself added, or merges main
  * where main changed the statement, lands exactly as before.
- * EXEMPT: a test file holding one of the PR's own acceptance proofs (a `unit test:` title it contains, or the path a
- * `unit test:` or `grep:` proof names). The reviewer judges those proofs every round, and a fix round may sharpen them (W1-T15206); every other
- * main-held assertion, such as #21343's, stays refused.
+ * EXEMPT: the PR's own acceptance-proof tests ({@link proofHeldAssertions}). The reviewer judges those proofs every
+ * round, and a fix round may sharpen them (W1-T15206); every other main-held assertion, such as #21343's, stays refused.
  */
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -73,43 +72,73 @@ export interface AssertionDropFile { path: string; start?: string; main?: string
 
 const UNIT_TEST_PROOF = /^\s*unit test:\s*(.+?)\s*$/i;
 /** `grep: <pattern> in <path>`, read as review.ts reads it: the path is the file the proof greps. */
-const GREP_PROOF = /^\s*grep:\s*.+?\s+in\s+(\S+)\s*$/i;
+const GREP_PROOF = /^\s*grep:\s*(.+?)\s+in\s+(\S+)\s*$/i;
+const TEST_BLOCK_START = /(?:^|[^\w$.])(?:test|it)(?:\.\w+)?\s*\(/;
 
-/** What the PR's acceptance proofs name: `unit test:` titles or paths, and the files `grep:` proofs read. */
-export interface ProofTargets { titles: string[]; paths: string[] }
+/** What the PR's acceptance proofs name: `unit test:` targets (a title, or a path that names the whole file) and the
+ *  `grep:` proofs' patterns with the file each reads. */
+export interface ProofTargets { titles: string[]; greps: { pattern: string; path: string }[] }
 
 export function acceptanceProofTargets(proofs: readonly string[]): ProofTargets {
-  const targets: ProofTargets = { titles: [], paths: [] };
+  const targets: ProofTargets = { titles: [], greps: [] };
   for (const raw of proofs) {
     const proof = raw.replace(/`/g, "");
     const unit = UNIT_TEST_PROOF.exec(proof);
     if (unit) targets.titles.push(unit[1]!);
     const grep = GREP_PROOF.exec(proof);
-    if (grep) targets.paths.push(grep[1]!);
+    if (grep) targets.greps.push({ pattern: grep[1]!, path: grep[2]! });
   }
   return targets;
 }
 
-/** Whether `file` holds one of the PR's acceptance proofs: a path a proof names, or a `unit test:` title (or path)
- *  the file's text or path holds, read as the executor reads it, a literal substring. */
-export function holdsAcceptanceProof(file: AssertionDropFile, targets: ProofTargets): boolean {
+/** Each `test(`/`it(` call in `text`: the line it opens on and its whole text, until its parentheses close. */
+function testBlocks(text: string): { head: string; body: string }[] {
+  const blocks: { head: string; body: string }[] = [];
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    if (!TEST_BLOCK_START.test(lines[i]!)) continue;
+    const body = [lines[i]!];
+    let depth = parenDelta(lines[i]!);
+    for (let j = i + 1; depth > 0 && j < lines.length; j++) {
+      body.push(lines[j]!);
+      depth += parenDelta(lines[j]!);
+    }
+    blocks.push({ head: lines[i]!, body: body.join("\n") });
+  }
+  return blocks;
+}
+
+/**
+ * The assertions in `text` that belong to one of the PR's own acceptance proofs: every assertion when a `unit test:`
+ * proof names this file's path, otherwise those inside a test whose opening line holds a `unit test:` title, or the
+ * pattern of a `grep:` proof over this file. Matched as literal substrings, as the executor reads a title; a test
+ * the proof does not name keeps its main-held assertions refused, so a proof added to an existing file exempts only
+ * itself (#21444 review).
+ */
+export function proofHeldAssertions(path: string, text: string, targets: ProofTargets): Set<string> {
   // sameTestFile: a proof naming a test that moved still names it, as the fix runner resolves it (W1-T15206).
-  return [...targets.paths, ...targets.titles].some((target) => sameTestFile(target, file.path))
-    || targets.titles.some((title) => [file.start, file.after].some((text) => text !== undefined && text.includes(title)));
+  if (targets.titles.some((target) => sameTestFile(target, path))) return assertionStatements(text);
+  const names = [...targets.titles, ...targets.greps.filter((grep) => sameTestFile(grep.path, path)).map((grep) => grep.pattern)];
+  const held = new Set<string>();
+  if (names.length === 0) return held;
+  for (const block of testBlocks(text)) {
+    if (names.some((name) => block.head.includes(name))) for (const statement of assertionStatements(block.body)) held.add(statement);
+  }
+  return held;
 }
 
 /** Every assertion the round's start and origin/main both hold that the round's tree no longer holds, outside the
- *  test files that hold one of the PR's own acceptance proofs. */
+ *  PR's own acceptance-proof tests. */
 export function droppedAssertions(files: readonly AssertionDropFile[], proofs: readonly string[] = []): string[] {
   const dropped: string[] = [];
   const targets = acceptanceProofTargets(proofs);
   for (const file of files) {
     if (file.start === undefined || file.main === undefined) continue;
-    if (holdsAcceptanceProof(file, targets)) continue;
+    const exempt = proofHeldAssertions(file.path, file.start, targets);
     const onMain = assertionStatements(file.main);
     const remaining = assertionStatements(file.after ?? "");
     for (const statement of assertionStatements(file.start)) {
-      if (onMain.has(statement) && !remaining.has(statement)) dropped.push(`${file.path}: "${statement}"`);
+      if (onMain.has(statement) && !remaining.has(statement) && !exempt.has(statement)) dropped.push(`${file.path}: "${statement}"`);
     }
   }
   return dropped;
