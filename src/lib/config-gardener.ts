@@ -34,7 +34,7 @@ import { openWeightCandidatesForCapability, openWeightCapabilityForRequestedMode
 import { gardenNeedsInventory, gardenPassDue, landedPrUrl, gardenStatePath, judgeGardenDecision, readGardenState, runGardenAsync, type GardenAction, type GardenCheckout, type GardenPassResult, type GardenSpec, type GardenerDeps, type PrState } from "./gardener.js";
 import { buildEntryWeightIndex, DEFAULT_KNOWLEDGE_BUDGET_CHARS, loadLearningsCorpus } from "./learnings.js";
 import type { LedgerLine } from "./ledger.js";
-import { ledgerRotationDigests, ledgerRotationEntries, openLedgerUnion, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook } from "./ledger-union.js";
+import { ledgerRotationDigests, ledgerRotationEntries, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook } from "./ledger-union.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import type { BillingMode } from "./env.js";
 import {
@@ -578,8 +578,9 @@ interface InventoryMeasurement {
   recommendations: AdoptMountRecommendation[];
 }
 
-type ConfigMeasurement = InventoryMeasurement | { kind: "mount"; stateDir: string; sweepScript: string };
-type MeasurementReply = { ok: true; value: ConfigInventory | MountSweep } | { ok: false; reason: string };
+type ConfigMeasurement = InventoryMeasurement | { kind: "mount"; stateDir: string; sweepScript: string } |
+  { kind: "randomised"; stateDir: string; sinceTs: string };
+type MeasurementReply = { ok: true; value: ConfigInventory | MountSweep | Array<Record<string, unknown>> } | { ok: false; reason: string };
 type MountSweep = { cells: MountHeadroomCell[]; corpus?: { unread: string[] } };
 const CONFIG_MEASUREMENT_WORKER_KIND = "remudero-config-measurement";
 
@@ -625,8 +626,9 @@ export function configMeasurementOffLoop<T>(input: ConfigMeasurement, workerUrl:
 /** Named worker body so tests can also exercise the read and error replies in the instrumented thread. */
 export async function serveConfigMeasurement(input: ConfigMeasurement, port: { postMessage(reply: MeasurementReply): void }): Promise<void> {
   try {
-    let value: ConfigInventory | MountSweep;
+    let value: ConfigInventory | MountSweep | Array<Record<string, unknown>>;
     if (input.kind === "inventory") value = await buildConfigInventory(input);
+    else if (input.kind === "randomised") value = readRandomisedEvidenceRows(input.stateDir, input.sinceTs);
     else {
       const m = await tsImport(pathToFileURL(input.sweepScript).href, import.meta.url) as { buildMountHeadroomSweep: (stateDir: string) => MountSweep };
       value = await cachedMountHeadroomSweep(input.stateDir, input.sweepScript, m.buildMountHeadroomSweep);
@@ -637,7 +639,6 @@ export async function serveConfigMeasurement(input: ConfigMeasurement, port: { p
   }
 }
 
-if (!isMainThread && workerData?.kind === CONFIG_MEASUREMENT_WORKER_KIND) void serveConfigMeasurement(workerData.input, parentPort!);
 
 /** Each run with the `mount_class` of its first `run.start`, the row `gatherRuns` reads its task class from. */
 function withMountClass(runs: RunSummary[], rows: readonly Record<string, unknown>[]): ConfigRun[] {
@@ -736,6 +737,24 @@ export const RANDOMISED_FINDING_STEP = `${CONFIG_GARDEN_NAME}.randomised_finding
  *  so the newest row of every live one is days old at most; the inventory's own read spans the same 60 days. */
 const RANDOMISED_EVIDENCE_DAYS = 60;
 
+/** The steps the randomised source reads: experiment results, policy estimates and the findings already written. */
+export const RANDOMISED_EVIDENCE_STEPS: readonly string[] = [RANDOMISED_EXPERIMENT_STEP, RANDOMISED_ESTIMATE_STEP, RANDOMISED_FINDING_STEP];
+
+/**
+ * W1-T15625: the randomised source's evidence since `sinceTs`. OBSERVED 2026-12-01 on the fleet host: streaming 60 days
+ * of archived rotations for these three steps used 107 CPU-seconds of a config pass. Archived rotations now come from
+ * durable digests ({@link configGardenRotationDigests}), so a pass decompresses only a rotation it has not seen, and
+ * `null` parses every archive. An unread archive, live file or directory refuses the read: a missing file could hold
+ * an experiment's newest row. Synchronous, so it runs on the measurement worker, never on the event loop.
+ */
+export function readRandomisedEvidenceRows(stateDir: string, sinceTs: string,
+  rotationRecords: LedgerRotationHook | null = configGardenRotationDigests(stateDir, RANDOMISED_EVIDENCE_STEPS)): Array<Record<string, unknown>> {
+  const read = readLedgerUnionRecordsSync(stateDir, { step: RANDOMISED_EVIDENCE_STEPS, sinceTs, refuseIncomplete: true,
+    ...(rotationRecords === null ? {} : { rotationRecords }) });
+  if (!read.ok) throw new Error(`incomplete ledger union: ${read.unread.join(", ")}`);
+  return read.rows;
+}
+
 const findingKey = (step: unknown, id: unknown, day: unknown, setting: unknown): string => JSON.stringify([step, id, day, setting]);
 
 /**
@@ -756,17 +775,15 @@ export function randomisedRecommendationSource(opts: {
   codexModel: string | undefined;
   /** The experiments a result's arms are mapped through; the live list when absent. */
   experiments?: readonly RoutingExperiment[];
+  /** The evidence read: {@link readRandomisedEvidenceRows} on the measurement worker when absent. */
+  readRows?: (stateDir: string, sinceTs: string) => Promise<Array<Record<string, unknown>>>;
 }): () => Promise<RandomisedMountRecommendation[]> {
+  const readRows = opts.readRows ??
+    ((stateDir: string, sinceTs: string) => configMeasurementOffLoop<Array<Record<string, unknown>>>({ kind: "randomised", stateDir, sinceTs }));
   return async () => {
     try {
-      const unread: string[] = [];
-      const rows: Array<Record<string, unknown>> = [];
       const sinceTs = fixedClock(systemClock.now() - RANDOMISED_EVIDENCE_DAYS * 24 * 3600 * 1000).iso();
-      for await (const row of openLedgerUnion(opts.stateDir, {
-        step: [RANDOMISED_EXPERIMENT_STEP, RANDOMISED_ESTIMATE_STEP, RANDOMISED_FINDING_STEP], sinceTs,
-        onUnreadArchive: (path) => unread.push(path), onUnreadLive: (path) => unread.push(path), onUnreadDirectory: (path) => unread.push(path),
-      })) rows.push(row);
-      if (unread.length > 0) throw new Error(`incomplete ledger union: ${unread.join(", ")}`);
+      const rows = await readRows(opts.stateDir, sinceTs);
       const outcomes = randomisedMountRecommendations(rows, loadMounts(opts.mountsFile), opts.experiments ?? ROUTING_EXPERIMENTS, { codexModel: opts.codexModel });
       const written = new Set(rows.filter((r) => r.step === RANDOMISED_FINDING_STEP).map((r) => findingKey(r.evidence_step, r.evidence_id, r.day, r.setting)));
       // W1-T14305: a winner no covered row can take is a finding too, through the same once-per-evidence-day key.
@@ -1842,3 +1859,6 @@ export function startConfigGarden(spec: ConfigGardenSpec, deps: GardenerDeps, so
   timer.unref?.();
   return { stop: () => clearInterval(timer) };
 }
+
+// The worker entry runs last, so every module constant a measurement reads is initialised before it starts (W1-T15625).
+if (!isMainThread && workerData?.kind === CONFIG_MEASUREMENT_WORKER_KIND) void serveConfigMeasurement(workerData.input, parentPort!);
