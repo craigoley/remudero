@@ -1407,6 +1407,7 @@
     "worktree_retire.would_retire"
   ],
   "recordOnly": {
+    "sweep.fix.claim_released_at_pass_end": "W1-T15482: an evidence row naming a fix claim the pass released at its end because no dispatch took or released it; the release itself is the fix, so nothing re-reads the row.",
     "sweep.base_delta_local": "W1-T15390: one evidence row per cut compare list the sweep re-reads from its local checkout (outcome, main, merge base, file count); the replaced list itself feeds the refresh decision, so nothing re-reads the row.",
     "fix.reproduction_check": "W1-T15206 records the proof-named test outcomes on the round, reviewed and base trees. The round_id joins the check to its fix dispatch for comparison with the next review verdict.",
     "inbox.draft_outbox_flush_deferred": "2026-11-29: the draft rung met a busy registry lock while flushing an earlier pass's receipts; they stay in the outbox for the next pass, so nothing re-reads the row.",
