@@ -1188,22 +1188,30 @@ function reviewSignatureSpans(source: string, signature: readonly string[], expa
   return spans;
 }
 
-/** Keep runtime tokens on their original source lines. Types and comments occupy no tokens. */
-function runtimeReviewLines(source: string): string[] {
+type ReviewToken = { text: string; lineBreak?: true };
+
+/** Use source lines to select tokens without making formatting part of the evidence. */
+function runtimeReviewLines(source: string): ReviewToken[][] {
   try {
     const erased = stripTypeScriptTypes(source, { mode: "strip" });
-    const lines: string[][] = erased.split("\n").map(() => []);
+    const lines: ReviewToken[][] = erased.split(/\r\n|[\n\r\u2028\u2029]/).map(() => []);
+    let previous = "";
+    let previousEnd = 0;
     for (const token of tokenizer(erased, { ecmaVersion: "latest", sourceType: "module", locations: true })) {
-      const line = token.loc!.start.line - 1;
-      for (const [offset, part] of erased.slice(token.start, token.end).split("\n").entries()) {
-        lines[line + offset]!.push(part);
-      }
+      const { start, end } = token.loc!;
+      const text = erased.slice(token.start, token.end);
+      // These tokens participate in newline-sensitive productions such as `return` and postfix `++`.
+      const restricted = /^(?:return|throw|break|continue|yield)$/.test(previous) || /^(?:\+\+|--|=>)$/.test(text);
+      const evidence: ReviewToken = restricted && start.line > previousEnd ? { text, lineBreak: true } : { text };
+      for (let line = start.line; line <= end.line; line++) lines[line - 1]!.push(evidence);
+      previous = text;
+      previousEnd = end.line;
     }
-    return lines.map((tokens) => tokens.length === 0 ? "" : JSON.stringify(tokens));
+    return lines;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (!(error instanceof SyntaxError) && code !== "ERR_INVALID_TYPESCRIPT_SYNTAX" && code !== "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") throw error;
-    return stripComments(source, { keepLines: true }).split("\n");
+    return stripComments(source, { keepLines: true }).split("\n").map((line) => line.trim() === "" ? [] : [{ text: line.trimEnd() }]);
   }
 }
 
@@ -1212,11 +1220,13 @@ function changedReviewSpans(diff: string, before: string, after: string, spans: 
   const newLines = runtimeReviewLines(after);
   const oldSpans = spans(before);
   const newSpans = spans(after);
-  const inHunk = (lines: string[], selected: ReviewSourceSpan[], start: number, count: number) =>
-    lines.slice(start - 1, start - 1 + count).filter((line, offset) => {
+  const inHunk = (lines: ReviewToken[][], selected: ReviewSourceSpan[], start: number, count: number) => {
+    const tokens = new Set(lines.slice(start - 1, start - 1 + count).flatMap((line, offset) => {
       const at = start + offset;
-      return line.trim() !== "" && selected.some((span) => span.start <= at && at <= span.end);
-    }).map((line) => line.trimEnd()).join("\n");
+      return selected.some((span) => span.start <= at && at <= span.end) ? line : [];
+    }));
+    return JSON.stringify([...tokens]);
+  };
   for (const hunk of diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
     const oldCode = inHunk(oldLines, oldSpans, Number(hunk[1]), Number(hunk[2] ?? "1"));
     const newCode = inHunk(newLines, newSpans, Number(hunk[3]), Number(hunk[4] ?? "1"));
@@ -1432,11 +1442,40 @@ function commandPolicySpans(source: string, scope: SemanticClassifierScope): Rev
   if (classifier < 0) return [];
   const recorded = lines.findIndex((line, index) => index > classifier && /\blog\s*\(\s*["']review\.semantic_incomplete["']/.test(line));
   if (recorded < 0) return [];
-  return lines.slice(inputs, recorded + 1).flatMap((line, offset) => {
+  const spans = lines.slice(inputs, recorded + 1).flatMap((line, offset) => {
     if (scope === "outcome" && /^\s*verdict_lines:/.test(line)) return [];
     const at = inputs + offset + 1;
     return [{ start: at, end: at }];
   });
+  if (scope === "verdicts") return spans;
+  const outcome = /\breviewer_outcome:\s*([A-Za-z_$][\w$]*)/.exec(lines.slice(inputs, classifier).join("\n"))?.[1];
+  if (outcome === undefined) return spans;
+  const owner = (topLevelUnits(source) ?? []).find((unit) => unit.start <= inputs + 1 && unit.end >= classifier + 1);
+  if (owner === undefined) return spans;
+  const code = maskLiterals(lines.slice(owner.start - 1, inputs).join("\n")).split("\n");
+  const used = new Set([outcome]);
+  for (let index = code.length - 1; index >= 0; index--) {
+    const assignment = /^\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)(?:\s*:[^=]+)?\s*=(?!=|>)(.*)$/.exec(code[index]!);
+    if (assignment === null || !used.has(assignment[1])) continue;
+    // The no-criteria override applies before a worker is attempted. The call's arguments
+    // still determine the outcome of a worker that was launched.
+    const workerCall = assignment[1] === outcome && /^\s*(?:\w+\s*\?\s*NO_CRITERIA_REVIEWER_OUTCOME\s*:\s*)?reviewerOutcome\s*\(\s*\{\s*$/.test(assignment[2]);
+    let end = index;
+    let expression = assignment[2];
+    let depth = 0;
+    for (;;) {
+      const part = end === index ? expression : code[end]!;
+      depth += (part.match(/[({\[]/g)?.length ?? 0) - (part.match(/[)}\]]/g)?.length ?? 0);
+      if (depth <= 0 && !/(?:&&|\|\||\?|:)\s*$/.test(part)) break;
+      if (++end >= code.length) break;
+      expression += "\n" + code[end];
+    }
+    const first = workerCall && end > index ? index + 1 : index;
+    const input = first === index ? expression : expression.slice(expression.indexOf("\n") + 1);
+    for (const word of input.match(/[A-Za-z_$][\w$]*/g) ?? []) used.add(word);
+    spans.push({ start: owner.start + first, end: owner.start + Math.min(end, code.length - 1) });
+  }
+  return spans;
 }
 
 /** A fixed return for another outcome still controls reachability. Its predicate matters,
