@@ -807,8 +807,12 @@ export function passDisputesStandingFailure(verdict: Pick<ReviewVerdict, "state"
   if (standing.inputDigest !== undefined && writer.inputDigest !== undefined && standing.inputDigest !== writer.inputDigest) return undefined;
   if (standing.codeSha !== undefined && writer.codeSha !== undefined && standing.codeSha !== writer.codeSha) return undefined;
   const majority = verdict.verdictFlipMajority;
-  const majoritySettledClaims = new Set(standing.inputDigest !== undefined && writer.inputDigest !== undefined &&
-    standing.inputDigest === writer.inputDigest && majority !== undefined && Number.isInteger(majority.samples) && majority.samples >= 3 &&
+  // A legacy markerless ops FAIL has no input digest to compare. A majority is itself
+  // assembled only from the current PR/head/input/contract sample set, so it can settle
+  // that same criterion even when the standing acceptance-only comment predates markers.
+  const majoritySettledClaims = new Set(writer.inputDigest !== undefined &&
+    (standing.inputDigest === undefined || standing.inputDigest === writer.inputDigest) &&
+    majority !== undefined && Number.isInteger(majority.samples) && majority.samples >= 3 &&
     Array.isArray(majority.rawMet) && majority.rawMet.length === verdict.criteria.length && majority.rawMet.every((met) => typeof met === "boolean") &&
     Array.isArray(majority.met) && majority.met.length === verdict.criteria.length && majority.met.every((met) => typeof met === "boolean")
     ? verdict.criteria.flatMap((criterion, index) => criterion.met && majority.met[index] === true ? [criterion.claim.trim()] : []) : []);
@@ -3007,10 +3011,11 @@ export async function runReview(host: ReviewCommandHost, args: {
   const comment = opsComment
     ? opsReviewCommentBody(verdict.state, task.acceptance ?? [], verdict.criteria)
     : parts.join("\n\n---\n\n");
-  // Only a standing failure needs a writer in an ops comment. Repeated failures preserve the first
-  // marker for this input and reviewer code so changing just the run ID cannot append another review.
+  // Ops comments expose acceptance text only. The marker belongs to non-ops comments; adding it
+  // to a first ops FAIL changed the original public comment shape (agreement-posts-unchanged).
+  // Normalize it during comparison so older marked comments remain compatible with this body.
   const opsFailure = opsComment && verdict.state === "failure";
-  const body = !opsComment || opsFailure ? `${comment}\n\n${reviewWriterMarker(args.runId, inputDigest, codeSha)}` : comment;
+  const body = opsComment ? comment : `${comment}\n\n${reviewWriterMarker(args.runId, inputDigest, codeSha)}`;
   if (opsFailure) {
     postReviewCommentGuarded(prUrl, body, { commitSha: headSha,
       compareBody: value => value.replace(REVIEW_WRITER_MARKER, "").trimEnd() });

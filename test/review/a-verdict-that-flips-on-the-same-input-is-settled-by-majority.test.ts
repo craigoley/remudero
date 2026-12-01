@@ -252,6 +252,9 @@ test("W1-T15409 criterion 2: a re-review that agrees, or a first review, posts e
     const firstOps = await ops.drive(transcript, opts);
     const bodies = ops.commentBodies();
     assert.equal(bodies.length, 1, "the first ops verdict reaches GitHub");
+    assert.equal(bodies[0], reviewCommand.opsReviewCommentBody(firstOps.verdict.state, [CRITERION], firstOps.verdict.criteria),
+      "an ops verdict keeps the acceptance-only body the base writer published");
+    assert.doesNotMatch(bodies[0]!, /remudero-review writer/, "a first ops verdict adds no per-run metadata");
     ops.shim.addRoute({ when: "pulls/1/reviews?per_page=100",
       stdout: JSON.stringify([{ body: bodies[0], commit_id: ops.head, submitted_at: "2026-11-30T00:00:00Z" }]) });
     const secondOps = await ops.drive(transcript, opts);
@@ -263,14 +266,15 @@ test("W1-T15409 criterion 2: a re-review that agrees, or a first review, posts e
 
   const legacy = reviewFixture(t, CRITERION);
   const legacyOpts = { catalog: "ops" } as const;
-  await legacy.drive(FAIL, legacyOpts);
+  const legacyFirst = await legacy.drive(FAIL, legacyOpts);
   const newBody = legacy.commentBodies()[0]!;
-  const markerlessBody = newBody.replace(/\n\n<!-- remudero-review writer run=.*? -->$/, "");
+  const markedLegacyBody = `${newBody}\n\n${reviewCommand.reviewWriterMarker(
+    String(posted(legacyFirst.rows).at(-1)!.run_id), String(posted(legacyFirst.rows).at(-1)!.review_input_digest), undefined)}`;
   legacy.shim.addRoute({ when: "pulls/1/reviews?per_page=100",
-    stdout: JSON.stringify([{ body: markerlessBody, commit_id: legacy.head, submitted_at: "2026-11-30T00:00:00Z" }]) });
+    stdout: JSON.stringify([{ body: markedLegacyBody, commit_id: legacy.head, submitted_at: "2026-11-30T00:00:00Z" }]) });
   await legacy.drive(FAIL, legacyOpts);
   assert.equal(legacy.commentBodies().length, 1,
-    "a legacy markerless ops FAIL is compatible with the identical verdict written with a marker");
+    "an older marked ops FAIL is compatible with the identical acceptance-only verdict");
 });
 
 test("W1-T15409 criterion 2: samples count only the same PR, head, input and contract, and the decision is pure", () => {
