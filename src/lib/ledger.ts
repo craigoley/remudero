@@ -1078,6 +1078,10 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // believes still stands; dropping "hold_released" re-freezes a PR they already released.
   "automerge.hold_engaged",
   "automerge.hold_released",
+  // W1-T15461: review.ts's `fixHoldFromLedger` reads the per-PR fix hold back the same way, last one wins and never
+  // sha-bound, before the sweep claims a fix round. Dropping either row lifts or re-imposes a hold nobody changed.
+  "fix.hold_engaged",
+  "fix.hold_released",
   // W1-T1215: `armRunIdFromLedger` (run-task.ts) reads these rows to name WHICH lane armed a PR
   // that merged behind a refused verdict; dropping them turns that attribution into "unattributed".
   "automerge.armed",
