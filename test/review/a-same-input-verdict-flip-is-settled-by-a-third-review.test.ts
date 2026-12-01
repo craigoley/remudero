@@ -10,6 +10,7 @@ import { appendLedger } from "#src/lib/ledger.js";
 import { reviewDecisionDigest } from "#src/lib/review.js";
 import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
 import { REVIEW_VERDICT_SETTLED_STEP, semanticSample, settleSemanticSamples } from "#src/lib/review-verdict-settle.js";
+import { calibrationCaseResult } from "#src/lib/reviewer-calibration.js";
 import { SHADOW_JUDGE_MAX_BUDGET_USD, shadowJudgeSampled } from "#src/lib/shadow-judge.js";
 import { WorkerSpawnRetiredError, type WorkerResult } from "#src/lib/worker.js";
 import { runReview } from "#test/helpers/run-task-test.js";
@@ -25,10 +26,10 @@ const sample = (...failing: number[]) => [1, 2, 3].map((n) => failing.includes(n
 const PR21047_FIRST = sample(2);
 const PR21047_SECOND = sample(1);
 
-type Sample = string | Error | { subtype: string };
+type Sample = string | Error | { subtype: string; signal?: string };
 
 /** `shadow` puts the decision key INSIDE the shadow judge's sampled bucket, and is the shadow reviewer's answer. */
-async function review(t: TestContext, samples: Sample[], requireSemanticReview = true, shadow?: string) {
+async function review(t: TestContext, samples: Sample[], requireSemanticReview = true, shadow?: string, sampleCostUsd = 0.25) {
   const repo = gitRepo({ scope: t, kind: "review-flip" });
   mkdirSync(join(repo.dir, "src"));
   writeFileSync(join(repo.dir, "src/marker.ts"), "export const ONE = 1;\nexport const TWO = 2;\nexport const THREE = 3;\n");
@@ -83,15 +84,16 @@ async function review(t: TestContext, samples: Sample[], requireSemanticReview =
         if (answer instanceof Error) throw answer;
         const subtype = typeof answer === "string" ? "success" : answer.subtype;
         return { sessionId: `flip-${next}`, text: typeof answer === "string" ? answer : "", blocks: [], stderr: "", subtype,
-          exit: { kind: "exit", code: 0 }, isError: false, apiError: false, costUsd: 0, numTurns: 1,
-          permissionDenials: [], childEnvKeys: [], model: "sonnet", effort: "high", provider: "claude",
+          exit: typeof answer === "object" && "signal" in answer ? { kind: "signal", signal: answer.signal! } : { kind: "exit", code: 0 },
+          isError: false, apiError: false, numTurns: 1,
+          permissionDenials: [], childEnvKeys: [], model: "sonnet", effort: "high", provider: "claude", costUsd: sampleCostUsd,
           tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [], qualitySuspect: false } as WorkerResult;
       },
       readReviewReuseFacts: () => undefined, disarm: () => "not-armed", arm: () => "ledger-refused",
     });
     const settled = rows.filter((row) => row.step === REVIEW_VERDICT_SETTLED_STEP).map((row) => row.fields);
     const posted = rows.filter((row) => row.step === "review.posted").map((row) => row.fields);
-    return { verdict, rows, spawns, shadowSpawns, settled, posted };
+    return { verdict, rows, spawns, shadowSpawns, settled, posted, headSha };
   } finally { process.env.PATH = previousPath; rmSync(shim.dir, { recursive: true, force: true }); }
 }
 
@@ -104,7 +106,7 @@ test("W1-T15413 criterion 1: a failing review is sampled again on the same input
   assert.equal(r.spawns[1]!.cwd, r.spawns[0]!.cwd, "the same reviewer snapshot");
   assert.equal(r.spawns[1]!.resume, undefined, "a fresh sample, never a resumed session");
   assert.equal(r.settled.length, 1);
-  assert.equal(r.settled[0]!.samples, 2);
+  assert.equal(r.settled[0]!.samples, 2, JSON.stringify(r.settled[0]));
   assert.equal(r.settled[0]!.flip, false);
   assert.deepEqual(r.settled[0]!.votes, [["pass", "pass"], ["fail", "fail"], ["pass", "pass"]]);
   assert.deepEqual(r.settled[0]!.session_ids, ["flip-1", "flip-2"]);
@@ -114,6 +116,15 @@ test("W1-T15413 criterion 1: a failing review is sampled again on the same input
   assert.equal(r.posted[0]?.state, "failure");
   const settledAt = r.rows.findIndex((row) => row.step === REVIEW_VERDICT_SETTLED_STEP);
   assert.ok(settledAt < r.rows.findIndex((row) => row.step === "review.posted"), "settled before it posts");
+
+  // Calibration case spend is the sum of attempt-scoped reviewer rows. Each semantic sample, including the extra
+  // settlement sample, must therefore have its own priced row.
+  const calibrationRows = [
+    ...r.rows.filter((row) => row.step === "review.reviewer").map((row) => ({ ...row.fields, step: "shadow.review.reviewer" })),
+    { step: "shadow.review.shadow_verdict", head_sha: r.headSha, state: "failure", reviewer_outcome: "success" },
+  ];
+  const calibration = calibrationCaseResult({ headSha: r.headSha }, { provider: "claude", model: "sonnet" }, calibrationRows, { code: 0 });
+  assert.equal(calibration.costUsd, 0.5, "the calibration cash cap sees both $0.25 reviewer samples");
 
   const omitted = `REVIEW_VERDICT 1: FAIL (c) — ${why} (1)\nREVIEW_VERDICT 3: PASS`;
   const advisory = await review(t, [omitted, omitted], false);
@@ -226,6 +237,21 @@ test("W1-T15413 criterion 3: a passing first sample posts with no extra sample",
   assert.equal(shadowed.settled.length, 0, "no review.verdict_settled row");
   assert.equal(shadowed.verdict.state, "success");
   assert.equal(shadowed.posted[0]?.state, "success");
+});
+
+test("calibration spend includes billed signal retries before the accepted reviewer result", async (t) => {
+  const r = await review(t, [{ subtype: "success", signal: "SIGTERM" }, sample()]);
+  assert.equal(r.spawns.length, 2, "the signalled spawn is retried once");
+  assert.equal(r.verdict.state, "success");
+  const reviewerRows = r.rows.filter((row) => row.step === "review.reviewer" || row.step === "review.reviewer.rerun");
+  assert.equal(reviewerRows.length, 2, "the signal retry and accepted sample each have a priced row");
+  assert.deepEqual(reviewerRows.map((row) => row.fields.total_cost_usd), [0.25, 0.25]);
+  const calibrationRows = [
+    ...reviewerRows.map((row) => ({ ...row.fields, step: "shadow.review.reviewer" })),
+    { step: "shadow.review.shadow_verdict", head_sha: r.headSha, state: "success", reviewer_outcome: "success" },
+  ];
+  assert.equal(calibrationCaseResult({ headSha: r.headSha }, { provider: "claude", model: "sonnet" }, calibrationRows, { code: 0 }).costUsd,
+    0.5, "the evaluator cap includes the billed retry and accepted sample");
 });
 
 test("W1-T15413: an extra sample that cannot run casts no vote and the other two settle the criterion", async (t) => {

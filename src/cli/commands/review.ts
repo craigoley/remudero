@@ -2197,7 +2197,14 @@ export async function runReview(host: ReviewCommandHost, args: {
             }
             if (reviewerRerunDecision(reviewer, priorSignal) === "accept") break;
             priorSignal = (reviewer.exit as { kind: "signal"; signal: string }).signal;
-            log("review.reviewer.rerun", { first_signal: priorSignal, session_id: reviewer.sessionId });
+            // A signal-ended spawn is billed even though askReviewer retries it. Keep its cost in the same
+            // attempt-scoped population the calibration evaluator sums; the final result is logged by its caller.
+            const retryFields = workerLedgerFields(reviewer);
+            log("review.reviewer.rerun", {
+              pr_url: prUrl, first_signal: priorSignal, session_id: reviewer.sessionId, ...retryFields,
+              total_cost_usd: retryFields.total_cost_usd,
+              ...(reviewerAssignment ? { selection_assignment_id: reviewerAssignment.id } : {}),
+            });
           }
           const retiredReviewer = reviewer.notStarted ? workerSpawnRetiredBy() : undefined;
           if (retiredReviewer !== undefined) throw new WorkerSpawnRetiredError(retiredReviewer);
@@ -2288,9 +2295,23 @@ export async function runReview(host: ReviewCommandHost, args: {
             const stopSampleTelemetry = args.workerTelemetry?.startPolling();
             try {
               const extra = await askReviewer();
-              samples.push(semanticSample(workerTranscript(extra), criteria.length, usable(extra)));
+              const extraTranscript = workerTranscript(extra);
+              const extraSemantic = semanticSample(extraTranscript, criteria.length, usable(extra));
+              samples.push(extraSemantic);
               sessions.push(extra.sessionId ?? null);
               errors.push(usable(extra) ? null : String(extra.subtype));
+              // Calibration prices each reviewer call by summing `review.reviewer` rows carrying its attempt id.
+              // Keep every semantic sample's actual worker cost in that same queryable population.
+              log("review.reviewer", {
+                session_id: extra.sessionId,
+                subtype: extra.subtype,
+                downgrades: extraSemantic.semantic.filter((vote) => vote === false).length,
+                unable: parseReviewerUnable(extraTranscript, criteria.length).filter((vote) => vote !== undefined).length,
+                ...workerLedgerFields(extra),
+                ...(reviewerAssignment
+                  ? { selection_assignment_id: reviewerAssignment.id }
+                  : {}),
+              });
             } catch (error) {
               if (error instanceof WorkerSpawnRetiredError) throw error;
               // An extra sample that could not run casts no vote; the first sample's evidence still stands.
