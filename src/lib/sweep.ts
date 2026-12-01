@@ -4204,8 +4204,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             ...(hosted.acknowledge === undefined ? {} : { acknowledge: hosted.acknowledge }),
           }, log);
           log("sweep.post_review.child", { pr_number: pr.prNumber, head_sha: pr.headSha, review_key: reviewKey, child_run_id: hosted.runId });
-          // A child that failed posted nothing to pair; a settled one did, and its pairing reads the posted row.
-          hosted.settled.then(() => pairAfterLiveReview(pr, mode), () => undefined);
+          // A hosted review can exit nonzero after posting FAIL. Check for the posted row on either settlement.
+          const pairPostedReview = () => pairAfterLiveReview(pr, mode);
+          void hosted.settled.then(pairPostedReview, pairPostedReview);
           return;
         }
         // A child withheld because the release landed during its admission wait never falls back to an in-process review.

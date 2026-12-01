@@ -10,6 +10,9 @@ import { test } from "node:test";
 
 import { reviewCommand } from "#src/cli/commands/review.js";
 import { fixedClock } from "#src/lib/clock.js";
+import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
+import { reviewDecisionDigest } from "#src/lib/review.js";
+import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
 import type { Config } from "#src/lib/config.js";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
 import type { MeasurementCadenceReportOpts } from "#src/lib/measurement-cadence.js";
@@ -23,11 +26,13 @@ import {
   type PostedLiveReview, type ShadowPairPorts, type ShadowReviewOutcome,
 } from "#src/lib/review-shadow-pairs.js";
 import { CALIBRATION_HEAD_FLAG, REVIEWER_MODEL_PIN_FLAG } from "#src/lib/reviewer-calibration.js";
-import { REVIEWER_SHADOW_FLAG } from "#src/lib/reviewer-health.js";
-import type { OpenPrView } from "#src/lib/sweep.js";
+import { REVIEWER_SHADOW_FLAG, reviewerShadowStep } from "#src/lib/reviewer-health.js";
+import { installDetachedWorkHost, resetChildWork, type OpenPrView } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { ProviderCapacity } from "#src/lib/worker-provider.js";
-import { buildMeasurementCadenceDaemonHooks, buildSweepEffects } from "#test/helpers/run-task-test.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+import { buildMeasurementCadenceDaemonHooks, buildSweepEffects, runReview } from "#test/helpers/run-task-test.js";
 
 const PR_URL = "https://github.com/acme/remudero/pull/41";
 const HEAD = "a".repeat(40);
@@ -153,6 +158,99 @@ test("W1-T15448 a posted live review gets one shadow review on the other provide
     }
   });
 
+  await t.test("a live PASS and fresh shadow FAIL yield a disagreement and a scored pair", async (t) => {
+    const checkout = gitRepo({ scope: t, kind: "t15448-pair-review" });
+    mkdirSync(join(checkout.dir, "src"));
+    writeFileSync(join(checkout.dir, "src/marker.ts"), "export const READY = true;\n");
+    checkout.git("add", "src/marker.ts");
+    checkout.git("commit", "-qm", "fixture proof");
+    const headSha = checkout.git("rev-parse", "HEAD");
+    const stateDir = join(checkout.dir, ".git");
+    const ledgerPath = join(stateDir, LEDGER_FILENAME);
+    const diff = "diff --git a/src/marker.ts b/src/marker.ts\n--- /dev/null\n+++ b/src/marker.ts\n@@ -0,0 +1 @@\n+export const READY = true;\n";
+    const acceptance = [{ claim: C1, proof: "grep: READY in src/marker.ts" }];
+    const task = { id: "W1-T1", files: ["src/marker.ts"], acceptance, risk: "low" as const, budget_usd: 0.5 };
+    let report = "pair review";
+    while (shadowJudgeSampled(`review:${PR_URL}:${headSha}:${requiredSemanticDecisionDigest(
+      reviewDecisionDigest({ headSha, diff, report, body: report, acceptance, declaredFiles: task.files }), true)}`)) {
+      report += ".";
+    }
+    const shim = ghShim([
+      { when: "pulls/41/reviews", stdout: "[]" },
+      { when: "pulls/41", stdout: JSON.stringify({ number: 41, state: "open", html_url: PR_URL, head: { sha: headSha, ref: "fixture" }, body: report }) },
+      { when: "pr diff", stdout: diff },
+      { when: "/statuses?", stdout: "[[]]" },
+      { when: "/status", stdout: '{"statuses":[]}' },
+      { when: "api", stdout: "{}" },
+    ]);
+    const originalPath = process.env.PATH;
+    process.env.PATH = `${shim.dir}:${originalPath ?? ""}`;
+    t.after(() => {
+      process.env.PATH = originalPath;
+      rmSync(shim.dir, { recursive: true, force: true });
+    });
+    const config = { root: checkout.dir, claudeBin: "/unused" } as Config;
+    const spawns: string[] = [];
+    const evaluate = async (model: { provider: "codex" | "claude"; model: string }, shadow: boolean, runId: string) => runReview({
+      owner: "acme", repo: "remudero", prUrl: PR_URL, task, report, shadow,
+      requireSemanticReview: true, runtimeImageSha: null, readReviewReuseFacts: () => undefined,
+      settingsFile: join(checkout.dir, "settings.json"), config, headCheckoutDir: checkout.dir, ledgerPath, runId,
+      log: (step, fields = {}) => appendLedger(ledgerPath, {
+        run_id: runId, task_id: task.id, step: reviewerShadowStep(step, shadow), review_attempt_id: runId, ...fields,
+      }),
+      say: () => {}, account: (result) => result,
+      reviewerMount: { ...model, effort: "high", maxTurns: 10, contextBudget: 120_000 }, budgetUsd: 0.5,
+      reviewerSpawnWorker: async ({ model: requested, mountProvider }) => {
+        spawns.push(`${mountProvider}:${requested}`);
+        return {
+          sessionId: runId, text: shadow ? "REVIEW_VERDICT 1: FAIL (a) The condition in the claim does not hold." : "REVIEW_VERDICT 1: PASS",
+          blocks: [], stderr: "", exit: { kind: "exit", code: 0 }, costUsd: 0, numTurns: 1,
+          permissionDenials: [], childEnvKeys: [], model: requested, provider: mountProvider, effort: "high",
+          tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [],
+          qualitySuspect: false, subtype: "success", isError: false, apiError: false,
+        };
+      },
+      readReviewStatusHistory: async () => ({ kind: "readable", failures: [] }),
+      disarm: () => "not-armed", arm: () => "ledger-refused",
+    } satisfies Parameters<typeof runReview>[0]);
+    await withLiveWritesAllowed(async () => {
+      const live = await evaluate({ provider: "codex", model: "gpt-6.2-sol" }, false, "live-review");
+      assert.equal(live.state, "success");
+      assert.ok((await readShadowPairRows(stateDir)).some((row) => row.step === "review.posted" && row.head_sha === headSha));
+      appendLedger(ledgerPath, { run_id: "earlier", task_id: task.id, ...postedRow({
+        provider: "claude", model: "claude-sonnet-5-5", state: "success", met: [true, true], head: LATER_HEAD,
+      }) } as never);
+      const callsBeforeShadow = shim.calls().length;
+      const ports = liveShadowPairPorts({
+        config, ledgerPath, repo: "acme/remudero", runId: "t15448-pair",
+        reviewCommand: async (_pr, args, opts) => {
+          const [provider, model] = args[args.indexOf(REVIEWER_MODEL_PIN_FLAG) + 1]!.split(":");
+          assert.equal(provider, "claude");
+          const outcome = await evaluate({ provider, model: model! }, args.includes(REVIEWER_SHADOW_FLAG), opts.reviewAttemptId!);
+          assert.equal(outcome.reviewDecisionDigest, live.reviewDecisionDigest, "both providers judge the same review inputs");
+          return outcome.decisionDisposition === "replayed" ? 0 : 1;
+        },
+      });
+      ports.capacity = async () => capacity("claude", 10);
+      const target = { prUrl: PR_URL, headSha };
+      assert.equal(await pairLiveReview(target, ports), "paired");
+      assert.equal(await pairLiveReview(target, ports), "already-paired");
+      assert.deepEqual(spawns, ["codex:gpt-6.2-sol", "claude:claude-sonnet-5-5"]);
+      assert.deepEqual(shim.calls().slice(callsBeforeShadow).filter((call) => /-X (POST|PATCH|PUT|DELETE)|[- ]f (state|body)=|pr (comment|edit|merge)/.test(call)), []);
+      const [pair] = (await readShadowPairRows(stateDir)).filter((row) => row.step === REVIEW_SHADOW_PAIR_STEP);
+      assert.equal((pair!.shadow as Row).verdict, "FAIL");
+      assert.deepEqual(pair!.disagreements, [{ criterion: 1, claim: C1, live_met: true, shadow_met: false }]);
+      assert.equal(await scoreShadowPairsFromLedger(ledgerPath, "before-outcome", ports.clock), 0);
+      appendLedger(ledgerPath, { run_id: "outcome", task_id: task.id, step: VERDICT_OUTCOME_STEP, head_sha: headSha, outcome: "clean" });
+      assert.equal(await scoreShadowPairsFromLedger(ledgerPath, "after-outcome", ports.clock), 1);
+      assert.equal(await scoreShadowPairsFromLedger(ledgerPath, "repeated-outcome", ports.clock), 0);
+      const scores = pairScores(await readShadowPairRows(stateDir));
+      assert.deepEqual(scores.map(({ provider, controlFalseFail }) => [provider, controlFalseFail.hits, controlFalseFail.cases]), [
+        ["claude", 1, 1], ["codex", 0, 1],
+      ]);
+    });
+  });
+
   await t.test("the real review command declines a shadow pinned to a head its open pull request has moved off", async () => {
     const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15448-cmd-`));
     try {
@@ -204,6 +302,25 @@ test("W1-T15448 a posted live review gets one shadow review on the other provide
       await withLiveWritesAllowed(() => effects.postReview!(pr, { kind: "full-review" }));
       await new Promise((resolve) => setImmediate(resolve));
       assert.ok(pairedHeads.length > 0, "the full review's settle read the ledger for its live review");
+
+      const readsBeforeHosted = pairedHeads.length;
+      let rejectHosted!: (reason: Error) => void;
+      const settled = new Promise<never>((_resolve, reject) => { rejectHosted = reject; });
+      installDetachedWorkHost({
+        hosts: new Set(["review"]), mode: () => "on",
+        spawnReview: async () => ({ runId: "t15448-hosted-review", settled }),
+        spawnFix: async () => undefined,
+      });
+      try {
+        await withLiveWritesAllowed(() => effects.postReview!(pr, { kind: "full-review" }));
+        assert.equal(pairedHeads.length, readsBeforeHosted, "the hosted review has not settled");
+        rejectHosted(new Error("detached review exited with code 1 after posting FAIL"));
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.ok(pairedHeads.length > readsBeforeHosted, "a hosted FAIL also checks for its posted verdict");
+      } finally {
+        installDetachedWorkHost(undefined);
+        resetChildWork();
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

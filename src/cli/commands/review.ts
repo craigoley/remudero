@@ -1914,14 +1914,15 @@ export async function runReview(host: ReviewCommandHost, args: {
       });
     }
   }
-  const decisionClaim = await claimReviewDecision({
+  // A shadow measures a fresh verdict for the same inputs without joining live adjudication.
+  const decisionClaim = args.shadow ? undefined : await claimReviewDecision({
     ledgerPath: args.ledgerPath, taskId: task.id, prUrl, digest: decisionDigest, headCheckoutDir: args.headCheckoutDir,
     ...(planLintRetry === undefined ? {} : { planLintRetry }),
   });
   phases.decision = systemClock.now();
-  if (decisionClaim.kind === "replay") {
+  if (decisionClaim?.kind === "replay") {
     const priorVerdict = decisionClaim.terminal.verdict;
-    const replayHistory = args.shadow || priorVerdict.state !== "success"
+    const replayHistory = priorVerdict.state !== "success"
       ? initialStatusHistory : await readStatusHistory(owner, repo, prUrl, headSha);
     const guarded = applyReviewStatusHistoryGuard(priorVerdict, headSha, replayHistory);
     if (guarded.kind === "pending") {
@@ -1949,7 +1950,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       reviewDecisionDigest: replayDigest, decisionDisposition: "replayed",
     };
   }
-  if (decisionClaim.kind === "in_flight") {
+  if (decisionClaim?.kind === "in_flight") {
     const held: ReviewVerdict = {
       state: "failure",
       criteria: criteria.map((c) => ({ ...c, met: false, floorMet: false, reason: "identical review decision is already in flight", proof_exec: "not_executable" })),
@@ -2412,7 +2413,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     budgetUsd: task.budget_usd ?? args.budgetUsd,
     ...narrative,
   });
-  const prior = args.ledgerPath && inputDigest !== undefined
+  const prior = !args.shadow && args.ledgerPath && inputDigest !== undefined
     ? priorReviewVerdictFromLedger(priorReviewRows().filter((line) => line.review_input_digest === inputDigest), task.id, args.prUrl)
     : undefined;
   let { verdict, suppressed } = applyVerdictStability(computed, headSha,
@@ -2606,8 +2607,8 @@ export async function runReview(host: ReviewCommandHost, args: {
     prUrl,
     reviewInputDigest: inputDigest,
     reviewDecisionDigest: decisionDigest,
-    reopenedDegradedTerminal: decisionClaim.reopenedDegradedTerminal,
-    ...(decisionClaim.reopenedDegradedTerminal && planLintRetry !== undefined
+    reopenedDegradedTerminal: decisionClaim?.reopenedDegradedTerminal,
+    ...(decisionClaim?.reopenedDegradedTerminal && planLintRetry !== undefined
       ? { planLintRetry: { ...planLintRetry, outcome: planLint } } : {}),
     reviewEngineRevision: REVIEW_ENGINE_REVISION,
     evaluatorProvenance,
@@ -2986,7 +2987,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     reviewDecisionDigest: decisionDigest, decisionDisposition, evaluatorProvenance,
   };
   } finally {
-    decisionClaim.release();
+    decisionClaim?.release();
   }
   } finally {
     releaseHeadClaim?.();
