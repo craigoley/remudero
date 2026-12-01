@@ -20,7 +20,8 @@ import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/compo
 import { writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
 import { SPECIALIST_TOOLS } from "../../lib/specialist-panel.js";
 import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
-import { isCalibrationCaseOf, reviewerModelPin } from "../../lib/reviewer-calibration.js";
+import { CALIBRATION_HEAD_FLAG, isCalibrationCaseOf, reviewerModelPin } from "../../lib/reviewer-calibration.js";
+import { REVIEW_SHADOW_HEAD_MOVED_STEP } from "../../lib/review-shadow-pairs.js";
 import { withTempDir } from "../../lib/tmp.js";
 import { systemClock } from "../../lib/clock.js";
 import { reapWorkerScratch } from "../../lib/worker-scratch.js";
@@ -198,6 +199,7 @@ export const REVIEW_EXIT_CAUSES = [
   "task-metadata-unavailable", "semantic-setup-unavailable", "own-task-record-missing",
   "shadow-verdict-withheld", "replayed-verdict-withheld", "verdict-not-posted",
   "verdict-failure", "verdict-pending", "verdict-not-success", "review-claim-held", "reviewer-stale-at-start",
+  "shadow-head-moved",
   ...REVIEW_EXIT_STEPS.map((step) => `threw-in-${step}` as const),
 ] as const;
 export type ReviewExitCause = (typeof REVIEW_EXIT_CAUSES)[number];
@@ -3523,6 +3525,19 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   exit.release = holdReviewRunLive(runId);
   const reviewAttemptId = acceptedReviewAttemptId(deps.reviewAttemptId, view.number);
   const shadow = rest.includes(REVIEWER_SHADOW_FLAG);
+  // W1-T15448: a shadow pinned to a head judges that head or nothing. GitHub can advance an open pull request after
+  // the live review it shadows posted, and this command reads the CURRENT head, so a moved head is declined unjudged.
+  const pinnedHead = shadow ? flagValue(rest, CALIBRATION_HEAD_FLAG) : undefined;
+  if (pinnedHead !== undefined && pinnedHead !== view.headRefOid) {
+    appendLedger(ledgerPathFor(loadConfigDep()), {
+      run_id: runId, task_id: `PR-${view.number}`, lane: "review", step: reviewerShadowStep(REVIEW_SHADOW_HEAD_MOVED_STEP, true),
+      pr_number: view.number, pinned_head_sha: pinnedHead, current_head_sha: view.headRefOid,
+      ...(reviewAttemptId === undefined ? {} : { review_attempt_id: reviewAttemptId }),
+    });
+    console.log(`rmd review: PR #${view.number} moved from ${pinnedHead} to ${view.headRefOid}; the pinned shadow judged nothing`);
+    exit.as("shadow-head-moved");
+    return 2;
+  }
   const startPhasesStep = reviewerShadowStep("review.start_phases", shadow);
   const inputDigest = reviewInputDigest(view.headRefOid, body);
   const fallbackStartPhasesLedgerPath = deps.startPhasesLedgerPath ?? ledgerPathFor({ root: join(homedir(), "Remudero") });

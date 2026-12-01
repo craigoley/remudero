@@ -3,25 +3,31 @@
 // pairing module through its injected ports, the live ports over a temp ledger with a fake review command, and the
 // review lane's own postReview effect.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { reviewCommand } from "#src/cli/commands/review.js";
 import { fixedClock } from "#src/lib/clock.js";
+import type { Config } from "#src/lib/config.js";
+import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
+import type { MeasurementCadenceReportOpts } from "#src/lib/measurement-cadence.js";
+import { withTempDir } from "#src/lib/tmp.js";
+import { VERDICT_OUTCOME_STEP } from "#src/lib/verdict-calibration.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import {
-  criterionDisagreements, liveShadowPairPorts, newlyScoredPairRows, pairLiveReview, pairScores, postedLiveReviewOf,
+  criterionDisagreements, liveShadowPairPorts, scoreShadowPairsFromLedger, readShadowPairRows, REVIEW_SHADOW_HEAD_MOVED_STEP, shadowAttemptIdFor, newlyScoredPairRows, pairLiveReview, pairScores, postedLiveReviewOf,
   REVIEW_SHADOW_PAIR_SCORED_STEP, REVIEW_SHADOW_PAIR_STEP, scorePair, shadowPairAdmission, shadowPairFromRow, shadowPairHook,
   type PostedLiveReview, type ShadowPairPorts, type ShadowReviewOutcome,
 } from "#src/lib/review-shadow-pairs.js";
-import { REVIEWER_MODEL_PIN_FLAG } from "#src/lib/reviewer-calibration.js";
+import { CALIBRATION_HEAD_FLAG, REVIEWER_MODEL_PIN_FLAG } from "#src/lib/reviewer-calibration.js";
 import { REVIEWER_SHADOW_FLAG } from "#src/lib/reviewer-health.js";
 import type { OpenPrView } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { ProviderCapacity } from "#src/lib/worker-provider.js";
-import { buildSweepEffects } from "#test/helpers/run-task-test.js";
+import { buildMeasurementCadenceDaemonHooks, buildSweepEffects } from "#test/helpers/run-task-test.js";
 
 const PR_URL = "https://github.com/acme/remudero/pull/41";
 const HEAD = "a".repeat(40);
@@ -30,6 +36,8 @@ const C1 = "criterion one holds";
 const C2 = "criterion two holds";
 
 type Row = Record<string, unknown>;
+/** The only attempt-id shape `rmd review` accepts (run-task.ts acceptedReviewAttemptId). */
+const REAL_ATTEMPT_ID = /^review-PR[1-9][0-9]*-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function postedRow(o: { provider: string; model: string; state: "success" | "failure"; met: [boolean, boolean]; head?: string; ts?: string }): Row {
   return {
@@ -47,7 +55,6 @@ const capacity = (provider: "claude" | "codex", usedPercent: number): ProviderCa
 function fakePorts(rows: Row[], o: { capacity?: ProviderCapacity | undefined; outcome?: ShadowReviewOutcome } = {}) {
   const runs: Array<{ live: PostedLiveReview; provider: string; model: string; attemptId: string }> = [];
   const logged: Row[] = [];
-  let attempt = 0;
   const ports: ShadowPairPorts = {
     readRows: async () => [...rows, ...logged],
     capacity: async (provider) => ("capacity" in o ? o.capacity : capacity(provider as "claude" | "codex", 10)),
@@ -58,7 +65,6 @@ function fakePorts(rows: Row[], o: { capacity?: ProviderCapacity | undefined; ou
     },
     log: (row) => logged.push(row),
     clock: fixedClock(Date.parse("2026-12-01T05:10:00.000Z")),
-    attemptId: () => `shadow-${++attempt}`,
   };
   return { ports, runs, logged };
 }
@@ -93,31 +99,84 @@ test("W1-T15448 a posted live review gets one shadow review on the other provide
     assert.equal(logged.length, 0);
   });
 
-  await t.test("the live ports run the lane's review command in shadow mode, pinned, with every other provider excluded", async () => {
+  await t.test("the live ports pair through the review command with the real attempt-id shape and the reviewed head pinned", async () => {
     const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15448-live-`));
     try {
       const ledgerPath = join(root, "state", "ledger.ndjson");
       const calls: Array<{ pr: string; args: string[]; opts: Record<string, unknown> }> = [];
+      // The fake command keeps the real command's two contracts: it drops an attempt id `rmd review` would not accept
+      // (so no row carries it), and it judges the head GitHub holds NOW, declining unjudged when the pin names another.
+      let currentHead = HEAD;
       const ports = liveShadowPairPorts({
         config: { root } as never, ledgerPath, repo: "remudero", runId: "t15448",
         reviewCommand: async (pr, args, opts) => {
           calls.push({ pr, args, opts: opts as Record<string, unknown> });
-          const id = opts.reviewAttemptId;
+          const id = REAL_ATTEMPT_ID.test(String(opts.reviewAttemptId)) && String(opts.reviewAttemptId).startsWith(`review-PR${pr}-`) ? opts.reviewAttemptId : undefined;
+          const pinned = args[args.indexOf(CALIBRATION_HEAD_FLAG) + 1];
+          if (pinned !== currentHead) {
+            appendLedger(ledgerPath, { run_id: "shadow", task_id: "PR-41", step: `shadow.${REVIEW_SHADOW_HEAD_MOVED_STEP}`, review_attempt_id: id,
+              pr_number: 41, pinned_head_sha: pinned, current_head_sha: currentHead });
+            return 2;
+          }
           appendLedger(ledgerPath, { run_id: "shadow", task_id: "PR-41", step: "shadow.review.reviewer", review_attempt_id: id, provider: "claude", model: "claude-sonnet-5-5" });
           appendLedger(ledgerPath, { run_id: "shadow", task_id: "PR-41", step: "shadow.review.shadow_verdict", review_attempt_id: id, state: "failure",
-            head_sha: HEAD, pr_url: PR_URL, reviewer_outcome: "success", criteria: [{ claim: C1, met: true }, { claim: C2, met: false }] });
+            head_sha: currentHead, pr_url: PR_URL, reviewer_outcome: "success", criteria: [{ claim: C1, met: true }, { claim: C2, met: false }] });
           return 0;
         },
       });
-      const live = postedLiveReviewOf(postedRow({ provider: "codex", model: "gpt-6.2-sol", state: "failure", met: [true, false] }))!;
-      const outcome = await withLiveWritesAllowed(() => ports.runShadow(live, { provider: "claude", model: "claude-sonnet-5-5" }, "shadow-attempt-1"));
+      ports.capacity = async (provider) => capacity(provider as "claude" | "codex", 10);
+      await withLiveWritesAllowed(async () => {
+        appendLedger(ledgerPath, { run_id: "x", task_id: "PR-41", ...postedRow({ provider: "claude", model: "claude-sonnet-5-5", state: "success", met: [true, true], head: "c".repeat(40), ts: "2026-11-30T10:00:00.000Z" }) } as never);
+        appendLedger(ledgerPath, { run_id: "x", task_id: "PR-41", ...postedRow({ provider: "codex", model: "gpt-6.2-sol", state: "failure", met: [true, false] }) } as never);
+        assert.equal(await pairLiveReview({ prUrl: PR_URL, headSha: HEAD }, ports), "paired");
+      });
       assert.equal(calls.length, 1);
       assert.equal(calls[0]!.pr, "41");
       assert.ok(calls[0]!.args.includes(REVIEWER_SHADOW_FLAG), "the shadow flag: the review posts no status, comment or label");
+      assert.equal(calls[0]!.args[calls[0]!.args.indexOf(CALIBRATION_HEAD_FLAG) + 1], HEAD, "the reviewed head is pinned");
       assert.equal(calls[0]!.args[calls[0]!.args.indexOf(REVIEWER_MODEL_PIN_FLAG) + 1], "claude:claude-sonnet-5-5");
+      assert.match(String(calls[0]!.opts.reviewAttemptId), REAL_ATTEMPT_ID);
       assert.equal((calls[0]!.opts.excludeProviders as string[]).includes("claude"), false);
       assert.equal((calls[0]!.opts.excludeProviders as string[]).includes("codex"), true);
-      assert.deepEqual(outcome, { verdict: "FAIL", criteria: [{ claim: C1, met: true }, { claim: C2, met: false }], costUsd: null });
+      const pair = (await readShadowPairRows(join(root, "state"))).find((r) => r.step === REVIEW_SHADOW_PAIR_STEP)!;
+      assert.equal((pair.shadow as Row).verdict, "FAIL", "the shadow's rows carry the attempt id the reader filters on");
+      assert.deepEqual(pair.disagreements, []);
+
+      // GitHub advances the pull request: the pinned shadow judges nothing, and the pair says so rather than judging the replacement.
+      currentHead = LATER_HEAD;
+      const live = postedLiveReviewOf(postedRow({ provider: "codex", model: "gpt-6.2-sol", state: "failure", met: [true, false] }))!;
+      const moved = await withLiveWritesAllowed(() => ports.runShadow(live, { provider: "claude", model: "claude-sonnet-5-5" }, shadowAttemptIdFor(41)));
+      assert.equal(moved.verdict, null);
+      assert.match(String(moved.reason), new RegExp(`moved to ${LATER_HEAD} before the shadow started`));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  await t.test("the real review command declines a shadow pinned to a head its open pull request has moved off", async () => {
+    const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15448-cmd-`));
+    try {
+      let judged = 0;
+      const attemptId = shadowAttemptIdFor(41);
+      const host = {
+        GIT_UNTRACKED_FILES_ALL: "--untracked-files=all", JUDGE_AT_OWN_START_FLAG: "--judge-at-own-start",
+        acceptedReviewAttemptId: (value: unknown) => (typeof value === "string" && REAL_ATTEMPT_ID.test(value) ? value : undefined),
+        realDeps: () => ({ reviewWorktree: { fetch: () => { throw new Error("a moved head fetches nothing"); } } }),
+        liveWorkerRunIds: new Set(),
+      } as never;
+      const code = await withLiveWritesAllowed(() => reviewCommand(host, "41",
+        ["--repo", "acme/remudero", REVIEWER_SHADOW_FLAG, CALIBRATION_HEAD_FLAG, HEAD, REVIEWER_MODEL_PIN_FLAG, "claude:claude-sonnet-5-5"], {
+          reviewAttemptId: attemptId,
+          resolveOwnerRepo: () => ({ owner: "acme", repo: "remudero" }),
+          fetchView: () => ({ number: 41, state: "open", html_url: PR_URL, head: { sha: LATER_HEAD, ref: "feature" }, body: "" }),
+          loadConfig: () => ({ root, installRoot: root, claudeBin: "/bin/true" }),
+          runReview: async () => { judged++; throw new Error("a moved head is never judged"); },
+        } as never));
+      assert.equal(code, 2);
+      assert.equal(judged, 0);
+      const rows = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Row);
+      const row = rows.find((r) => r.step === `shadow.${REVIEW_SHADOW_HEAD_MOVED_STEP}`)!;
+      assert.deepEqual([row.pinned_head_sha, row.current_head_sha, row.review_attempt_id], [HEAD, LATER_HEAD, attemptId]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -159,6 +218,15 @@ test("W1-T15448 a shadow review starts on measured headroom and a skip names the
     assert.equal(skip.admitted, false);
     assert.equal(!skip.admitted && skip.short, "headroom");
     assert.equal(skip.headroomPercent, 4);
+  });
+  await t.test("subscription headroom alone admits: a codex account past its reserve with prepaid credits is a headroom skip", () => {
+    const codexLive = postedLiveReviewOf(postedRow({ provider: "claude", model: "claude-sonnet-5-5", state: "failure", met: [true, false] }))!;
+    const credited: ProviderCapacity = { ...capacity("codex", 100), credits: { hasCredits: true, unlimited: false, balance: 40 } };
+    const skip = shadowPairAdmission(codexLive, "gpt-6.2-sol", credited, 5);
+    assert.equal(skip.admitted, false, "the auction would admit this on the codex-credits lane; a shadow does not");
+    assert.equal(!skip.admitted && skip.short, "headroom");
+    assert.match(!skip.admitted ? skip.reason : "", /no subscription headroom above the reserve .*codex-credits lane is not spent/);
+    assert.equal(shadowPairAdmission(codexLive, "gpt-6.2-sol", capacity("codex", 50), 5).admitted, true);
   });
   await t.test("an unread capacity, a missing model and an unpaired provider each name their own short resource", () => {
     const short = (a: ReturnType<typeof shadowPairAdmission>) => (a.admitted ? "admitted" : a.short);
@@ -207,7 +275,7 @@ test("W1-T15448 a pair row holds both verdicts and every criterion they disagree
     assert.deepEqual([(row.live as Row).provider, (row.live as Row).model, (row.live as Row).verdict], ["codex", "gpt-6.2-sol", "FAIL"]);
     assert.deepEqual([(row.shadow as Row).provider, (row.shadow as Row).model, (row.shadow as Row).verdict], ["claude", "claude-sonnet-5-5", "PASS"]);
     assert.deepEqual(row.disagreements, [{ criterion: 2, claim: C2, live_met: false, shadow_met: true }]);
-    assert.equal((row.shadow as Row).review_attempt_id, "shadow-1");
+    assert.match(String((row.shadow as Row).review_attempt_id), /^review-PR41-[0-9a-f-]{36}$/);
   });
   await t.test("a shadow with no verdict is recorded with its reason and null disagreements, and never scored", async () => {
     const { ports, logged } = fakePorts(rows, { outcome: { verdict: null, criteria: null, costUsd: null, reason: "the reviewer's outcome was error" } });
@@ -260,6 +328,50 @@ test("W1-T15448 a pair is scored only when later history decides which verdict w
     assert.equal(clean!.basis, "merged-clean");
     assert.deepEqual(newlyScoredPairRows([pairRow, outcome("clean", LATER_HEAD)], "x"), [], "another head's outcome decides nothing");
   });
+  await t.test("a later head's review posted while the shadow was still running decides the pair", () => {
+    const during = postedRow({ provider: "codex", model: "gpt-6.2-sol", state: "success", met: [true, true], head: LATER_HEAD, ts: "2026-12-01T05:05:00.000Z" });
+    const started = { ...pairRow, started_at: "2026-12-01T05:01:00.000Z" };
+    const [row] = newlyScoredPairRows([started, during], "2026-12-01T08:00:00.000Z");
+    assert.equal(row?.basis, "later-head-fixed", "posted at 05:05, after the 05:01 start and before the 05:10 pair row");
+    assert.deepEqual(newlyScoredPairRows([{ ...pairRow, started_at: "2026-12-01T05:06:00.000Z" }, during], "x"), [], "a review before the start is not later");
+  });
+
+  await t.test("the measurement cadence scores the pairs its own outcome rows decide, in the same fire", async () => {
+    await withTempDir("t15448-cadence", async (root) => {
+      const ledgerPath = join(root, "state", LEDGER_FILENAME);
+      mkdirSync(join(root, "state"), { recursive: true });
+      writeFileSync(ledgerPath, `${JSON.stringify({ run_id: "x", task_id: "REVIEWER-CALIBRATION", ...pairRow })}\n`);
+      const hooks = buildMeasurementCadenceDaemonHooks({
+        config: { root } as Config,
+        verifyHumanCadenceResult: async () => ({}) as never,
+        successorWatch: async () => ({}) as never,
+        creditedMergedIds: () => new Set(),
+        proofDebtInput: () => undefined,
+        measurementReport: async (input: MeasurementCadenceReportOpts) => {
+          input.outcomes?.writeLedgerLine({ step: VERDICT_OUTCOME_STEP, task_id: "W1-T9001", head_sha: HEAD, merge_sha: "m".repeat(40), outcome: "reverted", window_days: 14 });
+          return {} as never;
+        },
+      } as Parameters<typeof buildMeasurementCadenceDaemonHooks>[0]);
+      await hooks.runMeasurementCadence();
+      const rows = readFileSync(ledgerPath, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Row);
+      const scored = rows.filter((r) => r.step === REVIEW_SHADOW_PAIR_SCORED_STEP);
+      assert.deepEqual(scored.map((r) => [r.head_sha, r.right, r.basis, r.lane]), [[HEAD, "FAIL", "reverted", "measurement-cadence"]]);
+    });
+  });
+
+  await t.test("a cadence scoring that cannot read the whole history writes an unread row and scores nothing", async () => {
+    await withTempDir("t15448-unread", async (root) => {
+      const ledgerPath = join(root, "state", LEDGER_FILENAME);
+      mkdirSync(join(root, "state"), { recursive: true });
+      writeFileSync(join(root, "state", "ledger.2026-11-01.ndjson.gz"), "not gzip");
+      const scored = await withLiveWritesAllowed(() => scoreShadowPairsFromLedger(ledgerPath, "t15448", fixedClock(Date.parse("2026-12-01T09:00:00Z"))));
+      assert.equal(scored, 0);
+      const rows = readFileSync(ledgerPath, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Row);
+      assert.deepEqual(rows.map((r) => [r.step, r.outcome]), [[REVIEW_SHADOW_PAIR_STEP, "unread"]]);
+      assert.match(String(rows[0]!.reason), /incomplete/);
+    });
+  });
+
   await t.test("a pair already scored is not scored again", () => {
     const scored = newlyScoredPairRows([pairRow, outcome("clean")], "x");
     assert.deepEqual(newlyScoredPairRows([pairRow, outcome("clean"), ...scored], "y"), []);
