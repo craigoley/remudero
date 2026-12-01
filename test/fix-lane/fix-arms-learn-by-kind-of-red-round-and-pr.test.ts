@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
-import { fixCommandHelpers } from "#src/cli/commands/fix.js";
-import { fixCommandHost } from "#src/run-task.js";
+import { fixCommandHelpers, type FixCommandHost } from "#src/cli/commands/fix.js";
 import {
   contextualPosterior,
   fixArmEvidence,
@@ -18,6 +17,8 @@ import {
 // W1-T15387 (WP7b): the fix lane's learner weighs each arm on the kind of red a round is sent against, the round number and
 // the PR's own earlier rounds, pooled over its lane-wide record.
 
+/** fixLearnedArmsFor reads only the ledger it is given; no command host is reached (and src/run-task.ts is not imported). */
+const NO_HOST = { workerBoundaryStack: {} } as unknown as FixCommandHost;
 const NOW = Date.parse("2026-11-30T12:00:00.000Z");
 const CLAUDE = { provider: "claude", model: "claude-sonnet-5-5" };
 const CODEX = { provider: "codex", model: "gpt-6.2-sol" };
@@ -182,7 +183,7 @@ test("W1-T15387 criterion 6: a decision row where the learner stood aside names 
   const ledger = { ledgerPath: path, log: (step: string, fields?: Record<string, unknown>) => {
     if (step === "fix.routing_decision") logged.push(fields ?? {});
   } };
-  const learned = await fixCommandHelpers(fixCommandHost()).fixLearnedArmsFor(ledger, { strike: 2, round: "reviewer-unmet" },
+  const learned = await fixCommandHelpers(NO_HOST).fixLearnedArmsFor(ledger, { strike: 2, round: "reviewer-unmet" },
     { taskId: "W1-T7", kind: "review-semantic", family: "" });
   learned!.onDecision!({ learner: "fix-routing", applied: false, reason: "fix-economy-first" });
   assert.deepEqual(logged, [{ strike: 2, round: "reviewer-unmet", learner: "fix-routing", applied: false, reason: "fix-economy-first",
