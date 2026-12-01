@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, posix } from "node:path";
-import { isMap, isSeq, parseDocument } from "yaml";
+import { isMap, isScalar, isSeq, parseDocument } from "yaml";
 
 import { backlogEvidence, backlogLandingGuard, judgeBacklog, ownProofsHoldOnMain, satisfiedByMainFromRows, type BacklogDisposition } from "./backlog-gardener.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
@@ -591,7 +591,7 @@ export function applyRedesignSplit(
   if (document.errors.length > 0 || !isSeq(document.contents) || !isMap(document.contents.items[0])) {
     return { refused: "the task has no parseable block-list acceptance:" };
   }
-  const acceptancePair = document.contents.items[0].items.find((pair) => pair.key?.value === "acceptance");
+  const acceptancePair = document.contents.items[0].items.find((pair) => isScalar(pair.key) && pair.key.value === "acceptance");
   if (acceptancePair === undefined || !isSeq(acceptancePair.value)) {
     return { refused: "the task has no sequence acceptance:" };
   }
