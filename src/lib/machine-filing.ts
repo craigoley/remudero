@@ -16,7 +16,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { loadPlanFromYaml, machineFilingAdmissionViolations, parseTasksFromYaml, type NewPathApprovalFacts, type Task, type TaskRisk } from "./plan.js";
+import { loadPlanFromYaml, machineFilingAdmissionViolations, parseTasksFromYaml, type NewPathApprovalFacts, type Plan, type Task, type TaskRisk } from "./plan.js";
 import { lintTask, promoteIntroducedPlanOnlyDiagnostics, taskRulingPin, type LintOpts, type LintViolation } from "./task-linter.js";
 
 /** Paths whose change is dangerous whoever makes it: secrets and credentials, auth and permissions,
@@ -234,6 +234,8 @@ export interface MachineShardPaths {
    *  the same decision lint-plan's admission runs. Absent, a task naming an approval is refused. */
   newPathApproval?: NewPathApprovalFacts;
   nowMs?: number;
+  /** The pinned catalog for a draft that refers to tasks in other shards. */
+  catalog?: Plan;
 }
 
 /**
@@ -245,10 +247,12 @@ export interface MachineShardPaths {
  */
 export function machineShardFilingRefusal(text: string, source: string, paths: MachineShardPaths): string | undefined {
   // An unparseable draft throws: every landing path records a throw as its filing failure.
-  const plan = loadPlanFromYaml(text, source);
+  const local = paths.catalog === undefined ? loadPlanFromYaml(text, source) : undefined;
+  const tasks = local?.tasks ?? parseTasksFromYaml(text, source);
+  const plan = paths.catalog ?? local!;
   const admission = paths.admissionViolations ?? machineFilingAdmissionViolations;
   const reasons: string[] = [];
-  for (const task of plan.tasks) {
+  for (const task of tasks) {
     if (task.author_class !== "machine") continue;
     for (const v of lintTask(task).violations) if (v.severity === "block") reasons.push(`${task.id}: ${v.check}: ${v.message}`);
     const refused = admission(task, { plan, releasedIds: new Set(), pathExists: paths.pathExists, pathExistsAtBase: paths.pathExistsAtBase,

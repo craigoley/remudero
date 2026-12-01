@@ -417,7 +417,7 @@ import { flowGardenSpec } from "./lib/flow-remedy-gardener.js";
 import { FIX_LANE_WINDOW_MS, fixLaneGardenSpec, readOperatorInterventions, type FixLaneSources, type InterventionRead } from "./lib/fix-lane-gardener.js";
 import { conflictedFilePaths, hotFileGardenSpec, readMainHistory, type HotFileGardenSources } from "./lib/hot-file-gardener.js";
 import {
-  gardenFamilyRecord, ledgerCorpusSpan, machineJudgeFoundWork, machineJudgeInputsAsync, machineJudgePlanSource, mechanicalDecisions, operatorRulingTimes, readOperatorReleaseRecords,
+  gardenFamilyRecord, ledgerCorpusSpan, machineSplitChildJudge, machineJudgeFoundWork, machineJudgeInputsAsync, machineJudgePlanSource, mechanicalDecisions, operatorRulingTimes, readOperatorReleaseRecords,
   recordOperatorRelease, runMachineFilingJudge, unionTaskActivity, type MachineJudgePorts, type MechanicalPort,
 } from "./lib/machine-filing-judge.js";
 import { countRounds, countStepRows, filingEvidenceOf, type SymptomReading } from "./lib/mechanical-rulings.js";
@@ -29647,7 +29647,9 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       // W1-T14882: the plan case's ops source; its sealed landing records each redesign record's own outcome.
       const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log, landTaskFiles: redesignOpsLandTaskFiles(log, undefined, { codeRoot: repoRoot }) });
       // W1-T15406: a split's children take ids reserved against the ops landing's branch.
+      const risk = productionMachineFilingJudgePorts({ repoRoot, stateDir, worktreesRoot: worktreesDir(config), owner, repo, log });
       const pass = gardenPass(redesignGardenSpec(redesignDeps, { judgeText: (prompt) => judge.judgeText(prompt, 0),
+        judgeSplitChild: machineSplitChildJudge(risk),
         prepareSplitMinter: prepareGardenTaskIdMinter.bind(undefined, repoRoot, log, { destinationStateDir: () => stateDir }, mintOptions) }, ops), redesignDeps);
       return withDue(async () => { await pass(); await ops.settled(); }, pass.due!);
     }

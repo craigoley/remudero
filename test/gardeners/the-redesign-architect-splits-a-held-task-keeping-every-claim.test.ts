@@ -5,6 +5,10 @@ import { test, type TestContext } from "node:test";
 
 import { fixedClock } from "#src/lib/clock.js";
 import { runGardenAsync, type GardenerDeps } from "#src/lib/gardener.js";
+import { machineSplitChildJudge, renderFilingRulingBlock } from "#src/lib/machine-filing-judge.js";
+import { withMovedFromLine } from "#src/lib/plan-task-move.js";
+import { DEFAULT_RISK_POLICY } from "#src/lib/risk-judge.js";
+import { machineAuthorVerifyViolation, taskRulingPin } from "#src/lib/task-linter.js";
 import { landingIdentity } from "#src/lib/feedback-landing.js";
 import { productionPlanGardenOps, type PlanOpsRead } from "#src/lib/plan-gardener.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
@@ -46,7 +50,7 @@ function opsRead(text = record()): Extract<PlanOpsRead, { outcome: "ok" }> {
   return { outcome: "ok", pin: PIN, tasks: parseTasksFromYaml(text, OPS_SHARD), shards: new Map([[OPS_ID, OPS_SHARD]]), sources: new Map([[OPS_SHARD, text]]) };
 }
 
-function fixture(t: TestContext, response: string, mint?: (branch: string) => string) {
+function fixture(t: TestContext, response: string, mint?: (branch: string) => string, text = record()) {
   const { dir: root } = gitRepo({ scope: t, kind: "redesign-split" });
   for (const dir of ["plan/tasks.d", "src", "state"]) mkdirSync(join(root, dir), { recursive: true });
   writeFileSync(join(root, "plan/tasks.yaml"), "[]\n");
@@ -64,7 +68,7 @@ function fixture(t: TestContext, response: string, mint?: (branch: string) => st
     ...(mint ? { mintTaskId: mint } : {}),
   };
   const landed: Array<{ relPath: string; content: string; proof: string; newFile?: true }> = [];
-  const seam = { read: async () => opsRead(), land: (inputs: readonly { relPath: string; content: string; proof: string; newFile?: true }[]) => { landed.push(...inputs); },
+  const seam = { read: async () => opsRead(text), land: (inputs: readonly { relPath: string; content: string; proof: string; newFile?: true }[]) => { landed.push(...inputs); },
     landingBranch: () => BRANCH };
   return { root, deps, overrides, rows, landed, seam };
 }
@@ -151,7 +155,8 @@ test("W1-T15406 criterion 2: the production ops seam names the ops landing's bra
 
 test("W1-T15406 criterion 3: invariant:split-keeps-every-claim — every partition's children carry the parent's acceptance items byte for byte", () => {
   const text = record();
-  const layout = text.replace('    - claim: >-', '    # The next claim wraps.\n    - claim: >-');
+  const migrated = withMovedFromLine(`# reservation: retained by the plan mover\n\n${text}`, OPS_ID, PIN);
+  const layout = migrated.replace('    - claim: >-', '    # The next claim wraps.\n    - claim: >-');
   const items = layout.slice(layout.indexOf("  acceptance:\n") + "  acceptance:\n".length, layout.indexOf("  design: |"));
   const partitions: number[][][] = [[[1], [2], [3]], [[1, 2], [3]], [[2], [1, 3]], [[3], [1, 2]], [[2, 3], [1]]];
   for (const parts of partitions) {
@@ -160,10 +165,71 @@ test("W1-T15406 criterion 3: invariant:split-keeps-every-claim — every partiti
     const commented = layout.replace("  acceptance:\n", "  acceptance:\n\n    # Applies to the original task.\n");
     const draft = applyRedesignSplit(commented, OPS_SHARD, split, "0123456789abcdef", ids, "2026-11-30");
     assert.ok(!("refused" in draft), JSON.stringify(draft));
+    assert.ok(draft.parent.startsWith("# reservation: retained by the plan mover\n\n"));
+    assert.equal(parseTasksFromYaml(draft.parent, OPS_SHARD)[0]!.moved_from, `remudero@${PIN}`);
+    assert.ok(draft.children.every((child) => parseTasksFromYaml(child.text, child.rel)[0]!.moved_from === undefined));
     const carried = draft.children.map((c) => c.text.slice(c.text.indexOf("  acceptance:\n") + "  acceptance:\n".length, c.text.indexOf("  amendment: |")));
     const byIndex = new Map<number, string>();
     const raw = items.split(/(?=^ {4}- )/m);
     parts.forEach((criteria, i) => { const pieces = carried[i]!.split(/(?=^ {4}- )/m); [...criteria].sort().forEach((n, k) => byIndex.set(n, pieces[k]!)); });
     assert.deepEqual([1, 2, 3].map((n) => byIndex.get(n)), raw, `${JSON.stringify(parts)} keeps every item's bytes`);
+  }
+});
+
+test("W1-T15406 criterion 1: a machine split keeps verify auto with a fresh exact ruling for each child", async (t) => {
+  const original = record().replace("verify: human", "verify: auto\n  author_class: machine");
+  const parent = parseTasksFromYaml(original, OPS_SHARD)[0]!;
+  const text = original + renderFilingRulingBlock(parent, { verdict: "low", action: "proceed", confidence: 1, reasons: ["parent only"], judgedAt: clock.iso() });
+  const expected = ["W1-T15500", "W1-T15501"];
+  for (const variant of ["proceed", "escalate", "unavailable", "missing", "contract changed", "throws"] as const) {
+    const ruled: string[] = [];
+    const released: string[] = [];
+    let next = 15500;
+    const mint = Object.assign(() => `W1-T${next++}`, { releaseAsync: async (id: string) => { released.push(id); } });
+    const f = fixture(t, answer({ verdict: "split", ...goodSplit }), mint, text);
+    writeFileSync(join(f.root, "plan/tasks.yaml"), [
+      "- id: W1-T50", "  title: prerequisite already done", "  repo: remudero", "  type: implement", "  status: done", "",
+    ].join("\n"));
+    if (variant !== "missing") {
+      f.overrides.judgeSplitChild = async (child, catalog) => {
+        assert.equal(child.verify, "auto");
+        assert.equal(child.risk_ruling, undefined);
+        assert.ok(catalog.byId.has("W1-T50"));
+        if (variant === "throws") throw new Error("policy is unreadable");
+        if (variant === "unavailable" && child.id === expected[1]) return { kind: "unavailable", task: child, reason: "judge unavailable" };
+        const judgedTask = variant === "contract changed" && child.id === expected[1] ? { ...child, title: "changed" } : child;
+        return machineSplitChildJudge({
+          clock, riskPolicy: () => DEFAULT_RISK_POLICY, codeRoot: f.root, log: f.deps.log,
+          riskJudge: async (input) => {
+            ruled.push(input.planContext.taskId!);
+            await Promise.resolve();
+            return { verdict: variant === "escalate" && child.id === expected[1] ? "high" : "low",
+              confidence: 1, reasons: ["fresh child judgement"] };
+          },
+        })(judgedTask, catalog);
+      };
+    }
+    await runGardenAsync(redesignGardenSpec(f.deps, f.overrides, f.seam), f.deps);
+    if (variant !== "proceed") {
+      assert.deepEqual(f.landed, [], variant);
+      assert.deepEqual(released, expected, variant);
+      const reason = { escalate: /did not clear/, unavailable: /judge unavailable/, missing: /no risk judge/,
+        "contract changed": /changed before its ruling/, throws: /policy is unreadable/ }[variant];
+      assert.ok(f.rows.some((r) => r.step === "redesign.judged" && r.outcome === "refused" && reason.test(String(r.reason))), variant);
+      continue;
+    }
+    assert.deepEqual(ruled, expected);
+    assert.deepEqual(released, []);
+    assert.equal(f.landed.length, 3);
+    const children = f.landed.slice(1).map((input) => parseTasksFromYaml(input.content, input.relPath)[0]!);
+    for (const child of children) {
+      assert.equal(child.verify, parent.verify);
+      assert.equal(child.author_class, "machine");
+      assert.equal(machineAuthorVerifyViolation(child), undefined);
+      assert.equal(child.risk_ruling?.pin, taskRulingPin(child));
+      assert.notEqual(child.risk_ruling?.pin, taskRulingPin(parent));
+      assert.deepEqual(child.risk_ruling?.reasons, ["fresh child judgement"]);
+      assert.deepEqual(child.depends_on, parent.depends_on);
+    }
   }
 });

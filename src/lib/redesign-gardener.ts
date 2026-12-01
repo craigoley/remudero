@@ -6,18 +6,19 @@ import { backlogEvidence, backlogLandingGuard, judgeBacklog, ownProofsHoldOnMain
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { landTaskFilesAsync, type LandTaskFilesOpts, type TaskFileInput, type TaskFilesLandingResult } from "./feedback-landing.js";
 import { writeAtomic } from "./fs-race-safe.js";
-import { gardenLedgerBucket, gardenStatePath, readGardenState, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec } from "./gardener.js";
+import { gardenLedgerBucket, gardenStatePath, readGardenState, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type GardenTaskIdMinter } from "./gardener.js";
 import { readMainHistory } from "./hot-file-gardener.js";
 import { readOriginMainSha } from "./inbox.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { machineShardFilingRefusal, reparkStaleRuling } from "./machine-filing.js";
-import { parseTasksFromYaml, type Task } from "./plan.js";
+import { renderFilingRulingBlock, type MachineJudgement } from "./machine-filing-judge.js";
+import { parseTasksFromYaml, type Plan, type Task } from "./plan.js";
 import { grepProofHeldAt, planCheapFingerprint, planInventory, type PlanGardenOps, type PlanInventory, type PlanOpsCatalog, type PlanOpsRead } from "./plan-gardener.js";
 import { escapeGrepLiteral, planPrPreflightAtCommitAsync } from "./plan-pr-emitter.js";
 import { PR_OPEN_SATISFIED_BY_MAIN_STEP } from "./pr-open.js";
 import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
 import { INSTRUMENT_SURFACE, commentOnlyGrepProofRefusal, isDialectPrefixed } from "./review.js";
-import { lintTask, promoteIntroducedPlanOnlyDiagnostics, sharedProofViolations } from "./task-linter.js";
+import { lintTask, promoteIntroducedPlanOnlyDiagnostics, sharedProofViolations, taskRulingPin } from "./task-linter.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 /**
@@ -132,15 +133,16 @@ export interface RedesignSources {
   judgeText: (prompt: string) => Promise<string>;
   /** The landing guard's verdict on the edited shard, checked before an amend is accepted, so an amendment the guard
    *  would refuse is a recorded refusal rather than a filing that fails on every pass. */
-  landingRefusal: (rel: string, text: string, pinnedBase?: string) => string | undefined;
+  landingRefusal: (rel: string, text: string, pinnedBase?: string, catalog?: Plan) => string | undefined;
   /** Signatures a landed PR carried, an open PR carries, or an operator's close declined: none is asked again. */
   settled: () => ReadonlySet<string>;
   /** A repo file's text at the Architect's head, or undefined when it is absent; lets the edit guard read a grep proof's
    *  target. Without it only a pattern that opens with a comment opener is judged. */
   readTarget?: (rel: string) => string | undefined;
   /** W1-T15406: reserves one task id for a split child against the branch its landing files from. Absent, no split lands. */
-  mintTaskId?: (filingBranch: string) => string;
-  prepareSplitMinter?: () => Promise<(filingBranch: string) => string>;
+  mintTaskId?: GardenTaskIdMinter;
+  prepareSplitMinter?: () => Promise<GardenTaskIdMinter>;
+  judgeSplitChild?: (task: Task, catalog: Plan) => Promise<MachineJudgement>;
 }
 
 const signatureOf = (id: string, evidence: readonly string[]): string =>
@@ -550,7 +552,7 @@ function topLevelBlocks(lines: readonly string[]): Array<{ key: string; lines: s
 
 /** Child fields a split never copies: the parent's progress, pointers, ruling and retirement are its own. */
 const SPLIT_DROPPED = new Set(["#", "title", "status", "attempts", "pr", "retirement", "superseded_by", "risk_ruling",
-  "hand_built", "expedite", "expedite_invalid", "amendment", "files", "acceptance", "dispatch_hold", "origin"]);
+  "hand_built", "expedite", "expedite_invalid", "amendment", "files", "acceptance", "dispatch_hold", "origin", "moved_from"]);
 
 export interface RedesignSplitDraft {
   parent: string;
@@ -569,8 +571,9 @@ export function applyRedesignSplit(
   if (task === undefined || others.length > 0) return { refused: "a split needs a shard holding one record" };
   if (childIds.length !== split.children.length || new Set(childIds).size !== childIds.length) return { refused: "a split needs one fresh id per child" };
   const lines = text.replace(/\n+$/, "").split("\n");
-  if (!/^- id:/.test(lines[0] ?? "")) return { refused: "the shard does not open with its record's id" };
-  const blocks = topLevelBlocks(lines.slice(1));
+  const idAt = lines.findIndex((line) => !/^\s*(?:#.*)?$/.test(line));
+  if (!/^- id:/.test(lines[idAt] ?? "")) return { refused: "the shard does not open with its record's id" };
+  const blocks = topLevelBlocks(lines.slice(idAt + 1));
   const acceptance = blocks.find((b) => b.key === "acceptance");
   if (acceptance === undefined || !/^ {2}acceptance:[ \t]*$/.test(acceptance.lines[0]!)) return { refused: "the task has no block-list acceptance:" };
   const items: string[][] = [];
@@ -656,9 +659,11 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
       const task = plan.open.find((t) => t.id === candidate.id)!;
       const placeholders = parsed.edit.children.map((_, i) => `${candidate.id}-S${i + 1}`);
       const draft = applyRedesignSplit(candidate.text, candidate.shard, parsed.edit, candidate.signature, placeholders, "0000-00-00");
+      const catalog = { tasks: plan.all, byId: new Map(plan.all.map((record) => [record.id, record])) };
       const refused = redesignSplitRefusal(task, parsed.edit, plan.ops?.shards.has(candidate.id) === true) ?? ("refused" in draft ? draft.refused
-        : sources.landingRefusal(candidate.shard, draft.parent, pinnedBase) ??
-          draft.children.map((c) => sources.landingRefusal(c.rel, c.text, "")).find((r) => r !== undefined));
+        : sources.landingRefusal(candidate.shard, draft.parent, pinnedBase, catalog) ??
+          (task.author_class === "machine" && task.verify === "auto" ? undefined
+            : draft.children.map((c) => sources.landingRefusal(c.rel, c.text, "", catalog)).find((r) => r !== undefined)));
       if (refused === undefined) actions.push({ ...action, class: "split", reason: parsed.edit.reason, edit: parsed.edit, original: candidate.text });
       outcome = refused === undefined
         ? { task_id: candidate.id, outcome: "split", reason: parsed.edit.reason }
@@ -716,7 +721,7 @@ export function buildRedesignSources(deps: GardenerDeps, overrides: Partial<Rede
     judgeText: () => Promise.reject(new Error("the redesign Architect's spawn is not wired")),
     // backlogLandingGuard's two arms over the drafted text: a machine record is linted whole with admission, any
     // other record only for block violations its base did not already have.
-    landingRefusal: (rel, text, pinnedBase) => {
+    landingRefusal: (rel, text, pinnedBase, catalog) => {
       const exists = (p: string) => existsSync(join(deps.repoRoot, p));
       const head = parseTasksFromYaml(text, rel);
       // W1-T15406: an empty base is a new shard (a split child): every block violation in it is its own.
@@ -728,7 +733,7 @@ export function buildRedesignSources(deps: GardenerDeps, overrides: Partial<Rede
         ).filter((v) => v.severity === "block").map((v) => `${task.id}: ${v.check}: ${v.message}`);
       });
       if (sharedProofs.length > 0) return sharedProofs.join("; ");
-      if (head.some((t) => t.author_class === "machine")) return machineShardFilingRefusal(text, rel, { pathExists: exists, pathExistsAtBase: exists });
+      if (head.some((t) => t.author_class === "machine")) return machineShardFilingRefusal(text, rel, { pathExists: exists, pathExistsAtBase: exists, catalog });
       const blocks = (t: Task | undefined) => new Map((t === undefined ? [] : lintTask(t, { moduleExists: exists }).violations)
         .filter((v) => v.severity === "block").map((v) => [v.check, v.message]));
       const reasons = head.flatMap((t) => {
@@ -774,22 +779,57 @@ export function redesignGardenSpec(
 ): GardenSpec<RedesignClass, RedesignInventory, RedesignAction, GardenCheckout> {
   const sources = buildRedesignSources(deps, overrides);
   let readOps: PlanOpsCatalog | undefined;
-  let mintTaskId = sources.mintTaskId;
+  let catalog: Plan;
+  type SplitLanding = { inputs: TaskFileInput[] } | { refused: string; retryable?: true };
+  const preparedSplits = new Map<string, SplitLanding>();
   const isPublic = (action: RedesignAction) => readOps === undefined || !readOps.shards.has(action.target);
   /** W1-T15406: a split's one landing: the withdrawn parent and every child, each child under an id reserved against
    *  the ops landing's own branch. Refused before any id is reserved when the record moved or nothing can reserve. */
-  const splitLandingInputs = (action: Extract<RedesignAction, { class: "split" }>, opsPath: string | undefined, original: string):
-    { inputs: TaskFileInput[] } | { refused: string; retryable?: true } => {
+  const splitLandingInputs = async (
+    action: Extract<RedesignAction, { class: "split" }>, mint: GardenTaskIdMinter | undefined,
+  ): Promise<SplitLanding> => {
+    const opsPath = readOps?.shards.get(action.target);
     if (opsPath === undefined) return { refused: "only an ops record splits: the public plan takes no new task record" };
+    const original = readOps?.sources.get(opsPath);
     if (original !== action.original) return { refused: "the shard changed after the split was judged", retryable: true };
     const branch = opsSeam?.landingBranch?.();
-    const mint = mintTaskId;
     if (mint === undefined || branch === undefined) return { refused: "no task-id minter for the ops landing", retryable: true };
-    let ids: string[];
-    try { ids = action.edit.children.map(() => mint(branch)); }
-    catch (error) { return { refused: `a child id could not be reserved: ${String((error as Error)?.message ?? error)}`, retryable: true }; }
+    const ids: string[] = [];
+    const refuse = async (refused: string, retryable?: true): Promise<SplitLanding> => {
+      for (const id of ids) {
+        if (mint.releaseAsync) await mint.releaseAsync(id, refused);
+        else mint.release?.(id, refused);
+      }
+      return { refused, retryable };
+    };
+    try {
+      for (const _child of action.edit.children) ids.push(mint(branch));
+    } catch (error) {
+      const reason = `a child id could not be reserved: ${String((error as Error)?.message ?? error)}`;
+      return refuse(reason, true);
+    }
     const draft = applyRedesignSplit(original, opsPath, action.edit, action.signature, ids, sources.clock.date().toISOString().slice(0, 10));
-    if ("refused" in draft) return draft;
+    if ("refused" in draft) return refuse(draft.refused);
+    for (const child of draft.children) {
+      const [task] = parseTasksFromYaml(child.text, child.rel);
+      if (task!.author_class === "machine" && task!.verify === "auto") {
+        const judge = overrides.judgeSplitChild;
+        if (judge === undefined) return refuse("no risk judge for the machine split children", true);
+        const pin = taskRulingPin(task!);
+        const decision = await judge(task!, catalog).catch((error: unknown) => {
+          const reason = `the split child's risk judgment failed: ${String(error)}`;
+          return { kind: "unavailable" as const, reason };
+        });
+        if (decision.kind === "unavailable") return refuse(`${child.id}: ${decision.reason}`, true);
+        if (decision.ruling.action !== "proceed" || decision.ruling.verdict !== "low") {
+          return refuse(`${child.id}: the risk judge did not clear this split child: ${decision.ruling.reasons.join("; ")}`);
+        }
+        if (taskRulingPin(decision.task) !== pin) return refuse(`${child.id}: the split child changed before its ruling was written`, true);
+        child.text += renderFilingRulingBlock(task!, decision.ruling);
+      }
+      const reason = sources.landingRefusal(child.rel, child.text, "", catalog);
+      if (reason !== undefined) return refuse(reason);
+    }
     const claim = (id: string) => `${id} is a split child of ${action.target} carrying its claims verbatim`;
     return { inputs: [
       { relPath: opsPath, content: draft.parent, claim: `${action.target} is withdrawn into its split children`,
@@ -811,11 +851,18 @@ export function redesignGardenSpec(
     inventoryAsync: async () => {
       const snapshot = await opsSeam?.read();
       readOps = snapshot?.outcome === "ok" ? snapshot : undefined;
-      const inventory = await redesignInventory(readOps ? buildRedesignSources(deps, overrides, snapshot) : sources, deps);
-      if (overrides.prepareSplitMinter !== undefined && inventory.actions.some((action) => action.class === "split")) {
-        mintTaskId = await overrides.prepareSplitMinter();
-      }
-      return inventory;
+      const active = readOps ? buildRedesignSources(deps, overrides, snapshot) : sources;
+      const plan = active.plan();
+      catalog = { tasks: plan.all, byId: new Map(plan.all.map((task) => [task.id, task])) };
+      return redesignInventory({ ...active, plan: () => plan }, deps);
+    },
+    prepare: async (_ws, plan) => {
+      preparedSplits.clear();
+      const splits = plan.actions.filter((action) => action.class === "split");
+      if (splits.length === 0) return [];
+      const mint = overrides.prepareSplitMinter === undefined ? sources.mintTaskId : await overrides.prepareSplitMinter();
+      for (const action of splits) preparedSplits.set(action.signature, await splitLandingInputs(action, mint));
+      return [];
     },
     fingerprint: (i) => i.actions.map((a) => a.signature).join(",") || "none",
     unfinished: (i) => i.actions.length > 0,
@@ -846,7 +893,7 @@ export function redesignGardenSpec(
           continue;
         }
         if (action.class === "split") {
-          const split = splitLandingInputs(action, opsPath, original);
+          const split = preparedSplits.get(action.signature)!;
           if ("refused" in split) {
             deps.log(REDESIGN_JUDGED_STEP, { task_id: action.target, outcome: "refused", reason: split.refused, signature: action.signature,
               evidence_keys: action.keys, ...(split.retryable ? { retryable: true } : {}) });
