@@ -2574,6 +2574,15 @@ export function fixPromptTemplate(evidence: FixEvidence, harnessCommits: boolean
     task: { id: "${TASK_ID}", title: "${TASK_TITLE}", files: ["${TASK_FILE}"] }, evidence: placeholder });
 }
 
+/**
+ * W1-T15388: the field a `fix.retrigger` row names its PR by, for the shadow economics only; a number alone is ambiguous
+ * across repositories. Never `repair_pr_url` or `pr_url`, which the live progress judge reads (rowPrNumber): a shadow
+ * field there would change which retriggers the judge counts, and the shadow acts on nothing.
+ */
+export function retriggerShadowPrFields(prUrl: string): Record<string, string> {
+  return { round_pr_url: prUrl };
+}
+
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
   opts = noEditRecoveryOptions(opts);
   const recheck = opts.readEarlyCiFailures && earlyCiRecheck(opts, opts.readEarlyCiFailures);
@@ -5587,9 +5596,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ...roundDiffEvidence,
         ...startFields(),
         round_id: roundId,
-        // W1-T15388: the retrigger names its PR for the shadow economics only; a number alone is ambiguous across
-        // repositories. Not `repair_pr_url`, which the live progress judge reads (rowPrNumber): the shadow acts on nothing.
-        round_pr_url: opts.prUrl,
+        ...retriggerShadowPrFields(opts.prUrl),
         head_sha: priorHeadSha,
         retrigger: retriggers,
         former_retrigger_cap: opts.retriggerCap ?? DEFAULT_FIX_RETRIGGER_CAP,

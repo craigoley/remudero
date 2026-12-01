@@ -5,9 +5,8 @@ import type { Config } from "#src/lib/config.js";
 import { currentStallDepth, economicsRedSet, fixRoundEconomics, fixRoundHazard, hazardAt, laneCosts, roundEconomicsFields, rowsOfPr, roundsPerMergedPr, shadowRowsOfPr, stallDepths } from "#src/lib/fix-round-economics.js";
 import { withTempDir } from "#src/lib/tmp.js";
 import { runFixRung } from "#test/helpers/run-task-test.js";
+import { retriggerShadowPrFields } from "#src/cli/commands/fix.js";
 import { buildFixProgressInput, rowPrNumber } from "#src/lib/fix-progress-judge.js";
-import { readFileSync } from "node:fs";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // W1-T15388 (stuck-PR plan WP7c): another fix round is weighed, in worker time, against rebuilding the task.
 // OBSERVED 2026-11-30 (host replay of v1, keyed on the round index): 60 PRs decided restructure, 52 of which merged
@@ -386,12 +385,11 @@ test("W1-T15388 criterion 5: invariant:no-measure-no-row — a body-only dispatc
 });
 
 test("W1-T15388 criterion 7: the retrigger's PR URL is shadow-only, never a field the live judge reads", () => {
-  assert.equal(rowPrNumber({ round_pr_url: "https://github.com/acme/remudero/pull/7" }), undefined);
-  const source = readFileSync(join(REPO_ROOT, "src/cli/commands/fix.ts"), "utf8");
-  const writer = source.slice(source.indexOf('deps.log("fix.retrigger", {'));
-  const fields = writer.slice(0, writer.indexOf("});"));
-  assert.match(fields, /round_pr_url: opts\.prUrl/);
-  assert.doesNotMatch(fields, /^\s*repair_pr_url:/m);
+  const url = "https://github.com/acme/remudero/pull/7";
+  const fields = retriggerShadowPrFields(url);
+  assert.deepEqual(fields, { round_pr_url: url });
+  assert.equal(rowPrNumber({ step: "fix.retrigger", round_id: "r", ...fields }), undefined,
+    "the live judge reads no PR off the retrigger, as before the shadow");
   const roundOf = rowsOfPr([{ step: "fix.retrigger", round_pr_url: "https://github.com/acme/beta/pull/7", task_id: "T" }], "https://github.com/acme/alpha/pull/7");
   assert.deepEqual(roundOf, [], "the shadow still keys the retrigger by its PR");
 });
