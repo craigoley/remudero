@@ -19,6 +19,8 @@ const independentTest = "test/independent.test.ts";
 const missingSource = "src/lib/rule-suites.ts";
 const trackedCompanion = "src/lib/rule-options.ts";
 const companionBefore = "export const mode = 0;\n";
+const companionMain = "export const mode = 2;\n";
+const companionResolved = "export const mode = 3;\n";
 const manifest = "package.json";
 const manifestBefore = JSON.stringify({ type: "module" });
 const manifestAfter = JSON.stringify({ type: "module", imports: { "#fixture/rule-suites": "./src/lib/rule-suites.ts" } });
@@ -31,7 +33,7 @@ const unrelated = posix.join(generatedDir, "unregistered.json");
 const mount = { model: "sonnet", effort: "medium" as const, maxTurns: 20, contextBudget: 120000 };
 
 async function runRound(t: TestContext, requested: string[], edits: string[], declared = "README.md",
-  { mergedScope = false, unreachableRed = false, mainHasManifest = false, scopeConflict = false } = {}) {
+  { mergedScope = false, unreachableRed = false, mainHasManifest = false, scopeConflict = false, replayConflict = false } = {}) {
   const repo = gitRepo({ scope: t, kind: "fix-generated-scope" });
   repo.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
   repo.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
@@ -89,6 +91,10 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
       writeFileSync(join(repo.dir, importer), "export const fromMain = true;\n");
       repo.git("add", "--", importer);
     }
+    if (replayConflict) {
+      writeFileSync(join(repo.dir, trackedCompanion), companionMain);
+      repo.git("add", "--", trackedCompanion);
+    }
     repo.git("commit", "-qm", "merge scope amendment for missing source");
     repo.git("push", "-q", "origin", "main");
     repo.git("switch", "-q", branch);
@@ -142,6 +148,10 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
         if (scopeConflict) {
           assert.equal(repo.git("rev-parse", "MERGE_HEAD"), repo.git("rev-parse", "origin/main"));
           writeFileSync(join(repo.dir, importer), importerContent + "export const fromMain = true;\n");
+        }
+        if (replayConflict) {
+          assert.equal(readFileSync(join(repo.dir, trackedCompanion), "utf8"), companionMain);
+          writeFileSync(join(repo.dir, trackedCompanion), companionResolved);
         }
         for (const path of edits) {
           mkdirSync(join(repo.dir, dirname(path)), { recursive: true });
@@ -298,6 +308,22 @@ test("W1-T10598 criterion 1: a resolved scope merge commits the restored source 
   assert.match(repo.git("show", `HEAD:${importer}`), /fromMain/);
   assert.equal(rows.find(row => row.outcome === "conflict_repair_resumed")?.recovery_status, "restored");
   assert.deepEqual(rows.find(row => row.outcome === "merged-scope-admitted")?.paths, [missingSource]);
+  assert.deepEqual(pushes, [repo.git("rev-parse", "HEAD")]);
+  assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], pushes[0]);
+});
+
+test("W1-T10598 criterion 1: partial replay retains the clean companion while the worker repairs a different path", async t => {
+  const paths = [missingSource, manifest, trackedCompanion];
+  const { result, repo, rows, pushes } = await runRound(t, paths, [], importer,
+    { mergedScope: true, mainHasManifest: true, replayConflict: true });
+  assert.equal(result.outcome, "fixed", result.reason);
+  const recovery = rows.find(row => row.outcome === "amendment_merged");
+  assert.equal(recovery?.recovery_status, "partial");
+  assert.deepEqual(recovery?.restored_paths, [manifest, missingSource].sort());
+  assert.deepEqual(recovery?.conflicted_paths, [trackedCompanion]);
+  assert.equal(repo.git("show", `HEAD^:${manifest}`), manifestAfter);
+  assert.deepEqual(repo.git("diff", "--name-only", "HEAD^", "HEAD").split("\n").sort(), [missingSource, trackedCompanion].sort());
+  assert.equal(repo.git("show", `HEAD:${trackedCompanion}`), companionResolved.trim());
   assert.deepEqual(pushes, [repo.git("rev-parse", "HEAD")]);
   assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], pushes[0]);
 });

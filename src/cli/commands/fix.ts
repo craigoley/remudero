@@ -38,7 +38,7 @@ import { remedyFilesForFailingChecks, type RemedyFileForGate } from "../../lib/c
 import { isInPlanScope } from "../../lib/plan-architect.js";
 import { planFilingFixRoundRefusal, readPlanFilingFixRoundInput } from "../../lib/plan-filing-fix-guard.js";
 import { createPlanPrRest, probeExistingPlanPr, renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
-import { findTaskShard, parseProofAmendmentProposal, requestProofAmendment, requestScopeAmendment, isUngrantableInstrumentPath, SCOPE_AMENDMENT_RETRYABLE_REFUSALS, saveScopeAmendmentWork, restoreScopeAmendmentWork, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentOutcome } from "../../lib/proof-amendment.js";
+import { findTaskShard, parseProofAmendmentProposal, requestProofAmendment, requestScopeAmendment, isUngrantableInstrumentPath, SCOPE_AMENDMENT_RETRYABLE_REFUSALS, saveScopeAmendmentWork, restoreScopeAmendmentWork, ScopeRecoveryConflictError, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentOutcome } from "../../lib/proof-amendment.js";
 import { appendLedger, isSpawnInfraBlockedError, LEDGER_COST_TAG_INFRA } from "../../lib/ledger.js";
 import { prUrlKey } from "../../lib/ledger-carry.js";
 import { setDanglingRefRepairLog } from "../../lib/git-fetch-retry.js";
@@ -4828,17 +4828,25 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         conflictRepairMainSha = admitted;
       }
       let recovery: Record<string, unknown>;
+      let restored: readonly string[] | undefined;
       try {
-        const restored = await restoreScopeAmendmentWork(scopeWork(paths, resumed.amendmentNumber));
-        if (scopeMergeStartSha !== undefined && mergeSha !== undefined) {
-          scopeMergeRecovery = { before: scopeMergeStartSha, after: mergeSha, restoredPaths: restored };
-        }
+        restored = await restoreScopeAmendmentWork(scopeWork(paths, resumed.amendmentNumber));
         recovery = { recovery_status: "restored", restored_paths: restored };
         scopeRecoveryEvidence = `Scope amendment #${resumed.amendmentNumber}: ${restored.join(", ")} restored from the round that asked for scope.`;
       } catch (error) {
-        const reason = String(error);
-        recovery = { recovery_status: "unavailable", recovery_reason: reason };
-        scopeRecoveryEvidence = `Scope amendment #${resumed.amendmentNumber} admitted ${paths.join(", ")}. Saved work unavailable: ${reason}. Repair these admitted paths against the red below.`;
+        if (error instanceof ScopeRecoveryConflictError) {
+          restored = error.replayedPaths;
+          recovery = { recovery_status: "partial", restored_paths: restored, conflicted_paths: error.conflictedPaths,
+            recovery_reason: error.message };
+          scopeRecoveryEvidence = `Scope amendment #${resumed.amendmentNumber}: ${error.message}`;
+        } else {
+          const reason = String(error);
+          recovery = { recovery_status: "unavailable", recovery_reason: reason };
+          scopeRecoveryEvidence = `Scope amendment #${resumed.amendmentNumber} admitted ${paths.join(", ")}. Saved work unavailable: ${reason}. Repair these admitted paths against the red below.`;
+        }
+      }
+      if (restored !== undefined && scopeMergeStartSha !== undefined && mergeSha !== undefined) {
+        scopeMergeRecovery = { before: scopeMergeStartSha, after: mergeSha, restoredPaths: restored };
       }
       deps.log("fix.scope_amendment", conflictRepairMainSha === undefined
         ? { outcome: "amendment_merged", merged_locally: true, merge_sha: mergeSha,
