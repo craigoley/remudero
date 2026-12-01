@@ -1,6 +1,6 @@
 import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementAction, type ImprovementPlanReceipt } from "./lib/improvement-thread.js";
 import { fileEligibleFollowups, followupFilingPresentation, type FollowupFinalizer } from "./lib/followup-filing.js";
-import { compositionHoldEdge, findTaskInCatalogs, catalogTaskContract, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
+import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
 import type { OpsCatalogApi } from "./lib/ops-catalog-source.js";
 import { operatorReleaseContractChanged, operatorReleasePin, qualifyReleaseEvidence, readReleaseLedgerLines, releaseContractPins, type ReleaseEvidence } from "./lib/operator-release.js";
 import {
@@ -3127,10 +3127,12 @@ export function retroErrorLedgerFields(error: unknown): Record<string, unknown> 
 // W1-T2627/W1-T2888: `readWorktreeBase`'s only reader (doctorCommand) moved to
 // src/lib/report-commands.ts, which imports it directly from lib/worker.js.
 import { LiveSpawnBlockedError } from "./lib/spawn-guard.js";
-import { memoryStoreReadFailure, readMemoryLedger } from "./lib/host-memory-ledger.js";
+import { defaultInstance, memoryStoreReadFailure, readMemoryLedger } from "./lib/host-memory-ledger.js";
+import { claimDrainAdvice } from "./lib/flow-allocation.js";
 import { createMemoryReadTracker, type DispatchGovernorDeps, type MemoryReadHold, type MemoryReadSource, type MemoryReadTracker } from "./lib/dispatch-governor.js";
 import { captureHeavyNewBuildStartupGate } from "./lib/heavy-ready-startup.js";
 import { daemonOwnedProcess, withSyncChildReservation } from "./lib/host-memory-learning.js";
+import { recordValidationShadow } from "./lib/validation-memory-shadow.js";
 import { installShadowMemorySink, ownContainerWorkLive, readContainerMemoryHeadroom, type ContainerMemoryHeadroom } from "./lib/host-memory-shadow.js";
 import { installStarvationAlertSink } from "./lib/host-memory-admission.js";
 import { buildYieldsToRepair } from "./lib/repair-memory-demand.js";
@@ -3208,7 +3210,7 @@ import { branchCitationPattern, branchNamesFingerprint, decideAutomaticBranchRea
 // (e.g. test/repo-root-identity.test.ts) keeps working unchanged; `repoRoot`/`resolveOwnerRepo`
 // were not exported before this move and stay that way, used here under their original names.
 import { repoRoot, resolveOwnerRepo, resolveRepoRoot } from "./lib/repo-location.js";
-import { resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
+import { daemonTargetRecordPath, readDaemonTargetRecord, resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
 import { resolveVerbTask } from "./lib/verb-task-lookup.js";
 import { planAmendmentReceipt, refusalExcerptFromFixReport, taskAwaitsAmendment } from "./lib/refusal-amendment.js";
 import { fetchPrDiff, ghPrDiffAsync, prDiffSourceAsync } from "./lib/pr-diff.js";
@@ -5752,7 +5754,9 @@ function ownerRepoFromPrUrl(prUrl: string): { owner: string; repo: string } | un
  * an honest reuse, not a bypass; a dedicated label is a one-line follow-up once that file is in
  * scope for some other task.
  */
-export async function updateBranchViaGh(pr: ArmedStalledPr, record?: BranchUpdateRecorder): Promise<UpdateBranchOutcome> {
+export async function updateBranchViaGh(
+  pr: ArmedStalledPr, record?: BranchUpdateRecorder, onFailure?: (error: string) => void,
+): Promise<UpdateBranchOutcome> {
   assertLiveWriteAllowed("gh-pr-merge", `requesting the update-branch REST endpoint on ${pr.prUrl}`);
   const ownerRepo = ownerRepoFromPrUrl(pr.prUrl);
   if (!ownerRepo) return "error";
@@ -5766,6 +5770,7 @@ export async function updateBranchViaGh(pr: ArmedStalledPr, record?: BranchUpdat
     const msg = String((e as { stderr?: unknown })?.stderr ?? (e as Error)?.message ?? e);
     const outcome = classifyUpdateBranchFailure(msg);
     recordBranchUpdate({ ...fields, outcome, error: msg }, record);
+    onFailure?.(msg);
     return outcome;
   }
 }
@@ -8072,8 +8077,8 @@ function ghLiveState(prUrl: string): LiveStateResult {
   return runStepsSync(liveStateSteps(prUrl, ghJson));
 }
 
-export function ghLiveStateAsync(prUrl: string): Promise<LiveStateResult> {
-  return runStepsAsync(liveStateSteps(prUrl, args => ghJsonAsync(args)));
+export function ghLiveStateAsync(prUrl: string, fresh?: true): Promise<LiveStateResult> {
+  return runStepsAsync(liveStateSteps(prUrl, args => ghJsonAsync(args, undefined, undefined, { fresh })));
 }
 
 function* liveStateSteps(prUrl: string, read: GhApiFetcher): Steps<LiveStateResult> {
@@ -30135,29 +30140,34 @@ export function tickReadReverificationDeps(tickRead: Pick<TickReadFacts, "merged
 
 export function buildDaemonReadRefresher(options: {
   read: (input: { plan: Plan; previousProjection?: Array<[string, StatusProjection]> }) => Promise<ReadGeneration<TickReadFacts>>;
+  readForCatalogReselection?: (input: { plan: Plan; previousProjection?: Array<[string, StatusProjection]> }) => Promise<ReadGeneration<TickReadFacts>>;
   plan: () => Plan;
   previous: () => Map<string, StatusProjection> | undefined;
   invalidate: () => void;
-  publish: (snapshot: ReadGeneration<TickReadFacts>) => void;
+  publish: (snapshot: ReadGeneration<TickReadFacts>, purpose?: "catalog-reselection") => void;
   ledgerPath: string;
   statusPath: string;
   log: (step: string, extra?: Record<string, unknown>) => void;
   /** W1-T14644: told where this read's projection spent its time; a read that measured nothing tells nothing. */
   observePhases?: (phases: ProjectPlanPhases) => void;
-}): (plan?: Plan) => Promise<MergedSet> {
-  return async (plan = options.plan()) => {
-    options.invalidate();
+}): (plan?: Plan, purpose?: "catalog-reselection") => Promise<MergedSet> {
+  return async (plan = options.plan(), purpose) => {
+    if (purpose !== "catalog-reselection") options.invalidate();
     const previous = options.previous();
-    const snapshot = await options.read({ plan, previousProjection: previous ? [...previous] : undefined });
+    const read = purpose === "catalog-reselection" ? options.readForCatalogReselection ?? options.read : options.read;
+    const snapshot = await read({ plan, previousProjection: previous ? [...previous] : undefined });
     if (snapshot.facts.projectionPhases) options.observePhases?.(snapshot.facts.projectionPhases);
-    applyTickCreditUpdates(snapshot.facts, options.ledgerPath, options.log);
-    const stage = `${options.statusPath}.${process.pid}.tmp`;
-    mkdirSync(dirname(options.statusPath), { recursive: true });
-    writeFileSync(stage, JSON.stringify({ generated_at: new Date().toISOString(),
-      note: "Machine-owned projection derived from GitHub. tasks.yaml is never rewritten.",
-      tasks: Object.fromEntries(snapshot.facts.projection) }) + "\n");
-    renameSync(stage, options.statusPath);
-    options.publish(snapshot);
+    // A speculative catalog read supplies eligibility for this selection, without publishing durable status or credit.
+    if (purpose !== "catalog-reselection") {
+      applyTickCreditUpdates(snapshot.facts, options.ledgerPath, options.log);
+      const stage = `${options.statusPath}.${process.pid}.tmp`;
+      mkdirSync(dirname(options.statusPath), { recursive: true });
+      writeFileSync(stage, JSON.stringify({ generated_at: new Date().toISOString(),
+        note: "Machine-owned projection derived from GitHub. tasks.yaml is never rewritten.",
+        tasks: Object.fromEntries(snapshot.facts.projection) }) + "\n");
+      renameSync(stage, options.statusPath);
+    }
+    options.publish(snapshot, purpose);
     const merged = new Set(snapshot.facts.projection.filter(([, projection]) => projection.merged).map(([id]) => id));
     return (id) => merged.has(id);
   };
@@ -44548,6 +44558,81 @@ export interface ClaimVerbOpts {
   stateDir?: string;
 }
 
+function claimArgumentError(rest: string[], hold = false): string | null {
+  const [taskId, ...flags] = rest;
+  if (taskId === undefined || taskId.startsWith("-")) return "rmd claim: a task id is required";
+  const badArg = unknownArgError("claim", flags, hold ? ["--interval-ms", "--operator-override"] : ["--operator-override"],
+    hold ? ["--hold"] : ["--drop", "--renew"]);
+  if (badArg !== null) return badArg;
+  const overrideAt = flags.indexOf("--operator-override");
+  if (overrideAt === -1) return null;
+  const reason = flags[overrideAt + 1]?.trim();
+  if (!reason || reason.startsWith("--") || flags.lastIndexOf("--operator-override") !== overrideAt) {
+    return "rmd claim: --operator-override requires one nonempty reason";
+  }
+  return null;
+}
+
+function readClaimFlow(planRoot: string, configuredStateDir: string | undefined) {
+  try {
+    const stateDir = configuredStateDir ?? instanceStateDirIfConfigured();
+    if (stateDir === undefined) return undefined;
+    const targetPath = daemonTargetRecordPath(stateDir);
+    const before = statSync(targetPath);
+    const target = readDaemonTargetRecord(stateDir);
+    if (target.kind !== "record") return undefined;
+    const origin = resolveOwnerRepoAt(planRoot);
+    const repo = `${origin.owner}/${origin.repo}`;
+    if (repo.toLowerCase() !== `${target.record.owner}/${target.record.repo}`.toLowerCase()) return undefined;
+
+    // The target record is rewritten at boot. An allocation from before that boot may name a different repository.
+    const notBefore = Math.floor(before.mtimeMs);
+    const ledger = readLedgerUnionRecordsSync(stateDir, { step: "flow.allocation", since: new Date(notBefore).toISOString(),
+      order: "newest-first", liveFirst: true, refuseIncomplete: true, satisfied: seen => seen.has("flow.allocation") });
+    const after = statSync(targetPath);
+    if (!ledger.ok || before.ino !== after.ino || before.dev !== after.dev || before.mtimeMs !== after.mtimeMs) return undefined;
+    const allocation = ledger.rows.at(-1);
+    if (!allocation) return undefined;
+    return { stateDir, repo, instance: defaultInstance(dirname(stateDir)).name, notBefore, allocation };
+  } catch (error) {
+    void error; // Without readable, repository-scoped allocation evidence the original claim path applies.
+    return undefined;
+  }
+}
+
+function claimAllowedByFlow(taskId: string, planRoot: string, rest: string[], opts: ClaimVerbOpts): boolean {
+  const flow = readClaimFlow(planRoot, opts.stateDir);
+  if (!flow) return true;
+  const advice = claimDrainAdvice({ ...flow, now: systemClock.now(), operatorOverrideReason: flagValue(rest, "--operator-override") });
+  if (advice.counts) {
+    const { open_pull_requests, in_flight_target, review_backlog } = advice.counts;
+    console.error(`rmd claim: ${flow.repo} has 0 build lanes (${open_pull_requests} open pull requests, ` +
+      `in-flight target ${in_flight_target}, review backlog ${review_backlog})`);
+  }
+  if (advice.action === "defer") {
+    console.error('rmd claim: deferred by flow allocation. To proceed, pass --operator-override "<reason>".');
+    return false;
+  }
+  if (advice.override) {
+    try {
+      const runId = `CLAIM-${randomUUID()}`;
+      const since = systemClock.iso();
+      const { reason } = advice.override;
+      appendLedger(join(flow.stateDir, LEDGER_FILENAME), { run_id: runId, task_id: taskId, repo: flow.repo, ...advice.override });
+      // A short append only warns. Confirm the reason survived the write, including a concurrent rotation.
+      const receipt = readLedgerUnionRecordsSync(flow.stateDir, { step: "claim.drain_override", since,
+        order: "newest-first", liveFirst: true, refuseIncomplete: true,
+        where: row => row.run_id === runId && row.reason === reason,
+        satisfied: seen => seen.has("claim.drain_override") });
+      if (receipt.rows.length === 0) throw new Error("the override receipt is missing from the ledger");
+    } catch (error) {
+      console.error(`rmd claim: could not record the flow allocation override (${String(error)})`);
+      return false;
+    }
+  }
+  return true;
+}
+
 /** W1-T10925: the checkout whose origin/main plans the id — cwd's, else the instance's target — so the
  *  claim ref is reserved on the repository whose daemon reads it. */
 function claimPlanRoot(taskId: string, opts: ClaimVerbOpts): string | undefined {
@@ -44603,18 +44688,16 @@ async function claimCatalogPlanRoot(taskId: string, opts: ClaimVerbOpts): Promis
 export async function claimCommandWithCatalogs(rest: string[], opts: ClaimVerbOpts = {}): Promise<number> {
   const taskId = rest[0];
   if (taskId === undefined || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(taskId) ||
-      unknownArgError("claim", rest.slice(1), [], ["--drop", "--renew"]) !== null) return claimCommand(rest, opts);
+      claimArgumentError(rest) !== null) return claimCommand(rest, opts);
   const root = await claimCatalogPlanRoot(taskId, opts);
   return root === undefined ? 1 : claimCommand(rest, opts, root);
 }
 
 export function claimCommand(rest: string[], opts: ClaimVerbOpts = {}, preparedRoot?: string): number {
   const taskId = rest[0];
-  const badArg = taskId === undefined || taskId.startsWith("-")
-    ? "rmd claim: a task id is required"
-    : unknownArgError("claim", rest.slice(1), [], ["--drop", "--renew"]);
-  if (badArg !== null) {
-    console.error(badArg + "\n" + USAGE);
+  const badArg = claimArgumentError(rest);
+  if (badArg !== null || taskId === undefined) {
+    console.error((badArg ?? "rmd claim: a task id is required") + "\n" + USAGE);
     return 2;
   }
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(taskId)) {
@@ -44656,6 +44739,7 @@ export function claimCommand(rest: string[], opts: ClaimVerbOpts = {}, preparedR
     }
     return reportClaimRenewal(ref, renewDispatchClaim(reserver, taskId, sha)) === undefined ? 1 : 0;
   }
+  if (!claimAllowedByFlow(taskId, planRoot, rest, opts)) return 1;
   const outcome = reserver.attempt(taskId, reserver.mintAnchor());
   const decision = decideDispatchClaim(outcome, {
     taskId,
@@ -44692,11 +44776,9 @@ export interface ClaimHoldOpts extends ClaimVerbOpts {
 
 export async function claimHoldCommand(rest: string[], opts: ClaimHoldOpts = {}): Promise<number> {
   const taskId = rest[0];
-  const badArg = taskId === undefined || taskId.startsWith("-")
-    ? "rmd claim: a task id is required"
-    : unknownArgError("claim", rest.slice(1), ["--interval-ms"], ["--hold"]);
-  if (badArg !== null) {
-    console.error(badArg + "\n" + USAGE);
+  const badArg = claimArgumentError(rest, true);
+  if (badArg !== null || taskId === undefined) {
+    console.error((badArg ?? "rmd claim: a task id is required") + "\n" + USAGE);
     return 2;
   }
   const intervalMs = Number(flagValue(rest, "--interval-ms") ?? DISPATCH_CLAIM_RENEW_INTERVAL_MS);
@@ -44706,6 +44788,7 @@ export async function claimHoldCommand(rest: string[], opts: ClaimHoldOpts = {})
   }
   const planRoot = await claimCatalogPlanRoot(taskId, opts);
   if (planRoot === undefined) return 1;
+  if (!claimAllowedByFlow(taskId, planRoot, rest, opts)) return 1;
   const reserver = opts.reserver ?? (opts.reserverFor ?? dispatchClaimReserverFor)(planRoot);
   const held = takeOrAdoptClaim(taskId, reserver, opts.localHost ?? hostname());
   if (held === undefined) return 1;
@@ -46309,7 +46392,9 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["preflight", async (rest) => await preflightCommand(rest)],
   ["emissions", (rest) => emissionsCommand(rest)],
   // A daemon-owned check-proof reserves host memory for itself while it runs (250-290 MB measured 2026-10-10).
-  ["check-proof", (rest) => withSyncChildReservation("check-proof", () => checkProofCommand(rest, {}, USAGE), { bindSelf: true })],
+  ["check-proof", (rest) => withSyncChildReservation("check-proof", () => checkProofCommand(rest, {}, USAGE), {
+    bindSelf: true, onOpened: reservation => recordValidationShadow("check-proof", reservation),
+  })],
   ["reap-branches", (rest) => reapBranchesCommand(rest)],
   ["ledger-grep", (rest) => ledgerGrepCommand(rest, { usage: USAGE, commandSyntax: commandSyntax("ledger-grep") })],
   ["inspect", (rest) => rest[0] === "selected-registry-shadow"
@@ -46827,6 +46912,7 @@ type DetachedFixRuntimePorts = Partial<Pick<FixDispatchChildPorts, "hold" | "log
   readFixPressure?: SweepDeps["readFixPressure"];
   planPath?: string;
   planSnapshot?: (options: { allowStale?: boolean }) => SyncedPlan;
+  taskLookup?: TaskLookupOptions;
   config?: Config;
   github?: GitHub;
   readPr?: (args: string[]) => Promise<unknown>;
@@ -46939,17 +47025,25 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
       return { state: live.state, merged: typeof live.mergedAt === "string" && live.mergedAt !== "",
         ...(typeof live.headRefOid === "string" ? { headSha: live.headRefOid } : {}) };
     },
-    readTask: (taskId) => {
-      const plan = planNow();
-      const task = plan.byId.get(taskId);
-      if (task === undefined) return { found: false };
+    readTask: async (taskId) => {
+      const catalog = await timed("child-task-catalog", () => findReleasePlanInCatalogs(taskId, planNow(), {
+        stateDir: dirname(ledgerPath()), ...ports.taskLookup,
+      }, "fix-dispatch"));
+      if (catalog.outcome === "absent") return { found: false };
+      if (catalog.outcome === "unreadable") throw new Error("task catalog is unreadable (" + catalog.reason + ")");
+      if (catalog.outcome === "held") throw new Error("task catalog holds this task");
+      const plan = planMemo = catalog.plan;
+      const task = plan.byId.get(taskId)!;
       const projection = projections.get(taskId) ?? timed("child-plan-projection", () => projectTask(plan, taskId, { ledgerPath: ledgerPath(), github: ports.github ?? buildBatchedGithub(ownerName(), repoName()) }));
       projections.set(taskId, projection);
       const status = projection.get(taskId);
       if (!status || status.indeterminate) throw new Error(`task ${taskId}'s merge projection is unreadable`);
-      const digest = timed("child-context-digest", () => riskJudgePlanContextDigestFor(plan)({ taskId }));
+      const digest = timed("child-context-digest", () => catalog.catalog === "ops"
+        ? opsFixTaskContextDigest(task) : riskJudgePlanContextDigestFor(plan)({ taskId }));
       return { found: true, merged: status.merged,
-        retired: task.status === "blocked" && task.retirement !== undefined, ...(digest === undefined ? {} : { contextDigest: digest }) };
+        retired: task.status === "blocked" && task.retirement !== undefined,
+        ...(catalog.catalog === "ops" ? { requiresContextDigest: true as const } : {}),
+        ...(digest === undefined ? {} : { contextDigest: digest }) };
     },
     dispatcher: () => ports.dispatcher ? ports.dispatcher(planNow()) : (ports.buildEffects ?? buildSweepEffects)({ productionProgressJudge: true,
         owner: ownerName(), repo: repoName(), config: cfg(), ledgerPath: ledgerPath(), runId: ctx.runId,

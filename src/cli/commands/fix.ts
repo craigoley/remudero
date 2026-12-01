@@ -4,7 +4,7 @@ import { planDestinationRepository } from "../../lib/plan-destination.js";
 import type { RunTaskCommandHost, GitRunner, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, CensusPushRefusal, FixRoundPushReceipt } from "./run-task-verb.js";
 import { buildBaseProofDir, buildBaseProofDirAsync, releaseBaseProofDir, resolveProofPathsAtTree, type BaseProofDir } from "../../lib/check-proof.js";
 import { decideFixReproduction, measureFixReproduction, reproductionCriteria, type FixReproductionDecision } from "../../lib/fix-reproduction-check.js";
-import { conflictRoundProgressVerdict, fixRoundCapabilityFor, judgeFixProgress, resolveFixProgress, rowPrNumber, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict, type FixProgressWorkerProofResult, reviewerProofFailures, unfiledScopeGrant, UNFILED_SCOPE_GRANT_ANSWER } from "../../lib/fix-progress-judge.js";
+import { buildFixProgressInput as buildShadowFixProgressInput, conflictRoundProgressVerdict, fixRoundCapabilityFor, judgeFixProgress, resolveFixProgress, rowPrNumber, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict, type FixProgressWorkerProofResult, reviewerProofFailures, unfiledScopeGrant, UNFILED_SCOPE_GRANT_ANSWER } from "../../lib/fix-progress-judge.js";
 import { openEscalationRelease, PARKED_PR_REMEDY_STEP } from "../../lib/parked-pr-remedy.js";
 import { buildFixProgressInputWithHostedProofs, conflictRoundHeldHead, fixRoundArchiveRows, readHostedFixProofResults, readSweepRepairHistory, reservePlanRepairTaskId, type HostedFixProofReader } from "../../lib/sweep.js";
 import { parseWhitelistedProof, execWhitelistedProofAsync, proofChildCommand, buildProofEnv, resolveNameFilteredCandidatesAsync, type AsyncProofSpawner } from "../../lib/review.js";
@@ -54,6 +54,7 @@ import { loadPlan, loadPlanAtRefAsync, visibleCriteria, type AcceptanceCriterion
 import { loadMounts, mountsPath, type Mount } from "../../lib/mounts.js";
 import { codexCapabilityBelow, codexCapabilityForRequestedModel } from "../../lib/worker-provider.js";
 import { fixArmEvidence, fixRoutingWeights, readFixRoutingRows, type FixLearnedArms } from "../../lib/fix-routing-learner.js";
+import { currentStallDepth, economicsRedSet, fixRoundEconomics, roundEconomicsFields, shadowRowsOfPr } from "../../lib/fix-round-economics.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FIX_TASK_TYPE, SKILL_WITHHOLDING_SHARE, skillWithheldUnderRetirement, stagedSkillRetirements } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
@@ -2581,6 +2582,15 @@ export function fixPromptTemplate(evidence: FixEvidence, harnessCommits: boolean
     task: { id: "${TASK_ID}", title: "${TASK_TITLE}", files: ["${TASK_FILE}"] }, evidence: placeholder });
 }
 
+/**
+ * W1-T15388: the field a `fix.retrigger` row names its PR by, for the shadow economics only; a number alone is ambiguous
+ * across repositories. Never `repair_pr_url` or `pr_url`, which the live progress judge reads (rowPrNumber): a shadow
+ * field there would change which retriggers the judge counts, and the shadow acts on nothing.
+ */
+export function retriggerShadowPrFields(prUrl: string): Record<string, string> {
+  return { round_pr_url: prUrl };
+}
+
 interface ScopeMergeRecovery {
   before: string;
   after: string;
@@ -2791,6 +2801,14 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     });
   let review = opts.initialReview;
   let handedReview: LiveRoundHandoff | undefined;
+  const criteriaForDispatch = () => {
+    const indices = handedReview?.review === review ? handedReview.criterionIndices
+      : review === opts.initialReview ? opts.initialCriterionIndices : undefined;
+    return review.criteria.map((criterion, index) => {
+      const criterionIndex = indices?.[index] ?? index + 1;
+      return { ...criterion, criterionIndex, holdout: opts.task.acceptance?.[criterionIndex - 1]?.holdout ?? criterion.holdout };
+    });
+  };
   let reconstructedReviewChecked = false;
   let bodyCoverageSelfHealAttempted = false;
   const proofDiscriminationStillNeedsRepair = () =>
@@ -3714,21 +3732,25 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
 
     if (!consultedThisRound && (roundRows.some(row => row.step === "fix.dispatch" || row.step === "fix.retrigger") || !opts.progressDecision)) {
       const persisted = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
+      const ledger = [...persisted.filter(row => !roundRows.some(local => row.step === local.step &&
+        row.round_id === local.round_id && row.head_sha === local.head_sha && row.strike === local.strike)), ...roundRows];
+      const site = retriggers >= retriggerCap ? "fix-retrigger" : "fix-strike";
+      const conflictConsultation = currentMergeConflict !== undefined && !judgeIsStandIn;
+      const headSha = conflictConsultation ? currentPinnedSha ?? review.headSha : review.headSha;
+      const currentRed = currentMergeConflict !== undefined
+        ? (conflictedFilePaths(currentMergeConflict) ?? []).map(path => `conflict:${path}`)
+        : noReviewYet ? (currentCiFailures ?? []).map(f => f.name)
+        : review.criteria.filter(c => !c.met).map(c => `review:${c.claim}`);
       let decision: FixProgressResult;
-      if (currentMergeConflict !== undefined && !judgeIsStandIn) {
-        decision = conflictRoundDecision(persisted, retriggers >= retriggerCap ? "fix-retrigger" : "fix-strike");
+      let judgmentLink: { input_key?: string; judged_at?: string } = {};
+      if (conflictConsultation) {
+        decision = conflictRoundDecision(persisted, site);
       } else {
         const input = await buildFixProgressInputWithHostedProofs({ taskId: opts.taskId, prNumber,
-        ciFailures: currentCiFailures, reviewFailures: currentMergeConflict === undefined && !noReviewYet ? review.criteria : undefined,
-          headSha: review.headSha,
+          ciFailures: currentCiFailures, reviewFailures: currentMergeConflict === undefined && !noReviewYet ? review.criteria : undefined,
+          headSha, currentRed, ledger,
           strikesSpent: Math.max(strikes, priorStrikesFor([...persisted, ...roundRows], opts.taskId,
             strikeRegimeForDispatch(review.criteria), review.headSha)),
-          currentRed: currentMergeConflict !== undefined
-            ? (conflictedFilePaths(currentMergeConflict) ?? []).map(path => `conflict:${path}`)
-            : noReviewYet ? (currentCiFailures ?? []).map(f => f.name)
-            : review.criteria.filter(c => !c.met).map(c => `review:${c.claim}`),
-          ledger: [...persisted.filter(row => !roundRows.some(local => row.step === local.step &&
-            row.round_id === local.round_id && row.head_sha === local.head_sha && row.strike === local.strike)), ...roundRows],
           operatorAnswer: opts.constraint, formerCeiling: retriggers >= retriggerCap ? retriggerCap : opts.strikeCap,
           parkedReason: consecutiveMergeRefusalReasons.length > 0
             ? `Consecutive merge refusals:\n${consecutiveMergeRefusalReasons.join("\n")}` : progressRoundReason }, readHostedProofs);
@@ -3737,10 +3759,27 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           { judge: progressJudge, firstRound: true, reviewInputDigest: progressReviewInputDigest,
             contractRevision: currentContractRevision, reaskThenHold: true });
         decision = judged.decision;
-        deps.log(judged.receipt.step, { pr_number: prNumber, head_sha: review.headSha,
-          site: retriggers >= retriggerCap ? "fix-retrigger" : "fix-strike",
+        const { input_key, judged_at } = judged.receipt;
+        judgmentLink = { input_key, ...(judged_at === undefined ? {} : { judged_at }) };
+        deps.log(judged.receipt.step, { pr_number: prNumber, head_sha: headSha, site,
           parked_reason: input.parkedReason, former_ceiling: input.formerCeiling, red_class: input.redClass,
           round_count: input.rounds.length, signals: input.signals, ...decision, ...judged.receipt });
+      }
+      try {
+        const dispatchRed = currentMergeConflict !== undefined ? currentRed : noReviewYet
+          ? dropDerivativeAggregateCiFailure(currentCiFailures ?? []).map(f => f.name)
+          : visibleCriteria(criteriaForDispatch()).filter(c => !c.met).map(c => `review:${c.claim}`);
+        const { rounds } = buildShadowFixProgressInput({ taskId: opts.taskId, prNumber, headSha, currentRed: dispatchRed, ledger: shadowRowsOfPr(ledger, opts.prUrl, opts.taskId) }, economicsRedSet);
+        const economics = fixRoundEconomics(persisted, { completedRounds: rounds.filter(r => r.completed).length,
+          stallDepth: currentStallDepth(rounds, dispatchRed) });
+        if (economics) deps.log("fix.round_economics", { pr_number: prNumber, head_sha: headSha, site,
+          ...judgmentLink, ...roundEconomicsFields(economics, decision.verdict) });
+      } catch (error) {
+        try {
+          deps.say(`fix rung: could not record shadow economics for ${opts.prUrl}: ${String(error)}`);
+        } catch {
+          // Output and ledger may share the same failing filesystem. The original judgment still applies.
+        }
       }
       if (decision.verdict === "unavailable") return { outcome: "handed_off", review, strikes, retriggers, reason: decision.reason };
       if (decision.verdict === "escalate") {
@@ -4542,12 +4581,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // only) so the empty-review-evidence guard below can tell "genuinely nothing unmet" apart
     // from "unmet, but only on a WORKER-hidden holdout criterion" (W1-T2236 design note i) —
     // the latter must keep dispatching off the review's own redacted summary, never stand down.
-    const criterionIndices = handedReview?.review === review ? handedReview.criterionIndices
-      : review === opts.initialReview ? opts.initialCriterionIndices : undefined;
-    const judgedCriteria = review.criteria.map((c, index) => {
-      const criterionIndex = criterionIndices?.[index] ?? index + 1;
-      return { ...c, criterionIndex, holdout: opts.task.acceptance?.[criterionIndex - 1]?.holdout ?? c.holdout };
-    });
+    const judgedCriteria = criteriaForDispatch();
     const rawUnmet = judgedCriteria.filter((c) => !c.met);
     const unmet = visibleCriteria(rawUnmet);
     const proofDiscriminationFromReview =
@@ -5732,12 +5766,16 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ...roundDiffEvidence,
         ...startFields(),
         round_id: roundId,
+        ...retriggerShadowPrFields(opts.prUrl),
         head_sha: priorHeadSha,
         retrigger: retriggers,
         former_retrigger_cap: opts.retriggerCap ?? DEFAULT_FIX_RETRIGGER_CAP,
         strike: strikes,
         round,
         mode: fixMode,
+        dispatch_red: economicsRedSet({ mode: fixMode,
+          ci_failures: dropDerivativeAggregateCiFailure(priorCiFailures ?? []).map(f => f.name),
+          unmet_claims: [...priorUnmetClaims], conflicted_files: conflictedFilePaths(evidence.mergeConflict) }),
         commits: roundCommits.map((c) => ({ subject: c.subject, changed_files: c.changedFiles })),
         // W1-T1219: mirrors `fix.dispatch`'s own elapsed-ms field — see its doc, above.
         elapsed_ms: spawnElapsedMs,
