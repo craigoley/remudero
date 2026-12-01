@@ -1567,6 +1567,8 @@ export async function daemonCommand(
     // `DaemonOpts.laneCount`'s own doc for the proof.
     laneCount: DEFAULT_SWEEP_POLICY.dispatchLanes,
     wipLimit: DEFAULT_SWEEP_POLICY.wipLimit,
+    // W1-T15547: this checkout's `sweep.buildBackoff*` rows, read at start like pollIntervalMs above.
+    buildBackoff: policy.values.sweep.buildBackoff,
     // W1-T1044: the wall-clock bound on `await deps.sweep()`. W1-T1219: this row no longer also
     // feeds `buildSweepEffects`'s fix-rung worker-spawn bound — a sweep tick and that spawn are
     // different populations, so each now reads its OWN `plan/policy.yaml` row (see
@@ -1971,6 +1973,10 @@ export async function daemonCommand(
     return { ...own, owned, foreign };
   };
   const openPrCount = () => openPrOwnership().owned;
+  const openBoardCount = () => {
+    const board = openPrOwnership();
+    return board.owned + board.foreign;
+  };
   // W1-T11026: the focus gardener judges every new-task consultation and holds it while the stuck stack is deep.
   // W1-T13990: the fix-round reader joins the ledger union with the gate's own live read; a hold with no round run lifts.
   const governorGate = queueGovernorGateFor(openPrOwnership, ledgerPath, runId, undefined, deps.now, deps.readQueuePressure);
@@ -2951,6 +2957,8 @@ export async function daemonCommand(
         // Separate from tick/retro/triage/SRE governors; consulted only at NEW implement start.
         checkHeavyNewBuild: deps.checkHeavyNewBuild ?? captureHeavyNewBuildStartupGate(log, config),
         openPrCount, // W1-T343: laneDispatchBudget's other input on the multi-lane path, mirroring drainCommand.
+        // W1-T15547: the whole board, owned plus foreign, from the same reading, for the open-PR build backoff.
+        boardOpenPrCount: openBoardCount,
         // Open PR heads' changed files as observed scope: this pass's rows, and the file lists the
         // projection gateway's head-keyed cache already holds for `openSiblingBuild`. No new read.
         observedOpenPrScope: () => observedScopeFromOpenPrs(lastOpenRows, (url, pr) => projectionGithub.changedFiles?.(url, pr)),

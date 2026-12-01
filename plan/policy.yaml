@@ -932,6 +932,28 @@ sweep:
     origin: "net-new"
     min: 0
     max: 8192
+  # Open-PR build backoff (src/lib/open-pr-build-backoff.ts), operator ruling 2026-12-01: "Full send
+  # up to 10 then start a backoff up to 50", and at 50 open PRs no new builders, so the host's lanes
+  # go to review and fix. The count is every open PR on the boards this daemon builds for (foreign
+  # and drafts included). Between start and stop the admitted share of build lanes is
+  # ((stop - open) / (stop - start)) ^ curveExponent, rounded UP to whole lanes, so 1 is linear.
+  # It only lowers the build-lane ceiling; reviews and fixes are never held by it. This is the
+  # operator's own ceiling for new builds only; it is not a precedent for caps on other lanes.
+  buildBackoffStartOpenPrs:
+    value: 10
+    origin: "net-new"
+    min: 0
+    max: 1000
+  buildBackoffStopOpenPrs:
+    value: 50
+    origin: "net-new"
+    min: 1
+    max: 1000
+  buildBackoffCurveExponent:
+    value: 1
+    origin: "net-new"
+    min: 0.1
+    max: 10
   # W1-T7094 — the host-wide memory budget (src/lib/host-memory-shadow.ts). Every row is a PROPOSAL
   # to calibrate from `memory_budget.shadow` rows, not a ruling. mode accepts off, shadow or enforce.
   # "shadow" (shipped) records a verdict per start and delays nothing. "enforce"
