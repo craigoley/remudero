@@ -35,12 +35,16 @@ const HEALTHY = fake("healthy");
 const REGRESSED = fake("regressed");
 const MAIN = fake("main-after");
 const HEALED = fake("healed-tree");
+const CLASSIFIER = "src/lib/review-outcome-class.ts";
 
-/** git over a two-commit history: HEALTHY..REGRESSED is one review-material merge, which is blamed. */
+/** The merge adds the outcome recorded by the refusing reviews. */
 const git: health.GitText = async (args) => {
   if (args[0] === "merge-base") return "";
   if (args[0] === "rev-list") return `${REGRESSED}\n`;
-  if (args[0] === "diff") return "src/lib/review.ts\n";
+  if (args[0] === "diff") return args[1] === "-U0" ? "@@ -0,0 +1 @@\n" : `${CLASSIFIER}\n`;
+  if (args[0] === "show" && args[1] === `${REGRESSED}:${CLASSIFIER}`) {
+    return 'export const classifyReviewOutcome = () => ({ reason: "head-task-metadata-unavailable" });\n';
+  }
   if (args[0] === "log") return "fix(review): the blamed merge (#500)\n";
   throw new Error(`git ${args.join(" ")} is not in this fixture`);
 };

@@ -17,7 +17,7 @@ Every `rmd <command>` this binary dispatches, rendered from the same `COMMANDS` 
 usage:
   rmd run-task <task-id> [--allow-stale] [--rerun]   # Dispatch one task from the origin/main plan blob, fetching first.
   rmd review <pr-number> [--repo <name>] [--override-capped-by <name> --override-capped-reason <text>]   # Post remudero-review on a hand-opened PR, materializing a worktree at its head.
-  rmd merge-hold <engage|release> [--pr <n> [--task <id>]] --by <name> --reason <text> --confirm   # Engage or release an attributable, durable PR or fleet auto-merge hold.
+  rmd merge-hold [--fix] <engage|release> [--pr <n> [--task <id>]] --by <name> --reason <text> --confirm   # Engage or release an attributable, durable PR or fleet auto-merge hold, or a per-PR fix hold.
   rmd feedback-reconcile --root <name>=<path> [--root <name>=<path> ...] [--checkout <path>] [--apply]   # Report (or repair) feedback records an enrolled root holds that origin/main lacks.
   rmd dep-review <pr-number> [--repo <name>]   # Deterministic Dependabot-PR review lane: auto-arm minor/patch or verified action SHA pin refresh.
   rmd lint-plan [--plan <path>] [--base <git-ref>] [--merge-base]   # Deterministic task linter: sizing, headless-fitness, proof-shape, provenance.
@@ -175,13 +175,13 @@ post remudero-review on a hand-opened PR; materializes a worktree at the PR head
 
 ### `rmd merge-hold`
 
-Engage or release an attributable, durable PR or fleet auto-merge hold.
+Engage or release an attributable, durable PR or fleet auto-merge hold, or a per-PR fix hold.
 
 ```
-rmd merge-hold <engage|release> [--pr <n> [--task <id>]] --by <name> --reason <text> --confirm
+rmd merge-hold [--fix] <engage|release> [--pr <n> [--task <id>]] --by <name> --reason <text> --confirm
 ```
 
-confirmed human writer for the durable auto-merge refusal: engage/release requires --by, --reason and --confirm from an interactive terminal; a non-interactive process cannot impersonate an operator by supplying --by. --pr scopes the decision to one pull request, while omitting it scopes the decision to the whole fleet; --task is optional PR-only board enrichment and must be a W1-T<n> id; while held, the daemon withdraws existing auto-merge and refuses new arms.
+confirmed human writer for the durable auto-merge refusal: engage/release requires --by, --reason and --confirm from an interactive terminal; a non-interactive process cannot impersonate an operator by supplying --by. --pr scopes the decision to one pull request, while omitting it scopes the decision to the whole fleet; --task is optional PR-only board enrichment and must be a W1-T<n> id; while held, the daemon withdraws existing auto-merge and refuses new arms. --fix (W1-T15461) scopes the decision to the fix lane of the one PR --pr names: while it stands the sweep starts no fix round on that PR (a hand push lands undisturbed); it never blocks review, arm or merge.
 
 ### `rmd feedback-reconcile`
 

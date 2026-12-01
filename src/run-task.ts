@@ -28444,6 +28444,7 @@ export function buildCiLearningCadenceRunner(deps: {
       stateDir,
       (step, extra) => appendLedger(join(stateDir, LEDGER_FILENAME), { run_id: `GATE-FIRE-RATES-${at.getTime()}`, task_id: "DAEMON", step, ...extra }),
       at.toISOString(),
+      window,
     );
     const completed: CiLearningCadenceRunnerResult = {
       gateFireRates: { status: gateFireRates.status, gates: gateFireRates.gates.length, neverFired: gateFireRates.neverFired, alwaysFired: gateFireRates.alwaysFired },
@@ -36083,7 +36084,7 @@ export function mergeHoldCommand(
   if (authorized.input.authority === "agent-cli") {
     console.log(
       `### rmd merge-hold — AGENT NOTE recorded for ${result.scope}; by ${parsed.input.by}: ${parsed.input.reason}. ` +
-        `An agent hold is audit-only (authority agent-cli): it does NOT block auto-merge.`,
+        `An agent hold is audit-only (authority agent-cli): it does NOT ${authorized.input.scope === "fix" ? "hold the fix lane" : "block auto-merge"}.`,
     );
     return 0;
   }
@@ -37059,6 +37060,8 @@ async function triageCommandLocked(
           // minus WebSearch, the one entry `cashCanServeToolSurface` refuses. See TRIAGE_CASH_TOOLS.
           cashTools: TRIAGE_CASH_TOOLS,
         });
+        // W1-T15068: a worker that never started gave no verdict; it is not an unparseable one.
+        if (worker.notStarted !== undefined) throw new WorkerNotStartedError(worker.notStarted);
         log("triage.synthesized", {
           attempt,
           session_id: worker.sessionId,
@@ -37094,7 +37097,16 @@ async function triageCommandLocked(
         }),
         ...(changedTaskLint ? planLintRelintViolations(changedTaskLint, reservedIds) : []),
       ],
-    });
+    }).catch((error: unknown) => { if (error instanceof WorkerNotStartedError) return error; throw error; });
+    // W1-T15068: nothing ran, so nothing is filed. The entry stays `new`, and the finally releases the
+    // claim and the ids, so the next pass triages it again.
+    if (loop instanceof WorkerNotStartedError) {
+      triageEnding = `not started: ${loop.notStarted}`;
+      log("triage.not_run", { feedback_id: feedbackId, not_started: loop.notStarted, reason: "the triage worker never started" });
+      say(`triage not run — the worker never started (${loop.notStarted}); feedback#${feedbackId} stays new for the next pass`);
+      removeLane();
+      return 1;
+    }
     const { decision, changedFiles } = loop.decision;
     triageEnding = `verdict ${decision.action}`;
     if (view !== undefined) {
@@ -37856,6 +37868,8 @@ export async function planCommand(
           prompt,
           tools: PLAN_WORKER_TOOLS,
         });
+        // W1-T15068: a worker that never started gave no verdict; it is not an empty one.
+        if (worker.notStarted !== undefined) throw new WorkerNotStartedError(worker.notStarted);
         log("plan.synthesized", {
           attempt,
           session_id: worker.sessionId,
@@ -37879,7 +37893,15 @@ export async function planCommand(
         ...lintFiledTasks(worktreePath, reservedIds, { newMonolithIds: newMonolithIdsAgainstBase(worktreePath), ...(view === undefined ? {} : { localRepoName: repo }) }),
         ...(changedTaskLint ? planLintRelintViolations(changedTaskLint, reservedIds) : []),
       ],
-    });
+    }).catch((error: unknown) => { if (error instanceof WorkerNotStartedError) return error; throw error; });
+    // W1-T15068: nothing ran, so nothing is filed; the finally releases every reserved id for the next run.
+    if (loop instanceof WorkerNotStartedError) {
+      planEnding = `not started: ${loop.notStarted}`;
+      log("plan.not_run", { not_started: loop.notStarted, reason: "the plan worker never started" });
+      say(`plan not run — the worker never started (${loop.notStarted}); nothing filed`);
+      removePlanWorktree();
+      return 1;
+    }
 
     // Ground truth: what did the worker ACTUALLY touch, INCLUDING files it CREATED (impl-ER).
     // This lane carried the tracked-only `git diff` that PR #1100 replaced in the triage lane, and it
@@ -39960,6 +39982,8 @@ export function productionMachineFilingJudgePorts(opts: {
                 args.onModelFallbackAttempt?.(attempt);
               },
             }, identity));
+            // W1-T15068: a judge that never started gave no verdict; the catch records the attempt as not run.
+            if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
             recordAttempt(result, result.selectionAssignmentId ?? assignmentId);
             return result;
           } catch (error) {
@@ -43596,6 +43620,8 @@ export function defaultReconRunLens(
         mount: RECON_LENS_MOUNT,
         settingsFile: preparedSettingsFile,
       });
+      // W1-T15068: a lens whose worker never started read nothing; it is unavailable, never an empty finding set.
+      if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
       return result.text;
     } catch (e) {
       console.error(`rmd onboard recon: ${specialist} lens unavailable (advisory only, continuing): ${String((e as Error)?.message ?? e)}`);
@@ -44975,9 +45001,9 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "merge-hold",
-    syntax: "rmd merge-hold <engage|release> [--pr <n> [--task <id>]] --by <name> --reason <text> --confirm",
-    summary: "Engage or release an attributable, durable PR or fleet auto-merge hold.",
-    detail: "confirmed human writer for the durable auto-merge refusal: engage/release requires --by, --reason and --confirm from an interactive terminal; a non-interactive process cannot impersonate an operator by supplying --by. --pr scopes the decision to one pull request, while omitting it scopes the decision to the whole fleet; --task is optional PR-only board enrichment and must be a W1-T<n> id; while held, the daemon withdraws existing auto-merge and refuses new arms.",
+    syntax: "rmd merge-hold [--fix] <engage|release> [--pr <n> [--task <id>]] --by <name> --reason <text> --confirm",
+    summary: "Engage or release an attributable, durable PR or fleet auto-merge hold, or a per-PR fix hold.",
+    detail: "confirmed human writer for the durable auto-merge refusal: engage/release requires --by, --reason and --confirm from an interactive terminal; a non-interactive process cannot impersonate an operator by supplying --by. --pr scopes the decision to one pull request, while omitting it scopes the decision to the whole fleet; --task is optional PR-only board enrichment and must be a W1-T<n> id; while held, the daemon withdraws existing auto-merge and refuses new arms. --fix (W1-T15461) scopes the decision to the fix lane of the one PR --pr names: while it stands the sweep starts no fix round on that PR (a hand push lands undisturbed); it never blocks review, arm or merge.",
   },
   {
     name: "feedback-reconcile",
@@ -45787,7 +45813,7 @@ export { buildEngineAfterStore };
 import { RUN_CHILD_FALLBACK_STEP, chainAbortSignal, createDetachedWorkHost, decideReviewPath, reviewerCodeStartGate, runChildModeIsOn, runDetachedReview, spawnRunChild, type DetachedReviewCommand, type DetachedWorkSpec,
   type FreshTreeEntry, type FreshTreeExit, type FreshTreeReview, type ReviewerCodeStartGate, type RunChildHandle, type RunChildPending, type SpawnRunChildPorts } from "./lib/run-child.js";
 export type { FreshTreeEntry, FreshTreeExit } from "./lib/run-child.js";
-import { createSweepFixAdmissionController, productionFixAdmissionResidents, installDetachedWorkHost, readFixDispatchEnvelope, runFixDispatchChild, timedFixStage, type FixDispatchChildPorts } from "./lib/sweep.js";
+import { createSweepFixAdmissionController, productionFixAdmissionResidents, installDetachedWorkHost, liveReviewOfHead, readFixDispatchEnvelope, runFixDispatchChild, timedFixStage, type FixDispatchChildPorts } from "./lib/sweep.js";
 import { classEstimate, classTypical } from "./lib/host-memory-learning.js";
 import { type RunChildMode } from "./lib/policy.js";
 import {
@@ -46446,7 +46472,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["ledger-compact", (rest) => ledgerCompactCommand(rest)],
   ["read-model", (rest) => readModelCommand(rest)],
   ["hand-runs", (rest) => handRunsCommand(rest)],
-  ["field-trials", async (rest) => await fieldTrialsCommand(rest, (input) => buildFieldTrialsFlowSnapshot(input))],
+  ["field-trials", async (rest) => await fieldTrialsCommand(rest, (input) => buildFieldTrialsFlowSnapshot(input), { repoRoot })],
   ["ci-failures", (rest) => ciFailuresCommand(rest)],
   ["board", (rest) => boardCommand(rest)],
   ["census-membership", (rest) => censusMembershipCommand(rest)],
@@ -47018,6 +47044,7 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
   await runFixDispatchChild(inputs, {
     log: ports.log ?? log,
     stageClock,
+    reviewInFlight: (pr) => liveReviewOfHead(pr, ledgerPath()),
     claimFixAdmission: ports.claimFixAdmission ?? ((pr) => createSweepFixAdmissionController({
       surface: "full", controllerId: randomUUID(), queueDepth: 1, hostWorkerBudget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget,
       activeWorkers: activeWorkerCount(), readActiveWorkers: activeWorkerCount, reviewReservations: 0,

@@ -255,7 +255,7 @@ import {
   type IdleLaneCause,
   type IdleLaneHold,
 } from "./idle-lane-accounting.js";
-import { recordBuildDemandSince, reviewPrecedenceHold } from "./review-precedence.js";
+import { recordBuildDemandSince, recordDaemonPrecedenceCadence, reviewPrecedenceHold } from "./review-precedence.js";
 import { OPS_CATALOG_HELD_STEP, OPS_CATALOG_HOLD_CLEARED_STEP, opsPendingHoldSpans, opsPendingWaitDecision } from "./ops-pending-wait.js";
 
 export { OPS_CATALOG_HOLD_CLEARED_STEP } from "./ops-pending-wait.js";
@@ -5138,6 +5138,8 @@ export async function runDaemon(
     },
   });
   const pollIntervalMs = opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  // W1-T15455: the work host's fix-child precedence check decides on this cadence from the first sweep on.
+  recordDaemonPrecedenceCadence(pollIntervalMs);
   // W1-T1044: see DaemonOpts.sweepWallClockBoundMs's own doc — POLICY DATA (rule 2), threaded
   // by the real `rmd daemon` entry, defaulted here for a direct/test caller that omits it.
   const sweepWallClockBoundMs = opts.sweepWallClockBoundMs ?? DEFAULT_SWEEP_WALL_CLOCK_BOUND_MS;
