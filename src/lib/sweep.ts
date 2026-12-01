@@ -8005,7 +8005,7 @@ export function restorableDeliveredVerdict(
   // W1-T11847: a requeue after the verdict (its reviewer code advanced) admitted a fresh review that owns this pending status, so
   // the stale verdict is never restored over it. A plain pending row is otherwise a claim, not an outcome (W1-T11929).
   const at = lines.indexOf(row);
-  if (lines.slice(at + 1).some(r => reviewerCodeAdvanceNames(r, pr.prUrl, pr.headSha))) {
+  if (lines.slice(at + 1).some(r => reviewerCodeRequeueReleases(r, row))) {
     return { refusal: "the delivered verdict was requeued for a reviewer-code advance; the fresh review owns the status" };
   }
   const regressionKey = `${reviewKey}|${pr.reviewPendingSince ?? "unstamped"}`;
@@ -8026,6 +8026,12 @@ function postedRowsForInput(pr: ReviewInputView, lines: ReadonlyArray<Record<str
     r.head_sha === pr.headSha && r.review_input_digest === pr.reviewInputDigest);
 }
 
+function reviewPostOutcome(row: Record<string, unknown> | undefined): "delivered" | "proof-hold" | "claim" | undefined {
+  if (row?.state === "success" || row?.state === "failure") return "delivered";
+  if (row?.state === "pending") return (row.decision_verdict as ReviewVerdict | undefined)?.cannotEvaluate === true ? "proof-hold" : "claim";
+  return undefined;
+}
+
 /** W1-T13949 — the newest `review.posted` row of an input that is a full success or failure verdict. Walking newest first:
  *  - a row flagged cannotEvaluate, of any state, is a hold that judged nothing, so it is looked past;
  *  - a row whose state and verdict disagree is not a verdict, so it is looked past too;
@@ -8039,13 +8045,12 @@ function newestFullVerdictRow(posted: ReadonlyArray<Record<string, unknown>>): R
     const row = posted[i]!;
     const verdict = row.decision_verdict as ReviewVerdict | undefined;
     if (verdict?.cannotEvaluate === true) continue;
-    if (row.state === "pending") continue;
-    if ((row.state === "success" || row.state === "failure") && verdict?.state === row.state) return row;
+    if (reviewPostOutcome(row) === "delivered" && verdict?.state === row.state) return row;
   }
   return undefined;
 }
 
-/** W1-T12994 — a `review.posted` row of state pending is a cannot-evaluate HOLD: it folds as delivered, yet nothing was judged.
+/** W1-T12994 — a cannot-evaluate pending post holds its exact input while the status has an owner.
  *  OBSERVED 2026-11-15 on #18689: the walk disposed "owner proven dead — re-running the review lane" for two hours while the claim
  *  answered "a verdict was already DELIVERED" for the hold, so no review ran. While GitHub reads pending and the status's owner
  *  process is PROVEN dead, nothing owns the status and no verdict stands: the key is released and the input is reviewed again.
@@ -8060,8 +8065,7 @@ export function pendingHoldOwnerProvenDead(
   if (pr.reviewPendingOwnerGone !== undefined && pr.reviewPendingOwnerGone !== "owner-pid-dead") return false;
   const posted = postedRowsForInput(pr, lines);
   const newest = posted.at(-1);
-  return newest?.state === "pending" && (newest.decision_verdict as ReviewVerdict | undefined)?.cannotEvaluate === true &&
-    !posted.some(row => row.state === "success" || row.state === "failure");
+  return reviewPostOutcome(newest) === "proof-hold" && !posted.some(row => reviewPostOutcome(row) === "delivered");
 }
 
 /** W1-T12994 — THE ONE RULE for whether a delivered key dedups a review of this view, called by the walk's post-review arm and
@@ -8089,10 +8093,8 @@ function pendingReviewClaimDedups(
   lines: ReadonlyArray<Record<string, unknown>>,
 ): boolean {
   if (pr.reviewState !== "pending" || pr.reviewPendingOwnerDead === true) return false;
-  const posted = postedRowsForInput(pr, lines);
-  const claim = posted.findLast(row => row.state === "pending" &&
-    (row.decision_verdict as ReviewVerdict | undefined)?.cannotEvaluate !== true);
-  if (claim === undefined || typeof claim.run_id !== "string") return false;
+  const claim = postedRowsForInput(pr, lines).at(-1);
+  if (reviewPostOutcome(claim) !== "claim" || typeof claim?.run_id !== "string") return false;
   return !lines.some(row => row.step === "review.semantic_incomplete" &&
     row.reviewer_outcome === REVIEWER_START_FAILED_OUTCOME && row.run_id === claim.run_id &&
     row.task_id === reviewOutcomeTaskIdFor(pr) && row.pr_url === pr.prUrl && row.head_sha === pr.headSha &&
@@ -17656,6 +17658,13 @@ export interface ReviewerCodeAdvance {
 const REVIEWER_CODE_REQUEUE_DISPOSITIONS: ReadonlySet<Disposition> =
   new Set(["mergeable", "blocked-fixable", "post-review", "review-reused", "discriminate-only", "wait"]);
 
+/** A requeue belongs to the verdict it observed. A newer delivery may have landed before the requeue was written. */
+function reviewerCodeRequeueReleases(row: Record<string, unknown>, delivered: Record<string, unknown>): boolean {
+  return reviewerCodeAdvanceNames(row, delivered.pr_url, delivered.head_sha) &&
+    (row.review_input_digest === undefined || row.review_input_digest === delivered.review_input_digest) &&
+    (row.delivered_run_id === undefined || row.delivered_run_id === delivered.run_id);
+}
+
 /** W1-T11847: one requeue row per (PR URL, exact head, judged reviewer-code sha). The row follows the newest delivered
  *  terminal verdict of this head and input; a later verdict needs its own. While the row is the newest, the review is
  *  admitted only when GitHub shows pending, so the old terminal is never left visible beside a queued review. */
@@ -17669,9 +17678,9 @@ async function reviewerCodeRequeue(
   let delivered: Record<string, unknown> | undefined;
   let requeued = false;
   for (const line of lines) {
-    if (delivered !== undefined && reviewerCodeAdvanceNames(line, pr.prUrl, pr.headSha)) requeued = true;
+    if (delivered !== undefined && reviewerCodeRequeueReleases(line, delivered)) requeued = true;
     else if (line.step === "review.posted" && line.task_id === taskId && line.pr_url === pr.prUrl && line.head_sha === pr.headSha &&
-      line.review_input_digest === pr.reviewInputDigest && (line.state === "success" || line.state === "failure")) {
+      line.review_input_digest === pr.reviewInputDigest && reviewPostOutcome(line) === "delivered") {
       delivered = line;
       requeued = false;
     }
@@ -20823,11 +20832,9 @@ function priorActionsFromLedger(
   const escalated = new Set<string>();
   const depReviewed = new Set<string>();
   const depReviewHoldDigests = new Map<string, string>();
-  const reviewDelivered = new Set<string>();
   const reviewPendingProofHolds = new Set<string>();
   const reviewProofWait = new Map<string, string>();
-  // W1-T5840 — exact-input keys whose NEWEST delivered verdict is a failure, with its post time.
-  const reviewDeliveredFailureAt = new Map<string, number>();
+  const reviewDelivered = new Map<string, Record<string, unknown>>();
   const reviewRefused = new Set<string>();
   const reviewRetryableThrows = new Map<string, number | undefined>();
   const reviewFreshnessRefusals = new Map<string, ReviewerCodeFreshnessRefusal>();
@@ -20870,9 +20877,8 @@ function priorActionsFromLedger(
       armed.delete(`${line.pr_number}@${line.head_sha}`);
       continue;
     }
-    // W1-T7837 — a host-gap re-review request RELEASES the delivered key of the verdict it supersedes, the way
-    // W1-T5840 releases an overtaken failure: the review claim then admits one fresh review of the same head and
-    // body. A review.posted row after it re-adds the key, so the release lasts one review.
+    // W1-T7837 — a host-gap re-review request releases the superseded verdict, like W1-T5840 releases an overtaken failure.
+    // The claim admits one fresh review of the same head and body, and a new delivered verdict re-adds the key.
     if (line.step === HOST_GAP_REREVIEW_STEP || line.step === REFUSED_POST_HOST_GAP_REREVIEW_STEP) {
       if (typeof line.task_id === "string" && typeof line.head_sha === "string") {
         const key = reviewOutcomeKey(
@@ -20881,9 +20887,8 @@ function priorActionsFromLedger(
           line.head_sha,
           typeof line.review_input_digest === "string" ? line.review_input_digest : undefined,
         );
-        reviewDelivered.delete(key);
         reviewPendingProofHolds.delete(key);
-        reviewDeliveredFailureAt.delete(key);
+        reviewDelivered.delete(key);
         // W1-T7850: the request answers the refusal it names (`refusal_at`), not a later one.
         const refused = reviewHostGapRefusals.get(key);
         if (line.step === REFUSED_POST_HOST_GAP_REREVIEW_STEP && refused && refused.attemptedAt === line.refusal_at) {
@@ -20892,11 +20897,12 @@ function priorActionsFromLedger(
       }
       continue;
     }
-    // W1-T9970: a reviewer-image re-review releases the key it names, until the next review.posted re-adds it.
+    // W1-T9970 / W1-T11847: a requeue releases the verdict it names until a replacement verdict is delivered.
     if (line.step === REVIEW_REQUEUED_STEP && typeof line.review_key === "string") {
-      reviewDelivered.delete(line.review_key);
+      const delivered = reviewDelivered.get(line.review_key);
+      if (line.reason === REVIEWER_CODE_ADVANCED && (delivered === undefined || !reviewerCodeRequeueReleases(line, delivered))) continue;
       reviewPendingProofHolds.delete(line.review_key);
-      reviewDeliveredFailureAt.delete(line.review_key);
+      reviewDelivered.delete(line.review_key);
       continue;
     }
     // W1-T254/W1-T1213: OUTCOME-KEYED, off the review lane's OWN ledger lines — never
@@ -20912,15 +20918,12 @@ function priorActionsFromLedger(
         if (line.step === "review.posted") {
           const postedAt = typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN;
           if (!Number.isNaN(postedAt) && postedAt > (reviewPostedAt.get(key) ?? Number.NEGATIVE_INFINITY)) reviewPostedAt.set(key, postedAt);
-          // A pending status records a claim. Only a completed verdict settles the key.
-          if (line.state === "success" || line.state === "failure") {
-            reviewDelivered.add(key);
-            reviewPendingProofHolds.delete(key);
-            if (line.state === "failure") reviewDeliveredFailureAt.set(key, postedAt);
-            else reviewDeliveredFailureAt.delete(key);
-          } else if (line.state === "pending" && !reviewDelivered.has(key) &&
-              (line.decision_verdict as ReviewVerdict | undefined)?.cannotEvaluate === true) {
+          const outcome = reviewPostOutcome(line);
+          if (outcome === "delivered") reviewDelivered.set(key, line);
+          if (outcome === "proof-hold" && !reviewDelivered.has(key)) {
             reviewPendingProofHolds.add(key);
+          } else if (outcome !== undefined) {
+            reviewPendingProofHolds.delete(key);
           }
         } else if (isPostReviewDiffCeilingRefusal(line.reason)) {
           reviewDiffCeilingRefused.add(key);
@@ -21089,9 +21092,9 @@ function priorActionsFromLedger(
   // verdict: release its key so the supersedes demand fires and the claim admits ONE re-review.
   for (const pr of openPrs ?? []) {
     const key = reviewOutcomeKeyForPr(pr);
-    // W1-T12994: a pending cannot-evaluate hold whose owner is proven dead is no standing verdict either. Released HERE, in the
-    // set the walk, the claim and review admission all read, so none of them can dedup what another decided to run.
-    if (reviewDeliveredFailureOvertaken(pr, reviewDeliveredFailureAt.get(key)) || incompletePromiseHarvestFromLedger(pr, lines)) {
+    const delivered = reviewDelivered.get(key);
+    const failureAt = delivered?.state === "failure" && typeof delivered.ts === "string" ? Date.parse(delivered.ts) : undefined;
+    if (reviewDeliveredFailureOvertaken(pr, failureAt) || incompletePromiseHarvestFromLedger(pr, lines)) {
       reviewDelivered.delete(key);
       reviewPendingProofHolds.delete(key);
       continue;
@@ -21111,7 +21114,7 @@ function priorActionsFromLedger(
     escalated,
     depReviewed,
     depReviewHoldDigests,
-    reviewDelivered,
+    reviewDelivered: new Set(reviewDelivered.keys()),
     reviewPendingProofHolds,
     reviewProofWait,
     reviewRefused,
@@ -26061,6 +26064,7 @@ async function runSweepPinned(
   if (deps.repairAdmissionSurface !== "light") {
     observeReviewEligibility(openPrs, deps, policy, now, ledgerLines, {
       delivered: prior.reviewDelivered,
+      pendingProofHolds: prior.reviewPendingProofHolds,
       refused: prior.reviewRefused,
       retryableThrows: prior.reviewRetryableThrows,
       retryableThrowCounts: prior.reviewRetryableThrowCounts,
@@ -26099,6 +26103,7 @@ async function runSweepPinned(
       : undefined;
   const fullOutcomes: ReviewAdmissionOutcomes = {
     delivered: prior.reviewDelivered, refused: prior.reviewRefused, retryableThrows: prior.reviewRetryableThrows,
+    pendingProofHolds: prior.reviewPendingProofHolds,
     retryableThrowCounts: prior.reviewRetryableThrowCounts,
   };
   if (deps.repairAdmissionSurface === "full") {
@@ -33480,6 +33485,7 @@ export function observeLightPassReviewEligibility(
   }
   observeReviewEligibility(views, deps, policy, now, lines, {
     delivered: prior.reviewDelivered, refused: prior.reviewRefused,
+    pendingProofHolds: prior.reviewPendingProofHolds,
     retryableThrows: prior.reviewRetryableThrows, retryableThrowCounts: prior.reviewRetryableThrowCounts, freshnessBackoffs,
   }, "light");
   return lines;
@@ -33717,6 +33723,7 @@ async function runSweepLightPassCore(
   }
   const outcomes: ReviewAdmissionOutcomes = {
     delivered: selectionPrior.reviewDelivered,
+    pendingProofHolds: selectionPrior.reviewPendingProofHolds,
     refused: selectionPrior.reviewRefused,
     retryableThrows: selectionPrior.reviewRetryableThrows,
     retryableThrowCounts: selectionPrior.reviewRetryableThrowCounts,
@@ -34395,6 +34402,7 @@ export function selectLightPassPlanMerges(
 /** Outcome keys already known, before admission, to make the action-time review guard stand down. */
 export interface ReviewAdmissionOutcomes {
   delivered: ReadonlySet<string>;
+  pendingProofHolds?: ReadonlySet<string>;
   refused: ReadonlySet<string>;
   /** W1-T2753: optional for compatibility with callers predating timed throw backoff. */
   retryableThrows?: ReadonlyMap<string, number | undefined>;
@@ -34420,6 +34428,7 @@ function reviewAdmissionOutcomeKnown(
   const key = reviewOutcomeKeyForPr(pr);
   return (
     outcomes.delivered.has(key) ||
+    (pr.reviewState === "pending" && outcomes.pendingProofHolds?.has(key) === true) ||
     outcomes.refused.has(key) ||
     outcomes.freshnessBackoffs?.has(key) === true ||
     retryableReviewThrowBackoffReason(outcomes.retryableThrows ?? EMPTY_RETRYABLE_REVIEW_THROWS, key, policy, now, outcomes.retryableThrowCounts) !==
