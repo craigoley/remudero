@@ -135,9 +135,10 @@ export function economicsPrKeys(rows: readonly Row[]): (row: Row) => string | un
     const key = urlPrKey(row);
     if (key !== undefined) return key;
     const pr = rowPrNumber(row);
-    if (pr === undefined) return undefined;
     const round = byRound.get(text(row.round_id) ?? "");
     const joined = round?.size === 1 ? round.values().next().value! : undefined;
+    // A retrigger written before the shadow names no PR at all: its round's one qualified completion names it.
+    if (pr === undefined) return joined;
     if (joined !== undefined && joined.endsWith(`#${pr}`)) return joined;
     const keys = byNumber.get(pr);
     // `?#n`: several repositories' PRs carry this number, and the row cannot say which it belongs to.
@@ -186,44 +187,53 @@ export function shadowRowsOfPr(rows: readonly Row[], prUrl: string, taskId: stri
 }
 
 /**
- * The rounds a worker ran for: a `fix.done` with a measured `worker_duration_ms`, which worker.ts writes only for a
- * call that spawned (never a guessed 0). A dispatch refused before spawn (a plan retry's `worker_exit: "not_spawned"`,
- * a merge of current main that never started, W1-T5864) has none, so it is a strike, never a round.
+ * The rounds a worker ran for: a round_id with a completion or refusal receipt (`fix.done`, `fix.commit_refused`),
+ * timed or not, unless a receipt says no worker ran — `worker_exit: "not_spawned"` or an abandoned admission on its
+ * `fix.done`, or a refusal saying the required merge of current main never started (`merge_start_failed`,
+ * `merge_commit_refused`, W1-T5864). A successful plan round's `fix.done` carries no `worker_duration_ms` (the sweep
+ * spawns its worker), so timing only feeds the cost medians (laneCosts), never the round test. A dispatch with no
+ * receipt yet names no worker that ran.
  */
 export function workerRoundIds(rows: readonly Row[]): Set<string> {
-  return new Set(rows.flatMap(row => row.step === "fix.done" && num(row.worker_duration_ms) !== undefined
-    && text(row.round_id) !== undefined ? [text(row.round_id)!] : []));
+  const receipted = new Set<string>(), notSpawned = new Set<string>();
+  for (const row of rows) {
+    const id = text(row.round_id);
+    if (id === undefined || (row.step !== "fix.done" && row.step !== "fix.commit_refused")) continue;
+    receipted.add(id);
+    if (row.step === "fix.done" ? row.worker_exit === "not_spawned" || row.subtype === "admission_abandoned"
+      : row.merge_start_failed === true || row.merge_commit_refused === true) notSpawned.add(id);
+  }
+  return new Set([...receipted].filter(id => !notSpawned.has(id)));
 }
 
 /** Each PR's fix rounds in dispatch order, and the terminal state of its latest open period. */
 function prRounds(rows: readonly Row[]): Map<string, PrRoundHistory> {
   const prKey = economicsPrKeys(rows);
   const prs = new Map<string, PrRoundHistory>();
-  const completions = new Map<string, Map<string, boolean>>();
+  const completions = new Map<string, Set<string>>();
   const spawned = workerRoundIds(rows);
   for (const row of rows) {
     if (row.step !== "fix.done") continue;
     const pr = prKey(row);
     const id = text(row.round_id);
-    if (pr === undefined || id === undefined) continue;
-    const prsForRound = completions.get(id) ?? completions.set(id, new Map()).get(id)!;
-    prsForRound.set(pr, prsForRound.get(pr) === true || num(row.worker_duration_ms) !== undefined);
+    if (pr === undefined || id === undefined || !spawned.has(id)) continue;
+    (completions.get(id) ?? completions.set(id, new Set()).get(id)!).add(pr);
   }
   for (const [index, row] of rows.entries()) {
     const retrigger = row.step === "fix.retrigger";
-    // A dispatch is a round only when a worker ran for it (workerRoundIds). A proof-amendment dispatch is an idempotency
+    // A dispatch is a round when its receipts say a worker ran (workerRoundIds). A proof-amendment dispatch is an idempotency
     // identity (W1-T5032), and a body-only repair rewrites the PR body with no worker.
     const dispatch = row.step === "fix.dispatch" && row.kind !== "proof_amendment" && row.mode !== "body-repair"
       && spawned.has(text(row.round_id) ?? "");
     const id = text(row.round_id) ?? `legacy:${index}`;
     // Run-task can name the PR only on completion. An ambiguous round ID is insufficient to infer it.
     const done = retrigger || dispatch ? completions.get(id) : undefined;
-    const pr = prKey(row) ?? (done?.size === 1 ? done.keys().next().value : undefined);
+    const pr = prKey(row) ?? (done?.size === 1 ? done.values().next().value : undefined);
     if (pr === undefined) continue;
     const entry = prs.get(pr) ?? prs.set(pr, { reds: [], ids: new Set() }).get(pr)!;
     if (retrigger || dispatch) {
       if (entry.ids.has(id)) continue;
-      if (retrigger && done?.get(pr) !== true) continue;
+      if (retrigger && done?.has(pr) !== true) continue;
       entry.ids.add(id);
       // A retrigger written before dispatch_red spent worker time without recording which red it targeted: its red is
       // unmeasured, which breaks the streak like any changed red (stallDepths).

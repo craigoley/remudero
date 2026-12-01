@@ -435,3 +435,38 @@ test("W1-T15388 criterion 5: invariant:no-measure-no-row — a refused-before-sp
     { ts: ts(), step: "pr.terminal", pr_number: 1, state: "merged" }, ...builds(2, 1)];
   assert.equal(fixRoundEconomics(rows, { completedRounds: 0, stallDepth: 0 }), undefined);
 });
+
+// OBSERVED 2026-12-01 review of e1685da78: a merged PR's one successful plan round (the sweep spawns it; run-task's
+// runPlanScopedFixRound logs `fix.done` subtype success with no worker_duration_ms) dropped out of the hazard and the mean.
+const untimedPlanRound = (pr: number, round: string, red = "a") => [
+  { ts: ts(), step: "fix.dispatch", task_id: `PR-${pr}`, pr_number: pr, head_sha: "h", round_id: round, strike: 1, mode: "plan-gate", ci_failures: [{ check: red }] },
+  { ts: ts(), step: "fix.done", task_id: `PR-${pr}`, pr_number: pr, head_sha: "h", round_id: round, strike: 1, mode: "plan-gate", subtype: "success", pushed_head_sha: "h2" },
+];
+
+test("W1-T15388 criterion 1: a merged PR's untimed successful plan round is its last round, counted as merged", () => {
+  const merged = { ts: ts(), step: "pr.terminal", pr_number: 5, state: "merged" };
+  assert.deepEqual(fixRoundHazard([...untimedPlanRound(5, "plan1"), merged]), [{ stall: 0, merged: 1, failed: 0 }]);
+});
+
+test("W1-T15388 criterion 3: a merged PR that took one untimed successful plan round is charged one round", () => {
+  const merged = { ts: ts(), step: "pr.terminal", pr_number: 5, state: "merged" };
+  assert.equal(roundsPerMergedPr([...untimedPlanRound(5, "plan1"), merged]), 1);
+  assert.equal(laneCosts([...untimedPlanRound(5, "plan1"), merged]).roundMs, undefined, "an untimed round adds no duration to the median");
+});
+
+// OBSERVED 2026-12-01 review of e1685da78: a pre-shadow run-task retrigger names no PR; when it belongs to another PR of
+// the same task, its URL-qualified completion (joined by round_id) must keep it out of the target's stall depth.
+test("W1-T15388 criterion 2: another PR's PR-less retrigger joins its own completion and leaves the target's stall depth", () => {
+  const target = "https://github.com/acme/remudero/pull/43";
+  const other = "https://github.com/acme/remudero/pull/44";
+  const rows = [
+    { ts: ts(), step: "fix.dispatch", task_id: "W1-T43", round_id: "t1", repair_pr_url: target, head_sha: "h", ci_failures: [{ check: "a" }] },
+    { ts: ts(), step: "fix.done", task_id: "W1-T43", round_id: "t1", repair_pr_url: target, head_sha: "h", subtype: "success" },
+    { ts: ts(), step: "fix.retrigger", task_id: "W1-T43", round_id: "o1", head_sha: "h", dispatch_red: ["b"] },
+    { ts: ts(), step: "fix.done", task_id: "W1-T43", round_id: "o1", repair_pr_url: other, head_sha: "h", subtype: "success" },
+  ];
+  assert.deepEqual(shadowRowsOfPr(rows, target, "W1-T43").map(row => row.round_id), ["t1", "t1"]);
+  const { rounds } = buildFixProgressInput({ taskId: "W1-T43", prNumber: 43, headSha: "h", currentRed: ["a"],
+    ledger: shadowRowsOfPr(rows, target, "W1-T43") }, economicsRedSet);
+  assert.equal(currentStallDepth(rounds, ["a"]), 1);
+});
