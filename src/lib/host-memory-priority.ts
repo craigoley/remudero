@@ -58,6 +58,28 @@ export const HOST_MEMORY_PRIORITY_PROPOSAL: HostMemoryPriorityPolicy = {
   zeroWorkerShortfallSamples: 6,
 };
 
+/**
+ * W1-T15397 — THE DISTANCE-TO-MERGE ORDER, SHADOW ONLY. The same weight-times-aged-wait rule as
+ * {@link HOST_MEMORY_PRIORITY_PROPOSAL} with weights ordered by how near each class's work is to a merge: a review of an
+ * open head, a proof check or a push gate first; a fix of a red head next; a new build after that; read-only advisory
+ * lanes (retros, inbox drafts, triage, onboarding, judges) and gardens last. MEASURED 2026-11-16..30 (host ledger, per
+ * PR and head): awaiting-review is the longest moving wait (p50 0.5 h, p95 4.5 h), then own-red (p95 2.6 h). MEASURED
+ * 2026-11-23..30: under the live proposal, which weights advisory equal to fix, 255 fix waits and 40 build waits queued
+ * behind an advisory start, and advisory waits ran p95 1,307 s. Aging is kept, so every waiter still outranks newer
+ * closer work in time and nothing starves. Nothing decides on this order: the admission loop only records where it
+ * would have picked a different head ({@link MERGE_DISTANCE_SHADOW_STEP}). PROPOSALS, to calibrate from those rows.
+ */
+export const MERGE_DISTANCE_PRIORITY_PROPOSAL: HostMemoryPriorityPolicy = {
+  ...HOST_MEMORY_PRIORITY_PROPOSAL,
+  classWeight: {
+    review: 4, "check-proof": 4, "push-gate": 4, fix: 3, implement: 2, test: 1, unclassified: 1, advisory: 1,
+    garden: 0.5, "run-child-probe": 0.5,
+  },
+};
+
+/** W1-T15397: the row the admission loop writes where the distance-to-merge order would pick a different head. */
+export const MERGE_DISTANCE_SHADOW_STEP = "memory_budget.distance_rank_shadow";
+
 // ── (3) fairness: weight times aged wait (pure) ──────────────────────────────────────────────────────────────────
 
 export interface WaitingDemand {
