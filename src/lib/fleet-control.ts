@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { execFileRouted } from "./spawn-helper.js";
-import { closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
@@ -459,22 +459,24 @@ export function sharedPauseReadCache(repoRoot: string, opts: { dir?: string; clo
   const live = (at: number | "none" | "malformed" | "foreign"): boolean => typeof at === "number" && now() - at < SHARED_PAUSE_GIT_TIMEOUT_MS;
   let ownClaimMs: number | undefined;
   const create = (): "created" | "exists" | "unavailable" => {
-    let fd: number;
+    // Publish the claim whole: write a private temp file, then hard-link it into place, which fails with EEXIST
+    // atomically. A reader therefore never sees a marker without its claim time (flake-screen, 1 in about 150 runs).
+    const claimMs = now();
+    const temp = `${marker}.${randomUUID()}.tmp`;
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      fd = openSync(marker, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600);
+      writeFileSync(temp, JSON.stringify({ claimedAtMs: claimMs, pid: process.pid }), { flag: "wx", mode: 0o600 });
+      linkSync(temp, marker);
     } catch (error) {
       // deliberate: EEXIST is another holder; any other failure leaves this reader to read the origin unclaimed.
       return (error as { code?: unknown }).code === "EEXIST" ? "exists" : "unavailable";
-    }
-    ownClaimMs = now();
-    try {
-      writeFileSync(fd, JSON.stringify({ claimedAtMs: ownClaimMs, pid: process.pid }));
     } finally {
-      closeSync(fd);
+      try { unlinkSync(temp); } catch { /* deliberate: the temp file was never written */ }
     }
+    ownClaimMs = claimMs;
     return "created";
   };
+
   const remove = (): void => {
     try { unlinkSync(marker); } catch { /* deliberate: a marker already gone has nothing left to remove */ }
   };
