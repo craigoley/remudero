@@ -124,6 +124,7 @@ import { enrichWorkerStreamEvent } from "../../lib/worker-telemetry.js";
 import { toolStepSignature } from "../../lib/tool-step-signature.js";
 import { loadDefaultCostAnomalyPolicy, type CostAnomalyPolicy } from "../../lib/cost-anomaly.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, type HostWorktreeGitOptions } from "../../lib/worktree-git.js";
+import { FIX_SELF_CHECK_TIMEOUT_MS, buildImplementSelfCheckPrompt, runBoundedFixSelfCheck, runImplementSelfCheck, type FixSelfCheckPromptInput, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type ImplementSelfCheckContinue, type ImplementSelfCheckOutcome } from "../../lib/fix-self-check.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { gitPushRunBranch, gitPushRunBranchAsync, LanePushForeignHeadError, step, type PushRunBranchAsyncOpts } from "../../lib/git-push.js";
 import { sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync } from "../../lib/worker-home.js";
@@ -162,6 +163,8 @@ export interface FixRoundYield {
 }
 
 export interface RunTaskCommandHost {
+  /** W1-T15527: the review lane's reviewer spawn for the pre-open self-check; absent under the test runner. */
+  readonly runImplementSelfCheck?: (args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>;
   readonly syncPlanOrRefuse: (planPath: string, opts: { allowStale: boolean; log: (step: string, extra?: Record<string, unknown>) => void; say: (msg: string) => void; planSnapshot?: (o: { allowStale?: boolean }) => SyncedPlan; quarantine?: (quarantined: QuarantinedTask[]) => void }) => SyncedPlan | { error: string };
   readonly lintPlanForReview: (headCheckoutDir: string | undefined) => Promise<PlanLintOutcome>;
   readonly proofRepairRoundRefusalInWorktree: (input: { worktreePath: string; roundStartSha: string | undefined; stageable: readonly string[]; proofs: readonly string[]; childRoot?: string; childStore?: ChildEntryStoreOptions }) => { reason: string; undeclared: string[] } | undefined;
@@ -1079,6 +1082,8 @@ export interface RunTaskBodyOptions extends ProbeAdmissionOptions {
   productionProgressJudge?: boolean;
   /** Test seam for the pre-open fast gate; production runs `runPreopenGate`, an injected spawn skips it. */
   preopenGate?: (worktreePath: string) => Promise<PreopenGateResult>;
+  /** W1-T15527 test seam for the pre-open reviewer self-check; production uses the host's review-lane spawn. */
+  implementSelfCheck?: (args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>;
   instanceRegistryTextImpl?: (repoRoot: string) => string | undefined;
   selectedModeFileIO?: RegistryFileIO;
   selectedRegistryIntent?: SelectedRegistryIntent;
@@ -4358,6 +4363,7 @@ export async function runTask(
     /** W1-T7096: the drain and the CLI ask the production LLM progress judge in the fix rung. */
     productionProgressJudge?: boolean;
     preopenGate?: RunTaskBodyOptions["preopenGate"];
+    implementSelfCheck?: RunTaskBodyOptions["implementSelfCheck"];
     /** Frozen at the executing module boundary by default; trial runners may supply pinned artifacts. */
     benchmarkStackEvidence?: BenchmarkStackEvidence;
     allowStale?: boolean;
@@ -7446,6 +7452,35 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       }
     }
 
+    // W1-T15527: the reviewer's own check on the local change, before the PR opens; uncleared criteria go back to the builder.
+    let selfCheckWorkerFail: RunResult | undefined;
+    await maybeRunImplementSelfCheck({
+      runner: opts.implementSelfCheck ?? host.runImplementSelfCheck, gateRan: preopenGate !== undefined, workerOpenedPr: parseReport(fullText(impl))?.prUrl !== undefined,
+      task: { ...task, acceptance: [...((opsCriteriaAtOpen ?? coreCriteriaAtOpen)?.criteria ?? task.acceptance ?? [])] },
+      owner, repo: task.repo, worktreePath, reviewerMount, settingsFile, config: implementConfig, budgetUsd, runId, taskId, log,
+      headSha: () => hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim(),
+      continueWorker: async (lines) => {
+        const next = account(await spawn({
+          cwd: worktreePath, permissionMode: "bypassPermissions", settingsFile, resumeSessionId: impl.sessionId,
+          continuation: workerContinuation(impl, prompt, worktreePath), model: implementMount.model,
+          mountProvider: implementMount.provider, effort: implementMount.effort, maxTurns: implementMount.maxTurns,
+          maxBudgetUsd: budgetUsd, config: implementConfig,
+          tools: implementTools === undefined ? undefined : [...implementTools],
+          ...(ruleLookup === undefined ? {} : { ruleLookup }),
+          ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
+          ...cashTrialSpawn,
+          prompt: [...lines, "", harnessOwnsGit ? "Leave your edits in the worktree; the harness commits them."
+            : "Commit the fixes with a proper conventional-commit subject (not a wip checkpoint)."].join("\n"),
+        }));
+        // The pre-open continuation step, so run pricing, status and spend read this turn as they read the gate's.
+        log("implement.preopen_continued", { continued_by: "self_check", session_id: next.sessionId, cost_usd: next.costUsd, num_turns: next.numTurns, subtype: next.subtype, ...workerLedgerFields(next) });
+        impl = next;
+        selfCheckWorkerFail = failOnWorkerError(impl, "implement.preopen_continued") ?? undefined;
+        return selfCheckWorkerFail === undefined;
+      },
+    });
+    if (selfCheckWorkerFail) return selfCheckWorkerFail;
+
     if (!parseReport(fullText(impl))?.prUrl) {
       const workerYield = await yieldAtWorkerBoundary("worker", "pushing");
       if (workerYield) return workerYield;
@@ -8897,4 +8932,46 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 export function implementPromptTemplate(harnessOwnsGit: boolean, contractTail: string): string {
   return `${renderImplementPrompt(IMPLEMENT_TEMPLATE_TASK, "${RECON}", "${RUN_ID}", "${MATCHED_LEARNINGS}", "${OPERATOR_NOTES}",
     "${RULE_HEADLINES}", "${SKILLS}", harnessOwnsGit)}\n${contractTail}`;
+}
+
+/**
+ * W1-T15527: the pre-open self-check's gate and its reviewer seam. It runs only where the pre-open gate ran (a real
+ * spawn), the worker opened no PR itself, the task has criteria and the host supplies a reviewer; otherwise the run is
+ * as on origin/main. The check never refuses the open: its outcome is recorded and the PR opens either way.
+ */
+export async function maybeRunImplementSelfCheck(input: {
+  runner: ((args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>) | undefined;
+  gateRan: boolean;
+  workerOpenedPr: boolean;
+  task: FixSelfCheckPromptInput["task"];
+  owner: string;
+  repo: string;
+  worktreePath: string;
+  reviewerMount: Pick<Mount, "model" | "provider" | "effort" | "maxTurns">;
+  settingsFile: string;
+  config: Config;
+  budgetUsd?: number;
+  runId: string;
+  taskId: string;
+  headSha: () => string;
+  continueWorker: ImplementSelfCheckContinue;
+  log: (step: string, row: Record<string, unknown>) => void;
+  timeoutMs?: number;
+}): Promise<ImplementSelfCheckOutcome | undefined> {
+  const criteria = input.task.acceptance ?? [];
+  const runner = input.runner;
+  if (!runner || !input.gateRan || input.workerOpenedPr || criteria.length === 0) return undefined;
+  const timeoutMs = input.timeoutMs ?? FIX_SELF_CHECK_TIMEOUT_MS;
+  return runImplementSelfCheck({
+    criteria, headSha: input.headSha, continueWorker: input.continueWorker, log: input.log,
+    check: async () => {
+      const commitSha = input.headSha();
+      const bound = new AbortController();
+      const result = await runBoundedFixSelfCheck(runner({ worktreePath: input.worktreePath, commitSha,
+        prompt: buildImplementSelfCheckPrompt({ task: input.task, owner: input.owner, repo: input.repo, headSha: commitSha }),
+        timeoutMs, signal: bound.signal, mount: input.reviewerMount, settingsFile: input.settingsFile, config: input.config,
+        budgetUsd: input.budgetUsd, runId: input.runId, taskId: input.taskId }), bound, timeoutMs);
+      return result.transcript;
+    },
+  });
 }

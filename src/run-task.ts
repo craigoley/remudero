@@ -47031,6 +47031,8 @@ export {
 
 function runTaskCommandHost(): RunTaskCommandHost {
   return {
+    // W1-T15527: the pre-open self-check uses the review lane's reviewer spawn, as the fix round's does.
+    get runImplementSelfCheck() { return isTestRunner() ? undefined : runFixSelfCheck; },
     BRANCH_NAME_CONTRACT_PART,
     syncPlanOrRefuse,
     lintPlanForReview,
