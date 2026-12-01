@@ -124,7 +124,7 @@ import { installedDaemonSlackReclaimer, reclaimLedgerFields, type SlackReclaimPo
 import {
   blockerClearedRow, blockerDeadlines, blockerDwellFromLedger, blockerEpisodes, blockerFields, decideSloRung, decideUnansweredEscalationRung,
   judgeSloRebuild, finalBlocker, priorBlockersFromLedger,
-  type PrBlocker, type SloRung,
+  type BlockerFacts, type PrBlocker, type SloRung,
   securityArmRefusalAtHead, securityHoldReason, securityPolicyCause, type SecurityArmRefusal,
 } from "./pr-blocker.js";
 import { clockFromMillisFn, fixedClock, systemClock, type Clock } from "./clock.js";
@@ -25842,6 +25842,14 @@ async function runSweepPinned(
   /** W1-T10339: taskless capped PRs, repaired in their own body by the fix lane (never plan repair). */
   const bodyProofRepairPrs = new Set<number>();
   const baseRedStandDownPrs = new Set<number>();
+  // W1-T15382: the blocker facts a pass reads before it acts. The recorded row and the SLO lookup both take them, so the
+  // deadline and age the sweep judges a PR by belong to the class the WIP governor reads back from that row.
+  const blockerFactsBeforeAction = (pr: OpenPrView, disposition: Disposition):
+    Pick<BlockerFacts, "baseRedStandDown" | "baseCaused" | "strikesExhausted"> => ({
+    baseRedStandDown: baseRedStandDownPrs.has(pr.prNumber),
+    baseCaused: isBlockedCi(pr) && classifyRedCause(pr, openPrs) === "base-caused",
+    strikesExhausted: disposition === "blocked-ambiguous" && isFixStrikeExhausted(pr, policy),
+  });
   const incidentHeldPrs = new Set<number>(); // W1-T5939: blocker reads awaiting-ci, so no stage stall escalates
   const infrastructureBlockerByPr = new Map<number, PrBlocker>(); // W1-T9932: a plan-only infra red's re-run or escalation
   const dispatchCauseHolds = new Map<number, FixDispatchHold | undefined>();
@@ -27617,15 +27625,13 @@ async function runSweepPinned(
     if (dispatchHold !== undefined) extraDisposedFields = { ...extraDisposedFields, ...dispatchHold.fields };
     const blocker: PrBlocker = incidentHeldPrs.has(pr.prNumber) ? "awaiting-ci" : infrastructureBlockerByPr.get(pr.prNumber) ??
       finalBlocker(ruleBlockerByIndex.get(index)!, {
-      baseRedStandDown: baseRedStandDownPrs.has(pr.prNumber),
-      baseCaused: isBlockedCi(pr) && classifyRedCause(pr, openPrs) === "base-caused",
+      ...blockerFactsBeforeAction(pr, disposition),
       reviewerCodeStaleThisPass: reviewerWithheld,
       reviewerEvidenceUnreadable: blockerReadFailure !== undefined,
       mergeable: disposition === "mergeable",
       autoMergeArmed: pr.autoMergeArmed,
       planProofUnrunnable: (!parkedBlockerByPr.has(pr.prNumber) && (planProofBlockedPrs.has(pr.prNumber) ||
         (isBlockedCi(pr) && pr.isPlanFiling === true))) || metadataWait,
-      strikesExhausted: disposition === "blocked-ambiguous" && isFixStrikeExhausted(pr, policy),
       ownRed: disposition === "blocked-fixable" && (isBlockedCi(pr) || bodyProofRepairPrs.has(pr.prNumber)),
       operatorHold: mergeHold !== undefined,
       dispatchHeld: dispatchHold !== undefined,
@@ -28188,10 +28194,15 @@ async function runSweepPinned(
       selectDispositionRule(dispositionView, policy, now, dispositionFacts).rule?.when === isFixStrikeJudgedExhausted;
     // W1-T5690: a blocked-ambiguous PR whose blocker is older than its SLO and still has an untaken
     // rung takes it, even when the strike rule did not match (owner NONE, awaiting-ci, conflict ...).
+    // W1-T15382: the rule's blocker decides rung eligibility; the age and deadline are the recorded class's, the one
+    // the disposed row carries and the WIP governor counts, so a base-red dirty PR is not judged as a fresh conflict.
     const sloBlocker = blockerFields(derived.blocker, priorBlockerByPr.get(pr.prNumber), now, false, undefined, pr.headSha);
+    const recordedClass = finalBlocker(derived.blocker, blockerFactsBeforeAction(pr, disposition));
+    const recordedClock = recordedClass === derived.blocker ? sloBlocker
+      : blockerFields(recordedClass, priorBlockerByPr.get(pr.prNumber), now, false, undefined, pr.headSha);
     const sloContext: SloContext = {
-      blocker: derived.blocker, owner: sloBlocker.blocker_owner, ageMs: sloBlocker.blocker_age_ms,
-      deadlineMs: blockerDeadlineOf(derived.blocker),
+      blocker: derived.blocker, owner: sloBlocker.blocker_owner, ageMs: recordedClock.blocker_age_ms,
+      deadlineMs: blockerDeadlineOf(recordedClass),
       noOp: derived.blocker === "strikes-exhausted" && pr.repeatedFixRefusal !== undefined,
       strikeOwned: strikeLadderDue,
     };

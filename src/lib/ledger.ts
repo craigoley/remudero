@@ -1579,6 +1579,9 @@ export interface BlockerEpisode<B extends string = string> {
   endMs?: number;
   /** What ended it: another blocker's row, the PR's terminal row, or a {@link BLOCKER_CLEARED_STEP} summary. */
   endedBy?: "blocker" | "terminal" | "summary";
+  /** The end is a merge's receipt time, not its merge time: a merge row with no `merged_at` (credit backfill's
+   *  `verdict.merged`). A later `merged_at` for the PR corrects it; until then it is no dwell sample. */
+  endInferred?: true;
 }
 
 /** The identity of an episode, shared by a summary row and the episode derived from polls, so neither counts twice. */
@@ -1604,13 +1607,15 @@ export function blockerEpisodes<B extends string>(lines: readonly Record<string,
   const cleared = new Map<string, BlockerEpisode<B>>();
   const summarized = new Set<string>();
   const open = new Map<number, BlockerEpisode<B>>();
-  const mergeRecordedAt = new Map<number, number>();
-  const clear = (pr: number, endMs: number, endedBy: "blocker" | "terminal") => {
+  const mergeRecordedAt = new Map<number, { endMs: number; inferred: boolean }>();
+  // Each PR's real end (a `merged_at` or `closed_at`), read wherever its row sits: the union is not in file order.
+  const realEndAt = new Map<number, number>();
+  const clear = (pr: number, endMs: number, endedBy: "blocker" | "terminal", inferred = false) => {
     const episode = open.get(pr);
     open.delete(pr);
     if (!episode || !(endMs >= episode.startMs)) return;
     const key = blockerEpisodeKey(episode);
-    if (!summarized.has(key)) cleared.set(key, { ...episode, endMs, endedBy });
+    if (!summarized.has(key)) cleared.set(key, { ...episode, endMs, endedBy, ...(inferred ? { endInferred: true as const } : {}) });
   };
   for (const row of lines) {
     // Carry keys a merge by pr_url, and a merge receipt may carry no pr_number: read the number from the url then.
@@ -1620,25 +1625,37 @@ export function blockerEpisodes<B extends string>(lines: readonly Record<string,
       const startMs = parsedMs(row.blocker_since);
       const endMs = parsedMs(row.cleared_at);
       if (!isBlocker(row.blocker) || !(endMs >= startMs)) continue;
-      const episode: BlockerEpisode<B> = { pr, blocker: row.blocker, startMs, endMs, endedBy: "summary" };
-      summarized.add(blockerEpisodeKey(episode));
-      cleared.set(blockerEpisodeKey(episode), episode);
+      const inferred = row.end_inferred === true;
+      const episode: BlockerEpisode<B> = { pr, blocker: row.blocker, startMs, endMs, endedBy: "summary",
+        ...(inferred ? { endInferred: true as const } : {}) };
+      const key = blockerEpisodeKey(episode);
+      // A summary with a real end outranks one written from a receipt time, whichever the union reads first.
+      if (summarized.has(key) && inferred && cleared.get(key)?.endInferred === undefined) continue;
+      summarized.add(key);
+      cleared.set(key, episode);
       continue;
     }
     const atMs = parsedMs(row.ts);
     if (!Number.isFinite(atMs)) continue;
     if (row.step === PR_TERMINAL_STEP) {
       const endedAt = parsedMs(row.state === "merged" ? row.merged_at : row.closed_at);
-      clear(pr, Number.isFinite(endedAt) && endedAt <= atMs ? endedAt : atMs, "terminal");
+      const real = Number.isFinite(endedAt) && endedAt <= atMs;
+      if (real) realEndAt.set(pr, endedAt);
+      clear(pr, real ? endedAt : atMs, "terminal", !real);
       mergeRecordedAt.delete(pr);
       continue;
     }
     if (isMergedLedgerRow(row)) {
       // A merge recorded before its pr.terminal (credit backfill's verdict.merged) is already enough for carry to prune
-      // the PR's polls, so it ends the episode too; a later pr.terminal's merged_at, when it arrives, is the sharper end.
+      // the PR's polls, so it ends the episode too; with no merged_at its receipt time is only an inferred end.
       const endedAt = parsedMs(row.merged_at);
-      const endMs = Number.isFinite(endedAt) && endedAt <= atMs ? endedAt : atMs;
-      if (!(endMs >= (mergeRecordedAt.get(pr) ?? Infinity))) mergeRecordedAt.set(pr, endMs);
+      const real = Number.isFinite(endedAt) && endedAt <= atMs;
+      if (real) realEndAt.set(pr, endedAt);
+      const endMs = real ? endedAt : atMs;
+      const prior = mergeRecordedAt.get(pr);
+      if (prior === undefined || (prior.inferred && real) || (prior.inferred === !real && endMs < prior.endMs)) {
+        mergeRecordedAt.set(pr, { endMs, inferred: !real });
+      }
       continue;
     }
     if (row.step !== "sweep.disposed" || !isBlocker(row.blocker)) continue;
@@ -1651,20 +1668,29 @@ export function blockerEpisodes<B extends string>(lines: readonly Record<string,
     if (current) clear(pr, startMs >= current.startMs ? startMs : atMs, "blocker");
     open.set(pr, { pr, blocker, startMs });
   }
-  for (const [pr, endMs] of mergeRecordedAt) if (endMs >= (open.get(pr)?.startMs ?? Infinity)) clear(pr, endMs, "terminal");
+  for (const [pr, merge] of mergeRecordedAt) {
+    if (merge.endMs >= (open.get(pr)?.startMs ?? Infinity)) clear(pr, merge.endMs, "terminal", merge.inferred);
+  }
+  // A receipt-time end is corrected by the PR's real end once one is read; the correction is a terminal end again, so
+  // the sweep records it and the summary written from the receipt time stops counting.
+  for (const [key, episode] of cleared) {
+    const realEndMs = realEndAt.get(episode.pr);
+    if (episode.endInferred === undefined || realEndMs === undefined || !(realEndMs >= episode.startMs)) continue;
+    const { endInferred: _inferred, ...corrected } = episode;
+    cleared.set(key, { ...corrected, endMs: realEndMs, endedBy: "terminal" });
+  }
   for (const key of summarized) {
     const episode = cleared.get(key)!;
     if (open.get(episode.pr) !== undefined && blockerEpisodeKey(open.get(episode.pr)!) === key) open.delete(episode.pr);
   }
   return { cleared, open, summarized };
 }
-
-/** The {@link BLOCKER_CLEARED_STEP} row for a cleared episode (no `pr_url`: the row is evidence, not a priced step). */
 export function blockerClearedRow(episode: BlockerEpisode & { endMs: number }): { step: string } & Record<string, unknown> {
   return {
     step: BLOCKER_CLEARED_STEP, pr_number: episode.pr, blocker: episode.blocker,
     blocker_since: fixedClock(episode.startMs).iso(), cleared_at: fixedClock(episode.endMs).iso(),
     dwell_ms: episode.endMs - episode.startMs,
+    ...(episode.endInferred ? { end_inferred: true } : {}),
   };
 }
 

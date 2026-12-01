@@ -211,6 +211,7 @@ export function blockerDwellFromLedger(lines: readonly Record<string, unknown>[]
   episodes: ReturnType<typeof blockerEpisodes> = blockerEpisodes(lines)): Map<PrBlocker, number[]> {
   const dwell = new Map<PrBlocker, number[]>();
   for (const episode of episodes.cleared.values()) {
+    if (episode.endInferred) continue; // a receipt time is not when the PR merged
     const list = dwell.get(episode.blocker) ?? [];
     list.push(episode.endMs! - episode.startMs);
     dwell.set(episode.blocker, list);

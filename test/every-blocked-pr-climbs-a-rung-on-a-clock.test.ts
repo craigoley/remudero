@@ -279,3 +279,28 @@ test("runSweep: a second rebuild for the same task on the same UTC day opens the
   assert.deepEqual(f.calls, ["create"]);
   assert.equal(f.logs.find(l => l.step === "sweep.slo_rung")?.extra.rung, "digest");
 });
+
+test("W1-T15382 criterion 3: adaptive WIP and the sweep rung read one dwell deadline — a dirty PR held by a base-caused red", async (t) => {
+  // Every open PR fails the same required check, so the pass records this dirty PR as base-red; the SLO lookup must judge
+  // it by base-red's measured deadline and its running base-red clock, as the WIP governor does, not as a fresh conflict.
+  const dwell = [...clearedDwell("base-red", 1, 7000), ...clearedDwell("conflict", 120, 8000)];
+  const baseRedDeadline = blockerDeadlineMs(blockerDwellFromLedger(dwell), "base-red")!;
+  assert.equal(baseRedDeadline, 19 * MIN, "setup sanity: base-red's measured p95");
+  assert.equal(blockerDeadlineMs(blockerDwellFromLedger(dwell), "conflict"), 138 * MIN, "setup sanity: conflict's measured p95");
+  const ageMin = 25;
+  const prior = { step: "sweep.disposed", pr_number: 8954, blocker: "base-red", blocker_since: stamp(-ageMin * MIN), ts: stamp(-MIN),
+    head_sha: "old-head" };
+  const f = fixture(t, ageMin, [prior], dwell);
+  f.rows.splice(f.rows.findIndex(r => r.step === "sweep.disposed" && r.blocker === "strikes-exhausted"), 1);
+  const shared = [{ name: "ci-shards", logTail: "not ok 1 - a shard hang\n" }];
+  const dirty = basePr({ mergeState: "dirty", priorStrikes: 0, ciFailures: shared, headRefName: "contributor-branch" });
+  const other = basePr({ prNumber: 8955, prUrl: "https://github.com/acme/remudero/pull/8955", taskId: "W1-T4271",
+    headRefName: "run-W1-T4271-1", headSha: "other-head", ciFailures: shared, priorStrikes: 0 });
+  await f.sweep([dirty, other]);
+  const recorded = f.rows.findLast(r => r.step === "sweep.disposed" && r.pr_number === 8954)!;
+  assert.equal(recorded.blocker, "base-red", "setup sanity: the pass records the dirty PR as base-red");
+  assert.equal(recorded.blocker_since, stamp(-ageMin * MIN), "setup sanity: its base-red clock keeps running");
+  const slo = f.logs.find(l => l.step === "sweep.slo_rung" && l.extra.pr === 8954);
+  assert.deepEqual({ age_min: slo?.extra.age_min, rung: slo?.extra.rung === undefined ? undefined : "taken" },
+    { age_min: ageMin, rung: "taken" }, "the sweep judges the 25-minute base-red hold past base-red's 19-minute deadline");
+});
