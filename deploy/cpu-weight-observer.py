@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -42,6 +43,14 @@ def inode(stat):
     return stat.st_dev, stat.st_ino
 
 
+def process_start(pid):
+    try:
+        # The process name can contain spaces and parentheses. Start time is field 22.
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
 def notify(message, fd=None):
     systemd = ctypes.CDLL("libsystemd.so.0")
     if fd is None:
@@ -62,6 +71,7 @@ class Observer:
         self.watches = {}
         self.revisions = {}
         self.pid = os.getpid()
+        self.pending_write = None
         inherited = (os.environ.get("LISTEN_PID") == str(self.pid)
                      and os.environ.get("LISTEN_FDS") == "1"
                      and os.environ.get("LISTEN_FDNAMES") == "cpu-weights")
@@ -82,6 +92,7 @@ class Observer:
             saved = json.loads(self.state_path.read_text())
         except FileNotFoundError:
             return
+        self.pending_write = saved.get("pending_write") if saved["complete"] else None
         for path, device, number, revision in saved["watches"]:
             key = (device, number)
             self.watches[checked_path(path)] = key
@@ -92,6 +103,7 @@ class Observer:
             return
         data = {
             "complete": complete,
+            "pending_write": self.pending_write,
             "watches": [[str(path), *key, self.revisions[key]] for path, key in self.watches.items()],
         }
         with tempfile.NamedTemporaryFile(mode="w", dir=self.state_path.parent, delete=False) as tmp:
@@ -103,8 +115,20 @@ class Observer:
                 Path(tmp.name).unlink(missing_ok=True)
 
     def invalidate(self):
+        self.pending_write = None
         for key in self.revisions:
             self.revisions[key] = uuid.uuid4().hex
+
+    def tuner_event(self, writer, key):
+        pending = self.pending_write
+        if pending is not None and writer == pending[0] and key == tuple(pending[2]):
+            # At most one event remains from the guarded write. A currently reused
+            # PID must not match the stopped writer's recorded process start time.
+            started = process_start(writer)
+            self.pending_write = None
+            if started is None or started == pending[1]:
+                return True
+        return writer == self.pid
 
     def drain(self):
         if not select.select([self.fd], [], [], 0)[0]:
@@ -124,9 +148,9 @@ class Observer:
                 try:
                     if version != FANOTIFY_METADATA_VERSION or mask & FAN_Q_OVERFLOW or fd < 0:
                         self.invalidate()
-                    elif writer != self.pid:
+                    else:
                         key = inode(os.fstat(fd))
-                        if key in self.revisions:
+                        if not self.tuner_event(writer, key) and key in self.revisions:
                             self.revisions[key] = uuid.uuid4().hex
                 finally:
                     if fd >= 0:
@@ -206,11 +230,20 @@ class Observer:
                 raise ValueError("CPU weight has another writer or was replaced")
             if self.observe(path) != revision or int(weight.read()) != expected:
                 raise ValueError("CPU weight changed before write")
-            weight.seek(0)
-            weight.write(f"{target}\n".encode("ascii"))
-            weight.seek(0)
-            if self.observe(path) != revision or int(weight.read()) != target:
-                raise ValueError("CPU weight changed during write")
+            # Retain the writer and inode before it can put an event on the stored
+            # queue. The next observer can recognize that one event after a stop.
+            self.pending_write = [self.pid, process_start(self.pid), key]
+            self.persist()
+            try:
+                weight.seek(0)
+                weight.write(f"{target}\n".encode("ascii"))
+                weight.seek(0)
+                if self.observe(path) != revision or int(weight.read()) != target:
+                    raise ValueError("CPU weight changed during write")
+            finally:
+                if self.pending_write is not None:
+                    self.pending_write = None
+                    self.persist()
 
 
 def endpoint(uid):
@@ -218,6 +251,13 @@ def endpoint(uid):
 
 
 def serve(uid):
+    stopping = False
+
+    def finish_current_request(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, finish_current_request)
     path = Path(endpoint(uid))
     observer = Observer(path.with_name("watches.json"))
     path.unlink(missing_ok=True)
@@ -226,9 +266,13 @@ def serve(uid):
         os.chmod(path, 0o600)
         os.chown(path, uid, -1)
         server.listen()
+        server.settimeout(REQUEST_TIMEOUT)
         notify(b"READY=1")
-        while True:
-            connection, _ = server.accept()
+        while not stopping:
+            try:
+                connection, _ = server.accept()
+            except TimeoutError:
+                continue
             with connection:
                 connection.settimeout(REQUEST_TIMEOUT)
                 _, peer_uid, _ = CREDENTIALS.unpack(

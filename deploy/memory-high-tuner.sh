@@ -324,11 +324,29 @@ mht_cpu_bind_state() {
 }
 
 mht_cpu_instance() {
-  local dir
-  dir="$(mht_cpu_bind_state "$1")" || return 1
+  local id="$1" pid dir mountinfo key
+  pid="$(docker inspect --format '{{.State.Pid}}' "${id}" 2>/dev/null)" || pid=""
+  case "${pid}" in
+    ''|0|*[!0-9]*) ;;
+    *)
+      # Match defaultInstance(): use the container's mountinfo root field verbatim.
+      mountinfo="${RMD_CPU_PROC_ROOT:-/proc}/${pid}/mountinfo"
+      key="$(awk '$5 == "/home/node/Remudero" {
+        if ($4 == "/") print "Remudero"; else { n = split($4, parts, "/"); print parts[n] }
+        exit
+      }' "${mountinfo}" 2>/dev/null)" || key=""
+      if [ -n "${key}" ]; then printf '%s' "${key}"; return; fi
+      ;;
+  esac
+  # Older Docker adapters may omit the host PID. Use the source basename in mountinfo's encoding.
+  dir="$(mht_cpu_bind_state "${id}")" || return 1
   dir="${dir%/state}"
   dir="${dir%/}"
-  printf '%s' "${dir##*/}"
+  python3 -I - "${dir##*/}" <<'PYTHON'
+import sys
+mountinfo_escapes = str.maketrans({" ": r"\040", "\t": r"\011", "\n": r"\012", "\\": r"\134"})
+print(sys.argv[1].translate(mountinfo_escapes), end="")
+PYTHON
 }
 
 # The resident Linux observer supplies a revision for every external write, including a
@@ -355,10 +373,7 @@ import time
 from datetime import datetime
 
 ledger, ownership_path, *fleet = sys.argv[1:]
-# Linux mountinfo escapes space, tab, newline and backslash in the host mount root.
-# The snapshot producer takes the basename of that escaped field.
-mountinfo_escapes = str.maketrans({" ": r"\040", "\t": r"\011", "\n": r"\012", "\\": r"\134"})
-instances = [name.translate(mountinfo_escapes) for name in fleet[::4]]
+instances = fleet[::4]
 container_ids = fleet[1::4]
 live = dict(zip(container_ids, map(int, fleet[2::4])))
 stamps = dict(zip(container_ids, fleet[3::4]))

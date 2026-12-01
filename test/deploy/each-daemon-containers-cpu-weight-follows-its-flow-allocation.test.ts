@@ -25,6 +25,9 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   const { dir } = ownedFixtureDir(t, "flow-cpu-weights");
   const bin = join(dir, "bin");
   const cg = join(dir, "cg");
+  const procRoot = join(dir, "proc");
+  const pids = { [CORE]: 401, [CONSOLE]: 402 };
+  let coreAtFilesystemRoot = false;
   const systemdRun = join(dir, "systemd");
   const refuseIncrease = join(dir, "refuse-cpu-increase");
   const roots = { [CORE]: join(dir, "rmd-state2"), [CONSOLE]: join(dir, "remudero-console-state") };
@@ -52,7 +55,21 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   }
   for (const container of fleet) startContainer(container);
   const fake = (name: string, body: string) => writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+  function writeMountinfo() {
+    for (const name of [CORE, CONSOLE] as const) {
+      const proc = join(procRoot, String(pids[name]));
+      mkdirSync(proc, { recursive: true });
+      const root = name === CORE && coreAtFilesystemRoot
+        ? "/" : roots[name].replaceAll(" ", String.fromCharCode(92) + "040");
+      writeFileSync(join(proc, "mountinfo"), `20 1 0:31 ${root} /home/node/Remudero rw - ext4 /dev/sdb rw\n`);
+    }
+  }
   function updateDocker() {
+    writeMountinfo();
+    const processIds = fleet.flatMap(({ name, id }) => {
+      const pid = pids[name as keyof typeof pids];
+      return pid ? [`${id}) echo ${pid} ;;`] : [];
+    }).join(" ");
     const inspect = fleet.map(({ name, id }) => `${dockerName(name)}) echo '${id}' ;;`).join(" ");
     const mounts = fleet.flatMap(({ name, id }) => {
       const root = roots[name as keyof typeof roots];
@@ -62,6 +79,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     fake("docker", [
       'case "$1" in',
       `  inspect) if [ "$3" = '{{.Id}}' ]; then case "$4" in ${inspect} *) exit 1 ;; esac`,
+      `           elif [ "$3" = '{{.State.Pid}}' ]; then case "$4" in ${processIds} *) exit 1 ;; esac`,
       `           elif [[ "$3" = *'.Config.Cmd'* ]]; then [ "$4" != '${fleet[0]!.id}' ] || echo "$4"`,
       `           else case "$4" in ${mounts} *) exit 1 ;; esac; fi ;;`,
       `  ps) printf '%s\\n' ${ps} ;;`,
@@ -148,13 +166,16 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     startContainer(core);
     updateDocker();
   }
+  function mountCoreAtFilesystemRoot() {
+    coreAtFilesystemRoot = true;
+    writeMountinfo();
+  }
   async function allocation(mode: "enforce" | "shadow", consoleLanes = 1, ageMs = 0, cycleMs = 0, writer: typeof CORE | typeof CONSOLE = CORE) {
     const now = Date.now();
     const snapshots = ([[CORE, 6], [CONSOLE, consoleLanes]] as const).map(([container, count]) => {
       const stateRoot = roots[container];
-      const mountRoot = stateRoot.replaceAll(" ", String.fromCharCode(92) + "040");
       const instance = defaultInstance("/home/node/Remudero",
-        () => `20 1 0:31 ${mountRoot} /home/node/Remudero rw - ext4 /dev/sdb rw`);
+        () => readFileSync(join(procRoot, String(pids[container]), "mountinfo"), "utf8"));
       const board = Array.from({ length: count as number }, (_, index) => ({
         prUrl: `https://github.com/example/${container}/pull/${index + 1}`,
         checksState: "green" as const, reviewState: "pending" as const, owner: "fleet" as const,
@@ -199,6 +220,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
       env: {
         PATH: `${bin}:${process.env.PATH}`,
         RMD_CGROUP_ROOT: cg,
+        RMD_CPU_PROC_ROOT: procRoot,
         RMD_INSTANCE_REGISTRY: useRegistry ? registry : "",
         XDG_STATE_HOME: join(dir, "host-state"),
         RMD_CPU_WEIGHT_OBSERVER_CLIENT: join(bin, "cpu-observer"),
@@ -216,7 +238,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   }
   return {
     allocation, commentOnConsoleHeading, get ledger() { return ledger; }, refuseIncrease, recycleConsole, recyclePrimaryIntoNewMount,
-    renameConsole, renamePrimary, setOperatorWeight, staleRegistry, tick, weights, writeRawWeight,
+    mountCoreAtFilesystemRoot, renameConsole, renamePrimary, setOperatorWeight, staleRegistry, tick, weights, writeRawWeight,
   };
 }
 
@@ -424,6 +446,14 @@ test("a state mount with spaces uses the snapshot producer's mountinfo key", asy
   assert.deepEqual(h.weights(), PROPORTIONAL);
 });
 
+test("a filesystem-root bind uses the same fallback instance as the snapshot producer", async (t) => {
+  const h = host(t);
+  h.mountCoreAtFilesystemRoot();
+  await h.allocation("enforce");
+  assert.deepEqual(h.tick().weights, PROPORTIONAL);
+  assert.deepEqual(h.weights(), PROPORTIONAL);
+});
+
 test("a failed CPU weight readback restores the weight already given back and leaves the record alone", async (t) => {
   const h = host(t);
   const previous = h.tick();
@@ -449,6 +479,7 @@ test("the resident observer distinguishes writers and recovers only complete eve
     "spec.loader.exec_module(module)",
     "observer = module.Observer.__new__(module.Observer)",
     "observer.pid = os.getpid()",
+    "observer.pending_write = None",
     "observer.state_path = None",
     "observer.fd, put = os.pipe()",
     "os.set_blocking(observer.fd, False)",
@@ -471,13 +502,27 @@ test("the resident observer distinguishes writers and recovers only complete eve
     "observer.persist()",
     "restarted = module.Observer.__new__(module.Observer)",
     "restarted.state_path = observer.state_path",
+    "restarted.pid = os.getpid()",
     "restarted.watches, restarted.revisions = {}, {}",
+    "restarted.pending_write = None",
     "restarted.restore()",
     "assert restarted.watches == observer.watches",
     "assert restarted.revisions == observer.revisions",
     "observer.persist(complete=False)",
     "restarted.restore()",
     "assert restarted.revisions[key] != observer.revisions[key]",
+    "prior_pid = 99",
+    "observer.pending_write = [prior_pid, 'old-start', key]",
+    "observer.persist()",
+    "restarted.restore()",
+    "module.process_start = lambda pid: None",
+    "assert not restarted.tuner_event(prior_pid, (0, 0))",
+    "assert restarted.tuner_event(prior_pid, key)",
+    "assert not restarted.tuner_event(prior_pid, key)",
+    "restarted.restore()",
+    "module.process_start = lambda pid: 'reused-pid-start'",
+    "assert not restarted.tuner_event(prior_pid, key)",
+    "observer.pending_write = None",
     "os.close(put)",
     "os.close(observer.fd)",
     "guard_active = False",
