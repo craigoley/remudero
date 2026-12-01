@@ -1057,6 +1057,9 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "sweep.strike_ladder.held", // W1-T5635: a conflict hold at this main tip counts as already refreshed
   "sweep.plan_round.pushed",
   "sweep.plan_round.refused",
+  // W1-T15388: the round economics take this row as a plan round's spawn evidence; archived, a merged PR's plan
+  // round that ran and was refused drops out of the hazard table and the mean fix rounds per merged PR.
+  "sweep.plan_round.worker",
   // W1-T970: sweep.ts builds a sha-keyed `riskRefused` set off the escalated row, and (W1-T5403)
   // `handedOffHeadAwaitingJudgment` reads the decision row; losing either re-arms or re-judges a head.
   "risk_judge.escalated",
