@@ -172,7 +172,7 @@ export interface FlowRow {
   findingDecisionDigest?: string | null;
   /** W1-T15383: the check names a fix.dispatch row's `ci_failures` carried. */
   ciFailureChecks?: string[];
-  lessonChecks?: { gate: string; failedPrs: number[]; observedPrs: number[] }[];
+  lessonChecks?: { gate: string; failedRuns: [number, number][]; observedRuns: [number, number][] }[];
   handFix?: { prNumber: number; classKey: string };
 }
 
@@ -194,12 +194,13 @@ function projectHandFix(row: Record<string, unknown>): FlowRow["handFix"] {
 }
 
 function projectLessonChecks(value: unknown[]): NonNullable<FlowRow["lessonChecks"]> {
-  const prNumbers = (raw: unknown) => Array.isArray(raw)
-    ? raw.filter((pr): pr is number => Number.isSafeInteger(pr) && pr > 0) : [];
+  const runs = (raw: unknown): [number, number][] => Array.isArray(raw)
+    ? raw.filter((run): run is [number, number] => Array.isArray(run) && run.length === 2
+      && Number.isSafeInteger(run[0]) && run[0] > 0 && Number.isSafeInteger(run[1])) : [];
   return value.flatMap((raw) => {
     const entry = record(raw);
     const gate = text(entry?.gate);
-    return entry && gate ? [{ gate, failedPrs: prNumbers(entry.failed_prs), observedPrs: prNumbers(entry.observed_prs) }] : [];
+    return entry && gate ? [{ gate, failedRuns: runs(entry.failed_runs), observedRuns: runs(entry.observed_runs) }] : [];
   });
 }
 
@@ -1053,16 +1054,21 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
         deploymentsKnown: Object.keys(store?.deployments ?? {}).length } });
     privateKeys.add(source.repo);
     const pulls = Object.values(store?.pulls ?? {});
+    const openedAt = new Map(pulls.map((pull) => [pull.number, Date.parse(pull.createdAt ?? "")]));
     // A partial read can still prove a recurrence. Only observed outcomes on this gate or a complete
     // review finding capture can establish exposure without a recurrence.
     const ledgerComplete = ledger.state === "observed";
     for (const row of readRows) if (row.handFix) chainRows.push({ repo: source.repo, step: row.step, taskId: null,
       prNumber: row.handFix.prNumber, handFixClassKey: row.handFix.classKey });
     for (const row of readRows) for (const check of row.lessonChecks ?? []) {
-      for (const prNumber of check.failedPrs) chainRows.push({ repo: source.repo, step: row.step,
-        taskId: null, prNumber, ciFailureChecks: [check.gate] });
-      if (ledgerComplete) for (const prNumber of check.observedPrs) chainRows.push({ repo: source.repo, step: row.step,
-        taskId: null, prNumber, observedClasses: [`ci:${check.gate}`] });
+      for (const [prNumber, started] of check.failedRuns) {
+        if (started >= (openedAt.get(prNumber) ?? Infinity)) chainRows.push({ repo: source.repo, step: row.step,
+          taskId: null, prNumber, ciFailureChecks: [check.gate] });
+      }
+      if (ledgerComplete) for (const [prNumber, started] of check.observedRuns) {
+        if (started >= (openedAt.get(prNumber) ?? Infinity)) chainRows.push({ repo: source.repo, step: row.step,
+          taskId: null, prNumber, observedClasses: [`ci:${check.gate}`] });
+      }
     }
     const reviewCaptureKey = (row: FlowRow) => JSON.stringify([row.prRepo ?? source.repo, row.prNumber, row.headSha, row.findingDecisionDigest]);
     const captures = new Map<string, Set<string>>();

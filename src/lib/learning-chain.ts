@@ -129,11 +129,11 @@ export function lessonClassOf(origin: string | undefined): { class: string; kind
 
 const prRef = (repo: string, number: number) => `${repo.toLowerCase()}#${number}`;
 
-/** Whether `pull` opened after `merge` merged, in the merging PR's repository, and is not the lesson task's own PR. */
-function opensAfterMerge(pull: LearningChainPull, merge: LearningChainPull, taskId: string): boolean {
+/** Whether the PR opened after the lesson merged, in the same repository and outside its implementation PRs. */
+function opensAfterMerge(pull: LearningChainPull, merge: LearningChainPull, taskIds: ReadonlySet<string>): boolean {
   if (pull.repo.toLowerCase() !== merge.repo.toLowerCase() || pull.createdAt === null) return false;
   const opened = Date.parse(pull.createdAt);
-  return Number.isFinite(opened) && opened > Date.parse(merge.mergedAt!) && !pull.trailerTaskIds.includes(taskId);
+  return Number.isFinite(opened) && opened > Date.parse(merge.mergedAt!) && !pull.trailerTaskIds.some((id) => taskIds.has(id));
 }
 
 export function deriveLearningChain(input: LearningChainInput): LearningChainReport {
@@ -159,23 +159,44 @@ export function deriveLearningChain(input: LearningChainInput): LearningChainRep
     recordOn(raisedOn, `review:${row.findingClassKey}`, ref);
     reviewKeys.add(row.findingClassKey);
     const headRef = pullsByRef.get(ref)?.headRef ?? "";
-    if (row.taskId !== null && row.taskId !== PR_PENDING_PLACEHOLDER.taskId && !usesUntaskedReviewMetadata(row.taskId, headRef)) {
+    const taskId = row.taskId;
+    // A generated review key is recognizable from the ledger even if the PR cache is empty.
+    if (taskId !== null && taskId !== PR_PENDING_PLACEHOLDER.taskId && !usesUntaskedReviewMetadata(taskId, headRef)
+      && !usesUntaskedReviewMetadata(taskId, `run-${taskId}-0`)) {
       const tasks = tasksByPr.get(ref);
-      if (tasks) tasks.add(row.taskId); else tasksByPr.set(ref, new Set([row.taskId]));
+      if (tasks) tasks.add(taskId); else tasksByPr.set(ref, new Set([taskId]));
     }
   }
 
   const chains: LearningChainEntry[] = [];
   const lessonedReviewKeys = new Set<string>();
+  const firstMergeByTask = new Map<string, LearningChainPull>();
+  const merges = pulls.filter((pull) => pull.mergedAt !== null && Number.isFinite(Date.parse(pull.mergedAt)))
+    .sort((a, b) => Date.parse(a.mergedAt!) - Date.parse(b.mergedAt!) || prRef(a.repo, a.number).localeCompare(prRef(b.repo, b.number)));
+  for (const pull of merges) for (const id of pull.trailerTaskIds) {
+    if (!firstMergeByTask.has(id)) firstMergeByTask.set(id, pull);
+  }
+  // Several filed tasks can name the same origin. Prefer the first implemented task,
+  // and choose by task ID for the origin's row if the merge facts tie or are absent.
+  const origins = new Map<string, { task: LearningChainTask; taskIds: Set<string>; lesson: NonNullable<ReturnType<typeof lessonClassOf>>;
+    merge: LearningChainPull | undefined; mergeTime: number }>();
   for (const task of input.tasks ?? []) {
-    const lesson = lessonClassOf(task.origin);
+    const origin = task.origin ?? "";
+    const lesson = lessonClassOf(origin);
     if (!lesson) continue;
+    const merge = firstMergeByTask.get(task.id);
+    const mergeTime = merge === undefined ? Infinity : Date.parse(merge.mergedAt!);
+    const prior = origins.get(origin);
+    const taskIds = prior?.taskIds ?? new Set<string>();
+    taskIds.add(task.id);
+    if (prior === undefined || mergeTime < prior.mergeTime || (mergeTime === prior.mergeTime && task.id.localeCompare(prior.task.id) < 0)) {
+      origins.set(origin, { task, taskIds, lesson, merge, mergeTime });
+    }
+  }
+  for (const [origin, { task, taskIds, lesson, merge }] of origins) {
     if (lesson.kind === "review") lessonedReviewKeys.add(lesson.key);
     const evidencePrs = lesson.kind === "ci" && task.ci_learning_prs ? { evidencePrs: [...task.ci_learning_prs] } : {};
-    const merge = pulls
-      .filter((pull) => pull.mergedAt !== null && Number.isFinite(Date.parse(pull.mergedAt)) && pull.trailerTaskIds.includes(task.id))
-      .sort((a, b) => Date.parse(a.mergedAt!) - Date.parse(b.mergedAt!))[0];
-    const base = { class: lesson.class, kind: lesson.kind, taskId: task.id, origin: task.origin! };
+    const base = { class: lesson.class, kind: lesson.kind, taskId: task.id, origin };
     if (merge === undefined) {
       chains.push({ ...base, verdict: "unmeasurable", evidence: { reason: "task-not-merged", exposedPrs: 0, recurredPrs: [], ...evidencePrs } });
       continue;
@@ -184,12 +205,12 @@ export function deriveLearningChain(input: LearningChainInput): LearningChainRep
     // or the class itself was raised there (a recurrence is evidence even from a partial read).
     const observed = observedOn.get(lesson.kind === "review" ? "review" : lesson.class);
     const raised = raisedOn.get(lesson.class) ?? new Set<string>();
-    const exposed = pulls.filter((pull) => opensAfterMerge(pull, merge, task.id)
+    const exposed = pulls.filter((pull) => opensAfterMerge(pull, merge, taskIds)
       && (observed?.has(prRef(pull.repo, pull.number)) || raised.has(prRef(pull.repo, pull.number))));
     const recurredPrs = exposed.filter((pull) => raised.has(prRef(pull.repo, pull.number)))
       .sort((a, b) => a.number - b.number).map((pull) => `${pull.repo}#${pull.number}`);
     const verdict: LearningChainVerdict = recurredPrs.length > 0 ? "recurred" : exposed.length > 0 ? "held" : "unmeasurable";
-    const anyLaterPr = pulls.some((pull) => opensAfterMerge(pull, merge, task.id));
+    const anyLaterPr = pulls.some((pull) => opensAfterMerge(pull, merge, taskIds));
     chains.push({ ...base, mergedAt: merge.mergedAt!, mergedPr: `${merge.repo}#${merge.number}`, verdict,
       evidence: { ...(verdict === "unmeasurable" ? { reason: anyLaterPr ? "no-observed-class-exposure" as const
         : "no-pr-opened-after-merge" as const } : {}),

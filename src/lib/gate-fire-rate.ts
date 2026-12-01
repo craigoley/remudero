@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 
 import { writeAtomic } from "./fs-race-safe.js";
-import { collectCiFailureCorpus, type CiFailureCorpus, type CiFailureCorpusInput, type CorpusPr } from "./ci-failure-corpus.js";
+import { collectCiFailureCorpus, type CiFailureCorpusInput, type CorpusPr } from "./ci-failure-corpus.js";
 import { REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, dedupeRollupByLatestAttempt } from "./sweep.js";
 
 /**
@@ -131,7 +131,7 @@ export function recordGateFireRates(
   stateDir: string,
   write: (step: string, extra: Record<string, unknown>) => void,
   atIso: string,
-  lessonEvidence?: { corpus: Pick<CiFailureCorpus, "pairs">; window: Pick<CiFailureCorpusInput, "prs"> },
+  lessonWindow?: Pick<CiFailureCorpusInput, "prs">,
 ): void {
   if (report.status === "measured") {
     for (const g of report.gates) {
@@ -152,19 +152,26 @@ export function recordGateFireRates(
   // act on yesterday's apparently current "never fired" gate after today's corpus was truncated.
   mkdirSync(stateDir, { recursive: true });
   writeAtomic(gateFireRatesPath(stateDir), JSON.stringify({ measuredAt: atIso, ...report }, null, 2) + "\n");
-  const lessons = new Map<string, { failed: Set<number>; observed: Set<number> }>();
+  const lessons = new Map<string, { failed: Map<number, number>; observed: Map<number, number> }>();
   const evidenceFor = (gate: string) => {
     let entry = lessons.get(gate);
-    if (!entry) lessons.set(gate, entry = { failed: new Set(), observed: new Set() });
+    if (!entry) lessons.set(gate, entry = { failed: new Map(), observed: new Map() });
     return entry;
   };
-  for (const { gate, pr } of lessonEvidence?.corpus.pairs ?? []) evidenceFor(gate).failed.add(pr);
-  for (const pr of lessonEvidence?.window.prs ?? []) {
-    if (pr.commits.some((commit) => commit.rollup === undefined)) continue;
-    for (const commit of pr.commits) for (const entry of dedupeRollupByLatestAttempt(commit.rollup!)) {
+  const measuredAt = Date.parse(atIso);
+  for (const pr of lessonWindow?.prs ?? []) {
+    const complete = pr.commits.every((commit) => commit.rollup !== undefined);
+    for (const commit of pr.commits) for (const entry of dedupeRollupByLatestAttempt(commit.rollup ?? [])) {
       const gate = gateOf(entry);
-      // Merge eligibility also accepts skipped and neutral. Exposure requires the gate actually ran.
-      if (gate && stateOf(entry) === "SUCCESS") evidenceFor(gate).observed.add(pr.number);
+      const started = Date.parse(entry.startedAt ?? "");
+      if (!gate || !Number.isFinite(started) || started > measuredAt) continue;
+      const state = stateOf(entry);
+      // A recorded failure is positive evidence even with a partial history. A held
+      // lesson requires an observed execution and a fully readable commit history.
+      const kind = REQUIRED_CHECK_FAIL.has(state) ? "failed" : complete && state === "SUCCESS" ? "observed" : undefined;
+      if (kind === undefined) continue;
+      const runs = evidenceFor(gate)[kind];
+      runs.set(pr.number, Math.max(runs.get(pr.number) ?? started, started));
     }
   }
   write("gate.fire_rates", {
@@ -174,8 +181,8 @@ export function recordGateFireRates(
     gates: report.gates.length,
     never_fired: report.neverFired,
     always_fired: report.alwaysFired,
-    ...(lessonEvidence === undefined ? {} : { lesson_checks: [...lessons].map(([gate, { failed, observed }]) =>
-      ({ gate, failed_prs: [...failed], observed_prs: [...observed] })) }),
+    ...(lessonWindow === undefined ? {} : { lesson_checks: [...lessons].map(([gate, { failed, observed }]) =>
+      ({ gate, failed_runs: [...failed], observed_runs: [...observed] })) }),
   });
 }
 

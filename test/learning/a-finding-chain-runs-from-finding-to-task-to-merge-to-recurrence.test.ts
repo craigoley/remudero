@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { collectCiFailureCorpus, type CorpusPr } from "#src/lib/ci-failure-corpus.js";
+import { readCiPrGraphql } from "#src/lib/ci-learning-graphql.js";
 import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand, readFieldTrialsLedger } from "#src/lib/field-trials-flow.js";
 import { emptyRepoStore, type GithubPull, type GithubRepoStore } from "#src/lib/field-trials-github.js";
 import { measureGateFireRates, recordGateFireRates } from "#src/lib/gate-fire-rate.js";
@@ -59,9 +60,9 @@ const gateRed = (pr: number, ts: string, check = "unit-tests", repo = REPO) => (
 /** A review-unmet fix round: fix.dispatch with no CI failures read. It observes no CI outcome. */
 const reviewRound = (pr: number, ts: string) => ({ ...gateRed(pr, ts), ci_failures: [], unmet_count: 1 });
 
-function checked(number: number, checks: Record<string, string>): CorpusPr {
+function checked(number: number, checks: Record<string, string>, startedAt = T(7)): CorpusPr {
   return { number, commits: [{ sha: `sha-${number}`, rollup: Object.entries(checks).map(([name, conclusion]) =>
-    ({ name, status: "COMPLETED", conclusion })) }] };
+    ({ name, status: "COMPLETED", conclusion, startedAt })) }] };
 }
 
 /** review-findings.ts's review.finding as the real writer emits it. */
@@ -113,7 +114,7 @@ async function runFieldTrials({ shards = { "W1-LESSON.yaml": LESSON_SHARD, "W1-P
       if (label === "core" && ciPrs) {
         const window = { prs: ciPrs };
         recordGateFireRates(measureGateFireRates(window), dir, (step, row) => receipts.push({ ts: T(15), step, ...row }),
-          T(15), { corpus: collectCiFailureCorpus(window), window });
+          T(15), window);
       }
       writeLedger([...list, ...receipts], { dir });
       args.push("--ledger", `${label}=${dir}`);
@@ -151,6 +152,20 @@ test("W1-T15383 criterion 1: a chain's recurrence window opens at the lesson tas
   assert.equal(chain!.evidence.exposedPrs, 1, "only PR 110 opened after the merge");
   assert.deepEqual(chain!.evidence.recurredPrs, [], "PR 105 predates the merge and is not a recurrence");
   assert.equal(chain!.verdict, "held");
+
+  const sharedOrigin = "ci-learning:5289:ci-gate";
+  const duplicateShards = {
+    "W1-T3539.yaml": taskShard("W1-T3539", sharedOrigin, [5289]),
+    "W1-T3589.yaml": taskShard("W1-T3589", sharedOrigin, [5289]),
+  };
+  const duplicates = await runFieldTrials({ shards: duplicateShards, rows: core([gateRed(109, T(7), "ci-gate")]),
+    pulls: { [REPO]: [pull(107, T(3), { mergedAt: T(5), trailerTaskIds: ["W1-T3589"] }),
+      pull(109, T(6), { mergedAt: T(8), trailerTaskIds: ["W1-T3539"] })] } });
+  assert.deepEqual(duplicates.chain.chains.map((row) => [row.origin, row.taskId, row.mergedPr, row.verdict]),
+    [[sharedOrigin, "W1-T3589", `${REPO}#107`, "unmeasurable"]]);
+  const notImplemented = await runFieldTrials({ shards: duplicateShards, rows: core([]), pulls: { [REPO]: [] } });
+  assert.deepEqual(notImplemented.chain.chains.map((row) => [row.origin, row.taskId, row.verdict]),
+    [[sharedOrigin, "W1-T3539", "unmeasurable"]]);
 
   // The same gate red on a PR opened after the merge — named only by the real writer's repair_pr_url — is a recurrence,
   // wherever its number sits.
@@ -229,6 +244,12 @@ test("W1-T15383 criterion 2: a review finding class recurring on another task's 
     shards: plainOnly, rows: core([finding(201, T(2), "W1-A", first), finding(202, T(3), "PR-pending", second)]) });
   assert.equal(pending.chain.reviewClassesSeen, 1);
   assert.equal(pending.chain.unlessonedRecurringReviewClasses, 0);
+  for (const cache of [[], [pull(201, T(2), { headRef: "run-RETRO-123" }), pull(202, T(3), { headRef: "run-RETRO-456" })]]) {
+    const retro = await runFieldTrials({ pulls: { [REPO]: cache }, shards: plainOnly,
+      rows: core([finding(201, T(2), "RETRO-123", first), finding(202, T(3), "RETRO-456", second)]) });
+    assert.equal(retro.chain.reviewClassesSeen, 1);
+    assert.equal(retro.chain.unlessonedRecurringReviewClasses, 0);
+  }
   for (const secondFinding of [finding(201, T(3), "W1-B", second, 1), finding(202, T(3), null, second, 1)]) {
     const ambiguous = await runFieldTrials({ pulls, shards: plainOnly, rows: core([finding(201, T(2), "W1-A", first), secondFinding]) });
     assert.equal(ambiguous.chain.unlessonedRecurringReviewClasses, 0);
@@ -294,6 +315,20 @@ test("W1-T15383 criterion 3: an unmerged lesson task is unmeasurable not held", 
 
   // A partial ledger read cannot stand behind held either — but a recurrence it did see is still a recurrence.
   const ciPrs = [checked(110, { "unit-tests": "SUCCESS" })];
+  const fromGraphql = async (startedAt: string, conclusion: string) => ({ number: 110,
+    commits: await readCiPrGraphql("acme", "core", 110, async () => ({
+      data: { repository: { pullRequest: { commits: { pageInfo: { hasNextPage: false }, nodes: [{ commit: {
+        oid: "sha-reused-on-pr-110", statusCheckRollup: { contexts: { pageInfo: { hasNextPage: false }, nodes: [{
+          __typename: "CheckRun", name: "unit-tests", status: "COMPLETED", conclusion, startedAt, completedAt: T(7),
+        }] } },
+      } }] } } } },
+    })) });
+  for (const [startedAt, conclusion] of [[T(4), "SUCCESS"], [T(5, 12), "SUCCESS"], [T(4), "FAILURE"]] as const) {
+    const stale = await runFieldTrials({ pulls: later, rows: core([]), ciPrs: [await fromGraphql(startedAt, conclusion)] });
+    assert.equal(stale.chain.chains[0]!.evidence.reason, "no-observed-class-exposure");
+  }
+  const fresh = await runFieldTrials({ pulls: later, rows: core([]), ciPrs: [await fromGraphql(T(6), "SUCCESS")] });
+  assert.equal(fresh.chain.chains[0]!.verdict, "held");
   for (const conclusion of ["SKIPPED", "NEUTRAL"]) {
     const skipped = await runFieldTrials({ pulls: later, rows: core([]), ciPrs: [checked(110, { "unit-tests": conclusion })] });
     assert.equal(skipped.chain.chains[0]!.evidence.reason, "no-observed-class-exposure");
