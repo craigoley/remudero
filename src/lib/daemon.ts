@@ -37,6 +37,7 @@ import type {
   MeasurementCadenceChildRunner,
   MeasurementCadenceDecision,
   MeasurementCadenceRunResult,
+  WipeTestCadenceChildRunner,
   WipeTestCadenceDecision,
   WipeTestCadenceRunResult,
 } from "./measurement-cadence.js";
@@ -2136,6 +2137,7 @@ export interface DaemonDeps {
   /** W1-T2659's wipe-test cadence rung. It spends by dispatching one generated sandbox subject
    *  through both arms, so the loop checks it after dispatch governors and paces it independently. */
   checkWipeTestCadence?: () => WipeTestCadenceDecision;
+  wipeTestCadenceChild?: WipeTestCadenceChildRunner;
   /** Runs the selected wipe-test pair. A preflight or target refusal is a `wipetest.cadence.refused`
    *  row, not a skipped tick and not a synthetic pair. */
   runWipeTestCadence?: (
@@ -8016,9 +8018,51 @@ export async function runDaemon(
     }
     return false;
   }, false);
+  const wipeTestCadenceChild = deps.wipeTestCadenceChild;
+  let wipeTestChildSettling = false;
+  const startWipeTestCadenceChild = (
+    child: WipeTestCadenceChildRunner,
+    decision?: Extract<WipeTestCadenceDecision, { fire: true }>,
+  ): void => {
+    let outcome: ReturnType<WipeTestCadenceChildRunner["start"]>;
+    const decisionFields = { seq: decision?.seq, subject: decision?.subject.id, factor: decision?.factor };
+    try {
+      outcome = child.start(decision
+        ? { fire: true, input: { decision, firedAt: daemonClock.iso() } }
+        : { fire: false });
+    } catch (e) {
+      log("wipetest.cadence.refused", { ...decisionFields, reason: String((e as Error)?.message ?? e) });
+      return;
+    }
+    if (outcome.kind === "none") return;
+    log("wipetest.child", {
+      outcome: outcome.kind, run_id: outcome.runId, pid: outcome.pid, attempt: outcome.attempt, reason: decision?.reason,
+      previous_run_id: outcome.previous?.runId, previous_pid: outcome.previous?.pid,
+      previous_rule: outcome.previous?.rule, previous_detail: outcome.previous?.detail, previous_cause: outcome.previous?.cause,
+    });
+    if (!outcome.settled) return;
+    wipeTestChildSettling = true;
+    void outcome.settled.then((result) => {
+      if (result.status === "refused") {
+        log("wipetest.cadence.refused", {
+          reason: result.reason ?? "wipe-test cadence refused", child_run_id: outcome.runId,
+          seq: result.seq, subject: result.subject.id, factor: result.factor,
+        });
+      }
+    }).catch((e: unknown) => log("wipetest.cadence.refused", {
+      ...decisionFields, reason: String((e as Error)?.message ?? e), child_run_id: outcome.runId,
+    }))
+      .finally(() => { wipeTestChildSettling = false; });
+  };
+
   const wipeTestRung = rungFlight(function* (): RungSteps<boolean> {
     // Wipe-test is policy-gated and spends like retro/auto-triage; its own marker prevents sibling throttling.
     // The pair core records measurements; this rung records fired/skipped/refused clock evidence (W1-T2659).
+    if (wipeTestChildSettling) return false;
+    if (wipeTestCadenceChild?.pending()) {
+      startWipeTestCadenceChild(wipeTestCadenceChild);
+      return false;
+    }
     if (deps.checkWipeTestCadence) {
       let decision: WipeTestCadenceDecision | undefined;
       try {
@@ -8040,7 +8084,9 @@ export async function runDaemon(
           factor: decision.factor,
           ...wipeTestCadenceEvidenceFields(decision),
         });
-        if (deps.runWipeTestCadence) {
+        if (wipeTestCadenceChild) {
+          startWipeTestCadenceChild(wipeTestCadenceChild, decision);
+        } else if (deps.runWipeTestCadence) {
           try {
             const result = (yield deps.runWipeTestCadence(decision)) as Awaited<ReturnType<NonNullable<typeof deps.runWipeTestCadence>>>;
             if (result.status === "refused") {

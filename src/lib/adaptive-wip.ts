@@ -12,8 +12,9 @@
  *    so a queue that is draining fast admits more work (Little's law: WIP follows throughput).
  *  - HOST HEADROOM tightens it: below a comfortable available-memory fraction the bound scales down
  *    continuously; an unreadable reading leaves the bound unscaled and is ledgered as unread.
- * The base `policy.wipLimit` stays the starting point; {@link WIP_BOUND_BACKSTOP_MULTIPLE} is a
- * SAFETY BACKSTOP only, never the mechanism.
+ * The base `policy.wipLimit` stays the starting point. W1-T15399 — NO COUNT CAP ABOVE IT (operator ruling 2026-11-30,
+ * "Yes, remove the 3x cap"): the 3x backstop is gone. Memory, not a count, is the limit: every build start still passes
+ * the enforced memory admission (host-memory-admission.ts, class implement) and the lane governor's container projection.
  */
 import { existsSync, readFileSync, statSync } from "node:fs";
 
@@ -22,8 +23,6 @@ import { LEDGER_ROTATION_LOCK_SUFFIX } from "./ledger-path.js";
 import { ledgerLivePath, readLedgerUnionRecords } from "./ledger-union.js";
 import { BLOCKER_SLO_MS, type PrBlocker } from "./pr-blocker.js";
 
-/** BACKSTOP ONLY: the adaptive bound never exceeds this multiple of the base limit. */
-export const WIP_BOUND_BACKSTOP_MULTIPLE = 3;
 /** The available-memory fraction at and above which headroom does not scale the bound. */
 export const WIP_HEADROOM_COMFORT_FRACTION = 0.3;
 /** The smallest scale low headroom applies; the dispatch memory guard owns the hard stop. */
@@ -46,7 +45,7 @@ export interface AdaptiveWipInputs {
   headroomFraction?: number;
 }
 
-/** The adaptive bound: base plus trailing merges, scaled by headroom, capped by the backstop. */
+/** The adaptive bound: base plus trailing merges, scaled by headroom. No count caps it (W1-T15399). */
 export function adaptiveWipBound(inputs: AdaptiveWipInputs): number {
   const base = Math.max(1, inputs.baseLimit);
   const flowRoom = base + Math.max(0, inputs.trailingMergedCount ?? 0);
@@ -54,7 +53,7 @@ export function adaptiveWipBound(inputs: AdaptiveWipInputs): number {
   const scale = h === undefined || !Number.isFinite(h)
     ? 1
     : Math.min(1, Math.max(WIP_HEADROOM_MIN_SCALE, h / WIP_HEADROOM_COMFORT_FRACTION));
-  return Math.min(Math.max(1, Math.floor(flowRoom * scale)), base * WIP_BOUND_BACKSTOP_MULTIPLE);
+  return Math.max(1, Math.floor(flowRoom * scale));
 }
 
 /** Each owned PR's latest `sweep.disposed` row, classed `parked`, or `ageing` once past its SLO; a PR with no row,
@@ -352,14 +351,60 @@ export function readMemoryHeadroomFraction(path = "/proc/meminfo"): number {
   return Number(available[1]) / Number(total[1]);
 }
 
+/** The daemon cgroup as {@link readDaemonHeadroomFraction} reads it: review-capacity.ts `DaemonCgroupMemoryReading`'s
+ *  shape, declared here so this module imports nothing from the lanes that import it. */
+export type DaemonCgroupHeadroomInput =
+  | { kind: "bounded"; highMib: number; workingSetMib: number }
+  | { kind: "unbounded" }
+  | { kind: "unread"; reason: string };
+
+/** Where a headroom fraction came from, and why it is not the cgroup's when it is not. */
+export interface HeadroomReading {
+  fraction: number;
+  source: "cgroup" | "host";
+  /** Why the host reading stood in: the cgroup reads `max` for memory.high, or could not be read. */
+  fallback?: string;
+}
+
+/**
+ * W1-T15395 — THE WIP BOUND SCALES ON THE POOL THAT THROTTLES. MEASURED 2026-11-27: the daemon cgroup sat at
+ * memory.current 18.7 GB over memory.high 17.5 GB for over 80 minutes while host MemAvailable still had room, because
+ * the kernel throttles at the cgroup's memory.high, not at the host's. The fraction is the daemon cgroup's free share
+ * under memory.high: (memory.high - working set) / memory.high, the working set being memory.current less
+ * inactive_file (review-capacity.ts `readDaemonCgroupMemory`). Only a cgroup that reads `max` or cannot be read hands
+ * over to the host MemAvailable/MemTotal read, and the reading names why. A host read that throws still throws, so
+ * {@link assembleAdaptiveQueueFlow} records it as unread, as before.
+ */
+export function readDaemonHeadroomFraction(
+  readCgroup: () => DaemonCgroupHeadroomInput,
+  readHost: () => number = () => readMemoryHeadroomFraction(),
+): HeadroomReading {
+  let cgroup: DaemonCgroupHeadroomInput;
+  try {
+    cgroup = readCgroup();
+  } catch (error) {
+    cgroup = { kind: "unread", reason: error instanceof Error ? error.message : String(error) };
+  }
+  if (cgroup.kind === "bounded" && cgroup.highMib === 0) {
+    return { fraction: 0, source: "cgroup" };
+  }
+  if (cgroup.kind === "bounded" && Number.isFinite(cgroup.highMib) && cgroup.highMib > 0 && Number.isFinite(cgroup.workingSetMib)) {
+    return { fraction: Math.max(0, cgroup.highMib - cgroup.workingSetMib) / cgroup.highMib, source: "cgroup" };
+  }
+  const fallback = cgroup.kind === "unbounded" ? "daemon cgroup memory.high reads max"
+    : cgroup.kind === "unread" ? `daemon cgroup unread: ${cgroup.reason}`
+    : `daemon cgroup memory.high ${String(cgroup.highMib)} MiB or its working set is invalid`;
+  return { fraction: readHost(), source: "host", fallback };
+}
+
 export interface AdaptiveQueueFlowInputs {
   lines: ReadonlyArray<Record<string, unknown>>;
   ownedPrNumbers?: readonly number[];
   nowMs: number;
   baseLimit: number;
   trailingMergedCount: number;
-  /** Throws (unreadable) or returns the fraction; the throw is recorded as an unread reading. */
-  readHeadroom: () => number;
+  /** Throws (unreadable) or returns the fraction, bare or with its source; the throw is recorded as an unread reading. */
+  readHeadroom: () => number | HeadroomReading;
 }
 
 export interface AdaptiveQueueFlow {
@@ -367,6 +412,10 @@ export interface AdaptiveQueueFlow {
   /** W1-T13990: the part of {@link stuckOwnedCount} a fix lane can move. Focus reads it; the WIP bound does not. */
   movableStuckOwnedCount: number;
   headroomFraction: number | undefined;
+  /** W1-T15395: which pool the fraction measures; absent when unread or when the reader named no source. */
+  headroomSource?: HeadroomReading["source"];
+  /** W1-T15395: why the host stood in for the daemon cgroup. */
+  headroomFallback?: string;
   headroomUnread: boolean;
   /** Why the headroom read failed, when it did — ledgered, so an unscaled bound is never silent. */
   headroomError?: string;
@@ -376,9 +425,13 @@ export interface AdaptiveQueueFlow {
 /** Everything the production dispatch gate hands {@link checkQueueGovernor} besides the counts. */
 export function assembleAdaptiveQueueFlow(inputs: AdaptiveQueueFlowInputs): AdaptiveQueueFlow {
   let headroomFraction: number | undefined;
+  let headroomSource: HeadroomReading["source"] | undefined;
+  let headroomFallback: string | undefined;
   let headroomError: string | undefined;
   try {
-    headroomFraction = inputs.readHeadroom();
+    const reading = inputs.readHeadroom();
+    if (typeof reading === "number") headroomFraction = reading;
+    else ({ fraction: headroomFraction, source: headroomSource, fallback: headroomFallback } = reading);
   } catch (error) {
     // Unread, never "plenty": the bound stays unscaled and the reason rides the ledger row.
     headroomError = error instanceof Error ? error.message : String(error);
@@ -393,6 +446,8 @@ export function assembleAdaptiveQueueFlow(inputs: AdaptiveQueueFlowInputs): Adap
     stuckOwnedCount,
     movableStuckOwnedCount,
     headroomFraction,
+    ...(headroomSource !== undefined ? { headroomSource } : {}),
+    ...(headroomFallback !== undefined ? { headroomFallback } : {}),
     headroomUnread: headroomError !== undefined,
     ...(headroomError !== undefined ? { headroomError } : {}),
     adaptiveBound: adaptiveWipBound({
