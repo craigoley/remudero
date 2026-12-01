@@ -172,7 +172,7 @@ function review(headSha: string, met: boolean): ReviewVerdict & { headSha: strin
 }
 
 /** One fix rung through the real runFixRung: the worker writes `after` (and commits it itself for `worker`). */
-async function fixRung(t: TestContext, kind: "harness" | "worker", after: string) {
+async function fixRung(t: TestContext, kind: "harness" | "worker", after: string, proofs: readonly string[] = []) {
   const branch = `run-${TASK}-1`;
   const repo = gitRepo({ scope: t, branch, kind: "assertion-drop-rung" });
   const put = (path: string, text: string) => writeFileSync(join(repo.dir, path), text);
@@ -187,7 +187,8 @@ async function fixRung(t: TestContext, kind: "harness" | "worker", after: string
   const pushes: string[] = [];
   const harnessCommits: string[] = [];
   await runFixRung({
-    taskId: TASK, runId: "assertion-drop-run", task: { id: TASK, title: "answer the finding", files: [TEST_FILE] },
+    taskId: TASK, runId: "assertion-drop-run", task: { id: TASK, title: "answer the finding", files: [TEST_FILE],
+      acceptance: proofs.map((proof) => ({ claim: "the PR's own proof", proof })) },
     prUrl: "https://github.com/craigoley/remudero/pull/21343", branch, worktreePath: repo.dir,
     initialSessionId: "initial", mount: MOUNT, settingsFile: join(repo.dir, "settings.json"),
     config: { root: repo.dir, workerProviders: { harnessCommitsFix: kind === "harness" } } as Config,
@@ -259,4 +260,51 @@ test("W1-T15553 criterion 2: a fix round that adds an assertion commits and push
   assert.equal(added.harnessCommits.length, 1);
   assert.deepEqual(added.pushes, added.harnessCommits);
   assert.equal(added.rows.some((row) => row.step === "fix.commit_refused"), false);
+});
+
+/** #21343's own proofs, verbatim: none is held by the file its round rewrote. */
+const PR_21343_PROOFS = [
+  "unit test: W1-T15382 criterion 1: each blocker class's deadline is the p95 of its own cleared dwell",
+  "unit test: W1-T15382 criterion 4: no SLO path carries a fixed time constant",
+];
+
+test("W1-T15553: a test file holding one of the PR's own acceptance proofs may be sharpened; every other main-held one may not", async (t) => {
+  const { repo, put, base } = seeded(t, "assertion-own-proof");
+  put(TEST_FILE, REWRITTEN);
+  // The #21343 replay: the PR's proofs name other tests, so the rewrite of main's assertion is still refused.
+  assert.equal(await readAssertionDropRefusal(repo.dir, base, undefined, PR_21343_PROOFS), refusal);
+  assert.equal(await readAssertionDropRefusal(repo.dir, base, undefined, ["grep: rotation in src/sweep.ts"]), refusal,
+    "a grep proof over another file exempts nothing");
+  // The PR's own proof lives here, by title or by path: the reviewer judges it, and the round may sharpen it (W1-T15206).
+  assert.equal(await readAssertionDropRefusal(repo.dir, base, undefined, ["unit test: rotation"]), undefined, "by title");
+  assert.equal(await readAssertionDropRefusal(repo.dir, base, undefined, [`unit test: \`${TEST_FILE}\``]), undefined, "by path");
+  assert.equal(await readAssertionDropRefusal(repo.dir, base, undefined, [`\`grep: legacy acted row in ${TEST_FILE}\``]), undefined,
+    "by the file a grep proof reads");
+  assert.equal(await readAssertionDropRefusal(repo.dir, base, undefined, ["unit test: test/rotation.test.ts"]), undefined,
+    "by a path the test has since moved from");
+  // Exempting one file leaves another file's main-held assertion refused.
+  const other = "test/sweep/other.test.ts";
+  repo.git("checkout", "-q", "main");
+  // Its text never holds the title "rotation": a title matches as a literal substring, as the proof executor reads it.
+  const archive = (text: string) => text.replaceAll("rotat", "archiv");
+  put(other, archive(BEFORE));
+  repo.git("add", "-A");
+  repo.git("commit", "-q", "-m", "main holds another test");
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  repo.git("checkout", "-q", "run");
+  repo.git("merge", "-q", "--no-edit", "main");
+  const merged = repo.git("rev-parse", "HEAD");
+  put(TEST_FILE, REWRITTEN);
+  put(other, archive(REWRITTEN));
+  assert.equal(await readAssertionDropRefusal(repo.dir, merged, undefined, ["unit test: rotation"]),
+    archive(refusal.replace(TEST_FILE, other)));
+});
+
+test("W1-T15553: a fix round sharpening the PR's own proof test pushes; with #21343's proofs the same round is refused", async (t) => {
+  const own = await fixRung(t, "harness", REWRITTEN, ["unit test: rotation"]);
+  assert.equal(own.harnessCommits.length, 1, JSON.stringify(own.rows.map((row) => row.step)));
+  assert.deepEqual(own.pushes, own.harnessCommits);
+  const replay = await fixRung(t, "harness", REWRITTEN, PR_21343_PROOFS);
+  assert.deepEqual(replay.pushes, []);
+  assert.ok(replay.rows.some((row) => row.step === "fix.commit_refused" && row.reason === refusal));
 });

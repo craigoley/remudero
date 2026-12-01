@@ -2720,7 +2720,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   const renameDodgeAt = async (base: string, head?: "HEAD") => {
     const input = await readRenameDodgeRound(opts.worktreePath, base, head);
     // W1-T15553: a round that removes or changes a main-held assertion is refused by the same commit and push hook.
-    return (input && await renameDodgeRefusal(input)) ?? await readAssertionDropRefusal(opts.worktreePath, base, head);
+    // The PR's own acceptance proof files are exempt: the reviewer judges them, and a round may sharpen them (W1-T15206).
+    return (input && await renameDodgeRefusal(input)) ?? await readAssertionDropRefusal(opts.worktreePath, base, head,
+      (opts.task.acceptance ?? []).flatMap(({ proof }) => typeof proof === "string" ? [proof] : []));
   };
   const readHostedProofs: HostedFixProofReader = opts.hostedProofReader ?? ((headSha, proofs) =>
     readHostedFixProofResults({ owner: opts.reviewBase.owner, repo: opts.reviewBase.repo, headSha, proofs }));
