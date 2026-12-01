@@ -183,6 +183,17 @@ test("W1-T15039 criterion 1 class: a return through a keyed reason table identif
   const computedIncident = await regress(repo, fixedKey, computedKey, selected);
   assert.equal(computedIncident.incident.offending?.sha, computedKey);
   assert.deepEqual(computedIncident.reverts, [computedKey]);
+
+  const shadowed = (table: string) => counts("reasonsByCount[input.criteriaCount]")
+    .replace(`{ 2: "${signature}" }`, table)
+    .replace("requiredSemanticRefusal(input)", "requiredSemanticRefusal(input, [{ reasonsByCount }] = [{ reasonsByCount: {} }], ...otherOptions)");
+  const shadowedBase = commit(repo, "read the reason table from a parameter (#254)", { [emitter]: shadowed("{}") });
+  const unusedTable = commit(repo, "edit the module table shadowed by the parameter (#255)", {
+    [emitter]: shadowed(`{ 2: "${signature}" }`),
+  });
+  const { requiredSemanticRefusal: readParameter } = await import(`${pathToFileURL(join(repo.dir, emitter)).href}?shadowed`);
+  assert.equal(readParameter({ required: true, planOnly: false, outcome: "success", criteriaCount: 2 }), undefined);
+  assert.equal(await findOffendingMerge(git, shadowedBase, unusedTable, [signature]), undefined);
 });
 
 test("W1-T15039 criterion 1 class: a Map lookup can withhold two complete verdicts", async (t) => {

@@ -1983,6 +1983,17 @@ function reviewerOutcomeEvidence(source: string, signature: readonly string[]): 
     outcomes.includes(value) ? statement : "return")).filter(Boolean).join("\n");
 }
 
+function policyBodyBindings(source: string): string[] {
+  const first = parseMappedReview(source)?.tree.body[0];
+  const statement = first?.type === "ExportNamedDeclaration" ? first.declaration : first;
+  const declaration = statement?.type === "VariableDeclaration" ? statement.declarations[0]?.init : statement;
+  if (declaration == null || !reviewFunction(declaration)) return [];
+  const parameters = declaration.params.flatMap(reviewBindingNames);
+  if (declaration.body.type !== "BlockStatement") return parameters;
+  const locals = reviewReturnScope(declaration.body, { bindings: new Map() });
+  return [...parameters, ...locals.bindings.keys()];
+}
+
 function semanticPolicyEmitterSpans(source: string, signature: readonly string[]): ReviewSourceSpan[] {
   const lines = stripComments(source, { keepLines: true }).split("\n");
   const constants = new Map(lines.flatMap((line, index) => {
@@ -2025,7 +2036,7 @@ function semanticPolicyEmitterSpans(source: string, signature: readonly string[]
       if (gate === undefined) outcomes.clear();
       else outcomes.add(gate[2]);
     }
-    const declarationNames = unit.names ?? [];
+    const localNames = new Set([...(unit.names ?? []), ...policyBodyBindings(code)]);
     for (const [offset, line] of body.slice(0, end).entries()) {
       if (line.trim() === "") continue;
       if (literals.length === 0 && /^\s*(?:verdicts|unable)\??:/.test(line)) continue;
@@ -2037,7 +2048,7 @@ function semanticPolicyEmitterSpans(source: string, signature: readonly string[]
         if (constant !== undefined) spans.push(constant);
       }
       for (const reference of maskLiterals(line).match(/(?<![\w$.])[A-Za-z_$][\w$]*/g) ?? []) {
-        if (!declarationNames.includes(reference)) references.add(reference);
+        if (!localNames.has(reference)) references.add(reference);
       }
       const at = unit.start + offset;
       spans.push({ start: at, end: at });
