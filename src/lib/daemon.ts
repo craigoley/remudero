@@ -1,5 +1,5 @@
 import { settledSpansByClass } from "./cost-anomaly.js";
-import { restartCycleLedgerRows, restartCycleRow } from "./restart-cycle.js";
+import { BLOCKED_ON_LOADED_CODE_STEP, blockedOnLoadedCodeRows, pendingIncidentFixes, restartCycleLedgerRows, restartCycleRow } from "./restart-cycle.js";
 import { createHash } from "node:crypto";
 import { GH_CHECK_IDENTITY_UNREADABLE } from "./poll-read-retry.js";
 import { computeFlowAllocation, createFlowAllocationReader, readFlowAllocationMode, type FlowAllocationReading } from "./flow-allocation.js";
@@ -158,6 +158,7 @@ import {
   drainDetachedSweepActions,
   abandonDetachedSweepAction,
   drainInFlightReviews,
+  holdReviewIntake,
   inFlightReviewCount,
   inboxDraftBatchesInFlight,
   inFlightReviewRunsNow,
@@ -215,7 +216,7 @@ import { DISPATCH_PICK_SCORED_STEP, isDispatchPickWait, queueDispatchRunStarts }
 import { reportRetirableWorktrees, type WorktreeRetireOptions } from "./worktree-retire.js";
 import { createGateObservationState, observeGate } from "./gate-observations.js";
 import { getHeapStatistics } from "node:v8";
-import { defaultLaneGovernorPorts, DISPATCH_LANE_CPU_CLASS, initialLaneCpuLearner, LANE_TARGET_STEP, laneTarget, laneTargetPayload, publishLaneCpuBound, publishLaneCpuClasses, readLaneCpu, relabelLaneCpu, REVIEW_LANE_CPU_CLASS, type LaneGovernorPorts, type LaneMemoryReading, type LaneTarget, type RunningLane } from "./lane-governor.js";
+import { defaultLaneGovernorPorts, DISPATCH_LANE_CPU_CLASS, initialLaneCpuLearner, LANE_TARGET_STEP, laneTarget, laneCpuHistoryChanged, laneCpuPayload, laneTargetPayload, publishLaneCpuBound, publishLaneCpuClasses, readLaneCpu, relabelLaneCpu, REVIEW_LANE_CPU_CLASS, type LaneGovernorPorts, type LaneCpuLearnerSource, type LaneMemoryReading, type LaneTarget, type RunningLane } from "./lane-governor.js";
 import type { LaneGovernorMode } from "./policy.js";
 import {
   createDaemonMemoryGovernor, createHeapShadow, heapSamplePath, installedHeapShadow, installHeapShadow, quantileOf, reclaimBeforeMemoryRestart, reclaimLedgerFields, type DaemonMemoryGovernor, type HeapShadowOptions,
@@ -914,6 +915,8 @@ export function staleBodyFindingsForTick(
 export function withheldReviewsSince(
   readLedgerLines: () => readonly string[],
   sinceMs: number,
+  /** W1-T15462: handed the lines this one read, so a second reader of the same decision scans nothing again. */
+  onRead?: (lines: readonly string[]) => void,
 ): { kind: "counted"; withheld: number; unreadable: number; unparseable: number } | { kind: "unreadable"; error: string } {
   let rawLedgerLines: readonly string[];
   try {
@@ -921,6 +924,7 @@ export function withheldReviewsSince(
   } catch (error) {
     return { kind: "unreadable", error: String((error as Error)?.message ?? error) };
   }
+  onRead?.(rawLedgerLines);
   let withheld = 0;
   let unreadable = 0;
   let unparseable = 0;
@@ -1979,6 +1983,9 @@ export interface DaemonDeps {
   /** W1-T14360: a task's declared `expedite` reason from the catalogs the daemon already holds, or undefined. Asked only
    *  for the tasks a pending commit's own Remudero-Task line names (`DeployWorthChange.tasks`); absent, no expedite. */
   taskExpedite?: (taskId: string) => string | undefined;
+  /** W1-T15462: the incident fingerprints a task's record declares it ends (`ends_incidents`), from the same catalogs as
+   *  {@link DaemonDeps.taskExpedite}. Asked only for a pending commit's tasks; absent, no blocked row is written. */
+  taskEndsIncidents?: (taskId: string) => readonly string[] | undefined;
   /** W1-T9631: the sha the boot checkout could not reach; defaults to the entrypoint's RMD_BOOT_CHECKOUT_BLOCKED. */
   bootCheckoutBlocked?: string;
   /** Consulted only when freshness reports an install is needed. Runs before the loop stops for
@@ -5934,7 +5941,17 @@ export async function runDaemon(
   // EVERY lane start or end samples first, so the interval it closes is credited to the lanes from before it (never the
   // set after a refill removed a finished build, nor a build interval a review ran inside), and the next interval opens
   // with the new set. Builds transition below; reviews through the sweep registry's hook, installed for this run.
+  // W1-T15426: a restart keeps what the last run learned; the open interval never carries over.
+  let laneCpuLearnerSource: LaneCpuLearnerSource = "fresh";
   let laneCpuLearner = initialLaneCpuLearner();
+  if (laneGovernorPorts?.loadCpuLearner) {
+    try { ({ learner: laneCpuLearner, source: laneCpuLearnerSource } = laneGovernorPorts.loadCpuLearner()); }
+    catch (error) {
+      // A load that throws is a fresh start that says why on every lane target row, never a refused boot.
+      laneCpuLearnerSource = `unreadable: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  }
+  let laneCpuSaveError: string | undefined;
   const laneCpuBuilds = new Set<string>();
   const runningCpuLanes = (starting?: string): RunningLane[] => {
     const builds = new Set(laneCpuBuilds);
@@ -5947,7 +5964,20 @@ export async function runDaemon(
   const sampleLaneCpu = (nowMs: number, closes = false, starting?: string): ReturnType<typeof readLaneCpu> | undefined => {
     if (!laneGovernorPorts) return undefined;
     const reading = readLaneCpu(laneCpuLearner, laneGovernorPorts, nowMs, runningCpuLanes(starting), closes);
+    const learned = laneCpuHistoryChanged(laneCpuLearner, reading.learner);
     laneCpuLearner = reading.learner;
+    if (learned && laneGovernorPorts.saveCpuLearner) {
+      try { laneGovernorPorts.saveCpuLearner(laneCpuLearner); laneCpuSaveError = undefined; }
+      catch (error) {
+        // An unsaved history costs only what the next restart would relearn; the lane target rows say the save failed.
+        const failed = error instanceof Error ? error.message : String(error);
+        // Recorded when it happens, not only buffered for the next target row: a save that fails on a run's LAST lane
+        // close (`--max 1`, ENOSPC) has no later row, and the daemon would exit with the failure unrecorded. Once per
+        // distinct failure, so a full disk names itself once rather than on every lane transition.
+        if (failed !== laneCpuSaveError) log(LANE_TARGET_STEP, { mode: laneGovernorMode, lane_cpu_save_failed: failed });
+        laneCpuSaveError = failed;
+      }
+    }
     publishLaneCpuBound(reading.bound);
     publishLaneCpuClasses(reading.learner);
     return reading;
@@ -5976,7 +6006,13 @@ export async function runDaemon(
         previous: laneTargetReading?.result.next, inFlight, memory, wipBound, cpuCount: laneGovernorPorts.cpuCount(), cpu: cpuReading.cpu, maxLanes: laneCount,
       });
       laneTargetReading = { atMs: nowMs, result };
-      log(LANE_TARGET_STEP, laneTargetPayload(result, { mode: laneGovernorMode, fixed: laneCount, inFlight }));
+      log(LANE_TARGET_STEP, {
+        ...laneTargetPayload(result, { mode: laneGovernorMode, fixed: laneCount, inFlight }),
+        // A governor with no CPU counter and no saved history has no learner to report: its row stays as it was.
+        ...(laneGovernorPorts.cpuUsageUsec !== undefined || laneGovernorPorts.loadCpuLearner !== undefined
+          ? laneCpuPayload(cpuReading.learner, laneGovernorPorts.cpuCount(), laneCpuLearnerSource) : {}),
+        ...(laneCpuSaveError !== undefined ? { lane_cpu_save_failed: laneCpuSaveError } : {}),
+      });
     }
     return laneGovernorMode === "enforce" ? laneTargetReading.result.target : Infinity;
   };
@@ -6041,14 +6077,24 @@ export async function runDaemon(
     for (const child of children.values()) child.detach?.();
     if (failures.length) throw new AggregateError(failures, "owned daemon cleanup failed");
   };
-  const summary = async (stopReason: DaemonStopReason, stopDetail?: string, reporting: SettlementReporting = createSettlementReporting()): Promise<DaemonSummary> => {
+  // W1-T15435: the exit's stop intake. Review refills close (as the stop drain's own close does) and light passes admit
+  // no review, together with the PR action pump below, all BEFORE the wait on a detached judge: a review settling while
+  // `rmd stop` waited on a judge refilled its lane and started a review the exit then lost (host review, 2026-12-01).
+  // In-flight reviews still drain. The hold lifts once the summary has settled.
+  const summary = async (stopReason: DaemonStopReason, stopDetail?: string, reporting?: SettlementReporting): Promise<DaemonSummary> => {
+    const releaseReviewIntake = holdReviewIntake(`daemon exiting (${stopReason}); review intake is closed`);
+    try { return await settleSummary(stopReason, stopDetail, reporting); }
+    finally { releaseReviewIntake(); }
+  };
+  const settleSummary = async (stopReason: DaemonStopReason, stopDetail?: string, reporting: SettlementReporting = createSettlementReporting()): Promise<DaemonSummary> => {
     const report = reporting.report;
     // W1-T15435: a run that ends for any reason but a decided restart waits for its detached lifetime-pressure judging,
     // so a bounded `rmd daemon --max N` never exits under a pending judge and drops its failed row. A restart leaves
     // the judging to its successor (W1-T14788): its selection re-signals every pressured task.
     // The wait shares the stop drain's bound; a judging still running past it is named, never silently cut.
-    // It runs AFTER the owned services close: the PR action pump open during the wait started a Console review queued
-    // after `rmd stop` (host review, 2026-12-01). A failed close still waits, then throws as before.
+    // It runs AFTER the stop intake: review intake is held by `summary`, and the owned services (the PR action pump among
+    // them) close first, since a pump open during the wait started a Console review queued after `rmd stop` (host review,
+    // 2026-12-01). A failed close still waits, then throws as before.
     const awaitDetachedJudging = async (): Promise<void> => {
       if (stopReason === "stale" || stopReason === "heap_pressure" || lifetimePressure.judging.size === 0) return;
       let bound: ReturnType<typeof setTimeout> | undefined;
@@ -6645,7 +6691,10 @@ export async function runDaemon(
     };
     // W1-T5476: a review withheld for stale reviewer code is the lag itself stalling the review lane. An
     // unreadable ledger is named on the row and leaves the count absent: unknown, never a zero.
-    const withheld = deps.readLedgerLines ? withheldReviewsSince(deps.readLedgerLines, staleAtMs) : undefined;
+    let ledgerLines: readonly string[] | undefined;
+    const withheld = deps.readLedgerLines ? withheldReviewsSince(deps.readLedgerLines, staleAtMs, (lines) => { ledgerLines = lines; }) : undefined;
+    // W1-T15462: the same read, for the blocked-on-loaded-code rows; unread is the withheld count's own error.
+    const ledgerRead = ledgerLines !== undefined ? { lines: ledgerLines } : withheld?.kind === "unreadable" ? { error: withheld.error } : undefined;
     const withheldReviews = withheld?.kind === "counted" ? withheld.withheld : undefined;
     const withheldEvidence =
       withheld === undefined
@@ -6669,7 +6718,7 @@ export async function runDaemon(
       threshold: bounds.threshold, ageHorizonMs: bounds.stalenessHorizonMs,
       loopOnlyHorizonMs: bounds.loopOnlyHorizonMs ?? bounds.stalenessHorizonMs, classSinceMs, stallShare });
     freshnessPressure = decision.state;
-    return { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds };
+    return { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds, ledgerRead };
   };
 
   const measureLoopStalls = (nowMs: number) => {
@@ -6685,12 +6734,36 @@ export async function runDaemon(
   let freshnessOutlook: { weight: number; staleSinceMs: number } | undefined;
   const freshnessPhases: { decision_to_latch?: number; lanes?: number; pre_exit_pass?: number; drain?: number;
     settle?: Record<string, number | Record<string, number>> } = {};
+  // W1-T15462: each recurrence, while stale, of an incident a pending fix declares it ends; written once per lifetime.
+  const blockedRecurrencesWritten = new Set<string>();
+  const blockedReadErrorsWritten = new Set<string>();
+  const noteBlockedOnLoadedCode = (freshness: Extract<DaemonFreshness, { stale: true }>,
+    read: { lines: readonly string[] } | { error: string } | undefined): void => {
+    if (!deps.taskEndsIncidents || read === undefined) return;
+    const fixes = pendingIncidentFixes(freshness.changes, deps.taskEndsIncidents);
+    if (fixes.length === 0) return;
+    if ("error" in read) {
+      // Unread is not "no recurrence": name it, once per distinct error, rather than write nothing.
+      if (!blockedReadErrorsWritten.has(read.error)) {
+        blockedReadErrorsWritten.add(read.error);
+        log("daemon.blocked_on_loaded_code_unreadable", { error: read.error, fix_task_ids: [...new Set(fixes.map((fix) => fix.taskId))] });
+      }
+      return;
+    }
+    for (const row of blockedOnLoadedCodeRows(read.lines, fixes, (sha) => changeFirstReadMs.get(sha))) {
+      const key = `${row.fingerprint}\u0000${row.until_ms}`;
+      if (blockedRecurrencesWritten.has(key)) continue;
+      blockedRecurrencesWritten.add(key);
+      log(BLOCKED_ON_LOADED_CODE_STEP, { ...row, code_sha: freshness.oldSha, origin_sha: freshness.newSha });
+    }
+  };
   const decideFreshness = (freshness: Extract<DaemonFreshness, { stale: true }>, lanes: readonly (string | undefined)[] = []): "restart" | "defer" => {
     const nowMs = daemonClock.now();
     observeFreshnessAdvance(freshness.newSha, nowMs, freshness.staleSinceMs, freshness.changes);
     const staleAtMs = staleSinceMs!;
     const stall = measureLoopStalls(nowMs);
-    const { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds } = scoreFreshness(freshness.changes, nowMs, lanes, stall.share);
+    const { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds, ledgerRead } = scoreFreshness(freshness.changes, nowMs, lanes, stall.share);
+    noteBlockedOnLoadedCode(freshness, ledgerRead);
     freshnessOutlook = { weight: decision.weight, staleSinceMs: staleAtMs };
     const expedite = deps.taskExpedite ? pendingExpedite(freshness.changes, deps.taskExpedite) : undefined;
     const coalesced = coalesceFreshnessRestart({

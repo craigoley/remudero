@@ -9,6 +9,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { after, test } from "node:test";
 
 import { createDetachedLifetimePressure, runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
+import {
+  DEFAULT_SWEEP_POLICY, drainInFlightReviews, inFlightReviewCount, runSweepLightPass, type OpenPrView, type SweepDeps,
+} from "#src/lib/sweep.js";
 import { loadPlan } from "#src/lib/plan.js";
 import type { Task } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
@@ -372,4 +375,68 @@ test("W1-T15435 no console PR action starts while a stop waits for a detached ju
   await done;
   assert.deepEqual(started, [], "the review queued after the stop never started");
   assert.equal(h.rows.some((row) => row.step === "console.pr_action_started"), false);
+});
+
+test("W1-T15435 a review settling while a stop waits for a detached judge starts no new review", async (t) => {
+  // Host review 2026-12-01 (C4): after `rmd stop` with a judge pending, the summary waited on the judge before the stop
+  // drain closed review refills, so a review settling in that wait refilled its lane and started a review the exit then
+  // lost. Four green PRs and two review lanes: reviews 1 and 2 run in this daemon process when the stop arrives.
+  const state = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15435-refill-`));
+  scratch.push(state);
+  const now = Date.now();
+  const prs: OpenPrView[] = [1, 2, 3, 4].map((n) => ({
+    prNumber: n, prUrl: `https://github.com/o/r/pull/${n}`, taskId: `W1-T${n}`, headSha: `head-${n}`, reviewState: "none",
+    checksState: "green", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
+    createdAt: new Date(now - (10 - n) * 60_000).toISOString(), lastActivityAt: new Date(now - n * 60_000).toISOString(),
+  }));
+  const gates = new Map(prs.map((pr) => [pr.prNumber, deferred<void>()]));
+  const started: number[] = [];
+  const finished: number[] = [];
+  const sweepRows: Array<Record<string, unknown>> = [];
+  const sweepDeps: SweepDeps = {
+    ledgerPath: join(state, "ledger.ndjson"), runId: "w1-t15435-refill", now: () => now,
+    readLedger: () => [], appendLine: (_path, row) => { sweepRows.push(row); }, readActiveWorkerCount: () => 0,
+    arm: () => {}, close: () => {}, dispatchFix: () => {}, escalate: () => {},
+    postReview: async (pr) => { started.push(pr.prNumber); await gates.get(pr.prNumber)!.promise; finished.push(pr.prNumber); },
+  };
+  t.after(async () => {
+    for (const gate of gates.values()) gate.resolve();
+    await drainInFlightReviews({ boundMs: 1_000 });
+  });
+  let judgeStarted = false;
+  const judge = deferred<void>();
+  const h = harness({ pressured: new Set(["A"]), judge: async () => {
+    judgeStarted = true;
+    await judge.promise;
+    throw new Error("judge refused after the stop");
+  } });
+  await waitFor(() => judgeStarted);
+  assert.ok(judgeStarted, "positive control: the judge is running when the stop arrives");
+  await runSweepLightPass(prs, sweepDeps, { ...DEFAULT_SWEEP_POLICY, reviewLanes: 2, reviewLaneMin: 1, reviewLaneMax: 2 });
+  await waitFor(() => started.length === 2);
+  assert.deepEqual(started, [1, 2], "positive control: the light pass admitted two reviews before the stop");
+  let returned = false;
+  const stopped = h.run.then((summary) => { returned = true; return summary; });
+  h.finish().catch(() => {});
+  await waitFor(() => h.rows.some((row) => row.step === "daemon.stop"));
+  assert.ok(h.rows.some((row) => row.step === "daemon.stop"), "positive control: the stop was recorded");
+  // Review 1 settles while the stop waits on the judge: its freed lane must not take review 3.
+  gates.get(1)!.resolve();
+  await waitFor(() => finished.includes(1));
+  for (let i = 0; i < 20; i++) await delay(1);
+  assert.deepEqual(finished, [1], "positive control: review 1 settled during the wait");
+  assert.equal(returned, false, "positive control: the stop is still waiting on the judge");
+  assert.deepEqual(started, [1, 2], "no review starts after the stop");
+  assert.deepEqual(sweepRows.filter((row) => row.step === "sweep.review_refilled"), [], "no sweep.review_refilled row after the stop");
+  // The judge throws; the in-flight review 2 still drains, and the stop returns.
+  judge.resolve();
+  await waitFor(() => h.rows.some((row) => row.step === "dispatch.lifetime_pressure.failed"));
+  gates.get(2)!.resolve();
+  const summary = await stopped;
+  assert.equal(summary.stopReason, "stopped", "positive control: the operator stop ended the run");
+  assert.deepEqual(finished, [1, 2], "the in-flight review drained normally");
+  assert.equal(inFlightReviewCount(), 0);
+  assert.deepEqual(started, [1, 2], "no review started at any point after the stop");
+  assert.deepEqual(h.rows.filter((row) => row.step === "dispatch.lifetime_pressure.failed").map((row) => [row.tasks, row.error]),
+    [[["A"], "judge refused after the stop"]], "the judge's throw still writes exactly one failed row naming its tasks");
 });
