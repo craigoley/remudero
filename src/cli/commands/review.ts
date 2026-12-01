@@ -2247,7 +2247,11 @@ export async function runReview(host: ReviewCommandHost, args: {
           ...(reviewerFields.routed_model || !reviewerAssignment ? {} : { routed_model: reviewerAssignment.selected.model }),
         });
         // W1-T12145: a calibration case starts no shadow judge; its spend would skip the pass's idle gate and cap.
-        if (!args.calibrationCase) await runShadowJudge({
+        // A clean first semantic sample is the only reviewer sample for this review. In
+        // particular, a shadow-sampler hit must not dispatch a second reviewer after a
+        // complete PASS. Keep the comparison on failing judgments, where the review is
+        // already continuing through the semantic settlement path.
+        if (!args.calibrationCase && candidateSemantic.includes(false)) await runShadowJudge({
           surface: "review", key: `${prUrl}:${headSha}:${decisionDigest}`,
           primaryMount: args.reviewerMount!, primaryDecision: candidateSemantic,
           primaryServedModel: reviewer.servedModel ?? reviewer.routedModel ?? null,
@@ -2289,7 +2293,10 @@ export async function runReview(host: ReviewCommandHost, args: {
               const extra = await askReviewer();
               samples.push(semanticSample(workerTranscript(extra), criteria.length, usable(extra)));
               sessions.push(extra.sessionId ?? null);
-              errors.push(usable(extra) ? null : String(extra.subtype));
+              errors.push(usable(extra) ? null : extra.apiError || extra.isError
+                ? [extra.apiError ? "api_error" : undefined, extra.isError ? "worker_error" : undefined,
+                  `subtype:${extra.subtype}`].filter(Boolean).join(";")
+                : String(extra.subtype));
             } catch (error) {
               if (error instanceof WorkerSpawnRetiredError) throw error;
               // An extra sample that could not run casts no vote; the first sample's evidence still stands.

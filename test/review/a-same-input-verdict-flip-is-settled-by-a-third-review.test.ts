@@ -25,9 +25,9 @@ const sample = (...failing: number[]) => [1, 2, 3].map((n) => failing.includes(n
 const PR21047_FIRST = sample(2);
 const PR21047_SECOND = sample(1);
 
-type Sample = string | Error | { subtype: string };
+type Sample = string | Error | { subtype: string; apiError?: boolean; isError?: boolean };
 
-async function review(t: TestContext, samples: Sample[], requireSemanticReview = true) {
+async function review(t: TestContext, samples: Sample[], requireSemanticReview = true, shadowSampled = false) {
   const repo = gitRepo({ scope: t, kind: "review-flip" });
   mkdirSync(join(repo.dir, "src"));
   writeFileSync(join(repo.dir, "src/marker.ts"), "export const ONE = 1;\nexport const TWO = 2;\nexport const THREE = 3;\n");
@@ -47,7 +47,7 @@ async function review(t: TestContext, samples: Sample[], requireSemanticReview =
     const candidate = `the markers are present (${n})`;
     const digest = reviewDecisionDigest({ headSha, diff, report: candidate, body: candidate, acceptance, declaredFiles: task.files });
     const decisionDigest = requiredSemanticDecisionDigest(digest, requireSemanticReview);
-    if (!shadowJudgeSampled(`review:${prUrl}:${headSha}:${decisionDigest}`)) {
+    if (shadowJudgeSampled(`review:${prUrl}:${headSha}:${decisionDigest}`) === shadowSampled) {
       report = candidate;
       break;
     }
@@ -76,7 +76,8 @@ async function review(t: TestContext, samples: Sample[], requireSemanticReview =
         if (answer instanceof Error) throw answer;
         const subtype = typeof answer === "string" ? "success" : answer.subtype;
         return { sessionId: `flip-${next}`, text: typeof answer === "string" ? answer : "", blocks: [], stderr: "", subtype,
-          exit: { kind: "exit", code: 0 }, isError: false, apiError: false, costUsd: 0, numTurns: 1,
+          exit: { kind: "exit", code: 0 }, isError: typeof answer === "object" && !(answer instanceof Error) ? answer.isError ?? false : false,
+          apiError: typeof answer === "object" && !(answer instanceof Error) ? answer.apiError ?? false : false, costUsd: 0, numTurns: 1,
           permissionDenials: [], childEnvKeys: [], model: "sonnet", effort: "high", provider: "claude",
           tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [], qualitySuspect: false } as WorkerResult;
       },
@@ -179,9 +180,12 @@ test("W1-T15413: each settled criterion carries history evidence from its majori
 });
 
 test("W1-T15413 criterion 3: a passing first sample posts with no extra sample", async (t) => {
-  const r = await review(t, [sample()]);
+  // Deliberately choose a production shadow-sampler hit: it must not dispatch another reviewer
+  // when the only semantic sample passes.
+  const r = await review(t, [sample()], true, true);
   assert.equal(r.spawns.length, 1);
   assert.equal(r.settled.length, 0);
+  assert.equal(r.rows.some((row) => row.step === "shadow_judge.paired" || row.step === "shadow_judge.unavailable"), false);
   assert.equal(r.verdict.state, "success");
   assert.equal(r.posted[0]?.state, "success");
 });
@@ -200,6 +204,12 @@ test("W1-T15413: an extra sample that cannot run casts no vote and the other two
   assert.equal(errored.posted.length, 0, "a criterion no majority failed never posts a failure");
   assert.equal(errored.verdict.verdictWithheld, "required-semantic-incomplete-verdicts");
   assert.ok(errored.rows.some((row) => row.step === "review.semantic_incomplete"), "the required-semantic gate withholds it");
+
+  const apiErrorAfterSuccessEnvelope = await review(t, [PR21047_FIRST,
+    { subtype: "success", apiError: true }, PR21047_FIRST]);
+  assert.deepEqual(apiErrorAfterSuccessEnvelope.settled[0]!.sample_errors,
+    [null, "api_error;subtype:success", null], "terminal API errors remain visible after a success envelope");
+  assert.deepEqual(apiErrorAfterSuccessEnvelope.settled[0]!.settled, ["pass", "fail", "pass"]);
 
   const retired = await review(t, [PR21047_FIRST, new WorkerSpawnRetiredError("drain")]);
   assert.equal(retired.verdict.state, "pending", "a retiring daemon still stands the review down");
