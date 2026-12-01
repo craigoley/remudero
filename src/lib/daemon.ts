@@ -1668,7 +1668,8 @@ export interface DaemonDeps {
   reloadPlan?: () => Plan | null | Promise<Plan | null>;
   /** Fresh merged predicate each call (re-derived from GitHub between iterations). */
   refreshMerged: (plan?: Plan) => MergedSet;
-  refreshMergedAsync?: (plan?: Plan) => Promise<MergedSet>;
+  /** Catalog reselection refreshes dispatch eligibility while preserving the tick's published review generation. */
+  refreshMergedAsync?: (plan?: Plan, purpose?: "catalog-reselection") => Promise<MergedSet>;
   /** W1-T14893: the lane refill's merged-set read, which may reuse the tick read published moments ago; absent, the refill reads through `refreshMergedAsync`. */
   refreshMergedForRefill?: (plan?: Plan) => Promise<MergedSet>;
   /** W1-T14644: where the last refreshMerged read's projection spent its time, handed over once; undefined when it measured nothing. */
@@ -9627,6 +9628,9 @@ export async function runDaemon(
     let tickContext: DispatchValueContext | undefined;
     let freshnessReadsAsync: boolean;
     let selfFreshness: DaemonFreshness | undefined;
+    let admitted: Task[];
+    let expeditePastWip: { task: Task; governor: QueueGovernorResult } | undefined;
+    let expediteLaunchCount = 0;
     let publicMergedBeforeRefresh: MergedSet | undefined;
     let autoTriageConsidered = false;
     const selectTickCatalog = (catalogPlan: Plan, mergedForCatalog: MergedSet, observation: OpsTaskDispatchRead): void => {
@@ -9646,7 +9650,7 @@ export async function runDaemon(
       return (async () => {
         publicMergedBeforeRefresh = isMerged;
         const mergedForCatalog = await tickTiming.probe("refreshMerged", () =>
-          deps.refreshMergedAsync ? deps.refreshMergedAsync(latest.plan) : deps.refreshMerged(latest.plan));
+          deps.refreshMergedAsync ? deps.refreshMergedAsync(latest.plan, "catalog-reselection") : deps.refreshMerged(latest.plan));
         selectTickCatalog(latest.plan, mergedForCatalog, latest.observation);
         tickTiming.noteRefreshMergedPhases(deps.takeRefreshMergedPhases?.());
         tickTiming.noteTickReadStages(deps.takeTickReadStages?.());
@@ -10231,24 +10235,22 @@ export async function runDaemon(
     // Freshness, branch, and live reads can yield while the ops source settles.
     if (restorePublicTickCatalog()) continue;
     const refresh = refreshTickOpsCatalog();
-    if (!refresh) {
-      refillDispatchOpts = dispatchOpts;
-      break;
+    if (refresh) {
+      await refresh;
+      continue;
     }
-    await refresh;
-    }
+    refillDispatchOpts = dispatchOpts;
     const opsPendingWait = waitForOpsDispatch(opsPendingHold);
 
     // The per-lane governor gate, adopted verbatim from `runDrainLanes`. A sequential loop taking its own
     // fresh reading per candidate — never one reading admitting the whole batch — so a ceiling crossed
     // between lanes refuses the later one without touching the earlier: the break stops ADMITTING and
     // never revokes a lane already admitted. At one candidate this runs exactly once (W1-T342, W1-T343).
-    const admitted: Task[] = [];
+    admitted = [];
     let deferredVerdict: DispatchGovernorVerdict | undefined;
     let withheldByOps = false;
     // W1-T15171: the one expedited start this tick admitted past the WIP hold, and the hold it passed.
-    let expeditePastWip: { task: Task; governor: QueueGovernorResult } | undefined;
-    let expediteLaunchCount = 0;
+    expeditePastWip = undefined;
     for (const t of dispatchSet) {
       if (hasChildTask(t.id)) { admitted.push(t); continue; }
       // W1-T15171: a fresh reading, as drain.ts takes it, so a pressure hold arriving since the tick gate still refuses.
@@ -10290,9 +10292,9 @@ export async function runDaemon(
       log("daemon.idle", { tick: ticks, poll_interval_ms: pollIntervalMs });
       sampleIdleLane(0, true, dispatchSet.length);
       claimStallStreak = 0;
-      if (await stopInterphaseReviewClock()) continue;
+      if (await stopInterphaseReviewClock()) continue dispatchCycle;
       await sleepIdleWithReviewDemand();
-      continue;
+      continue dispatchCycle;
     }
     if (admitted.length === 0) {
       noteBootFirstDispatch({ heldReason: `governor:${deferredVerdict!.kind}` });
@@ -10300,9 +10302,9 @@ export async function runDaemon(
       ticks++;
       logDispatchGovernorDefer(deferredVerdict!, ticks);
       sampleIdleLane(0, true, dispatchSet.length);
-      if (await stopInterphaseReviewClock()) continue;
+      if (await stopInterphaseReviewClock()) continue dispatchCycle;
       await sleepUntilSweepWake(pollIntervalMs);
-      continue;
+      continue dispatchCycle;
     }
 
     // The light-sweep ticker: while admitted lanes are unbounded and in flight, tick the restricted light
@@ -10323,7 +10325,10 @@ export async function runDaemon(
         // ticker below must own it — but the batch is dispatched and the wake is honoured at the
         // NEXT tick boundary. Every worker is cut a fresh worktree from origin/main HEAD anyway.
         const interphaseWakeSeen = await stopInterphaseReviewClock();
+        if (restorePublicTickCatalog()) continue;
         if (interphaseWakeSeen) log("daemon.dispatch.wake_deferred", { tasks: admitted.map((t) => t.id) });
+        break;
+    }
     // Concurrent dispatch: settle-all, never fail-fast, so a sibling lane's rejection can never abort another lane
     // in flight, and every lane's outcome is recorded before this tick decides anything (W1-T343). W1-T4416: a lane
     // that frees while a sibling runs refills from a FRESH read through the same gates; one lane never refills.
@@ -10748,7 +10753,8 @@ export async function runDaemon(
             const refillRead = revalidateRefillCatalog ? deps.refreshMergedAsync
               : deps.refreshMergedAsync && (deps.refreshMergedForRefill ?? deps.refreshMergedAsync);
             if (refillRead) {
-              return timing.probe("refreshMerged", () => refillRead(refillPlan)).then(
+              return timing.probe("refreshMerged", () =>
+                revalidateRefillCatalog ? refillRead(refillPlan, "catalog-reselection") : refillRead(refillPlan)).then(
                 (isMerged) => {
                   timing.noteRefreshMergedPhases(deps.takeRefreshMergedPhases?.());
                   timing.noteTickReadStages(deps.takeTickReadStages?.());

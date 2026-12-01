@@ -158,3 +158,37 @@ test("W1-T12358: a later tick serves only a read from that tick", async () => {
     }), 0);
   } finally { f.cleanup(); }
 });
+
+
+test("a supplemental catalog projection leaves the tick's PR views available to light review", async () => {
+  const f = fixture();
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  f.answers[1] = async (plan, n) => {
+    await pending;
+    const generation = f.generation(plan, n);
+    return { ...generation, facts: { ...generation.facts,
+      projection: [["OPS", { merged: true }]], openPrError: "supplemental PR views unavailable" } };
+  };
+  try {
+    assert.equal(await f.run(async (plan, deps) => {
+      await deps.refreshMergedAsync!(plan);
+      const projection = deps.refreshMergedAsync!({ ...plan }, "catalog-reselection");
+      try {
+        await deps.sweepLight!(BOOT);
+        assert.deepEqual(f.viewsSources(), ["tick_read"]);
+        assert.equal(f.ownReads(), 0);
+      } finally {
+        release();
+        assert.equal((await projection)("OPS"), true, "dispatch receives the supplemental eligibility");
+      }
+      await deps.sweepLight!(BOOT);
+      assert.deepEqual(f.viewsSources(), ["tick_read", "tick_read"]);
+      assert.equal(f.ownReads(), 0);
+      assert.equal(f.reads.length, 2);
+    }), 0);
+  } finally {
+    release();
+    f.cleanup();
+  }
+});

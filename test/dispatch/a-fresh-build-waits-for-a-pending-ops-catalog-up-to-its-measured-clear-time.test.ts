@@ -139,7 +139,7 @@ test("W1-T15197 criterion 1: pending holds measure through their next clear in t
     holdRow(HELD, -200, "still-pending"), `{"step":"${CLEARED}",`,
     JSON.stringify({ step: CLEARED, ts: "invalid", run_id: "still-pending" }),
   ];
-  assert.deepEqual(opsPendingHoldSpans(rows.reverse()), [200, 100, 100, 300, 100]);
+  assert.deepEqual(opsPendingHoldSpans(rows.reverse()), [1_000, 200, 100, 100, 300, 100]);
   assert.equal(opsPendingWaitDecision(100, 10, 109), "wait");
   assert.equal(opsPendingWaitDecision(100, 10, 110), "expired");
   assert.equal(opsPendingWaitDecision(0, 10, 10), "expired");
@@ -583,6 +583,49 @@ test("a revoked ops catalog re-offers public work on the same tick", async (t) =
       assert.deepEqual(startedAt, [1]);
       assert.equal(noStartPages, 0);
     });
+  }
+});
+
+test("disabling ops during the review clock handoff still offers public work in that tick", { timeout: 5_000 }, async () => {
+  const wake = createSweepWakeSignal();
+  let observation: OpsTaskDispatchRead = PENDING;
+  let projectedOps = false;
+  let queuedRevocation = false;
+  let tick = 0;
+  const startedAt: number[] = [];
+  try {
+    const result = await dispatch({
+      ops: () => observation,
+      onLog: step => { if (step === "daemon.tick") tick++; },
+      onStart: async () => { startedAt.push(tick); },
+      deps: {
+        sleep: () => nextTurn(),
+        sleepUntilSweepWake: wake.sleep,
+        acknowledgeSweepWake: wake.acknowledge,
+        sweep: async () => {},
+        sweepLight: async () => {},
+        refreshMergedAsync: async currentPlan => {
+          projectedOps = currentPlan?.byId.has(OPS) ?? false;
+          if (observation === PENDING) observation = COMPOSED;
+          return () => false;
+        },
+        checkFreshness: () => {
+          if (projectedOps && !queuedRevocation) {
+            queuedRevocation = true;
+            setImmediate(() => {
+              observation = OFF;
+              wake.close();
+            });
+          }
+          return { stale: false };
+        },
+      },
+    });
+    assert.ok(queuedRevocation);
+    assert.deepEqual(result.starts.map(row => row.id), [PUBLIC]);
+    assert.deepEqual(startedAt, [1]);
+  } finally {
+    wake.close();
   }
 });
 

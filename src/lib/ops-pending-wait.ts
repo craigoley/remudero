@@ -29,10 +29,10 @@ export function opsPendingHoldSpans(lines: readonly string[]): number[] {
       else pending.set(runId, [at]);
       continue;
     }
-    if (pendingOutcome && starts) {
+    if (starts) {
       for (const start of starts) spans.push(at - start);
     }
-    // A clear ends the recorded hold; only a pending clear supplies a sample.
+    // The next clear ends the pending starts even if a different refusal intervened.
     pending.delete(runId);
   }
   return spans;
