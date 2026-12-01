@@ -272,7 +272,9 @@ test("a source file renamed into plan/ carries its source path into the filing c
     () => files, createPlanFilingFileCache(), { missCap: 1 }).get(902344);
   assert.deepEqual(read, { state: "complete", cache: "miss",
     paths: ["plan/tasks.d/W1-T900332-plan-lane.yaml", "plan/notes/moved.ts", "src/lib/moved.ts"] });
-  const bad = hydratePlanFilingFiles("craigoley", "remudero", [{ number: 902345, headRefOid: HEAD }],
-    () => [{ filename: "plan/x.md", previous_filename: 7 }], createPlanFilingFileCache(), { missCap: 1 }).get(902345);
-  assert.deepEqual(bad, { state: "unreadable", reason: "malformed" });
+  for (const entry of [null, { filename: "" }, { filename: "plan/x.md", previous_filename: 7 }]) {
+    const bad = hydratePlanFilingFiles("craigoley", "remudero", [{ number: 902345, headRefOid: HEAD }],
+      () => [entry], createPlanFilingFileCache(), { missCap: 1 }).get(902345);
+    assert.deepEqual(bad, { state: "unreadable", reason: "malformed" });
+  }
 });

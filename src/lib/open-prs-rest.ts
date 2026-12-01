@@ -2087,8 +2087,12 @@ export function* hydratePlanFilingFilesSteps(
       const file = value && typeof value === "object" ? (value as RestPrFile) : undefined;
       // W1-T15331 C4: a rename's source path is part of what the PR changes, so a source file renamed into plan/
       // is never read as a plan-only filing. An absent `previous_filename` is the ordinary case.
-      const previous = file?.previous_filename;
-      if (!wellFormed(file?.filename) || (previous !== undefined && !wellFormed(previous))) {
+      if (file === undefined || !wellFormed(file.filename)) {
+        malformed = true;
+        break;
+      }
+      const previous = file.previous_filename;
+      if (previous !== undefined && !wellFormed(previous)) {
         malformed = true;
         break;
       }
