@@ -16,6 +16,9 @@ const branch = `run-${taskId}-1`;
 const importer = "src/importer.ts";
 const independentTest = "test/independent.test.ts";
 const missingSource = "src/lib/rule-suites.ts";
+const trackedCompanion = "src/lib/rule-options.ts";
+const companionBefore = "export const mode = 0;\n";
+const companionAfter = "export const mode = 1;\n";
 const sourceContent = "export const ruleSuites = [\"source-fixture\"];\n";
 const generatedDir = "docs";
 const baseline = posix.join(generatedDir, "docs-index.json");
@@ -37,6 +40,10 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
   if (unreachableRed) {
     mkdirSync(join(repo.dir, "test"));
     writeFileSync(join(repo.dir, independentTest), 'import { test } from "node:test";\ntest("independent", () => {});\n');
+  }
+  if (requested.includes(trackedCompanion)) {
+    mkdirSync(join(repo.dir, dirname(trackedCompanion)), { recursive: true });
+    writeFileSync(join(repo.dir, trackedCompanion), companionBefore);
   }
   repo.git("add", "-A");
   repo.git("commit", "-qm", "seed baseline");
@@ -65,7 +72,7 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
     const shard = `plan/tasks.d/${taskId}-fixture.yaml`;
     mkdirSync(join(repo.dir, dirname(shard)), { recursive: true });
     writeFileSync(join(repo.dir, "plan/tasks.yaml"), "[]\n");
-    writeFileSync(join(repo.dir, shard), `- id: ${taskId}\n  title: repair missing source\n  repo: remudero\n  type: implement\n  verify: auto\n  files: [${declared}, ${missingSource}]\n  acceptance:\n    - claim: repair missing source\n      proof: 'unit test: repair missing source'\n`);
+    writeFileSync(join(repo.dir, shard), `- id: ${taskId}\n  title: repair missing source\n  repo: remudero\n  type: implement\n  verify: auto\n  files: [${[declared, ...requested].join(", ")}]\n  acceptance:\n    - claim: repair missing source\n      proof: 'unit test: repair missing source'\n`);
     repo.git("add", "plan");
     repo.git("commit", "-qm", "merge scope amendment for missing source");
     repo.git("push", "-q", "origin", "main");
@@ -73,12 +80,14 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
 
     mkdirSync(join(repo.dir, dirname(missingSource)), { recursive: true });
     writeFileSync(join(repo.dir, missingSource), sourceContent);
+    if (requested.includes(trackedCompanion)) writeFileSync(join(repo.dir, trackedCompanion), companionAfter);
     await saveScopeAmendmentWork({
-      root: configRoot, worktreePath: repo.dir, taskId, prNumber: 7, amendmentNumber: 8, paths: [missingSource],
+      root: configRoot, worktreePath: repo.dir, taskId, prNumber: 7, amendmentNumber: 8, paths: requested,
     });
     unlinkSync(join(repo.dir, missingSource));
+    if (requested.includes(trackedCompanion)) writeFileSync(join(repo.dir, trackedCompanion), companionBefore);
     rows.push({ step: "fix.scope_amendment", task_id: taskId, pr_number: 7, head_sha: headSha,
-      outcome: "created", paths: [missingSource] });
+      outcome: "created", paths: requested });
   }
   const scopeAmendmentWritePorts: ProofAmendmentWritePorts = {
     repoDir: repo.dir, findShard: () => undefined, probeExisting: () => undefined,
@@ -215,6 +224,20 @@ test("W1-T10598 criterion 1: a missing source path lands after the scope amendme
   assert.equal(rows.find(row => row.outcome === "amendment_merged")?.recovery_status, "restored");
   assert.ok(rows.some(row => row.outcome === "amended-source-admitted"));
   assert.equal(rows.some(row => row.step === "fix.commit_refused"), false);
+});
+
+test("W1-T10598 criterion 1: a missing source and its tracked companion land under the same merged amendment", async t => {
+  const paths = [missingSource, trackedCompanion];
+  const { result, repo, headSha, rows, pushes } = await runRound(t, paths, [], importer, true);
+  assert.equal(result.outcome, "fixed", result.reason);
+  assert.equal(repo.git("ls-tree", headSha, "--", missingSource), "");
+  assert.equal(repo.git("show", `${headSha}:${trackedCompanion}`), companionBefore.trim());
+  assert.equal(repo.git("show", `HEAD:${missingSource}`), sourceContent.trim());
+  assert.equal(repo.git("show", `HEAD:${trackedCompanion}`), companionAfter.trim());
+  assert.deepEqual(rows.find(row => row.outcome === "amendment_merged")?.restored_paths, [...paths].sort());
+  assert.deepEqual(rows.find(row => row.outcome === "amended-source-admitted")?.paths, paths);
+  assert.deepEqual(pushes, [repo.git("rev-parse", "HEAD")]);
+  assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], pushes[0]);
 });
 
 test("W1-T10598 criterion 1: an unrelated red still reruns on the same head when the worker saves a generated repair", async t => {

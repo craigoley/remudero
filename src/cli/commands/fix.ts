@@ -2574,17 +2574,13 @@ export function fixPromptTemplate(evidence: FixEvidence, harnessCommits: boolean
 }
 
 function savedScopePathsAreCommitEligible(
-  worktreePath: string, head: string, paths: readonly string[], protectedPath: (path: string) => boolean,
+  worktreePath: string, paths: readonly string[], protectedPath: (path: string) => boolean,
   host: Pick<FixCommandHost, "GIT_UNTRACKED_FILES_ALL" | "hostWorktreeGitResult" | "workerChangedPaths">,
 ): boolean {
   const status = host.hostWorktreeGitResult(worktreePath, ["status", "--porcelain", "-z", "--no-renames", host.GIT_UNTRACKED_FILES_ALL]);
   if (status.status !== 0) return false;
   const changed = host.workerChangedPaths(status.stdout);
-  if (changed.some(protectedPath) || !paths.every(path => changed.includes(path))) return false;
-  const sourcePaths = paths.filter(path => !Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path));
-  if (sourcePaths.length === 0) return true;
-  const tree = host.hostWorktreeGitResult(worktreePath, ["ls-tree", "-z", head, "--", ...sourcePaths.map(path => `:(literal)${path}`)]);
-  return tree.status === 0 && tree.stdout.length === 0;
+  return !changed.some(protectedPath) && paths.every(path => changed.includes(path));
 }
 
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
@@ -5414,13 +5410,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let fixAction = admitUnfiledOwnDiff(admitOwnVerbRows(decideFixOutcomeAction(fixOutcome, { admitTests: admitFixTests, attribution: await attributeRed(fixOutcome) })));
     const protectedScopePath = (path: string) => isWorkflowPath(path) || isUngrantableInstrumentPath(path);
     // Attribution gets first say. Only a scope request that still needs action can use saved edits
-    // the commit path already permits. A new source file needs the exact locally merged amendment.
+    // the commit path already permits. Source paths must all be named in the locally merged amendment.
     const admittedSavedScope = fixAction.kind === "scope-needed" && fixHarnessOwnsGit && !fixResult.isError &&
       !unfiledScope && !proofRepairRound && currentMergeConflict === undefined &&
       baselineDiffFiles !== undefined && baselineDiffFiles.length > 0 && fixScopeRegime(opts.task.files, baselineDiffFiles) === "files" &&
       fixAction.paths.every(path => !protectedScopePath(path) && (Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path) ||
         (path.startsWith("src/") && mergedScopePaths.includes(path)))) &&
-      savedScopePathsAreCommitEligible(opts.worktreePath, priorHeadSha, fixAction.paths, protectedScopePath, host);
+      savedScopePathsAreCommitEligible(opts.worktreePath, fixAction.paths, protectedScopePath, host);
     if (admittedSavedScope && fixAction.kind === "scope-needed") {
       deps.log("fix.scope_amendment", {
         outcome: fixAction.paths.some(path => mergedScopePaths.includes(path)) ? "amended-source-admitted" : "regenerable-admitted",
