@@ -1,6 +1,6 @@
 // W1-T15396: a proof check or a push gate records the shadow memory verdict a build start records, and nothing waits.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -20,14 +20,20 @@ test("W1-T15396 criterion 1: a proof check or push gate start writes a memory_bu
       recordValidationShadow(workerClass, RESERVATION, {}, () => root);
     }
     const ledger = join(root, "state", "ledger.ndjson");
-    const shadow = readFileSync(ledger, "utf8").trim().split("\n").map(line => JSON.parse(line) as LedgerLine)
-      .filter(row => row.step === "memory_budget.shadow");
+    const allRows = readFileSync(ledger, "utf8").trim().split("\n").map(line => JSON.parse(line) as LedgerLine);
+    const shadow = allRows.filter(row => row.step === "memory_budget.shadow");
+    assert.deepEqual(allRows.map(row => row.step), ["memory_budget.shadow", "memory_budget.shadow"],
+      "validation verdicts do not append shadow summaries, errors, deferrals, or capacity rows");
     assert.deepEqual(shadow.map(row => row.worker_class), ["check-proof", "push-gate"], "one verdict row per start, in the start's own root's ledger");
     for (const row of shadow) {
       assert.equal(row.mode, "shadow", "validation classes stay shadow: the row is evidence, not a wait");
       assert.equal(row.reservation_id, "res-1");
       assert.equal(typeof row.would_admit, "boolean", "the row says whether enforcing would have made it wait");
     }
+    assert.equal(existsSync(join(root, "state", "container-pressure.json")), false,
+      "validation verdicts do not persist container pressure state");
+    assert.equal(existsSync(join(root, "state", "memory-calibration")), false,
+      "validation verdicts do not publish calibration state");
 
     const seen: unknown[] = [];
     const ran = withSyncChildReservation("check-proof", () => "proved", {

@@ -10,7 +10,7 @@
  */
 import { loadConfig } from "./config.js";
 import type { LearnedReservation } from "./host-memory-learning.js";
-import { recordShadowMemoryVerdict, type ShadowMemoryPorts } from "./host-memory-shadow.js";
+import { recordShadowMemoryVerdict, SHADOW_STEP, type ShadowMemoryPorts } from "./host-memory-shadow.js";
 import { appendLedger } from "./ledger.js";
 
 export type ValidationShadowClass = "check-proof" | "push-gate";
@@ -27,12 +27,22 @@ export function recordValidationShadow(
 ): void {
   if (reservation === undefined) return;
   try {
+    const write = ports.write ?? ((path, row) => appendLedger(path, row));
     recordShadowMemoryVerdict({
       workerClass,
       ...(reservation.id === undefined ? {} : { reservationId: reservation.id }),
       estimateMib: reservation.estimateMib,
       estimateSource: reservation.estimateSource,
       root: root(),
-    }, { write: (path, row) => appendLedger(path, row), ...ports });
+    }, {
+      ...ports,
+      // Validation starts contribute only the per-start verdict. The general recorder also emits summaries,
+      // diagnostics, deferral and capacity rows through this sink; none belong to this shadow-only observer.
+      write: (path, row) => { if (row.step === SHADOW_STEP) write(path, row); },
+      // The general recorder maintains calibration and container-pressure stores as side effects. Validation
+      // shadowing is evidence-only, so those persistence ports are deliberately inert here.
+      publishCalibration: () => {},
+      writeFile: () => {},
+    });
   } catch { /* Shadow evidence never stops a proof check or a push: a missed row is only a missed sample. */ }
 }
