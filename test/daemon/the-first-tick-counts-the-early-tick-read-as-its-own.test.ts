@@ -33,6 +33,7 @@ function fixture() {
   process.env.RMD_GH_SHARED_READ_GAP_MS = "0";
   const clock = { ms: Date.now() };
   const reads: unknown[] = [];
+  const purposes: Array<string | undefined> = [];
   const answers: Array<(plan: unknown, n: number) => Promise<unknown>> = [];
   const generation = (plan: unknown, n: number, publishedAtMs = clock.ms) => ({
     generation: n, source: "inline", publishedAtMs, settledAtMs: clock.ms,
@@ -65,14 +66,16 @@ function fixture() {
     wireSweepWake: () => ({ sleep: async () => "timeout", acknowledge: () => {}, close: () => {} }),
     startGitCredentialSocket: async () => undefined, startMemoryCensus: () => () => {},
     startReadPlane: (() => ({
-      read: async ({ plan }: { plan: unknown }) => {
+      read: async ({ plan, purpose }: { plan: unknown; purpose?: string }) => {
         reads.push(plan);
+        purposes.push(purpose);
         return answers[reads.length - 1]?.(plan, reads.length) ?? generation(plan, reads.length);
       },
       stop: async () => {},
     })) as never,
   };
-  return { clock, reads, answers, generation, ownReads,
+  return { clock, reads, purposes, answers, generation, ownReads,
+    status: () => JSON.parse(readFileSync(join(root, "state", "status.json"), "utf8")).tasks,
     firstTickSources: () => rows().filter((row) => row.step === "daemon.first_tick_read").map((row) => row.source),
     viewsSources: () => rows().filter((row) => row.step === "sweep_light.pre_review_timing").map((row) => row.views_source),
     run: (loop: (plan: Plan, deps: DaemonDeps) => Promise<void>) => daemonCommand(
@@ -157,4 +160,45 @@ test("W1-T12358: a later tick serves only a read from that tick", async () => {
       assert.deepEqual(f.firstTickSources(), ["early"], "later ticks write no first-tick row");
     }), 0);
   } finally { f.cleanup(); }
+});
+
+test("a supplemental catalog projection leaves the tick's PR views available to light review", async () => {
+  const f = fixture();
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  f.answers[1] = async (plan, n) => {
+    await pending;
+    const generation = f.generation(plan, n);
+    return { ...generation, facts: { ...generation.facts,
+      projection: [["OPS", { merged: true }], ["PUBLIC", { merged: false, indeterminate: true, prState: "OPEN", prNumber: 7 }]],
+      openPrError: "supplemental PR views unavailable" } };
+  };
+  try {
+    assert.equal(await f.run(async (plan, deps) => {
+      await deps.refreshMergedAsync!(plan);
+      const projection = deps.refreshMergedAsync!({ ...plan }, "catalog-reselection");
+      try {
+        await deps.sweepLight!(BOOT);
+        assert.deepEqual(f.viewsSources(), ["tick_read"]);
+        assert.equal(f.ownReads(), 0);
+      } finally {
+        release();
+        assert.equal((await projection)("OPS"), true, "dispatch receives the supplemental eligibility");
+      }
+      assert.equal(deps.isCreditIndeterminate?.("PUBLIC"), true);
+      assert.equal(deps.isOpenPr?.("PUBLIC"), 7);
+      deps.restorePublicDispatchProjection?.();
+      assert.equal(deps.isCreditIndeterminate?.("PUBLIC"), false);
+      assert.equal(deps.isOpenPr?.("PUBLIC"), undefined);
+      assert.deepEqual(f.status(), {}, "the supplemental projection never writes durable status");
+      await deps.sweepLight!(BOOT);
+      assert.deepEqual(f.viewsSources(), ["tick_read", "tick_read"]);
+      assert.equal(f.ownReads(), 0);
+      assert.equal(f.reads.length, 2);
+      assert.deepEqual(f.purposes, [undefined, "catalog-reselection"]);
+    }), 0);
+  } finally {
+    release();
+    f.cleanup();
+  }
 });
