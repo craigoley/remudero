@@ -592,18 +592,23 @@ export function applyRedesignSplit(
     return { refused: "the task has no parseable block-list acceptance:" };
   }
   const acceptancePair = document.contents.items[0].items.find((pair) => pair.key?.value === "acceptance");
-  if (acceptancePair === undefined || !isSeq(acceptancePair.value) || acceptancePair.value.flow) {
-    return { refused: "the task has no block-list acceptance:" };
+  if (acceptancePair === undefined || !isSeq(acceptancePair.value)) {
+    return { refused: "the task has no sequence acceptance:" };
   }
-  // Read the actual YAML sequence nodes instead of assuming their dash markers are indented four
-  // spaces. YAML permits the markers to align with `acceptance:`; node ranges keep each source
-  // item's original spelling, folding, indentation and line endings intact.
+  // Read the actual YAML sequence nodes instead of assuming block-list indentation or rejecting
+  // flow sequences. Node ranges keep each item's original spelling; flow-item comments live in
+  // the range's `after` portion and must travel with that item when the child list is rendered.
   const items: string[][] = [];
   for (const item of acceptancePair.value.items) {
     const range = item.range;
     if (range === null) return { refused: "the acceptance block is not one item per criterion" };
-    const lineStart = text.lastIndexOf("\n", range[0] - 1) + 1;
-    items.push([text.slice(lineStart, range[1]).replace(/\n$/, "")]);
+    if (acceptancePair.value.flow) {
+      const suffix = item.comment === undefined ? "" : text.slice(range[1], range[2]);
+      items.push([`    - ${text.slice(range[0], range[1])}${suffix}`]);
+    } else {
+      const lineStart = text.lastIndexOf("\n", range[0] - 1) + 1;
+      items.push([text.slice(lineStart, range[1]).replace(/\n$/, "")]);
+    }
   }
   const criteria = task.acceptance ?? [];
   if (items.length !== criteria.length) return { refused: "the acceptance block is not one item per criterion" };

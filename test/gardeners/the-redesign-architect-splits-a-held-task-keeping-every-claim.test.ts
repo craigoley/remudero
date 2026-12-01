@@ -195,6 +195,39 @@ test("W1-T15406 criterion 3: invariant:split-keeps-every-claim — every partiti
       }
     }
   }
+
+  // Public task shards may be edited into valid flow-style YAML. Preserve each flow item's
+  // spelling and any comment attached to that item while expanding the selected items into a
+  // block sequence in each child.
+  const flowItems = [
+    '{claim: "part a works", proof: "grep: export const a in src/a.ts"}',
+    '{claim: "part b works, across two lines", proof: "grep: export const b in src/b.ts"}',
+    '{claim: "invariant:c-holds — part c holds", kind: guard, proof: "grep: export const c in src/c.ts"} # retained with c',
+  ];
+  const flowSource = record().replace(
+    /  acceptance:\n(?:    - .*\n(?:      .*\n)*)+?(?=  design: \|)/,
+    `  acceptance: [${flowItems[0]}, ${flowItems[1]}, ${flowItems[2]}\n  ]\n`,
+  );
+  const flowTask = parseTasksFromYaml(flowSource, OPS_SHARD)[0]!;
+  assert.equal(flowTask.acceptance?.length, flowItems.length);
+  for (const parts of partitions) {
+    const split: RedesignSplit = { reason: "r", children: parts.map((criteria) => ({ criteria, files: ["src/a.ts"], amendment: "x" })) };
+    const ids = parts.map((_, i) => `W1-T${950 + i}`);
+    const draft = applyRedesignSplit(flowSource, OPS_SHARD, split, "0123456789abcdef", ids, "2026-11-30");
+    assert.ok(!("refused" in draft), JSON.stringify(draft));
+    const byIndex = new Map<number, string>();
+    parts.forEach((criteria, i) => {
+      const child = draft.children[i]!;
+      const parsed = parseTasksFromYaml(child.text, child.rel)[0]!;
+      assert.deepEqual(parsed.acceptance, criteria.map((n) => flowTask.acceptance![n - 1]));
+      for (const n of criteria) {
+        byIndex.set(n, flowItems[n - 1]!);
+        assert.ok(child.text.includes(`    - ${flowItems[n - 1]}`), `criterion ${n} keeps its original flow item bytes`);
+      }
+    });
+    assert.match(draft.children.map((child) => child.text).join("\n"), /# retained with c/);
+    assert.deepEqual([1, 2, 3].map((n) => byIndex.get(n)), flowItems);
+  }
 });
 
 test("W1-T15406 criterion 1: a machine split keeps verify auto with a fresh exact ruling for each child", async (t) => {
