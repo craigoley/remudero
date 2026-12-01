@@ -6490,7 +6490,8 @@ function planClassificationFiles(diff: string): string[] {
   for (const line of diff.split("\n")) {
     if (!line.startsWith("diff --git ")) continue;
     const paths = diffGitHeaderPaths(line);
-    if (paths !== undefined) for (const path of paths) files.add(path);
+    if (paths === undefined) return [];
+    for (const path of paths) files.add(path);
   }
   return [...files];
 }
@@ -7005,9 +7006,9 @@ export function judgeReview(
   // measured. A PLAN-ONLY success renders via {@link planOnlySummary}, because "0 proofs executed" is not a
   // degradation for a PR with nothing executable to point at. W1-T2221: `planOnly` is consulted BEFORE `capped`, so a
   // plan-only diff whose declared proof path happened to resolve and RUN still reaches that summary.
-  const onlyPlanLintFailed =
-    unmetForState.length === 0 && !testTheater && !noCriteria && !criteriaTampered && idCollisions.length === 0 && idOwnership.length === 0 &&
-    changesetContradictions.length === 0 && refusalContradictions.length === 0 && unprovenancedDecisionsEntries.length === 0;
+  const structuralFailure = noCriteria || criteriaTampered || idCollisions.length > 0 || idOwnership.length > 0 ||
+    changesetContradictions.length > 0 || refusalContradictions.length > 0 || unprovenancedDecisionsEntries.length > 0;
+  const onlyPlanLintFailed = unmetForState.length === 0 && !testTheater && !structuralFailure;
   const generalFailureSummary = failSummary(
     visibleCriteria(unmetForState).map((v) => v.claim),
     testTheater,
@@ -7046,8 +7047,10 @@ export function judgeReview(
             )
       : planLintRefusal !== undefined && onlyPlanLintFailed
         ? planLintRefusal
-        : planLintRefusal !== undefined
-          ? `${planLintRefusal} — ${generalFailureSummary}`
+        // Keep established structural refusals under their own status budgets. Only an actual
+        // lint violation accompanies an unmet proof, and the combined description stays bounded.
+        : planLintRefusal !== undefined && evidence.planLint?.ran === true && !structuralFailure && unmetForState.length > 0
+          ? clipTo(`${planLintRefusal} — ${generalFailureSummary.slice(FAIL_PREFIX.length)}`, STATUS_DESC_MAX)
           : generalFailureSummary;
 
   return {

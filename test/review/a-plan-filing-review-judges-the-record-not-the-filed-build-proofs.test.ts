@@ -37,6 +37,11 @@ test("plan-only classification reads paths with a space and metadata-only change
   assert.equal(planOnlyDiff(contentDiff), true);
   assert.equal(planOnlyDiff(modeOnlyDiff), true);
   assert.equal(planOnlyDiff(modeOnlyDiff.replaceAll("plan/future b/", "src/future b/")), false);
+  const quotedCodeMode = [
+    String.raw`diff --git "a/src/quoted\tname.ts" "b/src/quoted\tname.ts"`,
+    "old mode 100644", "new mode 100755",
+  ].join("\n");
+  assert.equal(planOnlyDiff([contentDiff, quotedCodeMode].join("\n")), false);
 });
 
 function reviewEvidence(t: TestContext): ReviewEvidence {
@@ -76,6 +81,7 @@ test("W1-T15331 criterion 2: a plan lint refusal still supplies the filing verdi
   assert.equal(verdict.floorState, "failure");
   assert.match(verdict.summary, /^remudero-review: FAIL .*lint-plan: the task record has no allowed priority/);
   assert.match(verdict.summary, /unmet:/);
+  assert.ok(verdict.summary.length <= 140);
 });
 
 test("a mixed change must still prove the work at its own head", (t) => {
