@@ -999,6 +999,39 @@ test("W1-T15427 criterion 1: a SIGTERM ledgers its exit, then holds the lock and
   });
 });
 
+test("W1-T15427 criterion 1: a SIGTERM ledgers its exit, then holds the lock and the exit until the drain settles, even when the loop returns first", async () => {
+  await withSignalDrainHome(async ({ root, planPath }) => {
+    const reRaised: NodeJS.Signals[] = [];
+    let finish: (() => void) | undefined;
+    const drain: SignalDrain = async () => { await new Promise<void>(resolve => { finish = resolve; }); };
+    let returned = false;
+    const lockPath = join(root, "state", "drain.lock");
+    // The --max return (#21395 review, finding 2): runDaemon returns max_reached while the signal drain still runs.
+    const pending = daemonCommand(["--allow-self-target", "--plan", planPath, "--max", "0"], {
+      processKill: (_pid, signal) => { reRaised.push(signal); return true; },
+      runDaemon: async (_plan, deps) => {
+        const withdraw = deps.registerSignalDrain!(drain);
+        (process as EventEmitter).emit("SIGTERM", "SIGTERM");
+        withdraw();
+        returned = true;
+        return { attempted: [], merged: [], stopReason: "max_reached" as const, costUsd: 0, ticks: 0 };
+      },
+    });
+    let settled = false;
+    void pending.then(() => { settled = true; });
+    for (let i = 0; i < 20 && !returned; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.ok(returned && finish, "the loop returned with the drain still running");
+    assert.equal(settled, false, "the command's cleanup waits for the drain");
+    assert.ok(existsSync(lockPath), "the drain lock is held until the drain settles");
+    assert.deepEqual(reRaised, []);
+    finish();
+    assert.equal(await pending, 0);
+    assert.deepEqual(reRaised, ["SIGTERM"], "the signal is re-raised once the drain settles");
+    assert.equal(existsSync(lockPath), false);
+  });
+});
+
 test("W1-T15427 criterion 1: a second signal during the drain exits at once, as the first did before", async () => {
   await withSignalDrainHome(async ({ planPath }) => {
     const reRaised: NodeJS.Signals[] = [];

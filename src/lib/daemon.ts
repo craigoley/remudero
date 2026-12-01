@@ -541,6 +541,9 @@ export const RESTART_HISTORY_WINDOW_MS = 7 * 24 * 60 * 60_000;
 /** W1-T8927: a seven-day sampling window, not a yield threshold; durations come only from completed observations. */
 /** Read the restart comparison's complete recent corpus once at boot, including phases archived out of the live tail;
  *  it carries the settled full passes too, so the sweep-bound seed survives a restart (W1-T9632). */
+/** W1-T15427: the rows stoppedCycleRow (restart-cycle.ts) bounds a predecessor's lifetime and its end by. */
+const STOPPED_CYCLE_BOUNDARY_STEPS: readonly string[] = ["daemon.boot", "daemon.freshness_exit", "daemon.memory_exit",
+  "daemon.signal_exit", "daemon.stop", "daemon.signal_drain.started", "daemon.signal_drain.completed"];
 /** The steps {@link readRestartHistoryLines} reads; a standby's rotation cache keys its warm read by the same list (W1-T14635). */
 export const RESTART_HISTORY_STEPS: readonly string[] = ["run.start", "verdict", "pr.opened", "run.phase", "recon.done", "implement.done",
   "implement.unfinished", "fallback_push.cause", SWEEP_SETTLED_STEP, EXPEDITED_STEP,
@@ -551,7 +554,9 @@ export const RESTART_HISTORY_STEPS: readonly string[] = ["run.start", "verdict",
   // W1-T15198: rotation archives the picks' waits, so the starvation bound's boot seed reads them here.
   DISPATCH_PICK_SCORED_STEP,
   // W1-T11139: rotation archives the idle checkpoints, so the boot recovers a killed process's charge from the union.
-  "lane.idle_changed", "lane.idle_checkpoint", "lane.idle_summary"];
+  "lane.idle_changed", "lane.idle_checkpoint", "lane.idle_summary",
+  // W1-T15427 (#21395 review): a stopped cycle's boundary, which rotation may archive before the successor's boot reads it.
+  ...STOPPED_CYCLE_BOUNDARY_STEPS];
 export function readRestartHistoryLines(stateDir: string, nowMs = systemClock.now(),
   rotationRecords?: LedgerRotationHook): readonly string[] {
   const read = readLedgerUnionRecordsSync(stateDir, {
@@ -3596,6 +3601,10 @@ function recordNearLimitHeapSample(deps: DaemonDeps, surface: string): NearLimit
 }
 
 const heapAdmissionLatches = new WeakMap<DaemonDeps, HeapAdmissionHoldLatch>();
+/** W1-T15427 (#21395 review): set once a signal drain begins. Every light pass then carries this refusal, whichever
+ *  clock or ticker runs it, and every full pass's gate asks it, so nothing new is admitted beside a drain the process
+ *  exits after. */
+const signalAdmissionHolds = new WeakMap<DaemonDeps, RestartAdmission>();
 
 function heapAdmissionHold(deps: DaemonDeps, surface: string, sample: NearLimitSample | undefined) {
   return heapAdmissionLatches.get(deps)?.read(surface, sample);
@@ -3687,6 +3696,8 @@ function recycleWaitPassAdmission(
 function heapHeldLightPass<S extends LightPassScope | undefined>(
   deps: DaemonDeps, log: (step: string, extra?: Record<string, unknown>) => void, scope: S,
 ): S | LightPassScope {
+  const signalHold = signalAdmissionHolds.get(deps);
+  if (signalHold) return { ...(scope ?? { reviewOnly: false }), admit: signalHold };
   const hold = heapHoldWhileLatched(deps, "light-pass", log);
   if (!hold) return scope;
   const admit: RestartAdmission = Object.assign(() => false, { heldBy: hold.reason });
@@ -4098,10 +4109,14 @@ async function runGatedSweep(
     if (sweepBound.seededFrom) log("daemon.sweep.seeded", { samples: bound.samples, source: sweepBound.seededFrom });
     sweepBound.seededFrom = undefined;
     log("daemon.sweep.started", { bound_ms: bound.boundMs, bound_basis: bound.basis, samples: bound.samples });
+    // W1-T15427 (#21395 review): a top-of-tick pass carries no latch, so a signal drain closes it here too.
+    const latched = (): RestartAdmission | undefined => signalAdmissionHolds.get(deps) ?? latchedAdmission?.();
     const continueReviewAdmissions = ((reviewClass: "review" | "plan-review" = "review") => deps.checkStop?.() === undefined &&
-      deps.checkPause?.() === undefined && latchedAdmission?.()?.(reviewClass, "full-sweep") !== false &&
+      deps.checkPause?.() === undefined && latched()?.(reviewClass, "full-sweep") !== false &&
       !heapHoldWhileLatched(deps, "full-sweep", log)) as ReviewAdmissionGate;
     const workerAdmissionHold = (kind?: "review"): string | undefined => {
+      const signalHold = signalAdmissionHolds.get(deps);
+      if (signalHold) { signalHold(kind ?? "fix-dispatch", "full-sweep"); return signalHold.heldBy; }
       const sample = recordNearLimitHeapSample(deps, "admission:full-sweep");
       const hold = deps.workerAdmissionHold?.() ?? (recyclePause ? resolveFleetControlHold(deps) : undefined);
       const heap = hold ? undefined : heapWorkerAdmissionHold(deps, "full-sweep", sample, log);
@@ -5601,15 +5616,6 @@ export async function runDaemon(
       recordedRestartStarts.add(started);
     }
   }
-  // W1-T15427: this boot, after any other end or after a lifetime that wrote no end, gets its cycle now: nothing in it
-  // waits for a verdict. Earlier boots are not backfilled, as rotation may have removed the boot rows that bound their
-  // lifetimes. The row prices no restart, so the restart bounds never read it (measuredRestarts needs `handed_off`).
-  const stoppedCycle = restartBoots.length > 1 && !recordedRestartStarts.has(restartStartedAtMs)
-    ? stoppedCycleRow(restartLedger.rows, restartStartedAtMs) : null;
-  if (stoppedCycle) {
-    log("daemon.restart_cycle", { ...stoppedCycle });
-    recordedRestartStarts.add(restartStartedAtMs);
-  }
   let restartCyclePending = !recordedRestartStarts.has(restartStartedAtMs) &&
     restartCycleRow(restartLedger.rows, restartStartedAtMs) !== null;
   const observeRestartCycle = (): void => {
@@ -5676,6 +5682,20 @@ export async function runDaemon(
   // immediately; it cannot synchronously reread the seven-day ledger union on the throttled tick. A new boot, new rung.
   containerShedBoots.set(deps, { teardownMs: restartWorkHistory(restartHistoryLines, clockFromDateFn(deps.now).now()).yieldCost.ms });
   deps.bootPhases?.mark("restart_history");
+  // W1-T15427: this boot, after any other end or after a lifetime that wrote no end, gets its cycle now: nothing in it
+  // waits for a verdict. Earlier boots are not backfilled, as rotation may have removed the boot rows that bound their
+  // lifetimes. The row prices no restart, so the restart bounds never read it (measuredRestarts needs `handed_off`).
+  // #21395 review: rotation keeps no boundary for a lifetime that did not end by freshness, and the append of this
+  // boot can archive the predecessor's boot, so its boundary rows are read from the union read above as well.
+  const stoppedCycleRows = restartHistoryLines === bootLedgerLines ? restartLedger.rows : [...restartLedger.rows,
+    ...restartCycleLedgerRows(restartHistoryLines.filter(raw => STOPPED_CYCLE_BOUNDARY_STEPS.some(step => raw.includes(`"${step}"`)))).rows];
+  const stoppedCycle = restartBoots.length > 0 && !recordedRestartStarts.has(restartStartedAtMs) &&
+    stoppedCycleRows.some(row => row.step === "daemon.boot" && Date.parse(String(row.ts)) < restartStartedAtMs)
+    ? stoppedCycleRow(stoppedCycleRows, restartStartedAtMs) : null;
+  if (stoppedCycle) {
+    log("daemon.restart_cycle", { ...stoppedCycle });
+    recordedRestartStarts.add(restartStartedAtMs);
+  }
   // W1-T8235: the gap since the previous process's last idle record is charged to `restart` (this process's first
   // sample ends it), at the idle slots that record left. W1-T11139: the record may sit in a rotated archive, so the
   // union is read beside the live file; the newest record by its own time wins, wherever it sits.
@@ -6787,6 +6807,13 @@ export async function runDaemon(
   type RestartWindow = { deadlineMs: number; lengths: { review?: number; "plan-review"?: number; "fix-dispatch"?: number }; held: number;
     latchAtMs: number; holdEnded?: true; exitDrainBegun?: true };
   let restartWindow: RestartWindow | undefined;
+  // W1-T15427 (#21395 review): a signal drain admits nothing new, whatever fits its window or has no measured length.
+  let signalDrainBegun = false;
+  const signalAdmission: RestartAdmission = Object.assign((kind: Parameters<RestartAdmission>[0], surface?: Parameters<RestartAdmission>[1]) => {
+    if (surface !== undefined) log("daemon.admission_held", { surface, kind, reason: "signal drain" });
+    return false;
+  }, { heldBy: "signal drain: the daemon is stopping and admits no new work" });
+  signalAdmissionHolds.delete(deps);
   // W1-T12231 — A LIKELY RESTART HOLDS WORK BEFORE ITS DECISION. 2026-11-04..11 the drain gave up 13 reviews and 20 fix
   // rounds at its time limit in 36 exits; before the decision every one was admitted, also with the restart minutes
   // away. At `likelyFraction` of the score limit the time to the restart is known (deploy-judge.ts), so a review or a fix
@@ -6841,7 +6868,7 @@ export async function runDaemon(
     (...args: Parameters<RestartAdmission>) => restartAdmission(...args),
     { heldBy: "restart likely, and the work would outlast the predicted restart and its drain" });
   const latchedAdmission = (): RestartAdmission | undefined =>
-    restartWindow ? restartAdmission : restartLikely() ? likelyAdmission : undefined;
+    signalDrainBegun ? signalAdmission : restartWindow ? restartAdmission : restartLikely() ? likelyAdmission : undefined;
   let sweepEndedEarly = false;
   const sweepStopsForRestart = (): boolean => {
     const stop = restartWindow !== undefined || preparedFreshnessExit !== undefined;
@@ -6996,10 +7023,15 @@ export async function runDaemon(
       // Only a detached action earns that clock: a drain for reviews alone admits nothing new.
       if (reviewLength) restartWindow = { latchAtMs: exitAtMs, ...restartWindow, exitDrainBegun: true, deadlineMs, held: restartWindow?.held ?? 0, lengths: { review: reviewLength.codeMs ?? reviewLength.ms,
         "plan-review": reviewLength.planMs ?? reviewLength.ms, "fix-dispatch": reviewLength.fixMs } };
-      const drainReviewClock =
-        detachedAtFreshness > 0 ? startInterphaseReviewClock(deps, pollIntervalMs, log, "drain", latchedAdmission()) : undefined;
+      // W1-T15427 (#21395 review): a signal drain runs no review clock; the process exits after it.
+      const drainReviewClock = detachedAtFreshness > 0 && stepPrefix !== "daemon.signal_drain"
+        ? startInterphaseReviewClock(deps, pollIntervalMs, log, "drain", latchedAdmission()) : undefined;
       let abandoned: Awaited<ReturnType<typeof drainDetachedSweepActions>>;
       let abandonedReviews: number;
+      // W1-T15427 (#21395 review): a review the first wait gave up on settles when it is aborted, so the second wait no
+      // longer sees it. The count is every review either wait gave up on, each once.
+      const abandonedReviewRuns = new Set<Promise<void>>();
+      const countAbandonedReviews = (returned: number): number => Math.max(returned, abandonedReviewRuns.size);
       let unresolvedMerges: DirectMergeOperation[];
       let reviewPasses = 0;
       let reviewPassesHeld = 0;
@@ -7024,12 +7056,12 @@ export async function runDaemon(
         [abandoned, abandonedReviews, unresolvedMerges] = await Promise.all([
           drainDetached(detachedBoundMs),
           drainInFlightReviews({ boundMs: reviewBoundMs, onWait: observation.watch,
-            onAbandon: (item, ageMs) => log("daemon.in_flight_review_abandoned", {
+            onAbandon: (item, ageMs) => { abandonedReviewRuns.add(item.settled); log("daemon.in_flight_review_abandoned", {
               kind: item.kind, ...(item.task_id === undefined ? {} : { task_id: item.task_id }),
               ...(item.pr === undefined ? {} : { pr: item.pr }), admitted_at_ms: item.admitted_at_ms, age_ms: ageMs,
               bound_ms: reviewBoundMs,
-            }),
-            closeRefills: pass?.overlapped !== true && placements.review?.placement !== "child" }),
+            }); },
+            closeRefills: pass?.overlapped !== true && placements.review?.placement !== "child" }).then(countAbandonedReviews),
           drainDirectMergeOperations({ boundMs: detachedBoundMs, onWait: (operation) => observation.watch(directMergeRestartItem(operation)) }),
           passDrain.then(() => drainInboxDraftBatches(draftDeadlineMs - daemonClock.now(), observation.watch)),
         ]);
@@ -7044,10 +7076,10 @@ export async function runDaemon(
         [abandoned, abandonedReviews] = await Promise.all([
           pass?.overlapped ? drainDetached(boundMs) : Promise.resolve(abandoned),
           drainInFlightReviews({ boundMs, onWait: observation.watch,
-            onAbandon: (item, ageMs) => log("daemon.in_flight_review_abandoned", {
+            onAbandon: (item, ageMs) => { abandonedReviewRuns.add(item.settled); log("daemon.in_flight_review_abandoned", {
               kind: item.kind, ...(item.task_id === undefined ? {} : { task_id: item.task_id }),
               ...(item.pr === undefined ? {} : { pr: item.pr }), admitted_at_ms: item.admitted_at_ms, age_ms: ageMs, bound_ms: boundMs,
-            }), closeRefills: placements.review?.placement !== "child" }),
+            }); }, closeRefills: placements.review?.placement !== "child" }).then(countAbandonedReviews),
         ]);
       }
       if (unresolvedMerges.length > 0) cancelUnsubmittedDirectMerges();
@@ -7108,11 +7140,13 @@ export async function runDaemon(
   // daemon.signal_exit with no drain row: a deploy or operator recreate killed its in-flight reviews uncounted. The
   // drain is the freshness exit's own, with nothing latched: its bound is the predicted end of the work in flight at
   // the signal (deriveLatchDrainDeadline), never capped by maxDrainWaitMs, so measured work alone sets the wait. Its
-  // started row is written before the first await, so a kill mid-drain still leaves the inventory. Admission holds
-  // work that would not end by that bound (restartAdmission); the loop's next tick waits for the drain and stops.
+  // started row is written before the first await, so a kill mid-drain still leaves the inventory. Admission closes
+  // to every new review and fix at the signal (signalAdmission); the loop's next tick waits for the drain and stops.
   let signalStop: { signal: NodeJS.Signals; drained: Promise<void> } | undefined;
   const drainForSignal: SignalDrain = (signal) => {
     if (signalStop) return signalStop.drained;
+    signalDrainBegun = true;
+    signalAdmissionHolds.set(deps, signalAdmission);
     closeDirectMergeAdmissions("signal_exit");
     const startedAtMs = daemonClock.now();
     const derived = deriveLatchDrainDeadline(startedAtMs);

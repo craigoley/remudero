@@ -2123,6 +2123,10 @@ export async function daemonCommand(
   const afterRelease: Array<{ resource: string; settled: Promise<void> }> = [];
   // W1-T14916: after the release, the in-flight page still finishes but no new sweep pass or worker starts.
   const retirement = createDaemonRetirement(log);
+  // W1-T15427 (#21395 review): pending while a signal drain holds the exit. runDaemon can return on its own (max
+  // reached) with the drain still running, so the command's cleanup awaits this before it releases the drain lock.
+  let signalExit: Promise<void> | undefined;
+  let releaseSignalExit = (): void => {};
   try {
   if (standbyPromotion) {
     // W1-T14544: the checkout sync a standby skipped runs now that it holds the lock; a refusal releases it.
@@ -2222,6 +2226,7 @@ export async function daemonCommand(
   let signalDrain: SignalDrain | undefined;
   let signalled = false;
   const exitOnSignal = (sig: NodeJS.Signals) => {
+    releaseSignalExit();
     archivedLifetime.history?.close?.();
     drainLock.release();
     process.removeListener("SIGINT", onSignal);
@@ -2241,6 +2246,7 @@ export async function daemonCommand(
     if (!drain) { exitOnSignal(sig); return; }
     // The lock is held through the drain: no second daemon starts beside work still in flight. A kill mid-drain
     // leaves it to the successor's stale-holder reclaim (isHolderStale), as any killed holder's is.
+    signalExit = new Promise<void>((resolve) => { releaseSignalExit = resolve; });
     void drain(sig).catch((error: unknown) => log("daemon.signal_drain.failed", { signal: sig, error: String(error) }))
       .finally(() => exitOnSignal(sig));
   };
@@ -3578,6 +3584,8 @@ export async function daemonCommand(
     // reason still resolves through `daemonExitCode` itself, unchanged.
     return daemonExitCodeForSummary(summary);
   } finally {
+    // W1-T15427: a loop that ended beside a running signal drain leaves the lock to that drain's exit (onSignal).
+    if (signalExit) await signalExit;
     await closeDaemonCleanup(cleanup, log, clockFromMillisFn(deps.now), afterRelease, retirement.retire);
   }
   } finally {

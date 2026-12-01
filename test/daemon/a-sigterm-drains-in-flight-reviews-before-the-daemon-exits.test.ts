@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { runDaemon, type SignalDrain } from "#src/lib/daemon.js";
-import type { Plan } from "#src/lib/plan.js";
+import { lightPassFixAdmitted, runDaemon, type DaemonDeps, type LightPassScope, type ReviewAdmissionGate, type SignalDrain } from "#src/lib/daemon.js";
+import { loadPlan, type Plan } from "#src/lib/plan.js";
 import { stoppedCycleRow } from "#src/lib/restart-cycle.js";
-import { trackInFlightReview } from "#src/lib/sweep.js";
+import { currentReviewSignal, detachSweepAction, drainDetachedSweepActions, trackInFlightReview } from "#src/lib/sweep.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 type Row = Record<string, unknown>;
@@ -84,4 +87,149 @@ test("W1-T15427 criterion 1: a signal cycle says when its drain was cut short or
   assert.deepEqual([idle?.drain, idle?.in_flight_reviews, idle?.abandoned_in_flight_reviews], ["nothing_in_flight", 0, 0]);
   const old = stoppedCycleRow([boot(0, "old"), { ts: iso(100), step: "daemon.signal_exit", signal: "SIGTERM" }, boot(400, "new")], 400);
   assert.deepEqual([old?.drain, old?.in_flight_reviews], ["not_run", null]);
+});
+
+test("W1-T15427 criterion 1: a SIGTERM drains the in-flight review on a bound derived from measured work, and admits nothing new beside it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-t15427-admit-"));
+  const planPath = join(dir, "tasks.yaml");
+  writeFileSync(planPath, "- id: A\n  title: A\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n  files: [src/A.ts]\n");
+  const bootMs = Date.now() - 60_000;
+  const prior: Row[] = [{ ts: iso(bootMs), step: "daemon.boot", run_id: "DAEMON-old" }, ...measuredReviews(bootMs)];
+  const rows: Row[] = [];
+  let drain: SignalDrain | undefined;
+  let drained: Promise<void> | undefined;
+  let settledDrain = false;
+  let finishReview!: () => void;
+  let finishFix!: () => void;
+  let finishLane!: () => void;
+  const review = trackInFlightReview(() => new Promise<void>(resolve => { finishReview = resolve; }),
+    { prNumber: 43, kind: "review", admittedAtMs: Date.now() });
+  // A detached fix in flight is what started the drain's own review clock (#21395 review, finding 1).
+  detachSweepAction(new Promise<void>(resolve => { finishFix = resolve; }), { actionKind: "fix-dispatch", taskId: "FIX-43" });
+  const lane = new Promise<void>(resolve => { finishLane = resolve; });
+  const during: Array<{ review: boolean; fix: boolean; scope: string | undefined }> = [];
+  let fullGate: ReviewAdmissionGate | undefined;
+  let fullAtSignal: { review: boolean; hold: string | undefined } | undefined;
+  try {
+    const result = await runDaemon(loadPlan(planPath), {
+      ...hostIndependentDaemonDeps(),
+      now: () => new Date(),
+      readLedgerLines: () => [...prior, ...rows].map(r => JSON.stringify(r)),
+      refreshMerged: () => () => false,
+      checkStop: () => undefined,
+      registerSignalDrain: (registered) => { drain = registered; return () => {}; },
+      log: (step, fields = {}) => { rows.push({ ts: iso(Date.now()), step, ...fields }); },
+      runOne: async (id) => {
+        assert.ok(drain);
+        rows.push({ ts: iso(Date.now()), step: "daemon.signal_exit", signal: "SIGTERM", drain: "begun" });
+        drained = drain("SIGTERM");
+        void drained.then(() => { settledDrain = true; finishLane(); });
+        setTimeout(() => { finishReview(); finishFix(); }, 150);
+        await lane;
+        return { taskId: id, runId: `${id}-run`, merged: false, verdict: "failed", costUsd: 0 };
+      },
+      sleep: async () => { await new Promise(resolve => setTimeout(resolve, 1)); },
+      sleepUntilSweepWake: async () => { await new Promise(resolve => setTimeout(resolve, 1)); return "timeout"; },
+      sweep: async (gate?: ReviewAdmissionGate) => { fullGate ??= gate; },
+      sweepLight: async (scope?: LightPassScope) => {
+        if (drained === undefined || settledDrain) return;
+        // A full pass still running asks its gate per review and per fix: closed from the signal on.
+        if (fullGate) fullAtSignal ??= { review: fullGate(), hold: fullGate.workerAdmissionHold?.() };
+        during.push({ review: scope?.admit?.("review", "light") !== false, fix: lightPassFixAdmitted(scope), scope: scope?.scope });
+      },
+    } as DaemonDeps, { pollIntervalMs: 1, freshnessMaxDrainWaitMs: 1, laneCount: 1 });
+    assert.ok(settledDrain, "the drain settled before the loop returned");
+    assert.ok(during.length > 0, "a light pass ran beside the drain, so the gate was asked");
+    assert.deepEqual(during.filter(pass => pass.review || pass.fix), [], "no light pass beside a signal drain admits a review or a fix");
+    assert.deepEqual(during.filter(pass => pass.scope === "drain"), [], "a signal drain runs no review clock of its own");
+    assert.ok(rows.some(r => r.step === "daemon.admission_held" && r.reason === "signal drain"));
+    assert.ok(fullGate, "a full pass ran before the drain ended");
+    assert.deepEqual(fullAtSignal, { review: false, hold: "signal drain: the daemon is stopping and admits no new work" });
+    assert.equal(result.stopReason, "stopped");
+  } finally {
+    finishReview(); finishFix(); finishLane();
+    await review;
+    await drainDetachedSweepActions();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** A review that settles only when its drain aborts it, beside a detached fix that settles on its own abort. */
+function abortedWork(pr: number) {
+  let finishReview!: () => void;
+  const reviewWork = new Promise<void>(resolve => { finishReview = resolve; });
+  const failsafe = setTimeout(finishReview, 2000);
+  const review = trackInFlightReview(() => {
+    currentReviewSignal()?.addEventListener("abort", finishReview, { once: true });
+    return reviewWork;
+  }, { prNumber: pr, kind: "review", admittedAtMs: Date.now() });
+  const abandon = new AbortController();
+  let settleFix!: () => void;
+  const fix = new Promise<void>(resolve => { settleFix = resolve; });
+  abandon.signal.addEventListener("abort", () => settleFix(), { once: true });
+  detachSweepAction(fix, { actionKind: "fix-dispatch", taskId: `FIX-${pr}`, abandon, release: () => {} });
+  return { done: async () => {
+    if (!abandon.signal.aborted) abandon.abort();
+    await drainDetachedSweepActions();
+    await review;
+    clearTimeout(failsafe);
+  } };
+}
+
+test("W1-T15427 criterion 1: a signal cycle says when its drain was cut short or never ran, and counts each review its drain gave up once", async () => {
+  // A signal drain: the review it gives up at its bound settles on the abort, and is still counted.
+  const signalWork = abortedWork(51);
+  const rows: Row[] = [];
+  const bootMs = Date.now() - 60_000;
+  const prior: Row[] = [{ ts: iso(bootMs), step: "daemon.boot", run_id: "DAEMON-old" }];
+  let drain: SignalDrain | undefined;
+  let drained: Promise<void> | undefined;
+  const empty: Plan = { tasks: [], byId: new Map() };
+  try {
+    await runDaemon(empty, {
+      ...hostIndependentDaemonDeps(),
+      now: () => new Date(),
+      readLedgerLines: () => [...prior, ...rows].map(r => JSON.stringify(r)),
+      refreshMerged: () => () => false,
+      checkStop: () => undefined,
+      runOne: async () => { throw new Error("empty plan must not dispatch"); },
+      registerSignalDrain: (registered) => { drain = registered; return () => {}; },
+      log: (step, fields = {}) => { rows.push({ ts: iso(Date.now()), step, ...fields }); },
+      sleep: async () => {
+        if (drained) return;
+        rows.push({ ts: iso(Date.now()), step: "daemon.signal_exit", signal: "SIGTERM", drain: "begun" });
+        drained = drain!("SIGTERM");
+      },
+    } as DaemonDeps, { pollIntervalMs: 1, sweepWallClockBoundMs: 0 });
+  } finally { await signalWork.done(); }
+  assert.equal(rows.filter(r => r.step === "daemon.in_flight_review_abandoned").length, 1);
+  const completed = rows.find(r => r.step === "daemon.signal_drain.completed");
+  assert.equal(completed?.abandoned_in_flight_reviews, 1);
+  const successorAtMs = Date.now() + 1000;
+  const cycle = stoppedCycleRow([...prior, ...rows, { ts: iso(successorAtMs), step: "daemon.boot", run_id: "DAEMON-new" }], successorAtMs);
+  assert.deepEqual([cycle?.drain, cycle?.abandoned_in_flight_reviews], ["completed", 1]);
+
+  // The freshness drain shares drainBeforeRestart: its review clock's second wait no longer sees the review the first
+  // wait gave up on (it settled on the abort), and the count still holds it, once.
+  const freshWork = abortedWork(52);
+  const freshRows: Row[] = [];
+  try {
+    const result = await runDaemon(empty, {
+      ...hostIndependentDaemonDeps(),
+      now: () => new Date(),
+      readLedgerLines: () => [...prior, ...freshRows].map(r => JSON.stringify(r)),
+      refreshMerged: () => () => false,
+      checkFreshness: () => ({ stale: true, oldSha: "old", newSha: "new", staleSinceMs: Date.now() - 100,
+        changes: [{ sha: "new", subject: "fix: refresh worker", files: ["src/lib/worker.ts"] }] }),
+      runOne: async () => { throw new Error("empty plan must not dispatch"); },
+      log: (step, fields = {}) => { freshRows.push({ ts: iso(Date.now()), step, ...fields }); },
+      sleep: async () => {},
+      sleepUntilSweepWake: async () => { await new Promise(resolve => setTimeout(resolve, 1)); return "timeout"; },
+      sweepLight: async () => {},
+    } as DaemonDeps, { pollIntervalMs: 1, freshnessMinLifetimeMs: 0, freshnessScoreLimit: 0,
+      freshnessQuietWindowMs: 0, sweepWallClockBoundMs: 0 });
+    assert.equal(result.stopReason, "stale");
+  } finally { await freshWork.done(); }
+  assert.equal(freshRows.filter(r => r.step === "daemon.in_flight_review_abandoned").length, 1);
+  assert.equal(freshRows.find(r => r.step === "daemon.freshness_drain.completed")?.abandoned_in_flight_reviews, 1);
 });
