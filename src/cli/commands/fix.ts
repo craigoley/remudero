@@ -14,6 +14,7 @@ import { assessRefreshClearance, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, r
 import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
+import { INVARIANT_DROP, readInvariantDropRefusal } from "../../lib/fix-round-invariant-drop.js";
 import { typecheckPartialRepair, type PartialRepairTypecheck, type MergedTypecheckPorts } from "../../lib/merge-probe.js";
 import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
 import { readFixScopeHistory } from "../../lib/fix-scope-history.js";
@@ -2094,6 +2095,11 @@ function lastCommitRefusalPromptLines(
     `LAST ROUND'S CHANGE WAS REFUSED — ${last.reason}`,
     "never rename, re-spell or relocate code so a census or test regex stops seeing it; rework the change to the gate's convention, or report NEEDS_DESIGN naming the gate if the gate itself is wrong.",
   ];
+  if (typeof last.reason === "string" && last.reason.startsWith(INVARIANT_DROP)) return [
+    "",
+    `LAST ROUND'S CHANGE WAS REFUSED — ${last.reason}`,
+    "never delete or rewrite a line stating an INVARIANT that origin/main holds; loosening a guard needs the operator's yes. Keep the invariant and fix within it, or report NEEDS_DESIGN naming the invariant if the finding needs it changed.",
+  ];
   const omitted = typeof last?.undeclared_omitted === "number" ? ` (and ${last.undeclared_omitted} more)` : "";
   return [
     "",
@@ -2650,7 +2656,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   let renameDodgeBaseSha: string | undefined;
   const renameDodgeAt = async (base: string, head?: "HEAD") => {
     const input = await readRenameDodgeRound(opts.worktreePath, base, head);
-    return input && await renameDodgeRefusal(input);
+    // W1-T15496: a round that drops a main-held INVARIANT line is refused by the same commit and push hook.
+    return (input && await renameDodgeRefusal(input)) ?? await readInvariantDropRefusal(opts.worktreePath, base, head);
   };
   const readHostedProofs: HostedFixProofReader = opts.hostedProofReader ?? ((headSha, proofs) =>
     readHostedFixProofResults({ owner: opts.reviewBase.owner, repo: opts.reviewBase.repo, headSha, proofs }));
