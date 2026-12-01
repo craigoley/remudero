@@ -1166,11 +1166,9 @@ export const OPENWEIGHT_CONTEXT_WINDOWS: Readonly<Record<string, OpenWeightConte
   // Azure's 922K input limit is lower than the combined window; reserve 8K for output.
   "gpt-6-luna": { totalTokens: 922_000, readAt: "2026-09-24" },
   "gpt-6.1-sol": { totalTokens: 922_000, readAt: "2026-10-02" },
-  // A DELIBERATE FLOOR, NOT A MEASURED CEILING (the gpt-5.6 precedent above): no Microsoft Learn input
-  // limit was read for 6.2 Sol (2026-11-18), and its long-context rates are unread too. A prompt above
-  // 128K tokens refuses pre-transport for this deployment and the row falls through to gpt-6.1-sol.
-  // Raise it only when the limit is read AND the long-context rate is priced.
-  "gpt-6.2-sol": { totalTokens: 128_000, readAt: "2026-11-18" },
+  // Microsoft Learn, models sold directly by Azure (updated 2026-11-24): 1,050,000 total, 922,000 input,
+  // 128,000 output; its long-context rates are priced from the Microsoft meters below (W1-T15601).
+  "gpt-6.2-sol": { totalTokens: 922_000, readAt: "2026-12-01" },
   // Terra metadata (2026-10-27): 922K input, conservatively leaving room for output as above.
   // https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure#gpt-61
   "gpt-6.1-terra": { totalTokens: 922_000, readAt: "2026-10-27" },
@@ -4517,11 +4515,10 @@ export const OPENWEIGHT_PRICES: Readonly<Record<string, OpenWeightPrice>> = {
       cachedInputUsdPerMillion: 0.2, cacheWriteUsdPerMillion: 5, reservationInputUsdPerMillion: 5 },
     readAt: "2026-10-02",
   },
-  // GPT-6.2 Sol: $2 input, $0.10 cached input, $10 output (OpenAI announcement, 2026-11-17). THE GAP:
-  // no Microsoft Global Standard cache-write rate, long-context threshold or long-context rate was read
-  // for 6.2 (no cash key on a worker), so cache write and the long-context rates reuse 6.1 Sol's and
-  // threshold -1 reserves EVERY request at the long-context rate, as the Terra row does -- overbilling,
-  // never underbilling. Replace with Microsoft's figures when an operator reads them.
+  // Azure Retail Prices API, product "Azure OpenAI GPT6", Global Standard, effective 2026-11-01, read on the
+  // host 2026-12-01: short context input 2, cached 0.10, output 10, cache write 2.50; long context input 4,
+  // cached 0.20, output 15, cache write 5 (per 1M). No meter states the long-context threshold, so -1 still
+  // reserves EVERY request at the long-context rate, as the Terra row does -- overbilling, never underbilling.
   "gpt-6.2-sol": {
     unbilledAzureOpenAi429: true,
     inputUsdPerMillion: 2, outputUsdPerMillion: 10, cachedInputUsdPerMillion: 0.1, cacheWriteUsdPerMillion: 2.5,
