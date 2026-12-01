@@ -51,7 +51,7 @@ import { closeSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync
 import { createRequire, stripTypeScriptTypes } from "node:module";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { tokenizer } from "acorn";
+import { parse, tokenizer } from "acorn";
 import type { Clock } from "./clock.js";
 import { escalationTaskId, NEEDS_HUMAN_LABEL, renderIssueBody, tryEscalateAsync, type AsyncIssueGateway, type EscalateDeps, type Escalation, type OpenIssue } from "./escalate.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -1165,10 +1165,14 @@ type SemanticClassifierScope = "outcome" | "verdicts";
  * another change in the same function can belong to a completely different review stage. */
 function reviewSignatureSpans(source: string, signature: readonly string[], expandGuard = true): ReviewSourceSpan[] {
   const lines = stripComments(source, { keepLines: true }).split("\n");
+  const constants = new Set([...lines.join("\n").matchAll(/^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*["']([\w-]+)["']/gm)]
+    .filter((match) => signature.includes(match[2])).map((match) => match[1]));
   const indentation = (line: string) => line.length - line.trimStart().length;
   const spans: ReviewSourceSpan[] = [];
   for (const [index, line] of lines.entries()) {
-    if (!emitsReviewSignature(line, signature)) continue;
+    const named = constants.size === 0 ? undefined
+      : /(?:\breason\s*:|\breturn\s+)\s*([A-Za-z_$][\w$]*)\s*(?=[;,}\s]|$)/.exec(maskLiterals(line))?.[1];
+    if (!emitsReviewSignature(line, signature) && (named === undefined || !constants.has(named))) continue;
     let start = index;
     let end = index;
     const indent = indentation(line);
@@ -1190,6 +1194,11 @@ function reviewSignatureSpans(source: string, signature: readonly string[], expa
 
 type ReviewToken = { text: string; lineBreak?: true };
 
+function unreadableReviewSyntax(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return error instanceof SyntaxError || code === "ERR_INVALID_TYPESCRIPT_SYNTAX" || code === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX";
+}
+
 /** Use source lines to select tokens without making formatting part of the evidence. */
 function runtimeReviewLines(source: string): ReviewToken[][] {
   try {
@@ -1209,9 +1218,23 @@ function runtimeReviewLines(source: string): ReviewToken[][] {
     }
     return lines;
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (!(error instanceof SyntaxError) && code !== "ERR_INVALID_TYPESCRIPT_SYNTAX" && code !== "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") throw error;
+    if (!unreadableReviewSyntax(error)) throw error;
     return stripComments(source, { keepLines: true }).split("\n").map((line) => line.trim() === "" ? [] : [{ text: line.trimEnd() }]);
+  }
+}
+
+/** A parsed value shape treats optional punctuation and grouping as formatting. Preserve
+ *  template raw text because tag functions can observe it. */
+function runtimeReviewShape(source: string): string | undefined {
+  try {
+    const tree = parse(stripTypeScriptTypes(source, { mode: "strip" }), { ecmaVersion: "latest", sourceType: "module" });
+    return JSON.stringify(tree, function (key, value: unknown) {
+      if (key === "start" || key === "end" || (key === "raw" && this.type === "Literal")) return undefined;
+      return typeof value === "bigint" ? { bigint: value.toString() } : value;
+    });
+  } catch (error) {
+    if (!unreadableReviewSyntax(error)) throw error;
+    return undefined;
   }
 }
 
@@ -1230,7 +1253,10 @@ function changedReviewSpans(diff: string, before: string, after: string, spans: 
   for (const hunk of diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
     const oldCode = inHunk(oldLines, oldSpans, Number(hunk[1]), Number(hunk[2] ?? "1"));
     const newCode = inHunk(newLines, newSpans, Number(hunk[3]), Number(hunk[4] ?? "1"));
-    if (oldCode !== newCode) return true;
+    if (oldCode !== newCode) {
+      const oldShape = runtimeReviewShape(before);
+      return oldShape === undefined || oldShape !== runtimeReviewShape(after);
+    }
   }
   return false;
 }
@@ -1447,19 +1473,20 @@ function commandPolicySpans(source: string, scope: SemanticClassifierScope): Rev
     const at = inputs + offset + 1;
     return [{ start: at, end: at }];
   });
-  if (scope === "verdicts") return spans;
-  const outcome = /\breviewer_outcome:\s*([A-Za-z_$][\w$]*)/.exec(lines.slice(inputs, classifier).join("\n"))?.[1];
-  if (outcome === undefined) return spans;
+  const inputFields = lines.slice(inputs, classifier).join("\n");
+  const inputBinding = scope === "outcome" ? /\breviewer_outcome:\s*([A-Za-z_$][\w$]*)/.exec(inputFields)?.[1]
+    : /\bverdict_lines:\s*recordedReviewVerdictLines\s*\(\s*([A-Za-z_$][\w$]*)/.exec(inputFields)?.[1];
+  if (inputBinding === undefined) return spans;
   const owner = (topLevelUnits(source) ?? []).find((unit) => unit.start <= inputs + 1 && unit.end >= classifier + 1);
   if (owner === undefined) return spans;
   const code = maskLiterals(lines.slice(owner.start - 1, inputs).join("\n")).split("\n");
-  const used = new Set([outcome]);
+  const used = new Set([inputBinding]);
   for (let index = code.length - 1; index >= 0; index--) {
     const assignment = /^\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)(?:\s*:[^=]+)?\s*=(?!=|>)(.*)$/.exec(code[index]!);
     if (assignment === null || !used.has(assignment[1])) continue;
     // The no-criteria override applies before a worker is attempted. The call's arguments
     // still determine the outcome of a worker that was launched.
-    const workerCall = assignment[1] === outcome && /^\s*(?:\w+\s*\?\s*NO_CRITERIA_REVIEWER_OUTCOME\s*:\s*)?reviewerOutcome\s*\(\s*\{\s*$/.test(assignment[2]);
+    const workerCall = scope === "outcome" && assignment[1] === inputBinding && /^\s*(?:\w+\s*\?\s*NO_CRITERIA_REVIEWER_OUTCOME\s*:\s*)?reviewerOutcome\s*\(\s*\{\s*$/.test(assignment[2]);
     let end = index;
     let expression = assignment[2];
     let depth = 0;

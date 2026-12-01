@@ -132,7 +132,7 @@ test("W1-T15039 criterion 1 class: setup refusal follows the failing module impo
       "  }",
       "}",
     ].join("\n"),
-    "src/lib/mounts.ts": "export function resolveMount() {\n  return (true);\n}\n",
+    "src/lib/mounts.ts": "export function resolveMount() {\n  return Boolean(true);\n}\n",
     "src/lib/worker.ts": "export function renderWorkerSettings(mount) { return mount; }\nexport function spawnWorker() { return 1; }\n",
     [review]: reviewerLibrary(["core"]),
   });
@@ -143,21 +143,21 @@ test("W1-T15039 criterion 1 class: setup refusal follows the failing module impo
     "src/lib/worker.ts": "export function renderWorkerSettings(mount) { return mount; }\nexport function spawnWorker() { return 2; }\n",
   });
   const commentOnly = commit(repo, "explain how reviewer mounts are resolved (#165)", {
-    "src/lib/mounts.ts": "export function resolveMount() {\n  // Select the reviewer mount.\n  return (true);\n}\n",
+    "src/lib/mounts.ts": "export function resolveMount() {\n  // Select the reviewer mount.\n  return Boolean(true);\n}\n",
   });
   const explain = commit(repo, "document the mount return value inline (#166)", {
-    "src/lib/mounts.ts": "export function resolveMount() {\n  // Select the reviewer mount.\n  return (true); // The fixture mount is ready.\n}\n",
+    "src/lib/mounts.ts": "export function resolveMount() {\n  // Select the reviewer mount.\n  return Boolean(true); // The fixture mount is ready.\n}\n",
   });
   assert.equal(await findOffendingMerge(async (args) => repo.git(...args), commentOnly, explain, [reason]), undefined);
   const annotated = commit(repo, "document the reviewer mount's return type (#170)", {
-    "src/lib/mounts.ts": "export function resolveMount(): boolean {\n  // Select the reviewer mount.\n  return (true); // The fixture mount is ready.\n}\n",
+    "src/lib/mounts.ts": "export function resolveMount(): boolean {\n  // Select the reviewer mount.\n  return Boolean(true); // The fixture mount is ready.\n}\n",
   });
   assert.equal(await findOffendingMerge(async (args) => repo.git(...args), explain, annotated, [reason]), undefined);
   const wrapped = commit(repo, "wrap the mount's return expression (#174)", {
-    "src/lib/mounts.ts": "export function resolveMount(): boolean {\n  // Select the reviewer mount.\n  return (\n    true\n  );\n}\n",
+    "src/lib/mounts.ts": "export function resolveMount(): boolean {\n  // Select the reviewer mount.\n  return Boolean(\n    true,\n  );\n}\n",
   });
   const reflowed = commit(repo, "put the parenthesized return on one line (#175)", {
-    "src/lib/mounts.ts": "export function resolveMount(): boolean {\n  // Select the reviewer mount.\n  return (true);\n}\n",
+    "src/lib/mounts.ts": "export function resolveMount(): boolean {\n  // Select the reviewer mount.\n  return Boolean(true);\n}\n",
   });
   assert.equal(await findOffendingMerge(async (args) => repo.git(...args), wrapped, reflowed, [reason]), undefined);
   const mountChange = commit(repo, "change reviewer mount setup (#132)", {
@@ -460,6 +460,46 @@ test("W1-T15039 criterion 1 class: worker refusals reach the command's outcome i
   const git = async (args: string[]) => repo.git(...args);
   assert.equal(await findOffendingMerge(git, healthy, unrelated, [reason]), undefined);
   assert.equal((await findOffendingMerge(git, healthy, regressed, [reason]))?.sha, regressed);
+});
+
+test("W1-T15039 criterion 1 class: incomplete verdicts reach the command's transcript producer", async (t) => {
+  const repo = gitRepo({ scope: t });
+  const runReview = (transcript: string) => [
+    "export function runReview(replayInput, worker) {",
+    `  const reviewerFindingText = ${transcript};`,
+    '  replayInput = { ...replayInput, stage: "semantic",',
+    "    verdict_lines: recordedReviewVerdictLines(reviewerFindingText ?? null, 1) };",
+    "  const completion = classifyReviewOutcome(replayInput);",
+    '  if (completion.class !== "posted") log("review.semantic_incomplete", { reason: completion.reason });',
+    "}",
+  ].join("\n");
+  const healthy = commit(repo, "record the worker transcript (#179)", {
+    [classifier]: fixtureImport("requiredSemanticRefusal", "required-semantic-review.js"),
+    [emitter]: `export function requiredSemanticRefusal(input) { if (input.verdicts.length === 0) return "${signature}"; }`,
+    [review]: reviewerLibrary(["core"]),
+    [command]: runReview("workerTranscript(worker)"),
+  });
+  commit(repo, "change a registry entry unrelated to the transcript (#180)", { [review]: reviewerLibrary(["core", "console"]) });
+  const regressed = commit(repo, "discard the successful transcript (#181)", { [command]: runReview('""') });
+  const git = async (args: string[]) => repo.git(...args);
+  assert.equal((await findOffendingMerge(git, healthy, regressed, [signature]))?.sha, regressed);
+});
+
+test("W1-T15039 criterion 1 class: a named refusal includes the guard that returns it", async (t) => {
+  const reason = "downgrade-unclassified";
+  const repo = gitRepo({ scope: t });
+  const source = (condition: string) => [
+    `export const DOWNGRADE_UNCLASSIFIED = "${reason}";`,
+    "export function classifyReviewOutcome(input) {",
+    `  if (${condition}) {`,
+    '    return { class: "withheld", reason: DOWNGRADE_UNCLASSIFIED };',
+    "  }",
+    '  return { class: "posted" };',
+    "}",
+  ].join("\n");
+  const healthy = commit(repo, "withhold on unclassified verdicts (#182)", { [classifier]: source("input.unclassified") });
+  const regressed = commit(repo, "withhold classified verdicts too (#183)", { [classifier]: source("!input.unclassified") });
+  assert.equal((await findOffendingMerge(async (args) => repo.git(...args), healthy, regressed, [reason]))?.sha, regressed);
 });
 
 test("W1-T15039 criterion 2 class: a zero-criteria bypass only reaches its own outcome", async (t) => {
