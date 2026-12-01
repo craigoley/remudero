@@ -3,7 +3,6 @@ import { prUrlKey } from "./ledger-carry.js";
 import { statSync } from "node:fs";
 import { createLedgerRotationMemo, fingerprintLedgerLine, ledgerLivePath, openLedgerUnion, readLedgerUnionRecordsMemoized } from "./ledger-union.js";
 import { betaDraw, DISPATCH_VALUE_PRIOR_WEIGHT } from "./dispatch-value.js";
-import type { FixMode } from "./prompt-render.js";
 
 /**
  * W1-T5535: THE FIX LANE LEARNS WHICH ARM'S ROUNDS THE HARNESS ACCEPTS.
@@ -105,14 +104,13 @@ function checkNames(value: unknown): string[] {
   });
 }
 
-/** FixMode's named members: its `(string & {})` escape hatch is not one. */
-type NamedFixMode = FixMode extends infer M ? M extends string ? string extends M ? never : M : never : never;
 /**
  * How each fix.dispatch mode reads its red: a conflict, the CI checks it names, or its review fields. Every named
- * FixMode and every ledger-only mode (run-task's plan rounds, the body-only repair) has a row, so a new mode is a type
- * error here, never a silent `other`. A mode the ledger holds but no writer names reads its fields.
+ * FixMode and every ledger-only mode (run-task's plan rounds, the body-only repair) has a row; fix.ts holds the
+ * compile-time check against FixMode (prompt-render.ts sits on a cycle from here), so a new mode is a type error
+ * there, never a silent `other`. A mode the ledger holds but no writer names reads its fields.
  */
-const FIX_MODE_RED_SOURCE = {
+export const FIX_MODE_RED_SOURCE = {
   "merge-conflict": "conflict",
   "plan-conflict": "conflict",
   "ci-log": "checks",
@@ -122,7 +120,7 @@ const FIX_MODE_RED_SOURCE = {
   "proof-discrimination": "fields",
   "plan-gate": "fields",
   "body-repair": "fields",
-} as const satisfies Record<NamedFixMode | "plan-conflict" | "body-repair", "conflict" | "checks" | "fields">;
+} as const;
 const redSourceOf = (mode: unknown): "conflict" | "checks" | "fields" | "legacy" =>
   mode === undefined ? "legacy" : typeof mode === "string" && Object.hasOwn(FIX_MODE_RED_SOURCE, mode)
     ? FIX_MODE_RED_SOURCE[mode as keyof typeof FIX_MODE_RED_SOURCE] : "fields";
