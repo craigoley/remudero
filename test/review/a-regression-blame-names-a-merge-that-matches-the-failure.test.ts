@@ -692,7 +692,7 @@ test("W1-T15039 criterion 1 class: a metadata refusal follows the path into plan
 test("W1-T15039 criterion 1 class: a spawn failure follows snapshot creation inside its try block", async (t) => {
   const reason = "required-semantic-spawn_error";
   const repo = gitRepo({ scope: t });
-  const commandSource = (path: string, parseVerdicts = "parseReviewerVerdicts") => [
+  const commandSource = (path: string, parseVerdicts = "parseReviewerVerdicts", evidenceFile = "review-input.json") => [
     "function materializeReviewerSnapshot(source) {",
     `  return cloneCheckout(${path});`,
     "}",
@@ -701,6 +701,8 @@ test("W1-T15039 criterion 1 class: a spawn failure follows snapshot creation ins
     "  try {",
     '    await withTempDir("review", async () => {',
     "      const snapshot = materializeReviewerSnapshot(source);",
+    `      const evidencePath = join(snapshot.cwd, ".git", "${evidenceFile}");`,
+    "      writeFileSync(evidencePath, evidence);",
     "      const reviewer = await spawnWorker(snapshot);",
     `      ${parseVerdicts}(reviewer);`,
     "    });",
@@ -727,6 +729,50 @@ test("W1-T15039 criterion 1 class: a spawn failure follows snapshot creation ins
   assert.equal(await findOffendingMerge(git, healthy, registry, [reason]), undefined);
   assert.equal(await findOffendingMerge(git, healthy, parsed, [reason]), undefined);
   assert.equal((await findOffendingMerge(git, healthy, snapshot, [reason]))?.sha, snapshot);
+  const evidence = commit(repo, "write reviewer evidence into a missing directory (#265)", {
+    [command]: commandSource('source + ".missing"', "parseReviewerUnable", "missing/review-input.json"),
+  });
+  assert.equal((await findOffendingMerge(git, snapshot, evidence, [reason]))?.sha, evidence);
+});
+
+test("W1-T15039 criterion 1 class: an unclassified downgrade follows replay inputs and its hold lookup", async (t) => {
+  const reason = "downgrade-unclassified";
+  const repo = gitRepo({ scope: t });
+  const commandSource = (clauses: string, head: string, held: boolean) => [
+    "function unclassifiedHoldRecorded(head) {",
+    `  if (!head) return ${held};`,
+    "  return ledgerHasHold(head);",
+    "}",
+    "export async function runReview() {",
+    `  const downgradeUnclassified = unclassifiedDowngrades(semantic, ${clauses}, criteria);`,
+    "  if (downgradeUnclassified.length > 0) {",
+    "    replayInput = { ...replayInput, downgrade_unclassified: downgradeUnclassified,",
+    `      downgrade_unclassified_withheld: await unclassifiedHoldRecorded(${head}) };`,
+    "  }",
+    "  return classifyReviewOutcome(replayInput);",
+    "}",
+  ].join("\n");
+  const healthy = commit(repo, "resolve unclassified downgrades and prior holds (#266)", {
+    [classifier]: `export const DOWNGRADE_UNCLASSIFIED = "${reason}";\n` +
+      "export const classifyReviewOutcome = (input) => ({ reason: input.downgrade_unclassified.length && DOWNGRADE_UNCLASSIFIED });",
+    [review]: reviewerLibrary(["core"]),
+    [command]: commandSource("semanticClauses", "headSha", true),
+  });
+  const registry = commit(repo, "add an unrelated reviewer registry (#267)", { [review]: reviewerLibrary(["core", "console"]) });
+  const classification = commit(repo, "discard clause explanations before deciding whether to withhold (#268)", {
+    [command]: commandSource("[]", "headSha", true),
+  });
+  const lookup = commit(repo, "look up a hold with the wrong head (#269)", {
+    [command]: commandSource("[]", "headSha.slice(0, 7)", true),
+  });
+  const holdReader = commit(repo, "fail open when there is no hold identity (#270)", {
+    [command]: commandSource("[]", "headSha.slice(0, 7)", false),
+  });
+  const git = async (args: string[]) => repo.git(...args);
+  assert.equal(await findOffendingMerge(git, healthy, registry, [reason]), undefined);
+  assert.equal((await findOffendingMerge(git, healthy, classification, [reason]))?.sha, classification);
+  assert.equal((await findOffendingMerge(git, classification, lookup, [reason]))?.sha, lookup);
+  assert.equal((await findOffendingMerge(git, lookup, holdReader, [reason]))?.sha, holdReader);
 });
 
 test("W1-T15039 criterion 1 class: a templated spawn refusal follows the reviewer outcome producer", async (t) => {

@@ -46,10 +46,12 @@
  * each model's FAIL rate against the other models' the same Wilson way. It is observe-only: it opens one
  * incident per diverged model and changes no route, verdict or sha judgment.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { closeSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { createRequire, SourceMap, stripTypeScriptTypes } from "node:module";
 import { basename, dirname, join, posix, resolve } from "node:path";
+import { setImmediate as yieldReviewTurn } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parse, tokenizer, type AnyNode, type Expression, type ExpressionStatement, type Node, type Pattern, type PrivateIdentifier, type SpreadElement } from "acorn";
 import type { Clock } from "./clock.js";
@@ -1240,7 +1242,21 @@ function runtimeReviewLines(source: string): ReviewToken[][] {
   }
 }
 
+const reviewSyntaxCache = new AsyncLocalStorage<Map<string, ReturnType<typeof parseReviewWithSourceMap>>>();
+
 function parseMappedReview(source: string) {
+  const cache = reviewSyntaxCache.getStore();
+  if (cache?.has(source)) return cache.get(source);
+  const parsed = parseReviewWithSourceMap(source);
+  // A blame scan revisits the same blobs; keep its most recent sources only.
+  if (cache !== undefined) {
+    if (cache.size >= 6) cache.delete(cache.keys().next().value!);
+    cache.set(source, parsed);
+  }
+  return parsed;
+}
+
+function parseReviewWithSourceMap(source: string) {
   try {
     const transformed = stripTypeScriptTypes(source, { mode: "transform", sourceMap: true });
     const marker = "//# sourceMappingURL=data:application/json;base64,";
@@ -1674,10 +1690,16 @@ function runtimeReviewShape(source: string, spans: ReviewSourceSpan[]): string |
 }
 
 function changedReviewSpans(diff: string, before: string, after: string, spans: (source: string) => ReviewSourceSpan[]): boolean {
-  const oldLines = runtimeReviewLines(before);
-  const newLines = runtimeReviewLines(after);
   const oldSpans = spans(before);
   const newSpans = spans(after);
+  const intersects = (selected: ReviewSourceSpan[], start: number, count: number) =>
+    count > 0 && selected.some((span) => span.start < start + count && start <= span.end);
+  const hunks = [...diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)].filter((hunk) =>
+    intersects(oldSpans, Number(hunk[1]), Number(hunk[2] ?? "1")) ||
+    intersects(newSpans, Number(hunk[3]), Number(hunk[4] ?? "1")));
+  if (hunks.length === 0) return false;
+  const oldLines = runtimeReviewLines(before);
+  const newLines = runtimeReviewLines(after);
   const inHunk = (lines: ReviewToken[][], selected: ReviewSourceSpan[], start: number, count: number) => {
     const tokens = new Set(lines.slice(start - 1, start - 1 + count).flatMap((line, offset) => {
       const at = start + offset;
@@ -1685,7 +1707,7 @@ function changedReviewSpans(diff: string, before: string, after: string, spans: 
     }));
     return JSON.stringify([...tokens]);
   };
-  for (const hunk of diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
+  for (const hunk of hunks) {
     const oldCode = inHunk(oldLines, oldSpans, Number(hunk[1]), Number(hunk[2] ?? "1"));
     const newCode = inHunk(newLines, newSpans, Number(hunk[3]), Number(hunk[4] ?? "1"));
     if (oldCode !== newCode) {
@@ -1810,6 +1832,7 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
   let importedEmitter = false;
   for (const [path, raw] of sources) {
     if (raw === undefined) continue;
+    await yieldReviewTurn();
     const source = stripComments(raw);
     if (!emitsReviewSignature(source, signature)) continue;
     (historical === undefined ? paths : emitters).add(path);
@@ -1831,7 +1854,7 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
   if (classifierScope !== undefined) emitters.add(REVIEW_OUTCOME_CLASSIFIER);
   else if (importedEmitter) paths.add(REVIEW_OUTCOME_CLASSIFIER);
   if (signature.includes(DOWNGRADE_UNCLASSIFIED)) addDependency({ path: REVIEW_HELPERS, symbol: "classifyDowngrade" });
-  if (paths.has(REVIEW_OUTCOME_CLASSIFIER) || emitters.has(REVIEW_OUTCOME_CLASSIFIER)) {
+  if (paths.has(REVIEW_OUTCOME_CLASSIFIER) || emitters.has(REVIEW_OUTCOME_CLASSIFIER) || signature.includes(DOWNGRADE_UNCLASSIFIED)) {
     // The classifier imports a large review library, but a registry edit there cannot change
     // setup admission or verdict parsing. Require evidence at the actual call or emitting site.
     paths.delete(REVIEW_HELPERS);
@@ -1863,6 +1886,7 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
     if (!sourcesByPath.has(path)) sourcesByPath.set(path, await reviewerSourceAt(git, sha, path));
     const source = sourcesByPath.get(path);
     if (source === undefined) continue;
+    await yieldReviewTurn();
     const reached = reviewDeclarationUnits(source, new Set([symbol]));
     const used = new Set(reached.filter((unit) => !unit.imports).flatMap((unit) => [...unit.refs]));
     for (const imported of reviewImportedBindings(path, source, used)) addDependency(imported);
@@ -1988,9 +2012,48 @@ function reviewCommandSpawnEvidence(
     }
     for (const child of reviewAstChildren(node)) collectCalls(child);
   };
+  const firstSpawn = (node: AnyNode): Node | undefined => {
+    if (node.type === "CallExpression" && node.callee.type === "Identifier" &&
+        /^(?:reviewerSpawnWorker|spawnWorker)$/.test(node.callee.name)) return node.callee;
+    for (const child of reviewAstChildren(node)) {
+      const spawn = firstSpawn(child);
+      if (spawn !== undefined) return spawn;
+    }
+    return undefined;
+  };
   const visit = (node: AnyNode) => {
-    if (node.type === "TryStatement" && node.handler != null && marksSpawnFailure(node.handler.body)) collectCalls(node.block);
+    if (node.type === "TryStatement" && node.handler != null && marksSpawnFailure(node.handler.body)) {
+      const scope = mappedReviewSpan(parsed.map, node.block);
+      const spawn = firstSpawn(node.block);
+      const boundary = spawn === undefined ? undefined : mappedReviewSpan(parsed.map, spawn)?.start;
+      const last = boundary === undefined ? scope?.end : boundary - 1;
+      if (scope !== undefined && last !== undefined && scope.start <= last) evidence.spans.push({ start: scope.start, end: last });
+      collectCalls(node.block);
+    }
     for (const child of reviewAstChildren(node)) visit(child);
+  };
+  visit(parsed.tree);
+}
+
+function reviewCommandDowngradeEvidence(
+  parsed: NonNullable<ReturnType<typeof parseMappedReview>>, evidence: CommandFailureEvidence,
+): void {
+  const add = (node: Node) => {
+    const span = mappedReviewSpan(parsed.map, node);
+    if (span !== undefined) evidence.spans.push(span);
+    for (const name of reviewExpressionNames(parsed.code, node)) evidence.inputs.add(name);
+  };
+  const visit = (node: AnyNode, guard?: Node) => {
+    if (node.type === "VariableDeclarator" && node.id.type === "Identifier" && node.id.name === "downgradeUnclassified") add(node);
+    if (node.type === "AssignmentExpression" && node.left.type === "Identifier" && node.left.name === "replayInput" &&
+        node.right.type === "ObjectExpression" && node.right.properties.some((property) =>
+          property.type === "Property" && (property.key.type === "Identifier" || property.key.type === "Literal") &&
+          /^(?:downgrade_unclassified|downgrade_unclassified_withheld)$/.test(property.key.type === "Identifier" ? property.key.name : String(property.key.value)))) {
+      add(node);
+      if (guard !== undefined) add(guard);
+    }
+    const condition = node.type === "IfStatement" ? node.test : reviewFunction(node) ? undefined : guard;
+    for (const child of reviewAstChildren(node)) visit(child, condition);
   };
   visit(parsed.tree);
 }
@@ -1999,12 +2062,14 @@ function commandFailureEvidence(source: string, signature: readonly string[]): C
   const metadataReason = "head-task-metadata-unavailable";
   const metadata = signature.includes(metadataReason);
   const spawn = signature.includes("required-semantic-spawn_error");
+  const downgrade = signature.includes(DOWNGRADE_UNCLASSIFIED);
   const evidence: CommandFailureEvidence = { spans: [], inputs: new Set() };
-  if (!metadata && !spawn) return evidence;
+  if (!metadata && !spawn && !downgrade) return evidence;
   const parsed = parseMappedReview(source);
   if (parsed === undefined) return evidence;
   if (metadata) reviewCommandMetadataEvidence(parsed, evidence, metadataReason);
   if (spawn) reviewCommandSpawnEvidence(parsed, evidence);
+  if (downgrade) reviewCommandDowngradeEvidence(parsed, evidence);
   if (evidence.spans.length === 0) return evidence;
   const declarations = (topLevelUnits(source) ?? mappedReviewUnits(source))
     .filter((unit) => !unit.imports && unit.names?.some((name) => evidence.inputs.has(name)));
@@ -2205,6 +2270,12 @@ function runTaskLiteralEmitterSpans(source: string, signature: readonly string[]
 export async function findOffendingMerge(
   git: GitText, healthySha: string, regressedSha: string, signature: readonly string[],
 ): Promise<OffendingMerge | undefined> {
+  return reviewSyntaxCache.run(new Map(), () => scanOffendingMerges(git, healthySha, regressedSha, signature));
+}
+
+async function scanOffendingMerges(
+  git: GitText, healthySha: string, regressedSha: string, signature: readonly string[],
+): Promise<OffendingMerge | undefined> {
   const commits = (await git(["rev-list", "--first-parent", "--reverse", `${healthySha}..${regressedSha}`])).split("\n").map((s) => s.trim()).filter(Boolean);
   if (commits.length === 0 || signature.length === 0) return undefined;
   const { paths: reached, emitters, dependencies, classifierScope } = await reviewSignaturePaths(git, regressedSha, signature);
@@ -2219,6 +2290,7 @@ export async function findOffendingMerge(
         reviewerSourceAt(git, parent, path),
         reviewerSourceAt(git, sha, path),
       ]);
+      await yieldReviewTurn();
       const roots = new Set(dependencies.get(path));
       if (path === REVIEW_HELPERS && roots.delete("reviewerOutcome") &&
           reviewerOutcomeEvidence(before ?? "", signature) !== reviewerOutcomeEvidence(after ?? "", signature)) {
