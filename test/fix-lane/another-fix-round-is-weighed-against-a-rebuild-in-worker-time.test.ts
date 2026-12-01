@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import type { Config } from "#src/lib/config.js";
-import { currentStallDepth, fixRoundEconomics, fixRoundHazard, hazardAt, laneCosts, roundEconomicsFields, rowsOfPr, roundsPerMergedPr, stallDepths } from "#src/lib/fix-round-economics.js";
+import { currentStallDepth, economicsRedSet, fixRoundEconomics, fixRoundHazard, hazardAt, laneCosts, roundEconomicsFields, rowsOfPr, roundsPerMergedPr, stallDepths } from "#src/lib/fix-round-economics.js";
 import { withTempDir } from "#src/lib/tmp.js";
 import { runFixRung } from "#test/helpers/run-task-test.js";
 import { buildFixProgressInput } from "#src/lib/fix-progress-judge.js";
@@ -24,6 +24,17 @@ function pr(pr: number, reds: string[], state: "merged" | "closed" | "open", ms 
   return rows;
 }
 const same = (k: number, check = "test") => Array.from({ length: k }, () => check);
+const ALPHA17 = "https://github.com/acme/alpha/pull/17";
+/** A timed retrigger as the sweep writes it (number only), completed by a fix.done that names the full repair URL. */
+const timedRetrigger = (red = "a", round = "alpha-retrigger") => [
+  { ts: ts(), step: "fix.retrigger", pr_number: 17, round_id: round, dispatch_red: [red] },
+  { ts: ts(), step: "fix.done", repair_pr_url: ALPHA17, round_id: round, worker_duration_ms: 6 * MIN },
+];
+/** acme/alpha#17: one dispatched round, then a timed retrigger on the same red, then merged; acme/beta#17 stays open. */
+const alphaRetriggered = () => {
+  const [dispatch, done, merged] = repoPr("acme/alpha", 17, ["a"], "merged");
+  return [dispatch!, done!, ...timedRetrigger(), merged!, ...repoPr("acme/beta", 17, ["b"], "open")];
+};
 /** {@link pr}, but every row names its PR the way the fix lane and the sweep write it: the full repair or PR URL. */
 function repoPr(repo: string, number: number, reds: string[], state: "merged" | "closed" | "open"): Record<string, unknown>[] {
   const url = `https://github.com/${repo}/pull/${number}`;
@@ -73,6 +84,8 @@ test("W1-T15388 criterion 1: the hazard table is keyed on stall depth, counts a 
     "a number-only row joins the one qualified PR the window holds with that number");
   assert.deepEqual(fixRoundHazard([...twoRepos.filter(r => r.step !== "pr.terminal"), bareTerminal]), [],
     "a number-only row two repositories could own joins neither");
+  assert.deepEqual(fixRoundHazard(alphaRetriggered()), [{ stall: 0, merged: 0, failed: 1 }, { stall: 1, merged: 1, failed: 0 }],
+    "a number-only timed retrigger joins the PR its own fix.done names, and is the merged PR's last round");
 });
 
 test("W1-T15388 criterion 2: a stall depth's hazard shrinks its own cell toward the lane hazard, and a depth past the deepest observed reads the deepest cell", () => {
@@ -92,6 +105,11 @@ test("W1-T15388 criterion 2: a stall depth's hazard shrinks its own cell toward 
     currentStallDepth(buildFixProgressInput({ taskId: "PR-17", prNumber: 17, headSha: "h", currentRed: ["a"], ledger: rows }).rounds, ["a"]);
   assert.equal(depthOf(ledger), 2, "the unfiltered ledger lends PR #17 another repository's round");
   assert.equal(depthOf(rowsOfPr(ledger, "https://github.com/acme/beta/pull/17")), 1);
+  const retriggered = [...repoPr("acme/alpha", 17, ["a"], "open"), ...timedRetrigger().map(row => ({ ...row, task_id: "PR-17" })),
+    ...repoPr("acme/beta", 17, ["b"], "open")];
+  assert.equal(currentStallDepth(buildFixProgressInput({ taskId: "PR-17", prNumber: 17, headSha: "h", currentRed: ["a"],
+    ledger: rowsOfPr(retriggered, ALPHA17) }, economicsRedSet).rounds, ["a"]), 2,
+    "the number-only retrigger is kept for the PR its completion names");
   assert.equal(depthOf(rowsOfPr(pr(17, ["a", "a"], "open").map(row => ({ ...row, task_id: "PR-17" })), "https://github.com/acme/beta/pull/17")), 2, "a single-repository ledger with number-only rows is kept");
 });
 
@@ -119,6 +137,7 @@ test("W1-T15388 criterion 3: worker time is the cost unit — medians of fix.don
   assert.equal(roundsPerMergedPr(pr(2, same(4), "closed")), undefined);
   assert.equal(roundsPerMergedPr([...repoPr("acme/alpha", 17, ["a"], "merged"), ...repoPr("acme/beta", 17, ["a"], "open")]), 1,
     "another repository's open PR with the same number lends the merged PR no round");
+  assert.equal(roundsPerMergedPr(alphaRetriggered()), 2, "the merged PR's timed retrigger is one of its rounds");
   const [dispatch, done, merged] = pr(1, ["a"], "merged");
   const retrigger = { step: "fix.retrigger", round_id: "retry" };
   const retriggerDone = { ...retrigger, step: "fix.done", repair_pr_url: "https://github.com/acme/remudero/pull/1", worker_duration_ms: MIN };
@@ -166,6 +185,10 @@ test("W1-T15388 criterion 5: invariant:no-measure-no-row — with no fix round, 
   assert.equal(unmerged.laneHazard, 1 / 4, "one virtual success and one virtual failure regularize two observed failures");
   assert.equal(unmerged.roundsPerMergedPr, 4);
   assert.equal(unmerged.freshFixMs, 4 * (6 * MIN + 10 * MIN));
+  const otherRepo17 = { ts: ts(), step: "review.posted", pr_url: "https://github.com/acme/beta/pull/17" };
+  const sole = fixRoundEconomics([...timedRetrigger(), otherRepo17, ...builds(1, 1)], at);
+  assert.ok(sole?.substitutions.includes("rounds-per-merged-pr-unmeasured:1/lane-hazard"),
+    "a sole number-only timed retrigger is still a measured round when another repository shares its PR number");
   const fields = roundEconomicsFields(unmerged, "continue");
   assert.ok(Number.isFinite(fields.expected_fix_ms));
   assert.ok(Number.isFinite(fields.expected_restructure_ms));

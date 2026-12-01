@@ -5587,6 +5587,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ...roundDiffEvidence,
         ...startFields(),
         round_id: roundId,
+        // W1-T15388: the retrigger names its PR as fix.dispatch does; a number alone is ambiguous across repositories.
+        repair_pr_url: opts.prUrl,
         head_sha: priorHeadSha,
         retrigger: retriggers,
         former_retrigger_cap: opts.retriggerCap ?? DEFAULT_FIX_RETRIGGER_CAP,

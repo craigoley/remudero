@@ -116,22 +116,29 @@ function urlPrKey(row: Row): string | undefined {
 /**
  * `rmd fix --repo` and `rmd sweep --repo` share one ledger across repositories, so a PR number alone names more than
  * one PR. A row is keyed by its repository-qualified PR; a row naming only a number takes the one qualified PR the
- * window holds with that number, stays a bare `#n` when none does, and reads `?#n` when several do, so it never joins
- * another repository's PR.
+ * window holds with that number, or the one its round_id's qualified rows name; it stays a bare `#n` when none does,
+ * and reads `?#n` when several do, so it never joins another repository's PR.
  */
 export function economicsPrKeys(rows: readonly Row[]): (row: Row) => string | undefined {
   const byNumber = new Map<number, Set<string>>();
+  // A round's rows share its round_id: a number-only retrigger joins the qualified PR its own fix.done names.
+  const byRound = new Map<string, Set<string>>();
   for (const row of rows) {
     const key = urlPrKey(row);
     const pr = rowPrNumber(row);
     if (key === undefined || pr === undefined) continue;
     (byNumber.get(pr) ?? byNumber.set(pr, new Set()).get(pr)!).add(key);
+    const round = text(row.round_id);
+    if (round !== undefined) (byRound.get(round) ?? byRound.set(round, new Set()).get(round)!).add(key);
   }
   return (row) => {
     const key = urlPrKey(row);
     if (key !== undefined) return key;
     const pr = rowPrNumber(row);
     if (pr === undefined) return undefined;
+    const round = byRound.get(text(row.round_id) ?? "");
+    const joined = round?.size === 1 ? round.values().next().value! : undefined;
+    if (joined !== undefined && joined.endsWith(`#${pr}`)) return joined;
     const keys = byNumber.get(pr);
     // `?#n`: several repositories' PRs carry this number, and the row cannot say which it belongs to.
     return keys === undefined ? `#${pr}` : keys.size === 1 ? keys.values().next().value : `?#${pr}`;
