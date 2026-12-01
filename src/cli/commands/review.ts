@@ -3662,13 +3662,13 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   // returns the `gh --json` shape and passes through untouched. Both arms yield the SAME five
   // fields, so nothing downstream of `body` can tell which transport served it.
   // W1-T15438 C1: a record-only review pins its diff to the PR's base sha, so its branch-name read asks for it too.
-  const viewArgs = reviewViewArgs(owner, repo, prArg);
-  const args = flagValue(rest, REVIEW_RECORD_ONLY_FLAG) === undefined ? viewArgs : recordOnlyViewArgs(viewArgs);
+  const args = reviewViewArgs(owner, repo, prArg);
+  const readArgs = flagValue(rest, REVIEW_RECORD_ONLY_FLAG) === undefined ? args : recordOnlyViewArgs(args);
   // W1-T15037: the own-start reading comes before the first gh read, whose read-cadence lock can wait for many
   // minutes; main moving during that wait is the same case as the W1-T9727 admission wait, not stale code.
   const ownStartReading = deps.reviewStartFreshness ??
     (deps.judgeAtOwnStart === true ? await ownStartFreshness(reviewerCodeFreshnessDep) : undefined);
-  const raw = await (deps.fetchView ?? ghJsonAsync)(args);
+  const raw = await (deps.fetchView ?? ghJsonAsync)(readArgs);
   exit.step = "setup";
   // The sweep's open-PR snapshot can age while earlier reviews run. The numeric arm already
   // fetched the live REST row, so decline a closed PR before fetching its head or building a

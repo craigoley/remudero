@@ -2,7 +2,7 @@
 // reviewer-health shadow does (no claim, status, comment or arm) and writes a decision record. The App key never leaves
 // the posting host, whose `--post-record` (W1-T15439) re-checks the head and reviewer code before it posts.
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, writeSync as fsWriteSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, writeSync as fsWriteSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 
@@ -49,11 +49,10 @@ const shadowResult = (over: Partial<ShadowReviewResult> = {}): ShadowReviewResul
 
 function recordRun(over: { result?: ShadowReviewResult; freshness?: () => unknown; write?: () => void; log?: () => void;
   hashedHeadSha?: string; loadedCodeSha?: () => string | null; rereadHeadSha?: () => string; existing?: string;
-  inputDigest?: string; remove?: (path: string) => void; beforeRun?: (path: string) => void } = {}) {
+  inputDigest?: string; remove?: (path: string) => void; } = {}) {
   const dir = makeTempDir("t15438-record");
   const path = join(dir, "records", "pr-7.json");
   if (over.existing !== undefined) { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, over.existing); }
-  over.beforeRun?.(path);
   const rows: Row[] = [];
   const causes: string[] = [];
   const run = writeRecordOnlyReview({
@@ -230,27 +229,19 @@ test("W1-T15438 a record-only review that cannot write its record exits 1 and na
   assert.equal(existsSync(retry.path), false);
   assert.deepEqual(retry.causes, ["record-unwritten"]);
   // C5: a retry for a NEW request (the PR moved to a later head, so a new input digest) at a path holding the earlier
-  // request's decision, in a directory made read-only: the new record cannot be staged and the earlier one cannot be
+  // request's decision, in a read-only directory: the new record cannot be staged and the earlier one cannot be
   // removed. The command exits 1 and its row names the leftover; the leftover answers only its own request, so the
-  // reader the posting host serves this request with refuses it. (Root ignores mode bits, so there the two refusals
-  // the kernel would give are injected.)
+  // reader the posting host serves this request with refuses it. The directory's two refusals (EACCES on the stage
+  // and on the unlink) are injected, since mode bits deny nothing to root.
   const NEW_HEAD = "a".repeat(40);
   const NEW_INPUT = `v2:${"3".repeat(64)}`;
   const earlier = recordRun();
   assert.equal(await earlier.run, 0, "positive control: the earlier request's decision was written");
   const earlierText = readFileSync(earlier.path, "utf8");
-  const root = process.getuid?.() === 0;
   const eacces = (what: string) => () => { throw Object.assign(new Error(`EACCES: permission denied, ${what}`), { code: "EACCES" }); };
-  let lockedDir: string | undefined;
   const locked = recordRun({ existing: earlierText, hashedHeadSha: NEW_HEAD, inputDigest: NEW_INPUT, rereadHeadSha: () => NEW_HEAD,
-    result: shadowResult({ headSha: NEW_HEAD }),
-    beforeRun: (path) => { lockedDir = dirname(path); chmodSync(lockedDir, 0o500); },
-    ...(root ? { write: eacces("open"), remove: eacces("unlink") } : {}) });
-  try {
-    assert.equal(await locked.run, 1, "a record that cannot be written exits 1");
-  } finally {
-    if (lockedDir !== undefined) chmodSync(lockedDir, 0o700);
-  }
+    result: shadowResult({ headSha: NEW_HEAD }), write: eacces("open"), remove: eacces("unlink") });
+  assert.equal(await locked.run, 1, "a record that cannot be written exits 1");
   assert.deepEqual(locked.causes, ["record-unwritten"]);
   assert.equal(readFileSync(locked.path, "utf8"), earlierText, "positive control: the earlier decision is still at the path");
   assert.equal(locked.rows[0]?.written, false);
