@@ -486,7 +486,7 @@ test("W1-T2659 REACHABILITY: daemonCommand WIRES the wipe-test rung into the dep
     // Without run-task.ts's producer line these are `undefined` and the whole rung is unreachable,
     // however many unit tests the rung itself carries.
     assert.equal(typeof captured.checkWipeTestCadence, "function", "a self-target daemon must wire the decision hook");
-    assert.equal(typeof captured.runWipeTestCadence, "function", "a self-target daemon must wire the runner");
+    assert.equal(typeof captured.wipeTestCadenceChild?.start, "function", "a self-target daemon must wire the child runner");
   } finally {
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
