@@ -133,7 +133,7 @@ export function computeFlowAllocation(input: {
   const rates: Record<FlowLane, number[]> = { build: [], review: [], fix: [] };
   const ordered = [...input.snapshots].sort((a, b) => a.snapshot.instance.localeCompare(b.snapshot.instance));
   for (const { snapshot, passIntervalMs, inFlight, averageOccupiedLanes } of ordered) {
-    const publishedAt = Date.parse(snapshot.publishedAt);
+    const publishedAt = Date.parse(snapshot.publishedAt); // expiring-fixture: exempt -- freshness is 2x the measured pass interval, no fixed threshold; tests stamp from a fixed NOW.
     const age = input.now - publishedAt;
     if (!nonnegative(age) || !positive(passIntervalMs) || age > 2 * passIntervalMs) {
       ignored.push(snapshot.instance);
