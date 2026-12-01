@@ -29,6 +29,7 @@ import { configureEscalationTriage, ghIssueGateway, tryEscalate } from "../../li
 import { createSweepStageWatch, escalatePostReviewStall, SWEEP_STAGE_STREAK_SLICE, type SweepStageOutcome } from "../../lib/escalation-catalogue.js";
 import { ghPrDiffAsync } from "../../lib/pr-diff.js";
 import { riskJudgePlanContextDigestFor } from "../../lib/risk-judge.js";
+import { opsFixTaskContextDigest } from "../../lib/task-lookup.js";
 import { fixRebaseMergeFactsFromRest, ghUpdateBranch, readHeadShaRest } from "../../lib/arm-auto-merge.js";
 import { reviewLedgerLegibilityFields, fetchPrLifecycle, fetchPrLifecycleAsync, postReviewPending, postReviewStatusGuarded } from "../../lib/review.js";
 import { applyMergeProbeEvidence, defaultMergeProbeGit, probeOpenPrMerges, type MergeProbeGit } from "../../lib/merge-probe.js";
@@ -954,6 +955,14 @@ export function readInboxDraftBatchStartMs(path: string, nowMs: number): number 
   }
 }
 
+function fixTaskContextDigestFor(plan: Plan, publicPlan: Plan): NonNullable<SweepDeps["fixTaskContextDigestFor"]> {
+  const publicDigest = riskJudgePlanContextDigestFor(plan);
+  return (pr) => {
+    const task = pr.taskId === undefined ? undefined : plan.byId.get(pr.taskId);
+    return task !== undefined && !publicPlan.byId.has(task.id) ? opsFixTaskContextDigest(task) : publicDigest(pr);
+  };
+}
+
 /**
  * The daemon's per-iteration sweep hook (acceptance 4: the SAME runSweep the CLI
  * uses). Best-effort by the DaemonDeps.sweep contract — swallows its own errors so
@@ -1264,6 +1273,7 @@ export function buildSweepHook(
           reviewerCodeRecovery,
           judgeHandedOffHead: handedOffHeadRiskJudge(owner, repo, config, judgePlan, ledgerPath, runId, log),
           planContextDigestFor: riskJudgePlanContextDigestFor(judgePlan),
+          fixTaskContextDigestFor: fixTaskContextDigestFor(judgePlan, plan),
           ...codeScanningJudgeDeps(owner, repo, config, judgePlan, runId, log),
           // W1-T2584: closes review admission on the wall-clock timeout; W1-T3491 threads the
           // independent STOP/PAUSE worker-admission check. Direct/tests calls omit both and
@@ -1556,6 +1566,7 @@ export function buildSweepLightHook(
           }),
           judgeHandedOffHead: handedOffHeadRiskJudge(owner, repo, config, judgePlan, ledgerPath, runId, log),
           planContextDigestFor: riskJudgePlanContextDigestFor(judgePlan),
+          fixTaskContextDigestFor: fixTaskContextDigestFor(judgePlan, activePlan),
           ...codeScanningJudgeDeps(owner, repo, config, judgePlan, runId, log),
           ...headContractRefresh,
         }, policy)];

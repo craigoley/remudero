@@ -1,10 +1,16 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { isSafeTaskId } from "./fleet-control.js";
-import { defaultGitRunnerAsync, loadPlan, loadPlanAtRefAsync, loadPlanQuarantiningDuplicates, MOVED_FROM_VALUE, parseTasksFromYaml, PlanError, TASK_RISKS, TASK_STATUSES, TASK_TYPES, type Plan, type Task } from "./plan.js";
+import { defaultGitRunnerAsync, loadPlan, loadPlanAtRefAsync, loadPlanQuarantiningDuplicates, MOVED_FROM_VALUE, parseTasksFromYaml, PlanError, TASK_RISKS, TASK_STATUSES, TASK_TYPES, taskIntentDigest, type Plan, type Task } from "./plan.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { readLastGoodOpsCatalogSnapshot, readOpsCatalogSnapshotAsync, type OpsCatalogApi, type OpsCatalogReadOptions, type OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import type { PlanCriteriaAtHeadResult } from "./review.js";
+
+/** Bind a detached fix to the full canonical ops record, independent of its checkout label. */
+export function opsFixTaskContextDigest(task: Task): string {
+  const fields = [taskIntentDigest(task), task.new_path_approval_ref ?? null, task.risk_ruling ?? null];
+  return createHash("sha256").update("remudero:ops-fix-context-v1\0").update(JSON.stringify(fields)).digest("hex");
+}
 
 export interface TaskLookupOptions {
   stateDir?: string;

@@ -18762,6 +18762,8 @@ export interface SweepDeps {
    *  Production wires {@link riskJudgeHandedOffHead}; omitted, such a head is held, never armed. */
   judgeHandedOffHead?: (pr: OpenPrView, signal?: AbortSignal) => Promise<HandedOffHeadJudgment>;
   planContextDigestFor?: (pr: OpenPrView) => string | undefined;
+  /** Ops fix envelopes bind to the entire task record, while the risk judge keeps its text-only key. */
+  fixTaskContextDigestFor?: (pr: OpenPrView) => string | undefined;
   /** W1-T5523 — where that judgment runs: off the pass, capped and bounded. Omitted, the process-wide
    *  pool, so the dedup and the cap span every pass and both sweep entrypoints. */
   handedOffHeadJudgments?: HandedOffHeadJudgmentPool;
@@ -23145,7 +23147,7 @@ export interface FixDispatchEnvelope {
   fixAdmissionLockDir?: string;
   /** W1-T13991: the dispatching sweep's holder of the PR's admission lock, which the child adopts in place. */
   fixAdmissionOwner?: InflightLockInfo;
-  /** The canonical task context the sweep saw (`planContextDigestFor`); a child that reads another one refuses. */
+  /** The task context the sweep saw; a child that reads another one refuses. */
   planContextDigest?: string;
   dedupeKey?: string;
 }
@@ -27126,7 +27128,7 @@ async function runSweepPinned(
       envelope = buildFixDispatchEnvelope(pr, withDispatchCauseProgress(pr, evidence), { fixKey: claim.fixKey, decidedAtMs: deps.now?.() ?? systemClock.now(),
         admissionSinceMs: claim.control.admissionSinceMs, fixAdmissionLockDir: deps.fixAdmissionLockDir,
         ...(heldAdmission === undefined ? {} : { fixAdmissionOwner: heldAdmission.lock.owner }),
-        planContextDigest: deps.planContextDigestFor?.(pr), dedupeKey });
+        planContextDigest: (deps.fixTaskContextDigestFor ?? deps.planContextDigestFor)?.(pr), dedupeKey });
     } catch (error) {
       log("sweep.fix.child_envelope_refused", { pr_number: pr.prNumber, head_sha: pr.headSha, error: String((error as Error)?.message ?? error) });
       return false;

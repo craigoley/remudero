@@ -1,6 +1,6 @@
 import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementAction, type ImprovementPlanReceipt } from "./lib/improvement-thread.js";
 import { fileEligibleFollowups, followupFilingPresentation, type FollowupFinalizer } from "./lib/followup-filing.js";
-import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
+import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
 import type { OpsCatalogApi } from "./lib/ops-catalog-source.js";
 import { operatorReleaseContractChanged, operatorReleasePin, qualifyReleaseEvidence, readReleaseLedgerLines, releaseContractPins, type ReleaseEvidence } from "./lib/operator-release.js";
 import {
@@ -46883,7 +46883,8 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
       projections.set(taskId, projection);
       const status = projection.get(taskId);
       if (!status || status.indeterminate) throw new Error(`task ${taskId}'s merge projection is unreadable`);
-      const digest = timed("child-context-digest", () => riskJudgePlanContextDigestFor(plan)({ taskId }));
+      const digest = timed("child-context-digest", () => catalog.catalog === "ops"
+        ? opsFixTaskContextDigest(task) : riskJudgePlanContextDigestFor(plan)({ taskId }));
       return { found: true, merged: status.merged,
         retired: task.status === "blocked" && task.retirement !== undefined,
         ...(catalog.catalog === "ops" ? { requiresContextDigest: true as const } : {}),

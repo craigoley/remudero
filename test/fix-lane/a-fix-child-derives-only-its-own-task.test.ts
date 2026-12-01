@@ -10,7 +10,7 @@ import { test } from "node:test";
 
 import type { Config } from "#src/lib/config.js";
 import type { OpsCatalogLastGood, OpsCatalogSnapshot } from "#src/lib/ops-catalog-source.js";
-import { composeSecondaryPlan } from "#src/lib/task-lookup.js";
+import { composeSecondaryPlan, opsFixTaskContextDigest } from "#src/lib/task-lookup.js";
 import { disposeSharedPauseRefresh, type SharedPauseGitDeps } from "#src/lib/fleet-control.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { riskJudgePlanContextDigestFor } from "#src/lib/risk-judge.js";
@@ -35,7 +35,8 @@ type Row = { step: string } & Record<string, unknown>;
 
 const filler = (count: number): string[] => Array.from({ length: count }, (_, i) => `W1-T1366${String(i).padStart(3, "0")}`);
 const taskRow = (id: string) => ({ id, title: `task ${id}`, repo: "remudero", type: "implement", verify: "auto", depends_on: [],
-  status: "queued", files: ["src/lib/status.ts"], design: "a fixture task" });
+  status: "queued", files: ["src/lib/status.ts"], design: "a fixture task",
+  acceptance: [{ claim: "the fixture contract", proof: "unit test: original proof" }] });
 
 const mergedPr: PrRef = { number: 900, url: `https://github.com/${SLUG}/pull/900`, state: "MERGED", headRefName: `run-${MERGED}-1795000000000` };
 const openPr: PrRef = { number: 901, url: `https://github.com/${SLUG}/pull/901`, state: "OPEN", headRefName: `run-${OPEN}-1795000000001` };
@@ -132,7 +133,8 @@ function detached(taskId: string, planIds: string[], github: FakeGitHub, catalog
     claimFixAdmission: () => ({ admitted: true as const }),
     dispatcher: (plan: ReturnType<typeof loadPlan>) => ({ dispatchFix: async () => {
       dispatched++;
-      dispatchedDigest = riskJudgePlanContextDigestFor(plan)({ taskId });
+      dispatchedDigest = catalog && !planIds.includes(taskId)
+        ? opsFixTaskContextDigest(plan.byId.get(taskId)!) : riskJudgePlanContextDigestFor(plan)({ taskId });
     } }),
   };
   const run = (currentEnvelope = envelope) => {
@@ -200,8 +202,7 @@ function opsDecision() {
     const opsPlan = loadPlan(writePlan(root, [NEITHER]));
     const composed = composeSecondaryPlan(publicPlan, opsPlan);
     assert.equal(composed.outcome, "ok");
-    const decided = riskJudgePlanContextDigestFor(composed.plan)({ taskId: NEITHER });
-    assert.ok(decided);
+    const decided = opsFixTaskContextDigest(composed.plan.byId.get(NEITHER)!);
     return { decided, publicPlan, opsPlan };
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -212,7 +213,10 @@ const opsCounts = { treeEntries: 1, shards: 1, bytes: 64, passes: 1, fetchedObje
 
 test("W1-T15459 accepts an unchanged ops task with the recorded digest", async () => {
   const { decided, publicPlan, opsPlan } = opsDecision();
-  const d = detached(NEITHER, [OPEN], gateway(), { snapshot: { outcome: "ok", plan: opsPlan, counts: opsCounts } });
+  const reread = { ...opsPlan.tasks[0]!, sourcePath: "a different checkout's parse label" };
+  const d = detached(NEITHER, [OPEN], gateway(), { snapshot: {
+    outcome: "ok", plan: { tasks: [reread], byId: new Map([[NEITHER, reread]]) }, counts: opsCounts,
+  } });
   const seen: FixDispatchEnvelope[] = [];
   const shim = ghShim([{ when: "", stdout: "[]" }]);
   const oldPath = process.env.PATH;
@@ -269,11 +273,14 @@ test("W1-T15459 accepts an unchanged ops task with the recorded digest", async (
 
 test("W1-T15459 refuses changed or unreadable catalog evidence before dispatch", async () => {
   const { decided, publicPlan, opsPlan } = opsDecision();
-  const changed = { ...opsPlan.tasks[0]!, title: "a changed task", design: "a different fix" };
+  const task = opsPlan.tasks[0]!;
+  const changed = { ...task, title: "a changed task", design: "a different fix" };
+  const proofOnly = { ...task, acceptance: [{ ...task.acceptance![0]!, proof: "unit test: a replacement proof" }] };
   const unreadable = { outcome: "unreadable", counts: opsCounts } as const;
   const lastGood = { outcome: "ok", plan: opsPlan, identityDigest: "kept", acceptedAt: 1, ageMs: 300_000, counts: opsCounts } as const;
   const cases: Array<[string, OpsCatalogSnapshot, RegExp, OpsCatalogLastGood?]> = [
     [NEITHER, { outcome: "ok", plan: { tasks: [changed], byId: new Map([[NEITHER, changed]]) }, counts: opsCounts }, /canonical context changed/],
+    [NEITHER, { outcome: "ok", plan: { tasks: [proofOnly], byId: new Map([[NEITHER, proofOnly]]) }, counts: opsCounts }, /canonical context changed/],
     [NEITHER, unreadable, /catalog is unreadable \(ops-unreadable\)/],
     [NEITHER, unreadable, /catalog is unreadable \(ops-unreadable\)/, lastGood],
     [OPEN, { outcome: "ok", plan: publicPlan, counts: opsCounts }, /catalog holds this task/],
@@ -283,6 +290,8 @@ test("W1-T15459 refuses changed or unreadable catalog evidence before dispatch",
   const publicDigest = riskJudgePlanContextDigestFor(publicPlan)({ taskId: OPEN });
   const moving = detached(OPEN, [OPEN], gateway(), { decided: publicDigest, snapshot: { outcome: "ok", plan: moves, counts: opsCounts } });
   const withoutDigest = detached(NEITHER, [OPEN], gateway(), { snapshot: { outcome: "ok", plan: opsPlan, counts: opsCounts } });
+  const legacy = detached(NEITHER, [OPEN], gateway(), { decided: riskJudgePlanContextDigestFor(opsPlan)({ taskId: NEITHER }),
+    snapshot: { outcome: "ok", plan: opsPlan, counts: opsCounts } });
   try {
     assert.ok(publicDigest);
     await assert.rejects(moving.run(), /pending-catalog-move/);
@@ -290,9 +299,12 @@ test("W1-T15459 refuses changed or unreadable catalog evidence before dispatch",
     assert.equal(projectionRows(moving.rows).length, 0);
     await assert.rejects(withoutDigest.run(), /canonical context was unavailable/);
     assert.equal(withoutDigest.dispatched(), 0);
+    await assert.rejects(legacy.run(), /canonical context changed/);
+    assert.equal(legacy.dispatched(), 0);
   } finally {
     moving.cleanup();
     withoutDigest.cleanup();
+    legacy.cleanup();
   }
   for (const [taskId, snapshot, reason, kept] of cases) {
     const d = detached(taskId, [OPEN], gateway(), { decided, snapshot, lastGood: kept });
