@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import type { Config } from "#src/lib/config.js";
-import { currentStallDepth, economicsRedSet, fixRoundEconomics, fixRoundHazard, hazardAt, laneCosts, roundEconomicsFields, rowsOfPr, roundsPerMergedPr, stallDepths } from "#src/lib/fix-round-economics.js";
+import { currentStallDepth, economicsRedSet, fixRoundEconomics, fixRoundHazard, hazardAt, laneCosts, roundEconomicsFields, rowsOfPr, roundsPerMergedPr, shadowRowsOfPr, stallDepths } from "#src/lib/fix-round-economics.js";
 import { withTempDir } from "#src/lib/tmp.js";
 import { runFixRung } from "#test/helpers/run-task-test.js";
-import { buildFixProgressInput } from "#src/lib/fix-progress-judge.js";
+import { buildFixProgressInput, rowPrNumber } from "#src/lib/fix-progress-judge.js";
+import { readFileSync } from "node:fs";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // W1-T15388 (stuck-PR plan WP7c): another fix round is weighed, in worker time, against rebuilding the task.
 // OBSERVED 2026-11-30 (host replay of v1, keyed on the round index): 60 PRs decided restructure, 52 of which merged
@@ -144,7 +146,8 @@ test("W1-T15388 criterion 3: worker time is the cost unit — medians of fix.don
   assert.equal(roundsPerMergedPr([dispatch!, done!, retrigger, retriggerDone, retriggerDone, merged!]), 2);
   assert.equal(roundsPerMergedPr([dispatch!, done!, { ...retrigger, pr_number: 1 }, retriggerDone, merged!]), 2);
   assert.equal(roundsPerMergedPr([dispatch!, done!, retrigger, merged!]), 1, "an unfinished retrigger adds no worker round");
-  assert.deepEqual(fixRoundHazard([dispatch!, done!, retrigger, retriggerDone, merged!]), [{ stall: 0, merged: 0, failed: 1 }]);
+  assert.deepEqual(fixRoundHazard([dispatch!, done!, retrigger, retriggerDone, merged!]), [{ stall: 0, merged: 1, failed: 1 }],
+    "a retrigger written before dispatch_red is the merged PR's last round, at stall 0");
   assert.deepEqual(fixRoundHazard([dispatch!, done!, { ...retrigger, dispatch_red: ["a", "a", null] }, retriggerDone, merged!]),
     [{ stall: 0, merged: 0, failed: 1 }, { stall: 1, merged: 1, failed: 0 }]);
   const sameTask = { step: "run.start", lane: "run-task", task_id: "W1-T7" };
@@ -341,4 +344,54 @@ describe("W1-T15388 criteria 2 and 7: strike paths record their own red and iden
       }
     }));
   }
+});
+
+test("W1-T15388 criterion 1: a pre-dispatch_red retrigger that was a merged PR's last round records the merge", () => {
+  const [dispatch, done, merged] = repoPr("acme/alpha", 17, ["a"], "merged");
+  const legacy = [{ ts: ts(), step: "fix.retrigger", pr_number: 17, round_id: "legacy" },
+    { ts: ts(), step: "fix.done", repair_pr_url: ALPHA17, round_id: "legacy", worker_duration_ms: 6 * MIN }];
+  assert.deepEqual(fixRoundHazard([dispatch!, done!, ...legacy, merged!]), [{ stall: 0, merged: 1, failed: 1 }]);
+});
+
+test("W1-T15388 criterion 2: the shadow keys a PR's rounds by its URL, so a task key changed under the PR keeps its depth", () => {
+  const url = "https://github.com/acme/remudero/pull/41";
+  const before = [{ ts: ts(), step: "fix.dispatch", task_id: "PR-41", round_id: "k1", repair_pr_url: url, head_sha: "h", mode: "ci-log", ci_failures: [{ check: "lint" }] },
+    { ts: ts(), step: "fix.done", task_id: "PR-41", round_id: "k1", repair_pr_url: url, head_sha: "h", worker_duration_ms: MIN }];
+  const other = [{ ts: ts(), step: "fix.dispatch", task_id: "PR-42", round_id: "o1", repair_pr_url: "https://github.com/acme/remudero/pull/42",
+    mode: "ci-log", ci_failures: [{ check: "lint" }] }];
+  const facts = (ledger: Record<string, unknown>[]) => buildFixProgressInput({ taskId: "W1-T99", prNumber: 41, headSha: "h", currentRed: ["lint"], ledger }, economicsRedSet);
+  assert.equal(facts(rowsOfPr([...before, ...other], url)).rounds.length, 0, "keyed by the new task id alone, the earlier round is lost");
+  const { rounds } = facts(shadowRowsOfPr([...before, ...other], url, "W1-T99"));
+  assert.equal(rounds.length, 1);
+  assert.equal(currentStallDepth(rounds, ["lint"]), 1);
+  assert.deepEqual(shadowRowsOfPr(other, url, "W1-T99"), [], "another PR's rows stay out");
+});
+
+test("W1-T15388 criterion 3: a body-only repair or a merge that never started is no worker round", () => {
+  const [dispatch, done, merged] = pr(1, ["a"], "merged");
+  const body = { ts: ts(), step: "fix.dispatch", pr_number: 1, round_id: "body", mode: "body-repair", defect: "no-header" };
+  assert.equal(roundsPerMergedPr([body, merged!]), 0, "a PR that took no worker round");
+  assert.equal(roundsPerMergedPr([dispatch!, done!, body, merged!]), 1);
+  const refused = [{ ts: ts(), step: "fix.dispatch", pr_number: 1, round_id: "m", mode: "merge-conflict", conflicted_files: ["a"] },
+    { ts: ts(), step: "fix.commit_refused", round_id: "m", merge_start_failed: true },
+    { ts: ts(), step: "fix.done", pr_number: 1, round_id: "m", subtype: "commit_refused" }];
+  assert.equal(roundsPerMergedPr([...refused, merged!]), 0);
+});
+
+test("W1-T15388 criterion 5: invariant:no-measure-no-row — a body-only dispatch and a signalled timed completion measure no round", () => {
+  const rows = [{ ts: ts(), step: "fix.dispatch", pr_number: 1, round_id: "body", mode: "body-repair" },
+    { ts: ts(), step: "fix.done", pr_number: 1, round_id: "sig", subtype: "signal_terminated", worker_duration_ms: MIN },
+    { ts: ts(), step: "pr.terminal", pr_number: 1, state: "merged" }, ...builds(2, 1)];
+  assert.equal(fixRoundEconomics(rows, { completedRounds: 0, stallDepth: 0 }), undefined);
+});
+
+test("W1-T15388 criterion 7: the retrigger's PR URL is shadow-only, never a field the live judge reads", () => {
+  assert.equal(rowPrNumber({ round_pr_url: "https://github.com/acme/remudero/pull/7" }), undefined);
+  const source = readFileSync(join(REPO_ROOT, "src/cli/commands/fix.ts"), "utf8");
+  const writer = source.slice(source.indexOf('deps.log("fix.retrigger", {'));
+  const fields = writer.slice(0, writer.indexOf("});"));
+  assert.match(fields, /round_pr_url: opts\.prUrl/);
+  assert.doesNotMatch(fields, /^\s*repair_pr_url:/m);
+  const roundOf = rowsOfPr([{ step: "fix.retrigger", round_pr_url: "https://github.com/acme/beta/pull/7", task_id: "T" }], "https://github.com/acme/alpha/pull/7");
+  assert.deepEqual(roundOf, [], "the shadow still keys the retrigger by its PR");
 });

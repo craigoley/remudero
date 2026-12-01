@@ -106,7 +106,7 @@ interface PrRoundHistory { reds: (string[] | undefined)[]; ids: Set<string>; sta
 
 /** The repository-qualified PR a row names (`owner/repo#n`, lowercase), from its PR URL or its `repo` and number. */
 function urlPrKey(row: Row): string | undefined {
-  const url = prUrlKey(row.repair_pr_url) ?? prUrlKey(row.pr_url);
+  const url = prUrlKey(row.round_pr_url) ?? prUrlKey(row.repair_pr_url) ?? prUrlKey(row.pr_url);
   if (url !== undefined) return url.toLowerCase();
   const repo = text(row.repo);
   const pr = rowPrNumber(row);
@@ -159,11 +159,35 @@ export function rowsOfPr(rows: readonly Row[], prUrl: string): Row[] {
   });
 }
 
+/**
+ * The shadow's view of the PR at `prUrl`, keyed by the PR, not the task: a task key can change under an open PR (a
+ * `Remudero-Task:` trailer added later turns `PR-<n>` into a filed id), so every round a row of this PR names, and
+ * every row under a task key this PR's rows carried, is read under `taskId`. Another PR's rows stay out (rowsOfPr).
+ */
+export function shadowRowsOfPr(rows: readonly Row[], prUrl: string, taskId: string): Row[] {
+  const target = prUrlKey(prUrl)?.toLowerCase();
+  const own = rowsOfPr(rows, prUrl);
+  if (target === undefined) return own;
+  const prKey = economicsPrKeys(rows);
+  const rounds = new Set<string>(), tasks = new Set<string>();
+  for (const row of own) {
+    if (prKey(row) !== target) continue;
+    const round = text(row.round_id), task = text(row.task_id);
+    if (round !== undefined) rounds.add(round);
+    // `unfiled` is shared by every taskless PR: it names no one PR's history.
+    if (task !== undefined && task !== "unfiled") tasks.add(task);
+  }
+  return own.map(row => rounds.has(text(row.round_id) ?? "") || tasks.has(text(row.task_id) ?? "") ? { ...row, task_id: taskId } : row);
+}
+
 /** Each PR's fix rounds in dispatch order, and the terminal state of its latest open period. */
 function prRounds(rows: readonly Row[]): Map<string, PrRoundHistory> {
   const prKey = economicsPrKeys(rows);
   const prs = new Map<string, PrRoundHistory>();
   const completions = new Map<string, Map<string, boolean>>();
+  // A merge of current main that never started spends no worker (W1-T5864): its dispatch is a strike, not a round.
+  const noWorker = new Set(rows.flatMap(row => row.step === "fix.commit_refused" && row.merge_start_failed === true
+    && text(row.round_id) !== undefined ? [text(row.round_id)!] : []));
   for (const row of rows) {
     if (row.step !== "fix.done") continue;
     const pr = prKey(row);
@@ -174,19 +198,22 @@ function prRounds(rows: readonly Row[]): Map<string, PrRoundHistory> {
   }
   for (const [index, row] of rows.entries()) {
     const retrigger = row.step === "fix.retrigger";
-    const dispatch = row.step === "fix.dispatch" && row.kind !== "proof_amendment";
+    // A proof-amendment dispatch is an idempotency identity (W1-T5032), and a body-only repair rewrites the PR body
+    // with no worker: neither is a worker round.
+    const dispatch = row.step === "fix.dispatch" && row.kind !== "proof_amendment" && row.mode !== "body-repair"
+      && !noWorker.has(text(row.round_id) ?? "");
     const id = text(row.round_id) ?? `legacy:${index}`;
     // Run-task can name the PR only on completion. An ambiguous round ID is insufficient to infer it.
     const done = retrigger || dispatch ? completions.get(id) : undefined;
     const pr = prKey(row) ?? (done?.size === 1 ? done.keys().next().value : undefined);
     if (pr === undefined) continue;
     const entry = prs.get(pr) ?? prs.set(pr, { reds: [], ids: new Set() }).get(pr)!;
-    // A proof-amendment dispatch row is an idempotency identity, not a worker round (W1-T5032).
     if (retrigger || dispatch) {
       if (entry.ids.has(id)) continue;
       if (retrigger && done?.get(pr) !== true) continue;
       entry.ids.add(id);
-      // Legacy retriggers spent worker time without recording which red they targeted.
+      // A retrigger written before dispatch_red spent worker time without recording which red it targeted: its red is
+      // unmeasured, which breaks the streak like any changed red (stallDepths).
       entry.reds.push(retrigger && Array.isArray(row.dispatch_red) === false ? undefined : economicsRedSet(row));
       if (entry.state === "closed") delete entry.state;
     } else if (row.step === PR_TERMINAL_STEP && (row.state === "merged" || row.state === "closed")) {
@@ -214,8 +241,8 @@ function hazardCells(prs: Iterable<PrRoundHistory>): HazardCell[] {
   const cell = (stall: number) => cells.get(stall) ?? cells.set(stall, { stall, merged: 0, failed: 0 }).get(stall)!;
   for (const { reds, state } of prs) {
     const depths = stallDepths(reds);
+    // Every round counts, an unmeasured red at stall 0: a merged PR's last round is a merge whatever wrote it.
     depths.forEach((stall, i) => {
-      if (reds[i] === undefined) return;
       if (i < depths.length - 1) cell(stall).failed += 1;
       else if (state === "merged") cell(stall).merged += 1;
       else if (state === "closed") cell(stall).failed += 1;
