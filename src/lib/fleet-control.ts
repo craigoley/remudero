@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { execFileRouted } from "./spawn-helper.js";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -390,10 +390,18 @@ export function sharedPauseReadCache(repoRoot: string, opts: { dir?: string; clo
   return {
     read() {
       try {
-        const st = lstatSync(path);
-        // Only a regular file this user wrote: another user's file could claim the hold is clear.
-        if (!st.isFile() || (uid !== undefined && st.uid !== uid)) return undefined;
-        const v = JSON.parse(readFileSync(path, "utf8")) as { url?: unknown; readAtMs?: unknown; status?: unknown; stdout?: unknown };
+        // One descriptor for the check and the read, never following a link, so the file judged is the file read.
+        const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+        let text: string;
+        try {
+          const st = fstatSync(fd);
+          // Only a regular file this user wrote: another user's file could claim the hold is clear.
+          if (!st.isFile() || (uid !== undefined && st.uid !== uid)) return undefined;
+          text = readFileSync(fd, "utf8");
+        } finally {
+          closeSync(fd);
+        }
+        const v = JSON.parse(text) as { url?: unknown; readAtMs?: unknown; status?: unknown; stdout?: unknown };
         if (v.url !== url || typeof v.readAtMs !== "number" || typeof v.status !== "number" || typeof v.stdout !== "string") return undefined;
         const age = now() - v.readAtMs;
         return age >= 0 && age < SHARED_PAUSE_REFRESH_MS ? { status: v.status, stdout: v.stdout } : undefined;

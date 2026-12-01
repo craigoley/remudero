@@ -111,6 +111,16 @@ test("W1-T15526 criterion 4: a verdict for another origin, a malformed one, or a
     writeFileSync(file, JSON.stringify({ url: ORIGIN, readAtMs: 99_999, status: 0, stdout: "" }));
     deps.run(read());
     assert.equal(reads(calls()), 3);
+    // A link to a fresh verdict, or a directory in its place, is never followed or read.
+    const { mkdirSync, rmSync, symlinkSync } = await import("node:fs");
+    const elsewhere = join(root, "elsewhere.json");
+    writeFileSync(elsewhere, JSON.stringify({ url: ORIGIN, readAtMs: 20_000, status: 0, stdout: "" }));
+    rmSync(file);
+    symlinkSync(elsewhere, file);
+    assert.equal(cache.read(), undefined, "a symlinked verdict answers nothing");
+    rmSync(file);
+    mkdirSync(file);
+    assert.equal(cache.read(), undefined, "a directory answers nothing");
   });
 });
 
