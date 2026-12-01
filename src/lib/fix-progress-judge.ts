@@ -297,7 +297,8 @@ function offHostPassEvidenceOf(facts: {
   });
 }
 const stringValue = (value: unknown): string | undefined => typeof value === "string" ? value : undefined;
-const redSet = (row: Record<string, unknown>): string[] => row.mode === "merge-conflict" && Array.isArray(row.conflicted_files)
+/** The red a fix round was dispatched against: its conflicted files, or its failing checks and unmet claims. */
+export const redSet = (row: Record<string, unknown>): string[] => row.mode === "merge-conflict" && Array.isArray(row.conflicted_files)
   ? sorted(row.conflicted_files.filter((p): p is string => typeof p === "string").map(p => `conflict:${p}`))
   : sorted([
   ...(Array.isArray(row.ci_failures) ? row.ci_failures.flatMap((f: unknown) => {
@@ -424,7 +425,7 @@ export function buildFixProgressInput(facts: {
   ciFailures?: readonly FixProgressCiFailure[];
   reviewFailures?: readonly FixProgressReviewFailure[];
   hostedProofResults?: readonly FixProgressHostedProofResult[];
-}): FixProgressInput {
+}, readDispatchRed: typeof redSet = redSet): FixProgressInput {
   const rounds: FixProgressRound[] = [];
   const byId = new Map<string, FixProgressRound>();
   // An amendment PR's `pr.terminal` row carries task "SWEEP" and its own number, so it is read before the task filter.
@@ -444,8 +445,9 @@ export function buildFixProgressInput(facts: {
     const id = stringValue(row.round_id);
     if (row.step === "fix.dispatch" || row.step === "fix.retrigger") {
       if (id && byId.has(id)) continue;
+      const redBefore = readDispatchRed(row);
       const round: FixProgressRound = { id: id ?? `legacy:${index}`, dispatchedHead: stringValue(row.head_sha),
-        redBefore: redSet(row), redClass: fixRedClass(redSet(row)), diffStat: row.diff_stat ?? row.diffstat, diffDigest: stringValue(row.diff_digest), completed: false,
+        redBefore, redClass: fixRedClass(redBefore), diffStat: row.diff_stat ?? row.diffstat, diffDigest: stringValue(row.diff_digest), completed: false,
         reviewerFailures: failuresOfDispatch(row) };
       rounds.push(round);
       if (id) byId.set(id, round);
@@ -668,18 +670,22 @@ async function askFixProgress(input: FixProgressInput, judge?: FixProgressJudge)
  */
 export function judgeFixProgress(input: FixProgressInput, judge: FixProgressJudge | undefined,
   opts: { reask: true }): Promise<FixProgressReaskResult>;
-export function judgeFixProgress(input: FixProgressInput, judge?: FixProgressJudge): Promise<FixProgressResult>;
+export function judgeFixProgress(input: FixProgressInput, judge?: FixProgressJudge,
+  opts?: { reaskThenHold?: boolean }): Promise<FixProgressResult & { reask?: 1 }>;
 export async function judgeFixProgress(input: FixProgressInput, judge?: FixProgressJudge,
-  opts: { reask?: boolean } = {}): Promise<FixProgressReaskResult> {
+  opts: { reask?: boolean; reaskThenHold?: boolean } = {}): Promise<FixProgressReaskResult> {
   if (!judge && !input.signals.offHostPass) return { verdict: "unavailable", reason: "fix progress judge is not wired" };
   try {
     const first = await askFixProgress(input, judge);
     if ("result" in first) return first.result;
-    if (!opts.reask) return { verdict: "unavailable", reason: first.reason };
+    if (!opts.reask && !opts.reaskThenHold) return { verdict: "unavailable", reason: first.reason };
     const second = await askFixProgress({ ...input, reaskReason: `the previous answer was refused: ${first.reason}` }, judge)
       .catch((error: unknown): FixProgressAnswer => ({ refused: "unparseable", reason: `fix progress judgment failed: ${String(error)}` }));
     if ("result" in second) return { ...second.result, reask: 1 };
     const asked = `asked twice in this pass: ${first.reason}; then ${second.reason}`;
+    // W1-T15386: a caller that re-asks only to avoid deferring a refused answer to the next pass keeps its hold when the
+    // second answer is refused too: the round neither runs unjudged nor re-runs checks.
+    if (opts.reaskThenHold) return { verdict: "unavailable", reask: 1, reason: asked };
     if (second.refused === "unparseable")
       return { verdict: "continue", reask: 1, judge_skipped: "unparseable-twice", reason: `${asked}; the round runs` };
     if (input.harnessRefuted)
@@ -701,7 +707,9 @@ export interface FixProgressWitness {
 /** W1-T9502: one lookup for automated repair callers, over their existing ledger snapshot. No TTL or store.
  * Keep this key separate from the escalation latch: that latch still owns its contract-refresh handshake.
  * Old rows lacking these witnesses are conservatively judged once before becoming reusable. */
-type FixProgressResolveOptions = FixProgressWitness & { judge?: FixProgressJudge; firstRound?: boolean };
+type FixProgressResolveOptions = FixProgressWitness & { judge?: FixProgressJudge; firstRound?: boolean;
+  /** W1-T15386: re-ask a refused answer once in this pass; a second refusal is `unavailable`, as without a re-ask. */
+  reaskThenHold?: boolean };
 type FixProgressReceipt = { step: "fix.progress_judged" | "fix.progress_reused"; input_key: string; judged_at?: string; contract_revision?: string };
 export function resolveFixProgress(input: FixProgressInput, ledger: readonly Record<string, unknown>[],
   opts: FixProgressResolveOptions & { reask: true }): Promise<{ decision: FixProgressReaskResult; receipt: FixProgressReceipt }>;
@@ -726,7 +734,9 @@ export async function resolveFixProgress(input: FixProgressInput, ledger: readon
     }
   }
   const decision = (opts.firstRound ? firstFixRoundVerdict(input) : undefined) ??
-    (opts.reask ? await judgeFixProgress(input, opts.judge, { reask: true }) : await judgeFixProgress(input, opts.judge));
+    (opts.reask ? await judgeFixProgress(input, opts.judge, { reask: true })
+      : opts.reaskThenHold ? await judgeFixProgress(input, opts.judge, { reaskThenHold: true }) as FixProgressResult
+      : await judgeFixProgress(input, opts.judge));
   return { decision, receipt: { step: "fix.progress_judged", input_key: inputKey, ...witness } };
 }
 

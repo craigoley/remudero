@@ -688,18 +688,13 @@ export const FLEET_NOTICE_LABEL = "fleet-notice";
 
 // ── OPERATOR PRESENCE (P34 clause (e), MASTER-PLAN §7B/§4; ratified round iii) ──────────────
 //
-// INVARIANT: this flag keys escalation DELIVERY only, never dispatch. It answers one question —
-// does a MANUAL/HARD_STOP escalation page the operator now (ATTENDED), or batch into the W1-T163
-// recap for an async verdict (AWAY)? Either way `escalate()` opens the issue and ledgers
-// `escalation.issue_opened` UNCONDITIONALLY, and away mode changes only whether the caller pings.
-// TRAP: reading this from any dispatch decision would resurrect the presence×risk matrix round iii
-// killed. FALSIFIER: test/away-mode-delivery.test.ts.
-// Why: the round-iii ratification that killed the dispatch matrix (P34) — docs/forensics/escalate.md.
-//
-// W1-T4674: the flag is still the OVERRIDE, but with no flag set, presenceMode() no longer
-// assumes attended — it infers from the operator's own recent activity (src/lib/presence.ts),
-// so an operator who forgot to flip the flag still reads away once they've gone quiet long enough.
-// FALSIFIER: test/presence-is-inferred-from-activity.test.ts.
+// INVARIANT: this flag keys escalation DELIVERY only, never dispatch: a MANUAL/HARD_STOP escalation
+// pages now (ATTENDED) or batches into the W1-T163 recap (AWAY). `escalate()` opens the issue and
+// ledgers `escalation.issue_opened` either way. TRAP: a dispatch decision reading it resurrects the
+// presence×risk matrix round iii killed. FALSIFIER: test/away-mode-delivery.test.ts.
+// W1-T4674: the flag overrides; unset, presenceMode() infers from recent operator activity
+// (src/lib/presence.ts). FALSIFIER: test/presence-is-inferred-from-activity.test.ts.
+// Why: docs/forensics/escalate.md.
 
 export type PresenceMode = "attended" | "away";
 
@@ -739,15 +734,11 @@ export function deliversRealtime(root: string): boolean {
 
 // ── A DEFAULT ANSWER, LEDGERED AND UNDOABLE (W1-T4675, MASTER-PLAN §4) ──────────────────────
 //
-// `e.recommendation` already names the machine's default (§4); nothing ACTED on it, so a
-// QUESTION nobody answered sat open forever. Once a QUESTION-shaped escalation ({@link
-// classifyAsk} — an ACTION has no "default" to fall back to) has been SEEN and an ADAPTIVE
-// WINDOW passes unanswered, the fleet takes the recommendation as the answer, ledgered with
-// origin `"default"`, reversible by one {@link undoDefaultAnswer} call. MANUAL/HARD_STOP never
-// auto-default (design iii), checked BEFORE the question/action split. The window is LEARNED
-// (design ii), reusing presence.ts's own reply-latency lease rather than a second computation —
-// its doc names this task as the sibling reader. This module carries no state: "seen" is a read
-// mark the caller supplies. Why: docs/forensics/escalate.md.
+// A QUESTION-shaped escalation ({@link classifyAsk}) that was SEEN and stayed unanswered past an
+// ADAPTIVE window takes `e.recommendation` as its answer, ledgered with origin `"default"` and
+// reversible by {@link undoDefaultAnswer}. MANUAL/HARD_STOP never auto-default, checked before the
+// question/action split. The window reuses presence.ts's reply-latency lease. "Seen" is a read mark
+// the caller supplies; this module keeps no state. Why: docs/forensics/escalate.md.
 
 const NEVER_AUTO_DEFAULT_CLASSES: ReadonlySet<EscalationClass> = new Set(["MANUAL", "HARD_STOP"]);
 
@@ -840,18 +831,12 @@ export function undoDefaultAnswer(answer: AppliedDefaultAnswer, deps: EscalateDe
 
 // ── RESIDUAL ESCALATION JUDGE (W1-T349, MASTER-PLAN §4B) ───────────────────────────────────
 //
-// Routing-only, downstream of the deterministic stack: the reconciler retires most volume by
-// watching a referenced PR resolve, and this judge is for the RESIDUE it cannot see. It reads the
-// full typed {@link Escalation} at the one choke point every producer crosses ({@link escalate}).
-//
-// THE ASYMMETRY THAT GOVERNS EVERYTHING HERE is the mirror of risk-judge.ts's. There a false
-// positive is the costly direction, so an unreadable verdict fails CLOSED. Here a false NEGATIVE —
-// demoting something the operator needed — hides work he cannot know to look for, while a false
-// positive costs him one skim. So this judge may only DEMOTE, and {@link judgeEscalation} fails
-// OPEN to `deliver` on every unreadable-verdict path. It never runs on a duplicate, and never at
-// all for MANUAL/GRILL: {@link isEscalationJudgeExempt} is checked BEFORE the judge dependency is
-// called, so an exempt class is delivered by never being asked.
-// Why: the residue this judge exists for, and its polarity (W1-T349) — docs/forensics/escalate.md.
+// Routing only, for the residue the reconciler cannot retire; it reads the full {@link Escalation}
+// at the one choke point, {@link escalate}. POLARITY: demoting what the operator needed hides work,
+// so this judge may only DEMOTE and {@link judgeEscalation} fails OPEN to `deliver` on every
+// unreadable verdict. It never runs on a duplicate, and {@link isEscalationJudgeExempt} is checked
+// before the judge is called, so MANUAL/GRILL are delivered by never being asked.
+// Why: docs/forensics/escalate.md.
 
 /** What {@link judgeEscalation} decides. No value means "drop". W1-T15393: `answer` only for an answerable
  *  escalation, whose issue still opens as a fleet notice. */
@@ -2191,7 +2176,8 @@ function* triageRoute(
   };
   if (!execute) return deliverBecause(`no executor wired for ${action}`);
   if (cfg?.asyncExecutors && !allowAsyncJudge) return deliverBecause("action awaits the async sweep driver");
-  if (cfg?.pass === undefined || !takeAutoResolve(cfg.pass)) return deliverBecause("auto-resolve cap for this pass is unavailable or spent");
+  if (cfg?.pass === undefined) return deliverBecause("auto-resolve is not armed for this pass");
+  takeAutoResolve(cfg.pass);
   appendLedger(deps.ledgerPath, {
     run_id: deps.runId, task_id: e.taskId, step: "escalation.auto_resolve_attempted",
     class: e.class, triage_action: action, head_sha: e.headSha, contract_revision: e.contractRevision,
@@ -2371,6 +2357,46 @@ export async function escalateWithSummary(e: Escalation, deps: EscalateWithSumma
 }
 
 /** Reuse the birth funnel for an existing issue, without creating or deduplicating another one. */
+/** W1-T15408: a re-triaged auto-resolve's undo handoff posted. */
+export const AUTO_RESOLVE_HANDED_OFF_STEP = "escalation.auto_resolve_handed_off";
+
+/** W1-T15408: an auto-resolve whose undo handoff is still owed. */
+export interface PendingAutoResolveHandoff { issueUrl: string; taskId: string; queueLabel: string; firstComment: string;
+  /** The comment posted on an earlier retry; only the relabel is owed. */
+  commented?: true }
+
+/** W1-T15408: a retried handoff's comment posted, so it is never posted twice. */
+export const AUTO_RESOLVE_HANDOFF_COMMENTED_STEP = "escalation.auto_resolve_handoff_commented";
+
+/** W1-T15408: a refused handoff is owed until it posts; its action never reruns. PURE. */
+export function pendingAutoResolveHandoffs(rows: ReadonlyArray<Record<string, unknown>>): PendingAutoResolveHandoff[] {
+  const handedOff = new Set(rows.filter((r) => r.step === AUTO_RESOLVE_HANDED_OFF_STEP).map((r) => r.issue_url));
+  const commented = new Set(rows.filter((r) => r.step === AUTO_RESOLVE_HANDOFF_COMMENTED_STEP).map((r) => r.issue_url));
+  const owed = new Map<string, PendingAutoResolveHandoff>();
+  for (const r of rows) {
+    if (r.step !== "escalation.auto_resolve_started" || typeof r.issue_url !== "string" || handedOff.has(r.issue_url)) continue;
+    if (typeof r.first_comment !== "string" || typeof r.queue_label !== "string") continue;
+    owed.set(r.issue_url, { issueUrl: r.issue_url, taskId: String(r.task_id ?? ""), queueLabel: r.queue_label, firstComment: r.first_comment,
+      ...(commented.has(r.issue_url) ? { commented: true as const } : {}) });
+  }
+  return [...owed.values()];
+}
+
+/** W1-T15408: retry an owed handoff in `act` mode only. The comment posts before the relabel, so a refusal leaves the
+ *  issue needs-human; a throw leaves it owed. Returns whether it acted. */
+export async function retryAutoResolveHandoff(h: PendingAutoResolveHandoff, deps: Pick<EscalateDeps<AsyncIssueGateway>, "ledgerPath" | "runId" | "issues">,
+  relabel: (url: string, label: string) => void | Promise<void>, mode: EscalationTriageMode | undefined): Promise<boolean> {
+  if (mode !== "act") return false;
+  if (!h.commented) {
+    if (!deps.issues.comment) throw new Error("the issue gateway cannot comment; the handoff stays owed and the issue stays needs-human");
+    await deps.issues.comment(h.issueUrl, h.firstComment);
+    appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: h.taskId, step: AUTO_RESOLVE_HANDOFF_COMMENTED_STEP, issue_url: h.issueUrl });
+  }
+  await relabel(h.issueUrl, h.queueLabel);
+  appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: h.taskId, step: AUTO_RESOLVE_HANDED_OFF_STEP, issue_url: h.issueUrl, retried: true });
+  return true;
+}
+
 export async function triageExistingEscalation(
   e: Escalation, url: string, deps: EscalateDeps<AsyncIssueGateway>,
   relabel: (url: string, label: string) => void | Promise<void>,
@@ -2379,11 +2405,23 @@ export async function triageExistingEscalation(
   const existing = escalationForExistingIssue(e);
   const route = await runStepsAsync(triageRoute(existing, deps, true));
   if (route.queueLabel === NEEDS_HUMAN_LABEL) throw new Error("auto-resolve declined; retain needs-human");
+  // The executor has succeeded. Persist its stable issue receipt before fallible GitHub writes so
+  // a relabel/comment failure cannot make a later stale rejudge execute the same action again.
+  if (route.step === "escalation.auto_resolve_started") {
+    appendLedger(deps.ledgerPath, {
+      run_id: deps.runId, task_id: e.taskId, step: route.step, issue_url: url, ...route.extra,
+      queue_label: route.queueLabel, ...(route.firstComment ? { first_comment: route.firstComment } : {}),
+    });
+  }
   await relabel(url, route.queueLabel);
   if (route.firstComment) await deps.issues.comment?.(url, route.firstComment);
-  appendLedger(deps.ledgerPath, {
-    run_id: deps.runId, task_id: e.taskId, step: route.step, issue_url: url, ...route.extra,
-  });
+  if (route.step === "escalation.auto_resolve_started") {
+    appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: e.taskId, step: AUTO_RESOLVE_HANDED_OFF_STEP, issue_url: url });
+  } else {
+    appendLedger(deps.ledgerPath, {
+      run_id: deps.runId, task_id: e.taskId, step: route.step, issue_url: url, ...route.extra,
+    });
+  }
   const pending = route.pending;
   if (pending === undefined || pending.cfg.observe === undefined || !deps.issues.closeWithComment) return;
   const observed = await pending.cfg.observe(e, pending.action, pending.effect);

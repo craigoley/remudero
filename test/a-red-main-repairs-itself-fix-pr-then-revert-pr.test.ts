@@ -10,11 +10,13 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { parseAcceptanceBlock, parseWhitelistedProof } from "#src/lib/review.js";
 import type { AsyncIssueGateway } from "../src/lib/escalate.js";
 import type { Config } from "../src/lib/config.js";
 import {
@@ -40,6 +42,7 @@ import {
   mainRepairRevertTaskId,
   mainRepairTaskId,
   openMainRepairRevertPr,
+  repairProofGraderFor,
   type AlertFixDispatchDeps,
 } from "../src/run-task.js";
 
@@ -362,6 +365,284 @@ test("W1-T6403: a revert that does not apply is refused with its conflicting pat
   }
 });
 
+test("the revert grader reads the real executor's stale exit", async (t) => {
+  const repo = gitRepo({ scope: t });
+  writeFileSync(join(repo.dir, "marker.txt"), "stable marker\n");
+  repo.git("add", "marker.txt");
+  repo.git("commit", "-qm", "add the marker");
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  const grade = repairProofGraderFor(repo.dir, REPO_ROOT);
+  assert.ok(grade);
+  assert.equal(await grade("grep: stable marker in marker.txt"), "stale");
+  assert.equal(await grade("grep: missing marker in marker.txt"), "head-failed");
+  const unavailableGrade = repairProofGraderFor(repo.dir, join(repo.dir, "uninstalled"));
+  assert.ok(unavailableGrade);
+  assert.equal(await unavailableGrade("grep: stable marker in marker.txt"), "unknown");
+});
+
+test("W1-T15040 criterion 2: a stale revert proof reaches MAIN-HEALTH without pushing a branch or opening a PR", async () => {
+  const git = gitFixture({ addition: "file" });
+  try {
+    const ledgerPath = join(git.root, "ledger.ndjson");
+    const w = world();
+    const lane = fakeLane();
+    const graded: string[] = [];
+    lane.openRevertPr = async (request) => {
+      lane.reverts.push(request);
+      return git.revert({ ...request, offendingSha: git.offending }, lane.fixes[0]!.testFiles, () => async (proof) => {
+        graded.push(proof);
+        return "stale";
+      });
+    };
+    const daemon = rig(w, lane, ledgerPath);
+    await daemon.observe();
+    w.prs.get("10102")!.state = "closed";
+    await daemon.observe();
+
+    assert.deepEqual(graded, ["unit test: test/a-wall-clock-bound-declares-itself.test.ts", "file state: absent in added.txt"]);
+    assert.deepEqual(git.originBranches(), ["main"]);
+    assert.equal(git.prs.length, 0);
+    assert.deepEqual(rowsOf(ledgerPath, "main-repair.revert_refused")[0]?.stale_proofs, graded);
+    assert.equal(rowsOf(ledgerPath, "main.repair.revert_refused")[0]?.reason, "no-discriminating-proof");
+    assert.equal(daemon.created.length, 1);
+    assert.match(daemon.created[0]!.body, /no-discriminating-proof/);
+
+    await rig(w, lane, ledgerPath).observe();
+    assert.equal(lane.reverts.length, 1, "the recorded refusal survives a restart");
+  } finally {
+    git.cleanup();
+  }
+});
+
+test("W1-T15040 criterion 2: an unreadable merge base leaves revert proofs ungraded and the PR can open", async () => {
+  const git = gitFixture({ addition: "file" });
+  try {
+    const request = revertRequest(git.offending);
+    const testFiles = ["test/repair.test.ts", "test/recovery.test.ts"];
+    assert.deepEqual(await git.revert(request, testFiles, () => undefined), { prUrl: REVERT_PR });
+    assert.deepEqual(parseAcceptanceBlock(git.prs[0]!.body!).map(({ proof }) => proof), testFiles.map((path) => `unit test: ${path}`));
+    assert.equal(rowsOf(join(git.root, "ledger.ndjson"), "main-repair.revert_pr_opened")[0]?.proofs_ungraded, true);
+
+    assert.deepEqual(await git.revert(request, [], () => undefined), { prUrl: REVERT_PR });
+    assert.deepEqual(parseAcceptanceBlock(git.prs[1]!.body!).map(({ proof }) => proof), [
+      "file state: absent in added.txt",
+    ]);
+  } finally {
+    git.cleanup();
+  }
+});
+
+test("W1-T15040 criterion 1: a source-only addition opens with an executable absence check", async (t) => {
+  const checks = [
+    { addition: "file", pattern: /^file state: absent in added\.txt$/ },
+    { addition: "empty-file", pattern: /^file state: absent in added\.txt$/ },
+    { addition: "line", pattern: /^file state: line-count 0 b[A-Za-z0-9_-]+ in census\.txt$/ },
+    { addition: "blank-line", pattern: /^file state: line-count 0 b in census\.txt$/ },
+    { addition: "long-line", pattern: /^file state: line-count 0 h[a-f0-9]{64} in census\.txt$/ },
+    { addition: "large-file-line", pattern: /^file state: entry 100644 [a-f0-9]{40} in census\.txt$/ },
+  ] as const;
+  for (const { addition, pattern } of checks) {
+    await t.test(addition, async () => {
+      const git = gitFixture({ addition });
+      try {
+        assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+        const proof = parseAcceptanceBlock(git.prs[0]!.body!)[0]?.proof;
+        assert.match(proof ?? "", pattern);
+        assert.equal(git.originBranches().length, 2);
+      } finally {
+        git.cleanup();
+      }
+    });
+  }
+});
+
+test("W1-T15040 criterion 2: restoring a duplicate keeps the executable grep and requires the changed count", async (t) => {
+  const cases = [
+    { name: "small tracked file", paddingBytes: 0, stateProof: /^file state: line-count 2 b[A-Za-z0-9_-]+$/ },
+    { name: "tracked file above 4 MiB", paddingBytes: 5 << 20, stateProof: /^file state: line-count 2 b[A-Za-z0-9_-]+$/ },
+    { name: "tracked file above the blob read limit", paddingBytes: 9 << 20, stateProof: /^file state: entry 100644 [a-f0-9]{40}$/ },
+  ];
+  for (const { name, paddingBytes, stateProof } of cases) {
+    await t.test(name, async () => {
+      const git = gitFixture({ duplicate: true, paddingBytes });
+      try {
+        assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+        const criteria = parseAcceptanceBlock(git.prs[0]!.body!);
+        assert.equal(criteria.length, 1);
+        const [state, grep] = criteria[0]!.proof.split(" in census.txt and ");
+        assert.match(state, stateProof);
+        assert.equal(grep, "grep: recorded 33/53 in census.txt");
+        const [opened] = rowsOf(join(git.root, "ledger.ndjson"), "main-repair.revert_pr_opened");
+        assert.deepEqual(opened?.stale_proofs, ["grep: recorded 33/53 in census.txt"]);
+      } finally {
+        git.cleanup();
+      }
+    });
+  }
+});
+
+test("W1-T15040 criterion 2: restoring a symlink retains the grep for its tracked target", { skip: process.platform === "win32" }, async () => {
+  const git = gitFixture({ linkTarget: "actual-config.txt" });
+  try {
+    assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+    const [criterion] = parseAcceptanceBlock(git.prs[0]!.body!);
+    assert.match(criterion?.proof ?? "", /^file state: entry 120000 [a-f0-9]{40} in config-link\.txt and grep: actual-config\\.txt in config-link\.txt$/);
+  } finally {
+    git.cleanup();
+  }
+});
+
+test("W1-T15040 criterion 2: restoring a UTF-16 checkout keeps the grep for the committed line", async () => {
+  const git = gitFixture({ checkoutEncoding: true });
+  try {
+    assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+    const [criterion] = parseAcceptanceBlock(git.prs[0]!.body!);
+    assert.match(criterion?.proof ?? "", /^file state: line-count 1 b[A-Za-z0-9_-]+ in census\.txt and grep: recorded 33\/53 in census\.txt$/);
+  } finally {
+    git.cleanup();
+  }
+});
+
+test("W1-T15040 criterion 2: a regex opener does not hide restored code from diff grep", async () => {
+  const declaration = "const slashOrStar = /[/*]/;\n";
+  const git = gitFixture({
+    source: {
+      path: "revert-source.ts",
+      green: declaration + "export const ready = true;\n",
+      red: declaration + "export const ready = false;\n",
+    },
+  });
+  try {
+    assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+    const [criterion] = parseAcceptanceBlock(git.prs[0]!.body!);
+    assert.ok(criterion?.proof.endsWith("grep: export const ready = true; in revert-source.ts"), criterion?.proof);
+  } finally {
+    git.cleanup();
+  }
+});
+
+test("W1-T15040 criterion 2: a restored non-UTF-8 line retains a byte grep", async (t) => {
+  const cases = [
+    { name: "one exact match", duplicate: false, paddingBytes: 0, state: undefined },
+    { name: "restored duplicate", duplicate: true, paddingBytes: 0, state: /^file state: line-count 2 h[a-f0-9]{64} in census\.txt$/ },
+    { name: "restored duplicate above the count limit", duplicate: true, paddingBytes: 9 << 20, state: /^file state: entry 100644 [a-f0-9]{40} in census\.txt$/ },
+  ];
+  for (const { name, duplicate, paddingBytes, state } of cases) {
+    await t.test(name, async () => {
+      const git = gitFixture({ byteLine: true, duplicate, paddingBytes });
+      try {
+        assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+        const [criterion] = parseAcceptanceBlock(git.prs[0]!.body!);
+        const grep = `byte grep: ${Buffer.from("recorded café", "latin1").toString("base64url")} in census.txt`;
+        if (state === undefined) assert.equal(criterion?.proof, grep);
+        else {
+          const [fileState, requiredGrep] = criterion!.proof.split(" and ");
+          assert.match(fileState, state);
+          assert.equal(requiredGrep, grep);
+        }
+        const [opened] = rowsOf(join(git.root, "ledger.ndjson"), "main-repair.revert_pr_opened");
+        assert.deepEqual(opened?.stale_proofs, duplicate ? [grep] : undefined);
+      } finally {
+        git.cleanup();
+      }
+    });
+  }
+});
+
+test("W1-T15040 criterion 2: byte encoding syntax remains literal when it appears in ordinary source", async () => {
+  const marker = "bytes-base64url:YWJj";
+  const git = gitFixture({ marker });
+  try {
+    assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+    const [criterion] = parseAcceptanceBlock(git.prs[0]!.body!);
+    assert.equal(criterion?.proof, `grep: ${marker} in census.txt`);
+    assert.equal(parseWhitelistedProof(criterion!.proof)?.fileState, undefined);
+  } finally {
+    git.cleanup();
+  }
+});
+
+test("W1-T15040 criterion 1: paths with spaces can prove a removed line or file", async (t) => {
+  const path = "build scripts/check.sh";
+  for (const addition of ["line", "file"] as const) {
+    await t.test(addition, async () => {
+      const git = gitFixture({ addition, path });
+      try {
+        assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+        const proof = parseAcceptanceBlock(git.prs[0]!.body!)[0]?.proof;
+        assert.match(proof ?? "", / in encoded:[A-Za-z0-9_-]+$/);
+        const check = parseWhitelistedProof(proof!)?.fileState;
+        assert.equal(check?.path, path);
+        assert.equal(check?.kind, addition === "line" ? "line-count" : "absent");
+      } finally {
+        git.cleanup();
+      }
+    });
+  }
+});
+
+test("W1-T15040 criterion 1: a revert proves the restored blob for a literal backslash path", { skip: process.platform === "win32" }, async () => {
+  const path = "scripts/check\\local.sh";
+  const git = gitFixture({ addition: "line", path });
+  try {
+    assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+    const proof = parseAcceptanceBlock(git.prs[0]!.body!)[0]?.proof;
+    assert.match(proof ?? "", /^file state: entry 100644 [a-f0-9]{40} in encoded:[A-Za-z0-9_-]+$/);
+    assert.equal(parseWhitelistedProof(proof!)?.fileState?.path, path);
+  } finally {
+    git.cleanup();
+  }
+});
+
+test("W1-T15040 criterion 1: a revert's acceptance claim safely renders Unicode line separators in its path", async () => {
+  const path = "build\u2028and\u2029test.sh";
+  const git = gitFixture({ addition: "file", path });
+  try {
+    assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+    const [criterion] = parseAcceptanceBlock(git.prs[0]!.body!);
+    assert.match(criterion?.claim ?? "", /build\\u2028and\\u2029test\.sh/);
+    assert.equal(parseWhitelistedProof(criterion!.proof)?.fileState?.path, path);
+  } finally {
+    git.cleanup();
+  }
+});
+
+test("W1-T15040 criterion 2: a mode-only revert keeps the reported suite and verifies the restored mode", async () => {
+  const git = gitFixture({ modeOnly: true });
+  const suite = "test/repair.test.ts";
+  const suiteProof = `unit test: ${suite}`;
+  try {
+    const opened = await git.revert(revertRequest(git.offending), [suite], (worktree) => {
+      const grade = repairProofGraderFor(worktree, REPO_ROOT);
+      assert.ok(grade);
+      return async (proof) => proof === suiteProof ? "head-failed" : grade(proof);
+    });
+    assert.deepEqual(opened, { prUrl: REVERT_PR });
+    const proofs = parseAcceptanceBlock(git.prs[0]!.body!).map(({ proof }) => proof);
+    assert.equal(proofs.length, 2);
+    assert.equal(proofs[0], suiteProof);
+    assert.match(proofs[1]!, /^file state: entry 100644 [a-f0-9]{40} in census\.txt$/);
+  } finally {
+    git.cleanup();
+  }
+});
+
+test("W1-T15040 criterion 2: the opened revert keeps the surviving suite and replaces the stale suite with an anchor", async () => {
+  const git = gitFixture();
+  try {
+    const staleProof = "unit test: test/repair.test.ts";
+    const outcome = await git.revert(revertRequest(git.offending), ["test/repair.test.ts", "test/recovery.test.ts"], () =>
+      async (proof) => proof === staleProof ? "stale" : "discriminates");
+    assert.deepEqual(outcome, { prUrl: REVERT_PR });
+    assert.deepEqual(parseAcceptanceBlock(git.prs[0]!.body!).map(({ proof }) => proof), [
+      "unit test: test/recovery.test.ts", "grep: recorded 33/53 in census.txt",
+    ]);
+    assert.deepEqual(rowsOf(join(git.root, "ledger.ndjson"), "main-repair.revert_pr_opened")[0]?.stale_proofs, [staleProof]);
+  } finally {
+    git.cleanup();
+  }
+});
+
 test("W1-T6403: a red with no first red merge is ledgered unlocated and escalates as before", async () => {
   const root = tmpRoot();
   const ledgerPath = join(root, "ledger.ndjson");
@@ -622,7 +903,7 @@ function revertRequest(offendingSha: string): MainRepairRevertRequest {
 }
 
 /** A real origin + clone: a green commit, the offending merge, and (for a conflict) a later edit. */
-function gitFixture(opts: { conflict?: boolean } = {}) {
+function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file" | "line" | "blank-line" | "long-line" | "large-file-line"; duplicate?: boolean; marker?: string; byteLine?: boolean; paddingBytes?: number; path?: string; modeOnly?: boolean; linkTarget?: string; checkoutEncoding?: boolean; source?: { path: string; green: string; red: string } } = {}) {
   const root = tmpRoot();
   const originFixture = gitRepo({ bare: true, kind: "t6403-origin" });
   const origin = originFixture.dir;
@@ -640,10 +921,34 @@ function gitFixture(opts: { conflict?: boolean } = {}) {
   mkdirSync(join(root, "repos"), { recursive: true });
   renameSync(checkout.dir, repoDir);
   run(repoDir, "remote", "add", "origin", origin);
-  writeFileSync(join(repoDir, "census.txt"), "recorded 33/53\n");
+  const marker = `${opts.marker ?? (opts.byteLine ? "recorded café" : "recorded 33/53")}\n`;
+  const encoding = opts.checkoutEncoding ? "utf16le" : opts.byteLine ? "latin1" : "utf8";
+  if (opts.checkoutEncoding) writeFileSync(join(repoDir, ".gitattributes"), "census.txt working-tree-encoding=UTF-16LE\n");
+  const padding = ("unrelated line of padding ".repeat(40) + "\n").repeat(Math.ceil((opts.paddingBytes ?? 0) / 1024));
+  const clean = opts.addition === "large-file-line" ? marker.repeat(640_000) : padding + marker.repeat(opts.duplicate ? 2 : 1);
+  const censusFile = join(repoDir, opts.source?.path ?? (opts.addition === "line" ? opts.path ?? "census.txt" : "census.txt"));
+  if (opts.path) mkdirSync(dirname(join(repoDir, opts.path)), { recursive: true });
+  writeFileSync(censusFile, opts.source?.green ?? clean, encoding);
+  if (opts.linkTarget) {
+    writeFileSync(join(repoDir, opts.linkTarget), "the actual configuration\n");
+    symlinkSync(opts.linkTarget, join(repoDir, "config-link.txt"));
+  }
   run(repoDir, "add", ".");
   run(repoDir, "commit", "--quiet", "-m", "green");
-  writeFileSync(join(repoDir, "census.txt"), "recorded 32/52 by #10092\n");
+  if (opts.source) writeFileSync(censusFile, opts.source.red);
+  else if (opts.linkTarget) run(repoDir, "rm", "config-link.txt");
+  else if (opts.modeOnly) chmodSync(censusFile, 0o755);
+  else if (opts.addition === "file" || opts.addition === "empty-file") {
+    writeFileSync(join(repoDir, opts.path ?? "added.txt"), opts.addition === "file" ? "introduced by #10092\n" : "");
+  } else if (opts.addition === "line") writeFileSync(censusFile, "recorded 33/53\nintroduced by #10092\n");
+  else if (opts.addition === "blank-line") writeFileSync(join(repoDir, "census.txt"), `${clean}\n`);
+  else if (opts.addition === "long-line") writeFileSync(join(repoDir, "census.txt"), `${clean}${"x".repeat(4097)}\n`);
+  else if (opts.addition === "large-file-line") writeFileSync(join(repoDir, "census.txt"), `${clean}extra line in a large file\n`);
+  else {
+    const replacement = opts.byteLine ? "recorded cafê\n" : "recorded 32/52 by #10092\n";
+    writeFileSync(join(repoDir, "census.txt"), opts.duplicate ? padding + marker : replacement, encoding);
+  }
+  run(repoDir, "add", ".");
   run(repoDir, "commit", "--quiet", "-am", "test(review): witness timer progress (#10092)");
   const offending = run(repoDir, "rev-parse", "HEAD");
   if (opts.conflict) {
@@ -672,12 +977,16 @@ function gitFixture(opts: { conflict?: boolean } = {}) {
     mainBefore,
     prs,
     /** The production opener, with this fixture's identity and live writes allowed for its local origin. */
-    revert: async (request: MainRepairRevertRequest) => {
+    revert: async (
+      request: MainRepairRevertRequest,
+      testFiles?: Parameters<typeof openMainRepairRevertPr>[7],
+      grade?: Parameters<typeof openMainRepairRevertPr>[8],
+    ) => {
       const saved = { ...process.env };
       Object.assign(process.env, identity);
       try {
         return await withLiveWritesAllowed(() =>
-          openMainRepairRevertPr(OWNER, "fixture-repo", { root } as Config, request, join(root, "ledger.ndjson"), "DAEMON-T6403", fetch),
+          openMainRepairRevertPr(OWNER, "fixture-repo", { root } as Config, request, join(root, "ledger.ndjson"), "DAEMON-T6403", fetch, testFiles, grade),
         );
       } finally {
         for (const key of Object.keys(identity)) {

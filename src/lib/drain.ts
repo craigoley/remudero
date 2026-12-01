@@ -26,6 +26,7 @@ import { taskIdFromRunBranch } from "./status.js";
 import { isRecordTask, taskRulingPin } from "./task-linter.js";
 import type { OpenSiblingBuild, StatusProjection } from "./status.js";
 import { measuredDispatchValue, redealFanoutOver, stridePassInputs, type DispatchValueContext } from "./dispatch-value.js";
+import type { computeFlowAllocation, FlowAllocationMode } from "./flow-allocation.js";
 
 /** A merged predicate — DERIVED FROM GITHUB in the real runner (status.ts). */
 export type MergedSet = (taskId: string) => boolean;
@@ -2327,6 +2328,13 @@ export interface LaneBudgetInput {
    *  its adaptive bound less stuck PRs (#10510), so the static pair could size an admitted pass to zero
    *  and idle every lane behind a governor that said yes (measured 2026-10-10 13:38-14:01Z). */
   queueAdmission?: QueueAdmissionReading;
+  /** The local instance's fresh allocation and review backlog, with a current count of builds in flight. */
+  flowAllocation?: {
+    mode: FlowAllocationMode;
+    instance: ReturnType<typeof computeFlowAllocation>["instances"][number] | undefined;
+    buildsInFlight: number;
+    reviewBacklog: number;
+  };
 }
 
 /** The fields of an admitting {@link QueueGovernorResult} that size a lane pass. */
@@ -2335,8 +2343,33 @@ export type QueueAdmissionReading = Pick<QueueGovernorResult, "wipLimit" | "obse
 /** THE GOVERNOR IS THE CEILING, NOT A SUGGESTION: how many tasks a pass may dispatch this tick —
  *  `min(laneCount, wipLimit - openPrCount)`, floored at 0. Omitting either governor input leaves it
  *  bounded by `laneCount` alone, the "an un-wired site behaves as before" contract every optional
- *  guard here carries. Pure, no I/O, never negative. */
+ *  guard here carries. A fresh enforced flow share may further lower that ceiling. */
 export function laneDispatchBudget(input: LaneBudgetInput): number {
+  return laneDispatchDecision(input).budget;
+}
+
+/** Size new admissions and report a flow hold when the current allocation consumes all remaining room. */
+export function laneDispatchDecision(input: LaneBudgetInput) {
+  const budget = laneBudgetBeforeFlow(input);
+  const flow = input.flowAllocation;
+  const instance = flow?.instance;
+  if (budget === 0 || flow?.mode !== "enforce" || !instance) return { budget };
+
+  const remaining = Math.max(0, instance.shares.build - flow.buildsInFlight);
+  if (remaining > 0) return { budget: Math.min(budget, remaining) };
+
+  return { budget: 0, flowHold: {
+    reason: "flow allocation",
+    instance: instance.instance,
+    build_share: instance.shares.build,
+    builds_in_flight: flow.buildsInFlight,
+    open_pull_requests: instance.open_pull_requests,
+    in_flight_target: instance.in_flight_target,
+    review_backlog: flow.reviewBacklog,
+  } };
+}
+
+function laneBudgetBeforeFlow(input: LaneBudgetInput): number {
   const lanes = Math.max(0, input.laneCount);
   const admitted = input.queueAdmission;
   if (admitted) {

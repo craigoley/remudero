@@ -4,7 +4,7 @@ raw: >-
   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
   `containment`, field `cost`.
 
-  Coverage: 190/253 joined worker calls (75.1%) in the trailing 7-day window;
+  Coverage: 128/212 joined worker calls (60.4%) in the trailing 7-day window;
   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
   First seen: 2026-09-28T05:55:37.084Z.
@@ -43,7 +43,7 @@ answered_by: null
 evidence_coverage_last_reopened: "25.5"
 evidence_coverage_revision:
   version: 1
-  mainSha: 8fcdec01e542ec7d3b078ad17028d6c0cff6d009
+  mainSha: 83606ee49be1210cf73d0c097226ca246cad3e32
   expectedRecord: >
     id: evidence-coverage-containment-cost
 
@@ -53,7 +53,7 @@ evidence_coverage_revision:
       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
       `containment`, field `cost`.
 
-      Coverage: 206/267 joined worker calls (77.2%) in the trailing 7-day window;
+      Coverage: 150/230 joined worker calls (65.2%) in the trailing 7-day window;
       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
       First seen: 2026-09-28T05:55:37.084Z.
@@ -102,7 +102,7 @@ evidence_coverage_revision:
 
     evidence_coverage_revision:
       version: 1
-      mainSha: c0ecb6fe77afb2137f2c6414c7c188254690ac31
+      mainSha: a0366d420e480c7400c91637179c35a73fe5eb12
       expectedRecord: >
         id: evidence-coverage-containment-cost
 
@@ -112,7 +112,7 @@ evidence_coverage_revision:
           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
           `containment`, field `cost`.
 
-          Coverage: 218/276 joined worker calls (79.0%) in the trailing 7-day window;
+          Coverage: 157/235 joined worker calls (66.8%) in the trailing 7-day window;
           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
           First seen: 2026-09-28T05:55:37.084Z.
@@ -161,7 +161,7 @@ evidence_coverage_revision:
 
         evidence_coverage_revision:
           version: 1
-          mainSha: 6548df45ef04257c29668ae12e075bb4bb7b2471
+          mainSha: 2e873a240737567ed30c97ca229913acb5b0675e
           expectedRecord: >
             id: evidence-coverage-containment-cost
 
@@ -171,7 +171,7 @@ evidence_coverage_revision:
               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
               `containment`, field `cost`.
 
-              Coverage: 229/282 joined worker calls (81.2%) in the trailing 7-day window;
+              Coverage: 175/249 joined worker calls (70.3%) in the trailing 7-day window;
               below the field's 90.0% floor — a chronic gap no baseline excuses.
 
               First seen: 2026-09-28T05:55:37.084Z.
@@ -220,7 +220,7 @@ evidence_coverage_revision:
 
             evidence_coverage_revision:
               version: 1
-              mainSha: fb6938cca8b4442cec7cff650ab9ae98e7d55bf1
+              mainSha: cb71fc2a1cb315cc66d5e7b6840c06936858acdc
               expectedRecord: >
                 id: evidence-coverage-containment-cost
 
@@ -230,7 +230,7 @@ evidence_coverage_revision:
                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                   `containment`, field `cost`.
 
-                  Coverage: 239/292 joined worker calls (81.8%) in the trailing 7-day window;
+                  Coverage: 190/253 joined worker calls (75.1%) in the trailing 7-day window;
                   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                   First seen: 2026-09-28T05:55:37.084Z.
@@ -279,7 +279,7 @@ evidence_coverage_revision:
 
                 evidence_coverage_revision:
                   version: 1
-                  mainSha: 20f8c7bcaba1cfe061e429917ccc642c9cae37e5
+                  mainSha: 8fcdec01e542ec7d3b078ad17028d6c0cff6d009
                   expectedRecord: >
                     id: evidence-coverage-containment-cost
 
@@ -289,7 +289,7 @@ evidence_coverage_revision:
                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                       `containment`, field `cost`.
 
-                      Coverage: 242/290 joined worker calls (83.4%) in the trailing 7-day window;
+                      Coverage: 206/267 joined worker calls (77.2%) in the trailing 7-day window;
                       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                       First seen: 2026-09-28T05:55:37.084Z.
@@ -338,7 +338,7 @@ evidence_coverage_revision:
 
                     evidence_coverage_revision:
                       version: 1
-                      mainSha: 10cc1441947a602f7fde65fb3e48ddf84b84e55d
+                      mainSha: c0ecb6fe77afb2137f2c6414c7c188254690ac31
                       expectedRecord: >
                         id: evidence-coverage-containment-cost
 
@@ -348,7 +348,7 @@ evidence_coverage_revision:
                           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                           `containment`, field `cost`.
 
-                          Coverage: 241/292 joined worker calls (82.5%) in the trailing 7-day window;
+                          Coverage: 218/276 joined worker calls (79.0%) in the trailing 7-day window;
                           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                           First seen: 2026-09-28T05:55:37.084Z.
@@ -397,7 +397,7 @@ evidence_coverage_revision:
 
                         evidence_coverage_revision:
                           version: 1
-                          mainSha: b49448e4e82538c73c7b33d04d0b0f98f0c226a0
+                          mainSha: 6548df45ef04257c29668ae12e075bb4bb7b2471
                           expectedRecord: >
                             id: evidence-coverage-containment-cost
 
@@ -407,7 +407,7 @@ evidence_coverage_revision:
                               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                               `containment`, field `cost`.
 
-                              Coverage: 241/291 joined worker calls (82.8%) in the trailing 7-day window;
+                              Coverage: 229/282 joined worker calls (81.2%) in the trailing 7-day window;
                               below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                               First seen: 2026-09-28T05:55:37.084Z.
@@ -456,7 +456,7 @@ evidence_coverage_revision:
 
                             evidence_coverage_revision:
                               version: 1
-                              mainSha: 06f2e72d4b014105c8cb6aff381cd4d1a0abcbdb
+                              mainSha: fb6938cca8b4442cec7cff650ab9ae98e7d55bf1
                               expectedRecord: >
                                 id: evidence-coverage-containment-cost
 
@@ -466,7 +466,7 @@ evidence_coverage_revision:
                                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                   `containment`, field `cost`.
 
-                                  Coverage: 240/285 joined worker calls (84.2%) in the trailing 7-day window;
+                                  Coverage: 239/292 joined worker calls (81.8%) in the trailing 7-day window;
                                   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                   First seen: 2026-09-28T05:55:37.084Z.
@@ -515,7 +515,7 @@ evidence_coverage_revision:
 
                                 evidence_coverage_revision:
                                   version: 1
-                                  mainSha: 9cc1bcc7fda6af8ac41835ecdb41b33ab290bf3d
+                                  mainSha: 20f8c7bcaba1cfe061e429917ccc642c9cae37e5
                                   expectedRecord: >
                                     id: evidence-coverage-containment-cost
 
@@ -525,7 +525,7 @@ evidence_coverage_revision:
                                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                       `containment`, field `cost`.
 
-                                      Coverage: 239/289 joined worker calls (82.7%) in the trailing 7-day window;
+                                      Coverage: 242/290 joined worker calls (83.4%) in the trailing 7-day window;
                                       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                       First seen: 2026-09-28T05:55:37.084Z.
@@ -574,7 +574,7 @@ evidence_coverage_revision:
 
                                     evidence_coverage_revision:
                                       version: 1
-                                      mainSha: e91d91c7428e093165b9fdbf48a130226f05e8ca
+                                      mainSha: 10cc1441947a602f7fde65fb3e48ddf84b84e55d
                                       expectedRecord: >
                                         id: evidence-coverage-containment-cost
 
@@ -584,7 +584,7 @@ evidence_coverage_revision:
                                           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                           `containment`, field `cost`.
 
-                                          Coverage: 237/288 joined worker calls (82.3%) in the trailing 7-day window;
+                                          Coverage: 241/292 joined worker calls (82.5%) in the trailing 7-day window;
                                           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                           First seen: 2026-09-28T05:55:37.084Z.
@@ -633,7 +633,7 @@ evidence_coverage_revision:
 
                                         evidence_coverage_revision:
                                           version: 1
-                                          mainSha: 7ff2bc94213d91a2236b366b900c87a89da13bfd
+                                          mainSha: b49448e4e82538c73c7b33d04d0b0f98f0c226a0
                                           expectedRecord: >
                                             id: evidence-coverage-containment-cost
 
@@ -643,7 +643,7 @@ evidence_coverage_revision:
                                               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                               `containment`, field `cost`.
 
-                                              Coverage: 233/290 joined worker calls (80.3%) in the trailing 7-day window;
+                                              Coverage: 241/291 joined worker calls (82.8%) in the trailing 7-day window;
                                               below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                               First seen: 2026-09-28T05:55:37.084Z.
@@ -692,7 +692,7 @@ evidence_coverage_revision:
 
                                             evidence_coverage_revision:
                                               version: 1
-                                              mainSha: 1af66a91b9221d685f2e3061cbe91e18576e31f1
+                                              mainSha: 06f2e72d4b014105c8cb6aff381cd4d1a0abcbdb
                                               expectedRecord: >
                                                 id: evidence-coverage-containment-cost
 
@@ -702,7 +702,7 @@ evidence_coverage_revision:
                                                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                   `containment`, field `cost`.
 
-                                                  Coverage: 226/304 joined worker calls (74.3%) in the trailing 7-day window;
+                                                  Coverage: 240/285 joined worker calls (84.2%) in the trailing 7-day window;
                                                   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                   First seen: 2026-09-28T05:55:37.084Z.
@@ -751,7 +751,7 @@ evidence_coverage_revision:
 
                                                 evidence_coverage_revision:
                                                   version: 1
-                                                  mainSha: bbfaa33819f2bee80097d0e7178ed1f1c6043eba
+                                                  mainSha: 9cc1bcc7fda6af8ac41835ecdb41b33ab290bf3d
                                                   expectedRecord: >
                                                     id: evidence-coverage-containment-cost
 
@@ -761,7 +761,7 @@ evidence_coverage_revision:
                                                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                       `containment`, field `cost`.
 
-                                                      Coverage: 194/285 joined worker calls (68.1%) in the trailing 7-day window;
+                                                      Coverage: 239/289 joined worker calls (82.7%) in the trailing 7-day window;
                                                       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                       First seen: 2026-09-28T05:55:37.084Z.
@@ -810,7 +810,7 @@ evidence_coverage_revision:
 
                                                     evidence_coverage_revision:
                                                       version: 1
-                                                      mainSha: 6ac1583d17a3ec3c13a35d719160b62d595768b9
+                                                      mainSha: e91d91c7428e093165b9fdbf48a130226f05e8ca
                                                       expectedRecord: >
                                                         id: evidence-coverage-containment-cost
 
@@ -820,7 +820,7 @@ evidence_coverage_revision:
                                                           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                           `containment`, field `cost`.
 
-                                                          Coverage: 132/249 joined worker calls (53.0%) in the trailing 7-day window;
+                                                          Coverage: 237/288 joined worker calls (82.3%) in the trailing 7-day window;
                                                           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                           First seen: 2026-09-28T05:55:37.084Z.
@@ -869,7 +869,7 @@ evidence_coverage_revision:
 
                                                         evidence_coverage_revision:
                                                           version: 1
-                                                          mainSha: b82cd411946585c6a11d8ff1c34e73796848f433
+                                                          mainSha: 7ff2bc94213d91a2236b366b900c87a89da13bfd
                                                           expectedRecord: >
                                                             id: evidence-coverage-containment-cost
 
@@ -879,7 +879,7 @@ evidence_coverage_revision:
                                                               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                               `containment`, field `cost`.
 
-                                                              Coverage: 110/266 joined worker calls (41.4%) in the trailing 7-day window;
+                                                              Coverage: 233/290 joined worker calls (80.3%) in the trailing 7-day window;
                                                               below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                               First seen: 2026-09-28T05:55:37.084Z.
@@ -928,7 +928,7 @@ evidence_coverage_revision:
 
                                                             evidence_coverage_revision:
                                                               version: 1
-                                                              mainSha: c7f43c157ff3804771de5f9960584ab8ecb7c837
+                                                              mainSha: 1af66a91b9221d685f2e3061cbe91e18576e31f1
                                                               expectedRecord: >
                                                                 id: evidence-coverage-containment-cost
 
@@ -938,7 +938,7 @@ evidence_coverage_revision:
                                                                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                   `containment`, field `cost`.
 
-                                                                  Coverage: 110/308 joined worker calls (35.7%) in the trailing 7-day window;
+                                                                  Coverage: 226/304 joined worker calls (74.3%) in the trailing 7-day window;
                                                                   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                   First seen: 2026-09-28T05:55:37.084Z.
@@ -987,7 +987,7 @@ evidence_coverage_revision:
 
                                                                 evidence_coverage_revision:
                                                                   version: 1
-                                                                  mainSha: 6886c58df8ad4484c0a4dd1b0e61acd16dd1fc7d
+                                                                  mainSha: bbfaa33819f2bee80097d0e7178ed1f1c6043eba
                                                                   expectedRecord: >
                                                                     id: evidence-coverage-containment-cost
 
@@ -997,7 +997,7 @@ evidence_coverage_revision:
                                                                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                       `containment`, field `cost`.
 
-                                                                      Coverage: 185/346 joined worker calls (53.5%) in the trailing 7-day window;
+                                                                      Coverage: 194/285 joined worker calls (68.1%) in the trailing 7-day window;
                                                                       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                       First seen: 2026-09-28T05:55:37.084Z.
@@ -1046,7 +1046,7 @@ evidence_coverage_revision:
 
                                                                     evidence_coverage_revision:
                                                                       version: 1
-                                                                      mainSha: ba5bd4f639a1011d035063b42f6a0d390ceaa016
+                                                                      mainSha: 6ac1583d17a3ec3c13a35d719160b62d595768b9
                                                                       expectedRecord: >
                                                                         id: evidence-coverage-containment-cost
 
@@ -1056,7 +1056,7 @@ evidence_coverage_revision:
                                                                           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                           `containment`, field `cost`.
 
-                                                                          Coverage: 200/354 joined worker calls (56.5%) in the trailing 7-day window;
+                                                                          Coverage: 132/249 joined worker calls (53.0%) in the trailing 7-day window;
                                                                           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                           First seen: 2026-09-28T05:55:37.084Z.
@@ -1105,7 +1105,7 @@ evidence_coverage_revision:
 
                                                                         evidence_coverage_revision:
                                                                           version: 1
-                                                                          mainSha: 59923bb4f7037bdf74cbf8a746f9a4f12b1d3876
+                                                                          mainSha: b82cd411946585c6a11d8ff1c34e73796848f433
                                                                           expectedRecord: >
                                                                             id: evidence-coverage-containment-cost
 
@@ -1115,7 +1115,7 @@ evidence_coverage_revision:
                                                                               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                               `containment`, field `cost`.
 
-                                                                              Coverage: 192/329 joined worker calls (58.4%) in the trailing 7-day window;
+                                                                              Coverage: 110/266 joined worker calls (41.4%) in the trailing 7-day window;
                                                                               below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                               First seen: 2026-09-28T05:55:37.084Z.
@@ -1164,7 +1164,7 @@ evidence_coverage_revision:
 
                                                                             evidence_coverage_revision:
                                                                               version: 1
-                                                                              mainSha: c1030e0d477b97322558d4d4d484d03b299d7e93
+                                                                              mainSha: c7f43c157ff3804771de5f9960584ab8ecb7c837
                                                                               expectedRecord: >
                                                                                 id: evidence-coverage-containment-cost
 
@@ -1174,7 +1174,7 @@ evidence_coverage_revision:
                                                                                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                   `containment`, field `cost`.
 
-                                                                                  Coverage: 192/351 joined worker calls (54.7%) in the trailing 7-day window;
+                                                                                  Coverage: 110/308 joined worker calls (35.7%) in the trailing 7-day window;
                                                                                   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                   First seen: 2026-09-28T05:55:37.084Z.
@@ -1223,7 +1223,7 @@ evidence_coverage_revision:
 
                                                                                 evidence_coverage_revision:
                                                                                   version: 1
-                                                                                  mainSha: 8840b91c2ebf90cdd6f479611070bfebf1c541a5
+                                                                                  mainSha: 6886c58df8ad4484c0a4dd1b0e61acd16dd1fc7d
                                                                                   expectedRecord: >
                                                                                     id: evidence-coverage-containment-cost
 
@@ -1233,7 +1233,7 @@ evidence_coverage_revision:
                                                                                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                       `containment`, field `cost`.
 
-                                                                                      Coverage: 196/388 joined worker calls (50.5%) in the trailing 7-day window;
+                                                                                      Coverage: 185/346 joined worker calls (53.5%) in the trailing 7-day window;
                                                                                       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                       First seen: 2026-09-28T05:55:37.084Z.
@@ -1282,7 +1282,7 @@ evidence_coverage_revision:
 
                                                                                     evidence_coverage_revision:
                                                                                       version: 1
-                                                                                      mainSha: 64e89ff8e75f3b974ccaf7806dd58d2bfdfe5158
+                                                                                      mainSha: ba5bd4f639a1011d035063b42f6a0d390ceaa016
                                                                                       expectedRecord: >
                                                                                         id: evidence-coverage-containment-cost
 
@@ -1292,7 +1292,7 @@ evidence_coverage_revision:
                                                                                           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                           `containment`, field `cost`.
 
-                                                                                          Coverage: 199/1187 joined worker calls (16.8%) in the trailing 7-day window;
+                                                                                          Coverage: 200/354 joined worker calls (56.5%) in the trailing 7-day window;
                                                                                           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                           First seen: 2026-09-28T05:55:37.084Z.
@@ -1341,7 +1341,7 @@ evidence_coverage_revision:
 
                                                                                         evidence_coverage_revision:
                                                                                           version: 1
-                                                                                          mainSha: f93618eab1625d23b19d8672a958646a1f3de3c4
+                                                                                          mainSha: 59923bb4f7037bdf74cbf8a746f9a4f12b1d3876
                                                                                           expectedRecord: >
                                                                                             id: evidence-coverage-containment-cost
 
@@ -1351,7 +1351,7 @@ evidence_coverage_revision:
                                                                                               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                               `containment`, field `cost`.
 
-                                                                                              Coverage: 105/1205 joined worker calls (8.7%) in the trailing 7-day window;
+                                                                                              Coverage: 192/329 joined worker calls (58.4%) in the trailing 7-day window;
                                                                                               below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                               First seen: 2026-09-28T05:55:37.084Z.
@@ -1400,7 +1400,7 @@ evidence_coverage_revision:
 
                                                                                             evidence_coverage_revision:
                                                                                               version: 1
-                                                                                              mainSha: 7fbfd3ae80fe3d192cf38d5e5efc8fd46cee717b
+                                                                                              mainSha: c1030e0d477b97322558d4d4d484d03b299d7e93
                                                                                               expectedRecord: >
                                                                                                 id: evidence-coverage-containment-cost
 
@@ -1410,7 +1410,7 @@ evidence_coverage_revision:
                                                                                                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                                   `containment`, field `cost`.
 
-                                                                                                  Coverage: 51/1134 joined worker calls (4.5%) in the trailing 7-day window;
+                                                                                                  Coverage: 192/351 joined worker calls (54.7%) in the trailing 7-day window;
                                                                                                   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                                   First seen: 2026-09-28T05:55:37.084Z.
@@ -1459,7 +1459,7 @@ evidence_coverage_revision:
 
                                                                                                 evidence_coverage_revision:
                                                                                                   version: 1
-                                                                                                  mainSha: 0ea4d3fe2d57a897a42c34bb7ff08829f09dd2bf
+                                                                                                  mainSha: 8840b91c2ebf90cdd6f479611070bfebf1c541a5
                                                                                                   expectedRecord: >
                                                                                                     id: evidence-coverage-containment-cost
 
@@ -1469,7 +1469,7 @@ evidence_coverage_revision:
                                                                                                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                                       `containment`, field `cost`.
 
-                                                                                                      Coverage: 51/979 joined worker calls (5.2%) in the trailing 7-day window;
+                                                                                                      Coverage: 196/388 joined worker calls (50.5%) in the trailing 7-day window;
                                                                                                       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                                       First seen: 2026-09-28T05:55:37.084Z.
@@ -1518,7 +1518,7 @@ evidence_coverage_revision:
 
                                                                                                     evidence_coverage_revision:
                                                                                                       version: 1
-                                                                                                      mainSha: 15e26bb965c42530215254ba80439493830deb45
+                                                                                                      mainSha: 64e89ff8e75f3b974ccaf7806dd58d2bfdfe5158
                                                                                                       expectedRecord: >
                                                                                                         id: evidence-coverage-containment-cost
 
@@ -1528,7 +1528,7 @@ evidence_coverage_revision:
                                                                                                           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                                           `containment`, field `cost`.
 
-                                                                                                          Coverage: 50/518 joined worker calls (9.7%) in the trailing 7-day window;
+                                                                                                          Coverage: 199/1187 joined worker calls (16.8%) in the trailing 7-day window;
                                                                                                           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                                           First seen: 2026-09-28T05:55:37.084Z.
@@ -1577,7 +1577,7 @@ evidence_coverage_revision:
 
                                                                                                         evidence_coverage_revision:
                                                                                                           version: 1
-                                                                                                          mainSha: 02104c2005bf5154c14daaad5b77e386ffa0149e
+                                                                                                          mainSha: f93618eab1625d23b19d8672a958646a1f3de3c4
                                                                                                           expectedRecord: >
                                                                                                             id: evidence-coverage-containment-cost
 
@@ -1587,7 +1587,7 @@ evidence_coverage_revision:
                                                                                                               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                                               `containment`, field `cost`.
 
-                                                                                                              Coverage: 36/229 joined worker calls (15.7%) in the trailing 7-day window;
+                                                                                                              Coverage: 105/1205 joined worker calls (8.7%) in the trailing 7-day window;
                                                                                                               below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                                               First seen: 2026-09-28T05:55:37.084Z.
@@ -1636,7 +1636,7 @@ evidence_coverage_revision:
 
                                                                                                             evidence_coverage_revision:
                                                                                                               version: 1
-                                                                                                              mainSha: ed891be856eda042208e38f621e56ef0971c5dca
+                                                                                                              mainSha: 7fbfd3ae80fe3d192cf38d5e5efc8fd46cee717b
                                                                                                               expectedRecord: >
                                                                                                                 id: evidence-coverage-containment-cost
 
@@ -1646,7 +1646,7 @@ evidence_coverage_revision:
                                                                                                                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                                                   `containment`, field `cost`.
 
-                                                                                                                  Coverage: 85/276 joined worker calls (30.8%) in the trailing 7-day window;
+                                                                                                                  Coverage: 51/1134 joined worker calls (4.5%) in the trailing 7-day window;
                                                                                                                   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                                                   First seen: 2026-09-28T05:55:37.084Z.
@@ -1695,7 +1695,7 @@ evidence_coverage_revision:
 
                                                                                                                 evidence_coverage_revision:
                                                                                                                   version: 1
-                                                                                                                  mainSha: 4edd4e93757d2cc3ab53143c6bccdb21ba5fdf84
+                                                                                                                  mainSha: 0ea4d3fe2d57a897a42c34bb7ff08829f09dd2bf
                                                                                                                   expectedRecord: >
                                                                                                                     id: evidence-coverage-containment-cost
 
@@ -1705,7 +1705,7 @@ evidence_coverage_revision:
                                                                                                                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                                                       `containment`, field `cost`.
 
-                                                                                                                      Coverage: 93/297 joined worker calls (31.3%) in the trailing 7-day window;
+                                                                                                                      Coverage: 51/979 joined worker calls (5.2%) in the trailing 7-day window;
                                                                                                                       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                                                       First seen: 2026-09-28T05:55:37.084Z.
@@ -1754,7 +1754,7 @@ evidence_coverage_revision:
 
                                                                                                                     evidence_coverage_revision:
                                                                                                                       version: 1
-                                                                                                                      mainSha: a83d8acb75d195a3008e690f423ebbe04015ad48
+                                                                                                                      mainSha: 15e26bb965c42530215254ba80439493830deb45
                                                                                                                       expectedRecord: >
                                                                                                                         id: evidence-coverage-containment-cost
 
@@ -1764,7 +1764,7 @@ evidence_coverage_revision:
                                                                                                                           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                                                           `containment`, field `cost`.
 
-                                                                                                                          Coverage: 156/420 joined worker calls (37.1%) in the trailing 7-day window;
+                                                                                                                          Coverage: 50/518 joined worker calls (9.7%) in the trailing 7-day window;
                                                                                                                           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                                                           First seen: 2026-09-28T05:55:37.084Z.
@@ -1813,7 +1813,7 @@ evidence_coverage_revision:
 
                                                                                                                         evidence_coverage_revision:
                                                                                                                           version: 1
-                                                                                                                          mainSha: 648b3a6030b468e42ee875bce17a60281cc1a368
+                                                                                                                          mainSha: 02104c2005bf5154c14daaad5b77e386ffa0149e
                                                                                                                           expectedRecord: >
                                                                                                                             id: evidence-coverage-containment-cost
 
@@ -1823,7 +1823,7 @@ evidence_coverage_revision:
                                                                                                                               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                                                               `containment`, field `cost`.
 
-                                                                                                                              Coverage: 156/433 joined worker calls (36.0%) in the trailing 7-day window;
+                                                                                                                              Coverage: 36/229 joined worker calls (15.7%) in the trailing 7-day window;
                                                                                                                               below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                                                               First seen: 2026-09-28T05:55:37.084Z.
@@ -1872,7 +1872,7 @@ evidence_coverage_revision:
 
                                                                                                                             evidence_coverage_revision:
                                                                                                                               version: 1
-                                                                                                                              mainSha: 693cc1991c68d3339d88f613958e4e869b1f7d53
+                                                                                                                              mainSha: ed891be856eda042208e38f621e56ef0971c5dca
                                                                                                                               expectedRecord: >
                                                                                                                                 id: evidence-coverage-containment-cost
 
@@ -1882,7 +1882,7 @@ evidence_coverage_revision:
                                                                                                                                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                                                                   `containment`, field `cost`.
 
-                                                                                                                                  Coverage: 184/648 joined worker calls (28.4%) in the trailing 7-day window;
+                                                                                                                                  Coverage: 85/276 joined worker calls (30.8%) in the trailing 7-day window;
                                                                                                                                   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                                                                   First seen: 2026-09-28T05:55:37.084Z.
@@ -1931,7 +1931,7 @@ evidence_coverage_revision:
 
                                                                                                                                 evidence_coverage_revision:
                                                                                                                                   version: 1
-                                                                                                                                  mainSha: e90d4b09f15ddeaa740249e249461a0a5c4cda13
+                                                                                                                                  mainSha: 4edd4e93757d2cc3ab53143c6bccdb21ba5fdf84
                                                                                                                                   expectedRecord: >
                                                                                                                                     id: evidence-coverage-containment-cost
 
@@ -1941,7 +1941,7 @@ evidence_coverage_revision:
                                                                                                                                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                                                                       `containment`, field `cost`.
 
-                                                                                                                                      Coverage: 215/843 joined worker calls (25.5%) in the trailing 7-day window;
+                                                                                                                                      Coverage: 93/297 joined worker calls (31.3%) in the trailing 7-day window;
                                                                                                                                       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                                                                       First seen: 2026-09-28T05:55:37.084Z.
@@ -1990,7 +1990,7 @@ evidence_coverage_revision:
 
                                                                                                                                     evidence_coverage_revision:
                                                                                                                                       version: 1
-                                                                                                                                      mainSha: cfa32ee06fa43b109da3f8e49f5de664990a38c5
+                                                                                                                                      mainSha: a83d8acb75d195a3008e690f423ebbe04015ad48
                                                                                                                                       expectedRecord: >
                                                                                                                                         id: evidence-coverage-containment-cost
 
@@ -2000,7 +2000,7 @@ evidence_coverage_revision:
                                                                                                                                           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                                                                           `containment`, field `cost`.
 
-                                                                                                                                          Coverage: 49/61 joined worker calls (80.3%) in the trailing 7-day window;
+                                                                                                                                          Coverage: 156/420 joined worker calls (37.1%) in the trailing 7-day window;
                                                                                                                                           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                                                                           First seen: 2026-09-28T05:55:37.084Z.
@@ -2010,18 +2010,33 @@ evidence_coverage_revision:
                                                                                                                                           lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
                                                                                                                                           reads), or record why this lane legitimately lacks it. The evidence-coverage
                                                                                                                                           gardener updates this entry in place while the gap persists.
+
+                                                                                                                                          Evidence coverage reopened 2026-10-29T17:59:07.863Z: 25.5% (215/843); window
+                                                                                                                                          2026-10-22T17:59:07.863Z through 2026-10-29T17:59:07.863Z; overrides rejected.
                                                                                                                                         attachments: []
 
                                                                                                                                         origin: cli
 
-                                                                                                                                        status: rejected
+                                                                                                                                        status: accepted
 
                                                                                                                                         reply_to: null
 
-                                                                                                                                        proposal_pr: null
+                                                                                                                                        proposal_pr: https://github.com/craigoley/remudero/pull/15580
 
-                                                                                                                                        summary: null
-
+                                                                                                                                        summary:
+                                                                                                                                          headline: Restore or explain containment cost evidence
+                                                                                                                                          what_happened: Only 215 of 843 joined worker calls (25.5%) recorded the `cost`
+                                                                                                                                            field over the past seven days, below the 90% floor. The gap has persisted
+                                                                                                                                            since September 28 and reopened October 29; overrides were rejected.
+                                                                                                                                          decision: Restore `cost` evidence at the containment ledger write site, or
+                                                                                                                                            document why the lane legitimately lacks it.
+                                                                                                                                          options:
+                                                                                                                                            - label: Restore evidence
+                                                                                                                                              consequence: Record the field on containment ledger writes and let the gardener
+                                                                                                                                                update coverage.
+                                                                                                                                            - label: Document the gap
+                                                                                                                                              consequence: Record why containment legitimately lacks cost evidence; coverage
+                                                                                                                                                remains below the floor.
                                                                                                                                         expansion: null
 
                                                                                                                                         submission_key: null
@@ -2029,35 +2044,324 @@ evidence_coverage_revision:
                                                                                                                                         thread_id: null
 
                                                                                                                                         answered_by: null
+
+                                                                                                                                        evidence_coverage_last_reopened: "25.5"
+
+                                                                                                                                        evidence_coverage_revision:
+                                                                                                                                          version: 1
+                                                                                                                                          mainSha: 648b3a6030b468e42ee875bce17a60281cc1a368
+                                                                                                                                          expectedRecord: >
+                                                                                                                                            id: evidence-coverage-containment-cost
+
+                                                                                                                                            ts: 2026-09-28T05:56:12.848Z
+
+                                                                                                                                            raw: >-
+                                                                                                                                              Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
+                                                                                                                                              `containment`, field `cost`.
+
+                                                                                                                                              Coverage: 156/433 joined worker calls (36.0%) in the trailing 7-day window;
+                                                                                                                                              below the field's 90.0% floor — a chronic gap no baseline excuses.
+
+                                                                                                                                              First seen: 2026-09-28T05:55:37.084Z.
+
+
+                                                                                                                                              This follow-up never gates a PR or blocks work. Restore the field at the
+                                                                                                                                              lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
+                                                                                                                                              reads), or record why this lane legitimately lacks it. The evidence-coverage
+                                                                                                                                              gardener updates this entry in place while the gap persists.
+
+                                                                                                                                              Evidence coverage reopened 2026-10-29T17:59:07.863Z: 25.5% (215/843); window
+                                                                                                                                              2026-10-22T17:59:07.863Z through 2026-10-29T17:59:07.863Z; overrides rejected.
+                                                                                                                                            attachments: []
+
+                                                                                                                                            origin: cli
+
+                                                                                                                                            status: accepted
+
+                                                                                                                                            reply_to: null
+
+                                                                                                                                            proposal_pr: https://github.com/craigoley/remudero/pull/15580
+
+                                                                                                                                            summary:
+                                                                                                                                              headline: Restore or explain containment cost evidence
+                                                                                                                                              what_happened: Only 215 of 843 joined worker calls (25.5%) recorded the `cost`
+                                                                                                                                                field over the past seven days, below the 90% floor. The gap has persisted
+                                                                                                                                                since September 28 and reopened October 29; overrides were rejected.
+                                                                                                                                              decision: Restore `cost` evidence at the containment ledger write site, or
+                                                                                                                                                document why the lane legitimately lacks it.
+                                                                                                                                              options:
+                                                                                                                                                - label: Restore evidence
+                                                                                                                                                  consequence: Record the field on containment ledger writes and let the gardener
+                                                                                                                                                    update coverage.
+                                                                                                                                                - label: Document the gap
+                                                                                                                                                  consequence: Record why containment legitimately lacks cost evidence; coverage
+                                                                                                                                                    remains below the floor.
+                                                                                                                                            expansion: null
+
+                                                                                                                                            submission_key: null
+
+                                                                                                                                            thread_id: null
+
+                                                                                                                                            answered_by: null
+
+                                                                                                                                            evidence_coverage_last_reopened: "25.5"
+
+                                                                                                                                            evidence_coverage_revision:
+                                                                                                                                              version: 1
+                                                                                                                                              mainSha: 693cc1991c68d3339d88f613958e4e869b1f7d53
+                                                                                                                                              expectedRecord: >
+                                                                                                                                                id: evidence-coverage-containment-cost
+
+                                                                                                                                                ts: 2026-09-28T05:56:12.848Z
+
+                                                                                                                                                raw: >-
+                                                                                                                                                  Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
+                                                                                                                                                  `containment`, field `cost`.
+
+                                                                                                                                                  Coverage: 184/648 joined worker calls (28.4%) in the trailing 7-day window;
+                                                                                                                                                  below the field's 90.0% floor — a chronic gap no baseline excuses.
+
+                                                                                                                                                  First seen: 2026-09-28T05:55:37.084Z.
+
+
+                                                                                                                                                  This follow-up never gates a PR or blocks work. Restore the field at the
+                                                                                                                                                  lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
+                                                                                                                                                  reads), or record why this lane legitimately lacks it. The evidence-coverage
+                                                                                                                                                  gardener updates this entry in place while the gap persists.
+
+                                                                                                                                                  Evidence coverage reopened 2026-10-29T17:59:07.863Z: 25.5% (215/843); window
+                                                                                                                                                  2026-10-22T17:59:07.863Z through 2026-10-29T17:59:07.863Z; overrides rejected.
+                                                                                                                                                attachments: []
+
+                                                                                                                                                origin: cli
+
+                                                                                                                                                status: accepted
+
+                                                                                                                                                reply_to: null
+
+                                                                                                                                                proposal_pr: https://github.com/craigoley/remudero/pull/15580
+
+                                                                                                                                                summary:
+                                                                                                                                                  headline: Restore or explain containment cost evidence
+                                                                                                                                                  what_happened: Only 215 of 843 joined worker calls (25.5%) recorded the `cost`
+                                                                                                                                                    field over the past seven days, below the 90% floor. The gap has persisted
+                                                                                                                                                    since September 28 and reopened October 29; overrides were rejected.
+                                                                                                                                                  decision: Restore `cost` evidence at the containment ledger write site, or
+                                                                                                                                                    document why the lane legitimately lacks it.
+                                                                                                                                                  options:
+                                                                                                                                                    - label: Restore evidence
+                                                                                                                                                      consequence: Record the field on containment ledger writes and let the gardener
+                                                                                                                                                        update coverage.
+                                                                                                                                                    - label: Document the gap
+                                                                                                                                                      consequence: Record why containment legitimately lacks cost evidence; coverage
+                                                                                                                                                        remains below the floor.
+                                                                                                                                                expansion: null
+
+                                                                                                                                                submission_key: null
+
+                                                                                                                                                thread_id: null
+
+                                                                                                                                                answered_by: null
+
+                                                                                                                                                evidence_coverage_last_reopened: "25.5"
+
+                                                                                                                                                evidence_coverage_revision:
+                                                                                                                                                  version: 1
+                                                                                                                                                  mainSha: e90d4b09f15ddeaa740249e249461a0a5c4cda13
+                                                                                                                                                  expectedRecord: >
+                                                                                                                                                    id: evidence-coverage-containment-cost
+
+                                                                                                                                                    ts: 2026-09-28T05:56:12.848Z
+
+                                                                                                                                                    raw: >-
+                                                                                                                                                      Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
+                                                                                                                                                      `containment`, field `cost`.
+
+                                                                                                                                                      Coverage: 215/843 joined worker calls (25.5%) in the trailing 7-day window;
+                                                                                                                                                      below the field's 90.0% floor — a chronic gap no baseline excuses.
+
+                                                                                                                                                      First seen: 2026-09-28T05:55:37.084Z.
+
+
+                                                                                                                                                      This follow-up never gates a PR or blocks work. Restore the field at the
+                                                                                                                                                      lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
+                                                                                                                                                      reads), or record why this lane legitimately lacks it. The evidence-coverage
+                                                                                                                                                      gardener updates this entry in place while the gap persists.
+
+                                                                                                                                                      Evidence coverage reopened 2026-10-29T17:59:07.863Z: 25.5% (215/843); window
+                                                                                                                                                      2026-10-22T17:59:07.863Z through 2026-10-29T17:59:07.863Z; overrides rejected.
+                                                                                                                                                    attachments: []
+
+                                                                                                                                                    origin: cli
+
+                                                                                                                                                    status: accepted
+
+                                                                                                                                                    reply_to: null
+
+                                                                                                                                                    proposal_pr: https://github.com/craigoley/remudero/pull/15580
+
+                                                                                                                                                    summary:
+                                                                                                                                                      headline: Restore or explain containment cost evidence
+                                                                                                                                                      what_happened: Only 215 of 843 joined worker calls (25.5%) recorded the `cost`
+                                                                                                                                                        field over the past seven days, below the 90% floor. The gap has persisted
+                                                                                                                                                        since September 28 and reopened October 29; overrides were rejected.
+                                                                                                                                                      decision: Restore `cost` evidence at the containment ledger write site, or
+                                                                                                                                                        document why the lane legitimately lacks it.
+                                                                                                                                                      options:
+                                                                                                                                                        - label: Restore evidence
+                                                                                                                                                          consequence: Record the field on containment ledger writes and let the gardener
+                                                                                                                                                            update coverage.
+                                                                                                                                                        - label: Document the gap
+                                                                                                                                                          consequence: Record why containment legitimately lacks cost evidence; coverage
+                                                                                                                                                            remains below the floor.
+                                                                                                                                                    expansion: null
+
+                                                                                                                                                    submission_key: null
+
+                                                                                                                                                    thread_id: null
+
+                                                                                                                                                    answered_by: null
+
+                                                                                                                                                    evidence_coverage_last_reopened: "25.5"
+
+                                                                                                                                                    evidence_coverage_revision:
+                                                                                                                                                      version: 1
+                                                                                                                                                      mainSha: cfa32ee06fa43b109da3f8e49f5de664990a38c5
+                                                                                                                                                      expectedRecord: >
+                                                                                                                                                        id: evidence-coverage-containment-cost
+
+                                                                                                                                                        ts: 2026-09-28T05:56:12.848Z
+
+                                                                                                                                                        raw: >-
+                                                                                                                                                          Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
+                                                                                                                                                          `containment`, field `cost`.
+
+                                                                                                                                                          Coverage: 49/61 joined worker calls (80.3%) in the trailing 7-day window;
+                                                                                                                                                          below the field's 90.0% floor — a chronic gap no baseline excuses.
+
+                                                                                                                                                          First seen: 2026-09-28T05:55:37.084Z.
+
+
+                                                                                                                                                          This follow-up never gates a PR or blocks work. Restore the field at the
+                                                                                                                                                          lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
+                                                                                                                                                          reads), or record why this lane legitimately lacks it. The evidence-coverage
+                                                                                                                                                          gardener updates this entry in place while the gap persists.
+                                                                                                                                                        attachments: []
+
+                                                                                                                                                        origin: cli
+
+                                                                                                                                                        status: rejected
+
+                                                                                                                                                        reply_to: null
+
+                                                                                                                                                        proposal_pr: null
+
+                                                                                                                                                        summary: null
+
+                                                                                                                                                        expansion: null
+
+                                                                                                                                                        submission_key: null
+
+                                                                                                                                                        thread_id: null
+
+                                                                                                                                                        answered_by: null
+                                                                                                                                                      expectedPlan:
+                                                                                                                                                        plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
+                                                                                                                                                        plan/tasks.d: e3c8eaa6813cf0e890d1f94323ce0d0b87be8a05
+                                                                                                                                                      measurement:
+                                                                                                                                                        lane: containment
+                                                                                                                                                        field: cost
+                                                                                                                                                        observed: 215
+                                                                                                                                                        denominator: 843
+                                                                                                                                                        floor: 0.9
+                                                                                                                                                        at: 2026-10-29T17:59:07.863Z
+                                                                                                                                                        since: 2026-10-22T17:59:07.863Z
+                                                                                                                                                        line: "Coverage: 215/843 joined worker calls (25.5%) in the trailing 7-day
+                                                                                                                                                          window; below the field's 90.0% floor — a chronic gap no baseline
+                                                                                                                                                          excuses."
+                                                                                                                                                      closure:
+                                                                                                                                                        eligible: true
+                                                                                                                                                        reason: rejected with a measured gap
+                                                                                                                                                  expectedPlan:
+                                                                                                                                                    plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
+                                                                                                                                                    plan/tasks.d: 391aef7817cbca835d4bde7824a85e4f2e36ee08
+                                                                                                                                                  measurement:
+                                                                                                                                                    lane: containment
+                                                                                                                                                    field: cost
+                                                                                                                                                    observed: 184
+                                                                                                                                                    denominator: 648
+                                                                                                                                                    floor: 0.9
+                                                                                                                                                    at: 2026-10-30T07:35:31.215Z
+                                                                                                                                                    since: 2026-10-23T07:35:31.215Z
+                                                                                                                                                    line: "Coverage: 184/648 joined worker calls (28.4%) in the trailing 7-day
+                                                                                                                                                      window; below the field's 90.0% floor — a chronic gap no baseline
+                                                                                                                                                      excuses."
+                                                                                                                                                  closure:
+                                                                                                                                                    eligible: false
+                                                                                                                                                    reason: task W1-T10995 is unknown
+                                                                                                                                              expectedPlan:
+                                                                                                                                                plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
+                                                                                                                                                plan/tasks.d: aca553155ad25a92ff5c4c44170ca314c305b8ea
+                                                                                                                                              measurement:
+                                                                                                                                                lane: containment
+                                                                                                                                                field: cost
+                                                                                                                                                observed: 156
+                                                                                                                                                denominator: 433
+                                                                                                                                                floor: 0.9
+                                                                                                                                                at: 2026-10-31T04:44:46.001Z
+                                                                                                                                                since: 2026-10-24T04:44:46.001Z
+                                                                                                                                                line: "Coverage: 156/433 joined worker calls (36.0%) in the trailing 7-day
+                                                                                                                                                  window; below the field's 90.0% floor — a chronic gap no baseline
+                                                                                                                                                  excuses."
+                                                                                                                                              closure:
+                                                                                                                                                eligible: false
+                                                                                                                                                reason: task W1-T10995 is unknown
+                                                                                                                                          expectedPlan:
+                                                                                                                                            plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
+                                                                                                                                            plan/tasks.d: dfa3d2d48298daddc5077700195fef9420ffc109
+                                                                                                                                          measurement:
+                                                                                                                                            lane: containment
+                                                                                                                                            field: cost
+                                                                                                                                            observed: 156
+                                                                                                                                            denominator: 420
+                                                                                                                                            floor: 0.9
+                                                                                                                                            at: 2026-10-31T11:12:26.962Z
+                                                                                                                                            since: 2026-10-24T11:12:26.962Z
+                                                                                                                                            line: "Coverage: 156/420 joined worker calls (37.1%) in the trailing 7-day
+                                                                                                                                              window; below the field's 90.0% floor — a chronic gap no baseline
+                                                                                                                                              excuses."
+                                                                                                                                          closure:
+                                                                                                                                            eligible: false
+                                                                                                                                            reason: task W1-T10995 is unknown
                                                                                                                                       expectedPlan:
                                                                                                                                         plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                                                                        plan/tasks.d: e3c8eaa6813cf0e890d1f94323ce0d0b87be8a05
+                                                                                                                                        plan/tasks.d: 0fa93a69660b55ce08511aee469d7087b9d119de
                                                                                                                                       measurement:
                                                                                                                                         lane: containment
                                                                                                                                         field: cost
-                                                                                                                                        observed: 215
-                                                                                                                                        denominator: 843
+                                                                                                                                        observed: 93
+                                                                                                                                        denominator: 297
                                                                                                                                         floor: 0.9
-                                                                                                                                        at: 2026-10-29T17:59:07.863Z
-                                                                                                                                        since: 2026-10-22T17:59:07.863Z
-                                                                                                                                        line: "Coverage: 215/843 joined worker calls (25.5%) in the trailing 7-day
+                                                                                                                                        at: 2026-11-02T07:24:22.683Z
+                                                                                                                                        since: 2026-10-26T07:24:22.683Z
+                                                                                                                                        line: "Coverage: 93/297 joined worker calls (31.3%) in the trailing 7-day
                                                                                                                                           window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                                                                           excuses."
                                                                                                                                       closure:
-                                                                                                                                        eligible: true
-                                                                                                                                        reason: rejected with a measured gap
+                                                                                                                                        eligible: false
+                                                                                                                                        reason: task W1-T10995 is unknown
                                                                                                                                   expectedPlan:
                                                                                                                                     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                                                                    plan/tasks.d: 391aef7817cbca835d4bde7824a85e4f2e36ee08
+                                                                                                                                    plan/tasks.d: e8a21f4c24e90469bb3292ed2765b40762e07d78
                                                                                                                                   measurement:
                                                                                                                                     lane: containment
                                                                                                                                     field: cost
-                                                                                                                                    observed: 184
-                                                                                                                                    denominator: 648
+                                                                                                                                    observed: 85
+                                                                                                                                    denominator: 276
                                                                                                                                     floor: 0.9
-                                                                                                                                    at: 2026-10-30T07:35:31.215Z
-                                                                                                                                    since: 2026-10-23T07:35:31.215Z
-                                                                                                                                    line: "Coverage: 184/648 joined worker calls (28.4%) in the trailing 7-day
+                                                                                                                                    at: 2026-11-02T14:35:23.804Z
+                                                                                                                                    since: 2026-10-26T14:35:23.804Z
+                                                                                                                                    line: "Coverage: 85/276 joined worker calls (30.8%) in the trailing 7-day
                                                                                                                                       window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                                                                       excuses."
                                                                                                                                   closure:
@@ -2065,16 +2369,16 @@ evidence_coverage_revision:
                                                                                                                                     reason: task W1-T10995 is unknown
                                                                                                                               expectedPlan:
                                                                                                                                 plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                                                                plan/tasks.d: aca553155ad25a92ff5c4c44170ca314c305b8ea
+                                                                                                                                plan/tasks.d: 7ba9e997aed4efb7e7835fc86ce46579e3b749e8
                                                                                                                               measurement:
                                                                                                                                 lane: containment
                                                                                                                                 field: cost
-                                                                                                                                observed: 156
-                                                                                                                                denominator: 433
+                                                                                                                                observed: 36
+                                                                                                                                denominator: 229
                                                                                                                                 floor: 0.9
-                                                                                                                                at: 2026-10-31T04:44:46.001Z
-                                                                                                                                since: 2026-10-24T04:44:46.001Z
-                                                                                                                                line: "Coverage: 156/433 joined worker calls (36.0%) in the trailing 7-day
+                                                                                                                                at: 2026-11-04T06:10:33.408Z
+                                                                                                                                since: 2026-10-28T06:10:33.408Z
+                                                                                                                                line: "Coverage: 36/229 joined worker calls (15.7%) in the trailing 7-day
                                                                                                                                   window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                                                                   excuses."
                                                                                                                               closure:
@@ -2082,50 +2386,48 @@ evidence_coverage_revision:
                                                                                                                                 reason: task W1-T10995 is unknown
                                                                                                                           expectedPlan:
                                                                                                                             plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                                                            plan/tasks.d: dfa3d2d48298daddc5077700195fef9420ffc109
+                                                                                                                            plan/tasks.d: 2239627b1dd86605f1e1d4e08f3e5283bb2ccec5
                                                                                                                           measurement:
                                                                                                                             lane: containment
                                                                                                                             field: cost
-                                                                                                                            observed: 156
-                                                                                                                            denominator: 420
+                                                                                                                            observed: 50
+                                                                                                                            denominator: 518
                                                                                                                             floor: 0.9
-                                                                                                                            at: 2026-10-31T11:12:26.962Z
-                                                                                                                            since: 2026-10-24T11:12:26.962Z
-                                                                                                                            line: "Coverage: 156/420 joined worker calls (37.1%) in the trailing 7-day
-                                                                                                                              window; below the field's 90.0% floor — a chronic gap no baseline
-                                                                                                                              excuses."
+                                                                                                                            at: 2026-11-06T08:46:53.885Z
+                                                                                                                            since: 2026-10-30T08:46:53.885Z
+                                                                                                                            line: "Coverage: 50/518 joined worker calls (9.7%) in the trailing 7-day window;
+                                                                                                                              below the field's 90.0% floor — a chronic gap no baseline excuses."
                                                                                                                           closure:
                                                                                                                             eligible: false
                                                                                                                             reason: task W1-T10995 is unknown
                                                                                                                       expectedPlan:
                                                                                                                         plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                                                        plan/tasks.d: 0fa93a69660b55ce08511aee469d7087b9d119de
+                                                                                                                        plan/tasks.d: 999fe5226704a6099311f7dbd67d397ed2e13f3f
                                                                                                                       measurement:
                                                                                                                         lane: containment
                                                                                                                         field: cost
-                                                                                                                        observed: 93
-                                                                                                                        denominator: 297
+                                                                                                                        observed: 51
+                                                                                                                        denominator: 979
                                                                                                                         floor: 0.9
-                                                                                                                        at: 2026-11-02T07:24:22.683Z
-                                                                                                                        since: 2026-10-26T07:24:22.683Z
-                                                                                                                        line: "Coverage: 93/297 joined worker calls (31.3%) in the trailing 7-day
-                                                                                                                          window; below the field's 90.0% floor — a chronic gap no baseline
-                                                                                                                          excuses."
+                                                                                                                        at: 2026-11-07T06:10:59.966Z
+                                                                                                                        since: 2026-10-31T06:10:59.966Z
+                                                                                                                        line: "Coverage: 51/979 joined worker calls (5.2%) in the trailing 7-day window;
+                                                                                                                          below the field's 90.0% floor — a chronic gap no baseline excuses."
                                                                                                                       closure:
                                                                                                                         eligible: false
                                                                                                                         reason: task W1-T10995 is unknown
                                                                                                                   expectedPlan:
                                                                                                                     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                                                    plan/tasks.d: e8a21f4c24e90469bb3292ed2765b40762e07d78
+                                                                                                                    plan/tasks.d: 8414346dcfa3464c122d7cec7688b74ec2b1d516
                                                                                                                   measurement:
                                                                                                                     lane: containment
                                                                                                                     field: cost
-                                                                                                                    observed: 85
-                                                                                                                    denominator: 276
+                                                                                                                    observed: 51
+                                                                                                                    denominator: 1134
                                                                                                                     floor: 0.9
-                                                                                                                    at: 2026-11-02T14:35:23.804Z
-                                                                                                                    since: 2026-10-26T14:35:23.804Z
-                                                                                                                    line: "Coverage: 85/276 joined worker calls (30.8%) in the trailing 7-day
+                                                                                                                    at: 2026-11-07T12:25:59.947Z
+                                                                                                                    since: 2026-10-31T12:25:59.947Z
+                                                                                                                    line: "Coverage: 51/1134 joined worker calls (4.5%) in the trailing 7-day
                                                                                                                       window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                                                       excuses."
                                                                                                                   closure:
@@ -2133,16 +2435,16 @@ evidence_coverage_revision:
                                                                                                                     reason: task W1-T10995 is unknown
                                                                                                               expectedPlan:
                                                                                                                 plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                                                plan/tasks.d: 7ba9e997aed4efb7e7835fc86ce46579e3b749e8
+                                                                                                                plan/tasks.d: 8f2c78d44495f455711c601d52b000be4f70b7f1
                                                                                                               measurement:
                                                                                                                 lane: containment
                                                                                                                 field: cost
-                                                                                                                observed: 36
-                                                                                                                denominator: 229
+                                                                                                                observed: 105
+                                                                                                                denominator: 1205
                                                                                                                 floor: 0.9
-                                                                                                                at: 2026-11-04T06:10:33.408Z
-                                                                                                                since: 2026-10-28T06:10:33.408Z
-                                                                                                                line: "Coverage: 36/229 joined worker calls (15.7%) in the trailing 7-day
+                                                                                                                at: 2026-11-10T21:09:01.108Z
+                                                                                                                since: 2026-11-03T21:09:01.108Z
+                                                                                                                line: "Coverage: 105/1205 joined worker calls (8.7%) in the trailing 7-day
                                                                                                                   window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                                                   excuses."
                                                                                                               closure:
@@ -2150,48 +2452,50 @@ evidence_coverage_revision:
                                                                                                                 reason: task W1-T10995 is unknown
                                                                                                           expectedPlan:
                                                                                                             plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                                            plan/tasks.d: 2239627b1dd86605f1e1d4e08f3e5283bb2ccec5
+                                                                                                            plan/tasks.d: 9f889e3a6759f0ee1e70a898197f15bcd1103d77
                                                                                                           measurement:
                                                                                                             lane: containment
                                                                                                             field: cost
-                                                                                                            observed: 50
-                                                                                                            denominator: 518
+                                                                                                            observed: 199
+                                                                                                            denominator: 1187
                                                                                                             floor: 0.9
-                                                                                                            at: 2026-11-06T08:46:53.885Z
-                                                                                                            since: 2026-10-30T08:46:53.885Z
-                                                                                                            line: "Coverage: 50/518 joined worker calls (9.7%) in the trailing 7-day window;
-                                                                                                              below the field's 90.0% floor — a chronic gap no baseline excuses."
+                                                                                                            at: 2026-11-12T14:10:35.081Z
+                                                                                                            since: 2026-11-05T14:10:35.081Z
+                                                                                                            line: "Coverage: 199/1187 joined worker calls (16.8%) in the trailing 7-day
+                                                                                                              window; below the field's 90.0% floor — a chronic gap no baseline
+                                                                                                              excuses."
                                                                                                           closure:
                                                                                                             eligible: false
                                                                                                             reason: task W1-T10995 is unknown
                                                                                                       expectedPlan:
                                                                                                         plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                                        plan/tasks.d: 999fe5226704a6099311f7dbd67d397ed2e13f3f
+                                                                                                        plan/tasks.d: 5a24cf9db945ffa98083612b8448505fe74259c0
                                                                                                       measurement:
                                                                                                         lane: containment
                                                                                                         field: cost
-                                                                                                        observed: 51
-                                                                                                        denominator: 979
+                                                                                                        observed: 196
+                                                                                                        denominator: 388
                                                                                                         floor: 0.9
-                                                                                                        at: 2026-11-07T06:10:59.966Z
-                                                                                                        since: 2026-10-31T06:10:59.966Z
-                                                                                                        line: "Coverage: 51/979 joined worker calls (5.2%) in the trailing 7-day window;
-                                                                                                          below the field's 90.0% floor — a chronic gap no baseline excuses."
+                                                                                                        at: 2026-11-14T10:59:21.278Z
+                                                                                                        since: 2026-11-07T10:59:21.278Z
+                                                                                                        line: "Coverage: 196/388 joined worker calls (50.5%) in the trailing 7-day
+                                                                                                          window; below the field's 90.0% floor — a chronic gap no baseline
+                                                                                                          excuses."
                                                                                                       closure:
                                                                                                         eligible: false
                                                                                                         reason: task W1-T10995 is unknown
                                                                                                   expectedPlan:
                                                                                                     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                                    plan/tasks.d: 8414346dcfa3464c122d7cec7688b74ec2b1d516
+                                                                                                    plan/tasks.d: 4eb612098e36942ad303105c0a12f2bc73ede9fc
                                                                                                   measurement:
                                                                                                     lane: containment
                                                                                                     field: cost
-                                                                                                    observed: 51
-                                                                                                    denominator: 1134
+                                                                                                    observed: 192
+                                                                                                    denominator: 351
                                                                                                     floor: 0.9
-                                                                                                    at: 2026-11-07T12:25:59.947Z
-                                                                                                    since: 2026-10-31T12:25:59.947Z
-                                                                                                    line: "Coverage: 51/1134 joined worker calls (4.5%) in the trailing 7-day
+                                                                                                    at: 2026-11-14T23:52:58.348Z
+                                                                                                    since: 2026-11-07T23:52:58.348Z
+                                                                                                    line: "Coverage: 192/351 joined worker calls (54.7%) in the trailing 7-day
                                                                                                       window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                                       excuses."
                                                                                                   closure:
@@ -2199,16 +2503,16 @@ evidence_coverage_revision:
                                                                                                     reason: task W1-T10995 is unknown
                                                                                               expectedPlan:
                                                                                                 plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                                plan/tasks.d: 8f2c78d44495f455711c601d52b000be4f70b7f1
+                                                                                                plan/tasks.d: be3bf22a44aa36f148f91137d2ed351acfb2bb75
                                                                                               measurement:
                                                                                                 lane: containment
                                                                                                 field: cost
-                                                                                                observed: 105
-                                                                                                denominator: 1205
+                                                                                                observed: 192
+                                                                                                denominator: 329
                                                                                                 floor: 0.9
-                                                                                                at: 2026-11-10T21:09:01.108Z
-                                                                                                since: 2026-11-03T21:09:01.108Z
-                                                                                                line: "Coverage: 105/1205 joined worker calls (8.7%) in the trailing 7-day
+                                                                                                at: 2026-11-15T12:22:06.571Z
+                                                                                                since: 2026-11-08T12:22:06.571Z
+                                                                                                line: "Coverage: 192/329 joined worker calls (58.4%) in the trailing 7-day
                                                                                                   window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                                   excuses."
                                                                                               closure:
@@ -2216,16 +2520,16 @@ evidence_coverage_revision:
                                                                                                 reason: task W1-T10995 is unknown
                                                                                           expectedPlan:
                                                                                             plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                            plan/tasks.d: 9f889e3a6759f0ee1e70a898197f15bcd1103d77
+                                                                                            plan/tasks.d: 70ee01fb4624b7bef5094232f01c86ffee8824df
                                                                                           measurement:
                                                                                             lane: containment
                                                                                             field: cost
-                                                                                            observed: 199
-                                                                                            denominator: 1187
+                                                                                            observed: 200
+                                                                                            denominator: 354
                                                                                             floor: 0.9
-                                                                                            at: 2026-11-12T14:10:35.081Z
-                                                                                            since: 2026-11-05T14:10:35.081Z
-                                                                                            line: "Coverage: 199/1187 joined worker calls (16.8%) in the trailing 7-day
+                                                                                            at: 2026-11-16T12:27:43.330Z
+                                                                                            since: 2026-11-09T12:27:43.330Z
+                                                                                            line: "Coverage: 200/354 joined worker calls (56.5%) in the trailing 7-day
                                                                                               window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                               excuses."
                                                                                           closure:
@@ -2233,16 +2537,16 @@ evidence_coverage_revision:
                                                                                             reason: task W1-T10995 is unknown
                                                                                       expectedPlan:
                                                                                         plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                        plan/tasks.d: 5a24cf9db945ffa98083612b8448505fe74259c0
+                                                                                        plan/tasks.d: b3e0437299ae72b33d5843c52ac676c32cee24c2
                                                                                       measurement:
                                                                                         lane: containment
                                                                                         field: cost
-                                                                                        observed: 196
-                                                                                        denominator: 388
+                                                                                        observed: 185
+                                                                                        denominator: 346
                                                                                         floor: 0.9
-                                                                                        at: 2026-11-14T10:59:21.278Z
-                                                                                        since: 2026-11-07T10:59:21.278Z
-                                                                                        line: "Coverage: 196/388 joined worker calls (50.5%) in the trailing 7-day
+                                                                                        at: 2026-11-17T09:35:10.871Z
+                                                                                        since: 2026-11-10T09:35:10.871Z
+                                                                                        line: "Coverage: 185/346 joined worker calls (53.5%) in the trailing 7-day
                                                                                           window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                           excuses."
                                                                                       closure:
@@ -2250,16 +2554,16 @@ evidence_coverage_revision:
                                                                                         reason: task W1-T10995 is unknown
                                                                                   expectedPlan:
                                                                                     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                    plan/tasks.d: 4eb612098e36942ad303105c0a12f2bc73ede9fc
+                                                                                    plan/tasks.d: 86b4199647db308bf5057ddc507686f979344b7e
                                                                                   measurement:
                                                                                     lane: containment
                                                                                     field: cost
-                                                                                    observed: 192
-                                                                                    denominator: 351
+                                                                                    observed: 110
+                                                                                    denominator: 308
                                                                                     floor: 0.9
-                                                                                    at: 2026-11-14T23:52:58.348Z
-                                                                                    since: 2026-11-07T23:52:58.348Z
-                                                                                    line: "Coverage: 192/351 joined worker calls (54.7%) in the trailing 7-day
+                                                                                    at: 2026-11-20T04:28:27.876Z
+                                                                                    since: 2026-11-13T04:28:27.876Z
+                                                                                    line: "Coverage: 110/308 joined worker calls (35.7%) in the trailing 7-day
                                                                                       window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                       excuses."
                                                                                   closure:
@@ -2267,16 +2571,16 @@ evidence_coverage_revision:
                                                                                     reason: task W1-T10995 is unknown
                                                                               expectedPlan:
                                                                                 plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                plan/tasks.d: be3bf22a44aa36f148f91137d2ed351acfb2bb75
+                                                                                plan/tasks.d: 3d4ebb2ea3e096baf3d44dbd4fe0b714895ca105
                                                                               measurement:
                                                                                 lane: containment
                                                                                 field: cost
-                                                                                observed: 192
-                                                                                denominator: 329
+                                                                                observed: 110
+                                                                                denominator: 266
                                                                                 floor: 0.9
-                                                                                at: 2026-11-15T12:22:06.571Z
-                                                                                since: 2026-11-08T12:22:06.571Z
-                                                                                line: "Coverage: 192/329 joined worker calls (58.4%) in the trailing 7-day
+                                                                                at: 2026-11-21T08:48:11.171Z
+                                                                                since: 2026-11-14T08:48:11.171Z
+                                                                                line: "Coverage: 110/266 joined worker calls (41.4%) in the trailing 7-day
                                                                                   window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                   excuses."
                                                                               closure:
@@ -2284,16 +2588,16 @@ evidence_coverage_revision:
                                                                                 reason: task W1-T10995 is unknown
                                                                           expectedPlan:
                                                                             plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                            plan/tasks.d: 70ee01fb4624b7bef5094232f01c86ffee8824df
+                                                                            plan/tasks.d: f674dac17e7f102872ecbd0c1b1ed513e3fa721b
                                                                           measurement:
                                                                             lane: containment
                                                                             field: cost
-                                                                            observed: 200
-                                                                            denominator: 354
+                                                                            observed: 132
+                                                                            denominator: 249
                                                                             floor: 0.9
-                                                                            at: 2026-11-16T12:27:43.330Z
-                                                                            since: 2026-11-09T12:27:43.330Z
-                                                                            line: "Coverage: 200/354 joined worker calls (56.5%) in the trailing 7-day
+                                                                            at: 2026-11-22T19:29:10.142Z
+                                                                            since: 2026-11-15T19:29:10.142Z
+                                                                            line: "Coverage: 132/249 joined worker calls (53.0%) in the trailing 7-day
                                                                               window; below the field's 90.0% floor — a chronic gap no baseline
                                                                               excuses."
                                                                           closure:
@@ -2301,84 +2605,84 @@ evidence_coverage_revision:
                                                                             reason: task W1-T10995 is unknown
                                                                       expectedPlan:
                                                                         plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                        plan/tasks.d: b3e0437299ae72b33d5843c52ac676c32cee24c2
+                                                                        plan/tasks.d: 0cbfce743242697b15eed6887025a2c6ff82c297
                                                                       measurement:
                                                                         lane: containment
                                                                         field: cost
-                                                                        observed: 185
-                                                                        denominator: 346
+                                                                        observed: 194
+                                                                        denominator: 285
                                                                         floor: 0.9
-                                                                        at: 2026-11-17T09:35:10.871Z
-                                                                        since: 2026-11-10T09:35:10.871Z
-                                                                        line: "Coverage: 185/346 joined worker calls (53.5%) in the trailing 7-day
+                                                                        at: 2026-11-24T21:53:07.150Z
+                                                                        since: 2026-11-17T21:53:07.150Z
+                                                                        line: "Coverage: 194/285 joined worker calls (68.1%) in the trailing 7-day
                                                                           window; below the field's 90.0% floor — a chronic gap no baseline
                                                                           excuses."
                                                                       closure:
                                                                         eligible: false
-                                                                        reason: task W1-T10995 is unknown
+                                                                        reason: task W1-T4800 is unknown
                                                                   expectedPlan:
                                                                     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                    plan/tasks.d: 86b4199647db308bf5057ddc507686f979344b7e
+                                                                    plan/tasks.d: 9eed10e7e3123114ef897dec9acd5cea99ed9b34
                                                                   measurement:
                                                                     lane: containment
                                                                     field: cost
-                                                                    observed: 110
-                                                                    denominator: 308
+                                                                    observed: 226
+                                                                    denominator: 304
                                                                     floor: 0.9
-                                                                    at: 2026-11-20T04:28:27.876Z
-                                                                    since: 2026-11-13T04:28:27.876Z
-                                                                    line: "Coverage: 110/308 joined worker calls (35.7%) in the trailing 7-day
+                                                                    at: 2026-11-25T19:43:22.109Z
+                                                                    since: 2026-11-18T19:43:22.109Z
+                                                                    line: "Coverage: 226/304 joined worker calls (74.3%) in the trailing 7-day
                                                                       window; below the field's 90.0% floor — a chronic gap no baseline
                                                                       excuses."
                                                                   closure:
                                                                     eligible: false
-                                                                    reason: task W1-T10995 is unknown
+                                                                    reason: task W1-T4800 is unknown
                                                               expectedPlan:
                                                                 plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                plan/tasks.d: 3d4ebb2ea3e096baf3d44dbd4fe0b714895ca105
+                                                                plan/tasks.d: 858f5ad6a343c228d126e7488483c71fb801bbee
                                                               measurement:
                                                                 lane: containment
                                                                 field: cost
-                                                                observed: 110
-                                                                denominator: 266
+                                                                observed: 233
+                                                                denominator: 290
                                                                 floor: 0.9
-                                                                at: 2026-11-21T08:48:11.171Z
-                                                                since: 2026-11-14T08:48:11.171Z
-                                                                line: "Coverage: 110/266 joined worker calls (41.4%) in the trailing 7-day
+                                                                at: 2026-11-26T11:10:46.166Z
+                                                                since: 2026-11-19T11:10:46.166Z
+                                                                line: "Coverage: 233/290 joined worker calls (80.3%) in the trailing 7-day
                                                                   window; below the field's 90.0% floor — a chronic gap no baseline
                                                                   excuses."
                                                               closure:
                                                                 eligible: false
-                                                                reason: task W1-T10995 is unknown
+                                                                reason: task W1-T4800 is unknown
                                                           expectedPlan:
                                                             plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                            plan/tasks.d: f674dac17e7f102872ecbd0c1b1ed513e3fa721b
+                                                            plan/tasks.d: 7be80212659d7ee0b4c4c85f206be5f43985224d
                                                           measurement:
                                                             lane: containment
                                                             field: cost
-                                                            observed: 132
-                                                            denominator: 249
+                                                            observed: 237
+                                                            denominator: 288
                                                             floor: 0.9
-                                                            at: 2026-11-22T19:29:10.142Z
-                                                            since: 2026-11-15T19:29:10.142Z
-                                                            line: "Coverage: 132/249 joined worker calls (53.0%) in the trailing 7-day
+                                                            at: 2026-11-27T03:49:35.795Z
+                                                            since: 2026-11-20T03:49:35.795Z
+                                                            line: "Coverage: 237/288 joined worker calls (82.3%) in the trailing 7-day
                                                               window; below the field's 90.0% floor — a chronic gap no baseline
                                                               excuses."
                                                           closure:
                                                             eligible: false
-                                                            reason: task W1-T10995 is unknown
+                                                            reason: task W1-T4800 is unknown
                                                       expectedPlan:
                                                         plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                        plan/tasks.d: 0cbfce743242697b15eed6887025a2c6ff82c297
+                                                        plan/tasks.d: 12b05d87aa482615683977f545ede7e053dcdb09
                                                       measurement:
                                                         lane: containment
                                                         field: cost
-                                                        observed: 194
-                                                        denominator: 285
+                                                        observed: 239
+                                                        denominator: 289
                                                         floor: 0.9
-                                                        at: 2026-11-24T21:53:07.150Z
-                                                        since: 2026-11-17T21:53:07.150Z
-                                                        line: "Coverage: 194/285 joined worker calls (68.1%) in the trailing 7-day
+                                                        at: 2026-11-27T14:01:46.982Z
+                                                        since: 2026-11-20T14:01:46.982Z
+                                                        line: "Coverage: 239/289 joined worker calls (82.7%) in the trailing 7-day
                                                           window; below the field's 90.0% floor — a chronic gap no baseline
                                                           excuses."
                                                       closure:
@@ -2386,16 +2690,16 @@ evidence_coverage_revision:
                                                         reason: task W1-T4800 is unknown
                                                   expectedPlan:
                                                     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                    plan/tasks.d: 9eed10e7e3123114ef897dec9acd5cea99ed9b34
+                                                    plan/tasks.d: f91d4dfd932259c859b643078612c8f225ebca29
                                                   measurement:
                                                     lane: containment
                                                     field: cost
-                                                    observed: 226
-                                                    denominator: 304
+                                                    observed: 240
+                                                    denominator: 285
                                                     floor: 0.9
-                                                    at: 2026-11-25T19:43:22.109Z
-                                                    since: 2026-11-18T19:43:22.109Z
-                                                    line: "Coverage: 226/304 joined worker calls (74.3%) in the trailing 7-day
+                                                    at: 2026-11-27T22:35:17.141Z
+                                                    since: 2026-11-20T22:35:17.141Z
+                                                    line: "Coverage: 240/285 joined worker calls (84.2%) in the trailing 7-day
                                                       window; below the field's 90.0% floor — a chronic gap no baseline
                                                       excuses."
                                                   closure:
@@ -2403,16 +2707,16 @@ evidence_coverage_revision:
                                                     reason: task W1-T4800 is unknown
                                               expectedPlan:
                                                 plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                plan/tasks.d: 858f5ad6a343c228d126e7488483c71fb801bbee
+                                                plan/tasks.d: 22dc57280c137a7f6d0c7e56a85471bd235998e1
                                               measurement:
                                                 lane: containment
                                                 field: cost
-                                                observed: 233
-                                                denominator: 290
+                                                observed: 241
+                                                denominator: 291
                                                 floor: 0.9
-                                                at: 2026-11-26T11:10:46.166Z
-                                                since: 2026-11-19T11:10:46.166Z
-                                                line: "Coverage: 233/290 joined worker calls (80.3%) in the trailing 7-day
+                                                at: 2026-11-28T06:02:52.270Z
+                                                since: 2026-11-21T06:02:52.270Z
+                                                line: "Coverage: 241/291 joined worker calls (82.8%) in the trailing 7-day
                                                   window; below the field's 90.0% floor — a chronic gap no baseline
                                                   excuses."
                                               closure:
@@ -2420,16 +2724,16 @@ evidence_coverage_revision:
                                                 reason: task W1-T4800 is unknown
                                           expectedPlan:
                                             plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                            plan/tasks.d: 7be80212659d7ee0b4c4c85f206be5f43985224d
+                                            plan/tasks.d: 22dc57280c137a7f6d0c7e56a85471bd235998e1
                                           measurement:
                                             lane: containment
                                             field: cost
-                                            observed: 237
-                                            denominator: 288
+                                            observed: 241
+                                            denominator: 292
                                             floor: 0.9
-                                            at: 2026-11-27T03:49:35.795Z
-                                            since: 2026-11-20T03:49:35.795Z
-                                            line: "Coverage: 237/288 joined worker calls (82.3%) in the trailing 7-day
+                                            at: 2026-11-28T13:25:35.372Z
+                                            since: 2026-11-21T13:25:35.372Z
+                                            line: "Coverage: 241/292 joined worker calls (82.5%) in the trailing 7-day
                                               window; below the field's 90.0% floor — a chronic gap no baseline
                                               excuses."
                                           closure:
@@ -2437,16 +2741,16 @@ evidence_coverage_revision:
                                             reason: task W1-T4800 is unknown
                                       expectedPlan:
                                         plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                        plan/tasks.d: 12b05d87aa482615683977f545ede7e053dcdb09
+                                        plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
                                       measurement:
                                         lane: containment
                                         field: cost
-                                        observed: 239
-                                        denominator: 289
+                                        observed: 242
+                                        denominator: 290
                                         floor: 0.9
-                                        at: 2026-11-27T14:01:46.982Z
-                                        since: 2026-11-20T14:01:46.982Z
-                                        line: "Coverage: 239/289 joined worker calls (82.7%) in the trailing 7-day
+                                        at: 2026-11-28T21:39:51.696Z
+                                        since: 2026-11-21T21:39:51.696Z
+                                        line: "Coverage: 242/290 joined worker calls (83.4%) in the trailing 7-day
                                           window; below the field's 90.0% floor — a chronic gap no baseline
                                           excuses."
                                       closure:
@@ -2454,16 +2758,16 @@ evidence_coverage_revision:
                                         reason: task W1-T4800 is unknown
                                   expectedPlan:
                                     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                    plan/tasks.d: f91d4dfd932259c859b643078612c8f225ebca29
+                                    plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
                                   measurement:
                                     lane: containment
                                     field: cost
-                                    observed: 240
-                                    denominator: 285
+                                    observed: 239
+                                    denominator: 292
                                     floor: 0.9
-                                    at: 2026-11-27T22:35:17.141Z
-                                    since: 2026-11-20T22:35:17.141Z
-                                    line: "Coverage: 240/285 joined worker calls (84.2%) in the trailing 7-day
+                                    at: 2026-11-29T05:07:01.435Z
+                                    since: 2026-11-22T05:07:01.435Z
+                                    line: "Coverage: 239/292 joined worker calls (81.8%) in the trailing 7-day
                                       window; below the field's 90.0% floor — a chronic gap no baseline
                                       excuses."
                                   closure:
@@ -2471,16 +2775,16 @@ evidence_coverage_revision:
                                     reason: task W1-T4800 is unknown
                               expectedPlan:
                                 plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                plan/tasks.d: 22dc57280c137a7f6d0c7e56a85471bd235998e1
+                                plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
                               measurement:
                                 lane: containment
                                 field: cost
-                                observed: 241
-                                denominator: 291
+                                observed: 229
+                                denominator: 282
                                 floor: 0.9
-                                at: 2026-11-28T06:02:52.270Z
-                                since: 2026-11-21T06:02:52.270Z
-                                line: "Coverage: 241/291 joined worker calls (82.8%) in the trailing 7-day
+                                at: 2026-11-29T11:39:43.373Z
+                                since: 2026-11-22T11:39:43.373Z
+                                line: "Coverage: 229/282 joined worker calls (81.2%) in the trailing 7-day
                                   window; below the field's 90.0% floor — a chronic gap no baseline
                                   excuses."
                               closure:
@@ -2488,16 +2792,16 @@ evidence_coverage_revision:
                                 reason: task W1-T4800 is unknown
                           expectedPlan:
                             plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                            plan/tasks.d: 22dc57280c137a7f6d0c7e56a85471bd235998e1
+                            plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
                           measurement:
                             lane: containment
                             field: cost
-                            observed: 241
-                            denominator: 292
+                            observed: 218
+                            denominator: 276
                             floor: 0.9
-                            at: 2026-11-28T13:25:35.372Z
-                            since: 2026-11-21T13:25:35.372Z
-                            line: "Coverage: 241/292 joined worker calls (82.5%) in the trailing 7-day
+                            at: 2026-11-29T17:40:58.551Z
+                            since: 2026-11-22T17:40:58.551Z
+                            line: "Coverage: 218/276 joined worker calls (79.0%) in the trailing 7-day
                               window; below the field's 90.0% floor — a chronic gap no baseline
                               excuses."
                           closure:
@@ -2509,12 +2813,12 @@ evidence_coverage_revision:
                       measurement:
                         lane: containment
                         field: cost
-                        observed: 242
-                        denominator: 290
+                        observed: 206
+                        denominator: 267
                         floor: 0.9
-                        at: 2026-11-28T21:39:51.696Z
-                        since: 2026-11-21T21:39:51.696Z
-                        line: "Coverage: 242/290 joined worker calls (83.4%) in the trailing 7-day
+                        at: 2026-11-30T00:03:43.725Z
+                        since: 2026-11-23T00:03:43.725Z
+                        line: "Coverage: 206/267 joined worker calls (77.2%) in the trailing 7-day
                           window; below the field's 90.0% floor — a chronic gap no baseline
                           excuses."
                       closure:
@@ -2526,12 +2830,12 @@ evidence_coverage_revision:
                   measurement:
                     lane: containment
                     field: cost
-                    observed: 239
-                    denominator: 292
+                    observed: 190
+                    denominator: 253
                     floor: 0.9
-                    at: 2026-11-29T05:07:01.435Z
-                    since: 2026-11-22T05:07:01.435Z
-                    line: "Coverage: 239/292 joined worker calls (81.8%) in the trailing 7-day
+                    at: 2026-11-30T06:52:15.825Z
+                    since: 2026-11-23T06:52:15.825Z
+                    line: "Coverage: 190/253 joined worker calls (75.1%) in the trailing 7-day
                       window; below the field's 90.0% floor — a chronic gap no baseline
                       excuses."
                   closure:
@@ -2543,12 +2847,12 @@ evidence_coverage_revision:
               measurement:
                 lane: containment
                 field: cost
-                observed: 229
-                denominator: 282
+                observed: 175
+                denominator: 249
                 floor: 0.9
-                at: 2026-11-29T11:39:43.373Z
-                since: 2026-11-22T11:39:43.373Z
-                line: "Coverage: 229/282 joined worker calls (81.2%) in the trailing 7-day
+                at: 2026-11-30T15:17:43.464Z
+                since: 2026-11-23T15:17:43.464Z
+                line: "Coverage: 175/249 joined worker calls (70.3%) in the trailing 7-day
                   window; below the field's 90.0% floor — a chronic gap no baseline
                   excuses."
               closure:
@@ -2560,12 +2864,12 @@ evidence_coverage_revision:
           measurement:
             lane: containment
             field: cost
-            observed: 218
-            denominator: 276
+            observed: 157
+            denominator: 235
             floor: 0.9
-            at: 2026-11-29T17:40:58.551Z
-            since: 2026-11-22T17:40:58.551Z
-            line: "Coverage: 218/276 joined worker calls (79.0%) in the trailing 7-day
+            at: 2026-11-30T21:53:49.521Z
+            since: 2026-11-23T21:53:49.521Z
+            line: "Coverage: 157/235 joined worker calls (66.8%) in the trailing 7-day
               window; below the field's 90.0% floor — a chronic gap no baseline
               excuses."
           closure:
@@ -2577,12 +2881,12 @@ evidence_coverage_revision:
       measurement:
         lane: containment
         field: cost
-        observed: 206
-        denominator: 267
+        observed: 150
+        denominator: 230
         floor: 0.9
-        at: 2026-11-30T00:03:43.725Z
-        since: 2026-11-23T00:03:43.725Z
-        line: "Coverage: 206/267 joined worker calls (77.2%) in the trailing 7-day
+        at: 2026-12-01T06:27:17.257Z
+        since: 2026-11-24T06:27:17.257Z
+        line: "Coverage: 150/230 joined worker calls (65.2%) in the trailing 7-day
           window; below the field's 90.0% floor — a chronic gap no baseline
           excuses."
       closure:
@@ -2594,12 +2898,12 @@ evidence_coverage_revision:
   measurement:
     lane: containment
     field: cost
-    observed: 190
-    denominator: 253
+    observed: 128
+    denominator: 212
     floor: 0.9
-    at: 2026-11-30T06:52:15.825Z
-    since: 2026-11-23T06:52:15.825Z
-    line: "Coverage: 190/253 joined worker calls (75.1%) in the trailing 7-day
+    at: 2026-12-01T13:14:06.423Z
+    since: 2026-11-24T13:14:06.423Z
+    line: "Coverage: 128/212 joined worker calls (60.4%) in the trailing 7-day
       window; below the field's 90.0% floor — a chronic gap no baseline
       excuses."
   closure:

@@ -603,7 +603,8 @@
 
 - id: depends-on-is-a-dispatch-input
   subsystem: plan
-  lifecycle: active
+  # knowledge gardener: retire depends-on-is-a-dispatch-input
+  lifecycle: superseded
   files: ["plan/tasks.d/**", src/lib/dispatch-value.ts]
   fact: >-
     `depends_on` is a dispatch input: `costOfDelayContext` multiplies a score by 1 + open transitive

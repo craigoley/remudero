@@ -500,6 +500,8 @@ export interface TestSlotHolder {
   releaseRequestedAt?: string;
   /** Present only while a live event loop beats this record at this cadence; absent keeps the pid judgment. */
   heartbeatIntervalMs?: number;
+  /** Cadence at withdrawal, retained only for judging the final beat's age. */
+  withdrawnHeartbeatIntervalMs?: number;
   /** The OS owner of this reservation; missing ownership never authorizes tree-based recovery. */
   ownerUid?: number;
   /** Sticky once work uses a marker: withdrawing a cadence must not restore parent-pid-only recovery. */
@@ -610,17 +612,18 @@ function clearQuiescentScan(path: string): void {
 /**
  * W1-T14253 — the `proc-scan-quiescent` evidence class, for a lease that records no dedicated cgroup scope. One /proc
  * scan cannot end a reservation: a descendant can replace its environment or fork while the scan runs. Two complete
- * quiescent scans at least one recorded heartbeat apart can, as a weaker class than scope evidence: a descendant would
- * have to slip past both, a full cadence apart. The spacing is the lease's own `heartbeatIntervalMs`; a lease without
- * one never takes this class. The first scan is kept beside the slot record ({@link quiescentScanPath}), keyed by the
+ * quiescent scans can, as a weaker class than scope evidence. They must be separated by the lease's own heartbeat
+ * interval, or by the default poll interval after a withdrawn heartbeat becomes stale. The first scan is kept
+ * beside the slot record ({@link quiescentScanPath}), keyed by the
  * exact reservation identity, and any scan that is not quiescent voids it. The owner pid, boot, namespace and uid
  * checks stay with the callers. INVARIANT scope-evidence-unchanged: a recorded dedicated scope never takes this class.
  */
-function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence: ReservedTreeEvidence, clock: Clock): ReservedTreeEvidence {
+function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence: ReservedTreeEvidence, clock: Clock,
+  isPidAlive: (pid: number) => boolean): ReservedTreeEvidence {
   const keptPath = quiescentScanPath(slotPath);
   const nowMs = clock.now();
   const identity = testSlotReservationIdentity(held);
-  const cadence = held.heartbeatIntervalMs;
+  const cadence = held.heartbeatIntervalMs ?? withdrawnScanSpacing(held, nowMs, isPidAlive);
   if (evidence.state !== "unknown" || evidence.quiescentScan === undefined || held.cgroupScope?.dedicated === true ||
       identity === undefined || cadence === undefined || !Number.isSafeInteger(cadence) || cadence < 1) {
     clearQuiescentScan(keptPath);
@@ -630,13 +633,14 @@ function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence:
   const firstAt = Date.parse(kept?.firstScanAt ?? "");
   const sameReservation = kept !== undefined && Object.entries(identity).every(([key, value]) =>
     kept.reservation?.[key as keyof TestSlotReservationIdentity] === value);
+  const interval = held.heartbeatIntervalMs === undefined ? "poll interval" : "recorded heartbeat";
   const pending = (firstScanAt: string): ReservedTreeEvidence => ({ ...evidence, firstScanAt,
-    reason: `first quiescent scan at ${firstScanAt}; a second complete scan one recorded heartbeat (${cadence}ms) later releases` });
+    reason: `first quiescent scan at ${firstScanAt}; a second complete scan one ${interval} (${cadence}ms) later releases` });
   if (sameReservation && firstAt >= Date.parse(held.heartbeatAt) && firstAt <= nowMs) {
     const spacingMs = nowMs - firstAt;
     if (spacingMs < cadence) return pending(kept.firstScanAt);
     return { state: "ended", complete: true, coverage: "proc-scan-quiescent", reservation: identity, scans: 2, spacingMs,
-      reason: `two complete scans ${spacingMs}ms apart, at least one recorded heartbeat (${cadence}ms), found no process ` +
+      reason: `two complete scans ${spacingMs}ms apart, at least one ${interval} (${cadence}ms), found no process ` +
         `carrying the reservation marker and none unreadable (${kept.scanned} then ${evidence.quiescentScan.scanned} scanned)` };
   }
   const firstScanAt = clock.iso();
@@ -644,6 +648,17 @@ function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence:
     return { ...evidence, reason: `${evidence.reason}; the first quiescent scan could not be kept beside the slot record, so none can release it` };
   }
   return pending(firstScanAt);
+}
+
+/** W1-T15110: the default poll interval separates quiet scans after a withdrawn beat goes stale. */
+export const TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS = TEST_SLOT_POLL_MS;
+function withdrawnScanSpacing(held: TestSlotHolder, nowMs: number, isPidAlive: (pid: number) => boolean): number | undefined {
+  if (held.workIdentity !== "reservation-marker-v1") return undefined;
+  const heartbeat = held.withdrawnHeartbeatIntervalMs ?? TEST_SLOT_HEARTBEAT_MS;
+  if (!Number.isSafeInteger(heartbeat) || heartbeat < 1 ||
+      !(nowMs - Date.parse(held.heartbeatAt) > TEST_SLOT_SILENT_BEATS * heartbeat)) return undefined;
+  // PID reuse can satisfy the general stale-holder predicate. This fallback still requires a dead recorded PID.
+  return isPidAlive(held.pid) ? undefined : TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS;
 }
 
 /** Seams for {@link probeReservedTree}; every field defaults to this host. */
@@ -865,7 +880,7 @@ export function probeCgroupIdentity(held: TestSlotHolder, host: ReservedTreeProb
 }
 
 function probeCgroupScope(held: TestSlotHolder, ownerStart: number, read: (path: string) => string,
-  readCgroup: (path: string) => string): ReservedTreeEvidence | undefined {
+  readCgroup: (path: string) => string, pinnedHost?: ReservedTreeProbeHost): ReservedTreeEvidence | undefined {
   if (held.cgroupScope?.dedicated !== true || !dedicatedScopePath(held.cgroupScope.path) ||
       loginSessionScopePath(held.cgroupScope.path)) return undefined;
   const unknown = (reason: string): ReservedTreeEvidence => ({ state: "unknown", coverage: "cgroup-scope", reason });
@@ -874,9 +889,28 @@ function probeCgroupScope(held: TestSlotHolder, ownerStart: number, read: (path:
     const start = raw.slice(raw.lastIndexOf(") ") + 2).trim().split(/\s+/)[19];
     if (!raw.includes(") ") || !/^[1-9][0-9]*$/.test(start ?? "")) return unknown("owner process start unreadable");
     if (Number(start) === ownerStart) return { state: "live", coverage: "cgroup-scope", reason: "recorded owner is alive" };
+    if (pinnedHost) return { state: "live", coverage: "cgroup-scope", reason: "recorded PID is still in use" };
   } catch (error) {
     if (!goneProcess(error)) {
       const reason = `owner death unproven: ${String(error)}`;
+      return unknown(reason);
+    }
+  }
+  if (pinnedHost) {
+    const scope = held.cgroupScope;
+    try {
+      return withCgroupDirectory(scope.path, pinnedHost, (pinnedPath, identity) => {
+        if (identity.dev !== scope.dev || identity.ino !== scope.ino) return unknown("cgroup directory dev/ino changed");
+        const entries = [...readCgroup(pinnedPath + "/cgroup.events").matchAll(/^populated ([01])$/gm)];
+        if (entries.length !== 1) return unknown("pinned scope population is unparsable");
+        if (entries[0]![1] === "1") {
+          return { state: "live", coverage: "cgroup-identity", reason: "pinned cgroup reports populated 1" };
+        }
+        return { state: "ended", complete: true, coverage: "cgroup-identity", reason: "pinned cgroup reports populated 0",
+          reservation: testSlotReservationIdentity(held) };
+      });
+    } catch (error) {
+      const reason = `pinned scope quiescence unproven: ${String(error)}`;
       return unknown(reason);
     }
   }
@@ -922,7 +956,13 @@ export function probeReservedTree(held: TestSlotHolder, host: ReservedTreeProbeH
   const ownerStart = Number(held.processStart!.slice("proc:".length));
   if (!Number.isSafeInteger(ownerStart) || ownerStart < 1) return unknown("invalid kernel process start");
   const read = host.read ?? ((path: string) => readFileSync(path, "utf8"));
-  const scopeEvidence = probeCgroupScope(held, ownerStart, read, host.readCgroup ?? read);
+  const recordedScope = held.cgroupScope;
+  const recordedCgroupNs = recordedScope?.dedicated === true && held.heartbeatIntervalMs === undefined &&
+    held.workIdentity === "reservation-marker-v1" ? recordedScope.cgroupNs : undefined;
+  const cgroupNs = recordedCgroupNs ? ("cgroupNamespace" in host ? host.cgroupNamespace : readCgroupNamespace()) : undefined;
+  // A waiter-relative missing path cannot end a scope from another namespace.
+  const pinnedHost = recordedCgroupNs && cgroupNs !== recordedCgroupNs ? host : undefined;
+  const scopeEvidence = probeCgroupScope(held, ownerStart, read, host.readCgroup ?? read, pinnedHost);
   if (scopeEvidence && scopeEvidence.state !== "unknown") return scopeEvidence;
   let pids: string[];
   try { pids = (host.list ?? (() => readdirSync("/proc")))().filter(name => /^[0-9]+$/.test(name)); }
@@ -1018,7 +1058,9 @@ export function beatTestSlot(handle: TestSlotHeartbeatHandle, opts: { withdraw?:
       const when = (opts.clock ?? systemClock).date();
       const next: TestSlotHolder = { ...held, heartbeatAt: when.toISOString(), workIdentity: "reservation-marker-v1" };
       delete next.heartbeatIntervalMs;
-      if (!opts.withdraw) next.heartbeatIntervalMs = handle.intervalMs;
+      delete next.withdrawnHeartbeatIntervalMs;
+      if (opts.withdraw) next.withdrawnHeartbeatIntervalMs = handle.intervalMs;
+      else next.heartbeatIntervalMs = handle.intervalMs;
       const body = Buffer.from(JSON.stringify(next));
       let offset = 0;
       while (offset < body.length) {
@@ -1339,7 +1381,7 @@ export function releaseTestSlotForOwner(path: string, request: OwnerReleaseReque
     if (facts?.start === held.processStart || (facts === undefined && (opts.isPidAlive ?? defaultIsPidAlive)(held.pid))) {
       return { outcome: "refused", reason: `owner pid ${held.pid} is alive` };
     }
-    const evidence = quiescentScanEvidence(path, held, observeReservedTree(held, opts.treeProbe ?? probeReservedTree), opts.clock ?? systemClock);
+    const evidence = quiescentScanEvidence(path, held, observeReservedTree(held, opts.treeProbe ?? probeReservedTree), opts.clock ?? systemClock, opts.isPidAlive ?? defaultIsPidAlive);
     // W1-T14253: a kept first quiescent scan is not a refusal; the same request one recorded heartbeat later releases.
     if (evidence.firstScanAt !== undefined) return { outcome: "deferred", reason: evidence.reason };
     if (!verifiedTerminalEvidence(held, evidence)) return { outcome: "refused", reason: `covered work is not proven ended: ${evidence.reason}` };
@@ -2401,7 +2443,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
                 (held.ownerUid === currentStat?.uid && held.ownerUid === process.getuid?.() &&
                 held.bootId === bootId() && held.pidNs === myNs && testSlotReservationIdentity(held) !== undefined
                 ? observeReservedTree(held, treeProbe)
-                : { state: "unknown" as const, coverage: "none", reason: "owner identity unknown or host/boot/namespace/uid differs" }), clock);
+                : { state: "unknown" as const, coverage: "none", reason: "owner identity unknown or host/boot/namespace/uid differs" }), clock, isPidAlive);
               if (evidence.state === "ended") { quiescent = { held, evidence }; return true; }
               observeOnce(`withheld:${i}:${held.ownerNonce}:${evidence.state}:${evidence.reason}`, { step: "test_slot.reclaim_withheld", label, slot: i,
                 pid: held.pid, holder: held.label, ownerNonce: held.ownerNonce, processStart: held.processStart,
