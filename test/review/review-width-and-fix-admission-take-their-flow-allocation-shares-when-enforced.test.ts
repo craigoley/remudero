@@ -57,7 +57,8 @@ function fixture(t: TestContext) {
   let pass = 0;
   let dispositions: Array<Record<string, unknown>> = [];
   async function sweep(at: number, name = "core", surface: "light" | "full" = "light", suppliedBoard?: OpenPrView[],
-    opts: { dryRun?: boolean; timeAfterPlan?: number; headroomMib?: number; postReview?: SweepDeps["postReview"] } = {}) {
+    opts: { dryRun?: boolean; timeAfterPlan?: number; headroomMib?: number; postReview?: SweepDeps["postReview"];
+      selectAdaptiveReviewWidth?: SweepDeps["selectAdaptiveReviewWidth"] } = {}) {
     const root = join(dir, String(++pass));
     const rows: Array<Record<string, unknown>> = [];
     const started: number[] = [];
@@ -82,7 +83,7 @@ function fixture(t: TestContext) {
       postReview: opts.postReview ?? (head => { started.push(head.prNumber); }),
       readActiveWorkerCount: () => 1,
       readFixPressure: () => ({ ...pressure(), availableMib: opts.headroomMib ?? pressure().availableMib }),
-      selectAdaptiveReviewWidth: input => selectRuntimeReviewWidth({
+      selectAdaptiveReviewWidth: opts.selectAdaptiveReviewWidth ?? (input => selectRuntimeReviewWidth({
         ...input, activeWorkers: input.activeWorkers ?? 1, root, policy: policy.reviewCapacity,
         baseWidth: policy.reviewLanes, minWidth: policy.reviewLaneMin, maxWidth: policy.reviewLaneMax, log: () => {},
         observeReviewPhases: (_provider, _width, ordinaryWidth) => {
@@ -92,7 +93,7 @@ function fixture(t: TestContext) {
         cpuWeightShare: 1, readHostObservation: () => ({
           cpuPsiSomeAvg10Pct: 95, cpuPsiFullAvg10Pct: 95, memoryPsiSomeAvg10Pct: 0, memAvailableMib: 100_000,
         }),
-      }),
+      })),
     };
     if (surface === "full") await runSweep(board, withFullSweepRepairAdmission(deps), policy);
     else await runSweepLightPass(board, deps, policy);
@@ -521,6 +522,51 @@ test("both sweep surfaces charge older reviews when a zero-slot plan expires bef
       }
       await new Promise<void>(resolve => { setImmediate(resolve); });
     }
+  }
+});
+
+test("a light refill rechecks live review capacity after the host plan expires", async t => {
+  const { mode, publish, sweep } = fixture(t);
+  mode("enforce");
+  publish(NOW);
+  await sweep(NOW, "core", "full", [pr(100)]);
+  const at = NOW + MINUTE;
+  publish(at);
+  let memAvailableMib = 100_000;
+  let samplesUnderReserve = 0;
+  let closing = false;
+  const started: number[] = [];
+  const releases = new Map<number, () => void>();
+  const board = Array.from({ length: 7 }, (_, i) => pr(21601 + i));
+  const turn = () => new Promise<void>(resolve => { setImmediate(resolve); });
+  try {
+    await sweep(at, "core", "light", board, {
+      timeAfterPlan: NOW + 3 * MINUTE + 1,
+      selectAdaptiveReviewWidth: ({ flowReviewShare, observeOrdinaryWidth }) => {
+        const ordinary = memAvailableMib < policy.reviewCapacity.workerMemoryReserveMib ? 2 : 4;
+        observeOrdinaryWidth?.(ordinary);
+        if (flowReviewShare === undefined && ordinary === 2) samplesUnderReserve++;
+        return flowReviewShare ?? ordinary;
+      },
+      postReview: async head => {
+        if (closing) return;
+        started.push(head.prNumber);
+        await new Promise<void>(resolve => releases.set(head.prNumber, resolve));
+      },
+    });
+    assert.equal(started.length, 4);
+    memAvailableMib = policy.reviewCapacity.workerMemoryReserveMib - 1;
+    for (const number of started.slice(0, 2)) {
+      releases.get(number)?.();
+      releases.delete(number);
+    }
+    for (let i = 0; i < 6; i++) await turn();
+    assert.ok(samplesUnderReserve > 0, "the refill reads the lower memory capacity");
+    assert.equal(started.length, 4, "two reviews still hold both slots");
+  } finally {
+    closing = true;
+    for (const release of releases.values()) release();
+    await turn();
   }
 });
 

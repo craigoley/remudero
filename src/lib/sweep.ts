@@ -34692,9 +34692,8 @@ async function runSweepLightPassCore(
     const freeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
     const freeAt = deps.now ? deps.now() : systemClock.now();
     const freeAllocation = readSweepFlowShares(deps, policy, freeAt);
-    const freeWidth = freeAllocation === undefined && flowShares !== undefined ? readOrdinaryLightWidth()
-      : effectiveReviewWidth(deps, policy, Math.max(1, refillTail.length), freeAt,
-        selectionLedgerLines, freeWorkers, memoryPass, freeAllocation?.review);
+    const freeWidth = effectiveReviewWidth(deps, policy, Math.max(1, refillTail.length), freeAt,
+      selectionLedgerLines, freeWorkers, memoryPass, freeAllocation?.review);
     const free = reviewAdmissionBound(freeWidth, freeAllocation?.runningReviews);
     if (free.bound === 0) return holdAtBoundZero(freeWidth, free.inFlight, freeWorkers);
     await refreshRefillTail();
@@ -34704,8 +34703,7 @@ async function runSweepLightPassCore(
     const activeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
     const refillAllocation = readSweepFlowShares(deps, policy, nowMs);
     const refillShare = refillAllocation?.review;
-    const width = refillAllocation === undefined && flowShares !== undefined ? readOrdinaryLightWidth()
-      : effectiveReviewWidth(deps, policy, refillTail.length, nowMs, selectionLedgerLines, activeWorkers, memoryPass, refillShare);
+    const width = effectiveReviewWidth(deps, policy, refillTail.length, nowMs, selectionLedgerLines, activeWorkers, memoryPass, refillShare);
     const { bound, inFlight } = reviewAdmissionBound(width, refillAllocation?.runningReviews);
     if (bound === 0) return holdAtBoundZero(width, inFlight, activeWorkers);
     const share = reviewExpediteShare(width);
