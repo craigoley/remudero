@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
 
 import { fixCommandHelpers, runFixRung } from "#src/cli/commands/fix.js";
 import type { Config } from "#src/lib/config.js";
-import { rotateLedger } from "#src/lib/ledger.js";
+import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
+import { readLedgerLines } from "#src/lib/status.js";
+import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
+import { runReview } from "#src/run-task.js";
 
 import { buildFixProgressInput, NEW_FINDINGS_REDESIGN_REASON, type FixProgressInput, type FixProgressJudge } from "#src/lib/fix-progress-judge.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
 import { REDESIGN_AFTER_MS, redesignCandidates, redesignInventory, redesignPrompt, type RedesignSources } from "#src/lib/redesign-gardener.js";
 import { buildFixProgressInputWithHostedProofs, DEFAULT_SWEEP_POLICY, productionFixProgressJudge, readSweepRepairHistory,
   runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { buildFixRungDispatchArgs, fixCommandHost } from "#test/helpers/run-task-test.js";
 
@@ -327,6 +331,56 @@ describe("a PR whose every review round finds a new issue goes to the redesign A
     const ordinary = rows.map<Row>(row => row.step === "sweep.disposed" ? { ...row, reason: "fix needs design at this exact head — a report" } : row);
     assert.deepEqual(redesignCandidates({ ...sources, ledger: (steps: readonly string[], since: string) =>
       ordinary.filter(r => steps.includes(String(r.step)) && String(r.ts) >= since) }), []);
+  });
+
+  test("W1-T15384 criterion 1: a review appends its findings before its settled verdict", async (t) => {
+    // The sweep treats a `review.posted` row as settled, and the judge counts the findings of every settled head. A
+    // review whose findings landed after its verdict let a judge in between read the next round's re-raise as new.
+    const repo = gitRepo({ scope: t, kind: "redesign-findings-before-verdict" });
+    const root = repo.dir;
+    mkdirSync(join(root, "src"));
+    writeFileSync(join(root, "src", "lease.ts"), "export const lease = true;\n");
+    repo.git("add", ".");
+    repo.git("commit", "-qm", "fixture");
+    const headSha = repo.git("rev-parse", "HEAD");
+    const diff = "diff --git a/src/lease.ts b/src/lease.ts\n+++ b/src/lease.ts\n@@ -0,0 +1 @@\n+export const lease = true;\n";
+    const prUrl = "https://github.com/acme/remudero/pull/1";
+    const ledgerPath = join(root, "ledger.ndjson");
+    const shim = ghShim([
+      { when: "pulls/", stdout: JSON.stringify({ number: 1, html_url: prUrl, updated_at: "t", body: "lease", state: "open", head: { ref: "b", sha: headSha } }) },
+      { when: "pr diff", stdout: diff },
+      { when: "pr view", stdout: '{"state":"OPEN"}' },
+      { when: "/statuses?", stdout: "[[]]" },
+      { when: "api ", stdout: "{}" },
+    ], { kind: "redesign-findings-before-verdict" });
+    const oldPath = process.env.PATH;
+    process.env.PATH = `${shim.dir}:${oldPath}`;
+    t.after(() => { process.env.PATH = oldPath; rmSync(shim.dir, { recursive: true, force: true }); });
+    const raised = `REVIEW_FINDING ${JSON.stringify({ criterion: 1, category: "race", severity: "high",
+      mechanism: "two writers both commit", remedy: "one writer", anchor: { path: "src/lease.ts", line: 1, kind: "changed" } })}`;
+    const result = await runReview({
+      owner: "acme", repo: "remudero", prUrl,
+      task: { id: TASK, files: ["src/lease.ts"], acceptance: [{ claim: "lease exists", proof: "grep: lease in src/lease.ts" }] },
+      report: "lease", settingsFile: join(root, "settings.json"), config: { root, claudeBin: "/unused" } as never,
+      log: (step: string, extra: Record<string, unknown> = {}) =>
+        appendLedger(ledgerPath, { run_id: "findings-first", task_id: TASK, step, ...extra }),
+      say: () => {}, account: (worker: WorkerResult) => worker,
+      spawnReviewer: true,
+      reviewerSpawnWorker: (async (_args: SpawnWorkerArgs): Promise<WorkerResult> => ({
+        sessionId: "finding-order", costUsd: 0, numTurns: 1, text: `REVIEW_VERDICT 1: PASS\n${raised}`,
+        blocks: [], stderr: "", subtype: "success", isError: false, apiError: false,
+        permissionDenials: [], childEnvKeys: [], model: "sonnet", provider: "codex", servedModel: "reviewer", effort: "high",
+        tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [], qualitySuspect: false,
+      })) as typeof import("#src/lib/worker.js").spawnWorker,
+      reviewerMount: { model: "sonnet", effort: "high", maxTurns: 10, contextBudget: 120_000 },
+      headCheckoutDir: root, ledgerPath, runId: "findings-first",
+      disarm: () => "not-armed" as const, arm: () => ({ armed: false, reason: "test" }),
+    } as never);
+    assert.equal(result.state, "success");
+    const steps = readLedgerLines(ledgerPath).map(row => String(row.step));
+    const finding = steps.indexOf("review.finding"), posted = steps.indexOf("review.posted");
+    assert.ok(finding >= 0 && posted >= 0, steps.join(","));
+    assert.ok(finding < posted, `the findings precede the settled verdict: ${steps.join(",")}`);
   });
 
   test("W1-T15384 criterion 3: a baseline finding received after round 1 still reads as repeating", async (t) => {
