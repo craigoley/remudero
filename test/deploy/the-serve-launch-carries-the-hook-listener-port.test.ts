@@ -12,8 +12,6 @@ import { test } from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
-const TASK = "W1-T15499";
-
 /** A --dry-run serve launch against a fake docker. `existingPort` makes a running remudero-serve whose env holds that port. */
 function dryRun(t: { after: (fn: () => void) => void }, opts: { args?: string[]; env?: Record<string, string>; existingPort?: string } = {}): string {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}serve-hook-port-`));
@@ -69,13 +67,14 @@ function launchLine(out: string): string {
   return line!;
 }
 
-test(`${TASK}: a serve launch passes RMD_SERVE_HOOK_PORT when it is set`, (t) => {
+// Keep the full titles literal so the acceptance runner can locate this file before running Node.
+test("W1-T15499: a serve launch passes RMD_SERVE_HOOK_PORT when it is set", (t) => {
   const out = dryRun(t, { env: { RMD_SERVE_HOOK_PORT: "4318" } });
   assert.match(launchLine(out), / -e RMD_SERVE_HOOK_PORT=4318 /);
   assert.match(out, /webhook listener on port 4318/);
 });
 
-test(`${TASK}: a replace keeps the outgoing container's hook port`, (t) => {
+test("W1-T15499: a replace keeps the outgoing container's hook port", (t) => {
   const kept = dryRun(t, { args: ["--replace"], existingPort: "4318" });
   assert.match(launchLine(kept), / -e RMD_SERVE_HOOK_PORT=4318 /, "unset in the shell, the old container's port carries over");
   assert.match(kept, /preserving the existing webhook listener port 4318/);
@@ -86,7 +85,10 @@ test(`${TASK}: a replace keeps the outgoing container's hook port`, (t) => {
   assert.doesNotMatch(launchLine(none), /RMD_SERVE_HOOK_PORT/, "an outgoing container with no port keeps none");
 });
 
-test(`${TASK}: an unset hook port launches exactly as before`, (t) => {
+test("W1-T15499: an unset hook port launches exactly as before", (t) => {
+  const enabled = dryRun(t, { env: { RMD_SERVE_HOOK_PORT: "4318" } });
+  assert.match(launchLine(enabled), / -e RMD_SERVE_HOOK_PORT=4318 /);
+
   const out = dryRun(t);
   assert.doesNotMatch(launchLine(out), /RMD_SERVE_HOOK_PORT/);
   assert.doesNotMatch(out, /webhook listener on port/);
