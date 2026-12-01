@@ -177,7 +177,22 @@ export function shadowRowsOfPr(rows: readonly Row[], prUrl: string, taskId: stri
     // `unfiled` is shared by every taskless PR: it names no one PR's history.
     if (task !== undefined && task !== "unfiled") tasks.add(task);
   }
-  return own.map(row => rounds.has(text(row.round_id) ?? "") || tasks.has(text(row.task_id) ?? "") ? { ...row, task_id: taskId } : row);
+  // A round no worker ran for is no round of the shadow's either: its dispatch, refusal and completion leave together.
+  const spawned = workerRoundIds(rows);
+  const roundRows = new Set(["fix.dispatch", "fix.retrigger", "fix.done", "fix.commit_refused"]);
+  return own.filter(row => !(typeof row.step === "string" && roundRows.has(row.step) && text(row.round_id) !== undefined
+    && !spawned.has(text(row.round_id)!)))
+    .map(row => rounds.has(text(row.round_id) ?? "") || tasks.has(text(row.task_id) ?? "") ? { ...row, task_id: taskId } : row);
+}
+
+/**
+ * The rounds a worker ran for: a `fix.done` with a measured `worker_duration_ms`, which worker.ts writes only for a
+ * call that spawned (never a guessed 0). A dispatch refused before spawn (a plan retry's `worker_exit: "not_spawned"`,
+ * a merge of current main that never started, W1-T5864) has none, so it is a strike, never a round.
+ */
+export function workerRoundIds(rows: readonly Row[]): Set<string> {
+  return new Set(rows.flatMap(row => row.step === "fix.done" && num(row.worker_duration_ms) !== undefined
+    && text(row.round_id) !== undefined ? [text(row.round_id)!] : []));
 }
 
 /** Each PR's fix rounds in dispatch order, and the terminal state of its latest open period. */
@@ -185,9 +200,7 @@ function prRounds(rows: readonly Row[]): Map<string, PrRoundHistory> {
   const prKey = economicsPrKeys(rows);
   const prs = new Map<string, PrRoundHistory>();
   const completions = new Map<string, Map<string, boolean>>();
-  // A merge of current main that never started spends no worker (W1-T5864): its dispatch is a strike, not a round.
-  const noWorker = new Set(rows.flatMap(row => row.step === "fix.commit_refused" && row.merge_start_failed === true
-    && text(row.round_id) !== undefined ? [text(row.round_id)!] : []));
+  const spawned = workerRoundIds(rows);
   for (const row of rows) {
     if (row.step !== "fix.done") continue;
     const pr = prKey(row);
@@ -198,10 +211,10 @@ function prRounds(rows: readonly Row[]): Map<string, PrRoundHistory> {
   }
   for (const [index, row] of rows.entries()) {
     const retrigger = row.step === "fix.retrigger";
-    // A proof-amendment dispatch is an idempotency identity (W1-T5032), and a body-only repair rewrites the PR body
-    // with no worker: neither is a worker round.
+    // A dispatch is a round only when a worker ran for it (workerRoundIds). A proof-amendment dispatch is an idempotency
+    // identity (W1-T5032), and a body-only repair rewrites the PR body with no worker.
     const dispatch = row.step === "fix.dispatch" && row.kind !== "proof_amendment" && row.mode !== "body-repair"
-      && !noWorker.has(text(row.round_id) ?? "");
+      && spawned.has(text(row.round_id) ?? "");
     const id = text(row.round_id) ?? `legacy:${index}`;
     // Run-task can name the PR only on completion. An ambiguous round ID is insufficient to infer it.
     const done = retrigger || dispatch ? completions.get(id) : undefined;

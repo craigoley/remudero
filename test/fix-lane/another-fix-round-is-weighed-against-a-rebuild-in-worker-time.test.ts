@@ -61,8 +61,10 @@ test("W1-T15388 criterion 1: the hazard table is keyed on stall depth, counts a 
   // A changing red is progress: a PR that moved on to a new red every round reads stall 0 each time.
   assert.deepEqual(fixRoundHazard(pr(5, ["a", "b", "c", "d"], "merged")), [{ stall: 0, merged: 1, failed: 3 }]);
   const closed = pr(6, ["a"], "closed");
-  const reopened = { ...closed[0], round_id: "p6r2" };
-  assert.deepEqual(fixRoundHazard([...closed, reopened]), [{ stall: 0, merged: 0, failed: 1 }]);
+  // A reopened PR's next round: its dispatch, and the completion that shows a worker ran for it.
+  const reopenedDispatch = { ...closed[0], round_id: "p6r2" };
+  const reopened = [reopenedDispatch, { ...closed[1], round_id: "p6r2" }];
+  assert.deepEqual(fixRoundHazard([...closed, ...reopened]), [{ stall: 0, merged: 0, failed: 1 }]);
   assert.deepEqual(fixRoundHazard([...closed, closed[0]!]), [{ stall: 0, merged: 0, failed: 1 }], "a duplicate dispatch is not a reopen");
   assert.deepEqual(fixRoundHazard([...closed, { step: "sweep.resequence_close_reversed", pr_number: 6 }]), []);
   const dropped = { step: "sweep.resequence_close.dropped", pr_number: 6 };
@@ -72,7 +74,9 @@ test("W1-T15388 criterion 1: the hazard table is keyed on stall depth, counts a 
   assert.deepEqual(fixRoundHazard([...closed, observedOpen]), []);
   assert.deepEqual(fixRoundHazard([...closed, { ...observedOpen, disposition: "stale", acted: true }]),
     [{ stall: 0, merged: 0, failed: 1 }]);
-  assert.deepEqual(fixRoundHazard([...closed, reopened, { step: "pr.terminal", pr_number: 6, state: "closed" }]), [
+  assert.deepEqual(fixRoundHazard([...closed, reopenedDispatch, { step: "pr.terminal", pr_number: 6, state: "closed" }]),
+    [{ stall: 0, merged: 0, failed: 1 }], "a dispatch no worker ran for is no round");
+  assert.deepEqual(fixRoundHazard([...closed, ...reopened, { step: "pr.terminal", pr_number: 6, state: "closed" }]), [
     { stall: 0, merged: 0, failed: 1 }, { stall: 1, merged: 0, failed: 1 },
   ]);
   // A ledger shared across repositories: PR #17 in acme/alpha merged after one round, PR #17 in acme/beta is open.
@@ -392,4 +396,42 @@ test("W1-T15388 criterion 7: the retrigger's PR URL is shadow-only, never a fiel
     "the live judge reads no PR off the retrigger, as before the shadow");
   const roundOf = rowsOfPr([{ step: "fix.retrigger", round_pr_url: "https://github.com/acme/beta/pull/7", task_id: "T" }], "https://github.com/acme/alpha/pull/7");
   assert.deepEqual(roundOf, [], "the shadow still keys the retrigger by its PR");
+});
+
+// OBSERVED 2026-12-01 review of bf2ca3f71: a dispatch refused before spawn (a plan retry's `worker_exit: "not_spawned"`,
+// a conflict merge that never started) counted as a round in the hazard, the stall depth, the mean and the guard.
+const refusedBeforeSpawn = (pr: number, round: string, red = "a") => [
+  { ts: ts(), step: "fix.dispatch", pr_number: pr, round_id: round, ci_failures: [{ check: red }] },
+  { ts: ts(), step: "fix.done", pr_number: pr, round_id: round, worker_exit: "not_spawned", subtype: "error_not_spawned" },
+];
+
+test("W1-T15388 criterion 1: a dispatch refused before spawn is no round, so an open PR's last real round stays censored", () => {
+  assert.deepEqual(fixRoundHazard([...pr(1, ["a"], "open"), ...refusedBeforeSpawn(1, "plan-retry")]), []);
+  assert.deepEqual(fixRoundHazard([...pr(1, ["a"], "open"), ...refusedBeforeSpawn(1, "plan-retry")].concat(
+    [{ ts: ts(), step: "pr.terminal", pr_number: 1, state: "merged" }])), [{ stall: 0, merged: 1, failed: 0 }]);
+});
+
+test("W1-T15388 criterion 2: a conflict merge that never started adds no completed round to the current stall depth", () => {
+  const url = "https://github.com/acme/remudero/pull/43";
+  const refused = [
+    { ts: ts(), step: "fix.dispatch", task_id: "W1-T43", round_id: "m1", repair_pr_url: url, head_sha: "h", mode: "merge-conflict", conflicted_files: ["a.ts"] },
+    { ts: ts(), step: "fix.commit_refused", task_id: "W1-T43", round_id: "m1", head_sha: "h", merge_start_failed: true },
+    { ts: ts(), step: "fix.done", task_id: "W1-T43", round_id: "m1", head_sha: "h", subtype: "commit_refused" },
+  ];
+  const { rounds } = buildFixProgressInput({ taskId: "W1-T43", prNumber: 43, headSha: "h", currentRed: ["conflict:a.ts"],
+    ledger: shadowRowsOfPr(refused, url, "W1-T43") }, economicsRedSet);
+  assert.equal(currentStallDepth(rounds, ["conflict:a.ts"]), 0);
+});
+
+test("W1-T15388 criterion 3: a PR that merged after only refused-before-spawn dispatches took zero worker rounds", () => {
+  const merged = { ts: ts(), step: "pr.terminal", pr_number: 2, state: "merged" };
+  assert.equal(roundsPerMergedPr([...refusedBeforeSpawn(2, "x"), merged]), 0);
+  assert.equal(roundsPerMergedPr([...pr(3, ["a"], "merged"), ...refusedBeforeSpawn(2, "x"), merged]), 0.5);
+});
+
+test("W1-T15388 criterion 5: invariant:no-measure-no-row — a refused-before-spawn dispatch and a signalled completion measure no round", () => {
+  const rows = [...refusedBeforeSpawn(1, "x"),
+    { ts: ts(), step: "fix.done", pr_number: 1, round_id: "sig", subtype: "signal_terminated", worker_duration_ms: MIN },
+    { ts: ts(), step: "pr.terminal", pr_number: 1, state: "merged" }, ...builds(2, 1)];
+  assert.equal(fixRoundEconomics(rows, { completedRounds: 0, stallDepth: 0 }), undefined);
 });
