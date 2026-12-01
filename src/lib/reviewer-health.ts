@@ -1279,9 +1279,10 @@ function staticReviewString(expression: Expression | PrivateIdentifier | SpreadE
   return left === undefined || right === undefined ? undefined : left + right;
 }
 
-function reviewLogEvent(expression: Expression): string | undefined {
+function reviewLogEvent(expression: Expression, scope: ReviewReturnScope, bindings: Set<Expression>): string | undefined {
   if (expression.type === "CallExpression" && expression.callee.type === "Identifier" && expression.callee.name === "log") {
-    return staticReviewString(expression.arguments[0]);
+    const value = reviewConstantValue(expression.arguments[0], scope, bindings);
+    if (typeof value === "string") return value;
   }
   return undefined;
 }
@@ -1304,27 +1305,37 @@ function maskReviewDiagnostic(lines: string[], map: SourceMap, node: Node): void
   }
 }
 
+function reviewLogStatements(tree: AnyNode, map: SourceMap) {
+  const logs: { node: ExpressionStatement; event: string; guards: readonly ReviewSourceSpan[]; bindings: Set<Expression> }[] = [];
+  const visit = (node: AnyNode, scope: ReviewReturnScope, guards: readonly ReviewSourceSpan[]) => {
+    const nested = reviewReturnScope(node, scope);
+    if (node.type === "ExpressionStatement") {
+      const expression = discardedReviewExpression(node.expression);
+      const bindings = new Set<Expression>();
+      const event = reviewLogEvent(expression, nested, bindings);
+      if (event !== undefined) logs.push({ node, event, guards, bindings });
+    }
+    const guard = node.type === "IfStatement" ? mappedReviewSpan(map, node.test) : undefined;
+    const condition = guard !== undefined ? [...guards, guard] : reviewFunction(node) ? [] : guards;
+    for (const child of reviewAstChildren(node)) visit(child, nested, condition);
+  };
+  visit(tree, { bindings: new Map() }, []);
+  return logs;
+}
+
 /** Keep the guards of counted refusals and mask skipped-review logs during reason discovery. */
 function recordedReviewReasonSpans(source: string, lines: string[]) {
-  if (!source.includes(SKIPPED_REVIEW_EVENT) && !source.includes(SETUP_REFUSAL_EVENT)) return [];
+  if (!/\blog\s*\(/.test(source)) return [];
   const parsed = parseMappedReview(source);
   if (parsed === undefined) return [];
   const spans: (ReviewSourceSpan & { guards: readonly ReviewSourceSpan[] })[] = [];
-  const visit = (node: AnyNode, guards: readonly ReviewSourceSpan[]) => {
-    if (node.type === "ExpressionStatement") {
-      const expression = discardedReviewExpression(node.expression);
-      const event = reviewLogEvent(expression);
-      if (event === SETUP_REFUSAL_EVENT) {
-        const span = mappedReviewSpan(parsed.map, node);
-        if (span !== undefined) spans.push({ ...span, guards });
-      }
-      if (event === SKIPPED_REVIEW_EVENT) maskReviewDiagnostic(lines, parsed.map, node);
+  for (const { node, event, guards } of reviewLogStatements(parsed.tree, parsed.map)) {
+    if (event === SETUP_REFUSAL_EVENT) {
+      const span = mappedReviewSpan(parsed.map, node);
+      if (span !== undefined) spans.push({ ...span, guards });
     }
-    const guard = node.type === "IfStatement" ? mappedReviewSpan(parsed.map, node.test) : undefined;
-    const condition = guard !== undefined ? [...guards, guard] : reviewFunction(node) ? [] : guards;
-    for (const child of reviewAstChildren(node)) visit(child, condition);
-  };
-  for (const node of parsed.tree.body) visit(node, []);
+    if (event === SKIPPED_REVIEW_EVENT) maskReviewDiagnostic(lines, parsed.map, node);
+  }
   return spans;
 }
 
@@ -1358,16 +1369,44 @@ function reviewReturnScope(node: AnyNode, scope: ReviewReturnScope): ReviewRetur
       }
     } else if (declaration?.type === "FunctionDeclaration" || declaration?.type === "ClassDeclaration") {
       if (declaration.id) bindings.set(declaration.id.name, undefined);
+    } else if (declaration?.type === "ImportDeclaration") {
+      for (const { local } of declaration.specifiers) bindings.set(local.name, undefined);
     }
   }
   return bindings.size === 0 ? scope : { parent: scope, bindings };
 }
 
-function reviewReturnBinding(scope: ReviewReturnScope, name: string) {
+function reviewBindingOwner(scope: ReviewReturnScope, name: string) {
   let owner: ReviewReturnScope | undefined = scope;
   while (owner !== undefined && !owner.bindings.has(name)) owner = owner.parent;
+  return owner;
+}
+
+function reviewReturnBinding(scope: ReviewReturnScope, name: string) {
+  const owner = reviewBindingOwner(scope, name);
   const value = owner?.bindings.get(name);
   return owner === undefined || value === undefined ? undefined : { owner, value };
+}
+
+type ReviewConstantValue = string | number | bigint | boolean | null;
+
+function reviewConstantValue(
+  expression: Expression | PrivateIdentifier | SpreadElement | undefined, scope: ReviewReturnScope,
+  bindings?: Set<Expression>, seen = new Set<Expression>(),
+): ReviewConstantValue | undefined {
+  if (expression?.type === "Identifier") {
+    const binding = reviewReturnBinding(scope, expression.name);
+    if (binding === undefined || seen.has(binding.value)) return undefined;
+    bindings?.add(binding.value);
+    return reviewConstantValue(binding.value, binding.owner, bindings, new Set([...seen, binding.value]));
+  }
+  if (expression?.type === "Literal" && !(expression.value instanceof RegExp)) return expression.value;
+  if (expression?.type === "BinaryExpression" && expression.operator === "+") {
+    const left = reviewConstantValue(expression.left, scope, bindings, seen);
+    const right = reviewConstantValue(expression.right, scope, bindings, seen);
+    if (left !== undefined && right !== undefined && (typeof left === "string" || typeof right === "string")) return String(left) + String(right);
+  }
+  return staticReviewString(expression);
 }
 
 function reviewPropertyKey(
@@ -1401,6 +1440,37 @@ function reviewTableValues(table: Expression, key: string | undefined, scope: Re
   return value === undefined ? [] : [value];
 }
 
+type ReviewLookup = { kind: "property"; key: string | undefined } | { kind: "map"; key: ReviewConstantValue | undefined };
+
+/** Resolve entries of a native Map literal without coercing keys to object property names. */
+function reviewMapValues(table: Expression, key: ReviewConstantValue | undefined, scope: ReviewReturnScope) {
+  if (table.type !== "NewExpression" || table.callee.type !== "Identifier" || table.callee.name !== "Map" ||
+      reviewBindingOwner(scope, "Map") !== undefined) return undefined;
+  let [rows] = table.arguments;
+  let owner = scope;
+  const seen = new Set<Expression>();
+  while (rows?.type === "Identifier") {
+    const binding = reviewReturnBinding(owner, rows.name);
+    if (binding === undefined || seen.has(binding.value)) return undefined;
+    seen.add(binding.value);
+    rows = binding.value;
+    owner = binding.owner;
+  }
+  if (rows?.type !== "ArrayExpression") return undefined;
+  const entries = new Map<ReviewConstantValue, Expression>();
+  const dynamic: Expression[] = [];
+  for (const row of rows.elements) {
+    if (row?.type !== "ArrayExpression") continue;
+    const [entryKey, value] = row.elements;
+    if (value == null || value.type === "SpreadElement") continue;
+    const selected = reviewConstantValue(entryKey ?? undefined, owner);
+    if (selected === undefined) dynamic.push(value);
+    else entries.set(selected, value);
+  }
+  const value = key === undefined ? undefined : entries.get(key);
+  return { owner, values: key === undefined ? [...entries.values(), ...dynamic] : [...dynamic, ...(value === undefined ? [] : [value])] };
+}
+
 /** Follow grouped and conditional returns, including values selected from const reason tables. */
 function reviewReturnSpans(
   source: string,
@@ -1415,7 +1485,7 @@ function reviewReturnSpans(
   if (parsed === undefined) return [];
   const spans: ReviewSourceSpan[] = [];
   const matches = (expression: Expression | null | undefined, scope: ReviewReturnScope,
-    keys: readonly (string | undefined)[] = [], seen = new Set<Expression>()): boolean => {
+    keys: readonly ReviewLookup[] = [], seen = new Set<Expression>()): boolean => {
     if (expression == null) return false;
     if (expression.type === "Identifier") {
       const binding = reviewReturnBinding(scope, expression.name);
@@ -1424,7 +1494,14 @@ function reviewReturnSpans(
     }
     if (expression.type === "ChainExpression") return matches(expression.expression, scope, keys, seen);
     if (expression.type === "MemberExpression" && expression.object.type !== "Super") {
-      return matches(expression.object, scope, [reviewPropertyKey(expression.property, expression.computed, scope), ...keys], seen);
+      const key = reviewPropertyKey(expression.property, expression.computed, scope);
+      return matches(expression.object, scope, [{ kind: "property", key }, ...keys], seen);
+    }
+    if (expression.type === "CallExpression" && expression.callee.type === "MemberExpression" &&
+        expression.callee.object.type !== "Super" && expression.arguments.length === 1 &&
+        reviewPropertyKey(expression.callee.property, expression.callee.computed, scope) === "get") {
+      const key = reviewConstantValue(expression.arguments[0], scope);
+      return matches(expression.callee.object, scope, [{ kind: "map", key }, ...keys], seen);
     }
     if (expression.type === "ConditionalExpression") {
       const { test, consequent, alternate } = expression;
@@ -1436,7 +1513,13 @@ function reviewReturnSpans(
       return matches(expression.left, scope, keys, seen) ||
         ((left === undefined || (expression.operator === "||" && left === "")) && matches(expression.right, scope, keys, seen));
     }
-    if (keys.length > 0) return reviewTableValues(expression, keys[0], scope).some((value) => matches(value, scope, keys.slice(1), seen));
+    const lookup = keys[0];
+    if (lookup?.kind === "property") return reviewTableValues(expression, lookup.key, scope)
+      .some((value) => matches(value, scope, keys.slice(1), seen));
+    if (lookup?.kind === "map") {
+      const entries = reviewMapValues(expression, lookup.key, scope);
+      return entries !== undefined && entries.values.some((value) => matches(value, entries.owner, keys.slice(1), seen));
+    }
     const value = staticReviewString(expression);
     const literal = value !== undefined && signature.includes(value);
     const template = expression.type === "TemplateLiteral" && expression.expressions.length === 1
@@ -1495,16 +1578,21 @@ function diagnosticReviewEffects(argument: AnyNode): AnyNode[] {
   return [argument];
 }
 
-function skippedReviewArgumentEffects(expression: Expression): AnyNode[] | undefined {
-  if (expression.type !== "CallExpression" || reviewLogEvent(expression) !== SKIPPED_REVIEW_EVENT) return undefined;
+function skippedReviewArgumentEffects(expression: Extract<Expression, { type: "CallExpression" }>): AnyNode[] {
   return expression.arguments.slice(1).flatMap(diagnosticReviewEffects);
 }
 
-function nonPolicyReviewStatement(value: unknown): boolean {
-  if (value === null || typeof value !== "object" || !("type" in value) || value.type !== "ExpressionStatement") return false;
+function nonPolicyReviewStatement(
+  value: unknown, diagnostics: ReadonlyMap<Expression, AnyNode[]>, unused: ReadonlySet<Expression>,
+): boolean {
+  if (value === null || typeof value !== "object" || !("type" in value)) return false;
+  const node = value as AnyNode;
+  if (node.type === "VariableDeclaration") return node.declarations.every((declaration) => nonPolicyReviewStatement(declaration, diagnostics, unused));
+  if (node.type === "VariableDeclarator") return node.init != null && unused.has(node.init);
+  if (node.type !== "ExpressionStatement") return false;
   const expression = discardedReviewExpression((value as ExpressionStatement).expression);
   if (expression.type !== "CallExpression") return false;
-  if (skippedReviewArgumentEffects(expression)?.length === 0) return true;
+  if (diagnostics.get(expression)?.length === 0) return true;
   if (expression.callee.type === "Identifier" && /^(?:recordReplay|recordSetupReplay)$/.test(expression.callee.name)) {
     return expression.arguments.every(replayOnlyArgument);
   }
@@ -1516,16 +1604,55 @@ function nonPolicyReviewStatement(value: unknown): boolean {
     staticReviewString(message) !== undefined;
 }
 
+/** A static event-name binding disappears only when all of its uses disappear with the diagnostic. */
+function diagnosticEventBindings(tree: AnyNode, uses: Map<Expression, Node[]>, names: Node[]): Set<Expression> {
+  const unused = new Set<Expression>();
+  if (uses.size === 0) return unused;
+  const visit = (node: AnyNode, scope: ReviewReturnScope, parent?: AnyNode) => {
+    const nested = reviewReturnScope(node, scope);
+    if (node.type === "Identifier" && !(parent?.type === "VariableDeclarator" && parent.id === node)) {
+      const binding = reviewReturnBinding(nested, node.name);
+      if (binding !== undefined) uses.get(binding.value)?.push(node);
+    }
+    for (const child of reviewAstChildren(node)) visit(child, nested, node);
+  };
+  visit(tree, { bindings: new Map() });
+  for (let previous = -1; previous !== unused.size;) {
+    previous = unused.size;
+    for (const [value, references] of uses) {
+      if (unused.has(value)) continue;
+      if (references.every((ref) => names.some((event) => event.start <= ref.start && ref.end <= event.end))) {
+        unused.add(value);
+        names.push(value);
+      }
+    }
+  }
+  return unused;
+}
+
 /** Compare the AST nodes inside the evidence spans. Parsing makes optional punctuation
  *  invisible, while projecting the spans keeps edits elsewhere in the file out. */
 function runtimeReviewShape(source: string, spans: ReviewSourceSpan[]): string | undefined {
   const parsed = parseMappedReview(source);
   if (parsed === undefined) return undefined;
+  const diagnostics = new Map<Expression, AnyNode[]>();
+  const eventNames: Node[] = [];
+  const eventUses = new Map<Expression, Node[]>();
+  for (const { node, event, bindings } of reviewLogStatements(parsed.tree, parsed.map)) {
+    if (event !== SKIPPED_REVIEW_EVENT) continue;
+    const expression = discardedReviewExpression(node.expression);
+    if (expression.type !== "CallExpression") continue;
+    const [name] = expression.arguments;
+    if (name !== undefined) eventNames.push(name);
+    for (const binding of bindings) eventUses.set(binding, []);
+    diagnostics.set(expression, skippedReviewArgumentEffects(expression));
+  }
+  const unused = diagnosticEventBindings(parsed.tree, eventUses, eventNames);
   const selected = new Set<number>();
   for (const { start, end } of spans) for (let line = start; line <= end; line++) selected.add(line);
   const nodes: Node[] = [];
   const visit = (node: Node) => {
-    if (nonPolicyReviewStatement(node)) return;
+    if (nonPolicyReviewStatement(node, diagnostics, unused)) return;
     const span = mappedReviewSpan(parsed.map, node);
     if (span === undefined || !spans.some(({ start, end }) => span.start <= end && start <= span.end)) return;
     let covered = true;
@@ -1538,10 +1665,10 @@ function runtimeReviewShape(source: string, spans: ReviewSourceSpan[]): string |
     if (key === "start" || key === "end" || key === "loc" || (key === "raw" && this.type === "Literal")) return undefined;
     if (key === "expression" && this.type === "ExpressionStatement") {
       const expression = discardedReviewExpression(value as Expression);
-      return skippedReviewArgumentEffects(expression) ?? expression;
+      return diagnostics.get(expression) ?? expression;
     }
-    if (Array.isArray(value)) return value.filter((item) => !nonPolicyReviewStatement(item));
-    if (nonPolicyReviewStatement(value)) return { type: "EmptyStatement" };
+    if (Array.isArray(value)) return value.filter((item) => !nonPolicyReviewStatement(item, diagnostics, unused));
+    if (nonPolicyReviewStatement(value, diagnostics, unused)) return { type: "EmptyStatement" };
     return typeof value === "bigint" ? { bigint: value.toString() } : value;
   });
 }

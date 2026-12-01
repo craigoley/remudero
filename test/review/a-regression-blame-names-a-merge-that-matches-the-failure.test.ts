@@ -185,6 +185,42 @@ test("W1-T15039 criterion 1 class: a return through a keyed reason table identif
   assert.deepEqual(computedIncident.reverts, [computedKey]);
 });
 
+test("W1-T15039 criterion 1 class: a Map lookup can withhold two complete verdicts", async (t) => {
+  const repo = gitRepo({ scope: t });
+  const policy = (lookup: string) => [
+    "const completeCount = 2;",
+    `const entries = [[completeCount, "${signature}"], ["2", "other-reason"]];`,
+    "const reasonsByCount = new Map(entries);",
+    "export function requiredSemanticRefusal(input) {",
+    "  if (!input.required || input.planOnly) return undefined;",
+    '  if (input.outcome !== "success") return `required-semantic-${input.outcome}`;',
+    `  if (input.verdicts.length !== input.criteriaCount) return "${signature}";`,
+    `  return ${lookup};`,
+    "}",
+  ].join("\n");
+  const healthy = commit(repo, "permit complete verdicts (#245)", {
+    [classifier]: fixtureImport("requiredSemanticRefusal", "required-semantic-review.js"),
+    [emitter]: policy("undefined"),
+    [review]: reviewerLibrary(["core"]),
+  });
+  commit(repo, "add a reviewer registry entry (#246)", { [review]: reviewerLibrary(["core", "console"]) });
+  const otherReason = commit(repo, "look up a reason for a string key (#247)", {
+    [emitter]: policy('reasonsByCount.get("2")'),
+  });
+  const regressed = commit(repo, "look up a refusal by the PR criterion count (#248)", {
+    [emitter]: policy('reasonsByCount?.["get"](input.criteriaCount) ?? undefined'),
+  });
+  const { requiredSemanticRefusal } = await import(pathToFileURL(join(repo.dir, emitter)).href);
+  const selected = requiredSemanticRefusal({ required: true, planOnly: false, outcome: "success",
+    criteriaCount: 2, verdicts: [true, true] });
+  assert.equal(selected, signature);
+  const result = await regress(repo, healthy, regressed, selected);
+  assert.equal(result.incident.offending?.sha, regressed);
+  assert.equal(result.incident.offending?.pr, 248);
+  assert.deepEqual(result.reverts, [regressed]);
+  assert.equal(await findOffendingMerge(async (args) => repo.git(...args), healthy, otherReason, [selected]), undefined);
+});
+
 test("W1-T15039 criterion 2 class: skipped-review diagnostics alone leave a counted refusal without blame", async (t) => {
   const reason = "head-task-metadata-unavailable";
   const repo = gitRepo({ scope: t });
@@ -247,6 +283,49 @@ test("W1-T15039 criterion 2 class: skipped-review diagnostics alone leave a coun
     [command]: sharedLine.replace("diagnostic: true", 'details: { fields: ["risk", "budget"], diagnostic: prepareRefusal() }'),
   });
   assert.equal((await findOffendingMerge(git, nestedDiagnostic, effect, [reason]))?.sha, effect);
+});
+
+test("W1-T15039 criterion 2 class: local event-name bindings preserve diagnostic-only squashes", async (t) => {
+  const reason = "head-task-metadata-unavailable";
+  const repo = gitRepo({ scope: t });
+  const source = [
+    "export function review(input, log) {",
+    "  if (!input.metadata) {",
+    `    log("review.reviewer.skipped", { reason: "${reason}", missing: input.missing });`,
+    '    if (input.setupDecision.class === "refused") {',
+    `      log("review.semantic_setup_refused", { reason: "${reason}", head_sha: input.head, pr_url: input.pr });`,
+    "      return 2;",
+    "    }",
+    "  }",
+    "}",
+  ].join("\n");
+  const healthy = commit(repo, "record skipped reviews and counted refusals (#249)", {
+    [classifier]: `export function classifyReviewOutcome(input) { if (input.missing) return { reason: "${reason}" }; }`,
+    [command]: source,
+  });
+  const aliased = source.replace('log("review.reviewer.skipped",',
+    'const skipped = "review.reviewer.skipped";\n    log(skipped,');
+  commit(repo, "name the skipped-review event locally (#250)", { [command]: aliased });
+  const chained = aliased.replace('const skipped = "review.reviewer.skipped";',
+    'const prefix = "review.reviewer."; const skipped = prefix + "skipped";');
+  const diagnostic = commit(repo, "build the skipped-review event from local constants (#251)", { [command]: chained });
+  const result = await regress(repo, healthy, diagnostic, reason);
+  assert.equal(result.incident.offending, null);
+  assert.equal(result.incident.offendingUnavailable, `no merge in range reaches ${reason}`);
+  assert.ok(result.issues[0]?.includes(result.incident.offendingUnavailable));
+  assert.deepEqual(result.reverts, []);
+
+  const onCountedLine = chained.replace(/(    const prefix[^\n]+)\n(    log\([^\n]+)\n(    if [^\n]+)\n(      log\([^\n]+)/,
+    "$3\n  $1 $2 $4");
+  const inlined = onCountedLine.replace(/const prefix .*?log\(skipped,/, 'log("review.reviewer.skipped",');
+  const adjacent = commit(repo, "put the diagnostic beside the counted refusal (#252)", { [command]: inlined });
+  const local = commit(repo, "extract the event name on the shared line (#253)", { [command]: onCountedLine });
+  const git = async (args: string[]) => repo.git(...args);
+  assert.equal(await findOffendingMerge(git, adjacent, local, [reason]), undefined);
+  const changedGuard = commit(repo, "change which setup decisions count as refusals (#254)", {
+    [command]: onCountedLine.replace('=== "refused"', '!== "refused"'),
+  });
+  assert.equal((await findOffendingMerge(git, adjacent, changedGuard, [reason]))?.sha, changedGuard);
 });
 
 test("W1-T15039 criterion 1 class: setup refusal follows the failing module imported by its branch", async (t) => {
