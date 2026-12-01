@@ -86,7 +86,8 @@ import { clockFromMillisFn, fixedClock, systemClock, type Clock } from "../../li
 import { getHeapStatistics } from "node:v8";
 import { sweepInflightLocksWithReceipts } from "../../lib/benchmark-run.js";
 import { ledgerMemoHolders, readLedgerUnionRawLinesAsync, readLedgerUnionRawLinesSync, readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
-import { childMeasurementCadenceSpawn, measurementCadenceChildRunner } from "../../lib/measurement-cadence.js";
+import { runsBundled } from "../../lib/child-entry-argv.js";
+import { childMeasurementCadenceSpawn, childWipeTestCadenceSpawn, measurementCadenceChildRunner, wipeTestCadenceChildRunner } from "../../lib/measurement-cadence.js";
 import { loadPlan, type Plan } from "../../lib/plan.js";
 import { createPlanTaskMover, opsCatalogOutcomeReader, planTaskMovePorts, type PlanTaskMoveFlag, type PlanTaskMoveSwitch } from "../../lib/plan-task-move-janitor.js";
 import { catalogFilingReader, opsFilingBinding, type CatalogFilingReaderOpts, type OpsFilingBinding } from "../../lib/dispatch-filing-catalogs.js";
@@ -408,7 +409,7 @@ export interface DaemonCommandHost {
   readonly buildRetroDaemonHooks: HostFn;
   readonly buildSweepHook: HostFn;
   readonly buildSweepLightHook: HostFn;
-  readonly buildWipeTestCadenceDaemonHooks: HostFn;
+  readonly buildWipeTestCadenceCheck: HostFn;
   readonly costGovernorGateFor: HostFn;
   readonly createDaemonGatewayFactory: HostFn;
   readonly createOpenPrCountObservation: HostFn;
@@ -1128,6 +1129,21 @@ export function catalogTaskExpedite(
   };
 }
 
+/**
+ * W1-T15462: a task's declared `ends_incidents`, read like {@link catalogTaskExpedite}: the public plan first, then the
+ * ops catalog only when its snapshot is ok. A task in neither declares none.
+ */
+export function catalogTaskEndsIncidents(
+  publicPlan: () => Plan | undefined, ops: () => OpsCatalogShadowInput | undefined,
+): (taskId: string) => readonly string[] | undefined {
+  return (taskId) => {
+    const declared = publicPlan()?.byId.get(taskId)?.ends_incidents;
+    if (declared?.length) return declared;
+    const snapshot = ops();
+    return snapshot?.outcome === "ok" ? snapshot.plan?.byId.get(taskId)?.ends_incidents : undefined;
+  };
+}
+
 /** W1-T14360: the freshness reading, with each pending commit tagged with the tasks its own Remudero-Task lines name. */
 export function withPendingCommitTasks(
   read: () => Promise<DaemonFreshness>, git: (args: string[]) => Promise<string>,
@@ -1434,7 +1450,7 @@ export async function daemonCommand(
     buildLedgerCompactionDaemonHooks,
     buildMeasurementCadenceDaemonHooks,
     buildRetroDaemonHooks,
-    buildWipeTestCadenceDaemonHooks,
+    buildWipeTestCadenceCheck,
     costGovernorGateFor,
     createDaemonGatewayFactory,
     createOpenPrCountObservation,
@@ -2539,6 +2555,15 @@ export async function daemonCommand(
       config,
     }),
   }) : undefined;
+  const wipeTestCadenceChild = target.isSelf ? wipeTestCadenceChildRunner({
+    statePath: join(config.root, "state", "wipe-test-cadence-child.json"),
+    spawn: childWipeTestCadenceSpawn({
+      entry: fileURLToPath(new URL(`../../wipe-test-cadence-child${import.meta.url.endsWith(".ts") ? ".ts" : ".js"}`, import.meta.url)),
+      cwd: repoRoot,
+      execArgv: runsBundled() ? [...process.execArgv, "--import", import.meta.resolve("tsx")] : undefined,
+      config,
+    }),
+  }) : undefined;
   // W1-T2277: the digest's own cadence rung. SELF-TARGET ONLY, same reason as the rungs above —
   // the ledger this reads and the marker/inbox files it writes both live under THIS process's
   // own config.root, never a drained target's. Without this line `deps.checkDigestCadence` is
@@ -2568,7 +2593,7 @@ export async function daemonCommand(
   // W1-T2659: the wipe-test cadence rung. SELF-TARGET ONLY, same reason as measurement-cadence:
   // its marker and ledger live under this harness checkout. The pair itself still targets the
   // sandbox by default through runWipeTestPair/resolveWipeTestTarget.
-  const wipeTestCadenceHooks = target.isSelf ? buildWipeTestCadenceDaemonHooks({ config }) : undefined;
+  const checkWipeTestCadence = target.isSelf ? buildWipeTestCadenceCheck({ config }) : undefined;
   // W1-T2972: the CI-failure learning rung. SELF-TARGET ONLY, same reason as the rungs above — its
   // marker and pull-request window both belong to THIS process's config.root, never a drained
   // target's. WITHOUT THIS LINE the hooks are undefined and the rung is dead code — what W1-T2959
@@ -3096,6 +3121,7 @@ export async function daemonCommand(
           ? withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot))
           : withEscalationSpoolDrain(withLiveEditLadders(withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot)), { ...liveEditLadderWiring(config), ...freshnessRestartLadder(policy.values.freshnessRestart) }), escalationSpoolDrainWiring(config)),
         taskExpedite: catalogTaskExpedite(() => activePlanRef.current, currentOpsCatalog),
+        taskEndsIncidents: catalogTaskEndsIncidents(() => activePlanRef.current, currentOpsCatalog),
         // W1-T10919: read main's tree directly; a config-only fetch need not reset the consumer checkout.
         readTerminalPreDispatchRefusalRevisions: () => terminalPreDispatchRefusalRevisions(join(config.root, "state"), () => runnerConfigDigest(targetCheckoutRoot, "origin/main")),
         categorizedRefusalRejoinFor: (id) => lastProj?.get(id)?.categorizedRefusalRejoin,
@@ -3435,8 +3461,8 @@ export async function daemonCommand(
         checkBoardReview: boardReviewHooks?.checkBoardReview,
         runBoardReview: boardReviewHooks?.runBoardReview,
         prefetchBoardReview: boardReviewHooks?.prefetchBoardReview,
-        checkWipeTestCadence: wipeTestCadenceHooks?.checkWipeTestCadence,
-        runWipeTestCadence: wipeTestCadenceHooks?.runWipeTestCadence,
+        checkWipeTestCadence,
+        wipeTestCadenceChild,
         // CI-LEARNING RUNG (W1-T2972). Same shape as the three cadences above and gated the same
         // way, with one deliberate difference: its `ciLearningCadence` policy row ships DEFAULT
         // OFF, because unlike its read-only siblings this rung drafts records. Wiring it here is

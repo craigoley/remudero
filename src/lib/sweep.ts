@@ -58,7 +58,7 @@ import {
   type RemoteReserveAsyncInput, type RemoteReserveDeps,
 } from "./task-id-reservation.js";
 import { resolveRepoLayout } from "./repo-layout.js";
-import { basename, dirname, join, relative, resolve as resolvePath, sep } from "node:path";
+import { basename, dirname, join, posix, relative, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { recyclePauseDetail } from "./recycle-yield.js";
@@ -249,6 +249,7 @@ import {
   judgeReviewAsync,
   parseAcceptanceBlock,
   parseWhitelistedProof,
+  resolveProofTestPath,
   planOnlyDiff,
   proofChildEnv,
   proofSandboxArgv,
@@ -269,6 +270,7 @@ import {
   UNFILED_RUN_SENTINEL,
   unknownReservationReads,
   proofConcludedNothing,
+  resolveNameFilteredCandidatesAsync,
 } from "./review.js";
 import { withTempDir } from "./tmp.js";
 import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
@@ -3195,6 +3197,11 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
 
   const repoDir = repo === localRepoName ? entrypointRepoRoot : join(config.root, "repos", repo);
+  // W1-T15157: task ids are one global sequence, minted and reserved in the public repository. The daemon starts in the
+  // public checkout even when --repo selects a separate target checkout (remudero-ops), so that checkout is the id
+  // authority: the reservation is minted from its plan, pushed to its origin, read back there and released there.
+  // On the public instance it is repoDir itself, so the reservation runs exactly as before.
+  const taskIdAuthority = { owner, repo: localRepoName, checkoutDir: entrypointRepoRoot } as const;
   const publicTaskRepository = { owner, repo, checkoutDir: repoDir };
   const taskFileRepository = async (taskId: string, byId = plan.byId) => {
     const found = await findTaskInCatalogs(taskId, {
@@ -3793,9 +3800,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       ...pr, ...(target.checkoutDir === repoDir ? {} : { codeRoot: repoDir, bodyProofRoot: "plan" as const }),
     }, { log }),
     ...(deps.planRepairGitImpl ? { git: (args: string[]) => planRepairGit("git", ["-C", target.checkoutDir, ...args]) } : {}),
-    // W1-T13169: task ids are reserved in the public repository, so a landing into the plan destination releases one there.
-    ...(target.checkoutDir === repoDir ? {} : {
-      reservationGitAsync: planRepairGitAsync(repoDir),
+    // W1-T13169: task ids are reserved in the public repository, so a landing into any other checkout releases one there.
+    // W1-T15157: that is the id authority's checkout, not repoDir: an ops instance's own landing reserved its id publicly.
+    ...(target.checkoutDir === taskIdAuthority.checkoutDir ? {} : {
+      reservationGitAsync: planRepairGitAsync(taskIdAuthority.checkoutDir),
     }),
     // W1-T14748: a landing held on an unread destination-gate log asks the operator once for that head.
     escalateGateFindingsUnread: gateFindingsUnreadEscalation({ issues, ledgerPath, runId }),
@@ -5931,7 +5939,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           if (live?.state !== "open" || live.head?.sha !== pr.headSha)
             return "CI handoff head is no longer current";
           if (live.mergeable === false) return "CI handoff head is now conflicted";
-          if (birthWorktreeSnapshot.headSha !== resumeCi.handoff.headSha)
+          let checkoutHead: string;
+          try {
+            checkoutHead = (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "--verify", "HEAD"])).trim();
+          } catch {
+            // Leave the handoff pending when Git cannot establish the claimed checkout's identity.
+            return "CI handoff checkout HEAD could not be read";
+          }
+          if (checkoutHead !== resumeCi.handoff.headSha)
             return "CI handoff checkout does not contain the handed-off head";
           const [rollup, protection] = await Promise.all([
             readCiGateRollup(pr, args => readJsonImpl(args, { fresh: true })),
@@ -6254,6 +6269,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // W1-T9047 — two paced compares plus the proof tests' import closure.
     readReviewReuseReach: reviewReuseReachReader({
       plan,
+      repoRoot,
       readFacts: (reviewedMergeBaseSha, currentMergeBaseSha, headSha) =>
         paceGhEntry(pacer, isGhRateLimitError, () =>
           fetchReviewReuseReachFacts(owner, repo, reviewedMergeBaseSha, currentMergeBaseSha, headSha, ghJsonForBuild)),
@@ -6376,13 +6392,13 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       // W1-T13944: `beforePush` records each reservation push in the split's claim before it is made.
       reserveTaskId: (target, beforePush) => {
         const branch = landingIdentity({ family: "task-files", targetRepository: { owner: target.owner, repo: target.repo },
-          sourceRepository: { owner, repo } }).branch;
-        return deps.planRepairReserveIdImpl ? deps.planRepairReserveIdImpl(repoDir, branch, beforePush)
-          : reservePlanRepairTaskIdAsync(repoDir, branch, undefined, log, beforePush);
+          sourceRepository: { owner: taskIdAuthority.owner, repo: taskIdAuthority.repo } }).branch;
+        return deps.planRepairReserveIdImpl ? deps.planRepairReserveIdImpl(taskIdAuthority.checkoutDir, branch, beforePush)
+          : reservePlanRepairTaskIdAsync(taskIdAuthority.checkoutDir, branch, undefined, log, beforePush);
       },
       // W1-T13944: the id is minted in the public repository, so its reservation ref is read there.
       reservationHeld: async (taskId, anchor) => {
-        const listed = await planRepairGitRunAsync(repoDir)(["ls-remote", "origin", taskIdReservationRef(taskId)]);
+        const listed = await planRepairGitRunAsync(taskIdAuthority.checkoutDir)(["ls-remote", "origin", taskIdReservationRef(taskId)]);
         // A failed listing says nothing about the ref: the split is refused and keeps the pending push for the next pass,
         // rather than reserve a second id beside one that may be held.
         if (listed.status !== 0) {
@@ -14308,6 +14324,8 @@ export interface ReviewReuseReach {
   proofTestFiles: readonly string[];
   /** Each proof test file's import closure, itself included. A file with no entry is unknown. */
   closure: ReadonlyMap<string, ReadonlySet<string>> | undefined;
+  /** False when a title-based acceptance proof could not be mapped to candidate test files. */
+  proofTestsComplete?: boolean;
   /** PR files whose digest part fell back to a blob sha (GitHub sent no patch). */
   blobFallbackPaths?: readonly string[];
 }
@@ -14317,14 +14335,21 @@ export interface ReviewReuseReach {
 export function mainDeltaReachingReview(reach: ReviewReuseReach): { counted: string[]; complete: boolean } {
   const reached = new Set([...reach.prFiles, ...reach.proofTargetPaths, ...reach.proofTestFiles]);
   for (const file of reach.proofTestFiles) for (const dep of reach.closure?.get(file) ?? []) reached.add(dep);
-  const counted = reach.mainChangedFiles.filter((path) => reached.has(path));
-  const complete = reach.mainChangedFiles.length < GITHUB_COMPARE_FILES_LISTED &&
+  // A proof may grep a directory: every changed path under a proof target is reached too.
+  const dirs = reach.proofTargetPaths.map((path) => path.replace(/\/+$/, ""));
+  const wholeTree = dirs.some((dir) => dir === "" || dir === ".");
+  const counted = reach.mainChangedFiles.filter((path) =>
+    wholeTree || reached.has(path) || dirs.some((dir) => path.startsWith(`${dir}/`)));
+  const complete = reach.proofTestsComplete !== false && reach.mainChangedFiles.length < GITHUB_COMPARE_FILES_LISTED &&
     reach.proofTestFiles.every((file) => reach.closure?.has(file) === true);
   return { counted, complete };
 }
 
-/** W1-T9047 — operator ruling 2026-10-13: any overlap forces a full review; none, with complete
- *  evidence, reuses the verdict; unread or incomplete keeps `discriminate-only`. */
+/** W1-T9047 — none, with complete evidence, reuses the verdict; unread or incomplete keeps `discriminate-only`.
+ *  W1-T15392 — operator ruling 2026-11-30 (the stuck-PR plan's WP5 card, superseding 2026-10-13's "any overlap forces a
+ *  full review"): a clean merge of main that leaves the PR's own diff unchanged keeps the passed semantic verdict, and
+ *  every proof and CI still re-run on the new head. So a reached judged path keeps `discriminate-only`. An own diff or
+ *  contract change never reaches here: {@link reviewReuseVerdict} already made it a full review. */
 export function reviewModeAfterReach(
   mode: ReviewDispatchMode,
   reach: { counted: string[]; complete: boolean } | undefined,
@@ -14333,8 +14358,9 @@ export function reviewModeAfterReach(
   if (reach === undefined) return { mode, reason: "main's delta since the reviewed merge base is unread" };
   if (reach.counted.length > 0) {
     return {
-      mode: { kind: "full-review" },
-      reason: `main changed ${reach.counted.length} path(s) the review judged (${reach.counted.slice(0, 5).join(", ")}) — a full review`,
+      mode,
+      reason: `main changed ${reach.counted.length} path(s) the review judged (${reach.counted.slice(0, 5).join(", ")}) — ` +
+        "the own diff is unchanged, so the verdict is kept and every proof re-runs (2026-11-30 ruling, W1-T15392)",
     };
   }
   if (!reach.complete) {
@@ -14357,14 +14383,67 @@ export function reviewProofTestFiles(proofTargets: readonly string[], prFiles: r
  *  {@link fixRungTaskFor}; with no proof test, the empty closure is complete. */
 export function reviewReuseReachReader(input: {
   plan: Plan;
+  repoRoot: string;
   readFacts: (reviewedMergeBaseSha: string, currentMergeBaseSha: string, headSha: string) => ReviewReuseReachFacts;
   readTestImportClosure: ImportClosureRead | undefined;
 }): NonNullable<SweepDeps["readReviewReuseReach"]> {
   return async (pr, reviewedMergeBaseSha, currentMergeBaseSha) => {
     const facts = input.readFacts(reviewedMergeBaseSha, currentMergeBaseSha, pr.headSha);
     const { task } = fixRungTaskFor(input.plan, pr, pr.body);
-    const proofTargets = proofTargetPaths(task as never);
-    const proofTestFiles = reviewProofTestFiles(proofTargets, facts.prFiles);
+    // W1-T15392: every proof is read through the review's own parser, so a code-span-wrapped proof, a whole-file
+    // `unit test:` path, a name-filtered title and a `grep:` target resolve exactly as the review executes them.
+    // A proof may name `./src/x.ts`; GitHub compare names `src/x.ts`. Both sides compare in one repo-relative posix form.
+    const repoPath = (path: string): string => {
+      const normalized = posix.normalize(path.replaceAll("\\", "/"));
+      return normalized.startsWith("./") ? normalized.slice(2) : normalized;
+    };
+    const proofTargetSet = new Set<string>(proofTargetPaths(task as never).map(repoPath));
+    const proofTitleFiles: string[] = [];
+    let proofTestsComplete = true;
+    for (const criterion of task.acceptance ?? []) {
+      const proof = criterion.proof ?? "";
+      // The review resolves a cited test path that moved (basename fallback) in the tree it judges: the new merge base,
+      // and this checkout. Every path either side can run counts, the cited one too; an unresolved citation is incomplete.
+      let resolvedProof = proof;
+      let cited: string | undefined;
+      let resolvedSomewhere = false;
+      for (const tree of [currentMergeBaseSha, undefined]) {
+        let resolved: ReturnType<typeof resolveProofTestPath>;
+        try {
+          resolved = resolveProofTestPath(proof, input.repoRoot, tree === undefined ? {} : { tree });
+        } catch {
+          // An unreadable tree resolves nothing there; the other tree, or the PR's own files, may still.
+          continue;
+        }
+        if (resolved.cited === undefined) break;
+        cited = repoPath(resolved.cited);
+        proofTargetSet.add(cited);
+        if (resolved.resolution === undefined || !("path" in resolved.resolution)) continue;
+        resolvedSomewhere = true;
+        proofTargetSet.add(repoPath(resolved.resolution.path));
+        if (resolved.proof !== proof) resolvedProof = resolved.proof;
+      }
+      // A citation that neither tree nor the PR's own files resolve leaves the reach incomplete, never complete.
+      if (cited !== undefined && !resolvedSomewhere && !facts.prFiles.includes(cited)) proofTestsComplete = false;
+      const parsed = parseWhitelistedProof(resolvedProof);
+      if (parsed === null) continue;
+      if (parsed.kind === "grep") {
+        // A house `grep:` proof names one target. A fenced argv may name several files (or directories): every
+        // operand that is not an option counts. The pattern operand rides along; a path main never changes costs nothing.
+        const operands = parsed.authorSelectedArgv === true ? parsed.args.filter((arg) => !arg.startsWith("-")) : [parsed.args.at(-1)];
+        for (const operand of operands) if (operand !== undefined && operand !== "--") proofTargetSet.add(repoPath(operand));
+        continue;
+      }
+      if (parsed.nameFiltered !== true) {
+        proofTargetSet.add(repoPath(parsed.label));
+        continue;
+      }
+      const resolution = await resolveNameFilteredCandidatesAsync(input.repoRoot, parsed.label);
+      if (resolution.status === "resolved") proofTitleFiles.push(...resolution.files);
+      else proofTestsComplete = false;
+    }
+    const proofTargets = [...proofTargetSet].sort();
+    const proofTestFiles = reviewProofTestFiles([...proofTargets, ...proofTitleFiles], facts.prFiles);
     const closure = proofTestFiles.length === 0
       ? new Map<string, ReadonlySet<string>>()
       : await input.readTestImportClosure?.(pr, proofTestFiles, currentMergeBaseSha);
@@ -14374,6 +14453,7 @@ export function reviewReuseReachReader(input: {
       proofTargetPaths: proofTargets,
       proofTestFiles,
       closure,
+      proofTestsComplete,
       blobFallbackPaths: facts.blobFallbackPaths,
     };
   };
@@ -31900,7 +31980,10 @@ async function runSweepPinned(
 
   const takeNextReview = (lane: ReviewLane, index = lane.next): (typeof orderedReviews)[number] | undefined => {
     if (admissionStopReason !== undefined || lane.stop !== undefined) return undefined;
-    const workerHold = workerAdmissionHoldReason(deps, "review");
+    // W1-T15425: a pass of any surface still running when its daemon retired admits no review; a light pass carries no
+    // worker admission hold, so the retirement's spawn scope is read here, and each unstarted job's row names it.
+    const retiredBy = workerSpawnRetiredBy();
+    const workerHold = retiredBy !== undefined ? `retired: ${retiredBy}` : workerAdmissionHoldReason(deps, "review");
     if (workerHold) {
       closeAdmissions(workerHold);
       return undefined;
@@ -34132,6 +34215,20 @@ async function runSweepLightPassCore(
     }
     return true;
   };
+  let retiredRefillHeld = false;
+  const refillHeldForRetirement = (): boolean => {
+    // W1-T15425: a pass still running when its daemon retired (drain lock released) refills no review; the
+    // successor owns the queue. Read from the retirement's spawn scope, never an `admit`, so an unlatched pass
+    // keeps its closed-refill behavior.
+    const retiredBy = workerSpawnRetiredBy();
+    if (retiredBy === undefined) return false;
+    if (!retiredRefillHeld && !deps.dryRun) {
+      append(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", step: "sweep.review_refill_held",
+        reason: "retired", detail: retiredBy });
+      retiredRefillHeld = true;
+    }
+    return true;
+  };
   let boundZeroHeld = false;
   let boundZeroWaiting = false;
   let boundZeroEpoch = lightPassRefillEpoch;
@@ -34160,7 +34257,7 @@ async function runSweepLightPassCore(
     const refillsClosed = (): boolean => lightPassRefillsClosed || epoch !== lightPassRefillEpoch;
     const askedAtAdmit = deps.restartAdmission?.recycleWait === true && recycleRefillDetail() !== undefined;
     if (providerFloorMet || (!askedAtAdmit && deps.restartAdmission?.("review", "light-refill") === false)) return false;
-    if (refillHeldForRecycle()) return false;
+    if (refillHeldForRetirement() || refillHeldForRecycle()) return false;
     // Read the queue only when a lane is actually free, so a refill that admits nothing reads nothing.
     const freeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
     const freeWidth = effectiveReviewWidth(deps, policy, Math.max(1, refillTail.length), deps.now ? deps.now() : systemClock.now(),
@@ -34168,7 +34265,7 @@ async function runSweepLightPassCore(
     const free = reviewAdmissionBound(freeWidth);
     if (free.bound === 0) return holdAtBoundZero(freeWidth, free.inFlight, freeWorkers);
     await refreshRefillTail();
-    if (refillsClosed() || refillHeldForRecycle()) return false;
+    if (refillsClosed() || refillHeldForRetirement() || refillHeldForRecycle()) return false;
     if (refillTail.length === 0) return false;
     const nowMs = deps.now ? deps.now() : systemClock.now();
     const activeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
@@ -34227,7 +34324,7 @@ async function runSweepLightPassCore(
     }
     try {
       if (released) return true;
-      if (refillsClosed() || refillHeldForRecycle(true)) {
+      if (refillsClosed() || refillHeldForRetirement() || refillHeldForRecycle(true)) {
         unreserve();
         refilledHeads.delete(key);
         refillTail.splice(index, 0, next);

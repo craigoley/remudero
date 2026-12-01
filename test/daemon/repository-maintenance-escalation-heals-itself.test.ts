@@ -43,7 +43,9 @@ function writeState(path: string, state: Record<string, unknown>): void {
 }
 
 test("W1-T10750: an escalated store with a gone-owner lock is reclaimed, maintained and cleared", async () => {
-  const store = gitRepo({ kind: "maintenance-escalated" });
+  // A seed commit can start detached Git maintenance, which may remove the same lock
+  // this test plants. An initialized object store is enough for the injected run.
+  const store = gitRepo({ kind: "maintenance-escalated", seedCommit: false });
   const gitDir = join(store.dir, ".git");
   const statePath = join(store.dir, "maintenance.json");
   writeState(statePath, { failures: 3, escalated: true, lastOutcome: "fail", lastReason: "lock file exists, skipping maintenance" });
@@ -174,8 +176,11 @@ test("W1-T10750: the gc prune window is derived from the fleet live state", asyn
   const inDatabase = (oid: string) => spawnSync("git", ["-C", store.dir, "cat-file", "-e", oid]).status === 0;
   const old = blob("older than every live consumer\n");
   const young = blob("newer than the oldest live consumer\n");
-  utimesSync(looseFile(old), new Date(t(1)), new Date(t(1)));
-  utimesSync(looseFile(young), new Date(t(20)), new Date(t(20)));
+  // git reads these mtimes itself, so they are set by a child too: an in-process utimes is moved by a shifted
+  // test clock and would no longer write the instant named here (W1-T14786).
+  const stampForGit = (path: string, ms: number) => execFileSync("touch", ["-d", new Date(ms).toISOString().replace(/\.\d+Z$/, "Z"), path]);
+  stampForGit(looseFile(old), t(1));
+  stampForGit(looseFile(young), t(20));
   const real = await maintenance.runMaintenanceGit(store.dir, maintenance.maintenanceArgs("gc", maintenance.pruneExpireFor(t(9))), 120000);
   assert.equal(real.ok, true, real.ok ? "" : real.error);
   assert.equal(inDatabase(old), false, "an object older than the oldest consumer is pruned");
@@ -328,7 +333,8 @@ test("W1-T13211 criterion 1: the reaper's own start is the shared reader's value
 });
 
 test("W1-T13211 criterion 2: an unreadable namespace start refuses boot evidence and the receipt, keeping every leftover", async () => {
-  const store = gitRepo({ kind: "maintenance-boot-unreadable-start" });
+  // A seed commit can start detached Git maintenance that removes the lock planted below.
+  const store = gitRepo({ kind: "maintenance-boot-unreadable-start", seedCommit: false });
   const gitDir = join(store.dir, ".git");
   const blind = () => readNamespaceBootMs({ platform: "linux", readFile: () => { throw new Error("EACCES: /proc locked down"); } });
   assert.equal(blind(), undefined, "the shared reader declines");

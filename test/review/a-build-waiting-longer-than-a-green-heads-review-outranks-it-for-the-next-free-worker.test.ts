@@ -10,6 +10,10 @@
  * The daemon cases run `runDaemon`; the sweep cases run `runSweepLightPass` with the production fix admission.
  * Nothing stands in for the precedence or for the daemon's stamp; a case that needs a stale stamp seeds one through
  * the same setter the daemon writes (`recordBuildDemandSince`).
+ *
+ * W1-T15456 (operator 2026-11-30 20:55Z: "slow builders to create more room for reviewers and fixers"): a waiting green
+ * head now holds a build however long the build has waited. The cases that showed an older build passing a head now show
+ * it held; the fix-side mirror (fix rounds and builds by wait) is unchanged.
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -142,7 +146,8 @@ function daemonFixture(t: TestContext, ids: string[], opts: {
  * 14:20Z to 17:32Z) and the daemon ticks every 20 minutes; at 18:01 the memory hold has lifted and the sweep's newest
  * reading has the two heads waiting for review since 16:39:35 under host-worker-budget.
  */
-function todaysDay(t: TestContext, opts: { buildFrom?: number; onSleep?: (clockMs: number) => void; runOne?: DaemonDeps["runOne"] } = {}) {
+function todaysDay(t: TestContext, opts: { buildFrom?: number; onSleep?: (clockMs: number) => void; runOne?: DaemonDeps["runOne"];
+  headsSince?: number } = {}) {
   const clock = { ms: opts.buildFrom ?? BUILD_SINCE };
   let governed = true;
   const d = daemonFixture(t, ["W1-T15182"], {
@@ -151,13 +156,13 @@ function todaysDay(t: TestContext, opts: { buildFrom?: number; onSleep?: (clockM
     onSleep: () => {
       clock.ms = Math.min(NOW, clock.ms + 20 * MINUTE);
       opts.onSleep?.(clock.ms);
-      if (clock.ms === NOW) { governed = false; recordReading(NOW); }
+      if (clock.ms === NOW) { governed = false; recordReading(NOW, opts.headsSince); }
     },
   });
   return { ...d, clock };
 }
 
-test("W1-T15291 criterion 1: build demand stamped before every waiting green head is not held by review precedence on dispatch or lane-refill", async (t) => {
+test("W1-T15456 criterion 1 (was W1-T15291 criterion 1): build demand stamped before every waiting green head is held by review precedence on dispatch and lane-refill", async (t) => {
   reset();
   recordReading(NOW);
   const logged: Logged[] = [];
@@ -165,19 +170,24 @@ test("W1-T15291 criterion 1: build demand stamped before every waiting green hea
   assert.equal(reviewPrecedence({
     waitingGreenHeads: HEADS.map((prNumber) => ({ prNumber, sinceMs: HEADS_SINCE })), cadenceMs: CADENCE, nowMs: NOW,
     widthReason: PRECEDENCE_WIDTH_REASON, buildWaitingSinceMs: BUILD_SINCE,
-  }), "proceed", "the build (about 205 minutes) has waited longer than the heads (about 81)");
+  }), "yield", "the heads go first though the build (about 205 minutes) has waited longer than they have (about 81)");
   for (const surface of ["dispatch", "lane-refill"]) {
-    assert.equal(reviewPrecedenceHold(surface, NOW, CADENCE, log, BUILD_SINCE), undefined, surface);
+    const hold = reviewPrecedenceHold(surface, NOW, CADENCE, log, BUILD_SINCE);
+    assert.equal(hold?.control, "REVIEW", surface);
+    assert.match(hold!.detail, /2 green head\(s\) wait for review .*\(#21041, #20913\)/, surface);
   }
-  assert.deepEqual(logged.filter((row) => row.step === "sweep.budget_yield"), [], "no held spell opens");
+  const spell = logged.filter((row) => row.step === "sweep.budget_yield");
+  assert.equal(spell.length, 1, "one row opens the held spell");
+  assert.equal(spell[0]!.fields.build_waiting_since, iso(BUILD_SINCE), "the row carries how long the build has waited");
 
-  // End to end: the memory governor held the tick's offered build from 14:35:53, which stamped it; at 18:01 that stamp
-  // decides, and the build starts.
+  // End to end: the memory governor held the tick's offered build from 14:35:53, which stamped it; at 18:01 the heads
+  // still wait, so the build stays held behind them.
   reset();
   const d = todaysDay(t);
   await d.run();
-  assert.deepEqual(d.started, ["W1-T15182"], "the build takes the next freed slot");
-  assert.equal(d.yields().length, 0);
+  assert.deepEqual(d.started, [], "the waiting reviews keep the freed slot");
+  assert.equal(d.yields().length, 1, "one row for the held spell across ticks");
+  assert.deepEqual(d.yields()[0]!.fields.waiting_heads, HEADS);
 });
 
 test("W1-T15291 criterion 2: a build whose demand was stamped after the oldest waiting head still yields, and a tie goes to the review", async (t) => {
@@ -186,7 +196,9 @@ test("W1-T15291 criterion 2: a build whose demand was stamped after the oldest w
   const pure = { waitingGreenHeads: heads, cadenceMs: CADENCE, nowMs: NOW, widthReason: PRECEDENCE_WIDTH_REASON };
   assert.equal(reviewPrecedence({ ...pure, buildWaitingSinceMs: at("17:00:00") }), "yield", "the heads waited longer");
   assert.equal(reviewPrecedence({ ...pure, buildWaitingSinceMs: HEADS_SINCE }), "yield", "a tie goes to the review");
-  assert.equal(reviewPrecedence({ ...pure, buildWaitingSinceMs: HEADS_SINCE - 1 }), "proceed");
+  // W1-T15456: an older build no longer passes the heads.
+  assert.equal(reviewPrecedence({ ...pure, buildWaitingSinceMs: HEADS_SINCE - 1 }), "yield", "an older build still yields");
+  assert.equal(reviewPrecedence({ ...pure, buildWaitingSinceMs: BUILD_SINCE }), "yield", "a much older build still yields");
 
   // The hold names the same heads as origin/main's, and one row opens the spell.
   recordReading(NOW);
@@ -318,7 +330,23 @@ test("W1-T15291 criterion 4: a held tick selection stamps the build demand, late
   assert.equal(mirror.length, 1);
   assert.equal(mirror[0]!.admitted, false, "at 17:15 the build demand recorded at 14:35:53 outranks a round waiting since 15:10");
   assert.match(mirror[0]!.reason!, /since 2026-11-28T14:35:53\.000Z/, "the recorded start, not a fresh one per tick");
-  assert.deepEqual(d.started, ["W1-T15182"], "reviewPrecedenceHold decided on the recorded start");
+  // W1-T15456: the heads hold the build however long it waited, so no task starts here; the start-clears case is
+  // shown once nothing waits (recordReading with no heads), below.
+  assert.deepEqual(d.started, [], "the waiting heads hold the build");
+  assert.equal(afterStart, undefined);
+  reset();
+  const free = todaysDay(t, {
+    headsSince: NOW, // the heads began waiting just now: inside one cadence, so nothing holds the build
+    runOne: async (id) => {
+      free.started.push(id);
+      await flush(); // the pool notes the start once the worker's promise is in hand
+      afterStart = fixRound(21100, at("15:10:00"), NOW).consulted === 1;
+      free.finished.push(id);
+      return { verdict: "merged", taskId: id, runId: `${id}-run`, merged: true, costUsd: 0 };
+    },
+  });
+  await free.run();
+  assert.deepEqual(free.started, ["W1-T15182"], "with no head waiting, the build starts");
   assert.equal(afterStart, true, "the task start cleared the build demand");
 });
 
@@ -673,11 +701,12 @@ test("W1-T15291 criterion 5: invariant:order-by-wait-only — only who starts ne
   const clock = { ms: BUILD_SINCE };
   const d = daemonFixture(t, ["W1-T15182"], {
     clock, ticks: 4, governed: memoryGovernor(() => true, "container-short"),
-    onSleep: () => { clock.ms = clock.ms < NOW ? NOW : clock.ms + MINUTE; recordReading(clock.ms); },
+    // W1-T15456: the heads begin waiting each tick (inside one cadence), so only the memory governor can hold the build.
+    onSleep: () => { clock.ms = clock.ms < NOW ? NOW : clock.ms + MINUTE; recordReading(clock.ms, clock.ms); },
   });
   await d.run();
   assert.deepEqual(d.started, [], "the container-short hold still holds the build");
-  assert.equal(d.yields().length, 0, "review precedence no longer holds it");
+  assert.equal(d.yields().length, 0, "review precedence does not hold it");
   const governor = d.rows.filter((row) => row.step === "daemon.queue_governor" && row.fields.held_by === "memory");
   assert.ok(governor.length >= 3, `the memory hold is named on every tick (${governor.length})`);
   assert.equal(governor.at(-1)!.fields.pressure_tier, "container-short");
@@ -712,6 +741,7 @@ test("W1-T15291 criterion 5: invariant:order-by-wait-only — only who starts ne
   reset();
   let aborted = false;
   const e = todaysDay(t, {
+    headsSince: NOW, // W1-T15456: no head waits past one cadence when the build starts, so it starts
     runOne: async (id, ...rest) => {
       e.started.push(id);
       // While it runs, older heads arrive and a newer build demand is recorded: nothing reaches the running lane.
@@ -1053,4 +1083,26 @@ test("W1-T15291 criterion 4: pause samples never stamp or clear the build demand
   await e.run();
   assert.deepEqual(e.started, []);
   assertOriginMainFixAdmission(NOW + MINUTE, paused.ms, "a paused daemon has no demand the round yields to");
+});
+
+test("W1-T15456 criterion 2: fix rounds and builds still take turns by wait, and a build is held only by a head past one cadence under host-worker-budget", () => {
+  reset();
+  recordBuildDemandSince(BUILD_SINCE);
+  const younger = fixRound(21100, at("15:10:00"), NOW);
+  assert.equal(younger.grant.admitted, false, "a fix round newer than the build demand still yields to it");
+  assert.match((younger.grant as { reason: string }).reason, /^review precedence: build demand has waited 205 min/);
+  const older = fixRound(21101, at("11:38:00"), NOW);
+  assert.equal(older.consulted, 1, "a fix round older than the build demand is the controller's own answer");
+  const heads = HEADS.map((prNumber) => ({ prNumber, sinceMs: NOW - CADENCE / 2 }));
+  assert.equal(reviewPrecedence({ waitingGreenHeads: heads, cadenceMs: CADENCE, nowMs: NOW, widthReason: PRECEDENCE_WIDTH_REASON,
+    buildWaitingSinceMs: BUILD_SINCE }), "proceed", "a head inside one cadence holds no build");
+  for (const width of ["backlog-not-sustained", "cpu-pressure-not-review", null]) {
+    recordReading(NOW, HEADS_SINCE, width);
+    assert.equal(reviewPrecedenceHold("dispatch", NOW, CADENCE, undefined, BUILD_SINCE), undefined, String(width));
+  }
+  recordReading(NOW);
+  assert.equal(reviewPrecedenceHold("dispatch", NOW + 2 * CADENCE + 1, CADENCE, undefined, BUILD_SINCE), undefined,
+    "a reading older than two cadences holds nothing");
+  assert.equal(reviewPrecedenceHold("dispatch", NOW, CADENCE, undefined, BUILD_SINCE)?.control, "REVIEW", "positive control");
+  recordBuildDemandSince(undefined);
 });

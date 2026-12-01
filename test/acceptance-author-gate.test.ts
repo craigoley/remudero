@@ -34,6 +34,7 @@ const GATE_URL = pathToFileURL(SCRIPT).href;
 type TaskFilesForId = (taskId: string) => readonly string[] | undefined;
 type GateInput = {
   body: string;
+  root?: string;
   authorLogin?: string;
   trailerResolves?: (taskId: string) => boolean;
   criteriaFromHeadPlan?: boolean;
@@ -971,4 +972,16 @@ test("acceptance gate still refuses prose body proofs without head plan criteria
       event.cleanup();
     }
   }
+});
+
+test("the author gate checks a compound proof's grep target and accepts a tracked absence check", (t) => {
+  const repo = gitRepo({ scope: t });
+  writeFileSync(join(repo.dir, "present.txt"), "marker\nmarker\n");
+  const evaluate = (proof: string) => mod.evaluateGate({ body: `Acceptance:\n- prove the revert | ${proof}`, root: repo.dir });
+  const compound = "file state: line-count 2 bbWFya2Vy in present.txt and grep: marker in present.txt";
+  assert.equal(evaluate(compound).ok, true);
+  const missing = evaluate(compound.replaceAll("present.txt", "missing.txt"));
+  assert.equal(missing.defect, "grep-proof-target-missing");
+  assert.match(missing.message, /`missing\.txt`/);
+  assert.equal(evaluate("file state: absent in missing.txt").ok, true);
 });
