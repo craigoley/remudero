@@ -805,6 +805,7 @@ export interface RunChildHandle {
   runId: string;
   dir: string;
   pid: number;
+  reservationId?: string;
   /** Resolves the child's `RunResult`; rejects with the error the settle loop classifies, or with a lost run. */
   settled: Promise<RunResult>;
   readPhase?: () => string | undefined;
@@ -1147,7 +1148,7 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
       }
     },
   });
-  return { started: true, runId, dir, pid, settled, abort, acknowledge: settlementReceipt(input.taskId, runId, log),
+  return { started: true, runId, dir, pid, reservationId: held.id, settled, abort, acknowledge: settlementReceipt(input.taskId, runId, log),
     detach: () => { input.signal?.removeEventListener("abort", onAbort); detach?.(); } };
 }
 
@@ -1440,7 +1441,7 @@ export function adoptRunChildren(input: {
     });
     // Boot does more work before the pool attaches its handlers; retain the rejection on the handle.
     void settled.catch((error: unknown) => { void error; /* The pool owns and classifies this rejection. */ });
-    adopted.push({ started: true, taskId, runId, dir, pid, settled,
+    adopted.push({ started: true, taskId, runId, dir, pid, reservationId: assessed.spec.reservationId || undefined, settled,
       readPhase: () => readOwnedChildPhase(dir, runId), ...(work ? { work } : {}),
       acknowledge: settlementReceipt(taskId, runId, input.log), detach: () => detach?.(), abort: () => abortRunChild(dir, { probe: ports.probe, log: input.log }) });
   }
@@ -1472,7 +1473,7 @@ export interface DetachedWorkChildHost {
     reviewKey: string;
     reviewAttemptId: string | undefined;
     beforeLaunch?: SpawnRunChildInput["beforeLaunch"];
-  }) => Promise<{ runId: string; pid?: number; settled: Promise<unknown>; readPhase?: () => string | undefined; acknowledge?: (outcome: PromiseSettledResult<never>) => void } | undefined>;
+  }) => Promise<{ runId: string; pid?: number; reservationId?: string; settled: Promise<unknown>; readPhase?: () => string | undefined; acknowledge?: (outcome: PromiseSettledResult<never>) => void } | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` when it stays in process. */
   spawnFix: (input: {
     pr: { prNumber: number; headSha: string; taskId?: string };
@@ -1973,7 +1974,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
       });
       if (!launch.started) return undefined;
       // W1-T15116: the launched child's pid, so the sweep's memory.high admission reads that child's own tree RSS.
-      return { runId: launch.runId, pid: launch.pid, settled: launch.settled, acknowledge: launch.acknowledge,
+      return { runId: launch.runId, pid: launch.pid, reservationId: launch.reservationId, settled: launch.settled, acknowledge: launch.acknowledge,
         readPhase: () => readOwnedChildPhase(launch.dir, launch.runId) };
     },
     async spawnFix({ pr, fixKey, envelope, onPending, reviewInFlight, beforeLaunch }) {

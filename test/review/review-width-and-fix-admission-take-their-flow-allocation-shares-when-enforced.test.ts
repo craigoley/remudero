@@ -1181,3 +1181,66 @@ test("enforced review width still sheds for memory reserve and a fresh provider 
   assert.equal(provider.decision.effectiveWidth, 4);
   assert.equal(provider.decision.reason, "provider-refused");
 });
+
+for (const surface of ["light", "full"] as const) {
+  test(`W1-T15012 criterion 1: ${surface} counts each live review once across sweeps`, { timeout: 15_000 }, async t => {
+    const { dir, mode, publish, sweep, reserveBuilds } = fixture(t);
+    mode("enforce");
+    reserveBuilds(1);
+    publish(NOW);
+    await sweep(NOW, "core", surface, [pr(100)]);
+    const at = NOW + MINUTE;
+    publish(at);
+
+    const reserveReview = () => {
+      const hold = openMemoryReservation({ workerClass: "review" }, {
+        location: () => ({ dir, scope: "local" }), instance: () => ({ name: "core", hostUnique: true }),
+      });
+      assert.ok(hold.id && hold.published);
+      return hold;
+    };
+    let finish!: () => void;
+    const barrier = new Promise<void>(resolve => { finish = resolve; });
+    const live: number[] = [];
+    const postReview: NonNullable<SweepDeps["postReview"]> = async (head, _mode, _attempt, onPhase) => {
+      const hold = reserveReview();
+      live.push(head.prNumber);
+      onPhase?.("judge");
+      try {
+        await barrier;
+        onPhase?.("posted");
+      } finally {
+        hold.releaseOccupancy();
+      }
+    };
+    const allowStarts = async (count: number) => {
+      for (let i = 0; i < 100 && live.length < count; i++) await new Promise<void>(resolve => { setImmediate(resolve); });
+      await new Promise<void>(resolve => { setImmediate(resolve); });
+    };
+    const firstPass = sweep(at, "core", surface, [pr(1), pr(2)], { postReview });
+    let nextPass: ReturnType<typeof sweep> | undefined;
+    try {
+      await allowStarts(2);
+      assert.deepEqual(live.slice().sort((a, b) => a - b), [1, 2]);
+
+      // A separate resident uses a slot even though it has no claim in either pass.
+      const resident = reserveReview();
+      const runId = "resident-review";
+      if (surface === "full") {
+        sweepModule.registerChildWork({ runId, taskId: "PR-101", kind: "review", reservationId: resident.id });
+      }
+      try {
+        nextPass = sweep(at, "core", surface, Array.from({ length: 8 }, (_, i) => pr(3 + i)), { postReview });
+        await allowStarts(4);
+        assert.equal(live.length, 4, "two local reviews, one separate resident and two new reviews fill the five-slot share");
+      } finally {
+        if (surface === "full") sweepModule.settleChildWork(runId);
+        resident.releaseOccupancy();
+      }
+    } finally {
+      finish();
+      await Promise.all([firstPass, nextPass]);
+      if (surface === "light") assert.equal(await sweepModule.drainInFlightReviews({ boundMs: 1_000, closeRefills: false }), 0);
+    }
+  });
+}

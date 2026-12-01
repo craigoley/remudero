@@ -203,8 +203,14 @@ function parsedSnapshot(text: string, name: string): FlowSnapshot | undefined {
 
 const RESERVATION_LANE = new Map<WorkerClass, FlowLane>([["implement", "build"], ["review", "review"], ["fix", "fix"]]);
 
+type ReviewReservation = { instance: string; flowClaimId?: string };
+
 type OccupancyReading =
-  | { occupied: Map<string, Record<FlowLane, number>>; registeredFlowClaims: ReadonlySet<string> }
+  | {
+    occupied: Map<string, Record<FlowLane, number>>;
+    registeredFlowClaims: ReadonlySet<string>;
+    registeredReviews: ReadonlyMap<string, ReviewReservation>;
+  }
   | { error?: string };
 
 /** Read the reservation files without updating the memory admission reader's reset tracking. */
@@ -222,6 +228,7 @@ function readOccupiedLanes(dir: string): OccupancyReading {
     if (!identity) return { error: "reservation ledger identity is empty" };
     const occupied = new Map<string, Record<FlowLane, number>>();
     const registeredFlowClaims = new Set<string>();
+    const registeredReviews = new Map<string, ReviewReservation>();
     for (const file of reservationFiles()) {
       let raw: string;
       try {
@@ -242,8 +249,9 @@ function readOccupiedLanes(dir: string): OccupancyReading {
       counts[lane]++;
       occupied.set(entry.instance, counts);
       if (typeof entry.flowClaimId === "string") registeredFlowClaims.add(entry.flowClaimId);
+      if (lane === "review") registeredReviews.set(entry.id, { instance: entry.instance, flowClaimId: entry.flowClaimId });
     }
-    return readFileSync(identityPath, "utf8").trim() === identity ? { occupied, registeredFlowClaims }
+    return readFileSync(identityPath, "utf8").trim() === identity ? { occupied, registeredFlowClaims, registeredReviews }
       : { error: "reservation ledger identity changed during the scan" };
   } catch (error) {
     return { error: (error as NodeJS.ErrnoException).code ?? String(error) };
@@ -280,6 +288,7 @@ function sampleOccupiedLanes(observed: Observation, now: number, windowHours: nu
 export interface FlowAllocationReading {
   snapshots: ObservedFlowSnapshot[];
   registeredFlowClaims?: ReadonlySet<string>;
+  registeredReviews?: ReadonlyMap<string, ReviewReservation>;
   occupiedByInstance?: ReadonlyMap<string, Record<FlowLane, number>>;
   occupancy_read_error?: string;
   unreadable_snapshots: number;
@@ -339,7 +348,8 @@ export function createFlowAllocationReader(options: { dir?: string } = {}): (now
     }
     for (const instance of prior.keys()) if (!seen.has(instance)) prior.delete(instance);
     return { snapshots, unreadable_snapshots, ...("occupied" in occupancy ? {
-      registeredFlowClaims: occupancy.registeredFlowClaims, occupiedByInstance: occupancy.occupied,
+      registeredFlowClaims: occupancy.registeredFlowClaims, registeredReviews: occupancy.registeredReviews,
+      occupiedByInstance: occupancy.occupied,
     } : occupancy.error === undefined ? {} : { occupancy_read_error: occupancy.error }) };
   };
 }
