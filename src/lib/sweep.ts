@@ -33307,13 +33307,18 @@ const reviewIntakeHeldBy = (): string | undefined => reviewIntakeHolds.values().
 /** W1-T15435 — A STOP CLOSES REVIEW INTAKE BEFORE IT WAITS. `rmd stop` with a lifetime-pressure judge pending waits on
  *  the judge before {@link drainInFlightReviews}; a review settling in that wait refilled its lane and started a review
  *  the exit then lost (host review, 2026-12-01). The hold closes refills as the drain does, and while it stands a light
- *  pass neither reopens them nor admits a review. In-flight reviews run on. The returned release lifts this hold. */
+ *  pass neither reopens them nor admits a review. In-flight reviews run on. The returned release lifts this hold, and
+ *  when the last hold lifts with no drain closing refills meanwhile, refills return to their state before the hold. */
 export function holdReviewIntake(detail: string): () => void {
   const hold = Symbol(detail);
+  const closedBefore = lightPassRefillsClosed;
   reviewIntakeHolds.set(hold, detail);
   lightPassRefillsClosed = true;
-  lightPassRefillEpoch++;
-  return () => { reviewIntakeHolds.delete(hold); };
+  const heldEpoch = ++lightPassRefillEpoch;
+  return () => {
+    reviewIntakeHolds.delete(hold);
+    if (reviewIntakeHolds.size === 0 && heldEpoch === lightPassRefillEpoch) lightPassRefillsClosed = closedBefore;
+  };
 }
 
 const lightPassActionScope = new AsyncLocalStorage<{ onMemoryWait: () => void }>();
