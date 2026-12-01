@@ -571,11 +571,11 @@ export function applyRedesignSplit(
   if (task === undefined || others.length > 0) return { refused: "a split needs a shard holding one record" };
   if (childIds.length !== split.children.length || new Set(childIds).size !== childIds.length) return { refused: "a split needs one fresh id per child" };
   const lines = text.replace(/\n+$/, "").split("\n");
-  const idAt = lines.findIndex((line) => !/^\s*(?:#.*)?$/.test(line));
-  if (!/^- id:/.test(lines[idAt] ?? "")) return { refused: "the shard does not open with its record's id" };
+  const idAt = lines.findIndex((line) => /^- id:/.test(line));
+  if (idAt === -1) return { refused: "the shard does not open with its record's id" };
   const blocks = topLevelBlocks(lines.slice(idAt + 1));
   const acceptance = blocks.find((b) => b.key === "acceptance");
-  if (acceptance === undefined || !/^ {2}acceptance:[ \t]*$/.test(acceptance.lines[0]!)) return { refused: "the task has no block-list acceptance:" };
+  if (acceptance === undefined || !/^ {2}acceptance:[ \t]*(?:#[^\r]*)?\r?$/.test(acceptance.lines[0]!)) return { refused: "the task has no block-list acceptance:" };
   const items: string[][] = [];
   for (const line of acceptance.lines.slice(1)) {
     if (/^ {4}- /.test(line)) items.push([line]);

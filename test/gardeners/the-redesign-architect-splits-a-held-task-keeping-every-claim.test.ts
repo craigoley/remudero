@@ -10,7 +10,7 @@ import { withMovedFromLine } from "#src/lib/plan-task-move.js";
 import { DEFAULT_RISK_POLICY } from "#src/lib/risk-judge.js";
 import { machineAuthorVerifyViolation, taskRulingPin } from "#src/lib/task-linter.js";
 import { landingIdentity } from "#src/lib/feedback-landing.js";
-import { productionPlanGardenOps, type PlanOpsRead } from "#src/lib/plan-gardener.js";
+import { productionPlanGardenOps, soleTaskId, type PlanOpsRead } from "#src/lib/plan-gardener.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
 import { applyRedesignSplit, redesignGardenSpec, redesignSplitRefusal, type RedesignSources, type RedesignSplit } from "#src/lib/redesign-gardener.js";
 import { parseWhitelistedProof } from "#src/lib/review.js";
@@ -154,32 +154,37 @@ test("W1-T15406 criterion 2: the production ops seam names the ops landing's bra
 });
 
 test("W1-T15406 criterion 3: invariant:split-keeps-every-claim — every partition's children carry the parent's acceptance items byte for byte", () => {
-  const text = record();
-  const migrated = withMovedFromLine(`# reservation: retained by the plan mover\n\n${text}`, OPS_ID, PIN);
-  const layout = migrated.replace('    - claim: >-', '    # The next claim wraps.\n    - claim: >-');
-  const items = layout.slice(layout.indexOf("  acceptance:\n") + "  acceptance:\n".length, layout.indexOf("  design: |"));
   const partitions: number[][][] = [[[1], [2], [3]], [[1, 2], [3]], [[2], [1, 3]], [[3], [1, 2]], [[2, 3], [1]]];
-  for (const parts of partitions) {
-    const split: RedesignSplit = { reason: "r", children: parts.map((criteria) => ({ criteria, files: ["src/a.ts"], amendment: "x" })) };
-    const ids = parts.map((_, i) => `W1-T${900 + i}`);
-    const commented = layout.replace("  acceptance:\n", "  acceptance:\n\n    # Applies to the original task.\n");
-    const draft = applyRedesignSplit(commented, OPS_SHARD, split, "0123456789abcdef", ids, "2026-11-30");
-    assert.ok(!("refused" in draft), JSON.stringify(draft));
-    assert.ok(draft.parent.startsWith("# reservation: retained by the plan mover\n\n"));
-    assert.equal(parseTasksFromYaml(draft.parent, OPS_SHARD)[0]!.moved_from, `remudero@${PIN}`);
-    assert.ok(draft.children.every((child) => parseTasksFromYaml(child.text, child.rel)[0]!.moved_from === undefined));
-    const carried = draft.children.map((c) => c.text.slice(c.text.indexOf("  acceptance:\n") + "  acceptance:\n".length, c.text.indexOf("  amendment: |")));
-    const byIndex = new Map<number, string>();
+  for (const eol of ["\n", "\r\n"]) {
+    const header = `# reservation: retained by the plan mover${eol}${eol}`;
+    const migrated = withMovedFromLine(header + record().replaceAll("\n", eol), OPS_ID, PIN);
+    assert.equal(soleTaskId(migrated), OPS_ID);
+    const layout = migrated.replace("    - claim: >-", `    # The next claim wraps.${eol}    - claim: >-`);
+    const acceptanceHeader = `  acceptance:${eol}`;
+    const items = layout.slice(layout.indexOf(acceptanceHeader) + acceptanceHeader.length, layout.indexOf("  design: |"));
+    const commented = layout.replace(acceptanceHeader, `  acceptance: # criteria follow${eol}${eol}    # Applies to the original task.${eol}`);
     const raw = items.split(/(?=^ {4}- )/m);
-    parts.forEach((criteria, i) => { const pieces = carried[i]!.split(/(?=^ {4}- )/m); [...criteria].sort().forEach((n, k) => byIndex.set(n, pieces[k]!)); });
-    assert.deepEqual([1, 2, 3].map((n) => byIndex.get(n)), raw, `${JSON.stringify(parts)} keeps every item's bytes`);
+    for (const parts of partitions) {
+      const split: RedesignSplit = { reason: "r", children: parts.map((criteria) => ({ criteria, files: ["src/a.ts"], amendment: "x" })) };
+      const ids = parts.map((_, i) => `W1-T${900 + i}`);
+      const draft = applyRedesignSplit(commented, OPS_SHARD, split, "0123456789abcdef", ids, "2026-11-30");
+      assert.ok(!("refused" in draft), JSON.stringify(draft));
+      assert.ok(draft.parent.startsWith(header));
+      assert.equal(parseTasksFromYaml(draft.parent, OPS_SHARD)[0]!.moved_from, `remudero@${PIN}`);
+      assert.ok(draft.children.every((child) => parseTasksFromYaml(child.text, child.rel)[0]!.moved_from === undefined));
+      const carried = draft.children.map((c) => c.text.slice(c.text.indexOf("  acceptance:\n") + "  acceptance:\n".length, c.text.indexOf("  amendment: |")));
+      const byIndex = new Map<number, string>();
+      parts.forEach((criteria, i) => { const pieces = carried[i]!.split(/(?=^ {4}- )/m); [...criteria].sort().forEach((n, k) => byIndex.set(n, pieces[k]!)); });
+      assert.deepEqual([1, 2, 3].map((n) => byIndex.get(n)), raw, `${JSON.stringify(parts)} keeps every item's bytes`);
+    }
   }
 });
 
 test("W1-T15406 criterion 1: a machine split keeps verify auto with a fresh exact ruling for each child", async (t) => {
   const original = record().replace("verify: human", "verify: auto\n  author_class: machine");
   const parent = parseTasksFromYaml(original, OPS_SHARD)[0]!;
-  const text = original + renderFilingRulingBlock(parent, { verdict: "low", action: "proceed", confidence: 1, reasons: ["parent only"], judgedAt: clock.iso() });
+  const ruledParent = original + renderFilingRulingBlock(parent, { verdict: "low", action: "proceed", confidence: 1, reasons: ["parent only"], judgedAt: clock.iso() });
+  const text = withMovedFromLine(ruledParent.replaceAll("\n", "\r\n"), OPS_ID, PIN);
   const expected = ["W1-T15500", "W1-T15501"];
   for (const variant of ["proceed", "escalate", "unavailable", "missing", "contract changed", "throws"] as const) {
     const ruled: string[] = [];
