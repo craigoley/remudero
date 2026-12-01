@@ -352,6 +352,31 @@ test("W1-T13695: the lane pool offers only a lane it never started, and only whi
   assert.equal(control.offer!(2, async () => ({ id: "C" })), false);
 });
 
+test("an offered lane stays owned while a refused proposal is reselected", async () => {
+  const running = deferred<string>();
+  const replacement = deferred<{ id: string }>();
+  const started: string[] = [];
+  const control: LanePoolControl<string, { id: string }> = { readmit: () => replacement.promise };
+  const pool = runLanePool([{ id: "A" }], id => {
+    started.push(id);
+    return id === "A" ? running.promise : Promise.resolve(id);
+  }, () => undefined, undefined, task => task.id !== "revoked", undefined, control);
+  try {
+    assert.equal(control.offer!(1, async () => ({ id: "revoked" })), true);
+    await settle();
+    assert.deepEqual(control.unstarted!(3), [2]);
+    assert.equal(control.offer!(1, async () => ({ id: "duplicate" })), false);
+    replacement.resolve({ id: "public" });
+    await settle();
+    assert.deepEqual(started, ["A", "public"]);
+    assert.deepEqual(control.unstarted!(3), [2]);
+  } finally {
+    replacement.resolve({ id: "public" });
+    running.resolve("A");
+    await pool;
+  }
+});
+
 test("W1-T13695: a rejected offer closes the pool's starts as an external fault", async () => {
   const a = deferred<string>();
   const control: LanePoolControl<string, { id: string }> = {};
