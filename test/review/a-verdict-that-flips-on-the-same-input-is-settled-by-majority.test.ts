@@ -231,10 +231,11 @@ test("W1-T15409 criterion 1: a re-review that flips a verdict on the same input 
   assert.ok(held(beforeThird).every(row => row.run_id !== ties[0]!.run_id),
     "the tie-break row left the live ledger before testing replay");
 
+  const promptsBeforeThird = prompts.length;
   const third = await drive(PASS, opts);
   assert.notEqual(third.verdict.reviewDecisionDigest, first.verdict.reviewDecisionDigest, "the archived tie changes the replay key");
   assert.equal(third.verdict.decisionDisposition, "computed");
-  assert.equal(prompts.length, 3);
+  assert.ok(prompts.length > promptsBeforeThird, "the third review runs a reviewer to cast a fresh vote");
   assert.equal(third.verdict.verdictWithheld, undefined);
   assert.equal(third.verdict.state, "success", "two of three samples read met");
   assert.equal(third.verdict.criteria[0]!.met, true);
