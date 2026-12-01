@@ -369,34 +369,32 @@ function readOrCode(path: string): string | undefined {
     return readFileSync(path, "utf8");
   } catch (error) {
     const code = (error as { code?: unknown }).code;
+    // deliberate: any other failure (EACCES, EIO) returns undefined, which every caller reads as
+    // "no shared cache" and so falls back to a direct ls-remote -- the uncached, always-correct path.
     return code === "EISDIR" || code === "ENOENT" ? code : undefined;
   }
 }
 
 /** The git common dir of the checkout at `repoRoot` (a worktree's `.git` file points at it), or undefined. */
 function gitCommonDirOf(repoRoot: string): string | undefined {
-  try {
-    // Read, never check-then-read: a directory answers EISDIR, and a main checkout's git dir has no commondir file.
-    const dotGit = join(repoRoot, ".git");
-    const pointer = readOrCode(dotGit);
-    if (pointer === "EISDIR") return dotGit;
-    if (pointer === undefined) return undefined;
-    const gitDir = resolvePath(repoRoot, /^gitdir:\s*(.+)$/m.exec(pointer)?.[1]?.trim() ?? "");
-    const common = readOrCode(join(gitDir, "commondir"));
-    return common === "ENOENT" ? gitDir : common === undefined || common === "EISDIR" ? undefined : resolvePath(gitDir, common.trim());
-  } catch {
-    return undefined; // deliberate: not a readable checkout, so no shared home; every read stays direct
-  }
+  // Read, never check-then-read: a directory answers EISDIR, and a main checkout's git dir has no commondir file.
+  const dotGit = join(repoRoot, ".git");
+  const pointer = readOrCode(dotGit);
+  if (pointer === "EISDIR") return dotGit;
+  const gitDir = pointer === undefined || pointer === "ENOENT" ? undefined : /^gitdir:\s*(.+)$/m.exec(pointer)?.[1]?.trim();
+  if (!gitDir) return undefined; // not a readable checkout, so no shared home; every read stays direct
+  const absolute = resolvePath(repoRoot, gitDir);
+  const common = readOrCode(join(absolute, "commondir"));
+  if (common === "ENOENT") return absolute;
+  return common === undefined || common === "EISDIR" ? undefined : resolvePath(absolute, common.trim());
 }
 
-/** `remote.origin.url` from the common dir's config, or undefined. */
+/** `remote.origin.url` from the common dir's config, or undefined (no readable origin url: every read stays direct). */
 function originUrlOf(commonDir: string): string | undefined {
-  try {
-    const section = /^\[remote "origin"\]\s*$([\s\S]*?)(?=^\[|(?![\s\S]))/m.exec(readFileSync(join(commonDir, "config"), "utf8"))?.[1] ?? "";
-    return /^\s*url\s*=\s*(.+?)\s*$/m.exec(section)?.[1];
-  } catch {
-    return undefined; // deliberate: no readable origin url, no shared key; every read stays direct
-  }
+  const config = readOrCode(join(commonDir, "config"));
+  if (config === undefined || config === "ENOENT" || config === "EISDIR") return undefined;
+  const section = /^\[remote "origin"\]\s*$([\s\S]*?)(?=^\[|(?![\s\S]))/m.exec(config)?.[1] ?? "";
+  return /^\s*url\s*=\s*(.+?)\s*$/m.exec(section)?.[1];
 }
 
 /**
