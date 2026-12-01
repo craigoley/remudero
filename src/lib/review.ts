@@ -6472,24 +6472,27 @@ export function decisionsEntryProvenanceViolations(diff: string): string[] {
 /** W1-T2472: THE one definition of "this changeset is plan-only", extracted so two callers cannot drift — {@link
  *  judgeReview} for the W1-T205 classification, and run-task.ts's reviewer-spawn gate via {@link planOnlyDiff}. Takes
  *  already-computed inputs rather than a diff, judgeReview holding them and re-deriving walking the diff twice. */
-function planOnlyFromFiles(diffFiles: string[], enforcementData: string[], diff: string): boolean {
+function planOnlyFromFiles(diffFiles: string[], enforcementData: string[]): boolean {
   if (diffFiles.length === 0 || !diffFiles.every(isInPlanScope) || enforcementData.length > 0) return false;
-  // A changed mode, rename or binary file can have a header and no changed lines.
-  // Both sides must be in scope before a filing can take the narrower review.
-  return diff.split("\n").every(line => {
-    if (!line.startsWith("diff --git ")) return true;
-    const header = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-    if (header === null) return false;
-    const paths = [header[1]!, header[2]!];
-    return paths.every(isInPlanScope) && enforcementDataInDiff(paths).length === 0;
-  });
+  return true;
 }
 
 /** {@link planOnlyFromFiles} over a raw unified diff — the form run-task.ts's spawn gate needs, since it holds the
  *  diff text. Same predicate, one definition: a change to plan-only classification lands in both callers or neither. */
 export function planOnlyDiff(diff: string): boolean {
-  const diffFiles = changedFiles(walkDiff(diff));
-  return planOnlyFromFiles(diffFiles, enforcementDataInDiff(diffFiles), diff);
+  const diffFiles = planClassificationFiles(diff);
+  return planOnlyFromFiles(diffFiles, enforcementDataInDiff(diffFiles));
+}
+
+/** Include header paths for mode-only/rename-only diffs, which have no added or removed body lines. */
+function planClassificationFiles(diff: string): string[] {
+  const files = new Set(changedFiles(walkDiff(diff)));
+  for (const line of diff.split("\n")) {
+    if (!line.startsWith("diff --git ")) continue;
+    const paths = diffGitHeaderPaths(line);
+    if (paths !== undefined) for (const path of paths) files.add(path);
+  }
+  return [...files];
 }
 
 /** W1-T2743 — ONE REVIEW, ONE EXECUTION PER UNIQUE PROOF. TRAP: `judgeReview` maps every criterion through {@link
@@ -6767,8 +6770,9 @@ export function judgeReview(
   // W1-T205/W1-T427/W1-T2472: compute plan-only before grading so W1-T2713 can choose which of the criterion's texts
   // supplies the floor's keywords. The predicate and inputs are unchanged; this is only a move.
   const diffFiles = changedFiles(walkDiff(evidence.diff));
+  const planFiles = planClassificationFiles(evidence.diff);
   const enforcementData = enforcementDataInDiff(diffFiles);
-  const planOnly = planOnlyFromFiles(diffFiles, enforcementData, evidence.diff);
+  const planOnly = planOnlyFromFiles(planFiles, enforcementDataInDiff(planFiles));
   // Keep the scope-derived default for callers that supply task files without criteria provenance.
   const criteriaFromTaskRecord = evidence.criteriaFromTaskRecord ?? ((evidence.taskDeclaredFiles?.length ?? 0) > 0);
   const filingUsesBuildCriteria = planOnly && criteriaFromTaskRecord;
@@ -7004,6 +7008,19 @@ export function judgeReview(
   const onlyPlanLintFailed =
     unmetForState.length === 0 && !testTheater && !noCriteria && !criteriaTampered && idCollisions.length === 0 && idOwnership.length === 0 &&
     changesetContradictions.length === 0 && refusalContradictions.length === 0 && unprovenancedDecisionsEntries.length === 0;
+  const generalFailureSummary = failSummary(
+    visibleCriteria(unmetForState).map((v) => v.claim),
+    testTheater,
+    noCriteria,
+    criteriaTampered,
+    unmetForState.length - visibleCriteria(unmetForState).length,
+    changesetContradictions,
+    instrumentEntangled ? instrumentEntanglement : undefined,
+    unprovenancedDecisionsEntries,
+    refusalContradictions,
+    idCollisions,
+    idOwnership,
+  );
   const summary =
     state === "pending"
       ? (verdicts.some(v => v.loadError !== undefined)
@@ -7029,24 +7046,9 @@ export function judgeReview(
             )
       : planLintRefusal !== undefined && onlyPlanLintFailed
         ? planLintRefusal
-        : failSummary(
-    // Only VISIBLE unmet claims name themselves in the posted summary (W1-T166); a holdout
-    // claim never reaches this text, which becomes both the commit-status description and the
-    // ledger's failure text, each worker-readable. W1-T2221 uses `unmetForState`, not `unmet`,
-    // so a plan-only diff's failure text names only genuine FLOOR failures — a no-op on a code
-    // diff, where the two are equal.
-          visibleCriteria(unmetForState).map((v) => v.claim),
-          testTheater,
-          noCriteria,
-          criteriaTampered,
-          unmetForState.length - visibleCriteria(unmetForState).length,
-          changesetContradictions,
-          instrumentEntangled ? instrumentEntanglement : undefined,
-          unprovenancedDecisionsEntries,
-          refusalContradictions,
-          idCollisions,
-          idOwnership,
-        );
+        : planLintRefusal !== undefined
+          ? `${planLintRefusal} — ${generalFailureSummary}`
+          : generalFailureSummary;
 
   return {
     state,
@@ -10410,8 +10412,7 @@ function walkDiff(diff: string): DiffLine[] {
   let file = "";
   for (const raw of diff.split("\n")) {
     if (raw.startsWith("diff --git")) {
-      const m = raw.match(/\sb\/(\S+)\s*$/);
-      file = m ? m[1] : "";
+      file = diffGitHeaderPaths(raw)?.[1] ?? "";
       continue;
     }
     if (raw.startsWith("+++ ")) {
@@ -10430,6 +10431,20 @@ function walkDiff(diff: string): DiffLine[] {
     else out.push({ file, kind: "ctx", text: raw.startsWith(" ") ? raw.slice(1) : raw });
   }
   return out;
+}
+
+/** Parse a git diff header without mistaking ` b/` inside a spaced path for the separator. */
+function diffGitHeaderPaths(line: string): [string, string] | undefined {
+  const prefix = "diff --git a/";
+  if (!line.startsWith(prefix)) return undefined;
+  const rest = line.slice(prefix.length);
+  for (let index = rest.indexOf(" b/"); index >= 0; index = rest.indexOf(" b/", index + 1)) {
+    const left = rest.slice(0, index);
+    const right = rest.slice(index + 3);
+    if (left === right) return [left, right];
+  }
+  const fallback = rest.match(/^(.+?) b\/(.+)$/);
+  return fallback === null ? undefined : [fallback[1]!, fallback[2]!];
 }
 
 /** A plan-shard's own `files:` line, house convention: a single flow-style YAML array, `  files: [a/b.ts, c/d.ts]` —

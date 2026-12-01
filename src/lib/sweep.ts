@@ -34680,11 +34680,12 @@ export async function resolveUnreadPlanLanes(
         // An unread diff decides nothing. Keep a newer head or the reviewer's own exact classification.
         if (runHeadKey !== undefined) unreadPlanDiffFailuresInRun.add(runHeadKey);
         if (planOnlyHeadDiffs.get(pr.prNumber) === pending) planOnlyHeadDiffs.delete(pr.prNumber);
-      } finally {
-        if (planOnlyHeadDiffReads.get(key) === work) planOnlyHeadDiffReads.delete(key);
       }
     })();
     planOnlyHeadDiffReads.set(key, work);
+    void work.then(() => {
+      if (planOnlyHeadDiffReads.get(key) === work) planOnlyHeadDiffReads.delete(key);
+    });
     return work;
   });
   await Promise.all(reads);
