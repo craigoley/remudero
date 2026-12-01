@@ -271,34 +271,34 @@ test("W1-T15409 criterion 1: the majority also holds a flipped pass to failure, 
 test("an incomplete verdict history leaves the review pending", async (t) => {
   const { drive, ledgerPath, prompts } = reviewFixture(t, CRITERION);
   const opts = { report: "\nsame decision" };
+  const checkWithheld = async (reason: RegExp, attempt = () => drive(PASS, opts)) => {
+    const before = prompts.length;
+    const { verdict } = await attempt();
+    assert.equal(verdict.state, "pending");
+    assert.match(verdict.verdictWithheld!, reason);
+    assert.ok(prompts.length > before, "this attempt ran a reviewer instead of replaying the earlier verdict");
+  };
   const first = await drive(PASS, opts);
   assert.equal(first.verdict.state, "success");
   const release = tryAcquireRotationLock(ledgerRotationLockPath(ledgerPath));
   assert.ok(release);
   try {
-    const busy = await drive(PASS, opts);
-    assert.equal(busy.verdict.state, "pending");
-    assert.match(busy.verdict.verdictWithheld!, /ledger is being rotated or compacted/);
+    await checkWithheld(/ledger is being rotated or compacted/);
   } finally {
     release();
   }
 
   const corrupt = join(dirname(ledgerPath), "ledger.corrupt.ndjson.gz");
   writeFileSync(corrupt, "not a gzip archive");
-  const unreadable = await drive(PASS, opts);
-  assert.equal(unreadable.verdict.state, "pending");
-  assert.match(unreadable.verdict.verdictWithheld!, /ledger history is unreadable/);
+  await checkWithheld(/ledger history is unreadable/);
   unlinkSync(corrupt);
 
-  const unstable = await rotateAtLiveOpen(t, ledgerPath, () => {
+  await checkWithheld(/ledger changed during both reads/, () => rotateAtLiveOpen(t, ledgerPath, () => {
     appendLedger(ledgerPath, { run_id: "concurrent-rotation", task_id: "rotation-noise", step: "noise" });
     const rotation = rotateLedger(ledgerPath, { ceilingBytes: statSync(ledgerPath).size - 1, smoothingWindowMs: 0 });
     assert.equal(rotation.rotated, true);
-  }, () => drive(PASS, opts), 2);
-  assert.equal(unstable.verdict.state, "pending");
-  assert.match(unstable.verdict.verdictWithheld!, /ledger changed during both reads/);
-  assert.equal(prompts.length, 4, "an unreadable history cannot replay the earlier terminal verdict");
-  assert.equal(posted(unstable.rows).length, 1, "only the original verdict was posted");
+  }, () => drive(PASS, opts), 2));
+  assert.equal(posted(readLedgerLines(ledgerPath)).length, 1, "only the original verdict was posted");
 });
 
 test("W1-T15409 criterion 2: a re-review that agrees, or a first review, posts exactly as before", async (t) => {
