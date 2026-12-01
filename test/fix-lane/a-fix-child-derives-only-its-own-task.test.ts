@@ -3,12 +3,14 @@
  * derives its own task only, through projectTask, and answers as before.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import type { Config } from "#src/lib/config.js";
+import type { OpsCatalogLastGood, OpsCatalogSnapshot } from "#src/lib/ops-catalog-source.js";
+import { composeSecondaryPlan } from "#src/lib/task-lookup.js";
 import { disposeSharedPauseRefresh, type SharedPauseGitDeps } from "#src/lib/fleet-control.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { riskJudgePlanContextDigestFor } from "#src/lib/risk-judge.js";
@@ -89,19 +91,29 @@ test("W1-T13662 criterion 1: projectTask holds the named task only, and its entr
 });
 
 /** A fix-dispatch run child for `taskId` over a fixture plan, config, ledger and GitHub fake (the existing ports). */
-function detached(taskId: string, planIds: string[], github: FakeGitHub) {
+function detached(taskId: string, planIds: string[], github: FakeGitHub, catalog?: {
+  decided: string;
+  snapshot: OpsCatalogSnapshot;
+  lastGood?: OpsCatalogLastGood;
+}) {
   const root = tempRoot("child");
   const planPath = writePlan(root, planIds);
+  if (catalog) {
+    const state = join(root, "state");
+    mkdirSync(state);
+    writeFileSync(join(state, "plan-destination.json"), JSON.stringify({ repository: "fixture-owner/fixture-ops", kinds: [] }));
+  }
   const pr: OpenPrView = {
     prNumber: 13662, prUrl: `https://github.com/${SLUG}/pull/13662`, taskId, reviewState: "failure", checksState: "green",
     unmetCriteria: UNMET, priorStrikes: 0, lastActivityAt: "2026-11-18T12:00:00Z", headSha: HEAD,
     headRefName: `run-${taskId}-1795001139000`, autoMergeArmed: false,
   };
-  const digest = riskJudgePlanContextDigestFor(loadPlan(planPath))({ taskId }) ?? "digest-of-a-missing-task";
+  const digest = catalog?.decided ?? riskJudgePlanContextDigestFor(loadPlan(planPath))({ taskId }) ?? "digest-of-a-missing-task";
   const envelope = buildFixDispatchEnvelope(pr, { unmetCriteria: UNMET }, { fixKey: `${taskId}@${HEAD}`, decidedAtMs: 1, planContextDigest: digest });
   const work: DetachedWorkSpec = { kind: "fix-dispatch", prNumber: pr.prNumber, headSha: HEAD, inputs: { envelope } };
   const rows: Row[] = [];
   let dispatched = 0;
+  let dispatchedDigest: string | undefined;
   const git: SharedPauseGitDeps = {
     run: () => assert.fail("no synchronous network read"),
     runAsync: async () => ({ status: 0, stdout: "" }),
@@ -109,14 +121,21 @@ function detached(taskId: string, planIds: string[], github: FakeGitHub) {
   };
   const ports = {
     config: { root, claudeBin: "/bin/true" } as Config, planPath, sharedPauseGit: git, github,
+    ...(catalog ? { taskLookup: {
+      opsSnapshot: catalog.snapshot,
+      readLastGood: async (): Promise<OpsCatalogLastGood> => catalog.lastGood ?? { outcome: "none", reason: "no_record" },
+    } } : {}),
     log: (step: string, extra?: Record<string, unknown>) => { rows.push({ step, ...extra }); },
     planSnapshot: () => ({ plan: loadPlan(planPath), staleDispatch: false }),
     readPr: async () => ({ state: "OPEN", mergedAt: null, headRefOid: HEAD }),
     claimFixAdmission: () => ({ admitted: true as const }),
-    dispatcher: () => ({ dispatchFix: async () => { dispatched++; } }),
+    dispatcher: (plan: ReturnType<typeof loadPlan>) => ({ dispatchFix: async () => {
+      dispatched++;
+      dispatchedDigest = riskJudgePlanContextDigestFor(plan)({ taskId });
+    } }),
   };
   const run = () => runDetachedWork(work, { taskId, runId: `t13662-${taskId}` }, ports);
-  return { rows, run, dispatched: () => dispatched,
+  return { rows, run, dispatched: () => dispatched, dispatchedDigest: () => dispatchedDigest,
     cleanup: () => { disposeSharedPauseRefresh(git); rmSync(root, { recursive: true, force: true }); } };
 }
 
@@ -167,5 +186,57 @@ test("W1-T13662 criterion 3: the child derives only the task it reads, inside on
     assert.equal(projectionRows(d.rows).length, 1, "one sweep.fix.prepare_timing row with stage child-plan-projection");
   } finally {
     d.cleanup();
+  }
+});
+
+function opsDecision() {
+  const root = tempRoot("ops-decision");
+  try {
+    const publicPlan = loadPlan(writePlan(root, [OPEN]));
+    const opsPlan = loadPlan(writePlan(root, [NEITHER]));
+    const composed = composeSecondaryPlan(publicPlan, opsPlan);
+    assert.equal(composed.outcome, "ok");
+    const decided = riskJudgePlanContextDigestFor(composed.plan)({ taskId: NEITHER });
+    assert.ok(decided);
+    return { decided, publicPlan, opsPlan };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const opsCounts = { treeEntries: 1, shards: 1, bytes: 64, passes: 1, fetchedObjects: [1], cachedObjects: 0 };
+
+test("W1-T15459 accepts an unchanged ops task with the recorded digest", async () => {
+  const { decided, opsPlan } = opsDecision();
+  const d = detached(NEITHER, [OPEN], gateway(), { decided, snapshot: { outcome: "ok", plan: opsPlan, counts: opsCounts } });
+  try {
+    await d.run();
+    assert.equal(d.dispatched(), 1);
+    assert.equal(d.dispatchedDigest(), decided);
+    assert.equal(projectionRows(d.rows).length, 1);
+  } finally {
+    d.cleanup();
+  }
+});
+
+test("W1-T15459 refuses changed or unreadable catalog evidence before dispatch", async () => {
+  const { decided, publicPlan, opsPlan } = opsDecision();
+  const changed = { ...opsPlan.tasks[0]!, title: "a changed task", design: "a different fix" };
+  const unreadable = { outcome: "unreadable", counts: opsCounts } as const;
+  const lastGood = { outcome: "ok", plan: opsPlan, identityDigest: "kept", acceptedAt: 1, ageMs: 300_000, counts: opsCounts } as const;
+  const cases: Array<[string, OpsCatalogSnapshot, RegExp, OpsCatalogLastGood?]> = [
+    [NEITHER, { outcome: "ok", plan: { tasks: [changed], byId: new Map([[NEITHER, changed]]) }, counts: opsCounts }, /canonical context changed/],
+    [NEITHER, unreadable, /catalog is unreadable \(ops-unreadable\)/],
+    [NEITHER, unreadable, /catalog is unreadable \(ops-unreadable\)/, lastGood],
+    [OPEN, { outcome: "ok", plan: publicPlan, counts: opsCounts }, /catalog holds this task/],
+  ];
+  for (const [taskId, snapshot, reason, kept] of cases) {
+    const d = detached(taskId, [OPEN], gateway(), { decided, snapshot, lastGood: kept });
+    try {
+      await assert.rejects(d.run(), reason);
+      assert.equal(d.dispatched(), 0);
+    } finally {
+      d.cleanup();
+    }
   }
 });

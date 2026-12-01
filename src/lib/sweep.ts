@@ -23165,12 +23165,14 @@ export function readFixDispatchEnvelope(raw: unknown): FixDispatchEnvelope | und
   return e as FixDispatchEnvelope;
 }
 
+type FixDispatchTask = { found: false } | { found: true; merged: boolean; retired: boolean; contextDigest?: string };
+
 /** What the fix-dispatch child reads live and rebuilds; a port that cannot answer makes the recheck refuse. */
 export interface FixDispatchChildPorts {
   /** The PR now, or `undefined` when it cannot be read. */
   readLivePr: (prUrl: string) => Promise<{ state: string; merged?: boolean; headSha?: string } | undefined>;
   /** The canonical plan's task now: `found: false` when the plan has no such task; a plan that cannot be read throws. */
-  readTask: (taskId: string) => { found: false } | { found: true; merged: boolean; retired: boolean; contextDigest?: string };
+  readTask: (taskId: string) => FixDispatchTask | Promise<FixDispatchTask>;
   /** The fleet hold on worker admission now (STOP, PAUSE), or `undefined` when none holds. */
   hold: () => string | undefined;
   claimFixAdmission: NonNullable<SweepDeps["claimFixAdmission"]>;
@@ -23260,7 +23262,7 @@ export async function recheckFixDispatch(
     }
     const taskId = envelope.pr.taskId;
     if (taskId !== undefined) {
-      const task = timed("child-task", () => ports.readTask(taskId));
+      const task = await timed("child-task", () => ports.readTask(taskId));
       if (task.found && task.merged) return refuse(`task ${taskId} is already merged`);
       if (task.found && task.retired) return refuse(`task ${taskId} is retired`);
       if (envelope.planContextDigest !== undefined && (!task.found || task.contextDigest !== envelope.planContextDigest)) {
