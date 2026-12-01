@@ -2721,10 +2721,11 @@ export async function daemonCommand(
       lastPublishedRead = { atMs: snapshot.publishedAtMs,
         merged: new Set(snapshot.facts.projection.filter(([, value]) => value.merged).map(([id]) => id)) };
     };
-    const restorePublicDispatchProjection = (): void => {
-      if (lastRepairSnapshotGeneration && lastReviewProjection && lastProj !== lastReviewProjection) {
-        publishDispatchProjection(lastRepairSnapshotGeneration, lastReviewProjection);
-      }
+    const restorePublicDispatchProjection = (): MergedSet | undefined => {
+      const projection = lastReviewProjection;
+      if (!lastRepairSnapshotGeneration || !projection) return undefined;
+      if (lastProj !== projection) publishDispatchProjection(lastRepairSnapshotGeneration, projection);
+      return id => projection.get(id)?.merged ?? false;
     };
     const wakeMarkerPath = sweepWakeMarkerPath(config.root);
     const tickRefresher = firstTickRead ? buildDaemonReadRefresher({

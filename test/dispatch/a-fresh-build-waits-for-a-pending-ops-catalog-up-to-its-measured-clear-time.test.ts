@@ -646,6 +646,37 @@ test("disabling ops during the review clock handoff still offers public work in 
   }
 });
 
+test("initial admission re-offers public work when a supplemental ops pick is revoked at launch", async (t) => {
+  for (const learned of [true, false]) {
+    await t.test(learned ? "learned wait" : "zero-bound control", async () => {
+      let observation: OpsTaskDispatchRead = PENDING;
+      let projected = false;
+      let tick = 0;
+      const startsAt: number[] = [];
+      const result = await dispatch({
+        history: learned ? HISTORY : [],
+        ops: () => observation,
+        onLog: step => {
+          if (step === "daemon.tick") tick++;
+          if (step === "dispatch.refill_bound") observation = OFF;
+        },
+        onStart: async () => { startsAt.push(tick); },
+        deps: {
+          refreshMergedForRefill: async () => assert.fail("the original public projection is still available"),
+          refreshMergedAsync: async currentPlan => {
+            projected ||= currentPlan?.byId.has(OPS) ?? false;
+            if (observation === PENDING) observation = COMPOSED;
+            return () => false;
+          },
+        },
+      });
+      assert.equal(projected, learned);
+      assert.deepEqual(result.starts.map(row => row.id), [PUBLIC]);
+      assert.deepEqual(startsAt, [1]);
+    });
+  }
+});
+
 test("a refill projects a newly composed catalog instead of reusing the public merge cache", { timeout: 5_000 }, async (t) => {
   const dependencyId = "W1-T9007";
   const ops = catalog([OPS, 0.2], [dependencyId, 5]);

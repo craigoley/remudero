@@ -1671,7 +1671,7 @@ export interface DaemonDeps {
   /** Catalog reselection refreshes dispatch eligibility while preserving the tick's published review generation. */
   refreshMergedAsync?: (plan?: Plan, purpose?: "catalog-reselection") => Promise<MergedSet>;
   /** Discard the supplemental catalog projection when selection returns to public work. */
-  restorePublicDispatchProjection?: () => void;
+  restorePublicDispatchProjection?: () => MergedSet | void;
   /** W1-T14893: the lane refill's merged-set read, which may reuse the tick read published moments ago; absent, the refill reads through `refreshMergedAsync`. */
   refreshMergedForRefill?: (plan?: Plan) => Promise<MergedSet>;
   /** W1-T14644: where the last refreshMerged read's projection spent its time, handed over once; undefined when it measured nothing. */
@@ -4841,8 +4841,8 @@ export type LanePoolControl<R = unknown, T = { id: string }> = {
   /** W1-T13695: set by the pool. Offers one of those lanes a promised task, counted as a refill while `decide` resolves;
    *  the task starts through `admit` as a refill does. False, and `decide` is never called, for any other lane. */
   offer?: (lane: number, decide: () => Promise<T | undefined>, after?: (started: boolean) => void) => boolean;
-  /** W1-T15171: set by the caller. A refill `admit` refused may hand its lane a promised re-decision, counted as a
-   *  refill while it resolves; undefined retires the lane as before. */
+  /** A refused admission may give its lane a promised re-decision. It passes through the refill gates;
+   *  undefined retires the lane. */
   readmit?: (task: T, lane: number) => Promise<T | undefined> | undefined;
 };
 
@@ -4902,6 +4902,7 @@ export function runLanePool<T extends { id: string }, R>(
     let detachable: ((id: string) => boolean) | undefined;
     // W1-T13695: lanes past the first wave that an offer is deciding or started; `done` once the pool resolved.
     const grown = new Set<number>();
+    const readmitting = new Set<number>();
     let done = false;
     return new Promise<LanePoolOutcome<T, R>>((resolve) => {
       const finishIfIdle = (): void => {
@@ -4958,15 +4959,17 @@ export function runLanePool<T extends { id: string }, R>(
         });
         if (fault || externalFault) finishIfIdle();
       };
-      const readmit = (lane: number, task: T, isRefill: boolean): void => {
-        const again = isRefill ? control?.readmit?.(task, lane) : undefined;
+      const readmit = (lane: number, task: T): void => {
+        const again = control?.readmit?.(task, lane);
         if (again === undefined) return finishIfIdle();
+        readmitting.add(lane);
         refilling++;
         void again.then(
           (value): PromiseSettledResult<T | undefined> => ({ status: "fulfilled", value }),
           (reason: unknown): PromiseSettledResult<T | undefined> => ({ status: "rejected", reason }),
         ).then((proposal) => {
           if (detaching || fault || externalFault) return; // as a promised refill: no late start once starts closed
+          readmitting.delete(lane);
           refilling--;
           if (proposal.status === "rejected") return fail(task, lane, "refill", proposal.reason);
           take(lane, proposal.value, true);
@@ -4975,10 +4978,11 @@ export function runLanePool<T extends { id: string }, R>(
       const take = (lane: number, task: T | undefined, isRefill: boolean): void => {
         if (detaching || fault || externalFault || task === undefined) return finishIfIdle();
         const occupied = (control?.occupied?.get(task) ?? control?.occupied?.get(task.id));
-        try { if (!occupied && admit && !admit(task, lane, isRefill)) return readmit(lane, task, isRefill); }
+        try { if (!occupied && admit && !admit(task, lane, isRefill)) return readmit(lane, task); }
         catch (reason) { /* Retain the admission failure in the pool's first-fault envelope. */ return fail(task, lane, "admit", reason); }
         if (fault || externalFault) return finishIfIdle();
         const i = tasks.push(task) - 1;
+        if (lane >= initial.length) grown.add(lane);
         active++;
         owned.set(i, task.id);
         lanes.inFlight++;
@@ -4995,7 +4999,7 @@ export function runLanePool<T extends { id: string }, R>(
       if (control) control.unstarted = (laneCount) => {
         const free: number[] = [];
         if (done || initializing || detaching || fault || externalFault) return free;
-        for (let lane = initial.length; lane < laneCount; lane++) if (!grown.has(lane)) free.push(lane);
+        for (let lane = initial.length; lane < laneCount; lane++) if (!grown.has(lane) && !readmitting.has(lane)) free.push(lane);
         return free;
       };
       if (control) control.offer = (lane, decide, after) => {
@@ -10364,7 +10368,7 @@ export async function runDaemon(
     const refillProposals = new Set<Task>();
     // W1-T15171: an expedite proposal the start recheck refused, kept for the pool's readmit to park its lane.
     const refusedExpedites = new WeakMap<Task, { finished: Task; reason: string }>();
-    const revokedRefills = new WeakMap<Task, Task>();
+    const revokedAdmissions = new WeakMap<Task, { finished?: Task; grow?: LaneGrow; isMerged?: MergedSet }>();
     let newBuildHeld = false;
     let refillClosed: string | undefined;
     let phaseApiWindow = apiWindowHoldState;
@@ -10486,7 +10490,7 @@ export async function runDaemon(
     };
     type RefillExpediteCheck = { allowed: boolean; launchCount: number; timing: ReturnType<typeof dispatchSelectionTiming> };
     const decideRefill = (lane: number, finished: Task | undefined, grow?: LaneGrow,
-      expediteCheck?: RefillExpediteCheck, publicOnly = false): Task | undefined | Promise<Task | undefined> => {
+      expediteCheck?: RefillExpediteCheck, publicFallback?: { isMerged?: MergedSet }): Task | undefined | Promise<Task | undefined> => {
       const timing = expediteCheck?.timing ?? dispatchSelectionTiming("lane-refill", selectionTimingClock, timingSink);
       const phaseAgeMs = daemonClock.now() - dispatchPhaseStartedAtMs;
       const phaseBound = !refillClosed && phaseBoundHolds() ? "phase bound" : undefined;
@@ -10507,7 +10511,7 @@ export async function runDaemon(
       if (wip && expediteCheck === undefined && deps.readExpeditePastWipHistory) {
         const launchCount = expediteLaunchCount;
         return timing.probe("canExpeditePastWip", () => canExpeditePastWip(wip, plan, expediteDeps))
-          .then((allowed) => decideRefill(lane, finished, grow, { allowed, launchCount, timing }, publicOnly));
+          .then((allowed) => decideRefill(lane, finished, grow, { allowed, launchCount, timing }, publicFallback));
       }
       const expediteRefill = wip !== undefined && expediteCheck?.allowed === true &&
         expediteCheck.launchCount === expediteLaunchCount ? expediteCheck : undefined;
@@ -10565,7 +10569,7 @@ export async function runDaemon(
         let refillPublicPlan = plan;
         let refillReselectionPlan: Plan | undefined;
         let revalidateRefillCatalog = false;
-        let refillCatalogRevoked = publicOnly;
+        let publicRefillFallback = publicFallback;
         let withheldForOps: Task | undefined;
         let boardUnreadable = false;
         let flowHold: ReturnType<typeof enforceBuildShare>["flowHold"];
@@ -10576,8 +10580,7 @@ export async function runDaemon(
         const decide = (snapshot: { plan: Plan; isMerged: MergedSet }, live: Awaited<ReturnType<typeof prefetchLive>> | undefined,
           closedRows: string | undefined): void => {
           if (revalidateRefillCatalog && readRevokedOpsCatalog(snapshot.plan)) {
-            deps.restorePublicDispatchProjection?.();
-            refillCatalogRevoked = true;
+            publicRefillFallback = { isMerged: deps.restorePublicDispatchProjection?.() || undefined };
             refillReselectionPlan = refillPublicPlan;
             return;
           }
@@ -10625,7 +10628,7 @@ export async function runDaemon(
           // The same row the tick path writes, for pool tasks only: an occupied lane's own deferral is not a refill's.
           const poolIds = new Set(pool.map((t) => t.id));
           for (const d of fits.serialized) if (poolIds.has(d.task)) log("dispatch.serialized", serializedLedgerPayload(d));
-          if (!refillCatalogRevoked && shouldRefreshOpsPendingWait(refillOpsPendingHold)) {
+          if (!publicRefillFallback && shouldRefreshOpsPendingWait(refillOpsPendingHold)) {
             const latest = captureOpsDispatchPlan(refillPublicPlan);
             refillOpsPendingHold = opsPendingHold;
             if (latest.plan !== snapshot.plan) {
@@ -10748,9 +10751,12 @@ export async function runDaemon(
           try {
             if (selectedPlan === undefined) refillPublicPlan = plan;
             const pendingBeforeCapture = shouldRefreshOpsPendingWait(opsPendingHold) || shouldRefreshOpsPendingWait(batchOpsPendingHold);
-            const refillPlan = selectedPlan ?? (!publicOnly && deps.readOpsTaskDispatch
+            const refillPlan = selectedPlan ?? (!publicRefillFallback && deps.readOpsTaskDispatch
               ? timing.probe("captureOpsDispatchPlan", () => captureOpsDispatchPlan(refillPublicPlan).plan) : refillPublicPlan);
             refillOpsPendingHold = refillPlan === refillPublicPlan ? opsPendingHold : undefined;
+            const restored = publicRefillFallback?.isMerged;
+            if (restored) return deps.readLiveState ? decideLive(refillPlan, restored)
+              : decideThenConclude({ plan: refillPlan, isMerged: restored });
             // W1-T5846: with the async port wired the merged set is read through it, never `refreshMerged`, whose
             // stale-generation fallback (W1-T5762) is a synchronous live read on the event loop. Only a deps
             // object that supplies no async port keeps the synchronous read, and its refill stays synchronous.
@@ -10940,9 +10946,13 @@ export async function runDaemon(
       // keeps the legacy path; no run identity or claim is fabricated for a held private task.
       const admissionSnapshot = refill === undefined ? planForBatch : refill.snapshot.plan;
       if (!opsAdmissionStillCurrent(task, admissionSnapshot)) {
-        if (refill?.supplementalCatalog && refill.finished) {
-          deps.restorePublicDispatchProjection?.();
-          revokedRefills.set(task, refill.finished);
+        const supplemental = refill?.supplementalCatalog ||
+          (!isRefill && publicMergedBeforeRefresh !== undefined && admissionSnapshot !== publicPlanForBatch);
+        if (supplemental) {
+          const restored = deps.restorePublicDispatchProjection?.();
+          const grow = isRefill ? refill?.grow : { target: laneCount, inFlight: inFlightTasks.size };
+          revokedAdmissions.set(task, { finished: refill?.finished, grow,
+            isMerged: restored || (isRefill ? undefined : publicMergedBeforeRefresh) });
         }
         return false;
       }
@@ -11000,10 +11010,10 @@ export async function runDaemon(
     const batchChildren = new Map(occupiedChildren);
     const poolControl: LanePoolControl<RunResult, Task> = { occupied: new Map([...occupiedChildren].map(([task, child]) => [task, child.settled])) };
     poolControl.readmit = (task, lane) => {
-      const revoked = revokedRefills.get(task);
+      const revoked = revokedAdmissions.get(task);
       if (revoked) {
-        revokedRefills.delete(task);
-        return Promise.resolve().then(() => decideRefill(lane, revoked, undefined, undefined, true));
+        revokedAdmissions.delete(task);
+        return Promise.resolve().then(() => decideRefill(lane, revoked.finished, revoked.grow, undefined, { isMerged: revoked.isMerged }));
       }
       const refused = refusedExpedites.get(task);
       if (!refused) return undefined;
