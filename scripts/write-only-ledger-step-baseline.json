@@ -1171,7 +1171,6 @@
     "sweep.plan_round.dispatched",
     "sweep.plan_round.error",
     "sweep.plan_round.merged",
-    "sweep.plan_round.worker",
     "sweep.post_fix_ancestry_unavailable",
     "sweep.post_fix_held",
     "sweep.post_fix_redrive_failed",
@@ -1204,13 +1203,11 @@
     "sweep.repair_filing.error",
     "sweep.repeat_escalate_failed",
     "sweep.replay_pr_excluded",
-    "sweep.resequence_close.dropped",
     "sweep.resequence_close.not_kept",
     "sweep.resequence_close.reversal_failed",
     "sweep.resequence_close.unclaimed",
     "sweep.resequence_close.unreadable",
     "sweep.resequence_close_reverse_failed",
-    "sweep.resequence_close_reversed",
     "sweep.review_evidence_recovery_failed",
     "sweep.review_order_shadow",
     "sweep.review_order_shadow.failed",
@@ -1407,6 +1404,7 @@
   "recordOnly": {
     "plan.not_run": "W1-T15068: the receipt that a plan worker never started (a fleet hold or a retired daemon withheld it), so the lane filed nothing and released its ids. Nothing decides on the row; the next run plans again.",
     "triage.not_run": "W1-T15068: the receipt that a triage worker never started (a fleet hold or a retired daemon withheld it), so the entry stays new and its claim is released. Nothing decides on the row; the next pass triages the entry again.",
+    "sweep.escalation_triage.handoff_retry_failed": "W1-T15408: one evidence row when a retried undo handoff (relabel, comment) is refused again; the owed started receipt stays without a handed_off row, so the next pass retries from the ledger and nothing re-reads this row.",
     "sweep.base_delta_local": "W1-T15390: one evidence row per cut compare list the sweep re-reads from its local checkout (outcome, main, merge base, file count); the replaced list itself feeds the refresh decision, so nothing re-reads the row.",
     "fix.reproduction_check": "W1-T15206 records the proof-named test outcomes on the round, reviewed and base trees. The round_id joins the check to its fix dispatch for comparison with the next review verdict.",
     "inbox.draft_outbox_flush_deferred": "2026-11-29: the draft rung met a busy registry lock while flushing an earlier pass's receipts; they stay in the outbox for the next pass, so nothing re-reads the row.",
@@ -1483,7 +1481,8 @@
     "typecheck.waited_for_worktree": "W1-T15169: a stderr line that one npm run typecheck waited for another of the same worktree, naming the holder pid and the wait; the lock itself decides, and nothing reads the line.",
     "typecheck.worktree_beat_failed": "W1-T15169: a stderr diagnostic that a worktree typecheck lock could not be beaten because it was already released or taken over; the holder runs on, and nothing reads the line.",
     "sweep.full_tail": "2026-11-29: per-step timings of a full pass from runSweep to the inbox draft rung, for an operator's read of where the pass's end spends its time; no code decides on it.",
+    "inbox.drafts_prune_deferred": "2026-11-28: the receipt that the draft rung's orphan prune met a busy proposal registry lock and left the prune to the next pass; the rung goes on drafting, so nothing decides on the row.",
     "wipetest.child_priority_degraded": "The daemon writes this stderr diagnostic when lowering the wipe-test child priority fails. The child still starts, and no controller reads the warning.",
-    "inbox.drafts_prune_deferred": "2026-11-28: the receipt that the draft rung's orphan prune met a busy proposal registry lock and left the prune to the next pass; the rung goes on drafting, so nothing decides on the row."
+    "memory_budget.distance_rank_shadow": "W1-T15397: a shadow row naming where the distance-to-merge order would have put a different start at the head of a process's memory admission queue; nothing decides on it until 24 h of rows are compared (W1-T15398)."
   }
 }
