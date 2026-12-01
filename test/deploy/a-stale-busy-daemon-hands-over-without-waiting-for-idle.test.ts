@@ -67,6 +67,8 @@ async function busyDaemon(input: {
   restartRequest?: { origin: string; codeSha: string };
   scoreLimit?: number;
   reviewAgeMs?: number;
+  captureExit?: boolean;
+  startStandby?: boolean;
 }): Promise<HandoverObservations & { beforeAdvance?: HandoverObservations }> {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15401-`));
   scratch.push(root);
@@ -113,7 +115,12 @@ async function busyDaemon(input: {
     handoff: {
       enabled: () => input.switchOn ?? true,
       headroom: () => input.headroom ?? { ok: true, detail: "fixture: 8 GiB free" },
-      begin: async (sha: string) => { begun.push(sha); return undefined; },
+      begin: async (sha: string) => {
+        begun.push(sha);
+        if (!input.startStandby) return undefined;
+        return { runId: "standby", pid: undefined, slot: { dir: root, sha },
+          ready: async () => true, yieldTo: () => {}, abort: () => assert.fail("the ready standby should not be aborted") };
+      },
     },
     consumeRestartRequest: () => {
       if (!requestAvailable || started.length < 2) return null;
@@ -130,13 +137,12 @@ async function busyDaemon(input: {
     await until(() => (input.settle ?? ((r) => r.some((row) => row.step === "daemon.freshness_decision")))(rows, begun), "the daemon settled");
     observed = { rows: [...rows], begun: [...begun] };
   } finally {
-    stop = input.restartRequest === undefined || observed === undefined;
+    stop = observed === undefined || (input.restartRequest === undefined && !input.captureExit);
     review.resolve();
     for (const [id, settle] of settles) settle.resolve(result(id));
     await run;
   }
-  // The watchdog proof needs to observe preparation and exit, which can run after the request is consumed.
-  return { ...(input.restartRequest ? { rows, begun } : observed), beforeAdvance };
+  return { ...(input.restartRequest || input.captureExit ? { rows, begun } : observed), beforeAdvance };
 }
 
 const firstDecision = (rows: Row[]): Row => rows.find((row) => row.step === "daemon.freshness_decision")!;
@@ -228,6 +234,24 @@ test("W1-T15401 criterion 1: a stale busy daemon hands over once a safe handover
   assert.ok(Number(highDecision.weight) >= Number(highDecision.score_limit), "change pressure reaches the score limit");
   assert.equal(highDecision.action, "restart", "a safe handover takes precedence over the quiet window");
   assert.deepEqual(high.begun, [STALE.newSha]);
+
+  const mixedHistory = Array.from({ length: 21 }, (_, index) => {
+    const pr = index + 1;
+    const start = Date.UTC(2026, 10, 28, 0, pr * 16);
+    return [
+      JSON.stringify({ ts: new Date(start).toISOString(), step: "sweep.review_started", pr_number: pr }),
+      JSON.stringify({ ts: new Date(start + (pr === 21 ? 900_000 : 60_000)).toISOString(),
+        step: "review.posted", pr_url: `https://github.com/craigoley/remudero/pull/${pr}` }),
+    ];
+  }).flat();
+  for (const [startStandby, expectedBound] of [[false, 5_000], [true, 840_000]] as const) {
+    const dispatch = await busyDaemon({ freshness: STALE, history: mixedHistory, reviewAgeMs: 60_900,
+      startStandby, captureExit: true, settle: (_rows, begun) => begun.length > 0 });
+    assert.deepEqual(dispatch.begun, [STALE.newSha]);
+    const drain = dispatch.rows.find((row) => row.step === "daemon.freshness_drain.completed");
+    assert.equal(drain?.started_at, "latch", "the restart was decided during dispatch");
+    assert.equal(drain?.exit_bound_ms, expectedBound, "only a ready standby takes the precise dispatch deadline");
+  }
 
   const cycle = await cycleTopDaemon({ freshness: STALE, loadedCodeSha: STALE.oldSha, detachedFix: true });
   try {

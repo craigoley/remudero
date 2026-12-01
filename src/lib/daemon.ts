@@ -6741,7 +6741,8 @@ export async function runDaemon(
     return { watch, snapshot, release };
   };
   type LatchDrain = { latchAtMs: number; reviews: ReadonlySet<Promise<void>>; detached: number; started: boolean;
-    observation: ReturnType<typeof observeDrain>; done?: true; deadline: DrainDeadline; windowDeadlineMs: number };
+    observation: ReturnType<typeof observeDrain>; done?: true; deadline: DrainDeadline; handoverDeadline?: DrainDeadline;
+    windowDeadlineMs: number };
   // W1-T12231 — THE DRAIN'S TIME LIMIT IS THE PREDICTED END OF THE WORK IN FLIGHT. It was the decision plus
   // `sweepWallClockBoundMs` (~9 min) whatever was in flight, and 2026-11-04..11 the drain gave up 13 reviews and 20 fix
   // rounds (median age 51 min) at it. Now each kind in flight at the decision is predicted as the recycle predicts its
@@ -6857,11 +6858,11 @@ export async function runDaemon(
     sweepEndedEarly ||= stop;
     return stop;
   };
-  const beginLatchDrain = (latchAtMs: number, measuredDeadline?: DrainDeadline): void => {
+  const beginLatchDrain = (latchAtMs: number, handoverDeadline?: DrainDeadline): void => {
     if (latchDrain?.latchAtMs === latchAtMs) return;
     closeDirectMergeAdmissions("freshness_latch");
     const lengths = measuredReviewLength();
-    const deadline = measuredDeadline ?? deriveLatchDrainDeadline(latchAtMs);
+    const deadline = deriveLatchDrainDeadline(latchAtMs);
     // Work admitted after the decision is drained on the exit's own bound, so its window keeps today's limit at least.
     const windowDeadlineMs = Math.max(deadline.deadlineMs, latchAtMs + Math.min(sweepWallClockBoundMs, freshnessMaxDrainWaitMs));
     restartWindow = { deadlineMs: windowDeadlineMs, held: 0, latchAtMs,
@@ -6871,7 +6872,7 @@ export async function runDaemon(
     const observation = observeDrain(latchAtMs, latchAtMs);
     for (const item of restartDrainInventory()) observation.watch(item);
     if (freshnessDecidedAtMs !== undefined) freshnessPhases.decision_to_latch = Math.max(0, latchAtMs - freshnessDecidedAtMs);
-    latchDrain = { latchAtMs, reviews, detached, observation, deadline, windowDeadlineMs,
+    latchDrain = { latchAtMs, reviews, detached, observation, deadline, handoverDeadline, windowDeadlineMs,
       started: reviews.size > 0 || detached > 0 || directMergeOperationsInFlight().length > 0 || inboxDraftBatchesInFlight() > 0 };
     if (latchDrain.started) log("daemon.freshness_drain.started", { started_at: "latch", latched_at: fixedClock(latchAtMs).iso(),
       detached_sweep_actions: detached, in_flight_reviews: reviews.size, waited_on: observation.snapshot(),
@@ -6965,10 +6966,10 @@ export async function runDaemon(
     const reviewsAtExit = inFlightReviewRunsNow();
     const reviewsAtFreshness = reviewsAtExit.length;
     const latchStarted = fromLatch?.started === true ? fromLatch : undefined;
-    const measuredDeadline = measuredExitDrain && {
+    const measuredDeadline = measuredExitDrain && (fromLatch ? measuredExitDrain : {
       ...measuredExitDrain, deadlineMs: Math.max(measuredExitDrain.deadlineMs, exitAtMs + sweepWallClockBoundMs),
-    };
-    const latchDeadline = stepPrefix === "daemon.freshness_drain" ? (fromLatch ?? latchDrain)?.deadline ?? measuredDeadline : undefined;
+    });
+    const latchDeadline = stepPrefix === "daemon.freshness_drain" ? measuredDeadline ?? (fromLatch ?? latchDrain)?.deadline : undefined;
     if (detachedAtFreshness > 0 || reviewsAtFreshness > 0 || directMergesAtFreshness > 0 ||
         inboxDraftBatchesInFlight() > 0 || latchStarted || hasChildrenLeft || pass?.overlapped) {
       const drainStartedAtMs = latchStarted ? latchStarted.latchAtMs : exitAtMs;
@@ -6983,9 +6984,12 @@ export async function runDaemon(
       });
       // Work admitted by an overlapping pass shares the latch's admission window, including work not yet in the
       // inventory; without one, what was in flight at the latch waits for its predicted end (W1-T12231).
-      const latchLeftMs = exitDeadlineAtMs !== undefined ? Math.max(0, exitDeadlineAtMs - exitAtMs)
-        : fromLatch ? Math.max(0, (pass?.overlapped ? fromLatch.windowDeadlineMs : fromLatch.deadline.deadlineMs) - exitAtMs)
-        : measuredDeadline ? measuredDeadline.deadlineMs - exitAtMs : sweepWallClockBoundMs;
+      const existingLatchDeadline = pass?.overlapped ? fromLatch?.windowDeadlineMs : fromLatch?.deadline.deadlineMs;
+      const existingDeadlineAtMs = existingLatchDeadline ?? exitAtMs + sweepWallClockBoundMs;
+      const workDeadlineAtMs = exitDeadlineAtMs ?? (measuredDeadline
+        ? pass?.overlapped ? Math.max(measuredDeadline.deadlineMs, existingDeadlineAtMs) : measuredDeadline.deadlineMs
+        : existingDeadlineAtMs);
+      const latchLeftMs = Math.max(0, workDeadlineAtMs - exitAtMs);
       const seen = new Set(reviewsAtExit);
       const settled = new Set<Promise<void>>();
       const watch = (reviews: Iterable<Promise<void>>): void => {
@@ -7120,7 +7124,7 @@ export async function runDaemon(
   let preparedFreshnessExit: Promise<FreshnessPass> | undefined;
   // W1-T14545: started with the exit's preparation, so the standby boots while this daemon drains.
   let handoffStart: Promise<HandoffAttempt | undefined> | undefined;
-  let cycleTopStandbyReady: Promise<boolean> | undefined;
+  let measuredStandbyReady: Promise<boolean> | undefined;
   let advanceEvidence: { stale_since_ms: number; last_pass_completed_ms: number | null } | undefined;
   const prepareFreshnessExit = async (
     freshness: Extract<DaemonFreshness, { stale: true }>,
@@ -7134,10 +7138,12 @@ export async function runDaemon(
         (deps.loadedCodeSha ?? freshness.oldSha) !== freshness.newSha) {
       handoffStart ??= deps.handoff.begin(freshness.newSha);
     }
-    const plannedExitDrain = dispatchLatchAtMs === undefined && freshness.restartRequest === undefined &&
-      safeHandoverDrain?.newSha === freshness.newSha ? safeHandoverDrain.deadline : undefined;
+    const exitLatch = dispatchLatchAtMs !== undefined && latchDrain?.latchAtMs === dispatchLatchAtMs ? latchDrain : undefined;
+    const plannedExitDrain = dispatchLatchAtMs === undefined
+      ? freshness.restartRequest === undefined && safeHandoverDrain?.newSha === freshness.newSha ? safeHandoverDrain.deadline : undefined
+      : exitLatch?.handoverDeadline;
     if (plannedExitDrain && handoffStart) {
-      cycleTopStandbyReady ??= handoffStart.then((attempt) => attempt?.ready() ?? false);
+      measuredStandbyReady ??= handoffStart.then((attempt) => attempt?.ready() ?? false);
     }
     // Install BEFORE the loop stops, so the relaunched process inherits deps matching the new sha (W1-T151).
     if (freshness.installNeeded) {
@@ -7168,7 +7174,7 @@ export async function runDaemon(
     // With a hand-over started, a ready standby ends the wait for the pass at the latch's drain deadline.
     // W1-T14824 (OPERATOR RULING 2026-11-25 13:52Z, "End it once the standby is ready"): from the drain deadline itself, not
     // the end of the latch's drain window, so a standby that is ready, or becomes ready, past the deadline ends the wait.
-    const latchDeadline = dispatchLatchAtMs !== undefined && latchDrain?.latchAtMs === dispatchLatchAtMs ? latchDrain.deadline.deadlineMs : undefined;
+    const latchDeadline = exitLatch && (plannedExitDrain ?? exitLatch.deadline).deadlineMs;
     if (pendingPass && handoffStart && latchDeadline !== undefined && latchDeadline < pass.limitAtMs!) pass.standbyLimitAtMs = latchDeadline;
     const recordPass = () => {
       if (!pendingPass || freshnessPhases.pre_exit_pass !== undefined) return;
@@ -7183,9 +7189,10 @@ export async function runDaemon(
     // Standby preparation and readiness overlap the sweep and the original cold drain window.
     // Increase the work wait only after the standby can actually take over.
     const coldDeadlineAtMs = daemonClock.now() + sweepWallClockBoundMs;
-    const standbyReady = cycleTopStandbyReady ? await cycleTopStandbyReady : false;
+    const standbyReady = measuredStandbyReady ? await measuredStandbyReady : false;
     await drainBeforeRestart("daemon.freshness_drain", dispatchLatchAtMs, pass,
-      cycleTopStandbyReady && !standbyReady ? coldDeadlineAtMs : undefined, standbyReady ? plannedExitDrain : undefined);
+      dispatchLatchAtMs === undefined && measuredStandbyReady && !standbyReady ? coldDeadlineAtMs : undefined,
+      standbyReady ? plannedExitDrain : undefined);
     return preExitPass;
   };
   const stopForFreshness = async (
@@ -7194,7 +7201,7 @@ export async function runDaemon(
     const preExitPass = await (preparedFreshnessExit ??= prepareFreshnessExit(freshness, dispatchLatchAtMs, advanceSinceMs));
     // W1-T14545: the drain is done; a ready standby takes over, and anything else is today's exit.
     const handoff = handoffStart ? await handoffStart : undefined;
-    const standbyAvailable = cycleTopStandbyReady === undefined || await cycleTopStandbyReady;
+    const standbyAvailable = measuredStandbyReady === undefined || await measuredStandbyReady;
     const handedOff = handoff && standbyAvailable ? await handoff.ready() : false;
     const requested = freshness.restartRequest;
     const detail = requested
