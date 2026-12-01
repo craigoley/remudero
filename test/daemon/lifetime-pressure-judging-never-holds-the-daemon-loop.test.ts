@@ -283,3 +283,33 @@ test("W1-T15435 a bounded run names a judge still running at the stop bound inst
   assert.deepEqual(failed[0]!.tasks, ["A"]);
   assert.equal(failed[0]!.error, "still judging at the 20 ms stop bound; left unjudged");
 });
+
+test("W1-T15435 no console PR action starts while a stop waits for a detached judge", async () => {
+  // Host review 2026-12-01: the judge wait ran before the stop closed the PR action pump, so a review the Console
+  // queued after `rmd stop` (POST /v1/pr-actions) started during the wait. The pump closes first, then the wait.
+  let release!: () => void;
+  let judgeStarted = false;
+  const started: number[] = [];
+  const h = harness({
+    pressured: new Set(["A"]),
+    judge: () => { judgeStarted = true; return new Promise<void>((resolve) => { release = resolve; }); },
+    // The review is queued only once the daemon has recorded its stop, as `rmd stop` then a Console POST would.
+    extra: (rows) => ({
+      pendingPrActions: () => rows.some((row) => row.step === "daemon.stop") ? [{ action: "review", prNumber: 4242, origin: "console", requestedAt: new Date().toISOString() }] as never : [],
+      runPrAction: async (request: { prNumber: number }) => { started.push(request.prNumber); return { outcome: "completed" as const }; },
+      clearPrAction: () => {},
+    }) as Partial<DaemonDeps>,
+  });
+  await waitFor(() => judgeStarted);
+  assert.ok(judgeStarted, "positive control: the judge is running when the stop arrives");
+  const done = h.finish().then(() => true);
+  // The stop is waiting on the judge: give a live pump many intervals to pick up the queued review.
+  await waitFor(() => h.rows.some((row) => row.step === "daemon.stop"));
+  await delay(100);
+  assert.ok(h.rows.some((row) => row.step === "daemon.stop"), "positive control: the stop was recorded");
+  assert.equal(await Promise.race([done, delay(0).then(() => false)]), false, "positive control: the stop is still waiting on the judge");
+  release();
+  await done;
+  assert.deepEqual(started, [], "the review queued after the stop never started");
+  assert.equal(h.rows.some((row) => row.step === "console.pr_action_started"), false);
+});

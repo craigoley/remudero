@@ -6046,7 +6046,10 @@ export async function runDaemon(
     // so a bounded `rmd daemon --max N` never exits under a pending judge and drops its failed row. A restart leaves
     // the judging to its successor (W1-T14788): its selection re-signals every pressured task.
     // The wait shares the stop drain's bound; a judging still running past it is named, never silently cut.
-    if (stopReason !== "stale" && stopReason !== "heap_pressure" && lifetimePressure.judging.size > 0) {
+    // It runs AFTER the owned services close: the PR action pump open during the wait started a Console review queued
+    // after `rmd stop` (host review, 2026-12-01). A failed close still waits, then throws as before.
+    const awaitDetachedJudging = async (): Promise<void> => {
+      if (stopReason === "stale" || stopReason === "heap_pressure" || lifetimePressure.judging.size === 0) return;
       let bound: ReturnType<typeof setTimeout> | undefined;
       const outlived = await Promise.race([
         lifetimePressure.settled().then(() => false),
@@ -6057,8 +6060,9 @@ export async function runDaemon(
       if (outlived) for (const tasks of lifetimePressure.abandon()) report("dispatch.lifetime_pressure.failed", {
         tasks, error: `still judging at the ${sweepWallClockBoundMs} ms stop bound; left unjudged`,
       });
-    }
-    await closeOwnedServices(report);
+    };
+    try { await closeOwnedServices(report); }
+    finally { await awaitDetachedJudging(); }
     if (stopReason === "stopped") {
       if (backgroundSweep) await backgroundSweep;
       // The pump is stopped above, so no new handoff starts; the active one finishes within the review bound.
