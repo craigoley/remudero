@@ -4222,7 +4222,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         try {
           appendLedger(ledgerPath, { ...row, review_mode: mode.kind, ...(attemptId === undefined ? {} : { review_attempt_id: attemptId }) });
         } catch (e) {
-          return String((e as Error)?.message ?? e);
+          const error = String((e as Error)?.message ?? e);
+          return error;
         }
         written.add(attemptId);
         stickyReviewerRowsWritten.set(row, written);
