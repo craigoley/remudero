@@ -486,7 +486,7 @@ export function liveShadowPairPorts(w: { config: Config; ledgerPath: string; rep
       });
       return shadowReviewOutcome(live, model, await readCalibrationAttemptRows(stateDir, attemptId, sinceIso), { code });
     },
-    log: (row) => appendLedger(w.ledgerPath, { run_id: w.runId, task_id: "REVIEW-SHADOW-PAIR", lane: "review", ...row, step: String(row.step) }),
+    log: (row) => appendLedger(w.ledgerPath, { run_id: w.runId, task_id: "REVIEWER-CALIBRATION", lane: "review", ...row, step: String(row.step) }),
     clock: systemClock,
   };
 }
