@@ -82,6 +82,13 @@ function rotated(rows: readonly Row[], onAppend = false): Row[] {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+/** The same history with each merge credited by sweep credit backfill (`verdict.merged`, no merged_at) and no pr.terminal
+ *  yet, the receipts last so the final one's append starts the rotation, as production's credit backfill can. */
+const creditedBeforeTerminal = (rows: readonly Row[]): Row[] => [
+  ...rows.filter(r => r.step !== "pr.terminal"),
+  ...rows.filter(r => r.step === "pr.terminal").map(r => ({ ts: r.ts, run_id: "r", task_id: `W1-T${String(r.pr_number)}`,
+    step: "verdict.merged", verdict: "merged", pr_number: r.pr_number, pr_url: r.pr_url, source: "sweep.credit_backfill" })),
+];
 const range = (n: number, unit: number) => Array.from({ length: n }, (_, i) => (i + 1) * unit);
 const sloInput = (blocker: blockers.PrBlocker, blockerAgeMs: number, deadlineMs: number | undefined): blockers.SloRungInput => ({
   blocker, owner: blockers.PR_BLOCKER_OWNERS[blocker], reasonClass: "other", blockerAgeMs, rungHistory: [], nowMs: NOW,
@@ -156,6 +163,23 @@ test("W1-T15382 criterion 1: each blocker class's deadline is the p95 of its own
     "a rotation started by the terminal append keeps awaiting-ci's own 5-minute p95, though the sweep summarized nothing");
   const slo = blockers.decideSloRung(sloInput("awaiting-ci", 10 * MIN, blockers.blockerDeadlineMs(unsummarizedDwell, "awaiting-ci")));
   assert.equal(slo.rung, "refresh", "a ten-minute awaiting-ci hold is past its class's measured dwell and takes its rung");
+  // Credit backfill can record the merge (verdict.merged) and start the rotation before any pr.terminal arrives; carry
+  // prunes the polls on that receipt alone, so the receipt ends each PR's open episode and the rotation summarizes it.
+  // The twentieth awaiting-ci PR merges while still awaiting CI: no later blocker row clears it, only the merge does.
+  const mergedInCi = unsummarized.filter(r => !(r.pr_number === 419 && r.step === "sweep.disposed" && r.blocker === "awaiting-arm"));
+  assert.equal(blockers.blockerDwellFromLedger(mergedInCi.filter(r => r.step !== "pr.terminal")).get("awaiting-ci")?.length, 19,
+    "setup sanity: before the merge is recorded the twentieth episode is still open");
+  const onCredit = rotated(creditedBeforeTerminal(mergedInCi), true);
+  assert.equal(onCredit.some(r => r.step === "pr.terminal"), false, "setup sanity: no pr.terminal row was written");
+  assert.ok(onCredit.filter(r => r.step === "sweep.disposed").length < mergedInCi.filter(r => r.step === "sweep.disposed").length,
+    "setup sanity: carry pruned the merged PRs' polls in the rotation the verdict.merged append started");
+  const creditDwell = blockers.blockerDwellFromLedger(onCredit);
+  assert.equal(creditDwell.get("awaiting-ci")?.length, 20,
+    "all twenty awaiting-ci episodes survive the rotation, the one the merge receipt ended among them");
+  assert.equal(blockers.blockerDeadlineMs(creditDwell, "awaiting-ci"), 5 * MIN,
+    "a rotation started by a credit-backfill merge keeps awaiting-ci's own 5-minute p95");
+  assert.equal(blockers.decideSloRung(sloInput("awaiting-ci", 10 * MIN, blockers.blockerDeadlineMs(creditDwell, "awaiting-ci"))).rung,
+    "refresh", "and a ten-minute awaiting-ci hold still takes its rung");
 });
 
 test("W1-T15382 criterion 2: a cold class falls back to the pooled p95, never a literal", () => {
@@ -210,6 +234,15 @@ test("W1-T15382 criterion 2: a cold class falls back to the pooled p95, never a 
   assert.equal(blockers.blockerDeadlineMs(rotatedBare, "conflict"), 100 * MIN, "a cold class still reads the pooled p95 after the rotation");
   const coldRung = blockers.decideSloRung(sloInput("conflict", 10 * MIN, blockers.blockerDeadlineMs(rotatedBare, "conflict")));
   assert.equal(coldRung.deadlineMs, 100 * MIN, "the ten-minute conflict is judged against a measured deadline, not unmeasured");
+  // One five-minute awaiting-ci episode, its merge credited by backfill before any pr.terminal, the receipt's append
+  // rotating the ledger: the pool keeps that episode (and the one-minute awaiting-arm episode the merge ended).
+  const lone = creditedBeforeTerminal(mergedHistory("awaiting-ci", [5 * MIN], 800, false));
+  const loneDwell = blockers.blockerDwellFromLedger(rotated(lone, true));
+  assert.deepEqual([loneDwell.get("awaiting-ci"), loneDwell.get("awaiting-arm")], [[5 * MIN], [MIN]],
+    "the merge receipt ended the open episode and the rotation summarized both");
+  const loneRung = blockers.decideSloRung(sloInput("conflict", 10 * MIN, blockers.blockerDeadlineMs(loneDwell, "conflict")));
+  assert.equal(loneRung.deadlineMs, 5 * MIN, "a cold ten-minute conflict reads the pooled p95, not an unmeasured deadline");
+  assert.equal(loneRung.rung, "refresh", "and takes its rung");
 });
 
 test("W1-T15382 criterion 3: adaptive WIP and the sweep rung read one dwell deadline", () => {

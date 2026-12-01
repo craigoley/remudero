@@ -34,7 +34,7 @@ import { isHolderStale, reclaimStaleLock, writeAtomic, type FileIdentity } from 
 import { LEDGER_CARRIED_PREFIX_SUFFIX, LEDGER_FILENAME, LEDGER_RETAINED_STEPS_SUFFIX } from "./ledger-path.js";
 import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
-import { PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers, PR_TERMINAL_STEP, pruneCarriedRows } from "./ledger-carry.js";
+import { isMergedLedgerRow, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers, PR_TERMINAL_STEP, pruneCarriedRows } from "./ledger-carry.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
 import { WORKER_SCOPE_ENV, readGardenerOrigin } from "./worker-containment.js";
 import {
@@ -1587,7 +1587,7 @@ const parsedMs = (value: unknown): number => (typeof value === "string" ? Date.p
 
 /** W1-T15382 — every PR's dwell episodes in `lines`. An episode runs from its blocker's first row (its `blocker_since`
  *  when recorded) until a row names another blocker or the PR ends; a head change can restart a PR's age clock without
- *  clearing its class. A row naming another blocker ends the episode at THAT blocker's `blocker_since` (when it began),
+ *  clearing its class; a recorded merge (`verdict.merged`) ends it even before its pr.terminal row arrives. A row naming another blocker ends the episode at THAT blocker's `blocker_since` (when it began),
  *  never at the poll that happens to survive a rotation. {@link BLOCKER_CLEARED_STEP} rows are cleared episodes as
  *  written; a derived episode with the same key is the same episode. `open` holds each PR's episode still running. */
 export interface BlockerEpisodes<B extends string = string> {
@@ -1598,6 +1598,7 @@ export function blockerEpisodes<B extends string>(lines: readonly Record<string,
   const cleared = new Map<string, BlockerEpisode<B>>();
   const summarized = new Set<string>();
   const open = new Map<number, BlockerEpisode<B>>();
+  const mergeRecordedAt = new Map<number, number>();
   const clear = (pr: number, endMs: number, endedBy: "blocker" | "terminal") => {
     const episode = open.get(pr);
     open.delete(pr);
@@ -1621,6 +1622,15 @@ export function blockerEpisodes<B extends string>(lines: readonly Record<string,
     if (row.step === PR_TERMINAL_STEP) {
       const endedAt = parsedMs(row.state === "merged" ? row.merged_at : row.closed_at);
       clear(row.pr_number, Number.isFinite(endedAt) && endedAt <= atMs ? endedAt : atMs, "terminal");
+      mergeRecordedAt.delete(row.pr_number);
+      continue;
+    }
+    if (isMergedLedgerRow(row)) {
+      // A merge recorded before its pr.terminal (credit backfill's verdict.merged) is already enough for carry to prune
+      // the PR's polls, so it ends the episode too; a later pr.terminal's merged_at, when it arrives, is the sharper end.
+      const endedAt = parsedMs(row.merged_at);
+      const endMs = Number.isFinite(endedAt) && endedAt <= atMs ? endedAt : atMs;
+      if (!(endMs >= (mergeRecordedAt.get(row.pr_number) ?? Infinity))) mergeRecordedAt.set(row.pr_number, endMs);
       continue;
     }
     if (row.step !== "sweep.disposed" || !isBlocker(row.blocker)) continue;
@@ -1633,6 +1643,7 @@ export function blockerEpisodes<B extends string>(lines: readonly Record<string,
     if (current) clear(row.pr_number, startMs >= current.startMs ? startMs : atMs, "blocker");
     open.set(row.pr_number, { pr: row.pr_number, blocker, startMs });
   }
+  for (const [pr, endMs] of mergeRecordedAt) if (endMs >= (open.get(pr)?.startMs ?? Infinity)) clear(pr, endMs, "terminal");
   for (const key of summarized) {
     const episode = cleared.get(key)!;
     if (open.get(episode.pr) !== undefined && blockerEpisodeKey(open.get(episode.pr)!) === key) open.delete(episode.pr);
