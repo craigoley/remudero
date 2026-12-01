@@ -36,6 +36,7 @@ FANOTIFY_METADATA_VERSION = 3
 REQUEST_TIMEOUT = 1
 CLIENT_TIMEOUT = 10
 MESSAGE_LIMIT = 65536
+WATCH_LIMIT = 128
 
 
 def checked_path(path):
@@ -46,6 +47,10 @@ def checked_path(path):
 
 def inode(stat):
     return stat.st_dev, stat.st_ino
+
+
+def queue_name(key):
+    return f"cpu-weight-{key[0]}-{key[1]}"
 
 
 def write_json(path, data):
@@ -197,52 +202,79 @@ class Observer:
         ]
         self.watches = {}
         self.revisions = {}
+        self.queues = {}
         self.pid = os.getpid()
         self.pending_write = None
-        inherited = (os.environ.get("LISTEN_PID") == str(self.pid)
-                     and os.environ.get("LISTEN_FDS") == "1"
-                     and os.environ.get("LISTEN_FDNAMES") == "cpu-weights")
-        if inherited:
-            self.fd = 3
-            os.set_inheritable(self.fd, False)
-            self.restore()
-        else:
-            self.fd = self.libc.fanotify_init(FAN_CLOEXEC | FAN_NONBLOCK, os.O_RDONLY | os.O_CLOEXEC)
-            if self.fd < 0:
-                raise OSError(ctypes.get_errno(), "fanotify_init")
-            # The manager holds the live queue even while this process is stopped.
-            notify(b"FDSTORE=1\nFDNAME=cpu-weights", self.fd)
+        inherited = {}
+        if os.environ.get("LISTEN_PID") == str(self.pid):
+            count = int(os.environ.get("LISTEN_FDS", "0"))
+            names = os.environ.get("LISTEN_FDNAMES", "").split(":") if count else []
+            if count != len(names) or count > WATCH_LIMIT:
+                raise ValueError("unexpected CPU observer descriptor store")
+            for fd, name in enumerate(names, 3):
+                os.set_inheritable(fd, False)
+                inherited[name] = fd
+        self.restore(inherited)
+        for name, fd in inherited.items():
+            self.release_queue(name, fd)
         self.persist()
 
-    def restore(self):
+    def restore(self, inherited):
         try:
             saved = json.loads(self.state_path.read_text())
         except FileNotFoundError:
             return
-        protected = {tuple(key) for key in saved.get("protected", [])}
-        pending = saved.get("pending_write")
-        keep_pending = pending is not None and (saved["complete"] or tuple(pending[2]) in protected)
-        self.pending_write = pending if keep_pending else None
+        interrupted = tuple(saved["interrupted"]) if saved.get("interrupted") else None
         for path, device, number, revision in saved["watches"]:
             key = (device, number)
-            self.watches[checked_path(path)] = key
-            self.revisions[key] = revision if saved["complete"] or key in protected else uuid.uuid4().hex
+            fd = inherited.pop(queue_name(key), None)
+            if fd is not None:
+                self.watches[checked_path(path)] = key
+                self.queues[key] = fd
+                self.revisions[key] = uuid.uuid4().hex if key == interrupted else revision
+        self.pending_write = None
+        pending = saved.get("pending_write")
+        if pending is not None and tuple(pending[2]) in self.queues and tuple(pending[2]) != interrupted:
+            self.pending_write = pending
 
-    def persist(self, complete=True, protected=()):
+    def persist(self, interrupted=None):
         if self.state_path is None:
             return
-        data = {
-            "complete": complete,
+        write_json(self.state_path, {
+            "interrupted": interrupted,
             "pending_write": self.pending_write,
-            "protected": list(protected),
             "watches": [[str(path), *key, self.revisions[key]] for path, key in self.watches.items()],
-        }
-        write_json(self.state_path, data)
+        })
 
-    def invalidate(self):
-        self.pending_write = None
-        for key in self.revisions:
-            self.revisions[key] = uuid.uuid4().hex
+    def invalidate(self, key):
+        if self.pending_write is not None and tuple(self.pending_write[2]) == key:
+            self.pending_write = None
+        self.revisions[key] = uuid.uuid4().hex
+
+    @staticmethod
+    def release_queue(name, fd):
+        try:
+            notify(f"FDSTOREREMOVE=1\nFDNAME={name}".encode("ascii"))
+        finally:
+            os.close(fd)
+
+    def watch(self, path, key):
+        fd = self.libc.fanotify_init(FAN_CLOEXEC | FAN_NONBLOCK, os.O_RDONLY | os.O_CLOEXEC)
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), "fanotify_init")
+        try:
+            if self.libc.fanotify_mark(fd, 1, FAN_MODIFY, -100, os.fsencode(path)) < 0:
+                raise OSError(ctypes.get_errno(), "fanotify_mark")
+            if inode(path.stat()) != key:
+                raise ValueError("CPU weight replaced while establishing its watch")
+            notify(f"FDSTORE=1\nFDNAME={queue_name(key)}".encode("ascii"), fd)
+        except (OSError, ValueError):
+            os.close(fd)
+            raise
+        self.watches[path] = key
+        self.queues[key] = fd
+        self.revisions[key] = uuid.uuid4().hex
+        self.persist()
 
     def tuner_event(self, writer, key):
         pending = self.pending_write
@@ -255,33 +287,32 @@ class Observer:
                 return True
         return writer == self.pid
 
-    def drain(self, protected=()):
-        if not select.select([self.fd], [], [], 0)[0]:
+    def drain(self, key, guarded=False):
+        fd = self.queues[key]
+        if not select.select([fd], [], [], 0)[0]:
             return
-        # An interrupted read can lose events it dequeued. Keep a revision only
-        # for inodes fenced against operators since the last completed drain.
-        # Writes after a crash releases the fence queue for the next observer.
-        self.persist(complete=False, protected=protected)
+        # A consumed event may be lost if this process is killed before it can
+        # record its result. Only this inode has events on this queue. When
+        # fenced, no operator can write this inode until the process exits.
+        if not guarded:
+            self.persist(interrupted=key)
         while True:
             try:
-                events = os.read(self.fd, 65536)
+                events = os.read(fd, 65536)
             except BlockingIOError:
                 self.persist()
                 return
             offset = 0
             while offset < len(events):
-                length, version, _, _, mask, fd, writer = EVENT.unpack_from(events, offset)
+                length, version, _, _, mask, event_fd, writer = EVENT.unpack_from(events, offset)
                 offset += length
                 try:
-                    if version != FANOTIFY_METADATA_VERSION or mask & FAN_Q_OVERFLOW or fd < 0:
-                        self.invalidate()
-                    else:
-                        key = inode(os.fstat(fd))
-                        if not self.tuner_event(writer, key) and key in self.revisions:
-                            self.revisions[key] = uuid.uuid4().hex
+                    if (version != FANOTIFY_METADATA_VERSION or mask & FAN_Q_OVERFLOW or event_fd < 0
+                            or inode(os.fstat(event_fd)) != key or not self.tuner_event(writer, key)):
+                        self.invalidate(key)
                 finally:
-                    if fd >= 0:
-                        os.close(fd)
+                    if event_fd >= 0:
+                        os.close(event_fd)
 
     def observe(self, path):
         for watched, key in list(self.watches.items()):
@@ -290,17 +321,17 @@ class Observer:
             except FileNotFoundError:
                 still_present = False
             if not still_present:
+                self.release_queue(queue_name(key), self.queues.pop(key))
                 del self.watches[watched]
-                self.revisions.pop(key, None)
+                del self.revisions[key]
+                if self.pending_write is not None and tuple(self.pending_write[2]) == key:
+                    self.pending_write = None
+                self.persist()
 
         key = inode(path.stat())
         if path not in self.watches:
-            if self.libc.fanotify_mark(self.fd, 1, FAN_MODIFY, -100, os.fsencode(path)) < 0:
-                raise OSError(ctypes.get_errno(), "fanotify_mark")
-            self.watches[path] = key
-            self.revisions[key] = uuid.uuid4().hex
-            self.persist()
-        self.drain()
+            self.watch(path, key)
+        self.drain(key)
         return self.revisions[key]
 
     @contextmanager
@@ -366,7 +397,7 @@ class Observer:
         if inode(path.stat()) != key or self.revisions.get(key) != revision or int(weight.read()) != expected:
             raise ValueError("CPU weight or writer revision changed")
 
-    def write_guarded(self, path, weight, key, revision, expected, target, protected):
+    def write_guarded(self, path, weight, key, revision, expected, target):
         self.require_weight(path, weight, key, revision, expected)
         # Retain the writer and inode before it can put an event on the stored queue.
         self.pending_write = [self.pid, process_start(self.pid), key]
@@ -374,7 +405,7 @@ class Observer:
         try:
             weight.seek(0)
             weight.write(f"{target}\n".encode("ascii"))
-            self.drain(protected)
+            self.drain(key, guarded=True)
             self.require_weight(path, weight, key, revision, target)
         finally:
             if self.pending_write is not None:
@@ -387,7 +418,7 @@ class Observer:
         with self.guarded_weights([path]) as (opened, keys):
             if self.observe(path) != revision:
                 raise ValueError("CPU weight changed before write")
-            self.write_guarded(path, opened[path], keys[path], revision, expected, target, (keys[path],))
+            self.write_guarded(path, opened[path], keys[path], revision, expected, target)
 
     def apply_weights(self, paths, revisions, live, targets):
         changed = [i for i in range(len(paths)) if targets[i] != live[i]]
@@ -395,15 +426,14 @@ class Observer:
             return
         with self.guarded_weights(paths) as (opened, keys):
             # Any event queued before the fence can be external. Consume it
-            # before deciding which revisions are safe to retain on interruption.
-            self.drain()
+            # before deciding which revisions are safe to use for this batch.
             for path, revision, expected in zip(paths, revisions, live):
+                self.drain(keys[path])
                 self.require_weight(path, opened[path], keys[path], revision, expected)
-            protected = tuple(keys.values())
 
             def write_at(i, expected, target):
                 path = paths[i]
-                self.write_guarded(path, opened[path], keys[path], revisions[i], expected, target, protected)
+                self.write_guarded(path, opened[path], keys[path], revisions[i], expected, target)
 
             attempted = []
             try:
@@ -541,7 +571,7 @@ def start(uid):
         command = [
             "systemd-run", "--quiet", f"--unit={unit}", "--service-type=notify",
             f"--property=RuntimeDirectory={unit}", "--property=RuntimeDirectoryPreserve=yes",
-            "--property=FileDescriptorStoreMax=1", "--property=FileDescriptorStorePreserve=yes",
+            f"--property=FileDescriptorStoreMax={WATCH_LIMIT}", "--property=FileDescriptorStorePreserve=yes",
             "--property=NotifyAccess=main", "--property=NoNewPrivileges=yes",
             "--property=RestrictAddressFamilies=AF_UNIX",
             "--property=CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_CHOWN CAP_DAC_OVERRIDE",

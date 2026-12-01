@@ -129,7 +129,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     '        revision = uuid.uuid4().hex',
     '        record.write_text(json.dumps([revision, stamp(path)]))',
     '    return revision',
-    'def write(path, weight, key, revision, expected, target, protected):',
+    'def write(path, weight, key, revision, expected, target):',
     '    if revision != observe(path) or expected != int(path.read_text()):',
     '        raise ValueError("weight or revision changed")',
     '    if Path(os.environ["RMD_TEST_REFUSE_CPU_INCREASE"]).exists() and target == 101:',
@@ -147,7 +147,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     '        raise ValueError("weight or revision changed")',
     'observer.observe, observer.write_guarded = observe, write',
     'observer.guarded_weights, observer.require_weight = guarded_weights, require_weight',
-    'observer.drain = lambda: None',
+    'observer.drain = lambda key: None',
     'ownership = Path(os.environ["RMD_TEST_OBSERVER_OWNERSHIP"])',
     'fleet = [(Path(path), name) for path, name in zip(items[::2], items[1::2])]',
     'print(*observer.reconcile(ownership, fleet, ledger))',
@@ -166,6 +166,9 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   }
   function commentOnPrimaryRow() {
     writeFileSync(registry, readFileSync(registry, "utf8").replace("    primary: true", "    primary: true\n# operator note"));
+  }
+  function quotePrimary() {
+    writeFileSync(registry, readFileSync(registry, "utf8").replace("primary: true", 'primary: "true"'));
   }
   function staleRegistry() {
     const oldRoots = [join(dir, "old-core"), join(dir, "old-console")] as const;
@@ -266,7 +269,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   }
   return {
     allocation, commentOnConsoleHeading, commentOnPrimaryRow, get ledger() { return ledger; }, refuseIncrease, recycleConsole, recyclePrimaryIntoNewMount,
-    mountCoreAtFilesystemRoot, renameConsole, renamePrimary, setOperatorWeight, staleRegistry, tick, weights, writeRawWeight,
+    mountCoreAtFilesystemRoot, quotePrimary, renameConsole, renamePrimary, setOperatorWeight, staleRegistry, tick, weights, writeRawWeight,
   };
 }
 
@@ -508,14 +511,15 @@ test("the resident observer distinguishes writers and invalidates interrupted un
     "observer.pid = os.getpid()",
     "observer.pending_write = None",
     "observer.state_path = None",
-    "observer.fd, put = os.pipe()",
-    "os.set_blocking(observer.fd, False)",
+    "queue, put = os.pipe()",
+    "os.set_blocking(queue, False)",
     "key = module.inode(os.stat(sys.argv[2]))",
+    "observer.queues = {key: queue}",
     "observer.revisions = {key: 'original'}",
     "def event(writer, mask=module.FAN_MODIFY):",
     "    fd = os.open(sys.argv[2], os.O_RDONLY) if mask == module.FAN_MODIFY else -1",
     "    os.write(put, module.EVENT.pack(module.EVENT.size, 3, 0, module.EVENT.size, mask, fd, writer))",
-    "    observer.drain()",
+    "    observer.drain(key)",
     "event(observer.pid)",
     "assert observer.revisions[key] == 'original'",
     "event(observer.pid + 1)",
@@ -530,23 +534,23 @@ test("the resident observer distinguishes writers and invalidates interrupted un
     "restarted = module.Observer.__new__(module.Observer)",
     "restarted.state_path = observer.state_path",
     "restarted.pid = os.getpid()",
-    "restarted.watches, restarted.revisions = {}, {}",
+    "restarted.watches, restarted.revisions, restarted.queues = {}, {}, {}",
     "restarted.pending_write = None",
-    "restarted.restore()",
+    "restarted.restore({module.queue_name(key): queue})",
     "assert restarted.watches == observer.watches",
     "assert restarted.revisions == observer.revisions",
-    "observer.persist(complete=False)",
-    "restarted.restore()",
+    "observer.persist(interrupted=key)",
+    "restarted.restore({module.queue_name(key): queue})",
     "assert restarted.revisions[key] != observer.revisions[key]",
     "prior_pid = 99",
     "observer.pending_write = [prior_pid, 'old-start', key]",
     "observer.persist()",
-    "restarted.restore()",
+    "restarted.restore({module.queue_name(key): queue})",
     "module.process_start = lambda pid: None",
     "assert not restarted.tuner_event(prior_pid, (0, 0))",
     "assert restarted.tuner_event(prior_pid, key)",
     "assert not restarted.tuner_event(prior_pid, key)",
-    "restarted.restore()",
+    "restarted.restore({module.queue_name(key): queue})",
     "module.process_start = lambda pid: 'reused-pid-start'",
     "assert not restarted.tuner_event(prior_pid, key)",
     "observer.pending_write = None",
@@ -578,7 +582,7 @@ test("the resident observer distinguishes writers and invalidates interrupted un
     "observer.write(weight, 'expected', 101, 200)",
     "assert weight.read_text().strip() == '200' and not guard_active",
     "os.close(put)",
-    "os.close(observer.fd)",
+    "os.close(queue)",
   ].join("\n"), OBSERVER, file], { encoding: "utf8" });
 });
 
@@ -612,7 +616,7 @@ test("W1-T15013 criterion 1: a legacy watchdog discovers a custom core launched 
   assert.deepEqual(h.weights(), PROPORTIONAL);
 });
 
-test("W1-T15013 criterion 2: an interrupted guarded drain keeps tuner ownership and still detects a later operator write", (t) => {
+test("W1-T15013 criterion 2: an interrupted event drain keeps other scopes and fenced writes attributable", (t) => {
   const { dir } = ownedFixtureDir(t, "cpu-observer-interrupted-drain");
   execFileSync("python3", ["-I", "-c", `
 import importlib.util
@@ -631,48 +635,71 @@ core.touch()
 console.touch()
 paths = {path: module.inode(path.stat()) for path in (core, console)}
 old_revisions = dict(zip(paths.values(), ("core-old", "console-old")))
-queue, writer = os.pipe()
-os.set_blocking(queue, False)
+pipes = {key: os.pipe() for key in paths.values()}
+for read_fd, _ in pipes.values():
+    os.set_blocking(read_fd, False)
 
 def observer():
     result = module.Observer.__new__(module.Observer)
-    result.fd, result.pid = queue, os.getpid()
+    result.pid = os.getpid()
     result.state_path = root / "watches.json"
-    result.watches, result.revisions, result.pending_write = {}, {}, None
+    result.watches, result.revisions, result.queues, result.pending_write = {}, {}, {}, None
     return result
 
 class Interrupted(BaseException):
     pass
 
-first = observer()
-first.watches, first.revisions = paths, old_revisions.copy()
-first.pending_write = [first.pid, "started", paths[console]]
-os.write(writer, b"queued tuner event")
-original_read = os.read
-def interrupt_read(fd, size):
-    assert original_read(fd, size) == b"queued tuner event"
-    raise Interrupted()
-try:
-    os.read = interrupt_read
-    first.drain(tuple(paths.values()))
-    raise AssertionError("fixture missed the interrupted drain")
-except Interrupted:
-    pass
-finally:
-    os.read = original_read
+def interrupted_drain(path, guarded):
+    first = observer()
+    first.watches, first.revisions = paths, old_revisions.copy()
+    first.queues = {key: pipe[0] for key, pipe in pipes.items()}
+    key = paths[path]
+    if guarded:
+        first.pending_write = [first.pid, "started", key]
+    first.persist()
+    os.write(pipes[key][1], b"queued event")
+    original_read = os.read
+    def interrupt_read(fd, size):
+        assert fd == pipes[key][0] and original_read(fd, size) == b"queued event"
+        raise Interrupted()
+    try:
+        os.read = interrupt_read
+        first.drain(key, guarded=guarded)
+        raise AssertionError("fixture missed the interrupted drain")
+    except Interrupted:
+        pass
+    finally:
+        os.read = original_read
 
-second = observer()
-second.restore()
-assert second.revisions == old_revisions, second.revisions
-assert second.pending_write is not None
+    second = observer()
+    second.restore({module.queue_name(key): pipe[0] for key, pipe in pipes.items()})
+    return second
+
+fenced = interrupted_drain(console, guarded=True)
+assert fenced.revisions == old_revisions and fenced.pending_write is not None
 operator_fd = os.open(console, os.O_RDONLY)
 event = module.EVENT.pack(module.EVENT.size, module.FANOTIFY_METADATA_VERSION, 0, module.EVENT.size,
-                          module.FAN_MODIFY, operator_fd, first.pid + 1)
-os.write(writer, event)
-second.drain()
-assert second.revisions[paths[core]] == old_revisions[paths[core]]
-assert second.revisions[paths[console]] != old_revisions[paths[console]]
-os.close(queue)
-os.close(writer)
+                          module.FAN_MODIFY, operator_fd, fenced.pid + 1)
+os.write(pipes[paths[console]][1], event)
+fenced.drain(paths[console])
+assert fenced.revisions[paths[core]] == old_revisions[paths[core]]
+assert fenced.revisions[paths[console]] != old_revisions[paths[console]]
+
+unfenced = interrupted_drain(core, guarded=False)
+assert unfenced.revisions[paths[core]] != old_revisions[paths[core]]
+assert unfenced.revisions[paths[console]] == old_revisions[paths[console]]
+for pipe in pipes.values():
+    for fd in pipe:
+        os.close(fd)
 `, OBSERVER, dir], { encoding: "utf8" });
+});
+
+test("W1-T15013 criterion 1: a quoted primary flag selects the custom core ledger", async (t) => {
+  const h = host(t);
+  const core = "core-worker";
+  h.renamePrimary(core);
+  h.quotePrimary();
+  await h.allocation("enforce");
+  await h.allocation("shadow", 1, 0, 0, CONSOLE);
+  assert.deepEqual(h.tick(CONSOLE).weights, { [core]: 101, [CONSOLE]: 17, [SERVE]: 303 });
 });

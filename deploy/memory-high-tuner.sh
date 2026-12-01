@@ -288,9 +288,17 @@ mht_cpu_registry_rows() {
     /^[[:space:]]*#/ { next }
     { sub(/[[:space:]]+#.*/, "") }
     /^[^ ]/ || /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { flush(); primary = retired = 0; name = "" }
-    /^    primary:[[:space:]]*true([[:space:]]|$)/ { primary = 1 }
-    /^    retired:[[:space:]]*true([[:space:]]|$)/ { retired = 1 }
-    /^    container_name:/ { name = $2; gsub(/"/, "", name) }
+    /^    (primary|retired|container_name):/ {
+      key = value = $0
+      sub(/:.*/, "", key)
+      sub(/^    /, "", key)
+      sub(/^    [A-Za-z_]+:[[:space:]]*/, "", value)
+      sub(/[[:space:]]+$/, "", value)
+      gsub(/^"|"$/, "", value)
+      if (key == "primary") primary = (value == "true")
+      else if (key == "retired") retired = (value == "true")
+      else name = value
+    }
     END { flush() }
   ' "${registry}"
 }
