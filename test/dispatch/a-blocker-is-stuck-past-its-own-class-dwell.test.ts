@@ -180,6 +180,25 @@ test("W1-T15382 criterion 1: each blocker class's deadline is the p95 of its own
     "a rotation started by a credit-backfill merge keeps awaiting-ci's own 5-minute p95");
   assert.equal(blockers.decideSloRung(sloInput("awaiting-ci", 10 * MIN, blockers.blockerDeadlineMs(creditDwell, "awaiting-ci"))).rung,
     "refresh", "and a ten-minute awaiting-ci hold still takes its rung");
+  // Every row carry prunes a PR's polls on (pruneCarriedRows: a merge in any recorded form, or a closed terminal) ends
+  // the episode the rows were open in, whichever of them the rotation's append is: no append order loses an episode.
+  const openAtEnd = mergedHistory("awaiting-ci", [5 * MIN], 900, false).filter(r => !(r.step === "sweep.disposed" && r.blocker === "awaiting-arm"));
+  const [terminal] = openAtEnd.filter(r => r.step === "pr.terminal");
+  const polls = openAtEnd.filter(r => r.step !== "pr.terminal");
+  const ends: Record<string, Row> = {
+    "pr.terminal merged": terminal!,
+    "pr.terminal closed": { ...terminal!, state: "closed", merged_at: undefined, closed_at: terminal!.merged_at },
+    "verdict.merged": { ts: terminal!.ts, run_id: "r", task_id: "W1-T900", step: "verdict.merged", verdict: "merged", pr_number: 900, pr_url: prUrl(900) },
+    "verdict.merged without pr_number": { ts: terminal!.ts, run_id: "r", task_id: "W1-T900", step: "verdict.merged", verdict: "merged", pr_url: prUrl(900) },
+    "verdict reading merged": { ts: terminal!.ts, run_id: "r", task_id: "W1-T900", step: "verdict", verdict: "merged", pr_url: prUrl(900) },
+  };
+  for (const [name, end] of Object.entries(ends)) {
+    const rows = [...polls, end];
+    assert.ok(pruneCarriedRows(rows.map(json => ({ json, step: json.step as string }))).length < rows.length,
+      `setup sanity: carry prunes the polls on ${name}`);
+    const survived = blockers.blockerDwellFromLedger(rotated(rows, true));
+    assert.deepEqual(survived.get("awaiting-ci"), [6 * MIN], `the episode open at ${name} survives the rotation that row starts`);
+  }
 });
 
 test("W1-T15382 criterion 2: a cold class falls back to the pooled p95, never a literal", () => {

@@ -34,7 +34,9 @@ import { isHolderStale, reclaimStaleLock, writeAtomic, type FileIdentity } from 
 import { LEDGER_CARRIED_PREFIX_SUFFIX, LEDGER_FILENAME, LEDGER_RETAINED_STEPS_SUFFIX } from "./ledger-path.js";
 import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
-import { isMergedLedgerRow, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers, PR_TERMINAL_STEP, pruneCarriedRows } from "./ledger-carry.js";
+import {
+  isMergedLedgerRow, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers, prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows,
+} from "./ledger-carry.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
 import { WORKER_SCOPE_ENV, readGardenerOrigin } from "./worker-containment.js";
 import {
@@ -1593,6 +1595,10 @@ const parsedMs = (value: unknown): number => (typeof value === "string" ? Date.p
 export interface BlockerEpisodes<B extends string = string> {
   cleared: Map<string, BlockerEpisode<B>>; open: Map<number, BlockerEpisode<B>>; summarized: Set<string>;
 }
+const prNumberOfUrl = (prUrl: unknown): number | undefined => {
+  const key = prUrlKey(prUrl);
+  return key === undefined ? undefined : Number(key.slice(key.lastIndexOf("#") + 1));
+};
 export function blockerEpisodes<B extends string>(lines: readonly Record<string, unknown>[],
   isBlocker: (value: unknown) => value is B): BlockerEpisodes<B> {
   const cleared = new Map<string, BlockerEpisode<B>>();
@@ -1607,12 +1613,14 @@ export function blockerEpisodes<B extends string>(lines: readonly Record<string,
     if (!summarized.has(key)) cleared.set(key, { ...episode, endMs, endedBy });
   };
   for (const row of lines) {
-    if (typeof row.pr_number !== "number") continue;
+    // Carry keys a merge by pr_url, and a merge receipt may carry no pr_number: read the number from the url then.
+    const pr = typeof row.pr_number === "number" ? row.pr_number : prNumberOfUrl(row.pr_url);
+    if (pr === undefined) continue;
     if (row.step === BLOCKER_CLEARED_STEP) {
       const startMs = parsedMs(row.blocker_since);
       const endMs = parsedMs(row.cleared_at);
       if (!isBlocker(row.blocker) || !(endMs >= startMs)) continue;
-      const episode: BlockerEpisode<B> = { pr: row.pr_number, blocker: row.blocker, startMs, endMs, endedBy: "summary" };
+      const episode: BlockerEpisode<B> = { pr, blocker: row.blocker, startMs, endMs, endedBy: "summary" };
       summarized.add(blockerEpisodeKey(episode));
       cleared.set(blockerEpisodeKey(episode), episode);
       continue;
@@ -1621,8 +1629,8 @@ export function blockerEpisodes<B extends string>(lines: readonly Record<string,
     if (!Number.isFinite(atMs)) continue;
     if (row.step === PR_TERMINAL_STEP) {
       const endedAt = parsedMs(row.state === "merged" ? row.merged_at : row.closed_at);
-      clear(row.pr_number, Number.isFinite(endedAt) && endedAt <= atMs ? endedAt : atMs, "terminal");
-      mergeRecordedAt.delete(row.pr_number);
+      clear(pr, Number.isFinite(endedAt) && endedAt <= atMs ? endedAt : atMs, "terminal");
+      mergeRecordedAt.delete(pr);
       continue;
     }
     if (isMergedLedgerRow(row)) {
@@ -1630,18 +1638,18 @@ export function blockerEpisodes<B extends string>(lines: readonly Record<string,
       // the PR's polls, so it ends the episode too; a later pr.terminal's merged_at, when it arrives, is the sharper end.
       const endedAt = parsedMs(row.merged_at);
       const endMs = Number.isFinite(endedAt) && endedAt <= atMs ? endedAt : atMs;
-      if (!(endMs >= (mergeRecordedAt.get(row.pr_number) ?? Infinity))) mergeRecordedAt.set(row.pr_number, endMs);
+      if (!(endMs >= (mergeRecordedAt.get(pr) ?? Infinity))) mergeRecordedAt.set(pr, endMs);
       continue;
     }
     if (row.step !== "sweep.disposed" || !isBlocker(row.blocker)) continue;
     const blocker = row.blocker;
-    const current = open.get(row.pr_number);
+    const current = open.get(pr);
     if (current?.blocker === blocker) continue;
     const since = parsedMs(row.blocker_since);
     const startMs = Number.isFinite(since) ? Math.min(atMs, since) : atMs;
     // The next blocker began when its own clock says; a later surviving poll is not when the earlier one cleared.
-    if (current) clear(row.pr_number, startMs >= current.startMs ? startMs : atMs, "blocker");
-    open.set(row.pr_number, { pr: row.pr_number, blocker, startMs });
+    if (current) clear(pr, startMs >= current.startMs ? startMs : atMs, "blocker");
+    open.set(pr, { pr, blocker, startMs });
   }
   for (const [pr, endMs] of mergeRecordedAt) if (endMs >= (open.get(pr)?.startMs ?? Infinity)) clear(pr, endMs, "terminal");
   for (const key of summarized) {
