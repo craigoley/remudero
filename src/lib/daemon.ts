@@ -10071,6 +10071,7 @@ export async function runDaemon(
       const latest = captureOpsDispatchPlan(publicPlanForBatch);
       if (latest.plan !== planForBatch) {
         if (noStart) noStart.tick = undefined;
+        await stopInterphaseReviewClock();
         continue;
       }
     }

@@ -466,6 +466,47 @@ test("an ops catalog published during the tick read beats the public candidate",
   assert.ok(mergedReads.includes(true), "the composed catalog received its own merge eligibility read");
 });
 
+test("a catalog retry closes the interphase review clock from the previous tick", { timeout: 5_000 }, async () => {
+  let closed = false;
+  const wake = createSweepWakeSignal(false, {
+    setTimer: callback => closed ? undefined : setImmediate(callback),
+    clearTimer: handle => clearImmediate(handle as NodeJS.Immediate),
+  });
+  let composed = false;
+  let sentWake = false;
+  let projectingComposedCatalog = false;
+  let sweepsDuringProjection = 0;
+  try {
+    const result = await dispatch({
+      ops: () => composed ? COMPOSED : PENDING,
+      deps: {
+        sleep: () => nextTurn(),
+        checkStop: () => undefined,
+        sleepUntilSweepWake: wake.sleep,
+        acknowledgeSweepWake: wake.acknowledge,
+        sweep: async () => {},
+        sweepLight: async () => { if (projectingComposedCatalog) sweepsDuringProjection++; },
+        refreshMergedAsync: async currentPlan => {
+          if (currentPlan?.byId.has(OPS) && !sentWake) {
+            sentWake = true;
+            projectingComposedCatalog = true;
+            wake.wake();
+            await nextTurn();
+            projectingComposedCatalog = false;
+          }
+          composed = true;
+          return () => false;
+        },
+      },
+    });
+    assert.equal(sweepsDuringProjection, 0, "the discarded tick cannot sweep during the new tick's projection");
+    assert.deepEqual(result.starts.map(row => row.id), [OPS]);
+  } finally {
+    closed = true;
+    wake.close();
+  }
+});
+
 test("a refill projects a newly composed catalog instead of reusing the public merge cache", { timeout: 5_000 }, async (t) => {
   const dependencyId = "W1-T9007";
   const ops = catalog([OPS, 0.2], [dependencyId, 5]);
