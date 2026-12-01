@@ -519,3 +519,35 @@ test("W1-T15406: a rebuild isolating a red child sets aside the whole split and 
   assert.deepEqual(landed.setAside.map(({ path }) => path), group.map(({ relPath }) => relPath));
   assert.match(f.origin.git("show", `${f.branchSha()}:${pathOf(A)}`), /status: queued/);
 });
+
+test("W1-T15406: a split naming one task file twice is refused before anything stages", async () => {
+  const f = fixture();
+  const file = { relPath: pathOf(A), content: shard(A).replace("queued", "blocked"), claim: A, proof: "parent", atomicGroup: "twice" };
+  const result = await landTaskFilesAsync(f.checkout.dir, [file, { ...file, proof: "again" }], { ...f.landingOpts(), stageOnly: true });
+  assert.deepEqual(result.refused.map(({ path, reason }) => [path, reason]),
+    [[file.relPath, "the atomic landing needs distinct task files"], [file.relPath, "the atomic landing needs distinct task files"]]);
+  assert.deepEqual(result.waiting, []);
+  assert.deepEqual(stagedTaskFiles(f.root), []);
+});
+
+test("W1-T15406: an edit staged during a split's preflight keeps the path and refuses the split", async () => {
+  const f = fixture();
+  const id = "W1-T90008";
+  const opts = { ...f.landingOpts(), stageOnly: true };
+  const competing = { relPath: pathOf(A), content: `${shard(A)}  # competing edit\n`, claim: A, proof: "competing" };
+  const group = [
+    { relPath: pathOf(A), content: shard(A).replace("queued", "blocked"), claim: A, proof: "parent" },
+    { relPath: pathOf(id), content: shard(id), claim: id, proof: "child", newFile: true as const },
+  ].map((input) => ({ ...input, atomicGroup: "late" }));
+  const result = await landTaskFilesAsync(f.checkout.dir, group, {
+    ...opts,
+    planPrPreflight: async () => {
+      const edit = await landTaskFilesAsync(f.checkout.dir, [competing], opts);
+      assert.deepEqual(edit.waiting, [competing.relPath]);
+      return GREEN;
+    },
+  });
+  assert.deepEqual(result.refused.map(({ path, reason }) => [path, reason]),
+    group.map(({ relPath }) => [relPath, "another edit of an atomic landing path waits for its landing"]));
+  assert.deepEqual(stagedTaskFiles(f.root).map(({ relPath }) => relPath), [competing.relPath]);
+});
