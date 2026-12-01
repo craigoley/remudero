@@ -237,8 +237,10 @@ test("W1-T15382 criterion 1: each blocker class's deadline is the p95 of its own
 
 test("W1-T15382 criterion 2: a cold class falls back to the pooled p95, never a literal — runSweep takes no rung by age on an unmeasured deadline", async (t) => {
   const f = fixture(t, 24 * 60, [], []);
-  await f.sweep([basePr({ repeatedFixRefusal: "the worker changed nothing" })]);
+  const result = await f.sweep([basePr({ repeatedFixRefusal: "the worker changed nothing" })]);
   assert.equal(f.logs.some(l => l.step === "sweep.slo_rung"), false, "a day-old hold with no cleared dwell anywhere is not ruled stuck by age");
+  assert.match(result.actions[0]!.reason, /deadline is unmeasured/);
+  assert.match(String(f.rows.findLast(r => r.step === "sweep.disposed" && r.pr_number === 8954)?.reason), /deadline is unmeasured/);
   const pooled = fixture(t, 50, [], clearedDwell("conflict", 27, 8000));
   await pooled.sweep([basePr({ repeatedFixRefusal: "the worker changed nothing" })]);
   assert.equal(pooled.logs.find(l => l.step === "sweep.slo_rung")?.extra.rung, "rebuild",

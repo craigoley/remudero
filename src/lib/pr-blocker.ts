@@ -193,11 +193,11 @@ export const BLOCKER_DEADLINE_MIN_EPISODES = Math.ceil(1 / (1 - BLOCKER_DEADLINE
 export type BlockerDwell = ReadonlyMap<PrBlocker, readonly number[]>;
 
 /** W1-T15382 — per PR, an episode runs from its blocker's first row (its `blocker_since` when recorded) until a row
- *  names another blocker, a restarted clock (a new `blocker_since` for the same blocker), or the PR's `pr.terminal`
- *  row. Each such end clears the episode; the episode a PR is still in is open and not counted. */
+ *  names another blocker or the PR ends. A head change can restart the current PR's age clock without
+ *  clearing its blocker class. The episode a PR is still in is open and does not enter the sample. */
 export function blockerDwellFromLedger(lines: readonly Record<string, unknown>[]): Map<PrBlocker, number[]> {
   const dwell = new Map<PrBlocker, number[]>();
-  const open = new Map<number, { blocker: PrBlocker; since?: string; startMs: number }>();
+  const open = new Map<number, { blocker: PrBlocker; startMs: number }>();
   const clear = (pr: number, endMs: number) => {
     const episode = open.get(pr);
     open.delete(pr);
@@ -210,16 +210,19 @@ export function blockerDwellFromLedger(lines: readonly Record<string, unknown>[]
     if (typeof row.pr_number !== "number" || typeof row.ts !== "string") continue;
     const atMs = Date.parse(row.ts);
     if (!Number.isFinite(atMs)) continue;
-    if (row.step === PR_TERMINAL_STEP) { clear(row.pr_number, atMs); continue; }
+    if (row.step === PR_TERMINAL_STEP) {
+      const event = row.state === "merged" ? row.merged_at : row.closed_at;
+      const endedAt = typeof event === "string" ? Date.parse(event) : NaN;
+      clear(row.pr_number, Number.isFinite(endedAt) && endedAt <= atMs ? endedAt : atMs);
+      continue;
+    }
     if (row.step !== "sweep.disposed" || !PR_BLOCKERS.includes(row.blocker as PrBlocker)) continue;
     const blocker = row.blocker as PrBlocker;
-    const since = typeof row.blocker_since === "string" && Number.isFinite(Date.parse(row.blocker_since))
-      ? row.blocker_since : undefined;
     const current = open.get(row.pr_number);
-    if (current?.blocker === blocker && (since === undefined || current.since === undefined || since === current.since)) continue;
-    const startMs = since === undefined ? atMs : Math.min(atMs, Date.parse(since));
-    if (current) clear(row.pr_number, current.blocker === blocker ? startMs : atMs);
-    open.set(row.pr_number, { blocker, startMs, ...(since === undefined ? {} : { since }) });
+    if (current?.blocker === blocker) continue;
+    if (current) clear(row.pr_number, atMs);
+    const since = typeof row.blocker_since === "string" ? Date.parse(row.blocker_since) : NaN;
+    open.set(row.pr_number, { blocker, startMs: Number.isFinite(since) ? Math.min(atMs, since) : atMs });
   }
   return dwell;
 }
@@ -272,8 +275,6 @@ export interface SloRungInput {
   blockerAgeMs: number;
   /** W1-T15382 — {@link blockerDeadlineMs} for this blocker. Undefined is unmeasured: no rung is taken by age. */
   deadlineMs?: number;
-  /** The strike ladder already selected a remedy, or the operator response window has elapsed. */
-  ageQualified?: true;
   /** Every rung row for the task/PR, across heads; the rebuild caps read all of it. */
   rungHistory: readonly SloRungTaken[];
   nowMs: number;
@@ -291,16 +292,14 @@ export function isPastBlockerDeadline(ageMs: number, deadlineMs: number | undefi
   return deadlineMs !== undefined && Number.isFinite(ageMs) && ageMs > deadlineMs;
 }
 
-const pastDeadline = (input: SloRungInput): boolean =>
-  input.ageQualified === true || isPastBlockerDeadline(input.blockerAgeMs, input.deadlineMs);
-
 export const utcDayOf = (ms: number): number => Math.floor(ms / MS_PER_UTC_DAY);
 
-export async function judgeSloRebuild(input: SloRungInput, progressInput: FixProgressInput,
+export async function judgeSloRebuild(input: SloRungInput & { repairAlreadySelected?: true }, progressInput: FixProgressInput,
   judge: FixProgressJudge, log?: (step: string, fields: Record<string, unknown>) => void, held?: string,
 ): Promise<SloRungDecision & { progress?: FixProgressResult }> {
   const prior = decideSloRung(input);
-  if (!pastDeadline(input) || input.unavailable?.includes("rebuild") ||
+  if ((!input.repairAlreadySelected && !isPastBlockerDeadline(input.blockerAgeMs, input.deadlineMs)) ||
+      input.unavailable?.includes("rebuild") ||
       (!SLO_CLIMBING_BLOCKERS.includes(input.blocker) && input.owner !== "NONE") || prior.rung === "refresh") return prior;
   const rebuilds = input.rungHistory.filter(row => row.rung === "rebuild");
   const facts = { ...progressInput, strikesSpent: rebuilds.length, formerCeiling: MAX_SLO_REBUILDS,
@@ -323,15 +322,30 @@ export async function judgeSloRebuild(input: SloRungInput, progressInput: FixPro
 export function decideSloRung(input: SloRungInput): SloRungDecision {
   const deadlineMs = input.deadlineMs;
   const none = (reason: string): SloRungDecision => ({ rung: "none", reason, deadlineMs });
-  if (!SLO_CLIMBING_BLOCKERS.includes(input.blocker) && input.owner !== "NONE") {
-    return none(`blocker ${input.blocker} is owned by ${input.owner}; the owner's lane acts`);
-  }
   if (deadlineMs === undefined) {
     return none(`blocker ${input.blocker}'s deadline is unmeasured: no cleared dwell episode in the ledger, so no rung by age`);
   }
-  if (!pastDeadline(input)) {
-    return none(`blocker ${input.blocker} is inside its ${minutes(deadlineMs)} minute SLO (p95 of its cleared dwell)`);
+  if (!SLO_CLIMBING_BLOCKERS.includes(input.blocker) && input.owner !== "NONE") {
+    return none(`blocker ${input.blocker} is owned by ${input.owner}; the owner's lane acts`);
   }
+  if (!isPastBlockerDeadline(input.blockerAgeMs, deadlineMs)) {
+    return none(`blocker ${input.blocker} is inside its ${minutes(deadlineMs)} minute SLO (measured dwell p95)`);
+  }
+  const noOp = input.reasonClass === "no-op-hold";
+  const age = Math.floor(input.blockerAgeMs / 60_000);
+  const reason = `${input.blocker} for ${age} minutes (SLO ${minutes(deadlineMs)})` +
+    (noOp ? "; a no-op hold enters at rebuild" : "");
+  return { ...chooseRepairRung(input, noOp ? "rebuild" : "refresh", reason), deadlineMs };
+}
+
+type RepairRungHistory = Pick<SloRungInput, "rungHistory" | "unavailable" | "nowMs">;
+
+/** The operator response window has expired. Start at rebuild under the same repair limits. */
+export function decideUnansweredEscalationRung(input: RepairRungHistory): Pick<SloRungDecision, "rung" | "reason"> {
+  return chooseRepairRung(input, "rebuild", "the operator response window expired without an answer");
+}
+
+function chooseRepairRung(input: RepairRungHistory, first: SloRung, reason: string): Pick<SloRungDecision, "rung" | "reason"> {
   const taken = new Set(input.rungHistory.filter(h => h.atThisHead).map(h => h.rung));
   const unavailable = new Set(input.unavailable ?? []);
   const rebuilds = input.rungHistory.filter(h => h.rung === "rebuild");
@@ -339,19 +353,13 @@ export function decideSloRung(input: SloRungInput): SloRungDecision {
     ? `lifetime cap of ${MAX_SLO_REBUILDS} rebuilds reached`
     : rebuilds.some(h => utcDayOf(h.atMs) === utcDayOf(input.nowMs))
       ? "a rebuild already ran for this task today (UTC); one per task per day" : undefined;
-  const start = input.reasonClass === "no-op-hold" ? SLO_RUNGS.indexOf("rebuild") : 0;
+  const start = SLO_RUNGS.indexOf(first);
   const skipped: string[] = [];
   for (const rung of SLO_RUNGS.slice(start)) {
     if (taken.has(rung)) { skipped.push(`${rung} already taken at this head`); continue; }
     if (unavailable.has(rung)) { skipped.push(`${rung} unavailable`); continue; }
     if (rung === "rebuild" && rebuildRefusal) { skipped.push(`rebuild refused: ${rebuildRefusal}`); continue; }
-    const age = Math.floor(input.blockerAgeMs / 60_000);
-    return {
-      rung, deadlineMs,
-      reason: `${input.blocker} for ${age} minutes (SLO ${minutes(deadlineMs)})` +
-        `${input.reasonClass === "no-op-hold" ? "; a no-op hold enters at rebuild" : ""}` +
-        `${skipped.length ? `; ${skipped.join("; ")}` : ""}`,
-    };
+    return { rung, reason: reason + (skipped.length ? `; ${skipped.join("; ")}` : "") };
   }
-  return none(`every rung already taken or refused: ${skipped.join("; ")}`);
+  return { rung: "none", reason: `every rung already taken or refused: ${skipped.join("; ")}` };
 }

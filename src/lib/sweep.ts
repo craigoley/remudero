@@ -122,7 +122,8 @@ import {
 import { readHostPressure, type HostPressure } from "./daemon-health.js";
 import { installedDaemonSlackReclaimer, reclaimLedgerFields, type SlackReclaimPool, type SlackReclaimRecord } from "./daemon-memory-policy.js";
 import {
-  blockerDeadlines, blockerDwellFromLedger, blockerFields, decideSloRung, judgeSloRebuild, finalBlocker, priorBlockersFromLedger,
+  blockerDeadlines, blockerDwellFromLedger, blockerFields, decideSloRung, decideUnansweredEscalationRung,
+  judgeSloRebuild, finalBlocker, priorBlockersFromLedger,
   type PrBlocker, type SloRung,
   securityArmRefusalAtHead, securityHoldReason, securityPolicyCause, type SecurityArmRefusal,
 } from "./pr-blocker.js";
@@ -26799,10 +26800,8 @@ async function runSweepPinned(
   let staleBaseAttemptedPrNumber: number | undefined;
   const ladderUpdatedPrs = new Set<number>();
   const ladderActedPrs = new Set<number>();
-  // W1-T5690: the SLO clock's view of one PR — set only for a blocked-ambiguous PR whose blocker has
-  // outlived its class's measured dwell deadline (`deadlineMs`, undefined when unmeasured, W1-T15382). `noOp` is the
-  // repeated-refusal hold, which enters the climb at rebuild.
-  // `held` (W1-T5690 extension, operator ruling 2026-10-30) names the escalation an unanswered refused-escalate PR waits on.
+  // W1-T5690: blocker age and its measured dwell deadline. A repeated-refusal hold enters at rebuild.
+  // An unanswered escalation enters the repair ladder after its own operator response window expires.
   interface SloContext {
     blocker: PrBlocker; owner: string; ageMs: number; deadlineMs: number | undefined; noOp: boolean; strikeOwned: boolean;
     held?: string;
@@ -26848,18 +26847,24 @@ async function runSweepPinned(
         if (mainRepair === undefined || input.refreshedAtMainTip || !currentMergeBaseSha ||
             currentMergeBaseSha === mainRepair.sha || !deps.updateBranch) unavailable.push("refresh");
         if (!effects || pr.taskId === undefined || input.requeueable !== true || (!deps.fixProgressJudge && rebuilds >= 2)) unavailable.push("rebuild");
-        const sloDecision = decideSloRung({
-          blocker: slo.blocker, owner: slo.owner, blockerAgeMs: slo.ageMs, deadlineMs: slo.deadlineMs, nowMs: now,
-          ageQualified: slo.held === undefined ? undefined : true,
-          rungHistory: deps.fixProgressJudge ? rungHistory.filter(row => row.rung === "refresh") : rungHistory, unavailable,
+        const availability = {
+          nowMs: now, rungHistory: deps.fixProgressJudge ? rungHistory.filter(row => row.rung === "refresh") : rungHistory,
+          unavailable,
+        };
+        const rungDecision = slo.held !== undefined ? decideUnansweredEscalationRung(availability) : decideSloRung({
+          ...availability, blocker: slo.blocker, owner: slo.owner, blockerAgeMs: slo.ageMs, deadlineMs: slo.deadlineMs,
           reasonClass: slo.noOp ? "no-op-hold" : decision.rung === "hold" ? "ladder-hold" : "other",
         });
-        if (sloDecision.rung === "none") {
-          if (!slo.strikeOwned) return `slo: ${sloDecision.reason}`;
+        const trigger = slo.held === undefined ? "slo" : "unanswered escalation";
+        if (rungDecision.rung === "none") {
+          if (!slo.strikeOwned) return `${trigger}: ${rungDecision.reason}`;
           if (decision.rung === "hold") return decision.reason;
         } else {
-          decision = { rung: sloDecision.rung, reason: `slo rung ${sloDecision.rung}: ${sloDecision.reason}` };
-          log("sweep.slo_rung", { pr: pr.prNumber, blocker: slo.blocker, age_min: Math.floor(slo.ageMs / 60_000), rung: sloDecision.rung });
+          decision = { rung: rungDecision.rung, reason: `${trigger} rung ${rungDecision.rung}: ${rungDecision.reason}` };
+          if (slo.held === undefined) {
+            log("sweep.slo_rung", { pr: pr.prNumber, blocker: slo.blocker, age_min: Math.floor(slo.ageMs / 60_000),
+              rung: rungDecision.rung });
+          }
         }
       } else if (decision.rung === "hold") return decision.reason;
       // W1-T5690: one rebuild per task per UTC day, on top of the lifetime cap of 2, on every path in.
@@ -26898,7 +26903,7 @@ async function runSweepPinned(
         // Remedy selection already ran. The judge decides whether the proposed repair can make progress.
         const progress = await judgeSloRebuild({
           blocker: slo?.blocker ?? "strikes-exhausted", owner: slo?.owner ?? "strike-ladder",
-          blockerAgeMs: slo?.ageMs ?? 0, deadlineMs: slo?.deadlineMs, ageQualified: true, reasonClass: "no-op-hold",
+          blockerAgeMs: slo?.ageMs ?? 0, deadlineMs: slo?.deadlineMs, repairAlreadySelected: true, reasonClass: "no-op-hold",
           nowMs: now, rungHistory: history, unavailable: ["refresh"],
         }, await buildFixProgressInputWithHostedProofs({ redClassNames: prRedClassNames(pr), pendingChecks: pr.pendingRequiredChecks, ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
           currentRed: redCheckNames(pr), ledger: strikeLadderRows, operatorAnswer: pr.pendingAnswer?.constraint }, deps.readHostedProofResults),
@@ -28175,15 +28180,16 @@ async function runSweepPinned(
       noOp: derived.blocker === "strikes-exhausted" && pr.repeatedFixRefusal !== undefined,
       strikeOwned: strikeLadderDue,
     };
-    const sloLadderDue = deps.strikeLadder !== undefined && disposition === "blocked-ambiguous" && !(pr.pendingAnswer && !pr.pendingAnswer.spent) &&
-      !deps.dryRun && pr.isPlanFiling !== true &&
-      decideSloRung({
+    const sloRungDecision = deps.strikeLadder !== undefined && disposition === "blocked-ambiguous" && !(pr.pendingAnswer && !pr.pendingAnswer.spent) &&
+      !deps.dryRun && pr.isPlanFiling !== true
+      ? decideSloRung({
         blocker: sloContext.blocker, owner: sloContext.owner, blockerAgeMs: sloContext.ageMs,
         deadlineMs: sloContext.deadlineMs, nowMs: now, reasonClass: sloContext.noOp ? "no-op-hold" : "other",
         rungHistory: sloRungHistory(strikeLadderRows, {
           taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha, mainSha: mainRepair?.sha })
           .filter(row => !deps.fixProgressJudge || row.rung === "refresh"),
-      }).rung !== "none";
+      }) : undefined;
+    const sloLadderDue = sloRungDecision !== undefined && sloRungDecision.rung !== "none";
     if (inheritedMergeState) {
       reason =
         `${reason} — mergeability unread this pass; inherited last known "${inheritedMergeState.state}" ` +
@@ -28935,10 +28941,10 @@ async function runSweepPinned(
     // ladder's rebuild rung (the fix-progress judge, then close and requeue with the findings as a note, or a digest) instead
     // of re-escalating. The age is read off the hold's own row, so neither blocker bookkeeping nor a re-escalation resets it.
     const heldAgeMs = heldEscalationAt === undefined ? NaN : now - Date.parse(heldEscalationAt);
-    const heldEscalationSlo: SloContext | undefined = deps.strikeLadder !== undefined && disposition === "refused-escalate" &&
+    const unansweredEscalation: SloContext | undefined = deps.strikeLadder !== undefined && disposition === "refused-escalate" &&
       !deps.dryRun && pr.isPlanFiling !== true && !(pr.pendingAnswer && !pr.pendingAnswer.spent) &&
       Number.isFinite(heldAgeMs) && heldAgeMs >= HELD_ESCALATION_SLO_MS
-      ? { blocker: "escalated", owner: "NONE", ageMs: heldAgeMs, deadlineMs: HELD_ESCALATION_SLO_MS, noOp: true, strikeOwned: false,
+      ? { blocker: "escalated", owner: "NONE", ageMs: heldAgeMs, deadlineMs: undefined, noOp: true, strikeOwned: false,
         held: reason } : undefined;
     byDisposition[disposition]++;
     const isContradictory = disposition === "blocked-ambiguous" && reason === CONTRADICTORY_REASON && !strikeLadderDue && !sloLadderDue;
@@ -29241,7 +29247,7 @@ async function runSweepPinned(
               "no review admitted and no needs-human issue is opened again" : undefined;
         }
         // An unanswered escalation past its SLO reaches the ladder in the action arm; the dedup still forbids a second issue.
-        if (alreadyDone && heldEscalationSlo !== undefined) {
+        if (alreadyDone && unansweredEscalation !== undefined) {
           heldEscalationDedup = dedupStandDownReason;
           alreadyDone = false;
           dedupStandDownReason = undefined;
@@ -31297,8 +31303,8 @@ async function runSweepPinned(
               break;
             }
             case "refused-escalate":
-              if (heldEscalationSlo) {
-                const ladder = await applyStrikeLadder(pr, heldEscalationSlo);
+              if (unansweredEscalation) {
+                const ladder = await applyStrikeLadder(pr, unansweredEscalation);
                 if (ladderActedPrs.has(pr.prNumber)) {
                   standDownReason = ladder;
                   reason = ladder;
@@ -31845,6 +31851,9 @@ async function runSweepPinned(
       if (acted) lightConflictActed++;
       else if ((fixHolder?.reason ?? standDownReason) ===
         (deps.standDownReasonFor?.(disposition) ?? "deferred to full sweep (light pass)")) lightConflictDeferred++;
+    }
+    if (sloRungDecision !== undefined && sloRungDecision.deadlineMs === undefined) {
+      reason = `${reason}; ${sloRungDecision.reason}`;
     }
     // Pressed heads dispose now; only overflow waits for the admission's final settlement.
     const finalize = () => finalizeDisposition(prIndex, pr, disposition, reason, question, acted, alreadyDone, actionError,

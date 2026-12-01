@@ -61,11 +61,20 @@ test("W1-T15382 criterion 1: each blocker class's deadline is the p95 of its own
   assert.equal(blockers.decideSloRung(sloInput("conflict", conflict! + 1, conflict)).rung, "refresh", "the rung is due past the deadline");
   assert.equal(blockers.decideSloRung(sloInput("conflict", conflict! - 1, conflict)).rung, "none");
 
-  // A PR that ends (its pr.terminal row) closes the episode it was in; a new head's restarted clock starts a new one.
-  const ended = [disposed(300, "own-red", NOW - 5 * HOUR), { ts: iso(NOW - 2 * HOUR), step: "pr.terminal", pr_number: 300, state: "merged" }];
+  // Terminal receipts can be written after the actual close. A clock restart on the same class
+  // leaves that class's dwell open until the class changes or the PR ends.
+  const ended = [
+    disposed(300, "own-red", NOW - 5 * HOUR),
+    { ts: iso(NOW), step: "pr.terminal", pr_number: 300, state: "merged", merged_at: iso(NOW - 2 * HOUR) },
+  ];
   assert.deepEqual(blockers.blockerDwellFromLedger(ended).get("own-red"), [3 * HOUR]);
-  const restarted = [disposed(301, "awaiting-review", NOW - 5 * HOUR), disposed(301, "awaiting-review", NOW - 4 * HOUR, NOW - 4 * HOUR)];
-  assert.deepEqual(blockers.blockerDwellFromLedger(restarted).get("awaiting-review"), [HOUR]);
+  const restarted = [
+    disposed(301, "awaiting-review", NOW - 5 * HOUR),
+    disposed(301, "awaiting-review", NOW - 4 * HOUR),
+  ];
+  assert.equal(blockers.blockerDwellFromLedger(restarted).get("awaiting-review"), undefined);
+  const changed = [...restarted, disposed(301, "awaiting-arm", NOW - 2 * HOUR)];
+  assert.deepEqual(blockers.blockerDwellFromLedger(changed).get("awaiting-review"), [3 * HOUR]);
 });
 
 test("W1-T15382 criterion 2: a cold class falls back to the pooled p95, never a literal", () => {
