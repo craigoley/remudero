@@ -2576,6 +2576,11 @@ export function fixPromptTemplate(evidence: FixEvidence, harnessCommits: boolean
     task: { id: "${TASK_ID}", title: "${TASK_TITLE}", files: ["${TASK_FILE}"] }, evidence: placeholder });
 }
 
+/** W1-T15387: a `fix.dispatch` row's fields: the PR it was dispatched on, then the writer's own. */
+export function fixDispatchFields(prUrl: string, fields: Record<string, unknown>): Record<string, unknown> {
+  return { repair_pr_url: prUrl, ...fields };
+}
+
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
   opts = noEditRecoveryOptions(opts);
   const recheck = opts.readEarlyCiFailures && earlyCiRecheck(opts, opts.readEarlyCiFailures);
@@ -2733,6 +2738,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       settingsFile: opts.settingsFile,
     });
   let review = opts.initialReview;
+  // W1-T15387: every fix.dispatch names its PR, so a taskless PR's rounds (body repair, a merge that never started,
+  // an ordinary round) are counted on it by the fix learner.
+  const logFixDispatch = (fields: Record<string, unknown>) => deps.log("fix.dispatch", fixDispatchFields(opts.prUrl, fields));
   let handedReview: LiveRoundHandoff | undefined;
   let reconstructedReviewChecked = false;
   let bodyCoverageSelfHealAttempted = false;
@@ -3786,8 +3794,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           // amnesty in `priorStrikesFor` erase every body-repair strike the instant the task's
           // regime turned "executed", however many were spent (this task's rationale, §1/§2).
           const verdictRegime = strikeRegimeForDispatch(review.criteria);
-          deps.log("fix.dispatch", {
-            repair_pr_url: opts.prUrl,
+          logFixDispatch({
             strike: strikes,
             strike_cap: opts.strikeCap,
             unmet_count: 0,
@@ -5116,9 +5123,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const refusal = merged.reason ?? "the merge of current main did not start (no reason reported)";
         consecutiveMergeRefusalReasons.push(refusal);
         strikes = attempt;
-        // A taskless PR's rounds are counted by this URL (W1-T15387).
-        deps.log("fix.dispatch", {
-          round_id: roundId, repair_pr_url: opts.prUrl,
+        logFixDispatch({
+          round_id: roundId,
           strike: attempt, strike_cap: opts.strikeCap, unmet_count: unmet.length, round, mode: fixMode,
           verdict_regime: verdictRegime, head_sha: priorHeadSha, reason: refusal,
           conflicted_files: conflictedFilePaths(currentMergeConflict), ...conflictBaseField(),
@@ -5592,9 +5598,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       );
     } else {
       if (renameRefusal || (fixAction.kind !== "scope-needed" && (!harnessCommitRefused || mergeCommitRefused || markerCommitRefused || censusCheck?.refusal !== undefined))) strikes = attempt;
-      deps.log("fix.dispatch", {
+      logFixDispatch({
         round_id: roundId,
-        repair_pr_url: opts.prUrl,
         ...fixReceipt.joinFields(),
         ...startFields(),
         strike: attempt,

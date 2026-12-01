@@ -1,10 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { test } from "node:test";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
-import { fixCommandHelpers, type FixCommandHost } from "#src/cli/commands/fix.js";
+import { fixCommandHelpers, fixDispatchFields, type FixCommandHost } from "#src/cli/commands/fix.js";
 import {
   contextualPosterior,
   fixArmEvidence,
@@ -244,13 +241,13 @@ test("W1-T15387 criterion 3: one more refusal on this PR lowers the arm's poster
 });
 
 test("W1-T15387 criterion 4: every fix.dispatch writer names the PR, so a taskless PR's rounds count on it", () => {
-  const source = readFileSync(join(REPO_ROOT, "src/cli/commands/fix.ts"), "utf8");
-  const writers = source.split('deps.log("fix.dispatch", {').slice(1).map(chunk => chunk.slice(0, chunk.indexOf("});")));
-  assert.ok(writers.length >= 3, `expected the body-repair, merge-start-failed and ordinary writers, saw ${writers.length}`);
-  for (const writer of writers) assert.match(writer, /repair_pr_url: opts\.prUrl/, writer.slice(0, 200));
-  // A taskless PR's merge-start-failed dispatch, keyed by its URL, starts this PR's bucket over a sibling's.
   const url = "https://github.com/o/r/pull/41";
-  const rows = [{ ts: new Date(NOW - 60_000).toISOString(), step: "fix.dispatch", task_id: "PR-41", round_id: "m1", repair_pr_url: url, ...CI }];
+  // A merge that never started writes its dispatch with no worker receipt: the row still names the PR.
+  const refused = fixDispatchFields(url, { round_id: "m1", strike: 1, mode: "merge-conflict", reason: "no MERGE_HEAD" });
+  assert.equal(refused.repair_pr_url, url);
+  assert.equal(fixDispatchFields(url, { mode: "body-repair" }).repair_pr_url, url);
+  // A taskless PR's dispatch, keyed by its URL, counts toward this PR's bucket.
+  const rows = [{ ts: new Date(NOW - 60_000).toISOString(), step: "fix.dispatch", task_id: "PR-41", ...refused, ...CI }];
   const evidence = fixArmEvidence(rows, NOW, { taskId: "PR-41", prUrl: url, kind: "ci", family: SHARD });
   assert.equal(evidence.context?.routed.roundBucket, 2);
 });
