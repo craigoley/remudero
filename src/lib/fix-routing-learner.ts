@@ -187,11 +187,13 @@ export function fixArmEvidence(rows: readonly Row[], nowMs: number,
   const legacyTask = routingSubject(round?.taskId, undefined);
   if (round) {
     const seenPerSubjectKind = new Map<string, number>();
-    const dispatches = rows.filter(row => row.step === "fix.dispatch" && text(row.round_id) !== undefined)
-      .map(row => ({ row, ts: typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN }))
+    // Every dispatch is a strike spent against its kind of red, so every one counts toward the bucket: a body-only
+    // repair writes its fix.dispatch with no round_id, and is counted under its own position instead.
+    const dispatches = rows.flatMap((row, position) => row.step === "fix.dispatch" ? [{ row, position }] : [])
+      .map(({ row, position }) => ({ row, position, ts: typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN }))
       .filter(d => !Number.isNaN(d.ts)).sort((a, b) => a.ts - b.ts);
-    for (const { row } of dispatches) {
-      const id = text(row.round_id)!;
+    for (const { row, position } of dispatches) {
+      const id = text(row.round_id) ?? `\u0000unrounded:${position}`;
       if (dispatched.has(id)) continue;
       const { kind, family } = typeof row.red_kind === "string"
         ? { kind: row.red_kind as FixRedKind, family: text(row.red_family) ?? "" } : fixRedKindOf(row);

@@ -3,7 +3,7 @@ import { appendFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
-import { fixCommandHelpers, fixDispatchFields, type FixCommandHost } from "#src/cli/commands/fix.js";
+import { fixCommandHelpers, fixDispatchFields, fixServedArm, type FixCommandHost } from "#src/cli/commands/fix.js";
 import {
   contextualPosterior,
   fixArmEvidence,
@@ -375,4 +375,19 @@ test("W1-T15387 criterion 6: a stood-aside row that fails to write never fails t
   learned!.onDecision!({ learner: "fix-routing", applied: false, reason: "operator-preference" });
   assert.doesNotThrow(() => learned!.settle!({ provider: "codex", model: CODEX.model }));
   assert.match(String(errors[0]), /fix.routing_decision_write_failed/);
+});
+
+test("W1-T15387 criterion 4: a body-only repair's dispatch, written with no round id, still counts toward the bucket", () => {
+  const at = (s: number) => new Date(NOW - s * 1000).toISOString();
+  const body = { ts: at(30), step: "fix.dispatch", task_id: "W1-T71", mode: "body-repair", defect: "no-header", head_sha: "h" };
+  const evidence = fixArmEvidence([body, { ...body, ts: at(20) }], NOW, { taskId: "W1-T71", kind: "other", family: "" });
+  assert.equal(evidence.context!.routed.roundBucket, 3, "two body-only strikes, then this round");
+});
+
+test("W1-T15387 criterion 6: a server reroute names the model that served, not the one the assignment drew", () => {
+  assert.deepEqual(fixServedArm({ provider: "codex", selected_model: "gpt-6.2-sol" }, { servedModel: "gpt-6.2-luna" }),
+    { provider: "codex", model: "gpt-6.2-luna" });
+  assert.deepEqual(fixServedArm({ provider: "codex", selected_model: "gpt-6.2-sol" }, { servedModel: null }),
+    { provider: "codex", model: "gpt-6.2-sol" });
+  assert.deepEqual(fixServedArm({}, { provider: "claude" }), { provider: "claude", model: undefined });
 });

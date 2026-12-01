@@ -2594,6 +2594,17 @@ export function fixPromptTemplate(evidence: FixEvidence, harnessCommits: boolean
     task: { id: "${TASK_ID}", title: "${TASK_TITLE}", files: ["${TASK_FILE}"] }, evidence: placeholder });
 }
 
+/**
+ * W1-T15387: the arm that served a fix round. The model the provider reports serving wins over the one the assignment
+ * selected: a server reroute (worker-provider.ts) serves another model than the one drawn.
+ */
+export function fixServedArm(receipt: Record<string, unknown>, result: { provider?: string; servedModel?: string | null }):
+  { provider?: string; model?: string } {
+  const selected = typeof receipt.selected_model === "string" ? receipt.selected_model : undefined;
+  return { provider: typeof receipt.provider === "string" ? receipt.provider : result.provider,
+    model: result.servedModel ?? selected };
+}
+
 /** W1-T15387: a `fix.dispatch` row's fields: the PR it was dispatched on, then the writer's own. */
 export function fixDispatchFields(prUrl: string, fields: Record<string, unknown>): Record<string, unknown> {
   return { repair_pr_url: prUrl, ...fields };
@@ -5284,8 +5295,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       spawnElapsedMs = spawnOutcome.elapsedMs;
       fixResult = deps.account(spawnOutcome.result);
       const servedFields = fixReceipt.ledgerFields(fixResult);
-      learnedArms?.settle?.({ provider: typeof servedFields.provider === "string" ? servedFields.provider : fixResult.provider,
-        model: typeof servedFields.selected_model === "string" ? servedFields.selected_model : undefined });
+      learnedArms?.settle?.(fixServedArm(servedFields, fixResult));
       if (fixResult.notStarted === "admission-abandoned") {
         if (recheck) await recheck.refresh(roundId);
         deps.log("fix.done", { ...fixReceipt.joinFields(), round_id: roundId, head_sha: priorHeadSha,
