@@ -68,15 +68,6 @@ test("W1-T15402 criterion 1: a grep proof matching more lines at head than at or
   assert.ok(!lines(awaited).includes(stale(PROOF)), `async: ${lines(awaited).join("\n")}`);
   assert.equal(awaited.ok, true, lines(awaited).join("\n"));
 
-  // Markdown code spans are accepted dialect proofs too; their spelling must not hide count growth.
-  const wrapped = `\`${PROOF}\``;
-  const wrappedPr = { ...pr, body: body(wrapped) };
-  const wrappedSync = planPrPreflightAtCommit(grown.dir, grown.head, wrappedPr, SYNC_OTHERS);
-  assert.ok(!lines(wrappedSync).includes(stale(wrapped)), `wrapped sync: ${lines(wrappedSync).join("\n")}`);
-  assert.equal(wrappedSync.ok, true, lines(wrappedSync).join("\n"));
-  const wrappedAsync = await planPrPreflightAtCommitAsync(grown.dir, grown.head, wrappedPr, ASYNC_OTHERS);
-  assert.ok(!lines(wrappedAsync).includes(stale(wrapped)), `wrapped async: ${lines(wrappedAsync).join("\n")}`);
-  assert.equal(wrappedAsync.ok, true, lines(wrappedAsync).join("\n"));
 });
 
 test("W1-T15402 criterion 2: a grep proof whose count does not grow still reads passes at origin/main too", async (t) => {
@@ -116,9 +107,10 @@ test("W1-T15402 criterion 2: a grep proof whose count does not grow still reads 
   const unitAsync = await planPrPreflightAtCommitAsync(unitRepo.dir, unitHead, unitPr, asyncExitFive);
   assert.ok(lines(unitAsync).includes(stale(unitProof)), `non-grep exit 5: async ${lines(unitAsync).join("\n")}`);
 
-  // Legacy fenced commands stay stale on growth, even when their argv matches the dialect's.
+  // Legacy fenced commands stay stale on growth, even when their argv matches the dialect's, and so does a
+  // code-span `grep:` proof: CI's count credit (proof-discrimination-gate.mjs) requires the prefix at its start.
   const legacyRepo = baseAndHead(t, ONE, TWO);
-  for (const proof of [`\`grep -arn -- counted-marker ${REL}\``, `run \`grep -n "counted-marker" ${REL}\``]) {
+  for (const proof of [`\`grep -arn -- counted-marker ${REL}\``, `run \`grep -n "counted-marker" ${REL}\``, `\`${PROOF}\``]) {
     const pr = { title: TITLE, body: body(proof), codeRoot: REPO_ROOT, bodyProofRoot: "plan" as const };
     const sync = planPrPreflightAtCommit(legacyRepo.dir, legacyRepo.head, pr, SYNC_OTHERS);
     const awaited = await planPrPreflightAtCommitAsync(legacyRepo.dir, legacyRepo.head, pr, ASYNC_OTHERS);

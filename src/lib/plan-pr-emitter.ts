@@ -905,7 +905,9 @@ async function runInTreeAsync(cwd: string, relPath: string, argv: string[], budg
  *  change, so it discriminates by count, as scripts/proof-discrimination-gate.mjs's `countDiscriminated` credits it
  *  in CI. Reads check-proof's own `hits:` and `base hits:` lines; a missing or unequal-shaped count is not grown. */
 export function grepCountGrew(proof: string, output: string): boolean {
-  if (!isDialectGrepProof(proof)) return false;
+  // The CI gate credits only a proof spelled with the `grep:` prefix at its start; a code-span spelling keeps its
+  // backticks there, so crediting it here would land a proof CI then reports stale.
+  if (!proof.startsWith("grep:") || !isDialectGrepProof(proof)) return false;
   // check-proof prints the head count before its matched-line preview, then the base count
   // after it. A matched line can contain U+2028/U+2029 and count-shaped text, so do not use
   // multiline anchors (which treat those characters as line breaks) or accept preview counts.
