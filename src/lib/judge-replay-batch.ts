@@ -783,7 +783,8 @@ async function replayJudgeCorpusDirect(config: Config, request: JudgeReplayReque
         source: candidate.kind === "decision" ? "decisions" : "generative", outcome: item.expected });
     if (candidate.kind === "decision") {
       const decided = await askDecisionModel(config, { role: `${JUDGE_REPLAY_DECISION_ROLE_PREFIX}${item.role}`, candidate: candidate.decision,
-        input: item.input, questions: judgeReplayDecisionQuestions(item), env, fetchImpl: observed, clock });
+        input: item.input, questions: judgeReplayDecisionQuestions(item), env, fetchImpl: observed, clock,
+        ...(item.corpus === "settled" ? { includeProviderDiagnostics: false } : {}) });
       const base = { latencyMs: decided.latency_ms, reservedUsd: decided.reserved_usd, settledUsd: decided.settled_usd, heldUsd: decided.held_usd };
       if (decided.outcome !== "answered") return { ok: false, ...base, reason: decided.outcome === "unavailable" ? "unavailable" : decided.reason ?? decided.outcome,
         ...(decided.detail === undefined ? {} : { detail: decided.detail }), ...(decided.status === undefined ? {} : { status: decided.status }) };
@@ -856,7 +857,10 @@ async function replayJudgeCorpusDirect(config: Config, request: JudgeReplayReque
       ...(result.status === undefined ? {} : { status: result.status }), latency_ms: result.latencyMs, settled_usd: result.settledUsd,
       typed_answers: result.typed ? [privateAnswer(item, result.typed)] : [] });
     const stop = result.ok ? undefined : stopReasonOf(result);
-    if (stop) return finish({ outcome: "stopped", reason: stop, detail: `case ${item.caseId}: ${result.detail ?? result.reason ?? "failed"}` });
+    if (stop) {
+      const detail = (item.corpus === "settled" ? undefined : result.detail) ?? result.reason ?? "failed";
+      return finish({ outcome: "stopped", reason: stop, detail: `case ${item.caseId}: ${detail}` });
+    }
   }
   return finish({ outcome: "finished" });
 }

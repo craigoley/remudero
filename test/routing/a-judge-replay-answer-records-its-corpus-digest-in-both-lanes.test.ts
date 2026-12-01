@@ -13,12 +13,14 @@ import { CASH_RESPONSES_DEPLOYMENTS } from "#src/lib/cash-responses.js";
 import { clockFromMillisFn } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
 import { DEFAULT_CASH_KEY_ENV } from "#src/lib/config-schema.js";
+import { DECISION_ANSWERED_STEP } from "#src/lib/decision-model.js";
 import { periodOf, projectFlowRow } from "#src/lib/field-trials-flow.js";
 import { JUDGE_CORPUS_DIGEST_UNRECORDED, judgeTrialCells, judgeTrialRows, type JudgeTrialCell } from "#src/lib/field-trials-judges.js";
 import { ANTHROPIC_API_KEY_ENV, JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_BATCH_STEP, JUDGE_REPLAY_FINISHED_STEP, JUDGE_REPLAY_MAX_TOKENS, batchPriceFor,
   batchResultUsd, judgeReplayBatchBody, judgeReplayCorpusDigest, loadJudgeReplayCorpus, replayJudgeCorpus, type JudgeReplayCase } from "#src/lib/judge-replay-batch.js";
 import { updateSettledJudgeCorpus } from "#src/lib/judge-replay-settled-corpus.js";
 import { judgeShadowReplayCorpus } from "#src/lib/judge-shadow.js";
+import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import type { TypedAnswerRow } from "#src/lib/typed-answer-scores.js";
 import { OPENWEIGHT_CONTEXT_WINDOWS, OPENWEIGHT_PRICES, clearOpenWeightAbsence, isFoundryClaudeDeployment, openWeightReservationUsd,
@@ -242,4 +244,88 @@ test("W1-T14854 criterion 5: the shadow pool bar still names fixture corpora", (
   assert.equal(judgeShadowReplayCorpus("risk-judge"), "risk-judge-dispositions");
   assert.equal(judgeShadowReplayCorpus("ci-judge"), "all");
   assert.equal(judgeShadowReplayCorpus("decision-summary"), "all");
+});
+
+test("W1-T14854 criterion 3: settled replay keeps rejected provider echoes out of the ordinary ledger", async (t) => {
+  const marker = "synthetic private input that the provider tried to echo";
+  const prepare = (w: ReturnType<typeof world>) => {
+    const stateDir = join(w.dir, "state");
+    mkdirSync(stateDir, { recursive: true });
+    const heads = ["a".repeat(40), "b".repeat(40)];
+    const typedAnswers = heads.map((head, i) => ({
+      role: "risk", question: "risk", inputDigest: String(i).repeat(64), head,
+    }));
+    const grown = updateSettledJudgeCorpus({ stateDir, repoRoot: REPO_ROOT }, {
+      typedAnswers, outcomes: new Map([[heads[0]!, ["clean"]], [heads[1]!, ["reverted"]]]),
+    }, key => key.inputDigest.startsWith("0") ? marker : "separate harmless high-risk input");
+    assert.equal(grown.added, 2);
+    assert.equal(loadJudgeReplayCorpus(REPO_ROOT, "settled", stateDir)!.cases.find(item => item.expected === "low")?.input, marker);
+  };
+  const candidates = Object.values(loadMounts(mountsPath(REPO_ROOT)).decision_models ?? {});
+  const now = 1_794_830_400_000;
+  for (const shape of ["openai-decisions", "microsoft-systemone"] as const) {
+    await t.test(shape, async (shapeTest) => {
+      const w = world(shapeTest);
+      prepare(w);
+      const candidate = candidates.find(item => item.shape === shape);
+      assert.ok(candidate);
+      const keyEnv = "RMD_SETTLED_REPLAY_FIXTURE_KEY";
+      const config = { ...w.config, workerProviders: { ...w.config.workerProviders,
+        ...(candidate.endpoint.source === "cash-entry" ? {
+          cashDeploymentEndpoints: { [candidate.endpoint.entry]: { endpoint: "https://decision.example.test/", keyEnv } },
+        } : {}),
+      } };
+      const sentInputs: string[] = [];
+      const fake: typeof fetch = async (_target, request) => {
+        const body = JSON.parse(String(request?.body)) as { input?: string; state?: string };
+        const input = body.input ?? body.state;
+        assert.ok(input);
+        sentInputs.push(input);
+        const choice = input === marker ? input : "high";
+        const answers = shape === "openai-decisions"
+          ? [{ name: "risk", type: "choice", choice,
+            probabilities: [{ value: "low", probability: 0.1 }, { value: "high", probability: 0.9 }], confidence: 0.9 }]
+          : { risk: { type: "choice", choice: input === marker ? input : "string:high",
+            probabilities: { "string:low": 0.09, "string:high": 0.9, cannot_tell: 0.01 }, confidence: 0.9 } };
+        return new Response(JSON.stringify({ model: marker, answers, usage: { input_tokens: 120, output_tokens: 2 } }), {
+          headers: { "content-type": "application/json" },
+        });
+      };
+      const request = {
+        model: candidate.name, corpus: "settled", repoRoot: REPO_ROOT, lane: "direct" as const,
+        env: { [DEFAULT_CASH_KEY_ENV]: "fixture-key", [keyEnv]: "fixture-entry-key" },
+        clock: clockFromMillisFn(() => now),
+      };
+      const replay = await replayJudgeCorpus(config, { ...request, upstreamFetch: fake });
+      assert.equal(replay.outcome, "finished");
+      assert.equal(replay.answered, 1);
+      assert.equal(replay.rejected, 1);
+      assert.deepEqual(sentInputs.sort(), [marker, "separate harmless high-risk input"].sort());
+      assert.equal(w.rows().filter(row => row.step === DECISION_ANSWERED_STEP).length, 2);
+      const failed = await replayJudgeCorpus(config, { ...request,
+        upstreamFetch: async () => new Response(JSON.stringify({ error: { message: marker } }), {
+          status: 500, headers: { "content-type": "application/json" },
+        }),
+      });
+      assert.equal(failed.outcome, "finished");
+      assert.equal(failed.failed, 2);
+      assert.equal(JSON.stringify(w.rows()).includes(marker), false);
+    });
+  }
+  await t.test("a provider error stops without carrying its response text", async (errorTest) => {
+    const w = world(errorTest);
+    prepare(w);
+    let tick = now;
+    const fake: typeof fetch = async () => new Response(JSON.stringify({ error: { message: marker } }), {
+      status: 429, headers: { "content-type": "application/json" },
+    });
+    const replay = await replayJudgeCorpus(w.config, {
+      model: CASH, corpus: "settled", repoRoot: REPO_ROOT, lane: "direct",
+      env: { [DEFAULT_CASH_KEY_ENV]: "fixture-key" }, clock: clockFromMillisFn(() => tick),
+      sleep: async (ms) => { tick += ms; }, upstreamFetch: fake,
+    });
+    assert.equal(replay.outcome, "stopped");
+    assert.equal(replay.reason, "rate-limited");
+    assert.equal(JSON.stringify(w.rows()).includes(marker), false);
+  });
 });
