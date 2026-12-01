@@ -586,6 +586,9 @@ export function realSharedPauseGitDeps(repoRoot: string, cache: SharedPauseReadC
     // W1-T15603: claim the one in-flight read so async readers can wait on it; this sync reader never waits.
     const claim = cache.claim("sync");
     try {
+      // A holder that released between this reader's miss and its claim left a fresh verdict: take it, read nothing.
+      const landed = claim.kind === "holder" ? cache.read() : undefined;
+      if (landed) return landed;
       const read = direct(args);
       cache.write(read);
       return read;
@@ -618,6 +621,8 @@ export function realSharedPauseGitDeps(repoRoot: string, cache: SharedPauseReadC
         if (shared) return shared;
       }
       try {
+        const landed = claim.kind === "holder" ? cache.read() : undefined;
+        if (landed) return landed;
         const read = await directAsync(args);
         cache.write(read);
         return read;

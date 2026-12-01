@@ -124,6 +124,19 @@ test("W1-T15603 criterion 2: a reader behind a fresh in-flight marker answers fr
       assert.equal(ctx.reads(), 0, "the reader started no ls-remote");
       r.peer.drop();
     }
+    // The holder finished and released between this reader's miss and its claim: its fresh verdict is the answer.
+    for (const mode of ["sync", "async"] as const) {
+      const landed = { status: 0, stdout: `landed-${mode}\n` };
+      let misses = 0;
+      const r = fakeReader(ctx, () => assert.fail("a free claim is never waited on"), (c) => ({ ...c,
+        read: () => (misses++ === 0 ? undefined : c.read()),
+        claim: (m) => { r.peer.write(landed); return c.claim(m); } }));
+      const got = mode === "sync" ? r.deps.run(read()) : await r.deps.runAsync!(read());
+      assert.deepEqual(got, landed, `a ${mode} reader took the verdict that landed before its claim`);
+      assert.equal(ctx.reads(), 0, "and started no ls-remote");
+      assert.deepEqual(markers(ctx.dir), [], "and released its claim");
+      r.peer.drop();
+    }
   });
 });
 
