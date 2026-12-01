@@ -58,7 +58,9 @@ export interface RoundEconomics {
 
 const num = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 const text = (value: unknown): string | undefined => typeof value === "string" && value.length > 0 ? value : undefined;
-const sameRed = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((v, i) => v === b[i]);
+// An empty red is unrecorded (a plan-gate dispatch names no preflight finding, a gate-fix none of its gate reasons), so
+// it never shows the red unchanged: two such rounds may target different findings.
+const sameRed = (a: readonly string[], b: readonly string[]) => a.length > 0 && a.length === b.length && a.every((v, i) => v === b[i]);
 
 /** Ledger rows can carry evidence from another gate. Compare only the red the round was dispatched to fix. */
 export function economicsRedSet(row: Row): string[] {
@@ -187,23 +189,39 @@ export function shadowRowsOfPr(rows: readonly Row[], prUrl: string, taskId: stri
 }
 
 /**
- * The rounds a worker ran for: a round_id with a completion or refusal receipt (`fix.done`, `fix.commit_refused`),
- * timed or not, unless a receipt says no worker ran — `worker_exit: "not_spawned"` or an abandoned admission on its
- * `fix.done`, or a refusal saying the required merge of current main never started (`merge_start_failed`,
- * `merge_commit_refused`, W1-T5864). A successful plan round's `fix.done` carries no `worker_duration_ms` (the sweep
- * spawns its worker), so timing only feeds the cost medians (laneCosts), never the round test. A dispatch with no
- * receipt yet names no worker that ran.
+ * The rounds a worker ran for, keyed on evidence of the spawn itself, never on a refusal or completion receipt alone (a
+ * pre-spawn failure writes the same refusal and `fix.done` a worker's refusal does):
+ * - a `fix.done` with a measured `worker_duration_ms` (worker.ts writes it only for a call that ran),
+ * - a `fix.done` of subtype `success` (a plan round succeeds only on its worker's report; it carries no timing),
+ * - a plan round's dispatch followed, at the same PR and head, by the sweep's `sweep.plan_round.worker` row, which the
+ *   plan round's spawn writes once its worker returns.
+ * A receipt saying no worker ran (`worker_exit: "not_spawned"`, an abandoned admission, a merge of current main that
+ * never started, W1-T5864) overrides all of these. A merge the worker ran whose commit was refused
+ * (`merge_commit_refused`) is a worker round.
  */
 export function workerRoundIds(rows: readonly Row[]): Set<string> {
-  const receipted = new Set<string>(), notSpawned = new Set<string>();
+  const ran = new Set<string>(), notSpawned = new Set<string>();
+  const openPlanRound = new Map<string, string>();
+  const planKey = (row: Row) => rowPrNumber(row) === undefined || text(row.head_sha) === undefined ? undefined
+    : `${rowPrNumber(row)}\u0000${text(row.head_sha)}`;
   for (const row of rows) {
     const id = text(row.round_id);
-    if (id === undefined || (row.step !== "fix.done" && row.step !== "fix.commit_refused")) continue;
-    receipted.add(id);
-    if (row.step === "fix.done" ? row.worker_exit === "not_spawned" || row.subtype === "admission_abandoned"
-      : row.merge_start_failed === true || row.merge_commit_refused === true) notSpawned.add(id);
+    if (row.step === "sweep.plan_round.worker") {
+      const key = planKey(row);
+      const round = key === undefined ? undefined : openPlanRound.get(key);
+      if (round !== undefined) { ran.add(round); openPlanRound.delete(key!); }
+      continue;
+    }
+    if (id === undefined) continue;
+    if (row.step === "fix.dispatch" && (row.mode === "plan-gate" || row.mode === "plan-conflict")) {
+      const key = planKey(row);
+      if (key !== undefined) openPlanRound.set(key, id);
+    } else if (row.step === "fix.done") {
+      if (row.worker_exit === "not_spawned" || row.subtype === "admission_abandoned") notSpawned.add(id);
+      else if (num(row.worker_duration_ms) !== undefined || row.subtype === "success") ran.add(id);
+    } else if (row.step === "fix.commit_refused" && row.merge_start_failed === true) notSpawned.add(id);
   }
-  return new Set([...receipted].filter(id => !notSpawned.has(id)));
+  return new Set([...ran].filter(id => !notSpawned.has(id)));
 }
 
 /** Each PR's fix rounds in dispatch order, and the terminal state of its latest open period. */

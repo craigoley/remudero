@@ -470,3 +470,43 @@ test("W1-T15388 criterion 2: another PR's PR-less retrigger joins its own comple
     ledger: shadowRowsOfPr(rows, target, "W1-T43") }, economicsRedSet);
   assert.equal(currentStallDepth(rounds, ["a"]), 1);
 });
+
+// OBSERVED 2026-12-01 review of 5af892673: a plan-gate dispatch names none of the preflight findings its worker was
+// given, and a gate-fix none of its gate reasons, so two rounds on different findings read as one unchanged red.
+test("W1-T15388 criterion 1: two plan rounds with no recorded red are no stall, so the merge sits at depth 0", () => {
+  const merged = { ts: ts(), step: "pr.terminal", pr_number: 6, state: "merged" };
+  const plan = (round: string) => untimedPlanRound(6, round).map(row => ({ ...row, ci_failures: undefined }));
+  assert.deepEqual(fixRoundHazard([...plan("g1"), ...plan("g2"), merged]), [{ stall: 0, merged: 1, failed: 1 }]);
+});
+
+test("W1-T15388 criterion 2: a completed gate-fix round and a current red with no unmet claim measure depth 0", () => {
+  assert.equal(currentStallDepth([{ redBefore: [], completed: true }], []), 0);
+  assert.equal(currentStallDepth([{ redBefore: ["review:c"], completed: true }], ["review:c"]), 1, "a recorded red still stalls");
+});
+
+// OBSERVED 2026-12-01 review of 5af892673: a merge the worker ran whose commit the harness refused (no MERGE_HEAD)
+// writes merge_commit_refused beside a timed fix.done; it was discarded as a merge that never started.
+test("W1-T15388 criterion 3: a worker-run merge whose commit was refused is one of the merged PR's rounds", () => {
+  const rows = [
+    { ts: ts(), step: "fix.dispatch", pr_number: 8, round_id: "mc", mode: "merge-conflict", conflicted_files: ["a"] },
+    { ts: ts(), step: "fix.commit_refused", pr_number: 8, round_id: "mc", merge_commit_refused: true },
+    { ts: ts(), step: "fix.done", pr_number: 8, round_id: "mc", subtype: "commit_refused", worker_duration_ms: MIN },
+    { ts: ts(), step: "pr.terminal", pr_number: 8, state: "merged" }];
+  assert.equal(roundsPerMergedPr(rows), 1);
+});
+
+// OBSERVED 2026-12-01 review of 5af892673: a plan conflict round whose worker threw before spawn (no executable) still
+// writes a refusal and a fix.done, which read as a worker round.
+test("W1-T15388 criterion 5: invariant:no-measure-no-row — a plan round that failed before spawn is no round; its spawn row makes it one", () => {
+  const refused = [
+    { ts: ts(), step: "fix.dispatch", pr_number: 9, head_sha: "h", round_id: "pc", mode: "plan-conflict" },
+    { ts: ts(), step: "fix.commit_refused", pr_number: 9, head_sha: "h", round_id: "pc", mode: "plan-conflict", reason: "spawn ENOENT" },
+    { ts: ts(), step: "fix.done", pr_number: 9, head_sha: "h", round_id: "pc", mode: "plan-conflict", subtype: "commit_refused" }];
+  const merged = { ts: ts(), step: "pr.terminal", pr_number: 9, state: "merged" };
+  assert.equal(roundsPerMergedPr([...refused, merged]), 0);
+  const ran = [refused[0]!, { ts: ts(), step: "sweep.plan_round.worker", pr_number: 9, head_sha: "h", cost_usd: 0.1 }, ...refused.slice(1)];
+  assert.equal(roundsPerMergedPr([...ran, merged]), 1, "the sweep's spawn row is the worker's evidence");
+  const rows = [...refused, { ts: ts(), step: "fix.done", pr_number: 9, round_id: "sig", subtype: "signal_terminated", worker_duration_ms: MIN },
+    merged, ...builds(2, 1)];
+  assert.equal(fixRoundEconomics(rows, { completedRounds: 0, stallDepth: 0 }), undefined);
+});
