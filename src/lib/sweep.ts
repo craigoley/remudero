@@ -4170,29 +4170,33 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       // W1-T14916: a retired daemon (drain lock released) starts no review here, in a child or in-process, and writes no
       // attempt for one: the successor owns this head.
       if (workerSpawnRetiredBy() !== undefined) return;
-      await observePr(pr, "review");
-      log("sweep.post_review.attempt", {
-        pr_number: pr.prNumber,
-        pr_url: pr.prUrl,
-        head_sha: pr.headSha,
-        review_key: reviewOutcomeKeyForPr(pr),
-        review_input_digest: pr.reviewInputDigest,
-        review_mode: mode.kind,
-        ...(reviewAttemptId === undefined ? {} : { review_attempt_id: reviewAttemptId }),
-        ...(mode.kind === "full-review" ? {} : { judged_head_sha: mode.judgedHeadSha }),
-      });
+      let releaseHead: (() => void) | undefined = holdReviewOfHead(pr, { ledgerPath, runId: reviewAttemptId ?? runId });
       try {
+        await observePr(pr, "review");
+        log("sweep.post_review.attempt", {
+          pr_number: pr.prNumber,
+          pr_url: pr.prUrl,
+          head_sha: pr.headSha,
+          review_key: reviewOutcomeKeyForPr(pr),
+          review_input_digest: pr.reviewInputDigest,
+          review_mode: mode.kind,
+          ...(reviewAttemptId === undefined ? {} : { review_attempt_id: reviewAttemptId }),
+          ...(mode.kind === "full-review" ? {} : { judged_head_sha: mode.judgedHeadSha }),
+        });
         // W1-T9114: a full review the installed host starts as a run child is not run (or waited for) here. The registry holds its
         // mutex key until settlement; its slot ends at the observed posted phase (W1-T11151). A restart adopts it.
         const reviewKey = reviewOutcomeKeyForPr(pr);
         const hosted = mode.kind === "full-review"
           ? await installedWorkHost?.spawnReview({ pr, reviewKey, reviewAttemptId }) : undefined;
         if (hosted !== undefined) {
+          // Carry the daemon's hold through child startup and settlement, including a failed child.
+          const settled = hosted.settled.finally(releaseHead);
+          releaseHead = undefined;
           // W1-T15116: the launched child's pid (run-child.ts spawnReview), so memory.high admission reads its own live RSS.
           void adoptChildWork({
             runId: hosted.runId, taskId: pr.taskId ?? `PR-${pr.prNumber}`, pid: hosted.pid,
             work: { kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey, planLane: reviewsInPlanLane(pr) },
-            settled: hosted.settled, readPhase: hosted.readPhase,
+            settled, readPhase: hosted.readPhase,
             ...(hosted.acknowledge === undefined ? {} : { acknowledge: hosted.acknowledge }),
           }, log);
           log("sweep.post_review.child", { pr_number: pr.prNumber, head_sha: pr.headSha, review_key: reviewKey, child_run_id: hosted.runId });
@@ -4249,6 +4253,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           log("sweep.post_review.stall_notice_failed", { error: String((notifyErr as Error)?.message ?? notifyErr) });
         }
         throw e;
+      } finally {
+        releaseHead?.();
       }
     },
 

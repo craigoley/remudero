@@ -7,7 +7,7 @@
  * worker round, which only the in-process round did before.
  */
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,7 +39,7 @@ const reviewHeadHoldDir = (ledgerPath: string): string => join(dirname(ledgerPat
 const deferrals = (rows: Row[]) => rows.filter((row) => row.step === sweep.FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP);
 
 /** The sweep's real fix dispatch over a temp ledger, every effect past the deferral point faked (as W1-T15005's suite). */
-function dispatcher(t: TestContext, head = HEAD) {
+function dispatcher(t: TestContext, head = HEAD, reviewRunner = async (): Promise<number> => 0) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15111-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   for (const dir of ["state/inflight", "repos/fixture", "tmp"]) mkdirSync(join(root, dir), { recursive: true });
@@ -52,7 +52,7 @@ function dispatcher(t: TestContext, head = HEAD) {
     owner: "o", repo: "fixture", localRepoName: "remudero", repoRoot: REPO_ROOT, config: { root, claudeBin: "/bin/true" } as Config,
     ledgerPath, runId: "SWEEP-T15111", plan: { tasks: [task], byId: new Map([[task.id, task]]) }, policy: sweep.DEFAULT_SWEEP_POLICY,
     log: (step: string, extra?: Record<string, unknown>) => { rows.push({ step, ...extra }); },
-    say: () => {}, reviewRunner: async () => 0, issuesImpl: { create: () => assert.fail("no issue") },
+    say: () => {}, reviewRunner, issuesImpl: { create: () => assert.fail("no issue") },
     stallNotice: () => {}, armImpl: () => "armed", armSessionPrsOverride: false, updateBranchImpl: async () => "updated",
     captureRepairFeedbackImpl: () => {}, ghRunImpl: () => {}, disarmImpl: () => undefined,
     readJsonImpl: async () => ({}), updatePrBodyImpl: async () => {},
@@ -92,6 +92,7 @@ async function hostedChild(d: ReturnType<typeof dispatcher>, evidence: FixDispat
       await afterChildStarts?.();
       return { state: "OPEN", merged: false, headSha: liveHead };
     },
+    readMergeFacts: async () => ({ mergeable: "CONFLICTING", headSha: liveHead }),
     readTask: () => ({ found: true, merged: false, retired: false }),
     hold: () => undefined, claimFixAdmission: () => ({ admitted: true }),
     dispatcher: () => ({ dispatchFix: d.effects.dispatchFix! }),
@@ -160,6 +161,66 @@ test("W1-T15111 criterion 1: a fix child defers on a review live in another proc
   assert.equal(unpublished.seen.claimKeys, 0);
 });
 
+test("W1-T15111 criterion 1: a fix child defers on a review live in another process during daemon review startup", async (t) => {
+  const d = dispatcher(t);
+  const latch = () => {
+    let resolve!: () => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<void>((onResolve, onReject) => {
+      resolve = onResolve;
+      reject = onReject;
+    });
+    return { promise, resolve, reject };
+  };
+  const startup = latch();
+  const launch = latch();
+  const childExit = latch();
+  const attempt = "review-daemon-startup";
+  t.after(() => {
+    launch.resolve();
+    childExit.resolve();
+    sweep.installDetachedWorkHost(undefined);
+    sweep.resetChildWork();
+  });
+  sweep.installDetachedWorkHost({
+    hosts: new Set(["review"]), mode: () => "on",
+    spawnReview: async () => {
+      startup.resolve();
+      await launch.promise;
+      return { runId: "hosted-review-fixture", settled: childExit.promise };
+    },
+  });
+
+  let reviewAction: Promise<unknown> | undefined;
+  await hostedChild(d, decidedEvidence(), HEAD, async () => {
+    reviewAction = Promise.resolve(d.effects.postReview!(d.pr, { kind: "full-review" }, attempt));
+    await Promise.race([startup.promise, reviewAction.then(() => assert.fail("review returned before reaching startup"))]);
+    assert.deepEqual(readLedgerLines(d.ledgerPath), [], "the daemon is launching the review before any pending publication");
+    const seenElsewhere = execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+      import { liveReviewHeadHolders } from "#src/lib/review.js";
+      const [path, headSha, prUrl] = process.argv.slice(1);
+      console.log(liveReviewHeadHolders(path, headSha, { prUrl })[0]?.run_id);
+    `, d.ledgerPath, HEAD, PR_URL], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+    assert.equal(seenElsewhere, attempt);
+  });
+  assert.deepEqual(deferrals(d.rows).map((row) => row.review_run), [attempt]);
+  assert.equal(d.seen.claimKeys, 0, "the hosted fix takes no branch claim during review startup");
+
+  launch.resolve();
+  await reviewAction;
+  assert.equal(liveReviewHeadHolders(d.ledgerPath, HEAD).length, 1, "the daemon still holds the head after child registration");
+  childExit.reject(new Error("the review child exited unsuccessfully"));
+  await sweep.drainDetachedSweepActions();
+  assert.deepEqual(liveReviewHeadHolders(d.ledgerPath, HEAD), [], "child settlement releases the daemon's hold");
+  await hostedChild(d, decidedEvidence());
+  assert.equal(d.seen.claimKeys, 1, "the next hosted round dispatches");
+
+  sweep.installDetachedWorkHost(undefined);
+  const failed = dispatcher(t, HEAD, async () => { throw new Error("in-process review failed"); });
+  await assert.rejects(async () => failed.effects.postReview!(failed.pr, { kind: "full-review" }, attempt), /in-process review failed/);
+  assert.deepEqual(liveReviewHeadHolders(failed.ledgerPath, HEAD), [], "an in-process throw also releases the hold");
+});
+
 test("W1-T15111 criterion 1: a fix child that adopts a moved head defers on a review of the new head", async (t) => {
   // The sweep decided against HEAD; the head moved to MOVED, which another process is now reviewing.
   const d = dispatcher(t, MOVED);
@@ -170,6 +231,16 @@ test("W1-T15111 criterion 1: a fix child that adopts a moved head defers on a re
   assert.deepEqual(deferrals(d.rows).map((row) => [row.head_sha, row.review_run]), [[MOVED, review.runId]],
     "THE CLAIM: the adopted head's live review defers the round");
   assert.equal(d.seen.claimKeys, 0);
+
+  const conflicted = dispatcher(t, MOVED);
+  const reviewingConflict = await otherProcessReview(t, conflicted.ledgerPath, MOVED, false);
+  const decidedPr = { ...conflicted.pr, headSha: HEAD };
+  const childRows = await hostedChild({ ...conflicted, pr: decidedPr }, {
+    ...decidedEvidence(HEAD), mergeConflict: { files: [], oursLog: "", theirsLog: "" },
+  }, MOVED);
+  assert.ok(childRows.some((row) => row.step === "sweep.fix.child_head_adopted" && row.to_head === MOVED));
+  assert.deepEqual(deferrals(conflicted.rows).map((row) => [row.head_sha, row.review_run]), [[MOVED, reviewingConflict.runId]]);
+  assert.equal(conflicted.seen.claimKeys, 0, "the hosted conflicted recheck also defers on the adopted head");
 });
 
 test("W1-T15111 criterion 1: a held review and a requeue write different claim markers", async (t) => {
