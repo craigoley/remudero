@@ -132,6 +132,7 @@ import type { CostGovernorResult, LightPassScopeName, MemoryGovernorResult, Queu
 // Value imports are cycle-free: sweep.ts imports nothing from here (W1-T3691, W1-T2744).
 import {
   DEFAULT_SWEEP_POLICY,
+  closeLightPassRefills,
   drainInboxDraftBatches,
   detectStaleBody,
   trackStaleReviewerSkipRecurrence,
@@ -6062,20 +6063,20 @@ export async function runDaemon(
       });
     };
     let abandonedInFlightReviews = 0;
+    let closeFailed = false;
+    let closeFailure: unknown;
     try { await closeOwnedServices(report); }
-    finally {
-      // STOP must close light-pass refills before the detached-judge wait. A review settling during that wait could
-      // otherwise admit another review after the stop has begun.
-      try {
-        if (stopReason === "stopped") {
-          abandonedInFlightReviews = await drainInFlightReviews({ boundMs: sweepWallClockBoundMs });
-        }
-      } finally {
-        await awaitDetachedJudging();
-      }
-    }
+    catch (error) { closeFailed = true; closeFailure = error; }
     if (stopReason === "stopped") {
+      // Close refill admission as soon as STOP begins, but keep the review snapshot after its admitting pass settles.
+      // That pass may still own the review admission currently in hand (W1-T5491).
+      closeLightPassRefills();
       if (backgroundSweep) await backgroundSweep;
+      abandonedInFlightReviews = await drainInFlightReviews({ boundMs: sweepWallClockBoundMs });
+    }
+    await awaitDetachedJudging();
+    if (closeFailed) throw closeFailure;
+    if (stopReason === "stopped") {
       // The pump is stopped above, so no new handoff starts; the active one finishes within the review bound.
       // A full pass leaves its inbox draft batch running past the pass, so a stop waits for it too, within the same bound.
       const [abandonedPass] = await Promise.all([

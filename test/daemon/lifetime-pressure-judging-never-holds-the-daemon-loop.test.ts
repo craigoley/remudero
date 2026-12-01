@@ -14,6 +14,7 @@ import type { Task } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
+import { currentReviewSignal, trackInFlightReview } from "#src/lib/sweep.js";
 
 const scratch: string[] = [];
 after(() => { for (const dir of scratch) rmSync(dir, { recursive: true, force: true }); });
@@ -277,6 +278,42 @@ test("W1-T15435 a detached lifetime-pressure judge that throws during STOP drain
     assert.deepEqual([...(failed[0]!.tasks as string[])].sort(), ["A", "B"], "the row names every judged task");
     assert.equal(failed[0]!.error, "judge refused during STOP drain");
   } finally {
+    await h.finish();
+  }
+});
+
+test("W1-T15435 STOP closes refills promptly but drains reviews after the admitting sweep settles", async () => {
+  const pass = deferred<void>();
+  const review = deferred<void>();
+  let reviewAborted = false;
+  let passStarted = false;
+  const boundMs = 200;
+  const h = harness({ pressured: new Set(), boundMs, extra: () => ({
+    sweep: async () => {
+      passStarted = true;
+      await pass.promise;
+    },
+  }) });
+  void trackInFlightReview(async () => {
+    currentReviewSignal()?.addEventListener("abort", () => { reviewAborted = true; review.resolve(); }, { once: true });
+    await review.promise;
+  }, { taskId: "W1-T5491", prNumber: 15491 });
+  try {
+    await waitFor(() => passStarted);
+    assert.ok(passStarted, "positive control: the admitting sweep started");
+    h.stop();
+    await waitFor(() => h.rows.some((row) => row.step === "daemon.stop"));
+    await delay(boundMs / 4);
+    assert.equal(reviewAborted, false, "STOP has closed refills but has not started the review drain during its pass");
+    assert.equal(await Promise.race([h.run.then(() => true), delay(0).then(() => false)]), false,
+      "STOP continues to wait for the admitting sweep");
+    review.resolve();
+    pass.resolve();
+    assert.equal((await h.run).stopReason, "stopped");
+    assert.equal(reviewAborted, false, "the review settled normally after the pass and before the drain bound");
+  } finally {
+    review.resolve();
+    pass.resolve();
     await h.finish();
   }
 });

@@ -22887,6 +22887,12 @@ export function inFlightReviewRunsNow(): Promise<void>[] {
   return [...inFlightReviewRuns.keys()];
 }
 
+/** Close light-pass review refills without taking the STOP drain snapshot yet. */
+export function closeLightPassRefills(): void {
+  lightPassRefillsClosed = true;
+  lightPassRefillEpoch++;
+}
+
 /** Wait for the reviews in flight NOW to settle, bounded. Reviews admitted after the call are not
  *  awaited, so the drain cannot be extended by new work. Returns how many were still running at the bound. */
 export async function drainInFlightReviews(opts: {
@@ -22896,10 +22902,7 @@ export async function drainInFlightReviews(opts: {
   closeRefills?: boolean;
 }): Promise<number> {
   // A drain is an exit: a freed lane must not refill behind it. The next light pass reopens refills.
-  if (opts.closeRefills !== false) {
-    lightPassRefillsClosed = true;
-    lightPassRefillEpoch++;
-  }
+  if (opts.closeRefills !== false) closeLightPassRefills();
   const running = [...inFlightReviewRuns.keys()];
   for (const work of running) opts.onWait?.(reviewRestartItem(work, inFlightReviewRuns.get(work)!));
   if (running.length === 0) return 0;
