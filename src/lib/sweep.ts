@@ -19445,25 +19445,24 @@ export function withheldEvaluatorsForInput(
       !stickyDispatchedLatest(pr, rows, lines) };
 }
 
-/** W1-T15447 — whether the sweep's sticky-reviewer exclusion, not this ladder's, dispatched the latest withheld attempt: a
- *  `review.sweep.sticky_reviewer` row with an exclusion for this head sits after the previous attempt and before the
- *  latest one. A sticky exclusion that found its provider ineligible says nothing about which evaluators are left. */
+/** W1-T15447 — whether the sweep's sticky-reviewer exclusion, not this ladder's, dispatched the latest withheld attempt:
+ *  a `review.sweep.sticky_reviewer` row with an exclusion names that attempt's own `review_attempt_id`, for this pull
+ *  request and head. An attempt with no attempt id (a manual `rmd review --exclude-provider`) is never one, so its
+ *  genuine unhonoured exclusion stands. A sticky exclusion that found its provider ineligible says nothing about which
+ *  evaluators are left. */
 function stickyDispatchedLatest(
-  pr: Pick<OpenPrView, "headSha"> & { prNumber?: number }, attempts: ReadonlyArray<Record<string, unknown>>, lines: ReadonlyArray<Record<string, unknown>>,
+  pr: Pick<OpenPrView, "headSha"> & { prNumber?: number }, attempts: ReadonlyArray<Record<string, unknown>>,
+  lines: ReadonlyArray<Record<string, unknown>>,
 ): boolean {
   const latest = attempts.at(-1);
-  // No PR number, no row can be shown to speak for this PR: the genuine unhonoured exclusion stands.
   if (latest === undefined || pr.prNumber === undefined) return false;
-  const latestAt = lines.indexOf(latest);
-  const previousAt = attempts.length > 1 ? lines.indexOf(attempts.at(-2)!) : -1;
-  for (let i = latestAt - 1; i > previousAt; i--) {
-    const row = lines[i]!;
-    // Keyed on the pull request AND its head: another PR sharing this head SHA never speaks for this one (W1-T15447 C3).
-    if (row.step === STICKY_REVIEWER_STEP && row.pr_number === pr.prNumber && row.head_sha === pr.headSha) {
-      return Array.isArray(row.exclude_providers) && row.exclude_providers.length > 0;
-    }
-  }
-  return false;
+  const reviewer = lines.findLast((row) => row.step === "review.reviewer" && row.run_id === latest.run_id);
+  const attemptId = typeof latest.review_attempt_id === "string" ? latest.review_attempt_id
+    : typeof reviewer?.review_attempt_id === "string" ? reviewer.review_attempt_id : undefined;
+  if (attemptId === undefined) return false;
+  const sticky = lines.findLast((row) => row.step === STICKY_REVIEWER_STEP && row.review_attempt_id === attemptId &&
+    row.pr_number === pr.prNumber && row.head_sha === pr.headSha);
+  return Array.isArray(sticky?.exclude_providers) && sticky.exclude_providers.length > 0;
 }
 
 /** W1-T13945 — where a repeated withheld verdict at this input stands. One attempt is rung 1 (undefined here: re-admitted
@@ -32008,9 +32007,6 @@ async function runSweepPinned(
       );
       return;
     }
-    // W1-T15447 C4: one sticky row per dispatch, written only after this run won the claim, so a lost claim leaves none.
-    // Written here alone: the production `log` appends to the ledger too.
-    if (job.stickyLine !== undefined && !deps.dryRun) appendLine(deps.ledgerPath, job.stickyLine);
     if (jobDisposition === "post-review" && reviewMode.kind === "full-review" && job.pr.priorReviewAttemptsForInput === 0 &&
         job.pr.checksState === "green" && job.pr.requiredContextsUnreadable !== true && job.pr.reviewPostRefused !== true &&
         !hostGapReviews.has(job.reviewKey) &&
@@ -32062,6 +32058,13 @@ async function runSweepPinned(
       surface: deps.repairAdmissionSurface ?? "full",
       observation_version: 1,
     });
+    // W1-T15447 C4: one sticky row per dispatch, written only once this run won the claim and passed every return
+    // before the review starts (the GitHub comment recovery above included), and naming the attempt it dispatched.
+    // A restore re-posts a delivered verdict: no reviewer is dispatched, so it writes none. Written here alone: the
+    // production `log` appends to the ledger too.
+    if (job.stickyLine !== undefined && reviewMode.kind !== "restore" && !deps.dryRun) {
+      appendLine(deps.ledgerPath, { ...job.stickyLine, review_attempt_id: reviewAttemptId });
+    }
     if (deps.detachReviewWait) {
       await finalizeDisposition(job.index, job.pr, jobDisposition, job.reason, job.question,
         true, false, undefined, undefined, undefined, undefined, undefined);

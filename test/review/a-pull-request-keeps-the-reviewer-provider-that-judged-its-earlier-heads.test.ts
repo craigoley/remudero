@@ -80,6 +80,12 @@ test("W1-T15447 a later head is spawned with every provider but the earlier revi
   const throughReuse = await dispatched([...judged(1, "claude"), reused]);
   assert.deepEqual(throughReuse.pr.excludeProviders, ["codex"], "a reused verdict does not hide the provider that judged its source");
   assert.equal(throughReuse.sticky?.judged_head_sha, OLD);
+  // A proof-only re-judgement (review_discriminated) names no judge either: the walk reaches its source head.
+  const discriminated: Row = { ...reused, run_id: "review-PR21342-disc", review_reused: false, review_discriminated: true,
+    discriminated_from_head_sha: OLD };
+  delete discriminated.reused_from_head_sha;
+  const throughDiscrimination = await dispatched([...judged(1, "claude"), discriminated]);
+  assert.deepEqual(throughDiscrimination.pr.excludeProviders, ["codex"], "a proof-only verdict does not hide the earlier judge");
 });
 
 test("W1-T15447 an ineligible earlier provider never holds the review", () => {
@@ -128,13 +134,19 @@ test("W1-T15447 an explicit exclusion and a first review spawn exactly as on mai
   assert.deepEqual(explicit.sticky?.run_exclusion, ["codex"]);
   // A ladder re-run (W1-T13945) whose own exclusion found no alternative is a genuine rung-4 hold. A sticky row written
   // for ANOTHER pull request at the same head SHA never turns it back into a re-run.
-  const ladderRows = (stickyPr: number): Row[] => [...judged(1, "claude"), ...withheldAt(1, "codex"),
+  const ladderRows = (stickyPr: number, stickyAttempt: string, latestAttempt: string | null = "attempt-w2"): Row[] => [
+    ...judged(1, "claude"), ...withheldAt(1, "codex"),
     { ts: new Date(NOW - 8.5 * 60_000).toISOString(), run_id: "SWEEP-0", task_id: "W1-T15999", step: STICKY_REVIEWER_STEP, pr_number: stickyPr,
-      head_sha: HEAD, exclude_providers: ["codex"] },
-    ...withheldAt(2, "codex", { exclusion_unhonoured: "no eligible alternative" })];
-  assert.equal(reviewWithheldLadder(viewFor(), ladderRows(21999))?.rung, 4,
+      head_sha: HEAD, exclude_providers: ["codex"], review_attempt_id: stickyAttempt },
+    ...withheldAt(2, "codex", { exclusion_unhonoured: "no eligible alternative", review_attempt_id: latestAttempt })];
+  assert.equal(reviewWithheldLadder(viewFor(), ladderRows(21999, "attempt-w2"))?.rung, 4,
     "another PR's sticky row at this head SHA leaves the genuine exclusion_unhonoured hold standing");
-  assert.notEqual(reviewWithheldLadder(viewFor(), ladderRows(21342))?.rung, 4, "this PR's own sticky row is what it speaks for");
+  assert.notEqual(reviewWithheldLadder(viewFor(), ladderRows(21342, "attempt-w2"))?.rung, 4,
+    "the sticky row that dispatched this very attempt is what it speaks for");
+  // A manual `rmd review --exclude-provider` attempt carries no attempt id, and a sticky receipt for another attempt of
+  // this PR is not its dispatch: either way the genuine unhonoured exclusion holds at rung 4.
+  assert.equal(reviewWithheldLadder(viewFor(), ladderRows(21342, "attempt-w2", null))?.rung, 4, "a manual attempt is never a sticky dispatch");
+  assert.equal(reviewWithheldLadder(viewFor(), ladderRows(21342, "attempt-other"))?.rung, 4, "a receipt for another attempt speaks for none");
   // A pending verdict is not a judged head.
   assert.equal(stickyReviewerExclusion(viewFor(), judged(1, "claude", OLD, "pending")).excludeProviders, undefined);
 });
@@ -160,6 +172,20 @@ test("W1-T15447 the sticky choice is logged with the earlier provider and head",
   await runSweep([viewFor({ reviewPendingOwnerRunId: "review-PR21342-live" })], lost, DEFAULT_SWEEP_POLICY);
   assert.equal(lost.reviewed.length, 0, "the claim is lost: the act-time re-reader is unavailable");
   assert.equal(rowsAt(lost.ledgerPath).filter((r) => r.step === STICKY_REVIEWER_STEP).length, 0, "a lost claim writes no sticky row");
+  // A claim won, then answered by the GitHub comment recovery (W1-T13720), dispatches no reviewer and writes no row.
+  const DIGEST = "v2:recovered-input";
+  const recovering = sweepDeps(judged(1, "claude"));
+  (recovering as unknown as Record<string, unknown>).readReviewEvidenceRecord = async () => ({ commentId: 77,
+    row: { state: "failure", head_sha: HEAD, pr_url: PR_URL, review_input_digest: DIGEST, decision_verdict: { state: "failure", criteria: [] } } });
+  await runSweep([viewFor({ reviewState: "failure", reviewInputDigest: DIGEST, priorReviewAttemptsForInput: 0 } as Partial<OpenPrView>)],
+    recovering, DEFAULT_SWEEP_POLICY);
+  const recoveringRows = rowsAt(recovering.ledgerPath);
+  assert.ok(recoveringRows.some((r) => r.step === "review.posted" && r.review_source === "github-comment"),
+    `positive control: the recovery path answered the claim (${JSON.stringify(recoveringRows.map((r) => r.step))})`);
+  assert.equal(recovering.reviewed.length, 0, "the recovered verdict dispatches no reviewer");
+  assert.equal(recoveringRows.filter((r) => r.step === STICKY_REVIEWER_STEP).length, 0, "and writes no sticky row");
+  // The dispatched row names the attempt it dispatched.
+  assert.match(String(logged.stickyRows[0]?.review_attempt_id), /^review-PR21342-/);
 });
 
 test("W1-T15447 an unread or split history adds no exclusion and names why", async () => {
@@ -190,10 +216,12 @@ test("W1-T15447 a verdict posted under a run with no reviewer row keeps the prov
 
 const withheldAt = (n: number, provider: string, extra: Row = {}): Row[] => {
   const runId = `review-PR21342-w${n}`;
+  const attempt = extra.review_attempt_id === null ? {} : { review_attempt_id: String(extra.review_attempt_id ?? `attempt-w${n}`) };
+  delete extra.review_attempt_id;
   const at = new Date(NOW - (10 - n) * 60_000).toISOString();
   return [
-    { ts: at, run_id: runId, task_id: "W1-T15342", step: "review.reviewer", provider, ...extra },
-    { ts: at, run_id: runId, task_id: "W1-T15342", step: "review.semantic_incomplete", pr_url: PR_URL, head_sha: HEAD, provider,
+    { ts: at, run_id: runId, task_id: "W1-T15342", step: "review.reviewer", provider, ...attempt, ...extra },
+    { ts: at, run_id: runId, task_id: "W1-T15342", step: "review.semantic_incomplete", pr_url: PR_URL, head_sha: HEAD, provider, ...attempt,
       reason: "reviewer output incomplete" },
   ];
 };
@@ -206,7 +234,7 @@ test("W1-T15447 a retry after one withheld attempt on the new head still keeps t
   // (exclusion_unhonoured) is not read as "no evaluator left": the review re-runs, it is not held.
   const rows = [...judged(1, "claude"), ...withheldAt(1, "codex"),
     { ts: new Date(NOW - 8.5 * 60_000).toISOString(), run_id: "SWEEP-0", task_id: "W1-T15342", step: STICKY_REVIEWER_STEP, pr_number: 21342,
-      head_sha: HEAD, exclude_providers: ["codex"] },
+      head_sha: HEAD, exclude_providers: ["codex"], review_attempt_id: "attempt-w2" },
     ...withheldAt(2, "codex", { exclusion_unhonoured: "no eligible alternative" })];
   const ladder = await dispatched(rows);
   assert.deepEqual(ladder.pr.excludeProviders, ["codex"], "rung 2 excludes the provider that withheld, and the review is dispatched");

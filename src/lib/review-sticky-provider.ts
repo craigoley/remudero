@@ -28,9 +28,10 @@ export interface StickyReviewer {
 const isEarlierVerdict = (row: Record<string, unknown>, pr: { prUrl: string; headSha: string }): boolean =>
   row.step === "review.posted" && row.pr_url === pr.prUrl && (row.state === "success" || row.state === "failure") &&
   typeof row.head_sha === "string" && row.head_sha !== pr.headSha && typeof row.run_id === "string" &&
-  // A reused verdict (`review_reused`, src/cli/commands/sweep.ts) names no judge of its own: its judge sat on the head it
-  // was reused from, an older head this walk reaches next.
-  row.review_reused !== true;
+  // A reused verdict (`review_reused`) or a proof-only re-judgement (`review_discriminated`, both src/cli/commands/sweep.ts)
+  // names no judge of its own: its judge sat on the head it was reused or discriminated from, an older head this walk
+  // reaches next.
+  row.review_reused !== true && row.review_discriminated !== true;
 
 /** The provider that judged the pull request's newest judged EARLIER head: each terminal `review.posted` row's
  *  `evaluator_provenance.provider`, else the same run's `review.reviewer` row. A withheld attempt on this head does not
