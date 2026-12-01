@@ -1617,6 +1617,8 @@ export function isOpsPullRequestWatchRow(line: string): boolean {
 }
 
 export interface DaemonDeps {
+  /** Immutable identity of the code loaded at boot, independent of later checkout changes. */
+  loadedCodeSha?: string;
   /** W1-T13286: the selection-timing row's own clock, so timing never consumes a reading of `now` a decision depends on. */
   selectionTimingNow?: () => number;
   /** Absent by default. This reads completed state only; it never awaits a private source on the tick. */
@@ -6576,18 +6578,19 @@ export async function runDaemon(
     // every busy reason is one it waits out, as deriveLatchDrainDeadline would predict it at a latch taken now. A daemon
     // with no handoff wired asks nothing, and its decision reads as before.
     const handsOff = deps.handoff?.enabled() === true;
-    const drained = handsOff && busyReasons.every((busyReason) => HANDOVER_DRAINED_BUSY_REASONS.includes(busyReason));
+    const drained = busy && handsOff && busyReasons.every((busyReason) => HANDOVER_DRAINED_BUSY_REASONS.includes(busyReason));
     const inProcessLanes = lanes.filter((dir) => dir === undefined).length;
+    const handoverDrain = drained ? deriveLatchDrainDeadline(nowMs) : undefined;
     const handover = busy && deps.handoff ? freshnessHandover({ enabled: handsOff, busyReasons, maxDrainWaitMs: freshnessMaxDrainWaitMs,
       ...(adoptableLanes !== undefined
         ? { lanes: { inProcess: inProcessLanes, notAdoptable: lanes.length - inProcessLanes - adoptableLanes } } : {}),
-      ...(drained ? { drain: deriveLatchDrainDeadline(nowMs) } : {}),
+      ...(handoverDrain ? { drain: handoverDrain } : {}),
       ...(drained && deps.handoff?.headroom ? { headroom: deps.handoff.headroom() } : {}) }) : undefined;
     const decision = decideFreshnessRestart({ changes, busy, staleSinceMs: staleAtMs, nowMs, state: freshnessPressure, withheldReviews,
       threshold: bounds.threshold, ageHorizonMs: bounds.stalenessHorizonMs,
       loopOnlyHorizonMs: bounds.loopOnlyHorizonMs ?? bounds.stalenessHorizonMs, classSinceMs, stallShare, ...(handover ? { handover } : {}) });
     freshnessPressure = decision.state;
-    return { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds, handover };
+    return { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds, handover, handoverDrain };
   };
 
   const measureLoopStalls = (nowMs: number) => {
@@ -6599,6 +6602,7 @@ export async function runDaemon(
     return { blockedMs, windowMs, share: windowMs > 0 ? blockedMs / windowMs : 0 };
   };
   let freshnessDecidedAtMs: number | undefined;
+  let safeHandoverDrain: { newSha: string; atMs: number; deadline: DrainDeadline } | undefined;
   // W1-T12231: the last score's change weight and stale reading, used with the current stall share to predict release.
   let freshnessOutlook: { weight: number; staleSinceMs: number } | undefined;
   const freshnessPhases: { decision_to_latch?: number; lanes?: number; pre_exit_pass?: number; drain?: number;
@@ -6608,7 +6612,8 @@ export async function runDaemon(
     observeFreshnessAdvance(freshness.newSha, nowMs, freshness.staleSinceMs, freshness.changes);
     const staleAtMs = staleSinceMs!;
     const stall = measureLoopStalls(nowMs);
-    const { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds, handover } = scoreFreshness(freshness.changes, nowMs, lanes, stall.share);
+    const { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds, handover, handoverDrain } =
+      scoreFreshness(freshness.changes, nowMs, lanes, stall.share);
     freshnessOutlook = { weight: decision.weight, staleSinceMs: staleAtMs };
     const expedite = deps.taskExpedite ? pendingExpedite(freshness.changes, deps.taskExpedite) : undefined;
     const coalesced = coalesceFreshnessRestart({
@@ -6631,7 +6636,12 @@ export async function runDaemon(
         : {}),
     };
     const action = coalesced.action === "hold" ? "defer" : coalesced.action;
-    if (action === "restart") freshnessDecidedAtMs ??= nowMs;
+    if (action === "restart") {
+      freshnessDecidedAtMs ??= nowMs;
+      if (handover?.safe && handoverDrain) {
+        safeHandoverDrain = { newSha: freshness.newSha, atMs: nowMs, deadline: handoverDrain };
+      }
+    }
     const released = ["window_quiet", "upper_age", INSTALL_INPUTS_RELEASE, EXPEDITE_RELEASE, LOOP_STALL_RELEASE].includes(coalesced.reason);
     if (coalesced.action === "hold" || freshnessHeld || released) {
       log("daemon.freshness_coalesced", {
@@ -6842,11 +6852,11 @@ export async function runDaemon(
     sweepEndedEarly ||= stop;
     return stop;
   };
-  const beginLatchDrain = (latchAtMs: number): void => {
+  const beginLatchDrain = (latchAtMs: number, measuredDeadline?: DrainDeadline): void => {
     if (latchDrain?.latchAtMs === latchAtMs) return;
     closeDirectMergeAdmissions("freshness_latch");
     const lengths = measuredReviewLength();
-    const deadline = deriveLatchDrainDeadline(latchAtMs);
+    const deadline = measuredDeadline ?? deriveLatchDrainDeadline(latchAtMs);
     // Work admitted after the decision is drained on the exit's own bound, so its window keeps today's limit at least.
     const windowDeadlineMs = Math.max(deadline.deadlineMs, latchAtMs + Math.min(sweepWallClockBoundMs, freshnessMaxDrainWaitMs));
     restartWindow = { deadlineMs: windowDeadlineMs, held: 0, latchAtMs,
@@ -7111,7 +7121,8 @@ export async function runDaemon(
     closeDirectMergeAdmissions("freshness_exit");
     // Watchdog requests restart this process in place at its current code sha. Only a code advance has a
     // different tree for a standby to run, so never prepare a handover for the same-sha request path.
-    if (deps.handoff?.enabled() && freshness.restartRequest === undefined && freshness.oldSha !== freshness.newSha) {
+    if (deps.handoff?.enabled() && freshness.restartRequest === undefined &&
+        (deps.loadedCodeSha ?? freshness.oldSha) !== freshness.newSha) {
       handoffStart ??= deps.handoff.begin(freshness.newSha);
     }
     // Install BEFORE the loop stops, so the relaunched process inherits deps matching the new sha (W1-T151).
@@ -7161,6 +7172,11 @@ export async function runDaemon(
   const stopForFreshness = async (
     freshness: Extract<DaemonFreshness, { stale: true }>, dispatchLatchAtMs?: number, advanceSinceMs?: number,
   ): Promise<DaemonSummary> => {
+    // A cycle-top handover has no dispatch latch, but owes the fix or review the same wait it measured.
+    if (dispatchLatchAtMs === undefined && freshness.restartRequest === undefined && safeHandoverDrain?.newSha === freshness.newSha) {
+      dispatchLatchAtMs = safeHandoverDrain.atMs;
+      beginLatchDrain(dispatchLatchAtMs, safeHandoverDrain.deadline);
+    }
     const preExitPass = await (preparedFreshnessExit ??= prepareFreshnessExit(freshness, dispatchLatchAtMs, advanceSinceMs));
     // W1-T14545: the drain is done; a ready standby takes over, and anything else is today's exit.
     const handoff = handoffStart ? await handoffStart : undefined;
@@ -8914,6 +8930,12 @@ export async function runDaemon(
     // restart that never happened, corrupting the very falsifier design (v) exists to hold.
     const requestStaleReviewerRestart = (): Extract<DaemonFreshness, { stale: true }> | undefined => {
       if (tickStaleReviewerAction.kind !== "restart" || tickStaleReviewerAction.originMainSha === checkoutBlockedTarget) return undefined;
+      // The reviewer may have read a different checkout. The code that would be replaced is this daemon's boot code.
+      const oldSha = deps.loadedCodeSha ?? tickStaleReviewerAction.codeSha;
+      const newSha = tickStaleReviewerAction.originMainSha;
+      if (oldSha === newSha) return undefined;
+      const candidate = { stale: true as const, oldSha, newSha };
+      if (deps.handoff && decideFreshness(candidate) !== "restart") return undefined;
       staleReviewerRecurrence = staleReviewerRecurrence
         ? { ...staleReviewerRecurrence, restartRequested: true }
         : staleReviewerRecurrence;
@@ -8922,7 +8944,7 @@ export async function runDaemon(
         origin_main_sha: tickStaleReviewerAction.originMainSha,
         streak: tickStaleReviewerAction.streak,
       });
-      return { stale: true, oldSha: tickStaleReviewerAction.codeSha, newSha: tickStaleReviewerAction.originMainSha };
+      return candidate;
     };
 
     // The clock that spans the former gap. It stays live across the reconciliation rungs below and is
@@ -10273,8 +10295,10 @@ export async function runDaemon(
     const decideRestart = (freshness: Extract<DaemonFreshness, { stale: true }>): void => {
       if (!restartDecided) {
         restartDecided = freshness;
-        restartWait.decidedAtMs = daemonClock.now();
-        beginLatchDrain(restartWait.decidedAtMs);
+        const handover = freshness.restartRequest === undefined && safeHandoverDrain?.newSha === freshness.newSha
+          ? safeHandoverDrain : undefined;
+        restartWait.decidedAtMs = handover?.atMs ?? daemonClock.now();
+        beginLatchDrain(restartWait.decidedAtMs, handover?.deadline);
       }
       if (childMode) releaseChildren?.();
     };

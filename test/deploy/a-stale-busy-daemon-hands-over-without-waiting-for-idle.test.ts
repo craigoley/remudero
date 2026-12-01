@@ -17,7 +17,7 @@ import { runDaemon, type DaemonDeps, type DaemonFreshness } from "#src/lib/daemo
 import * as judge from "#src/lib/deploy-judge.js";
 import { loadPlan } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
-import { trackInFlightReview } from "#src/lib/sweep.js";
+import { detachSweepAction, trackInFlightReview } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
@@ -137,6 +137,64 @@ async function busyDaemon(input: {
 
 const firstDecision = (rows: Row[]): Row => rows.find((row) => row.step === "daemon.freshness_decision")!;
 
+async function cycleTopDaemon(input: {
+  freshness: DaemonFreshness;
+  loadedCodeSha: string;
+  reviewerStale?: boolean;
+  switchOn?: boolean;
+  detachedFix?: boolean;
+}) {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15401-cycle-`));
+  scratch.push(root);
+  const path = join(root, "tasks.yaml");
+  writeFileSync(path, "[]\n");
+  const rows: Row[] = [];
+  const begun: string[] = [];
+  const fix = deferred<void>();
+  const yielded: string[] = [];
+  let sweeps = 0;
+  let stop = false;
+  const fixHistory = [1, 2, 3].flatMap((round) => {
+    const start = Date.UTC(2026, 10, 29, 2, round);
+    const round_id = String(round);
+    return [
+      JSON.stringify({ ts: new Date(start).toISOString(), step: "fix.dispatch", round_id }),
+      JSON.stringify({ ts: new Date(start + 900_000).toISOString(), step: "fix.done", round_id }),
+    ];
+  });
+  if (input.detachedFix) detachSweepAction(fix.promise, { actionKind: "fix-dispatch", taskId: "W1-FIX" });
+  const run = runDaemon(loadPlan(path), {
+    ...hostIndependentDaemonDeps(),
+    loadedCodeSha: input.loadedCodeSha,
+    refreshMerged: () => () => false,
+    checkStop: () => stop ? "cleanup" : undefined,
+    checkFreshness: () => input.freshness,
+    sleep: async () => { await delay(1); },
+    readLedgerLines: () => fixHistory,
+    runOne: async () => assert.fail("the empty plan cannot dispatch"),
+    ...(input.reviewerStale ? { sweep: async () => {
+      sweeps++;
+      return { reviewerCodeStale: { oldSha: STALE.oldSha, newSha: STALE.newSha } };
+    } } : {}),
+    handoff: {
+      enabled: () => input.switchOn ?? true,
+      headroom: () => ({ ok: true, detail: "fixture: 8 GiB free" }),
+      begin: async (sha: string) => {
+        begun.push(sha);
+        return {
+          runId: "standby", pid: undefined, slot: { dir: root, sha },
+          ready: async () => true,
+          yieldTo: () => { yielded.push(sha); },
+          abort: () => assert.fail("the ready standby should not be aborted"),
+        };
+      },
+    },
+    log: (step, extra) => { rows.push({ step, ...extra }); },
+  }, { pollIntervalMs: 5, freshnessMinLifetimeMs: 0, sweepWallClockBoundMs: 50, freshnessMaxDrainWaitMs: 1_800_000 });
+  return { rows, begun, yielded, sweeps: () => sweeps, finishFix: () => fix.resolve(), run,
+    cleanup: async () => { stop = true; fix.resolve(); await run; } };
+}
+
 test("W1-T15401 criterion 1: a stale busy daemon hands over once a safe handover is available", async () => {
   const { rows, begun } = await busyDaemon({ freshness: STALE, history: REVIEW_HISTORY,
     settle: (_rows, begun) => begun.length > 0 });
@@ -156,6 +214,24 @@ test("W1-T15401 criterion 1: a stale busy daemon hands over once a safe handover
   assert.ok(Number(highDecision.weight) >= Number(highDecision.score_limit), "change pressure reaches the score limit");
   assert.equal(highDecision.action, "restart", "a safe handover takes precedence over the quiet window");
   assert.deepEqual(high.begun, [STALE.newSha]);
+
+  const cycle = await cycleTopDaemon({ freshness: STALE, loadedCodeSha: STALE.oldSha, detachedFix: true });
+  try {
+    await until(() => cycle.begun.length > 0 || cycle.rows.some((row) =>
+      row.step === "daemon.freshness_decision" && row.action === "defer"), "cycle-top handover is considered");
+    assert.deepEqual(cycle.begun, [STALE.newSha], String(firstDecision(cycle.rows)?.reason));
+    const drain = cycle.rows.find((row) => row.step === "daemon.freshness_drain.started");
+    assert.equal(drain?.derived_wait_ms, 900_000, "the cycle-top exit uses the measured fix wait");
+    await delay(100);
+    assert.equal(cycle.rows.some((row) => row.step === "daemon.freshness_drain.completed"), false,
+      "the fix remains protected past the 50 ms sweep fallback");
+    assert.deepEqual(cycle.yielded, []);
+    cycle.finishFix();
+    assert.equal((await cycle.run).handedOff, true);
+    assert.deepEqual(cycle.yielded, [STALE.newSha], "the standby takes over after the fix settles");
+  } finally {
+    await cycle.cleanup();
+  }
 });
 
 test("W1-T15401 criterion 1: a safe handover restarts past the minimum lifetime and is still held by it inside", () => {
@@ -219,6 +295,20 @@ test("W1-T15401 criterion 2: a stale daemon with no safe handover keeps running 
   assert.ok(pressureDecision.pressure >= 10, "age raises pressure past the limit");
   assert.equal(pressureDecision.action, "defer", "age pressure cannot bypass an unsafe handover");
   assert.match(pressureDecision.reason, /no safe handover: the handoff switch is off$/);
+
+  const recovery = await cycleTopDaemon({ freshness: { stale: false }, loadedCodeSha: STALE.oldSha,
+    detachedFix: true, switchOn: false, reviewerStale: true });
+  try {
+    await until(() => recovery.rows.some((row) =>
+      row.step === "daemon.freshness_decision" || row.step === "review.stale_reviewer_restart_requested"), "reviewer recovery is considered");
+    const recoveryDecision = firstDecision(recovery.rows);
+    assert.equal(recoveryDecision?.action, "defer", "reviewer recurrence also defers while the fix is live");
+    assert.match(String(recoveryDecision.reason), /no safe handover: the handoff switch is off$/);
+    assert.equal(recovery.rows.some((row) => row.step === "review.stale_reviewer_restart_requested"), false);
+    assert.deepEqual(recovery.begun, []);
+  } finally {
+    await recovery.cleanup();
+  }
 });
 
 test("W1-T15401 criterion 2: each unmet precondition is named", () => {
@@ -280,4 +370,15 @@ test("W1-T15401 criterion 3: a fresh daemon never hands over", async () => {
   assert.equal(exit.old_sha, STALE.oldSha);
   assert.equal(exit.new_sha, STALE.oldSha);
   assert.deepEqual(watchdog.begun, [], "a current daemon never starts a standby for a watchdog request");
+
+  const recovery = await cycleTopDaemon({ freshness: { stale: false }, loadedCodeSha: STALE.newSha, reviewerStale: true });
+  try {
+    await until(() => recovery.sweeps() >= 4 || recovery.begun.length > 0, "stale reviewer recurrence");
+    assert.ok(recovery.sweeps() >= 4, "reviewer observations recur while the boot SHA is current");
+    assert.equal(recovery.rows.some((row) =>
+      row.step === "review.stale_reviewer_restart_requested" || row.step === "daemon.freshness_decision"), false);
+    assert.deepEqual(recovery.begun, [], "an older checkout SHA cannot start a handover from the current boot SHA");
+  } finally {
+    await recovery.cleanup();
+  }
 });

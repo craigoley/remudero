@@ -3171,6 +3171,7 @@ export async function daemonCommand(
         } : {}),
         consumeDrainNow: () => consumeDrainNow(config.root),
         runChildAdoptable,
+        loadedCodeSha: daemonLoadedCodeSha,
         // W1-T11327: the progress watchdog's restart-in-place request, exited on with this process's own boot sha.
         // W1-T14545: off unless state/daemon-handoff.on exists; read at each restart decision.
         handoff: deps.handoff ?? createDaemonHandoff({ stateDir: join(config.root, "state"),
