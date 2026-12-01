@@ -246,6 +246,7 @@ import {
   reviewHeadHeldHere,
   type ReviewHeadHoldScope,
   automergeHoldFromLedger,
+  fixHoldFromLedger,
   describeHoldSetter,
   cappedOverrideFromLedger,
   decideAutoMergeArm,
@@ -23842,6 +23843,13 @@ export function countedYieldingFixClaim<P extends { prNumber: number; headSha?: 
   let consulted = false;
   const yielded = yieldingFixClaim<P>(surface, (pr) => { consulted = true; return inner(pr); }, lines, nowMs, log, waiting, admitted);
   return (pr) => {
+    // W1-T15461: a confirmed per-PR fix hold stands — the claim yields before review precedence or capacity is read.
+    const hold = fixHoldFromLedger(lines, pr.prNumber);
+    if (hold) {
+      const reason = `fix hold on #${pr.prNumber} by ${describeHoldSetter(hold)}: ${hold.reason} — no fix round starts until it is released`;
+      log?.(FIX_CLAIM_YIELDED_STEP, { surface, pr_number: pr.prNumber, head_sha: pr.headSha, cause: "fix_hold", held_by: hold.by, reason });
+      return { admitted: false, reason };
+    }
     consulted = false;
     const grant = yielded(pr);
     if (!grant.admitted && !consulted) {

@@ -36084,7 +36084,7 @@ export function mergeHoldCommand(
   if (authorized.input.authority === "agent-cli") {
     console.log(
       `### rmd merge-hold — AGENT NOTE recorded for ${result.scope}; by ${parsed.input.by}: ${parsed.input.reason}. ` +
-        `An agent hold is audit-only (authority agent-cli): it does NOT block auto-merge.`,
+        `An agent hold is audit-only (authority agent-cli): it does NOT ${authorized.input.scope === "fix" ? "hold the fix lane" : "block auto-merge"}.`,
     );
     return 0;
   }
@@ -44976,9 +44976,9 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "merge-hold",
-    syntax: "rmd merge-hold <engage|release> [--pr <n> [--task <id>]] --by <name> --reason <text> --confirm",
-    summary: "Engage or release an attributable, durable PR or fleet auto-merge hold.",
-    detail: "confirmed human writer for the durable auto-merge refusal: engage/release requires --by, --reason and --confirm from an interactive terminal; a non-interactive process cannot impersonate an operator by supplying --by. --pr scopes the decision to one pull request, while omitting it scopes the decision to the whole fleet; --task is optional PR-only board enrichment and must be a W1-T<n> id; while held, the daemon withdraws existing auto-merge and refuses new arms.",
+    syntax: "rmd merge-hold [--fix] <engage|release> [--pr <n> [--task <id>]] --by <name> --reason <text> --confirm",
+    summary: "Engage or release an attributable, durable PR or fleet auto-merge hold, or a per-PR fix hold.",
+    detail: "confirmed human writer for the durable auto-merge refusal: engage/release requires --by, --reason and --confirm from an interactive terminal; a non-interactive process cannot impersonate an operator by supplying --by. --pr scopes the decision to one pull request, while omitting it scopes the decision to the whole fleet; --task is optional PR-only board enrichment and must be a W1-T<n> id; while held, the daemon withdraws existing auto-merge and refuses new arms. --fix (W1-T15461) scopes the decision to the fix lane of the one PR --pr names: while it stands the sweep starts no fix round on that PR (a hand push lands undisturbed); it never blocks review, arm or merge.",
   },
   {
     name: "feedback-reconcile",
