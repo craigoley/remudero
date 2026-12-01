@@ -14,7 +14,9 @@ const PR_COMMITS_QUERY = `query($owner:String!,$repo:String!,$number:Int!,$after
         nodes{commit{oid statusCheckRollup{contexts(first:100){
           nodes{__typename
             ... on CheckRun{name status conclusion startedAt completedAt detailsUrl externalId databaseId
-              checkSuite{branch{name} workflowRun{databaseId workflow{databaseId name}}}}
+              checkSuite{branch{name}
+                matchingPullRequests(first:2,states:[OPEN,CLOSED,MERGED]){totalCount nodes{number}}
+                workflowRun{databaseId event workflow{databaseId name}}}}
             ... on StatusContext{context state createdAt updatedAt}}
           pageInfo{hasNextPage}}}}}
         pageInfo{hasNextPage endCursor}
@@ -25,15 +27,12 @@ const PR_COMMITS_QUERY = `query($owner:String!,$repo:String!,$number:Int!,$after
 
 type JsonObject = Record<string, unknown>;
 
-/** A decoded rollup entry. `pullRequestHead` is true only for a check run whose check suite ran for the pull request's
- *  own head branch. A shared commit's rollup also holds the runs another pull request triggered on it; those are
- *  absent here, so a reader never takes another pull request's run as this one's (W1-T15383). */
+/** A decoded rollup entry with an unambiguous PR association from its check suite. */
 export interface CiLearningRollupEntry extends RollupCheckEntry {
   pullRequestHead?: true;
 }
 
-/** Whether a rollup entry is a check run this pull request's own head branch triggered, as the decoder bound it. A
- *  status context, an entry from another reader, or a run from another branch is not. */
+/** Commit-wide status contexts and check runs with an unknown or ambiguous PR association do not qualify. */
 export function ranForPullRequest(entry: RollupCheckEntry): boolean {
   return (entry as CiLearningRollupEntry).pullRequestHead === true;
 }
@@ -51,7 +50,7 @@ function optionalString(value: unknown): string | undefined {
 }
 
 /** A context page we cannot see in full is unreadable, never an empty or green rollup. */
-function contextsFromGraphql(value: unknown, headRefName: string | undefined): CiLearningRollupEntry[] | undefined {
+function contextsFromGraphql(value: unknown, prNumber: number, headRefName: string | undefined): CiLearningRollupEntry[] | undefined {
   if (value === null) return [];
   const rollup = object(value);
   const contexts = object(rollup?.contexts);
@@ -72,6 +71,12 @@ function contextsFromGraphql(value: unknown, headRefName: string | undefined): C
       const workflowId = optionalId(workflow?.databaseId);
       const workflowName = optionalString(workflow?.name) || undefined;
       const branch = optionalString(object(suite?.branch)?.name);
+      const matchingPulls = object(suite?.matchingPullRequests);
+      const matches = matchingPulls?.nodes;
+      const prEvent = run?.event === "pull_request" || run?.event === "pull_request_target";
+      // A shared branch and commit may match PRs targeting different bases. Never narrow this lookup by base.
+      const uniqueMatch = matchingPulls?.totalCount === 1 && Array.isArray(matches) && matches.length === 1
+        && object(matches[0])?.number === prNumber;
       entries.push({
         name: row.name,
         status: row.status,
@@ -84,7 +89,7 @@ function contextsFromGraphql(value: unknown, headRefName: string | undefined): C
         ...(workflowRunId === undefined ? {} : { workflowRunId }),
         ...(workflowId === undefined ? {} : { workflowId }),
         ...(workflowName === undefined ? {} : { workflowName }),
-        ...(headRefName && branch === headRefName ? { pullRequestHead: true as const } : {}),
+        ...(prEvent && uniqueMatch && headRefName && branch === headRefName ? { pullRequestHead: true as const } : {}),
       });
     } else if (row?.__typename === "StatusContext" && typeof row.context === "string" && typeof row.state === "string") {
       entries.push({
@@ -132,7 +137,7 @@ export async function readCiPrGraphql(
       if (typeof commit?.oid !== "string" || commit.oid.length === 0) {
         throw new Error(`CI-learning PR #${number} GraphQL commit SHA unreadable`);
       }
-      const rollup = contextsFromGraphql(commit.statusCheckRollup, headRefName);
+      const rollup = contextsFromGraphql(commit.statusCheckRollup, number, headRefName);
       commits.push({ sha: commit.oid, ...(rollup === undefined ? {} : { rollup }) });
     }
     if (!pageInfo.hasNextPage) return commits;

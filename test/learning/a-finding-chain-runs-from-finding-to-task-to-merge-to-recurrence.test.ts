@@ -66,10 +66,12 @@ function checked(number: number, checks: Record<string, string>, startedAt = T(7
     ({ name, status: "COMPLETED", conclusion, startedAt, pullRequestHead: true as const })) }] };
 }
 
-/** A GraphQL CheckRun node as GitHub returns it: its check suite names the branch it ran for and its workflow. */
-const checkRunNode = (name: string, conclusion: string, startedAt: string, suite: { branch: string; workflow: [number, string]; run: number }) => ({
+/** A GraphQL CheckRun with the check suite's matching PRs and the workflow run's trigger. */
+const checkRunNode = (name: string, conclusion: string, startedAt: string, suite: { branch: string; workflow: [number, string]; run: number; prs?: number[]; event?: string }) => ({
   __typename: "CheckRun", name, status: "COMPLETED", conclusion, startedAt, completedAt: startedAt, databaseId: suite.run * 10,
-  checkSuite: { branch: { name: suite.branch }, workflowRun: { databaseId: suite.run,
+  checkSuite: { branch: { name: suite.branch }, matchingPullRequests: {
+    totalCount: suite.prs?.length ?? 1, nodes: (suite.prs ?? [110]).map((number) => ({ number })),
+  }, workflowRun: { databaseId: suite.run, event: suite.event ?? "pull_request",
     workflow: { databaseId: suite.workflow[0], name: suite.workflow[1] } } } });
 
 /** One PR's single commit decoded by the PRODUCTION GraphQL decoder, readCiPrGraphql. */
@@ -196,6 +198,22 @@ test("W1-T15383 criterion 1: a chain's recurrence window opens at the lesson tas
     ciPrs: [checked(110, { "ci-gate": "FAILURE", lint: "FAILURE" })] })).chain.chains[0]!;
   assert.equal(downstream.verdict, "recurred");
   assert.deepEqual(downstream.evidence.recurredPrs, [`${REPO}#110`]);
+
+  // W1-T6334 came from the remudero-review commit status. The actual publisher receipt attributes it to a PR.
+  const reviewShards = { "W1-T6334.yaml": taskShard("W1-T6334", "ci-learning:9717:remudero-review", [9717]) };
+  const reviewPulls = { [REPO]: [...pulls[REPO]!, pull(109, T(3), { mergedAt: T(5), trailerTaskIds: ["W1-T6334"] })] };
+  const reviewPosted = { ts: T(7), step: "review.posted", context: "remudero-review", state: "failure",
+    head_sha: "sha-110", pr_url: `https://github.com/${REPO}/pull/110` };
+  const status = await decoded(110, [{ __typename: "StatusContext", context: "remudero-review", state: "FAILURE", createdAt: T(7) }]);
+  for (const receipt of [[], [{ ...reviewPosted, ts: T(1) }], [{ ...reviewPosted, pr_url: `https://github.com/${SIDE}/pull/110` }]]) {
+    const unbound = await runFieldTrials({ pulls: reviewPulls, rows: core(receipt), shards: reviewShards, ciPrs: [status] });
+    assert.equal(unbound.chain.chains[0]!.verdict, "unmeasurable");
+  }
+  const reviewRed = await runFieldTrials({ pulls: reviewPulls, rows: core(partial([reviewPosted])), shards: reviewShards, ciPrs: [status] });
+  assert.equal(reviewRed.chain.chains[0]!.verdict, "recurred");
+  assert.deepEqual(reviewRed.chain.chains[0]!.evidence.recurredPrs, [`${REPO}#110`]);
+  const reviewGreen = await runFieldTrials({ pulls: reviewPulls, rows: core([{ ...reviewPosted, state: "success" }]), shards: reviewShards });
+  assert.equal(reviewGreen.chain.chains[0]!.verdict, "held");
 
   // Review C1 replay (PR #17793): two workflows, ci.yml and ci-gate.yml, both publish a check named `ci-gate`. The
   // ci.yml run failed; the ci-gate.yml run succeeded later. Through the production GraphQL decoder each run is keyed
@@ -372,6 +390,22 @@ test("W1-T15383 criterion 3: an unmerged lesson task is unmeasurable not held", 
     assert.equal(inherited.chain.chains[0]!.verdict, "unmeasurable", `an inherited ${conclusion} run is not PR 110's`);
     assert.equal(inherited.chain.chains[0]!.evidence.reason, "no-observed-class-exposure");
   }
+  // PRs 110 and 112 target different bases with one head branch and SHA. The title check for 112 never ran for 110.
+  const sharedHead = { headRef: "feature-110", headSha: "sha-shared-110" };
+  const sameHead = { [REPO]: [merged, pull(110, T(6), sharedHead), pull(112, T(6, 6), sharedHead)] };
+  const titleShards = { "W1-LESSON.yaml": taskShard("W1-LESSON", "ci-learning:101:commitlint", [101]) };
+  for (const [prs, event] of [[[112], "pull_request_target"], [[110, 112], "pull_request_target"],
+    [[], "pull_request_target"], [[110], "push"]] as const) {
+    const sharedRun = await decoded(110, [checkRunNode("commitlint", "SUCCESS", T(7),
+      { branch: "feature-110", workflow: [22, "PR title lint"], run: 602, prs: [...prs], event })]);
+    const inherited = await runFieldTrials({ pulls: sameHead, rows: core([]), shards: titleShards, ciPrs: [sharedRun] });
+    assert.equal(inherited.chain.chains[0]!.verdict, "unmeasurable");
+  }
+  const exactRun = await decoded(110, [checkRunNode("commitlint", "SUCCESS", T(7),
+    { branch: "feature-110", workflow: [22, "PR title lint"], run: 603, prs: [110], event: "pull_request_target" })]);
+  const ownTitle = await runFieldTrials({ pulls: sameHead, rows: core([]), shards: titleShards, ciPrs: [exactRun] });
+  assert.equal(ownTitle.chain.chains[0]!.verdict, "held");
+
   for (const conclusion of ["SKIPPED", "NEUTRAL"]) {
     const skipped = await runFieldTrials({ pulls: later, rows: core([]), ciPrs: [checked(110, { "unit-tests": conclusion })] });
     assert.equal(skipped.chain.chains[0]!.evidence.reason, "no-observed-class-exposure");

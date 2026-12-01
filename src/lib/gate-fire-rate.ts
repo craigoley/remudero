@@ -163,9 +163,8 @@ export function recordGateFireRates(
   for (const pr of lessonWindow?.prs ?? []) {
     const complete = pr.commits.every((commit) => commit.rollup !== undefined);
     for (const commit of pr.commits) {
-      // Only a check run this PR's own head branch triggered is evidence about this PR. A shared commit's rollup also
-      // carries runs another PR triggered on it, and those are filtered out BEFORE the per-producer dedupe, so another
-      // PR's newer run of the same workflow can neither stand in for nor erase this PR's own (W1-T15383).
+      // Filter ambiguous and foreign runs before producer dedupe. Commit statuses lack PR provenance;
+      // the learning fold reads remudero-review outcomes from their PR-scoped publisher receipts.
       const own = (commit.rollup ?? []).filter(ranForPullRequest);
       const latest = dedupeRollupByLatestAttempt(own);
       for (const entry of latest) {

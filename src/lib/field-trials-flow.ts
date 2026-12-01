@@ -84,6 +84,7 @@ const DAY_MS = 86_400_000;
 const FLOW_STEPS = new Set(["run.start", "worker.assignment", "worker.attempt", "verdict", "pr.opened", "review.posted", "review.reviewer", "review.finding",
   "fix.dispatch", "fix.remedy_path_execution", "escalation.issue_opened", "daemon.boot", "evidence_coverage.filed"]);
 const LEARNING_CHECKS_STEP = "gate.fire_rates";
+const REVIEW_GATE = "remudero-review";
 /** W1-T10877: rows read only by the guardrails family; they stay out of every per-task family. */
 const GUARDRAIL_STEPS = new Set(["inbox.drafted", "fix.done", "fix.exhausted", "fix.commit_refused", "fix.stood_down"]);
 /** W1-T12423: rows read only by the judge family (lib/field-trials-judges.ts); they stay out of every other family and figure. */
@@ -172,6 +173,7 @@ export interface FlowRow {
   findingDecisionDigest?: string | null;
   /** W1-T15383: the check names a fix.dispatch row's `ci_failures` carried. */
   ciFailureChecks?: string[];
+  reviewGateState?: "success" | "failure";
   lessonChecks?: { gate: string; failedRuns: [number, number][]; observedRuns: [number, number][] }[];
   handFix?: { prNumber: number; classKey: string };
 }
@@ -308,6 +310,8 @@ export function projectFlowRow(row: Record<string, unknown>, fingerprint: string
     findingVerifiedCount: nonnegativeInteger(row.finding_verified_count), findingUnverifiedCount: nonnegativeInteger(row.finding_unverified_count),
     ...(row.step === "review.finding"
       ? { findingClassKey: reviewFindingClassKey({ category: row.category, path: record(row.anchor)?.path, mechanism: row.mechanism }) } : {}),
+    ...(row.step === "review.posted" && row.context === REVIEW_GATE && (row.state === "success" || row.state === "failure")
+      ? { reviewGateState: row.state } : {}),
     ...(row.step === "review.finding" || row.step === "review.posted" ? { findingDecisionDigest: text(row.review_decision_digest) } : {}),
     ...(row.step === "fix.dispatch" && Array.isArray(row.ci_failures)
       ? { ciFailureChecks: row.ci_failures.flatMap((failure) => text(record(failure)?.check) ?? []) } : {}),
@@ -1081,6 +1085,14 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
     }
     for (const row of ledgerRows) {
       if (row.step !== "review.finding" && row.step !== "review.posted" && row.step !== "fix.dispatch") continue;
+      // A commit status lacks PR provenance. The publisher's receipt identifies which PR the review ran for.
+      if (row.reviewGateState && row.prRepo === source.repo && row.prNumber !== null && row.headSha && row.ts
+        && Date.parse(row.ts) >= (openedAt.get(row.prNumber) ?? Infinity)) {
+        if (row.reviewGateState === "failure") chainRows.push({ repo: source.repo, step: row.step, taskId: null,
+          prNumber: row.prNumber, ciFailureChecks: [REVIEW_GATE] });
+        else if (ledgerComplete) chainRows.push({ repo: source.repo, step: row.step, taskId: null,
+          prNumber: row.prNumber, observedClasses: [`ci:${REVIEW_GATE}`] });
+      }
       const declaredFindings = (row.findingVerifiedCount ?? 0) + (row.findingUnverifiedCount ?? 0);
       const completeReview = ledgerComplete && row.step === "review.posted"
         && (row.findingCaptureState === "zero" || (row.findingCaptureState === "captured" && declaredFindings > 0
