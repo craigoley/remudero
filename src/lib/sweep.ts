@@ -1,7 +1,7 @@
 import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from "./dependency-main-identity.js";
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
 import { registerProcessExitLatch } from "./process-exit-latches.js";
-import { findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
+import { composeSecondaryPlan, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
 import type { OpsCatalogShadowInput } from "./ops-catalog-source.js";
 import { clearanceBound, fixDispatchCauseProbe, fixDispatchRefusalClass } from "./stuck-state-gardener.js";
 import { planDestinationRepository, resolvePlanDestination, type PlanDestinationRepository } from "./plan-destination.js";
@@ -1728,7 +1728,7 @@ export interface BuildSweepEffectsDeps {
   ) => void;
   armImpl?: (prUrl: string, taskId: string | undefined, deps?: ArmDeps<true>, isDraft?: boolean) => ArmOutcome | ArmAttemptResult | Promise<ArmOutcome | ArmAttemptResult>;
   armSessionPrsOverride?: boolean;
-  updateBranchImpl?: (pr: ArmedStalledPr) => Promise<UpdateBranchOutcome>;
+  updateBranchImpl?: (pr: ArmedStalledPr, onFailure?: (error: string) => void) => Promise<UpdateBranchOutcome>;
   rebaseDirtyFleetBranchImpl?: (pr: OpenPrView) => DirtyFleetRebaseOutcome | Promise<DirtyFleetRebaseOutcome>;
   captureRepairFeedbackImpl?: (filing: RepairFilingCapture) => void | Promise<void>;
   ghRunImpl?: (file: string, args: readonly string[]) => void;
@@ -2949,6 +2949,18 @@ export function withSweepTaskReaders<Args extends unknown[], Result>(
     };
     return sweepTaskReaders.run({ ...readers, reviewExpedite }, sweep, ...args);
   };
+}
+
+/** Use the daemon's selected catalog snapshot for the actual judge input and the child envelope's digest. */
+export function sweepPlanContext(publicPlan: Plan, stateDir: string): Plan {
+  const ops = sweepTaskReaders.getStore()?.opsCatalogForContract;
+  if (ops === undefined) return publicPlan;
+  const destination = planDestinationRepository(stateDir);
+  if (destination.outcome !== "named" || ops.repository !== `${destination.owner}/${destination.repo}`) return publicPlan;
+  const snapshot = ops.current();
+  if (snapshot?.outcome !== "ok" || snapshot.plan === undefined || snapshot.lastGood !== undefined) return publicPlan;
+  const composition = composeSecondaryPlan(publicPlan, snapshot.plan);
+  return composition.outcome === "ok" ? composition.plan : publicPlan;
 }
 
 function reviewExpediteReason(pr: OpenPrView): string | undefined {
@@ -6228,8 +6240,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // W1-T177 SITE (iii): consulted by `runSweep` immediately before a
     // blocked-fixable disposition actually spends a fix-rung strike — see
     // `SweepDeps.readLiveState`'s own doc for the fail-open contract.
-    readLiveState: async (pr) => {
-      const observed = await ghLiveState(pr.prUrl);
+    readLiveState: async (pr, fresh) => {
+      const observed = await ghLiveState(pr.prUrl, fresh);
       if (observed.ok && observed.state?.toUpperCase() === "MERGED") {
         await maintainPrimaryShadowAlert(() => primaryShadowAlerts.resolved(pr)).catch(primaryShadowAlertFailed);
       }
@@ -6303,7 +6315,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           ),
 
     // W1-T528 — the action half of W1-T520; see `SweepDeps.updateBranch`'s own doc.
-    updateBranch: (pr) => updateBranchImpl(pr),
+    updateBranch: (pr, onFailure) => updateBranchImpl(pr, onFailure),
     readMergedRatchets: (pr) => readMergedRatchetsAsync(pr.prUrl, () => config),
     readMainChangedPaths: () => mainChangedPathsReader(() => config),
 
@@ -8015,7 +8027,7 @@ export function restorableDeliveredVerdict(
   // W1-T11847: a requeue after the verdict (its reviewer code advanced) admitted a fresh review that owns this pending status, so
   // the stale verdict is never restored over it. A plain pending row is otherwise a claim, not an outcome (W1-T11929).
   const at = lines.indexOf(row);
-  if (lines.slice(at + 1).some(r => reviewerCodeAdvanceNames(r, pr.prUrl, pr.headSha))) {
+  if (lines.slice(at + 1).some(r => reviewerCodeRequeueReleases(r, row))) {
     return { refusal: "the delivered verdict was requeued for a reviewer-code advance; the fresh review owns the status" };
   }
   const regressionKey = `${reviewKey}|${pr.reviewPendingSince ?? "unstamped"}`;
@@ -8036,6 +8048,12 @@ function postedRowsForInput(pr: ReviewInputView, lines: ReadonlyArray<Record<str
     r.head_sha === pr.headSha && r.review_input_digest === pr.reviewInputDigest);
 }
 
+function reviewPostOutcome(row: Record<string, unknown> | undefined): "delivered" | "proof-hold" | "claim" | undefined {
+  if (row?.state === "success" || row?.state === "failure") return "delivered";
+  if (row?.state === "pending") return (row.decision_verdict as ReviewVerdict | undefined)?.cannotEvaluate === true ? "proof-hold" : "claim";
+  return undefined;
+}
+
 /** W1-T13949 — the newest `review.posted` row of an input that is a full success or failure verdict. Walking newest first:
  *  - a row flagged cannotEvaluate, of any state, is a hold that judged nothing, so it is looked past;
  *  - a row whose state and verdict disagree is not a verdict, so it is looked past too;
@@ -8049,13 +8067,12 @@ function newestFullVerdictRow(posted: ReadonlyArray<Record<string, unknown>>): R
     const row = posted[i]!;
     const verdict = row.decision_verdict as ReviewVerdict | undefined;
     if (verdict?.cannotEvaluate === true) continue;
-    if (row.state === "pending") continue;
-    if ((row.state === "success" || row.state === "failure") && verdict?.state === row.state) return row;
+    if (reviewPostOutcome(row) === "delivered" && verdict?.state === row.state) return row;
   }
   return undefined;
 }
 
-/** W1-T12994 — a `review.posted` row of state pending is a cannot-evaluate HOLD: it folds as delivered, yet nothing was judged.
+/** W1-T12994 — a cannot-evaluate pending post holds its exact input while the status has an owner.
  *  OBSERVED 2026-11-15 on #18689: the walk disposed "owner proven dead — re-running the review lane" for two hours while the claim
  *  answered "a verdict was already DELIVERED" for the hold, so no review ran. While GitHub reads pending and the status's owner
  *  process is PROVEN dead, nothing owns the status and no verdict stands: the key is released and the input is reviewed again.
@@ -8070,8 +8087,7 @@ export function pendingHoldOwnerProvenDead(
   if (pr.reviewPendingOwnerGone !== undefined && pr.reviewPendingOwnerGone !== "owner-pid-dead") return false;
   const posted = postedRowsForInput(pr, lines);
   const newest = posted.at(-1);
-  return newest?.state === "pending" && (newest.decision_verdict as ReviewVerdict | undefined)?.cannotEvaluate === true &&
-    !posted.some(row => row.state === "success" || row.state === "failure");
+  return reviewPostOutcome(newest) === "proof-hold" && !posted.some(row => reviewPostOutcome(row) === "delivered");
 }
 
 /** W1-T12994 — THE ONE RULE for whether a delivered key dedups a review of this view, called by the walk's post-review arm and
@@ -8089,6 +8105,22 @@ export function deliveredKeyReviewDecision(
   if (deliveredVerdictDedupsPostReview(pr, delivered)) return { dedups: true };
   const restorable = restorableDeliveredVerdict(pr, lines, reviewKey);
   return "row" in restorable ? { dedups: false, restore: restorable } : { dedups: true };
+}
+
+/** A pending post is not a delivered verdict, but while its reviewer is still running it is an active claim.
+ *  Keep that claim from admitting duplicate work; an exact reviewer-start failure releases it so the next
+ *  disposition can retry. This is separate from `reviewDelivered`, which represents completed judgments only. */
+function pendingReviewClaimDedups(
+  pr: ReviewInputView & Pick<OpenPrView, "reviewPendingOwnerDead">,
+  lines: ReadonlyArray<Record<string, unknown>>,
+): boolean {
+  if (pr.reviewState !== "pending" || pr.reviewPendingOwnerDead === true) return false;
+  const claim = postedRowsForInput(pr, lines).at(-1);
+  if (reviewPostOutcome(claim) !== "claim" || typeof claim?.run_id !== "string") return false;
+  return !lines.some(row => row.step === "review.semantic_incomplete" &&
+    row.reviewer_outcome === REVIEWER_START_FAILED_OUTCOME && row.run_id === claim.run_id &&
+    row.task_id === reviewOutcomeTaskIdFor(pr) && row.pr_url === pr.prUrl && row.head_sha === pr.headSha &&
+    row.review_input_digest === pr.reviewInputDigest);
 }
 
 /** W1-T12994 — a delivered FAILURE settles a view that still reads pending: the disposition is derived from the verdict, so the
@@ -8172,10 +8204,11 @@ function deliveredFailureView(
 export const REVIEW_RERUN_CONTRADICTION_STEP = "sweep.review_rerun_contradiction";
 
 /** W1-T12994 — why a review the disposition asked for did not start. */
-export type ReviewDedupCause = "delivered" | "refused" | "backoff" | "claimed";
+export type ReviewDedupCause = "delivered" | "pending-claim" | "refused" | "backoff" | "claimed";
 
 const REVIEW_NOT_STARTED_CAUSE: Record<ReviewDedupCause, string> = {
   delivered: "a verdict is already recorded delivered for this head and input",
+  "pending-claim": "a reviewer claim is still pending for this head and input",
   refused: "a review post was already refused for this head and input",
   backoff: "the review retry is inside its backoff",
   claimed: "a review of this head and input is already claimed",
@@ -17711,6 +17744,13 @@ export interface ReviewerCodeAdvance {
 const REVIEWER_CODE_REQUEUE_DISPOSITIONS: ReadonlySet<Disposition> =
   new Set(["mergeable", "blocked-fixable", "post-review", "review-reused", "discriminate-only", "wait"]);
 
+/** A requeue belongs to the verdict it observed. A newer delivery may have landed before the requeue was written. */
+function reviewerCodeRequeueReleases(row: Record<string, unknown>, delivered: Record<string, unknown>): boolean {
+  return reviewerCodeAdvanceNames(row, delivered.pr_url, delivered.head_sha) &&
+    (row.review_input_digest === undefined || row.review_input_digest === delivered.review_input_digest) &&
+    (row.delivered_run_id === undefined || row.delivered_run_id === delivered.run_id);
+}
+
 /** W1-T11847: one requeue row per (PR URL, exact head, judged reviewer-code sha). The row follows the newest delivered
  *  terminal verdict of this head and input; a later verdict needs its own. While the row is the newest, the review is
  *  admitted only when GitHub shows pending, so the old terminal is never left visible beside a queued review. */
@@ -17724,9 +17764,9 @@ async function reviewerCodeRequeue(
   let delivered: Record<string, unknown> | undefined;
   let requeued = false;
   for (const line of lines) {
-    if (delivered !== undefined && reviewerCodeAdvanceNames(line, pr.prUrl, pr.headSha)) requeued = true;
+    if (delivered !== undefined && reviewerCodeRequeueReleases(line, delivered)) requeued = true;
     else if (line.step === "review.posted" && line.task_id === taskId && line.pr_url === pr.prUrl && line.head_sha === pr.headSha &&
-      line.review_input_digest === pr.reviewInputDigest && (line.state === "success" || line.state === "failure")) {
+      line.review_input_digest === pr.reviewInputDigest && reviewPostOutcome(line) === "delivered") {
       delivered = line;
       requeued = false;
     }
@@ -18824,6 +18864,8 @@ export interface SweepDeps {
    *  Production wires {@link riskJudgeHandedOffHead}; omitted, such a head is held, never armed. */
   judgeHandedOffHead?: (pr: OpenPrView, signal?: AbortSignal) => Promise<HandedOffHeadJudgment>;
   planContextDigestFor?: (pr: OpenPrView) => string | undefined;
+  /** Ops fix envelopes bind to the entire task record, while the risk judge keeps its text-only key. */
+  fixTaskContextDigestFor?: (pr: OpenPrView) => string | undefined;
   /** W1-T5523 — where that judgment runs: off the pass, capped and bounded. Omitted, the process-wide
    *  pool, so the dedup and the cap span every pass and both sweep entrypoints. */
   handedOffHeadJudgments?: HandedOffHeadJudgmentPool;
@@ -19074,8 +19116,9 @@ export interface SweepDeps {
   /** W1-T177 — an OPTIONAL fresh re-read of ONE PR's live state, consulted immediately before a
    *  blocked-fixable disposition SPENDS a strike, never the snapshot this pass started from (#388:
    *  merged mid-sweep, dispatched anyway). Omitted, or a failed read, behaves exactly as before —
-   *  standing down fires ONLY on a positive, freshly observed terminal reading. */
-  readLiveState?: (pr: OpenPrView) => LiveStateResult | Promise<LiveStateResult>;
+   *  standing down fires ONLY on a positive, freshly observed terminal reading. Refresh slots request
+   *  a broker revalidation before acting. */
+  readLiveState?: (pr: OpenPrView, fresh?: true) => LiveStateResult | Promise<LiveStateResult>;
   /** W1-T15162 — a commit's parent shas in order, from GitHub's own commit record (`git/commits/{sha}`), never
    *  guessed from the head sha. `undefined` is unreadable. Omitted, no update-branch head is ever confirmed. */
   readCommitParents?: (pr: OpenPrView, sha: string) => readonly string[] | undefined | Promise<readonly string[] | undefined>;
@@ -19161,8 +19204,9 @@ export interface SweepDeps {
    *  ordinary escalation runs — the stand-down is named on the disposed line, never silent. */
   repushAbsent?: (pr: OpenPrView) => Promise<string | undefined>;
   /** W1-T528 — press update-branch: once per pass for {@link selectUpdateBranchTarget}'s one PR, and once per head
-   *  W1-T9595's refresh admission admits. A `"conflict"` outcome is REPORTED and never retried by this call. */
-  updateBranch?: (pr: ArmedStalledPr) => UpdateBranchOutcome | Promise<UpdateBranchOutcome>;
+   *  W1-T9595's refresh admission admits. A `"conflict"` outcome is REPORTED and never retried by this call.
+   *  The refresh slot can also receive the GitHub refusal text through `onFailure`. */
+  updateBranch?: (pr: ArmedStalledPr, onFailure?: (error: string) => void) => UpdateBranchOutcome | Promise<UpdateBranchOutcome>;
   /** W1-T9962 — the ratchet verdict on the merge of this PR's head into main's tip, for the armed re-judge. */
   readMergedRatchets?: (pr: OpenPrView) => Promise<MergedRatchetJudgement>;
   readMainChangedPaths?: () => (prUrl: string, fromSha: string, toSha: string) => Promise<string[] | undefined>;
@@ -19342,6 +19386,7 @@ interface PriorActions {
    *  other sets: that proves only the LANE WAS INVOKED, and keying on the attempt suppressed the
    *  same input forever after one no-op invocation. W1-T1213 split off {@link reviewRefused}. */
   reviewDelivered: Set<string>;
+  reviewPendingProofHolds: Set<string>;
   reviewProofWait: Map<string, string>;
   /** Exact-input keys with an explicit refusal that still suppresses this input — every refusal
    *  EXCEPT the class {@link isReopenedClosedLifecycleRefusal} names as provably stale. A refusal
@@ -20877,10 +20922,9 @@ function priorActionsFromLedger(
   const escalated = new Set<string>();
   const depReviewed = new Set<string>();
   const depReviewHoldDigests = new Map<string, string>();
-  const reviewDelivered = new Set<string>();
+  const reviewPendingProofHolds = new Set<string>();
   const reviewProofWait = new Map<string, string>();
-  // W1-T5840 — exact-input keys whose NEWEST delivered verdict is a failure, with its post time.
-  const reviewDeliveredFailureAt = new Map<string, number>();
+  const reviewDelivered = new Map<string, Record<string, unknown>>();
   const reviewRefused = new Set<string>();
   const reviewRetryableThrows = new Map<string, number | undefined>();
   const reviewFreshnessRefusals = new Map<string, ReviewerCodeFreshnessRefusal>();
@@ -20923,9 +20967,8 @@ function priorActionsFromLedger(
       armed.delete(`${line.pr_number}@${line.head_sha}`);
       continue;
     }
-    // W1-T7837 — a host-gap re-review request RELEASES the delivered key of the verdict it supersedes, the way
-    // W1-T5840 releases an overtaken failure: the review claim then admits one fresh review of the same head and
-    // body. A review.posted row after it re-adds the key, so the release lasts one review.
+    // W1-T7837 — a host-gap re-review request releases the superseded verdict, like W1-T5840 releases an overtaken failure.
+    // The claim admits one fresh review of the same head and body, and a new delivered verdict re-adds the key.
     if (line.step === HOST_GAP_REREVIEW_STEP || line.step === REFUSED_POST_HOST_GAP_REREVIEW_STEP) {
       if (typeof line.task_id === "string" && typeof line.head_sha === "string") {
         const key = reviewOutcomeKey(
@@ -20934,8 +20977,8 @@ function priorActionsFromLedger(
           line.head_sha,
           typeof line.review_input_digest === "string" ? line.review_input_digest : undefined,
         );
+        reviewPendingProofHolds.delete(key);
         reviewDelivered.delete(key);
-        reviewDeliveredFailureAt.delete(key);
         // W1-T7850: the request answers the refusal it names (`refusal_at`), not a later one.
         const refused = reviewHostGapRefusals.get(key);
         if (line.step === REFUSED_POST_HOST_GAP_REREVIEW_STEP && refused && refused.attemptedAt === line.refusal_at) {
@@ -20944,10 +20987,12 @@ function priorActionsFromLedger(
       }
       continue;
     }
-    // W1-T9970: a reviewer-image re-review releases the key it names, until the next review.posted re-adds it.
+    // W1-T9970 / W1-T11847: a requeue releases the verdict it names until a replacement verdict is delivered.
     if (line.step === REVIEW_REQUEUED_STEP && typeof line.review_key === "string") {
+      const delivered = reviewDelivered.get(line.review_key);
+      if (line.reason === REVIEWER_CODE_ADVANCED && (delivered === undefined || !reviewerCodeRequeueReleases(line, delivered))) continue;
+      reviewPendingProofHolds.delete(line.review_key);
       reviewDelivered.delete(line.review_key);
-      reviewDeliveredFailureAt.delete(line.review_key);
       continue;
     }
     // W1-T254/W1-T1213: OUTCOME-KEYED, off the review lane's OWN ledger lines — never
@@ -20961,13 +21006,14 @@ function priorActionsFromLedger(
           typeof line.review_input_digest === "string" ? line.review_input_digest : undefined,
         );
         if (line.step === "review.posted") {
-          reviewDelivered.add(key);
           const postedAt = typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN;
           if (!Number.isNaN(postedAt) && postedAt > (reviewPostedAt.get(key) ?? Number.NEGATIVE_INFINITY)) reviewPostedAt.set(key, postedAt);
-          if (line.state === "failure") {
-            reviewDeliveredFailureAt.set(key, typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN);
-          } else {
-            reviewDeliveredFailureAt.delete(key);
+          const outcome = reviewPostOutcome(line);
+          if (outcome === "delivered") reviewDelivered.set(key, line);
+          if (outcome === "proof-hold" && !reviewDelivered.has(key)) {
+            reviewPendingProofHolds.add(key);
+          } else if (outcome !== undefined) {
+            reviewPendingProofHolds.delete(key);
           }
         } else if (isPostReviewDiffCeilingRefusal(line.reason)) {
           reviewDiffCeilingRefused.add(key);
@@ -21136,16 +21182,20 @@ function priorActionsFromLedger(
   // verdict: release its key so the supersedes demand fires and the claim admits ONE re-review.
   for (const pr of openPrs ?? []) {
     const key = reviewOutcomeKeyForPr(pr);
-    // W1-T12994: a pending cannot-evaluate hold whose owner is proven dead is no standing verdict either. Released HERE, in the
-    // set the walk, the claim and review admission all read, so none of them can dedup what another decided to run.
-    if (reviewDeliveredFailureOvertaken(pr, reviewDeliveredFailureAt.get(key)) || incompletePromiseHarvestFromLedger(pr, lines)) {
+    const delivered = reviewDelivered.get(key);
+    const failureAt = delivered?.state === "failure" && typeof delivered.ts === "string" ? Date.parse(delivered.ts) : undefined;
+    if (reviewDeliveredFailureOvertaken(pr, failureAt) || incompletePromiseHarvestFromLedger(pr, lines)) {
       reviewDelivered.delete(key);
+      reviewPendingProofHolds.delete(key);
       continue;
     }
     const proofRetry = pendingProofRetryDecision(pr, lines, sample, now);
     if (proofRetry?.waitReason !== undefined) reviewProofWait.set(key, proofRetry.waitReason);
     else if (proofRetry?.cause !== undefined || pendingHoldOwnerProvenDead(pr, lines) ||
-        loadHoldFollowupStartFailed(pr, lines)) reviewDelivered.delete(key);
+        loadHoldFollowupStartFailed(pr, lines)) {
+      reviewDelivered.delete(key);
+      reviewPendingProofHolds.delete(key);
+    }
   }
   return {
     armed,
@@ -21154,7 +21204,8 @@ function priorActionsFromLedger(
     escalated,
     depReviewed,
     depReviewHoldDigests,
-    reviewDelivered,
+    reviewDelivered: new Set(reviewDelivered.keys()),
+    reviewPendingProofHolds,
     reviewProofWait,
     reviewRefused,
     reviewRetryableThrows,
@@ -23207,7 +23258,7 @@ export interface FixDispatchEnvelope {
   fixAdmissionLockDir?: string;
   /** W1-T13991: the dispatching sweep's holder of the PR's admission lock, which the child adopts in place. */
   fixAdmissionOwner?: InflightLockInfo;
-  /** The canonical task context the sweep saw (`planContextDigestFor`); a child that reads another one refuses. */
+  /** The task context the sweep saw; a child that reads another one refuses. */
   planContextDigest?: string;
   dedupeKey?: string;
 }
@@ -23239,12 +23290,16 @@ export function readFixDispatchEnvelope(raw: unknown): FixDispatchEnvelope | und
   return e as FixDispatchEnvelope;
 }
 
+type FixDispatchTask = { found: false } | {
+  found: true; merged: boolean; retired: boolean; contextDigest?: string; requiresContextDigest?: true;
+};
+
 /** What the fix-dispatch child reads live and rebuilds; a port that cannot answer makes the recheck refuse. */
 export interface FixDispatchChildPorts {
   /** The PR now, or `undefined` when it cannot be read. */
   readLivePr: (prUrl: string) => Promise<{ state: string; merged?: boolean; headSha?: string } | undefined>;
   /** The canonical plan's task now: `found: false` when the plan has no such task; a plan that cannot be read throws. */
-  readTask: (taskId: string) => { found: false } | { found: true; merged: boolean; retired: boolean; contextDigest?: string };
+  readTask: (taskId: string) => FixDispatchTask | Promise<FixDispatchTask>;
   /** The fleet hold on worker admission now (STOP, PAUSE), or `undefined` when none holds. */
   hold: () => string | undefined;
   claimFixAdmission: NonNullable<SweepDeps["claimFixAdmission"]>;
@@ -23334,9 +23389,12 @@ export async function recheckFixDispatch(
     }
     const taskId = envelope.pr.taskId;
     if (taskId !== undefined) {
-      const task = timed("child-task", () => ports.readTask(taskId));
+      const task = await timed("child-task", () => ports.readTask(taskId));
       if (task.found && task.merged) return refuse(`task ${taskId} is already merged`);
       if (task.found && task.retired) return refuse(`task ${taskId} is retired`);
+      if (task.found && task.requiresContextDigest && envelope.planContextDigest === undefined) {
+        return refuse(`task ${taskId}'s canonical context was unavailable when the sweep decided`);
+      }
       if (envelope.planContextDigest !== undefined && (!task.found || task.contextDigest !== envelope.planContextDigest)) {
         return refuse(`task ${taskId}'s canonical context changed since the sweep decided`);
       }
@@ -26103,6 +26161,7 @@ async function runSweepPinned(
   if (deps.repairAdmissionSurface !== "light") {
     observeReviewEligibility(openPrs, deps, policy, now, ledgerLines, {
       delivered: prior.reviewDelivered,
+      pendingProofHolds: prior.reviewPendingProofHolds,
       refused: prior.reviewRefused,
       retryableThrows: prior.reviewRetryableThrows,
       retryableThrowCounts: prior.reviewRetryableThrowCounts,
@@ -26141,6 +26200,7 @@ async function runSweepPinned(
       : undefined;
   const fullOutcomes: ReviewAdmissionOutcomes = {
     delivered: prior.reviewDelivered, refused: prior.reviewRefused, retryableThrows: prior.reviewRetryableThrows,
+    pendingProofHolds: prior.reviewPendingProofHolds,
     retryableThrowCounts: prior.reviewRetryableThrowCounts,
   };
   if (deps.repairAdmissionSurface === "full") {
@@ -27104,6 +27164,8 @@ async function runSweepPinned(
       const delivered = fresh.reviewDelivered.has(reviewKey) && !incompletePromiseHarvestFromLedger(pr, freshLines);
       // W1-T12994: the walk's own rule, read again under the claim on the fresh ledger.
       const deliveredRule = deliveredKeyReviewDecision(pr, delivered, freshLines, reviewKey);
+      const pendingClaimDedup = !delivered && (pendingReviewClaimDedups(pr, freshLines) ||
+        (pr.reviewState === "pending" && fresh.reviewPendingProofHolds.has(reviewKey)));
       const durableRefusal = fresh.reviewRefused.has(reviewKey);
       const retryBackoff =
         retryableReviewThrowBackoffReason(fresh.reviewRetryableThrows, reviewKey, policy, now, fresh.reviewRetryableThrowCounts) ??
@@ -27119,7 +27181,7 @@ async function runSweepPinned(
       // W1-T14035/W1-T14177: a review the old death proof admits waits on a live replacement in the fresh ledger, or on
       // GitHub's live status no longer being the post that proof was bound to (the threat model on deadOwnerProofSuperseded).
       let stale: string | undefined;
-      if (!(deliveredDedups || durableRefusal || retryBackoff !== undefined)) {
+      if (!(deliveredDedups || pendingClaimDedup || durableRefusal || retryBackoff !== undefined)) {
         const liveRun = deadOwnerProofSuperseded(pr, freshLines);
         if (liveRun !== undefined) stale = `the fresh ledger holds a live claim by ${liveRun} on this head`;
         else if (pr.reviewState === "pending" && pr.reviewPendingStatusConflict === true) {
@@ -27142,14 +27204,17 @@ async function runSweepPinned(
         return { ok: false, deduped: false, wait: true,
           reason: `remudero-review owner proof superseded — ${stale}; waiting, re-deriving next sweep` };
       }
-      if (deliveredDedups || durableRefusal || retryBackoff !== undefined) {
+      if (deliveredDedups || pendingClaimDedup || durableRefusal || retryBackoff !== undefined) {
         claimedReviewKeys.delete(reviewKey);
+        const cause = deliveredDedups ? "delivered" : pendingClaimDedup ? "pending-claim" : durableRefusal ? "refused" : "backoff";
         return {
           ok: false,
           deduped: true,
-          cause: deliveredDedups ? "delivered" : durableRefusal ? "refused" : "backoff",
+          cause,
           reason: deliveredDedups
             ? `a verdict was already DELIVERED for ${reviewKey} — the action-time re-read deduped the re-post`
+            : pendingClaimDedup
+              ? `a reviewer claim is still pending for ${reviewKey} — the action-time re-read deduped the re-post`
             : durableRefusal
               ? `a review post was already REFUSED for ${reviewKey} — the action-time re-read deduped the re-post`
               : retryBackoff!,
@@ -27181,7 +27246,7 @@ async function runSweepPinned(
       envelope = buildFixDispatchEnvelope(pr, withDispatchCauseProgress(pr, evidence), { fixKey: claim.fixKey, decidedAtMs: deps.now?.() ?? systemClock.now(),
         admissionSinceMs: claim.control.admissionSinceMs, fixAdmissionLockDir: deps.fixAdmissionLockDir,
         ...(heldAdmission === undefined ? {} : { fixAdmissionOwner: heldAdmission.lock.owner }),
-        planContextDigest: deps.planContextDigestFor?.(pr), dedupeKey });
+        planContextDigest: (deps.fixTaskContextDigestFor ?? deps.planContextDigestFor)?.(pr), dedupeKey });
     } catch (error) {
       log("sweep.fix.child_envelope_refused", { pr_number: pr.prNumber, head_sha: pr.headSha, error: String((error as Error)?.message ?? error) });
       return false;
@@ -29342,12 +29407,16 @@ async function runSweepPinned(
         // reaching this check already proves the PR is open again.
         const reviewKey = reviewOutcomeKeyForPr(pr);
         // W1-T12994: the rule the claim reads again at action time, so the two cannot decide differently for one ledger.
-        const reviewDelivered = deliveredKeyReviewDecision(pr, prior.reviewDelivered.has(reviewKey), ledgerLines, reviewKey).dedups;
+        const delivered = prior.reviewDelivered.has(reviewKey);
+        const reviewDelivered = deliveredKeyReviewDecision(pr, delivered, ledgerLines, reviewKey).dedups;
+        // A pending post can only dedup an undelivered input. Delivered verdicts follow the restore rule above.
+        const pendingClaimDedup = !delivered && (pendingReviewClaimDedups(pr, ledgerLines) ||
+          (pr.reviewState === "pending" && prior.reviewPendingProofHolds.has(reviewKey)));
         const reviewDurablyRefused = prior.reviewRefused.has(reviewKey);
         const retryBackoff =
           retryableReviewThrowBackoffReason(prior.reviewRetryableThrows, reviewKey, policy, now, prior.reviewRetryableThrowCounts) ??
           await freshnessBackoff(prior.reviewFreshnessRefusals, pr);
-        alreadyDone = reviewDelivered || reviewDurablyRefused || retryBackoff !== undefined;
+        alreadyDone = reviewDelivered || pendingClaimDedup || reviewDurablyRefused || retryBackoff !== undefined;
         // W1-T2427 — THE SENTENCE MUST SEPARATE FOUR STATES THAT OTHERWISE LOOK IDENTICAL: this
         // dedup firing, `deps.postReview` never being wired, the light-pass admission being lost to
         // another PR, or a dry run. Only the first is this arm, and only this arm can say so.
@@ -29355,6 +29424,8 @@ async function runSweepPinned(
           dedupStandDownReason = reviewDelivered
             ? `a verdict was already DELIVERED for ${reviewKey} — the re-post is deduped by this ` +
               `arm, not lost to an admission and not unwired`
+            : pendingClaimDedup
+              ? `a reviewer claim is still pending for ${reviewKey} — the re-post is deduped by this arm`
             : reviewDurablyRefused
               ? `a review post was already REFUSED for ${reviewKey} — the re-post is deduped by this ` +
                 `arm, not lost to an admission and not unwired`
@@ -29363,6 +29434,8 @@ async function runSweepPinned(
           // named as the claim's refusal is. Every dedup this arm already made keeps W1-T2427's shape: no new step, no new text.
           if (reviewDelivered && pr.reviewState === "pending") {
             reason = reviewNotStarted(pr, disposition, reason, reviewKey, "delivered", dedupStandDownReason ?? "", "walk");
+          } else if (pendingClaimDedup && pr.reviewState === "pending") {
+            reason = reviewNotStarted(pr, disposition, reason, reviewKey, "pending-claim", dedupStandDownReason ?? "", "walk");
           }
         }
         break;
@@ -32514,45 +32587,68 @@ async function runSweepPinned(
         ...(target.updateReason === undefined ? {} : { update_reason: target.updateReason }),
         ...(target.matchingBaseFiles === undefined ? {} : { matching_base_files: target.matchingBaseFiles }),
       };
-      appendLine(deps.ledgerPath, {
-        run_id: deps.runId,
-        task_id: target.taskId ?? "SWEEP",
-        step: "sweep.update_branch.attempted",
-        pr_number: target.prNumber,
-        pr_url: target.prUrl,
-        head_sha: target.headSha,
-        ...staleWorkflowFields,
-        ...behindFields,
-        ...updateReasonFields,
-      });
-      try {
-        const outcome = await deps.updateBranch(target);
-        const updatedHead = outcome === "updated" ? await confirmedUpdateHead(deps, viewOf(target), target.headSha) : {};
+      // W1-T15400: the same live re-read the light pass makes, before the attempted row. A merged,
+      // closed or moved target stands down; an unreadable read refreshes as before.
+      const live = await readLiveBeforeRefresh(deps.readLiveState, viewOf(target));
+      const notOpen = refreshNotOpenReason(live, target.headSha);
+      if (notOpen !== undefined) {
         appendLine(deps.ledgerPath, {
           run_id: deps.runId,
           task_id: target.taskId ?? "SWEEP",
-          step: `sweep.update_branch.${outcome}`,
+          step: "sweep.update_branch.skipped_not_open",
           pr_number: target.prNumber,
           pr_url: target.prUrl,
           head_sha: target.headSha,
-          ...updatedHead,
+          reason: notOpen,
+          ...notOpenLiveFields(live),
           ...staleWorkflowFields,
           ...behindFields,
           ...updateReasonFields,
         });
-      } catch (e) {
+      } else {
         appendLine(deps.ledgerPath, {
           run_id: deps.runId,
           task_id: target.taskId ?? "SWEEP",
-          step: "sweep.update_branch.error",
+          step: "sweep.update_branch.attempted",
           pr_number: target.prNumber,
           pr_url: target.prUrl,
           head_sha: target.headSha,
-          error: String((e as Error)?.message ?? e),
           ...staleWorkflowFields,
           ...behindFields,
           ...updateReasonFields,
         });
+        try {
+          let error: string | undefined;
+          const outcome = await deps.updateBranch(target, (text) => { error = text; });
+          const updatedHead = outcome === "updated" ? await confirmedUpdateHead(deps, viewOf(target), target.headSha) : {};
+          appendLine(deps.ledgerPath, {
+            run_id: deps.runId,
+            task_id: target.taskId ?? "SWEEP",
+            step: `sweep.update_branch.${outcome}`,
+            ...refreshRefusalFields(error),
+            pr_number: target.prNumber,
+            pr_url: target.prUrl,
+            head_sha: target.headSha,
+            ...updatedHead,
+            ...staleWorkflowFields,
+            ...behindFields,
+            ...updateReasonFields,
+          });
+        } catch (e) {
+          const error = updateBranchErrorText(e);
+          appendLine(deps.ledgerPath, {
+            run_id: deps.runId,
+            task_id: target.taskId ?? "SWEEP",
+            step: "sweep.update_branch.error",
+            ...refreshRefusalFields(error),
+            pr_number: target.prNumber,
+            pr_url: target.prUrl,
+            head_sha: target.headSha,
+            ...staleWorkflowFields,
+            ...behindFields,
+            ...updateReasonFields,
+          });
+        }
       }
     }
   }
@@ -32884,6 +32980,50 @@ export function selectLightPassReadyOverlap(
     waiting: refreshAdmissionWaiters(lines) };
 }
 
+/** W1-T14315/W1-T15400 — the ONE live re-read every refresh slot makes immediately before its
+ *  update-branch write: the open-PR snapshot predates the base facts, so a PR that merged, closed
+ *  or was pushed since must stand down rather than be written. A thrown or rejected read is an
+ *  unread one (`ok: false`), and an unread one refreshes as before (fail-open). */
+function readLiveBeforeRefresh(
+  readLiveState: SweepDeps["readLiveState"], pr: OpenPrView,
+): Promise<LiveStateResult | undefined> {
+  return Promise.resolve().then(() => readLiveState?.(pr, true)).catch((): LiveStateResult => ({ ok: false }));
+}
+
+/** W1-T14315/W1-T15400 — why a refresh target read live is no longer the open PR at the selected
+ *  head, or `undefined` when it is (or the read failed, which never stands a refresh down). */
+function refreshNotOpenReason(live: LiveStateResult | undefined, selectedHeadSha: string): string | undefined {
+  if (live?.ok !== true) return undefined;
+  return terminalStateReason(live.state) ??
+    (live.headSha !== undefined && live.headSha !== selectedHeadSha
+      ? `head moved from ${selectedHeadSha} to ${live.headSha}` : undefined);
+}
+
+/** The live facts a `sweep.update_branch.skipped_not_open` row carries beside its reason. */
+function notOpenLiveFields(live: LiveStateResult | undefined): Record<string, string> {
+  return {
+    ...(live?.state === undefined ? {} : { live_state: live.state }),
+    ...(live?.headSha === undefined ? {} : { live_head_sha: live.headSha }),
+  };
+}
+
+/** GitHub's 422 refusal of an update-branch on a PR whose head branch is gone ("head ref does not exist"). */
+const HEAD_REF_GONE = /\bhead ref does not exist\b/i;
+
+/** The raw text of a failed update-branch call. */
+function updateBranchErrorText(e: unknown): string {
+  return String((e as Error)?.message ?? e);
+}
+
+/** W1-T15400 — retain the GitHub refusal and record a deleted branch as a stand-down. */
+function refreshRefusalFields(error: string | undefined) {
+  if (error === undefined) return {};
+  if (HEAD_REF_GONE.test(error)) {
+    return { step: "sweep.update_branch.skipped_not_open", reason: "head ref deleted", error };
+  }
+  return { error };
+}
+
 export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-overlap refresh, once per light pass
   openPrs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "ledgerPath" | "runId" | "updateBranch" | "mergeQueue" | "readActionsStatusSummary" |
@@ -32946,9 +33086,7 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
       ...(c.matchingBaseFiles === undefined ? {} : { matching_base_files: c.matchingBaseFiles }),
       source: "light_pass",
     });
-    const readLive = (selected: ArmedStalledPr) => Promise.resolve()
-      .then(() => deps.readLiveState?.(byNumber.get(selected.prNumber)!))
-      .catch((): LiveStateResult => ({ ok: false }));
+    const readLive = (selected: ArmedStalledPr) => readLiveBeforeRefresh(deps.readLiveState, byNumber.get(selected.prNumber)!);
     // W1-T14315: the snapshot predates the base facts, so a PR that merged since reads its own files as main
     // moving under it. Each selected PR is read live before its write; a merged, closed or moved one stands
     // down and the slot passes to the next eligible candidate. An unreadable read refreshes as before.
@@ -32960,13 +33098,10 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
       if (!target) return undefined;
       const selected = target;
       const live = await (timing ? timing.measure("ready_update", () => readLive(selected)) : readLive(selected));
-      const notOpen = live?.ok !== true ? undefined : terminalStateReason(live.state) ??
-        (live.headSha !== undefined && live.headSha !== selected.headSha
-          ? `head moved from ${selected.headSha} to ${live.headSha}` : undefined);
+      const notOpen = refreshNotOpenReason(live, selected.headSha);
       if (notOpen === undefined) break;
       appendLine(deps.ledgerPath, { ...rowFor(selected), step: "sweep.update_branch.skipped_not_open", reason: notOpen,
-        ...(live?.state === undefined ? {} : { live_state: live.state }),
-        ...(live?.headSha === undefined ? {} : { live_head_sha: live.headSha }) });
+        ...notOpenLiveFields(live) });
       pool = pool.filter((c) => c !== selected);
     }
     const chosen = target;
@@ -32975,11 +33110,13 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
     const row = rowFor(chosen);
     appendLine(deps.ledgerPath, { ...row, step: "sweep.update_branch.attempted" });
     try {
-      const update = () => updateBranch(chosen);
+      let error: string | undefined;
+      const update = () => updateBranch(chosen, (text) => { error = text; });
       const outcome = await (timing ? timing.measure("ready_update", update) : update());
-      appendLine(deps.ledgerPath, { ...row, step: `sweep.update_branch.${outcome}` });
+      appendLine(deps.ledgerPath, { ...row, step: `sweep.update_branch.${outcome}`, ...refreshRefusalFields(error) });
     } catch (e) {
-      appendLine(deps.ledgerPath, { ...row, step: "sweep.update_branch.error", error: String((e as Error)?.message ?? e) });
+      const error = updateBranchErrorText(e);
+      appendLine(deps.ledgerPath, { ...row, step: "sweep.update_branch.error", ...refreshRefusalFields(error) });
     }
     return target.prNumber;
   } finally {
@@ -33509,6 +33646,7 @@ export function observeLightPassReviewEligibility(
   }
   observeReviewEligibility(views, deps, policy, now, lines, {
     delivered: prior.reviewDelivered, refused: prior.reviewRefused,
+    pendingProofHolds: prior.reviewPendingProofHolds,
     retryableThrows: prior.reviewRetryableThrows, retryableThrowCounts: prior.reviewRetryableThrowCounts, freshnessBackoffs,
   }, "light");
   return lines;
@@ -33746,6 +33884,7 @@ async function runSweepLightPassCore(
   }
   const outcomes: ReviewAdmissionOutcomes = {
     delivered: selectionPrior.reviewDelivered,
+    pendingProofHolds: selectionPrior.reviewPendingProofHolds,
     refused: selectionPrior.reviewRefused,
     retryableThrows: selectionPrior.reviewRetryableThrows,
     retryableThrowCounts: selectionPrior.reviewRetryableThrowCounts,
@@ -34424,6 +34563,7 @@ export function selectLightPassPlanMerges(
 /** Outcome keys already known, before admission, to make the action-time review guard stand down. */
 export interface ReviewAdmissionOutcomes {
   delivered: ReadonlySet<string>;
+  pendingProofHolds?: ReadonlySet<string>;
   refused: ReadonlySet<string>;
   /** W1-T2753: optional for compatibility with callers predating timed throw backoff. */
   retryableThrows?: ReadonlyMap<string, number | undefined>;
@@ -34449,6 +34589,7 @@ function reviewAdmissionOutcomeKnown(
   const key = reviewOutcomeKeyForPr(pr);
   return (
     outcomes.delivered.has(key) ||
+    (pr.reviewState === "pending" && outcomes.pendingProofHolds?.has(key) === true) ||
     outcomes.refused.has(key) ||
     outcomes.freshnessBackoffs?.has(key) === true ||
     retryableReviewThrowBackoffReason(outcomes.retryableThrows ?? EMPTY_RETRYABLE_REVIEW_THROWS, key, policy, now, outcomes.retryableThrowCounts) !==

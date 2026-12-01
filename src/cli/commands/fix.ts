@@ -1,10 +1,10 @@
 /** The fix verb and its exclusive helpers, moved from the entrypoint (W1-T9337). */
-import { findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult, type CatalogTaskContract } from "../../lib/task-lookup.js";
+import { catalogTaskContract, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult, type CatalogTaskContract } from "../../lib/task-lookup.js";
 import { planDestinationRepository } from "../../lib/plan-destination.js";
 import type { RunTaskCommandHost, GitRunner, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, CensusPushRefusal, FixRoundPushReceipt } from "./run-task-verb.js";
 import { buildBaseProofDir, buildBaseProofDirAsync, releaseBaseProofDir, resolveProofPathsAtTree, type BaseProofDir } from "../../lib/check-proof.js";
 import { decideFixReproduction, measureFixReproduction, reproductionCriteria, type FixReproductionDecision } from "../../lib/fix-reproduction-check.js";
-import { conflictRoundProgressVerdict, fixRoundCapabilityFor, judgeFixProgress, resolveFixProgress, rowPrNumber, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict, type FixProgressWorkerProofResult, reviewerProofFailures, unfiledScopeGrant, UNFILED_SCOPE_GRANT_ANSWER } from "../../lib/fix-progress-judge.js";
+import { buildFixProgressInput as buildShadowFixProgressInput, conflictRoundProgressVerdict, fixRoundCapabilityFor, judgeFixProgress, resolveFixProgress, rowPrNumber, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict, type FixProgressWorkerProofResult, reviewerProofFailures, unfiledScopeGrant, UNFILED_SCOPE_GRANT_ANSWER } from "../../lib/fix-progress-judge.js";
 import { openEscalationRelease, PARKED_PR_REMEDY_STEP } from "../../lib/parked-pr-remedy.js";
 import { buildFixProgressInputWithHostedProofs, conflictRoundHeldHead, fixRoundArchiveRows, readHostedFixProofResults, readSweepRepairHistory, reservePlanRepairTaskId, type HostedFixProofReader } from "../../lib/sweep.js";
 import { parseWhitelistedProof, execWhitelistedProofAsync, proofChildCommand, buildProofEnv, resolveNameFilteredCandidatesAsync, type AsyncProofSpawner } from "../../lib/review.js";
@@ -38,7 +38,8 @@ import { remedyFilesForFailingChecks, type RemedyFileForGate } from "../../lib/c
 import { isInPlanScope } from "../../lib/plan-architect.js";
 import { planFilingFixRoundRefusal, readPlanFilingFixRoundInput } from "../../lib/plan-filing-fix-guard.js";
 import { createPlanPrRest, probeExistingPlanPr, renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
-import { findTaskShard, parseProofAmendmentProposal, requestProofAmendment, requestScopeAmendment, isUngrantableInstrumentPath, SCOPE_AMENDMENT_RETRYABLE_REFUSALS, saveScopeAmendmentWork, restoreScopeAmendmentWork, ScopeRecoveryConflictError, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentOutcome } from "../../lib/proof-amendment.js";
+import { findTaskShard, parseProofAmendmentProposal, requestProofAmendment, requestOpsScopeAmendment, requestScopeAmendment, isUngrantableInstrumentPath, SCOPE_AMENDMENT_RETRYABLE_REFUSALS, saveScopeAmendmentWork, restoreScopeAmendmentWork, ScopeRecoveryConflictError, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentOutcome } from "../../lib/proof-amendment.js";
+import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { appendLedger, isSpawnInfraBlockedError, LEDGER_COST_TAG_INFRA } from "../../lib/ledger.js";
 import { prUrlKey } from "../../lib/ledger-carry.js";
 import { setDanglingRefRepairLog } from "../../lib/git-fetch-retry.js";
@@ -53,6 +54,7 @@ import { loadPlan, loadPlanAtRefAsync, visibleCriteria, type AcceptanceCriterion
 import { loadMounts, mountsPath, type Mount } from "../../lib/mounts.js";
 import { codexCapabilityBelow, codexCapabilityForRequestedModel } from "../../lib/worker-provider.js";
 import { FIX_MODE_RED_SOURCE, fixArmEvidence, fixRedKindOf, fixStoodAsideContextFields, fixRoutingWeights, invalidateFixRoutingEvidence, readFixRoutingRows, type FixLearnedArms, type FixRoutingContext } from "../../lib/fix-routing-learner.js";
+import { currentStallDepth, economicsRedSet, fixRoundEconomics, roundEconomicsFields, shadowRowsOfPr } from "../../lib/fix-round-economics.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FIX_TASK_TYPE, SKILL_WITHHOLDING_SHARE, skillWithheldUnderRetirement, stagedSkillRetirements } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
@@ -110,10 +112,12 @@ export interface FixCommandHost {
   readonly buildImportClosureRead: HostFn;
   readonly buildProofAmendmentGitOps: RunTaskCommandHost["buildProofAmendmentGitOps"];
   readonly buildProofAmendmentWritePorts: RunTaskCommandHost["buildProofAmendmentWritePorts"];
+  readonly buildOpsScopeAmendmentIo: (config: Config, publicRepo: { owner: string; repo: string }, log: FixRungOptions["deps"]["log"],
+    io?: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight">) => OpsScopeAmendmentIo;
   readonly requestFixScopeAmendment: (
     request: ScopeAmendmentRequest,
     ...args: Parameters<RunTaskCommandHost["buildProofAmendmentWritePorts"]>
-  ) => ScopeAmendmentOutcome;
+  ) => Promise<ScopeAmendmentOutcome>;
   readonly buildSweepEffects: HostFn;
   readonly preserveInheritedCensusWork: RunTaskCommandHost["preserveInheritedCensusWork"];
   readonly readInheritedCensusContextAsync: RunTaskCommandHost["readInheritedCensusContextAsync"];
@@ -2499,6 +2503,10 @@ export function withoutOpsCatalogSource<T extends object>(task: T): T {
 }
 
 export type FixRungOptions = Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
+  deps: { opsScopeAmendment?: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight"> & {
+    catalogLookup?: Omit<TaskLookupOptions, "stateDir">;
+    io?: Partial<OpsScopeAmendmentIo>;
+  } };
   handOffCiWait?: boolean;
   resumeCi?: FixDispatchEvidence["resumeCi"];
   /** Verify and consume the handoff under the branch claim, after the rung's preflight. */
@@ -2635,6 +2643,15 @@ export async function settledFollowUpSpawn<T extends { kind: string }>(learned: 
 /** W1-T15387: a `fix.dispatch` row's fields: the PR it was dispatched on, then the writer's own. */
 export function fixDispatchFields(prUrl: string, fields: Record<string, unknown>): Record<string, unknown> {
   return { repair_pr_url: prUrl, ...fields };
+}
+
+/**
+ * W1-T15388: the field a `fix.retrigger` row names its PR by, for the shadow economics only; a number alone is ambiguous
+ * across repositories. Never `repair_pr_url` or `pr_url`, which the live progress judge reads (rowPrNumber): a shadow
+ * field there would change which retriggers the judge counts, and the shadow acts on nothing.
+ */
+export function retriggerShadowPrFields(prUrl: string): Record<string, string> {
+  return { round_pr_url: prUrl };
 }
 
 interface ScopeMergeRecovery {
@@ -2853,6 +2870,14 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   // an ordinary round) are counted on it by the fix learner.
   const logFixDispatch = (fields: Record<string, unknown>) => deps.log("fix.dispatch", fixDispatchFields(opts.prUrl, fields));
   let handedReview: LiveRoundHandoff | undefined;
+  const criteriaForDispatch = () => {
+    const indices = handedReview?.review === review ? handedReview.criterionIndices
+      : review === opts.initialReview ? opts.initialCriterionIndices : undefined;
+    return review.criteria.map((criterion, index) => {
+      const criterionIndex = indices?.[index] ?? index + 1;
+      return { ...criterion, criterionIndex, holdout: opts.task.acceptance?.[criterionIndex - 1]?.holdout ?? criterion.holdout };
+    });
+  };
   let reconstructedReviewChecked = false;
   let bodyCoverageSelfHealAttempted = false;
   const proofDiscriminationStillNeedsRepair = () =>
@@ -3015,21 +3040,60 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   const unfiledScope = opts.taskId === `PR-${prNumber}` && (branchTaskId === undefined || branchTaskId === UNFILED_RUN_SENTINEL);
   const unfiledGrantNow = async () => unfiledScope && prNumber !== undefined
     ? unfiledScopeGrant(deps.ledgerLines ? deps.ledgerLines() : await readFixScopeHistory(deps.ledgerPath, prNumber), { prNumber }) : undefined;
-  const amendScope = async (paths: string[], changedPaths: string[], headSha: string, saveWork = false, extra: { retry?: 1; dropped_paths?: string[] } = {}): Promise<ScopeAmendmentOutcome> => {
+  const readScopeCatalog = async (): Promise<TaskLookupResult> => {
+    try {
+      // The public writer has already proved a miss, or the ledger identifies a pending ops landing.
+      const found = await findTaskInCatalogs(opts.taskId, { ...deps.opsScopeAmendment?.catalogLookup,
+        stateDir: join(opts.config.root, "state"), byId: new Map() });
+      return found.outcome === "found" && found.lastGood
+        ? { outcome: "unreadable", reason: found.lastGood.refusal } : found;
+    } catch (error) {
+      return { outcome: "unreadable", reason: String(error) };
+    }
+  };
+  const amendScope = async (paths: string[], changedPaths: string[], headSha: string, saveWork = false,
+    extra: { retry?: 1; dropped_paths?: string[] } = {}, pendingCatalog?: "ops",
+  ): Promise<ScopeAmendmentOutcome> => {
     let outcome: ScopeAmendmentOutcome;
+    let catalog = pendingCatalog;
     try {
       const body = await (deps.fetchPrBody ?? host.fetchPrBodyViaGh)(opts.prUrl);
       const trailers = [...body.matchAll(/^Remudero-Task:[ \t]*(\S+)[ \t]*$/gm)];
       const request: ScopeAmendmentRequest = { taskId: opts.taskId, prNumber: prNumber!, prUrl: opts.prUrl,
         headSha, paths, changedPaths, trailerTaskId: trailers.length === 1 ? trailers[0][1] : undefined,
         headRef: opts.branch };
-      outcome = deps.scopeAmendmentWritePorts ? requestScopeAmendment(request, deps.scopeAmendmentWritePorts)
-        : host.requestFixScopeAmendment(request, {
-          taskId: opts.taskId, worktreePath: opts.worktreePath, config: opts.config,
-          owner: opts.reviewBase.owner, repo: opts.reviewBase.repo, prNumber: prNumber!,
-          ledgerLinesNow: (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(), log: deps.log,
-          gitOps: host.buildProofAmendmentGitOps(), amendmentKind: "scope_amendment",
+      const params = {
+        taskId: opts.taskId, worktreePath: opts.worktreePath, config: opts.config,
+        owner: opts.reviewBase.owner, repo: opts.reviewBase.repo, prNumber: prNumber!,
+        ledgerLinesNow: (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(), log: deps.log,
+        gitOps: host.buildProofAmendmentGitOps(), amendmentKind: "scope_amendment" as const,
+      };
+      const askOps = (sourcePath?: string) => {
+        const { lookupIdentity, recordIdentity } = deps.scopeAmendmentWritePorts ?? host.buildProofAmendmentWritePorts({
+          ...params, log: (step, fields) => deps.log(step, { ...fields, catalog: "ops" }),
         }, deps.scopeAmendmentPortsIo);
+        return requestOpsScopeAmendment(request, sourcePath, {
+          ...host.buildOpsScopeAmendmentIo(opts.config, opts.reviewBase, deps.log, deps.opsScopeAmendment),
+          ...deps.opsScopeAmendment?.io, lookupIdentity, recordIdentity,
+        });
+      };
+      if (catalog === "ops") {
+        outcome = await askOps();
+      } else {
+        outcome = deps.scopeAmendmentWritePorts ? requestScopeAmendment(request, deps.scopeAmendmentWritePorts)
+          : await host.requestFixScopeAmendment(request, params, deps.scopeAmendmentPortsIo);
+        if (outcome.kind === "refused" && outcome.reason === "shard-not-found") {
+          const found = await readScopeCatalog();
+          if (found.outcome === "found" && found.catalog === "ops") {
+            catalog = "ops";
+            outcome = await askOps(found.task.sourcePath);
+          } else if (found.outcome === "unreadable") {
+            catalog = "ops";
+            const reason = found.reason === "destination-unreadable" ? "ops-destination-unreadable" : "ops-catalog-unreadable";
+            outcome = { kind: "refused", reason, detail: found.reason };
+          }
+        }
+      }
     } catch (error) {
       outcome = { kind: "refused", reason: "scope-amendment-error", detail: String(error) };
     }
@@ -3044,7 +3108,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
     }
     if (outcome.kind !== "amendment_merged") deps.log("fix.scope_amendment", { outcome: outcome.kind, ...outcome, paths, head_sha: headSha,
-      pr_number: prNumber, amendment_url: "amendmentUrl" in outcome ? outcome.amendmentUrl : undefined, ...recovery, ...extra });
+      pr_number: prNumber, amendment_url: "amendmentUrl" in outcome ? outcome.amendmentUrl : undefined, ...recovery, ...extra,
+      ...(catalog === "ops" ? { catalog, task_id: opts.taskId } : {}) });
     return outcome;
   };
   // W1-T13378: the verbs a verb registration may name come from the PR's committed COMMANDS diff, read here off the loop
@@ -3736,21 +3801,25 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
 
     if (!consultedThisRound && (roundRows.some(row => row.step === "fix.dispatch" || row.step === "fix.retrigger") || !opts.progressDecision)) {
       const persisted = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
+      const ledger = [...persisted.filter(row => !roundRows.some(local => row.step === local.step &&
+        row.round_id === local.round_id && row.head_sha === local.head_sha && row.strike === local.strike)), ...roundRows];
+      const site = retriggers >= retriggerCap ? "fix-retrigger" : "fix-strike";
+      const conflictConsultation = currentMergeConflict !== undefined && !judgeIsStandIn;
+      const headSha = conflictConsultation ? currentPinnedSha ?? review.headSha : review.headSha;
+      const currentRed = currentMergeConflict !== undefined
+        ? (conflictedFilePaths(currentMergeConflict) ?? []).map(path => `conflict:${path}`)
+        : noReviewYet ? (currentCiFailures ?? []).map(f => f.name)
+        : review.criteria.filter(c => !c.met).map(c => `review:${c.claim}`);
       let decision: FixProgressResult;
-      if (currentMergeConflict !== undefined && !judgeIsStandIn) {
-        decision = conflictRoundDecision(persisted, retriggers >= retriggerCap ? "fix-retrigger" : "fix-strike");
+      let judgmentLink: { input_key?: string; judged_at?: string } = {};
+      if (conflictConsultation) {
+        decision = conflictRoundDecision(persisted, site);
       } else {
         const input = await buildFixProgressInputWithHostedProofs({ taskId: opts.taskId, prNumber,
-        ciFailures: currentCiFailures, reviewFailures: currentMergeConflict === undefined && !noReviewYet ? review.criteria : undefined,
-          headSha: review.headSha,
+          ciFailures: currentCiFailures, reviewFailures: currentMergeConflict === undefined && !noReviewYet ? review.criteria : undefined,
+          headSha, currentRed, ledger,
           strikesSpent: Math.max(strikes, priorStrikesFor([...persisted, ...roundRows], opts.taskId,
             strikeRegimeForDispatch(review.criteria), review.headSha)),
-          currentRed: currentMergeConflict !== undefined
-            ? (conflictedFilePaths(currentMergeConflict) ?? []).map(path => `conflict:${path}`)
-            : noReviewYet ? (currentCiFailures ?? []).map(f => f.name)
-            : review.criteria.filter(c => !c.met).map(c => `review:${c.claim}`),
-          ledger: [...persisted.filter(row => !roundRows.some(local => row.step === local.step &&
-            row.round_id === local.round_id && row.head_sha === local.head_sha && row.strike === local.strike)), ...roundRows],
           operatorAnswer: opts.constraint, formerCeiling: retriggers >= retriggerCap ? retriggerCap : opts.strikeCap,
           parkedReason: consecutiveMergeRefusalReasons.length > 0
             ? `Consecutive merge refusals:\n${consecutiveMergeRefusalReasons.join("\n")}` : progressRoundReason }, readHostedProofs);
@@ -3759,10 +3828,27 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           { judge: progressJudge, firstRound: true, reviewInputDigest: progressReviewInputDigest,
             contractRevision: currentContractRevision, reaskThenHold: true });
         decision = judged.decision;
-        deps.log(judged.receipt.step, { pr_number: prNumber, head_sha: review.headSha,
-          site: retriggers >= retriggerCap ? "fix-retrigger" : "fix-strike",
+        const { input_key, judged_at } = judged.receipt;
+        judgmentLink = { input_key, ...(judged_at === undefined ? {} : { judged_at }) };
+        deps.log(judged.receipt.step, { pr_number: prNumber, head_sha: headSha, site,
           parked_reason: input.parkedReason, former_ceiling: input.formerCeiling, red_class: input.redClass,
           round_count: input.rounds.length, signals: input.signals, ...decision, ...judged.receipt });
+      }
+      try {
+        const dispatchRed = currentMergeConflict !== undefined ? currentRed : noReviewYet
+          ? dropDerivativeAggregateCiFailure(currentCiFailures ?? []).map(f => f.name)
+          : visibleCriteria(criteriaForDispatch()).filter(c => !c.met).map(c => `review:${c.claim}`);
+        const { rounds } = buildShadowFixProgressInput({ taskId: opts.taskId, prNumber, headSha, currentRed: dispatchRed, ledger: shadowRowsOfPr(ledger, opts.prUrl, opts.taskId) }, economicsRedSet);
+        const economics = fixRoundEconomics(persisted, { completedRounds: rounds.filter(r => r.completed).length,
+          stallDepth: currentStallDepth(rounds, dispatchRed) });
+        if (economics) deps.log("fix.round_economics", { pr_number: prNumber, head_sha: headSha, site,
+          ...judgmentLink, ...roundEconomicsFields(economics, decision.verdict) });
+      } catch (error) {
+        try {
+          deps.say(`fix rung: could not record shadow economics for ${opts.prUrl}: ${String(error)}`);
+        } catch {
+          // Output and ledger may share the same failing filesystem. The original judgment still applies.
+        }
       }
       if (decision.verdict === "unavailable") return { outcome: "handed_off", review, strikes, retriggers, reason: decision.reason };
       if (decision.verdict === "escalate") {
@@ -4564,12 +4650,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // only) so the empty-review-evidence guard below can tell "genuinely nothing unmet" apart
     // from "unmet, but only on a WORKER-hidden holdout criterion" (W1-T2236 design note i) —
     // the latter must keep dispatching off the review's own redacted summary, never stand down.
-    const criterionIndices = handedReview?.review === review ? handedReview.criterionIndices
-      : review === opts.initialReview ? opts.initialCriterionIndices : undefined;
-    const judgedCriteria = review.criteria.map((c, index) => {
-      const criterionIndex = criterionIndices?.[index] ?? index + 1;
-      return { ...c, criterionIndex, holdout: opts.task.acceptance?.[criterionIndex - 1]?.holdout ?? c.holdout };
-    });
+    const judgedCriteria = criteriaForDispatch();
     const rawUnmet = judgedCriteria.filter((c) => !c.met);
     const unmet = visibleCriteria(rawUnmet);
     const proofDiscriminationFromReview =
@@ -4839,9 +4920,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let conflictRepairMainSha: string | undefined;
     if (pendingScope && Array.isArray(pendingScope.paths)) {
       const paths = pendingScope.paths as string[];
-      const resumed = await amendScope(paths, paths, priorHeadSha);
+      const opsScope = pendingScope.catalog === "ops";
+      const resumed = await amendScope(paths, paths, priorHeadSha, false, {}, opsScope ? "ops" : undefined);
       if (resumed.kind === "refused") deps.log("fix.commit_refused", { head_sha: priorHeadSha,
-        reason: resumed.detail, scope_amendment_detail: `NEEDS_SCOPE ${paths.join(",")}` });
+        reason: opsScope ? `${resumed.reason}: ${resumed.detail}` : resumed.detail, scope_amendment_detail: `NEEDS_SCOPE ${paths.join(",")}` });
       if (resumed.kind !== "amendment_merged") {
         return { outcome: "stood_down", review, strikes, retriggers, reason: "awaiting scope amendment branch update" };
       }
@@ -4849,7 +4931,20 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, args, { input, maxBuffer: 1 << 26 });
       let mergeSha: string | undefined;
       let mergeAttempted = false;
-      try {
+      if (opsScope) {
+        const found = await readScopeCatalog();
+        const contract = found.outcome === "found" && found.catalog === "ops" ? catalogTaskContract(found) : undefined;
+        const declaredFiles = contract?.taskDeclaredFiles;
+        if (!contract || !declaredFiles || !paths.every((path) => declaredFiles.includes(path))) {
+          deps.log("fix.scope_amendment", { outcome: "ops_catalog_pending", catalog: "ops",
+            reason: found.outcome === "unreadable" ? found.reason : "catalog does not yet admit the amended paths",
+            task_id: opts.taskId, paths, head_sha: priorHeadSha, pr_number: prNumber, amendment_number: resumed.amendmentNumber });
+          return { outcome: "stood_down", review, strikes, retriggers, reason: "ops_catalog_pending" };
+        }
+        opts.task = { ...opts.task, files: declaredFiles, acceptance: contract.criteria };
+        verifiedScopePaths = paths;
+        currentContractRevision = taskContractRevision(opts.task);
+      } else try {
         if ((await git(["status", "--porcelain", "-z", host.GIT_UNTRACKED_FILES_ALL])).trim()) {
           throw new Error("local scope merge requires a clean worktree");
         }
@@ -4951,7 +5046,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         scopeMergeRecovery = { before: scopeMergeStartSha, after: mergeSha, restoredPaths: restored };
       }
       deps.log("fix.scope_amendment", conflictRepairMainSha === undefined
-        ? { outcome: "amendment_merged", merged_locally: true, merge_sha: mergeSha,
+        ? { outcome: "amendment_merged", merged_locally: !opsScope, ...(opsScope ? { catalog: "ops", task_id: opts.taskId } : { merge_sha: mergeSha }),
           amendment_number: resumed.amendmentNumber, paths, head_sha: priorHeadSha, pr_number: prNumber, ...recovery }
         : { outcome: "conflict_repair_resumed", merged_locally: false, main_sha: conflictRepairMainSha,
           conflicted_files: conflictedFilePaths(currentMergeConflict), amendment_number: resumed.amendmentNumber,
@@ -5750,12 +5845,16 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ...roundDiffEvidence,
         ...startFields(),
         round_id: roundId,
+        ...retriggerShadowPrFields(opts.prUrl),
         head_sha: priorHeadSha,
         retrigger: retriggers,
         former_retrigger_cap: opts.retriggerCap ?? DEFAULT_FIX_RETRIGGER_CAP,
         strike: strikes,
         round,
         mode: fixMode,
+        dispatch_red: economicsRedSet({ mode: fixMode,
+          ci_failures: dropDerivativeAggregateCiFailure(priorCiFailures ?? []).map(f => f.name),
+          unmet_claims: [...priorUnmetClaims], conflicted_files: conflictedFilePaths(evidence.mergeConflict) }),
         commits: roundCommits.map((c) => ({ subject: c.subject, changed_files: c.changedFiles })),
         // W1-T1219: mirrors `fix.dispatch`'s own elapsed-ms field — see its doc, above.
         elapsed_ms: spawnElapsedMs,
