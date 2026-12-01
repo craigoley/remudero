@@ -455,7 +455,7 @@ test("a pass restores ordinary review and repair admission when its host plan ex
   }
 });
 
-test("a full sweep recharges its planned reviews at ordinary width before admitting a fix after expiry", async t => {
+test("both sweep surfaces recompute its planned reviews at ordinary width before admitting a fix after expiry", async t => {
   const { mode, publish, sweep, dispositions } = fixture(t);
   const at = NOW + MINUTE;
   mode("enforce");
@@ -469,16 +469,28 @@ test("a full sweep recharges its planned reviews at ordinary width before admitt
   const board = [...Array.from({ length: 6 }, (_, i) => pr(21401 + i)), red];
   const opts = { timeAfterPlan: NOW + 3 * MINUTE + 1, headroomMib: 4608 };
   const repairActed = () => dispositions().some(row => row.pr_number === red.prNumber && row.acted === true);
-  const expired = await sweep(at, "core", "full", board, opts);
-  assert.equal(expired.review, 5, "the pass really started with five planned reviews");
-  assert.ok(repairActed(), "ordinary review charges leave room for the repair");
-  mode("shadow");
-  const legacy = await sweep(at, "core", "full", board, opts);
-  assert.equal(legacy.review, 2);
-  assert.ok(repairActed());
+  for (const surface of ["full", "light"] as const) {
+    for (const [flow, initial] of [["enforce", 5], ["shadow", 2]] as const) {
+      mode(flow);
+      let finish!: () => void;
+      const pending = new Promise<void>(resolve => { finish = resolve; });
+      let started = 0;
+      try {
+        const reading = await sweep(at, "core", surface, board, {
+          ...opts, ...(surface === "light" ? { postReview: () => { started++; return pending; } } : {}),
+        });
+        assert.equal(reading.review, initial, `${surface} in ${flow}`);
+        assert.ok(repairActed(), `${surface} leaves room for the repair at ordinary review width in ${flow}`);
+        if (surface === "light") assert.equal(started, 2, `light review width in ${flow}`);
+      } finally {
+        finish();
+      }
+      await new Promise<void>(resolve => { setImmediate(resolve); });
+    }
+  }
 });
 
-test("a full sweep charges older reviews when a zero-slot plan expires before a repair claim", async t => {
+test("both sweep surfaces charge older reviews when a zero-slot plan expires before a repair claim", async t => {
   const { mode, publish, sweep, dispositions } = fixture(t);
   const at = NOW + MINUTE;
   mode("enforce");
@@ -492,13 +504,24 @@ test("a full sweep charges older reviews when a zero-slot plan expires before a 
   const board = [...Array.from({ length: 6 }, (_, i) => pr(21501 + i)), red];
   const opts = { timeAfterPlan: NOW + 3 * MINUTE + 1, headroomMib: 3000 };
   const held = () => dispositions().find(row => row.pr_number === red.prNumber)?.stand_down_reason;
-  const expired = await sweep(at, "missing", "full", board, opts);
-  assert.equal(expired.review, 0, "the pass started with no review slots");
-  assert.match(String(held()), /charged 2048 MiB for 2 reviews/);
-  mode("shadow");
-  assert.equal((await sweep(at, "missing", "full", board, opts)).review, 2);
-  assert.equal(dispositions().some(row => row.pr_number === red.prNumber && row.acted === true), false);
-  assert.match(String(held()), /charged 2048 MiB for 2 reviews/);
+  for (const surface of ["full", "light"] as const) {
+    for (const [flow, initial] of [["enforce", 0], ["shadow", 2]] as const) {
+      mode(flow);
+      let finish!: () => void;
+      const pending = new Promise<void>(resolve => { finish = resolve; });
+      try {
+        const reading = await sweep(at, "missing", surface, board, {
+          ...opts, ...(surface === "light" ? { postReview: () => pending } : {}),
+        });
+        assert.equal(reading.review, initial, `${surface} in ${flow}`);
+        assert.equal(dispositions().some(row => row.pr_number === red.prNumber && row.acted === true), false, surface);
+        assert.match(String(held()), /charged 2048 MiB for 2 reviews/, surface);
+      } finally {
+        finish();
+      }
+      await new Promise<void>(resolve => { setImmediate(resolve); });
+    }
+  }
 });
 
 test("a peer's running workers above its plan reduce the room left on the host", async t => {
