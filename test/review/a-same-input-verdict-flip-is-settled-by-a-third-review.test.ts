@@ -80,6 +80,13 @@ async function review(t: TestContext, samples: Sample[], requireSemanticReview =
         else spawns.push({ prompt: spawnArgs.prompt, cwd: spawnArgs.cwd, resume: (spawnArgs as { resumeSessionId?: unknown }).resumeSessionId });
         assert.ok(!isShadow || shadow !== undefined, "a key outside the shadow bucket starts no shadow judge");
         const answer = isShadow ? shadow! : samples[next++];
+        spawnArgs.onSelectionAssignment?.({
+          version: 1, id: `flip-assignment-${next}`, phase: "pre-execution",
+          requested: { model: "sonnet", effort: "high", maxTurns: 10 },
+          selected: { provider: "claude", model: "sonnet", effort: "high" },
+          routing: { mode: "mount-affinity", policy: { preference: "automatic", reservePercent: 5, provenance: "default" } },
+          candidates: [],
+        });
         assert.ok(answer !== undefined, `sample ${next} was not scripted`);
         if (answer instanceof Error) throw answer;
         const subtype = typeof answer === "string" ? "success" : answer.subtype;
@@ -110,6 +117,8 @@ test("W1-T15413 criterion 1: a failing review is sampled again on the same input
   assert.equal(r.settled[0]!.flip, false);
   assert.deepEqual(r.settled[0]!.votes, [["pass", "pass"], ["fail", "fail"], ["pass", "pass"]]);
   assert.deepEqual(r.settled[0]!.session_ids, ["flip-1", "flip-2"]);
+  assert.deepEqual(r.rows.filter((row) => row.step === "review.reviewer").map((row) => row.fields.selection_assignment_id),
+    ["flip-assignment-1", "flip-assignment-2"], "each billed sample keeps the assignment of its own worker");
   assert.equal(r.verdict.state, "failure", "two samples that agree post as today");
   assert.deepEqual(unmet(r.verdict), [2]);
   assert.ok(r.verdict.criteria.every((c) => (c as { proof_exec?: string }).proof_exec === "executed_pass"));
