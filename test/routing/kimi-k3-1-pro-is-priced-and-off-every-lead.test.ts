@@ -38,6 +38,8 @@ test("Kimi-K3.1-Pro bills on the Azure Kimi meters, never the Baseten K3.1 listi
 });
 
 test("no cash lead row names Kimi-K3.1-Pro", () => {
+  // The arm must be READY for "off every lead" to mean anything: an unpriced deployment is off every lead trivially.
+  assert.equal(openWeightDeploymentReady(KIMI), true, "Kimi-K3.1-Pro is a ready arm");
   const cash = loadMounts(mountsPath(REPO_ROOT)).capabilities?.cash;
   assert.ok(cash);
   const routed = Object.values(cash).flatMap((efforts) => Object.values(efforts).flat());
