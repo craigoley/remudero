@@ -305,12 +305,12 @@ mht_cpu_is_daemon() {
 mht_cpu_legacy_primary() {
   local name id extra match primary=""
   while read -r name id extra; do
-    case "${name}" in remudero-*daemon) : ;; *) continue ;; esac
+    [[ "${name}" != *[!A-Za-z0-9_.-]* ]] || continue
     [ "${#id}" -eq 64 ] && [[ "${id}" != *[!0-9a-f]* ]] && [ -z "${extra}" ] || continue
-    match="$(docker inspect --format '{{if ge (len .Config.Cmd) 4}}{{if and (eq (index .Config.Cmd 0) "./bin/rmd") (eq (index .Config.Cmd 1) "daemon") (eq (index .Config.Cmd 2) "--repo") (eq (index .Config.Cmd 3) "remudero")}}{{.Id}}{{end}}{{end}}' "${id}" 2>/dev/null)" || continue
+    match="$(docker inspect --format '{{if ge (len .Config.Cmd) 4}}{{if and (eq (index .Config.Cmd 0) "./bin/rmd") (eq (index .Config.Cmd 1) "daemon") (eq (index .Config.Cmd 2) "--repo") (or (eq (index .Config.Cmd 3) "remudero") (eq (index .Config.Cmd 3) "craigoley/remudero"))}}{{.Id}}{{end}}{{end}}' "${id}" 2>/dev/null)" || continue
     [ "${match}" = "${id}" ] || continue
     [ -z "${primary}" ] || return 1
-    primary="${id}"
+    primary="${name}"
   done <<< "${MHT_FLEET_PS}"
   [ -n "${primary}" ] || return 1
   printf '%s' "${primary}"
@@ -371,7 +371,7 @@ mht_record_cpu_weights() {
   local container="$1" id="$2" state="$3" cg="$4" primary role registered ledger=""
   local primary_name="${RMD_DAEMON_CONTAINER:-remudero-daemon}" daemon_names=$'\n'
   local serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}"
-  local tune=0
+  local tune=0 known_daemon=0 legacy=0
   [ "${container}" != "${serve}" ] || return 0
   while read -r role registered; do
     [ -n "${registered}" ] || continue
@@ -379,20 +379,25 @@ mht_record_cpu_weights() {
     [ "${role}" != primary ] || primary_name="${registered}"
   done <<< "$(mht_cpu_registry_rows)"
   daemon_names="${daemon_names}${primary_name}"$'\n'
-  mht_cpu_is_daemon "${container}" "${daemon_names}" || return 0
+  if mht_cpu_is_daemon "${container}" "${daemon_names}"; then known_daemon=1; fi
+  if [ -z "${RMD_INSTANCE_REGISTRY:-}${RMD_RESOURCE_POLICY_REGISTRY:-}${RMD_DAEMON_CONTAINER:-}" ]; then legacy=1; fi
+  [ "${known_daemon}" -eq 1 ] || [ "${legacy}" -eq 1 ] || return 0
   mht_fleet_list || return 1
   [ -r "${cg}/cpu.weight" ] || return 1
   if ! command -v python3 >/dev/null; then
+    [ "${known_daemon}" -eq 1 ] || return 0
     mht_cpu_snapshot "${container}" "${id}" "${state}" "" 0 "${daemon_names}"
     return
   fi
   if primary="$(mht_cpu_bind_state "${primary_name}")"; then
     ledger="${primary}/ledger.ndjson"
-  elif [ -z "${RMD_INSTANCE_REGISTRY:-}${RMD_RESOURCE_POLICY_REGISTRY:-}${RMD_DAEMON_CONTAINER:-}" ] &&
+  elif [ "${legacy}" -eq 1 ] &&
        primary_name="$(mht_cpu_legacy_primary)" &&
        primary="$(mht_cpu_bind_state "${primary_name}")"; then
     ledger="${primary}/ledger.ndjson"
+    daemon_names="${daemon_names}${primary_name}"$'\n'
   fi
+  mht_cpu_is_daemon "${container}" "${daemon_names}" || return 0
   if [ -n "${ledger}${RMD_CPU_WEIGHT_OBSERVER_CLIENT:-}" ] ||
      [ -S /run/remudero-cpu-weight-observer-0/watch.sock ]; then
     tune=1

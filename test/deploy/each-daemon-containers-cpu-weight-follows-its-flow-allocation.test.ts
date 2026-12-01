@@ -13,6 +13,7 @@ import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const TUNER = join(REPO_ROOT, "deploy/memory-high-tuner.sh");
+const OBSERVER = join(REPO_ROOT, "deploy/cpu-weight-observer.py");
 const CORE = "remudero-daemon";
 const CONSOLE = "remudero-console-daemon";
 const SERVE = "remudero-serve";
@@ -33,6 +34,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   const roots = { [CORE]: join(dir, "rmd-state2"), [CONSOLE]: join(dir, "remudero-console-state") };
   let ledger = join(roots[CORE], "state", "ledger.ndjson");
   let coreContainer = CORE;
+  let coreLaunchRepo = "remudero";
   let consoleContainer = CONSOLE;
   const dockerName = (name: string) => {
     if (name === CORE) return coreContainer;
@@ -80,7 +82,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
       'case "$1" in',
       `  inspect) if [ "$3" = '{{.Id}}' ]; then case "$4" in ${inspect} *) exit 1 ;; esac`,
       `           elif [ "$3" = '{{.State.Pid}}' ]; then case "$4" in ${processIds} *) exit 1 ;; esac`,
-      `           elif [[ "$3" = *'.Config.Cmd'* ]]; then [ "$4" != '${fleet[0]!.id}' ] || echo "$4"`,
+      `           elif [[ "$3" = *'.Config.Cmd'* ]]; then if [ "$4" = '${fleet[0]!.id}' ] && [[ "$3" = *'"${coreLaunchRepo}"'* ]]; then echo "$4"; fi`,
       `           else case "$4" in ${mounts} *) exit 1 ;; esac; fi ;;`,
       `  ps) printf '%s\\n' ${ps} ;;`,
       '  *) exit 1 ;;',
@@ -109,6 +111,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
   fake("cpu-observer", [
     `python3 -I - "$@" <<'PY'`,
     'import importlib.util, json, os, sys, uuid',
+    'from contextlib import contextmanager, ExitStack',
     'from pathlib import Path',
     'spec = importlib.util.spec_from_file_location("cpu_weight_observer", os.environ["RMD_TEST_OBSERVER_SOURCE"])',
     'module = importlib.util.module_from_spec(spec)',
@@ -126,7 +129,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     '        revision = uuid.uuid4().hex',
     '        record.write_text(json.dumps([revision, stamp(path)]))',
     '    return revision',
-    'def write(path, revision, expected, target):',
+    'def write(path, weight, key, revision, expected, target, protected):',
     '    if revision != observe(path) or expected != int(path.read_text()):',
     '        raise ValueError("weight or revision changed")',
     '    if Path(os.environ["RMD_TEST_REFUSE_CPU_INCREASE"]).exists() and target == 101:',
@@ -134,7 +137,17 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     '    path.write_text(str(target) + chr(10))',
     '    path.with_name("observer.json").write_text(json.dumps([revision, stamp(path)]))',
     'observer = module.Observer.__new__(module.Observer)',
-    'observer.observe, observer.write = observe, write',
+    '@contextmanager',
+    'def guarded_weights(paths):',
+    '    with ExitStack() as stack:',
+    '        opened = {path: stack.enter_context(path.open("r+b")) for path in paths}',
+    '        yield opened, {path: module.inode(path.stat()) for path in paths}',
+    'def require_weight(path, weight, key, revision, expected):',
+    '    if revision != observe(path) or expected != int(path.read_text()):',
+    '        raise ValueError("weight or revision changed")',
+    'observer.observe, observer.write_guarded = observe, write',
+    'observer.guarded_weights, observer.require_weight = guarded_weights, require_weight',
+    'observer.drain = lambda: None',
     'ownership = Path(os.environ["RMD_TEST_OBSERVER_OWNERSHIP"])',
     'fleet = [(Path(path), name) for path, name in zip(items[::2], items[1::2])]',
     'print(*observer.reconcile(ownership, fleet, ledger))',
@@ -159,8 +172,9 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
     for (const root of oldRoots) mkdirSync(join(root, "state"), { recursive: true });
     writeRegistry(...oldRoots);
   }
-  function renamePrimary(name: string) {
+  function renamePrimary(name: string, launchRepo = "remudero") {
     coreContainer = name;
+    coreLaunchRepo = launchRepo;
     writeRegistry(roots[CORE], roots[CONSOLE]);
     updateDocker();
   }
@@ -235,7 +249,7 @@ function host(t: TestContext, driver: "systemd" | "cgroupfs" = "systemd", daemon
         RMD_CPU_PROC_ROOT: procRoot,
         RMD_INSTANCE_REGISTRY: useRegistry ? registry : "",
         XDG_STATE_HOME: join(dir, watchdogIdentity),
-        RMD_TEST_OBSERVER_SOURCE: join(REPO_ROOT, "deploy/cpu-weight-observer.py"),
+        RMD_TEST_OBSERVER_SOURCE: OBSERVER,
         RMD_TEST_OBSERVER_OWNERSHIP: join(dir, "observer-ownership.json"),
         RMD_CPU_WEIGHT_OBSERVER_CLIENT: join(bin, "cpu-observer"),
         RMD_TEST_REFUSE_CPU_INCREASE: refuseIncrease,
@@ -479,9 +493,8 @@ test("a failed CPU weight readback restores the weight already given back and le
   assert.deepEqual(h.tick().weights, PROPORTIONAL);
 });
 
-test("the resident observer distinguishes writers and recovers only complete event state", (t) => {
+test("the resident observer distinguishes writers and invalidates interrupted unfenced events", (t) => {
   const { dir } = ownedFixtureDir(t, "cpu-weight-observer-events");
-  const source = join(REPO_ROOT, "deploy", "cpu-weight-observer.py");
   const file = join(dir, "cpu.weight");
   writeFileSync(file, "101\n");
   execFileSync("python3", ["-I", "-B", "-c", [
@@ -537,11 +550,9 @@ test("the resident observer distinguishes writers and recovers only complete eve
     "module.process_start = lambda pid: 'reused-pid-start'",
     "assert not restarted.tuner_event(prior_pid, key)",
     "observer.pending_write = None",
-    "os.close(put)",
-    "os.close(observer.fd)",
     "guard_active = False",
     "@contextmanager",
-    "def guard(path):",
+    "def guard(paths):",
     "    global guard_active",
     "    guard_active = True",
     "    try:",
@@ -550,6 +561,7 @@ test("the resident observer distinguishes writers and recovers only complete eve
     "        guard_active = False",
     "def revision(path):",
     "    assert guard_active",
+    "    observer.revisions[key] = 'expected'",
     "    return 'expected'",
     "observer.guard_opens = guard",
     "observer.observe = revision",
@@ -565,7 +577,9 @@ test("the resident observer distinguishes writers and recovers only complete eve
     "observer.external_writer_open = lambda key, deadline: False",
     "observer.write(weight, 'expected', 101, 200)",
     "assert weight.read_text().strip() == '200' and not guard_active",
-  ].join("\n"), source, file], { encoding: "utf8" });
+    "os.close(put)",
+    "os.close(observer.fd)",
+  ].join("\n"), OBSERVER, file], { encoding: "utf8" });
 });
 
 test("W1-T15013 criterion 1: a standalone registry comment preserves a custom primary", async (t) => {
@@ -586,4 +600,79 @@ test("W1-T15013 criterion 2: a different watchdog user restores the surviving da
   h.recyclePrimaryIntoNewMount();
   assert.deepEqual(h.tick(CONSOLE, true, "console-user-state").weights, EQUAL);
   assert.deepEqual(h.weights(), EQUAL);
+});
+
+test("W1-T15013 criterion 1: a legacy watchdog discovers a custom core launched with a qualified repository", async (t) => {
+  const h = host(t);
+  const core = "core-worker";
+  h.renamePrimary(core, "craigoley/remudero");
+  await h.allocation("enforce");
+  await h.allocation("shadow", 1, 0, 0, CONSOLE);
+  assert.deepEqual(h.tick(CONSOLE, false).weights, { [core]: 101, [CONSOLE]: 17, [SERVE]: 303 });
+  assert.deepEqual(h.weights(), PROPORTIONAL);
+});
+
+test("W1-T15013 criterion 2: an interrupted guarded drain keeps tuner ownership and still detects a later operator write", (t) => {
+  const { dir } = ownedFixtureDir(t, "cpu-observer-interrupted-drain");
+  execFileSync("python3", ["-I", "-c", `
+import importlib.util
+import os
+from pathlib import Path
+import sys
+
+spec = importlib.util.spec_from_file_location("cpu_weight_observer", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+sys.dont_write_bytecode = True
+spec.loader.exec_module(module)
+module.checked_path = Path
+root = Path(sys.argv[2])
+core, console = root / "core.weight", root / "console.weight"
+core.touch()
+console.touch()
+paths = {path: module.inode(path.stat()) for path in (core, console)}
+old_revisions = dict(zip(paths.values(), ("core-old", "console-old")))
+queue, writer = os.pipe()
+os.set_blocking(queue, False)
+
+def observer():
+    result = module.Observer.__new__(module.Observer)
+    result.fd, result.pid = queue, os.getpid()
+    result.state_path = root / "watches.json"
+    result.watches, result.revisions, result.pending_write = {}, {}, None
+    return result
+
+class Interrupted(BaseException):
+    pass
+
+first = observer()
+first.watches, first.revisions = paths, old_revisions.copy()
+first.pending_write = [first.pid, "started", paths[console]]
+os.write(writer, b"queued tuner event")
+original_read = os.read
+def interrupt_read(fd, size):
+    assert original_read(fd, size) == b"queued tuner event"
+    raise Interrupted()
+try:
+    os.read = interrupt_read
+    first.drain(tuple(paths.values()))
+    raise AssertionError("fixture missed the interrupted drain")
+except Interrupted:
+    pass
+finally:
+    os.read = original_read
+
+second = observer()
+second.restore()
+assert second.revisions == old_revisions, second.revisions
+assert second.pending_write is not None
+operator_fd = os.open(console, os.O_RDONLY)
+event = module.EVENT.pack(module.EVENT.size, module.FANOTIFY_METADATA_VERSION, 0, module.EVENT.size,
+                          module.FAN_MODIFY, operator_fd, first.pid + 1)
+os.write(writer, event)
+second.drain()
+assert second.revisions[paths[core]] == old_revisions[paths[core]]
+assert second.revisions[paths[console]] != old_revisions[paths[console]]
+os.close(queue)
+os.close(writer)
+`, OBSERVER, dir], { encoding: "utf8" });
 });

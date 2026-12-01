@@ -1,6 +1,6 @@
 """Keep CPU-weight write attribution across host watchdog invocations."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import ctypes
 from datetime import datetime
 import fcntl
@@ -219,18 +219,22 @@ class Observer:
             saved = json.loads(self.state_path.read_text())
         except FileNotFoundError:
             return
-        self.pending_write = saved.get("pending_write") if saved["complete"] else None
+        protected = {tuple(key) for key in saved.get("protected", [])}
+        pending = saved.get("pending_write")
+        keep_pending = pending is not None and (saved["complete"] or tuple(pending[2]) in protected)
+        self.pending_write = pending if keep_pending else None
         for path, device, number, revision in saved["watches"]:
             key = (device, number)
             self.watches[checked_path(path)] = key
-            self.revisions[key] = revision if saved["complete"] else uuid.uuid4().hex
+            self.revisions[key] = revision if saved["complete"] or key in protected else uuid.uuid4().hex
 
-    def persist(self, complete=True):
+    def persist(self, complete=True, protected=()):
         if self.state_path is None:
             return
         data = {
             "complete": complete,
             "pending_write": self.pending_write,
+            "protected": list(protected),
             "watches": [[str(path), *key, self.revisions[key]] for path, key in self.watches.items()],
         }
         write_json(self.state_path, data)
@@ -251,11 +255,13 @@ class Observer:
                 return True
         return writer == self.pid
 
-    def drain(self):
+    def drain(self, protected=()):
         if not select.select([self.fd], [], [], 0)[0]:
             return
-        # A crash after consuming an event must never make older attribution look current.
-        self.persist(complete=False)
+        # An interrupted read can lose events it dequeued. Keep a revision only
+        # for inodes fenced against operators since the last completed drain.
+        # Writes after a crash releases the fence queue for the next observer.
+        self.persist(complete=False, protected=protected)
         while True:
             try:
                 events = os.read(self.fd, 65536)
@@ -298,21 +304,22 @@ class Observer:
         return self.revisions[key]
 
     @contextmanager
-    def guard_opens(self, path):
-        # Keep permission requests queued only for this file and this transaction.
+    def guard_opens(self, paths):
+        # Keep permission requests queued only for these files and this transaction.
         # Closing the separate group allows the queued opens, including on failure.
         flags = FAN_CLOEXEC | FAN_NONBLOCK | FAN_CLASS_CONTENT | FAN_UNLIMITED_QUEUE
         guard = self.libc.fanotify_init(flags, os.O_RDONLY | os.O_CLOEXEC)
         if guard < 0:
             raise OSError(ctypes.get_errno(), "fanotify_init for CPU-weight writes")
         try:
-            if self.libc.fanotify_mark(guard, 1, FAN_OPEN_PERM, -100, os.fsencode(path)) < 0:
-                raise OSError(ctypes.get_errno(), "fanotify_mark for CPU-weight writes")
+            for path in paths:
+                if self.libc.fanotify_mark(guard, 1, FAN_OPEN_PERM, -100, os.fsencode(path)) < 0:
+                    raise OSError(ctypes.get_errno(), "fanotify_mark for CPU-weight writes")
             yield
         finally:
             os.close(guard)
 
-    def external_writer_open(self, key, deadline):
+    def external_writer_open(self, keys, deadline):
         # A file already open for writing predates the permission gate. Compare inode
         # identities so a descriptor opened through a bind mount also counts.
         with os.scandir("/proc") as processes:
@@ -325,7 +332,7 @@ class Observer:
                             if time.monotonic() >= deadline:
                                 raise TimeoutError("CPU-weight writer census timed out")
                             try:
-                                if inode(descriptor.stat()) != key:
+                                if inode(descriptor.stat()) not in keys:
                                     continue
                                 with open(f"{process.path}/fdinfo/{descriptor.name}", encoding="ascii") as info:
                                     flags = next((line.split()[1] for line in info if line.startswith("flags:")), None)
@@ -339,33 +346,78 @@ class Observer:
                     continue
         return False
 
-    def write(self, path, revision, expected, target):
-        if not all(type(value) is int and 1 <= value <= 10000 for value in (expected, target)):
-            raise ValueError("invalid CPU weight")
-        deadline = time.monotonic() + REQUEST_TIMEOUT
-        # Open our own handle first. Read, validate and write through that same handle
-        # while new external opens are queued. A pre-existing writer makes us defer.
-        with path.open("r+b", buffering=0) as weight, self.guard_opens(path):
-            key = inode(os.fstat(weight.fileno()))
-            if inode(path.stat()) != key or self.external_writer_open(key, deadline):
+    @contextmanager
+    def guarded_weights(self, paths):
+        # Take our handles before the fence. Once marked, verify neither an
+        # replaced inode nor an already-open operator handle can race this batch.
+        with ExitStack() as stack:
+            opened = {path: stack.enter_context(path.open("r+b", buffering=0)) for path in paths}
+            keys = {path: inode(os.fstat(weight.fileno())) for path, weight in opened.items()}
+            stack.enter_context(self.guard_opens(paths))
+            deadline = time.monotonic() + REQUEST_TIMEOUT
+            if any(inode(path.stat()) != key for path, key in keys.items()) or self.external_writer_open(
+                set(keys.values()), deadline
+            ):
                 raise ValueError("CPU weight has another writer or was replaced")
-            if self.observe(path) != revision or int(weight.read()) != expected:
-                raise ValueError("CPU weight changed before write")
-            # Retain the writer and inode before it can put an event on the stored
-            # queue. The next observer can recognize that one event after a stop.
-            self.pending_write = [self.pid, process_start(self.pid), key]
-            self.persist()
-            try:
-                weight.seek(0)
-                weight.write(f"{target}\n".encode("ascii"))
-                weight.seek(0)
-                if self.observe(path) != revision or int(weight.read()) != target:
-                    raise ValueError("CPU weight changed during write")
-            finally:
-                if self.pending_write is not None:
-                    self.pending_write = None
-                    self.persist()
+            yield opened, keys
 
+    def require_weight(self, path, weight, key, revision, expected):
+        weight.seek(0)
+        if inode(path.stat()) != key or self.revisions.get(key) != revision or int(weight.read()) != expected:
+            raise ValueError("CPU weight or writer revision changed")
+
+    def write_guarded(self, path, weight, key, revision, expected, target, protected):
+        self.require_weight(path, weight, key, revision, expected)
+        # Retain the writer and inode before it can put an event on the stored queue.
+        self.pending_write = [self.pid, process_start(self.pid), key]
+        self.persist()
+        try:
+            weight.seek(0)
+            weight.write(f"{target}\n".encode("ascii"))
+            self.drain(protected)
+            self.require_weight(path, weight, key, revision, target)
+        finally:
+            if self.pending_write is not None:
+                self.pending_write = None
+                self.persist()
+
+    def write(self, path, revision, expected, target):
+        if not all(map(valid_weight, (expected, target))):
+            raise ValueError("invalid CPU weight")
+        with self.guarded_weights([path]) as (opened, keys):
+            if self.observe(path) != revision:
+                raise ValueError("CPU weight changed before write")
+            self.write_guarded(path, opened[path], keys[path], revision, expected, target, (keys[path],))
+
+    def apply_weights(self, paths, revisions, live, targets):
+        changed = [i for i in range(len(paths)) if targets[i] != live[i]]
+        if not changed:
+            return
+        with self.guarded_weights(paths) as (opened, keys):
+            # Any event queued before the fence can be external. Consume it
+            # before deciding which revisions are safe to retain on interruption.
+            self.drain()
+            for path, revision, expected in zip(paths, revisions, live):
+                self.require_weight(path, opened[path], keys[path], revision, expected)
+            protected = tuple(keys.values())
+
+            def write_at(i, expected, target):
+                path = paths[i]
+                self.write_guarded(path, opened[path], keys[path], revisions[i], expected, target, protected)
+
+            attempted = []
+            try:
+                # Return weight to the budget before increasing any scope.
+                for i in sorted(changed, key=lambda i: targets[i] > live[i]):
+                    attempted.append(i)
+                    write_at(i, live[i], targets[i])
+            except (OSError, ValueError):
+                for i in reversed(attempted):
+                    try:
+                        write_at(i, targets[i], live[i])
+                    except (OSError, ValueError):
+                        pass
+                raise
 
     def reconcile(self, ownership, fleet, ledger):
         # All watchdogs use this process and the same ownership file. A fleet update
@@ -407,20 +459,7 @@ class Observer:
         if pending != saved:
             write_json(ownership, pending)
 
-        attempted = []
-        changed = [i for i in range(len(paths)) if targets[i] != live[i]]
-        try:
-            # Return weight to the budget before increasing any scope.
-            for i in sorted(changed, key=lambda i: targets[i] > live[i]):
-                attempted.append(i)
-                self.write(paths[i], revisions[i], live[i], targets[i])
-        except (OSError, ValueError):
-            for i in reversed(attempted):
-                try:
-                    self.write(paths[i], revisions[i], targets[i], live[i])
-                except (OSError, ValueError):
-                    pass  # Never overwrite a competing writer during rollback.
-            raise
+        self.apply_weights(paths, revisions, live, targets)
         if committed != pending:
             write_json(ownership, committed)
         return targets
