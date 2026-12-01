@@ -35,7 +35,7 @@ path-like token, so a pattern carrying those words mis-splits into a different p
 Tracked-file checks use `file state: absent in <path>` or `file state: line-count <N> b<base64url UTF-8 line> in <path>`.
 The latter counts exact physical lines in a tracked text file. Use `b` for a blank line and count zero to prove absence.
 A long line can use `h<SHA-256 of the original line bytes>` instead of its literal encoding. `file state: entry <Git mode> <object ID> in <path>` checks both fields of a tracked Git entry.
-Append ` and grep: <pattern> in <same-path>` or ` and byte grep: <base64url bytes> in <same-path>` to require both checks in one criterion. When the entry is a symlink, the grep searches the recorded Git target path.
+Append ` and grep: <pattern> in <same-path>` or ` and byte grep: <base64url bytes> in <same-path>` to require both checks in one criterion. The grep searches the committed blob, including the recorded target path for a symlink entry.
 `byte grep: <base64url bytes> in <path>` finds a literal byte sequence in the committed file.
 For a path with spaces or other punctuation, use `encoded:<base64url of the original Git path bytes>` as the path token.
 `unit test file: encoded:<base64url UTF-8 path>` runs a literal suite filename that would be ambiguous as plain text.

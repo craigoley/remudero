@@ -105,9 +105,11 @@ test("tracked-file proofs compare exact committed lines and literal paths", asyn
   assert.equal(await execute(countProof(1), repo.dir), "pass");
   assert.equal(await execute(countProof(2), repo.dir), "fail");
   const countCheck = fileStateProofText({ kind: "line-count", path: "code.txt", expected: 1, line });
+  const committedGrep = parseWhitelistedProof(`${countCheck} and grep: const a in code.txt`)!;
   const liveGrep = parseWhitelistedProof(`${countCheck} and grep: uncommitted in code.txt`)!;
   const missingGrep = parseWhitelistedProof(`${countCheck} and grep: missing marker in code.txt`)!;
-  assert.equal(await execute(liveGrep, repo.dir), "pass");
+  assert.equal(await execute(committedGrep, repo.dir), "pass");
+  assert.equal(await execute(liveGrep, repo.dir), "fail");
   assert.equal(await execute(missingGrep, repo.dir), "fail");
   const longCheck = fileStateProofText({ kind: "line-count", path: "code.txt", expected: 0, line: "x".repeat(4097) })!;
   const parsedLong = parseWhitelistedProof(longCheck);

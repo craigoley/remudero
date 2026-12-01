@@ -19,7 +19,7 @@ import {
   explainGrepProofRefusal, explainUnitTestProofRefusal, materialiseBaseProofBlobs,
   commentOnlyGrepProofRefusal, parseWhitelistedProof, resolveNameFilteredCandidates, narrowNameFilteredArgs, resolveProofTestPath, wrappedGrepPattern,
   execWhitelistedProof,
-  proofTrackedLinkGrep, defaultProofSpawner, literalNodeTestTarget, proofFailureTail, registerReviewerCheckout, type ProofSpawner, type WhitelistedProof,
+  proofTrackedGrep, defaultProofSpawner, literalNodeTestTarget, proofFailureTail, registerReviewerCheckout, type ProofSpawner, type WhitelistedProof,
 } from "./review.js";
 
 const CHECK_PROOF_USAGE = "usage: rmd check-proof <proof> [--allow-full-suite] [--base <ref>] [--repo <owner/name>]";
@@ -30,9 +30,7 @@ export const MISSING_EXPORT_OBSERVATION_FLAG = "--observe-missing-exports";
 function executeCliProof(proof: WhitelistedProof, cwd: string, spawn: ProofSpawner): ReturnType<typeof execWhitelistedProof> {
   const timeout = checkProofTimeoutMs();
   if (proof.fileState === undefined) return execWhitelistedProof(proof, cwd, timeout, spawn);
-  const linkGrep = proofTrackedLinkGrep(proof);
-  if (proof.requiredGrep && !linkGrep && executeCliProof(proof.requiredGrep, cwd, spawn) !== "pass") return "fail";
-  return executeFileStateCheckCli(proof.fileState, cwd, linkGrep);
+  return executeFileStateCheckCli(proof.fileState, cwd, proofTrackedGrep(proof));
 }
 
 /** A missing materialised file alone proves nothing: independently read the literal Git tree. */

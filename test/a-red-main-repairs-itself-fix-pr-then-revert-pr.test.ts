@@ -492,6 +492,17 @@ test("W1-T15040 criterion 2: restoring a symlink retains the grep for its tracke
   }
 });
 
+test("W1-T15040 criterion 2: restoring a UTF-16 checkout keeps the grep for the committed line", async () => {
+  const git = gitFixture({ checkoutEncoding: true });
+  try {
+    assert.deepEqual(await git.revert(revertRequest(git.offending)), { prUrl: REVERT_PR });
+    const [criterion] = parseAcceptanceBlock(git.prs[0]!.body!);
+    assert.match(criterion?.proof ?? "", /^file state: line-count 1 b[A-Za-z0-9_-]+ in census\.txt and grep: recorded 33\/53 in census\.txt$/);
+  } finally {
+    git.cleanup();
+  }
+});
+
 test("W1-T15040 criterion 2: a restored non-UTF-8 line retains a byte grep", async (t) => {
   const cases = [
     { name: "one exact match", duplicate: false, paddingBytes: 0, state: undefined },
@@ -874,7 +885,7 @@ function revertRequest(offendingSha: string): MainRepairRevertRequest {
 }
 
 /** A real origin + clone: a green commit, the offending merge, and (for a conflict) a later edit. */
-function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file" | "line" | "blank-line" | "long-line" | "large-file-line"; duplicate?: boolean; marker?: string; byteLine?: boolean; paddingBytes?: number; path?: string; modeOnly?: boolean; linkTarget?: string } = {}) {
+function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file" | "line" | "blank-line" | "long-line" | "large-file-line"; duplicate?: boolean; marker?: string; byteLine?: boolean; paddingBytes?: number; path?: string; modeOnly?: boolean; linkTarget?: string; checkoutEncoding?: boolean } = {}) {
   const root = tmpRoot();
   const originFixture = gitRepo({ bare: true, kind: "t6403-origin" });
   const origin = originFixture.dir;
@@ -893,7 +904,8 @@ function gitFixture(opts: { conflict?: boolean; addition?: "file" | "empty-file"
   renameSync(checkout.dir, repoDir);
   run(repoDir, "remote", "add", "origin", origin);
   const marker = `${opts.marker ?? (opts.byteLine ? "recorded café" : "recorded 33/53")}\n`;
-  const encoding = opts.byteLine ? "latin1" : "utf8";
+  const encoding = opts.checkoutEncoding ? "utf16le" : opts.byteLine ? "latin1" : "utf8";
+  if (opts.checkoutEncoding) writeFileSync(join(repoDir, ".gitattributes"), "census.txt working-tree-encoding=UTF-16LE\n");
   const padding = ("unrelated line of padding ".repeat(40) + "\n").repeat(Math.ceil((opts.paddingBytes ?? 0) / 1024));
   const clean = opts.addition === "large-file-line" ? marker.repeat(640_000) : padding + marker.repeat(opts.duplicate ? 2 : 1);
   const censusFile = join(repoDir, opts.addition === "line" ? opts.path ?? "census.txt" : "census.txt");
