@@ -6351,8 +6351,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
 
     let roundPush: FixRungOutcome | "refused" | undefined;
     await selfCheckBeforePush();
+    // A verified scope merge can already be the round-start tree while still being new to the PR.
     if (!renameRefusal && reproduction && evidence.review && expectedHeadShaForPush !== undefined && expectedHeadShaForPush !== priorHeadSha &&
-        (expectedHeadShaForPush !== roundStartSha || priorReproduction)) {
+        (expectedHeadShaForPush !== roundStartSha || scopeRepair?.kind === "push-merge" || priorReproduction)) {
       let previousReproduced: ReadonlySet<number> | undefined;
       let previousTurn = fixResult;
       let turn = 0;

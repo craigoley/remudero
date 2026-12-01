@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { runFixRung } from "#src/cli/commands/fix.js";
+import { buildBaseProofDirAsync } from "#src/lib/check-proof.js";
 import type { Config } from "#src/lib/config.js";
 import { saveScopeAmendmentWork, type ProofAmendmentWritePorts } from "#src/lib/proof-amendment.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { fixCommandHost } from "#test/helpers/run-task-test.js";
 
 const taskId = "W1-T10598";
@@ -16,6 +18,7 @@ const branch = `run-${taskId}-1`;
 const importer = "src/importer.ts";
 const importerContent = 'export { ruleSuites } from "#fixture/rule-suites";\n';
 const independentTest = "test/independent.test.ts";
+const scopeProof = "test/scope-proof.test.ts";
 const missingSource = "src/lib/rule-suites.ts";
 const trackedCompanion = "src/lib/rule-options.ts";
 const companionBefore = "export const mode = 0;\n";
@@ -23,7 +26,10 @@ const companionMain = "export const mode = 2;\n";
 const companionResolved = "export const mode = 3;\n";
 const manifest = "package.json";
 const manifestBefore = JSON.stringify({ type: "module" });
-const manifestAfter = JSON.stringify({ type: "module", imports: { "#fixture/rule-suites": "./src/lib/rule-suites.ts" } });
+const manifestAfter = JSON.stringify({
+  type: "module",
+  imports: { "#fixture/importer": `./${importer}`, "#fixture/rule-suites": "./src/lib/rule-suites.ts" },
+});
 const companionAfter = "export const mode = 1;\n";
 const sourceContent = "export const ruleSuites = [\"source-fixture\"];\n";
 const generatedDir = "docs";
@@ -33,7 +39,7 @@ const unrelated = posix.join(generatedDir, "unregistered.json");
 const mount = { model: "sonnet", effort: "medium" as const, maxTurns: 20, contextBudget: 120000 };
 
 async function runRound(t: TestContext, requested: string[], edits: string[], declared = "README.md",
-  { mergedScope = false, unreachableRed = false, mainHasManifest = false, scopeConflict = false, replayConflict = false, mainUpdatesInstrument = false, workerStagesInstrument = false, mainHasSource = false } = {}) {
+  { mergedScope = false, unreachableRed = false, mainHasManifest = false, scopeConflict = false, replayConflict = false, mainUpdatesInstrument = false, workerStagesInstrument = false, mainHasSource = false, semanticDowngrade = undefined as "responsive" | "unresponsive" | undefined } = {}) {
   const repo = gitRepo({ scope: t, kind: "fix-generated-scope" });
   repo.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
   repo.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
@@ -45,6 +51,13 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
   if (unreachableRed) {
     mkdirSync(join(repo.dir, "test"));
     writeFileSync(join(repo.dir, independentTest), 'import { test } from "node:test";\ntest("independent", () => {});\n');
+  }
+  if (semanticDowngrade) {
+    mkdirSync(join(repo.dir, "test/setup"), { recursive: true });
+    writeFileSync(join(repo.dir, ".gitignore"), "node_modules\n");
+    writeFileSync(join(repo.dir, "test/setup/tmp-hygiene.ts"), "");
+    const body = semanticDowngrade === "responsive" ? 'await import("#fixture/importer");' : "";
+    writeFileSync(join(repo.dir, scopeProof), `import { test } from "node:test";\ntest("scope proof", async () => { ${body} });\n`);
   }
   if (requested.includes(trackedCompanion)) {
     mkdirSync(join(repo.dir, dirname(trackedCompanion)), { recursive: true });
@@ -137,9 +150,16 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
     recordIdentity: () => assert.fail("unexpected amendment identity"),
     updateBranch: () => scopeConflict ? { ok: false, error: "HTTP 422" } : assert.fail("unexpected branch update"),
   };
+  const linkProofDeps = (cwd: string) => symlinkSync(join(REPO_ROOT, "node_modules"), join(cwd, "node_modules"), "dir");
+  if (semanticDowngrade) linkProofDeps(repo.dir);
   const review: ReviewVerdict & { headSha: string; reviewerOutcome: string } = {
-    state: "failure", criteria: [{ claim: "baseline matches source", proof: "unit test: baseline",
-      met: false, reason: "red", proof_exec: "not_executable" }],
+    state: "failure", criteria: [{
+      claim: "baseline matches source", proof: semanticDowngrade ? `unit test: ${scopeProof}` : "unit test: baseline",
+      met: false, reason: semanticDowngrade
+        ? "proof passes — NOTE: reviewer judged the proof non-responsive (semantic downgrade): missing source"
+        : "red",
+      proof_exec: semanticDowngrade ? "executed_pass" : "not_executable",
+    }],
     summary: "red", testTheater: false, floorDegraded: false, capped: false, keywordOnly: false,
     planOnly: false, headSha, reviewerOutcome: "failure",
   };
@@ -150,6 +170,14 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
     config: { root: configRoot, workerProviders: { harnessCommitsFix: true } } as Config,
     budgetUsd: 1, strikeCap: 1, initialReview: review,
     ...(unreachableRed ? { ciFailures: [{ name: "test-slow-shard", jobId: "77", logTail: `not ok 1 - ${independentTest}` }] } : {}),
+    ...(semanticDowngrade ? {
+      escalationJudge: async () => ({ decision: "deliver" as const, reason: "fixture" }),
+      buildReproductionTree: async (...args: Parameters<typeof buildBaseProofDirAsync>) => {
+        const tree = await buildBaseProofDirAsync(...args);
+        if (tree.baseCheckoutDir) linkProofDeps(tree.baseCheckoutDir);
+        return tree;
+      },
+    } : {}),
     reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: mount },
     deps: {
       spawn: async () => {
@@ -192,7 +220,13 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
         if (mergedScope) repo.git("push", "-q", "origin", `${sha}:refs/heads/${ref}`);
         pushes.push(sha);
       },
-      issues: { create: () => assert.fail("unexpected operator issue"), listOpen: () => [], comment: () => {} },
+      issues: {
+        create: () => {
+          assert.equal(semanticDowngrade, "unresponsive", "unexpected operator issue");
+          return "https://github.com/acme/remudero/issues/1";
+        },
+        listOpen: () => [], comment: () => {},
+      },
       ledgerPath: join(repo.dir, "ledger.ndjson"), ledgerLines: () => rows,
       log: (step, fields) => { rows.push({ step, ...fields }); }, say: () => {}, account: result => result,
     },
@@ -375,6 +409,37 @@ test("W1-T10598 criterion 1: a clean verified merge is pushed when main supplied
   const dirty = await runRound(t, [missingSource], [unrelated], importer, scope);
   assert.equal(dirty.result.outcome, "stood_down");
   assert.deepEqual(dirty.pushes, []);
+});
+
+test("W1-T10598 criterion 1: a clean scope merge cannot push while the proof still passes on the reviewed head", async t => {
+  const { result, repo, headSha, rows, pushes } = await runRound(t, [missingSource], [], importer,
+    { mergedScope: true, mainHasSource: true, semanticDowngrade: "unresponsive" });
+  assert.deepEqual(pushes, []);
+  assert.equal(result.outcome, "escalated", result.reason);
+  assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], headSha);
+  const mergeSha = repo.git("rev-parse", "HEAD");
+  assert.equal(repo.git("rev-parse", "HEAD^1"), headSha);
+  assert.equal(rows.find(row => row.outcome === "merged-scope-admitted")?.supplied_by_merge, true);
+  const check = rows.find(row => row.step === "fix.reproduction_check");
+  assert.equal(check?.state, "not-reproduced");
+  assert.equal(check?.head_sha, mergeSha);
+  assert.equal(check?.reviewed_head_sha, headSha);
+  assert.deepEqual(check?.criteria, [{ index: 1, test: scopeProof, head: "pass", reviewed: "pass", base: "pass" }]);
+  assert.equal(rows.some(row => row.step === "fix.done" && row.fix_outcome === "NEEDS_REPRODUCTION"), true);
+});
+
+test("W1-T10598 criterion 1: a clean scope merge pushes after the proof reproduces the missing source on the reviewed head", async t => {
+  const { result, repo, headSha, rows, pushes } = await runRound(t, [missingSource], [], importer,
+    { mergedScope: true, mainHasSource: true, semanticDowngrade: "responsive" });
+  assert.equal(result.outcome, "fixed", result.reason);
+  const mergeSha = repo.git("rev-parse", "HEAD");
+  const check = rows.find(row => row.step === "fix.reproduction_check");
+  assert.equal(check?.state, "reproduced");
+  assert.equal(check?.head_sha, mergeSha);
+  assert.equal(check?.reviewed_head_sha, headSha);
+  assert.deepEqual(check?.criteria, [{ index: 1, test: scopeProof, head: "pass", reviewed: "fail", base: "fail" }]);
+  assert.deepEqual(pushes, [mergeSha]);
+  assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], mergeSha);
 });
 
 test("W1-T10598 criterion 1: an unrelated red still reruns on the same head when the worker saves a generated repair", async t => {
