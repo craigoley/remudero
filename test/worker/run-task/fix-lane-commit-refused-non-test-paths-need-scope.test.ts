@@ -17,9 +17,16 @@ const importer = "src/importer.ts";
 const independentTest = "test/independent.test.ts";
 const missingSource = "src/lib/rule-suites.ts";
 const trackedCompanion = "src/lib/rule-options.ts";
+const importMap = "package.json";
 const companionBefore = "export const mode = 0;\n";
 const companionAfter = "export const mode = 1;\n";
 const sourceContent = "export const ruleSuites = [\"source-fixture\"];\n";
+const importMapBefore = JSON.stringify({
+  type: "module", imports: { "#fixture/rule-suites": "./src/lib/legacy-rule-suites.ts" },
+}, null, 2) + "\n";
+const importMapAfter = JSON.stringify({
+  type: "module", imports: { "#fixture/rule-suites": "./src/lib/rule-suites.ts" },
+}, null, 2) + "\n";
 const generatedDir = "docs";
 const baseline = posix.join(generatedDir, "docs-index.json");
 const instrument = "scripts/comment-load-baseline.json";
@@ -34,9 +41,7 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
   mkdirSync(join(repo.dir, "scripts"));
   writeFileSync(join(repo.dir, baseline), "{}\n");
   writeFileSync(join(repo.dir, instrument), "{}\n");
-  writeFileSync(join(repo.dir, "package.json"), JSON.stringify({
-    type: "module", imports: { "#fixture/rule-suites": "./src/lib/rule-suites.ts" },
-  }));
+  writeFileSync(join(repo.dir, importMap), requested.includes(importMap) ? importMapBefore : importMapAfter);
   if (unreachableRed) {
     mkdirSync(join(repo.dir, "test"));
     writeFileSync(join(repo.dir, independentTest), 'import { test } from "node:test";\ntest("independent", () => {});\n');
@@ -81,11 +86,13 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
     mkdirSync(join(repo.dir, dirname(missingSource)), { recursive: true });
     writeFileSync(join(repo.dir, missingSource), sourceContent);
     if (requested.includes(trackedCompanion)) writeFileSync(join(repo.dir, trackedCompanion), companionAfter);
+    if (requested.includes(importMap)) writeFileSync(join(repo.dir, importMap), importMapAfter);
     await saveScopeAmendmentWork({
       root: configRoot, worktreePath: repo.dir, taskId, prNumber: 7, amendmentNumber: 8, paths: requested,
     });
     unlinkSync(join(repo.dir, missingSource));
     if (requested.includes(trackedCompanion)) writeFileSync(join(repo.dir, trackedCompanion), companionBefore);
+    if (requested.includes(importMap)) writeFileSync(join(repo.dir, importMap), importMapBefore);
     rows.push({ step: "fix.scope_amendment", task_id: taskId, pr_number: 7, head_sha: headSha,
       outcome: "created", paths: requested });
   }
@@ -124,7 +131,9 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
         if (mergedScope) assert.equal(readFileSync(join(repo.dir, missingSource), "utf8"), sourceContent);
         for (const path of edits) {
           mkdirSync(join(repo.dir, dirname(path)), { recursive: true });
-          writeFileSync(join(repo.dir, path), path === missingSource ? sourceContent : '{"repaired":true}\n');
+          writeFileSync(join(repo.dir, path), path === missingSource ? sourceContent
+            : path === importMap ? importMapAfter
+              : '{"repaired":true}\n');
         }
         return {
           sessionId: "fix", costUsd: 0, numTurns: 1, text: `FIX_OUTCOME: NEEDS_SCOPE ${requested.join(",")}`,
@@ -234,6 +243,21 @@ test("W1-T10598 criterion 1: a missing source and its tracked companion land und
   assert.equal(repo.git("show", `${headSha}:${trackedCompanion}`), companionBefore.trim());
   assert.equal(repo.git("show", `HEAD:${missingSource}`), sourceContent.trim());
   assert.equal(repo.git("show", `HEAD:${trackedCompanion}`), companionAfter.trim());
+  assert.deepEqual(rows.find(row => row.outcome === "amendment_merged")?.restored_paths, [...paths].sort());
+  assert.deepEqual(rows.find(row => row.outcome === "amended-source-admitted")?.paths, paths);
+  assert.deepEqual(pushes, [repo.git("rev-parse", "HEAD")]);
+  assert.equal(repo.git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], pushes[0]);
+});
+
+test("W1-T10598 criterion 1: a missing source and its package import map land under the same merged amendment", async t => {
+  const paths = [missingSource, importMap];
+  const { result, repo, headSha, rows, pushes } = await runRound(t, paths, [], importer, true);
+  assert.equal(result.outcome, "fixed", JSON.stringify({ reason: result.reason, rows }));
+  assert.equal(repo.git("ls-tree", headSha, "--", missingSource), "");
+  assert.equal(repo.git("show", `HEAD:${missingSource}`), sourceContent.trim());
+  assert.equal(repo.git("show", `HEAD:${importMap}`), importMapAfter.trim());
+  const { ruleSuites } = await import(pathToFileURL(join(repo.dir, importer)).href);
+  assert.deepEqual(ruleSuites, ["source-fixture"]);
   assert.deepEqual(rows.find(row => row.outcome === "amendment_merged")?.restored_paths, [...paths].sort());
   assert.deepEqual(rows.find(row => row.outcome === "amended-source-admitted")?.paths, paths);
   assert.deepEqual(pushes, [repo.git("rev-parse", "HEAD")]);

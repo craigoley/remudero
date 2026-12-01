@@ -5410,12 +5410,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let fixAction = admitUnfiledOwnDiff(admitOwnVerbRows(decideFixOutcomeAction(fixOutcome, { admitTests: admitFixTests, attribution: await attributeRed(fixOutcome) })));
     const protectedScopePath = (path: string) => isWorkflowPath(path) || isUngrantableInstrumentPath(path);
     // Attribution gets first say. Only a scope request that still needs action can use saved edits
-    // the commit path already permits. Source paths must all be named in the locally merged amendment.
+    // the commit path already permits. Every non-generated path must be named in the locally
+    // merged amendment, including companion edits such as package.json import-map changes.
     const admittedSavedScope = fixAction.kind === "scope-needed" && fixHarnessOwnsGit && !fixResult.isError &&
       !unfiledScope && !proofRepairRound && currentMergeConflict === undefined &&
       baselineDiffFiles !== undefined && baselineDiffFiles.length > 0 && fixScopeRegime(opts.task.files, baselineDiffFiles) === "files" &&
       fixAction.paths.every(path => !protectedScopePath(path) && (Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path) ||
-        (path.startsWith("src/") && mergedScopePaths.includes(path)))) &&
+        mergedScopePaths.includes(path))) &&
       savedScopePathsAreCommitEligible(opts.worktreePath, fixAction.paths, protectedScopePath, host);
     if (admittedSavedScope && fixAction.kind === "scope-needed") {
       deps.log("fix.scope_amendment", {
