@@ -58,7 +58,8 @@ function fixture(t: TestContext) {
   let dispositions: Array<Record<string, unknown>> = [];
   async function sweep(at: number, name = "core", surface: "light" | "full" = "light", suppliedBoard?: OpenPrView[],
     opts: { dryRun?: boolean; timeAfterPlan?: number; headroomMib?: number; postReview?: SweepDeps["postReview"];
-      selectAdaptiveReviewWidth?: SweepDeps["selectAdaptiveReviewWidth"] } = {}) {
+      selectAdaptiveReviewWidth?: SweepDeps["selectAdaptiveReviewWidth"]; readClock?: () => number;
+      readLiveHeadSha?: SweepDeps["readLiveHeadSha"] } = {}) {
     const root = join(dir, String(++pass));
     const rows: Array<Record<string, unknown>> = [];
     const started: number[] = [];
@@ -67,7 +68,8 @@ function fixture(t: TestContext) {
     dispositions = passDispositions;
     let clock = at;
     const deps: SweepDeps = {
-      ledgerPath: join(root, "state", "ledger.ndjson"), runId: "FLOW-SWEEP", now: () => clock,
+      ledgerPath: join(root, "state", "ledger.ndjson"), runId: "FLOW-SWEEP", now: opts.readClock ?? (() => clock),
+      readLiveHeadSha: opts.readLiveHeadSha,
       dryRun: opts.dryRun, flowAllocationPolicyPath: policyPath,
       flowSnapshot: { location: () => ({ dir, scope: "local" }), instance: () => ({ name, hostUnique: true }), write: () => {} },
       reviewDemand: { location: () => ({ dir, scope: "local" }), instance: () => ({ name, hostUnique: true }) },
@@ -565,6 +567,60 @@ test("a light refill rechecks live review capacity after the host plan expires",
     assert.equal(started.length, 4, "two reviews still hold both slots");
   } finally {
     closing = true;
+    for (const release of releases.values()) release();
+    await turn();
+  }
+});
+
+test("a refill waits if its GitHub head read crosses plan expiry", async t => {
+  const { mode, publish, sweep } = fixture(t);
+  mode("enforce");
+  publish(NOW);
+  await sweep(NOW, "core", "full", [pr(100)]);
+  let clock = NOW + MINUTE;
+  publish(clock);
+  const started: number[] = [];
+  const releases = new Map<number, () => void>();
+  let finishHeadRead!: () => void;
+  const headRead = new Promise<void>(resolve => { finishHeadRead = resolve; });
+  let readWaiting = false;
+  let closing = false;
+  let fallbackSamples = 0;
+  const turn = () => new Promise<void>(resolve => { setImmediate(resolve); });
+  const board = Array.from({ length: 7 }, (_, i) => pr(21701 + i));
+  try {
+    await sweep(clock, "core", "light", board, {
+      readClock: () => clock,
+      readLiveHeadSha: async head => {
+        readWaiting = true;
+        await headRead;
+        return head.headSha;
+      },
+      selectAdaptiveReviewWidth: ({ flowReviewShare }) => {
+        if (flowReviewShare === undefined) fallbackSamples++;
+        return flowReviewShare ?? 2;
+      },
+      postReview: async head => {
+        if (closing) return;
+        started.push(head.prNumber);
+        await new Promise<void>(resolve => releases.set(head.prNumber, resolve));
+      },
+    });
+    assert.equal(started.length, 5);
+    for (const number of started.slice(0, 3)) {
+      releases.get(number)?.();
+      releases.delete(number);
+    }
+    for (let i = 0; i < 10 && !readWaiting; i++) await turn();
+    assert.equal(readWaiting, true);
+    clock = NOW + 3 * MINUTE + 1;
+    finishHeadRead();
+    for (let i = 0; i < 10; i++) await turn();
+    assert.ok(fallbackSamples > 0);
+    assert.equal(started.length, 5, "the two current reviews occupy the ordinary width");
+  } finally {
+    closing = true;
+    finishHeadRead();
     for (const release of releases.values()) release();
     await turn();
   }

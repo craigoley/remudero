@@ -34559,8 +34559,10 @@ async function runSweepLightPassCore(
   // live first, so a stale snapshot never reviews a dead head. Only the review lane may act.
   const append = deps.appendLine ?? appendLedger;
   const detachedRefills = new Set<string>();
-  const refillDeps = (pr: OpenPrView, release: () => void): SweepDeps => ({
+  const refillDeps = (pr: OpenPrView, release: () => void,
+    beforeLightReviewStart?: SweepDeps["beforeLightReviewStart"]): SweepDeps => ({
     ...deps,
+    beforeLightReviewStart,
     sharedMemoryPass: memoryPass,
     stuckStagePeers: openPrs,
     detachFixWait: true,
@@ -34771,7 +34773,21 @@ async function runSweepLightPassCore(
       unreserve();
       throw error;
     }
-    void runSweep([next], refillDeps(next, release), policy).then(
+    // The GitHub read and the per-PR sweep both yield. Recheck ordinary room at the actual
+    // start if the earlier refill selection used an allocation that no longer covers it.
+    const recheckOrdinaryRoom: SweepDeps["beforeLightReviewStart"] = refillAllocation === undefined ? undefined
+      : (_pr, sharedSlot) => {
+        if (sharedSlot) return undefined;
+        const at = deps.now?.() ?? systemClock.now();
+        const active = (deps.readActiveWorkerCount ?? activeWorkerCount)();
+        const width = effectiveReviewWidth(deps, policy, refillTail.length + 1, at, selectionLedgerLines, active, memoryPass);
+        const { bound, inFlight } = reviewAdmissionBound(width, undefined, 1);
+        if (bound > 0) return undefined;
+        refilledHeads.delete(key);
+        refillTail.splice(index, 0, next);
+        return `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
+      };
+    void runSweep([next], refillDeps(next, release, recheckOrdinaryRoom), policy).then(
       () => { if (!detachedRefills.has(key)) release(); },
       (error) => {
         release();
