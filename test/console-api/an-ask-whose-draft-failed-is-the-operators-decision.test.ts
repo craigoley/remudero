@@ -62,6 +62,8 @@ test("W1-T14980 criterion 2: invariant:retry-pending-stays-waiting — no failed
   assert.equal(classified(never)?.requiresReview, undefined, "never attempted: the drafter's next step");
   assert.equal(await attentionOf(never), "in_progress");
   const reframed = ask(1);
+  const settled = fixture(t, ask(), `${draftInputKey(ask())}::["lead","high",null,null]`);
+  assert.equal(classified(settled)?.requiresReview, true, "control: the same failed attempt settles the unchanged ask");
   const changed = fixture(t, reframed, `${draftInputKey(ask())}::["lead","high",null,null]`);
   assert.equal(classified(changed)?.requiresReview, undefined, "a changed ask is drafted again, so it waits");
   assert.equal(await attentionOf(changed), "in_progress");

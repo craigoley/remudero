@@ -14,7 +14,8 @@ export function withSettledDraftFailure(classification: InboxClassification, pro
   if (classification.state !== "not_ready" || classification.requiresReview) return classification;
   if (!classification.reasons.some(reason => DRAFT_PENDING.test(reason.detail))) return classification;
   // An attempt key is `<draft input>::<lane>`; a failure on any lane for this exact input stands until a change.
-  if (!attempts[proposal.id]?.startsWith(`${draftInputKey(proposal)}::`)) return classification;
+  const attempt = attempts[proposal.id];
+  if (attempt === undefined || !attempt.startsWith(`${draftInputKey(proposal)}::`)) return classification;
   return { ...classification, requiresReview: true, reasons: [...classification.reasons, { predicate: "drafted",
     detail: "draft-failed: the last draft of this ask failed and is not retried until the ask changes; decline it or ask for changes" }] };
 }
