@@ -11,7 +11,7 @@ import { STICKY_REVIEWER_STEP, stickyReviewerExclusion } from "#src/lib/review-s
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { ProviderCapacity } from "#src/lib/worker-provider.js";
 import { selectWorkerProviderWithExclusions } from "#src/lib/worker.js";
-import { REVIEW_REQUEUED_STEP } from "#src/lib/sweep.js";
+import { REVIEW_REQUEUED_STEP, reviewWithheldLadder } from "#src/lib/sweep.js";
 import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type ReviewDispatchPr, type SweepDeps } from "#test/helpers/sweep-test.js";
 
 type Row = Record<string, unknown>;
@@ -72,6 +72,14 @@ test("W1-T15447 a later head is spawned with every provider but the earlier revi
   // The newest judged head decides: claude judged the old head, codex a newer one.
   const newer = await dispatched([...judged(1, "claude"), ...judged(2, "codex", "bb".padEnd(40, "1"))]);
   assert.deepEqual(newer.pr.excludeProviders, ["claude"]);
+  // A verdict REUSED onto a later head (src/cli/commands/sweep.ts) names no judge of its own: the walk reaches the head it
+  // was reused from, so claude, which judged that head, is kept.
+  const MID = "cc".padEnd(40, "2");
+  const reused: Row = { ts: new Date(NOW - 5 * 60_000).toISOString(), run_id: "review-PR21342-reuse", task_id: "W1-T15342",
+    step: "review.posted", pr_url: PR_URL, head_sha: MID, state: "failure", review_reused: true, reused_from_head_sha: OLD };
+  const throughReuse = await dispatched([...judged(1, "claude"), reused]);
+  assert.deepEqual(throughReuse.pr.excludeProviders, ["codex"], "a reused verdict does not hide the provider that judged its source");
+  assert.equal(throughReuse.sticky?.judged_head_sha, OLD);
 });
 
 test("W1-T15447 an ineligible earlier provider never holds the review", () => {
@@ -116,7 +124,17 @@ test("W1-T15447 an explicit exclusion and a first review spawn exactly as on mai
       head_sha: HEAD, review_key: `W1-T15342@${HEAD}` }];
   const explicit = await dispatched(unable, viewFor({ reviewPendingSince: new Date(NOW - 60_000).toISOString() }));
   assert.deepEqual(explicit.pr.excludeProviders, ["codex"]);
-  assert.equal(explicit.sticky, undefined, "no sticky row when the dispatch already names an exclusion");
+  assert.deepEqual(explicit.sticky?.exclude_providers, [], "the sticky reader adds nothing to a run's own exclusion");
+  assert.deepEqual(explicit.sticky?.run_exclusion, ["codex"]);
+  // A ladder re-run (W1-T13945) whose own exclusion found no alternative is a genuine rung-4 hold. A sticky row written
+  // for ANOTHER pull request at the same head SHA never turns it back into a re-run.
+  const ladderRows = (stickyPr: number): Row[] => [...judged(1, "claude"), ...withheldAt(1, "codex"),
+    { ts: new Date(NOW - 8.5 * 60_000).toISOString(), run_id: "SWEEP-0", task_id: "W1-T15999", step: STICKY_REVIEWER_STEP, pr_number: stickyPr,
+      head_sha: HEAD, exclude_providers: ["codex"] },
+    ...withheldAt(2, "codex", { exclusion_unhonoured: "no eligible alternative" })];
+  assert.equal(reviewWithheldLadder(viewFor(), ladderRows(21999))?.rung, 4,
+    "another PR's sticky row at this head SHA leaves the genuine exclusion_unhonoured hold standing");
+  assert.notEqual(reviewWithheldLadder(viewFor(), ladderRows(21342))?.rung, 4, "this PR's own sticky row is what it speaks for");
   // A pending verdict is not a judged head.
   assert.equal(stickyReviewerExclusion(viewFor(), judged(1, "claude", OLD, "pending")).excludeProviders, undefined);
 });
@@ -129,15 +147,33 @@ test("W1-T15447 the sticky choice is logged with the earlier provider and head",
   assert.equal(sticky?.pr_number, 21342);
   assert.deepEqual(sticky?.exclude_providers, ["codex"]);
   assert.match(String(sticky?.reason), /keeps claude, which judged fd98452/);
+  // One row per dispatch, under the production logger too, and also for a W1-T13945 ladder re-run that names its own
+  // exclusion: that row records the run's exclusion and adds none.
+  const logged = await dispatched(judged(1, "claude"), viewFor(), true);
+  assert.equal(logged.stickyRows.length, 1, JSON.stringify(logged.stickyRows));
+  const ladder = await dispatched([...judged(1, "claude"), ...withheldAt(1, "claude"), ...withheldAt(2, "claude")], viewFor(), true);
+  assert.equal(ladder.stickyRows.length, 1, `the ladder re-run writes one row: ${JSON.stringify(ladder.stickyRows)}`);
+  assert.ok(Array.isArray(ladder.stickyRows[0]?.run_exclusion) && (ladder.stickyRows[0]!.run_exclusion as unknown[]).length > 0);
+  assert.equal(ladder.stickyRows[0]?.provider, "claude", "the row still names the earlier provider and head");
+  // A dispatch whose action-time claim is lost is no dispatch, and writes no row.
+  const lost = sweepDeps(judged(1, "claude"));
+  await runSweep([viewFor({ reviewPendingOwnerRunId: "review-PR21342-live" })], lost, DEFAULT_SWEEP_POLICY);
+  assert.equal(lost.reviewed.length, 0, "the claim is lost: the act-time re-reader is unavailable");
+  assert.equal(rowsAt(lost.ledgerPath).filter((r) => r.step === STICKY_REVIEWER_STEP).length, 0, "a lost claim writes no sticky row");
 });
 
-test("W1-T15447 an unread or split history adds no exclusion and names why", () => {
+test("W1-T15447 an unread or split history adds no exclusion and names why", async () => {
   const unread = stickyReviewerExclusion(viewFor(), judged(1, undefined));
   assert.equal(unread.excludeProviders, undefined);
   assert.equal(unread.reason, "the reviewer provider of the judged head is unread");
   const split = stickyReviewerExclusion(viewFor(), [...judged(1, "claude"), ...judged(2, "codex")]);
   assert.equal(split.excludeProviders, undefined);
   assert.equal(split.reason, "the judged head was reviewed by claude and codex");
+  // Two withheld attempts on the new head: the W1-T13945 re-run keeps its own exclusion, and its row still names the split.
+  const { stickyRows } = await dispatched([...judged(1, "claude"), ...judged(2, "codex"), ...withheldAt(1, "codex"), ...withheldAt(2, "codex")]);
+  const row = stickyRows.at(-1);
+  assert.match(String(row?.reason), /the judged head was reviewed by claude and codex/);
+  assert.deepEqual(row?.exclude_providers, []);
 });
 
 test("W1-T15447 a verdict posted under a run with no reviewer row keeps the provider its provenance names", async () => {
@@ -174,7 +210,10 @@ test("W1-T15447 a retry after one withheld attempt on the new head still keeps t
     ...withheldAt(2, "codex", { exclusion_unhonoured: "no eligible alternative" })];
   const ladder = await dispatched(rows);
   assert.deepEqual(ladder.pr.excludeProviders, ["codex"], "rung 2 excludes the provider that withheld, and the review is dispatched");
-  assert.equal(ladder.stickyRows.filter((r) => r.run_id === "SWEEP-1").length, 0, "the ladder's own exclusion adds no sticky row");
+  const own = ladder.stickyRows.filter((r) => r.run_id === "SWEEP-1");
+  assert.equal(own.length, 1, "the ladder's re-run writes its one sticky row");
+  assert.deepEqual(own[0]?.run_exclusion, ["codex"]);
+  assert.deepEqual(own[0]?.exclude_providers, []);
 });
 
 test("W1-T15447 one dispatch writes exactly one sticky row under the production logger", async () => {

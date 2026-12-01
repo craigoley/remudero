@@ -19405,7 +19405,7 @@ function withheldAttemptText(attempt: WithheldAttempt, ordinal: number): string 
  *  writes one first. The evaluator is read from the `review.semantic_incomplete` row, else from the same run's
  *  `review.reviewer` row (rows written before the evaluator rode on the first). Start failures are W1-T13380's. */
 export function withheldEvaluatorsForInput(
-  pr: Pick<OpenPrView, "prUrl" | "headSha" | "reviewInputDigest">,
+  pr: Pick<OpenPrView, "prUrl" | "headSha" | "reviewInputDigest"> & { prNumber?: number },
   lines: ReadonlyArray<Record<string, unknown>>,
 ): WithheldEvaluators {
   let rows: Array<Record<string, unknown>> = [];
@@ -19442,22 +19442,24 @@ export function withheldEvaluatorsForInput(
     : [];
   return { attempts, eligible: eligible.length > 0 ? eligible : undefined,
     exclusionUnhonoured: latestReviewer?.exclusion_unhonoured !== undefined && latestReviewer.exclusion_unhonoured !== null &&
-      !stickyDispatchedLatest(pr.headSha, rows, lines) };
+      !stickyDispatchedLatest(pr, rows, lines) };
 }
 
 /** W1-T15447 — whether the sweep's sticky-reviewer exclusion, not this ladder's, dispatched the latest withheld attempt: a
  *  `review.sweep.sticky_reviewer` row with an exclusion for this head sits after the previous attempt and before the
  *  latest one. A sticky exclusion that found its provider ineligible says nothing about which evaluators are left. */
 function stickyDispatchedLatest(
-  headSha: string, attempts: ReadonlyArray<Record<string, unknown>>, lines: ReadonlyArray<Record<string, unknown>>,
+  pr: Pick<OpenPrView, "headSha"> & { prNumber?: number }, attempts: ReadonlyArray<Record<string, unknown>>, lines: ReadonlyArray<Record<string, unknown>>,
 ): boolean {
   const latest = attempts.at(-1);
-  if (latest === undefined) return false;
+  // No PR number, no row can be shown to speak for this PR: the genuine unhonoured exclusion stands.
+  if (latest === undefined || pr.prNumber === undefined) return false;
   const latestAt = lines.indexOf(latest);
   const previousAt = attempts.length > 1 ? lines.indexOf(attempts.at(-2)!) : -1;
   for (let i = latestAt - 1; i > previousAt; i--) {
     const row = lines[i]!;
-    if (row.step === STICKY_REVIEWER_STEP && row.head_sha === headSha) {
+    // Keyed on the pull request AND its head: another PR sharing this head SHA never speaks for this one (W1-T15447 C3).
+    if (row.step === STICKY_REVIEWER_STEP && row.pr_number === pr.prNumber && row.head_sha === pr.headSha) {
       return Array.isArray(row.exclude_providers) && row.exclude_providers.length > 0;
     }
   }
@@ -19469,7 +19471,7 @@ function stickyDispatchedLatest(
  *  left: every provider the latest routing found eligible has withheld, or the latest attempt's exclusion found no
  *  alternative (rung 4, a hold). An unknown eligible set never holds on its own. No fixed attempt count decides. */
 export function reviewWithheldLadder(
-  pr: Pick<OpenPrView, "prUrl" | "headSha" | "reviewInputDigest">,
+  pr: Pick<OpenPrView, "prUrl" | "headSha" | "reviewInputDigest"> & { prNumber?: number },
   lines: ReadonlyArray<Record<string, unknown>>,
 ): ReviewWithheldLadder | undefined {
   const withheld = withheldEvaluatorsForInput(pr, lines);
@@ -27494,6 +27496,8 @@ async function runSweepPinned(
     // recomputing it from `pr` would work, but carrying it removes any chance of drift.
     reviewKey: string;
     mode: ReviewDispatchMode;
+    /** W1-T15447: the dispatch's one `review.sweep.sticky_reviewer` row, appended once the action-time claim is won. */
+    stickyLine?: LedgerLine;
   }> = [];
   const hostGapReviews = new Map<string, readonly string[]>();
   /** W1-T9047 — decides a `discriminate-only` mode by main's reach and ledgers one
@@ -31813,15 +31817,16 @@ async function runSweepPinned(
       const excludedProviders = [...new Set([...(reviewerUnavailableProvidersForReadmission(pr, ledgerLines) ?? []),
         ...(withheldLadder?.rung === 2 ? withheldLadder.excludeProviders : [])])];
       // W1-T15447: with no exclusion of its own, the review keeps the provider that judged this PR's newest earlier head.
-      if (excludedProviders.length === 0) {
-        const sticky = stickyReviewerExclusion(pr, ledgerLines);
-        excludedProviders.push(...(sticky.excludeProviders ?? []));
-        const stickyLine = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: STICKY_REVIEWER_STEP, pr_number: pr.prNumber,
-          head_sha: pr.headSha, provider: sticky.provider ?? null, judged_head_sha: sticky.judgedHeadSha ?? null,
-          exclude_providers: sticky.excludeProviders ?? [], reason: sticky.reason };
-        // Written once, here: the production `log` appends to the ledger too (W1-T15447 C4).
-        if (!deps.dryRun) appendLine(deps.ledgerPath, stickyLine);
-      }
+      // A run that names an exclusion keeps exactly that one; its row still records the history the sticky reader saw.
+      const sticky = stickyReviewerExclusion(pr, ledgerLines);
+      const runExclusion = [...excludedProviders];
+      if (runExclusion.length === 0) excludedProviders.push(...(sticky.excludeProviders ?? []));
+      const stickyLine: LedgerLine = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: STICKY_REVIEWER_STEP,
+        pr_number: pr.prNumber, head_sha: pr.headSha, provider: sticky.provider ?? null,
+        judged_head_sha: sticky.judgedHeadSha ?? null,
+        exclude_providers: runExclusion.length === 0 ? sticky.excludeProviders ?? [] : [],
+        ...(runExclusion.length === 0 ? {} : { run_exclusion: runExclusion }),
+        reason: runExclusion.length === 0 ? sticky.reason : `keeps the run's own exclusion (${runExclusion.join(", ")}); ${sticky.reason}` };
       const dispatchPr: ReviewDispatchPr = excludedProviders.length ? { ...pr, excludeProviders: excludedProviders } : pr;
       // W1-T9047: discriminate-only is then decided by main's reach.
       const requested = reviewDispatchModeFor(pr, disposition);
@@ -31830,7 +31835,7 @@ async function runSweepPinned(
         ? reason
         : `${reason} — the head only took main since the verdict on ${mode.judgedHeadSha.slice(0, 7)}; ` +
           `${mode.kind === "reuse" ? "reusing that verdict" : "re-running discrimination alone"} (W1-T9047)`;
-      pendingReviews.push({ index: prIndex, pr: dispatchPr, reason: jobReason, question, reviewKey, mode });
+      pendingReviews.push({ index: prIndex, pr: dispatchPr, reason: jobReason, question, reviewKey, mode, stickyLine });
       continue;
     }
 
@@ -32003,6 +32008,9 @@ async function runSweepPinned(
       );
       return;
     }
+    // W1-T15447 C4: one sticky row per dispatch, written only after this run won the claim, so a lost claim leaves none.
+    // Written here alone: the production `log` appends to the ledger too.
+    if (job.stickyLine !== undefined && !deps.dryRun) appendLine(deps.ledgerPath, job.stickyLine);
     if (jobDisposition === "post-review" && reviewMode.kind === "full-review" && job.pr.priorReviewAttemptsForInput === 0 &&
         job.pr.checksState === "green" && job.pr.requiredContextsUnreadable !== true && job.pr.reviewPostRefused !== true &&
         !hostGapReviews.has(job.reviewKey) &&

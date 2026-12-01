@@ -23,11 +23,14 @@ export interface StickyReviewer {
   reason: string;
 }
 
-/** A terminal verdict on an EARLIER head of this PR. This head's own verdict is never history: a reviewer-code or image
+/** A terminal, judged verdict on an EARLIER head of this PR. This head's own verdict is never history: a reviewer-code or image
  *  requeue re-reviews the same head, and it spawns exactly as on origin/main. */
 const isEarlierVerdict = (row: Record<string, unknown>, pr: { prUrl: string; headSha: string }): boolean =>
   row.step === "review.posted" && row.pr_url === pr.prUrl && (row.state === "success" || row.state === "failure") &&
-  typeof row.head_sha === "string" && row.head_sha !== pr.headSha && typeof row.run_id === "string";
+  typeof row.head_sha === "string" && row.head_sha !== pr.headSha && typeof row.run_id === "string" &&
+  // A reused verdict (`review_reused`, src/cli/commands/sweep.ts) names no judge of its own: its judge sat on the head it
+  // was reused from, an older head this walk reaches next.
+  row.review_reused !== true;
 
 /** The provider that judged the pull request's newest judged EARLIER head: each terminal `review.posted` row's
  *  `evaluator_provenance.provider`, else the same run's `review.reviewer` row. A withheld attempt on this head does not
