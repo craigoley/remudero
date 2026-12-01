@@ -176,10 +176,11 @@ test("W1-T15039 criterion 1 class: setup refusal follows the failing module impo
 test("W1-T15039 criterion 1 class: setup refusals reach the validation call's arguments", async (t) => {
   const reason = "semantic-setup-unavailable";
   const repo = gitRepo({ scope: t });
-  const reviewer = (path: string) => [
+  const reviewer = (path: string, message = "Unable to load the task narrative.") => [
     fixtureImport("validateWorkerSettingsFile", "settings.js", ["..", "..", "lib"].join("/")),
     "class ReviewState { constructor(public settingsFile: string) {} }",
     "export function review(settingsFile) {",
+    `  if (!settingsFile) console.error(${JSON.stringify(message)});`,
     "  try {",
     `    validateWorkerSettingsFile(${path});`,
     "  } catch (error) {",
@@ -194,7 +195,7 @@ test("W1-T15039 criterion 1 class: setup refusals reach the validation call's ar
   });
   commit(repo, "edit a registry unrelated to setup (#191)", { [review]: reviewerLibrary(["core", "console"]) });
   const formatting = commit(repo, "wrap the validation call without changing the path (#195)", {
-    [command]: reviewer("\n      settingsFile,\n    "),
+    [command]: reviewer("\n      settingsFile,\n    ", "Task narrative could not be loaded."),
   });
   const git = async (args: string[]) => repo.git(...args);
   assert.equal(await findOffendingMerge(git, healthy, formatting, [reason]), undefined);
@@ -547,7 +548,9 @@ test("W1-T15039 criterion 1 class: a transcript input follows its imported produ
     [emitter]: `export function requiredSemanticRefusal(input) { if (input.verdicts.length === 0) return "${signature}"; }`,
     [command]: [
       fixtureImport("workerTranscript as transcriptOf", "worker.js", ["..", "..", "lib"].join("/")),
-      "export function runReview(replayInput, worker) {",
+      fixtureImport("prepareReviewer", "review.js", ["..", "..", "lib"].join("/")),
+      "export function runReview(replayInput) {",
+      "  const worker = prepareReviewer();",
       "  const reviewerFindingText = transcriptOf(worker);",
       '  replayInput = { ...replayInput, stage: "semantic",',
       "    verdict_lines: recordedReviewVerdictLines(reviewerFindingText, 1) };",
@@ -555,7 +558,11 @@ test("W1-T15039 criterion 1 class: a transcript input follows its imported produ
       '  if (completion.class !== "posted") log("review.semantic_incomplete", { reason: completion.reason });',
       "}",
     ].join("\n"),
+    [review]: 'const MANDATORY_REGISTRIES = ["core", "console"];\nexport function prepareReviewer() { return { registries: MANDATORY_REGISTRIES }; }\n',
     [worker]: workerSource("worker.text", 1),
+  });
+  commit(repo, "reorder registries used by adjacent worker preparation (#202)", {
+    [review]: 'const MANDATORY_REGISTRIES = ["console", "core"];\nexport function prepareReviewer() { return { registries: MANDATORY_REGISTRIES }; }\n',
   });
   commit(repo, "change other worker telemetry (#197)", { [worker]: workerSource("worker.text", 2) });
   const regressed = commit(repo, "drop the transcript returned by the worker module (#198)", { [worker]: workerSource('""', 2) });

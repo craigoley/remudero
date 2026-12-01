@@ -51,7 +51,7 @@ import { closeSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync
 import { createRequire, SourceMap, stripTypeScriptTypes } from "node:module";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parse, tokenizer } from "acorn";
+import { parse, tokenizer, type Node } from "acorn";
 import type { Clock } from "./clock.js";
 import { escalationTaskId, NEEDS_HUMAN_LABEL, renderIssueBody, tryEscalateAsync, type AsyncIssueGateway, type EscalateDeps, type Escalation, type OpenIssue } from "./escalate.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -1227,21 +1227,54 @@ function runtimeReviewLines(source: string): ReviewToken[][] {
   }
 }
 
-/** A parsed value shape treats optional punctuation and grouping as formatting. Preserve
- *  template raw text because tag functions can observe it. */
-function runtimeReviewShape(source: string): string | undefined {
+function parseMappedReview(source: string) {
   try {
-    // Transform handles parameter properties and enums. This comparison uses the AST
-    // without source positions, so the transform need not preserve source offsets.
-    const tree = parse(stripTypeScriptTypes(source, { mode: "transform" }), { ecmaVersion: "latest", sourceType: "module" });
-    return JSON.stringify(tree, function (key, value: unknown) {
-      if (key === "start" || key === "end" || (key === "raw" && this.type === "Literal")) return undefined;
-      return typeof value === "bigint" ? { bigint: value.toString() } : value;
-    });
+    const transformed = stripTypeScriptTypes(source, { mode: "transform", sourceMap: true });
+    const marker = "//# sourceMappingURL=data:application/json;base64,";
+    const offset = transformed.lastIndexOf(marker);
+    if (offset < 0) return undefined;
+    const code = transformed.slice(0, offset);
+    const map = new SourceMap(JSON.parse(Buffer.from(transformed.slice(offset + marker.length).trim(), "base64").toString("utf8")));
+    return { code, map, tree: parse(code, { ecmaVersion: "latest", sourceType: "module", locations: true }) };
   } catch (error) {
     if (!unreadableReviewSyntax(error)) throw error;
     return undefined;
   }
+}
+
+function mappedReviewSpan(map: SourceMap, node: Node): ReviewSourceSpan | undefined {
+  const { start, end } = node.loc!;
+  const first = map.findEntry(start.line - 1, start.column);
+  const last = map.findEntry(end.line - 1, Math.max(0, end.column - 1));
+  if (!("originalLine" in first) || !("originalLine" in last) || first.originalLine > last.originalLine) return undefined;
+  return { start: first.originalLine + 1, end: last.originalLine + 1 };
+}
+
+/** Compare the AST nodes inside the evidence spans. Parsing makes optional punctuation
+ *  invisible, while projecting the spans keeps edits elsewhere in the file out. */
+function runtimeReviewShape(source: string, spans: ReviewSourceSpan[]): string | undefined {
+  const parsed = parseMappedReview(source);
+  if (parsed === undefined) return undefined;
+  const selected = new Set<number>();
+  for (const { start, end } of spans) for (let line = start; line <= end; line++) selected.add(line);
+  const nodes: Node[] = [];
+  const visit = (node: Node) => {
+    const span = mappedReviewSpan(parsed.map, node);
+    if (span === undefined || !spans.some(({ start, end }) => span.start <= end && start <= span.end)) return;
+    let covered = true;
+    for (let line = span.start; line <= span.end; line++) covered &&= selected.has(line);
+    if (covered) { nodes.push(node); return; }
+    for (const value of Object.values(node)) {
+      for (const child of Array.isArray(value) ? value : [value]) {
+        if (typeof child === "object" && child !== null && "type" in child) visit(child as Node);
+      }
+    }
+  };
+  for (const node of parsed.tree.body) visit(node);
+  return JSON.stringify(nodes, function (key, value: unknown) {
+    if (key === "start" || key === "end" || key === "loc" || (key === "raw" && this.type === "Literal")) return undefined;
+    return typeof value === "bigint" ? { bigint: value.toString() } : value;
+  });
 }
 
 function changedReviewSpans(diff: string, before: string, after: string, spans: (source: string) => ReviewSourceSpan[]): boolean {
@@ -1260,8 +1293,8 @@ function changedReviewSpans(diff: string, before: string, after: string, spans: 
     const oldCode = inHunk(oldLines, oldSpans, Number(hunk[1]), Number(hunk[2] ?? "1"));
     const newCode = inHunk(newLines, newSpans, Number(hunk[3]), Number(hunk[4] ?? "1"));
     if (oldCode !== newCode) {
-      const oldShape = runtimeReviewShape(before);
-      return oldShape === undefined || oldShape !== runtimeReviewShape(after);
+      const oldShape = runtimeReviewShape(before, oldSpans);
+      return oldShape === undefined || oldShape !== runtimeReviewShape(after, newSpans);
     }
   }
   return false;
@@ -1437,26 +1470,14 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
 /** The lexical splitter can reject valid TypeScript. Recover the original declaration
  * ranges through the compiler's source map so an unrelated construct can't hide a binding. */
 function mappedReviewUnits(source: string): NonNullable<ReturnType<typeof topLevelUnits>> {
-  try {
-    const transformed = stripTypeScriptTypes(source, { mode: "transform", sourceMap: true });
-    const marker = "//# sourceMappingURL=data:application/json;base64,";
-    const offset = transformed.lastIndexOf(marker);
-    if (offset < 0) return [];
-    const code = transformed.slice(0, offset);
-    const map = new SourceMap(JSON.parse(Buffer.from(transformed.slice(offset + marker.length).trim(), "base64").toString("utf8")));
-    const tree = parse(code, { ecmaVersion: "latest", sourceType: "module", locations: true });
-    return tree.body.flatMap((node) => {
-      const declarations = topLevelUnits(code.slice(node.start, node.end)) ?? [];
-      const { start, end } = node.loc!;
-      const first = map.findEntry(start.line - 1, start.column);
-      const last = map.findEntry(end.line - 1, Math.max(0, end.column - 1));
-      if (!("originalLine" in first) || !("originalLine" in last)) return [];
-      return declarations.map((unit) => ({ ...unit, start: first.originalLine + 1, end: last.originalLine + 1 }));
-    });
-  } catch (error) {
-    if (!unreadableReviewSyntax(error)) throw error;
-    return [];
-  }
+  const parsed = parseMappedReview(source);
+  if (parsed === undefined) return [];
+  return parsed.tree.body.flatMap((node) => {
+    const span = mappedReviewSpan(parsed.map, node);
+    if (span === undefined) return [];
+    const declarations = topLevelUnits(parsed.code.slice(node.start, node.end)) ?? [];
+    return declarations.map((unit) => ({ ...unit, ...span }));
+  });
 }
 
 function reviewDeclarationUnits(source: string, roots: ReadonlySet<string>) {
@@ -1501,8 +1522,8 @@ function classifierPolicySpans(source: string, scope: SemanticClassifierScope): 
 /** The command records the classifier's dynamic reason after enriching the worker input. */
 function commandPolicyEvidence(source: string, scope: SemanticClassifierScope): { spans: ReviewSourceSpan[]; inputs: Set<string> } {
   const lines = stripComments(source, { keepLines: true }).split("\n");
-  const used = new Set<string>();
-  const empty = { spans: [], inputs: used };
+  const importedInputs = new Set<string>();
+  const empty = { spans: [], inputs: importedInputs };
   const inputs = lines.findIndex((line) => /\breplayInput\s*=\s*\{.*\bstage:\s*["']semantic["']/.test(line));
   if (inputs < 0) return empty;
   const classifier = lines.findIndex((line, index) => index > inputs && /\bclassifyReviewOutcome\s*\(\s*replayInput\s*\)/.test(line));
@@ -1517,11 +1538,12 @@ function commandPolicyEvidence(source: string, scope: SemanticClassifierScope): 
   const inputFields = lines.slice(inputs, classifier).join("\n");
   const inputBinding = scope === "outcome" ? /\breviewer_outcome:\s*([A-Za-z_$][\w$]*)/.exec(inputFields)?.[1]
     : /\bverdict_lines:\s*recordedReviewVerdictLines\s*\(\s*([A-Za-z_$][\w$]*)/.exec(inputFields)?.[1];
-  if (inputBinding === undefined) return { spans, inputs: used };
+  if (inputBinding === undefined) return { spans, inputs: importedInputs };
   const owner = (topLevelUnits(source) ?? []).find((unit) => unit.start <= inputs + 1 && unit.end >= classifier + 1);
-  if (owner === undefined) return { spans, inputs: used };
+  if (owner === undefined) return { spans, inputs: importedInputs };
   const code = maskLiterals(lines.slice(owner.start - 1, inputs).join("\n")).split("\n");
-  used.add(inputBinding);
+  const used = new Set([inputBinding]);
+  const transcriptValues = scope === "verdicts" ? new Set([inputBinding]) : new Set<string>();
   for (let index = code.length - 1; index >= 0; index--) {
     const assignment = /^\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)(?:\s*:[^=]+)?\s*=(?!=|>)(.*)$/.exec(code[index]!);
     if (assignment === null || !used.has(assignment[1])) continue;
@@ -1540,10 +1562,15 @@ function commandPolicyEvidence(source: string, scope: SemanticClassifierScope): 
     }
     const first = workerCall && end > index ? index + 1 : index;
     const input = first === index ? expression : expression.slice(expression.indexOf("\n") + 1);
+    if (transcriptValues.has(assignment[1])) {
+      for (const [, producer] of input.matchAll(/(?:^|[^.\w$])([A-Za-z_$][\w$]*)\s*\(/g)) importedInputs.add(producer);
+      const alias = /^\s*([A-Za-z_$][\w$]*)\s*;?\s*$/.exec(input)?.[1];
+      if (alias !== undefined) { transcriptValues.add(alias); importedInputs.add(alias); }
+    }
     for (const word of input.match(/[A-Za-z_$][\w$]*/g) ?? []) used.add(word);
     spans.push({ start: owner.start + first, end: owner.start + Math.min(end, code.length - 1) });
   }
-  return { spans, inputs: used };
+  return { spans, inputs: importedInputs };
 }
 
 /** A fixed return for another outcome still controls reachability. Its predicate matters,
