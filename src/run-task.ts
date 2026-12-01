@@ -1,6 +1,6 @@
 import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementAction, type ImprovementPlanReceipt } from "./lib/improvement-thread.js";
 import { fileEligibleFollowups, followupFilingPresentation, type FollowupFinalizer } from "./lib/followup-filing.js";
-import { compositionHoldEdge, findTaskInCatalogs, catalogTaskContract, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
+import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
 import type { OpsCatalogApi } from "./lib/ops-catalog-source.js";
 import { operatorReleaseContractChanged, operatorReleasePin, qualifyReleaseEvidence, readReleaseLedgerLines, releaseContractPins, type ReleaseEvidence } from "./lib/operator-release.js";
 import {
@@ -403,7 +403,8 @@ import type { SelectorShadowMainFailures } from "./lib/selector-shadow-gardener.
 import { issueRevalidationJudgeText, issueTaskId, loadIssueRevalidationPolicy, productionIssueRevalidationPorts, type IssueRevalidationPorts, type RevalidationVerdict } from "./lib/issue-revalidation-garden.js";
 import { reconcileManagedImprovementEffects } from "./lib/opportunity-outcomes.js";
 import { classifyGardenerStep, productionGardenerOverseerPorts, runGardenerOverseer } from "./lib/gardener-overseer.js";
-import { assertOpsCheckoutAtPin, opsPlanLandingPreflight, planGardenSpec, productionPlanGardenOps } from "./lib/plan-gardener.js";
+import { assertOpsCheckoutAtPin, landOpsPlanTaskFiles, opsPlanLandingPreflight, planGardenSpec, productionPlanGardenOps, type ProductionPlanGardenOpsOptions } from "./lib/plan-gardener.js";
+import { readOpsCheckoutAtMain, readOpsCheckoutAtMainSync } from "./lib/ops-checkout-at-main.js";
 import { backlogGardenSpec } from "./lib/backlog-gardener.js";
 import { queueJudgeGardenSpec, queueJudgeRouteWindow, type QueueJudgeSources } from "./lib/queue-judge-gardener.js";
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
@@ -989,6 +990,7 @@ import {
 import { consoleProjectionWorker } from "./lib/console-snapshot-cache.js";
 import { runRelayClient } from "./lib/relay-client.js";
 import { assertProposedPlanLoads,
+  stampTriagedIncidentFixes,
   buildGrillEscalation,
   decideTriage,
   diffCitesFeedback,
@@ -1312,6 +1314,7 @@ import {
   validateProofAmendmentProposal,
   requestProofAmendment,
   requestScopeAmendment,
+  requestScopeAmendmentAtMain,
   isUngrantableInstrumentPath,
   readBuildScopeRecovery,
   saveBuildScopeRecovery,
@@ -1320,6 +1323,7 @@ import {
   restoreScopeAmendmentWork,
   type ScopeAmendmentOutcome,
   type ScopeAmendmentRequest,
+  type OpsScopeAmendmentIo,
   type ProofAmendmentOutcome,
   type ProofAmendmentRecord,
   type ProofAmendmentWritePorts,
@@ -1388,6 +1392,7 @@ import { cashInvoiceAccounts, costExportDigest, newestCostExportAsync, readCashI
   recordCashInvoiceVerdicts, type CashInvoiceReconciliation, type CostExportSource } from "./lib/cash-invoice-reconcile.js";
 import { askDecisionModel, decisionsCommand } from "./lib/decision-model.js";
 import { judgeReplayCommand, parseJudgeReplayLane, replayJudgeCorpus } from "./lib/judge-replay-batch.js";
+import { growPrivateRiskReplayAtMeasurement } from "./lib/judge-calibration.js";
 import { printedReviewTriageScores, reviewTriageCandidates, triagePullRequest } from "./lib/review-triage.js";
 import {
   PROGRESS_WATCHDOG_READ_STEPS,
@@ -1870,7 +1875,8 @@ import { prBodyDigest } from "./lib/sweep.js";
 import { diagnoseBodyDefects, rewriteCriterionProofs } from "./lib/body-repair.js";
 import { criterionFieldTampered, filingSelfCreditCheck, missingReviewReuseFact, priorPostedReviewRow, proofChildEnv, proofSandboxArgv, proofSandboxStatus, ProofSandboxUnavailableError } from "./lib/review.js";
 import { inertAcceptanceProofs, PR_BODY_ACCEPTANCE_GRAMMAR } from "./lib/proof-grammar.js";
-import { type BaseProofGrader, diffAnchor, mainRepairAcceptanceFor, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
+import { type BaseProofGrader, diffAnchor, draftMainRepairRevertCriteria, mainRepairAcceptanceFor, mainRepairRevertCriteria, type MainRepairRevertEvidence, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
+import { readRevertProofText, readRevertTreeChecks } from "./lib/file-state-proof.js";
 import { checkProofBaseGrader } from "./lib/repair-proof-grader.js";
 export { diffAnchor };
 export type { DiffAnchor, DiffAnchorUnavailableReason } from "./lib/main-repair-acceptance.js";
@@ -3120,10 +3126,12 @@ export function retroErrorLedgerFields(error: unknown): Record<string, unknown> 
 // W1-T2627/W1-T2888: `readWorktreeBase`'s only reader (doctorCommand) moved to
 // src/lib/report-commands.ts, which imports it directly from lib/worker.js.
 import { LiveSpawnBlockedError } from "./lib/spawn-guard.js";
-import { memoryStoreReadFailure, readMemoryLedger } from "./lib/host-memory-ledger.js";
+import { defaultInstance, memoryStoreReadFailure, readMemoryLedger } from "./lib/host-memory-ledger.js";
+import { claimDrainAdvice } from "./lib/flow-allocation.js";
 import { createMemoryReadTracker, type DispatchGovernorDeps, type MemoryReadHold, type MemoryReadSource, type MemoryReadTracker } from "./lib/dispatch-governor.js";
 import { captureHeavyNewBuildStartupGate } from "./lib/heavy-ready-startup.js";
 import { daemonOwnedProcess, withSyncChildReservation } from "./lib/host-memory-learning.js";
+import { recordValidationShadow } from "./lib/validation-memory-shadow.js";
 import { installShadowMemorySink, ownContainerWorkLive, readContainerMemoryHeadroom, type ContainerMemoryHeadroom } from "./lib/host-memory-shadow.js";
 import { installStarvationAlertSink } from "./lib/host-memory-admission.js";
 import { buildYieldsToRepair } from "./lib/repair-memory-demand.js";
@@ -3201,7 +3209,7 @@ import { branchCitationPattern, branchNamesFingerprint, decideAutomaticBranchRea
 // (e.g. test/repo-root-identity.test.ts) keeps working unchanged; `repoRoot`/`resolveOwnerRepo`
 // were not exported before this move and stay that way, used here under their original names.
 import { repoRoot, resolveOwnerRepo, resolveRepoRoot } from "./lib/repo-location.js";
-import { resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
+import { daemonTargetRecordPath, readDaemonTargetRecord, resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
 import { resolveVerbTask } from "./lib/verb-task-lookup.js";
 import { planAmendmentReceipt, refusalExcerptFromFixReport, taskAwaitsAmendment } from "./lib/refusal-amendment.js";
 import { fetchPrDiff, ghPrDiffAsync, prDiffSourceAsync } from "./lib/pr-diff.js";
@@ -5745,7 +5753,9 @@ function ownerRepoFromPrUrl(prUrl: string): { owner: string; repo: string } | un
  * an honest reuse, not a bypass; a dedicated label is a one-line follow-up once that file is in
  * scope for some other task.
  */
-export async function updateBranchViaGh(pr: ArmedStalledPr, record?: BranchUpdateRecorder): Promise<UpdateBranchOutcome> {
+export async function updateBranchViaGh(
+  pr: ArmedStalledPr, record?: BranchUpdateRecorder, onFailure?: (error: string) => void,
+): Promise<UpdateBranchOutcome> {
   assertLiveWriteAllowed("gh-pr-merge", `requesting the update-branch REST endpoint on ${pr.prUrl}`);
   const ownerRepo = ownerRepoFromPrUrl(pr.prUrl);
   if (!ownerRepo) return "error";
@@ -5759,6 +5769,7 @@ export async function updateBranchViaGh(pr: ArmedStalledPr, record?: BranchUpdat
     const msg = String((e as { stderr?: unknown })?.stderr ?? (e as Error)?.message ?? e);
     const outcome = classifyUpdateBranchFailure(msg);
     recordBranchUpdate({ ...fields, outcome, error: msg }, record);
+    onFailure?.(msg);
     return outcome;
   }
 }
@@ -6192,9 +6203,9 @@ export function bodyRepairFallback(
 
 /** The checkout's own diff since its merge base with origin/main, `undefined` when git cannot read it. Three dots,
  *  so a main that moved since the branch point never shows main's own changes as this branch's additions. */
-export function diffSinceMergeBase(cwd: string, head = "HEAD"): string | undefined {
+export function diffSinceMergeBase(cwd: string, head = "HEAD", encoding: "utf8" | "latin1" = "utf8"): string | undefined {
   try {
-    return hostWorktreeGitAtTopLevel(cwd, ["diff", "--no-color", "--no-ext-diff", "-U0", `origin/main...${head}`], { maxBuffer: 1 << 26 });
+    return hostWorktreeGitAtTopLevel(cwd, ["diff", "--no-color", "--no-ext-diff", "-U0", `origin/main...${head}`], { maxBuffer: 1 << 26, encoding });
   } catch (e) {
     void e; // an unreadable diff is the `no-diff` reason the caller ledgers
     return undefined;
@@ -8065,8 +8076,8 @@ function ghLiveState(prUrl: string): LiveStateResult {
   return runStepsSync(liveStateSteps(prUrl, ghJson));
 }
 
-export function ghLiveStateAsync(prUrl: string): Promise<LiveStateResult> {
-  return runStepsAsync(liveStateSteps(prUrl, args => ghJsonAsync(args)));
+export function ghLiveStateAsync(prUrl: string, fresh?: true): Promise<LiveStateResult> {
+  return runStepsAsync(liveStateSteps(prUrl, args => ghJsonAsync(args, undefined, undefined, { fresh })));
 }
 
 function* liveStateSteps(prUrl: string, read: GhApiFetcher): Steps<LiveStateResult> {
@@ -9153,34 +9164,67 @@ export function buildProofAmendmentGitOps(git: (worktreePath: string, args: stri
   };
 }
 
-function requestFixScopeAmendment(
+async function readPublicScopeShard(repoDir: string, taskId: string, worktreeAddInjected: boolean) {
+  const git = (args: string[]) => hostWorktreeGitAsync(repoDir, args, { maxBuffer: 1 << 26 });
+  const overridePath = ".remudero/layout.json";
+  const query = { paths: [overridePath] };
+  // A local worktree fixture can supply the tracking ref without a remote for the real fetch.
+  const localOnly = worktreeAddInjected && !(await git(["remote"])).trim().split("\n").includes("origin");
+  const { sha, files } = localOnly ? readOpsCheckoutAtMainSync(repoDir, query) : await readOpsCheckoutAtMain(repoDir, query, git);
+  const layout = resolveRepoLayout(repoDir, () => files.get(overridePath)?.text);
+  const shardDir = relative(repoDir, join(layout.planDir, "tasks.d")).split(sep).join("/");
+  const monolith = relative(repoDir, layout.planMonolith).split(sep).join("/");
+  const listed = (await git(["ls-tree", "-z", "--name-only", sha, "--", `${shardDir}/`, monolith])).split("\0");
+  const shard = listed.find((path) => dirname(path) === shardDir && isTaskShardName(basename(path), taskId) && /\.ya?ml$/.test(path));
+  if (shard) return { path: shard, text: await git(["show", `${sha}:${shard}`]) };
+  if (listed.includes(monolith)) {
+    const text = await git(["show", `${sha}:${monolith}`]);
+    if (text.includes(`id: ${taskId}\n`)) return { path: monolith, text };
+  }
+  return undefined;
+}
+
+async function requestFixScopeAmendment(
   request: ScopeAmendmentRequest,
   ...[params, io]: Parameters<typeof buildProofAmendmentWritePorts>
-): ScopeAmendmentOutcome {
+): Promise<ScopeAmendmentOutcome> {
   const ports = buildProofAmendmentWritePorts(params, io);
   if (io?.findShardFn || /^PR-\d+$/.test(request.taskId)) return requestScopeAmendment(request, ports);
 
   const checkout = `${ports.worktreePathFor(request.taskId, request.prNumber)}-${randomUUID()}`;
   try {
-    return requestScopeAmendment(request, {
-      ...ports,
-      // The writer probes after validating the ask and checking its ledger identity.
-      // Cut the tree here so the shard read sees the main revision worktreeAdd just fetched.
-      probeExisting: (branch) => {
-        const existing = ports.probeExisting(branch);
-        if (existing) return existing;
-        ports.worktreeAdd(ports.repoDir, checkout, branch);
-        return undefined;
-      },
-      findShard: (_dir, id) => ports.findShard(checkout, id),
-      worktreePathFor: () => checkout,
-      worktreeAdd: () => {},
-      worktreeRemove: () => {},
-    });
+    // Read public main before allocating a worktree. The writer still checks its fresh checkout against these bytes.
+    return await requestScopeAmendmentAtMain(request, { ...ports, worktreePathFor: () => checkout, worktreeRemove: () => {} },
+      () => readPublicScopeShard(ports.repoDir, request.taskId, io?.worktreeAddFn !== undefined));
   } finally {
     // A shard can be refused before the writer reaches its own cleanup block.
     if (existsSync(checkout)) ports.worktreeRemove(ports.repoDir, checkout);
   }
+}
+
+function buildOpsScopeAmendmentIo(
+  config: Config, publicRepo: { owner: string; repo: string }, log: (step: string, extra?: Record<string, unknown>) => void,
+  io: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight"> = {},
+): OpsScopeAmendmentIo {
+  return {
+    destination: () => {
+      const at = planDestinationRepository(join(config.root, "state"));
+      if (at.outcome === "named" && at.owner.toLowerCase() === publicRepo.owner.toLowerCase() &&
+          at.repo.toLowerCase() === publicRepo.repo.toLowerCase()) {
+        return { outcome: "unreadable", reason: "the plan destination names the implementation repository" };
+      }
+      return at;
+    },
+    readRecord: async (at, sourcePath) => {
+      if (!sourcePath || !/^(?:tasks\.yaml|tasks\.d\/[^/]+\.ya?ml)$/.test(sourcePath)) return undefined;
+      const path = `plan/${sourcePath}`;
+      const { sha, files } = await readOpsCheckoutAtMain(at.checkoutDir, { paths: [path] },
+        (args) => hostWorktreeGitAsync(at.checkoutDir, args, { maxBuffer: 1 << 26 }));
+      const file = files.get(path);
+      return file && { path, text: file.text, pin: sha };
+    },
+    land: (at, input, pin) => landOpsPlanTaskFiles({ repoRoot, stateRoot: config.root, log, ...io }, at, [input], pin),
+  };
 }
 
 /**
@@ -23388,6 +23432,7 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       });
       // W1-T9695: the plan-reconcile landing the report started; a refused one throws and the cadence records it.
       await planReconcile?.settled();
+      await growPrivateRiskReplayAtMeasurement(config, cadenceClock, repoRoot);
       // W1-T12145: the reviewer scored against known answers, after the report wrote this fire's outcome rows. It refuses
       // with a row rather than spend outside the idle gate or the evaluator cap; a shadow case review publishes nothing.
       await scoreReviewersAgainstKnownAnswers((deps.reviewerCalibration ?? buildReviewerCalibrationPorts)(config, cadenceClock));
@@ -30090,29 +30135,34 @@ export function tickReadReverificationDeps(tickRead: Pick<TickReadFacts, "merged
 
 export function buildDaemonReadRefresher(options: {
   read: (input: { plan: Plan; previousProjection?: Array<[string, StatusProjection]> }) => Promise<ReadGeneration<TickReadFacts>>;
+  readForCatalogReselection?: (input: { plan: Plan; previousProjection?: Array<[string, StatusProjection]> }) => Promise<ReadGeneration<TickReadFacts>>;
   plan: () => Plan;
   previous: () => Map<string, StatusProjection> | undefined;
   invalidate: () => void;
-  publish: (snapshot: ReadGeneration<TickReadFacts>) => void;
+  publish: (snapshot: ReadGeneration<TickReadFacts>, purpose?: "catalog-reselection") => void;
   ledgerPath: string;
   statusPath: string;
   log: (step: string, extra?: Record<string, unknown>) => void;
   /** W1-T14644: told where this read's projection spent its time; a read that measured nothing tells nothing. */
   observePhases?: (phases: ProjectPlanPhases) => void;
-}): (plan?: Plan) => Promise<MergedSet> {
-  return async (plan = options.plan()) => {
-    options.invalidate();
+}): (plan?: Plan, purpose?: "catalog-reselection") => Promise<MergedSet> {
+  return async (plan = options.plan(), purpose) => {
+    if (purpose !== "catalog-reselection") options.invalidate();
     const previous = options.previous();
-    const snapshot = await options.read({ plan, previousProjection: previous ? [...previous] : undefined });
+    const read = purpose === "catalog-reselection" ? options.readForCatalogReselection ?? options.read : options.read;
+    const snapshot = await read({ plan, previousProjection: previous ? [...previous] : undefined });
     if (snapshot.facts.projectionPhases) options.observePhases?.(snapshot.facts.projectionPhases);
-    applyTickCreditUpdates(snapshot.facts, options.ledgerPath, options.log);
-    const stage = `${options.statusPath}.${process.pid}.tmp`;
-    mkdirSync(dirname(options.statusPath), { recursive: true });
-    writeFileSync(stage, JSON.stringify({ generated_at: new Date().toISOString(),
-      note: "Machine-owned projection derived from GitHub. tasks.yaml is never rewritten.",
-      tasks: Object.fromEntries(snapshot.facts.projection) }) + "\n");
-    renameSync(stage, options.statusPath);
-    options.publish(snapshot);
+    // A speculative catalog read supplies eligibility for this selection, without publishing durable status or credit.
+    if (purpose !== "catalog-reselection") {
+      applyTickCreditUpdates(snapshot.facts, options.ledgerPath, options.log);
+      const stage = `${options.statusPath}.${process.pid}.tmp`;
+      mkdirSync(dirname(options.statusPath), { recursive: true });
+      writeFileSync(stage, JSON.stringify({ generated_at: new Date().toISOString(),
+        note: "Machine-owned projection derived from GitHub. tasks.yaml is never rewritten.",
+        tasks: Object.fromEntries(snapshot.facts.projection) }) + "\n");
+      renameSync(stage, options.statusPath);
+    }
+    options.publish(snapshot, purpose);
     const merged = new Set(snapshot.facts.projection.filter(([, projection]) => projection.merged).map(([id]) => id));
     return (id) => merged.has(id);
   };
@@ -37116,6 +37166,8 @@ async function triageCommandLocked(
     // (monolith + tasks.d shards) does not load — e.g. a minted id a shard already owns — BEFORE
     // any push, with the duplicate named. See lib/triage.ts's assertProposedPlanLoads.
     if (decision.action === "propose") {
+      // W1-T15471: a fix filed for an incident declares it, so the daemon sees it recur before the fix loads.
+      stampTriagedIncidentFixes(worktreePath, changedFiles, entry);
       try {
         assertProposedPlanLoads(worktreePath);
       } catch (e) {
@@ -42234,10 +42286,26 @@ export interface AlertFixDispatchDeps {
 
 /** W1-T13351 — the real repair-proof grader: check-proof from the repair worktree against its merge base with
  *  origin/main, `undefined` when git cannot name that merge base. */
-export function repairProofGraderFor(worktreePath: string): BaseProofGrader | undefined {
+export function repairProofGraderFor(worktreePath: string, revertExecutorRoot?: string): BaseProofGrader | undefined {
   try {
     const mergeBase = hostWorktreeGitAtTopLevel(worktreePath, ["merge-base", "origin/main", "HEAD"]).trim();
-    return mergeBase === "" ? undefined : checkProofBaseGrader(worktreePath, mergeBase);
+    if (mergeBase === "") return undefined;
+    if (revertExecutorRoot === undefined) return checkProofBaseGrader(worktreePath, mergeBase);
+    return checkProofBaseGrader(revertExecutorRoot, mergeBase, async (argv, { timeoutMs }) => {
+      try {
+        const { stdout } = await execFileRouted(process.execPath, argv, {
+          cwd: worktreePath, encoding: "utf8", timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024,
+          env: { ...process.env, RMD_SELF_SYNC_DONE: "1" },
+        });
+        // check-proof also exits zero when head passes and the base comparison is inconclusive.
+        return stdout.trimEnd().split("\n").at(-1)?.startsWith("discrimination: discriminates — ") ? CHECK_PROOF_EXIT.pass : null;
+      } catch (error) {
+        const { code, stdout } = error as { code?: unknown; stdout?: string };
+        // The Node entry can also exit 1 before running check-proof. Only a recorded verdict proves head failure.
+        if (code === CHECK_PROOF_EXIT.fail && (stdout === undefined || !/^verdict:\s+fail$/m.test(stdout))) return null;
+        return typeof code === "number" ? code : null;
+      }
+    });
   } catch (error) {
     void error; // the caller ledgers an ungraded body as `proofs_ungraded`
     return undefined;
@@ -42723,28 +42791,20 @@ async function openCheckedRepairPr(
   }
 }
 
-/** W1-T8572 — the revert PR's criteria, executable only: `unit test:` per failing test file the fix request had; with
- *  none, a `grep:` of a line the revert's own diff restores ({@link diffAnchor}); with neither, the dialected
- *  PR-open-time fallback. Never `ci:`, which no reviewer executes. */
-export function mainRepairRevertCriteria(
-  request: MainRepairRevertRequest,
-  evidence: { testFiles?: readonly string[]; revertDiff?: string } = {},
-): AcceptanceCriterion[] {
-  const sha = request.offendingSha.slice(0, 12);
-  const testFiles = evidence.testFiles ?? [];
-  if (testFiles.length > 0) return testFiles.map((path) => ({ claim: `${path} passes again with ${sha} reverted`, proof: `unit test: ${path}` }));
-  const anchor = diffAnchor(evidence.revertDiff);
-  if (anchor.kind === "anchored") return [{ claim: `reverting ${sha} restores its parent's ${anchor.path}`, proof: anchor.proof }];
-  return PR_OPEN_TIME_ACCEPTANCE_FALLBACK;
-}
+export { mainRepairRevertCriteria };
 
 /** The revert PR body: the failing check, the fix PR, and why that fix was not enough. */
-export function mainRepairRevertBody(request: MainRepairRevertRequest, evidence: { testFiles?: readonly string[]; revertDiff?: string } = {}): string {
+export function mainRepairRevertBody(request: MainRepairRevertRequest, evidence: MainRepairRevertEvidence = {}): string {
+  return renderMainRepairRevertBody(request, draftMainRepairRevertCriteria(request, evidence));
+}
+
+function renderMainRepairRevertBody(request: MainRepairRevertRequest, criteria: AcceptanceCriterion[]): string {
   const taskId = mainRepairRevertTaskId(request.offendingSha);
   const pr = request.offendingPr !== undefined ? `#${request.offendingPr}` : "an unnamed PR";
+  const acceptance = criteria.length === 0 ? [] : [renderAcceptanceBlock(criteria), ""];
   // W1-T10269: a reviewer regression names its outcome-mix evidence, not failing checks.
   const regression = reviewerRegressionRevertText(request);
-  if (regression) return [...regression.lead, "", renderAcceptanceBlock(mainRepairRevertCriteria(request, evidence)), "", `Remudero-Task: ${taskId}`].join("\n");
+  if (regression) return [...regression.lead, "", ...acceptance, `Remudero-Task: ${taskId}`].join("\n");
   return [
     `Reverts \`${request.offendingSha}\` (${pr}), the first red merge on \`${request.branch}\`.`,
     "",
@@ -42754,8 +42814,7 @@ export function mainRepairRevertBody(request: MainRepairRevertRequest, evidence:
     "Opened by the red-main repair lane (W1-T6403) as an ordinary PR: review, CI and branch protection",
     "judge it like any other. It is closed automatically if main turns green on its own head first.",
     "",
-    renderAcceptanceBlock(mainRepairRevertCriteria(request, evidence)),
-    "",
+    ...acceptance,
     `Remudero-Task: ${taskId}`,
   ].join("\n");
 }
@@ -42763,8 +42822,7 @@ export function mainRepairRevertBody(request: MainRepairRevertRequest, evidence:
  * W1-T6403 — ONE revert PR of the offending merge: `git revert --no-edit <sha>` on a fresh branch off
  * origin/main, the branch pushed (never forced, never to main) and the PR opened over REST through
  * `fetch`. A revert that does not apply cleanly is aborted and refused with its conflicting paths.
- * W1-T8572: its body proves the revert with `unit test:` per failing test file the fix request had (`testFiles`)
- * or a `grep:` of a line the revert restores, read from its own diff before the push ({@link mainRepairRevertCriteria}).
+ * An available grader requires a surviving proof candidate before the branch is pushed. Inconclusive proofs retain their criteria.
  */
 export async function openMainRepairRevertPr(
   owner: string,
@@ -42775,12 +42833,13 @@ export async function openMainRepairRevertPr(
   runId: string,
   fetch: GhApiFetcher = (args) => ghJsonAsync(args),
   testFiles: readonly string[] = [],
-  repairProofGrader: (worktreePath: string) => BaseProofGrader | undefined = repairProofGraderFor,
+  repairProofGrader?: (worktreePath: string) => BaseProofGrader | undefined,
 ): Promise<MainRepairRevertOutcome> {
   const taskId = mainRepairTaskId(request.offendingSha);
   const log = (step: string, extra: Record<string, unknown> = {}) =>
     appendLedger(ledgerPath, { run_id: runId, task_id: taskId, step, lane: "main-repair", ...extra });
-  const repoDir = repo === resolveOwnerRepo().repo ? repoRoot : join(config.root, "repos", repo);
+  const isSelf = repo === resolveOwnerRepo().repo;
+  const repoDir = isSelf ? repoRoot : join(config.root, "repos", repo);
   const branch = `run-${mainRepairRevertTaskId(request.offendingSha)}-${systemClock.now()}`;
   const worktreePath = join(worktreesDir(config), branch);
   try {
@@ -42801,13 +42860,27 @@ export async function openMainRepairRevertPr(
         conflictPaths,
       };
     }
-    const revertDiff = testFiles.length > 0 ? undefined : diffSinceMergeBase(worktreePath);
-    const evidence = { testFiles, ...(revertDiff === undefined ? {} : { revertDiff }) };
-    const anchor = testFiles.length > 0 ? undefined : diffAnchor(revertDiff);
-    if (anchor?.kind === "unavailable") log("main-repair.revert_anchor_unavailable", { offending_sha: request.offendingSha, reason: anchor.reason });
-    // W1-T13351: a failing suite can pass at the base under the proof executor; grade before the body is opened.
-    const body = await withGradedRepairProofs("main-repair.revert", mainRepairRevertBody(request, evidence), worktreePath,
-      revertDiff ?? diffSinceMergeBase(worktreePath), undefined, repairProofGrader, log);
+    const grade = repairProofGrader
+      ? repairProofGrader(worktreePath)
+      : repairProofGraderFor(worktreePath, isSelf ? worktreePath : repoRoot);
+    const revertDiffBytes = diffSinceMergeBase(worktreePath, "HEAD", "latin1");
+    const decode = (bytes: string | undefined) => bytes === undefined ? undefined : Buffer.from(bytes, "latin1").toString("utf8");
+    const revertDiff = decode(revertDiffBytes);
+    const treeChecks = await readRevertTreeChecks(worktreePath);
+    const changedPaths = new Set(treeChecks.filter((check) => check.kind === "entry" && check.rawPath === undefined).map((check) => check.path));
+    for (const match of (revertDiff ?? "").matchAll(/^\+\+\+ b\/(\S+)\r?$/gm)) changedPaths.add(match[1]);
+    const trackedTexts = new Map<string, string | undefined>();
+    for (const path of changedPaths) trackedTexts.set(path, await readRevertProofText(worktreePath, path, "latin1"));
+    const readFileBytes = (path: string) => trackedTexts.get(path);
+    const evidence = { testFiles, revertDiff, revertDiffBytes, readFile: (path: string) => decode(readFileBytes(path)), readFileBytes, treeChecks };
+    const { criteria, stale } = await mainRepairRevertCriteria(request, evidence, grade);
+    const staleProofEvidence = stale.length > 0 ? { stale_proofs: stale } : {};
+    if (criteria.length === 0 && grade !== undefined) {
+      const reason = "no-discriminating-proof";
+      log("main-repair.revert_refused", { branch, offending_sha: request.offendingSha, reason, ...staleProofEvidence });
+      return { refused: reason };
+    }
+    const body = renderMainRepairRevertBody(request, criteria.length > 0 ? criteria : PR_OPEN_TIME_ACCEPTANCE_FALLBACK);
     await gitPushRunBranchAsync(worktreePath, { stdio: "ignore" });
     const subject = request.offendingPr !== undefined ? `revert #${request.offendingPr}` : `revert ${request.offendingSha.slice(0, 12)}`;
     const created = (await fetch(
@@ -42820,7 +42893,9 @@ export async function openMainRepairRevertPr(
     )) as { html_url?: unknown };
     if (typeof created?.html_url !== "string") throw new Error(`GitHub's PR create for ${branch} returned no html_url`);
     const prUrl = created.html_url;
-    log("main-repair.revert_pr_opened", { pr_url: prUrl, branch, offending_sha: request.offendingSha });
+    log("main-repair.revert_pr_opened", {
+      pr_url: prUrl, branch, offending_sha: request.offendingSha, proofs_ungraded: grade === undefined, ...staleProofEvidence,
+    });
     return { prUrl };
   } finally {
     try {
@@ -44478,6 +44553,81 @@ export interface ClaimVerbOpts {
   stateDir?: string;
 }
 
+function claimArgumentError(rest: string[], hold = false): string | null {
+  const [taskId, ...flags] = rest;
+  if (taskId === undefined || taskId.startsWith("-")) return "rmd claim: a task id is required";
+  const badArg = unknownArgError("claim", flags, hold ? ["--interval-ms", "--operator-override"] : ["--operator-override"],
+    hold ? ["--hold"] : ["--drop", "--renew"]);
+  if (badArg !== null) return badArg;
+  const overrideAt = flags.indexOf("--operator-override");
+  if (overrideAt === -1) return null;
+  const reason = flags[overrideAt + 1]?.trim();
+  if (!reason || reason.startsWith("--") || flags.lastIndexOf("--operator-override") !== overrideAt) {
+    return "rmd claim: --operator-override requires one nonempty reason";
+  }
+  return null;
+}
+
+function readClaimFlow(planRoot: string, configuredStateDir: string | undefined) {
+  try {
+    const stateDir = configuredStateDir ?? instanceStateDirIfConfigured();
+    if (stateDir === undefined) return undefined;
+    const targetPath = daemonTargetRecordPath(stateDir);
+    const before = statSync(targetPath);
+    const target = readDaemonTargetRecord(stateDir);
+    if (target.kind !== "record") return undefined;
+    const origin = resolveOwnerRepoAt(planRoot);
+    const repo = `${origin.owner}/${origin.repo}`;
+    if (repo.toLowerCase() !== `${target.record.owner}/${target.record.repo}`.toLowerCase()) return undefined;
+
+    // The target record is rewritten at boot. An allocation from before that boot may name a different repository.
+    const notBefore = Math.floor(before.mtimeMs);
+    const ledger = readLedgerUnionRecordsSync(stateDir, { step: "flow.allocation", since: new Date(notBefore).toISOString(),
+      order: "newest-first", liveFirst: true, refuseIncomplete: true, satisfied: seen => seen.has("flow.allocation") });
+    const after = statSync(targetPath);
+    if (!ledger.ok || before.ino !== after.ino || before.dev !== after.dev || before.mtimeMs !== after.mtimeMs) return undefined;
+    const allocation = ledger.rows.at(-1);
+    if (!allocation) return undefined;
+    return { stateDir, repo, instance: defaultInstance(dirname(stateDir)).name, notBefore, allocation };
+  } catch (error) {
+    void error; // Without readable, repository-scoped allocation evidence the original claim path applies.
+    return undefined;
+  }
+}
+
+function claimAllowedByFlow(taskId: string, planRoot: string, rest: string[], opts: ClaimVerbOpts): boolean {
+  const flow = readClaimFlow(planRoot, opts.stateDir);
+  if (!flow) return true;
+  const advice = claimDrainAdvice({ ...flow, now: systemClock.now(), operatorOverrideReason: flagValue(rest, "--operator-override") });
+  if (advice.counts) {
+    const { open_pull_requests, in_flight_target, review_backlog } = advice.counts;
+    console.error(`rmd claim: ${flow.repo} has 0 build lanes (${open_pull_requests} open pull requests, ` +
+      `in-flight target ${in_flight_target}, review backlog ${review_backlog})`);
+  }
+  if (advice.action === "defer") {
+    console.error('rmd claim: deferred by flow allocation. To proceed, pass --operator-override "<reason>".');
+    return false;
+  }
+  if (advice.override) {
+    try {
+      const runId = `CLAIM-${randomUUID()}`;
+      const since = systemClock.iso();
+      const { reason } = advice.override;
+      appendLedger(join(flow.stateDir, LEDGER_FILENAME), { run_id: runId, task_id: taskId, repo: flow.repo, ...advice.override });
+      // A short append only warns. Confirm the reason survived the write, including a concurrent rotation.
+      const receipt = readLedgerUnionRecordsSync(flow.stateDir, { step: "claim.drain_override", since,
+        order: "newest-first", liveFirst: true, refuseIncomplete: true,
+        where: row => row.run_id === runId && row.reason === reason,
+        satisfied: seen => seen.has("claim.drain_override") });
+      if (receipt.rows.length === 0) throw new Error("the override receipt is missing from the ledger");
+    } catch (error) {
+      console.error(`rmd claim: could not record the flow allocation override (${String(error)})`);
+      return false;
+    }
+  }
+  return true;
+}
+
 /** W1-T10925: the checkout whose origin/main plans the id — cwd's, else the instance's target — so the
  *  claim ref is reserved on the repository whose daemon reads it. */
 function claimPlanRoot(taskId: string, opts: ClaimVerbOpts): string | undefined {
@@ -44533,18 +44683,16 @@ async function claimCatalogPlanRoot(taskId: string, opts: ClaimVerbOpts): Promis
 export async function claimCommandWithCatalogs(rest: string[], opts: ClaimVerbOpts = {}): Promise<number> {
   const taskId = rest[0];
   if (taskId === undefined || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(taskId) ||
-      unknownArgError("claim", rest.slice(1), [], ["--drop", "--renew"]) !== null) return claimCommand(rest, opts);
+      claimArgumentError(rest) !== null) return claimCommand(rest, opts);
   const root = await claimCatalogPlanRoot(taskId, opts);
   return root === undefined ? 1 : claimCommand(rest, opts, root);
 }
 
 export function claimCommand(rest: string[], opts: ClaimVerbOpts = {}, preparedRoot?: string): number {
   const taskId = rest[0];
-  const badArg = taskId === undefined || taskId.startsWith("-")
-    ? "rmd claim: a task id is required"
-    : unknownArgError("claim", rest.slice(1), [], ["--drop", "--renew"]);
-  if (badArg !== null) {
-    console.error(badArg + "\n" + USAGE);
+  const badArg = claimArgumentError(rest);
+  if (badArg !== null || taskId === undefined) {
+    console.error((badArg ?? "rmd claim: a task id is required") + "\n" + USAGE);
     return 2;
   }
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(taskId)) {
@@ -44586,6 +44734,7 @@ export function claimCommand(rest: string[], opts: ClaimVerbOpts = {}, preparedR
     }
     return reportClaimRenewal(ref, renewDispatchClaim(reserver, taskId, sha)) === undefined ? 1 : 0;
   }
+  if (!claimAllowedByFlow(taskId, planRoot, rest, opts)) return 1;
   const outcome = reserver.attempt(taskId, reserver.mintAnchor());
   const decision = decideDispatchClaim(outcome, {
     taskId,
@@ -44622,11 +44771,9 @@ export interface ClaimHoldOpts extends ClaimVerbOpts {
 
 export async function claimHoldCommand(rest: string[], opts: ClaimHoldOpts = {}): Promise<number> {
   const taskId = rest[0];
-  const badArg = taskId === undefined || taskId.startsWith("-")
-    ? "rmd claim: a task id is required"
-    : unknownArgError("claim", rest.slice(1), ["--interval-ms"], ["--hold"]);
-  if (badArg !== null) {
-    console.error(badArg + "\n" + USAGE);
+  const badArg = claimArgumentError(rest, true);
+  if (badArg !== null || taskId === undefined) {
+    console.error((badArg ?? "rmd claim: a task id is required") + "\n" + USAGE);
     return 2;
   }
   const intervalMs = Number(flagValue(rest, "--interval-ms") ?? DISPATCH_CLAIM_RENEW_INTERVAL_MS);
@@ -44636,6 +44783,7 @@ export async function claimHoldCommand(rest: string[], opts: ClaimHoldOpts = {})
   }
   const planRoot = await claimCatalogPlanRoot(taskId, opts);
   if (planRoot === undefined) return 1;
+  if (!claimAllowedByFlow(taskId, planRoot, rest, opts)) return 1;
   const reserver = opts.reserver ?? (opts.reserverFor ?? dispatchClaimReserverFor)(planRoot);
   const held = takeOrAdoptClaim(taskId, reserver, opts.localHost ?? hostname());
   if (held === undefined) return 1;
@@ -46239,7 +46387,9 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["preflight", async (rest) => await preflightCommand(rest)],
   ["emissions", (rest) => emissionsCommand(rest)],
   // A daemon-owned check-proof reserves host memory for itself while it runs (250-290 MB measured 2026-10-10).
-  ["check-proof", (rest) => withSyncChildReservation("check-proof", () => checkProofCommand(rest, {}, USAGE), { bindSelf: true })],
+  ["check-proof", (rest) => withSyncChildReservation("check-proof", () => checkProofCommand(rest, {}, USAGE), {
+    bindSelf: true, onOpened: reservation => recordValidationShadow("check-proof", reservation),
+  })],
   ["reap-branches", (rest) => reapBranchesCommand(rest)],
   ["ledger-grep", (rest) => ledgerGrepCommand(rest, { usage: USAGE, commandSyntax: commandSyntax("ledger-grep") })],
   ["inspect", (rest) => rest[0] === "selected-registry-shadow"
@@ -46757,6 +46907,7 @@ type DetachedFixRuntimePorts = Partial<Pick<FixDispatchChildPorts, "hold" | "log
   readFixPressure?: SweepDeps["readFixPressure"];
   planPath?: string;
   planSnapshot?: (options: { allowStale?: boolean }) => SyncedPlan;
+  taskLookup?: TaskLookupOptions;
   config?: Config;
   github?: GitHub;
   readPr?: (args: string[]) => Promise<unknown>;
@@ -46869,17 +47020,25 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
       return { state: live.state, merged: typeof live.mergedAt === "string" && live.mergedAt !== "",
         ...(typeof live.headRefOid === "string" ? { headSha: live.headRefOid } : {}) };
     },
-    readTask: (taskId) => {
-      const plan = planNow();
-      const task = plan.byId.get(taskId);
-      if (task === undefined) return { found: false };
+    readTask: async (taskId) => {
+      const catalog = await timed("child-task-catalog", () => findReleasePlanInCatalogs(taskId, planNow(), {
+        stateDir: dirname(ledgerPath()), ...ports.taskLookup,
+      }, "fix-dispatch"));
+      if (catalog.outcome === "absent") return { found: false };
+      if (catalog.outcome === "unreadable") throw new Error("task catalog is unreadable (" + catalog.reason + ")");
+      if (catalog.outcome === "held") throw new Error("task catalog holds this task");
+      const plan = planMemo = catalog.plan;
+      const task = plan.byId.get(taskId)!;
       const projection = projections.get(taskId) ?? timed("child-plan-projection", () => projectTask(plan, taskId, { ledgerPath: ledgerPath(), github: ports.github ?? buildBatchedGithub(ownerName(), repoName()) }));
       projections.set(taskId, projection);
       const status = projection.get(taskId);
       if (!status || status.indeterminate) throw new Error(`task ${taskId}'s merge projection is unreadable`);
-      const digest = timed("child-context-digest", () => riskJudgePlanContextDigestFor(plan)({ taskId }));
+      const digest = timed("child-context-digest", () => catalog.catalog === "ops"
+        ? opsFixTaskContextDigest(task) : riskJudgePlanContextDigestFor(plan)({ taskId }));
       return { found: true, merged: status.merged,
-        retired: task.status === "blocked" && task.retirement !== undefined, ...(digest === undefined ? {} : { contextDigest: digest }) };
+        retired: task.status === "blocked" && task.retirement !== undefined,
+        ...(catalog.catalog === "ops" ? { requiresContextDigest: true as const } : {}),
+        ...(digest === undefined ? {} : { contextDigest: digest }) };
     },
     dispatcher: () => ports.dispatcher ? ports.dispatcher(planNow()) : (ports.buildEffects ?? buildSweepEffects)({ productionProgressJudge: true,
         owner: ownerName(), repo: repoName(), config: cfg(), ledgerPath: ledgerPath(), runId: ctx.runId,
@@ -47156,6 +47315,7 @@ export function fixCommandHost(): FixCommandHost {
     get buildImportClosureRead() { return buildImportClosureRead; },
     get buildProofAmendmentGitOps() { return buildProofAmendmentGitOps; },
     get buildProofAmendmentWritePorts() { return buildProofAmendmentWritePorts; },
+    get buildOpsScopeAmendmentIo() { return buildOpsScopeAmendmentIo; },
     get requestFixScopeAmendment() { return requestFixScopeAmendment; },
     get buildSweepEffects() { return buildSweepEffects; },
     get checkFixCensusSnapshotAsync() { return checkFixCensusSnapshotAsync; },

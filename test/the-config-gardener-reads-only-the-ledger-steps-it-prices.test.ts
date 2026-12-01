@@ -114,7 +114,7 @@ function measureRead(stateDir: string, mode: "filtered" | "unfiltered", scratch:
     `import { readLedgerUnionRecordsSync } from ${JSON.stringify(src("ledger-union.ts"))};`,
     `globalThis.gc(); const base = getHeapStatistics().used_heap_size; let peak = base;`,
     `const sample = () => { const u = getHeapStatistics().used_heap_size; if (u > peak) peak = u; };`,
-    `const reader = (dir, o, fs) => readLedgerUnionRecordsSync(dir, { ...o, ${mode === "unfiltered" ? "step: undefined, " : ""}onRecord: sample }, fs);`,
+    `const reader = (dir, o, fs) => readLedgerUnionRecordsSync(dir, { ...o, ${mode === "unfiltered" ? "step: undefined, rotationRecords: undefined, " : ""}onRecord: sample }, fs);`,
     `const rows = readConfigGardenLedgerRows(${JSON.stringify(stateDir)}, reader);`,
     `sample(); globalThis.gc(); const retained = getHeapStatistics().used_heap_size - base;`,
     `console.log(JSON.stringify({ rows: rows.length, peakMb: (peak - base) / 1048576, retainedMb: retained / 1048576 }));`,
