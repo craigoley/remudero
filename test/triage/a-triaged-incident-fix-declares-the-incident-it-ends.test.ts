@@ -5,26 +5,21 @@
  * the fix loads, but no filing path wrote the field, so the row could never fire. Every incident the SRE lane sees
  * reaches a task one way: a feedback entry with origin `incident#<sha256>` that `rmd triage` files from. The triage
  * harness now stamps that fingerprint on each record the worker proposes for the entry, before the plan-load guard.
+ *
+ * Criterion 2 drives the real triageCommand, so it lives in test/triage-files-under-the-reserved-id.test.ts, an existing
+ * src/run-task.ts importer: this suite imports no run-task module and adds no importer to the affected-suite reach ratchet.
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { test } from "node:test";
 
 // NAMESPACE import: the W1-T15471 exports do not exist at the merge base, and a named import would fail the whole
 // file at load, which reads as "never ran" rather than as a red.
 import * as triage from "#src/lib/triage.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
-// Through the run-task test surface, so this suite adds no DIRECT src/run-task.ts importer to the reach ratchet.
-import { triageCommand } from "#test/helpers/run-task-test.js";
-import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import type { WorkerResult } from "#src/lib/worker.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
-import { originWithClone } from "#test/helpers/git-repo.js";
-import { withGhShim } from "#test/helpers/gh-shim.js";
 
 const FINGERPRINT = "0123456789abcdef".repeat(4);
 const FEEDBACK_ID = `incident-${FINGERPRINT.slice(0, 16)}`;
@@ -83,60 +78,5 @@ test("W1-T15471 criterion 1: a record triaged from an incident entry gains ends_
     assert.throws(() => triage.stampTriagedIncidentFixes(root, ["plan/tasks.d/W1-T8-dir.yaml"], { id: FEEDBACK_ID, origin: `incident#${FINGERPRINT}` }), { code: "EISDIR" });
   } finally {
     rmSync(root, { recursive: true, force: true });
-  }
-});
-
-function fakeWorker(text: string): WorkerResult {
-  return { sessionId: "S", costUsd: 0, numTurns: 1, text, blocks: [text], stderr: "", subtype: "success", isError: false,
-    apiError: false, effort: "high", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, totalCostUsd: 0,
-    billingMode: "subscription", verdict: "success", qualitySuspect: false, compactionEvents: [], childEnvKeys: [] } as unknown as WorkerResult;
-}
-
-test("W1-T15471 criterion 2: rmd triage of an incident entry pushes the proposed task declaring the incident it ends", async (t) => {
-  const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1t15471-home-`));
-  const configRoot = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1t15471-root-`));
-  const savedHome = process.env.HOME;
-  try {
-    mkdirSync(join(home, ".config", "remudero"), { recursive: true });
-    writeFileSync(join(home, ".config", "remudero", "config.json"),
-      JSON.stringify({ claudeBin: "/usr/bin/true", root: configRoot, installRoot: REPO_ROOT }, null, 2));
-    process.env.HOME = home;
-    // The checkout triageCommand worktrees from, at the path it resolves from this repository's own origin url.
-    const originUrl = execFileSync("git", ["-C", REPO_ROOT, "config", "--get", "remote.origin.url"], { encoding: "utf8" }).trim();
-    const repoDir = join(configRoot, "repos", originUrl.match(/[/:]([^/:]+)\/([^/]+?)(?:\.git)?$/)![2]!);
-    mkdirSync(dirname(repoDir), { recursive: true });
-    const fields = ["  repo: remudero", "  depends_on: []", "  type: implement", "  design: |", "    NO-INVARIANTS: synthetic fixture",
-      "  verify: auto", "  status: queued", "  attempts: 0"].join("\n");
-    const made = originWithClone(repoDir, { scope: t, seed: {
-      "plan/tasks.yaml": `- id: W1-T4\n  title: "a"\n${fields}\n`,
-      [`plan/feedback/${FEEDBACK_ID}.yaml`]: [`id: ${FEEDBACK_ID}`, "ts: '2026-12-01T00:00:00.000Z'", "raw: an incident fired",
-        "attachments: []", `origin: incident#${FINGERPRINT}`, "status: new", "proposal_pr: null", ""].join("\n"),
-    } });
-    const origin = made.origin;
-    made.clone.git("config", "user.name", "remudero-test");
-    made.clone.git("config", "user.email", "test@remudero.invalid");
-
-    let filed = "";
-    await withGhShim([{ when: "pulls?state=open", stdout: "[]" }, { when: "--method POST", exit: 1 }], () =>
-      withLiveWritesAllowed(() => triageCommand([FEEDBACK_ID], {
-        spawn: async (args: { cwd: string; prompt: string; tools?: string[] }) => {
-          if ((args.tools ?? []).length === 0) return fakeWorker("{}");
-          filed = /USE EXACTLY `(W\d+-T\d+)`/.exec(args.prompt)![1]!;
-          mkdirSync(join(args.cwd, "plan", "tasks.d"), { recursive: true });
-          writeFileSync(join(args.cwd, "plan", "tasks.d", `${filed}-fix.yaml`), record(filed, `feedback#${FEEDBACK_ID}`)
-            .replace("test/x.test.ts", "test/triage/a-triaged-incident-fix-declares-the-incident-it-ends.test.ts"));
-          return fakeWorker(`PROPOSED: file ${filed} for feedback#${FEEDBACK_ID}`);
-        },
-      })).catch(() => undefined)); // the PR steps after the push have no real backend here
-
-    assert.match(filed, /^W\d+-T\d+$/, "the worker was asked to file");
-    const branch = origin.git("for-each-ref", "--format=%(refname:short)", "refs/heads/run-*");
-    assert.notEqual(branch, "", "the triage pushed its run branch");
-    const pushed = origin.git("show", `${branch}:plan/tasks.d/${filed}-fix.yaml`);
-    assert.deepEqual(loadPlanFromYaml(pushed, "pushed.yaml").byId.get(filed)?.ends_incidents, [FINGERPRINT]);
-  } finally {
-    if (savedHome === undefined) delete process.env.HOME;
-    else process.env.HOME = savedHome;
-    for (const dir of [home, configRoot]) rmSync(dir, { recursive: true, force: true });
   }
 });
