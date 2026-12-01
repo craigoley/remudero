@@ -107,7 +107,10 @@ export function decideLoopOutcome(input: LoopDecisionInput): LoopDecision | unde
   // W1-T15403: no fixed round count. Once the other triggers are silent, the PR loops when another fix round is
   // expected to cost more worker time to merge than rebuilding the task (W1-T15388), over the whole lane's ledger.
   const economics = trigger === undefined && completed.size > 0
-    ? fixRoundEconomics(input.ledger, { completedRounds: completed.size, stallDepth: prStallDepth(input) }) : undefined;
+    ? fixRoundEconomics(input.ledger, { completedRounds: completed.size,
+      stallDepth: prStallDepth(input, currentCriteria === undefined ? failedClaims : new Set(currentCriteria.filter(c => !c.met).map(c => c.claim)),
+        reviewFailing) })
+    : undefined;
   if (economics?.decision === "restructure") trigger = "economics-restructure";
   if (!trigger) return undefined;
   const unmet = (currentCriteria ?? []).filter(c => !c.met);
@@ -131,13 +134,31 @@ export function decideLoopOutcome(input: LoopDecisionInput): LoopDecision | unde
 
 /**
  * W1-T15403: the PR's current stall depth as the fix rung prices it (W1-T15388): its completed rounds in a row on the
- * red its latest round was dispatched against, over the shadow's view of this PR's rows.
+ * red its NEXT round would be dispatched against, over the shadow's view of this PR's rows. That red is the PR's
+ * current one, in the fix rung's mode order (prompt-render.ts FIX_MODE_RULES: a merge conflict, then CI, then the
+ * review): never the latest dispatch's red, which a round that fixed CI or one claim has already left behind.
  */
-function prStallDepth(input: LoopDecisionInput): number {
+function prStallDepth(input: LoopDecisionInput, unmetClaims: ReadonlySet<string>, reviewFailing: boolean): number {
   const taskId = input.taskId ?? `PR-${input.prNumber}`;
   const ledger = shadowRowsOfPr(input.ledger, input.prUrl, taskId);
-  const latest = ledger.filter(row => row.step === "fix.dispatch" || row.step === "fix.retrigger").at(-1);
-  const currentRed = latest === undefined ? [] : economicsRedSet(latest);
+  const currentRed = nextRoundRed(input, ledger, unmetClaims, reviewFailing);
   const { rounds } = buildFixProgressInput({ taskId, prNumber: input.prNumber, headSha: input.headSha, currentRed, ledger }, economicsRedSet);
   return currentStallDepth(rounds, currentRed);
+}
+
+/**
+ * W1-T15403: the red the PR's next fix round would be dispatched against. The sweep passes the PR's merge and check
+ * states but not the conflicted files or failing check names, so a conflict or a CI red reads its names from this PR's
+ * latest dispatch of that mode; with none, the red is unknown and empty, which no completed round matches (depth 0).
+ * A green PR with a failing review is red on its unmet claims.
+ */
+function nextRoundRed(input: LoopDecisionInput, ledger: readonly Row[], unmetClaims: ReadonlySet<string>, reviewFailing: boolean): string[] {
+  const latestDispatch = (mode: string) => ledger.filter(row => row.step === "fix.dispatch" && row.mode === mode).at(-1);
+  const conflict = input.mergeClean ? undefined : latestDispatch("merge-conflict");
+  if (conflict !== undefined) return economicsRedSet(conflict);
+  if (!input.checksGreen) {
+    const ci = latestDispatch("ci-log");
+    return ci === undefined ? [] : economicsRedSet(ci);
+  }
+  return reviewFailing ? economicsRedSet({ mode: "reviewer-unmet", unmet_claims: [...unmetClaims] }) : [];
 }

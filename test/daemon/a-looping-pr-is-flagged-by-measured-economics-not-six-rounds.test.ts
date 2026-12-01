@@ -37,11 +37,19 @@ function lane(merged: number, closed: number) {
     { ts: ts(), step: "review.reviewer", run_id: "rv", worker_duration_ms: 10 * MIN },
   ];
 }
-const input = (ledger: Record<string, unknown>[]): LoopDecisionInput => ({ prNumber: 42, prUrl: URL, headSha: HEAD,
-  reviewState: "failure", checksGreen: true, mergeClean: true, changedFiles: ["src/lib/widget.ts"], ledger });
+const input = (ledger: Record<string, unknown>[], checksGreen = true): LoopDecisionInput => ({ prNumber: 42, prUrl: URL,
+  headSha: HEAD, reviewState: "failure", checksGreen, mergeClean: true, changedFiles: ["src/lib/widget.ts"], ledger });
+/** This PR's `k` completed rounds, each dispatched against unmet claim `claim`. */
+const ownReview = (k: number, claim: string) => Array.from({ length: k }, (_, i) => [
+  { ts: ts(), step: "fix.dispatch", pr_url: URL, pr_number: 42, round_id: `rv${claim}${i}`, mode: "reviewer-unmet", unmet_claims: [claim] },
+  { ts: ts(), step: "fix.done", pr_url: URL, pr_number: 42, round_id: `rv${claim}${i}`, worker_duration_ms: 6 * MIN },
+]).flat();
+const failingOnly = (claim: string) => ({ ...failing, decision_verdict: { state: "failure",
+  criteria: [{ claim: "A", met: claim !== "A", proof_exec: "executed_pass" }, { claim: "B", met: claim !== "B", proof_exec: "executed_pass" }] } });
 
 test("W1-T15403 criterion 1: a PR whose next round is expected to cost more than a rebuild loops on the economics trigger, with both expectations", () => {
-  const decision = decideLoopOutcome(input([...lane(10, 10), failing, ...own(4)]));
+  // The CI check "test" is still red after four rounds against it, so the next round is a fifth on the same red.
+  const decision = decideLoopOutcome(input([...lane(10, 10), failing, ...own(4)], false));
   assert.equal(decision?.trigger, "economics-restructure");
   assert.ok(decision!.expected_fix_ms! > decision!.expected_restructure_ms!);
   // A rebuild: a build and its review per merged build (3 of 4 merge), plus the lane's one fresh fix round (and its
@@ -52,7 +60,12 @@ test("W1-T15403 criterion 1: a PR whose next round is expected to cost more than
 test("W1-T15403 criterion 2: a PR whose next round is still likelier than a rebuild does not loop, whatever its round count", () => {
   // A lane where every PR merges after its first round: a deeper stall reads the deepest observed cell, which merged.
   assert.equal(decideLoopOutcome(input([...lane(20, 0), failing, ...own(1)])), undefined);
-  assert.equal(decideLoopOutcome(input([...lane(20, 0), failing, ...own(7)])), undefined, "seven rounds are not a trigger by count");
+  assert.equal(decideLoopOutcome(input([...lane(20, 0), failing, ...own(7)], false)), undefined, "seven rounds are not a trigger by count");
+  // The lane that prices a fifth round on one red above a rebuild (criterion 1) prices a FRESH red below it: four
+  // rounds fixed CI and the review now fails claim A, or rounds on claim A fixed it and the review now fails only B.
+  assert.equal(decideLoopOutcome(input([...lane(10, 10), failing, ...own(4)])), undefined, "CI is green: the next round is on claim A");
+  assert.equal(decideLoopOutcome(input([...lane(10, 10), failingOnly("A"), ...ownReview(4, "A"), failingOnly("B")])), undefined,
+    "the next round is on claim B, not the A the latest round was dispatched against");
 });
 
 test("W1-T15403 criterion 3: invariant:no-round-count-trigger — six or more rounds with no measured costs decide nothing", () => {
