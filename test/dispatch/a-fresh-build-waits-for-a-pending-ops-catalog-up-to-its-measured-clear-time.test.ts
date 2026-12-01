@@ -139,7 +139,7 @@ test("W1-T15197 criterion 1: pending holds measure through their next clear in t
     holdRow(HELD, -200, "still-pending"), `{"step":"${CLEARED}",`,
     JSON.stringify({ step: CLEARED, ts: "invalid", run_id: "still-pending" }),
   ];
-  assert.deepEqual(opsPendingHoldSpans(rows.reverse()), [200, 100, 100, 100]);
+  assert.deepEqual(opsPendingHoldSpans(rows.reverse()), [200, 100, 100, 300, 100]);
   assert.equal(opsPendingWaitDecision(100, 10, 109), "wait");
   assert.equal(opsPendingWaitDecision(100, 10, 110), "expired");
   assert.equal(opsPendingWaitDecision(0, 10, 10), "expired");
@@ -466,44 +466,54 @@ test("an ops catalog published during the tick read beats the public candidate",
   assert.ok(mergedReads.includes(true), "the composed catalog received its own merge eligibility read");
 });
 
-test("a catalog retry closes the interphase review clock from the previous tick", { timeout: 5_000 }, async () => {
-  let closed = false;
-  const wake = createSweepWakeSignal(false, {
-    setTimer: callback => closed ? undefined : setImmediate(callback),
-    clearTimer: handle => clearImmediate(handle as NodeJS.Immediate),
-  });
-  let composed = false;
-  let sentWake = false;
-  let projectingComposedCatalog = false;
-  let sweepsDuringProjection = 0;
-  try {
-    const result = await dispatch({
-      ops: () => composed ? COMPOSED : PENDING,
-      deps: {
-        sleep: () => nextTurn(),
-        checkStop: () => undefined,
-        sleepUntilSweepWake: wake.sleep,
-        acknowledgeSweepWake: wake.acknowledge,
-        sweep: async () => {},
-        sweepLight: async () => { if (projectingComposedCatalog) sweepsDuringProjection++; },
-        refreshMergedAsync: async currentPlan => {
-          if (currentPlan?.byId.has(OPS) && !sentWake) {
-            sentWake = true;
-            projectingComposedCatalog = true;
-            wake.wake();
-            await nextTurn();
-            projectingComposedCatalog = false;
-          }
-          composed = true;
-          return () => false;
-        },
-      },
+test("the composed tick services GitHub wakes through its existing review clock", { timeout: 5_000 }, async (t) => {
+  for (const stage of ["projection", "freshness"] as const) {
+    await t.test(stage, async () => {
+      const wake = createSweepWakeSignal(false, {
+        setTimer: callback => setImmediate(callback),
+        clearTimer: handle => clearImmediate(handle as NodeJS.Immediate),
+      });
+      let composed = false;
+      let projected = false;
+      let sentWake = false;
+      let reading = false;
+      let lightPassesDuringRead = 0;
+      let fullSweeps = 0;
+      const deliverWake = async () => {
+        sentWake = true;
+        reading = true;
+        wake.wake();
+        await nextTurn();
+        reading = false;
+      };
+      try {
+        const result = await dispatch({
+          ops: () => composed ? COMPOSED : PENDING,
+          deps: {
+            sleep: () => nextTurn(),
+            sleepUntilSweepWake: wake.sleep,
+            acknowledgeSweepWake: wake.acknowledge,
+            sweep: async () => { fullSweeps++; },
+            sweepLight: async () => { if (reading) lightPassesDuringRead++; },
+            refreshMergedAsync: async currentPlan => {
+              projected = currentPlan?.byId.has(OPS) ?? false;
+              if (projected && stage === "projection" && !sentWake) await deliverWake();
+              composed = true;
+              return () => false;
+            },
+            checkFreshness: async () => {
+              if (projected && stage === "freshness" && !sentWake) await deliverWake();
+              return { stale: false };
+            },
+          },
+        });
+        assert.deepEqual(result.starts.map(row => row.id), [OPS]);
+        assert.equal(lightPassesDuringRead, 1);
+        assert.equal(fullSweeps, 1);
+      } finally {
+        wake.close();
+      }
     });
-    assert.equal(sweepsDuringProjection, 0, "the discarded tick cannot sweep during the new tick's projection");
-    assert.deepEqual(result.starts.map(row => row.id), [OPS]);
-  } finally {
-    closed = true;
-    wake.close();
   }
 });
 
@@ -639,6 +649,46 @@ test("a refill projects a newly composed catalog instead of reusing the public m
         release();
       }
     });
+  }
+});
+
+test("a revoked composed refill re-offers public work without waiting for the next tick", { timeout: 5_000 }, async () => {
+  let observation: OpsTaskDispatchRead = PENDING;
+  let projectedOps = false;
+  let tick = 0;
+  const startsAt: { id: string; tick: number }[] = [];
+  let release!: () => void;
+  const sibling = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const result = await dispatch({
+      ops: () => observation,
+      resume: [RESUME, OTHER_RESUME], laneCount: 2, max: 3,
+      onStart: async id => {
+        startsAt.push({ id, tick });
+        if (id === RESUME) observation = COMPOSED;
+        if (id === OTHER_RESUME) await sibling;
+        if (id === PUBLIC) release();
+      },
+      onLog: (step, fields) => {
+        if (step === "daemon.tick") tick++;
+        if (step === HELD && fields.outcome === "selection_changed") release();
+      },
+      deps: {
+        refreshMergedAsync: async currentPlan => {
+          if (currentPlan?.byId.has(OPS)) {
+            projectedOps = true;
+            observation = OFF;
+          }
+          return id => projectedOps && id === RESUME;
+        },
+        refreshMergedForRefill: async () => id => id === RESUME,
+      },
+    });
+    assert.ok(projectedOps);
+    assert.deepEqual(result.starts.map(row => row.id), [RESUME, OTHER_RESUME, PUBLIC]);
+    assert.equal(startsAt.find(start => start.id === PUBLIC)?.tick, 1);
+  } finally {
+    release();
   }
 });
 

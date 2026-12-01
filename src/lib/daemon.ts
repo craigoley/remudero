@@ -6454,6 +6454,15 @@ export async function runDaemon(
     latest.outcome === "selected" && latest.source.outcome === "ok" &&
     latest.publicCommit === captured.publicCommit && latest.source.identityDigest === captured.source.identityDigest &&
     latest.source.opsCommit === captured.source.opsCommit;
+  const readRevokedOpsCatalog = (snapshot: Plan): OpsTaskDispatchRead | undefined => {
+    const captured = opsDispatchContexts.get(snapshot);
+    if (!captured) return;
+    const latest = readOpsDispatch(captured.publicPlan);
+    if (opsSelectionMatches(captured, latest)) return;
+    if (latest.outcome === "off") clearOpsDispatchHold();
+    else holdOpsDispatch(latest.outcome === "unavailable" ? latest.reason : "selection_changed", latest);
+    return latest;
+  };
   const opsAdmissionStillCurrent = (task: Task, snapshot: Plan): boolean => {
     const captured = opsDispatchContexts.get(snapshot);
     // A plan without a captured ops context is the unchanged public-only selection.
@@ -9633,8 +9642,8 @@ export async function runDaemon(
       if (publicMergedBeforeRefresh || !shouldRefreshOpsPendingWait(opsPendingHold)) return;
       const latest = captureOpsDispatchPlan(publicPlanForBatch);
       if (latest.plan === planForBatch) return;
+      // The current cycle still owns its review clock while the catalog projection settles.
       return (async () => {
-        await stopInterphaseReviewClock();
         publicMergedBeforeRefresh = isMerged;
         const mergedForCatalog = await tickTiming.probe("refreshMerged", () =>
           deps.refreshMergedAsync ? deps.refreshMergedAsync(latest.plan) : deps.refreshMerged(latest.plan));
@@ -9645,12 +9654,8 @@ export async function runDaemon(
     };
     const restorePublicTickCatalog = (): boolean => {
       if (!publicMergedBeforeRefresh) return false;
-      const captured = opsDispatchContexts.get(planForBatch);
-      if (!captured) return false;
-      const latest = readOpsDispatch(captured.publicPlan);
-      if (opsSelectionMatches(captured, latest)) return false;
-      if (latest.outcome === "off") clearOpsDispatchHold();
-      else holdOpsDispatch(latest.outcome === "unavailable" ? latest.reason : "selection_changed", latest);
+      const latest = readRevokedOpsCatalog(planForBatch);
+      if (!latest) return false;
       selectTickCatalog(publicPlanForBatch, publicMergedBeforeRefresh, latest);
       return true;
     };
@@ -10546,7 +10551,9 @@ export async function runDaemon(
         let refillContext: DispatchValueContext | undefined;
         let refillOpsPendingHold: typeof opsPendingHold;
         let refillPublicPlan = plan;
-        let composedRefillPlan: Plan | undefined;
+        let refillReselectionPlan: Plan | undefined;
+        let revalidateRefillCatalog = false;
+        let refillCatalogRevoked = false;
         let withheldForOps: Task | undefined;
         let boardUnreadable = false;
         let flowHold: ReturnType<typeof enforceBuildShare>["flowHold"];
@@ -10556,6 +10563,11 @@ export async function runDaemon(
         const expediteSelecting = expediteRefill !== undefined && reason === undefined;
         const decide = (snapshot: { plan: Plan; isMerged: MergedSet }, live: Awaited<ReturnType<typeof prefetchLive>> | undefined,
           closedRows: string | undefined): void => {
+          if (revalidateRefillCatalog && readRevokedOpsCatalog(snapshot.plan)) {
+            refillCatalogRevoked = true;
+            refillReselectionPlan = refillPublicPlan;
+            return;
+          }
           let openPrCount: number | undefined;
           try { openPrCount = timing.probe("openPrCount", () => deps.openPrCount?.()); } catch (e) { boardUnreadable = true; throw e; }
           const queueAdmission = timing.probe("readQueueAdmission", () => deps.readQueueAdmission?.());
@@ -10600,11 +10612,11 @@ export async function runDaemon(
           // The same row the tick path writes, for pool tasks only: an occupied lane's own deferral is not a refill's.
           const poolIds = new Set(pool.map((t) => t.id));
           for (const d of fits.serialized) if (poolIds.has(d.task)) log("dispatch.serialized", serializedLedgerPayload(d));
-          if (shouldRefreshOpsPendingWait(refillOpsPendingHold)) {
+          if (!refillCatalogRevoked && shouldRefreshOpsPendingWait(refillOpsPendingHold)) {
             const latest = captureOpsDispatchPlan(refillPublicPlan);
             refillOpsPendingHold = opsPendingHold;
             if (latest.plan !== snapshot.plan) {
-              composedRefillPlan = latest.plan;
+              refillReselectionPlan = latest.plan;
               return;
             }
           }
@@ -10644,9 +10656,9 @@ export async function runDaemon(
           prefetchLive(timing, refillPlan, isMerged).then((live) => decideWithClosed({ plan: refillPlan, isMerged }, live))
             .then(conclude, (e) => { readFailed(e); return conclude(); });
         const conclude = (): Task | undefined | Promise<Task | undefined> => {
-          if (composedRefillPlan) {
-            const latest = composedRefillPlan;
-            composedRefillPlan = undefined;
+          if (refillReselectionPlan) {
+            const latest = refillReselectionPlan;
+            refillReselectionPlan = undefined;
             return decideFromPlan(latest);
           }
           const review = reviewAfterSelection ? holdReviewPrecedence("lane-refill") : undefined;
@@ -10718,13 +10730,13 @@ export async function runDaemon(
           refillProposals.add(candidate);
           return candidate;
         };
-        const decideFromPlan = (composedPlan?: Plan): Task | undefined | Promise<Task | undefined> => {
+        const decideFromPlan = (selectedPlan?: Plan): Task | undefined | Promise<Task | undefined> => {
           try {
-            refillPublicPlan = plan;
+            if (selectedPlan === undefined) refillPublicPlan = plan;
             const pendingBeforeCapture = shouldRefreshOpsPendingWait(opsPendingHold) || shouldRefreshOpsPendingWait(batchOpsPendingHold);
-            const refillPlan = composedPlan ?? (deps.readOpsTaskDispatch
+            const refillPlan = selectedPlan ?? (deps.readOpsTaskDispatch
               ? timing.probe("captureOpsDispatchPlan", () => captureOpsDispatchPlan(refillPublicPlan).plan) : refillPublicPlan);
-            refillOpsPendingHold = composedPlan === undefined ? opsPendingHold : undefined;
+            refillOpsPendingHold = refillPlan === refillPublicPlan ? opsPendingHold : undefined;
             // W1-T5846: with the async port wired the merged set is read through it, never `refreshMerged`, whose
             // stale-generation fallback (W1-T5762) is a synchronous live read on the event loop. Only a deps
             // object that supplies no async port keeps the synchronous read, and its refill stays synchronous.
@@ -10732,8 +10744,8 @@ export async function runDaemon(
             deps.takeRefreshMergedPhases?.();
             deps.takeTickReadStages?.();
             // A public projection cannot answer merge eligibility for newly included ops tasks.
-            const needsComposedProjection = composedPlan !== undefined || (pendingBeforeCapture && refillPlan !== refillPublicPlan);
-            const refillRead = needsComposedProjection ? deps.refreshMergedAsync
+            revalidateRefillCatalog = refillPlan !== refillPublicPlan && (selectedPlan !== undefined || pendingBeforeCapture);
+            const refillRead = revalidateRefillCatalog ? deps.refreshMergedAsync
               : deps.refreshMergedAsync && (deps.refreshMergedForRefill ?? deps.refreshMergedAsync);
             if (refillRead) {
               return timing.probe("refreshMerged", () => refillRead(refillPlan)).then(

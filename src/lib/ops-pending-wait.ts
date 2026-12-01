@@ -23,15 +23,16 @@ export function opsPendingHoldSpans(lines: readonly string[]): number[] {
   const spans: number[] = [];
   for (const { at, runId, held, pending: pendingOutcome } of events.sort((a, b) => a.at - b.at)) {
     const starts = pending.get(runId);
-    if (held && pendingOutcome) {
+    if (held) {
+      if (!pendingOutcome) continue;
       if (starts) starts.push(at);
       else pending.set(runId, [at]);
       continue;
     }
-    if (!held && pendingOutcome && starts) {
+    if (pendingOutcome && starts) {
       for (const start of starts) spans.push(at - start);
     }
-    // A different hold replaces any pending episode without completing its measurement.
+    // A clear ends the recorded hold; only a pending clear supplies a sample.
     pending.delete(runId);
   }
   return spans;
