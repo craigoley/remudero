@@ -36,7 +36,7 @@ import { classifyReviewOutcome, DOWNGRADE_UNCLASSIFIED, recordedReviewVerdictLin
 import { type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
 import { observeAdmissionDisposition } from "../../lib/action-executor.js";
-import { listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords } from "../../lib/ledger-union.js";
+import { ledgerRowsFor, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords } from "../../lib/ledger-union.js";
 import { defaultGitRunnerAsync, visibleCriteria, type AcceptanceCriterion, DEFAULT_RISK, type TaskRisk } from "../../lib/plan.js";
 import { planDestinationRepository } from "../../lib/plan-destination.js";
 import { landReviewFindingsAsync, reviewFindingsRelPath, type LandFeedbackResult } from "../../lib/feedback-landing.js";
@@ -1883,16 +1883,17 @@ export async function runReview(host: ReviewCommandHost, args: {
       decisionDigest, hostedProofReceipt: hostedProofs.receipt,
     })).digest("hex");
   }
-  // W1-T15409: each verdict-flip tie-break withheld at this head and input asks for a FRESH sample, so the next review
-  // never replays an earlier sample's terminal decision in place of the third verdict the majority needs.
-  if (inputDigest !== undefined) {
-    const tiebreakRows = await readLedgerUnionRecords(dirname(args.ledgerPath), {
-      step: reviewerShadowStep("review.semantic_incomplete", args.shadow === true),
-    });
-    const tiebreaks = tiebreakRows.filter((row) => row.reason === VERDICT_FLIP_TIEBREAK && row.pr_url === prUrl && row.head_sha === headSha &&
-      row.review_input_digest === inputDigest && row.review_contract_digest === contractDigest).length;
-    if (tiebreaks > 0) decisionDigest = `v2:${createHash("sha256").update(`${decisionDigest}\0verdict-flip-tiebreak:${tiebreaks}`, "utf8").digest("hex")}`;
-  }
+  // W1-T15409: use the same archived and live samples for replay and voting. A withheld tie changes the
+  // digest so the next run judges a fresh sample even after rotation removes that tie from the live file.
+  const flipPrNumber = reviewPrNumber(prUrl);
+  const flipHoldStep = reviewerShadowStep("review.semantic_incomplete", args.shadow === true);
+  const priorVerdictFlipRows = inputDigest === undefined ? [] : (await ledgerRowsFor(dirname(args.ledgerPath), {
+    prNumbers: flipPrNumber === undefined ? undefined : [flipPrNumber],
+    steps: args.shadow ? [flipHoldStep] : ["review.posted", flipHoldStep],
+  })).rows.filter(row => row.pr_url === prUrl && row.head_sha === headSha && row.review_input_digest === inputDigest);
+  const tiebreaks = priorVerdictFlipRows.filter(row => row.step === flipHoldStep && row.reason === VERDICT_FLIP_TIEBREAK &&
+    row.review_contract_digest === contractDigest).length;
+  if (tiebreaks > 0) decisionDigest = `v2:${createHash("sha256").update(`${decisionDigest}\0verdict-flip-tiebreak:${tiebreaks}`, "utf8").digest("hex")}`;
   let planLintRetry: Parameters<typeof claimReviewDecision>[0]["planLintRetry"];
   let retryReuseFacts: ReviewReuseFacts | undefined;
   if (args.planLintRetryHead !== undefined && !args.shadow) {
@@ -2000,11 +2001,6 @@ export async function runReview(host: ReviewCommandHost, args: {
   let priorReviewSnapshot: ReturnType<typeof readLedgerLines> | undefined;
   // ledger-read-intent: live — stability uses the same live rows as the earlier-head prompt.
   const priorReviewRows = () => priorReviewSnapshot ??= readLedgerLines(args.ledgerPath);
-  let priorFlipSnapshot: Promise<Array<Record<string, unknown>>> | undefined;
-  // Unlike prompt/stability history, samples must survive production rotation: archives are part of the vote.
-  const priorVerdictFlipRows = () => priorFlipSnapshot ??= readLedgerUnionRecords(dirname(args.ledgerPath), {
-    step: ["review.posted", reviewerShadowStep("review.semantic_incomplete", args.shadow === true)],
-  });
 
   // Advisory semantic layer — a FRESH read-only reviewer (no session inheritance),
   // in a throwaway cwd so it cannot touch the worktree/diff under review.
@@ -2461,7 +2457,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   // card, 2026-11-30 14:51Z); while a criterion is tied, this sample is withheld so one more review runs.
   if (!suppressed && !args.shadow && args.ledgerPath && inputDigest !== undefined) {
     const mets = verdict.criteria.map((c) => c.met);
-    const flip = decideVerdictFlip(mets, verdictFlipSamples(await priorVerdictFlipRows(),
+    const flip = decideVerdictFlip(mets, verdictFlipSamples(priorVerdictFlipRows,
       { prUrl, headSha, inputDigest, contractDigest, count: mets.length }));
     if (flip.kind === "majority") verdict = { ...applyVerdictMajority(verdict, flip.met, flip.samples),
       verdictFlipMajority: { rawMet: mets, met: [...flip.met], samples: flip.samples } };
@@ -3011,17 +3007,11 @@ export async function runReview(host: ReviewCommandHost, args: {
   const comment = opsComment
     ? opsReviewCommentBody(verdict.state, task.acceptance ?? [], verdict.criteria)
     : parts.join("\n\n---\n\n");
-  // Ops comments expose acceptance text only. The marker belongs to non-ops comments; adding it
-  // to a first ops FAIL changed the original public comment shape (agreement-posts-unchanged).
-  // Normalize it during comparison so older marked comments remain compatible with this body.
-  const opsFailure = opsComment && verdict.state === "failure";
+  // Ops comments keep the acceptance-only body. Older marked ops comments compare by that same text.
   const body = opsComment ? comment : `${comment}\n\n${reviewWriterMarker(args.runId, inputDigest, codeSha)}`;
-  if (opsFailure) {
-    postReviewCommentGuarded(prUrl, body, { commitSha: headSha,
-      compareBody: value => value.replace(REVIEW_WRITER_MARKER, "").trimEnd() });
-  } else {
-    postReviewCommentGuarded(prUrl, body, { commitSha: headSha });
-  }
+  postReviewCommentGuarded(prUrl, body, { commitSha: headSha, ...(opsComment ? {
+    compareBody: value => REVIEW_WRITER_MARKER.test(value) ? value.replace(REVIEW_WRITER_MARKER, "").trimEnd() : value,
+  } : {}) });
   // W1-T63/P10-a: the console summary distinguishes a completed review from a
   // floor-only one (reviewer never attempted, or attempted but walled/failed).
   // W1-T65/P15: and now names how many criteria the FLOOR itself OBSERVED

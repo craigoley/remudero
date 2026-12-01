@@ -7582,7 +7582,7 @@ const metsOf = (verdict: unknown, count: number): boolean[] | undefined => {
   return met.every((m) => typeof m === "boolean") ? (met as boolean[]) : undefined;
 };
 
-/** The earlier samples of this verdict, oldest first, read from ledger rows (the same snapshot W1-T178 reads). */
+/** The earlier samples of this verdict, oldest first, from live and archived ledger rows. */
 export function verdictFlipSamples(rows: readonly Record<string, unknown>[],
   key: { prUrl: string; headSha: string; inputDigest: string; contractDigest: string; count: number }): boolean[][] {
   const samples: boolean[][] = [];
