@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn, spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -142,10 +142,19 @@ function workersFor(suites: readonly string[]): number {
 /** runSuitesShifted's own child (its batch, clock shift, judge and reporters), started at this test's priority with
  *  {@link workersFor} workers. OBSERVED 2026-11-27 (W1-T15078, #21093): the gardener's own run is niced and gets one worker
  *  on a loaded host, so a batch of suites ran one after another and outlasted the reviewer's proof bound. */
-const atTestPriority = (workers: number): NonNullable<NonNullable<Parameters<typeof runSuitesShifted>[3]>["execFile"]> => (command, args, options) => {
+const atTestPriority = (workers: number, taps: string[] = []): NonNullable<NonNullable<Parameters<typeof runSuitesShifted>[3]>["execFile"]> => (command, args, options) => {
   const child = unwrapLowPriority(command, args);
-  return execFileSync(child.file, testRunArgv(child.args, workers), options);
+  // spawnSync keeps the child's TAP on a red exit too; the throw is execFileSync's shape, which runShiftedChild reads.
+  const run = spawnSync(child.file, testRunArgv(child.args, workers), options as SpawnSyncOptionsWithStringEncoding);
+  taps.push(String(run.stdout ?? ""));
+  if (run.error) throw run.error;
+  if (run.status !== 0 || run.signal) throw Object.assign(new Error(`${child.file} exited ${run.status ?? run.signal}`), { status: run.status, signal: run.signal, stdout: run.stdout });
+  return run.stdout;
 };
+
+/** The `not ok` blocks of a shifted child's TAP, so a red shifted leg names the inner test and its error. */
+const failingBlocks = (taps: readonly string[]): string =>
+  taps.flatMap((tap) => tap.split(/\n(?=\s*(?:not )?ok \d+ - |# Subtest: )/).filter((block) => /^\s*not ok \d+ - /.test(block))).join("\n").slice(-6000);
 
 /** The listed suites at the real clock, in a child started BEFORE the shifted batch and written to a file (never a
  *  pipe the blocked event loop would leave full), with the shifted batch's worker count. */
@@ -181,18 +190,19 @@ async function assertGroupPassesNowAndInSevenDays(group: readonly (typeof LISTED
   assert.deepEqual(group.filter((file) => (census.populationByFile[file] ?? 0) > 0), [], `group ${k} holds no counted stamp`);
   mkdirSync(ADMISSION_DIR, { recursive: true });
   const admission = await admitStaticWorkAsync(`test:W1-T15072 shifted suites group ${k}`, { memoryBytes: RUN_PEAK_BYTES, dir: ADMISSION_DIR, log: () => {} });
+  const shiftedTaps: string[] = [];
   let real: Awaited<ReturnType<typeof realClockRun>>;
   let results: ReturnType<typeof runSuitesShifted>;
   try {
     const running = realClockRun(group);
-    results = runSuitesShifted(REPO_ROOT, group, 7, { execFile: atTestPriority(workersFor(group)) });
+    results = runSuitesShifted(REPO_ROOT, group, 7, { execFile: atTestPriority(workersFor(group), shiftedTaps) });
     real = await running;
   } finally {
     admission.release();
   }
   assert.equal(results.size, group.length, "every suite reported its own result");
   const failed = [...results].filter(([, r]) => "error" in r || !r.passed).map(([file, r]) => ("error" in r ? `${file}: ${r.error.message}` : file));
-  assert.deepEqual(failed, [], "every suite passes with Date.now shifted +7 days");
+  assert.deepEqual(failed, [], `every suite passes with Date.now shifted +7 days:\n${failingBlocks(shiftedTaps)}`);
   for (const [file, r] of results) if (!("error" in r)) assert.ok(r.tests > 0, `${file} ran named tests`);
   const { code, tap } = real;
   const count = (name: string) => Number(new RegExp(`^# ${name} (\\d+)$`, "m").exec(tap)?.[1] ?? NaN);
