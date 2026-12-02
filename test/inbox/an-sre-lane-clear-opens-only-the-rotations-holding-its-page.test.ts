@@ -63,15 +63,10 @@ test("W1-T15633 criterion 1: a warmed SRE-lane clear opens only the rotation hol
   const paths = await opened(() => escalateSreLaneUnresolvedCleared({ stateRoot: "/srv/a", instance: "core" }, f.ctx));
   assert.deepEqual(paths, [PAGE], "only the rotation whose manifest holds a page step is opened");
   assert.deepEqual(f.closed, [URL_A], "the page an archived row left open is closed");
-});
-
-test("W1-T15633 criterion 2: the clear answers as the full union read does", async (t) => {
-  const f = fleet(t);
   await escalateSreLaneUnresolvedCleared({ stateRoot: "/srv/a", instance: "core" }, f.ctx);
-  await escalateSreLaneUnresolvedCleared({ stateRoot: "/srv/a", instance: "core" }, f.ctx);
-  assert.deepEqual(f.closed, [URL_A], "a later cleared row is seen, so the second clear closes nothing");
+  assert.deepEqual(f.closed, [URL_A], "the live cleared row is seen, so a second clear closes nothing");
   const rows = await readLedgerUnionRecords(f.dir, { step: [SRE_LANE_UNRESOLVED_ESCALATED_STEP, SRE_LANE_UNRESOLVED_CLEARED_STEP] });
   assert.deepEqual(rows.map((r) => [r.step, r.state_root]), [
     [SRE_LANE_UNRESOLVED_ESCALATED_STEP, "/srv/a"], [SRE_LANE_UNRESOLVED_CLEARED_STEP, "/srv/a"],
-  ]);
+  ], "the full union read holds the same page and its one clear");
 });
