@@ -770,6 +770,10 @@ export interface CriterionVerdict {
    *  ledger-reconstructed placeholders in run-task.ts/sweep.ts need no update; {@link applyVerdictStability} falls
    *  back to `met`. */
   floorMet?: boolean;
+  /** W1-T15607: the reviewer judged this criterion unmet and its proof concluded nothing under load. The proof cannot
+   *  outweigh the reviewer, so {@link unmetReviewCriteria} counts it unmet: the review fails and the fix lane starts,
+   *  where a pending verdict waited on a re-review the saturated review lane never ran (#21425). */
+  reviewerUnmet?: true;
   /** W1-T12146: what the reviewer said before the proof overrode it; a RECORD only, never read by any verdict. Optional
    *  so older rows and the ledger-rebuilt criteria in run-task.ts/sweep.ts need no update. */
   preProofVerdict?: PreProofVerdict;
@@ -5515,12 +5519,15 @@ export function judgeCriterion(
     }
   }
   const clauseChars = !met && semantic === false ? clauseCutLength(semanticClause) : undefined;
+  // W1-T15607: a proof that concluded nothing under load cannot outweigh the reviewer's unmet; the floor is untouched.
+  const reviewerUnmet = semantic === false && (proofExec as ProofExecOutcome) === "inconclusive_load"; // set inside inconclusiveUnderLoad
 
   return {
     ...base, met, reason, proof_exec: proofExec, proof_skip: proofSkip, ...(loadError ? { loadError } : {}),
     ...(proofLoad !== undefined ? { load: proofLoad } : {}),
     ...(startFailure !== undefined ? { sandboxStartFailure: startFailure } : {}),
     ...(clauseChars !== undefined ? { clauseChars } : {}),
+    ...(reviewerUnmet ? { reviewerUnmet: true as const } : {}),
     ...(downgradeClass !== undefined ? { downgrade_class: downgradeClass } : {}),
     ...(followUp !== undefined ? { followUp } : {}),
     ...(reviewerUnavailable !== undefined ? { reviewerUnavailable } : {}),
@@ -9094,11 +9101,12 @@ export function proofConcludedNothing(outcome: ProofExecOutcome | undefined): bo
   return outcome === "inconclusive_load" || outcome === "sandbox_start_failed";
 }
 
-/** Publication and rollup report failures for applicable criteria whose proof could conclude. */
+/** Publication and rollup report failures for applicable criteria whose proof could conclude, and for a
+ *  load-inconclusive criterion the reviewer judged unmet (W1-T15607). */
 export function unmetReviewCriteria<
-  T extends Pick<CriterionVerdict, "met"> & Partial<Pick<CriterionVerdict, "proof_exec" | "notApplicableToFiling">>,
+  T extends Pick<CriterionVerdict, "met"> & Partial<Pick<CriterionVerdict, "proof_exec" | "notApplicableToFiling" | "reviewerUnmet">>,
 >(criteria: readonly T[]): T[] {
-  return criteria.filter(c => !c.met && !c.notApplicableToFiling && !proofConcludedNothing(c.proof_exec));
+  return criteria.filter(c => !c.met && !c.notApplicableToFiling && (!proofConcludedNothing(c.proof_exec) || c.reviewerUnmet === true));
 }
 
 /** The `reasons` array the `review.posted` line carries (W1-T1016): one per VISIBLE unmet criterion, plus a
