@@ -284,8 +284,31 @@ function sameTreeWithoutCodeRemedy(diff: GateRepairCompare, pair: CiFailurePair)
     typeof tree === "string" && /^[0-9a-f]{40}$/.test(tree) && tree === head?.commit?.tree?.sha;
 }
 
+/** W1-T15729: the repaired pairs an earlier pass read and found no evidence for, by {@link repairNoEvidenceKey}. */
+export const REPAIR_NO_EVIDENCE_FILE = "gate-gardener-repair-no-evidence.json";
+
+/** W1-T15729: a pair's red and green commits are immutable, and so is its compare; whether a suite is enrolled is
+ *  the rule set's, so the key carries the enrolled gates: a pass under another rule set reads the pair again. */
+export function repairNoEvidenceKey(rules: readonly GateRepairRule[], pair: CiFailurePair): string {
+  const enrolled = [...new Set(rules.map((rule) => rule.gate))].sort().join(",");
+  return [pair.gate, pair.producerKey ?? "", pair.redSha, pair.greenSha ?? "", enrolled].join("|");
+}
+
 export async function loadGateRepairObservations(rules: readonly GateRepairRule[], sources: GateDefuseSources = {},
-  log: GardenerDeps["log"] = () => {}): Promise<GateRepairObservation[]> {
+  log: GardenerDeps["log"] = () => {}, noEvidencePath?: string): Promise<GateRepairObservation[]> {
+  const known = (noEvidencePath !== undefined && existsSync(noEvidencePath) ? readJson(noEvidencePath) : {}) as Record<string, string>;
+  const learned: Record<string, string> = {};
+  try {
+    return await readGateRepairObservations(rules, sources, log, known, learned);
+  } finally {
+    if (noEvidencePath !== undefined && Object.keys(learned).length > 0) {
+      writeAtomic(noEvidencePath, JSON.stringify({ ...known, ...learned }, null, 2) + "\n");
+    }
+  }
+}
+
+async function readGateRepairObservations(rules: readonly GateRepairRule[], sources: GateDefuseSources,
+  log: GardenerDeps["log"], known: Readonly<Record<string, string>>, learned: Record<string, string>): Promise<GateRepairObservation[]> {
   const readJsonAsync = sources.ghJson ?? ((args: string[]) => ghJsonAsync(args));
   const readTextAsync = sources.ghText ?? ((args: string[]) => ghTextAsync(args));
   const repo = await readJsonAsync(["repo", "view", "--json", "nameWithOwner"]) as { nameWithOwner: string };
@@ -324,12 +347,18 @@ export async function loadGateRepairObservations(rules: readonly GateRepairRule[
     }
     const corpus = collectCiFailureCorpus({ prs: [{ number: pr.number, commits: corpusCommits }] });
     for (const pair of corpus.pairs.filter((pair) => pair.state === "repaired")) {
+      // W1-T15729: a pair an earlier pass found no evidence for gives the same answer: it is not read again.
+      const key = repairNoEvidenceKey(rules, pair);
+      if (known[key] !== undefined) continue;
       const comparePath = `${api}/compare/${pair.redSha}...${pair.greenSha}`;
+      const unavailable = (reason: string): void => {
+        learned[key] = reason;
+        log("gate.repair_evidence_unavailable", {
+          pr_number: pr.number, gate: pair.gate, red_sha: pair.redSha, green_sha: pair.greenSha,
+          reason, evidence_state: "unknown",
+        });
+      };
       const diff = await readComparison(comparePath) as GateRepairCompare;
-      const unavailable = (reason: string): void => log("gate.repair_evidence_unavailable", {
-        pr_number: pr.number, gate: pair.gate, red_sha: pair.redSha, green_sha: pair.greenSha,
-        reason, evidence_state: "unknown",
-      });
       const files = diff.files ?? [];
       if (files.length === 0) {
         if (!sameTreeWithoutCodeRemedy(diff, pair)) throw new Error(`gate repair diff unreadable for PR #${pr.number}`);
@@ -412,7 +441,7 @@ function falsePositiveInventory(deps: GardenerDeps, probes: GateProbes, sources:
 async function falsePositiveInventoryAsync(deps: GardenerDeps, probes: GateProbes, sources: GateDefuseSources): Promise<{ actions: GateGardenAction[]; tally: Outcome }> {
   if (!repairsAreWorthReading(deps, sources)) return NO_REPAIRS();
   const rules = falsePositiveRules(probes, sources);
-  const observations = sources.repairObservations?.() ?? await loadGateRepairObservations(rules, sources, deps.log);
+  const observations = sources.repairObservations?.() ?? await loadGateRepairObservations(rules, sources, deps.log, join(deps.stateDir, REPAIR_NO_EVIDENCE_FILE));
   if (!observations.length) return falsePositiveActions(deps, rules, observations, []);
   const open = sources.openOrigins?.() ??
     ((await (sources.ghJson ?? ((args: string[]) => ghJsonAsync(args)))(["pr", "list", "--state", "open", "--limit", "1000", "--json", "body"])) as Array<{ body: string }>)
