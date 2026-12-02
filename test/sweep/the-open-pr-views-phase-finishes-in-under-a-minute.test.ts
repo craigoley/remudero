@@ -67,19 +67,26 @@ function board(opts: { delayMs?: number } = {}) {
     if (single) return { ...row(Number(single[1])), mergeable: true, mergeable_state: "clean" };
     return [];
   };
+  /** Reads in flight now, and the most at once: overlap is what "run together" means, and it holds under any load. */
+  const inFlight = { now: 0, peak: 0 };
+  const held = async <T>(work: () => T): Promise<T> => {
+    inFlight.peak = Math.max(inFlight.peak, ++inFlight.now);
+    try {
+      if (opts.delayMs) await sleep(opts.delayMs);
+      return work();
+    } finally { inFlight.now -= 1; }
+  };
   const fetchAsync = async (args: string[]) => {
     const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
     reads.push(path);
-    if (opts.delayMs) await sleep(opts.delayMs);
-    return answer(path);
+    return held(() => answer(path));
   };
   const fetchCiFailureEvidenceAsync = async () => {
     evidenceReads.push("evidence");
-    if (opts.delayMs) await sleep(opts.delayMs);
-    return EVIDENCE;
+    return held(() => EVIDENCE);
   };
   return {
-    heads, runIds, failing, reviews, reads, evidenceReads, fetchAsync, fetchCiFailureEvidenceAsync,
+    heads, runIds, failing, reviews, reads, evidenceReads, fetchAsync, fetchCiFailureEvidenceAsync, inFlight,
     setBaseTip: (sha: string | undefined) => { baseTip = sha; },
     /** Reads that name one PR, after the list stage: everything but the list, its rollups and the base tip. */
     perPrReads: () => reads.filter((path) => /\/pulls\/\d+/.test(path)),
@@ -313,7 +320,10 @@ test("W1-T12530 criterion 4: the per-PR reads of one stage run together under th
     assert.equal(views.length, 25, "positive control: every PR was built");
     const serialMs = (b.reads.length + b.evidenceReads.length) * 200;
     assert.ok(b.perPrReads().length >= 25, `positive control: ${b.perPrReads().length} per-PR reads`);
-    assert.ok(elapsed < serialMs / 4, `${Math.round(elapsed)} ms against ${serialMs} ms serial`);
+    // More than 4 reads in flight at once: the factor the old wall-time check (elapsed < serial / 4) asked for, read as
+    // overlap instead of time. OBSERVED 2026-12-02 (#21416 flake-screen): the wall-time form failed with 8 screen copies
+    // on 4 cores, where load stretches wall time but not overlap. Operator card 2026-12-02 01:33Z: "Count overlapping reads".
+    assert.ok(b.inFlight.peak > 4, `${b.inFlight.peak} reads in flight at once (${Math.round(elapsed)} ms against ${serialMs} ms serial)`);
     assert.ok(waits >= b.perPrReads().length + 50, `every per-PR read waited on the pacer: ${waits}`);
   } finally { cleanup(); }
 });
