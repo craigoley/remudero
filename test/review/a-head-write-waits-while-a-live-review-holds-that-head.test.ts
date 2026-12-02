@@ -137,7 +137,7 @@ async function reviewWhile(root: string, ledgerPath: string, liveHead: string) {
     postReviewPending: async (opts) => {
       if (opts.standDownOnMovedHead === true) flagged++;
       if (liveHead === opts.sha) { posted++; return { posted: true }; }
-      return postReviewPending({ ...opts, fetchLifecycle: () => ({ merged: false, closed: false, headSha: liveHead }),
+      return postReviewPending({ ...opts, fetchLifecycle: () => ({ merged: false, closed: false, reviewInputHeadSha: liveHead }),
         post: () => { throw new Error("a moved head must post nothing"); } });
     },
     materialize: () => { throw new Error("the review must stand down before materializing"); },
