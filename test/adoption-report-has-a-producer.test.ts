@@ -320,7 +320,16 @@ test("the report is plain data — no pass/fail/ok/blocking field for anything t
     const report = runReport(checkoutDir, stateDir);
     assert.deepEqual(
       Object.keys(report).sort(),
-      ["findings", "shape4ListLastEdited", "shape4ListSize", "shape4Unmeasurable"].sort(),
+      [
+        "findings",
+        "shape4ListLastEdited",
+        "shape4ListSize",
+        "shape4Unmeasurable",
+        // W1-T15750: counts of symbol-no-caller findings by reach — data, not a verdict.
+        "symbolNoCallerOwnFileOnly",
+        "symbolNoCallerTestsOnly",
+        "symbolNoCallerUnnamed",
+      ].sort(),
       "no verdict-shaped field (ok/pass/fail/blocking) exists for a caller to gate on",
     );
     // A report with findings must not throw, exit non-zero, or otherwise behave as a failure —
@@ -542,6 +551,38 @@ test("SHAPE 3: an unreadable .github/workflows file degrades to empty text, neve
     );
   } finally {
     chmodSync(unreadable, 0o644);
+    rmSync(checkoutDir, { recursive: true, force: true });
+  }
+});
+
+test("W1-T15750 criterion 1: a symbol-no-caller finding names where the export is used and the report counts each reach", () => {
+  const checkoutDir = tmp("adoption-reach-");
+  const files: Record<string, string> = {
+    "src/lib/reach.ts": [
+      "export function usedHere(): number { return 1; }",
+      "export function testedOnly(): number { return 2; }",
+      "export function namedNowhere(): number { return 3; }",
+      "const local = usedHere();",
+    ].join("\n"),
+    "src/run-task.ts": "export {};\n",
+    "test/reach.test.ts": 'import { testedOnly } from "../src/lib/reach.js";\ntestedOnly();\n// namedNowhere is only a comment here\n',
+  };
+  for (const [rel, text] of Object.entries(files)) {
+    mkdirSync(join(checkoutDir, rel, ".."), { recursive: true });
+    writeFileSync(join(checkoutDir, rel), text);
+  }
+  const stateDir = join(checkoutDir, "state");
+  mkdirSync(stateDir, { recursive: true });
+  try {
+    const report = runReport(checkoutDir, stateDir);
+    const reach = new Map(findingsByShape(report, "symbol-no-caller").map((f) => [f.mechanism, f.reach]));
+    assert.equal(reach.get("usedHere"), "own-file", "an export its own module calls is own-file reach");
+    assert.equal(reach.get("testedOnly"), "tests", "an export only a test names is tests reach");
+    assert.equal(reach.get("namedNowhere"), "none", "a comment mention is no reach");
+    assert.equal(report.symbolNoCallerOwnFileOnly, 1);
+    assert.equal(report.symbolNoCallerTestsOnly, 1);
+    assert.equal(report.symbolNoCallerUnnamed, 1);
+  } finally {
     rmSync(checkoutDir, { recursive: true, force: true });
   }
 });

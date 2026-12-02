@@ -376,7 +376,11 @@ export interface AdoptionFinding {
   /** ISO ship date distinguishes backlog from failure; `"unknown"` means the git read failed. */
   shippedAt: string;
   detail: string;
+  /** symbol-no-caller only: where else it is named (W1-T15750). */
+  reach?: AdoptionSymbolReach;
 }
+
+export type AdoptionSymbolReach = "own-file" | "tests" | "none";
 
 /** Hand-written shape-4 predicate: no generic query proves "ever true". `ledgerLinePattern`
  * bounds the step; unparseable rows or rows lacking `field` are outside the population. */
@@ -425,6 +429,9 @@ export interface AdoptionReportResult {
   shape4ListLastEdited: string;
   /** Predicate ids the ledger union couldn't measure — never silently read as adopted. */
   shape4Unmeasurable: string[];
+  symbolNoCallerOwnFileOnly?: number;
+  symbolNoCallerTestsOnly?: number;
+  symbolNoCallerUnnamed?: number;
 }
 
 const ADOPTION_SKIP_DIR_NAMES = new Set(["node_modules", ".git", "dist", "build", "coverage"]);
@@ -715,6 +722,16 @@ function adoptionShipDateStore(opts: MeasurementCadenceReportOpts, checkoutDir: 
   };
 }
 
+const ADOPTION_REACH_DETAIL: Record<AdoptionSymbolReach, string> = {
+  "own-file": " (its own module uses it; only the export is unneeded)",
+  tests: " (only tests name it)",
+  none: "",
+};
+
+function adoptionTokens(text: string): string[] {
+  return text.match(/[A-Za-z_$][\w$]*/g) ?? [];
+}
+
 /** SHAPE 1 — symbol with no caller. Scans every `export function`/`export const` in `src/lib/**`
  *  (never `src/run-task.ts`, a wiring surface with exactly one caller by construction) and
  *  reports one with no reference outside its own definition, the same two shapes
@@ -725,15 +742,17 @@ function scanUnadoptedSymbols(
   shipDateFor: (checkoutDir: string, file: string, needle?: string) => string,
 ): AdoptionFinding[] {
   const EXPORT_DECL_RE = /^export\s+(?:async\s+)?function\s+(\w+)\s*\(|^export\s+const\s+(\w+)\s*=/gm;
-  // A `const` bound to a function value is still only adopted by a call — same rule as
-  // `export function`. Only a PLAIN value constant (an object, array, string, number, ...) gets
-  // the broader read-reference rule below, since it is never legitimately "called".
+  // A function-valued const, like `export function`, is adopted only by a call; a plain value const
+  // (object, array, string, number) by any read, since it is never called.
   const FUNCTION_VALUE_RE = /^\s*(?:async\s+)?(?:\(|function\b|[A-Za-z_$][\w$]*\s*=>)/;
   const findings: AdoptionFinding[] = [];
   const seen = new Set<string>();
   const sources = reachableAdoptionSources(corpus);
+  const testTokens = new Set(corpus.filter((f) => f.isTest).flatMap((f) => adoptionTokens(stripAdoptionText(f.text, true))));
   for (const file of corpus) {
     if (!file.rel.startsWith("src/lib/") || file.isTest) continue;
+    const ownTokens = new Map<string, number>();
+    for (const t of adoptionTokens(sources.executableText.get(file.rel) ?? stripAdoptionText(file.text, true))) ownTokens.set(t, (ownTokens.get(t) ?? 0) + 1);
     for (const m of file.text.matchAll(EXPORT_DECL_RE)) {
       const name = m[1] ?? m[2];
       if (!name) continue;
@@ -764,12 +783,15 @@ function scanUnadoptedSymbols(
         if (reached) break;
       }
       if (!reached) {
+        const reach: AdoptionSymbolReach =
+          (ownTokens.get(name) ?? 0) > 1 ? "own-file" : testTokens.has(name) ? "tests" : "none";
         findings.push({
           shape: "symbol-no-caller",
           mechanism: name,
           definedIn: file.rel,
           shippedAt: shipDateFor(checkoutDir, file.rel, name),
-          detail: `no reference to \`${name}\` outside its own definition in ${file.rel}`,
+          detail: `no reference to \`${name}\` outside its own definition in ${file.rel}${ADOPTION_REACH_DETAIL[reach]}`,
+          reach,
         });
       }
     }
@@ -967,11 +989,15 @@ function runAdoptionReport(opts: {
   }
   const shape4 = scanShape4Gates(opts.stateDir, opts.ledgerUnion);
   findings.push(...shape4.findings);
+  const reachCount = (reach: AdoptionSymbolReach) => findings.filter((f) => f.reach === reach).length;
   return {
     findings,
     shape4ListSize: ADOPTION_SHAPE4_PREDICATES.length,
     shape4ListLastEdited: ADOPTION_SHAPE4_LIST_LAST_EDITED,
     shape4Unmeasurable: shape4.unmeasurable,
+    symbolNoCallerOwnFileOnly: reachCount("own-file"),
+    symbolNoCallerTestsOnly: reachCount("tests"),
+    symbolNoCallerUnnamed: reachCount("none"),
   };
 }
 
