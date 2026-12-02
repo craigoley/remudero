@@ -224,26 +224,192 @@ const ISO_LITERAL = String.raw`["'\x60](\d{4}-\d{2}-\d{2}T[^"'\x60]*)["'\x60]`;
 const ANCHOR_RE = new RegExp(
   String.raw`^(?:${ISO_LITERAL}|Date\.parse\(\s*${ISO_LITERAL}\s*\)|new Date\(\s*${ISO_LITERAL}\s*\)(?:\.getTime\(\))?)\s*;?\s*(?://.*)?$`,
 );
-const UNIT_VALUE = String.raw`([\d_]+(?:\s*\*\s*[\d_]+)*)`;
+/** An initializer of names, digits and `+ - *` only: a unit, an alias or anchor arithmetic. */
+const EXPR_RE = /^[\w$]+(?:\s*[-+*]\s*[\w$]+)*$/;
+const MAX_ALIAS_HOPS = 8;
+const OPENERS = "([{";
+const CLOSERS = ")]}";
+/** A `(…) {` after one of these words is a statement head, not a function binding parameters. */
+const STATEMENT_HEADS = new Set(["if", "for", "while", "switch", "with", "return", "typeof", "await", "yield", "new", "in", "of", "else", "do", "void", "delete", "throw", "case"]);
 
+/** Blank string contents and escaped characters, keeping offsets, so only code shapes are parsed. */
+function maskStrings(line) {
+  let quote = "";
+  let escaped = false;
+  return line.split("").map((char) => {
+    if (escaped || char === "\\") {
+      escaped = !escaped;
+      return " ";
+    }
+    if (quote) return char === quote ? ((quote = ""), char) : " ";
+    return "\"'`".includes(char) ? ((quote = char), char) : char;
+  }).join("");
+}
+
+const braceStep = (depth, char) => (char === "{" ? depth + 1 : char === "}" ? Math.max(0, depth - 1) : depth);
+
+/** Brace depth at each line's start, and the lowest depth each line reaches (a block closing). */
 function braceDepthAt(lines) {
   const depths = [];
+  const minDepths = Array.from(lines, () => 0);
   let depth = 0;
   for (const line of lines) {
+    let lowest = depth;
     depths.push(depth);
-    // Fixture texts are source snippets; ignoring quoted braces keeps object literals harmless.
-    let quote = "";
-    let escaped = false;
     for (const char of line) {
-      if (escaped) { escaped = false; continue; }
-      if (char === "\\") { escaped = true; continue; }
-      if (quote) { if (char === quote) quote = ""; continue; }
-      if (char === "\"" || char === "'" || char === "`") { quote = char; continue; }
-      if (char === "{") depth += 1;
-      else if (char === "}") depth = Math.max(0, depth - 1);
+      depth = braceStep(depth, char);
+      lowest = Math.min(lowest, depth);
+    }
+    minDepths[depths.length - 1] = lowest;
+  }
+  return { depths, minDepths };
+}
+
+/** The depth at `col`, and whether the rest of the line closes that block. */
+function scopeAt(masked, startDepth, col) {
+  let depth = startDepth;
+  for (let i = 0; i < col; i += 1) depth = braceStep(depth, masked[i]);
+  let lowest = depth;
+  for (let i = col, d = depth; i < masked.length; i += 1) {
+    d = braceStep(d, masked[i]);
+    lowest = Math.min(lowest, d);
+  }
+  return { depth, closes: lowest < depth };
+}
+
+function closingIndex(masked, open) {
+  for (let i = open, nesting = 0; i < masked.length; i += 1) {
+    if (OPENERS.includes(masked[i])) nesting += 1;
+    else if (CLOSERS.includes(masked[i]) && --nesting === 0) return i;
+  }
+  return masked.length;
+}
+
+/** Where an initializer starting at `start` ends: a top-level `,`/`;`, an unmatched closer, or EOL. */
+function expressionEnd(masked, start) {
+  for (let i = start, nesting = 0; i < masked.length; i += 1) {
+    const char = masked[i];
+    if (OPENERS.includes(char)) nesting += 1;
+    else if (CLOSERS.includes(char)) { if (--nesting < 0) return i; }
+    else if (nesting === 0 && (char === "," || char === ";")) return i;
+  }
+  return masked.length;
+}
+
+/** Every `const`/`let`/`var` declarator on a line; only an initialized `const` can be fixed. */
+function* declarationsOn(line, masked) {
+  for (const keyword of masked.matchAll(/\b(const|let|var)\s+/g)) {
+    // A `for (` head's declaration is scoped to its loop: parameterBindings records it.
+    if (/\bfor(?:\s+await)?\s*\(\s*$/.test(masked.slice(0, keyword.index))) continue;
+    const kind = keyword[1] === "const" ? "const" : "let";
+    let at = keyword.index + keyword[0].length;
+    while (at < masked.length) {
+      const rest = masked.slice(at);
+      let end;
+      const pattern = /^\s*[{[]/.exec(rest);
+      if (pattern !== null) {
+        const open = at + pattern[0].length - 1;
+        const close = closingIndex(masked, open);
+        for (const name of masked.slice(open, close).matchAll(/[A-Za-z_$][\w$]*/g)) yield { name: name[0], col: open, kind: "let" };
+        end = expressionEnd(masked, close + 1);
+      } else {
+        const assigned = /^\s*([A-Za-z_$][\w$]*)\s*(?::[^=;,()]+?)?=(?![=>])\s*/.exec(rest);
+        const declarator = assigned ?? /^\s*([A-Za-z_$][\w$]*)/.exec(rest);
+        if (!declarator) break;
+        const start = at + declarator[0].length;
+        end = expressionEnd(masked, start);
+        yield {
+          name: declarator[1],
+          col: at + declarator[0].indexOf(declarator[1]),
+          kind: assigned ? kind : "let",
+          initializer: assigned ? line.slice(start, end).trim() : undefined,
+        };
+      }
+      if (masked[end] !== ",") break;
+      at = end + 1;
     }
   }
-  return depths;
+}
+
+function* splitTopLevel(text) {
+  let nesting = 0, from = 0;
+  for (const [i, char] of text.split("").entries()) {
+    if (OPENERS.includes(char) || char === "<") nesting += 1;
+    else if (CLOSERS.includes(char) || (char === ">" && text[i - 1] !== "=")) nesting -= 1;
+    else if (char === "," && nesting === 0) {
+      yield text.slice(from, i);
+      from = i + 1;
+    }
+  }
+  yield text.slice(from);
+}
+
+/** The names a parameter list binds; a destructured one over-collects, which only skips reads. */
+function parameterNames(params) {
+  return [...splitTopLevel(params)].flatMap((part) => {
+    const head = part.trim().replace(/^\.\.\./, "");
+    if (/^[{[]/.test(head)) return [...head.matchAll(/[A-Za-z_$][\w$]*/g)].map((match) => match[0]);
+    const name = /^(?:(?:public|private|protected|readonly|override)\s+)*([A-Za-z_$][\w$]*)/.exec(head)?.[1];
+    return name ? [name] : [];
+  });
+}
+
+/** The last line of a body starting at (line, col): a `{…}` block, or an expression body that ends
+ *  at a `,`/`;` or closer at its own level, or at the end of a line it has content on. */
+function bodyEndLine(maskedLines, line, col) {
+  let nesting = 0, seen = false;
+  for (let l = line; l < maskedLines.length; l += 1) {
+    const text = maskedLines[l];
+    for (let i = l === line ? col : 0; i < text.length; i += 1) {
+      const char = text[i];
+      if (OPENERS.includes(char)) nesting += 1;
+      else if (CLOSERS.includes(char)) { if (--nesting <= 0) return l; }
+      else if (nesting === 0 && (char === "," || char === ";")) return l;
+      if (!/\s/.test(char)) seen = true;
+    }
+    if (nesting === 0 && seen) return l;
+  }
+  return maskedLines.length - 1;
+}
+
+/** Function, method, catch and loop-head bindings with the lines they cover, across lines. */
+function* parameterBindings(maskedLines) {
+  const code = maskedLines.join("\n");
+  // Offsets of each line's first character in `code`; the trailing entry is past the end.
+  const starts = [0];
+  for (const line of maskedLines) starts.push(starts.at(-1) + line.length + 1);
+  const lineOf = (pos) => starts.findLastIndex((start) => start <= pos);
+  const bind = (names, headPos, bodyPos) => {
+    if (names.length === 0) return [];
+    const bodyLine = lineOf(bodyPos);
+    const end = bodyEndLine(maskedLines, bodyLine, bodyPos - starts[bodyLine]);
+    return names.map((name) => ({ name, index: lineOf(headPos), end }));
+  };
+  for (let i = 0, opens = []; i < code.length; i += 1) {
+    if (code[i] === "(") opens.push(i);
+    if (code[i] !== ")" || opens.length === 0) continue;
+    const open = opens.pop();
+    let next = i + 1;
+    while (next < code.length && /\s/.test(code[next])) next += 1;
+    const prefix = code.slice(Math.max(0, open - 80), open);
+    if (/\bfor(?:\s+await)?\s*$/.test(prefix)) {
+      const loop = /^\s*(?:const|let|var)\s+([\s\S]*?)(?:\s+(?:of|in)\b|=|;)/.exec(code.slice(open + 1, i));
+      if (loop) yield* bind(parameterNames(loop[1]), open, next);
+      continue;
+    }
+    if (code[next] !== ":" && code[next] !== "=" && code[next] !== "{") continue;
+    const after = /^\s*(?::[^=;{}()]*?)?(=>|\{)\s*/.exec(code.slice(i + 1, i + 241));
+    if (after === null) continue;
+    if (after[1] === "{") {
+      const head = /([A-Za-z_$][\w$]*)\s*(?:<[^<>()]*>)?\s*$/.exec(prefix)?.[1];
+      if (!head || STATEMENT_HEADS.has(head)) continue;
+    }
+    const bodyPos = i + 1 + (after[1] === "{" ? after[0].lastIndexOf("{") : after[0].length);
+    yield* bind(parameterNames(code.slice(open + 1, i)), open, bodyPos);
+  }
+  for (const arrow of code.matchAll(/(?<![\w$.:]\s*)\b([A-Za-z_$][\w$]*)\s*=>\s*/g)) {
+    yield* bind([arrow[1]], arrow.index, arrow.index + arrow[0].length);
+  }
 }
 
 /** Remove JavaScript comments without changing offsets, so comment text cannot invent bindings. */
@@ -295,93 +461,93 @@ function codeWithoutComments(lines) {
   });
 }
 
-function parameterShadows(lines) {
-  const shadows = [];
-  for (let i = 0; i < lines.length; i += 1) {
-    // Test helpers commonly extract an inline callback into an arrow function. Treat those
-    // parameters as lexical bindings too; otherwise an outer fixed stamp leaks into the helper.
-    const declaration = /\bfunction\b[^({]*\(([^)]*)\)\s*\{|\(([^)]*)\)\s*=>\s*\{/.exec(lines[i]);
-    if (!declaration) continue;
-    const paramsText = declaration[1] ?? declaration[2];
-    const params = paramsText.split(",").map((part) => /^\s*([A-Za-z_$][\w$]*)/.exec(part)?.[1]).filter(Boolean);
-    if (!params.length) continue;
-    let depth = 0;
-    let end = i;
-    for (; end < lines.length; end += 1) {
-      for (const char of lines[end]) {
-        if (char === "{") depth += 1;
-        else if (char === "}") depth -= 1;
-      }
-      if (depth === 0) break;
-    }
-    for (const name of params) shadows.push({ name, start: i, end });
-  }
-  return shadows;
-}
-
-function valueInScope(binding, index, depth, depths) {
-  return binding.index < index && binding.depth <= depth &&
-    (binding.endDepth === undefined || depths[index] <= binding.endDepth);
-}
-
-/** Clock bindings in source order and file-level numeric units (`DAY = 86_400_000`). */
+/** Every binding in the file with the lines it is visible on. A name resolves to its nearest binding
+ *  visible at the read; a parameter, `let`, loop or destructured binding is never a fixed instant. */
 export function fileClockConstants(text) {
+  let built;
+  // Parsed on the first named read only: most fixture files never make one.
+  return {
+    get anchors() { return (built ??= parseBindings(text)).anchors; },
+    get minDepths() { return (built ??= parseBindings(text)).minDepths; },
+  };
+}
+
+function parseBindings(text) {
+  const codeLines = codeWithoutComments(text.split("\n"));
+  const masked = codeLines.map(maskStrings);
+  const { depths, minDepths } = braceDepthAt(masked);
+  // Every binding of each name, in source order; `visibleBinding` picks the one a read sees.
   const anchors = new Map();
-  const units = new Map();
-  const lines = text.split("\n");
-  const codeLines = codeWithoutComments(lines);
-  const depths = braceDepthAt(codeLines);
-  const shadows = parameterShadows(codeLines);
+  const add = (binding) => anchors.set(binding.name, [...(anchors.get(binding.name) ?? []), binding]);
   for (const [index, line] of codeLines.entries()) {
-    // Find each declarator independently, including declarations after a comma on the same line.
-    const declarations = [...line.matchAll(/(?:^|\bconst\s+|,)\s*([A-Za-z_$][\w$]*)\s*(?::\s*number\s*)?=\s*/g)];
-    for (const declaration of declarations) {
-      const name = declaration[1];
-      const start = declaration.index + declaration[0].length;
-      const rest = line.slice(start);
-      const end = rest.search(/,(?=\s*[A-Za-z_$][\w$]*\s*(?::\s*number\s*)?=)|;|$/);
-      const initializer = (end < 0 ? rest : rest.slice(0, end)).trim();
-      const anchor = ANCHOR_RE.exec(initializer);
+    for (const { name, col, kind, initializer } of declarationsOn(line, masked[index])) {
+      const binding = { name, index, kind, ...scopeAt(masked[index], depths[index], col) };
+      const anchor = kind === "const" && initializer !== undefined ? ANCHOR_RE.exec(initializer) : null;
       const ms = anchor ? Date.parse(anchor[1] ?? anchor[2] ?? anchor[3]) : NaN;
-      const binding = { index, depth: depths[index], ms };
-      const bindings = anchors.get(name) ?? [];
-      bindings.push(binding);
-      anchors.set(name, bindings);
-      const unit = new RegExp(`^${UNIT_VALUE}$`).exec(initializer);
-      if (unit) {
-        const values = units.get(name) ?? [];
-        values.push({ index, depth: depths[index], value: unit[1].split("*").reduce((acc, n) => acc * Number(n.trim().replace(/_/g, "")), 1) });
-        units.set(name, values);
-      }
+      if (Number.isFinite(ms)) binding.ms = ms;
+      else if (!anchor && kind === "const" && EXPR_RE.test(initializer ?? "")) binding.expr = initializer.replace(/\s+/g, "");
+      add(binding);
     }
   }
-  return { anchors, units, depths, shadows };
+  for (const param of parameterBindings(masked)) add({ ...param, kind: "param" });
+  return { anchors, depths, minDepths };
+}
+
+function bindingVisible(binding, index, minDepths) {
+  if (binding.kind === "param") return binding.index <= index && index <= binding.end;
+  if (binding.index >= index) return false;
+  if (binding.closeLine === undefined) {
+    binding.closeLine = binding.closes ? binding.index : Infinity;
+    for (let k = binding.index + 1; binding.closeLine === Infinity && k < minDepths.length; k += 1) {
+      if (minDepths[k] < binding.depth) binding.closeLine = k;
+    }
+  }
+  return index <= binding.closeLine;
+}
+
+/** The nearest binding of `name` visible at line `index`; on one line a non-`const` binding wins. */
+function visibleBinding(constants, name, index) {
+  return (constants.anchors.get(name) ?? [])
+    .filter((binding) => bindingVisible(binding, index, constants.minDepths))
+    .reduce((nearest, binding) => (!nearest || binding.index > nearest.index ||
+      (binding.index === nearest.index && binding.kind !== "const") ? binding : nearest), undefined);
+}
+
+function anchorValue(name, index, constants, hops) {
+  const binding = visibleBinding(constants, name, index);
+  if (binding?.kind !== "const") return undefined;
+  if (binding.ms !== undefined) return binding.ms;
+  return binding.expr !== undefined && hops < MAX_ALIAS_HOPS ? evaluate(binding.expr, constants, binding.index, hops + 1) : undefined;
+}
+
+function unitValue(name, index, constants, hops) {
+  const binding = visibleBinding(constants, name, index);
+  if (binding?.kind !== "const" || binding.expr === undefined || hops >= MAX_ALIAS_HOPS) return undefined;
+  return product(binding.expr, constants, binding.index, hops + 1);
+}
+
+function product(term, constants, index, hops) {
+  const factors = term.split("*").map((factor) =>
+    /^\d[\d_]*$/.test(factor) ? Number(factor.replace(/_/g, "")) : unitValue(factor, index, constants, hops));
+  return factors.includes(undefined) ? undefined : factors.reduce((acc, factor) => acc * factor, 1);
+}
+
+function evaluate(expr, constants, index, hops) {
+  const tokens = expr.replace(/\s+/g, "").match(/^([A-Za-z_$][\w$]*)((?:[+-][\w$*]+)*)$/);
+  let total = tokens ? anchorValue(tokens[1], index, constants, hops) : undefined;
+  if (total === undefined) return undefined;
+  for (const [, sign, term] of tokens[2].matchAll(/([+-])([\w$*]+)/g)) {
+    const value = product(term, constants, index, hops);
+    if (value === undefined) return undefined;
+    total += sign === "-" ? -value : value;
+  }
+  return Number.isFinite(total) ? total : undefined;
 }
 
 /** `ANCHOR`, `ANCHOR - DAY`, `ANCHOR - 30 * DAY + 2 * HOUR`, `ANCHOR - 60_000`: the ms value, or
  *  undefined for anything else (a call, a dynamic binding, an unknown unit). */
-export function resolveAnchorExpr(expr, { anchors, units }, index) {
-  const tokens = expr.replace(/\s+/g, "").match(/^([A-Za-z_$][\w$]*)((?:[+-][\w$*]+)*)$/);
-  if (!tokens) return undefined;
-  const depth = arguments[1]?.depths?.[index] ?? 0;
-  const shadows = arguments[1]?.shadows ?? [];
-  if (shadows.some((shadow) => shadow.name === tokens[1] && shadow.start < index && index <= shadow.end)) return undefined;
-  const anchor = anchors.get(tokens[1])?.filter((binding) => valueInScope(binding, index, depth, arguments[1]?.depths ?? [])).at(-1);
-  if (!anchor || Number.isNaN(anchor.ms)) return undefined;
-  let total = anchor.ms;
-  for (const [, sign, term] of tokens[2].matchAll(/([+-])([\w$*]+)/g)) {
-    let value = 1;
-    for (const factor of term.split("*")) {
-      if (/^[\d_]+$/.test(factor)) value *= Number(factor.replace(/_/g, ""));
-      else {
-        const unit = units.get(factor)?.filter((binding) => valueInScope(binding, index, depth, arguments[1]?.depths ?? [])).at(-1);
-        if (!unit) return undefined;
-        value *= unit.value;
-      }
-    }
-    total += sign === "-" ? -value : value;
-  }
-  return total;
+export function resolveAnchorExpr(expr, constants, index) {
+  return evaluate(expr, constants, index, 0);
 }
 
 function namedStampRe(field) {
@@ -403,9 +569,8 @@ function inheritanceStampKey(stampText) {
 export function stampsOnLine(line, row, constants, index) {
   const literal = stampRe(row.field).exec(line);
   if (literal) return [literal[1]];
-  if (!constants?.anchors.size) return [];
   const value = namedStampRe(row.field).exec(line);
-  if (!value) return [];
+  if (!value || !constants) return [];
   const ms = resolveAnchorExpr(value[1] ?? value[2] ?? value[3], constants, index);
   const date = new Date(ms);
   return Number.isNaN(date.getTime()) ? [] : [date.toISOString()];

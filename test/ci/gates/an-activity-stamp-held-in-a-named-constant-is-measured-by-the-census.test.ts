@@ -51,7 +51,12 @@ const BEFORE_20913 = [
 const NOW = Date.parse("2026-11-25T00:00:00Z");
 const STALE_DAYS = 14;
 const DAY = 86_400_000;
+const HOUR_MS = 3_600_000;
 const CROSSING = Date.parse("2026-11-28T16:41:24.000Z");
+/** The same instant before a constant extraction: an inline seconds-only literal, as a base commit holds it. */
+const LITERAL_BASE = BEFORE_21233
+  .replace('const STAMP = "2026-11-14T16:41:24.000Z";\n', "")
+  .replace("updated_at: STAMP", 'updated_at: "2026-11-14T16:41:24Z"');
 
 function scan(text: string, opts: { file?: string; now?: number; thresholdDays?: number; marginDays?: number; base?: string } = {}) {
   const { file = FILE, now = NOW, thresholdDays = STALE_DAYS, marginDays, base } = opts;
@@ -74,12 +79,16 @@ test("W1-T15284 criterion 1: the historical sweep stamps cross at their policy a
   assert.deepEqual(locations(shorterPolicy.alreadyExpired), [[FILE, 3, "updated_at", Date.parse("2026-11-24T16:41:24.000Z")]]);
   assert.deepEqual(shorterPolicy.reported, []);
 
-  const secondsOnlyBase = BEFORE_21233
-    .replace('const STAMP = "2026-11-14T16:41:24.000Z";\n', "")
-    .replace("updated_at: STAMP", 'updated_at: "2026-11-14T16:41:24Z"');
-  const inherited = scan(BEFORE_21233, { base: secondsOnlyBase });
-  assert.deepEqual(inherited.reported.map((row) => row.inherited), [true]);
+  const identical = scan(BEFORE_21233, { base: BEFORE_21233 });
+  assert.deepEqual(identical.reported.map((row) => [row.line, row.inherited]), [[3, true]]);
+  assert.equal(isBlocked(identical), false);
+
+  // A routine extraction of an inline literal into a constant keeps the instant, so the stamp stays the base's.
+  const inherited = scan(BEFORE_21233, { base: LITERAL_BASE });
+  assert.deepEqual(inherited.reported.map((row) => [row.line, row.inherited]), [[3, true]]);
   assert.equal(isBlocked(inherited), false);
+  const moved = scan(BEFORE_21233, { base: LITERAL_BASE.replace("16:41:24Z", "16:41:25Z") });
+  assert.deepEqual(moved.reported.map((row) => row.inherited), [false], "a different instant on the base is not inherited");
 
   const other = scan(BEFORE_20913, { file: OTHER_FILE });
   const otherCrossing = Date.parse("2026-11-28T16:53:54.000Z");
@@ -121,6 +130,25 @@ test("W1-T15284 criterion 2: every aged field resolves named stamps with the nea
       [14, row.field, Date.parse(second) + offset - 2 * 3_600_000, true],
     ], row.field);
   }
+});
+
+test("W1-T15284 criterion 2: a local unit built from another unit, and an anchor derived from an anchor, resolve", () => {
+  const result = scan([
+    "const caseWithChains = () => {",
+    "  const MINUTE = 60_000;",
+    "  const HOUR = 60 * MINUTE;",
+    '  const T0 = Date.parse("2026-11-14T16:41:24.000Z");',
+    "  const EARLIER = T0 - 2 * HOUR;",
+    "  return [",
+    "    { updated_at: new Date(T0 - 2 * HOUR).toISOString() },",
+    "    { updated_at: EARLIER },",
+    "  ];",
+    "};",
+  ].join("\n"));
+  assert.deepEqual(locations(result.reported), [
+    [FILE, 7, "updated_at", CROSSING - 2 * HOUR_MS],
+    [FILE, 8, "updated_at", CROSSING - 2 * HOUR_MS],
+  ]);
 });
 
 test("W1-T15284 criterion 3: only fixed, resolvable stamps are measured and exemptions still apply", () => {
@@ -165,20 +193,69 @@ test("W1-T15284 criterion 3: only fixed, resolvable stamps are measured and exem
   assert.deepEqual(locations(result.exempt), [[FILE, 17, "updated_at", CROSSING], [FILE, 19, "updatedAt", CROSSING]]);
 });
 
-test("W1-T15284 criterion 4: the near-crossing verdict controls charging an inherited sweep stamp", () => {
-  for (const survivesShift of [false, true]) {
-    const result = scan(BEFORE_21233, { now: CROSSING - 0.5 * DAY, base: BEFORE_21233 });
-    assert.deepEqual(result.reported.map((row) => [row.inherited, row.daysLeft]), [[true, 0.5]]);
-    assert.equal(isBlocked(result), false);
-    const calls: Array<[string[], number]> = [];
-    proveNearCrossings(result.reported, (files, days) => {
-      calls.push([files, days]);
-      const passed = days === DEFUSE_CONTROL_SHIFT_DAYS || survivesShift;
-      return new Map(files.map((file) => [file, { passed, pass: Number(passed), tests: 1 }]));
-    }, DEFUSE_CONTROL_SHIFT_DAYS);
-    assert.deepEqual(calls, [[[FILE], DEFUSE_CONTROL_SHIFT_DAYS], [[FILE], 2]]);
-    assert.deepEqual(result.reported.map((row) => row.verification?.verdict), [survivesShift ? "shifted_passed" : "confirmed"]);
-    assert.equal(isBlocked(result), !survivesShift);
+test("W1-T15284 criterion 3: a parameter, let, loop, catch or closed-block binding never resolves to an outer constant", () => {
+  const result = scan([
+    'const STAMP = "2026-11-14T16:41:24.000Z";',
+    "const viaExpression = (STAMP: string) => ({ updated_at: STAMP });",
+    "const viaBareArrow = STAMP => ({",
+    "  updated_at: STAMP,",
+    "});",
+    "function multiLine(",
+    "  STAMP: string,",
+    ") {",
+    "  return { updated_at: STAMP };",
+    "}",
+    "const destructured = ({ STAMP }: { STAMP: string }) => {",
+    "  return { updated_at: STAMP };",
+    "};",
+    "const fromLet = () => {",
+    '  let STAMP = "2026-11-14T16:41:24.000Z";',
+    "  STAMP = new Date().toISOString();",
+    "  return { updated_at: STAMP };",
+    "};",
+    "for (const STAMP of liveStamps) {",
+    "  rows.push({ updated_at: STAMP });",
+    "}",
+    "const siblings = () => {",
+    "  {",
+    '    const at = "2026-11-14T16:41:24.000Z";',
+    "  }",
+    "  return { updated_at: at };",
+    "};",
+    "class Fixture {",
+    "  row(STAMP: string) {",
+    "    return { updated_at: STAMP };",
+    "  }",
+    "}",
+    "try { run(); } catch (STAMP) {",
+    "  rows.push({ updated_at: STAMP });",
+    "}",
+    "const outer = { updated_at: STAMP };",
+  ].join("\n"));
+  assert.equal(result.population, 1, "only the read outside every shadowing binding is measured");
+  assert.deepEqual(locations(result.reported), [[FILE, 36, "updated_at", CROSSING]]);
+});
+
+test("W1-T15284 criterion 4: the near-crossing verdict controls charging a named sweep stamp, inherited or not", () => {
+  // The literal base is the same instant spelled inline: the stamp is the base's, so only the shifted run may charge it.
+  for (const [label, base] of [["no base", undefined], ["identical base", BEFORE_21233], ["literal base", LITERAL_BASE]] as const) {
+    for (const survivesShift of [false, true]) {
+      const result = scan(BEFORE_21233, { now: CROSSING - 0.5 * DAY, base });
+      const inherited = base === undefined ? undefined : true;
+      assert.deepEqual(result.reported.map((row) => [row.line, row.inherited, row.daysLeft]), [[3, inherited, 0.5]], label);
+      assert.equal(isBlocked(result), base === undefined, label);
+      const calls: Array<[string[], number]> = [];
+      proveNearCrossings(result.reported, (files, days) => {
+        calls.push([files, days]);
+        const passed = days === DEFUSE_CONTROL_SHIFT_DAYS || survivesShift;
+        return new Map(files.map((file) => [file, { passed, pass: Number(passed), tests: 1 }]));
+      }, DEFUSE_CONTROL_SHIFT_DAYS);
+      assert.deepEqual(calls, [[[FILE], DEFUSE_CONTROL_SHIFT_DAYS], [[FILE], 2]], label);
+      // Still reported either way: an injected-clock stamp is measured, and its green shifted run is what clears it.
+      assert.deepEqual(result.reported.map((row) => [row.line, row.verification?.verdict]),
+        [[3, survivesShift ? "shifted_passed" : "confirmed"]], label);
+      assert.equal(isBlocked(result), !survivesShift, label);
+    }
   }
 });
 
