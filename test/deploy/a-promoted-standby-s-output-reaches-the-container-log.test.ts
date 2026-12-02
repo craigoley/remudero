@@ -28,6 +28,36 @@ function run(t: TestContext, writesLog: boolean): { status: number | null; err: 
   const home = ownedFixtureDir(t, "standby-log-home").dir;
   const stubs = ownedFixtureDir(t, "standby-log-stub").dir;
   script(join(stubs, "npm"), ["if [ \"$1\" = \"ci\" ]; then mkdir -p node_modules/.bin; printf '#!/bin/sh\\n' > node_modules/.bin/tsx; chmod 0755 node_modules/.bin/tsx; fi", "exit 0"]);
+  const tail = spawnSync("tail", ["--help"], { encoding: "utf8" });
+  if (!tail.stdout?.includes("--pid")) {
+    const follower = join(stubs, "follow.mjs");
+    writeFileSync(follower, `import { readFileSync } from "node:fs";
+const [lines, start, follow, pidFlag, separator, log] = process.argv.slice(2);
+const pid = /^--pid=([0-9]+)$/.exec(pidFlag)?.[1];
+if (lines !== "-n" || start !== "+1" || follow !== "-F" || separator !== "--" || !pid || !log) process.exit(2);
+function successorExists() {
+  try {
+    process.kill(Number(pid), 0);
+    return true;
+  } catch (error) {
+    if (error.code === "ESRCH") return false;
+    throw error;
+  }
+}
+let offset = 0;
+const timer = setInterval(() => {
+  const stopped = !successorExists();
+  const bytes = readFileSync(log);
+  process.stdout.write(bytes.subarray(offset));
+  offset = bytes.length;
+  if (stopped) clearInterval(timer);
+}, 50);
+`);
+    script(join(stubs, "tail"), [
+      'case "$*" in *--pid=*) ;; *) exec /usr/bin/tail "$@" ;; esac',
+      `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(follower)} "$@"`,
+    ]);
+  }
   const origin = gitRepo({ scope: t, seedCommit: false, kind: "standby-log-origin" });
   writeFileSync(join(origin.dir, "package.json"), '{"name":"fixture","version":"1.0.0"}\n');
   mkdirSync(join(origin.dir, "bin"), { recursive: true });

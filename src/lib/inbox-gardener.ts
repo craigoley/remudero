@@ -113,10 +113,16 @@ export async function runInboxGardener(options: { stateDir: string; scope: Inbox
     const selected = candidates.slice(start, start + limits.candidates);
     let retired = 0, judged = 0, proofReads = 0, evaluated = 0, after = resume < 0 ? "" : store.cursor?.after ?? "";
     for (const candidate of selected) {
-      if (options.stopped?.()) return { state: "cancelled", complete: false, evaluated, retired, judged };
+      if (options.stopped?.()) {
+        if (after) { store.cursor = { generation, after }; writeInboxGardenerStore(options.stateDir, store); } // resume, not restart
+        return { state: "cancelled", complete: false, evaluated, retired, judged };
+      }
       const p = candidate.proposal, existing = [...store.events].reverse().find(e => e.receipt.kind === "retire" && e.receipt.scope.proposalId === p.id);
       if (existing && store.events.some(e => e.receipt.kind === "restore" && e.receipt.retirementId === existing.receipt.id)) {
         after = p.id; evaluated++; continue; // An unrelated change cannot undo an operator restoration.
+      }
+      if (existing && store.events.some(e => e.receipt.kind === "outcome" && e.receipt.retirementId === existing.receipt.id)) {
+        after = p.id; evaluated++; continue; // A confirmed retirement has nothing left to prove, so it spends no proof read.
       }
       if (candidate.referentUnverified || candidate.sourceChanged) {
         // W1-T13682 / W1-T13714: never acted on. The marked digest can never equal a real one, so a later matching read re-judges it.
@@ -191,7 +197,7 @@ export async function runInboxGardener(options: { stateDir: string; scope: Inbox
           }
         }
       }
-      after = p.id; evaluated++; writeInboxGardenerStore(options.stateDir, store);
+      after = p.id; evaluated++; store.cursor = { generation, after }; writeInboxGardenerStore(options.stateDir, store);
     }
     const complete = candidates.length === 0 || after === candidates.at(-1)?.proposal.id;
     store.cursor = { generation, after: complete ? "" : after }; writeInboxGardenerStore(options.stateDir, store);

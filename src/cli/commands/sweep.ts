@@ -32,7 +32,7 @@ import { riskJudgePlanContextDigestFor } from "../../lib/risk-judge.js";
 import { opsFixTaskContextDigest } from "../../lib/task-lookup.js";
 import { fixRebaseMergeFactsFromRest, ghUpdateBranch, readHeadShaRest } from "../../lib/arm-auto-merge.js";
 import { reviewLedgerLegibilityFields, fetchPrLifecycle, fetchPrLifecycleAsync, postReviewPending, postReviewStatusGuarded } from "../../lib/review.js";
-import { applyMergeProbeEvidence, defaultMergeProbeGit, probeOpenPrMerges, type MergeProbeGit } from "../../lib/merge-probe.js";
+import { applyMergeProbeEvidence, defaultMergeProbeGit, probeHeadAgainstMain, probeOpenPrMerges, type MergeProbeGit } from "../../lib/merge-probe.js";
 import { completeCutBaseFiles } from "../../lib/local-base-delta.js";
 import type { ComposedRealGraph } from "../../lib/composition-root.js";
 import type { EscalationAnswerGateway } from "../../lib/escalation-answers.js";
@@ -47,6 +47,7 @@ import { failureRecordingPoster, reviewCommand as reviewCommandFromModule, runRe
 import { runFixRung as runFixRungFromModule, type FixCommandHost } from "./fix.js";
 import type { RunTaskCommandHost } from "./run-task-verb.js";
 import { upsertFixRoundComment, type FixRoundCommentWriter } from "../../lib/fix-round-comment.js";
+import { liveShadowPairPorts, shadowPairHook } from "../../lib/review-shadow-pairs.js";
 
 type HostFn = (...args: any[]) => any;
 
@@ -654,10 +655,17 @@ export function buildSweepEffects(
     reclaimWorkerImpl: (info) => reclaimAbandonedWorker(info, { log: deps.log }),
     registeredWorktreeOwnerImpl: registeredFixWorktreeOwner,
     reviewCommandImpl: reviewGateCall,
+    // W1-T15448: a settled full review is paired with one shadow on the other provider; none under test.
+    ...(deriveLedgerActor() === "test" ? {} : {
+      pairAfterLiveReviewImpl: shadowPairHook(liveShadowPairPorts({
+        config: deps.config, ledgerPath: deps.ledgerPath, repo: deps.repo, runId: deps.runId, reviewCommand: reviewGateCall,
+      })),
+    }),
     reviewReuseRunner,
     reviewerCodeStaleThisPassImpl: reviewerCodeGate.staleThisPass,
-    reviewerCodeAdvanceImpl: deriveLedgerActor() === "test" ? undefined
+    reviewerCodeAdvanceImpl: withReviewerCodeMergeProbe(deriveLedgerActor() === "test" ? undefined
       : reviewerCodeAdvanceFor({ owner: deps.owner, repo: deps.repo, ledgerPath: deps.ledgerPath, runId: deps.runId }, judgeReviewerCode),
+      join(deps.config.root, "repos", deps.repo)),
     stallNotice: escalatePostReviewStall,
     registeredOwnerRecovery: {
       capture: captureRegisteredFixOwnerSnapshot,
@@ -746,6 +754,12 @@ export function reviewerCodeAdvanceFor(
       fetchLifecycle: () => fetchPrLifecycleAsync(pr.prUrl), judgeReviewerCode: judge, requeueOnly: true,
     }),
   };
+}
+
+/** W1-T15713: the requeue's merge read, on the same checkout the sweep's merge probes use. */
+export function withReviewerCodeMergeProbe(advance: ReviewerCodeAdvance | undefined, repoDir: string): ReviewerCodeAdvance | undefined {
+  if (advance === undefined) return undefined;
+  return { ...advance, mergeProbe: (pr) => probeHeadAgainstMain(pr, defaultMergeProbeGit(repoDir)) };
 }
 
 /**

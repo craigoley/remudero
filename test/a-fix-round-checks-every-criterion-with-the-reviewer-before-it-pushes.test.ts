@@ -7,14 +7,15 @@
  * No reviewer, no model and no network is ever reached.
  */
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { runFixRung, type FixCommandHost } from "#src/cli/commands/fix.js";
 import type { Config } from "#src/lib/config.js";
 import {
-  FIX_SELF_CHECK_EXTRA_TURNS, FIX_SELF_CHECK_TIMEOUT_MS, buildFixSelfCheckPrompt, decideFixSelfCheck, metCriteriaForFix,
+  FIX_SELF_CHECK_TIMEOUT_MS, buildFixSelfCheckPrompt, decideFixSelfCheck, metCriteriaForFix,
   runBoundedFixSelfCheck, runFixSelfCheckWith, type FixSelfCheckRunArgs, type FixSelfCheckRunResult,
 } from "#src/lib/fix-self-check.js";
 import type { Mount } from "#src/lib/mounts.js";
@@ -22,6 +23,7 @@ import type { AcceptanceCriterion } from "#src/lib/plan.js";
 import { deriveFixMode, renderFixPrompt } from "#src/lib/prompt-render.js";
 import type { CriterionVerdict, ReviewVerdict } from "#src/lib/review.js";
 import { SPECIALIST_TOOLS } from "#src/lib/specialist-panel.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 import { fixCommandHost } from "#test/helpers/run-task-test.js";
@@ -112,11 +114,17 @@ interface Rig {
 async function strike(opts: {
   transcripts?: string[];
   throws?: boolean;
+  /** Throw on this check only (1-based); earlier checks answer from `transcripts`. */
+  throwsOn?: number;
+  /** Rows written to the round's ledger before it starts. */
+  ledgerRows?: Record<string, unknown>[];
   wired?: boolean;
   acceptance?: AcceptanceCriterion[];
   ciFailures?: { name: string; logTail: string }[];
 }): Promise<Rig> {
   const repo = gitRepo({ kind: "w1t14136" });
+  const stateDir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1t15529-state-`));
+  if (opts.ledgerRows) writeFileSync(join(stateDir, "ledger.ndjson"), opts.ledgerRows.map((r) => JSON.stringify(r)).join("\n") + "\n");
   const base = repo.git("rev-parse", "HEAD");
   const acceptance = opts.acceptance ?? ACCEPTANCE;
   const rig = { events: [] as string[], checks: [] as FixSelfCheckRunArgs[], spawns: [] as SpawnWorkerArgs[],
@@ -130,7 +138,7 @@ async function strike(opts: {
     runFixSelfCheck: async (args: FixSelfCheckRunArgs): Promise<FixSelfCheckRunResult> => {
       rig.events.push(`self-check ${args.commitSha}`);
       rig.checks.push(args);
-      if (opts.throws) throw new Error("reviewer provider unavailable");
+      if (opts.throws || rig.checks.length === opts.throwsOn) throw new Error("reviewer provider unavailable");
       return { transcript: transcripts.shift() ?? ALL_PASS };
     } }) };
   const outcome = await runFixRung({
@@ -155,7 +163,7 @@ async function strike(opts: {
       push: (_cwd: string, _branch: string, sha: string) => { rig.pushes.push(sha); rig.events.push(`push ${sha}`); },
       issues: { create: () => { rig.comments++; return "https://github.com/acme/remudero/issues/1"; }, listOpen: () => [],
         comment: () => { rig.comments++; } },
-      ledgerPath: join(repo.dir, "ledger.ndjson"),
+      ledgerPath: join(stateDir, "ledger.ndjson"),
       log: (step: string, extra?: Record<string, unknown>) => { rig.rows.push({ step, ...(extra ?? {}) }); },
       say: () => {},
       account: (result: WorkerResult) => result,
@@ -171,7 +179,7 @@ test("W1-T14136 criterion 3: the strike self-checks its commit before the push, 
   const [first, second] = uncleared.checks.map((c) => c.commitSha);
   assert.ok(first && second && first !== second, "the second check judges the extra turn's commit");
   assert.deepEqual(uncleared.events, ["worker 1", `self-check ${first}`, "worker 2", `self-check ${second}`, `push ${second}`]);
-  assert.equal(FIX_SELF_CHECK_EXTRA_TURNS, 1);
+  assert.equal(uncleared.checks.length, 2, "the second check cleared, so the loop ended there");
   const turn = uncleared.spawns[1]!;
   assert.equal(turn.cwd, uncleared.repo.dir, "the extra turn runs in the same worktree");
   assert.match(turn.prompt, /SELF-CHECK UNCLEARED/);
@@ -292,4 +300,50 @@ test("W1-T14136: the production host spawns the review lane's read-only reviewer
   } finally {
     if (saved === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = saved;
   }
+});
+
+const TWO_FAILS = verdicts("REVIEW_VERDICT 1: PASS", "REVIEW_VERDICT 2: FAIL (a) the torn row still parses at the new head",
+  "REVIEW_VERDICT 3: PASS", "REVIEW_VERDICT 4: PASS");
+
+test("W1-T15529 criterion 1: the fix round's self-check bound is twice the p99 of completed checks, and 15 minutes with none", async () => {
+  const completed = Array.from({ length: 100 }, (_, i) => ({ ts: "2026-12-01T00:00:00.000Z", step: i % 2 ? "fix.self_check" : "implement.self_check",
+    state: i % 3 ? "clear" : "uncleared", duration_ms: (i + 1) * 12_000 }));
+  // A timed-out check ended AT the old bound: it measures the bound, not the check, so it is not counted.
+  const timedOut = { ts: "2026-12-01T00:00:00.000Z", step: "fix.self_check", state: "unavailable", duration_ms: 99 * 60_000 };
+  const measured = await strike({ transcripts: [ALL_PASS], ledgerRows: [...completed, timedOut] });
+  assert.equal(measured.checks[0]!.timeoutMs, 2 * 99 * 12_000, "the p99 of 12 s .. 1200 s is 1188 s");
+  const row = selfChecks(measured)[0]!;
+  assert.equal(row.bound_ms, 2 * 99 * 12_000);
+  assert.equal(row.bound_basis, "measured");
+  assert.equal(row.bound_samples, 100);
+  // The control, as on origin/main: no completed check, no measure.
+  const none = await strike({ transcripts: [ALL_PASS], ledgerRows: [timedOut] });
+  assert.equal(none.checks[0]!.timeoutMs, FIX_SELF_CHECK_TIMEOUT_MS);
+  assert.equal(selfChecks(none)[0]!.bound_basis, "floor");
+  assert.equal((await strike({ transcripts: [ALL_PASS] })).checks[0]!.timeoutMs, 15 * 60_000, "no ledger at all");
+});
+
+test("W1-T15529 criterion 2: the fix round keeps handing back uncleared criteria while the uncleared count falls", async () => {
+  // 2 uncleared, then 1, then 1: two extra turns, and the stall ends it. The fixed one-turn rule stopped after check 2.
+  const stalls = await strike({ transcripts: [TWO_AND_FOUR_FAIL, TWO_FAILS, TWO_FAILS] });
+  const shas = stalls.checks.map((c) => c.commitSha);
+  assert.equal(shas.length, 3);
+  assert.deepEqual(stalls.events, ["worker 1", `self-check ${shas[0]}`, "worker 2", `self-check ${shas[1]}`, "worker 3",
+    `self-check ${shas[2]}`, `push ${shas[2]}`]);
+  assert.deepEqual(selfChecks(stalls).map((r) => [r.uncleared_count, r.stopped]), [[2, undefined], [1, undefined], [1, "no-progress"]]);
+  assert.match(stalls.spawns[2]!.prompt, /SELF-CHECK UNCLEARED/);
+  // Falling to clear: three checks, the last one clear.
+  const clears = await strike({ transcripts: [TWO_AND_FOUR_FAIL, TWO_FAILS, ALL_PASS] });
+  assert.deepEqual(selfChecks(clears).map((r) => r.state), ["uncleared", "uncleared", "clear"]);
+  assert.equal(clears.spawns.length, 3);
+  assert.deepEqual(clears.pushes, [clears.checks[2]!.commitSha]);
+  // A count that does not fall on the first extra turn ends it at once.
+  const flat = await strike({ transcripts: [TWO_AND_FOUR_FAIL, TWO_AND_FOUR_FAIL, ALL_PASS] });
+  assert.equal(flat.checks.length, 2);
+  assert.equal(selfChecks(flat)[1]!.stopped, "no-progress");
+  // An unavailable check ends it, and the round still pushes.
+  const lost = await strike({ transcripts: [TWO_AND_FOUR_FAIL, TWO_FAILS], throwsOn: 3 });
+  assert.deepEqual(selfChecks(lost).map((r) => r.state), ["uncleared", "uncleared", "unavailable"]);
+  assert.equal(lost.spawns.length, 3);
+  assert.deepEqual(lost.pushes, [lost.checks[2]!.commitSha]);
 });

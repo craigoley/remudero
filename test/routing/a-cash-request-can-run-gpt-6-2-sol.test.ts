@@ -56,8 +56,8 @@ test("W1-T13446 criterion 1: gpt-6.2-sol is a ready cash deployment, priced $2/$
   assert.equal(openWeightUsageUsd(SOL62, 0, 1_000_000, 0, 0), 15);
   // The spread carries the one price row under one key: CODEX_NOTIONAL_PRICES holds no 6.2 override.
   assert.equal(CODEX_NOTIONAL_PRICES[SOL62], price);
-  // No input limit was published or read: a deliberate floor, not 6.1 Sol's 922K.
-  assert.equal(OPENWEIGHT_CONTEXT_WINDOWS[SOL62]!.totalTokens, 128_000);
+  // Microsoft Learn (updated 2026-11-24) publishes a 922,000-token input window for 6.2 Sol (W1-T15601).
+  assert.equal(OPENWEIGHT_CONTEXT_WINDOWS[SOL62]!.totalTokens, 922_000);
   // No probe (d): temperature omitted and no response_format claimed.
   assert.equal(OPENWEIGHT_TEMPERATURE[SOL62], null);
   assert.equal(OPENWEIGHT_RESPONSE_FORMATS[SOL62], undefined);

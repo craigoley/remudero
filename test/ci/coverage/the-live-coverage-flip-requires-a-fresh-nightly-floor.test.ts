@@ -11,6 +11,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync, type SpawnSyncOptions } from "node:child_process";
+import { bashWithMapfile } from "#test/helpers/bash-capability.js";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -336,6 +337,9 @@ function checkout(paths = ["scripts/coverage-floor.mjs", "scripts/lib/argv.mjs",
 
 /** Runs a step body under bash with the gh shim and a `node` that records every call, runs the real
  *  node for the floor helper and inline `-e` reads, and answers the selector, manifest, runner and ratchet. */
+const workflowBash = bashWithMapfile();
+const needsMapfile = { skip: workflowBash === undefined ? "Bash 4+ with mapfile is unavailable" : false };
+
 function runStep(body: string, env: Record<string, string>, ghRoutes: GhShimRoute[] = [], cwd = checkout()) {
   const gh = ghShim(ghRoutes, { kind: "w1t5892-step-gh" });
   const bin = join(cwd, ".bin");
@@ -356,7 +360,7 @@ esac
   chmodSync(join(bin, "git"), 0o755);
   writeFileSync(join(cwd, "changed-files.txt"), "src/a.ts\n");
   writeFileSync(join(cwd, "run.sh"), body);
-  const r = spawnSync("bash", ["--noprofile", "--norc", "-e", join(cwd, "run.sh")], {
+  const r = spawnSync(workflowBash ?? "bash", ["--noprofile", "--norc", "-e", join(cwd, "run.sh")], {
     cwd, encoding: "utf8",
     env: { PATH: `${bin}:${gh.dir}:${process.env.PATH}`, HOME: process.env.HOME ?? cwd, GITHUB_STEP_SUMMARY: join(cwd, "summary.md"),
       GITHUB_OUTPUT: join(cwd, "outputs.txt"), RUNNER_TEMP: cwd, CALL_LOG: join(cwd, "calls.log"), GITHUB_REPOSITORY: REPO, ...childClockEnv(), ...env },
@@ -402,7 +406,7 @@ function admit(n = nightly({ measuredAt: new Date(fixtureClockMs() - 3_600_000),
   return { selected, env, pin, transport };
 }
 
-test("W1-T5892: sparse admission shares the producers' policy identity without dependencies", () => {
+test("W1-T5892: sparse admission shares the producers' policy identity without dependencies", needsMapfile, () => {
   const owner = CI.jobs["coverage-ledger"]!;
   const inputs = owner.steps.find((s) => s.uses?.startsWith("actions/checkout@"))!.with!["sparse-checkout"];
   const cwd = checkout(String(inputs).split(/\s+/).filter(Boolean));
@@ -420,7 +424,7 @@ const seedShards = (pin: string, split = 0) => Array.from({ length: 8 }, (_, i) 
   return `mkdir -p ${dir}\necho narrow > ${dir}/selection\ncat > ${dir}/floor-pin.json <<'PIN'\n${i + 1 === split ? pin.replace('"run_id": 111', '"run_id": 112') : pin}PIN\n`;
 }).join("\n");
 
-test("W1-T5892: one admission precedes all shards and every consumer uses its published pin", () => {
+test("W1-T5892: one admission precedes all shards and every consumer uses its published pin", needsMapfile, () => {
   assert.equal(CI.jobs["coverage-ledger"]!.outputs?.floor_decision, "${{ steps.floor-finish.outputs.decision }}");
   for (const job of ["coverage-ratchet", "coverage-ratchet-required"]) {
     assert.ok(CI.jobs[job]!.needs?.includes("coverage-ledger"), `${job} must wait for admission`);
@@ -452,7 +456,7 @@ test("W1-T5892: one admission precedes all shards and every consumer uses its pu
   }
 });
 
-test("W1-T5892: refused admission and publication failure make every shard full with one named reason", () => {
+test("W1-T5892: refused admission and publication failure make every shard full with one named reason", needsMapfile, () => {
   for (const a of [admit(nightly({ row: { conclusion: "failure" } })),
     admit(nightly({ measuredAt: new Date(fixtureClockMs() - 49 * 3_600_000) })),
     admit(nightly(), artifact("not json")), admit(undefined, undefined, "failure")]) {

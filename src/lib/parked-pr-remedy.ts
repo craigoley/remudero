@@ -477,8 +477,8 @@ function remedyInputDigest(remedy: ParkedPrRemedy, pr: ParkedPrSubject, shard: P
  * R4: the answer the fix lane passes to openEscalationStandDownReason. An operator's answer, or else a fix-on-pr row for
  * this pull request and head, releases the open-escalation stand-down; for any other pull request or head it stands.
  */
-export function openEscalationRelease(pendingAnswer: { spent?: true } | undefined, ledger: readonly Record<string, unknown>[],
-  prNumber: number | undefined, headSha: string): { spent?: true } | undefined {
+export function openEscalationRelease(pendingAnswer: { spent?: true; fleetAnswered?: true } | undefined, ledger: readonly Record<string, unknown>[],
+  prNumber: number | undefined, headSha: string): { spent?: true; fleetAnswered?: true } | undefined {
   if (pendingAnswer !== undefined) return pendingAnswer;
   return prNumber !== undefined && ledger.some(row => row.step === PARKED_PR_REMEDY_STEP && row.pr_number === prNumber &&
     row.head_sha === headSha && row.remedy === "fix-on-pr" && row.outcome === "taken") ? {} : undefined;
@@ -643,10 +643,13 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
     if (landingError !== undefined && !partial) throw new Error(`the task files did not land: ${landingError}`);
     const partialRefusal = partial ? [...new Set([...otherRefusals, ...(landingError === undefined ? [] : [landingError])])].join("; ") : undefined;
     if (closed) {
+      const waits = landed.prUrl !== undefined && landed.staged?.includes(heldFile.relPath) === true;
+      const location = waits ? `. Its record waits to land in ${landed.prUrl}. Answer it in the inbox once it lands.`
+        : `${landed.prUrl === undefined ? "" : `, filed in ${landed.prUrl}`}. Answer it in the inbox and the rebuild runs.`;
       await host.closePr(pr.prUrl, `Closed by the sweep (${pr.isPlanFiling === true ? "W1-T13047" : "W1-T12709"}): ` +
         `${pr.isPlanFiling === true ? "the plan-scoped round on this plan filing is exhausted, so it" : "no part of this pull request"} ` +
         `can merge without operator input. The held rebuild task ${heldTaskId} carries the question and this pull request's findings` +
-        `${landed.prUrl === undefined ? "" : `, filed in ${landed.prUrl}`}. Answer it in the inbox and the rebuild runs.`);
+        location);
     }
     ctx.append({ ...row, outcome: "taken", reason: decision.reason, held_task_id: heldTaskId,
       criteria: moving.inputCriteria.map(c => c.claim), ...(landed.prUrl === undefined ? {} : { landing_pr_url: landed.prUrl }),

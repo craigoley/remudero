@@ -22,10 +22,17 @@ import { PARKED_PR_REMEDY_STEP } from "#src/lib/parked-pr-remedy.js";
 import type { Plan } from "#src/lib/plan.js";
 import { reviewSetupRefusalsFor } from "#src/lib/tick-read-worker.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 // W1-T13193 — the live #18670 shape: a retro run branch run-RETRO-<ms> whose body trailer names RETRO-<ms>. Its
 // review setup was refused with head-task-metadata-unavailable at one head and one body digest, and the sweep
 // re-admitted it 157 times (142 refusals) because no rule held admission after a refused setup.
-const NOW = Date.parse("2026-11-16T14:40:00Z");
+const NOW = Date.parse(clockAt(14 * HOUR_MS + 40 * MINUTE_MS));
 const PR_NUMBER = 18670;
 const PR_URL = `https://github.com/craigoley/remudero/pull/${PR_NUMBER}`;
 const RUN = "RETRO-1794737755052";
@@ -49,8 +56,8 @@ function refused(ts: string, over: Row = {}): Row {
 }
 
 const TWO_REFUSALS: Row[] = [
-  admitted("2026-11-15T11:16:48Z"), refused("2026-11-15T11:17:30Z"),
-  admitted("2026-11-15T11:22:00Z"), refused("2026-11-15T11:22:40Z"),
+  admitted(clockAt(-1 * DAY_MS + 11 * HOUR_MS + 16 * MINUTE_MS + 48000)), refused(clockAt(-1 * DAY_MS + 11 * HOUR_MS + 17 * MINUTE_MS + 30000)),
+  admitted(clockAt(-1 * DAY_MS + 11 * HOUR_MS + 22 * MINUTE_MS)), refused(clockAt(-1 * DAY_MS + 11 * HOUR_MS + 22 * MINUTE_MS + 40000)),
 ];
 
 /** The view the real producer builds: the refusal facts come from reviewSetupRefusalsFor over the same ledger. */
@@ -66,7 +73,7 @@ function viewFor(ledger: Row[], over: Partial<OpenPrView> = {}, running: string 
     checksState: "green",
     unmetCriteria: [],
     priorStrikes: 0,
-    lastActivityAt: "2026-11-16T14:00:00Z",
+    lastActivityAt: clockAt(14 * HOUR_MS),
     headSha,
     autoMergeArmed: false,
     reviewInputDigest: digest,
@@ -133,7 +140,7 @@ test("W1-T13193 criterion 1: two refusals at the same input are not admitted, an
   assert.match(String(disposed[0]!.reason), /refused 2 times/);
 
   // A started review after the refusals ends the hold: the next refusals are counted from it.
-  const started = [...TWO_REFUSALS, { ts: "2026-11-15T11:30:00Z", step: "review.pending_posted", task_id: KEY, pr_url: PR_URL,
+  const started = [...TWO_REFUSALS, { ts: clockAt(-1 * DAY_MS + 11 * HOUR_MS + 30 * MINUTE_MS), step: "review.pending_posted", task_id: KEY, pr_url: PR_URL,
     head_sha: HEAD, review_input_digest: DIGEST }];
   assert.equal(reviewSetupRefusalsFor(started, KEY, PR_URL, HEAD, DIGEST, CODE), undefined);
   assert.equal(deriveDisposition(viewFor(started), DEFAULT_SWEEP_POLICY, NOW).disposition, "post-review");
@@ -213,7 +220,7 @@ test("W1-T13193 criterion 3: the held PR takes one parked-PR remedy per head and
   // Later passes at the same input write none, even after another refusal lands.
   const d2 = deps(ledgerPath, parkedPr);
   await runSweep([viewFor(TWO_REFUSALS)], d2, DEFAULT_SWEEP_POLICY);
-  const three = [...TWO_REFUSALS, refused("2026-11-15T11:40:00Z")];
+  const three = [...TWO_REFUSALS, refused(clockAt(-1 * DAY_MS + 11 * HOUR_MS + 40 * MINUTE_MS))];
   appendLedger(ledgerPath, three.at(-1) as never);
   const d3 = deps(ledgerPath, parkedPr);
   await runSweep([viewFor(three)], d3, DEFAULT_SWEEP_POLICY);
@@ -223,7 +230,7 @@ test("W1-T13193 criterion 3: the held PR takes one parked-PR remedy per head and
 
   // A new body that is refused twice too is a new input: it takes its own remedy row.
   const BODY2 = "v1:retro-18670-body-2";
-  const second = [refused("2026-11-15T12:00:00Z", { review_input_digest: BODY2 }), refused("2026-11-15T12:05:00Z", { review_input_digest: BODY2 })];
+  const second = [refused(clockAt(-1 * DAY_MS + 12 * HOUR_MS), { review_input_digest: BODY2 }), refused(clockAt(-1 * DAY_MS + 12 * HOUR_MS + 5 * MINUTE_MS), { review_input_digest: BODY2 })];
   for (const row of second) appendLedger(ledgerPath, row as never);
   const d4 = deps(ledgerPath, parkedPr);
   await runSweep([viewFor([...three, ...second], { reviewInputDigest: BODY2 })], d4, DEFAULT_SWEEP_POLICY);
@@ -257,8 +264,8 @@ test("W1-T13193 criterion 4: one refusal, or refusals with different reasons, ar
   const one = TWO_REFUSALS.slice(0, 2);
   assert.equal(reviewSetupRefusalsFor(one, KEY, PR_URL, HEAD, DIGEST, CODE), undefined);
   assert.equal(deriveDisposition(viewFor(one), DEFAULT_SWEEP_POLICY, NOW).disposition, "post-review");
-  const mixed = [admitted("2026-11-15T11:16:48Z"), refused("2026-11-15T11:17:30Z"),
-    admitted("2026-11-15T11:22:00Z"), refused("2026-11-15T11:22:40Z", { reason: "semantic-setup-unavailable" })];
+  const mixed = [admitted(clockAt(-1 * DAY_MS + 11 * HOUR_MS + 16 * MINUTE_MS + 48000)), refused(clockAt(-1 * DAY_MS + 11 * HOUR_MS + 17 * MINUTE_MS + 30000)),
+    admitted(clockAt(-1 * DAY_MS + 11 * HOUR_MS + 22 * MINUTE_MS)), refused(clockAt(-1 * DAY_MS + 11 * HOUR_MS + 22 * MINUTE_MS + 40000), { reason: "semantic-setup-unavailable" })];
   assert.equal(reviewSetupRefusalsFor(mixed, KEY, PR_URL, HEAD, DIGEST, CODE), undefined);
   assert.equal(deriveDisposition(viewFor(mixed), DEFAULT_SWEEP_POLICY, NOW).disposition, "post-review");
   // The sweep's own check: a hold of one refusal never holds, whatever the producer stamps.

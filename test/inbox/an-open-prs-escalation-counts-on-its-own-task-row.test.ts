@@ -6,6 +6,13 @@ import { test } from "node:test";
 import { inboxBoardReferents } from "#src/lib/inbox-board-referents.js";
 import { ghGateway, type StatusProjection } from "#src/lib/status.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 const row = (taskId: string, extra: Partial<StatusProjection> = {}): StatusProjection =>
   ({ taskId, status: "blocked", source: "none", merged: false, ...extra });
 const projection = (...rows: StatusProjection[]) => new Map(rows.map((r) => [r.taskId, r]));
@@ -30,7 +37,7 @@ test("W1-T13957 own task row: contradicting evidence stays unreadable", () => {
   assert.deepEqual(tabTrailer.states.get("#9"), { status: "open" }, "a tab-separated trailer that names another task is still a conflict");
   const unreadBody = inboxBoardReferents(projection(row("W1-T1")), [{ number: 10, state: "OPEN", headRefName: "run-W1-T1-1" }]);
   assert.deepEqual(unreadBody.states.get("#10"), { status: "open" }, "an unread body may hold a conflicting trailer, so ownership is unknown");
-  for (const extra of [{ escalationUnverified: true }, { indeterminate: true }, { githubUnobservableSince: "2026-11-20T00:00:00Z" }, { merged: true }] as const) {
+  for (const extra of [{ escalationUnverified: true }, { indeterminate: true }, { githubUnobservableSince: clockAt(0) }, { merged: true }] as const) {
     const read = inboxBoardReferents(projection(row("W1-T3", { needsHuman: true, ...extra })), [open(8, "run-W1-T3-3")]);
     assert.equal(read.states.get("#8")?.unhandledEscalations, undefined, `an unobservable or merged own row (${Object.keys(extra)[0]}) supplies no count`);
   }
@@ -46,9 +53,9 @@ test("W1-T13957 own task row: a PR seen only as an overlap entry on another task
 
 test("W1-T13957 own task row: the Inbox CLI's ghGateway open-PR list carries the body, so its own task row counts there too", () => {
   const pulls = [
-    { number: 19691, html_url: "https://github.com/craigoley/remudero/pull/19691", state: "open", head: { ref: "run-W1-T13785-1795095230170" }, body: null, updated_at: "2026-11-20T00:00:00Z" },
-    { number: 19728, html_url: "https://github.com/craigoley/remudero/pull/19728", state: "open", head: { ref: "run-W1-T13855-1795095230171" }, body: "Remudero-Task: W1-T1", updated_at: "2026-11-20T00:00:00Z" },
-    { number: 19729, html_url: "https://github.com/craigoley/remudero/pull/19729", state: "open", head: { ref: "run-W1-T13856-1795095230172" }, updated_at: "2026-11-20T00:00:00Z" },
+    { number: 19691, html_url: "https://github.com/craigoley/remudero/pull/19691", state: "open", head: { ref: "run-W1-T13785-1795095230170" }, body: null, updated_at: clockAt(0) },
+    { number: 19728, html_url: "https://github.com/craigoley/remudero/pull/19728", state: "open", head: { ref: "run-W1-T13855-1795095230171" }, body: "Remudero-Task: W1-T1", updated_at: clockAt(0) },
+    { number: 19729, html_url: "https://github.com/craigoley/remudero/pull/19729", state: "open", head: { ref: "run-W1-T13856-1795095230172" }, updated_at: clockAt(0) },
   ];
   const github = ghGateway("craigoley", "remudero", {
     exec: (args) => (args[0] === "api" && /\/pulls\?state=open&/.test(args[1] ?? "") && /[?&]page=1(&|$)/.test(args[1] ?? "") ? JSON.stringify(pulls) : "[]"),

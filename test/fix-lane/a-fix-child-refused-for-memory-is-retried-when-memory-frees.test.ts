@@ -3,7 +3,7 @@ import fs, { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "n
 import { syncBuiltinESMExports } from "node:module";
 import os, { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import * as sweep from "#src/lib/sweep.js";
 import type { BuildSweepEffectsDeps, FixAdmissionRung, OpenPrView, SweepDeps } from "#src/lib/sweep.js";
 import { configPath } from "#src/lib/config.js";
@@ -16,6 +16,11 @@ import { clearRepairMemoryDemand, freshRepairMemoryDemand, repairMemoryDemandMar
 import { childIdentity, runDir, RUN_CHILD_SCHEMA, writeStatus } from "#src/lib/run-child-contract.js";
 import { TEST_SLOT_DIR_ENV, TEST_SLOT_PARENT_ENV } from "#src/lib/test-slot.js";
 import { activeWorkerCount } from "#src/lib/worker.js";
+
+/** W1-T15660: a fixture ledger path the sweep may read and write beside, never a path at the host root, which a root host can hold as a directory. */
+const LEDGER_HOME = mkdtempSync(join(tmpdir(), "rmd-fix-lane-ledger-"));
+const ABSENT_LEDGER = join(LEDGER_HOME, "ledger.ndjson");
+after(() => rmSync(LEDGER_HOME, { recursive: true, force: true }));
 
 const { buildSweepEffects, createSweepFixAdmissionController, DEFAULT_SWEEP_POLICY,
   fixDispatchHoldAtHeadAsync, fixDispatchMemoryCause, productionFixAdmissionResidents, productionFixPressure,
@@ -48,7 +53,7 @@ const HOST_FLOOR = DEFAULT_SWEEP_POLICY.memoryFloorMib;
 const sweepDeps = (rows: Record<string, unknown>[], counts: { dispatched: number; escalated: number },
   extra: Partial<SweepDeps> = {}): SweepDeps => ({
   arm: () => {}, close: () => {}, dispatchFix: () => { counts.dispatched++; },
-  escalate: () => { counts.escalated++; }, runId: "memory-held", ledgerPath: "/unused", now: () => NOW,
+  escalate: () => { counts.escalated++; }, runId: "memory-held", ledgerPath: ABSENT_LEDGER, now: () => NOW,
   readLedger: () => rows, appendLine: (_path, row) => { rows.push({ ts: at(extra.now?.() ?? NOW), ...row }); }, ...extra });
 
 function fixtureProductionProbe(t: TestContext, availableMib: () => number | undefined) {

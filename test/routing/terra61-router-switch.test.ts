@@ -211,7 +211,7 @@ test("W1-T13446: the cash lane prices, shapes and bounds gpt-6.2-sol and the bak
   assert.equal(price.inputUsdPerMillion, 2);
   assert.equal(price.outputUsdPerMillion, 10);
   assert.equal(price.readAt, "2026-11-18");
-  assert.equal(OPENWEIGHT_CONTEXT_WINDOWS[SOL62]?.totalTokens, 128_000);
+  assert.equal(OPENWEIGHT_CONTEXT_WINDOWS[SOL62]?.totalTokens, 922_000);
   assert.equal(OPENWEIGHT_RESPONSE_FORMATS[SOL62], undefined);
   assert.equal(OPENWEIGHT_TEMPERATURE[SOL62], null);
   assert.equal(openWeightDeploymentReady(SOL62), true);

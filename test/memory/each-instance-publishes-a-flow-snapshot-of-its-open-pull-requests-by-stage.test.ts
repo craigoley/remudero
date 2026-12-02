@@ -7,7 +7,7 @@
  * pass writes no such file, so criterion 1 reads nothing there and fails on its assertion.
  */
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -465,4 +465,23 @@ test("W1-T15009: a first pass starts its fold, defaults to the host-memory slot 
   assert.deepEqual(logged.map((event) => [event.event, event.reason]), [["flow.snapshot_error", "disk full"]]);
   assert.equal(publishFlowSnapshot([], [], "/r/l", { ...failing, log: () => { throw new Error("log down"); } }), undefined,
     "a diagnostic that cannot be written is swallowed too");
+});
+
+test("W1-T15659 criterion 1: a flow snapshot never creates the directory of a ledger path that has none", async (t) => {
+  const { publishFlowSnapshot } = await import("#src/lib/flow-snapshot.js");
+  const root = mkdtempSync(join(tmpdir(), "rmd-flow-history-home-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const opts = { instance: () => ({ name: "core", hostUnique: true }), clock: fixedClock(NOW),
+    location: () => ({ dir: join(root, "slot"), scope: "local" as const }) };
+
+  const absent = join(root, "unused");
+  const snap = publishFlowSnapshot([], [], join(absent, "ledger.ndjson"), opts);
+  assert.ok(snap !== undefined, "the snapshot is still published");
+  assert.equal(existsSync(absent), false, "no directory is made for a ledger that does not live there");
+  assert.equal(existsSync(join(root, "slot", "flow-snapshot", "core.json")), true, "the snapshot file is written");
+
+  const state = join(root, "state");
+  mkdirSync(state);
+  publishFlowSnapshot([], [], join(state, "ledger.ndjson"), opts);
+  assert.equal(existsSync(join(state, "flow-snapshot-history.json")), true, "a ledger's own directory keeps its history");
 });
