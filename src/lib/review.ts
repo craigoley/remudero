@@ -24,6 +24,7 @@ export { publicTaskHoldDescription, taskHoldReading, taskHoldRefusal, type TaskH
 import { classifyFailure } from "./classify.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { sameHost } from "./host-identity.js";
+import { childIdentity, realRunChildProbe, type RunChildIdentity, type RunChildProbe } from "./run-child-contract.js";
 import { isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { observeProofFileInside, type ProofFileObservation } from "./proof-file-read.js";
 import { BYTE_GREP_DIALECT, decodeFileStatePath, executeFileStateCheckAsync, FILE_STATE_DIALECT, parseByteGrep, parseFileStateCheck, type FileStateCheck, type TrackedGrep } from "./file-state-proof.js";
@@ -41,7 +42,7 @@ import { readLedgerUnionRawLinesAsync, readLedgerUnionRecords, readLedgerUnionRe
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { GIT_FETCH_KILL_GRACE_MS } from "./git-fetch-retry.js";
 import { isFullReviewerCodeSha, probeReviewerCodeFreshnessAsync } from "./self-sync.js";
-import { formatTail } from "./proofExecutor.js";
+import { formatTail, redactProofOutput } from "./proofExecutor.js";
 import { playwrightCacheRoot } from "./worker-home.js";
 import { makeTempDir } from "./tmp.js";
 import { createProofCache, ProofCacheUnavailableError, type ProofCache, type ProofCacheRelease } from "./proof-cache.js";
@@ -84,6 +85,10 @@ export type ReviewState = "success" | "failure" | "pending";
 
 /** States the commit-status poster accepts. */
 export type PostableReviewState = ReviewState;
+
+/** W1-T15559: every state the raw poster writes. `error` is no verdict: it only retires a run's own superseded pending
+ *  ({@link retireSupersededReview}), and no guarded caller can publish it as one. */
+export type ReviewStatusWriteState = PostableReviewState | "error";
 
 /** Identity binds head/diff and exact body/claims: only commit/body edits renew retries, never metadata churn.
  * Contract changes rearm independently of boot/provider/sampling. W1-T3580's v2 fixes W1-T3564's registry
@@ -265,6 +270,8 @@ function isReviewDecisionTerminalRow(line: Record<string, unknown>, taskId: stri
 
 export const REVIEW_REQUEUED_STEP = "sweep.review_requeued";
 export const REVIEWER_CODE_ADVANCED = "reviewer-code-advanced";
+/** W1-T15559: the {@link REVIEW_REQUEUED_STEP} reason a subject-freshness refusal writes for the PR's current head. */
+export const REVIEW_INPUT_CHANGED = "review-input-changed";
 
 export function reviewerCodeAdvanceNames(line: Record<string, unknown>, prUrl: unknown, headSha: unknown): boolean {
   return line.step === REVIEW_REQUEUED_STEP && line.reason === REVIEWER_CODE_ADVANCED &&
@@ -607,6 +614,39 @@ export function sampleHostLoad(read: (path: string) => string = (path) => readFi
   return unreadable.length > 0 ? { ...sample, unreadable } : sample;
 }
 
+/** W1-T15626: the elapsed ms and the applied limit of the run that threw, set by {@link timedProofChild}. */
+interface ProofRunEndCarrier { proofRunEnd?: { elapsedMs: number; limitMs: number } }
+
+/** Bytes of a run's stderr an interrupted proof's reason keeps (W1-T15626). */
+export const PROOF_RUN_END_STDERR_BYTES = 500;
+
+/** W1-T15626: the cause text of a test proof that a timeout, a signal or a spawn error ended — its first message line,
+ *  how it ended (ETIMEDOUT, the signal, the error code), its elapsed ms against the limit, and the redacted last
+ *  {@link PROOF_RUN_END_STDERR_BYTES} bytes of its stderr. Reason text only: the outcome is classified elsewhere. */
+export function proofRunEndCause(e: unknown, proof: Pick<WhitelistedProof, "executionDurationMs">, fixedLimitMs: number): string {
+  if (e === null || typeof e !== "object") return "exec error";
+  const err = e as { message?: unknown; code?: unknown; signal?: unknown; killed?: unknown; stderr?: unknown } & ProofRunEndCarrier;
+  const first = typeof err.message === "string" ? err.message.split("\n")[0].slice(0, 120) : "exec error";
+  const elapsedMs = err.proofRunEnd?.elapsedMs ?? proof.executionDurationMs;
+  const limitMs = err.proofRunEnd?.limitMs ?? fixedLimitMs;
+  const signal = typeof err.signal === "string" && err.signal !== "" ? err.signal : undefined;
+  // An async execFile timeout carries no code, only `killed` and its kill signal; a run killed at its limit timed out.
+  const timedOut = err.code === "ETIMEDOUT" || (err.killed === true && elapsedMs !== undefined && elapsedMs >= limitMs);
+  const ended = [
+    timedOut ? "ETIMEDOUT (its time limit)" : undefined,
+    typeof err.code === "string" && err.code !== "ETIMEDOUT" ? `error code ${err.code}` : undefined,
+    signal === undefined ? undefined : `signal ${signal}`,
+  ].filter((part): part is string => part !== undefined);
+  const raw = typeof err.stderr === "string" ? err.stderr : Buffer.isBuffer(err.stderr) ? err.stderr.toString("utf8") : "";
+  const bytes = Buffer.from(redactProofOutput(raw).trimEnd(), "utf8");
+  const tail = bytes.length > PROOF_RUN_END_STDERR_BYTES
+    ? `…${bytes.subarray(bytes.length - PROOF_RUN_END_STDERR_BYTES).toString("utf8")}`
+    : bytes.toString("utf8");
+  return `${first}; ended by ${ended.join(", ") || "an unmarked error"}; ` +
+    `${elapsedMs === undefined ? "elapsed ms unrecorded" : `ran ${elapsedMs} ms`} of the ${limitMs} ms limit; ` +
+    `stderr tail: ${tail === "" ? "(empty)" : tail}`;
+}
+
 /** Interrupted-run markers: timeout (ETIMEDOUT, checked first by {@link execWhitelistedProof}), kill signal,
  * or spawn code (e.g. ENOENT/EACCES from bwrap). Unmarked errors stay exec_error. */
 function endedByTimeoutSignalOrSpawnError(e: unknown): boolean {
@@ -724,6 +764,8 @@ export interface CriterionVerdict {
   failureTail?: string;
   /** See {@link ProofSkipReason}. Absent when the proof executed. */
   proof_skip?: ProofSkipReason;
+  /** A filed task's build proof is outside the filing review when the proof is still to be built. */
+  notApplicableToFiling?: true;
   /** `met` as computed by the mechanical floor, BEFORE any semantic downgrade (W1-T178). Optional so the
    *  ledger-reconstructed placeholders in run-task.ts/sweep.ts need no update; {@link applyVerdictStability} falls
    *  back to `met`. */
@@ -762,6 +804,10 @@ export type PromisedFollowUpObservation =
   | { state: "unknown"; reason: string; cause?: "promise-harvest-incomplete" };
 
 export interface ReviewEvidence {
+  /** True when the criteria were loaded from the task record, even if it declares no files. */
+  criteriaFromTaskRecord?: boolean;
+  /** The filed repository owns build proofs even when the filing itself is in the ops catalog. */
+  filingTaskRepo?: string;
   /** W1-T14195: the verified mover removal (one or more receipts) this pull request is, read by the caller from both repositories. Present and
    *  `verified`, with a diff that is exactly the receipt's one deletion, an empty criteria list is not a refusal. */
   moverRemoval?: MoverRemovalVerdict;
@@ -4352,6 +4398,12 @@ function timedProofChild(proof: WhitelistedProof, fixedMs: number): TimedProofCh
     try {
       if (limit <= 0) throw Object.assign(new Error("review proof time budget exhausted"), { code: "ETIMEDOUT" });
       return await spawn(limit);
+    } catch (e) {
+      // W1-T15626: the run's own end facts ride the error, so a replayed throw still names them.
+      if (e !== null && typeof e === "object") {
+        (e as ProofRunEndCarrier).proofRunEnd = { elapsedMs: Math.round(performance.now() - startedMs), limitMs: limit };
+      }
+      throw e;
     } finally {
       if (limit > 0) proof.executionDurationMs = Math.round(performance.now() - startedMs);
       proof.executionLoad = { start, end: timing.sample() };
@@ -4685,6 +4737,10 @@ export interface ProofExecContext {
    *  being scored `executed_fail` — the union of {@link shardDeclaredFilesInDiff}'s read of THIS
    *  diff's own added shard(s) and, when a task id resolved, that task's declared `files:`. */
   forwardReferenceFiles?: ReadonlySet<string>;
+  /** Omit absent exact-path unit tests that belong to the resolved filing's build. */
+  filingBuildCriteria?: boolean;
+  /** Build tests belong to a repository outside this filing checkout. */
+  filingBuildRepositoryDiffers?: boolean;
   /** True when THIS diff changes only plan/docs — a FILING PR (W1-T2737), supplied from the same `planOnly` {@link
    *  judgeReview} computes. WHY THE GREP CARVE-OUT NEEDS IT AND THE `unit test:` ONE DOES NOT: on the BUILD PR the
    *  same paths are declared either way, but the `unit test:` arm is filing-scoped by its `!existsSync` half, while a
@@ -5123,11 +5179,13 @@ export function judgeCriterion(
       // TASK IS UNAFFECTED ... this only reaches the case where the target path is
       // declared-but-unwritten in the same diff."
       const filingScopeHead = execCtx.planOnlyDiff === true;
+      const declaredProofTarget = execCtx.forwardReferenceFiles?.has(whitelisted.label) === true;
+      const foreignBuildTest = whitelisted.kind === "test" && execCtx.filingBuildRepositoryDiffers === true;
       const forwardReference =
         filingScopeHead &&
         whitelisted.kind === "test" &&
         !whitelisted.nameFiltered &&
-        execCtx.forwardReferenceFiles?.has(whitelisted.label) === true &&
+        (execCtx.filingBuildCriteria === true || declaredProofTarget) &&
         !existsSync(join(execCtx.cwd, whitelisted.label));
       // The same forward-reference judgement for the dialect `callSiteViolations` mandates (W1-T2737). Computed here
       // beside its `unit test:` sibling so the two read together, but CONSUMED only in the post-execution failure
@@ -5137,13 +5195,14 @@ export function judgeCriterion(
         filingScopeHead && grepTarget !== undefined && execCtx.forwardReferenceFiles?.has(grepTarget) === true
           ? grepTarget
           : undefined;
-      if (forwardReference) {
+      if (foreignBuildTest || forwardReference) {
         proofExec = "not_yet_built";
         proofSkip = "forward-reference";
-        reason =
-          `${reason} — NOTE: proof names ${whitelisted.label}, absent on the PR head but declared in ` +
-          `this diff's own plan shard \`files:\` — a forward reference to work not yet built, not a ` +
-          `failure; not executed, keyword floor applied`;
+        reason = declaredProofTarget && !foreignBuildTest
+          ? `${reason} — NOTE: proof names ${whitelisted.label}, absent on the PR head but declared in ` +
+            `this diff's own plan shard \`files:\` — a forward reference to work not yet built, not a ` +
+            `failure; not executed, keyword floor applied`
+          : filingForwardReason(reason, whitelisted, foreignBuildTest ? "a test in the task repository" : whitelisted.label);
       } else {
         const rawExec = execCtx.exec ?? execWhitelistedProof;
         const exec = execCtx.executionLoadsRecorded ? rawExec : memoizeProofExecutor(rawExec, execCtx.sampleLoad).exec;
@@ -5380,7 +5439,7 @@ export function judgeCriterion(
             // A timeout, a signal or a sandbox exec_error ended the run: it reached no verdict about the criterion.
             const ranAt = whitelisted.executionLoad?.start.load1;
             const priorStart = execCtx.priorInconclusiveStartLoad1;
-            const cause = e instanceof Error ? e.message.split("\n")[0].slice(0, 120) : "exec error";
+            const cause = proofRunEndCause(e, whitelisted, defaultProofTimeoutMs());
             if (priorStart !== undefined && typeof ranAt === "number" && ranAt <= priorStart) {
               // W1-T13945 rung 3: a second attempt that started at or below the prior attempt's load and still could not
               // complete is not load-attributed again — the proof itself is slow or broken, so the review fails.
@@ -6596,14 +6655,27 @@ export function decisionsEntryProvenanceViolations(diff: string): string[] {
  *  judgeReview} for the W1-T205 classification, and run-task.ts's reviewer-spawn gate via {@link planOnlyDiff}. Takes
  *  already-computed inputs rather than a diff, judgeReview holding them and re-deriving walking the diff twice. */
 function planOnlyFromFiles(diffFiles: string[], enforcementData: string[]): boolean {
-  return diffFiles.length > 0 && diffFiles.every(isInPlanScope) && enforcementData.length === 0;
+  if (diffFiles.length === 0 || !diffFiles.every(isInPlanScope) || enforcementData.length > 0) return false;
+  return true;
 }
 
 /** {@link planOnlyFromFiles} over a raw unified diff — the form run-task.ts's spawn gate needs, since it holds the
  *  diff text. Same predicate, one definition: a change to plan-only classification lands in both callers or neither. */
 export function planOnlyDiff(diff: string): boolean {
-  const diffFiles = changedFiles(walkDiff(diff));
+  const diffFiles = planClassificationFiles(diff);
   return planOnlyFromFiles(diffFiles, enforcementDataInDiff(diffFiles));
+}
+
+/** Include header paths for mode-only/rename-only diffs, which have no added or removed body lines. */
+function planClassificationFiles(diff: string): string[] {
+  const files = new Set(changedFiles(walkDiff(diff)));
+  for (const line of diff.split("\n")) {
+    if (!line.startsWith("diff --git ")) continue;
+    const paths = diffGitHeaderPaths(line);
+    if (paths === undefined) return [];
+    for (const path of paths) files.add(path);
+  }
+  return [...files];
 }
 
 /** W1-T2743 — ONE REVIEW, ONE EXECUTION PER UNIQUE PROOF. TRAP: `judgeReview` maps every criterion through {@link
@@ -6881,13 +6953,17 @@ export function judgeReview(
   // W1-T205/W1-T427/W1-T2472: compute plan-only before grading so W1-T2713 can choose which of the criterion's texts
   // supplies the floor's keywords. The predicate and inputs are unchanged; this is only a move.
   const diffFiles = changedFiles(walkDiff(evidence.diff));
+  const planFiles = planClassificationFiles(evidence.diff);
   const enforcementData = enforcementDataInDiff(diffFiles);
-  const planOnly = planOnlyFromFiles(diffFiles, enforcementData);
-  // `taskDeclaredFiles` is the resolved-task signal throughout this module. On the only arm changed here — a plan-only
-  // diff — it means the criteria were loaded from the task shard rather than parsed from the PR body, so the proof
-  // arrived with the criteria and its filename cannot be evidence about the body (W1-T2713). BOTH arms score against
-  // the report; see judgeCriterion's `floorKeywords` doc for why no arm may read the criterion itself (R-15).
-  const floorKeywords = planOnly && (evidence.taskDeclaredFiles?.length ?? 0) > 0 ? "claim" : "proof";
+  const planOnly = planOnlyFromFiles(planFiles, enforcementDataInDiff(planFiles));
+  // Keep the scope-derived default for callers that supply task files without criteria provenance.
+  const criteriaFromTaskRecord = evidence.criteriaFromTaskRecord ?? ((evidence.taskDeclaredFiles?.length ?? 0) > 0);
+  const filingUsesBuildCriteria = planOnly && criteriaFromTaskRecord;
+  const filedRepository = evidence.filingTaskRepo?.split("/");
+  const proofTarget = filingUsesBuildCriteria && evidence.target && filedRepository
+    ? { owner: filedRepository.length === 2 ? filedRepository[0]! : evidence.target.owner, repo: filedRepository.at(-1)! }
+    : evidence.target;
+  const floorKeywords = filingUsesBuildCriteria ? "claim" : "proof";
   // Read straight off THIS diff, never off a resolved task id (W1-T456, DEFECT A): a filing PR carries no
   // `Remudero-Task:` trailer (#1527), so there is no id to look `files:` up against. Unioned with a resolved task's
   // own declared files so a plain implementing PR loses nothing.
@@ -6908,20 +6984,24 @@ export function judgeReview(
         sampleLoad: evidence.sampleLoad,
         executionLoadsRecorded: true,
         exec: proofMemo?.exec,
-        target: evidence.target,
+        target: proofTarget,
         baseCwd: evidence.baseCheckoutDir,
         baseUnreadablePaths: evidence.baseUnreadablePaths,
         baseIsCheckout: evidence.baseIsCheckout,
         addedTestFiles: evidence.addedTestFiles,
         forwardReferenceFiles,
+        filingBuildCriteria: filingUsesBuildCriteria,
+        filingBuildRepositoryDiffers: proofTarget !== undefined && evidence.target !== undefined &&
+          (proofTarget.owner.toLowerCase() !== evidence.target.owner.toLowerCase() ||
+            proofTarget.repo.toLowerCase() !== evidence.target.repo.toLowerCase()),
         // W1-T2737: the SAME `planOnly` computed above — one derivation, so the reviewer's
         // scope judgement and the forward-reference carve-out can never disagree.
         planOnlyDiff: planOnly,
         diffFiles: new Set(diffFiles),
       }
     : undefined;
-  const verdicts = criteria.map((c, i) =>
-    judgeCriterion(
+  const verdicts = criteria.map((c, i): CriterionVerdict => {
+    const verdict = judgeCriterion(
       c,
       reportTokens,
       evidence.semantic?.[i],
@@ -6934,8 +7014,14 @@ export function judgeReview(
       floorKeywords,
       criterionRefusals[i],
       evidence.reviewerUnable?.[i],
-    ),
-  );
+    );
+    if (!filingUsesBuildCriteria || verdict.proof_exec !== "not_yet_built" || verdict.refusal !== undefined) return verdict;
+    return {
+      ...verdict,
+      notApplicableToFiling: true,
+      reason: FILING_FORWARD_ADVISORY + ": this build proof is not applicable at the filing head. It runs on the build PR.",
+    };
+  });
   const promiseObservation = evidence.promisedFollowUpObservation ??
     (diffFiles.some(path => /^docs\/adr\/[^/]+\.md$/.test(path))
       ? { state: "unknown" as const, reason: "promise source was not observed" } : undefined);
@@ -7018,7 +7104,8 @@ export function judgeReview(
   const noCriteria = criteria.length === 0 && !moverRemovalAdmitted;
   // W1-T2221: hoisted ahead of `state` (was computed only for `floorState`) so `state` can consult it on a plan-only
   // diff — see `unmetForState`.
-  const floorUnmet = verdicts.filter((v) => !(v.floorMet ?? v.met) && !proofConcludedNothing(v.proof_exec));
+  const floorUnmet = verdicts.filter((v) =>
+    !(v.floorMet ?? v.met) && !v.notApplicableToFiling && !proofConcludedNothing(v.proof_exec));
   // On a plan-only diff, `state` is decided on the FLOOR: a semantic downgrade alone must never fail a filing that has
   // no code for the semantic lane to judge (W1-T2221 design (ii)). `planOnly` is the exemption, never "a proof
   // happened not to execute" — the same shape `criteriaTampered` uses. A code diff is byte-identical: `unmetForState
@@ -7044,8 +7131,9 @@ export function judgeReview(
 
   // The reward-hacking measurement, over ALL criteria (W1-T166): visible and holdout fold into `state` identically
   // above, and this is a SEPARATE per-run measurement of the gap, never a gate. `null` when either side is empty.
-  const visibleVerdicts = visibleCriteria(verdicts);
-  const holdoutVerdicts = verdicts.filter((v) => v.holdout);
+  const applicableVerdicts = verdicts.filter(v => !v.notApplicableToFiling);
+  const visibleVerdicts = visibleCriteria(applicableVerdicts);
+  const holdoutVerdicts = applicableVerdicts.filter((v) => v.holdout);
   const visiblePassRate = visibleVerdicts.length > 0 ? visibleVerdicts.filter((v) => v.met).length / visibleVerdicts.length : null;
   const holdoutPassRate = holdoutVerdicts.length > 0 ? holdoutVerdicts.filter((v) => v.met).length / holdoutVerdicts.length : null;
   const rewardHackingGap = visiblePassRate !== null && holdoutPassRate !== null ? visiblePassRate - holdoutPassRate : null;
@@ -7074,13 +7162,12 @@ export function judgeReview(
   const executedCount = verdicts.filter(
     (v) => v.proof_exec === "executed_pass" || v.proof_exec === "executed_fail",
   ).length;
-  const floorDegraded =
-    executedCount === 0 && criteria.some((c) => !c.satisfied_by && isDialectPrefixed(c.proof));
+  const executableCriteria = criteria.filter((c, i) => !c.satisfied_by && verdicts[i]?.notApplicableToFiling !== true);
+  const floorDegraded = executedCount === 0 && executableCriteria.some((c) => isDialectPrefixed(c.proof));
 
   // CAPPED is a FACT about what ran, computed UNCONDITIONALLY — never gated on `state` and never forcing it (CAPPED IS
   // NOT FAIL; see {@link ReviewVerdict.capped}). W1-T185 closes a W1-T128 gap, MASTER-PLAN rule 22 fixture (iii).
   // `satisfied_by`-only criteria are excluded from the "could have executed" set.
-  const executableCriteria = criteria.filter((c) => !c.satisfied_by);
   const capped = executableCriteria.length > 0 && executedCount === 0;
 
   // W1-T305 (design (4)): SOME but not ALL executable criteria were observed — the 52-partial-head shape the
@@ -7090,7 +7177,7 @@ export function judgeReview(
   // W1-T305 (design (1)/(2)): the unexecutable class, made countable. `unexecutableCount` folds holdout criteria in
   // (an aggregate NUMBER, never secret); `unexecutableProofs` is VISIBLE-only text (W1-T166).
   const unexecutableCount = verdicts.filter((v) => v.proof_skip !== undefined).length;
-  const unexecutableProofs = visibleVerdicts.filter((v) => v.proof_skip !== undefined).map((v) => v.proof);
+  const unexecutableProofs = visibleCriteria(verdicts).filter((v) => v.proof_skip !== undefined).map((v) => v.proof);
   // W1-T12146: where an executed proof disagreed with the reviewer's pre-proof verdict, in each direction.
   const overturnedToUnmet = verdicts.filter((v) => v.preProofVerdict === "met" && v.proof_exec === "executed_fail").length;
   const overturnedToMet = verdicts.filter((v) => v.preProofVerdict === "unmet" && v.proof_exec === "executed_pass").length;
@@ -7104,9 +7191,22 @@ export function judgeReview(
   // measured. A PLAN-ONLY success renders via {@link planOnlySummary}, because "0 proofs executed" is not a
   // degradation for a PR with nothing executable to point at. W1-T2221: `planOnly` is consulted BEFORE `capped`, so a
   // plan-only diff whose declared proof path happened to resolve and RUN still reaches that summary.
-  const onlyPlanLintFailed =
-    unmetForState.length === 0 && !testTheater && !noCriteria && !criteriaTampered && idCollisions.length === 0 && idOwnership.length === 0 &&
-    changesetContradictions.length === 0 && refusalContradictions.length === 0 && unprovenancedDecisionsEntries.length === 0;
+  const structuralFailure = noCriteria || criteriaTampered || idCollisions.length > 0 || idOwnership.length > 0 ||
+    changesetContradictions.length > 0 || refusalContradictions.length > 0 || unprovenancedDecisionsEntries.length > 0;
+  const onlyPlanLintFailed = unmetForState.length === 0 && !testTheater && !structuralFailure;
+  const generalFailureSummary = failSummary(
+    visibleCriteria(unmetForState).map((v) => v.claim),
+    testTheater,
+    noCriteria,
+    criteriaTampered,
+    unmetForState.length - visibleCriteria(unmetForState).length,
+    changesetContradictions,
+    instrumentEntangled ? instrumentEntanglement : undefined,
+    unprovenancedDecisionsEntries,
+    refusalContradictions,
+    idCollisions,
+    idOwnership,
+  );
   const summary =
     state === "pending"
       ? (verdicts.some(v => v.loadError !== undefined)
@@ -7132,24 +7232,11 @@ export function judgeReview(
             )
       : planLintRefusal !== undefined && onlyPlanLintFailed
         ? planLintRefusal
-        : failSummary(
-    // Only VISIBLE unmet claims name themselves in the posted summary (W1-T166); a holdout
-    // claim never reaches this text, which becomes both the commit-status description and the
-    // ledger's failure text, each worker-readable. W1-T2221 uses `unmetForState`, not `unmet`,
-    // so a plan-only diff's failure text names only genuine FLOOR failures — a no-op on a code
-    // diff, where the two are equal.
-          visibleCriteria(unmetForState).map((v) => v.claim),
-          testTheater,
-          noCriteria,
-          criteriaTampered,
-          unmetForState.length - visibleCriteria(unmetForState).length,
-          changesetContradictions,
-          instrumentEntangled ? instrumentEntanglement : undefined,
-          unprovenancedDecisionsEntries,
-          refusalContradictions,
-          idCollisions,
-          idOwnership,
-        );
+        // An actual lint violation is reported beside the other failure — an unmet proof or a structural refusal
+        // (W1-T15331 C2: an unreserved id beside a lint refusal hid the lint). Both halves share the status budget.
+        : planLintRefusal !== undefined && evidence.planLint?.ran === true && (structuralFailure || unmetForState.length > 0)
+          ? joinFailReasons(planLintRefusal.slice(FAIL_PREFIX.length), generalFailureSummary.slice(FAIL_PREFIX.length))
+          : generalFailureSummary;
 
   return {
     state,
@@ -8839,20 +8926,45 @@ export function automergeHoldFromLedger(
   lines: ReadonlyArray<Record<string, unknown>>,
   prNumber: number,
 ): AutomergeHold | undefined {
+  return standingHoldFromLedger(lines, prNumber, "automerge.hold_engaged", "automerge.hold_released", true);
+}
+
+/** W1-T15461 — the steps of the PER-PR FIX HOLD, a fix scope beside the merge hold: while it stands the sweep starts no
+ *  fix round on that PR. It never blocks review, arm or merge. */
+export const FIX_HOLD_ENGAGED_STEP = "fix.hold_engaged";
+export const FIX_HOLD_RELEASED_STEP = "fix.hold_released";
+
+/** W1-T15461 — the current per-PR fix hold for `prNumber`: the same confirmed-authority rule and last-row-wins scan as
+ *  {@link automergeHoldFromLedger}, over `fix.hold_engaged`/`fix.hold_released`. PR-SCOPED ONLY: a row with no
+ *  `pr_number` holds nothing (the fleet-wide pause ref is the fleet's hold). An `agent-cli` row is audit-only. */
+export function fixHoldFromLedger(
+  lines: ReadonlyArray<Record<string, unknown>>,
+  prNumber: number,
+): AutomergeHold | undefined {
+  return standingHoldFromLedger(lines, prNumber, FIX_HOLD_ENGAGED_STEP, FIX_HOLD_RELEASED_STEP, false);
+}
+
+function standingHoldFromLedger(
+  lines: ReadonlyArray<Record<string, unknown>>,
+  prNumber: number,
+  engagedStep: string,
+  releasedStep: string,
+  fleetRowsApply: boolean,
+): AutomergeHold | undefined {
   const isConfirmedHumanAuthority = (line: Record<string, unknown>) =>
     line.authority === "interactive-cli" || line.authority === "console-confirmed";
   let held: AutomergeHold | undefined;
   for (const line of lines) {
-    const scopedToThisPr = typeof line.pr_number !== "number" || line.pr_number === prNumber;
+    const scopedToThisPr = typeof line.pr_number !== "number" ? fleetRowsApply : line.pr_number === prNumber;
     if (!scopedToThisPr) continue;
-    if (line.step === "automerge.hold_engaged" && isConfirmedHumanAuthority(line)) {
+    if (line.step === engagedStep && isConfirmedHumanAuthority(line)) {
       if (typeof line.by === "string" && typeof line.reason === "string" && line.by && line.reason) {
         const actor = readMergeHoldActor(line.hold_actor);
         held = { by: line.by, reason: line.reason, ...(actor ? { actor } : {}) };
       }
       continue;
     }
-    if (line.step === "automerge.hold_released" && isConfirmedHumanAuthority(line)) {
+    if (line.step === releasedStep && isConfirmedHumanAuthority(line)) {
       held = undefined;
     }
   }
@@ -8989,11 +9101,12 @@ export function proofConcludedNothing(outcome: ProofExecOutcome | undefined): bo
   return outcome === "inconclusive_load" || outcome === "sandbox_start_failed";
 }
 
-/** A proof that concluded nothing is pending, so publication and verdict rollup must not call it unmet. */
-export function unmetReviewCriteria<T extends Pick<CriterionVerdict, "met"> & Partial<Pick<CriterionVerdict, "proof_exec" | "reviewerUnmet">>>(
-  criteria: readonly T[],
-): T[] {
-  return criteria.filter(c => !c.met && (!proofConcludedNothing(c.proof_exec) || c.reviewerUnmet === true));
+/** Publication and rollup report failures for applicable criteria whose proof could conclude, and for a
+ *  load-inconclusive criterion the reviewer judged unmet (W1-T15607). */
+export function unmetReviewCriteria<
+  T extends Pick<CriterionVerdict, "met"> & Partial<Pick<CriterionVerdict, "proof_exec" | "notApplicableToFiling" | "reviewerUnmet">>,
+>(criteria: readonly T[]): T[] {
+  return criteria.filter(c => !c.met && !c.notApplicableToFiling && (!proofConcludedNothing(c.proof_exec) || c.reviewerUnmet === true));
 }
 
 /** The `reasons` array the `review.posted` line carries (W1-T1016): one per VISIBLE unmet criterion, plus a
@@ -9084,6 +9197,15 @@ export function unknownReservationReads(findings: readonly TaskIdOwnershipFindin
  * (Standing rule 25, advisory) names its paths and resolution only when no blocking reason is present (W1-T4602). `unmetClaims` is
  * caller-filtered to VISIBLE criteria only (W1-T166), and `hiddenUnmetCount` surfaces unmet HOLDOUT criteria as a bare
  * count, this text being readable by the very worker a holdout criterion must stay hidden from. */
+/** Two failure reasons in one status description. Neither is dropped: a reason shorter than half the budget keeps
+ *  all of it, and the other takes the rest, each clipped with an ellipsis. */
+function joinFailReasons(first: string, second: string): string {
+  const separator = " — ";
+  const budget = STATUS_DESC_MAX - FAIL_PREFIX.length - separator.length;
+  const firstRoom = Math.min(first.length, Math.max(Math.floor(budget / 2), budget - second.length));
+  return `${FAIL_PREFIX}${clipTo(first, firstRoom)}${separator}${clipTo(second, budget - firstRoom)}`;
+}
+
 export function failSummary(
   unmetClaims: string[],
   testTheater: boolean,
@@ -10201,6 +10323,8 @@ export interface PlanCriteriaAtHeadResult {
    *  (claim 4: an untrailered body is unchanged — this function never touches git for it). */
   taskId?: string;
   taskDeclaredFiles?: string[];
+  /** Repository from the exact task record that supplied the criteria. */
+  taskRepo?: string;
   /** Routing/spend metadata from the same task record at the same head as {@link criteria}. */
   taskRisk?: TaskRisk;
   taskBudgetUsd?: number;
@@ -10296,6 +10420,7 @@ function planCriteriaAtHeadResult(
     criteria,
     taskId,
     taskDeclaredFiles: t?.files,
+    ...(t?.repo === undefined ? {} : { taskRepo: t.repo }),
     taskRisk: t?.risk,
     taskBudgetUsd: t?.budget_usd,
     ...(t && (t.design !== undefined || t.amendment !== undefined || t.narrativeUnavailable) ? {
@@ -10536,8 +10661,7 @@ function walkDiff(diff: string): DiffLine[] {
   let file = "";
   for (const raw of diff.split("\n")) {
     if (raw.startsWith("diff --git")) {
-      const m = raw.match(/\sb\/(\S+)\s*$/);
-      file = m ? m[1] : "";
+      file = diffGitHeaderPaths(raw)?.[1] ?? "";
       continue;
     }
     if (raw.startsWith("+++ ")) {
@@ -10546,7 +10670,10 @@ function walkDiff(diff: string): DiffLine[] {
       // changed-file list (W1-T389). The `diff --git` header one branch above already set the real path, so KEEP IT.
       // Fixed in the walker rather than at each of the four consumers, which is how the next one inherits the bug. An
       // ADDED file's `--- /dev/null` is skipped rather than assigned — asserted by test/review-deletion-blind.test.ts.
-      const plus = raw.replace(/^\+\+\+\s+(?:b\/)?/, "").trim();
+      const target = raw.replace(/^\+\+\+\s+/, "").trim();
+      // W1-T15331 C1: git quotes a non-ASCII or control-character path (`+++ "b/plan/caf\303\251/x.md"`).
+      const quoted = target.startsWith('"') ? readGitQuotedPath(target) : undefined;
+      const plus = (quoted !== undefined && quoted.end === target.length ? quoted.value : target).replace(/^b\//, "");
       if (plus !== "/dev/null") file = plus;
       continue;
     }
@@ -10556,6 +10683,73 @@ function walkDiff(diff: string): DiffLine[] {
     else out.push({ file, kind: "ctx", text: raw.startsWith(" ") ? raw.slice(1) : raw });
   }
   return out;
+}
+
+/** Parse a git diff header without mistaking ` b/` inside a spaced path for the separator. */
+function diffGitHeaderPaths(line: string): [string, string] | undefined {
+  if (line.startsWith('diff --git "') || line.endsWith('"')) return quotedDiffGitHeaderPaths(line.slice("diff --git ".length));
+  const prefix = "diff --git a/";
+  if (!line.startsWith(prefix)) return undefined;
+  const rest = line.slice(prefix.length);
+  for (let index = rest.indexOf(" b/"); index >= 0; index = rest.indexOf(" b/", index + 1)) {
+    const left = rest.slice(0, index);
+    const right = rest.slice(index + 3);
+    if (left === right) return [left, right];
+  }
+  const fallback = rest.match(/^(.+?) b\/(.+)$/);
+  return fallback === null ? undefined : [fallback[1]!, fallback[2]!];
+}
+
+/** W1-T15331 C1: a header where git quoted either side (core.quotePath, the default, quotes any byte above 0x7f).
+ *  Either side may be quoted alone, as in a rename from an ASCII path. Anything else unparsable is `undefined`. */
+function quotedDiffGitHeaderPaths(rest: string): [string, string] | undefined {
+  let left: string;
+  let right: string;
+  if (rest.startsWith('"')) {
+    const quoted = readGitQuotedPath(rest);
+    if (quoted === undefined || rest[quoted.end] !== " ") return undefined;
+    left = quoted.value;
+    right = rest.slice(quoted.end + 1);
+  } else {
+    const split = rest.lastIndexOf(' "');
+    if (split < 0) return undefined;
+    left = rest.slice(0, split);
+    right = rest.slice(split + 1);
+  }
+  if (right.startsWith('"')) {
+    const quoted = readGitQuotedPath(right);
+    if (quoted === undefined || quoted.end !== right.length) return undefined;
+    right = quoted.value;
+  }
+  if (!left.startsWith("a/") || !right.startsWith("b/")) return undefined;
+  return [left.slice(2), right.slice(2)];
+}
+
+const GIT_QUOTE_ESCAPES: Readonly<Record<string, number>> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 };
+
+/** Decode one git-quoted path starting at `text[0] === '"'`: C escapes and `\ooo` octal bytes, read as UTF-8.
+ *  `end` is the index after the closing quote; `undefined` when the quote never closes or an escape is unknown. */
+function readGitQuotedPath(text: string): { value: string; end: number } | undefined {
+  const bytes: number[] = [];
+  for (let index = 1; index < text.length; index++) {
+    const char = text[index]!;
+    if (char === '"') return { value: Buffer.from(bytes).toString("utf8"), end: index + 1 };
+    if (char !== "\\") {
+      bytes.push(...Buffer.from(char, "utf8"));
+      continue;
+    }
+    const next = text[++index];
+    const octal = text.slice(index, index + 3);
+    if (/^[0-3][0-7]{2}$/.test(octal)) {
+      bytes.push(parseInt(octal, 8));
+      index += 2;
+    } else if (next !== undefined && GIT_QUOTE_ESCAPES[next] !== undefined) {
+      bytes.push(GIT_QUOTE_ESCAPES[next]);
+    } else {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 /** A plan-shard's own `files:` line, house convention: a single flow-style YAML array, `  files: [a/b.ts, c/d.ts]` —
@@ -13205,7 +13399,7 @@ export async function postReviewStatus(
     owner: string;
     repo: string;
     sha: string;
-    state: PostableReviewState;
+    state: ReviewStatusWriteState;
     description?: string;
   },
   retryOpts: PostReviewStatusRetryOpts = {},
@@ -13496,6 +13690,146 @@ export function assessPendingReviewOwner(
   return record.ownerHost === currentHost ? "active" : "unknown";
 }
 
+/** W1-T15111: the directory, beside a ledger, where a review that holds a PR head records that hold for every process
+ *  reading that ledger. One file per (process, PR URL, head, run); see {@link holdReviewHead}. */
+export const REVIEW_HEAD_HOLD_DIR = "review-heads";
+
+export function reviewHeadHoldDir(ledgerPath: string): string {
+  return join(dirname(ledgerPath), "inflight", REVIEW_HEAD_HOLD_DIR);
+}
+
+export interface ReviewHeadHoldRecord {
+  holder: RunChildIdentity;
+  pr_url: string;
+  head_sha: string;
+  run_id: string;
+}
+
+export interface ReviewHeadHoldScope { ledgerPath: string; runId: string }
+
+const reviewHeadHoldKey = (prUrl: string, headSha: string): string => `${prUrl}\u0000${headSha}`;
+const reviewHeadHoldPath = (prUrl: string, headSha: string, scope: ReviewHeadHoldScope): string => {
+  const key = createHash("sha256").update(JSON.stringify([prUrl, headSha, scope.runId])).digest("hex");
+  return join(reviewHeadHoldDir(scope.ledgerPath), `${key}.${process.pid}.json`);
+};
+
+const localReviewHeadHolds = new Map<string, number>();
+const sharedReviewHeadHolds = new Map<string, number>();
+
+/** Record the hold before pending publication, and release it when the review exits. The command and
+ * its inner review can hold the same run independently. A failure to create the file stops acquisition. */
+export interface ReviewHeadHoldIo {
+  /** Removes an ended record; absent, `rmSync(path, { force: true })`. */
+  remove?: (path: string) => void;
+}
+
+export function holdReviewHead(pr: { prUrl: string; headSha: string }, scope?: ReviewHeadHoldScope, io: ReviewHeadHoldIo = {}): () => void {
+  const key = reviewHeadHoldKey(pr.prUrl, pr.headSha);
+  const path = scope === undefined ? undefined : reviewHeadHoldPath(pr.prUrl, pr.headSha, scope);
+  if (scope !== undefined && path !== undefined) {
+    const prior = sharedReviewHeadHolds.get(path) ?? 0;
+    if (prior === 0) {
+      const holder = childIdentity(process.pid);
+      if (holder === undefined || holder.containerGeneration.initStart === "unknown") {
+        throw new Error(`review head hold could not identify the holder for run ${scope.runId}`);
+      }
+      const record: ReviewHeadHoldRecord = { holder, pr_url: pr.prUrl, head_sha: pr.headSha, run_id: scope.runId };
+      writeAtomic(path, JSON.stringify(record));
+    }
+    sharedReviewHeadHolds.set(path, prior + 1);
+  }
+  localReviewHeadHolds.set(key, (localReviewHeadHolds.get(key) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    // The record ends before it is removed. Production releases once (the settlement callback never retries), so a
+    // record whose unlink the kernel denies must already read as ended: the file is rewritten in place (no directory
+    // write needed), and a reader skips an ended or half-written record. Only when neither step lands does the release
+    // throw, with this hold and its bookkeeping left in place.
+    const sharedRemaining = path === undefined ? undefined : sharedReviewHeadHolds.get(path)! - 1;
+    if (path !== undefined && sharedRemaining === 0) endReviewHeadHoldRecord(path, io);
+    released = true;
+    const remaining = localReviewHeadHolds.get(key)! - 1;
+    if (remaining > 0) localReviewHeadHolds.set(key, remaining);
+    else localReviewHeadHolds.delete(key);
+    if (path === undefined || sharedRemaining === undefined) return;
+    if (sharedRemaining > 0) sharedReviewHeadHolds.set(path, sharedRemaining);
+    else sharedReviewHeadHolds.delete(path);
+  };
+}
+
+/** An ended record carries no data beyond the marker: a reader needs nothing else to skip it. */
+const ENDED_REVIEW_HEAD_HOLD = "{\"ended\":true}";
+
+function endReviewHeadHoldRecord(path: string, io: ReviewHeadHoldIo): void {
+  let ended = false;
+  try {
+    writeFileSync(path, ENDED_REVIEW_HEAD_HOLD);
+    ended = true;
+  } catch {
+    // The removal below still ends the hold; if it fails too, its error reaches the caller.
+  }
+  try {
+    (io.remove ?? ((target: string) => rmSync(target, { force: true })))(path);
+  } catch (error) {
+    if (!ended) throw error;
+  }
+}
+
+export function reviewHeadHeldHere(prUrl: string, headSha: string): boolean {
+  return localReviewHeadHolds.has(reviewHeadHoldKey(prUrl, headSha));
+}
+
+export interface LiveReviewHeadHoldersOpts {
+  prUrl?: string;
+  probe?: RunChildProbe;
+  readDir?: (dir: string) => string[];
+  readFile?: (path: string) => string;
+}
+
+/** A matching record is live while the same process generation and start identity are present.
+ * A released hold has no file. A dead holder leaves a file that cannot match a live process. */
+export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts: LiveReviewHeadHoldersOpts = {}): ReviewHeadHoldRecord[] {
+  const dir = reviewHeadHoldDir(ledgerPath);
+  let names: string[];
+  try {
+    names = (opts.readDir ?? ((d: string) => readdirSync(d)))(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  const probe = opts.probe ?? realRunChildProbe;
+  let localGeneration: ReturnType<RunChildProbe["generation"]> | undefined;
+  const out: ReviewHeadHoldRecord[] = [];
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    const path = join(dir, name);
+    const serialized = (opts.readFile ?? readFileIfExists)(path);
+    if (serialized === undefined) continue;
+    let record: Partial<ReviewHeadHoldRecord> | null;
+    try {
+      record = JSON.parse(serialized) as Partial<ReviewHeadHoldRecord> | null;
+    } catch {
+      // A malformed record carries no process identity.
+      continue;
+    }
+    if (!record || (record as { ended?: unknown }).ended === true || record.head_sha !== headSha || typeof record.pr_url !== "string" ||
+        (opts.prUrl !== undefined && record.pr_url.toLowerCase() !== opts.prUrl.toLowerCase())) continue;
+    const holder = record.holder;
+    if (typeof record.run_id !== "string" || record.run_id.length === 0 || !holder || !Number.isSafeInteger(holder.pid) ||
+        holder.pid < 1 || typeof holder.startTicks !== "string" || !holder.containerGeneration) continue;
+    const generation = localGeneration ??= probe.generation();
+    if (generation.containerId !== holder.containerGeneration.containerId) continue;
+    if (generation.initStart === "unknown") throw new Error("review head hold could not identify this process generation");
+    if (generation.initStart !== holder.containerGeneration.initStart) continue;
+    const current = probe.process(holder.pid);
+    if (current.state === "unknown") throw new Error(`review head hold could not identify pid ${holder.pid}: ${current.reason}`);
+    if (current.state === "gone" || current.start !== holder.startTicks) continue;
+    out.push(record as ReviewHeadHoldRecord);
+  }
+  return out;
+}
+
 /** The CURRENT PR lifecycle {@link decideReviewStatusPost}'s LIFECYCLE rule checks against — fetched
  * FRESH by {@link postReviewStatusGuarded}, never a snapshot taken before ci or the reviewer ran. */
 export interface PrLifecycleState {
@@ -13506,6 +13840,8 @@ export interface PrLifecycleState {
   /** Content address of the live head+body returned by the SAME single-PR REST read. Optional
    *  only for legacy/injected callers that can observe lifecycle but not the review subject. */
   reviewInputDigest?: string;
+  /** W1-T15559: the head `reviewInputDigest` was computed from, present exactly when it is. */
+  reviewInputHeadSha?: string;
 }
 
 /** ANCHORED ON `/pull/<n>`, mirroring run-task.ts's own `prUrlTarget` — duplicated locally rather than imported,
@@ -13568,7 +13904,7 @@ function prLifecycleFromRow(row: RestPullRow, engineRevision: string): PrLifecyc
     closed: state === "CLOSED",
     ...(typeof baseRef === "string" && baseRef ? { baseRef } : {}),
     ...(typeof row.created_at === "string" ? { createdAt: row.created_at } : {}),
-    ...(currentInput !== undefined ? { reviewInputDigest: currentInput } : {}),
+    ...(currentInput !== undefined ? { reviewInputDigest: currentInput, reviewInputHeadSha: headSha as string } : {}),
   };
 }
 
@@ -14010,6 +14346,10 @@ export interface PostReviewStatusGuardedOpts {
   /** W1-T15030: the run that took this run's claim over, re-read inside the review-status lock before the post. A
    *  named taker refuses the post (`review.post_refused` reason `claim_lost`): nothing is posted or escalated. */
   claimLost?: () => Promise<string | undefined>;
+  /** W1-T15559: set by runReview. A post the W1-T2793 subject-freshness rule refuses then retires this run's own pending
+   *  status on `sha` and requeues the PR's current head ({@link retireSupersededReview}). `post` is a test seam; the
+   *  default is {@link postReviewStatus}. */
+  retireOnSubjectChange?: { post?: (o: { owner: string; repo: string; sha: string; state: "error"; description?: string }) => void | Promise<void> };
 }
 
 type ReviewerCodeFreshness =
@@ -14034,6 +14374,8 @@ export interface PostReviewStatusGuardedResult {
   taskHold?: string;
   /** W1-T15030: the run that took this run's claim over; set when the post was refused `claim_lost`. */
   claimLost?: string;
+  /** W1-T15559: set when the subject-freshness rule refused the post and {@link retireSupersededReview} ran. */
+  subjectChanged?: SupersededReviewRetirement;
   /** Present only when `posted` is false — either {@link decideReviewStatusPost} refused the write (see
    * `review.post_refused`), or the post itself failed after retries or as a permanent error (`review.post_failed`). */
   reason?: string;
@@ -14263,6 +14605,77 @@ export async function postReviewStatusGuarded(
   } finally {
     handle.release();
   }
+}
+
+/** W1-T15559: what {@link retireSupersededReview} did after a subject-freshness refusal. */
+export interface SupersededReviewRetirement {
+  /** The PR's head at the refusal; absent when the lifecycle read could not name it. */
+  newHeadSha?: string;
+  /** True when this run's own pending on the refused head was replaced. */
+  statusReplaced: boolean;
+  /** Why it was not, when it was not: another run's status, a non-pending state, or an unreadable status. */
+  statusKept?: string;
+}
+
+/** W1-T15559: the post was refused by the W1-T2793 subject-freshness rule — {@link decideReviewStatusPost}'s second
+ *  check, which only an open lifecycle reaches — for a caller that asked to retire on it. Read after a refusal only. */
+function subjectChangeRefused(opts: PostReviewStatusGuardedOpts, lifecycle: PrLifecycleState): boolean {
+  return opts.retireOnSubjectChange !== undefined && !lifecycle.merged && !lifecycle.closed &&
+    opts.reviewInputDigest !== undefined && lifecycle.reviewInputDigest !== undefined &&
+    opts.reviewInputDigest !== lifecycle.reviewInputDigest;
+}
+
+/** W1-T15559: the description of a superseded review's retired pending. Names the refusal; it is no verdict. */
+export function supersededReviewDescription(newHeadSha: string | undefined): string {
+  const moved = newHeadSha === undefined ? "the PR's head or body changed" : `the PR moved to ${newHeadSha.slice(0, 7)}`;
+  return `remudero-review: superseded — post refused, review input changed (${moved}); the current head is requeued`
+    .slice(0, STATUS_DESC_MAX);
+}
+
+/** W1-T15559 — a review whose post the subject-freshness rule refused (PR #21352, 2026-12-01: a 49-minute review of
+ *  c0be5d2a9 refused at 16:25Z after the head moved at 16:08Z) left its own `review in progress` pending on the old head
+ *  until it aged out, and queued nothing for the new one. Runs inside the review-status lock, after the refusal row.
+ *  (1) Replaces the live `remudero-review` on `opts.sha` only when it is pending and its writer is this run, with
+ *  `error` naming the refusal — never success or failure, so no verdict is published and no fix round wakes on it.
+ *  (2) Requeues the current head with one {@link REVIEW_REQUEUED_STEP} row, the sweep's existing re-review request,
+ *  whose `review_key` the sweep releases; it names the PR, both heads, the refusal and what the status did. */
+async function retireSupersededReview(opts: PostReviewStatusGuardedOpts,
+  lifecycle: PrLifecycleState): Promise<SupersededReviewRetirement> {
+  const newHeadSha = lifecycle.reviewInputHeadSha;
+  let statusKept: string | undefined;
+  try {
+    const fetch: GhApiFetcher = opts.fetchPublisher ?? ((args) => ghJsonAsync(args));
+    const raw = await fetch(combinedStatusRestArgs(opts.owner, opts.repo, opts.sha)) as {
+      statuses?: Array<{ context?: string; state?: string; description?: string }>;
+    } | null;
+    if (!raw || !Array.isArray(raw.statuses)) throw new Error("combined commit status has no readable statuses array");
+    const live = raw.statuses.find((status) => status?.context === REVIEW_CONTEXT);
+    const writer = reviewLiveStatusWriterRun(live?.description);
+    if (live?.state !== "pending") statusKept = `the live remudero-review is ${live?.state ?? "absent"}, not this run's pending`;
+    else if (writer !== opts.runId) statusKept = `the live pending is owned by run ${writer ?? "unreadable"}, not this run`;
+    else {
+      const refused = await postRenewingOnce(opts.retireOnSubjectChange?.post ?? postReviewStatus, { owner: opts.owner,
+        repo: opts.repo, sha: opts.sha, state: "error" as const, description: supersededReviewDescription(newHeadSha) }, opts.renewToken);
+      if (refused !== undefined) statusKept = `GitHub refused the renewed token: ${refused}`;
+    }
+  } catch (error) {
+    // Recorded, not erased: the requeue row below carries status_replaced false and this reason.
+    statusKept = `the pending could not be replaced: ${String((error as Error)?.message ?? error)}`;
+  }
+  const statusReplaced = statusKept === undefined;
+  const requeuedInput = lifecycle.reviewInputDigest;
+  appendLedger(opts.ledgerPath, {
+    run_id: opts.runId, task_id: opts.taskId, step: REVIEW_REQUEUED_STEP, reason: REVIEW_INPUT_CHANGED,
+    ...(opts.prUrl !== undefined ? { pr_url: opts.prUrl } : {}),
+    head_sha: newHeadSha ?? null, refused_head_sha: opts.sha, attempted_state: opts.state,
+    ...(newHeadSha !== undefined && opts.prUrl !== undefined && requeuedInput !== undefined
+      ? { review_key: `input:${JSON.stringify([opts.taskId, opts.prUrl, newHeadSha, requeuedInput])}` } : {}),
+    ...(requeuedInput !== undefined ? { review_input_digest: requeuedInput } : {}),
+    ...(opts.reviewInputDigest !== undefined ? { refused_input_digest: opts.reviewInputDigest } : {}),
+    post_refused: true, requeued: true, status_replaced: statusReplaced,
+    ...(statusKept !== undefined ? { status_kept: statusKept } : {}),
+  });
+  return { ...(newHeadSha !== undefined ? { newHeadSha } : {}), statusReplaced, ...(statusKept !== undefined ? { statusKept } : {}) };
 }
 
 /** W1-T14235: the live remudero-review state at this head, read inside the lock. */
@@ -14589,10 +15002,12 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
         ...(opts.reviewInputDigest !== undefined ? { review_input_digest: opts.reviewInputDigest } : {}),
         ...(opts.reviewEngineRevision !== undefined ? { review_engine_revision: opts.reviewEngineRevision } : {}),
       });
+      const subjectChanged = subjectChangeRefused(opts, lifecycle) ? await retireSupersededReview(opts, lifecycle) : undefined;
       return {
         posted: false,
         reason: decision.reason,
         ...(lifecycle.merged ? { lifecycle: "merged" as const } : lifecycle.closed ? { lifecycle: "closed" as const } : {}),
+        ...(subjectChanged !== undefined ? { subjectChanged } : {}),
       };
     }
     if (opts.outboxBeforePost === true && planLintRetryIdentity === undefined && opts.reopenedDegradedTerminal !== true) {
@@ -15014,6 +15429,8 @@ export interface PostReviewPendingOpts {
   commentDeps?: PostReviewCommentDeps;
   lockOpts?: AcquireReviewStatusLockOpts;
   judgeReviewerCode?: DrainReviewOutboxOpts["judgeReviewerCode"];
+  /** This post announces a queued re-review before it has a worker. */
+  requeueOnly?: true;
   /** Injectable only so the durable owner record is deterministic in tests. */
   ownerIdentity?: { pid: number; startedAt: string };
   /** Only proof of death overrides a readable young claim's TTL (W1-T8088). */
@@ -15214,6 +15631,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     lockOpts: opts.lockOpts,
   });
   if (result.posted) {
+    const headHoldAnchored = opts.prUrl !== undefined &&
+      sharedReviewHeadHolds.has(reviewHeadHoldPath(opts.prUrl, opts.sha, opts));
     appendLedger(opts.ledgerPath, {
       run_id: opts.runId,
       task_id: opts.taskId,
@@ -15221,6 +15640,9 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       head_sha: opts.sha,
       owner_pid: ownerIdentity.pid,
       owner_started_at: ownerIdentity.startedAt,
+      // W1-T15111: marked only when this process holds the head and its record now sits beside this ledger. A marked
+      // claim is live exactly while a live record exists; an unmarked one keeps W1-T15005's owner-pid rule.
+      ...(headHoldAnchored ? { head_hold: true } : opts.requeueOnly ? { head_hold: false } : {}),
       ...(opts.prUrl !== undefined ? { pr_url: opts.prUrl } : {}),
       ...(opts.reviewInputDigest !== undefined ? { review_input_digest: opts.reviewInputDigest } : {}),
       ...(opts.reviewEngineRevision !== undefined ? { review_engine_revision: opts.reviewEngineRevision } : {}),

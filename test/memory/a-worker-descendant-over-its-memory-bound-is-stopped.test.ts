@@ -8,7 +8,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -407,25 +407,28 @@ test("a throwing onMember owner loses its own decision, never the sampler's meas
 });
 
 test("the REAL default ports read, stop and ledger a child this test spawned, and say a stop on stderr outside the daemon", async (t) => {
-  // Only this test's own child is ever signalled: its pid comes from spawn, never from a listing.
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => undefined, 30_000)"], { stdio: "ignore" });
-  const exited = new Promise<NodeJS.Signals | null>((resolve) => child.once("exit", (_code, signal) => resolve(signal)));
-  try {
-    const pid = child.pid!;
-    await withTempDir("descendant-bound", async (root) => {
-      const ports = descendantBoundPorts({ root, daemonOwned: () => true });
-      const start = ports.readStart(pid);
-      assert.equal(start, parseProcStat(readFileSync(`/proc/${pid}/stat`, "utf8"))!.start, "the real /proc/<pid>/stat start");
-      ports.kill(pid);
-      assert.equal(await exited, "SIGKILL", "the real kill port sends SIGKILL");
-      ports.write({ run_id: "r", task_id: "MEMORY-BUDGET", step: "worker.descendant_memory_killed", pid });
-      const rows = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
-      assert.equal(rows.length, 1);
-      assert.equal(rows[0].step, "worker.descendant_memory_killed");
-      assert.equal(rows[0].pid, pid);
-    });
-  } finally {
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  if (existsSync("/proc/self/stat")) {
+    t.diagnostic("checking the real descendant start time from procfs");
+    // Only this test's own child is ever signalled: its pid comes from spawn, never from a listing.
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => undefined, 30_000)"], { stdio: "ignore" });
+    const exited = new Promise<NodeJS.Signals | null>((resolve) => child.once("exit", (_code, signal) => resolve(signal)));
+    try {
+      const pid = child.pid!;
+      await withTempDir("descendant-bound", async (root) => {
+        const ports = descendantBoundPorts({ root, daemonOwned: () => true });
+        const start = ports.readStart(pid);
+        assert.equal(start, parseProcStat(readFileSync(`/proc/${pid}/stat`, "utf8"))!.start, "the real /proc/<pid>/stat start");
+        ports.kill(pid);
+        assert.equal(await exited, "SIGKILL", "the real kill port sends SIGKILL");
+        ports.write({ run_id: "r", task_id: "MEMORY-BUDGET", step: "worker.descendant_memory_killed", pid });
+        const rows = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].step, "worker.descendant_memory_killed");
+        assert.equal(rows[0].pid, pid);
+      });
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }
   }
   const said = t.mock.method(console, "error", () => undefined);
   descendantBoundPorts({ root: "/nonexistent", daemonOwned: () => false })

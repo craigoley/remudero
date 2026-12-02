@@ -29,8 +29,11 @@ function refusesUnqualifiedPlatform(f: ReturnType<typeof fixture>): boolean {
   return true;
 }
 
+const noOpenHandles = () => ({ status: 1, stdout: '', stderr: '' });
+
 function compressed(f: ReturnType<typeof fixture>) {
-  const result = compressEvidenceFile(f.path, { apply: true, now: f.now });
+  const options = { apply: true, now: f.now, openFileListing: noOpenHandles };
+  const result = compressEvidenceFile(f.path, options);
   assert.equal(result.disposition, 'LOSSLESSLY_COMPRESSED', result.reason);
   assert.equal(result.publicationMethod, 'pinned-directory-atomic-exchange');
   assert.deepEqual(fs.readFileSync(f.path), f.bytes);
@@ -86,10 +89,11 @@ test('evidence compaction still refuses shared publication beneath a trusted sti
 
 test('evidence compaction keeps an atomic writer under a trusted sticky ancestor', t => {
   const f = fixture(t, fs.realpathSync('/tmp')); if (refusesUnqualifiedPlatform(f)) return;
-  const result = compressEvidenceFile(f.path, { apply: true, now: f.now, beforeExchange() {
+  const options = { apply: true, now: f.now, openFileListing: noOpenHandles, beforeExchange() {
     const writer = join(f.dir, 'writer');
     fs.writeFileSync(writer, 'new atomic writer', { mode: 0o600 }); fs.renameSync(writer, f.path);
-  } });
+  } };
+  const result = compressEvidenceFile(f.path, options);
   assert.equal(result.disposition, 'UNKNOWN_AFTER_PUBLICATION'); assert.equal(result.reason, 'detached-original-changed');
   assert.equal(fs.readFileSync(result.retainedDisplacedPath!, 'utf8'), 'new atomic writer');
   assert.deepEqual(fs.readFileSync(result.retainedOriginalPath!), f.bytes);

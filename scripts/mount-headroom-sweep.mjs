@@ -30,6 +30,7 @@ import { isMainModule } from "./lib/argv.mjs";
 import { ARCHITECT_LANE_STEPS, gatherRuns } from "../src/lib/retro.ts";
 import { SYNTHESIS_ROLES } from "../src/lib/mounts.ts";
 import { ledgerRotationEntries } from "../src/lib/ledger-grep.ts";
+import { ledgerRotationDigests } from "../src/lib/ledger-union.ts";
 import { REPO_ROOT } from "./lib/repo-root.mjs";
 
 export { REPO_ROOT };
@@ -70,7 +71,7 @@ function eachLine(buf, visit) {
  * Visit every line of every rotation (both forms) plus the live file, IN READ ORDER, retaining none:
  * the corpus is gigabytes, and holding it exhausted the daemon's heap on 2026-09-23. Never throws.
  */
-export function scanLedgerCorpus(stateDir, visit, fsDeps = realMountHeadroomFs) {
+export function scanLedgerCorpus(stateDir, visit, fsDeps = realMountHeadroomFs, opts = {}) {
   let names = [];
   try {
     names = fsDeps.readdirSync(stateDir);
@@ -82,6 +83,17 @@ export function scanLedgerCorpus(stateDir, visit, fsDeps = realMountHeadroomFs) 
   const unread = [];
 
   for (const entry of rotations) {
+    if (opts.visitRotation) {
+      // W1-T15627: the rotation is answered whole by the caller (a durable digest); a throw is an unread rotation.
+      try {
+        opts.visitRotation(entry);
+      } catch {
+        unread.push(entry.path);
+        continue;
+      }
+      formsOpened.add(entry.form);
+      continue;
+    }
     let buf;
     try {
       const raw = fsDeps.readFileSync(entry.path);
@@ -142,6 +154,24 @@ export function ledgerRecordCollector({ retainRecord = () => true, observeRecord
       if (seen.has(key)) return;
       seen.add(key);
       records.push(parsed);
+    },
+    /** W1-T15627: a line a rotation digest kept, whose run-tag count and timestamp its digest already carried. */
+    addRetained(line) {
+      let parsed;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (!retainRecord(parsed)) return;
+      const key = createHash("sha1").update(line).digest("base64");
+      if (seen.has(key)) return;
+      seen.add(key);
+      records.push(parsed);
+    },
+    /** W1-T15627: run-tagged lines a rotation digest counted before dedup. */
+    creditRunIdRows(n) {
+      rawRowsWithRunId += n;
     },
     result: () => ({ records, rawRowsWithRunId }),
     identityCount: () => seen.size,
@@ -740,19 +770,63 @@ export function isMountSweepEvidence(row) {
   return MOUNT_SWEEP_LEDGER_STEPS.has(row.step) || Boolean(row.run_id && row.pr_url);
 }
 
+/** W1-T15627: the durable digest store a config pass's sweep reads archived rotations from. Bump the version whenever
+ *  {@link mountSweepRotationDigests}' projection or reduce changes. */
+export const MOUNT_SWEEP_DIGEST_HOLDER = "mount-headroom-sweep";
+export const MOUNT_SWEEP_DIGEST_VERSION = "1";
+const ROTATION_SUMMARY = "mountSweepRotation";
+
+/**
+ * W1-T15627: each archived rotation reduced ONCE, on disk, to what the sweep takes from it: the original text of its
+ * evidence lines (so dedup by line text is unchanged), its newest `ts` and its count of run-tagged rows. OBSERVED
+ * 2026-12-01 on the fleet host: one rebuild parsed all 331 rotations (1.41 GB) for 272 CPU-seconds and 1.7 GB RSS, and
+ * with about 47 rotations a day the config garden rebuilt on almost every pass. A rotation is written once, so a later
+ * rebuild parses only the rotations cut since the last one. Writes only under state/cache/rotation-digests.
+ */
+export function mountSweepRotationDigests(stateDir, fsDeps = realMountHeadroomFs) {
+  const project = (row, line) => ({
+    ...(typeof row.ts === "string" ? { ts: row.ts } : {}),
+    run: typeof row.run_id === "string",
+    ...(isMountSweepEvidence(row) ? { line } : {}),
+  });
+  const reduce = (rows) => {
+    let newestTs;
+    let runIdRows = 0;
+    const lines = [];
+    for (const row of rows) {
+      if (typeof row.ts === "string" && (newestTs === undefined || row.ts > newestTs)) newestTs = row.ts;
+      if (row.run) runIdRows++;
+      if (typeof row.line === "string") lines.push({ line: row.line });
+    }
+    return [{ [ROTATION_SUMMARY]: true, runIdRows, ...(newestTs === undefined ? {} : { newestTs }) }, ...lines];
+  };
+  return ledgerRotationDigests(stateDir, reduce,
+    { holder: MOUNT_SWEEP_DIGEST_HOLDER, reducerVersion: MOUNT_SWEEP_DIGEST_VERSION, projectLine: project }, fsDeps).rotationRecords;
+}
+
 /**
  * THE ONE ENTRY POINT: read the union corpus, dedup, reduce into per-run summaries, and build the
  * per-class sweep. Throws on ZERO distinct runs; spawns and writes nothing.
  */
-export function buildMountHeadroomSweep(stateDir, fsDeps = realMountHeadroomFs) {
+export function buildMountHeadroomSweep(stateDir, fsDeps = realMountHeadroomFs, opts = {}) {
   let newestTs;
+  const observeTs = (ts) => {
+    if (typeof ts === "string" && (newestTs === undefined || ts > newestTs)) newestTs = ts;
+  };
   const collector = ledgerRecordCollector({
     retainRecord: isMountSweepEvidence,
-    observeRecord: (row) => {
-      if (typeof row.ts === "string" && (newestTs === undefined || row.ts > newestTs)) newestTs = row.ts;
-    },
+    observeRecord: (row) => observeTs(row?.ts),
   });
-  const corpus = scanLedgerCorpus(stateDir, (line) => collector.add(line), fsDeps);
+  // W1-T15627: with `rotationDigests` (a {@link mountSweepRotationDigests} hook) archived rotations come from their digests.
+  const visitRotation = opts.rotationDigests && ((entry) => {
+    const read = opts.rotationDigests(entry, () => { throw new Error("mount sweep: a digest hook parses its own rotation"); });
+    const [summary, ...kept] = read.rows;
+    if (!summary || summary[ROTATION_SUMMARY] !== true || !Number.isSafeInteger(summary.runIdRows)) throw new Error(`mount sweep: malformed digest for ${entry.path}`);
+    collector.creditRunIdRows(summary.runIdRows);
+    observeTs(summary.newestTs);
+    for (const row of kept) collector.addRetained(row.line);
+  });
+  const corpus = scanLedgerCorpus(stateDir, (line) => collector.add(line), fsDeps, visitRotation ? { visitRotation } : {});
   const { records, rawRowsWithRunId } = collector.result();
   const runs = gatherRuns(records);
 

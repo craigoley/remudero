@@ -37,6 +37,13 @@ import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 import * as sweepModule from "#test/helpers/sweep-test.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 type Row = Record<string, unknown>;
 type Files = Record<string, string | null>;
 
@@ -93,12 +100,12 @@ function sweepDeps(ledger: Row[], updates: ArmedStalledPr[], tip: () => string, 
     readMainTip: () => tip(),
     readMergedRatchets: async () => judge(),
     updateBranch: (t: ArmedStalledPr) => { updates.push(t); return "updated" as const; },
-    now: () => Date.parse("2026-11-14T20:00:00.000Z"),
+    now: () => Date.parse(clockAt(20 * HOUR_MS)),
   };
 }
 
 function armedPr(n: number, head: string): OpenPrView {
-  return { prNumber: n, prUrl: url(n), taskId: "unfiled", headSha: head, lastActivityAt: "2026-11-14T19:00:00.000Z", reviewState: "success",
+  return { prNumber: n, prUrl: url(n), taskId: "unfiled", headSha: head, lastActivityAt: clockAt(19 * HOUR_MS), reviewState: "success",
     checksState: "green", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: true, mergeState: "behind", changedFiles: [WORKER] };
 }
 
@@ -274,7 +281,7 @@ test("W1-T12717 criterion 7: a withheld crossing is handed to the PR's fix lane 
   const n = 18427;
   const head = "18427aaaa";
   const view: OpenPrView = { prNumber: n, prUrl: url(n), taskId: `W1-T${n}`, headRefName: `run-W1-T${n}-1794691624000`, reviewState: "success",
-    checksState: "green", unmetCriteria: [], priorStrikes: 0, lastActivityAt: "2026-11-14T19:00:00Z", headSha: head, autoMergeArmed: false };
+    checksState: "green", unmetCriteria: [], priorStrikes: 0, lastActivityAt: clockAt(19 * HOUR_MS), headSha: head, autoMergeArmed: false };
   // The arm path withheld the update on this head (main 12 against a ceiling of 10; the PR adds 1).
   const lines: Row[] = [];
   const result = attemptArm(url(n), { ...armDeps([], () => OWN_DIFF, lines), headSha: () => head }, head);
@@ -295,7 +302,7 @@ test("W1-T12717 criterion 7: a withheld crossing is handed to the PR's fix lane 
       escalate: (_p, reason) => { escalated.push(reason); },
       ledgerPath: join(dir, "ledger.ndjson"),
       runId: "SWEEP-12717",
-      now: () => Date.parse("2026-11-14T20:00:00Z"),
+      now: () => Date.parse(clockAt(20 * HOUR_MS)),
       readLedger: () => lines,
       appendLine: (_path, line) => { lines.push(line); },
       log: (step, extra = {}) => { lines.push({ run_id: "SWEEP-12717", step, ...extra }); },
