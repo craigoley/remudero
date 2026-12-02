@@ -1,0 +1,215 @@
+// @not-a-rule-suite: drives the census and gardener with fixture text and a fixture checkout.
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+
+import { fixedClock } from "#src/lib/clock.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+type Crossing = {
+  file: string;
+  line: number;
+  field: string;
+  expiresAt: number;
+  daysLeft: number;
+  inherited?: boolean;
+  verification?: { verdict: string };
+};
+type Measurement = { passed: boolean; pass: number; tests: number };
+type CensusResult = { population: number; reported: Crossing[]; alreadyExpired: Crossing[]; exempt: Crossing[] };
+// @ts-expect-error The JavaScript gate is outside the TypeScript project.
+const { AGED_FIELDS, STALE_DAYS_OFFSET, censusExpiringFixtures, isBlocked, proveNearCrossings } = await import("#scripts/expiring-fixture-census.mjs") as {
+  AGED_FIELDS: ReadonlyArray<{ field: string; offsetDays: number | string; consumers?: readonly string[] }>;
+  STALE_DAYS_OFFSET: string;
+  censusExpiringFixtures: (opts: {
+    files: string[]; readFile: (file: string) => string; now: number; thresholdDays: number;
+    marginDays?: number; readBaseFile?: (file: string) => string;
+  }) => CensusResult;
+  isBlocked: (result: CensusResult) => boolean;
+  proveNearCrossings: (rows: Crossing[], run: (files: string[], days: number) => Map<string, Measurement>, control: number) => void;
+};
+const { DEFUSE_CONTROL_SHIFT_DAYS, gateGardenSpec, loadGateProbes } = await import("#src/lib/gate-gardener.js");
+
+const FILE = "test/fix-lane/rmd-fix-resolves-a-prs-task-from-its-run-branch-as-the-sweep-does.test.ts";
+const OTHER_FILE = "test/fix-lane/rmd-fix-never-reports-a-round-fixed-when-its-progress-judgment-failed.test.ts";
+const BEFORE_21233 = [
+  'const STAMP = "2026-11-14T16:41:24.000Z";',
+  "const pr = {",
+  "          updated_at: STAMP, head: { ref: c.head, sha: SHA }, auto_merge: null,",
+  "};",
+].join("\n");
+const BEFORE_20913 = [
+  'const STAMP = "2026-11-14T16:53:54.000Z";',
+  "const prRest = {",
+  '    updated_at: STAMP, mergeable_state: "blocked", head: { ref: branch, sha: head }, base: { ref: "main", sha: base }, auto_merge: null };',
+  "const input = {",
+  '    checksState: "red", unmetCriteria: [], priorStrikes: 1, lastActivityAt: STAMP,',
+  "};",
+].join("\n");
+const NOW = Date.parse("2026-11-25T00:00:00Z");
+const STALE_DAYS = 14;
+const DAY = 86_400_000;
+const CROSSING = Date.parse("2026-11-28T16:41:24.000Z");
+
+function scan(text: string, opts: { file?: string; now?: number; thresholdDays?: number; marginDays?: number; base?: string } = {}) {
+  const { file = FILE, now = NOW, thresholdDays = STALE_DAYS, marginDays, base } = opts;
+  return censusExpiringFixtures({
+    files: [file], readFile: () => text, now, thresholdDays, marginDays,
+    readBaseFile: base === undefined ? undefined : () => base,
+  });
+}
+
+function locations(rows: Crossing[]) {
+  return rows.map(({ file, line, field, expiresAt }) => [file, line, field, expiresAt]);
+}
+
+test("W1-T15284 criterion 1: the historical sweep stamps cross at their policy age and keep base attribution", () => {
+  const strict = scan(BEFORE_21233);
+  assert.deepEqual(locations(strict.reported), [[FILE, 3, "updated_at", CROSSING]]);
+  assert.equal(isBlocked(strict), true);
+
+  const shorterPolicy = scan(BEFORE_21233, { thresholdDays: 10 });
+  assert.deepEqual(locations(shorterPolicy.alreadyExpired), [[FILE, 3, "updated_at", Date.parse("2026-11-24T16:41:24.000Z")]]);
+  assert.deepEqual(shorterPolicy.reported, []);
+
+  const inherited = scan(BEFORE_21233, { base: BEFORE_21233 });
+  assert.deepEqual(inherited.reported.map((row) => row.inherited), [true]);
+  assert.equal(isBlocked(inherited), false);
+
+  const other = scan(BEFORE_20913, { file: OTHER_FILE });
+  const otherCrossing = Date.parse("2026-11-28T16:53:54.000Z");
+  assert.deepEqual(locations(other.reported), [
+    [OTHER_FILE, 3, "updated_at", otherCrossing],
+    [OTHER_FILE, 5, "lastActivityAt", otherCrossing],
+  ]);
+});
+
+test("W1-T15284 criterion 2: every aged field resolves named stamps with the nearest preceding binding", () => {
+  const first = "2026-11-14T04:00:00.000Z";
+  const second = "2026-11-15T04:00:00.000Z";
+  const third = "2026-11-16T04:00:00.000Z";
+  for (const row of AGED_FIELDS) {
+    const text = [
+      `// ${row.consumers?.[0] ?? "unscoped field"}`,
+      "const HOUR = 60 * 60_000;",
+      "const firstCase = () => {",
+      `  const at = "${first}";`,
+      `  const viaTemplate = { ${row.field}: \`\${at}\` };`,
+      `  return { ${row.field}: at };`,
+      "};",
+      "const secondCase = () => {",
+      `    const at = Date.parse("${second}");`,
+      `    const date = new Date('${third}');`,
+      `    const millis = new Date(\`${second}\`).getTime();`,
+      `    const a = { ${row.field}: new Date(at).toISOString() };`,
+      `    const b = { '${row.field}': date.toISOString() };`,
+      `    const c = { "${row.field}": new Date(millis - 2 * HOUR).toISOString() };`,
+      "};",
+    ].join("\n");
+    const result = scan(text, { now: Date.parse("2026-11-14T00:00:00.000Z"), marginDays: 21, base: text });
+    const offset = (row.offsetDays === STALE_DAYS_OFFSET ? STALE_DAYS : Number(row.offsetDays)) * DAY;
+    assert.deepEqual(result.reported.map((r) => [r.line, r.field, r.expiresAt, r.inherited]), [
+      [5, row.field, Date.parse(first) + offset, true],
+      [6, row.field, Date.parse(first) + offset, true],
+      [12, row.field, Date.parse(second) + offset, true],
+      [13, row.field, Date.parse(third) + offset, true],
+      [14, row.field, Date.parse(second) + offset - 2 * 3_600_000, true],
+    ], row.field);
+  }
+});
+
+test("W1-T15284 criterion 3: only fixed, resolvable stamps are measured and exemptions still apply", () => {
+  const result = scan([
+    'const X = "2026-11-14T16:41:24.000Z";',
+    "const liveMs = Date.now();",
+    "const liveDate = new Date();",
+    "function makeRow(parameter: string) {",
+    "  const a = { updated_at: iso(X) };",
+    "  const b = { updated_at: shift(X, 1) };",
+    "  const c = { updated_at: new Date(X - MYSTERY).toISOString() };",
+    "  const d = { updated_at: liveMs };",
+    "  const e = { updated_at: liveDate.toISOString() };",
+    "  const f = { updated_at: parameter };",
+    "  const g = { updated_at: below };",
+    "  const h = { updated_at: missing };",
+    "  const i = { updated_at: X + suffix };",
+    "  const j = { updated_at: X.toISOString().slice(0, 8) };",
+    "  const k = { updated_at: new Date(X + 99999999999999999).toISOString() };",
+    '  const below = "2026-11-14T16:41:24.000Z";',
+    "  const waived = { updated_at: X }; // expiring-fixture: exempt -- pinned clock",
+    "  // expiring-fixture: exempt -- pinned clock",
+    "  return { updatedAt: X };",
+    "}",
+    "const positive = { lastActivityAt: X };",
+    "function liveRow() {",
+    "  const X = new Date();",
+    "  return { lastActivityAt: X.toISOString() };",
+    "}",
+  ].join("\n"));
+  assert.equal(result.population, 3);
+  assert.deepEqual(locations(result.reported), [[FILE, 21, "lastActivityAt", CROSSING]]);
+  assert.deepEqual(locations(result.exempt), [[FILE, 17, "updated_at", CROSSING], [FILE, 19, "updatedAt", CROSSING]]);
+});
+
+test("W1-T15284 criterion 4: the near-crossing verdict controls charging an inherited sweep stamp", () => {
+  for (const survivesShift of [false, true]) {
+    const result = scan(BEFORE_21233, { now: CROSSING - 0.5 * DAY, base: BEFORE_21233 });
+    assert.deepEqual(result.reported.map((row) => [row.inherited, row.daysLeft]), [[true, 0.5]]);
+    assert.equal(isBlocked(result), false);
+    const calls: Array<[string[], number]> = [];
+    proveNearCrossings(result.reported, (files, days) => {
+      calls.push([files, days]);
+      const passed = days === DEFUSE_CONTROL_SHIFT_DAYS || survivesShift;
+      return new Map(files.map((file) => [file, { passed, pass: Number(passed), tests: 1 }]));
+    }, DEFUSE_CONTROL_SHIFT_DAYS);
+    assert.deepEqual(calls, [[[FILE], DEFUSE_CONTROL_SHIFT_DAYS], [[FILE], 2]]);
+    assert.deepEqual(result.reported.map((row) => row.verification?.verdict), [survivesShift ? "shifted_passed" : "confirmed"]);
+    assert.equal(isBlocked(result), !survivesShift);
+  }
+});
+
+test("W1-T15284 criterion 5: the gardener sees the stamp at merge time and files only the confirmed crossing", async (t) => {
+  const probes = await loadGateProbes(REPO_ROOT);
+  for (const survivesShift of [false, true]) {
+    const repo = gitRepo({ kind: "named-clock-stamp", scope: t });
+    const put = (path: string, text: string) => {
+      const fullPath = join(repo.dir, path);
+      mkdirSync(dirname(fullPath), { recursive: true });
+      writeFileSync(fullPath, text);
+    };
+    put(FILE, BEFORE_21233);
+    put("scripts/source-size-baseline.json", "{}\n");
+    put("scripts/comment-load-baseline.json", "{}\n");
+    put("scripts/learnings-budget-baseline.json", '{"measuredChars":0,"measuredActiveEntries":0}\n');
+    put(".github/workflows/ci-gate.yml", 'jobs:\n  ci-gate:\n    env:\n      REQUIRED: >-\n        [\n        "ci"\n        ]\n      ADVISORY: >-\n        [\n        "dashboard"\n        ]\n');
+    put("plan/tasks.yaml", "[]\n");
+    repo.git("add", ".");
+    repo.git("commit", "-qm", "seed named-stamp gardener fixture");
+    put("state/GATE_OFF-compress", "");
+    put("state/GATE_OFF-false-positive", "");
+
+    const unconfirmed: Array<Record<string, unknown> | undefined> = [];
+    const calls: Array<[string, number]> = [];
+    const spec = gateGardenSpec({
+      repoRoot: repo.dir, stateDir: join(repo.dir, "state"), clock: fixedClock(Date.parse("2026-11-15T04:42:44Z")), seed: 1,
+      log: (step, extra) => {
+        if (step === "gate_garden.defuse_unconfirmed") unconfirmed.push(extra);
+      },
+      openWorkspace: () => assert.fail("inventory must not file"),
+    }, probes, {
+      thresholdDays: STALE_DAYS, openOrigins: () => [],
+      runSuite: (file, days) => {
+        calls.push([file, days]);
+        return days === DEFUSE_CONTROL_SHIFT_DAYS || survivesShift;
+      },
+    });
+    const actions = spec.inventory().candidates.filter((action) => action.class === "defuse");
+    assert.deepEqual(actions.map((action) => action.target), survivesShift ? [] : [`expiring-fixture:${FILE}`]);
+    assert.deepEqual(calls, [[FILE, DEFUSE_CONTROL_SHIFT_DAYS], [FILE, 15]]);
+    assert.deepEqual(unconfirmed, survivesShift ? [{
+      file: FILE, line: 3, crossingDate: "2026-11-28T16:41:24.000Z", outcome: "shifted_passed",
+    }] : []);
+  }
+});

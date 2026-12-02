@@ -204,12 +204,6 @@ export const AGED_FIELDS = [
     evidence: ["DISPATCH_VALUE_WINDOW_MS = 7 * 24 * 60 * 60_000", "const since = nowMs - windowMs", "ts >= since"],
     offsetDays: 7,
     consumers: ["dispatchValueContextForSelection", ".buildDispatchValueContext?.("],
-    // Its stamps are DERIVED from a file clock anchor, never written as literals -- see
-    // `stampsOnLine`. Opt-in per row: MEASURED 2026-10-10, resolving derived stamps for the sweep
-    // rows above surfaced three new crossings (a-requeue-never-cancels-a-sibling-run,
-    // stacked-child-fix-hold, the-sweep-repairs-a-machine-plan-prs-mechanical-reds) and all three
-    // stayed green with their anchor aged a month back -- `runSweep` takes the injected clock.
-    derived: true,
   },
 ];
 
@@ -225,43 +219,44 @@ function stampRe(field) {
   return new RegExp(`(?:^|[^\\w$])\\\\?["'\u0060]?${field}\\\\?["'\u0060]?\\s*:\\s*\\\\?["'\u0060](\\d{4}-\\d{2}-\\d{2}T[^"'\u0060\\\\]*)`);
 }
 
-// ── THE DERIVED STAMP (2026-10-10) ──────────────────────────────────────────────────────────────
-//
-// `stampRe` reads a stamp only when the ISO literal sits ON the field's line. The bomb that took
-// main red on 2026-10-10 never did: the literal lived ONCE, in a file-level clock anchor
-// (`const NOW = Date.parse("2026-10-04T12:00:00Z")`), and every row was DERIVED from it
-// (`ts: new Date(NOW - DAY).toISOString()`). The literal scan measured zero stamps in that file and
-// reported OK. A derived stamp is the same fixed date with arithmetic in front of it, so it is
-// resolved here and judged exactly like a literal one: same margin, same base attribution, same
-// exemption marker, for every row that sets `derived: true`. An offset the resolver cannot
-// evaluate is skipped, never guessed.
-
-const ANCHOR_RE = /^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::\s*number\s*)?=\s*(?:Date\.parse\(\s*["'\u0060](\d{4}-\d{2}-\d{2}T[^"'\u0060]*)["'\u0060]\s*\)|new Date\(\s*["'\u0060](\d{4}-\d{2}-\d{2}T[^"'\u0060]*)["'\u0060]\s*\)\.getTime\(\))\s*;?\s*$/;
+const IDENTIFIER = String.raw`[A-Za-z_$][\w$]*`;
+const CONST_RE = new RegExp(String.raw`^\s*(?:export\s+)?const\s+(${IDENTIFIER})\s*(?::[^=;]+)?=\s*`);
+const ISO_LITERAL = String.raw`["'\x60](\d{4}-\d{2}-\d{2}T[^"'\x60]*)["'\x60]`;
+const ANCHOR_RE = new RegExp(
+  String.raw`^(?:${ISO_LITERAL}|Date\.parse\(\s*${ISO_LITERAL}\s*\)|new Date\(\s*${ISO_LITERAL}\s*\)(?:\.getTime\(\))?)\s*;?\s*(?://.*)?$`,
+);
 const UNIT_RE = /^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::\s*number\s*)?=\s*([\d_]+(?:\s*\*\s*[\d_]+)*)\s*;?\s*$/;
 
-/** File-level clock anchors and numeric unit constants (`DAY = 86_400_000`), by name. */
+/** Clock bindings in source order and file-level numeric units (`DAY = 86_400_000`). */
 export function fileClockConstants(text) {
   const anchors = new Map();
   const units = new Map();
-  for (const line of text.split("\n")) {
-    const a = ANCHOR_RE.exec(line);
-    if (a) {
-      const ms = Date.parse(a[2] ?? a[3]);
-      if (!Number.isNaN(ms)) anchors.set(a[1], ms);
-      continue;
+  for (const [index, line] of text.split("\n").entries()) {
+    const declaration = CONST_RE.exec(line);
+    if (!declaration) continue;
+    const name = declaration[1];
+    const anchor = ANCHOR_RE.exec(line.slice(declaration[0].length));
+    const ms = anchor ? Date.parse(anchor[1] ?? anchor[2] ?? anchor[3]) : NaN;
+    const bindings = anchors.get(name);
+    // An unsupported redeclaration masks an earlier fixed binding of the same name.
+    if (bindings) bindings.push({ index, ms });
+    else if (!Number.isNaN(ms)) anchors.set(name, [{ index, ms }]);
+    if (!anchor) {
+      const u = UNIT_RE.exec(line);
+      if (u) units.set(name, u[2].split("*").reduce((acc, n) => acc * Number(n.trim().replace(/_/g, "")), 1));
     }
-    const u = UNIT_RE.exec(line);
-    if (u) units.set(u[1], u[2].split("*").reduce((acc, n) => acc * Number(n.trim().replace(/_/g, "")), 1));
   }
   return { anchors, units };
 }
 
 /** `ANCHOR`, `ANCHOR - DAY`, `ANCHOR - 30 * DAY + 2 * HOUR`, `ANCHOR - 60_000`: the ms value, or
- *  undefined for anything else (a call, a local, an unknown unit). */
-export function resolveAnchorExpr(expr, { anchors, units }) {
+ *  undefined for anything else (a call, a dynamic binding, an unknown unit). */
+export function resolveAnchorExpr(expr, { anchors, units }, index) {
   const tokens = expr.replace(/\s+/g, "").match(/^([A-Za-z_$][\w$]*)((?:[+-][\w$*]+)*)$/);
-  if (!tokens || !anchors.has(tokens[1])) return undefined;
-  let total = anchors.get(tokens[1]);
+  if (!tokens) return undefined;
+  const anchor = anchors.get(tokens[1])?.findLast((binding) => binding.index < index);
+  if (!anchor || Number.isNaN(anchor.ms)) return undefined;
+  let total = anchor.ms;
   for (const [, sign, term] of tokens[2].matchAll(/([+-])([\w$*]+)/g)) {
     let value = 1;
     for (const factor of term.split("*")) {
@@ -274,19 +269,26 @@ export function resolveAnchorExpr(expr, { anchors, units }) {
   return total;
 }
 
-function derivedStampRe(field) {
-  return new RegExp(`(?:^|[^\\w$])["'\u0060]?${field}["'\u0060]?\\s*:\\s*new Date\\(([^()]+)\\)\\.toISOString\\(\\)`);
+function namedStampRe(field) {
+  const key = String.raw`(?:^|[^\w$])["'\x60]?${field}["'\x60]?\s*:\s*`;
+  // Keep reading derived stamps embedded in backtick-delimited text.
+  const derived = String.raw`new Date\(([^()]+)\)\.toISOString\(\)\x60?`;
+  const direct = String.raw`(${IDENTIFIER})(?:\.toISOString\(\))?`;
+  const template = String.raw`\x60\$\{\s*(${IDENTIFIER})\s*\}\x60`;
+  const end = String.raw`(?=\s*(?:[,;)}\]]|//|$))`;
+  return new RegExp(`${key}(?:${derived}|${direct}|${template})${end}`);
 }
 
-/** Every stamp `row` measures on `line`: the literal one, or one derived from a file clock anchor. */
-export function stampsOnLine(line, row, constants) {
+/** A literal stamp or a supported expression based on a preceding clock binding. */
+export function stampsOnLine(line, row, constants, index) {
   const literal = stampRe(row.field).exec(line);
   if (literal) return [literal[1]];
-  if (!row.derived || !constants || constants.anchors.size === 0) return [];
-  const derived = derivedStampRe(row.field).exec(line);
-  if (!derived) return [];
-  const ms = resolveAnchorExpr(derived[1], constants);
-  return ms === undefined ? [] : [new Date(ms).toISOString()];
+  if (!constants?.anchors.size) return [];
+  const value = namedStampRe(row.field).exec(line);
+  if (!value) return [];
+  const ms = resolveAnchorExpr(value[1] ?? value[2] ?? value[3], constants, index);
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? [] : [date.toISOString()];
 }
 
 /** The population ratchet: each file's measured fixture count as captured on W1-T3334.
@@ -525,7 +527,7 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
       for (const row of rows) {
         // The stamp as it is actually written in a fixture: `field: "2026-08-26T18:15:00Z"`, or
         // derived from a fixed anchor: `field: new Date(NOW - DAY).toISOString()`.
-        const [stampText] = stampsOnLine(line, row, constants);
+        const [stampText] = stampsOnLine(line, row, constants, index);
         if (stampText === undefined) continue;
         population += 1;
         populationByFile[file] = (populationByFile[file] ?? 0) + 1;
@@ -565,9 +567,9 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
       const baseText = readBaseFile(file);
       if (baseText === undefined) continue; // absent at base ⇒ every stamp in it is this diff's
       const baseConstants = fileClockConstants(baseText);
-      for (const line of baseText.split("\n")) {
+      for (const [index, line] of baseText.split("\n").entries()) {
         for (const row of AGED_FIELDS) {
-          for (const stampText of stampsOnLine(line, row, baseConstants)) inheritedKeys.add(`${file}\u0000${row.field}\u0000${stampText}`);
+          for (const stampText of stampsOnLine(line, row, baseConstants, index)) inheritedKeys.add(`${file}\u0000${row.field}\u0000${stampText}`);
         }
       }
     }

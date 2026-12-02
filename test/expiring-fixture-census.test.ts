@@ -797,11 +797,12 @@ test("anchor arithmetic resolves units, products and getTime anchors, and skips 
   assert.equal(new Date(r.reported[0].expiresAt).toISOString(), "2026-10-10T22:00:30.000Z");
 });
 
-test("derived stamps are opt-in per row: a sweep field derived from an anchor stays unmeasured", () => {
+test("a sweep field derived from a fixed anchor is measured at its policy crossing", () => {
   const r = censusExpiringFixtures(
     tree({ "test/a.test.ts": `const T0 = Date.parse("${at(-13 * DAY)}");\n  lastActivityAt: new Date(T0).toISOString(),\n` }),
   );
-  assert.equal(r.population, 0, "the sweep rows measured 3/3 false positives on derived stamps (runSweep injects its clock)");
+  assert.equal(r.population, 1);
+  assert.deepEqual(r.reported.map(({ line, daysLeft }) => [line, daysLeft]), [[2, 1]]);
 });
 
 type ShiftMeasurement = { passed: boolean; pass: number; tests: number };
