@@ -74,7 +74,10 @@ test("W1-T15284 criterion 1: the historical sweep stamps cross at their policy a
   assert.deepEqual(locations(shorterPolicy.alreadyExpired), [[FILE, 3, "updated_at", Date.parse("2026-11-24T16:41:24.000Z")]]);
   assert.deepEqual(shorterPolicy.reported, []);
 
-  const inherited = scan(BEFORE_21233, { base: BEFORE_21233 });
+  const secondsOnlyBase = BEFORE_21233
+    .replace('const STAMP = "2026-11-14T16:41:24.000Z";\n', "")
+    .replace("updated_at: STAMP", 'updated_at: "2026-11-14T16:41:24Z"');
+  const inherited = scan(BEFORE_21233, { base: secondsOnlyBase });
   assert.deepEqual(inherited.reported.map((row) => row.inherited), [true]);
   assert.equal(isBlocked(inherited), false);
 
@@ -93,15 +96,15 @@ test("W1-T15284 criterion 2: every aged field resolves named stamps with the nea
   for (const row of AGED_FIELDS) {
     const text = [
       `// ${row.consumers?.[0] ?? "unscoped field"}`,
-      "const HOUR = 60 * 60_000;",
       "const firstCase = () => {",
       `  const at = "${first}";`,
       `  const viaTemplate = { ${row.field}: \`\${at}\` };`,
       `  return { ${row.field}: at };`,
       "};",
       "const secondCase = () => {",
+      "    const HOUR = 60 * 60_000;",
       `    const at = Date.parse("${second}");`,
-      `    const date = new Date('${third}');`,
+      `    const unused = 0, date = new Date('${third}');`,
       `    const millis = new Date(\`${second}\`).getTime();`,
       `    const a = { ${row.field}: new Date(at).toISOString() };`,
       `    const b = { '${row.field}': date.toISOString() };`,
@@ -111,8 +114,8 @@ test("W1-T15284 criterion 2: every aged field resolves named stamps with the nea
     const result = scan(text, { now: Date.parse("2026-11-14T00:00:00.000Z"), marginDays: 21, base: text });
     const offset = (row.offsetDays === STALE_DAYS_OFFSET ? STALE_DAYS : Number(row.offsetDays)) * DAY;
     assert.deepEqual(result.reported.map((r) => [r.line, r.field, r.expiresAt, r.inherited]), [
+      [4, row.field, Date.parse(first) + offset, true],
       [5, row.field, Date.parse(first) + offset, true],
-      [6, row.field, Date.parse(first) + offset, true],
       [12, row.field, Date.parse(second) + offset, true],
       [13, row.field, Date.parse(third) + offset, true],
       [14, row.field, Date.parse(second) + offset - 2 * 3_600_000, true],
@@ -146,6 +149,9 @@ test("W1-T15284 criterion 3: only fixed, resolvable stamps are measured and exem
     "function liveRow() {",
     "  const X = new Date();",
     "  return { lastActivityAt: X.toISOString() };",
+    "}",
+    "function shadowed(X: string) {",
+    "  return { updated_at: X };",
     "}",
   ].join("\n"));
   assert.equal(result.population, 3);

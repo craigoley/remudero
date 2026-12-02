@@ -220,33 +220,89 @@ function stampRe(field) {
 }
 
 const IDENTIFIER = String.raw`[A-Za-z_$][\w$]*`;
-const CONST_RE = new RegExp(String.raw`^\s*(?:export\s+)?const\s+(${IDENTIFIER})\s*(?::[^=;]+)?=\s*`);
 const ISO_LITERAL = String.raw`["'\x60](\d{4}-\d{2}-\d{2}T[^"'\x60]*)["'\x60]`;
 const ANCHOR_RE = new RegExp(
   String.raw`^(?:${ISO_LITERAL}|Date\.parse\(\s*${ISO_LITERAL}\s*\)|new Date\(\s*${ISO_LITERAL}\s*\)(?:\.getTime\(\))?)\s*;?\s*(?://.*)?$`,
 );
-const UNIT_RE = /^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::\s*number\s*)?=\s*([\d_]+(?:\s*\*\s*[\d_]+)*)\s*;?\s*$/;
+const UNIT_VALUE = String.raw`([\d_]+(?:\s*\*\s*[\d_]+)*)`;
+
+function braceDepthAt(lines) {
+  const depths = [];
+  let depth = 0;
+  for (const line of lines) {
+    depths.push(depth);
+    // Fixture texts are source snippets; ignoring quoted braces keeps object literals harmless.
+    let quote = "";
+    let escaped = false;
+    for (const char of line) {
+      if (escaped) { escaped = false; continue; }
+      if (char === "\\") { escaped = true; continue; }
+      if (quote) { if (char === quote) quote = ""; continue; }
+      if (char === "\"" || char === "'" || char === "`") { quote = char; continue; }
+      if (char === "{") depth += 1;
+      else if (char === "}") depth = Math.max(0, depth - 1);
+    }
+  }
+  return depths;
+}
+
+function parameterShadows(lines) {
+  const shadows = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const declaration = /\bfunction\b[^({]*\(([^)]*)\)\s*\{/.exec(lines[i]);
+    if (!declaration) continue;
+    const params = declaration[1].split(",").map((part) => /^\s*([A-Za-z_$][\w$]*)/.exec(part)?.[1]).filter(Boolean);
+    if (!params.length) continue;
+    let depth = 0;
+    let end = i;
+    for (; end < lines.length; end += 1) {
+      for (const char of lines[end]) {
+        if (char === "{") depth += 1;
+        else if (char === "}") depth -= 1;
+      }
+      if (depth === 0) break;
+    }
+    for (const name of params) shadows.push({ name, start: i, end });
+  }
+  return shadows;
+}
+
+function valueInScope(binding, index, depth, depths) {
+  return binding.index < index && binding.depth <= depth &&
+    (binding.endDepth === undefined || depths[index] <= binding.endDepth);
+}
 
 /** Clock bindings in source order and file-level numeric units (`DAY = 86_400_000`). */
 export function fileClockConstants(text) {
   const anchors = new Map();
   const units = new Map();
-  for (const [index, line] of text.split("\n").entries()) {
-    const declaration = CONST_RE.exec(line);
-    if (!declaration) continue;
-    const name = declaration[1];
-    const anchor = ANCHOR_RE.exec(line.slice(declaration[0].length));
-    const ms = anchor ? Date.parse(anchor[1] ?? anchor[2] ?? anchor[3]) : NaN;
-    const bindings = anchors.get(name);
-    // An unsupported redeclaration masks an earlier fixed binding of the same name.
-    if (bindings) bindings.push({ index, ms });
-    else if (!Number.isNaN(ms)) anchors.set(name, [{ index, ms }]);
-    if (!anchor) {
-      const u = UNIT_RE.exec(line);
-      if (u) units.set(name, u[2].split("*").reduce((acc, n) => acc * Number(n.trim().replace(/_/g, "")), 1));
+  const lines = text.split("\n");
+  const depths = braceDepthAt(lines);
+  const shadows = parameterShadows(lines);
+  for (const [index, line] of lines.entries()) {
+    // Find each declarator independently, including declarations after a comma on the same line.
+    const declarations = [...line.matchAll(/(?:^|\bconst\s+|,)\s*([A-Za-z_$][\w$]*)\s*(?::\s*number\s*)?=\s*/g)];
+    for (const declaration of declarations) {
+      const name = declaration[1];
+      const start = declaration.index + declaration[0].length;
+      const rest = line.slice(start);
+      const end = rest.search(/,(?=\s*[A-Za-z_$][\w$]*\s*(?::\s*number\s*)?=)|;|$/);
+      const initializer = (end < 0 ? rest : rest.slice(0, end)).trim();
+      const anchor = ANCHOR_RE.exec(initializer);
+      const ms = anchor ? Date.parse(anchor[1] ?? anchor[2] ?? anchor[3]) : NaN;
+      const binding = { index, depth: depths[index], ms };
+      const bindings = anchors.get(name) ?? [];
+      bindings.push(binding);
+      anchors.set(name, bindings);
+      const unit = new RegExp(`^${UNIT_VALUE}$`).exec(initializer);
+      if (unit) {
+        const values = units.get(name) ?? [];
+        values.push({ index, depth: depths[index], value: unit[1].split("*").reduce((acc, n) => acc * Number(n.trim().replace(/_/g, "")), 1) });
+        units.set(name, values);
+      }
     }
   }
-  return { anchors, units };
+  return { anchors, units, depths, shadows };
 }
 
 /** `ANCHOR`, `ANCHOR - DAY`, `ANCHOR - 30 * DAY + 2 * HOUR`, `ANCHOR - 60_000`: the ms value, or
@@ -254,15 +310,21 @@ export function fileClockConstants(text) {
 export function resolveAnchorExpr(expr, { anchors, units }, index) {
   const tokens = expr.replace(/\s+/g, "").match(/^([A-Za-z_$][\w$]*)((?:[+-][\w$*]+)*)$/);
   if (!tokens) return undefined;
-  const anchor = anchors.get(tokens[1])?.findLast((binding) => binding.index < index);
+  const depth = arguments[1]?.depths?.[index] ?? 0;
+  const shadows = arguments[1]?.shadows ?? [];
+  if (shadows.some((shadow) => shadow.name === tokens[1] && shadow.start < index && index <= shadow.end)) return undefined;
+  const anchor = anchors.get(tokens[1])?.filter((binding) => valueInScope(binding, index, depth, arguments[1]?.depths ?? [])).at(-1);
   if (!anchor || Number.isNaN(anchor.ms)) return undefined;
   let total = anchor.ms;
   for (const [, sign, term] of tokens[2].matchAll(/([+-])([\w$*]+)/g)) {
     let value = 1;
     for (const factor of term.split("*")) {
       if (/^[\d_]+$/.test(factor)) value *= Number(factor.replace(/_/g, ""));
-      else if (units.has(factor)) value *= units.get(factor);
-      else return undefined;
+      else {
+        const unit = units.get(factor)?.filter((binding) => valueInScope(binding, index, depth, arguments[1]?.depths ?? [])).at(-1);
+        if (!unit) return undefined;
+        value *= unit.value;
+      }
     }
     total += sign === "-" ? -value : value;
   }
@@ -277,6 +339,11 @@ function namedStampRe(field) {
   const template = String.raw`\x60\$\{\s*(${IDENTIFIER})\s*\}\x60`;
   const end = String.raw`(?=\s*(?:[,;)}\]]|//|$))`;
   return new RegExp(`${key}(?:${derived}|${direct}|${template})${end}`);
+}
+
+function inheritanceStampKey(stampText) {
+  const instant = Date.parse(stampText);
+  return Number.isNaN(instant) ? stampText : String(instant);
 }
 
 /** A literal stamp or a supported expression based on a preceding clock binding. */
@@ -569,13 +636,13 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
       const baseConstants = fileClockConstants(baseText);
       for (const [index, line] of baseText.split("\n").entries()) {
         for (const row of AGED_FIELDS) {
-          for (const stampText of stampsOnLine(line, row, baseConstants, index)) inheritedKeys.add(`${file}\u0000${row.field}\u0000${stampText}`);
+          for (const stampText of stampsOnLine(line, row, baseConstants, index)) inheritedKeys.add(`${file}\u0000${row.field}\u0000${inheritanceStampKey(stampText)}`);
         }
       }
     }
   }
   for (const r of reported) {
-    r.inherited = readBaseFile ? inheritedKeys.has(`${r.file}\u0000${r.field}\u0000${r.stamp}`) : undefined;
+    r.inherited = readBaseFile ? inheritedKeys.has(`${r.file}\u0000${r.field}\u0000${inheritanceStampKey(r.stamp)}`) : undefined;
   }
   return { population, populationByFile, reported, exempt, alreadyExpired };
 }
