@@ -23,18 +23,44 @@
  *
  * Exit 0 clean or reported-only, 1 a blocking refusal, 2 could not read (the hook never blocks on 2).
  */
+import { spawnSync } from "node:child_process";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import { configPath, loadConfig } from "../src/lib/config.js";
 import { loadPlanAtRef } from "../src/lib/plan.js";
 import { certainHeadRefusals, extractTaskTrailerId, planOnlyDiff } from "../src/lib/review.js";
-import { certainStaleProofs } from "../src/lib/proof-base-stale.js";
+import { CHECK_PROOF_EXIT, checkProofChildArgv } from "../src/lib/check-proof.js";
+import { certainStaleProofs, certainStaleUnitTestProofs } from "../src/lib/proof-base-stale.js";
 import { taskIdFromRunBranch } from "../src/lib/status.js";
 import { findTaskInCatalogs } from "../src/lib/task-lookup.js";
 import { isMainModule } from "./lib/argv.mjs";
 import { gitOrThrow } from "./lib/git.mjs";
 
 const PLAN = "plan/tasks.yaml";
+
+/**
+ * W1-T15763: asks the gate's own child, `rmd check-proof <proof> --base <rev>`, for one `unit test:` proof and returns its
+ * exit (null on a signal); a broken spawn throws. Pinned to this head and base, so no self-sync replaces the question.
+ */
+export function runCheckProofAtBase(proof, cwd, baseRev, spawn = spawnSync) {
+  const run = spawn(process.execPath, checkProofChildArgv(proof, baseRev), {
+    cwd,
+    env: { ...process.env, RMD_SELF_SYNC_DONE: "1" },
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (run.error) throw run.error;
+  return run.status;
+}
+export const CHECK_PROOF_STALE = CHECK_PROOF_EXIT.executedStale;
+
+/** Both stale arms the hook reports: `grep:` proofs from base blobs (W1-T4921), then `unit test:` proofs by check-proof. */
+export function staleProofsAt(criteria, repoRoot, mergeBase, {
+  grep = certainStaleProofs,
+  unit = (c, root, rev) => certainStaleUnitTestProofs(c, root, rev, runCheckProofAtBase),
+} = {}) {
+  return [...grep(criteria, repoRoot, mergeBase), ...unit(criteria, repoRoot, mergeBase)];
+}
 
 /**
  * The pure verdict. `resolveCriteria(taskId)` and `refusalsFor(criteria)` are injected so a test drives every arm
@@ -69,12 +95,23 @@ function proofVerdict(taskId, criteria, { refusalsFor, staleFor = () => [] }) {
       ...refusals.map((r) => `  - ${r.proof}\n      why: ${r.why}\n      claim: ${r.claim}`),
     );
   }
-  if (stale.length > 0) {
+  const staleGrep = stale.filter((r) => r.dialect === undefined);
+  const staleTests = stale.filter((r) => r.dialect === "unit test");
+  if (staleGrep.length > 0) {
     lines.push(
-      `proof-resolve-precheck: ${stale.length} of ${taskId}'s grep proofs ALSO PASS at the merge base (reported, never blocking):`,
-      ...stale.map((r) => `  - ${r.proof}\n      why: ${r.why}\n      claim: ${r.claim}`),
+      `proof-resolve-precheck: ${staleGrep.length} of ${taskId}'s grep proofs ALSO PASS at the merge base (reported, never blocking):`,
+      ...staleGrep.map((r) => `  - ${r.proof}\n      why: ${r.why}\n      claim: ${r.claim}`),
       "  A builder may not edit a criterion (Standing rule 15): name this defect in your report and stop, so the operator",
       "  can re-anchor the pattern on text the build adds, or declare `kind: guard` when preserving the text is the point.",
+    );
+  }
+  // W1-T15763: a stale `unit test:` proof names a test the builder owns, so its remedy is the test, not the criterion.
+  if (staleTests.length > 0) {
+    lines.push(
+      `proof-resolve-precheck: ${staleTests.length} of ${taskId}'s unit-test proofs ALSO PASS at the merge base (reported, never blocking):`,
+      ...staleTests.map((r) => `  - ${r.proof}\n      why: ${r.why}\n      claim: ${r.claim}`),
+      "  The test is yours to change: make the test assert what this change adds, so it fails against the merge base's",
+      "  source. When keeping today's behaviour IS the claim, name that in your report so the operator declares `kind: guard`.",
     );
   }
   if (refusals.length === 0) return { exit: 0, lines };
@@ -122,7 +159,7 @@ async function main() {
       headMessage: gitOrThrow(["log", "-1", "--format=%B"]),
     }, async (taskId) => proofVerdict(taskId, await criteriaAtHead(taskId, repoRoot, headSha), {
       refusalsFor: (criteria) => certainHeadRefusals(criteria, repoRoot),
-      staleFor: (criteria) => certainStaleProofs(criteria, repoRoot, gitOrThrow(["merge-base", base, "HEAD"])),
+      staleFor: (criteria) => staleProofsAt(criteria, repoRoot, gitOrThrow(["merge-base", base, "HEAD"])),
     }));
   } catch (e) {
     console.error(`proof-resolve-precheck: could not read this head (${e.message}) -- NOT reporting clean`);
