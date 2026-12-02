@@ -46,6 +46,7 @@ import { writeAtomic } from "./fs-race-safe.js";
 import { randomUUID } from "node:crypto";
 import { GARDENER_RUNTIME_FILE, medianMs, parseGardenerRuntime, standingDueInterval, type DueInterval, type GardenerRuntimeEvent } from "./gardener-runtime.js";
 import { GARDENER_ORIGIN_ENV, gardenerOriginEnv } from "./worker-containment.js";
+import { GARDEN_CPU_FD_ENV, GARDEN_CPU_FD, GARDEN_CPU_REPORT_MAX_BYTES, parseGardenChildCpu, type GardenChildCpu } from "./garden-child-cpu.js";
 import { CONFLICT_GARDEN_REPORT, runConflictGarden, type ConflictGardenPorts, type ConflictGardenPr } from "./conflict-gardener.js";
 
 /** The gardens the daemon runs off its loop, in the order its `gardens` list has always wired them. */
@@ -144,6 +145,8 @@ export interface GardenDeferral { cadenceMs: number; cadenceBasis: "measured" | 
 export type GardenPassSpawn = (name: RegisteredGardenName, args: readonly string[], signal: {
   readonly stopped: boolean; readonly passId?: string; admitted?: () => void; readonly deferral?: GardenDeferral;
   onFailedExit?: (evidence: GardenFailedExitEvidence) => void;
+  /** W1-T15616: told the CPU the child reported for its pass, before the pass settles. */
+  onCpu?: (cpu: GardenChildCpu) => void;
 }) => Promise<GardenPassOutcome>;
 
 type GardenFailedExitEvidence = { stderr: string; failure_class: string };
@@ -430,6 +433,7 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
     const passId = randomUUID();
     let admittedMs: number | undefined;
     let failedExit: GardenFailedExitEvidence | undefined;
+    let cpu: GardenChildCpu | undefined;
     let settled = false;
     const leaveFlight = wiring.flight?.enter(name, startedMs);
     observe(event("queued", { passId, nextDueAt: null }));
@@ -438,6 +442,7 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
       deferral: deferral(),
       get stopped() { return signal.stopped; },
       onFailedExit: (evidence: GardenFailedExitEvidence) => { if (!settled) failedExit = evidence; },
+      onCpu: (reported: GardenChildCpu) => { if (!settled) cpu = reported; },
       admitted: () => {
         if (settled || admittedMs !== undefined) return;
         admittedMs = clock.now();
@@ -465,13 +470,14 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
       }
       const queueMs = admittedMs === undefined ? null : Math.max(0, admittedMs - startedMs);
       const executionMs = deferred || admittedMs === undefined ? null : Math.max(0, finishedMs - admittedMs);
-      wiring.log(GARDEN_PASS_STEP, { name, passId, ms: finishedMs - startedMs, queueMs, executionMs, exit,
+      const cpuFields = cpu === undefined ? {} : { cpuMs: cpu.cpuMs, descendantCpuMs: cpu.descendantCpuMs };
+      wiring.log(GARDEN_PASS_STEP, { name, passId, ms: finishedMs - startedMs, queueMs, executionMs, exit, ...cpuFields,
         ...(deferred ? { reason: outcome.reason } : {}), ...(error === undefined ? {} : { error }),
         ...(report ? { signal: report.signal, output_retention: report.retained.evidence,
           stderr: report.retained.chunks.join("") } : failedExit) });
       const phase = deferred ? "idle" : error !== undefined || (exit !== null && exit !== 0) ? "failed" : exit === 0 ? "completed" : "cancelled";
       observe(event(phase, { passId, exit,
-        queueMs, executionMs, ...(dueIntervalMs === undefined ? {} : { dueIntervalMs }),
+        queueMs, executionMs, ...(dueIntervalMs === undefined ? {} : { dueIntervalMs }), ...cpuFields,
         reason: deferred ? outcome.reason : report ? "process-failed" : error !== undefined ? "spawn-failed" : exit === 0 ? "process-completed" : exit === null ? "signal-or-cancelled" : "process-failed" }));
     };
     let pass: Promise<GardenPassOutcome>;
@@ -694,8 +700,9 @@ export function childGardenPassSpawn(
       const child = spawn(execPath, nodeArgv, {
         cwd: opts.cwd,
         env: { ...(opts.env ?? process.env), [SELF_SYNC_GUARD_ENV]: "1",
-          [GARDENER_ORIGIN_ENV]: gardenerOriginEnv(name, signal.passId) },
-        stdio: ["ignore", "ignore", "pipe"],
+          [GARDENER_ORIGIN_ENV]: gardenerOriginEnv(name, signal.passId), [GARDEN_CPU_FD_ENV]: String(GARDEN_CPU_FD) },
+        // W1-T15616: fd 3 carries the child's one-line CPU report (lib/garden-child-cpu.ts).
+        stdio: ["ignore", "ignore", "pipe", "pipe"],
       });
       child.once("spawn", () => signal.admitted?.());
       const stderr = new BoundedOutput(GARDEN_OUTPUT_BYTES);
@@ -720,6 +727,14 @@ export function childGardenPassSpawn(
       child.stderr?.once("error", (error) => {
         stderrFailure = { state: "unreadable", reason: error.message.slice(0, 240) };
       });
+      let cpuReport = "";
+      const cpuPipe = child.stdio[GARDEN_CPU_FD] as NodeJS.ReadableStream | null | undefined;
+      cpuPipe?.on("data", (chunk: Buffer) => {
+        // One bounded line; a longer one fails the parse and the row carries no CPU.
+        if (cpuReport.length <= GARDEN_CPU_REPORT_MAX_BYTES) cpuReport += chunk.toString("utf8");
+      });
+      cpuPipe?.on("error", () => { cpuReport = ""; }); // a broken report pipe is no report; the pass still settles
+
       let lowered: Promise<void> = Promise.resolve();
       const pid = child.pid;
       if (pid !== undefined) {
@@ -745,6 +760,8 @@ export function childGardenPassSpawn(
       });
       child.once("close", (code, childSignal) => {
         release();
+        const cpu = parseGardenChildCpu(cpuReport.trim());
+        if (cpu) signal.onCpu?.(cpu);
         if (!stderrFailure) {
           try { stderr.push(decoder.decode()); }
           catch (error) {
