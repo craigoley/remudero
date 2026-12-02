@@ -144,9 +144,12 @@ import {
   CLAUDE_CONFIG_REL,
   ensureWorkerKeychain,
   materializeSpawnWorkerHome as materializeWorkerHome,
+  workerClaudeStoreEnv,
   perRunWorkerHomeDir,
   reapWorkerHome,
+  refreshClaudeFleetCredentialEarly,
   seedClaudeFleetCredentials,
+  type ClaudeFleetEarlyRefresh,
   type ClaudeCredentialSeedEvent,
   workerCredentialFilePath,
   workerClaudeCredentialDir,
@@ -3651,7 +3654,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   // PREFLIGHT: resolve the real binary FRESH before any worker-home or keychain work. Throws ClaudeToolchainBlockedError,
   // never a raw ENOENT, naming every searched path and carrying `reasonClass: "blocked_toolchain"` so daemon.ts can classify
   // it duck-typed (W1-T113, W1-T91).
-  const claudeBin = resolveClaudeExecutable(args.claudeExecutable?.cache ?? claudeExecutableCache, args.claudeExecutable?.deps);
+  const resolvedClaudeBin = resolveClaudeExecutable(args.claudeExecutable?.cache ?? claudeExecutableCache, args.claudeExecutable?.deps);
   // Isolation mechanism: HOME is redirected to a scratch dir holding ONLY empty rc files, with the few paths a worker
   // legitimately needs symlinked back in. Best-effort and idempotent. EVERY SPAWN GETS ITS OWN HOME, a sibling of the root
   // and never the root itself, reaped on every exit path. The singleton root does not survive concurrency (WS-2), and keying
@@ -3673,7 +3676,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       const keychainSummary = ensureWorkerKeychain({
         ...workerKeychainPaths(join(config.root, "state")),
         loginKeychainPath: join(realHome, "Library", "Keychains", "login.keychain-db"),
-        grantApps: workerKeychainGrantApps(claudeBin),
+        grantApps: workerKeychainGrantApps(resolvedClaudeBin),
         runner: args.keychain?.runner,
         exists: args.keychain?.exists,
         accountId,
@@ -3705,9 +3708,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // since this module writes no ledger rows by design.
     // Why: a real `.claude` DIRECTORY in the symlink slot left the usage probe logged out for days with nothing on disk
     //      saying so (W1-T417-adjacent).
-    const lostGrants = lostWorkerHomeGrants(
-      materializeWorkerHome({ workerHome, realHome, workerKeychainPath }),
-    );
+    const workerHomeGrants = materializeWorkerHome({ workerHome, realHome, workerKeychainPath, platform });
+    const lostGrants = lostWorkerHomeGrants(workerHomeGrants);
 
     // Shell isolation, resolved from config and never hardcoded, so a worker sources no operator rc. HOME is redirected
     // above, so CLAUDE_CODE_SHELL's Bash-tool snapshot resolves to the scratch HOME's empty rc whatever the operator's
@@ -3738,6 +3740,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // Attribution markers merged in AFTER the allowlist and extras above, so they are authoritative whatever `args.env`
     // contains — no caller has a legitimate reason to set REMUDERO_RUN_ID/TASK_ID/SCOPE itself (W1-T117).
     Object.assign(childEnv, workerMarkerEnv(args.runId, args.taskId, workerInstallationScope(config.root)));
+    // W1-T15510: off darwin the home's `.claude` is private, so the CLI is told where the shared credential lives.
+    Object.assign(childEnv, workerClaudeStoreEnv(workerHomeGrants));
     // The git-credential half of the boundary (design (ii)): a LOCAL, per-worktree config write.
     // Best-effort and guarded, mirroring `lostWorkerHomeGrants`'s never-throw contract above.
     // NOT SWALLOWED. A failure here means the boundary DID NOT APPLY and git falls back to the
@@ -3777,6 +3781,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // TRAP (SDK 0.3.209): passing BOTH a `settings` file path and the `sandbox` option throws "Cannot use both …". The
     // sandbox config therefore lives inside the settings file, and the probe (verdict 7) confirms empirically that it engaged
     // rather than being silently dropped.
+    const claudeBin = claudeTranscriptExecutable(resolvedClaudeBin, childEnv);
     const options: Options = {
       cwd: args.cwd,
       permissionMode: selectedPolicy && args.permissionMode !== "plan" ? DENY_FLOOR_FALLBACK_MODE : args.permissionMode,
@@ -3905,7 +3910,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       const egressMode = args.egress?.mode ?? workerEgressMode(process.env.RMD_WORKER_EGRESS);
       if (egressMode !== "off") {
         try {
-          (args.egress?.checkVersion ?? assertWorkerEgressEnforcerVersion)(claudeBin);
+          (args.egress?.checkVersion ?? assertWorkerEgressEnforcerVersion)(resolvedClaudeBin);
           const policy = (privateSettings ?? JSON.parse(fs.readFileSync(args.settingsFile, "utf8"))) as { sandbox?: { network?: Record<string, unknown> } };
           egressProxy = await (args.egress?.startProxy ?? startWorkerEgressProxy)(policy);
           await verifyWorkerEgressProxy(egressProxy, diagnostic => {
@@ -4068,6 +4073,13 @@ export type UsageProbeQueryFn = (params: {
   options: Pick<Options, "env" | "settingSources" | "pathToClaudeCodeExecutable"> & ReturnType<typeof workerMcpProbeBoundary>;
 }) => UsageProbeSession;
 
+function claudeTranscriptExecutable(executable: string, env: NodeJS.ProcessEnv): string {
+  const writer = process.env.RMD_CLAUDE_TRANSCRIPT_WRITER;
+  if (!writer) return executable;
+  env.RMD_CLAUDE_TRANSCRIPT_EXECUTABLE = executable;
+  return writer;
+}
+
 /** No user message is produced. Keep streaming stdin open until teardown: EOF tells the SDK to
  * end input and can stop the CLI while its native OAuth initialization is still running. */
 async function* emptyUsagePrompt(untilClosed: Promise<void>): AsyncIterable<never> {
@@ -4116,6 +4128,40 @@ async function waitForUsageCredentialRefresh(path: string, wait: UsageCredential
   }
 }
 
+/** W1-T15578: the early refresher's default `renew`. Opens a control-only SDK session whose config and secure-storage
+ * directories are BOTH the private staging copy, so Claude Code's own OAuth refresh runs there and touches no shared
+ * store; waits for the copy to hold a renewed expiry, then tears the session down. It never reads or logs a token. */
+export async function renewClaudeCredentialNatively(
+  stagingDir: string,
+  runQuery?: UsageProbeQueryFn,
+  context: Pick<NonNullable<Parameters<typeof openUsageProbeSession>[1]>, "refresh" | "claudeExecutable"> = {},
+): Promise<void> {
+  if (runQuery === undefined) assertLiveSpawnAllowed("renewClaudeCredentialNatively (SDK credential renewal)");
+  const q = runQuery ?? ((p: Parameters<UsageProbeQueryFn>[0]) => query(p as never) as unknown as UsageProbeSession);
+  const options: Parameters<UsageProbeQueryFn>[0]["options"] = {
+    settingSources: [],
+    ...workerMcpProbeBoundary(),
+    env: { ...process.env, CLAUDE_CONFIG_DIR: stagingDir, CLAUDE_SECURESTORAGE_CONFIG_DIR: stagingDir },
+  };
+  try {
+    options.pathToClaudeCodeExecutable =
+      resolveClaudeExecutable(context.claudeExecutable?.cache ?? claudeExecutableCache, context.claudeExecutable?.deps);
+  } catch {
+    // Deliberately empty, as in openUsageProbeSession: the SDK then resolves its own binary.
+  }
+  let closeInput!: () => void;
+  const untilClosed = new Promise<void>((resolve) => { closeInput = resolve; });
+  let session: UsageProbeSession | undefined;
+  try {
+    session = q({ prompt: emptyUsagePrompt(untilClosed), options });
+    await session.initializationResult?.();
+    await waitForUsageCredentialRefresh(join(stagingDir, ".credentials.json"), { maxWaitMs: 30_000, ...context.refresh });
+  } finally {
+    closeInput();
+    await session?.return?.(undefined);
+  }
+}
+
 function usageHasEnvironmentAuthentication(env: NodeJS.ProcessEnv): boolean {
   return ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"].some(key => Boolean(env[key])) ||
     ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_ANTHROPIC_AWS"]
@@ -4137,6 +4183,11 @@ export function openUsageProbeSession(
     /** The same toolchain-resolution seam as {@link SpawnWorkerArgs.claudeExecutable}: omitted means the shared per-process
      * `claudeExecutableCache` and live fs/PATH/subprocess (W1-T9362). */
     claudeExecutable?: SpawnWorkerArgs["claudeExecutable"];
+    /** W1-T15578: the fleet's single early refresher, run before each usage read. Omitted on a live Linux probe, it is
+     * {@link refreshClaudeFleetCredentialEarly} renewing through {@link renewClaudeCredentialNatively}. */
+    earlyRefresh?: () => Promise<ClaudeFleetEarlyRefresh>;
+    /** W1-T15578: told what the early refresher did; a throw arrives as `refused` / `early-refresh-threw`. */
+    onEarlyRefresh?: (outcome: ClaudeFleetEarlyRefresh) => void;
   } = {},
 ): UsageProbeSession {
   // Guarded on the same condition spawnWorker uses: only a REAL session is refused under a test runner. An injected
@@ -4152,9 +4203,11 @@ export function openUsageProbeSession(
   try {
     options.pathToClaudeCodeExecutable =
       resolveClaudeExecutable(context.claudeExecutable?.cache ?? claudeExecutableCache, context.claudeExecutable?.deps);
-  } catch {
-    // Deliberately empty: absent option = today's behaviour; spawnWorker owns refusing a blocked toolchain.
+  } catch (error) {
+    // An enrolled usage probe must never fall back to an unguarded SDK binary.
+    if (process.env.RMD_CLAUDE_TRANSCRIPT_WRITER) throw error;
   }
+  let earlyRefresh = context.earlyRefresh;
   // Linux workers consume the narrowed credential grant; capacity must observe that same store.
   // Darwin continues to use its existing keychain rather than selecting a different config store.
   if ((context.platform ?? process.platform) !== "darwin") {
@@ -4166,6 +4219,16 @@ export function openUsageProbeSession(
       ...process.env,
       CLAUDE_CONFIG_DIR: workerClaudeCredentialDir(context.realHome ?? homedir()),
     };
+    if (options.pathToClaudeCodeExecutable) {
+      options.pathToClaudeCodeExecutable = claudeTranscriptExecutable(options.pathToClaudeCodeExecutable, options.env);
+    }
+    if (runQuery === undefined && context.earlyRefresh === undefined) {
+      const realHome = context.realHome ?? homedir();
+      earlyRefresh = () => refreshClaudeFleetCredentialEarly({
+        realHome,
+        renew: (stagingDir) => renewClaudeCredentialNatively(stagingDir, undefined, { claudeExecutable: context.claudeExecutable }),
+      });
+    }
     if (!usageHasEnvironmentAuthentication(options.env)) {
       assertWorkerCredentialFile(join(options.env.CLAUDE_CONFIG_DIR!, ".credentials.json"));
     }
@@ -4184,6 +4247,15 @@ export function openUsageProbeSession(
   return {
     ...(typeof method === "function" ? {
       usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => {
+        if (earlyRefresh) {
+          let outcome: ClaudeFleetEarlyRefresh;
+          try {
+            outcome = await earlyRefresh();
+          } catch {
+            outcome = { kind: "refused", reasonClass: "early-refresh-threw" };
+          }
+          context.onEarlyRefresh?.(outcome);
+        }
         await session.initializationResult?.();
         if (options.env && !usageHasEnvironmentAuthentication(options.env)) {
           await waitForUsageCredentialRefresh(join(options.env.CLAUDE_CONFIG_DIR!, ".credentials.json"), context.refresh);

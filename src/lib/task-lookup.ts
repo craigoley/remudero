@@ -1,10 +1,16 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { isSafeTaskId } from "./fleet-control.js";
-import { defaultGitRunnerAsync, loadPlan, loadPlanAtRefAsync, loadPlanQuarantiningDuplicates, MOVED_FROM_VALUE, parseTasksFromYaml, PlanError, TASK_RISKS, TASK_STATUSES, TASK_TYPES, type Plan, type Task } from "./plan.js";
+import { defaultGitRunnerAsync, loadPlan, loadPlanAtRefAsync, loadPlanQuarantiningDuplicates, MOVED_FROM_VALUE, parseTasksFromYaml, PlanError, TASK_RISKS, TASK_STATUSES, TASK_TYPES, taskIntentDigest, type Plan, type Task } from "./plan.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { readLastGoodOpsCatalogSnapshot, readOpsCatalogSnapshotAsync, type OpsCatalogApi, type OpsCatalogReadOptions, type OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import type { PlanCriteriaAtHeadResult } from "./review.js";
+
+/** Bind a detached fix to the full canonical ops record, independent of its checkout label. */
+export function opsFixTaskContextDigest(task: Task): string {
+  const fields = [taskIntentDigest(task), task.new_path_approval_ref ?? null, task.risk_ruling ?? null];
+  return createHash("sha256").update("remudero:ops-fix-context-v1\0").update(JSON.stringify(fields)).digest("hex");
+}
 
 export interface TaskLookupOptions {
   stateDir?: string;
@@ -250,11 +256,16 @@ export type TaskReleasePlan =
  * malformed composition keeps the public plan. Approve selects the checkout with the strict loader, then checks
  * the public catalog view for holds before falling back to a strictly valid view of that checkout for a release.
  */
-export async function findReleasePlanInCatalogs(taskId: string, publicPlan: Plan, sources: TaskLookupOptions = {}): Promise<TaskReleasePlan> {
+export async function findReleasePlanInCatalogs(
+  taskId: string, publicPlan: Plan, sources: TaskLookupOptions = {}, mode: "release" | "fix-dispatch" = "release",
+): Promise<TaskReleasePlan> {
   const lookup = await findTaskInCatalogs(taskId, { ...sources, byId: publicPlan.byId });
   if (lookup.outcome !== "found") return lookup;
   if (lookup.catalog === "public") {
     const composition = await readReleaseComposition(publicPlan, sources);
+    if (mode === "fix-dispatch" && composition?.outcome === "ok" && composition.pendingMoveIds.has(taskId)) {
+      return { outcome: "unreadable", reason: "pending-catalog-move" };
+    }
     const hold = composition?.outcome === "ok" ? composition.held.get(taskId) : undefined;
     return hold === undefined ? { outcome: "found", catalog: "public", plan: publicPlan } : { outcome: "held", hold };
   }

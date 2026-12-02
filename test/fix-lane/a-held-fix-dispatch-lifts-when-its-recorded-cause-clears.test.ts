@@ -1,14 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { buildSweepEffects, DEFAULT_SWEEP_POLICY, fixDispatchHoldAtHead, fixDispatchHoldAtHeadAsync,
   installDetachedWorkHost, runSweep,
   type FixDispatchHoldOptions, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import * as sweep from "#src/lib/sweep.js";
 import type { FixProgressInput, FixProgressJudge } from "#src/lib/fix-progress-judge.js";
 import type { ProcessCwdCensus } from "#src/lib/process-cwd-census.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+/** W1-T15660: a fixture ledger path the sweep may read and write beside, never a path at the host root, which a root host can hold as a directory. */
+const LEDGER_HOME = mkdtempSync(join(tmpdir(), "rmd-fix-lane-ledger-"));
+const ABSENT_LEDGER = join(LEDGER_HOME, "ledger.ndjson");
+after(() => rmSync(LEDGER_HOME, { recursive: true, force: true }));
 
 const NOW = Date.parse("2026-11-03T12:00:00Z");
 const pr: OpenPrView = { prNumber: 15679, prUrl: "https://github.com/craigoley/remudero/pull/15679",
@@ -49,7 +55,7 @@ test("W1-T11168 criterion 1: test/fix-lane/a-held-fix-dispatch-lifts-when-its-re
   let dispatched = 0;
   const rows: Record<string, unknown>[] = [failure(NOW, "PAUSE: cannot reach origin to read refs/rmd-pause/hold")];
   const deps: SweepDeps = { arm: () => {}, close: () => {}, dispatchFix: () => { dispatched++; }, escalate: () => {},
-    runId: "held", ledgerPath: "/unused", now: () => NOW, readLedger: () => rows,
+    runId: "held", ledgerPath: ABSENT_LEDGER, now: () => NOW, readLedger: () => rows,
     appendLine: (_path, row) => { rows.push({ ts: at(NOW), ...row }); },
     workerAdmissionHold: () => fleetHeld ? "fleet PAUSE hold: origin unreadable" : undefined };
   await runSweep([pr], deps);
@@ -326,7 +332,7 @@ test("a cause judge's change of approach reaches the next dispatch", async () =>
   let approach: string | undefined;
   await runSweep([pr], { arm: () => {}, close: () => {}, escalate: () => { assert.fail("no escalation"); },
     dispatchFix: (_pr, evidence) => { approach = evidence.progressApproach; },
-    runId: "approach", ledgerPath: "/unused", now: () => NOW + 1000000,
+    runId: "approach", ledgerPath: ABSENT_LEDGER, now: () => NOW + 1000000,
     readLedger: () => rows, appendLine: (_path, row) => { rows.push({ ts: at(NOW), ...row }); },
     fixProgressJudge: async () => ({ verdict: "change-approach", reason: "different transport", approach: "refresh credentials first" }) });
   assert.equal(approach, "refresh credentials first");
@@ -341,7 +347,7 @@ test("an untracked-preservation failure keeps an escalate verdict and never call
   let escalations = 0;
   let dispatches = 0;
   await runSweep([pr], { arm: () => {}, close: () => {}, escalate: () => { escalations++; },
-    dispatchFix: () => { dispatches++; }, runId: "untracked-escalate", ledgerPath: "/unused",
+    dispatchFix: () => { dispatches++; }, runId: "untracked-escalate", ledgerPath: ABSENT_LEDGER,
     now: () => NOW + 1000000, readLedger: () => rows, appendLine: (_path, row) => { rows.push({ ts: at(NOW), ...row }); },
     fixOwnerReclaimableAtHold: () => { ownerProbeCalls++; return true; },
     fixProgressJudge: async () => ({ verdict: "escalate", loop: "owner-preservation", reason: "preservation keeps failing" }) });
@@ -359,11 +365,21 @@ test("a change-approach constraint reaches the hosted fix child envelope", async
     spawnFix: async ({ envelope }) => { envelopeApproach = envelope.evidence.progressApproach; return undefined; } });
   try {
     await runSweep([pr], { arm: () => {}, close: () => {}, escalate: () => {}, dispatchFix: () => {},
-      runId: "hosted-approach", ledgerPath: "/unused", now: () => NOW + 1000000,
+      runId: "hosted-approach", ledgerPath: ABSENT_LEDGER, now: () => NOW + 1000000,
       detachFixWait: true,
       readLedger: () => rows, appendLine: (_path, row) => { rows.push({ ts: at(NOW), ...row }); },
       fixProgressJudge: async () => ({ verdict: "change-approach", reason: "different transport",
         approach: "refresh credentials first" }) });
     assert.equal(envelopeApproach, "refresh credentials first");
   } finally { installDetachedWorkHost(undefined); }
+});
+
+test("W1-T15660 criterion 1: the fix-lane hold suites give every sweep a fixture ledger path, never one at the host root", () => {
+  for (const file of ["a-held-fix-dispatch-lifts-when-its-recorded-cause-clears.test.ts",
+    "a-fix-child-refused-for-memory-is-retried-when-memory-frees.test.ts"]) {
+    const source = readFileSync(join(REPO_ROOT, "test", "fix-lane", file), "utf8");
+    assert.ok(source.includes("ledgerPath: ABSENT_LEDGER"), `${file}: positive control, the fixture path is in use`);
+    assert.doesNotMatch(source, /ledgerPath: "\/[^"/]*"/, `${file}: a ledger path at the host root reads whatever a root host holds there`);
+  }
+  assert.ok(ABSENT_LEDGER.startsWith(LEDGER_HOME), "the ledger path sits in this suite's own temp root");
 });

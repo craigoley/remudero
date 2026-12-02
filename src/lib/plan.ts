@@ -50,6 +50,8 @@ export type RetirementReason = (typeof RETIREMENT_REASONS)[number];
 
 /** A plan task id (`W1-T9551`, `CONSOLE-T12`): letters, digits and dashes, so it is also its own regex. */
 const TASK_ID_SHAPE = /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+$/;
+/** W1-T15462: an incident fingerprint as the repo writes it: the sha256 hex, or its 16-hex feedback id (sre-lane.ts). */
+const INCIDENT_FINGERPRINT_SHAPE = /^[0-9a-f]{16}(?:[0-9a-f]{48})?$/;
 
 /** W1-T9729: a retirement naming its superseding task still holds its origin while that task has not
  *  landed. `isLanded` is the caller's merged-credit reading, never the shard's `status:`. */
@@ -175,6 +177,9 @@ export interface Task {
   expedite?: string;
   /** YAML type of an invalid expedite value, retained for the task linter. */
   expedite_invalid?: string;
+  /** W1-T15462: the incident fingerprints this task's fix ends (the full sha256 hex or the 16-hex feedback id). The
+   *  daemon reads them for a pending commit's tasks and records each recurrence it sees before loading the fix. */
+  ends_incidents?: readonly string[];
   /** Decorative/initial-state only — real merge state is derived from GitHub (`deriveStatus` in
    *  lib/status.ts) and never written back here; see CLAUDE.md on why this is not a completion signal. */
   status: TaskStatus;
@@ -913,6 +918,10 @@ export function parseTasksFromYaml(
       (!Array.isArray(e.depends_on) || e.depends_on.some(dep => typeof dep !== "string" || !TASK_ID_SHAPE.test(dep)))) {
       throw new PlanError(`task ${id}: depends_on must be an array of task identifiers`);
     }
+    if (e.ends_incidents !== undefined && (!Array.isArray(e.ends_incidents) ||
+      e.ends_incidents.some(f => typeof f !== "string" || !INCIDENT_FINGERPRINT_SHAPE.test(f)))) {
+      throw new PlanError(`task ${id}: ends_incidents must be a list of incident fingerprints (16 or 64 lowercase hex)`);
+    }
     const type = req(e.type as string, "type", id);
     if (!TASK_TYPES.includes(type as TaskType)) {
       throw new PlanError(`task ${id}: invalid type '${type}' (must be ${TASK_TYPES.join("|")})`);
@@ -936,6 +945,8 @@ export function parseTasksFromYaml(
       priority: typeof e.priority === "number" ? e.priority : undefined,
       // Absent stays absent: the key exists only when a string or `true` declares an expedite.
       ...(expediteFields.expedite !== undefined ? { expedite: expediteFields.expedite } : {}),
+      // W1-T15462: absent stays absent, so a record that declares none hashes as before.
+      ...(e.ends_incidents !== undefined ? { ends_incidents: e.ends_incidents as string[] } : {}),
       status,
       dispatch_hold: e.dispatch_hold as boolean | undefined,
       new_path_approval_ref: e.new_path_approval_ref as string | undefined,
@@ -1176,6 +1187,8 @@ function cachedBlobParser(
   pathForLabel = (label: string) => label.slice(label.indexOf(":") + 1),
   /** W1-T13969: answer a blob this path no longer pins from any parse of the same content kept by `retained`. */
   acrossRefs = false,
+  /** W1-T15662: the parse a miss runs; a strict merge binds its YAML options and dependency mode here. */
+  parse: (text: string, label: string, onDuplicate?: (id: string) => void) => Task[] = parseTasksFromYaml,
 ): typeof parseTasksFromYaml {
   return (text, label, onDuplicate) => {
     const path = pathForLabel(label);
@@ -1189,7 +1202,7 @@ function cachedBlobParser(
       counts.parsedBlobs++;
       entry = { hash, label, tasks: [], duplicates: [] };
       try {
-        entry.tasks = parseTasksFromYaml(text, label, onDuplicate && ((id) => entry!.duplicates.push(id)));
+        entry.tasks = parse(text, label, onDuplicate && ((id) => entry!.duplicates.push(id)));
       } catch (err) {
         if (!(err instanceof PlanError)) throw err;
         // Strip only the diagnostic's generated prefix, never occurrences in the author's YAML.
@@ -1622,11 +1635,28 @@ export function parseBlobBatch(raw: string, ref: string, relPaths: string[]): st
 export function mergePlanBlobs(
   blobs: Array<{ label: string; text: string }>,
   yamlOptions: Pick<DocumentOptions, "logLevel"> = {},
-  opts: { dependencyMode?: "preserve-external"; keepsUnseenDependency?: KeepsUnseenDependency } = {},
+  opts: { dependencyMode?: "preserve-external"; keepsUnseenDependency?: KeepsUnseenDependency; cache?: PlanBlobCache } = {},
 ): Plan {
   const parse = yamlOptions.logLevel === undefined && opts.dependencyMode === undefined ? parseTasksFromYaml
     : (text: string, label: string, onDuplicate?: (id: string) => void) => parseTasksFromYaml(text, label, onDuplicate, yamlOptions, opts.dependencyMode);
-  return validatedPlan(mergeBlobTasks(blobs, undefined, undefined, parse), opts.dependencyMode, opts.keepsUnseenDependency);
+  // W1-T15662: with a cache, a blob whose path and content are unchanged answers its last parse, so a new revision
+  // parses only the blobs it changed. Duplicates and dependencies are still checked over the whole merge. The cache
+  // must be bound to one set of YAML options and one dependency mode, as a revision store's own cache is.
+  if (!opts.cache) return validatedPlan(mergeBlobTasks(blobs, undefined, undefined, parse), opts.dependencyMode, opts.keepsUnseenDependency);
+  const next = new Map<string, CachedPlanBlob>();
+  const counts = { parsedBlobs: 0, reusedBlobs: 0 };
+  let merged = false;
+  try {
+    const tasks = mergeBlobTasks(blobs, undefined, undefined, cachedBlobParser(opts.cache, next, counts, undefined, false, parse));
+    merged = true;
+    return validatedPlan(tasks, opts.dependencyMode, opts.keepsUnseenDependency);
+  } finally {
+    // Each entry is one blob's own parse, valid whatever validation decided. A merge that read every blob holds exactly
+    // this revision's paths; one that stopped at a bad blob keeps the paths it never reached.
+    if (!merged) for (const [path, entry] of opts.cache.entries) if (!next.has(path)) next.set(path, entry);
+    opts.cache.entries = next;
+    Object.assign(opts.cache, counts);
+  }
 }
 
 function mergeBlobTasks(

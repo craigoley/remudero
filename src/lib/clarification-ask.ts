@@ -1,0 +1,99 @@
+/**
+ * W1-T15394 — an operator clarification ask names where the work stands. Before this, every ask
+ * offered the same two options with `re-dispatch-with-constraint` as the default, and the operator
+ * had to read the PR to learn how far the fix rounds had got and what the checks and review said.
+ *
+ * Everything here is read from the sweep's own view of the PR and its ledgered strike history; it
+ * renders text and picks the recommended option, and decides nothing else.
+ */
+
+/** What this module reads of one fix-rung strike (sweep.ts `StrikeAttempt`). */
+export interface AskStrike {
+  unmetCount: number;
+  unmetClaims?: readonly string[];
+  ciGreen: boolean;
+  reviewState?: "success" | "failure";
+}
+
+/** What this module reads of the PR (sweep.ts `OpenPrView`). */
+export interface AskPrState {
+  headSha: string;
+  checksState: "green" | "red" | "pending" | "none";
+  reviewState: "success" | "failure" | "pending" | "none";
+  unmetCriteria: ReadonlyArray<{ claim: string }>;
+  redRequiredChecks?: readonly string[];
+  pendingRequiredChecks?: readonly string[];
+}
+
+export type AskOption = "re-dispatch-with-constraint" | "revise-spec";
+
+export interface ClarificationAsk {
+  /** How far the fix rounds got. */
+  progress: string;
+  /** What the checks and the review say at the current head. */
+  verification: string;
+  /** The option the fleet recommends, and why. */
+  recommended: { label: AskOption; why: string };
+}
+
+const short = (sha: string) => sha.slice(0, 9);
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+const names = (list: readonly string[] | undefined) => (list && list.length > 0 ? ` (${list.join(", ")})` : "");
+
+function sameClaims(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (!a || !b || a.length === 0 || a.length !== b.length) return false;
+  const left = [...a].sort();
+  const right = [...b].sort();
+  return left.every((claim, i) => claim === right[i]);
+}
+
+export function renderAskProgress(strikes: readonly AskStrike[]): string {
+  if (strikes.length === 0) return "Progress so far: no fix round has run for this question.";
+  const trail = strikes.map((s) => String(s.unmetCount)).join(" → ");
+  return `Progress so far: ${plural(strikes.length, "fix round", "fix rounds")}; unmet criteria going into each: ${trail}.`;
+}
+
+export function renderAskVerification(pr: AskPrState): string {
+  const checks =
+    pr.checksState === "green" ? "required checks are green"
+      : pr.checksState === "red" ? `required checks are red${names(pr.redRequiredChecks)}`
+        : pr.checksState === "pending" ? `required checks are still running${names(pr.pendingRequiredChecks)}`
+          : "no required check has reported";
+  const review =
+    pr.reviewState === "success" ? "the review passed"
+      : pr.reviewState === "failure" ? `the review failed with ${plural(pr.unmetCriteria.length, "criterion", "criteria")} unmet`
+        : pr.reviewState === "pending" ? "the review is still running"
+          : "no review has run";
+  return `Verification at head ${short(pr.headSha)}: ${checks}, and ${review}.`;
+}
+
+/**
+ * `revise-spec` only when the last two fix rounds were both judged (checks green, review failed) and
+ * left the same criteria unmet: another round on the same spec has stopped moving. Otherwise a
+ * constrained fix round is the cheaper next step.
+ */
+export function recommendAskOption(strikes: readonly AskStrike[]): ClarificationAsk["recommended"] {
+  const last = strikes.at(-1);
+  const before = strikes.at(-2);
+  if (before && last && [before, last].every((s) => s.ciGreen && s.reviewState === "failure") &&
+      sameClaims(before.unmetClaims, last.unmetClaims)) {
+    return {
+      label: "revise-spec",
+      why: `the last two fix rounds left the same ${plural(last.unmetClaims!.length, "criterion", "criteria")} unmet, so another round on this spec has stopped moving`,
+    };
+  }
+  if (!last) return { label: "re-dispatch-with-constraint", why: "no fix round has run yet, so a constrained round is the cheaper first step" };
+  if (before && last.unmetCount < before.unmetCount) {
+    return { label: "re-dispatch-with-constraint", why: `the fix rounds are still moving (unmet criteria ${before.unmetCount} → ${last.unmetCount})` };
+  }
+  return { label: "re-dispatch-with-constraint", why: "the fix rounds have not repeated the same failure, so a constrained round can still move it" };
+}
+
+export function clarificationAsk(pr: AskPrState, strikes: readonly AskStrike[]): ClarificationAsk {
+  return { progress: renderAskProgress(strikes), verification: renderAskVerification(pr), recommended: recommendAskOption(strikes) };
+}
+
+/** The ask's three lines, as the issue detail shows them. */
+export function renderClarificationAsk(ask: ClarificationAsk): string {
+  return `${ask.progress}\n${ask.verification}\nRecommended: ${ask.recommended.label}, because ${ask.recommended.why}.`;
+}

@@ -42,7 +42,7 @@ export function isDialectGrepProof(proof: string): boolean {
 }
 
 function isDialectGrep(w: WhitelistedProof): boolean {
-  return w.kind === "grep" && w.authorSelectedArgv !== true && w.args.length === 4 && w.args[0] === "-arn" && w.args[1] === "--";
+  return w.kind === "grep" && !w.fileState && w.authorSelectedArgv !== true && w.args.length === 4 && w.args[0] === "-arn" && w.args[1] === "--";
 }
 
 // ── The base side of a `grep:` proof, without a checkout ─────────────────────────────────────────

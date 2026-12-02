@@ -1,5 +1,6 @@
 import { threadName } from "./thread-names.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -33,7 +34,7 @@ import { openWeightCandidatesForCapability, openWeightCapabilityForRequestedMode
 import { gardenNeedsInventory, gardenPassDue, landedPrUrl, gardenStatePath, judgeGardenDecision, readGardenState, runGardenAsync, type GardenAction, type GardenCheckout, type GardenPassResult, type GardenSpec, type GardenerDeps, type PrState } from "./gardener.js";
 import { buildEntryWeightIndex, DEFAULT_KNOWLEDGE_BUDGET_CHARS, loadLearningsCorpus } from "./learnings.js";
 import type { LedgerLine } from "./ledger.js";
-import { ledgerRotationEntries, openLedgerUnion, readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { ledgerRotationDigests, ledgerRotationEntries, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook } from "./ledger-union.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import type { BillingMode } from "./env.js";
 import {
@@ -515,10 +516,41 @@ async function restartTuneInput(repoRoot: string, ledgerRows: readonly Record<st
 /** W1-T12232: what the measurement worker's own read asks for: the priced steps and the restart cycle rows. */
 export const CONFIG_GARDEN_READ_STEPS: readonly string[] = [...CONFIG_GARDEN_LEDGER_STEPS, ...RESTART_TUNE_LEDGER_STEPS];
 
+/** Bump whenever {@link configGardenRotationDigests}' reduce changes. */
+export const CONFIG_GARDEN_DIGEST_VERSION = "1";
+
+/** Each step set its own digest store, so the two reads this gardener makes never replace each other's digests. */
+export function configGardenDigestHolder(steps: readonly string[]): string {
+  return `config-garden.${createHash("sha256").update([...steps].sort().join("\n")).digest("hex").slice(0, 16)}`;
+}
+
+/**
+ * W1-T15508: the 60-day read's archived rotations, answered from durable digests ({@link ledgerRotationDigests}). A config
+ * pass is a fresh garden child process every time, so an in-memory memo never hits, and before this every pass
+ * gunzipped and parsed 60 days of rotations again. OBSERVED 2026-12-01 on the fleet host: one `garden run config`
+ * child used 365 CPU-seconds in a 604 s sample while the host ran 10.26 cores of demand on 8. A rotation is written
+ * once, so a later pass decompresses only rotations cut since the last one, and the rows are the full read's.
+ */
+export function configGardenRotationDigests(stateDir: string, steps: readonly string[], fsDeps?: LedgerGrepFsDeps): LedgerRotationHook {
+  const wanted = new Set(steps);
+  // Only a line naming a wanted step (or a torn one) is parsed, as createIncrementalLedgerUnion's candidate does, so a
+  // first digest of a rotation materialises no more rows than the undigested step-filtered read kept.
+  const rawPattern = new RegExp([...steps.map((name) => JSON.stringify(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "^[^{]", "[^}]$"].join("|"));
+  return ledgerRotationDigests(stateDir, (rows) => rows.filter((row) => wanted.has(row.step as string)),
+    { holder: configGardenDigestHolder(steps), reducerVersion: CONFIG_GARDEN_DIGEST_VERSION, rawPattern }, fsDeps).rotationRecords;
+}
+
 /** W1-T5474: the 60-day union read bounded to `steps`, by default {@link CONFIG_GARDEN_LEDGER_STEPS}. An incomplete
- *  union fails the pass rather than pricing budgets from a partial history. */
-export function readConfigGardenLedgerRows(stateDir: string, reader: typeof readLedgerUnionRecordsSync = readLedgerUnionRecordsSync, steps: readonly string[] = CONFIG_GARDEN_LEDGER_STEPS): Array<Record<string, unknown>> {
-  const read = reader(stateDir, { rotationWindowMs: 60 * 24 * 3600 * 1000, minRotations: 4, step: steps, refuseIncomplete: true });
+ *  union fails the pass rather than pricing budgets from a partial history. Archived rotations come from
+ *  {@link configGardenRotationDigests}; an injected `rotationRecords` replaces them, and `null` reads every archive. */
+export function readConfigGardenLedgerRows(
+  stateDir: string,
+  reader: typeof readLedgerUnionRecordsSync = readLedgerUnionRecordsSync,
+  steps: readonly string[] = CONFIG_GARDEN_LEDGER_STEPS,
+  rotationRecords: LedgerRotationHook | null = configGardenRotationDigests(stateDir, steps),
+): Array<Record<string, unknown>> {
+  const read = reader(stateDir, { rotationWindowMs: 60 * 24 * 3600 * 1000, minRotations: 4, step: steps, refuseIncomplete: true,
+    ...(rotationRecords === null ? {} : { rotationRecords }) });
   if (!read.ok) throw new Error(`config gardener: incomplete ledger union: ${read.unread.join(", ")}`);
   return read.rows;
 }
@@ -546,8 +578,9 @@ interface InventoryMeasurement {
   recommendations: AdoptMountRecommendation[];
 }
 
-type ConfigMeasurement = InventoryMeasurement | { kind: "mount"; stateDir: string; sweepScript: string };
-type MeasurementReply = { ok: true; value: ConfigInventory | MountSweep } | { ok: false; reason: string };
+type ConfigMeasurement = InventoryMeasurement | { kind: "mount"; stateDir: string; sweepScript: string } |
+  { kind: "randomised"; stateDir: string; sinceTs: string };
+type MeasurementReply = { ok: true; value: ConfigInventory | MountSweep | Array<Record<string, unknown>> } | { ok: false; reason: string };
 type MountSweep = { cells: MountHeadroomCell[]; corpus?: { unread: string[] } };
 const CONFIG_MEASUREMENT_WORKER_KIND = "remudero-config-measurement";
 
@@ -593,11 +626,18 @@ export function configMeasurementOffLoop<T>(input: ConfigMeasurement, workerUrl:
 /** Named worker body so tests can also exercise the read and error replies in the instrumented thread. */
 export async function serveConfigMeasurement(input: ConfigMeasurement, port: { postMessage(reply: MeasurementReply): void }): Promise<void> {
   try {
-    let value: ConfigInventory | MountSweep;
+    let value: ConfigInventory | MountSweep | Array<Record<string, unknown>>;
     if (input.kind === "inventory") value = await buildConfigInventory(input);
+    else if (input.kind === "randomised") value = readRandomisedEvidenceRows(input.stateDir, input.sinceTs);
     else {
-      const m = await tsImport(pathToFileURL(input.sweepScript).href, import.meta.url) as { buildMountHeadroomSweep: (stateDir: string) => MountSweep };
-      value = await cachedMountHeadroomSweep(input.stateDir, input.sweepScript, m.buildMountHeadroomSweep);
+      const m = await tsImport(pathToFileURL(input.sweepScript).href, import.meta.url) as {
+        buildMountHeadroomSweep: (stateDir: string, fsDeps?: unknown, opts?: { rotationDigests?: unknown }) => MountSweep;
+        mountSweepRotationDigests?: (stateDir: string) => unknown;
+      };
+      // W1-T15627: a rebuild reads archived rotations from durable digests, so a new rotation costs only its own parse.
+      const rotationDigests = m.mountSweepRotationDigests?.(input.stateDir);
+      value = await cachedMountHeadroomSweep(input.stateDir, input.sweepScript, (stateDir) =>
+        m.buildMountHeadroomSweep(stateDir, undefined, rotationDigests === undefined ? {} : { rotationDigests }));
     }
     port.postMessage({ ok: true, value });
   } catch (e) {
@@ -605,7 +645,6 @@ export async function serveConfigMeasurement(input: ConfigMeasurement, port: { p
   }
 }
 
-if (!isMainThread && workerData?.kind === CONFIG_MEASUREMENT_WORKER_KIND) void serveConfigMeasurement(workerData.input, parentPort!);
 
 /** Each run with the `mount_class` of its first `run.start`, the row `gatherRuns` reads its task class from. */
 function withMountClass(runs: RunSummary[], rows: readonly Record<string, unknown>[]): ConfigRun[] {
@@ -704,6 +743,24 @@ export const RANDOMISED_FINDING_STEP = `${CONFIG_GARDEN_NAME}.randomised_finding
  *  so the newest row of every live one is days old at most; the inventory's own read spans the same 60 days. */
 const RANDOMISED_EVIDENCE_DAYS = 60;
 
+/** The steps the randomised source reads: experiment results, policy estimates and the findings already written. */
+export const RANDOMISED_EVIDENCE_STEPS: readonly string[] = [RANDOMISED_EXPERIMENT_STEP, RANDOMISED_ESTIMATE_STEP, RANDOMISED_FINDING_STEP];
+
+/**
+ * W1-T15625: the randomised source's evidence since `sinceTs`. OBSERVED 2026-12-01 on the fleet host: streaming 60 days
+ * of archived rotations for these three steps used 107 CPU-seconds of a config pass. Archived rotations now come from
+ * durable digests ({@link configGardenRotationDigests}), so a pass decompresses only a rotation it has not seen, and
+ * `null` parses every archive. An unread archive, live file or directory refuses the read: a missing file could hold
+ * an experiment's newest row. Synchronous, so it runs on the measurement worker, never on the event loop.
+ */
+export function readRandomisedEvidenceRows(stateDir: string, sinceTs: string,
+  rotationRecords: LedgerRotationHook | null = configGardenRotationDigests(stateDir, RANDOMISED_EVIDENCE_STEPS)): Array<Record<string, unknown>> {
+  const read = readLedgerUnionRecordsSync(stateDir, { step: RANDOMISED_EVIDENCE_STEPS, sinceTs, refuseIncomplete: true,
+    ...(rotationRecords === null ? {} : { rotationRecords }) });
+  if (!read.ok) throw new Error(`incomplete ledger union: ${read.unread.join(", ")}`);
+  return read.rows;
+}
+
 const findingKey = (step: unknown, id: unknown, day: unknown, setting: unknown): string => JSON.stringify([step, id, day, setting]);
 
 /**
@@ -724,17 +781,15 @@ export function randomisedRecommendationSource(opts: {
   codexModel: string | undefined;
   /** The experiments a result's arms are mapped through; the live list when absent. */
   experiments?: readonly RoutingExperiment[];
+  /** The evidence read: {@link readRandomisedEvidenceRows} on the measurement worker when absent. */
+  readRows?: (stateDir: string, sinceTs: string) => Promise<Array<Record<string, unknown>>>;
 }): () => Promise<RandomisedMountRecommendation[]> {
+  const readRows = opts.readRows ??
+    ((stateDir: string, sinceTs: string) => configMeasurementOffLoop<Array<Record<string, unknown>>>({ kind: "randomised", stateDir, sinceTs }));
   return async () => {
     try {
-      const unread: string[] = [];
-      const rows: Array<Record<string, unknown>> = [];
       const sinceTs = fixedClock(systemClock.now() - RANDOMISED_EVIDENCE_DAYS * 24 * 3600 * 1000).iso();
-      for await (const row of openLedgerUnion(opts.stateDir, {
-        step: [RANDOMISED_EXPERIMENT_STEP, RANDOMISED_ESTIMATE_STEP, RANDOMISED_FINDING_STEP], sinceTs,
-        onUnreadArchive: (path) => unread.push(path), onUnreadLive: (path) => unread.push(path), onUnreadDirectory: (path) => unread.push(path),
-      })) rows.push(row);
-      if (unread.length > 0) throw new Error(`incomplete ledger union: ${unread.join(", ")}`);
+      const rows = await readRows(opts.stateDir, sinceTs);
       const outcomes = randomisedMountRecommendations(rows, loadMounts(opts.mountsFile), opts.experiments ?? ROUTING_EXPERIMENTS, { codexModel: opts.codexModel });
       const written = new Set(rows.filter((r) => r.step === RANDOMISED_FINDING_STEP).map((r) => findingKey(r.evidence_step, r.evidence_id, r.day, r.setting)));
       // W1-T14305: a winner no covered row can take is a finding too, through the same once-per-evidence-day key.
@@ -1810,3 +1865,6 @@ export function startConfigGarden(spec: ConfigGardenSpec, deps: GardenerDeps, so
   timer.unref?.();
   return { stop: () => clearInterval(timer) };
 }
+
+// The worker entry runs last, so every module constant a measurement reads is initialised before it starts (W1-T15625).
+if (!isMainThread && workerData?.kind === CONFIG_MEASUREMENT_WORKER_KIND) void serveConfigMeasurement(workerData.input, parentPort!);

@@ -65,7 +65,7 @@ function daemon(w: World, o: { handOff: number[]; successorExit: number; laterEx
     'dir="$HOME/Remudero/state/daemon-handoff"; mkdir -p "$dir"',
     `bash "${successor}" "$dir" </dev/null >/dev/null 2>&1 &`,
     'echo "$! DAEMON-SUCCESSOR-$n" > "$dir/successor.pid"',
-    `printf 'predecessor_sha=${OLD_SHA}\\npredecessor_tree=${w.predecessor}\\nsuccessor_sha=${BAD_SHA}\\nsuccessor_tree=/slots/a\\nsuccessor_run_id=DAEMON-SUCCESSOR-%s\\nyielded_at_ms=%s\\n' "$n" "$(( $(date +%s%3N) - ${o.ageMs ?? 0} ))" > "$dir/record.env"`,
+    `printf 'predecessor_sha=${OLD_SHA}\\npredecessor_tree=${w.predecessor}\\nsuccessor_sha=${BAD_SHA}\\nsuccessor_tree=/slots/a\\nsuccessor_run_id=DAEMON-SUCCESSOR-%s\\nyielded_at_ms=%s\\n' "$n" "$(node -p 'Date.now() - ${o.ageMs ?? 0}')" > "$dir/record.env"`,
     "exit 79",
   ]);
 }

@@ -43,6 +43,8 @@ const INVOICE_METER_STEMS: Readonly<Record<string, string>> = {
   "DeepSeek-V4-Flash": "V4 Flash",
   "DeepSeek-V4.1-Flash": "V4.1 Flash",
   "Kimi-K2.6": "K2.6",
+  // The cached meter reads "Kimi 3.1 Cached", without "Pro"; never "K3.1", which prefixes the Baseten meters.
+  "Kimi-K3.1-Pro": "Kimi 3.1",
 };
 
 export interface CashInvoiceMeterFigure {

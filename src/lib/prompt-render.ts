@@ -18,7 +18,10 @@ import { isInPlanScope, outOfPlanScopeFiles } from "./plan-architect.js";
 import { visibleCriteria, type AcceptanceCriterion, type Task } from "./plan.js";
 import { taskSemanticRevision } from "./escalate.js";
 import { citation } from "./provenance.js";
-import { REFUSAL_REASON_CLASSES, workerProofTitles, type CriterionVerdict } from "./review.js";
+import {
+  COUNTEREXAMPLE_PRODUCER_RULE, REFUSAL_REASON_CLASSES, REVIEW_PRESERVATION_LINES, REVIEW_PRODUCER_TRACE_LINES,
+  workerProofTitles, type CriterionVerdict,
+} from "./review.js";
 import {
   describeCiLogUnavailable,
   ADDITIVE_REGISTRATION_SURFACES,
@@ -630,20 +633,25 @@ export function renderFixPrompt(opts: {
         "line, anchored exactly like PR_URL: `COMMIT_MESSAGE: <type>(<scope>): <subject>` —",
         "Conventional Commits, lower-case subject, at most 100 CHARACTERS total. A longer or",
         "missing line is refused unless you state FIXED with saved edits; then the harness derives a subject.",
-        `Your PR body`,
+        "The harness owns this pull request and its body. Do not edit either or use gh, the REST API, or a GitHub connector.",
+        "The harness keeps the body in step with the pushed diff. Review judges the task's acceptance criteria.",
+        "A body that no longer matches the change is never a reason for NEEDS_DESIGN. Report the outcome",
+        "your saved edits earn. Flag any body wording you think is wrong with an `action:` line under '## Follow-ups'.",
       ]
-      : [`Then: \`git push origin HEAD\` (no -u) — never force-push. Your PR body`]),
-    ...WORKER_PR_AUTHORITY_LINES,
-    `must substantiate EVERY task acceptance`,
-    `criterion, not only the ones fixed here — the review floor judges the body against the`,
-    // impl-FV: the SAME literal the implement contract carries, for the same reason
-    // `commitMessageContractLines` above is shared — and this rung needs it MOST: it amends an
-    // existing PR, so its body is the one most likely to have been written against an earlier diff.
-    `FULL criteria set.`,
-    // W1-T4268: the SAME fallback literal as the implement contract, spliced after the sentence the
-    // authority lines interrupt so that sentence still reads whole.
-    ...GH_PR_EDIT_FALLBACK_LINES,
-    ...bodyVsDiffContractLines(),
+      : [
+        `Then: \`git push origin HEAD\` (no -u) — never force-push. Your PR body`,
+        ...WORKER_PR_AUTHORITY_LINES,
+        `must substantiate EVERY task acceptance`,
+        `criterion, not only the ones fixed here — the review floor judges the body against the`,
+        // impl-FV: the SAME literal the implement contract carries, for the same reason
+        // `commitMessageContractLines` above is shared — and this rung needs it MOST: it amends an
+        // existing PR, so its body is the one most likely to have been written against an earlier diff.
+        `FULL criteria set.`,
+        // W1-T4268: the SAME fallback literal as the implement contract, spliced after the sentence the
+        // authority lines interrupt so that sentence still reads whole.
+        ...GH_PR_EDIT_FALLBACK_LINES,
+        ...bodyVsDiffContractLines(),
+      ]),
     `Anything you discover here that is OUT OF SCOPE for THIS fix — a`,
     `research question, a follow-up task, or an action someone should take — goes in an`,
     `OPTIONAL '## Follow-ups' section of your REPORT (W1-T105), never into the diff: one`,
@@ -1292,6 +1300,24 @@ export function withProviderRuleHeadlines<T extends RuleHeadlinesSpawn>(spawnArg
   };
 }
 
+/** W1-T15530: where the reviewer rubric part's claims come from. */
+const REVIEWER_RUBRIC_SRC = "plan#W1-T15530";
+
+/**
+ * W1-T15530: the bar the posted review applies, told to the builder before it builds. The most common real first-round
+ * FAIL was a new input only the PR's test supplies; the reviewer is told to trace every new input to its production
+ * producer, and the builder was not. The text is imported from review.ts, never copied, so the two cannot drift.
+ */
+export function reviewerRubricPart(): string {
+  const join = (lines: readonly string[]) => lines.join(" ");
+  return [
+    `- REVIEWER RUBRIC: the posted review judges your change by these rules, so meet them before you report. ` +
+      `TRACE PRODUCERS: ${join(REVIEW_PRODUCER_TRACE_LINES)} ${citation(REVIEWER_RUBRIC_SRC)}`,
+    `- PRESERVE: ${join(REVIEW_PRESERVATION_LINES)} ${citation(REVIEWER_RUBRIC_SRC)}`,
+    `- COUNTEREXAMPLES: ${COUNTEREXAMPLE_PRODUCER_RULE} ${citation(REVIEWER_RUBRIC_SRC)}`,
+  ].join("\n");
+}
+
 /**
  * Render the implement prompt: cited CONTEXT + TASK + explicit output contract.
  *
@@ -1351,6 +1377,8 @@ export function implementPromptParts(
     // block. It changes only when CLAUDE.md's own headline set moves, never per-task/per-run,
     // so it precedes every volatile/per-task part exactly as renderDoctrinePreamble does.
     { name: "rule_headlines", value: ruleHeadlinesPart },
+    // W1-T15530: stable like the two parts above; it changes only when the review's own rubric does.
+    { name: "reviewer_rubric", value: reviewerRubricPart() },
     { name: "task_claims", value: contextClaims },
     { name: "recon", value: reconContext },
     ...(prerequisiteOutcomePart ? [{ name: "prerequisite_outcomes", value: prerequisiteOutcomePart }] : []),
@@ -1415,6 +1443,7 @@ export function renderImplementPromptWithParts(
     // W1-T2761: an empty part (the row absent/off) contributes NOTHING — not even a blank line —
     // so a disabled row renders BYTE-IDENTICAL to every render before this task existed.
     ...(partValue("rule_headlines") ? [partValue("rule_headlines")] : []),
+    partValue("reviewer_rubric"),
     partValue("task_claims"),
     partValue("recon"),
     ...(parts.some((p) => p.name === "prerequisite_outcomes") ? [partValue("prerequisite_outcomes")] : []),

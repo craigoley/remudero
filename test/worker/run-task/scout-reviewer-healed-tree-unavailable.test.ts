@@ -12,12 +12,23 @@ function fixture(t: TestContext, prepareWorktree: runTask.FreshTreeReviewSeams["
   const { dir } = ownedFixtureDir(t, "scout-healed-review");
   const origin = gitRepo({ scope: t, bare: true });
   const worker = gitRepo({ scope: t });
+  const classifierFile = "src/lib/review-outcome-class.ts";
+  const refusalFile = "src/lib/required-semantic-review.ts";
   const reviewFile = "src/lib/review.ts";
   const baseline = worker.git("rev-parse", "HEAD");
+  mkdirSync(join(worker.dir, "src", "lib"), { recursive: true });
+  writeFileSync(join(worker.dir, classifierFile), [
+     `import { parseReviewerVerdicts } from ${JSON.stringify([".", "review.js"].join("/"))};`,
+     `import { refusal } from ${JSON.stringify([".", "required-semantic-review.js"].join("/"))};`,
+    "export const classify = (text, count) => refusal(parseReviewerVerdicts(text, count));",
+  ].join("\n") + "\n");
+  writeFileSync(join(worker.dir, refusalFile), 'export function refusal(verdicts) { if (verdicts.includes(undefined)) return "required-semantic-incomplete-verdicts"; }\n');
+  writeFileSync(join(worker.dir, reviewFile), "export const parseReviewerVerdicts = (_text, count) => Array(count).fill(true);\n");
+  worker.git("add", "-A");
+  worker.git("commit", "-m", "healthy reviewer (#99)");
   worker.git("commit", "--allow-empty", "-m", "healthy reviewer (#100)");
   const healthy = worker.git("rev-parse", "HEAD");
-  mkdirSync(join(worker.dir, "src", "lib"), { recursive: true });
-  writeFileSync(join(worker.dir, reviewFile), "export const refuseReview = true;\n");
+  writeFileSync(join(worker.dir, reviewFile), "export const parseReviewerVerdicts = (_text, count) => Array(count).fill(undefined);\n");
   worker.git("add", reviewFile);
   worker.git("commit", "-m", "regress reviewer (#101)");
   const main = worker.git("rev-parse", "HEAD");
@@ -71,7 +82,8 @@ test("W1-T13096: reviewer.healed_tree_unavailable no longer recurs", async (t) =
   assert.deepEqual(f.spawned, [healed, healed]);
   assert.equal(f.worker.git("-C", healed, "rev-parse", "HEAD^1"), f.main);
   assert.equal(f.worker.git("-C", healed, "diff", "--name-only", "HEAD^1", "HEAD"), f.reviewFile);
-  assert.equal(f.worker.git("-C", healed, "ls-tree", "HEAD", f.reviewFile), "");
+  assert.equal(f.worker.git("-C", healed, "show", `HEAD:${f.reviewFile}`),
+    f.worker.git("show", `${f.healthy}:${f.reviewFile}`), "reverting restores the healthy parser");
   assert.equal(f.worker.git("-C", f.shared, "rev-parse", "HEAD"), f.healthy);
   assert.deepEqual(f.failures(), []);
 });

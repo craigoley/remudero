@@ -52,7 +52,8 @@
 // task (the retry always fires on a non-zero first attempt, same as today).
 
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -319,11 +320,87 @@ function isNodeTestRun(cmd, args) {
   return isNodeCommand(cmd) && args.includes("--test");
 }
 
+/**
+ * THE VERDICT TEXT COMES FROM A FILE, NOT THE PIPE. Under `--test-force-exit` Node's runner calls
+ * process.exit() while its piped stdout still holds queued bytes, so the TAP tail (the last verdicts
+ * and the `# tests` footer) is lost whenever the reader falls behind (nodejs/node#64833). A file
+ * destination is flushed before that exit. Each judged run therefore also writes TAP to a file, and the
+ * wrapper parses that file. Stdout still streams live; when it lost the file's final summary block,
+ * that block is printed after a marked line so the log carries the run's real totals.
+ */
+export function verdictTapArgs(path) {
+  return ["--test-reporter=tap", `--test-reporter-destination=${path}`];
+}
+
+/** The verdict file's own summary block (from its last `# tests` line), or null when it has none. */
+export function finalSummaryBlock(text) {
+  const lines = text.split(/\r?\n/).map((line) => line.trimEnd());
+  const start = lines.findLastIndex((line) => /^# tests \d+$/.test(line));
+  if (start < 0 || finalSummary(text) === null) return null;
+  return lines.slice(start).filter((line) => SUMMARY_LINE.test(line));
+}
+
+const TOP_LEVEL_VERDICT = /^(?:not )?ok \d+ - /;
+
+/**
+ * Reconciles one judged run. `output` is the text the failure parsers read: the verdict file when it
+ * was written, else the streamed text. `recovered` is what stdout lost, as lines to print: the file's
+ * exact tail when stdout is a prefix of it, else every top-level verdict line stdout lacks plus the
+ * file's summary block; null when stdout already holds the file's verdicts and summary.
+ * `status` never drops: a run that exited 0 with no complete footer in its verdict file did not
+ * finish, so it fails by name.
+ */
+export function reconcileVerdict({ status, streamed, stdout = streamed, stderr = "", fileText }) {
+  if (fileText === null) return { status, output: streamed, recovered: null, missingFooter: false };
+  const block = finalSummaryBlock(fileText);
+  const missingFooter = block === null;
+  // Stdout's reporter text is the file's text again, so only stderr (Node's own warnings) rides along.
+  const output = `${fileText}\n${stderr}`;
+  const failed = missingFooter && status === 0 ? 1 : status;
+  if (block === null || stdout === fileText) return { status: failed, output, recovered: null, missingFooter };
+  if (fileText.startsWith(stdout)) {
+    const tail = fileText.slice(stdout.length).split(/\r?\n/);
+    if (tail.at(-1) === "") tail.pop();
+    return { status: failed, output, recovered: tail, missingFooter };
+  }
+  const have = new Set(stdout.split(/\r?\n/).map((line) => line.trimEnd()));
+  const lostVerdicts = fileText.split(/\r?\n/).map((line) => line.trimEnd()).filter((line) => TOP_LEVEL_VERDICT.test(line) && !have.has(line));
+  const streamedBlock = finalSummaryBlock(stdout);
+  const lostSummary = streamedBlock === null || streamedBlock.join("\n") !== block.join("\n");
+  const recovered = lostVerdicts.length > 0 || lostSummary ? [...lostVerdicts, ...block] : null;
+  return { status: failed, output, recovered, missingFooter };
+}
+
+function readVerdictFile(path) {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return null; // no file: Node never started a reporter, so the pipe is all there is
+    throw error;
+  }
+}
+
 async function runOnce(cmd, args, env = process.env) {
   if (!isNodeTestRun(cmd, args)) return runChild(cmd, args, env);
   const files = testFilesInArgv(args, process.cwd());
   const judged = prepareJudgedRun({ files, root: process.cwd() });
-  const first = await runChild(cmd, judgedNodeTestArgs(boundedNodeTestArgs(args, process.cwd()), judged.args), { ...env, ...judged.env });
+  const verdictDir = mkdtempSync(join(tmpdir(), "rmd-verdict-tap-"));
+  const verdictPath = join(verdictDir, "verdict.tap");
+  let first;
+  let reconciled;
+  try {
+    const run = await runChild(cmd, judgedNodeTestArgs(boundedNodeTestArgs(args, process.cwd()), [...judged.args, ...verdictTapArgs(verdictPath)]), { ...env, ...judged.env });
+    reconciled = reconcileVerdict({ status: run.code, streamed: run.output, stdout: run.stdout, stderr: run.stderr, fileText: readVerdictFile(verdictPath) });
+    first = { code: reconciled.status, output: reconciled.output };
+  } finally {
+    rmSync(verdictDir, { recursive: true, force: true });
+  }
+  if (reconciled.recovered !== null) {
+    process.stdout.write(`\ntest-verdict: STDOUT LOST THE END OF THE RUN'S TAP; the reporter file's own lines follow (nodejs/node#64833)\n${reconciled.recovered.join("\n")}\n`);
+  }
+  if (reconciled.missingFooter) {
+    process.stderr.write("test-verdict: THE TAP REPORTER FILE HAS NO COMPLETE `# tests` SUMMARY — the run did not finish, so it is FAILED\n");
+  }
   const lines = [];
   const { status, verdict } = closeJudgedRun(judged, files, {
     status: first.code,
@@ -355,17 +432,21 @@ function runChild(cmd, args, env = process.env) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { stdio: ["inherit", "pipe", "pipe"], env });
     let combined = "";
+    let stdout = "";
+    let stderr = "";
     child.stdout.on("data", (chunk) => {
       process.stdout.write(chunk);
       combined += chunk.toString("utf8");
+      stdout += chunk.toString("utf8");
     });
     child.stderr.on("data", (chunk) => {
       process.stderr.write(chunk);
       combined += chunk.toString("utf8");
+      stderr += chunk.toString("utf8");
     });
     child.on("error", reject);
     child.on("close", (code, signal) => {
-      resolve({ code: code ?? (signal ? 1 : 0), output: combined });
+      resolve({ code: code ?? (signal ? 1 : 0), output: combined, stdout, stderr });
     });
   });
 }
@@ -775,5 +856,11 @@ function reportTrackedTreeDirt(treeBefore, code) {
 
 const isMain = Boolean(process.argv[1]) && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  main(process.argv.slice(2)).then((code) => process.exit(code));
+  // DRAIN, THEN EXIT. A pipe write is asynchronous on POSIX, so process.exit() straight after the last write
+  // drops whatever a slow reader has not taken yet: the TAP tail and its footer. A write callback runs only
+  // once every earlier write on that stream is flushed, so exit waits for both streams with the same code.
+  main(process.argv.slice(2)).then((code) => {
+    process.exitCode = code;
+    process.stdout.write("", () => process.stderr.write("", () => process.exit(code)));
+  });
 }

@@ -4,6 +4,11 @@
   depends_on: []
   type: implement
   verify: auto
+  status: blocked
+  retirement: retired
+  # operator 2026-12-02: retire W1-T9306, superseded. Unparseable FIX_OUTCOME rounds fell from 104 a week (early
+  # October) to about 1 a week after #10362 taught the parser the glossed keyword and W1-T7739 merged. The task was
+  # never built: no dispatch ref, no run- branch, ranked 406 of 427 ready tasks on 2026-11-24.
   risk: high
   band_meaning: span
   origin: "W1-T7739"

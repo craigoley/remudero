@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
-import { loadGateRepairObservations, type GateRepairRule } from "#src/lib/gate-gardener.js";
+import { loadGateRepairObservations, REPAIR_NO_EVIDENCE_FILE, type GateRepairRule } from "#src/lib/gate-gardener.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const suite = "test/enrolled-census.test.ts";
 const nestedSuite = "test/nested-census.test.ts";
@@ -66,4 +70,49 @@ test("a non-enrolled TAP failure still has no repair evidence", async () => {
   ]));
   assert.deepEqual(observations, []);
   assert.deepEqual(events, [{ step: "gate.repair_evidence_unavailable", reason: "no-enrolled-failed-suite" }]);
+});
+
+/** W1-T15729: one PR with a repaired `ci-shard (1/8)` pair; every GitHub read is counted by its kind. */
+async function inventoryOnce(memo: string, gates: GateRepairRule[], job: boolean, log: string) {
+  const reads: string[] = [];
+  const events: Array<{ step: string; reason: unknown }> = [];
+  const observations = await loadGateRepairObservations(gates, {
+    ghJson: async args => {
+      const path = args[1] ?? "";
+      if (args[0] === "repo") return { nameWithOwner: "owner/repo" };
+      if (path.startsWith("repos/owner/repo/pulls?")) return [{ number: 42, base: { sha: "base" } }];
+      if (path.startsWith("repos/owner/repo/pulls/42/commits?")) return [{ sha: "red" }, { sha: "green" }];
+      if (path.endsWith("/check-runs?per_page=100")) return { check_runs: [{
+        id: 92, name: "ci-shard (1/8)", status: "completed",
+        conclusion: path.includes("/red/") ? "failure" : "success",
+        ...(job ? { app: { slug: "github-actions" }, details_url: "https://github.com/owner/repo/actions/runs/90/job/91" } : { app: { slug: "other-ci" } }),
+      }] };
+      if (path.endsWith("/status")) return { statuses: [] };
+      if (path.includes("/compare/")) {
+        reads.push("compare");
+        return path.endsWith("/compare/red...green") ? { files: [{ filename: changedFile, patch }] } : { merge_base_commit: { sha: "base" }, files: [] };
+      }
+      assert.fail(`unexpected GitHub read: ${args.join(" ")}`);
+    },
+    ghText: async () => (reads.push("job-log"), log),
+  }, (step, extra) => events.push({ step, reason: extra?.reason }), memo);
+  return { observations, events, reads };
+}
+
+test("W1-T15729 criterion 1: a repaired pair an earlier pass found no evidence for is not read again", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15729-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const memo = join(dir, REPAIR_NO_EVIDENCE_FILE);
+  const other = failedJobLog("test/other.test.ts");
+  const first = await inventoryOnce(memo, rules, true, other);
+  assert.deepEqual(first.reads, ["compare", "job-log"], "the first pass reads the compare and the job log");
+  assert.deepEqual(first.events, [{ step: "gate.repair_evidence_unavailable", reason: "no-enrolled-failed-suite" }]);
+  const second = await inventoryOnce(memo, rules, true, other);
+  assert.deepEqual(second.reads, [], "the second pass reads neither the compare nor the job log");
+  assert.deepEqual(second.events, [], "and ledgers the pair no second time");
+  assert.deepEqual(second.observations, []);
+  // A suite enrolled since is another rule set: the pair is read again under it, and now has evidence.
+  const enrolled: GateRepairRule[] = [...rules, { gate: "test/other.test.ts", recognizer: changedFile, symbol: "census", ownFiles: [], gateRegex: null }];
+  const third = await inventoryOnce(memo, enrolled, true, other);
+  assert.deepEqual(third.observations.map(({ pair }) => pair.gate), ["test/other.test.ts"]);
 });

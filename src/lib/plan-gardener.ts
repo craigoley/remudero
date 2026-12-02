@@ -2,12 +2,12 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 
-import { landTaskFilesAsync, type LandTaskFilesOpts, type TaskFileInput } from "./feedback-landing.js";
+import { landingIdentity, landTaskFilesAsync, type LandTaskFilesOpts, type TaskFileInput, type TaskFilesLandingResult } from "./feedback-landing.js";
 import type { GardenAction, GardenCheckout, GardenerDeps, GardenSpec } from "./gardener.js";
 import { bestNearDuplicate } from "./knowledge-dedup.js";
 import { readOpsCatalogSnapshotAsync, type OpsCatalogApi } from "./ops-catalog-source.js";
 import { loadPlan, type RetirementReason, type Task } from "./plan.js";
-import { planDestinationRepository } from "./plan-destination.js";
+import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
 import { planPrPreflightAtCommitAsync, type PlanPrPreflightInput } from "./plan-pr-emitter.js";
 import { preflightOnUnmovedRecords } from "./plan-reconcile-batch.js";
 import { resolveRepoLayout } from "./repo-layout.js";
@@ -64,6 +64,8 @@ export interface PlanGardenOps {
   land: (inputs: readonly TaskFileInput[], pin: string) => void;
   /** Every id `refs/rmd-id/` holds, so a reserved, unfiled id is not called unknown; undefined when it cannot be read. */
   reservedIds?: () => Promise<ReadonlySet<string> | undefined>;
+  /** W1-T15406: the branch `land` files from, so a new record's id is reserved against it; undefined with no destination. */
+  landingBranch?: () => string | undefined;
 }
 
 export interface PlanInventory {
@@ -474,6 +476,19 @@ export interface ProductionPlanGardenOpsOptions {
   planPrPreflight?: typeof planPrPreflightAtCommitAsync;
 }
 
+export async function landOpsPlanTaskFiles(
+  o: Omit<ProductionPlanGardenOpsOptions, "api" | "stateDir">,
+  destination: PlanDestinationRepository, inputs: readonly TaskFileInput[], pin: string,
+): Promise<TaskFilesLandingResult> {
+  return (o.landTaskFiles ?? landTaskFilesAsync)(destination.checkoutDir, inputs, {
+    stateRoot: o.stateRoot, targetRepository: { owner: destination.owner, repo: destination.repo }, log: o.log, lane: "plan",
+    planPrPreflight: opsPlanLandingPreflight({
+      checkoutDir: destination.checkoutDir, pin, carriedPaths: inputs.map((i) => i.relPath), codeRoot: o.repoRoot, log: o.log,
+      ...(o.planPrPreflight ? { inner: o.planPrPreflight } : {}),
+    }),
+  });
+}
+
 export function productionPlanGardenOps(o: ProductionPlanGardenOpsOptions): PlanGardenOps & { settled: () => Promise<void> } {
   const landings: Promise<void>[] = [];
   // One `ls-remote` of the reservation namespace; a read that fails is unknown, never "no reservations".
@@ -486,7 +501,6 @@ export function productionPlanGardenOps(o: ProductionPlanGardenOpsOptions): Plan
       return undefined;
     }
   };
-  const landTaskFiles = o.landTaskFiles ?? landTaskFilesAsync;
   const read = async (): Promise<PlanOpsRead> => {
     const destination = planDestinationRepository(o.stateDir);
     if (destination.outcome === "off") return { outcome: "off" };
@@ -523,20 +537,17 @@ export function productionPlanGardenOps(o: ProductionPlanGardenOpsOptions): Plan
       o.log("plan.ops_landing_skipped", { reason: `plan-destination-${destination.outcome}`, records: inputs.length });
       return;
     }
-    const opts: LandTaskFilesOpts = {
-      stateRoot: o.stateRoot, targetRepository: { owner: destination.owner, repo: destination.repo }, log: o.log, lane: "plan",
-      // The ops status landing's preflight: refuse a candidate whose carried records moved since the pin.
-      planPrPreflight: opsPlanLandingPreflight({
-        checkoutDir: destination.checkoutDir, pin, carriedPaths: inputs.map((i) => i.relPath), codeRoot: o.repoRoot, log: o.log,
-        ...(o.planPrPreflight ? { inner: o.planPrPreflight } : {}),
-      }),
-    };
-    landings.push(landTaskFiles(destination.checkoutDir, [...inputs], opts).then((result) => {
+    landings.push(landOpsPlanTaskFiles(o, destination, inputs, pin).then((result) => {
       o.log("plan.ops_landing", { records: inputs.length, pr_url: result.prUrl ?? null, landed: result.landed.length, waiting: result.waiting.length, refused: result.refused.length, ...(result.error ? { error: result.error } : {}) });
     }, (error: unknown) => {
       o.log("plan.ops_landing_failed", { records: inputs.length, error: String((error as Error)?.message ?? error) });
     }));
   };
   // A landing's failure is logged where it happens, so waiting on the landings never throws.
-  return { read, land, reservedIds, settled: async () => void (await Promise.all(landings.splice(0))) };
+  const landingBranch = (): string | undefined => {
+    const destination = planDestinationRepository(o.stateDir);
+    return destination.outcome === "named"
+      ? landingIdentity({ family: "task-files", targetRepository: { owner: destination.owner, repo: destination.repo } }).branch : undefined;
+  };
+  return { read, land, reservedIds, landingBranch, settled: async () => void (await Promise.all(landings.splice(0))) };
 }

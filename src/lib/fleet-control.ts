@@ -1,10 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { execFileRouted } from "./spawn-helper.js";
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import { describeActorEvidence, gatherActorEvidence, readActorEvidence, type ActorEvidence, type ActorEvidenceProbe } from "./actor-evidence.js";
-import { fixedClock, systemClock } from "./clock.js";
+import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { appendLedger, repoScopedTaskKey } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { assertLiveWriteAllowed } from "./live-write-guard.js";
@@ -340,11 +341,222 @@ export interface SharedPauseGitDeps {
  * normal daemon poll cadence, allowing an ordinary Git round trip; tests may inject run. */
 export const SHARED_PAUSE_GIT_TIMEOUT_MS = 10_000;
 
+/** W1-T15526: one origin's last pause-ref read, shared by every process on the host. */
+export interface SharedPauseReadCache {
+  /** The last read's raw result while it is younger than {@link SHARED_PAUSE_REFRESH_MS}; else undefined. */
+  read(): { status: number; stdout: string } | undefined;
+  /** Record a read this process just made. Best effort: a failed write only means the next reader reads again. */
+  write(result: { status: number; stdout: string }): void;
+  /** Forget the verdict, so the next reader on the host reads the origin again (a push here just moved the ref). */
+  drop(): void;
+  /** W1-T15603: claim the host's one in-flight read. `holder` reads the origin and must `release`; `waiter` found a
+   *  live claim and should {@link SharedPauseReadCache.awaitVerdictAsync} instead. A `sync` caller is never a waiter:
+   *  a blocking wait would freeze its event loop (the daemon-loop sync-spawn census), so it reads the origin itself. */
+  claim(mode?: "sync" | "async"): SharedPauseClaim;
+  /** The verdict the in-flight holder writes, or undefined once its claim is gone without one or has passed
+   *  {@link SHARED_PAUSE_GIT_TIMEOUT_MS}: the caller then reads the origin itself. */
+  awaitVerdictAsync(): Promise<{ status: number; stdout: string } | undefined>;
+}
+
+export type SharedPauseClaim = { kind: "holder"; release: () => void } | { kind: "waiter" };
+
+/** W1-T15603: how often a waiter looks for the in-flight holder's verdict. */
+export const SHARED_PAUSE_WAIT_POLL_MS = 20;
+
+/** Where shared verdicts live: {@link SHARED_PAUSE_CACHE_DIR_ENV} when set, else `rmd-shared-pause/` inside the
+ *  checkout's git common dir, which every worktree of that checkout shares and only its owner can write (never the
+ *  world-writable temp dir). Under the test runner there is no default, so a test's fake git never answers for a
+ *  live daemon. */
+export const SHARED_PAUSE_CACHE_DIR_ENV = "RMD_SHARED_PAUSE_CACHE_DIR";
+export function sharedPauseCacheDir(env: NodeJS.ProcessEnv = process.env, gitCommonDir?: string): string | undefined {
+  const named = env[SHARED_PAUSE_CACHE_DIR_ENV];
+  if (named) return named;
+  if (env.NODE_TEST_CONTEXT !== undefined || !gitCommonDir) return undefined;
+  return join(gitCommonDir, "rmd-shared-pause");
+}
+
+/** A file's text, or the `EISDIR`/`ENOENT` code that names why there is none, or undefined for any other failure. */
+function readOrCode(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    const code = (error as { code?: unknown }).code;
+    // deliberate: any other failure (EACCES, EIO) returns undefined, which every caller reads as
+    // "no shared cache" and so falls back to a direct ls-remote -- the uncached, always-correct path.
+    return code === "EISDIR" || code === "ENOENT" ? code : undefined;
+  }
+}
+
+/** The git common dir of the checkout at `repoRoot` (a worktree's `.git` file points at it), or undefined. */
+function gitCommonDirOf(repoRoot: string): string | undefined {
+  // Read, never check-then-read: a directory answers EISDIR, and a main checkout's git dir has no commondir file.
+  const dotGit = join(repoRoot, ".git");
+  const pointer = readOrCode(dotGit);
+  if (pointer === "EISDIR") return dotGit;
+  const gitDir = pointer === undefined || pointer === "ENOENT" ? undefined : /^gitdir:\s*(.+)$/m.exec(pointer)?.[1]?.trim();
+  if (!gitDir) return undefined; // not a readable checkout, so no shared home; every read stays direct
+  const absolute = resolvePath(repoRoot, gitDir);
+  const common = readOrCode(join(absolute, "commondir"));
+  if (common === "ENOENT") return absolute;
+  return common === undefined || common === "EISDIR" ? undefined : resolvePath(absolute, common.trim());
+}
+
+/** `remote.origin.url` from the common dir's config, or undefined (no readable origin url: every read stays direct). */
+function originUrlOf(commonDir: string): string | undefined {
+  const config = readOrCode(join(commonDir, "config"));
+  if (config === undefined || config === "ENOENT" || config === "EISDIR") return undefined;
+  const section = /^\[remote "origin"\]\s*$([\s\S]*?)(?=^\[|(?![\s\S]))/m.exec(config)?.[1] ?? "";
+  return /^\s*url\s*=\s*(.+?)\s*$/m.exec(section)?.[1];
+}
+
+/**
+ * W1-T15526: the host-shared verdict for `repoRoot`'s origin, keyed by the origin's url. OBSERVED 2026-12-01 on the
+ * fleet host: 248 forks/s, the largest newborn source `git ls-remote origin refs/rmd-pause/hold` (each also forking
+ * git remote-https and its https helper), from the core daemon, the four sibling daemons that read core's origin
+ * from the same checkout (each refreshing every {@link SHARED_PAUSE_REFRESH_MS}), and the sweep's synchronous
+ * fix-dispatch hold check in every run-child. A verdict younger than one refresh is the answer every process would
+ * have read; an older, absent, foreign or unreadable one is read again. A failed read is shared like a clear one, so
+ * an unreachable origin still holds every reader (fail closed), and nothing here ever answers without a real read.
+ * No url (no origin, or git unreadable) or no directory leaves every read direct, exactly as before.
+ */
+export function sharedPauseReadCache(repoRoot: string, opts: { dir?: string; clock?: Clock; originUrl?: string; env?: NodeJS.ProcessEnv;
+  sleepAsync?: (ms: number) => Promise<void> } = {}): SharedPauseReadCache | undefined {
+  // Read from the checkout's files, never a git spawn: this runs on the daemon loop (W1-T9660's sync-spawn census).
+  const commonDir = opts.dir !== undefined && opts.originUrl !== undefined ? undefined : gitCommonDirOf(repoRoot);
+  const env = opts.env ?? process.env;
+  const dir = opts.dir ?? sharedPauseCacheDir(env, commonDir);
+  if (dir === undefined) return undefined;
+  const url = opts.originUrl ?? (commonDir === undefined ? undefined : originUrlOf(commonDir));
+  if (!url) return undefined;
+  const clock = opts.clock ?? systemClock;
+  const now = (): number => clock.now();
+  const path = join(dir, `${createHash("sha256").update(url).digest("hex").slice(0, 24)}.json`);
+  const uid = process.getuid?.();
+  const marker = `${path}.inflight`;
+  const sleepAsync = opts.sleepAsync ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  /** When the in-flight claim was made; "none" with no marker, "malformed" for this user's unreadable one, "foreign"
+   *  for a marker this process must not judge or touch (another user's, or not a regular file). */
+  const claimedAt = (): number | "none" | "malformed" | "foreign" => {
+    let fd: number;
+    try {
+      fd = openSync(marker, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    } catch (error) {
+      // deliberate: ENOENT is no claim; any other open failure (a link, EACCES) is a marker this process cannot judge.
+      return (error as { code?: unknown }).code === "ENOENT" ? "none" : "foreign";
+    }
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile() || (uid !== undefined && st.uid !== uid)) return "foreign";
+      const claim = JSON.parse(readFileSync(fd, "utf8")) as { claimedAtMs?: unknown };
+      return typeof claim.claimedAtMs === "number" ? claim.claimedAtMs : "malformed";
+    } catch {
+      return "malformed"; // deliberate: a marker of ours with no readable claim time is abandoned, so it is replaced
+    } finally {
+      closeSync(fd);
+    }
+  };
+  /** A claim another process may still be serving: younger than the git timeout that bounds its read. */
+  const live = (at: number | "none" | "malformed" | "foreign"): boolean => typeof at === "number" && now() - at < SHARED_PAUSE_GIT_TIMEOUT_MS;
+  let ownClaimMs: number | undefined;
+  const create = (): "created" | "exists" | "unavailable" => {
+    // Publish the claim whole: write a private temp file, then hard-link it into place, which fails with EEXIST
+    // atomically. A reader therefore never sees a marker without its claim time (flake-screen, 1 in about 150 runs).
+    const claimMs = now();
+    const temp = `${marker}.${randomUUID()}.tmp`;
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeFileSync(temp, JSON.stringify({ claimedAtMs: claimMs, pid: process.pid }), { flag: "wx", mode: 0o600 });
+      linkSync(temp, marker);
+    } catch (error) {
+      // deliberate: EEXIST is another holder; any other failure leaves this reader to read the origin unclaimed.
+      return (error as { code?: unknown }).code === "EEXIST" ? "exists" : "unavailable";
+    } finally {
+      try { unlinkSync(temp); } catch { /* deliberate: the temp file was never written */ }
+    }
+    ownClaimMs = claimMs;
+    return "created";
+  };
+
+  const remove = (): void => {
+    try { unlinkSync(marker); } catch { /* deliberate: a marker already gone has nothing left to remove */ }
+  };
+  /** Remove this process's own claim only: a successor that replaced it after the git timeout keeps its marker. */
+  const release = (): void => {
+    if (ownClaimMs !== undefined && claimedAt() === ownClaimMs) remove();
+    ownClaimMs = undefined;
+  };
+  const holder: SharedPauseClaim = { kind: "holder", release };
+  const unclaimed: SharedPauseClaim = { kind: "holder", release: () => undefined };
+  const waitStep = (since: number): { status: number; stdout: string } | "wait" | undefined => {
+    const verdict = cache.read();
+    if (verdict) return verdict;
+    return live(claimedAt()) && now() - since < SHARED_PAUSE_GIT_TIMEOUT_MS ? "wait" : undefined;
+  };
+  const cache: SharedPauseReadCache = {
+    read() {
+      try {
+        // One descriptor for the check and the read, never following a link, so the file judged is the file read.
+        const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+        let text: string;
+        try {
+          const st = fstatSync(fd);
+          // Only a regular file this user wrote: another user's file could claim the hold is clear.
+          if (!st.isFile() || (uid !== undefined && st.uid !== uid)) return undefined;
+          text = readFileSync(fd, "utf8");
+        } finally {
+          closeSync(fd);
+        }
+        const v = JSON.parse(text) as { url?: unknown; readAtMs?: unknown; status?: unknown; stdout?: unknown };
+        if (v.url !== url || typeof v.readAtMs !== "number" || typeof v.status !== "number" || typeof v.stdout !== "string") return undefined;
+        const age = now() - v.readAtMs;
+        return age >= 0 && age < SHARED_PAUSE_REFRESH_MS ? { status: v.status, stdout: v.stdout } : undefined;
+      } catch {
+        return undefined; // deliberate: an absent or unreadable verdict is a miss; the caller reads the origin
+      }
+    },
+    write(result) {
+      const temp = `${path}.${randomUUID()}.tmp`;
+      try {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        writeFileSync(temp, JSON.stringify({ url, readAtMs: now(), status: result.status, stdout: result.stdout }), { flag: "wx", mode: 0o600 });
+        renameSync(temp, path);
+      } catch {
+        try { unlinkSync(temp); } catch { /* deliberate: nothing was written */ }
+      }
+    },
+    drop() {
+      try { unlinkSync(path); } catch { /* deliberate: no verdict to forget */ }
+    },
+    claim(mode = "async") {
+      const first = create();
+      if (first !== "exists") return first === "created" ? holder : unclaimed;
+      const at = claimedAt();
+      if (live(at)) return mode === "sync" ? unclaimed : { kind: "waiter" };
+      // Never judge or remove a marker this user did not write: read the origin unclaimed, exactly as before W1-T15603.
+      if (at === "foreign") return unclaimed;
+      // An abandoned claim (its holder outlived the git timeout, or died mid-write): replace it. Racers get one winner.
+      remove();
+      const second = create();
+      return second === "exists" ? { kind: "waiter" } : second === "created" ? holder : unclaimed;
+    },
+    async awaitVerdictAsync() {
+      const since = now();
+      for (;;) {
+        const step = waitStep(since);
+        if (step !== "wait") return step;
+        await sleepAsync(SHARED_PAUSE_WAIT_POLL_MS);
+      }
+    },
+  };
+  return cache;
+}
+
 /** Live git scoped to repoRoot. Reuse gitTriageClaimReserver's empty-tree hash-object /
  * orphan commit-tree recipe so operators can inspect a stuck hold with familiar git show. */
-export function realSharedPauseGitDeps(repoRoot: string): SharedPauseGitDeps {
+export function realSharedPauseGitDeps(repoRoot: string, cache: SharedPauseReadCache | undefined = sharedPauseReadCache(repoRoot)): SharedPauseGitDeps {
   const argv = (args: string[]): string[] => ["-C", repoRoot, ...args];
-  const run = (args: string[]): { status: number; stdout: string } => {
+  const isPauseRead = (args: string[]): boolean => args.length === 3 && args[0] === "ls-remote" && args[1] === "origin" && args[2] === sharedPauseRef();
+  const direct = (args: string[]): { status: number; stdout: string } => {
     // `repoRoot` follows the cwd, so a test driving `rmd pause`/`resume` from a fleet worktree
     // targets the LIVE origin; 2026-09-24 a worker's test run held every daemon for 32 minutes.
     if (args[0] === "push") assertLiveWriteAllowed("git-push", `${args.at(-1)} on ${repoRoot}'s origin`);
@@ -363,20 +575,63 @@ export function realSharedPauseGitDeps(repoRoot: string): SharedPauseGitDeps {
       return { status, stdout: "" };
     }
   };
+  // W1-T15526: the pause-ref read goes through the host-shared verdict, so every process on the host reading this
+  // origin within one refresh shares one ls-remote. Every other git argv runs as before.
+  const run = (args: string[]): { status: number; stdout: string } => {
+    if (cache && args[0] === "push") {
+      // A pause or resume just moved the ref: no reader on the host may answer from the verdict before it.
+      try { return direct(args); } finally { cache.drop(); }
+    }
+    if (!cache || !isPauseRead(args)) return direct(args);
+    const fresh = cache.read();
+    if (fresh) return fresh;
+    // W1-T15603: claim the one in-flight read so async readers can wait on it; this sync reader never waits.
+    const claim = cache.claim("sync");
+    try {
+      // A holder that released between this reader's miss and its claim left a fresh verdict: take it, read nothing.
+      const landed = claim.kind === "holder" ? cache.read() : undefined;
+      if (landed) return landed;
+      const read = direct(args);
+      cache.write(read);
+      return read;
+    } finally {
+      if (claim.kind === "holder") claim.release();
+    }
+  };
+  const directAsync = (args: string[]): Promise<{ status: number; stdout: string }> => new Promise((resolve) => {
+    if (args[0] === "push") assertLiveWriteAllowed("git-push", `${args.at(-1)} on ${repoRoot}'s origin`);
+    execFileRouted("git", argv(args), {
+      encoding: "utf8",
+      timeout: SHARED_PAUSE_GIT_TIMEOUT_MS,
+      killSignal: "SIGTERM",
+    }).then(
+      ({ stdout }) => resolve({ status: 0, stdout }),
+      // Exit failures, timeouts and spawn failures all mean the read was unreachable.
+      (error: { code?: unknown }) => resolve({ status: typeof error.code === "number" ? error.code : 1, stdout: "" }),
+    );
+  });
   return {
     run,
-    runAsync: (args) => new Promise((resolve) => {
-      if (args[0] === "push") assertLiveWriteAllowed("git-push", `${args.at(-1)} on ${repoRoot}'s origin`);
-      execFileRouted("git", argv(args), {
-        encoding: "utf8",
-        timeout: SHARED_PAUSE_GIT_TIMEOUT_MS,
-        killSignal: "SIGTERM",
-      }).then(
-        ({ stdout }) => resolve({ status: 0, stdout }),
-        // Exit failures, timeouts and spawn failures all mean the read was unreachable.
-        (error: { code?: unknown }) => resolve({ status: typeof error.code === "number" ? error.code : 1, stdout: "" }),
-      );
-    }),
+    runAsync: async (args) => {
+      if (!cache || !isPauseRead(args)) return directAsync(args);
+      const fresh = cache.read();
+      if (fresh) return fresh;
+      // W1-T15603: one in-flight read per host; an async reader behind it takes its verdict instead of starting another.
+      const claim = cache.claim("async");
+      if (claim.kind === "waiter") {
+        const shared = await cache.awaitVerdictAsync();
+        if (shared) return shared;
+      }
+      try {
+        const landed = claim.kind === "holder" ? cache.read() : undefined;
+        if (landed) return landed;
+        const read = await directAsync(args);
+        cache.write(read);
+        return read;
+      } finally {
+        if (claim.kind === "holder") claim.release();
+      }
+    },
     mintAnchor(info?: SharedPauseMintInfo) {
       const tree = run(["hash-object", "-t", "tree", "/dev/null"]).stdout.trim();
       // The FIRST line is the exact legacy shape (`ANCHOR_MESSAGE_RE` below still matches it

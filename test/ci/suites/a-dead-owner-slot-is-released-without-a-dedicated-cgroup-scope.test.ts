@@ -215,11 +215,13 @@ test("W1-T14253 criterion 3: one scan, a scan that finds a marker carrier, or a 
 test("W1-T14253: the class needs the lease's own cadence and exact identity, and a kept scan that cannot be read or written never releases", t => {
   const dir = slotDir(t, "guards"), path = join(dir, "slot-1.json");
   const time = fakeTime();
-  // No recorded cadence: no spacing can be derived, so no number stands in for it.
-  writeHolder(path, holder({ heartbeatIntervalMs: undefined }));
+  // No recorded cadence: no spacing can be derived, so no number stands in for it. W1-T15110 narrowed this to a lease
+  // whose withdrawn beat is still fresh; once stale, a withdrawn lease takes the poll spacing (its own test).
+  const beatMs = 5_000;
+  writeHolder(path, holder({ heartbeatIntervalMs: undefined, heartbeatAt: time.clock.iso() }));
   for (let i = 0; i < 2; i++) {
     assert.equal(attempt(dir, time, QUIET).lease.outcome, "wait_bound_exceeded");
-    time.advance(CADENCE);
+    time.advance(beatMs);
   }
   assert.equal(existsSync(sidecar(path)), false);
   // A kept scan for another reservation (a replaced owner) is not this one's first scan.

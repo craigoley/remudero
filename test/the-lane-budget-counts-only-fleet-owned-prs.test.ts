@@ -3,8 +3,8 @@ import { test } from "node:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { GitHub } from "../src/lib/status.js";
-import { laneDispatchBudget, type DrainDeps, type DrainSummary } from "../src/lib/drain.js";
-import type { DaemonDeps, DaemonSummary } from "../src/lib/daemon.js";
+import { laneDispatchBudget, type DrainDeps, type DrainOpts, type DrainSummary } from "../src/lib/drain.js";
+import type { DaemonDeps, DaemonOpts, DaemonSummary } from "../src/lib/daemon.js";
 import type { Config } from "../src/lib/config.js";
 import { DEFAULT_SWEEP_POLICY } from "../src/lib/sweep.js";
 import { makeTempDir } from "../src/lib/tmp.js";
@@ -46,6 +46,9 @@ function mixedBoard(foreign: number): GitHub {
   };
 }
 
+let capturedDrainOpts: DrainOpts | undefined;
+let capturedDaemonOpts: DaemonOpts | undefined;
+
 async function drainDeps(board: GitHub, planPath: string): Promise<{ deps: DrainDeps; root: string }> {
   const config = { claudeBin: "/bin/true", root: makeTempDir("lane-budget-drain") } as Config;
   let captured: DrainDeps | undefined;
@@ -55,9 +58,10 @@ async function drainDeps(board: GitHub, planPath: string): Promise<{ deps: Drain
     skipGitSync: true,
     githubFactory: () => board,
     notifyChannel: { send: () => true } as never,
-    runDrain: async (_plan, deps): Promise<DrainSummary> => {
+    runDrain: async (_plan, deps, opts): Promise<DrainSummary> => {
       deps.refreshMerged();
       captured = deps;
+      capturedDrainOpts = opts;
       return { attempted: [], merged: [], stopReason: "stopped", costUsd: 0, resumeCommand: "rmd drain" };
     },
   });
@@ -83,9 +87,10 @@ async function daemonDeps(board: GitHub, planPath: string): Promise<DaemonDeps> 
         assert.equal(repo, "remudero", "the fixture board belongs only to Core");
         return board;
       },
-      runDaemon: async (_plan, deps): Promise<DaemonSummary> => {
+      runDaemon: async (_plan, deps, opts): Promise<DaemonSummary> => {
         deps.refreshMerged();
         captured = deps;
+        capturedDaemonOpts = opts;
         return { attempted: [], merged: [], stopReason: "stopped", costUsd: 0, ticks: 0 };
       },
     });
@@ -124,4 +129,21 @@ test("W1-T5046: an unobservable ownership split still counts every open PR", asy
   }
   const daemon = await daemonDeps(OPEN_BOARD, planPath);
   assert.equal(daemon.openPrCount!(), WIP);
+});
+
+test("W1-T15547: drainCommand and daemonCommand count the whole board and pass the policy", async () => {
+  const board = mixedBoard(4);
+  const ruling = { startOpenPrs: 10, stopOpenPrs: 50, curveExponent: 1 };
+  const { deps: drain, root } = await drainDeps(board, planOf(0));
+  try {
+    assert.equal(drain.openPrCount!(), 1, "the WIP budget still counts only the fleet's own PR");
+    assert.equal(drain.boardOpenPrCount!(), 5, "the backoff counts all five");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  const daemon = await daemonDeps(board, planOf(0));
+  assert.equal(daemon.openPrCount!(), 1);
+  assert.equal(daemon.boardOpenPrCount!(), 5);
+  assert.deepEqual(capturedDrainOpts?.buildBackoff, ruling, "drain is handed the policy rows");
+  assert.deepEqual(capturedDaemonOpts?.buildBackoff, ruling, "the daemon is handed the policy rows");
 });

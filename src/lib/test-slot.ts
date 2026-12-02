@@ -71,6 +71,22 @@ export const MUTATION_GUARD_HOLD_FACTOR = 1000;
 const BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id";
 
 /**
+ * W1-T15479 — the host's total memory in bytes: `MemTotal` from /proc/meminfo on Linux, else undefined. A static stage
+ * whose own peak exceeds it can never fit, however long it waits.
+ */
+export function readMemoryTotal(read: (path: string) => string = (path) => readFileSync(path, "utf8"),
+  platform: NodeJS.Platform = process.platform): number | undefined {
+  if (platform !== "linux") return undefined;
+  try {
+    const kb = /^MemTotal:\s*(\d+)\s*kB\s*$/m.exec(read("/proc/meminfo"))?.[1];
+    return kb === undefined ? undefined : Number(kb) * 1024;
+  } catch {
+    // An unreadable /proc/meminfo leaves the total unknown, and an unknown total decides nothing.
+    return undefined;
+  }
+}
+
+/**
  * Bytes this host can still hand a new process tree before it thrashes: the host's `MemAvailable`, and under a bounded
  * cgroup v2 (a daemon container) its `memory.high`/`memory.max` less what it cannot drop — the smaller one; on darwin,
  * the handed-in `vm_stat` reading. Undefined where none reads: memory then closes no slot.
@@ -500,6 +516,8 @@ export interface TestSlotHolder {
   releaseRequestedAt?: string;
   /** Present only while a live event loop beats this record at this cadence; absent keeps the pid judgment. */
   heartbeatIntervalMs?: number;
+  /** Cadence at withdrawal, retained only for judging the final beat's age. */
+  withdrawnHeartbeatIntervalMs?: number;
   /** The OS owner of this reservation; missing ownership never authorizes tree-based recovery. */
   ownerUid?: number;
   /** Sticky once work uses a marker: withdrawing a cadence must not restore parent-pid-only recovery. */
@@ -610,17 +628,18 @@ function clearQuiescentScan(path: string): void {
 /**
  * W1-T14253 — the `proc-scan-quiescent` evidence class, for a lease that records no dedicated cgroup scope. One /proc
  * scan cannot end a reservation: a descendant can replace its environment or fork while the scan runs. Two complete
- * quiescent scans at least one recorded heartbeat apart can, as a weaker class than scope evidence: a descendant would
- * have to slip past both, a full cadence apart. The spacing is the lease's own `heartbeatIntervalMs`; a lease without
- * one never takes this class. The first scan is kept beside the slot record ({@link quiescentScanPath}), keyed by the
+ * quiescent scans can, as a weaker class than scope evidence. They must be separated by the lease's own heartbeat
+ * interval, or by the default poll interval after a withdrawn heartbeat becomes stale. The first scan is kept
+ * beside the slot record ({@link quiescentScanPath}), keyed by the
  * exact reservation identity, and any scan that is not quiescent voids it. The owner pid, boot, namespace and uid
  * checks stay with the callers. INVARIANT scope-evidence-unchanged: a recorded dedicated scope never takes this class.
  */
-function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence: ReservedTreeEvidence, clock: Clock): ReservedTreeEvidence {
+function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence: ReservedTreeEvidence, clock: Clock,
+  isPidAlive: (pid: number) => boolean): ReservedTreeEvidence {
   const keptPath = quiescentScanPath(slotPath);
   const nowMs = clock.now();
   const identity = testSlotReservationIdentity(held);
-  const cadence = held.heartbeatIntervalMs;
+  const cadence = held.heartbeatIntervalMs ?? withdrawnScanSpacing(held, nowMs, isPidAlive);
   if (evidence.state !== "unknown" || evidence.quiescentScan === undefined || held.cgroupScope?.dedicated === true ||
       identity === undefined || cadence === undefined || !Number.isSafeInteger(cadence) || cadence < 1) {
     clearQuiescentScan(keptPath);
@@ -630,13 +649,14 @@ function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence:
   const firstAt = Date.parse(kept?.firstScanAt ?? "");
   const sameReservation = kept !== undefined && Object.entries(identity).every(([key, value]) =>
     kept.reservation?.[key as keyof TestSlotReservationIdentity] === value);
+  const interval = held.heartbeatIntervalMs === undefined ? "poll interval" : "recorded heartbeat";
   const pending = (firstScanAt: string): ReservedTreeEvidence => ({ ...evidence, firstScanAt,
-    reason: `first quiescent scan at ${firstScanAt}; a second complete scan one recorded heartbeat (${cadence}ms) later releases` });
+    reason: `first quiescent scan at ${firstScanAt}; a second complete scan one ${interval} (${cadence}ms) later releases` });
   if (sameReservation && firstAt >= Date.parse(held.heartbeatAt) && firstAt <= nowMs) {
     const spacingMs = nowMs - firstAt;
     if (spacingMs < cadence) return pending(kept.firstScanAt);
     return { state: "ended", complete: true, coverage: "proc-scan-quiescent", reservation: identity, scans: 2, spacingMs,
-      reason: `two complete scans ${spacingMs}ms apart, at least one recorded heartbeat (${cadence}ms), found no process ` +
+      reason: `two complete scans ${spacingMs}ms apart, at least one ${interval} (${cadence}ms), found no process ` +
         `carrying the reservation marker and none unreadable (${kept.scanned} then ${evidence.quiescentScan.scanned} scanned)` };
   }
   const firstScanAt = clock.iso();
@@ -644,6 +664,17 @@ function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence:
     return { ...evidence, reason: `${evidence.reason}; the first quiescent scan could not be kept beside the slot record, so none can release it` };
   }
   return pending(firstScanAt);
+}
+
+/** W1-T15110: the default poll interval separates quiet scans after a withdrawn beat goes stale. */
+export const TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS = TEST_SLOT_POLL_MS;
+function withdrawnScanSpacing(held: TestSlotHolder, nowMs: number, isPidAlive: (pid: number) => boolean): number | undefined {
+  if (held.workIdentity !== "reservation-marker-v1") return undefined;
+  const heartbeat = held.withdrawnHeartbeatIntervalMs ?? TEST_SLOT_HEARTBEAT_MS;
+  if (!Number.isSafeInteger(heartbeat) || heartbeat < 1 ||
+      !(nowMs - Date.parse(held.heartbeatAt) > TEST_SLOT_SILENT_BEATS * heartbeat)) return undefined;
+  // PID reuse can satisfy the general stale-holder predicate. This fallback still requires a dead recorded PID.
+  return isPidAlive(held.pid) ? undefined : TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS;
 }
 
 /** Seams for {@link probeReservedTree}; every field defaults to this host. */
@@ -762,6 +793,30 @@ export function scanProcessStarts(host: ReservedTreeProbeHost = {}): ProcessStar
   }
 }
 
+/** W1-T15480 — the pid namespace of every process this scanner's own /proc lists, or why the listing proves nothing. */
+export type PidNamespaceListing = { complete: true; namespaces: ReadonlySet<string> } | { complete: false; reason: string };
+
+/** Complete only when /proc lists pid 1 and every listed process's namespace was read or the process is gone. */
+export function listPidNamespaces(host: ReservedTreeProbeHost = {}): PidNamespaceListing {
+  const read = host.read ?? ((path: string) => readlinkSync(path));
+  try {
+    const pids = (host.list ?? (() => readdirSync("/proc")))().filter(name => /^[0-9]+$/.test(name));
+    // A hidepid mount hides other users' processes: an absence there proves nothing.
+    if (!pids.includes("1")) return { complete: false, reason: "incomplete: /proc lists no pid 1" };
+    const namespaces = new Set<string>();
+    for (const pid of pids) {
+      try { namespaces.add(read(`/proc/${pid}/ns/pid`)); }
+      catch (error) {
+        if (goneProcess(error)) continue;
+        return { complete: false, reason: `incomplete: /proc/${pid}/ns/pid unreadable: ${String(error)}` };
+      }
+    }
+    return { complete: true, namespaces };
+  } catch (error) {
+    return { complete: false, reason: `pid namespace listing unreadable: ${String(error)}` };
+  }
+}
+
 const dedicatedScopePath = (path: unknown): path is string => typeof path === "string" &&
   /^\/(?:[^/\0\n]+\/)*[^/\0\n]+\.scope$/.test(path) && !path.split("/").some(part => part === "." || part === "..");
 /** A systemd-logind login scope: sshd, the shell and the agent CLI are the owner's ancestors yet outlive it (W1-T10870). */
@@ -865,7 +920,7 @@ export function probeCgroupIdentity(held: TestSlotHolder, host: ReservedTreeProb
 }
 
 function probeCgroupScope(held: TestSlotHolder, ownerStart: number, read: (path: string) => string,
-  readCgroup: (path: string) => string): ReservedTreeEvidence | undefined {
+  readCgroup: (path: string) => string, pinnedHost?: ReservedTreeProbeHost): ReservedTreeEvidence | undefined {
   if (held.cgroupScope?.dedicated !== true || !dedicatedScopePath(held.cgroupScope.path) ||
       loginSessionScopePath(held.cgroupScope.path)) return undefined;
   const unknown = (reason: string): ReservedTreeEvidence => ({ state: "unknown", coverage: "cgroup-scope", reason });
@@ -874,9 +929,28 @@ function probeCgroupScope(held: TestSlotHolder, ownerStart: number, read: (path:
     const start = raw.slice(raw.lastIndexOf(") ") + 2).trim().split(/\s+/)[19];
     if (!raw.includes(") ") || !/^[1-9][0-9]*$/.test(start ?? "")) return unknown("owner process start unreadable");
     if (Number(start) === ownerStart) return { state: "live", coverage: "cgroup-scope", reason: "recorded owner is alive" };
+    if (pinnedHost) return { state: "live", coverage: "cgroup-scope", reason: "recorded PID is still in use" };
   } catch (error) {
     if (!goneProcess(error)) {
       const reason = `owner death unproven: ${String(error)}`;
+      return unknown(reason);
+    }
+  }
+  if (pinnedHost) {
+    const scope = held.cgroupScope;
+    try {
+      return withCgroupDirectory(scope.path, pinnedHost, (pinnedPath, identity) => {
+        if (identity.dev !== scope.dev || identity.ino !== scope.ino) return unknown("cgroup directory dev/ino changed");
+        const entries = [...readCgroup(pinnedPath + "/cgroup.events").matchAll(/^populated ([01])$/gm)];
+        if (entries.length !== 1) return unknown("pinned scope population is unparsable");
+        if (entries[0]![1] === "1") {
+          return { state: "live", coverage: "cgroup-identity", reason: "pinned cgroup reports populated 1" };
+        }
+        return { state: "ended", complete: true, coverage: "cgroup-identity", reason: "pinned cgroup reports populated 0",
+          reservation: testSlotReservationIdentity(held) };
+      });
+    } catch (error) {
+      const reason = `pinned scope quiescence unproven: ${String(error)}`;
       return unknown(reason);
     }
   }
@@ -922,7 +996,13 @@ export function probeReservedTree(held: TestSlotHolder, host: ReservedTreeProbeH
   const ownerStart = Number(held.processStart!.slice("proc:".length));
   if (!Number.isSafeInteger(ownerStart) || ownerStart < 1) return unknown("invalid kernel process start");
   const read = host.read ?? ((path: string) => readFileSync(path, "utf8"));
-  const scopeEvidence = probeCgroupScope(held, ownerStart, read, host.readCgroup ?? read);
+  const recordedScope = held.cgroupScope;
+  const recordedCgroupNs = recordedScope?.dedicated === true && held.heartbeatIntervalMs === undefined &&
+    held.workIdentity === "reservation-marker-v1" ? recordedScope.cgroupNs : undefined;
+  const cgroupNs = recordedCgroupNs ? ("cgroupNamespace" in host ? host.cgroupNamespace : readCgroupNamespace()) : undefined;
+  // A waiter-relative missing path cannot end a scope from another namespace.
+  const pinnedHost = recordedCgroupNs && cgroupNs !== recordedCgroupNs ? host : undefined;
+  const scopeEvidence = probeCgroupScope(held, ownerStart, read, host.readCgroup ?? read, pinnedHost);
   if (scopeEvidence && scopeEvidence.state !== "unknown") return scopeEvidence;
   let pids: string[];
   try { pids = (host.list ?? (() => readdirSync("/proc")))().filter(name => /^[0-9]+$/.test(name)); }
@@ -1018,7 +1098,9 @@ export function beatTestSlot(handle: TestSlotHeartbeatHandle, opts: { withdraw?:
       const when = (opts.clock ?? systemClock).date();
       const next: TestSlotHolder = { ...held, heartbeatAt: when.toISOString(), workIdentity: "reservation-marker-v1" };
       delete next.heartbeatIntervalMs;
-      if (!opts.withdraw) next.heartbeatIntervalMs = handle.intervalMs;
+      delete next.withdrawnHeartbeatIntervalMs;
+      if (opts.withdraw) next.withdrawnHeartbeatIntervalMs = handle.intervalMs;
+      else next.heartbeatIntervalMs = handle.intervalMs;
       const body = Buffer.from(JSON.stringify(next));
       let offset = 0;
       while (offset < body.length) {
@@ -1339,7 +1421,7 @@ export function releaseTestSlotForOwner(path: string, request: OwnerReleaseReque
     if (facts?.start === held.processStart || (facts === undefined && (opts.isPidAlive ?? defaultIsPidAlive)(held.pid))) {
       return { outcome: "refused", reason: `owner pid ${held.pid} is alive` };
     }
-    const evidence = quiescentScanEvidence(path, held, observeReservedTree(held, opts.treeProbe ?? probeReservedTree), opts.clock ?? systemClock);
+    const evidence = quiescentScanEvidence(path, held, observeReservedTree(held, opts.treeProbe ?? probeReservedTree), opts.clock ?? systemClock, opts.isPidAlive ?? defaultIsPidAlive);
     // W1-T14253: a kept first quiescent scan is not a refusal; the same request one recorded heartbeat later releases.
     if (evidence.firstScanAt !== undefined) return { outcome: "deferred", reason: evidence.reason };
     if (!verifiedTerminalEvidence(held, evidence)) return { outcome: "refused", reason: `covered work is not proven ended: ${evidence.reason}` };
@@ -1416,6 +1498,8 @@ export interface TestSlotOptions {
   filePeaks?: readonly TestFileSize[];
   /** The host's memory headroom in bytes; default {@link readMemoryHeadroom}, with the driver's vm_stat report on darwin. */
   memoryHeadroom?: () => number | undefined;
+  /** W1-T15479 — the host's total memory in bytes; default {@link readMemoryTotal} on this options' platform. */
+  memoryTotal?: () => number | undefined;
   /** The darwin `vm_stat` report the driver reads once per poll when no `memoryHeadroom` is injected (W1-T9952);
    *  default {@link readVmStat} (sync driver) or {@link readVmStatAsync} (async driver). */
   vmStat?: () => string | undefined;
@@ -1426,6 +1510,8 @@ export interface TestSlotOptions {
   pidNamespaceProbe?: (held: TestSlotHolder) => ReservedTreeEvidence;
   /** Every kernel start on this boot, for a static record or an aged slot hold from another namespace; default {@link scanProcessStarts}. */
   processStartScan?: () => ProcessStartScan;
+  /** W1-T15480: the pid namespace of every process in this scanner's own /proc; default {@link listPidNamespaces}. */
+  pidNamespaceListing?: () => PidNamespaceListing;
   /** This waiter's cgroup namespace, named in an aged hold's diagnostic; default {@link readCgroupNamespace}. */
   cgroupNamespace?: () => string | undefined;
   /** Whether any process holds a mutation guard open; default {@link defaultGuardHolderProbe}. */
@@ -2401,7 +2487,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
                 (held.ownerUid === currentStat?.uid && held.ownerUid === process.getuid?.() &&
                 held.bootId === bootId() && held.pidNs === myNs && testSlotReservationIdentity(held) !== undefined
                 ? observeReservedTree(held, treeProbe)
-                : { state: "unknown" as const, coverage: "none", reason: "owner identity unknown or host/boot/namespace/uid differs" }), clock);
+                : { state: "unknown" as const, coverage: "none", reason: "owner identity unknown or host/boot/namespace/uid differs" }), clock, isPidAlive);
               if (evidence.state === "ended") { quiescent = { held, evidence }; return true; }
               observeOnce(`withheld:${i}:${held.ownerNonce}:${evidence.state}:${evidence.reason}`, { step: "test_slot.reclaim_withheld", label, slot: i,
                 pid: held.pid, holder: held.label, ownerNonce: held.ownerNonce, processStart: held.processStart,
@@ -2468,7 +2554,8 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
 /** A static stage's admission (W1-T9951): memory headroom against named peaks, never a suite ticket or slot count. */
 export interface StaticAdmission {
   /** `slot`: private coordination or an unreadable peer handed the judgment to {@link acquireTestSlot}. */
-  outcome: "admitted" | "inherited" | "open" | "wait_bound_exceeded" | "slot";
+  /** `exceeds_host_memory` (W1-T15479): the stage's own peak exceeds the host's total memory, so it runs at once. */
+  outcome: "admitted" | "inherited" | "open" | "wait_bound_exceeded" | "exceeds_host_memory" | "slot";
   executionAllowed: boolean;
   waitedMs: number;
   note: string;
@@ -2476,6 +2563,9 @@ export interface StaticAdmission {
   childEnvironment?: Record<string, string>;
   release(): void;
 }
+
+/** One peak a static admission's scan counted: a slot's, or a static record's with when (if ever) it was admitted. */
+interface CountedPeak { bytes: number; slot: boolean; admittedAtMs?: number }
 
 const STATIC_RECORD = /^static-[0-9a-f-]{36}\.json$/;
 const SLOT_RECORD = /^slot-[1-9][0-9]*\.json$/;
@@ -2533,7 +2623,7 @@ export interface LiveStaticWork { name: string; label: string; pid: number; proc
  * judges them (same host and namespace: the pid and its start; another: the boot id, or the lease). The host memory
  * projection charges each admitted one its unrealized peak. Absent directory: none. Unreadable: `unread`, said.
  */
-export function readLiveStaticWork(opts: Pick<TestSlotOptions, "dir" | "hostname" | "bootId" | "isPidAlive" | "pidNamespace" | "clock" | "processStartScan"> = {}):
+export function readLiveStaticWork(opts: Pick<TestSlotOptions, "dir" | "hostname" | "bootId" | "isPidAlive" | "pidNamespace" | "clock" | "processStartScan" | "pidNamespaceListing"> = {}):
   { records: LiveStaticWork[] } | { unread: string } {
   const host = opts.hostname ?? hostname, bootId = opts.bootId ?? (() => readBootId());
   const isPidAlive = opts.isPidAlive ?? defaultIsPidAlive, pidNamespace = opts.pidNamespace ?? (() => readPidNamespace());
@@ -2574,8 +2664,11 @@ export function readLiveStaticWork(opts: Pick<TestSlotOptions, "dir" | "hostname
     try { scan = (opts.processStartScan ?? scanProcessStarts)(); }
     catch (error) { scan = { complete: false, reason: `process start scan threw: ${String(error)}` }; }
     let removalUnread: string | undefined;
+    const self: Required<ProjectionPublisher> = { pidNs: pidNamespace() ?? "", bootId: bootId() ?? "", host: host() };
+    // W1-T15480: outside the initial namespace, the container root still sees every sandbox it holds.
+    const rootView = scan.complete ? undefined : containerRootView(now, dir, self, opts.pidNamespaceListing ?? (() => listPidNamespaces()));
     for (const { name, st: judgedStat, text: judgedText, held, memoryBytes } of foreign) {
-      if (scan.complete && !scan.starts.has(held.processStart!)) {
+      if ((scan.complete && !scan.starts.has(held.processStart!)) || endedUnderContainerRoot(held, self, rootView)) {
         // Match the admission scan: remove a foreign record only after a complete initial-namespace scan proves its
         // kernel start ended. The exact inode and bytes are rechecked so a replacement record is never removed.
         const path = join(dir, name);
@@ -2611,25 +2704,56 @@ const STATIC_WORK_PROJECTION_FILE = "host-memory-projection.json";
  * worker's remaining claim and every admitted static stage's unrealized peak); a static stage in this process is
  * admitted only while that projection holds its own peak. Null clears it: the raw headroom alone decides.
  */
-export function publishStaticWorkProjection(availableMib: number | null, atMs: number, dir?: string): void {
+export function publishStaticWorkProjection(availableMib: number | null, atMs: number, dir?: string,
+  self: ProjectionPublisher = { pidNs: readPidNamespace(), bootId: readBootId(), host: hostname() }): void {
   try {
     const path = join(dir ?? resolveTestSlotDir().dir, STATIC_WORK_PROJECTION_FILE);
     if (availableMib === null || !Number.isFinite(availableMib)) unlinkSync(path);
-    else writeAtomic(path, JSON.stringify({ availableBytes: Math.max(0, availableMib) * 1024 ** 2, atMs }), { mode: 0o644 });
+    // W1-T15480: the publisher (the daemon, never a sandbox) names its own namespace, so a scanner can tell it is that root.
+    else writeAtomic(path, JSON.stringify({ availableBytes: Math.max(0, availableMib) * 1024 ** 2, atMs, publisher: self }), { mode: 0o644 });
   } catch { /* A missing shared directory leaves warm admission on its raw headroom, as before. */ }
 }
 
-function freshStaticWorkProjection(nowMs: number, dir: string): number | undefined {
+function freshStaticWorkProjection(nowMs: number, dir: string): { availableBytes: number; atMs: number } | undefined {
   try {
     const p = JSON.parse(readFileSync(join(dir, STATIC_WORK_PROJECTION_FILE), "utf8")) as { availableBytes?: unknown; atMs?: unknown };
     if (typeof p.availableBytes !== "number" || !Number.isFinite(p.availableBytes) || typeof p.atMs !== "number" ||
       !Number.isFinite(p.atMs) || nowMs - p.atMs < 0 || nowMs - p.atMs > STATIC_WORK_PROJECTION_STALE_MS) return undefined;
-    return p.availableBytes;
+    return { availableBytes: p.availableBytes, atMs: p.atMs };
   } catch (error) {
     // An absent, malformed, stale, or unreadable shared snapshot leaves the pre-existing raw-headroom fallback in force.
     void error;
     return undefined;
   }
+}
+
+/** W1-T15480 — who published the host projection: the daemon's own pid namespace, boot and host. */
+export interface ProjectionPublisher { pidNs?: string; bootId?: string; host?: string }
+
+/**
+ * W1-T15480 — the namespaces a container-root scanner can see, or undefined when this scanner may not judge by absence:
+ * no fresh projection, a publisher that is not this scanner's namespace, boot and host, or an incomplete listing.
+ */
+function containerRootView(nowMs: number, dir: string, self: Required<ProjectionPublisher>, listing: () => PidNamespaceListing):
+  ReadonlySet<string> | undefined {
+  let publisher: ProjectionPublisher | undefined;
+  try {
+    const p = JSON.parse(readFileSync(join(dir, STATIC_WORK_PROJECTION_FILE), "utf8")) as { atMs?: unknown; publisher?: ProjectionPublisher };
+    if (typeof p.atMs !== "number" || !Number.isFinite(p.atMs) || nowMs - p.atMs < 0 || nowMs - p.atMs > STATIC_WORK_PROJECTION_STALE_MS) return undefined;
+    publisher = p.publisher;
+  } catch (error) {
+    void error; // No readable projection: nothing names the root, so no record is judged by absence.
+    return undefined;
+  }
+  if (!publisher || publisher.pidNs !== self.pidNs || publisher.bootId !== self.bootId || !sameHost(publisher.host, self.host)) return undefined;
+  const seen = listing();
+  return seen.complete ? seen.namespaces : undefined;
+}
+
+/** A sandbox record judged by the container root: same host and boot, another namespace, and no process in it. */
+function endedUnderContainerRoot(held: TestSlotHolder, self: Required<ProjectionPublisher>, namespaces: ReadonlySet<string> | undefined): string | undefined {
+  if (!namespaces || held.pidNs === undefined || held.pidNs === self.pidNs || held.bootId !== self.bootId || !sameHost(held.host, self.host)) return undefined;
+  return namespaces.has(held.pidNs) ? undefined : `no process of this container is in ${held.pidNs}`;
 }
 
 /** The admission both drivers step: each yield is a poll's sleep; `slotReason` hands the judgment to a slot. */
@@ -2709,10 +2833,11 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
     return live?.startsWith("proc:") && live !== held.processStart ? `pid ${held.pid} started at ${live}, not ${held.processStart}` : undefined;
   };
   /** The live peers' named peaks, or why memory cannot judge them (a private or unreadable slot record). */
-  const scan = (): { peaks: number; holders: string[]; inheritedFrom?: string; unjudgeable?: string } => {
-    const seen = { peaks: 0, holders: [] as string[] };
-    const count = (held: TestSlotHolder): void => {
+  const scan = (): { peaks: number; holders: string[]; counted: CountedPeak[]; inheritedFrom?: string; unjudgeable?: string } => {
+    const seen = { peaks: 0, holders: [] as string[], counted: [] as CountedPeak[] };
+    const count = (held: TestSlotHolder & { admittedAt?: string }, slot: boolean): void => {
       seen.peaks += held.memoryBytes ?? 0;
+      seen.counted.push({ bytes: held.memoryBytes ?? 0, slot, admittedAtMs: held.admittedAt === undefined ? undefined : Date.parse(held.admittedAt) });
       seen.holders.push(`${held.label} (pid ${held.pid}${held.memoryBytes ? `, ${mib(held.memoryBytes)} MiB` : ""})`);
     };
     const foreign: StaticRead[] = [];
@@ -2749,17 +2874,27 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
       // Another namespace on this boot: judged after every read, so the scan postdates each record it clears.
       if (!slot && linux && !ownNs && held.bootId !== undefined && held.bootId === bootId() &&
         /^proc:[0-9]+$/.test(held.processStart ?? "")) foreign.push(record);
-      else count(held);
+      else count(held, slot);
     }
     const starts = foreign.length > 0 ? (opts.processStartScan ?? scanProcessStarts)() : undefined;
+    let rootView: ReadonlySet<string> | undefined | null = null;
+    const self = (): Required<ProjectionPublisher> => ({ pidNs: pidNamespace() ?? "", bootId: bootId() ?? "", host: host() });
     for (const record of foreign) {
       const reason = `no process on boot ${record.held.bootId} started at ${record.held.processStart}`;
       const proven = starts?.complete === true && !starts.starts.has(record.held.processStart!);
-      if (!proven || !removeDead(record, "boot-start-scan", reason)) count(record.held);
+      if (proven && removeDead(record, "boot-start-scan", reason)) continue;
+      if (!proven) {
+        // W1-T15480: outside the initial namespace the start scan proves nothing, but the container root sees its sandboxes.
+        if (rootView === null) rootView = containerRootView(clock.now(), dir, self(), opts.pidNamespaceListing ?? (() => listPidNamespaces()));
+        const ended = endedUnderContainerRoot(record.held, self(), rootView);
+        if (ended && removeDead(record, "container-root", ended)) continue;
+      }
+      count(record.held, false);
     }
     return seen;
   };
   let announced = false;
+  const memoryTotal = (opts.memoryTotal ?? (() => readMemoryTotal(undefined, opts.platform ?? process.platform)))();
   for (;;) {
     const seen = scan();
     if (seen.unjudgeable) { release(); return viaSlot(seen.unjudgeable); }
@@ -2780,12 +2915,27 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
         ...(unrecorded ? {} : { childEnvironment: { [TEST_SLOT_DIR_ENV]: dir,
           NODE_COMPILE_CACHE: join(dir, "node-compile-cache") } }) };
     };
+    // W1-T15479: a stage whose own peak exceeds the host's total memory never fits, however long it waits or whoever
+    // ends; holders' peaks never enter this test. It runs now rather than holding its caller for the whole wait bound.
+    if (memoryTotal !== undefined && Number.isFinite(memoryTotal) && opts.memoryBytes > memoryTotal) {
+      log(JSON.stringify({ step: "test_slot.static_exceeds_host", label, memoryMiB: mib(opts.memoryBytes), memTotalMiB: mib(memoryTotal) }));
+      return admit("exceeds_host_memory", `static admission EXCEEDS HOST MEMORY: this stage's peak ${mib(opts.memoryBytes)} MiB is over MemTotal ${mib(memoryTotal)} MiB, so no wait can fit it; ran at once`);
+    }
     // W1-T15179: the workers' remaining claims, published by this daemon, must hold this stage's own peak too.
-    const projected = freshStaticWorkProjection(clock.now(), dir);
-    const projectedShort = projected !== undefined && projected < opts.memoryBytes;
-    const beside = projected === undefined ? "" : `; projection ${mib(projected)} MiB after the workers' claims`;
+    const projection = freshStaticWorkProjection(clock.now(), dir), projected = projection?.availableBytes;
+    // W1-T15478: the projection already charged each static stage admitted by its cut, at peak less what its tree holds,
+    // and nothing for a holder it cannot see. Charging those again at full peak against raw headroom waits on room the
+    // projection shows free; only what it has not charged (a slot, an earlier waiter, a later admission) is added.
+    const uncharged = projection === undefined ? 0 : seen.counted.reduce((sum, held) => sum + (held.slot ||
+      held.admittedAtMs === undefined || !Number.isFinite(held.admittedAtMs) || held.admittedAtMs > projection.atMs ? held.bytes : 0), 0);
+    const projectedNeed = opts.memoryBytes + uncharged;
+    const projectedShort = projected !== undefined && projected < projectedNeed;
+    const beside = projected === undefined ? "" : `; projection ${mib(projected)} MiB after the workers' claims, ${mib(projectedNeed)} MiB needed of it`;
     if (!projectedShort && (headroom === undefined || Number.isNaN(headroom))) return admit("open", "static admission OPEN: no memory reading on this host");
-    if (!projectedShort && (seen.holders.length === 0 || headroom! >= need)) {
+    if (projected !== undefined && !projectedShort && headroom! >= opts.memoryBytes) {
+      return admit("admitted", `static admission by projection: ${mib(projected)} MiB holds ${mib(projectedNeed)} MiB for this stage and ${mib(uncharged)} MiB the projection has not charged; headroom ${mib(headroom!)} MiB${beside}`);
+    }
+    if (projected === undefined && (seen.holders.length === 0 || headroom! >= need)) {
       return admit("admitted", `static admission by memory: headroom ${mib(headroom!)} MiB holds ${mib(need)} MiB for this stage and ${seen.holders.length} live holder(s)${beside}`);
     }
     if (waited() >= waitBoundMs) {
@@ -2795,7 +2945,7 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
     if (!announced) {
       announced = true;
       log(JSON.stringify({ step: "test_slot.static_waiting", label, headroomMiB: mib(headroom ?? 0), needMiB: mib(need), holders: seen.holders,
-        ...(projected === undefined ? {} : { projectedMiB: mib(projected) }) }));
+        ...(projected === undefined ? {} : { projectedMiB: mib(projected), projectedNeedMiB: mib(projectedNeed) }) }));
     }
     yield Math.min(pollMs, Math.max(0, waitBoundMs - waited()));
   }

@@ -1,22 +1,23 @@
 /**
  * lib/lane-governor.ts — W1-T9097 (ADR 0007 decision C, "Parallelism adapts"): THE BUILD LANE COUNT FOLLOWS THE
- * MEMORY GOVERNOR, NOT A FIXED NUMBER. `sweep.dispatchLanes` is a fixed 3 that only a plan PR and a restart can change,
- * while ADR 0007 makes each lane cost a whole Node process more. Operator 2026-10-13: "Reduce parallelism if we need
- * to"; standing rule: no hard fixed thresholds.
+ * MEMORY GOVERNOR, NOT A FIXED NUMBER. `sweep.dispatchLanes` sets the shadow pool width. ADR 0007 makes each lane cost
+ * a whole Node process more. Operator 2026-10-13: "Reduce parallelism if we need to".
  *
- * {@link laneTarget} is the largest lane count n >= 1 whose projection stays under the onset the shadow budget judges
+ * {@link laneTarget} bounds admissions by the projected lane count under the onset the shadow budget judges
  * against (memory.high, through W1-T8472's lift-gated container basis), with the host arm likewise. The projection is
  * the shadow budget's own (host-memory-shadow.ts): the container's working set, the daemon's measured growth, every
  * in-flight tree's learned remaining claim, plus one more run tree at the learned class tail of the next build per new
  * lane. Under container pressure (its own PSI or swap-in past the thresholds, or memory.events `high` rising since the
  * previous reading) it shrinks at once; with none it grows by at most one lane per reading. Its only upper bounds are
- * the adaptive WIP bound and the CPU count: no fixed lane number.
+ * the adaptive WIP bound, the CPU bound, and the configured width in shadow.
  *
  * `sweep.laneGovernor.mode` (plan/policy.yaml) is `shadow` (shipped) or `enforce`. The daemon ledgers
  * `dispatch.lane_target` once per reading in both; only `enforce` lets it cap NEW admissions (a tick's dispatch set
- * and each lane refill). A running lane is never stopped by a lower target.
+ * and each lane refill). A pressed enforce reading with no lanes running closes admission at zero. A running lane is
+ * never stopped by a lower target.
  */
 import { readFileSync } from "node:fs";
+import { writeAtomic } from "./fs-race-safe.js";
 import { availableParallelism } from "node:os";
 import { dirname, join } from "node:path";
 import { fixedClock, systemClock } from "./clock.js";
@@ -96,8 +97,9 @@ export interface LaneTargetInputs {
   cpuCount: number;
   /** What the CPU arm has learned (W1-T11129); absent or unlearned keeps the cap at {@link cpuCount}. */
   cpu?: LaneCpuReading;
-  /** The lane pool's size (the fixed `sweep.dispatchLanes`). Present: the target never grows past it, so a later
-   *  shed (pressure is the previous target less one) bites at once instead of first walking down from above the pool. */
+  /** The lane pool's size in shadow mode (`sweep.dispatchLanes`, the width shadow dispatches at). Present: the target
+   *  never grows past it. Enforce passes none (W1-T15381): the pool follows the target, and a shed bites at once because
+   *  pressure is taken from the lanes in flight, never only from the previous target. */
   maxLanes?: number;
 }
 
@@ -180,7 +182,9 @@ export function laneTarget(inputs: LaneTargetInputs): LaneTarget {
     const rising = memory.highEvents !== undefined && highEvents !== undefined && memory.highEvents > highEvents;
     pressed = memory.containerPressed || rising;
     if (memory.highEvents !== undefined) highEvents = memory.highEvents;
-    if (pressed) bounds.push([(prior ?? inFlight) - 1, "pressure"]);
+    // W1-T15381: a shed is one lane under the lower of the previous target and the lanes in flight, so a target that
+    // climbed past the running lanes on quiet readings admits nothing on the first pressed one.
+    if (pressed) bounds.push([Math.min(prior ?? inFlight, inFlight) - 1, "pressure"]);
     if (memory.containerBaseMib !== null && memory.containerOnsetMib !== null) {
       projectionBase = memory.containerBaseMib;
       onsetMib = memory.containerOnsetMib;
@@ -194,7 +198,9 @@ export function laneTarget(inputs: LaneTargetInputs): LaneTarget {
   if (inputs.maxLanes !== undefined && Number.isFinite(inputs.maxLanes)) bounds.push([Math.max(1, Math.floor(inputs.maxLanes)), "fixed"]);
   let [target, binding] = bounds[0]!;
   for (const [n, name] of bounds) if (n < target) [target, binding] = [n, name];
-  target = Math.max(1, target);
+  // Enforce can close admissions under pressure. An unread reading preserves that hold until a quiet reading.
+  const allowZero = inputs.maxLanes === undefined && (pressed || (unread !== undefined && prior === 0));
+  target = Math.max(allowZero ? 0 : 1, target);
   const added = Math.max(0, target - inFlight);
   return {
     target,
@@ -244,6 +250,15 @@ export interface LaneCpuLearnerState {
   idle: number[];
   /** CPU use per lane (CPUs), per class, from intervals in which lanes of that one class ran. */
   perClass: Record<string, number[]>;
+  /** W1-T15426 — every closed interval, mixed classes included: lanes per class and the CPUs they used together. The
+   *  least-squares fit reads these, because a busy host has no idle or single-class interval to learn the medians from. */
+  intervals?: LaneCpuInterval[];
+}
+
+/** W1-T15426 — one closed interval: how many lanes of each class ran through it, and the container CPUs it used. */
+export interface LaneCpuInterval {
+  counts: Record<string, number>;
+  cpus: number;
 }
 
 /** A history this long is a running window, not a threshold: the oldest samples fall out. */
@@ -287,13 +302,173 @@ export function learnLaneCpu(state: LaneCpuLearnerState, sample: LaneCpuSample):
   if (sample.closes !== true) return state;
   if (sample.atMs <= last.atMs) return next;
   const cpus = (sample.usageUsec - last.usageUsec) / 1000 / (sample.atMs - last.atMs);
-  if (sample.lanes.length === 0) return { ...next, idle: pushBounded(state.idle, cpus) };
+  const recorded = { ...next, intervals: [...(state.intervals ?? []), { counts: laneCounts(sample.lanes), cpus }].slice(-CPU_HISTORY) };
+  if (sample.lanes.length === 0) return { ...recorded, idle: pushBounded(state.idle, cpus) };
   const classes = new Set(sample.lanes.map((lane) => lane.cls));
   const baseline = median(state.idle);
-  if (classes.size !== 1 || baseline === null) return next;
+  if (classes.size !== 1 || baseline === null) return recorded;
   const cls = [...classes][0]!;
   const perLane = Math.max(0, cpus - baseline) / new Set(sample.lanes.map((lane) => lane.id)).size;
-  return { ...next, perClass: { ...state.perClass, [cls]: pushBounded(state.perClass[cls] ?? [], perLane) } };
+  return { ...recorded, perClass: { ...state.perClass, [cls]: pushBounded(state.perClass[cls] ?? [], perLane) } };
+}
+
+/** Distinct lanes per class: a lane listed twice is one lane. */
+function laneCounts(lanes: readonly RunningLane[]): Record<string, number> {
+  const ids: Record<string, Set<string>> = {};
+  for (const lane of lanes) (ids[lane.cls] ??= new Set()).add(lane.id);
+  return Object.fromEntries(Object.entries(ids).sort(([a], [b]) => a.localeCompare(b)).map(([cls, set]) => [cls, set.size]));
+}
+
+/** W1-T15426 — the least-squares fit of `cpus = baseline + sum(lanes of class * per-lane CPUs of class)`. */
+export type LaneCpuFit =
+  | { fitted: true; intervals: number; baselineCpus: number; perLaneCpus: Record<string, number> }
+  | { fitted: false; intervals: number; reason: "no-intervals" | "underdetermined" };
+
+/**
+ * W1-T15426 — fits the baseline and every class's per-lane CPUs at once from the recorded intervals, mixed classes
+ * included, by ordinary least squares (normal equations, Gaussian elimination with partial pivoting). The medians need
+ * an idle interval for the baseline, and a busy fleet host never has one, so they stayed unlearned on every row. The
+ * fit needs none: it needs only that the intervals vary enough to tell the unknowns apart. When they do not (fewer
+ * intervals than unknowns, or lane counts that move together), it says underdetermined instead of guessing. Pure.
+ */
+export function fitLaneCpu(state: LaneCpuLearnerState): LaneCpuFit {
+  const rows = state.intervals ?? [];
+  if (rows.length === 0) return { fitted: false, intervals: 0, reason: "no-intervals" };
+  const classes = [...new Set(rows.flatMap((row) => Object.keys(row.counts)))].sort((a, b) => a.localeCompare(b));
+  const p = classes.length + 1;
+  if (rows.length < p) return { fitted: false, intervals: rows.length, reason: "underdetermined" };
+  // Normal equations A x = b, with A = XᵀX and b = Xᵀy; column 0 is the baseline's constant.
+  const a = Array.from({ length: p }, () => new Array<number>(p + 1).fill(0));
+  for (const row of rows) {
+    const x = [1, ...classes.map((cls) => row.counts[cls] ?? 0)];
+    for (let i = 0; i < p; i++) {
+      for (let j = 0; j < p; j++) a[i]![j]! += x[i]! * x[j]!;
+      a[i]![p]! += x[i]! * row.cpus;
+    }
+  }
+  const scale = Math.max(...a.map((r, i) => Math.abs(r[i]!)));
+  for (let col = 0; col < p; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < p; r++) if (Math.abs(a[r]![col]!) > Math.abs(a[pivot]![col]!)) pivot = r;
+    // A pivot this small against the largest diagonal is a column the others already explain: no unique fit.
+    if (!(Math.abs(a[pivot]![col]!) > scale * Number.EPSILON * p * 16)) {
+      return { fitted: false, intervals: rows.length, reason: "underdetermined" };
+    }
+    [a[col], a[pivot]] = [a[pivot]!, a[col]!];
+    for (let r = 0; r < p; r++) {
+      if (r === col) continue;
+      const factor = a[r]![col]! / a[col]![col]!;
+      for (let c = col; c <= p; c++) a[r]![c]! -= factor * a[col]![c]!;
+    }
+  }
+  const solved = a.map((r, i) => r[p]! / r[i]!);
+  return {
+    fitted: true, intervals: rows.length, baselineCpus: solved[0]!,
+    perLaneCpus: Object.fromEntries(classes.map((cls, i) => [cls, solved[i + 1]!])),
+  };
+}
+
+/** How many units in the last place of rounding the fit's bound forgives: an elimination over a handful of unknowns
+ *  lands tens of ulps from an exact answer, and a real quotient this close to an integer is below any CPU measurement. */
+const FIT_BOUND_ROUNDING_ULPS = 1024;
+
+/**
+ * W1-T15426 — the bound the fit implies: `cpuLaneBound`'s floor, but snapped to an integer the quotient misses only by
+ * the fit's own rounding. A fit of baseline 0.5 and 1.5 CPUs per build on 8 CPUs solves to 0.5000000000000011 and
+ * 1.5000000000000009, and the raw quotient 4.9999999999999964 floors to 4 where the fit says 5. The tolerance is
+ * relative to the magnitudes the quotient was formed from (the CPU count, the baseline, and the per-lane figure times
+ * the quotient, each over the per-lane figure), so it scales with the fit instead of being a fixed absolute fudge.
+ */
+export function fitLaneBound(cpuCount: number, baselineCpus: number, perLaneCpus: number): number | null {
+  const raw = cpuLaneBound(cpuCount, { baselineCpus, perLaneCpus });
+  if (raw === null) return null;
+  const headroom = Math.max(0, cpuCount - Math.max(0, baselineCpus));
+  const quotient = headroom / perLaneCpus;
+  const nearest = Math.round(quotient);
+  const tolerance = FIT_BOUND_ROUNDING_ULPS * Number.EPSILON
+    * (Math.abs(cpuCount) + Math.abs(baselineCpus) + Math.abs(quotient * perLaneCpus)) / perLaneCpus;
+  return Math.abs(quotient - nearest) <= tolerance ? nearest : raw;
+}
+
+/** W1-T15426 — the `lane_cpu_*` fields of the `dispatch.lane_target` row: the medians' reading and bound, the fit and
+ *  the bound it implies, and how much history each rests on, so a replay can judge the fit before it ever binds. */
+export function laneCpuPayload(learner: LaneCpuLearnerState, cpuCount: number, source: LaneCpuLearnerSource): Record<string, unknown> {
+  const reading = laneCpuReading(learner, DISPATCH_LANE_CPU_CLASS);
+  const fit = fitLaneCpu(learner);
+  const round = (n: number): number => Math.round(n * 1000) / 1000;
+  const fitImplement = fit.fitted ? fit.perLaneCpus[DISPATCH_LANE_CPU_CLASS] : undefined;
+  return {
+    lane_cpu_source: source,
+    lane_cpu_idle_samples: learner.idle.length,
+    lane_cpu_class_samples: Object.fromEntries(Object.entries(learner.perClass).map(([cls, h]) => [cls, h.length])),
+    lane_cpu_baseline: reading.baselineCpus === null ? null : round(reading.baselineCpus),
+    lane_cpu_per_lane: reading.perLaneCpus === null ? null : round(reading.perLaneCpus),
+    lane_cpu_bound: cpuLaneBound(cpuCount, reading),
+    lane_cpu_fit_intervals: fit.intervals,
+    ...(fit.fitted ? {
+      lane_cpu_fit_baseline: round(fit.baselineCpus),
+      lane_cpu_fit_per_lane: Object.fromEntries(Object.entries(fit.perLaneCpus).map(([cls, n]) => [cls, round(n)])),
+      lane_cpu_fit_bound: fitImplement === undefined ? null
+        : fitLaneBound(cpuCount, fit.baselineCpus, fitImplement),
+    } : { lane_cpu_fit_unfit: fit.reason }),
+  };
+}
+
+/** W1-T15426 — where a daemon keeps its CPU learner between runs, in its state dir. */
+export const LANE_CPU_LEARNER_FILE = "lane-cpu-learner.json";
+
+/** Where this run's CPU history came from: a predecessor's saved history, none on disk, or a file it could not use. */
+export type LaneCpuLearnerSource = "restored" | "fresh" | `unreadable: ${string}`;
+
+function finiteList(value: unknown): value is number[] {
+  return Array.isArray(value) && value.every((n) => typeof n === "number" && Number.isFinite(n));
+}
+
+/**
+ * W1-T15426 — the saved CPU history, so a restart (eleven on 11-30) no longer starts the learner from nothing. The
+ * open interval is never restored: the counter reading and lane set it opened with belong to the run that took them.
+ * A missing file is a fresh start; a malformed one is a fresh start that says why, and is replaced on the next save.
+ */
+export function loadLaneCpuLearner(stateDir: string, read: (path: string) => string = (p) => readFileSync(p, "utf8")):
+  { learner: LaneCpuLearnerState; source: LaneCpuLearnerSource } {
+  let text: string;
+  try { text = read(join(stateDir, LANE_CPU_LEARNER_FILE)); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { learner: initialLaneCpuLearner(), source: "fresh" };
+    return { learner: initialLaneCpuLearner(), source: `unreadable: ${error instanceof Error ? error.message : String(error)}` };
+  }
+  try {
+    const raw = JSON.parse(text) as Record<string, unknown>;
+    const perClass = raw.perClass as Record<string, unknown> | undefined;
+    const intervals = raw.intervals as unknown[] | undefined;
+    if (!finiteList(raw.idle) || typeof perClass !== "object" || perClass === null || Array.isArray(perClass)
+      || !Object.values(perClass).every(finiteList)) throw new Error("not a CPU learner history");
+    if (intervals !== undefined && !(Array.isArray(intervals) && intervals.every((row) => {
+      const r = row as Partial<LaneCpuInterval>;
+      return typeof r?.cpus === "number" && Number.isFinite(r.cpus) && typeof r.counts === "object" && r.counts !== null
+        && Object.values(r.counts).every((n) => Number.isInteger(n) && n >= 0);
+    }))) throw new Error("not a CPU learner history");
+    const learner: LaneCpuLearnerState = {
+      idle: raw.idle.slice(-CPU_HISTORY),
+      perClass: Object.fromEntries(Object.entries(perClass as Record<string, number[]>).map(([cls, h]) => [cls, h.slice(-CPU_HISTORY)])),
+      ...(intervals !== undefined ? { intervals: (intervals as LaneCpuInterval[]).slice(-CPU_HISTORY) } : {}),
+    };
+    return { learner, source: "restored" };
+  } catch (error) {
+    return { learner: initialLaneCpuLearner(), source: `unreadable: ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+/** W1-T15426 — saves the learned history (never the open interval), atomically, so a reader never sees half a file. */
+export function saveLaneCpuLearner(stateDir: string, learner: LaneCpuLearnerState,
+  write: (path: string, text: string) => unknown = (path, text) => writeAtomic(path, text)): void {
+  const { last: _open, ...history } = learner;
+  write(join(stateDir, LANE_CPU_LEARNER_FILE), `${JSON.stringify(history)}\n`);
+}
+
+/** True when `after` learned something `before` had not: only then is the history worth saving. */
+export function laneCpuHistoryChanged(before: LaneCpuLearnerState, after: LaneCpuLearnerState): boolean {
+  return before.idle !== after.idle || before.perClass !== after.perClass || before.intervals !== after.intervals;
 }
 
 /**
@@ -309,14 +484,15 @@ export function laneCpuReading(state: LaneCpuLearnerState, laneClass: string): L
   return { baselineCpus: median(state.idle), perLaneCpus: median(state.perClass[laneClass] ?? []) };
 }
 
-/** The `dispatch.lane_target` row: the target beside the fixed number it would replace. */
+/** The `dispatch.lane_target` row: the target, and in shadow the fixed `sweep.dispatchLanes` width it would replace.
+ *  An enforcing row names no fixed number (W1-T15381): none bounds it. */
 export function laneTargetPayload(
-  result: LaneTarget, context: { mode: LaneGovernorMode; fixed: number; inFlight: number },
+  result: LaneTarget, context: { mode: LaneGovernorMode; fixed?: number; inFlight: number },
 ): Record<string, unknown> {
   return {
     mode: context.mode,
     target: result.target,
-    fixed: context.fixed,
+    ...(context.fixed !== undefined ? { fixed: context.fixed } : {}),
     binding: result.binding,
     projection_mib: result.projectionMib === null ? null : Math.round(result.projectionMib),
     onset_mib: result.onsetMib === null ? null : Math.round(result.onsetMib),
@@ -417,6 +593,10 @@ export interface LaneGovernorPorts {
   cpuCount: () => number;
   /** W1-T11129 — the container's cgroup cpu.stat usage_usec, or null when unread (the learner then holds still). */
   cpuUsageUsec?: () => number | null;
+  /** W1-T15426 — the CPU history a previous run saved, read once at boot; absent, every run starts fresh. */
+  loadCpuLearner?: () => { learner: LaneCpuLearnerState; source: LaneCpuLearnerSource };
+  /** W1-T15426 — saves the CPU history each time it learns; absent, nothing outlives the run. */
+  saveCpuLearner?: (learner: LaneCpuLearnerState) => void;
 }
 
 /**
@@ -798,5 +978,7 @@ export function defaultLaneGovernorPorts(stateDir: string, memory: Partial<Shado
     },
     cpuCount: () => availableParallelism(),
     cpuUsageUsec: () => readCgroupCpuUsageUsec(),
+    loadCpuLearner: () => loadLaneCpuLearner(stateDir),
+    saveCpuLearner: (learner) => saveLaneCpuLearner(stateDir, learner),
   };
 }

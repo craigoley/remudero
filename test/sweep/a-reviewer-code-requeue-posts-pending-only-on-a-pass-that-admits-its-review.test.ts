@@ -18,6 +18,13 @@ import {
 } from "#src/lib/sweep.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 const PR = 19375;
 const URL = `https://github.com/craigoley/remudero/pull/${PR}`;
 const TASK = "W1-T90375";
@@ -25,18 +32,18 @@ const HEAD = "a".repeat(40);
 const DIGEST = "v2:t13704";
 const CODE = "c".repeat(40);
 const MAIN = "e".repeat(40);
-const NOW = Date.parse("2026-11-18T13:00:47Z");
+const NOW = Date.parse(clockAt(13 * HOUR_MS + 47000));
 
 function fixture() {
   const ledgerPath = join(makeTempDir("t13704-sweep"), "ledger.ndjson");
   appendLedger(ledgerPath, {
-    ts: "2026-11-18T12:41:02Z", run_id: "review-original", task_id: TASK, step: "review.posted", state: "success",
+    ts: clockAt(12 * HOUR_MS + 41 * MINUTE_MS + 2000), run_id: "review-original", task_id: TASK, step: "review.posted", state: "success",
     pr_url: URL, head_sha: HEAD, review_input_digest: DIGEST, reviewer_code_sha: CODE,
   });
   const pr: OpenPrView = {
     prNumber: PR, prUrl: URL, taskId: TASK, headSha: HEAD, reviewInputDigest: DIGEST, reviewState: "success",
     checksState: "green", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
-    lastActivityAt: "2026-11-18T12:41:02Z",
+    lastActivityAt: clockAt(12 * HOUR_MS + 41 * MINUTE_MS + 2000),
   };
   const posts: string[] = [];
   const reviews: ReviewDispatchMode[] = [];
@@ -116,4 +123,70 @@ test("W1-T13704 criterion 3: the requeue still writes one row per head and revie
   assert.deepEqual(f.posts, [], "a head already showing pending gets no second post");
   assert.equal(f.reviews.length, 1);
   assert.equal(f.requeues().length, 1, "one requeue row per head and reviewer-code sha");
+});
+
+/** W1-T15713: the requeue's own merge read, replayed as #21379 (2026-12-02): three requeued reviews on one conflicting head. */
+function probing(f: ReturnType<typeof fixture>, verdicts: Array<"conflict" | "clean" | "unreadable" | "throw">) {
+  const probed: string[] = [];
+  const advance: NonNullable<SweepDeps["reviewerCodeAdvance"]> = {
+    judge: async () => ({ status: "stale", codeSha: MAIN, originMainSha: MAIN, changedPaths: ["src/lib/review.ts"] }),
+    postPending: async (target) => { f.posts.push(target.headSha); return { posted: true }; },
+    mergeProbe: async (target) => {
+      probed.push(target.headSha);
+      const verdict = verdicts.shift();
+      if (verdict === "throw") throw new Error("probe exploded");
+      if (verdict === "conflict") return { verdict, paths: ["src/lib/sweep.ts"], mainSha: MAIN };
+      if (verdict === "unreadable") return { verdict, reason: "origin/main could not be fetched (git exited 128)" };
+      return { verdict: "clean", tree: "f".repeat(40), mainSha: MAIN };
+    },
+  };
+  return { probed, over: { actionable: () => true, reviewerCodeAdvance: advance } satisfies Partial<SweepDeps> };
+}
+
+test("W1-T15713 criterion 1: a reviewer-code requeue on a head that conflicts with main posts no pending and starts no review", async () => {
+  const f = fixture();
+  const p = probing(f, ["conflict", "conflict", "clean"]);
+  const held = await f.run(f.pr, p.over);
+  assert.deepEqual(p.probed, [HEAD], "the admitting pass reads the head's merge with main before posting");
+  assert.deepEqual(f.posts, [], "no pending is posted on a head that cannot merge");
+  assert.deepEqual(f.reviews, [], "no review is started on a head that cannot merge");
+  assert.equal(held?.disposition, "wait", JSON.stringify(held));
+  assert.match(String(held?.reason), /conflicts with origin\/main eeeeeee \(git merge-tree: src\/lib\/sweep\.ts\)/, JSON.stringify(held));
+  assert.equal(f.requeues().length, 1, "the requeue is still recorded once");
+
+  // Every later admitting pass reads the merge again and holds while it conflicts.
+  await f.run(f.pr, p.over);
+  assert.deepEqual(f.posts, []);
+  assert.deepEqual(f.reviews, []);
+
+  // Main moves and the head merges cleanly: the one fresh review is admitted as before.
+  const admitted = await f.run(f.pr, p.over);
+  assert.deepEqual(f.posts, [HEAD]);
+  assert.deepEqual((f.reviews as ReviewDispatchMode[]).map((mode) => mode.kind), ["full-review"]);
+  assert.equal(admitted?.disposition, "post-review", JSON.stringify(admitted));
+  assert.doesNotMatch(String(admitted?.reason), /merge with origin\/main unread/, JSON.stringify(admitted));
+  assert.equal(f.requeues().length, 1);
+});
+
+test("W1-T15713: an unread merge never holds the requeued review, and the disposition says it was unread", async () => {
+  for (const verdict of ["unreadable", "throw"] as const) {
+    const f = fixture();
+    const p = probing(f, [verdict]);
+    const row = await f.run(f.pr, p.over);
+    assert.deepEqual(f.posts, [HEAD], verdict);
+    assert.deepEqual(f.reviews.map((mode) => mode.kind), ["full-review"], verdict);
+    assert.equal(row?.disposition, "post-review", JSON.stringify(row));
+    assert.match(String(row?.reason), verdict === "throw" ? /merge with origin\/main unread \(probe exploded\), so the review proceeds/
+      : /merge with origin\/main unread \(origin\/main could not be fetched \(git exited 128\)\), so the review proceeds/, JSON.stringify(row));
+  }
+});
+
+test("W1-T15713: a head already showing pending is admitted without a merge read", async () => {
+  const f = fixture();
+  const p = probing(f, ["conflict"]);
+  await f.run(f.pr, { actionable: notAdmitting, reviewerCodeAdvance: p.over.reviewerCodeAdvance });
+  assert.deepEqual(p.probed, [], "a pass that admits no review reads no merge");
+  const row = await f.run({ ...f.pr, reviewState: "pending" }, p.over);
+  assert.deepEqual(p.probed, [], "the review in flight is not re-judged by the merge read");
+  assert.equal(row?.disposition, "post-review", JSON.stringify(row));
 });

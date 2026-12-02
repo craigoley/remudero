@@ -11,8 +11,10 @@ import { PUSH_AUTH_REFUSAL_RE } from "./non-worker-verdict.js";
 import { appendLedger } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { daemonOwnedProcess, openLearnedReservation } from "./host-memory-learning.js";
+import { recordValidationShadow } from "./validation-memory-shadow.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { assertLiveWriteAllowed } from "./live-write-guard.js";
+import { decideHeadWrite, headWriteHeldByReview, headWriteHoldMessage, liveHeadHolds, type HeadWriteHold } from "./branch-update.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
 import { probeProofSandbox, proofChildEnv, proofSandboxArgv, ProofSandboxUnavailableError } from "./review.js";
 import {
@@ -58,6 +60,19 @@ export class PushFailedError extends RmdError {
     super("git", GENERIC_EXIT_CODE, message, { stderrText });
     this.name = "PushFailedError";
     this.stderrText = stderrText;
+  }
+}
+
+/**
+ * W1-T15389 — the push would replace a head a live review holds (W1-T15111's record), so nothing was pushed. A
+ * {@link PushFailedError}, so every caller that already treats a failed push as "not this time" stays correct; the
+ * `head_write.deferred_review_in_flight` row names the holder. `RMD_OVER_LIVE_REVIEW=<reason>` lets an operator push.
+ */
+export class HeadHeldByReviewError extends PushFailedError {
+  constructor(readonly hold: HeadWriteHold, ref: string) {
+    const message = `refusing to push ${ref}: ${headWriteHoldMessage(hold)}; nothing was pushed`;
+    super(message, message, undefined);
+    this.name = "HeadHeldByReviewError";
   }
 }
 
@@ -245,6 +260,7 @@ function* pushRunBranchSteps(
   if (opts.force && opts.destination !== undefined) {
     throw new TypeError(`gitPushRunBranch: a destination push (${opts.destination}) is a plain fast-forward and is never forced (W1-T9161)`);
   }
+  yield* refuseHeadHeldByReview(worktreePath, opts.destination, io);
   if (opts.force) {
     yield* leasedForcePushSteps(worktreePath, { ...io, stdio, setUpstream: opts.setUpstream === true });
     return;
@@ -253,6 +269,51 @@ function* pushRunBranchSteps(
   if (opts.setUpstream) args.push("-u");
   args.push("origin", opts.destination === undefined ? "HEAD" : `HEAD:refs/heads/${opts.destination}`);
   yield* step(() => io.exec("git", args, { stdio }));
+}
+
+/** One trimmed `git -C <worktree>` read through the push's injected capture port, shared by every step below. */
+function* readInWorktree(worktreePath: string, io: PushIo, args: string[]): Steps<string> {
+  return (yield* step(() => io.capture("git", ["-C", worktreePath, ...args]))).trim();
+}
+
+/**
+ * W1-T15389 — THE PUSH LEAF WAITS WHILE A LIVE REVIEW HOLDS THE TIP IT WOULD REPLACE. The live holds are listed first, a
+ * local directory read; only when one is live is the destination's remote tip read and compared (no-hold-no-wait: a
+ * head no live review holds is pushed exactly as today, with no extra remote read). A hold on another head never
+ * blocks: a review of an older head is already void (contract T4). A detached push names no branch, so nothing to match.
+ */
+function* refuseHeadHeldByReview(worktreePath: string, destination: string | undefined, io: PushIo): Steps<void> {
+  const listed = liveHeadHolds();
+  if ("holds" in listed && listed.holds.length === 0) return;
+  const read = (args: string[]) => readInWorktree(worktreePath, io, args);
+  let branch = destination;
+  if (branch === undefined) {
+    try {
+      branch = yield* read(["rev-parse", "--abbrev-ref", "HEAD"]);
+    } catch {
+      // Deliberate: no readable branch means a detached push, which names no branch head a review could hold.
+      return;
+    }
+  }
+  if (branch === "" || branch === "HEAD") return;
+  const ref = `refs/heads/${branch}`;
+  const via = "git-push";
+  let tip: string;
+  if ("unreadable" in listed) tip = "";
+  else {
+    try {
+      tip = (yield* read(["ls-remote", "origin", ref])).split(/\s+/)[0] ?? "";
+    } catch (error) {
+      // An unreadable remote tip is not "replaces nothing": with a live hold present, the push waits a pass.
+      const hold = decideHeadWrite({ ledgerPath: listed.ledgerPath, unreadable: `remote tip of ${ref} unreadable: ${String((error as Error)?.message ?? error).split("\n")[0]}` },
+        { headSha: "" }, { via, fields: { ref } });
+      if (hold) throw new HeadHeldByReviewError(hold, ref);
+      return;
+    }
+    if (tip === "") return; // a new branch replaces no head
+  }
+  const hold = decideHeadWrite(listed, { headSha: tip }, { via, fields: { ref } });
+  if (hold) throw new HeadHeldByReviewError(hold, ref);
 }
 
 /**
@@ -283,7 +344,7 @@ function* leasedForcePushSteps(
 ): Steps<void> {
   const read = function* (args: string[]): Steps<string | undefined> {
     try {
-      const out = (yield* step(() => io.capture("git", ["-C", worktreePath, ...args]))).trim();
+      const out = yield* readInWorktree(worktreePath, io, args);
       return out.length > 0 ? out : undefined;
     } catch {
       // An absent ref, not a fault -- every caller below names its own reason for `undefined`.
@@ -556,6 +617,7 @@ export function createPrePushSandboxRunner(cwd: string, {
 function withGateHome<T>(gate: PrePushGate, run: (env: NodeJS.ProcessEnv) => T): T {
   const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}prepush-home-`));
   const reservation = daemonOwnedProcess() ? openLearnedReservation({ workerClass: "push-gate" }) : undefined;
+  recordValidationShadow("push-gate", reservation);
   const cleanup = () => {
     rmSync(home, { recursive: true, force: true });
     reservation?.releaseOccupancy();
@@ -842,6 +904,9 @@ export async function pushHandShipCommit(worktree: string, branch: string, sha: 
     throw new Error("hand-ship requires a run branch and exact commit SHAs");
   }
   const read = (args: string[]) => hostWorktreeGitAsync(worktree, args, { signal });
+  // W1-T15389: `expected` is the remote tip this push replaces, so the hold check needs no remote read of its own.
+  const hold = expected === null ? undefined : headWriteHeldByReview({ headSha: expected }, { via: "hand-ship", fields: { ref } });
+  if (hold) throw new HeadHeldByReviewError(hold, ref);
   if (expected !== null && expected !== sha) {
     await read(["fetch", "--no-tags", "origin", expected]);
     await read(["merge-base", "--is-ancestor", expected, sha]);

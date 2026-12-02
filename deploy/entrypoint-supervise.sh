@@ -199,7 +199,7 @@ handoff_rollback_due() {
   [ -n "$run" ] && [ "$(handoff_record_field successor_run_id)" = "$run" ] || return 1
   yielded="$(handoff_record_field yielded_at_ms)"
   [[ "$yielded" =~ ^[0-9]+$ ]] || return 1
-  now="$(date +%s%3N)"
+  now="$(node -p 'Date.now()')" || return 1
   age=$(( (now - yielded) / 1000 ))
   [ "$age" -lt "$HANDOFF_ROLLBACK_WINDOW_S" ] || return 1
   tree="$(handoff_record_field predecessor_tree)"

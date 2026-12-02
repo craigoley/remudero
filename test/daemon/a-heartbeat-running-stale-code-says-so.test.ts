@@ -91,6 +91,7 @@ function beat(f: Fx, script: string, env: Record<string, string> = {}) {
       GIT_CONFIG_GLOBAL: "/dev/null",
       GIT_CONFIG_SYSTEM: "/dev/null",
       ...env,
+      GIT_CONFIG_NOSYSTEM: "1",
     },
   });
 }
@@ -115,7 +116,7 @@ test("W1-T10756: a beat pushes from the install and leaves no objects in it", ()
     // The fixture really has no credential helper to fall back on.
     const bare = spawnSync(REAL_GIT, ["-C", f.install.dir, "config", "--get", "credential.helper"], {
       encoding: "utf8",
-      env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" },
+      env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
     });
     assert.equal(bare.status, 1, "fixture sanity: the install has no credential helper");
 
@@ -180,6 +181,26 @@ test("W1-T10756: without GH_TOKEN the push adds no helper", () => {
   try {
     const r = beat(f, join(f.install.dir, SCRIPT_REL), { GH_TOKEN: "" });
     assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(recorded(f, "push-helper").trim(), "NO-HELPER");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("W1-T15654 criterion 1: the heartbeat fixture ignores a system credential helper", () => {
+  const f = fixture();
+  try {
+    const systemConfig = join(f.dir, "system.gitconfig");
+    writeFileSync(systemConfig, "[credential]\n\thelper = fixture-system-helper\n");
+    const probe = spawnSync(REAL_GIT, ["-C", f.install.dir, "config", "--get-all", "credential.helper"], {
+      encoding: "utf8",
+      env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: systemConfig, GIT_CONFIG_NOSYSTEM: "0" },
+    });
+    assert.equal(probe.status, 0, probe.stderr);
+    assert.ok(probe.stdout.split("\n").includes("fixture-system-helper"), "the control reads the injected system helper");
+
+    const result = beat(f, join(f.install.dir, SCRIPT_REL), { GH_TOKEN: "", GIT_CONFIG_SYSTEM: systemConfig });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.equal(recorded(f, "push-helper").trim(), "NO-HELPER");
   } finally {
     f.cleanup();

@@ -66,6 +66,8 @@ const EXEMPT: Readonly<Record<string, string>> = {
   // W1-T12145 (operator ruling 2026-11-22): a calibration case and its scored result, under REVIEWER-CALIBRATION-<ts>.
   "review.calibration.case": A_LANE_RUN_ID,
   "review.calibration.result": A_LANE_RUN_ID,
+  "review.shadow_pair": A_LANE_RUN_ID, // W1-T15448: written under the sweep lane's run_id after a settled full review
+  "review.shadow_pair.scored": A_LANE_RUN_ID, // W1-T15448: written under the sweep lane's run_id
   "review.status_restored": A_LANE_RUN_ID, // W1-T11729: written under the review lane run_id, after the status post succeeded
   "review.lane_aborted": A_LANE_RUN_ID, // W1-T13151: written under the review lane's own run_id when its signal aborted
   "main-repair.ratchet_pr_opened": A_LANE_RUN_ID,
@@ -109,6 +111,7 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "sweep.update_branch.attempted": A_LANE_RUN_ID,
   "sweep.update_branch.pending_guard": A_LANE_RUN_ID,
   "sweep.update_branch.error": A_LANE_RUN_ID,
+  "sweep.update_branch.skipped_not_open": A_LANE_RUN_ID, // W1-T15400: the full sweep slot's stand-down, under the sweep pass's run_id
   "automerge.hold_withdrawal": A_LANE_RUN_ID,
   "automerge.shadow_refused": A_LANE_RUN_ID,
   "refusal_amendment.drafted": A_LANE_RUN_ID,
@@ -179,10 +182,12 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "review.diff_unreadable": AFTER_PR_OPENED,
   "review.finding": AFTER_PR_OPENED,
   "review.plan_lint_retry": AFTER_PR_OPENED, // W1-T11390: an explicit retry of a review that already ran
+  "review.reviewer.rerun": AFTER_PR_OPENED, // signal retry spend is read by review calibration, after the review's PR opened
   "review.post_failed": AFTER_PR_OPENED,
   "review.posted_reappended": AFTER_PR_OPENED,
   "review.skipped_closed_lifecycle": AFTER_PR_OPENED,
   "review.verdict_conflict": AFTER_PR_OPENED,
+  "review.verdict_settled": AFTER_PR_OPENED, // W1-T15413: a failing semantic sample re-asked inside a review
   "run.handoff_declined": AFTER_PR_OPENED,
   "shadow.verdict": AFTER_PR_OPENED,
   // Another run's PR.

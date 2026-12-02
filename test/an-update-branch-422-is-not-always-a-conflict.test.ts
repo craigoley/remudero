@@ -27,6 +27,10 @@ import {
 import { classifyUpdateBranchFailure, ghUpdateBranch as fixRungUpdateBranch, updateBranchViaGh } from "../src/run-task.js";
 import { ghUpdateBranch as armUpdateBranch } from "../src/lib/arm-auto-merge.js";
 import { ghShim } from "./helpers/gh-shim.js";
+import { HEAD_WRITE_DEFERRED_STEP, headWriteHeldByReview } from "#src/lib/branch-update.js";
+import { BASE_RED_REFRESH_STEP, baseRedHistoryFromLedger, refreshSpentHeads, UPDATE_BRANCH_HELD_BY_REVIEW } from "#src/lib/sweep.js";
+import { withGhShim } from "#test/helpers/gh-shim.js";
+import { HOLD_OWNER, HOLD_PR, HOLD_PR_URL, HOLD_REPO, holdInstance, liveReviewHold } from "#test/helpers/review-head-hold-fixture.js";
 
 // The three 422 bodies GitHub returns for this endpoint, as `gh api` prints them on stderr.
 const CONFLICT_422 = "gh: merge conflict between base and head (HTTP 422)";
@@ -309,4 +313,67 @@ test("W1-T5933: the shared update-branch lane names head-moved and up-to-date on
     assert.equal(rows.find((r) => r.step === `sweep.update_branch.${outcome}`)?.behind_by, 12, outcome);
     assert.deepEqual(escalated, [], `${outcome} is never escalated`);
   }
+});
+
+// W1-T15389 — the update-branch writers wait while a live review holds the head they would replace. These cases sit
+// here, beside each writer's 422 handling, because this suite already imports run-task.ts's two writers; the push leaf
+// and the review's stand-down are in test/review/a-head-write-waits-while-a-live-review-holds-that-head.test.ts.
+const HELD_HEAD = "c".repeat(40);
+
+test("W1-T15389 criterion 2: each update-branch writer waits while a live review holds the head", async (t) => {
+  const { ledgerPath, rows } = holdInstance(t);
+  liveReviewHold(t, ledgerPath, HELD_HEAD);
+  const recorded: Record<string, unknown>[] = [];
+  const record = (row: Record<string, unknown>) => { recorded.push(row); };
+
+  await withGhShim([{ when: "update-branch", stdout: "{}" }], async (shim) => {
+    const outcome = await withLiveWritesAllowed(() => updateBranchViaGh({ prNumber: HOLD_PR, prUrl: HOLD_PR_URL, headSha: HELD_HEAD,
+      updateReason: "ready-overlap" }, record));
+    assert.equal(outcome, UPDATE_BRANCH_HELD_BY_REVIEW, "the sweep's refresh returns its held outcome");
+    assert.deepEqual(shim.calls(), [], "the sweep's refresh makes no GitHub call");
+  });
+
+  let calls = 0;
+  const exec = (() => { calls++; return ""; }) as unknown as Parameters<typeof fixRungUpdateBranch>[3];
+  const rung = withLiveWritesAllowed(() => fixRungUpdateBranch(HOLD_OWNER, HOLD_REPO, HOLD_PR, exec, "fix-rung", record, HELD_HEAD));
+  assert.equal(rung.ok, false);
+  assert.equal(rung.heldByReview, true, "the fix rung's update is held");
+  const arm = withLiveWritesAllowed(() => armUpdateBranch(HOLD_OWNER, HOLD_REPO, HOLD_PR, exec as Parameters<typeof armUpdateBranch>[3], record));
+  assert.equal(arm.heldByReview, true, "the arm preflight, which knows only the PR, is held by any live hold on it");
+  assert.equal(calls, 0, "neither writer called GitHub");
+
+  const deferrals = recorded.filter((row) => row.step === HEAD_WRITE_DEFERRED_STEP);
+  assert.deepEqual(deferrals.map((row) => row.via), ["sweep:ready-overlap", "fix-rung", "arm-direct-merge-preflight"]);
+  assert.ok(deferrals.every((row) => row.holder_pid === process.pid && row.head_sha === HELD_HEAD), "each row names the holder and head");
+  assert.ok(!recorded.some((row) => row.step === "branch.update_requested"), "no update was requested");
+  assert.equal(rows().length, 0, "an injected recorder takes every row");
+
+  // The sweep reads a held attempt as not acted: it spends no once-per-head refresh, and no base-red refresh.
+  const key = `${HOLD_PR}@${HELD_HEAD}`;
+  const attempted = { step: "sweep.update_branch.attempted", pr_number: HOLD_PR, head_sha: HELD_HEAD };
+  assert.equal(refreshSpentHeads([attempted, { step: `sweep.update_branch.${UPDATE_BRANCH_HELD_BY_REVIEW}`, pr_number: HOLD_PR, head_sha: HELD_HEAD }]).has(key), false);
+  assert.equal(refreshSpentHeads([attempted, { step: "sweep.update_branch.updated", pr_number: HOLD_PR, head_sha: HELD_HEAD }]).has(key), true);
+  assert.equal(refreshSpentHeads([{ step: "sweep.ci_timeout_refresh.attempted", pr_number: HOLD_PR, head_sha: HELD_HEAD },
+    { step: "sweep.ci_timeout_refresh.outcome", pr_number: HOLD_PR, head_sha: HELD_HEAD, outcome: UPDATE_BRANCH_HELD_BY_REVIEW }]).has(key), false);
+  const baseRed = (outcome: string) => baseRedHistoryFromLedger([{ step: BASE_RED_REFRESH_STEP, pr_number: HOLD_PR, head_sha: HELD_HEAD, outcome }]);
+  assert.equal(baseRed(UPDATE_BRANCH_HELD_BY_REVIEW).refreshed.has(key), false);
+  assert.equal(baseRed("updated").refreshed.has(key), true);
+});
+
+test("W1-T15389 criterion 4: a head no live review holds is written exactly as today, by the sweep's refresh and the fix rung", async (t) => {
+  const { ledgerPath, rows } = holdInstance(t);
+  // A review that held this head and ended leaves no live hold behind.
+  liveReviewHold(t, ledgerPath, HELD_HEAD)();
+
+  await withGhShim([{ when: "update-branch", stdout: "{}" }], async (shim) => {
+    const outcome = await withLiveWritesAllowed(() => updateBranchViaGh({ prNumber: HOLD_PR, prUrl: HOLD_PR_URL, headSha: HELD_HEAD }, () => {}));
+    assert.equal(outcome, "updated");
+    assert.equal(shim.calls().length, 1, "one GitHub call: the update itself");
+  });
+  let calls = 0;
+  const exec = (() => { calls++; return ""; }) as unknown as Parameters<typeof fixRungUpdateBranch>[3];
+  assert.equal(withLiveWritesAllowed(() => fixRungUpdateBranch(HOLD_OWNER, HOLD_REPO, HOLD_PR, exec, "fix-rung", () => {}, HELD_HEAD)).ok, true);
+  assert.equal(calls, 1, "the fix rung makes its one call");
+  assert.equal(headWriteHeldByReview({ headSha: HELD_HEAD }, { via: "probe" }), undefined);
+  assert.ok(!rows().some((row) => row.step === HEAD_WRITE_DEFERRED_STEP), "no deferral row");
 });
