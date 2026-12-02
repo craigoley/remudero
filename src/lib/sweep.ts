@@ -29219,6 +29219,7 @@ async function runSweepPinned(
       reviewState: pr.reviewState, checksGreen: pr.checksState === "green", mergeClean: pr.mergeState === "clean",
       changedFiles: pr.changedFiles,
       pushThroughFollowUp: /(?:^|\n)\s*push-through-follow-up:\s*\S+/i.test(pr.body ?? ""),
+      ciFailures: pr.ciFailures?.map(failure => failure.name), conflictedFiles: pr.mergeConflict?.files.map(file => file.path),
       ledger: ledgerLines,
     });
     if (loopDecision && !deps.dryRun) {
