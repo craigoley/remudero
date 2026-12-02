@@ -4862,6 +4862,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         fleetAnswerWouldRearm(pr, policy, nowMsImpl());
       const issues = issuesImpl ?? ghIssueGatewayAsync(owner, repo);
       const cause = question.cause ?? escalationCause(pr.mergeState === "dirty", isBlockedCi(pr));
+      // W1-T15394: the ask says how far the fix rounds got, what verifies at this head, and which option and why.
+      const ask = clarificationAskFor(pr, question);
       // Operator ruling 2026-11-01: one open stage-stall question per PR. An open one for this task and PR,
       // at any head or blocker, takes the episode as a comment (the gateway's duplicate append); otherwise
       // narrow by blocker and keep older heads visible to the gateway's supersession cleanup.
@@ -4929,9 +4931,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           summary: `PR ${pr.prUrl} needs a clarification — ${stallIdentity ?? stalledStageEscalationSummary(reason)}`,
           detail:
             `${context}The CLARIFICATION-QUESTION rung (W1-T78, ratifies P22's new rung) reconciled open PR #${pr.prNumber} ` +
-            `to BLOCKED-AMBIGUOUS: ${reason}.\n\n${question.question}`,
+            `to BLOCKED-AMBIGUOUS: ${reason}.\n\n${question.question}${ask ? `\n\n${renderClarificationAsk(ask)}` : ""}`,
           options: question.resolutions.map((r) => ({ label: r.label, detail: r.detail })),
-          recommendation: question.resolutions[0].label,
+          recommendation: ask?.recommended.label ?? question.resolutions[0].label,
           ...(answerable ? { answerable: "fix-constraint" as const } : {}),
         },
         { issues: escalationIssues, ledgerPath, runId },
@@ -16526,6 +16528,13 @@ async function takeStallRemedy(pr: OpenPrView, ledgerLines: readonly Record<stri
     record(next.remedy, "taken");
     return { kind: "hold", reason };
   }
+}
+
+/** W1-T15394: the ask for a question that offers exactly the clarification rung's two options; any other question has none. */
+export function clarificationAskFor(pr: OpenPrView, question: ClarificationQuestion): ClarificationAsk | undefined {
+  const labels = question.resolutions.map((r) => r.label);
+  if (labels[0] !== "re-dispatch-with-constraint" || labels[1] !== "revise-spec") return undefined;
+  return clarificationAsk(pr, question.strikeHistory);
 }
 
 export function renderClarificationQuestion(
@@ -36781,6 +36790,7 @@ export function windowCostRows(
 export { utcDayWindowMs, utcWeekWindowMs } from "./time-window.js";
 import { utcDayWindowMs, utcWeekWindowMs } from "./time-window.js";
 import { spendRoleOf, spendAmountUsd } from "./spend-rows.js";
+import { clarificationAsk, renderClarificationAsk, type ClarificationAsk } from "./clarification-ask.js";
 import { isTaskShardName } from "./task-shard-name.js";
 import {
   askRefreshJudge, decideRefresh, dueRefreshOutcomes, forcedRefreshRow, judgedVerdicts, observedCiMinutes,
