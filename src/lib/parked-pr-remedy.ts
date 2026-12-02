@@ -427,7 +427,7 @@ export interface ParkedPrObserved {
   /** A red check's refusal line, where the check rollup carries one. */
   refusalLine(check: string): string | undefined;
   /** Opens one needs-human issue through the sweep's escalation. Absent on a pass that may not escalate (a light pass). */
-  escalate?: (text: string) => void | Promise<void>;
+  escalate?: (text: string, remediesTried?: ReadonlyArray<{ remedy: string; count: number }>) => void | Promise<void>;
   /** True when an open needs-human issue already names this pull request and head. */
   issueOpen(): boolean | Promise<boolean>;
 }
@@ -976,7 +976,7 @@ async function askPerson(pr: ParkedPrSubject, facts: ParkedPrFacts, ledger: read
   }).join("; ") || "none";
   try {
     const open = await observed.issueOpen();
-    if (!open) await escalate(`${ctx.text} — ${held}. Red checks: ${red}. Remedies tried: ${tried}.`);
+    if (!open) await escalate(`${ctx.text} — ${held}. Red checks: ${red}. Remedies tried: ${tried}.`, [...counts].map(([remedy, count]) => ({ remedy, count })));
     const asked = open ? "an open needs-human issue already names this head, so no second one is opened"
       : `one needs-human issue is opened, naming the red checks (${red}) and the remedies tried (${tried})`;
     ctx.append({ ...row, needs_human: true, tried, reason: `${held}; ${asked}` });

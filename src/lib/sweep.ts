@@ -16555,6 +16555,8 @@ export interface ClarificationQuestion {
   specText: string;
   /** What each fix-rung strike tried and its outcome, ledger ground truth (§ StrikeAttempt). */
   strikeHistory: StrikeAttempt[];
+  /** W1-T15760: the parked-PR remedies already taken on this pull request, when the parked-PR ladder asks (W1-T13361). */
+  remediesTried?: ReadonlyArray<{ remedy: string; count: number }>;
   /** Exactly two candidate resolutions — never a silent guess, never more than two. */
   resolutions: readonly [ClarificationResolution, ClarificationResolution];
   /** W1-T186: which named {@link ObservedBlockerState} this escalation observed, or `undefined`
@@ -16671,7 +16673,7 @@ async function takeStallRemedy(pr: OpenPrView, ledgerLines: readonly Record<stri
 export function clarificationAskFor(pr: OpenPrView, question: ClarificationQuestion): ClarificationAsk | undefined {
   const labels = question.resolutions.map((r) => r.label);
   if (labels[0] !== "re-dispatch-with-constraint" || labels[1] !== "revise-spec") return undefined;
-  return clarificationAsk(pr, question.strikeHistory);
+  return clarificationAsk(pr, question.strikeHistory, question.remediesTried);
 }
 
 export function renderClarificationQuestion(
@@ -30365,7 +30367,8 @@ async function runSweepPinned(
       const observed = { bodyDigest: prBodyDigest(pr.body), redChecks: facts.redChecks,
         refusalLine: (check: string) => pr.ciFailures?.find(failure => failure.name === check)?.statusDescription,
         ...((deps.actionable?.(disposition) ?? true)
-          ? { escalate: (text: string) => deps.escalate(pr, text, renderClarificationQuestion(pr, text, pr.strikeHistory ?? [])) } : {}),
+          ? { escalate: (text: string, remediesTried?: ReadonlyArray<{ remedy: string; count: number }>) => deps.escalate(pr, text,
+            { ...renderClarificationQuestion(pr, text, pr.strikeHistory ?? []), ...(remediesTried?.length ? { remediesTried } : {}) }) } : {}),
         issueOpen: async () => (await readOpenEscalations()).some(issue => escalationHeadSha(issue.body) === pr.headSha &&
           matchDuplicateEscalation({ ...fixEscalationDedupKey(escalationTaskIdFor(pr), pr.prUrl, pr.headSha, false, false), cause: undefined }, [issue]) !== undefined) };
       const parked = await actOnParkedPr(pr, decision, facts, ledgerLines, deps.parkedPr, { runId: deps.runId, ledgerTaskId: escalationTaskIdFor(pr), nowIso: clockFromMillisFn(() => now).iso(),
