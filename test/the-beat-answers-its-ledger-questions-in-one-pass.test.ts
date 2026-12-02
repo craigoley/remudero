@@ -176,6 +176,8 @@ test("W1-T15649 criterion 1: MUTANT: the three-pass read opens EVERY rotation, t
   for (const name of [NEWEST_GZ, OLDER_GZ, OLDEST_GZ]) {
     assert.equal(opened(beat).filter((n) => n === name).length, 3, `the three-pass read decompresses ${name} once per pass`);
   }
+  // Every decompression went through the fixture's recording gzip: three passes over three rotations, nothing unrecorded.
+  assert.equal(opened(beat).length, 9, "the mutant's gzip record holds exactly three passes over the three rotations");
   assert.equal(field(beat.published, "daemon_last_step"), "daemon.sentinel_read_from_an_older_rotation");
 });
 
