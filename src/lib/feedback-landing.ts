@@ -227,6 +227,8 @@ export interface LandFeedbackResult {
   unchangedSinceMainMoved?: true;
   /** W1-T14452: inputs past {@link PLAN_REVIEW_RECORDS_PER_PULL_REQUEST}, in input order, NOT landed by this call. */
   notLanded?: string[];
+  /** W1-T15511: set when the last push lost its race to a concurrent landing: the tip that push leased against. */
+  lostRace?: { leasedTip?: string };
 }
 
 const ACKNOWLEDGEMENT_PATH_LIMIT = 50;
@@ -1333,6 +1335,7 @@ function* finishLanding(
         {
           landed: false,
           files: [],
+          lostRace: { leasedTip: retried.branchTipSha },
           error:
             `refused to force-replace ${kind.branch}: its tip moved again after re-deriving the ` +
             `union once (${String((secondErr as Error)?.message ?? secondErr)}); original failure: ` +
@@ -1355,9 +1358,11 @@ function* finishLanding(
   return moved(withRefused({ landed: true, files: build.unlanded, prUrl, pushed: true }, build));
 }
 
-/** git names a lost `--force-with-lease` "(stale info)"; a push that failed for any other reason moved no tip. */
+/** git names a lost `--force-with-lease` "(stale info)". W1-T15511: a remote that rejects the update with "cannot lock
+ *  ref" (in the rejection, or in a `remote: error:` line beside "failed to update ref") lost the same race, to a push that
+ *  landed between the lease check and the ref update. Any other failure moved no tip. */
 function lostLease(e: unknown): boolean {
-  return /\(stale info\)/.test(`${String((e as Error)?.message ?? e)}\n${String((e as { stderr?: unknown })?.stderr ?? "")}`);
+  return /\(stale info\)|\[remote rejected\][^\n]*\(cannot lock ref |^remote: error: cannot lock ref /m.test(`${String((e as Error)?.message ?? e)}\n${String((e as { stderr?: unknown })?.stderr ?? "")}`);
 }
 
 /** W1-T15032: the failure text names the error and every cause in its chain; a cause is where the real reason is. */
@@ -2089,15 +2094,75 @@ const REVIEW_FINDINGS_LANDING_KIND: Omit<LandingKind, keyof LandingIdentity> = {
     "## Acceptance", ...files.map((f) => `- ${f} lands as a review record | ${landingProof(f, `grep: . in ${f}`, content)}`)].join("\n"),
 };
 
+/** W1-T15511: the waits between attempts that lost a race, and their jitter; defaults a timer and `Math.random`.
+ *  `destinationGit` is the git of the destination checkout, which a landing's own `gitAsync` never reaches. */
+export interface LandReviewFindingsOpts extends LandFeedbackAsyncOpts {
+  wait?: (ms: number) => Promise<void>;
+  random?: () => number;
+  destinationGit?: (checkoutDir: string) => (args: string[], opts?: { env?: NodeJS.ProcessEnv }) => Promise<string>;
+}
+
+let releasedLocks = 0;
+
+/** W1-T15511: who holds a git lock file now. A released lock is a new mark every time, since its holder finished. */
+export function lockHolderMark(lockPath: string): string {
+  try {
+    const held = statSync(lockPath);
+    return `${held.ino}:${held.mtimeMs}`;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT" ? `released:${++releasedLocks}` : `unreadable:${String((error as Error)?.message ?? error)}`;
+  }
+}
+
+/**
+ * W1-T15511: what a failed landing lost its race on, as a mark that changes only while the race progresses: the tip a
+ * lost lease was taken against (a remote "cannot lock ref" included), the value a ref moved to under a local update, or
+ * the holder of a lock file. `undefined` when the failure was not contention with another landing.
+ */
+export function landingContentionMark(result: LandFeedbackResult, holder: (lockPath: string) => string = lockHolderMark): string | undefined {
+  if (result.landed) return undefined;
+  if (result.lostRace) return `lease:${result.lostRace.leasedTip ?? "absent"}`;
+  const text = result.error ?? "";
+  const moved = /cannot lock ref '([^']+)': is at ([0-9a-f]+) but expected/.exec(text);
+  if (moved) return `moved:${moved[1]}:${moved[2]}`;
+  const held = /cannot lock ref '([^']+)': Unable to create '([^']+)': File exists/.exec(text);
+  return held ? `held:${held[2]}:${holder(held[2]!)}` : undefined;
+}
+
+/** W1-T15511: the wait before attempt `attempt + 1`, doubling to 3.2 s and jittered by half either way. */
+export function contentionBackoffMs(attempt: number, random: () => number): number {
+  return Math.round(100 * 2 ** Math.min(attempt, 5) * (0.5 + random()));
+}
+
 /** W1-T15077: land one head's findings in the plan destination's repository, and nowhere else. A host whose
- *  destination is off or unreadable lands nothing: findings never reach the public repository. Never throws. */
+ *  destination is off or unreadable lands nothing: findings never reach the public repository. Never throws.
+ *  W1-T15511: a landing that lost its race to a concurrent one fetches, re-derives the union over the new tip and tries
+ *  again, for as long as each loss shows the race moved; a failure that is not contention, or a race that stood
+ *  still across two attempts, is returned with its own reason. */
 export async function landReviewFindingsAsync(stateDir: string, input: { prNumber: number; headSha: string; content: string },
-  opts: LandFeedbackAsyncOpts = {}): Promise<LandFeedbackResult> {
+  opts: LandReviewFindingsOpts = {}): Promise<LandFeedbackResult> {
+  const { wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)), random = Math.random, destinationGit, ...landOpts } = opts;
+  let previous: string | undefined;
+  for (let attempt = 0; ; attempt++) {
+    const result = await landReviewFindingsOnce(stateDir, input, landOpts, destinationGit);
+    const mark = landingContentionMark(result);
+    if (mark === undefined) return result;
+    if (mark === previous) {
+      return { ...result, error: `${result.error ?? "the landing lost its race"}; the race did not move between two attempts (${mark}), so it was not retried again` };
+    }
+    previous = mark;
+    await wait(contentionBackoffMs(attempt, random));
+  }
+}
+
+async function landReviewFindingsOnce(stateDir: string, input: { prNumber: number; headSha: string; content: string },
+  opts: LandFeedbackAsyncOpts, destinationGit: LandReviewFindingsOpts["destinationGit"]): Promise<LandFeedbackResult> {
   const named = planDestinationRepository(stateDir);
   if (named.outcome !== "named") return { landed: false, files: [], error: named.outcome === "unreadable" ? named.reason
     : "no private plan destination is named, so the findings stay on the host" };
   if (!existsSync(join(named.checkoutDir, ".git"))) return { landed: false, files: [], error: "the plan destination checkout is not a git checkout" };
-  const at = planDestinationLandingOpts(opts, named);
+  const destination = planDestinationLandingOpts(opts, named);
+  const at = destinationGit === undefined ? destination : { ...destination, gitAsync: destinationGit(named.checkoutDir) };
   const { planPrPreflight: _preflight, ...kindOpts } = at;
   try {
     return await landContentAsync(named.checkoutDir, (net) => landingKindSteps(REVIEW_FINDINGS_LANDING_KIND, named.checkoutDir, kindOpts, net),
