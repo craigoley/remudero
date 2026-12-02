@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,7 +25,22 @@ const okResult = (id: string): RunResult => ({ taskId: id, runId: `${id}-run`, m
 
 type Line = { step: string; extra: Record<string, unknown> };
 
-/** Fake deps with a gate to hold: two wired cadences and a first full pass that NEVER settles (later passes settle). */
+/** Each gated boot's first-pass release, settled after its test. A first pass left pending holds the process-wide
+ *  in-flight ticker, so a later daemon in the same process (a pooled test file, or this file's last test) never runs
+ *  its own clock (W1-T13546 fixed the same leak in the boot-review suite). */
+const unsettledFirstPasses = new Set<{ release: () => void; settled: () => boolean }>();
+
+afterEach(async () => {
+  for (const pass of unsettledFirstPasses) {
+    pass.release();
+    for (let turn = 0; turn < 50 && !pass.settled(); turn++) await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.ok(pass.settled(), "the abandoned first pass settles once the test releases it");
+  }
+  unsettledFirstPasses.clear();
+});
+
+/** Fake deps with a gate to hold: two wired cadences and a first full pass that does not settle while the daemon runs
+ *  (later passes settle). The pass is released after the test. */
 function gatedBoot() {
   const events: string[] = [];
   const lines: Line[] = [];
@@ -34,12 +49,19 @@ function gatedBoot() {
   let gateOpened!: () => void;
   const opened = new Promise<void>((resolve) => (gateOpened = resolve));
   const steps = (step: string): Line[] => lines.filter((l) => l.step === step);
+  let releaseFirstPass!: () => void;
+  const firstPass = new Promise<void>((resolve) => (releaseFirstPass = resolve));
+  // A test that wires its own `sweep` never starts this pass, so there is nothing of it to settle.
+  let firstPassStarted = false, firstPassSettled = false;
+  unsettledFirstPasses.add({ release: () => releaseFirstPass(), settled: () => !firstPassStarted || firstPassSettled });
   const deps = {
     refreshMerged: () => (id: string) => merged.has(id),
     sweep: async () => {
       if (++passes > 1) return;
       events.push("first-pass-started");
-      await new Promise<void>(() => {});
+      firstPassStarted = true;
+      await firstPass;
+      firstPassSettled = true;
     },
     sweepLight: async () => {},
     checkMeasurementCadence: () => {
@@ -347,4 +369,27 @@ test("W1-T9225: a deferral row names both waits while the gate and the boot revi
   ], "the gardens wait only for the gate; the cadences name both waits");
   assert.equal(deferred[1]!.extra.reason, "first full pass and boot review pass have not settled");
   assert.ok(!h.events.includes("measurement") && !h.events.includes("garden"), "nothing gated ran");
+});
+
+test("W1-T15635 criterion 1: a daemon booted after the gated-boot tests still runs its own dispatch ticker", async () => {
+  // Runs last: every test above left a first full pass unsettled while its daemon ran. Without the release after each
+  // test, that pass keeps the process-wide in-flight ticker and this daemon's dispatch phase never beats.
+  const lines: Line[] = [];
+  const dispatchBeat = () => lines.some((l) => l.step === "daemon.alive" && l.extra.phase === "dispatch");
+  const summary = await daemon.runDaemon(fixturePlan(["A"]), {
+    refreshMerged: () => () => false,
+    runOne: async (id) => {
+      // Hold the one lane until this daemon's own ticker ledgers a dispatch heartbeat, or a bound passes.
+      const deadline = Date.now() + 5_000;
+      while (!dispatchBeat() && Date.now() < deadline) await new Promise<void>((resolve) => setTimeout(resolve, 5));
+      return okResult(id);
+    },
+    sweepLight: async () => {},
+    checkStop: () => undefined,
+    checkPause: () => undefined,
+    sleep: () => new Promise<void>((resolve) => setTimeout(resolve, 5)),
+    log: (step, extra = {}) => lines.push({ step, extra }),
+  }, { max: 1, pollIntervalMs: 5 });
+  assert.equal(summary.stopReason, "max_reached");
+  assert.ok(dispatchBeat(), "this daemon's dispatch ticker ran: no earlier test in the process still holds it");
 });
