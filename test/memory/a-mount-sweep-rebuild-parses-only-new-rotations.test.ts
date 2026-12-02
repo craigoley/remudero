@@ -121,6 +121,14 @@ test("W1-T15627 criterion 3: the sweep on its own writes nothing, and an unreada
   writeFileSync(join(digestDir(dir), one!), "{not json");
   assert.deepEqual(buildMountHeadroomSweep(dir, realMountHeadroomFs, { rotationDigests: mountSweepRotationDigests(dir) }), full);
 
+  // A kept line that no longer parses is skipped, as the full parse skips a torn line; the report is unchanged.
+  const real = mountSweepRotationDigests(dir);
+  const torn = buildMountHeadroomSweep(dir, realMountHeadroomFs, { rotationDigests: (entry: { path: string }) => {
+    const read = real(entry as never, () => { throw new Error("unused"); });
+    return { ...read, rows: [...read.rows, { line: "{not json" }] };
+  } });
+  assert.deepEqual(torn, full);
+
   // A digest whose summary row is missing is refused for that rotation, named in unread, not counted as empty.
   const malformed = buildMountHeadroomSweep(dir, realMountHeadroomFs, { rotationDigests: (entry: { path: string }) =>
     entry.path.endsWith(".gz") ? { rows: [], torn: 0, tornLines: [] } : mountSweepRotationDigests(dir)(entry as never, () => { throw new Error("unused"); }) });
