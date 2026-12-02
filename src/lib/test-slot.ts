@@ -793,6 +793,30 @@ export function scanProcessStarts(host: ReservedTreeProbeHost = {}): ProcessStar
   }
 }
 
+/** W1-T15480 — the pid namespace of every process this scanner's own /proc lists, or why the listing proves nothing. */
+export type PidNamespaceListing = { complete: true; namespaces: ReadonlySet<string> } | { complete: false; reason: string };
+
+/** Complete only when /proc lists pid 1 and every listed process's namespace was read or the process is gone. */
+export function listPidNamespaces(host: ReservedTreeProbeHost = {}): PidNamespaceListing {
+  const read = host.read ?? ((path: string) => readlinkSync(path));
+  try {
+    const pids = (host.list ?? (() => readdirSync("/proc")))().filter(name => /^[0-9]+$/.test(name));
+    // A hidepid mount hides other users' processes: an absence there proves nothing.
+    if (!pids.includes("1")) return { complete: false, reason: "incomplete: /proc lists no pid 1" };
+    const namespaces = new Set<string>();
+    for (const pid of pids) {
+      try { namespaces.add(read(`/proc/${pid}/ns/pid`)); }
+      catch (error) {
+        if (goneProcess(error)) continue;
+        return { complete: false, reason: `incomplete: /proc/${pid}/ns/pid unreadable: ${String(error)}` };
+      }
+    }
+    return { complete: true, namespaces };
+  } catch (error) {
+    return { complete: false, reason: `pid namespace listing unreadable: ${String(error)}` };
+  }
+}
+
 const dedicatedScopePath = (path: unknown): path is string => typeof path === "string" &&
   /^\/(?:[^/\0\n]+\/)*[^/\0\n]+\.scope$/.test(path) && !path.split("/").some(part => part === "." || part === "..");
 /** A systemd-logind login scope: sshd, the shell and the agent CLI are the owner's ancestors yet outlive it (W1-T10870). */
@@ -1486,6 +1510,8 @@ export interface TestSlotOptions {
   pidNamespaceProbe?: (held: TestSlotHolder) => ReservedTreeEvidence;
   /** Every kernel start on this boot, for a static record or an aged slot hold from another namespace; default {@link scanProcessStarts}. */
   processStartScan?: () => ProcessStartScan;
+  /** W1-T15480: the pid namespace of every process in this scanner's own /proc; default {@link listPidNamespaces}. */
+  pidNamespaceListing?: () => PidNamespaceListing;
   /** This waiter's cgroup namespace, named in an aged hold's diagnostic; default {@link readCgroupNamespace}. */
   cgroupNamespace?: () => string | undefined;
   /** Whether any process holds a mutation guard open; default {@link defaultGuardHolderProbe}. */
@@ -2597,7 +2623,7 @@ export interface LiveStaticWork { name: string; label: string; pid: number; proc
  * judges them (same host and namespace: the pid and its start; another: the boot id, or the lease). The host memory
  * projection charges each admitted one its unrealized peak. Absent directory: none. Unreadable: `unread`, said.
  */
-export function readLiveStaticWork(opts: Pick<TestSlotOptions, "dir" | "hostname" | "bootId" | "isPidAlive" | "pidNamespace" | "clock" | "processStartScan"> = {}):
+export function readLiveStaticWork(opts: Pick<TestSlotOptions, "dir" | "hostname" | "bootId" | "isPidAlive" | "pidNamespace" | "clock" | "processStartScan" | "pidNamespaceListing"> = {}):
   { records: LiveStaticWork[] } | { unread: string } {
   const host = opts.hostname ?? hostname, bootId = opts.bootId ?? (() => readBootId());
   const isPidAlive = opts.isPidAlive ?? defaultIsPidAlive, pidNamespace = opts.pidNamespace ?? (() => readPidNamespace());
@@ -2638,8 +2664,11 @@ export function readLiveStaticWork(opts: Pick<TestSlotOptions, "dir" | "hostname
     try { scan = (opts.processStartScan ?? scanProcessStarts)(); }
     catch (error) { scan = { complete: false, reason: `process start scan threw: ${String(error)}` }; }
     let removalUnread: string | undefined;
+    const self: Required<ProjectionPublisher> = { pidNs: pidNamespace() ?? "", bootId: bootId() ?? "", host: host() };
+    // W1-T15480: outside the initial namespace, the container root still sees every sandbox it holds.
+    const rootView = scan.complete ? undefined : containerRootView(now, dir, self, opts.pidNamespaceListing ?? (() => listPidNamespaces()));
     for (const { name, st: judgedStat, text: judgedText, held, memoryBytes } of foreign) {
-      if (scan.complete && !scan.starts.has(held.processStart!)) {
+      if ((scan.complete && !scan.starts.has(held.processStart!)) || endedUnderContainerRoot(held, self, rootView)) {
         // Match the admission scan: remove a foreign record only after a complete initial-namespace scan proves its
         // kernel start ended. The exact inode and bytes are rechecked so a replacement record is never removed.
         const path = join(dir, name);
@@ -2675,11 +2704,13 @@ const STATIC_WORK_PROJECTION_FILE = "host-memory-projection.json";
  * worker's remaining claim and every admitted static stage's unrealized peak); a static stage in this process is
  * admitted only while that projection holds its own peak. Null clears it: the raw headroom alone decides.
  */
-export function publishStaticWorkProjection(availableMib: number | null, atMs: number, dir?: string): void {
+export function publishStaticWorkProjection(availableMib: number | null, atMs: number, dir?: string,
+  self: ProjectionPublisher = { pidNs: readPidNamespace(), bootId: readBootId(), host: hostname() }): void {
   try {
     const path = join(dir ?? resolveTestSlotDir().dir, STATIC_WORK_PROJECTION_FILE);
     if (availableMib === null || !Number.isFinite(availableMib)) unlinkSync(path);
-    else writeAtomic(path, JSON.stringify({ availableBytes: Math.max(0, availableMib) * 1024 ** 2, atMs }), { mode: 0o644 });
+    // W1-T15480: the publisher (the daemon, never a sandbox) names its own namespace, so a scanner can tell it is that root.
+    else writeAtomic(path, JSON.stringify({ availableBytes: Math.max(0, availableMib) * 1024 ** 2, atMs, publisher: self }), { mode: 0o644 });
   } catch { /* A missing shared directory leaves warm admission on its raw headroom, as before. */ }
 }
 
@@ -2694,6 +2725,35 @@ function freshStaticWorkProjection(nowMs: number, dir: string): { availableBytes
     void error;
     return undefined;
   }
+}
+
+/** W1-T15480 — who published the host projection: the daemon's own pid namespace, boot and host. */
+export interface ProjectionPublisher { pidNs?: string; bootId?: string; host?: string }
+
+/**
+ * W1-T15480 — the namespaces a container-root scanner can see, or undefined when this scanner may not judge by absence:
+ * no fresh projection, a publisher that is not this scanner's namespace, boot and host, or an incomplete listing.
+ */
+function containerRootView(nowMs: number, dir: string, self: Required<ProjectionPublisher>, listing: () => PidNamespaceListing):
+  ReadonlySet<string> | undefined {
+  let publisher: ProjectionPublisher | undefined;
+  try {
+    const p = JSON.parse(readFileSync(join(dir, STATIC_WORK_PROJECTION_FILE), "utf8")) as { atMs?: unknown; publisher?: ProjectionPublisher };
+    if (typeof p.atMs !== "number" || !Number.isFinite(p.atMs) || nowMs - p.atMs < 0 || nowMs - p.atMs > STATIC_WORK_PROJECTION_STALE_MS) return undefined;
+    publisher = p.publisher;
+  } catch (error) {
+    void error; // No readable projection: nothing names the root, so no record is judged by absence.
+    return undefined;
+  }
+  if (!publisher || publisher.pidNs !== self.pidNs || publisher.bootId !== self.bootId || !sameHost(publisher.host, self.host)) return undefined;
+  const seen = listing();
+  return seen.complete ? seen.namespaces : undefined;
+}
+
+/** A sandbox record judged by the container root: same host and boot, another namespace, and no process in it. */
+function endedUnderContainerRoot(held: TestSlotHolder, self: Required<ProjectionPublisher>, namespaces: ReadonlySet<string> | undefined): string | undefined {
+  if (!namespaces || held.pidNs === undefined || held.pidNs === self.pidNs || held.bootId !== self.bootId || !sameHost(held.host, self.host)) return undefined;
+  return namespaces.has(held.pidNs) ? undefined : `no process of this container is in ${held.pidNs}`;
 }
 
 /** The admission both drivers step: each yield is a poll's sleep; `slotReason` hands the judgment to a slot. */
@@ -2817,10 +2877,19 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
       else count(held, slot);
     }
     const starts = foreign.length > 0 ? (opts.processStartScan ?? scanProcessStarts)() : undefined;
+    let rootView: ReadonlySet<string> | undefined | null = null;
+    const self = (): Required<ProjectionPublisher> => ({ pidNs: pidNamespace() ?? "", bootId: bootId() ?? "", host: host() });
     for (const record of foreign) {
       const reason = `no process on boot ${record.held.bootId} started at ${record.held.processStart}`;
       const proven = starts?.complete === true && !starts.starts.has(record.held.processStart!);
-      if (!proven || !removeDead(record, "boot-start-scan", reason)) count(record.held, false);
+      if (proven && removeDead(record, "boot-start-scan", reason)) continue;
+      if (!proven) {
+        // W1-T15480: outside the initial namespace the start scan proves nothing, but the container root sees its sandboxes.
+        if (rootView === null) rootView = containerRootView(clock.now(), dir, self(), opts.pidNamespaceListing ?? (() => listPidNamespaces()));
+        const ended = endedUnderContainerRoot(record.held, self(), rootView);
+        if (ended && removeDead(record, "container-root", ended)) continue;
+      }
+      count(record.held, false);
     }
     return seen;
   };
