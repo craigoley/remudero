@@ -60,6 +60,31 @@ const T9958_TEXT = record("W1-T9958", "merged") + record("W1-T9959", "queued") +
 const CHECK_PROOF_ENTRY = join(REPO_ROOT, "src", "check-proof-main.ts");
 const REAL_CHECK_PROOF_ENTRY = `import ${JSON.stringify(pathToFileURL(CHECK_PROOF_ENTRY).href)};\n`;
 
+function usePortableCountGrep(t: TestContext): void {
+  const native = spawnSync("grep", ["-aPzc", "fixture"], { input: "fixture\n", encoding: "utf8" });
+  if (native.status === 0 && native.stdout.trim() === "1") return;
+  const bin = mkdtempSync(join(tmpdir(), "rmd-status-count-grep-"));
+  const previous = process.env.PATH;
+  writeFileSync(join(bin, "count.mjs"), `import { readFileSync } from "node:fs";
+const [pattern, file] = process.argv.slice(2);
+const hit = new RegExp(pattern).test(readFileSync(file, "utf8"));
+console.log(Number(hit));
+process.exitCode = hit ? 0 : 1;
+`);
+  writeFileSync(join(bin, "grep"), `#!/bin/sh
+if [ "$#" = 3 ] && [ "$1" = -aPzc ]; then
+  exec ${JSON.stringify(process.execPath)} ${JSON.stringify(join(bin, "count.mjs"))} "$2" "$3"
+fi
+exec /usr/bin/grep "$@"
+`, { mode: 0o700 });
+  process.env.PATH = `${bin}:${previous ?? ""}`;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
+    rmSync(bin, { recursive: true, force: true });
+  });
+}
+
 function sharedFileWorld(t: TestContext, kind: string): { origin: ReturnType<typeof gitRepo>; main: string; reader: string } {
   const origin = gitRepo({ scope: t, bare: true, kind: `${kind}-origin` });
   const seed = gitRepo({ scope: t, kind: `${kind}-seed` });
@@ -162,6 +187,7 @@ async function assertSharedFileLandsWithTheRealPreflight(t: TestContext, credite
 }
 
 test("W1-T15048 criterion 1: every record of a shared shard lands in one composed input", async (t) => {
+  usePortableCountGrep(t);
   const { root, dir } = fixturePlanDir(t);
   const before = readFileSync(join(dir, SHARED), "utf8");
   const linted: Array<{ only: string[]; status: Record<string, string | undefined> }> = [];
@@ -271,6 +297,7 @@ test("W1-T15048: a blocking rule one record of a shared file gains holds the fil
 });
 
 test("W1-T15048: a re-queue into a file that already holds a queued record carries a count proof check-proof discriminates", (t) => {
+  usePortableCountGrep(t);
   // The class, not the probe: any pure flip whose landed lines all exist at base, here a W1-T14302 re-queue.
   const path = "plan/tasks.d/W1-T20-holds-two.yaml";
   const baseText = record("W1-T20", "queued") + record("W1-T21", "merged");
