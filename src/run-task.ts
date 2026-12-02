@@ -3362,7 +3362,9 @@ export function buildEscalationTriageRuntime(
       },
       judge: io.judge ?? (async (e) => {
         const spawn = io.spawnJudge ?? benchmarkNonDispatchSpawn("escalation-summary");
-        return realEscalationJudge({ mounts: loadMounts(mountsPath(root)),
+        // W1-T15775: the mounts table is the engine's install config, never the target's, so an ops or console sweep's judge
+        // reads the same table every other judge here does; `root` stays the target for its policy and the judge's cwd.
+        return realEscalationJudge({ mounts: loadMounts(mountsPath(repoRoot)),
           cwd: root, settingsFile: join(resolveInstallRoot(config), "settings", "worker.json"),
           spawn: async (args) => {
             const result = await spawn(args);
