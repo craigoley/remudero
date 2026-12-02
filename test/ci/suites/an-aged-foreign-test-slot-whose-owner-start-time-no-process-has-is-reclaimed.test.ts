@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import {
-  acquireTestSlot, probeRecordedPidNamespace, readBootId, scanProcessStarts,
+  acquireTestSlot, probeRecordedPidNamespace, readBootId, readPidNamespace, scanProcessStarts, scanRecordedOwner, scanReservationMarkers,
   type ProcessStartScan, type ReservedTreeEvidence, type ReservedTreeProbeHost, type TestSlotHolder, type TestSlotOptions,
 } from "#src/lib/test-slot.js";
 
@@ -29,6 +29,7 @@ function fakeHost(extra: Partial<ReservedTreeProbeHost> = {}, files: Record<stri
     "/proc/self/ns/pid": WAITER_NS, "/proc/self/status": "Name:\twaiter\nNSpid:\t77\n",
     "/proc/1/stat": stat("200"), "/proc/1/ns/pid": WAITER_NS, "/proc/1/status": "NSpid:\t1\n",
     "/proc/42/stat": stat("155563999"), "/proc/42/ns/pid": failure("EACCES"), "/proc/42/status": "NSpid:\t42\t7\n",
+    "/proc/42/environ": "PATH=/bin\0",
     ...files,
   };
   return {
@@ -62,7 +63,9 @@ function slot(t: TestContext, held = holder()) {
       memoryHeadroom: () => undefined, load: () => ({ cores: 8, load1: 0 }),
       log: line => rows.push(JSON.parse(line)), say: () => {},
       pidNamespaceProbe: record => probeRecordedPidNamespace(record, host),
-      processStartScan: () => { scans += 1; return scanProcessStarts(host); }, ...extra,
+      processStartScan: () => { scans += 1; return scanProcessStarts(host); },
+      reservationMarkerScan: record => scanReservationMarkers(record, host),
+      recordedOwnerScan: record => scanRecordedOwner(record, host), ...extra,
     });
     t.after(() => lease.release());
     return lease;
@@ -96,7 +99,7 @@ test("W1-T12825 criterion 1: a complete start scan without the recorded start re
   const reclaimed = stepRows(fixture, "test_slot.reclaimed_quiescent");
   assert.equal(reclaimed.length, 1, "one reclaimed_quiescent line");
   assert.equal(reclaimed[0]!.coverage, "boot-start-scan");
-  assert.equal(reclaimed[0]!.reason, "no process on boot boot started at proc:155563263");
+  assert.equal(reclaimed[0]!.reason, "no live owner on boot boot with recorded start proc:155563263 and none of 1 checked process(es) carries its marker");
   assert.equal(reclaimed[0]!.processStart, "proc:155563263");
   assert.equal(reclaimed[0]!.ownerNonce, "wedged-owner");
   assert.equal(stepRows(fixture, "test_slot.owner_aged").length, 0);
@@ -124,7 +127,7 @@ test("W1-T12825 criterion 2: no-reclaim-without-start-proof keeps the hold with 
   };
   const cases: Array<{ name: string; host?: ReservedTreeProbeHost; waiter?: Partial<TestSlotOptions>; reason: RegExp }> = [
     { name: "a process has the recorded start", host: fakeHost({}, { "/proc/42/stat": stat("155563263") }),
-      reason: /process start scan: a process started at proc:155563263 is live/ },
+      reason: /recorded owner scan: incomplete: \/proc\/42 owner identity unreadable/ },
     { name: "an unreadable stat leaves the scan incomplete", host: fakeHost({}, { "/proc/42/stat": failure("EACCES") }),
       reason: /process start scan: incomplete: \/proc\/42\/stat unreadable/ },
     { name: "an unparseable stat leaves the scan incomplete", host: fakeHost({}, { "/proc/42/stat": "malformed" }),
@@ -181,15 +184,17 @@ test("W1-T12825 criterion 2: the default scan reads this kernel and keeps a hold
     const raw = readFileSync("/proc/self/stat", "utf8");
     const start = raw.slice(raw.lastIndexOf(")") + 1).trim().split(/\s+/)[19]!;
     const boot = readBootId();
+    const pidNs = readPidNamespace();
     assert.ok(boot, "this linux kernel names its boot id");
-    const fixture = slot(t, holder({ bootId: boot, processStart: `proc:${start}` }));
+    assert.ok(pidNs, "this process has a pid namespace");
+    const fixture = slot(t, holder({ bootId: boot, pidNs, pid: process.pid, processStart: `proc:${start}` }));
     const lease = fixture.acquire(fakeHost(), {
-      bootId: () => boot, processStartScan: undefined,
+      bootId: () => boot, processStartScan: undefined, recordedOwnerScan: undefined,
       pidNamespaceProbe: () => ({ state: "unknown", coverage: "pid-namespace-ended", reason: "links unreadable" }),
     });
     assert.equal(lease.outcome, "wait_bound_exceeded");
     // This process has the start, so a complete scan reads it live; an unprivileged or namespaced one is incomplete.
-    assertKept(fixture, "own start", /process start scan: (a process started at proc:[0-9]+ is live|.*(incomplete|initial pid namespace))/);
+    assertKept(fixture, "own start", /process start scan: (a process started at proc:[0-9]+ is live in the recorded namespace and pid|.*(incomplete|initial pid namespace))/);
   });
 
 test("W1-T12825 criterion 3: an ended or live namespace answer keeps priority and a changed record survives", t => {
@@ -200,12 +205,15 @@ test("W1-T12825 criterion 3: an ended or live namespace answer keeps priority an
     const fixture = slot(t);
     const lease = fixture.acquire(fakeHost(), {
       pidNamespaceProbe: () => ({ state, coverage: "pid-namespace-ended", reason: `namespace ${state}` }),
+      reservationMarkerScan: undefined,
     });
     assert.equal(lease.outcome, outcome, state);
-    assert.equal(fixture.scans(), 0, `${state}: the start scan is not consulted`);
+    // W1-T15114: from the initial namespace a LIVE answer is no longer final; the start scan and a marker scan run,
+    // and without a complete marker scan the hold is still kept.
+    assert.equal(fixture.scans(), state === "ended" ? 0 : 1, `${state}: the start scan is consulted only past a live answer`);
     const reclaimed = stepRows(fixture, "test_slot.reclaimed_quiescent");
     if (state === "ended") assert.deepEqual(reclaimed.map(row => row.coverage), ["pid-namespace-ended"]);
-    else assertKept(fixture, state, /pid namespace probe: namespace live$/);
+    else assertKept(fixture, state, /pid namespace probe: namespace live; process start scan: no live owner with recorded start proc:155563263; reservation marker scan: record boot id is not this kernel's$/);
   }
 
   for (const change of [{ heartbeatAt: new Date(NOW).toISOString() }, { ownerNonce: "replacement-owner", processStart: "proc:300" }]) {
