@@ -116,6 +116,7 @@ test("implementPromptParts: rule_headlines sits DIRECTLY AFTER doctrine — the 
   assert.deepEqual(names, [
     "doctrine",
     "rule_headlines",
+    "reviewer_rubric", // W1-T15530: the review's own rubric, stable, after the headlines
     "task_claims",
     "recon",
     "operator_notes",

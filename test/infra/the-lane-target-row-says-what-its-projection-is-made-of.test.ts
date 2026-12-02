@@ -16,8 +16,12 @@ const READING: LaneMemoryReading = {
 };
 
 test("the lane target row names the container basis and splits its base", () => {
-  const row = laneTargetPayload(laneTarget({ inFlight: 0, cpuCount: 8, memory: READING }), { mode: "enforce", fixed: 3, inFlight: 0 });
+  const row = laneTargetPayload(laneTarget({ inFlight: 0, cpuCount: 8, memory: READING }), { mode: "enforce", inFlight: 0 });
   assert.equal(row.container_basis, "memory.high");
+  // W1-T15381: an enforcing row names no fixed width, since none bounds it; a shadow row names dispatchLanes'.
+  assert.equal("fixed" in row, false);
+  const shadow = laneTargetPayload(laneTarget({ inFlight: 0, cpuCount: 8, maxLanes: 3, memory: READING }), { mode: "shadow", fixed: 3, inFlight: 0 });
+  assert.equal(shadow.fixed, 3);
   assert.deepEqual(
     [row.container_current_mib, row.container_reclaimable_mib, row.container_working_set_mib, row.container_claim_mib, row.container_daemon_typical_mib],
     [15_454, 3466, 11_988, 1295, 412],
@@ -25,7 +29,7 @@ test("the lane target row names the container basis and splits its base", () => 
 });
 
 test("an unread reading writes no container split", () => {
-  const row = laneTargetPayload(laneTarget({ inFlight: 0, cpuCount: 8, memory: { unread: "no cgroup" } }), { mode: "enforce", fixed: 3, inFlight: 0 });
+  const row = laneTargetPayload(laneTarget({ inFlight: 0, cpuCount: 8, memory: { unread: "no cgroup" } }), { mode: "enforce", inFlight: 0 });
   assert.equal("container_basis" in row, false);
   assert.equal("container_working_set_mib" in row, false);
 });

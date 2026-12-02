@@ -7,7 +7,7 @@
  * light pass could arm that PR but never refresh it. Main stayed red 55 minutes.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -195,9 +195,11 @@ function readyOverlapRoutes(): GhShimRoute[] {
   ];
 }
 
-test("W1-T7214: buildSweepLightHook presses update-branch on a ready PR main moved under", async () => {
+async function assertReadyOverlapRefresh(refusal?: string): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t7214-hook-`));
   const shim = ghShim(readyOverlapRoutes(), { kind: "t7214-gh" });
+  const ledger = join(root, "ledger.ndjson");
+  if (refusal !== undefined) shim.addRoute({ when: "update-branch", stderr: refusal, exit: 1 });
   const oldPath = process.env.PATH;
   const gitConfigIndex = Number(process.env.GIT_CONFIG_COUNT ?? "0");
   const fixtureEnv = ["RMD_GH_TRANSPORT_FLOOR", "RMD_GH_CACHE_HOME", "RMD_GH_SHARED_READ_GAP_MS",
@@ -213,7 +215,7 @@ test("W1-T7214: buildSweepLightHook presses update-branch on a ready PR main mov
   const logs: Array<{ step: string; extra?: Record<string, unknown> }> = [];
   try {
     const hook = buildSweepLightHook(
-      "o", "r", { root } as never, join(root, "ledger.ndjson"), "RUN-T7214",
+      "o", "r", { root } as never, ledger, "RUN-T7214",
       { tasks: [] } as never, (step, extra) => { logs.push({ step, extra }); },
       { loadedCodeSha: "boot-loaded-sha", isLoadedCodeAtOrAfter: () => false },
     );
@@ -222,6 +224,17 @@ test("W1-T7214: buildSweepLightHook presses update-branch on a ready PR main mov
     const updates = shim.calls().filter((call) => call.includes("pulls/7214/update-branch"));
     assert.equal(updates.length, 1, JSON.stringify(shim.calls()));
     assert.ok(updates[0]!.includes(`expected_head_sha=${HEAD.sha}`), "the update is leased to the head CI judged");
+    if (refusal !== undefined) {
+      const rows = readFileSync(ledger, "utf8").trim().split("\n")
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .filter((row) => typeof row.step === "string" && row.step.startsWith("sweep.update_branch."));
+      assert.deepEqual(rows.map((row) => row.step), [
+        "sweep.update_branch.attempted",
+        "sweep.update_branch.skipped_not_open",
+      ]);
+      assert.equal(rows[1]?.reason, "head ref deleted");
+      assert.equal(rows[1]?.error, refusal + "\n");
+    }
   } finally {
     process.env.PATH = oldPath;
     for (const [key, value] of oldFixtureEnv) {
@@ -231,6 +244,14 @@ test("W1-T7214: buildSweepLightHook presses update-branch on a ready PR main mov
     rmSync(shim.dir, { recursive: true, force: true });
     rmSync(root, { recursive: true, force: true });
   }
+}
+
+test("W1-T7214: buildSweepLightHook presses update-branch on a ready PR main moved under", async () => {
+  await assertReadyOverlapRefresh();
+});
+
+test("W1-T15400: the production light hook records GitHub's deleted head refusal", async () => {
+  await assertReadyOverlapRefresh("gh: head ref does not exist (HTTP 422)");
 });
 
 test("the production light hook refreshes an approved contract held at the old head", async () => {

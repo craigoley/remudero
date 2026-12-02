@@ -1,20 +1,20 @@
 /**
  * lib/lane-governor.ts — W1-T9097 (ADR 0007 decision C, "Parallelism adapts"): THE BUILD LANE COUNT FOLLOWS THE
- * MEMORY GOVERNOR, NOT A FIXED NUMBER. `sweep.dispatchLanes` is a fixed 3 that only a plan PR and a restart can change,
- * while ADR 0007 makes each lane cost a whole Node process more. Operator 2026-10-13: "Reduce parallelism if we need
- * to"; standing rule: no hard fixed thresholds.
+ * MEMORY GOVERNOR, NOT A FIXED NUMBER. `sweep.dispatchLanes` sets the shadow pool width. ADR 0007 makes each lane cost
+ * a whole Node process more. Operator 2026-10-13: "Reduce parallelism if we need to".
  *
- * {@link laneTarget} is the largest lane count n >= 1 whose projection stays under the onset the shadow budget judges
+ * {@link laneTarget} bounds admissions by the projected lane count under the onset the shadow budget judges
  * against (memory.high, through W1-T8472's lift-gated container basis), with the host arm likewise. The projection is
  * the shadow budget's own (host-memory-shadow.ts): the container's working set, the daemon's measured growth, every
  * in-flight tree's learned remaining claim, plus one more run tree at the learned class tail of the next build per new
  * lane. Under container pressure (its own PSI or swap-in past the thresholds, or memory.events `high` rising since the
  * previous reading) it shrinks at once; with none it grows by at most one lane per reading. Its only upper bounds are
- * the adaptive WIP bound and the CPU count: no fixed lane number.
+ * the adaptive WIP bound, the CPU bound, and the configured width in shadow.
  *
  * `sweep.laneGovernor.mode` (plan/policy.yaml) is `shadow` (shipped) or `enforce`. The daemon ledgers
  * `dispatch.lane_target` once per reading in both; only `enforce` lets it cap NEW admissions (a tick's dispatch set
- * and each lane refill). A running lane is never stopped by a lower target.
+ * and each lane refill). A pressed enforce reading with no lanes running closes admission at zero. A running lane is
+ * never stopped by a lower target.
  */
 import { readFileSync } from "node:fs";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -97,8 +97,9 @@ export interface LaneTargetInputs {
   cpuCount: number;
   /** What the CPU arm has learned (W1-T11129); absent or unlearned keeps the cap at {@link cpuCount}. */
   cpu?: LaneCpuReading;
-  /** The lane pool's size (the fixed `sweep.dispatchLanes`). Present: the target never grows past it, so a later
-   *  shed (pressure is the previous target less one) bites at once instead of first walking down from above the pool. */
+  /** The lane pool's size in shadow mode (`sweep.dispatchLanes`, the width shadow dispatches at). Present: the target
+   *  never grows past it. Enforce passes none (W1-T15381): the pool follows the target, and a shed bites at once because
+   *  pressure is taken from the lanes in flight, never only from the previous target. */
   maxLanes?: number;
 }
 
@@ -181,7 +182,9 @@ export function laneTarget(inputs: LaneTargetInputs): LaneTarget {
     const rising = memory.highEvents !== undefined && highEvents !== undefined && memory.highEvents > highEvents;
     pressed = memory.containerPressed || rising;
     if (memory.highEvents !== undefined) highEvents = memory.highEvents;
-    if (pressed) bounds.push([(prior ?? inFlight) - 1, "pressure"]);
+    // W1-T15381: a shed is one lane under the lower of the previous target and the lanes in flight, so a target that
+    // climbed past the running lanes on quiet readings admits nothing on the first pressed one.
+    if (pressed) bounds.push([Math.min(prior ?? inFlight, inFlight) - 1, "pressure"]);
     if (memory.containerBaseMib !== null && memory.containerOnsetMib !== null) {
       projectionBase = memory.containerBaseMib;
       onsetMib = memory.containerOnsetMib;
@@ -195,7 +198,9 @@ export function laneTarget(inputs: LaneTargetInputs): LaneTarget {
   if (inputs.maxLanes !== undefined && Number.isFinite(inputs.maxLanes)) bounds.push([Math.max(1, Math.floor(inputs.maxLanes)), "fixed"]);
   let [target, binding] = bounds[0]!;
   for (const [n, name] of bounds) if (n < target) [target, binding] = [n, name];
-  target = Math.max(1, target);
+  // Enforce can close admissions under pressure. An unread reading preserves that hold until a quiet reading.
+  const allowZero = inputs.maxLanes === undefined && (pressed || (unread !== undefined && prior === 0));
+  target = Math.max(allowZero ? 0 : 1, target);
   const added = Math.max(0, target - inFlight);
   return {
     target,
@@ -479,14 +484,15 @@ export function laneCpuReading(state: LaneCpuLearnerState, laneClass: string): L
   return { baselineCpus: median(state.idle), perLaneCpus: median(state.perClass[laneClass] ?? []) };
 }
 
-/** The `dispatch.lane_target` row: the target beside the fixed number it would replace. */
+/** The `dispatch.lane_target` row: the target, and in shadow the fixed `sweep.dispatchLanes` width it would replace.
+ *  An enforcing row names no fixed number (W1-T15381): none bounds it. */
 export function laneTargetPayload(
-  result: LaneTarget, context: { mode: LaneGovernorMode; fixed: number; inFlight: number },
+  result: LaneTarget, context: { mode: LaneGovernorMode; fixed?: number; inFlight: number },
 ): Record<string, unknown> {
   return {
     mode: context.mode,
     target: result.target,
-    fixed: context.fixed,
+    ...(context.fixed !== undefined ? { fixed: context.fixed } : {}),
     binding: result.binding,
     projection_mib: result.projectionMib === null ? null : Math.round(result.projectionMib),
     onset_mib: result.onsetMib === null ? null : Math.round(result.onsetMib),

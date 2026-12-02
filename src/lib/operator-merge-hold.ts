@@ -1,7 +1,10 @@
 import { gatherActorEvidence, realActorEvidenceProbe, type ActorEvidenceProbe } from "./actor-evidence.js";
 import { unknownArgError } from "./cli-args.js";
 import { appendLedger, type LedgerLine } from "./ledger.js";
-import { automergeHoldFromLedger, type AutomergeHold, type MergeHoldActor } from "./review.js";
+import {
+  automergeHoldFromLedger, FIX_HOLD_ENGAGED_STEP, FIX_HOLD_RELEASED_STEP, fixHoldFromLedger, type AutomergeHold,
+  type MergeHoldActor,
+} from "./review.js";
 import { readLedgerLines } from "./status.js";
 
 export type OperatorMergeHoldAction = "engage" | "release";
@@ -26,6 +29,9 @@ export interface OperatorMergeHoldInput {
   prNumber?: number;
   /** Optional board enrichment. The hold decision itself is scoped by prNumber, never this id. */
   taskId?: string;
+  /** W1-T15461 — `fix` holds the fix lane off one PR (`rmd merge-hold --fix`), writing `fix.hold_*` rows; omitted is the
+   *  merge hold. A fix hold always names a PR. */
+  scope?: "fix";
 }
 
 export type ParsedOperatorMergeHold =
@@ -39,12 +45,14 @@ function flagValue(args: string[], flag: string): string | undefined {
 
 /** Strict, side-effect-free parser for `rmd merge-hold`. */
 export function parseOperatorMergeHoldArgs(args: string[]): ParsedOperatorMergeHold {
-  const action = args[0];
+  const fix = args[0] === "--fix";
+  const rest = fix ? args.slice(1) : args;
+  const action = rest[0];
   if (action !== "engage" && action !== "release") {
-    return { ok: false, error: "the first argument must be `engage` or `release`" };
+    return { ok: false, error: fix ? "`--fix` must be followed by `engage` or `release`" : "the first argument must be `engage` or `release`" };
   }
 
-  const tail = args.slice(1);
+  const tail = rest.slice(1);
   const unknown = unknownArgError("merge-hold", tail, ["--pr", "--task", "--by", "--reason"], ["--confirm"]);
   if (unknown) return { ok: false, error: unknown };
 
@@ -69,6 +77,9 @@ export function parseOperatorMergeHoldArgs(args: string[]): ParsedOperatorMergeH
   if (taskId && prNumber === undefined) {
     return { ok: false, error: "--task is valid only with a PR-scoped hold (`--pr <n>`)" };
   }
+  if (fix && prNumber === undefined) {
+    return { ok: false, error: "a fix hold is per PR: `--fix` requires `--pr <n>` (the fleet's fix hold is the pause ref)" };
+  }
   if (!tail.includes("--confirm")) {
     return { ok: false, error: "--confirm is required; an unattended process cannot create a human merge hold" };
   }
@@ -82,6 +93,7 @@ export function parseOperatorMergeHoldArgs(args: string[]): ParsedOperatorMergeH
       authority: "interactive-cli",
       ...(prNumber !== undefined ? { prNumber } : {}),
       ...(taskId ? { taskId } : {}),
+      ...(fix ? { scope: "fix" as const } : {}),
     },
   };
 }
@@ -155,17 +167,22 @@ export function applyOperatorMergeHold(
 ): OperatorMergeHoldResult {
   const read = deps.readLedger ?? ((path: string) => readLedgerLines(path));
   const append = deps.appendLedger ?? appendLedger;
+  const fix = input.scope === "fix";
+  if (fix && input.prNumber === undefined) throw new Error("a fix hold is per PR: it needs a PR number");
+  const holdFrom = fix ? fixHoldFromLedger : automergeHoldFromLedger;
   const scopeProbe = input.prNumber ?? -1;
-  const scope = input.prNumber === undefined ? "the whole fleet" : `PR #${input.prNumber}`;
-  const prior = automergeHoldFromLedger(read(ledgerPath), scopeProbe);
+  const scope = `${input.prNumber === undefined ? "the whole fleet" : `PR #${input.prNumber}`}${fix ? " (fix lane)" : ""}`;
+  const prior = holdFrom(read(ledgerPath), scopeProbe);
 
   if (input.action === "release" && !prior) {
     return { action: input.action, scope, written: false };
   }
 
-  const step = input.action === "engage" ? "automerge.hold_engaged" : "automerge.hold_released";
+  const step = fix
+    ? input.action === "engage" ? FIX_HOLD_ENGAGED_STEP : FIX_HOLD_RELEASED_STEP
+    : input.action === "engage" ? "automerge.hold_engaged" : "automerge.hold_released";
   append(ledgerPath, {
-    run_id: `OPERATOR-MERGE-HOLD-${(deps.now ?? Date.now)()}`,
+    run_id: `OPERATOR-${fix ? "FIX" : "MERGE"}-HOLD-${(deps.now ?? Date.now)()}`,
     task_id: input.taskId ?? (input.prNumber === undefined ? "FLEET" : `PR-${input.prNumber}`),
     step,
     lane: "operator",
@@ -176,7 +193,7 @@ export function applyOperatorMergeHold(
     ...(input.prNumber !== undefined ? { pr_number: input.prNumber } : {}),
   });
 
-  const current = automergeHoldFromLedger(read(ledgerPath), scopeProbe);
+  const current = holdFrom(read(ledgerPath), scopeProbe);
   // An agent-cli row is audit-only: the reader must leave the standing decision exactly as it was.
   const expected = input.authority === "agent-cli"
     ? prior
