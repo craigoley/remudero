@@ -3124,7 +3124,13 @@ dump_excluded() {   # dump_excluded <file> <root>
   done
 }
 DUMP_RECEIPT="${RMD_CLEANUP_DUMP_RECEIPT:-$CLEAN_HOME/.local/state/remudero/janitor-compressed.tsv}"
-dump_receipted() { [ -f "$DUMP_RECEIPT" ] && grep -qxF -- "$1$(printf '\t')$(wc -c < "$1" | tr -d ' ')" "$DUMP_RECEIPT" 2>/dev/null; }
+# W1-T15865: the receipt is read once a pass; a packed file is sized only when its path is listed.
+DUMP_RECEIPT_TEXT=""
+dump_receipted() {
+  case "$DUMP_RECEIPT_TEXT" in *$'\n'"$1"$'\t'*) ;; *) return 1 ;; esac
+  case "$DUMP_RECEIPT_TEXT" in *$'\n'"$1"$'\t'"$(wc -c < "$1" | tr -d ' ')"$'\n'*) return 0 ;; esac
+  return 1
+}
 # W1-T15799: one walk per root (its units are the start points, 512 a walk), not two walks per unit.
 dump_walk() {   # dump_walk <root> <resumable 0|1> <unit>...
   local root="$1" only="$2" f summary_path="" bytes idle_m="$IDLE_MINUTES" keep_m=$(( DUMP_RETAIN_DAYS * 1440 ))
@@ -3144,10 +3150,11 @@ dump_walk() {   # dump_walk <root> <resumable 0|1> <unit>...
     if [ "$only" != 1 ]; then
       while IFS= read -r f; do
         [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] || continue
+        # Only a copy this janitor compressed expires: judge the receipt before any per-file check.
+        case "$f" in *.gz|*.zst) dump_receipted "$f" || continue ;; esac
         keep_container_path "$f" && continue
         dump_excluded "$f" "$root" && continue
         [ "$(owner_uid "$f")" = "$RUN_UID" ] || continue
-        case "$f" in *.gz|*.zst) dump_receipted "$f" || continue ;; esac
         summary_path="$f"
         if is_open "$f"; then log "KEEP $f: held open by a process"; continue; fi
         bytes="$(du_bytes "$f")"
@@ -3173,6 +3180,8 @@ dump_housekeeping() {
   local root unit
   local -a units
   [ -n "$DUMP_ROOTS$DUMP_RESUMABLE_ROOTS" ] || return 0
+  DUMP_RECEIPT_TEXT=""
+  if [ -f "$DUMP_RECEIPT" ]; then DUMP_RECEIPT_TEXT=$'\n'"$(cat -- "$DUMP_RECEIPT" 2>/dev/null)"$'\n'; fi
   if [ "$OPEN_OK" != 1 ]; then log "REFUSE dump housekeeping: $OPEN_FAILURE — keeping everything (fail closed)"; return; fi
   while IFS= read -r root; do
     root="${root%/}"
