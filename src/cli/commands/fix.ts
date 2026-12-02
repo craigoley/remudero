@@ -2770,7 +2770,9 @@ function assertionMessagePosition(call: CallExpression): number | undefined {
   return args.length; // Includes ifError and registered t.assert methods with no known message position.
 }
 
-function assertionStatement(node: AnyNode, parent?: AnyNode): string | undefined {
+type AssertionShape = { text: string; subject: string };
+
+function assertionStatement(node: AnyNode, parent?: AnyNode): AssertionShape | undefined {
   if (node.type !== "CallExpression" && node.type !== "MemberExpression") return undefined;
   const expect = expectRoot(node);
   if (expect && ((parent?.type === "MemberExpression" && parent.object === node) ||
@@ -2779,24 +2781,29 @@ function assertionStatement(node: AnyNode, parent?: AnyNode): string | undefined
   if (!call) return undefined;
   const message = expect ? 1 : assertionMessagePosition(call);
   if (message === undefined) return undefined;
+  const matcher = expect && node.type === "CallExpression" && node !== expect ? node.arguments : undefined;
   // Positions and literal spellings vary with formatting. Values, operators and matcher chains survive.
-  return JSON.stringify(node, (key, value) => {
+  const read = (subject: boolean) => JSON.stringify(node, (key, value) => {
     if (["start", "end", "loc", "raw"].includes(key)) return undefined;
-    if (key === "arguments" && value === call.arguments) return call.arguments.filter((_, index) => index !== message);
+    if (key === "arguments" && value === call.arguments) {
+      return call.arguments.filter((_, index) => index !== message && !(subject && !expect && index > 0));
+    }
+    if (subject && key === "arguments" && value === matcher) return [];
     return typeof value === "bigint" ? String(value) : value;
   });
+  return { text: read(false), subject: read(true) };
 }
 
-type ProofTestAssertions = { title: string; assertions: string[] };
+type ProofTestAssertions = { title: string; assertions: AssertionShape[] };
 
 function proofTestAssertions(source: string, path: string, names: readonly string[]): Map<string, ProofTestAssertions> {
   const js = /\.[cm]?ts$/.test(path) ? stripTypeScriptTypes(source, { mode: "strip" }) : source;
   const tests = new Map<string, ProofTestAssertions>();
   const occurrences = new Map<string, number>();
-  const walk = (node: AnyNode, parent: AnyNode | undefined, prefix: string, active?: string[]): void => {
+  const walk = (node: AnyNode, parent: AnyNode | undefined, prefix: string, active?: AssertionShape[]): void => {
     const statement = active && assertionStatement(node, parent);
     if (statement) active.push(statement);
-    let context: { callback: AnyNode; title: string; assertions?: string[] } | undefined;
+    let context: { callback: AnyNode; title: string; assertions?: AssertionShape[] } | undefined;
     if (node.type === "CallExpression") {
       const { callee, arguments: [label] } = node;
       const testVerb = callee.type === "Identifier" ? callee.name
@@ -2812,7 +2819,7 @@ function proofTestAssertions(source: string, path: string, names: readonly strin
         if (name !== undefined && (testVerb === "test" || testVerb === "it") && names.some(proof => title.includes(proof))) {
           const occurrence = (occurrences.get(title) ?? 0) + 1;
           occurrences.set(title, occurrence);
-          const assertions: string[] = [];
+          const assertions: AssertionShape[] = [];
           tests.set(JSON.stringify([title, occurrence]), { title, assertions });
           context.assertions = assertions;
         }
@@ -2855,8 +2862,17 @@ async function readProofAssertionRemovals(
       const after = status === "D" ? new Map<string, ProofTestAssertions>()
         : proofTestAssertions(await git(["show", `${head}:${destination}`]), destination, names);
       for (const [key, test] of before) {
-        const kept = new Set(after.get(key)?.assertions);
-        const count = test.assertions.filter(assertion => !kept.has(assertion)).length;
+        const now = after.get(key)?.assertions ?? [];
+        const kept = new Set(now.map(({ text }) => text));
+        const held = new Set(test.assertions.map(({ text }) => text));
+        // W1-T15206: a new statement on the same callee and subject (expected values dropped) sharpens one, not removes it.
+        const sharpened = now.filter(({ text }) => !held.has(text)).map(({ subject }) => subject);
+        const count = test.assertions.filter(({ text, subject }) => {
+          if (kept.has(text)) return false;
+          const at = sharpened.indexOf(subject);
+          if (at >= 0) sharpened.splice(at, 1);
+          return at < 0;
+        }).length;
         if (count > 0) removed.push({ file, test_title: test.title, count });
       }
     } catch (error) {

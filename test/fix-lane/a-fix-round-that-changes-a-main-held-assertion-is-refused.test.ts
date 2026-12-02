@@ -325,7 +325,7 @@ test("W1-T15553 criterion 3: a proof added to an existing test file exempts only
   // The #21444 review's case: the neighbour's main-held assertion is rewritten in the file that holds the proof.
   put(TEST_FILE, REWRITTEN + proofTest);
   assert.equal(await readAssertionDropRefusal(repo.dir, merged, undefined, proofs), refusal);
-  // The proof's own test may be sharpened.
+  // The proof's own assertion may be sharpened.
   put(TEST_FILE, BEFORE + proofTest.replace("proven(), 1", "proven(), 2"));
   assert.equal(await readAssertionDropRefusal(repo.dir, merged, undefined, proofs), undefined);
   // Without the proof, the same sharpening is a main-held change and is refused (positive control).

@@ -143,6 +143,9 @@ test("W1-T15332 criterion 2: adding, moving, rewording messages, and editing an 
       .replace("check rejects the bad input", "expected TypeError")
       .replace("valid input passes the check", "expected no error with valid input")],
     ["unproven", before.slice(0, unproven) + before.slice(unproven + `  ${assertion}\n`.length)],
+    // W1-T15206: the PR's own proof may be sharpened; the same subject is still asserted.
+    ["sharpen the expected value", before.replace("deferrals(rows).length, 0,", "deferrals(rows).length, 1,")
+      .replace('not.toBe("pending")', 'not.toBe("queued")')],
   ] as const) {
     const result = await round(t, after, "worker");
     assert.deepEqual(result.pushed, [result.local], label);
@@ -152,6 +155,14 @@ test("W1-T15332 criterion 2: adding, moving, rewording messages, and editing an 
   const partial = await round(t, moved, "scope");
   assert.deepEqual(partial.pushed, [partial.local], JSON.stringify(partial.rows));
   assert.equal(partial.remote, partial.local);
+});
+
+test("a sharpened assertion keeps its subject; one whose subject changes is a removal", async (t) => {
+  const result = await round(t, before.replace("deferrals(rows).length, 0,", "deferrals(rows).length, 1,")
+    .replace("assert.ok(dispatched);", "assert.ok(true);"), "worker");
+  assert.deepEqual(result.pushed, []);
+  const refusal = result.rows.find((row) => row.step === "fix.commit_refused");
+  assert.deepEqual([refusal?.reason, refusal?.test_title, refusal?.count], ["assertion-removed", title, 1]);
 });
 
 test("a missing task acceptance snapshot is recorded and the round still pushes", async (t) => {
