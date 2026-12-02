@@ -33562,6 +33562,11 @@ async function runSweepPinned(
     try {
       const reviewAttemptId = `review-PR${job.pr.prNumber}-${randomUUID()}`;
       const hostGapSkips = hostGapReviews.get(job.reviewKey);
+      // W1-T15773: the row records the key and the expedite flag the full order ranked this head on, so its
+      // eligible-to-admitted wait reads from this one row. An unparseable key records no wait.
+      const queuedAt = fullQueuedAt(job.pr) ?? job.pr.createdAt;
+      const queuedMs = Date.parse(queuedAt ?? "");
+      const admittedMs = deps.now?.() ?? systemClock.now();
       // W1-T11729: a restore is no admitted review, so it never counts toward the per-input admission backstop.
       if (reviewMode.kind !== "restore") appendLine(deps.ledgerPath, {
         run_id: deps.runId,
@@ -33580,6 +33585,8 @@ async function runSweepPinned(
         ...(job.pr.reviewPendingOwnerGone === "inconclusive-load" || job.pr.reviewPendingOwnerGone === "sandbox-start-failed"
           ? { prior_cause: job.pr.reviewPendingOwnerGone } : {}),
         surface: deps.repairAdmissionSurface ?? "full",
+        expedited: reviewIsExpedited(job.pr),
+        ...(Number.isNaN(queuedMs) ? {} : { queued_at: queuedAt, wait_ms: Math.max(0, admittedMs - queuedMs) }),
         observation_version: 1,
       });
       if (deps.detachReviewWait) {
