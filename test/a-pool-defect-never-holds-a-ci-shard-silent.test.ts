@@ -349,3 +349,51 @@ test("a hung test under the fast-tier bound fails BY NAME and the run ends, in a
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/** Pipes `command` into a reader that takes nothing for `pauseMs`, then everything; returns its exit and what arrived. */
+function behindStalledReader(dir: string, argv: string[], env: NodeJS.ProcessEnv, pauseMs: number): { status: number; out: string } {
+  const out = join(dir, "reader.out");
+  const run = spawnSync("bash", ["-c", `"$@" 2>/dev/null | (sleep ${pauseMs / 1000}; cat) > ${JSON.stringify(out)}; exit "\${PIPESTATUS[0]}"`, "bash", ...argv], {
+    cwd: dir, env, encoding: "utf8", timeout: 60_000 });
+  assert.equal(run.signal, null, run.stderr);
+  return { status: run.status ?? -1, out: readFileSync(out, "utf8") };
+}
+
+test("W1-T15754 criterion 1: the fast-tier setup makes the node --test runner's own piped stdout blocking, so an exit keeps every queued byte", () => {
+  // The runner has no NODE_TEST_CONTEXT. Without blocking writes, process.exit() drops what the stalled reader has
+  // not taken: about 64 KB arrive of 200 KB. With them, each write waits for the reader and END arrives.
+  const setupArg = tiers.fastTierHangBoundArgs!({}).find((arg) => arg.startsWith("--import=data:"));
+  assert.ok(setupArg, "the fast tier carries its stdout setup");
+  const dir = scratchDir("runner-stdout");
+  try {
+    const { status, out } = behindStalledReader(dir,
+      [process.execPath, setupArg, "-e", 'process.stdout.write("x".repeat(200000) + "\\nEND\\n"); process.exit(3);'], nestedEnv(), 500);
+    assert.equal(status, 3, "the writer's own exit status is kept");
+    assert.match(out, /^END$/m, `the last line reached the reader (${out.length} bytes arrived)`);
+    assert.equal(out.length, 200005);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a pooled fast-tier run behind a stalled reader keeps its final failing verdict, its footer and a non-zero exit", () => {
+  const dir = scratchDir("runner-tap");
+  const file = join(dir, "last-fails.test.mjs");
+  writeFileSync(file, [
+    'import test from "node:test";',
+    'for (let i = 0; i < 450; i++) test(`r${i} ${"x".repeat(200)}`, () => {});',
+    'test("final failing verdict", () => { throw new Error("deliberate"); });',
+    "",
+  ].join("\n"));
+  try {
+    for (let run = 0; run < 3; run += 1) {
+      const { status, out } = behindStalledReader(dir, [process.execPath, "--test", "--test-reporter=tap", "--test-reporter-destination=stdout",
+        ...tiers.fastTierHangBoundArgs!({}), pool.POOL_ISOLATION_FLAG, file], nestedEnv(), 1500);
+      assert.notEqual(status, 0, `run ${run}: the failing run keeps a non-zero exit`);
+      assert.match(out, /^not ok \d+ - final failing verdict$/m, `run ${run}: the final verdict reached the reader`);
+      assert.match(out, /^# fail 1$/m, `run ${run}: the footer reached the reader`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -84,14 +84,17 @@ export function fastTierHangBoundArgs(manifest) {
   return [`--test-timeout=${thresholdMs * FAST_TIER_TEST_TIMEOUT_FACTOR}`, "--test-force-exit", forceExitChildStdoutSetupArg()];
 }
 
-/** The `--import` that switches a file child's piped stdout to blocking writes, so `--test-force-exit` cannot drop the
- *  child's last results before they reach the runner. Both tiers force-exit, so both carry it. */
+/** The `--import` that switches piped stdout to blocking writes in a file child AND in the `node --test` runner
+ *  itself, so `--test-force-exit` drops neither the child's last results before they reach the runner nor the
+ *  runner's last verdicts and `# tests` footer before they reach its reader. Both tiers force-exit, so both carry it. */
 export function forceExitChildStdoutSetupArg() {
   // Node 24 force-exits file children before their asynchronous result pipe drains. The v8
   // reporter uses stdout; blocking writes preserve its final results and per-file summary.
-  // A child with file-backed or ignored stdout has no libuv handle; those writes are already
+  // W1-T15754: the runner (no NODE_TEST_CONTEXT) force-exits the same way, with its TAP still queued for a
+  // reader that fell behind (nodejs/node#64833); a pooled fast shard lost its footer and 19 verdicts so.
+  // A process with file-backed or ignored stdout has no libuv handle; those writes are already
   // synchronous. Only piped stdout needs its handle switched to blocking mode.
-  const childSetup = 'if (process.env.NODE_TEST_CONTEXT === "child-v8") process.stdout._handle?.setBlocking?.(true);';
+  const childSetup = 'if (process.env.NODE_TEST_CONTEXT === "child-v8" || process.env.NODE_TEST_CONTEXT === undefined) process.stdout._handle?.setBlocking?.(true);';
   return `--import=data:text/javascript,${encodeURIComponent(childSetup)}`;
 }
 
