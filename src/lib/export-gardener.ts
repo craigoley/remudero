@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, join, posix } from "node:path";
 
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
@@ -185,28 +185,70 @@ export function exportDeclarationSpan(text: string, name: string): { start: numb
   return { start, end };
 }
 
+/** One export whose references {@link referencesOutside} reads. */
+export interface ReferenceTarget { file: string; name: string; span: { start: number; end: number } }
+
+const REFERENCE_PATHSPEC = ["--", ".", ":(exclude)*.md", ":(exclude)plan/**"];
+
 /**
- * Every place `git grep` finds `name` as a whole word in `root`'s tracked files, outside its own
- * declaration span — code, tests, scripts, JSON registries, string lookups. Only prose (`*.md` and
- * the plan) is not read. A grep that fails is reported as a reference, so an unreadable tree keeps
- * every export.
+ * For each target, every place its name stands as a whole word in `root`'s tracked files, outside
+ * its own declaration span — code, tests, scripts, JSON registries, string lookups. Only prose
+ * (`*.md` and the plan) is not read. One target is read by `git grep -w -F`. W1-T15735: several are
+ * read in one pass over `git ls-files`, a token set lookup per line (binary files skipped, as `-I`
+ * does), since one `git grep -f` of thousands of names grows past a grep per name (2,000 names:
+ * 109 s, measured 2026-12-02). A token equal to a name is a whole-word match `git grep -w` also
+ * finds; a name only `-w` sees (beside a `$`) reads as unreferenced, which the caller's single-name
+ * read confirms. A failed read is a reference of every target, so an unreadable tree keeps every
+ * export.
  */
-export function referencesOutside(root: string, file: string, name: string, span: { start: number; end: number }): string[] {
-  const r = spawnSync("git", ["-C", root, "grep", "-n", "-w", "-F", "-I", "-e", name, "--", ".", ":(exclude)*.md", ":(exclude)plan/**"], {
-    encoding: "utf8",
-    maxBuffer: 1 << 26,
-  });
-  if (r.status === 1) return [];
-  if (r.status !== 0) return [`git grep failed (${r.status ?? r.signal}): ${String(r.stderr).trim()}`];
-  return r.stdout
-    .split("\n")
-    .filter(Boolean)
-    .filter((hit) => {
-      const m = /^(.*?):(\d+):/.exec(hit);
-      if (!m || m[1] !== file) return true;
-      const line = Number(m[2]) - 1;
-      return line < span.start || line > span.end;
-    });
+export function referencesOutside(root: string, targets: readonly ReferenceTarget[]): string[][] {
+  if (targets.length === 0) return [];
+  const one = targets.length === 1 ? targets[0]! : undefined;
+  const args = ["-C", root, ...(one ? ["grep", "-n", "-w", "-F", "-I", "-e", one.name] : ["ls-files", "-z"]), ...REFERENCE_PATHSPEC];
+  const r = spawnSync("git", args, { encoding: "utf8", maxBuffer: 1 << 28 });
+  if (one && r.status === 1) return [[]];
+  if (r.status !== 0) {
+    const failed = `git ${args[2]} failed (${r.status ?? r.signal}): ${String(r.stderr).trim()}`;
+    return targets.map(() => [failed]);
+  }
+  const hits = one ? singleNameHits(r.stdout, one.name) : tokenHits(root, r.stdout, new Set(targets.map((t) => t.name)));
+  return targets.map((t) => (hits.get(t.name) ?? [])
+    .filter((h) => h.file !== t.file || h.line < t.span.start || h.line > t.span.end)
+    .map((h) => h.hit));
+}
+
+type NameHit = { hit: string; file: string; line: number };
+
+function singleNameHits(stdout: string, name: string): Map<string, NameHit[]> {
+  const rows: NameHit[] = [];
+  for (const hit of stdout.split("\n")) {
+    const m = /^(.*?):(\d+):/.exec(hit);
+    if (m) rows.push({ hit, file: m[1]!, line: Number(m[2]) - 1 });
+  }
+  return new Map([[name, rows]]);
+}
+
+function tokenHits(root: string, lsFiles: string, names: ReadonlySet<string>): Map<string, NameHit[]> {
+  const out = new Map<string, NameHit[]>();
+  for (const file of lsFiles.split("\0").filter(Boolean)) {
+    const path = join(root, file);
+    // `git grep` reads neither a submodule nor a symlink's target directory: only regular files are read.
+    // A path gone since ls-files and a non-regular entry are both unread, as git grep leaves them.
+    const entry = statSync(path, { throwIfNoEntry: false });
+    if (entry === undefined || !entry.isFile()) continue;
+    const bytes = readFileIfExists(path);
+    if (bytes === undefined || bytes.includes("\0")) continue;
+    const lines = bytes.split("\n");
+    for (const [line, text] of lines.entries()) {
+      for (const [token] of text.matchAll(/[A-Za-z0-9_$]+/g)) {
+        if (!names.has(token)) continue;
+        const rows = out.get(token) ?? [];
+        rows.push({ hit: `${file}:${line + 1}:${token}`, file, line });
+        out.set(token, rows);
+      }
+    }
+  }
+  return out;
 }
 
 /** Remove the span, and one blank line beside it so no run of blank lines is left. */
@@ -270,22 +312,33 @@ export function exportInventory(repoRoot: string, stateDir: string): ExportInven
 
 /** Up to {@link EXPORT_GARDEN_BATCH} exports reported twice, never proposed before, whose
  *  declaration reads whole and whose name grep finds nowhere else in `repoRoot`. */
-export function exportGardenCandidates(inv: ExportInventory, repoRoot: string): ExportGardenAction[] {
+export function exportGardenCandidates(inv: ExportInventory, repoRoot: string, references: typeof referencesOutside = referencesOutside): ExportGardenAction[] {
   const proposed = new Set(inv.record.deletions.map((d) => d.id));
-  const out: ExportGardenAction[] = [];
+  const eligible: Array<ReferenceTarget & { id: string }> = [];
   for (const id of inv.twice) {
-    if (out.length >= EXPORT_GARDEN_BATCH) break;
     const found = parseSymbolFinding(id);
     if (!found || proposed.has(id) || !found.file.startsWith("src/lib/") || !found.file.endsWith(".ts")) continue;
     const path = join(repoRoot, found.file);
     if (!existsSync(path)) continue;
     const span = exportDeclarationSpan(readFileSync(path, "utf8"), found.name);
-    if (!span || referencesOutside(repoRoot, found.file, found.name, span).length > 0) continue;
+    if (span) eligible.push({ id, ...found, span });
+  }
+  // W1-T15735: one read of every name drops each export it finds referenced (a hit is a real
+  // whole-word match); a survivor is confirmed alone by `git grep`, so a match the batched read
+  // cannot see never deletes an export.
+  const all = eligible.length > 1 ? references(repoRoot, eligible) : undefined;
+  const out: ExportGardenAction[] = [];
+  for (const [k, found] of eligible.entries()) {
+    if (out.length >= EXPORT_GARDEN_BATCH) break;
+    if (all !== undefined && all[k]!.length > 0) continue;
+    if (references(repoRoot, [found])[0]!.length > 0) continue;
+    const { id, file, name } = found;
     out.push({
       class: "delete-unreferenced-export",
-      target: `${found.file}#${found.name}`,
+      target: `${file}#${name}`,
       id,
-      ...found,
+      file,
+      name,
       scannedAt: inv.generatedAt ?? "unknown",
       reason: `Reported unreferenced by ${EXPORT_GARDEN_SIGHTINGS} adoption scans in a row; grep finds its name nowhere outside its own declaration.`,
     });
@@ -348,7 +401,7 @@ export function applyExportDeletions(
     const text = readFileIfExists(path);
     if (text === undefined) continue;
     const span = exportDeclarationSpan(text, a.name);
-    if (!span || referencesOutside(root, a.file, a.name, span).length > 0) continue;
+    if (!span || referencesOutside(root, [{ file: a.file, name: a.name, span }])[0]!.length > 0) continue;
     let tests: string | undefined;
     try {
       tests = readFileIfExists(testsPath);
