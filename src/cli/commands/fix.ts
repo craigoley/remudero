@@ -5344,7 +5344,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const roundId = `${opts.runId}${mergeMarker}:${attempt + retriggers}:${systemClock.now()}`;
     const shadowRound: FixLearningsRound = { run_id: opts.runId, task_id: opts.taskId, pr_number: prNumber,
       pr_url: opts.prUrl, round_id: roundId, attempt, round, head_sha: null };
-    // W1-T14138: only the reds THIS round's prompt carries; `currentCiFailures` outlives a green CI.
+    // W1-T14138: only the reds THIS round's prompt carries.
     const recordFixLearningsShadow = () => deps.log("fix.learnings_shadow", fixLearningsShadowFields(shadowRound, {
       config: opts.config, repo: opts.reviewBase.repo, failures: priorCiFailures ?? [], review: evidence.review,
     }));
@@ -6925,6 +6925,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       return undefined; // The next judgment sees the refreshed red set and this round's finding.
     }
 
+    currentCiFailures = [];
     // W1-T106: green CI proves the merge ref computes, so merge mode ends (a named red ends it above, #10787).
     currentMergeConflict = undefined;
 
