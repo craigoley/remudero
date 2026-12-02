@@ -70,8 +70,12 @@ export const DEFAULT_LEDGER_COMPACTION_TRIGGER: LedgerCompactionTrigger = {
 
 export interface LedgerCompactionDecision {
   fire: boolean;
-  /** True whenever the corpus exceeds either safety bound, including while the bounded compactor
-   * is cooling down. Consumers that would materialize the full union must defer on this signal;
+  /** True whenever the corpus exceeds either compaction trigger, including while the bounded compactor
+   * is cooling down. It is a MEASUREMENT for the ledger line, not a deferral: no reader consults it.
+   * MEASURED 2026-11-18..12-02 (W1-T15786): archive bytes on disk grew 927 MB to 1,438 MB while the
+   * daemon's daily max heap stayed 3.4-4.25 GiB with zero heap aborts, because union reads stream one
+   * buffer at a time (W1-T3335), so bytes on disk no longer predict the 2026-09-10 abort. A reader whose
+   * window reaches history the host no longer holds learns it from the cold index (W1-T15785), not here.
    * `fire` alone means only that THIS tick may run one bounded compaction window. */
   overBound: boolean;
   /** Why, in the words the ledger line will carry. ALWAYS populated — a decision with no reason is
