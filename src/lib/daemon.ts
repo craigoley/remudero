@@ -210,7 +210,7 @@ import {
   OPS_CATALOG_OUTCOMES, opsCatalogRefusalStage, readOpsCatalogSnapshotAsync, type OpsCatalogApi, type OpsCatalogOutcome, type OpsCatalogShadowInput,
   type OpsCatalogTarget,
 } from "./ops-catalog-source.js";
-import { GhJsonUnreadableResponseError, takeGhPaceLoopWaits, takeGhReadCadenceTally, type GhReadCadenceTally } from "./github-transport.js";
+import { ghJsonAsync, GhJsonUnreadableResponseError, takeGhPaceLoopWaits, takeGhReadCadenceTally, type GhReadCadenceTally } from "./github-transport.js";
 import { watchReadBrokerHeartbeat, type ReadBrokerWatchState } from "./gh-read-broker-watch.js";
 // Type-only: retro.ts owns this shape, so the two hooks below never re-declare it (W1-T160).
 import type { RetroTriggerDecision } from "./retro.js";
@@ -229,7 +229,8 @@ import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUni
 import { CONFLICT_GARDEN_ACT, CONFLICT_GARDEN_TIERS, CONFLICT_GARDEN_VERIFIED,
   conflictGardenGovernorVerdict, type ConflictGardenTier } from "./conflict-gardener-governor.js";
 import { conflictGardenPass } from "./garden-registry.js";
-import { DISPATCH_PICK_SCORED_STEP, isDispatchPickWait, queueDispatchRunStarts } from "./ledger.js";
+import { deriveLedgerActor, DISPATCH_PICK_SCORED_STEP, isDispatchPickWait, queueDispatchRunStarts } from "./ledger.js";
+import { liveReviewReasonsMirrorPorts, mirrorReviewReasons, REVIEW_REASONS_MIRROR_FAILED_STEP } from "./review-reasons-mirror.js";
 import { reportRetirableWorktrees, type WorktreeRetireOptions } from "./worktree-retire.js";
 import { createGateObservationState, observeGate } from "./gate-observations.js";
 import { getHeapStatistics } from "node:v8";
@@ -2127,6 +2128,9 @@ export interface DaemonDeps {
    *  poll iteration. Why: an entry captured while landing was unavailable, or on a host that never
    *  captures again, is otherwise stranded off origin/main forever (W1-T530, ratifies P22). */
   sweepFeedbackLanding?: () => Promise<LandFeedbackResult> | LandFeedbackResult;
+  /** W1-T15465: one pass of the review-reasons mirror. Omitted: the live mirror in a live process, none under test;
+   *  `null` turns it off. Never awaited by the tick. */
+  mirrorReviewReasons?: (() => Promise<unknown>) | null;
   /** Reads whether the repo's GitHub-side security capabilities are on, at most once a day, returning
    *  only findings that changed since the recorded baseline — empty otherwise, including on an
    *  unreadable read, never a false all-clear. A finding is a ledger row, never a gate (W1-T1040). */
@@ -8619,6 +8623,21 @@ export async function runDaemon(
       }
     }
   });
+  // W1-T15465: each posted review's verbatim reasons mirrored to the private plan repository's review-reasons branch.
+  // Started beside the tick's sweeps and never awaited by the tick: one pass at a time, and a pass that fails or throws
+  // changes nothing the daemon does. Omitted: the live mirror in a live process, none under test; `null` turns it off.
+  const reviewReasonsStateDir = deps.fleetLane?.stateDir ?? deps.plainBackfill?.stateDir;
+  const reviewReasonsPass = deps.mirrorReviewReasons === undefined
+    ? (reviewReasonsStateDir === undefined || deriveLedgerActor() === "test" ? undefined
+      : () => mirrorReviewReasons(liveReviewReasonsMirrorPorts(reviewReasonsStateDir, { gh: (args) => ghJsonAsync(args), clock: daemonClock, log })))
+    : deps.mirrorReviewReasons ?? undefined;
+  let reviewReasonsInFlight: Promise<unknown> | undefined;
+  const startReviewReasonsMirror = (): void => {
+    if (reviewReasonsPass === undefined || reviewReasonsInFlight !== undefined) return;
+    reviewReasonsInFlight = Promise.resolve().then(reviewReasonsPass)
+      .catch((e: unknown) => log(REVIEW_REASONS_MIRROR_FAILED_STEP, { error: String((e as Error)?.message ?? e) }))
+      .finally(() => { reviewReasonsInFlight = undefined; });
+  };
   const retroCompanions = deps.checkRetroTrigger as (RetroCheckCompanions & object) | undefined;
   const retroGate: RetroCheckCompanions = {
     projectRetroReadCost: deps.projectRetroReadCost ?? retroCompanions?.projectRetroReadCost,
@@ -9471,6 +9490,7 @@ export async function runDaemon(
     cycleStage("tick_sweeps");
     if (cadencesThisTick) await tickSweeps.run();
     else if (tickSweepsWired) tickSweeps.owe();
+    if (cadencesThisTick) startReviewReasonsMirror();
     cycleStage("read_only_rungs");
 
     if (cadencesThisTick) {
