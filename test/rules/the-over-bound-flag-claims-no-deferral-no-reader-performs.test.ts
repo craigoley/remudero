@@ -17,13 +17,11 @@ function sourceFiles(dir: string): string[] {
   });
 }
 
-test("W1-T15786 the overBound doc comment records a measurement and promises no deferral", () => {
+test("W1-T15786 the overBound doc comment records a measurement and no source module reads the flag", () => {
   const text = readFileSync(RUNG, "utf8");
   assert.match(text, /It is a MEASUREMENT for the ledger line, not a deferral: no reader consults it\./);
   assert.doesNotMatch(text, /must defer on this signal/);
-});
-
-test("W1-T15786 no source module outside the rung reads overBound, so the comment's claim holds", () => {
+  // The comment's claim "no reader consults it" holds only while no module outside the rung reads the flag.
   const files = sourceFiles(join(REPO_ROOT, "src"));
   assert.ok(files.length > 100, `positive control: expected the src/ walk to see the corpus, saw ${files.length} files`);
   const readers = files
