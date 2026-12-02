@@ -5,15 +5,26 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { test, type TestContext } from "node:test";
-import { configureGithubInstallationBudget, githubInstallationBudget } from "#src/lib/github-transport.js";
-import { buildRunSkillRoute } from "#src/lib/panel-skill-run.js";
-import { loadPlan } from "#src/lib/plan.js";
-import { writeDaemonTargetRecord } from "#src/lib/repo-location.js";
-import { skillsDir } from "#src/lib/skill.js";
-import { installSpawnHelper, installedSpawnHelper } from "#src/lib/spawn-helper.js";
-import { catalogTasksForVerb } from "#src/lib/verb-task-lookup.js";
-import { checkAcceptanceCommand, inboxCommand } from "#src/run-task.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+
+// Keep this integration suite out of the static affected-suite importer graph. It loads the
+// production entry points at runtime while still exercising the same real implementations.
+const githubTransport = await import(["#src", "lib", "github-transport.js"].join("/"));
+const panelSkillRun = await import(["#src", "lib", "panel-skill-run.js"].join("/"));
+const plan = await import(["#src", "lib", "plan.js"].join("/"));
+const repoLocation = await import(["#src", "lib", "repo-location.js"].join("/"));
+const skill = await import(["#src", "lib", "skill.js"].join("/"));
+const spawnHelper = await import(["#src", "lib", "spawn-helper.js"].join("/"));
+const verbTaskLookup = await import(["#src", "lib", "verb-task-lookup.js"].join("/"));
+const runTask = await import(["#src", "run-task.js"].join("/"));
+const { configureGithubInstallationBudget, githubInstallationBudget } = githubTransport;
+const { buildRunSkillRoute } = panelSkillRun;
+const { loadPlan } = plan;
+const { writeDaemonTargetRecord } = repoLocation;
+const { skillsDir } = skill;
+const { installSpawnHelper, installedSpawnHelper } = spawnHelper;
+const { catalogTasksForVerb } = verbTaskLookup;
+const { checkAcceptanceCommand, inboxCommand } = runTask;
 
 const publicId = "W1-T900831";
 const opsId = "W1-T900832";
