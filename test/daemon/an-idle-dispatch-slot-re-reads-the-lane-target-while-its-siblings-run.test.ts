@@ -186,7 +186,7 @@ test("W1-T13695 criterion 2: each in-flight ticker interval reads the target onc
   await h.end();
 });
 
-test("W1-T13695 criterion 3: a grow is held to the reading's target and to laneCount", async () => {
+test("W1-T13695 criterion 3: a grow is held to the reading's target", async () => {
   const h = await harness({ fits: 1 });
   h.state.fits = 3;
   await h.poll();
@@ -198,10 +198,11 @@ test("W1-T13695 criterion 3: a grow is held to the reading's target and to laneC
     { lane: 1, target: 2, in_flight: 1, task: "B" },
     { lane: 2, target: 3, in_flight: 2, task: "C" },
   ]);
+  // W1-T15381: under enforce the pool follows the target past laneCount (sweep.dispatchLanes), still one lane a reading.
   h.state.fits = 6;
   await h.poll();
-  assert.deepEqual(targets(h.steps).at(-1), [3, 3], "the reading is held to laneCount, so a later shed bites at once");
-  assert.deepEqual(h.started, ["A", "B", "C"], "no lane past laneCount starts");
+  assert.deepEqual(targets(h.steps).at(-1), [4, 3], "the growth bound, not laneCount, holds a host arm of 6 to 4");
+  assert.deepEqual(h.started, ["A", "B", "C", "D"], "a fourth lane starts past laneCount's three");
   await h.end();
 });
 
@@ -350,6 +351,31 @@ test("W1-T13695: the lane pool offers only a lane it never started, and only whi
   assert.deepEqual(outcome.settled.map((s) => s.status), ["fulfilled", "fulfilled"]);
   assert.deepEqual(control.unstarted!(3), [], "a settled pool offers nothing");
   assert.equal(control.offer!(2, async () => ({ id: "C" })), false);
+});
+
+test("an offered lane stays owned while a refused proposal is reselected", async () => {
+  const running = deferred<string>();
+  const replacement = deferred<{ id: string }>();
+  const started: string[] = [];
+  const control: LanePoolControl<string, { id: string }> = { readmit: () => replacement.promise };
+  const pool = runLanePool([{ id: "A" }], id => {
+    started.push(id);
+    return id === "A" ? running.promise : Promise.resolve(id);
+  }, () => undefined, undefined, task => task.id !== "revoked", undefined, control);
+  try {
+    assert.equal(control.offer!(1, async () => ({ id: "revoked" })), true);
+    await settle();
+    assert.deepEqual(control.unstarted!(3), [2]);
+    assert.equal(control.offer!(1, async () => ({ id: "duplicate" })), false);
+    replacement.resolve({ id: "public" });
+    await settle();
+    assert.deepEqual(started, ["A", "public"]);
+    assert.deepEqual(control.unstarted!(3), [2]);
+  } finally {
+    replacement.resolve({ id: "public" });
+    running.resolve("A");
+    await pool;
+  }
 });
 
 test("W1-T13695: a rejected offer closes the pool's starts as an external fault", async () => {

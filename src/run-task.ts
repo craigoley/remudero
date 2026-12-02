@@ -1,6 +1,6 @@
 import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementAction, type ImprovementPlanReceipt } from "./lib/improvement-thread.js";
 import { fileEligibleFollowups, followupFilingPresentation, type FollowupFinalizer } from "./lib/followup-filing.js";
-import { compositionHoldEdge, findTaskInCatalogs, catalogTaskContract, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
+import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
 import type { OpsCatalogApi } from "./lib/ops-catalog-source.js";
 import { operatorReleaseContractChanged, operatorReleasePin, qualifyReleaseEvidence, readReleaseLedgerLines, releaseContractPins, type ReleaseEvidence } from "./lib/operator-release.js";
 import {
@@ -418,7 +418,7 @@ import { flowGardenSpec } from "./lib/flow-remedy-gardener.js";
 import { FIX_LANE_WINDOW_MS, fixLaneGardenSpec, readOperatorInterventions, type FixLaneSources, type InterventionRead } from "./lib/fix-lane-gardener.js";
 import { conflictedFilePaths, hotFileGardenSpec, readMainHistory, type HotFileGardenSources } from "./lib/hot-file-gardener.js";
 import {
-  gardenFamilyRecord, ledgerCorpusSpan, machineJudgeFoundWork, machineJudgeInputsAsync, machineJudgePlanSource, mechanicalDecisions, operatorRulingTimes, readOperatorReleaseRecords,
+  gardenFamilyRecord, ledgerCorpusSpan, machineSplitChildJudge, machineJudgeFoundWork, machineJudgeInputsAsync, machineJudgePlanSource, mechanicalDecisions, operatorRulingTimes, readOperatorReleaseRecords,
   recordOperatorRelease, runMachineFilingJudge, unionTaskActivity, type MachineJudgePorts, type MechanicalPort,
 } from "./lib/machine-filing-judge.js";
 import { countRounds, countStepRows, filingEvidenceOf, type SymptomReading } from "./lib/mechanical-rulings.js";
@@ -726,6 +726,9 @@ import {
   realEscalationJudge,
   configureEscalationTriage,
   triageExistingEscalation,
+  escalationForExistingIssue,
+  pendingAutoResolveHandoffs,
+  retryAutoResolveHandoff,
   applyDefaultAnswer,
   shouldApplyDefault,
   defaultAnswerWindowMs,
@@ -1943,6 +1946,7 @@ import {
 } from "./lib/github-posture.js";
 import { validateWorkerSettingsFile } from "./lib/settings.js";
 import { readCatalogStatusContext, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, classifyGhFailure, createDispatchBreakerCache, deriveStatus, dispatchesWithoutNewOwnedPr, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
+import { fleetAnswerAtHead, recordFleetAnswer } from "./lib/sweep.js";
 import { readyDraftPullRequest, readTaskContractAtHeadViaGit, withCodeqlAlertEvidence, CODE_SCANNING_FALSE_POSITIVE_STEP, DEFAULT_SWEEP_POLICY, decideRedBaseRefresh, isCiHarnessPath, prAddedLinesFromPullFiles, failingSourceFilesFromCiFailures, failingTestFilesFromCiFailures, projectMergedTaskCandidates, actionableGateFailuresFromReasons, armOutcomeArmed, dispatchFixSpent, checkCostGovernor, checkMemoryGovernor, installedSlackReclaim, reclaimBeforeHold, type SlackReclaim, checkQueueGovernor, expeditePastWipHistoryReader, productionFixPressure, deriveQueueGovernorTrailingFlow, isFleetOwnedRunBranch, splitOpenPrOwnership, checksStateFromRollup, checksPendingSinceFromRollup, CI_GATE_CHECK_NAME, supersededRedsNowPassing, dedupeRollupByLatestAttempt, deriveDayCostUsd, deriveDayUnpricedRows, deriveDisposition, diffCoverageReport, fixCeilingInForce, fixDispatchBudget, fixRoundTally, buildFixProgressInput, flakeClaimsForHead, isBlockedCi, listRetirableEscalationIssues, listRetirableEscalationIssuesAsync, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, indexEscalationTriageHistory, type EscalationTriageHistoryReader, type EscalationTriageSlice, logCostGovernorDeferral, logMemoryObservation, logQueueGovernorDeferral, renderClarificationQuestion, renderSweepSummary, type SweepSummary, REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, runCreditBackfill, closedPrFromRef, closedPrLookup, runPrTerminalReconcile, type PrTerminalReconcileSummary, runEscalationReconcile, runStaleEscalationRejudge, buildStaleEscalationRejudgePrompt, type StaleEscalationRejudgeCandidate, runPostFixReverification, runSweep, runSweepLightPass, runLightPassReadyRefresh, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, withFullSweepRepairAdmission, redQualityGateNames, stillRedRequiredNames, terminalStateReason, toQuestionEntry, usableInstrumentEntanglementPaths, type ActionableGateFailure, type ArmedStalledPr, type CiFailure, type ClarificationQuestion, type CostGovernorResult, type EscalationReconcileSummary, type FixClass, type FixDispatchEvidence, type FixOwnerResidue, type FixDispatchSnapshot, type FixSuperseded, type LiveStateResult, type MemoryGovernorResult, type MergeConflictEvidence, type OpenPrView, type PlanScopedFixRoundInput, type ReviewDispatchMode, type ReviewReuseInputs, type RollupCheckEntry, type PostFixReverificationSummary, type ProofDiscriminationEvidence, type QueueGovernorResult, type RedBaseRefreshFacts, type PostReviewStallVerdict, type RepairFilingCapture, type Disposition, type SweepDeps, type SweepPolicy, type UpdateBranchOutcome, type UncreditableHeadReason, ABSENT_REPUSH_CAP, DEFAULT_FIX_CLASSES, buildSweepEffects as buildSweepEffectsFromLib, checkJobId, RATIFIED_BASELINE_RATCHET_REPAIRS, currentPlanIneligibilityReason, defaultSweepGhRun, dispatchFixCatchOutcome, discriminateReviewReuse, discriminateReviewReuseAsync, escalationTaskIdFor, fixDispatchErrorClass, fixDispatchSignalDeath, fixHeadAcceptable, fixRungTaskFor, foreignHeadIsStuck, isDispatchedRunBranch, detectPostReviewStall, isCappedReviewOrphanEscalation, proofDiscriminationEvidenceFromCriteria, type ArmAttemptOutcome, type ArmOutcomeName, type BuildSweepEffectsDeps, type MetadataRepairResult, sweepArmTaskId, uncreditableHeadReason, planOnlyRunBranchReceipts, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, isAdditiveRegistrationChange, type RegistrationChange, repairLadderCommand, trackRepairLadder, riskJudgeHandedOffHead, handedOffHeadJudgmentPool, type HandedOffHeadJudgmentPool, awaitHandedOffHeadJudgments, riskJudgeCodeScanning, hasCapturedMergeConflictEvidence, clearedConflictEscalationCause, type FixRoundBranchClaim, inFlightReviewCount } from "./lib/sweep.js";
 import { sampleDaemonMemory, workerHeapReadings } from "./lib/daemon-memory-telemetry.js";
 import { fixRoundsInFlight, reviewOnlyStandDownReason } from "./lib/sweep.js";
@@ -3126,7 +3130,8 @@ export function retroErrorLedgerFields(error: unknown): Record<string, unknown> 
 // W1-T2627/W1-T2888: `readWorktreeBase`'s only reader (doctorCommand) moved to
 // src/lib/report-commands.ts, which imports it directly from lib/worker.js.
 import { LiveSpawnBlockedError } from "./lib/spawn-guard.js";
-import { memoryStoreReadFailure, readMemoryLedger } from "./lib/host-memory-ledger.js";
+import { defaultInstance, flowWorkerLaunchHold, memoryStoreReadFailure, readMemoryLedger } from "./lib/host-memory-ledger.js";
+import { claimDrainAdvice } from "./lib/flow-allocation.js";
 import { createMemoryReadTracker, type DispatchGovernorDeps, type MemoryReadHold, type MemoryReadSource, type MemoryReadTracker } from "./lib/dispatch-governor.js";
 import { captureHeavyNewBuildStartupGate } from "./lib/heavy-ready-startup.js";
 import { daemonOwnedProcess, withSyncChildReservation } from "./lib/host-memory-learning.js";
@@ -3159,7 +3164,7 @@ import {
   type PushRunBranchAsyncOpts,
   type Steps,
 } from "./lib/git-push.js";
-import { materializeWorkerHome, perRunWorkerHomeDir, sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync, workerKeychainPaths, type ClaudeCredentialSeedEvent } from "./lib/worker-home.js";
+import { materializeWorkerHome, perRunWorkerHomeDir, sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync, workerClaudeStoreEnv, workerKeychainPaths, type ClaudeCredentialSeedEvent } from "./lib/worker-home.js";
 import { FIX_CASH_TOOLS, FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "./lib/fix-fence.js";
 import { acquireDrainLock, defaultIsPidAlive, DrainLockError, readDrainLock, type DrainLockHandle } from "./lib/drain-lock.js";
 import { asyncGit, checkCliFreshness, checkReviewerCodeFreshnessAsync, checkServiceFreshness, checkServiceFreshnessAsync, daemonFreshnessFromService, reviewerGit, testRunnerOnItsOwnCheckout, type ReviewerCodeFreshness, type SelfSyncDeps } from "./lib/self-sync.js";
@@ -3208,7 +3213,7 @@ import { branchCitationPattern, branchNamesFingerprint, decideAutomaticBranchRea
 // (e.g. test/repo-root-identity.test.ts) keeps working unchanged; `repoRoot`/`resolveOwnerRepo`
 // were not exported before this move and stay that way, used here under their original names.
 import { repoRoot, resolveOwnerRepo, resolveRepoRoot } from "./lib/repo-location.js";
-import { resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
+import { daemonTargetRecordPath, readDaemonTargetRecord, resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
 import { resolveVerbTask } from "./lib/verb-task-lookup.js";
 import { planAmendmentReceipt, refusalExcerptFromFixReport, taskAwaitsAmendment } from "./lib/refusal-amendment.js";
 import { fetchPrDiff, ghPrDiffAsync, prDiffSourceAsync } from "./lib/pr-diff.js";
@@ -3311,7 +3316,7 @@ export function buildEscalationTriageRuntime(
   };
   return Object.assign((deps: EscalateDeps<AsyncIssueGateway>): EscalateTriageSettings => {
     const policy = parseEscalationTriagePolicy((io.readPolicy ?? (() => readEscalationTriagePolicySource(root)))());
-    pass ??= newTriagePass(policy.maxAutoResolvesPerPass);
+    pass ??= newTriagePass();
     const receipts = new Map<string, string>();
     return {
       mode: policy.mode, pass, asyncExecutors: true,
@@ -3343,9 +3348,11 @@ export function buildEscalationTriageRuntime(
         const born = [...history].reverse().find((row) => row.task_id === e.taskId && row.triage_subject && row.issue_url);
         const opts = defaultOptions();
         const seenAfterBirth = born && typeof born.ts === "string" && opts.seenAtMs !== undefined && opts.seenAtMs >= Date.parse(born.ts);
+        const fleetAnswer = e.headSha === undefined ? undefined : fleetAnswerAtHead(history, e.taskId, e.headSha);
         return {
           classTier: escalationClassSignal(history, e.class).tier,
           defaultApplies: !!seenAfterBirth && shouldApplyDefault(e, opts).applied,
+          ...(fleetAnswer === undefined ? {} : { fleetAnswerAtHead: fleetAnswer }),
           rekick: { priorRekicks, newFailureSinceLastStrike: e.class === "BLOCKED" && !!e.headSha &&
             !!previousCause && !!e.cause && previousCause !== e.cause },
         };
@@ -3388,6 +3395,7 @@ export function buildEscalationTriageRuntime(
           }
           return `one dispatch requested for ${e.taskId}; clear its kick marker to undo`;
         },
+        fleet_answer: (e, taken) => recordFleetAnswer(e, taken?.constraint, deps),
         apply_default: (e) => {
           const result = applyDefaultAnswer(e, defaultOptions(), deps as EscalateDeps);
           if (!result.applied || !result.answer) throw new Error("default no longer applies");
@@ -3408,6 +3416,7 @@ export function buildEscalationTriageRuntime(
     };
   }, { refresh });
 }
+
 
 /**
  * W1-T9406: a pass driver's refresh of the triage evidence slice, loading its new rotations off the loop before the
@@ -16253,18 +16262,22 @@ export function callerSweepCommand(
  *  `machineAuthorVerifyViolation` refuses at `verify: auto`. The command stages the linter-checked
  *  bytes outside its checkout and uses the same gated landing bridge as the scheduled rung, so a
  *  manual inspection cannot leave a daemon checkout unable to refresh. */
+async function readTaskIdDestinationForMinter(checks: TaskIdDestinationChecks): Promise<{
+  destinationSnapshot: TaskIdDestinationSnapshot | null; destinationFailure?: string;
+}> {
+  try {
+    return { destinationSnapshot: (await taskIdDestinationSnapshot(checks)) ?? null };
+  } catch (error) {
+    // Report-only paths can continue; any reservation refuses with this cause.
+    return { destinationSnapshot: null, destinationFailure: taskIdDestinationFailureReason(error) };
+  }
+}
+
 /** The production CLI awaits its new source reads; the report/landing API stays synchronous. */
 export async function ciLearningCommandWithDestination(
   rest: string[], checks: TaskIdDestinationChecks = {}, command: typeof ciLearningCommand = ciLearningCommand,
 ): Promise<number> {
-  let destinationSnapshot: TaskIdDestinationSnapshot | null = null;
-  let destinationFailure: string | undefined;
-  try { destinationSnapshot = (await taskIdDestinationSnapshot(checks)) ?? null; }
-  catch (error) {
-    const reason = taskIdDestinationFailureReason(error);
-    destinationFailure = reason; // Report-only/deduplicated paths do not mint; a real mint refuses this cause.
-  }
-  return command(rest, { destinationSnapshot, destinationFailure });
+  return command(rest, await readTaskIdDestinationForMinter(checks));
 }
 
 export function ciLearningCommand(
@@ -16456,6 +16469,16 @@ export function ciLearningPlanOrigins(root: string): string[] {
     console.error("rmd ci-learning: the plan could not be read for already-filed findings — proceeding without it");
     return [];
   }
+}
+
+/** Prepare the plan destination's id population before a garden calls its synchronous minter. */
+export async function prepareGardenTaskIdMinter(
+  root: string,
+  log: Parameters<typeof ciLearningTaskIdMinter>[1],
+  checks: TaskIdDestinationChecks,
+  opts: Parameters<typeof ciLearningTaskIdMinter>[3],
+): Promise<ReturnType<typeof ciLearningTaskIdMinter>> {
+  return ciLearningTaskIdMinter(root, log, undefined, { ...opts, ...await readTaskIdDestinationForMinter(checks) });
 }
 
 const gardenMintBudgets = new Map<string, GardenMintBudget>();
@@ -25826,11 +25849,15 @@ function prepareUsageProbeEnv(config: Config, onUnreadable: UsageProbeFailureSin
     else if (g.state === "displaced") onUnreadable("grant", `${g.relFrom}: real directory displaced to ${g.displacedTo}`);
   }
 
-  return buildWorkerEnv({}, process.env, {
-    zdotdir: workerZdotdir(config),
-    shell: workerShell(config),
-    home: workerHome,
-  });
+  return {
+    ...buildWorkerEnv({}, process.env, {
+      zdotdir: workerZdotdir(config),
+      shell: workerShell(config),
+      home: workerHome,
+    }),
+    // W1-T15510: the probe's `.claude` is private off darwin; its credential stays in the shared store.
+    ...workerClaudeStoreEnv(home),
+  };
 }
 
 export function readUsageSnapshot(
@@ -28441,6 +28468,7 @@ export function buildCiLearningCadenceRunner(deps: {
       stateDir,
       (step, extra) => appendLedger(join(stateDir, LEDGER_FILENAME), { run_id: `GATE-FIRE-RATES-${at.getTime()}`, task_id: "DAEMON", step, ...extra }),
       at.toISOString(),
+      window,
     );
     const completed: CiLearningCadenceRunnerResult = {
       gateFireRates: { status: gateFireRates.status, gates: gateFireRates.gates.length, neverFired: gateFireRates.neverFired, alwaysFired: gateFireRates.alwaysFired },
@@ -29715,7 +29743,11 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       const judge = issueRevalidationRunTaskPorts({ owner, repo, repoRoot, stateDir, log });
       // W1-T14882: the plan case's ops source; its sealed landing records each redesign record's own outcome.
       const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log, landTaskFiles: redesignOpsLandTaskFiles(log, undefined, { codeRoot: repoRoot }) });
-      const pass = gardenPass(redesignGardenSpec(redesignDeps, { judgeText: (prompt) => judge.judgeText(prompt, 0) }, ops), redesignDeps);
+      // W1-T15406: a split's children take ids reserved against the ops landing's branch.
+      const risk = productionMachineFilingJudgePorts({ repoRoot, stateDir, worktreesRoot: worktreesDir(config), owner, repo, log });
+      const pass = gardenPass(redesignGardenSpec(redesignDeps, { judgeText: (prompt) => judge.judgeText(prompt, 0),
+        judgeSplitChild: machineSplitChildJudge(risk),
+        prepareSplitMinter: prepareGardenTaskIdMinter.bind(undefined, repoRoot, log, { destinationStateDir: () => stateDir }, mintOptions) }, ops), redesignDeps);
       return withDue(async () => { await pass(); await ops.settled(); }, pass.due!);
     }
     case "queue-judge": {
@@ -30134,29 +30166,34 @@ export function tickReadReverificationDeps(tickRead: Pick<TickReadFacts, "merged
 
 export function buildDaemonReadRefresher(options: {
   read: (input: { plan: Plan; previousProjection?: Array<[string, StatusProjection]> }) => Promise<ReadGeneration<TickReadFacts>>;
+  readForCatalogReselection?: (input: { plan: Plan; previousProjection?: Array<[string, StatusProjection]> }) => Promise<ReadGeneration<TickReadFacts>>;
   plan: () => Plan;
   previous: () => Map<string, StatusProjection> | undefined;
   invalidate: () => void;
-  publish: (snapshot: ReadGeneration<TickReadFacts>) => void;
+  publish: (snapshot: ReadGeneration<TickReadFacts>, purpose?: "catalog-reselection") => void;
   ledgerPath: string;
   statusPath: string;
   log: (step: string, extra?: Record<string, unknown>) => void;
   /** W1-T14644: told where this read's projection spent its time; a read that measured nothing tells nothing. */
   observePhases?: (phases: ProjectPlanPhases) => void;
-}): (plan?: Plan) => Promise<MergedSet> {
-  return async (plan = options.plan()) => {
-    options.invalidate();
+}): (plan?: Plan, purpose?: "catalog-reselection") => Promise<MergedSet> {
+  return async (plan = options.plan(), purpose) => {
+    if (purpose !== "catalog-reselection") options.invalidate();
     const previous = options.previous();
-    const snapshot = await options.read({ plan, previousProjection: previous ? [...previous] : undefined });
+    const read = purpose === "catalog-reselection" ? options.readForCatalogReselection ?? options.read : options.read;
+    const snapshot = await read({ plan, previousProjection: previous ? [...previous] : undefined });
     if (snapshot.facts.projectionPhases) options.observePhases?.(snapshot.facts.projectionPhases);
-    applyTickCreditUpdates(snapshot.facts, options.ledgerPath, options.log);
-    const stage = `${options.statusPath}.${process.pid}.tmp`;
-    mkdirSync(dirname(options.statusPath), { recursive: true });
-    writeFileSync(stage, JSON.stringify({ generated_at: new Date().toISOString(),
-      note: "Machine-owned projection derived from GitHub. tasks.yaml is never rewritten.",
-      tasks: Object.fromEntries(snapshot.facts.projection) }) + "\n");
-    renameSync(stage, options.statusPath);
-    options.publish(snapshot);
+    // A speculative catalog read supplies eligibility for this selection, without publishing durable status or credit.
+    if (purpose !== "catalog-reselection") {
+      applyTickCreditUpdates(snapshot.facts, options.ledgerPath, options.log);
+      const stage = `${options.statusPath}.${process.pid}.tmp`;
+      mkdirSync(dirname(options.statusPath), { recursive: true });
+      writeFileSync(stage, JSON.stringify({ generated_at: new Date().toISOString(),
+        note: "Machine-owned projection derived from GitHub. tasks.yaml is never rewritten.",
+        tasks: Object.fromEntries(snapshot.facts.projection) }) + "\n");
+      renameSync(stage, options.statusPath);
+    }
+    options.publish(snapshot, purpose);
     const merged = new Set(snapshot.facts.projection.filter(([, projection]) => projection.merged).map(([id]) => id));
     return (id) => merged.has(id);
   };
@@ -30266,13 +30303,18 @@ async function runInChildWithIntent(
   seams: { readMode?: () => RunChildMode; evidence?: () => RunChildModeEvidence; spawn?: typeof spawnRunChild; ports?: SpawnRunChildPorts },
 ): Promise<RunChildHandle | undefined> {
   const mode = runChildModeIsOn(seams.readMode, seams.evidence);
-  const inProcess = (reason: string): undefined => {
-    if (input.mayRunInProcess?.(reason) === false) {
-      throw new TaskAdmissionError(`restart decided: task ${input.taskId} was admitted to run as a child, and cannot run in-process (${reason})`);
-    }
-    return undefined;
+  const inProcess = (reason: string): Promise<undefined> | undefined => {
+    const finish = (flowHold: string | undefined): undefined => {
+      if (flowHold !== undefined) throw new TaskAdmissionError(flowHold);
+      if (input.mayRunInProcess?.(reason) === false) {
+        throw new TaskAdmissionError(`restart decided: task ${input.taskId} was admitted to run as a child, and cannot run in-process (${reason})`);
+      }
+      return undefined;
+    };
+    const flowHold = flowWorkerLaunchHold("implement");
+    return typeof flowHold === "object" ? flowHold.then(finish) : finish(flowHold);
   };
-  const fallback = (reason: string): undefined => {
+  const fallback = (reason: string): Promise<undefined> | undefined => {
     input.log(RUN_CHILD_FALLBACK_STEP, { task_id: input.taskId, reason });
     return inProcess(reason);
   };
@@ -34232,6 +34274,11 @@ export async function sweepEscalationTriage(
     const issues = io.issues ?? ghIssueGatewayAsync(owner, repo, { exec: (args) => ghTextAsync(args, {}, io.execAsync) });
     const open = await listRetirableEscalationIssuesAsync(issues);
     const { births, judgedStateKeys } = indexEscalationTriageHistory(history);
+    // The issue body is operator-editable and participates in `stateKey` below. Keep a separate,
+    // stable per-issue receipt so a body edit cannot make a successful auto-resolve run again.
+    const autoResolvedIssueUrls = new Set(history
+      .filter((row) => row.step === "escalation.auto_resolve_started" && typeof row.issue_url === "string")
+      .map((row) => row.issue_url as string));
     const nowMs = (io.clock ?? systemClock).now();
     const runtime = io.runtime ?? buildEscalationTriageRuntime(context);
     // W1-T9406: the evidence slice is refreshed off the loop before any candidate's evidence is read.
@@ -34245,8 +34292,15 @@ export async function sweepEscalationTriage(
       await ghTextAsync(["issue", "edit", url, "--repo", issueUrlRepository(url) ?? `${owner}/${repo}`, "--add-label", label,
         "--remove-label", label === "needs-human" ? "fleet-notice" : "needs-human"], {}, io.execAsync);
     });
+    // W1-T15408: an issue whose undo handoff GitHub refused is owed that handoff, never a second action.
+    for (const owed of pendingAutoResolveHandoffs(history)) {
+      if (io.dryRun || !open.some((issue) => issue.url === owed.issueUrl)) continue;
+      await retryAutoResolveHandoff(owed, { ledgerPath, runId, issues }, relabel, cfg.mode)
+        .catch((err: unknown) => log("sweep.escalation_triage.handoff_retry_failed", { issue_url: owed.issueUrl, reason: String(err) }));
+    }
     const candidates: StaleEscalationRejudgeCandidate[] = [];
     for (const issue of open) {
+      if (autoResolvedIssueUrls.has(issue.url)) continue;
       const birth = births.get(issue.url);
       if (!birth || typeof birth.ts !== "string" || !Number.isFinite(Date.parse(birth.ts))) continue;
       const subject = birth.triage_subject as Escalation;
@@ -34257,7 +34311,7 @@ export async function sweepEscalationTriage(
       const siblingSummaries = open.filter((sibling) => sibling.url !== issue.url &&
         sibling.body?.includes(`**Task:** ${subject.taskId}\n`)).map((sibling) => sibling.title ?? sibling.url).sort();
       const stateKey = createHash("sha256").update(JSON.stringify([issue.url, issue.body, referentStateNow, siblingSummaries, cfg.mode])).digest("hex");
-      candidates.push({ issueUrl: issue.url, issueNumber: issue.number, escalation: subject,
+      candidates.push({ issueUrl: issue.url, issueNumber: issue.number, escalation: escalationForExistingIssue(subject),
         ageMs: nowMs - Date.parse(birth.ts), referentStateNow, siblingSummaries, stateKey });
     }
     await runStaleEscalationRejudge(candidates, {
@@ -34266,7 +34320,7 @@ export async function sweepEscalationTriage(
       judge: (candidate) => {
         if (candidate.referentStateNow === "referent state unavailable")
           return Promise.resolve({ decision: "deliver", reason: "referent state unavailable" });
-        return cfg.judge!({ ...candidate.escalation, detail: buildStaleEscalationRejudgePrompt(candidate) });
+        return cfg.judge!({ ...escalationForExistingIssue(candidate.escalation), detail: buildStaleEscalationRejudgePrompt(candidate) });
       },
       demote: async (url, reason) => { await issues.comment?.(url, reason); await relabel(url, "fleet-notice"); },
       triage: {
@@ -36058,7 +36112,7 @@ export function mergeHoldCommand(
   if (authorized.input.authority === "agent-cli") {
     console.log(
       `### rmd merge-hold — AGENT NOTE recorded for ${result.scope}; by ${parsed.input.by}: ${parsed.input.reason}. ` +
-        `An agent hold is audit-only (authority agent-cli): it does NOT block auto-merge.`,
+        `An agent hold is audit-only (authority agent-cli): it does NOT ${authorized.input.scope === "fix" ? "hold the fix lane" : "block auto-merge"}.`,
     );
     return 0;
   }
@@ -37034,6 +37088,8 @@ async function triageCommandLocked(
           // minus WebSearch, the one entry `cashCanServeToolSurface` refuses. See TRIAGE_CASH_TOOLS.
           cashTools: TRIAGE_CASH_TOOLS,
         });
+        // W1-T15068: a worker that never started gave no verdict; it is not an unparseable one.
+        if (worker.notStarted !== undefined) throw new WorkerNotStartedError(worker.notStarted);
         log("triage.synthesized", {
           attempt,
           session_id: worker.sessionId,
@@ -37069,7 +37125,16 @@ async function triageCommandLocked(
         }),
         ...(changedTaskLint ? planLintRelintViolations(changedTaskLint, reservedIds) : []),
       ],
-    });
+    }).catch((error: unknown) => { if (error instanceof WorkerNotStartedError) return error; throw error; });
+    // W1-T15068: nothing ran, so nothing is filed. The entry stays `new`, and the finally releases the
+    // claim and the ids, so the next pass triages it again.
+    if (loop instanceof WorkerNotStartedError) {
+      triageEnding = `not started: ${loop.notStarted}`;
+      log("triage.not_run", { feedback_id: feedbackId, not_started: loop.notStarted, reason: "the triage worker never started" });
+      say(`triage not run — the worker never started (${loop.notStarted}); feedback#${feedbackId} stays new for the next pass`);
+      removeLane();
+      return 1;
+    }
     const { decision, changedFiles } = loop.decision;
     triageEnding = `verdict ${decision.action}`;
     if (view !== undefined) {
@@ -37831,6 +37896,8 @@ export async function planCommand(
           prompt,
           tools: PLAN_WORKER_TOOLS,
         });
+        // W1-T15068: a worker that never started gave no verdict; it is not an empty one.
+        if (worker.notStarted !== undefined) throw new WorkerNotStartedError(worker.notStarted);
         log("plan.synthesized", {
           attempt,
           session_id: worker.sessionId,
@@ -37854,7 +37921,15 @@ export async function planCommand(
         ...lintFiledTasks(worktreePath, reservedIds, { newMonolithIds: newMonolithIdsAgainstBase(worktreePath), ...(view === undefined ? {} : { localRepoName: repo }) }),
         ...(changedTaskLint ? planLintRelintViolations(changedTaskLint, reservedIds) : []),
       ],
-    });
+    }).catch((error: unknown) => { if (error instanceof WorkerNotStartedError) return error; throw error; });
+    // W1-T15068: nothing ran, so nothing is filed; the finally releases every reserved id for the next run.
+    if (loop instanceof WorkerNotStartedError) {
+      planEnding = `not started: ${loop.notStarted}`;
+      log("plan.not_run", { not_started: loop.notStarted, reason: "the plan worker never started" });
+      say(`plan not run — the worker never started (${loop.notStarted}); nothing filed`);
+      removePlanWorktree();
+      return 1;
+    }
 
     // Ground truth: what did the worker ACTUALLY touch, INCLUDING files it CREATED (impl-ER).
     // This lane carried the tracked-only `git diff` that PR #1100 replaced in the triage lane, and it
@@ -39935,6 +40010,8 @@ export function productionMachineFilingJudgePorts(opts: {
                 args.onModelFallbackAttempt?.(attempt);
               },
             }, identity));
+            // W1-T15068: a judge that never started gave no verdict; the catch records the attempt as not run.
+            if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
             recordAttempt(result, result.selectionAssignmentId ?? assignmentId);
             return result;
           } catch (error) {
@@ -43571,6 +43648,8 @@ export function defaultReconRunLens(
         mount: RECON_LENS_MOUNT,
         settingsFile: preparedSettingsFile,
       });
+      // W1-T15068: a lens whose worker never started read nothing; it is unavailable, never an empty finding set.
+      if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
       return result.text;
     } catch (e) {
       console.error(`rmd onboard recon: ${specialist} lens unavailable (advisory only, continuing): ${String((e as Error)?.message ?? e)}`);
@@ -44547,6 +44626,81 @@ export interface ClaimVerbOpts {
   stateDir?: string;
 }
 
+function claimArgumentError(rest: string[], hold = false): string | null {
+  const [taskId, ...flags] = rest;
+  if (taskId === undefined || taskId.startsWith("-")) return "rmd claim: a task id is required";
+  const badArg = unknownArgError("claim", flags, hold ? ["--interval-ms", "--operator-override"] : ["--operator-override"],
+    hold ? ["--hold"] : ["--drop", "--renew"]);
+  if (badArg !== null) return badArg;
+  const overrideAt = flags.indexOf("--operator-override");
+  if (overrideAt === -1) return null;
+  const reason = flags[overrideAt + 1]?.trim();
+  if (!reason || reason.startsWith("--") || flags.lastIndexOf("--operator-override") !== overrideAt) {
+    return "rmd claim: --operator-override requires one nonempty reason";
+  }
+  return null;
+}
+
+function readClaimFlow(planRoot: string, configuredStateDir: string | undefined) {
+  try {
+    const stateDir = configuredStateDir ?? instanceStateDirIfConfigured();
+    if (stateDir === undefined) return undefined;
+    const targetPath = daemonTargetRecordPath(stateDir);
+    const before = statSync(targetPath);
+    const target = readDaemonTargetRecord(stateDir);
+    if (target.kind !== "record") return undefined;
+    const origin = resolveOwnerRepoAt(planRoot);
+    const repo = `${origin.owner}/${origin.repo}`;
+    if (repo.toLowerCase() !== `${target.record.owner}/${target.record.repo}`.toLowerCase()) return undefined;
+
+    // The target record is rewritten at boot. An allocation from before that boot may name a different repository.
+    const notBefore = Math.floor(before.mtimeMs);
+    const ledger = readLedgerUnionRecordsSync(stateDir, { step: "flow.allocation", since: new Date(notBefore).toISOString(),
+      order: "newest-first", liveFirst: true, refuseIncomplete: true, satisfied: seen => seen.has("flow.allocation") });
+    const after = statSync(targetPath);
+    if (!ledger.ok || before.ino !== after.ino || before.dev !== after.dev || before.mtimeMs !== after.mtimeMs) return undefined;
+    const allocation = ledger.rows.at(-1);
+    if (!allocation) return undefined;
+    return { stateDir, repo, instance: defaultInstance(dirname(stateDir)).name, notBefore, allocation };
+  } catch (error) {
+    void error; // Without readable, repository-scoped allocation evidence the original claim path applies.
+    return undefined;
+  }
+}
+
+function claimAllowedByFlow(taskId: string, planRoot: string, rest: string[], opts: ClaimVerbOpts): boolean {
+  const flow = readClaimFlow(planRoot, opts.stateDir);
+  if (!flow) return true;
+  const advice = claimDrainAdvice({ ...flow, now: systemClock.now(), operatorOverrideReason: flagValue(rest, "--operator-override") });
+  if (advice.counts) {
+    const { open_pull_requests, in_flight_target, review_backlog } = advice.counts;
+    console.error(`rmd claim: ${flow.repo} has 0 build lanes (${open_pull_requests} open pull requests, ` +
+      `in-flight target ${in_flight_target}, review backlog ${review_backlog})`);
+  }
+  if (advice.action === "defer") {
+    console.error('rmd claim: deferred by flow allocation. To proceed, pass --operator-override "<reason>".');
+    return false;
+  }
+  if (advice.override) {
+    try {
+      const runId = `CLAIM-${randomUUID()}`;
+      const since = systemClock.iso();
+      const { reason } = advice.override;
+      appendLedger(join(flow.stateDir, LEDGER_FILENAME), { run_id: runId, task_id: taskId, repo: flow.repo, ...advice.override });
+      // A short append only warns. Confirm the reason survived the write, including a concurrent rotation.
+      const receipt = readLedgerUnionRecordsSync(flow.stateDir, { step: "claim.drain_override", since,
+        order: "newest-first", liveFirst: true, refuseIncomplete: true,
+        where: row => row.run_id === runId && row.reason === reason,
+        satisfied: seen => seen.has("claim.drain_override") });
+      if (receipt.rows.length === 0) throw new Error("the override receipt is missing from the ledger");
+    } catch (error) {
+      console.error(`rmd claim: could not record the flow allocation override (${String(error)})`);
+      return false;
+    }
+  }
+  return true;
+}
+
 /** W1-T10925: the checkout whose origin/main plans the id — cwd's, else the instance's target — so the
  *  claim ref is reserved on the repository whose daemon reads it. */
 function claimPlanRoot(taskId: string, opts: ClaimVerbOpts): string | undefined {
@@ -44602,18 +44756,16 @@ async function claimCatalogPlanRoot(taskId: string, opts: ClaimVerbOpts): Promis
 export async function claimCommandWithCatalogs(rest: string[], opts: ClaimVerbOpts = {}): Promise<number> {
   const taskId = rest[0];
   if (taskId === undefined || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(taskId) ||
-      unknownArgError("claim", rest.slice(1), [], ["--drop", "--renew"]) !== null) return claimCommand(rest, opts);
+      claimArgumentError(rest) !== null) return claimCommand(rest, opts);
   const root = await claimCatalogPlanRoot(taskId, opts);
   return root === undefined ? 1 : claimCommand(rest, opts, root);
 }
 
 export function claimCommand(rest: string[], opts: ClaimVerbOpts = {}, preparedRoot?: string): number {
   const taskId = rest[0];
-  const badArg = taskId === undefined || taskId.startsWith("-")
-    ? "rmd claim: a task id is required"
-    : unknownArgError("claim", rest.slice(1), [], ["--drop", "--renew"]);
-  if (badArg !== null) {
-    console.error(badArg + "\n" + USAGE);
+  const badArg = claimArgumentError(rest);
+  if (badArg !== null || taskId === undefined) {
+    console.error((badArg ?? "rmd claim: a task id is required") + "\n" + USAGE);
     return 2;
   }
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(taskId)) {
@@ -44655,6 +44807,7 @@ export function claimCommand(rest: string[], opts: ClaimVerbOpts = {}, preparedR
     }
     return reportClaimRenewal(ref, renewDispatchClaim(reserver, taskId, sha)) === undefined ? 1 : 0;
   }
+  if (!claimAllowedByFlow(taskId, planRoot, rest, opts)) return 1;
   const outcome = reserver.attempt(taskId, reserver.mintAnchor());
   const decision = decideDispatchClaim(outcome, {
     taskId,
@@ -44691,11 +44844,9 @@ export interface ClaimHoldOpts extends ClaimVerbOpts {
 
 export async function claimHoldCommand(rest: string[], opts: ClaimHoldOpts = {}): Promise<number> {
   const taskId = rest[0];
-  const badArg = taskId === undefined || taskId.startsWith("-")
-    ? "rmd claim: a task id is required"
-    : unknownArgError("claim", rest.slice(1), ["--interval-ms"], ["--hold"]);
-  if (badArg !== null) {
-    console.error(badArg + "\n" + USAGE);
+  const badArg = claimArgumentError(rest, true);
+  if (badArg !== null || taskId === undefined) {
+    console.error((badArg ?? "rmd claim: a task id is required") + "\n" + USAGE);
     return 2;
   }
   const intervalMs = Number(flagValue(rest, "--interval-ms") ?? DISPATCH_CLAIM_RENEW_INTERVAL_MS);
@@ -44705,6 +44856,7 @@ export async function claimHoldCommand(rest: string[], opts: ClaimHoldOpts = {})
   }
   const planRoot = await claimCatalogPlanRoot(taskId, opts);
   if (planRoot === undefined) return 1;
+  if (!claimAllowedByFlow(taskId, planRoot, rest, opts)) return 1;
   const reserver = opts.reserver ?? (opts.reserverFor ?? dispatchClaimReserverFor)(planRoot);
   const held = takeOrAdoptClaim(taskId, reserver, opts.localHost ?? hostname());
   if (held === undefined) return 1;
@@ -44877,9 +45029,9 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "merge-hold",
-    syntax: "rmd merge-hold <engage|release> [--pr <n> [--task <id>]] --by <name> --reason <text> --confirm",
-    summary: "Engage or release an attributable, durable PR or fleet auto-merge hold.",
-    detail: "confirmed human writer for the durable auto-merge refusal: engage/release requires --by, --reason and --confirm from an interactive terminal; a non-interactive process cannot impersonate an operator by supplying --by. --pr scopes the decision to one pull request, while omitting it scopes the decision to the whole fleet; --task is optional PR-only board enrichment and must be a W1-T<n> id; while held, the daemon withdraws existing auto-merge and refuses new arms.",
+    syntax: "rmd merge-hold [--fix] <engage|release> [--pr <n> [--task <id>]] --by <name> --reason <text> --confirm",
+    summary: "Engage or release an attributable, durable PR or fleet auto-merge hold, or a per-PR fix hold.",
+    detail: "confirmed human writer for the durable auto-merge refusal: engage/release requires --by, --reason and --confirm from an interactive terminal; a non-interactive process cannot impersonate an operator by supplying --by. --pr scopes the decision to one pull request, while omitting it scopes the decision to the whole fleet; --task is optional PR-only board enrichment and must be a W1-T<n> id; while held, the daemon withdraws existing auto-merge and refuses new arms. --fix (W1-T15461) scopes the decision to the fix lane of the one PR --pr names: while it stands the sweep starts no fix round on that PR (a hand push lands undisturbed); it never blocks review, arm or merge.",
   },
   {
     name: "feedback-reconcile",
@@ -45689,7 +45841,7 @@ export { buildEngineAfterStore };
 import { RUN_CHILD_FALLBACK_STEP, chainAbortSignal, createDetachedWorkHost, decideReviewPath, reviewerCodeStartGate, runChildModeIsOn, runDetachedReview, spawnRunChild, type DetachedReviewCommand, type DetachedWorkSpec,
   type FreshTreeEntry, type FreshTreeExit, type FreshTreeReview, type ReviewerCodeStartGate, type RunChildHandle, type RunChildPending, type SpawnRunChildPorts } from "./lib/run-child.js";
 export type { FreshTreeEntry, FreshTreeExit } from "./lib/run-child.js";
-import { createSweepFixAdmissionController, productionFixAdmissionResidents, installDetachedWorkHost, readFixDispatchEnvelope, runFixDispatchChild, timedFixStage, type FixDispatchChildPorts } from "./lib/sweep.js";
+import { createSweepFixAdmissionController, productionFixAdmissionResidents, installDetachedWorkHost, liveReviewOfHead, readFixDispatchEnvelope, runFixDispatchChild, timedFixStage, type FixDispatchChildPorts } from "./lib/sweep.js";
 import { classEstimate, classTypical } from "./lib/host-memory-learning.js";
 import { type RunChildMode } from "./lib/policy.js";
 import {
@@ -46348,7 +46500,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["ledger-compact", (rest) => ledgerCompactCommand(rest)],
   ["read-model", (rest) => readModelCommand(rest)],
   ["hand-runs", (rest) => handRunsCommand(rest)],
-  ["field-trials", async (rest) => await fieldTrialsCommand(rest, (input) => buildFieldTrialsFlowSnapshot(input))],
+  ["field-trials", async (rest) => await fieldTrialsCommand(rest, (input) => buildFieldTrialsFlowSnapshot(input), { repoRoot })],
   ["ci-failures", (rest) => ciFailuresCommand(rest)],
   ["board", (rest) => boardCommand(rest)],
   ["census-membership", (rest) => censusMembershipCommand(rest)],
@@ -46828,6 +46980,7 @@ type DetachedFixRuntimePorts = Partial<Pick<FixDispatchChildPorts, "hold" | "log
   readFixPressure?: SweepDeps["readFixPressure"];
   planPath?: string;
   planSnapshot?: (options: { allowStale?: boolean }) => SyncedPlan;
+  taskLookup?: TaskLookupOptions;
   config?: Config;
   github?: GitHub;
   readPr?: (args: string[]) => Promise<unknown>;
@@ -46919,6 +47072,7 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
   await runFixDispatchChild(inputs, {
     log: ports.log ?? log,
     stageClock,
+    reviewInFlight: (pr) => liveReviewOfHead(pr, ledgerPath()),
     claimFixAdmission: ports.claimFixAdmission ?? ((pr) => createSweepFixAdmissionController({
       surface: "full", controllerId: randomUUID(), queueDepth: 1, hostWorkerBudget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget,
       activeWorkers: activeWorkerCount(), readActiveWorkers: activeWorkerCount, reviewReservations: 0,
@@ -46940,17 +47094,25 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
       return { state: live.state, merged: typeof live.mergedAt === "string" && live.mergedAt !== "",
         ...(typeof live.headRefOid === "string" ? { headSha: live.headRefOid } : {}) };
     },
-    readTask: (taskId) => {
-      const plan = planNow();
-      const task = plan.byId.get(taskId);
-      if (task === undefined) return { found: false };
+    readTask: async (taskId) => {
+      const catalog = await timed("child-task-catalog", () => findReleasePlanInCatalogs(taskId, planNow(), {
+        stateDir: dirname(ledgerPath()), ...ports.taskLookup,
+      }, "fix-dispatch"));
+      if (catalog.outcome === "absent") return { found: false };
+      if (catalog.outcome === "unreadable") throw new Error("task catalog is unreadable (" + catalog.reason + ")");
+      if (catalog.outcome === "held") throw new Error("task catalog holds this task");
+      const plan = planMemo = catalog.plan;
+      const task = plan.byId.get(taskId)!;
       const projection = projections.get(taskId) ?? timed("child-plan-projection", () => projectTask(plan, taskId, { ledgerPath: ledgerPath(), github: ports.github ?? buildBatchedGithub(ownerName(), repoName()) }));
       projections.set(taskId, projection);
       const status = projection.get(taskId);
       if (!status || status.indeterminate) throw new Error(`task ${taskId}'s merge projection is unreadable`);
-      const digest = timed("child-context-digest", () => riskJudgePlanContextDigestFor(plan)({ taskId }));
+      const digest = timed("child-context-digest", () => catalog.catalog === "ops"
+        ? opsFixTaskContextDigest(task) : riskJudgePlanContextDigestFor(plan)({ taskId }));
       return { found: true, merged: status.merged,
-        retired: task.status === "blocked" && task.retirement !== undefined, ...(digest === undefined ? {} : { contextDigest: digest }) };
+        retired: task.status === "blocked" && task.retirement !== undefined,
+        ...(catalog.catalog === "ops" ? { requiresContextDigest: true as const } : {}),
+        ...(digest === undefined ? {} : { contextDigest: digest }) };
     },
     dispatcher: () => ports.dispatcher ? ports.dispatcher(planNow()) : (ports.buildEffects ?? buildSweepEffects)({ productionProgressJudge: true,
         owner: ownerName(), repo: repoName(), config: cfg(), ledgerPath: ledgerPath(), runId: ctx.runId,
@@ -47075,6 +47237,8 @@ export {
 
 function runTaskCommandHost(): RunTaskCommandHost {
   return {
+    // W1-T15527: the pre-open self-check uses the review lane's reviewer spawn, as the fix round's does.
+    get runImplementSelfCheck() { return isTestRunner() ? undefined : runFixSelfCheck; },
     BRANCH_NAME_CONTRACT_PART,
     syncPlanOrRefuse,
     lintPlanForReview,

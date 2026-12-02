@@ -443,8 +443,8 @@ test("W1-T10269: the incident closes when the current reviewer returns to baseli
     "src/lib/required-semantic-review.ts": 'export const refusal = () => "required-semantic-incomplete-verdicts";\n',
   }, "fix(review): regress required semantic behavior (#104)");
   f.daemon.git("fetch", "origin");
-  // W1-T13392: 4 refusals, the fewest the exact bound reads regressed here (measured: 2 and 3 do not reopen).
-  h.queue.push(refused(later, 400), refused(later, 401), refused(later, 402), refused(later, 403));
+  // W1-T13392: 4 failures, the fewest the exact bound reads regressed here (measured: 2 and 3 do not reopen).
+  h.queue.push(withheld(later, 400), withheld(later, 401), withheld(later, 402), withheld(later, 403));
   await h.evaluate(later);
   const reopened = health.loadReviewerHealthState(h.statePath).incident!;
   assert.equal(reopened.reopenedFrom, "reviewer-regression-" + f.m2.slice(0, 12));
@@ -546,13 +546,14 @@ test("W1-T10269: an incident without a healthy ancestor or a review-material mer
   await blind.evaluate(f.m2);
   assert.match(health.loadReviewerHealthState(blind.statePath).incident!.offendingUnavailable!, /merge history unreadable: git gone/);
   // Nothing review-material in range.
-  assert.equal(await health.findOffendingMerge(async (args) => f.daemon.git(...args), f.c0, f.m1), undefined);
+  assert.equal(await health.findOffendingMerge(async (args) => f.daemon.git(...args), f.c0, f.m1,
+    ["required-semantic-incomplete-verdicts"]), undefined);
   const none = harness(t, async (args) => (args[0] === "rev-list" ? "" : f.daemon.git(...args)));
   none.queue.push(...baseline(f));
   await none.evaluate(null);
   none.queue.push(...onset(f));
   await none.evaluate(f.m2);
-  assert.match(health.loadReviewerHealthState(none.statePath).incident!.offendingUnavailable!, /no review-material merge/);
+  assert.match(health.loadReviewerHealthState(none.statePath).incident!.offendingUnavailable!, /no merge in range reaches/);
 });
 
 test("W1-T10269: a failing effect is ledgered and never blocks the incident", async (t) => {
@@ -796,14 +797,15 @@ test("W1-T10269: the healed tree builder refuses rather than falls back", async 
   const merge = await (async () => {
     // A merge commit reverts against its first parent.
     f.work.git("checkout", "-q", "-b", "side");
-    commitFile(f.work, { "src/lib/review.ts": "side\n" }, "side change");
+    commitFile(f.work, { "src/cli/commands/review.ts": 'export function setupRefusal() { return { reason: "head-task-metadata-unavailable" }; }\n' }, "side change");
     f.work.git("checkout", "-q", "main");
     f.work.git("merge", "-q", "--no-ff", "-m", "Merge pull request #106 from acme/side", "side");
     f.work.git("push", "-q", "origin", "main");
     f.daemon.git("fetch", "-q", "origin", "main");
     return f.work.git("rev-parse", "HEAD");
   })();
-  assert.equal((await health.findOffendingMerge(async (args) => f.daemon.git(...args), f.m2, merge))?.pr, 106);
+  assert.equal((await health.findOffendingMerge(async (args) => f.daemon.git(...args), f.m2, merge,
+    ["head-task-metadata-unavailable"]))?.pr, 106);
   const healedMerge = await health.buildHealedReviewerTree(f.daemon.dir, merge, cut, remove);
   assert.equal(healedMerge.state, "ready");
 });
@@ -837,8 +839,7 @@ test("W1-T10269: the route's healed tree survives a restart and refuses a tree i
 });
 
 test("W1-T10269: blame reads run-task.ts's review path and the modules it imports", async (t) => {
-  const repo = gitRepo({ kind: "reviewer-heal-blame" });
-  void t;
+  const repo = gitRepo({ scope: t, kind: "reviewer-heal-blame" });
   const runTask = (extra: string) => [
     importLine("helper", "lib/helper.js"),
     importLine("other", "lib/other.js"),
@@ -849,18 +850,25 @@ test("W1-T10269: blame reads run-task.ts's review path and the modules it import
     `export function unrelated() { return other() + ${extra}; }`,
     "",
   ].join("\n");
+  const classifier = [
+    importLine("helper", "helper.js"),
+    `import { runReview } from ${JSON.stringify(["..", "run-task.js"].join("/"))};`,
+    'export function decision(outcome: string) { if (helper()) return `required-semantic-${outcome}`; }',
+  ].join("\n");
   const base = commitFile(repo, { "src/run-task.ts": runTask("1"), "src/lib/helper.ts": "export const helper = () => 1;\n",
+    "src/lib/review-outcome-class.ts": classifier,
     "src/lib/other.ts": "export const other = () => 1;\n" }, "base (#1)");
   commitFile(repo, { "src/run-task.ts": runTask("2") }, "an unrelated run-task hunk (#2)");
   commitFile(repo, { "src/lib/other.ts": "export const other = () => 2;\n" }, "a module only unrelated code imports (#3)");
   const helperChange = commitFile(repo, { "src/lib/helper.ts": "export const helper = () => 2;\n" }, "the review path's helper (#4)");
   const git: health.GitText = async (args) => repo.git(...args);
   assert.deepEqual(await health.reviewPathImportedModules(git, helperChange), ["src/lib/helper.ts"]);
-  const blamed = await health.findOffendingMerge(git, base, helperChange);
+  const signature = ["required-semantic-spawn_error"];
+  const blamed = await health.findOffendingMerge(git, base, helperChange, signature);
   assert.equal(blamed?.pr, 4, "the first review-material commit, past an unrelated run-task hunk and module");
   const reviewHunk = commitFile(repo, { "src/run-task.ts": runTask("2").replace("return helper();", "return helper() + 1;") }, "a review-path hunk (#5)");
-  const viaRunTask = await health.findOffendingMerge(git, helperChange, reviewHunk);
-  assert.match(viaRunTask?.reason ?? "", /^src\/run-task\.ts: hunk /);
+  const viaRunTask = await health.findOffendingMerge(git, helperChange, reviewHunk, signature);
+  assert.equal(viaRunTask, undefined, "a fixture-only classifier import does not make run-task.ts a production emitter");
 });
 
 test("W1-T10269: terminal rows carry the judging code's sha; a shadow review is renamed and publishes nothing", async (t) => {

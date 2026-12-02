@@ -23,6 +23,13 @@ import { drainInFlightReviews, trackInFlightReview, type OpenPrView, type Review
 import { DEFAULT_SWEEP_POLICY, deriveDisposition, runSweep, type SweepDeps } from "#test/helpers/sweep-test.js";
 import { ghShim, type GhShim } from "#test/helpers/gh-shim.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 const { appendLedger } = ledger;
 const REVIEW_LANE_ABORTED_STEP = "review.lane_aborted";
 const TASK_ID = "W1-T13151";
@@ -215,7 +222,7 @@ test("W1-T13151 criterion 2: exact reuse refuses a prior plan-only verdict whose
       });
       const pr = {
         prNumber: PR_NUMBER, prUrl: PR_URL, isPlanFiling: true, reviewState: "none", checksState: "green", unmetCriteria: [],
-        priorStrikes: 0, lastActivityAt: "2026-11-16T07:36:00Z", headSha: NEXT_HEAD, autoMergeArmed: false, body: BODY,
+        priorStrikes: 0, lastActivityAt: clockAt(7 * HOUR_MS + 36 * MINUTE_MS), headSha: NEXT_HEAD, autoMergeArmed: false, body: BODY,
         currentOwnDiffDigest: "sha256:current", currentMergeBaseSha: "base-current",
       } as OpenPrView & Partial<ReviewReuseInputs>;
       await withLiveWritesAllowed(() => effects.postReview!(pr, { kind: "reuse", judgedHeadSha: HEAD_SHA }));

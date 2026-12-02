@@ -508,7 +508,9 @@ const SEED_ROWS: readonly SeedRow[] = [
       "and PR body stand down with no worker. `reason` is the worker's question. `covers_criteria` lists the unmet " +
       "claims the round was given, and `covers_checks` the red check names it was given. The sweep splits the covered " +
       "criteria into a held follow-up task, or closes and rebuilds the pull request when the hold covers every " +
-      "criterion or only red checks. `needs_design_kind` and `needs_design_remedy` name W1-T12714's route.",
+      "criterion or only red checks. `needs_design_kind` and `needs_design_remedy` name W1-T12714's route. " +
+      "`kept_head_sha` names a landed repair and `kept_paths` lists its changed paths up to the refusal path cap. " +
+      "`kept_diff_outcome` and `kept_diff_reason` describe a refused commit or a push that did not land.",
     writer: ["runFixRung"],
     outcomes: ["amendment-proposed", "escalate"],
   },
@@ -869,6 +871,18 @@ const SEED_ROWS: readonly SeedRow[] = [
       "the `waiver` field of its serve.handoff_deferred or serve.handoff_spacing_absorbed row.",
     writer: ["createServeSupervisor"],
     outcomes: ["waived"],
+  },
+  {
+    // W1-T15413: a failing semantic judgment sampled again on the same input before remudero-review posts.
+    step: "review.verdict_settled",
+    meaning:
+      "A review whose first semantic sample failed a criterion asked the reviewer again on the same head, review " +
+      "input and reviewer code before posting (owner ruling 2026-11-30, \"Third review on a flip, majority wins\"). " +
+      "Fields: `samples` (2 when both agreed, 3 on a flip), `flip`, `votes` (per criterion, each sample's pass, fail, " +
+      "unable or none), `settled` (the majority vote that judged the criterion), `session_ids` and `sample_errors`. " +
+      "A row with `flip: true` is one same-input flip that never reached the fix lane. Nothing decides on the row.",
+    writer: ["runReview"],
+    outcomes: ["agreed", "flip"],
   },
 ];
 

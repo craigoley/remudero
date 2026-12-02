@@ -161,8 +161,10 @@ test("W1-T2889: the DEFAULT reviewRunner opts in explicitly — driven through p
     assert.equal(calls.length, 1, "exactly one review per PR — a second would bill twice");
     // W1-T11151: the lane also relays the review's phase (the slot is released when the verdict posts),
     // so the opts carry the phase observer — a function, never data — beside the two named fields.
-    const { onPhase, ...named } = calls[0].opts;
+    const { onPhase, reviewAttemptId, ...named } = calls[0].opts;
     assert.equal(typeof onPhase, "function", "the default relays the review's phase so its slot ends at the verdict");
+    // W1-T15111: the daemon holds the head under the attempt id the review carries on its rows, minted when none came in.
+    assert.match(String(reviewAttemptId), /^review-PR806-[0-9a-f-]{36}$/, "the review carries the attempt id its head is held under");
     assert.deepEqual(
       named,
       { executionMode: "semantic", planOnlyFiling: true },
@@ -208,7 +210,10 @@ test("W1-T4032: a review-reuse fallback forwards the plan-only flag", async () =
     );
 
     assert.deepEqual(phases, ["posted"]);
-    assert.deepEqual(calls, [
+    // W1-T15111: the minted attempt id rides along; the filing flag is what this test pins.
+    assert.match(String((calls[0]?.opts as { reviewAttemptId?: unknown } | undefined)?.reviewAttemptId), /^review-PR807-/);
+    assert.deepEqual(calls.map(({ opts, ...call }) => ({ ...call,
+      opts: Object.fromEntries(Object.entries(opts as Record<string, unknown>).filter(([key]) => key !== "reviewAttemptId")) })), [
       {
         pr: "807",
         args: ["--repo", "remudero"],
@@ -252,7 +257,8 @@ test("W1-T4032: an implementation fallback forwards false", async () => {
     );
 
     assert.deepEqual(phases, ["posted"]);
-    assert.deepEqual(calls, [{ executionMode: "semantic", planOnlyFiling: false }]);
+    assert.match(String(calls[0]?.reviewAttemptId), /^review-PR808-/, "W1-T15111: the minted attempt id rides along");
+    assert.deepEqual(calls.map(({ reviewAttemptId: _attempt, ...named }) => named), [{ executionMode: "semantic", planOnlyFiling: false }]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

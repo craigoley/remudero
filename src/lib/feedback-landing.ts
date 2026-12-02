@@ -227,6 +227,8 @@ export interface LandFeedbackResult {
   unchangedSinceMainMoved?: true;
   /** W1-T14452: inputs past {@link PLAN_REVIEW_RECORDS_PER_PULL_REQUEST}, in input order, NOT landed by this call. */
   notLanded?: string[];
+  /** W1-T15511: set when the last push lost its race to a concurrent landing: the tip that push leased against. */
+  lostRace?: { leasedTip?: string };
 }
 
 const ACKNOWLEDGEMENT_PATH_LIMIT = 50;
@@ -1333,6 +1335,7 @@ function* finishLanding(
         {
           landed: false,
           files: [],
+          lostRace: { leasedTip: retried.branchTipSha },
           error:
             `refused to force-replace ${kind.branch}: its tip moved again after re-deriving the ` +
             `union once (${String((secondErr as Error)?.message ?? secondErr)}); original failure: ` +
@@ -1355,9 +1358,11 @@ function* finishLanding(
   return moved(withRefused({ landed: true, files: build.unlanded, prUrl, pushed: true }, build));
 }
 
-/** git names a lost `--force-with-lease` "(stale info)"; a push that failed for any other reason moved no tip. */
+/** git names a lost `--force-with-lease` "(stale info)". W1-T15511: a remote that rejects the update with "cannot lock
+ *  ref" (in the rejection, or in a `remote: error:` line beside "failed to update ref") lost the same race, to a push that
+ *  landed between the lease check and the ref update. Any other failure moved no tip. */
 function lostLease(e: unknown): boolean {
-  return /\(stale info\)/.test(`${String((e as Error)?.message ?? e)}\n${String((e as { stderr?: unknown })?.stderr ?? "")}`);
+  return /\(stale info\)|\[remote rejected\][^\n]*\(cannot lock ref |^remote: error: cannot lock ref /m.test(`${String((e as Error)?.message ?? e)}\n${String((e as { stderr?: unknown })?.stderr ?? "")}`);
 }
 
 /** W1-T15032: the failure text names the error and every cause in its chain; a cause is where the real reason is. */
@@ -2089,15 +2094,75 @@ const REVIEW_FINDINGS_LANDING_KIND: Omit<LandingKind, keyof LandingIdentity> = {
     "## Acceptance", ...files.map((f) => `- ${f} lands as a review record | ${landingProof(f, `grep: . in ${f}`, content)}`)].join("\n"),
 };
 
+/** W1-T15511: the waits between attempts that lost a race, and their jitter; defaults a timer and `Math.random`.
+ *  `destinationGit` is the git of the destination checkout, which a landing's own `gitAsync` never reaches. */
+export interface LandReviewFindingsOpts extends LandFeedbackAsyncOpts {
+  wait?: (ms: number) => Promise<void>;
+  random?: () => number;
+  destinationGit?: (checkoutDir: string) => (args: string[], opts?: { env?: NodeJS.ProcessEnv }) => Promise<string>;
+}
+
+let releasedLocks = 0;
+
+/** W1-T15511: who holds a git lock file now. A released lock is a new mark every time, since its holder finished. */
+export function lockHolderMark(lockPath: string): string {
+  try {
+    const held = statSync(lockPath);
+    return `${held.ino}:${held.mtimeMs}`;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT" ? `released:${++releasedLocks}` : `unreadable:${String((error as Error)?.message ?? error)}`;
+  }
+}
+
+/**
+ * W1-T15511: what a failed landing lost its race on, as a mark that changes only while the race progresses: the tip a
+ * lost lease was taken against (a remote "cannot lock ref" included), the value a ref moved to under a local update, or
+ * the holder of a lock file. `undefined` when the failure was not contention with another landing.
+ */
+export function landingContentionMark(result: LandFeedbackResult, holder: (lockPath: string) => string = lockHolderMark): string | undefined {
+  if (result.landed) return undefined;
+  if (result.lostRace) return `lease:${result.lostRace.leasedTip ?? "absent"}`;
+  const text = result.error ?? "";
+  const moved = /cannot lock ref '([^']+)': is at ([0-9a-f]+) but expected/.exec(text);
+  if (moved) return `moved:${moved[1]}:${moved[2]}`;
+  const held = /cannot lock ref '([^']+)': Unable to create '([^']+)': File exists/.exec(text);
+  return held ? `held:${held[2]}:${holder(held[2]!)}` : undefined;
+}
+
+/** W1-T15511: the wait before attempt `attempt + 1`, doubling to 3.2 s and jittered by half either way. */
+export function contentionBackoffMs(attempt: number, random: () => number): number {
+  return Math.round(100 * 2 ** Math.min(attempt, 5) * (0.5 + random()));
+}
+
 /** W1-T15077: land one head's findings in the plan destination's repository, and nowhere else. A host whose
- *  destination is off or unreadable lands nothing: findings never reach the public repository. Never throws. */
+ *  destination is off or unreadable lands nothing: findings never reach the public repository. Never throws.
+ *  W1-T15511: a landing that lost its race to a concurrent one fetches, re-derives the union over the new tip and tries
+ *  again, for as long as each loss shows the race moved; a failure that is not contention, or a race that stood
+ *  still across two attempts, is returned with its own reason. */
 export async function landReviewFindingsAsync(stateDir: string, input: { prNumber: number; headSha: string; content: string },
-  opts: LandFeedbackAsyncOpts = {}): Promise<LandFeedbackResult> {
+  opts: LandReviewFindingsOpts = {}): Promise<LandFeedbackResult> {
+  const { wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)), random = Math.random, destinationGit, ...landOpts } = opts;
+  let previous: string | undefined;
+  for (let attempt = 0; ; attempt++) {
+    const result = await landReviewFindingsOnce(stateDir, input, landOpts, destinationGit);
+    const mark = landingContentionMark(result);
+    if (mark === undefined) return result;
+    if (mark === previous) {
+      return { ...result, error: `${result.error ?? "the landing lost its race"}; the race did not move between two attempts (${mark}), so it was not retried again` };
+    }
+    previous = mark;
+    await wait(contentionBackoffMs(attempt, random));
+  }
+}
+
+async function landReviewFindingsOnce(stateDir: string, input: { prNumber: number; headSha: string; content: string },
+  opts: LandFeedbackAsyncOpts, destinationGit: LandReviewFindingsOpts["destinationGit"]): Promise<LandFeedbackResult> {
   const named = planDestinationRepository(stateDir);
   if (named.outcome !== "named") return { landed: false, files: [], error: named.outcome === "unreadable" ? named.reason
     : "no private plan destination is named, so the findings stay on the host" };
   if (!existsSync(join(named.checkoutDir, ".git"))) return { landed: false, files: [], error: "the plan destination checkout is not a git checkout" };
-  const at = planDestinationLandingOpts(opts, named);
+  const destination = planDestinationLandingOpts(opts, named);
+  const at = destinationGit === undefined ? destination : { ...destination, gitAsync: destinationGit(named.checkoutDir) };
   const { planPrPreflight: _preflight, ...kindOpts } = at;
   try {
     return await landContentAsync(named.checkoutDir, (net) => landingKindSteps(REVIEW_FINDINGS_LANDING_KIND, named.checkoutDir, kindOpts, net),
@@ -2614,6 +2679,8 @@ export interface TaskFileInput {
   proof: string;
   /** W1-T12222: a new task file from a checkout that files only task files; main need not hold the path. */
   newFile?: true;
+  /** Files with the same group key must be staged and published together. */
+  atomicGroup?: string;
 }
 
 export interface TaskFileRefusal {
@@ -2678,6 +2745,7 @@ interface StagedTaskFileMeta {
   prUrl?: string;
   /** W1-T12212: the `<owner>/<name>` it was staged for. A file staged before W1-T12212 names none. */
   repository?: string;
+  atomicPaths?: readonly string[];
 }
 
 interface StagedTaskFile extends StagedTaskFileMeta {
@@ -2693,10 +2761,12 @@ function readStagedTaskFiles(stateRoot: string): StagedTaskFile[] {
   const root = taskFilesPendingRoot(stateRoot);
   const staged: StagedTaskFile[] = [];
   for (const relPath of listRelFiles(root, ".").map((rel) => rel.slice(2)).sort()) {
-    if (relPath.endsWith(TASK_FILE_META_SUFFIX) || relPath.endsWith(".tmp")) continue;
+    if (relPath.endsWith(TASK_FILE_META_SUFFIX) || relPath.endsWith(".tmp") || relPath.startsWith(".atomic-tmp-")) continue;
     const abs = join(root, relPath);
     try {
-      staged.push({ ...(JSON.parse(readFileSync(`${abs}${TASK_FILE_META_SUFFIX}`, "utf8")) as StagedTaskFileMeta), relPath, abs });
+      const meta = JSON.parse(readFileSync(`${abs}${TASK_FILE_META_SUFFIX}`, "utf8")) as StagedTaskFileMeta;
+      const path = relPath.startsWith(".atomic-") ? relPath.slice(relPath.indexOf("/") + 1) : relPath;
+      staged.push({ ...meta, relPath: path, abs });
     } catch {
       // A file with no readable record has no base to check, so it never joins a batch; it stays for a person to read.
     }
@@ -2735,8 +2805,7 @@ export function taskFileOrigin(text: string): string {
   return /^".*"$/.test(raw) ? raw.slice(1, -1).replace(/\\(["\\])/g, "$1") : /^'.*'$/.test(raw) ? raw.slice(1, -1) : raw;
 }
 
-function writeStagedTaskFile(stateRoot: string, relPath: string, content: string | undefined, meta: StagedTaskFileMeta): void {
-  const abs = join(taskFilesPendingRoot(stateRoot), relPath);
+function writeStagedTaskFile(abs: string, content: string | undefined, meta: StagedTaskFileMeta): void {
   mkdirSync(dirname(abs), { recursive: true });
   const put = (path: string, bytes: string): void => {
     writeFileSync(`${path}.${process.pid}.tmp`, bytes, "utf8");
@@ -3134,9 +3203,75 @@ function* taskFilesLandingSteps(
       opts.log?.("task_files_landing.set_aside", { path: file.relPath, reason: refusal.reason, ...(refusal.failures ? { failures: refusal.failures } : {}), ...idRelease });
     };
 
-    // ── stage ──
+    // Stage each split as a single directory rename after every member has passed the shared preflight.
+    const groups = new Map<string, TaskFileInput[]>();
+    for (const input of inputs) {
+      if (input.atomicGroup === undefined) continue;
+      const group = groups.get(input.atomicGroup) ?? [];
+      group.push(input);
+      groups.set(input.atomicGroup, group);
+    }
+    for (const [group, members] of groups) {
+      const paths = members.map((input) => input.relPath);
+      const refusal = (reason: string, extra: Partial<TaskFileRefusal> = {}): void => {
+        result.refused.push(...paths.map((path) => ({ path, reason, ...extra })));
+      };
+      const valid = new Set(paths).size === paths.length &&
+        paths.every((path) => path.startsWith(`${shardDir}/`) && /\.ya?ml$/.test(path) && !path.includes(".."));
+      if (!valid) {
+        refusal("the atomic landing needs distinct task files");
+        continue;
+      }
+      const pending = taskFilesPendingRoot(stateRoot);
+      const key = createHash("sha256").update(JSON.stringify([repository, group, paths])).digest("hex");
+      const destination = join(pending, `.atomic-${key}`);
+      const conflicts = () => queued().some((f) => paths.includes(f.relPath));
+      if (conflicts()) {
+        refusal("another edit of an atomic landing path waits for its landing");
+        continue;
+      }
+      const files: Array<Tested & { content: string; baseBlob: string | null }> = [];
+      for (const input of members) {
+        const baseBlob = yield* mainBlobOf(input.relPath);
+        if ((baseBlob === null) !== (input.newFile === true)) break;
+        const tmpFile = join(scratch, "atomic-input");
+        writeFileSync(tmpFile, input.content);
+        const blob = (yield* net.git(["hash-object", "-w", tmpFile], { env })).trim();
+        if (blob === baseBlob) break;
+        files.push({ ...input, blob, baseBlob });
+      }
+      if (files.length !== members.length) {
+        refusal("origin/main changed a path of the atomic landing");
+        continue;
+      }
+      const verdict = yield* verdictOf(files);
+      if (verdict.timedOut !== undefined) {
+        refusal("the atomic landing preflight timed out", { failures: verdict.timedOut, timedOut: true });
+        continue;
+      }
+      if (!verdict.ok) {
+        refusal(refusalText(verdict.failures), { failures: verdict.failures, ...yield* mainRedOf(verdict.failures) });
+        continue;
+      }
+      if (conflicts()) {
+        refusal("another edit of an atomic landing path waits for its landing");
+        continue;
+      }
+      mkdirSync(pending, { recursive: true });
+      const staging = mkdtempSync(join(pending, ".atomic-tmp-"));
+      try {
+        for (const { relPath, content, baseBlob, claim, proof } of files) {
+          writeStagedTaskFile(join(staging, relPath), content, { baseBlob, claim, proof, repository, atomicPaths: paths });
+        }
+        renameSync(staging, destination);
+      } finally {
+        rmSync(staging, { recursive: true, force: true });
+      }
+    }
+
     let n = 0;
     for (const input of inputs) {
+      if (input.atomicGroup !== undefined) continue;
       const { relPath, content, claim, proof } = input;
       let baseBlob: string | null | undefined;
       const refuse = function* (reason: string, extra: Partial<TaskFileRefusal> = {}): Generator<LandingAsk, void, AskReply> {
@@ -3155,7 +3290,7 @@ function* taskFilesLandingSteps(
         yield* refuse(`origin/main does not hold ${relPath}; this landing takes only an edit of a task file that exists`);
         continue;
       }
-      const stagedAbs = join(taskFilesPendingRoot(stateRoot), relPath);
+      const stagedAbs = queued().find((f) => f.relPath === relPath)?.abs ?? join(taskFilesPendingRoot(stateRoot), relPath);
       if (existsSync(stagedAbs)) {
         if (readFileSync(stagedAbs, "utf8") !== content) yield* refuse(`another edit of ${relPath} waits for its landing`);
         continue; // the same bytes wait already
@@ -3209,7 +3344,11 @@ function* taskFilesLandingSteps(
         yield* refuse("the plan preflight ran out of its budget, so the file was not staged", { failures: verdict.timedOut, timedOut: true });
         continue;
       }
-      writeStagedTaskFile(stateRoot, relPath, content, { baseBlob, claim, proof, ...(repository === undefined ? {} : { repository }) });
+      if (queued().some((f) => f.atomicPaths !== undefined && f.relPath === relPath)) {
+        yield* refuse(`another edit of ${relPath} waits for its landing`);
+        continue;
+      }
+      writeStagedTaskFile(stagedAbs, content, { baseBlob, claim, proof, ...(repository === undefined ? {} : { repository }) });
     }
 
     const staged = queued();
@@ -3227,9 +3366,8 @@ function* taskFilesLandingSteps(
     const settle = (prUrl: string, held: ReadonlySet<string>): void => {
       for (const file of queued()) {
         if (!held.has(file.relPath) && file.prUrl === prUrl) {
-          writeStagedTaskFile(stateRoot, file.relPath, undefined, {
-            baseBlob: file.baseBlob, claim: file.claim, proof: file.proof, ...(file.repository === undefined ? {} : { repository: file.repository }),
-          });
+          const { abs, relPath: _path, prUrl: _pr, ...meta } = file;
+          writeStagedTaskFile(abs, undefined, meta);
         }
       }
     };
@@ -3366,6 +3504,7 @@ function* taskFilesLandingSteps(
 
     // ── build the batch: a first landing, or the rebuild of a red or conflicting one on current main ──
     const batch: Array<StagedTaskFile & { blob: string }> = [];
+    const unreadablePaths = new Set<string>();
     for (const file of staged) {
       const blob = (yield* net.git(["hash-object", "-w", file.abs], { env })).trim();
       const mainBlob = yield* mainBlobOf(file.relPath);
@@ -3380,6 +3519,7 @@ function* taskFilesLandingSteps(
         try {
           state = (JSON.parse(yield* net.gh(["pr", "view", file.prUrl, "--json", "state"])) as { state: string }).state;
         } catch {
+          for (const path of file.atomicPaths ?? []) unreadablePaths.add(path);
           continue; // its pull request cannot be read: the file waits, out of this batch
         }
         if (state === "CLOSED") {
@@ -3395,6 +3535,16 @@ function* taskFilesLandingSteps(
       }
       batch.push({ ...file, blob });
     }
+    const discardIncompleteGroups = function* (): Generator<LandingAsk, void, AskReply> {
+      const incomplete = batch.filter((file) => file.atomicPaths?.some((path) =>
+        !batch.some((member) => member.relPath === path && isDeepStrictEqual(member.atomicPaths, file.atomicPaths))));
+      for (const file of incomplete) {
+        yield* setAside(file, { reason: "another member of the atomic landing was removed or changed" }, yield* mainBlobOf(file.relPath));
+      }
+      batch.splice(0, batch.length, ...batch.filter((file) => !incomplete.includes(file)));
+    };
+    batch.splice(0, batch.length, ...batch.filter((file) => !unreadablePaths.has(file.relPath)));
+    yield* discardIncompleteGroups();
     if (batch.length === 0) return yield* nothingToRebuild();
     // W1-T14748: a red the destination gate names sets aside each file its findings name; an unread log holds.
     const gate = rebuilding === undefined ? undefined : yield* gateFindingsOf(rebuilding, batch);
@@ -3410,23 +3560,33 @@ function* taskFilesLandingSteps(
         yield* setAside(file, { reason, rules: [DESTINATION_GATE_RULE] }, file.baseBlob);
       }
       batch.splice(0, batch.length, ...batch.filter((f) => !named.includes(f)));
+      yield* discardIncompleteGroups();
       if (batch.length === 0) return yield* nothingToRebuild();
     }
 
+    const batchPaths = batch.map((file) => file.relPath);
+    if (new Set(batchPaths).size !== batchPaths.length) return hold("two staged edits share an atomic landing path");
     let landing = batch;
     let verdict = yield* verdictOf(landing);
     if (!verdict.ok) {
       const green: typeof batch = [];
       let mainRed = false;
+      const tested = new Set<string>();
       for (const file of batch) {
-        const alone = batch.length === 1 ? verdict : yield* verdictOf([file]);
+        if (tested.has(file.relPath)) continue;
+        const unit = file.atomicPaths === undefined ? [file] :
+          batch.filter((member) => isDeepStrictEqual(member.atomicPaths, file.atomicPaths));
+        for (const member of unit) tested.add(member.relPath);
+        const alone = unit.length === batch.length ? verdict : yield* verdictOf(unit);
         if (alone.ok) {
-          if (alone.timedOut === undefined) green.push(file);
+          if (alone.timedOut === undefined) green.push(...unit);
           continue;
         }
         const probe = yield* mainRedOf(alone.failures);
         if (probe.mainRed) mainRed = true;
-        else yield* setAside(file, { reason: refusalText(alone.failures), failures: alone.failures, mainSha: yield* freshMain(), ...probe }, file.baseBlob);
+        else for (const member of unit) {
+          yield* setAside(member, { reason: refusalText(alone.failures), failures: alone.failures, mainSha: yield* freshMain(), ...probe }, member.baseBlob);
+        }
       }
       if (mainRed) return hold(`origin/main is red at ${yield* freshMain()}, so no file was set aside and the landing waits for main to move`);
       if (green.length === 0) return yield* nothingToRebuild();
@@ -3469,9 +3629,8 @@ function* taskFilesLandingSteps(
     if (!prUrl) return wait(`pushed to ${kind.branch} but ${error ?? "its pull request did not open"}`);
     settle(prUrl, new Set(paths));
     for (const file of landing) {
-      writeStagedTaskFile(stateRoot, file.relPath, undefined, {
-        baseBlob: file.baseBlob, claim: file.claim, proof: file.proof, ...(file.repository === undefined ? {} : { repository: file.repository }), prUrl,
-      });
+      const { abs, relPath: _path, blob: _blob, ...meta } = file;
+      writeStagedTaskFile(abs, undefined, { ...meta, prUrl });
     }
     result.prUrl = prUrl;
     result.landed = paths;
