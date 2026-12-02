@@ -11,7 +11,7 @@ import { fixedClock } from "./clock.js";
 /** True only when a `ps` scan reads and lists group `pgid` with every row a zombie (`stat` starting `Z`). */
 export function groupHoldsOnlyZombies(pgid: number, listFn: () => string = () => execFileSync("ps", ["-eo", "pid=,pgid=,stat="], { encoding: "utf8" })): boolean {
   let out: string;
-  try { out = listFn(); } catch { return false; }
+  try { out = listFn(); } catch { return false; /* unreadable is unknown, so the EPERM stays a cleanup failure */ }
   const stats = out.split("\n").map((line) => line.trim().split(/\s+/)).filter(([, group]) => Number(group) === pgid).map(([, , stat]) => stat ?? "");
   return stats.length > 0 && stats.every((stat) => stat.startsWith("Z"));
 }
