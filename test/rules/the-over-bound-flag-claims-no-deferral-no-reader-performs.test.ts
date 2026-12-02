@@ -1,3 +1,4 @@
+// @census-reads: src/ test/rules/the-over-bound-flag-claims-no-deferral-no-reader-performs.test.ts — every source module, for a reader of overBound, and itself.
 // W1-T15786: LedgerCompactionDecision.overBound is a measurement the ledger line carries, not a deferral.
 // Its doc comment once told full-union consumers to defer on it while no reader did; this suite keeps the
 // comment and the code in agreement by walking src/ for readers of the flag.
