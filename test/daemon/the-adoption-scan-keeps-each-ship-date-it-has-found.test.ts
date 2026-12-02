@@ -157,7 +157,7 @@ for (const [mode, run] of Object.entries(runners)) {
 }
 
 for (const [mode, run] of Object.entries(runners)) {
-  test(`W1-T15752 criterion 1: ${mode} reads another checkout's dates for the same repository and rejects another repository's`, async (t) => {
+  test(`W1-T15752 criterion 1: another checkout of the same repository reads the stored dates, another repository does not (${mode})`, async (t) => {
     const f = fixture(t);
     f.repo.git("remote", "add", "origin", "https://reader:not-a-real-secret@example.invalid/owner/repo.git");
     // Inside the fixture, so removing the fixture removes this worktree too (W1-T5625).
