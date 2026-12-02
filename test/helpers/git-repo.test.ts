@@ -4,12 +4,21 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "./git-repo.js";
-import { RMD_TMP_PREFIX } from "../../src/lib/tmp.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { DEAD_PUSH_ROOT, GITHUB_PUSH_PREFIXES } from "#test/setup/no-live-remote.js";
+
+function gitConfigEnv(): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("GIT_CONFIG")));
+}
+
+const configEnvBeforeImport = gitConfigEnv();
+const { GIT_REPO_FIXTURE_IDENTITY, gitRepo, originWithClone } = await import("#test/helpers/git-repo.js");
+const configEnvAfterImport = gitConfigEnv();
 
 // ── identity: set on every commit, even with NO ambient config to fall back to ──────────────────
 
@@ -113,4 +122,46 @@ test("gitRepo({ cloneFrom }): clones an existing repo rather than initializing a
   const clone = gitRepo({ cloneFrom: origin.dir });
   assert.equal(clone.git("rev-parse", "HEAD"), origin.git("rev-parse", "HEAD"));
   assert.equal(clone.git("log", "--format=%H"), origin.git("log", "--format=%H"));
+});
+
+test("W1-T15303 criterion 1: fixture Git disables automatic maintenance and leaves planted locks alone", async (t) => {
+  const locks = Array.from({ length: 10 }, () => {
+    const repo = gitRepo({ scope: t, seedCommit: false });
+    const lock = join(repo.dir, ".git", "objects", "maintenance.lock");
+    repo.git("commit", "--quiet", "--allow-empty", "-m", "maintenance probe");
+    writeFileSync(lock, "");
+    return lock;
+  });
+  await delay(1_000);
+  for (const lock of locks) assert.ok(existsSync(lock), `automatic maintenance removed ${lock}`);
+
+  const seeded = gitRepo({ scope: t });
+  const worktree = seeded.addWorktree(join(seeded.dir, "wt"), "feature");
+  const cloneFrom = gitRepo({ scope: t, cloneFrom: seeded.dir });
+  const { origin, clone } = originWithClone(join(seeded.dir, "clone"), { scope: t });
+  for (const repo of [seeded, origin, cloneFrom, clone, worktree]) {
+    assert.equal(repo.git("config", "--get", "maintenance.auto"), "false", repo.dir);
+  }
+});
+
+test("W1-T15303 criterion 2: helper appends one Git setting and preserves setup config and fixture identity", (t) => {
+  assert.deepEqual(configEnvAfterImport, configEnvBeforeImport);
+  const repo = gitRepo({ scope: t });
+
+  // Git reports alternating scopes and entries. Compare command scope to a Git inheriting process.env.
+  const configArgs = ["config", "--null", "--list", "--show-scope"];
+  const commandEntries = (config: string) => config.split("\0")
+    .filter((_, i, fields) => i % 2 === 1 && fields[i - 1] === "command");
+  const inherited = commandEntries(execFileSync("git", ["-C", repo.dir, ...configArgs], { encoding: "utf8" }));
+  for (const prefix of GITHUB_PUSH_PREFIXES) {
+    assert.ok(inherited.includes(`url.${DEAD_PUSH_ROOT}.pushinsteadof\n${prefix}`));
+  }
+  assert.ok(inherited.includes("gc.auto\n0"));
+  assert.ok(inherited.includes("receive.autogc\nfalse"));
+  const inheritedCount = Number(configEnvBeforeImport.GIT_CONFIG_COUNT);
+  assert.deepEqual(commandEntries(repo.git(...configArgs)), inherited.toSpliced(inheritedCount, 0, "maintenance.auto\nfalse"));
+
+  const identity = `${GIT_REPO_FIXTURE_IDENTITY.name} <${GIT_REPO_FIXTURE_IDENTITY.email}>`;
+  assert.equal(repo.git("log", "-1", "--format=%an <%ae>%n%cn <%ce>"), `${identity}\n${identity}`);
+  assert.deepEqual(gitConfigEnv(), configEnvBeforeImport);
 });
