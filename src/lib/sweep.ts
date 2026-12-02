@@ -1733,6 +1733,9 @@ export interface BuildSweepEffectsDeps {
     opts: { executionMode: "semantic"; planOnlyFiling?: boolean; reviewAttemptId?: string; onPhase?: (phase: string) => void;
       excludeProviders?: readonly WorkerProviderId[] },
   ) => Promise<number>;
+  /** W1-T15448: the live-and-shadow pairing a settled full review starts, wired by the sweep entrypoint (a static
+   *  import here would close a module cycle through reviewer-health). It never rejects. Omitted: no pairing. */
+  pairAfterLiveReviewImpl?: (pr: { prUrl: string; headSha: string }) => void;
   spawnImpl?: (args: SpawnWorkerArgs) => Promise<WorkerResult>;
   pushEmptyCommit?: typeof gitPushEmptyCommit;
   issuesImpl?: IssueGateway;
@@ -3218,6 +3221,13 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     });
   if (deps.reviewRunner) reviewRunner = deps.reviewRunner;
 
+  // W1-T15448: after a full review settles, one shadow of its head on the other provider, admitted on that provider's
+  // measured headroom. Never awaited by the lane and never thrown into it: a shadow publishes nothing and gates nothing.
+  const pairAfterLiveReview = (pr: ReviewDispatchPr, mode: ReviewDispatchMode): void => {
+    if (deps.pairAfterLiveReviewImpl === undefined || mode.kind !== "full-review" || workerSpawnRetiredBy() !== undefined) return;
+    deps.pairAfterLiveReviewImpl({ prUrl: pr.prUrl, headSha: pr.headSha });
+  };
+
   const admission: AdmissionObserver = deps.contributorAdmissionImpl ?? ((target, action) =>
     observeContributorAdmission(config.contributorAdmission, target, action, log));
   const observePr = async (pr: OpenPrView, action: Parameters<AdmissionObserver>[1]): Promise<void> => {
@@ -4237,7 +4247,12 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           }) : undefined;
         if (hosted !== undefined) {
           // Carry the daemon's hold through child startup and settlement, including a failed child.
-          const settled = hosted.settled.finally(releaseHead);
+          const releaseHostedHead = releaseHead;
+          const settled = hosted.settled.finally(() => {
+            releaseHostedHead();
+            // A hosted review can exit nonzero after posting FAIL. Check for the posted row on either settlement.
+            pairAfterLiveReview(pr, mode);
+          });
           releaseHead = undefined;
           // W1-T15116: the launched child's pid (run-child.ts spawnReview), so memory.high admission reads its own live RSS.
           void adoptChildWork({
@@ -4277,6 +4292,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           exit,
           review_mode: mode.kind,
         });
+        pairAfterLiveReview(pr, mode);
       } catch (e) {
         log("sweep.post_review.failed", {
           ...(postedAtMs === undefined ? {} : { post_to_settle_ms: Math.max(0, systemClock.now() - postedAtMs) }),
