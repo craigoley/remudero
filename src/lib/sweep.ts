@@ -1733,6 +1733,9 @@ export interface BuildSweepEffectsDeps {
     opts: { executionMode: "semantic"; planOnlyFiling?: boolean; reviewAttemptId?: string; onPhase?: (phase: string) => void;
       excludeProviders?: readonly WorkerProviderId[] },
   ) => Promise<number>;
+  /** W1-T15448: the live-and-shadow pairing a settled full review starts, wired by the sweep entrypoint (a static
+   *  import here would close a module cycle through reviewer-health). It never rejects. Omitted: no pairing. */
+  pairAfterLiveReviewImpl?: (pr: { prUrl: string; headSha: string }) => void;
   spawnImpl?: (args: SpawnWorkerArgs) => Promise<WorkerResult>;
   pushEmptyCommit?: typeof gitPushEmptyCommit;
   issuesImpl?: IssueGateway;
@@ -3218,6 +3221,13 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     });
   if (deps.reviewRunner) reviewRunner = deps.reviewRunner;
 
+  // W1-T15448: after a full review settles, one shadow of its head on the other provider, admitted on that provider's
+  // measured headroom. Never awaited by the lane and never thrown into it: a shadow publishes nothing and gates nothing.
+  const pairAfterLiveReview = (pr: ReviewDispatchPr, mode: ReviewDispatchMode): void => {
+    if (deps.pairAfterLiveReviewImpl === undefined || mode.kind !== "full-review" || workerSpawnRetiredBy() !== undefined) return;
+    deps.pairAfterLiveReviewImpl({ prUrl: pr.prUrl, headSha: pr.headSha });
+  };
+
   const admission: AdmissionObserver = deps.contributorAdmissionImpl ?? ((target, action) =>
     observeContributorAdmission(config.contributorAdmission, target, action, log));
   const observePr = async (pr: OpenPrView, action: Parameters<AdmissionObserver>[1]): Promise<void> => {
@@ -4237,7 +4247,12 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           }) : undefined;
         if (hosted !== undefined) {
           // Carry the daemon's hold through child startup and settlement, including a failed child.
-          const settled = hosted.settled.finally(releaseHead);
+          const releaseHostedHead = releaseHead;
+          const settled = hosted.settled.finally(() => {
+            releaseHostedHead();
+            // A hosted review can exit nonzero after posting FAIL. Check for the posted row on either settlement.
+            pairAfterLiveReview(pr, mode);
+          });
           releaseHead = undefined;
           // W1-T15116: the launched child's pid (run-child.ts spawnReview), so memory.high admission reads its own live RSS.
           void adoptChildWork({
@@ -4277,6 +4292,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           exit,
           review_mode: mode.kind,
         });
+        pairAfterLiveReview(pr, mode);
       } catch (e) {
         log("sweep.post_review.failed", {
           ...(postedAtMs === undefined ? {} : { post_to_settle_ms: Math.max(0, systemClock.now() - postedAtMs) }),
@@ -23331,6 +23347,12 @@ export function inFlightReviewRunsNow(): Promise<void>[] {
   return [...inFlightReviewRuns.keys()];
 }
 
+/** Close light-pass review refills without taking the STOP drain snapshot yet. */
+export function closeLightPassRefills(): void {
+  lightPassRefillsClosed = true;
+  lightPassRefillEpoch++;
+}
+
 /** Wait for the reviews in flight NOW to settle, bounded. Reviews admitted after the call are not
  *  awaited, so the drain cannot be extended by new work. Returns how many were still running at the bound. */
 export async function drainInFlightReviews(opts: {
@@ -23340,10 +23362,7 @@ export async function drainInFlightReviews(opts: {
   closeRefills?: boolean;
 }): Promise<number> {
   // A drain is an exit: a freed lane must not refill behind it. The next light pass reopens refills.
-  if (opts.closeRefills !== false) {
-    lightPassRefillsClosed = true;
-    lightPassRefillEpoch++;
-  }
+  if (opts.closeRefills !== false) closeLightPassRefills();
   const running = [...inFlightReviewRuns.keys()];
   for (const work of running) opts.onWait?.(reviewRestartItem(work, inFlightReviewRuns.get(work)!));
   if (running.length === 0) return 0;
@@ -34726,7 +34745,27 @@ const inFlightNote = (inFlight: number): string => (inFlight > 0 ? `, in-flight 
 // Closed by `drainInFlightReviews` (an exit), reopened by the next light pass.
 let lightPassRefillsClosed = false;
 let lightPassRefillEpoch = 0;
-registerProcessExitLatch("light-pass-refills", () => { lightPassRefillsClosed = false; }); // W1-T13363
+/** W1-T15435: the daemon's stop holds review intake while it waits on a detached judge; no light pass reopens it. */
+const reviewIntakeHolds = new Map<symbol, string>();
+registerProcessExitLatch("light-pass-refills", () => { lightPassRefillsClosed = false; reviewIntakeHolds.clear(); }); // W1-T13363
+const reviewIntakeHeldBy = (): string | undefined => reviewIntakeHolds.values().next().value;
+
+/** W1-T15435 — A STOP CLOSES REVIEW INTAKE BEFORE IT WAITS. `rmd stop` with a lifetime-pressure judge pending waits on
+ *  the judge before {@link drainInFlightReviews}; a review settling in that wait refilled its lane and started a review
+ *  the exit then lost (host review, 2026-12-01). The hold closes refills as the drain does, and while it stands a light
+ *  pass neither reopens them nor admits a review. In-flight reviews run on. The returned release lifts this hold, and
+ *  when the last hold lifts with no drain closing refills meanwhile, refills return to their state before the hold. */
+export function holdReviewIntake(detail: string): () => void {
+  const hold = Symbol(detail);
+  const closedBefore = lightPassRefillsClosed;
+  reviewIntakeHolds.set(hold, detail);
+  lightPassRefillsClosed = true;
+  const heldEpoch = ++lightPassRefillEpoch;
+  return () => {
+    reviewIntakeHolds.delete(hold);
+    if (reviewIntakeHolds.size === 0 && heldEpoch === lightPassRefillEpoch) lightPassRefillsClosed = closedBefore;
+  };
+}
 
 const lightPassActionScope = new AsyncLocalStorage<{ onMemoryWait: () => void }>();
 const lightPassMemoryWaits = new Map<string, { sinceMs: number }>();
@@ -35157,7 +35196,7 @@ async function runSweepLightPassCore(
   let openEscalations: Promise<OpenIssue[]> | undefined;
   if (readOpenEscalations) deps = { ...deps,
     readOpenEscalations: () => openEscalations ??= Promise.resolve().then(readOpenEscalations) };
-  if (!deps.restartAdmission) lightPassRefillsClosed = false;
+  if (!deps.restartAdmission && reviewIntakeHeldBy() === undefined) lightPassRefillsClosed = false;
   // W1-T526/W1-T2792 — THE QUEUE-ADMISSION RULE. The light pass admits at most the existing
   // `reviewLanes` semantic width, never the old hidden hard-coded one. Every other PR's own
   // `deps.actionable` is wrapped so its disposition is still reconciled and its loss attributable.
@@ -35240,8 +35279,8 @@ async function runSweepLightPassCore(
   recordReviewOrderShadow(deps, selectionLedgerLines, reviewAdmissionCandidates(unreserved, policy, now, outcomes),
     selected.spawning, now, semanticBound);
   const latchHeld = new Set<number>();
-  const admitAfterLatch = (pr: OpenPrView): boolean =>
-    deps.restartAdmission?.(reviewsInPlanLane(pr) ? "plan-review" : "review", "light") !== false || !latchHeld.add(pr.prNumber);
+  const admitAfterLatch = (pr: OpenPrView): boolean => (reviewIntakeHeldBy() === undefined
+    && deps.restartAdmission?.(reviewsInPlanLane(pr) ? "plan-review" : "review", "light") !== false) || !latchHeld.add(pr.prNumber);
   const spawning = selected.spawning.filter(admitAfterLatch);
   const planSlots = flowShares === undefined ? Infinity : Math.max(0, flowReviewRoom(policySemanticBound, flowShares) - spawning.length);
   const planFilings = selected.planFilings.slice(0, planSlots).filter(admitAfterLatch);
@@ -35492,7 +35531,8 @@ async function runSweepLightPassCore(
               standDownReasonFor: (d) =>
                 isReviewLaneDisposition(d)
                   ? (latchHeld.has(pr.prNumber)
-                      ? (deps.restartAdmission?.heldBy !== undefined ? `not admitted this pass: ${deps.restartAdmission.heldBy}`
+                      ? (reviewIntakeHeldBy() !== undefined ? `not admitted this pass: ${reviewIntakeHeldBy()}`
+                        : deps.restartAdmission?.heldBy !== undefined ? `not admitted this pass: ${deps.restartAdmission.heldBy}`
                         : "not admitted this pass: restart latched, and the review would outlast its drain")
                       : heldElsewhere.has(lightPassHeadKey(pr))
                       // W1-T7955: the review is running, admitted by an overlapping pass — not a lost admission.

@@ -3191,15 +3191,23 @@ function* taskFilesLandingSteps(
     };
     const refusalText = (failures: PlanPrPreflightResult["failures"]): string =>
       `the plan preflight refused it: ${failures.map((f) => `[${f.check}] ${f.firstLine}`).join("; ")}`;
-    const setAside = function* (file: StagedTaskFile, refusal: Omit<TaskFileRefusal, "path">, mainBlob: string | null): Generator<LandingAsk, void, AskReply> {
+    const setAside = function* (
+      file: StagedTaskFile | { relPath: string; content: string }, refusal: Omit<TaskFileRefusal, "path">, mainBlob: string | null,
+    ): Generator<LandingAsk, void, AskReply> {
       let idRelease: SetAsideIdRelease | undefined;
-      if (file.baseBlob === null) idRelease = yield* releaseUnlessMainDeclares(readFileSync(file.abs, "utf8"), file.relPath, mainBlob, refusal.reason);
+      if ("abs" in file && file.baseBlob === null) idRelease = yield* releaseUnlessMainDeclares(readFileSync(file.abs, "utf8"), file.relPath, mainBlob, refusal.reason);
       const to = join(taskFilesRefusedRoot(stateRoot), file.relPath);
       mkdirSync(dirname(to), { recursive: true });
-      renameSync(file.abs, to);
+      if ("abs" in file) renameSync(file.abs, to);
+      else {
+        writeFileSync(`${to}.${process.pid}.tmp`, file.content, "utf8");
+        renameSync(`${to}.${process.pid}.tmp`, to);
+      }
       writeFileSync(`${to}${TASK_FILE_META_SUFFIX}`, `${JSON.stringify({ reason: refusal.reason })}\n`, "utf8");
-      rmSync(`${file.abs}${TASK_FILE_META_SUFFIX}`, { force: true });
-      result.setAside.push({ path: file.relPath, ...refusal });
+      if ("abs" in file) {
+        rmSync(`${file.abs}${TASK_FILE_META_SUFFIX}`, { force: true });
+        result.setAside.push({ path: file.relPath, ...refusal });
+      }
       opts.log?.("task_files_landing.set_aside", { path: file.relPath, reason: refusal.reason, ...(refusal.failures ? { failures: refusal.failures } : {}), ...idRelease });
     };
 
@@ -3372,10 +3380,10 @@ function* taskFilesLandingSteps(
       }
     };
     /** W1-T13209: the task files the landing branch's head changes against main, or why they cannot be read. */
-    const headPaths = function* (): Generator<LandingAsk, ReadonlySet<string> | string, AskReply> {
+    const headPaths = function* (headSha?: string): Generator<LandingAsk, ReadonlySet<string> | string, AskReply> {
       try {
         if (!(yield* refreshLandingRef(net, kind.branch))) return new Set(); // no branch, so its pull request carries nothing
-        const tip = `refs/remotes/origin/${kind.branch}`;
+        const tip = headSha ?? `refs/remotes/origin/${kind.branch}`;
         const base = (yield* net.git(["merge-base", yield* freshMain(), tip])).trim();
         return new Set((yield* net.git(["diff", "--name-only", base, tip, "--", shardDir])).split("\n").map((l) => l.trim()).filter(Boolean));
       } catch (e) {
@@ -3384,7 +3392,7 @@ function* taskFilesLandingSteps(
       }
     };
     /** W1-T13210: the open pull request this pass rebuilds, because its head is red or conflicts with main. */
-    let rebuilding: (OpenLandingPr & LandingPrChecks & { headRefOid: string }) | undefined;
+    let rebuilding: (OpenLandingPr & LandingPrChecks & { headRefOid: string; paths: ReadonlySet<string> }) | undefined;
     /**
      * W1-T13210: wait behind an open landing pull request, with one row for each change of what the lane waits on:
      * the pull request and its head, its checks, and how many edits wait. A row a pass would bury the change.
@@ -3407,12 +3415,9 @@ function* taskFilesLandingSteps(
     const hold = (reason?: string): TaskFilesLandingResult =>
       rebuilding ? waitBehind(rebuilding, rebuilding, reason === undefined ? {} : { reason }) : wait(reason);
     type GateFindings = { runId: string; findings: Array<{ path: string; finding: string }> } | { unread: string };
-    /**
-     * W1-T14748: the destination gate's findings for `files`, read from its failed job's log, or why they cannot be
-     * read; undefined unless the landing targets the plan destination and the gate is among the failing checks.
-     */
-    const gateFindingsOf = function* (pr: LandingPrChecks, files: ReadonlyArray<{ relPath: string }>): Generator<LandingAsk, GateFindings | undefined, AskReply> {
-      if (pr.checks !== "red" || !pr.failing.includes(DESTINATION_GATE_CHECK) || repository === undefined || repository !== destinationKey) return undefined;
+    const destinationGateFailed = (pr: LandingPrChecks): boolean =>
+      pr.checks === "red" && pr.failing.includes(DESTINATION_GATE_CHECK) && repository !== undefined && repository === destinationKey;
+    const gateFindingsOf = function* (pr: LandingPrChecks & { paths: ReadonlySet<string> }): Generator<LandingAsk, GateFindings, AskReply> {
       const job = /\/actions\/runs\/(\d+)\/job\/(\d+)/.exec(pr.failingDetailsUrl?.[DESTINATION_GATE_CHECK] ?? "");
       if (job === null) return { unread: `the failing ${DESTINATION_GATE_CHECK} check names no job` };
       const runId = job[1]!, jobId = job[2]!;
@@ -3426,10 +3431,14 @@ function* taskFilesLandingSteps(
       const findings: Array<{ path: string; finding: string }> = [];
       for (const raw of text.split("\n")) {
         const line = raw.replace(/\r$/, "").replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z /, "");
-        const file = files.find((f) => line.startsWith(`${f.relPath}: `));
-        if (file !== undefined) findings.push({ path: file.relPath, finding: line.slice(file.relPath.length + 2) });
+        const separator = line.indexOf(": ");
+        if (separator < 0) continue;
+        const path = line.slice(0, separator);
+        if (pr.paths.has(path)) findings.push({ path, finding: line.slice(separator + 2) });
       }
-      return findings.length > 0 ? { runId, findings } : { unread: `the log of ${DESTINATION_GATE_CHECK} job ${jobId} (run ${runId}) names no staged file` };
+      return findings.length > 0 ? { runId, findings } : {
+        unread: `the log of ${DESTINATION_GATE_CHECK} job ${jobId} (run ${runId}) names no staged file or other task file carried by the pull request head`,
+      };
     };
     /** W1-T14748: hold on an unread gate log, with one row and one escalation for each pull request head. */
     const gateFindingsUnread = function* (pr: OpenLandingPr & { headRefOid: string }, reason: string, files: string[]): Generator<LandingAsk, TaskFilesLandingResult, AskReply> {
@@ -3467,13 +3476,13 @@ function* taskFilesLandingSteps(
       }
       if (!pr) return undefined;
       result.prUrl = pr.url;
-      const held = yield* headPaths();
+      const judged = landingPrChecks(pr);
+      const held = yield* headPaths(destinationGateFailed(judged) ? pr.headRefOid : undefined);
       if (typeof held === "string") return wait(`the head of ${kind.branch} cannot be read, so no staged file counts as carried by ${pr.url}: ${held}`);
       result.landed = queued().map((f) => f.relPath).filter((p) => held.has(p));
       settle(pr.url, held);
-      const judged = landingPrChecks(pr);
       if (rebuilding === undefined && (judged.checks === "red" || judged.checks === "conflicting") && pr.headRefOid !== undefined) {
-        rebuilding = { ...pr, ...judged, headRefOid: pr.headRefOid };
+        rebuilding = { ...pr, ...judged, headRefOid: pr.headRefOid, paths: held };
         return undefined;
       }
       return waitBehind(pr, judged);
@@ -3546,20 +3555,37 @@ function* taskFilesLandingSteps(
     batch.splice(0, batch.length, ...batch.filter((file) => !unreadablePaths.has(file.relPath)));
     yield* discardIncompleteGroups();
     if (batch.length === 0) return yield* nothingToRebuild();
-    // W1-T14748: a red the destination gate names sets aside each file its findings name; an unread log holds.
-    const gate = rebuilding === undefined ? undefined : yield* gateFindingsOf(rebuilding, batch);
-    if (rebuilding !== undefined && gate !== undefined && "unread" in gate) return yield* gateFindingsUnread(rebuilding, gate.unread, batch.map((f) => f.relPath));
-    if (gate !== undefined && !("unread" in gate)) {
-      const named = batch.filter((f) => gate.findings.some((g) => g.path === f.relPath));
-      for (const file of named) {
-        const finding = gate.findings.filter((g) => g.path === file.relPath).map((g) => g.finding).join(" | ");
+    if (rebuilding !== undefined && destinationGateFailed(rebuilding)) {
+      const gate = yield* gateFindingsOf(rebuilding);
+      const waiting = batch.map(f => f.relPath);
+      if ("unread" in gate) return yield* gateFindingsUnread(rebuilding, gate.unread, waiting);
+      const named = new Set(gate.findings.map(g => g.path));
+      const rejected: Array<{ relPath: string; blob: string; content: string }> = [];
+      try {
+        for (const relPath of named) {
+          const blob = (yield* net.git(["rev-parse", "--verify", `${rebuilding.headRefOid}:${relPath}`])).trim();
+          rejected.push({ relPath, blob, content: yield* net.git(["cat-file", "blob", blob]) });
+        }
+      } catch (error) {
+        const reason = String((error as Error)?.message ?? error);
+        return yield* gateFindingsUnread(rebuilding, `the task files refused in run ${gate.runId} cannot be read from the pull request head: ${reason}`, waiting);
+      }
+      for (const file of rejected) {
+        const finding = gate.findings.filter(g => g.path === file.relPath).map(g => g.finding).join(" | ");
         const reason = `the plan destination gate refused it: ${finding} (run ${gate.runId})`;
+        const pending = batch.findIndex(f => f.relPath === file.relPath && f.blob === file.blob);
+        const saved = join(taskFilesRefusedRoot(stateRoot), file.relPath);
+        // A failed rebuild may see the same red head again. Keep the first set-aside row for its saved bytes.
+        if (pending < 0 && rememberedRecordRefusal(stateRoot, file.relPath, file.blob)?.reason === reason &&
+          existsSync(saved) && readFileSync(saved, "utf8") === file.content) continue;
         const first_refused_at = (opts.clock ?? systemClock).iso();
         rememberRecordRefusal(stateRoot, { path: file.relPath, blob: file.blob, rules: [DESTINATION_GATE_RULE], failures: [], reason, first_refused_at });
         opts.log?.("task_files_landing.refusal_remembered", { path: file.relPath, blob: file.blob, rule: DESTINATION_GATE_RULE, lane, run_id: gate.runId });
-        yield* setAside(file, { reason, rules: [DESTINATION_GATE_RULE] }, file.baseBlob);
+        const stagedFile = batch[pending];
+        yield* setAside(stagedFile ?? file, { reason, rules: [DESTINATION_GATE_RULE] }, stagedFile?.baseBlob ?? null);
+        if (stagedFile !== undefined) batch.splice(pending, 1);
       }
-      batch.splice(0, batch.length, ...batch.filter((f) => !named.includes(f)));
+      batch.splice(0, batch.length, ...batch.filter((f) => !named.has(f.relPath)));
       yield* discardIncompleteGroups();
       if (batch.length === 0) return yield* nothingToRebuild();
     }

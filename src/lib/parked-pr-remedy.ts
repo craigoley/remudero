@@ -643,10 +643,13 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
     if (landingError !== undefined && !partial) throw new Error(`the task files did not land: ${landingError}`);
     const partialRefusal = partial ? [...new Set([...otherRefusals, ...(landingError === undefined ? [] : [landingError])])].join("; ") : undefined;
     if (closed) {
+      const waits = landed.prUrl !== undefined && landed.staged?.includes(heldFile.relPath) === true;
+      const location = waits ? `. Its record waits to land in ${landed.prUrl}. Answer it in the inbox once it lands.`
+        : `${landed.prUrl === undefined ? "" : `, filed in ${landed.prUrl}`}. Answer it in the inbox and the rebuild runs.`;
       await host.closePr(pr.prUrl, `Closed by the sweep (${pr.isPlanFiling === true ? "W1-T13047" : "W1-T12709"}): ` +
         `${pr.isPlanFiling === true ? "the plan-scoped round on this plan filing is exhausted, so it" : "no part of this pull request"} ` +
         `can merge without operator input. The held rebuild task ${heldTaskId} carries the question and this pull request's findings` +
-        `${landed.prUrl === undefined ? "" : `, filed in ${landed.prUrl}`}. Answer it in the inbox and the rebuild runs.`);
+        location);
     }
     ctx.append({ ...row, outcome: "taken", reason: decision.reason, held_task_id: heldTaskId,
       criteria: moving.inputCriteria.map(c => c.claim), ...(landed.prUrl === undefined ? {} : { landing_pr_url: landed.prUrl }),

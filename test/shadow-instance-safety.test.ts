@@ -39,6 +39,7 @@ import type { Config } from "../src/lib/config.js";
 import type { Plan } from "../src/lib/plan.js";
 import type { WorkerResult } from "../src/lib/worker.js";
 import { withGhShim, withoutRegistrySelection } from "#test/helpers/gh-shim.js";
+import { resolveOwnerRepoAt } from "#src/lib/owner-repo.js";
 import { gitRepo } from "./helpers/git-repo.js";
 import {
   buildSweepEffects,
@@ -388,6 +389,10 @@ test("private registry selection reaches real host and daemon readers: actual sw
   const ledgerPath = join(containerRoot, "state", "ledger.ndjson");
   writeFileSync(ledgerPath, "");
   writeFileSync(fixture.selected, registry("shadow") + `    state_dir: ${hostRoot}\n    container_name: ${container}\n    image: ${image}\n`);
+  // Production readers resolve the REAL checkout's origin (its own sweep identity, the escalation route) and remember
+  // the answer process-wide. The stub hands those reads to the real git, so a later test in this process never reads
+  // this fixture's owner/repo back for the checkout it runs in.
+  const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
   const stub = `#!${process.execPath}
 const fs=require("node:fs"), path=require("node:path"), args=process.argv.slice(2), bin=path.basename(process.argv[1]);
 fs.appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify([bin,...args])+"\\n");
@@ -397,8 +402,10 @@ else if(bin==="docker" && args[0]==="exec") { process.stdout.write(${JSON.string
 else if(bin==="git" && args[2]==="log") { process.stdout.write(${JSON.stringify(sha)}); }
 else if(bin==="git" && args[2]==="show") { process.stdout.write(args[3].endsWith(":package-lock.json") ? '{"lockfileVersion":3,"packages":{"":{}}}' : '{}'); }
 else if(bin==="git" && args[2]==="rev-list") { process.stdout.write(args.includes("--parents") ? ${JSON.stringify(sha)} : "0"); }
-else if(bin==="git" && args[2]==="config" && args.at(-1)==="remote.origin.url") { process.stdout.write("https://github.com/owner/repo.git"); }
+else if(bin==="git" && args[2]==="config" && args.at(-1)==="remote.origin.url" && !isLiveRoot(args[1])) { process.stdout.write("https://github.com/owner/repo.git"); }
+else if(bin==="git" && args[2]==="config" && args.at(-1)==="remote.origin.url") { process.exitCode=require("node:child_process").spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" }).status ?? 1; }
 else { process.stderr.write("forbidden fixture transport"); process.exitCode=97; }
+function isLiveRoot(root) { try { return fs.realpathSync(root) === ${JSON.stringify(realpathSync(REPO_ROOT))}; } catch { return false; } }
 `;
   for (const name of ["docker", "git", "az", "systemctl", "install-host-units.sh"]) writeFileSync(join(bin, name), stub, { mode: 0o755 });
   const calls = () => readFileSync(callsPath, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as string[]);
@@ -413,7 +420,8 @@ else { process.stderr.write("forbidden fixture transport"); process.exitCode=97;
         { Type: "bind", Source: "/srv/synthetic/private.yaml", Destination: fixture.selected, RW: false },
       ] };
       const logs: Array<Record<string, unknown>> = [];
-      const effects = buildSweepEffects({ owner: "owner", repo: "repo", repoRoot: fixture.root,
+      // The fixture names its sweep's own repository rather than reading it from the stubbed origin of the real checkout.
+      const effects = buildSweepEffects({ owner: "owner", repo: "repo", localRepoName: "repo", repoRoot: fixture.root,
         config: { root: containerRoot, installRoot: fixture.root, claudeBin: "/bin/false" }, ledgerPath,
         runId: "selected-namespace-sweep", plan: { tasks: [], byId: new Map() } as Plan,
         readJsonImpl: async () => [], ghRunImpl: () => assert.fail("unexpected GitHub write"),
@@ -465,6 +473,15 @@ else { process.stderr.write("forbidden fixture transport"); process.exitCode=97;
     fixture.cleanup();
   }
 }));
+
+test("W1-T15636 criterion 1: after the actual-sweep fixture, the real checkout's owner still comes from its real origin", () => {
+  // The sweep fixture above runs with a `git` stub first on the command search path that answers every origin read with owner/repo. A later test in
+  // this process that resolves the real checkout (the selected-child CLI case) must not read that stub's answer back.
+  const url = execFileSync("git", ["-C", REPO_ROOT, "config", "--get", "remote.origin.url"], { encoding: "utf8" }).trim();
+  const real = /[/:]([^/:]+)\/([^/]+?)(?:\.git)?$/.exec(url);
+  assert.ok(real, `positive control: the checkout has a parseable origin (${url})`);
+  assert.deepEqual(resolveOwnerRepoAt(REPO_ROOT), { owner: real[1], repo: real[2] });
+});
 
 test("selected supervisor defaults cover target refusals derived waits and nested binding changes without live effects", async () => {
   const fixture = runtimeRegistryFixture(), stateRoot = join(fixture.root, "selected-state"), calls: string[][] = [];

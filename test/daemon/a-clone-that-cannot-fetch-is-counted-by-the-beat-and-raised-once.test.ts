@@ -129,20 +129,37 @@ test("W1-T13410 criterion 1: invariant:the-count-is-read-not-constant — a clon
   }
 });
 
-test("W1-T13410 criterion 2: invariant:the-count-is-bounded — a cat-file that does not end inside the BACKSTOP is stopped, the beat publishes unknown and its other fields", () => {
+test("W1-T15641 criterion 1: W1-T13410 criterion 2: invariant:the-count-is-bounded — a cat-file that does not end inside the BACKSTOP is stopped, the beat publishes unknown and its other fields", () => {
   const f = fixture();
   const pidFile = join(f.dir, "sleeper.pid");
+  const slowRead = join(f.dir, "slow-first-read");
   try {
     writeFileSync(join(f.binDir, "git"), [
       "#!/usr/bin/env bash",
-      `case " $* " in *" cat-file --batch-check "*) echo $$ > ${JSON.stringify(pidFile)}; exec sleep 300 ;; esac`,
+      // The probe's first read is slower than the 1 s backstop, as on a loaded host: only the handshake below keeps
+      // the sleeping cat-file reachable inside the bound.
+      `case " $* " in *" cat-file --batch-check "*) echo $$ > ${JSON.stringify(pidFile)}; exec sleep 300 ;; *" for-each-ref "*) sleep 1.5; : > ${JSON.stringify(slowRead)} ;; esac`,
       `exec ${JSON.stringify(REAL_GIT)} "$@"`,
+      "",
+    ].join("\n"), { mode: 0o755 });
+    // A handshake `timeout`: its DURATION clock starts once the sleeping cat-file has written its pid, so the bound
+    // measures the stop of a probe that reached the sleeper, never how fast the host started processes before it.
+    writeFileSync(join(f.binDir, "timeout"), [
+      "#!/usr/bin/env bash",
+      'duration="$1"; shift',
+      '"$@" & child=$!',
+      `until [ -e ${JSON.stringify(pidFile)} ] || ! kill -0 "$child" 2>/dev/null; do sleep 0.05; done`,
+      '( sleep "$duration"; kill -TERM "$child" 2>/dev/null ) & killer=$!',
+      'wait "$child"; status=$?',
+      'kill "$killer" 2>/dev/null',
+      'exit "$status"',
       "",
     ].join("\n"), { mode: 0o755 });
     danglingRefs(f, ["refs/heads/lost-a"]);
     const r = beat(f, { RMD_HEARTBEAT_REFS_BACKSTOP_S: "1", GH_TOKEN: "fixture-token" });
     assert.equal(r.signal, null, `the beat ended by itself: ${r.stderr}`);
     assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.ok(existsSync(slowRead), "positive control: the probe's first git read outlasted the 1 s backstop");
     assert.ok(existsSync(pidFile), "fixture sanity: the probe reached the sleeping cat-file");
 
     const published = f.bare.git("show", `${BRANCH}:heartbeat.txt`);
