@@ -14,7 +14,7 @@ import { typecheckAdmissionPeak, typecheckPeakWriter } from "./typecheck-run.js"
 import { acquireTestSlotAsync, admitStaticWorkAsync, readMemoryHeadroom, type TestSlotOptions } from "./test-slot.js";
 import { pinWorktreeGit } from "./worktree-git.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
-import { hasCapturedMergeConflictEvidence, lastKnownMergeStateFromLedger, mergeInheritanceRefused, type OpenPrView } from "./sweep.js";
+import { hasCapturedMergeConflictEvidence, lastKnownMergeStateFromLedger, mergeInheritanceRefused, type HeadMergeProbe, type OpenPrView } from "./sweep.js";
 import type { MergeConflictEvidence } from "./merge-state.js";
 
 export const MERGE_PROBE_STEP = "sweep.merge_probe";
@@ -69,9 +69,6 @@ export async function probeMerge(input: { headSha: string; mainSha: string; git:
     return { verdict: "unreadable", reason: String((e as Error)?.message ?? e) };
   }
 }
-
-/** W1-T15713: one PR head's test merge with freshly fetched origin/main, naming the main it was judged against. */
-export type HeadMergeProbe = MergeProbeResult & { mainSha?: string };
 
 /** W1-T15713: fetch origin/main and the PR's head, then test-merge them. A failed fetch reads as unreadable, never as clean. */
 export async function probeHeadAgainstMain(pr: { prNumber: number; headSha: string }, git: MergeProbeGit): Promise<HeadMergeProbe> {

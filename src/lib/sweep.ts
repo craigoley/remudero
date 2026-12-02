@@ -435,7 +435,6 @@ import type {
 } from "./supersession.js";
 export type { SupersessionDiffFinding, SupersessionEvidence, SupersessionStatus, SupersessionVerdict };
 import type { ConflictFileDiff, MergeConflictEvidence, MergeState } from "./merge-state.js";
-import type { HeadMergeProbe } from "./merge-probe.js";
 import type { WorkflowRunJobObservation, WorkflowRunObservation } from "./workflow-run.js";
 import type { ReviewCapacityPolicy } from "./review-capacity.js";
 import {
@@ -17962,6 +17961,13 @@ export function reviewerImageDecisionDigest(
     line.head_sha === ctx.headSha && line.new_image_sha === image);
   return requested ? `v2:${createHash("sha256").update(`${digest}\0runtime-image:${image}`, "utf8").digest("hex")}` : digest;
 }
+
+/** W1-T15713: one PR head's test merge with freshly fetched origin/main, naming the main it was judged against. Declared
+ *  here, not in merge-probe.ts, which imports this module. */
+export type HeadMergeProbe =
+  | { verdict: "clean"; tree: string; mainSha?: string }
+  | { verdict: "conflict"; paths: string[]; truncated?: true; mainSha?: string }
+  | { verdict: "unreadable"; reason: string; mainSha?: string };
 
 /** W1-T11847: the sweep's two reviewer-code effects. `judge` reads a recorded sha against origin/main; `postPending`
  *  posts `remudero-review=pending` on the PR's exact head through the guarded pending path. */
