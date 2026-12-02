@@ -3,6 +3,8 @@
  *
  * OBSERVED 2026-12-01: refused rounds on #21339, #21373 and #21372 each cost a whole strike, because the refusal reached
  * the worker only in the next strike's prompt. A refused change is now answered once in the same session.
+ *
+ * @not-a-rule-suite: it drives one fix round against fake workers and walks no tracked population.
  */
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
