@@ -32,7 +32,7 @@ import { riskJudgePlanContextDigestFor } from "../../lib/risk-judge.js";
 import { opsFixTaskContextDigest } from "../../lib/task-lookup.js";
 import { fixRebaseMergeFactsFromRest, ghUpdateBranch, readHeadShaRest } from "../../lib/arm-auto-merge.js";
 import { reviewLedgerLegibilityFields, fetchPrLifecycle, fetchPrLifecycleAsync, postReviewPending, postReviewStatusGuarded } from "../../lib/review.js";
-import { applyMergeProbeEvidence, defaultMergeProbeGit, probeOpenPrMerges, type MergeProbeGit } from "../../lib/merge-probe.js";
+import { applyMergeProbeEvidence, defaultMergeProbeGit, probeHeadAgainstMain, probeOpenPrMerges, type MergeProbeGit } from "../../lib/merge-probe.js";
 import { completeCutBaseFiles } from "../../lib/local-base-delta.js";
 import type { ComposedRealGraph } from "../../lib/composition-root.js";
 import type { EscalationAnswerGateway } from "../../lib/escalation-answers.js";
@@ -656,8 +656,9 @@ export function buildSweepEffects(
     reviewCommandImpl: reviewGateCall,
     reviewReuseRunner,
     reviewerCodeStaleThisPassImpl: reviewerCodeGate.staleThisPass,
-    reviewerCodeAdvanceImpl: deriveLedgerActor() === "test" ? undefined
+    reviewerCodeAdvanceImpl: withReviewerCodeMergeProbe(deriveLedgerActor() === "test" ? undefined
       : reviewerCodeAdvanceFor({ owner: deps.owner, repo: deps.repo, ledgerPath: deps.ledgerPath, runId: deps.runId }, judgeReviewerCode),
+      join(deps.config.root, "repos", deps.repo)),
     stallNotice: escalatePostReviewStall,
     registeredOwnerRecovery: {
       capture: captureRegisteredFixOwnerSnapshot,
@@ -746,6 +747,12 @@ export function reviewerCodeAdvanceFor(
       fetchLifecycle: () => fetchPrLifecycleAsync(pr.prUrl), judgeReviewerCode: judge, requeueOnly: true,
     }),
   };
+}
+
+/** W1-T15713: the requeue's merge read, on the same checkout the sweep's merge probes use. */
+export function withReviewerCodeMergeProbe(advance: ReviewerCodeAdvance | undefined, repoDir: string): ReviewerCodeAdvance | undefined {
+  if (advance === undefined) return undefined;
+  return { ...advance, mergeProbe: (pr) => probeHeadAgainstMain(pr, defaultMergeProbeGit(repoDir)) };
 }
 
 /**

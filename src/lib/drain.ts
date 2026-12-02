@@ -27,6 +27,7 @@ import { isRecordTask, taskRulingPin } from "./task-linter.js";
 import type { OpenSiblingBuild, StatusProjection } from "./status.js";
 import { measuredDispatchValue, redealFanoutOver, stridePassInputs, type DispatchValueContext } from "./dispatch-value.js";
 import type { computeFlowAllocation, FlowAllocationMode } from "./flow-allocation.js";
+import { createOpenPrBuildBackoffLogger, openPrBuildBackoff, type OpenPrBuildBackoffPolicy, type OpenPrBuildBackoffReading } from "./open-pr-build-backoff.js";
 
 /** A merged predicate — DERIVED FROM GITHUB in the real runner (status.ts). */
 export type MergedSet = (taskId: string) => boolean;
@@ -1190,6 +1191,9 @@ export interface DrainOpts {
   /** W1-T172/W1-T121: multi-lane ceiling from `SweepPolicy.wipLimit`.
    *  Never exceed `min(laneCount, wipLimit - open count)`; unused on the single-lane path. */
   wipLimit?: number;
+  /** Open-PR build backoff policy (`SweepPolicy.buildBackoff`); with `DrainDeps.boardOpenPrCount`
+   *  it lowers the multi-lane budget as the open board grows. */
+  buildBackoff?: OpenPrBuildBackoffPolicy;
   /** W1-T290: default true, matching `DaemonOpts.headroomEnabled` / `resolveHeadroomEnabled`
    *  (operator fb-1784894405468-a4153e). Gates only unreadable-degraded stops;
    *  at/near-limit stops remain unconditional in both loops. */
@@ -1810,6 +1814,9 @@ export interface DrainDeps extends TaskPreconditionOptions {
    *  `refreshMerged` read, including PRs not attributable to a task on current main, never a second
    *  GitHub read. Sizes only the multi-lane path alongside `DrainOpts.wipLimit`. */
   openPrCount?: () => number;
+  /** The WHOLE open board (fleet-owned plus foreign) from the same batch, for the open-PR build
+   *  backoff (`DrainOpts.buildBackoff`). */
+  boardOpenPrCount?: () => number;
   /** The reading behind `checkQueueGovernor`'s most recent ADMISSION (undefined after a deferral or
    *  before any consultation). Present, it sizes the lane budget — see `LaneBudgetInput.queueAdmission`. */
   readQueueAdmission?: () => QueueAdmissionReading | undefined;
@@ -2328,6 +2335,10 @@ export interface LaneBudgetInput {
    *  its adaptive bound less stuck PRs (#10510), so the static pair could size an admitted pass to zero
    *  and idle every lane behind a governor that said yes (measured 2026-10-10 13:38-14:01Z). */
   queueAdmission?: QueueAdmissionReading;
+  /** Open-PR build backoff (open-pr-build-backoff.ts): the WHOLE open board this pass builds for
+   *  (owned and foreign) and the backoff policy. Both present, the budget never exceeds the backoff's
+   *  lane ceiling; either absent leaves the budget as before. */
+  openPrBackoff?: { boardOpenPrCount: number | undefined; policy: OpenPrBuildBackoffPolicy | undefined };
   /** The local instance's fresh allocation and review backlog, with a current count of builds in flight. */
   flowAllocation?: {
     mode: FlowAllocationMode;
@@ -2369,7 +2380,20 @@ export function laneDispatchDecision(input: LaneBudgetInput) {
   } };
 }
 
+/** The backoff reading {@link laneDispatchBudget} applies to `input`, or undefined when un-wired. */
+export function laneBudgetBackoff(input: Pick<LaneBudgetInput, "laneCount" | "openPrBackoff">): OpenPrBuildBackoffReading | undefined {
+  const backoff = input.openPrBackoff;
+  if (backoff?.boardOpenPrCount === undefined || backoff.policy === undefined) return undefined;
+  return openPrBuildBackoff(backoff.boardOpenPrCount, input.laneCount, backoff.policy);
+}
+
 function laneBudgetBeforeFlow(input: LaneBudgetInput): number {
+  const governed = laneBudgetBeforeBackoff(input);
+  const backoff = laneBudgetBackoff(input);
+  return backoff === undefined ? governed : Math.min(governed, backoff.laneCeiling);
+}
+
+function laneBudgetBeforeBackoff(input: LaneBudgetInput): number {
   const lanes = Math.max(0, input.laneCount);
   const admitted = input.queueAdmission;
   if (admitted) {
@@ -2558,6 +2582,7 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
   const laneCount = Math.max(1, opts.laneCount ?? 1);
   const max = opts.max ?? DEFAULT_MAX;
   const log = deps.log ?? (() => {});
+  const logBackoff = createOpenPrBuildBackoffLogger(log);
   const passedOverStates = new Map<string, string>();
   const onPassedOver: NonNullable<NextRunnableOpts["onPassedOver"]> = (task, detail) => {
     const key = passedOverStateKey(detail);
@@ -2721,8 +2746,15 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
 
     const openCount = deps.openPrCount?.();
     const queueAdmission = deps.readQueueAdmission?.();
-    const budget = queueGoverned ? 1 : laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount: openCount, queueAdmission });
+    const openPrBackoff = { boardOpenPrCount: deps.boardOpenPrCount?.(), policy: opts.buildBackoff };
+    const backoff = laneBudgetBackoff({ laneCount, openPrBackoff });
+    logBackoff(backoff, opts.buildBackoff);
+    // An expedite admitted past the WIP hold (`queueGoverned`) keeps its one lane, as it does past the WIP limit.
+    const budget = queueGoverned ? 1 : laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount: openCount, queueAdmission, openPrBackoff });
     const passSize = Math.min(budget, max - attempted.length);
+    if (passSize <= 0 && !queueGoverned && backoff?.laneCeiling === 0) {
+      return summary("wip_deferred", `${backoff.openPrCount} open PRs at/over the ${opts.buildBackoff!.stopOpenPrs}-PR build stop — no new builds`);
+    }
     if (passSize <= 0) {
       log("dispatch.wip_deferred", {
         lane_count: laneCount,

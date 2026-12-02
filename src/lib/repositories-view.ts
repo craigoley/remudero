@@ -19,7 +19,7 @@ import { fixedClock } from "./clock.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { parseInstanceRegistry, type RegistryInstance } from "./instance-registry.js";
 import { readOnMtimeChange, startSourcePublisher } from "./nav-badge-view.js";
-import type { Plan } from "./plan.js";
+import { loadPlanKeepingUnseenDependencies, PlanError, type Plan } from "./plan.js";
 import { threadPlanPin, threadStrictPlan } from "./thread-plan.js";
 import { READ_MODEL_DIRNAME, readModelSidecarDir, type ReadModelDb } from "./read-model-db.js";
 import {
@@ -305,15 +305,21 @@ export function legacyRepositories(
   return { data, asOfMs: instants.length > 0 ? Math.max(...instants) : nowMs, facts };
 }
 
-/** The plan each summary reads, memoized on the plan file's and `tasks.d`'s mtimes; `fresh` says whether a read would hit the memo. */
 /**
  * Each instance's strict plan read, held for the plan's stamp. W1-T15657: a read that THROWS is held for its stamp
  * too and thrown again from the memo. Holding only a parsed plan left a failing one never fresh, so every stepped
  * prepare pass read it again and ended before summarizing it (Azure host 2026-12-02: 0.73 cores, no body for an hour).
+ * W1-T15661: `resolveAgainst` names the public plan (core's). Another instance's plan resolves its depends_on against
+ * itself plus that plan, as the release path composes them (an ops task may depend on a core task by design), and its
+ * stamp carries the public plan's stamp too. An id neither plan holds is still refused.
  */
-function planReader(): { read: (path: string) => Plan; held: (path: string) => PlanRead | undefined; fresh: (path: string) => boolean } {
+function planReader(): {
+  read: (path: string) => Plan; held: (path: string) => PlanRead | undefined; fresh: (path: string) => boolean;
+  resolveAgainst: (publicPath: string | undefined) => void;
+} {
   const memo = new Map<string, { stamp: string; plan: Plan; error?: undefined } | { stamp: string; plan?: undefined; error: unknown }>();
-  const stampOf = (path: string): string => threadPlanPin(path) + [path, join(dirname(path), "tasks.d")].map((p) => {
+  let publicPath: string | undefined;
+  const ownStamp = (path: string): string => threadPlanPin(path) + [path, join(dirname(path), "tasks.d")].map((p) => {
     try {
       return String(statSync(p).mtimeMs);
     } catch {
@@ -321,30 +327,51 @@ function planReader(): { read: (path: string) => Plan; held: (path: string) => P
       return "absent";
     }
   }).join("|");
+  const composed = (path: string): boolean => publicPath !== undefined && path !== publicPath;
+  const stampOf = (path: string): string => composed(path) ? `${ownStamp(path)}+${ownStamp(publicPath!)}` : ownStamp(path);
+  const read = (path: string): Plan => {
+    const stamp = stampOf(path);
+    const hit = memo.get(path);
+    if (hit?.stamp === stamp) {
+      if (hit.plan === undefined) throw hit.error;
+      return hit.plan;
+    }
+    let plan: Plan;
+    try {
+      plan = composed(path) ? planResolvedAgainst(path, read(publicPath!)) : threadStrictPlan(path);
+    } catch (error) {
+      memo.set(path, { stamp, error });
+      throw error;
+    }
+    memo.set(path, { stamp, plan });
+    return plan;
+  };
   return {
-    read: (path) => {
-      const stamp = stampOf(path);
-      const hit = memo.get(path);
-      if (hit?.stamp === stamp) {
-        if (hit.plan === undefined) throw hit.error;
-        return hit.plan;
-      }
-      let plan: Plan;
-      try {
-        plan = threadStrictPlan(path);
-      } catch (error) {
-        memo.set(path, { stamp, error });
-        throw error;
-      }
-      memo.set(path, { stamp, plan });
-      return plan;
-    },
+    read,
     held: (path) => {
       const hit = memo.get(path);
       return hit?.plan === undefined ? undefined : { plan: hit.plan, key: hit.stamp };
     },
     fresh: (path) => memo.get(path)?.stamp === stampOf(path),
+    resolveAgainst: (path) => { publicPath = path; },
   };
+}
+
+/** W1-T15661: loadPlan's strict read of `path`, except that a depends_on `publicPlan` holds resolves. */
+function planResolvedAgainst(path: string, publicPlan: Plan): Plan {
+  const plan = loadPlanKeepingUnseenDependencies(path, () => true);
+  for (const task of plan.tasks) {
+    for (const dep of task.depends_on) {
+      if (!plan.byId.has(dep) && !publicPlan.byId.has(dep)) throw new PlanError(`task ${task.id}: depends_on unknown task '${dep}'`);
+    }
+  }
+  return plan;
+}
+
+/** The public plan another instance's depends_on may name: the instance serve itself runs (it has no instanceRepository). */
+function publicPlanPath(sources: RepositoriesSources): string | undefined {
+  const own = sources.instances.find(({ options }) => options.ownInstance !== undefined && options.instanceRepository === undefined)?.options;
+  return own === undefined ? undefined : own.planPath ?? join(own.root, "plan", "tasks.yaml");
 }
 
 /** `repositories` materialized by the read-model worker; `ledgerSource` is the worker's own, passed in. */
@@ -420,7 +447,9 @@ export function createRepositoriesReadModelView<S extends { instance: string; ti
     const dbPath = instances.find((slot) => slot.db)?.db?.path;
     if (dbPath === undefined) return undefined;
     sourcesPath = join(readModelSidecarDir(dirname(dbPath)), REPOSITORIES_SOURCES_FILE);
-    return { path: sourcesPath, sources: sourcesFile(sourcesPath) };
+    const sources = sourcesFile(sourcesPath);
+    if (sources) plans.resolveAgainst(publicPlanPath(sources));
+    return { path: sourcesPath, sources };
   };
   return {
     name: "repositories",

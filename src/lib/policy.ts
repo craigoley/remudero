@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
+import type { OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
 
 /**
  * The fleet's operating-constants policy, loaded as data rather than scattered source literals
@@ -123,6 +124,10 @@ export interface PolicyValues {
      *  dispatch defers. Ships at 0. See {@link checkMemoryGovernor}. Why:
      *  docs/forensics/policy.md#sweepmemoryfloormib. */
     memoryFloorMib: number;
+    /** Open-PR build backoff (open-pr-build-backoff.ts): new builds back off from `startOpenPrs` open
+     *  PRs and stop at `stopOpenPrs`, along a curve of `curveExponent` (1 is linear). Optional rows;
+     *  absent ones take {@link DEFAULT_OPEN_PR_BUILD_BACKOFF}. */
+    buildBackoff: OpenPrBuildBackoffPolicy;
   };
   /** W1-T12710: what the fix lane does when rounds stop moving one criterion. */
   fix: {
@@ -341,6 +346,9 @@ const EXPECTED_ORIGIN_KIND: Record<string, PolicyOriginKind> = {
   "sweep.supersessionDisposal": "net-new",
   "sweep.recordableRatchetRepairEnabled": "lifted",
   "sweep.memoryFloorMib": "net-new",
+  "sweep.buildBackoffStartOpenPrs": "net-new",
+  "sweep.buildBackoffStopOpenPrs": "net-new",
+  "sweep.buildBackoffCurveExponent": "net-new",
   "drain.max": "lifted",
   "fix.stallRounds": "net-new",
   "fix.modelOrder": "net-new",
@@ -471,6 +479,31 @@ export function parseOrigin(path: string, raw: unknown): PolicyFieldOrigin {
  *  passed, records the row's validated `[min, max]` under `path` — the projection {@link Policy}
  *  carries forward so a runtime write (the override store) reads the committed bound from here
  *  rather than a second, hand-copied literal. */
+/** Operator ruling 2026-12-01: full builds to 10 open PRs, a linear backoff to 50, none at 50 or more. */
+export const DEFAULT_OPEN_PR_BUILD_BACKOFF: OpenPrBuildBackoffPolicy = { startOpenPrs: 10, stopOpenPrs: 50, curveExponent: 1 };
+
+/** The three optional `sweep.buildBackoff*` rows. A present row is validated like any other; the stop
+ *  must sit above the start, or the backoff would have no range to slope across. */
+function buildBackoffFields(sweepRaw: Record<string, unknown>, origin: Record<string, PolicyFieldOrigin>): OpenPrBuildBackoffPolicy {
+  const read = (key: string, fallback: number): number =>
+    sweepRaw[key] === undefined ? fallback : numberField(`sweep.${key}`, sweepRaw[key], origin);
+  const policy: OpenPrBuildBackoffPolicy = {
+    startOpenPrs: read("buildBackoffStartOpenPrs", DEFAULT_OPEN_PR_BUILD_BACKOFF.startOpenPrs),
+    stopOpenPrs: read("buildBackoffStopOpenPrs", DEFAULT_OPEN_PR_BUILD_BACKOFF.stopOpenPrs),
+    curveExponent: read("buildBackoffCurveExponent", DEFAULT_OPEN_PR_BUILD_BACKOFF.curveExponent),
+  };
+  if (policy.stopOpenPrs <= policy.startOpenPrs) {
+    throw new PolicyError(
+      `policy.yaml: 'sweep.buildBackoffStopOpenPrs' (${policy.stopOpenPrs}) must be greater than ` +
+        `'sweep.buildBackoffStartOpenPrs' (${policy.startOpenPrs}).`,
+    );
+  }
+  if (policy.curveExponent <= 0) {
+    throw new PolicyError(`policy.yaml: 'sweep.buildBackoffCurveExponent' (${policy.curveExponent}) must be greater than 0.`);
+  }
+  return policy;
+}
+
 function numberField(
   path: string,
   raw: unknown,
@@ -880,6 +913,7 @@ export function validatePolicy(raw: unknown): Policy {
     ? false
     : booleanField("sweep.recordableRatchetRepairEnabled", sweepRaw.recordableRatchetRepairEnabled, origin);
   const memoryFloorMib = numberField("sweep.memoryFloorMib", sweepRaw.memoryFloorMib, origin);
+  const buildBackoff = buildBackoffFields(sweepRaw, origin);
 
   const drainRaw = raw.drain;
   if (!isPlainObject(drainRaw)) throw new PolicyError("policy.yaml: 'drain' must be a mapping.");
@@ -1094,6 +1128,7 @@ export function validatePolicy(raw: unknown): Policy {
         supersessionDisposal,
         recordableRatchetRepairEnabled,
         memoryFloorMib,
+        buildBackoff,
       },
       fix: fixPolicy,
       drain: { max: drainMax },

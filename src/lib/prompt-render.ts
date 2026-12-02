@@ -633,20 +633,25 @@ export function renderFixPrompt(opts: {
         "line, anchored exactly like PR_URL: `COMMIT_MESSAGE: <type>(<scope>): <subject>` —",
         "Conventional Commits, lower-case subject, at most 100 CHARACTERS total. A longer or",
         "missing line is refused unless you state FIXED with saved edits; then the harness derives a subject.",
-        `Your PR body`,
+        "The harness owns this pull request and its body. Do not edit either or use gh, the REST API, or a GitHub connector.",
+        "The harness keeps the body in step with the pushed diff. Review judges the task's acceptance criteria.",
+        "A body that no longer matches the change is never a reason for NEEDS_DESIGN. Report the outcome",
+        "your saved edits earn. Flag any body wording you think is wrong with an `action:` line under '## Follow-ups'.",
       ]
-      : [`Then: \`git push origin HEAD\` (no -u) — never force-push. Your PR body`]),
-    ...WORKER_PR_AUTHORITY_LINES,
-    `must substantiate EVERY task acceptance`,
-    `criterion, not only the ones fixed here — the review floor judges the body against the`,
-    // impl-FV: the SAME literal the implement contract carries, for the same reason
-    // `commitMessageContractLines` above is shared — and this rung needs it MOST: it amends an
-    // existing PR, so its body is the one most likely to have been written against an earlier diff.
-    `FULL criteria set.`,
-    // W1-T4268: the SAME fallback literal as the implement contract, spliced after the sentence the
-    // authority lines interrupt so that sentence still reads whole.
-    ...GH_PR_EDIT_FALLBACK_LINES,
-    ...bodyVsDiffContractLines(),
+      : [
+        `Then: \`git push origin HEAD\` (no -u) — never force-push. Your PR body`,
+        ...WORKER_PR_AUTHORITY_LINES,
+        `must substantiate EVERY task acceptance`,
+        `criterion, not only the ones fixed here — the review floor judges the body against the`,
+        // impl-FV: the SAME literal the implement contract carries, for the same reason
+        // `commitMessageContractLines` above is shared — and this rung needs it MOST: it amends an
+        // existing PR, so its body is the one most likely to have been written against an earlier diff.
+        `FULL criteria set.`,
+        // W1-T4268: the SAME fallback literal as the implement contract, spliced after the sentence the
+        // authority lines interrupt so that sentence still reads whole.
+        ...GH_PR_EDIT_FALLBACK_LINES,
+        ...bodyVsDiffContractLines(),
+      ]),
     `Anything you discover here that is OUT OF SCOPE for THIS fix — a`,
     `research question, a follow-up task, or an action someone should take — goes in an`,
     `OPTIONAL '## Follow-ups' section of your REPORT (W1-T105), never into the diff: one`,

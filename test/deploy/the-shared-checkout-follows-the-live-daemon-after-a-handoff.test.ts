@@ -66,7 +66,7 @@ function daemon(w: World, o: { successorSha: string; successorExit: number }): s
     'dir="$HOME/Remudero/state/daemon-handoff"; mkdir -p "$dir"',
     `bash "${successor}" "$dir" </dev/null >/dev/null 2>&1 &`,
     'echo "$! DAEMON-SUCCESSOR-$n" > "$dir/successor.pid"',
-    `printf 'predecessor_sha=%s\\npredecessor_tree=%s\\nsuccessor_sha=${o.successorSha}\\nsuccessor_tree=/slots/a\\nsuccessor_run_id=DAEMON-SUCCESSOR-%s\\nyielded_at_ms=%s\\n' "$(git -C "${w.tree}" rev-parse HEAD)" "${w.tree}" "$n" "$(date +%s%3N)" > "$dir/record.env"`,
+    `printf 'predecessor_sha=%s\\npredecessor_tree=%s\\nsuccessor_sha=${o.successorSha}\\nsuccessor_tree=/slots/a\\nsuccessor_run_id=DAEMON-SUCCESSOR-%s\\nyielded_at_ms=%s\\n' "$(git -C "${w.tree}" rev-parse HEAD)" "${w.tree}" "$n" "$(node -p 'Date.now()')" > "$dir/record.env"`,
     "exit 79",
   ]);
 }

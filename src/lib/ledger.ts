@@ -757,6 +757,10 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T2594: provider-diverse reviewer routing resolves this row by exact task + PR + head.
   // Rotating it away would make an unchanged head route differently after maintenance.
   "pr.head_provider",
+  // W1-T15447: withheldEvaluatorsForInput (sweep.ts) joins the latest withheld attempt to this row by review_attempt_id;
+  // its sticky_exclude_providers keeps the sticky reviewer's unhonoured exclusion off the W1-T13945 withhold ladder.
+  // Rotated away, the ladder climbs on that exclusion again.
+  "sweep.post_review.attempt",
   // W1-T2425: `seedCountFromCircuitBreak` (status.ts) reads this row's `freshCount` for the
   // baseline a restarted process cannot carry; archived away, a rotation un-trips a tripped breaker.
   "dispatch.circuit_broken",

@@ -191,3 +191,13 @@ test("an observer failure cannot break a real garden process or its completion",
   assert.equal(observed.rows.filter(r => r.step === "garden.telemetry_failed").length, 1);
   assert.equal(observed.rows.find(r => r.step === GARDEN_PASS_STEP)!.exit, 0);
 });
+
+test("W1-T15726: a failed child's GardenPassError line names the failure class on the parent's pass", { timeout: 10_000 }, async t => {
+  const fixture = await privateChild(t,
+    "process.stderr.write('drift: a note\\nGardenPassError: gate.garden_filing_failed: the PR did not open (preflight refused: shard-census)\\n'); process.exit(1);");
+  let failed: { stderr: string; failure_class: string } | undefined;
+  const exit = await childGardenPassSpawn(fixture.options)("gate", [], { stopped: false, onFailedExit: (evidence) => { failed = evidence; } });
+  assert.equal(exit, 1);
+  assert.equal(failed?.failure_class, "GardenPassError");
+  assert.match(String(failed?.stderr), /gate\.garden_filing_failed: the PR did not open \(preflight refused: shard-census\)/);
+});
