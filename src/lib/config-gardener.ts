@@ -628,8 +628,14 @@ export async function serveConfigMeasurement(input: ConfigMeasurement, port: { p
     let value: ConfigInventory | MountSweep;
     if (input.kind === "inventory") value = await buildConfigInventory(input);
     else {
-      const m = await tsImport(pathToFileURL(input.sweepScript).href, import.meta.url) as { buildMountHeadroomSweep: (stateDir: string) => MountSweep };
-      value = await cachedMountHeadroomSweep(input.stateDir, input.sweepScript, m.buildMountHeadroomSweep);
+      const m = await tsImport(pathToFileURL(input.sweepScript).href, import.meta.url) as {
+        buildMountHeadroomSweep: (stateDir: string, fsDeps?: unknown, opts?: { rotationDigests?: unknown }) => MountSweep;
+        mountSweepRotationDigests?: (stateDir: string) => unknown;
+      };
+      // W1-T15627: a rebuild reads archived rotations from durable digests, so a new rotation costs only its own parse.
+      const rotationDigests = m.mountSweepRotationDigests?.(input.stateDir);
+      value = await cachedMountHeadroomSweep(input.stateDir, input.sweepScript, (stateDir) =>
+        m.buildMountHeadroomSweep(stateDir, undefined, rotationDigests === undefined ? {} : { rotationDigests }));
     }
     port.postMessage({ ok: true, value });
   } catch (e) {
