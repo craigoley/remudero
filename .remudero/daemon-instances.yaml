@@ -106,7 +106,9 @@ instances:
     repo: oley-arcade
     project: remudero
     github_repo: craigoley/oley-arcade
-    mode: shadow
+    # W1-T15682 — PROMOTED TO LIVE (operator ruling 2026-12-02: "yes, switch oleyarcade to live"). Host step, an operator
+    # act after this merges: set this row of /etc/remudero/daemon-instances.yaml to `mode: live`, then restart the daemon.
+    mode: live
     container_name: remudero-oleyarcade-daemon
     state_dir: /mnt/rmd/remudero-oleyarcade-state
     claude_dir: /home/craigoleyagent/.claude
