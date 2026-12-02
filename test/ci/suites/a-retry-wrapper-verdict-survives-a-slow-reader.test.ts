@@ -45,7 +45,7 @@ test("W1-T15741 criterion 1: a final failing verdict keeps its # fail 1 footer t
 
 const FILE_TAP = "TAP version 13\nok 1 - a\nnot ok 2 - b\n1..2\n# tests 2\n# suites 0\n# pass 1\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 5\n";
 
-test("W1-T15741 criterion 2: an exit-0 run whose reporter file has no complete footer is failed, and a lost footer is recovered from the file", () => {
+test("W1-T15741 criterion 2: an exit-0 run whose reporter file has no complete footer is failed, and what stdout lost is recovered from the file", () => {
   const noFooter = reconcileVerdict({ status: 0, streamed: "TAP version 13\nok 1 - a\n", fileText: "TAP version 13\nok 1 - a\n" });
   assert.equal(noFooter.status, 1, "an exit 0 without a footer in its verdict file is not a pass");
   assert.equal(noFooter.missingFooter, true);
@@ -54,7 +54,13 @@ test("W1-T15741 criterion 2: an exit-0 run whose reporter file has no complete f
   assert.equal(failing.status, 3, "a failing exit code is never changed");
 
   const lost = reconcileVerdict({ status: 1, streamed: "TAP version 13\nok 1 - a\n", stderr: "warn\n", fileText: FILE_TAP });
-  assert.deepEqual(lost.recovered, finalSummaryBlock(FILE_TAP));
+  assert.deepEqual(lost.recovered, ["not ok 2 - b", "1..2", ...finalSummaryBlock(FILE_TAP)], "a stdout prefix gets the file's exact tail");
+
+  const diverged = reconcileVerdict({ status: 1, streamed: "", stdout: "TAP version 13\n# a diagnostic\nok 1 - a\n", fileText: FILE_TAP });
+  assert.deepEqual(diverged.recovered, ["not ok 2 - b", ...finalSummaryBlock(FILE_TAP)], "a diverged stdout gets every lost verdict and the summary");
+
+  const complete = reconcileVerdict({ status: 1, streamed: "", stdout: `# a diagnostic\n${FILE_TAP}`, fileText: FILE_TAP });
+  assert.equal(complete.recovered, null, "a stdout holding every verdict and the summary needs nothing printed");
   assert.match(lost.output, /^not ok 2 - b$/m, "the parsers read the file's verdicts");
   assert.match(lost.output, /^warn$/m, "stderr warnings still reach the parsers");
   assert.equal(lost.status, 1);

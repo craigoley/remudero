@@ -340,20 +340,35 @@ export function finalSummaryBlock(text) {
   return lines.slice(start).filter((line) => SUMMARY_LINE.test(line));
 }
 
+const TOP_LEVEL_VERDICT = /^(?:not )?ok \d+ - /;
+
 /**
  * Reconciles one judged run. `output` is the text the failure parsers read: the verdict file when it
- * was written, else the streamed text. `recovered` is the summary block stdout lost, to be printed.
+ * was written, else the streamed text. `recovered` is what stdout lost, as lines to print: the file's
+ * exact tail when stdout is a prefix of it, else every top-level verdict line stdout lacks plus the
+ * file's summary block; null when stdout already holds the file's verdicts and summary.
  * `status` never drops: a run that exited 0 with no complete footer in its verdict file did not
  * finish, so it fails by name.
  */
-export function reconcileVerdict({ status, streamed, stderr = "", fileText }) {
+export function reconcileVerdict({ status, streamed, stdout = streamed, stderr = "", fileText }) {
   if (fileText === null) return { status, output: streamed, recovered: null, missingFooter: false };
   const block = finalSummaryBlock(fileText);
   const missingFooter = block === null;
-  const streamedBlock = finalSummaryBlock(streamed);
-  const recovered = block !== null && (streamedBlock === null || streamedBlock.join("\n") !== block.join("\n")) ? block : null;
   // Stdout's reporter text is the file's text again, so only stderr (Node's own warnings) rides along.
-  return { status: missingFooter && status === 0 ? 1 : status, output: `${fileText}\n${stderr}`, recovered, missingFooter };
+  const output = `${fileText}\n${stderr}`;
+  const failed = missingFooter && status === 0 ? 1 : status;
+  if (block === null || stdout === fileText) return { status: failed, output, recovered: null, missingFooter };
+  if (fileText.startsWith(stdout)) {
+    const tail = fileText.slice(stdout.length).split(/\r?\n/);
+    if (tail.at(-1) === "") tail.pop();
+    return { status: failed, output, recovered: tail, missingFooter };
+  }
+  const have = new Set(stdout.split(/\r?\n/).map((line) => line.trimEnd()));
+  const lostVerdicts = fileText.split(/\r?\n/).map((line) => line.trimEnd()).filter((line) => TOP_LEVEL_VERDICT.test(line) && !have.has(line));
+  const streamedBlock = finalSummaryBlock(stdout);
+  const lostSummary = streamedBlock === null || streamedBlock.join("\n") !== block.join("\n");
+  const recovered = lostVerdicts.length > 0 || lostSummary ? [...lostVerdicts, ...block] : null;
+  return { status: failed, output, recovered, missingFooter };
 }
 
 function readVerdictFile(path) {
@@ -375,13 +390,13 @@ async function runOnce(cmd, args, env = process.env) {
   let reconciled;
   try {
     const run = await runChild(cmd, judgedNodeTestArgs(boundedNodeTestArgs(args, process.cwd()), [...judged.args, ...verdictTapArgs(verdictPath)]), { ...env, ...judged.env });
-    reconciled = reconcileVerdict({ status: run.code, streamed: run.output, stderr: run.stderr, fileText: readVerdictFile(verdictPath) });
+    reconciled = reconcileVerdict({ status: run.code, streamed: run.output, stdout: run.stdout, stderr: run.stderr, fileText: readVerdictFile(verdictPath) });
     first = { code: reconciled.status, output: reconciled.output };
   } finally {
     rmSync(verdictDir, { recursive: true, force: true });
   }
   if (reconciled.recovered !== null) {
-    process.stdout.write(`\ntest-verdict: STDOUT LOST THE RUN'S TAP SUMMARY; the reporter file's own block follows (nodejs/node#64833)\n${reconciled.recovered.join("\n")}\n`);
+    process.stdout.write(`\ntest-verdict: STDOUT LOST THE END OF THE RUN'S TAP; the reporter file's own lines follow (nodejs/node#64833)\n${reconciled.recovered.join("\n")}\n`);
   }
   if (reconciled.missingFooter) {
     process.stderr.write("test-verdict: THE TAP REPORTER FILE HAS NO COMPLETE `# tests` SUMMARY — the run did not finish, so it is FAILED\n");
@@ -417,10 +432,12 @@ function runChild(cmd, args, env = process.env) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { stdio: ["inherit", "pipe", "pipe"], env });
     let combined = "";
+    let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => {
       process.stdout.write(chunk);
       combined += chunk.toString("utf8");
+      stdout += chunk.toString("utf8");
     });
     child.stderr.on("data", (chunk) => {
       process.stderr.write(chunk);
@@ -429,7 +446,7 @@ function runChild(cmd, args, env = process.env) {
     });
     child.on("error", reject);
     child.on("close", (code, signal) => {
-      resolve({ code: code ?? (signal ? 1 : 0), output: combined, stderr });
+      resolve({ code: code ?? (signal ? 1 : 0), output: combined, stdout, stderr });
     });
   });
 }
