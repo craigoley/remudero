@@ -196,3 +196,31 @@ test("W1-T15799 criterion 1: the dumps phase walks a root once for each pass kin
   assert.equal(existsSync(idle), false, r.stdout);
   assert.equal(existsSync(old), false, `the old dump still expires:\n${r.stdout}`);
 });
+
+test("W1-T15865 criterion 1: dump expiry judges only the packed files the janitor compressed, before any per-file check", () => {
+  const fx = phaseFixture();
+  const root = join(fx.root, "dump-root");
+  const big = join(root, "unit", "native.json");
+  dump(big, 6 * MB);
+  const foreign = Array.from({ length: 30 }, (_, i) => join(root, "unit", "archive", `foreign-${i}.log.gz`));
+  for (const f of foreign) dump(f, 100);
+  age(join(root, "unit"), 13);
+  const env = { ...fx.env, RMD_CLEANUP_PRESERVE_ROOTS: "", RMD_CLEANUP_DUMP_ROOTS: root, RMD_CLEANUP_DUMP_RESUMABLE_ROOTS: "" };
+  const first = run(fx, env);
+  assert.equal(first.status, 0, first.stderr + first.stdout);
+  assert.equal(existsSync(`${big}.gz`), true, first.stdout);
+
+  for (const f of [`${big}.gz`, ...foreign]) ageDays(f, 20);
+  const shim = join(fx.root, "stat-shim");
+  mkdirSync(shim);
+  const calls = join(fx.root, "stat-calls.txt");
+  const realStat = execFileSync("sh", ["-c", "command -v stat"], { encoding: "utf8" }).trim();
+  writeFileSync(join(shim, "stat"), `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(calls)}\nexec ${JSON.stringify(realStat)} "$@"\n`);
+  chmodSync(join(shim, "stat"), 0o755);
+  const second = run(fx, { ...env, PATH: `${shim}:${process.env.PATH ?? "/usr/bin:/bin"}` });
+  assert.equal(second.status, 0, second.stderr + second.stdout);
+  assert.equal(existsSync(`${big}.gz`), false, `the janitor's own compressed copy expires:\n${second.stdout}`);
+  for (const f of foreign) assert.equal(existsSync(f), true, `${f} was not written by the janitor and stays`);
+  const foreignStats = readFileSync(calls, "utf8").split("\n").filter(l => l.includes(`${join(root, "unit", "archive")}/`));
+  assert.deepEqual(foreignStats, [], "no foreign packed file is stat-ed for its owner or mount");
+});
