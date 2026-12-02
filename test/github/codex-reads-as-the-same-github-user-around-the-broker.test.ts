@@ -171,7 +171,7 @@ test("W1-T10302: two Mac accounts reading as one login back off together", async
   assert.equal(b.starts.length, 1);
   assert.ok(b.starts[0].startedMs - refusedAt >= 45_000, `the second account's start waited out the first's hold (${b.starts[0].startedMs - refusedAt} ms)`);
   const gap = (codex.status() as { limiters: { core: { gap_ms: number } } }).limiters.core.gap_ms;
-  assert.equal(gap, 3_000 - 150, "the shared gap the first account doubled, narrowed by the second's success");
+  assert.equal(gap, 1_500, "the shared gap the first account doubled, halved back by the second's success (W1-T15742)");
   assert.equal((codex.status() as { pacer: string }).pacer, "shared");
 
   // The state is timing and counts only, and names which account's broker saw the refusal.
