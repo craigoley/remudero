@@ -12,6 +12,7 @@ import fs, {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -328,6 +329,8 @@ test("an emptied shared credential store heals from a usable owner credential", 
     const store = SHARED(realHome);
     mkdirSync(store, { recursive: true, mode: 0o700 });
     writeFileSync(join(store, ".credentials.json"), EMPTIED);
+    // W1-T15586: the owner login was rewritten after the store was cleared (a fresh sign-in), so it may heal it.
+    utimesSync(join(store, ".credentials.json"), new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
     assert.equal(seedClaudeFleetCredentials({ realHome }), "healed");
     assert.equal(readFileSync(join(store, ".credentials.json"), "utf8"), USABLE("owner"));
     assert.equal(statSync(join(store, ".credentials.json")).mode & 0o777, 0o600);

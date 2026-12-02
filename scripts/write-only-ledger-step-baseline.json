@@ -1458,6 +1458,8 @@
     "review.shadow_pair": "W1-T15448: the live-and-shadow pair record; only its own pairing reads it back (one shadow per head, and scoring), and no other controller decides on it until W1-T15449 reads the scores.",
     "review.shadow_pair.scored": "W1-T15448: a decided pair's score; pairScores folds it into per-model rates, and no controller decides on it until W1-T15449 reads them.",
     "review.withheld_exhausted": "W1-T13945: the hold record for an input whose every eligible evaluator withheld its verdict, naming each attempt for the operator; only its writer reads it, to escalate once per head and input.",
+    "review_reasons.mirror_failed": "W1-T15465: one evidence row per mirror pass that could not commit (refused privacy check, API error); the pending reviews are retried next pass, and only the mirror re-reads the row for its prior-failure count.",
+    "review_reasons.mirrored": "W1-T15465: one receipt per review whose verbatim reasons the mirror committed to the private ops repo's review-reasons branch; only the mirror re-reads it, to stay idempotent per review attempt.",
     "reviewer.health_save_superseded": "A diagnostic that an evaluation skipped its save because a newer health file was already on disk; the newer file is the state every reader uses, so nothing re-reads the row.",
     "reviewer.model_divergence": "An operator-facing record of each evaluation's per-model judgement; the incident state in reviewer-health.json carries the decision, so nothing re-reads the row.",
     "reviewer.model_divergence_closed": "An operator-facing record that a model-divergence incident closed and its issue was closed; the incident state carries the decision, so nothing re-reads the row.",
