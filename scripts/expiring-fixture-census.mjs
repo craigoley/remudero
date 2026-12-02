@@ -298,9 +298,12 @@ function codeWithoutComments(lines) {
 function parameterShadows(lines) {
   const shadows = [];
   for (let i = 0; i < lines.length; i += 1) {
-    const declaration = /\bfunction\b[^({]*\(([^)]*)\)\s*\{/.exec(lines[i]);
+    // Test helpers commonly extract an inline callback into an arrow function. Treat those
+    // parameters as lexical bindings too; otherwise an outer fixed stamp leaks into the helper.
+    const declaration = /\bfunction\b[^({]*\(([^)]*)\)\s*\{|\(([^)]*)\)\s*=>\s*\{/.exec(lines[i]);
     if (!declaration) continue;
-    const params = declaration[1].split(",").map((part) => /^\s*([A-Za-z_$][\w$]*)/.exec(part)?.[1]).filter(Boolean);
+    const paramsText = declaration[1] ?? declaration[2];
+    const params = paramsText.split(",").map((part) => /^\s*([A-Za-z_$][\w$]*)/.exec(part)?.[1]).filter(Boolean);
     if (!params.length) continue;
     let depth = 0;
     let end = i;

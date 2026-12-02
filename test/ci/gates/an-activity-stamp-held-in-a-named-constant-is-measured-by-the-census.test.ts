@@ -155,6 +155,10 @@ test("W1-T15284 criterion 3: only fixed, resolvable stamps are measured and exem
     "function shadowed(X: string) {",
     "  return { updated_at: X };",
     "}",
+    'const STAMP = "2026-11-14T16:41:24.000Z";',
+    "const helper = (STAMP: string) => {",
+    "  return { updated_at: STAMP };",
+    "};",
   ].join("\n"));
   assert.equal(result.population, 3);
   assert.deepEqual(locations(result.reported), [[FILE, 23, "lastActivityAt", CROSSING]]);
