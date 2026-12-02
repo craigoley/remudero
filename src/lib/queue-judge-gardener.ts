@@ -22,6 +22,7 @@ import { reparkStaleRuling } from "./machine-filing.js";
 import { backlogCitedSteps, backlogLandingGuard } from "./backlog-gardener.js";
 import { streakRefusal } from "./non-worker-verdict.js";
 import { planInventory, planShards, type PlanInventory } from "./plan-gardener.js";
+import { escapeGrepLiteral } from "./plan-pr-emitter.js";
 import { loadCreditStore } from "./status.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import type { Task } from "./plan.js";
@@ -981,8 +982,7 @@ export function applyQueueJudgeActions(
     if (!/^ {2}status: queued[ \t]*$/m.test(text) || /^ {2}retirement:/m.test(text) || shard.unreadable) continue;
     // The shard moved since the inventory read it: that edit is authoritative, so nothing is written over it.
     if ((shard.value ?? null) !== action.from) continue;
-    // W1-T13987: main already holds this priority under this exact marker, so the only change would be the day stamp:
-    // the pass's proof passes at base and the filing is a no-op. A changed priority or new evidence still files.
+    // W1-T13987: main already holds this priority under this exact marker. A fresh date alone does not warrant a filing.
     if (isQueueJudgeNoop(shard, action)) {
       noop?.(action, rel);
       continue;
@@ -1078,9 +1078,11 @@ export function queueJudgeGardenSpec(
     },
     apply: (ws, plan, scorecard) => {
       const shards = planShards(ws.root);
-      const paths = applyQueueJudgeActions(ws.root, shards, plan.actions, clock.date(), (p) => readFileSync(p, "utf8"), (p, t) => writeAtomic(p, t),
+      const now = clock.date();
+      const paths = applyQueueJudgeActions(ws.root, shards, plan.actions, now, (p) => readFileSync(p, "utf8"), (p, t) => writeAtomic(p, t),
         (a, rel) => deps.log(QUEUE_JUDGE_NOOP_STEP, { task_id: a.target, shard: rel, priority: a.to, evidence_signature: a.signature, reason: "origin/main's shard already carries this priority and its exact marker" }));
       if (paths.length === 0) return undefined;
+      const day = now.toISOString().slice(0, 10);
       const landed = plan.actions.filter((a) => paths.includes(shards.get(a.target) ?? ""));
       // The predictions are ledgered once the PR has a URL, and the pass lands through `ws.land`, so name them there.
       const bound = scorecard.bound as BoundReport;
@@ -1103,7 +1105,7 @@ export function queueJudgeGardenSpec(
           "The queue judge (W1-T9925) re-ranks these queued tasks by measured cost of delay. Close this PR to decline them.", "",
           ...landed.map((a) => `- **${a.target}**: priority ${fmt(a.from)} -> ${a.to} (${a.class}). ${oneLine(a.reason)} Evidence: ${a.evidence.join(", ")}. Expected cost of delay: ${a.expectedCostOfDelay}. Expected outcome: ${JSON.stringify(a.expectedOutcome)}. Shard: \`${shards.get(a.target)}\`.`),
           "", "## Acceptance",
-          ...landed.map((a) => `- claim: ${a.target} carries the judged priority\n  proof: grep: # queue judge: priority=${a.to} evidence=${a.signature} in ${shards.get(a.target)}`),
+          ...landed.map((a) => `- claim: ${a.target} carries the judged priority\n  proof: grep: ^  priority: ${escapeGrepLiteral(String(a.to))}  # .*queue-judge-${day}: in ${shards.get(a.target)}`),
         ].join("\n"),
       };
     },
