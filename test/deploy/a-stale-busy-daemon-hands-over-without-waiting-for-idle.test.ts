@@ -157,6 +157,7 @@ async function cycleTopDaemon(input: {
   refuseStandby?: boolean;
   failReadiness?: boolean;
   withdrawReadiness?: boolean;
+  extraLedgerRows?: readonly string[];
 }) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15401-cycle-`));
   scratch.push(root);
@@ -187,7 +188,7 @@ async function cycleTopDaemon(input: {
     checkStop: () => stop ? "cleanup" : undefined,
     checkFreshness: () => input.activeSweep && sweeps === 0 ? { stale: false } : input.freshness,
     sleep: async () => { await delay(1); },
-    readLedgerLines: () => fixHistory,
+    readLedgerLines: () => [...fixHistory, ...(input.extraLedgerRows ?? [])],
     runOne: async () => assert.fail("the empty plan cannot dispatch"),
     ...(input.reviewerStale || input.activeSweep ? { sweep: async () => {
       sweeps++;
@@ -349,6 +350,38 @@ test("W1-T15401 criterion 1: a safe handover restarts past the minimum lifetime 
 });
 
 test("W1-T15401 criterion 2: a stale daemon with no safe handover keeps running and says why", async () => {
+  // W1-T15401 changes the busy freshness decision. With the switch off, this same daemon
+  // still takes the cold exit once the in-flight work settles, even after a deferral at high pressure.
+  const cold = await cycleTopDaemon({
+    freshness: { ...STALE, staleSinceMs: Date.now() - 24 * 60 * 60_000 },
+    loadedCodeSha: STALE.oldSha,
+    detachedFix: true,
+    switchOn: false,
+    extraLedgerRows: [JSON.stringify({
+      step: "review.post_refused", reviewer_code_freshness: "stale", ts: new Date().toISOString(),
+    })],
+  });
+  try {
+    await until(() => cold.rows.some((row) => row.step === "daemon.freshness_decision"), "busy freshness decision");
+    const decision = firstDecision(cold.rows);
+    assert.deepEqual(decision.busy_reasons, ["detached_work"]);
+    assert.ok(Number(decision.weight) < Number(decision.score_limit), "change weight alone is below the limit");
+    assert.equal(decision.withheld_reviews, 1);
+    assert.ok(Number(decision.pressure) > Number(decision.score_limit), "the withheld review raises pressure past the limit");
+    assert.equal(decision.action, "defer", "a stale busy daemon defers even above the limit with the switch off");
+    assert.match(String(decision.reason), /no safe handover: the handoff switch is off$/);
+    assert.equal(cold.rows.some((row) => row.step === "daemon.freshness_exit"), false);
+
+    cold.finishFix();
+    await until(() => cold.rows.some((row) => row.step === "daemon.freshness_exit"), "cold exit after the fix settles");
+    const idle = cold.rows.find((row) => row.step === "daemon.freshness_decision" && row.busy === false);
+    assert.equal(idle?.action, "restart");
+    assert.equal((await cold.run).handedOff, undefined);
+    assert.deepEqual(cold.begun, []);
+  } finally {
+    await cold.cleanup();
+  }
+
   const unmeasured = await busyDaemon({ freshness: STALE });
   const decision = firstDecision(unmeasured.rows);
   assert.equal(decision.action, "defer");
