@@ -8,7 +8,7 @@ import { runGardenerOverseer } from "#src/lib/gardener-overseer.js";
 import { classifyReviewOutcome, reviewReplayLedgerFields, type ReviewReplayInput } from "#src/lib/review-outcome-class.js";
 import { deriveReviewReplaySample, REVIEW_REPLAY_SAMPLE_PATH, serializeReviewReplaySample } from "#src/lib/review-replay-sample.js";
 import { emptyReviewerHealthState, loadedReviewerCodeSha, reviewerHealthStatePath, saveReviewerHealthState } from "#src/lib/reviewer-health.js";
-import { runRegisteredGardenPass, type GardenBuildContext } from "#src/run-task.js";
+import { gardenFailureObserver, gardenPassFailureLine, runRegisteredGardenPass, type GardenBuildContext } from "#src/run-task.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 function context(root: string, rows: Record<string, unknown>[], now: number): GardenBuildContext {
@@ -57,4 +57,45 @@ test("a stopped garden pass remains a successful no-op", async t => {
   const repo = gitRepo({ scope: t }), rows: Record<string, unknown>[] = [];
   assert.equal(await runRegisteredGardenPass("review-replay", [], context(repo.dir, rows, Date.now()), { stopped: true }), 0);
   assert.deepEqual(rows, []);
+});
+
+test("W1-T15726 criterion 1: a failed garden child writes its first failing step and reason as one GardenPassError line", async t => {
+  const repo = gitRepo({ scope: t }), now = Date.now(), rows: Record<string, unknown>[] = [];
+  mkdirSync(join(repo.dir, "state"));
+  const written: string[] = [];
+  const write = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: string | Uint8Array) => (written.push(String(chunk)), true)) as typeof process.stderr.write;
+  let exit: number;
+  try {
+    exit = await runRegisteredGardenPass("review-replay", [], context(repo.dir, rows, now));
+  } finally {
+    process.stderr.write = write;
+  }
+  assert.equal(exit, 1);
+  const failedRow = rows.find(row => row.step === "review-replay.gardener_failed")!;
+  const said = String(failedRow.reason ?? failedRow.error).replace(/\s+/g, " ").slice(0, 400);
+  const lines = written.join("").split("\n").filter(line => line.startsWith("GardenPassError: "));
+  assert.deepEqual(lines, [`GardenPassError: review-replay.gardener_failed: ${said}`], written.join(""));
+});
+
+test("W1-T15726: the failure line carries the latest preflight refusal's checks, and a step with no reason stands alone", () => {
+  assert.equal(gardenPassFailureLine("gate.garden_filing_failed", { reason: "the landing's PR\ndid not open" }, ["shard-census", "lint"]),
+    "GardenPassError: gate.garden_filing_failed: the landing's PR did not open (preflight refused: shard-census, lint)");
+  assert.equal(gardenPassFailureLine("machine_judge.failed", { error: "boom" }, []), "GardenPassError: machine_judge.failed: boom");
+  assert.equal(gardenPassFailureLine("retro.error", undefined, []), "GardenPassError: retro.error");
+  assert.equal(gardenPassFailureLine("x.gardener_failed", { reason: "r".repeat(500) }, []).length, "GardenPassError: x.gardener_failed: ".length + 400);
+});
+
+test("W1-T15726: the pass observer names the checks of a preflight refusal logged before its filing failed", () => {
+  const rows: Array<{ step: string }> = [];
+  const observer = gardenFailureObserver((step) => { rows.push({ step }); });
+  observer.log("plan_pr.preflight_refused", { failures: [{ check: "shard-census" }, {}] });
+  assert.equal(observer.cause(), undefined, "a refusal alone is not a failed pass");
+  observer.log("gate.garden_filing_failed", { reason: "the landing's PR did not open" });
+  observer.log("gate.gardener_failed", { reason: "a later failure" });
+  assert.equal(observer.cause(), "GardenPassError: gate.garden_filing_failed: the landing's PR did not open (preflight refused: shard-census, ?)");
+  assert.deepEqual(rows.map(row => row.step), ["plan_pr.preflight_refused", "gate.garden_filing_failed", "gate.gardener_failed"]);
+  const overseer = gardenFailureObserver(() => {});
+  overseer.log("gardener_overseer.overseer_failed", { error: "x" });
+  assert.equal(overseer.cause(), "GardenPassError: gardener_overseer.overseer_failed: x");
 });
