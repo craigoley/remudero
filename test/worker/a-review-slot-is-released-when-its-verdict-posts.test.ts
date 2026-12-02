@@ -301,12 +301,14 @@ describe("test/worker/a-review-slot-is-released-when-its-verdict-posts.test.ts",
     } finally { held.resolve(); await work; resetChildWork(); }
   });
 
-  test("W1-T11151 criterion 3: the production effect records post_to_settle_ms before return", async () => {
+  test("W1-T11151 criterion 3: the production effect records post_to_settle_ms before return", async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "rmd-review-post-effect-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
     const rows: Array<Record<string, unknown>> = [];
     const phases: string[] = [];
     const effects = buildSweepEffects({
-      owner: "o", repo: "r", config: { root: "/unused" } as Config,
-      ledgerPath: "/unused", runId: "W1-T11151", plan: { tasks: [], byId: new Map() },
+      owner: "o", repo: "r", config: { root } as Config,
+      ledgerPath: join(root, "ledger.ndjson"), runId: "W1-T11151", plan: { tasks: [], byId: new Map() },
       log: (step, extra) => rows.push({ step, ...extra }),
       reviewCommandImpl: async (_pr, _rest, opts) => {
         assert.equal(typeof opts.onPhase, "function");
@@ -322,12 +324,14 @@ describe("test/worker/a-review-slot-is-released-when-its-verdict-posts.test.ts",
     assert.equal(done?.exit, 0);
   });
 
-  test("a review adapter retains the observer across awaits when it omits the callback", async () => {
+  test("a review adapter retains the observer across awaits when it omits the callback", async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "rmd-review-post-effect-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
     const rows: Array<Record<string, unknown>> = [];
     const phases: string[] = [];
     const effects = buildSweepEffects({
-      owner: "o", repo: "r", config: { root: "/unused" } as Config,
-      ledgerPath: "/unused", runId: "W1-T11151", plan: { tasks: [], byId: new Map() },
+      owner: "o", repo: "r", config: { root } as Config,
+      ledgerPath: join(root, "ledger.ndjson"), runId: "W1-T11151", plan: { tasks: [], byId: new Map() },
       log: (step, extra) => rows.push({ step, ...extra }),
       reviewRunner: async () => { await turn(); reportReviewPhase("posted"); return 0; },
     });

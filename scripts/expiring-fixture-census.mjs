@@ -89,6 +89,14 @@ export const AGED_FIELDS = [
     offsetDays: 0,
   },
   {
+    field: "publishedAt",
+    threshold: "flow allocation snapshot first becomes eligible at its publication time",
+    source: "src/lib/sweep.ts",
+    evidence: ["Date.parse(snapshot.publishedAt) <= now"],
+    offsetDays: 0,
+    consumers: ["runSweep", "runSweepLightPass"],
+  },
+  {
     field: "asOf",
     threshold: "Code health repository-scope freshness (three minutes)",
     source: "src/lib/code-health-view.ts",

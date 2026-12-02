@@ -13,6 +13,14 @@
  * W1-T15291: the next free worker goes to the oldest waiter, by wait alone. A green head outranks build demand only if it
  * began waiting no later than the build did (a tie goes to the review); a NEW fix round yields to build demand that began
  * before its pull request's wait. The daemon records when build demand began; with none, every answer is W1-T12712's.
+ *
+ * W1-T15456 (operator 2026-11-30 20:55Z: "slow builders to create more room for reviewers and fixers"): a green head
+ * past one cadence now holds a new build however long the build has waited, so reviews always go before builds. Fix
+ * rounds and builds still take turns by wait (the fix-side mirror above), so neither starves the other.
+ *
+ * W1-T15455: a hosted fix round waits for the work host's memory admission and then starts a run child whose own claim
+ * never sees the review queue, so a round the pass had not claimed started past waiting reviews. The work host asks
+ * {@link fixChildPrecedenceHold} after that admission and before the child starts; a yield keeps the round queued.
  */
 import { fixedClock } from "./clock.js";
 import { priorBlockersFromLedger } from "./pr-blocker.js";
@@ -30,21 +38,19 @@ export const PRECEDENCE_WIDTH_REASON = "host-worker-budget";
 const buildWaitedLonger = (waiterSinceMs: number, buildWaitingSinceMs: number | undefined): boolean =>
   buildWaitingSinceMs !== undefined && Number.isFinite(buildWaitingSinceMs) && buildWaitingSinceMs < waiterSinceMs;
 
-/** The heads that take the next free worker before the build: past one cadence, and waiting no less long than it. */
-const outrankingHeads = (heads: readonly WaitingGreenHead[], nowMs: number, cadenceMs: number,
-  buildWaitingSinceMs: number | undefined): WaitingGreenHead[] =>
-  heads.filter((head) => nowMs - head.sinceMs > cadenceMs && !buildWaitedLonger(head.sinceMs, buildWaitingSinceMs));
+/** W1-T15456: the heads that take the next free worker before a build: every head past one cadence, whatever the build waited. */
+const outrankingHeads = (heads: readonly WaitingGreenHead[], nowMs: number, cadenceMs: number): WaitingGreenHead[] =>
+  heads.filter((head) => nowMs - head.sinceMs > cadenceMs);
 
 /** Pure. `yield` when the width decision's reason is host-worker-budget and a green head has waited for review longer
- *  than one cadence and no less long than the build demand (`buildWaitingSinceMs`, absent when nothing is stamped);
- *  `proceed` otherwise (and for a cadence that is not positive). */
+ *  than one cadence, however long build demand (`buildWaitingSinceMs`) has waited (W1-T15456); `proceed` otherwise (and
+ *  for a cadence that is not positive). */
 export function reviewPrecedence(input: {
   waitingGreenHeads: readonly WaitingGreenHead[]; cadenceMs: number; nowMs: number; widthReason: string | undefined;
   buildWaitingSinceMs?: number;
 }): ReviewPrecedence {
   if (input.widthReason !== PRECEDENCE_WIDTH_REASON || !(input.cadenceMs > 0)) return "proceed";
-  return outrankingHeads(input.waitingGreenHeads, input.nowMs, input.cadenceMs, input.buildWaitingSinceMs).length > 0
-    ? "yield" : "proceed";
+  return outrankingHeads(input.waitingGreenHeads, input.nowMs, input.cadenceMs).length > 0 ? "yield" : "proceed";
 }
 
 type Row = Record<string, unknown>;
@@ -79,6 +85,16 @@ let latestReading: PrecedenceReading | undefined;
 const heldSpells = new Set<PrecedenceLane>();
 // W1-T15291: when the daemon's build demand began; the fix-side mirror reads it in the same process.
 let buildDemandSinceMs: number | undefined;
+// W1-T15455: the daemon's configured cadence (its --poll-ms); the child-admission check uses it, never a fixed 60 s.
+let daemonCadenceMs: number | undefined;
+// W1-T15455: the newest pass's reading for the child-admission check alone. The claim gate and the build dispatch keep
+// deciding on `latestReading`, unchanged; only the new check reads this one.
+let childAdmissionReading: PrecedenceReading | undefined;
+
+/** W1-T15455: the daemon records its configured cadence at start, before its first sweep; `undefined` clears it. */
+export function recordDaemonPrecedenceCadence(cadenceMs: number | undefined): void {
+  daemonCadenceMs = cadenceMs !== undefined && cadenceMs > 0 ? cadenceMs : undefined;
+}
 
 /** W1-T15291: the daemon records when its build demand was stamped, or `undefined` when none is. */
 export function recordBuildDemandSince(sinceMs: number | undefined): void {
@@ -94,8 +110,7 @@ function decideReviewPrecedence(lane: PrecedenceLane, surface: string, reading: 
     heldSpells.delete(lane);
     return { decision, waiting: [] };
   }
-  // The build's wait decides WHETHER to yield; once it yields, the hold names every head past one cadence, as on
-  // origin/main (W1-T12712), not only the heads that outrank the build.
+  // W1-T15456: every head past one cadence holds the build, so the hold names them all, as W1-T12712 did.
   const waiting = heads.filter((head) => nowMs - head.sinceMs > cadenceMs);
   if (!heldSpells.has(lane)) {
     heldSpells.add(lane);
@@ -115,6 +130,40 @@ const waitingText = (waiting: readonly WaitingGreenHead[]): string =>
 
 const buildWaitText = (sinceMs: number, nowMs: number): string =>
   `build demand has waited ${Math.max(0, Math.floor((nowMs - sinceMs) / 60_000))} min (since ${fixedClock(sinceMs).iso()})`;
+
+/** W1-T15455: the work host's question after a fix child's memory admission: the reason it waits, or `undefined` to start.
+ *  It answers on the newest sweep reading, as the build dispatch does; a reading two cadences old or older, or none yet,
+ *  holds nothing (no evidence that a review waits). The round's own pull request never holds it. The cadence defaults to the
+ *  daemon's configured one ({@link recordDaemonPrecedenceCadence}, its --poll-ms); with none recorded it holds nothing. */
+export function fixChildPrecedenceHold(prNumber: number, nowMs: number, cadenceMs: number | undefined = daemonCadenceMs,
+  log?: Log): string | undefined {
+  // No known cadence is no evidence of a wait. Strictly under two cadences old: a reading exactly two cadences old holds nothing.
+  const reading = childAdmissionReading;
+  if (reading === undefined || cadenceMs === undefined || !(cadenceMs > 0) || nowMs - reading.atMs >= 2 * cadenceMs) {
+    return undefined;
+  }
+  const precedence = decideReviewPrecedence("fix", "child-admission", reading, nowMs, cadenceMs, log, prNumber);
+  if (precedence.decision === "proceed") return undefined;
+  return `review precedence: ${waitingText(precedence.waiting)} — the fix round stays queued and will be re-derived next pass`;
+}
+
+/** W1-T15455: the review width decision the pass itself made. Its `reason` is undefined when the pass's width selector
+ *  failed and fell back to the base width: no host-worker-budget decision, so nothing yields. Absent (a pass with no
+ *  adaptive selector), the newest `review.capacity` row in the pass's ledger read decides. */
+export interface PassWidthDecision { reason: string | undefined }
+
+/** W1-T15455: a sweep pass records the reading the child-admission check decides on: `waiting`, the heads eligible for
+ *  review across the whole open set, less `admitted` (those holding a review lane), under the pass's own width decision.
+ *  It changes no claim-time or build decision: those read the claim's own reading, as before. */
+export function recordChildAdmissionReading(nowMs: number, lines: readonly Row[], waiting: readonly HeadView[],
+  admitted: readonly { prNumber: number }[] = [], decidedWidth?: PassWidthDecision): void {
+  const lanes = new Set(admitted.map((pr) => pr.prNumber));
+  childAdmissionReading = {
+    atMs: nowMs,
+    heads: waitingGreenHeadsFromLedger(lines, waiting.filter((pr) => !lanes.has(pr.prNumber))),
+    widthReason: decidedWidth === undefined ? lastWidthReasonFromLedger(lines) : decidedWidth.reason,
+  };
+}
 
 type FixClaim<P> = (pr: P) => { admitted: true; release?: () => void } | { admitted: false; reason: string };
 
@@ -164,7 +213,8 @@ export function yieldingFixClaim<P extends { prNumber: number }>(surface: string
 
 /** The daemon's build dispatch: a `REVIEW` hold for a new batch or lane refill while the newest sweep reading yields.
  *  A reading older than two cadences is not evidence of a wait: it holds nothing. Other surfaces are never held.
- *  W1-T15291: `buildWaitingSinceMs` is when the daemon's build demand began; a head that began waiting later does not hold. */
+ *  W1-T15291: `buildWaitingSinceMs` is when the daemon's build demand began; W1-T15456: the held row carries it as evidence,
+ *  and it no longer lets a build pass a waiting head. */
 export function reviewPrecedenceHold(surface: string, now: number | (() => number), cadenceMs: number, log?: Log,
   buildWaitingSinceMs?: number):
   { control: "REVIEW"; detail: string; reason: string } | undefined {

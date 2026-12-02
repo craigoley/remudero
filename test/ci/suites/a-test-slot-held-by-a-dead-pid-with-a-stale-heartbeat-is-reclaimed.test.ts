@@ -1,0 +1,295 @@
+/**
+ * test/ci/suites/a-test-slot-held-by-a-dead-pid-with-a-stale-heartbeat-is-reclaimed.test.ts — W1-T15110.
+ *
+ * OBSERVED 2026-11-27: a slot record whose owner had WITHDRAWN its heartbeat cadence (`stop(true)`: covered work
+ * ended) and then died before its own unlink kept `workIdentity` but no `heartbeatIntervalMs`. The real tree probe
+ * answered `unknown` ("marker absence does not prove complete process-tree quiescence") with a complete quiescent
+ * scan, but the `proc-scan-quiescent` class needs a recorded cadence, so no waiter could ever free it.
+ *
+ * Now such a lease, once its last beat is stale, takes the same two-scan class at TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS.
+ * INVARIANT live-holder-kept: a slot whose holder pid is alive is never reclaimed.
+ * INVARIANT scope-evidence-unchanged (W1-T14253): a withdrawn lease that records a dedicated cgroup scope never takes the
+ * two-scan class, even when its scope cannot be read; only scope evidence ends it.
+ */
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+
+import {
+  acquireTestSlot, beatTestSlot, INITIAL_PID_NAMESPACE, probeReservedTree, TEST_SLOT_HEARTBEAT_MS, TEST_SLOT_RUN_ENV, TEST_SLOT_SILENT_BEATS,
+  TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS, testSlotProcessFacts, type TestSlotHolder, type TestSlotOptions,
+} from "#src/lib/test-slot.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+
+const SPACING = TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS;
+const SILENCE_MS = TEST_SLOT_SILENT_BEATS * TEST_SLOT_HEARTBEAT_MS;
+const STALE_MS = SILENCE_MS + 1;
+const IDLE = () => ({ cores: 8, load1: 0 });
+const failure = (code: string) => Object.assign(new Error(code), { code });
+
+function deadPid(): number {
+  const exited = spawnSync(process.execPath, ["-e", ""], { stdio: "ignore" });
+  assert.equal(exited.status, 0);
+  return exited.pid!;
+}
+
+function slotDir(t: TestContext): string {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15110-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+/** A dead owner that withdrew its cadence (covered work ended) and died before unlinking: the observed shape. */
+function withdrawn(now: number, fields: Partial<TestSlotHolder> = {}): TestSlotHolder {
+  const beat = new Date(now - STALE_MS).toISOString();
+  return { pid: fields.pid ?? deadPid(), host: hostname(), bootId: "boot-1", pidNs: "ns-1", ownerUid: process.getuid?.(),
+    processStart: "proc:500", ownerNonce: "nonce-w", startedAt: beat, heartbeatAt: beat, label: "dead withdrawn owner",
+    workIdentity: "reservation-marker-v1", concurrency: 1, ...fields };
+}
+
+function writeHolder(path: string, held: TestSlotHolder): void {
+  const prior = process.umask(0o022);
+  try { writeFileSync(path, JSON.stringify(held), { mode: 0o644 }); }
+  finally { process.umask(prior); }
+}
+
+type Entry = { start: number; environ?: string | Error };
+
+const DEDICATED_SCOPE = { path: "/user.slice/user-1000.slice/run-t15110.scope", dedicated: true, dev: 1, ino: 2, cgroupNs: "cgroup:[1]" };
+type ScopeFixture = "denied" | "missing" | "mismatched" | "empty" | "populated" | "malformed";
+
+/** A proc table for the real probe plus an optional scope read from another cgroup namespace. */
+function procHost(table: Record<string, Entry>, scope?: ScopeFixture, pidNs = "ns-1") {
+  const pinned = "/proc/self/fd/19";
+  return {
+    platform: "linux" as const, hostname, bootId: "boot-1", pidNs, list: () => Object.keys(table),
+    ...(scope ? {
+      cgroupNamespace: "cgroup:[2]",
+      withCgroupDirectory: <T>(path: string, use: (directory: string, identity: { dev: number; ino: number }) => T) => {
+        assert.equal(path, DEDICATED_SCOPE.path);
+        if (scope === "denied" || scope === "missing") throw failure(scope === "denied" ? "EACCES" : "ENOENT");
+        return use(pinned, scope === "mismatched" ? { ...DEDICATED_SCOPE, ino: 3 } : DEDICATED_SCOPE);
+      },
+      readCgroup: (path: string): string => {
+        if (scope === "denied") throw failure("EACCES");
+        if (path !== pinned + "/cgroup.events") throw failure("ENOENT");
+        if (scope === "populated") return "populated 1\n";
+        if (scope === "malformed") return "populated 0\npopulated 1\n";
+        return "populated 0\n";
+      },
+    } : {}),
+    read: (path: string): string => {
+      if (path === "/proc/self/status") return "NSpid:\t4242\n";
+      const [, , pid, file] = path.split("/");
+      const entry = table[pid!];
+      if (!entry) throw failure("ENOENT");
+      if (file === "stat") return `${pid} (node) S ${"0 ".repeat(18)}${entry.start} 0 0`;
+      if (entry.environ instanceof Error) throw entry.environ;
+      return entry.environ ?? "PATH=/bin\0";
+    },
+  };
+}
+
+const QUIET = { 600: { start: 600 }, 3: { start: 1, environ: failure("EACCES") } };
+const marker = (held: TestSlotHolder) => `${TEST_SLOT_RUN_ENV}=${JSON.stringify({ nonce: held.ownerNonce, pid: held.pid, start: held.processStart })}\0`;
+
+function fakeTime(start: number) {
+  let now = start;
+  const clock = { now: () => now, date: () => new Date(now), iso: () => new Date(now).toISOString() };
+  return { clock, sleep: (ms: number) => { now += ms; }, advance: (ms: number) => { now += ms; } };
+}
+
+/** One waiter poll through the REAL reclaim path, the real tree probe reading `table`. */
+function attempt(dir: string, time: ReturnType<typeof fakeTime>, table: Record<string, Entry>, scope?: ScopeFixture,
+  pidNs = "ns-1") {
+  const lines: string[] = [];
+  let probes = 0;
+  const options: TestSlotOptions = { dir, slots: 1, load: IDLE, hostname, bootId: () => "boot-1", pidNamespace: () => pidNs,
+    platform: "linux", waitBoundMs: 0, clock: time.clock, sleep: time.sleep, queue: false,
+    treeProbe: record => {
+      probes += 1;
+      return probeReservedTree(record, procHost(table, scope, pidNs));
+    }, log: line => lines.push(line) };
+  const lease = acquireTestSlot("waiter", options);
+  const rows = (step: string) => lines.map(line => JSON.parse(line) as Record<string, unknown>).filter(row => row.step === step);
+  return { lease, probes, reclaimed: rows("test_slot.reclaimed_quiescent"), withheld: rows("test_slot.reclaim_withheld").map(row => String(row.reason)) };
+}
+
+test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed when the tree probe is unknown", async t => {
+  const dir = slotDir(t), path = join(dir, "slot-1.json");
+  const owner = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"] });
+  t.after(() => { owner.stdin.destroy(); });
+  const exited = once(owner, "exit");
+  await once(owner, "spawn");
+  const time = fakeTime(Date.now());
+  const actualStart = testSlotProcessFacts(owner.pid!)?.start;
+  assert.ok(actualStart, "the owner's start is readable before it exits");
+  // The injected Linux process table needs a proc start even when this proof runs on a macOS host.
+  const processStart = actualStart.startsWith("proc:") ? actualStart : "proc:500";
+  const subsequentPid = owner.pid === 600 ? 601 : 600;
+  const quietTable = { [subsequentPid]: { start: Number(processStart.slice("proc:".length)) + 1 } };
+  const recorded = withdrawn(time.clock.now(), {
+    pid: owner.pid!, processStart, startedAt: time.clock.iso(), heartbeatIntervalMs: TEST_SLOT_HEARTBEAT_MS,
+  });
+  writeHolder(path, recorded);
+  assert.equal(beatTestSlot({
+    path, host: recorded.host, bootId: recorded.bootId, pidNs: recorded.pidNs, ownerUid: recorded.ownerUid,
+    pid: recorded.pid, processStart: recorded.processStart!, ownerNonce: recorded.ownerNonce!,
+    intervalMs: recorded.heartbeatIntervalMs!, coverageEnvironment: {},
+  }, { withdraw: true, clock: time.clock }), "withdrawn");
+  const held = JSON.parse(readFileSync(path, "utf8")) as TestSlotHolder;
+  assert.equal(held.heartbeatIntervalMs, undefined);
+  assert.equal(held.withdrawnHeartbeatIntervalMs, TEST_SLOT_HEARTBEAT_MS);
+  assert.equal(held.heartbeatAt, time.clock.iso());
+  owner.stdin.end();
+  assert.deepEqual(await exited, [0, null]);
+  assert.throws(() => process.kill(held.pid, 0), { code: "ESRCH" });
+
+  // The real Linux probe reads a controlled process table and reports a complete scan, but still answers unknown.
+  const observed = probeReservedTree(held, procHost(quietTable));
+  assert.equal(observed.state, "unknown");
+  assert.deepEqual(observed.quiescentScan, { scanned: 1 });
+  const scanPath = `${path}.quiescent-scan.json`;
+  assert.equal(attempt(dir, time, quietTable).lease.outcome, "wait_bound_exceeded", "a fresh withdrawal is kept");
+  assert.equal(existsSync(scanPath), false);
+  time.advance(SILENCE_MS);
+  assert.equal(attempt(dir, time, quietTable).lease.outcome, "wait_bound_exceeded");
+  assert.equal(existsSync(scanPath), false, "at the silence threshold the beat is still fresh");
+  time.advance(1);
+  const laterStart = Number(processStart.slice("proc:".length)) + 1;
+  for (const environ of [failure("EACCES"), marker(held)]) {
+    const unsafe = attempt(dir, time, { [subsequentPid]: { start: laterStart, environ } });
+    assert.equal(unsafe.lease.outcome, "wait_bound_exceeded");
+    assert.equal(existsSync(scanPath), false, "an unreadable process or reservation marker invalidates a scan");
+  }
+  assert.equal(attempt(dir, time, quietTable).lease.outcome, "wait_bound_exceeded", "one scan never frees it");
+  assert.equal(existsSync(scanPath), true, "the first quiescent scan is kept");
+  time.advance(SPACING - 1);
+  assert.equal(attempt(dir, time, quietTable).lease.outcome, "wait_bound_exceeded", "a scan inside one poll interval is too early");
+  time.advance(1);
+  const second = attempt(dir, time, quietTable);
+  assert.equal(second.lease.outcome, "acquired", second.lease.note);
+  second.lease.release?.();
+  assert.equal(second.reclaimed.length, 1);
+  assert.equal(second.reclaimed[0]!.coverage, "proc-scan-quiescent");
+  assert.equal(second.reclaimed[0]!.ownerNonce, held.ownerNonce);
+  assert.equal(second.reclaimed[0]!.scans, 2);
+  assert.equal(second.reclaimed[0]!.spacing_ms, SPACING);
+});
+
+test("W1-T15110 criterion 1: a withdrawn lease is still kept while its beat is fresh, a scan is unreadable, or a descendant carries the marker", t => {
+  const dir = slotDir(t), path = join(dir, "slot-1.json");
+  const time = fakeTime(Date.now());
+  // Fresh beat: not stale, so no class at all, however far apart the scans.
+  writeHolder(path, withdrawn(time.clock.now(), { heartbeatAt: new Date(time.clock.now()).toISOString() }));
+  attempt(dir, time, QUIET);
+  time.advance(SPACING);
+  const fresh = attempt(dir, time, QUIET);
+  assert.equal(fresh.lease.outcome, "wait_bound_exceeded");
+  assert.equal(fresh.reclaimed.length, 0);
+  assert.equal(existsSync(`${path}.quiescent-scan.json`), false, "a non-stale withdrawn lease keeps no first scan");
+  // Stale, but the scan is not quiescent: an unreadable process or a marker carrier withholds every poll.
+  const held = withdrawn(time.clock.now());
+  writeHolder(path, held);
+  for (const table of [{ 600: { start: 600, environ: failure("EACCES") } }, { 600: { start: 600, environ: marker(held) } }]) {
+    const a = attempt(dir, time, table);
+    time.advance(SPACING);
+    const b = attempt(dir, time, table);
+    assert.equal(a.lease.outcome, "wait_bound_exceeded");
+    assert.equal(b.lease.outcome, "wait_bound_exceeded");
+    assert.equal(b.reclaimed.length, 0);
+  }
+  assert.equal(JSON.parse(readFileSync(path, "utf8")).ownerNonce, "nonce-w");
+});
+
+test("W1-T15110: withdrawal uses the previous cadence or the production cadence for older records", t => {
+  for (const previousCadence of [TEST_SLOT_HEARTBEAT_MS * 2, undefined]) {
+    const dir = slotDir(t), path = join(dir, "slot-1.json");
+    const time = fakeTime(Date.now());
+    const beat = time.clock.iso();
+    writeHolder(path, withdrawn(time.clock.now(), {
+      startedAt: beat, heartbeatAt: beat, withdrawnHeartbeatIntervalMs: previousCadence,
+    }));
+    time.advance(TEST_SLOT_SILENT_BEATS * (previousCadence ?? TEST_SLOT_HEARTBEAT_MS));
+    assert.equal(attempt(dir, time, QUIET).lease.outcome, "wait_bound_exceeded");
+    assert.equal(existsSync(`${path}.quiescent-scan.json`), false);
+    time.advance(1);
+    assert.equal(attempt(dir, time, QUIET).lease.outcome, "wait_bound_exceeded");
+    time.advance(SPACING);
+    const terminal = attempt(dir, time, QUIET);
+    assert.equal(terminal.lease.outcome, "acquired", terminal.lease.note);
+    terminal.lease.release?.();
+  }
+});
+
+test("W1-T15110 criterion 2: a live holder is never reclaimed", t => {
+  const dir = slotDir(t), path = join(dir, "slot-1.json");
+  // Withdrawn, stale and quiescent, every condition of criterion 1, but the holder is a REAL live process with its
+  // real kernel start, read through the default process-facts seam. Its lease is written after it started (a lease
+  // older than its pid's start names a reused pid), and the waiter's clock runs STALE_MS past the last beat.
+  const live = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"], { stdio: "ignore" });
+  t.after(() => { live.kill(); });
+  const start = testSlotProcessFacts(live.pid!)?.start;
+  assert.ok(start, "the live holder's start is readable");
+  const time = fakeTime(Date.now() + STALE_MS);
+  writeHolder(path, withdrawn(time.clock.now(), { pid: live.pid!, processStart: start }));
+  for (let i = 0; i < 3; i += 1) {
+    const run = attempt(dir, time, QUIET);
+    assert.equal(run.lease.outcome, "wait_bound_exceeded");
+    assert.equal(run.reclaimed.length, 0);
+    assert.equal(run.probes, 0, "a live owner is kept before any tree probe");
+    time.advance(SPACING * 10);
+  }
+  // A reused PID also answers the real liveness probe. The general stale-holder predicate sees its later
+  // process start, so this case exercises the extra liveness guard on the withdrawn-cadence fallback.
+  const reused = withdrawn(time.clock.now(), {
+    pid: live.pid!, startedAt: new Date(Date.now() - 15_000).toISOString(),
+  });
+  writeHolder(path, reused);
+  const reusedStart = start.startsWith("proc:") ? Number(start.slice("proc:".length)) : 800;
+  const reuseTable = { ...QUIET, [live.pid!]: { start: reusedStart } };
+  for (let i = 0; i < 2; i += 1) {
+    const run = attempt(dir, time, reuseTable);
+    assert.equal(run.probes, 1, "the general stale-holder check admitted the reused PID to tree observation");
+    assert.equal(run.lease.outcome, "wait_bound_exceeded");
+    assert.equal(existsSync(`${path}.quiescent-scan.json`), false, "a live PID cannot establish a first scan");
+    time.advance(SPACING);
+  }
+  assert.equal(JSON.parse(readFileSync(path, "utf8")).ownerNonce, "nonce-w");
+});
+
+test("W1-T15110 criterion 3: a withdrawn lease that records a dedicated scope is never freed by quiet scans, even when its scope reads are denied", t => {
+  const dir = slotDir(t), path = join(dir, "slot-1.json");
+  const time = fakeTime(Date.now());
+  // Every condition of criterion 1 holds: withdrawn, stale, a dead owner, and complete quiet scans. Only the recorded
+  // dedicated scope differs, and every cgroup read of it is denied, so the scope's population is unproven.
+  // The waiter shares the initial pid namespace and a day has passed since the last beat, so staleness is beyond doubt.
+  const dayAgo = new Date(time.clock.now() - 86_400_000).toISOString();
+  const held = withdrawn(time.clock.now(), { pidNs: INITIAL_PID_NAMESPACE, heartbeatAt: dayAgo, startedAt: dayAgo,
+    cgroupScope: DEDICATED_SCOPE,
+  });
+  writeHolder(path, held);
+  // pid 1 started before the owner, so the scans stay quiet and complete.
+  const table = { ...QUIET, 1: { start: 1 } };
+  for (const scope of ["denied", "missing", "mismatched", "populated", "malformed"] as const) {
+    for (let i = 0; i < 2; i += 1) {
+      const run = attempt(dir, time, table, scope, INITIAL_PID_NAMESPACE);
+      assert.equal(run.lease.outcome, "wait_bound_exceeded", `${scope} poll ${i}: ${run.lease.note}`);
+      assert.equal(run.reclaimed.length, 0, scope);
+      time.advance(SPACING);
+    }
+  }
+  assert.equal(existsSync(`${path}.quiescent-scan.json`), false, "no first scan is kept where a dedicated scope is recorded");
+  assert.equal(JSON.parse(readFileSync(path, "utf8")).ownerNonce, "nonce-w");
+  const unrelated = { ...table, 600: { start: 600, environ: failure("EACCES") } };
+  const reusedPid = { ...unrelated, [held.pid]: { start: 900 } };
+  assert.equal(attempt(dir, time, reusedPid, "empty", INITIAL_PID_NAMESPACE).lease.outcome, "wait_bound_exceeded");
+  const recovered = attempt(dir, time, unrelated, "empty", INITIAL_PID_NAMESPACE);
+  assert.equal(recovered.lease.outcome, "acquired", recovered.lease.note);
+  recovered.lease.release?.();
+  assert.deepEqual(recovered.reclaimed.map(row => row.coverage), ["cgroup-identity"]);
+});

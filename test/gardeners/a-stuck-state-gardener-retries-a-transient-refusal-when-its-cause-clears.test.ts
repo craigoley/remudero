@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -18,7 +18,9 @@ import {
 } from "#src/lib/stuck-state-gardener.js";
 import { buildSweepEffects, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { findReleasePlanInCatalogs } from "#src/lib/task-lookup.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 /**
  * W1-T13750. Tonight's two `rmd approve` refusals (a pinned public view that held a moved id, then ops W1-T13599
@@ -260,32 +262,35 @@ test("W1-T13750 criterion 4: a release whose ops record changed since the refusa
 const HEAD = "76dd0d7854bfdb9ffe4dc768093d8e7841896968";
 const UNION_BOOTS = ["2026-11-18T00:12:44.679Z", "2026-11-18T03:02:59.402Z", "2026-11-18T03:23:47.852Z", "2026-11-18T04:09:18.956Z",
   "2026-11-18T06:19:16.789Z", "2026-11-18T09:23:58.919Z", "2026-11-18T12:55:15.158Z"];
-const replay19383 = (): Row[] => [
+const replay19383 = (headSha = HEAD): Row[] => [
   ...UNION_BOOTS.map(ts => ({ ts, step: "daemon.boot", run_id: "DAEMON" })),
   ...["2026-11-18T13:35:27.959Z", "2026-11-18T13:44:33.328Z"].map(ts => ({ ts, run_id: "DAEMON-1795006451613-7", task_id: "DAEMON",
-    step: "sweep.fix.dispatch_failed", pr_number: 19383, head_sha: HEAD, error: "task catalog unreadable: ops-ref_moved" })),
+    step: "sweep.fix.dispatch_failed", pr_number: 19383, head_sha: headSha, error: "task catalog unreadable: ops-ref_moved" })),
 ];
-const pr19383 = (at: number): OpenPrView => ({ prNumber: 19383, prUrl: "https://github.com/craigoley/remudero/pull/19383", taskId: "W1-T13653",
-  headSha: HEAD, headRefName: "run-W1-T13653-1795008551380", reviewState: "success", checksState: "green", unmetCriteria: [],
+const pr19383 = (at: number, headSha = HEAD): OpenPrView => ({ prNumber: 19383, prUrl: "https://github.com/craigoley/remudero/pull/19383", taskId: "W1-T13653",
+  headSha, headRefName: "run-W1-T13653-1795008551380", reviewState: "success", checksState: "green", unmetCriteria: [],
   priorStrikes: 0, lastActivityAt: iso(at), autoMergeArmed: false, mergeState: "dirty",
   mergeConflict: { files: [{ path: "src/lib/sweep.ts", oursDeleted: 1, theirsDeleted: 1 }], oursLog: "ours", theirsLog: "theirs" } });
 
-async function sweep19383(at: number, rows: Row[], probe?: SweepDeps["fixDispatchCauseProbe"]) {
+/** W1-T15483: give each replay a private `writeLedger()` path. The fix dispatch's review-in-flight read opens
+ *  `ledgerPath` itself, past the faked `readLedger`, so a shared path reads whatever the host holds there. */
+async function sweep19383(ledgerPath: string, at: number, rows: Row[], probe?: SweepDeps["fixDispatchCauseProbe"], headSha = HEAD) {
   const escalations: string[] = [];
   let dispatched = 0;
   const deps: SweepDeps = { arm: () => {}, close: () => {}, dispatchFix: () => { dispatched++; },
-    escalate: (_pr, reason) => { escalations.push(String(reason)); }, runId: `replay-${at}`, ledgerPath: "/unused", now: () => at,
+    escalate: (_pr, reason) => { escalations.push(String(reason)); }, runId: `replay-${at}`, ledgerPath, now: () => at,
     readLedger: () => rows, appendLine: (_path, row) => { rows.push({ ts: iso(at), ...row }); },
     fixProgressJudge: async () => ({ verdict: "escalate", loop: "sweep.fix.dispatch_failed: task catalog unreadable: ops-ref_moved",
       reason: "Zero fix rounds have run. Both dispatches failed before any worker started, with the same error." }),
     workerAdmissionHold: () => undefined, ...(probe ? { fixDispatchCauseProbe: probe } : {}) };
-  await runSweep([pr19383(at)], deps);
-  return { escalations, dispatched, disposed: rows.findLast(row => row.step === "sweep.disposed") };
+  const swept = await runSweep([pr19383(at, headSha)], deps);
+  return { escalations, dispatched, disposed: rows.findLast(row => row.step === "sweep.disposed"), swept };
 }
 
 test("W1-T13750 criterion 5: the sweep's fix-dispatch hold reads the registered probe for a task catalog unreadable cause", async t => {
+  const { path: ledgerPath } = writeLedger([], { scope: t });
   const at = Date.parse("2026-11-18T13:49:33.350Z");
-  const base = await sweep19383(at, replay19383());
+  const base = await sweep19383(ledgerPath, at, replay19383());
   assert.equal(base.escalations.length, 1, "control, base behaviour: an unprobed cause takes the judge's escalate verdict");
   assert.equal(base.dispatched, 0);
 
@@ -293,34 +298,59 @@ test("W1-T13750 criterion 5: the sweep's fix-dispatch hold reads the registered 
   const reads: string[] = [];
   const probe = async (cause: string) => { reads.push(cause); return read; };
   const rows = replay19383();
-  const held = await sweep19383(at, rows, probe);
+  const held = await sweep19383(ledgerPath, at, rows, probe);
   assert.deepEqual(held.escalations, [], "it holds without escalating while the fresh ops catalog read fails");
   assert.equal(held.dispatched, 0, "and still holds the dispatch");
   assert.equal(held.disposed?.probe_result, "present");
   assert.equal(held.disposed?.escalation_deferred, true);
   assert.equal(held.disposed?.cause_bound_basis, "boot-gap", "bounded by the union's own boot gaps, with no recovered episode yet");
-  const again = await sweep19383(at + 4 * MIN, rows, probe);
+  const again = await sweep19383(ledgerPath, at + 4 * MIN, rows, probe);
   assert.deepEqual(again.escalations, []);
   read = "clear";
-  const lifted = await sweep19383(at + 8 * MIN, rows, probe);
+  const lifted = await sweep19383(ledgerPath, at + 8 * MIN, rows, probe);
+  assert.equal(lifted.swept.actions[0]?.actionError, undefined, "the lifted pass reaches its fake fix dispatch");
   assert.equal(lifted.dispatched, 1, "the first pass after the read answers ok runs the next fix dispatch");
   assert.deepEqual(lifted.escalations, []);
   assert.ok(reads.every(cause => cause === "task catalog unreadable: ops-ref_moved"));
 
   // Past the class's derived bound, a cause still present takes the judge's verdict as before.
-  const late = await sweep19383(at + 4 * 60 * MIN, replay19383(), async () => "present");
+  const late = await sweep19383(ledgerPath, at + 4 * 60 * MIN, replay19383(), async () => "present");
   assert.equal(late.escalations.length, 1, "the bound, not a fixed age, ends the deferral");
 
   // The production probe: an unregistered cause is not probed; a registered one reads the ops catalog afresh.
   const effectsRoot = mkdtempSync(join(tmpdir(), "rmd-stuck-effects-"));
   t.after(() => rmSync(effectsRoot, { recursive: true, force: true }));
   const effects = buildSweepEffects({ owner: "acme", repo: "scratch", config: { root: effectsRoot },
-    ledgerPath: "/unused", runId: "effects", plan: { tasks: [], byId: new Map() }, log: () => {} } as never);
+    ledgerPath, runId: "effects", plan: { tasks: [], byId: new Map() }, log: () => {} } as never);
   assert.equal(await effects.fixDispatchCauseProbe!("transport failed <n>"), undefined);
   assert.equal(await effects.fixDispatchCauseProbe!("task catalog unreadable: ops-ref_moved"), "clear", "no ops catalog named: nothing left to read");
   const fx = opsCatalog(t, shard("W1-T900501"));
   assert.equal(await fixDispatchCauseProbe("task catalog unreadable: ops-ref_moved", { stateDir: fx.stateDir, api: fx.api }), "clear");
   assert.equal(await fixDispatchCauseProbe("task catalog unreadable: ops-ref_moved", { stateDir: fx.stateDir, api: async () => { throw new Error("502"); } }), "present");
+});
+
+test("W1-T15483 criterion 1: the replayed PR 19383 sweep lifts its held fix dispatch from a private ledger path", async t => {
+  const { path: ledgerPath } = writeLedger([], { scope: t });
+  assert.ok(ledgerPath.startsWith(join(tmpdir(), RMD_TMP_PREFIX)), "the ledger path lives under this run's tmpdir");
+  assert.equal(readFileSync(ledgerPath, "utf8"), "", "the sweep reads a private, empty ledger file");
+  const at = Date.parse("2026-11-18T13:49:33.350Z");
+  const rows = replay19383("a".repeat(40));
+  // Its own head: a dispatch claims its fix-dispatch key for the rest of the process.
+  assert.equal((await sweep19383(ledgerPath, at, rows, async () => "present", "a".repeat(40))).dispatched, 0);
+  const lifted = await sweep19383(ledgerPath, at + 8 * MIN, rows, async () => "clear", "a".repeat(40));
+  assert.equal(lifted.swept.actions[0]?.actionError, undefined);
+  assert.equal(lifted.dispatched, 1, "the cleared cause dispatches the fake fix");
+});
+
+test("W1-T15483 criterion 2: a directory at the sweep's ledger path holds the replayed fix out of dispatch", async t => {
+  const { dir } = writeLedger([], { scope: t });
+  const at = Date.parse("2026-11-18T13:49:33.350Z");
+  const rows = replay19383("e".repeat(40));
+  await sweep19383(dir, at, rows, async () => "present", "e".repeat(40));
+  const lifted = await sweep19383(dir, at + 8 * MIN, rows, async () => "clear", "e".repeat(40));
+  assert.match(lifted.swept.actions[0]?.actionError ?? "", /EISDIR/);
+  assert.equal(lifted.swept.actions[0]?.acted, false);
+  assert.equal(lifted.dispatched, 0, "the review-in-flight read throws before the fix is dispatched");
 });
 
 test("W1-T13750 criterion 6: the daemon runs the gardener as the registered garden stuck-state", () => {
@@ -418,7 +448,7 @@ test("W1-T13750 criterion 8: replays of tonight's compose refusals and #19383 ne
   assert.deepEqual(three.h.approveCalls, []);
   assert.deepEqual(three.h.escalations, []);
   // And at the sweep: the same rows within the derived bound escalate nothing (criterion 5's head run).
-  assert.deepEqual((await sweep19383(Date.parse("2026-11-18T13:49:33.350Z"), replay19383(), async () => "present")).escalations, []);
+  assert.deepEqual((await sweep19383(writeLedger([], { scope: t }).path, Date.parse("2026-11-18T13:49:33.350Z"), replay19383(), async () => "present")).escalations, []);
 });
 
 test("W1-T13750 production ports: the ledger union, the events, each class's probe and every failure arm", async t => {

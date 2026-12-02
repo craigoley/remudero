@@ -24,8 +24,10 @@ export { publicTaskHoldDescription, taskHoldReading, taskHoldRefusal, type TaskH
 import { classifyFailure } from "./classify.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { sameHost } from "./host-identity.js";
+import { childIdentity, realRunChildProbe, type RunChildIdentity, type RunChildProbe } from "./run-child-contract.js";
 import { isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { observeProofFileInside, type ProofFileObservation } from "./proof-file-read.js";
+import { BYTE_GREP_DIALECT, decodeFileStatePath, executeFileStateCheckAsync, FILE_STATE_DIALECT, parseByteGrep, parseFileStateCheck, type FileStateCheck, type TrackedGrep } from "./file-state-proof.js";
 import { appendLedger } from "./ledger.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { classifyPreflightOutput } from "./retro-preflight.js";
@@ -1184,7 +1186,9 @@ export function detectTestTheater(diff: string): boolean {
 
 /** A proof shape the floor is willing to mechanically execute. */
 export interface WhitelistedProof {
-  kind: "test" | "grep";
+  kind: "test" | "grep" | "file-state";
+  fileState?: FileStateCheck;
+  requiredGrep?: WhitelistedProof;
   /** argv[0] — passed to execFile, never a shell. */
   command: string;
   /** argv[1..] — proof text is never concatenated into a shell string. */
@@ -1292,6 +1296,9 @@ const TEST_PATH_EXACT_RE = /^(?:test|apps\/dashboard\/src)\/[\w./-]+\.(?:test|sp
  *  Without it `src/foo.test.ts` reaches the title arm and matches nothing: the silent zero W1-T3073
  *  removed for `::`. Root-independent, so it needs no target awareness. */
 const TEST_PATH_SHAPED_RE = /^[\w./-]+\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
+const TEST_FILE_SUFFIX_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
+const LITERAL_NODE_TEST_ARG = "--rmd-literal-node-test";
+const VITEST_PATH_META = /[\[\]*?(){}\\]/;
 
 /** The suite roots a TARGET repo has registered, or `undefined` when it carries none (W1-T3525: an
  *  UNREGISTERED target refuses rather than inheriting another repo's runner). No `target` at all
@@ -1339,6 +1346,7 @@ const UNSAFE_FENCE_CHARS_RE = /[;&`$<>\n]/;
  *  against the proof's leading text only: a dialect label is how a proof STARTS, never a mid-sentence mention. */
 const DIALECT_GREP_RE = /^grep:\s*(.+)$/i;
 const DIALECT_TEST_RE = /^unit test:\s*(.+)$/i;
+const DIALECT_TEST_FILE_RE = /^unit test file:\s*(.*)$/i;
 /** The third house dialect (W1-T277) — `demonstration: <what the operator must do>` — is the honest OPPOSITE of
  *  `grep:`/`unit test:`: it names a proof the harness DECLINES to check, on the record. {@link parseWhitelistedProof}
  *  always refuses it; its `verify:human`-only legality is task-linter.ts's, review.ts having no opinion on `verify`. */
@@ -1355,9 +1363,15 @@ function stripCodeSpan(s: string): string {
   return m ? m[2].trim() : s;
 }
 
+/** The proof labels used by worker-authored repair bodies before tracked-file proof support. */
+export function isLegacyDialectPrefixed(proof: string): boolean {
+  const text = proof.trim();
+  return DIALECT_TEST_RE.test(text) || DIALECT_GREP_RE.test(text) || DIALECT_DEMO_RE.test(text);
+}
+
 /** Does this text already lead with a dialect label? Used to keep the bare form on its fast path. */
 function matchesDialectPrefix(s: string): boolean {
-  return DIALECT_TEST_RE.test(s) || DIALECT_GREP_RE.test(s) || DIALECT_DEMO_RE.test(s);
+  return isLegacyDialectPrefixed(s) || DIALECT_TEST_FILE_RE.test(s) || BYTE_GREP_DIALECT.test(s) || FILE_STATE_DIALECT.test(s);
 }
 /** The project's own `test` script glob (package.json) — reused verbatim so a
  * name-filtered run scopes to exactly the suite `npm test` would run. */
@@ -1372,8 +1386,7 @@ const TMP_HYGIENE_IMPORT = "./test/setup/tmp-hygiene.ts";
  *  W1-T72) or an on-the-record declaration that no execution will occur (`demonstration:`, W1-T277). Independent of
  *  whether {@link parseWhitelistedProof} accepted it. Used ONLY for `floorDegraded`; it never affects execution. */
 export function isDialectPrefixed(proof: string): boolean {
-  const trimmed = proof.trim();
-  return DIALECT_GREP_RE.test(trimmed) || DIALECT_TEST_RE.test(trimmed) || DIALECT_DEMO_RE.test(trimmed);
+  return matchesDialectPrefix(proof.trim());
 }
 
 /** True when a proof's TEXT is written in the `demonstration:` dialect (W1-T277) — the single source of truth
@@ -1389,10 +1402,10 @@ function isMalformedDialectProof(proof: string): boolean {
   const trimmed = proof.trim();
   const dialectSource = matchesDialectPrefix(trimmed) ? trimmed : stripCodeSpan(trimmed);
   if (DIALECT_DEMO_RE.test(dialectSource)) return false;
-  return DIALECT_GREP_RE.test(dialectSource) || DIALECT_TEST_RE.test(dialectSource);
+  return matchesDialectPrefix(dialectSource);
 }
 
-/** The executable proof a claim-less `unit test:`/`grep:` bullet already is (code span unwrapped), or `""`. */
+/** Claim-less legacy `unit test:` and `grep:` bullets (code span unwrapped). File-state checks need an explicit proof field. */
 function bareDialectProof(item: string): string {
   const dialectSource = matchesDialectPrefix(item) ? item : stripCodeSpan(item);
   return DIALECT_GREP_RE.test(dialectSource) || DIALECT_TEST_RE.test(dialectSource) ? dialectSource : "";
@@ -1870,7 +1883,7 @@ function matchedLineCommentContext(w: WhitelistedProof, cwd: string): MatchedLin
  *  default (this repo, `craigoley/remudero`) and reproduces the pre-registry parse byte-for-byte;
  *  an explicit `target` absent from {@link SUITE_REGISTRY} refuses rather than inheriting either of
  *  this repo's own arms. */
-function parseTestTarget(body: string, target?: SuiteRegistryTarget): WhitelistedProof | null {
+function parseTestTarget(body: string, target?: SuiteRegistryTarget, encodedFile = false): WhitelistedProof | null {
   const trimmed = body.trim();
   if (!trimmed) return null;
   // Refused BEFORE either supported arm: falling through to the bare-title arm is precisely the
@@ -1878,23 +1891,34 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget): Whiteliste
   if (TEST_PATH_TITLE_SEPARATOR_RE.test(trimmed)) return null;
   const roots = suiteRootsFor(target);
   if (!roots) return null; // W1-T3525: target repo carries no registry entry at all — refuse, never inherit
-  if (suiteExactReFor(roots).test(trimmed)) {
-    if (trimmed.includes("..")) return null; // no path traversal out of the checkout — every root
-    const suite = suiteRootFor(trimmed, roots);
+  let suitePath: string | undefined;
+  if (encodedFile) {
+    if (!trimmed.startsWith("encoded:")) return null;
+    const literal = decodeFileStatePath(trimmed);
+    if (!literal || literal.rawPath !== undefined || !parseFileStateCheck("absent", literal)) return null;
+    if (!TEST_FILE_SUFFIX_RE.test(literal.path) || /[\r\n\u2028\u2029]/.test(literal.path)) return null;
+    suitePath = literal.path;
+  } else if (suiteExactReFor(roots).test(trimmed)) {
+    if (trimmed.includes("..")) return null; // preserve the ordinary whole-file proof syntax
+    suitePath = trimmed;
+  }
+  if (suitePath !== undefined) {
+    const suite = suiteRootFor(suitePath, roots);
     if (!suite) return null; // unreachable while the regex and roots agree; fail closed if not
     if (suite.runner === "vitest") {
+      if (VITEST_PATH_META.test(suitePath)) return null;
       // The FULL repo-relative path stays in argv: `purePathTestFiles` reads the args back for the
       // not_yet_built carve-out and base discrimination, and a package-relative path hides it.
       const args = [pinnedVitestCli(process.cwd()), "run"];
       if (suite.configPath) args.push("--config", suite.configPath);
-      args.push(trimmed);
-      return { kind: "test", command: "node", args, label: trimmed, runner: "vitest" };
+      args.push(suitePath);
+      return { kind: "test", command: "node", args, label: suitePath, runner: "vitest" };
     }
     return {
       kind: "test",
       command: "node",
-      args: ["--test", "--test-reporter=tap", "--import", "tsx", "--import", TMP_HYGIENE_IMPORT, trimmed],
-      label: trimmed,
+      args: [...(encodedFile ? [LITERAL_NODE_TEST_ARG] : []), "--test", "--test-reporter=tap", "--import", "tsx", "--import", TMP_HYGIENE_IMPORT, suitePath],
+      label: suitePath,
     };
   }
   // A path SHAPED like a suite file but under no declared root (for this target) is an authoring
@@ -1945,6 +1969,16 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget): Whiteliste
   // config: the target's own checkout-local pinned Vitest resolves its config the ordinary way.
   args.push("-t", trimmed, soleRoot.root);
   return { kind: "test", command: "node", args, label: trimmed, runner: "vitest", nameFiltered: true };
+}
+
+function encodedTestFileProof(path: string): string {
+  return `unit test file: encoded:${Buffer.from(path, "utf8").toString("base64url")}`;
+}
+
+/** Render a reported suite as an exact file, including a filename that resembles the path/title separator. */
+export function testFileProofText(path: string): string {
+  const parsed = parseTestTarget(path);
+  return parsed?.label === path && parsed.nameFiltered !== true ? `unit test: ${path}` : encodedTestFileProof(path);
 }
 
 /** One `grep:` refusal, named for a human and paired with the REAL sentence {@link
@@ -2071,8 +2105,35 @@ export function parseWhitelistedProof(proof: string, target?: SuiteRegistryTarge
   const dialectSource = matchesDialectPrefix(trimmed) ? trimmed : stripCodeSpan(trimmed);
   const dialectTest = dialectSource.match(DIALECT_TEST_RE);
   if (dialectTest) return parseTestTarget(dialectTest[1], target);
+  const testFile = dialectSource.match(DIALECT_TEST_FILE_RE);
+  if (testFile) return parseTestTarget(testFile[1], target, true);
   const dialectGrep = dialectSource.match(DIALECT_GREP_RE);
   if (dialectGrep) return parseDialectGrep(dialectGrep[1]);
+  const byteGrep = dialectSource.match(BYTE_GREP_DIALECT);
+  if (byteGrep) {
+    const match = /^(\S+)\s+in\s+(\S+)$/.exec(byteGrep[1]);
+    if (!match) return null;
+    const fileState = parseByteGrep(match[1], { path: match[2] });
+    if (!fileState) return null;
+    return { kind: "grep", command: "file state", args: [match[1], match[2]], label: byteGrep[1], fileState };
+  }
+  const dialectFileState = dialectSource.match(FILE_STATE_DIALECT);
+  if (dialectFileState) {
+    const body = dialectFileState[1];
+    const match = /^(.*?)\s+in\s+(\S+)(?: and ((?:byte )?grep: .+))?$/.exec(body);
+    if (!match) return null;
+    const path = decodeFileStatePath(match[2]);
+    if (path === undefined) return null;
+    const check = parseFileStateCheck(match[1], path);
+    if (!check) return null;
+    const proof: WhitelistedProof = { kind: "file-state", command: "file state", args: [body, check.path], label: body, fileState: check };
+    if (match[3] === undefined) return proof;
+    const requiredGrep = parseWhitelistedProof(match[3], target);
+    if (check.kind === "absent" || check.rawPath !== undefined || !requiredGrep) return null;
+    const grepPath = requiredGrep.fileState?.path ?? dialectGrepTargetPath(requiredGrep);
+    if (grepPath !== check.path) return null;
+    return { ...proof, kind: "grep", requiredGrep };
+  }
   // `demonstration:` is never executable by construction (W1-T277) — it names an operator action, not an artifact this
   // process can observe. Refuse rather than falling through to a legacy shape; task-linter.ts decides whether that null
   // is a defect (verify:auto) or the whole point (verify:human), review.ts having no `verify` field to consult.
@@ -2137,7 +2198,7 @@ export function resolveProofTestPath(
   const resolution = resolveTestPath(cited, { root, ...(opts.tree === undefined ? {} : { tree: opts.tree }), ...(opts.git ? { git: opts.git } : {}) });
   if (!("path" in resolution) || resolution.how !== "basename") return { proof, cited, resolution };
   const at = proof.lastIndexOf(cited);
-  const rewritten = proof.slice(0, at) + resolution.path + proof.slice(at + cited.length);
+  const rewritten = at < 0 ? encodedTestFileProof(resolution.path) : proof.slice(0, at) + resolution.path + proof.slice(at + cited.length);
   const reparsed = parseWhitelistedProof(rewritten, opts.target);
   if (!reparsed || citedTestPath(reparsed) !== resolution.path) return { proof, cited, resolution };
   return { proof: rewritten, cited, resolution, note: basenameResolutionNote(cited, resolution.path) };
@@ -2676,14 +2737,61 @@ interface PreparedProofChild {
   cleanup: () => void;
 }
 
+/** The proof runner uses this literal path for encoded Node suites. */
+export function literalNodeTestTarget(args: readonly string[]): string | undefined {
+  return args[0] === LITERAL_NODE_TEST_ARG ? args.at(-1) : undefined;
+}
+
+// The Node CLI interprets every positional test path as a glob. The programmatic runner's files
+// option takes literal paths and emits the same isolated test events for the TAP and tally reporters.
+const LITERAL_NODE_TEST_RUNNER = `
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { PassThrough } from "node:stream";
+import { run } from "node:test";
+import { tap } from "node:test/reporters";
+
+const [file, timeout, tallyUrl] = process.argv.slice(2);
+if (!existsSync(file)) process.exit(1);
+const { default: tally } = await import(tallyUrl);
+const events = run({ files: [resolve(file)], forceExit: true, timeout: Number(timeout) });
+events.on("test:summary", ({ file, success }) => {
+  if (file === undefined && !success) process.exitCode = 1;
+});
+const tapEvents = events.pipe(new PassThrough({ objectMode: true }));
+const tallyEvents = events.pipe(new PassThrough({ objectMode: true }));
+const writeTap = async () => {
+  for await (const chunk of tap(tapEvents)) {
+    if (!process.stdout.write(chunk)) await once(process.stdout, "drain");
+  }
+};
+const [receipt] = await Promise.all([Array.fromAsync(tally(tallyEvents)), writeTap()]);
+process.stdout.write(receipt.join(""));
+`;
+
+function literalNodeTestCommand(command: string, args: readonly string[], home: string, file: string) {
+  const runner = join(home, "literal-node-test.mjs");
+  writeFileSync(runner, LITERAL_NODE_TEST_RUNNER, { flag: "wx", mode: 0o600 });
+  const timeout = args.find((arg) => arg.startsWith("--test-timeout="))!.slice("--test-timeout=".length);
+  const tally = args.find((arg) => arg.startsWith("--test-reporter=data:"))!.slice("--test-reporter=".length);
+  const imports = args.flatMap((arg, index) => {
+    if (arg === "--import") return [arg, args[index + 1]];
+    return arg.startsWith("--import=") ? [arg] : [];
+  });
+  return lowPriorityCommand(command, [...imports, runner, file, timeout, tally]);
+}
+
 /** One proof child's argv and env, with its throwaway HOME made (`rmd-proof-home-*`) and the cleanup that removes it. */
 function prepareProofChild(command: string, args: readonly string[], cwd: string, vitestSlot?: TestSlotLease): PreparedProofChild {
   if (!existsSync(cwd)) throw new ProofCwdMissingError(cwd);
-  const child = proofChildCommand(command, args, undefined, undefined, vitestSlot);
   const home = makeTempDir("proof-home");
   const cleanup = () => rmSync(home, { recursive: true, force: true });
   const env = proofChildEnv(home);
   try {
+    const literal = command === "node" ? literalNodeTestTarget(args) : undefined;
+    const child = literal === undefined ? proofChildCommand(command, args, undefined, undefined, vitestSlot)
+      : literalNodeTestCommand(command, args, home, literal);
     const status = proofSandboxStatus();
     if (status.mode === "unavailable") throw new ProofSandboxUnavailableError(status.reason);
     if (status.mode !== "bwrap") {
@@ -3998,11 +4106,11 @@ function splitProofOutput(args: readonly string[], raw: string): { stdout: strin
 
 /** The judge's line for an exit-0 proof run that did not finish every file it named; `undefined` when it did, or
  *  when the run is one this judge does not read (see the block comment above). */
-function unfinishedProofRun(args: readonly string[], cwd: string, tallyText: string): string | undefined {
+function unfinishedProofRun(args: readonly string[], cwd: string, tallyText: string, expectedFiles?: readonly string[]): string | undefined {
   const judge = loadProofJudge();
   if (!judge.hasInlineJudge(args) || args.includes(TEST_GLOB)) return undefined;
   const at = args.indexOf("--test-name-pattern");
-  const files = judge.testFilesInArgv(at < 0 ? args : [...args.slice(0, at), ...args.slice(at + 2)], cwd);
+  const files = expectedFiles ?? judge.testFilesInArgv(at < 0 ? args : [...args.slice(0, at), ...args.slice(at + 2)], cwd);
   const verdict = judge.judgeRun(files, { status: 0, pool: false, root: cwd, tallyText });
   return verdict.complete ? undefined : judge.describeJudgedRun("proof", verdict, { prefix: "test-judge" });
 }
@@ -4014,6 +4122,7 @@ export function execWhitelistedProof(
   spawn: ProofSpawner = defaultProofSpawner,
   deps: ProofExecutionDeps = {},
 ): ReturnType<ProofExecutor> {
+  if (whitelisted.fileState) throw new Error("Tracked-file checks require the asynchronous proof executor");
   // THE REAL PROOF EXECUTOR: run a {@link WhitelistedProof}'s argv, no shell, in `cwd`, under a hard per-proof timeout,
   // so a hanging test can never stall the required check into the absent-check deadlock class. `"pass"` on a clean
   // exit 0, `"fail"` on a genuine clean nonzero exit; it THROWS — the caller surfacing `exec_error` and the keyword
@@ -4091,7 +4200,9 @@ export function execWhitelistedProof(
   try {
     const { stdout, tallyText } = splitProofOutput(args, runChild());
     // Read before every verdict: an unfinished file can hide the very failure, or the very title, the verdict reads.
-    const unfinished = whitelisted.kind === "test" ? unfinishedProofRun(args, cwd, tallyText) : undefined;
+    const unfinished = whitelisted.kind === "test"
+      ? unfinishedProofRun(args, cwd, tallyText, literalNodeTestTarget(args) === undefined ? undefined : preflightFiles)
+      : undefined;
     if (whitelisted.nameFiltered) {
       const outcome = vitestNameFiltered ? vitestNameFilteredOutcome(stdout) : nameFilteredOutcome(stdout);
       if (unfinished !== undefined && (outcome === "pass" || outcome === "no-match")) return recordFailure(0, `${stdout}\n${unfinished}`, "", false);
@@ -4245,6 +4356,15 @@ function timedProofChild(proof: WhitelistedProof, fixedMs: number): TimedProofCh
   };
 }
 
+/** A grep paired with a tracked-file condition searches the same commit as the condition. */
+export function proofTrackedGrep(proof: WhitelistedProof): TrackedGrep | undefined {
+  const grep = proof.requiredGrep;
+  if (!grep) return;
+  return grep.fileState?.kind === "byte-grep"
+    ? { pattern: grep.fileState.literal, fixed: true }
+    : { pattern: grep.args[2], fixed: false };
+}
+
 /** Run the review's external work asynchronously, then use the existing verdict classifier. */
 export async function execWhitelistedProofAsync(
   whitelisted: WhitelistedProof,
@@ -4253,6 +4373,9 @@ export async function execWhitelistedProofAsync(
   spawn: AsyncProofSpawner = defaultAsyncProofSpawner,
   deps: ProofExecutionDeps = {},
 ): Promise<ReturnType<ProofExecutor>> {
+  if (whitelisted.fileState) {
+    return executeFileStateCheckAsync(whitelisted.fileState, cwd, proofTrackedGrep(whitelisted));
+  }
   const vitestNameFiltered = whitelisted.nameFiltered === true && whitelisted.runner === "vitest";
   let args = whitelisted.args as readonly string[];
   let preflightFiles: readonly string[] | undefined =
@@ -4704,6 +4827,7 @@ function classifyBaseProofOutcome(
   onMissingExport?: (note: string) => void,
   missingExportNotes?: ReadonlyMap<string, string | undefined>,
 ): "stale" | "discriminates" | "base_unknown" | "base_unreadable" {
+  if (whitelisted.fileState && baseIsCheckout !== true) return "base_unknown";
   const target = grepProofTargetPath(whitelisted);
   if (target !== undefined && baseUnreadablePaths?.has(target)) return "base_unreadable";
   // (W1-T3190) A `grep:` whose target this diff ADDS discriminates BY CONSTRUCTION: the path did
@@ -4712,7 +4836,7 @@ function classifyBaseProofOutcome(
   // graded a forward reference, the STRONGEST discrimination a proof has, as the weakest. Only
   // `grep:` is short-circuited: a `unit test:` proof on a copied-in file is exactly what W1-T3098
   // built the copy for, and its base run stays a real measurement.
-  if (whitelisted.kind === "grep" && target !== undefined && addedTestFiles?.has(target)) return "discriminates";
+  if (!whitelisted.fileState && whitelisted.kind === "grep" && target !== undefined && addedTestFiles?.has(target)) return "discriminates";
   // (R-11) A `unit test:` proof can only be re-run in a REAL checkout of the base. In the blob-only fallback
   // `node --test` finds no file, exits 1 with empty stdout, and the executor returns "fail" — which the line below
   // would grade `discriminates`, certifying a test that passes identically at both commits. Fails closed.
@@ -5054,7 +5178,10 @@ export function judgeCriterion(
                       missingExportNote = note;
                     }, execCtx.missingExportNotes)
                   : undefined;
-              if (baseOutcome === "base_unreadable") {
+              if (whitelisted.fileState && (baseOutcome === undefined || baseOutcome === "base_unknown")) {
+                proofExec = "base_unreadable";
+                reason += " — NOTE: the tracked-file check could not compare the merge-base tree";
+              } else if (baseOutcome === "base_unreadable") {
                 // The base tree exists and siblings were checked against it, but THIS proof's base blob never arrived,
                 // so its head-side pass proves nothing about discrimination (W1-T460). Withdraw the positive override
                 // and fall back to the keyword floor verbatim, as `executed_stale` degrades. NOT a failure: we did not
@@ -8706,20 +8833,45 @@ export function automergeHoldFromLedger(
   lines: ReadonlyArray<Record<string, unknown>>,
   prNumber: number,
 ): AutomergeHold | undefined {
+  return standingHoldFromLedger(lines, prNumber, "automerge.hold_engaged", "automerge.hold_released", true);
+}
+
+/** W1-T15461 — the steps of the PER-PR FIX HOLD, a fix scope beside the merge hold: while it stands the sweep starts no
+ *  fix round on that PR. It never blocks review, arm or merge. */
+export const FIX_HOLD_ENGAGED_STEP = "fix.hold_engaged";
+export const FIX_HOLD_RELEASED_STEP = "fix.hold_released";
+
+/** W1-T15461 — the current per-PR fix hold for `prNumber`: the same confirmed-authority rule and last-row-wins scan as
+ *  {@link automergeHoldFromLedger}, over `fix.hold_engaged`/`fix.hold_released`. PR-SCOPED ONLY: a row with no
+ *  `pr_number` holds nothing (the fleet-wide pause ref is the fleet's hold). An `agent-cli` row is audit-only. */
+export function fixHoldFromLedger(
+  lines: ReadonlyArray<Record<string, unknown>>,
+  prNumber: number,
+): AutomergeHold | undefined {
+  return standingHoldFromLedger(lines, prNumber, FIX_HOLD_ENGAGED_STEP, FIX_HOLD_RELEASED_STEP, false);
+}
+
+function standingHoldFromLedger(
+  lines: ReadonlyArray<Record<string, unknown>>,
+  prNumber: number,
+  engagedStep: string,
+  releasedStep: string,
+  fleetRowsApply: boolean,
+): AutomergeHold | undefined {
   const isConfirmedHumanAuthority = (line: Record<string, unknown>) =>
     line.authority === "interactive-cli" || line.authority === "console-confirmed";
   let held: AutomergeHold | undefined;
   for (const line of lines) {
-    const scopedToThisPr = typeof line.pr_number !== "number" || line.pr_number === prNumber;
+    const scopedToThisPr = typeof line.pr_number !== "number" ? fleetRowsApply : line.pr_number === prNumber;
     if (!scopedToThisPr) continue;
-    if (line.step === "automerge.hold_engaged" && isConfirmedHumanAuthority(line)) {
+    if (line.step === engagedStep && isConfirmedHumanAuthority(line)) {
       if (typeof line.by === "string" && typeof line.reason === "string" && line.by && line.reason) {
         const actor = readMergeHoldActor(line.hold_actor);
         held = { by: line.by, reason: line.reason, ...(actor ? { actor } : {}) };
       }
       continue;
     }
-    if (line.step === "automerge.hold_released" && isConfirmedHumanAuthority(line)) {
+    if (line.step === releasedStep && isConfirmedHumanAuthority(line)) {
       held = undefined;
     }
   }
@@ -9071,6 +9223,24 @@ export interface ReviewPromptInput {
   proofEvidencePath?: string;
 }
 
+/** W1-T15530: review step 5, the producer trace. Shared with the implement prompt's reviewer_rubric part, so the
+ *  builder reads the same bar the reviewer applies. */
+export const REVIEW_PRODUCER_TRACE_LINES: readonly string[] = [
+  `When an implementation introduces a new input, field, option, or configuration`,
+  `value, trace each new input backwards through the production caller to the`,
+  `material producer that supplies its runtime value. Test fixtures that inject the`,
+  `value while no production producer supplies it = FAILURE. A production path that`,
+  `always takes a fallback instead of the claimed behavior = FAILURE. A grep proving`,
+  `that a call site names the new function is not proof that its runtime value can`,
+  `reach that function; verify the data path, not only symbol reachability.`,
+];
+
+/** W1-T15530: the review's (c) class, the preservation bar. Shared with the implement prompt's reviewer_rubric part. */
+export const REVIEW_PRESERVATION_LINES: readonly string[] = [
+  `(c): the change breaks behaviour outside the claim: a previously passing test, a`,
+  `preservation constraint, a production path. Name that behaviour and where it breaks.`,
+];
+
 /** W1-T14161: when a counterexample's input can (a)/(c) FAIL a criterion. Rendered in step 4 and the verdict contract. */
 export const COUNTEREXAMPLE_PRODUCER_RULE =
   `A FAIL (a) or (c) that rests on a counterexample must name the production producer that can emit its input at ` +
@@ -9078,6 +9248,17 @@ export const COUNTEREXAMPLE_PRODUCER_RULE =
   `surface). A counterexample whose input only a test seam, an injected fixture or hand-forged bytes can produce, ` +
   `and that no production producer emits, is (b): emit PASS and a REVIEW_FOLLOW_UP line. A preservation invariant ` +
   `"exactly as on origin/main" is judged on the inputs production can produce.`;
+
+/** Craig's 2026-12-01 ruling (likelihood bar): a contrived edge case is a follow-up, not a FAIL. Rendered beside
+ *  {@link COUNTEREXAMPLE_PRODUCER_RULE} in step 4 and the verdict contract. */
+export const LIKELIHOOD_BAR_RULE =
+  `A FAIL (a) or (c) on a counterexample must also say why its input occurs in ordinary operation: a path ` +
+  `production takes on its normal inputs, a GitHub or OS state routine use produces, or an action the product ` +
+  `invites. An input that needs a contrived combination (an injected I/O fault such as a short write, ENOSPC or a ` +
+  `refused unlink; a hand edit of a state file the product never asks for; a rare interleaving; corrupted or ` +
+  `adversarial state; a pathological size; or two independent failures at once) is (b): emit ` +
+  `PASS and a REVIEW_FOLLOW_UP line. An absolute claim ("never", "exactly as on origin/main") is judged on those ` +
+  `ordinary inputs.`;
 
 /** Render the prompt for a FRESH-context REVIEW worker (acceptance #1/#3). The worker is read-only plus gh: it reads
  * the diff, the criteria and the implement REPORT, and verdicts each criterion against its proof. It does NOT post the
@@ -9185,13 +9366,9 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
       `   explicit instead of changing the proof or treating EPERM as a failed assertion.`,
     ]),
     `   ${COUNTEREXAMPLE_PRODUCER_RULE}`,
-    `5. When an implementation introduces a new input, field, option, or configuration`,
-    `   value, trace each new input backwards through the production caller to the`,
-    `   material producer that supplies its runtime value. Test fixtures that inject the`,
-    `   value while no production producer supplies it = FAILURE. A production path that`,
-    `   always takes a fallback instead of the claimed behavior = FAILURE. A grep proving`,
-    `   that a call site names the new function is not proof that its runtime value can`,
-    `   reach that function; verify the data path, not only symbol reachability.`,
+    `   ${LIKELIHOOD_BAR_RULE}`,
+    `5. ${REVIEW_PRODUCER_TRACE_LINES[0]}`,
+    ...REVIEW_PRODUCER_TRACE_LINES.slice(1).map((line) => `   ${line}`),
     `6. Inspect the WIDENED PATHS closely for harmful behavior that makes a claim false:`,
     `   unsafe or dead code, hidden coupling, unrelated regressions, or code that is not`,
     `   actually wired into production. Scope expansion alone must NEVER cause FAILURE.`,
@@ -9231,14 +9408,14 @@ export function reviewerVerdictContract(count: number): string {
     ``,
     `(a): on an input the claim itself names, the change does not do what the claim says,`,
     `or the proof never exercises that input. Name the input and what happens to it.`,
-    `(c): the change breaks behaviour outside the claim: a previously passing test, a`,
-    `preservation constraint, a production path. Name that behaviour and where it breaks.`,
+    ...REVIEW_PRESERVATION_LINES,
     `(b): a counterexample on an input outside the claim that exposes no regression`,
     `or preservation violation. Use at most one follow-up line per criterion:`,
     `  REVIEW_FOLLOW_UP <n>: <the input and the result>`,
     `Emit PASS if (b) is the only finding. Emit the appropriate FAIL for a separate`,
     `(a) or (c) finding on the same criterion, alongside the follow-up line.`,
     COUNTEREXAMPLE_PRODUCER_RULE,
+    LIKELIHOOD_BAR_RULE,
     ``,
     `ON A FAIL, THE TEXT AFTER THE TOKEN IS THE WHOLE POINT. It is recorded verbatim`,
     `on that criterion's row and is the ONLY thing an author or operator ever sees`,
@@ -9607,7 +9784,8 @@ function acceptanceSeparator(item: string): { index: number; width: number } | n
   for (let i = item.indexOf(" | "); i >= 0; i = item.indexOf(" | ", i + 1)) spaced.push({ index: i, width: 3 });
   const yieldsExecutableProof = (sep: { index: number; width: number }): boolean => {
     const rhs = item.slice(sep.index + sep.width).trim();
-    return rhs.length > 0 && (matchesDialectPrefix(rhs) || matchesDialectPrefix(stripCodeSpan(rhs)));
+    // Keep the historical separator choices. New proof forms use the fallback separator or a proof continuation.
+    return rhs.length > 0 && (isLegacyDialectPrefixed(rhs) || isLegacyDialectPrefixed(stripCodeSpan(rhs)));
   };
   const legacy = { index: bare, width: 1 };
   if (yieldsExecutableProof(legacy)) return legacy;
@@ -13337,6 +13515,146 @@ export function assessPendingReviewOwner(
   return record.ownerHost === currentHost ? "active" : "unknown";
 }
 
+/** W1-T15111: the directory, beside a ledger, where a review that holds a PR head records that hold for every process
+ *  reading that ledger. One file per (process, PR URL, head, run); see {@link holdReviewHead}. */
+export const REVIEW_HEAD_HOLD_DIR = "review-heads";
+
+export function reviewHeadHoldDir(ledgerPath: string): string {
+  return join(dirname(ledgerPath), "inflight", REVIEW_HEAD_HOLD_DIR);
+}
+
+export interface ReviewHeadHoldRecord {
+  holder: RunChildIdentity;
+  pr_url: string;
+  head_sha: string;
+  run_id: string;
+}
+
+export interface ReviewHeadHoldScope { ledgerPath: string; runId: string }
+
+const reviewHeadHoldKey = (prUrl: string, headSha: string): string => `${prUrl}\u0000${headSha}`;
+const reviewHeadHoldPath = (prUrl: string, headSha: string, scope: ReviewHeadHoldScope): string => {
+  const key = createHash("sha256").update(JSON.stringify([prUrl, headSha, scope.runId])).digest("hex");
+  return join(reviewHeadHoldDir(scope.ledgerPath), `${key}.${process.pid}.json`);
+};
+
+const localReviewHeadHolds = new Map<string, number>();
+const sharedReviewHeadHolds = new Map<string, number>();
+
+/** Record the hold before pending publication, and release it when the review exits. The command and
+ * its inner review can hold the same run independently. A failure to create the file stops acquisition. */
+export interface ReviewHeadHoldIo {
+  /** Removes an ended record; absent, `rmSync(path, { force: true })`. */
+  remove?: (path: string) => void;
+}
+
+export function holdReviewHead(pr: { prUrl: string; headSha: string }, scope?: ReviewHeadHoldScope, io: ReviewHeadHoldIo = {}): () => void {
+  const key = reviewHeadHoldKey(pr.prUrl, pr.headSha);
+  const path = scope === undefined ? undefined : reviewHeadHoldPath(pr.prUrl, pr.headSha, scope);
+  if (scope !== undefined && path !== undefined) {
+    const prior = sharedReviewHeadHolds.get(path) ?? 0;
+    if (prior === 0) {
+      const holder = childIdentity(process.pid);
+      if (holder === undefined || holder.containerGeneration.initStart === "unknown") {
+        throw new Error(`review head hold could not identify the holder for run ${scope.runId}`);
+      }
+      const record: ReviewHeadHoldRecord = { holder, pr_url: pr.prUrl, head_sha: pr.headSha, run_id: scope.runId };
+      writeAtomic(path, JSON.stringify(record));
+    }
+    sharedReviewHeadHolds.set(path, prior + 1);
+  }
+  localReviewHeadHolds.set(key, (localReviewHeadHolds.get(key) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    // The record ends before it is removed. Production releases once (the settlement callback never retries), so a
+    // record whose unlink the kernel denies must already read as ended: the file is rewritten in place (no directory
+    // write needed), and a reader skips an ended or half-written record. Only when neither step lands does the release
+    // throw, with this hold and its bookkeeping left in place.
+    const sharedRemaining = path === undefined ? undefined : sharedReviewHeadHolds.get(path)! - 1;
+    if (path !== undefined && sharedRemaining === 0) endReviewHeadHoldRecord(path, io);
+    released = true;
+    const remaining = localReviewHeadHolds.get(key)! - 1;
+    if (remaining > 0) localReviewHeadHolds.set(key, remaining);
+    else localReviewHeadHolds.delete(key);
+    if (path === undefined || sharedRemaining === undefined) return;
+    if (sharedRemaining > 0) sharedReviewHeadHolds.set(path, sharedRemaining);
+    else sharedReviewHeadHolds.delete(path);
+  };
+}
+
+/** An ended record carries no data beyond the marker: a reader needs nothing else to skip it. */
+const ENDED_REVIEW_HEAD_HOLD = "{\"ended\":true}";
+
+function endReviewHeadHoldRecord(path: string, io: ReviewHeadHoldIo): void {
+  let ended = false;
+  try {
+    writeFileSync(path, ENDED_REVIEW_HEAD_HOLD);
+    ended = true;
+  } catch {
+    // The removal below still ends the hold; if it fails too, its error reaches the caller.
+  }
+  try {
+    (io.remove ?? ((target: string) => rmSync(target, { force: true })))(path);
+  } catch (error) {
+    if (!ended) throw error;
+  }
+}
+
+export function reviewHeadHeldHere(prUrl: string, headSha: string): boolean {
+  return localReviewHeadHolds.has(reviewHeadHoldKey(prUrl, headSha));
+}
+
+export interface LiveReviewHeadHoldersOpts {
+  prUrl?: string;
+  probe?: RunChildProbe;
+  readDir?: (dir: string) => string[];
+  readFile?: (path: string) => string;
+}
+
+/** A matching record is live while the same process generation and start identity are present.
+ * A released hold has no file. A dead holder leaves a file that cannot match a live process. */
+export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts: LiveReviewHeadHoldersOpts = {}): ReviewHeadHoldRecord[] {
+  const dir = reviewHeadHoldDir(ledgerPath);
+  let names: string[];
+  try {
+    names = (opts.readDir ?? ((d: string) => readdirSync(d)))(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  const probe = opts.probe ?? realRunChildProbe;
+  let localGeneration: ReturnType<RunChildProbe["generation"]> | undefined;
+  const out: ReviewHeadHoldRecord[] = [];
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    const path = join(dir, name);
+    const serialized = (opts.readFile ?? readFileIfExists)(path);
+    if (serialized === undefined) continue;
+    let record: Partial<ReviewHeadHoldRecord> | null;
+    try {
+      record = JSON.parse(serialized) as Partial<ReviewHeadHoldRecord> | null;
+    } catch {
+      // A malformed record carries no process identity.
+      continue;
+    }
+    if (!record || (record as { ended?: unknown }).ended === true || record.head_sha !== headSha || typeof record.pr_url !== "string" ||
+        (opts.prUrl !== undefined && record.pr_url.toLowerCase() !== opts.prUrl.toLowerCase())) continue;
+    const holder = record.holder;
+    if (typeof record.run_id !== "string" || record.run_id.length === 0 || !holder || !Number.isSafeInteger(holder.pid) ||
+        holder.pid < 1 || typeof holder.startTicks !== "string" || !holder.containerGeneration) continue;
+    const generation = localGeneration ??= probe.generation();
+    if (generation.containerId !== holder.containerGeneration.containerId) continue;
+    if (generation.initStart === "unknown") throw new Error("review head hold could not identify this process generation");
+    if (generation.initStart !== holder.containerGeneration.initStart) continue;
+    const current = probe.process(holder.pid);
+    if (current.state === "unknown") throw new Error(`review head hold could not identify pid ${holder.pid}: ${current.reason}`);
+    if (current.state === "gone" || current.start !== holder.startTicks) continue;
+    out.push(record as ReviewHeadHoldRecord);
+  }
+  return out;
+}
+
 /** The CURRENT PR lifecycle {@link decideReviewStatusPost}'s LIFECYCLE rule checks against — fetched
  * FRESH by {@link postReviewStatusGuarded}, never a snapshot taken before ci or the reviewer ran. */
 export interface PrLifecycleState {
@@ -14855,6 +15173,8 @@ export interface PostReviewPendingOpts {
   commentDeps?: PostReviewCommentDeps;
   lockOpts?: AcquireReviewStatusLockOpts;
   judgeReviewerCode?: DrainReviewOutboxOpts["judgeReviewerCode"];
+  /** This post announces a queued re-review before it has a worker. */
+  requeueOnly?: true;
   /** Injectable only so the durable owner record is deterministic in tests. */
   ownerIdentity?: { pid: number; startedAt: string };
   /** Only proof of death overrides a readable young claim's TTL (W1-T8088). */
@@ -15055,6 +15375,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     lockOpts: opts.lockOpts,
   });
   if (result.posted) {
+    const headHoldAnchored = opts.prUrl !== undefined &&
+      sharedReviewHeadHolds.has(reviewHeadHoldPath(opts.prUrl, opts.sha, opts));
     appendLedger(opts.ledgerPath, {
       run_id: opts.runId,
       task_id: opts.taskId,
@@ -15062,6 +15384,9 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       head_sha: opts.sha,
       owner_pid: ownerIdentity.pid,
       owner_started_at: ownerIdentity.startedAt,
+      // W1-T15111: marked only when this process holds the head and its record now sits beside this ledger. A marked
+      // claim is live exactly while a live record exists; an unmarked one keeps W1-T15005's owner-pid rule.
+      ...(headHoldAnchored ? { head_hold: true } : opts.requeueOnly ? { head_hold: false } : {}),
       ...(opts.prUrl !== undefined ? { pr_url: opts.prUrl } : {}),
       ...(opts.reviewInputDigest !== undefined ? { review_input_digest: opts.reviewInputDigest } : {}),
       ...(opts.reviewEngineRevision !== undefined ? { review_engine_revision: opts.reviewEngineRevision } : {}),
