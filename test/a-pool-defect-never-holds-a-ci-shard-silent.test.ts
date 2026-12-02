@@ -13,7 +13,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test } from "node:test";
@@ -159,8 +159,10 @@ test("unit test: the leak locator needs O(log n) pool runs, not one per predeces
 test("unit test: a fast-tier run carries a per-test timeout scaled from the tier threshold and exits once every test has finished", () => {
   assert.equal(typeof tiers.fastTierHangBoundArgs, "function");
   const factor = tiers.FAST_TIER_TEST_TIMEOUT_FACTOR!;
-  assert.deepEqual(tiers.fastTierHangBoundArgs!({ thresholdMs: 5000, files: {} }), [`--test-timeout=${5000 * factor}`, "--test-force-exit"]);
-  assert.deepEqual(tiers.fastTierHangBoundArgs!({ files: {} }), [`--test-timeout=${5000 * factor}`, "--test-force-exit"], "no threshold reads as the default");
+  const stdoutSetup = tiers.slowTierHangBoundArgs!().find((arg) => arg.startsWith("--import=data:"));
+  assert.ok(stdoutSetup, "the tiers share one force-exit stdout setup");
+  assert.deepEqual(tiers.fastTierHangBoundArgs!({ thresholdMs: 5000, files: {} }), [`--test-timeout=${5000 * factor}`, "--test-force-exit", stdoutSetup]);
+  assert.deepEqual(tiers.fastTierHangBoundArgs!({ files: {} }), [`--test-timeout=${5000 * factor}`, "--test-force-exit", stdoutSetup], "no threshold reads as the default");
 
   const root = scratchDir("tiers");
   try {
@@ -252,6 +254,28 @@ test("unit test: a slow-tier run reports every test before exiting with leaked h
     assert.ok(log.some((line) => line.includes("1/1 file(s) reported, # tests 1000, # fail 0")), log.join("\n"));
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T15644 criterion 1: a fast-tier run keeps every file child's results under --test-force-exit", () => {
+  // Without the blocking stdout setup, a file child force-exits before its result pipe drains: 38 of 40 such runs
+  // lost results on Linux (Node 24.22.3), the lost per-file receipts a Mac recon saw. With it, 0 of 40.
+  const dir = scratchDir("fast-receipts");
+  const files = ["a", "b"].map((name) => join(dir, `${name}.test.mjs`));
+  for (const file of files) writeFileSync(file, 'import test from "node:test";\nfor (let i = 0; i < 3000; i++) test(`r${i} ${"x".repeat(200)}`, () => {});\n');
+  const out = join(dir, "out.tap");
+  const fd = openSync(out, "w");
+  try {
+    const run = spawnSync(process.execPath, ["--test", "--test-reporter=tap", ...tiers.fastTierHangBoundArgs!({}), ...files], {
+      cwd: dir, env: nestedEnv(), stdio: ["ignore", fd, "pipe"], encoding: "utf8", timeout: 60_000 });
+    assert.equal(run.signal, null, run.stderr);
+    assert.equal(run.status, 0, run.stderr);
+    const tap = readFileSync(out, "utf8");
+    assert.equal(tap.split("\n").filter((line) => line.startsWith("ok ")).length, 6000, "every result of both file children arrived");
+    assert.match(tap, /^# tests 6000$/m);
+  } finally {
+    closeSync(fd);
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
