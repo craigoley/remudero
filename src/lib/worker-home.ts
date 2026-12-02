@@ -569,6 +569,9 @@ export interface WorkerHomePlan {
   claudeGrantTarget?: string;
   /** W1-T981: observable backup sweep outcome per materialization; absent on the pure plan. */
   claudeConfigBackupSweep?: ClaudeConfigBackupSweepSummary;
+  /** W1-T15510: set off darwin, where `.claude` is a PRIVATE directory and only its `projects/` is
+   *  linked to this store; the CLI reaches the store's credential through {@link workerClaudeStoreEnv}. */
+  claudeSecureStorageDir?: string;
 }
 
 /** Keep `absent` (correct optional skip) distinct from `failed` (lost capability). */
@@ -602,6 +605,19 @@ const CLAUDE_REL = ".claude";
  *  share one mutable inode across every worker. // Why: docs/forensics/worker-home.md#claude_config_rel. */
 export const CLAUDE_CONFIG_REL = ".claude.json";
 
+/** W1-T15510: the store's transcript directory, the ONE `.claude` child a non-darwin worker shares. */
+export const CLAUDE_TRANSCRIPTS_REL = "projects";
+
+/** W1-T15510: Claude Code 2.1.330 keeps `.credentials.json`, its `.storage-write.lock` and both OAuth
+ *  refresh locks in this directory when set, and still keeps `.claude.json`, `backups/` and every other
+ *  file in `$HOME/.claude`. NOT set on darwin: there it also renames the keychain service. */
+export const CLAUDE_SECURESTORAGE_ENV = "CLAUDE_SECURESTORAGE_CONFIG_DIR";
+
+/** W1-T15510: the env a Claude spawn into this plan's home needs to reach the shared credential store. */
+export function workerClaudeStoreEnv(plan: Pick<WorkerHomePlan, "claudeSecureStorageDir">): Record<string, string> {
+  return plan.claudeSecureStorageDir ? { [CLAUDE_SECURESTORAGE_ENV]: plan.claudeSecureStorageDir } : {};
+}
+
 export function workerHomePlan(opts: {
   workerHome: string;
   realHome: string;
@@ -612,8 +628,11 @@ export function workerHomePlan(opts: {
   /** W1-T505: injectable existence check, so the `.claude` narrowing below is unit-testable without
    *  touching the real filesystem. Defaults to the real `existsSync`. */
   exists?: (path: string) => boolean;
+  /** W1-T15510: off darwin, `.claude` is private and only `projects/` reaches the store. */
+  platform?: string;
 }): WorkerHomePlan {
   const exists = opts.exists ?? existsSync;
+  const privateClaude = (opts.platform ?? process.platform) !== "darwin";
   // W1-T505: the `.claude` grant prefers `<realHome>/.claude-fleet` over the wholesale `.claude`,
   // falling back to it when that sibling is absent.
   const narrowedClaudeTarget = workerClaudeCredentialDir(opts.realHome, exists);
@@ -626,6 +645,10 @@ export function workerHomePlan(opts: {
       let to: string;
       if (opts.workerKeychainPath && s.relPath === LOGIN_KEYCHAIN_REL) {
         to = opts.workerKeychainPath;
+      } else if (s.relPath === CLAUDE_REL && privateClaude) {
+        // W1-T15510: link the transcripts only, so CLI backups and state stay in this worker's home.
+        const from = join(opts.workerHome, CLAUDE_REL, CLAUDE_TRANSCRIPTS_REL);
+        return { from, to: join(narrowedClaudeTarget, CLAUDE_TRANSCRIPTS_REL), reason: s.reason };
       } else if (s.relPath === CLAUDE_REL) {
         to = narrowedClaudeTarget;
       } else {
@@ -634,7 +657,22 @@ export function workerHomePlan(opts: {
       return { from: join(opts.workerHome, s.relPath), to, reason: s.reason };
     }),
     claudeGrantTarget: narrowedClaudeTarget,
+    ...(privateClaude ? { claudeSecureStorageDir: narrowedClaudeTarget } : {}),
   };
+}
+
+/** W1-T15510: make `<workerHome>/.claude` a real private directory before its `projects/` link is
+ *  made, and give an existing store its `projects/` so transcripts never land privately. A symlinked
+ *  slot (a home a wholesale grant built) is unlinked, never followed: linking through it would put a
+ *  `projects` link inside the store itself. A real directory there is already private and is kept.
+ *  An absent store creates nothing. */
+function preparePrivateClaudeSlot(workerHome: string, store: string): void {
+  if (!existsSync(store)) return; // an absent grant creates nothing; the CLI makes its own private `.claude`
+  const slot = join(workerHome, CLAUDE_REL);
+  const st = lstatSync(slot, { throwIfNoEntry: false });
+  if (st && !st.isDirectory()) unlinkSync(slot);
+  mkdirSync(slot, { recursive: true, mode: 0o700 });
+  mkdirSync(join(store, CLAUDE_TRANSCRIPTS_REL), { recursive: true });
 }
 
 /** CLI backup name: `<prefix><epoch-ms>` under `<claudeGrantTarget>/backups/`.
@@ -780,6 +818,8 @@ export function materializeWorkerHome(opts: {
   workerKeychainPath?: string;
   /** See {@link workerHomePlan} — injectable for the W1-T505 `.claude` narrowing's tests. */
   exists?: (path: string) => boolean;
+  /** See {@link workerHomePlan} — W1-T15510's private `.claude` applies off darwin. */
+  platform?: string;
 }): WorkerHomePlan {
   const gitAncestor = gitWorkTreeAncestor(opts.workerHome, opts.exists ?? existsSync);
   if (gitAncestor) {
@@ -795,6 +835,7 @@ export function materializeWorkerHome(opts: {
   }
   // Reassert the cleanup even when a reused worker home carries a stale login profile.
   writeFileSync(plan.loginProfile ?? join(plan.workerHome, WORKER_HOME_LOGIN_PROFILE), WORKER_HOME_LOGIN_PROFILE_SCRIPT);
+  if (plan.claudeSecureStorageDir) preparePrivateClaudeSlot(plan.workerHome, plan.claudeSecureStorageDir);
 
   const outcomes: WorkerHomeGrantOutcome[] = [];
   for (const link of plan.symlinks) {

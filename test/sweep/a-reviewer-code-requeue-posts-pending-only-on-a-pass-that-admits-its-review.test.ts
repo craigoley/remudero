@@ -18,6 +18,13 @@ import {
 } from "#src/lib/sweep.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 const PR = 19375;
 const URL = `https://github.com/craigoley/remudero/pull/${PR}`;
 const TASK = "W1-T90375";
@@ -25,18 +32,18 @@ const HEAD = "a".repeat(40);
 const DIGEST = "v2:t13704";
 const CODE = "c".repeat(40);
 const MAIN = "e".repeat(40);
-const NOW = Date.parse("2026-11-18T13:00:47Z");
+const NOW = Date.parse(clockAt(13 * HOUR_MS + 47000));
 
 function fixture() {
   const ledgerPath = join(makeTempDir("t13704-sweep"), "ledger.ndjson");
   appendLedger(ledgerPath, {
-    ts: "2026-11-18T12:41:02Z", run_id: "review-original", task_id: TASK, step: "review.posted", state: "success",
+    ts: clockAt(12 * HOUR_MS + 41 * MINUTE_MS + 2000), run_id: "review-original", task_id: TASK, step: "review.posted", state: "success",
     pr_url: URL, head_sha: HEAD, review_input_digest: DIGEST, reviewer_code_sha: CODE,
   });
   const pr: OpenPrView = {
     prNumber: PR, prUrl: URL, taskId: TASK, headSha: HEAD, reviewInputDigest: DIGEST, reviewState: "success",
     checksState: "green", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
-    lastActivityAt: "2026-11-18T12:41:02Z",
+    lastActivityAt: clockAt(12 * HOUR_MS + 41 * MINUTE_MS + 2000),
   };
   const posts: string[] = [];
   const reviews: ReviewDispatchMode[] = [];

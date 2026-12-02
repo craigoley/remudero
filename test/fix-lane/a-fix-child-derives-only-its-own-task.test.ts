@@ -24,6 +24,13 @@ import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { buildSweepLightHook, runDetachedWork } from "#test/helpers/run-task-test.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 const MERGED = "W1-T13662M";
 const OPEN = "W1-T13662O";
 const NEITHER = "W1-T13662N";
@@ -108,7 +115,7 @@ function detached(taskId: string, planIds: string[], github: FakeGitHub, catalog
   }
   const pr: OpenPrView = {
     prNumber: 13662, prUrl: `https://github.com/${SLUG}/pull/13662`, taskId, reviewState: "failure", checksState: "green",
-    unmetCriteria: UNMET, priorStrikes: 0, lastActivityAt: "2026-11-18T12:00:00Z", headSha: HEAD,
+    unmetCriteria: UNMET, priorStrikes: 0, lastActivityAt: clockAt(12 * HOUR_MS), headSha: HEAD,
     headRefName: `run-${taskId}-1795001139000`, autoMergeArmed: false,
   };
   const digest = catalog ? catalog.decided : riskJudgePlanContextDigestFor(loadPlan(planPath))({ taskId }) ?? "digest-of-a-missing-task";

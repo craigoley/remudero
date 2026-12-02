@@ -21,7 +21,14 @@ import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { buildSweepEffects, depReviewCommand, type DepReviewDeps } from "#test/helpers/run-task-test.js";
 import { DEFAULT_SWEEP_POLICY, deriveDisposition, runSweep, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
 
-const NOW = Date.parse("2026-11-15T18:25:00.000Z");
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
+const NOW = Date.parse(clockAt(18 * HOUR_MS + 25 * MINUTE_MS));
 const PR = 18405;
 const URL = `https://github.com/craigoley/remudero/pull/${PR}`;
 const HEAD = "5d4e1f0b2c3a49e8b7f6a5d4c3b2a1908f7e6d5c";
@@ -85,7 +92,7 @@ function view(over: Partial<OpenPrView> = {}): OpenPrView {
   return {
     prNumber: PR, prUrl: URL, headSha: HEAD, headRefName: "dependabot/pip/dot-github/semgrep/setuptools-84.1.0",
     isDependabot: true, reviewState: "none", checksState: "green", unmetCriteria: [], priorStrikes: 0,
-    lastActivityAt: "2026-11-15T18:00:00.000Z", autoMergeArmed: false, mergeState: "clean", changedFiles: [LOCK, ...TESTS],
+    lastActivityAt: clockAt(18 * HOUR_MS), autoMergeArmed: false, mergeState: "clean", changedFiles: [LOCK, ...TESTS],
     reviewInputDigest: DIGEST, ...over,
   };
 }
@@ -122,7 +129,7 @@ const disposed = (r: SweepRecord) => r.rows.find((row) => row.step === "sweep.di
 // The review lane keys a task-less PR's verdict as PR-<n> with the exact input digest (reviewLedgerKeyFor).
 const delivered = (state: "success" | "failure") => ({ step: "review.posted", task_id: `PR-${PR}`, head_sha: HEAD, pr_url: URL, state,
   review_input_digest: DIGEST,
-  ts: "2026-11-15T18:20:00.000Z" });
+  ts: clockAt(18 * HOUR_MS + 20 * MINUTE_MS) });
 
 test("W1-T12955 criterion 1: a refuse with no owned-build proposal is routed to the full review and opens no needs-human issue", async (t) => {
   const f = fixture(t);
@@ -171,7 +178,7 @@ test("W1-T12955 criterion 3: a routed PR arms only on a delivered pass and green
   }
   assert.equal(deriveDisposition(view({ reviewState: "success", mergeState: "dirty" }), DEFAULT_SWEEP_POLICY, now, { ...routed, reviewVerdictDelivered: true }).disposition,
     "dep-review", "a dirty head is never armed and never escalated by the generic conflict rows");
-  assert.equal(deriveDisposition(view({ reviewState: "pending", reviewPendingSince: "2026-11-15T18:24:00.000Z" }), DEFAULT_SWEEP_POLICY, now, routed).disposition,
+  assert.equal(deriveDisposition(view({ reviewState: "pending", reviewPendingSince: clockAt(18 * HOUR_MS + 24 * MINUTE_MS) }), DEFAULT_SWEEP_POLICY, now, routed).disposition,
     "wait", "a fresh review in flight is waited on");
   const failing = view({ reviewState: "failure", unmetCriteria: [{ criterion: "no acceptance criteria", reason: "fail closed" }] as never });
   assert.equal(deriveDisposition(failing, DEFAULT_SWEEP_POLICY, now, { ...routed, reviewVerdictDelivered: true }).disposition, "dep-review",

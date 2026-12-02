@@ -137,9 +137,11 @@ test("test/a-signal-ended-reviewer-is-re-run-once.test.ts", async (t) => {
   await t.test("SIGTERM reruns once and posts the rerun's semantic verdict", async () => {
     const first = signal("SIGTERM", "first");
     const second = success("second");
-    const f = await fixture([first, second], undefined, true);
-    assert.equal(f.spawns.length, 2);
-    assert.deepEqual(f.accounted, [first, second]);
+    // W1-T15413: the rerun's failing judgment is sampled once more on the same input; the agreeing sample is no rerun.
+    const sample = success("sample");
+    const f = await fixture([first, second, sample], undefined, true);
+    assert.equal(f.spawns.length, 3);
+    assert.deepEqual(f.accounted, [first, second, sample]);
     assert.equal(f.verdict.state, "failure");
     assert.equal(f.verdict.reviewerOutcome, "success");
     assert.equal(f.verdict.evaluatorProvenance?.sessionId, "second");
@@ -171,8 +173,10 @@ test("test/a-signal-ended-reviewer-is-re-run-once.test.ts", async (t) => {
   for (const ending of [crash("first"), success("first"),
     result("first", { subtype: "error_max_budget_usd" }), new Error("spawn failed"), abandoned()]) {
     await t.test(`a first ${ending instanceof Error ? ending.name : ending.subtype} never reruns`, async () => {
-      const f = await fixture([ending]);
-      assert.equal(f.spawns.length, 1);
+      // W1-T15413: a first success that fails a criterion takes one agreeing same-input sample, never a rerun.
+      const sampled = !(ending instanceof Error) && ending.subtype === "success";
+      const f = await fixture(sampled ? [ending, success("sample")] : [ending]);
+      assert.equal(f.spawns.length, sampled ? 2 : 1);
       assert.equal(f.rows.some((r) => r.step === "review.reviewer.rerun"), false);
       if (ending instanceof WorkerAbandonedError) {
         assert.equal(f.rows.filter((r) => r.step === "review.reviewer.abandoned").length, 1);

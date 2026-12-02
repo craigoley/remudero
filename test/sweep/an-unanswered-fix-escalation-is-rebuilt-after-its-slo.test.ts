@@ -49,6 +49,7 @@ function fixture(t: { after: (fn: () => void) => void }, heldForMs: number, cloc
   ];
   const calls: string[] = [];
   const judged: string[] = [];
+  const logged: string[] = [];
   const open: OpenIssue[] = [];
   const closed = new Set<number>();
   const issues: IssueGateway = {
@@ -85,7 +86,7 @@ function fixture(t: { after: (fn: () => void) => void }, heldForMs: number, cloc
     readLiveState: (candidate) => ({ ok: true, state: closed.has(candidate.prNumber) ? "CLOSED" : "OPEN", headSha: candidate.headSha }),
     ledgerPath: join(root, "ledger.ndjson"), runId: RUN,
     readLedger: () => rows, appendLine: (_path, row) => { rows.push({ ts: new Date(clock.now).toISOString(), ...row }); }, now: () => clock.now,
-    log: () => undefined,
+    log: (step) => { logged.push(step); },
   } as SweepDeps;
   const pr: OpenPrView = {
     prNumber: PR, prUrl: `https://github.com/acme/remudero/pull/${PR}`, taskId: TASK, headSha: HEAD,
@@ -95,7 +96,7 @@ function fixture(t: { after: (fn: () => void) => void }, heldForMs: number, cloc
     priorStrikes: 1, autoMergeArmed: false, lastActivityAt: stamp(-heldForMs),
     body: `Builds the remedy.\n\nRemudero-Task: ${TASK}\n`,
   };
-  return { rows, calls, judged, effects, pr, sweep: () => runSweep([pr], deps) };
+  return { rows, calls, judged, logged, effects, pr, sweep: () => runSweep([pr], deps) };
 }
 
 test("an unanswered fix-lane escalation past its SLO is judged, closed and requeued with the hold in its note", async (t) => {
@@ -103,6 +104,7 @@ test("an unanswered fix-lane escalation past its SLO is judged, closed and reque
   const f = fixture(t, HELD_ESCALATION_SLO_MS + 10 * MIN);
   await f.sweep();
   assert.deepEqual(f.calls, ["close"], "the ladder rebuilds instead of re-escalating");
+  assert.equal(f.logged.includes("sweep.slo_rung"), false, "an expired operator response window is a separate trigger");
   assert.ok(f.rows.some(r => r.step === "sweep.strike_ladder.requeued" && r.pr_number === PR), "the task is requeued");
   assert.equal(f.judged.length, 1, "the fix-progress judge decides before the close");
   assert.match(f.judged[0]!, /held on an unanswered escalation: fix stood down at rung\.needs_design/);
