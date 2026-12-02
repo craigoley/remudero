@@ -1837,8 +1837,14 @@ async function openSreLaneUnresolvedIssue(ctx: ClaimStallCtx, stateRoot: string,
  * the primary instance name and the state root: a delivered page that no later clear closed is not opened again.
  * The marker is written whether or not delivery succeeded (`escalateStarvation`'s discipline).
  */
-export async function escalateSreLaneUnresolved(info: SreLaneUnresolvedInfo, ctx: ClaimStallCtx): Promise<void> {
+export async function escalateSreLaneUnresolved(
+  info: SreLaneUnresolvedInfo,
+  ctx: ClaimStallCtx,
+  /** W1-T15431: asked once the read is done; false means an exiting daemon handed the page to its successor. */
+  mayWrite: () => boolean = () => true,
+): Promise<void> {
   if (await openSreLaneUnresolvedIssue(ctx, info.stateRoot, info.primary) !== null) return;
+  if (!mayWrite()) return;
   const issueUrl = tryEscalate(
     {
       class: "BLOCKED",
@@ -1886,9 +1892,15 @@ export async function escalateSreLaneUnresolved(info: SreLaneUnresolvedInfo, ctx
  * W1-T14611: the cleared half — closes the issue the newest delivered page for this state root opened, unless a later
  * cleared row already did. Absent means a silent no-op. CANNOT-OBSERVE MEANS WAIT (W1-T130), as the other clears.
  */
-export async function escalateSreLaneUnresolvedCleared(info: { stateRoot: string; instance: string | null }, ctx: ClaimStallCtx): Promise<void> {
+export async function escalateSreLaneUnresolvedCleared(
+  info: { stateRoot: string; instance: string | null },
+  ctx: ClaimStallCtx,
+  /** W1-T15431: asked once the read is done; false means an exiting daemon handed the page to its successor. */
+  mayWrite: () => boolean = () => true,
+): Promise<void> {
   const issueUrl = await openSreLaneUnresolvedIssue(ctx, info.stateRoot);
   if (issueUrl === null) return;
+  if (!mayWrite()) return;
   const comment = `W1-T14611: the SRE lane started on state root ${info.stateRoot}` +
     `${info.instance !== null ? ` as instance '${info.instance}'` : ""}. Closing automatically.`;
   const issues = ctx.issues ?? ghIssueGateway(ctx.owner, ctx.repo);
