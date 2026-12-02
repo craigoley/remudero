@@ -24,6 +24,7 @@ export { publicTaskHoldDescription, taskHoldReading, taskHoldRefusal, type TaskH
 import { classifyFailure } from "./classify.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { sameHost } from "./host-identity.js";
+import { childIdentity, realRunChildProbe, type RunChildIdentity, type RunChildProbe } from "./run-child-contract.js";
 import { isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { observeProofFileInside, type ProofFileObservation } from "./proof-file-read.js";
 import { BYTE_GREP_DIALECT, decodeFileStatePath, executeFileStateCheckAsync, FILE_STATE_DIALECT, parseByteGrep, parseFileStateCheck, type FileStateCheck, type TrackedGrep } from "./file-state-proof.js";
@@ -84,6 +85,10 @@ export type ReviewState = "success" | "failure" | "pending";
 
 /** States the commit-status poster accepts. */
 export type PostableReviewState = ReviewState;
+
+/** W1-T15559: every state the raw poster writes. `error` is no verdict: it only retires a run's own superseded pending
+ *  ({@link retireSupersededReview}), and no guarded caller can publish it as one. */
+export type ReviewStatusWriteState = PostableReviewState | "error";
 
 /** Identity binds head/diff and exact body/claims: only commit/body edits renew retries, never metadata churn.
  * Contract changes rearm independently of boot/provider/sampling. W1-T3580's v2 fixes W1-T3564's registry
@@ -265,6 +270,8 @@ function isReviewDecisionTerminalRow(line: Record<string, unknown>, taskId: stri
 
 export const REVIEW_REQUEUED_STEP = "sweep.review_requeued";
 export const REVIEWER_CODE_ADVANCED = "reviewer-code-advanced";
+/** W1-T15559: the {@link REVIEW_REQUEUED_STEP} reason a subject-freshness refusal writes for the PR's current head. */
+export const REVIEW_INPUT_CHANGED = "review-input-changed";
 
 export function reviewerCodeAdvanceNames(line: Record<string, unknown>, prUrl: unknown, headSha: unknown): boolean {
   return line.step === REVIEW_REQUEUED_STEP && line.reason === REVIEWER_CODE_ADVANCED &&
@@ -8832,20 +8839,45 @@ export function automergeHoldFromLedger(
   lines: ReadonlyArray<Record<string, unknown>>,
   prNumber: number,
 ): AutomergeHold | undefined {
+  return standingHoldFromLedger(lines, prNumber, "automerge.hold_engaged", "automerge.hold_released", true);
+}
+
+/** W1-T15461 — the steps of the PER-PR FIX HOLD, a fix scope beside the merge hold: while it stands the sweep starts no
+ *  fix round on that PR. It never blocks review, arm or merge. */
+export const FIX_HOLD_ENGAGED_STEP = "fix.hold_engaged";
+export const FIX_HOLD_RELEASED_STEP = "fix.hold_released";
+
+/** W1-T15461 — the current per-PR fix hold for `prNumber`: the same confirmed-authority rule and last-row-wins scan as
+ *  {@link automergeHoldFromLedger}, over `fix.hold_engaged`/`fix.hold_released`. PR-SCOPED ONLY: a row with no
+ *  `pr_number` holds nothing (the fleet-wide pause ref is the fleet's hold). An `agent-cli` row is audit-only. */
+export function fixHoldFromLedger(
+  lines: ReadonlyArray<Record<string, unknown>>,
+  prNumber: number,
+): AutomergeHold | undefined {
+  return standingHoldFromLedger(lines, prNumber, FIX_HOLD_ENGAGED_STEP, FIX_HOLD_RELEASED_STEP, false);
+}
+
+function standingHoldFromLedger(
+  lines: ReadonlyArray<Record<string, unknown>>,
+  prNumber: number,
+  engagedStep: string,
+  releasedStep: string,
+  fleetRowsApply: boolean,
+): AutomergeHold | undefined {
   const isConfirmedHumanAuthority = (line: Record<string, unknown>) =>
     line.authority === "interactive-cli" || line.authority === "console-confirmed";
   let held: AutomergeHold | undefined;
   for (const line of lines) {
-    const scopedToThisPr = typeof line.pr_number !== "number" || line.pr_number === prNumber;
+    const scopedToThisPr = typeof line.pr_number !== "number" ? fleetRowsApply : line.pr_number === prNumber;
     if (!scopedToThisPr) continue;
-    if (line.step === "automerge.hold_engaged" && isConfirmedHumanAuthority(line)) {
+    if (line.step === engagedStep && isConfirmedHumanAuthority(line)) {
       if (typeof line.by === "string" && typeof line.reason === "string" && line.by && line.reason) {
         const actor = readMergeHoldActor(line.hold_actor);
         held = { by: line.by, reason: line.reason, ...(actor ? { actor } : {}) };
       }
       continue;
     }
-    if (line.step === "automerge.hold_released" && isConfirmedHumanAuthority(line)) {
+    if (line.step === releasedStep && isConfirmedHumanAuthority(line)) {
       held = undefined;
     }
   }
@@ -9197,6 +9229,24 @@ export interface ReviewPromptInput {
   proofEvidencePath?: string;
 }
 
+/** W1-T15530: review step 5, the producer trace. Shared with the implement prompt's reviewer_rubric part, so the
+ *  builder reads the same bar the reviewer applies. */
+export const REVIEW_PRODUCER_TRACE_LINES: readonly string[] = [
+  `When an implementation introduces a new input, field, option, or configuration`,
+  `value, trace each new input backwards through the production caller to the`,
+  `material producer that supplies its runtime value. Test fixtures that inject the`,
+  `value while no production producer supplies it = FAILURE. A production path that`,
+  `always takes a fallback instead of the claimed behavior = FAILURE. A grep proving`,
+  `that a call site names the new function is not proof that its runtime value can`,
+  `reach that function; verify the data path, not only symbol reachability.`,
+];
+
+/** W1-T15530: the review's (c) class, the preservation bar. Shared with the implement prompt's reviewer_rubric part. */
+export const REVIEW_PRESERVATION_LINES: readonly string[] = [
+  `(c): the change breaks behaviour outside the claim: a previously passing test, a`,
+  `preservation constraint, a production path. Name that behaviour and where it breaks.`,
+];
+
 /** W1-T14161: when a counterexample's input can (a)/(c) FAIL a criterion. Rendered in step 4 and the verdict contract. */
 export const COUNTEREXAMPLE_PRODUCER_RULE =
   `A FAIL (a) or (c) that rests on a counterexample must name the production producer that can emit its input at ` +
@@ -9323,13 +9373,8 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
     ]),
     `   ${COUNTEREXAMPLE_PRODUCER_RULE}`,
     `   ${LIKELIHOOD_BAR_RULE}`,
-    `5. When an implementation introduces a new input, field, option, or configuration`,
-    `   value, trace each new input backwards through the production caller to the`,
-    `   material producer that supplies its runtime value. Test fixtures that inject the`,
-    `   value while no production producer supplies it = FAILURE. A production path that`,
-    `   always takes a fallback instead of the claimed behavior = FAILURE. A grep proving`,
-    `   that a call site names the new function is not proof that its runtime value can`,
-    `   reach that function; verify the data path, not only symbol reachability.`,
+    `5. ${REVIEW_PRODUCER_TRACE_LINES[0]}`,
+    ...REVIEW_PRODUCER_TRACE_LINES.slice(1).map((line) => `   ${line}`),
     `6. Inspect the WIDENED PATHS closely for harmful behavior that makes a claim false:`,
     `   unsafe or dead code, hidden coupling, unrelated regressions, or code that is not`,
     `   actually wired into production. Scope expansion alone must NEVER cause FAILURE.`,
@@ -9369,8 +9414,7 @@ export function reviewerVerdictContract(count: number): string {
     ``,
     `(a): on an input the claim itself names, the change does not do what the claim says,`,
     `or the proof never exercises that input. Name the input and what happens to it.`,
-    `(c): the change breaks behaviour outside the claim: a previously passing test, a`,
-    `preservation constraint, a production path. Name that behaviour and where it breaks.`,
+    ...REVIEW_PRESERVATION_LINES,
     `(b): a counterexample on an input outside the claim that exposes no regression`,
     `or preservation violation. Use at most one follow-up line per criterion:`,
     `  REVIEW_FOLLOW_UP <n>: <the input and the result>`,
@@ -13186,7 +13230,7 @@ export async function postReviewStatus(
     owner: string;
     repo: string;
     sha: string;
-    state: PostableReviewState;
+    state: ReviewStatusWriteState;
     description?: string;
   },
   retryOpts: PostReviewStatusRetryOpts = {},
@@ -13477,6 +13521,146 @@ export function assessPendingReviewOwner(
   return record.ownerHost === currentHost ? "active" : "unknown";
 }
 
+/** W1-T15111: the directory, beside a ledger, where a review that holds a PR head records that hold for every process
+ *  reading that ledger. One file per (process, PR URL, head, run); see {@link holdReviewHead}. */
+export const REVIEW_HEAD_HOLD_DIR = "review-heads";
+
+export function reviewHeadHoldDir(ledgerPath: string): string {
+  return join(dirname(ledgerPath), "inflight", REVIEW_HEAD_HOLD_DIR);
+}
+
+export interface ReviewHeadHoldRecord {
+  holder: RunChildIdentity;
+  pr_url: string;
+  head_sha: string;
+  run_id: string;
+}
+
+export interface ReviewHeadHoldScope { ledgerPath: string; runId: string }
+
+const reviewHeadHoldKey = (prUrl: string, headSha: string): string => `${prUrl}\u0000${headSha}`;
+const reviewHeadHoldPath = (prUrl: string, headSha: string, scope: ReviewHeadHoldScope): string => {
+  const key = createHash("sha256").update(JSON.stringify([prUrl, headSha, scope.runId])).digest("hex");
+  return join(reviewHeadHoldDir(scope.ledgerPath), `${key}.${process.pid}.json`);
+};
+
+const localReviewHeadHolds = new Map<string, number>();
+const sharedReviewHeadHolds = new Map<string, number>();
+
+/** Record the hold before pending publication, and release it when the review exits. The command and
+ * its inner review can hold the same run independently. A failure to create the file stops acquisition. */
+export interface ReviewHeadHoldIo {
+  /** Removes an ended record; absent, `rmSync(path, { force: true })`. */
+  remove?: (path: string) => void;
+}
+
+export function holdReviewHead(pr: { prUrl: string; headSha: string }, scope?: ReviewHeadHoldScope, io: ReviewHeadHoldIo = {}): () => void {
+  const key = reviewHeadHoldKey(pr.prUrl, pr.headSha);
+  const path = scope === undefined ? undefined : reviewHeadHoldPath(pr.prUrl, pr.headSha, scope);
+  if (scope !== undefined && path !== undefined) {
+    const prior = sharedReviewHeadHolds.get(path) ?? 0;
+    if (prior === 0) {
+      const holder = childIdentity(process.pid);
+      if (holder === undefined || holder.containerGeneration.initStart === "unknown") {
+        throw new Error(`review head hold could not identify the holder for run ${scope.runId}`);
+      }
+      const record: ReviewHeadHoldRecord = { holder, pr_url: pr.prUrl, head_sha: pr.headSha, run_id: scope.runId };
+      writeAtomic(path, JSON.stringify(record));
+    }
+    sharedReviewHeadHolds.set(path, prior + 1);
+  }
+  localReviewHeadHolds.set(key, (localReviewHeadHolds.get(key) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    // The record ends before it is removed. Production releases once (the settlement callback never retries), so a
+    // record whose unlink the kernel denies must already read as ended: the file is rewritten in place (no directory
+    // write needed), and a reader skips an ended or half-written record. Only when neither step lands does the release
+    // throw, with this hold and its bookkeeping left in place.
+    const sharedRemaining = path === undefined ? undefined : sharedReviewHeadHolds.get(path)! - 1;
+    if (path !== undefined && sharedRemaining === 0) endReviewHeadHoldRecord(path, io);
+    released = true;
+    const remaining = localReviewHeadHolds.get(key)! - 1;
+    if (remaining > 0) localReviewHeadHolds.set(key, remaining);
+    else localReviewHeadHolds.delete(key);
+    if (path === undefined || sharedRemaining === undefined) return;
+    if (sharedRemaining > 0) sharedReviewHeadHolds.set(path, sharedRemaining);
+    else sharedReviewHeadHolds.delete(path);
+  };
+}
+
+/** An ended record carries no data beyond the marker: a reader needs nothing else to skip it. */
+const ENDED_REVIEW_HEAD_HOLD = "{\"ended\":true}";
+
+function endReviewHeadHoldRecord(path: string, io: ReviewHeadHoldIo): void {
+  let ended = false;
+  try {
+    writeFileSync(path, ENDED_REVIEW_HEAD_HOLD);
+    ended = true;
+  } catch {
+    // The removal below still ends the hold; if it fails too, its error reaches the caller.
+  }
+  try {
+    (io.remove ?? ((target: string) => rmSync(target, { force: true })))(path);
+  } catch (error) {
+    if (!ended) throw error;
+  }
+}
+
+export function reviewHeadHeldHere(prUrl: string, headSha: string): boolean {
+  return localReviewHeadHolds.has(reviewHeadHoldKey(prUrl, headSha));
+}
+
+export interface LiveReviewHeadHoldersOpts {
+  prUrl?: string;
+  probe?: RunChildProbe;
+  readDir?: (dir: string) => string[];
+  readFile?: (path: string) => string;
+}
+
+/** A matching record is live while the same process generation and start identity are present.
+ * A released hold has no file. A dead holder leaves a file that cannot match a live process. */
+export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts: LiveReviewHeadHoldersOpts = {}): ReviewHeadHoldRecord[] {
+  const dir = reviewHeadHoldDir(ledgerPath);
+  let names: string[];
+  try {
+    names = (opts.readDir ?? ((d: string) => readdirSync(d)))(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  const probe = opts.probe ?? realRunChildProbe;
+  let localGeneration: ReturnType<RunChildProbe["generation"]> | undefined;
+  const out: ReviewHeadHoldRecord[] = [];
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    const path = join(dir, name);
+    const serialized = (opts.readFile ?? readFileIfExists)(path);
+    if (serialized === undefined) continue;
+    let record: Partial<ReviewHeadHoldRecord> | null;
+    try {
+      record = JSON.parse(serialized) as Partial<ReviewHeadHoldRecord> | null;
+    } catch {
+      // A malformed record carries no process identity.
+      continue;
+    }
+    if (!record || (record as { ended?: unknown }).ended === true || record.head_sha !== headSha || typeof record.pr_url !== "string" ||
+        (opts.prUrl !== undefined && record.pr_url.toLowerCase() !== opts.prUrl.toLowerCase())) continue;
+    const holder = record.holder;
+    if (typeof record.run_id !== "string" || record.run_id.length === 0 || !holder || !Number.isSafeInteger(holder.pid) ||
+        holder.pid < 1 || typeof holder.startTicks !== "string" || !holder.containerGeneration) continue;
+    const generation = localGeneration ??= probe.generation();
+    if (generation.containerId !== holder.containerGeneration.containerId) continue;
+    if (generation.initStart === "unknown") throw new Error("review head hold could not identify this process generation");
+    if (generation.initStart !== holder.containerGeneration.initStart) continue;
+    const current = probe.process(holder.pid);
+    if (current.state === "unknown") throw new Error(`review head hold could not identify pid ${holder.pid}: ${current.reason}`);
+    if (current.state === "gone" || current.start !== holder.startTicks) continue;
+    out.push(record as ReviewHeadHoldRecord);
+  }
+  return out;
+}
+
 /** The CURRENT PR lifecycle {@link decideReviewStatusPost}'s LIFECYCLE rule checks against — fetched
  * FRESH by {@link postReviewStatusGuarded}, never a snapshot taken before ci or the reviewer ran. */
 export interface PrLifecycleState {
@@ -13487,6 +13671,8 @@ export interface PrLifecycleState {
   /** Content address of the live head+body returned by the SAME single-PR REST read. Optional
    *  only for legacy/injected callers that can observe lifecycle but not the review subject. */
   reviewInputDigest?: string;
+  /** W1-T15559: the head `reviewInputDigest` was computed from, present exactly when it is. */
+  reviewInputHeadSha?: string;
 }
 
 /** ANCHORED ON `/pull/<n>`, mirroring run-task.ts's own `prUrlTarget` — duplicated locally rather than imported,
@@ -13549,7 +13735,7 @@ function prLifecycleFromRow(row: RestPullRow, engineRevision: string): PrLifecyc
     closed: state === "CLOSED",
     ...(typeof baseRef === "string" && baseRef ? { baseRef } : {}),
     ...(typeof row.created_at === "string" ? { createdAt: row.created_at } : {}),
-    ...(currentInput !== undefined ? { reviewInputDigest: currentInput } : {}),
+    ...(currentInput !== undefined ? { reviewInputDigest: currentInput, reviewInputHeadSha: headSha as string } : {}),
   };
 }
 
@@ -13991,6 +14177,10 @@ export interface PostReviewStatusGuardedOpts {
   /** W1-T15030: the run that took this run's claim over, re-read inside the review-status lock before the post. A
    *  named taker refuses the post (`review.post_refused` reason `claim_lost`): nothing is posted or escalated. */
   claimLost?: () => Promise<string | undefined>;
+  /** W1-T15559: set by runReview. A post the W1-T2793 subject-freshness rule refuses then retires this run's own pending
+   *  status on `sha` and requeues the PR's current head ({@link retireSupersededReview}). `post` is a test seam; the
+   *  default is {@link postReviewStatus}. */
+  retireOnSubjectChange?: { post?: (o: { owner: string; repo: string; sha: string; state: "error"; description?: string }) => void | Promise<void> };
 }
 
 type ReviewerCodeFreshness =
@@ -14015,6 +14205,8 @@ export interface PostReviewStatusGuardedResult {
   taskHold?: string;
   /** W1-T15030: the run that took this run's claim over; set when the post was refused `claim_lost`. */
   claimLost?: string;
+  /** W1-T15559: set when the subject-freshness rule refused the post and {@link retireSupersededReview} ran. */
+  subjectChanged?: SupersededReviewRetirement;
   /** Present only when `posted` is false — either {@link decideReviewStatusPost} refused the write (see
    * `review.post_refused`), or the post itself failed after retries or as a permanent error (`review.post_failed`). */
   reason?: string;
@@ -14244,6 +14436,77 @@ export async function postReviewStatusGuarded(
   } finally {
     handle.release();
   }
+}
+
+/** W1-T15559: what {@link retireSupersededReview} did after a subject-freshness refusal. */
+export interface SupersededReviewRetirement {
+  /** The PR's head at the refusal; absent when the lifecycle read could not name it. */
+  newHeadSha?: string;
+  /** True when this run's own pending on the refused head was replaced. */
+  statusReplaced: boolean;
+  /** Why it was not, when it was not: another run's status, a non-pending state, or an unreadable status. */
+  statusKept?: string;
+}
+
+/** W1-T15559: the post was refused by the W1-T2793 subject-freshness rule — {@link decideReviewStatusPost}'s second
+ *  check, which only an open lifecycle reaches — for a caller that asked to retire on it. Read after a refusal only. */
+function subjectChangeRefused(opts: PostReviewStatusGuardedOpts, lifecycle: PrLifecycleState): boolean {
+  return opts.retireOnSubjectChange !== undefined && !lifecycle.merged && !lifecycle.closed &&
+    opts.reviewInputDigest !== undefined && lifecycle.reviewInputDigest !== undefined &&
+    opts.reviewInputDigest !== lifecycle.reviewInputDigest;
+}
+
+/** W1-T15559: the description of a superseded review's retired pending. Names the refusal; it is no verdict. */
+export function supersededReviewDescription(newHeadSha: string | undefined): string {
+  const moved = newHeadSha === undefined ? "the PR's head or body changed" : `the PR moved to ${newHeadSha.slice(0, 7)}`;
+  return `remudero-review: superseded — post refused, review input changed (${moved}); the current head is requeued`
+    .slice(0, STATUS_DESC_MAX);
+}
+
+/** W1-T15559 — a review whose post the subject-freshness rule refused (PR #21352, 2026-12-01: a 49-minute review of
+ *  c0be5d2a9 refused at 16:25Z after the head moved at 16:08Z) left its own `review in progress` pending on the old head
+ *  until it aged out, and queued nothing for the new one. Runs inside the review-status lock, after the refusal row.
+ *  (1) Replaces the live `remudero-review` on `opts.sha` only when it is pending and its writer is this run, with
+ *  `error` naming the refusal — never success or failure, so no verdict is published and no fix round wakes on it.
+ *  (2) Requeues the current head with one {@link REVIEW_REQUEUED_STEP} row, the sweep's existing re-review request,
+ *  whose `review_key` the sweep releases; it names the PR, both heads, the refusal and what the status did. */
+async function retireSupersededReview(opts: PostReviewStatusGuardedOpts,
+  lifecycle: PrLifecycleState): Promise<SupersededReviewRetirement> {
+  const newHeadSha = lifecycle.reviewInputHeadSha;
+  let statusKept: string | undefined;
+  try {
+    const fetch: GhApiFetcher = opts.fetchPublisher ?? ((args) => ghJsonAsync(args));
+    const raw = await fetch(combinedStatusRestArgs(opts.owner, opts.repo, opts.sha)) as {
+      statuses?: Array<{ context?: string; state?: string; description?: string }>;
+    } | null;
+    if (!raw || !Array.isArray(raw.statuses)) throw new Error("combined commit status has no readable statuses array");
+    const live = raw.statuses.find((status) => status?.context === REVIEW_CONTEXT);
+    const writer = reviewLiveStatusWriterRun(live?.description);
+    if (live?.state !== "pending") statusKept = `the live remudero-review is ${live?.state ?? "absent"}, not this run's pending`;
+    else if (writer !== opts.runId) statusKept = `the live pending is owned by run ${writer ?? "unreadable"}, not this run`;
+    else {
+      const refused = await postRenewingOnce(opts.retireOnSubjectChange?.post ?? postReviewStatus, { owner: opts.owner,
+        repo: opts.repo, sha: opts.sha, state: "error" as const, description: supersededReviewDescription(newHeadSha) }, opts.renewToken);
+      if (refused !== undefined) statusKept = `GitHub refused the renewed token: ${refused}`;
+    }
+  } catch (error) {
+    // Recorded, not erased: the requeue row below carries status_replaced false and this reason.
+    statusKept = `the pending could not be replaced: ${String((error as Error)?.message ?? error)}`;
+  }
+  const statusReplaced = statusKept === undefined;
+  const requeuedInput = lifecycle.reviewInputDigest;
+  appendLedger(opts.ledgerPath, {
+    run_id: opts.runId, task_id: opts.taskId, step: REVIEW_REQUEUED_STEP, reason: REVIEW_INPUT_CHANGED,
+    ...(opts.prUrl !== undefined ? { pr_url: opts.prUrl } : {}),
+    head_sha: newHeadSha ?? null, refused_head_sha: opts.sha, attempted_state: opts.state,
+    ...(newHeadSha !== undefined && opts.prUrl !== undefined && requeuedInput !== undefined
+      ? { review_key: `input:${JSON.stringify([opts.taskId, opts.prUrl, newHeadSha, requeuedInput])}` } : {}),
+    ...(requeuedInput !== undefined ? { review_input_digest: requeuedInput } : {}),
+    ...(opts.reviewInputDigest !== undefined ? { refused_input_digest: opts.reviewInputDigest } : {}),
+    post_refused: true, requeued: true, status_replaced: statusReplaced,
+    ...(statusKept !== undefined ? { status_kept: statusKept } : {}),
+  });
+  return { ...(newHeadSha !== undefined ? { newHeadSha } : {}), statusReplaced, ...(statusKept !== undefined ? { statusKept } : {}) };
 }
 
 /** W1-T14235: the live remudero-review state at this head, read inside the lock. */
@@ -14570,10 +14833,12 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
         ...(opts.reviewInputDigest !== undefined ? { review_input_digest: opts.reviewInputDigest } : {}),
         ...(opts.reviewEngineRevision !== undefined ? { review_engine_revision: opts.reviewEngineRevision } : {}),
       });
+      const subjectChanged = subjectChangeRefused(opts, lifecycle) ? await retireSupersededReview(opts, lifecycle) : undefined;
       return {
         posted: false,
         reason: decision.reason,
         ...(lifecycle.merged ? { lifecycle: "merged" as const } : lifecycle.closed ? { lifecycle: "closed" as const } : {}),
+        ...(subjectChanged !== undefined ? { subjectChanged } : {}),
       };
     }
     if (opts.outboxBeforePost === true && planLintRetryIdentity === undefined && opts.reopenedDegradedTerminal !== true) {
@@ -14995,6 +15260,8 @@ export interface PostReviewPendingOpts {
   commentDeps?: PostReviewCommentDeps;
   lockOpts?: AcquireReviewStatusLockOpts;
   judgeReviewerCode?: DrainReviewOutboxOpts["judgeReviewerCode"];
+  /** This post announces a queued re-review before it has a worker. */
+  requeueOnly?: true;
   /** Injectable only so the durable owner record is deterministic in tests. */
   ownerIdentity?: { pid: number; startedAt: string };
   /** Only proof of death overrides a readable young claim's TTL (W1-T8088). */
@@ -15195,6 +15462,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     lockOpts: opts.lockOpts,
   });
   if (result.posted) {
+    const headHoldAnchored = opts.prUrl !== undefined &&
+      sharedReviewHeadHolds.has(reviewHeadHoldPath(opts.prUrl, opts.sha, opts));
     appendLedger(opts.ledgerPath, {
       run_id: opts.runId,
       task_id: opts.taskId,
@@ -15202,6 +15471,9 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       head_sha: opts.sha,
       owner_pid: ownerIdentity.pid,
       owner_started_at: ownerIdentity.startedAt,
+      // W1-T15111: marked only when this process holds the head and its record now sits beside this ledger. A marked
+      // claim is live exactly while a live record exists; an unmarked one keeps W1-T15005's owner-pid rule.
+      ...(headHoldAnchored ? { head_hold: true } : opts.requeueOnly ? { head_hold: false } : {}),
       ...(opts.prUrl !== undefined ? { pr_url: opts.prUrl } : {}),
       ...(opts.reviewInputDigest !== undefined ? { review_input_digest: opts.reviewInputDigest } : {}),
       ...(opts.reviewEngineRevision !== undefined ? { review_engine_revision: opts.reviewEngineRevision } : {}),

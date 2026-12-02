@@ -23,7 +23,7 @@ import { productionDispatchBreakJudge, productionFixProgressJudge } from "../../
 import { ghExec, ghJsonAsync, ghTextAsync, githubInstallationBudget, takeGithubBudgetThrottles } from "../../lib/github-transport.js";
 import type { InstallationBudgetThreadInput } from "../../lib/github-installation-budget.js";
 import { daemonInstallationRegistry, startProcessInstallationBudget } from "../../lib/installation-budget-start.js";
-import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { parseInstanceRegistry } from "../../lib/instance-registry.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
@@ -61,7 +61,7 @@ import { loadTargetPlanForReload, loadTargetPlanOrEmptyWhenAbsent, plannedSequen
 import { fileTargetJobStore, nativeTargetAdmission, readTargetExecution, type ProductBuildInstances } from "../../lib/product-build.js";
 import { loadManagedRepos } from "../../lib/managed-repos.js";
 import type { RunResult } from "../../lib/run-result.js";
-import { runBoundedTargetJob, type BoundedTargetJobPorts, type BoundedTargetJobOutcome, daemonBoot, daemonExitCodeForSummary, resolveFleetControlHold, runDaemon, type FleetControlHold, readRestartHistoryLines, RESTART_HISTORY_STEPS, type BootPhases, type CrashLoopVerdict, type DaemonDeps, type DaemonFreshness, type OpsTaskDispatchRead, type DaemonKick, type DaemonOpts, type DaemonSummary, priorUnrecognisedResetStrings, daemonPushTokenSource, receivePackCredentialProbe, type PauseInFlightUnit } from "../../lib/daemon.js";
+import { runBoundedTargetJob, type BoundedTargetJobPorts, type BoundedTargetJobOutcome, daemonBoot, daemonExitCodeForSummary, resolveFleetControlHold, runDaemon, type FleetControlHold, readRestartHistoryLines, RESTART_HISTORY_STEPS, type BootPhases, type CrashLoopVerdict, type DaemonDeps, type DaemonFreshness, type OpsTaskDispatchRead, type DaemonKick, type DaemonOpts, type DaemonSummary, type SignalDrain, priorUnrecognisedResetStrings, daemonPushTokenSource, receivePackCredentialProbe, type PauseInFlightUnit } from "../../lib/daemon.js";
 import { sweepStrandedReviewWorktreesAsync } from "../../lib/review-worktree-reclaim.js";
 import { reapRetiredReviewerTreesAsync } from "../../lib/reviewer-tree-reaper.js";
 import { sweepReclaimableArtifacts } from "../../lib/disk-artifact-reclaim.js";
@@ -127,8 +127,9 @@ import { ensureWorkerKeychain, sweepStaleWorkerHomes, workerKeychainPaths } from
 import { acquireDrainLock, DrainLockError } from "../../lib/drain-lock.js";
 import { createLedgerRotationCache } from "../../lib/ledger-rotation-cache.js";
 import { abortStandby, acquireLockWhenFree, awaitPromotion, leaveExitCodeForEntrypoint, logPromoted, standbyPorts,
-  type StandbyOptions, type StandbyPorts } from "../../lib/daemon-standby.js";
+  standbyDir, type StandbyOptions, type StandbyPorts } from "../../lib/daemon-standby.js";
 import { createDaemonHandoff, daemonSlotsDir, type DaemonHandoff } from "../../lib/daemon-handoff.js";
+import { DAEMON_LABEL } from "../../lib/launchd.js";
 import { createSlotPreparer } from "../../lib/serve-slots.js";
 import { asyncGit, testRunnerOnItsOwnCheckout } from "../../lib/self-sync.js";
 import { withLiveEditLadders } from "../../lib/live-edit-ladder.js";
@@ -2138,9 +2139,16 @@ export async function daemonCommand(
     ...(readPlane ? [{ resource: "read_plane", close: stopReadPlane }] : []),
   ];
   // W1-T14873: the SRE lane page reads the whole ledger union; the exit waits for it only after the lock is released.
-  const afterRelease: Array<{ resource: string; settled: Promise<void> }> = [];
+  const afterRelease: AfterReleaseWork[] = [];
+  // W1-T15431: the boot SRE lane page; an exit still reading it hands it to the successor's boot instead of waiting.
+  const srePage = sreLanePageHandoff();
+  const launchdJob = isLaunchdDaemonJob(process.env, BOOT_PPID);
   // W1-T14916: after the release, the in-flight page still finishes but no new sweep pass or worker starts.
   const retirement = createDaemonRetirement(log);
+  // W1-T15427 (#21395 review): pending while a signal drain holds the exit. runDaemon can return on its own (max
+  // reached) with the drain still running, so the command's cleanup awaits this before it releases the drain lock.
+  let signalExit: Promise<void> | undefined;
+  let releaseSignalExit = (): void => {};
   try {
   if (standbyPromotion) {
     // W1-T14544: the checkout sync a standby skipped runs now that it holds the lock; a refusal releases it.
@@ -2149,6 +2157,11 @@ export async function daemonCommand(
     plan = synced;
     activePlanRef.current = synced;
     bootPhases.mark("plan_sync");
+    // W1-T15431: the predecessor's exit may now leave its still-reading SRE lane page to this boot.
+    if (standby?.ports) {
+      try { writeFileSync(standbySyncedPath(standby.ports.stateDir, standby.ports.runId), `${process.pid}\n`); }
+      catch (error) { log("daemon.cleanup_failed", { resource: "standby_synced_marker", error: String(error) }); }
+    }
   }
   bootPhases.mark("wiring");
   const bootClaimLock = fixedClock(clockFromMillisFn(deps.now).now());
@@ -2235,18 +2248,38 @@ export async function daemonCommand(
   // W1-T15280: serve mounts this state but not this config, so it reads the operator list from here (operator-github-logins.ts).
   publishOperatorGithubLogins(config.root, config.operatorGithubLogins, log);
   const processKill = deps.processKill ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal));
-  const onSignal = (sig: NodeJS.Signals) => {
-    // W1-T11421: a signalled stop is a deliberate end, so the next boot's crash sentinel reads it as clean.
-    log("daemon.signal_exit", { signal: sig });
+  // W1-T15427: runDaemon registers the drain a SIGTERM takes (lib/daemon.ts drainForSignal); before it does, and after
+  // its loop ends, a signal exits at once as before.
+  let signalDrain: SignalDrain | undefined;
+  let signalled = false;
+  const exitOnSignal = (sig: NodeJS.Signals) => {
+    releaseSignalExit();
     archivedLifetime.history?.close?.();
-    githubEventWake.close();
-    consumeStop(config.root); // one-shot STOP: consumed on the daemon's terminal (see drainCommand)
     drainLock.release();
+    process.removeListener("SIGINT", onSignal);
+    process.removeListener("SIGTERM", onSignal);
     processKill(process.pid, sig); // re-raise with the default handler now cleared
   };
-  process.once("SIGINT", onSignal);
+  const onSignal = (sig: NodeJS.Signals) => {
+    // A second signal during the drain is an insistence: it exits at once, exactly as the first did before W1-T15427.
+    if (signalled) { exitOnSignal(sig); return; }
+    signalled = true;
+    const drain = sig === "SIGTERM" ? signalDrain : undefined;
+    // W1-T11421: a signalled stop is a deliberate end, so the next boot's crash sentinel reads it as clean. Written
+    // before the drain, so a container killed mid-drain still ends clean and its cycle still reads as a signal stop.
+    log("daemon.signal_exit", { signal: sig, drain: drain ? "begun" : "not_run" });
+    githubEventWake.close();
+    consumeStop(config.root); // one-shot STOP: consumed on the daemon's terminal (see drainCommand)
+    if (!drain) { exitOnSignal(sig); return; }
+    // The lock is held through the drain: no second daemon starts beside work still in flight. A kill mid-drain
+    // leaves it to the successor's stale-holder reclaim (isHolderStale), as any killed holder's is.
+    signalExit = new Promise<void>((resolve) => { releaseSignalExit = resolve; });
+    void drain(sig).catch((error: unknown) => log("daemon.signal_drain.failed", { signal: sig, error: String(error) }))
+      .finally(() => exitOnSignal(sig));
+  };
+  process.on("SIGINT", onSignal);
   cleanup.push({ resource: "sigint_listener", close: () => { process.removeListener("SIGINT", onSignal); } });
-  process.once("SIGTERM", onSignal);
+  process.on("SIGTERM", onSignal);
   cleanup.push({ resource: "sigterm_listener", close: () => { process.removeListener("SIGTERM", onSignal); } });
   const holdReadiness = startHoldReadinessObserver({ planCheckout: daemonTargetCheckoutRoot(target, config.root), creditCheckouts: [repoRoot], log });
   cleanup.push({ resource: "hold_readiness_observer", close: () => holdReadiness.close() });
@@ -2783,6 +2816,10 @@ export async function daemonCommand(
         targetRepo: target.repo,
         claimSweepSettled,
         bootPhases,
+        registerSignalDrain: (drain) => {
+          signalDrain = drain;
+          return () => { if (signalDrain === drain) signalDrain = undefined; };
+        },
         refreshMerged,
         refreshMergedAsync: tickRefresher,
         restorePublicDispatchProjection,
@@ -3206,10 +3243,13 @@ export async function daemonCommand(
         } : {}),
         consumeDrainNow: () => consumeDrainNow(config.root),
         runChildAdoptable,
+        loadedCodeSha: daemonLoadedCodeSha,
         // W1-T11327: the progress watchdog's restart-in-place request, exited on with this process's own boot sha.
         // W1-T14545: off unless state/daemon-handoff.on exists; read at each restart decision.
         handoff: deps.handoff ?? createDaemonHandoff({ stateDir: join(config.root, "state"),
-          activeDir: effectiveRepoRoot, activeSha: daemonLoadedCodeSha, daemonArgs: rest, log,
+          activeDir: effectiveRepoRoot, activeSha: daemonLoadedCodeSha, daemonArgs: rest,
+          // W1-T15431: a yield to a ready standby means a successor is running, and its boot pages the SRE lane.
+          log: successorMarkingLog(srePage, log, join(config.root, "state")),
           prepareSlot: createSlotPreparer({ repoDir: effectiveRepoRoot, gensDir: daemonSlotsDir(join(config.root, "state")),
             log: (step, extra) => log(step.replace(/^serve\./, "daemon."), extra) }) }),
         consumeRestartRequest: () => {
@@ -3237,9 +3277,10 @@ export async function daemonCommand(
                 // and dropped when off; either way one `sre_lane.started`/`sre_lane.disabled` row
                 // says so. `state/SRE_LANE_OFF` stays the pause switch.
                 ...(await daemonSreLaneEnabled(config.root, repoRoot, log, {
-                  escalate: (info) => escalateSreLaneUnresolved(info, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
-                  clear: (info) => escalateSreLaneUnresolvedCleared(info, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
-                }, (paged) => { afterRelease.push({ resource: "sre_lane_page", settled: paged }); }) ? [
+                  escalate: (info) => escalateSreLaneUnresolved(info, { owner: target.owner, repo: target.repo, ledgerPath, runId }, srePage.mayWrite),
+                  clear: (info) => escalateSreLaneUnresolvedCleared(info, { owner: target.owner, repo: target.repo, ledgerPath, runId }, srePage.mayWrite),
+                }, (paged) => { afterRelease.push({ resource: "sre_lane_page", settled: srePage.track(paged), handOff: srePage.handOff,
+                  handOffPollMs: SUCCESSOR_PROOF_POLL_MS }); }) ? [
                   startBoundedDaemonSreLane(
                     (mergedLastDay) => daemonSreLaneInput({
                       stateDir: join(config.root, "state"),
@@ -3584,8 +3625,13 @@ export async function daemonCommand(
     // W1-T2546: the SUMMARY-aware code, so an environmental refusal (a rate-limit 403, a 5xx,
     // a transport fault) is not charged to the container crash-restart budget. Every non-`error`
     // reason still resolves through `daemonExitCode` itself, unchanged.
-    return daemonExitCodeForSummary(summary);
+    const exitCode = daemonExitCodeForSummary(summary);
+    // W1-T15431: launchd restarts its own job's restart exit, so that successor's boot pages the SRE lane.
+    if (restartSuccessorProven(exitCode, launchdJob)) srePage.successorFollows();
+    return exitCode;
   } finally {
+    // W1-T15427: a loop that ended beside a running signal drain leaves the lock to that drain's exit (onSignal).
+    if (signalExit) await signalExit;
     await closeDaemonCleanup(cleanup, log, clockFromMillisFn(deps.now), afterRelease, retirement.retire);
   }
   } finally {
@@ -3606,7 +3652,7 @@ export async function closeDaemonCleanup(
   log: (step: string, extra?: Record<string, unknown>) => void,
   clock: Pick<Clock, "now">,
   /** W1-T14873: work the exit still finishes, but only after the drain lock is released, so no successor waits on it. */
-  afterRelease: Array<{ resource: string; settled: Promise<void> }> = [],
+  afterRelease: AfterReleaseWork[] = [],
   /** W1-T14916: called once every resource, the drain lock last, is released, before the after-release work settles. */
   onReleased?: () => void,
 ): Promise<void> {
@@ -3644,11 +3690,26 @@ export async function closeDaemonCleanup(
   }
   if (!releasedInStep) onReleased?.();
   if (afterRelease.length === 0) return;
-  const afterMs: Record<string, number> = {};
+  const afterMs: Record<string, number | boolean> = {};
   const afterStartMs = clock.now();
-  for (const { resource, settled } of afterRelease) {
+  for (const { resource, settled, handOff, handOffPollMs } of afterRelease) {
+    // W1-T15431: work still in a phase a successor repeats is handed off, never waited on; its row says so.
+    if (handOff?.() === true) { afterMs[`${resource}_handed_off`] = true; continue; }
     const settleStartMs = clock.now();
-    await settled.catch((error: unknown) => { console.error("daemon after-release work failed", { resource, error: String(error) }); });
+    let done = false;
+    const waited = settled.then(() => "settled" as const, (error: unknown) => {
+      console.error("daemon after-release work failed", { resource, error: String(error) });
+      return "settled" as const;
+    }).finally(() => { done = true; });
+    const handedOff = handOff === undefined || handOffPollMs === undefined ? undefined : (async () => {
+      while (!done) {
+        await new Promise((resolve) => setTimeout(resolve, handOffPollMs));
+        if (!done && handOff()) return "handed_off" as const;
+      }
+      return "settled" as const;
+    })();
+    const outcome = await (handedOff === undefined ? waited : Promise.race([waited, handedOff]));
+    if (outcome === "handed_off") { afterMs[`${resource}_handed_off`] = true; continue; }
     afterMs[`${resource}_ms`] = clock.now() - settleStartMs;
   }
   try {
@@ -3657,6 +3718,113 @@ export async function closeDaemonCleanup(
     // A timing row that cannot be written changes nothing: the lock is already released.
     console.error("daemon after-release reporting failed", { error: String(error) });
   }
+}
+
+/**
+ * W1-T15431: what proves a successor will page the SRE lane, so an exit may leave a still-reading page to it.
+ * - A yield (`daemon.handoff_yielded`) proves nothing yet: the standby syncs its plan only once it holds the lock, and a
+ *   failed sync exits it before it pages. Its proof is the marker it writes once that sync succeeded
+ *   ({@link standbySyncedPath}), which the exit polls while it waits for the page.
+ * - A restart exit (exit 75: stale code or heap pressure) is proven only under launchd, whose unit restarts every
+ *   unsuccessful exit (`KeepAlive.SuccessfulExit` false, src/lib/launchd.ts) with no budget. The container supervisor
+ *   keeps its retry budget in shell variables nothing can read, so there a restart exit waits for its page.
+ */
+export const SUCCESSOR_PROOF_STEP = "daemon.handoff_yielded" as const;
+/** How often a waiting exit re-reads its successor proof (the standby's sync marker). */
+export const SUCCESSOR_PROOF_POLL_MS = 1_000;
+/** This process's parent at module load: launchd (pid 1) for launchd's own job, the spawning daemon for a standby. */
+const BOOT_PPID = process.ppid;
+export function successorProvenBy(step: string): boolean {
+  return step === SUCCESSOR_PROOF_STEP;
+}
+
+/** The marker a promoted standby writes once its post-lock plan sync succeeded. */
+export const standbySyncedPath = (stateDir: string, runId: string): string => join(standbyDir(stateDir), `${runId}.synced`);
+
+/** The restart exit code launchd's KeepAlive restarts (stale code or heap pressure). */
+export const RESTART_EXIT_CODE = 75;
+
+/** True when this process is launchd's own daemon job: launchd names the job in XPC_SERVICE_NAME and is its parent at
+ *  boot. A standby the daemon spawned inherits the variable but not the parent, so it is not one. */
+export function isLaunchdDaemonJob(env: NodeJS.ProcessEnv, bootPpid: number): boolean {
+  return env.XPC_SERVICE_NAME === DAEMON_LABEL && bootPpid === 1;
+}
+
+/** Whether a successor is proven to follow this exit code: a restart exit of launchd's own daemon job. */
+export function restartSuccessorProven(code: number, launchdJob: boolean): boolean {
+  return launchdJob && code === RESTART_EXIT_CODE;
+}
+
+/** W1-T15431: the handoff logger daemonCommand wires: on a yield it registers the standby's sync marker as the page's
+ *  successor proof (never the yield itself), then logs. */
+export function successorMarkingLog(
+  page: { successorWhen: (proven: () => boolean) => void },
+  log: (step: string, extra?: Record<string, unknown>) => void,
+  stateDir: string,
+): (step: string, extra?: Record<string, unknown>) => void {
+  return (step, extra) => {
+    const runId = extra?.standby_run_id;
+    if (successorProvenBy(step) && typeof runId === "string") page.successorWhen(() => existsSync(standbySyncedPath(stateDir, runId)));
+    log(step, extra);
+  };
+}
+
+/** W1-T14873 / W1-T15431: work an exit finishes after the drain lock is released. */
+export interface AfterReleaseWork {
+  resource: string;
+  settled: Promise<void>;
+  /** True when the work is still in a phase its successor repeats: the exit then stops waiting for it. */
+  handOff?: () => boolean;
+  /** W1-T15431: while the work is waited on, `handOff` is asked again at this interval, so a successor proven only after
+   *  the exit began (a standby that has synced its plan) still takes the work over. */
+  handOffPollMs?: number;
+}
+
+/**
+ * W1-T15431: the boot SRE lane page reads the whole ledger union, then writes (closes or opens an issue, then a ledger
+ * row). An exit held on that read for 320 s to 1357 s on 11-30, long after the successor owned the lane, and the
+ * successor's own boot runs the same page. So an exit a successor follows (a yield to a ready standby, or a stale or
+ * heap-pressure restart) that finds the page still reading hands it off: the page then never writes, and the process
+ * exits. Any other exit, and a page already writing, is waited on, so no page is lost and no issue is left half done.
+ */
+export function sreLanePageHandoff(): {
+  mayWrite: () => boolean;
+  handOff: () => boolean;
+  track: (paged: Promise<void>) => Promise<void>;
+  successorFollows: () => void;
+  /** A successor proven only later: the page may be handed off once `proven` reads true. */
+  successorWhen: (proven: () => boolean) => void;
+} {
+  let phase: "reading" | "writing" | "settled" | "handed_off" = "reading";
+  // Only an exit a successor is proven to follow may leave the page to it.
+  let successor = false;
+  let provers: Array<() => boolean> = [];
+  const follows = (): boolean => {
+    if (!successor) {
+      successor = provers.some((proven) => {
+        try { return proven(); } catch {
+          // A prover that throws has proven nothing: the page stays on this run, the fail-closed default.
+          return false;
+        }
+      });
+    }
+    return successor;
+  };
+  return {
+    successorFollows: () => { successor = true; },
+    successorWhen: (proven) => { provers = [...provers, proven]; },
+    mayWrite: () => {
+      if (phase === "handed_off") return false;
+      phase = "writing";
+      return true;
+    },
+    handOff: () => {
+      if (phase !== "reading" || !follows()) return false;
+      phase = "handed_off";
+      return true;
+    },
+    track: (paged) => paged.finally(() => { if (phase !== "handed_off") phase = "settled"; }),
+  };
 }
 
 /** W1-T14916: once a retiring daemon releases its drain lock, the successor owns the sweeps and their workers. */
