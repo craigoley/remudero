@@ -185,28 +185,40 @@ export function exportDeclarationSpan(text: string, name: string): { start: numb
   return { start, end };
 }
 
+/** One export whose references {@link referencesOutside} reads. */
+export interface ReferenceTarget { file: string; name: string; span: { start: number; end: number } }
+
 /**
- * Every place `git grep` finds `name` as a whole word in `root`'s tracked files, outside its own
- * declaration span — code, tests, scripts, JSON registries, string lookups. Only prose (`*.md` and
- * the plan) is not read. A grep that fails is reported as a reference, so an unreadable tree keeps
- * every export.
+ * For each target, every place `git grep` finds its name as a whole word in `root`'s tracked files,
+ * outside its own declaration span — code, tests, scripts, JSON registries, string lookups. Only
+ * prose (`*.md` and the plan) is not read. W1-T15735: one `git grep` reads every target's name, so
+ * a scan of thousands of candidates is one process, not one each. A grep that fails is reported as
+ * a reference of every target, so an unreadable tree keeps every export.
  */
-export function referencesOutside(root: string, file: string, name: string, span: { start: number; end: number }): string[] {
-  const r = spawnSync("git", ["-C", root, "grep", "-n", "-w", "-F", "-I", "-e", name, "--", ".", ":(exclude)*.md", ":(exclude)plan/**"], {
+export function referencesOutside(root: string, targets: readonly ReferenceTarget[]): string[][] {
+  if (targets.length === 0) return [];
+  const names = [...new Set(targets.map((t) => t.name))];
+  const r = spawnSync("git", ["-C", root, "grep", "-n", "-o", "-w", "-F", "-I", "-f", "-", "--", ".", ":(exclude)*.md", ":(exclude)plan/**"], {
     encoding: "utf8",
-    maxBuffer: 1 << 26,
+    input: names.join("\n") + "\n",
+    maxBuffer: 1 << 28,
   });
-  if (r.status === 1) return [];
-  if (r.status !== 0) return [`git grep failed (${r.status ?? r.signal}): ${String(r.stderr).trim()}`];
-  return r.stdout
-    .split("\n")
-    .filter(Boolean)
-    .filter((hit) => {
-      const m = /^(.*?):(\d+):/.exec(hit);
-      if (!m || m[1] !== file) return true;
-      const line = Number(m[2]) - 1;
-      return line < span.start || line > span.end;
-    });
+  if (r.status === 1) return targets.map(() => []);
+  if (r.status !== 0) {
+    const failed = `git grep failed (${r.status ?? r.signal}): ${String(r.stderr).trim()}`;
+    return targets.map(() => [failed]);
+  }
+  const byName = new Map<string, Array<{ hit: string; file: string; line: number }>>();
+  for (const hit of r.stdout.split("\n")) {
+    const m = /^(.*?):(\d+):(.*)$/.exec(hit);
+    if (!m) continue;
+    const rows = byName.get(m[3]!) ?? [];
+    rows.push({ hit, file: m[1]!, line: Number(m[2]) - 1 });
+    byName.set(m[3]!, rows);
+  }
+  return targets.map((t) => (byName.get(t.name) ?? [])
+    .filter((h) => h.file !== t.file || h.line < t.span.start || h.line > t.span.end)
+    .map((h) => h.hit));
 }
 
 /** Remove the span, and one blank line beside it so no run of blank lines is left. */
@@ -270,22 +282,33 @@ export function exportInventory(repoRoot: string, stateDir: string): ExportInven
 
 /** Up to {@link EXPORT_GARDEN_BATCH} exports reported twice, never proposed before, whose
  *  declaration reads whole and whose name grep finds nowhere else in `repoRoot`. */
-export function exportGardenCandidates(inv: ExportInventory, repoRoot: string): ExportGardenAction[] {
+export function exportGardenCandidates(inv: ExportInventory, repoRoot: string, references: typeof referencesOutside = referencesOutside): ExportGardenAction[] {
   const proposed = new Set(inv.record.deletions.map((d) => d.id));
-  const out: ExportGardenAction[] = [];
+  const eligible: Array<ReferenceTarget & { id: string }> = [];
   for (const id of inv.twice) {
-    if (out.length >= EXPORT_GARDEN_BATCH) break;
     const found = parseSymbolFinding(id);
     if (!found || proposed.has(id) || !found.file.startsWith("src/lib/") || !found.file.endsWith(".ts")) continue;
     const path = join(repoRoot, found.file);
     if (!existsSync(path)) continue;
     const span = exportDeclarationSpan(readFileSync(path, "utf8"), found.name);
-    if (!span || referencesOutside(repoRoot, found.file, found.name, span).length > 0) continue;
+    if (span) eligible.push({ id, ...found, span });
+  }
+  // W1-T15735: one grep over every name drops each export it finds referenced (a printed hit is a
+  // real whole-word match); a survivor is confirmed alone, so a match one name hid of another's
+  // never deletes an export.
+  const all = eligible.length > 1 ? references(repoRoot, eligible) : undefined;
+  const out: ExportGardenAction[] = [];
+  for (const [k, found] of eligible.entries()) {
+    if (out.length >= EXPORT_GARDEN_BATCH) break;
+    if (all !== undefined && all[k]!.length > 0) continue;
+    if (references(repoRoot, [found])[0]!.length > 0) continue;
+    const { id, file, name } = found;
     out.push({
       class: "delete-unreferenced-export",
-      target: `${found.file}#${found.name}`,
+      target: `${file}#${name}`,
       id,
-      ...found,
+      file,
+      name,
       scannedAt: inv.generatedAt ?? "unknown",
       reason: `Reported unreferenced by ${EXPORT_GARDEN_SIGHTINGS} adoption scans in a row; grep finds its name nowhere outside its own declaration.`,
     });
@@ -348,7 +371,7 @@ export function applyExportDeletions(
     const text = readFileIfExists(path);
     if (text === undefined) continue;
     const span = exportDeclarationSpan(text, a.name);
-    if (!span || referencesOutside(root, a.file, a.name, span).length > 0) continue;
+    if (!span || referencesOutside(root, [{ file: a.file, name: a.name, span }])[0]!.length > 0) continue;
     let tests: string | undefined;
     try {
       tests = readFileIfExists(testsPath);
