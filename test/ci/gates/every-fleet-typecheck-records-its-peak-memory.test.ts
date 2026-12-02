@@ -101,6 +101,10 @@ test("W1-T14143 criterion 1 — bwrap's tool loop records both successful and fa
   installSpawnHelper({
     pid: undefined, unhealthy: () => undefined, noteDirect: () => {}, stop: () => {},
     run: async request => {
+      if (request.file === "/usr/bin/vm_stat") return {
+        exitCode: 0, signal: null, stdout: "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 2097152.\n",
+        stderr: "", via: "helper", sync_ms: 0,
+      };
       assert.equal(peaks(dir).length, calls++);
       assert.equal(request.file, process.execPath);
       assert.ok(request.args?.includes("bwrap"));

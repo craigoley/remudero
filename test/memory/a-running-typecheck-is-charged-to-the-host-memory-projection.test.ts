@@ -119,7 +119,7 @@ slot.release();`;
   assert.match(child.note, /projection 9000 MiB/);
 });
 
-test("W1-T15179 criterion 3: with no live static record the projection is unchanged, and an ended holder frees its charge", (t) => {
+test("W1-T15650 criterion 1: W1-T15179 criterion 3: with no live static record the projection is unchanged, and an ended holder frees its charge", (t) => {
   const root = mkdtempSync(join(tmpdir(), "rmd-t15179-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const withoutReader = ports(0, {}, false, root);
@@ -132,9 +132,19 @@ test("W1-T15179 criterion 3: with no live static record the projection is unchan
   writeFileSync(foreign, JSON.stringify({ pid: 7, host: hostname(), bootId: "same-boot", pidNs: "ns-foreign",
     processStart: "proc:12345", startedAt: new Date().toISOString(), heartbeatAt: new Date().toISOString(),
     label: "typecheck:foreign-ended", memoryBytes: 4400 * MIB, admittedAt: new Date().toISOString() }));
-  const reconciled = readLiveStaticWork({ dir: foreignDir, hostname: () => hostname(), bootId: () => "same-boot",
+  const withPlatform = <T,>(fixturePlatform: NodeJS.Platform, read: () => T): T => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: fixturePlatform });
+    try {
+      return read();
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  };
+  const readNamespaceFixture = (read: () => ReturnType<typeof readLiveStaticWork>) => withPlatform("linux", read);
+  const reconciled = withPlatform("darwin", () => readNamespaceFixture(() => readLiveStaticWork({ dir: foreignDir, hostname: () => hostname(), bootId: () => "same-boot",
     pidNamespace: () => "ns-daemon", isPidAlive: () => true,
-    processStartScan: () => ({ complete: true, starts: new Set() }) });
+    processStartScan: () => ({ complete: true, starts: new Set() }) })));
   assert.deepEqual(reconciled, { records: [] }, "a complete initial-namespace scan releases an ended foreign holder");
   // A containerised daemon never gets a complete scan. Its record stays for admission, but no tree of it is measured,
   // so an ended sandbox holder (and a sibling container's, whose rss MemAvailable already lacks) charges nothing.
@@ -147,9 +157,9 @@ test("W1-T15179 criterion 3: with no live static record the projection is unchan
       label: `typecheck:${label}`, memoryBytes: 4400 * MIB, admittedAt: new Date().toISOString() }));
     return path;
   });
-  const contained = ports(0, { readStaticWork: () => readLiveStaticWork({ dir: containedDir, hostname: () => hostname(),
+  const contained = ports(0, { readStaticWork: () => readNamespaceFixture(() => readLiveStaticWork({ dir: containedDir, hostname: () => hostname(),
     bootId: () => "same-boot", pidNamespace: () => "ns-daemon",
-    processStartScan: () => scanProcessStarts({ platform: "linux", read: () => "pid:[4026532999]" }) }) }, false, root);
+    processStartScan: () => scanProcessStarts({ platform: "linux", read: () => "pid:[4026532999]" }) })) }, false, root);
   const uncharged = projected(contained, root);
   assert.equal(uncharged.projectedAvailableMib, baseline.projectedAvailableMib);
   assert.equal(uncharged.staticWorkChargeMib, 0);

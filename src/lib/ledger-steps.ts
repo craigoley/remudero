@@ -468,6 +468,32 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["scored", "no-cases", "refused"],
   },
   {
+    // W1-T15448: one live review paired with a shadow review on the other provider.
+    step: "review.shadow_pair",
+    meaning:
+      "paired: after a live review posted at a head, one shadow review of that head ran on the other provider with " +
+      "its model pinned and published nothing; the row names the pull request and head, both providers, models, " +
+      "verdicts and per-criterion verdicts, the shadow's attempt id and cost, the shadow provider's measured " +
+      "headroom, and every criterion the two reviews read differently (null when the shadow gave no verdict, with " +
+      "its reason). skipped: no shadow ran because the shadow provider's measured headroom did not admit one, its " +
+      "capacity could not be read, no live review names a model to pin, or no pairing covers the live provider; " +
+      "the row names that short resource. unread: the pairing could not read the whole ledger union.",
+    writer: ["pairLiveReview", "buildSweepEffects"],
+    outcomes: ["paired", "skipped", "unread"],
+  },
+  {
+    // W1-T15448: a pair the pull request's later history decided.
+    step: "review.shadow_pair.scored",
+    meaning:
+      "One live-and-shadow pair whose pull request's later history decided which verdict was right: FAIL when the " +
+      "paired head merged and was reverted or follow-up fixed, or when a later head was reviewed with a criterion " +
+      "met that a side had failed at the paired head; PASS when the paired head merged and stayed clean. The row " +
+      "names the basis, the fixed criterion when there is one, and each side's provider, model, verdict and " +
+      "whether it was right. pairScores folds these rows into per-model false-FAIL and detection rates with counts.",
+    writer: ["pairLiveReview"],
+    outcomes: ["PASS", "FAIL"],
+  },
+  {
     // W1-T12546: a fix dispatch whose head moved before the checkout claim.
     step: "sweep.fix.head_adopted",
     meaning:

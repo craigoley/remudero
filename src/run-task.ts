@@ -397,6 +397,7 @@ import { gitBlobSha, isDuplicateKeyError, repairDuplicateKeyShard } from "./lib/
 import { gardenPrState, knowledgeGardenSpec, runGardenPass as runKnowledgeGardenPass, recordSkillUsage, skillUsagePath, type GardenWorkspace } from "./lib/knowledge-gardener.js";
 import { foldNarrativeStore, type NarrativeFoldKind } from "./lib/narrative-fold.js";
 import { GardenMintBudget, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
+import { gardenChildCpuReporter } from "./lib/garden-child-cpu.js";
 import { boundedGardenPassSpawn, childGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenPacingDueAsync, lowYieldGardenPass, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
 import { flakeJudgeEvidencePort } from "./lib/flake-incident-gardener.js";
 import type { SelectorShadowMainFailures } from "./lib/selector-shadow-gardener.js";
@@ -1107,6 +1108,7 @@ import {
   checkoutRepoFacts,
   isDraftStale,
   isRatifiedInLedger,
+  ledgerProposalVerdicts,
   materializeDraftTaskIds,
   parseDraftAttemptCache,
   parseDraftCache,
@@ -1478,6 +1480,7 @@ import {
   type FetchMergedCoverageArtifactDeps,
   type FetchMergedCoverageArtifactResult,
 } from "./lib/coverage-improvement.js";
+import { scoreShadowPairsFromLedger } from "./lib/review-shadow-pairs.js";
 import { mineVerdictRows, verdictCalibrationReport, VERDICT_OUTCOME_STEP, type UnmeasurableCause } from "./lib/verdict-calibration.js";
 import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./lib/autonomy.js";
 import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type PlanReconcileShardRecord, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
@@ -23293,6 +23296,8 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
   measurementReport?: typeof runMeasurementCadenceReportAsync;
   /** W1-T12145: the calibration pass's ports. Production builds the live ones; a fixture injects fakes and starts no reviewer. */
   reviewerCalibration?: (config: Config, clock: Clock) => ReviewerCalibrationPorts;
+  /** W1-T15448: the cadence's live-and-shadow pair scoring; defaults to the ledger beside `config`. */
+  scoreShadowPairs?: (ledgerPath: string, runId: string, clock: Clock) => Promise<number>;
   /** False on a restarted child attempt: its run already recorded this fire. */
   recordFire?: boolean;
 } = {}): {
@@ -23458,6 +23463,8 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       // W1-T12145: the reviewer scored against known answers, after the report wrote this fire's outcome rows. It refuses
       // with a row rather than spend outside the idle gate or the evaluator cap; a shadow case review publishes nothing.
       await scoreReviewersAgainstKnownAnswers((deps.reviewerCalibration ?? buildReviewerCalibrationPorts)(config, cadenceClock));
+      // W1-T15448: this fire's outcome rows decide live-and-shadow pairs; score them now, not at the next full review.
+      await (deps.scoreShadowPairs ?? scoreShadowPairsFromLedger)(ledgerPathFor(config), `REVIEWER-CALIBRATION-${cadenceClock.now()}`, cadenceClock);
       return { ...report, successorWatch: successorWatchReading };
     });
   return { checkMeasurementCadence: check, runMeasurementCadence: run };
@@ -30119,6 +30126,16 @@ export function parseGardenRunArgs(rest: readonly string[]): { name: RegisteredG
  *  daemon's off-loop child (W1-T5114); `--repo` names the managed target a per-target garden reads, `--plan` its plan. */
 export async function gardenCommand(rest: string[], source: { repoRoot?: string } = {}): Promise<number> {
   if (rest[0] === "replay") return gardenReplayCommand(rest.slice(1));
+  // W1-T15616: taken before the pass spawns anything, so no descendant inherits the report descriptor.
+  const reportCpu = gardenChildCpuReporter();
+  try {
+    return await gardenRunCommand(rest, source);
+  } finally {
+    reportCpu();
+  }
+}
+
+async function gardenRunCommand(rest: string[], source: { repoRoot?: string }): Promise<number> {
   const parsed = parseGardenRunArgs(rest);
   if ("error" in parsed) {
     console.error(`${parsed.error}\n` + USAGE);
@@ -38879,7 +38896,8 @@ export function buildInboxDraftHook(
         draftSelection = {
           ...draftSelection,
           grepAnchorTrue: (a: EvidenceAnchor) => warmedAnchorGrep(anchorGrepCache, sha, grepFailures, a, grepAnchorSync),
-          isRatified: (id) => isRatifiedInLedger(liveRows, id),
+          // One pass over the live ledger, not one `.some()` per proposal on the daemon loop (W1-T4261's index).
+          isRatified: ledgerProposalVerdicts(liveRows).isRatified,
           isDeclined: declinedWithReceipts(liveRows, inboxState),
         };
       } catch (e) {

@@ -95,7 +95,7 @@ export interface WorkerHomeSymlink {
  *  This preserves the grant before provisioning. Why: docs/forensics/worker-home.md#the-claude-grant. */
 export const WORKER_CLAUDE_CREDENTIAL_DIR_RELPATH = ".claude-fleet";
 
-const claudeFleetSeedFsOps = { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, chmodSync };
+const claudeFleetSeedFsOps = { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, chmodSync, statSync };
 type ClaudeFleetSeedFsOps = typeof claudeFleetSeedFsOps;
 
 /** What {@link seedClaudeFleetCredentials} changed (W1-T6252); `priorVerdict` is `absent` or the replaced reason class. */
@@ -103,6 +103,18 @@ export interface ClaudeCredentialSeedEvent {
   kind: "provisioned" | "healed";
   store: string;
   priorVerdict: string;
+}
+
+/** W1-T15586: a heal the store refused because the owner copy's refresh token cannot still be live. */
+export interface ClaudeCredentialHealRefusal {
+  store: string;
+  priorVerdict: string;
+  reason: "owner-not-newer-than-cleared-store" | "owner-expired-and-older-than-store";
+}
+
+function logClaudeCredentialHealRefusal(refusal: ClaudeCredentialHealRefusal): void {
+  console.error(JSON.stringify({ event: "worker.credential_heal_refused", store: refusal.store,
+    prior_verdict: refusal.priorVerdict, reason: refusal.reason }));
 }
 
 /** W1-T6252: provision/heal the shared `.claude` store; CLI refresh locks serialize renewals.
@@ -113,12 +125,19 @@ export function seedClaudeFleetCredentials(opts: {
   realHome: string;
   fsImpl?: Partial<ClaudeFleetSeedFsOps>;
   onEvent?: (event: ClaudeCredentialSeedEvent) => void;
-}): "provisioned" | "healed" | "kept" | "skipped" {
+  /** W1-T15586: where a refused heal is recorded; stderr by default. */
+  onHealRefused?: (refusal: ClaudeCredentialHealRefusal) => void;
+  nowMs?: number;
+}): "provisioned" | "healed" | "kept" | "skipped" | "heal-refused" {
   const f = { ...claudeFleetSeedFsOps, ...opts.fsImpl };
   const store = sharedClaudeCredentialDir(opts.realHome);
   if (f.existsSync(store)) {
-    const prior = healClaudeCredentialStore(opts.realHome, store, f);
+    const prior = healClaudeCredentialStore(opts.realHome, store, f, opts.nowMs ?? systemClock.now());
     if (prior === undefined) return "kept";
+    if (typeof prior === "object") {
+      (opts.onHealRefused ?? logClaudeCredentialHealRefusal)(prior);
+      return "heal-refused";
+    }
     opts.onEvent?.({ kind: "healed", store, priorVerdict: prior });
     return "healed";
   }
@@ -167,14 +186,40 @@ function readOwnerCredential(realHome: string, f: ClaudeFleetSeedFsOps): Buffer 
   }
 }
 
-/** Heal only an unusable store from a usable owner; return its prior reason or `undefined` if unchanged.
- * Stage inside the store and rename atomically so readers see one complete file. */
-function healClaudeCredentialStore(realHome: string, store: string, f: ClaudeFleetSeedFsOps): string | undefined {
+/** The file's mtime, or `undefined` for ENOENT; any other stat failure throws, never implies absence. */
+function credentialMtimeMs(path: string, f: ClaudeFleetSeedFsOps): number | undefined {
+  try {
+    return f.statSync(path).mtimeMs;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+/** Heal only an unusable store from a usable owner; return its prior reason, a refusal, or `undefined` if unchanged.
+ * Stage inside the store and rename atomically so readers see one complete file.
+ * W1-T15586: the owner copy and the store share one OAuth token lineage. Once the store has refreshed, the owner still
+ * holds the refresh token the store rotated past, so an owner copy that is not newer than the store is refused when
+ * the store was cleared by the CLI (credential-file-empty) or the owner's own expiry has passed. File age is the only
+ * on-disk signal: CLI 2.1.330 cannot test a token without spending it. */
+function healClaudeCredentialStore(
+  realHome: string, store: string, f: ClaudeFleetSeedFsOps, nowMs: number,
+): string | ClaudeCredentialHealRefusal | undefined {
   const storeFile = join(store, ".credentials.json");
   const prior = classifyWorkerCredentialFile(() => f.readFileSync(storeFile, "utf8") as string);
   if (prior.kind === "usable") return undefined;
   const owner = readOwnerCredential(realHome, f);
-  if (owner === undefined || classifyWorkerCredentialFile(() => owner.toString("utf8")).kind !== "usable") return undefined;
+  const ownerVerdict = owner === undefined ? undefined : classifyWorkerCredentialFile(() => owner.toString("utf8"));
+  if (owner === undefined || ownerVerdict?.kind !== "usable") return undefined;
+  const storeMtime = credentialMtimeMs(storeFile, f);
+  const ownerMtime = credentialMtimeMs(join(realHome, ".claude", ".credentials.json"), f);
+  if (storeMtime !== undefined && ownerMtime !== undefined && ownerMtime <= storeMtime) {
+    const refusal = (reason: ClaudeCredentialHealRefusal["reason"]) => ({ store, priorVerdict: prior.reasonClass, reason });
+    if (prior.reasonClass === "credential-file-empty") return refusal("owner-not-newer-than-cleared-store");
+    if (ownerVerdict.expiresAtMs !== undefined && ownerVerdict.expiresAtMs <= nowMs) {
+      return refusal("owner-expired-and-older-than-store");
+    }
+  }
   const stagedFile = join(store, `.credentials.json.heal-${randomUUID()}`);
   try {
     f.writeFileSync(stagedFile, owner, { mode: 0o600, flag: "wx" });
