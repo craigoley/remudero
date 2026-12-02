@@ -266,7 +266,8 @@ test('evidence maintenance CLI rejects apply, arbitrary roots and retention-expi
   assert.equal(r.status, 1); assert.equal(JSON.parse(r.stderr).disposition, 'UNKNOWN');
 });
 test('enabled maintenance executes its real no-op defaults and preserves immutable non-no-op receipts', t => {
-  const home = fixture(t), root = join(home, 'evidence'); mkdirSync(root);
+  const home = fixture(t), root = join(home, 'evidence'); mkdirSync(root, { mode: 0o700 });
+  assert.equal(lstatSync(root).mode & 0o777, 0o700, 'maintenance gets a private evidence root');
   const config = join(home, '.config/remudero'); mkdirSync(config, { recursive: true });
   writeFileSync(join(config, 'evidence-storage.json'), JSON.stringify({ schema: 'rmd-evidence-storage/v1', enabled: true, roots: [root] }), { mode: 0o600 });
   const logs: string[] = []; t.mock.method(console, 'log', (s: string) => logs.push(s));

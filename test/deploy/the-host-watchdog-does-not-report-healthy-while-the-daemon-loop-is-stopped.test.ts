@@ -31,6 +31,7 @@ function launcher(t: TestContext) {
   executable(join(bin, "git"), "exit 1");
   executable(join(bin, "docker"), 'case "$1" in ps) echo container ;; inspect) echo 1 ;; esac');
   executable(join(bin, "findmnt"), "exit 0");
+  executable(join(bin, "df"), 'printf "%s\\n" "Filesystem 1024-blocks Used Available Capacity Mounted on" "fixture 10000000 2000000 8000000 20% /"');
   executable(join(state, "remudero", "bin", "rmd"),
     'if [ "$1" = progress-watchdog ]; then cat "$TEST_VERDICT"; else echo supervisor-reached; fi');
   const env = {
