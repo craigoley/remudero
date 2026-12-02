@@ -4304,7 +4304,8 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         fetchStatus: checkedStatus === undefined ? undefined : () => checkedStatus.combined,
       });
       claimPosted = claim?.posted === true;
-      if (claim?.headMoved !== undefined) headMovedBeforeClaim = claim.reason ?? `the head moved to ${claim.headMoved}`;
+      // The live sha comes from GitHub: keep only hex digits before it reaches a log line.
+      if (claim?.headMoved !== undefined) headMovedBeforeClaim = `the head moved from ${view.headRefOid.replace(/[^0-9a-f]/gi, "")} to ${claim.headMoved.replace(/[^0-9a-f]/gi, "")}`;
       else if (claim !== undefined) claimHeld = pendingClaimHeldByAnotherRun(claim, runId, claimLedger, view.headRefOid);
     } catch (e) {
       log("review.pending_post.error", { error: String((e as Error)?.message ?? e) });
