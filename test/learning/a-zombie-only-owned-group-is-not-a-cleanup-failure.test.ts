@@ -1,10 +1,10 @@
 // W1-T15642 — a zombie-only owned group is not a cleanup failure. macOS answers EPERM to a group signal when every
 // member has exited but is not yet reaped; Linux answers ESRCH. The retro preflight confirms that answer with a
-// `ps` scan of the group before it records an owned-group cleanup failure.
+// `ps` scan that lists the group with every row a zombie before it lets that answer pass.
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
-import { runRetroPrepublishCommand } from "#src/lib/retro-preflight.js";
+import { groupHoldsOnlyZombies, runRetroPrepublishCommand } from "#src/lib/retro-preflight.js";
 import { listProcessGroupMembers } from "#src/lib/worker-containment.js";
 
 const SILENT = "setTimeout(() => process.exit(0), 5000);";
@@ -46,4 +46,13 @@ test("W1-T15642 criterion 2: an EPERM answer while the owned group still has a l
   const result = await runRetroPrepublishCommand(process.execPath, ["-e", SILENT], options);
   assert.equal(answer.answered(), 1, "positive control: the stall stop signalled the owned group");
   assert.equal((result.cleanupError as NodeJS.ErrnoException | undefined)?.code, "EPERM");
+});
+
+test("W1-T15642 criterion 3: only a readable scan listing the group with every row a zombie confirms a zombie-only group", () => {
+  const listing = "  101   101 Z\n  102   101 Z+\n  200   200 S\n";
+  assert.equal(groupHoldsOnlyZombies(101, () => listing), true, "every row of the group is a zombie");
+  assert.equal(groupHoldsOnlyZombies(200, () => listing), false, "a live member");
+  assert.equal(groupHoldsOnlyZombies(101, () => `${listing}  103   101 R\n`), false, "one live member among zombies");
+  assert.equal(groupHoldsOnlyZombies(300, () => listing), false, "a group the scan no longer lists is unknown, not empty");
+  assert.equal(groupHoldsOnlyZombies(101, () => { throw new Error("no ps"); }), false, "an unreadable scan is unknown");
 });
