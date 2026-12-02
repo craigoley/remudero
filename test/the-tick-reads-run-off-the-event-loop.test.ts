@@ -130,6 +130,21 @@ test("the persistent tick reader rotates bounded probes across stable open PRs",
   } finally { rmSync(f.options.config.root, { recursive: true, force: true }); }
 });
 
+test("catalog eligibility reads do not advance the persistent review compare rotation", async () => {
+  const f = fixtureReader();
+  f.setListed(Array.from({ length: 9 }, (_, i) => i + 10));
+  const produce = createTickReadProducer(f.options, f.io);
+  try {
+    const regular = [await produce({ plan: f.plan })];
+    const dispatch = await produce({ plan: f.plan, purpose: "catalog-reselection" });
+    regular.push(await produce({ plan: f.plan }), await produce({ plan: f.plan }));
+    assert.ok(dispatch.projection.length > 0, "the supplemental read still projects eligibility");
+    assert.equal(dispatch.behindMainByPr.size, 0);
+    assert.equal(dispatch.openPrViews.length, 0);
+    assert.equal(new Set(regular.flatMap(facts => [...facts.behindMainByPr.keys()])).size, 9);
+  } finally { rmSync(f.options.config.root, { recursive: true, force: true }); }
+});
+
 test("W1-T13129 criterion 1: the tick reads keep the pacer's real gap and wait on no real timer", async (t) => {
   // W1-T13786: with no installation budget the pacer's real gap is the 1.5 s default.
   configureGithubInstallationBudget(undefined);
