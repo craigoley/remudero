@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 
-import { landTaskFilesAsync, type TaskFileInput, type TaskFilesLandingResult } from "./feedback-landing.js";
+import { landingIdentity, landTaskFilesAsync, type LandTaskFilesOpts, type TaskFileInput, type TaskFilesLandingResult } from "./feedback-landing.js";
 import type { GardenAction, GardenCheckout, GardenerDeps, GardenSpec } from "./gardener.js";
 import { bestNearDuplicate } from "./knowledge-dedup.js";
 import { readOpsCatalogSnapshotAsync, type OpsCatalogApi } from "./ops-catalog-source.js";
@@ -64,6 +64,8 @@ export interface PlanGardenOps {
   land: (inputs: readonly TaskFileInput[], pin: string) => void;
   /** Every id `refs/rmd-id/` holds, so a reserved, unfiled id is not called unknown; undefined when it cannot be read. */
   reservedIds?: () => Promise<ReadonlySet<string> | undefined>;
+  /** W1-T15406: the branch `land` files from, so a new record's id is reserved against it; undefined with no destination. */
+  landingBranch?: () => string | undefined;
 }
 
 export interface PlanInventory {
@@ -542,5 +544,10 @@ export function productionPlanGardenOps(o: ProductionPlanGardenOpsOptions): Plan
     }));
   };
   // A landing's failure is logged where it happens, so waiting on the landings never throws.
-  return { read, land, reservedIds, settled: async () => void (await Promise.all(landings.splice(0))) };
+  const landingBranch = (): string | undefined => {
+    const destination = planDestinationRepository(o.stateDir);
+    return destination.outcome === "named"
+      ? landingIdentity({ family: "task-files", targetRepository: { owner: destination.owner, repo: destination.repo } }).branch : undefined;
+  };
+  return { read, land, reservedIds, landingBranch, settled: async () => void (await Promise.all(landings.splice(0))) };
 }

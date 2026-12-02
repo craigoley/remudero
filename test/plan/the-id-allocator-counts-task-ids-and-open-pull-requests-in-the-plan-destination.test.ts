@@ -57,11 +57,11 @@ if(req.defaultPr)delete deps.destinationPrFetch;
 if(req.reserve)deps.reserver=reservations.gitRemoteRefReserver({run:mod.gitRunAdapter(runGit),filingBranch:'fixture-plan'});
 const {existsSync}=await import('node:fs');let asyncTicks=0;
 const timer=req.observePrivateFetch?setInterval(()=>{if(existsSync(req.observePrivateFetch+'-start')&&!existsSync(req.observePrivateFetch+'-done'))asyncTicks++;},10):undefined;
-let code;try{if(req.learningMode){if(req.learningMode==='mint-refusal'){const mint=mod.ciLearningTaskIdMinter(req.pub,undefined,undefined,{destinationSnapshot:null,destinationFailure:'plan destination is unreadable at fetch'});mint('fixture');code=0;}else if(req.learningMode==='default-command'){code=await mod.ciLearningCommandWithDestination(['--days','0'],deps);}else{code=await mod.ciLearningCommandWithDestination([],deps,(_args,prepared)=>{out.push(JSON.stringify({ids:prepared.destinationSnapshot?.ids??null,failure:prepared.destinationFailure??null}));return 0;});}}else if(req.historyMode){const mint=await(req.historyMode==='async'?mod.mintNextTaskIdWithHistoryAsync:mod.mintNextTaskIdWithHistory)({planPath:req.pub+'/plan/tasks.yaml',repoRoot:req.pub,openPrTexts:()=>[],destination:deps});out.push(mint.id);code=0;}else code=await mod.nextTaskIdCommand(req.flags??['--no-reserve'],{},deps);}catch(error){err.push(error.message);code=2;}finally{if(timer)clearInterval(timer);}
+let code;try{if(req.learningMode){if(req.learningMode==='split'){const mint=await mod.prepareGardenTaskIdMinter(req.pub,undefined,deps,{pollIntervalMs:()=>30000});out.push(mint('fixture-split-landing'));code=0;}else if(req.learningMode==='mint-refusal'){const mint=mod.ciLearningTaskIdMinter(req.pub,undefined,undefined,{destinationSnapshot:null,destinationFailure:'plan destination is unreadable at fetch'});mint('fixture');code=0;}else if(req.learningMode==='default-command'){code=await mod.ciLearningCommandWithDestination(['--days','0'],deps);}else{code=await mod.ciLearningCommandWithDestination([],deps,(_args,prepared)=>{out.push(JSON.stringify({ids:prepared.destinationSnapshot?.ids??null,failure:prepared.destinationFailure??null}));return 0;});}}else if(req.historyMode){const mint=await(req.historyMode==='async'?mod.mintNextTaskIdWithHistoryAsync:mod.mintNextTaskIdWithHistory)({planPath:req.pub+'/plan/tasks.yaml',repoRoot:req.pub,openPrTexts:()=>[],destination:deps});out.push(mint.id);code=0;}else code=await mod.nextTaskIdCommand(req.flags??['--no-reserve'],{},deps);}catch(error){err.push(error.message);code=2;}finally{if(timer)clearInterval(timer);}
 process.stdout.write(JSON.stringify({code,out,err,calls,asyncTicks})+'\n');
 `;
 interface FixturePull { body: string; head: { ref: string }; created_at: string; state: string; }
-interface CaseOptions { auditPulls?: FixturePull[]; flags?: string[]; reserve?: boolean; prTexts?: string[]; prPages?: string[][]; prFailure?: boolean; fetchFailure?: boolean; defaultGit?: boolean; defaultPr?: boolean; observePrivateFetch?: string; gitBin?: string; historyMode?: "async" | "sync"; learningMode?: "observe" | "default-command" | "mint-refusal"; }
+interface CaseOptions { auditPulls?: FixturePull[]; flags?: string[]; reserve?: boolean; prTexts?: string[]; prPages?: string[][]; prFailure?: boolean; fetchFailure?: boolean; defaultGit?: boolean; defaultPr?: boolean; observePrivateFetch?: string; gitBin?: string; historyMode?: "async" | "sync"; learningMode?: "observe" | "default-command" | "mint-refusal" | "split"; }
 function invoke(f: ReturnType<typeof fixture>, options: CaseOptions = {}) {
   const r = spawnSync(process.execPath, ["--enable-source-maps", "--import", import.meta.resolve("tsx"), "--input-type=module", "--eval", CHILD], {
     cwd: REPO_ROOT, encoding: "utf8", timeout: 60_000, maxBuffer: 4 * 1024 * 1024,
@@ -275,4 +275,16 @@ test("W1-T12206 criterion 4: a learning report's deferred failure stops its mint
   const f = fixture(t); const r = invoke(f, { learningMode: "mint-refusal" });
   assert.equal(r.code, 2); assert.match(r.err.join("\n"), /destination is unreadable at fetch/);
   assert.deepEqual(r.calls, []); assert.deepEqual(r.out, []);
+});
+
+test("W1-T15406: the prepared split minter reserves above destination ids and fails closed when that read fails", (t) => {
+  const f = fixture(t);
+  const refused = invoke(f, { learningMode: "split", fetchFailure: true });
+  assert.deepEqual(refused.err, ["plan destination is unreadable at fetch"]);
+  assert.equal(f.origin.git("for-each-ref", "--format=%(refname)", "refs/rmd-id/"), "");
+
+  const reserved = invoke(f, { learningMode: "split", prTexts: ["W1-T201"] });
+  assert.equal(reserved.code, 0, reserved.err.join("\n"));
+  assert.deepEqual(reserved.out, ["W1-T202"]);
+  assert.match(f.origin.git("log", "-1", "--format=%B", "refs/rmd-id/W1-T202"), /fixture-split-landing/);
 });

@@ -1150,10 +1150,10 @@ export interface OpenWeightContextWindow {
 export const OPENWEIGHT_CONTEXT_WINDOWS: Readonly<Record<string, OpenWeightContextWindow>> = {
   // Microsoft Learn: models sold directly by Azure, read 2026-10-27.
   "DeepSeek-V4-Flash": { totalTokens: 1_000_000, readAt: "2026-10-27" },
-  // Third-party figure; the V4.1 window is unconfirmed on Azure.
-  "DeepSeek-V4.1-Flash": { totalTokens: 1_000_000, readAt: "2026-10-27" },
   // Microsoft Learn: Kimi-K2.6 context window, read 2026-10-27.
   "Kimi-K2.6": { totalTokens: 262_144, readAt: "2026-10-27" },
+  // Foundry catalog: Kimi-K3.1-Pro (Direct from Azure, version 2026-11-04) context window 1,048,576, read 2026-12-01.
+  "Kimi-K3.1-Pro": { totalTokens: 1_048_576, readAt: "2026-12-01" },
   "claude-haiku-5-5": { totalTokens: 1_000_000, readAt: "2026-10-07" },
   "gpt-oss-120b": { totalTokens: 131_072, readAt: "2026-09-15" },
   "gpt-5-nano": { totalTokens: 272_000, readAt: "2026-09-15" },
@@ -1166,11 +1166,9 @@ export const OPENWEIGHT_CONTEXT_WINDOWS: Readonly<Record<string, OpenWeightConte
   // Azure's 922K input limit is lower than the combined window; reserve 8K for output.
   "gpt-6-luna": { totalTokens: 922_000, readAt: "2026-09-24" },
   "gpt-6.1-sol": { totalTokens: 922_000, readAt: "2026-10-02" },
-  // A DELIBERATE FLOOR, NOT A MEASURED CEILING (the gpt-5.6 precedent above): no Microsoft Learn input
-  // limit was read for 6.2 Sol (2026-11-18), and its long-context rates are unread too. A prompt above
-  // 128K tokens refuses pre-transport for this deployment and the row falls through to gpt-6.1-sol.
-  // Raise it only when the limit is read AND the long-context rate is priced.
-  "gpt-6.2-sol": { totalTokens: 128_000, readAt: "2026-11-18" },
+  // Microsoft Learn, models sold directly by Azure (updated 2026-11-24): 1,050,000 total, 922,000 input,
+  // 128,000 output; its long-context rates are priced from the Microsoft meters below (W1-T15601).
+  "gpt-6.2-sol": { totalTokens: 922_000, readAt: "2026-12-01" },
   // Terra metadata (2026-10-27): 922K input, conservatively leaving room for output as above.
   // https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure#gpt-61
   "gpt-6.1-terra": { totalTokens: 922_000, readAt: "2026-10-27" },
@@ -4476,17 +4474,21 @@ export const OPENWEIGHT_PRICES: Readonly<Record<string, OpenWeightPrice>> = {
     inputUsdPerMillion: 0.19, outputUsdPerMillion: 0.51, cachedInputUsdPerMillion: 0.028,
     reservationInputUsdPerMillion: 0.19, readAt: "2026-10-27",
   },
-  // Azure Retail Prices API: Azure Deepseek Models / V4.1 Flash Input/Output/cached Glbl 1M
-  // Tokens, effective 2026-10-01; the same conservative cache reservation applies.
-  "DeepSeek-V4.1-Flash": {
-    inputUsdPerMillion: 0.30, outputUsdPerMillion: 1.20, cachedInputUsdPerMillion: 0.006,
-    reservationInputUsdPerMillion: 0.30, readAt: "2026-10-27",
-  },
+  // DeepSeek-V4.1-Flash was REMOVED from every cash table (W1-T15593): Microsoft retires the preview on
+  // 2026-12-15 with no replacement (model retirement schedule, read 2026-12-01). Its meter stem in
+  // cash-invoice-reconcile.ts is inert: the reconciler reads it only for a deployment the price table names.
   // Azure Retail Prices API: Azure Kimi / K2.6 Thinking Inp/Outp glbl Tokens, effective
   // 2026-05-01; K2.6 cached glbl Tokens effective 2026-07-01. Reserve full input rate.
   "Kimi-K2.6": {
     inputUsdPerMillion: 0.95, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 0.16,
     reservationInputUsdPerMillion: 0.95, readAt: "2026-10-27",
+  },
+  // Azure Retail Prices API: Azure Kimi / Kimi 3.1 Pro Inp Glbl, Kimi 3.1 Pro Outp Glbl, Kimi 3.1 Cached Inp Glbl
+  // 1M Tokens, effective 2026-11-01, read 2026-12-01 (the Direct-from-Azure family that bills K2.6, not the
+  // Fireworks or Baseten listings). Reserve the full input rate, as for every open-weight arm.
+  "Kimi-K3.1-Pro": {
+    inputUsdPerMillion: 2.3, outputUsdPerMillion: 11.5, cachedInputUsdPerMillion: 0.23,
+    reservationInputUsdPerMillion: 2.3, readAt: "2026-12-01",
   },
   "claude-haiku-5-5": FOUNDRY_HAIKU_PRICE,
   // Azure serverless published rate. These are the two numbers this adapter has always used;
@@ -4517,11 +4519,10 @@ export const OPENWEIGHT_PRICES: Readonly<Record<string, OpenWeightPrice>> = {
       cachedInputUsdPerMillion: 0.2, cacheWriteUsdPerMillion: 5, reservationInputUsdPerMillion: 5 },
     readAt: "2026-10-02",
   },
-  // GPT-6.2 Sol: $2 input, $0.10 cached input, $10 output (OpenAI announcement, 2026-11-17). THE GAP:
-  // no Microsoft Global Standard cache-write rate, long-context threshold or long-context rate was read
-  // for 6.2 (no cash key on a worker), so cache write and the long-context rates reuse 6.1 Sol's and
-  // threshold -1 reserves EVERY request at the long-context rate, as the Terra row does -- overbilling,
-  // never underbilling. Replace with Microsoft's figures when an operator reads them.
+  // Azure Retail Prices API, product "Azure OpenAI GPT6", Global Standard, effective 2026-11-01, read on the
+  // host 2026-12-01: short context input 2, cached 0.10, output 10, cache write 2.50; long context input 4,
+  // cached 0.20, output 15, cache write 5 (per 1M). No meter states the long-context threshold, so -1 still
+  // reserves EVERY request at the long-context rate, as the Terra row does -- overbilling, never underbilling.
   "gpt-6.2-sol": {
     unbilledAzureOpenAi429: true,
     inputUsdPerMillion: 2, outputUsdPerMillion: 10, cachedInputUsdPerMillion: 0.1, cacheWriteUsdPerMillion: 2.5,
@@ -4614,7 +4615,6 @@ export const FOUNDRY_CLAUDE_DAILY_CAP_USD = { normal: 5, squeezed: 10 } as const
 export const OPENWEIGHT_RESPONSE_FORMATS: Readonly<Record<string, readonly string[]>> = {
   // Clean json_object measured on the adapter's Azure route; Kimi remains undeclared.
   "DeepSeek-V4-Flash": ["json_object"],
-  "DeepSeek-V4.1-Flash": ["json_object"],
   "gpt-6.1-sol": ["json_object"],
 };
 
@@ -4622,8 +4622,9 @@ export const OPENWEIGHT_RESPONSE_FORMATS: Readonly<Record<string, readonly strin
  *  admitted efforts enable it. Measured 2026-10-27; Kimi admits no effort parameter. */
 export const OPENWEIGHT_REASONING_EFFORTS: Readonly<Record<string, readonly string[]>> = {
   "DeepSeek-V4-Flash": ["low", "medium", "high"],
-  "DeepSeek-V4.1-Flash": ["low", "medium", "high"],
   "Kimi-K2.6": [],
+  // Measured 2026-12-01: the Responses route refuses every reasoning.effort, as for K2.6.
+  "Kimi-K3.1-Pro": [],
 };
 
 /** Raised INSTEAD of sending a structured-output request a deployment cannot honour. Thrown before
@@ -4662,8 +4663,9 @@ export function openWeightResponseFormatField(
 export const OPENWEIGHT_TEMPERATURE: Readonly<Record<string, number | null>> = {
   // All three accepted temperature: 0 on the adapter's route, measured 2026-10-27.
   "DeepSeek-V4-Flash": 0,
-  "DeepSeek-V4.1-Flash": 0,
   "Kimi-K2.6": 0,
+  // Kimi-K3.1-Pro accepted temperature 0 with a correct tool call, measured 2026-12-01.
+  "Kimi-K3.1-Pro": 0,
   "claude-haiku-5-5": null,
   "gpt-oss-120b": 0,
   "gpt-5-nano": null,

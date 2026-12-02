@@ -13,6 +13,13 @@ import {
 import { withGhShim } from "#test/helpers/gh-shim.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 const run = promisify(execFile);
 const HEAD = "a".repeat(40);
 const PR = 2517;
@@ -21,7 +28,7 @@ const PR_URL = `https://github.com/fixture/console/pull/${PR}`;
 function heldView(): OpenPrView {
   return {
     prNumber: PR, prUrl: PR_URL, isDependabot: true, headSha: HEAD, reviewState: "none", checksState: "green",
-    unmetCriteria: [], priorStrikes: 0, lastActivityAt: "2026-11-15T01:44:21Z", autoMergeArmed: false,
+    unmetCriteria: [], priorStrikes: 0, lastActivityAt: clockAt(1 * HOUR_MS + 44 * MINUTE_MS + 21000), autoMergeArmed: false,
     mergeable: true, mergeState: "clean", mergeableState: "clean",
     checkStates: [
       { name: "ci-gate", status: "COMPLETED", conclusion: "SUCCESS" },
@@ -37,7 +44,7 @@ function fixture(scope: TestContext, judge: () => Promise<string> | string = () 
   const unexpected = () => { assert.fail("only the dependency lane may act in this fixture"); };
   let calls = 0;
   const deps: SweepDeps = {
-    ledgerPath, runId: "SWEEP-dep-hold-dedup", now: () => Date.parse("2026-11-15T12:00:00Z"),
+    ledgerPath, runId: "SWEEP-dep-hold-dedup", now: () => Date.parse(clockAt(12 * HOUR_MS)),
     arm: unexpected, close: unexpected, dispatchFix: unexpected, escalate: unexpected,
     depReview: async () => { calls++; return judge(); },
   };
@@ -196,7 +203,7 @@ for (const [what, change] of NO_DIGEST) {
 }
 
 test("W1-T12951: the view producer keeps check states for Dependabot PRs only", () => {
-  const rollup = [{ name: "ci-gate", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-11-15T01:00:00Z" }];
+  const rollup = [{ name: "ci-gate", status: "COMPLETED", conclusion: "SUCCESS", startedAt: clockAt(1 * HOUR_MS) }];
   assert.deepEqual(dependabotCheckStates(true, rollup),
     [{ name: "ci-gate", context: undefined, status: "COMPLETED", conclusion: "SUCCESS", state: undefined }]);
   assert.equal(dependabotCheckStates(false, rollup), undefined);

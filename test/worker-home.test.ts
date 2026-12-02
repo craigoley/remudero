@@ -12,6 +12,7 @@ import fs, {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -42,6 +43,7 @@ import {
   workerCredentialFilePath,
   assertWorkerCredentialFile,
   workerKeychainPaths,
+  workerClaudeStoreEnv,
 } from "#src/lib/worker-home.js";
 
 function tmp(): string {
@@ -63,7 +65,8 @@ test("workerHomePlan: every rc file lives under the INJECTED workerHome, never r
 });
 
 test("workerHomePlan: symlinks map each ALLOWLISTED path from the real HOME into the redirected HOME", () => {
-  const plan = workerHomePlan({ workerHome: "/scratch/worker-home", realHome: "/Users/operator" });
+  // W1-T15510: the whole `.claude` slot is granted on darwin; off darwin only `.claude/projects` is.
+  const plan = workerHomePlan({ workerHome: "/scratch/worker-home", realHome: "/Users/operator", platform: "darwin" });
   assert.equal(plan.symlinks.length, WORKER_HOME_SYMLINKS.length);
   const byRel = Object.fromEntries(plan.symlinks.map((s) => [s.from.replace("/scratch/worker-home/", ""), s]));
   assert.equal(byRel[".claude"].to, "/Users/operator/.claude");
@@ -209,7 +212,8 @@ test("materializeWorkerHome: the auth-path symlinks (.claude, .gitconfig) resolv
     writeFileSync(join(realHome, ".config", "gh", "hosts.yml"), "github.com: {}\n");
     writeFileSync(join(realHome, ".gitconfig"), "[user]\n\tname = Test\n");
 
-    materializeWorkerHome({ workerHome, realHome });
+    // W1-T15510: darwin keeps the whole `.claude` link; the private Linux slot is pinned in test/worker/spawn/.
+    materializeWorkerHome({ workerHome, realHome, platform: "darwin" });
 
     for (const rel of [".claude", ".gitconfig"]) {
       const from = join(workerHome, rel);
@@ -248,7 +252,7 @@ test("materializeWorkerHome: idempotent across repeated spawns in the same run �
     materializeWorkerHome({ workerHome, realHome });
     assert.doesNotThrow(() => materializeWorkerHome({ workerHome, realHome }));
     assert.equal(readFileSync(join(workerHome, ".bashrc"), "utf8"), "");
-    assert.ok(lstatSync(join(workerHome, ".claude")).isSymbolicLink());
+    assert.ok(lstatSync(join(workerHome, ".claude", "projects")).isSymbolicLink());
   } finally {
     rmSync(workerHome, { recursive: true, force: true });
     rmSync(realHome, { recursive: true, force: true });
@@ -264,7 +268,7 @@ test("materializeWorkerHome: self-heals a symlink pointing at a STALE real-HOME 
     symlinkSync(staleTarget, join(workerHome, ".claude")); // pre-existing, wrong target
     mkdirSync(join(realHome, ".claude"), { recursive: true });
 
-    materializeWorkerHome({ workerHome, realHome });
+    materializeWorkerHome({ workerHome, realHome, platform: "darwin" });
 
     assert.equal(readlinkSync(join(workerHome, ".claude")), join(realHome, ".claude"), "must repoint at the current real HOME");
   } finally {
@@ -325,6 +329,8 @@ test("an emptied shared credential store heals from a usable owner credential", 
     const store = SHARED(realHome);
     mkdirSync(store, { recursive: true, mode: 0o700 });
     writeFileSync(join(store, ".credentials.json"), EMPTIED);
+    // W1-T15586: the owner login was rewritten after the store was cleared (a fresh sign-in), so it may heal it.
+    utimesSync(join(store, ".credentials.json"), new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
     assert.equal(seedClaudeFleetCredentials({ realHome }), "healed");
     assert.equal(readFileSync(join(store, ".credentials.json"), "utf8"), USABLE("owner"));
     assert.equal(statSync(join(store, ".credentials.json")).mode & 0o777, 0o600);
@@ -450,8 +456,9 @@ test("the seed is invoked before materializeWorkerHome on the spawn path", async
       providerRouting: {
         spawnCodex: async ({ workerHome }) => {
           spawned = true;
-          assert.equal(readlinkSync(join(workerHome, ".claude")), SHARED(realHome));
-          assert.equal(readFileSync(join(workerHome, ".claude", ".credentials.json"), "utf8"), USABLE("token"));
+          // W1-T15510: the slot is private; only the provisioned store's `projects/` is linked into it.
+          assert.equal(readlinkSync(join(workerHome, ".claude", "projects")), join(SHARED(realHome), "projects"));
+          assert.equal(readFileSync(join(SHARED(realHome), ".credentials.json"), "utf8"), USABLE("token"));
           assert.equal(existsSync(join(workerHome, ".claude", "settings.json")), false);
           return { text: "ok", model: "codex", provider: "codex" } as never;
         },
@@ -483,17 +490,18 @@ test("W1-T505: the narrowed grant still resolves a readable credential", () => {
     // The operator's real .claude also exists, to prove the narrowed sibling wins.
     mkdirSync(join(realHome, ".claude"), { recursive: true });
 
-    materializeWorkerHome({ workerHome, realHome });
+    const plan = materializeWorkerHome({ workerHome, realHome });
 
-    const credPath = join(workerHome, ".claude", ".credentials.json");
+    // W1-T15510: the CLI reads the credential from the directory CLAUDE_SECURESTORAGE_CONFIG_DIR names.
+    const credPath = join(workerClaudeStoreEnv(plan).CLAUDE_SECURESTORAGE_CONFIG_DIR, ".credentials.json");
     assert.equal(
       readFileSync(credPath, "utf8"),
       '{"claudeAiOauth":{"accessToken":"x"}}',
-      "the credential must be readable through the redirected HOME's .claude slot",
+      "the credential must be readable from the store the worker env names",
     );
     assert.equal(
-      readlinkSync(join(workerHome, ".claude")),
-      credOnlyDir,
+      readlinkSync(join(workerHome, ".claude", "projects")),
+      join(credOnlyDir, "projects"),
       "the .claude slot must resolve to the credential-only sibling, not the operator's whole .claude",
     );
   } finally {
@@ -516,7 +524,8 @@ test("W1-T505: a narrowed worker home cannot reach projects history or settings"
 
     materializeWorkerHome({ workerHome, realHome });
 
-    assert.equal(existsSync(join(workerHome, ".claude", "projects")), false, "projects/ must not be reachable");
+    assert.equal(realpathSync(join(workerHome, ".claude", "projects")), realpathSync(join(credOnlyDir, "projects")),
+      "the operator's projects/ must not be reachable: only the narrowed store's own transcripts are");
     assert.equal(existsSync(join(workerHome, ".claude", "history.jsonl")), false, "history.jsonl must not be reachable");
     assert.equal(existsSync(join(workerHome, ".claude", "settings.json")), false, "settings.json must not be reachable");
   } finally {
@@ -536,12 +545,12 @@ test("W1-T505: an absent credential-only directory falls back rather than refusi
 
     assert.doesNotThrow(() => materializeWorkerHome({ workerHome, realHome }), "a missing narrowed dir must not refuse to spawn");
 
-    const claudeLink = join(workerHome, ".claude");
+    const claudeLink = join(workerHome, ".claude", "projects");
     assert.ok(lstatSync(claudeLink).isSymbolicLink(), "the worker still gets a .claude grant");
     assert.equal(
       readlinkSync(claudeLink),
-      join(realHome, ".claude"),
-      "falls back to today's wholesale grant when the narrowed sibling is absent",
+      join(realHome, ".claude", "projects"),
+      "falls back to the real .claude store when the narrowed sibling is absent",
     );
   } finally {
     rmSync(workerHome, { recursive: true, force: true });
@@ -557,12 +566,12 @@ test("W1-T505: the narrowed grant is writable not read only", () => {
     mkdirSync(credOnlyDir, { recursive: true });
     writeFileSync(join(credOnlyDir, ".credentials.json"), "{}");
 
-    materializeWorkerHome({ workerHome, realHome });
+    const plan = materializeWorkerHome({ workerHome, realHome });
 
     // The token self-refreshes and is rewritten IN PLACE (deploy/host-update.sh's own
-    // rationale) — a write through the redirected HOME's slot must land on the real
+    // rationale) — a write to the store the worker env names (W1-T15510) must land on the real
     // credential-only sibling, which only holds if the grant is read-write, not `:ro`.
-    writeFileSync(join(workerHome, ".claude", ".credentials.json"), '{"refreshed":true}');
+    writeFileSync(join(workerClaudeStoreEnv(plan).CLAUDE_SECURESTORAGE_CONFIG_DIR, ".credentials.json"), '{"refreshed":true}');
     assert.equal(
       readFileSync(join(credOnlyDir, ".credentials.json"), "utf8"),
       '{"refreshed":true}',
@@ -953,7 +962,7 @@ test("materializeWorkerHome: a worker home OUTSIDE every git work tree materiali
     for (const rc of WORKER_HOME_RC_FILES) {
       assert.equal(readFileSync(join(workerHome, rc), "utf8"), "", `${rc} still materializes empty`);
     }
-    assert.ok(lstatSync(join(workerHome, ".claude")).isSymbolicLink(), "the existing grants still materialize");
+    assert.ok(lstatSync(join(workerHome, ".claude", "projects")).isSymbolicLink(), "the existing grants still materialize");
     // the sibling shape is unchanged: workerHome sits BESIDE workerHomeRoot, never nested under it.
     assert.equal(dirname(workerHome), dirname(workerHomeRoot));
   } finally {
@@ -1093,8 +1102,8 @@ test("Linux credential preflight reads the same narrowed store the real worker H
     writeFileSync(join(realHome, ".claude", ".credentials.json"), "broken parent", { mode: 0o600 });
     const narrowed = join(realHome, ".claude-fleet", ".credentials.json");
     writeFileSync(narrowed, JSON.stringify({ claudeAiOauth: { accessToken: "fixture-access", refreshToken: "fixture-refresh", expiresAt: 123 } }), { mode: 0o600 });
-    materializeWorkerHome({ realHome, workerHome });
-    assert.equal(realpathSync(join(workerHome, ".claude", ".credentials.json")), narrowed);
+    const plan = materializeWorkerHome({ realHome, workerHome });
+    assert.equal(realpathSync(join(workerClaudeStoreEnv(plan).CLAUDE_SECURESTORAGE_CONFIG_DIR, ".credentials.json")), narrowed);
     assert.equal(workerCredentialFilePath(realHome), narrowed);
     assert.equal(assertWorkerCredentialFile(workerCredentialFilePath(realHome), undefined, undefined), 123);
     writeFileSync(narrowed, "broken worker credential");
@@ -1122,10 +1131,11 @@ test("an explicitly shared Claude child owns every worker grant and preserves ol
     assert.equal(workerCredentialFilePath(realHome), join(shared, ".credentials.json"));
     const workerHome = join(root, "worker");
     const plan = materializeWorkerHome({ workerHome, realHome });
-    assert.equal(realpathSync(join(workerHome, ".claude")), realpathSync(shared));
+    assert.equal(realpathSync(join(workerHome, ".claude", "projects")), realpathSync(join(shared, "projects")));
+    assert.equal(plan.claudeSecureStorageDir, shared);
     assert.equal(readFileSync(join(old, ".credentials.json"), "utf8"), oldRaw);
     assert.equal(readFileSync(join(shared, ".credentials.json"), "utf8"), sharedRaw);
-    assert.equal(plan.symlinks.find((grant) => grant.from === join(workerHome, ".claude"))?.to, shared);
+    assert.equal(plan.symlinks.find((grant) => grant.from === join(workerHome, ".claude", "projects"))?.to, join(shared, "projects"));
     assert.equal(existsSync(join(workerHome, ".claude", "rmd-app.pem")), false, "the grant contains no surrounding App key");
     rmSync(old, { recursive: true });
     materializeWorkerHome({ workerHome: join(root, "second-worker"), realHome });

@@ -177,7 +177,9 @@ function decided(assignment: WorkerSelectionAssignment) {
 }
 
 test("W1-T12172 criterion 1: the mounts file names a preferred provider for a worker role, and the committed file names Claude for the reviewer", () => {
-  assert.deepEqual(loadMounts(mountsPath(REPO_ROOT)).capabilities?.rolePreference, { reviewer: "claude" });
+  const table = loadMounts(mountsPath(REPO_ROOT)).capabilities;
+  assert.deepEqual(table?.rolePreference, { reviewer: "claude" });
+  assert.deepEqual(table?.providerPreference, { frontier: "claude", balanced: "codex" });
   assert.ok(COMMITTED_FILE.includes(ROLE_ROW));
 
   const root = mkdtempSync(join(tmpdir(), "rmd-role-preference-"));
@@ -188,7 +190,7 @@ test("W1-T12172 criterion 1: the mounts file names a preferred provider for a wo
     };
     const committed = load("committed.yaml", COMMITTED).capabilities;
     assert.deepEqual(committed?.rolePreference, { reviewer: "claude" });
-    assert.deepEqual(committed?.providerPreference, { frontier: "claude", economy: "claude" }, "the capability preference is unchanged");
+    assert.deepEqual(committed?.providerPreference, { frontier: "claude" }, "the fixture strips only the balanced preference");
     assert.ok(COMMITTED.includes(ROLE_ROW));
     assert.deepEqual(load("codex.yaml", COMMITTED.replace("    reviewer: claude\n", "    reviewer: codex\n")).capabilities?.rolePreference,
       { reviewer: "codex" });
