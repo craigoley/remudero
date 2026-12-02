@@ -22,6 +22,13 @@ import { fixedClock } from "#src/lib/clock.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 const OWNER = "craigoley";
 const CLOCK = fixedClock(Date.UTC(2026, 10, 18, 12, 0, 0));
 const FB_ID = "fb-1795000000000-a1b2c3";
@@ -91,7 +98,7 @@ function root(t: TestContext, feedback = false) {
     const inboxRoot = tmp(t, "inbox");
     mkdirSync(join(dir, "plan", "feedback"), { recursive: true });
     writeFileSync(join(dir, "plan", "feedback", `${FB_ID}.yaml`), stringifyYaml({
-      id: FB_ID, ts: "2026-11-18T00:00:00.000Z", raw: "the copy reads wrong", attachments: [], origin: "cli",
+      id: FB_ID, ts: clockAt(0), raw: "the copy reads wrong", attachments: [], origin: "cli",
       status: "grilling", reply_to: null, proposal_pr: null, summary: null, answered_by: null,
     }));
     deps.feedback = { root: dir, inboxRoot, feedbackLand: {} };
@@ -109,7 +116,7 @@ function root(t: TestContext, feedback = false) {
 
 const NOTHING_NEW = (): CommentsSinceRead => ({ issueNumbers: [] });
 const FIRST = (value: string | undefined): CommentsSinceRead =>
-  value === undefined ? { newestUpdatedAt: "2026-11-18T09:00:00Z" } : { issueNumbers: [] };
+  value === undefined ? { newestUpdatedAt: clockAt(9 * HOUR_MS) } : { issueNumbers: [] };
 
 test("W1-T13710 criterion 1: a later walk does not read an unnamed issue whose count is unchanged, with the same rows", async t => {
   const world = (): World => ({
@@ -147,8 +154,8 @@ test("W1-T13710 criterion 2: an issue the since read names is read again, and an
   });
   const skippingWorld = make();
   const controlWorld = make();
-  const skipping = gateway(skippingWorld, value => value === undefined ? { newestUpdatedAt: "2026-11-18T09:00:00Z" }
-    : { issueNumbers: [201, 202, 204, 999], newestUpdatedAt: "2026-11-18T09:10:00Z" });
+  const skipping = gateway(skippingWorld, value => value === undefined ? { newestUpdatedAt: clockAt(9 * HOUR_MS) }
+    : { issueNumbers: [201, 202, 204, 999], newestUpdatedAt: clockAt(9 * HOUR_MS + 10 * MINUTE_MS) });
   const control = gateway(controlWorld);
   const a = root(t);
   const b = root(t);
@@ -180,7 +187,7 @@ test("W1-T13710 criterion 3: a walk with no kept read, a changed count or a fail
   let named: number[] = [];
   const g = gateway(world, value => {
     if (fail) throw new Error("fixture: the since read failed");
-    return { issueNumbers: named, newestUpdatedAt: value ?? "2026-11-18T09:00:00Z" };
+    return { issueNumbers: named, newestUpdatedAt: value ?? clockAt(9 * HOUR_MS) };
   });
   const r = root(t);
   await r.walk(g.g);
@@ -211,11 +218,11 @@ test("W1-T13710 criterion 3: a walk with no kept read, a changed count or a fail
   let firstFails = true;
   const noSince = gateway({ issues: [issue(321, 1)], comments: new Map([[321, [c(21)]]]) }, () => {
     if (firstFails) { firstFails = false; throw new Error("fixture: the first since read failed"); }
-    return { issueNumbers: [], newestUpdatedAt: "2026-11-18T09:00:00Z" };
+    return { issueNumbers: [], newestUpdatedAt: clockAt(9 * HOUR_MS) };
   });
   const rs = root(t);
   for (let i = 0; i < 3; i++) await rs.walk(noSince.g);
-  assert.deepEqual(noSince.sinceArgs, [undefined, undefined, "2026-11-18T09:00:00Z"]);
+  assert.deepEqual(noSince.sinceArgs, [undefined, undefined, clockAt(9 * HOUR_MS)]);
   assert.deepEqual(noSince.commentReads, [[321], [321], []], "a walk with no stored since reads every issue");
 
   // The real gateway: a since read it cannot parse rejects, and that walk reads every issue.
@@ -226,7 +233,7 @@ test("W1-T13710 criterion 3: a walk with no kept read, a changed count or a fail
   const real = ghEscalationAnswerGateway("o", "r", async args => {
     sent.push(args[1]);
     if (args[1].includes("issues?labels=")) return list;
-    if (args[1].includes("issues/comments?sort=updated")) return JSON.stringify([{ updated_at: "2026-11-18T09:00:00Z", issue_url: "x" }]);
+    if (args[1].includes("issues/comments?sort=updated")) return JSON.stringify([{ updated_at: clockAt(9 * HOUR_MS), issue_url: "x" }]);
     if (args[1].includes("issues/comments?since=")) return sinceAnswer;
     return JSON.stringify([{ id: 9, body: "  ", author_association: "OWNER", user: { login: OWNER, type: "User" } }]);
   });
@@ -234,10 +241,10 @@ test("W1-T13710 criterion 3: a walk with no kept read, a changed count or a fail
   const rr = root(t);
   await rr.walk(real);
   assert.equal(perIssue(), 2);
-  for (const bad of ['{"message":"Bad credentials"}', JSON.stringify([{ updated_at: "2026-11-18T09:01:00Z" }]),
+  for (const bad of ['{"message":"Bad credentials"}', JSON.stringify([{ updated_at: clockAt(9 * HOUR_MS + 1 * MINUTE_MS) }]),
     JSON.stringify([{ issue_url: "https://api.github.com/repos/o/r/issues/311" }]), "[{"]) {
     sinceAnswer = bad;
-    await assert.rejects(async () => real.listCommentsSince!("2026-11-18T09:00:00Z"));
+    await assert.rejects(async () => real.listCommentsSince!(clockAt(9 * HOUR_MS)));
     const before = perIssue();
     await rr.walk(real);
     assert.equal(perIssue() - before, 2, `a since read of ${bad} reads every issue`);
@@ -250,8 +257,8 @@ test("W1-T13710 criterion 3: a walk with no kept read, a changed count or a fail
 
 test("W1-T13710 criterion 4: the since comes only from updated_at values GitHub gave, never from the host clock", async t => {
   const answers: (CommentsSinceRead | Error)[] = [
-    { newestUpdatedAt: "2026-11-18T09:00:00Z" }, { issueNumbers: [] },
-    { issueNumbers: [401], newestUpdatedAt: "2026-11-18T09:30:00Z" }, new Error("fixture: read failed"), { issueNumbers: [] },
+    { newestUpdatedAt: clockAt(9 * HOUR_MS) }, { issueNumbers: [] },
+    { issueNumbers: [401], newestUpdatedAt: clockAt(9 * HOUR_MS + 30 * MINUTE_MS) }, new Error("fixture: read failed"), { issueNumbers: [] },
   ];
   const g = gateway({ issues: [issue(401, 1)], comments: new Map([[401, [strangerComment(1, "x")]]]) }, () => {
     const next = answers.shift()!;
@@ -260,39 +267,39 @@ test("W1-T13710 criterion 4: the since comes only from updated_at values GitHub 
   });
   const r = root(t);
   for (let i = 0; i < 5; i++) await r.walk(g.g);
-  assert.deepEqual(g.sinceArgs, [undefined, "2026-11-18T09:00:00Z", "2026-11-18T09:00:00Z", "2026-11-18T09:30:00Z",
-    "2026-11-18T09:30:00Z"], "an empty or failed read keeps the previous since");
+  assert.deepEqual(g.sinceArgs, [undefined, clockAt(9 * HOUR_MS), clockAt(9 * HOUR_MS), clockAt(9 * HOUR_MS + 30 * MINUTE_MS),
+    clockAt(9 * HOUR_MS + 30 * MINUTE_MS)], "an empty or failed read keeps the previous since");
   assert.ok(!g.sinceArgs.includes(CLOCK.iso()));
 
   // The real gateway: the first read asks GitHub for its newest comment; a since read walks every page.
   const sent: string[][] = [];
   let raw = "";
   const real = ghEscalationAnswerGateway("o", "r", async args => { sent.push(args); return raw; });
-  raw = JSON.stringify([{ updated_at: "2026-11-18T08:59:59Z", issue_url: "https://api.github.com/repos/o/r/issues/7" }]);
-  assert.deepEqual(await real.listCommentsSince!(undefined), { newestUpdatedAt: "2026-11-18T08:59:59Z" });
+  raw = JSON.stringify([{ updated_at: clockAt(8 * HOUR_MS + 59 * MINUTE_MS + 59000), issue_url: "https://api.github.com/repos/o/r/issues/7" }]);
+  assert.deepEqual(await real.listCommentsSince!(undefined), { newestUpdatedAt: clockAt(8 * HOUR_MS + 59 * MINUTE_MS + 59000) });
   assert.deepEqual(sent[0], ["api", "repos/o/r/issues/comments?sort=updated&direction=desc&per_page=1"]);
-  raw = JSON.stringify([{ updated_at: "2026-11-18T09:20:00Z", issue_url: "https://api.github.com/repos/o/r/issues/7" }]) + "\n" +
-    JSON.stringify([{ updated_at: "2026-11-18T09:05:00Z", issue_url: "https://api.github.com/repos/o/r/issues/8" },
-      { updated_at: "2026-11-18T09:40:00Z", issue_url: "https://api.github.com/repos/o/r/issues/9" }]);
-  assert.deepEqual(await real.listCommentsSince!("2026-11-18T08:59:59Z"),
-    { issueNumbers: [7, 8, 9], newestUpdatedAt: "2026-11-18T09:40:00Z" }, "the newest across every page");
-  assert.deepEqual(sent[1], ["api", "repos/o/r/issues/comments?since=2026-11-18T08%3A59%3A59Z&per_page=100", "--paginate"]);
+  raw = JSON.stringify([{ updated_at: clockAt(9 * HOUR_MS + 20 * MINUTE_MS), issue_url: "https://api.github.com/repos/o/r/issues/7" }]) + "\n" +
+    JSON.stringify([{ updated_at: clockAt(9 * HOUR_MS + 5 * MINUTE_MS), issue_url: "https://api.github.com/repos/o/r/issues/8" },
+      { updated_at: clockAt(9 * HOUR_MS + 40 * MINUTE_MS), issue_url: "https://api.github.com/repos/o/r/issues/9" }]);
+  assert.deepEqual(await real.listCommentsSince!(clockAt(8 * HOUR_MS + 59 * MINUTE_MS + 59000)),
+    { issueNumbers: [7, 8, 9], newestUpdatedAt: clockAt(9 * HOUR_MS + 40 * MINUTE_MS) }, "the newest across every page");
+  assert.deepEqual(sent[1], ["api", `repos/o/r/issues/comments?since=${encodeURIComponent(clockAt(((8 * 60 + 59) * 60 + 59) * 1000))}&per_page=100`, "--paginate"]);
   raw = "[]";
-  assert.deepEqual(await real.listCommentsSince!("2026-11-18T09:40:00Z"), { issueNumbers: [], newestUpdatedAt: undefined });
+  assert.deepEqual(await real.listCommentsSince!(clockAt(9 * HOUR_MS + 40 * MINUTE_MS)), { issueNumbers: [], newestUpdatedAt: undefined });
 });
 
 test("W1-T13710 criterion 5: through the real gateway and gh, a walk sends one since read and reads only the edited issue", async t => {
   const dir = tmp(t, "answers");
   const sinceFile = join(dir, "since.json");
   const a501File = join(dir, "501.json");
-  const comment = (id: number, body: string) => ({ id, body, author_association: "OWNER", updated_at: "2026-11-18T08:00:00Z",
+  const comment = (id: number, body: string) => ({ id, body, author_association: "OWNER", updated_at: clockAt(8 * HOUR_MS),
     user: { login: OWNER, type: "User" } });
   writeFileSync(a501File, JSON.stringify([comment(71, "  ")]));
   const list = JSON.stringify([501, 502].map(number => ({ number, html_url: `https://github.com/o/r/issues/${number}`,
     state: "open", title: "q", comments: 1, reactions: { total_count: 0 }, body: renderIssueBody(escalation(`W1-T${number}`)) })));
   const routes: GhShimRoute[] = [
     { when: "issues/comments?since=", stdoutFile: sinceFile },
-    { when: "issues/comments?sort=updated", stdout: JSON.stringify([{ updated_at: "2026-11-18T09:00:00Z",
+    { when: "issues/comments?sort=updated", stdout: JSON.stringify([{ updated_at: clockAt(9 * HOUR_MS),
       issue_url: "https://api.github.com/repos/o/r/issues/999" }]) },
     { when: "issues/501/comments", stdoutFile: a501File },
     { when: "issues/502/comments", stdout: JSON.stringify([comment(72, "retry")]) },
@@ -322,14 +329,14 @@ test("W1-T13710 criterion 5: through the real gateway and gh, a walk sends one s
   writeFileSync(sinceFile, "[]");
   const unchanged = await walk();
   assert.equal(unchanged.since.length, 1, "one since read");
-  assert.ok(unchanged.since[0].includes("since=2026-11-18T09%3A00%3A00Z"), unchanged.since[0]);
+  assert.ok(unchanged.since[0].includes(`since=${encodeURIComponent(clockAt(9 * 60 * 60 * 1000))}`), unchanged.since[0]);
   assert.deepEqual(unchanged.reads, [], "no issue read when nothing changed");
-  writeFileSync(sinceFile, JSON.stringify([{ id: 71, updated_at: "2026-11-18T09:05:00Z",
+  writeFileSync(sinceFile, JSON.stringify([{ id: 71, updated_at: clockAt(9 * HOUR_MS + 5 * MINUTE_MS),
     issue_url: "https://api.github.com/repos/o/r/issues/501" }]));
-  writeFileSync(a501File, JSON.stringify([{ ...comment(71, "abandon"), updated_at: "2026-11-18T09:05:00Z" }]));
+  writeFileSync(a501File, JSON.stringify([{ ...comment(71, "abandon"), updated_at: clockAt(9 * HOUR_MS + 5 * MINUTE_MS) }]));
   const edited = await walk();
   assert.equal(edited.since.length, 1);
-  assert.ok(edited.since[0].includes("since=2026-11-18T09%3A00%3A00Z"), "an empty answer kept the since");
+  assert.ok(edited.since[0].includes(`since=${encodeURIComponent(clockAt(9 * 60 * 60 * 1000))}`), "an empty answer kept the since");
   assert.equal(edited.reads.length, 1);
   assert.ok(edited.reads[0].includes("repos/o/r/issues/501/comments?per_page=100"), edited.reads[0]);
   assert.deepEqual(edited.got.result, { accepted: 1, ignored: 0, unreadable: 0 });

@@ -9,13 +9,20 @@ import { DEFAULT_SWEEP_POLICY, productionFixProgressJudge, runSweep, type OpenPr
 import { appendLedger } from "#src/lib/ledger.js";
 import { readLedgerLines } from "#src/lib/status.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 // W1-T12711: the judge was offered `harness` on every input, and a harness answer without off-host proof results
 // became `unavailable`. The PR held, the next pass asked the same question, and got the same answer.
 
 const TASK = "W1-T12711-FIXTURE";
 const HEAD = "head-12711";
 const PR = 12711;
-const NOW = Date.parse("2026-11-14T12:00:00Z");
+const NOW = Date.parse(clockAt(12 * HOUR_MS));
 const UNCORROBORATED = "harness judgment lacks corroborating off-host proof results";
 const UNPARSEABLE = "absent or unparseable fix progress verdict; re-ask next pass";
 const MOUNT = { model: "test-model", effort: "low", maxTurns: 1, contextBudget: 10000 } as const;
@@ -23,7 +30,7 @@ const MOUNT = { model: "test-model", effort: "low", maxTurns: 1, contextBudget: 
 function pr(): OpenPrView {
   return {
     prNumber: PR, prUrl: `https://github.com/o/r/pull/${PR}`, taskId: TASK, reviewState: "none", checksState: "red",
-    unmetCriteria: [], priorStrikes: 0, lastActivityAt: "2026-11-13T12:00:00Z", headSha: HEAD, autoMergeArmed: false,
+    unmetCriteria: [], priorStrikes: 0, lastActivityAt: clockAt(-1 * DAY_MS + 12 * HOUR_MS), headSha: HEAD, autoMergeArmed: false,
     ciFailures: [{ name: "security-merge-policy", logTail: "policy: the change touches a guarded path" }],
   };
 }

@@ -920,7 +920,6 @@
     "reconcile.commit_store_unreadable",
     "reconcile.commit_store_unwritable",
     "reconcile.unreadable",
-    "redesign.judged",
     "refresh.clearance.closure_unreadable",
     "refresh.clearance.main_tip_unreadable",
     "relay.bad_frame",
@@ -1402,12 +1401,13 @@
     "worktree_retire.would_retire"
   ],
   "recordOnly": {
+    "implement.self_check": "W1-T15527: one evidence row per pre-open reviewer self-check on an implement build (state, uncleared criteria, duration); W1-T15529 will read the durations for the self-check bound.",
+    "plan.not_run": "W1-T15068: the receipt that a plan worker never started (a fleet hold or a retired daemon withheld it), so the lane filed nothing and released its ids. Nothing decides on the row; the next run plans again.",
+    "triage.not_run": "W1-T15068: the receipt that a triage worker never started (a fleet hold or a retired daemon withheld it), so the entry stays new and its claim is released. Nothing decides on the row; the next pass triages the entry again.",
     "sweep.escalation_triage.handoff_retry_failed": "W1-T15408: one evidence row when a retried undo handoff (relabel, comment) is refused again; the owed started receipt stays without a handed_off row, so the next pass retries from the ledger and nothing re-reads this row.",
     "sweep.base_delta_local": "W1-T15390: one evidence row per cut compare list the sweep re-reads from its local checkout (outcome, main, merge base, file count); the replaced list itself feeds the refresh decision, so nothing re-reads the row.",
-    "fix.reproduction_check": "W1-T15206 records the proof-named test outcomes on the round, reviewed and base trees. The round_id joins the check to its fix dispatch for comparison with the next review verdict.",
     "inbox.draft_outbox_flush_deferred": "2026-11-29: the draft rung met a busy registry lock while flushing an earlier pass's receipts; they stay in the outbox for the next pass, so nothing re-reads the row.",
     "flow.snapshot": "W1-T15009: an observation row carrying the numbers of this instance's flow snapshot file, once per pass; the flow allocation (W1-T15010) reads the snapshot files, so nothing re-reads the row yet.",
-    "flow.allocation": "W1-T15010 records the host's proposed worker shares and observed occupancy per instance and lane. Admissions continue to use their existing policies until enforcement lands.",
     "sweep.resequence_close_dropped": "W1-T15185: the receipt for a kept resequence close the reversal dropped because its task has a newer open pull request; the kept file is removed with it, so nothing re-reads the row.",
     "worker.flight_signal.tripped": "W1-T4049: an observe-only mid-run trip of the repetition or error-loop predicate, once per run per predicate; nothing halts or decides on it until its trip precision is measured.",
     "worker.flight_signal.error": "W1-T4049: a diagnostic that a live flight-signal predicate threw; the stream loop carries on, so nothing re-reads the row.",
@@ -1416,6 +1416,7 @@
     "queue_judge.escalation_close_failed": "W1-T14651: a diagnostic for a failed close of a floor escalation; it records the error and the next pass retries the close, so nothing re-reads the row.",
     "dispatch.expedited": "W1-T14654: the expedited start and its lane share; the start marker also supports reading legacy turn history.",
     "dispatch.expedite_yielded": "W1-T15196: the one-lane turn decision and both queue heads' measured waits, recorded for the operator.",
+    "sweep.plan_lane_diff_unread": "W1-T15331: the evidence that a head diff read failed (a timeout or refusal) and whether admission waited for filing evidence or retained the ordinary review lane; the in-memory reading decides, nothing reads the row.",
     "sweep.review_expedited": "W1-T15195: an audit row for each expedited review admission, recording its reason and share of the live review width.",
     "memory.shed": "W1-T15181: an audit row for the operator, one per child the container-shed rung ended, with its outcome; the rung decides from its in-memory episode, so nothing re-reads the row.",
     "memory.shed_held": "W1-T15181: an audit row for the operator, at most one per shed episode, naming the condition missing; nothing decides on it.",
@@ -1481,6 +1482,13 @@
     "sweep.full_tail": "2026-11-29: per-step timings of a full pass from runSweep to the inbox draft rung, for an operator's read of where the pass's end spends its time; no code decides on it.",
     "inbox.drafts_prune_deferred": "2026-11-28: the receipt that the draft rung's orphan prune met a busy proposal registry lock and left the prune to the next pass; the rung goes on drafting, so nothing decides on the row.",
     "wipetest.child_priority_degraded": "The daemon writes this stderr diagnostic when lowering the wipe-test child priority fails. The child still starts, and no controller reads the warning.",
-    "memory_budget.distance_rank_shadow": "W1-T15397: a shadow row naming where the distance-to-merge order would have put a different start at the head of a process's memory admission queue; nothing decides on it until 24 h of rows are compared (W1-T15398)."
+    "memory_budget.distance_rank_shadow": "W1-T15397: a shadow row naming where the distance-to-merge order would have put a different start at the head of a process's memory admission queue; nothing decides on it until 24 h of rows are compared (W1-T15398).",
+    "remote_review.started": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row per admitted review with the measured reading and why headroom admitted it.",
+    "remote_review.held": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row per tick that held, naming the short resource; the next tick re-measures, nothing re-reads the row.",
+    "remote_review.finished": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row per finished review with its outcome and measured cpu and memory; the runner learns cost in memory, not from the row.",
+    "remote_review.failed": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row per review that threw, with the error.",
+    "remote_review.candidates_unread": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row per tick whose candidate read failed; the tick starts nothing.",
+    "remote_review.reviewer_code": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row per move of the runner's checkout to origin/main, with whether npm ci ran.",
+    "remote_review.reviewer_code_unmoved": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row when the checkout could not move to origin/main, with git's error."
   }
 }

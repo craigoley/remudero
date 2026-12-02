@@ -32,6 +32,13 @@ import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 import { runArmedRatchetRejudge, type OpenPrView } from "#test/helpers/sweep-test.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 type Files = Record<string, string>;
 
 const OWNER = "o";
@@ -246,7 +253,7 @@ test("W1-T13326 criterion 5: the sweep.ratchet_judge.decided row carries the dir
   let directReads = 0;
   t.mock.method(systemClock, "now", () => (gh.calls().length + directReads) * 1000);
   const pr: OpenPrView = {
-    prNumber: PR, prUrl: url(PR), taskId: "unfiled", headSha: fx.headSha, lastActivityAt: "2026-11-17T04:00:00.000Z",
+    prNumber: PR, prUrl: url(PR), taskId: "unfiled", headSha: fx.headSha, lastActivityAt: clockAt(4 * HOUR_MS),
     reviewState: "success", checksState: "pending", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: true, mergeState: "behind", changedFiles: [],
   };
   const decided = async (readMergedRatchets: (pr: OpenPrView) => Promise<MergedRatchetJudgement>): Promise<Record<string, unknown>> => {
@@ -254,7 +261,7 @@ test("W1-T13326 criterion 5: the sweep.ratchet_judge.decided row carries the dir
     await runArmedRatchetRejudge([pr], {
       ledgerPath: "/dev/null/ledger.ndjson", runId: "run-test", readLedger: () => ledger,
       appendLine: (_path: string, row: Record<string, unknown>) => { ledger.push(row); },
-      readMainTip: () => fx.mainSha, readMergedRatchets, now: () => Date.parse("2026-11-17T04:00:00.000Z"),
+      readMainTip: () => fx.mainSha, readMergedRatchets, now: () => Date.parse(clockAt(4 * HOUR_MS)),
     });
     const rows = ledger.filter((row) => row.step === "sweep.ratchet_judge.decided");
     assert.equal(rows.length, 1);

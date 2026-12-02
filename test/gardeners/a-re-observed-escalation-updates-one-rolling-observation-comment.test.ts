@@ -17,6 +17,14 @@ import { conditionReobserved, parseIssueCommentsRest } from "#src/lib/issue-reva
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for craigoley/remudero.
 process.env.RMD_ESCALATION_REPOSITORY ??= "craigoley/remudero";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+function reEsc(s: string): string { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+
 const ISSUE_URL = "https://github.com/craigoley/remudero/issues/500";
 
 function escalation(over: Partial<Escalation> = {}): Escalation {
@@ -40,7 +48,7 @@ function store(opts: { failList?: boolean; failEdit?: boolean } = {}) {
   let seq = 1;
   const comments: Array<IssueComment & { url: string }> = [];
   const edits: number[] = [];
-  let clock = "2026-11-16T09:00:00.000Z";
+  let clock = clockAt(-4 * DAY_MS + 9 * HOUR_MS);
   const issues: IssueGateway = {
     create() {
       throw new Error("no new issue expected: the open one dedups");
@@ -79,21 +87,21 @@ test("W1-T13218 criterion 1: later matches the same UTC day edit the one observa
   const s = store();
   const ledgerPath = ledgerDir(t);
   const deps = { issues: s.issues, ledgerPath, runId: "RUN-1", clock: s.clock };
-  s.at("2026-11-16T09:00:00.000Z");
+  s.at(clockAt(-4 * DAY_MS + 9 * HOUR_MS));
   escalate(escalation(), deps);
-  s.at("2026-11-16T11:30:00.000Z");
+  s.at(clockAt(-4 * DAY_MS + 11 * HOUR_MS + 30 * MINUTE_MS));
   escalate(escalation({ detail: "the review gate failed again on the newest head." }), deps);
-  s.at("2026-11-16T23:59:00.000Z");
+  s.at(clockAt(-4 * DAY_MS + 23 * HOUR_MS + 59 * MINUTE_MS));
   escalate(escalation({ detail: "third observation, newest body." }), deps);
 
   assert.equal(s.comments.length, 1, "one observation comment for the day, not three");
   assert.equal(s.edits.length, 2, "the second and third matches edited it");
   const body = s.comments[0]!.body;
   assert.match(body, /^Another escalation observed the same condition \(task W1-TROLL, PR #77\)/, "the heading the reader and the garden match on still leads");
-  assert.match(body, /Observed 3 time\(s\) on 2026-11-16 \(UTC\): first 2026-11-16T09:00:00\.000Z, newest 2026-11-16T23:59:00\.000Z/);
+  assert.match(body, new RegExp(`Observed 3 time\\(s\\) on ${clockAt(-4 * DAY_MS).slice(0, 10)} \\(UTC\\): first ${reEsc(clockAt(-4 * DAY_MS + 9 * 60 * 60 * 1000))}, newest ${reEsc(clockAt(-4 * DAY_MS + (23 * 60 + 59) * 60 * 1000))}`));
   assert.match(body, /third observation, newest body\./, "the newest rendered body replaces the older one");
   assert.doesNotMatch(body, /failed again on the newest head/);
-  assert.match(body, /<!-- rmd-observation:W1-TROLL count=3 first=2026-11-16T09:00:00\.000Z -->$/);
+  assert.match(body, new RegExp(`<!-- rmd-observation:W1-TROLL count=3 first=${reEsc(clockAt(-4 * DAY_MS + 9 * 60 * 60 * 1000))} -->$`));
   assert.deepEqual(dedupRows(ledgerPath).map((r) => r.observation_comment), ["posted", "edited", "edited"]);
 });
 
@@ -101,18 +109,18 @@ test("W1-T13218 criterion 2: a match on a later UTC day posts a new comment, and
   const s = store();
   const ledgerPath = ledgerDir(t);
   const deps = { issues: s.issues, ledgerPath, runId: "RUN-1", clock: s.clock };
-  s.at("2026-11-16T22:00:00.000Z");
+  s.at(clockAt(-4 * DAY_MS + 22 * HOUR_MS));
   await escalateAsync(escalation(), deps);
-  s.at("2026-11-16T23:00:00.000Z");
+  s.at(clockAt(-4 * DAY_MS + 23 * HOUR_MS));
   await escalateAsync(escalation(), deps);
-  s.at("2026-11-17T00:05:00.000Z");
+  s.at(clockAt(-3 * DAY_MS + 5 * MINUTE_MS));
   await escalateAsync(escalation(), deps);
-  s.at("2026-11-17T08:00:00.000Z");
+  s.at(clockAt(-3 * DAY_MS + 8 * HOUR_MS));
   await escalateAsync(escalation(), deps);
 
   assert.equal(s.comments.length, 2, "at most one observation comment per UTC day");
-  assert.match(s.comments[0]!.body, /Observed 2 time\(s\) on 2026-11-16/);
-  assert.match(s.comments[1]!.body, /Observed 2 time\(s\) on 2026-11-17 \(UTC\): first 2026-11-17T00:05:00\.000Z/);
+  assert.match(s.comments[0]!.body, new RegExp(`Observed 2 time\\(s\\) on ${clockAt(-4 * DAY_MS).slice(0, 10)}`));
+  assert.match(s.comments[1]!.body, new RegExp(`Observed 2 time\\(s\\) on ${clockAt(-3 * DAY_MS).slice(0, 10)} \\(UTC\\): first ${reEsc(clockAt(-3 * DAY_MS + 5 * 60 * 1000))}`));
   const rows = dedupRows(ledgerPath);
   assert.equal(rows.length, 4, "escalation.deduped is written once per match");
   assert.ok(rows.every((r) => r.issue_url === ISSUE_URL));
@@ -120,19 +128,19 @@ test("W1-T13218 criterion 2: a match on a later UTC day posts a new comment, and
 });
 
 test("W1-T13218 criterion 3: an edited observation comment keeps the issue re-observed by its updated_at", () => {
-  const now = Date.parse("2026-11-20T12:00:00Z");
-  const issue = { createdAt: "2026-11-01T00:00:00Z" };
+  const now = Date.parse(clockAt(12 * HOUR_MS));
+  const issue = { createdAt: clockAt(-19 * DAY_MS) };
   const raw = JSON.stringify([
     {
       user: { login: "remudero-fleet[bot]", type: "Bot" },
       author_association: "NONE",
-      created_at: "2026-11-10T00:00:00Z",
-      updated_at: "2026-11-20T11:00:00Z",
+      created_at: clockAt(-10 * DAY_MS),
+      updated_at: clockAt(11 * HOUR_MS),
       body: "Another escalation observed the same condition (task W1-TROLL, PR #77) while this issue was already open",
     },
   ]);
   const comments = parseIssueCommentsRest(raw);
-  assert.equal(comments[0]!.updatedAt, "2026-11-20T11:00:00Z", "the REST parse keeps updated_at");
+  assert.equal(comments[0]!.updatedAt, clockAt(11 * HOUR_MS), "the REST parse keeps updated_at");
   assert.equal(conditionReobserved(issue, comments, now), true, "edited an hour ago: live");
   assert.equal(
     conditionReobserved(issue, [{ ...comments[0]!, updatedAt: undefined }], now),
@@ -145,23 +153,23 @@ test("W1-T13218 criterion 4: invariant:dedup-never-blocks-the-probe — a failed
   const failedEdit = store({ failEdit: true });
   const ledgerA = ledgerDir(t);
   const depsA = { issues: failedEdit.issues, ledgerPath: ledgerA, runId: "RUN-1", clock: failedEdit.clock };
-  failedEdit.at("2026-11-16T09:00:00.000Z");
+  failedEdit.at(clockAt(-4 * DAY_MS + 9 * HOUR_MS));
   await escalateAsync(escalation(), depsA);
-  failedEdit.at("2026-11-16T10:00:00.000Z");
+  failedEdit.at(clockAt(-4 * DAY_MS + 10 * HOUR_MS));
   await assert.doesNotReject(escalateAsync(escalation(), depsA));
   assert.equal(failedEdit.comments.length, 2, "the failed edit fell back to a new comment");
   assert.deepEqual(dedupRows(ledgerA).map((r) => r.observation_comment), ["posted", "posted-after-edit-failed"]);
 
   const failedRead = store({ failList: true });
   const ledgerB = ledgerDir(t);
-  failedRead.at("2026-11-16T09:00:00.000Z");
+  failedRead.at(clockAt(-4 * DAY_MS + 9 * HOUR_MS));
   assert.equal(escalate(escalation(), { issues: failedRead.issues, ledgerPath: ledgerB, runId: "RUN-1", clock: failedRead.clock }), ISSUE_URL);
   assert.equal(failedRead.comments.length, 1, "an unreadable list still posts the observation");
   assert.deepEqual(dedupRows(ledgerB).map((r) => r.observation_comment), ["posted-after-read-failed"]);
 
   const missing = store();
   const ledgerC = ledgerDir(t);
-  missing.at("2026-11-16T09:00:00.000Z");
+  missing.at(clockAt(-4 * DAY_MS + 9 * HOUR_MS));
   const { listCommentsSince: _l, editComment: _e, ...appendOnly } = missing.issues;
   escalate(escalation(), { issues: appendOnly, ledgerPath: ledgerC, runId: "RUN-1" });
   escalate(escalation(), { issues: appendOnly, ledgerPath: ledgerC, runId: "RUN-1" });
@@ -175,17 +183,17 @@ test("W1-T13218: the gh gateway reads today's comments with ?since= and edits a 
     exec: async (args) => {
       calls.push(args);
       if (args[0] === "api" && args[1]?.includes("/comments?since=")) {
-        return JSON.stringify([{ id: 42, body: "x", created_at: "2026-11-16T01:00:00Z", updated_at: "2026-11-16T02:00:00Z" }]);
+        return JSON.stringify([{ id: 42, body: "x", created_at: clockAt(-4 * DAY_MS + 1 * HOUR_MS), updated_at: clockAt(-4 * DAY_MS + 2 * HOUR_MS) }]);
       }
       return "";
     },
   });
-  const listed = await gateway.listCommentsSince!(ISSUE_URL, "2026-11-16T00:00:00.000Z");
-  assert.deepEqual(listed, [{ id: 42, body: "x", createdAt: "2026-11-16T01:00:00Z", updatedAt: "2026-11-16T02:00:00Z" }]);
-  assert.deepEqual(calls[0], ["api", "repos/craigoley/remudero/issues/500/comments?since=2026-11-16T00%3A00%3A00.000Z&per_page=100", "--paginate"]);
+  const listed = await gateway.listCommentsSince!(ISSUE_URL, clockAt(-4 * DAY_MS));
+  assert.deepEqual(listed, [{ id: 42, body: "x", createdAt: clockAt(-4 * DAY_MS + 1 * HOUR_MS), updatedAt: clockAt(-4 * DAY_MS + 2 * HOUR_MS) }]);
+  assert.deepEqual(calls[0], ["api", `repos/craigoley/remudero/issues/500/comments?since=${encodeURIComponent(clockAt(-4 * DAY_MS))}&per_page=100`, "--paginate"]);
   await gateway.editComment!(42, "new body");
   assert.deepEqual(calls[1], ["api", "-X", "PATCH", "repos/craigoley/remudero/issues/comments/42", "-f", "body=new body"]);
-  await assert.rejects(Promise.resolve(gateway.listCommentsSince!("https://github.com/craigoley/remudero/pull/9/files", "2026-11-16T00:00:00.000Z")), /no issue number/);
+  await assert.rejects(Promise.resolve(gateway.listCommentsSince!("https://github.com/craigoley/remudero/pull/9/files", clockAt(-4 * DAY_MS))), /no issue number/);
 });
 
 test("W1-T13218: the observation marker reads task, count and first time, and refuses an unmarked comment", () => {

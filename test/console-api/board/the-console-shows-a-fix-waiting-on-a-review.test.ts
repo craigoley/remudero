@@ -50,3 +50,17 @@ test("W1-T15005: the Console drops the wait once that review ends or a fix round
   assert.equal(snapshot([disposed, deferred(), { ...fixed, pr_number: 1 }]).reason, waiting);
   assert.equal(snapshot([disposed, ended("review.capped_pass_held"), deferred()]).reason, waiting, "an earlier ending row ends nothing later");
 });
+
+test("W1-T15111: a wait named by the daemon's review attempt id ends on the review's rows under its own run id", () => {
+  // The daemon holds a head under the attempt id it hands the review; the review writes rows under its own run id and
+  // carries the attempt id as review_attempt_id.
+  const run = "review-PR15005-1";
+  const ended = (step: string, extra: Record<string, unknown> = {}) =>
+    ({ step, run_id: "review-PR15005-1796100000000", review_attempt_id: run, task_id: "W1-T15005", head_sha: HEAD,
+      ts: "2026-11-26T16:30:00.000Z", ...extra });
+  for (const step of ["review.capped_pass_held", "review.posted"]) {
+    assert.equal(snapshot([disposed, deferred(), ended(step)]).reason, "CI red", `THE CLAIM: ${step} carrying the attempt id ends the wait`);
+  }
+  assert.equal(snapshot([disposed, deferred(), ended("review.capped_pass_held", { review_attempt_id: "review-PR15005-0" })]).reason,
+    "CI red; fix waiting on review review-PR15005-1", "positive control: another attempt's row ends nothing");
+});

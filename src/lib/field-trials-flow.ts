@@ -46,6 +46,13 @@ import { ingestFieldTrialsGithub, pacedGhApiFetch, observedCurrentHeadGreen, par
   type FieldTrialsGithubPass, type FieldTrialsGithubStore, type GithubCursor, type GithubPageFetch,
   type GithubPull, type GithubRepoStore } from "./field-trials-github.js";
 import { fingerprintLedgerLine, ledgerLivePath, ledgerRotationEntries, openLedgerUnion, readLedgerUnionRecords } from "./ledger-union.js";
+import { deriveLearningChain, reviewFindingClassKey, type LearningChainPull, type LearningChainReport, type LearningChainRow,
+  type LearningChainTask } from "./learning-chain.js";
+import { interventionFromLedgerRow, mostChangedFile, OPERATOR_INTERVENTION_STEP } from "./operator-interventions.js";
+import { loadPlanForLayout } from "./plan.js";
+import { planDestinationRepository } from "./plan-destination.js";
+import { readLastGoodOpsCatalogSnapshot } from "./ops-catalog-source.js";
+import { resolveRepoLayout } from "./repo-layout.js";
 import { deriveReviewFindingOutcomes, type FindingOutcomeReport, type VerifiedFindingEvidence } from "./review-finding-outcomes.js";
 import { deriveVerifiedReviewFindingEvidence, readReviewFindingEvidence, type FindingEvidenceInput, type FindingEvidenceReport } from "./review-finding-evidence.js";
 import type { TaskCaseFile } from "./task-case-file.js";
@@ -76,6 +83,8 @@ export const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const DAY_MS = 86_400_000;
 const FLOW_STEPS = new Set(["run.start", "worker.assignment", "worker.attempt", "verdict", "pr.opened", "review.posted", "review.reviewer", "review.finding",
   "fix.dispatch", "fix.remedy_path_execution", "escalation.issue_opened", "daemon.boot", "evidence_coverage.filed"]);
+const LEARNING_CHECKS_STEP = "gate.fire_rates";
+const REVIEW_GATE = "remudero-review";
 /** W1-T10877: rows read only by the guardrails family; they stay out of every per-task family. */
 const GUARDRAIL_STEPS = new Set(["inbox.drafted", "fix.done", "fix.exhausted", "fix.commit_refused", "fix.stood_down"]);
 /** W1-T12423: rows read only by the judge family (lib/field-trials-judges.ts); they stay out of every other family and figure. */
@@ -159,12 +168,42 @@ export interface FlowRow {
   findingDroppedCount: number | null;
   findingVerifiedCount: number | null;
   findingUnverifiedCount: number | null;
+  /** W1-T15383: a review.finding's task-free class digest (category, path, normalized mechanism); its prose never leaves. */
+  findingClassKey?: string | null;
+  findingDecisionDigest?: string | null;
+  /** W1-T15383: the check names a fix.dispatch row's `ci_failures` carried. */
+  ciFailureChecks?: string[];
+  reviewGateState?: "success" | "failure";
+  lessonChecks?: { gate: string; failedRuns: [number, number][]; observedRuns: [number, number][] }[];
+  handFix?: { prNumber: number; classKey: string };
 }
 
 function flowRelevant(row: Record<string, unknown>): boolean {
   const step = String(row.step);
   return FLOW_STEPS.has(step) || GUARDRAIL_STEPS.has(step) || JUDGE_STEPS.has(step) || step.endsWith(".scorecard") || step.endsWith(".gardener_judged")
+    || (step === LEARNING_CHECKS_STEP && Array.isArray(row.lesson_checks))
+    || step === OPERATOR_INTERVENTION_STEP
     || (row.actor === "operator" && typeof row.task_id === "string");
+}
+
+function projectHandFix(row: Record<string, unknown>): FlowRow["handFix"] {
+  const intervention = interventionFromLedgerRow(row);
+  if (!intervention) return undefined;
+  const file = mostChangedFile(intervention);
+  const prNumber = Number(/^pr#(\d+)/.exec(intervention.target)?.[1]);
+  return file && Number.isSafeInteger(prNumber) && prNumber > 0
+    ? { prNumber, classKey: `${intervention.cause_class}@${file}` } : undefined;
+}
+
+function projectLessonChecks(value: unknown[]): NonNullable<FlowRow["lessonChecks"]> {
+  const runs = (raw: unknown): [number, number][] => Array.isArray(raw)
+    ? raw.filter((run): run is [number, number] => Array.isArray(run) && run.length === 2
+      && Number.isSafeInteger(run[0]) && run[0] > 0 && Number.isSafeInteger(run[1])) : [];
+  return value.flatMap((raw) => {
+    const entry = record(raw);
+    const gate = text(entry?.gate);
+    return entry && gate ? [{ gate, failedRuns: runs(entry.failed_runs), observedRuns: runs(entry.observed_runs) }] : [];
+  });
 }
 
 /** Bounded attribution fields and output-retention states; prompts, bodies and file reasons stay out. */
@@ -215,6 +254,7 @@ function projectOutcomeSignals(row: Record<string, unknown>): Readonly<Record<st
 
 /** Only these fields leave the raw row; prompts, bodies and free text never enter the snapshot. */
 export function projectFlowRow(row: Record<string, unknown>, fingerprint: string): FlowRow {
+  const handFix = row.step === OPERATOR_INTERVENTION_STEP ? projectHandFix(row) : undefined;
   const assignment = record(row.worker_assignment);
   const benchmark = record(row.benchmark_run);
   const work = record(benchmark?.work);
@@ -225,7 +265,7 @@ export function projectFlowRow(row: Record<string, unknown>, fingerprint: string
   const evaluator = record(row.evaluator_provenance);
   const nonnegativeInteger = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0 ? value as number : null;
   const pinned = (field: string) => record(stack?.[field])?.state === "observed";
-  const url = PR_URL_RE.exec(String(row.pr_url ?? ""));
+  const url = PR_URL_RE.exec(String(row.pr_url ?? "")) ?? PR_URL_RE.exec(String(row.repair_pr_url ?? ""));
   const judge = JUDGE_STEPS.has(String(row.step)) ? projectJudgeTrialRow(row) : undefined;
   return {
     ...(judge ? { judge } : {}),
@@ -268,6 +308,16 @@ export function projectFlowRow(row: Record<string, unknown>, fingerprint: string
       ? row.finding_capture_state as FlowRow["findingCaptureState"] : null,
     findingInvalidCount: nonnegativeInteger(row.finding_invalid_count), findingDroppedCount: nonnegativeInteger(row.finding_dropped_count),
     findingVerifiedCount: nonnegativeInteger(row.finding_verified_count), findingUnverifiedCount: nonnegativeInteger(row.finding_unverified_count),
+    ...(row.step === "review.finding"
+      ? { findingClassKey: reviewFindingClassKey({ category: row.category, path: record(row.anchor)?.path, mechanism: row.mechanism }) } : {}),
+    ...(row.step === "review.posted" && row.context === REVIEW_GATE && (row.state === "success" || row.state === "failure")
+      ? { reviewGateState: row.state } : {}),
+    ...(row.step === "review.finding" || row.step === "review.posted" ? { findingDecisionDigest: text(row.review_decision_digest) } : {}),
+    ...(row.step === "fix.dispatch" && Array.isArray(row.ci_failures)
+      ? { ciFailureChecks: row.ci_failures.flatMap((failure) => text(record(failure)?.check) ?? []) } : {}),
+    ...(row.step === LEARNING_CHECKS_STEP && Array.isArray(row.lesson_checks)
+      ? { lessonChecks: projectLessonChecks(row.lesson_checks) } : {}),
+    ...(handFix === undefined ? {} : { handFix }),
   };
 }
 
@@ -603,6 +653,8 @@ export interface FieldTrialsFlowSnapshot {
     guardrails: Record<string, Partition<ReturnType<typeof guardrailCells>>>;
     /** W1-T12423: private judge figures per source|week|basis|role|model|model surface|corpus digest. Never released. */
     judges: Record<string, Partition<JudgeTrialCell>>;
+    /** W1-T15383: each lesson's finding class, filed task, that task's merge and recurrence after it. Private; never released. */
+    learningChain: LearningChainReport;
   };
   /** W1-T14853: each decision-model candidate's newest replay per role and whether it is stale. Private; a record only. */
   judgeReplayAges: JudgeReplayAge[];
@@ -621,6 +673,9 @@ export interface FieldTrialsFlowInput {
   /** Only an independently authenticated caller may supply this; the default ledger/GitHub path supplies none. */
   verifiedFindingEvidence?: readonly VerifiedFindingEvidence[];
   findingEvidence?: FindingEvidenceInput;
+  /** W1-T15383: filed task records; a lesson is one whose origin names a finding class. Absent, the chain says so. */
+  lessonTasks?: readonly LearningChainTask[];
+  lessonCatalogComplete?: boolean;
 }
 
 function stratum(value: string | null): string {
@@ -972,6 +1027,8 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
   const privateKeys = new Set<string>();
   const assignmentTelemetry = new Map<string, FieldTrialsFlowSnapshot["assignmentTelemetry"][number]>();
   const findingRows: FlowRow[] = [];
+  const chainRows: LearningChainRow[] = [];
+  const chainPulls: LearningChainPull[] = [];
   const links: FieldTrialsFlowSnapshot["links"] = { prs: 0, matched: 0, ambiguous: 0, unmatched: 0,
     byPath: { trailer: 0, branch: 0, ledger: 0, multiplePaths: 0 }, ledgerPrNotInGithub: 0, githubOnlyTasks: 0,
     unmatchedPrs: [], ambiguousPrs: [] };
@@ -982,7 +1039,8 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
     const { rows: readRows, ...ledger } = source.ledger;
     // W1-T12423: judge rows enter only the judge family. Every other family and figure reads the rows without them.
     const judgeRows = readRows.filter((row) => JUDGE_STEPS.has(row.step));
-    const ledgerRows = judgeRows.length === 0 ? readRows : readRows.filter((row) => !JUDGE_STEPS.has(row.step));
+    const ledgerRows = readRows.filter((row) => !JUDGE_STEPS.has(row.step) && row.step !== LEARNING_CHECKS_STEP
+      && (row.step !== OPERATOR_INTERVENTION_STEP || row.actor === "operator"));
     const judged = judgeTrialRows(source.label, judgeRows);
     for (const key of judged.privateKeys) privateKeys.add(key);
     for (const row of judgeRows) for (const key of [row.taskId, row.host, row.headSha]) if (key !== null) privateKeys.add(key);
@@ -1000,6 +1058,50 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
         deploymentsKnown: Object.keys(store?.deployments ?? {}).length } });
     privateKeys.add(source.repo);
     const pulls = Object.values(store?.pulls ?? {});
+    const openedAt = new Map(pulls.map((pull) => [pull.number, Date.parse(pull.createdAt ?? "")]));
+    // A partial read can still prove a recurrence. Only observed outcomes on this gate or a complete
+    // review finding capture can establish exposure without a recurrence.
+    const ledgerComplete = ledger.state === "observed";
+    for (const row of readRows) if (row.handFix) chainRows.push({ repo: source.repo, step: row.step, taskId: null,
+      prNumber: row.handFix.prNumber, handFixClassKey: row.handFix.classKey });
+    for (const row of readRows) for (const check of row.lessonChecks ?? []) {
+      for (const [prNumber, started] of check.failedRuns) {
+        if (started >= (openedAt.get(prNumber) ?? Infinity)) chainRows.push({ repo: source.repo, step: row.step,
+          taskId: null, prNumber, ciFailureChecks: [check.gate] });
+      }
+      if (ledgerComplete) for (const [prNumber, started] of check.observedRuns) {
+        if (started >= (openedAt.get(prNumber) ?? Infinity)) chainRows.push({ repo: source.repo, step: row.step,
+          taskId: null, prNumber, observedClasses: [`ci:${check.gate}`] });
+      }
+    }
+    const reviewCaptureKey = (row: FlowRow) => JSON.stringify([row.prRepo ?? source.repo, row.prNumber, row.headSha, row.findingDecisionDigest]);
+    const captures = new Map<string, Set<string>>();
+    for (const row of ledgerRows) {
+      if (row.step !== "review.finding" || !row.findingDecisionDigest || !row.findingId || !row.findingClassKey) continue;
+      const key = reviewCaptureKey(row);
+      let ids = captures.get(key);
+      if (!ids) captures.set(key, ids = new Set());
+      ids.add(row.findingId);
+    }
+    for (const row of ledgerRows) {
+      if (row.step !== "review.finding" && row.step !== "review.posted" && row.step !== "fix.dispatch") continue;
+      // A commit status lacks PR provenance. The publisher's receipt identifies which PR the review ran for.
+      if (row.reviewGateState && row.prRepo === source.repo && row.prNumber !== null && row.headSha && row.ts
+        && Date.parse(row.ts) >= (openedAt.get(row.prNumber) ?? Infinity)) {
+        if (row.reviewGateState === "failure") chainRows.push({ repo: source.repo, step: row.step, taskId: null,
+          prNumber: row.prNumber, ciFailureChecks: [REVIEW_GATE] });
+        else if (ledgerComplete) chainRows.push({ repo: source.repo, step: row.step, taskId: null,
+          prNumber: row.prNumber, observedClasses: [`ci:${REVIEW_GATE}`] });
+      }
+      const declaredFindings = (row.findingVerifiedCount ?? 0) + (row.findingUnverifiedCount ?? 0);
+      const completeReview = ledgerComplete && row.step === "review.posted"
+        && (row.findingCaptureState === "zero" || (row.findingCaptureState === "captured" && declaredFindings > 0
+          && !!row.findingDecisionDigest && captures.get(reviewCaptureKey(row))?.size === declaredFindings));
+      chainRows.push({ repo: row.prRepo ?? source.repo, step: row.step, taskId: row.taskId, prNumber: row.prNumber,
+        findingClassKey: row.findingClassKey, ciFailureChecks: row.ciFailureChecks, ...(completeReview ? { observedClasses: ["review"] } : {}) });
+    }
+    for (const pull of pulls) chainPulls.push({ repo: source.repo, number: pull.number, createdAt: pull.createdAt,
+      mergedAt: pull.mergedAt, trailerTaskIds: pull.trailerTaskIds, headRef: pull.headRef });
     preventionSources.push({ source: source.label, repo: source.repo, evidence: preventionAdoption(ledgerRows, input.asOf) });
     preventionExecutions.push({ source: source.label, repo: source.repo, evidence: ciRemedyExecutionReport(ledgerRows, input.asOf) });
     trialCohorts.push({ source: source.label, repo: source.repo, evidence: servedTrialCohorts(ledgerRows, input.asOf, periodOf) });
@@ -1127,6 +1229,8 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
     // One partition is one cell, so a late row rebuilds only the cell of its own week.
     judges: rebuildFamily("judges", units.judges, prior?.judges, (members) => judgeTrialCells(members.map((unit) => unit.row), periodOf)[0]!,
       rebuilt, reused),
+    learningChain: deriveLearningChain({ rows: chainRows, pulls: chainPulls,
+      tasks: input.lessonTasks, catalogComplete: input.lessonCatalogComplete }),
   };
   const githubFresh = (input.githubPass?.pagesRead ?? 0) > 0;
   const anyObserved = githubFresh || provenance.some((source) => source.ledger.state !== "unavailable");
@@ -1559,6 +1663,7 @@ function isFullCommitSha(value: string): boolean {
 }
 
 export interface FieldTrialsCommandInput {
+  repoRoot?: string;
   refreshIssues?: IssueGateway;
   nowIso?: string;
   print?: (line: string) => void;
@@ -1574,6 +1679,22 @@ export interface FieldTrialsCommandInput {
   readRows?: (stateDir: string) => Promise<Record<string, unknown>[]>;
   /** W1-T10832: the site import's git, stage and REST seams. */
   siteImport?: Parameters<typeof syncFieldNoteSiteImport>[1];
+}
+
+/** Use the same local plan and verified ops catalog snapshot the fleet has available offline. */
+async function readLearningCatalog(repoRoot: string, stateDir: string): Promise<Pick<FieldTrialsFlowInput, "lessonTasks" | "lessonCatalogComplete">> {
+  let publicTasks: readonly LearningChainTask[] | undefined;
+  try { publicTasks = loadPlanForLayout(resolveRepoLayout(repoRoot)).tasks; }
+  catch { /* An unreadable plan leaves the inventory incomplete. */ }
+  const destination = planDestinationRepository(stateDir);
+  if (destination.outcome !== "named") {
+    return { lessonTasks: publicTasks, lessonCatalogComplete: publicTasks !== undefined && destination.outcome === "off" };
+  }
+  const saved = await readLastGoodOpsCatalogSnapshot({ repository: `${destination.owner}/${destination.repo}` }, undefined, { stateDir });
+  if (saved.outcome !== "ok" || saved.plan === undefined) return { lessonTasks: publicTasks, lessonCatalogComplete: false };
+  const tasks = new Map((publicTasks ?? []).map((task) => [task.id, task]));
+  for (const task of saved.plan.tasks) if (!tasks.has(task.id)) tasks.set(task.id, task);
+  return { lessonTasks: [...tasks.values()], lessonCatalogComplete: publicTasks !== undefined };
 }
 
 /** W1-T14778: a long pass persists its GitHub store at most this often, so a killed pass resumes near where it stopped. */
@@ -1810,8 +1931,11 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
   }
   const findingEvidence = readReviewFindingEvidence(values["finding-evidence"] as string | undefined,
     values["finding-evidence-keys"] as string | undefined);
+  const lessonCatalog = input.repoRoot === undefined ? {}
+    : await readLearningCatalog(input.repoRoot, defaultLedgers.get("core") ?? join(config.root, "state"));
   const snapshot = build({ asOf: nowIso, sources, github, githubPass, findingEvidence,
-    ...(prior ? { prior } : {}), ...(caseFiles ? { caseFiles } : {}) });
+    ...lessonCatalog, ...(prior ? { prior } : {}), ...(caseFiles ? { caseFiles } : {}) });
+  if (lessonCatalog.lessonCatalogComplete === false) snapshot.reasons.push("learning-chain:lesson-catalog-incomplete");
   if (refreshSteps) {
     snapshot.refresh = refreshSection(refreshSteps, scriptBlob as string, snapshot.state === "unavailable" ? null : snapshot.asOf,
       prior?.refresh ? prior.refresh.lastGoodSnapshotAsOf : prior?.asOf ?? null);
