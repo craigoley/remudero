@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -15,9 +16,9 @@ import { loadPlan } from "#src/lib/plan.js";
 import { daemonTargetRecordPath } from "#src/lib/repo-location.js";
 import { skillsDir } from "#src/lib/skill.js";
 import * as verbTasks from "#src/lib/verb-task-lookup.js";
-import { HANDLERS } from "#src/run-task.js";
 import { withGhShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const PUBLIC = "W1-T900301";
 const OPS = "W1-T900302";
@@ -71,7 +72,7 @@ function fixture(t: TestContext) {
   const homedir = t.mock.method(os, "homedir", () => dir);
   syncBuiltinESMExports();
   t.after(() => { homedir.mock.restore(); syncBuiltinESMExports(); });
-  return { root, inboxRoot, stateDir, ledgerPath, planPath };
+  return { root, inboxRoot, stateDir, ledgerPath, planPath, home: dir };
 }
 
 async function refine(deps: ReturnType<typeof fixture>, taskId: string) {
@@ -92,16 +93,19 @@ function consoleOutput(t: TestContext) {
   return lines;
 }
 
-async function checkAcceptance(root: string, taskId: string) {
+function runRmd(host: ReturnType<typeof fixture>, args: string[]) {
+  return execFileSync(process.execPath, ["--import", "tsx", join(REPO_ROOT, "src/run-task.ts"), ...args], {
+    encoding: "utf8",
+    cwd: REPO_ROOT,
+    env: { ...process.env, HOME: host.home },
+  });
+}
+
+async function checkAcceptance(host: ReturnType<typeof fixture>, taskId: string) {
+  const { root } = host;
   const path = join(root, "pr-body.md");
   writeFileSync(path, `## Acceptance\n- body criterion | grep: checkAcceptanceCommand in src/run-task.ts\n\nRemudero-Task: ${taskId}\n`);
-  const argv = [...process.argv];
-  process.argv.push("--repo-root", root);
-  try {
-    return await HANDLERS.get("check-acceptance")!([path]);
-  } finally {
-    process.argv.splice(0, process.argv.length, ...argv);
-  }
+  return runRmd(host, ["check-acceptance", path, "--repo-root", root]);
 }
 
 test("W1-T14831 criterion 1: console Refine opens a grill for an ops-only task", async t => {
@@ -134,12 +138,12 @@ test("W1-T14831 criterion 3: public Refine, acceptance criteria and held questio
     assert.equal(result.feedback.status, "grilling");
     assert.match(result.feedback.raw, /Refine W1-T900301 \("public task"\)/);
     assert.match(result.feedback.raw, /\[plan\/tasks.yaml\].*W1-T900301/);
-    assert.equal(await checkAcceptance(host.root, PUBLIC), 0);
-    assert.ok(lines.includes(`criteria source: ${PUBLIC}'s shard via the body trailer`));
-    assert.ok(lines.includes("  [1] claim: public criterion"));
+    lines.push(await checkAcceptance(host, PUBLIC));
+    assert.match(lines[0]!, new RegExp(`criteria source: ${PUBLIC}'s shard via the body trailer`));
+    assert.match(lines[0]!, /  \[1\] claim: public criterion/);
     assert.deepEqual(shim.calls(), [], "public per-task hits never read ops");
     lines.length = 0;
-    assert.equal(await HANDLERS.get("inbox")!(["--dry-run"]), 0);
+    lines.push(runRmd(host, ["inbox", "--dry-run"]));
     assert.ok(lines[0]?.split("\n").includes(`  ${PUBLIC}: public question? (source pull request: #123)`));
     assert.doesNotMatch(lines.join("\n"), /duplicate ops/);
   });
@@ -148,17 +152,17 @@ test("W1-T14831 criterion 3: public Refine, acceptance criteria and held questio
 test("check-acceptance uses the ops trailer criteria", async t => {
   const host = fixture(t), lines = consoleOutput(t);
   await withGhShim(catalogRoutes(), async () => {
-    assert.equal(await checkAcceptance(host.root, OPS), 0);
-    assert.ok(lines.includes(`criteria source: ${OPS}'s shard via the body trailer`), lines.join("\n"));
-    assert.ok(lines.includes("  [1] claim: ops criterion"));
+    lines.push(await checkAcceptance(host, OPS));
+    assert.match(lines[0]!, new RegExp(`criteria source: ${OPS}'s shard via the body trailer`), lines.join("\n"));
+    assert.match(lines[0]!, /  \[1\] claim: ops criterion/);
   });
 });
 
 test("inbox prints the ops question without any proposals", async t => {
-  fixture(t);
+  const host = fixture(t);
   const lines = consoleOutput(t);
   await withGhShim(catalogRoutes(), async () => {
-    assert.equal(await HANDLERS.get("inbox")!(["--dry-run"]), 0);
+    lines.push(runRmd(host, ["inbox", "--dry-run"]));
     assert.match(lines[0]!, /HELD FOR YOUR ANSWER \(2\)/);
     assert.ok(lines[0]?.split("\n").includes(`  ${OPS}: ops question? (source pull request: #123)`));
   });
