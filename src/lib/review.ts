@@ -86,6 +86,10 @@ export type ReviewState = "success" | "failure" | "pending";
 /** States the commit-status poster accepts. */
 export type PostableReviewState = ReviewState;
 
+/** W1-T15559: every state the raw poster writes. `error` is no verdict: it only retires a run's own superseded pending
+ *  ({@link retireSupersededReview}), and no guarded caller can publish it as one. */
+export type ReviewStatusWriteState = PostableReviewState | "error";
+
 /** Identity binds head/diff and exact body/claims: only commit/body edits renew retries, never metadata churn.
  * Contract changes rearm independently of boot/provider/sampling. W1-T3580's v2 fixes W1-T3564's registry
  * change replaying cached v1 terminals instead of newly routable proofs. */
@@ -266,6 +270,8 @@ function isReviewDecisionTerminalRow(line: Record<string, unknown>, taskId: stri
 
 export const REVIEW_REQUEUED_STEP = "sweep.review_requeued";
 export const REVIEWER_CODE_ADVANCED = "reviewer-code-advanced";
+/** W1-T15559: the {@link REVIEW_REQUEUED_STEP} reason a subject-freshness refusal writes for the PR's current head. */
+export const REVIEW_INPUT_CHANGED = "review-input-changed";
 
 export function reviewerCodeAdvanceNames(line: Record<string, unknown>, prUrl: unknown, headSha: unknown): boolean {
   return line.step === REVIEW_REQUEUED_STEP && line.reason === REVIEWER_CODE_ADVANCED &&
@@ -13224,7 +13230,7 @@ export async function postReviewStatus(
     owner: string;
     repo: string;
     sha: string;
-    state: PostableReviewState;
+    state: ReviewStatusWriteState;
     description?: string;
   },
   retryOpts: PostReviewStatusRetryOpts = {},
@@ -13665,6 +13671,8 @@ export interface PrLifecycleState {
   /** Content address of the live head+body returned by the SAME single-PR REST read. Optional
    *  only for legacy/injected callers that can observe lifecycle but not the review subject. */
   reviewInputDigest?: string;
+  /** W1-T15559: the head `reviewInputDigest` was computed from, present exactly when it is. */
+  reviewInputHeadSha?: string;
 }
 
 /** ANCHORED ON `/pull/<n>`, mirroring run-task.ts's own `prUrlTarget` — duplicated locally rather than imported,
@@ -13727,7 +13735,7 @@ function prLifecycleFromRow(row: RestPullRow, engineRevision: string): PrLifecyc
     closed: state === "CLOSED",
     ...(typeof baseRef === "string" && baseRef ? { baseRef } : {}),
     ...(typeof row.created_at === "string" ? { createdAt: row.created_at } : {}),
-    ...(currentInput !== undefined ? { reviewInputDigest: currentInput } : {}),
+    ...(currentInput !== undefined ? { reviewInputDigest: currentInput, reviewInputHeadSha: headSha as string } : {}),
   };
 }
 
@@ -14169,6 +14177,10 @@ export interface PostReviewStatusGuardedOpts {
   /** W1-T15030: the run that took this run's claim over, re-read inside the review-status lock before the post. A
    *  named taker refuses the post (`review.post_refused` reason `claim_lost`): nothing is posted or escalated. */
   claimLost?: () => Promise<string | undefined>;
+  /** W1-T15559: set by runReview. A post the W1-T2793 subject-freshness rule refuses then retires this run's own pending
+   *  status on `sha` and requeues the PR's current head ({@link retireSupersededReview}). `post` is a test seam; the
+   *  default is {@link postReviewStatus}. */
+  retireOnSubjectChange?: { post?: (o: { owner: string; repo: string; sha: string; state: "error"; description?: string }) => void | Promise<void> };
 }
 
 type ReviewerCodeFreshness =
@@ -14193,6 +14205,8 @@ export interface PostReviewStatusGuardedResult {
   taskHold?: string;
   /** W1-T15030: the run that took this run's claim over; set when the post was refused `claim_lost`. */
   claimLost?: string;
+  /** W1-T15559: set when the subject-freshness rule refused the post and {@link retireSupersededReview} ran. */
+  subjectChanged?: SupersededReviewRetirement;
   /** Present only when `posted` is false — either {@link decideReviewStatusPost} refused the write (see
    * `review.post_refused`), or the post itself failed after retries or as a permanent error (`review.post_failed`). */
   reason?: string;
@@ -14422,6 +14436,77 @@ export async function postReviewStatusGuarded(
   } finally {
     handle.release();
   }
+}
+
+/** W1-T15559: what {@link retireSupersededReview} did after a subject-freshness refusal. */
+export interface SupersededReviewRetirement {
+  /** The PR's head at the refusal; absent when the lifecycle read could not name it. */
+  newHeadSha?: string;
+  /** True when this run's own pending on the refused head was replaced. */
+  statusReplaced: boolean;
+  /** Why it was not, when it was not: another run's status, a non-pending state, or an unreadable status. */
+  statusKept?: string;
+}
+
+/** W1-T15559: the post was refused by the W1-T2793 subject-freshness rule — {@link decideReviewStatusPost}'s second
+ *  check, which only an open lifecycle reaches — for a caller that asked to retire on it. Read after a refusal only. */
+function subjectChangeRefused(opts: PostReviewStatusGuardedOpts, lifecycle: PrLifecycleState): boolean {
+  return opts.retireOnSubjectChange !== undefined && !lifecycle.merged && !lifecycle.closed &&
+    opts.reviewInputDigest !== undefined && lifecycle.reviewInputDigest !== undefined &&
+    opts.reviewInputDigest !== lifecycle.reviewInputDigest;
+}
+
+/** W1-T15559: the description of a superseded review's retired pending. Names the refusal; it is no verdict. */
+export function supersededReviewDescription(newHeadSha: string | undefined): string {
+  const moved = newHeadSha === undefined ? "the PR's head or body changed" : `the PR moved to ${newHeadSha.slice(0, 7)}`;
+  return `remudero-review: superseded — post refused, review input changed (${moved}); the current head is requeued`
+    .slice(0, STATUS_DESC_MAX);
+}
+
+/** W1-T15559 — a review whose post the subject-freshness rule refused (PR #21352, 2026-12-01: a 49-minute review of
+ *  c0be5d2a9 refused at 16:25Z after the head moved at 16:08Z) left its own `review in progress` pending on the old head
+ *  until it aged out, and queued nothing for the new one. Runs inside the review-status lock, after the refusal row.
+ *  (1) Replaces the live `remudero-review` on `opts.sha` only when it is pending and its writer is this run, with
+ *  `error` naming the refusal — never success or failure, so no verdict is published and no fix round wakes on it.
+ *  (2) Requeues the current head with one {@link REVIEW_REQUEUED_STEP} row, the sweep's existing re-review request,
+ *  whose `review_key` the sweep releases; it names the PR, both heads, the refusal and what the status did. */
+async function retireSupersededReview(opts: PostReviewStatusGuardedOpts,
+  lifecycle: PrLifecycleState): Promise<SupersededReviewRetirement> {
+  const newHeadSha = lifecycle.reviewInputHeadSha;
+  let statusKept: string | undefined;
+  try {
+    const fetch: GhApiFetcher = opts.fetchPublisher ?? ((args) => ghJsonAsync(args));
+    const raw = await fetch(combinedStatusRestArgs(opts.owner, opts.repo, opts.sha)) as {
+      statuses?: Array<{ context?: string; state?: string; description?: string }>;
+    } | null;
+    if (!raw || !Array.isArray(raw.statuses)) throw new Error("combined commit status has no readable statuses array");
+    const live = raw.statuses.find((status) => status?.context === REVIEW_CONTEXT);
+    const writer = reviewLiveStatusWriterRun(live?.description);
+    if (live?.state !== "pending") statusKept = `the live remudero-review is ${live?.state ?? "absent"}, not this run's pending`;
+    else if (writer !== opts.runId) statusKept = `the live pending is owned by run ${writer ?? "unreadable"}, not this run`;
+    else {
+      const refused = await postRenewingOnce(opts.retireOnSubjectChange?.post ?? postReviewStatus, { owner: opts.owner,
+        repo: opts.repo, sha: opts.sha, state: "error" as const, description: supersededReviewDescription(newHeadSha) }, opts.renewToken);
+      if (refused !== undefined) statusKept = `GitHub refused the renewed token: ${refused}`;
+    }
+  } catch (error) {
+    // Recorded, not erased: the requeue row below carries status_replaced false and this reason.
+    statusKept = `the pending could not be replaced: ${String((error as Error)?.message ?? error)}`;
+  }
+  const statusReplaced = statusKept === undefined;
+  const requeuedInput = lifecycle.reviewInputDigest;
+  appendLedger(opts.ledgerPath, {
+    run_id: opts.runId, task_id: opts.taskId, step: REVIEW_REQUEUED_STEP, reason: REVIEW_INPUT_CHANGED,
+    ...(opts.prUrl !== undefined ? { pr_url: opts.prUrl } : {}),
+    head_sha: newHeadSha ?? null, refused_head_sha: opts.sha, attempted_state: opts.state,
+    ...(newHeadSha !== undefined && opts.prUrl !== undefined && requeuedInput !== undefined
+      ? { review_key: `input:${JSON.stringify([opts.taskId, opts.prUrl, newHeadSha, requeuedInput])}` } : {}),
+    ...(requeuedInput !== undefined ? { review_input_digest: requeuedInput } : {}),
+    ...(opts.reviewInputDigest !== undefined ? { refused_input_digest: opts.reviewInputDigest } : {}),
+    post_refused: true, requeued: true, status_replaced: statusReplaced,
+    ...(statusKept !== undefined ? { status_kept: statusKept } : {}),
+  });
+  return { ...(newHeadSha !== undefined ? { newHeadSha } : {}), statusReplaced, ...(statusKept !== undefined ? { statusKept } : {}) };
 }
 
 /** W1-T14235: the live remudero-review state at this head, read inside the lock. */
@@ -14748,10 +14833,12 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
         ...(opts.reviewInputDigest !== undefined ? { review_input_digest: opts.reviewInputDigest } : {}),
         ...(opts.reviewEngineRevision !== undefined ? { review_engine_revision: opts.reviewEngineRevision } : {}),
       });
+      const subjectChanged = subjectChangeRefused(opts, lifecycle) ? await retireSupersededReview(opts, lifecycle) : undefined;
       return {
         posted: false,
         reason: decision.reason,
         ...(lifecycle.merged ? { lifecycle: "merged" as const } : lifecycle.closed ? { lifecycle: "closed" as const } : {}),
+        ...(subjectChanged !== undefined ? { subjectChanged } : {}),
       };
     }
     if (opts.outboxBeforePost === true && planLintRetryIdentity === undefined && opts.reopenedDegradedTerminal !== true) {

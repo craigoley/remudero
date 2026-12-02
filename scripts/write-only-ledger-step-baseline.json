@@ -1401,6 +1401,7 @@
     "worktree_retire.would_retire"
   ],
   "recordOnly": {
+    "implement.self_check": "W1-T15527: one evidence row per pre-open reviewer self-check on an implement build (state, uncleared criteria, duration); W1-T15529 will read the durations for the self-check bound.",
     "test_slot.static_exceeds_host": "W1-T15479: one evidence row when a static stage whose own peak exceeds the host's MemTotal runs at once; the returned outcome exceeds_host_memory is what the caller decides on, so nothing re-reads the row.",
     "plan.not_run": "W1-T15068: the receipt that a plan worker never started (a fleet hold or a retired daemon withheld it), so the lane filed nothing and released its ids. Nothing decides on the row; the next run plans again.",
     "triage.not_run": "W1-T15068: the receipt that a triage worker never started (a fleet hold or a retired daemon withheld it), so the entry stays new and its claim is released. Nothing decides on the row; the next pass triages the entry again.",

@@ -1,23 +1,25 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, posix } from "node:path";
+import { isMap, isScalar, isSeq, parseDocument, stringify } from "yaml";
 
 import { backlogEvidence, backlogLandingGuard, judgeBacklog, ownProofsHoldOnMain, satisfiedByMainFromRows, type BacklogDisposition } from "./backlog-gardener.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { landTaskFilesAsync, type LandTaskFilesOpts, type TaskFileInput, type TaskFilesLandingResult } from "./feedback-landing.js";
 import { writeAtomic } from "./fs-race-safe.js";
-import { gardenLedgerBucket, gardenStatePath, readGardenState, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec } from "./gardener.js";
+import { gardenLedgerBucket, gardenStatePath, readGardenState, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type GardenTaskIdMinter } from "./gardener.js";
 import { readMainHistory } from "./hot-file-gardener.js";
 import { readOriginMainSha } from "./inbox.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { machineShardFilingRefusal, reparkStaleRuling } from "./machine-filing.js";
-import { parseTasksFromYaml, type Task } from "./plan.js";
+import { renderFilingRulingBlock, type MachineJudgement } from "./machine-filing-judge.js";
+import { parseTasksFromYaml, type Plan, type Task } from "./plan.js";
 import { grepProofHeldAt, planCheapFingerprint, planInventory, type PlanGardenOps, type PlanInventory, type PlanOpsCatalog, type PlanOpsRead } from "./plan-gardener.js";
 import { escapeGrepLiteral, planPrPreflightAtCommitAsync } from "./plan-pr-emitter.js";
 import { PR_OPEN_SATISFIED_BY_MAIN_STEP } from "./pr-open.js";
 import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
 import { INSTRUMENT_SURFACE, commentOnlyGrepProofRefusal, isDialectPrefixed } from "./review.js";
-import { lintTask, promoteIntroducedPlanOnlyDiagnostics, sharedProofViolations } from "./task-linter.js";
+import { declaresDesignInvariant, designContractChanged, lintTask, promoteIntroducedPlanOnlyDiagnostics, sharedProofViolations, taskRulingPin } from "./task-linter.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 /**
@@ -34,8 +36,8 @@ import { hostWorktreeGitAsync } from "./worktree-git.js";
  * PR stays on the SLO ladder (HELD_ESCALATION_SLO_MS in sweep.ts), which judges a rebuild or a digest.
  */
 
-export type RedesignClass = "amend" | "retire";
-export const REDESIGN_CLASSES: readonly RedesignClass[] = ["amend", "retire"];
+export type RedesignClass = "amend" | "retire" | "split";
+export const REDESIGN_CLASSES: readonly RedesignClass[] = ["amend", "retire", "split"];
 export const REDESIGN_NAME = "redesign";
 export const REDESIGN_JUDGED_STEP = "redesign.judged";
 const REDESIGN_SCORECARD_STEP = `${REDESIGN_NAME}.scorecard`;
@@ -44,7 +46,7 @@ export const REDESIGN_OPS_LANDING_RESULT_STEP = `${REDESIGN_NAME}.ops_landing_re
 /** A submitted ops record no landing result answered for this long was lost (a restart, a skipped landing), so is released. */
 export const REDESIGN_OPS_LANDING_LOST_MS = 2 * 60 * 60_000;
 /** A refusal that judged nothing about the record's bytes: another edit holds the path, or main moved under it. */
-const UNJUDGED_REFUSAL = /^(?:another edit of .+ waits for its landing|origin\/main (?:does not hold|changed) )/;
+const UNJUDGED_REFUSAL = /^(?:another edit of .+ waits for its landing|another member of the atomic landing was removed or changed|origin\/main (?:does not hold|changed) )/;
 /** A hold younger than this is left to the fix lane's own next pass; an hour also bounds re-asking on a flapping hold. */
 export const REDESIGN_AFTER_MS = 60 * 60_000;
 /** BACKSTOP on spend: how many tasks one pass asks about. Each answer is one Architect spawn, and each landing is one
@@ -76,6 +78,18 @@ export interface RedesignEdit {
   reason: string;
 }
 
+/** W1-T15406: one child of a split: the parent's criteria it carries (1-based), the parent files it declares, its approach. */
+export interface RedesignSplitChild {
+  criteria: number[];
+  files: string[];
+  amendment: string;
+}
+
+export interface RedesignSplit {
+  children: RedesignSplitChild[];
+  reason: string;
+}
+
 interface RedesignRetirement {
   retirement: Extract<BacklogDisposition, { kind: "retire" }>["retirement"];
   reason: string;
@@ -89,6 +103,7 @@ export type RedesignAction = GardenAction<RedesignClass> & {
 } & (
   | { class: "amend"; edit: RedesignEdit }
   | { class: "retire"; edit: RedesignRetirement; confirmation: string; original: string }
+  | { class: "split"; edit: RedesignSplit; original: string }
 );
 
 export interface RedesignCandidate {
@@ -125,12 +140,16 @@ export interface RedesignSources {
   judgeText: (prompt: string) => Promise<string>;
   /** The landing guard's verdict on the edited shard, checked before an amend is accepted, so an amendment the guard
    *  would refuse is a recorded refusal rather than a filing that fails on every pass. */
-  landingRefusal: (rel: string, text: string, pinnedBase?: string) => string | undefined;
+  landingRefusal: (rel: string, text: string, pinnedBase?: string, catalog?: Plan) => string | undefined;
   /** Signatures a landed PR carried, an open PR carries, or an operator's close declined: none is asked again. */
   settled: () => ReadonlySet<string>;
   /** A repo file's text at the Architect's head, or undefined when it is absent; lets the edit guard read a grep proof's
    *  target. Without it only a pattern that opens with a comment opener is judged. */
   readTarget?: (rel: string) => string | undefined;
+  /** W1-T15406: reserves one task id for a split child against the branch its landing files from. Absent, no split lands. */
+  mintTaskId?: GardenTaskIdMinter;
+  prepareSplitMinter?: () => Promise<GardenTaskIdMinter>;
+  judgeSplitChild?: (task: Task, catalog: Plan) => Promise<MachineJudgement>;
 }
 
 const signatureOf = (id: string, evidence: readonly string[]): string =>
@@ -392,6 +411,9 @@ export function redesignPrompt(candidate: RedesignCandidate): string {
     "or security decision, answer GRILL.",
     "The amended record must pass the plan linter as it lands: every added path stays inside the task's one concern",
     "(Rule 19 sizing at its risk), and a record with `author_class: machine` may declare only paths that already exist.",
+    "Answer SPLIT when the claims are right but too much for one build: name two or more child tasks, give each a",
+    "non-empty set of the task's criterion numbers (every criterion in exactly one child; code copies each claim and proof",
+    "verbatim), a non-empty subset of the task's `files:` (never a new path) and an amendment telling its builder the approach.",
     "Answer RETIRE if the work is already done or overtaken on main. Use closed for completed work and withdrawn for a",
     "superseded task. Code must confirm the retirement through the task's proofs, a build satisfied by main, or a merged",
     "replacement that covers the declared files and satisfies the proofs. Give a one-sentence reason. Otherwise GRILL",
@@ -402,6 +424,7 @@ export function redesignPrompt(candidate: RedesignCandidate): string {
     "Answer with exactly one line starting `REDESIGN:` followed by a JSON object:",
     '{"verdict":"amend"|"grill","reason":"one sentence","files_add":["path"],"proofs":[{"criterion":1,"proof":"unit test: ..."}],"amendment":"plain text"}',
     '{"verdict":"retire","retirement":"closed"|"withdrawn","reason":"one sentence"}',
+    '{"verdict":"split","reason":"one sentence","children":[{"criteria":[1],"files":["path"],"amendment":"plain text"}]}',
     "",
     ...(candidate.trailerless ? [
       "THIS PR HAS NO TASK RECORD: no amendment or retirement can land for it. Answer GRILL, and put the threat model",
@@ -419,6 +442,7 @@ export function redesignPrompt(candidate: RedesignCandidate): string {
 
 type Parsed =
   | { verdict: "amend"; edit: RedesignEdit }
+  | { verdict: "split"; edit: RedesignSplit }
   | { verdict: "retire"; edit: RedesignRetirement }
   | { verdict: "grill" | "unparseable"; reason: string };
 
@@ -439,6 +463,17 @@ export function parseRedesignAnswer(text: string): Parsed {
     return (retirement === "closed" || retirement === "withdrawn") && reason
       ? { verdict: "retire", edit: { retirement, reason: reason.replace(/\s+/g, " ") } }
       : { verdict: "unparseable", reason: "retire needs a closed or withdrawn retirement and a reason" };
+  }
+  if (value.verdict === "split") {
+    const children = value.children;
+    if (!Array.isArray(children)) return { verdict: "unparseable", reason: "split needs a children array" };
+    const shaped = children.every((c) => c !== null && typeof c === "object" && !Array.isArray(c) &&
+      Array.isArray((c as Row).criteria) && ((c as Row).criteria as unknown[]).every(Number.isSafeInteger) &&
+      Array.isArray((c as Row).files) && ((c as Row).files as unknown[]).every((f) => typeof f === "string") &&
+      typeof (c as Row).amendment === "string" && ((c as Row).amendment as string).trim() !== "");
+    if (!reason || !shaped) return { verdict: "unparseable", reason: "split needs a reason and children of {criteria, files, amendment}" };
+    return { verdict: "split", edit: { reason: reason.replace(/\s+/g, " "), children: children.map((c) => ({
+      criteria: [...(c as Row).criteria as number[]], files: [...(c as Row).files as string[]], amendment: ((c as Row).amendment as string).trim() })) } };
   }
   if (value.verdict !== "amend") return { verdict: "unparseable", reason: `verdict ${JSON.stringify(value.verdict)}` };
   const filesAdd = Array.isArray(value.files_add) ? value.files_add : [];
@@ -534,6 +569,169 @@ function applyRedesignRetirement(text: string, rel: string, edit: RedesignRetire
   return { text: reparkStaleRuling(next, rel), task };
 }
 
+/**
+ * W1-T15406: the split rung's rules, checked in code (Craig 2026-11-30: a split that keeps every claim verbatim is not
+ * narrowing). Two or more children; every parent criterion in exactly one child; each child declares a non-empty subset
+ * of the parent's `files:` and grants nothing new. Only a queued, unretired ops record splits: core's public plan takes
+ * no new record. Each child carries fewer criteria than its parent, so repeated splits end at single-criterion tasks.
+ */
+export function redesignSplitRefusal(task: Task, split: RedesignSplit, isOpsRecord: boolean): string | undefined {
+  if (!isOpsRecord) return "only an ops record splits: the public plan takes no new task record";
+  if (task.status !== "queued" || task.retirement !== undefined) return "only a queued, unretired task splits";
+  const count = (task.acceptance ?? []).length;
+  if (split.children.length < 2) return "a split needs two or more children";
+  const seen = new Map<number, number>();
+  for (const [at, child] of split.children.entries()) {
+    if (child.criteria.length === 0) return `child ${at + 1} carries no criterion`;
+    for (const n of child.criteria) {
+      if (n < 1 || n > count) return `child ${at + 1} names criterion ${n}, which the task does not have`;
+      if (seen.has(n)) return `criterion ${n} is in child ${seen.get(n)! + 1} and child ${at + 1}`;
+      seen.set(n, at);
+    }
+    if (child.files.length === 0) return `child ${at + 1} declares no file`;
+    const extra = child.files.find((f) => !(task.files ?? []).includes(f));
+    if (extra !== undefined) return `child ${at + 1} declares ${extra}, which the task does not`;
+    if (new Set(child.files).size !== child.files.length) return `child ${at + 1} declares a file twice`;
+  }
+  const missing = Array.from({ length: count }, (_, i) => i + 1).filter((n) => !seen.has(n));
+  if (missing.length > 0) return `criterion ${missing.join(", ")} is in no child`;
+  // A design invariant is a task-wide linter obligation. Because split criteria have exactly one
+  // owner, copying that design to multiple children would leave at least one child without its
+  // required invariant claim. Keep the normal task lint unchanged and refuse this incompatible
+  // partition before any child ids are reserved or any landing is submitted.
+  const invariantSlugs = [...(task.design ?? "").matchAll(/^[ \t]*INVARIANT[ \t]+([a-z0-9][a-z0-9-]*)[ \t]*:/gm)].map((m) => m[1]!);
+  for (const slug of invariantSlugs) {
+    const owners = (task.acceptance ?? []).flatMap((criterion, index) =>
+      new RegExp(`\\binvariant:${slug}\\b`).test(criterion.claim) ? [index + 1] : []);
+    if (owners.length !== 1 || split.children.some((child) => !child.criteria.includes(owners[0]!))) {
+      return `design invariant ${slug} cannot be split across children while each child keeps the parent's design and each criterion has one owner`;
+    }
+  }
+  return undefined;
+}
+
+/** The record's lines after `- id:` as top-level blocks: a `  key:` line and its deeper or blank continuation lines.
+ *  An indent-2 comment is its own block, keyed "#". */
+function topLevelBlocks(lines: readonly string[]): Array<{ key: string; lines: string[] }> {
+  const blocks: Array<{ key: string; lines: string[] }> = [];
+  for (const line of lines) {
+    const key = /^ {2}([A-Za-z_][\w-]*):/.exec(line)?.[1] ?? (/^ {2}#/.test(line) ? "#" : undefined);
+    if (key !== undefined || blocks.length === 0) blocks.push({ key: key ?? "?", lines: [line] });
+    else blocks.at(-1)!.lines.push(line);
+  }
+  return blocks;
+}
+
+function splitDesignWithLine(design: string, line: string): string {
+  const kept = design.replace(/\s+$/, "");
+  return kept === "" ? `${line}\n` : `${kept}\n${line}\n`;
+}
+
+/** Child fields a split never copies: the parent's progress, pointers, ruling and retirement are its own. */
+const SPLIT_DROPPED = new Set(["#", "title", "status", "attempts", "pr", "retirement", "superseded_by", "risk_ruling",
+  "hand_built", "expedite", "expedite_invalid", "amendment", "files", "acceptance", "dispatch_hold", "origin", "moved_from"]);
+
+export interface RedesignSplitDraft {
+  parent: string;
+  children: Array<{ id: string; rel: string; text: string }>;
+}
+
+/**
+ * W1-T15406: the withdrawn parent and its children, or why the split cannot be drawn safely. Each child's acceptance is
+ * the parent's own YAML items, byte for byte, in the parent's order; the drafted children are parsed back and their
+ * criteria, taken together, must equal the parent's exactly, so no claim or proof can drift in the copy.
+ */
+export function applyRedesignSplit(
+  text: string, rel: string, split: RedesignSplit, signature: string, childIds: readonly string[], date: string,
+): RedesignSplitDraft | { refused: string } {
+  const [task, ...others] = parseTasksFromYaml(text, rel);
+  if (task === undefined || others.length > 0) return { refused: "a split needs a shard holding one record" };
+  if (childIds.length !== split.children.length || new Set(childIds).size !== childIds.length) return { refused: "a split needs one fresh id per child" };
+  const lines = text.replace(/\n+$/, "").split("\n");
+  const idAt = lines.findIndex((line) => /^- id:/.test(line));
+  if (idAt === -1) return { refused: "the shard does not open with its record's id" };
+  const blocks = topLevelBlocks(lines.slice(idAt + 1));
+  const document = parseDocument(text, { keepSourceTokens: true });
+  if (document.errors.length > 0 || !isSeq(document.contents) || !isMap(document.contents.items[0])) {
+    return { refused: "the task has no parseable block-list acceptance:" };
+  }
+  const acceptancePair = document.contents.items[0].items.find((pair) => isScalar(pair.key) && pair.key.value === "acceptance");
+  if (acceptancePair === undefined || !isSeq(acceptancePair.value)) {
+    return { refused: "the task has no sequence acceptance:" };
+  }
+  // Read the actual YAML sequence nodes instead of assuming block-list indentation or rejecting
+  // flow sequences. Node ranges keep each item's original spelling; flow-item comments live in
+  // the range's `after` portion and must travel with that item when the child list is rendered.
+  const items: string[][] = [];
+  const sequenceToken = acceptancePair.value.srcToken;
+  const dashes = sequenceToken?.type === "block-seq"
+    ? sequenceToken.items.map((entry) => entry.start.find((token) => token.type === "seq-item-ind")?.offset)
+    : [];
+  let at = 0;
+  for (const item of acceptancePair.value.items) {
+    const range = item.range;
+    if (range === null) return { refused: "the acceptance block is not one item per criterion" };
+    if (acceptancePair.value.flow) {
+      const suffix = item.comment === undefined ? "" : text.slice(range[1], range[2]);
+      items.push([`    - ${text.slice(range[0], range[1])}${suffix}`]);
+    } else {
+      // The item's own `-` indicator opens its bytes: a valid item may put its map on the next line, so the value's
+      // range alone would drop the dash and the child would parse that item as a map.
+      const lineStart = text.lastIndexOf("\n", (dashes[at] ?? range[0]) - 1) + 1;
+      items.push([text.slice(lineStart, range[1]).replace(/\n$/, "")]);
+    }
+    at++;
+  }
+  const criteria = task.acceptance ?? [];
+  if (items.length !== criteria.length) return { refused: "the acceptance block is not one item per criterion" };
+  // W1-T15406: each child is a new record, so the changed-task lint asks its design for INVARIANT or NO-INVARIANTS.
+  // A design filed before W1-T11746 declares neither; each child gains the one line the rule asks for, and nothing else.
+  const declaration = declaresDesignInvariant(task) ? undefined
+    : `NO-INVARIANTS: ${task.id} was filed before declared invariants (W1-T11746) and declares none; this split only moves its criteria.`;
+  const childDesign = declaration === undefined ? task.design : splitDesignWithLine(task.design ?? "", declaration);
+  const designBlock = declaration === undefined ? undefined
+    : stringify({ design: childDesign }, { lineWidth: 0 }).replace(/\n$/, "").split("\n").map((line) => (line ? `  ${line}` : line));
+  const kept = blocks.filter((b) => !SPLIT_DROPPED.has(b.key))
+    .map((b) => (b.key === "design" && designBlock !== undefined ? { key: b.key, lines: designBlock } : b));
+  if (designBlock !== undefined && !kept.some((b) => b.key === "design")) kept.push({ key: "design", lines: designBlock });
+  const dir = posix.dirname(rel);
+  const children = split.children.map((child, at) => {
+    const id = childIds[at]!;
+    const order = [...child.criteria].sort((a, b) => a - b);
+    const paragraph = [`${date}, by the redesign Architect (machine, split of ${task.id}, W1-T15406): ${split.reason}`, ...child.amendment.split("\n")]
+      .map((l) => (l.trim() ? `    ${l.trimEnd()}` : "")).join("\n");
+    const out = [
+      `- id: ${id}`,
+      `  title: ${JSON.stringify(`${task.title} (part ${at + 1} of ${split.children.length})`)}`,
+      ...kept.flatMap((b) => b.lines),
+      `  origin: ${JSON.stringify(`redesign-split:${task.id}#${at + 1}`)}`,
+      "  files:", ...child.files.map((f) => `    - ${f}`),
+      `  # redesign split: part ${at + 1} of ${split.children.length} of ${task.id}, signature=${signature}`,
+      "  status: queued", "  attempts: 0",
+      "  acceptance:", ...order.flatMap((n) => items[n - 1]!),
+      "  amendment: |", paragraph,
+    ];
+    return { id, rel: posix.join(dir, `${id}-split-of-${task.id.toLowerCase()}.yaml`), text: `${out.join("\n")}\n` };
+  });
+  const parent = applyRedesignRetirement(text, rel, { retirement: "withdrawn", reason: `split into ${childIds.join(", ")}: ${split.reason}` }, signature);
+  if ("refused" in parent) return parent;
+  const copied: Array<{ n: number; criterion: unknown }> = [];
+  for (const [at, child] of children.entries()) {
+    let parsed: Task[];
+    try { parsed = parseTasksFromYaml(child.text, child.rel); } catch (error) { return { refused: `child ${at + 1} does not parse: ${String(error)}` }; }
+    const [c] = parsed;
+    if (parsed.length !== 1 || c === undefined || c.id !== child.id) return { refused: `child ${at + 1} is not one record` };
+    if (c.risk !== task.risk || c.verify !== task.verify || c.priority !== task.priority || c.repo !== task.repo || c.type !== task.type ||
+        JSON.stringify(c.depends_on ?? []) !== JSON.stringify(task.depends_on ?? [])) return { refused: `child ${at + 1} changed risk, verify, priority, repo, type or depends_on` };
+    const order = [...split.children[at]!.criteria].sort((a, b) => a - b);
+    (c.acceptance ?? []).forEach((criterion, i) => copied.push({ n: order[i]!, criterion }));
+    if ((c.acceptance ?? []).length !== order.length) return { refused: `child ${at + 1} does not carry its criteria` };
+  }
+  copied.sort((a, b) => a.n - b.n);
+  if (JSON.stringify(copied.map((c) => c.criterion)) !== JSON.stringify(criteria)) return { refused: "the children's criteria are not the task's, verbatim" };
+  return { parent: parent.text, children };
+}
+
 function retirementConfirmation(task: Task, shard: string, sources: RedesignSources, repoRoot: string): string | undefined {
   const satisfied = satisfiedByMainFromRows(sources.ledger([PR_OPEN_SATISFIED_BY_MAIN_STEP], fixedClock(0).iso())).get(task.id);
   if (satisfied) return `Build ${satisfied.branch} (${satisfied.headSha.slice(0, 12)}) was recorded satisfied by main.`;
@@ -569,6 +767,19 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
         ? { task_id: candidate.id, outcome: "amend", reason: parsed.edit.reason }
         : { task_id: candidate.id, outcome: "refused", reason: refused };
       if (refused === undefined) actions.push({ ...action, class: "amend", reason: parsed.edit.reason, edit: parsed.edit });
+    } else if (parsed.verdict === "split") {
+      const task = plan.open.find((t) => t.id === candidate.id)!;
+      const placeholders = parsed.edit.children.map((_, i) => `${candidate.id}-S${i + 1}`);
+      const draft = applyRedesignSplit(candidate.text, candidate.shard, parsed.edit, candidate.signature, placeholders, "0000-00-00");
+      const catalog = { tasks: plan.all, byId: new Map(plan.all.map((record) => [record.id, record])) };
+      const refused = redesignSplitRefusal(task, parsed.edit, plan.ops?.shards.has(candidate.id) === true) ?? ("refused" in draft ? draft.refused
+        : sources.landingRefusal(candidate.shard, draft.parent, pinnedBase, catalog) ??
+          (task.author_class === "machine" && task.verify === "auto" ? undefined
+            : draft.children.map((c) => sources.landingRefusal(c.rel, c.text, "", catalog)).find((r) => r !== undefined)));
+      if (refused === undefined) actions.push({ ...action, class: "split", reason: parsed.edit.reason, edit: parsed.edit, original: candidate.text });
+      outcome = refused === undefined
+        ? { task_id: candidate.id, outcome: "split", reason: parsed.edit.reason }
+        : { task_id: candidate.id, outcome: "refused", reason: refused };
     } else if (parsed.verdict === "retire") {
       const draft = applyRedesignRetirement(candidate.text, candidate.shard, parsed.edit, candidate.signature);
       const confirmation = "refused" in draft ? undefined : retirementConfirmation(draft.task, candidate.shard, sources, deps.repoRoot);
@@ -589,7 +800,7 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
     // only, and a superseded head's answer changes nothing.
     const held = candidate.held === undefined ? {} : { pr_number: candidate.held.prNumber, head_sha: candidate.held.headSha,
       ...(candidate.held.prUrl === undefined ? {} : { pr_url: candidate.held.prUrl }) };
-    if (outcome.outcome !== "amend" && outcome.outcome !== "retire") {
+    if (outcome.outcome !== "amend" && outcome.outcome !== "retire" && outcome.outcome !== "split") {
       deps.log(REDESIGN_JUDGED_STEP, { ...outcome, ...held, signature: candidate.signature, evidence_keys: candidate.keys });
     }
   }
@@ -628,10 +839,11 @@ export function buildRedesignSources(deps: GardenerDeps, overrides: Partial<Rede
     judgeText: () => Promise.reject(new Error("the redesign Architect's spawn is not wired")),
     // backlogLandingGuard's two arms over the drafted text: a machine record is linted whole with admission, any
     // other record only for block violations its base did not already have.
-    landingRefusal: (rel, text, pinnedBase) => {
+    landingRefusal: (rel, text, pinnedBase, catalog) => {
       const exists = (p: string) => existsSync(join(deps.repoRoot, p));
       const head = parseTasksFromYaml(text, rel);
-      const base = parseTasksFromYaml(pinnedBase ?? readFileSync(join(deps.repoRoot, rel), "utf8"), rel);
+      // W1-T15406: an empty base is a new shard (a split child): every block violation in it is its own.
+      const base = pinnedBase === "" ? [] : parseTasksFromYaml(pinnedBase ?? readFileSync(join(deps.repoRoot, rel), "utf8"), rel);
       const sharedProofs = head.flatMap((task) => {
         const prior = base.find((b) => b.id === task.id);
         return promoteIntroducedPlanOnlyDiagnostics(
@@ -639,12 +851,16 @@ export function buildRedesignSources(deps: GardenerDeps, overrides: Partial<Rede
         ).filter((v) => v.severity === "block").map((v) => `${task.id}: ${v.check}: ${v.message}`);
       });
       if (sharedProofs.length > 0) return sharedProofs.join("; ");
-      if (head.some((t) => t.author_class === "machine")) return machineShardFilingRefusal(text, rel, { pathExists: exists, pathExistsAtBase: exists });
-      const blocks = (t: Task | undefined) => new Map((t === undefined ? [] : lintTask(t, { moduleExists: exists }).violations)
+      if (head.some((t) => t.author_class === "machine")) return machineShardFilingRefusal(text, rel, { pathExists: exists, pathExistsAtBase: exists, catalog });
+      // The changed-task pass's own rule (W1-T12832): a new or re-authored contract must declare its invariants.
+      const blocks = (t: Task | undefined, requireDesignInvariantDeclaration: boolean) => new Map((t === undefined ? []
+        : lintTask(t, { moduleExists: exists, requireDesignInvariantDeclaration }).violations)
         .filter((v) => v.severity === "block").map((v) => [v.check, v.message]));
       const reasons = head.flatMap((t) => {
-        const had = blocks(base.find((b) => b.id === t.id));
-        return [...blocks(t)].filter(([check]) => !had.has(check)).map(([check, message]) => `${t.id}: ${check}: ${message}`);
+        const prior = base.find((b) => b.id === t.id);
+        const require = designContractChanged(prior, t) || declaresDesignInvariant(t);
+        const had = blocks(prior, require);
+        return [...blocks(t, require)].filter(([check]) => !had.has(check)).map(([check, message]) => `${t.id}: ${check}: ${message}`);
       });
       return reasons.length > 0 ? reasons.join("; ") : undefined;
     },
@@ -681,17 +897,75 @@ function opsRedesignLandingProof(action: RedesignAction, original: string, edite
 }
 
 export function redesignGardenSpec(
-  deps: GardenerDeps, overrides: Partial<RedesignSources> = {}, opsSeam?: Pick<PlanGardenOps, "read" | "land">,
+  deps: GardenerDeps, overrides: Partial<RedesignSources> = {}, opsSeam?: Pick<PlanGardenOps, "read" | "land" | "landingBranch">,
 ): GardenSpec<RedesignClass, RedesignInventory, RedesignAction, GardenCheckout> {
   const sources = buildRedesignSources(deps, overrides);
   let readOps: PlanOpsCatalog | undefined;
+  let catalog: Plan;
+  type SplitLanding = { inputs: TaskFileInput[] } | { refused: string; retryable?: true };
+  const preparedSplits = new Map<string, SplitLanding>();
   const isPublic = (action: RedesignAction) => readOps === undefined || !readOps.shards.has(action.target);
+  /** W1-T15406: a split's one landing: the withdrawn parent and every child, each child under an id reserved against
+   *  the ops landing's own branch. Refused before any id is reserved when the record moved or nothing can reserve. */
+  const splitLandingInputs = async (
+    action: Extract<RedesignAction, { class: "split" }>, mint: GardenTaskIdMinter | undefined,
+  ): Promise<SplitLanding> => {
+    const opsPath = readOps?.shards.get(action.target);
+    if (opsPath === undefined) return { refused: "only an ops record splits: the public plan takes no new task record" };
+    const original = readOps?.sources.get(opsPath);
+    if (original !== action.original) return { refused: "the shard changed after the split was judged", retryable: true };
+    const branch = opsSeam?.landingBranch?.();
+    if (mint === undefined || branch === undefined) return { refused: "no task-id minter for the ops landing", retryable: true };
+    const ids: string[] = [];
+    const refuse = async (refused: string, retryable?: true): Promise<SplitLanding> => {
+      for (const id of ids) {
+        if (mint.releaseAsync) await mint.releaseAsync(id, refused);
+        else mint.release?.(id, refused);
+      }
+      return { refused, retryable };
+    };
+    try {
+      for (const _child of action.edit.children) ids.push(mint(branch));
+    } catch (error) {
+      const reason = `a child id could not be reserved: ${String((error as Error)?.message ?? error)}`;
+      return refuse(reason, true);
+    }
+    const draft = applyRedesignSplit(original, opsPath, action.edit, action.signature, ids, sources.clock.date().toISOString().slice(0, 10));
+    if ("refused" in draft) return refuse(draft.refused);
+    for (const child of draft.children) {
+      const [task] = parseTasksFromYaml(child.text, child.rel);
+      if (task!.author_class === "machine" && task!.verify === "auto") {
+        const judge = overrides.judgeSplitChild;
+        if (judge === undefined) return refuse("no risk judge for the machine split children", true);
+        const pin = taskRulingPin(task!);
+        const decision = await judge(task!, catalog).catch((error: unknown) => {
+          const reason = `the split child's risk judgment failed: ${String(error)}`;
+          return { kind: "unavailable" as const, reason };
+        });
+        if (decision.kind === "unavailable") return refuse(`${child.id}: ${decision.reason}`, true);
+        if (decision.ruling.action !== "proceed" || decision.ruling.verdict !== "low") {
+          return refuse(`${child.id}: the risk judge did not clear this split child: ${decision.ruling.reasons.join("; ")}`);
+        }
+        if (taskRulingPin(decision.task) !== pin) return refuse(`${child.id}: the split child changed before its ruling was written`, true);
+        child.text += renderFilingRulingBlock(task!, decision.ruling);
+      }
+      const reason = sources.landingRefusal(child.rel, child.text, "", catalog);
+      if (reason !== undefined) return refuse(reason);
+    }
+    const claim = (id: string) => `${id} is a split child of ${action.target} carrying its claims verbatim`;
+    return { inputs: [
+      { relPath: opsPath, content: draft.parent, claim: `${action.target} is withdrawn into its split children`,
+        proof: `grep: ^  retirement: withdrawn[[:space:]]*$ in ${opsPath}` },
+      ...draft.children.map((c) => ({ relPath: c.rel, content: c.text, claim: claim(c.id), proof: `grep: ^- id: ${escapeGrepLiteral(c.id)}[[:space:]]*$ in ${c.rel}`, newFile: true as const })),
+    ].map((input) => ({ ...input, atomicGroup: action.signature })) };
+  };
   return {
     name: REDESIGN_NAME,
     classes: REDESIGN_CLASSES,
     review: {
       amend: "a task amendment is the Architect's judgement call; close this PR to decline it.",
       retire: "a task retirement is the Architect's judgement call backed by main; close this PR to decline it.",
+      split: "a task split is the Architect's judgement call; every claim is kept verbatim (checked in code); close this PR to decline it.",
     },
     landingRefusal: backlogLandingGuard(deps),
     cheapFingerprint: () => `${planCheapFingerprint(deps.repoRoot, deps.stateDir)}:${gardenLedgerBucket(sources.clock)}`,
@@ -699,7 +973,18 @@ export function redesignGardenSpec(
     inventoryAsync: async () => {
       const snapshot = await opsSeam?.read();
       readOps = snapshot?.outcome === "ok" ? snapshot : undefined;
-      return redesignInventory(readOps ? buildRedesignSources(deps, overrides, snapshot) : sources, deps);
+      const active = readOps ? buildRedesignSources(deps, overrides, snapshot) : sources;
+      const plan = active.plan();
+      catalog = { tasks: plan.all, byId: new Map(plan.all.map((task) => [task.id, task])) };
+      return redesignInventory({ ...active, plan: () => plan }, deps);
+    },
+    prepare: async (_ws, plan) => {
+      preparedSplits.clear();
+      const splits = plan.actions.filter((action) => action.class === "split");
+      if (splits.length === 0) return [];
+      const mint = overrides.prepareSplitMinter === undefined ? sources.mintTaskId : await overrides.prepareSplitMinter();
+      for (const action of splits) preparedSplits.set(action.signature, await splitLandingInputs(action, mint));
+      return [];
     },
     fingerprint: (i) => i.actions.map((a) => a.signature).join(",") || "none",
     unfinished: (i) => i.actions.length > 0,
@@ -727,6 +1012,14 @@ export function redesignGardenSpec(
         if (action.class === "retire" && original !== action.original) {
           deps.log(REDESIGN_JUDGED_STEP, { task_id: action.target, outcome: "refused", reason: "the shard changed after retirement was confirmed",
             signature: action.signature, evidence_keys: action.keys, retryable: true });
+          continue;
+        }
+        if (action.class === "split") {
+          const split = preparedSplits.get(action.signature)!;
+          if ("refused" in split) {
+            deps.log(REDESIGN_JUDGED_STEP, { task_id: action.target, outcome: "refused", reason: split.refused, signature: action.signature,
+              evidence_keys: action.keys, ...(split.retryable ? { retryable: true } : {}) });
+          } else opsInputs.push(...split.inputs.map((input) => ({ input, action })));
           continue;
         }
         const edited = action.class === "retire"
@@ -783,7 +1076,7 @@ export function redesignGardenSpec(
           ]), "",
           ...landed.map((a) => [
             `- **${a.target}** (\`${a.shard}\`): ${a.reason}`,
-            ...(a.class === "retire" ? [`  - ${a.edit.retirement}: ${a.confirmation}`] : [
+            ...(a.class === "retire" ? [`  - ${a.edit.retirement}: ${a.confirmation}`] : a.class === "split" ? [] : [
               ...(a.edit.filesAdd.length ? [`  - files added: ${a.edit.filesAdd.map((p) => `\`${p}\``).join(", ")}`] : []),
               ...a.edit.proofs.map((p) => `  - criterion ${p.criterion}'s proof is now \`${p.proof}\``),
             ]),

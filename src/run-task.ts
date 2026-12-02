@@ -418,7 +418,7 @@ import { flowGardenSpec } from "./lib/flow-remedy-gardener.js";
 import { FIX_LANE_WINDOW_MS, fixLaneGardenSpec, readOperatorInterventions, type FixLaneSources, type InterventionRead } from "./lib/fix-lane-gardener.js";
 import { conflictedFilePaths, hotFileGardenSpec, readMainHistory, type HotFileGardenSources } from "./lib/hot-file-gardener.js";
 import {
-  gardenFamilyRecord, ledgerCorpusSpan, machineJudgeFoundWork, machineJudgeInputsAsync, machineJudgePlanSource, mechanicalDecisions, operatorRulingTimes, readOperatorReleaseRecords,
+  gardenFamilyRecord, ledgerCorpusSpan, machineSplitChildJudge, machineJudgeFoundWork, machineJudgeInputsAsync, machineJudgePlanSource, mechanicalDecisions, operatorRulingTimes, readOperatorReleaseRecords,
   recordOperatorRelease, runMachineFilingJudge, unionTaskActivity, type MachineJudgePorts, type MechanicalPort,
 } from "./lib/machine-filing-judge.js";
 import { countRounds, countStepRows, filingEvidenceOf, type SymptomReading } from "./lib/mechanical-rulings.js";
@@ -16262,18 +16262,22 @@ export function callerSweepCommand(
  *  `machineAuthorVerifyViolation` refuses at `verify: auto`. The command stages the linter-checked
  *  bytes outside its checkout and uses the same gated landing bridge as the scheduled rung, so a
  *  manual inspection cannot leave a daemon checkout unable to refresh. */
+async function readTaskIdDestinationForMinter(checks: TaskIdDestinationChecks): Promise<{
+  destinationSnapshot: TaskIdDestinationSnapshot | null; destinationFailure?: string;
+}> {
+  try {
+    return { destinationSnapshot: (await taskIdDestinationSnapshot(checks)) ?? null };
+  } catch (error) {
+    // Report-only paths can continue; any reservation refuses with this cause.
+    return { destinationSnapshot: null, destinationFailure: taskIdDestinationFailureReason(error) };
+  }
+}
+
 /** The production CLI awaits its new source reads; the report/landing API stays synchronous. */
 export async function ciLearningCommandWithDestination(
   rest: string[], checks: TaskIdDestinationChecks = {}, command: typeof ciLearningCommand = ciLearningCommand,
 ): Promise<number> {
-  let destinationSnapshot: TaskIdDestinationSnapshot | null = null;
-  let destinationFailure: string | undefined;
-  try { destinationSnapshot = (await taskIdDestinationSnapshot(checks)) ?? null; }
-  catch (error) {
-    const reason = taskIdDestinationFailureReason(error);
-    destinationFailure = reason; // Report-only/deduplicated paths do not mint; a real mint refuses this cause.
-  }
-  return command(rest, { destinationSnapshot, destinationFailure });
+  return command(rest, await readTaskIdDestinationForMinter(checks));
 }
 
 export function ciLearningCommand(
@@ -16465,6 +16469,16 @@ export function ciLearningPlanOrigins(root: string): string[] {
     console.error("rmd ci-learning: the plan could not be read for already-filed findings — proceeding without it");
     return [];
   }
+}
+
+/** Prepare the plan destination's id population before a garden calls its synchronous minter. */
+export async function prepareGardenTaskIdMinter(
+  root: string,
+  log: Parameters<typeof ciLearningTaskIdMinter>[1],
+  checks: TaskIdDestinationChecks,
+  opts: Parameters<typeof ciLearningTaskIdMinter>[3],
+): Promise<ReturnType<typeof ciLearningTaskIdMinter>> {
+  return ciLearningTaskIdMinter(root, log, undefined, { ...opts, ...await readTaskIdDestinationForMinter(checks) });
 }
 
 const gardenMintBudgets = new Map<string, GardenMintBudget>();
@@ -29725,7 +29739,11 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       const judge = issueRevalidationRunTaskPorts({ owner, repo, repoRoot, stateDir, log });
       // W1-T14882: the plan case's ops source; its sealed landing records each redesign record's own outcome.
       const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log, landTaskFiles: redesignOpsLandTaskFiles(log, undefined, { codeRoot: repoRoot }) });
-      const pass = gardenPass(redesignGardenSpec(redesignDeps, { judgeText: (prompt) => judge.judgeText(prompt, 0) }, ops), redesignDeps);
+      // W1-T15406: a split's children take ids reserved against the ops landing's branch.
+      const risk = productionMachineFilingJudgePorts({ repoRoot, stateDir, worktreesRoot: worktreesDir(config), owner, repo, log });
+      const pass = gardenPass(redesignGardenSpec(redesignDeps, { judgeText: (prompt) => judge.judgeText(prompt, 0),
+        judgeSplitChild: machineSplitChildJudge(risk),
+        prepareSplitMinter: prepareGardenTaskIdMinter.bind(undefined, repoRoot, log, { destinationStateDir: () => stateDir }, mintOptions) }, ops), redesignDeps);
       return withDue(async () => { await pass(); await ops.settled(); }, pass.due!);
     }
     case "queue-judge": {
@@ -47215,6 +47233,8 @@ export {
 
 function runTaskCommandHost(): RunTaskCommandHost {
   return {
+    // W1-T15527: the pre-open self-check uses the review lane's reviewer spawn, as the fix round's does.
+    get runImplementSelfCheck() { return isTestRunner() ? undefined : runFixSelfCheck; },
     BRANCH_NAME_CONTRACT_PART,
     syncPlanOrRefuse,
     lintPlanForReview,

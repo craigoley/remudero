@@ -6,6 +6,7 @@
  * over every criterion, gives the worker one more turn on what did not clear, and records the result. The
  * posted review stays the only gate: this module never blocks a push.
  */
+import { systemClock, type Clock } from "./clock.js";
 import type { Config } from "./config.js";
 import type { Mount } from "./mounts.js";
 import { visibleCriteria, type AcceptanceCriterion } from "./plan.js";
@@ -151,4 +152,98 @@ export async function runFixSelfCheckWith(
     runId: args.runId, taskId: args.taskId, signal: args.signal, prompt: args.prompt,
   });
   return { transcript: workerTranscript(worker), worker };
+}
+
+/**
+ * W1-T15527: AN IMPLEMENT BUILD ASKS THE REVIEWER BEFORE ITS PR OPENS. The same review prompt and verdict contract as
+ * the posted review, over every criterion, judged on the builder's local change. No PR exists yet, and a shell-less
+ * builder's edits are still uncommitted, so the reviewer reads the change from the worktree.
+ */
+export function buildImplementSelfCheckPrompt(input: {
+  task: FixSelfCheckPromptInput["task"]; owner: string; repo: string; headSha: string; evidencePath?: string;
+}): string {
+  const count = input.task.acceptance?.length ?? 0;
+  return [
+    buildReviewPrompt({ task: input.task, prUrl: "(not opened yet)", owner: input.owner, repo: input.repo,
+      headSha: input.headSha, evidencePath: input.evidencePath }),
+    "",
+    `SELF-CHECK BEFORE THE PULL REQUEST OPENS: no PR exists yet, so do not look for one with gh. The change is local:`,
+    `HEAD ${input.headSha} plus any uncommitted edits. Read it from your cwd, the build worktree:`,
+    "  git diff $(git merge-base origin/main HEAD)   (committed and uncommitted changes)",
+    "  git status --porcelain                        (new files the diff above does not show)",
+    "This worktree is not throwaway: never edit, stage, commit, reset or check out anything in it.",
+    reviewerVerdictContract(count),
+  ].join("\n");
+}
+
+/** One reviewer check of the local change at `headSha`: its transcript, or a throw when the check could not run. */
+export type ImplementSelfCheckRun = (attempt: number, headSha: string) => Promise<string>;
+/** One builder continuation handed the uncleared lines; false when no turn could be spawned. */
+export type ImplementSelfCheckContinue = (lines: readonly string[]) => Promise<boolean>;
+
+export interface ImplementSelfCheckOutcome {
+  state: "clear" | "uncleared" | "unavailable";
+  checks: number;
+  continuations: number;
+}
+
+/**
+ * W1-T15527: check, hand back what did not clear, check again. It ends when a check clears, when the uncleared count
+ * stops falling (the builder made no progress on the last turn), or when a check or continuation is unavailable, so
+ * no fixed number of turns ends it. Every check writes one `implement.self_check` row. It never refuses the open.
+ */
+export async function runImplementSelfCheck(input: {
+  criteria: readonly AcceptanceCriterion[];
+  /** Read once per check; the daemon loop wants it asynchronous (W1-T12952). */
+  headSha: () => string | Promise<string>;
+  check: ImplementSelfCheckRun;
+  continueWorker: ImplementSelfCheckContinue;
+  log: (step: string, row: Record<string, unknown>) => void;
+  clock?: Clock;
+}): Promise<ImplementSelfCheckOutcome> {
+  const clock = input.clock ?? systemClock;
+  const now = () => clock.now();
+  let previousUncleared = Number.POSITIVE_INFINITY;
+  let continuations = 0;
+  for (let attempt = 1; ; attempt++) {
+    const headSha = await input.headSha();
+    const startedMs = now();
+    const row = { attempt, head_sha: headSha, criteria_total: input.criteria.length };
+    let decision: FixSelfCheckDecision;
+    try {
+      decision = decideFixSelfCheck(await input.check(attempt, headSha), input.criteria);
+    } catch (error) {
+      input.log("implement.self_check", { ...row, state: "unavailable",
+        reason: String((error as Error)?.message ?? error).slice(0, 500), duration_ms: now() - startedMs });
+      return { state: "unavailable", checks: attempt, continuations };
+    }
+    const uncleared = decision.unclearedIndices.length;
+    const stalled = decision.state === "uncleared" && uncleared >= previousUncleared;
+    input.log("implement.self_check", { ...row, state: decision.state, cleared_count: decision.clearedCount,
+      uncleared_count: uncleared, uncleared_indices: decision.unclearedIndices, duration_ms: now() - startedMs,
+      ...(stalled ? { stopped: "no-progress" } : {}) });
+    if (decision.state === "clear") return { state: "clear", checks: attempt, continuations };
+    if (stalled || decision.workerItems.length === 0) return { state: "uncleared", checks: attempt, continuations };
+    previousUncleared = uncleared;
+    let spawned: boolean;
+    try {
+      spawned = await input.continueWorker(implementSelfCheckUnclearedLines(headSha, decision.workerItems));
+    } catch (error) {
+      input.log("implement.self_check", { ...row, state: "unavailable", phase: "continuation",
+        reason: String((error as Error)?.message ?? error).slice(0, 500) });
+      return { state: "unavailable", checks: attempt, continuations };
+    }
+    if (!spawned) return { state: "uncleared", checks: attempt, continuations };
+    continuations++;
+  }
+}
+
+/** The continuation prompt for an implement builder whose change did not clear the pre-open self-check. */
+export function implementSelfCheckUnclearedLines(headSha: string, items: readonly FixSelfCheckWorkerItem[]): string[] {
+  return [
+    `SELF-CHECK UNCLEARED: before your pull request opens, the reviewer ran the posted review's own check on your`,
+    `change at ${headSha} and did not clear the criteria below. Fix each one in your change and keep every other`,
+    "criterion passing, then finish exactly as your task contract says. The posted review judges the result.",
+    ...items.map((item) => `- criterion ${item.criterionIndex}: ${item.claim}\n  reviewer: ${item.clause}`),
+  ];
 }
