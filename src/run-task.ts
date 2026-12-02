@@ -29411,6 +29411,12 @@ function* gardenLandInDestination(opts: GardenCheckoutOpts, root: string, branch
       mkdirSync(dirname(join(dest.root, relPath)), { recursive: true });
       writeFileSync(join(dest.root, relPath), readFileSync(join(root, relPath)));
     }
+    // W1-T15728: the new files belong to the destination, and the preflight reads the code at `root`: a copy left
+    // there is a shard on disk that git does not track, which the code's shard census refuses.
+    for (const relPath of landing.paths) {
+      yield* step(() => io.git("rm", "-q", "--cached", "--ignore-unmatch", "--", relPath));
+      rmSync(join(root, relPath), { force: true });
+    }
     const destIo: GardenLandIo = { ...io, git: dest.git, preflight: (input) => io.preflight({ ...input, codeRoot: root }) };
     return yield* gardenCommitAndOpen(opts, dest.root, branch, landing, destIo, { owner: at.owner, repo: at.repo });
   } finally {
