@@ -692,29 +692,39 @@ is_open() {
     a != "" && ($0 == a || index($0, a "/") == 1) { found = 1 }
     END { exit found ? 0 : 1 }'
 }
+# W1-T15799: split a path list on ':' and newlines in the shell, not with a printf|tr pipe per call.
+split_paths() {   # split_paths <list>...: sets SPLIT_PATHS
+  local IFS=$':\n' noglob=0
+  case "$-" in *f*) noglob=1 ;; esac
+  set -f; SPLIT_PATHS=($*); [ "$noglob" = 1 ] || set +f
+}
 is_protected_worktree() {
   local target="$1" protected
-  while IFS= read -r protected; do
+  split_paths "$PROTECTED_WORKTREE_ROOTS" "$LIVE_CHECKOUTS"
+  for protected in ${SPLIT_PATHS[@]+"${SPLIT_PATHS[@]}"}; do
+    while [ "${protected%/}" != "$protected" ]; do protected="${protected%/}"; done
     [ -n "$protected" ] && [ "$target" = "$protected" ] && return 0
-  done < <(printf '%s\n%s\n' "$PROTECTED_WORKTREE_ROOTS" "$LIVE_CHECKOUTS" | tr ':' '\n' | sed 's:/*$::')
+  done
   return 1
 }
 
 # W1-T12454: a path under a worktree root belongs to the worktree rules, so the scratch walks leave it.
 worktree_root_of() {   # prints the worktree root that is $1 or holds it
   local p="${1%/}" r
-  while IFS= read -r r; do
+  split_paths "$WORKTREE_ROOTS"
+  for r in ${SPLIT_PATHS[@]+"${SPLIT_PATHS[@]}"}; do
     r="${r%/}"; [ -n "$r" ] || continue
     case "$p" in "$r"|"$r"/*) printf '%s\n' "$r"; return 0 ;; esac
-  done < <(printf '%s\n' "$WORKTREE_ROOTS" | tr ':' '\n')
+  done
   return 1
 }
 worktree_root_inside() {   # prints a worktree root strictly inside $1
   local p="${1%/}" r
-  while IFS= read -r r; do
+  split_paths "$WORKTREE_ROOTS"
+  for r in ${SPLIT_PATHS[@]+"${SPLIT_PATHS[@]}"}; do
     r="${r%/}"; [ -n "$r" ] || continue
     case "$r" in "$p"/*) printf '%s\n' "$r"; return 0 ;; esac
-  done < <(printf '%s\n' "$WORKTREE_ROOTS" | tr ':' '\n')
+  done
   return 1
 }
 
@@ -1810,10 +1820,11 @@ keep_marker() {   # keep_marker <folder> [quiet]: true while its marker is in fo
 }
 ruling_namespace() {   # true when $1 is, or is inside, a namespace under an operator ruling
   local n
-  while IFS= read -r n; do
+  split_paths "$RULING_NAMESPACES"
+  for n in ${SPLIT_PATHS[@]+"${SPLIT_PATHS[@]}"}; do
     n="${n%/}"; [ -n "$n" ] || continue
     case "$1" in "$n"|"$n"/*) return 0 ;; esac
-  done < <(printf '%s\n' "$RULING_NAMESPACES" | tr ':' '\n')
+  done
   return 1
 }
 scratch_guard() {
@@ -2597,7 +2608,9 @@ preserve_skip() {
   case "${p##*/}" in
     swapfile|lost+found|worktrees|tmp|npm-cache|node-compile-cache|node-v*-linux-x64*|tsx-*|.remudero-coverage|state|docker|containerd|host-cleanup-validation-bundles-*|.incoming-*) return 0 ;;
   esac
-  while IFS= read -r other; do
+  split_paths "$PRESERVE_ROOTS" "$PRESERVE_ROOT" "$HELD_PRESERVE_ROOT" "$ARCHIVE_ROOT" "$WORKTREE_ARCHIVE_ROOT" \
+    "$RETAIN_ROOTS" "$COVERAGE_PATHS" "$LOCK_FILE"
+  for other in ${SPLIT_PATHS[@]+"${SPLIT_PATHS[@]}"}; do
     other="${other%/}"
     [ -n "$other" ] || continue
     # Walk a folder holding a worktree root; skip the root and its descendants above.
@@ -2605,8 +2618,7 @@ preserve_skip() {
       "$p") return 0 ;;
       "$p"/*) [ "$(worktree_root_of "$other")" = "$other" ] || return 0 ;;
     esac
-  done < <(printf '%s\n' "$PRESERVE_ROOTS" "$PRESERVE_ROOT" "$HELD_PRESERVE_ROOT" "$ARCHIVE_ROOT" "$WORKTREE_ARCHIVE_ROOT" \
-             "$RETAIN_ROOTS" "$COVERAGE_PATHS" "$LOCK_FILE" | tr ':' '\n')
+  done
   return 1
 }
 preserve_oversized() {
@@ -3113,8 +3125,9 @@ dump_excluded() {   # dump_excluded <file> <root>
 }
 DUMP_RECEIPT="${RMD_CLEANUP_DUMP_RECEIPT:-$CLEAN_HOME/.local/state/remudero/janitor-compressed.tsv}"
 dump_receipted() { [ -f "$DUMP_RECEIPT" ] && grep -qxF -- "$1$(printf '\t')$(wc -c < "$1" | tr -d ' ')" "$DUMP_RECEIPT" 2>/dev/null; }
-dump_walk() {   # dump_walk <root> <unit> <resumable 0|1>
-  local root="$1" unit="$2" only="$3" f summary_path="" bytes idle_m="$IDLE_MINUTES" keep_m=$(( DUMP_RETAIN_DAYS * 1440 ))
+# W1-T15799: one walk per root (its units are the start points, 512 a walk), not two walks per unit.
+dump_walk() {   # dump_walk <root> <resumable 0|1> <unit>...
+  local root="$1" only="$2" f summary_path="" bytes idle_m="$IDLE_MINUTES" keep_m=$(( DUMP_RETAIN_DAYS * 1440 ))
   local min_c=$(( DUMP_MIN_MB * 1048576 - 1 ))
   local -a plain=(-name "*.json") packed=(-name "*.json.gz" -o -name "*.json.zst")
   local -a prune=(\( -name docker -o -name containerd -o -name node_modules -o -name .git -o -name site-packages -o -name dist-packages -o -name .venv -o -name venv
@@ -3124,54 +3137,62 @@ dump_walk() {   # dump_walk <root> <unit> <resumable 0|1>
   for s in jsonl ndjson log lcov info; do
     plain+=(-o -name "*.$s"); packed+=(-o -name "*.$s.gz" -o -name "*.$s.zst")
   done
-  if [ "$only" != 1 ]; then
+  shift 2
+  while [ "$#" -gt 0 ]; do
+    local -a units=("${@:1:512}")
+    shift "$(( $# < 512 ? $# : 512 ))"
+    if [ "$only" != 1 ]; then
+      while IFS= read -r f; do
+        [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] || continue
+        keep_container_path "$f" && continue
+        dump_excluded "$f" "$root" && continue
+        [ "$(owner_uid "$f")" = "$RUN_UID" ] || continue
+        case "$f" in *.gz|*.zst) dump_receipted "$f" || continue ;; esac
+        summary_path="$f"
+        if is_open "$f"; then log "KEEP $f: held open by a process"; continue; fi
+        bytes="$(du_bytes "$f")"
+        log "REMOVE $f: dump unchanged ${DUMP_RETAIN_DAYS} days"
+        if act rm -f -- "$f"; then DUMP_EXPIRED=$(( DUMP_EXPIRED + 1 )); tally "dumps-expire $root" "$bytes"; fi
+      done < <($FIND_CMD "${units[@]}" -xdev "${prune[@]}" -o -type f \( \( \( "${plain[@]}" \) -size "+${min_c}c" \) -o \( "${packed[@]}" \) \) \
+                 ! -mmin "-$idle_m" ! -cmin "-$idle_m" -mmin "+$keep_m" -print 2>/dev/null)
+    fi
     while IFS= read -r f; do
       [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] || continue
+      summary_path="$f"
       keep_container_path "$f" && continue
       dump_excluded "$f" "$root" && continue
       [ "$(owner_uid "$f")" = "$RUN_UID" ] || continue
-      case "$f" in *.gz|*.zst) dump_receipted "$f" || continue ;; esac
-      summary_path="$f"
       if is_open "$f"; then log "KEEP $f: held open by a process"; continue; fi
-      bytes="$(du_bytes "$f")"
-      log "REMOVE $f: dump unchanged ${DUMP_RETAIN_DAYS} days"
-      if act rm -f -- "$f"; then DUMP_EXPIRED=$(( DUMP_EXPIRED + 1 )); tally "dumps-expire $root" "$bytes"; fi
-    done < <($FIND_CMD "$unit" -xdev "${prune[@]}" -o -type f \( \( \( "${plain[@]}" \) -size "+${min_c}c" \) -o \( "${packed[@]}" \) \) \
-               ! -mmin "-$idle_m" ! -cmin "-$idle_m" -mmin "+$keep_m" -print 2>/dev/null)
-  fi
-  while IFS= read -r f; do
-    [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] || continue
-    summary_path="$f"
-    keep_container_path "$f" && continue
-    dump_excluded "$f" "$root" && continue
-    [ "$(owner_uid "$f")" = "$RUN_UID" ] || continue
-    if is_open "$f"; then log "KEEP $f: held open by a process"; continue; fi
-    if [ "$only" = 1 ]; then compress_dump "$f" "$root" zst; else compress_dump "$f" "$root" gz; fi
-  done < <($FIND_CMD "$unit" -xdev "${prune[@]}" -o -type f \( "${plain[@]}" \) \
-             ! -mmin "-$idle_m" ! -cmin "-$idle_m" -size "+${min_c}c" -print 2>/dev/null)
+      if [ "$only" = 1 ]; then compress_dump "$f" "$root" zst; else compress_dump "$f" "$root" gz; fi
+    done < <($FIND_CMD "${units[@]}" -xdev "${prune[@]}" -o -type f \( "${plain[@]}" \) \
+               ! -mmin "-$idle_m" ! -cmin "-$idle_m" -size "+${min_c}c" -print 2>/dev/null)
+  done
 }
 dump_housekeeping() {
   local summary_class=dumps
   local root unit
+  local -a units
   [ -n "$DUMP_ROOTS$DUMP_RESUMABLE_ROOTS" ] || return 0
   if [ "$OPEN_OK" != 1 ]; then log "REFUSE dump housekeeping: $OPEN_FAILURE — keeping everything (fail closed)"; return; fi
   while IFS= read -r root; do
     root="${root%/}"
     [ -n "$root" ] && [ -d "$root" ] && [ ! -L "$root" ] || continue
+    units=()
     for unit in "$root"/* "$root"/.[!.]* "$root"/..?*; do
       { [ -e "$unit" ] && [ ! -L "$unit" ]; } || continue
       preserve_skip "$unit" && continue
       [ "$(owner_uid "$unit")" = "$RUN_UID" ] || continue
       ! keep_marker "$unit" || continue
       is_protected_worktree "$unit" && continue
-      dump_walk "$root" "$unit" 0
+      units+=("$unit")
     done
+    [ "${#units[@]}" -eq 0 ] || dump_walk "$root" 0 "${units[@]}"
   done < <(printf '%s\n' "$DUMP_ROOTS" | tr ':' '\n' | awk 'NF && !seen[$0]++')
   while IFS= read -r root; do
     root="${root%/}"
     [ -n "$root" ] && [ -d "$root" ] && [ ! -L "$root" ] || continue
     [ "$(owner_uid "$root")" = "$RUN_UID" ] || { summary_path="$root" log "KEEP $root: resumable dump root is not the pass identity's own"; continue; }
-    dump_walk "$root" "$root" 1
+    dump_walk "$root" 1 "$root"
   done < <(printf '%s\n' "$DUMP_RESUMABLE_ROOTS" | tr ':' '\n' | awk 'NF && !seen[$0]++')
   log "rmd-host-cleanup: dump housekeeping compressed $DUMP_COMPRESSED and expired $DUMP_EXPIRED dumps"
 }
