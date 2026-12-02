@@ -29,6 +29,8 @@ test("W1-T15398 criterion 1: the default admission policy ranks a fix before an 
 
 test("W1-T15398 criterion 2: aging still lets a long-waiting advisory start outrank a newer fix", () => {
   const policy = defaultShadowMemoryPorts().priorityPolicy();
+  // The guard is about the NEW default: the distance weights keep the aging every waiter relies on.
+  assert.equal(policy, MERGE_DISTANCE_PRIORITY_PROPOSAL, "the aged order is read from the distance-to-merge default");
   assert.equal(policy.agingPerMinute, HOST_MEMORY_PRIORITY_PROPOSAL.agingPerMinute, "the aging rate is unchanged");
   // advisory 1 x (1 + 0.05 x 120) = 7 beats fix 3 x (1 + 0.05 x 10) = 4.5: nothing starves, whatever its class.
   assert.deepEqual(classes(rankDemand([waiting("fix", 10), waiting("advisory", 120)], policy, NOW)), ["advisory", "fix"]);
