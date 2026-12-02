@@ -9,8 +9,8 @@ import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { noPrVerdictRowsFromLedger } from "#src/lib/refusal-amendment.js";
 import { terminalFixDesignHandoff } from "#src/lib/sweep.js";
 import type { WorkerResult } from "#src/lib/worker.js";
-import { fixCommandHost, pushFixRound, writeFixCensusSnapshotAsync } from "#src/run-task.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { fixCommandHost, pushFixRound, writeFixCensusSnapshotAsync } from "#test/helpers/run-task-test.js";
 
 const taskId = "W1-T15230";
 const runId = "blocked-fix-fixture";
