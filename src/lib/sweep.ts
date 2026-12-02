@@ -7318,7 +7318,7 @@ export interface ReviewSetupRefusal {
   runningReviewerCodeSha: string | null;
 }
 
-/** W1-T13945 — one withheld review attempt (a `review.semantic_incomplete` row) at a head and review input. */
+/** One withheld review attempt at a head and review input. */
 export interface WithheldAttempt {
   runId: string;
   /** Undefined when neither the row nor the run's `review.reviewer` row names a provider. */
@@ -7338,7 +7338,7 @@ export interface WithheldEvaluators {
 }
 
 /** W1-T13945 — the rung a repeated withheld verdict at one input has reached. Rung 2 re-runs on another provider
- *  (`excludeProviders`); rung 4 holds the input because no eligible evaluator is left to try. `reason` names each attempt. */
+ *  (`excludeProviders`); rung 4 holds after evaluator exhaustion or repeated proof inconclusiveness at distinct loads. */
 export interface ReviewWithheldLadder {
   rung: 2 | 4;
   attempts: WithheldAttempt[];
@@ -9782,6 +9782,7 @@ export interface OpenPrView {
    *  this, from the durable pending ledger row. */
   reviewPendingOwnerDead?: boolean;
   reviewPendingOwnerGone?: "owner-pid-dead" | "refused-after-pending" | "promise-harvest-incomplete" | "inconclusive-load" |
+    "proof-withheld-exhausted" |
     "sandbox-start-failed" | "start-failed" | "owner-orphaned";
   reviewPendingOwnerGoneReason?: string;
   /** W1-T14035 — the `run_id` of the current head's `review.pending_posted` row the producer judged. Evidence only. */
@@ -19908,6 +19909,37 @@ export function reviewerUnavailableProvidersForReadmission(
   return [reviewer.provider];
 }
 
+/** Count each proof once per posted verdict, including pending verdicts marked cannotEvaluate. */
+function repeatedInconclusiveProofAtInput(
+  pr: Pick<OpenPrView, "prUrl" | "headSha" | "reviewInputDigest">,
+  lines: ReadonlyArray<Record<string, unknown>>,
+): { proof: string; observations: Array<{ runId: string; load: number }> } | undefined {
+  const byProof = new Map<string, Array<{ runId: string; load: number }>>();
+  for (const row of lines) {
+    if (row.step !== "review.posted" || row.pr_url !== pr.prUrl || row.head_sha !== pr.headSha) continue;
+    if (pr.reviewInputDigest !== undefined && row.review_input_digest !== undefined &&
+        row.review_input_digest !== pr.reviewInputDigest) continue;
+    const verdict = row.decision_verdict as ReviewVerdict | undefined;
+    if ((row.state === "success" || row.state === "failure") && verdict?.cannotEvaluate !== true) byProof.clear();
+    if (row.state !== "pending" || typeof row.run_id !== "string") continue;
+    const seen = new Set<string>();
+    for (const { proof, proof_exec, load } of verdict?.criteria ?? []) {
+      if (proof_exec !== "inconclusive_load" || typeof proof !== "string" || seen.has(proof)) continue;
+      const recorded = recordedLoad1(load);
+      if (recorded === undefined) continue;
+      seen.add(proof);
+      const observation = { runId: row.run_id, load: recorded };
+      const observations = byProof.get(proof);
+      if (observations === undefined) byProof.set(proof, [observation]);
+      else observations.push(observation);
+    }
+  }
+  for (const [proof, observations] of byProof) {
+    if (observations.some(observation => observation.load !== observations[0]?.load)) return { proof, observations };
+  }
+  return undefined;
+}
+
 function withheldAttemptText(attempt: WithheldAttempt, ordinal: number): string {
   return `attempt ${ordinal} run ${attempt.runId} on ${attempt.provider ?? "an unnamed provider"}` +
     `${attempt.routedModel ? `/${attempt.routedModel}` : ""} (${attempt.cause})`;
@@ -19969,9 +20001,21 @@ export function withheldEvaluatorsForInput(
  *  left: every provider the latest routing found eligible has withheld, or the latest attempt's exclusion found no
  *  alternative (rung 4, a hold). An unknown eligible set never holds on its own. No fixed attempt count decides. */
 export function reviewWithheldLadder(
-  pr: Pick<OpenPrView, "prUrl" | "headSha" | "reviewInputDigest">,
+  pr: Pick<OpenPrView, "prUrl" | "headSha" | "reviewInputDigest" | "reviewPendingOwnerGone">,
   lines: ReadonlyArray<Record<string, unknown>>,
 ): ReviewWithheldLadder | undefined {
+  const repeated = pr.reviewPendingOwnerGone === "sandbox-start-failed" ? undefined : repeatedInconclusiveProofAtInput(pr, lines);
+  if (repeated !== undefined) {
+    const { proof, observations } = repeated;
+    return {
+      rung: 4, excludeProviders: [],
+      attempts: observations.map(({ runId, load }) => ({
+        runId, provider: undefined, routedModel: undefined, cause: `proof '${proof}' inconclusive_load at load1 ${load}`,
+      })),
+      reason: `proof '${proof}' was inconclusive under host load ${observations.length} times at head ${pr.headSha.slice(0, 7)} ` +
+        `(load1 ${observations.map(({ load }) => load).join(", ")}) — no quieter re-run can conclude it`,
+    };
+  }
   const withheld = withheldEvaluatorsForInput(pr, lines);
   if (withheld.attempts.length < 2) return undefined;
   const tried = [...new Set(withheld.attempts.map((attempt) => attempt.provider).filter((p): p is WorkerProviderId => p !== undefined))];
@@ -19998,7 +20042,8 @@ export function inconclusiveLoadLowered(
 }
 
 type PendingProofRetryCause = "inconclusive-load" | "sandbox-start-failed";
-type PendingProofRetryDecision = { cause: PendingProofRetryCause; waitReason?: never } | { waitReason: string; cause?: never };
+type PendingProofRetryDecision = { cause: PendingProofRetryCause; waitReason?: never; exhausted?: never } |
+  { waitReason: string; cause?: never; exhausted?: true };
 
 export function pendingProofRetryCause(
   pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>, sample: () => HostLoadSample,
@@ -20028,15 +20073,22 @@ function pendingProofRetryDecision(
   const rows = lines.filter(row => row.task_id === taskId && row.pr_url === pr.prUrl && row.head_sha === pr.headSha &&
     isReviewOutcomeLedgerRow(row));
   const row = rows.at(-1);
-  const allowDeadOwnerLoadHold = pr.reviewPendingOwnerDead === true && pr.reviewPendingOwnerGone === "inconclusive-load";
-  const verdict = heldProofVerdict(row, allowDeadOwnerLoadHold);
-  if (row === undefined || verdict?.criteria === undefined) return undefined;
+  if (row?.step !== "review.posted" || row.state !== "pending") return undefined;
   if (row.review_input_digest !== undefined && pr.reviewInputDigest !== undefined && row.review_input_digest !== pr.reviewInputDigest) return undefined;
   const postedAt = typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
   if (pr.reviewPendingSince && Date.parse(pr.reviewPendingSince) > postedAt) return undefined;
-  const inconclusive = verdict.criteria.filter(criterion => criterion.proof_exec === "inconclusive_load");
+  const criteria = (row.decision_verdict as ReviewVerdict | undefined)?.criteria;
+  if (criteria === undefined) return undefined;
+  const inconclusive = criteria.filter(criterion => criterion.proof_exec === "inconclusive_load");
+  const repeat = inconclusive.length === 0 ? undefined : repeatedInconclusiveProofAtInput(pr, lines);
+  if (repeat !== undefined) {
+    return { exhausted: true, waitReason: `proof '${repeat.proof}' was inconclusive at distinct recorded loads` };
+  }
+
+  const allowDeadOwnerLoadHold = pr.reviewPendingOwnerDead === true && pr.reviewPendingOwnerGone === "inconclusive-load";
+  if (heldProofVerdict(row, allowDeadOwnerLoadHold) === undefined) return undefined;
   if (inconclusive.length === 0) {
-    return verdict.criteria.some(criterion => criterion.proof_exec === "sandbox_start_failed") ? { cause: "sandbox-start-failed" } : undefined;
+    return criteria.some(criterion => criterion.proof_exec === "sandbox_start_failed") ? { cause: "sandbox-start-failed" } : undefined;
   }
 
   // Legacy rows without a digest can release their pending hold, but cannot establish a repeated exact-input hold.
@@ -20211,6 +20263,8 @@ function promiseHarvestRetryView(
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "promise-harvest-incomplete" }
     : proofRetry?.cause !== undefined
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: proofRetry.cause }
+    : proofRetry?.exhausted === true
+    ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "proof-withheld-exhausted" }
     : pr.reviewState === "pending" && started.standing !== undefined &&
       (pr.reviewPendingOwnerGone === undefined || pr.reviewPendingOwnerGone === "owner-pid-dead") &&
       (pr.reviewPendingStatusRunId === undefined || pr.reviewPendingStatusRunId === pr.reviewPendingOwnerRunId)
