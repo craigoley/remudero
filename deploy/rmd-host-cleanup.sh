@@ -2020,7 +2020,12 @@ denied_inside() {
 }
 ALTERNATES_DENIED=""
 snapshot_alternates() {
-  local root files file lines line target
+  local roots root files file lines line target
+  roots="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' "$SCRATCH_ROOTS" "$SCRATCH_PARENTS" "$WORKTREE_ROOTS" "$LIVE_CHECKOUTS" "$PROTECTED_WORKTREE_ROOTS" "$TMP_ROOTS" | tr ':' '\n'
+    # The preserve-then-retire phase judges these too, so their borrowers count in a full pass.
+    [ "$ONLY_TMP" = 1 ] || printf '%s\n' "$PRESERVE_ROOTS" | tr ':' '\n'
+    for root in "$CLEAN_HOME"/*/.claude/worktrees; do [ -d "$root" ] && printf '%s\n' "$root"; done
+    state_units)"
   while IFS= read -r root; do
     root="${root%/}"
     [ -n "$root" ] && [ -d "$root" ] && [ ! -L "$root" ] || continue
@@ -2038,11 +2043,7 @@ snapshot_alternates() {
 "
       done <<< "$lines"
     done <<< "$files"
-  done < <({ printf '%s\n%s\n%s\n%s\n%s\n%s\n' "$SCRATCH_ROOTS" "$SCRATCH_PARENTS" "$WORKTREE_ROOTS" "$LIVE_CHECKOUTS" "$PROTECTED_WORKTREE_ROOTS" "$TMP_ROOTS" | tr ':' '\n'
-             # the preserve-then-retire phase judges these too, so their borrowers count (full pass only)
-             [ "$ONLY_TMP" = 1 ] || printf '%s\n' "$PRESERVE_ROOTS" | tr ':' '\n'
-             for root in "$CLEAN_HOME"/*/.claude/worktrees; do [ -d "$root" ] && printf '%s\n' "$root"; done
-             state_units; })
+  done <<< "$roots"
 }
 # Sets SCRATCH_REASON and fails when unit $1 must stay: it borrows from a store that is gone, or a
 # borrower outside it still names it. A borrower removed earlier in this pass no longer holds it.
