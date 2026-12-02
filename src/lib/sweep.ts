@@ -22934,6 +22934,20 @@ interface DetachedFixClaim {
   run: <T>(fn: () => T | Promise<T>) => Promise<T>;
 }
 
+/** W1-T15482 — THE PASS'S FIX-CLAIM SCOPE. Every FIX@head claim a pass takes is registered here until `run` takes it
+ *  or it is released. The pass that took it settles the scope when it ends, however it ends, releasing every claim
+ *  still registered: a claim nobody ran by then is held by nobody, whether a throw (a ledger read, an admission
+ *  check) skipped its release or a new claim site never wrote one, and it would otherwise read as a duplicate key
+ *  to every later pass on the head in this process. Per pass, so a concurrent or nested pass's claims are its own. */
+interface FixClaimScope { open: Map<string, () => void> }
+
+function settleFixClaimScope(scope: FixClaimScope, log: SweepDeps["log"]): void {
+  for (const [fixKey, release] of [...scope.open]) {
+    release();
+    log?.("sweep.fix.claim_released_at_pass_end", { fix_key: fixKey });
+  }
+}
+
 interface DetachedSweepActionRegistration {
   actionKind: DetachedActionKind; taskId: string; startedAtMs: number;
   phase: DetachedFixPhase | "best-effort";
@@ -26441,9 +26455,11 @@ export async function runSweep(
   // The caller's deps object is passed on as it is (a caller may change a seam on it while the pass runs).
   const outerPass = sweepDeps.sharedMemoryPass;
   const memoryPass = outerPass ?? openSharedHostMemoryPass(sweepDeps.now ? sweepDeps.now() : systemClock.now());
+  const fixClaims: FixClaimScope = { open: new Map() };
   try {
-    return await runSweepPinned(openPrs, sweepDeps, policy, memoryPass);
+    return await runSweepPinned(openPrs, sweepDeps, policy, memoryPass, fixClaims);
   } finally {
+    settleFixClaimScope(fixClaims, sweepDeps.log);
     if (outerPass === undefined) flushSharedHostMemoryPass(memoryPass, sweepDeps.log);
     else flushLateSharedHostMemoryPass(outerPass);
   }
@@ -26454,6 +26470,7 @@ async function runSweepPinned(
   sweepDeps: SweepDeps,
   policy: SweepPolicy,
   memoryPass: SharedHostMemoryPass,
+  fixClaims: FixClaimScope,
 ): Promise<SweepSummary> {
   const detachedFixes: Promise<unknown>[] = [];
   const detachPassFix: typeof detachSweepAction = (work, action) => detachSweepAction((onPhase) => {
@@ -28623,9 +28640,11 @@ async function runSweepPinned(
     }
     const abandon = new AbortController();
     inFlightFixKeys.add(fixKey);
+    fixClaims.open.set(fixKey, () => release());
     if (resumeCi) inFlightFixResumes.add(fixTaskId);
     let released = false;
     const release = () => {
+      fixClaims.open.delete(fixKey);
       if (released) return;
       released = true;
       inFlightFixKeys.delete(fixKey);
@@ -28638,6 +28657,7 @@ async function runSweepPinned(
       fixKey, abandon, control: { signal: abandon.signal, admissionSinceMs: fixAdmissionSince.get(fixKey) },
       release,
       run: async (fn) => {
+        fixClaims.open.delete(fixKey);
         try {
           return await fn();
         } finally {

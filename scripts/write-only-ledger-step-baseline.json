@@ -1479,6 +1479,7 @@
     "sweep.base_delta_local": "W1-T15390: one evidence row per cut compare list the sweep re-reads from its local checkout (outcome, main, merge base, file count); the replaced list itself feeds the refresh decision, so nothing re-reads the row.",
     "sweep.escalation_triage.handoff_retry_failed": "W1-T15408: one evidence row when a retried undo handoff (relabel, comment) is refused again; the owed started receipt stays without a handed_off row, so the next pass retries from the ledger and nothing re-reads this row.",
     "sweep.fix.admission_release_failed": "A diagnostic for a failed release of a fix round's admission lock; the lock is left to the stale-holder check, and the row makes the leak visible.",
+    "sweep.fix.claim_released_at_pass_end": "W1-T15482: an evidence row naming a fix claim the pass released at its end because no dispatch took or released it; the release itself is the fix, so nothing re-reads the row.",
     "sweep.fix.deferred_to_live_round": "An operator-facing record that a new failure was handed to the live fix round instead of a second round; the hand-off file carries the decision, so nothing re-reads the row.",
     "sweep.fix.handoff_cleanup_failed": "A diagnostic for a hand-off file that could not be removed after its round ended; it records the error, and the stale file is ignored because its claim and round ids no longer match.",
     "sweep.fix.handoff_unreadable": "A diagnostic for a hand-off file that could not be parsed; the round treats it as no hand-off and records the error.",
