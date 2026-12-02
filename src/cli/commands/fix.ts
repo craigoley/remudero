@@ -71,7 +71,7 @@ import { detectReviewFalseBlock, detectCiLogVerdictUnchanged, shouldSelfHealNoth
 import { readCiGateRequiredNames, resolveCiGateRequiredSource } from "../../lib/ci-gate-required.js";
 import { FIX_CI_WAIT_HANDOFF_STEP, pendingQualityGateNames, type FixCiWaitHandoff, type FixDispatchEvidence, type LiveRoundHandoff } from "../../lib/sweep.js";
 import { dropDerivativeAggregateCiFailure } from "../../lib/derivative-ci-failure.js";
-import { ghJson, parseReport, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation } from "../../lib/worker.js";
+import { ghJson, parseReport, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation, workerAdmissionHold, describeWorkerAdmissionHold, type WorkerAdmissionHold } from "../../lib/worker.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { recordInstrumentGrantShadow } from "../../lib/instrument-grant.js";
@@ -2914,6 +2914,26 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     proofDiscriminationEvidenceFromCriteria(review.criteria) !== undefined;
   let strikes = 0;
   let retriggers = 0;
+  type FixPreparationPhase = "base-refresh" | "census-snapshot" | "routing-evidence";
+  const logWorkerSpawnWithheld = (row: Record<string, unknown>) => deps.log("worker.spawn_withheld", row);
+  const finishWithheldSpawn = (hold: WorkerAdmissionHold, phase: FixPreparationPhase | "worker-start",
+    headSha: string, roundId = `${opts.runId}:${strikes + retriggers + 1}:${systemClock.now()}`,
+    joinFields: Record<string, unknown> = {}): FixRungOutcome => {
+    const detail = describeWorkerAdmissionHold(hold);
+    deps.log("fix.done", { ...joinFields, task_id: opts.taskId, run_id: opts.runId,
+      pr_number: prNumber, pr_url: opts.prUrl, round_id: roundId, head_sha: headSha,
+      ...(deps.branchClaim ? { branch_claim_run_id: deps.branchClaim.id() } : {}),
+      strike: strikes + 1, round: strikes === 0 ? "resume" : "fresh", subtype: "spawn_withheld",
+      hold: detail, phase, worker_exit: "not_spawned", cost_usd: 0, num_turns: 0 });
+    deps.branchClaim?.release();
+    return finish({ outcome: "stood_down", review, strikes, retriggers, reason: "spawn-withheld",
+      standDownReason: `${detail} (${phase})` });
+  };
+  const checkPreparationHold = (phase: FixPreparationPhase, headSha: string): FixRungOutcome | undefined => {
+    const root = opts.config.root;
+    const hold = root === undefined ? undefined : workerAdmissionHold(root);
+    return hold === undefined ? undefined : finishWithheldSpawn(hold, phase, headSha);
+  };
   let needsDesignRefunds = 0;
   let needsDesignNote: string | undefined;
   const branchClaimLost = (): FixRungOutcome | undefined => {
@@ -3821,7 +3841,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
               reason,
             });
             deps.say(`fix rung: BASE REFRESH requested with no strike spent — ${reason}: ${opts.prUrl}`);
-            return { outcome: "base_refreshed", review, strikes, retriggers, reason };
+            return checkPreparationHold("base-refresh", review.headSha) ??
+              { outcome: "base_refreshed", review, strikes, retriggers, reason };
           }
           deps.log("fix.base_refresh_failed", {
             strike: strikes + 1,
@@ -3839,6 +3860,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         });
       }
     }
+    const heldAfterRefresh = checkPreparationHold("base-refresh",
+      currentMergeConflict === undefined ? review.headSha : currentPinnedSha ?? review.headSha);
+    if (heldAfterRefresh) return heldAfterRefresh;
 
     if (!consultedThisRound && (roundRows.some(row => row.step === "fix.dispatch" || row.step === "fix.retrigger") || !opts.progressDecision)) {
       const persisted = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
@@ -4597,13 +4621,17 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const prerequisiteWorkerId = host.fixWorkerRunId(opts.runId, "prerequisite", systemClock.now());
         const prerequisiteReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, prerequisiteWorkerId, fixLaneBenchmarkWork(opts.task, deps.ledgerPath),
           { prUrl: opts.prUrl, roundId: prerequisiteWorkerId });
-        const spawnOutcome = await host.withPredecessorTranscriptCopies(dispatchArgs, {
+        const spawnOutcome = await host.withPredecessorTranscriptCopies({ ...dispatchArgs, logWorkerSpawnWithheld }, {
           root: opts.config.root, taskId: opts.taskId, excludeRunId: prerequisiteWorkerId,
         }, (args) => host.spawnFixWorkerBounded({ ...deps, spawn: prerequisiteReceipt.spawn }, args, {
           runId: opts.runId, taskId: opts.taskId,
         }), deps.log);
         // W1-T14916: a prerequisite worker that never started opened no PR and was refused nothing: no escalation,
         // no exhausted rung and no "completed-no-pr" outcome, so a later round dispatches it again.
+        if (spawnOutcome.kind === "spawned" && spawnOutcome.result.spawnWithheld) {
+          return finishWithheldSpawn(spawnOutcome.result.spawnWithheld, "worker-start", review.headSha,
+            prerequisiteWorkerId, prerequisiteReceipt.joinFields());
+        }
         if (spawnOutcome.kind === "spawned" && spawnOutcome.result.notStarted !== undefined) {
           deps.branchClaim?.release();
           return finish({ outcome: "stood_down", review, strikes, retriggers, reason: "admission-abandoned",
@@ -5183,6 +5211,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const { harnessCommits: fixHarnessOwnsGit, cashTools: fixCashTools } = host.fixRoundGitOwnership(opts.config);
     const fixCensusApplies = host.fixCensusAppliesToRepo(opts.reviewBase.repo, deps.log);
     const censusSnapshotPath = fixHarnessOwnsGit && fixCensusApplies ? await deps.writeFixCensusSnapshot?.(opts.worktreePath, deps.log) : undefined;
+    const heldAfterCensus = checkPreparationHold("census-snapshot", priorHeadSha);
+    if (heldAfterCensus) return heldAfterCensus;
     if (fixHarnessOwnsGit && fixCensusApplies && !deps.writeFixCensusSnapshot) {
       deps.log("fix.census_snapshot", { outcome: "unavailable", reason: "snapshot producer is not wired" });
     }
@@ -5303,6 +5333,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     // W1-T5535: a mount that names its provider bypasses the auction, so there is nothing to learn for.
     // W1-T15387: the learner weighs each arm on this kind of red, at this round, on this PR, over its lane-wide record.
+    const heldBeforeRouting = checkPreparationHold("routing-evidence", priorHeadSha);
+    if (heldBeforeRouting) return heldBeforeRouting;
     const learnedArms = strikeMount.provider === undefined ? await fixLearnedArmsFor(deps, { strike: attempt, round }, {
       taskId: opts.taskId, prUrl: opts.prUrl,
       ...fixRedKindOf({ mode: fixMode, ci_failures: priorCiFailures?.map(f => f.name),
@@ -5338,6 +5370,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       // candidate read `undefined` and the reclaim kill never fired on the process it exists to stop.
       runId: opts.runId,
       taskId: opts.taskId,
+      logWorkerSpawnWithheld,
       ...(learnedArms ? { providerRouting: { learnedArms } } : {}),
       ...(lowerTier !== undefined && startReason === undefined ? { economyFirst: {
         codexCapability: lowerTier, onDecision: (reason) => { startReason = reason; },
@@ -5501,7 +5534,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         deps.log("fix.economy_escalated", { strike: attempt, round_id: roundId, pr_number: prNumber,
           repair_pr_url: opts.prUrl, head_sha: currentPrHeadSha,
           from: lowerTier, to: mountTier, from_model: escalation.fromModel, to_model: result?.servedModel ?? null,
-          ...(result?.servedModel == null ? { to_model_reason: result?.servedModelReason ?? result?.notStarted ??
+          ...(result?.servedModel == null ? { to_model_reason: result?.servedModelReason ??
+            (result?.spawnWithheld ? result.subtype : result?.notStarted) ??
             (result ? "the provider reported no served model" : spawnOutcome.kind) } : {}),
           failed_round_id: escalation.failedRoundId, cause: escalation.cause });
       }
@@ -5548,6 +5582,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       fixResult = deps.account(spawnOutcome.result);
       const servedFields = fixReceipt.ledgerFields(fixResult);
       learnedArms?.settle?.(fixServedArm(servedFields, fixResult));
+      if (fixResult.spawnWithheld) {
+        const withheld = finishWithheldSpawn(fixResult.spawnWithheld, "worker-start", priorHeadSha, roundId, fixReceipt.joinFields());
+        recordFixLearningsOutcome("no_push");
+        return withheld;
+      }
       if (fixResult.notStarted === "admission-abandoned") {
         if (recheck) await recheck.refresh(roundId);
         deps.log("fix.done", { ...fixReceipt.joinFields(), round_id: roundId, head_sha: priorHeadSha,

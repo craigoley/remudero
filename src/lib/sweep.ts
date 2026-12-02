@@ -21889,7 +21889,7 @@ function readFixRungEnd(lines: Array<Record<string, unknown>>, taskId: string | 
     } else if (line.step === "fix.stood_down") {
       stalled = line.outcome !== "handed_off"; // a stand-down ENDS the rung; a hand-off to the sweep is a live wait
       standDown = stalled ? line : undefined;
-    } else if (line.step === "fix.done" && line.subtype === "admission_abandoned") {
+    } else if (line.step === "fix.done" && (line.subtype === "admission_abandoned" || line.subtype === "spawn_withheld")) {
       stalled = true;
     } else if (line.step === "fix.done" && line.worker_exit === "unobserved") {
       stalled = true; // #10555: the worker threw with no process end — no review or push will follow
@@ -22965,7 +22965,8 @@ export function fixRoundTally(
       repeatedNoCommit = count > 1;
     }
     if (isRealStrike({
-      workerRan: round.done !== undefined && round.done.worker_exit !== "not_spawned" && round.done.subtype !== "admission_abandoned",
+      workerRan: round.done !== undefined && round.done.worker_exit !== "not_spawned" &&
+        round.done.subtype !== "admission_abandoned" && round.done.subtype !== "spawn_withheld",
       judgmentPosted: round.reviewed === true || (typeof pushedHead === "string" && pushedHead !== round.dispatch.head_sha) ||
         repeatedNoCommit,
     })) tally.strikes++;

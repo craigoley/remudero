@@ -133,7 +133,7 @@ export interface FixRoundAdmissions {
 export type FixRoundReader = (sinceMs: number) => FixRoundAdmissions | undefined;
 
 /** W1-T13990: why no fix worker was spawned for a claim or a round. A round's own end names it. */
-export type FixRoundRefusalCause = "capacity" | "review_precedence" | "memory_admission_abandoned" | "dispatch_failed" |
+export type FixRoundRefusalCause = "capacity" | "review_precedence" | "memory_admission_abandoned" | "fleet_hold" | "dispatch_failed" |
   "stood_down" | "superseded" | "spawn_abandoned" | "round_yielded" | "body_repair_only" | "merge_refused" | "no_worker_start";
 
 /** The one fact a round is judged on: was its fix worker spawned. `worker.assignment` with `worker_rung: "fix"` is the one
@@ -202,7 +202,7 @@ export function fixRoundReaderFor(lines: ReadonlyArray<Record<string, unknown>>)
     return pr === undefined ? undefined : startedPr.get(pr)?.filter((s) => s.ts <= ts).at(-1)?.unit;
   };
   const refused: { ts: number; cause: FixRoundRefusalCause }[] = [];
-  const abandonedRounds = new Set<unknown>();
+  const unstartedRounds = new Set<unknown>();
   const refusedRounds = new Set<string>();
   const dispatchFailures: { line: Record<string, unknown>; ts: number }[] = [];
   // Each controller (one per pass, keyed by its controller_id, or by run and surface on older rows) writes its running
@@ -237,11 +237,11 @@ export function fixRoundReaderFor(lines: ReadonlyArray<Record<string, unknown>>)
         started.set(unit, Math.max(started.get(unit) ?? ts, ts));
       } else if (line.step === "sweep.fix.dispatch_failed") {
         dispatchFailures.push({ line, ts });
-      } else if (line.step === "fix.done" && line.subtype === "admission_abandoned") {
-        if (abandonedRounds.has(line.round_id)) continue;
-        if (typeof line.round_id === "string") abandonedRounds.add(line.round_id);
+      } else if (line.step === "fix.done" && (line.subtype === "admission_abandoned" || line.subtype === "spawn_withheld")) {
+        if (unstartedRounds.has(line.round_id)) continue;
+        if (typeof line.round_id === "string") unstartedRounds.add(line.round_id);
         if (runId !== "") refusedRuns.add(runId);
-        refused.push({ ts, cause: "memory_admission_abandoned" });
+        refused.push({ ts, cause: line.subtype === "spawn_withheld" ? "fleet_hold" : "memory_admission_abandoned" });
       } else {
         // One refusal per round, however many of its rows were read.
         if (typeof line.round_id === "string") {
@@ -254,7 +254,7 @@ export function fixRoundReaderFor(lines: ReadonlyArray<Record<string, unknown>>)
   }
   // A dispatch failure can report the same abandoned or refused child, in either ledger order.
   for (const { line, ts } of dispatchFailures) {
-    if (abandonedRounds.has(line.round_id) || refusedRuns.has(line.child_run_id) || refusedRuns.has(line.admission_run_id)) continue;
+    if (unstartedRounds.has(line.round_id) || refusedRuns.has(line.child_run_id) || refusedRuns.has(line.admission_run_id)) continue;
     refused.push({ ts, cause: "dispatch_failed" });
   }
   // A window holding such a first row cannot tell its refusals from the ones before it: unknown, never idle or inflated.

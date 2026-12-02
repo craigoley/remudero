@@ -75,7 +75,9 @@ test("W1-T11336 criterion 1: an in-process fix releases its reservation and stan
   assert.equal(f.reads(), 1);
   assert.equal(f.spawns(), 0, "a held fix start never invokes the provider spawn");
   assert.equal(result.notStarted, "admission-abandoned");
-  assert.equal(result.subtype, "admission_abandoned");
+  assert.equal(result.subtype, "spawn_withheld");
+  assert.deepEqual(result.spawnWithheld, { control: "PAUSE", detail: "recycle requested" });
+  assert.equal(result.admissionSinceMs, undefined);
   assert.equal(f.rows.length, 1);
   assert.equal(f.rows[0]?.step, "worker.spawn_withheld");
   assert.equal(f.rows[0]?.hold, "fleet PAUSE hold: recycle requested");
@@ -91,7 +93,8 @@ test("W1-T11336 criterion 1: an in-process fix stands down on STOP after memory 
 
   assert.equal(f.reads(), 1);
   assert.equal(f.spawns(), 0);
-  assert.equal(result.notStarted, "admission-abandoned");
+  assert.equal(result.subtype, "spawn_withheld");
+  assert.deepEqual(result.spawnWithheld, { control: "STOP", detail: "operator stop" });
   assert.equal(f.rows[0]?.hold, "fleet STOP hold: operator stop");
 });
 
@@ -127,7 +130,7 @@ test("W1-T11336 default hold reader: a real STOP flag withholds an in-process fi
   const result = await spawnWorker(f.args);
 
   assert.equal(f.spawns(), 0);
-  assert.equal(result.notStarted, "admission-abandoned");
+  assert.equal(result.subtype, "spawn_withheld");
   assert.equal(f.rows[0]?.hold, "fleet STOP hold: STOP requested: operator stop");
 });
 
@@ -139,7 +142,7 @@ test("W1-T11336 default hold reader: a real PAUSE flag withholds an in-process f
   const result = await spawnWorker(f.args);
 
   assert.equal(f.spawns(), 0);
-  assert.equal(result.notStarted, "admission-abandoned");
+  assert.equal(result.subtype, "spawn_withheld");
   assert.match(String(f.rows[0]?.hold), /^fleet PAUSE hold: PAUSE requested: recycle requested/);
 });
 
@@ -154,7 +157,7 @@ test("W1-T11336 catch path: a failed diagnostic logger falls back to stderr", as
 
   assert.equal(writes, 1);
   assert.equal(f.spawns(), 0);
-  assert.equal(result.notStarted, "admission-abandoned");
+  assert.equal(result.subtype, "spawn_withheld");
 });
 
 test("W1-T11336 nested catch path: a failed stderr fallback cannot reopen a refused start", async t => {
@@ -168,5 +171,5 @@ test("W1-T11336 nested catch path: a failed stderr fallback cannot reopen a refu
 
   assert.equal(writes, 2);
   assert.equal(f.spawns(), 0);
-  assert.equal(result.notStarted, "admission-abandoned");
+  assert.equal(result.subtype, "spawn_withheld");
 });

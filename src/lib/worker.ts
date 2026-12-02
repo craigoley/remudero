@@ -319,6 +319,8 @@ export interface WorkerResult {
   /** Provider-safe continuation disposition; never contains a session id or prompt. */
   continuation?: WorkerContinuationReceipt;
   notStarted?: "admission-abandoned";
+  /** Fleet refusal detail alongside the legacy never-started marker consumed by other worker lanes. */
+  spawnWithheld?: WorkerAdmissionHold;
   admissionSinceMs?: number;
   /** Opt-in policy configuration and bounded inventory; not effective permission or execution proof. */
   mcpIsolation?: WorkerMcpIsolationEvidence;
@@ -1230,7 +1232,7 @@ export interface SpawnWorkerArgs {
   /** W1-T11336: admission seam for proving a newly held start releases its reservation. */
   admitWorkerMemory?: typeof awaitMemoryAdmission;
   /** W1-T11336: read the STOP/PAUSE hold at the in-process fix spawn boundary. Production reads fleet-control state. */
-  readWorkerAdmissionHold?: (root: string) => { control: "STOP" | "PAUSE"; detail: string } | undefined;
+  readWorkerAdmissionHold?: typeof workerAdmissionHold;
   /** Observe a fix spawn withheld by a fresh fleet hold; omitted, the row is written to stderr. */
   logWorkerSpawnWithheld?: (row: Record<string, unknown>) => void;
   /** Enables the implement lane's read-only rule lookup, with a ledger sink for every call. */
@@ -2387,12 +2389,21 @@ function workerClassOf(args: Pick<SpawnWorkerArgs, "workerClass" | "sandboxInten
   return args.ruleLookup ? "implement" : "unclassified";
 }
 
-/** Read the fleet hold at a worker's final in-process start boundary, matching run-child admission. */
-function workerAdmissionHold(root: string): { control: "STOP" | "PAUSE"; detail: string } | undefined {
+export interface WorkerAdmissionHold {
+  control: "STOP" | "PAUSE";
+  detail: string;
+}
+
+/** Read the fleet hold during fix preparation and admission, matching run-child admission. */
+export function workerAdmissionHold(root: string): WorkerAdmissionHold | undefined {
   const stop = stopDetail(root);
   if (stop !== undefined) return { control: "STOP", detail: stop };
   const pause = pauseDetail(root);
   return pause === undefined ? undefined : { control: "PAUSE", detail: pause };
+}
+
+export function describeWorkerAdmissionHold(hold: WorkerAdmissionHold): string {
+  return `fleet ${hold.control} hold: ${hold.detail}`;
 }
 
 /** The contained spawn, wrapped so each process it starts is bound to the claim's reservation as (pid, start time). */
@@ -2685,7 +2696,12 @@ async function spawnWorkerUnobserved(args: SpawnWorkerArgs): Promise<WorkerResul
     },
   } : args;
   const result = await spawnWorkerImpl({ ...spawnArgs, workerSpawnAttemptId: attemptId });
-  result.executionEvidence = workerExecutionEvidence(attemptId, result, assignment);
+  const evidence = workerExecutionEvidence(attemptId, result, assignment);
+  result.executionEvidence = result.spawnWithheld === undefined ? evidence : {
+    ...evidence,
+    providerInvoked: { state: "observed", value: false },
+    execution: { ...evidence.execution, terminal: { state: "unavailable", reason: "worker-not-started-after-fleet-hold" } },
+  };
   return result;
 }
 
@@ -2747,15 +2763,21 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     ...(args.taskId ? { taskId: args.taskId } : {}),
   }, args.memoryShadow);
   args.onMemoryAdmissionEnd?.();
-  const notStartedResult = (): WorkerResult => ({ notStarted: "admission-abandoned", subtype: "admission_abandoned",
-      admissionSinceMs: Math.min(admissionStartedAtMs, args.memoryAdmissionSinceMs ?? admissionStartedAtMs),
+  const notStartedResult = (hold?: WorkerAdmissionHold): WorkerResult => ({
+      notStarted: "admission-abandoned",
+      ...(hold ? { subtype: "spawn_withheld", spawnWithheld: hold }
+        : { subtype: "admission_abandoned",
+          admissionSinceMs: Math.min(admissionStartedAtMs, args.memoryAdmissionSinceMs ?? admissionStartedAtMs) }),
       sessionId: "", costUsd: 0, numTurns: 0,
       text: "", blocks: [], stderr: "", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],
       model: args.model ?? "", effort: args.effort ?? "", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
       modelUsage: {}, compactionEvents: [], qualitySuspect: false });
-  const admissionAbandoned = (): WorkerResult => {
+  const releaseUnusedAdmission = (): void => {
     if (admission && "reservation" in admission) admission.reservation?.releaseOccupancy();
     if (admission?.kind === "admitted") admission.endAged?.();
+  };
+  const admissionAbandoned = (): WorkerResult => {
+    releaseUnusedAdmission();
     return notStartedResult();
   };
   if (admission?.kind === "abandoned" || args.signal?.aborted) return admissionAbandoned();
@@ -2769,16 +2791,15 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       try { process.stderr.write(`${JSON.stringify(row)}\n`); } catch { /* diagnostics cannot reopen a refused start */ }
     }
   };
-  const spawnWithheld = (hold: string): WorkerResult => {
-    const abandoned = admissionAbandoned();
-    logSpawnWithheld(hold);
-    return abandoned;
-  };
   // W1-T14916: once a daemon releases its drain lock, the successor owns new work. A pass already running in the
   // retired process reaches this boundary from many rungs (fix, review, triage, inbox drafts), so it is refused here,
   // read again now because memory admission can outlast the release.
   const retiredAfterAdmission = retiredBy ?? workerSpawnRetiredBy();
-  if (retiredAfterAdmission) return spawnWithheld(`retired: ${retiredAfterAdmission}`);
+  if (retiredAfterAdmission) {
+    const abandoned = admissionAbandoned();
+    logSpawnWithheld(`retired: ${retiredAfterAdmission}`);
+    return abandoned;
+  }
   // Provider preparation awaits too, so each provider launch reads the mark once more. The outer finally releases the
   // occupancy and reservation there, so this path only ledgers and returns not-started.
   const retiredAtLaunch = (): WorkerResult | undefined => {
@@ -2801,7 +2822,11 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   if (workerClassOf(args) === "fix") {
     const root = (args.config ?? loadConfig()).root;
     const hold = (args.readWorkerAdmissionHold ?? workerAdmissionHold)(root);
-    if (hold) return spawnWithheld(`fleet ${hold.control} hold: ${hold.detail}`);
+    if (hold) {
+      releaseUnusedAdmission();
+      logSpawnWithheld(describeWorkerAdmissionHold(hold));
+      return notStartedResult(hold);
+    }
   }
   const releaseWorkerOccupancy = claimWorkerOccupancy();
   const memoryReservation = childReservationId ? undefined :
