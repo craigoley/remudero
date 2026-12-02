@@ -40,6 +40,14 @@ test("W1-T15662 criterion 2: a revision that reuses parses is still checked over
   const bad = blobsOf({ "a.yaml": task("OPS-T1"), "x.yaml": "- id: [unclosed\n" });
   assert.throws(() => store.adopt(revision("bad1"), bad), /not valid YAML/, "a blob that does not parse is refused");
   assert.throws(() => store.adopt(revision("bad2"), bad), /not valid YAML/, "and refused again when its failed parse is reused");
+
+  const cache = new PlanBlobCache();
+  const merge = (shards: Record<string, string>) => mergePlanBlobs(blobsOf(shards), { logLevel: "error" }, { cache });
+  merge({ "a.yaml": task("OPS-T1"), "b.yaml": task("OPS-T2", ["OPS-T1"]) });
+  assert.throws(() => merge({ "a.yaml": task("OPS-T1"), "b.yaml": task("OPS-T2", ["OPS-T1"]), "c.yaml": task("OPS-T1") }), /duplicate task id 'OPS-T1'/);
+  assert.deepEqual([cache.parsedBlobs, cache.reusedBlobs], [1, 3], "the duplicate is refused in a merge that reused the three unchanged parses");
+  assert.throws(() => merge({ "b.yaml": task("OPS-T2", ["OPS-T1"]) }), /depends_on unknown task 'OPS-T1'/);
+  assert.deepEqual([cache.parsedBlobs, cache.reusedBlobs], [0, 2], "the dangling dependency is refused in a merge that parsed nothing");
 });
 
 test("W1-T15662 criterion 3: a merge that read every blob keeps only that revision's paths", () => {
