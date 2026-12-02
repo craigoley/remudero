@@ -82,11 +82,9 @@ export function reconcileShardStatus(
   if (credited === undefined) return { skipped: "credit-unreadable" };
   if (credited !== true) return { skipped: "not-credited-merged" };
 
-  // EDIT THE ONE FIELD AND NOTHING ELSE. Not `attempts:`, not the note, and above all not an
-  // acceptance criterion — a criterion edit across a 253-file diff would trip Standing rule 15 on
-  // every shard at once. A replacer function, never a replacement string: `$` in a shard's prose is
-  // otherwise interpreted by String.replace.
-  return { text: text.replace(/^  status: queued[ \t]*$/m, () => `  status: ${RECONCILE_TO_STATUS}`) };
+  const merged = text.replace(/^  status: queued[ \t]*$/m, () => `  status: ${RECONCILE_TO_STATUS}`);
+  // Blank lines can occur inside a multiline question. Consume them only before a deeper line.
+  return { text: merged.replace(/(^|\n)  needs_input:[^\r\n]*(?:\r?\n(?: {0,2}\r?\n)* {3}[^\r\n]*)*(?:\r?\n|$)/, "$1") };
 }
 
 /** What one whole-plan pass did, for the operator's summary line. */
@@ -154,8 +152,6 @@ export function reconcileRecordStatus(
   const body = `  ${text.slice(start + 2, end)}`;
   const out = reconcileShardStatus(body, taskId, isCreditedMerged);
   if (out.text === undefined) return out;
-  // Keep the edit a pure status flip. Besides preserving the status-only lint carve, this makes the
-  // same record eligible for reconciliation exactly once: on the next pass it reads `merged`.
   return { text: text.slice(0, start) + "- " + out.text.slice(2) + text.slice(end) };
 }
 
