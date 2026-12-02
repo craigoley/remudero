@@ -244,10 +244,9 @@ describe("test/an-explicit-plan-lint-retry-request-drives-one-bounded-review.tes
   test("a shadow carrying the flag spends no attempt", async t => {
     const f = await fixture(t);
     const result = await f.invoke([FLAG, f.headSha], { shadow: true });
-    // W1-T15448: a shadow takes no decision claim, so it computes its own verdict instead of replaying the live one.
-    assert.equal(result.decisionDisposition, "computed");
+    assert.equal(result.decisionDisposition, "replayed");
     assert.deepEqual(f.retries(), []);
     assert.deepEqual(f.posts(), []);
-    assert.equal(f.lintRuns(), 1, "the shadow's own computation lints the plan once; no retry attempt is spent");
+    assert.equal(f.lintRuns(), 0);
   });
 });
