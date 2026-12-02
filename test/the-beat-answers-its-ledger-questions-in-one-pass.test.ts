@@ -61,7 +61,13 @@ const ROTATIONS: Record<string, string[]> = {
 /** The read this change replaces, verbatim in behaviour: three `zgrep` passes over the union. */
 const THREE_PASS = String.raw`  LEDGER_UNION_GLOB="$\{RMD_ROOT}/state/ledger.ndjson $\{RMD_ROOT}/state/ledger.*.ndjson $\{RMD_ROOT}/state/ledger.*.ndjson.gz"
   ledger_union_grep() {
-    zgrep -h "$1" $LEDGER_UNION_GLOB 2>/dev/null
+    for ledger_file in $LEDGER_UNION_GLOB; do
+      [ -f "$ledger_file" ] || continue
+      case "$ledger_file" in
+        *.gz) gzip -cd -- "$ledger_file" ;;
+        *) cat -- "$ledger_file" ;;
+      esac
+    done 2>/dev/null | grep "$1"
   }
   DAEMON_LAST_TS="$(ledger_union_grep '"step":"daemon\.' \
     | sed -n 's/^{"ts":"\([^"]*\)".*/\1/p' | sort | tail -n 1)"
@@ -165,11 +171,13 @@ test("once every answer is final, no older rotation is opened — only the newes
   assert.equal(field(beat.published, "daemon_boot_head_sha"), "2222222222222222222222222222222222222222");
 });
 
-test("MUTANT: the three-pass read opens EVERY rotation, three times — the stop assertion discriminates", () => {
+test("W1-T15649 criterion 1: MUTANT: the three-pass read opens EVERY rotation, three times — the stop assertion discriminates", () => {
   const beat = runBeat({ ...STOP_FIXTURE, mutate: [ONE_PASS, THREE_PASS] });
   for (const name of [NEWEST_GZ, OLDER_GZ, OLDEST_GZ]) {
     assert.equal(opened(beat).filter((n) => n === name).length, 3, `the three-pass read decompresses ${name} once per pass`);
   }
+  // Every decompression went through the fixture's recording gzip: three passes over three rotations, nothing unrecorded.
+  assert.equal(opened(beat).length, 9, "the mutant's gzip record holds exactly three passes over the three rotations");
   assert.equal(field(beat.published, "daemon_last_step"), "daemon.sentinel_read_from_an_older_rotation");
 });
 

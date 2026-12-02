@@ -170,3 +170,72 @@ export function fakeGitHubPullRequest(options: FakePullRequestOptions): FakePull
   }
   return { ...recorded, calls } as unknown as FakePullRequest;
 }
+
+/** Options for {@link fakeGitDataGitHub}: the one repository it serves, its metadata, and a write to refuse. */
+export interface FakeGitDataOptions {
+  owner: string;
+  repo: string;
+  /** The branch whose head tree `file()` reads. */
+  fileBranch: string;
+  private?: boolean;
+  visibility?: string;
+  failOn?: RegExp;
+}
+
+/** A `gh api` call as an argv plus an optional JSON body, the way a transport seam passes it. */
+export type FakeGhApi = (args: string[], body?: unknown) => Promise<unknown>;
+
+/**
+ * W1-T15465: an in-memory GitHub over the git-data API (repository metadata, refs, commits and
+ * trees) for one repository. Every call is recorded; a call matching `failOn` (`METHOD path`) is
+ * refused; a ref PATCH without `force=true` that is not a fast forward is refused like GitHub's 422.
+ */
+export function fakeGitDataGitHub(o: FakeGitDataOptions) {
+  const calls: Array<{ args: string[]; body?: unknown }> = [];
+  const refs = new Map<string, string>();
+  const commits = new Map<string, { tree: string; parents: string[] }>();
+  const trees = new Map<string, Map<string, string>>();
+  let n = 0;
+  const failOn = { pattern: o.failOn };
+  const api: FakeGhApi = async (args, body) => {
+    calls.push({ args, ...(body === undefined ? {} : { body }) });
+    const method = args.includes("--method") ? args[args.indexOf("--method") + 1]! : "GET";
+    const path = args.find((a) => a.startsWith("repos/"))!;
+    if (failOn.pattern?.test(`${method} ${path}`)) throw new Error(`HTTP 422: ${method} ${path} refused`);
+    const rest = path.slice(`repos/${o.owner}/${o.repo}`.length);
+    if (method === "GET" && rest === "") return { private: o.private ?? true, ...(o.visibility === undefined ? { visibility: "private" } : { visibility: o.visibility }) };
+    const ref = /^\/git\/ref\/heads\/(.+)$/.exec(rest);
+    if (method === "GET" && ref) { const sha = refs.get(ref[1]!); if (!sha) throw new Error("HTTP 404: Not Found"); return { object: { sha } }; }
+    const commit = /^\/git\/commits\/(.+)$/.exec(rest);
+    if (method === "GET" && commit) return { sha: commit[1], tree: { sha: commits.get(commit[1]!)!.tree } };
+    if (method === "POST" && rest === "/git/trees") {
+      const b = body as { base_tree?: string; tree: Array<{ path: string; content: string }> };
+      const files = new Map(b.base_tree ? trees.get(b.base_tree) : []);
+      for (const e of b.tree) files.set(e.path, e.content);
+      const sha = `tree${++n}`; trees.set(sha, files); return { sha };
+    }
+    if (method === "POST" && rest === "/git/commits") {
+      const b = body as { tree: string; parents: string[] };
+      const sha = `commit${++n}`; commits.set(sha, { tree: b.tree, parents: b.parents }); return { sha };
+    }
+    const field = (name: string) => args[args.indexOf(args.find((a) => a.startsWith(`${name}=`))!)]!.slice(name.length + 1);
+    if (method === "POST" && rest === "/git/refs") {
+      const name = field("ref").replace("refs/heads/", "");
+      if (refs.has(name)) throw new Error("HTTP 422: Reference already exists");
+      refs.set(name, field("sha")); return {};
+    }
+    const patch = /^\/git\/refs\/heads\/(.+)$/.exec(rest);
+    if (method === "PATCH" && patch) {
+      const sha = field("sha");
+      const force = args.includes("force=true");
+      if (!force && !commits.get(sha)!.parents.includes(refs.get(patch[1]!)!)) throw new Error("HTTP 422: Update is not a fast forward");
+      refs.set(patch[1]!, sha); return {};
+    }
+    throw new Error(`unexpected call ${method} ${path}`);
+  };
+  const file = (path: string): string | undefined => {
+    const head = refs.get(o.fileBranch);
+    return head === undefined ? undefined : trees.get(commits.get(head)!.tree)!.get(path);
+  };
+  return { api, calls, refs, file, failOn };
+}

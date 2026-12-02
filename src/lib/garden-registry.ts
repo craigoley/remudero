@@ -40,12 +40,14 @@ import {
 } from "./selector-shadow-gardener.js";
 import { SELF_SYNC_GUARD_ENV } from "./self-sync.js";
 import { awaitMemoryAdmission, endDeferralStreak, type AdmissionPorts } from "./host-memory-admission.js";
+import { readHostLoad, TEST_RUN_HEADROOM_CORES, type HostLoad } from "./test-slot.js";
 import { daemonOwnedProcess, openLearnedReservation, type LearnedReservation } from "./host-memory-learning.js";
 import { recordShadowMemoryVerdict } from "./host-memory-shadow.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { randomUUID } from "node:crypto";
 import { GARDENER_RUNTIME_FILE, medianMs, parseGardenerRuntime, standingDueInterval, type DueInterval, type GardenerRuntimeEvent } from "./gardener-runtime.js";
 import { GARDENER_ORIGIN_ENV, gardenerOriginEnv } from "./worker-containment.js";
+import { GARDEN_CPU_FD_ENV, GARDEN_CPU_FD, GARDEN_CPU_REPORT_MAX_BYTES, parseGardenChildCpu, type GardenChildCpu } from "./garden-child-cpu.js";
 import { CONFLICT_GARDEN_REPORT, runConflictGarden, type ConflictGardenPorts, type ConflictGardenPr } from "./conflict-gardener.js";
 
 /** The gardens the daemon runs off its loop, in the order its `gardens` list has always wired them. */
@@ -144,6 +146,8 @@ export interface GardenDeferral { cadenceMs: number; cadenceBasis: "measured" | 
 export type GardenPassSpawn = (name: RegisteredGardenName, args: readonly string[], signal: {
   readonly stopped: boolean; readonly passId?: string; admitted?: () => void; readonly deferral?: GardenDeferral;
   onFailedExit?: (evidence: GardenFailedExitEvidence) => void;
+  /** W1-T15616: told the CPU the child reported for its pass, before the pass settles. */
+  onCpu?: (cpu: GardenChildCpu) => void;
 }) => Promise<GardenPassOutcome>;
 
 type GardenFailedExitEvidence = { stderr: string; failure_class: string };
@@ -199,6 +203,88 @@ export function boundedGardenPassSpawn(spawnPass: GardenPassSpawn, width: number
           active -= 1;
           admit();
         });
+    }
+  };
+  return (name, args, signal) => new Promise<GardenPassOutcome>((resolve, reject) => {
+    pending.push({ name, args, signal, resolve, reject });
+    admit();
+  });
+}
+
+/** W1-T15725: the share charged to a garden no pass of which has reported its CPU yet: half the one-core floor, so a cold
+ *  start admits two passes at once, as the fixed width of two did. */
+export const UNMEASURED_GARDEN_CPU_SHARE = 0.5;
+
+/** W1-T15725: the cores the garden lane may fill: what the host has left after its headroom and the load the running
+ *  passes do not account for, and never less than one core, so a garden always runs. Pure. */
+export function gardenCpuBudget(load: HostLoad, runningShare: number): number {
+  const cores = Number.isFinite(load.cores) && load.cores >= 1 ? Math.floor(load.cores) : 1;
+  const busy = Number.isFinite(load.load1) && load.load1 > 0 ? load.load1 : 0;
+  return Math.max(1, cores - TEST_RUN_HEADROOM_CORES - Math.max(0, busy - runningShare));
+}
+
+/**
+ * W1-T15725: share the host across all garden starters by MEASURED CPU, not a count of passes. #2026-12-02 05:38-06:36Z:
+ * export (47 s of CPU in 2,580 s) and gate (148 s in 2,338 s) held both slots of the fixed width of two while test
+ * waited 46 min for a 7.7 s pass. Each pass is charged its garden's CPU share from its last pass (CPU over the time from
+ * its process start to its settle), and passes start in queue order while the running shares fit
+ * {@link gardenCpuBudget}. The first pass that does not fit waits for running passes to settle, and no later pass
+ * starts ahead of it, so none starves; with nothing running, the first pass always starts. A busy garden keeps its own
+ * pending pass.
+ */
+export function cpuShareGardenPassSpawn(spawnPass: GardenPassSpawn, opts: { load?: () => HostLoad; nowMs?: () => number } = {}): GardenPassSpawn {
+  const load = opts.load ?? readHostLoad;
+  const nowMs = opts.nowMs ?? Date.now;
+  type Pending = {
+    name: RegisteredGardenName;
+    args: readonly string[];
+    signal: Parameters<GardenPassSpawn>[2];
+    resolve: (exit: GardenPassOutcome) => void;
+    reject: (error: unknown) => void;
+  };
+  const pending: Pending[] = [];
+  const shares = new Map<RegisteredGardenName, number>();
+  const running = new Set<{ share: number }>();
+  const runningShare = (): number => [...running].reduce((sum, pass) => sum + pass.share, 0);
+  const start = (next: Pending, share: number): void => {
+    const slot = { share };
+    running.add(slot);
+    let startedMs: number | undefined;
+    let cpuMs: number | undefined;
+    const outer = next.signal;
+    const signal: Parameters<GardenPassSpawn>[2] = {
+      get stopped() { return outer.stopped; },
+      ...(outer.passId === undefined ? {} : { passId: outer.passId }),
+      ...(outer.deferral === undefined ? {} : { deferral: outer.deferral }),
+      ...(outer.onFailedExit === undefined ? {} : { onFailedExit: outer.onFailedExit }),
+      admitted: () => { startedMs ??= nowMs(); outer.admitted?.(); },
+      onCpu: (cpu) => { cpuMs = cpu.cpuMs + (cpu.descendantCpuMs ?? 0); outer.onCpu?.(cpu); },
+    };
+    // An asynchronous turn keeps a synchronous throwing spawn inside the same settle path.
+    Promise.resolve()
+      .then(() => (outer.stopped ? null : spawnPass(next.name, next.args, signal)))
+      .then(next.resolve, next.reject)
+      .finally(() => {
+        running.delete(slot);
+        const elapsedMs = startedMs === undefined ? 0 : nowMs() - startedMs;
+        if (cpuMs !== undefined && elapsedMs > 0) shares.set(next.name, cpuMs / elapsedMs);
+        admit();
+      });
+  };
+  const admit = (): void => {
+    if (pending.length === 0) return;
+    const room = gardenCpuBudget(load(), runningShare());
+    while (pending.length > 0) {
+      const next = pending[0]!;
+      if (next.signal.stopped) {
+        pending.shift();
+        next.resolve(null);
+        continue;
+      }
+      const share = shares.get(next.name) ?? UNMEASURED_GARDEN_CPU_SHARE;
+      if (running.size > 0 && runningShare() + share > room) return;
+      pending.shift();
+      start(next, share);
     }
   };
   return (name, args, signal) => new Promise<GardenPassOutcome>((resolve, reject) => {
@@ -430,6 +516,7 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
     const passId = randomUUID();
     let admittedMs: number | undefined;
     let failedExit: GardenFailedExitEvidence | undefined;
+    let cpu: GardenChildCpu | undefined;
     let settled = false;
     const leaveFlight = wiring.flight?.enter(name, startedMs);
     observe(event("queued", { passId, nextDueAt: null }));
@@ -438,6 +525,7 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
       deferral: deferral(),
       get stopped() { return signal.stopped; },
       onFailedExit: (evidence: GardenFailedExitEvidence) => { if (!settled) failedExit = evidence; },
+      onCpu: (reported: GardenChildCpu) => { if (!settled) cpu = reported; },
       admitted: () => {
         if (settled || admittedMs !== undefined) return;
         admittedMs = clock.now();
@@ -465,13 +553,14 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
       }
       const queueMs = admittedMs === undefined ? null : Math.max(0, admittedMs - startedMs);
       const executionMs = deferred || admittedMs === undefined ? null : Math.max(0, finishedMs - admittedMs);
-      wiring.log(GARDEN_PASS_STEP, { name, passId, ms: finishedMs - startedMs, queueMs, executionMs, exit,
+      const cpuFields = cpu === undefined ? {} : { cpuMs: cpu.cpuMs, descendantCpuMs: cpu.descendantCpuMs };
+      wiring.log(GARDEN_PASS_STEP, { name, passId, ms: finishedMs - startedMs, queueMs, executionMs, exit, ...cpuFields,
         ...(deferred ? { reason: outcome.reason } : {}), ...(error === undefined ? {} : { error }),
         ...(report ? { signal: report.signal, output_retention: report.retained.evidence,
           stderr: report.retained.chunks.join("") } : failedExit) });
       const phase = deferred ? "idle" : error !== undefined || (exit !== null && exit !== 0) ? "failed" : exit === 0 ? "completed" : "cancelled";
       observe(event(phase, { passId, exit,
-        queueMs, executionMs, ...(dueIntervalMs === undefined ? {} : { dueIntervalMs }),
+        queueMs, executionMs, ...(dueIntervalMs === undefined ? {} : { dueIntervalMs }), ...cpuFields,
         reason: deferred ? outcome.reason : report ? "process-failed" : error !== undefined ? "spawn-failed" : exit === 0 ? "process-completed" : exit === null ? "signal-or-cancelled" : "process-failed" }));
     };
     let pass: Promise<GardenPassOutcome>;
@@ -694,8 +783,9 @@ export function childGardenPassSpawn(
       const child = spawn(execPath, nodeArgv, {
         cwd: opts.cwd,
         env: { ...(opts.env ?? process.env), [SELF_SYNC_GUARD_ENV]: "1",
-          [GARDENER_ORIGIN_ENV]: gardenerOriginEnv(name, signal.passId) },
-        stdio: ["ignore", "ignore", "pipe"],
+          [GARDENER_ORIGIN_ENV]: gardenerOriginEnv(name, signal.passId), [GARDEN_CPU_FD_ENV]: String(GARDEN_CPU_FD) },
+        // W1-T15616: fd 3 carries the child's one-line CPU report (lib/garden-child-cpu.ts).
+        stdio: ["ignore", "ignore", "pipe", "pipe"],
       });
       child.once("spawn", () => signal.admitted?.());
       const stderr = new BoundedOutput(GARDEN_OUTPUT_BYTES);
@@ -720,6 +810,14 @@ export function childGardenPassSpawn(
       child.stderr?.once("error", (error) => {
         stderrFailure = { state: "unreadable", reason: error.message.slice(0, 240) };
       });
+      let cpuReport = "";
+      const cpuPipe = child.stdio[GARDEN_CPU_FD] as NodeJS.ReadableStream | null | undefined;
+      cpuPipe?.on("data", (chunk: Buffer) => {
+        // One bounded line; a longer one fails the parse and the row carries no CPU.
+        if (cpuReport.length <= GARDEN_CPU_REPORT_MAX_BYTES) cpuReport += chunk.toString("utf8");
+      });
+      cpuPipe?.on("error", () => { cpuReport = ""; }); // a broken report pipe is no report; the pass still settles
+
       let lowered: Promise<void> = Promise.resolve();
       const pid = child.pid;
       if (pid !== undefined) {
@@ -745,6 +843,8 @@ export function childGardenPassSpawn(
       });
       child.once("close", (code, childSignal) => {
         release();
+        const cpu = parseGardenChildCpu(cpuReport.trim());
+        if (cpu) signal.onCpu?.(cpu);
         if (!stderrFailure) {
           try { stderr.push(decoder.decode()); }
           catch (error) {

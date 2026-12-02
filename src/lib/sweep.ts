@@ -74,6 +74,7 @@ import {
 } from "./base-reproduction.js";
 export { failingTestFilesFromCiFailures } from "./base-reproduction.js";
 import { proofTargetPaths } from "./task-linter.js";
+import { SHARED_COMMITS_DETAIL_PREFIX, SHARED_COMMITS_REFUSED_STEP, type OpenHead } from "./shared-commits-guard.js";
 import { isAlias, isMap, isScalar, isSeq, parse as parseYaml, parseDocument } from "yaml";
 import {
   armAutoMergeDetailedAsync,
@@ -94,6 +95,7 @@ import {
   readArmTimeline,
   readMergeQueueMembership,
   realArmDepsAsync,
+  readSharedCommitsAsync,
   readMergedRatchetsAsync,
   mainChangedPathsReader,
   stackPrerequisiteFromRest,
@@ -1732,6 +1734,9 @@ export interface BuildSweepEffectsDeps {
     opts: { executionMode: "semantic"; planOnlyFiling?: boolean; reviewAttemptId?: string; onPhase?: (phase: string) => void;
       excludeProviders?: readonly WorkerProviderId[] },
   ) => Promise<number>;
+  /** W1-T15448: the live-and-shadow pairing a settled full review starts, wired by the sweep entrypoint (a static
+   *  import here would close a module cycle through reviewer-health). It never rejects. Omitted: no pairing. */
+  pairAfterLiveReviewImpl?: (pr: { prUrl: string; headSha: string }) => void;
   spawnImpl?: (args: SpawnWorkerArgs) => Promise<WorkerResult>;
   pushEmptyCommit?: typeof gitPushEmptyCommit;
   issuesImpl?: IssueGateway;
@@ -3266,6 +3271,13 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     });
   if (deps.reviewRunner) reviewRunner = deps.reviewRunner;
 
+  // W1-T15448: after a full review settles, one shadow of its head on the other provider, admitted on that provider's
+  // measured headroom. Never awaited by the lane and never thrown into it: a shadow publishes nothing and gates nothing.
+  const pairAfterLiveReview = (pr: ReviewDispatchPr, mode: ReviewDispatchMode): void => {
+    if (deps.pairAfterLiveReviewImpl === undefined || mode.kind !== "full-review" || workerSpawnRetiredBy() !== undefined) return;
+    deps.pairAfterLiveReviewImpl({ prUrl: pr.prUrl, headSha: pr.headSha });
+  };
+
   const admission: AdmissionObserver = deps.contributorAdmissionImpl ?? ((target, action) =>
     observeContributorAdmission(config.contributorAdmission, target, action, log));
   const observePr = async (pr: OpenPrView, action: Parameters<AdmissionObserver>[1]): Promise<void> => {
@@ -3614,12 +3626,16 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   // shape this must fail closed on, matching the pre-existing behaviour byte for byte.
   // W1-T6595: `checksGreenReviewed` carries what the `mergeable` disposition observed, so a green,
   // reviewed plan PR GitHub reads `blocked` reaches the direct merge a local review would make.
-  const sweepArmImpl: (prUrl: string, taskId: string | undefined, checksGreenReviewed: boolean) => ArmOutcome | ArmAttemptResult | Promise<ArmOutcome | ArmAttemptResult> = (prUrl, taskId, checksGreenReviewed) => {
+  // W1-T15506: the pass's own open-PR list carries every head and its review state, so the shared-commits guard
+  // reads no GitHub list or status for the sweep's arm; with no list the arm keeps realArmDepsAsync's reader.
+  const passSharedCommits = (openPrs: readonly OpenPrView[] | undefined) => openPrs === undefined ? {} : {
+    sharedCommits: (prUrl: string) => readSharedCommitsAsync(prUrl, () => config, sweepOpenHeads(openPrs), (row) => log(SHARED_COMMITS_REFUSED_STEP, row)) };
+  const sweepArmImpl: (prUrl: string, taskId: string | undefined, checksGreenReviewed: boolean, openPrs?: readonly OpenPrView[]) => ArmOutcome | ArmAttemptResult | Promise<ArmOutcome | ArmAttemptResult> = (prUrl, taskId, checksGreenReviewed, openPrs) => {
     const prNumber = prNumberFromRef(prUrl);
     const armDeps = realArmDepsAsync(() => config, selectedModeQualification);
     return armImpl(prUrl, prNumber === undefined ? taskId : sweepArmTaskId({ taskId, prNumber }, armSessionPrs),
       { ...armDeps, ledgerLines: () => armLedgerLinesForPr(armDeps.ledgerLines(), prUrl),
-        ...(checksGreenReviewed ? { checksGreenReviewed: true as const } : {}) });
+        ...(checksGreenReviewed ? { checksGreenReviewed: true as const } : {}), ...(armDeps.sharedCommits ? passSharedCommits(openPrs) : {}) });
   };
   let mainCommitRead: Promise<{ sha?: string; committedAt?: string; error?: string } | undefined> | undefined;
   const readMainCommit = (): Promise<{ sha?: string; committedAt?: string; error?: string } | undefined> => {
@@ -4014,7 +4030,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // Every other outcome (including a bare "arm-error-ignored" with no captured text, which
     // cannot happen from this adapter but keeps every existing fake/test that returns a plain
     // `ArmOutcome` string compiling and behaving exactly as before) is returned unchanged.
-    arm: async (pr, mode) => observeSelectedMode(selectedModeQualification, "sweep-arm", async () => {
+    arm: async (pr, mode, openPrs) => observeSelectedMode(selectedModeQualification, "sweep-arm", async () => {
       if (config.contributorAdmission !== undefined || deps.contributorAdmissionImpl !== undefined) await observePr(pr, "auto-merge");
       if (repoMode === "shadow") {
         log("automerge.shadow_refused", {
@@ -4032,8 +4048,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         return "hold-refused";
       }
       // W1-T5492: select attemptArm's existing clean-status fallback without another --auto write.
-      const idleDeps: ArmDeps<true> | undefined = mode === "armed-idle" ? {
-        ...realArmDepsAsync(() => config, selectedModeQualification),
+      const idleBase = mode === "armed-idle" ? realArmDepsAsync(() => config, selectedModeQualification) : undefined;
+      const idleDeps: ArmDeps<true> | undefined = idleBase !== undefined ? {
+        ...idleBase, ...(idleBase.sharedCommits ? passSharedCommits(openPrs) : {}),
         ledgerLines: () => armLedgerLinesForPr(readLedgerLines(ledgerPath), pr.prUrl), // ledger-read-intent: live
         headSha: (prUrl) => readArmHeadShaRest(prUrl, (args) => {
           const fresh = ghJsonForBuild(args) as { state?: string; auto_merge?: unknown; head?: { sha?: string } };
@@ -4059,7 +4076,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         async (prUrl, taskId) => {
           const result = await (idleDeps
             ? armImpl(prUrl, sweepArmTaskId(pr, armSessionPrs), idleDeps, pr.isDraft)
-            : sweepArmImpl(prUrl, taskId, checksGreenReviewSuccess(pr)));
+            : sweepArmImpl(prUrl, taskId, checksGreenReviewSuccess(pr), openPrs));
           if (typeof result !== "string") {
             attemptError = result.error;
             const preflight = result.directMergePreflight;
@@ -4272,7 +4289,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         stickyRowUnwritten === undefined ? {} : { sticky_row_unwritten: stickyRowUnwritten };
       let postedAtMs: number | undefined;
       const phase = (value: string): void => {
-        if (value === "posted" && postedAtMs === undefined) postedAtMs = systemClock.now();
+        if ((value === "posted" || value === "plan-only:" + pr.headSha + ":posted") && postedAtMs === undefined) {
+          postedAtMs = systemClock.now();
+        }
         onPhase?.(value);
       };
       // W1-T14916: a retired daemon (drain lock released) starts no review here, in a child or in-process, and writes no
@@ -4295,21 +4314,28 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         // W1-T9114: a full review the installed host starts as a run child is not run (or waited for) here. The registry holds its
         // mutex key until settlement; its slot ends at the observed posted phase (W1-T11151). A restart adopts it.
         const reviewKey = reviewOutcomeKeyForPr(pr);
+        const planLane = reviewsInPlanLane(pr);
+        const reviewPr = pr.planFilingSource === "emitter-ledger" ? { ...pr, isPlanFiling: planLane } : pr;
         const flowLaunch = reviewFlowLaunchCheck.getStore();
         let launchHold: string | undefined;
         const hosted = mode.kind === "full-review"
-          ? await installedWorkHost?.spawnReview({ pr, reviewKey, reviewAttemptId,
+          ? await installedWorkHost?.spawnReview({ pr: reviewPr, reviewKey, reviewAttemptId, planLane,
             beforeLaunch: flowLaunch && (async published => launchHold = await flowLaunch.check(published)),
           }) : undefined;
         if (hosted !== undefined) {
           // Carry the daemon's hold through child startup and settlement, including a failed child.
-          const settled = hosted.settled.finally(releaseHead);
+          const releaseHostedHead = releaseHead;
+          const settled = hosted.settled.finally(() => {
+            releaseHostedHead();
+            // A hosted review can exit nonzero after posting FAIL. Check for the posted row on either settlement.
+            pairAfterLiveReview(pr, mode);
+          });
           releaseHead = undefined;
           stickyRowUnwritten = writeStickyReviewerRow(pr, reviewAttemptId);
           // W1-T15116: the launched child's pid (run-child.ts spawnReview), so memory.high admission reads its own live RSS.
           void adoptChildWork({
             runId: hosted.runId, taskId: pr.taskId ?? `PR-${pr.prNumber}`, pid: hosted.pid, reservationId: hosted.reservationId,
-            work: { kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey, planLane: reviewsInPlanLane(pr) },
+            work: { kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey, planLane },
             settled, readPhase: hosted.readPhase,
             ...(hosted.acknowledge === undefined ? {} : { acknowledge: hosted.acknowledge }),
           }, log);
@@ -4337,7 +4363,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         stickyRowUnwritten = writeStickyReviewerRow(pr, reviewAttemptId);
         const exit = await reviewPhaseObserver.run(phase, async () =>
           mode.kind === "full-review" || !deps.reviewReuseRunner
-            ? await reviewRunner(pr.prNumber, pr.isPlanFiling, reviewAttemptId, phase, pr.excludeProviders)
+            ? await reviewRunner(pr.prNumber, reviewPr.isPlanFiling, reviewAttemptId, phase, pr.excludeProviders)
             : await deps.reviewReuseRunner(pr, mode, reviewAttemptId, phase));
         log("sweep.post_review.done", {
           ...(postedAtMs === undefined ? {} : { post_to_settle_ms: Math.max(0, systemClock.now() - postedAtMs) }),
@@ -4347,6 +4373,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           review_mode: mode.kind,
           ...stickyUnwrittenField(),
         });
+        pairAfterLiveReview(pr, mode);
       } catch (e) {
         log("sweep.post_review.failed", {
           ...(postedAtMs === undefined ? {} : { post_to_settle_ms: Math.max(0, systemClock.now() - postedAtMs) }),
@@ -18018,11 +18045,20 @@ export function reviewerImageDecisionDigest(
   return requested ? `v2:${createHash("sha256").update(`${digest}\0runtime-image:${image}`, "utf8").digest("hex")}` : digest;
 }
 
+/** W1-T15713: one PR head's test merge with freshly fetched origin/main, naming the main it was judged against. Declared
+ *  here, not in merge-probe.ts, which imports this module. */
+export type HeadMergeProbe =
+  | { verdict: "clean"; tree: string; mainSha?: string }
+  | { verdict: "conflict"; paths: string[]; truncated?: true; mainSha?: string }
+  | { verdict: "unreadable"; reason: string; mainSha?: string };
+
 /** W1-T11847: the sweep's two reviewer-code effects. `judge` reads a recorded sha against origin/main; `postPending`
  *  posts `remudero-review=pending` on the PR's exact head through the guarded pending path. */
 export interface ReviewerCodeAdvance {
   judge: (codeSha: unknown) => Promise<ReviewerCodeFreshness>;
   postPending: (pr: OpenPrView) => Promise<{ posted: boolean; reason?: string }>;
+  /** W1-T15713: test-merges the head with origin/main before pending is posted. Omitted: no merge read. */
+  mergeProbe?: (pr: OpenPrView) => Promise<HeadMergeProbe>;
 }
 
 const REVIEWER_CODE_REQUEUE_DISPOSITIONS: ReadonlySet<Disposition> =
@@ -18081,6 +18117,24 @@ async function reviewerCodeRequeue(
     return { admit: false, reason: `${judged} — the requeue waits for a pass that admits its review; no pending is posted, ` +
       "so the delivered verdict stays showing (W1-T13704)" };
   }
+  // W1-T15713: #21379 drew three requeued reviews on one head that conflicted with main all along; the sweep read its
+  // mergeability as unread or "clean" on every requeue pass. A conflicting head cannot merge, and its resolution is a new
+  // head that earns its own review, so the requeue holds without posting.
+  let probed = "";
+  if (advance.mergeProbe) {
+    let merge: HeadMergeProbe;
+    try {
+      merge = await advance.mergeProbe(pr);
+    } catch (error) {
+      merge = { verdict: "unreadable", reason: String((error as Error)?.message ?? error) };
+    }
+    if (merge.verdict === "conflict") {
+      return { admit: false, reason: `${judged} — head ${pr.headSha.slice(0, 7)} conflicts with origin/main ` +
+        `${merge.mainSha?.slice(0, 7) ?? "?"} (git merge-tree: ${merge.paths.join(", ") || "paths unnamed"}); its resolution is a ` +
+        "new head that earns its own review, so no pending is posted and no review is admitted (W1-T15713)" };
+    }
+    if (merge.verdict === "unreadable") probed = ` — merge with origin/main unread (${merge.reason}), so the review proceeds`;
+  }
   let pending: { posted: boolean; reason?: string };
   try {
     pending = await advance.postPending(pr);
@@ -18088,7 +18142,7 @@ async function reviewerCodeRequeue(
     pending = { posted: false, reason: String((error as Error)?.message ?? error) };
   }
   return pending.posted
-    ? { admit: true, reason: `${judged} — posted pending on ${pr.headSha.slice(0, 7)}; one fresh review of this head (W1-T11847)` }
+    ? { admit: true, reason: `${judged} — posted pending on ${pr.headSha.slice(0, 7)}; one fresh review of this head (W1-T11847)${probed}` }
     : { admit: false, reason: `${judged} — pending was not posted (${pending.reason ?? "no reason"}); no review is admitted until it is` };
 }
 
@@ -19144,6 +19198,8 @@ export interface SweepDeps {
   arm: (
     pr: OpenPrView,
     mode?: "armed-idle",
+    /** W1-T15506 — the pass's open PRs, read by the shared-commits guard instead of a list of its own. */
+    openPrs?: readonly OpenPrView[],
   ) => ArmOutcomeName | ArmAttemptOutcome | void | Promise<ArmOutcomeName | ArmAttemptOutcome | void>;
   readArmFacts?: (pr: OpenPrView) => ArmReprobeFacts | undefined | Promise<ArmReprobeFacts | undefined>;
   /** Re-runs the closing-reference guard on a PR GitHub holds armed whose listed body names another
@@ -23174,7 +23230,10 @@ export function restartInterruptibleDetachedActionCount(): number {
 
 /** Reviews in flight in this process. A freshness exit used to wait only for detached actions, so a
  *  review started by a light pass the exit never awaits was killed mid-judgement (PR 6993, 2026-09-24). */
-interface ReviewRegistration { taskId?: string; prNumber?: number; headSha?: string; admittedAtMs: number; kind?: string; laneId?: string }
+interface ReviewRegistration {
+  taskId?: string; prNumber?: number; headSha?: string; admittedAtMs: number; kind?: string; laneId?: string;
+  latePlanClassification?: true;
+}
 const inFlightReviewRuns = new Map<Promise<void>, ReviewRegistration>();
 let reviewLaneSeq = 0;
 
@@ -23278,6 +23337,13 @@ export function inFlightReviewCount(): number {
   return inFlightReviewRuns.size;
 }
 
+function planReviewInFlight(pr: Pick<OpenPrView, "prNumber" | "headSha">): boolean {
+  const sameHead = (review: Pick<ReviewRegistration, "prNumber" | "headSha">): boolean =>
+    review.prNumber === pr.prNumber && review.headSha === pr.headSha;
+  return [...inFlightReviewRuns.values()].some(review => review.kind === "plan-review" && sameHead(review)) ||
+    [...childWork.values()].some(work => work.kind === "review" && work.planLane === true && sameHead(work));
+}
+
 /** The draft rung outlives its sweep pass. Keep it in the restart inventory until its writes and cleanup settle. */
 const inboxDraftBatches = new Map<Promise<void>, number>();
 export function inboxDraftBatchesInFlight(): number {
@@ -23325,7 +23391,7 @@ export function inFlightFullReviewCount(): number {
     if (review.kind === "full-review") add(review.prNumber, review.headSha);
   }
   for (const work of childWork.values()) {
-    if (work.kind === "review") add(work.prNumber, work.headSha);
+    if (work.kind === "review" && work.planLane !== true) add(work.prNumber, work.headSha);
   }
   return running.size + anonymous;
 }
@@ -23346,7 +23412,7 @@ function inFlightFullReviewPids(): Array<number | undefined> {
     if (review.kind === "full-review") add(review.prNumber, review.headSha);
   }
   for (const work of childWork.values()) {
-    if (work.kind === "review") add(work.prNumber, work.headSha, work.pid);
+    if (work.kind === "review" && work.planLane !== true) add(work.prNumber, work.headSha, work.pid);
   }
   return [...running.values()];
 }
@@ -23375,6 +23441,12 @@ export function inFlightReviewRunsNow(): Promise<void>[] {
   return [...inFlightReviewRuns.keys()];
 }
 
+/** Close light-pass review refills without taking the STOP drain snapshot yet. */
+export function closeLightPassRefills(): void {
+  lightPassRefillsClosed = true;
+  lightPassRefillEpoch++;
+}
+
 /** Wait for the reviews in flight NOW to settle, bounded. Reviews admitted after the call are not
  *  awaited, so the drain cannot be extended by new work. Returns how many were still running at the bound. */
 export async function drainInFlightReviews(opts: {
@@ -23384,10 +23456,7 @@ export async function drainInFlightReviews(opts: {
   closeRefills?: boolean;
 }): Promise<number> {
   // A drain is an exit: a freed lane must not refill behind it. The next light pass reopens refills.
-  if (opts.closeRefills !== false) {
-    lightPassRefillsClosed = true;
-    lightPassRefillEpoch++;
-  }
+  if (opts.closeRefills !== false) closeLightPassRefills();
   const running = [...inFlightReviewRuns.keys()];
   for (const work of running) opts.onWait?.(reviewRestartItem(work, inFlightReviewRuns.get(work)!));
   if (running.length === 0) return 0;
@@ -23478,7 +23547,18 @@ function refreshChildReviewPhase(work: RegisteredChildWork): void {
     return;
   }
   if (read?.startsWith("review:")) {
-    const next = read.slice("review:".length);
+    let next = read.slice("review:".length);
+    if (next.startsWith("plan-only:")) {
+      const prefix = "plan-only:" + work.headSha + ":";
+      if (work.headSha === undefined || !next.startsWith(prefix)) return;
+      next = next.slice(prefix.length);
+      read = "review:" + next;
+      if (work.planLane !== true) {
+        work.planLane = true;
+        if (work.prNumber !== undefined && work.headSha !== undefined) rememberPlanLaneEvidence(work.prNumber, work.headSha);
+        releaseReviewSlot();
+      }
+    }
     // W1-T11149: leaving the CPU phases frees a CPU-bound slot, so a waiting admission re-checks at once.
     const leftCpu = !isReviewProviderPhase(work.phase) && isReviewProviderPhase(next);
     work.phase = next;
@@ -23596,6 +23676,7 @@ export interface DetachedWorkHost {
     pr: { prNumber: number; headSha: string; taskId?: string; isPlanFiling?: boolean; excludeProviders?: readonly WorkerProviderId[] };
     reviewKey: string;
     reviewAttemptId: string | undefined;
+    planLane?: boolean;
     beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
   }) => Promise<ReviewChildLaunch | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` to stay in process. Absent: stay in process. */
@@ -23973,7 +24054,8 @@ export function adoptChildWork(child: AdoptedWorkChild, log: (step: string, extr
   // Already settled in this process for this head: nothing to claim, post or acknowledge a second time.
   if (settledChildWork.has(childWorkSettleKey(child.runId, child.work.headSha))) return Promise.resolve();
   const { inputs, ...registered } = child.work;
-  const planLane = registered.planLane ?? (child.work.kind === "review" && inputs?.planOnlyFiling === true);
+  const persistedPlanLane = typeof inputs?.planLane === "boolean" ? inputs.planLane : inputs?.planOnlyFiling === true;
+  const planLane = child.work.kind === "review" && (registered.planLane ?? persistedPlanLane);
   const resumesFixCi = child.work.kind === "fix-dispatch" && (inputs?.resumesFixCi === true ||
     readFixDispatchEnvelope(inputs?.envelope)?.evidence.resumeCi !== undefined);
   registerChildWork({
@@ -25349,6 +25431,18 @@ export function fixAdmissionCauseProbe(readers: Pick<
 /** Production composition for both full-sweep entry points. Kept pure so wiring cannot drift. */
 export function withFullSweepRepairAdmission(deps: SweepDeps): SweepDeps {
   return { ...deps, detachFixWait: true, repairAdmissionSurface: "full" };
+}
+
+/** W1-T15506 — an open PR's head and its review state, as the shared-commits guard reads them from the pass's list. */
+export function sweepOpenHeads(openPrs: readonly Pick<OpenPrView, "prNumber" | "headSha" | "reviewState">[]): OpenHead[] {
+  return openPrs.map((pr) => ({ prNumber: pr.prNumber, headSha: pr.headSha, reviewPassed: pr.reviewState === "success" }));
+}
+
+/** W1-T15506 — the blocker's cause on an unarmed PR whose arm the shared-commits guard refused this pass: the
+ *  refusal itself, which names the parent PR, so the stage stall that ages this blocker names it too. */
+export function sharedCommitsBlockerCause(blocker: PrBlocker, fields: Record<string, unknown> | undefined): string | undefined {
+  const hold = fields?.shared_commits_hold;
+  return blocker === "awaiting-arm" && typeof hold === "string" ? hold : undefined;
 }
 
 export function stackParentHoldReason(check: StackPrerequisiteCheck): string | undefined {
@@ -27200,7 +27294,7 @@ async function runSweepPinned(
     pendingProofHolds: prior.reviewPendingProofHolds,
     retryableThrowCounts: prior.reviewRetryableThrowCounts,
   };
-  if (deps.repairAdmissionSurface === "full") {
+  if (deps.repairAdmissionSurface !== "light") {
     await resolveUnreadPlanLanes(openPrs.filter((pr) => !reviewAdmissionOutcomeKnown(pr, fullOutcomes, policy, now)), deps, policy, now);
   }
   const fullReviewCandidates = deps.repairAdmissionSurface === "full"
@@ -28205,6 +28299,10 @@ async function runSweepPinned(
     reviewKey: string, pr: OpenPrView,
   ): Promise<{ ok: true; release: () => void; restore?: { judgedHeadSha: string; regressionKey: string } } |
     { ok: false; deduped: boolean; reason: string; cause?: ReviewDedupCause; wait?: true }> {
+    // The claim runs before this attempt is registered. A filing already running for this head keeps it.
+    if (reviewsInPlanLane(pr) && planReviewInFlight(pr)) {
+      return { ok: false, deduped: false, wait: true, reason: "a plan filing review is already running for this head" };
+    }
     if (claimedReviewKeys.has(reviewKey)) {
       return {
         ok: false,
@@ -28850,7 +28948,7 @@ async function runSweepPinned(
         priorPlanRepairStrikesFromLedger(pr, ledgerLines) < MAX_PLAN_REPAIR_STRIKES);
     const blockerRow = {
       ...blockerFields(blocker, priorBlockerByPr.get(pr.prNumber), now, planRepairCapable,
-        blocker.startsWith("security-") ? securityText : policyCause, pr.headSha),
+        blocker.startsWith("security-") ? securityText : sharedCommitsBlockerCause(blocker, extraDisposedFields) ?? policyCause, pr.headSha),
       ...(blockerReadFailure ? { blocker_read_error: blockerReadFailure.reason } : {}),
     };
     if (armOutcome !== "armed" && armOutcome !== "direct-merged" && !gardenRecordRefusals.has(pr.prNumber)) {
@@ -31105,7 +31203,7 @@ async function runSweepPinned(
               armsInFlight.add(armKey);
               let armResult: Awaited<ReturnType<SweepDeps["arm"]>>;
               try {
-                armResult = armedIdleDue ? await deps.arm(pr, "armed-idle") : await deps.arm(pr);
+                armResult = armedIdleDue ? await deps.arm(pr, "armed-idle", openPrs) : await deps.arm(pr, undefined, openPrs);
               } finally {
                 armsInFlight.delete(armKey);
               }
@@ -31116,6 +31214,10 @@ async function runSweepPinned(
                 ...(deps.repairAdmissionSurface === "light" ? { arm_surface: "light" } : {}) };
               if (typeof armResult === "object" && armResult !== null) {
                 extraDisposedFields = { ...extraDisposedFields, arm_failure_class: armResult.failureClass, arm_error: armResult.error };
+                // W1-T15506: the refusal names the open PR whose commits this head carries; the blocker carries it.
+                if (armResult.outcome === "stack-parent-refused" && armResult.error?.startsWith(SHARED_COMMITS_DETAIL_PREFIX)) {
+                  extraDisposedFields = { ...extraDisposedFields, shared_commits_hold: armResult.error };
+                }
               }
               // W1-T1061: capture the concrete outcome whenever one came back. A `void` return is
               // the legacy "treat as armed" shape and names no real branch, so no field is written.
@@ -33047,7 +33149,10 @@ async function runSweepPinned(
             case "post-review":
             case "review-reused":
             case "discriminate-only":
-              if (deps.postReview) {
+              if (planLaneEvidencePending(pr)) {
+                acted = false;
+                standDownReason = PLAN_LANE_EVIDENCE_WAIT;
+              } else if (deps.postReview) {
                 // W1-T473: NEVER await inline — that is exactly the one-at-a-time shape this
                 // removes. The key is claimed and the PR queued immediately below, still inside
                 // this synchronous switch before any `await` in this iteration.
@@ -33563,10 +33668,30 @@ async function runSweepPinned(
   const workerCount = Math.min(poolWidth, codeLane.jobs.length);
   // W1-T11340: the review runs inside this lane's view of its PR, so its archive scans stay within the PR's lifetime.
   const startReview = (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void,
-    beforeStart?: SweepDeps["beforeLightReviewStart"]): Promise<void> => trackInFlightReview(
-    () => reviewLanePr.run({ prUrl: job.pr.prUrl, createdAt: job.pr.createdAt }, () => runReview(job, onPhase, beforeStart)), {
-    taskId: job.pr.taskId, prNumber: job.pr.prNumber, headSha: job.pr.headSha, kind: job.mode.kind, admittedAtMs: deps.now?.() ?? systemClock.now(),
-  });
+    beforeStart?: SweepDeps["beforeLightReviewStart"]): Promise<void> => {
+    const { pr } = job;
+    const phase = (value: string): void => {
+      if (!value.startsWith("plan-only:")) {
+        onPhase?.(value);
+        return;
+      }
+      const prefix = "plan-only:" + pr.headSha + ":";
+      if (job.mode.kind !== "full-review" || !value.startsWith(prefix)) return;
+      rememberPlanLaneEvidence(pr.prNumber, pr.headSha);
+      for (const review of inFlightReviewRuns.values()) {
+        if (review.kind !== "full-review" || review.prNumber !== pr.prNumber || review.headSha !== pr.headSha) continue;
+        review.kind = "plan-review";
+        review.latePlanClassification = true;
+        releaseReviewSlot();
+      }
+      onPhase?.(value.slice(prefix.length));
+    };
+    return trackInFlightReview(
+      () => reviewLanePr.run({ prUrl: pr.prUrl, createdAt: pr.createdAt }, () => runReview(job, phase, beforeStart)), {
+      taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
+      kind: reviewsInPlanLane(pr) ? "plan-review" : job.mode.kind, admittedAtMs: deps.now?.() ?? systemClock.now(),
+    });
+  };
   const lightAdmitted = deps.repairAdmissionSurface === "light"; // its light pass already bounded and reserved each plan review
   const planBound = planLane.jobs.length === 0 || lightAdmitted ? undefined
     : planLaneBoundForPass(deps, policy, planLane.jobs.length, deps.repairAdmissionSurface ?? "full");
@@ -34725,7 +34850,27 @@ const inFlightNote = (inFlight: number): string => (inFlight > 0 ? `, in-flight 
 // Closed by `drainInFlightReviews` (an exit), reopened by the next light pass.
 let lightPassRefillsClosed = false;
 let lightPassRefillEpoch = 0;
-registerProcessExitLatch("light-pass-refills", () => { lightPassRefillsClosed = false; }); // W1-T13363
+/** W1-T15435: the daemon's stop holds review intake while it waits on a detached judge; no light pass reopens it. */
+const reviewIntakeHolds = new Map<symbol, string>();
+registerProcessExitLatch("light-pass-refills", () => { lightPassRefillsClosed = false; reviewIntakeHolds.clear(); }); // W1-T13363
+const reviewIntakeHeldBy = (): string | undefined => reviewIntakeHolds.values().next().value;
+
+/** W1-T15435 — A STOP CLOSES REVIEW INTAKE BEFORE IT WAITS. `rmd stop` with a lifetime-pressure judge pending waits on
+ *  the judge before {@link drainInFlightReviews}; a review settling in that wait refilled its lane and started a review
+ *  the exit then lost (host review, 2026-12-01). The hold closes refills as the drain does, and while it stands a light
+ *  pass neither reopens them nor admits a review. In-flight reviews run on. The returned release lifts this hold, and
+ *  when the last hold lifts with no drain closing refills meanwhile, refills return to their state before the hold. */
+export function holdReviewIntake(detail: string): () => void {
+  const hold = Symbol(detail);
+  const closedBefore = lightPassRefillsClosed;
+  reviewIntakeHolds.set(hold, detail);
+  lightPassRefillsClosed = true;
+  const heldEpoch = ++lightPassRefillEpoch;
+  return () => {
+    reviewIntakeHolds.delete(hold);
+    if (reviewIntakeHolds.size === 0 && heldEpoch === lightPassRefillEpoch) lightPassRefillsClosed = closedBefore;
+  };
+}
 
 const lightPassActionScope = new AsyncLocalStorage<{ onMemoryWait: () => void }>();
 const lightPassMemoryWaits = new Map<string, { sinceMs: number }>();
@@ -35156,7 +35301,7 @@ async function runSweepLightPassCore(
   let openEscalations: Promise<OpenIssue[]> | undefined;
   if (readOpenEscalations) deps = { ...deps,
     readOpenEscalations: () => openEscalations ??= Promise.resolve().then(readOpenEscalations) };
-  if (!deps.restartAdmission) lightPassRefillsClosed = false;
+  if (!deps.restartAdmission && reviewIntakeHeldBy() === undefined) lightPassRefillsClosed = false;
   // W1-T526/W1-T2792 — THE QUEUE-ADMISSION RULE. The light pass admits at most the existing
   // `reviewLanes` semantic width, never the old hidden hard-coded one. Every other PR's own
   // `deps.actionable` is wrapped so its disposition is still reconciled and its loss attributable.
@@ -35239,8 +35384,8 @@ async function runSweepLightPassCore(
   recordReviewOrderShadow(deps, selectionLedgerLines, reviewAdmissionCandidates(unreserved, policy, now, outcomes),
     selected.spawning, now, semanticBound);
   const latchHeld = new Set<number>();
-  const admitAfterLatch = (pr: OpenPrView): boolean =>
-    deps.restartAdmission?.(reviewsInPlanLane(pr) ? "plan-review" : "review", "light") !== false || !latchHeld.add(pr.prNumber);
+  const admitAfterLatch = (pr: OpenPrView): boolean => (reviewIntakeHeldBy() === undefined
+    && deps.restartAdmission?.(reviewsInPlanLane(pr) ? "plan-review" : "review", "light") !== false) || !latchHeld.add(pr.prNumber);
   const spawning = selected.spawning.filter(admitAfterLatch);
   const planSlots = flowShares === undefined ? Infinity : Math.max(0, flowReviewRoom(policySemanticBound, flowShares) - spawning.length);
   const planFilings = selected.planFilings.slice(0, planSlots).filter(admitAfterLatch);
@@ -35491,11 +35636,14 @@ async function runSweepLightPassCore(
               standDownReasonFor: (d) =>
                 isReviewLaneDisposition(d)
                   ? (latchHeld.has(pr.prNumber)
-                      ? (deps.restartAdmission?.heldBy !== undefined ? `not admitted this pass: ${deps.restartAdmission.heldBy}`
+                      ? (reviewIntakeHeldBy() !== undefined ? `not admitted this pass: ${reviewIntakeHeldBy()}`
+                        : deps.restartAdmission?.heldBy !== undefined ? `not admitted this pass: ${deps.restartAdmission.heldBy}`
                         : "not admitted this pass: restart latched, and the review would outlast its drain")
                       : heldElsewhere.has(lightPassHeadKey(pr))
                       // W1-T7955: the review is running, admitted by an overlapping pass — not a lost admission.
                       ? "review already in flight for this head (admitted by an overlapping light pass)"
+                      : planLaneEvidencePending(pr)
+                      ? PLAN_LANE_EVIDENCE_WAIT
                       : reviewsInPlanLane(pr)
                       ? `not admitted this pass: plan-lane bound ${planBound.bound}, in-flight ${planBound.inFlight}`
                       : `not admitted this pass: semantic post-review admission bound ${semanticBound}` +
@@ -36020,6 +36168,7 @@ export function publishLightPassReviewDemand(
   if (deps.dryRun) return;
   const eligible = candidates.filter((pr) =>
     !reviewsInPlanLane(pr) &&
+    !planLaneEvidencePending(pr) &&
     isReviewLaneDisposition(deriveDisposition(pr, policy, now).disposition) &&
     !reviewAdmissionOutcomeKnown(pr, outcomes, policy, now));
   const root = dirname(dirname(deps.ledgerPath));
@@ -36174,7 +36323,8 @@ function planLaneBoundForPass(deps: SweepDeps, policy: SweepPolicy, eligible: nu
   } catch (error) {
     reading = { headroom: { availableMib: 0, floorMib: 0, reason: `plan-lane capacity unreadable: ${String(error)}` }, unit: { estimateMib: 0, samples: 0 } };
   }
-  const derived = derivePlanLaneBound(reading, policy, planLaneReviewsInFlight + childWorkCount("review", "plan"));
+  const reclassifiedInProcess = [...inFlightReviewRuns.values()].filter(review => review.latePlanClassification === true).length;
+  const derived = derivePlanLaneBound(reading, policy, planLaneReviewsInFlight + reclassifiedInProcess + childWorkCount("review", "plan"));
   if (eligible > 0 && !deps.dryRun) {
     (deps.appendLine ?? appendLedger)(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", step: "sweep.plan_lane_bound",
       surface, eligible, bound: derived.bound, in_flight: derived.inFlight, available: derived.available, tier: derived.tier,
@@ -36186,38 +36336,116 @@ function planLaneBoundForPass(deps: SweepDeps, policy: SweepPolicy, eligible: nu
   }
   return derived;
 }
-const planOnlyHeadDiffs = new Map<number, { headSha: string; planOnly: boolean | undefined }>();
+/** One head's diff classification. `undefined` is a read in flight; `"unread"` is a read that failed (a timeout, a
+ *  refusal), which is neither a plan-only nor a code diff — see {@link planLaneHeadDiffReading}. */
+type PlanOnlyHeadDiff = { headSha: string; planOnly: boolean | undefined } | { headSha: string; planOnly: "unread"; reason: string };
+const planOnlyHeadDiffs = new Map<number, PlanOnlyHeadDiff>();
+const planOnlyHeadDiffReads = new Map<string, Promise<void>>();
+const unreadPlanDiffFailuresInRun = new Set<string>();
 
-/** W1-T11148: the plan lane is a plan filing, or an unread classification whose head diff the reviewer's predicate calls plan-only. */
-export function reviewsInPlanLane(pr: Pick<OpenPrView, "prNumber" | "headSha" | "isPlanFiling" | "planFilingSource">): boolean {
-  if (pr.isPlanFiling === true) return true;
-  const read = pr.planFilingSource === "unreadable" ? planOnlyHeadDiffs.get(pr.prNumber) : undefined;
-  return read?.headSha === pr.headSha && read.planOnly === true;
+function rememberPlanLaneEvidence(prNumber: number, headSha: string): void {
+  const previous = planOnlyHeadDiffs.get(prNumber);
+  // An earlier review finishing its diff cannot replace a newer head's observation.
+  if (!previous || previous.headSha === headSha) planOnlyHeadDiffs.set(prNumber, { headSha, planOnly: true });
 }
 
-/** Reads each review-eligible unread head's diff once per process; a failed read is remembered as unknown, so it stays code. */
+/** Wide review admission requires head-specific filing evidence when GitHub file classification is absent. */
+export function reviewsInPlanLane(pr: Pick<OpenPrView, "prNumber" | "headSha" | "isPlanFiling" | "planFilingSource">): boolean {
+  if (!planLaneNeedsHeadDiff(pr)) return pr.isPlanFiling === true;
+  return planLaneHeadDiffReading(pr) === "plan";
+}
+
+/** The head diff's answer for this exact head: `plan`, `code`, `unread` (the read failed, so the diff decided
+ *  nothing), or `unobserved` (no read for this head has finished). */
+export function planLaneHeadDiffReading(pr: Pick<OpenPrView, "prNumber" | "headSha">): "plan" | "code" | "unread" | "unobserved" {
+  const read = planOnlyHeadDiffs.get(pr.prNumber);
+  if (read?.headSha !== pr.headSha || read.planOnly === undefined) return "unobserved";
+  return read.planOnly === "unread" ? "unread" : read.planOnly ? "plan" : "code";
+}
+
+function planLaneNeedsHeadDiff(pr: Pick<OpenPrView, "planFilingSource">): boolean {
+  return pr.planFilingSource === "unreadable" || pr.planFilingSource === "emitter-ledger";
+}
+
+const PLAN_LANE_EVIDENCE_WAIT = "waiting for the current head's file classification before admitting a likely plan filing";
+
+function likelyPlanFilingNeedsHeadDiff(pr: OpenPrView): boolean {
+  return planLaneNeedsHeadDiff(pr) && (pr.isPlanFiling === true || isMachineLanePlanHead(pr.headRefName));
+}
+
+function planLaneEvidencePending(pr: OpenPrView): boolean {
+  const read = planOnlyHeadDiffs.get(pr.prNumber);
+  return likelyPlanFilingNeedsHeadDiff(pr) && read?.headSha === pr.headSha &&
+    (read.planOnly === undefined || read.planOnly === "unread");
+}
+
+/** Likely filings retry missing head evidence on a later pass. Ordinary code retains its one-read budget. */
 export async function resolveUnreadPlanLanes(
-  openPrs: readonly OpenPrView[], deps: Pick<SweepDeps, "readPrHeadDiff">, policy: SweepPolicy, now: number,
+  openPrs: readonly OpenPrView[],
+  deps: Pick<SweepDeps, "readPrHeadDiff"> & Partial<Pick<SweepDeps, "runId" | "ledgerPath" | "appendLine" | "dryRun">>,
+  policy: SweepPolicy, now: number,
 ): Promise<void> {
   const readDiff = deps.readPrHeadDiff;
   if (readDiff === undefined) return;
-  const unread = openPrs.filter((pr) => pr.isPlanFiling !== true && pr.planFilingSource === "unreadable" &&
-    planOnlyHeadDiffs.get(pr.prNumber)?.headSha !== pr.headSha &&
-    isReviewLaneDisposition(deriveDisposition(pr, policy, now).disposition));
-  for (const pr of unread) planOnlyHeadDiffs.set(pr.prNumber, { headSha: pr.headSha, planOnly: undefined });
-  await Promise.all(unread.map(async (pr) => {
-    let planOnly: boolean | undefined;
-    try {
-      planOnly = planOnlyDiff(await readDiff(pr));
-    } catch (error) {
-      void error; // An unread diff decides nothing: the PR keeps today's code lane, and its review reads the diff itself.
-    }
-    if (planOnlyHeadDiffs.get(pr.prNumber)?.headSha === pr.headSha) planOnlyHeadDiffs.set(pr.prNumber, { headSha: pr.headSha, planOnly });
-  }));
+  const unreadByHead = new Map<string, { pr: OpenPrView; runHeadKey?: string }>();
+  for (const pr of openPrs) {
+    const known = planOnlyHeadDiffs.get(pr.prNumber);
+    if (!planLaneNeedsHeadDiff(pr) || (known?.headSha === pr.headSha && known.planOnly !== "unread") ||
+        !isReviewLaneDisposition(deriveDisposition(pr, policy, now).disposition)) continue;
+    const key = `${pr.prNumber}:${pr.headSha}`;
+    const runHeadKey = typeof deps.runId === "string" && !likelyPlanFilingNeedsHeadDiff(pr)
+      ? `${deps.runId}:${key}`
+      : undefined;
+    if (runHeadKey !== undefined && unreadPlanDiffFailuresInRun.has(runHeadKey)) continue;
+    if (!unreadByHead.has(key)) unreadByHead.set(key, { pr, runHeadKey });
+  }
+  const reads = [...unreadByHead].map(([key, { pr, runHeadKey }]) => {
+    const existing = planOnlyHeadDiffReads.get(key);
+    if (existing !== undefined) return existing;
+    // A retry of an unread head keeps its unread reading until the retry answers, so the lane holds meanwhile.
+    const previous = planOnlyHeadDiffs.get(pr.prNumber);
+    const pending: PlanOnlyHeadDiff = previous?.headSha === pr.headSha && previous.planOnly === "unread"
+      ? previous : { headSha: pr.headSha, planOnly: undefined };
+    planOnlyHeadDiffs.set(pr.prNumber, pending);
+    const work = (async (): Promise<void> => {
+      try {
+        const planOnly = planOnlyDiff(await readDiff(pr));
+        if (planOnlyHeadDiffs.get(pr.prNumber) === pending) planOnlyHeadDiffs.set(pr.prNumber, { headSha: pr.headSha, planOnly });
+      } catch (error) {
+        // W1-T15331 C3: a failed read is its own outcome, never "code". Keep a newer head or the reviewer's own exact
+        // classification; otherwise record `unread`, which the next pass retries, and say which lane it left.
+        if (runHeadKey !== undefined) unreadPlanDiffFailuresInRun.add(runHeadKey);
+        if (planOnlyHeadDiffs.get(pr.prNumber) !== pending) return;
+        const reason = String((error as Error)?.message ?? error).slice(0, 300);
+        planOnlyHeadDiffs.set(pr.prNumber, { headSha: pr.headSha, planOnly: "unread", reason });
+        recordUnreadPlanLaneDiff(pr, reason, deps);
+      }
+    })();
+    planOnlyHeadDiffReads.set(key, work);
+    void work.then(() => {
+      if (planOnlyHeadDiffReads.get(key) === work) planOnlyHeadDiffReads.delete(key);
+    });
+    return work;
+  });
+  await Promise.all(reads);
+}
+
+/** The evidence row for an unread head diff: what failed, and the lane the PR kept because of it. */
+function recordUnreadPlanLaneDiff(
+  pr: OpenPrView, reason: string, deps: Partial<Pick<SweepDeps, "runId" | "ledgerPath" | "appendLine" | "dryRun">>,
+): void {
+  if (deps.dryRun === true || typeof deps.ledgerPath !== "string") return;
+  (deps.appendLine ?? appendLedger)(deps.ledgerPath, {
+    run_id: deps.runId ?? "SWEEP", task_id: pr.taskId ?? `PR-${pr.prNumber}`, step: "sweep.plan_lane_diff_unread",
+    pr_number: pr.prNumber, head_sha: pr.headSha, plan_filing_source: pr.planFilingSource ?? null,
+    lane: planLaneEvidencePending(pr) ? "awaiting-head-diff" : "review", reason,
+  });
 }
 
 export function resetPlanLaneHeadDiffs(): void {
   planOnlyHeadDiffs.clear();
+  planOnlyHeadDiffReads.clear();
+  unreadPlanDiffFailuresInRun.clear();
 }
 
 /** W1-T14903 — a review of a head that already carries a review verdict (a re-review, not a first judgment): a
@@ -36240,7 +36468,7 @@ export const RE_REVIEW_HELD_FOR_BUILD_REASON =
   "re-review held for a build: the pass's shared host-memory snapshot has no room for a build and this review — re-derived next pass";
 
 /** W1-T2439 — TWO LANES, keyed before the outcome exists: code PRs at the review width, plan-lane PRs at
- *  {@link derivePlanLaneBound}'s width (W1-T11148). FAIL-OPEN: an unresolved classification is SPAWNING. */
+ *  {@link derivePlanLaneBound}'s width (W1-T11148). A likely filing waits for its own head evidence. */
 export function selectReviewAdmissions(
   openPrs: readonly OpenPrView[],
   policy: SweepPolicy,
@@ -36267,7 +36495,8 @@ export function selectReviewAdmissions(
   const filings = eligible.filter(reviewsInPlanLane);
   // W1-T14903: when host memory is short, a re-review of a head that already has a verdict waits, so a build is
   // admitted before it; a first review of a head never waits on memory here.
-  const rest = eligible.filter((pr) => !reviewsInPlanLane(pr) && !(yieldReReviews && reReviewYieldsForBuild(pr, ledgerLines)));
+  const rest = eligible.filter((pr) => !reviewsInPlanLane(pr) && !planLaneEvidencePending(pr) &&
+    !(yieldReReviews && reReviewYieldsForBuild(pr, ledgerLines)));
 
   // W1-T15565: within the needs-person split, an expedited head outranks by REVIEW_EXPEDITE_WEIGHT times its aged wait,
   // never absolutely, so a stream of fresher expedited heads cannot starve an older ordinary one.
@@ -36476,6 +36705,7 @@ function reviewAdmissionCandidates(openPrs: readonly OpenPrView[], policy: Sweep
   outcomes: ReviewAdmissionOutcomes): OpenPrView[] { // W1-T9582: the spawning review candidates themselves.
   return openPrs.filter((pr) =>
     !reviewsInPlanLane(pr) &&
+    !planLaneEvidencePending(pr) &&
     isReviewLaneDisposition(deriveDisposition(pr, policy, now).disposition) &&
     !reviewAdmissionOutcomeKnown(pr, outcomes, policy, now)
   );

@@ -89,7 +89,8 @@ test("W1-T14788 a settle after a decided restart does not await the lifetime-pre
   }
 });
 
-test("W1-T14788 a settle with no restart decided still awaits the lifetime-pressure judging", async () => {
+// W1-T15435: the settle no longer awaits the judging at all; it still runs to its end while the loop goes on.
+test("W1-T15435 a settle with no restart decided returns before the lifetime-pressure judging ends", async () => {
   const h = harness();
   try {
     await waitFor(() => h.state.started >= 2);
@@ -98,28 +99,14 @@ test("W1-T14788 a settle with no restart decided still awaits the lifetime-press
     await waitFor(() => h.state.judged.length > 0);
     assert.deepEqual([...h.state.judged[0]!].sort(), ["A", "B"], "the settle hands both pressured tasks to the judging");
     const ticksAtJudging = h.rows.filter((r) => r.step === "daemon.tick").length;
-    await delay(200);
-    assert.equal(h.rows.filter((r) => r.step === "daemon.tick").length, ticksAtJudging, "no new tick starts while the judging runs");
+    await waitFor(() => h.rows.filter((r) => r.step === "daemon.tick").length > ticksAtJudging);
+    assert.ok(h.rows.filter((r) => r.step === "daemon.tick").length > ticksAtJudging, "a new tick starts while the judging runs");
+    assert.equal(h.state.judgingDone, false, "the judging had not ended when the loop went on");
     assert.equal(h.rows.some((r) => r.step === "daemon.freshness_exit"), false, "no restart was decided");
     h.judging.resolve();
-    await waitFor(() => h.rows.filter((r) => r.step === "daemon.tick").length > ticksAtJudging);
-    assert.equal(h.state.judgingDone, true, "the settle awaited the judging to its end");
-    assert.ok(h.rows.filter((r) => r.step === "daemon.tick").length > ticksAtJudging, "the loop goes on once the judging ends");
+    await waitFor(() => h.state.judgingDone);
+    assert.equal(h.state.judgingDone, true, "the detached judging still runs to its end");
   } finally {
     await h.finish();
-  }
-  // Contrast under the same pressure: only a decided restart leaves the judging to the successor (base awaited it here).
-  const restarted = harness();
-  try {
-    await waitFor(() => restarted.state.started >= 2);
-    restarted.state.armed = { origin: "progress-watchdog", requestedAt: new Date(restarted.state.now).toISOString(), codeSha: "c".repeat(40) };
-    const summary = await Promise.race([restarted.run, delay(10_000).then(() => undefined)]);
-    assert.ok(summary, "with a restart decided, the settle does not await the judging");
-    assert.equal(restarted.state.judgingDone, false, "the restart's settle left the judging unfinished");
-    const exit = restarted.rows.find((r) => r.step === "daemon.freshness_exit");
-    assert.deepEqual([...((exit?.lifetime_pressure_left_to_successor ?? []) as string[])].sort(), ["A", "B"],
-      "the tasks the no-restart settle judged are the ones a decided restart leaves to the successor");
-  } finally {
-    await restarted.finish();
   }
 });

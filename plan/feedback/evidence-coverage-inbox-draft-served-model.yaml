@@ -43,7 +43,7 @@ raw: >-
   2026-11-24T19:56:47.357Z through 2026-12-01T19:56:47.357Z; overrides rejected.
 attachments: []
 origin: cli
-status: new
+status: rejected
 reply_to: null
 proposal_pr: null
 summary: null

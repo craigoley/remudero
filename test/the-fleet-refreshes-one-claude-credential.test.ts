@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -13,6 +13,7 @@ import {
   seedClaudeFleetCredentials,
   workerCredentialFilePath,
   WORKER_CLAUDE_CREDENTIAL_DIR_RELPATH,
+  workerClaudeStoreEnv,
 } from "#src/lib/worker-home.js";
 import { usageCredentialSink } from "#src/run-task.js";
 
@@ -47,7 +48,7 @@ test("W1-T6252: the first spawn provisions the shared credential and every fleet
   try {
     const events: ClaudeCredentialSeedEvent[] = [];
     // The FIRST spawn, on core, provisions the shared store from the usable owner credential.
-    materializeSpawnWorkerHome({ workerHome: join(root, "core", "worker-1"), realHome: core });
+    const plans = [materializeSpawnWorkerHome({ workerHome: join(root, "core", "worker-1"), realHome: core, platform: "linux" })];
     const store = join(hostClaude, "fleet-auth", "claude");
     assert.equal(readFileSync(join(store, ".credentials.json"), "utf8"), USABLE("owner"));
     assert.equal(statSync(store).mode & 0o777, 0o700);
@@ -56,7 +57,7 @@ test("W1-T6252: the first spawn provisions the shared credential and every fleet
 
     // A second container's spawn finds the store and creates nothing of its own.
     assert.equal(seedClaudeFleetCredentials({ realHome: site, onEvent: (e) => events.push(e) }), "kept");
-    materializeSpawnWorkerHome({ workerHome: join(root, "site", "worker-1"), realHome: site });
+    plans.push(materializeSpawnWorkerHome({ workerHome: join(root, "site", "worker-1"), realHome: site, platform: "linux" }));
     assert.equal(events.length, 0, "an existing usable store is neither provisioned again nor healed");
 
     // No container holds a private fork.
@@ -66,9 +67,10 @@ test("W1-T6252: the first spawn provisions the shared credential and every fleet
 
     // Every worker on both containers, and the usage probe on both, resolve the ONE file.
     const resolved = new Set<string>();
-    for (const [home, worker] of [[core, "worker-1"], [site, "worker-1"]] as const) {
+    for (const [home, plan] of [[core, plans[0]], [site, plans[1]]] as const) {
       resolved.add(realpathSync(workerCredentialFilePath(home)));
-      resolved.add(realpathSync(join(home, "..", worker, ".claude", ".credentials.json")));
+      // W1-T15510: a worker's CLI reads the credential from the store its env names.
+      resolved.add(realpathSync(join(workerClaudeStoreEnv(plan).CLAUDE_SECURESTORAGE_CONFIG_DIR, ".credentials.json")));
       let configDir: string | undefined;
       const session = openUsageProbeSession((p) => {
         configDir = (p as { options: { env?: NodeJS.ProcessEnv } }).options.env?.CLAUDE_CONFIG_DIR;
@@ -121,6 +123,8 @@ test("W1-T6252: a credential heal writes one ledger row", () => {
     const store = join(hostClaude, "fleet-auth", "claude");
     mkdirSync(store, { recursive: true, mode: 0o700 });
     writeFileSync(join(store, ".credentials.json"), EMPTIED);
+    // W1-T15586: the owner login was rewritten after the store was cleared (a fresh sign-in), so it may heal it.
+    utimesSync(join(store, ".credentials.json"), new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
     const config = { claudeBin: "/bin/true", root: join(root, "rmd") } as Config;
     const sink = usageCredentialSink(config);
 
