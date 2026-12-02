@@ -15,6 +15,7 @@ import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, rea
 import { fixRoundBaseHead } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
 import { ASSERTION_DROP, readAssertionDropRefusal } from "../../lib/fix-round-assertion-drop.js";
+import { INVARIANT_DROP, readInvariantDropRefusal } from "../../lib/fix-round-invariant-drop.js";
 import { typecheckPartialRepair, type PartialRepairTypecheck, type MergedTypecheckPorts } from "../../lib/merge-probe.js";
 import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
 import { readFixScopeHistory } from "../../lib/fix-scope-history.js";
@@ -2124,6 +2125,11 @@ function lastCommitRefusalPromptLines(
     `LAST ROUND'S CHANGE WAS REFUSED — ${last.reason}`,
     "never rename, re-spell or relocate code so a census or test regex stops seeing it; rework the change to the gate's convention, or report NEEDS_DESIGN naming the gate if the gate itself is wrong.",
   ];
+  if (typeof last.reason === "string" && last.reason.startsWith(INVARIANT_DROP)) return [
+    "",
+    `LAST ROUND'S CHANGE WAS REFUSED — ${last.reason}`,
+    "never delete or rewrite a line stating an INVARIANT that origin/main holds; loosening a guard needs the operator's yes. Keep the invariant and fix within it, or report NEEDS_DESIGN naming the invariant if the finding needs it changed.",
+  ];
   if (typeof last.reason === "string" && last.reason.startsWith(ASSERTION_DROP)) return [
     "",
     `LAST ROUND'S CHANGE WAS REFUSED — ${last.reason}`,
@@ -2812,7 +2818,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // W1-T15553: a round that removes or changes a main-held assertion is refused by the same commit and push hook.
     // The PR's own acceptance proof files are exempt: the reviewer judges them, and a round may sharpen them (W1-T15206).
     return (input && await renameDodgeRefusal(input)) ?? await readAssertionDropRefusal(opts.worktreePath, base, head,
-      (opts.task.acceptance ?? []).flatMap(({ proof }) => typeof proof === "string" ? [proof] : []));
+      (opts.task.acceptance ?? []).flatMap(({ proof }) => typeof proof === "string" ? [proof] : []))
+      ?? await readInvariantDropRefusal(opts.worktreePath, base, head);
   };
   const readHostedProofs: HostedFixProofReader = opts.hostedProofReader ?? ((headSha, proofs) =>
     readHostedFixProofResults({ owner: opts.reviewBase.owner, repo: opts.reviewBase.repo, headSha, proofs }));
