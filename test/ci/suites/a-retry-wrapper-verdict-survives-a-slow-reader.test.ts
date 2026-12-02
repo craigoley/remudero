@@ -16,18 +16,26 @@ test("one completed test", (t) => { for (let i = 0; i < 70; i++) t.diagnostic("x
 test("final failing verdict", () => { throw new Error("deliberate"); });
 `;
 
-/** Runs the wrapper under --test-force-exit with its stdout piped to a reader that starts 300 ms late. */
-function runBehindSlowReader(dir: string): { code: number; stdout: string } {
+/** A reader that takes the first 10,000 bytes, stalls 300 ms, then takes the rest: the mid-stream back-up of a CI log. */
+const MID_STREAM_READER = `let n = 0, held = false;
+process.stdin.on("data", (c) => { process.stdout.write(c); n += c.length;
+  if (!held && n >= 10000) { held = true; process.stdin.pause(); setTimeout(() => process.stdin.resume(), 300); } });`;
+
+/** The two readers that back up: one that starts 300 ms late, and one that stalls 300 ms after 10,000 bytes. */
+const READERS = { "late start": "(sleep 0.3; cat)", "mid-stream stall": `"$NODE" -e "$READER"` };
+
+/** Runs the wrapper under --test-force-exit with its stdout piped to a slow reader. */
+function runBehindSlowReader(dir: string, reader: string): { code: number; stdout: string } {
   const file = join(dir, "slow-reader.test.cjs");
   const out = join(dir, "out.tap");
   writeFileSync(file, FIXTURE);
   // The wrapper's own runner must report to its stdout, not to this test's runner as a v8 child, and must not
   // join an enclosing coverage session.
   const env: NodeJS.ProcessEnv = { ...process.env, TEST_RETRY: "0", RMD_TEST_FLAKE_LEDGER: join(dir, "flake.ndjson"),
-    NODE_V8_COVERAGE: "", WRAPPER, NODE: process.execPath, FILE: file, OUT: out };
+    NODE_V8_COVERAGE: "", WRAPPER, NODE: process.execPath, FILE: file, OUT: out, READER: MID_STREAM_READER };
   delete env.NODE_TEST_CONTEXT;
   const result = spawnSync("bash", ["-c",
-    `"$NODE" "$WRAPPER" "$NODE" --test --test-isolation=none --test-force-exit "$FILE" 2>/dev/null | (sleep 0.3; cat) > "$OUT"; exit "\${PIPESTATUS[0]}"`],
+    `"$NODE" "$WRAPPER" "$NODE" --test --test-isolation=none --test-force-exit "$FILE" 2>/dev/null | ${reader} > "$OUT"; exit "\${PIPESTATUS[0]}"`],
   { cwd: dir, env, encoding: "utf8" });
   return { code: result.status ?? -1, stdout: readFileSync(out, "utf8") };
 }
@@ -35,11 +43,13 @@ function runBehindSlowReader(dir: string): { code: number; stdout: string } {
 test("W1-T15741 criterion 1: a final failing verdict keeps its # fail 1 footer through a slow reader under force-exit", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "rmd-verdict-slow-reader-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  for (let run = 0; run < 3; run += 1) {
-    const { code, stdout } = runBehindSlowReader(dir);
-    assert.notEqual(code, 0, `run ${run}: the failing run keeps a non-zero exit`);
-    assert.match(stdout, /^not ok \d+ - final failing verdict$/m, `run ${run}: the final verdict reached the reader`);
-    assert.match(stdout, /^# fail 1$/m, `run ${run}: the footer reached the reader`);
+  for (const [name, reader] of Object.entries(READERS)) {
+    for (let run = 0; run < 3; run += 1) {
+      const { code, stdout } = runBehindSlowReader(dir, reader);
+      assert.notEqual(code, 0, `${name} run ${run}: the failing run keeps a non-zero exit`);
+      assert.match(stdout, /^not ok \d+ - final failing verdict$/m, `${name} run ${run}: the final verdict reached the reader`);
+      assert.match(stdout, /^# fail 1$/m, `${name} run ${run}: the footer reached the reader`);
+    }
   }
 });
 
