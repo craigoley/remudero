@@ -306,8 +306,13 @@ export function legacyRepositories(
 }
 
 /** The plan each summary reads, memoized on the plan file's and `tasks.d`'s mtimes; `fresh` says whether a read would hit the memo. */
+/**
+ * Each instance's strict plan read, held for the plan's stamp. W1-T15657: a read that THROWS is held for its stamp
+ * too and thrown again from the memo. Holding only a parsed plan left a failing one never fresh, so every stepped
+ * prepare pass read it again and ended before summarizing it (Azure host 2026-12-02: 0.73 cores, no body for an hour).
+ */
 function planReader(): { read: (path: string) => Plan; held: (path: string) => PlanRead | undefined; fresh: (path: string) => boolean } {
-  const memo = new Map<string, { stamp: string; plan: Plan }>();
+  const memo = new Map<string, { stamp: string; plan: Plan; error?: undefined } | { stamp: string; plan?: undefined; error: unknown }>();
   const stampOf = (path: string): string => threadPlanPin(path) + [path, join(dirname(path), "tasks.d")].map((p) => {
     try {
       return String(statSync(p).mtimeMs);
@@ -320,14 +325,23 @@ function planReader(): { read: (path: string) => Plan; held: (path: string) => P
     read: (path) => {
       const stamp = stampOf(path);
       const hit = memo.get(path);
-      if (hit?.stamp === stamp) return hit.plan;
-      const plan = threadStrictPlan(path);
+      if (hit?.stamp === stamp) {
+        if (hit.plan === undefined) throw hit.error;
+        return hit.plan;
+      }
+      let plan: Plan;
+      try {
+        plan = threadStrictPlan(path);
+      } catch (error) {
+        memo.set(path, { stamp, error });
+        throw error;
+      }
       memo.set(path, { stamp, plan });
       return plan;
     },
     held: (path) => {
       const hit = memo.get(path);
-      return hit && { plan: hit.plan, key: hit.stamp };
+      return hit?.plan === undefined ? undefined : { plan: hit.plan, key: hit.stamp };
     },
     fresh: (path) => memo.get(path)?.stamp === stampOf(path),
   };

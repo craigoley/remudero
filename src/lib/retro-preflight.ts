@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,14 @@ import { acquireTestSlotAsync, lowPriorityCommand, startTestSlotHeartbeat, testS
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { killProcessGroup } from "./worker-containment.js";
 import { fixedClock } from "./clock.js";
+
+/** True only when a `ps` scan reads and lists group `pgid` with every row a zombie (`stat` starting `Z`). */
+export function groupHoldsOnlyZombies(pgid: number, listFn: () => string = () => execFileSync("ps", ["-eo", "pid=,pgid=,stat="], { encoding: "utf8" })): boolean {
+  let out: string;
+  try { out = listFn(); } catch { return false; /* unreadable is unknown, so the EPERM stays a cleanup failure */ }
+  const stats = out.split("\n").map((line) => line.trim().split(/\s+/)).filter(([, group]) => Number(group) === pgid).map(([, , stat]) => stat ?? "");
+  return stats.length > 0 && stats.every((stat) => stat.startsWith("Z"));
+}
 
 /** PRIMARY CONTROL: maximum combined stdout/stderr bytes retained for one preflight attempt. */
 export const RETRO_PREFLIGHT_CAPTURE_BYTES = 16 * 1024;
@@ -206,6 +214,10 @@ export function runRetroPrepublishCommand(
       if (child.pid === undefined) return; // A spawn failure never established a group.
       try { killProcessGroup(child.pid, signal); }
       catch (cause) {
+        // macOS answers EPERM for a group that holds only zombies, which are dead and this user's own. Only a `ps`
+        // scan that READS and shows the group, every row a zombie, confirms that; an unreadable scan, a group `ps` no
+        // longer lists or any live member keeps the refusal a cleanup failure.
+        if ((cause as NodeJS.ErrnoException)?.code === "EPERM" && groupHoldsOnlyZombies(child.pid)) return;
         const error = cause instanceof Error
           ? cause : new Error("retro preflight owned-group signal failed", { cause });
         cleanupError ??= error;

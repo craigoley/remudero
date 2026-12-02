@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -100,6 +100,12 @@ interface Boot {
   stderr: string;
 }
 
+/** The ambient PATH without any directory holding an `rmd`: an `rmd` installed on the host (an operator's own checkout)
+ *  must not answer the bare-word lookups this suite makes, so only the tree the entrypoint points PATH at can. */
+function pathWithoutRmd(path: string): string {
+  return path.split(":").filter((dir) => dir !== "" && !existsSync(join(dir, "rmd"))).join(":");
+}
+
 function boot(home: string, origin: string, opts: { env?: Record<string, string>; cmd?: string[] } = {}): Boot {
   const stubs = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}cli-on-path-stub-`));
   writeNpmStub(stubs);
@@ -109,7 +115,7 @@ function boot(home: string, origin: string, opts: { env?: Record<string, string>
     cwd: REPO_ROOT,
     env: {
       ...ambientWithoutRmdControls(),
-      PATH: `${stubs}:${process.env.PATH ?? ""}`,
+      PATH: `${stubs}:${pathWithoutRmd(process.env.PATH ?? "")}`,
       HOME: home,
       RMD_REPO_URL: origin,
       RMD_REF: "main",
@@ -205,4 +211,24 @@ test("the cli states the tree it loaded and its revision", () => {
   // The existing "checkout:" line already names the FULL sha; this pins that it still does, so a
   // reader has the long form available too.
   assert.match(run.stderr, new RegExp(`checkout: ${head} \\(main\\)`));
+});
+
+test("W1-T15647 criterion 1: an rmd installed on the host PATH never answers a fixture boot's bare-word lookup", () => {
+  const installed = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}cli-on-path-installed-`));
+  const ambient = process.env.PATH;
+  try {
+    writeFileSync(join(installed, "rmd"), "#!/bin/sh\necho installed\n");
+    chmodSync(join(installed, "rmd"), 0o755);
+    process.env.PATH = `${installed}:${ambient ?? ""}`;
+    const run = boot(freshHome(), makeOrigin("executable"), {
+      env: { RMD_SKIP_BOOTSTRAP: "1" },
+      cmd: ["bash", "-c", "command -v rmd >/dev/null 2>&1 && echo FOUND || echo NOT_FOUND"],
+    });
+    assert.equal(run.status, 0, `boot failed: ${run.stderr}`);
+    assert.equal(run.stdout.trim(), "NOT_FOUND", "the host's installed rmd must not reach the fixture boot");
+  } finally {
+    if (ambient === undefined) delete process.env.PATH;
+    else process.env.PATH = ambient;
+    rmSync(installed, { recursive: true, force: true });
+  }
 });
