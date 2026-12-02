@@ -920,7 +920,6 @@
     "reconcile.commit_store_unreadable",
     "reconcile.commit_store_unwritable",
     "reconcile.unreadable",
-    "redesign.judged",
     "refresh.clearance.closure_unreadable",
     "refresh.clearance.main_tip_unreadable",
     "relay.bad_frame",
@@ -1403,6 +1402,8 @@
   ],
   "recordOnly": {
     "test_slot.static_exceeds_host": "W1-T15479: one evidence row when a static stage whose own peak exceeds the host's MemTotal runs at once; the returned outcome exceeds_host_memory is what the caller decides on, so nothing re-reads the row.",
+    "plan.not_run": "W1-T15068: the receipt that a plan worker never started (a fleet hold or a retired daemon withheld it), so the lane filed nothing and released its ids. Nothing decides on the row; the next run plans again.",
+    "triage.not_run": "W1-T15068: the receipt that a triage worker never started (a fleet hold or a retired daemon withheld it), so the entry stays new and its claim is released. Nothing decides on the row; the next pass triages the entry again.",
     "sweep.escalation_triage.handoff_retry_failed": "W1-T15408: one evidence row when a retried undo handoff (relabel, comment) is refused again; the owed started receipt stays without a handed_off row, so the next pass retries from the ledger and nothing re-reads this row.",
     "sweep.base_delta_local": "W1-T15390: one evidence row per cut compare list the sweep re-reads from its local checkout (outcome, main, merge base, file count); the replaced list itself feeds the refresh decision, so nothing re-reads the row.",
     "inbox.draft_outbox_flush_deferred": "2026-11-29: the draft rung met a busy registry lock while flushing an earlier pass's receipts; they stay in the outbox for the next pass, so nothing re-reads the row.",
