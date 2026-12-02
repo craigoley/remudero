@@ -26,6 +26,8 @@ export interface StaleProofRow {
   claim: string;
   proof: string;
   why: string;
+  /** W1-T15763: set on a `unit test:` row; a `grep:` row carries none, as before. */
+  dialect?: "unit test";
 }
 
 export type ProofCriterion = { claim?: string; proof?: string; satisfied_by?: string; holdout?: boolean; kind?: string };
@@ -235,4 +237,50 @@ export function certainStaleProofs(
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/**
+ * W1-T15763 — A `unit test:` PROOF THE GATE WILL GRADE STALE, ASKED BEFORE THE PUSH.
+ *
+ * OBSERVED 2026-12-02 (Actions API, 11-25..12-02): proof-discrimination failed 54 times across 39 core branches, and 36
+ * of them named a stale `unit test:` proof, each found a full CI round late. A test cannot be answered from a base blob,
+ * so each proof goes to the gate's own child, `rmd check-proof <proof> --base <rev>`, at 7-11 s each. The runner is the
+ * caller's (the pre-push precheck spawns it): check-proof imports this module. Returns the proof's exit, or null on a
+ * signal; a throw is a broken spawn.
+ */
+export type BaseProofRunner = (proof: string, cwd: string, baseRev: string) => number | null;
+
+/** check-proof's executed_stale exit (CHECK_PROOF_EXIT.executedStale); check-proof imports this module, so it is named here. */
+export const CHECK_PROOF_STALE_EXIT = 5;
+
+/**
+ * Each visible `unit test:` criterion (not credited, not a guard) whose check-proof run at `baseRev` exits
+ * executed_stale. ONLY exit 5 is a finding: a pass, fail, no-match or execution error says nothing about
+ * discrimination, and a broken spawn is an environment gap, never a finding.
+ */
+export function certainStaleUnitTestProofs(
+  criteria: readonly ProofCriterion[],
+  cwd: string,
+  baseRev: string,
+  run: BaseProofRunner,
+): StaleProofRow[] {
+  const rows: StaleProofRow[] = [];
+  for (const c of visibleCriteria([...criteria])) {
+    const proof = (c.proof ?? "").trim();
+    if (c.satisfied_by || c.kind === "guard" || parseWhitelistedProof(proof)?.kind !== "test") continue;
+    let exit: number | null;
+    try {
+      exit = run(proof, cwd, baseRev);
+    } catch {
+      continue; // deliberate: a spawn that broke is an environment gap, never a finding
+    }
+    if (exit !== CHECK_PROOF_STALE_EXIT) continue;
+    rows.push({
+      claim: c.claim ?? "",
+      proof,
+      why: `the test passes at the merge base ${baseRev.slice(0, 9)} too, so proof-discrimination grades it executed_stale`,
+      dialect: "unit test",
+    });
+  }
+  return rows;
 }
