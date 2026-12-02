@@ -26,7 +26,7 @@ import type { Escalation } from "./escalate.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { SELF_SYNC_GUARD_ENV } from "./self-sync.js";
 import { execFileRouted } from "./spawn-helper.js";
-import { ledgerRowsFor } from "./ledger-union.js";
+import { ledgerLineDigests, ledgerRowsFor, type LedgerRotationLineStore } from "./ledger-union.js";
 import { defaultOpsCatalogApi, readBranchSha, readOpsCatalogSnapshotAsync, type OpsCatalogApi, type OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { MOVED_FROM_VALUE, PlanError, RELEASE_LEDGER_STEP, type Plan, type Task } from "./plan.js";
@@ -712,9 +712,34 @@ export function productionStuckStateProbe(opts: {
 const READ_STEPS = [APPROVE_RELEASE_REFUSED_STEP, RELEASE_LEDGER_STEP, "sweep.fix.dispatch_failed", "dispatch.ops_catalog_held", "daemon.boot",
   "daemon.memory_pressure", STUCK_STATE_HELD_STEP, STUCK_STATE_CLEARED_STEP, STUCK_STATE_ESCALATED_STEP];
 
-/** The ledger union rows this gardener reads, through the async keyed reader: its own steps, and each named garden's filing refusals. */
-export async function readStuckStateRows(stateDir: string, gardens: readonly string[]): Promise<Row[]> {
-  return (await ledgerRowsFor(stateDir, { steps: [...READ_STEPS, ...gardens.map((garden) => `${garden}.garden_filing_failed`)] })).rows;
+/** W1-T15629: bump when the stored line form of {@link stuckStateLineDigests} changes. */
+export const STUCK_STATE_DIGEST_VERSION = "1";
+
+/** The steps one pass reads: its own, and each named garden's filing refusals. */
+export function stuckStateReadSteps(gardens: readonly string[]): string[] {
+  return [...READ_STEPS, ...gardens.map((garden) => `${garden}.garden_filing_failed`)];
+}
+
+/** W1-T15629: the store holder for one step set, named by the sorted set so a reordered garden list shares it. */
+export function stuckStateDigestHolder(steps: readonly string[]): string {
+  return `stuck-state-${createHash("sha256").update([...new Set(steps)].sort().join("\n")).digest("hex").slice(0, 16)}`;
+}
+
+/** W1-T15629: a pass is a fresh child process, so the archived rotations it opens are kept as durable line stores. */
+export function stuckStateLineDigests(stateDir: string, steps: readonly string[]): LedgerRotationLineStore {
+  return ledgerLineDigests(stateDir, { holder: stuckStateDigestHolder(steps), version: STUCK_STATE_DIGEST_VERSION, steps });
+}
+
+/** The ledger union rows this gardener reads, through the async keyed reader. An archived rotation is answered from
+ *  its line store ({@link stuckStateLineDigests}) unless `rotationLines` is null, which streams every opened archive. */
+export async function readStuckStateRows(
+  stateDir: string,
+  gardens: readonly string[],
+  rotationLines?: LedgerRotationLineStore | null,
+): Promise<Row[]> {
+  const steps = stuckStateReadSteps(gardens);
+  const store = rotationLines === undefined ? stuckStateLineDigests(stateDir, steps) : rotationLines;
+  return (await ledgerRowsFor(stateDir, { steps }, store === null ? {} : { rotationLines: store })).rows;
 }
 
 /**
