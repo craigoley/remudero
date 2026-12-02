@@ -606,6 +606,8 @@ test("every LIFTED field records origin=lifted:<source-site> — the net-new fie
     // an available-memory floor; the ledger carried zero mem/rss/heap/swap/avail fields before
     // this task, so there is no source constant to cite as this field's origin.
     "sweep.memoryFloorMib",
+    // W1-T15547: the open-PR build backoff rows are net-new: no build backoff existed before the 2026-12-01 ruling.
+    "sweep.buildBackoffStartOpenPrs", "sweep.buildBackoffStopOpenPrs", "sweep.buildBackoffCurveExponent",
     // W1-T1044: `sweepWallClockBoundMs` joins them too — no prior literal ever bounded a sweep
     // tick's wall-clock duration; this task's own rationale measured the healthy-vs-hung split
     // from scratch (see plan/policy.yaml's row for the derivation).
