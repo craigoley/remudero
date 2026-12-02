@@ -14,7 +14,7 @@ import { assessRefreshClearance, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, r
 import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
-import { ASSERTION_DROP, readAssertionDropRefusal } from "../../lib/fix-round-assertion-drop.js";
+import { ASSERTION_DROP, ASSERTION_TEST_FILE, readAssertionDropRefusal } from "../../lib/fix-round-assertion-drop.js";
 import { INVARIANT_DROP, readInvariantDropRefusal } from "../../lib/fix-round-invariant-drop.js";
 import { typecheckPartialRepair, type PartialRepairTypecheck, type MergedTypecheckPorts } from "../../lib/merge-probe.js";
 import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
@@ -24,8 +24,10 @@ import { ghExec, ghJsonAsync } from "../../lib/github-transport.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { parse, type AnyNode, type CallExpression, type Expression, type Super } from "acorn";
 import { loadConfig, type Config } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { isPrMergedNow, mergeTargetFromPrUrl } from "../../lib/arm-auto-merge.js";
@@ -2731,6 +2733,137 @@ function changeRefusalInstruction(reason: string): string | undefined {
   if (reason.startsWith(INVARIANT_DROP)) return "never delete or rewrite a line stating an INVARIANT that origin/main holds; loosening a guard needs the operator's yes. Keep the invariant and fix within it, or report NEEDS_DESIGN naming the invariant if the finding needs it changed.";
   if (reason.startsWith(ASSERTION_DROP)) return "never remove or change an assertion origin/main's copy of a test holds; it states what main proves. Fix the code until the assertion passes, add a new assertion beside it, or report NEEDS_DESIGN naming the assertion if the finding needs it changed.";
   return undefined;
+}
+
+const ASSERT_MESSAGE_POSITION: Readonly<Record<string, number>> = {
+  ok: 1, fail: 0, equal: 2, notEqual: 2, strictEqual: 2, notStrictEqual: 2,
+  deepEqual: 2, notDeepEqual: 2, deepStrictEqual: 2, notDeepStrictEqual: 2,
+  match: 2, doesNotMatch: 2, partialDeepStrictEqual: 2,
+};
+
+function memberName(node: Expression | Super): string | undefined {
+  if (node.type !== "MemberExpression") return undefined;
+  if (!node.computed && node.property.type === "Identifier") return node.property.name;
+  if (node.computed && node.property.type === "Literal" && typeof node.property.value === "string") return node.property.value;
+  return undefined;
+}
+
+function expectRoot(node: Expression | Super): CallExpression | undefined {
+  if (node.type === "MemberExpression") return expectRoot(node.object);
+  if (node.type !== "CallExpression") return undefined;
+  return node.callee.type === "Identifier" && node.callee.name === "expect" ? node : expectRoot(node.callee);
+}
+
+function assertionMessagePosition(call: CallExpression): number | undefined {
+  const { callee, arguments: args } = call;
+  if (callee.type === "Identifier") return callee.name === "assert" ? 1 : undefined;
+  if (callee.type !== "MemberExpression") return undefined;
+  const receiver = callee.object;
+  if (!(receiver.type === "Identifier" && receiver.name === "assert") && memberName(receiver) !== "assert") return undefined;
+  const method = memberName(callee);
+  if (method === undefined) return undefined;
+  if (Object.hasOwn(ASSERT_MESSAGE_POSITION, method)) return ASSERT_MESSAGE_POSITION[method];
+  if (["throws", "doesNotThrow", "rejects", "doesNotReject"].includes(method)) {
+    const second = args[1];
+    return second?.type === "TemplateLiteral" || (second?.type === "Literal" && typeof second.value === "string") ? 1 : 2;
+  }
+  return args.length; // Includes ifError and registered t.assert methods with no known message position.
+}
+
+function assertionStatement(node: AnyNode, parent?: AnyNode): string | undefined {
+  if (node.type !== "CallExpression" && node.type !== "MemberExpression") return undefined;
+  const expect = expectRoot(node);
+  if (expect && ((parent?.type === "MemberExpression" && parent.object === node) ||
+    (parent?.type === "CallExpression" && parent.callee === node))) return undefined;
+  const call = expect ?? (node.type === "CallExpression" ? node : undefined);
+  if (!call) return undefined;
+  const message = expect ? 1 : assertionMessagePosition(call);
+  if (message === undefined) return undefined;
+  // Positions and literal spellings vary with formatting. Values, operators and matcher chains survive.
+  return JSON.stringify(node, (key, value) => {
+    if (["start", "end", "loc", "raw"].includes(key)) return undefined;
+    if (key === "arguments" && value === call.arguments) return call.arguments.filter((_, index) => index !== message);
+    return typeof value === "bigint" ? String(value) : value;
+  });
+}
+
+type ProofTestAssertions = { title: string; assertions: string[] };
+
+function proofTestAssertions(source: string, path: string, names: readonly string[]): Map<string, ProofTestAssertions> {
+  const js = /\.[cm]?ts$/.test(path) ? stripTypeScriptTypes(source, { mode: "strip" }) : source;
+  const tests = new Map<string, ProofTestAssertions>();
+  const occurrences = new Map<string, number>();
+  const walk = (node: AnyNode, parent: AnyNode | undefined, prefix: string, active?: string[]): void => {
+    const statement = active && assertionStatement(node, parent);
+    if (statement) active.push(statement);
+    let context: { callback: AnyNode; title: string; assertions?: string[] } | undefined;
+    if (node.type === "CallExpression") {
+      const { callee, arguments: [label] } = node;
+      const testVerb = callee.type === "Identifier" ? callee.name
+        : callee.type === "MemberExpression" && callee.object.type === "Identifier" &&
+            ["only", "skip", "todo", "concurrent"].includes(memberName(callee) ?? "") ? callee.object.name
+        : memberName(callee);
+      const callback = node.arguments.findLast(arg => arg.type === "ArrowFunctionExpression" || arg.type === "FunctionExpression");
+      const name = label?.type === "Literal" && typeof label.value === "string" ? label.value
+        : label?.type === "TemplateLiteral" && label.expressions.length === 0 ? label.quasis[0]?.value.cooked ?? undefined : undefined;
+      if (callback && ["test", "it", "describe", "suite"].includes(testVerb ?? "")) {
+        const title = name === undefined ? prefix : prefix ? `${prefix} ${name}` : name;
+        context = { callback, title };
+        if (name !== undefined && (testVerb === "test" || testVerb === "it") && names.some(proof => title.includes(proof))) {
+          const occurrence = (occurrences.get(title) ?? 0) + 1;
+          occurrences.set(title, occurrence);
+          const assertions: string[] = [];
+          tests.set(JSON.stringify([title, occurrence]), { title, assertions });
+          context.assertions = assertions;
+        }
+      }
+    }
+    for (const value of Object.values(node)) {
+      for (const child of Array.isArray(value) ? value : [value]) {
+        if (child === null || typeof child?.type !== "string") continue;
+        if (context && context.callback === child) walk(child, node, context.title, context.assertions);
+        else walk(child, node, prefix, active);
+      }
+    }
+  };
+  walk(parse(js, { ecmaVersion: "latest", sourceType: "module" }), undefined, "");
+  return tests;
+}
+
+type ProofAssertionRemoval = { file: string; test_title: string; count: number };
+
+async function readProofAssertionRemovals(
+  worktree: string, base: string, head: string, names: readonly string[], unread: (detail: { error: string; file?: string }) => void,
+): Promise<ProofAssertionRemoval[]> {
+  const git = (args: string[]) => hostWorktreeGitAsync(worktree, args, { maxBuffer: 1 << 26 });
+  const diff = await git(["diff", "--name-status", "--find-renames", "--diff-filter=DMRT", "-z", base, head, "--"])
+    .catch((error: unknown) => {
+      unread({ error: String(error) });
+      return undefined;
+    });
+  if (diff === undefined) return [];
+  const fields = diff.split("\0");
+  const removed: ProofAssertionRemoval[] = [];
+  for (let i = 0; i < fields.length - 1;) {
+    const status = fields[i++]!;
+    const file = fields[i++]!;
+    const destination = status.startsWith("R") ? fields[i++]! : file;
+    if (!ASSERTION_TEST_FILE.test(file)) continue;
+    try {
+      const before = proofTestAssertions(await git(["show", `${base}:${file}`]), file, names);
+      if (before.size === 0) continue;
+      const after = status === "D" ? new Map<string, ProofTestAssertions>()
+        : proofTestAssertions(await git(["show", `${head}:${destination}`]), destination, names);
+      for (const [key, test] of before) {
+        const kept = new Set(after.get(key)?.assertions);
+        const count = test.assertions.filter(assertion => !kept.has(assertion)).length;
+        if (count > 0) removed.push({ file, test_title: test.title, count });
+      }
+    } catch (error) {
+      unread({ file, error: String(error) });
+    }
+  }
+  return removed;
 }
 
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
@@ -6098,6 +6231,30 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     const pushThrew = (error: unknown): Extract<FixRoundLanding, { landed: false }> => ({ landed: false, outcome: "failed", reason: String((error as Error)?.message ?? error).slice(0, 500) });
     const unlandedStrikes = () => (strikes === attempt ? attempt - 1 : strikes);
+    const refuseRemovedProofAssertions = async (head: string | undefined): Promise<FixRungOutcome | undefined> => {
+      if (!roundStartSha || !head || roundStartSha === head) return undefined;
+      const fields = { round_id: roundId, head_sha: priorHeadSha, strike: attempt, round, mode: fixMode };
+      const unread = ({ error, file }: { error: string; file?: string }) => deps.log("fix.round_commits_read_error", {
+        ...fields, site: "rung.proof_assertions", file, error: error.slice(0, 500),
+      });
+      if (opts.task.acceptance === undefined) {
+        unread({ error: "resolved task acceptance is unavailable" });
+        return undefined;
+      }
+      const names = opts.task.acceptance.flatMap(({ proof }) => {
+        const parsed = proof && parseWhitelistedProof(proof, opts.reviewBase);
+        return parsed && parsed.kind === "test" && parsed.nameFiltered ? [parsed.label] : [];
+      });
+      if (names.length === 0) return undefined;
+      const removed = await readProofAssertionRemovals(opts.worktreePath, roundStartSha, head, names, unread);
+      if (removed.length === 0) return undefined;
+      const reason = "assertion-removed";
+      for (const removal of removed) deps.log("fix.commit_refused", { ...fields, ...removal, reason });
+      deps.log("fix.stood_down", { ...fields, reason });
+      harnessCommitRefused = true;
+      logFixDone(undefined, "commit_refused");
+      return finish({ outcome: "stood_down", review, strikes: unlandedStrikes(), retriggers, reason, standDownReason: reason });
+    };
     const notLandedOutcome = (landing: Extract<FixRoundLanding, { landed: false }>): FixRungOutcome => ({ outcome: "stood_down", review,
       strikes: unlandedStrikes(), retriggers, reason: `fix round push did not land (${landing.outcome})`, standDownReason: `fix round push did not land (${landing.outcome}): ${landing.reason}` });
     const selfCheckBeforePush = async (): Promise<void> => {
@@ -6417,7 +6574,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const paths = [...new Set(fixAction.paths)].sort();
       let landing: FixRoundLanding | undefined;
       let heldPaths: string[] = [];
-      const pushScopeRepair = async (): Promise<string | undefined> => {
+      const pushScopeRepair = async (): Promise<string | FixRungOutcome | undefined> => {
         if (roundStartSha === undefined || currentMergeConflict !== undefined || harnessCommitRefused || !fixLeftEdits()) return undefined;
         const base = roundStartSha;
         let partialHead: string | undefined;
@@ -6440,6 +6597,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           expectedHeadShaForPush = partialHead;
           renameRefusal = await checkRoundRename("HEAD");
           if (renameRefusal) return undefined;
+          const assertionRefusal = await refuseRemovedProofAssertions(partialHead);
+          if (assertionRefusal) return assertionRefusal;
           // W1-T15206: this push is gated as the strike push is, so a commit that did not reproduce (this strike's,
           // or one an earlier strike held back beneath it) stays local instead of reaching the PR.
           const candidate: string = partialHead;
@@ -6521,6 +6680,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (workflowPaths.length > 0 || instrumentPaths.length > 0 || unfiledScope) {
         const scopeKind = workflowPaths.length > 0 ? "workflow" : instrumentPaths.length > 0 ? "instrument" : "unfiled";
         const repairedHead = await pushScopeRepair();
+        if (typeof repairedHead === "object") return repairedHead;
         if (renameRefusal) {
           refuseRename(renameRefusal);
           continue;
@@ -6588,6 +6748,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         }
       }
       const repairedHead = await pushScopeRepair();
+      if (typeof repairedHead === "object") return repairedHead;
       if (renameRefusal) {
         refuseRename(renameRefusal);
         continue;
@@ -6739,6 +6900,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       refuseRename(renameRefusal);
       continue;
     }
+    const assertionRefusal = await refuseRemovedProofAssertions(expectedHeadShaForPush);
+    if (assertionRefusal) return assertionRefusal;
     let landing: FixRoundLanding = { landed: false, outcome: "failed", reason: "the push did not return" };
     try {
       const priorHeadSha = opts.guardRoundHead && fixHarnessOwnsGit && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
