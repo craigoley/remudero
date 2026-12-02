@@ -299,8 +299,8 @@ test("W1-T13700: the committed registry runs remudero-ops live, and every other 
   assert.deepEqual(
     parsed.instances.map((i) => [i.name, i.mode ?? "live"]),
     // W1-T14552: oleyarcade, added after this ruling, is the one shadow row; the four before it stay live.
-    // W1-T14594: wreckterra joins as a second shadow row; W1-T14794 promotes it to live.
-    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "shadow"], ["wreckterra", "live"]],
+    // W1-T14594: wreckterra joins as a second shadow row; W1-T14794 promotes it to live; W1-T15682 promotes oleyarcade.
+    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"], ["wreckterra", "live"]],
   );
   // The ruling is written out: an absent mode also reads live, so only the ops block's own key tells
   // the promotion from a dropped one.
@@ -321,8 +321,30 @@ test("W1-T14794 every other registry row keeps its mode", () => {
   const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
   assert.deepEqual(
     parseInstanceRegistry(text).instances.filter((i) => i.name !== "wreckterra").map((i) => [i.name, i.mode ?? "live"]),
-    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "shadow"]],
+    // W1-T15682: oleyarcade has since been promoted to live by operator ruling.
+    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"]],
   );
+});
+
+test("W1-T15682 the committed registry runs oleyarcade live", () => {
+  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  assert.equal(parseInstanceRegistry(text).instances.find((i) => i.name === "oleyarcade")?.mode, "live");
+  // Written out, as the ops and wreckterra rows are: an absent mode also reads live, so only the row's own key tells a promotion.
+  const row = text.slice(text.indexOf("\n  oleyarcade:"), text.indexOf("\n  wreckterra:"));
+  assert.match(row, /^ {4}mode: live$/m);
+});
+
+test("W1-T15682 every other registry row keeps its mode", () => {
+  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  assert.deepEqual(
+    parseInstanceRegistry(text).instances.filter((i) => i.name !== "oleyarcade").map((i) => [i.name, i.mode ?? "live"]),
+    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["wreckterra", "live"]],
+  );
+  // Every row other than oleyarcade is byte-identical: the text before the oleyarcade row, and the wreckterra row onward.
+  const head = text.slice(0, text.indexOf("\n  oleyarcade:") + 1);
+  const tail = text.slice(text.indexOf("\n  wreckterra:"));
+  assert.equal(createHash("sha256").update(head).digest("hex"), "ba8ce534178d7f2d3fd039a1b197a2f4502a29528eeca6a321024f0304b4cd9a");
+  assert.equal(createHash("sha256").update(tail).digest("hex"), "0e3cc2f3a97d8bd1fc3119be03e02b255b8f4cf3dcd3c5d750ad598ebe437300");
 });
 
 test("W1-T14594: wreckterra joins in shadow mode and the five rows before it stay byte-identical", () => {
@@ -331,8 +353,9 @@ test("W1-T14594: wreckterra joins in shadow mode and the five rows before it sta
   // W1-T14794: the row joined in shadow and has since been promoted to live by operator ruling.
   assert.deepEqual([wreckterra?.mode, wreckterra?.project, wreckterra?.repo, wreckterra?.live], ["live", "remudero", "craigoley/wreckterra", true]);
   // The registry as it stood before this row, byte for byte: re-pin it only when an existing row truly changes.
+  // W1-T15682: re-pinned for the oleyarcade row's promotion to live; the four rows before it are unchanged.
   const before = text.slice(0, text.indexOf("\n  wreckterra:") + 1);
-  assert.equal(createHash("sha256").update(before).digest("hex"), "bbc6d75f82def9755921ff9853fe39dc528c776b767a70c8547daae704ed7a60");
+  assert.equal(createHash("sha256").update(before).digest("hex"), "93d0823c3231ff142171a85590bbb2629510e485dd36adfe615cbb1ad107c2b2");
 });
 
 // The two shell readers REFUSE an unknown field, so the project layer is only safe to add because
