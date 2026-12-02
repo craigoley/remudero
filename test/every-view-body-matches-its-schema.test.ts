@@ -84,7 +84,16 @@ function plan(): Plan {
 /** Core with a week of work: a merge, a running task, spend and a heartbeat, in a registry naming its project. */
 function fixture(t: TestCtx): { root: string; stateDir: string; deps: ServeDeps; runs: Array<() => void> } {
   const root = makeTempDir("every-view-schema");
-  t.after(async () => { await flushReadModelTransactions(); rmSync(root, { recursive: true, force: true }); });
+  // The servers a test starts over this root write into it (source publishers, the read model) until they close, and
+  // t.after hooks run in registration order, so this hook closes them first, then removes the root.
+  const servers: Server[] = [];
+  fixtureServers.set(t, servers);
+  t.after(async () => {
+    for (const server of servers.reverse()) await closeServer(server);
+    assert.ok(servers.every((server) => !server.listening), "every server over the fixture root is closed before it is removed");
+    await flushReadModelTransactions();
+    rmSync(root, { recursive: true, force: true });
+  });
   const stateDir = join(root, "state");
   mkdirSync(stateDir, { recursive: true });
   mkdirSync(join(root, ".remudero"), { recursive: true });
@@ -213,12 +222,20 @@ async function materializeAll(root: string, stateDir: string, deps: ServeDeps): 
   ticker.release();
 }
 
+/** Each test's fixture servers, closed by the fixture's own teardown before it removes their root. */
+const fixtureServers = new WeakMap<TestCtx, Server[]>();
+
+async function closeServer(server: Server): Promise<void> {
+  if (!server.listening) return;
+  server.closeAllConnections();
+  await new Promise<void>((done) => server.close(() => done()));
+}
+
 async function listen(t: TestCtx, server: Server): Promise<string> {
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-  t.after(() => {
-    server.closeAllConnections();
-    server.close();
-  });
+  const owned = fixtureServers.get(t);
+  if (owned) owned.push(server);
+  else t.after(() => closeServer(server));
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
