@@ -40,6 +40,7 @@ import {
 } from "./selector-shadow-gardener.js";
 import { SELF_SYNC_GUARD_ENV } from "./self-sync.js";
 import { awaitMemoryAdmission, endDeferralStreak, type AdmissionPorts } from "./host-memory-admission.js";
+import { readHostLoad, TEST_RUN_HEADROOM_CORES, type HostLoad } from "./test-slot.js";
 import { daemonOwnedProcess, openLearnedReservation, type LearnedReservation } from "./host-memory-learning.js";
 import { recordShadowMemoryVerdict } from "./host-memory-shadow.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -202,6 +203,88 @@ export function boundedGardenPassSpawn(spawnPass: GardenPassSpawn, width: number
           active -= 1;
           admit();
         });
+    }
+  };
+  return (name, args, signal) => new Promise<GardenPassOutcome>((resolve, reject) => {
+    pending.push({ name, args, signal, resolve, reject });
+    admit();
+  });
+}
+
+/** W1-T15725: the share charged to a garden no pass of which has reported its CPU yet: half the one-core floor, so a cold
+ *  start admits two passes at once, as the fixed width of two did. */
+export const UNMEASURED_GARDEN_CPU_SHARE = 0.5;
+
+/** W1-T15725: the cores the garden lane may fill: what the host has left after its headroom and the load the running
+ *  passes do not account for, and never less than one core, so a garden always runs. Pure. */
+export function gardenCpuBudget(load: HostLoad, runningShare: number): number {
+  const cores = Number.isFinite(load.cores) && load.cores >= 1 ? Math.floor(load.cores) : 1;
+  const busy = Number.isFinite(load.load1) && load.load1 > 0 ? load.load1 : 0;
+  return Math.max(1, cores - TEST_RUN_HEADROOM_CORES - Math.max(0, busy - runningShare));
+}
+
+/**
+ * W1-T15725: share the host across all garden starters by MEASURED CPU, not a count of passes. #2026-12-02 05:38-06:36Z:
+ * export (47 s of CPU in 2,580 s) and gate (148 s in 2,338 s) held both slots of the fixed width of two while test
+ * waited 46 min for a 7.7 s pass. Each pass is charged its garden's CPU share from its last pass (CPU over the time from
+ * its process start to its settle), and passes start in queue order while the running shares fit
+ * {@link gardenCpuBudget}. The first pass that does not fit waits for running passes to settle, and no later pass
+ * starts ahead of it, so none starves; with nothing running, the first pass always starts. A busy garden keeps its own
+ * pending pass.
+ */
+export function cpuShareGardenPassSpawn(spawnPass: GardenPassSpawn, opts: { load?: () => HostLoad; nowMs?: () => number } = {}): GardenPassSpawn {
+  const load = opts.load ?? readHostLoad;
+  const nowMs = opts.nowMs ?? Date.now;
+  type Pending = {
+    name: RegisteredGardenName;
+    args: readonly string[];
+    signal: Parameters<GardenPassSpawn>[2];
+    resolve: (exit: GardenPassOutcome) => void;
+    reject: (error: unknown) => void;
+  };
+  const pending: Pending[] = [];
+  const shares = new Map<RegisteredGardenName, number>();
+  const running = new Set<{ share: number }>();
+  const runningShare = (): number => [...running].reduce((sum, pass) => sum + pass.share, 0);
+  const start = (next: Pending, share: number): void => {
+    const slot = { share };
+    running.add(slot);
+    let startedMs: number | undefined;
+    let cpuMs: number | undefined;
+    const outer = next.signal;
+    const signal: Parameters<GardenPassSpawn>[2] = {
+      get stopped() { return outer.stopped; },
+      ...(outer.passId === undefined ? {} : { passId: outer.passId }),
+      ...(outer.deferral === undefined ? {} : { deferral: outer.deferral }),
+      ...(outer.onFailedExit === undefined ? {} : { onFailedExit: outer.onFailedExit }),
+      admitted: () => { startedMs ??= nowMs(); outer.admitted?.(); },
+      onCpu: (cpu) => { cpuMs = cpu.cpuMs + (cpu.descendantCpuMs ?? 0); outer.onCpu?.(cpu); },
+    };
+    // An asynchronous turn keeps a synchronous throwing spawn inside the same settle path.
+    Promise.resolve()
+      .then(() => (outer.stopped ? null : spawnPass(next.name, next.args, signal)))
+      .then(next.resolve, next.reject)
+      .finally(() => {
+        running.delete(slot);
+        const elapsedMs = startedMs === undefined ? 0 : nowMs() - startedMs;
+        if (cpuMs !== undefined && elapsedMs > 0) shares.set(next.name, cpuMs / elapsedMs);
+        admit();
+      });
+  };
+  const admit = (): void => {
+    if (pending.length === 0) return;
+    const room = gardenCpuBudget(load(), runningShare());
+    while (pending.length > 0) {
+      const next = pending[0]!;
+      if (next.signal.stopped) {
+        pending.shift();
+        next.resolve(null);
+        continue;
+      }
+      const share = shares.get(next.name) ?? UNMEASURED_GARDEN_CPU_SHARE;
+      if (running.size > 0 && runningShare() + share > room) return;
+      pending.shift();
+      start(next, share);
     }
   };
   return (name, args, signal) => new Promise<GardenPassOutcome>((resolve, reject) => {
