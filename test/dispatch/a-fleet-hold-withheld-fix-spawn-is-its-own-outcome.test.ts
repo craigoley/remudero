@@ -23,7 +23,7 @@ const check = "Build";
 type HoldPhase = "base-refresh" | "census-snapshot" | "routing-evidence" | "worker-start";
 type Row = Record<string, unknown>;
 
-async function runRound(t: TestContext, holdAt?: HoldPhase) {
+async function runRound(t: TestContext, holdAt?: HoldPhase | "round-entry") {
   const repo = gitRepo({ scope: t, branch });
   const headSha = repo.git("rev-parse", "HEAD");
   const config = { root: repo.dir, workerProviders: { harnessCommitsFix: true } } as Config;
@@ -31,6 +31,7 @@ async function runRound(t: TestContext, holdAt?: HoldPhase) {
   const phases: HoldPhase[] = [];
   const timestamp = new Date().toISOString();
   const pause = () => requestPause(repo.dir, "container maintenance");
+  if (holdAt === "round-entry") pause();
   let worker: WorkerResult | undefined;
   const spawn = benchmarkNonDispatchSpawn("sweep-fix", async args => {
     phases.push("worker-start");
@@ -149,6 +150,13 @@ test("W1-T15201 criterion 4: each preparation boundary re-reads PAUSE before the
       assert.deepEqual(round.phases, reached);
     });
   }
+});
+
+test("W1-T15201 criterion 4: a PAUSE standing at round entry passes preparation and is withheld at worker start", async t => {
+  const round = await runRound(t, "round-entry");
+  assert.deepEqual(round.phases, ["base-refresh", "census-snapshot", "routing-evidence", "worker-start"]);
+  assert.deepEqual(round.worker?.spawnWithheld, { control: "PAUSE", detail: round.pause });
+  assertWithheld(round, "worker-start");
 });
 
 test("W1-T15201 criterion 5: a clear fleet preserves the memory refusal and the round readers", async t => {

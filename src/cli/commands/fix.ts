@@ -2929,10 +2929,15 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     return finish({ outcome: "stood_down", review, strikes, retriggers, reason: "spawn-withheld",
       standDownReason: `${detail} (${phase})` });
   };
+  const readFleetHold = () => opts.config.root === undefined ? undefined : workerAdmissionHold(opts.config.root);
+  // A hold standing when the round began was weighed by the admission that started it, and the spawn boundary re-reads
+  // it (W1-T8141: an operator PAUSE does not end a running round). A preparation boundary ends on a hold since then.
+  const entryHold = readFleetHold();
+  const entryHoldDetail = entryHold === undefined ? undefined : describeWorkerAdmissionHold(entryHold);
   const checkPreparationHold = (phase: FixPreparationPhase, headSha: string): FixRungOutcome | undefined => {
-    const root = opts.config.root;
-    const hold = root === undefined ? undefined : workerAdmissionHold(root);
-    return hold === undefined ? undefined : finishWithheldSpawn(hold, phase, headSha);
+    const hold = readFleetHold();
+    return hold === undefined || describeWorkerAdmissionHold(hold) === entryHoldDetail ? undefined
+      : finishWithheldSpawn(hold, phase, headSha);
   };
   let needsDesignRefunds = 0;
   let needsDesignNote: string | undefined;
