@@ -27,6 +27,7 @@
 
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
+import { parseSync } from "@swc/core";
 import { tsImport } from "tsx/esm/api";
 
 /** Days of warning before a fixture actually expires. One CI-week: long enough that the failure
@@ -211,12 +212,51 @@ export const AGED_FIELDS = [
     // stayed green with their anchor aged a month back -- `runSweep` takes the injected clock.
     derived: true,
   },
+  {
+    field: "ts",
+    threshold: "sweep refusal-amendment window (REFUSAL_AMENDMENT_MAX_AGE_MS, 3 days)",
+    source: "src/lib/refusal-amendment.ts",
+    evidence: ["REFUSAL_AMENDMENT_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000", "Date.parse(row.ts)", "nowMs - at > maxAgeMs"],
+    offsetDays: 3,
+    consumers: ["draftRefusalAmendments"],
+    derived: true,
+    usesInjectedClock: hasOnlyInjectedSweepClocks,
+  },
 ];
 
+function hasOnlyInjectedSweepClocks(text) {
+  let tree;
+  try {
+    tree = parseSync(text, { syntax: "typescript" });
+  } catch (error) {
+    if (error.code !== "GenericFailure") throw error;
+    return false;
+  }
+
+  let sawSweep = false;
+  const mayUseRealClock = (node) => {
+    if (!node || typeof node !== "object") return false;
+    if (node.type === "CallExpression" && node.callee.type === "Identifier" && node.callee.value === "runSweep") {
+      sawSweep = true;
+      const deps = node.arguments[1];
+      if (deps?.spread || deps?.expression.type !== "ObjectExpression") return true;
+      const clock = deps.expression.properties.findLast((property) =>
+        property.type === "SpreadElement" || property.key?.type === "Computed" ||
+        (property.key?.value ?? property.value) === "now",
+      );
+      if (!clock || clock.type === "SpreadElement" || clock.key?.type === "Computed") return true;
+      if (clock.type === "KeyValueProperty" &&
+          (clock.value.type === "NullLiteral" || clock.value.value === "undefined")) return true;
+    }
+    return Object.values(node).some(mayUseRealClock);
+  };
+  return !mayUseRealClock(tree) && sawSweep;
+}
+
 /** True when `row` applies to a file with this text: an unscoped row applies everywhere, a row
- *  with `consumers` only where the file names one of the real-clock entry points it lists. */
+ *  with `consumers` only where the file names one of its entry points and uses the real clock. */
 export function rowAppliesTo(row, text) {
-  return !row.consumers || row.consumers.some((c) => text.includes(c));
+  return (!row.consumers || row.consumers.some((c) => text.includes(c))) && !row.usesInjectedClock?.(text);
 }
 
 /** A row's key, bare, quoted or JSON-escaped inside a string, after a left word boundary, then an
