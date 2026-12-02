@@ -141,6 +141,7 @@ import type { CostGovernorResult, LightPassScopeName, MemoryGovernorResult, Queu
 // Value imports are cycle-free: sweep.ts imports nothing from here (W1-T3691, W1-T2744).
 import {
   DEFAULT_SWEEP_POLICY,
+  closeLightPassRefills,
   readSweepFlowPlan,
   readPendingSweepFlowClaims,
   countPendingSweepFlowWorkers,
@@ -174,6 +175,7 @@ import {
   drainDetachedSweepActions,
   abandonDetachedSweepAction,
   drainInFlightReviews,
+  holdReviewIntake,
   inFlightReviewCount,
   inboxDraftBatchesInFlight,
   inFlightReviewRunsNow,
@@ -208,7 +210,7 @@ import {
   OPS_CATALOG_OUTCOMES, opsCatalogRefusalStage, readOpsCatalogSnapshotAsync, type OpsCatalogApi, type OpsCatalogOutcome, type OpsCatalogShadowInput,
   type OpsCatalogTarget,
 } from "./ops-catalog-source.js";
-import { GhJsonUnreadableResponseError, takeGhPaceLoopWaits, takeGhReadCadenceTally, type GhReadCadenceTally } from "./github-transport.js";
+import { ghJsonAsync, GhJsonUnreadableResponseError, takeGhPaceLoopWaits, takeGhReadCadenceTally, type GhReadCadenceTally } from "./github-transport.js";
 import { watchReadBrokerHeartbeat, type ReadBrokerWatchState } from "./gh-read-broker-watch.js";
 // Type-only: retro.ts owns this shape, so the two hooks below never re-declare it (W1-T160).
 import type { RetroTriggerDecision } from "./retro.js";
@@ -227,7 +229,8 @@ import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUni
 import { CONFLICT_GARDEN_ACT, CONFLICT_GARDEN_TIERS, CONFLICT_GARDEN_VERIFIED,
   conflictGardenGovernorVerdict, type ConflictGardenTier } from "./conflict-gardener-governor.js";
 import { conflictGardenPass } from "./garden-registry.js";
-import { DISPATCH_PICK_SCORED_STEP, isDispatchPickWait, queueDispatchRunStarts } from "./ledger.js";
+import { deriveLedgerActor, DISPATCH_PICK_SCORED_STEP, isDispatchPickWait, queueDispatchRunStarts } from "./ledger.js";
+import { liveReviewReasonsMirrorPorts, mirrorReviewReasons, REVIEW_REASONS_MIRROR_FAILED_STEP } from "./review-reasons-mirror.js";
 import { reportRetirableWorktrees, type WorktreeRetireOptions } from "./worktree-retire.js";
 import { createGateObservationState, observeGate } from "./gate-observations.js";
 import { getHeapStatistics } from "node:v8";
@@ -2125,6 +2128,9 @@ export interface DaemonDeps {
    *  poll iteration. Why: an entry captured while landing was unavailable, or on a host that never
    *  captures again, is otherwise stranded off origin/main forever (W1-T530, ratifies P22). */
   sweepFeedbackLanding?: () => Promise<LandFeedbackResult> | LandFeedbackResult;
+  /** W1-T15465: one pass of the review-reasons mirror. Omitted: the live mirror in a live process, none under test;
+   *  `null` turns it off. Never awaited by the tick. */
+  mirrorReviewReasons?: (() => Promise<unknown>) | null;
   /** Reads whether the repo's GitHub-side security capabilities are on, at most once a day, returning
    *  only findings that changed since the recorded baseline — empty otherwise, including on an
    *  unreadable read, never a false all-clear. A finding is a ledger row, never a gate (W1-T1040). */
@@ -5110,6 +5116,70 @@ export function runLanePool<T extends { id: string }, R>(
   });
 }
 
+/**
+ * W1-T15435: lifetime-pressure judging (a live-ledger read, filing history and an LLM judge per shard) runs detached,
+ * and the daemon loop never waits for it. Awaited, it held one settle 1,742,843 ms and a selection phase 60 min on
+ * 2026-11-30, while RESTART_REQUESTED and the freshness restart went unread until the next tick. A task already in a
+ * running judgment stays pending and is sent by the first flush after that run settles. A failure is still reported.
+ */
+export function createDetachedLifetimePressure(
+  hook: ((tasks: readonly Task[]) => Promise<void>) | undefined,
+  log: (step: string, extra?: Record<string, unknown>) => void,
+): {
+  judging: ReadonlySet<string>;
+  flush: (pending: Map<string, Task>) => Promise<void> | undefined;
+  /** Settles once every judging started so far has settled (and reported its failure, if it threw). */
+  settled: () => Promise<void>;
+  /** Claims the one failed row of each judging still running and returns their task lists, one per invocation, for the
+   *  stop bound to name; a judging claimed here writes no row of its own when it later rejects. */
+  abandon: () => string[][];
+} {
+  const judging = new Set<string>();
+  // W1-T15435 C4: one judging invocation writes at most one failed row. Its entry is the claim on that row, taken by
+  // whichever comes first: its own rejection, or the stop bound naming it while it still runs.
+  const running = new Map<Promise<void>, { tasks: readonly Task[]; reported: boolean; done: boolean }>();
+  const flush = (pending: Map<string, Task>): Promise<void> | undefined => {
+    if (pending.size === 0 || hook === undefined) return undefined;
+    const tasks = [...pending.values()].filter((task) => !judging.has(task.id));
+    if (tasks.length === 0) return undefined;
+    for (const task of tasks) { pending.delete(task.id); judging.add(task.id); }
+    const invocation = { tasks, reported: false, done: false };
+    const run = (async () => {
+      try {
+        await hook(tasks);
+      } catch (error) {
+        if (invocation.reported) return;
+        invocation.reported = true;
+        try {
+          log("dispatch.lifetime_pressure.failed", {
+            tasks: tasks.map((task) => task.id),
+            error: String((error as Error)?.message ?? error),
+          });
+        } catch {
+          // A failed report cannot reach the loop: the judging is detached and its tasks are signaled again.
+        }
+      } finally {
+        invocation.done = true;
+        for (const task of tasks) judging.delete(task.id);
+      }
+    })();
+    running.set(run, invocation);
+    void run.finally(() => running.delete(run));
+    return run;
+  };
+  const settled = async (): Promise<void> => { while (running.size > 0) await Promise.all([...running.keys()]); };
+  const abandon = (): string[][] => {
+    const named: string[][] = [];
+    for (const invocation of running.values()) {
+      if (invocation.reported || invocation.done) continue;
+      invocation.reported = true;
+      named.push(invocation.tasks.map((task) => task.id));
+    }
+    return named;
+  };
+  return { judging, flush, settled, abandon };
+}
+
 /** W1-T12057: appends one `github.pace.loop_wait` row for each wait the gh pacer or the read cadence
  *  slept on this loop since the previous tick. The transport's buffer is empty afterwards. */
 export function drainGhPaceLoopWaits(log: (step: string, extra?: Record<string, unknown>) => void): void {
@@ -5551,24 +5621,21 @@ export async function runDaemon(
   const lifetimePressureObserved = new Set<string>();
   /** W1-T14788: the tasks a decided restart left unjudged; its daemon.freshness_exit row names them. */
   const lifetimePressureLeftToSuccessor = new Set<string>();
+  /** W1-T15435: a detached judging's refused failure report, kept for the next settle and the summary to name. */
+  const detachedReportingFaults: SettlementReporting["faults"] = [];
+  const lifetimePressure = createDetachedLifetimePressure(deps.onLifetimePressure, (step, fields) => {
+    noteLog(step, fields);
+    try { emitLog(step, fields); }
+    catch (reason) { detachedReportingFaults.push({ phase: `report.${step}`, reason: reason }); }
+  });
   const leaveLifetimePressureToSuccessor = (): void => {
     if (deps.onLifetimePressure === undefined) return;
     for (const id of lifetimePressureTasks.keys()) lifetimePressureLeftToSuccessor.add(id);
     lifetimePressureTasks.clear();
   };
-  const flushLifetimePressure = async (report: typeof emitLog = log): Promise<void> => {
-    if (lifetimePressureTasks.size === 0 || deps.onLifetimePressure === undefined) return;
-    const tasks = [...lifetimePressureTasks.values()];
-    lifetimePressureTasks.clear();
-    try {
-      await deps.onLifetimePressure(tasks);
-    } catch (error) {
-      report("dispatch.lifetime_pressure.failed", {
-        tasks: tasks.map((task) => task.id),
-        error: String((error as Error)?.message ?? error),
-      });
-    }
-  };
+  /** Starts the judging of the pending pressure and returns at once: it is synchronous, so no flush site can await
+   *  the judge (the settle, the idle, governor-deferred and target-job reservation selection flushes alike). */
+  const flushLifetimePressure = (): void => { void lifetimePressure.flush(lifetimePressureTasks); };
   // Spawn-infra escalation dedup, content-keyed on the failure's own reason text rather than task id:
   // the vanished-binary class blocks dispatch identically for every task, so task-id keying would
   // re-escalate once per distinct task hitting the same cause (W1-T113 part iii).
@@ -6174,7 +6241,13 @@ export async function runDaemon(
   let signalStop: { signal: NodeJS.Signals; drained: Promise<void> } | undefined;
   const waitForSignalDrain = (drained: Promise<void>): Promise<void> =>
     drained.catch(() => { /* daemonCommand records the drain failure before re-raising the signal. */ });
-  const summary = async (stopReason: DaemonStopReason, stopDetail?: string, reporting: SettlementReporting = createSettlementReporting()): Promise<DaemonSummary> => {
+  // W1-T15435: stop intake before waiting on a detached lifetime-pressure judge; settling reviews cannot refill.
+  const summary = async (stopReason: DaemonStopReason, stopDetail?: string, reporting?: SettlementReporting): Promise<DaemonSummary> => {
+    const releaseReviewIntake = holdReviewIntake(`daemon exiting (${stopReason}); review intake is closed`);
+    try { return await settleSummary(stopReason, stopDetail, reporting); }
+    finally { releaseReviewIntake(); }
+  };
+  const settleSummary = async (stopReason: DaemonStopReason, stopDetail?: string, reporting: SettlementReporting = createSettlementReporting()): Promise<DaemonSummary> => {
     const report = reporting.report;
     const stoppingForSignal = signalStop;
     if (stoppingForSignal) {
@@ -6182,14 +6255,36 @@ export async function runDaemon(
       stopReason = "stopped";
       stopDetail = `${stoppingForSignal.signal} received; drained`;
     }
-    await closeOwnedServices(report);
+    // A bounded daemon exit waits for detached pressure judging so its failure row is not lost. A freshness/restart
+    // exit leaves it for its successor. Owned services close before this wait so no pump can start new review work.
+    const awaitDetachedJudging = async (): Promise<void> => {
+      if (stopReason === "stale" || stopReason === "heap_pressure" || lifetimePressure.judging.size === 0) return;
+      let bound: ReturnType<typeof setTimeout> | undefined;
+      const outlived = await Promise.race([
+        lifetimePressure.settled().then(() => false),
+        new Promise<boolean>((resolve) => { bound = setTimeout(() => resolve(true), sweepWallClockBoundMs); bound.unref?.(); }),
+      ]);
+      clearTimeout(bound);
+      if (outlived) for (const tasks of lifetimePressure.abandon()) report("dispatch.lifetime_pressure.failed", {
+        tasks, error: `still judging at the ${sweepWallClockBoundMs} ms stop bound; left unjudged`,
+      });
+    };
+    let abandonedInFlightReviews = 0;
+    try { await closeOwnedServices(report); }
+    finally {
+      // SIGTERM already ran the full restart drain, including review intake and in-flight reviews.
+      if (stopReason === "stopped" && !stoppingForSignal) {
+        closeLightPassRefills();
+        if (backgroundSweep) await backgroundSweep;
+        abandonedInFlightReviews = await drainInFlightReviews({ boundMs: sweepWallClockBoundMs });
+      }
+      await awaitDetachedJudging();
+    }
     if (stopReason === "stopped" && !stoppingForSignal) {
-      if (backgroundSweep) await backgroundSweep;
       // The pump is stopped above, so no new handoff starts; the active one finishes within the review bound.
       // A full pass leaves its inbox draft batch running past the pass, so a stop waits for it too, within the same bound.
-      const [abandonedPass, abandonedReviews] = await Promise.all([
+      const [abandonedPass] = await Promise.all([
         drainImprovementActionHandoff(improvementActionPumpRef, sweepWallClockBoundMs),
-        drainInFlightReviews({ boundMs: sweepWallClockBoundMs }),
         drainInboxDraftBatches(sweepWallClockBoundMs, () => {}),
       ]);
       const abandonedDraftBatches = inboxDraftBatchesInFlight();
@@ -6199,8 +6294,8 @@ export async function runDaemon(
         const what = abandonedPass.operation_id === null ? "saved-action queue read" : `handoff ${abandonedPass.operation_id}`;
         stopDetail = [stopDetail, `improvement ${what} still running at the ${sweepWallClockBoundMs} ms stop bound`].filter(Boolean).join("; ");
       }
-      if (abandonedReviews > 0 || abandonedPass || abandonedDraftBatches > 0) report("daemon.stop_drain.completed", {
-        abandoned_in_flight_reviews: abandonedReviews, bound_ms: sweepWallClockBoundMs,
+      if (abandonedInFlightReviews > 0 || abandonedPass || abandonedDraftBatches > 0) report("daemon.stop_drain.completed", {
+        abandoned_in_flight_reviews: abandonedInFlightReviews, bound_ms: sweepWallClockBoundMs,
         ...(abandonedPass ? { abandoned_improvement_pass: abandonedPass } : {}),
         ...(abandonedDraftBatches > 0 ? { abandoned_inbox_draft_batches: abandonedDraftBatches } : {}),
       });
@@ -6213,6 +6308,7 @@ export async function runDaemon(
       gated_cadence_runs: gatedCadenceRuns,
       gate_opened_without_cadence: bootGateOpenedAtMs !== undefined && gatedCadenceRuns === 0,
     } : {}) });
+    reporting.faults.push(...detachedReportingFaults.splice(0));
     if (reporting.faults.length) {
       s.reportingFaults = reporting.faults.map(({ phase, reason }) => ({ phase, detail: reportingFaultDetail(reason) }));
       // A hard operator STOP must stay a clean stop, not invite a supervisor restart.
@@ -8527,6 +8623,21 @@ export async function runDaemon(
       }
     }
   });
+  // W1-T15465: each posted review's verbatim reasons mirrored to the private plan repository's review-reasons branch.
+  // Started beside the tick's sweeps and never awaited by the tick: one pass at a time, and a pass that fails or throws
+  // changes nothing the daemon does. Omitted: the live mirror in a live process, none under test; `null` turns it off.
+  const reviewReasonsStateDir = deps.fleetLane?.stateDir ?? deps.plainBackfill?.stateDir;
+  const reviewReasonsPass = deps.mirrorReviewReasons === undefined
+    ? (reviewReasonsStateDir === undefined || deriveLedgerActor() === "test" ? undefined
+      : () => mirrorReviewReasons(liveReviewReasonsMirrorPorts(reviewReasonsStateDir, { gh: (args) => ghJsonAsync(args), clock: daemonClock, log })))
+    : deps.mirrorReviewReasons ?? undefined;
+  let reviewReasonsInFlight: Promise<unknown> | undefined;
+  const startReviewReasonsMirror = (): void => {
+    if (reviewReasonsPass === undefined || reviewReasonsInFlight !== undefined) return;
+    reviewReasonsInFlight = Promise.resolve().then(reviewReasonsPass)
+      .catch((e: unknown) => log(REVIEW_REASONS_MIRROR_FAILED_STEP, { error: String((e as Error)?.message ?? e) }))
+      .finally(() => { reviewReasonsInFlight = undefined; });
+  };
   const retroCompanions = deps.checkRetroTrigger as (RetroCheckCompanions & object) | undefined;
   const retroGate: RetroCheckCompanions = {
     projectRetroReadCost: deps.projectRetroReadCost ?? retroCompanions?.projectRetroReadCost,
@@ -9379,6 +9490,7 @@ export async function runDaemon(
     cycleStage("tick_sweeps");
     if (cadencesThisTick) await tickSweeps.run();
     else if (tickSweepsWired) tickSweeps.owe();
+    if (cadencesThisTick) startReviewReasonsMirror();
     cycleStage("read_only_rungs");
 
     if (cadencesThisTick) {
@@ -10339,7 +10451,7 @@ export async function runDaemon(
     // lane pool would await every in-flight lane before the next tick, so the job would wait for the slowest; the tick
     // paces instead, and the next one admits the job as soon as one in-flight child has settled.
     if (reservedForTargetJob && dispatchSet.length === 0) {
-      await flushLifetimePressure();
+      flushLifetimePressure();
       ticks++;
       await sleepUntilSweepWake(pollIntervalMs);
       continue dispatchCycle;
@@ -10351,7 +10463,7 @@ export async function runDaemon(
       scheduleRepositoryMaintenance(false);
       // Unlike drain.ts, where nothing runnable is a terminal stop, the daemon is persistent: new work can
       // land later, so it paces itself with the injected clock and keeps polling.
-      await flushLifetimePressure();
+      flushLifetimePressure();
       ticks++;
       log("daemon.idle", { tick: ticks, poll_interval_ms: pollIntervalMs });
       {
@@ -10666,7 +10778,7 @@ export async function runDaemon(
     }
     if (admitted.length === 0) {
       noteBootFirstDispatch({ heldReason: `governor:${deferredVerdict!.kind}` });
-      await flushLifetimePressure();
+      flushLifetimePressure();
       ticks++;
       logDispatchGovernorDefer(deferredVerdict!, ticks);
       sampleIdleLane(0, true, dispatchSet.length);
@@ -11548,7 +11660,7 @@ export async function runDaemon(
     // W1-T14788: after a decided restart the judging is the successor's. Its selection re-signals every task whose
     // ledger-read predicate holds; awaited here it held a hand-over's promote marker 542 s (2026-11-25).
     if (restartDecided) leaveLifetimePressureToSuccessor();
-    else await flushLifetimePressure(reporting.report);
+    else flushLifetimePressure();
     markSettle("lifetime_pressure");
     if (!childMode || !restartDecided) restartInterphaseReviewClock();
     if (admitted.length === 0 && newBuildHeld && poolOutcome.fault === undefined && phaseFaults.length === 0) {
@@ -11757,6 +11869,7 @@ export async function runDaemon(
     }
     await settleClaimStall();
     markSettle("claim_stall");
+    reporting.faults.push(...detachedReportingFaults.splice(0));
     if (fatalError || phaseFaults.length > 0 || reporting.faults.length > 0) {
       // A pool fault closes starts, but genuine workers still earn their result/cost/merge credit.
       // Preserve original classification/detail; named logging faults remain separate secondary facts.
