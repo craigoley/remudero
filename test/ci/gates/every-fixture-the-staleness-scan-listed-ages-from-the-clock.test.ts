@@ -172,6 +172,12 @@ function realClockRun(suites: readonly string[]): Promise<{ code: number | null;
  *  screen's parallel copies wait for memory instead of starting together; the run itself is unchanged. */
 const RUN_PEAK_BYTES = 3 * 1024 ** 3; // MEASURED 2026-12-01 on 4 cores: one group alone peaked at 2.5 GB over the idle host
 const ADMISSION_DIR = join(tmpdir(), "rmd-w1-t15072-shifted-suite-admission");
+/** How long a group waits for memory before it runs anyway. The admission's own default is 45 minutes. OBSERVED
+ *  2026-12-02 (#21416, review-PR21416-1796164691772): on the loaded review host (load 28-49) four of seven group
+ *  proofs never finished inside the reviewer's 180 s per-proof limit while the other three passed, which is what a
+ *  45-minute wait for headroom inside a 180 s proof looks like. The wait is a courtesy to parallel copies, never a
+ *  reason for the proof to outlast its own limit. */
+const ADMISSION_WAIT_MS = 20_000;
 
 /** One group, both legs at once: the real-clock child and runSuitesShifted's +7-day batch. */
 async function assertGroupPassesNowAndInSevenDays(group: readonly (typeof LISTED)[number][], k: number): Promise<void> {
@@ -180,7 +186,7 @@ async function assertGroupPassesNowAndInSevenDays(group: readonly (typeof LISTED
   assert.deepEqual([...new Set(read)].sort(), [...group].sort(), "the census opened every suite of the group");
   assert.deepEqual(group.filter((file) => (census.populationByFile[file] ?? 0) > 0), [], `group ${k} holds no counted stamp`);
   mkdirSync(ADMISSION_DIR, { recursive: true });
-  const admission = await admitStaticWorkAsync(`test:W1-T15072 shifted suites group ${k}`, { memoryBytes: RUN_PEAK_BYTES, dir: ADMISSION_DIR, log: () => {} });
+  const admission = await admitStaticWorkAsync(`test:W1-T15072 shifted suites group ${k}`, { memoryBytes: RUN_PEAK_BYTES, dir: ADMISSION_DIR, waitBoundMs: ADMISSION_WAIT_MS, log: () => {} });
   let real: Awaited<ReturnType<typeof realClockRun>>;
   let results: ReturnType<typeof runSuitesShifted>;
   try {
