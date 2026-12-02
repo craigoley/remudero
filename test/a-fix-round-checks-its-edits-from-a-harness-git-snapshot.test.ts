@@ -637,7 +637,7 @@ for (const line of fs.readFileSync(0, "utf8").split("\\n")) {
   assert.equal(existsSync(claimPath), false);
 }
 
-test("inherited census baseline drift refreshes before another fix worker through production runTask", async t => {
+test("W1-T15637 criterion 1: inherited census baseline drift refreshes before another fix worker through production runTask", async t => {
   await productionCensusCaller(t);
 });
 
