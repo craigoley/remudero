@@ -155,3 +155,43 @@ for (const [mode, run] of Object.entries(runners)) {
     assert.equal(typeof row.ledger_write_error, "string");
   });
 }
+
+for (const [mode, run] of Object.entries(runners)) {
+  test(`W1-T15752 criterion 1: another checkout of the same repository reads the stored dates, another repository does not (${mode})`, async (t) => {
+    const f = fixture(t);
+    f.repo.git("remote", "add", "origin", "https://reader:not-a-real-secret@example.invalid/owner/repo.git");
+    // Inside the fixture, so removing the fixture removes this worktree too (W1-T5625).
+    const other = join(f.repo.dir, "second-checkout");
+    f.repo.git("worktree", "add", "--quiet", "--detach", other, "HEAD");
+    const cold = await run(f.opts);
+    assert.equal(f.metrics().at(-1)!.git_lookups, 5);
+    assert.ok(!readFileSync(f.store, "utf8").includes("not-a-real-secret"), "a remote's credential is never stored");
+    const moved = await run({ ...f.opts, cwd: other, checkoutDir: other });
+    assert.equal(f.metrics().at(-1)!.git_lookups, 0, "a second checkout of the same repository re-walks nothing");
+    assert.equal(f.metrics().at(-1)!.kept_dates_read, 5);
+    assert.equal(f.metrics().at(-1)!.store_read_error, undefined);
+    assert.deepEqual(
+      moved.adoptionReport!.findings.map((finding) => finding.shippedAt),
+      cold.adoptionReport!.findings.map((finding) => finding.shippedAt),
+    );
+    f.repo.git("remote", "set-url", "origin", "https://example.invalid/owner/another-repo.git");
+    await run(f.opts);
+    assert.equal(f.metrics().at(-1)!.git_lookups, 5, "another repository's dates are never read as this one's");
+    assert.match(String(f.metrics().at(-1)!.store_read_error), /another checkout/);
+  });
+}
+
+test("W1-T15752: a checkout whose git config cannot be read keeps the checkout path as its store identity", async (t) => {
+  const f = fixture(t);
+  const odd = join(f.repo.dir, "odd-checkout");
+  mkdirSync(join(odd, "src/lib"), { recursive: true });
+  writeFileSync(join(odd, "src/lib/lonely.ts"), "export function first() { return 1; }\n");
+  writeFileSync(join(odd, "not-a-dir"), "plain file\n");
+  // Its gitdir is a regular file, so reading `<gitdir>/commondir` fails with ENOTDIR, not ENOENT.
+  writeFileSync(join(odd, ".git"), "gitdir: not-a-dir\n");
+  await runMeasurementCadenceReport({ ...f.opts, cwd: odd, checkoutDir: odd });
+  const stored = f.readStore();
+  assert.equal(stored.checkoutDir, odd);
+  assert.equal(stored.repository, undefined, "an unreadable config names no repository");
+  assert.equal(f.metrics().at(-1)!.store_read_error, undefined);
+});

@@ -6,7 +6,7 @@ import { setPriority as osSetPriority } from "node:os";
 import { promisify } from "node:util";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { getHeapStatistics } from "node:v8";
-import { basename, dirname, join, posix, relative } from "node:path";
+import { basename, dirname, join, posix, relative, resolve } from "node:path";
 import { writeAtomic } from "./fs-race-safe.js";
 import { daemonGitCredentialSocketPath } from "./secret-boundary.js";
 import { socketHelperCommand } from "./worktree-git.js";
@@ -634,13 +634,39 @@ async function defaultAdoptionShipDateAsync(checkoutDir: string, file: string, n
     const { stdout } = await execFileAsync("git", adoptionShipDateArgs(file, needle), { cwd: checkoutDir, encoding: "utf8", maxBuffer: 1 << 24 });
     return oldestAdoptionShipDate(stdout);
   } catch {
-    // "unknown" IS the reason-carrying value here: the finding stands, only its date is unread —
-    // the same answer defaultAdoptionShipDate gives, so the report stays byte-identical.
+    // "unknown" carries the reason, as defaultAdoptionShipDate's does: the date is unread.
     return "unknown";
   }
 }
 
 const adoptionShipDateKey = (file: string, needle?: string) => JSON.stringify([file, needle ?? null]);
+
+function readGitFile(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EISDIR" || code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+/** The origin URL, read from git config with no spawn: slots share it (W1-T15752). */
+function adoptionRepositoryIdentity(checkoutDir: string): string | undefined {
+  try {
+    let gitDir = join(checkoutDir, ".git");
+    const pointer = /^gitdir:\s*(.+)$/m.exec(readGitFile(gitDir) ?? "");
+    if (pointer) gitDir = resolve(checkoutDir, pointer[1].trim());
+    const common = readGitFile(join(gitDir, "commondir"));
+    if (common !== undefined) gitDir = resolve(gitDir, common.trim());
+    const config = readFileSync(join(gitDir, "config"), "utf8");
+    const origin = /^\[remote "origin"\][^\[]*?^\s*url\s*=\s*(.+)$/m.exec(config);
+    return origin ? origin[1].trim().replace(/^([a-z+]+:\/\/)[^@/]*@/i, "$1").replace(/\.git$/, "") : undefined;
+  } catch {
+    // No config: fall back to the checkout path.
+    return undefined;
+  }
+}
 
 /** Immutable history answers only; deleting this best-effort store rebuilds it after a rewrite. */
 function adoptionShipDateStore(opts: MeasurementCadenceReportOpts, checkoutDir: string) {
@@ -652,10 +678,18 @@ function adoptionShipDateStore(opts: MeasurementCadenceReportOpts, checkoutDir: 
     store_read_error: undefined as string | undefined,
     store_write_error: undefined as string | undefined,
   };
+  const repository = adoptionRepositoryIdentity(checkoutDir);
   try {
     const raw = JSON.parse(readFileSync(path, "utf8"));
-    if (raw?.version !== 1 || raw.checkoutDir !== checkoutDir || !Array.isArray(raw.dates)) {
-      throw new Error("invalid ship-date store shape or checkout");
+    if (raw?.version !== 1 || !Array.isArray(raw.dates)) throw new Error("invalid ship-date store shape");
+    const sameRepository = repository !== undefined && typeof raw.repository === "string"
+      ? raw.repository === repository
+      : raw.checkoutDir === checkoutDir;
+    if (!sameRepository) {
+      throw new Error(
+        `ship-date store is for another checkout (stored ${JSON.stringify({ repository: raw.repository, checkoutDir: raw.checkoutDir })}, ` +
+        `this ${JSON.stringify({ repository, checkoutDir })})`,
+      );
     }
     for (const entry of raw.dates) {
       if (!Array.isArray(entry) || entry.length !== 3 || typeof entry[0] !== "string" ||
@@ -699,7 +733,7 @@ function adoptionShipDateStore(opts: MeasurementCadenceReportOpts, checkoutDir: 
       // The checkout can move during an async pass; prune again before publishing.
       const entries = [...dates.values()].filter(([file]) => existsSync(join(checkoutDir, file)));
       try {
-        writeAtomic(path, JSON.stringify({ version: 1, checkoutDir, dates: entries }));
+        writeAtomic(path, JSON.stringify({ version: 1, checkoutDir, ...(repository ? { repository } : {}), dates: entries }));
       } catch (error) {
         const reason = String(error);
         row.store_write_error = reason;
