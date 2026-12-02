@@ -1,0 +1,181 @@
+import assert from "node:assert/strict";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { appendLedger } from "#src/lib/ledger.js";
+import { reviewDecisionDigest } from "#src/lib/review.js";
+import { reviewerDurationTail } from "#src/lib/reviewer-duration-tail.js";
+import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
+import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
+import { withheldEvaluatorsForInput, reviewWithheldLadder } from "#src/lib/sweep.js";
+import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+import { runReview } from "#test/helpers/run-task-test.js";
+
+const PR_URL = "https://github.com/acme/remudero/pull/14038";
+const MOUNT = { model: "requested-model", effort: "high", maxTurns: 11, contextBudget: 120_000 } as const;
+const ROUTED = "codex-route";
+const IDLE_BOUND = 55_000;
+const REASON = "reviewer-duration-tail";
+
+function durationRow(worker_duration_ms: number, routed_model = ROUTED) {
+  return { step: "review.reviewer", subtype: "success", verdict: "success", routed_model, worker_duration_ms };
+}
+
+test("W1-T14038 criterion 1: the routed model's successful durations set its own three-sigma bound", () => {
+  const successful = [80, 90, 110, 120, 5000].map(ms => durationRow(ms));
+  const supplied = [...successful,
+    ...[900, 1000, 1000, 1100].map(ms => durationRow(ms, "other")),
+    { ...durationRow(1), subtype: "error_codex" },
+    { ...durationRow(1), verdict: "usage_refused" },
+    { ...durationRow(1), worker_exit: "signal" },
+    { ...durationRow(1), step: "review.reviewer.rerun" },
+    { ...durationRow(1), worker_duration_ms: "1" }, durationRow(Infinity), durationRow(-1),
+  ];
+  assert.ok(Math.abs(reviewerDurationTail(supplied, ROUTED)! - (110 + 3 * 1.4826 * 20)) < 1e-9);
+  assert.equal(reviewerDurationTail(supplied, "other"), 1000 + 3 * 1.4826 * 50);
+  assert.equal(reviewerDurationTail(supplied, "absent"), undefined);
+  assert.equal(reviewerDurationTail(successful.slice(0, 3), ROUTED), undefined);
+});
+
+type Sample = { ms: number; routedModel?: string; signal?: boolean; rejectOnAbort?: boolean };
+
+async function review(t: TestContext, samples: Sample[], { missingProof = false, withPriorWithhold = false } = {}) {
+  const repo = gitRepo({ scope: t, kind: "reviewer-duration-tail" });
+  mkdirSync(join(repo.dir, "src"));
+  writeFileSync(join(repo.dir, "src/marker.ts"), "export const READY = true;\n");
+  repo.git("add", "src/marker.ts");
+  repo.git("commit", "-qm", "fixture source");
+  const headSha = repo.git("rev-parse", "HEAD");
+  const accept = [{ claim: "the marker is present", proof: `grep: ${missingProof ? "MISSING" : "READY"} in src/marker.ts` }];
+  const task = { id: "W1-T1", files: ["src/marker.ts"], acceptance: accept, risk: "low" as const, budget_usd: 0.5 };
+  const diff = "diff --git a/src/marker.ts b/src/marker.ts\n--- /dev/null\n+++ b/src/marker.ts\n@@ -0,0 +1 @@\n+export const READY = true;\n";
+  let report = "";
+  for (let n = 0; n < 1000; n++) {
+    const candidate = `the marker is present (${n})`;
+    const digest = reviewDecisionDigest({ headSha, diff, report: candidate, body: candidate, acceptance: accept, declaredFiles: task.files });
+    if (!shadowJudgeSampled(`review:${PR_URL}:${headSha}:${requiredSemanticDecisionDigest(digest, true)}`)) { report = candidate; break; }
+  }
+  assert.ok(report);
+  const ledgerPath = join(repo.dir, ".git", "ledger.ndjson");
+  const history = [
+    ...[100, 100, 100, 100].map(ms => durationRow(ms)),
+    ...[700, 700, 700, 700].map(ms => durationRow(ms, MOUNT.model)),
+    ...[20, 20, 20].map(ms => durationRow(ms, "sparse-route")),
+  ];
+  writeFileSync(ledgerPath, history.map(row => JSON.stringify(row)).join("\n") + "\n");
+  const shim = ghShim([{ when: "pulls/14038", stdout: JSON.stringify({ number: 14038, state: "open", body: report,
+    head: { ref: "fixture", sha: headSha }, html_url: PR_URL }) }, { when: "pr diff", stdout: diff },
+  { when: "/statuses?", stdout: "[[]]" }, { when: "api", stdout: "{}" }]);
+  const previousPath = process.env.PATH;
+  const rows: Record<string, unknown>[] = [];
+  const spawns: SpawnWorkerArgs[] = [];
+  const aborted: number[] = [];
+  let clockStart: number | undefined;
+  try {
+    process.env.PATH = `${shim.dir}:${previousPath ?? ""}`;
+    const verdict = await runReview({ owner: "acme", repo: "remudero", prUrl: PR_URL, task, report,
+      settingsFile: join(repo.dir, "settings.json"), config: { root: repo.dir, claudeBin: "/unused" } as never,
+      requireSemanticReview: true, headCheckoutDir: repo.dir, ledgerPath, runId: "duration-fixture",
+      log: (step, fields = {}) => {
+        const row = { step, run_id: "duration-fixture", task_id: task.id, ...fields };
+        rows.push(row);
+        appendLedger(ledgerPath, row);
+      },
+      say: () => {}, account: result => result, reviewerMount: MOUNT, budgetUsd: 0.5, reviewerClockBoundMs: IDLE_BOUND,
+      reviewerSpawnWorker: async (args) => {
+        if (clockStart === undefined) {
+          clockStart = Date.now();
+          t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: clockStart });
+        }
+        const index = spawns.push(args) - 1;
+        const sample = samples[index];
+        if (!sample) throw new Error(`unexpected fixture spawn ${index}`);
+        const model = sample.routedModel ?? ROUTED;
+        args.signal?.addEventListener("abort", () => aborted.push(index), { once: true });
+        args.onSelectionAssignment?.({ version: 1, id: `fixture-${index}`, phase: "pre-execution",
+          requested: { model: MOUNT.model, effort: MOUNT.effort, maxTurns: MOUNT.maxTurns },
+          selected: { provider: "codex", model, effort: "high" },
+          routing: { mode: "multi-provider", policy: { preference: "automatic", reservePercent: 5, provenance: "default" } },
+          candidates: [] });
+        t.mock.timers.tick(sample.ms);
+        if (args.signal?.aborted && sample.rejectOnAbort) throw new Error("provider aborted");
+        const signalled = args.signal?.aborted || sample.signal;
+        return { sessionId: `fixture-${index}`, text: "REVIEW_VERDICT 1: PASS", blocks: [], stderr: "",
+          exit: signalled ? { kind: "signal", signal: "SIGTERM" } : { kind: "exit", code: 0 },
+          subtype: signalled ? "error_codex" : "success", isError: signalled === true, apiError: false,
+          numTurns: 1, permissionDenials: [], childEnvKeys: [], model: MOUNT.model, routedModel: model,
+          effort: MOUNT.effort, provider: "codex", costUsd: 0, workerDurationMs: sample.ms,
+          tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [], qualitySuspect: false } as WorkerResult;
+      },
+      readReviewReuseFacts: () => undefined, disarm: () => "not-armed", arm: () => "ledger-refused",
+    });
+    const incomplete = rows.filter(row => row.step === "review.semantic_incomplete");
+    const stopped = rows.filter(row => row.step === "review.reviewer.tail_stopped");
+    const posted = rows.filter(row => row.step === "review.posted");
+    const ladderInput = { prUrl: PR_URL, headSha, reviewInputDigest: incomplete[0]?.review_input_digest as string | undefined };
+    const prior = withPriorWithhold && incomplete.length > 0
+      ? [{ ...incomplete[0], run_id: "prior-withheld", reason: "required-semantic-error_codex" }] : [];
+    return { verdict, spawns, aborted, incomplete, stopped, posted, rows,
+      withheld: withheldEvaluatorsForInput(ladderInput, rows).attempts,
+      ladder: reviewWithheldLadder(ladderInput, [...prior, ...rows]) };
+  } finally {
+    if (clockStart !== undefined) t.mock.timers.reset();
+    process.env.PATH = previousPath;
+    rmSync(shim.dir, { recursive: true, force: true });
+  }
+}
+
+test("W1-T14038 criterion 2: a timed-out routed evaluator is withheld and enters the provider exclusion ladder", async (t) => {
+  const result = await review(t, [{ ms: 101 }], { withPriorWithhold: true });
+  assert.deepEqual(result.aborted, [0]);
+  assert.equal(result.spawns.length, 1, "the tail abort does not trigger the signal retry");
+  assert.equal(result.verdict.verdictWithheld, REASON);
+  assert.equal(result.incomplete.length, 1);
+  assert.equal(result.stopped.length, 1);
+  assert.equal(result.incomplete[0]?.pr_url, PR_URL);
+  assert.equal(result.stopped[0]?.run_id, result.incomplete[0]?.run_id);
+  assert.equal(typeof result.incomplete[0]?.review_input_digest, "string");
+  for (const row of [...result.incomplete, ...result.stopped]) {
+    assert.deepEqual([row.reason, row.provider, row.routed_model, row.bound_ms, row.observed_duration_ms],
+      [REASON, "codex", ROUTED, 100, 101]);
+  }
+  assert.equal(result.posted.length, 0);
+  assert.deepEqual(result.withheld, [{ runId: "duration-fixture", provider: "codex", routedModel: ROUTED, cause: REASON }]);
+  assert.deepEqual(result.ladder?.excludeProviders, ["codex"]);
+});
+
+test("W1-T14038 criterion 3: a stopped reviewer leaves a deterministic failure terminal and completed reviews retain their verdicts", async (t) => {
+  const stopped = await review(t, [{ ms: 101, rejectOnAbort: true }], { missingProof: true });
+  assert.equal(stopped.incomplete[0]?.reason, REASON);
+  assert.equal(stopped.stopped.length, 1);
+  assert.equal(stopped.verdict.state, "failure");
+  assert.deepEqual(stopped.posted.map(row => row.state), ["failure"]);
+  for (const sample of [{ ms: 100 }, { ms: 101, routedModel: "sparse-route" }]) {
+    const completed = await review(t, [sample]);
+    assert.equal(completed.verdict.state, "success");
+    assert.equal(completed.verdict.reviewerOutcome, "success");
+    assert.deepEqual(completed.posted.map(row => row.state), ["success"]);
+    assert.deepEqual([...completed.aborted, ...completed.incomplete, ...completed.stopped], []);
+  }
+});
+
+test("W1-T14038 criterion 4: an in-tail signal still retries with the same prompt, mount and idle watchdog", async (t) => {
+  const result = await review(t, [{ ms: 80, signal: true }, { ms: 100 }]);
+  assert.equal(result.verdict.state, "success");
+  assert.equal(result.verdict.reviewerOutcome, "success");
+  assert.deepEqual(result.aborted, []);
+  assert.equal(result.spawns.length, 2);
+  const [first, retry] = result.spawns;
+  assert.ok(first!.prompt.includes("REVIEW_VERDICT <n>: PASS"));
+  for (const spawn of [first!, retry!]) {
+    assert.deepEqual([spawn.model, spawn.effort, spawn.maxTurns, spawn.clockBound, spawn.prompt, spawn.resumeSessionId],
+      [MOUNT.model, MOUNT.effort, MOUNT.maxTurns, { boundMs: IDLE_BOUND }, first!.prompt, undefined]);
+  }
+  assert.equal(result.rows.filter(row => row.step === "review.reviewer.rerun").length, 1);
+  const stoppedRetry = await review(t, [{ ms: 80, signal: true }, { ms: 101 }]);
+  assert.deepEqual(stoppedRetry.aborted, [1]);
+  assert.equal(stoppedRetry.spawns.length, 2);
+  assert.equal(stoppedRetry.stopped[0]?.selection_assignment_id, "fixture-1");
+});

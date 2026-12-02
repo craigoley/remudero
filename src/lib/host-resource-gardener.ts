@@ -46,10 +46,10 @@ const DAY_MS = 24 * HOUR_MS;
 export const SAMPLE_RETENTION_MS = 14 * DAY_MS;
 /** The projection windows tried shortest first (hours), and the fewest points a fit may rest on. */
 const WINDOWS_HOURS = [6, 12, 24, 48, 96, 168] as const;
-const MIN_POINTS = 4;
+export const MIN_POINTS = 4;
 const MAX_POINTS = 200;
 /** A window is accepted once the fitted change across it stands this many noise-sigmas above the noise. */
-const SIGNAL_SIGMAS = 3;
+export const SIGNAL_SIGMAS = 3;
 /** "Inside the next few janitor passes". */
 export const NEAR_PASSES = 3;
 /** The cadence assumed until two janitor passes have been seen, and its bounds (hours). */
