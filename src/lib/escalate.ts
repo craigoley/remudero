@@ -29,6 +29,7 @@ import { resolveRiskJudgeMount } from "./risk-judge.js";
 import { inferOperatorPresence, learnLeaseMs, replyLatenciesMs } from "./presence.js";
 import type { WriteTier } from "./service.js";
 import {
+  FLEET_ANSWER_DIRECTIVES,
   takeAutoResolve,
   triageEscalation,
   type EscalationTriageMode,
@@ -154,6 +155,8 @@ export interface Escalation {
   /** W1-T2498: inaction consequence; missing is annotated, never held. Explicit `null` counts as
    *  present (docs/operator-message-standard.md); see withExplicitConsequence for normalization. */
   consequence?: string | null;
+  /** W1-T15393: set by the sweep only when an answer would re-arm this PR's fix rung; offers the judge `answer`. */
+  answerable?: "fix-constraint";
 }
 
 /** W1-T2498: project existing fields onto checkOperatorMessage's four presence slots.
@@ -685,18 +688,13 @@ export const FLEET_NOTICE_LABEL = "fleet-notice";
 
 // ── OPERATOR PRESENCE (P34 clause (e), MASTER-PLAN §7B/§4; ratified round iii) ──────────────
 //
-// INVARIANT: this flag keys escalation DELIVERY only, never dispatch. It answers one question —
-// does a MANUAL/HARD_STOP escalation page the operator now (ATTENDED), or batch into the W1-T163
-// recap for an async verdict (AWAY)? Either way `escalate()` opens the issue and ledgers
-// `escalation.issue_opened` UNCONDITIONALLY, and away mode changes only whether the caller pings.
-// TRAP: reading this from any dispatch decision would resurrect the presence×risk matrix round iii
-// killed. FALSIFIER: test/away-mode-delivery.test.ts.
-// Why: the round-iii ratification that killed the dispatch matrix (P34) — docs/forensics/escalate.md.
-//
-// W1-T4674: the flag is still the OVERRIDE, but with no flag set, presenceMode() no longer
-// assumes attended — it infers from the operator's own recent activity (src/lib/presence.ts),
-// so an operator who forgot to flip the flag still reads away once they've gone quiet long enough.
-// FALSIFIER: test/presence-is-inferred-from-activity.test.ts.
+// INVARIANT: this flag keys escalation DELIVERY only, never dispatch: a MANUAL/HARD_STOP escalation
+// pages now (ATTENDED) or batches into the W1-T163 recap (AWAY). `escalate()` opens the issue and
+// ledgers `escalation.issue_opened` either way. TRAP: a dispatch decision reading it resurrects the
+// presence×risk matrix round iii killed. FALSIFIER: test/away-mode-delivery.test.ts.
+// W1-T4674: the flag overrides; unset, presenceMode() infers from recent operator activity
+// (src/lib/presence.ts). FALSIFIER: test/presence-is-inferred-from-activity.test.ts.
+// Why: docs/forensics/escalate.md.
 
 export type PresenceMode = "attended" | "away";
 
@@ -736,15 +734,11 @@ export function deliversRealtime(root: string): boolean {
 
 // ── A DEFAULT ANSWER, LEDGERED AND UNDOABLE (W1-T4675, MASTER-PLAN §4) ──────────────────────
 //
-// `e.recommendation` already names the machine's default (§4); nothing ACTED on it, so a
-// QUESTION nobody answered sat open forever. Once a QUESTION-shaped escalation ({@link
-// classifyAsk} — an ACTION has no "default" to fall back to) has been SEEN and an ADAPTIVE
-// WINDOW passes unanswered, the fleet takes the recommendation as the answer, ledgered with
-// origin `"default"`, reversible by one {@link undoDefaultAnswer} call. MANUAL/HARD_STOP never
-// auto-default (design iii), checked BEFORE the question/action split. The window is LEARNED
-// (design ii), reusing presence.ts's own reply-latency lease rather than a second computation —
-// its doc names this task as the sibling reader. This module carries no state: "seen" is a read
-// mark the caller supplies. Why: docs/forensics/escalate.md.
+// A QUESTION-shaped escalation ({@link classifyAsk}) that was SEEN and stayed unanswered past an
+// ADAPTIVE window takes `e.recommendation` as its answer, ledgered with origin `"default"` and
+// reversible by {@link undoDefaultAnswer}. MANUAL/HARD_STOP never auto-default, checked before the
+// question/action split. The window reuses presence.ts's reply-latency lease. "Seen" is a read mark
+// the caller supplies; this module keeps no state. Why: docs/forensics/escalate.md.
 
 const NEVER_AUTO_DEFAULT_CLASSES: ReadonlySet<EscalationClass> = new Set(["MANUAL", "HARD_STOP"]);
 
@@ -837,22 +831,16 @@ export function undoDefaultAnswer(answer: AppliedDefaultAnswer, deps: EscalateDe
 
 // ── RESIDUAL ESCALATION JUDGE (W1-T349, MASTER-PLAN §4B) ───────────────────────────────────
 //
-// Routing-only, downstream of the deterministic stack: the reconciler retires most volume by
-// watching a referenced PR resolve, and this judge is for the RESIDUE it cannot see. It reads the
-// full typed {@link Escalation} at the one choke point every producer crosses ({@link escalate}).
-//
-// THE ASYMMETRY THAT GOVERNS EVERYTHING HERE is the mirror of risk-judge.ts's. There a false
-// positive is the costly direction, so an unreadable verdict fails CLOSED. Here a false NEGATIVE —
-// demoting something the operator needed — hides work he cannot know to look for, while a false
-// positive costs him one skim. So this judge may only DEMOTE, and {@link judgeEscalation} fails
-// OPEN to `deliver` on every unreadable-verdict path. It never runs on a duplicate, and never at
-// all for MANUAL/GRILL: {@link isEscalationJudgeExempt} is checked BEFORE the judge dependency is
-// called, so an exempt class is delivered by never being asked.
-// Why: the residue this judge exists for, and its polarity (W1-T349) — docs/forensics/escalate.md.
+// Routing only, for the residue the reconciler cannot retire; it reads the full {@link Escalation}
+// at the one choke point, {@link escalate}. POLARITY: demoting what the operator needed hides work,
+// so this judge may only DEMOTE and {@link judgeEscalation} fails OPEN to `deliver` on every
+// unreadable verdict. It never runs on a duplicate, and {@link isEscalationJudgeExempt} is checked
+// before the judge is called, so MANUAL/GRILL are delivered by never being asked.
+// Why: docs/forensics/escalate.md.
 
-/** What {@link judgeEscalation} decides for one escalation. Demote-only by construction — there
- *  is no third value that could mean "drop"; the type itself cannot express suppression. */
-export type EscalationJudgeDecision = "demote" | "deliver";
+/** What {@link judgeEscalation} decides. No value means "drop". W1-T15393: `answer` only for an answerable
+ *  escalation, whose issue still opens as a fleet notice. */
+export type EscalationJudgeDecision = "demote" | "deliver" | "answer";
 
 /** The step {@link escalateWithJudge} writes for EVERY judged escalation, both arms — proving the
  *  judge had NEVER run took three reads because no such row existed. READER: the operator, and
@@ -869,6 +857,8 @@ export const ESCALATION_TRIAGED_STEP = "escalation.triaged";
 export interface EscalationJudgeVerdict {
   decision: EscalationJudgeDecision;
   reason: string;
+  /** W1-T15393: the fleet directive id; present only on `answer`. */
+  directive?: string;
 }
 
 /** Classes exempt from judgement ENTIRELY — MANUAL and GRILL are operator-owned by rule. Anything
@@ -910,18 +900,46 @@ export function buildEscalationJudgePrompt(e: Escalation): string {
     ``,
     `RECOMMENDATION: ${e.recommendation}`,
     ``,
-    `Decide — exactly one of:`,
-    `  deliver  — this needs the operator's real-time attention now`,
-    `  demote   — this can wait; file it as a fleet notice instead`,
-    ``,
-    `MACHINE-READABLE OUTPUT (required, in addition to any prose): emit exactly one of each of`,
-    `these lines, and nothing else on the line:`,
-    `  ESCALATION_JUDGE_DECISION: <deliver|demote>`,
-    `  ESCALATION_JUDGE_REASON: <one concrete, specific reason — this becomes the first comment`,
-    `    on the issue if demoted>`,
+    ...(e.answerable === "fix-constraint" ? FLEET_ANSWER_PROMPT : DELIVER_OR_DEMOTE_PROMPT),
   ];
   return lines.filter((l): l is string => l !== undefined).join("\n");
 }
+
+const DELIVER_OR_DEMOTE_PROMPT: readonly string[] = [
+  `Decide — exactly one of:`,
+  `  deliver  — this needs the operator's real-time attention now`,
+  `  demote   — this can wait; file it as a fleet notice instead`,
+  ``,
+  `MACHINE-READABLE OUTPUT (required, in addition to any prose): emit exactly one of each of`,
+  `these lines, and nothing else on the line:`,
+  `  ESCALATION_JUDGE_DECISION: <deliver|demote>`,
+  `  ESCALATION_JUDGE_REASON: <one concrete, specific reason — this becomes the first comment`,
+  `    on the issue if demoted>`,
+];
+
+/** W1-T15393: `answer` re-arms the fix rung with a fleet directive, as the operator's reply would. */
+const FLEET_ANSWER_PROMPT: readonly string[] = [
+  `This is a pull request's clarification question, and an answer re-arms its fix round. You may`,
+  `ANSWER it yourself when the evidence above shows the next fix round only needs one of the`,
+  `directives below, which keep the contract exactly as written. Never answer when the right move`,
+  `changes the acceptance criteria, a proof, a test or its expectations, a baseline, a bound or any`,
+  `gate, touches security, changes an operator ruling, or needs a product decision: deliver those.`,
+  `If the evidence does not say what to do, deliver. You write no instruction of your own.`,
+  ``,
+  `Decide — exactly one of:`,
+  `  answer   — the next fix round runs with your directive; the issue opens as a fleet notice`,
+  `  deliver  — this needs the operator's real-time attention now`,
+  `  demote   — this can wait; file it as a fleet notice instead`,
+  ``,
+  `MACHINE-READABLE OUTPUT (required, in addition to any prose): emit exactly one of each of`,
+  `these lines, and nothing else on the line:`,
+  `  ESCALATION_JUDGE_DECISION: <answer|deliver|demote>`,
+  `  ESCALATION_JUDGE_REASON: <one concrete, specific reason — this becomes the first comment`,
+  `    on the issue unless delivered>`,
+  `  ESCALATION_JUDGE_DIRECTIVE: <for answer only: ${Object.keys(FLEET_ANSWER_DIRECTIVES).join("|")}>`,
+  ...Object.entries(FLEET_ANSWER_DIRECTIVES).map(([id, text]) => `    ${id} — ${text}`),
+  `  Any other answer is the operator's: deliver it.`,
+];
 
 const VALID_JUDGE_DECISIONS = new Set<EscalationJudgeDecision>(["demote", "deliver"]);
 
@@ -961,19 +979,22 @@ export function escalationJudgeReceiptFields(verdict: EscalationJudgeVerdict): R
 
 /** Parse the judge's `ESCALATION_JUDGE_DECISION`/`ESCALATION_JUDGE_REASON` lines. A missing or
  *  unrecognised decision fails OPEN ({@link FAIL_OPEN_JUDGE_VERDICT} — `deliver`, never `demote`). */
-export function parseEscalationJudgeVerdict(text: string): EscalationJudgeVerdict {
-  return parseEscalationJudgeOutput(text).verdict;
+export function parseEscalationJudgeVerdict(text: string, answerOffered = false): EscalationJudgeVerdict {
+  return parseEscalationJudgeOutput(text, answerOffered).verdict;
 }
 
-function parseEscalationJudgeOutput(text: string): { verdict: EscalationJudgeVerdict; state: EscalationJudgeOutputState } {
+/** W1-T15393: `answer` parses only when offered and with a directive; else it fails open to deliver. */
+function parseEscalationJudgeOutput(text: string, answerOffered = false): { verdict: EscalationJudgeVerdict; state: EscalationJudgeOutputState } {
   const decisionMatch = text.match(/ESCALATION_JUDGE_DECISION:\s*(\w+)/i);
   const decision = decisionMatch?.[1]?.toLowerCase() as EscalationJudgeDecision | undefined;
-  if (!decision || !VALID_JUDGE_DECISIONS.has(decision)) {
+  const directive = text.match(/ESCALATION_JUDGE_DIRECTIVE:[ \t]*(\S+)/i)?.[1]?.toLowerCase();
+  const answered = answerOffered && decision === "answer" && directive !== undefined;
+  if (!decision || (!VALID_JUDGE_DECISIONS.has(decision) && !answered)) {
     return { verdict: { ...FAIL_OPEN_JUDGE_VERDICT }, state: "unparseable" };
   }
   const reasonMatch = text.match(/ESCALATION_JUDGE_REASON:\s*(.+)/i);
   const reason = reasonMatch?.[1]?.trim() || "(no reason stated)";
-  return { verdict: { decision, reason }, state: "accepted" };
+  return { verdict: answered ? { decision, reason, directive } : { decision, reason }, state: "accepted" };
 }
 
 /** Injectable judge dependency — real callers wire this to {@link realEscalationJudge}; tests
@@ -993,7 +1014,9 @@ export async function judgeEscalation(e: Escalation, deps: EscalationJudgeDeps):
   }
   try {
     const verdict = await deps.judge(e);
-    if (!verdict || !VALID_JUDGE_DECISIONS.has(verdict.decision) || typeof verdict.reason !== "string") {
+    const answered = verdict?.decision === "answer" && e.answerable === "fix-constraint" &&
+      typeof verdict.directive === "string" && verdict.directive !== "";
+    if (!verdict || (!VALID_JUDGE_DECISIONS.has(verdict.decision) && !answered) || typeof verdict.reason !== "string") {
       return { ...FAIL_OPEN_JUDGE_VERDICT };
     }
     return verdict;
@@ -1076,7 +1099,7 @@ export function realEscalationJudge(opts: {
       settingsFile: opts.settingsFile,
       spawn: opts.spawn,
     });
-    const parsed = parseEscalationJudgeOutput(result.text);
+    const parsed = parseEscalationJudgeOutput(result.text, e.answerable === "fix-constraint");
     const assignmentId = result.selectionAssignmentId;
     escalationJudgeReceipts.set(parsed.verdict, {
       state: parsed.state, decision: parsed.verdict.decision, runId,
@@ -1399,11 +1422,14 @@ export interface EscalateTriageSettings {
   judge?: EscalationJudgeDeps["judge"];
   /** The reversible executors, keyed by the CLOSED {@link TriageAction} set. Each returns a one-line
    *  account of the effect AND how to undo it; a throw means the action failed → deliver. */
-  execute?: Partial<Record<TriageAction, (e: Escalation) => string | Promise<string>>>;
+  execute?: Partial<Record<TriageAction, (e: Escalation, taken?: TriageActionContext) => string | Promise<string>>>;
   observe?: (e: Escalation, action: TriageAction, effect: string) => string | undefined | Promise<string | undefined>;
   /** Production actions can require an async driver before starting any effect. */
   asyncExecutors?: boolean;
 }
+
+/** W1-T15393: the judge's constraint for `fleet_answer`. */
+export interface TriageActionContext { readonly constraint?: string }
 
 let productionTriage: ((deps: EscalateDeps<AsyncIssueGateway>) => EscalateTriageSettings) | undefined;
 
@@ -1618,9 +1644,10 @@ export function openEscalationStandDownReason(
   currentContractRevision?: string,
   current?: { conflictEvidenceCaptured: boolean; baseSha?: string; conflictRound?: true },
   redCheckNames?: readonly string[],
-  pendingAnswer?: { spent?: true },
+  pendingAnswer?: { spent?: true; fleetAnswered?: true },
 ): { reason: string } | undefined {
-  if (pendingAnswer && !pendingAnswer.spent) return undefined;
+  // W1-T15393: a fleet answer never releases needs-human; that label is the operator's override.
+  if (pendingAnswer && !pendingAnswer.spent && !pendingAnswer.fleetAnswered) return undefined;
   if (!candidate) return undefined; // nothing open on this key — the ordinary path
   // The sweep writes the question immediately after its clarification context paragraph.
   const body = escalationBodyInLegacyOrder(candidate.body ?? "");
@@ -2104,6 +2131,7 @@ function* triageRoute(
       appendLedger(deps.ledgerPath, {
         run_id: deps.runId, task_id: e.taskId, step: ESCALATION_JUDGED_STEP,
         class: e.class, judge_decision: verdict.decision, judge_reason: verdict.reason,
+        ...(verdict.directive === undefined ? {} : { judge_directive: verdict.directive }),
         ...escalationJudgeReceiptFields(verdict),
       });
       outcome = triageEscalation(e, evidence, verdict);
@@ -2119,6 +2147,7 @@ function* triageRoute(
     triage_mode: mode,
     triage_outcome: outcome.kind,
     ...(outcome.kind === "auto_resolve" ? { triage_action: outcome.action } : {}),
+    ...("constraint" in outcome ? { triage_constraint: outcome.constraint } : {}),
     triage_decided_by: outcome.decidedBy,
     triage_reason: outcome.reason,
   });
@@ -2156,7 +2185,7 @@ function* triageRoute(
   let effect: string;
   if (awaited) awaited.ran = true;
   try {
-    effect = yield* step(() => execute(e));
+    effect = yield* step(() => execute(e, "constraint" in outcome ? { constraint: outcome.constraint } : {}));
     if (typeof effect !== "string" || !effect.trim()) throw new Error("executor supplied no effect receipt");
   } catch (err) {
     return deliverBecause(`${action} failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -2372,7 +2401,9 @@ export async function triageExistingEscalation(
   e: Escalation, url: string, deps: EscalateDeps<AsyncIssueGateway>,
   relabel: (url: string, label: string) => void | Promise<void>,
 ): Promise<void> {
-  const route = await runStepsAsync(triageRoute(e, deps, true));
+  // W1-T15393: only a birth is answered, never an issue already in front of the operator.
+  const existing = escalationForExistingIssue(e);
+  const route = await runStepsAsync(triageRoute(existing, deps, true));
   if (route.queueLabel === NEEDS_HUMAN_LABEL) throw new Error("auto-resolve declined; retain needs-human");
   // The executor has succeeded. Persist its stable issue receipt before fallible GitHub writes so
   // a relabel/comment failure cannot make a later stale rejudge execute the same action again.
@@ -2400,6 +2431,12 @@ export async function triageExistingEscalation(
     run_id: deps.runId, task_id: e.taskId, step: "escalation.auto_resolved", issue_url: url,
     triage_action: pending.action, evidence: observed,
   });
+}
+
+/** W1-T15393: answerability is birth-only; a stale rejudge never offers a second answer. */
+export function escalationForExistingIssue(e: Escalation): Escalation {
+  const { answerable: _offeredAtBirthOnly, ...existing } = e;
+  return existing;
 }
 
 /** W1-T15282 — who an escalation assigns and mentions: `config.operatorGithubLogins`, each login once

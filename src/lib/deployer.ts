@@ -466,7 +466,8 @@ export function deriveDrainWait(
   const reads = considered.map((lane): DrainWaitLaneRead => {
     const base = { run_id: lane.runId, ...(lane.taskId ? { task_id: lane.taskId } : {}), age_s: lane.ageS, ...(lane.judged ? { judged: lane.judged } : {}) };
     if (lane.judged === "ended") return { ...base, remaining_s: 0, basis: "ended" };
-    const older = sorted.filter((d) => d >= lane.ageS * 1000);
+    const ageMs = Math.round(lane.ageS * 1000);
+    const older = sorted.filter((d) => d >= ageMs);
     if (older.length === 0) {
       beyond = true;
       return { ...base, remaining_s: fallbackS, basis: "beyond_history" };

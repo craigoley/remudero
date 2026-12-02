@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { workerHomeDir, type Config } from "#src/lib/config.js";
-import { lostWorkerHomeGrants, materializeWorkerHome, perRunWorkerHomeDir, playwrightCacheRelPath } from "#src/lib/worker-home.js";
+import { lostWorkerHomeGrants, materializeWorkerHome, perRunWorkerHomeDir, playwrightCacheRelPath, workerClaudeStoreEnv } from "#src/lib/worker-home.js";
 import { readUsageSnapshot } from "#src/run-task.js";
-import { collectWorkerResult, workerLedgerFields, type WorkerResult } from "#src/lib/worker.js";
+import { collectWorkerResult, createClaudeExecutableCache, spawnWorker, workerLedgerFields, type WorkerResult } from "#src/lib/worker.js";
 
 /** A minimal healthy WorkerResult — every field the projection reads, nothing lost. */
 function baseResult(): WorkerResult {
@@ -50,9 +50,12 @@ function realClaudeWithCredential(realHome: string, token = "tok-live"): string 
   return dir;
 }
 
+/** W1-T15510: off darwin the worker's `.claude` is private and the linked slot is its `projects/`. */
+const SLOT_REL = join(".claude", "projects");
+
 /** POISON the slot exactly as the container did: a real directory where the symlink belongs. */
 function poison(workerHome: string): string {
-  const dir = join(workerHome, ".claude");
+  const dir = join(workerHome, SLOT_REL);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "settings.local.json"), "{}"); // what the CLI itself writes there
   return dir;
@@ -69,13 +72,13 @@ test("a REAL DIRECTORY in the slot is displaced and the grant is restored — th
   assert.equal(lstatSync(poisoned).isDirectory(), true);
   assert.equal(lstatSync(poisoned).isSymbolicLink(), false, "a real directory, not a link");
 
-  const plan = materializeWorkerHome({ workerHome, realHome });
-  const slot = join(workerHome, ".claude");
+  const plan = materializeWorkerHome({ workerHome, realHome, platform: "linux" });
+  const slot = join(workerHome, SLOT_REL);
 
   assert.equal(lstatSync(slot).isSymbolicLink(), true, "the slot is a symlink again");
-  assert.equal(readlinkSync(slot), realClaude, "and it points at the real grant");
+  assert.equal(readlinkSync(slot), join(realClaude, "projects"), "and it points at the real grant");
 
-  const outcome = plan.outcomes?.find((o) => o.relFrom === ".claude");
+  const outcome = plan.outcomes?.find((o) => o.relFrom === SLOT_REL);
   assert.equal(outcome?.state, "displaced", "and the heal is RECORDED, not silent");
   assert.ok(outcome?.displacedTo, "naming where the poisoning went");
   assert.equal(existsSync(outcome!.displacedTo!), true, "which is KEPT, never deleted — it is the only evidence");
@@ -90,30 +93,29 @@ test("a REAL DIRECTORY in the slot is displaced and the grant is restored — th
 
 test("THE TRAP: reading THROUGH the healed slot returns the credential — a symlink that resolves to nothing proves nothing", () => {
   const { workerHome, realHome } = homes();
-  realClaudeWithCredential(realHome, "tok-through-the-link");
+  const realClaude = realClaudeWithCredential(realHome, "tok-through-the-link");
   poison(workerHome);
 
-  // BEFORE: the poisoned slot shadows the real grant — exactly the container's A/B, where the
-  // only difference between a 207-byte cost summary and a full account panel was whether
-  // `.claude/.credentials.json` was reachable from the home the probe constructs.
-  const credThroughSlot = join(workerHome, ".claude", ".credentials.json");
-  assert.equal(existsSync(credThroughSlot), false, "poisoned: the credential is UNREACHABLE from this home");
+  // BEFORE: the poisoned slot shadows the real grant, so a transcript written from this home
+  // would never reach the store a later resume reads.
+  const throughSlot = join(workerHome, SLOT_REL, "p", "s.jsonl");
+  assert.equal(existsSync(join(realClaude, "projects")), false, "poisoned: the store's projects/ is UNREACHABLE");
 
-  materializeWorkerHome({ workerHome, realHome });
+  const plan = materializeWorkerHome({ workerHome, realHome, platform: "linux" });
 
-  // AFTER: a real read through the slot — the filesystem resolving the link, not an assertion
-  // about the link's existence.
-  assert.equal(existsSync(credThroughSlot), true, "healed: the credential is reachable");
-  const parsed = JSON.parse(readFileSync(credThroughSlot, "utf8")) as { token: string; subscriptionType: string };
-  assert.equal(parsed.token, "tok-through-the-link", "and it is the REAL credential, read through the link");
-  assert.equal(parsed.subscriptionType, "max");
-
-  // And a process with HOME redirected here resolves it too — the thing the CLI actually does.
-  const seen = execFileSync(process.execPath, ["-e", "process.stdout.write(require('fs').readFileSync(require('path').join(process.env.HOME,'.claude','.credentials.json'),'utf8'))"], {
-    env: { ...process.env, HOME: workerHome },
+  // AFTER: a real write and read through the slot — the filesystem resolving the link, not an
+  // assertion about the link's existence. W1-T15510: the credential is read from the store the
+  // worker env names, as Claude Code 2.1.330 does with CLAUDE_SECURESTORAGE_CONFIG_DIR.
+  mkdirSync(dirname(throughSlot), { recursive: true });
+  writeFileSync(throughSlot, "{}\n");
+  assert.equal(readFileSync(join(realClaude, "projects", "p", "s.jsonl"), "utf8"), "{}\n", "healed: the transcript lands in the store");
+  const seen = execFileSync(process.execPath, ["-e", "process.stdout.write(require('fs').readFileSync(require('path').join(process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR,'.credentials.json'),'utf8'))"], {
+    env: { ...process.env, HOME: workerHome, ...workerClaudeStoreEnv(plan) },
     encoding: "utf8",
   });
-  assert.match(seen, /tok-through-the-link/, "a child resolving $HOME/.claude reads the real credential");
+  const parsed = JSON.parse(seen) as { token: string; subscriptionType: string };
+  assert.equal(parsed.token, "tok-through-the-link", "a child with the worker env reads the REAL credential");
+  assert.equal(parsed.subscriptionType, "max");
 });
 
 // ── SECOND TRAP: the absent-target skip is correct and must stay silent ──
@@ -121,9 +123,9 @@ test("THE TRAP: reading THROUGH the healed slot returns the credential — a sym
 test("SECOND TRAP: an ABSENT target is still skipped SILENTLY — the mini legitimately lacks several grants", () => {
   const { workerHome, realHome } = homes();
   // No `.claude` in the real home at all: the grant is genuinely unavailable.
-  const plan = materializeWorkerHome({ workerHome, realHome });
+  const plan = materializeWorkerHome({ workerHome, realHome, platform: "linux" });
 
-  const outcome = plan.outcomes?.find((o) => o.relFrom === ".claude");
+  const outcome = plan.outcomes?.find((o) => o.relFrom === SLOT_REL);
   assert.equal(outcome?.state, "absent", "absent is its OWN state, never conflated with failed");
   assert.equal(outcome?.reason, undefined, "and carries no failure reason, because nothing failed");
   assert.equal(existsSync(join(workerHome, ".claude")), false, "nothing is created for an absent grant");
@@ -136,11 +138,11 @@ test("a healthy slot is `linked` on first materialisation and `already` on the s
   const { workerHome, realHome } = homes();
   realClaudeWithCredential(realHome);
 
-  const first = materializeWorkerHome({ workerHome, realHome });
-  assert.equal(first.outcomes?.find((o) => o.relFrom === ".claude")?.state, "linked");
+  const first = materializeWorkerHome({ workerHome, realHome, platform: "linux" });
+  assert.equal(first.outcomes?.find((o) => o.relFrom === SLOT_REL)?.state, "linked");
 
-  const second = materializeWorkerHome({ workerHome, realHome });
-  assert.equal(second.outcomes?.find((o) => o.relFrom === ".claude")?.state, "already", "idempotent, and not re-displaced");
+  const second = materializeWorkerHome({ workerHome, realHome, platform: "linux" });
+  assert.equal(second.outcomes?.find((o) => o.relFrom === SLOT_REL)?.state, "already", "idempotent, and not re-displaced");
 
   // Neither run reports a loss — this is what keeps a per-spawn path from becoming chatty.
   for (const plan of [first, second]) {
@@ -153,13 +155,13 @@ test("a STALE symlink pointing elsewhere is still re-pointed, and reports `linke
   const realClaude = realClaudeWithCredential(realHome);
   const elsewhere = join(realHome, "somewhere-else");
   mkdirSync(elsewhere, { recursive: true });
-  mkdirSync(workerHome, { recursive: true });
-  symlinkSync(elsewhere, join(workerHome, ".claude"));
+  mkdirSync(join(workerHome, ".claude"), { recursive: true });
+  symlinkSync(elsewhere, join(workerHome, SLOT_REL));
 
-  const plan = materializeWorkerHome({ workerHome, realHome });
-  assert.equal(readlinkSync(join(workerHome, ".claude")), realClaude, "re-pointed at the real grant");
+  const plan = materializeWorkerHome({ workerHome, realHome, platform: "linux" });
+  assert.equal(readlinkSync(join(workerHome, SLOT_REL)), join(realClaude, "projects"), "re-pointed at the real grant");
   assert.equal(
-    plan.outcomes?.find((o) => o.relFrom === ".claude")?.state,
+    plan.outcomes?.find((o) => o.relFrom === SLOT_REL)?.state,
     "linked",
     "a stale LINK is ordinary debris, not a displaced directory — the two must not be conflated",
   );
@@ -190,8 +192,8 @@ test("the usage probe reports a DISPLACED grant through its own failure sink, na
   try {
     // Poison the exact home the probe constructs, the way the container's was poisoned.
     const workerHome = perRunWorkerHomeDir(workerHomeDir(config), "usage-probe");
-    mkdirSync(join(workerHome, ".claude"), { recursive: true });
-    writeFileSync(join(workerHome, ".claude", "settings.local.json"), "{}");
+    mkdirSync(join(workerHome, SLOT_REL), { recursive: true });
+    writeFileSync(join(workerHome, SLOT_REL, "settings.local.json"), "{}");
     assert.equal(existsSync(join(realHome, ".claude")), true, "the fixture really has the grant to lose");
 
     const calls: Array<{ stage: string; reason: string }> = [];
@@ -199,7 +201,7 @@ test("the usage probe reports a DISPLACED grant through its own failure sink, na
 
     const grant = calls.find((c) => c.stage === "grant");
     assert.ok(grant, "the lost/healed grant is REPORTED — it was silent, which is why the cause took days");
-    assert.match(grant!.reason, /^\.claude:/, "and names the slot it healed");
+    assert.match(grant!.reason, /^\.claude\/projects:/, "and names the slot it healed");
     assert.match(grant!.reason, /displaced to /, "and where the poisoning went");
 
     // The absent-target grants stay silent — the loud path is for losses only.
@@ -223,7 +225,7 @@ test("a grant that genuinely CANNOT be created reports `failed`, distinct from `
   mkdirSync(join(workerHome, dirname(nested)), { recursive: true });
   chmodSync(join(workerHome, dirname(nested)), 0o500);
   try {
-    const plan = materializeWorkerHome({ workerHome, realHome });
+    const plan = materializeWorkerHome({ workerHome, realHome, platform: "linux" });
     const outcome = plan.outcomes?.find((o) => o.relFrom === nested);
     assert.equal(outcome?.state, "failed", "the target EXISTS and we could not reach it — a loss, not an option");
     assert.ok(outcome?.reason, "carrying the error's own message, never a guess");
@@ -296,4 +298,55 @@ test("lostWorkerHomeGrants reports ONLY losses and heals — an absent grant mus
   assert.deepEqual(lost.map((g) => g.relFrom), ["Library/Keychains/login.keychain-db", ".npmrc"]);
   assert.equal(lost.some((g) => g.state === "absent"), false, "absent is silence, not a loss");
   assert.equal(lost.some((g) => g.state === "linked" || g.state === "already"), false, "nor are the healthy states");
+});
+
+// ── W1-T15510: the private Linux `.claude` reaches the shared credential through the child env ──
+
+test("W1-T15510 criterion 4: a Linux worker spawn and the usage probe carry the store as CLAUDE_SECURESTORAGE_CONFIG_DIR", async () => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-15510-env-"));
+  const realHome = join(root, "operator");
+  const store = join(realHome, ".claude", "fleet-auth", "claude");
+  const credential = JSON.stringify({ claudeAiOauth: { accessToken: "stub", refreshToken: "stub", expiresAt: 4_102_444_800_000 } });
+  mkdirSync(store, { recursive: true });
+  writeFileSync(join(store, ".credentials.json"), credential, { mode: 0o600 });
+  const config = { claudeBin: "/unused", root, dailyCapUsd: 20 } as Config;
+  const previousHome = process.env.HOME;
+  try {
+    process.env.HOME = realHome;
+    let probeEnv: Record<string, string> | undefined;
+    readUsageSnapshot(config, (_bin, _argv, opts) => {
+      probeEnv = opts.env;
+      return "";
+    }, () => {});
+    assert.equal(probeEnv?.CLAUDE_SECURESTORAGE_CONFIG_DIR, store, "the usage probe reads the shared credential");
+
+    let spawnEnv: Record<string, string | undefined> | undefined;
+    await spawnWorker({
+      cwd: root,
+      permissionMode: "bypassPermissions",
+      settingsFile: join(process.cwd(), "settings", "worker.json"),
+      prompt: "credential env fixture",
+      model: "claude-sonnet-4-6",
+      effort: "high",
+      config: config as never,
+      claudeExecutable: {
+        cache: createClaudeExecutableCache(),
+        deps: { env: { RMD_CLAUDE_BIN: "/fake/claude" }, home: root, exists: () => true, which: () => "/fake/claude", canExecute: () => true, locations: [] },
+      },
+      keychain: { platform: "linux", readCredentialFile: () => credential },
+      queryFn: ((params: { options?: { env?: Record<string, string | undefined> } }) => {
+        spawnEnv = params.options?.env;
+        return (async function* () {
+          yield { type: "result", subtype: "success", is_error: false, result: "done", session_id: "s", total_cost_usd: 0, num_turns: 1 };
+        })();
+      }) as never,
+    } as Parameters<typeof spawnWorker>[0]).catch((error: unknown) => error);
+    assert.ok(spawnEnv, "the spawn reached the SDK");
+    assert.equal(spawnEnv.CLAUDE_SECURESTORAGE_CONFIG_DIR, store, "the worker reads and refreshes the shared credential");
+    assert.ok(spawnEnv.HOME?.startsWith(workerHomeDir(config)), "HOME is the per-spawn worker home");
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    rmSync(root, { recursive: true, force: true });
+  }
 });

@@ -418,7 +418,7 @@ import { flowGardenSpec } from "./lib/flow-remedy-gardener.js";
 import { FIX_LANE_WINDOW_MS, fixLaneGardenSpec, readOperatorInterventions, type FixLaneSources, type InterventionRead } from "./lib/fix-lane-gardener.js";
 import { conflictedFilePaths, hotFileGardenSpec, readMainHistory, type HotFileGardenSources } from "./lib/hot-file-gardener.js";
 import {
-  gardenFamilyRecord, ledgerCorpusSpan, machineJudgeFoundWork, machineJudgeInputsAsync, machineJudgePlanSource, mechanicalDecisions, operatorRulingTimes, readOperatorReleaseRecords,
+  gardenFamilyRecord, ledgerCorpusSpan, machineSplitChildJudge, machineJudgeFoundWork, machineJudgeInputsAsync, machineJudgePlanSource, mechanicalDecisions, operatorRulingTimes, readOperatorReleaseRecords,
   recordOperatorRelease, runMachineFilingJudge, unionTaskActivity, type MachineJudgePorts, type MechanicalPort,
 } from "./lib/machine-filing-judge.js";
 import { countRounds, countStepRows, filingEvidenceOf, type SymptomReading } from "./lib/mechanical-rulings.js";
@@ -726,6 +726,7 @@ import {
   realEscalationJudge,
   configureEscalationTriage,
   triageExistingEscalation,
+  escalationForExistingIssue,
   pendingAutoResolveHandoffs,
   retryAutoResolveHandoff,
   applyDefaultAnswer,
@@ -1945,6 +1946,7 @@ import {
 } from "./lib/github-posture.js";
 import { validateWorkerSettingsFile } from "./lib/settings.js";
 import { readCatalogStatusContext, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, classifyGhFailure, createDispatchBreakerCache, deriveStatus, dispatchesWithoutNewOwnedPr, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
+import { fleetAnswerAtHead, recordFleetAnswer } from "./lib/sweep.js";
 import { readyDraftPullRequest, readTaskContractAtHeadViaGit, withCodeqlAlertEvidence, CODE_SCANNING_FALSE_POSITIVE_STEP, DEFAULT_SWEEP_POLICY, decideRedBaseRefresh, isCiHarnessPath, prAddedLinesFromPullFiles, failingSourceFilesFromCiFailures, failingTestFilesFromCiFailures, projectMergedTaskCandidates, actionableGateFailuresFromReasons, armOutcomeArmed, dispatchFixSpent, checkCostGovernor, checkMemoryGovernor, installedSlackReclaim, reclaimBeforeHold, type SlackReclaim, checkQueueGovernor, expeditePastWipHistoryReader, productionFixPressure, deriveQueueGovernorTrailingFlow, isFleetOwnedRunBranch, splitOpenPrOwnership, checksStateFromRollup, checksPendingSinceFromRollup, CI_GATE_CHECK_NAME, supersededRedsNowPassing, dedupeRollupByLatestAttempt, deriveDayCostUsd, deriveDayUnpricedRows, deriveDisposition, diffCoverageReport, fixCeilingInForce, fixDispatchBudget, fixRoundTally, buildFixProgressInput, flakeClaimsForHead, isBlockedCi, listRetirableEscalationIssues, listRetirableEscalationIssuesAsync, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, indexEscalationTriageHistory, type EscalationTriageHistoryReader, type EscalationTriageSlice, logCostGovernorDeferral, logMemoryObservation, logQueueGovernorDeferral, renderClarificationQuestion, renderSweepSummary, type SweepSummary, REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, runCreditBackfill, closedPrFromRef, closedPrLookup, runPrTerminalReconcile, type PrTerminalReconcileSummary, runEscalationReconcile, runStaleEscalationRejudge, buildStaleEscalationRejudgePrompt, type StaleEscalationRejudgeCandidate, runPostFixReverification, runSweep, runSweepLightPass, runLightPassReadyRefresh, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, withFullSweepRepairAdmission, redQualityGateNames, stillRedRequiredNames, terminalStateReason, toQuestionEntry, usableInstrumentEntanglementPaths, type ActionableGateFailure, type ArmedStalledPr, type CiFailure, type ClarificationQuestion, type CostGovernorResult, type EscalationReconcileSummary, type FixClass, type FixDispatchEvidence, type FixOwnerResidue, type FixDispatchSnapshot, type FixSuperseded, type LiveStateResult, type MemoryGovernorResult, type MergeConflictEvidence, type OpenPrView, type PlanScopedFixRoundInput, type ReviewDispatchMode, type ReviewReuseInputs, type RollupCheckEntry, type PostFixReverificationSummary, type ProofDiscriminationEvidence, type QueueGovernorResult, type RedBaseRefreshFacts, type PostReviewStallVerdict, type RepairFilingCapture, type Disposition, type SweepDeps, type SweepPolicy, type UpdateBranchOutcome, type UncreditableHeadReason, ABSENT_REPUSH_CAP, DEFAULT_FIX_CLASSES, buildSweepEffects as buildSweepEffectsFromLib, checkJobId, RATIFIED_BASELINE_RATCHET_REPAIRS, currentPlanIneligibilityReason, defaultSweepGhRun, dispatchFixCatchOutcome, discriminateReviewReuse, discriminateReviewReuseAsync, escalationTaskIdFor, fixDispatchErrorClass, fixDispatchSignalDeath, fixHeadAcceptable, fixRungTaskFor, foreignHeadIsStuck, isDispatchedRunBranch, detectPostReviewStall, isCappedReviewOrphanEscalation, proofDiscriminationEvidenceFromCriteria, type ArmAttemptOutcome, type ArmOutcomeName, type BuildSweepEffectsDeps, type MetadataRepairResult, sweepArmTaskId, uncreditableHeadReason, planOnlyRunBranchReceipts, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, isAdditiveRegistrationChange, type RegistrationChange, repairLadderCommand, trackRepairLadder, riskJudgeHandedOffHead, handedOffHeadJudgmentPool, type HandedOffHeadJudgmentPool, awaitHandedOffHeadJudgments, riskJudgeCodeScanning, hasCapturedMergeConflictEvidence, clearedConflictEscalationCause, type FixRoundBranchClaim, inFlightReviewCount } from "./lib/sweep.js";
 import { sampleDaemonMemory, workerHeapReadings } from "./lib/daemon-memory-telemetry.js";
 import { fixRoundsInFlight, reviewOnlyStandDownReason } from "./lib/sweep.js";
@@ -3162,7 +3164,7 @@ import {
   type PushRunBranchAsyncOpts,
   type Steps,
 } from "./lib/git-push.js";
-import { materializeWorkerHome, perRunWorkerHomeDir, sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync, workerKeychainPaths, type ClaudeCredentialSeedEvent } from "./lib/worker-home.js";
+import { materializeWorkerHome, perRunWorkerHomeDir, sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync, workerClaudeStoreEnv, workerKeychainPaths, type ClaudeCredentialSeedEvent } from "./lib/worker-home.js";
 import { FIX_CASH_TOOLS, FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "./lib/fix-fence.js";
 import { acquireDrainLock, defaultIsPidAlive, DrainLockError, readDrainLock, type DrainLockHandle } from "./lib/drain-lock.js";
 import { asyncGit, checkCliFreshness, checkReviewerCodeFreshnessAsync, checkServiceFreshness, checkServiceFreshnessAsync, daemonFreshnessFromService, reviewerGit, testRunnerOnItsOwnCheckout, type ReviewerCodeFreshness, type SelfSyncDeps } from "./lib/self-sync.js";
@@ -3346,9 +3348,11 @@ export function buildEscalationTriageRuntime(
         const born = [...history].reverse().find((row) => row.task_id === e.taskId && row.triage_subject && row.issue_url);
         const opts = defaultOptions();
         const seenAfterBirth = born && typeof born.ts === "string" && opts.seenAtMs !== undefined && opts.seenAtMs >= Date.parse(born.ts);
+        const fleetAnswer = e.headSha === undefined ? undefined : fleetAnswerAtHead(history, e.taskId, e.headSha);
         return {
           classTier: escalationClassSignal(history, e.class).tier,
           defaultApplies: !!seenAfterBirth && shouldApplyDefault(e, opts).applied,
+          ...(fleetAnswer === undefined ? {} : { fleetAnswerAtHead: fleetAnswer }),
           rekick: { priorRekicks, newFailureSinceLastStrike: e.class === "BLOCKED" && !!e.headSha &&
             !!previousCause && !!e.cause && previousCause !== e.cause },
         };
@@ -3391,6 +3395,7 @@ export function buildEscalationTriageRuntime(
           }
           return `one dispatch requested for ${e.taskId}; clear its kick marker to undo`;
         },
+        fleet_answer: (e, taken) => recordFleetAnswer(e, taken?.constraint, deps),
         apply_default: (e) => {
           const result = applyDefaultAnswer(e, defaultOptions(), deps as EscalateDeps);
           if (!result.applied || !result.answer) throw new Error("default no longer applies");
@@ -3411,6 +3416,7 @@ export function buildEscalationTriageRuntime(
     };
   }, { refresh });
 }
+
 
 /**
  * W1-T9406: a pass driver's refresh of the triage evidence slice, loading its new rotations off the loop before the
@@ -16256,18 +16262,22 @@ export function callerSweepCommand(
  *  `machineAuthorVerifyViolation` refuses at `verify: auto`. The command stages the linter-checked
  *  bytes outside its checkout and uses the same gated landing bridge as the scheduled rung, so a
  *  manual inspection cannot leave a daemon checkout unable to refresh. */
+async function readTaskIdDestinationForMinter(checks: TaskIdDestinationChecks): Promise<{
+  destinationSnapshot: TaskIdDestinationSnapshot | null; destinationFailure?: string;
+}> {
+  try {
+    return { destinationSnapshot: (await taskIdDestinationSnapshot(checks)) ?? null };
+  } catch (error) {
+    // Report-only paths can continue; any reservation refuses with this cause.
+    return { destinationSnapshot: null, destinationFailure: taskIdDestinationFailureReason(error) };
+  }
+}
+
 /** The production CLI awaits its new source reads; the report/landing API stays synchronous. */
 export async function ciLearningCommandWithDestination(
   rest: string[], checks: TaskIdDestinationChecks = {}, command: typeof ciLearningCommand = ciLearningCommand,
 ): Promise<number> {
-  let destinationSnapshot: TaskIdDestinationSnapshot | null = null;
-  let destinationFailure: string | undefined;
-  try { destinationSnapshot = (await taskIdDestinationSnapshot(checks)) ?? null; }
-  catch (error) {
-    const reason = taskIdDestinationFailureReason(error);
-    destinationFailure = reason; // Report-only/deduplicated paths do not mint; a real mint refuses this cause.
-  }
-  return command(rest, { destinationSnapshot, destinationFailure });
+  return command(rest, await readTaskIdDestinationForMinter(checks));
 }
 
 export function ciLearningCommand(
@@ -16459,6 +16469,16 @@ export function ciLearningPlanOrigins(root: string): string[] {
     console.error("rmd ci-learning: the plan could not be read for already-filed findings — proceeding without it");
     return [];
   }
+}
+
+/** Prepare the plan destination's id population before a garden calls its synchronous minter. */
+export async function prepareGardenTaskIdMinter(
+  root: string,
+  log: Parameters<typeof ciLearningTaskIdMinter>[1],
+  checks: TaskIdDestinationChecks,
+  opts: Parameters<typeof ciLearningTaskIdMinter>[3],
+): Promise<ReturnType<typeof ciLearningTaskIdMinter>> {
+  return ciLearningTaskIdMinter(root, log, undefined, { ...opts, ...await readTaskIdDestinationForMinter(checks) });
 }
 
 const gardenMintBudgets = new Map<string, GardenMintBudget>();
@@ -25829,11 +25849,15 @@ function prepareUsageProbeEnv(config: Config, onUnreadable: UsageProbeFailureSin
     else if (g.state === "displaced") onUnreadable("grant", `${g.relFrom}: real directory displaced to ${g.displacedTo}`);
   }
 
-  return buildWorkerEnv({}, process.env, {
-    zdotdir: workerZdotdir(config),
-    shell: workerShell(config),
-    home: workerHome,
-  });
+  return {
+    ...buildWorkerEnv({}, process.env, {
+      zdotdir: workerZdotdir(config),
+      shell: workerShell(config),
+      home: workerHome,
+    }),
+    // W1-T15510: the probe's `.claude` is private off darwin; its credential stays in the shared store.
+    ...workerClaudeStoreEnv(home),
+  };
 }
 
 export function readUsageSnapshot(
@@ -29719,7 +29743,11 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       const judge = issueRevalidationRunTaskPorts({ owner, repo, repoRoot, stateDir, log });
       // W1-T14882: the plan case's ops source; its sealed landing records each redesign record's own outcome.
       const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log, landTaskFiles: redesignOpsLandTaskFiles(log, undefined, { codeRoot: repoRoot }) });
-      const pass = gardenPass(redesignGardenSpec(redesignDeps, { judgeText: (prompt) => judge.judgeText(prompt, 0) }, ops), redesignDeps);
+      // W1-T15406: a split's children take ids reserved against the ops landing's branch.
+      const risk = productionMachineFilingJudgePorts({ repoRoot, stateDir, worktreesRoot: worktreesDir(config), owner, repo, log });
+      const pass = gardenPass(redesignGardenSpec(redesignDeps, { judgeText: (prompt) => judge.judgeText(prompt, 0),
+        judgeSplitChild: machineSplitChildJudge(risk),
+        prepareSplitMinter: prepareGardenTaskIdMinter.bind(undefined, repoRoot, log, { destinationStateDir: () => stateDir }, mintOptions) }, ops), redesignDeps);
       return withDue(async () => { await pass(); await ops.settled(); }, pass.due!);
     }
     case "queue-judge": {
@@ -34283,7 +34311,7 @@ export async function sweepEscalationTriage(
       const siblingSummaries = open.filter((sibling) => sibling.url !== issue.url &&
         sibling.body?.includes(`**Task:** ${subject.taskId}\n`)).map((sibling) => sibling.title ?? sibling.url).sort();
       const stateKey = createHash("sha256").update(JSON.stringify([issue.url, issue.body, referentStateNow, siblingSummaries, cfg.mode])).digest("hex");
-      candidates.push({ issueUrl: issue.url, issueNumber: issue.number, escalation: subject,
+      candidates.push({ issueUrl: issue.url, issueNumber: issue.number, escalation: escalationForExistingIssue(subject),
         ageMs: nowMs - Date.parse(birth.ts), referentStateNow, siblingSummaries, stateKey });
     }
     await runStaleEscalationRejudge(candidates, {
@@ -34292,7 +34320,7 @@ export async function sweepEscalationTriage(
       judge: (candidate) => {
         if (candidate.referentStateNow === "referent state unavailable")
           return Promise.resolve({ decision: "deliver", reason: "referent state unavailable" });
-        return cfg.judge!({ ...candidate.escalation, detail: buildStaleEscalationRejudgePrompt(candidate) });
+        return cfg.judge!({ ...escalationForExistingIssue(candidate.escalation), detail: buildStaleEscalationRejudgePrompt(candidate) });
       },
       demote: async (url, reason) => { await issues.comment?.(url, reason); await relabel(url, "fleet-notice"); },
       triage: {
@@ -47209,6 +47237,8 @@ export {
 
 function runTaskCommandHost(): RunTaskCommandHost {
   return {
+    // W1-T15527: the pre-open self-check uses the review lane's reviewer spawn, as the fix round's does.
+    get runImplementSelfCheck() { return isTestRunner() ? undefined : runFixSelfCheck; },
     BRANCH_NAME_CONTRACT_PART,
     syncPlanOrRefuse,
     lintPlanForReview,

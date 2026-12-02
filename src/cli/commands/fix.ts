@@ -1893,7 +1893,8 @@ async function commitPartialScopeRepair(
   worktree: string, base: string, expectedBranch: string | undefined, scopePaths: readonly string[],
   commit: (branch: string) => string | undefined,
   typecheckPorts: MergedTypecheckPorts = {},
-): Promise<{ head?: string; blocked: string[]; typecheck?: PartialRepairTypecheck } | undefined> {
+  requireWholeDiff = false,
+): Promise<{ head?: string; paths?: string[]; blocked: string[]; typecheck?: PartialRepairTypecheck } | undefined> {
   const git = (args: string[]) => hostWorktreeGitAsync(worktree, args, {
     maxBuffer: 1 << 26, env: { GIT_OPTIONAL_LOCKS: "0", GIT_LITERAL_PATHSPECS: "1" },
   });
@@ -1919,6 +1920,7 @@ async function commitPartialScopeRepair(
       const blocked = changed.filter((path) =>
         scopePaths.some((scopePath) => path === scopePath || path.startsWith(`${scopePath}/`)) ||
         isWorkflowPath(path) || isUngrantableInstrumentPath(path));
+      if (requireWholeDiff && blocked.length > 0) return { blocked };
       const registry = COMMAND_REGISTRY.path;
       // A worker-added verb depends on the refused registrations. Keep that registry edit with them.
       if (scopePaths.some(isVerbRegistrationPath) && changed.includes(registry) && !blocked.includes(registry)) {
@@ -1955,7 +1957,7 @@ async function commitPartialScopeRepair(
       }
       await git(["update-ref", branch, head, base]);
       installed = true;
-      return { head, blocked: blockedPaths, typecheck };
+      return { head, paths: changed.filter((path) => !blocked.includes(path)), blocked: blockedPaths, typecheck };
     } finally {
       try {
         if (!installed) await copyFile(savedIndex, index);
@@ -3178,7 +3180,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const filingRefusal = await filingRoundRefusal(review.headSha, headSha);
     if (filingRefusal) {
       deps.log("fix.commit_refused", { site, head_sha: review.headSha, reason: filingRefusal });
-      deps.log("fix.done", { site, head_sha: review.headSha, subtype: "commit_refused" });
+      if (site !== "rung.needs_design") deps.log("fix.done", { site, head_sha: review.headSha, subtype: "commit_refused" });
       return { outcome: "stood_down", review, strikes, retriggers, reason: filingRefusal, standDownReason: filingRefusal };
     }
     // W1-T14750: the PR may have merged or closed while the worker ran; such a round gets no push, no round comment and
@@ -3202,7 +3204,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       roundPushFailure = { landed: false, outcome: e.refusal ? "refused" : "failed", cause: e.pushCause, reason: text.slice(0, 500) };
       if (e.refusal) {
         deps.log("fix.push_refused", { site, strike: strikes, censuses: e.refusal.censuses, refusal: text, head_sha: headSha, pr_head_sha: review.headSha });
-        deps.say(`fix rung: strike ${strikes}/${opts.strikeCap} push REFUSED by the pre-push census (${e.refusal.censuses.join(", ")}) — the next strike gets the refusal`);
+        const next = site === "rung.needs_design" ? "the design handoff keeps the refusal" : "the next strike gets the refusal";
+        deps.say(`fix rung: strike ${strikes}/${opts.strikeCap} push REFUSED by the pre-push census (${e.refusal.censuses.join(", ")}) — ${next}`);
         pushRefusal = e.refusal;
         currentCiFailures = [{ name: host.CENSUS_PUSH_CHECK, logTail: e.refusal.text }];
         everRedCiCheckNames.add(host.CENSUS_PUSH_CHECK);
@@ -5624,6 +5627,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let harnessCommitUndeclared: readonly string[] = [];
     let harnessCommitMarkerFiles: readonly string[] = [];
     let harnessCommittedSha: string | undefined;
+    let harnessCommitLeftOut: readonly string[] = [];
     let ownRows: string[] = [];
     const fixLeftEdits = () => (deps.worktreeHasUncommittedChanges ?? host.worktreeHasUncommittedChanges)(opts.worktreePath);
     const harnessCommit = (report: string, options: Pick<Parameters<typeof host.harnessCommitForShellLessWorker>[0], "subjectSource" | "derivedCommit" | "fixOutcome"> = {}, candidate?: { branch: string; base: string }) => {
@@ -5655,7 +5659,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           harnessCommitUndeclared = undeclared;
           harnessCommitMarkerFiles = markerFiles;
         },
-        onCommit: (sha) => { harnessCommittedSha = sha; },
+        onCommit: (sha, undeclared) => {
+          harnessCommittedSha = sha;
+          harnessCommitLeftOut = undeclared ?? [];
+        },
       });
     };
     const fixReport = workerTranscript(fixResult);
@@ -6087,7 +6094,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         deps.log("fix.self_check", { ...row, state: decision.state, criteria_total: decision.criteriaTotal,
           cleared_count: decision.clearedCount, uncleared_count: decision.unclearedIndices.length,
           uncleared_indices: decision.unclearedIndices, duration_ms: systemClock.now() - startedMs });
-        if (decision.state === "clear" || check > FIX_SELF_CHECK_EXTRA_TURNS) return;
+        if (decision.state === "clear" || check > FIX_SELF_CHECK_EXTRA_TURNS || fixOutcome?.kind === "NEEDS_DESIGN") return;
         try {
           const turnReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}-self-check`,
             systemClock.now()), fixLaneBenchmarkWork(opts.task, deps.ledgerPath), { prUrl: opts.prUrl, roundId });
@@ -6284,14 +6291,57 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
       const refusalExcerpt = refusalExcerptFromFixReport(fixReport) ?? (remedy === "amendment-proposed"
         ? refusalExcerptForNeedsDesign(fixAction.reason, NEEDS_DESIGN_AMENDMENT_CLASS[sorted.kind]) : undefined);
+      const keepDesignDiff = async (): Promise<{ fields?: Record<string, unknown>; landing?: Extract<FixRoundLanding, { landed: true }> }> => {
+        if (roundStartSha === undefined || currentMergeConflict !== undefined) return {};
+        const base = roundStartSha;
+        const refused = (reason: string) => ({ fields: { kept_diff_outcome: "refused", kept_diff_reason: reason } });
+        const notLanded = (reason: string) => ({ fields: { kept_diff_outcome: "not_landed", kept_diff_reason: reason } });
+        let candidate: string | undefined;
+        try {
+          if (!fixLeftEdits()) return {};
+          if (harnessCommitRefused) return refused(harnessCommitRefusalReason!);
+          const repair = await commitPartialScopeRepair(opts.worktreePath, base, opts.guardRoundHead ? opts.branch : undefined, [], (branch) => {
+            harnessCommit(fixReport, { fixOutcome: "NEEDS_DESIGN", derivedCommit: derivedFirst ?? derivedFixCommit(opts.task.title, opts.prUrl) },
+              { branch, base });
+            // The harness may admit part of a mixed diff. Leave the entire candidate private in this route.
+            if (harnessCommitLeftOut.length > 0) {
+              harnessCommitRefusalReason = `edits outside the declared files: ${harnessCommitLeftOut.join(", ")}`;
+              return undefined;
+            }
+            return harnessCommittedSha;
+          }, opts.partialRepairTypecheck, true);
+          candidate = repair?.head;
+          if (candidate === undefined) {
+            return refused(repair ? `protected paths cannot be kept: ${repair.blocked.join(", ")}`
+              : harnessCommitRefusalReason ?? "the harness produced no commit");
+          }
+          expectedHeadShaForPush = candidate;
+          await selfCheckBeforePush();
+          const rename = await checkRoundRename("HEAD");
+          if (rename !== undefined) return refused(rename);
+          const lease = opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
+          const pushed = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, candidate, lease, ownedSessionPushGuard),
+            candidate, "rung.needs_design");
+          const landing = await roundLanding(candidate);
+          if (pushed !== undefined && pushed !== "refused") return notLanded(pushed.standDownReason ?? pushed.reason);
+          if (!landing.landed) return notLanded(landing.reason);
+          if (landing.remoteHead === undefined) return notLanded("the kept commit has no verified remote head");
+          return { landing, fields: { kept_head_sha: landing.remoteHead, kept_paths: repair?.paths?.slice(0, COMMIT_REFUSED_PATH_CAP) } };
+        } catch (error) {
+          const reason = pushThrew(error).reason;
+          return candidate === undefined ? refused(reason) : notLanded(reason);
+        }
+      };
+      const kept = await keepDesignDiff();
       // W1-T13046: the hold names what it covers, so the sweep splits those criteria out or rebuilds, never all of them.
       deps.log("fix.needs_design", { reason: fixAction.reason, head_sha: priorHeadSha, contract_revision: currentContractRevision,
         covers_criteria: (evidence.review?.unmetCriteria ?? []).map((criterion) => criterion.claim),
         covers_checks: [...new Set((evidence.ciFailures ?? []).map((failure) => failure.name))],
         ...(currentSemanticRevision === undefined ? {} : { task_semantic_revision: currentSemanticRevision }),
-        ...(refusalExcerpt ? { report_excerpt: refusalExcerpt } : {}), needs_design_kind: sorted.kind, needs_design_remedy: remedy });
+        ...(refusalExcerpt ? { report_excerpt: refusalExcerpt } : {}), needs_design_kind: sorted.kind, needs_design_remedy: remedy,
+        ...kept.fields });
       deps.log("fix.needs_design_routed", routed);
-      logFixDone();
+      logFixDone(kept.landing?.remoteHead, undefined, kept.landing);
       return finish({ outcome: "needs_design", review, strikes, retriggers, reason: fixAction.reason });
     }
     // W1-T15206: one measured row per checked head, for the strike push and the scope-repair push alike.
