@@ -71,6 +71,22 @@ export const MUTATION_GUARD_HOLD_FACTOR = 1000;
 const BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id";
 
 /**
+ * W1-T15479 — the host's total memory in bytes: `MemTotal` from /proc/meminfo on Linux, else undefined. A static stage
+ * whose own peak exceeds it can never fit, however long it waits.
+ */
+export function readMemoryTotal(read: (path: string) => string = (path) => readFileSync(path, "utf8"),
+  platform: NodeJS.Platform = process.platform): number | undefined {
+  if (platform !== "linux") return undefined;
+  try {
+    const kb = /^MemTotal:\s*(\d+)\s*kB\s*$/m.exec(read("/proc/meminfo"))?.[1];
+    return kb === undefined ? undefined : Number(kb) * 1024;
+  } catch {
+    // An unreadable /proc/meminfo leaves the total unknown, and an unknown total decides nothing.
+    return undefined;
+  }
+}
+
+/**
  * Bytes this host can still hand a new process tree before it thrashes: the host's `MemAvailable`, and under a bounded
  * cgroup v2 (a daemon container) its `memory.high`/`memory.max` less what it cannot drop — the smaller one; on darwin,
  * the handed-in `vm_stat` reading. Undefined where none reads: memory then closes no slot.
@@ -1458,6 +1474,8 @@ export interface TestSlotOptions {
   filePeaks?: readonly TestFileSize[];
   /** The host's memory headroom in bytes; default {@link readMemoryHeadroom}, with the driver's vm_stat report on darwin. */
   memoryHeadroom?: () => number | undefined;
+  /** W1-T15479 — the host's total memory in bytes; default {@link readMemoryTotal} on this options' platform. */
+  memoryTotal?: () => number | undefined;
   /** The darwin `vm_stat` report the driver reads once per poll when no `memoryHeadroom` is injected (W1-T9952);
    *  default {@link readVmStat} (sync driver) or {@link readVmStatAsync} (async driver). */
   vmStat?: () => string | undefined;
@@ -2510,7 +2528,8 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
 /** A static stage's admission (W1-T9951): memory headroom against named peaks, never a suite ticket or slot count. */
 export interface StaticAdmission {
   /** `slot`: private coordination or an unreadable peer handed the judgment to {@link acquireTestSlot}. */
-  outcome: "admitted" | "inherited" | "open" | "wait_bound_exceeded" | "slot";
+  /** `exceeds_host_memory` (W1-T15479): the stage's own peak exceeds the host's total memory, so it runs at once. */
+  outcome: "admitted" | "inherited" | "open" | "wait_bound_exceeded" | "exceeds_host_memory" | "slot";
   executionAllowed: boolean;
   waitedMs: number;
   note: string;
@@ -2806,6 +2825,7 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
     return seen;
   };
   let announced = false;
+  const memoryTotal = (opts.memoryTotal ?? (() => readMemoryTotal(undefined, opts.platform ?? process.platform)))();
   for (;;) {
     const seen = scan();
     if (seen.unjudgeable) { release(); return viaSlot(seen.unjudgeable); }
@@ -2826,6 +2846,12 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
         ...(unrecorded ? {} : { childEnvironment: { [TEST_SLOT_DIR_ENV]: dir,
           NODE_COMPILE_CACHE: join(dir, "node-compile-cache") } }) };
     };
+    // W1-T15479: a stage whose own peak exceeds the host's total memory never fits, however long it waits or whoever
+    // ends; holders' peaks never enter this test. It runs now rather than holding its caller for the whole wait bound.
+    if (memoryTotal !== undefined && Number.isFinite(memoryTotal) && opts.memoryBytes > memoryTotal) {
+      log(JSON.stringify({ step: "test_slot.static_exceeds_host", label, memoryMiB: mib(opts.memoryBytes), memTotalMiB: mib(memoryTotal) }));
+      return admit("exceeds_host_memory", `static admission EXCEEDS HOST MEMORY: this stage's peak ${mib(opts.memoryBytes)} MiB is over MemTotal ${mib(memoryTotal)} MiB, so no wait can fit it; ran at once`);
+    }
     // W1-T15179: the workers' remaining claims, published by this daemon, must hold this stage's own peak too.
     const projection = freshStaticWorkProjection(clock.now(), dir), projected = projection?.availableBytes;
     // W1-T15478: the projection already charged each static stage admitted by its cut, at peak less what its tree holds,
