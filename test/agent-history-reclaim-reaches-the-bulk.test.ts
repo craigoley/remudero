@@ -93,6 +93,7 @@ function runReclaim(mode: "good" | "live", trees: string[], extraEnv: NodeJS.Pro
       RMD_GIT_RECLAIM_DIRS: gitTarget.dir,
       RMD_STATE_SNAPSHOT_RECEIPT: join(rec, "state-snapshot.receipt"),
       RMD_AGENT_HISTORY_DIRS: trees.join(":"),
+      RMD_AGENT_HISTORY_SQLITE_ENGINE: "node",
       ...extraEnv,
     },
   });

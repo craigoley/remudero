@@ -55,7 +55,7 @@ export function createPlanRevisionStore(
       if (already) return already;
       const read = opts.strict || dependencyMode === "preserve-external"
         ? { plan: mergePlanBlobs(blobs, opts.yamlLogLevel === undefined ? undefined : { logLevel: opts.yamlLogLevel },
-          { dependencyMode, keepsUnseenDependency: opts.keepsUnseenDependency }), quarantined: [] }
+          { dependencyMode, keepsUnseenDependency: opts.keepsUnseenDependency, cache: blobCache }), quarantined: [] }
         : mergePlanBlobsQuarantiningDuplicates(blobs, blobCache, opts.keepsUnseenDependency);
       parsed++;
       freezeReadGeneration(read.plan);

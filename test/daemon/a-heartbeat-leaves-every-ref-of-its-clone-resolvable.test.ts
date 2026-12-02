@@ -105,6 +105,7 @@ function beat(f: Fx) {
       GH_TOKEN: TOKEN,
       GIT_CONFIG_GLOBAL: "/dev/null",
       GIT_CONFIG_SYSTEM: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
     },
   });
 }
@@ -202,7 +203,9 @@ test("W1-T13327 criterion 2: the beat reaches the bare remote as one parentless 
     assert.ok(!recorded(f, "calls").includes(TOKEN), "the token is in no git argv");
     assert.ok(!payload.includes(TOKEN), "the token is not in the payload");
     // For that push only: the clone's own configuration gained no helper.
-    const kept = git(f.install.dir, ["config", "--get-all", "credential.helper"], { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" });
+    const kept = git(f.install.dir, ["config", "--get-all", "credential.helper"], {
+      GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
+    });
     assert.equal(kept.status, 1, `the install's configuration has no credential helper after the beat: ${kept.stdout}`);
   } finally {
     f.cleanup();
