@@ -838,6 +838,26 @@ else
   echo "  docs/operator-guide.md's webhook commissioning section." >&2
 fi
 
+# ── 4d-bis. THE WEBHOOK LISTENER PORT — PASSED WHEN SET, KEPT ACROSS A REPLACE (W1-T15499, for W1-T14986's listener)
+# The serve supervisor starts its ack-first webhook listener only when RMD_SERVE_HOOK_PORT is set
+# (src/lib/github-hook-listener.ts), so a launch that drops the name turns the listener off with no
+# error. Like the webhook secret above, `--replace` keeps the outgoing container's value when the
+# invoking shell does not repeat it, so a host update or a blue-green swap never darkens it. An
+# explicit value for this invocation always wins; the listener itself names a value that is no port.
+SERVE_HOOK_PORT="${RMD_SERVE_HOOK_PORT:-}"
+if [ "${REPLACE}" -eq 1 ] && [ -z "${SERVE_HOOK_PORT}" ] && docker inspect "${CONTAINER_NAME}" >/dev/null 2>&1; then
+  SERVE_HOOK_PORT="$(docker inspect "${CONTAINER_NAME}" \
+    --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^RMD_SERVE_HOOK_PORT=//p' | head -n 1 || true)"
+  if [ -n "${SERVE_HOOK_PORT}" ]; then
+    echo "serve-container: preserving the existing webhook listener port ${SERVE_HOOK_PORT} for replacement"
+  fi
+fi
+SERVE_HOOK_PORT_ARGS=()
+if [ -n "${SERVE_HOOK_PORT}" ]; then
+  SERVE_HOOK_PORT_ARGS=(-e "RMD_SERVE_HOOK_PORT=${SERVE_HOOK_PORT}")
+  echo "serve-container: webhook listener on port ${SERVE_HOOK_PORT} (POST /v1/hooks/github, off serve's main threads)"
+fi
+
 # ── 4e. OPERATOR IDENTITY (serve.operatorIdentity) — as 4c: survives --replace, never printed ──
 OPERATOR_IDENTITY_ARGS=()
 if [ -f "${OPERATOR_IDENTITY_FILE}" ]; then
@@ -1022,6 +1042,7 @@ RUN_ARGS=(
   # W1-T2568: same bash-3.2-safe empty-array form as ACCOUNT_FILE_ARGS immediately above — see
   # that splice's own comment for why the bare `"${ARR[@]}"` form is unsafe under `set -u`.
   "${GITHUB_WEBHOOK_SECRET_ARGS[@]+"${GITHUB_WEBHOOK_SECRET_ARGS[@]}"}"
+  "${SERVE_HOOK_PORT_ARGS[@]+"${SERVE_HOOK_PORT_ARGS[@]}"}"
   "${OPERATOR_IDENTITY_ARGS[@]+"${OPERATOR_IDENTITY_ARGS[@]}"}"
   "${INGEST_TOKEN_ARGS[@]+"${INGEST_TOKEN_ARGS[@]}"}"
   "${SERVE_GENS_ARGS[@]+"${SERVE_GENS_ARGS[@]}"}"

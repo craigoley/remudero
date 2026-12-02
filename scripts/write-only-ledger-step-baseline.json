@@ -920,7 +920,6 @@
     "reconcile.commit_store_unreadable",
     "reconcile.commit_store_unwritable",
     "reconcile.unreadable",
-    "redesign.judged",
     "refresh.clearance.closure_unreadable",
     "refresh.clearance.main_tip_unreadable",
     "relay.bad_frame",
@@ -1402,11 +1401,12 @@
     "worktree_retire.would_retire"
   ],
   "recordOnly": {
+    "plan.not_run": "W1-T15068: the receipt that a plan worker never started (a fleet hold or a retired daemon withheld it), so the lane filed nothing and released its ids. Nothing decides on the row; the next run plans again.",
+    "triage.not_run": "W1-T15068: the receipt that a triage worker never started (a fleet hold or a retired daemon withheld it), so the entry stays new and its claim is released. Nothing decides on the row; the next pass triages the entry again.",
+    "sweep.escalation_triage.handoff_retry_failed": "W1-T15408: one evidence row when a retried undo handoff (relabel, comment) is refused again; the owed started receipt stays without a handed_off row, so the next pass retries from the ledger and nothing re-reads this row.",
     "sweep.base_delta_local": "W1-T15390: one evidence row per cut compare list the sweep re-reads from its local checkout (outcome, main, merge base, file count); the replaced list itself feeds the refresh decision, so nothing re-reads the row.",
-    "fix.reproduction_check": "W1-T15206 records the proof-named test outcomes on the round, reviewed and base trees. The round_id joins the check to its fix dispatch for comparison with the next review verdict.",
     "inbox.draft_outbox_flush_deferred": "2026-11-29: the draft rung met a busy registry lock while flushing an earlier pass's receipts; they stay in the outbox for the next pass, so nothing re-reads the row.",
     "flow.snapshot": "W1-T15009: an observation row carrying the numbers of this instance's flow snapshot file, once per pass; the flow allocation (W1-T15010) reads the snapshot files, so nothing re-reads the row yet.",
-    "flow.allocation": "W1-T15010 records the host's proposed worker shares and observed occupancy per instance and lane. Admissions continue to use their existing policies until enforcement lands.",
     "sweep.resequence_close_dropped": "W1-T15185: the receipt for a kept resequence close the reversal dropped because its task has a newer open pull request; the kept file is removed with it, so nothing re-reads the row.",
     "worker.flight_signal.tripped": "W1-T4049: an observe-only mid-run trip of the repetition or error-loop predicate, once per run per predicate; nothing halts or decides on it until its trip precision is measured.",
     "worker.flight_signal.error": "W1-T4049: a diagnostic that a live flight-signal predicate threw; the stream loop carries on, so nothing re-reads the row.",
@@ -1478,8 +1478,9 @@
     "typecheck.waited_for_worktree": "W1-T15169: a stderr line that one npm run typecheck waited for another of the same worktree, naming the holder pid and the wait; the lock itself decides, and nothing reads the line.",
     "typecheck.worktree_beat_failed": "W1-T15169: a stderr diagnostic that a worktree typecheck lock could not be beaten because it was already released or taken over; the holder runs on, and nothing reads the line.",
     "sweep.full_tail": "2026-11-29: per-step timings of a full pass from runSweep to the inbox draft rung, for an operator's read of where the pass's end spends its time; no code decides on it.",
-    "wipetest.child_priority_degraded": "The daemon writes this stderr diagnostic when lowering the wipe-test child priority fails. The child still starts, and no controller reads the warning.",
     "inbox.drafts_prune_deferred": "2026-11-28: the receipt that the draft rung's orphan prune met a busy proposal registry lock and left the prune to the next pass; the rung goes on drafting, so nothing decides on the row.",
+    "wipetest.child_priority_degraded": "The daemon writes this stderr diagnostic when lowering the wipe-test child priority fails. The child still starts, and no controller reads the warning.",
+    "memory_budget.distance_rank_shadow": "W1-T15397: a shadow row naming where the distance-to-merge order would have put a different start at the head of a process's memory admission queue; nothing decides on it until 24 h of rows are compared (W1-T15398).",
     "review.sweep.sticky_reviewer": "W1-T15447: one row per review dispatch with no exclusion of its own, naming the earlier provider the sweep kept, the head it judged, or why it kept none; the dispatch carries the exclusion itself, so nothing decides on the row."
   }
 }

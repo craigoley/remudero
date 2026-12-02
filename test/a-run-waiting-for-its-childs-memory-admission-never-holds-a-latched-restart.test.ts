@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { setImmediate as flush } from "node:timers/promises";
 import { after, test } from "node:test";
 import { runDaemon, type DaemonDeps, type DaemonFreshness } from "#src/lib/daemon.js";
+import { withFlowWorkerClaim } from "#src/lib/host-memory-ledger.js";
 import type { LearnedReservation } from "#src/lib/host-memory-learning.js";
 import { loadPlan, TaskAdmissionError, type Task } from "#src/lib/plan.js";
 import * as runChild from "#src/lib/run-child.js";
@@ -349,6 +350,10 @@ test("W1-T10000: a child refill that falls back in-process is judged as in-proce
   await assert.rejects(runInChildWhenOn({ ...base, mayRunInProcess: refuse }, { readMode: () => "shadow" }), TaskAdmissionError);
   assert.deepEqual(asked, ["no current engine tree for main", "sweep.runChild.mode is not on"]);
   assert.equal(await runInChildWhenOn({ ...base, mayRunInProcess: () => true }, { readMode: () => "on", spawn: noEngine as never }), undefined);
+  const hold = "flow allocation build share exhausted — build remains queued";
+  const claim = { id: "queued-build", instance: "core", dir: root, workerClass: "implement" as const, beforeLaunch: async () => { await flush(); return hold; } };
+  await assert.rejects(withFlowWorkerClaim(claim, () => runInChildWhenOn(base, { readMode: () => "shadow" })),
+    (error: unknown) => error instanceof TaskAdmissionError && error.message === hold);
 });
 
 test("W1-T10000: a pending run that falls back in-process under the latch is a holdout again", async () => {

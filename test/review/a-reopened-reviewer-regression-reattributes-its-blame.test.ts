@@ -30,11 +30,11 @@ const baseline = (sha: string): Row[] => {
 };
 const healthyShadow = (sha: string, firstPr: number): Row[] => Array.from({ length: 30 }, (_, i) => ({ ...posted(sha, firstPr + i), step: "shadow.review.shadow_verdict" }));
 
-function commitFile(repo: GitRepo, content: string, subject: string): string {
+function commitFile(repo: GitRepo, content: string, subject: string, sourcePath = "src/lib/review.ts"): string {
   mkdirSync(join(repo.dir, "src/lib"), { recursive: true });
   writeFileSync(join(repo.dir, "src/run-task.ts"), "// reviewer history fixture: no dispatch review path\n");
-  writeFileSync(join(repo.dir, "src/lib/review.ts"), content);
-  repo.git("add", "src/lib/review.ts", "src/run-task.ts");
+  writeFileSync(join(repo.dir, sourcePath), content);
+  repo.git("add", sourcePath, "src/run-task.ts");
   repo.git("commit", "-q", "-m", subject);
   return repo.git("rev-parse", "HEAD");
 }
@@ -43,14 +43,21 @@ function historyFixture() {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}W1-T11448-history-`));
   const origin = gitRepo({ bare: true, kind: "11448-history-origin" });
   const work = gitRepo({ kind: "11448-history-work" });
-  const c0 = commitFile(work, "export const review = 'healthy';\n", "healthy reviewer (#100)");
-  const x = commitFile(work, "export const review = 'old failure';\n", "fix(review): old regression (#101)");
-  const c2 = commitFile(work, "export const review = 'healthy again';\n", "fix(review): recover (#102)");
-  const y = commitFile(work, "export const review = 'new failure';\n", "fix(review): new regression (#103)");
+  const commitOutcome = (trigger: string, subject: string) => commitFile(work, [
+    "export function classifyReviewOutcome(input) {",
+    `  if (input.setup === ${JSON.stringify(trigger)}) return { reason: "head-task-metadata-unavailable" };`,
+    `  if (input.verdicts === ${JSON.stringify(trigger)}) return { reason: "required-semantic-incomplete-verdicts" };`,
+    '  return { reason: "review-gates-complete" };',
+    "}",
+  ].join("\n"), subject, "src/lib/review-outcome-class.ts");
+  const c0 = commitOutcome("healthy", "healthy reviewer (#100)");
+  const x = commitOutcome("old failure", "fix(review): old regression (#101)");
+  const c2 = commitOutcome("healthy again", "fix(review): recover (#102)");
+  const y = commitOutcome("new failure", "fix(review): new regression (#103)");
   work.git("checkout", "-q", "-b", "healthy-reviewer", c2);
-  const c3 = commitFile(work, "export const review = 'healthy branch again';\n", "fix(review): recover on healthy branch (#104)");
+  const c3 = commitOutcome("healthy branch again", "fix(review): recover on healthy branch (#104)");
   work.git("checkout", "-q", "main");
-  const z = commitFile(work, "export const review = 'later failure';\n", "fix(review): later regression (#105)");
+  const z = commitOutcome("later failure", "fix(review): later regression (#105)");
   work.addRemote("origin", origin.dir);
   work.git("push", "-q", "origin", "main");
   work.git("push", "-q", "origin", "healthy-reviewer");

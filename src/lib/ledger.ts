@@ -35,7 +35,9 @@ import { isHolderStale, reclaimStaleLock, writeAtomic, type FileIdentity } from 
 import { LEDGER_CARRIED_PREFIX_SUFFIX, LEDGER_FILENAME, LEDGER_RETAINED_STEPS_SUFFIX } from "./ledger-path.js";
 import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
-import { PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers, PR_TERMINAL_STEP, pruneCarriedRows } from "./ledger-carry.js";
+import {
+  isMergedLedgerRow, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers, prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows,
+} from "./ledger-carry.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
 import { WORKER_SCOPE_ENV, readGardenerOrigin } from "./worker-containment.js";
 import {
@@ -449,6 +451,17 @@ export function appendLedgerWhole(path: string, line: LedgerLine, opts: AppendLe
 }
 
 /**
+ * W1-T15455: a hosted fix round the work host held for review precedence voids the dispatch record its route wrote before
+ * admission: the CodeQL dedupe key (codeqlBlockerDispatched in sweep.ts) and the code-scanning `preparing` intent
+ * (codeScanningDispatchRead). Both records are retained, so the yield that voids them must be too, or a rotation between
+ * them leaves the unchanged head read as dispatched. Every child-admission yield is kept, keyed or not; the claim-time
+ * yields (any other surface), which void nothing, archive as before.
+ */
+function isChildAdmissionYield(parsed: ParsedLedgerLine): boolean {
+  return parsed.step === "sweep.fix.claim_yielded" && parsed.json?.surface === "child-admission";
+}
+
+/**
  * W1-T13236: which appends in this process may rotate the live ledger. "rotator" (the default) rotates at the
  * effective ceiling, as before. "backstop-only" rotates only once the live file is past ceiling x
  * {@link LEDGER_ROTATION_BACKSTOP_MULTIPLIER}: serve takes it, because a rotation reads, filters and gzips the live
@@ -691,9 +704,12 @@ export function isDispatchPickWait(value: unknown): value is number {
  * use HEALTH_STEP_RETENTION_WINDOW_MS. Falsifier/source of truth: test/ledger-rotation.test.ts
  * derives membership from consumers. W1-T244: docs/forensics/ledger.md#decision_relevant_ledger_steps. */
 export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
+  "sweep.blocker_cleared", // W1-T15382: each blocker class's SLO deadline is the p95 of these cleared dwell episodes.
+  "sweep.blocker_open", // W1-T15382: an episode still open when rotation pruned its polls, so a later end can close it.
   "auto_triage.run_failed", // W1-T9853: failedFireBackoff derives the per-entry retry from these rows.
   "retro_triggered", // W1-T9119: the retro cadence reader learns the persistent-deferral interval from these rows.
   "implement.preopen_gate", // preopen-gate.ts counts the fleet streak across rotations.
+  "redesign.judged", // W1-T15489: the sweep reads a trailerless PR's GRILL at its head to escalate its redesign hold once.
   "implement.preopen_gate.alert", // preopen-gate.ts dedups raises and clears on recovery.
   "run.start",
   "panel.question_answered", // W1-T13940: taskInputAnswerWithLedger releases a needs_input task from this row.
@@ -812,6 +828,9 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "daemon.memory_exit",
   "daemon.memory_drain.completed",
   "daemon.signal_exit",
+  // W1-T15427: stoppedCycleRow reads how a signal stop's drain went from these.
+  "daemon.signal_drain.started",
+  "daemon.signal_drain.completed",
   "daemon.headroom_reserve.escalated",
   // W1-T12440: `buildHeadroomRecoveryCandidates` (lib/headroom-recovery.ts) skips escalations this
   // row already retired; dropping it re-lists issues every sweep to re-learn a closed retirement.
@@ -900,6 +919,17 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // reversible triage action ran before its issue was opened — the audit row an undo starts from.
   "escalation.rejudged",
   "escalation.auto_resolve_attempted",
+  // W1-T15393. READER: operatorVerdictEvidence (sweep.ts) turns the fleet's answer into the PR's pendingAnswer, and the
+  // triage evidence refuses a second answer at the same head; rotating it away would re-answer or drop the answer.
+  "unstick.answered",
+  // W1-T15408. READER: sweepEscalationTriage (run-task.ts) skips an issue whose auto-resolve already started, keyed
+  // on its url, so an operator's body edit (a new state key) never runs the same action twice.
+  "escalation.auto_resolve_started",
+  // W1-T15408. READER: pendingAutoResolveHandoffs (escalate.ts) owes a refused undo handoff until this row says it posted.
+  "escalation.auto_resolve_handed_off",
+  // W1-T15408. READER: pendingAutoResolveHandoffs (escalate.ts) posts a retried handoff's undo comment only once; this row
+  // says it posted while the relabel is still owed.
+  "escalation.auto_resolve_handoff_commented",
   // W1-T3212: `ruling.judged` is the ONLY record of what the ruling judge decided and why, on
   // both arms. Nothing else writes it, and no measurement yet establishes that this judge
   // calibrates well — reading the first weeks of these rows is what will settle that, so a
@@ -1112,6 +1142,10 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // believes still stands; dropping "hold_released" re-freezes a PR they already released.
   "automerge.hold_engaged",
   "automerge.hold_released",
+  // W1-T15461: review.ts's `fixHoldFromLedger` reads the per-PR fix hold back the same way, last one wins and never
+  // sha-bound, before the sweep claims a fix round. Dropping either row lifts or re-imposes a hold nobody changed.
+  "fix.hold_engaged",
+  "fix.hold_released",
   // W1-T1215: `armRunIdFromLedger` (run-task.ts) reads these rows to name WHICH lane armed a PR
   // that merged behind a refused verdict; dropping them turns that attribution into "unattributed".
   "automerge.armed",
@@ -1376,6 +1410,16 @@ export function appendDailyCostCeilingOverrideAudit(ledgerPath: string, audit: D
  * Consumers read recent history. */
 export const MAX_RETAINED_LINES_PER_STEP = 200;
 
+/** W1-T15427 (#21395 review): a stopped cycle row (`kind` other than `freshness`; stoppedCycleRow, restart-cycle.ts)
+ *  prices no restart, so it takes its own MAX_RETAINED_LINES_PER_STEP quota within `daemon.restart_cycle` and never
+ *  evicts a freshness sample the restart bounds read. A row with no `kind` predates it and is a freshness cycle. */
+const STOPPED_CYCLE_QUOTA_KEY = "daemon.restart_cycle#stopped";
+function restartCycleQuotaKey(p: { step?: string; json?: Record<string, unknown> }): string {
+  const step = p.step ?? "";
+  return step === "daemon.restart_cycle" && p.json?.kind !== undefined && p.json.kind !== "freshness"
+    ? STOPPED_CYCLE_QUOTA_KEY : step;
+}
+
 export const REVIEW_POSTED_RETAINED_ROWS = 140; // W1-T5517 PRIMARY CONTROL: 200 x the 70% of rows newest for their task
 export const SWEEP_DISPOSED_RECENT_WINDOW_MS = 24 * 3_600_000; // W1-T5517: every sweep.disposed row inside it carries
 export const SWEEP_DISPOSED_STANDING_WINDOW_MS = 7 * 24 * 3_600_000; // W1-T5517: dueRepairFilings' default window
@@ -1592,6 +1636,166 @@ function boundSweepRows(rows: readonly ParsedLedgerLine[], nowMs: number): Parse
     return (j.acted === true && SWEEP_REPAIR_DISPOSITIONS.has(j.disposition)) // dueRepairFilings and the stale close
       || newest.some((byPr) => byPr.get(String(j.pr_number)) === p); // streaks, merge state, base-caused tip, blocker clock
   });
+}
+
+/** W1-T15382 — the blocker clock a `sweep.disposed` row records: its class and start, and the SLO clock the sweep judged. */
+const recordedClockKey = (row: Record<string, unknown> | undefined): string =>
+  JSON.stringify({
+    blocker: row?.blocker,
+    since: row?.blocker_since,
+    sloBlocker: row?.slo_blocker,
+    sloSince: row?.slo_blocker_since,
+    deadline: row?.slo_deadline_ms,
+  });
+
+/** Rotation summarizes whatever blocker the sweep recorded; the sweep's reader narrows to its own classes. */
+const isRecordedBlocker = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+
+/** W1-T15382 — the durable record of one cleared dwell episode, written by the sweep the moment a PR's blocker class
+ *  changes or its end is recorded, and retained through rotation (DECISION_RELEVANT_LEDGER_STEPS). Rotation
+ *  keeps one `sweep.disposed` row per PR and head and carry prunes a merged PR's rows, so the polls an episode was
+ *  derived from do not survive: this row does. */
+export const BLOCKER_CLEARED_STEP = "sweep.blocker_cleared";
+/** W1-T15382 — an episode still open when rotation pruned the polls it was derived from: its class and start, carried
+ *  forward as one row so whichever row later ends it (another class, a merge, a terminal receipt) still can. */
+export const BLOCKER_OPEN_STEP = "sweep.blocker_open";
+
+/** One dwell episode: a PR held by one blocker class from `startMs` until `endMs` (absent while it is still open). */
+export interface BlockerEpisode<B extends string = string> {
+  pr: number;
+  blocker: B;
+  startMs: number;
+  endMs?: number;
+  /** What ended it: another blocker's row, the PR's terminal row, or a {@link BLOCKER_CLEARED_STEP} summary. */
+  endedBy?: "blocker" | "terminal" | "summary";
+  /** The end is a merge's receipt time, not its merge time: a merge row with no `merged_at` (credit backfill's
+   *  `verdict.merged`). A later `merged_at` for the PR corrects it; until then it is no dwell sample. */
+  endInferred?: true;
+}
+
+/** The identity of an episode, shared by a summary row and the episode derived from polls, so neither counts twice. */
+export const blockerEpisodeKey = (episode: Pick<BlockerEpisode, "pr" | "blocker" | "startMs">): string =>
+  `${episode.pr}\u0000${episode.blocker}\u0000${episode.startMs}`;
+
+const parsedMs = (value: unknown): number => (typeof value === "string" ? Date.parse(value) : NaN);
+
+/** W1-T15382 — every PR's dwell episodes in `lines`. An episode runs from its blocker's first row (its `blocker_since`
+ *  when recorded) until a row names another blocker or the PR ends; a head change can restart a PR's age clock without
+ *  clearing its class; a recorded merge (`verdict.merged`) ends it even before its pr.terminal row arrives. A row naming another blocker ends the episode at THAT blocker's `blocker_since` (when it began),
+ *  never at the poll that happens to survive a rotation. {@link BLOCKER_CLEARED_STEP} rows are cleared episodes as
+ *  written; a derived episode with the same key is the same episode. `open` holds each PR's episode still running. */
+export interface BlockerEpisodes<B extends string = string> {
+  cleared: Map<string, BlockerEpisode<B>>; open: Map<number, BlockerEpisode<B>>; summarized: Set<string>;
+}
+const prNumberOfUrl = (prUrl: unknown): number | undefined => {
+  const key = prUrlKey(prUrl);
+  return key === undefined ? undefined : Number(key.slice(key.lastIndexOf("#") + 1));
+};
+export function blockerEpisodes<B extends string>(lines: readonly Record<string, unknown>[],
+  isBlocker: (value: unknown) => value is B): BlockerEpisodes<B> {
+  const cleared = new Map<string, BlockerEpisode<B>>();
+  const summarized = new Set<string>();
+  const open = new Map<number, BlockerEpisode<B>>();
+  const mergeRecordedAt = new Map<number, { endMs: number; inferred: boolean }>();
+  // Each PR's real end (a `merged_at` or `closed_at`), read wherever its row sits: the union is not in file order.
+  const realEndAt = new Map<number, number>();
+  const clear = (pr: number, endMs: number, endedBy: "blocker" | "terminal", inferred = false) => {
+    const episode = open.get(pr);
+    open.delete(pr);
+    if (!episode || !(endMs >= episode.startMs)) return;
+    const key = blockerEpisodeKey(episode);
+    if (!summarized.has(key)) cleared.set(key, { ...episode, endMs, endedBy, ...(inferred ? { endInferred: true as const } : {}) });
+  };
+  // The union is not in file order, and an open-episode row stands at its episode's start: read rows in time order.
+  const timed: { row: Record<string, unknown>; pr: number; atMs: number }[] = [];
+  for (const row of lines) {
+    // Carry keys a merge by pr_url, and a merge receipt may carry no pr_number: read the number from the url then.
+    const pr = typeof row.pr_number === "number" ? row.pr_number : prNumberOfUrl(row.pr_url);
+    if (pr === undefined) continue;
+    const atMs = row.step === BLOCKER_OPEN_STEP ? parsedMs(row.blocker_since)
+      : row.step === BLOCKER_CLEARED_STEP ? -Infinity : parsedMs(row.ts);
+    if (row.step === BLOCKER_CLEARED_STEP || Number.isFinite(atMs)) timed.push({ row, pr, atMs });
+  }
+  timed.sort((a, b) => a.atMs - b.atMs);
+  for (const { row, pr, atMs } of timed) {
+    if (row.step === BLOCKER_CLEARED_STEP) {
+      const startMs = parsedMs(row.blocker_since);
+      const endMs = parsedMs(row.cleared_at);
+      if (!isBlocker(row.blocker) || !(endMs >= startMs)) continue;
+      const inferred = row.end_inferred === true;
+      const episode: BlockerEpisode<B> = { pr, blocker: row.blocker, startMs, endMs, endedBy: "summary",
+        ...(inferred ? { endInferred: true as const } : {}) };
+      const key = blockerEpisodeKey(episode);
+      // A summary with a real end outranks one written from a receipt time, whichever the union reads first.
+      if (summarized.has(key) && inferred && cleared.get(key)?.endInferred === undefined) continue;
+      summarized.add(key);
+      cleared.set(key, episode);
+      continue;
+    }
+    if (row.step === PR_TERMINAL_STEP) {
+      const endedAt = parsedMs(row.state === "merged" ? row.merged_at : row.closed_at);
+      const real = Number.isFinite(endedAt) && endedAt <= atMs;
+      if (real) realEndAt.set(pr, endedAt);
+      clear(pr, real ? endedAt : atMs, "terminal", !real);
+      mergeRecordedAt.delete(pr);
+      continue;
+    }
+    if (isMergedLedgerRow(row)) {
+      // A merge recorded before its pr.terminal (credit backfill's verdict.merged) is already enough for carry to prune
+      // the PR's polls, so it ends the episode too; with no merged_at its receipt time is only an inferred end.
+      const endedAt = parsedMs(row.merged_at);
+      const real = Number.isFinite(endedAt) && endedAt <= atMs;
+      if (real) realEndAt.set(pr, endedAt);
+      const endMs = real ? endedAt : atMs;
+      const prior = mergeRecordedAt.get(pr);
+      if (prior === undefined || (prior.inferred && real) || (prior.inferred === !real && endMs < prior.endMs)) {
+        mergeRecordedAt.set(pr, { endMs, inferred: !real });
+      }
+      continue;
+    }
+    if ((row.step !== "sweep.disposed" && row.step !== BLOCKER_OPEN_STEP) || !isBlocker(row.blocker)) continue;
+    const blocker = row.blocker;
+    const current = open.get(pr);
+    const since = parsedMs(row.blocker_since);
+    const startMs = Number.isFinite(since) ? Math.min(atMs, since) : atMs;
+    // A carried open episode is keyed by its class AND its start: auto-merge can run awaiting-arm, armed-idle, then
+    // awaiting-arm again on one head, and rotation can keep only the first poll, so a carried episode of the same class
+    // with a later start is the re-entered one. The earlier episode's own end is its summary row, never this start.
+    if (current?.blocker === blocker) {
+      if (row.step === BLOCKER_OPEN_STEP && startMs > current.startMs) open.set(pr, { pr, blocker, startMs });
+      continue;
+    }
+    // The next blocker began when its own clock says; a later surviving poll is not when the earlier one cleared.
+    if (current) clear(pr, startMs >= current.startMs ? startMs : atMs, "blocker");
+    open.set(pr, { pr, blocker, startMs });
+  }
+  for (const [pr, merge] of mergeRecordedAt) {
+    if (merge.endMs >= (open.get(pr)?.startMs ?? Infinity)) clear(pr, merge.endMs, "terminal", merge.inferred);
+  }
+  // A receipt-time end is corrected by the PR's real end once one is read; the correction is a terminal end again, so
+  // the sweep records it and the summary written from the receipt time stops counting.
+  for (const [key, episode] of cleared) {
+    const realEndMs = realEndAt.get(episode.pr);
+    if (episode.endInferred === undefined || realEndMs === undefined || !(realEndMs >= episode.startMs)) continue;
+    const { endInferred: _inferred, ...corrected } = episode;
+    cleared.set(key, { ...corrected, endMs: realEndMs, endedBy: "terminal" });
+  }
+  for (const key of summarized) {
+    const episode = cleared.get(key)!;
+    if (open.get(episode.pr) !== undefined && blockerEpisodeKey(open.get(episode.pr)!) === key) open.delete(episode.pr);
+  }
+  return { cleared, open, summarized };
+}
+export function blockerOpenRow(episode: BlockerEpisode): { step: string } & Record<string, unknown> {
+  return { step: BLOCKER_OPEN_STEP, pr_number: episode.pr, blocker: episode.blocker, blocker_since: fixedClock(episode.startMs).iso() };
+}
+export function blockerClearedRow(episode: BlockerEpisode & { endMs: number }): { step: string } & Record<string, unknown> {
+  return {
+    step: BLOCKER_CLEARED_STEP, pr_number: episode.pr, blocker: episode.blocker,
+    blocker_since: fixedClock(episode.startMs).iso(), cleared_at: fixedClock(episode.endMs).iso(),
+    dwell_ms: episode.endMs - episode.startMs,
+    ...(episode.endInferred ? { end_inferred: true } : {}),
+  };
 }
 
 function rotationRow(step: string, fields: Record<string, unknown>, nowIso: string): string {
@@ -2183,6 +2387,7 @@ function rotateLedgerLocked(
       (parsed.step !== DISPATCH_PICK_SCORED_STEP ||
         (parsed.tsMs !== undefined && isDispatchPickWait(parsed.json?.ready_wait_ms))) &&
       (retention.retained.has(parsed.step) ||
+        isChildAdmissionYield(parsed) ||
         isModelAttributionStep(parsed.step) ||
         isHealthOrDeployStep(parsed.step) ||
         isRenderRelevantStep(parsed.step))
@@ -2265,6 +2470,10 @@ function rotateLedgerLocked(
     archivedLineCount--;
   }
 
+  // W1-T15382: every blocker episode the rows entering carry can derive. Carry prunes a merged or closed PR's polls, and
+  // PASS 3 keeps one poll per head, so an episode the sweep has not yet summarized could vanish here; the note below
+  // writes a sweep.blocker_cleared row for each one the survivors no longer derive, on every pruning path at once.
+  const blockerEpisodesBefore = blockerEpisodes(candidates.map((p) => p.json ?? {}), isRecordedBlocker);
   const carried = dropSupersededReviews(pruneCarriedRows(candidates));
   const reviewMarkers = planOnlyReviewMarkers(candidates, carried);
   archivedLineCount += candidates.length - carried.length;
@@ -2297,6 +2506,15 @@ function rotateLedgerLocked(
     // marker is one additional row only while this is the PR's newest head.
     const selected = actedTrue.length > 0 ? actedTrue[actedTrue.length - 1]! : group[group.length - 1]!;
     const keep = new Set<ParsedLedgerLine>([selected]);
+    // W1-T15382: the newest poll is the PR's current blocker clock, the one the sweep's SLO rung judged and recorded and
+    // the WIP governor reads back. When an earlier acted row is the one kept and the newest poll records another clock
+    // (a dirty PR that turned base-red after its acted conflict poll), the newest is kept beside it, so neither reader
+    // falls back to the stale class or restarts the current one's age. The acted row is always kept; the newest is kept
+    // IN ADDITION, and only when the acted row records a blocker class of its own: a legacy acted row with no blocker
+    // gives neither reader a class to misread, so it stays the group's one row.
+    const newestPoll = group[group.length - 1]!;
+    if (newestPoll !== selected && typeof selected.json?.blocker === "string" &&
+        recordedClockKey(newestPoll.json) !== recordedClockKey(selected.json)) keep.add(newestPoll);
     const marker = group.findLast((p) => p.json?.repeat_escalated === true);
     const prKey = key.slice(0, key.indexOf("@"));
     const head = typeof selected.json?.head_sha === "string" ? selected.json.head_sha : "";
@@ -2315,7 +2533,7 @@ function rotateLedgerLocked(
   // sweep.disposed and the health, deploy and render steps carry their own bound. ──────────────
   const byStep = new Map<string, ParsedLedgerLine[]>();
   for (const p of candidates) {
-    const key = p.step ?? "";
+    const key = restartCycleQuotaKey(p);
     const group = byStep.get(key) ?? [];
     group.push(p);
     byStep.set(key, group);
@@ -2333,7 +2551,8 @@ function rotateLedgerLocked(
   // W1-T14203: each PR with a kept sweep.disposed row keeps its first review_eligible row (re-entry key).
   const disposedPrs = new Set((byStep.get("sweep.disposed") ?? []).flatMap((p) =>
     (typeof p.json?.pr_number === "number" ? [String(p.json.pr_number)] : [])));
-  for (const [step, group] of byStep.entries()) {
+  for (const [key, group] of byStep.entries()) {
+    const step = key === STOPPED_CYCLE_QUOTA_KEY ? "daemon.restart_cycle" : key;
     if (
       step === "sweep.disposed" ||
       step === OPS_CATALOG_HOLD_STEP ||
@@ -2426,6 +2645,22 @@ function rotateLedgerLocked(
     keptLines = keptCandidates.map((p) => p.raw);
   }
 
+  const blockerEpisodesAfter = blockerEpisodes(keptCandidates.map((p) => p.json ?? {}), isRecordedBlocker);
+  const blockerClearedNotes = [...blockerEpisodesBefore.cleared].filter(([key, episode]) =>
+    episode.endedBy !== "summary" && !blockerEpisodesAfter.cleared.has(key)).map(([, episode]) => {
+    const { step: _step, ...fields } = blockerClearedRow({ ...episode, endMs: episode.endMs! });
+    return fields;
+  });
+  // An episode still open whose polls the survivors no longer derive is carried as its class and start.
+  const blockerOpenNotes = [...blockerEpisodesBefore.open.values()].filter((episode) => {
+    const key = blockerEpisodeKey(episode);
+    const after = blockerEpisodesAfter.open.get(episode.pr);
+    return !(after !== undefined && blockerEpisodeKey(after) === key) && !blockerEpisodesAfter.cleared.has(key);
+  }).map((episode) => {
+    const { step: _step, ...fields } = blockerOpenRow(episode);
+    return fields;
+  });
+
   // The pointer sits AFTER the carried prefix: it is a new row, archived by the next rotation.
   const coreContent = keptLines.length > 0 ? keptLines.join("\n") + "\n" : "";
   let pointerContent = "";
@@ -2454,6 +2689,8 @@ function rotateLedgerLocked(
       ? rotationRow("ledger.recarried", { count: recarriedCount, archives: recarry.archives, unreadable_archives: recarry.torn }, nowIso)
       : "") +
     reviewMarkers.map((marker) => rotationRow(PLAN_ONLY_REVIEW_MARKER_STEP, marker, nowIso)).join("") +
+    blockerClearedNotes.map((fields) => rotationRow(BLOCKER_CLEARED_STEP, fields, nowIso)).join("") +
+    blockerOpenNotes.map((fields) => rotationRow(BLOCKER_OPEN_STEP, fields, nowIso)).join("") +
     (retention.unreadable ? rotationRow("ledger.retained_steps_unreadable", { path: ledgerRetainedStepsPath(path) }, nowIso) : "") +
     (rateBytesPerHour > 0
       ? rotationRow("ledger.rotation_headroom", { rate_bytes_per_hour: rateBytesPerHour, ceiling_bytes: ceilingBytes }, nowIso)

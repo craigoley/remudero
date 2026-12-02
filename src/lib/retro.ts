@@ -2349,6 +2349,9 @@ export interface ReviewPostedSummary {
   floorDegraded: boolean;
   /** W1-T63/P10-a: the advisory reviewer's terminal subtype, when logged; absent otherwise. */
   reviewerOutcome?: string;
+  /** W1-T15531: the PR and head the review judged, which its review.finding rows carry too. */
+  prUrl?: string;
+  headSha?: string;
 }
 
 function ledgerStringArray(value: unknown): string[] {
@@ -2395,6 +2398,8 @@ function latestReviewPostedBy(
       reasons: ledgerStringArray(r.reasons),
       floorDegraded: r.floor_degraded === true,
       ...(typeof r.reviewer_outcome === "string" ? { reviewerOutcome: r.reviewer_outcome } : {}),
+      ...(typeof r.pr_url === "string" && r.pr_url ? { prUrl: r.pr_url } : {}),
+      ...(typeof r.head_sha === "string" && r.head_sha ? { headSha: r.head_sha } : {}),
     });
   }
   return out;
@@ -2406,6 +2411,25 @@ export interface FailedReviewFeedback {
   taskId: string;
   unmetCriteria: string[];
   reasons: string[];
+  /** W1-T15531: the review.finding rows recorded for the failed review's PR head; absent when there are none. */
+  findings?: ReviewFindingSummary[];
+}
+
+/** W1-T15531: one review.finding row's class and mechanism, the parts that recur across tasks. */
+export interface ReviewFindingSummary { category: string; mechanism: string }
+
+/** W1-T15531: review.finding rows by `pr_url` and `head_sha`, the head a posted review judged. */
+function reviewFindingsByHead(records: LedgerRecord[]): Map<string, ReviewFindingSummary[]> {
+  const out = new Map<string, ReviewFindingSummary[]>();
+  for (const r of records) {
+    if (r.step !== "review.finding" || typeof r.pr_url !== "string" || typeof r.head_sha !== "string") continue;
+    if (typeof r.category !== "string" || r.category.trim() === "") continue;
+    const key = `${r.pr_url}\u0000${r.head_sha}`;
+    const list = out.get(key) ?? [];
+    list.push({ category: r.category.trim(), mechanism: typeof r.mechanism === "string" ? r.mechanism.trim() : "" });
+    out.set(key, list);
+  }
+  return out;
 }
 
 /** The stable recurrence key for a reason with a reviewer classifier prefix. Free prose is
@@ -2423,16 +2447,19 @@ export function reviewReasonClassifierKey(reason: string): string | undefined {
  *  no LLM, no filesystem, no corpus write. */
 export function failedReviewFeedbackForRuns(runs: RunSummary[], records: LedgerRecord[]): FailedReviewFeedback[] {
   const posted = latestReviewPostedForRuns(runs, records);
+  const findingsByHead = reviewFindingsByHead(records);
   const feedback: FailedReviewFeedback[] = [];
   for (const r of runs) {
     const summary = posted.get(r.runId);
     if (!summary || summary.state !== "failure") continue;
-    if (summary.unmetCriteria.length === 0 && summary.reasons.length === 0) continue;
+    const findings = summary.prUrl && summary.headSha ? findingsByHead.get(`${summary.prUrl}\u0000${summary.headSha}`) ?? [] : [];
+    if (summary.unmetCriteria.length === 0 && summary.reasons.length === 0 && findings.length === 0) continue;
     feedback.push({
       runId: r.runId,
       taskId: r.taskId,
       unmetCriteria: summary.unmetCriteria,
       reasons: summary.reasons,
+      ...(findings.length > 0 ? { findings } : {}),
     });
   }
   feedback.sort((a, b) => {
@@ -2454,6 +2481,14 @@ export interface FailedReviewReasonCandidate {
   runIds: string[];
   taskIds: string[];
   evidence: FailedReviewFeedback[];
+  /** W1-T15531: on a finding-category candidate, the distinct mechanisms its findings named. */
+  mechanisms?: string[];
+}
+
+/** W1-T15531: the bucket key of a review.finding category. No whitespace follows its colon, so it can never equal a
+ *  {@link reviewReasonClassifierKey}, which always has one. */
+export function reviewFindingCategoryKey(category: string): string {
+  return `finding-category:${category.trim().toLowerCase()}`;
 }
 
 /** Mine recurring failed-review reasons. Threshold counts DISTINCT task ids, not occurrences, so
@@ -2463,7 +2498,7 @@ export function mineFailedReviewReasonCandidatesFromFeedback(
   opts: { threshold?: number } = {},
 ): FailedReviewReasonCandidate[] {
   const threshold = opts.threshold ?? 2;
-  const byKey = new Map<string, { reason: string; evidence: FailedReviewFeedback[]; occurrences: number }>();
+  const byKey = new Map<string, { reason: string; evidence: FailedReviewFeedback[]; occurrences: number; mechanisms?: Set<string> }>();
   for (const f of feedback) {
     const seenInRow = new Set<string>();
     for (const reason of f.reasons) {
@@ -2471,6 +2506,17 @@ export function mineFailedReviewReasonCandidatesFromFeedback(
       if (!key) continue;
       const bucket = byKey.get(key) ?? { reason: reason.trim().replace(/\s+/g, " "), evidence: [], occurrences: 0 };
       bucket.occurrences += 1;
+      if (!seenInRow.has(key)) bucket.evidence.push(f);
+      seenInRow.add(key);
+      byKey.set(key, bucket);
+    }
+    // W1-T15531: posted reasons are free prose, so they rarely share a classifier key. The reviewer's own finding
+    // categories do recur, so each category is a bucket of its own.
+    for (const finding of f.findings ?? []) {
+      const key = reviewFindingCategoryKey(finding.category);
+      const bucket = byKey.get(key) ?? { reason: `review finding category: ${finding.category.trim().toLowerCase()}`, evidence: [], occurrences: 0, mechanisms: new Set<string>() };
+      bucket.occurrences += 1;
+      if (finding.mechanism) bucket.mechanisms?.add(finding.mechanism);
       if (!seenInRow.has(key)) bucket.evidence.push(f);
       seenInRow.add(key);
       byKey.set(key, bucket);
@@ -2494,6 +2540,7 @@ export function mineFailedReviewReasonCandidatesFromFeedback(
         const kb = b.taskId + b.runId;
         return ka < kb ? -1 : ka > kb ? 1 : 0;
       }),
+      ...(bucket.mechanisms ? { mechanisms: [...bucket.mechanisms].sort() } : {}),
     });
   }
   candidates.sort((a, b) => (a.reasonKey < b.reasonKey ? -1 : a.reasonKey > b.reasonKey ? 1 : 0));
@@ -2526,7 +2573,9 @@ export function renderFailedReviewFeedback(candidates: FailedReviewReasonCandida
     ...candidates.map(
       (c) =>
         `- ${c.reason} — ${c.supportingTasks} task(s), ${c.occurrences} occurrence(s): ` +
-        `${c.taskIds.join(", ")}; evidence: ${c.evidence.map(renderFailedReviewEvidence).join(" | ")}`,
+        `${c.taskIds.join(", ")}; ` +
+        (c.mechanisms && c.mechanisms.length > 0 ? `mechanisms: ${c.mechanisms.join(" / ")}; ` : "") +
+        `evidence: ${c.evidence.map(renderFailedReviewEvidence).join(" | ")}`,
     ),
   ].join("\n");
 }
