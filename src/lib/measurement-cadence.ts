@@ -753,9 +753,11 @@ function scanUnadoptedSymbols(
         for (const imported of sources.imports.get(candidate) ?? []) {
           const localName = imported.target === file.rel ? imported.localNames.get(name) : undefined;
           if (!localName) continue;
+          // A spread (`...name`) is a read; a member access (`obj.name`) is not.
+          const notMember = "(?<![\\w$])(?<!(?<!\\.\\.)\\.)";
           const evidence = isPlainValueConst
-            ? new RegExp(`(?<![\\w$.])${escapeAdoptionRegExp(localName)}(?![\\w$])`)
-            : new RegExp(`(?<![\\w$.])${escapeAdoptionRegExp(localName)}\\s*\\(`);
+            ? new RegExp(`${notMember}${escapeAdoptionRegExp(localName)}(?![\\w$])`)
+            : new RegExp(`${notMember}${escapeAdoptionRegExp(localName)}\\s*\\(`);
           if (evidence.test(executable)) {
             reached = true;
             break;
