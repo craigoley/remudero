@@ -74,7 +74,7 @@ function fakePorts(rows: Row[], o: { capacity?: ProviderCapacity | undefined; ou
   return { ports, runs, logged };
 }
 
-test("W1-T15448 a posted live review gets one shadow review on the other provider that publishes nothing", async (t) => {
+test("W1-T15448 a live PASS and fresh shadow FAIL yield a disagreement and a scored pair; a posted live review gets one shadow review on the other provider that publishes nothing", async (t) => {
   await t.test("a codex live review is shadowed once on claude with the newest claude model pinned", async () => {
     const rows = [
       postedRow({ provider: "claude", model: "claude-sonnet-5-5", state: "success", met: [true, true], head: "c".repeat(40), ts: "2026-11-30T10:00:00.000Z" }),
