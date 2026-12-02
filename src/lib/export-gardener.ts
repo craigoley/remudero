@@ -233,7 +233,9 @@ function tokenHits(root: string, lsFiles: string, names: ReadonlySet<string>): M
   for (const file of lsFiles.split("\0").filter(Boolean)) {
     const path = join(root, file);
     // `git grep` reads neither a submodule nor a symlink's target directory: only regular files are read.
-    if (!statSync(path, { throwIfNoEntry: false })?.isFile()) continue;
+    // A path gone since ls-files and a non-regular entry are both unread, as git grep leaves them.
+    const entry = statSync(path, { throwIfNoEntry: false });
+    if (entry === undefined || !entry.isFile()) continue;
     const bytes = readFileIfExists(path);
     if (bytes === undefined || bytes.includes("\0")) continue;
     const lines = bytes.split("\n");
