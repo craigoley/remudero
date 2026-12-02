@@ -2120,21 +2120,8 @@ function lastCommitRefusalPromptLines(
   }
   const paths = Array.isArray(last?.undeclared) ? last.undeclared.map(String) : [];
   if (!last) return [];
-  if (typeof last.reason === "string" && last.reason.startsWith("census-rename-dodge:")) return [
-    "",
-    `LAST ROUND'S CHANGE WAS REFUSED — ${last.reason}`,
-    "never rename, re-spell or relocate code so a census or test regex stops seeing it; rework the change to the gate's convention, or report NEEDS_DESIGN naming the gate if the gate itself is wrong.",
-  ];
-  if (typeof last.reason === "string" && last.reason.startsWith(INVARIANT_DROP)) return [
-    "",
-    `LAST ROUND'S CHANGE WAS REFUSED — ${last.reason}`,
-    "never delete or rewrite a line stating an INVARIANT that origin/main holds; loosening a guard needs the operator's yes. Keep the invariant and fix within it, or report NEEDS_DESIGN naming the invariant if the finding needs it changed.",
-  ];
-  if (typeof last.reason === "string" && last.reason.startsWith(ASSERTION_DROP)) return [
-    "",
-    `LAST ROUND'S CHANGE WAS REFUSED — ${last.reason}`,
-    "never remove or change an assertion origin/main's copy of a test holds; it states what main proves. Fix the code until the assertion passes, add a new assertion beside it, or report NEEDS_DESIGN naming the assertion if the finding needs it changed.",
-  ];
+  const instruction = typeof last.reason === "string" ? changeRefusalInstruction(last.reason) : undefined;
+  if (instruction !== undefined) return ["", `LAST ROUND'S CHANGE WAS REFUSED — ${String(last.reason)}`, instruction];
   const omitted = typeof last?.undeclared_omitted === "number" ? ` (and ${last.undeclared_omitted} more)` : "";
   return [
     "",
@@ -2736,6 +2723,14 @@ function resolvedScopeRepair(
   const head = host.hostWorktreeGitResult(worktreePath, ["rev-parse", "--verify", "HEAD"]);
   return head.status === 0 && head.stdout.trim() === scopeRecovery.after
     ? { kind: "push-merge", head: scopeRecovery.after } : undefined;
+}
+
+/** What a worker is told to do about a change refusal that guards a gate's own text; undefined for any other reason. */
+function changeRefusalInstruction(reason: string): string | undefined {
+  if (reason.startsWith("census-rename-dodge:")) return "never rename, re-spell or relocate code so a census or test regex stops seeing it; rework the change to the gate's convention, or report NEEDS_DESIGN naming the gate if the gate itself is wrong.";
+  if (reason.startsWith(INVARIANT_DROP)) return "never delete or rewrite a line stating an INVARIANT that origin/main holds; loosening a guard needs the operator's yes. Keep the invariant and fix within it, or report NEEDS_DESIGN naming the invariant if the finding needs it changed.";
+  if (reason.startsWith(ASSERTION_DROP)) return "never remove or change an assertion origin/main's copy of a test holds; it states what main proves. Fix the code until the assertion passes, add a new assertion beside it, or report NEEDS_DESIGN naming the assertion if the finding needs it changed.";
+  return undefined;
 }
 
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
@@ -5632,6 +5627,31 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       return base === undefined ? undefined : renameDodgeAt(base, head);
     };
     let renameRefusal = await checkRoundRename();
+    // W1-T15498: a refused change is answered once in the worker's own session, so it costs a turn, not a strike. The
+    // same check decides the commit afterwards: a tree still refused keeps today's refusal and pushes nothing.
+    let renameTurnCostUsd = 0;
+    const renameInstruction = renameRefusal === undefined ? undefined : changeRefusalInstruction(renameRefusal);
+    if (renameRefusal !== undefined && renameInstruction !== undefined && fixResult.sessionId) {
+      const refused = renameRefusal;
+      const row = { round_id: roundId, pr_url: opts.prUrl, strike: attempt, refusal: refused };
+      try {
+        const turnReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}-rename-dodge`,
+          systemClock.now()), fixLaneBenchmarkWork(opts.task, deps.ledgerPath), { prUrl: opts.prUrl, roundId });
+        const turn = await settledFollowUpSpawn(learnedArms, turnReceipt, host.spawnFixWorkerBounded({ ...deps, spawn: turnReceipt.spawn }, {
+          ...fixArgs, prompt: [prompt, "", `THIS ROUND'S CHANGE WAS REFUSED — ${refused}`, renameInstruction,
+            "Change the worktree so this check passes, then end with your REPORT."].join("\n"),
+          resumeSessionId: fixResult.sessionId, continuation: workerContinuation(fixResult, prompt, opts.worktreePath),
+        }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } }));
+        if (turn.kind === "spawned") {
+          renameTurnCostUsd = deps.account(turn.result).costUsd ?? 0;
+          renameRefusal = await checkRoundRename();
+        }
+        deps.log("fix.rename_dodge_turn", { ...row, outcome: turn.kind !== "spawned" ? turn.kind : renameRefusal === undefined ? "cleared" : "still_refused",
+          ...(renameRefusal !== undefined && renameRefusal !== refused ? { refusal_after: renameRefusal } : {}) });
+      } catch (error) {
+        deps.log("fix.rename_dodge_turn", { ...row, outcome: "failed", reason: String((error as Error)?.message ?? error).slice(0, 500) });
+      }
+    }
 
     // W1-T3727: THE HARNESS COMMITS FOR A SHELL-LESS ROUND, here — before `readRoundCommits` decides
     // what this round produced and `deps.push` carries. CALLED UNCONDITIONALLY: the helper's own
@@ -5985,7 +6005,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.branchClaim?.release();
     };
     let workerProofResults: FixProgressWorkerProofResult[] = [];
-    let additionalFixCostUsd = 0;
+    let additionalFixCostUsd = renameTurnCostUsd;
     const logFixDoneRow = (pushedHeadSha?: string, subtype?: string, landing?: FixRoundLanding, waitFields?: Record<string, unknown>) => deps.log("fix.done", {
       ...fixReceipt.ledgerFields(fixResult), // W1-T4613: FIRST, so every field this row already carried keeps its value
       round_id: roundId,

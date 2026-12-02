@@ -1532,6 +1532,12 @@ export function reviewedTaskWork(task: { files?: string[] }, setup: Pick<ReviewR
   return setup.untasked || !setup.head_task_resolved ? {} : { taskClass: deriveTaskClass({ files: task.files }) };
 }
 
+/** W1-T15782: the pull request and head a `review.reviewer` row is about; 1,403 of 1,500 rows on 2026-12-02 named neither. */
+export function reviewerRowIdentity(prUrl: string, headSha: string): { pr_url: string; pr_number?: number; head_sha: string } {
+  const prNumber = reviewPrNumber(prUrl);
+  return { pr_url: prUrl, ...(prNumber === undefined ? {} : { pr_number: prNumber }), head_sha: headSha };
+}
+
 export async function runReview(host: ReviewCommandHost, args: {
   owner: string;
   repo: string;
@@ -2381,6 +2387,8 @@ export async function runReview(host: ReviewCommandHost, args: {
           selectionAssignmentId: reviewerFields.selection_assignment_id ?? reviewerAssignment?.id ?? null,
         };
         log("review.reviewer", {
+          // W1-T15782: the row names the pull request and head it reviewed, so it joins without its run_id.
+          ...reviewerRowIdentity(prUrl, headSha),
           session_id: reviewer.sessionId,
           subtype: reviewer.subtype,
           downgrades: semantic.filter((s) => s === false).length,
@@ -2449,6 +2457,7 @@ export async function runReview(host: ReviewCommandHost, args: {
               // Calibration prices each reviewer call by summing `review.reviewer` rows carrying its attempt id.
               // Keep every semantic sample's actual worker cost in that same queryable population.
               log("review.reviewer", {
+                ...reviewerRowIdentity(prUrl, headSha),
                 session_id: extra.sessionId,
                 subtype: extra.subtype,
                 downgrades: extraSemantic.semantic.filter((vote) => vote === false).length,

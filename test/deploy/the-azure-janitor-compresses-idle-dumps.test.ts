@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
 
@@ -171,4 +171,28 @@ test("installed package and toolchain trees are never touched: lib/python3.12/te
     assert.equal(existsSync(f), true, `${f}\n${r.stdout}`);
     assert.equal(existsSync(`${f}.gz`), false, `${f} is never compressed`);
   }
+});
+
+test("W1-T15799 criterion 1: the dumps phase walks a root once for each pass kind, not once for each of its entries", () => {
+  const fx = phaseFixture();
+  const root = join(fx.root, "dump-root");
+  for (let i = 0; i < 40; i++) mkdirSync(join(root, `entry-${i}`, "nested"), { recursive: true });
+  const idle = join(root, "entry-7", "nested", "native.json");
+  const body = dump(idle, 6 * MB);
+  const old = join(root, "entry-31", "old-run.log");
+  dump(old, 6 * MB);
+  age(root, 13);
+  ageDays(old, 20);
+  const calls = join(fx.root, "find-calls.txt");
+  const counting = join(fx.root, "counting-find");
+  writeFileSync(counting, `#!/usr/bin/env bash\nprintf '%s\\n' "$1" >> ${JSON.stringify(calls)}\nexec ${JSON.stringify(fx.env.RMD_CLEANUP_FIND)} "$@"\n`);
+  chmodSync(counting, 0o755);
+
+  const r = run(fx, { ...fx.env, RMD_CLEANUP_FIND: counting, RMD_CLEANUP_PRESERVE_ROOTS: "", RMD_CLEANUP_DUMP_ROOTS: root, RMD_CLEANUP_DUMP_RESUMABLE_ROOTS: "" });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const walks = readFileSync(calls, "utf8").split("\n").filter(l => l.startsWith(`${root}/`));
+  assert.equal(walks.length, 2, `one expiry walk and one compression walk over the 40 entries:\n${walks.join("\n")}`);
+  assert.deepEqual(gunzipSync(readFileSync(`${idle}.gz`)), body, r.stdout);
+  assert.equal(existsSync(idle), false, r.stdout);
+  assert.equal(existsSync(old), false, `the old dump still expires:\n${r.stdout}`);
 });
