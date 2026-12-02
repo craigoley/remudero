@@ -402,10 +402,10 @@ else if(bin==="docker" && args[0]==="exec") { process.stdout.write(${JSON.string
 else if(bin==="git" && args[2]==="log") { process.stdout.write(${JSON.stringify(sha)}); }
 else if(bin==="git" && args[2]==="show") { process.stdout.write(args[3].endsWith(":package-lock.json") ? '{"lockfileVersion":3,"packages":{"":{}}}' : '{}'); }
 else if(bin==="git" && args[2]==="rev-list") { process.stdout.write(args.includes("--parents") ? ${JSON.stringify(sha)} : "0"); }
-else if(bin==="git" && args[2]==="config" && args.at(-1)==="remote.origin.url" && !isRealCheckout(args[1])) { process.stdout.write("https://github.com/owner/repo.git"); }
+else if(bin==="git" && args[2]==="config" && args.at(-1)==="remote.origin.url" && !isLiveRoot(args[1])) { process.stdout.write("https://github.com/owner/repo.git"); }
 else if(bin==="git" && args[2]==="config" && args.at(-1)==="remote.origin.url") { process.exitCode=require("node:child_process").spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" }).status ?? 1; }
 else { process.stderr.write("forbidden fixture transport"); process.exitCode=97; }
-function isRealCheckout(root) { try { return fs.realpathSync(root) === ${JSON.stringify(realpathSync(REPO_ROOT))}; } catch { return false; } }
+function isLiveRoot(root) { try { return fs.realpathSync(root) === ${JSON.stringify(realpathSync(REPO_ROOT))}; } catch { return false; } }
 `;
   for (const name of ["docker", "git", "az", "systemctl", "install-host-units.sh"]) writeFileSync(join(bin, name), stub, { mode: 0o755 });
   const calls = () => readFileSync(callsPath, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as string[]);
