@@ -29,4 +29,9 @@ test("W1-T15742: a secondary refusal still doubles the gap with no cap", () => {
     assert.equal(pacer.gapMs, expected);
   }
   assert.ok(pacer.gapMs > 1_500_000_000, "repeated refusals keep widening the gap");
+  // A success halves the widened gap, and the next refusal doubles exactly that halved gap again.
+  pacer.record(21, OK);
+  assert.equal(pacer.gapMs, expected / 2);
+  pacer.record(22, REFUSED);
+  assert.equal(pacer.gapMs, expected);
 });
