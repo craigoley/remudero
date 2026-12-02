@@ -175,3 +175,42 @@ export function repos(fx: Fixture) {
   return { main, addWorktree: attach };
 }
 
+
+export const TRANSCRIPT_WRITER_LOCK = ".rmd-transcript-writers.lock";
+export const TRANSCRIPT_WRITER_PIN = `${TRANSCRIPT_WRITER_LOCK}-id`;
+
+/**
+ * Provision a transcript store's writer lock the way the rollout does (W1-T15446): a lock file and a pin
+ * naming the store's and the lock's physical identity. CI runs unprivileged, so the PATH probes in `env`
+ * simulate only the root-owned 0444 and immutable metadata of files with those two names
+ * (`TEST_MUTABLE_LOCK=1` drops the lock's immutable bit). The identities and the kernel lock stay real.
+ */
+export function enrollTranscriptStore(fx: Pick<Fixture, "root">, store: string) {
+  mkdirSync(store, { recursive: true });
+  const lock = join(store, TRANSCRIPT_WRITER_LOCK);
+  const pin = join(store, TRANSCRIPT_WRITER_PIN);
+  writeFileSync(lock, "", { mode: 0o444 });
+  const config = statSync(store);
+  const inode = statSync(lock);
+  writeFileSync(pin, `${config.dev}:${config.ino} ${inode.dev}:${inode.ino}\n`, { mode: 0o444 });
+  const probes = join(fx.root, "writer-probes");
+  const names = `${TRANSCRIPT_WRITER_LOCK}|${TRANSCRIPT_WRITER_PIN}`;
+  if (!existsSync(probes)) {
+    mkdirSync(probes);
+    writeFileSync(join(probes, "stat"), [
+      "#!/bin/bash",
+      `if [ "$1" = -c ] && [ "$2" = %u:%a ]; then case "\${4##*/}" in ${names}) echo 0:444; exit 0 ;; esac; fi`,
+      'PATH="$TEST_HOST_PATH" exec stat "$@"',
+    ].join("\n") + "\n", { mode: 0o755 });
+    writeFileSync(join(probes, "lsattr"), [
+      "#!/bin/bash",
+      `case "\${3##*/}" in`,
+      `  ${TRANSCRIPT_WRITER_LOCK}) [ "\${TEST_MUTABLE_LOCK:-0}" = 1 ] && exit 1; echo "----i $3" ;;`,
+      `  ${TRANSCRIPT_WRITER_PIN}) echo "----i $3" ;;`,
+      "  *) exit 1 ;;",
+      "esac",
+    ].join("\n") + "\n", { mode: 0o755 });
+  }
+  const hostPath = process.env.PATH ?? "/usr/bin:/bin";
+  return { lock, pin, probes, env: { PATH: `${probes}:${hostPath}`, TEST_HOST_PATH: hostPath } };
+}
