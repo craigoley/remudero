@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { acquireTestSlotAsync, lowPriorityCommand, startTestSlotHeartbeat, testSlotExecutionAllowed, TEST_FILE_PEAK_BYTES, testRunArgv, type TestSlotHeartbeatHandle, type TestSlotOptions } from "./test-slot.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
-import { killProcessGroup } from "./worker-containment.js";
+import { killProcessGroup, listProcessGroupMembers } from "./worker-containment.js";
 import { fixedClock } from "./clock.js";
 
 /** PRIMARY CONTROL: maximum combined stdout/stderr bytes retained for one preflight attempt. */
@@ -206,6 +206,9 @@ export function runRetroPrepublishCommand(
       if (child.pid === undefined) return; // A spawn failure never established a group.
       try { killProcessGroup(child.pid, signal); }
       catch (cause) {
+        // macOS answers EPERM for a group that holds only zombies: every member is this user's, so it is not a real
+        // refusal. A `ps` scan with no live member confirms the group is empty; a live member keeps the failure.
+        if ((cause as NodeJS.ErrnoException)?.code === "EPERM" && listProcessGroupMembers(child.pid).length === 0) return;
         const error = cause instanceof Error
           ? cause : new Error("retro preflight owned-group signal failed", { cause });
         cleanupError ??= error;
